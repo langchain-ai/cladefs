@@ -31,10 +31,10 @@ use bucket_cell::layout::CellId;
 use bucket_cell::object_bucket::RoutedBucket;
 use bucket_cell::reader_pin::{PIN_LIVE_MS, PIN_REFRESH, ReaderPin};
 use bucket_cell::recovery::State;
+use extent_device::{ExtentId, NoExtent};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
-use storage_device::{ExtentId, NoExtent};
 use tokio::sync::Notify;
 
 #[cfg(madsim)]

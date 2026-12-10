@@ -64,7 +64,7 @@ use bucket_cell::object_bucket::RoutedBucket;
 use bucket_cell::wal::TakenCell;
 use bucket_cell::{Body, Bucket as _, Objects, Recovered, Writer, head, lifecycle};
 use event_listener::Event;
-use fprint::TypeFingerprint;
+use formats::TypeFingerprint;
 use futures::StreamExt as _;
 use futures::future::{BoxFuture, FutureExt as _};
 use futures::stream::FuturesUnordered;

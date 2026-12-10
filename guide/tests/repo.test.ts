@@ -16,8 +16,8 @@ describe("where code comes from", () => {
   });
 
   test.each([
-    ["crates/storage_device/src/lib.rs", "fuchsia-changed"],
-    ["crates/storage_device/src/extent.rs", "cladefs"],
+    ["crates/extent_device/src/lib.rs", "cladefs"],
+    ["crates/extent_device/src/extent.rs", "cladefs"],
     ["crates/cladefs_core/src/open_cell.rs", "cladefs"],
     ["crates/bucket_cell/src/writer.rs", "cladefs"],
     ["guest/linux/drivers/virtio_extent/disk.c", "cladefs"],
@@ -25,10 +25,11 @@ describe("where code comes from", () => {
     expect(originOf(path, crates)).toBe(origin);
   });
 
-  test("a crate copied from Fuchsia cites its Fuchsia directory; cladefs's don't", () => {
-    expect(crates.get("storage_device")).toBe("fuchsia");
+  test("no copied Fuchsia crates remain under crates/", () => {
+    expect(crates.get("extent_device")).toBe("cladefs");
     expect(crates.get("cladefs")).toBe("cladefs");
     expect(crates.get("local_cell")).toBe("cladefs");
+    expect([...crates.entries()].filter(([, o]) => o !== "cladefs")).toEqual([]);
   });
 
   test("in cladefs's own crates, a file citing a Fuchsia source is ported", () => {

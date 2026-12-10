@@ -184,7 +184,7 @@ pub(crate) async fn round<D: Dir, B: Bucket>(
     // fully-live segments (smallest first) when remaining allowance fits at least 2 whole small
     // segments (so coalescing strictly reduces bucket object count and never re-copies 1 -> 1).
     if small.len() >= 2 {
-        let mut small_chosen: Vec<(storage_device::ExtentId, extent_frame::segment::Location)> =
+        let mut small_chosen: Vec<(extent_device::ExtentId, extent_frame::segment::Location)> =
             Vec::new();
         let mut small_segments_packed = 0usize;
         let mut small_left = left;

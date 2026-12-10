@@ -82,12 +82,12 @@ PATTERNS = {
     "madsim": re.compile(
         r"^(crates/(node_local|host_fs|bucket_cell|local_cell|cladefs_core|cladefs_fs|"
         r"cladefs_wire|cladefsd|cladefs|libcladefs|extent_frame|extent_keys|formats|"
-        r"base32_id|storage_xts|storage_device|block_device|cladefs_config|cladefs_proto|"
+        r"formats_macros|base32_id|extent_device|block_device|cladefs_config|cladefs_proto|"
         rf"gcs_proto|fault_injection)/|scripts/madsim-seeds\.py$|{BAZEL_CORE}|{RUST_CORE}|{CI_SELF})"
     ),
     "shuttle": re.compile(
         r"^(crates/(local_cell|cladefs_core|virtio_extent|host_fs|bucket_cell|"
-        rf"extent_frame|extent_keys|formats|base32_id|storage_xts|storage_device|block_device)/|{BAZEL_CORE}|{RUST_CORE}|{CI_SELF})"
+        rf"extent_frame|extent_keys|formats|formats_macros|base32_id|extent_device|block_device)/|{BAZEL_CORE}|{RUST_CORE}|{CI_SELF})"
     ),
     "guest": re.compile(
         r"^(guest/|crates/(virtio_extent|libmachine|libmachine-agent|"

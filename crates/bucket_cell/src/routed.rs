@@ -1635,7 +1635,7 @@ mod tests {
             let (writer, origin) = crate::testing::versioned(
                 &member,
                 PARENT,
-                vec![(storage_device::ExtentId::new(PARENT.id, 1), b"data".to_vec())],
+                vec![(extent_device::ExtentId::new(PARENT.id, 1), b"data".to_vec())],
             )
             .await;
 
@@ -1658,7 +1658,7 @@ mod tests {
                 &routed,
                 crate::evidence::Of { origin, tenant: PARENT.tenant },
                 &[crate::evidence::Unit {
-                    extent: storage_device::ExtentId::new(PARENT.id, 1),
+                    extent: extent_device::ExtentId::new(PARENT.id, 1),
                     mib: 0,
                     first: 0,
                 }],
@@ -1731,7 +1731,7 @@ mod tests {
             // Write and acknowledge one segment, then write a checkpoint into bucket 2.
             let mut chain = writer.chain();
             let encrypting = writer.keys().try_encrypting().unwrap();
-            let ext = storage_device::ExtentId::new(PARENT.id, chain.next_sequence());
+            let ext = extent_device::ExtentId::new(PARENT.id, chain.next_sequence());
             let commit = crate::batch::Commit {
                 tag: chain.tag(1),
                 extents: vec![(ext, b"payload".to_vec())],
@@ -1799,7 +1799,7 @@ mod tests {
         let origin = layout::Origin { parent: PARENT, at: 1, epoch: 1 };
         let of = crate::evidence::Of { origin, tenant: PARENT.tenant };
         let units = [crate::evidence::Unit {
-            extent: storage_device::ExtentId::new(PARENT.id, 1),
+            extent: extent_device::ExtentId::new(PARENT.id, 1),
             mib: 0,
             first: 0,
         }];

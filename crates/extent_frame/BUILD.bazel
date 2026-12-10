@@ -24,9 +24,8 @@ cladefs_rust_library(
         "//crates/base32_id",
         "//crates/extent_keys",
         "//crates/formats",
-        "//crates/fprint",
         "//crates/node_local",
-        "//crates/storage_device",
+        "//crates/extent_device",
     ] + all_crate_deps(normal = True),
 )
 
@@ -41,8 +40,7 @@ cladefs_rust_library(
         "//crates/base32_id",
         "//crates/extent_keys:extent_keys_keyless",
         "//crates/formats",
-        "//crates/fprint",
-        "//crates/storage_device",
+        "//crates/extent_device",
         "@crates//:bincode",
         "@crates//:ruzstd",
         "@crates//:serde",
@@ -64,8 +62,7 @@ cladefs_rust_library(
         "//crates/base32_id",
         "//crates/extent_keys:extent_keys_pure_crypto",
         "//crates/formats",
-        "//crates/fprint",
-        "//crates/storage_device",
+        "//crates/extent_device",
         "@crates//:bincode",
         "@crates//:ruzstd",
         "@crates//:serde",
@@ -87,9 +84,8 @@ cladefs_rust_library(
         "//crates/base32_id",
         "//crates/extent_keys:extent_keys_testing",
         "//crates/formats",
-        "//crates/fprint",
         "//crates/node_local",
-        "//crates/storage_device",
+        "//crates/extent_device",
     ] + all_crate_deps(normal = True),
 )
 

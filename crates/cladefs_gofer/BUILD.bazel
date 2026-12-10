@@ -24,7 +24,7 @@ _DEPS = [
     "//crates/cladefs_core",
     "//crates/cladefs_lisafs_guest",
     "//crates/cladefs_wire",
-    "//crates/storage_device",
+    "//crates/extent_device",
     "//crates/unkernel_host",
     "//crates/v8_wasm",
 ] + all_crate_deps(normal = True)

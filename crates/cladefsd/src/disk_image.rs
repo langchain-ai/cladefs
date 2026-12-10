@@ -69,7 +69,7 @@ pub(crate) fn open(
     }
     let cell_cap = open_cell.info()?.capacity;
     let initial_len = (cell_cap.min(how.window) / how.unit) * how.unit;
-    let device = storage_device::DeviceHolder::new(device);
+    let device = extent_device::DeviceHolder::new(device);
     let options = block_device::Options { max_extent_blocks: MAX_EXTENT_BLOCKS };
     let blocks = match how.read_only {
         true => BlockDevice::open_read_only(device, options)?,

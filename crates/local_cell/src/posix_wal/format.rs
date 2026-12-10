@@ -25,10 +25,10 @@
 use crate::untrusted::Cursor;
 use bincode::Options as _;
 use bucket_cell::layout::{CellId, NewVersion, format_wal_uuid, is_valid_wal_uuid};
+use extent_device::ExtentId;
 use extent_keys::{Aead, KeyId, SALT_LEN, Salt, Secret, TAG_LEN};
-use fprint::TypeFingerprint;
+use formats::TypeFingerprint;
 use serde::{Deserialize, Serialize};
-use storage_device::ExtentId;
 
 /// Frozen format family of the POSIX WAL (`formats/local-wal/1/`).
 pub const FORMAT: formats::Format = formats::Format::new("local wal", 1, 1);

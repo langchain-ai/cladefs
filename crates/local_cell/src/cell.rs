@@ -46,12 +46,12 @@ use bucket_cell::layout::Keys as _;
 use bucket_cell::recovery::{Places, Seal};
 use bucket_cell::trace;
 use bucket_cell::wal::{Rebased, Wal};
+use extent_device::{ExtentId, OtherCell, SealedExtent};
 use extent_frame::segment::{CellId, Chain, Contents, Footer, Location, NewVersion, epoch_of};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use storage_device::{ExtentId, OtherCell, SealedExtent};
 
 pub(crate) mod ephemeral;
 pub use ephemeral::{

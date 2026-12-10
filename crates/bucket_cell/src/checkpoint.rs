@@ -14,10 +14,10 @@ use crate::layout::{self, Keys as _, Location};
 use crate::recovery::Lengths;
 use crate::recovery::State;
 use bincode::Options as _;
+use extent_device::ExtentId;
 #[cfg(feature = "full")]
 use extent_frame::table::Block;
 use extent_frame::table::{self, Entry, TableFooter};
-use storage_device::ExtentId;
 
 pub use extent_frame::table::TABLE_BLOCK;
 

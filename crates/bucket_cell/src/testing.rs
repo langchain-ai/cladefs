@@ -864,7 +864,7 @@ pub const VERSION: u64 = 0xa;
 pub async fn versioned<B: Bucket + 'static>(
     bucket: &Arc<B>,
     cell: CellId,
-    extents: Vec<(storage_device::ExtentId, Vec<u8>)>,
+    extents: Vec<(extent_device::ExtentId, Vec<u8>)>,
 ) -> (crate::writer::Writer<B>, layout::Origin) {
     crate::lifecycle::create(&**bucket, cell, 0).await.unwrap();
     let writer = crate::writer::Writer::open(bucket.clone(), cell, 10, 0).await.unwrap();
@@ -877,7 +877,7 @@ pub async fn versioned<B: Bucket + 'static>(
 /// acknowledged: the segment.
 pub async fn versioned_by<B: Bucket + 'static>(
     writer: &crate::writer::Writer<B>,
-    extents: Vec<(storage_device::ExtentId, Vec<u8>)>,
+    extents: Vec<(extent_device::ExtentId, Vec<u8>)>,
     id: u64,
 ) -> u64 {
     use crate::batch::{Commit, SegmentBuilder};
@@ -1506,7 +1506,7 @@ async fn ring_under(
 /// ([`ring_of`]): what a test reads an extent's data by, as a host serving its cell would.
 pub async fn read<B: Bucket>(
     bucket: &Arc<B>,
-    extent: storage_device::ExtentId,
+    extent: extent_device::ExtentId,
     location: &layout::Location,
 ) -> Result<Vec<u8>, crate::Error> {
     read_under(bucket, extent, location, crate::keys::testing::kms()).await
@@ -1517,7 +1517,7 @@ pub async fn read<B: Bucket>(
 /// [`crate::keys::testing::kms`] (board 13675).
 pub async fn read_under<B: Bucket>(
     bucket: &Arc<B>,
-    extent: storage_device::ExtentId,
+    extent: extent_device::ExtentId,
     location: &layout::Location,
     kms: extent_keys::kms::Shared,
 ) -> Result<Vec<u8>, crate::Error> {

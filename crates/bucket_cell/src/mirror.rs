@@ -1062,7 +1062,7 @@ mod tests {
         sim.served(lifecycle::create(&*bucket2, PARENT, 0)).0.unwrap();
         let writer =
             sim.served(crate::writer::Writer::open(bucket2.clone(), PARENT, 10, 0)).0.unwrap();
-        let extent = storage_device::ExtentId::new(PARENT.id, writer.chain().next_sequence());
+        let extent = extent_device::ExtentId::new(PARENT.id, writer.chain().next_sequence());
         let at = sim
             .served(crate::testing::versioned_by(
                 &writer,
@@ -1263,7 +1263,7 @@ mod tests {
                 sim.served(crate::writer::Writer::open(bucket2.clone(), parent, 10, 0)).0.unwrap();
             let mut last_at = 0;
             for seg in 0..COPIES_AT_ONCE as u64 {
-                let ext = storage_device::ExtentId::new(parent.id, writer.chain().next_sequence());
+                let ext = extent_device::ExtentId::new(parent.id, writer.chain().next_sequence());
                 last_at = sim
                     .served(crate::testing::versioned_by(
                         &writer,
@@ -1363,7 +1363,7 @@ mod tests {
             let (writer_v1, origin_v1) = crate::testing::versioned(
                 &parent_v1,
                 PARENT,
-                vec![(storage_device::ExtentId::new(PARENT.id, 1), b"v1-data".to_vec())],
+                vec![(extent_device::ExtentId::new(PARENT.id, 1), b"v1-data".to_vec())],
             )
             .await;
             writer_v1.checkpoint().await.unwrap();

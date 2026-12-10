@@ -15,7 +15,6 @@ bincode.workspace = true
 event-listener.workspace = true
 extent_frame.workspace = true
 formats.workspace = true
-fprint.workspace = true
 # cladefs: AES-256-XTS, which an encrypted cell's raw files are encrypted with (TASK-411.5).
 extent_keys.workspace = true
 bucket_cell.workspace = true
@@ -27,7 +26,7 @@ rand.workspace = true
 rapidhash.workspace = true
 serde.workspace = true
 shuttle = { workspace = true, optional = true }
-storage_device.workspace = true
+extent_device.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 

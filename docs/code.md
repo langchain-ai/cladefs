@@ -10,21 +10,17 @@ Code falls into three kinds:
 - stand-ins for what exists only inside Fuchsia's build;
 - cladefs's own code.
 
-All of it lives under `crates/`. Code copied, ported or excerpted from Fuchsia
-follows the revision in the root `Cargo.toml`'s
-`workspace.metadata.fuchsia.commit`.
+All of it lives under `crates/`.
 
 ## Fuchsia, copied
 
-Only `crates/storage_device` remains copied from Fuchsia (Fxfs, `fxfs-posix`, `cladefs_fuse`,
-`storage_units`, `fuchsia-async`, and `fuchsia-sync` were removed when cladefs moved completely to
-XFS on its custom DAX block device, `hotbed question 673`).
-
-Each crate's `Cargo.toml` cites the Fuchsia directory it is copied from. Files that deviate say how
-in their leading comment:
-
-- `storage_device` has no `FileBackedDevice` and no Fuchsia runtime dependencies: cladefs has its
-  own `OpenCellDevice` (in `crates/cladefs_fs`) and internal sync primitives.
+No verbatim copied Fuchsia crates remain. The last four (`storage_device`, `storage_xts`,
+`fprint`, and `fprint-macros`) were replaced by `extent_device`, `formats::fingerprint` +
+`formats_macros` (cladefs-owned adaptations that retain The Fuchsia Authors' BSD-3-Clause
+copyright notice alongside cladefs's), and fresh IEEE 1619-2007 AES-256-XTS in
+`extent_keys::xts` (Fxfs, `fxfs-posix`, `cladefs_fuse`, `storage_units`, `fuchsia-async`, and
+`fuchsia-sync` were removed earlier when cladefs moved to XFS on its custom DAX block device,
+`hotbed question 673`).
 
 ## `crates/cladefs/src/slabs.rs`: physical memory
 
@@ -254,13 +250,6 @@ suites' `unsupported` check pins deduplication's and `MAP_SYNC`'s):
   shrunk under the guest's memory pressure; its cached records and its page
   cache are.
 
-## Updating from upstream
+## Formatting
 
-`scripts/upstream-changes.py REVISION` lists the files whose cited upstream
-sources changed between the recorded revision and `REVISION` in a Fuchsia
-checkout (`$FUCHSIA`, by default `~/src/fuchsia`); `--diff` prints the
-changes. Bring them over, then record `REVISION` in `Cargo.toml`.
-`--check` checks that every cited source exists at the recorded revision.
-
-Formatting: run `rustfmt` on the files you change. `cargo fmt` would also
-reformat the files copied from Fuchsia, which keep upstream's formatting.
+All workspace crates are cladefs-formatted (`cargo fmt` / `bazel build --config=rustfmt //crates/...`).

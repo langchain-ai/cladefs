@@ -8,13 +8,13 @@ use crate::dir::Dir;
 use anyhow::{Context as _, Error, anyhow, ensure};
 use base32_id::Padded;
 use bucket_cell::cell::Kind;
+use extent_device::ExtentId;
 use extent_frame::segment::CellId;
 #[cfg(test)]
 use extent_frame::segment::Contents;
 use extent_frame::segment::Location;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
-use storage_device::ExtentId;
 
 /// The first line of a cell's description: its format. cladefs: 6 names the bucket a host's cell
 /// keeps its cells in (TASK-165.6); 7 places an extent whose data is in the bucket by its

@@ -16,7 +16,7 @@ filegroup(
 
 _COMMON_DEPS = [
     "//crates/formats",
-    "//crates/storage_device",
+    "//crates/extent_device",
 ]
 
 cladefs_rust_library(

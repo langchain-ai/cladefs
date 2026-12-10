@@ -8,6 +8,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+formats_macros.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

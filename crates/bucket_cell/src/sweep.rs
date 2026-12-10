@@ -795,12 +795,12 @@ mod tests {
     use crate::object_bucket::ObjectBucket;
     use crate::testing::{Direct, Fault, SimBucket};
     use crate::{Writer, lifecycle};
+    use extent_device::ExtentId;
     use futures::executor::block_on;
     use rand::{RngExt as _, SeedableRng as _};
     use std::cell::RefCell;
     use std::collections::{BTreeMap, BTreeSet};
     use std::task::{Context, Poll};
-    use storage_device::ExtentId;
 
     /// A minute: longer than any pass of these tests.
     const LEASE: u64 = 60_000;

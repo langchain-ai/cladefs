@@ -16,13 +16,13 @@ use bucket_cell::keys::CachingKms;
 use bucket_cell::layout::Keys as _;
 use bucket_cell::layout::{CellId, Location};
 use bucket_cell::object_bucket::{ObjectBucket, Request};
+use extent_device::ExtentId;
 use extent_frame::PART;
 use extent_keys::Secret;
 use extent_keys::kms::master::MasterKeys;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use storage_device::ExtentId;
 
 struct CountingAlloc;
 

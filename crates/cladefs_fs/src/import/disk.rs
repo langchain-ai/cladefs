@@ -1140,7 +1140,7 @@ impl DiskImporter {
     /// Materializes the resolved filesystem and streams its non-zero 4 KiB blocks sparsely into
     /// `device` as a `block_device::BlockDevice` (with `max_extent_blocks: 512`), committing
     /// atomically in one root flush.
-    pub fn write_to_device(mut self, device: storage_device::DeviceHolder) -> Result<(), Error> {
+    pub fn write_to_device(mut self, device: extent_device::DeviceHolder) -> Result<(), Error> {
         #[cfg(not(all(target_os = "linux", not(madsim))))]
         {
             let _ = (&mut self, device);
@@ -2666,7 +2666,7 @@ fn open_spill_file<'a>(
 fn stream_sparse_image_to_block_device(
     image_path: &Path,
     disk_size: u64,
-    device: storage_device::DeviceHolder,
+    device: extent_device::DeviceHolder,
 ) -> anyhow::Result<()> {
     use std::os::fd::AsRawFd as _;
 
@@ -3486,7 +3486,7 @@ mod tests {
                 stream_sparse_image_to_block_device(
                     &fifo,
                     MIN_EXT4_BYTES,
-                    storage_device::DeviceHolder::new(dev),
+                    extent_device::DeviceHolder::new(dev),
                 )
                 .unwrap_err(),
             );
@@ -3595,7 +3595,7 @@ mod tests {
         );
         let dev = crate::storage::OpenCellDevice::new(std::sync::Arc::clone(&cell), None).unwrap();
         let blocks = block_device::BlockDevice::open(
-            storage_device::DeviceHolder::new(dev),
+            extent_device::DeviceHolder::new(dev),
             block_device::Options { max_extent_blocks: DISK_MAX_EXTENT_BLOCKS },
         )
         .unwrap();
@@ -3639,7 +3639,7 @@ mod tests {
         rt: &tokio::runtime::Runtime,
         cell_dir: &Path,
         out_path: &Path,
-    ) -> (u64, u64, Vec<storage_device::ExtentId>) {
+    ) -> (u64, u64, Vec<extent_device::ExtentId>) {
         let cell =
             std::sync::Arc::new(rt.block_on(cladefs_core::OpenCell::open(cell_dir)).unwrap());
         let info = cell.info().unwrap();
@@ -3651,7 +3651,7 @@ mod tests {
         );
         let device = crate::storage::OpenCellDevice::new(cell, None).unwrap();
         let blocks = block_device::BlockDevice::open(
-            storage_device::DeviceHolder::new(device),
+            extent_device::DeviceHolder::new(device),
             block_device::Options { max_extent_blocks: DISK_MAX_EXTENT_BLOCKS },
         )
         .unwrap();
@@ -4114,7 +4114,7 @@ mod tests {
         let cell = rt.block_on(cladefs_core::OpenCell::open(&cell_larger)).unwrap();
         let device = crate::storage::OpenCellDevice::new(std::sync::Arc::new(cell), None).unwrap();
         let blocks = block_device::BlockDevice::open(
-            storage_device::DeviceHolder::new(device),
+            extent_device::DeviceHolder::new(device),
             block_device::Options { max_extent_blocks: DISK_MAX_EXTENT_BLOCKS },
         )
         .unwrap();

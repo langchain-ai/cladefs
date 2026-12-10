@@ -20,10 +20,10 @@ use cladefs_wasm::{
     CladefsCell, GatewayBucketKms, MemoryPartCache, classify_key, decode_kernel_snapshot_header,
     inspect_head, validate_head_transition,
 };
+use extent_device::ExtentId;
 use extent_keys::kms::master::MasterKeys;
 use futures::executor::block_on;
 use std::sync::Arc;
-use storage_device::ExtentId;
 
 const MASTER_HEX: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
@@ -496,7 +496,7 @@ fn gateway_classify_key_and_inspect_head_enforce_immutability_and_bounds() {
 #[test]
 fn review_514_regression_checks_fast_wal_default_tenant_fork_lifecycle_and_device_contracts() {
     use cladefs_wasm::{PartCache as _, verify_head_kek};
-    use storage_device::{Device as _, WriteFlags, WriteOptions};
+    use extent_device::{Device as _, WriteFlags, WriteOptions};
 
     let (bucket, master) = init_bucket();
     let gw_kms = GatewayBucketKms::new(bucket.clone(), master);
@@ -1374,7 +1374,7 @@ fn validate_head_transition_protects_owner_deks_and_inherited_deks() {
 #[test]
 fn board_16406_read_only_open_walks_layout_39_segments_acknowledged_by_get() {
     use bucket_cell::batch::{Commit, SegmentBuilder};
-    use storage_device::Device as _;
+    use extent_device::Device as _;
 
     // 1. Create a valid `Kind::Disk` cell on layout 38 and write initial data, then upgrade the
     //    bucket's storage ratchet to layout 39 (`STORAGE_EPOCH_STATES`).

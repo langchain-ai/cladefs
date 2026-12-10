@@ -223,5 +223,5 @@ export function Ref({ id, open = false }: { id: AnchorId; open?: boolean }) {
 
 /** An anchor's origin before the index has loaded, from where its file is. */
 function originGuess(path: string): Origin {
-  return /^crates\/(fxfs|storage_device|fuchsia|zx|fidl)/.test(path) ? "fuchsia" : "cladefs";
+  return /^crates\/(fxfs|fuchsia|zx|fidl)/.test(path) ? "fuchsia" : "cladefs";
 }

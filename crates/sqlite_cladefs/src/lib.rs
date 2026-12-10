@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 //! cladefs's own: a SQLite database kept straight on an extent device, with no filesystem between
-//! (TASK-296): a [`Database`] on a `storage_device::Device`, the interface Fxfs keeps itself on,
+//! (TASK-296): a [`Database`] on a `extent_device::Device`, the interface Fxfs keeps itself on,
 //! registered as a SQLite VFS ([`register`]).
 //!
 //! A SQLite cell holds one database, whose file is the cell's block device (`block_device`),

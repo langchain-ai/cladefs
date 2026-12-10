@@ -31,7 +31,7 @@ fn write_and_free(url: &str, cell: bucket_cell::layout::CellId) {
     use bucket_cell::Writer;
     use bucket_cell::batch::{Commit, SegmentBuilder};
     use bucket_cell::object_bucket::ObjectBucket;
-    use storage_device::ExtentId;
+    use extent_device::ExtentId;
     futures::executor::block_on(async {
         let bucket = Arc::new(ObjectBucket::from_url(url).unwrap());
         let kms = host_kms(&bucket);
@@ -845,7 +845,7 @@ fn bucket_b_commands_stay_on_b_and_collect_copies_locally() {
     use bucket_cell::layout::{CellId, NewVersion, Origin};
     use bucket_cell::object_bucket::{ObjectBucket, Registered};
     use bucket_cell::s3_server::{BUCKET, S3Server};
-    use storage_device::ExtentId;
+    use extent_device::ExtentId;
 
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     let (server_a, server_b, url_a, url_b, p, c_live, c_del, d_live, p_objects_before, ref_in_a) =
@@ -1092,7 +1092,7 @@ fn collect_with_own_on_bucket_2_reads_shredded_tenants_from_root_bucket_1() {
     use bucket_cell::object_bucket::{ObjectBucket, Registered};
     use bucket_cell::s3_server::{BUCKET, S3Server};
     use bucket_cell::writer::Writer;
-    use storage_device::ExtentId;
+    use extent_device::ExtentId;
 
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     runtime.block_on(async {

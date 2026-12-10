@@ -17,9 +17,7 @@ filegroup(
 _COMMON_DEPS = [
     "//crates/base32_id",
     "//crates/formats",
-    "//crates/fprint",
     "//crates/node_local",
-    "//crates/storage_xts",
 ]
 
 cladefs_rust_library(
@@ -40,7 +38,6 @@ cladefs_rust_library(
     deps = [
         "//crates/base32_id",
         "//crates/formats",
-        "//crates/fprint",
         "@crates//:serde",
         "@crates//:thiserror",
     ],
@@ -56,14 +53,11 @@ cladefs_rust_library(
     deps = [
         "//crates/base32_id",
         "//crates/formats",
-        "//crates/fprint",
-        "//crates/storage_xts",
         "@crates//:aes",
         "@crates//:getrandom-0.4.3",
         "@crates//:serde",
         "@crates//:sha2",
         "@crates//:thiserror",
-        "@crates//:zerocopy",
         "@crates//:zeroize",
     ],
 )

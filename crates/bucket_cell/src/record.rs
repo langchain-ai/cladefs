@@ -10,7 +10,7 @@
 
 use crate::Error;
 use crate::layout::{Head, Origin};
-use fprint::TypeFingerprint;
+use formats::TypeFingerprint;
 use serde::{Deserialize, Serialize};
 
 /// What made a cell, and so what it is.

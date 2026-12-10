@@ -18,11 +18,11 @@ use cladefs_core::error::{Error, Result};
 use cladefs_core::host_cell::{self, Opened};
 use cladefs_core::open_cell::{OpenCell, Opening, release};
 pub use device::OpenCellDevice;
+use extent_device::DeviceHolder;
+use extent_device::fake_device::FakeDevice;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
-use storage_device::DeviceHolder;
-use storage_device::fake_device::FakeDevice;
 
 /// The storage a filesystem lives on.
 ///

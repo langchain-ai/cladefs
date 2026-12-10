@@ -35,6 +35,7 @@ use bucket_cell::lifecycle::{self, PromoteKeys, Promoted};
 use bucket_cell::object_bucket::RoutedBucket;
 use cladefs_core::Errno;
 use cladefs_core::ephemeral_host;
+use extent_device::ExtentId;
 use local_cell::upload::{self, Failure};
 use local_cell::{Dir as _, HostDir, LocalCell};
 use std::collections::{BTreeSet, HashMap, VecDeque};
@@ -42,7 +43,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use storage_device::ExtentId;
 use tokio::sync::watch;
 use tonic::Status;
 

@@ -44,7 +44,13 @@ def git(directory, *args, check=True):
 
 def recorded_commit():
     with open(ROOT / "Cargo.toml", "rb") as manifest:
-        return tomllib.load(manifest)["workspace"]["metadata"]["fuchsia"]["commit"]
+        return (
+            tomllib.load(manifest)
+            .get("workspace", {})
+            .get("metadata", {})
+            .get("fuchsia", {})
+            .get("commit")
+        )
 
 
 def leading_comment(path, marker):
@@ -103,6 +109,13 @@ def main():
 
     commit = recorded_commit()
     cited = citations()
+    if not commit:
+        if cited:
+            sys.exit(
+                "workspace.metadata.fuchsia.commit is missing from Cargo.toml, "
+                f"but {len(cited)} file(s) still cite upstream Fuchsia paths"
+            )
+        return 0
     if args.check:
         return check(cited, commit)
 

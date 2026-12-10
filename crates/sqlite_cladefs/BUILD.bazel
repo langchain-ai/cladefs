@@ -16,7 +16,7 @@ filegroup(
 
 _PROD_DEPS = [
     "//crates/block_device",
-    "//crates/storage_device",
+    "//crates/extent_device",
 ] + select({
     "@platforms//os:linux": [
         "//crates/base32_id",
@@ -28,7 +28,7 @@ _PROD_DEPS = [
 
 _TEST_LIB_DEPS = [
     "//crates/block_device:block_device_testing",
-    "//crates/storage_device",
+    "//crates/extent_device",
 ] + select({
     "@platforms//os:linux": [
         "//crates/base32_id",
@@ -89,7 +89,7 @@ _TEST_DEPS = [
     "//crates/extent_frame:extent_frame_testing",
     "//crates/extent_keys:extent_keys_testing",
     "//crates/local_cell:local_cell_testing",
-    "//crates/storage_device",
+    "//crates/extent_device",
 ] + all_crate_deps(normal = True, normal_dev = True)
 
 cladefs_rust_test(
@@ -141,7 +141,7 @@ _EXAMPLE_DEPS = [
     "//crates/bucket_cell",
     "//crates/cladefs",
     "//crates/local_cell",
-    "//crates/storage_device",
+    "//crates/extent_device",
 ] + all_crate_deps(normal = True, normal_dev = True)
 
 [

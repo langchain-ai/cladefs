@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! cladefs: a cell the daemon serves as a device (`storage_device::Device`), the interface a
+//! cladefs: a cell the daemon serves as a device (`extent_device::Device`), the interface a
 //! filesystem keeps itself on: for what keeps itself on the host's daemon from outside a VM, as a
 //! SQLite cell does (crates/sqlite_cladefs, TASK-300). Its reads of sealed extents are the
 //! daemon's, from its cache, which every cell and VM it serves shares; its writes, frees and
@@ -13,9 +13,9 @@ use crate::CellClient;
 use anyhow::{Context as _, Error, ensure};
 use async_trait::async_trait;
 use cladefs_core::{Commit, VolatileSlice, VolatileSliceMut, WriteBarriers};
+use extent_device::buffer::{BufferFuture, BufferRef, MutableBufferRef, TransferBudget};
+use extent_device::{Device, ExtentId, WriteFlags, WriteOptions};
 use std::sync::Arc;
-use storage_device::buffer::{BufferFuture, BufferRef, MutableBufferRef, TransferBudget};
-use storage_device::{Device, ExtentId, WriteFlags, WriteOptions};
 
 /// The most bytes of transfer buffers alive at once.
 const TRANSFER_BUDGET: usize = 32 << 20;

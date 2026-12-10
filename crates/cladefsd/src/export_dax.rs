@@ -355,7 +355,7 @@ impl InProcessDaxState {
     fn try_map_arena_extent(
         &self,
         pins: &mut PinTable,
-        extent: storage_device::ExtentId,
+        extent: extent_device::ExtentId,
         ext_off: u64,
         disk_at: u64,
         len: u64,

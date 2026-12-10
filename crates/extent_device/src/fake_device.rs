@@ -1,15 +1,16 @@
 // Copyright 2021 The Fuchsia Authors. All rights reserved.
+// Copyright 2026 The cladefs Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-// cladefs: Fuchsia's fake device is a range of memory. This one is an extent store in memory
-// (backlog doc-4): it holds extents by ID, each as long as its furthest write, written once (until
-// the next barrier seals them) and only by their cell, frees them, and simulates a crash by undoing any of what happened
-// since the last barrier (writes and frees). It can record such crashes at random barriers
-// (`Crashes`), and count the round trips its reads would take to a store answering from afar
-// (`RoundTrips`). Unless told to be calm (`FakeDevice::calm`), it is as awkward as a store
-// (`Awkward`): its numbers start large and its floor jumps, and its requests take turns of the
-// executor to answer, in no order but what barriers keep.
+//! In-memory extent-store [`FakeDevice`] for tests (backlog doc-4): holds extents by ID, each as
+//! long as its furthest write, written once (until the next barrier seals them) and only by their
+//! cell, frees them, and simulates a crash by undoing everything since the last barrier (writes
+//! and frees). It can record such crashes at random barriers (`Crashes`), and count the round
+//! trips its reads would take to a store answering from afar (`RoundTrips`). Unless told to be
+//! calm (`FakeDevice::calm`), it is as awkward as a store (`Awkward`): its numbers start large
+//! and its floor jumps, and its requests take turns of the executor to answer, in no order but
+//! what barriers keep.
 
 use crate::Mutex;
 use crate::buffer::{BufferFuture, BufferRef, MutableBufferRef, TransferBudget};
@@ -32,10 +33,6 @@ pub enum Op {
     Free,
     /// cladefs: the barrier after a write with `POST_BARRIER`, which a flush would otherwise be.
     PostBarrier,
-}
-
-pub trait Observer: Send + Sync {
-    fn barrier(&self) {}
 }
 
 /// The cell of a fake device's extents, unless it is given another.
@@ -513,7 +510,9 @@ const EPOCH_SHIFT: u32 = 40;
 /// for each device a process makes, so that a test run alone, as nextest runs each, sees the same
 /// device, and a run with another seed other devices.
 fn next_seed() -> u64 {
+    // Process-wide test seed counter (fake_device is outside the madsim daemon simulation).
     static FIRST: OnceLock<u64> = OnceLock::new();
+    // Process-wide test device counter (fake_device is outside the madsim daemon simulation).
     static DEVICES: AtomicU64 = AtomicU64::new(0);
     let first = FIRST.get_or_init(|| {
         std::env::var("CLADEFS_DEVICE_SEED").map_or(0, |seed| seed.parse().expect("a seed"))
@@ -592,8 +591,6 @@ pub struct FakeDevice {
     /// cladefs: what each write waits for first, if anything (`FakeDevice::set_write_hook`).
     write_hook: Option<WriteHook>,
     read_only: AtomicBool,
-    poisoned: AtomicBool,
-    observer: Option<Box<dyn Observer>>,
     crashes: Option<Arc<Crashes>>,
     /// cladefs: what `Device::sequence_floor` says, which its test may change.
     sequence_floor: Arc<AtomicU64>,
@@ -657,8 +654,6 @@ impl FakeDevice {
             operation_closure: Box::new(|_: Op| Ok(())),
             write_hook: None,
             read_only: AtomicBool::new(false),
-            poisoned: AtomicBool::new(false),
-            observer: None,
             crashes: None,
             sequence_floor: Arc::default(),
             frees_held_by: None,
@@ -787,10 +782,6 @@ impl FakeDevice {
         self.write_hook = Some(Box::new(hook));
     }
 
-    pub fn set_observer(&mut self, observer: Box<dyn Observer>) {
-        self.observer = Some(observer);
-    }
-
     /// Sets a callback that will run at the beginning of read, write, flush and free which will
     /// forward any errors, and proceed on Ok().
     pub fn set_op_callback(
@@ -798,18 +789,6 @@ impl FakeDevice {
         cb: impl Fn(Op) -> Result<(), Error> + Send + Sync + 'static,
     ) {
         self.operation_closure = Box::new(cb);
-    }
-
-    /// Creates a fake device from a `Vec`, which becomes the contents of extent 0 of cell 0. The
-    /// device holds as much as the `Vec`.
-    pub fn from_vec(data: Vec<u8>, block_size: u32) -> Self {
-        let capacity = data.len() as u64;
-        let inner = Inner {
-            extents: HashMap::from([(ExtentId::default(), data)]),
-            stored: capacity,
-            ..Default::default()
-        };
-        Self::with_inner(inner, capacity, block_size)
     }
 
     /// cladefs: a calm device of `cell` holding what this one does, sealed.
@@ -1020,9 +999,6 @@ impl Device for FakeDevice {
 
         if write_opts.flags.contains(WriteFlags::PRE_BARRIER) {
             self.pre_barriers.fetch_add(1, Ordering::Relaxed);
-            if let Some(observer) = &self.observer {
-                observer.barrier();
-            }
             self.barrier(&mut inner);
         }
 
@@ -1251,29 +1227,12 @@ impl Device for FakeDevice {
     /// and an extent whose free is undone holds what it did.
     fn discard_random_since_last_flush(&self) -> Result<(), Error> {
         let mut inner = self.inner.lock();
-        log::info!("Discarding from {} changes", inner.since_barrier.len());
-        let discarded = if self.atomic_commits {
-            inner.discard_all(self.allocator.block_size())
+        if self.atomic_commits {
+            inner.discard_all(self.allocator.block_size());
         } else {
-            inner.discard_random(&mut rand::rng(), self.allocator.block_size())
-        };
-        log::info!("Discarded {discarded:?}");
-        Ok(())
-    }
-
-    /// Sets the poisoned state for the device. A poisoned device will panic the thread that
-    /// performs Drop on it.
-    fn poison(&self) -> Result<(), Error> {
-        self.poisoned.store(true, Ordering::Relaxed);
-        Ok(())
-    }
-}
-
-impl Drop for FakeDevice {
-    fn drop(&mut self) {
-        if self.poisoned.load(Ordering::Relaxed) {
-            panic!("This device was poisoned to crash whomever is holding a reference here.");
+            inner.discard_random(&mut rand::rng(), self.allocator.block_size());
         }
+        Ok(())
     }
 }
 
@@ -1831,12 +1790,12 @@ mod tests {
                 rand::fill(&mut data[..]);
                 // Ensure that barriers work with overwrites.
                 let indices = [1, 2, 3, 4, 3, 5, 6];
-                for i in 0..indices.len() {
+                for (i, &index) in indices.iter().enumerate() {
                     let mut buffer = device.allocate_buffer(TEST_DEVICE_BLOCK_SIZE).await;
                     if i == 2 || i == 5 {
                         buffer.copy_from_slice(
-                            &data[indices[i] * TEST_DEVICE_BLOCK_SIZE
-                                ..indices[i] * TEST_DEVICE_BLOCK_SIZE + TEST_DEVICE_BLOCK_SIZE],
+                            &data[index * TEST_DEVICE_BLOCK_SIZE
+                                ..index * TEST_DEVICE_BLOCK_SIZE + TEST_DEVICE_BLOCK_SIZE],
                         );
                         device
                             .write_with_opts(
@@ -1852,8 +1811,8 @@ mod tests {
                             .expect("Failed to write to FakeDevice");
                     } else {
                         buffer.copy_from_slice(
-                            &data[indices[i] * TEST_DEVICE_BLOCK_SIZE
-                                ..indices[i] * TEST_DEVICE_BLOCK_SIZE + TEST_DEVICE_BLOCK_SIZE],
+                            &data[index * TEST_DEVICE_BLOCK_SIZE
+                                ..index * TEST_DEVICE_BLOCK_SIZE + TEST_DEVICE_BLOCK_SIZE],
                         );
                         device
                             .write_with_opts(
@@ -1890,13 +1849,13 @@ mod tests {
                             discard = true;
                         }
                     } else if i < 5 {
-                        if discard == true {
+                        if discard {
                             assert_ne!(expected_data, &read_data[..]);
                             discard_2 = true;
                         } else if expected_data != &read_data[..] {
                             discard_2 = true;
                         }
-                    } else if discard_2 == true {
+                    } else if discard_2 {
                         assert_ne!(expected_data, &read_data[..]);
                     }
                 }

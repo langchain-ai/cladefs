@@ -33,7 +33,7 @@ use crate::bucket::{self, Bucket, Created};
 #[cfg(feature = "full")]
 use crate::{Error, identity, layout};
 #[cfg(feature = "full")]
-use fprint::TypeFingerprint;
+use formats::TypeFingerprint;
 #[cfg(feature = "full")]
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "full")]

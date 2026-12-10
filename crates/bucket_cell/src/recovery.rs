@@ -27,16 +27,16 @@ use crate::bucket::{self, Bucket, BucketFuture, ByteRange, Meta};
 use crate::keys::Ring;
 use crate::layout::{self, CellId, Contents, Footer, Head, Keys as _, Location, Origin};
 use crate::{Error, head, object};
+use extent_device::ExtentId;
 use extent_frame::spent::Spent;
 use extent_frame::table::TableFooter;
-use fprint::TypeFingerprint;
+use formats::TypeFingerprint;
 use futures::future::{FutureExt as _, Shared};
 use futures::{StreamExt as _, TryStreamExt as _};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, Weak};
-use storage_device::ExtentId;
 
 /// What a cell holds as of a segment: where its extents are, `P`, and the rest of its state. One
 /// replay makes it, [`State::apply`], whoever reads the cell's history: its recovery, so its

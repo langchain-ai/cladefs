@@ -13,12 +13,11 @@ bincode.workspace = true
 crc-fast = { workspace = true, optional = true }
 extent_keys = { path = "../extent_keys", default-features = false }
 formats.workspace = true
-fprint.workspace = true
 # cladefs: the zstd level an embedder gives, over the process's (`node_local::env`, board 13471).
 node_local = { workspace = true, optional = true }
 ruzstd = { workspace = true, optional = true }
 serde.workspace = true
-storage_device = { path = "../storage_device", default-features = false }
+extent_device = { path = "../extent_device", default-features = false }
 thiserror.workspace = true
 zstd = { workspace = true, optional = true }
 

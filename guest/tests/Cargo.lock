@@ -714,16 +714,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "bit-vec"
-version = "0.10.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5727b15fa97d4f4fee0a3b7c3d550ed0269f54329207b86388de918604e31269"
-dependencies = [
- "borsh",
- "serde",
-]
-
-[[package]]
 name = "bitflags"
 version = "1.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -761,35 +751,11 @@ name = "block_device"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "extent_device",
  "formats",
  "futures",
  "log",
- "storage_device",
  "thiserror",
-]
-
-[[package]]
-name = "borsh"
-version = "1.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "553c5d846a6ba5150c65e3b1b8ec073bcf1abc20f9b7220de384a4443ea4e20a"
-dependencies = [
- "borsh-derive",
- "bytes",
- "cfg_aliases",
-]
-
-[[package]]
-name = "borsh-derive"
-version = "1.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "12cdfe656708a01f89b451a7d36466e6fe6c414de0aa18fc54f864f6f9ca9f56"
-dependencies = [
- "once_cell",
- "proc-macro-crate",
- "proc-macro2",
- "quote",
- "syn 3.0.6",
 ]
 
 [[package]]
@@ -804,11 +770,11 @@ dependencies = [
  "chrono",
  "cladefs_config",
  "crc-fast",
+ "extent_device",
  "extent_frame",
  "extent_keys",
  "fail",
  "formats",
- "fprint",
  "futures",
  "gcs_proto",
  "getrandom 0.2.17",
@@ -834,7 +800,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.0",
- "storage_device",
  "thiserror",
  "url",
 ]
@@ -974,6 +939,7 @@ dependencies = [
  "bucket_cell",
  "cladefs_config",
  "event-listener",
+ "extent_device",
  "extent_frame",
  "extent_keys",
  "fail",
@@ -992,7 +958,6 @@ dependencies = [
  "serde_json",
  "siphasher",
  "smallvec",
- "storage_device",
  "thiserror",
  "url",
  "zerocopy",
@@ -1010,6 +975,7 @@ dependencies = [
  "bucket_cell",
  "cladefs_core",
  "event-listener",
+ "extent_device",
  "extent_frame",
  "fail",
  "flate2",
@@ -1022,7 +988,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.0",
- "storage_device",
  "tar",
 ]
 
@@ -1048,6 +1013,7 @@ dependencies = [
  "bucket_cell",
  "cladefs_core",
  "event-listener",
+ "extent_device",
  "fail",
  "futures",
  "host_fs",
@@ -1057,7 +1023,6 @@ dependencies = [
  "rand 0.10.3",
  "serde",
  "serde_json",
- "storage_device",
  "zerocopy",
 ]
 
@@ -1077,6 +1042,7 @@ dependencies = [
  "cladefs_proto",
  "cladefs_wire",
  "event-listener",
+ "extent_device",
  "extent_frame",
  "extent_keys",
  "fail",
@@ -1106,7 +1072,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.0",
- "storage_device",
  "tokio-stream",
  "tonic-health",
  "tower",
@@ -1460,18 +1425,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "extent_device"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "bitflags 2.13.2",
+ "event-listener",
+ "formats",
+ "futures",
+ "rand 0.10.3",
+ "serde",
+ "thiserror",
+]
+
+[[package]]
 name = "extent_frame"
 version = "0.1.0"
 dependencies = [
  "base32_id",
  "bincode",
  "crc-fast",
+ "extent_device",
  "extent_keys",
  "formats",
- "fprint",
  "node_local",
  "serde",
- "storage_device",
  "thiserror",
  "zstd",
 ]
@@ -1490,7 +1469,6 @@ dependencies = [
  "bytes",
  "crc-fast",
  "formats",
- "fprint",
  "futures",
  "libc",
  "node_local",
@@ -1499,12 +1477,10 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.0",
- "storage_xts",
  "tempfile",
  "thiserror",
  "tokio",
  "url",
- "zerocopy",
  "zeroize",
 ]
 
@@ -1600,19 +1576,12 @@ dependencies = [
 name = "formats"
 version = "0.1.0"
 dependencies = [
+ "formats_macros",
  "thiserror",
 ]
 
 [[package]]
-name = "fprint"
-version = "0.1.0"
-dependencies = [
- "bit-vec",
- "fprint-macros",
-]
-
-[[package]]
-name = "fprint-macros"
+name = "formats_macros"
 version = "0.1.0"
 dependencies = [
  "proc-macro2",
@@ -2404,11 +2373,11 @@ dependencies = [
  "bincode",
  "bucket_cell",
  "event-listener",
+ "extent_device",
  "extent_frame",
  "extent_keys",
  "fail",
  "formats",
- "fprint",
  "futures",
  "host_fs",
  "libc",
@@ -2418,7 +2387,6 @@ dependencies = [
  "rand 0.10.3",
  "rapidhash",
  "serde",
- "storage_device",
  "thiserror",
 ]
 
@@ -4002,37 +3970,6 @@ name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
-
-[[package]]
-name = "static_assertions"
-version = "1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
-
-[[package]]
-name = "storage_device"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "bitflags 2.13.2",
- "event-listener",
- "fprint",
- "futures",
- "log",
- "rand 0.10.3",
- "serde",
- "thiserror",
-]
-
-[[package]]
-name = "storage_xts"
-version = "0.1.0"
-dependencies = [
- "cipher",
- "static_assertions",
- "zerocopy",
-]
 
 [[package]]
 name = "str_stack"

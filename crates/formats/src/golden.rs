@@ -10,7 +10,7 @@
 //! - `<case>.txt`: what it decodes into, as that version's types render it (`{:#?}`), which
 //!   never changes, as those types never do;
 //! - `fingerprint`, for a family serialized by serde: that version's types' layout
-//!   (`fprint::TypeFingerprint`), so that editing a frozen type fails.
+//!   (`formats::TypeFingerprint`), so that editing a frozen type fails.
 //!
 //! [`check`] runs it. Cases are written once, by the build whose version they are, when
 //! `CLADEFS_FORMATS_WRITE=1` and they are missing; never rewritten. `scripts/format-freeze.py`
@@ -43,7 +43,7 @@ pub trait Family {
     fn read(case: &str, bytes: &[u8]) -> Result<(), String>;
 
     /// The layout of `version`'s types, for a family serialized by serde: their
-    /// `fprint::TypeFingerprint`s, joined. None for one encoded by hand.
+    /// `formats::TypeFingerprint`s, joined. None for one encoded by hand.
     fn fingerprint(version: u32) -> Option<String> {
         let _ = version;
         None

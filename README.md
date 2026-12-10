@@ -263,7 +263,7 @@ covers `/dev/userfaultfd` access, operating `cladefsd`, and integrating a VM man
 | `crates/local_cell`, `crates/bucket_cell` | An extent store on local disk, and cells in the bucket (including `cladefs-gc`). |
 | `crates/virtio_extent` | The extent store device, transport-independent, for a VMM to host. |
 | `crates/sqlite_cladefs`, `crates/block_device` | SQLite over a block device kept on extents, and the block device itself (for disk, SQLite, and VM memory-image cells). |
-| `crates/` (the rest) | Shared libraries (`storage_device`, `storage_xts`, `fprint`, `extent_frame`, `extent_keys`, `formats`, `libmachine`, etc.; [docs/code.md](docs/code.md)). |
+| `crates/` (the rest) | Shared libraries (`extent_device`, `extent_frame`, `extent_keys`, `formats`, `formats_macros`, `libmachine`, etc.; [docs/code.md](docs/code.md)). |
 | `guest/` | The guest kernel's `virtio_extent` driver, kernel patches, and the KVM guest tests. |
 | `vendor/firecracker` | cladefs's Firecracker, a submodule. |
 | `go/` | Go clients of the daemon's APIs. |

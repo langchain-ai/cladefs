@@ -31,7 +31,7 @@ _EXAMPLE_DEPS = [
     "//crates/extent_keys:extent_keys_testing",
     "//crates/host_fs",
     "//crates/local_cell:local_cell_unkept",
-    "//crates/storage_device",
+    "//crates/extent_device",
 ] + all_crate_deps(normal = True, normal_dev = True)
 
 _EXAMPLE_PROC_MACRO_DEPS = all_crate_deps(proc_macro = True, proc_macro_dev = True)

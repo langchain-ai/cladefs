@@ -35,11 +35,11 @@ use crate::format::{
 };
 use crate::window::{Contents, Extents};
 use anyhow::{Context as _, Error, ensure};
+use extent_device::{Device, ExtentId, WriteFlags, WriteOptions};
 use futures::StreamExt as _;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 use std::sync::Arc;
-use storage_device::{Device, ExtentId, WriteFlags, WriteOptions};
 
 /// The reads a lookup of many nodes keeps in flight.
 const READS_IN_FLIGHT: usize = 32;
@@ -1066,7 +1066,7 @@ impl Pages {
         }
 
         let is_no_extent = |err: &Error| {
-            err.chain().any(|cause| cause.downcast_ref::<storage_device::NoExtent>().is_some())
+            err.chain().any(|cause| cause.downcast_ref::<extent_device::NoExtent>().is_some())
         };
 
         async fn read_children(
@@ -4084,11 +4084,11 @@ pub(crate) enum Failure {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use extent_device::fake_device::{FakeDevice, Op};
     use futures::executor::block_on;
     use rand::{Rng as _, RngExt as _, SeedableRng as _};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use storage_device::fake_device::{FakeDevice, Op};
 
     const BLOCK: usize = 512;
 
@@ -4143,7 +4143,7 @@ mod tests {
             let next = &mut self.next;
             let mint = || {
                 *next += 1;
-                Ok(ExtentId::new(storage_device::fake_device::DEFAULT_CELL, *next))
+                Ok(ExtentId::new(extent_device::fake_device::DEFAULT_CELL, *next))
             };
             let plan = block_on(self.pages.plan(
                 &self.device,
@@ -4529,8 +4529,8 @@ mod tests {
     #[test]
     fn corrupt_leaf_with_duplicate_block_refs_must_not_panic_in_plan() {
         let device = FakeDevice::new(1 << 20, BLOCK as u32).calm();
-        let data_ext = ExtentId::new(storage_device::fake_device::DEFAULT_CELL, 1);
-        let node_ext = ExtentId::new(storage_device::fake_device::DEFAULT_CELL, 2);
+        let data_ext = ExtentId::new(extent_device::fake_device::DEFAULT_CELL, 1);
+        let node_ext = ExtentId::new(extent_device::fake_device::DEFAULT_CELL, 2);
 
         // Extent 1: 2 data blocks + owners claiming (0, 0) and (0, 1).
         let owners1 = format::encode_owners(&[Owner::new(0, 0), Owner::new(0, 1)], BLOCK);
@@ -4561,7 +4561,7 @@ mod tests {
         let mut next = 10u64;
         let mut mint = || {
             next += 1;
-            Ok(ExtentId::new(storage_device::fake_device::DEFAULT_CELL, next))
+            Ok(ExtentId::new(extent_device::fake_device::DEFAULT_CELL, next))
         };
 
         // Commit 1 overwrites chunk 0: owner scan counts only (0, 1) live and caches live_counts[data_ext] = 1.

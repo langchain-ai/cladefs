@@ -21,11 +21,11 @@ use bucket_cell::keys::CachingKms;
 use bucket_cell::layout::{CellId, NewVersion};
 use bucket_cell::object_bucket::{ObjectBucket, Request, Stats};
 use bucket_cell::{Commit, SegmentBuilder, Writer, lifecycle};
+use extent_device::ExtentId;
 use futures::executor::block_on;
 use object_store::memory::InMemory;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use storage_device::ExtentId;
 
 const EXTENTS: u64 = 4096;
 const CHANGED: u64 = 16;

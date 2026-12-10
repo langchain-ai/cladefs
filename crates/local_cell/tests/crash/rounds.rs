@@ -9,11 +9,11 @@
 //! cell's threads, on schedules of Shuttle's seeded by the rounds (tests/shuttle/crash.rs).
 
 use bucket_cell::layout::NewVersion;
+use extent_device::{ExtentId, SealedExtent};
 use local_cell::{Description, Dir as _, File as _, LocalCell, MemDir, Options};
 use rand::rngs::StdRng;
 use rand::{RngExt as _, SeedableRng as _};
 use std::collections::{BTreeMap, BTreeSet};
-use storage_device::{ExtentId, SealedExtent};
 
 pub const BLOCK: usize = 4096;
 pub const CELL: bucket_cell::layout::CellId = bucket_cell::layout::test_cell(3);

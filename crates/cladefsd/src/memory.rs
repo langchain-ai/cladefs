@@ -1222,8 +1222,8 @@ mod tests {
         use cladefs_core::dax::{Dax, Source};
         use cladefs_core::pages::ArenaId;
         use cladefs_core::slabs::SLAB;
+        use extent_device::ExtentId;
         use std::sync::Arc;
-        use storage_device::ExtentId;
 
         let daemon = crate::Daemon::new();
         daemon.block_on(async {
@@ -1336,8 +1336,8 @@ mod tests {
         use cladefs_core::cache::CachedExtent;
         use cladefs_core::dax::{Dax, Source};
         use cladefs_core::slabs::SLAB;
+        use extent_device::ExtentId;
         use std::sync::Arc;
-        use storage_device::ExtentId;
 
         let dir = tempfile::tempdir().unwrap();
         let daemon = crate::Daemon::new();

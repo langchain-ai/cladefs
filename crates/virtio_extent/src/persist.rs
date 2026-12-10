@@ -25,7 +25,6 @@
 //! [`check_version`]: crate::protocol::check_version
 
 use bincode::Options as _;
-use fprint::TypeFingerprint;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::config::{CacheType, Config};
@@ -189,7 +188,7 @@ pub enum DecodeError {
 
 // Frozen wire types for version 2 (doc-28, board 10058). Never edit these types; a schema change
 // adds `StateV3` and converts `StateV2 -> State`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, fprint::TypeFingerprint)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, formats::TypeFingerprint)]
 struct StateV2 {
     config: ConfigStateV2,
     window_addr: Option<u64>,
@@ -198,7 +197,7 @@ struct StateV2 {
     frozen: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, fprint::TypeFingerprint)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, formats::TypeFingerprint)]
 struct ConfigStateV2 {
     id: String,
     tag: String,
@@ -210,27 +209,27 @@ struct ConfigStateV2 {
     cache_type: CacheTypeV2,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, fprint::TypeFingerprint)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, formats::TypeFingerprint)]
 enum CacheTypeV2 {
     Unsafe,
     Writeback,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, fprint::TypeFingerprint)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, formats::TypeFingerprint)]
 struct CellVersionV2 {
     tenant: u64,
     cell: u64,
     version: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, fprint::TypeFingerprint)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, formats::TypeFingerprint)]
 struct MappingStateV2 {
     window_offset: u64,
     len: u64,
     contents: MappingContentsStateV2,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, fprint::TypeFingerprint)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, formats::TypeFingerprint)]
 enum MappingContentsStateV2 {
     Extent { cell: u64, sequence: u64, offset: u64 },
     Zeros,
@@ -238,7 +237,7 @@ enum MappingContentsStateV2 {
 
 // Version 3 wire types (doc-28): generalizes `version: CellVersionV2` to `target: SnapshotTargetV3`
 // so host-local ephemeral cells can be suspended and resumed in place without bucket versions.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, fprint::TypeFingerprint)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, formats::TypeFingerprint)]
 struct StateV3 {
     config: ConfigStateV2,
     window_addr: Option<u64>,
@@ -247,7 +246,7 @@ struct StateV3 {
     frozen: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, fprint::TypeFingerprint)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, formats::TypeFingerprint)]
 enum SnapshotTargetV3 {
     Version(CellVersionV2),
     LocalEphemeral { tenant: u64, cell: u64, committed: u64 },
@@ -652,6 +651,8 @@ pub enum SnapshotError {
 
 #[cfg(test)]
 mod tests {
+    use formats::TypeFingerprint;
+
     use super::*;
 
     fn sample_state() -> State {

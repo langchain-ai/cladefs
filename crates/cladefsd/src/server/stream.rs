@@ -3218,7 +3218,7 @@ mod dax_disk_tests {
         let cell_dir = dir.path().join("cell");
         let open_cell =
             rt.block_on(cladefs_core::open_cell::OpenCell::create(&cell_dir, disk_size)).unwrap();
-        let dev = storage_device::DeviceHolder::new(
+        let dev = extent_device::DeviceHolder::new(
             cladefs_fs::OpenCellDevice::new(Arc::new(open_cell), None).unwrap(),
         );
         let blocks = block_device::BlockDevice::open(dev, Default::default()).unwrap();
@@ -3277,7 +3277,7 @@ mod dax_disk_tests {
                 disk_size,
             ))
             .unwrap();
-        let dev = storage_device::DeviceHolder::new(
+        let dev = extent_device::DeviceHolder::new(
             cladefs_fs::OpenCellDevice::new(Arc::new(open_cell), None).unwrap(),
         );
         let blocks = block_device::BlockDevice::open(dev, Default::default()).unwrap();

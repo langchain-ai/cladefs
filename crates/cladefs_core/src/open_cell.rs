@@ -48,6 +48,7 @@ use crate::stats::{self, Counter};
 use bucket_cell::cell::Kind;
 use bucket_cell::layout::CellId;
 use bucket_cell::trace;
+use extent_device::{ExtentId, NoExtent, OtherCell, SealedExtent};
 use local_cell::{
     HostDir, LocalCell, NoSpace, NotQuiescent, SpentExtent, TooLong, TooSmall, Unaligned,
     Unsectored,
@@ -55,7 +56,6 @@ use local_cell::{
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::{Arc, PoisonError};
-use storage_device::{ExtentId, NoExtent, OtherCell, SealedExtent};
 
 /// What an open cell holds, as doc-4's `INFO` reports it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

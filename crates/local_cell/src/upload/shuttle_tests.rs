@@ -14,11 +14,11 @@ use bucket_cell::bucket::{ByteRange, Error as BucketError, Meta, Object, PutMode
 use bucket_cell::collector;
 use bucket_cell::fetch::Limits;
 use bucket_cell::testing::{Direct, SimBucket};
+use extent_device::ExtentId;
 use shuttle::scheduler::{PctScheduler, RandomScheduler, Scheduler};
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::atomic::Ordering::SeqCst;
-use storage_device::ExtentId;
 
 const BLOCK: usize = 4096;
 const CELL: bucket_cell::layout::CellId = bucket_cell::layout::test_cell(7);

@@ -16,13 +16,13 @@ use bucket_cell::bucket::PutMode;
 use bucket_cell::cell;
 use bucket_cell::fetch::{Fetcher, Limits, Memory, Priority};
 use bucket_cell::layout::{self, CellId, Head, Location, TEST_CELL, test_cell};
+use extent_device::ExtentId;
 use extent_frame::{KeyId, Secret};
 use extent_keys::kms::{Kms, LocalKms};
 use extent_keys::testing::Counted;
 use futures::TryStreamExt as _;
 use object_store::ObjectStore as _;
 use std::collections::BTreeSet;
-use storage_device::ExtentId;
 
 /// The tenant of [`TEST_CELL`], whose KEK the tests' KMS keeps.
 const TENANT: u64 = TEST_CELL.tenant;

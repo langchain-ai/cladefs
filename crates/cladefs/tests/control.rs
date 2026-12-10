@@ -366,7 +366,7 @@ fn read_imported_ext4_file(
     let open = runtime.block_on(cladefs::OpenCell::open(cell_dir)).unwrap();
     let dev = cladefs::OpenCellDevice::new(std::sync::Arc::new(open), None).unwrap();
     let blocks =
-        block_device::BlockDevice::open(storage_device::DeviceHolder::new(dev), Default::default())
+        block_device::BlockDevice::open(extent_device::DeviceHolder::new(dev), Default::default())
             .unwrap();
     let size = blocks.size().unwrap();
     let scratch = tempfile::NamedTempFile::new().unwrap();

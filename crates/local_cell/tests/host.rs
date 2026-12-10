@@ -5,12 +5,12 @@
 //! Cells in directories of the host's: one to a directory (TASK-165.7), deleting
 //! them, and taking a cell directory for one process at a time (TASK-44.1), and once in it.
 
+use extent_device::ExtentId;
 use local_cell::{
     Description, Dir, File as _, HostDir, LocalCell, Opening, Options, Unmade, create_host,
     delete_host, host_bucket, host_cell, host_token, place_host,
 };
 use std::path::Path;
-use storage_device::ExtentId;
 
 const BLOCK: usize = 4096;
 const CELL: bucket_cell::layout::CellId = bucket_cell::layout::test_cell(7);

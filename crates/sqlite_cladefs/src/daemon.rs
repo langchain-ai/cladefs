@@ -25,12 +25,12 @@ use crate::{Database, Options};
 use anyhow::{Context as _, Error, ensure};
 use block_device::{Contents, Run, Window};
 use cladefs::{CellClient, CellId, DaemonDevice, MappingContents, WindowMapping};
+use extent_device::{Device, DeviceHolder};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use storage_device::{Device, DeviceHolder};
 
 /// The database on the cell at `cell_dir` that the daemon listening at `socket` serves, made with
 /// `capacity` bytes if it doesn't exist, its file mapped into a window of `window` bytes of this

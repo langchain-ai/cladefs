@@ -10,6 +10,7 @@ use base32_id::Padded;
 #[allow(unused_imports)]
 use bucket_cell::layout::Keys as _;
 use common::noise;
+use extent_device::{ExtentId, NoExtent, OtherCell, SealedExtent};
 use extent_frame::segment::{Chain, Contents, Location, NewVersion};
 use local_cell::{
     BucketData, Closed, Description, Dir, File as _, HostDir, LocalCell, Located, MemDir, MemFile,
@@ -18,7 +19,6 @@ use local_cell::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use storage_device::{ExtentId, NoExtent, OtherCell, SealedExtent};
 
 const BLOCK: usize = 4096;
 const CELL: bucket_cell::layout::CellId = bucket_cell::layout::test_cell(7);

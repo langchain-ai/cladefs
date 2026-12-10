@@ -97,11 +97,15 @@ def checkout():
     """Whether the Fuchsia checkout has the revision the root Cargo.toml records."""
     global _checkout
     if _checkout is None:
-        _checkout = subprocess.run(
-            ["git", "-C", str(upstream.FUCHSIA), "cat-file", "-e",
-             f"{upstream.recorded_commit()}^{{commit}}"],
-            capture_output=True,
-        ).returncode == 0
+        commit = upstream.recorded_commit()
+        if not commit:
+            _checkout = False
+        else:
+            _checkout = subprocess.run(
+                ["git", "-C", str(upstream.FUCHSIA), "cat-file", "-e",
+                 f"{commit}^{{commit}}"],
+                capture_output=True,
+            ).returncode == 0
     return _checkout
 
 

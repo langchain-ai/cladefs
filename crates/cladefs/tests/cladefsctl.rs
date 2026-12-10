@@ -480,7 +480,7 @@ fn images_imported_mount_and_read_back() {
     let open = daemon.runtime.block_on(OpenCell::open(&base)).unwrap();
     let dev = cladefs::OpenCellDevice::new(std::sync::Arc::new(open), None).unwrap();
     let blocks =
-        block_device::BlockDevice::open(storage_device::DeviceHolder::new(dev), Default::default())
+        block_device::BlockDevice::open(extent_device::DeviceHolder::new(dev), Default::default())
             .unwrap();
     let size = blocks.size().unwrap();
     assert_eq!(size, 67108864);
@@ -556,7 +556,7 @@ async fn commands_through_the_daemon() {
     let logical_size = tokio::task::spawn_blocking(move || {
         let dev = cladefs::OpenCellDevice::new(check_base, None).unwrap();
         let blocks = block_device::BlockDevice::open_read_only(
-            storage_device::DeviceHolder::new(dev),
+            extent_device::DeviceHolder::new(dev),
             Default::default(),
         )
         .unwrap();

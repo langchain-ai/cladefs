@@ -1241,7 +1241,7 @@ fn dax_disk_initial_capacity_validates_persisted_and_uninitialized_cells() {
         tokio::task::spawn_blocking(move || {
             let dev = cladefs_fs::OpenCellDevice::new(open_bg, None).unwrap();
             let blocks = block_device::BlockDevice::open(
-                storage_device::DeviceHolder::new(dev),
+                extent_device::DeviceHolder::new(dev),
                 Default::default(),
             )
             .unwrap();

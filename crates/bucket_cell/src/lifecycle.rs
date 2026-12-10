@@ -2275,10 +2275,10 @@ mod tests {
         use crate::keys::testing as test_keys;
         use crate::layout::NewVersion;
         use crate::object_bucket::ObjectBucket;
+        use extent_device::ExtentId;
         use extent_frame::spent::Spent;
         use object_store::memory::InMemory;
         use std::sync::Arc;
-        use storage_device::ExtentId;
 
         let bucket = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));
         let parent = test_cell(1);
@@ -2560,10 +2560,10 @@ mod tests {
         use crate::collector::Collector;
         use crate::keys::testing as test_keys;
         use crate::object_bucket::ObjectBucket;
+        use extent_device::ExtentId;
         use extent_frame::spent::Spent;
         use object_store::memory::InMemory;
         use std::sync::Arc;
-        use storage_device::ExtentId;
 
         futures::executor::block_on(async {
             let bucket = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));
@@ -2819,11 +2819,11 @@ mod tests {
         use crate::keys::testing as test_keys;
         use crate::object_bucket::ObjectBucket;
         use crate::routed::{Resolve, RoutedBucket};
+        use extent_device::ExtentId;
         use extent_frame::spent::Spent;
         use object_store::memory::InMemory;
         use std::collections::BTreeMap;
         use std::sync::Arc;
-        use storage_device::ExtentId;
 
         struct MapResolver(BTreeMap<u16, Arc<ObjectBucket>>);
         impl Resolve<ObjectBucket> for MapResolver {
@@ -2992,9 +2992,9 @@ mod tests {
         use crate::keys::testing as test_keys;
         use crate::object_bucket::ObjectBucket;
         use crate::sweep::{Limits, Sweep};
+        use extent_device::ExtentId;
         use object_store::memory::InMemory;
         use std::sync::Arc;
-        use storage_device::ExtentId;
 
         futures::executor::block_on(async {
             // 1. Finding 1238: an interrupted v35 staged promotion head (`format == 35, end == 0,
@@ -3315,9 +3315,9 @@ mod tests {
         use crate::collector::Collector;
         use crate::keys::testing as test_keys;
         use crate::object_bucket::ObjectBucket;
+        use extent_device::ExtentId;
         use object_store::memory::InMemory;
         use std::sync::Arc;
-        use storage_device::ExtentId;
 
         futures::executor::block_on(async {
             // 1. Finding 1267: first ID allocation on a non-empty pre-ratchet root without
@@ -3670,10 +3670,10 @@ mod tests {
         use crate::collector::Collector;
         use crate::keys::testing as test_keys;
         use crate::testing::Fault;
+        use extent_device::ExtentId;
         use std::future::Future;
         use std::sync::Arc;
         use std::task::Context;
-        use storage_device::ExtentId;
 
         let sim = SimBucket::new();
         let direct = Arc::new(Direct(sim.clone()));

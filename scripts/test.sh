@@ -56,12 +56,6 @@ if part clippy; then
         all|core|extra) ;;
         *) echo "scripts/test.sh: unknown CLADEFS_CLIPPY_PART=$clippy_part (expected all, core, or extra)" >&2; exit 2 ;;
     esac
-    fuchsia_targets=(
-        //crates/fprint/...
-        //crates/fprint-macros/...
-        //crates/storage_device/...
-        //crates/storage_xts/...
-    )
     libmachine_targets=(
         //crates/libmachine/...
         //crates/libmachine-agent/...
@@ -73,13 +67,9 @@ if part clippy; then
         (
             cd "$root"
             bazel build --keep_going --config=rustfmt //crates/...
-            # Copied Fuchsia crates stay under `-A clippy::all` (only disallowed_methods + warnings).
-            bazel build --keep_going --config=clippy "${fuchsia_targets[@]}"
             # cladefs's own crates (board 8607): correctness + suspicious + disallowed_methods.
             bazel build --keep_going --config=clippy-cladefs -- \
                 //crates/... \
-                -//crates/fprint/... -//crates/fprint-macros/... \
-                -//crates/storage_device/... -//crates/storage_xts/... \
                 -//crates/libmachine/... -//crates/libmachine-agent/... \
                 -//crates/libmachine-firecracker/... -//crates/machine_net/... -//crates/machined/...
         )

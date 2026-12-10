@@ -29,6 +29,7 @@ fn main() {
 mod linux_main {
     use anyhow::{Context as _, Result, anyhow, bail, ensure};
     use cladefs::{CellClient, CellId, ExtentId, VolatileSlice, VolatileSliceMut};
+    use extent_device::DeviceHolder;
     use rusqlite::{Connection, OpenFlags, params};
     use sqlite_cladefs::{Database, Options, daemon, register};
     use std::collections::VecDeque;
@@ -39,7 +40,6 @@ mod linux_main {
     use std::process::{Command, Stdio};
     use std::sync::Arc;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-    use storage_device::DeviceHolder;
 
     const BLOCK_SIZE: usize = 4096;
     const MAGIC: &[u8; 8] = b"CLDFSIM1";

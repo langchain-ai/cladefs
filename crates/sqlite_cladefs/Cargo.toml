@@ -13,7 +13,7 @@ block_device.workspace = true
 futures.workspace = true
 log.workspace = true
 rusqlite = { version = "0.41.1", features = ["bundled"] }
-storage_device.workspace = true
+extent_device.workspace = true
 thiserror.workspace = true
 
 [lints]

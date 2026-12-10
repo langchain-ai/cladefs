@@ -3929,10 +3929,10 @@ mod tests {
     use super::*;
     use crate::{HostDir, Options};
     use anyhow::anyhow;
+    use extent_device::ExtentId;
     use removals::Change;
     use std::cell::RefCell;
     use std::path::PathBuf;
-    use storage_device::ExtentId;
 
     const BLOCK: usize = 4096;
 

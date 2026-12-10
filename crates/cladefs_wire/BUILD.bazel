@@ -19,7 +19,7 @@ _LIB_SRCS = glob(["src/**/*.rs"])
 _BASE_DEPS = [
     "//crates/block_device",
     "//crates/host_fs",
-    "//crates/storage_device",
+    "//crates/extent_device",
 ]
 
 _PROD_DEPS = _BASE_DEPS + [

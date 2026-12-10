@@ -25,6 +25,7 @@ use bucket_cell::layout::{CellId, Origin};
 use bucket_cell::object::Tail;
 use cladefs::ephemeral_host::{self, Entry};
 use cladefs::testing::heap::{self, Bounded};
+use extent_device::ExtentId;
 use extent_frame::Packer;
 use extent_keys::{KeyId, Secret};
 use host_fs::FileExt as _;
@@ -33,7 +34,6 @@ use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use storage_device::ExtentId;
 
 #[global_allocator]
 static ALLOCATOR: Bounded = Bounded;

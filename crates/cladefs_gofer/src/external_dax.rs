@@ -15,6 +15,7 @@ use cladefs_core::dax::{Anew, Private};
 use cladefs_core::pages::{ArenaId, PhysLocation};
 use cladefs_core::{CellId, MappingContents, WindowMapping, slabs};
 use cladefs_wire::{CellClient, CustomStage, DaemonConnection, DaemonDevice};
+use extent_device::DeviceHolder;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::c_void;
 use std::os::fd::{AsRawFd as _, OwnedFd};
@@ -23,7 +24,6 @@ use std::path::Path;
 use std::ptr;
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
-use storage_device::DeviceHolder;
 use unkernel_host::{
     DAX_DEFAULT_BASE, DAX_PAGE_SIZE, DAX_SECTION_SIZE, DAX_SUBSECTION_SIZE, DaxDevice,
     DaxMemoryLayout,

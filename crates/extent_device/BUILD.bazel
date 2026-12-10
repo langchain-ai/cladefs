@@ -15,20 +15,20 @@ filegroup(
 )
 
 cladefs_rust_library(
-    name = "storage_device",
+    name = "extent_device",
     srcs = glob(["src/**/*.rs"]),
     aliases = aliases(),
     crate_features = ["fake-device"],
     proc_macro_deps = all_crate_deps(proc_macro = True),
     deps = [
-        "//crates/fprint",
+        "//crates/formats",
     ] + all_crate_deps(normal = True),
 )
 
 cladefs_rust_test(
-    name = "storage_device_test",
+    name = "extent_device_test",
     aliases = aliases(normal_dev = True, proc_macro_dev = True),
-    crate = ":storage_device",
+    crate = ":extent_device",
     crate_features = ["fake-device"],
     proc_macro_deps = all_crate_deps(proc_macro_dev = True),
     deps = all_crate_deps(normal_dev = True),

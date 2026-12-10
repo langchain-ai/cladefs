@@ -13,7 +13,7 @@ anyhow.workspace = true
 formats.workspace = true
 futures.workspace = true
 log.workspace = true
-storage_device.workspace = true
+extent_device.workspace = true
 thiserror.workspace = true
 
 [features]

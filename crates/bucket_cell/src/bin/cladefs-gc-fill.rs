@@ -58,6 +58,7 @@ use bucket_cell::keys::{self, CachingKms};
 use bucket_cell::layout::{CellId, NewVersion, Origin};
 use bucket_cell::object_bucket::ObjectBucket;
 use bucket_cell::{Bytes, Writer, lifecycle};
+use extent_device::ExtentId;
 use object_store::ObjectStore as _;
 use object_store::local::LocalFileSystem;
 use object_store::memory::InMemory;
@@ -66,7 +67,6 @@ use object_store::{PutOptions, PutPayload};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use storage_device::ExtentId;
 
 /// The extents each segment of garbage holds, and their bytes.
 const EXTENTS: u64 = 4;

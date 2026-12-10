@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! `storage_device::Device` implementation backed directly by a `bucket_cell::Bucket`, pure-Rust
+//! `extent_device::Device` implementation backed directly by a `bucket_cell::Bucket`, pure-Rust
 //! encryption (`extent_frame` v3), immutable `PartCache` (RAM + OPFS), and `head::swap` fencing
 //! (board 15939).
 
@@ -21,6 +21,8 @@ use bucket_cell::object::{self, Tail};
 use bucket_cell::recovery::State;
 use bucket_cell::{EPOCH_SHIFT, Error};
 use bytes::Bytes;
+use extent_device::buffer::{BufferFuture, BufferRef, MutableBufferRef, TransferBudget};
+use extent_device::{Device, ExtentId, WriteFlags, WriteOptions};
 use extent_frame::Parts;
 use extent_frame::segment::{TAG_SHIFT, epoch_of};
 use futures::StreamExt as _;
@@ -28,8 +30,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use storage_device::buffer::{BufferFuture, BufferRef, MutableBufferRef, TransferBudget};
-use storage_device::{Device, ExtentId, WriteFlags, WriteOptions};
 
 /// Default block size of `cladefs` disk and memory cells (4 KiB).
 pub const BLOCK_SIZE: u32 = 4096;
@@ -38,7 +38,7 @@ pub const BLOCK_SIZE: u32 = 4096;
 /// matching `local_cell`'s `large_extent` threshold.
 pub const OWN_EXTENT_THRESHOLD: usize = 4 << 20;
 
-/// Default transfer buffer budget for `storage_device::Device::allocate_buffer` (32 MiB).
+/// Default transfer buffer budget for `extent_device::Device::allocate_buffer` (32 MiB).
 const TRANSFER_BUDGET_BYTES: usize = 32 << 20;
 
 /// Default virtual block count advertised to `BlockDevice` (16 TiB logical ceiling).
@@ -149,7 +149,7 @@ struct MutableState {
     evidence: Option<EvidenceRecorder>,
 }
 
-/// `storage_device::Device` backed directly by `bucket_cell::Bucket` + `PartCache`.
+/// `extent_device::Device` backed directly by `bucket_cell::Bucket` + `PartCache`.
 pub struct BucketExtentDevice<B: Bucket, C: PartCache> {
     bucket: Arc<B>,
     cache: Arc<C>,
@@ -1059,7 +1059,7 @@ impl<B: Bucket + 'static, C: PartCache + 'static> Device for BucketExtentDevice<
             let st = self.mutable.lock().unwrap_or_else(|e| e.into_inner());
             st.state.extents.get(&extent).cloned()
         }
-        .ok_or_else(|| anyhow!(storage_device::NoExtent(extent)))?;
+        .ok_or_else(|| anyhow!(extent_device::NoExtent(extent)))?;
 
         let read_end =
             offset.checked_add(dst.len() as u64).ok_or_else(|| anyhow!("extent read overflow"))?;
@@ -1122,7 +1122,7 @@ impl<B: Bucket + 'static, C: PartCache + 'static> Device for BucketExtentDevice<
             bail!("cell {} failed after ambiguous commit", self.cell);
         }
         if extent.cell != self.cell.id {
-            return Err(anyhow!(storage_device::OtherCell(extent)));
+            return Err(anyhow!(extent_device::OtherCell(extent)));
         }
         let total: usize = slices.iter().map(|s| s.len()).sum();
         let start = usize::try_from(offset).context("write offset overflow")?;

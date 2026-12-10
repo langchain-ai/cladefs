@@ -39,7 +39,7 @@ use crate::layout::{LOCAL_CHECKPOINT, OPEN_SEGMENTS};
 use crate::raw::{RawEncryption, RawFile};
 use extent_frame::Keys as _;
 use extent_frame::spent::Spent;
-use fprint::TypeFingerprint;
+use formats::TypeFingerprint;
 use serde::{Deserialize, Serialize};
 
 /// cladefs: marker file written in an ephemeral cell's directory while its local files are being
@@ -79,7 +79,7 @@ pub struct Parent {
 /// and never edited; v18 checkpoints decode into it and convert into [`Rest`].
 mod v18 {
     use super::{ExtentId, Parent, Spent};
-    use fprint::TypeFingerprint;
+    use formats::TypeFingerprint;
     use serde::{Deserialize, Serialize};
 
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]

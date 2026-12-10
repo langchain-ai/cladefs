@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 use block_device::{BlockDevice, Options};
-use storage_device::{DeviceHolder, fake_device::FakeDevice};
+use extent_device::{DeviceHolder, fake_device::FakeDevice};
 
 /// TASK-532: the scratch memory needed to discard an empty subtree depends on its height.
 /// Both block devices here have no allocated extents; 1 MiB allows for an additional tree level.

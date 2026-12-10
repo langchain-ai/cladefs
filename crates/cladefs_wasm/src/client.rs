@@ -23,11 +23,11 @@ use bucket_cell::keys::{self, FIRST, Kek, wrap_dek};
 use bucket_cell::layout::{self, CellId, Head, Keys as _, Origin};
 use bucket_cell::record::Made;
 use bucket_cell::{Error, lifecycle, recovery};
+use extent_device::{Device as _, DeviceHolder};
 use extent_keys::Secret;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use storage_device::{Device as _, DeviceHolder};
 
 /// Default `max_extent_blocks` matching `cladefs_fs::import::disk::DISK_MAX_EXTENT_BLOCKS`
 /// (512 * 4 KiB = 2 MiB, staying under the 4 MiB own-extent threshold so extents pack cleanly
@@ -1245,15 +1245,15 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
     }
 }
 
-/// Thin `Arc` adapter implementing `storage_device::Device` so [`CladefsCell`] retains a direct
+/// Thin `Arc` adapter implementing `extent_device::Device` so [`CladefsCell`] retains a direct
 /// handle to [`BucketExtentDevice`] for versioning, prefetching, and fencing checks alongside
 /// [`BlockDevice`].
 struct DeviceRef<B: Bucket + 'static, C: PartCache + 'static>(Arc<BucketExtentDevice<B, C>>);
 
 #[cfg_attr(not(target_family = "wasm"), async_trait::async_trait)]
 #[cfg_attr(target_family = "wasm", async_trait::async_trait(?Send))]
-impl<B: Bucket + 'static, C: PartCache + 'static> storage_device::Device for DeviceRef<B, C> {
-    fn allocate_buffer(&self, size: usize) -> storage_device::buffer::BufferFuture<'_> {
+impl<B: Bucket + 'static, C: PartCache + 'static> extent_device::Device for DeviceRef<B, C> {
+    fn allocate_buffer(&self, size: usize) -> extent_device::buffer::BufferFuture<'_> {
         self.0.allocate_buffer(size)
     }
 
@@ -1271,29 +1271,29 @@ impl<B: Bucket + 'static, C: PartCache + 'static> storage_device::Device for Dev
 
     async fn read(
         &self,
-        extent: storage_device::ExtentId,
+        extent: extent_device::ExtentId,
         offset: u64,
-        buffer: storage_device::buffer::MutableBufferRef<'_>,
+        buffer: extent_device::buffer::MutableBufferRef<'_>,
     ) -> Result<(), AnyError> {
         self.0.read(extent, offset, buffer).await
     }
 
     async fn write_with_opts(
         &self,
-        extent: storage_device::ExtentId,
+        extent: extent_device::ExtentId,
         offset: u64,
-        buffer: storage_device::buffer::BufferRef<'_>,
-        write_opts: storage_device::WriteOptions<'_>,
+        buffer: extent_device::buffer::BufferRef<'_>,
+        write_opts: extent_device::WriteOptions<'_>,
     ) -> Result<(), AnyError> {
         self.0.write_with_opts(extent, offset, buffer, write_opts).await
     }
 
     async fn write_slices_with_opts(
         &self,
-        extent: storage_device::ExtentId,
+        extent: extent_device::ExtentId,
         offset: u64,
         slices: &[&[u8]],
-        write_opts: storage_device::WriteOptions<'_>,
+        write_opts: extent_device::WriteOptions<'_>,
     ) -> Result<(), AnyError> {
         self.0.write_slices_with_opts(extent, offset, slices, write_opts).await
     }
@@ -1310,7 +1310,7 @@ impl<B: Bucket + 'static, C: PartCache + 'static> storage_device::Device for Dev
         self.0.sequence_floor().await
     }
 
-    async fn free(&self, extent: storage_device::ExtentId) -> Result<(), AnyError> {
+    async fn free(&self, extent: extent_device::ExtentId) -> Result<(), AnyError> {
         self.0.free(extent).await
     }
 

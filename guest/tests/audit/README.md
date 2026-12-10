@@ -59,10 +59,10 @@ The standalone release sequence probe is `sequence_probe.rs`. Build and run it w
 
 ```sh
 cargo build --release -p local_cell --features unkept
-STORAGE=$(echo target/release/deps/libstorage_device-*.rlib)
+STORAGE=$(echo target/release/deps/libextent_device-*.rlib)
 rustc --edition 2024 -L dependency=target/release/deps \
   --extern local_cell=target/release/liblocal_cell.rlib \
-  --extern storage_device="$STORAGE" guest/tests/audit/sequence_probe.rs \
+  --extern extent_device="$STORAGE" guest/tests/audit/sequence_probe.rs \
   -o target/security-review/sequence_probe
 target/security-review/sequence_probe
 ```

@@ -9,11 +9,11 @@
 
 use base32_id::Padded;
 use bincode::Options as _;
-use fprint::TypeFingerprint;
+use extent_device::ExtentId;
+use formats::TypeFingerprint;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use storage_device::ExtentId;
 
 pub use extent_frame::segment::{
     CellId, Chain, Contents, Continued, Footer, Location, NewVersion, epoch_of, tag, writer_of,
@@ -1504,8 +1504,8 @@ mod wrapped_key {
 
     const LEN: usize = extent_keys::WRAPPED_LEN;
 
-    /// Its layout, as `fprint` fingerprints a field serialized through it: the array's.
-    pub(super) fn fingerprint<T: fprint::TypeFingerprint>() -> String {
+    /// Its layout, as `formats::TypeFingerprint` fingerprints a field serialized through it: the array's.
+    pub(super) fn fingerprint<T: formats::TypeFingerprint>() -> String {
         T::fingerprint()
     }
 
@@ -1581,7 +1581,7 @@ pub enum Fsync {
 /// Frozen format 31 head types, kept for decoding existing version 31 heads (doc-28).
 pub(crate) mod v31 {
     use super::{CellId, Configuration, Version};
-    use fprint::TypeFingerprint;
+    use formats::TypeFingerprint;
     use serde::{Deserialize, Serialize};
 
     #[derive(
@@ -1675,7 +1675,7 @@ pub(crate) mod v31 {
 /// Frozen format 32 head types, kept for decoding existing version 32 heads (doc-28, doc-29).
 pub(crate) mod v32 {
     use super::{Configuration, Version};
-    use fprint::TypeFingerprint;
+    use formats::TypeFingerprint;
     use serde::{Deserialize, Serialize};
 
     #[derive(
@@ -1762,7 +1762,7 @@ pub(crate) mod v32 {
 /// whose `storage` ratchet is still at version 1 (doc-28, board 15005).
 pub(crate) mod v35 {
     use super::{Version, v37, v39};
-    use fprint::TypeFingerprint;
+    use formats::TypeFingerprint;
     use serde::{Deserialize, Serialize};
 
     #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
@@ -1854,7 +1854,7 @@ pub(crate) mod v35 {
 /// whose `storage` ratchet is still at version 2 (doc-28, before `Kind::Disk` at storage v3).
 pub(crate) mod v36 {
     use super::{Version, v37, v39};
-    use fprint::TypeFingerprint;
+    use formats::TypeFingerprint;
     use serde::{Deserialize, Serialize};
 
     #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
@@ -1949,7 +1949,7 @@ pub(crate) mod v36 {
 /// `ActiveWal::shared` at storage v5).
 pub(crate) mod v37 {
     use super::{Version, v39};
-    use fprint::TypeFingerprint;
+    use formats::TypeFingerprint;
     use serde::{Deserialize, Serialize};
 
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
@@ -2079,7 +2079,7 @@ pub(crate) mod v37 {
 /// is at version 5, and read through [`Head`].
 pub mod v38 {
     use super::{Version, v39};
-    use fprint::TypeFingerprint;
+    use formats::TypeFingerprint;
     use serde::{Deserialize, Serialize};
 
     /// Format 38's host-shared stream coordinates: a stream of `fast wal` v2, with no key.
@@ -2234,7 +2234,7 @@ pub mod v38 {
 /// existing format 35..=39 objects and encoding format 39 objects on buckets gated at `storage` v6.
 pub(crate) mod v39 {
     use super::{ActiveWal, Configuration, Version};
-    use fprint::TypeFingerprint;
+    use formats::TypeFingerprint;
     use serde::{Deserialize, Serialize};
 
     #[derive(
@@ -2479,7 +2479,7 @@ pub struct Record {
 /// bytes begin with; frozen, so that a record they wrote is read ([`Record::decode`]).
 pub mod v39_first {
     use super::v39;
-    use fprint::TypeFingerprint;
+    use formats::TypeFingerprint;
     use serde::{Deserialize, Serialize};
 
     #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]

@@ -28,7 +28,7 @@ use crate::bucket::{self, Bucket, Meta};
 use crate::collector::Holding;
 use crate::layout::{self, CellId, FORMAT};
 use crate::{Error, Left, lifecycle};
-use fprint::TypeFingerprint;
+use formats::TypeFingerprint;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet};

@@ -275,7 +275,7 @@ fn disk_version(daemon: &Arc<Daemon>, dir: &Path, size: u64) -> (Key, PathBuf) {
                 max_extent_blocks: cladefs_fs::import::disk::DISK_MAX_EXTENT_BLOCKS,
             };
             let blocks =
-                BlockDevice::open(storage_device::DeviceHolder::new(device), options).unwrap();
+                BlockDevice::open(extent_device::DeviceHolder::new(device), options).unwrap();
             blocks.resize(size).unwrap();
             for (at, seed) in [(0, 1), (512 << 10, 2)] {
                 if at < size {

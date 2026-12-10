@@ -9,8 +9,8 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use extent_device::Device;
 use futures::executor::block_on;
-use storage_device::Device;
 
 use crate::{Contents, Run, Window};
 

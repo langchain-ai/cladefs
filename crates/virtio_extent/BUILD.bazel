@@ -17,13 +17,11 @@ filegroup(
 _COMMON_DEPS = [
     "//crates/cladefs",
     "//crates/formats",
-    "//crates/fprint",
 ]
 
 _TEST_DEPS = [
     "//crates/cladefs:cladefs_for_test",
     "//crates/formats",
-    "//crates/fprint",
 ]
 
 cladefs_rust_library(

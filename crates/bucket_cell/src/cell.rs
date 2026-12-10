@@ -10,7 +10,7 @@
 
 use crate::bucket::{self, Bucket, BucketSend};
 use crate::layout::{self, CellId};
-use fprint::TypeFingerprint;
+use formats::TypeFingerprint;
 use futures::{Stream, StreamExt as _};
 use serde::{Deserialize, Serialize};
 

@@ -27,10 +27,10 @@ export const layers: Layer[] = [
       "virtio_extent exposes a DAX block device (/dev/vext0) whose window maps the disk's address " +
       "space straight into guest physical memory. Reads fault on host-shared extents; writes dirty " +
       "pages and flush them through COMMIT and DISCARD requests on per-CPU virtqueues.",
-    dirs: ["guest/linux/drivers/virtio_extent", "crates/storage_device"],
+    dirs: ["guest/linux/drivers/virtio_extent", "crates/extent_device"],
     anchors: ["virtio_submit", "vext_disk_add", "device_trait", "extent_id"],
     docs: ["doc-4"],
-    provenance: "cladefs's own, against Fuchsia's storage_device::Device trait, which cladefs extended with extents.",
+    provenance: "cladefs's own: the guest virtio_extent driver and the extent_device::Device trait.",
   },
   {
     id: "vmm",

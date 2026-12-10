@@ -19,6 +19,8 @@ use bucket_cell::layout::{self, CellId, Origin, PART};
 use bucket_cell::object;
 use bucket_cell::{Writer, checkpoint, head, lifecycle, recovery};
 use dir_bucket::DirBucket;
+use extent_device::buffer::{BufferFuture, BufferRef, MutableBufferRef, TransferBudget};
+use extent_device::{Device, DeviceHolder, ExtentId, WriteFlags, WriteOptions};
 use extent_frame::segment::{TAG_SHIFT, writer_of};
 use extent_keys::Secret;
 use extent_keys::kms::Kms as _;
@@ -27,8 +29,6 @@ use futures::executor::block_on;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use storage_device::buffer::{BufferFuture, BufferRef, MutableBufferRef, TransferBudget};
-use storage_device::{Device, DeviceHolder, ExtentId, WriteFlags, WriteOptions};
 
 const MASTER_HEX: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const BASE_CELL: CellId = CellId { tenant: 0, id: (1u64 << 48) | 10 };
@@ -41,7 +41,7 @@ struct PendingWrites {
     commit_seq: u64,
 }
 
-/// Minimal `storage_device::Device` directly driving production Linux `bucket_cell::Writer`
+/// Minimal `extent_device::Device` directly driving production Linux `bucket_cell::Writer`
 /// (`SegmentBuilder` -> `writer.chain()` -> `writer.add_segment` -> `writer.upload` ->
 /// `writer.acknowledge`) with ZERO `CladefsCell` code on the write or read path (review 522 #3362).
 struct NativeWriterDevice {
@@ -139,7 +139,7 @@ impl Device for NativeWriterDevice {
             .extents
             .get(&extent)
             .cloned()
-            .ok_or_else(|| anyhow!(storage_device::NoExtent(extent)))?;
+            .ok_or_else(|| anyhow!(extent_device::NoExtent(extent)))?;
         let obj = bucket::get(&*self.bucket, &loc.key)
             .await
             .map_err(|e| anyhow!("{e}"))?

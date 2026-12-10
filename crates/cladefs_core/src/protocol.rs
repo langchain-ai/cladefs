@@ -20,7 +20,7 @@ pub const MAX_EXTENT: u64 = OpenCell::MAX_EXTENT;
 pub const MAX_TRANSFER: u32 = 8 << 20;
 
 /// The most bytes a cell's root holds (`COMMIT_ROOT`, `WRITE_ROOT`).
-pub const MAX_ROOT: usize = storage_device::MAX_ROOT;
+pub const MAX_ROOT: usize = extent_device::MAX_ROOT;
 
 /// The most bytes of guest stats text a `STATS` request carries (TASK-111.4).
 pub const MAX_STATS: usize = 64 << 10;

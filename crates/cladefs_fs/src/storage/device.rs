@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! cladefs: an open cell as an Fxfs device (`storage_device::Device`), the device of an image this
+//! cladefs: an open cell as an Fxfs device (`extent_device::Device`), the device of an image this
 //! process mounts: an import's, the daemon's FUSE mount of cells', a host
 //! tool's, a SQLite image's. Its reads, writes, frees and commits are the open cell's, as a guest's
 //! requests of the extent daemon are (`cladefsd::device::DaemonDevice` is this over a
@@ -30,9 +30,9 @@ use super::collect::Collecting;
 use anyhow::{Context as _, Error, ensure};
 use async_trait::async_trait;
 use cladefs_core::{Commit, Errno, OpenCell, VolatileSlice, VolatileSliceMut};
+use extent_device::buffer::{BufferFuture, BufferRef, MutableBufferRef, TransferBudget};
+use extent_device::{Device, ExtentId, NoExtent, SealedExtent, WriteFlags, WriteOptions};
 use std::sync::Arc;
-use storage_device::buffer::{BufferFuture, BufferRef, MutableBufferRef, TransferBudget};
-use storage_device::{Device, ExtentId, NoExtent, SealedExtent, WriteFlags, WriteOptions};
 
 /// The most bytes of transfer buffers alive at once.
 const TRANSFER_BUDGET: usize = 32 << 20;

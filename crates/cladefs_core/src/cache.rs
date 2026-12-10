@@ -36,6 +36,8 @@ use crate::pages::{ArenaId, page_size};
 use crate::slabs::{self, PartSlab, PhysLocation};
 use crate::stats::{self, Counter};
 use bucket_cell::trace;
+use extent_device::ExtentId;
+use extent_device::NoExtent;
 use futures::future::BoxFuture;
 use local_cell::shared::SharedLock;
 use local_cell::{HostDir, LocalCell};
@@ -43,8 +45,6 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use storage_device::ExtentId;
-use storage_device::NoExtent;
 
 /// Ordering key for a resident cached extent in [`EvictionIndex`] (board 12315): unmapped extents
 /// before mapped (`CachedExtent::eviction_order`), then least-recently-used (`CachedExtent::used`),

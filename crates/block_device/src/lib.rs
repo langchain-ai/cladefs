@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 //! cladefs's own: a block device kept straight on an extent device, with no filesystem between: a
-//! [`BlockDevice`] on a `storage_device::Device`, the interface Fxfs keeps itself on. It is what
+//! [`BlockDevice`] on a `extent_device::Device`, the interface Fxfs keeps itself on. It is what
 //! a SQLite cell holds, its database (sqlite_cladefs, TASK-296), and a memory cell, a VM's memory
 //! (TASK-456). Not a filesystem: one array of bytes, no names, no files; a cell needing those is
 //! an Fxfs cell.

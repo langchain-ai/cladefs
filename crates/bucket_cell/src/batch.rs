@@ -9,8 +9,8 @@
 
 use crate::layout::{self, CellId, Chain, Contents, Continued, Footer, NewVersion, Segment};
 use crate::writer::Objects;
+use extent_device::ExtentId;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use storage_device::ExtentId;
 
 /// A commit: the extents it seals, which it minted, stored in its segment or, `own`, by their
 /// sequence numbers, on their own; the extents it frees; and the root and the cell's capacity,

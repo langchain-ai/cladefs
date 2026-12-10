@@ -2529,6 +2529,7 @@ mod tests {
     use crate::object_bucket::{ObjectBucket, Request};
     use crate::testing::{Direct, SimBucket};
     use crate::writer::Writer;
+    use extent_device::ExtentId;
     use futures::FutureExt as _;
     use futures::TryStreamExt as _;
     use futures::executor::block_on;
@@ -2537,7 +2538,6 @@ mod tests {
     use std::sync::Arc;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use storage_device::ExtentId;
 
     fn memory_bucket() -> Arc<ObjectBucket> {
         Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""))
@@ -5634,8 +5634,8 @@ mod tests {
         use crate::batch::{Commit, SegmentBuilder};
         use crate::object_bucket::ObjectBucket;
         use crate::routed::{Resolve, RoutedBucket};
+        use extent_device::ExtentId;
         use object_store::memory::InMemory;
-        use storage_device::ExtentId;
 
         struct MapResolver(BTreeMap<u16, Arc<ObjectBucket>>);
         impl Resolve<ObjectBucket> for MapResolver {

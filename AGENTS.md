@@ -11,8 +11,7 @@ A new term of art, or one that changed meaning, goes into it with the change.
 A crate of cladefs's own is named in lower case with underscores (`bucket_cell`, `local_cell`),
 and lives in the directory of that name in `crates/`: the name Rust code says (`use
 bucket_cell::Bucket`), so that one spelling finds a crate in code, manifests, Bazel labels and
-scripts (the user asked for a convention, 2026-11-27). A crate copied from
-Fuchsia keeps the name it came with (`storage_device`). Commands keep their hyphens, whatever
+scripts (the user asked for a convention, 2026-11-27). Commands keep their hyphens, whatever
 crate builds them: binaries (`cladefs-gc`) and examples.
 
 `scripts/tests/test_crate_names.py` holds every crate to it, but the three named before it, which

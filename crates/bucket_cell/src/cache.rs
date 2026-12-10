@@ -4831,7 +4831,7 @@ mod tests {
         let cache = Arc::new(Cache::open(dir.path(), 4 * PART).unwrap());
         let bucket = Arc::new(Direct(SimBucket::new()));
         let cell = crate::layout::test_cell(1);
-        let extent = storage_device::ExtentId::new(cell.id, 1);
+        let extent = extent_device::ExtentId::new(cell.id, 1);
         let data = noise(PART, 7);
         let (writer, origin) =
             block_on(crate::testing::versioned(&bucket, cell, vec![(extent, data.clone())]));

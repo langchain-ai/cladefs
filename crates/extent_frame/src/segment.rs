@@ -10,10 +10,10 @@
 use crate::{Corrupt, Error};
 use base32_id::{Padded, Short};
 use bincode::Options as _;
-use fprint::TypeFingerprint;
+use extent_device::ExtentId;
+use formats::TypeFingerprint;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use storage_device::ExtentId;
 
 /// Serde + `TypeFingerprint` bridge for `Arc<str>` keeping the exact wire encoding and
 /// fingerprint of `String` (board 2272 / TASK-472).

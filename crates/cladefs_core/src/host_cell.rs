@@ -3454,7 +3454,7 @@ mod tests {
             store_v2.starts_with("cladefs cell directory 19\n"),
             "storage=2 must write v19 store: {store_v2}"
         );
-        let ext = storage_device::ExtentId::new(fxfs_cell.id, 1);
+        let ext = extent_device::ExtentId::new(fxfs_cell.id, 1);
         fxfs.local.write(ext, 0, &[0x5a; 4096]).await.unwrap();
         fxfs.local.commit(None).await.unwrap();
         // Its head created behind its opening (board 16305).

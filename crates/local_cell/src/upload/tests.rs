@@ -7,7 +7,7 @@ use crate::{Description, MemDir, Sparse};
 use bucket_cell::fetch::Limits;
 #[allow(unused_imports)]
 use bucket_cell::layout::Keys as _;
-use storage_device::ExtentId;
+use extent_device::ExtentId;
 
 const CELL: bucket_cell::layout::CellId = bucket_cell::layout::test_cell(7);
 

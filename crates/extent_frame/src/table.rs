@@ -17,10 +17,10 @@ use crate::{Corrupt, Error, Keys, crc};
 #[cfg(any(feature = "crypto", feature = "pure-crypto"))]
 use crate::{KeyId, Keyed, Secret};
 use bincode::Options as _;
-use fprint::TypeFingerprint;
+use extent_device::ExtentId;
+use formats::TypeFingerprint;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use storage_device::ExtentId;
 
 /// The most bytes of entries a block holds.
 pub const TABLE_BLOCK: usize = 64 * 1024;

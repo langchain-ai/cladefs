@@ -8,8 +8,8 @@
 //! ([`Aead`]) under a subkey of its cell's DEK ([`Secret::derive`]), from a salt of its own
 //! ([`Salt`]), and its metadata authenticated ([`Secret::mac`]); raw files on local disk are
 //! encrypted a sector at a time ([`xts::Xts`]). Every primitive the workspace encrypts with is
-//! here, over aws-lc-rs, but AES-256-XTS, which it has not (`storage_xts` over `aes`), so that one
-//! crate holds what is secret and how it is used.
+//! here, over aws-lc-rs, plus AES-256-XTS over `aes`, so that one crate holds what is secret and
+//! how it is used.
 
 // Every unsafe block says why it is sound, other threads included (TASK-444.4).
 #![deny(clippy::undocumented_unsafe_blocks)]
@@ -22,7 +22,7 @@ use aws_lc_rs::key_wrap::{AES_256, KeyEncryptionKey, KeyWrap};
 use aws_lc_rs::{hkdf, hmac};
 #[cfg(all(feature = "pure-crypto", not(feature = "crypto")))]
 const NONCE_LEN: usize = 12;
-use fprint::TypeFingerprint;
+use formats::TypeFingerprint;
 use serde::{Deserialize, Serialize};
 #[cfg(any(feature = "crypto", feature = "pure-crypto"))]
 use zeroize::Zeroize;

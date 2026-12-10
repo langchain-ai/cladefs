@@ -26,6 +26,7 @@ use bucket_cell::fetch::{Budget, Limits};
 use bucket_cell::layout::{self, Origin, epoch_of, writer_of};
 use bucket_cell::testing::{Direct, Fault, SimBucket, key_of};
 use bucket_cell::{Error, Recovered, lifecycle, recovery};
+use extent_device::ExtentId;
 use extent_frame::spent::Spent;
 use futures::channel::oneshot;
 use futures::executor::{LocalPool, LocalSpawner, block_on};
@@ -40,7 +41,6 @@ use std::future::Future;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use storage_device::ExtentId;
 
 /// How likely each action is, per step.
 #[derive(Clone, Copy, Debug)]

@@ -52,10 +52,10 @@ use crate::recovery::{self, Recovered, State};
 use crate::states;
 use crate::wal::TakenCell;
 use crate::{EPOCH_SHIFT, Error, rules, trace};
+use extent_device::ExtentId;
 use futures::{StreamExt as _, TryStreamExt as _};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard};
-use storage_device::ExtentId;
 
 /// How many of a segment's extents of their own upload at once, within the writer's budget, which
 /// bounds what they hold: a guest's sparse extents make thousands of little objects a commit, and

@@ -16,10 +16,10 @@ use std::sync::Arc;
 
 use block_device::testing::CopyingWindow;
 use block_device::{BlockDevice, Options};
+use extent_device::DeviceHolder;
+use extent_device::fake_device::FakeDevice;
 use rand::rngs::StdRng;
 use rand::{RngExt as _, SeedableRng as _};
-use storage_device::DeviceHolder;
-use storage_device::fake_device::FakeDevice;
 
 const PAGE: usize = 4096;
 /// The largest the contents grow: with `max_extent_blocks` 2, a rewrite of them whole leaves 80

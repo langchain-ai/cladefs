@@ -42,6 +42,7 @@
 #![cfg(feature = "shuttle")]
 
 use base32_id::Padded;
+use extent_device::ExtentId;
 use extent_frame::segment::{Chain, Footer, NewVersion};
 use local_cell::{
     BucketData, Description, Dir, LocalCell, MemDir, Opening, Options, Rules, set_rules,
@@ -54,7 +55,6 @@ use shuttle::thread;
 use shuttle::{Config, Runner};
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use storage_device::ExtentId;
 
 mod crash;
 mod stalling;

@@ -76,6 +76,7 @@ pub use dax::uffd::{
 };
 pub use dax::{Access, DaxWindow, Private, SecondStage};
 pub use error::{Errno, Error, Result};
+pub use extent_device::ExtentId;
 pub use host::Host;
 pub use host_cell::CellOf;
 pub use memory::{VolatileSlice, VolatileSliceMut};
@@ -85,7 +86,6 @@ pub use open_cell::{
     WindowMapping, WriteBarriers,
 };
 pub use read_only::ReadOnlyCell;
-pub use storage_device::ExtentId;
 
 /// The git commit this build is of (`scripts/build-commit.sh`, TASK-111.7).
 pub const BUILD_COMMIT: &str = env!("CLADEFS_BUILD_COMMIT");

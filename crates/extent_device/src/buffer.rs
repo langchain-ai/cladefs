@@ -1,15 +1,9 @@
 // Copyright 2021 The Fuchsia Authors. All rights reserved.
+// Copyright 2026 The cladefs Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-// Fuchsia's `src/storage/lib/storage_device/src/buffer.rs`, without buffers' VMOs, physical
-// addresses and the pool they were carved from (`buffer_allocator.rs`), which only Fuchsia needs.
-// cladefs (board 10541): a buffer is memory of the heap's, aligned to the device's blocks, and its
-// views are plain slices: every buffer cladefs makes is its own, Fxfs's and its device's alone (on
-// the host, `OpenCellDevice` and `DaemonDevice` copy them to and from the cell; in the guest
-// kernel, the virtio driver maps `kmalloc` and `vmalloc` memory alike), so Fuchsia's untrusted
-// pointer slices (storage_ptr_slice) and its fixed transfer pool had nothing left to guard. What
-// the pool still gave, a bound on the bytes in flight, a device keeps with a [`TransferBudget`].
+//! Block-aligned heap transfer buffers bounded by a device's [`TransferBudget`] (board 10541).
 
 use crate::Mutex;
 use event_listener::{Event, EventListener};

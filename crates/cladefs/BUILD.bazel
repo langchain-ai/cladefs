@@ -257,7 +257,7 @@ _INTEGRATION_TEST_DEPS = _TEST_BIN_DEPS + [
     "//crates/block_device",
     "//crates/host_fs",
     "//crates/node_local",
-    "//crates/storage_device",
+    "//crates/extent_device",
 ] + all_crate_deps(normal_dev = True)
 _INTEGRATION_TEST_PROC_MACRO_DEPS = all_crate_deps(proc_macro = True, proc_macro_dev = True)
 _COMMON_TEST_SRCS = glob(["tests/common/**/*.rs"])

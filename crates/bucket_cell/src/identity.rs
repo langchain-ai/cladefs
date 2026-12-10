@@ -25,7 +25,7 @@ use crate::bucket::{self, Bucket};
 #[cfg(feature = "full")]
 use crate::bucket::{Created, Updated};
 use crate::{Error, layout};
-use fprint::TypeFingerprint;
+use formats::TypeFingerprint;
 use serde::{Deserialize, Serialize};
 
 /// The number no bucket has, whose cells' IDs tests name, as no allocator gives them.

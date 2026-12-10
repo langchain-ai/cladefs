@@ -13,7 +13,7 @@
 //! storage keeps it too, in a cell's state, so that another host taking the cell
 //! has it (TASK-150.6).
 
-use fprint::TypeFingerprint;
+use formats::TypeFingerprint;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 

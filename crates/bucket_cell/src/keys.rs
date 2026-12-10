@@ -70,7 +70,7 @@ use crate::layout::{self, CellId, Head, Kind as Key};
 use crate::lifecycle::{self, Start, Step};
 use extent_frame::{KeyId, Keys};
 use extent_keys::{SALT_LEN, Salt, Secret, Wrapped, kms};
-use fprint::TypeFingerprint;
+use formats::TypeFingerprint;
 use futures::future::{BoxFuture, FutureExt as _, Shared};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -3457,7 +3457,7 @@ mod tests {
     #[test]
     fn forks_whose_tenant_is_forgotten_midway_are_refused() {
         let bucket = Arc::new(Direct(SimBucket::new()));
-        let extent = storage_device::ExtentId::new(TEST_CELL.id, 1);
+        let extent = extent_device::ExtentId::new(TEST_CELL.id, 1);
         let (_writer, origin) =
             block_on(crate::testing::versioned(&bucket, TEST_CELL, vec![(extent, vec![7; 4096])]));
         // The source ring under the host's KMS, which the forget below revokes in place.
@@ -3497,7 +3497,7 @@ mod tests {
     #[test]
     fn resumed_forks_keep_the_kek_their_childs_head_took() {
         let bucket = Arc::new(Direct(SimBucket::new()));
-        let extent = storage_device::ExtentId::new(TEST_CELL.id, 1);
+        let extent = extent_device::ExtentId::new(TEST_CELL.id, 1);
         let (_writer, origin) =
             block_on(crate::testing::versioned(&bucket, TEST_CELL, vec![(extent, vec![7; 4096])]));
         let kms = testing::host_kms();

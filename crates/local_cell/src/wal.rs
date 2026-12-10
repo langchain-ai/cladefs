@@ -68,7 +68,7 @@ use anyhow::{Context as _, Error, ensure};
 use extent_frame::segment::{CellId, Chain, Contents, Footer, epoch_of, writer_of};
 use extent_frame::{KeyId, Salt};
 use extent_keys::{MAC_LEN, SALT_LEN};
-use fprint::TypeFingerprint;
+use formats::TypeFingerprint;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
@@ -180,7 +180,7 @@ pub(crate) mod golden {
         let mut log = log_header(0x5a1d, SEGMENT, &encryption);
         let contents = |epoch: u64, extent: u64| Contents {
             commits: vec![epoch << 20 | 2],
-            extents: vec![(storage_device::ExtentId::new(7, extent), 0, 4096)],
+            extents: vec![(extent_device::ExtentId::new(7, extent), 0, 4096)],
             next_sequence: extent + 1,
             ..Contents::default()
         };
@@ -1760,8 +1760,8 @@ mod tests {
     use super::*;
     use crate::MemDir;
     use crate::layout::create_cell_dirs;
+    use extent_device::ExtentId;
     use extent_frame::segment::{Continued, tag};
-    use storage_device::ExtentId;
 
     const CELL: bucket_cell::layout::CellId = bucket_cell::layout::test_cell(7);
 
@@ -2552,7 +2552,7 @@ mod tests {
         raw.sync().unwrap();
         let enc = encryption();
         let mut contents = commit(1, 1, 0);
-        contents.extents = vec![(storage_device::ExtentId::new(CELL.id, 1), u64::MAX, 4096)];
+        contents.extents = vec![(extent_device::ExtentId::new(CELL.id, 1), u64::MAX, 4096)];
         let record = LogRecord { contents, runs: Runs::Checked(vec![0]) };
         let log = Arc::new(dir.create(&log_path(seg), false).unwrap());
         let salt = new_salt(0, seg);
@@ -2578,7 +2578,7 @@ mod tests {
         raw.sync().unwrap();
         let enc = encryption();
         let mut contents = commit(1, 1, 0);
-        contents.extents = vec![(storage_device::ExtentId::new(CELL.id, 1), u64::MAX - 4096, 4096)];
+        contents.extents = vec![(extent_device::ExtentId::new(CELL.id, 1), u64::MAX - 4096, 4096)];
         let record = LogRecord { contents, runs: Runs::Held(Bytes(vec![0u8; 4096])) };
         let log = Arc::new(dir.create(&log_path(seg), false).unwrap());
         let salt = new_salt(0, seg);

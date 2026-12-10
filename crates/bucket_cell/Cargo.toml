@@ -16,7 +16,6 @@ required-features = ["full"]
 
 [dependencies]
 formats.workspace = true
-fprint.workspace = true
 cladefs_config = { workspace = true, optional = true }
 host_fs = { workspace = true, optional = true }
 base32_id.workspace = true
@@ -57,7 +56,7 @@ rustc-hash.workspace = true
 serde.workspace = true
 serde_json = { version = "1.0.154", optional = true }
 sha2.workspace = true
-storage_device = { path = "../storage_device", default-features = false }
+extent_device = { path = "../extent_device", default-features = false }
 thiserror.workspace = true
 tokio = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
@@ -99,7 +98,7 @@ full = [
     "dep:node_local",
     "extent_frame/crypto",
     "extent_keys/crypto",
-    "storage_device/fake-device",
+    "extent_device/fake-device",
     "dep:host_fs",
     "dep:async-trait",
     "dep:backtrace",

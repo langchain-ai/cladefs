@@ -2678,7 +2678,7 @@ mod tests {
     use bucket_cell::layout::test_cell;
     use bucket_cell::testing::{Direct, SimBucket};
     use bucket_cell::{head, lifecycle};
-    use storage_device::ExtentId;
+    use extent_device::ExtentId;
 
     struct SingleKey {
         id: KeyId,

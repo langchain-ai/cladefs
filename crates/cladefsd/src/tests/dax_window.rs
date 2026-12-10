@@ -165,7 +165,7 @@ fn macos_dax_disk_window_retry_and_concurrent_race() {
             tokio::task::spawn_blocking(move || {
                 let dev = cladefs_fs::OpenCellDevice::new(open_bg, None).unwrap();
                 let blocks = block_device::BlockDevice::open(
-                    storage_device::DeviceHolder::new(dev),
+                    extent_device::DeviceHolder::new(dev),
                     Default::default(),
                 )
                 .unwrap();
@@ -493,7 +493,7 @@ fn macos_dax_disk_compaction_preserves_live_unmodified_blocks_in_stage2() {
             tokio::task::spawn_blocking(move || {
                 let dev = cladefs_fs::OpenCellDevice::new(open_bg, None).unwrap();
                 let blocks = block_device::BlockDevice::open(
-                    storage_device::DeviceHolder::new(dev),
+                    extent_device::DeviceHolder::new(dev),
                     block_device::Options { max_extent_blocks: 512 },
                 )
                 .unwrap();
@@ -681,7 +681,7 @@ fn macos_dax_disk_cold_discard_preserves_live_sibling_blocks() {
             tokio::task::spawn_blocking(move || {
                 let dev = cladefs_fs::OpenCellDevice::new(open_bg, None).unwrap();
                 let blocks = block_device::BlockDevice::open(
-                    storage_device::DeviceHolder::new(dev),
+                    extent_device::DeviceHolder::new(dev),
                     block_device::Options { max_extent_blocks: 512 },
                 )
                 .unwrap();
@@ -828,7 +828,7 @@ fn macos_dax_disk_grow_and_discard_in_old_eof_host_page() {
             tokio::task::spawn_blocking(move || {
                 let dev = cladefs_fs::OpenCellDevice::new(open_bg, None).unwrap();
                 let blocks = block_device::BlockDevice::open(
-                    storage_device::DeviceHolder::new(dev),
+                    extent_device::DeviceHolder::new(dev),
                     block_device::Options { max_extent_blocks: 512 },
                 )
                 .unwrap();

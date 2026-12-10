@@ -29,7 +29,7 @@ _BASE_DEPS = [
     "//crates/formats",
     "//crates/host_fs",
     "//crates/node_local",
-    "//crates/storage_device",
+    "//crates/extent_device",
     "//crates/unkernel_host",
     "//crates/v8_wasm",
 ]

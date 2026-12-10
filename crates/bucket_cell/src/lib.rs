@@ -127,7 +127,7 @@ pub mod keys {
     use crate::layout::CellId;
     use extent_frame::{KeyId, Keys, Secret};
     use extent_keys::{SALT_LEN, Salt, Wrapped};
-    use fprint::TypeFingerprint;
+    use formats::TypeFingerprint;
     use serde::{Deserialize, Serialize};
     use std::collections::{BTreeSet, HashMap};
     use std::sync::{Arc, RwLock};
@@ -354,7 +354,7 @@ pub mod keys {
     use crate::layout::CellId;
     use extent_frame::{KeyId, Keys, Secret};
     use extent_keys::Wrapped;
-    use fprint::TypeFingerprint;
+    use formats::TypeFingerprint;
     use serde::{Deserialize, Serialize};
     use std::sync::Arc;
 

@@ -29,7 +29,7 @@ rand.workspace = true
 # cladefs: the memory backend's protocol (`memory_backend`).
 serde.workspace = true
 serde_json = "1.0.154"
-storage_device.workspace = true
+extent_device.workspace = true
 tokio.workspace = true
 zerocopy.workspace = true
 

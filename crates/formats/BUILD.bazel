@@ -18,7 +18,9 @@ cladefs_rust_library(
     name = "formats",
     srcs = glob(["src/**/*.rs"]),
     aliases = aliases(),
-    proc_macro_deps = all_crate_deps(proc_macro = True),
+    proc_macro_deps = [
+        "//crates/formats_macros",
+    ] + all_crate_deps(proc_macro = True),
     deps = all_crate_deps(normal = True),
 )
 
@@ -27,6 +29,8 @@ cladefs_rust_test(
     aliases = aliases(normal_dev = True, proc_macro_dev = True),
     crate = ":formats",
     data = ["//:Cargo.lock", "//formats:all"],
-    proc_macro_deps = all_crate_deps(proc_macro_dev = True),
+    proc_macro_deps = [
+        "//crates/formats_macros",
+    ] + all_crate_deps(proc_macro_dev = True),
     deps = all_crate_deps(normal_dev = True),
 )

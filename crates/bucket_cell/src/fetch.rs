@@ -50,6 +50,7 @@ use crate::lru::LruMap;
 use crate::object::{self, TAIL};
 use crate::peer::{Peer, Peers};
 use crate::trace::{self, Source};
+use extent_device::ExtentId;
 use futures::channel::oneshot;
 use futures::future::{BoxFuture, FutureExt as _, Shared};
 use std::borrow::Cow;
@@ -58,7 +59,6 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
-use storage_device::ExtentId;
 
 /// Whether a read waits for its data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

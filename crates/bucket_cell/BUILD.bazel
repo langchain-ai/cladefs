@@ -36,10 +36,9 @@ _BASE_DEPS = [
     "//crates/base32_id",
     "//crates/cladefs_config",
     "//crates/formats",
-    "//crates/fprint",
     "//crates/gcs_proto",
     "//crates/host_fs",
-    "//crates/storage_device",
+    "//crates/extent_device",
 ]
 
 _PROD_DEPS = _BASE_DEPS + [
@@ -81,8 +80,7 @@ cladefs_rust_library(
         "//crates/extent_frame:extent_frame_keyless",
         "//crates/extent_keys:extent_keys_keyless",
         "//crates/formats",
-        "//crates/fprint",
-        "//crates/storage_device",
+        "//crates/extent_device",
         "@crates//:bincode",
         "@crates//:bytes",
         "@crates//:fail",
@@ -112,8 +110,7 @@ cladefs_rust_library(
         "//crates/extent_frame:extent_frame_pure_crypto",
         "//crates/extent_keys:extent_keys_pure_crypto",
         "//crates/formats",
-        "//crates/fprint",
-        "//crates/storage_device",
+        "//crates/extent_device",
         "@crates//:bincode",
         "@crates//:bytes",
         "@crates//:fail",

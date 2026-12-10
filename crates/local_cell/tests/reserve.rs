@@ -15,6 +15,7 @@ mod common;
 
 use bucket_cell::keys::Ring;
 use common::noise;
+use extent_device::ExtentId;
 use local_cell::footprint::{DiskFull, Reserve};
 use local_cell::{
     Description, EphemeralOpening, LocalCell, LocalCheckpoint, MemDir, Options, UNKEPT_DEK,
@@ -22,7 +23,6 @@ use local_cell::{
 use rand::rngs::StdRng;
 use rand::{RngExt as _, SeedableRng as _};
 use std::collections::BTreeMap;
-use storage_device::ExtentId;
 
 const BLOCK: u64 = 4096;
 const CELL: bucket_cell::layout::CellId = bucket_cell::layout::test_cell(7);

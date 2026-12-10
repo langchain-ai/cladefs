@@ -28,7 +28,7 @@ fn holding(data: &[u8]) -> (Arc<RoutedBucket>, Location) {
         Arc::new(ObjectBucket::new(Arc::new(object_store::memory::InMemory::new()), "").unrouted());
     let cell = layout::test_cell(1);
     let key = layout::flat::segment(cell, 1, 1);
-    let extent = storage_device::ExtentId::new(1, 1);
+    let extent = extent_device::ExtentId::new(1, 1);
     let contents = layout::Contents {
         extents: vec![(extent, 0, data.len() as u64)],
         ..layout::Contents::default()
@@ -979,7 +979,7 @@ fn holding_gated(data: &[u8]) -> (Arc<GatedStore>, Arc<RoutedBucket>, Location) 
     let bucket = Arc::new(ObjectBucket::new(store.clone(), "").unrouted());
     let cell = layout::test_cell(1);
     let key = layout::flat::segment(cell, 1, 1);
-    let extent = storage_device::ExtentId::new(1, 1);
+    let extent = extent_device::ExtentId::new(1, 1);
     let contents = layout::Contents {
         extents: vec![(extent, 0, data.len() as u64)],
         ..layout::Contents::default()

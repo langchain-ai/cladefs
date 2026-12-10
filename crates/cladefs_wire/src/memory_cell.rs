@@ -58,10 +58,10 @@ use block_device::{BlockDevice, Contents, Options};
 use cladefs_core::dax::hvf::{GuestRam, HvfRamStage};
 use cladefs_core::error::{Errno, Error};
 use cladefs_core::{CellVersion, MappingContents, WindowMapping};
+use extent_device::DeviceHolder;
 use std::path::Path;
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
-use storage_device::DeviceHolder;
 #[cfg(target_os = "linux")]
 use {
     crate::Unmapped,
@@ -520,7 +520,7 @@ impl MemoryCell {
 
     /// The extents the cell holds, read whole: those its image's last commit names, and those
     /// it has yet to free.
-    pub fn extents(&self) -> Result<Vec<storage_device::ExtentId>, Error> {
+    pub fn extents(&self) -> Result<Vec<extent_device::ExtentId>, Error> {
         self.blocks.extents().map_err(Error::new)
     }
 

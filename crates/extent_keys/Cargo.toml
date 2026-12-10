@@ -9,8 +9,8 @@ publish = false
 
 [dependencies]
 base32_id.workspace = true
-# cladefs: AES-256-XTS for raw files, which aws-lc-rs has not (TASK-411.5): Fuchsia's storage_xts
-# (BSD-3-Clause) over RustCrypto's aes (MIT OR Apache-2.0), its key schedules zeroed on drop.
+# cladefs: AES-256-XTS for raw files, which aws-lc-rs has not (TASK-411.5): RustCrypto's aes
+# (MIT OR Apache-2.0), its key schedules zeroed on drop.
 aes = { workspace = true, features = ["zeroize"], optional = true }
 aws-lc-rs = { workspace = true, optional = true }
 # cladefs: aws-lc's EVP interface, which aws-lc-rs builds on already, for AES-256-GCM's tag of
@@ -21,7 +21,6 @@ getrandom = { version = "0.4.3", features = ["wasm_js"], optional = true }
 sha2 = { workspace = true, optional = true }
 # cladefs: atexit(3), which stops random draws as the process exits (src/random.rs, TASK-650).
 formats.workspace = true
-fprint.workspace = true
 # cladefs: the environment a KMS's variables are read from, an embedder's over the process's
 # (`node_local::env::vars_os`, board 13471).
 node_local = { workspace = true, optional = true }
@@ -53,14 +52,12 @@ object_store = { workspace = true, optional = true }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls"], optional = true }
 serde.workspace = true
 serde_json = { version = "1.0.154", optional = true }
-storage_xts = { workspace = true, optional = true }
 # The `testing` feature's: an OpenBao dev server's files (TASK-411.16).
 tempfile = { workspace = true, optional = true }
 thiserror.workspace = true
 # tokio itself, outside the madsim simulation (doc-24).
 tokio = { version = "=1.54.1", default-features = false, features = ["rt", "rt-multi-thread", "net", "time", "sync"], optional = true }
 url = { workspace = true, optional = true }
-zerocopy = { workspace = true, optional = true }
 zeroize = { workspace = true, features = ["serde"], optional = true }
 
 [dev-dependencies]
@@ -83,8 +80,6 @@ pure-crypto = [
     "dep:aes",
     "dep:getrandom",
     "dep:sha2",
-    "dep:storage_xts",
-    "dep:zerocopy",
     "dep:zeroize",
 ]
 crypto = [
@@ -103,10 +98,8 @@ crypto = [
     "dep:reqwest",
     "dep:serde_json",
     "dep:sha2",
-    "dep:storage_xts",
     "dep:tokio",
     "dep:url",
-    "dep:zerocopy",
     "dep:zeroize",
 ]
 # cladefs: what tests of encryption at rest outside this crate need, as its own have it: a KMS that

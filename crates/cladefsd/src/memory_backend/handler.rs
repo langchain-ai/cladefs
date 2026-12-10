@@ -12664,7 +12664,7 @@ pub(super) fn open_blocks(embedded: &Arc<EmbeddedCell>) -> Result<Arc<BlockDevic
     let device =
         embedded.device().map_err(|err| format!("its memory cell as a device: {err:#}"))?;
     let blocks = BlockDevice::open(
-        storage_device::DeviceHolder::new(device),
+        extent_device::DeviceHolder::new(device),
         block_device::Options::default(),
     )
     .map_err(|err| format!("its memory cell's image: {err:#}"))?;
@@ -12679,7 +12679,7 @@ fn open_blocks_read_only(embedded: &Arc<EmbeddedCell>) -> Result<Arc<BlockDevice
     let device =
         embedded.device().map_err(|err| format!("its memory cell as a device: {err:#}"))?;
     let blocks = BlockDevice::open_read_only(
-        storage_device::DeviceHolder::new(device),
+        extent_device::DeviceHolder::new(device),
         block_device::Options::default(),
     )
     .map_err(|err| format!("its memory cell's committed image: {err:#}"))?;

@@ -27,13 +27,13 @@
 
 use crate::layout::{Data, Extent};
 use bucket_cell::recovery::{ENTRY_BYTES, RUN_BYTES};
+use extent_device::ExtentId;
 use extent_frame::segment::CellId;
 use extent_frame::segment::Location;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use storage_device::ExtentId;
 
 /// A cell's extents, in layers. See the module's docs.
 pub(crate) struct Extents {

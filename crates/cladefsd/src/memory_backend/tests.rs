@@ -2726,7 +2726,7 @@ fn seed_disk_cell<R>(
     create_disk_cell(&runtime, path, cladefs_core::memory::memory_capacity(disk_size));
     let embed = crate::embedded::embed_at(tenant.daemon(), path, tenant.memory_arena().clone());
     let embedded = runtime.block_on(embed).unwrap();
-    let dev = storage_device::DeviceHolder::new(embedded.device().unwrap());
+    let dev = extent_device::DeviceHolder::new(embedded.device().unwrap());
     let blocks = block_device::BlockDevice::open(dev, Default::default()).unwrap();
     blocks.resize(disk_size).unwrap();
     let out = seed(&blocks);
@@ -2834,7 +2834,7 @@ fn disk_read_fault_rewrite_must_not_commit_uncommitted_discard() {
 
     // Reopen a fresh `BlockDevice` view over the disk cell and inspect committed page 0:
     // because `window.commit` was never called, page 0 must still hold `0xAB`, NOT zeros.
-    let fresh_dev = storage_device::DeviceHolder::new(disk_embedded.device().unwrap());
+    let fresh_dev = extent_device::DeviceHolder::new(disk_embedded.device().unwrap());
     let fresh_blocks = block_device::BlockDevice::open(fresh_dev, Default::default()).unwrap();
     let mut committed_page0 = vec![0u8; ps as usize];
     assert_eq!(fresh_blocks.read(0, &mut committed_page0).unwrap(), ps as usize);
@@ -3122,7 +3122,7 @@ fn disk_resize_grows_across_partial_node_without_clobbering_dirty_pages() {
     let _ = joined_within(serving, std::time::Duration::from_secs(30));
 
     // Reopen a fresh `BlockDevice` and verify the durable size and all three pages.
-    let fresh_dev = storage_device::DeviceHolder::new(disk_embedded.device().unwrap());
+    let fresh_dev = extent_device::DeviceHolder::new(disk_embedded.device().unwrap());
     let fresh_blocks = block_device::BlockDevice::open(fresh_dev, Default::default()).unwrap();
     assert_eq!(fresh_blocks.size().unwrap(), grown_size);
     for (off, expected) in
@@ -3293,7 +3293,7 @@ fn disk_discard_over_budget_preserves_dirty_pages_and_uncommitted_semantics() {
     let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
     let _ = joined_within(serving, std::time::Duration::from_secs(30));
 
-    let fresh_dev = storage_device::DeviceHolder::new(disk_embedded.device().unwrap());
+    let fresh_dev = extent_device::DeviceHolder::new(disk_embedded.device().unwrap());
     let fresh_blocks = block_device::BlockDevice::open(fresh_dev, Default::default()).unwrap();
     for (page, expected) in [(0u64, 0u8), (1, 0xE7), (2, 0), (3, 4), (4, 0x9B), (38, 0)] {
         let mut buf = vec![0u8; ps as usize];
@@ -3370,7 +3370,7 @@ fn disk_resize_must_not_commit_uncommitted_discard() {
     // (`0xBC`) if resize did not commit dirty state, or its post-rewrite bytes (`0xCD`) if
     // resize committed coherently — NEVER all zeros; and uncommitted discard of page 0 must not
     // have wiped committed `0xAB` without a commit.
-    let fresh_dev = storage_device::DeviceHolder::new(disk_embedded.device().unwrap());
+    let fresh_dev = extent_device::DeviceHolder::new(disk_embedded.device().unwrap());
     let fresh_blocks = block_device::BlockDevice::open(fresh_dev, Default::default()).unwrap();
     assert_eq!(
         fresh_blocks.size().unwrap(),
@@ -3464,7 +3464,7 @@ fn disk_resize_with_pending_discard_commits_coherently_on_next_commit() {
     let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
     let _ = joined_within(serving, std::time::Duration::from_secs(30));
 
-    let fresh_dev = storage_device::DeviceHolder::new(disk_embedded.device().unwrap());
+    let fresh_dev = extent_device::DeviceHolder::new(disk_embedded.device().unwrap());
     let fresh_blocks = block_device::BlockDevice::open(fresh_dev, Default::default()).unwrap();
     assert_eq!(fresh_blocks.size().unwrap(), grown_size);
     for (off, expected) in [(0u64, 0u8), (ps, 0xCD), (initial_size, 0xEF)] {
@@ -3525,7 +3525,7 @@ fn disk_resize_with_pending_discard_survives_clean_detach_and_failed_resize_keep
     let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
     let _ = joined_within(serving, std::time::Duration::from_secs(30));
 
-    let fresh_dev = storage_device::DeviceHolder::new(disk_embedded.device().unwrap());
+    let fresh_dev = extent_device::DeviceHolder::new(disk_embedded.device().unwrap());
     let fresh_blocks = block_device::BlockDevice::open(fresh_dev, Default::default()).unwrap();
     assert_eq!(
         fresh_blocks.size().unwrap(),
@@ -3560,7 +3560,7 @@ fn disk_resize_with_pending_discard_survives_clean_detach_and_failed_resize_keep
                 tenant.memory_arena().clone(),
             ))
             .unwrap();
-        let dev = storage_device::DeviceHolder::new(embedded.device().unwrap());
+        let dev = extent_device::DeviceHolder::new(embedded.device().unwrap());
         let blocks = block_device::BlockDevice::open(dev, Default::default()).unwrap();
         blocks.resize(initial_size).unwrap();
         blocks.write(0, &vec![0x55u8; ps as usize]).unwrap();
@@ -3705,7 +3705,7 @@ fn disk_reclaims_clean_private_pages_after_commit_and_reads_back_shared() {
     assert_eq!(runtime.block_on(window.disk("disk", disk_cell.clone())), Ok(disk_size));
 
     let nb = {
-        let dev = storage_device::DeviceHolder::new(disk_embedded.device().unwrap());
+        let dev = extent_device::DeviceHolder::new(disk_embedded.device().unwrap());
         let blocks = block_device::BlockDevice::open(dev, Default::default()).unwrap();
         blocks.node_bytes().next_multiple_of(ps)
     };
@@ -3757,7 +3757,7 @@ fn disk_reclaims_clean_private_pages_after_commit_and_reads_back_shared() {
     let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
     let _ = joined_within(serving, std::time::Duration::from_secs(30));
 
-    let fresh_dev = storage_device::DeviceHolder::new(disk_embedded.device().unwrap());
+    let fresh_dev = extent_device::DeviceHolder::new(disk_embedded.device().unwrap());
     let fresh_blocks = block_device::BlockDevice::open(fresh_dev, Default::default()).unwrap();
     for (off, expected) in [(offsets[0], 0x20u8), (offsets[1], 0xEEu8), (offsets[2], 0x22u8)] {
         let mut buf = vec![0u8; ps as usize];
@@ -3806,7 +3806,7 @@ fn disk_reclaim_concurrent_reads_and_writes_never_fault_or_lose_writes() {
     assert_eq!(runtime.block_on(window.disk("disk", disk_cell.clone())), Ok(disk_size));
 
     let nb = {
-        let dev = storage_device::DeviceHolder::new(disk_embedded.device().unwrap());
+        let dev = extent_device::DeviceHolder::new(disk_embedded.device().unwrap());
         let blocks = block_device::BlockDevice::open(dev, Default::default()).unwrap();
         blocks.node_bytes().next_multiple_of(ps)
     };
@@ -3885,7 +3885,7 @@ fn disk_reclaim_concurrent_reads_and_writes_never_fault_or_lose_writes() {
     let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
     let _ = joined_within(serving, std::time::Duration::from_secs(30));
 
-    let fresh_dev = storage_device::DeviceHolder::new(disk_embedded.device().unwrap());
+    let fresh_dev = extent_device::DeviceHolder::new(disk_embedded.device().unwrap());
     let fresh_blocks = block_device::BlockDevice::open(fresh_dev, Default::default()).unwrap();
     let mut checks = vec![(nb, 0x5Au8)];
     for (i, &node) in write_nodes.iter().enumerate() {
@@ -4282,7 +4282,7 @@ fn guest_dirty_commit_snapshot_and_reclaim_preserves_uncommitted() {
     // - unreported pages (`node1_off + ps`, `node2_off`) MUST still read zeros in the root
     let zeros = vec![0u8; ps as usize];
     {
-        let dev = storage_device::DeviceHolder::new(
+        let dev = extent_device::DeviceHolder::new(
             cladefs_fs::OpenCellDevice::new(disk_cell.clone(), None).unwrap(),
         );
         let mid = block_device::BlockDevice::open(dev, Default::default()).unwrap();
@@ -4337,7 +4337,7 @@ fn guest_dirty_commit_snapshot_and_reclaim_preserves_uncommitted() {
     let _ = joined_within(serving, std::time::Duration::from_secs(30));
 
     // Reopen the BlockDevice directly and verify all pages were durably persisted.
-    let dev = storage_device::DeviceHolder::new(
+    let dev = extent_device::DeviceHolder::new(
         cladefs_fs::OpenCellDevice::new(disk_cell.clone(), None).unwrap(),
     );
     let reopened = block_device::BlockDevice::open(dev, Default::default()).unwrap();
@@ -4968,9 +4968,8 @@ fn pagemap_scan_enotty_falls_back_for_disk_commit_reclaim_and_persist() {
     joined_within(serving, std::time::Duration::from_secs(30)).unwrap();
 
     // Verify both the committed disk page and persisted RAM survived cleanly.
-    let dev = storage_device::DeviceHolder::new(
-        cladefs_fs::OpenCellDevice::new(disk_cell, None).unwrap(),
-    );
+    let dev =
+        extent_device::DeviceHolder::new(cladefs_fs::OpenCellDevice::new(disk_cell, None).unwrap());
     let reopened = block_device::BlockDevice::open(dev, Default::default()).unwrap();
     let mut got = vec![0u8; ps as usize];
     assert_eq!(reopened.read(ps, &mut got).unwrap(), ps as usize);
@@ -5146,7 +5145,7 @@ fn disk_async_ordered_commits_snapshot_fence_and_survive_vmm_drop() {
         Ok(())
     );
     {
-        let dev = storage_device::DeviceHolder::new(
+        let dev = extent_device::DeviceHolder::new(
             cladefs_fs::OpenCellDevice::new(disk_cell.clone(), None).unwrap(),
         );
         let mid = block_device::BlockDevice::open(dev, Default::default()).unwrap();
@@ -5170,9 +5169,8 @@ fn disk_async_ordered_commits_snapshot_fence_and_survive_vmm_drop() {
     joined_within(serving, std::time::Duration::from_secs(30)).unwrap();
 
     // Reopen `BlockDevice` directly on `disk_cell` and verify every invariant:
-    let dev = storage_device::DeviceHolder::new(
-        cladefs_fs::OpenCellDevice::new(disk_cell, None).unwrap(),
-    );
+    let dev =
+        extent_device::DeviceHolder::new(cladefs_fs::OpenCellDevice::new(disk_cell, None).unwrap());
     let reopened = block_device::BlockDevice::open(dev, Default::default()).unwrap();
     assert_eq!(reopened.size().unwrap(), 12 * ps);
     let mut got = vec![0u8; ps as usize];
@@ -5243,7 +5241,7 @@ fn concurrent_uffd_cold_faults_overlap_do_not_block_hot_faults_and_fence_barrier
                 tenant.memory_arena().clone(),
             ))
             .unwrap();
-        let dev = storage_device::DeviceHolder::new(seed_embedded.device().unwrap());
+        let dev = extent_device::DeviceHolder::new(seed_embedded.device().unwrap());
         let blocks = block_device::BlockDevice::open(dev, Default::default()).unwrap();
         blocks.resize(disk_size).unwrap();
 
@@ -6039,9 +6037,8 @@ fn direct_commit_virtqueue_persists_dirty_runs_and_syncs_state() {
     // (without the VMM closing its socket), preventing a failed snapshot from resuming a dead VQ.
     assert!(joined_within(serving, std::time::Duration::from_secs(30)).is_err());
 
-    let dev = storage_device::DeviceHolder::new(
-        cladefs_fs::OpenCellDevice::new(disk_cell, None).unwrap(),
-    );
+    let dev =
+        extent_device::DeviceHolder::new(cladefs_fs::OpenCellDevice::new(disk_cell, None).unwrap());
     let reopened = block_device::BlockDevice::open(dev, Default::default()).unwrap();
     let mut got = vec![0u8; ps as usize];
     assert_eq!(reopened.read(ps, &mut got).unwrap(), ps as usize);
@@ -6245,7 +6242,7 @@ fn attached_disk_releases_final_open_cell_asynchronously_on_vm_teardown() {
             .block_on(cladefs_core::open_cell::Opening::here().unwrap().open(&disk_path))
             .expect("reopen F_DISK cell after asynchronous close"),
     );
-    let dev = storage_device::DeviceHolder::new(
+    let dev = extent_device::DeviceHolder::new(
         cladefs_fs::OpenCellDevice::new(reopened_cell.clone(), None).unwrap(),
     );
     let reopened = block_device::BlockDevice::open(dev, Default::default()).unwrap();

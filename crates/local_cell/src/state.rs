@@ -29,6 +29,7 @@ use crate::shared::Shared;
 use crate::sync::{MutexGuard, rules};
 use crate::wal::Queue;
 use anyhow::{Error, bail};
+use extent_device::{ExtentId, NoExtent};
 use extent_frame::segment::CellId;
 use extent_frame::segment::Location;
 use extent_frame::spent::Spent;
@@ -39,7 +40,6 @@ use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
-use storage_device::{ExtentId, NoExtent};
 
 /// Lock-free atomic snapshot of `LocalCell` fields scraped by `/metrics` and `Uploader` lag checks
 /// so scrapes and lag checks never stall behind a commit holding `LocalCell::state` across disk

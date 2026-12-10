@@ -172,7 +172,7 @@ fn image(path: &Path, at: u64, len: usize) -> Vec<u8> {
             let options =
                 block_device::Options { max_extent_blocks: crate::disk_image::MAX_EXTENT_BLOCKS };
             let blocks =
-                BlockDevice::open_read_only(storage_device::DeviceHolder::new(device), options)
+                BlockDevice::open_read_only(extent_device::DeviceHolder::new(device), options)
                     .unwrap();
             let mut buf = vec![0; len];
             assert_eq!(blocks.read(at, &mut buf).unwrap(), len);

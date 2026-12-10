@@ -22,12 +22,17 @@
 //! binaries) and `fxfs` (for guest Linux kernels) — so partial upgrades and rollbacks remain safe
 //! without per-format gate knobs.
 
+extern crate self as formats;
+
 use std::ops::RangeInclusive;
 
 pub mod adversarial;
+pub mod fingerprint;
 pub mod gates;
 pub mod golden;
 
+pub use fingerprint::TypeFingerprint;
+pub use formats_macros::TypeFingerprint;
 pub use gates::{GateError, Gates, Ratchet};
 
 /// A family of formats, and the versions of it this build reads.

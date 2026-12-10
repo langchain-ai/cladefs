@@ -5,7 +5,7 @@
 //! cladefs: the bucket layout's golden corpus (doc-28, board 10038): every frozen version of every
 //! bucket object kind and the key grammar is read by every later build. Framed envelopes are tested
 //! in `formats/extent-frame/`; here each object's versioned payload (and the key grammar) is pinned
-//! alongside `fprint::TypeFingerprint` of every serde type.
+//! alongside `formats::TypeFingerprint` of every serde type.
 
 use crate::cell::Kind as CellKind;
 use crate::checkpoint;
@@ -21,13 +21,13 @@ use crate::objectid::BlockTaker;
 use crate::passed::{CollectorLease, Passed, Sum, Usage};
 use crate::record::Made;
 use crate::recovery::{Begun, State};
+use extent_device::ExtentId;
 use extent_frame::spent::Spent;
 use extent_frame::table::{self, Appendix, Block, TableFooter};
 use extent_keys::Wrapped;
+use formats::TypeFingerprint;
 use formats::golden::Family as _;
-use fprint::TypeFingerprint;
 use std::collections::BTreeMap;
-use storage_device::ExtentId;
 
 const CELL: CellId = CellId { tenant: 0x2f, id: (3 << 48) | 7 };
 const PARENT: CellId = CellId { tenant: 0x2f, id: (1 << 48) | 5 };

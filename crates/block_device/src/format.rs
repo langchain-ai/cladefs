@@ -29,11 +29,11 @@
 //! to free once the root is durable, and the extent listing more of them, if any, and the tree
 //! ([`TreeRoot`]): the contents' size, the tree's height, the ref to its top node, and the extents
 //! the last commit left less than half live, to be compacted by the next, at most
-//! [`SPARSE_KEPT`]. An extent device's root is small ([`storage_device::MAX_ROOT`], the extent
+//! [`SPARSE_KEPT`]. An extent device's root is small ([`extent_device::MAX_ROOT`], the extent
 //! daemon's 4 KiB), and the root at its largest fits it ([`MAX_ROOT_BYTES`]).
 
 use anyhow::{Context as _, Error, ensure};
-use storage_device::ExtentId;
+use extent_device::ExtentId;
 
 /// The bytes of a ref.
 const REF_BYTES: usize = 24;
@@ -80,7 +80,7 @@ pub(crate) const MAX_JOURNAL_TOTAL_BLOCKS: u32 = 64;
 pub(crate) const MAX_JOURNAL_DECODE_BLOCKS: u32 = 4096;
 
 /// Maximum serialized byte size of the v3 delta-journal section in `Root` (including its 4-byte
-/// entry count). Chosen so `MAX_ROOT_BYTES_V2 + MAX_JOURNAL_BYTES <= storage_device::MAX_ROOT`.
+/// entry count). Chosen so `MAX_ROOT_BYTES_V2 + MAX_JOURNAL_BYTES <= extent_device::MAX_ROOT`.
 pub(crate) const MAX_JOURNAL_BYTES: usize = 2048;
 
 /// The bytes before an extent's owners: their version, and how many follow.
@@ -554,10 +554,10 @@ impl Root {
             }
         }
         ensure!(
-            out.len() <= storage_device::MAX_ROOT,
+            out.len() <= extent_device::MAX_ROOT,
             "encoded root of {} bytes exceeds {}",
             out.len(),
-            storage_device::MAX_ROOT
+            extent_device::MAX_ROOT
         );
         Ok(out)
     }
@@ -594,10 +594,10 @@ impl Root {
             return Ok(None);
         }
         ensure!(
-            bytes.len() <= storage_device::MAX_ROOT,
+            bytes.len() <= extent_device::MAX_ROOT,
             "root of {} bytes exceeds {}",
             bytes.len(),
-            storage_device::MAX_ROOT
+            extent_device::MAX_ROOT
         );
         let mut reader = Reader(bytes);
         ensure!(
@@ -928,7 +928,7 @@ mod tests {
         };
         assert_eq!(root.encode_as(2).unwrap().len(), MAX_ROOT_BYTES_V2);
         // Fill the v3 journal up to MAX_JOURNAL_ENTRIES (64 entries * 28 B + 4 B = 1796 <= 2048 B)
-        // and verify it fits well within MAX_ROOT_BYTES <= storage_device::MAX_ROOT.
+        // and verify it fits well within MAX_ROOT_BYTES <= extent_device::MAX_ROOT.
         let mut root_v3 = root;
         root_v3.journal = (0..MAX_JOURNAL_ENTRIES as u64)
             .map(|i| JournalEntry {
@@ -938,7 +938,7 @@ mod tests {
             .collect();
         let encoded_v3 = root_v3.encode_as(3).unwrap();
         assert!(encoded_v3.len() <= MAX_ROOT_BYTES);
-        assert!(encoded_v3.len() <= storage_device::MAX_ROOT);
+        assert!(encoded_v3.len() <= extent_device::MAX_ROOT);
     }
 
     /// Frozen v2 `Root` shape used solely to verify the frozen v2 golden corpus `.txt` snapshots

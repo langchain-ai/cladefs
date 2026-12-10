@@ -1,0 +1,30 @@
+# cladefs's own: the extent-store `Device` trait, aligned transfer buffers (`TransferBudget`),
+# extent identifiers and errors (`ExtentId`, `ExtentRange`, `OpenExtents`), and the in-memory
+# `FakeDevice` test harness.
+[package]
+name = "extent_device"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+default = ["fake-device"]
+fake-device = ["dep:rand"]
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+bitflags.workspace = true
+event-listener.workspace = true
+formats.workspace = true
+futures.workspace = true
+rand = { workspace = true, optional = true }
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+rand.workspace = true
+
+[lints]
+workspace = true

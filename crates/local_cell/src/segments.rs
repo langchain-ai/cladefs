@@ -25,13 +25,13 @@ use crate::timings::{self, Timing, durable, framing as framing_phase};
 use crate::wal::{LogHeader, log_header_as, new_salt};
 use anyhow::{Context as _, Error, anyhow, bail, ensure};
 use bucket_cell::keys::Ring;
+use extent_device::ExtentId;
 use extent_frame::segment::{Chain, Contents, Continued, Footer, NewVersion, epoch_of};
 use extent_frame::{Keys as _, PART};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use storage_device::ExtentId;
 
 /// cladefs: the bytes of a sector of an open segment, whose raw file an encrypted cell encrypts a
 /// sector at a time, AES-256-XTS, the sector its tweak (doc-16, TASK-411.5, [`crate::raw`]):

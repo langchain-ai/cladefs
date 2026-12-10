@@ -5,7 +5,7 @@
 // cladefs's own: where a device keeps data, as backlog doc-4's extent store names it.
 
 use crate::Mutex;
-use fprint::TypeFingerprint;
+use formats::TypeFingerprint;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::ops::Range;

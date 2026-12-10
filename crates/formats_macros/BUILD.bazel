@@ -15,10 +15,9 @@ filegroup(
 )
 
 cladefs_rust_proc_macro(
-    name = "fprint_macros",
+    name = "formats_macros",
     srcs = glob(["src/**/*.rs"]),
     aliases = aliases(),
-    crate_name = "macros",
     proc_macro_deps = all_crate_deps(proc_macro = True),
     deps = all_crate_deps(normal = True),
 )

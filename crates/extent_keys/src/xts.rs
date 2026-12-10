@@ -5,14 +5,19 @@
 //! cladefs's own: AES-256-XTS (IEEE 1619-2007, without ciphertext stealing), the cipher a cell's
 //! raw files are encrypted with a sector at a time (backlog doc-16, TASK-411.5): an open segment's,
 //! and a large extent's own, read back by offset until they are framed, need a cipher that keeps
-//! lengths and reads any sector alone. aws-lc-rs has none; this is Fuchsia's `storage_xts` (as
-//! Fxfs's own `fxfs-crypto` uses it) over RustCrypto's `aes`, both already in the workspace.
+//! lengths and reads any sector alone. aws-lc-rs has no high-level XTS API; this implements
+//! parallel-block AES-256-XTS directly over RustCrypto's `aes` backend.
 
 use crate::{Salt, Secret};
 use aes::Aes256;
-use aes::cipher::{BlockCipherDecrypt as _, BlockCipherEncrypt as _, KeyInit as _};
-use storage_xts::{Tweak, XtsInPlaceProcessor};
-use zerocopy::IntoBytes as _;
+use aes::cipher::array::ArraySize;
+use aes::cipher::inout::InOut;
+use aes::cipher::typenum::consts::U16;
+use aes::cipher::{
+    Array, BlockCipherDecBackend, BlockCipherDecClosure, BlockCipherDecrypt as _,
+    BlockCipherEncBackend, BlockCipherEncClosure, BlockCipherEncrypt as _, BlockSizeUser,
+    KeyInit as _,
+};
 
 /// The bytes of a sector: what [`Xts::encrypt`] and [`Xts::decrypt`] take whole, each numbered by
 /// its place, which is its tweak.
@@ -20,6 +25,82 @@ pub const SECTOR: usize = 4096;
 
 /// The bytes of an AES block, which a data unit's length is a multiple of.
 const BLOCK: usize = 16;
+
+/// Multiplies `tweak` by the primitive element α in GF(2^128) with polynomial x^128 + x^7 + x^2 + x + 1
+/// (IEEE 1619-2007, Section 5.1).
+#[inline]
+fn gf128_mul_alpha(tweak: u128) -> u128 {
+    (tweak << 1) ^ (((tweak as i128) >> 127) as u128 & 0x87)
+}
+
+/// Runs `blocks` in place through a parallel AES backend under IEEE 1619-2007 XTS.
+///
+/// Processing `N` (`B::ParBlocksSize`) blocks per round keeps AES-NI / VAES-512 pipelines full
+/// instead of serializing on single-block latency (TASK-512).
+fn xts_in_place<N: ArraySize>(
+    blocks: &mut [[u8; BLOCK]],
+    tweak: &mut u128,
+    par: impl Fn(&mut Array<Array<u8, U16>, N>),
+    one: impl Fn(&mut Array<u8, U16>),
+) {
+    let mut par_blocks = Array::<Array<u8, U16>, N>::default();
+    let mut tweaks = Array::<u128, N>::default();
+    let mut chunks = blocks.chunks_exact_mut(N::USIZE);
+    for chunk in &mut chunks {
+        for ((src, dst), slot_tweak) in
+            chunk.iter().zip(par_blocks.iter_mut()).zip(tweaks.iter_mut())
+        {
+            let val = u128::from_le_bytes(*src);
+            *slot_tweak = *tweak;
+            *dst = Array((val ^ *tweak).to_le_bytes());
+            *tweak = gf128_mul_alpha(*tweak);
+        }
+        par(&mut par_blocks);
+        for ((dst, out), slot_tweak) in chunk.iter_mut().zip(par_blocks.iter()).zip(tweaks.iter()) {
+            *dst = (u128::from_le_bytes(out.0) ^ *slot_tweak).to_le_bytes();
+        }
+    }
+    for block in chunks.into_remainder() {
+        let val = u128::from_le_bytes(*block) ^ *tweak;
+        let mut arr = Array(val.to_le_bytes());
+        one(&mut arr);
+        *block = (u128::from_le_bytes(arr.0) ^ *tweak).to_le_bytes();
+        *tweak = gf128_mul_alpha(*tweak);
+    }
+}
+
+struct XtsInPlace<'a> {
+    tweak: u128,
+    blocks: &'a mut [[u8; BLOCK]],
+}
+
+impl BlockSizeUser for XtsInPlace<'_> {
+    type BlockSize = U16;
+}
+
+impl BlockCipherEncClosure for XtsInPlace<'_> {
+    fn call<B: BlockCipherEncBackend<BlockSize = Self::BlockSize>>(self, backend: &B) {
+        let Self { mut tweak, blocks } = self;
+        xts_in_place::<B::ParBlocksSize>(
+            blocks,
+            &mut tweak,
+            |par| backend.encrypt_par_blocks(InOut::from(par)),
+            |one| backend.encrypt_block(InOut::from(one)),
+        );
+    }
+}
+
+impl BlockCipherDecClosure for XtsInPlace<'_> {
+    fn call<B: BlockCipherDecBackend<BlockSize = Self::BlockSize>>(self, backend: &B) {
+        let Self { mut tweak, blocks } = self;
+        xts_in_place::<B::ParBlocksSize>(
+            blocks,
+            &mut tweak,
+            |par| backend.decrypt_par_blocks(InOut::from(par)),
+            |one| backend.decrypt_block(InOut::from(one)),
+        );
+    }
+}
 
 /// AES-256-XTS under a key of two halves, AES-256's each: one encrypts the data, the other the
 /// tweak, each data unit's number (IEEE 1619-2007, 5.1). Its key schedules are zeroed when dropped.
@@ -64,32 +145,13 @@ impl Xts {
         }
     }
 
-    /// Encrypts or decrypts `unit`, numbered `number`, in place: in a buffer aligned as
-    /// `storage_xts` takes it, if `unit` is not.
+    /// Encrypts or decrypts `unit`, numbered `number`, in place.
     fn unit(&self, number: u128, unit: &mut [u8], encrypt: bool) {
-        assert!(
-            unit.len().is_multiple_of(BLOCK),
-            "a unit of {} bytes is not whole blocks",
-            unit.len()
-        );
-        if !unit.as_ptr().cast::<u128>().is_aligned() {
-            // On the stack for a sector or less, as raw files' are.
-            let (mut sector, mut more) = ([0u128; SECTOR / BLOCK], Vec::new());
-            let aligned = match unit.len() <= SECTOR {
-                true => &mut sector[..unit.len() / BLOCK],
-                false => {
-                    more.resize(unit.len() / BLOCK, 0u128);
-                    &mut more[..]
-                }
-            };
-            aligned.as_mut_bytes().copy_from_slice(unit);
-            self.unit(number, aligned.as_mut_bytes(), encrypt);
-            unit.copy_from_slice(aligned.as_bytes());
-            return;
-        }
-        let mut tweak = Tweak::new(number);
-        self.tweak.encrypt_block(tweak.as_mut_bytes().try_into().expect("a tweak is a block"));
-        let processor = XtsInPlaceProcessor::new(tweak, unit);
+        let (blocks, remainder) = unit.as_chunks_mut::<BLOCK>();
+        assert!(remainder.is_empty(), "a unit of {} bytes is not whole blocks", unit.len());
+        let mut tweak_bytes = Array(number.to_le_bytes());
+        self.tweak.encrypt_block(&mut tweak_bytes);
+        let processor = XtsInPlace { tweak: u128::from_le_bytes(tweak_bytes.0), blocks };
         match encrypt {
             true => self.data.encrypt_with_backend(processor),
             false => self.data.decrypt_with_backend(processor),
@@ -233,20 +295,22 @@ mod tests {
         out
     }
 
-    /// Sectors at any alignment encrypt alike: one not aligned for `storage_xts` goes through a
-    /// buffer that is.
+    /// Sectors at any alignment encrypt alike.
     #[test]
     fn unaligned_sectors_encrypt_as_aligned_ones() {
+        #[repr(align(16))]
+        struct Aligned([u8; SECTOR]);
+
         let xts = Xts::derive(&Secret::random(), &Salt::random(), b"test");
         let plain: Vec<u8> = (0..SECTOR).map(|at| (at * 7) as u8).collect();
-        let mut aligned = vec![0u128; SECTOR / BLOCK];
-        aligned.as_mut_bytes().copy_from_slice(&plain);
-        xts.encrypt(9, aligned.as_mut_bytes());
+        let mut aligned = Aligned([0u8; SECTOR]);
+        aligned.0.copy_from_slice(&plain);
+        xts.encrypt(9, &mut aligned.0);
         let mut unaligned = vec![0; SECTOR + 1];
         unaligned[1..].copy_from_slice(&plain);
         assert!(!unaligned[1..].as_ptr().cast::<u128>().is_aligned());
         xts.encrypt(9, &mut unaligned[1..]);
-        assert_eq!(&unaligned[1..], aligned.as_bytes());
+        assert_eq!(&unaligned[1..], &aligned.0[..]);
         xts.decrypt(9, &mut unaligned[1..]);
         assert_eq!(&unaligned[1..], &plain[..]);
     }

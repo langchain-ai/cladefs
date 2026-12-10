@@ -49,7 +49,7 @@ _BASE_DEPS = [
     "//crates/formats",
     "//crates/host_fs",
     "//crates/node_local",
-    "//crates/storage_device",
+    "//crates/extent_device",
 ]
 
 _PROD_DEPS = _BASE_DEPS + [

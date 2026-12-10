@@ -2043,7 +2043,7 @@ mod tests {
     fn closed_cell_drop_keeps_reopened_open_reserve_and_concurrent_set_open_matches() {
         use crate::{Description, LocalCell, Options};
         use bucket_cell::layout::test_cell;
-        use storage_device::ExtentId;
+        use extent_device::ExtentId;
 
         let temp = tempfile::tempdir().unwrap();
         let allotment = allotment(temp.path()).unwrap();

@@ -410,15 +410,12 @@ class Ci(unittest.TestCase):
 
     def test_clippy_checks_every_cladefs_crate_and_non_test_targets(self):
         """Board 8607: every crate under crates/ has a BUILD.bazel and is covered by Bazel clippy
-        (`--config=clippy` for copied Fuchsia crates, `--config=clippy-strict` for libmachine* and
-        machined, `--config=clippy-cladefs` for cladefs's own crates + shuttle/loom, and
-        `--config=madsim-clippy` for madsim) plus `--config=rustfmt`."""
+        (`--config=clippy-strict` for libmachine* and machined, `--config=clippy-cladefs` for
+        cladefs's own crates + shuttle/loom, and `--config=madsim-clippy` for madsim) plus
+        `--config=rustfmt`."""
         script = TEST_SH.read_text()
         body = re.search(r"^if part clippy; then\n(.*?)^fi$", script,
                          re.MULTILINE | re.DOTALL).group(1)
-        fuchsia_block = re.search(r"fuchsia_targets=\((.*?)\)", body, re.DOTALL)
-        self.assertIsNotNone(fuchsia_block, "scripts/test.sh clippy part missing fuchsia_targets")
-        fuchsia_listed = re.findall(r"//crates/([A-Za-z0-9_-]+)/\.\.\.", fuchsia_block.group(1))
         libmachine_block = re.search(r"libmachine_targets=\((.*?)\)", body, re.DOTALL)
         self.assertIsNotNone(libmachine_block, "scripts/test.sh clippy part missing libmachine_targets")
         libmachine_listed = re.findall(r"//crates/([A-Za-z0-9_-]+)/\.\.\.", libmachine_block.group(1))
@@ -432,7 +429,7 @@ class Ci(unittest.TestCase):
             head = "\n".join(manifest.read_text().splitlines()[:8])
             if re.search(r"Fuchsia's `(?:src|zircon)/", head) or path.name == "fxfs-unicode-gen":
                 expected_fuchsia.append(path.name)
-        self.assertEqual(sorted(fuchsia_listed), expected_fuchsia)
+        self.assertEqual(expected_fuchsia, [], "no copied Fuchsia crates should remain under crates/")
         self.assertEqual(
             sorted(libmachine_listed),
             ["libmachine", "libmachine-agent", "libmachine-firecracker", "machine_net", "machined"],
@@ -443,7 +440,6 @@ class Ci(unittest.TestCase):
         self.assertIn("build:clippy-strict --@rules_rust//rust/settings:clippy_flags=-D,clippy::disallowed_methods,-D,warnings", bazelrc)
         for required in [
             "bazel build --keep_going --config=rustfmt //crates/...",
-            'bazel build --keep_going --config=clippy "${fuchsia_targets[@]}"',
             "bazel build --keep_going --config=clippy-cladefs --",
             "//crates/local_cell:shuttle_test",
             "//crates/cladefs_core:cladefs_core_loom_test",

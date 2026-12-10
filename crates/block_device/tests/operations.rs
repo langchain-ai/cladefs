@@ -4,11 +4,11 @@
 
 use block_device::testing::CopyingWindow;
 use block_device::{BlockDevice, Options};
+use extent_device::DeviceHolder;
+use extent_device::fake_device::{FakeDevice, Op, RoundTrips};
 use futures::executor::block_on;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use storage_device::DeviceHolder;
-use storage_device::fake_device::{FakeDevice, Op, RoundTrips};
 
 const PAGE: usize = 4096;
 

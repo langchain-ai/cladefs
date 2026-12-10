@@ -66,11 +66,11 @@
 //! extent daemon's governor sizes it at its first look ([`govern`], TASK-433.8), so that those
 //! three time a cell as the daemon runs it.
 
+use extent_device::ExtentId;
 use local_cell::{Description, Dir, HeldParts, HostDir, LocalCell, MemDir, Opening, Options};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use storage_device::ExtentId;
 
 const BLOCK: usize = 4096;
 /// The benchmark's cell: of a cell of the default tenant's (TASK-364).

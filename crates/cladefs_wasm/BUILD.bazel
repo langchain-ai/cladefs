@@ -27,7 +27,7 @@ cladefs_rust_library(
         "//crates/extent_frame:extent_frame_pure_crypto",
         "//crates/extent_keys:extent_keys_pure_crypto",
         "//crates/formats",
-        "//crates/storage_device",
+        "//crates/extent_device",
     ] + all_crate_deps(normal = True),
 )
 
@@ -51,7 +51,7 @@ cladefs_rust_test(
         "//crates/extent_frame:extent_frame_testing",
         "//crates/extent_keys:extent_keys_testing",
         "//crates/formats",
-        "//crates/storage_device",
+        "//crates/extent_device",
         ":cladefs_wasm_full",
     ] + all_crate_deps(normal = True, normal_dev = True),
 )
@@ -69,7 +69,7 @@ cladefs_rust_library(
         "//crates/extent_frame:extent_frame_testing",
         "//crates/extent_keys:extent_keys_testing",
         "//crates/formats",
-        "//crates/storage_device",
+        "//crates/extent_device",
     ] + all_crate_deps(normal = True),
 )
 
@@ -107,7 +107,7 @@ cladefs_rust_binary(
         "//crates/bucket_cell:bucket_cell_testing",
         "//crates/extent_frame:extent_frame_testing",
         "//crates/extent_keys:extent_keys_testing",
-        "//crates/storage_device",
+        "//crates/extent_device",
         ":cladefs_wasm_full",
     ] + all_crate_deps(normal = True, normal_dev = True),
 )

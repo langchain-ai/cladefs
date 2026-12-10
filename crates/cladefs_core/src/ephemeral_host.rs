@@ -1254,7 +1254,7 @@ async fn verify_ephemeral_segments_under(
                 dir.display()
             )));
         }
-        let footer_runs: std::collections::HashSet<(storage_device::ExtentId, u64, u64)> =
+        let footer_runs: std::collections::HashSet<(extent_device::ExtentId, u64, u64)> =
             footer.contents.runs().copied().collect();
         let mut by_part: std::collections::BTreeMap<u64, Vec<std::ops::Range<u64>>> =
             std::collections::BTreeMap::new();

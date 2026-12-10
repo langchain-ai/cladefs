@@ -825,7 +825,7 @@ async fn read_disk_image_size(open_cell: &Arc<OpenCell>) -> Result<u64, Errno> {
             Errno::EIO
         })?;
         let blocks = block_device::BlockDevice::open_read_only(
-            storage_device::DeviceHolder::new(device),
+            extent_device::DeviceHolder::new(device),
             block_device::Options { max_extent_blocks: 512 },
         )
         .map_err(|err| {
@@ -1362,7 +1362,7 @@ pub(super) async fn set_open_capacity(
                             Errno::EIO
                         })?;
                     block_device::BlockDevice::open(
-                        storage_device::DeviceHolder::new(device),
+                        extent_device::DeviceHolder::new(device),
                         block_device::Options { max_extent_blocks: 512 },
                     )
                     .map_err(|err| {
@@ -3151,7 +3151,7 @@ async fn held_at_version(
                 Errno::EIO
             })?;
             let src_blocks = block_device::BlockDevice::open_read_only(
-                storage_device::DeviceHolder::new(src_dev),
+                extent_device::DeviceHolder::new(src_dev),
                 block_device::Options { max_extent_blocks: 512 },
             )
             .map_err(|err| {
@@ -3163,7 +3163,7 @@ async fn held_at_version(
                 Errno::EIO
             })?;
             let dst_blocks = block_device::BlockDevice::open_read_only(
-                storage_device::DeviceHolder::new(dst_dev),
+                extent_device::DeviceHolder::new(dst_dev),
                 block_device::Options { max_extent_blocks: 512 },
             )
             .map_err(|err| {

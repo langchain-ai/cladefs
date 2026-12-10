@@ -38,7 +38,7 @@ serde_json = "1.0.154"
 shuttle = { workspace = true, optional = true }
 siphasher.workspace = true
 smallvec.workspace = true
-storage_device.workspace = true
+extent_device.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 url.workspace = true

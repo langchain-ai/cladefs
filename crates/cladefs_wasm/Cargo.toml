@@ -28,7 +28,7 @@ formats = { workspace = true }
 futures = { workspace = true }
 serde = { workspace = true }
 serde_json = "1.0.154"
-storage_device = { path = "../storage_device", default-features = false }
+extent_device = { path = "../extent_device", default-features = false }
 zeroize = { workspace = true }
 
 [target.'cfg(target_family = "wasm")'.dependencies]

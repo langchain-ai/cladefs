@@ -8,14 +8,8 @@ exclude = ["guest", "vendor"]
 edition = "2024"
 license = "BSD-3-Clause"
 
-# The Fuchsia revision the crates copied or ported from Fuchsia follow (see
-# scripts/upstream-changes.py). Third-party versions follow its third_party/rust_crates/Cargo.toml.
-[workspace.metadata.fuchsia]
-commit = "90e54e090540aaac37a81494884f4b8a68bc269c"
-
 [workspace.lints.rust]
-# Configuration flags Fuchsia's build sets; unset here. cladefs: and madsim's, which the full-stack
-# simulation's build sets (RUSTFLAGS="--cfg madsim", doc-24).
+# cladefs: madsim's cfg flag (`RUSTFLAGS="--cfg madsim"`, doc-24) and rewind/fuzz cfgs.
 unexpected_cfgs = { level = "warn", check-cfg = [
     'cfg(madsim)',
     'cfg(rewind_cov)',
@@ -81,11 +75,8 @@ bincode = "1.3.3"
 memchr = "2.8.3"
 rapidhash = { version = "1.4.0", features = ["unsafe"] }
 rustc-hash = "2.1.3"
-bit-vec = { version = "0.10.1", features = ["serde"] }
-cipher = "0.5.2"
 serde = { version = "1.0.229", features = ["derive"] }
 toml = "0.9.12"
-static_assertions = "1.1.0"
 test-case = "3.3.1"
 bitflags = { version = "2.13.0", features = ["serde", "std"] }
 flate2 = { version = "1.1.9", default-features = false, features = ["rust_backend"] }
@@ -102,9 +93,7 @@ tokio = { package = "madsim-tokio", version = "=0.2.30", default-features = fals
 zerocopy = { version = "0.8.48", features = ["derive", "simd"] }
 zeroize = "1.9.1"
 
-fprint = { path = "crates/fprint" }
-storage_xts = { path = "crates/storage_xts" }
-storage_device = { path = "crates/storage_device" }
+extent_device = { path = "crates/extent_device" }
 block_device = { path = "crates/block_device" }
 local_cell = { path = "crates/local_cell" }
 extent_frame = { path = "crates/extent_frame" }
@@ -112,6 +101,7 @@ extent_keys = { path = "crates/extent_keys" }
 bucket_cell = { path = "crates/bucket_cell" }
 base32_id = { path = "crates/base32_id" }
 formats = { path = "crates/formats" }
+formats_macros = { path = "crates/formats_macros" }
 node_local = { path = "crates/node_local" }
 fault_injection = { path = "crates/fault_injection" }
 host_fs = { path = "crates/host_fs" }
@@ -162,13 +152,10 @@ opt-level = 2
 [profile.test.package.extent_keys]
 opt-level = 2
 
-[profile.test.package.storage_xts]
-opt-level = 2
-
 [profile.test.package.extent_frame]
 opt-level = 2
 
-[profile.test.package.storage_device]
+[profile.test.package.extent_device]
 opt-level = 2
 
 # cladefs: what a release cladefsd is built with, each choice made, not Cargo's default (board
@@ -209,16 +196,13 @@ opt-level = 2
 
 # cladefs: and our crates whose work is byte-at-a-time crypto and checksums (board 16640): generic
 # code is compiled in the crate that instantiates it, so the aes crate's AES-XTS, instantiated in
-# extent_keys and storage_xts, and crc_fast's CRCs, in extent_frame, ran at opt-level 0 there:
-# optimized, the cold-base tests take half the time (27 s to 13 s at seed 1, one node).
+# extent_keys, and crc_fast's CRCs, in extent_frame, ran at opt-level 0 there: optimized, the
+# cold-base tests take half the time (27 s to 13 s at seed 1, one node).
 [profile.madsim.package.extent_keys]
-opt-level = 2
-
-[profile.madsim.package.storage_xts]
 opt-level = 2
 
 [profile.madsim.package.extent_frame]
 opt-level = 2
 
-[profile.madsim.package.storage_device]
+[profile.madsim.package.extent_device]
 opt-level = 2
