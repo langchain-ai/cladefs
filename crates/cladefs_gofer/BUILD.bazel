@@ -61,16 +61,17 @@ cladefs_rust_test(
     ] + all_crate_deps(normal_dev = True),
 )
 
-# Full VM end-to-end test verifying XFS auto-grow (17006), live private-DAX reclaim (17007),
-# single-commit fsync (17008), Bazel-built DAX vmlinux (17009), and shared wasm-cache (17010).
+# Full VM end-to-end tests verifying XFS auto-grow (17006), live private-DAX reclaim (17007),
+# single-commit fsync (17008), Bazel-built DAX vmlinux (17009), shared wasm-cache (17010), and
+# >16 GiB cell support (17016).
 # Requires `--config=release --config=v8` and `--test_env=CLADEFS_LISAFSD_BIN=<musl-aarch64-path>`.
 cladefs_rust_test(
     name = "gofer_vm_e2e_test",
     size = "large",
     aliases = aliases(normal_dev = True, proc_macro_dev = True),
     args = [
-        "runtime::tests::gofer_vm_grow_reclaim_cache_and_fsync_e2e",
-        "--exact",
+        "runtime::tests::gofer_vm_",
+        "--test-threads=1",
         "--nocapture",
     ],
     crate = ":cladefs_gofer",

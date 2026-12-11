@@ -1576,3 +1576,197 @@ fn write_c_err(buf: *mut c_char, cap: usize, msg: &str) {
         *buf.add(n) = 0;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(feature = "v8")]
+    fn encode_uleb(mut v: u64, out: &mut Vec<u8>) {
+        loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+
+    #[cfg(feature = "v8")]
+    fn push_section(id: u8, payload: &[u8], out: &mut Vec<u8>) {
+        out.push(id);
+        encode_uleb(payload.len() as u64, out);
+        out.extend_from_slice(payload);
+    }
+
+    /// Builds a minimal Wasm64 module importing `"env"."memory"` (`min=1`, `max=16_777_216` pages
+    /// = 1 TiB) and exporting `mem_size() -> i64` returning `memory.size 0`.
+    #[cfg(feature = "v8")]
+    fn build_memory64_size_module() -> Vec<u8> {
+        let mut wasm = b"\0asm\x01\x00\x00\x00".to_vec();
+
+        // Type section (1): 1 func type `() -> (i64)`.
+        push_section(1, &[1, 0x60, 0, 1, 0x7e], &mut wasm);
+
+        // Import section (2): `"env"."memory"` memory64 with max = 16,777,216 pages (1 TiB).
+        let mut imp = Vec::new();
+        encode_uleb(1, &mut imp);
+        encode_uleb(3, &mut imp);
+        imp.extend_from_slice(b"env");
+        encode_uleb(6, &mut imp);
+        imp.extend_from_slice(b"memory");
+        imp.push(2); // memory import
+        imp.push(0x05); // memory64 (0x04) | has_max (0x01)
+        encode_uleb(1, &mut imp);
+        encode_uleb(16_777_216, &mut imp);
+        push_section(2, &imp, &mut wasm);
+
+        // Function section (3): 1 function of type 0.
+        push_section(3, &[1, 0], &mut wasm);
+
+        // Export section (7): export func 0 as `"mem_size"`.
+        let mut exp = Vec::new();
+        encode_uleb(1, &mut exp);
+        encode_uleb(8, &mut exp);
+        exp.extend_from_slice(b"mem_size");
+        exp.push(0); // func export
+        encode_uleb(0, &mut exp);
+        push_section(7, &exp, &mut wasm);
+
+        // Code section (10): 1 body: 0 locals, `memory.size 0`, `end`.
+        push_section(10, &[1, 4, 0, 0x3f, 0x00, 0x0b], &mut wasm);
+        wasm
+    }
+
+    #[cfg(feature = "v8")]
+    unsafe extern "C" fn test_munmap_deleter(
+        data: *mut c_void,
+        length: usize,
+        deleter_data: *mut c_void,
+    ) {
+        let total = if !deleter_data.is_null() { deleter_data as usize } else { length };
+        if !data.is_null() && total > 0 {
+            // SAFETY: `data` and `total` come directly from `mmap` in the test below.
+            unsafe {
+                libc::munmap(data, total);
+            }
+        }
+    }
+
+    /// Regression test for patch 0006 (board 17016): verifies `memory.size 0` on a DAX-attached
+    /// `memory64` returns `dax_total_size / 65536` in BOTH Liftoff (first call) and TurboFan /
+    /// Turboshaft (hot loop after tier-up), including exact 4 GiB multiples where the low 32 bits
+    /// of `dax_total_size` are zero (`4 GiB`, `20 GiB`, `516 GiB`).
+    #[test]
+    fn dax_memory_size_handles_4gib_multiples_in_liftoff_and_turbofan() {
+        #[cfg(not(feature = "v8"))]
+        {
+            assert!(!is_available());
+        }
+        #[cfg(feature = "v8")]
+        {
+            const WASM_PAGE: u64 = 65_536;
+            const RAM_BYTES: u64 = WASM_PAGE;
+
+            let iso = Isolate::new().expect("creating V8 isolate");
+            let wasm = build_memory64_size_module();
+            let module = iso.compile_module(&wasm).expect("compiling memory64 test module");
+
+            let cases: &[u64] = &[
+                4u64 << 30,                // exact 4 GiB multiple (low32 == 0)
+                (20u64 << 30),             // 4 GiB base + 16 GiB cell (low32 == 0)
+                (20u64 << 30) + WASM_PAGE, // non-4-GiB multiple (low32 != 0)
+                516u64 << 30,              // 4 GiB base + 512 GiB MAX_WINDOW (low32 == 0)
+            ];
+
+            for &total_bytes in cases {
+                let total = total_bytes as usize;
+                let ram = RAM_BYTES as usize;
+                // SAFETY: Reserve `[0, total)` as `PROT_NONE`, then enable RW on `[0, ram)`.
+                let base = unsafe {
+                    let ptr = libc::mmap(
+                        std::ptr::null_mut(),
+                        total,
+                        libc::PROT_NONE,
+                        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                        -1,
+                        0,
+                    );
+                    assert_ne!(ptr, libc::MAP_FAILED, "mmap({total}) failed");
+                    assert_eq!(
+                        libc::mprotect(ptr, ram, libc::PROT_READ | libc::PROT_WRITE),
+                        0,
+                        "mprotect({ram}) failed"
+                    );
+                    ptr
+                };
+
+                // SAFETY: Ownership of `base` (`total` bytes) transfers to V8 with `test_munmap_deleter`.
+                let mem = unsafe {
+                    iso.new_external_memory64(
+                        base,
+                        ram,
+                        total,
+                        false,
+                        Some(test_munmap_deleter),
+                        total as *mut c_void,
+                    )
+                    .expect("new_external_memory64")
+                };
+
+                let dax_pages = ((total_bytes - RAM_BYTES) / 4096) as usize;
+                let mut state_table = vec![0u8; dax_pages];
+                let opts = DaxOptions {
+                    ram_limit: RAM_BYTES,
+                    dax_total_size: total_bytes,
+                    state_table: state_table.as_mut_ptr(),
+                    state_table_len: state_table.len(),
+                    dirty_list: std::ptr::null_mut(),
+                    dirty_count: std::ptr::null_mut(),
+                    dirty_cap: 0,
+                    fault_cb: None,
+                    fault_ctx: std::ptr::null_mut(),
+                    fast_wp_dirty_list: false,
+                    read_only: true,
+                };
+                // SAFETY: `state_table` stays alive until after `mem.detach_dax()` below.
+                unsafe {
+                    mem.attach_dax(&opts).expect("attach_dax");
+                }
+
+                let mut imports = iso.new_imports().expect("new_imports");
+                imports.add_memory("env", "memory", &mem).expect("add_memory");
+                let inst = iso.instantiate(&module, &imports).expect("instantiate");
+
+                let want_pages = total_bytes / WASM_PAGE;
+                // First call executes Liftoff baseline code (catches 32-bit `testl` bug).
+                let first = inst.call_sync("mem_size", &[]).expect("Liftoff mem_size").as_u64();
+                assert_eq!(
+                    first, want_pages,
+                    "Liftoff memory.size mismatch for total_bytes={total_bytes:#x}"
+                );
+
+                // Hot loop triggers TurboFan/Turboshaft tier-up and verifies tiered code too.
+                for iter in 0..20_000u32 {
+                    if iter == 10_000 {
+                        iso.pump();
+                    }
+                    let got = inst.call_sync("mem_size", &[]).expect("tiered mem_size").as_u64();
+                    assert_eq!(
+                        got, want_pages,
+                        "tiered memory.size mismatch at iter {iter} for total_bytes={total_bytes:#x}"
+                    );
+                }
+
+                mem.detach_dax();
+                drop(inst);
+                drop(mem);
+                drop(state_table);
+            }
+        }
+    }
+}

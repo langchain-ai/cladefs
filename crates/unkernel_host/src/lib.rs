@@ -22,8 +22,8 @@ pub mod wasm_cache;
 
 pub use cpio::{CpioBuilder, concat_initrd};
 pub use dax::{
-    DAX_DEFAULT_BASE, DAX_PAGE_SIZE, DAX_SECTION_SIZE, DAX_SUBSECTION_SIZE, DaxDevice,
-    DaxMemoryLayout, MemoryDaxDisk,
+    DAX_DEFAULT_BASE, DAX_MAX_LINEAR_BYTES, DAX_PAGE_SIZE, DAX_SECTION_SIZE, DAX_SUBSECTION_SIZE,
+    DaxDevice, DaxMemoryLayout, MemoryDaxDisk,
 };
 pub use kernel::{ExitKind, ExitResult, UnkernelVm, VmConfig};
 pub use tty::ExecOutput;

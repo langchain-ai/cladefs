@@ -857,9 +857,21 @@ fn init_vm(
         }
     }
 
+    let parsed_imports = parse_wasm_imports(&config.kernel_wasm);
     let (memory64, shared_memory) = detect_memory_features(&module, dax.enabled())?;
     let ram_bytes = crate::dax::align_up(config.memory_mib * 1024 * 1024, WASM_PAGE_SIZE);
     let total_bytes = if dax.enabled() { dax.required_bytes(ram_bytes)? } else { ram_bytes };
+    let total_pages = total_bytes / WASM_PAGE_SIZE;
+    if let Some(mem_lim) = parsed_imports.memory_limits
+        && let Some(max_pages) = mem_lim.max_pages
+        && total_pages > max_pages
+    {
+        bail!(
+            "unkernel.wasm declares a linear-memory maximum of {} GiB ({max_pages} pages), which is too small for the requested {} GiB ({total_pages} pages; guest RAM + DAX window); rebuild the DAX kernel with `bazel build //gpl:unkernel-vmlinux-dax` (supports up to 1 TiB)",
+            max_pages.saturating_mul(WASM_PAGE_SIZE) / (1024 * 1024 * 1024),
+            total_bytes.div_ceil(1024 * 1024 * 1024),
+        );
+    }
 
     let mem = if dax.enabled() {
         match dax.create_memory(&iso, ram_bytes, total_bytes, shared_memory)? {
@@ -947,7 +959,7 @@ fn init_vm(
     register_wasi_imports(&mut imports, &state_rc, &mut registered)?;
     register_unkernel_imports(&mut imports, &state_rc, &mut registered)?;
 
-    let import_ret_types = parse_wasm_import_return_types(&config.kernel_wasm);
+    let import_ret_types = parsed_imports.fn_return_types;
     // Register -ENODEV stubs for unused optional device drivers (GPU, audio, USB, etc.),
     // matching each import's declared Wasm return type (i32 vs i64).
     for imp in &imports_list {
@@ -1087,21 +1099,36 @@ fn read_uleb(bytes: &[u8], pos: &mut usize) -> Option<u64> {
     }
 }
 
-fn skip_limits(bytes: &[u8], pos: &mut usize) -> Option<()> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WasmMemoryImportLimits {
+    min_pages: u64,
+    max_pages: Option<u64>,
+    memory64: bool,
+    shared: bool,
+}
+
+#[derive(Default)]
+struct ParsedWasmImports {
+    fn_return_types: HashMap<(String, String), Option<u8>>,
+    memory_limits: Option<WasmMemoryImportLimits>,
+}
+
+fn read_limits(bytes: &[u8], pos: &mut usize) -> Option<WasmMemoryImportLimits> {
     let flags = *bytes.get(*pos)?;
     *pos += 1;
     let has_max = (flags & 0x01) != 0;
-    let _ = read_uleb(bytes, pos)?;
-    if has_max {
-        let _ = read_uleb(bytes, pos)?;
-    }
-    Some(())
+    let shared = (flags & 0x02) != 0;
+    let memory64 = (flags & 0x04) != 0;
+    let min_pages = read_uleb(bytes, pos)?;
+    let max_pages = if has_max { Some(read_uleb(bytes, pos)?) } else { None };
+    Some(WasmMemoryImportLimits { min_pages, max_pages, memory64, shared })
 }
 
-/// Parses the Wasm Type (1) and Import (2) sections to map each imported function
-/// `(module, name)` to its first result valtype (`0x7f` = i32, `0x7e` = i64, `None` = void).
-fn parse_wasm_import_return_types(wasm: &[u8]) -> HashMap<(String, String), Option<u8>> {
-    let mut out = HashMap::new();
+/// Parses the Wasm Type (1) and Import (2) sections to extract each imported function's first
+/// result valtype (`0x7f` = i32, `0x7e` = i64, `None` = void) and the declared limits of the
+/// `"env"."memory"` import (board 17016).
+fn parse_wasm_imports(wasm: &[u8]) -> ParsedWasmImports {
+    let mut out = ParsedWasmImports::default();
     if wasm.len() < 8 || &wasm[0..4] != b"\0asm" {
         return out;
     }
@@ -1180,7 +1207,7 @@ fn parse_wasm_import_return_types(wasm: &[u8]) -> HashMap<(String, String), Opti
                             break;
                         };
                         let ret_ty = types.get(ty_idx).copied().flatten();
-                        out.insert(
+                        out.fn_return_types.insert(
                             (
                                 String::from_utf8_lossy(mbytes).into_owned(),
                                 String::from_utf8_lossy(nbytes).into_owned(),
@@ -1190,13 +1217,16 @@ fn parse_wasm_import_return_types(wasm: &[u8]) -> HashMap<(String, String), Opti
                     }
                     1 => {
                         p = p.saturating_add(1);
-                        if skip_limits(sec, &mut p).is_none() {
+                        if read_limits(sec, &mut p).is_none() {
                             break;
                         }
                     }
                     2 => {
-                        if skip_limits(sec, &mut p).is_none() {
+                        let Some(lim) = read_limits(sec, &mut p) else {
                             break;
+                        };
+                        if mbytes == b"env" && nbytes == b"memory" {
+                            out.memory_limits = Some(lim);
                         }
                     }
                     3 => {
@@ -1540,4 +1570,93 @@ fn register_unkernel_imports(
     });
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode_uleb(mut v: u64, out: &mut Vec<u8>) {
+        loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+
+    fn build_wasm_with_memory_import(flags: u8, min_pages: u64, max_pages: Option<u64>) -> Vec<u8> {
+        let mut import_sec = Vec::new();
+        // 1 import: "env"."memory" (kind = 2)
+        encode_uleb(1, &mut import_sec);
+        encode_uleb(3, &mut import_sec);
+        import_sec.extend_from_slice(b"env");
+        encode_uleb(6, &mut import_sec);
+        import_sec.extend_from_slice(b"memory");
+        import_sec.push(2);
+        import_sec.push(flags);
+        encode_uleb(min_pages, &mut import_sec);
+        if let Some(max) = max_pages {
+            encode_uleb(max, &mut import_sec);
+        }
+
+        let mut wasm = Vec::new();
+        wasm.extend_from_slice(b"\0asm\x01\x00\x00\x00");
+        wasm.push(2); // Import section ID
+        encode_uleb(import_sec.len() as u64, &mut wasm);
+        wasm.extend_from_slice(&import_sec);
+        wasm
+    }
+
+    #[test]
+    fn parse_wasm_imports_extracts_memory64_limits_and_handles_truncation() {
+        // Legacy 16 GiB cap (262,144 pages, memory64 + has_max = 0x05).
+        let wasm_16g = build_wasm_with_memory_import(0x05, 4096, Some(262_144));
+        let parsed = parse_wasm_imports(&wasm_16g);
+        assert_eq!(
+            parsed.memory_limits,
+            Some(WasmMemoryImportLimits {
+                min_pages: 4096,
+                max_pages: Some(262_144),
+                memory64: true,
+                shared: false,
+            })
+        );
+
+        // 1 TiB cap (16,777,216 pages, memory64 + has_max = 0x05).
+        let wasm_1t = build_wasm_with_memory_import(0x05, 4096, Some(16_777_216));
+        let parsed = parse_wasm_imports(&wasm_1t);
+        assert_eq!(
+            parsed.memory_limits,
+            Some(WasmMemoryImportLimits {
+                min_pages: 4096,
+                max_pages: Some(16_777_216),
+                memory64: true,
+                shared: false,
+            })
+        );
+
+        // Unbounded memory64 import (flags = 0x04).
+        let wasm_unbounded = build_wasm_with_memory_import(0x04, 16, None);
+        let parsed = parse_wasm_imports(&wasm_unbounded);
+        assert_eq!(
+            parsed.memory_limits,
+            Some(WasmMemoryImportLimits {
+                min_pages: 16,
+                max_pages: None,
+                memory64: true,
+                shared: false,
+            })
+        );
+
+        // Every prefix truncation of a valid module must fail safely without panicking.
+        for cut in 0..wasm_1t.len() {
+            let _ = parse_wasm_imports(&wasm_1t[..cut]);
+        }
+    }
 }

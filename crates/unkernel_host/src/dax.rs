@@ -15,6 +15,10 @@ pub const DAX_F_RO: u32 = 1;
 /// `kwdax_submit_bio` to coalesce `REQ_PREFLUSH | REQ_FUA` writes into a single commit (board 17008).
 pub const DAX_F_ATOMIC_COMMIT: u32 = 1 << 1;
 pub const DAX_DEFAULT_BASE: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
+/// Maximum Wasm64 linear memory size supported by `arch/wasm` (`MAX_PHYSMEM_BITS = 40`), V8
+/// (`!V8_ENABLE_SANDBOX` `kSpecMaxMemory64Pages = 16,777,216`), and `//gpl:unkernel-vmlinux-dax`
+/// (board 17016).
+pub const DAX_MAX_LINEAR_BYTES: u64 = 1u64 << 40; // 1 TiB
 pub const DAX_SECTION_SIZE: u64 = 128 * 1024 * 1024; // 128 MiB
 pub const DAX_SUBSECTION_SIZE: u64 = 2 * 1024 * 1024; // 2 MiB
 pub const DAX_PAGE_SIZE: u64 = 4096;
@@ -335,7 +339,12 @@ impl DaxHost {
                 .ok_or_else(|| anyhow::anyhow!("dax: window end overflow"))?;
             end = end.max(dev_end);
         }
-        Ok(align_up(end, WASM_PAGE_SIZE))
+        let total = align_up(end, WASM_PAGE_SIZE);
+        ensure!(
+            total <= DAX_MAX_LINEAR_BYTES,
+            "dax: required linear memory ({total} bytes) exceeds 1 TiB ceiling ({DAX_MAX_LINEAR_BYTES} bytes)"
+        );
+        Ok(total)
     }
 
     pub fn create_memory(
@@ -514,4 +523,62 @@ pub fn apply_dax_mem_limit(cmdline: &str, ram_bytes: u64) -> Result<String> {
         "cmdline exceeds arch/wasm COMMAND_LINE_SIZE ({COMMAND_LINE_SIZE})"
     );
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct SizingStubDax {
+        window_len: u64,
+        disk_size: u64,
+        phys_base: Option<u64>,
+    }
+
+    impl DaxDevice for SizingStubDax {
+        fn window_len(&self) -> u64 {
+            self.window_len
+        }
+        fn disk_size(&self) -> u64 {
+            self.disk_size
+        }
+        fn phys_base(&self) -> Option<u64> {
+            self.phys_base
+        }
+    }
+
+    #[test]
+    fn required_bytes_allows_512gib_window_and_rejects_above_1tib() {
+        let ram = 256 * 1024 * 1024;
+        // 512 GiB cell (cladefs_core::protocol::MAX_WINDOW) at 4 GiB base -> 516 GiB <= 1 TiB.
+        let win_512g = 512u64 << 30;
+        let host = DaxHost::new(vec![Box::new(SizingStubDax {
+            window_len: win_512g,
+            disk_size: win_512g,
+            phys_base: Some(DAX_DEFAULT_BASE),
+        })])
+        .unwrap();
+        assert_eq!(host.required_bytes(ram).unwrap(), DAX_DEFAULT_BASE + win_512g);
+
+        // Exact 1 TiB ceiling (1020 GiB window at 4 GiB base) succeeds.
+        let win_max = DAX_MAX_LINEAR_BYTES - DAX_DEFAULT_BASE;
+        let host_max = DaxHost::new(vec![Box::new(SizingStubDax {
+            window_len: win_max,
+            disk_size: win_max,
+            phys_base: Some(DAX_DEFAULT_BASE),
+        })])
+        .unwrap();
+        assert_eq!(host_max.required_bytes(ram).unwrap(), DAX_MAX_LINEAR_BYTES);
+
+        // Exceeding 1 TiB fails cleanly up front.
+        let win_over = win_max + DAX_SUBSECTION_SIZE;
+        let host_over = DaxHost::new(vec![Box::new(SizingStubDax {
+            window_len: win_over,
+            disk_size: win_over,
+            phys_base: Some(DAX_DEFAULT_BASE),
+        })])
+        .unwrap();
+        let err = host_over.required_bytes(ram).unwrap_err();
+        assert!(err.to_string().contains("1 TiB"), "unexpected error: {err:#}");
+    }
 }

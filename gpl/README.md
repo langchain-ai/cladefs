@@ -37,15 +37,16 @@ git submodule update --init gpl/unkernel
 
 ## Rebuilding `vmlinux` and `base.cpio` from Source
 
-From the repository root on Linux (canonical pinned, Bazel-cached target — downloads and caches pinned Linux 7.3.4, LLVM 22.1.8, Zig 0.16.0, CMake 3.31.6, Ninja 1.12.1, and patched `wasm-ld` inside Bazel's cache; requires standard host kbuild utilities `make`, `gcc`, `patch`, `flex`, `bison`, `bc`, `perl`, `awk`, `tar`, and `git`; board 17009):
+From the repository root on Linux (canonical pinned, Bazel-cached target — downloads and caches pinned Linux 7.3.4, LLVM 22.1.8, Zig 0.16.0, CMake 3.31.6, Ninja 1.12.1, and patched `wasm-ld` inside Bazel's cache; requires standard host kbuild utilities `make`, `gcc`, `patch`, `flex`, `bison`, `bc`, `perl`, `awk`, `tar`, `python3`, and `git`; board 17009):
 
 ```sh
-# Pinned, Bazel-cached build of the Wasm64 Linux 7.3.4 DAX kernel (includes gpl/patches/):
+# Pinned, Bazel-cached build of the Wasm64 Linux 7.3.4 DAX kernel (includes gpl/patches/ and
+# 1 TiB wasm64 linear-memory max for cells up to cladefs_core::protocol::MAX_WINDOW = 512 GiB):
 bazel build //gpl:unkernel-vmlinux-dax
 # Output: bazel-bin/gpl/out/vmlinux-dax/vmlinux
 ```
 
-Upstream `unkernel` manual scripts (note: `./gpl/unkernel/kernel/build.sh dax` builds upstream `gpl/unkernel` *without* cladefs's `gpl/patches/*.patch` overlay, such as `KWDAX_F_ATOMIC_COMMIT` `fsync` coalescing; prefer `bazel build //gpl:unkernel-vmlinux-dax` for `cladefs-gofer`):
+Upstream `unkernel` manual scripts (note: `./gpl/unkernel/kernel/build.sh dax` builds upstream `gpl/unkernel` *without* cladefs's `gpl/patches/*.patch` overlay and caps Wasm64 linear memory at 16 GiB / ~12 GiB max cell size; prefer `bazel build //gpl:unkernel-vmlinux-dax` for `cladefs-gofer`):
 
 ```sh
 # 1. Build the Wasm64 Linux 7.3.4 kernel with kwdax, XFS-DAX, and knfsd:

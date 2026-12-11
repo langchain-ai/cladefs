@@ -1,0 +1,69 @@
+# SPDX-License-Identifier: GPL-2.0
+# Copyright 2026 The cladefs Authors.
+From: cladefs Authors <cladefs@semistrict.com>
+Subject: [PATCH] kwdax: defer memremap_pages until a caller requests a PFN (board 17016)
+
+On arch/wasm, the entire kwdax window at phys_base >= 4 GiB is already
+directly addressable in Wasm64 linear memory via __va(phys) == (void *)phys.
+Populating a SPARSEMEM section with memremap_pages() allocates a contiguous
+2 MiB struct page array (32,768 * 64 B) from guest RAM via
+alloc_pages_exact_nid().
+
+When kwdax_dax_direct_access() is called with pfn == NULL (as used by all
+block-layer bio copies in kwdax_copy(), kwdax_write_zeroes(),
+kwdax_dax_zero_page_range(), and filesystem read/write syscalls in
+fs/dax.c::dax_iomap_iter()), the caller only uses *kaddr and never indexes
+struct page. Skipping kwdax_make_parts() when pfn == NULL lets XFS mount,
+grow, and serve DAX windows up to 512 GiB (4,096 SPARSEMEM sections) inside
+default 256 MiB guest RAM instead of OOMing at >= 16 GiB, while user mmap()
+faults (which pass non-NULL pfn) continue to populate struct pages lazily.
+
+Also switch kd->parts to kvcalloc()/kvfree() to avoid KMALLOC_MAX_SIZE
+limits on large windows (up to 8,160 sections at 1 TiB; note that under
+arch/wasm's CONFIG_VMALLOC_FLAT the underlying allocation is still
+contiguous).
+
+---
+ drivers/block/kwdax.c | 17 ++++++++++++-----
+ 1 file changed, 12 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/block/kwdax.c b/drivers/block/kwdax.c
+--- a/drivers/block/kwdax.c
++++ b/drivers/block/kwdax.c
+@@ -259,9 +259,15 @@
+ 	might_sleep();
+ 	if (pages <= 0)
+ 		return pages;
+-	err = kwdax_make_parts(kd, offset, PFN_PHYS(pages));
+-	if (err)
+-		return err;
++	/*
++	 * Direct linear-memory kaddr accesses need no struct pages;
++	 * populate lazily only when a caller requests a PFN (e.g. mmap).
++	 */
++	if (pfn) {
++		err = kwdax_make_parts(kd, offset, PFN_PHYS(pages));
++		if (err)
++			return err;
++	}
+ 	if (kaddr)
+ 		*kaddr = kd->kaddr + offset;
+ 	if (pfn)
+@@ -548,7 +554,7 @@
+ 	INIT_WORK(&kd->resize_work, kwdax_resize_work);
+ 
+ 	kd->nr_parts = kwdax_part(kd, info->window_len - 1) + 1;
+-	kd->parts = kcalloc(kd->nr_parts, sizeof(*kd->parts), GFP_KERNEL);
++	kd->parts = kvcalloc(kd->nr_parts, sizeof(*kd->parts), GFP_KERNEL);
+ 	kd->made_parts = bitmap_zalloc(kd->nr_parts, GFP_KERNEL);
+ 	if (!kd->parts || !kd->made_parts) {
+ 		err = -ENOMEM;
+@@ -613,7 +619,7 @@
+ 	put_dax(kd->dax);
+ out_free:
+ 	bitmap_free(kd->made_parts);
+-	kfree(kd->parts);
++	kvfree(kd->parts);
+ 	kfree(kd);
+ out_release:
+ 	release_mem_region(info->phys_base, region_len);

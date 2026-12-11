@@ -1093,4 +1093,130 @@ mod tests {
             gofer_vm.stop().unwrap();
         }
     }
+
+    /// End-to-end verification of board 17016: `cladefs-gofer` boots `unkernel`, auto-grows XFS,
+    /// and serves reads/writes/fsyncs on a cell larger than the old 12 GiB DAX / 16 GiB Wasm64
+    /// ceiling (24 GiB cell -> 28 GiB linear memory = 458,752 Wasm pages > old 262,144 limit)
+    /// while staying within the default 256 MiB guest RAM cap.
+    #[test]
+    fn gofer_vm_large_cell_gt_16gib_e2e() {
+        let required = std::env::var("CLADEFS_REQUIRE_GOFER_E2E").as_deref() == Ok("1");
+        if !v8_wasm::is_available() {
+            assert!(!required, "CLADEFS_REQUIRE_GOFER_E2E=1 but v8_wasm is not linked");
+            return;
+        }
+        let Some((kernel, initrd, lisafsd_bin)) = resolve_unkernel_artifacts() else {
+            assert!(
+                !required,
+                "CLADEFS_REQUIRE_GOFER_E2E=1 but unkernel DAX kernel or cladefs-lisafsd not found"
+            );
+            return;
+        };
+        let mkfs_xfs = ["mkfs.xfs", "/sbin/mkfs.xfs", "/usr/sbin/mkfs.xfs"]
+            .into_iter()
+            .find(|bin| Command::new(bin).arg("-V").output().is_ok());
+        let Some(mkfs_xfs) = mkfs_xfs else {
+            assert!(!required, "CLADEFS_REQUIRE_GOFER_E2E=1 but mkfs.xfs not installed");
+            return;
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let initial_size: u64 = 320 * 1024 * 1024;
+        // 24 GiB cell -> 28 GiB total linear memory (458,752 Wasm pages > old 16 GiB / 262,144
+        // page ceiling, and 192 SPARSEMEM sections = 384 MiB of struct pages > 256 MiB guest RAM
+        // if kwdax eagerly memremapped bio-only accesses).
+        let grown_size: u64 = 24 * 1024 * 1024 * 1024;
+        let xfs_img = dir.path().join("cell-24g.xfs");
+        let f = std::fs::File::create(&xfs_img).unwrap();
+        f.set_len(initial_size).unwrap();
+        drop(f);
+        let status = Command::new(mkfs_xfs)
+            .args(["-q", "-b", "size=4096", "-m", "crc=1,reflink=0"])
+            .arg(&xfs_img)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfs.xfs failed: {status}");
+
+        let vm_sock = crate::test_vm_socket();
+        let cell_id = seed_xfs_image_into_cell(vm_sock, &xfs_img, initial_size, grown_size);
+
+        let mut vm_cfg = GoferVmConfig::new(kernel, lisafsd_bin);
+        vm_cfg.initrd = initrd;
+        vm_cfg.memory_mib = 256;
+        vm_cfg.dax_private_mib = 32;
+
+        let gofer_vm = GoferVm::start_external(vm_sock, cell_id, &vm_cfg).unwrap();
+        let backend = gofer_vm.rpc_backend();
+        let sock_path = dir.path().join("gofer-24g.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_s = Arc::clone(&stop);
+        let srv = std::thread::spawn(move || {
+            serve_unix_listener(OwnedFd::from(listener), backend, stop_s).unwrap();
+        });
+
+        let mut client = UnixStream::connect(&sock_path).unwrap();
+        let (mid, body) = send_lisafs_sock(&mut client, MID_MOUNT, &[]);
+        assert_eq!(mid, MID_MOUNT);
+        let root_fd = MountResp::decode(&mut Cursor::new(&body)).unwrap().root.control_fd;
+
+        let mut w = Writer::new();
+        w.u64(root_fd);
+        let (mid, body) = send_lisafs_sock(&mut client, MID_FSTAT_FS, w.as_slice());
+        assert_eq!(mid, MID_FSTAT_FS);
+        let stfs = StatFs::decode(&mut Cursor::new(&body)).unwrap();
+        let fs_bytes = stfs.blocks.saturating_mul(stfs.block_size as u64);
+        eprintln!(
+            "gofer_vm 24 GiB E2E statfs after grow: blocks={} bsize={} total={} GiB",
+            stfs.blocks,
+            stfs.block_size,
+            fs_bytes / (1024 * 1024 * 1024)
+        );
+        assert!(
+            fs_bytes >= 22 * 1024 * 1024 * 1024,
+            "expected XFS auto-grow to ~24 GiB usable, got {} MiB",
+            fs_bytes / (1024 * 1024)
+        );
+
+        // Create, write, fsync, and read back a file on the 24 GiB filesystem.
+        let mut w = Writer::new();
+        CreateCommon { dir_fd: root_fd, uid: NO_UID, gid: NO_GID, mode: 0o644 }.encode(&mut w);
+        w.u32(libc::O_RDWR as u32);
+        w.sized_bytes(b"large-cell.txt").unwrap();
+        let (mid, body) = send_lisafs_sock(&mut client, MID_OPEN_CREATE_AT, w.as_slice());
+        assert_eq!(mid, MID_OPEN_CREATE_AT);
+        let mut c = Cursor::new(&body);
+        let _inode = Inode::decode(&mut c).unwrap();
+        let open_fd = c.u64().unwrap();
+
+        let payload = b"board-17016-gt-16gib-cell-ok";
+        let mut w = Writer::with_capacity(20 + payload.len());
+        w.u64(0);
+        w.u64(open_fd);
+        w.u32(payload.len() as u32);
+        w.bytes(payload);
+        let (mid, _) = send_lisafs_sock(&mut client, MID_PWRITE, w.as_slice());
+        assert_eq!(mid, MID_PWRITE);
+
+        let mut w = Writer::new();
+        w.fd_array(&[open_fd]).unwrap();
+        let (mid, _) = send_lisafs_sock(&mut client, MID_FSYNC, w.as_slice());
+        assert_eq!(mid, MID_FSYNC);
+
+        let mut w = Writer::new();
+        w.u64(0);
+        w.u64(open_fd);
+        w.u32(payload.len() as u32);
+        w.u32(0);
+        let (mid, body) = send_lisafs_sock(&mut client, MID_PREAD, w.as_slice());
+        assert_eq!(mid, MID_PREAD);
+        let mut c = Cursor::new(&body);
+        let n = c.u64().unwrap() as usize;
+        assert_eq!(c.take(n).unwrap(), payload);
+
+        drop(client);
+        stop.store(true, Ordering::Release);
+        srv.join().unwrap();
+        gofer_vm.stop().unwrap();
+    }
 }

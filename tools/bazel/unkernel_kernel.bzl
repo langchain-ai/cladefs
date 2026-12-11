@@ -190,7 +190,7 @@ def _unkernel_dax_kernel_impl(ctx):
     extra_patch_list = " ".join(['"$root/{}"'.format(p) for p in extra_patch_paths])
 
     cmd = """set -euo pipefail
-for tool in make gcc patch flex bison bc perl awk tar; do
+for tool in make gcc patch flex bison bc perl awk tar python3; do
     command -v "$tool" >/dev/null 2>&1 || {{ echo "missing required host build tool: $tool" >&2; exit 1; }}
 done
 
@@ -231,6 +231,29 @@ ln -sf "$root/{wasm_ld}" "$real_llvm/wasm-ld"
 cp -RL "$root/gpl/unkernel/kernel/tools/fake-llvm/." "$fake_llvm/"
 chmod 755 "$fake_llvm"/*
 
+# Raise wasm64 max linear memory from upstream's 16 GiB (1 << 34) to 1 TiB (1 << 40), matching
+# arch/wasm MAX_PHYSMEM_BITS=40 and V8's !V8_ENABLE_SANDBOX kSpecMaxMemory64Pages=16,777,216 so
+# cladefs-gofer can map cells up to cladefs_core::protocol::MAX_WINDOW (512 GiB; board 17016).
+python3 - "$fake_llvm" <<'PY'
+import pathlib, sys
+
+fake_dir = pathlib.Path(sys.argv[1])
+old = "MAX_MEMORY_WASM64 = 1 << 34"
+new = "MAX_MEMORY_WASM64 = 1 << 40"
+patched = 0
+for name in ("clang", "ld.lld", "llvm-wrapper.py"):
+    p = fake_dir / name
+    if not p.exists():
+        continue
+    text = p.read_text()
+    if old not in text:
+        raise SystemExit(f"expected {{old!r}} in {{p}}")
+    p.write_text(text.replace(old, new, 1))
+    patched += 1
+if patched == 0:
+    raise SystemExit(f"no fake-llvm wrapper files found in {{fake_dir}}")
+PY
+
 commit="$(awk '$1 == "STABLE_CLADEFS_BUILD_COMMIT" {{ print substr($2, 1, 12); exit }}' "$root/{status_file}")"
 export KBUILD_BUILD_USER=unkernel
 export KBUILD_BUILD_HOST=unkernel
@@ -269,6 +292,83 @@ if [[ -n "$bad" ]]; then
 fi
 
 "${{make_cmd[@]}}" -j"$jobs" vmlinux
+
+# Verify the linked vmlinux declares a 1 TiB (16,777,216-page) memory64 import so a future
+# fake-llvm or linker change can never silently regress the 12 GiB ceiling (board 17016).
+python3 - "$out/vmlinux" <<'PY'
+import pathlib, sys
+
+data = pathlib.Path(sys.argv[1]).read_bytes()
+if data[:4] != bytes([0, 97, 115, 109]):
+    raise SystemExit("vmlinux is not a WebAssembly binary")
+
+def read_uleb(buf, pos):
+    val = 0
+    shift = 0
+    while True:
+        b = buf[pos]
+        pos += 1
+        val |= (b & 0x7F) << shift
+        if (b & 0x80) == 0:
+            return val, pos
+        shift += 7
+
+pos = 8
+want_pages = (1 << 40) // 65536
+found = None
+while pos < len(data):
+    sec_id = data[pos]
+    pos += 1
+    sec_len, pos = read_uleb(data, pos)
+    sec_end = pos + sec_len
+    if sec_id == 2:
+        p = pos
+        count, p = read_uleb(data, p)
+        for _ in range(count):
+            mlen, p = read_uleb(data, p)
+            mod = data[p : p + mlen].decode("utf-8", "replace")
+            p += mlen
+            nlen, p = read_uleb(data, p)
+            name = data[p : p + nlen].decode("utf-8", "replace")
+            p += nlen
+            kind = data[p]
+            p += 1
+            if kind == 0:
+                _, p = read_uleb(data, p)
+            elif kind == 1:
+                p += 1
+                flags = data[p]
+                p += 1
+                _, p = read_uleb(data, p)
+                if flags & 0x01:
+                    _, p = read_uleb(data, p)
+            elif kind == 2:
+                flags = data[p]
+                p += 1
+                min_p, p = read_uleb(data, p)
+                max_p = None
+                if flags & 0x01:
+                    max_p, p = read_uleb(data, p)
+                if mod == "env" and name == "memory":
+                    found = (flags, min_p, max_p)
+            elif kind == 3:
+                p += 2
+            elif kind == 4:
+                p += 1
+                _, p = read_uleb(data, p)
+            else:
+                raise SystemExit(f"unknown wasm import kind {{kind}}")
+        break
+    pos = sec_end
+
+if found is None:
+    raise SystemExit("vmlinux missing env.memory import")
+flags, _min_p, max_p = found
+if (flags & 0x04) == 0:
+    raise SystemExit(f"vmlinux env.memory import is not memory64 (flags={{flags:#x}})")
+if max_p != want_pages:
+    raise SystemExit(f"vmlinux env.memory max={{max_p}} pages, want {{want_pages}} (1 TiB)")
+PY
 
 cp "$out/vmlinux" "$root/{out_vmlinux}"
 cp "$out/.config" "$root/{out_config}"

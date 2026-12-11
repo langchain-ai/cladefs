@@ -422,6 +422,7 @@ v8_archive(
         "//crates/v8_wasm:patches/0003-v8-restore-memory64-RAM-bulk-op-fast-path-and-tighte.patch",
         "//crates/v8_wasm:patches/0004-v8-src-add-in-instance-WasmJitPool-with-LRU-warm-cod.patch",
         "//crates/v8_wasm:patches/0005-v8-use-precomputed-memory0_safe_limit-for-2-insn-mem.patch",
+        "//crates/v8_wasm:patches/0006-v8-liftoff-use-64-bit-compare-for-dax-total-size-in.patch",
     ],
 )
 
