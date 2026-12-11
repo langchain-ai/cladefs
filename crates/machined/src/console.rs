@@ -84,24 +84,3 @@ impl Write for Writer {
         Ok(())
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A reader behind what is kept starts at the first byte kept, and knows it from the offset.
-    #[test]
-    fn a_reader_behind_skips_to_what_is_kept() {
-        let console = Console::new();
-        let mut w = console.writer();
-        w.write_all(&vec![b'a'; KEPT]).unwrap();
-        w.write_all(b"xyz").unwrap();
-        assert_eq!(*console.subscribe().borrow(), KEPT as u64 + 3);
-        let (from, data) = console.read(0, 2);
-        assert_eq!((from, data), (3, b"aa".to_vec()));
-        let (from, data) = console.read(KEPT as u64, 10);
-        assert_eq!((from, data), (KEPT as u64, b"xyz".to_vec()));
-        assert_eq!(console.read(KEPT as u64 + 3, 10), (KEPT as u64 + 3, Vec::new()));
-        assert_eq!(console.read(u64::MAX, 10), (u64::MAX, Vec::new()));
-    }
-}

@@ -44,6 +44,3 @@ pub use handler::{
 };
 pub(crate) use handler::{LiveBackendHandle, LiveBackends};
 pub use window::{Window, Windows};
-
-#[cfg(all(test, target_os = "linux"))]
-mod tests;

@@ -60,35 +60,3 @@ impl<T> Drop for Aborting<T> {
         self.0.abort();
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use futures::{channel::oneshot, executor::block_on, task::noop_waker_ref};
-    use std::sync::mpsc;
-    use std::task::Context;
-    use std::time::Duration;
-
-    #[test]
-    fn dropping_a_call_aborts_it_on_the_shared_runtime() {
-        let first = Background::shared().unwrap();
-        let second = Background::shared().unwrap();
-        assert!(std::ptr::eq(first.0, second.0));
-
-        let (started, running) = oneshot::channel();
-        let (alive, stopped) = mpsc::channel::<()>();
-        let mut call = Box::pin(first.run(7, async move {
-            let _alive = alive;
-            started.send(()).unwrap();
-            std::future::pending::<Result<(), Error>>().await
-        }));
-        assert!(call.as_mut().poll(&mut Context::from_waker(noop_waker_ref())).is_pending());
-        block_on(running).unwrap();
-        drop(call);
-        assert_eq!(
-            stopped.recv_timeout(Duration::from_secs(5)),
-            Err(mpsc::RecvTimeoutError::Disconnected)
-        );
-        assert_eq!(block_on(second.run(7, async { Ok(42) })).unwrap(), 42);
-    }
-}

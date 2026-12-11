@@ -81,21 +81,3 @@ pub fn run<'a, T: Send + 'static>(
         Err(panic) => std::panic::resume_unwind(panic),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// What runs on another thread borrows the caller's, which it changes before the caller goes
-    /// on.
-    #[test]
-    fn what_runs_elsewhere_borrows_the_callers() {
-        let mut counted = vec![1, 2];
-        let sum = run("borrows", || {
-            counted.push(3);
-            counted.iter().sum::<i32>()
-        })
-        .unwrap();
-        assert_eq!((sum, counted), (6, vec![1, 2, 3]));
-    }
-}

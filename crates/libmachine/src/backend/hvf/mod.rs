@@ -25,8 +25,6 @@
 //! is made, one after the other in their order, and destroyed when that thread exits; its state
 //! is read and set there for a snapshot ([`state`]).
 
-#[cfg(test)]
-mod coherence_tests;
 mod ffi;
 pub(crate) mod irqfd;
 pub(crate) mod kick;

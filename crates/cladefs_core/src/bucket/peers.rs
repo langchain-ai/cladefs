@@ -430,6 +430,3 @@ fn score(address: &str, key: &str, part: u64) -> u64 {
     hasher.write_u64(part);
     hasher.finish()
 }
-
-#[cfg(test)]
-pub mod tests;

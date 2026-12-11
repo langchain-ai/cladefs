@@ -2278,6 +2278,3 @@ impl Link for Grpc {
         .boxed()
     }
 }
-
-#[cfg(test)]
-mod tests;

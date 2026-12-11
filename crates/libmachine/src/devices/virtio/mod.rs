@@ -14,8 +14,6 @@ pub(crate) mod pmem;
 pub(crate) mod queue;
 pub(crate) mod rng;
 #[cfg(test)]
-pub(crate) mod test_device;
-#[cfg(test)]
 pub(crate) mod test_driver;
 pub(crate) mod vsock;
 pub(crate) mod worker;

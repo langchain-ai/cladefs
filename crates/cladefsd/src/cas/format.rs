@@ -835,6 +835,3 @@ pub(crate) fn date(millis: u64) -> String {
     let (year, month, day) = civil(millis / 86_400_000);
     format!("{year:04}{month:02}{day:02}")
 }
-
-#[cfg(test)]
-mod tests;

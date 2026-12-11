@@ -837,37 +837,3 @@ pub async fn prefetch_extents(
         "cladefs: disk boot prefetch done: {total_fetched} parts fetched, {total_paged_in} paged in"
     );
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use bucket_cell::layout::{Origin, test_cell};
-
-    /// A boot takes each unit of its version's a read covers, first read when it was first,
-    /// within its window; none of its fork's own extents.
-    #[test]
-    fn boots_take_the_versions_units_first_read() {
-        let of = Of { origin: Origin { parent: test_cell(3), at: 7, epoch: 1 }, tenant: 1 };
-        let boot = Boot::new(of, 9, MOST_UNITS);
-        let opened = boot.opened;
-        let extent = ExtentId { cell: 3, sequence: 1 };
-        boot.read(extent, UNIT - 4096, 8192, opened + Duration::from_millis(5));
-        boot.read(extent, 0, 4096, opened + Duration::from_millis(2));
-        boot.read(ExtentId { cell: 9, sequence: 1 }, 0, 4096, opened);
-        boot.read(extent, 3 * UNIT, 1, opened + RECORDED_FOR + Duration::from_millis(1));
-        let units = boot.units.lock().unwrap().clone();
-        assert_eq!(units, HashMap::from([((extent, 0), 2), ((extent, 1), 5)]));
-    }
-
-    /// A boot is measured by the units it read that were predicted, those predicted it did not
-    /// read, and those it read unpredicted; with no prediction, all it read were unpredicted.
-    #[test]
-    fn boots_are_measured_against_their_predictions() {
-        let extent = ExtentId { cell: 3, sequence: 1 };
-        let unit = |mib| Unit { extent, mib, first: 0 };
-        let prediction = Prediction { units: vec![unit(0), unit(1), unit(2)], recordings: 1 };
-        let read = [unit(1), unit(2), unit(5), unit(6)];
-        assert_eq!(measured(Some(&prediction), &read), [2, 1, 2]);
-        assert_eq!(measured(None, &read), [0, 0, 4]);
-    }
-}

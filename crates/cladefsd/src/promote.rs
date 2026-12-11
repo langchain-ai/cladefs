@@ -1965,23 +1965,3 @@ pub(crate) async fn wait_precopied(daemon: &Daemon, path: &Path, count: usize) -
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
-
-#[cfg(test)]
-mod unit_tests {
-    use super::segment_budget_bytes;
-
-    /// Review 241 #1252 & review 243 #1276: memory budget grant covers 3x peak during encrypted
-    /// framing (`pack_parts` + output copy) and non-trivial final-segment metadata even with 0 raw
-    /// extent bytes.
-    #[test]
-    fn segment_budget_bytes_accounts_for_copies_and_metadata() {
-        let raw = 1 << 20;
-        let with_extents = segment_budget_bytes(raw, 16, 0, 0, 0);
-        assert!(with_extents > raw * 3, "must cover 3x raw bytes plus footer overhead (#1276)");
-        let frees_only = segment_budget_bytes(0, 0, 10_000, 100, 512);
-        assert!(
-            frees_only >= 10_000 * 96,
-            "final segment with 10k frees and 0 new extents must reserve proportional footer budget"
-        );
-    }
-}

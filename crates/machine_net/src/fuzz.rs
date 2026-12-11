@@ -239,14 +239,8 @@ pub(crate) mod frames {
         Ipv4Packet::new_checked(eth.payload()).ok()
     }
 
-    /// A TCP segment for the guest: its header (payload left out) and
-    /// payload. Checks the checksums the stack wrote.
-    #[cfg(test)]
-    pub(crate) fn parse_tcp(frame: &[u8]) -> Option<(TcpRepr<'static>, Vec<u8>)> {
-        parse_tcp_from(frame).map(|(_, repr, payload)| (repr, payload))
-    }
-
-    /// [`parse_tcp`], with the segment's source address.
+    /// A TCP segment for the guest: its source address, header (payload left out), and payload.
+    /// Checks the checksums the stack wrote.
     pub(crate) fn parse_tcp_from(frame: &[u8]) -> Option<(Ipv4Addr, TcpRepr<'static>, Vec<u8>)> {
         let ip = ipv4(frame)?;
         assert!(ip.verify_checksum());
@@ -259,18 +253,6 @@ pub(crate) mod frames {
         let repr = TcpRepr::parse(&tcp, &src, &dst, &ChecksumCapabilities::default()).ok()?;
         let payload = repr.payload.to_vec();
         Some((ip.src_addr(), TcpRepr { payload: &[], ..repr }, payload))
-    }
-
-    #[cfg(test)]
-    /// A UDP datagram for the guest: (source, source port, payload).
-    pub(crate) fn parse_udp(frame: &[u8]) -> Option<(Ipv4Addr, u16, Vec<u8>)> {
-        let ip = ipv4(frame)?;
-        if ip.next_header() != IpProtocol::Udp {
-            return None;
-        }
-        let udp = UdpPacket::new_checked(ip.payload()).ok()?;
-        assert!(udp.verify_checksum(&ip.src_addr().into(), &ip.dst_addr().into()));
-        Some((ip.src_addr(), udp.src_port(), udp.payload().to_vec()))
     }
 
     /// The guest's ARP request for the gateway.

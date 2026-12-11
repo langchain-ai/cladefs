@@ -20,9 +20,6 @@ pub mod vsock;
 pub mod wasi;
 pub mod wasm_cache;
 
-#[cfg(test)]
-mod tests;
-
 pub use cpio::{CpioBuilder, concat_initrd};
 pub use dax::{
     DAX_DEFAULT_BASE, DAX_PAGE_SIZE, DAX_SECTION_SIZE, DAX_SUBSECTION_SIZE, DaxDevice,

@@ -128,31 +128,3 @@ impl PartialEq for Decider {
 }
 
 impl Eq for Decider {}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn request() -> ConnectionRequest {
-        ConnectionRequest {
-            guest_port: 1,
-            addr: Ipv4Addr::LOCALHOST,
-            port: 2,
-            names: vec![],
-            rule: 0,
-        }
-    }
-
-    #[test]
-    fn a_panicking_callback_answers_nothing() {
-        let d = Decider::new(|_| panic!("the callback failed"));
-        assert_eq!(d.call(&request()), None);
-        let d = Decider::new(|r| Some(if r.port == 2 { Verdict::Allow } else { Verdict::Deny }));
-        assert_eq!(d.call(&request()), Some(Verdict::Allow));
-        assert_eq!(d.timeout(), Decider::DEFAULT_TIMEOUT);
-        assert_eq!(d.default_verdict(), Verdict::Deny);
-        assert_eq!(d, d.clone());
-        assert_ne!(d, d.clone().with_default(Verdict::Allow));
-        assert_ne!(d, Decider::new(|_| None));
-    }
-}

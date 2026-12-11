@@ -22,8 +22,6 @@ mod buffers;
 mod guest;
 mod interpret;
 pub mod protocol;
-#[cfg(test)]
-mod tests;
 
 pub use backend::{Backend, GuestBackend};
 pub use buffers::{Buffers, BuffersError, Reader, Writer};

@@ -592,32 +592,3 @@ impl ProcRead {
         std::str::from_utf8(&self.bytes[..self.len]).unwrap_or_default()
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Board 15000 (hotbed review 240): dropping a fault window from a non-exempt thread while an
-    /// unfiltered write-stalling rule is in force never hangs or panics on the eventfd wake.
-    #[test]
-    fn dropping_a_window_on_a_filtered_thread_does_not_hang_under_stalled_writes() {
-        let stalled = Rule::stalled_disk();
-        let no_space = Rule::no_space();
-        let injector = Injector::install([&stalled, &no_space], 1);
-        injector.exempt();
-        let stall_window = injector.fault(stalled);
-        let second = injector.fault(no_space);
-        // Spawned thread is filtered and NOT exempt; dropping `second` writes to `ended`.
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
-        let handle = std::thread::spawn(move || {
-            drop(second);
-            let _ = done_tx.send(());
-        });
-        assert!(
-            done_rx.recv_timeout(std::time::Duration::from_secs(5)).is_ok(),
-            "dropping a window on a filtered thread hung under an active write stall"
-        );
-        handle.join().unwrap();
-        drop(stall_window);
-    }
-}

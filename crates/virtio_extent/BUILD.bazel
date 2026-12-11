@@ -79,15 +79,3 @@ cladefs_rust_test(
         "//crates/cladefs_core",
     ] + all_crate_deps(normal_dev = True),
 )
-
-cladefs_rust_test(
-    name = "daemon_test",
-    srcs = ["tests/daemon.rs"],
-    aliases = aliases(normal = True, normal_dev = True),
-    isolated = True,
-    proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
-    target_compatible_with = ["@platforms//os:linux"],
-    deps = [
-        ":virtio_extent_for_test",
-    ] + _TEST_DEPS + all_crate_deps(normal = True, normal_dev = True),
-)

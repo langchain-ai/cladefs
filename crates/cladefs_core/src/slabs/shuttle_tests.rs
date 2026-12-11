@@ -61,7 +61,7 @@ fn allocating_races_a_punch() {
     for pages in [whole(), 3] {
         let held = alloc(arena, pages, Wait::No).unwrap();
         set_arena_cap(arena, Some(arena_bytes(arena)));
-        let node = node();
+        let node = crate::Host::process().slabs().node();
         let freer = thread::spawn(move || drop(held));
         // Freed, once its run is being punched, or punched.
         while node.punching.load(Ordering::Relaxed) == 0 && arena_bytes(arena) > 0 {

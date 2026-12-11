@@ -745,14 +745,7 @@ RUN apk add --no-cache postgresql postgresql-contrib perf e2fsprogs xfsprogs
                     )?,
                 );
             }
-            let served = Served {
-                test_setup,
-                root,
-                socket,
-                stats,
-                base,
-                window: disk_window,
-            };
+            let served = Served { test_setup, root, socket, stats, base, window: disk_window };
             if self.database == Database::Density {
                 let host = crate::measure::HostMemory::new(daemon.id(), metrics);
                 return self.run_held(&served, &host);
@@ -814,10 +807,7 @@ RUN apk add --no-cache postgresql postgresql-contrib perf e2fsprogs xfsprogs
                         })
                         .await
                 })
-                .map(|response| cladefs::CellId {
-                    tenant: response.tenant,
-                    id: response.cell,
-                })?;
+                .map(|response| cladefs::CellId { tenant: response.tenant, id: response.cell })?;
             let device = match self.storage {
                 Storage::Ext4DaxDisk => Device::DiskCell {
                     cell: fork,

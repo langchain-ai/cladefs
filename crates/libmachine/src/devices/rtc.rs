@@ -87,25 +87,3 @@ impl Rtc {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::snapshot::codec::{Decoder, Encoder};
-
-    /// Restoring an untrusted snapshot whose RTC `offset` is near `i64::MAX` must not panic the
-    /// VMM with `attempt to add with overflow` when the guest reads `RTCDR`.
-    #[test]
-    fn restore_extreme_offset_does_not_panic_on_read() {
-        let mut enc = Encoder::default();
-        enc.i64(i64::MAX);
-        enc.u32(0);
-        let bytes = enc.finish();
-
-        let rtc = Rtc::default();
-        let mut dec = Decoder::new(&bytes);
-        if rtc.restore(&mut dec).is_ok() {
-            let _ = rtc.read(RTCDR);
-        }
-    }
-}

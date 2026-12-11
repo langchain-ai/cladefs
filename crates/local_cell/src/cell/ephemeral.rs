@@ -30,9 +30,6 @@
 //!   `Encryption::Sectors`; removes any unreferenced segments `<= through`; and re-punches the runs
 //!   the last checkpoint gave back.
 
-#[cfg(test)]
-mod tests;
-
 use super::*;
 use crate::framed::Framed;
 use crate::layout::{LOCAL_CHECKPOINT, OPEN_SEGMENTS};

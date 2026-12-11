@@ -379,11 +379,6 @@ fn kind_of(code: u8) -> Result<RegionKind> {
 }
 
 impl MachineHeader {
-    #[cfg(test)]
-    pub(crate) fn encode(&self, e: &mut Encoder) {
-        self.encode_with_caller_data(e, self.caller_data.as_slice());
-    }
-
     pub(crate) fn encode_with_caller_data(&self, e: &mut Encoder, caller_data: &[u8]) {
         e.str(&self.cpu_fingerprint);
         e.u32(self.vcpus);
@@ -617,34 +612,6 @@ impl Prepared {
             file.write_all(&self.all)?;
             write_ram(file, mem, &self.regions)
         })
-    }
-}
-
-/// Writes a snapshot of a machine: `machine`, `caller_data`, and `state` (encoded by the
-/// machine), and the guest's RAM from `mem`, where `ram` says. Every vCPU is
-/// stopped and nothing writes guest memory while this runs.
-#[cfg(test)]
-pub(crate) fn write(
-    path: &Path,
-    machine: &MachineHeader,
-    caller_data: &[u8],
-    state: &[u8],
-    mem: &GuestMemoryMmap,
-    ram: SnapshotRam<'_>,
-) -> Result<()> {
-    let prepared = Prepared::new(machine, caller_data, state, ram)?;
-    let mut state_published = false;
-    match ram {
-        SnapshotRam::Inline => {
-            prepared.stage_inline(path, mem)?.publish_replace(&mut state_published)
-        }
-        SnapshotRam::File(ram_path) => {
-            let (state_anchor, ram_anchor) = validate_pair_destinations(path, ram_path)?;
-            let staged_state = prepared.stage_state_file_at(state_anchor)?;
-            let staged_ram = prepared.stage_ram_file_at(ram_anchor, mem)?;
-            publish_pair_exclusive(staged_ram, staged_state, &mut state_published)
-        }
-        SnapshotRam::Kept => prepared.stage_state_file(path)?.publish_replace(&mut state_published),
     }
 }
 
@@ -1680,6 +1647,3 @@ fn open_legacy_state(
 fn not_a_snapshot(path: &Path, why: &str) -> Error {
     Error::Snapshot(format!("{} is not a usable snapshot: {why}", path.display()))
 }
-
-#[cfg(test)]
-mod tests;

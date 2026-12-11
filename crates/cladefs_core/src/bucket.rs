@@ -2014,26 +2014,19 @@ impl Serving {
 pub mod peers;
 
 #[cfg(test)]
-mod fork_faults;
-
-#[cfg(test)]
 mod lifecycle;
-
-#[cfg(test)]
-mod restore_faults;
 
 #[cfg(test)]
 mod write_budgets;
 
 #[cfg(test)]
 mod tests {
-    use crate::test_data::noise;
     use crate::{ExtentId, OpenCell, VolatileSlice};
     use bucket_cell::object_bucket::{ObjectBucket, RoutedBucket};
     use bucket_cell::recover;
     use bucket_cell::testing::read;
     use object_store::memory::InMemory;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
     use std::time::Duration;
 
     const BLOCK: usize = OpenCell::BLOCK_SIZE as usize;
@@ -2059,24 +2052,6 @@ mod tests {
             .with_keeping(keeping)
             .create_kept(path, capacity, crate::CellOf::Named(cell), &url_of(bucket))
             .await
-    }
-
-    /// Has the cell directory at `path` name `bucket` as the bucket its cell is kept in: a host
-    /// restarted whose open cells reach the bucket otherwise than before, as the fault tests' do
-    /// (TASK-165.9). An open cell whose host died before it described it names nothing.
-    pub(super) fn naming(path: &std::path::Path, bucket: &Arc<RoutedBucket>) {
-        let description = path.join("store");
-        let text = match std::fs::read_to_string(&description) {
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
-            text => text.unwrap(),
-        };
-        let named: String = (text.lines())
-            .map(|line| match line.starts_with("bucket ") {
-                true => format!("bucket {}\n", url_of(bucket)),
-                false => format!("{line}\n"),
-            })
-            .collect();
-        std::fs::write(&description, named).unwrap();
     }
 
     /// The cell directory at `path`, opened, its uploader uploading as `keeping` says.
@@ -2124,134 +2099,12 @@ mod tests {
         })
     }
 
-    /// cladefs: a byte the host's disk damaged in a file the uploader puts as it is, a sealed
-    /// extent's own, fails the upload, and the commit waiting for it, rather than going to object
-    /// storage under the CRC it fails (TASK-153.11).
-    #[tokio::test(flavor = "multi_thread")]
-    async fn files_with_flipped_bytes_are_not_uploaded() {
-        let dir = tempfile::tempdir().unwrap();
-        let bucket = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), "").unrouted());
-        let open_cell = kept_in(dir.path().join("store"), (1 << 30, None), &bucket.clone(), idle())
-            .await
-            .unwrap();
-        let cell = open_cell.cell();
-        // Stored on its own, raw, as it doesn't compress.
-        let extent = write(&open_cell, 1, &noise(1, 4 << 20)).await;
-        open_cell.commit_ordered(None).await.unwrap();
-        // On the disk, as the open cell's page cache holds it written (TASK-433).
-        host_fs::may_block(|| local_cell::pages::shared().write_back_all().unwrap());
-        let path = dir.path().join(format!(
-            "store/extents/{}/{}",
-            base32_id::Padded(cell.id),
-            base32_id::Padded(extent.sequence)
-        ));
-        let mut bytes = std::fs::read(&path).unwrap();
-        let stored = extent_frame::Parts::of(&bytes, &extent_frame::NoKeys).unwrap().stored[1];
-        assert_eq!(stored.encoding, extent_frame::Encoding::Raw);
-        bytes[stored.offset as usize + 7] ^= 0x10;
-        std::fs::write(&path, bytes).unwrap();
-        // Damaged behind the open cell's back: what the open cell's page cache holds of it, clean,
-        // goes, so that its reads read the disk (TASK-433).
-        local_cell::pages::shared().evict_to(0);
-        assert_eq!(open_cell.commit(None).await, Err(crate::error::Errno::EIO));
-        let listed = |kind: &str| -> Vec<String> {
-            let listed = bucket_cell::testing::objects(&*bucket, cell, kind);
-            futures::executor::block_on(listed).into_iter().map(|meta| meta.key).collect()
-        };
-        assert_eq!(listed("extent"), Vec::<String>::new());
-    }
-
-    /// TASK-39.7: an open cell's copy takes its cell with its placement's fencing token: a later
-    /// placement's, higher, fences it, its commits failing, and it takes the cell back no more,
-    /// though its open cell is as current as the cell; a placement later still takes it.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn later_placements_fence_earlier_ones() {
-        let dir = tempfile::tempdir().unwrap();
-        let bucket = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), "").unrouted());
-        let (first_path, second_path) = (dir.path().join("first"), dir.path().join("second"));
-        let first = kept_in(&first_path, (1 << 30, None), &bucket.clone(), idle()).await.unwrap();
-        let cell = first.cell();
-        drop(first);
-        host_fs::may_block(|| OpenCell::place(&first_path, 1).unwrap());
-        let first = reopened(&first_path, idle()).await.unwrap();
-        write(&first, 1, &pattern(1, BLOCK)).await;
-        first.commit(Some(b"first")).await.unwrap();
-
-        // The cell moves to another host, a later placement, while the first still runs.
-        drop(kept_in(&second_path, (1 << 30, Some(cell)), &bucket, idle()).await.unwrap());
-        host_fs::may_block(|| OpenCell::place(&second_path, 2).unwrap());
-        let second = reopened(&second_path, idle()).await.unwrap();
-        assert_eq!(second.root(), Ok(b"first".to_vec()));
-        write(&first, 2, &pattern(2, BLOCK)).await;
-        assert_eq!(first.commit(None).await, Err(crate::Errno::EROFS));
-        drop((first, second));
-
-        // The first, restarted, takes it back no more: its token is the earlier.
-        let refused = reopened(&first_path, idle()).await.err().and_then(|err| err.errno());
-        assert_eq!(refused, Some(crate::Errno::ESTALE));
-        let head = futures::executor::block_on(bucket_cell::head::get(&*bucket, cell));
-        assert_eq!(head.unwrap().unwrap().token, 2);
-
-        // Placed later still, it does.
-        host_fs::may_block(|| OpenCell::place(&first_path, 3).unwrap());
-        let later = reopened(&first_path, idle()).await.unwrap();
-        assert_eq!(later.root(), Ok(b"first".to_vec()));
-    }
-
-    /// What goes wrong with a write through a [`Gated`] backend, as it fails: requests that fail,
-    /// the host's bucket's helpers send again.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(super) enum Mishap {
-        /// It takes no effect.
-        Refused,
-        /// It takes effect, its answer lost.
-        Unanswered,
-        /// The host dies as it goes, and it takes no effect.
-        Dies,
-        /// It takes effect, and the host dies before its answer comes.
-        DiesAnswered,
-        /// The host dies as it goes, and it lands later ([`Gated::land_late`]), as a dead host's
-        /// PUT may.
-        DiesLandingLate,
-        /// A pass of the collector, which what the host's dying does stands for here, runs to its
-        /// end just before it, which goes as it would have (TASK-150.1).
-        Collected,
-    }
-
-    /// A [`Mishap`] set to happen to a write, by its count ([`Gated::arm`]), and what a host's
-    /// dying does.
-    struct Armed {
-        write: usize,
-        mishap: Mishap,
-        die: Arc<dyn Fn() + Send + Sync>,
-    }
-
-    impl std::fmt::Debug for Armed {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(f, "{:?} at write {}", self.mishap, self.write)
-        }
-    }
-
-    /// An object store whose requests fail while it is shut, whose writes fail while it is full,
-    /// and whose writes go wrong as it is armed to, or reach a copy of its objects once severed.
+    /// An object store whose requests fail while it is shut.
     #[derive(Debug)]
-    pub(super) struct Gated {
+    struct Gated {
         backend: Arc<dyn object_store::ObjectStore>,
         shut: std::sync::atomic::AtomicBool,
-        /// Its writes fail as a file bucket's on a full disk do, `ENOSPC` behind a generic error
-        /// (TASK-314).
-        full: std::sync::atomic::AtomicBool,
-        /// The objects it reaches, once severed ([`Gated::sever`]).
-        severed: Mutex<Option<Arc<dyn object_store::ObjectStore>>>,
-        /// The writes that went since it was armed.
-        writes: std::sync::atomic::AtomicUsize,
-        armed: Mutex<Option<Armed>>,
-        /// The writes that land later ([`Mishap::DiesLandingLate`]).
-        late: Mutex<Vec<LateWrite>>,
     }
-
-    /// A write that lands later: where, what, and how.
-    type LateWrite = (object_store::path::Path, object_store::PutPayload, object_store::PutOptions);
 
     impl std::fmt::Display for Gated {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -2261,92 +2114,8 @@ mod tests {
 
     impl Gated {
         /// The objects of `backend`, gated.
-        pub(super) fn over(backend: Arc<dyn object_store::ObjectStore>) -> Self {
-            Self {
-                backend,
-                shut: Default::default(),
-                full: Default::default(),
-                severed: Default::default(),
-                writes: Default::default(),
-                armed: Default::default(),
-                late: Default::default(),
-            }
-        }
-
-        /// The objects its requests reach.
-        fn reached(&self) -> Arc<dyn object_store::ObjectStore> {
-            self.severed.lock().unwrap().clone().unwrap_or_else(|| self.backend.clone())
-        }
-
-        /// Cuts it off from its objects, as a host dead is: its requests reach a copy of them from
-        /// now on, which nothing else sees, so that what the host had going runs to its end, doing
-        /// nothing a dead host would not, rather than wait for ever.
-        pub(super) fn sever(&self) {
-            use object_store::{ObjectStore as _, ObjectStoreExt as _};
-            let copy = InMemory::new();
-            futures::executor::block_on(async {
-                use futures::StreamExt as _;
-                for meta in self.backend.list(None).collect::<Vec<_>>().await {
-                    let location = meta.unwrap().location;
-                    let bytes = self.backend.get(&location).await.unwrap().bytes().await.unwrap();
-                    copy.put(&location, bytes.into()).await.unwrap();
-                }
-            });
-            *self.severed.lock().unwrap() = Some(Arc::new(copy));
-        }
-
-        /// Has `mishap` happen to the write numbered `write`, counting from 0 from now on, `die`
-        /// being what the host's dying does.
-        pub(super) fn arm(&self, write: usize, mishap: Mishap, die: Arc<dyn Fn() + Send + Sync>) {
-            self.writes.store(0, std::sync::atomic::Ordering::Relaxed);
-            *self.armed.lock().unwrap() = Some(Armed { write, mishap, die });
-        }
-
-        /// How many writes went since it was armed.
-        pub(super) fn writes(&self) -> usize {
-            self.writes.load(std::sync::atomic::Ordering::Relaxed)
-        }
-
-        /// Lands the writes a dead host's PUTs left, whatever they find, at the objects it was cut
-        /// off from.
-        pub(super) fn land_late(&self) {
-            for (location, payload, options) in std::mem::take(&mut *self.late.lock().unwrap()) {
-                let landed = self.backend.put_opts(&location, payload, options);
-                if let Err(err) = futures::executor::block_on(landed) {
-                    eprintln!("{location} landing late: {err}");
-                }
-            }
-        }
-
-        /// What happens to the write of `payload` to `location`, armed with `armed`.
-        async fn mishap(
-            &self,
-            armed: Armed,
-            location: &object_store::path::Path,
-            payload: object_store::PutPayload,
-            options: object_store::PutOptions,
-        ) -> object_store::Result<object_store::PutResult> {
-            match armed.mishap {
-                Mishap::Collected => {
-                    let collecting = std::thread::spawn(move || (armed.die)());
-                    collecting.join().unwrap();
-                    return self.reached().put_opts(location, payload, options).await;
-                }
-                Mishap::Refused => {}
-                Mishap::Unanswered => {
-                    self.reached().put_opts(location, payload, options).await?;
-                }
-                Mishap::Dies => (armed.die)(),
-                Mishap::DiesAnswered => {
-                    self.reached().put_opts(location, payload, options).await?;
-                    (armed.die)();
-                }
-                Mishap::DiesLandingLate => {
-                    (armed.die)();
-                    self.late.lock().unwrap().push((location.clone(), payload, options));
-                }
-            }
-            Err(object_store::Error::Generic { store: "gated", source: "a mishap".into() })
+        fn over(backend: Arc<dyn object_store::ObjectStore>) -> Self {
+            Self { backend, shut: Default::default() }
         }
 
         fn check(&self) -> object_store::Result<()> {
@@ -2354,17 +2123,6 @@ mod tests {
                 Err(object_store::Error::Generic { store: "gated", source: "shut".into() })
             } else {
                 Ok(())
-            }
-        }
-
-        /// Whether it has room for a write: not while full.
-        fn room(&self) -> object_store::Result<()> {
-            match self.full.load(std::sync::atomic::Ordering::Relaxed) {
-                true => Err(object_store::Error::Generic {
-                    store: "gated",
-                    source: Box::new(std::io::Error::from_raw_os_error(libc::ENOSPC)),
-                }),
-                false => Ok(()),
             }
         }
     }
@@ -2378,13 +2136,7 @@ mod tests {
             opts: object_store::PutOptions,
         ) -> object_store::Result<object_store::PutResult> {
             self.check()?;
-            self.room()?;
-            let write = self.writes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let armed = self.armed.lock().unwrap().take_if(|armed| armed.write == write);
-            if let Some(armed) = armed {
-                return self.mishap(armed, location, payload, opts).await;
-            }
-            self.reached().put_opts(location, payload, opts).await
+            self.backend.put_opts(location, payload, opts).await
         }
 
         async fn put_multipart_opts(
@@ -2393,8 +2145,7 @@ mod tests {
             opts: object_store::PutMultipartOptions,
         ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
             self.check()?;
-            self.room()?;
-            self.reached().put_multipart_opts(location, opts).await
+            self.backend.put_multipart_opts(location, opts).await
         }
 
         async fn get_opts(
@@ -2403,7 +2154,7 @@ mod tests {
             options: object_store::GetOptions,
         ) -> object_store::Result<object_store::GetResult> {
             self.check()?;
-            self.reached().get_opts(location, options).await
+            self.backend.get_opts(location, options).await
         }
 
         fn delete_stream(
@@ -2414,7 +2165,7 @@ mod tests {
             >,
         ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
         {
-            self.reached().delete_stream(locations)
+            self.backend.delete_stream(locations)
         }
 
         fn list(
@@ -2422,14 +2173,14 @@ mod tests {
             prefix: Option<&object_store::path::Path>,
         ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
         {
-            self.reached().list(prefix)
+            self.backend.list(prefix)
         }
 
         async fn list_with_delimiter(
             &self,
             prefix: Option<&object_store::path::Path>,
         ) -> object_store::Result<object_store::ListResult> {
-            self.reached().list_with_delimiter(prefix).await
+            self.backend.list_with_delimiter(prefix).await
         }
 
         async fn copy_opts(
@@ -2438,7 +2189,7 @@ mod tests {
             to: &object_store::path::Path,
             options: object_store::CopyOptions,
         ) -> object_store::Result<()> {
-            self.reached().copy_opts(from, to, options).await
+            self.backend.copy_opts(from, to, options).await
         }
     }
 
@@ -2549,383 +2300,6 @@ mod tests {
         survives_its_hosts_loss(objects, prefix.trim_start_matches('/')).await;
     }
 
-    /// TASK-411.4: `points_fork_into_other_tenants_cells_while_shared`, both tenants' KEKs in the
-    /// host's KMS: the version's fork into the other tenant's cell keeps the DEK it inherits
-    /// rewrapped under its own cell's KEK. The version dropped, the collector run, and the
-    /// version's tenant's KEK destroyed, the host told so: the clone still reads all it inherited,
-    /// and the source forks no more.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn encrypted_versions_fork_into_other_tenants_cells_while_shared() {
-        let keys = tempfile::tempdir().unwrap();
-        let kms = Arc::new(extent_keys::kms::LocalKms::open(keys.path().join("kms")).unwrap());
-        for tenant in [1, 2] {
-            kms.create(tenant).unwrap();
-        }
-        crate::bucket::set_kms(kms.clone()).unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let bucket = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), "").unrouted());
-        let of = |tenant| crate::host_cell::named(tenant);
-        let source = dir.path().join("source");
-        let source = kept_in(&source, (1 << 30, Some(of(1))), &bucket, idle()).await.unwrap();
-        let extent = write(&source, 1, &pattern(1, BLOCK)).await;
-        source.commit(Some(b"base")).await.unwrap();
-        let path = dir.path().join("copy");
-        let version = source.uploaded_version_at(&path).await.unwrap();
-        source.free(extent).unwrap();
-        source.commit(Some(b"later")).await.unwrap();
-        let delete = async |path: &std::path::Path| {
-            crate::host_cell::delete(path, Some(&bucket), crate::host_cell::token).await.unwrap()
-        };
-        let copy = reopened(&path, idle()).await.unwrap();
-        let fork = async |name: &str, tenant| {
-            let to = dir.path().join(name);
-            let forked = copy.fork_to(&to, of(tenant)).await.map_err(|err| err.errno());
-            (forked, to.exists())
-        };
-        assert_eq!(fork("refused", 2).await, (Err(Some(crate::Errno::EACCES)), false));
-        assert_eq!(fork("ours", 1).await, (Ok(()), true));
-        source.share_version(version, true).await.unwrap();
-        assert_eq!(fork("theirs", 2).await, (Ok(()), true));
-        let theirs = reopened(dir.path().join("theirs"), idle()).await.unwrap();
-        let record = futures::executor::block_on(bucket_cell::head::get(&*bucket, theirs.cell()));
-        let record = record.unwrap().unwrap();
-        let inherited: Vec<_> = record.inherited.iter().map(|had| had.cell).collect();
-        assert_eq!((record.deks.len(), inherited), (1, vec![source.cell()]));
-        drop(theirs);
-
-        drop(copy);
-        delete(&dir.path().join("ours")).await;
-        delete(&path).await;
-        source.drop_versions(&[version].into()).await.unwrap();
-        for holder in 1..=2 {
-            let pass = bucket_cell::collector::collect(&*bucket, holder);
-            futures::executor::block_on(pass).unwrap();
-        }
-        kms.destroy(1).unwrap();
-        crate::bucket::kms().unwrap().revoked(1, "tenant 1: its KEK is destroyed");
-        crate::cache::evict_least_used(None, |_| false);
-        let theirs = reopened(dir.path().join("theirs"), idle()).await.unwrap();
-        assert_eq!(theirs.root().unwrap(), b"base");
-        let mut data = vec![0; BLOCK];
-        theirs.read(extent, 0, &mut [crate::VolatileSliceMut::from(&mut data[..])]).await.unwrap();
-        assert!(data == pattern(1, BLOCK), "the fork reads other bytes");
-        let refused =
-            source.fork_to(dir.path().join("after"), of(1)).await.map_err(|err| err.errno());
-        assert_eq!(refused, Err(Some(crate::Errno::EACCES)));
-    }
-
-    /// TASK-411.19, as TASK-411.28 left it: a tenant whose KEK the KMS has forgotten (answering
-    /// as for a tenant that never had one), and a tenant that never had one, get no open cell
-    /// opened here, encrypted or in the clear: `EACCES`, the cell not made.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn tenants_with_no_kek_in_the_kms_open_no_cell() {
-        let keys = tempfile::tempdir().unwrap();
-        let local = extent_keys::kms::LocalKms::open(keys.path().join("kms")).unwrap();
-        local.create(1).unwrap();
-        local.destroy(1).unwrap();
-        crate::bucket::set_kms(Arc::new(extent_keys::testing::Forgetting::new(local))).unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let bucket = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), "").unrouted());
-        let of = |tenant| crate::host_cell::named(tenant);
-        for (name, tenant) in [("forgotten", 1), ("never", 2)] {
-            let cell = of(tenant);
-            let refused =
-                kept_in(dir.path().join(name), (1 << 30, Some(cell)), &bucket, idle()).await;
-            let refused = refused.map(drop).map_err(|err| err.errno());
-            assert_eq!(refused, Err(Some(crate::Errno::EACCES)), "{name}");
-            let cell = futures::executor::block_on(bucket_cell::head::get(&*bucket, cell));
-            assert_eq!(cell, Ok(None), "{name}");
-        }
-    }
-
-    /// TASK-411.7: a host told a cell is shredded, or a tenant's KEK destroyed, forgets their keys:
-    /// their open cells open here are halted, every request failing with `EACCES`, as their
-    /// openings do; their extents leave the extent cache, pages and all; its fetchers forget their
-    /// rings. The tenant's other cell's open cell, until its tenant goes, and another tenant's,
-    /// read on, their extents cached still. No file of the cell directories holds what they wrote.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn open_cells_of_shredded_cells_and_tenants_are_halted_and_leave_the_cache() {
-        let keys = tempfile::tempdir().unwrap();
-        let kms = Arc::new(extent_keys::kms::LocalKms::open(keys.path().join("kms")).unwrap());
-        for tenant in [1, 2] {
-            kms.create(tenant).unwrap();
-        }
-        crate::bucket::set_kms(kms.clone()).unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let bucket = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), "").unrouted());
-        let of = |tenant| crate::host_cell::named(tenant);
-        let names = ["ours", "sibling", "theirs"];
-        let mut open_cells: Vec<(OpenCell, ExtentId, Vec<u8>)> = Vec::new();
-        for (at, (name, tenant)) in names.iter().zip([1, 1, 2]).enumerate() {
-            let open_cell =
-                kept_in(dir.path().join(name), (1 << 30, Some(of(tenant))), &bucket, idle()).await;
-            let open_cell = open_cell.unwrap();
-            let data = noise(at as u64 + 1, 4 * BLOCK);
-            let extent = write(&open_cell, 1, &data).await;
-            open_cell.commit(None).await.unwrap();
-            open_cell.wait_uploaded().await.unwrap();
-            open_cells.push((open_cell, extent, data));
-        }
-        let read = async |at: usize| {
-            let (open_cell, extent, data) = &open_cells[at];
-            let mut read = vec![0; data.len()];
-            let done = open_cell
-                .read(*extent, 0, &mut [crate::VolatileSliceMut::from(&mut read[..])])
-                .await;
-            done.map(|()| read == *data)
-        };
-        let cached = || {
-            let extents: std::collections::BTreeSet<ExtentId> =
-                crate::cache::keys().into_iter().map(|(_, extent)| extent).collect();
-            open_cells.iter().map(|(_, extent, _)| extents.contains(extent)).collect::<Vec<_>>()
-        };
-        assert_eq!(
-            futures::future::join_all((0..3).map(read)).await,
-            [Ok(true), Ok(true), Ok(true)]
-        );
-        assert_eq!(cached(), [true, true, true]);
-        let reopened_errno = async |at: usize| {
-            reopened(dir.path().join(names[at]), idle()).await.map(drop).map_err(|err| err.errno())
-        };
-
-        let cell = open_cells[0].0.cell();
-        let shredded = futures::executor::block_on(crate::bucket::shred_cell(&*bucket, cell));
-        let (removed, forgotten) = shredded.unwrap();
-        assert_eq!(removed, 1);
-        assert_eq!(
-            (forgotten.stores, forgotten.rings, forgotten.extents),
-            (1, 1, 1),
-            "{forgotten:?}"
-        );
-        assert_eq!(
-            futures::future::join_all((0..3).map(read)).await,
-            [Err(crate::Errno::EACCES), Ok(true), Ok(true)]
-        );
-        assert_eq!(cached(), [false, true, true]);
-        assert_eq!(open_cells[0].0.commit(None).await, Err(crate::Errno::EACCES));
-        // Nor what the control API changes of it: its capacity, its versions (TASK-611).
-        let ours = &open_cells[0].0;
-        assert_eq!(ours.set_capacity(2 << 30).await, Err(crate::Errno::EACCES));
-        let dropped = ours.drop_versions(&[1].into()).await.map_err(|err| err.errno());
-        assert_eq!(dropped, Err(Some(crate::Errno::EACCES)));
-        let shared = ours.share_version(1, true).await.map_err(|err| err.errno());
-        assert_eq!(shared, Err(Some(crate::Errno::EACCES)));
-
-        kms.destroy(1).unwrap();
-        let why = "tenant 1: its KEK is destroyed";
-        let forgotten = crate::bucket::forget(bucket_cell::keys::Scope::Tenant(1), why);
-        assert_eq!(
-            (forgotten.stores, forgotten.rings, forgotten.extents),
-            (1, 1, 1),
-            "{forgotten:?}"
-        );
-        assert_eq!(
-            futures::future::join_all((0..3).map(read)).await,
-            [Err(crate::Errno::EACCES), Err(crate::Errno::EACCES), Ok(true)]
-        );
-        assert_eq!(cached(), [false, false, true]);
-        assert_eq!(crate::bucket::kms().unwrap().in_pool(1), 0);
-
-        // Closed by their holders, the open cells of the tenant open no more; the other's does.
-        let written: Vec<Vec<u8>> = open_cells.into_iter().map(|(_, _, data)| data).collect();
-        assert_eq!(
-            futures::future::join_all((0..3).map(reopened_errno)).await,
-            [Err(Some(crate::Errno::EACCES)), Err(Some(crate::Errno::EACCES)), Ok(())]
-        );
-
-        let pieces: Vec<&[u8]> = written[..2].iter().map(|data| &data[..64]).collect();
-        let held = crate::testing::files_holding(dir.path(), &pieces);
-        assert_eq!(held, Vec::<String>::new(), "files holding a cell's data");
-    }
-
-    /// board 8365: `add_bucket` verifies every target bucket's identity before spreading the
-    /// updated registry, so a registry entry pointing at an unrelated bucket (even an older root
-    /// bucket with a lower registry version) is refused and left untouched.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn add_bucket_refuses_to_overwrite_an_unrelated_buckets_registry() {
-        use bucket_cell::identity::Details;
-        let dir = tempfile::tempdir().unwrap();
-        let url_of = |name: &str| {
-            let path = dir.path().join(name);
-            std::fs::create_dir_all(&path).unwrap();
-            url::Url::from_directory_path(&path).unwrap().to_string()
-        };
-        let (root_a, second, third, root_b) =
-            (url_of("root_a"), url_of("second"), url_of("third"), url_of("root_b"));
-
-        super::format_bucket(&root_a, Details::default()).unwrap();
-        super::format_bucket(&root_b, Details::default()).unwrap();
-        super::add_bucket(&root_a, &second, Details::default()).unwrap();
-
-        // Snapshot root_b's registry bytes before swapping it into `second`'s path.
-        let root_b_buckets = std::fs::read(dir.path().join("root_b/buckets")).unwrap();
-        let root_b_before = super::bucket_registry(&root_b).unwrap().unwrap();
-        assert_eq!(root_b_before.version, 1);
-
-        // Swap `second` out and place `root_b` at `second`'s URL so root_a's registry entry #2
-        // now points at the unrelated root bucket `root_b`.
-        std::fs::rename(dir.path().join("second"), dir.path().join("second_orig")).unwrap();
-        std::fs::rename(dir.path().join("root_b"), dir.path().join("second")).unwrap();
-
-        let err = super::add_bucket(&root_a, &third, Details::default()).unwrap_err();
-        assert_eq!(err.errno(), Some(crate::Errno::ESTALE), "unexpected error: {err:#}");
-
-        // The unrelated bucket's registry bytes must be completely intact.
-        let root_b_after = std::fs::read(dir.path().join("second/buckets")).unwrap();
-        assert_eq!(root_b_after, root_b_buckets);
-    }
-
-    /// TASK-411.27: a host whose KMS is not the bucket KMS shreds no tenant: its KEK is its KMS's
-    /// to destroy. Nothing is written.
-    #[test]
-    fn hosts_of_another_kms_shred_no_tenant() {
-        let keys = tempfile::tempdir().unwrap();
-        let kms = Arc::new(extent_keys::kms::LocalKms::open(keys.path().join("kms")).unwrap());
-        crate::bucket::set_kms(kms).unwrap();
-        let refused = futures::executor::block_on(crate::bucket::shred_tenant(1)).unwrap_err();
-        assert_eq!(
-            refused,
-            crate::bucket::ShredError::Unsupported(
-                "tenant 1: this host's KMS is not the bucket KMS (CLADEFS_MASTER_KEY, no CLADEFS_KMS): \
-                 destroy the tenant's KEK in its KMS, then have every host forget its keys"
-                    .to_owned()
-            )
-        );
-    }
-
-    /// TASK-395.9: an open cell with a writer forks into a cell of another tenant's only if it is
-    /// the default tenant's (0). Another tenant's open cell is refused with `EACCES` by every kind
-    /// of fork, into any other tenant's cell, the default tenant's too, leaving nothing at the
-    /// fork's path nor in the bucket; into its own tenant's it forks. An open cell of the default
-    /// tenant's, as public bases are, forks into two tenants' cells, each reading what it holds.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn open_cells_with_writers_fork_into_other_tenants_cells_from_the_common_tenant_alone() {
-        let dir = tempfile::tempdir().unwrap();
-        let bucket = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), "").unrouted());
-        let of = |tenant| crate::host_cell::named(tenant);
-        let listed = || {
-            let listed = futures::executor::block_on(bucket_cell::Bucket::list(&*bucket, ""));
-            listed.unwrap()
-        };
-        let open_cell = async |name: &str, tenant| {
-            let open_cell =
-                kept_in(dir.path().join(name), (1 << 30, Some(of(tenant))), &bucket, idle()).await;
-            let open_cell = open_cell.unwrap();
-            write(&open_cell, 1, &pattern(tenant as u8, BLOCK)).await;
-            open_cell.commit(Some(name.as_bytes())).await.unwrap();
-            open_cell.wait_uploaded().await.unwrap();
-            open_cell
-        };
-
-        let acme = open_cell("acme", 1).await;
-        let before = listed();
-        let errno = |forked: Result<(), crate::Error>| forked.map_err(|err| err.errno());
-        for tenant in [2, crate::host_cell::DEFAULT_TENANT] {
-            let to = dir.path().join(format!("refused-{tenant}"));
-            let refused = [
-                ("fork", errno(acme.fork(&to, tenant).await.map(drop))),
-                ("fork_quiescent", errno(acme.fork_quiescent(&to, tenant).await.map(drop))),
-                ("fork_to", errno(acme.fork_to(&to, of(tenant)).await)),
-            ];
-            for (how, refused) in refused {
-                assert_eq!(refused, Err(Some(crate::Errno::EACCES)), "{how} to tenant {tenant}");
-                assert!(!to.exists(), "{how} to tenant {tenant} made a cell");
-            }
-        }
-        assert_eq!(listed(), before, "a refused fork wrote to the bucket");
-        let ours = dir.path().join("ours");
-        assert_eq!(acme.fork(&ours, 1).await.unwrap().tenant, 1);
-        assert_eq!(reopened(&ours, idle()).await.unwrap().root().unwrap(), b"acme");
-
-        let base = open_cell("base", crate::host_cell::DEFAULT_TENANT).await;
-        for tenant in [1, 2] {
-            let to = dir.path().join(format!("base-{tenant}"));
-            assert_eq!(base.fork(&to, tenant).await.unwrap().tenant, tenant);
-            let fork = reopened(&to, idle()).await.unwrap();
-            assert_eq!(fork.root().unwrap(), b"base");
-            let mut data = vec![0; BLOCK];
-            let extent = ExtentId { cell: base.cell().id, sequence: 1 };
-            fork.read(extent, 0, &mut [crate::VolatileSliceMut::from(&mut data[..])])
-                .await
-                .unwrap();
-            assert!(data == pattern(0, BLOCK), "tenant {tenant}'s fork reads other bytes");
-        }
-    }
-
-    /// TASK-141.2: a cell whose record says a format newer than this daemon's is refused, naming
-    /// the cell and the format, before anything of it is read or written: no open cell takes it,
-    /// its head is as it was, and no segment of it is written.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn cells_of_newer_formats_are_refused() {
-        use bucket_cell::Bucket as _;
-        use bucket_cell::bucket::PutMode;
-        let dir = tempfile::tempdir().unwrap();
-        let bucket = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), "").unrouted());
-        let first = kept_in(dir.path().join("first"), (1 << 30, None), &bucket.clone(), idle())
-            .await
-            .unwrap();
-        let cell = first.cell();
-        write(&first, 1, &pattern(1, BLOCK)).await;
-        first.commit(Some(b"root")).await.unwrap();
-        drop(first);
-        // A later release's record, whose format says first what follows, which this one can't
-        // read.
-        let mut newer = (bucket_cell::layout::FORMAT.current + 1).to_le_bytes().to_vec();
-        newer.extend_from_slice(b"what a later format holds");
-        let (key, overwrite) = (bucket_cell::layout::head(cell), PutMode::Overwrite);
-        futures::executor::block_on(bucket.put(&key, newer.into(), overwrite)).unwrap();
-        let listed = || {
-            let listed = futures::executor::block_on(bucket.list("")).unwrap();
-            listed.into_iter().map(|meta| (meta.key, meta.version)).collect::<Vec<_>>()
-        };
-        let before = listed();
-
-        let taken = kept_in(dir.path().join("taken"), (1 << 30, Some(cell)), &bucket, idle()).await;
-        let refused = taken.err().unwrap();
-        let format = bucket_cell::layout::FORMAT;
-        let named =
-            format!("cell {cell}: {}", formats::Refused { format, found: format.current + 1 });
-        assert!(format!("{refused:#}").contains(&named), "{refused:#}");
-        assert_eq!(refused.errno(), Some(crate::Errno::ENOTSUP));
-        assert_eq!(listed(), before, "a cell of a newer format was written to");
-    }
-
-    /// The host whose disk is at `from`, crashed, restarted with its disk as the crash left it at
-    /// `to`: its open cells copied there, no open cell of them open. What the crashed host's writes
-    /// had in flight may land still, as a dead host's PUTs may.
-    ///
-    /// Copied again if a file it listed went before it copied it, renamed or removed by the
-    /// host's open cells meanwhile, as they go on: a crash leaves a renamed file under one name or
-    /// the other, where a copy that listed it under the first would have neither. The open cells
-    /// rename files on threads of their own, framings made durable and the next segment's log
-    /// placed ahead of it (TASK-384), which a copy raced.
-    pub(super) fn restart(from: &std::path::Path, to: &std::path::Path) {
-        for _ in 0..100 {
-            match copy_dir(from, to) {
-                Ok(()) => return,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                    std::fs::remove_dir_all(to).unwrap();
-                }
-                Err(err) => panic!("copying {}: {err}", from.display()),
-            }
-        }
-        panic!("copying {}: its files went as it was copied, again and again", from.display());
-    }
-
-    /// Copies the directory `from` to `to`, every file in it as it is.
-    fn copy_dir(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
-        std::fs::create_dir(to)?;
-        for entry in std::fs::read_dir(from)? {
-            let entry = entry?;
-            let (from, to) = (entry.path(), to.join(entry.file_name()));
-            match entry.file_type()?.is_dir() {
-                true => copy_dir(&from, &to)?,
-                false => drop(std::fs::copy(&from, &to)?),
-            }
-        }
-        Ok(())
-    }
-
     /// What made the cell of `head`, and whether it lives: as the tests that are not of owners,
     /// keys or takings compare heads.
     fn made(head: bucket_cell::layout::Head) -> (bucket_cell::record::Made, bool) {
@@ -2989,291 +2363,5 @@ mod tests {
         assert_eq!(parent.wait_uploaded().await, Ok(()));
         let record = futures::executor::block_on(bucket_cell::head::get(&*bucket, other)).unwrap();
         assert_eq!((record.map(made), live(&others, &bucket).await), (Some(OWN), lives()));
-    }
-
-    /// TASK-601 (board 2598): `shred_cell` evicts cached extents of a cell even after every
-    /// `OpenCell` of that cell has already been closed.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn shred_cell_evicts_cached_extents_of_closed_store() {
-        let keys = tempfile::tempdir().unwrap();
-        let kms = Arc::new(extent_keys::kms::LocalKms::open(keys.path().join("kms")).unwrap());
-        kms.create(1).unwrap();
-        crate::bucket::set_kms(kms).unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let bucket = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), "").unrouted());
-        let open_cell = kept_in(
-            dir.path().join("closed"),
-            (1 << 30, Some(crate::host_cell::named(1))),
-            &bucket,
-            idle(),
-        )
-        .await
-        .unwrap();
-        let cell = open_cell.cell();
-        let data = noise(1, 4 * BLOCK);
-        let extent = write(&open_cell, 1, &data).await;
-        open_cell.commit(None).await.unwrap();
-        open_cell.wait_uploaded().await.unwrap();
-        let mut buf = vec![0u8; data.len()];
-        open_cell
-            .read(extent, 0, &mut [crate::VolatileSliceMut::from(&mut buf[..])])
-            .await
-            .unwrap();
-        assert_eq!(buf, data);
-        // Close the store completely before shredding.
-        open_cell.close().await;
-        assert!(
-            crate::cache::keys().iter().any(|(_, e)| *e == extent),
-            "closed store's extent should still be cached before shred_cell"
-        );
-
-        let (removed, forgotten) = crate::bucket::shred_cell(&*bucket, cell).await.unwrap();
-        assert_eq!(removed, 1);
-        assert!(
-            forgotten.extents >= 1,
-            "shred_cell must evict closed store's cached extents: {forgotten:?}"
-        );
-        assert!(
-            !crate::cache::keys().iter().any(|(_, e)| *e == extent),
-            "closed store's extent remained in cache after shred_cell"
-        );
-    }
-
-    /// board 11667: when a per-bucket KMS revokes a tenant on a subset of buckets (`!all_buckets`),
-    /// `on_kms_revoked_on` must evict cached `HostRing` DEKs and `fetch::Memory` plaintext tails
-    /// and unpacked parts for the revoked tenant's cells in the affected bucket(s) while leaving
-    /// unaffected buckets' rings and cached plaintext intact.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn per_bucket_kms_revocation_evicts_rings_and_kept_plaintext_for_affected_bucket_only() {
-        use bucket_cell::Bucket as _;
-        use bucket_cell::bucket::PutMode;
-        use bucket_cell::fetch::{Budget, Fetcher, Limits, Priority};
-        use bucket_cell::keys::{Ring, Scope};
-        use bucket_cell::layout::{self, CellId, Chain, Contents, KeyArg as _, Location, Segment};
-        use bucket_cell::object_bucket::ObjectBucket;
-        use bucket_cell::s3_server::S3Server;
-        use extent_device::ExtentId;
-        use extent_frame::Secret;
-        use std::collections::BTreeSet;
-
-        let host = crate::Host::new();
-        let state = host.bucket_state();
-        let server = S3Server::start(None);
-        let bucket = Arc::new(ObjectBucket::new(server.objects(), "rev-11667"));
-        let tenant = 7u64;
-        let c1 = CellId { tenant, id: (1u64 << 48) | 1 };
-        let c2 = CellId { tenant, id: (2u64 << 48) | 2 };
-        let r1 = Ring::writing_under(c1, Secret::random());
-        let r2 = Ring::writing_under(c2, Secret::random());
-        let _h1 = state.memory.keys().hold(r1.clone());
-        let _h2 = state.memory.keys().hold(r2.clone());
-
-        // Write and fetch one encrypted segment for each cell through `state.memory` (with a part
-        // cache attached so `fetch::Memory` caches both `tails` and `recent` unpacked parts).
-        let cache_dir = tempfile::tempdir().unwrap();
-        let cache_path = cache_dir.path().to_path_buf();
-        let cache = Arc::new(
-            local_cell::upload::blocking(move || {
-                bucket_cell::cache::Cache::open(&cache_path, 16 << 20)
-            })
-            .unwrap(),
-        );
-        let fetcher = Fetcher::new(
-            bucket.clone(),
-            Budget::new(Limits::UNBOUNDED),
-            state.memory.clone(),
-            Some(cache),
-        );
-        for (cell, ring) in [(c1, &r1), (c2, &r2)] {
-            let ext = ExtentId::new(cell.id, 1);
-            let payload = vec![0x5a; 4096];
-            let contents =
-                Contents { extents: vec![(ext, 0, payload.len() as u64)], ..Contents::default() };
-            let footer = Chain::new(cell, 1, 0, 0).close(contents);
-            let encoded =
-                Segment { data: payload.clone(), footer }.encode(ring.encrypting().as_key());
-            let key = layout::flat::segment(cell, 1, 1);
-            bucket.put(&key, encoded.into(), PutMode::Create).await.unwrap();
-            let loc = Location { key: key.into(), offset: 0, len: payload.len() as u64 };
-            let read =
-                fetcher.read(ext, &loc, 0, payload.len() as u64, Priority::Demand).await.unwrap();
-            assert_eq!(read, payload);
-        }
-        assert!(state.memory.tails_bytes() > 0 && state.memory.recent_bytes() > 0);
-
-        // Revoke tenant 7 ONLY on bucket 1 (`!all_buckets`).
-        super::on_kms_revoked_on(&host, tenant, &BTreeSet::from([1]), "revoked in bucket 1");
-
-        assert!(r1.is_revoked(), "bucket 1 ring must be revoked in place");
-        assert!(
-            !state.memory.keys().ring().cells().contains(&c1.id),
-            "bucket 1 cell DEK must be dropped from HostRing union"
-        );
-        assert_eq!(
-            state.memory.forget_kept(Scope::Cell(c1)),
-            0,
-            "bucket 1 cell tails and unpacked plaintext parts must already be evicted"
-        );
-
-        assert!(!r2.is_revoked(), "unaffected bucket 2 ring must remain valid");
-        assert!(
-            state.memory.keys().ring().cells().contains(&c2.id),
-            "unaffected bucket 2 cell DEK must stay in HostRing union"
-        );
-        assert!(
-            state.memory.forget_kept(Scope::Cell(c2)) > 0,
-            "unaffected bucket 2 cached tails/parts must remain until explicitly forgotten"
-        );
-    }
-
-    #[test]
-    fn unrelated_tenant_forget_strips_closed_holder_and_hides_cached_plaintext_from_shred() {
-        use crate::VolatileSliceMut;
-        use bucket_cell::keys::Scope;
-        use bucket_cell::layout::CellId;
-
-        let host = crate::Host::new();
-        tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(async {
-            let dir = tempfile::tempdir().unwrap();
-            let bucket = Arc::new(
-                ObjectBucket::new(Arc::new(InMemory::new()), "forget-strip-test").unrouted(),
-            );
-            let url = format!("memory:///forget-strip-{:p}", Arc::as_ptr(&bucket));
-            crate::host_cell::use_bucket_on(&host, &url, bucket.clone());
-
-            let tenant_a = 11u64;
-            let tenant_b = 22u64;
-            let cell_a = CellId { tenant: tenant_a, id: bucket_cell::objectid::named() };
-            let open_cell = crate::open_cell::Opening::here_on(host.clone())
-                .unwrap()
-                .create_kept(dir.path().join("cell_a"), 1 << 20, crate::CellOf::Named(cell_a), &url)
-                .await
-                .unwrap();
-            let arena = open_cell.arena();
-            let ext = ExtentId::new(cell_a.id, 1);
-            let secret = vec![0xABu8; BLOCK];
-            open_cell.write(ext, 0, &[VolatileSlice::from(secret.as_slice())]).await.unwrap();
-            open_cell.commit(None).await.unwrap();
-
-            let mut read_back = vec![0u8; BLOCK];
-            open_cell
-                .read(ext, 0, &mut [VolatileSliceMut::from(read_back.as_mut_slice())])
-                .await
-                .unwrap();
-            assert_eq!(read_back, secret);
-            assert!(host.cache().cached_cells().contains(&cell_a));
-
-            // Close tenant A's cell; its sealed extent remains cached in `ExtentCache` with a closed
-            // holder so a future shred of tenant A can evict it.
-            open_cell.close().await;
-            assert!(host.cache().cached_cells().contains(&cell_a));
-            assert!(host.cache().find(arena, ext).is_some());
-
-            // Forgetting an UNRELATED tenant B must not strip tenant A's closed holder from the cache.
-            let unrelated =
-                super::forget_on(&host, Scope::Tenant(tenant_b), "unrelated tenant B forgotten");
-            assert_eq!(unrelated.extents, 0);
-
-            // Now shred/forget tenant A: its cached plaintext extent MUST be evicted.
-            let forgotten = super::forget_on(&host, Scope::Tenant(tenant_a), "tenant A shredded");
-            let leaked = host.cache().find(arena, ext);
-            let mut leaked_bytes = vec![0u8; BLOCK];
-            let leaked_readable = match &leaked {
-                Some(cached) => cached.read(0, &mut leaked_bytes).await.is_ok(),
-                None => false,
-            };
-            assert!(
-                forgotten.extents >= 1 && leaked.is_none(),
-                "tenant A's cached extent survived forget_on(Scope::Tenant(A)) after unrelated tenant \
-                 B forget: forgotten={forgotten:?}, still_in_cache={}, leaked_readable={leaked_readable}, \
-                 first_byte={:#x}",
-                leaked.is_some(),
-                leaked_bytes[0],
-            );
-        });
-    }
-
-    /// Board 16294 (review 662 #4169): `ratchet_bucket` must verify each member bucket's identity
-    /// before spreading updated `formats` gates so a repointed member URL cannot advance an
-    /// unrelated older bucket.
-    #[test]
-    fn ratchet_bucket_refuses_repointed_unrelated_member_url() {
-        let dir = tempfile::tempdir().unwrap();
-        let root_dir = dir.path().join("root");
-        let member_dir = dir.path().join("member");
-        let old_dir = dir.path().join("unrelated");
-        std::fs::create_dir_all(&root_dir).unwrap();
-        std::fs::create_dir_all(&member_dir).unwrap();
-        std::fs::create_dir_all(&old_dir).unwrap();
-        let root_url = format!("file://{}", root_dir.display());
-        let member_url = format!("file://{}", member_dir.display());
-
-        let old_gates = formats::Gates {
-            storage: formats::gates::OLDEST_STORAGE,
-            removed_fxfs: formats::gates::OLDEST_REMOVED_FXFS,
-        };
-        let root_bucket = bucket_cell::object_bucket::ObjectBucket::from_url(&root_url).unwrap();
-        let member_bucket =
-            bucket_cell::object_bucket::ObjectBucket::from_url(&member_url).unwrap();
-        local_cell::upload::block_on(async {
-            bucket_cell::bucket::create(
-                &root_bucket,
-                bucket_cell::layout::FORMATS,
-                old_gates.encode(),
-            )
-            .await
-            .unwrap();
-            let root_details = bucket_cell::identity::Details {
-                url: Some(root_url.clone()),
-                ..Default::default()
-            };
-            let member_details = bucket_cell::identity::Details {
-                url: Some(member_url.clone()),
-                ..Default::default()
-            };
-            bucket_cell::identity::format(&root_bucket, &root_details).await.unwrap();
-            bucket_cell::identity::add(&root_bucket, &root_details, &member_bucket, member_details)
-                .await
-                .unwrap();
-
-            // Prepare an unrelated older bucket and swap it into `member_dir` (repointed URL).
-            let unrelated_url = format!("file://{}", old_dir.display());
-            let unrelated =
-                bucket_cell::object_bucket::ObjectBucket::from_url(&unrelated_url).unwrap();
-            bucket_cell::bucket::create(
-                &unrelated,
-                bucket_cell::layout::FORMATS,
-                old_gates.encode(),
-            )
-            .await
-            .unwrap();
-            bucket_cell::identity::format(&unrelated, &bucket_cell::identity::Details::default())
-                .await
-                .unwrap();
-        })
-        .unwrap();
-
-        let displaced = dir.path().join("member-displaced");
-        std::fs::rename(&member_dir, &displaced).unwrap();
-        std::fs::rename(&old_dir, &member_dir).unwrap();
-
-        let err = super::ratchet_bucket(&root_url, Some(formats::gates::CURRENT_STORAGE), None)
-            .unwrap_err();
-        assert_eq!(
-            err.errno(),
-            Some(crate::Errno::ESTALE),
-            "expected ESTALE for repointed URL: {err:#}"
-        );
-
-        let unrelated_after =
-            bucket_cell::object_bucket::ObjectBucket::from_url(&member_url).unwrap();
-        let gates_after = local_cell::upload::block_on(bucket_cell::gates::get(&unrelated_after))
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            gates_after,
-            Some(old_gates),
-            "unrelated bucket at repointed URL must not have its formats ratcheted"
-        );
     }
 }

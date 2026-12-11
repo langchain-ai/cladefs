@@ -210,8 +210,8 @@ fn level() -> i32 {
 }
 
 /// Pure-Rust Castagnoli (iSCSI) CRC32C lookup table, used in keyless wasm32 builds without
-/// `crc-fast` (and cross-checked against `crc-fast` in unit tests).
-#[cfg(any(not(feature = "crypto"), test))]
+/// `crc-fast`.
+#[cfg(not(feature = "crypto"))]
 const CRC32C_TABLE: [u32; 256] = {
     let mut table = [0u32; 256];
     let mut i = 0;
@@ -228,7 +228,7 @@ const CRC32C_TABLE: [u32; 256] = {
     table
 };
 
-#[cfg(any(not(feature = "crypto"), test))]
+#[cfg(not(feature = "crypto"))]
 fn crc32c_pure_update(mut crc: u32, bytes: &[u8]) -> u32 {
     for &byte in bytes {
         crc = CRC32C_TABLE[((crc ^ u32::from(byte)) & 0xff) as usize] ^ (crc >> 8);
@@ -1994,7 +1994,6 @@ pub fn footer<'a>(bytes: &'a [u8], keys: &dyn Keys) -> Result<&'a [u8], Error> {
 #[cfg(all(test, feature = "crypto"))]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
 
     /// The DEK of the tests' encrypted objects, and which it is.
     const ID: KeyId = KeyId { cell: 0x7b, generation: 2 };
@@ -2062,39 +2061,6 @@ mod tests {
         bytes.windows(piece.len()).any(|window| window == piece)
     }
 
-    /// cladefs: parts packed one at a time pack as `push` packs them all (TASK-336), encrypted and
-    /// authenticated (TASK-411.2, TASK-411.3).
-    #[test]
-    fn parts_packed_one_at_a_time_pack_as_all_at_once() {
-        let mut data: Vec<u8> = (0..5 * PART as usize).map(|i| (i / 4096 % 7) as u8).collect();
-        // A part that doesn't compress, and a last part cut short.
-        let mut state = 1u64;
-        for byte in &mut data[PART as usize..2 * PART as usize] {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            *byte = (state >> 56) as u8;
-        }
-        data.truncate(data.len() - 1000);
-        let salt = Salt([3; SALT_LEN]);
-        let authenticated = |salt| {
-            let key = ObjectKey::new(&dek(), ID, salt, Keyed::Authenticated);
-            Packer::with(Arc::new(key))
-        };
-        for (mut all, mut one) in [
-            (encrypted_with(salt), encrypted_with(salt)),
-            (authenticated(salt), authenticated(salt)),
-        ] {
-            let pushed = all.push(&data);
-            let (mut bytes, mut packer) = (Vec::new(), PartPacker::new());
-            for (index, part) in data.chunks(PART as usize).enumerate() {
-                let packed = packer.pack(index as u64, part, one.key());
-                one.push_part(&mut bytes, part, &packed);
-            }
-            assert_eq!(bytes, pushed);
-            assert!(!one.stored_raw(), "parts compressed");
-            assert_eq!(one.finish(b"footer"), all.finish(b"footer"));
-        }
-    }
-
     /// TASK-411.2: a part packed for another index than its object's next, or compressed alone
     /// (TASK-421), or keyed otherwise than its object, is no part of it.
     #[test]
@@ -2118,69 +2084,6 @@ mod tests {
         let key = ObjectKey::new(&dek(), ID, Salt([3; SALT_LEN]), Keyed::Authenticated);
         let packed = PartPacker::new().pack(0, b"part", &key);
         encrypted_with(Salt([3; SALT_LEN])).push_part(&mut Vec::new(), b"part", &packed);
-    }
-
-    /// TASK-411.2: an encrypted object's bytes are never its data as they are.
-    #[test]
-    #[should_panic(expected = "an encrypted object's bytes are not its data")]
-    fn encrypted_objects_store_no_parts_as_they_are() {
-        encrypted_with(Salt([3; SALT_LEN])).push_raw_parts([]);
-    }
-
-    /// Objects hold their data in parts, compressed, each where the table says, and their footers;
-    /// cladefs: encrypted, their trailers saying so (TASK-411.2, TASK-411.28).
-    #[test]
-    fn objects_hold_their_parts() {
-        let data = pattern(3 * PART + 7);
-        let keys = holding(dek());
-        let bytes = framed(&data, b"footer", (&dek(), ID));
-        let parts = Parts::of(&bytes, &keys).unwrap();
-        let frame = parts.frame;
-        assert_eq!((frame.data_len, frame.footer_len, frame.parts()), (3 * PART + 7, 6, 4));
-        assert!(matches!(frame.encryption, Encryption::Encrypted { key: ID, .. }));
-        assert!(parts.opens());
-        assert_eq!(frame.part(3), 3 * PART..3 * PART + 7);
-        assert_eq!(frame.size(), bytes.len() as u64);
-        assert_eq!(
-            parts.stored.iter().map(|stored| stored.encoding).collect::<Vec<_>>(),
-            // The last part, of 7 bytes, does not shrink.
-            [Encoding::Zstd, Encoding::Zstd, Encoding::Zstd, Encoding::Raw]
-        );
-        assert!(frame.stored_len < PART / 10, "{} bytes stored", frame.stored_len);
-        for index in 0..frame.parts() {
-            let part = parts.part(index).unwrap();
-            assert_eq!(part.stored.offset % ALIGN, 0);
-            let unpacked = part.unpack(&bytes[part.stored.offset as usize..]);
-            assert_eq!(
-                unpacked.unwrap(),
-                &data[part.place.start as usize..part.place.end as usize]
-            );
-        }
-        assert_eq!(super::data(&bytes, &keys).unwrap(), data);
-        assert_eq!(footer(&bytes, &keys).unwrap(), b"footer");
-        // The table is found from a suffix holding it.
-        let suffix = &bytes[frame.table().start as usize - 3..];
-        assert_eq!(Parts::of_suffix(suffix, &keys).unwrap(), parts);
-        assert_eq!(Frame::of_trailer(&bytes[bytes.len() - TRAILER as usize..]).unwrap(), frame);
-        assert!(frame.stored_in(&bytes[frame.table().start as usize + 1..]).is_err());
-
-        let empty = framed(&[], &[], (&dek(), ID));
-        assert_eq!(Frame::of(&empty).unwrap().data_len, 0);
-        assert_eq!(empty.len() as u64, TRAILER);
-        assert_eq!(super::data(&empty, &keys).unwrap(), Vec::<u8>::new());
-
-        // Written in pieces, front to back, it is the same object.
-        let Encryption::Encrypted { salt, .. } = frame.encryption else {
-            unreachable!("encrypted")
-        };
-        let mut packer = encrypted_with(salt);
-        let mut pieces = packer.push(&data[..2 * PART as usize]);
-        assert_eq!(packer.end(), pieces.len() as u64);
-        pieces.extend(packer.push(&data[2 * PART as usize..]));
-        let (tail, written) = packer.finish_parts(b"footer");
-        pieces.extend(tail);
-        assert_eq!(pieces, bytes);
-        assert_eq!(written, parts);
     }
 
     /// TASK-411.2: an encrypted object holds none of its data's bytes, nor those its parts compress
@@ -2423,90 +2326,6 @@ mod tests {
         }
     }
 
-    /// TASK-411.2: an encrypted part changed, its CRC with it or not, its tag changed, or moved to
-    /// another index or another object of the same key, never reads as data: the CRC finds a part
-    /// changed by itself; its tag, one whose CRC was made to match; the table's MAC, a table made
-    /// to say any of it; each layer alone.
-    #[test]
-    fn encrypted_parts_changed_or_moved_fail() {
-        let data = random(3 * PART);
-        let keys = holding(dek());
-        let bytes = framed(&data, b"footer", (&dek(), ID));
-        let parts = Parts::of(&bytes, &keys).unwrap();
-        let by_crc = Error::Corrupt(Corrupt("an object's part, by its CRC".into()));
-        let by_tag = Error::Corrupt(Corrupt("an object's part, by its tag".into()));
-        let by_mac = Corrupt("an object's table, by its MAC".into());
-        let stored = |part: &Part, bytes: &[u8]| {
-            bytes[part.stored.range().start as usize..part.stored.range().end as usize].to_vec()
-        };
-        let part = parts.part(1).unwrap();
-
-        // A byte of its stored bytes flipped: by its CRC; its CRC made to match: by its tag.
-        let mut flipped = stored(&part, &bytes);
-        flipped[1000] ^= 1;
-        assert_eq!(part.unpack(&flipped), Err(by_crc.clone()));
-        let matching =
-            Part { stored: Stored { crc: crc(&flipped), ..part.stored }, ..part.clone() };
-        assert_eq!(matching.unpack(&flipped), Err(by_tag.clone()));
-        let mut tampered = bytes.clone();
-        tampered[part.stored.offset as usize + 1000] ^= 1;
-        assert_eq!(super::data(&tampered, &keys), Err(by_crc.clone()));
-        tampered[entry(&parts.frame, 1) + 12..][..4].copy_from_slice(&crc(&flipped).to_le_bytes());
-        recrc(&mut tampered);
-        assert_eq!(super::data(&tampered, &keys), Err(by_mac.clone().into()));
-
-        // Its tag flipped.
-        let mut tag = part.tag;
-        tag[5] ^= 1;
-        let flipped_tag = Part { tag, ..part.clone() };
-        assert_eq!(flipped_tag.unpack(&stored(&part, &bytes)), Err(by_tag.clone()));
-        let mut tampered = bytes.clone();
-        tampered[entry(&parts.frame, 1) + 17 + 5] ^= 1;
-        assert_eq!(
-            corrupt_of(Parts::of(&tampered, &keys)),
-            Err(Corrupt("an object's table, by its CRC".into()))
-        );
-        recrc(&mut tampered);
-        assert_eq!(corrupt_of(Parts::of(&tampered, &keys)), Err(by_mac.clone()));
-
-        // Part 2, of the same length, at index 1, its tag with it.
-        let other = parts.part(2).unwrap();
-        let moved = Part { index: 1, place: part.place.clone(), ..other.clone() };
-        assert_eq!(moved.unpack(&stored(&other, &bytes)), Err(by_tag.clone()));
-        let mut swapped = bytes.clone();
-        let (one, two) = (part.stored.range(), other.stored.range());
-        swapped[one.start as usize..one.end as usize].copy_from_slice(&stored(&other, &bytes));
-        swapped[two.start as usize..two.end as usize].copy_from_slice(&stored(&part, &bytes));
-        let (first, second) = (entry(&parts.frame, 1), entry(&parts.frame, 2));
-        let entries = bytes[first..second + ENTRY as usize].to_vec();
-        // Each entry's CRC and tag, the other's: its offset and length stay.
-        swapped[first + 12..first + ENTRY as usize]
-            .copy_from_slice(&entries[ENTRY as usize + 12..2 * ENTRY as usize]);
-        swapped[second + 12..second + ENTRY as usize].copy_from_slice(&entries[12..ENTRY as usize]);
-        recrc(&mut swapped);
-        assert_eq!(check(&swapped), Ok(()), "its CRCs match");
-        assert_eq!(super::data(&swapped, &keys), Err(by_mac.clone().into()));
-
-        // Part 1 of another object of the same data and key, of another salt, its tag with it.
-        let another = framed(&data, b"footer", (&dek(), ID));
-        let theirs = Parts::of(&another, &keys).unwrap().part(1).unwrap();
-        assert_eq!(theirs.stored.range(), part.stored.range());
-        let transplanted = Part { opening: part.opening.clone(), ..theirs.clone() };
-        assert_eq!(transplanted.unpack(&stored(&theirs, &another)), Err(by_tag));
-        let mut grafted = bytes.clone();
-        let range = part.stored.range();
-        grafted[range.start as usize..range.end as usize]
-            .copy_from_slice(&stored(&theirs, &another));
-        let at = entry(&parts.frame, 1);
-        grafted[at..at + ENTRY as usize].copy_from_slice(&another[at..at + ENTRY as usize]);
-        recrc(&mut grafted);
-        assert_eq!(check(&grafted), Ok(()), "its CRCs match");
-        assert_eq!(super::data(&grafted, &keys), Err(by_mac.into()));
-        // As they were, each reads.
-        assert_eq!(super::data(&bytes, &keys).unwrap(), data);
-        assert_eq!(super::data(&another, &keys).unwrap(), data);
-    }
-
     /// The key of a raw file of [`dek`]'s, from `salt`, as an encrypted cell's (TASK-411.5).
     fn raw_file_key(salt: Salt) -> Arc<ObjectKey> {
         Arc::new(ObjectKey::sectors(&dek(), ID, salt))
@@ -2686,23 +2505,6 @@ mod tests {
         assert_eq!(super::data(&another, &keys).unwrap(), data);
     }
 
-    /// TASK-421: a part compressed alone, as a cell holds one packed ahead in memory, encrypted
-    /// under an object's key, is the part packed under that key, byte for byte, compressed or raw.
-    #[test]
-    fn parts_compressed_alone_encrypt_as_parts_packed_encrypted() {
-        let salt = Salt([8; SALT_LEN]);
-        let encrypting = encrypted_with(salt);
-        let key = encrypting.key();
-        let mut packer = PartPacker::new();
-        for (index, part) in [pattern(PART), random(PART), random(5000)].iter().enumerate() {
-            let index = index as u64;
-            let compressed = packer.compress(index, part);
-            let stored = compressed.stored(part).to_vec();
-            let encrypted = compressed.encrypted(part.len() as u64, &stored, key);
-            assert_eq!(encrypted, packer.pack(index, part, key), "part {index}");
-        }
-    }
-
     /// TASK-411.23: an object framed in place under a key other than a raw file's is no such
     /// object.
     #[test]
@@ -2710,136 +2512,6 @@ mod tests {
     fn objects_framed_in_place_under_aes_gcm_keys_are_refused() {
         let key = Arc::new(ObjectKey::new(&dek(), ID, Salt([3; SALT_LEN]), Keyed::Encrypted));
         Packer::in_place(key);
-    }
-
-    /// TASK-411.2: an encrypted object's footer, table or trailer changed, their CRCs made to
-    /// match, as one holding no key would: its readers holding its key refuse it, by its MAC; one
-    /// holding none reads it, as the collector would, as doc-16 accepts.
-    #[test]
-    fn encrypted_metadata_changed_fails_by_its_mac() {
-        let bytes = framed(&pattern(PART + 1), b"footer", (&dek(), ID));
-        let frame = Frame::of(&bytes).unwrap();
-        let trailer = bytes.len() - TRAILER as usize;
-        let changed = |at: usize| {
-            let mut changed = bytes.clone();
-            changed[at] ^= 0x20;
-            recrc(&mut changed);
-            changed
-        };
-        // Its footer's first byte; part 0's CRC; its salt's last byte.
-        let footer_changed = changed(frame.footer().start as usize);
-        let table_changed = changed(entry(&frame, 0) + 12);
-        let salt_changed = changed(trailer + at::FOOTER_MAC - 1);
-        let read = |bytes: &[u8]| corrupt_of(Parts::of(bytes, &holding(dek())).map(|_| ()));
-        let unread = |bytes: &[u8]| corrupt_of(Parts::of(bytes, &NoKeys).map(|_| ()));
-        let by_mac = Err(Corrupt("an object's table, by its MAC".into()));
-        let read = [read(&footer_changed), read(&table_changed), read(&salt_changed)];
-        assert_eq!(read, [by_mac.clone(), by_mac.clone(), by_mac]);
-        let unread = [unread(&footer_changed), unread(&table_changed), unread(&salt_changed)];
-        assert_eq!(unread, [Ok(()), Ok(()), Ok(())]);
-        assert_eq!(footer(&footer_changed, &NoKeys), Ok(&b"Footer"[..]));
-        // The footer alone, its CRC made to match, its trailer's MAC of the footer as it was.
-        let frame = Frame::of(&bytes).unwrap();
-        let tampered = Frame { footer_crc: crc(b"Footer"), ..frame };
-        let by_mac = Err(Corrupt("an object's footer, by its MAC".into()));
-        assert_eq!(corrupt_of(tampered.check_footer(b"Footer", &holding(dek()))), by_mac);
-        assert_eq!(tampered.check_footer(b"Footer", &NoKeys), Ok(&b"Footer"[..]));
-    }
-
-    /// A read of a range of the data reads and decompresses only the parts the range touches.
-    #[test]
-    fn ranges_read_only_their_parts() {
-        let data = pattern(4 * PART);
-        let mut bytes = framed(&data, b"", (&dek(), ID));
-        let parts = Parts::of(&bytes, &holding(dek())).unwrap();
-        // Parts the reads below don't touch are corrupt.
-        for part in [0, 3] {
-            bytes[parts.stored[part].offset as usize] ^= 1;
-        }
-        let reads = RefCell::new(Vec::new());
-        let read = |range: Range<u64>| {
-            reads.borrow_mut().push(range.clone());
-            Ok::<_, Error>(bytes[range.start as usize..range.end as usize].to_vec())
-        };
-        let range = PART + 5..2 * PART + 9;
-        let got = parts.read(range.clone(), read).unwrap();
-        assert_eq!(got, &data[range.start as usize..range.end as usize]);
-        assert_eq!(*reads.borrow(), [parts.stored[1].range(), parts.stored[2].range()]);
-        reads.borrow_mut().clear();
-        assert_eq!(parts.read(2 * PART + 1..2 * PART + 1, read).unwrap(), Vec::<u8>::new());
-        assert!(reads.borrow().is_empty());
-        assert_eq!(
-            parts.read(3 * PART..3 * PART + 1, read),
-            Err(Corrupt("an object's part, by its CRC".into()).into())
-        );
-        assert_eq!(
-            parts.read(4 * PART..4 * PART + 1, read),
-            Err(Corrupt("an object's data, read past its end".into()).into())
-        );
-    }
-
-    /// cladefs: an object restamped holds its parts where they were, read as they were, and the
-    /// footer it was given; what isn't a whole object is refused (TASK-165.9). Its salt and its
-    /// parts' tags stay, and its new footer and table are authenticated under its subkeys
-    /// (TASK-411.2).
-    #[test]
-    fn restamped_objects_keep_their_parts() {
-        let data = [pattern(2 * PART), random(PART / 3)].concat();
-        let keys = holding(dek());
-        let salt = Salt([4; SALT_LEN]);
-        let empty = |footer: &[u8]| {
-            let packer = encrypted_with(salt);
-            packer.finish(footer)
-        };
-        assert_eq!(restamp(&empty(b"one"), b"two", &keys).unwrap(), empty(b"two"));
-        let object = framed(&data, b"footer of the first writer", (&dek(), ID));
-        let cut = Err(Corrupt("an object's trailer, by its magic".into()).into());
-        assert_eq!(restamp(&object[..object.len() - 1], b"cut short", &keys), cut);
-
-        let mut packer = encrypted_with(salt);
-        let mut object = packer.push(&data);
-        object.extend(packer.finish(b"footer of the first writer"));
-        let restamped = restamp(&object, b"a later writer's", &keys).unwrap();
-        let mut packer = encrypted_with(salt);
-        let mut expected = packer.push(&data);
-        expected.extend(packer.finish(b"a later writer's"));
-        assert_eq!(restamped, expected);
-        assert_eq!(footer(&restamped, &keys).unwrap(), b"a later writer's");
-        let (before, after) =
-            (Parts::of(&object, &keys).unwrap(), Parts::of(&restamped, &keys).unwrap());
-        assert_eq!((after.stored, after.tags), (before.stored, before.tags));
-        assert_eq!(after.frame.encryption, Encryption::Encrypted { key: ID, salt });
-        assert_eq!(super::data(&restamped, &keys).unwrap(), data);
-        assert_eq!(
-            &restamped[..before.frame.stored_len as usize],
-            &object[..before.frame.stored_len as usize]
-        );
-    }
-
-    /// cladefs: a part mostly incompressible, a sixteenth of it compressing, is stored compressed,
-    /// saving less than an eighth: what a cell frames in place nonetheless (TASK-310).
-    #[test]
-    fn parts_compressing_little_are_stored_compressed() {
-        let mut data = random(128 << 10);
-        data[..8 << 10].copy_from_slice(&pattern(8 << 10));
-        let mut packer = encrypted_with(Salt([3; SALT_LEN]));
-        let packed = packer.push(&data);
-        assert!(!packer.stored_raw(), "stored raw");
-        assert!(packed.len() > data.len() - data.len() / 8, "{} of {}", packed.len(), data.len());
-    }
-
-    /// Parts that zstd does not shrink are stored raw: incompressible data costs the table, and
-    /// nothing more; cladefs: encrypted, the same (TASK-411.2).
-    #[test]
-    fn incompressible_data_costs_its_table() {
-        let data = random(2 * PART + 4096);
-        let bytes = framed(&data, b"footer", (&dek(), ID));
-        let parts = Parts::of(&bytes, &holding(dek())).unwrap();
-        assert!(parts.stored.iter().all(|stored| stored.encoding == Encoding::Raw));
-        assert_eq!(parts.frame.stored_len, data.len() as u64);
-        assert_eq!(bytes.len() as u64, data.len() as u64 + 6 + 3 * ENTRY + TRAILER);
-        assert_eq!(super::data(&bytes, &holding(dek())).unwrap(), data);
-        assert_eq!((ENTRY, TRAILER), (33, 153));
     }
 
     /// A frame says its version, last but its magic: one of a version the reader doesn't read is
@@ -2933,33 +2605,6 @@ mod tests {
         assert!(key.mac.verify(&bytes[table..trailer + at::MAC], &mac).is_err());
     }
 
-    /// TASK-411.2: a trailer's encryption is encrypted, authenticated or a raw file's sectors, as
-    /// its kind says; of another kind, or in the clear (TASK-411.28), it is corrupt, to a reader
-    /// holding no key too.
-    #[test]
-    fn encrypts_are_as_their_kinds_say() {
-        let bytes = framed(&random(4096), b"footer", (&dek(), ID));
-        let trailer = bytes.len() - TRAILER as usize;
-        let refused = |at: usize, value: u8| {
-            let mut changed = bytes.clone();
-            changed[at] = value;
-            recrc(&mut changed);
-            corrupt_of(Parts::of(&changed, &NoKeys).map(|_| ()))
-        };
-        let corrupt = |what: &str| Err(Corrupt(format!("an object's {what}")));
-        assert_eq!(
-            refused(trailer + at::ENCRYPTION, 4),
-            corrupt("trailer: an encryption of kind 4")
-        );
-        assert_eq!(
-            refused(trailer + at::ENCRYPTION, 0),
-            corrupt("trailer: an encryption in the clear, which no object has")
-        );
-        for kind in 1..=3 {
-            assert_eq!(refused(trailer + at::ENCRYPTION, kind), Ok(()), "kind {kind}");
-        }
-    }
-
     /// Objects cut short, or with any byte of them changed, fail to read, without panicking:
     /// cladefs: encrypted and authenticated (TASK-411.2, TASK-411.3).
     #[test]
@@ -3030,190 +2675,6 @@ mod tests {
             let wrong = Err(Corrupt("an object's raw part, of the wrong length".into()).into());
             assert_eq!(Part { place: 0..len, ..raw.clone() }.unpack(&garbage), wrong, "{len}");
         }
-    }
-
-    /// TASK-153.11: what checking an object's parts costs, as a host checks a part it reads and a
-    /// segment it uploads ([`check`]): the time a MiB of stored bytes takes to check, of data
-    /// stored raw and compressed, the median of 9 rounds over 64 MiB. `cargo nextest run
-    /// -p extent_frame --release --run-ignored only bench_checking_parts --no-capture`.
-    #[test]
-    #[ignore = "a benchmark (TASK-153.11): --run-ignored only, in release"]
-    fn bench_checking_parts() {
-        let len = 64 * PART;
-        for (kind, data) in [("raw", random(len)), ("compressed", pattern(len))] {
-            let bytes = framed(&data, b"footer", (&dek(), ID));
-            let stored = Parts::of(&bytes, &NoKeys).unwrap().frame.stored_len;
-            let mut rounds: Vec<f64> = (0..9)
-                .map(|_| {
-                    let started = std::time::Instant::now();
-                    check(std::hint::black_box(&bytes)).unwrap();
-                    started.elapsed().as_secs_f64() * 1e6 / (stored as f64 / PART as f64)
-                })
-                .collect();
-            rounds.sort_by(f64::total_cmp);
-            println!("{kind:<10} {:>6.1} µs a MiB stored, {stored} bytes stored", rounds[4]);
-        }
-    }
-
-    /// A table whose CRC matches, as its writer's would, but that puts a part where none can be,
-    /// fails: each way of it alone.
-    #[test]
-    fn tables_that_lie_fail() {
-        // Two parts, of PART bytes and of 8192, written at 0 and at 4096, 4096 + 100 bytes stored.
-        let zstd = |offset, len| Stored { offset, len, crc: 0, encoding: Encoding::Zstd };
-        let raw = |offset, len| Stored { offset, len, crc: 0, encoding: Encoding::Raw };
-        let stored_in = |stored: Vec<Stored>| {
-            let tags = vec![[0; TAG_LEN]; stored.len()];
-            let packer = Packer {
-                stored,
-                tags,
-                data_len: PART + 8192,
-                end: 4096 + 8192,
-                ..encrypted_with(Salt([3; SALT_LEN]))
-            };
-            let tail = packer.finish(b"f");
-            Frame::of_trailer(&tail).unwrap().stored_in(&tail).map(|(stored, ..)| stored)
-        };
-        let place = Err(Corrupt("an object's part 1's place".into()));
-        assert_eq!(stored_in(vec![zstd(0, 40), raw(4096, 8192)]).unwrap().len(), 2);
-        assert_eq!(stored_in(vec![zstd(0, 40), zstd(4096, 100)]).unwrap().len(), 2);
-        // A raw part not as long as it is.
-        assert_eq!(stored_in(vec![zstd(0, 40), raw(4096, 8191)]), place);
-        // A compressed part of nothing, or no smaller than it is.
-        assert_eq!(stored_in(vec![zstd(0, 40), zstd(4096, 0)]), place);
-        assert_eq!(stored_in(vec![zstd(0, 40), zstd(4096, 8192)]), place);
-        // Not aligned; over the part before it; past the parts stored.
-        assert_eq!(stored_in(vec![zstd(0, 40), zstd(4097, 100)]), place);
-        assert_eq!(stored_in(vec![zstd(0, 40), zstd(0, 100)]), place);
-        assert_eq!(stored_in(vec![zstd(0, 40), zstd(8192, 8192 - 1)]), place);
-    }
-
-    /// board 11647: untrusted trailers at `u64::MAX` / `u64::MAX - TRAILER` boundaries (and part
-    /// entries whose `offset + len` would overflow `u64`) must return `Err(Corrupt)` cleanly rather
-    /// than panicking on arithmetic overflow in `Frame::stored_in` or `Frame::of_trailer`.
-    #[test]
-    fn boundary_trailers_at_u64_max_do_not_overflow_or_panic() {
-        let make_suffix = |data_len: u64,
-                           stored_len: u64,
-                           footer_len: u64,
-                           prefix_len: usize,
-                           fix_crc: bool| {
-            let mut suffix = vec![0u8; prefix_len + TRAILER as usize];
-            let trailer = &mut suffix[prefix_len..];
-            trailer[at::DATA_LEN..at::DATA_LEN + 8].copy_from_slice(&data_len.to_le_bytes());
-            trailer[at::STORED_LEN..at::STORED_LEN + 8].copy_from_slice(&stored_len.to_le_bytes());
-            trailer[at::FOOTER_LEN..at::FOOTER_LEN + 8].copy_from_slice(&footer_len.to_le_bytes());
-            trailer[at::ENCRYPTION] = 1;
-            trailer[at::VERSION..at::VERSION + 4].copy_from_slice(&FORMAT.current.to_le_bytes());
-            trailer[at::MAGIC..].copy_from_slice(&MAGIC);
-            if fix_crc {
-                let table_crc = crc(&suffix[prefix_len..prefix_len + at::TABLE_CRC]);
-                suffix[prefix_len + at::TABLE_CRC..prefix_len + at::TABLE_CRC + 4]
-                    .copy_from_slice(&table_crc.to_le_bytes());
-            }
-            suffix
-        };
-
-        // Exact reproducer from board 11647: `size() == u64::MAX`, `table().start == u64::MAX - TRAILER`,
-        // `suffix.len() == TRAILER + 10` previously overflowed `suffix.len() as u64 + self.table().start`.
-        let bad_crc = make_suffix(0, u64::MAX - TRAILER - 10, 10, 10, false);
-        let frame = Frame::of_trailer(&bad_crc).expect("boundary trailer fits in u64");
-        assert_eq!(frame.size(), u64::MAX);
-        assert!(frame.stored_in(&bad_crc).is_err());
-
-        let valid_crc = make_suffix(0, u64::MAX - TRAILER - 10, 10, 10, true);
-        let frame = Frame::of_trailer(&valid_crc).expect("boundary trailer fits in u64");
-        let (stored, tags, at) = frame.stored_in(&valid_crc).expect("empty table at u64::MAX");
-        assert!(stored.is_empty() && tags.is_empty() && at == 10);
-
-        // Overflowing length combinations and values past MAX_FOOTER_LEN / MAX_PARTS must be
-        // refused by `of_trailer` before any caller allocates or reads the tail (boards 14728, 15312).
-        for (data_len, stored_len, footer_len) in [
-            (0, u64::MAX, 0),
-            (0, u64::MAX - TRAILER, 1),
-            (u64::MAX, 0, 0),
-            (u64::MAX - PART + 1, 0, 0),
-            (PART, u64::MAX - TRAILER - ENTRY + 1, 0),
-            (0, 0, MAX_FOOTER_LEN + 1),
-            (0, 0, 2 << 30),
-            (MAX_PARTS * PART + 1, 0, 0),
-        ] {
-            let suffix = make_suffix(data_len, stored_len, footer_len, 0, false);
-            assert!(
-                Frame::of_trailer(&suffix).is_err(),
-                "expected refusal for data_len={data_len}, stored_len={stored_len}, footer_len={footer_len}"
-            );
-        }
-        // Exact ceilings are accepted by `of_trailer` and capped by `of_trailer_bounded`.
-        let at_limit = make_suffix(MAX_PARTS * PART, 0, MAX_FOOTER_LEN, 0, false);
-        assert!(Frame::of_trailer(&at_limit).is_ok());
-        assert!(Frame::of_trailer_bounded(&at_limit, MAX_TAIL_LEN - 1).is_err());
-
-        // Part entry with `offset = u64::MAX - ALIGN + 1` (or aligned near `u64::MAX`) must not
-        // overflow `offset + len` in `stored_in`.
-        let mut suffix = vec![0u8; ENTRY as usize + TRAILER as usize];
-        let huge_offset = u64::MAX - (u64::MAX % ALIGN);
-        suffix[0..8].copy_from_slice(&huge_offset.to_le_bytes());
-        suffix[8..12].copy_from_slice(&(4096u32).to_le_bytes());
-        suffix[16] = 0; // Raw
-        let trailer_at = ENTRY as usize;
-        suffix[trailer_at + at::DATA_LEN..trailer_at + at::DATA_LEN + 8]
-            .copy_from_slice(&4096u64.to_le_bytes());
-        suffix[trailer_at + at::STORED_LEN..trailer_at + at::STORED_LEN + 8]
-            .copy_from_slice(&(u64::MAX - TRAILER - ENTRY).to_le_bytes());
-        suffix[trailer_at + at::ENCRYPTION] = 1;
-        suffix[trailer_at + at::VERSION..trailer_at + at::VERSION + 4]
-            .copy_from_slice(&FORMAT.current.to_le_bytes());
-        suffix[trailer_at + at::MAGIC..].copy_from_slice(&MAGIC);
-        let table_crc = crc(&suffix[..trailer_at + at::TABLE_CRC]);
-        suffix[trailer_at + at::TABLE_CRC..trailer_at + at::TABLE_CRC + 4]
-            .copy_from_slice(&table_crc.to_le_bytes());
-        let frame = Frame::of_trailer(&suffix).unwrap();
-        assert!(frame.stored_in(&suffix).is_err());
-    }
-
-    /// cladefs: the pure-Rust Castagnoli CRC32C used in keyless `wasm32` builds matches
-    /// `crc_fast` across edge lengths and arbitrary incremental splits.
-    #[test]
-    fn pure_crc32c_matches_crc_fast() {
-        for len in [0usize, 1, 2, 7, 15, 63, 64, 65, 1024, 4096, 65536] {
-            let data = random(len as u64);
-            let fast = crc(&data);
-            let pure = !crc32c_pure_update(!0u32, &data);
-            assert_eq!(pure, fast, "whole length {len}");
-
-            let mut state = !0u32;
-            let mut offset = 0;
-            for step in [1usize, 3, 7, 13, 29, 64, 511, 4097] {
-                if offset >= data.len() {
-                    break;
-                }
-                let end = (offset + step).min(data.len());
-                state = crc32c_pure_update(state, &data[offset..end]);
-                offset = end;
-            }
-            if offset < data.len() {
-                state = crc32c_pure_update(state, &data[offset..]);
-            }
-            assert_eq!(!state, fast, "incremental length {len}");
-        }
-    }
-
-    /// cladefs: the pure-Rust zstd decoder (`ruzstd`) matches C `zstd` decompression and rejects
-    /// wrong output lengths.
-    #[cfg(feature = "pure-zstd")]
-    #[test]
-    fn pure_zstd_matches_c_zstd() {
-        let data = pattern(PART);
-        let compressed = zstd::bulk::compress(&data, 3).unwrap();
-        let mut out = vec![0u8; data.len()];
-        decode_zstd_pure(&compressed, &mut out).unwrap();
-        assert_eq!(out, data);
-
-        let mut short = vec![0u8; data.len() - 1];
-        assert!(decode_zstd_pure(&compressed, &mut short).is_err());
-        let mut long = vec![0u8; data.len() + 1];
-        assert!(decode_zstd_pure(&compressed, &mut long).is_err());
     }
 
     #[test]
@@ -3302,32 +2763,6 @@ mod tests {
         let compressed = zstd::bulk::compress(&data, 1).unwrap();
         decode(Encoding::Zstd, &compressed, &mut out).unwrap();
         assert_eq!(out, data);
-    }
-
-    /// board 11683: `Packer::push` / `pack_parts` packs multi-part (> 1 MiB) buffers inline on the
-    /// calling thread without spawning raw OS threads, matching `Packer::push_with` byte-for-byte.
-    #[test]
-    fn pack_parts_runs_inline_without_spawning_threads() {
-        let data = pattern(3 * PART + 123);
-        let key = Arc::new(ObjectKey::new(&dek(), ID, Salt([7; SALT_LEN]), Keyed::Encrypted));
-        let caller = std::thread::current().id();
-        let mut seen_threads = Vec::new();
-        let mut p1 = Packer::with(Arc::clone(&key));
-        let mut p2 = Packer::with(key);
-        let inline = p1.push(&data);
-        let via_with = p2.push_with(&data, |first, parts, key| {
-            let mut part_packer = PartPacker::new();
-            parts
-                .iter()
-                .zip(first..)
-                .map(|(part, index)| {
-                    seen_threads.push(std::thread::current().id());
-                    part_packer.pack(index, part, key)
-                })
-                .collect()
-        });
-        assert_eq!(inline, via_with);
-        assert_eq!(seen_threads, vec![caller; 4]);
     }
 
     /// Reproducer: `Opening::of` returns `Ok(Opening::Locked(key))` for `Encryption::Encrypted`

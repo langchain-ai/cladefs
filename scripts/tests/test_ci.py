@@ -261,7 +261,7 @@ class Ci(unittest.TestCase):
         fake_core.write_text(
             "#!/usr/bin/env bash\n"
             "if [[ $1 == --list ]]; then\n"
-            "  printf 'bucket::fork_faults::fail_step: test\\n"
+            "  printf 'bucket::write_budgets::fail_step: test\\n"
             "open_cell::tests::serves_whatever_a_guest_asks: test\\n"
             "open_cell::tests::fast_unit: test\\n'\n"
             "  exit 0\n"

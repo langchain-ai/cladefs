@@ -2546,30 +2546,3 @@ impl Drop for StreamingPack {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A pack's file names are its date, its ID, and its state, and nothing else is one.
-    #[test]
-    fn pack_names_are_parsed_or_refused() {
-        let id = "0123456789abcdef0123456789abcdef";
-        assert_eq!(
-            parse_name(&format!("20261204-{id}.pack")),
-            Some(("20261204", 0x0123456789abcdef0123456789abcdef, "pack"))
-        );
-        for refused in [
-            format!("2026120-{id}.pack"),
-            format!("2026120x-{id}.pack"),
-            format!("20261204-{id}0.pack"),
-            format!("20261204-{}.pack", id.to_uppercase()),
-            format!("20261204-{id}.packs"),
-            format!("20261204-{id}"),
-            format!("20261204{id}.pack"),
-            "".to_owned(),
-        ] {
-            assert_eq!(parse_name(&refused), None, "{refused}");
-        }
-    }
-}

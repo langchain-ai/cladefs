@@ -8,46 +8,34 @@
 //! dropped or not (board 8477).
 
 use std::sync::Arc;
-use std::time::Duration;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 /// A request, as the fake read it.
 pub struct Request {
-    pub method: String,
     /// Its path and query, as sent.
     pub path: String,
-    /// Its headers, a line each, `name: value`, the names in lowercase, the values as sent.
-    pub headers: String,
     pub body: Vec<u8>,
 }
 
 impl Request {
-    /// The value of its header `name` (lowercase), if it has one.
-    pub fn header(&self, name: &str) -> Option<&str> {
-        self.headers.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix(": "))
-    }
-
     /// Its path, without its query.
     pub fn route(&self) -> &str {
         self.path.split_once('?').map_or(&self.path[..], |(route, _)| route)
     }
 }
 
-/// What the fake answers a request with: its status, extra headers and JSON body, after `delay`;
+/// What the fake answers a request with: its status, extra headers and JSON body;
 /// or, `endless`, a body without end.
 pub struct Response {
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: String,
-    pub delay: Duration,
     pub endless: Option<Endless>,
 }
 
 /// How a body without end is sent, until the client hangs up (board 8527).
 #[derive(Clone, Copy, Debug)]
 pub enum Endless {
-    /// Saying a length past any reply's: a terabyte.
-    Said,
     /// Saying none, ended by the connection's close: one never closed.
     Unsaid,
 }
@@ -56,7 +44,7 @@ impl Response {
     /// `body`, with `status`, at once.
     pub fn of(status: u16, body: impl Into<String>) -> Self {
         let body = body.into();
-        Self { status, headers: Vec::new(), body, delay: Duration::ZERO, endless: None }
+        Self { status, headers: Vec::new(), body, endless: None }
     }
 
     /// A body without end, with `status`, sent as `how` says.
@@ -68,11 +56,6 @@ impl Response {
     pub fn with(mut self, name: &str, value: &str) -> Self {
         self.headers.push((name.to_owned(), value.to_owned()));
         self
-    }
-
-    /// The same, answered after `delay`.
-    pub fn after(self, delay: Duration) -> Self {
-        Self { delay, ..self }
     }
 }
 
@@ -139,7 +122,8 @@ async fn connection(mut stream: tokio::net::TcpStream, handler: Arc<Handler>, ba
         };
         let original = String::from_utf8_lossy(&buffer[..end]).into_owned();
         let mut words = original.split_whitespace();
-        let (method, path) = (words.next().unwrap().to_owned(), words.next().unwrap().to_owned());
+        let _method = words.next().unwrap();
+        let path = words.next().unwrap().to_owned();
         // Header names in lowercase, values as sent: a bearer's token is case-sensitive.
         let headers: String = original
             .lines()
@@ -160,14 +144,12 @@ async fn connection(mut stream: tokio::net::TcpStream, handler: Arc<Handler>, ba
         }
         let body = buffer[end + 4..end + 4 + length].to_vec();
         buffer.drain(..end + 4 + length);
-        let request = Request { method, path, headers, body };
+        let request = Request { path, body };
         let response = handler(&base, &request);
-        tokio::time::sleep(response.delay).await;
         let extra: String =
             response.headers.iter().map(|(name, value)| format!("{name}: {value}\r\n")).collect();
         if let Some(how) = response.endless {
             let length = match how {
-                Endless::Said => "content-length: 1099511627776\r\n",
                 Endless::Unsaid => "connection: close\r\n",
             };
             let head = format!("HTTP/1.1 {} X\r\n{length}{extra}\r\n", response.status);

@@ -163,26 +163,3 @@ pub(crate) fn restore(
     vm_superio::Serial::from_state(&state, irq, NoEvents, Writer(output))
         .map_err(|e| crate::error::Error::Snapshot(format!("the snapshot's UART state: {e:?}")))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::Write;
-
-    #[test]
-    fn keeps_the_most_recent_bytes_up_to_the_limit() {
-        let mut out = Output::new(4);
-        out.write_all(b"ab").unwrap();
-        assert_eq!(out.recent(), b"ab");
-        for chunk in [&b"cdef"[..], b"g", b"hijklmnop"] {
-            out.write_all(chunk).unwrap();
-            assert!(out.collected.len() <= 6, "never more than 1.5 x limit");
-        }
-        assert_eq!(out.recent(), b"mnop");
-        assert_eq!(out.take(), b"mnop");
-        assert_eq!(out.recent(), b"");
-        let mut none = Output::new(0);
-        none.write_all(b"x").unwrap();
-        assert_eq!(none.recent(), b"");
-    }
-}

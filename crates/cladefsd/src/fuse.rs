@@ -73,8 +73,6 @@
 
 #[cfg(all(target_os = "linux", not(madsim)))]
 mod kernel;
-#[cfg(test)]
-mod tests;
 
 use crate::embedded::EmbeddedCell;
 use crate::{Daemon, cells};

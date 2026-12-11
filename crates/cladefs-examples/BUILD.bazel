@@ -36,17 +36,8 @@ _EXAMPLE_DEPS = [
 
 _EXAMPLE_PROC_MACRO_DEPS = all_crate_deps(proc_macro = True, proc_macro_dev = True)
 
-_LINUX_EXAMPLES = [
-    "cladefsd-mapbench",
-]
-
 _PORTABLE_EXAMPLES = [
     "cell-bench",
-    "fork-bench",
-    "frame-bench",
-    "pagein-bench",
-    "span-bench",
-    "versions-pass-bench",
 ]
 
 # Native OS filesystem benchmark (measures real `host_fs`, `O_DIRECT`, and native `cladefsd` CAS).
@@ -84,16 +75,4 @@ cladefs_rust_binary(
         deps = _EXAMPLE_DEPS,
     )
     for ex in _PORTABLE_EXAMPLES
-]
-
-[
-    cladefs_rust_binary(
-        name = ex,
-        srcs = ["examples/" + ex + ".rs"],
-        aliases = MADSIM_TOKIO_ALIAS,
-        proc_macro_deps = _EXAMPLE_PROC_MACRO_DEPS,
-        target_compatible_with = ["@platforms//os:linux"],
-        deps = _EXAMPLE_DEPS,
-    )
-    for ex in _LINUX_EXAMPLES
 ]

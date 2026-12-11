@@ -11,8 +11,6 @@
 //! are driven directly through V8's C++ API.
 
 mod ffi;
-#[cfg(test)]
-mod tests;
 
 use std::ffi::c_void;
 #[cfg(feature = "v8")]

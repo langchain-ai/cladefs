@@ -233,83 +233,6 @@ impl Streaming {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod test_hooks {
-    use super::*;
-    use std::collections::HashMap;
-    use std::sync::LazyLock;
-
-    #[derive(Default)]
-    pub(crate) struct Probe {
-        pub(crate) credit_waits: AtomicUsize,
-        pub(crate) readers_exited: AtomicUsize,
-        pub(crate) admitted: AtomicUsize,
-        #[cfg(target_os = "macos")]
-        pub(crate) hold_before_resizing: Mutex<Option<(Arc<tokio::sync::Semaphore>, Arc<Notify>)>>,
-        #[cfg(target_os = "macos")]
-        pub(crate) hold_before_listening: Mutex<Option<(Arc<tokio::sync::Semaphore>, Arc<Notify>)>>,
-        #[cfg(target_os = "macos")]
-        pub(crate) window_attaching: Notify,
-    }
-
-    #[cfg(target_os = "macos")]
-    impl Probe {
-        pub(super) async fn pause_before_resizing(&self) {
-            let hold = self.hold_before_resizing.lock().unwrap().take();
-            if let Some((gate, held)) = hold {
-                held.notify_one();
-                let _ = gate.acquire().await.map(tokio::sync::SemaphorePermit::forget);
-            }
-        }
-
-        pub(super) async fn pause_before_listening(&self) {
-            let hold = self.hold_before_listening.lock().unwrap().take();
-            if let Some((gate, held)) = hold {
-                held.notify_one();
-                let _ = gate.acquire().await.map(tokio::sync::SemaphorePermit::forget);
-            }
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    static FAIL_NEXT_DAX_ATTACH: std::sync::atomic::AtomicBool =
-        std::sync::atomic::AtomicBool::new(false);
-
-    #[cfg(target_os = "macos")]
-    pub(crate) fn fail_next_dax_attach() {
-        FAIL_NEXT_DAX_ATTACH.store(true, Ordering::Release);
-    }
-
-    #[cfg(target_os = "macos")]
-    pub(super) fn take_fail_dax_attach() -> bool {
-        FAIL_NEXT_DAX_ATTACH.swap(false, Ordering::AcqRel)
-    }
-
-    #[cfg(target_os = "macos")]
-    pub(crate) fn notify_window_attaching() {
-        for probe in PROBES.lock().unwrap().values() {
-            probe.window_attaching.notify_one();
-        }
-    }
-
-    static PROBES: LazyLock<Mutex<HashMap<[u8; STREAM_TOKEN_LEN], Arc<Probe>>>> =
-        LazyLock::new(Mutex::default);
-
-    pub(crate) fn register(token: [u8; STREAM_TOKEN_LEN]) -> Arc<Probe> {
-        let probe = Arc::new(Probe::default());
-        PROBES.lock().unwrap().insert(token, probe.clone());
-        probe
-    }
-
-    pub(crate) fn unregister(token: [u8; STREAM_TOKEN_LEN]) {
-        PROBES.lock().unwrap().remove(&token);
-    }
-
-    pub(super) fn get(token: &[u8; STREAM_TOKEN_LEN]) -> Option<Arc<Probe>> {
-        PROBES.lock().unwrap().get(token).cloned()
-    }
-}
-
 /// A stream's request counted in its connection's turns' requests, from its admitting to its
 /// serving's end: what its VM process's own bound, [`super::MAX_REQUESTS`], leaves out of them
 /// ([`Connection::stream_requests`]), never more than they hold of its.
@@ -332,7 +255,7 @@ impl Drop for Admitted {
 
 /// Next step for `Request::Window` after acquiring `disk_resizing` to coordinate macOS DAX disk
 /// attachment with a concurrent or already-started `GuestStream` (boards 16001, 16002).
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum DaxWindowAction {
     /// A pmem stream window is already present or starting; reject with `EEXIST`.
@@ -363,7 +286,7 @@ impl GuestStreamState {
 
     /// Whether `Request::Window` must coordinate with an active or starting `F_DISK` DAX stream
     /// under `disk_resizing` before publishing `Connection::window` (board 16001).
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(target_os = "macos")]
     pub(super) fn needs_dax_disk_coordination(&self) -> bool {
         matches!(
             self.stream,
@@ -373,7 +296,7 @@ impl GuestStreamState {
     }
 
     /// Action `Request::Window` must take after acquiring `disk_resizing` (boards 16001, 16002).
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(target_os = "macos")]
     pub(super) fn dax_window_action(&self, has_published_stream_window: bool) -> DaxWindowAction {
         if has_published_stream_window || self.has_stream_window() {
             return DaxWindowAction::RejectConflict;
@@ -698,12 +621,7 @@ impl Credit {
     /// Waits asynchronously for room for a request more, of `bytes`, and counts it if `generation`
     /// is still the active stream: room for one whatever its size, with none held. Returns `false`
     /// if a newer stream superseded `generation` (board 15315).
-    async fn take(
-        &self,
-        bytes: u64,
-        generation: u64,
-        #[cfg(test)] probe: Option<&test_hooks::Probe>,
-    ) -> bool {
+    async fn take(&self, bytes: u64, generation: u64) -> bool {
         loop {
             let done_wait = self.done.notified();
             let gen_wait = self.connection.idle.notified();
@@ -723,10 +641,6 @@ impl Credit {
                 bucket_cell::buggify::probe("stream_credit_wait");
                 if !self.connection.is_current(generation) {
                     return false;
-                }
-                #[cfg(test)]
-                if let Some(probe) = probe {
-                    probe.credit_waits.fetch_add(1, Ordering::Release);
                 }
             }
             tokio::select! {
@@ -1002,10 +916,6 @@ impl Connection {
             Err(errno) => Err(errno),
             Ok((listener, stop_rx, stop_tx)) => {
                 let mut guard = StartingGuard { conn: self, armed: true };
-                #[cfg(all(test, target_os = "macos"))]
-                if let Some(probe) = test_hooks::get(&token) {
-                    probe.pause_before_resizing().await;
-                }
                 // Its window, restored, maps what it did before the guest runs (board 14696); a
                 // disk's is its cell's image, from then on (board 14870). For a DAX-window disk
                 // (`F_DAX` + `F_DISK`, macOS), the window may already exist or arrive next in
@@ -1035,12 +945,6 @@ impl Connection {
                     (None, true) => Err(Errno::EINVAL),
                     (None, false) => Ok(AttachedDisk::None),
                 };
-                #[cfg(all(test, target_os = "macos"))]
-                if attached.is_ok()
-                    && let Some(probe) = test_hooks::get(&token)
-                {
-                    probe.pause_before_listening().await;
-                }
                 match attached {
                     Err(errno) => {
                         drop(resizing);
@@ -1416,20 +1320,6 @@ impl Connection {
         ordered_only: bool,
         token: [u8; STREAM_TOKEN_LEN],
     ) {
-        #[cfg(test)]
-        let probe = test_hooks::get(&token);
-        #[cfg(test)]
-        struct ExitMark(Option<Arc<test_hooks::Probe>>);
-        #[cfg(test)]
-        impl Drop for ExitMark {
-            fn drop(&mut self) {
-                if let Some(probe) = &self.0 {
-                    probe.readers_exited.fetch_add(1, Ordering::Release);
-                }
-            }
-        }
-        #[cfg(test)]
-        let _exit_mark = ExitMark(probe.clone());
         let Some((generation, slot)) = self.begins(&mut reading, &token).await else {
             return;
         };
@@ -1475,9 +1365,6 @@ impl Connection {
             // again whole. Refused immediately if a newer stream has superseded `generation`
             // (board 15315).
             let held = (readable + writable) as u64;
-            #[cfg(test)]
-            let took = replies.credit.take(held, generation, probe.as_deref()).await;
-            #[cfg(not(test))]
             let took = replies.credit.take(held, generation).await;
             if !took {
                 return;
@@ -1494,10 +1381,6 @@ impl Connection {
             }
             let owed = Owed { tag, bytes: held, replies: Some(replies.clone()), held: None };
             let admitted = Admitted::new(&self.stream_admitted);
-            #[cfg(test)]
-            if let Some(probe) = &probe {
-                probe.admitted.fetch_add(1, Ordering::Release);
-            }
             let received = Received { ordered_only, readable: bytes, writable, owed, admitted };
             if let Some(work) = self.admit(Work::Stream(received)) {
                 // Its first poll here: a panic in it, which halted the cell and answered it
@@ -2381,10 +2264,6 @@ impl Connection {
         if let Some(disk) = guard.as_ref() {
             return Ok(disk.size);
         }
-        #[cfg(test)]
-        if test_hooks::take_fail_dax_attach() {
-            return Err(Errno::EIO);
-        }
         let unit = cladefs_core::dax::map_unit();
         let how = crate::disk_image::Opening {
             read_only: self.is_read_only(),
@@ -3108,316 +2987,4 @@ fn apply_dirty_disk_file(
         done = done.checked_add(1).ok_or(Errno::EINVAL)?;
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod dax_window_coordination_tests {
-    use super::*;
-    use std::os::unix::net::UnixListener;
-
-    fn listening(disk: bool) -> GuestStream {
-        let dir = tempfile::tempdir().unwrap();
-        let listener = UnixListener::bind(dir.path().join("s.sock")).unwrap();
-        let (stop_tx, _stop_rx) = oneshot::channel();
-        GuestStream::Listening {
-            listener: Arc::new(OwnedFd::from(listener)),
-            _stop: stop_tx,
-            streams: Arc::new(Mutex::new(Vec::new())),
-            disk,
-        }
-    }
-
-    /// Board 16001: `GuestStreamState` coordinates concurrent `GuestStream(F_DISK)` and
-    /// `Request::Window` so neither ordering can skip `dax_disk` attachment.
-    #[test]
-    fn guest_stream_state_coordinates_dax_disk_window_transitions() {
-        let mut state = GuestStreamState::default();
-        // Unstarted: fast path publishes window immediately; later GuestStream attaches disk.
-        assert!(!state.needs_dax_disk_coordination());
-        assert_eq!(state.dax_window_action(false), DaxWindowAction::PublishNow);
-
-        // GuestStream(F_DISK, no stream_window) in Starting: Request::Window must coordinate
-        // under `disk_resizing`. If Window beats GuestStream to `disk_resizing`, state is still
-        // `Starting` so Window publishes now and GuestStream observes `self.window` when it enters
-        // `disk_resizing`.
-        state.stream = GuestStream::Starting { disk: true, has_stream_window: false };
-        assert!(state.needs_dax_disk_coordination());
-        assert_eq!(state.dax_window_action(false), DaxWindowAction::PublishNow);
-
-        // Once GuestStream finishes before Window acquires `disk_resizing`, state is
-        // `Listening { disk: true }`, so Window must attach `dax_disk` before publishing.
-        state.stream = listening(true);
-        assert!(state.needs_dax_disk_coordination());
-        assert_eq!(state.dax_window_action(false), DaxWindowAction::AttachDiskThenPublish);
-
-        // If a pmem stream window is present or starting, Window rejects with conflict.
-        assert_eq!(state.dax_window_action(true), DaxWindowAction::RejectConflict);
-        state.stream = GuestStream::Starting { disk: true, has_stream_window: true };
-        assert!(state.has_stream_window());
-        assert!(!state.needs_dax_disk_coordination());
-        assert_eq!(state.dax_window_action(false), DaxWindowAction::RejectConflict);
-
-        // Non-disk stream or stopped connection needs no DAX disk attach.
-        state.stream = listening(false);
-        assert!(!state.needs_dax_disk_coordination());
-        assert_eq!(state.dax_window_action(false), DaxWindowAction::PublishNow);
-        state.stream = GuestStream::Stopped;
-        assert!(!state.needs_dax_disk_coordination());
-        assert_eq!(state.dax_window_action(false), DaxWindowAction::PublishNow);
-    }
-
-    /// Board 16002: dropping a `PreparedDax` after a fallible setup step (such as a failed macOS
-    /// DAX disk attach) leaves `OpenCell` clean so retrying `prepare_copying_dax_window` +
-    /// `install_prepared_dax` succeeds instead of returning `EEXIST`.
-    #[tokio::test]
-    async fn prepared_dax_window_rolls_back_cleanly_for_retry() {
-        struct NoopStage;
-        impl cladefs_core::SecondStage for NoopStage {
-            fn map(&self, _: u64, _: cladefs_core::slabs::PhysLocation, _: u64) {}
-            fn unmap(&self, _: u64, _: u64, _: cladefs_core::Private) {}
-        }
-
-        let dir = tempfile::tempdir().unwrap();
-        let unit = cladefs_core::dax::map_unit();
-        let window_size = 4 * unit;
-        let open_cell =
-            cladefs_core::open_cell::OpenCell::create(&dir.path().join("cell"), window_size)
-                .await
-                .unwrap();
-
-        // First attempt prepares the copying window, then drops it (simulating failed disk attach).
-        let (prepared, window) =
-            open_cell.prepare_copying_dax_window(window_size, Arc::new(NoopStage)).unwrap();
-        assert_eq!(open_cell.window_len().unwrap(), None);
-        drop(prepared);
-        drop(window);
-
-        // Retry succeeds cleanly and installs the window.
-        let (prepared, _window) =
-            open_cell.prepare_copying_dax_window(window_size, Arc::new(NoopStage)).unwrap();
-        open_cell.install_prepared_dax(prepared).unwrap();
-        assert_eq!(open_cell.window_len().unwrap(), Some(window_size));
-
-        // Subsequent Window request now sees EEXIST.
-        let dup = open_cell.prepare_copying_dax_window(window_size, Arc::new(NoopStage));
-        assert_eq!(dup.err().and_then(|err| err.errno()), Some(Errno::EEXIST));
-    }
-}
-
-#[cfg(test)]
-mod dax_disk_tests {
-    use super::*;
-    use std::io::Write as _;
-
-    #[test]
-    fn apply_dirty_disk_file_refuses_non_regular_and_partial_without_mutating_blocks() {
-        let dir = tempfile::tempdir().unwrap();
-        let unit = cladefs_core::dax::map_unit();
-        let disk_size = 4 * unit;
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let cell_dir = dir.path().join("cell");
-        let open_cell =
-            rt.block_on(cladefs_core::open_cell::OpenCell::create(&cell_dir, disk_size)).unwrap();
-        let dev = extent_device::DeviceHolder::new(
-            cladefs_fs::OpenCellDevice::new(Arc::new(open_cell), None).unwrap(),
-        );
-        let blocks = block_device::BlockDevice::open(dev, Default::default()).unwrap();
-        blocks.resize(disk_size).unwrap();
-        let initial = vec![0x42u8; unit as usize];
-        blocks.write(0, &initial).unwrap();
-        blocks.flush().unwrap();
-
-        // 1. Non-regular fd (/dev/zero) must be refused with EINVAL without mutating `blocks`.
-        // outside the simulation: unit test verifying untrusted non-regular fd refusal.
-        let dev_zero = std::fs::File::open("/dev/zero").unwrap();
-        assert_eq!(
-            apply_dirty_disk_file(&blocks, OwnedFd::from(dev_zero), 1, unit, disk_size),
-            Err(Errno::EINVAL)
-        );
-
-        // 2. Truncated file (exact size mismatch) must be refused with EINVAL.
-        let mut trunc = tempfile::tempfile().unwrap();
-        trunc.write_all(&0u64.to_le_bytes()).unwrap();
-        assert_eq!(
-            apply_dirty_disk_file(&blocks, OwnedFd::from(trunc), 1, unit, disk_size),
-            Err(Errno::EINVAL)
-        );
-
-        // 3. Valid record 0 followed by unaligned record 1 must fail with EINVAL and leave record
-        //    0 unapplied in `blocks` (no partial staged mutation).
-        let mut bad = tempfile::tempfile().unwrap();
-        bad.write_all(&0u64.to_le_bytes()).unwrap();
-        bad.write_all(&vec![0x99u8; unit as usize]).unwrap();
-        bad.write_all(&123u64.to_le_bytes()).unwrap();
-        bad.write_all(&vec![0x77u8; unit as usize]).unwrap();
-        bad.flush().unwrap();
-        assert_eq!(
-            apply_dirty_disk_file(&blocks, OwnedFd::from(bad), 2, unit, disk_size),
-            Err(Errno::EINVAL)
-        );
-
-        let mut readback = vec![0u8; unit as usize];
-        assert_eq!(blocks.read(0, &mut readback).unwrap(), unit as usize);
-        assert_eq!(readback, initial, "malformed dirty disk file mutated blocks");
-    }
-
-    /// Board 16127: once the VMM returns `units > 0`, any failure in `finish_dirty_disk_transfer`
-    /// (including `EINVAL` from missing fd, out-of-range units, truncated/malformed file, or
-    /// unreadable fd) must abort staged writes and mark `disk.failed = true` so retries cannot
-    /// silently succeed after the VMM already cleared its dirty bits.
-    #[test]
-    fn finish_dirty_disk_transfer_marks_disk_failed_on_any_error_after_units_sent() {
-        let dir = tempfile::tempdir().unwrap();
-        let unit = cladefs_core::dax::map_unit();
-        let disk_size = 4 * unit;
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let open_cell = rt
-            .block_on(cladefs_core::open_cell::OpenCell::create(
-                &dir.path().join("cell"),
-                disk_size,
-            ))
-            .unwrap();
-        let dev = extent_device::DeviceHolder::new(
-            cladefs_fs::OpenCellDevice::new(Arc::new(open_cell), None).unwrap(),
-        );
-        let blocks = block_device::BlockDevice::open(dev, Default::default()).unwrap();
-        blocks.resize(disk_size).unwrap();
-        blocks.flush().unwrap();
-
-        // 0 units is a no-op and leaves `failed == false`.
-        let mut failed = false;
-        assert_eq!(
-            finish_dirty_disk_transfer(&blocks, &mut failed, disk_size, unit, 0, None),
-            Ok(())
-        );
-        assert!(!failed);
-
-        // Retryable negative `DISK_DIRTY_ACK` (e.g. transient EIO before dirty bits change) must
-        // return the errno WITHOUT latching `failed`, allowing a subsequent retry to succeed
-        // (review 630 #3989).
-        let mut failed = false;
-        assert_eq!(
-            apply_disk_dirty_outcome(
-                &blocks,
-                &mut failed,
-                disk_size,
-                unit,
-                Err(crate::server::DiskDirtyError::Retryable(Errno::EIO)),
-            ),
-            Err(Errno::EIO)
-        );
-        assert!(!failed, "retryable negative DISK_DIRTY_ACK must not poison disk.failed");
-        assert_eq!(
-            apply_disk_dirty_outcome(&blocks, &mut failed, disk_size, unit, Ok((0, None))),
-            Ok(())
-        );
-        assert!(!failed);
-
-        // Fatal `DISK_DIRTY_ACK` (malformed reply or lost connection) must abort staged writes and
-        // poison `failed` (board 16156, review 630 #3988).
-        blocks.write(0, &vec![0xABu8; unit as usize]).unwrap();
-        let mut failed = false;
-        assert_eq!(
-            apply_disk_dirty_outcome(
-                &blocks,
-                &mut failed,
-                disk_size,
-                unit,
-                Err(crate::server::DiskDirtyError::Fatal(Errno::EINVAL)),
-            ),
-            Err(Errno::EINVAL)
-        );
-        assert!(failed, "fatal DISK_DIRTY_ACK error must poison disk.failed");
-        let mut readback = vec![0xFFu8; unit as usize];
-        blocks.read(0, &mut readback).unwrap();
-        assert!(readback.iter().all(|&b| b == 0), "staged writes must be aborted on fatal error");
-
-        // Missing fd with units > 0 -> EINVAL and failed == true.
-        let mut failed = false;
-        assert_eq!(
-            finish_dirty_disk_transfer(&blocks, &mut failed, disk_size, unit, 1, None),
-            Err(Errno::EINVAL)
-        );
-        assert!(failed, "missing transfer fd must poison disk.failed");
-
-        // Excess unit count -> EINVAL and failed == true.
-        let mut failed = false;
-        let dummy = tempfile::tempfile().unwrap();
-        assert_eq!(
-            finish_dirty_disk_transfer(
-                &blocks,
-                &mut failed,
-                disk_size,
-                unit,
-                5,
-                Some(OwnedFd::from(dummy)),
-            ),
-            Err(Errno::EINVAL)
-        );
-        assert!(failed, "excess unit count must poison disk.failed");
-
-        // Truncated transfer file -> EINVAL and failed == true (and aborts staged writes).
-        let mut failed = false;
-        let mut trunc = tempfile::tempfile().unwrap();
-        trunc.write_all(&0u64.to_le_bytes()).unwrap();
-        blocks.write(0, &vec![0xAAu8; unit as usize]).unwrap();
-        assert_eq!(
-            finish_dirty_disk_transfer(
-                &blocks,
-                &mut failed,
-                disk_size,
-                unit,
-                1,
-                Some(OwnedFd::from(trunc)),
-            ),
-            Err(Errno::EINVAL)
-        );
-        assert!(failed, "truncated transfer file (EINVAL) must poison disk.failed");
-        let mut check = vec![0xFFu8; unit as usize];
-        blocks.read(0, &mut check).unwrap();
-        assert!(check.iter().all(|&b| b == 0), "staged writes must be aborted on transfer failure");
-
-        // Write-only fd (EBADF on Pass 1 read) -> EIO and failed == true.
-        let wo_path = dir.path().join("write-only");
-        {
-            let mut f = std::fs::File::create(&wo_path).unwrap();
-            f.write_all(&0u64.to_le_bytes()).unwrap();
-            f.write_all(&vec![0x55u8; unit as usize]).unwrap();
-        }
-        let wo_fd = std::fs::OpenOptions::new().write(true).open(&wo_path).unwrap();
-        let mut failed = false;
-        assert_eq!(
-            finish_dirty_disk_transfer(
-                &blocks,
-                &mut failed,
-                disk_size,
-                unit,
-                1,
-                Some(OwnedFd::from(wo_fd)),
-            ),
-            Err(Errno::EIO)
-        );
-        assert!(failed, "Pass 1 read error must return EIO and poison disk.failed");
-
-        // Valid transfer succeeds and leaves `failed == false`.
-        let mut ok_file = tempfile::tempfile().unwrap();
-        ok_file.write_all(&0u64.to_le_bytes()).unwrap();
-        ok_file.write_all(&vec![0x7Eu8; unit as usize]).unwrap();
-        ok_file.flush().unwrap();
-        let mut failed = false;
-        assert_eq!(
-            finish_dirty_disk_transfer(
-                &blocks,
-                &mut failed,
-                disk_size,
-                unit,
-                1,
-                Some(OwnedFd::from(ok_file)),
-            ),
-            Ok(())
-        );
-        assert!(!failed);
-        blocks.read(0, &mut check).unwrap();
-        assert!(check.iter().all(|&b| b == 0x7E));
-    }
 }

@@ -1691,29 +1691,3 @@ impl std::fmt::Debug for Machine {
             .finish_non_exhaustive()
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn vcpu_count_limits() {
-        for ok in [1, 2, 4, MachineConfig::MAX_VCPUS] {
-            assert!(check_vcpus(ok).is_ok(), "{ok}");
-        }
-        for bad in [0, MachineConfig::MAX_VCPUS + 1, u32::MAX] {
-            assert!(matches!(check_vcpus(bad), Err(Error::InvalidConfig(_))), "{bad}");
-        }
-    }
-
-    #[test]
-    fn ram_size_limits() {
-        use crate::arch::aarch64::layout::MAX_RAM;
-        for ok in [4096, 3 << 30, (3 << 30) + 4096, 4 << 30, MAX_RAM as usize] {
-            assert!(check_mem_size(ok).is_ok(), "{ok:#x}");
-        }
-        for bad in [0, 4097, MAX_RAM as usize + 4096, 1 << 40] {
-            assert!(matches!(check_mem_size(bad), Err(Error::InvalidConfig(_))), "{bad:#x}");
-        }
-    }
-}

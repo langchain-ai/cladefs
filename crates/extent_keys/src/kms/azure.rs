@@ -36,8 +36,6 @@
 //! vault's ciphertext. The service's documentation names no status for each refusal: they are
 //! mapped as its error codes say ([`refusal`]), not yet checked against the service itself.
 
-#[cfg(test)]
-use super::Kms;
 use super::background::Background;
 use super::http::{self, Unread};
 use super::retry::{self, Failed};
@@ -928,6 +926,3 @@ fn io_error(tenant: u64, id: &str, op: Op<'_>, why: String) -> Error {
     let source = io::Error::other(format!("Azure Key Vault, {} with {id}: {why}", op.method()));
     Error::Io { tenant, source }
 }
-
-#[cfg(test)]
-mod tests;

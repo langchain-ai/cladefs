@@ -233,68 +233,34 @@ impl PciBus {
 pub(crate) mod tests {
     use super::*;
 
-    /// A call a function made to its host.
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub(crate) enum HostCall {
-        Route(u32, MsiMessage),
-        Assign(u32),
-        Deassign(u32),
-        Ioeventfd(u64),
-        NoIoeventfd(u64),
-        Map(u32, u64, u64),
-        Unmap(u32),
-    }
-
-    /// A host that records calls, for unit tests.
+    /// A no-op host for unit tests.
     #[derive(Default)]
     pub(crate) struct FakeHost {
-        calls: Mutex<Vec<HostCall>>,
         next_slot: Mutex<u32>,
     }
 
-    impl FakeHost {
-        pub(crate) fn calls(&self) -> Vec<HostCall> {
-            self.calls.lock().unwrap().clone()
-        }
-
-        pub(crate) fn take(&self) -> Vec<HostCall> {
-            std::mem::take(&mut self.calls.lock().unwrap())
-        }
-
-        fn record(&self, call: HostCall) {
-            self.calls.lock().unwrap().push(call);
-        }
-    }
-
     impl PciHost for FakeHost {
-        fn set_msi_route(&self, gsi: u32, message: MsiMessage) -> Result<()> {
-            self.record(HostCall::Route(gsi, message));
+        fn set_msi_route(&self, _: u32, _: MsiMessage) -> Result<()> {
             Ok(())
         }
-        fn assign_irqfd(&self, _: &EventFd, gsi: u32) -> Result<()> {
-            self.record(HostCall::Assign(gsi));
+        fn assign_irqfd(&self, _: &EventFd, _: u32) -> Result<()> {
             Ok(())
         }
-        fn deassign_irqfd(&self, _: &EventFd, gsi: u32) -> Result<()> {
-            self.record(HostCall::Deassign(gsi));
+        fn deassign_irqfd(&self, _: &EventFd, _: u32) -> Result<()> {
             Ok(())
         }
-        fn register_ioeventfd(&self, _: &EventFd, addr: u64) -> Result<()> {
-            self.record(HostCall::Ioeventfd(addr));
+        fn register_ioeventfd(&self, _: &EventFd, _: u64) -> Result<()> {
             Ok(())
         }
-        fn unregister_ioeventfd(&self, _: &EventFd, addr: u64) -> Result<()> {
-            self.record(HostCall::NoIoeventfd(addr));
+        fn unregister_ioeventfd(&self, _: &EventFd, _: u64) -> Result<()> {
             Ok(())
         }
-        unsafe fn map_memory(&self, guest_addr: u64, _: *mut u8, len: u64, _: bool) -> Result<u32> {
+        unsafe fn map_memory(&self, _: u64, _: *mut u8, _: u64, _: bool) -> Result<u32> {
             let mut slot = self.next_slot.lock().unwrap();
             *slot += 1;
-            self.record(HostCall::Map(*slot, guest_addr, len));
             Ok(*slot)
         }
-        fn unmap_memory(&self, slot: u32) -> Result<()> {
-            self.record(HostCall::Unmap(slot));
+        fn unmap_memory(&self, _: u32) -> Result<()> {
             Ok(())
         }
     }

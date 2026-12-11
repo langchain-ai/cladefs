@@ -13,12 +13,8 @@ pub mod canary;
 #[cfg(feature = "host")]
 pub mod encrypted;
 
-mod test_cells_per_host;
-use test_cells_per_host::TestCellsPerHost;
 mod test_dax_disk;
 use test_dax_disk::TestDaxDisk;
-mod test_dax_disk_cold_fork;
-use test_dax_disk_cold_fork::TestDaxDiskColdFork;
 mod test_dax_disk_import;
 use test_dax_disk_import::{DiskFsKind, TestDaxDiskImport};
 mod test_dax_disk_resize;
@@ -75,11 +71,6 @@ pub const LINUX_ONLY_LOOP: &str = "a loop device over an image, as production's 
 /// live migration hops (review 550 #3566).
 pub const LINUX_ONLY_TAP: &str = "Linux TAP networking (ip tuntap) for live migration verification";
 
-/// Linux `/proc` and cgroup v2 memory accounting, which `cells-per-host` needs to measure per-VM
-/// PSS/anonymous/shared pages, KVM `SecPageTables`, and governor room (board 5581).
-pub const LINUX_ONLY_HOST_MEASURES: &str =
-    "Linux /proc and cgroup memory accounting for host-wide density measurement";
-
 /// cladefs: declares [`Tag`], each tag's variant and name, its doc its help (`runner list --help`).
 macro_rules! tags {
     ($($(#[doc = $doc:literal])+ $tag:ident = $name:literal,)+) => {
@@ -117,25 +108,13 @@ macro_rules! tags {
 }
 
 tags! {
-    /// scripts/test-e2e.sh's cases unless it is told others, which scripts/test-host.sh runs
-    /// unless CLADEFS_E2E_TEST says otherwise: XFS/ext4 on `F_DISK` DAX block devices, snapshots,
-    /// live migration, online resize, pgbench, and the virtio-extent driver checks.
+    /// scripts/test-e2e.sh's cases unless it is told others: XFS/ext4 on `F_DISK` DAX block
+    /// devices, snapshots, live migration, online resize, pgbench, and the virtio-extent driver
+    /// checks.
     E2e = "e2e",
-    /// scripts/test-guest-kernel.sh's: the guest kernel's virtio-extent driver and `F_DISK` DAX
-    /// block device with XFS/ext4.
-    Kernel = "kernel",
     /// The nightly's (.github/workflows/nightly.yml), as production runs them.
     Nightly = "nightly",
-    /// scripts/bench.sh's default benchmark cases.
-    Bench = "bench",
-    /// scripts/perf-gate-host.sh's cases of one VM each.
-    PerfSingle = "perf-single",
-    /// scripts/perf-gate-host.sh's density run, VMs on forks of one base.
-    PerfDensity = "perf-density",
-    /// scripts/cells-per-host-host.sh's: VMs on XFS-DAX forks of one base added until a limit is
-    /// reached (board 5581).
-    CellsPerHost = "cells-per-host",
-    /// In no suite, run by name alone: profiling, lock-stat, and runner-deadlock.
+    /// In no suite, run by name alone: benchmarks, profiling, lock-stat, and runner-deadlock.
     Manual = "manual",
 }
 
@@ -190,58 +169,43 @@ impl Shard {
 pub fn test_cases() -> Vec<TestCase> {
     // Register your test here, with the suites it is in (cladefs: TASK-160.29):
     vec![
-        TestCase::new("dax-disk", &[Tag::E2e, Tag::Kernel, Tag::Nightly], Box::new(TestDaxDisk)),
-        TestCase::new(
-            "cells-per-host-dax",
-            &[Tag::CellsPerHost],
-            Box::new(TestCellsPerHost { zygote: false }),
-        ),
-        TestCase::new(
-            "cells-per-host-dax-zygote",
-            &[Tag::CellsPerHost],
-            Box::new(TestCellsPerHost { zygote: true }),
-        ),
-        TestCase::new("dax-disk-cold-fork", &[Tag::Manual], Box::new(TestDaxDiskColdFork)),
+        TestCase::new("dax-disk", &[Tag::E2e, Tag::Nightly], Box::new(TestDaxDisk)),
         TestCase::new(
             "dax-disk-import-xfs",
-            &[Tag::E2e, Tag::Kernel, Tag::Nightly],
+            &[Tag::E2e, Tag::Nightly],
             Box::new(TestDaxDiskImport { fs: DiskFsKind::Xfs }),
         ),
         TestCase::new(
             "dax-disk-import-ext4",
-            &[Tag::E2e, Tag::Kernel, Tag::Nightly],
+            &[Tag::E2e, Tag::Nightly],
             Box::new(TestDaxDiskImport { fs: DiskFsKind::Ext4 }),
         ),
-        TestCase::new(
-            "dax-disk-resize",
-            &[Tag::E2e, Tag::Kernel, Tag::Nightly],
-            Box::new(TestDaxDiskResize),
-        ),
+        TestCase::new("dax-disk-resize", &[Tag::E2e, Tag::Nightly], Box::new(TestDaxDiskResize)),
         TestCase::new(
             "dax-disk-snapshot",
-            &[Tag::E2e, Tag::Kernel, Tag::Nightly],
+            &[Tag::E2e, Tag::Nightly],
             Box::new(TestDaxDiskSnapshot),
         ),
         TestCase::new(
             "dax-disk-live-migration",
-            &[Tag::E2e, Tag::Kernel, Tag::Nightly],
+            &[Tag::E2e, Tag::Nightly],
             Box::new(TestDaxDiskLiveMigration),
         ),
         TestCase::new(
             "pgbench-xfs-dax-disk",
-            &[Tag::E2e, Tag::Nightly, Tag::Bench, Tag::PerfSingle],
+            &[Tag::E2e, Tag::Nightly],
             Box::new(TestPgbench::on(PgbenchStorage::XfsDaxDisk)),
         ),
         TestCase::new(
             "pgbench-xfs-dax-disk-forked",
-            &[Tag::PerfSingle],
+            &[Tag::Manual],
             Box::new(
                 TestPgbench::on(PgbenchStorage::XfsDaxDisk).with_database(PgbenchDatabase::Forked),
             ),
         ),
         TestCase::new(
             "pgbench-xfs-dax-disk-density",
-            &[Tag::PerfDensity],
+            &[Tag::Manual],
             Box::new(
                 TestPgbench::on(PgbenchStorage::XfsDaxDisk).with_database(PgbenchDatabase::Density),
             ),
@@ -263,12 +227,12 @@ pub fn test_cases() -> Vec<TestCase> {
         ),
         TestCase::new(
             "pgbench-ext4-dax-disk",
-            &[Tag::PerfSingle],
+            &[Tag::Manual],
             Box::new(TestPgbench::on(PgbenchStorage::Ext4DaxDisk)),
         ),
         TestCase::new(
             "pgbench-ext4-dax-disk-density",
-            &[Tag::PerfDensity],
+            &[Tag::Manual],
             Box::new(
                 TestPgbench::on(PgbenchStorage::Ext4DaxDisk)
                     .with_database(PgbenchDatabase::Density),
@@ -276,49 +240,49 @@ pub fn test_cases() -> Vec<TestCase> {
         ),
         TestCase::new(
             "pgbench-ext4-dax-pmem",
-            &[Tag::Bench, Tag::PerfSingle],
+            &[Tag::Manual],
             Box::new(TestPgbench::on(PgbenchStorage::Ext4DaxPmem)),
         ),
         TestCase::new(
             "pgbench-ext4-blk-unsafe",
-            &[Tag::PerfSingle],
+            &[Tag::Manual],
             Box::new(TestPgbench::on(PgbenchStorage::Ext4BlkUnsafe)),
         ),
         TestCase::new(
             "pgbench-ext4-blk-writeback",
-            &[Tag::PerfSingle],
+            &[Tag::Manual],
             Box::new(TestPgbench::on(PgbenchStorage::Ext4BlkWriteback)),
         ),
         TestCase::new(
             "pgbench-ext4-loop-writeback",
-            &[Tag::PerfSingle],
+            &[Tag::Manual],
             Box::new(TestPgbench::on(PgbenchStorage::Ext4LoopWriteback)),
         ),
         TestCase::new(
             "pgbench-ext4-loop-unsafe",
-            &[Tag::PerfSingle],
+            &[Tag::Manual],
             Box::new(TestPgbench::on(PgbenchStorage::Ext4LoopUnsafe)),
         ),
         TestCase::new("runner-deadlock", &[Tag::Manual], Box::new(TestRunnerDeadlock)),
         TestCase::new(
             "live-migration-ephemeral-multi-hop",
-            &[Tag::Kernel, Tag::Nightly],
+            &[Tag::Nightly],
             Box::new(TestLiveMigrationEphemeralMultiHop),
         ),
         TestCase::new(
             "live-migration-oversized-ram",
-            &[Tag::Kernel, Tag::Nightly],
+            &[Tag::Nightly],
             Box::new(TestLiveMigrationOversizedRam),
         ),
         TestCase::new(
             "extent-guest-other-version",
-            &[Tag::E2e, Tag::Kernel, Tag::Nightly],
+            &[Tag::E2e, Tag::Nightly],
             Box::new(TestExtentGuestOtherVersion),
         ),
         // cladefs board 8557: a configuration the driver refuses, a case for each field it checks.
         TestCase::new(
             "extent-guest-bad-block-size-zero",
-            &[Tag::E2e, Tag::Kernel, Tag::Nightly],
+            &[Tag::E2e, Tag::Nightly],
             Box::new(TestExtentGuestBadConfig {
                 fault: "block_size=0",
                 refusal: "block_size: the device says 0, not a power of two",
@@ -326,7 +290,7 @@ pub fn test_cases() -> Vec<TestCase> {
         ),
         TestCase::new(
             "extent-guest-bad-block-size-odd",
-            &[Tag::E2e, Tag::Kernel, Tag::Nightly],
+            &[Tag::E2e, Tag::Nightly],
             Box::new(TestExtentGuestBadConfig {
                 fault: "block_size=3000",
                 refusal: "block_size: the device says 3000, not a power of two",
@@ -334,7 +298,7 @@ pub fn test_cases() -> Vec<TestCase> {
         ),
         TestCase::new(
             "extent-guest-bad-map-alignment-zero",
-            &[Tag::E2e, Tag::Kernel, Tag::Nightly],
+            &[Tag::E2e, Tag::Nightly],
             Box::new(TestExtentGuestBadConfig {
                 fault: "map_alignment=0",
                 refusal: "map_alignment: the device says 0, not a power of two",
@@ -342,7 +306,7 @@ pub fn test_cases() -> Vec<TestCase> {
         ),
         TestCase::new(
             "extent-guest-bad-max-transfer",
-            &[Tag::E2e, Tag::Kernel, Tag::Nightly],
+            &[Tag::E2e, Tag::Nightly],
             Box::new(TestExtentGuestBadConfig {
                 fault: "max_transfer=2048",
                 refusal: "max_transfer: the device says 2048, less than a block",
@@ -619,13 +583,9 @@ mod tests {
             .filter_map(|case| Some((case.name, case.test.linux_only()?)))
             .collect();
         let looped = LINUX_ONLY_LOOP;
-        let host_measures = LINUX_ONLY_HOST_MEASURES;
         assert_eq!(
             linux_only,
             [
-                ("cells-per-host-dax", host_measures),
-                ("cells-per-host-dax-zygote", host_measures),
-                ("dax-disk-cold-fork", "measures Linux KVM UFFD + XFS DAX cold-fork latency"),
                 ("pgbench-ext4-loop-writeback", looped),
                 ("pgbench-ext4-loop-unsafe", looped),
                 ("live-migration-ephemeral-multi-hop", LINUX_ONLY_TAP),
@@ -644,19 +604,12 @@ mod tests {
             let names: Vec<String> = names.iter().map(|name| name.to_string()).collect();
             select(test_cases(), &names, tags).map(names_of)
         };
-        assert_eq!(
-            select(&[], &[Tag::PerfDensity]),
-            Ok(vec!["pgbench-xfs-dax-disk-density", "pgbench-ext4-dax-disk-density"])
-        );
-        assert_eq!(
-            select(&["dax-disk", "extent-guest-other-version"], &[Tag::PerfDensity]),
-            Ok(vec![
-                "dax-disk",
-                "pgbench-xfs-dax-disk-density",
-                "pgbench-ext4-dax-disk-density",
-                "extent-guest-other-version",
-            ])
-        );
+        let e2e = select(&[], &[Tag::E2e]).unwrap();
+        assert!(e2e.contains(&"dax-disk"));
+        assert!(e2e.contains(&"pgbench-xfs-dax-disk"));
+        let combined = select(&["runner-deadlock"], &[Tag::E2e]).unwrap();
+        assert_eq!(combined.len(), e2e.len() + 1);
+        assert!(combined.contains(&"runner-deadlock"));
         assert_eq!(select(&[], &[]), Ok(vec![]));
         assert_eq!(
             select(&["dax-disk", "dax-disk-nope"], &[]),
@@ -681,15 +634,6 @@ mod tests {
         sorted_whole.sort_unstable();
         assert_eq!(joined, sorted_whole);
         assert_eq!(names_of("1/1".parse::<Shard>().unwrap().of(nightly())), whole);
-        assert_eq!(
-            names_of(
-                "2/3"
-                    .parse::<Shard>()
-                    .unwrap()
-                    .of(select(test_cases(), &[], &[Tag::PerfDensity]).unwrap())
-            ),
-            vec!["pgbench-ext4-dax-disk-density"]
-        );
     }
 
     #[test]

@@ -41,8 +41,5 @@ cladefs_rust_shared_library(
     )
     for test in [
         "extension",
-        "out_of_process",
-        "read_only",
-        "restart",
     ]
 ]

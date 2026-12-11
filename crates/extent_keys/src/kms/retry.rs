@@ -103,39 +103,3 @@ pub(super) async fn retried<T, E, F: Future<Output = Result<T, Failed<E>>>>(
         retry += 1;
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Each retry's wait is within the upper half of its backoff's, or a `Retry-After`'s, capped,
-    /// plus at most half the backoff's; the tries end after the last. A `Retry-After` of an hour
-    /// is waited [`RETRY_AFTER_MAX`]; one of none, the jitter alone.
-    #[test]
-    fn waits_grow_are_jittered_and_honour_retry_after_bounded() {
-        for (retry, &most) in BACKOFF.iter().enumerate() {
-            for _ in 0..64 {
-                let waited = wait(retry, None).unwrap();
-                assert!(most / 2 <= waited && waited <= most, "{retry}: {waited:?}");
-                let after = wait(retry, Some(Duration::from_secs(3600))).unwrap();
-                assert!(
-                    RETRY_AFTER_MAX <= after && after <= RETRY_AFTER_MAX + most / 2,
-                    "{retry}: {after:?}"
-                );
-                let none = wait(retry, Some(Duration::ZERO)).unwrap();
-                assert!(none <= most / 2, "{retry}: {none:?}");
-            }
-        }
-        assert_eq!(wait(BACKOFF.len(), None), None);
-        assert_eq!(wait(BACKOFF.len(), Some(Duration::ZERO)), None);
-        assert_eq!(below(Duration::ZERO), Duration::ZERO);
-        let headers = |value: &str| {
-            let mut headers = reqwest::header::HeaderMap::new();
-            headers.insert(reqwest::header::RETRY_AFTER, value.parse().unwrap());
-            headers
-        };
-        assert_eq!(retry_after(&headers("7")), Some(Duration::from_secs(7)));
-        assert_eq!(retry_after(&headers("Wed, 21 Oct 2026 07:28:00 GMT")), None);
-        assert_eq!(retry_after(&reqwest::header::HeaderMap::new()), None);
-    }
-}

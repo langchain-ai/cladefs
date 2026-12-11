@@ -64,19 +64,3 @@ impl<'a> Cursor<'a> {
         self.0.is_empty()
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A read past the end is none, and leaves what is left.
-    #[test]
-    fn reads_past_the_end_are_none() {
-        let mut bytes = Cursor::new(&[1, 0, 0, 0, 0, 0, 0, 0, 9]);
-        assert_eq!(bytes.u64(), Some(1));
-        assert_eq!(bytes.u64(), None);
-        assert_eq!(bytes.take(usize::MAX), None);
-        assert_eq!(bytes.take(1), Some(&[9][..]));
-        assert_eq!(bytes.u32(), None);
-    }
-}

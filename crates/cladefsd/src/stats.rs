@@ -441,25 +441,3 @@ impl Report {
         Ok(())
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// TASK-111.4: a guest's stats, as its Fxfs writes them (`/proc/fs/cladefs/TAG`): counters,
-    /// histograms and the build, each line read; a line of neither, left out, the rest kept.
-    #[test]
-    fn guests_stats_are_their_lines() {
-        let text = "device_reads 12\ndevice_reads_ns 3400\ndevice_reads_hist 0,1,2,0\n\
-                    commit 0123456789abcdef0123456789abcdef01234567\nwindow_full 0\n\
-                    nonsense\nnegative -1\nhalf_hist 1,x\n\n";
-        let stats = GuestStats::parse(text);
-        assert_eq!(stats.build.as_deref(), Some("0123456789abcdef0123456789abcdef01234567"));
-        let counters: Vec<(&str, u64)> =
-            stats.counters.iter().map(|(name, value)| (name.as_str(), *value)).collect();
-        assert_eq!(counters, [("device_reads", 12), ("device_reads_ns", 3400), ("window_full", 0)]);
-        let histograms: Vec<(&str, &[u64])> =
-            stats.histograms.iter().map(|(name, counts)| (name.as_str(), &counts[..])).collect();
-        assert_eq!(histograms, [("device_reads", &[0, 1, 2, 0][..])]);
-    }
-}

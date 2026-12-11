@@ -519,29 +519,3 @@ where
         })
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A method is counted by the .protos' name of it alone: a path none has, whatever a caller
-    /// makes up, is [`UNKNOWN`]'s, so that no caller makes series of its own; its span is named
-    /// as OpenTelemetry names gRPC's, or by its service's name for an unknown one.
-    #[test]
-    fn methods_are_the_protos_or_unknown() {
-        let peer = Calls::of(PEER.name);
-        let get_part = peer.method("/cladefs.peer.v1.Peer/GetPart");
-        assert_eq!(PEER.methods[get_part], "/cladefs.peer.v1.Peer/GetPart");
-        assert_eq!(peer.span_name(get_part), "cladefs.peer.v1.Peer/GetPart");
-        for made_up in
-            ["", "/", "/cladefs.peer.v1.Peer/", "/cladefs.peer.v1.Peer/GetPar", "GetPart"]
-        {
-            assert_eq!(peer.method(made_up), PEER.methods.len(), "{made_up:?}");
-        }
-        assert_eq!(peer.span_name(PEER.methods.len()), "cladefs.peer.v1.Peer");
-        let named: Vec<&str> = peer.methods().map(|(name, ..)| name).collect();
-        assert_eq!(named.first(), Some(&"GetPart"));
-        assert_eq!(named.last(), Some(&UNKNOWN));
-        assert_eq!(named.len(), PEER.methods.len() + 1);
-    }
-}

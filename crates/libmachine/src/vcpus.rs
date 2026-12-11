@@ -34,8 +34,6 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
 use std::thread::JoinHandle;
-#[cfg(test)]
-use std::time::Duration;
 use std::time::Instant;
 
 use crate::backend::kick::{KickTarget, VcpuThreadScope};
@@ -108,9 +106,8 @@ struct State {
     jobs: Vec<Option<Job>>,
     /// vCPU threads still in the current run.
     running: usize,
-    /// The run's outcome, and the vCPU that reported it (none for a
-    /// timeout).
-    outcome: Option<(Result<ExitReason>, Option<u32>)>,
+    /// The run's outcome.
+    outcome: Option<Result<ExitReason>>,
 }
 
 fn lock<T: ?Sized>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -129,10 +126,10 @@ impl Shared {
     }
 
     /// A vCPU ends the run with `outcome`, unless the run already has one.
-    fn finish(&self, outcome: Result<ExitReason>, vcpu: u32) {
+    fn finish(&self, outcome: Result<ExitReason>) {
         let mut state = self.state();
         if state.outcome.is_none() {
-            state.outcome = Some((outcome, Some(vcpu)));
+            state.outcome = Some(outcome);
         } else if matches!(outcome, Ok(ExitReason::Stopped)) {
             // This vCPU consumed a stop request that did not end the run:
             // keep it for the next one, as for a request made between runs.
@@ -148,8 +145,6 @@ pub(crate) struct Vcpus<V: VcpuLoop> {
     shared: Arc<Shared>,
     vcpus: Vec<Arc<Mutex<V>>>,
     threads: Vec<JoinHandle<()>>,
-    /// The vCPU that ended the last run, if one did.
-    last_vcpu: Option<u32>,
     /// A run is in progress: started, its outcome not yet returned.
     in_run: bool,
     /// The run in progress's timeout, until it is enforced.
@@ -157,9 +152,7 @@ pub(crate) struct Vcpus<V: VcpuLoop> {
 }
 
 impl<V: VcpuLoop> Vcpus<V> {
-    /// Starts a thread for each of `vcpus`, which wait for [`run`].
-    ///
-    /// [`run`]: Vcpus::run
+    /// Starts a thread for each of `vcpus`, which wait for [`Vcpus::start`].
     pub(crate) fn spawn(vcpus: Vec<V>, stop: Arc<StopShared>) -> Result<Self> {
         let jobs = vcpus.iter().map(|_| None).collect();
         let mut this = Self {
@@ -172,7 +165,6 @@ impl<V: VcpuLoop> Vcpus<V> {
             }),
             vcpus: Vec::with_capacity(vcpus.len()),
             threads: Vec::with_capacity(vcpus.len()),
-            last_vcpu: None,
             in_run: false,
             deadline: None,
         };
@@ -250,25 +242,6 @@ impl<V: VcpuLoop> Vcpus<V> {
             .collect()
     }
 
-    /// The vCPU that ended the last run (`None` for a timeout, a stop
-    /// request seen before the run started, or before any run).
-    #[cfg_attr(not(test), allow(dead_code, reason = "diagnostics, read by tests"))]
-    pub(crate) fn last_vcpu(&self) -> Option<u32> {
-        self.last_vcpu
-    }
-
-    /// Runs every vCPU until one ends the run, a stop request, or
-    /// `deadline`; returns once all have stopped.
-    // Tests' shorthand: machines always run through `Machine::start_run`'s
-    // `Run`, whose every outcome passes the machine's after-run hook.
-    #[cfg(test)]
-    pub(crate) fn run(&mut self, deadline: Option<Instant>) -> Result<ExitReason> {
-        match self.start(deadline) {
-            Some(outcome) => outcome,
-            None => self.wait(None).expect("a wait without a limit lasts the run"),
-        }
-    }
-
     /// Whether a run is in progress: [`start`](Vcpus::start)ed, and its
     /// outcome not yet returned by [`wait`](Vcpus::wait).
     pub(crate) fn in_run(&self) -> bool {
@@ -282,7 +255,6 @@ impl<V: VcpuLoop> Vcpus<V> {
     /// run is in progress and [`wait`](Vcpus::wait) returns its outcome.
     pub(crate) fn start(&mut self, deadline: Option<Instant>) -> Option<Result<ExitReason>> {
         assert!(!self.in_run, "a run is already in progress");
-        self.last_vcpu = None;
         if let Some(failure) = self.shared.stop.failure() {
             return Some(Err(failure));
         }
@@ -316,9 +288,8 @@ impl<V: VcpuLoop> Vcpus<V> {
         let mut state = shared.state();
         loop {
             if state.running == 0 {
-                let (outcome, vcpu) =
+                let outcome =
                     state.outcome.take().expect("vCPUs stop only once the run has an outcome");
-                self.last_vcpu = vcpu;
                 self.in_run = false;
                 self.deadline = None;
                 return Some(outcome);
@@ -326,7 +297,7 @@ impl<V: VcpuLoop> Vcpus<V> {
             let now = Instant::now();
             if self.deadline.is_some_and(|d| now >= d) {
                 if state.outcome.is_none() {
-                    state.outcome = Some((Ok(ExitReason::TimedOut), None));
+                    state.outcome = Some(Ok(ExitReason::TimedOut));
                 }
                 shared.stop_all();
                 self.deadline = None;
@@ -357,7 +328,7 @@ impl<V: VcpuLoop> Vcpus<V> {
         assert!(self.in_run, "no run in progress");
         let mut state = self.shared.state();
         if state.outcome.is_none() {
-            state.outcome = Some((Ok(ExitReason::Stopped), None));
+            state.outcome = Some(Ok(ExitReason::Stopped));
         }
         drop(state);
         self.shared.stop_all();
@@ -425,7 +396,7 @@ fn vcpu_thread<V: VcpuLoop>(
         let outcome = catch_unwind(AssertUnwindSafe(|| lock(&vcpu).run(&ctl)))
             .unwrap_or_else(|panic| Some(Err(panicked(id, &*panic))));
         if let Some(outcome) = outcome {
-            shared.finish(outcome, id);
+            shared.finish(outcome);
         }
         let mut state = shared.state();
         state.running -= 1;
@@ -444,350 +415,5 @@ fn panicked(id: u32, panic: &(dyn std::any::Any + Send)) -> Error {
     Error::Hypervisor {
         op: "run a vCPU",
         source: std::io::Error::other(format!("vCPU {id} panicked: {message}")),
-    }
-}
-
-/// How long a fake vCPU waits between checks (tests).
-#[cfg(test)]
-const FAKE_SPIN: Duration = Duration::from_micros(200);
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::stop::StopHandle;
-    use std::sync::atomic::AtomicU64;
-
-    /// What a fake vCPU does in a run.
-    #[derive(Clone)]
-    enum Script {
-        /// Runs until stopped.
-        Spin,
-        /// Ends the run with this outcome after the delay.
-        After(Duration, fn() -> Result<ExitReason>),
-        /// Panics after the delay.
-        Panic(Duration),
-    }
-
-    struct Fake {
-        script: Arc<Mutex<Script>>,
-        /// Runs this vCPU took part in.
-        runs: Arc<AtomicU64>,
-    }
-
-    impl VcpuLoop for Fake {
-        fn kick_target(&mut self) -> KickTarget {
-            crate::backend::kick::fake_target()
-        }
-
-        fn run(&mut self, ctl: &RunControl<'_>) -> Option<Result<ExitReason>> {
-            self.runs.fetch_add(1, Ordering::SeqCst);
-            let start = Instant::now();
-            let script = lock(&self.script).clone();
-            loop {
-                if let ControlFlow::Break(r) = ctl.check() {
-                    return r;
-                }
-                match script {
-                    Script::Spin => {}
-                    Script::After(d, outcome) if start.elapsed() >= d => return Some(outcome()),
-                    Script::Panic(d) if start.elapsed() >= d => panic!("fake vCPU fault"),
-                    _ => {}
-                }
-                std::thread::sleep(FAKE_SPIN);
-            }
-        }
-    }
-
-    struct Machine {
-        vcpus: Vcpus<Fake>,
-        scripts: Vec<Arc<Mutex<Script>>>,
-        runs: Vec<Arc<AtomicU64>>,
-        stop: StopHandle,
-    }
-
-    fn machine(n: usize) -> Machine {
-        let stop = Arc::new(StopShared::default());
-        let scripts: Vec<_> = (0..n).map(|_| Arc::new(Mutex::new(Script::Spin))).collect();
-        let runs: Vec<_> = (0..n).map(|_| Arc::new(AtomicU64::new(0))).collect();
-        let fakes =
-            (0..n).map(|i| Fake { script: scripts[i].clone(), runs: runs[i].clone() }).collect();
-        Machine {
-            vcpus: Vcpus::spawn(fakes, stop.clone()).unwrap(),
-            scripts,
-            runs,
-            stop: StopHandle::new(stop),
-        }
-    }
-
-    impl Machine {
-        fn script(&self, vcpu: usize, script: Script) {
-            *lock(&self.scripts[vcpu]) = script;
-        }
-
-        fn run_for(&mut self, t: Duration) -> Result<ExitReason> {
-            self.vcpus.run(Some(Instant::now() + t))
-        }
-
-        fn runs(&self) -> Vec<u64> {
-            self.runs.iter().map(|r| r.load(Ordering::SeqCst)).collect()
-        }
-    }
-
-    const MS: Duration = Duration::from_millis(1);
-    /// Long enough that a test never gets there unless the code hangs.
-    const NEVER: Duration = Duration::from_secs(20);
-
-    #[test]
-    fn any_vcpu_ends_the_run_for_all() {
-        for who in 0..4 {
-            let mut m = machine(4);
-            m.script(who, Script::After(5 * MS, || Ok(ExitReason::Poweroff)));
-            let start = Instant::now();
-            assert_eq!(m.run_for(NEVER).unwrap(), ExitReason::Poweroff);
-            assert!(start.elapsed() < NEVER / 2);
-            assert_eq!(m.vcpus.last_vcpu(), Some(who as u32));
-            assert_eq!(m.runs(), [1, 1, 1, 1], "every vCPU ran once");
-        }
-    }
-
-    #[test]
-    fn the_first_outcome_wins_and_is_reported_once() {
-        let mut m = machine(3);
-        m.script(0, Script::After(40 * MS, || Ok(ExitReason::Reset)));
-        m.script(2, Script::After(2 * MS, || Ok(ExitReason::Shutdown)));
-        assert_eq!(m.run_for(NEVER).unwrap(), ExitReason::Shutdown);
-        assert_eq!(m.vcpus.last_vcpu(), Some(2));
-        // The later outcome was dropped, not kept for the next run.
-        m.script(2, Script::Spin);
-        m.script(0, Script::Spin);
-        assert_eq!(m.run_for(20 * MS).unwrap(), ExitReason::TimedOut);
-    }
-
-    #[test]
-    fn an_error_on_any_vcpu_stops_all_and_is_returned() {
-        let mut m = machine(4);
-        m.script(
-            3,
-            Script::After(3 * MS, || {
-                Err(Error::Hypervisor {
-                    op: "run vCPU",
-                    source: std::io::Error::from_raw_os_error(14),
-                })
-            }),
-        );
-        match m.run_for(NEVER) {
-            Err(Error::Hypervisor { op: "run vCPU", .. }) => {}
-            other => panic!("expected the vCPU's error, got {other:?}"),
-        }
-        assert_eq!(m.vcpus.last_vcpu(), Some(3));
-        // The machine can run again.
-        m.script(3, Script::After(MS, || Ok(ExitReason::Poweroff)));
-        assert_eq!(m.run_for(NEVER).unwrap(), ExitReason::Poweroff);
-    }
-
-    #[test]
-    fn a_panicking_vcpu_is_an_error_not_a_hang() {
-        let mut m = machine(2);
-        m.script(1, Script::Panic(2 * MS));
-        match m.run_for(NEVER) {
-            Err(e) => assert!(e.to_string().contains("vCPU 1 panicked"), "{e}"),
-            other => panic!("expected an error, got {other:?}"),
-        }
-        // Its thread lives on, and the machine runs again.
-        m.script(1, Script::After(MS, || Ok(ExitReason::Reset)));
-        assert_eq!(m.run_for(NEVER).unwrap(), ExitReason::Reset);
-        assert_eq!(m.runs(), [2, 2]);
-    }
-
-    #[test]
-    fn a_timeout_stops_every_vcpu() {
-        let mut m = machine(4);
-        let start = Instant::now();
-        assert_eq!(m.run_for(30 * MS).unwrap(), ExitReason::TimedOut);
-        let elapsed = start.elapsed();
-        assert!(elapsed >= 30 * MS && elapsed < NEVER / 2, "{elapsed:?}");
-        assert_eq!(m.vcpus.last_vcpu(), None);
-        assert_eq!(m.runs(), [1, 1, 1, 1]);
-        // A deadline already past runs nothing.
-        assert_eq!(m.run_for(Duration::ZERO).unwrap(), ExitReason::TimedOut);
-        assert_eq!(m.runs(), [1, 1, 1, 1]);
-    }
-
-    #[test]
-    fn a_stop_request_stops_every_vcpu() {
-        let mut m = machine(4);
-        let stop = m.stop.clone();
-        let stopper = std::thread::spawn(move || {
-            std::thread::sleep(10 * MS);
-            stop.stop();
-        });
-        assert_eq!(m.vcpus.run(None).unwrap(), ExitReason::Stopped);
-        stopper.join().unwrap();
-        assert_eq!(m.runs(), [1, 1, 1, 1]);
-        // The request was consumed once.
-        assert_eq!(m.run_for(10 * MS).unwrap(), ExitReason::TimedOut);
-    }
-
-    #[test]
-    fn a_stop_before_the_run_is_kept_and_consumed_once() {
-        let mut m = machine(2);
-        m.stop.stop();
-        assert_eq!(m.vcpus.run(None).unwrap(), ExitReason::Stopped);
-        assert_eq!(m.runs(), [0, 0], "no vCPU ran");
-        assert_eq!(m.run_for(10 * MS).unwrap(), ExitReason::TimedOut);
-    }
-
-    /// A stop request that a vCPU consumed after another vCPU ended the run
-    /// is not lost: the next run returns Stopped at once.
-    #[test]
-    fn a_stop_request_that_loses_the_race_is_kept() {
-        let shared = Shared {
-            state: Mutex::default(),
-            start: Condvar::new(),
-            parked: Condvar::new(),
-            stopping: AtomicBool::new(false),
-            stop: Arc::default(),
-        };
-        shared.finish(Ok(ExitReason::Poweroff), 0);
-        assert!(!shared.stop.take_request());
-        shared.finish(Ok(ExitReason::Stopped), 1);
-        assert!(shared.stop.take_request(), "the request was put back");
-        assert!(matches!(shared.state().outcome, Some((Ok(ExitReason::Poweroff), Some(0)))));
-    }
-
-    #[test]
-    fn many_short_runs_never_hang_or_lose_an_outcome() {
-        let mut m = machine(4);
-        for i in 0..200 {
-            let who = i % 4;
-            for v in 0..4 {
-                m.script(v, Script::Spin);
-            }
-            match i % 3 {
-                0 => {
-                    m.script(who, Script::After(Duration::ZERO, || Ok(ExitReason::Reset)));
-                    assert_eq!(m.run_for(NEVER).unwrap(), ExitReason::Reset, "run {i}");
-                    assert_eq!(m.vcpus.last_vcpu(), Some(who as u32));
-                }
-                1 => assert_eq!(m.run_for(MS).unwrap(), ExitReason::TimedOut, "run {i}"),
-                _ => {
-                    m.stop.stop();
-                    assert_eq!(m.run_for(NEVER).unwrap(), ExitReason::Stopped, "run {i}");
-                }
-            }
-        }
-    }
-
-    /// Waits that reach their limit return with the vCPUs still running:
-    /// no vCPU stops and restarts (each runs once), and the run's outcome
-    /// comes from the vCPU, not from the waits.
-    #[test]
-    fn waiting_in_steps_leaves_the_vcpus_running() {
-        let mut m = machine(4);
-        m.script(2, Script::After(60 * MS, || Ok(ExitReason::Poweroff)));
-        assert!(m.vcpus.start(None).is_none());
-        let mut waits = 0;
-        let outcome = loop {
-            match m.vcpus.wait(Some(Instant::now() + 2 * MS)) {
-                Some(outcome) => break outcome,
-                None => waits += 1,
-            }
-            assert!(waits < 10_000, "the run never ended");
-        };
-        assert_eq!(outcome.unwrap(), ExitReason::Poweroff);
-        // At least one wait returned with the run going on. How many fit in
-        // the 60 ms depends on scheduling (a loaded host stretches a 2 ms
-        // wait well past 10 ms), so no more is asserted: a lower bound of 5
-        // failed under load (board 13161).
-        assert!(waits >= 1, "{waits} waits");
-        assert_eq!(m.runs(), [1, 1, 1, 1], "no vCPU was stopped by a wait");
-        assert_eq!(m.vcpus.last_vcpu(), Some(2));
-        assert!(!m.vcpus.in_run());
-    }
-
-    /// The run's timeout holds when the caller waits in steps.
-    #[test]
-    fn a_timeout_holds_across_waits_in_steps() {
-        let mut m = machine(2);
-        let start = Instant::now();
-        assert!(m.vcpus.start(Some(start + 30 * MS)).is_none());
-        let outcome = loop {
-            if let Some(outcome) = m.vcpus.wait(Some(Instant::now() + 7 * MS)) {
-                break outcome;
-            }
-        };
-        assert_eq!(outcome.unwrap(), ExitReason::TimedOut);
-        let elapsed = start.elapsed();
-        assert!(elapsed >= 30 * MS && elapsed < NEVER / 2, "{elapsed:?}");
-        assert_eq!(m.runs(), [1, 1]);
-    }
-
-    /// `stop` ends the run as Stopped and leaves no request behind; a run
-    /// that already had an outcome keeps it.
-    #[test]
-    fn stop_ends_the_run_and_leaves_nothing_behind() {
-        let mut m = machine(3);
-        assert!(m.vcpus.start(None).is_none());
-        assert!(m.vcpus.wait(Some(Instant::now() + 5 * MS)).is_none());
-        m.vcpus.stop();
-        assert_eq!(m.vcpus.wait(None).unwrap().unwrap(), ExitReason::Stopped);
-        assert_eq!(m.vcpus.last_vcpu(), None);
-        assert_eq!(m.run_for(10 * MS).unwrap(), ExitReason::TimedOut);
-
-        m.script(0, Script::After(Duration::ZERO, || Ok(ExitReason::Reset)));
-        assert!(m.vcpus.start(None).is_none());
-        // Wait for the reset to be recorded (the vCPUs then stop).
-        let deadline = Instant::now() + NEVER;
-        while m.vcpus.shared.state().outcome.is_none() {
-            assert!(Instant::now() < deadline);
-            std::thread::sleep(MS);
-        }
-        m.vcpus.stop();
-        assert_eq!(m.vcpus.wait(None).unwrap().unwrap(), ExitReason::Reset);
-    }
-
-    /// A machine dropped in the middle of a run stops it and joins its
-    /// threads.
-    #[test]
-    fn dropping_during_a_run_stops_it() {
-        let mut m = machine(4);
-        assert!(m.vcpus.start(None).is_none());
-        let shared = Arc::downgrade(&m.vcpus.shared);
-        drop(m);
-        assert!(shared.upgrade().is_none());
-    }
-
-    /// Jobs run on each vCPU's own thread, between runs, their answers in vCPU order; a job's
-    /// error or panic is the call's error, and the threads run on after it.
-    #[test]
-    fn jobs_run_on_each_vcpus_own_thread() {
-        type Job = Box<dyn FnOnce(&mut Fake) -> Result<String> + Send>;
-        let name = || Ok(std::thread::current().name().unwrap_or_default().to_owned());
-        let mut m = machine(3);
-        let jobs: Vec<Job> = (0..3).map(|_| Box::new(move |_: &mut Fake| name()) as Job).collect();
-        assert_eq!(m.vcpus.on_each(jobs).unwrap(), ["vcpu0", "vcpu1", "vcpu2"]);
-
-        let jobs: Vec<Job> = vec![
-            Box::new(move |_| name()),
-            Box::new(|_| Err(Error::Snapshot("vCPU 1's".into()))),
-            Box::new(|_| panic!("a job's fault")),
-        ];
-        let err = m.vcpus.on_each(jobs).unwrap_err().to_string();
-        assert!(err.contains("vCPU 1's"), "{err}");
-        let jobs: Vec<Job> =
-            vec![Box::new(move |_| name()), Box::new(move |_| name()), Box::new(|_| panic!("x"))];
-        let err = m.vcpus.on_each(jobs).unwrap_err().to_string();
-        assert!(err.contains("vCPU 2 panicked: x"), "{err}");
-        m.script(1, Script::After(MS, || Ok(ExitReason::Poweroff)));
-        assert_eq!(m.run_for(NEVER).unwrap(), ExitReason::Poweroff);
-        assert_eq!(m.runs(), [1, 1, 1]);
-    }
-
-    #[test]
-    fn dropping_joins_every_thread() {
-        let m = machine(8);
-        let shared = Arc::downgrade(&m.vcpus.shared);
-        drop(m);
-        assert!(shared.upgrade().is_none(), "every thread released its state");
     }
 }

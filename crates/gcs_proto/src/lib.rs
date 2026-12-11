@@ -10,14 +10,6 @@
 #![allow(clippy::all, missing_docs, rustdoc::all)]
 
 pub mod google {
-    pub mod api {
-        tonic::include_proto!("google.api");
-    }
-    pub mod iam {
-        pub mod v1 {
-            tonic::include_proto!("google.iam.v1");
-        }
-    }
     pub mod rpc {
         tonic::include_proto!("google.rpc");
     }
@@ -25,8 +17,5 @@ pub mod google {
         pub mod v2 {
             tonic::include_proto!("google.storage.v2");
         }
-    }
-    pub mod r#type {
-        tonic::include_proto!("google.r#type");
     }
 }

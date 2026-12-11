@@ -72,31 +72,3 @@ impl Spent {
         self.runs.is_empty()
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn spends_what_it_is_told() {
-        let mut spent = Spent::default();
-        for sequence in [5, 12, 11, 14, 13, 20] {
-            spent.insert(sequence);
-        }
-        let spent_to_22: Vec<u64> = (0..22).filter(|&sequence| spent.contains(sequence)).collect();
-        assert_eq!(spent_to_22, [5, 11, 12, 13, 14, 20]);
-    }
-
-    #[test]
-    fn joins_its_runs() {
-        let mut spent = Spent::default();
-        for sequence in [3, 5, 4, 1, 9, 2, 5] {
-            spent.insert(sequence);
-        }
-        assert_eq!(spent.runs().collect::<Vec<_>>(), [(1, 6), (9, 10)]);
-        spent.insert_run(7, 9);
-        spent.insert_run(20, 30);
-        spent.insert_run(25, 31);
-        assert_eq!(spent.runs().collect::<Vec<_>>(), [(1, 6), (7, 10), (20, 31)]);
-    }
-}

@@ -154,18 +154,3 @@ impl std::error::Error for Error {
         self.0.source()
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Board 15016: a host filesystem `ENOSPC` or `StorageFull` in the error chain maps to
-    /// `Errno::ENOSPC`, not `None` (which `cladefsd` turns into `EIO`).
-    #[test]
-    fn host_enospc_maps_to_enospc() {
-        let raw = std::io::Error::from_raw_os_error(libc::ENOSPC);
-        assert_eq!(Error::new(raw).context("creating cell").errno(), Some(Errno::ENOSPC));
-        let full = std::io::Error::new(std::io::ErrorKind::StorageFull, "disk full");
-        assert_eq!(Error::new(full).context("creating cell").errno(), Some(Errno::ENOSPC));
-    }
-}

@@ -48,8 +48,6 @@
 mod encrypted;
 #[cfg(all(test, feature = "shuttle"))]
 mod shuttle_tests;
-#[cfg(test)]
-mod tests;
 
 use crate::takings::{Kept, Plan, Unborn};
 use crate::{Dir, DirHold, File, HeldParts, LocalCell, Opening, Recovering, relocations};

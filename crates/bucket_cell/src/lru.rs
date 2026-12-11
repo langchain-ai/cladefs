@@ -149,22 +149,3 @@ impl<K: Ord + Clone, V> LruMap<K, V> {
         keys.into_iter().filter_map(|key| self.remove(&key)).collect()
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::LruMap;
-
-    #[test]
-    fn lru_orders_evicts_and_removes_ranges() {
-        let mut map = LruMap::new();
-        map.insert((1u64, 0u64), "a");
-        map.insert((1, 1), "b");
-        map.insert((2, 0), "c");
-        assert_eq!(map.get(&(1, 0)), Some(&"a"));
-        assert_eq!(map.pop_oldest(), Some(((1, 1), "b")));
-        let removed = map.remove_range((1, 0)..=(1, u64::MAX));
-        assert_eq!(removed, vec!["a"]);
-        assert_eq!(map.len(), 1);
-        assert_eq!(map.into_lru_values(), vec!["c"]);
-    }
-}

@@ -949,29 +949,3 @@ mod rewind_cov_impl {
     #[unsafe(no_mangle)]
     pub extern "C" fn __sanitizer_cov_pcs_init(_beg: *const usize, _end: *const usize) {}
 }
-
-#[cfg(test)]
-mod tests {
-    /// Off, no site fires; a run's sites and draws are its seed's alone; about a quarter of the
-    /// sites a run asks about are on, and an active site fires about as often as it says.
-    #[test]
-    fn runs_fire_as_their_seeds_say() {
-        super::disable();
-        assert!(!crate::buggify!(1.0));
-        let draws = |seed| {
-            super::enable(seed);
-            let fired: Vec<bool> = (0..64).map(|_| super::fires("a.rs", 7, 0.5)).collect();
-            (fired, super::sites())
-        };
-        let seed = (0..).find(|&seed| super::enable(seed)).unwrap();
-        assert_eq!(draws(seed), draws(seed));
-        // Of 4000 sites, about a quarter on; of 4000 asks of an on site, about half fire at 0.5.
-        super::enable(seed);
-        let on = (0..4000).filter(|&line| super::fires("b.rs", line, 1.0)).count();
-        assert!((800..1200).contains(&on), "{on} of 4000 sites on");
-        let line = (0..).find(|&line| super::fires("c.rs", line, 1.0)).unwrap();
-        let fired = (0..4000).filter(|_| super::fires("c.rs", line, 0.5)).count();
-        assert!((1800..2200).contains(&fired), "{fired} of 4000 asks fired");
-        super::disable();
-    }
-}

@@ -389,114 +389,11 @@ fn range(len: usize, offset: i64, limit: i64) -> Result<std::ops::Range<usize>, 
 
 type Answers<T> = Pin<Box<dyn futures::Stream<Item = Result<T, Status>> + Send + 'static>>;
 
-/// What a call it doesn't serve is answered.
-fn unserved(call: &str) -> Status {
-    Status::unimplemented(format!("{call}: not served in memory"))
-}
-
 #[tonic::async_trait]
 impl Storage for Service {
     type ReadObjectStream = Answers<v2::ReadObjectResponse>;
     type BidiReadObjectStream = Answers<v2::BidiReadObjectResponse>;
     type BidiWriteObjectStream = Answers<v2::BidiWriteObjectResponse>;
-
-    async fn delete_bucket(
-        &self,
-        _: Request<v2::DeleteBucketRequest>,
-    ) -> Result<Response<()>, Status> {
-        Err(unserved("delete_bucket"))
-    }
-
-    async fn create_bucket(
-        &self,
-        _: Request<v2::CreateBucketRequest>,
-    ) -> Result<Response<v2::Bucket>, Status> {
-        Err(unserved("create_bucket"))
-    }
-
-    async fn list_buckets(
-        &self,
-        _: Request<v2::ListBucketsRequest>,
-    ) -> Result<Response<v2::ListBucketsResponse>, Status> {
-        Err(unserved("list_buckets"))
-    }
-
-    async fn lock_bucket_retention_policy(
-        &self,
-        _: Request<v2::LockBucketRetentionPolicyRequest>,
-    ) -> Result<Response<v2::Bucket>, Status> {
-        Err(unserved("lock_bucket_retention_policy"))
-    }
-
-    async fn get_iam_policy(
-        &self,
-        _: Request<gcs_proto::google::iam::v1::GetIamPolicyRequest>,
-    ) -> Result<Response<gcs_proto::google::iam::v1::Policy>, Status> {
-        Err(unserved("get_iam_policy"))
-    }
-
-    async fn set_iam_policy(
-        &self,
-        _: Request<gcs_proto::google::iam::v1::SetIamPolicyRequest>,
-    ) -> Result<Response<gcs_proto::google::iam::v1::Policy>, Status> {
-        Err(unserved("set_iam_policy"))
-    }
-
-    async fn test_iam_permissions(
-        &self,
-        _: Request<gcs_proto::google::iam::v1::TestIamPermissionsRequest>,
-    ) -> Result<Response<gcs_proto::google::iam::v1::TestIamPermissionsResponse>, Status> {
-        Err(unserved("test_iam_permissions"))
-    }
-
-    async fn update_bucket(
-        &self,
-        _: Request<v2::UpdateBucketRequest>,
-    ) -> Result<Response<v2::Bucket>, Status> {
-        Err(unserved("update_bucket"))
-    }
-
-    async fn compose_object(
-        &self,
-        _: Request<v2::ComposeObjectRequest>,
-    ) -> Result<Response<v2::Object>, Status> {
-        Err(unserved("compose_object"))
-    }
-
-    async fn restore_object(
-        &self,
-        _: Request<v2::RestoreObjectRequest>,
-    ) -> Result<Response<v2::Object>, Status> {
-        Err(unserved("restore_object"))
-    }
-
-    async fn cancel_resumable_write(
-        &self,
-        _: Request<v2::CancelResumableWriteRequest>,
-    ) -> Result<Response<v2::CancelResumableWriteResponse>, Status> {
-        Err(unserved("cancel_resumable_write"))
-    }
-
-    async fn update_object(
-        &self,
-        _: Request<v2::UpdateObjectRequest>,
-    ) -> Result<Response<v2::Object>, Status> {
-        Err(unserved("update_object"))
-    }
-
-    async fn start_resumable_write(
-        &self,
-        _: Request<v2::StartResumableWriteRequest>,
-    ) -> Result<Response<v2::StartResumableWriteResponse>, Status> {
-        Err(unserved("start_resumable_write"))
-    }
-
-    async fn query_write_status(
-        &self,
-        _: Request<v2::QueryWriteStatusRequest>,
-    ) -> Result<Response<v2::QueryWriteStatusResponse>, Status> {
-        Err(unserved("query_write_status"))
-    }
 
     async fn move_object(
         &self,
@@ -533,13 +430,6 @@ impl Storage for Service {
             Ok(object)
         });
         fated(fate, moved).map(Response::new)
-    }
-
-    async fn write_object(
-        &self,
-        _: Request<Streaming<v2::WriteObjectRequest>>,
-    ) -> Result<Response<v2::WriteObjectResponse>, Status> {
-        Err(Status::unimplemented("write_object: cladefs writes by BidiWriteObject"))
     }
 
     async fn get_bucket(

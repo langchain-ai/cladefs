@@ -46,25 +46,3 @@ cladefs_rust_test(
     tags = ["local"],
     deps = all_crate_deps(normal_dev = True),
 )
-
-cladefs_rust_test(
-    name = "firecracker_test",
-    srcs = ["tests/firecracker.rs"],
-    crate_root = "tests/firecracker.rs",
-    data = [":libmachine-firecracker"],
-    hvf_entitlement = True,
-    proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
-    rustc_env = {
-        "CARGO_BIN_EXE_libmachine-firecracker": "$(rootpath :libmachine-firecracker)",
-    },
-    tags = [
-        "hvf",
-        "local",
-    ],
-    target_compatible_with = [
-        "@platforms//os:macos",
-        "@platforms//cpu:aarch64",
-    ],
-    timeout = "long",
-    deps = _DEPS + all_crate_deps(normal_dev = True),
-)

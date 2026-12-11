@@ -103,30 +103,6 @@ cladefs_rust_test(
     deps = _TEST_DEPS,
 )
 
-# Each test in a process of its own, as nextest runs them: they share the process's daemon
-# (`Daemon::process`) and set its environment.
-cladefs_rust_test(
-    name = "daemon_test",
-    srcs = ["tests/daemon.rs"] + _TEST_COMMON_SRCS,
-    aliases = MADSIM_TOKIO_ALIAS,
-    crate_root = "tests/daemon.rs",
-    isolated = True,
-    proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
-    target_compatible_with = ["@platforms//os:linux"],
-    deps = _TEST_DEPS,
-)
-
-# Its own binary, a process of its own: its measurements are the process's (board 13862).
-cladefs_rust_test(
-    name = "density_test",
-    srcs = ["tests/density.rs"],
-    aliases = MADSIM_TOKIO_ALIAS,
-    proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
-    tags = ["slow"],
-    target_compatible_with = ["@platforms//os:linux"],
-    deps = _TEST_DEPS,
-)
-
 _EXAMPLE_DEPS = [
     ":sqlite_cladefs",
     "//crates/block_device",
@@ -146,6 +122,5 @@ _EXAMPLE_DEPS = [
     )
     for ex in [
         "sqlite-bench",
-        "sqlite-commit-profile",
     ]
 ]

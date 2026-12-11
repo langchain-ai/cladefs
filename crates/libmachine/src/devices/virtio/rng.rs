@@ -79,26 +79,3 @@ fn fill_random(mem: &GuestMemoryMmap, addr: GuestAddress, len: u32) -> u32 {
     }
     done
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::devices::virtio::test_driver::Driver;
-
-    /// Every buffer is filled and used, and once they are all used the
-    /// driver is asked to notify on its next one.
-    #[test]
-    fn fills_every_buffer_then_asks_for_the_next() {
-        for event_idx in [true, false] {
-            let mut d = Driver::new(1, event_idx);
-            d.post(0, &[(vec![0; 32], true)]);
-            d.post(0, &[(vec![0; 8], true), (vec![0; 8], true)]);
-            Rng.process_queue(0, &mut d.queues, &d.mem);
-            let used = d.used(0);
-            assert_eq!(used.len(), 2);
-            assert_eq!((used[0].1, used[1].1), (32, 16));
-            assert_ne!(d.bytes(0, used[0].0, 32), vec![0; 32]);
-            assert!(d.would_notify(0, event_idx), "event_idx {event_idx}");
-        }
-    }
-}

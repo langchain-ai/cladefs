@@ -19,27 +19,20 @@ slow-timeout = { period = "15s", terminate-after = 4 }
 default-filter = """
 not (
     (package(local_cell) & test(/^sim::/))
-    | (package(cladefs_core) & test(/^bucket::(fork_faults|restore_faults|write_budgets)::/))
+    | (package(cladefs_core) & test(/^bucket::write_budgets::/))
     | binary_id(local_cell::crash)
-    | binary_id(local_cell::hot_path)
-    | binary_id(local_cell::reserve)
     | binary_id(cladefs::migration)
-    | (binary_id(block_device::model) & test(=a_block_device_keeps_what_its_flushes_made_through_every_operation))
     | (binary_id(cladefs::cas) & test(=large_blob_past_48mib_streams_peer_first_and_from_bucket))
     | (package(bucket_cell) & (
-        test(=object_bucket::tests::gcs_buckets_conform)
-        | test(=object_bucket::tests::mirrors_dying_at_each_step_leave_nothing_needed_gone)))
+        test(=object_bucket::tests::gcs_buckets_conform)))
     | (package(cladefs_core) & (
         test(=open_cell::tests::serves_whatever_a_guest_asks)))
     | (binary_id(cladefs::cells) & test(=forks_and_takes_cells))
     | (binary_id(cladefs::cladefsctl) & test(=cells_open_elsewhere_are_left_alone_through_the_daemon))
     | (package(cladefsd) & (
         test(/^tests::transient::/)
-        | test(=cas::tests::packs_hold_no_more_blobs_than_a_table_may)
-        | test(=tests::whatever_a_vm_process_says_harms_no_other)
         | test(=tests::hostile::page_ins_in_flight_are_bounded)
         | test(=tests::hostile::a_compromised_vm_process_harms_no_tenant_beside_it)
-        | test(=tests::window_mappings_are_answered_beside_the_stream_data_in_flight)
         | test(=tests::hostile::mappings_asked_for_past_the_credit_let_their_vm_process_go)
         | test(=tests::hostile::what_requests_hold_is_within_the_credit)
         | test(=tests::hostile::a_cell_filling_every_open_file_kind_stays_within_cell_open_files)))
@@ -50,13 +43,10 @@ not (
     | (binary_id(cladefs::handover) & test(=cells_open_whole_in_another_process_once_their_vm_goes))
     | (package(extent_frame) & test(=tests::objects_of_raw_files_sectors_read_under_their_key_alone))
     | (package(local_cell) & (
-        test(/^cell::ephemeral::tests::(random_|openings_and_closings_)/)
-        | test(=host::tests::tombstoned_dir_parent_sync_failure_reports_local_removal_and_clears_left_unmade)
-        | test(=upload::encrypted::encrypted_cells_frame_in_place_writing_what_clear_cells_write)
+        test(=upload::encrypted::encrypted_cells_frame_in_place_writing_what_clear_cells_write)
         | test(=upload::encrypted::encrypted_cells_hold_parts_packed_ahead_and_encrypt_them_framing)
         | test(=upload::encrypted::encrypted_cells_raw_files_and_logs_hold_no_plaintext)
         | test(=upload::encrypted::segments_framed_in_place_encrypted_recover_from_crashes)))
-    | binary_id(sqlite_cladefs::density)
     | (binary_id(sqlite_cladefs::sqlite) & (
         test(=a_database_opens_as_it_was_closed_after_every_kind_of_transaction)
         | test(=mapped_reads_follow_commits)))

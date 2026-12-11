@@ -121,18 +121,6 @@ impl Driver {
         out
     }
 
-    /// The first `len` bytes of the buffer posted at `head` on queue `q`.
-    pub(crate) fn bytes(&self, q: usize, head: u16, len: u32) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        for &(addr, size) in &self.buffers[q][usize::from(head)] {
-            let mut b = vec![0; size as usize];
-            self.mem.read_slice(&mut b, GuestAddress(addr)).unwrap();
-            bytes.extend(b);
-        }
-        bytes.truncate(len as usize);
-        bytes
-    }
-
     /// EVENT_IDX's avail event index for queue `q`: the driver notifies
     /// when its avail index passes it.
     pub(crate) fn avail_event(&self, q: usize) -> u16 {
@@ -144,16 +132,5 @@ impl Driver {
     pub(crate) fn used_flags(&self, q: usize) -> u16 {
         let at = Self::ring_base(q) + 0x2000;
         self.mem.read_obj(GuestAddress(at)).unwrap()
-    }
-
-    /// Whether the driver would notify queue `q` on posting its next
-    /// buffer, as Linux's virtqueue_kick_prepare decides.
-    pub(crate) fn would_notify(&self, q: usize, event_idx: bool) -> bool {
-        if event_idx {
-            // vring_need_event(event, new, old) with new = old + 1.
-            self.avail_event(q) == self.avail_idx[q]
-        } else {
-            self.used_flags(q) & 1 == 0
-        }
     }
 }

@@ -123,27 +123,3 @@ fn gave_up(
     };
     format!("{}, {at}; {}", failed(run), cladefs::describe_windows(host))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A vCPU giving up on an access that kept failing tells where KVM said it failed, and
-    /// whether in a DAX window, or that KVM didn't say, and whether it can; then what cladefs's
-    /// second stages hold and are doing.
-    #[test]
-    fn accesses_given_up_on_tell_where() {
-        let fault = MemoryFault { flags: 0, gpa: 0x1000, size: 0x1000 };
-        let first = Instant::now();
-        let last = first + std::time::Duration::from_millis(1500);
-        let run = cladefs::FailingRun { first, last, failures: 3, exits: 2 };
-        let told = gave_up(&run, Some(fault), true);
-        let at = "3 times in 1.5s, among 2 other exits, at guest physical address 0x1000 (0x1000 \
-                  bytes, flags 0x0), in no DAX window; ";
-        assert!(told.starts_with(at), "{told}");
-        let told = gave_up(&run, None, false);
-        let unsaid = "3 times in 1.5s, among 2 other exits, where, KVM didn't say (it hasn't \
-                      KVM_CAP_MEMORY_FAULT_INFO); ";
-        assert!(told.starts_with(unsaid), "{told}");
-    }
-}

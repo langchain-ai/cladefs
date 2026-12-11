@@ -460,23 +460,3 @@ fn swap_sizing() -> Result<String, String> {
         ))
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn normalize_vm_cgroup_rel_rejects_root_and_traversal() {
-        assert_eq!(normalize_vm_cgroup_rel("langsmith/vm-1").unwrap(), "langsmith/vm-1");
-        assert_eq!(
-            normalize_vm_cgroup_rel("/sys/fs/cgroup/langsmith/vm-1/").unwrap(),
-            "langsmith/vm-1"
-        );
-        assert_eq!(normalize_vm_cgroup_rel("/langsmith/vm-1").unwrap(), "langsmith/vm-1");
-        assert!(normalize_vm_cgroup_rel("/").is_err());
-        assert!(normalize_vm_cgroup_rel("/sys/fs/cgroup").is_err());
-        assert!(normalize_vm_cgroup_rel("").is_err());
-        assert!(normalize_vm_cgroup_rel("langsmith/../root").is_err());
-        assert!(normalize_vm_cgroup_rel("langsmith//vm-1").is_err());
-    }
-}

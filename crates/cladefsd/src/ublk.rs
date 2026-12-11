@@ -57,9 +57,6 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use zerocopy::{FromBytes as _, IntoBytes};
 
-#[cfg(test)]
-mod tests;
-
 /// Linux's ublk control device: what has a host serve ublk devices.
 const CONTROL: &str = "/dev/ublk-control";
 

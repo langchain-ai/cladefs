@@ -13,11 +13,8 @@ py_library(
         "fake_cargo_mutants.py",
         "fake_container_engine.py",
         "fake_flock.py",
-        "fake_hotbed.py",
         "fake_nextest.py",
-        "fake_sysfs.py",
         "script.py",
-        "test_ab_rounds.py",
         "test_guest_tags.py",
     ],
     imports = ["."],
@@ -26,7 +23,6 @@ py_library(
 _COMMON_DATA = [
     "//:Cargo.lock",
     "//:Cargo.toml",
-    "//profiles:all_profiles",
     "//scripts:all_scripts",
 ]
 
@@ -35,7 +31,6 @@ _RUST_TOOL_TESTS = {
     "test_build_stamp.py": [
         "//crates/cladefs_core:build/stamp.rs",
     ],
-    "test_linux_host.py": [],
 }
 
 _PY_TESTS = glob(

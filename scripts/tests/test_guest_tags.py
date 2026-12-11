@@ -32,7 +32,7 @@ def named():
 
 class GuestTags(unittest.TestCase):
     def test_lib_rs_declares_the_suites(self):
-        self.assertGreaterEqual(len(tags()), 6)
+        self.assertGreaterEqual(len(tags()), 3)
         self.assertIn("e2e", tags())
 
     def test_every_suite_named_is_one(self):

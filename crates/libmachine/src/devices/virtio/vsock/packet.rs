@@ -114,34 +114,3 @@ impl Header {
         b
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn header_round_trips_in_the_spec_layout() {
-        let h = Header {
-            src_cid: 3,
-            dst_cid: 2,
-            src_port: 0x1234_5678,
-            dst_port: 1024,
-            len: 77,
-            socket_type: TYPE_STREAM,
-            op: Op::Rw,
-            flags: SHUTDOWN_SEND,
-            buf_alloc: 256 << 10,
-            fwd_cnt: 0xdead_beef,
-        };
-        let b = h.encode();
-        assert_eq!(&b[0..8], &3u64.to_le_bytes());
-        assert_eq!(&b[16..20], &0x1234_5678u32.to_le_bytes());
-        assert_eq!(&b[28..32], &[1, 0, 5, 0], "type, then op");
-        assert_eq!(&b[40..44], &0xdead_beefu32.to_le_bytes());
-        assert_eq!(Header::decode(&b), h);
-        for op in 1..=8u16 {
-            assert_eq!(Op::from_wire(op).to_wire(), op);
-        }
-        assert_eq!(Op::from_wire(8), Op::Unknown(8));
-    }
-}

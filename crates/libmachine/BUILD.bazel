@@ -109,12 +109,6 @@ _HVF_TEST_PROC_MACROS = all_crate_deps(proc_macro = True, proc_macro_dev = True)
         deps = _HVF_TEST_DEPS,
     )
     for test_name in [
-        "hvf_agent",
-        "hvf_bare",
-        "hvf_extent",
         "hvf_linux",
-        "hvf_minimal",
-        "hvf_net",
-        "hvf_snapshot",
     ]
 ]

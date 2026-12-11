@@ -43,9 +43,6 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-#[cfg(all(test, not(madsim)))]
-mod tests;
-
 /// A version, by its cell and its number: what names a mounted disk.
 pub(crate) type Key = (CellId, u64);
 

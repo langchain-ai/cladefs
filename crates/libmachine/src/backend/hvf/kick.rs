@@ -277,9 +277,3 @@ impl VcpuThreadScope {
         self.0.clone()
     }
 }
-
-/// A target for a fake vCPU's thread (tests): a slot no vCPU is created in.
-#[cfg(test)]
-pub(crate) fn fake_target() -> KickTarget {
-    Arc::new(CpuSlot::new(true))
-}

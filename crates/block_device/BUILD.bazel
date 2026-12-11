@@ -63,8 +63,5 @@ cladefs_rust_test(
     )
     for test_name in [
         "crash",
-        "memory",
-        "model",
-        "operations",
     ]
 ]

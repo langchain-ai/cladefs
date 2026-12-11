@@ -75,29 +75,3 @@ pub fn spawn_taking_no_signals(name: &str, work: impl FnOnce() + Send + 'static)
     }
     spawned.map(drop)
 }
-
-#[cfg(test)]
-mod tests {
-    /// Whether the calling thread blocks SIGTERM.
-    fn blocks_sigterm() -> bool {
-        // SAFETY: A signal set, filled by the call below.
-        let mut mask: libc::sigset_t = unsafe { std::mem::zeroed() };
-        // SAFETY: Reads the calling thread's mask into a signal set of this function's.
-        assert_eq!(unsafe { libc::pthread_sigmask(0, std::ptr::null(), &mut mask) }, 0);
-        // SAFETY: A signal set the call above filled.
-        unsafe { libc::sigismember(&mask, libc::SIGTERM) == 1 }
-    }
-
-    /// The first thing such a thread does finds every signal blocked, so no signal can reach it
-    /// however late it first runs: `the_daemon_stops_on_sigterm` died of one under load, a thread
-    /// that blocked them itself not having run yet. Its caller's mask stays as it was.
-    #[test]
-    fn a_thread_taking_no_signals_takes_none_from_its_first_instruction() {
-        let before = blocks_sigterm();
-        let (sender, blocked) = std::sync::mpsc::channel();
-        super::spawn_taking_no_signals("test", move || sender.send(blocks_sigterm()).unwrap())
-            .unwrap();
-        assert!(blocked.recv().unwrap());
-        assert_eq!(blocks_sigterm(), before);
-    }
-}

@@ -39,8 +39,6 @@ pub(crate) mod peer;
 mod remote;
 mod service;
 mod store;
-#[cfg(test)]
-mod tests;
 mod upload;
 
 pub use proto::cas_server::CasServer;

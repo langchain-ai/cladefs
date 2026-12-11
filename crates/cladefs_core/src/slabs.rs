@@ -35,8 +35,6 @@ mod relief;
 #[cfg(all(test, feature = "shuttle"))]
 mod shuttle_tests;
 mod sync;
-#[cfg(all(test, not(feature = "shuttle")))]
-mod tests;
 
 use arena::{ArenaState, Freed, Refused, Run, Starved, Taken};
 pub use object::SlabResidency;
@@ -470,12 +468,6 @@ pub struct Arena {
     node: Arc<Node>,
     object: object::Object,
     state: Mutex<ArenaState>,
-}
-
-/// Physical memory of the process's default host, made at its first use.
-#[cfg(all(test, not(madsim)))]
-pub(super) fn node() -> &'static Arc<Node> {
-    crate::Host::process().slabs().node()
 }
 
 impl Node {

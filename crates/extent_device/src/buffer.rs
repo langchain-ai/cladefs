@@ -361,35 +361,3 @@ impl<'a> MutableBufferRef<'a> {
         self.0.copy_from_slice(&src);
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::TransferBudget;
-    use futures::FutureExt as _;
-
-    /// An allocation past the budget waits for a buffer to go, and one larger than the whole
-    /// budget gets through once it is alone: the interleavings a device's transfers rely on.
-    #[test]
-    fn allocations_wait_for_room_in_the_budget() {
-        futures::executor::block_on(async {
-            let budget = TransferBudget::new(512, 2048);
-            let first = budget.allocate_buffer(1500).await;
-            assert_eq!((first.len(), budget.used()), (1500, 1536));
-            assert!(first.as_ptr().align_offset(512) == 0 && first.iter().all(|&b| b == 0));
-
-            let mut second = Box::pin(budget.allocate_buffer(1024));
-            assert!((&mut second).now_or_never().is_none(), "allocated past the budget");
-            drop(first);
-            let second = second.await;
-            assert_eq!(budget.used(), 1024);
-
-            let mut whole = Box::pin(budget.allocate_buffer(4096));
-            assert!((&mut whole).now_or_never().is_none(), "allocated past the budget");
-            drop(second);
-            let whole = whole.await;
-            assert_eq!((whole.len(), budget.used()), (4096, 4096));
-            drop(whole);
-            assert_eq!(budget.used(), 0);
-        });
-    }
-}

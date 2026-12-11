@@ -310,18 +310,6 @@ impl Object {
         }
         Ok(())
     }
-
-    /// The bytes of memory it holds, as the host counts them: its blocks.
-    #[cfg(all(test, target_os = "linux", not(feature = "shuttle")))]
-    pub(super) fn held(&self) -> io::Result<u64> {
-        // SAFETY: a stat buffer the call fills, of an open descriptor of this object's.
-        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-        // SAFETY: as above.
-        if unsafe { libc::fstat(self.fd.as_raw_fd(), &mut stat) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(stat.st_blocks as u64 * 512)
-    }
 }
 
 /// Creates an arena's memory object, of no bytes.

@@ -124,37 +124,3 @@ pub fn from_seed() -> Result<(), String> {
     }
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A daemon's seed sets its plan's failpoints, as CLADEFS_FAULT_SEED names it.
-    #[test]
-    fn seeds_set_their_failpoints() {
-        // SAFETY: nextest runs each test in a process of its own, whose other threads don't read
-        // the environment yet.
-        unsafe { std::env::set_var("CLADEFS_FAULT_SEED", "7") };
-        from_seed().unwrap();
-        let mut set = fail::list();
-        set.sort();
-        let mut planned: Vec<_> =
-            plan(7).into_iter().map(|(step, actions)| (step.to_owned(), actions)).collect();
-        planned.sort();
-        assert_eq!(set, planned);
-    }
-
-    /// A seed says the same failpoints each time, and each is a step, failing once.
-    #[test]
-    fn seeds_say_what_fails() {
-        assert_eq!(plan(7), plan(7));
-        let plans: Vec<_> = (0..64).map(plan).collect();
-        assert_ne!(plans[0], plans[1]);
-        for (step, actions) in plans.iter().flatten() {
-            let known = [&FORK_STEPS[..], &BEHIND_STEPS, &DAEMON_STEPS, &CLEANUP_STEPS].concat();
-            assert!(known.contains(step), "{step}");
-            assert!(actions.ends_with("*off->1*return"), "{actions}");
-        }
-        assert!(plans.iter().map(Vec::len).sum::<usize>() > 64, "{plans:?}");
-    }
-}

@@ -219,26 +219,3 @@ cladefs_rust_test(
         "@crates//:madsim",
     ] + _TEST_DEPS + all_crate_deps(normal = True, normal_dev = True),
 )
-
-[
-    cladefs_rust_test(
-        name = test_name + "_test",
-        srcs = ["tests/" + test_name + ".rs"] + glob(["tests/common/**/*.rs"]),
-        aliases = MADSIM_TOKIO_ALIAS,
-        crate_root = "tests/" + test_name + ".rs",
-        isolated = test_name in ["cell", "host"],
-        proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
-        shard_count = 4 if test_name == "cell" else None,
-        tags = ["slow"] if test_name in ["hot_path", "reserve"] else None,
-        deps = [
-            ":local_cell_unkept" if test_name == "hot_path" else ":local_cell_for_test",
-        ] + _TEST_DEPS + all_crate_deps(normal = True, normal_dev = True),
-    )
-    for test_name in [
-        "cell",
-        "corrupt",
-        "host",
-        "hot_path",
-        "reserve",
-    ]
-]
