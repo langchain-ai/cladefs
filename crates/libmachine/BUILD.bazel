@@ -2,31 +2,119 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("@crates//:defs.bzl", "all_crate_deps")
 load("//tools/bazel:rust.bzl", "cladefs_rust_library", "cladefs_rust_test")
 
 package(default_visibility = ["//visibility:public"])
 
-exports_files(["Cargo.toml"])
+exports_files([
+    "Cargo.toml",
+    "hvf.entitlements",
+])
 
-# `libmachine` is arm64 macOS only (Hypervisor.framework, built via Cargo); on Linux `src/lib.rs`
-# compiles as an empty crate (Firecracker is cladefs's KVM VMM on Linux).
-_LINUX_SRCS = [
-    "src/lib.rs",
-]
+filegroup(
+    name = "crate_files",
+    srcs = glob(["Cargo.toml", "src/**/*", "tests/**/*"], allow_empty = True),
+)
 
-_COMPAT = select({
-    "//tools/bazel:linux_or_madsim": [],
-    "//conditions:default": ["@platforms//:incompatible"],
+# `libmachine` runs on arm64 macOS (Hypervisor.framework); elsewhere `src/lib.rs` compiles as an
+# empty crate (Firecracker is cladefs's KVM VMM on Linux).
+_SRCS = select({
+    "//tools/bazel:macos_arm64": glob(["src/**/*.rs"]),
+    "//conditions:default": ["src/lib.rs"],
 })
+
+_PROD_DEPS = select({
+    "//tools/bazel:macos_arm64": [
+        "//crates/cladefs",
+        "//crates/libcladefs",
+        "//crates/libmachine-agent:libmachine_agent",
+        "//crates/machine_net",
+        "//crates/virtio_extent",
+    ],
+    "//conditions:default": [],
+}) + all_crate_deps(normal = True)
+
+_TEST_LIB_DEPS = select({
+    "//tools/bazel:macos_arm64": [
+        "//crates/cladefs:cladefs_for_test",
+        "//crates/libcladefs:libcladefs_for_test",
+        "//crates/libmachine-agent:libmachine_agent",
+        "//crates/machine_net",
+        "//crates/virtio_extent:virtio_extent_for_test",
+    ],
+    "//conditions:default": [],
+}) + all_crate_deps(normal = True)
+
+_PROC_MACROS = all_crate_deps(proc_macro = True)
 
 cladefs_rust_library(
     name = "libmachine",
-    srcs = _LINUX_SRCS,
-    target_compatible_with = _COMPAT,
+    srcs = _SRCS,
+    proc_macro_deps = _PROC_MACROS,
+    deps = _PROD_DEPS,
+)
+
+cladefs_rust_library(
+    name = "libmachine_for_test",
+    srcs = _SRCS,
+    crate_name = "libmachine",
+    proc_macro_deps = _PROC_MACROS,
+    deps = _TEST_LIB_DEPS,
 )
 
 cladefs_rust_test(
     name = "libmachine_test",
-    crate = ":libmachine",
-    target_compatible_with = _COMPAT,
+    crate = ":libmachine_for_test",
+    hvf_entitlement = True,
+    proc_macro_deps = all_crate_deps(proc_macro_dev = True),
+    tags = ["local"],
+    deps = select({
+        "//tools/bazel:macos_arm64": ["//crates/cladefs_core:cladefs_core_for_test"],
+        "//conditions:default": [],
+    }) + all_crate_deps(normal_dev = True),
 )
+
+_HVF_TEST_DEPS = [
+    ":libmachine_for_test",
+    "//crates/cladefs:cladefs_for_test",
+    "//crates/cladefs_core:cladefs_core_for_test",
+    "//crates/libcladefs:libcladefs_for_test",
+    "//crates/libmachine-agent:libmachine_agent",
+    "//crates/machine_net",
+    "//crates/virtio_extent:virtio_extent_for_test",
+] + all_crate_deps(normal = True, normal_dev = True)
+
+_HVF_TEST_PROC_MACROS = all_crate_deps(proc_macro = True, proc_macro_dev = True)
+
+[
+    cladefs_rust_test(
+        name = test_name + "_test",
+        srcs = [
+            "tests/" + test_name + ".rs",
+            "tests/common/mod.rs",
+        ],
+        crate_root = "tests/" + test_name + ".rs",
+        hvf_entitlement = True,
+        proc_macro_deps = _HVF_TEST_PROC_MACROS,
+        tags = [
+            "hvf",
+            "local",
+        ],
+        target_compatible_with = [
+            "@platforms//os:macos",
+            "@platforms//cpu:aarch64",
+        ],
+        timeout = "long",
+        deps = _HVF_TEST_DEPS,
+    )
+    for test_name in [
+        "hvf_agent",
+        "hvf_bare",
+        "hvf_extent",
+        "hvf_linux",
+        "hvf_minimal",
+        "hvf_net",
+        "hvf_snapshot",
+    ]
+]

@@ -3,6 +3,7 @@
 # found in the LICENSE file.
 
 load("@crates//:defs.bzl", "aliases", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_shared_library")
 load("//tools/bazel:rust.bzl", "cladefs_rust_library", "cladefs_rust_test")
 
 package(default_visibility = ["//visibility:public"])
@@ -31,4 +32,22 @@ cladefs_rust_test(
     crate = ":gc_wasm",
     proc_macro_deps = all_crate_deps(proc_macro_dev = True),
     deps = all_crate_deps(normal_dev = True),
+)
+
+# WebAssembly cdylib built via transition from //workers/cladefs-gc:wasm.
+rust_shared_library(
+    name = "gc_wasm_cdylib",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = aliases(),
+    crate_name = "gc_wasm",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    rustc_env = {"CARGO_MANIFEST_DIR": package_name()},
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//cpu:wasm32"],
+    deps = [
+        "//crates/base32_id",
+        "//crates/bucket_cell:bucket_cell_keyless_gc",
+    ] + all_crate_deps(normal = True),
 )

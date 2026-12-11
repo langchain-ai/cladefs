@@ -76,6 +76,9 @@ build --incompatible_default_to_explicit_init_py
 # Always show error output on failing tests and send glibc fatal errors to stderr (TASK-100).
 test --test_output=errors
 test --test_env=LIBC_FATAL_STDERR_=1
+# On macOS, include /sbin, /usr/sbin (macOS 15 /sbin/sha256sum) and Homebrew's prefix in the
+# deterministic test PATH without leaking the host's full PATH into test cache keys.
+test:macos --test_env=PATH=/bin:/sbin:/usr/bin:/usr/sbin:/usr/local/bin:/opt/homebrew/bin
 
 # Release profile: matches Cargo.toml [profile.release] (board 8597).
 # Line-tables-only debuginfo for /z/pprof (never stripped), unwind on panic (halts cell), overflow checks on.

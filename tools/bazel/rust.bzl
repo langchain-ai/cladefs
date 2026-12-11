@@ -13,6 +13,7 @@ load(
     "rust_shared_library",
     "rust_test",
 )
+load("//tools/bazel:macos_sign.bzl", "macos_entitled_binary")
 
 # Default test environment matching .cargo/config.toml so daemons started by tests
 # leave zero memory headroom (board 5662) and use the test mutual-TLS credentials (board 8437).
@@ -116,6 +117,9 @@ def cladefs_rust_binary(
         rustc_flags = None,
         compile_data = None,
         link_deps = None,
+        hvf_entitlement = False,
+        tags = None,
+        target_compatible_with = None,
         **kwargs):
     merged_rustc_env = {"CARGO_MANIFEST_DIR": native.package_name()}
     if rustc_env:
@@ -123,6 +127,46 @@ def cladefs_rust_binary(
     merged_rustc_flags = (rustc_flags + _REWIND_COV_BIN_FLAGS) if rustc_flags != None else _REWIND_COV_BIN_FLAGS
     merged_compile_data = (compile_data + _REWIND_COV_BIN_DATA) if compile_data != None else _REWIND_COV_BIN_DATA
     merged_link_deps = (link_deps + LINUX_LLD_LINK_DEPS) if link_deps != None else LINUX_LLD_LINK_DEPS
+    if hvf_entitlement:
+        unsigned_name = name + "_unsigned"
+        signed_name = name + "_signed"
+        internal_tags = list(tags) if tags else []
+        if "manual" not in internal_tags:
+            internal_tags.append("manual")
+        rust_binary(
+            name = unsigned_name,
+            edition = edition,
+            rustc_env = merged_rustc_env,
+            rustc_flags = merged_rustc_flags,
+            compile_data = merged_compile_data,
+            link_deps = merged_link_deps,
+            tags = internal_tags,
+            target_compatible_with = target_compatible_with,
+            **kwargs
+        )
+        macos_entitled_binary(
+            name = signed_name,
+            binary = ":" + unsigned_name,
+            entitlements = "//crates/libmachine:hvf.entitlements",
+            out_path = "signed/" + name,
+            tags = internal_tags,
+            target_compatible_with = ["@platforms//os:macos"],
+        )
+        native.alias(
+            name = name,
+            actual = select({
+                "//tools/bazel:is_macos": ":" + signed_name,
+                "//conditions:default": ":" + unsigned_name,
+            }),
+            tags = tags,
+            target_compatible_with = target_compatible_with,
+        )
+        return
+    extra = {}
+    if tags != None:
+        extra["tags"] = tags
+    if target_compatible_with != None:
+        extra["target_compatible_with"] = target_compatible_with
     rust_binary(
         name = name,
         edition = edition,
@@ -130,7 +174,7 @@ def cladefs_rust_binary(
         rustc_flags = merged_rustc_flags,
         compile_data = merged_compile_data,
         link_deps = merged_link_deps,
-        **kwargs
+        **dict(kwargs, **extra)
     )
 
 def cladefs_rust_shared_library(
@@ -167,6 +211,7 @@ def cladefs_rust_test(
         rustc_flags = None,
         link_deps = None,
         isolated = False,
+        hvf_entitlement = False,
         args = None,
         shard_count = None,
         timeout = None,
@@ -190,7 +235,8 @@ def cladefs_rust_test(
         merged_rustc_env.update(rustc_env)
     merged_link_deps = (link_deps + LINUX_LLD_LINK_DEPS) if link_deps != None else LINUX_LLD_LINK_DEPS
 
-    if isolated:
+    if isolated or hvf_entitlement:
+        raw_bin_name = name + ("_unsigned" if hvf_entitlement else "_bin")
         bin_name = name + "_bin"
         bin_tags = list(tags) if tags else []
         if "manual" not in bin_tags:
@@ -199,7 +245,7 @@ def cladefs_rust_test(
         if args != None:
             bin_kwargs["args"] = args
         rust_test(
-            name = bin_name,
+            name = raw_bin_name,
             edition = edition,
             env = merged_env,
             data = merged_data,
@@ -210,6 +256,27 @@ def cladefs_rust_test(
             target_compatible_with = target_compatible_with,
             **dict(kwargs, **bin_kwargs)
         )
+        if hvf_entitlement:
+            signed_name = name + "_signed"
+            macos_entitled_binary(
+                name = signed_name,
+                binary = ":" + raw_bin_name,
+                entitlements = "//crates/libmachine:hvf.entitlements",
+                out_path = "signed/" + bin_name,
+                tags = bin_tags,
+                target_compatible_with = ["@platforms//os:macos"],
+                testonly = True,
+            )
+            native.alias(
+                name = bin_name,
+                actual = select({
+                    "//tools/bazel:is_macos": ":" + signed_name,
+                    "//conditions:default": ":" + raw_bin_name,
+                }),
+                tags = bin_tags,
+                target_compatible_with = target_compatible_with,
+                testonly = True,
+            )
         py_kwargs = {}
         if shard_count != None:
             py_kwargs["shard_count"] = shard_count

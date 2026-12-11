@@ -1,0 +1,119 @@
+# Copyright 2026 The cladefs Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""Native Bazel targets for workers/cladefs-gc (Cloudflare Worker collector)."""
+
+load("@aspect_rules_js//js:defs.bzl", "js_run_binary")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+load("@worker_gc_npm//:defs.bzl", "npm_link_all_packages")
+load("@worker_gc_npm//workers/cladefs-gc:cf/package_json.bzl", cf_bin = "bin")
+load("@worker_gc_npm//workers/cladefs-gc:vite-plus/package_json.bzl", vp_bin = "bin")
+load("//tools/bazel:wasm.bzl", "rust_wasm_bindgen_web")
+
+package(default_visibility = ["//visibility:public"])
+
+npm_link_all_packages(name = "node_modules")
+
+exports_files([
+    "cloudflare.config.ts",
+    "package.json",
+    "pnpm-lock.yaml",
+    "pnpm-workspace.yaml",
+    "tsconfig.json",
+    "vite.config.ts",
+    "vitest.config.ts",
+    "src/collector.ts",
+    "src/r2-bridge.ts",
+])
+
+filegroup(
+    name = "srcs",
+    srcs = glob(
+        [
+            ".gitignore",
+            "cloudflare.config.ts",
+            "package.json",
+            "pnpm-lock.yaml",
+            "pnpm-workspace.yaml",
+            "tsconfig.json",
+            "vite.config.ts",
+            "vitest.config.ts",
+            "src/**/*",
+            "test/**/*",
+        ],
+        exclude = [
+            "node_modules/**",
+            "dist/**",
+            ".cloudflare/**",
+            ".wrangler/**",
+            "src/wasm/**",
+        ],
+    ),
+)
+
+# Optimized wasm32 build of //crates/gc_wasm bound with hermetic wasm-bindgen (--target web).
+rust_wasm_bindgen_web(
+    name = "wasm",
+    crate_name = "gc_wasm",
+    out_dir = "src/wasm",
+    wasm = "//crates/gc_wasm:gc_wasm_cdylib",
+)
+
+cf_bin.cf_binary(
+    name = "cf_tool",
+)
+
+vp_bin.vp_binary(
+    name = "vp_tool",
+)
+
+# Generate binding types (`cf workers types`), then typecheck, lint, and format-check (`vp check`).
+sh_test(
+    name = "check_test",
+    srcs = ["//tools/bazel:run_worker_check.sh"],
+    args = [
+        package_name(),
+        "$(rootpath :cf_tool)",
+        "$(rootpath :vp_tool)",
+    ],
+    data = [
+        ":cf_tool",
+        ":node_modules",
+        ":srcs",
+        ":vp_tool",
+        ":wasm",
+    ],
+    tags = ["worker"],
+)
+
+# Vitest + Miniflare R2 integration suite (`vp test --run`).
+vp_bin.vp_test(
+    name = "vitest_test",
+    args = [
+        "test",
+        "--run",
+    ],
+    chdir = package_name(),
+    data = [
+        ":node_modules",
+        ":srcs",
+        ":wasm",
+    ],
+    tags = ["worker"],
+)
+
+# Production Cloudflare Worker bundle (`cf build` writes `.cloudflare/types` itself).
+js_run_binary(
+    name = "dist",
+    srcs = [
+        ":node_modules",
+        ":srcs",
+        ":wasm",
+    ],
+    args = ["build"],
+    chdir = package_name(),
+    out_dirs = ["dist"],
+    tags = ["worker"],
+    tool = ":cf_tool",
+)

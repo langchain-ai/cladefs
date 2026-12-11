@@ -26,10 +26,7 @@ cargo_build_script(
 )
 
 # madsim's tokio, and its tonic (`gs://` buckets over gRPC, doc-34), as `tokio` and `tonic`.
-_ALIASES = select({
-    "//tools/bazel:linux_or_madsim": with_madsim_tokio({"@crates//:tonic": "tonic"}),
-    "//conditions:default": MADSIM_TOKIO_ALIAS,
-})
+_ALIASES = with_madsim_tokio({"@crates//:tonic": "tonic"})
 
 _BASE_DEPS = [
     ":bucket_cell_build_script",
@@ -65,13 +62,18 @@ cladefs_rust_library(
     deps = _PROD_DEPS + all_crate_deps(normal = True),
 )
 
+_WASM_GETRANDOM_DEPS = select({
+    "//tools/platforms:wasm32-unknown-unknown": ["@crates//:getrandom03"],
+    "//conditions:default": [],
+})
+
 cladefs_rust_library(
     name = "bucket_cell_keyless_gc",
     srcs = glob(
         ["src/**/*.rs"],
         exclude = ["src/bin/**/*.rs"],
     ),
-    aliases = MADSIM_TOKIO_ALIAS,
+    aliases = with_madsim_tokio({"@crates//:getrandom03": "getrandom"}),
     crate_features = ["keyless-gc"],
     crate_name = "bucket_cell",
     proc_macro_deps = all_crate_deps(proc_macro = True),
@@ -92,7 +94,7 @@ cladefs_rust_library(
         "@crates//:serde",
         "@crates//:sha2",
         "@crates//:thiserror",
-    ],
+    ] + _WASM_GETRANDOM_DEPS,
 )
 
 cladefs_rust_library(

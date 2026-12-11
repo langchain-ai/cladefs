@@ -2,7 +2,8 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("//tools/bazel:rust.bzl", "cladefs_rust_binary")
+load("@crates//:defs.bzl", "all_crate_deps")
+load("//tools/bazel:rust.bzl", "cladefs_rust_binary", "cladefs_rust_test")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -10,19 +11,60 @@ exports_files(["Cargo.toml"])
 
 filegroup(
     name = "crate_files",
-    srcs = glob(["Cargo.toml", "src/**/*.rs"], allow_empty = True),
+    srcs = glob(["Cargo.toml", "src/**/*.rs", "tests/**/*.rs"], allow_empty = True),
 )
 
-# `libmachine-firecracker` drives macOS Hypervisor.framework; on Linux `src/main.rs` compiles
-# cleanly as a stub binary (Firecracker is cladefs's KVM VMM on Linux).
-_COMPAT = select({
-    "//tools/bazel:linux_or_madsim": [],
-    "//conditions:default": ["@platforms//:incompatible"],
+# `libmachine-firecracker` drives macOS Hypervisor.framework on arm64 macOS; elsewhere
+# `src/main.rs` compiles cleanly as a stub binary.
+_SRCS = select({
+    "//tools/bazel:macos_arm64": glob(["src/**/*.rs"]),
+    "//conditions:default": ["src/main.rs"],
 })
+
+_DEPS = select({
+    "//tools/bazel:macos_arm64": [
+        "//crates/cladefs",
+        "//crates/libmachine",
+    ],
+    "//conditions:default": [],
+}) + all_crate_deps(normal = True)
 
 cladefs_rust_binary(
     name = "libmachine-firecracker",
-    srcs = ["src/main.rs"],
+    srcs = _SRCS,
     crate_root = "src/main.rs",
-    target_compatible_with = _COMPAT,
+    hvf_entitlement = True,
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    deps = _DEPS,
+)
+
+cladefs_rust_test(
+    name = "libmachine_firecracker_test",
+    crate = ":libmachine-firecracker_unsigned",
+    hvf_entitlement = True,
+    proc_macro_deps = all_crate_deps(proc_macro_dev = True),
+    tags = ["local"],
+    deps = all_crate_deps(normal_dev = True),
+)
+
+cladefs_rust_test(
+    name = "firecracker_test",
+    srcs = ["tests/firecracker.rs"],
+    crate_root = "tests/firecracker.rs",
+    data = [":libmachine-firecracker"],
+    hvf_entitlement = True,
+    proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
+    rustc_env = {
+        "CARGO_BIN_EXE_libmachine-firecracker": "$(rootpath :libmachine-firecracker)",
+    },
+    tags = [
+        "hvf",
+        "local",
+    ],
+    target_compatible_with = [
+        "@platforms//os:macos",
+        "@platforms//cpu:aarch64",
+    ],
+    timeout = "long",
+    deps = _DEPS + all_crate_deps(normal_dev = True),
 )

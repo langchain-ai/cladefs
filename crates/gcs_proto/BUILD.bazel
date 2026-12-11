@@ -15,12 +15,9 @@ filegroup(
     srcs = glob(["Cargo.toml", "build.rs", "src/**/*.rs", "proto/**"]),
 )
 
-_PROTO_ALIASES = select({
-    "//tools/bazel:linux_or_madsim": {
-        "@crates//:tonic": "tonic",
-    },
-    "//conditions:default": {},
-})
+_PROTO_ALIASES = {
+    "@crates//:tonic": "tonic",
+}
 
 cargo_build_script(
     name = "gcs_proto_build_script",

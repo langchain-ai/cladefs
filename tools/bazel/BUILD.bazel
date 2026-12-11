@@ -23,6 +23,7 @@ exports_files([
     "run_isolated_rust_test.py",
     "run_py_with_rust.sh",
     "run_tla.sh",
+    "run_worker_check.sh",
     "v8.requirements.txt",
 ])
 
@@ -86,6 +87,44 @@ config_setting(
 config_setting(
     name = "is_linux",
     constraint_values = ["@platforms//os:linux"],
+)
+
+config_setting(
+    name = "is_macos",
+    constraint_values = ["@platforms//os:macos"],
+)
+
+config_setting(
+    name = "macos_arm64",
+    constraint_values = [
+        "@platforms//os:macos",
+        "@platforms//cpu:aarch64",
+    ],
+)
+
+config_setting(
+    name = "macos_arm64_native",
+    constraint_values = [
+        "@platforms//os:macos",
+        "@platforms//cpu:aarch64",
+    ],
+    flag_values = {":madsim": "false"},
+)
+
+selects.config_setting_group(
+    name = "linux_or_macos_arm64_native",
+    match_any = [
+        ":linux_native",
+        ":macos_arm64_native",
+    ],
+)
+
+selects.config_setting_group(
+    name = "linux_or_macos_arm64",
+    match_any = [
+        ":is_linux",
+        ":macos_arm64",
+    ],
 )
 
 config_setting(
@@ -189,6 +228,40 @@ alias(
     actual = select({
         ":opt_without_failpoints": ":fail_release",
         "//conditions:default": ":fail_failpoints",
+    }),
+)
+
+# Unified workspace feature resolution pulls `getrandom 0.3.4` via `imbl -> rand_core 0.9.5` on
+# wasm32; enable its `wasm_js` backend on wasm32 while keeping the standard `libc` backend on Unix.
+rust_library(
+    name = "getrandom_0_3_lib",
+    srcs = ["@crates//:getrandom-0.3-srcs"],
+    compile_data = ["@crates//:getrandom-0.3-compile-data"],
+    crate_features = ["std"] + select({
+        "//tools/platforms:wasm32-unknown-unknown": ["wasm_js"],
+        "//conditions:default": [],
+    }),
+    crate_name = "getrandom",
+    crate_root = "@crates//:getrandom-0.3-lib-rs",
+    edition = "2021",
+    rustc_env_files = ["@crates//:getrandom-0.3-env"],
+    rustc_flags = ["--cap-lints=allow"] + select({
+        "//tools/platforms:wasm32-unknown-unknown": ['--cfg=getrandom_backend="wasm_js"'],
+        "//conditions:default": [],
+    }),
+    tags = ["noclippy"],
+    version = "0.3.4",
+    deps = [
+        "@crates//:cfg-if",
+        "@crates//:getrandom-0.3-build-script",
+    ] + select({
+        "//tools/platforms:wasm32-unknown-unknown": [
+            "@crates//:js-sys",
+            "@crates//:wasm-bindgen",
+        ],
+        "//conditions:default": [
+            "@crates//:libc",
+        ],
     }),
 )
 

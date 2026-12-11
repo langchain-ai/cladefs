@@ -46,10 +46,13 @@ def _rewrite_member_manifest(text, crate_name):
 ahash = "0.8"
 async-channel = "2"
 async-stream = "0.3"
+cfg-if = "1.0.5"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 downcast-rs = "1.2"
 errno = "0.3"
 futures-util = "0.3.34"
+getrandom03 = { package = "getrandom", version = "0.3.4" }
+getrandom04 = { package = "getrandom", version = "0.4.3", features = ["wasm_js"] }
 lazy_static = "1.5.1"
 madsim-macros = "0.2.12"
 naive-timer = "0.2"
@@ -69,11 +72,6 @@ tracing-subscriber = "0.3.23"
 """
     elif crate_name in ("cladefs_core", "cladefs_fs", "cladefs_wire", "cladefsd"):
         text = text.replace('features = ["failpoints", "testing", "tests-kms"]', 'features = ["testing", "tests-kms"]')
-    elif crate_name == "machined":
-        # libmachine and libmachine-agent are macOS-only Cargo crates not in Bazel's
-        # Linux crate universe.
-        text = text.replace("libmachine.workspace = true\n", "")
-        text = text.replace("libmachine-agent.workspace = true\n", "")
     elif crate_name == "cladefs":
         # Keep fail/failpoints out of the unified @crates//:fail target (controlled by //tools/bazel:fail_lib
         # so release/musl builds satisfy TASK-320's !fail::has_failpoints() assertion).

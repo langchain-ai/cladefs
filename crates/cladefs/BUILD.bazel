@@ -13,15 +13,10 @@ filegroup(
     srcs = glob(["Cargo.toml", "src/**/*", "tests/**/*"], allow_empty = True),
 )
 
-_CLADEFS_ALIASES = select({
-    "//tools/bazel:linux_or_madsim": {
-        "@crates//:madsim-tokio": "tokio",
-        "@crates//:tonic": "tonic",
-    },
-    "//conditions:default": {
-        "@crates//:madsim-tokio": "tokio",
-    },
-})
+_CLADEFS_ALIASES = {
+    "@crates//:madsim-tokio": "tokio",
+    "@crates//:tonic": "tonic",
+}
 
 exports_files([
     "Cargo.toml",
@@ -66,20 +61,11 @@ _BASE_INTERNAL_DEPS = [
     "//crates/formats",
 ]
 
-_PROD_DAEMON_DEP = select({
-    "//tools/bazel:linux_or_madsim": ["//crates/cladefsd", "//crates/libcladefs"],
-    "//conditions:default": [],
-})
+_PROD_DAEMON_DEP = ["//crates/cladefsd", "//crates/libcladefs"]
 
-_TESTING_DAEMON_DEP = select({
-    "//tools/bazel:linux_or_madsim": ["//crates/cladefsd:cladefsd_testing"],
-    "//conditions:default": [],
-})
+_TESTING_DAEMON_DEP = ["//crates/cladefsd:cladefsd_testing"]
 
-_FOR_TEST_DAEMON_DEP = select({
-    "//tools/bazel:linux_or_madsim": ["//crates/cladefsd:cladefsd_for_test", "//crates/libcladefs:libcladefs_for_test"],
-    "//conditions:default": [],
-})
+_FOR_TEST_DAEMON_DEP = ["//crates/cladefsd:cladefsd_for_test", "//crates/libcladefs:libcladefs_for_test"]
 
 _PROD_INTERNAL_DEPS = _BASE_INTERNAL_DEPS + [
     "//crates/bucket_cell",
@@ -147,7 +133,6 @@ cladefs_rust_binary(
     srcs = ["src/bin/cladefsd.rs"],
     aliases = _CLADEFS_ALIASES,
     proc_macro_deps = _COMMON_PROC_MACRO_DEPS,
-    target_compatible_with = ["@platforms//os:linux"],
     deps = _PROD_BIN_DEPS,
 )
 
@@ -175,7 +160,6 @@ cladefs_rust_binary(
     aliases = _CLADEFS_ALIASES,
     crate_features = ["failpoints", "testing", "tests-kms"],
     proc_macro_deps = _COMMON_PROC_MACRO_DEPS,
-    target_compatible_with = ["@platforms//os:linux"],
     deps = _TEST_BIN_DEPS,
 )
 
@@ -220,22 +204,22 @@ _COMMON_TEST_SRCS = glob(["tests/common/**/*.rs"])
 
 _INTEGRATION_TESTS = {
     "arenas": {"linux": False, "common": False, "bins": [], "data": []},
-    "bucket_logging": {"linux": True, "common": False, "bins": [], "data": []},
+    "bucket_logging": {"linux": False, "common": False, "bins": [], "data": []},
     "cas": {"linux": True, "common": False, "bins": ["cladefsd"], "data": [":peer_tls_testdata"], "isolated": True, "timeout": "long"},
     "cells": {"linux": True, "common": False, "bins": ["cladefsctl", "cladefsd"], "data": [], "isolated": True},
-    "cladefsctl": {"linux": True, "common": True, "bins": ["cladefsctl", "cladefsd"], "data": [], "isolated": True},
+    "cladefsctl": {"linux": False, "common": True, "bins": ["cladefsctl", "cladefsd"], "data": [], "isolated": True},
     # exclusive, one test at a time: its wall-clock budget test
     # (cells_are_made_within_their_budget_on_a_spaced_bucket) runs with nothing beside it, no other
     # target nor another of its own tests (the isolated runner's 4 workers otherwise; board 16444).
-    "control": {"linux": True, "common": True, "bins": ["cladefsd"], "data": [], "isolated": True, "tags": ["exclusive"], "env": {"CLADEFS_ISOLATED_JOBS": "1"}},
-    "disk": {"linux": True, "common": True, "bins": [], "data": []},
+    "control": {"linux": False, "common": True, "bins": ["cladefsd"], "data": [], "isolated": True, "tags": ["exclusive"], "env": {"CLADEFS_ISOLATED_JOBS": "1"}},
+    "disk": {"linux": False, "common": True, "bins": [], "data": []},
     "disk_full": {"linux": True, "common": True, "bins": [], "data": []},
-    "drain": {"linux": True, "common": True, "bins": ["cladefsd"], "data": [], "isolated": True},
-    "fork_profile": {"linux": True, "common": True, "bins": [], "data": []},
-    "governor": {"linux": True, "common": False, "bins": [], "data": []},
+    "drain": {"linux": False, "common": True, "bins": ["cladefsd"], "data": [], "isolated": True},
+    "fork_profile": {"linux": False, "common": True, "bins": [], "data": []},
+    "governor": {"linux": False, "common": False, "bins": [], "data": []},
     "grants": {"linux": True, "common": True, "bins": ["cladefsd"], "data": [], "isolated": True},
-    "handover": {"linux": True, "common": True, "bins": ["cladefsd"], "data": [], "isolated": True},
-    "import": {"linux": False, "common": True, "bins": ["cladefsctl"], "data": []},
+    "handover": {"linux": False, "common": True, "bins": ["cladefsd"], "data": [], "isolated": True},
+    "import": {"linux": True, "common": True, "bins": ["cladefsctl"], "data": []},
     "isolation": {"linux": True, "common": True, "bins": ["cladefsd"], "data": []},
     # cladefs: board 16307: the control RPCs' latency budgets, judged against tests/budget-known.
     # exclusive, one test at a time: wall-clock budgets mean nothing beside other tests' load,
@@ -249,12 +233,12 @@ _INTEGRATION_TESTS = {
     "fuse_cold_mount": {"linux": True, "common": True, "bins": ["cladefsctl", "cladefsd"], "data": [], "tags": ["fuse"], "timeout": "long"},
     "serve_9p": {"linux": True, "common": True, "bins": [], "data": []},
     "serve_nfs": {"linux": True, "common": True, "bins": [], "data": []},
-    "page_in_tracing": {"linux": True, "common": True, "bins": [], "data": []},
+    "page_in_tracing": {"linux": False, "common": True, "bins": [], "data": []},
     "pages": {"linux": False, "common": False, "bins": [], "data": [], "isolated": True},
     "peers": {"linux": True, "common": False, "bins": ["cladefsd"], "data": [":peer_tls_testdata"]},
     "supervision": {"linux": True, "common": False, "bins": ["cladefsd"], "data": []},
     "tenants": {"linux": True, "common": True, "bins": [], "data": []},
-    "tracing": {"linux": True, "common": False, "bins": ["cladefsd"], "data": [":otlp_tls_testdata"]},
+    "tracing": {"linux": False, "common": False, "bins": ["cladefsd"], "data": [":otlp_tls_testdata"]},
 }
 
 _BIN_TARGETS = {

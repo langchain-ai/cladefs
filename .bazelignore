@@ -1,6 +1,10 @@
 target
 guest/tests/target
 guest/sim/build
+workers/cladefs-gc/node_modules
+workers/cladefs-gc/dist
+workers/cladefs-gc/.cloudflare
+workers/cladefs-gc/.wrangler
 vendor/firecracker/build
 vendor/unkernel
 vendor/tlx/target

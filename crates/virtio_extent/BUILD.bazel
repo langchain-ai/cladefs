@@ -56,13 +56,15 @@ cladefs_rust_library(
 cladefs_rust_test(
     name = "virtio_extent_test",
     aliases = aliases(normal_dev = True, proc_macro_dev = True),
-    crate = ":virtio_extent",
+    crate = ":virtio_extent_for_test",
     data = [
         "//:Cargo.lock",
         "//formats:all",
     ],
     proc_macro_deps = all_crate_deps(proc_macro_dev = True),
-    deps = all_crate_deps(normal_dev = True),
+    deps = [
+        "//crates/cladefs_core:cladefs_core_for_test",
+    ] + all_crate_deps(normal_dev = True),
 )
 
 cladefs_rust_test(
@@ -73,7 +75,9 @@ cladefs_rust_test(
     crate_features = ["loom"],
     proc_macro_deps = all_crate_deps(proc_macro_dev = True),
     tags = ["loom"],
-    deps = all_crate_deps(normal_dev = True),
+    deps = [
+        "//crates/cladefs_core",
+    ] + all_crate_deps(normal_dev = True),
 )
 
 cladefs_rust_test(

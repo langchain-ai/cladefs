@@ -132,9 +132,8 @@ jobs:
           path: release-out/${{ matrix.asset }}
 
   # machined for a Mac that is a hotbed worker: hotbed's daemon runs it there (hotbed pins these
-  # assets' SHA-256s), and its VMs boot arm64's Image above. The linker (scripts/macos-link.sh)
-  # signs both ad hoc with the hypervisor entitlement, which machined-vm, the process a VM runs
-  # in, needs.
+  # assets' SHA-256s), and its VMs boot arm64's Image above. Bazel's `macos_entitled_binary` rule
+  # signs both ad hoc with `crates/libmachine/hvf.entitlements`, which machined-vm needs.
   machined-macos:
     name: machined (darwin-arm64)
     if: ${{ inputs.binaries-only != true }}
@@ -142,26 +141,20 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Bazel
+        uses: ./.github/actions/bazel
         with:
-          submodules: true
-      - name: Rust, as rust-toolchain.toml pins it
-        run: rustup toolchain install
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: release-machined-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: release-machined-${{ runner.os }}-
+          cache-key: release-machined-darwin-arm64
       - name: Build machined
         run: |
           set -euo pipefail
-          cargo build --release -p machined --bins
+          bazel build --config=release //:macos_release_bins
           mkdir -p release-out
           for bin in machined machined-vm; do
-            codesign -d --entitlements - "target/release/$bin" | grep com.apple.security.hypervisor > /dev/null
-            cp "target/release/$bin" "release-out/$bin-darwin-arm64"
+            built="$(bazel cquery --config=release --output=files "//crates/machined:$bin" 2>/dev/null | head -n 1)"
+            [[ -x $built ]] || { echo "missing binary for //crates/machined:$bin ($built)" >&2; exit 1; }
+            codesign -d --entitlements - "$built" | grep com.apple.security.hypervisor > /dev/null
+            cp "$built" "release-out/$bin-darwin-arm64"
           done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -179,28 +172,15 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      # The workspace's manifest names vendor/firecracker's crates, which cargo reads to resolve.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install lld for Bazel host links
+        uses: ./.github/actions/apt-install
         with:
-          submodules: true
-      - name: Rust, as rust-toolchain.toml pins it
-        run: rustup toolchain install
-      - name: wasm-bindgen, at Cargo.lock's version
-        id: wasm-bindgen
-        run: |
-          version=$(awk '/^name = "wasm-bindgen"$/ { getline; gsub(/version = |"/, ""); print; exit }' Cargo.lock)
-          echo "tool=wasm-bindgen@$version" >> "$GITHUB_OUTPUT"
-      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+          packages: lld
+      - name: Bazel
+        uses: ./.github/actions/bazel
         with:
-          tool: ${{ steps.wasm-bindgen.outputs.tool }}
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: release-gc-collector-${{ hashFiles('Cargo.lock') }}
-          restore-keys: release-gc-collector-
+          cache-key: release-gc-collector
       - name: Build and pack the collector
         run: |
           set -euo pipefail

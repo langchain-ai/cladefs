@@ -21,7 +21,17 @@ filegroup(
 )
 
 _COMPAT = select({
+    "//tools/bazel:linux_or_macos_arm64_native": [],
+    "//conditions:default": ["@platforms//:incompatible"],
+})
+
+_LINUX_COMPAT = select({
     "//tools/bazel:linux_native": [],
+    "//conditions:default": ["@platforms//:incompatible"],
+})
+
+_MACOS_ARM64_COMPAT = select({
+    "//tools/bazel:macos_arm64_native": [],
     "//conditions:default": ["@platforms//:incompatible"],
 })
 
@@ -48,6 +58,19 @@ _LIB_SRCS = glob(
     ],
 )
 
+_PROD_PLATFORM_DEPS = select({
+    "//tools/bazel:macos_arm64": ["//crates/libmachine"],
+    "//conditions:default": [],
+})
+
+_TEST_PLATFORM_DEPS = select({
+    "//tools/bazel:macos_arm64": [
+        "//crates/libmachine:libmachine_for_test",
+        "//crates/libmachine-agent:libmachine_agent",
+    ],
+    "//conditions:default": [],
+})
+
 cladefs_rust_library(
     name = "machined_lib",
     srcs = _LIB_SRCS,
@@ -60,7 +83,7 @@ cladefs_rust_library(
         ":machined_build_script",
         "//crates/libcladefs",
         "//crates/machine_net",
-    ] + all_crate_deps(normal = True),
+    ] + _PROD_PLATFORM_DEPS + all_crate_deps(normal = True),
 )
 
 cladefs_rust_library(
@@ -75,32 +98,81 @@ cladefs_rust_library(
         ":machined_build_script",
         "//crates/libcladefs:libcladefs_for_test",
         "//crates/machine_net",
-    ] + all_crate_deps(normal = True),
+    ] + _TEST_PLATFORM_DEPS + all_crate_deps(normal = True),
 )
 
 cladefs_rust_binary(
     name = "machined",
     srcs = ["src/main.rs"],
     aliases = _ALIASES,
+    hvf_entitlement = True,
     proc_macro_deps = all_crate_deps(proc_macro = True),
     target_compatible_with = _COMPAT,
     deps = [
         ":machined_lib",
         "//crates/libcladefs",
         "//crates/machine_net",
-    ] + all_crate_deps(normal = True),
+    ] + _PROD_PLATFORM_DEPS + all_crate_deps(normal = True),
+)
+
+cladefs_rust_binary(
+    name = "machined-vm",
+    srcs = ["src/bin/machined-vm.rs"],
+    aliases = _ALIASES,
+    hvf_entitlement = True,
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    target_compatible_with = _COMPAT,
+    deps = [
+        ":machined_lib",
+        "//crates/libcladefs",
+        "//crates/machine_net",
+    ] + _PROD_PLATFORM_DEPS + all_crate_deps(normal = True),
 )
 
 cladefs_rust_test(
     name = "machined_unit_test",
     aliases = _ALIASES,
     crate = ":machined_lib_for_test",
+    hvf_entitlement = True,
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
+    tags = ["local"],
     target_compatible_with = _COMPAT,
     deps = [
         "//crates/cladefs_core:cladefs_core_for_test",
         "//crates/cladefsd:cladefsd_for_test",
-    ] + all_crate_deps(normal = True, normal_dev = True),
+    ] + _TEST_PLATFORM_DEPS + all_crate_deps(normal = True, normal_dev = True),
+)
+
+cladefs_rust_test(
+    name = "machined_macos_test",
+    srcs = [
+        "tests/common/mod.rs",
+        "tests/machined.rs",
+    ],
+    aliases = _ALIASES,
+    crate_root = "tests/machined.rs",
+    data = [
+        ":machined-vm",
+        ":tls_testdata",
+    ],
+    hvf_entitlement = True,
+    proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
+    rustc_env = {
+        "CARGO_BIN_EXE_machined-vm": "$(rootpath :machined-vm)",
+    },
+    tags = [
+        "hvf",
+        "local",
+    ],
+    target_compatible_with = _MACOS_ARM64_COMPAT,
+    timeout = "long",
+    deps = [
+        ":machined_lib_for_test",
+        "//crates/cladefs_core:cladefs_core_for_test",
+        "//crates/cladefsd:cladefsd_for_test",
+        "//crates/libcladefs:libcladefs_for_test",
+        "//crates/machine_net",
+    ] + _TEST_PLATFORM_DEPS + all_crate_deps(normal = True, normal_dev = True),
 )
 
 cladefs_rust_test(
@@ -113,7 +185,7 @@ cladefs_rust_test(
     crate_root = "tests/linux_firecracker.rs",
     data = [":tls_testdata"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
-    target_compatible_with = _COMPAT,
+    target_compatible_with = _LINUX_COMPAT,
     deps = [
         ":machined_lib_for_test",
         "//crates/cladefs_core:cladefs_core_for_test",
@@ -140,7 +212,7 @@ cladefs_rust_test(
         "//crates/cladefsd:cladefsd_for_test",
         "//crates/libcladefs:libcladefs_for_test",
         "//crates/machine_net",
-    ] + all_crate_deps(normal = True, normal_dev = True),
+    ] + _TEST_PLATFORM_DEPS + all_crate_deps(normal = True, normal_dev = True),
 )
 
 cladefs_rust_test(
@@ -156,7 +228,7 @@ cladefs_rust_test(
         "local",
         "manual",
     ],
-    target_compatible_with = _COMPAT,
+    target_compatible_with = _LINUX_COMPAT,
     deps = [
         ":machined_lib_for_test",
         "//crates/cladefs_core:cladefs_core_for_test",

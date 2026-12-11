@@ -149,9 +149,6 @@ jobs:
         uses: ./.github/actions/bazel
         with:
           cache-key: ${{ matrix.cache_key }}
-      - name: Rust, as rust-toolchain.toml pins it
-        if: matrix.parts == 'worker'
-        run: rustup toolchain install
       # Go's latest: go/generate.sh's buf may want a newer Go than go.mod, which `go run` would
       # fetch.
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -159,36 +156,6 @@ jobs:
         with:
           go-version: stable
           cache-dependency-path: go/go.sum
-      # The worker part's: wasm-bindgen at Cargo.lock's version (its CLI and crate share an ABI;
-      # workers/cladefs-gc/scripts/wasm.sh refuses another), pnpm as the Worker's package.json pins
-      # it, and Node.
-      - name: wasm-bindgen, at Cargo.lock's version
-        if: matrix.parts == 'worker'
-        id: wasm-bindgen
-        run: |
-          version=$(awk '/^name = "wasm-bindgen"$/ { getline; gsub(/version = |"/, ""); print; exit }' Cargo.lock)
-          echo "tool=wasm-bindgen@$version" >> "$GITHUB_OUTPUT"
-      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
-        if: matrix.parts == 'worker'
-        with:
-          tool: ${{ steps.wasm-bindgen.outputs.tool }}
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-        if: matrix.parts == 'worker'
-        with:
-          package_json_file: workers/cladefs-gc/package.json
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        if: matrix.parts == 'worker'
-        with:
-          node-version: 26
-          cache: pnpm
-          cache-dependency-path: workers/cladefs-gc/pnpm-lock.yaml
-      # Smart Cargo dependency cache (only for the non-Bazel worker part).
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: matrix.workspaces != ''
-        with:
-          workspaces: ${{ matrix.workspaces }}
-          shared-key: linux-${{ matrix.cache_key }}
-          cache-on-failure: true
       # DAX's tests take faults through /dev/userfaultfd, root's alone on the runner, as a test
       # host gives it to the kvm group (docs/operating-a-host.md).
       - name: Let the tests use userfaultfd
@@ -227,18 +194,10 @@ jobs:
       CLADEFS_TEST_PARTS: ${{ matrix.parts }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Bazel
+        uses: ./.github/actions/bazel
         with:
-          submodules: true
-      - name: Rust, as rust-toolchain.toml pins it
-        run: rustup toolchain install
-      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
-        with:
-          tool: cargo-nextest
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: ${{ matrix.workspaces }}
-          shared-key: ${{ matrix.cache_key }}
-          cache-on-failure: true
+          cache-key: ${{ matrix.cache_key }}
       # cladefs: the files a daemon may keep open, as a host's (board 13850): macOS lets a process
       # keep 10,240 (kern.maxfilesperproc), which serves 38 VM processes' connections, fewer than
       # the control API's tests open at once; each daemon raises its own limit to it.

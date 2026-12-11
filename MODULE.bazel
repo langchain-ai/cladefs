@@ -19,6 +19,8 @@ bazel_dep(name = "rules_shell", version = "0.10.0")
 bazel_dep(name = "rules_python", version = "2.5.1")
 bazel_dep(name = "rules_pkg", version = "1.3.0")
 bazel_dep(name = "toolchains_musl", version = "0.2.0")
+bazel_dep(name = "rules_nodejs", version = "6.7.7")
+bazel_dep(name = "aspect_rules_js", version = "3.6.1")
 bazel_dep(name = "abseil-cpp", version = "20250814.1")
 bazel_dep(name = "highway", version = "1.3.0.bcr.1")
 
@@ -64,10 +66,11 @@ rust = use_extension("@rules_rust//rust:extensions.bzl", "rust")
         ("aarch64-unknown-linux-gnu", ["@platforms//os:linux", "@platforms//cpu:aarch64", "//tools/platforms:gnu"]),
         ("x86_64-unknown-linux-musl", ["@platforms//os:linux", "@platforms//cpu:x86_64", "//tools/platforms:musl"]),
         ("aarch64-unknown-linux-musl", ["@platforms//os:linux", "@platforms//cpu:aarch64", "//tools/platforms:musl"]),
+        ("wasm32-unknown-unknown", ["@platforms//cpu:wasm32", "@rules_rust//rust/platform/os:unknown"]),
     ]
 ]
 
-# Also allow macOS ARM64 hosts to cross-compile to static Linux musl.
+# Also allow macOS ARM64 hosts to cross-compile to static Linux musl and wasm32.
 rust.repository_set(
     name = "rust_musl_macos_aarch64",
     edition = "2024",
@@ -93,6 +96,15 @@ rust.repository_set(
         "//tools/platforms:musl",
     ],
     target_triple = "aarch64-unknown-linux-musl",
+)
+
+rust.repository_set(
+    name = "rust_musl_macos_aarch64",
+    target_compatible_with = [
+        "@platforms//cpu:wasm32",
+        "@rules_rust//rust/platform/os:unknown",
+    ],
+    target_triple = "wasm32-unknown-unknown",
 )
 
 rust.toolchain(
@@ -147,6 +159,9 @@ _MEMBER_MANIFESTS = [
     "//crates/gcs_proto:Cargo.toml",
     "//crates/host_fs:Cargo.toml",
     "//crates/libcladefs:Cargo.toml",
+    "//crates/libmachine:Cargo.toml",
+    "//crates/libmachine-agent:Cargo.toml",
+    "//crates/libmachine-firecracker:Cargo.toml",
     "//crates/local_cell:Cargo.toml",
     "//crates/machine_net:Cargo.toml",
     "//crates/machined:Cargo.toml",
@@ -182,6 +197,7 @@ _SUPPORTED_TRIPLES = [
     "aarch64-unknown-linux-musl",
     "aarch64-apple-darwin",
     "x86_64-apple-darwin",
+    "wasm32-unknown-unknown",
 ]
 
 crate = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate")
@@ -234,6 +250,28 @@ filegroup(name = "crate_compile_data", srcs = glob(["**"], exclude = ["**/* *", 
     ]
 ]
 
+# Workspace feature unification enables `rand_core 0.9.5`'s `os_rng` -> `getrandom 0.3.4`, which
+# `imbl` reaches on wasm32 even though Cargo per-package builds omit `os_rng`. Enable getrandom
+# 0.3's `wasm_js` backend on wasm32 so wasm32 builds cleanly under the unified `@crates` repo.
+crate.annotation(
+    additive_build_file_content = """
+exports_files(["src/lib.rs"])
+filegroup(name = "crate_srcs", srcs = glob(["**/*.rs"]))
+filegroup(name = "crate_compile_data", srcs = glob(["**"], exclude = ["**/* *", "BUILD", "BUILD.bazel", "WORKSPACE", "WORKSPACE.bazel"]))
+""",
+    crate = "getrandom",
+    extra_aliased_targets = {
+        "getrandom-0.3-build-script": "build_script_build",
+        "getrandom-0.3-compile-data": "crate_compile_data",
+        "getrandom-0.3-env": "cargo_toml_env_vars",
+        "getrandom-0.3-lib-rs": "src/lib.rs",
+        "getrandom-0.3-srcs": "crate_srcs",
+    },
+    override_target_lib = "//tools/bazel:getrandom_0_3_lib",
+    repositories = ["crates"],
+    version = "=0.3.4",
+)
+
 # Guest E2E test harness crates not present in root Cargo.lock (pinned to guest/tests/Cargo.toml).
 crate.spec(
     features = ["derive"],
@@ -267,6 +305,32 @@ crate.from_specs(
         "aarch64-unknown-linux-gnu",
         "x86_64-unknown-linux-musl",
         "aarch64-unknown-linux-musl",
+        "aarch64-apple-darwin",
+        "x86_64-apple-darwin",
+    ],
+)
+
+# Bazel-built wasm-bindgen CLI pinned to Cargo.lock's exact wasm-bindgen crate version (0.2.129)
+# so `//workers/cladefs-gc:wasm` never depends on a host wasm-bindgen installation or risks an
+# ABI mismatch. (Resolved via crate.from_specs like guest_tests_crates; transitive dependency
+# locking is tracked separately.)
+crate.spec(
+    package = "wasm-bindgen-cli",
+    repositories = ["wasm_bindgen_crates"],
+    version = "=0.2.129",
+)
+crate.annotation(
+    crate = "wasm-bindgen-cli",
+    gen_binaries = ["wasm-bindgen"],
+    repositories = ["wasm_bindgen_crates"],
+)
+crate.from_specs(
+    name = "wasm_bindgen_crates",
+    supported_platform_triples = [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+        "x86_64-apple-darwin",
     ],
 )
 
@@ -309,7 +373,7 @@ crate.from_cargo(
     ],
 )
 
-use_repo(crate, "crates", "firecracker_crates", "guest_tests_crates", "tlx_crates")
+use_repo(crate, "crates", "firecracker_crates", "guest_tests_crates", "tlx_crates", "wasm_bindgen_crates")
 
 # -----------------------------------------------------------------------------
 # Go Toolchain & Dependencies (pinned via go/go.mod: Go 1.26.0)
@@ -360,6 +424,20 @@ v8_archive(
         "//crates/v8_wasm:patches/0005-v8-use-precomputed-memory0_safe_limit-for-2-insn-mem.patch",
     ],
 )
+
+# -----------------------------------------------------------------------------
+# Node.js Toolchain & pnpm Lockfile Packages for workers/cladefs-gc (aspect_rules_js)
+# -----------------------------------------------------------------------------
+node = use_extension("@rules_nodejs//nodejs:extensions.bzl", "node")
+node.toolchain(node_version = "24.22.1")
+
+npm = use_extension("@aspect_rules_js//npm:extensions.bzl", "npm")
+npm.npm_translate_lock(
+    name = "worker_gc_npm",
+    pnpm_lock = "//workers/cladefs-gc:pnpm-lock.yaml",
+    verify_node_modules_ignored = "//:.bazelignore",
+)
+use_repo(npm, "worker_gc_npm")
 
 # -----------------------------------------------------------------------------
 # Pinned Amazon Linux 6.18 Kernel Sources for guest/linux

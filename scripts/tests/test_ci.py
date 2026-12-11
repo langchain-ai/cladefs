@@ -79,11 +79,11 @@ class Ci(unittest.TestCase):
         for part, has in packages().items():
             if part == "scripts":
                 continue
-            if entries[part]["use_bazel"]:
-                self.assertIn("lld", has, part)
-            if part in ("workspace", "unit", "worker"):
+            self.assertTrue(entries[part]["use_bazel"], part)
+            self.assertIn("lld", has, part)
+            if part in ("workspace", "unit"):
                 self.assertLessEqual({"elfutils", "sqlite3"}, has, part)
-            if part in ("firecracker", "worker"):
+            if part == "firecracker":
                 self.assertLessEqual({"clang", "libseccomp-dev"}, has, part)
 
     def test_pr_matrix_is_fast_and_path_filtered(self):
@@ -104,13 +104,13 @@ class Ci(unittest.TestCase):
         bazel_names = {e["name"] for e in bazel_pr["linux"]}
         self.assertLessEqual(
             {"unit (core)", "unit (daemon)", "unit (cladefs)", "clippy (core)", "clippy (extra)",
-             "madsim (1/2)", "madsim (2/2)", "shuttle", "guest", "go", "firecracker"},
+             "madsim (1/2)", "madsim (2/2)", "shuttle", "guest", "go", "firecracker", "worker"},
             bazel_names,
         )
         for entry in bazel_pr["linux"]:
             if entry["parts"] != "scripts":
                 self.assertTrue(entry["use_bazel"], entry["name"])
-                self.assertEqual(entry["workspaces"], "", entry["name"])
+                self.assertNotIn("workspaces", entry, entry["name"])
 
         crate_bazel_pr = CI_MATRIX.compute("pull_request", ["crates/v8_wasm/BUILD.bazel"])
         self.assertIn("unit (core)", {e["name"] for e in crate_bazel_pr["linux"]})
@@ -203,7 +203,8 @@ class Ci(unittest.TestCase):
             self.assertNotIn("fuse3", pkg_set)
         test_job = job()
         self.assertNotIn("fuse3", test_job)
-        self.assertIn("if: matrix.parts == 'worker'\n        run: rustup toolchain install", test_job)
+        self.assertNotIn("rustup toolchain install", test_job)
+        self.assertNotIn("Swatinem/rust-cache", test_job)
         self.assertIn("if: matrix.use_bazel\n        uses: ./.github/actions/bazel", test_job)
         self.assertNotIn("tool: cargo-nextest", test_job)
         self.assertIn("if (( avail_gb >= 50 )); then", test_job)
@@ -388,23 +389,27 @@ class Ci(unittest.TestCase):
             self.assertIn(f"if part {part}; then", script, part)
 
     def test_the_worker_part_runs_what_the_worker_runs(self):
-        """Board 14524: the worker part builds gc_wasm for wasm32 as the Worker deploys it and runs
-        the Worker's checks, tests and build, installed by its lockfile; CI gives it wasm-bindgen at
-        Cargo.lock's version, and pnpm as the Worker's package.json pins it."""
+        """Board 14524: the worker part builds gc_wasm for wasm32 via Bazel (hermetic wasm-bindgen
+        pinned to Cargo.lock's exact wasm-bindgen version) and runs the Worker's checks, tests, and
+        production bundle through Bazel (`//:worker_tests` + `//workers/cladefs-gc:dist`)."""
         script = TEST_SH.read_text()
         body = re.search(r"^if part worker; then\n(.*?)^fi$", script,
                          re.MULTILINE | re.DOTALL).group(1)
-        self.assertIn('"$root/workers/cladefs-gc/scripts/wasm.sh"', body)
-        for step in ["pnpm install --frozen-lockfile", "pnpm run check", "pnpm test --run",
-                     "pnpm run build"]:
-            self.assertIn(step, body)
+        self.assertIn("bazel test --keep_going //:worker_tests", body)
+        self.assertIn("bazel build //workers/cladefs-gc:dist", body)
         wasm = (ROOT / "workers/cladefs-gc/scripts/wasm.sh").read_text()
-        self.assertIn("--target wasm32-unknown-unknown --release", wasm)
-        self.assertIn("cargo build --locked", wasm)
-        self.assertIn('[[ $have == "$want" ]]', wasm)
-        self.assertIn('echo "tool=wasm-bindgen@$version"', job())
-        self.assertIn("package_json_file: workers/cladefs-gc/package.json", job())
-        self.assertIn("cache-dependency-path: workers/cladefs-gc/pnpm-lock.yaml", job())
+        self.assertIn("bazel build //workers/cladefs-gc:wasm", wasm)
+        # Hermetic wasm-bindgen-cli in MODULE.bazel must match Cargo.lock's wasm-bindgen version.
+        lock = (ROOT / "Cargo.lock").read_text()
+        lock_m = re.search(r'name = "wasm-bindgen"\nversion = "([^"]+)"', lock)
+        self.assertIsNotNone(lock_m, "Cargo.lock missing wasm-bindgen")
+        module = (ROOT / "MODULE.bazel").read_text()
+        mod_m = re.search(
+            r'package = "wasm-bindgen-cli",\s*repositories = \["wasm_bindgen_crates"\],\s*version = "=([^"]+)"',
+            module,
+        )
+        self.assertIsNotNone(mod_m, "MODULE.bazel missing wasm-bindgen-cli spec")
+        self.assertEqual(mod_m.group(1), lock_m.group(1))
         package = (ROOT / "workers/cladefs-gc/package.json").read_text()
         self.assertRegex(package, r'"packageManager": "pnpm@\d+\.\d+\.\d+"')
 
@@ -479,14 +484,17 @@ class Ci(unittest.TestCase):
                       CI.read_text())
 
     def test_macos_runs_what_compiles_for_macos(self):
-        """TASK-149.20.2: macOS is skipped on pull_request, runs full workspace + guest on push to
-        main and workflow_dispatch, and madsim + shuttle nightly in nightly.yml."""
+        """TASK-149.20.2: macOS is skipped on pull_request, runs full Bazel workspace + guest on
+        push to main and workflow_dispatch, and madsim + shuttle nightly in nightly.yml."""
         text = CI.read_text()
         macos = re.search(r"^  macos:\n(.*?)^  \S", text, re.MULTILINE | re.DOTALL).group(1)
         self.assertIn("runs-on: macos-15", macos)
         self.assertIn("CLADEFS_TEST_PARTS: ${{ matrix.parts }}", macos)
+        self.assertIn("uses: ./.github/actions/bazel", macos)
+        self.assertNotIn("rustup toolchain install", macos)
+        self.assertNotIn("cargo-nextest", macos)
         self.assertIn("run: scripts/test.sh --no-fail-fast", macos)
-        self.assertIn("submodules: true", macos)
+        self.assertNotIn("cargo nextest", TEST_SH.read_text())
         self.assertEqual(CI_MATRIX.compute("pull_request", ["crates/local_cell/src/lib.rs", "scripts/macos-link.sh"])["macos"], [])
         self.assertEqual([e["parts"] for e in CI_MATRIX.compute("push", [])["macos"]],
                          ["workspace", "guest"])

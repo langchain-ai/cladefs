@@ -29,6 +29,20 @@ filegroup(
     visibility = ["//visibility:public"],
 )
 
+# macOS arm64 release binaries bundle (ad-hoc signed with Hypervisor.framework entitlement).
+filegroup(
+    name = "macos_release_bins",
+    srcs = [
+        "//crates/machined:machined",
+        "//crates/machined:machined-vm",
+    ],
+    target_compatible_with = [
+        "@platforms//os:macos",
+        "@platforms//cpu:aarch64",
+    ],
+    visibility = ["//visibility:public"],
+)
+
 # Firecracker VMM + Jailer binaries (Linux only; builds static musl with --config=musl-*).
 filegroup(
     name = "vmm_bins",
@@ -83,6 +97,17 @@ filegroup(
     srcs = [
         "//crates/cladefs_gofer:cladefs-gofer",
         "//crates/cladefs_lisafs_guest:cladefs-lisafsd",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+# Cloudflare Worker collector verification suite (build //workers/cladefs-gc:dist alongside these).
+test_suite(
+    name = "worker_tests",
+    tags = ["worker"],
+    tests = [
+        "//workers/cladefs-gc:check_test",
+        "//workers/cladefs-gc:vitest_test",
     ],
     visibility = ["//visibility:public"],
 )

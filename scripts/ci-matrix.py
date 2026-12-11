@@ -4,11 +4,11 @@
 # found in the LICENSE file.
 """Computes the CI job matrices and job flags for .github/workflows/ci.yml.
 
-All Linux Rust, Go, guest-test, Firecracker, madsim, shuttle/loom, sim, clippy, soak,
-object-stores, guide, and musl-release CI jobs build and test via Bazel (`./.github/actions/bazel`
-with `lld`). Only `worker` (`workers/cladefs-gc`), `scripts` (fast Python runner), `deny`,
-`firecracker-lock`/`firecracker-series`, and `macos` (Hypervisor.framework `libmachine`) stay
-outside Bazel.
+All Linux and macOS Rust, Go, guest-test, Firecracker, madsim, shuttle/loom, sim, clippy, soak,
+object-stores, guide, Cloudflare Worker (`workers/cladefs-gc`), and musl-release CI jobs build and
+test via Bazel (`./.github/actions/bazel` with `lld` on Linux and Apple ld on macOS). Only
+`scripts` (fast Python runner), `deny`, and `firecracker-lock`/`firecracker-series` stay outside
+Bazel.
 
 On `push` (main) and `workflow_dispatch`, every Linux part (full 2-way workspace, 2-way clippy,
 sim, 200-seed madsim + rule searches, shuttle, scripts with Coccinelle, guest, go, firecracker,
@@ -43,7 +43,6 @@ import sys
 # Minimal apt packages per Linux CI job class (no fuse3: nothing in ci.yml mounts FUSE).
 TEST_RUNTIME_PACKAGES = "lld elfutils sqlite3"
 BAZEL_LLD_PACKAGES = "lld"
-WORKER_PACKAGES = "clang elfutils sqlite3 libseccomp-dev"
 
 # Bazel package groups that disjointly partition `//crates/...`:
 # `unit (core)` excludes the six top-level daemon/facade/adapter crates (so every newly added
@@ -63,10 +62,6 @@ WORKSPACE_SHARD_2_TARGETS = f"{UNIT_DAEMON_TARGETS} {UNIT_CLADEFS_TARGETS}"
 # BUILD.bazel and *.bzl DO affect Bazel CI jobs).
 NON_CODE_IN_CRATES = re.compile(
     r"^crates/(?:.*/)?(?:[^/]+\.md$|mutants(?:\.sh|/.*)$)"
-)
-# Files under crates/ that do not affect the non-Bazel Cargo `worker` job.
-NON_CARGO_IN_CRATES = re.compile(
-    r"^crates/(?:.*/)?(?:BUILD\.bazel$|[^/]+\.bzl$|[^/]+\.md$|mutants(?:\.sh|/.*)$)"
 )
 
 # Path patterns that trigger each subsystem on pull_request.
@@ -101,7 +96,7 @@ PATTERNS = {
         rf"Cargo\.lock$|{BAZEL_CORE}|scripts/(firecracker-cargo\.sh|test\.sh|lib/bazel-test\.sh)$|{CI_SELF})"
     ),
     "worker": re.compile(
-        rf"^(workers/|crates/gc_wasm/|Cargo\.lock$|scripts/test\.sh$|{CI_SELF})"
+        rf"^(workers/|crates/gc_wasm/|Cargo\.lock$|{BAZEL_CORE}|scripts/test\.sh$|{CI_SELF})"
     ),
     "cocci": re.compile(
         rf"^(guest/|scripts/cocci|scripts/tests/test_cocci_guest\.py$|{CI_SELF})"
@@ -116,8 +111,6 @@ def matches_any(files, key):
     pat = PATTERNS[key]
     if key == "scripts":
         candidates = files
-    elif key == "worker":
-        candidates = [path for path in files if not NON_CARGO_IN_CRATES.search(path)]
     else:
         candidates = [path for path in files if not NON_CODE_IN_CRATES.search(path)]
     return any(pat.search(path) for path in candidates)
@@ -130,7 +123,6 @@ def linux_entry(name, parts, **overrides):
         "packages": BAZEL_LLD_PACKAGES,
         "extra_args": "",
         "use_bazel": True,
-        "workspaces": "",
         "cache_key": parts,
         "free_disk": False,
         "submodules": False,
@@ -270,13 +262,7 @@ def compute(event, files):
         ))
 
     if want("worker"):
-        linux.append(linux_entry(
-            "worker",
-            "worker",
-            packages=WORKER_PACKAGES,
-            use_bazel=False,
-            workspaces=".",
-        ))
+        linux.append(linux_entry("worker", "worker"))
 
     # macOS runs full workspace + guest on push to main and workflow_dispatch (plus madsim/shuttle
     # in nightly.yml), and is skipped on pull_request to keep PR wall-clock under 10 minutes.
@@ -285,13 +271,11 @@ def compute(event, files):
         macos.append({
             "name": "workspace",
             "parts": "workspace",
-            "workspaces": ".",
             "cache_key": "macos-workspace",
         })
         macos.append({
             "name": "guest",
             "parts": "guest",
-            "workspaces": "guest/tests -> target",
             "cache_key": "macos-guest",
         })
 

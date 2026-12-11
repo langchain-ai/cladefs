@@ -56,11 +56,6 @@ _TEST_DEPS = _BASE_DEPS + [
 
 _PROC_MACROS = all_crate_deps(proc_macro = True)
 
-_COMPAT = select({
-    "//tools/bazel:linux_or_madsim": [],
-    "//conditions:default": ["@platforms//:incompatible"],
-})
-
 cladefs_rust_library(
     name = "cladefsd",
     srcs = _LIB_SRCS,
@@ -70,7 +65,6 @@ cladefs_rust_library(
         "//conditions:default": [],
     }),
     proc_macro_deps = _PROC_MACROS,
-    target_compatible_with = _COMPAT,
     deps = _PROD_DEPS + all_crate_deps(normal = True),
 )
 
@@ -82,7 +76,6 @@ cladefs_rust_library(
     crate_name = "cladefsd",
     proc_macro_deps = _PROC_MACROS,
     tags = ["manual"],
-    target_compatible_with = _COMPAT,
     deps = _BASE_DEPS + [
         "//crates/bucket_cell:bucket_cell_keys_testing",
         "//crates/cladefs_core:cladefs_core_testing",
@@ -101,7 +94,6 @@ cladefs_rust_library(
     crate_features = ["failpoints", "testing", "tests-kms"],
     crate_name = "cladefsd",
     proc_macro_deps = _PROC_MACROS,
-    target_compatible_with = _COMPAT,
     deps = _TEST_DEPS + all_crate_deps(normal = True),
 )
 
@@ -114,11 +106,11 @@ cladefs_rust_test(
     isolated = True,
     proc_macro_deps = all_crate_deps(proc_macro_dev = True),
     shard_count = 4,
-    # Native Linux unit tests (real host sockets/threads); madsim simulation runs in
+    # Native unit tests (real host sockets/threads on Linux and macOS); madsim simulation runs in
     # //crates/cladefs:madsim_test (board 15965).
     target_compatible_with = select({
-        "//tools/bazel:linux_native": [],
-        "//conditions:default": ["@platforms//:incompatible"],
+        "//tools/bazel:madsim_enabled": ["@platforms//:incompatible"],
+        "//conditions:default": [],
     }),
     timeout = "long",
     deps = all_crate_deps(normal_dev = True) + ["//crates/fault_injection"],

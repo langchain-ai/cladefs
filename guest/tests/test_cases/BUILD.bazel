@@ -27,7 +27,6 @@ cladefs_rust_library(
     proc_macro_deps = [
         "//guest/tests/macros",
     ],
-    target_compatible_with = ["@platforms//os:linux"],
     deps = _BASE_DEPS + [
         "//crates/base32_id",
         "//crates/bucket_cell:bucket_cell_testing",
@@ -60,7 +59,6 @@ cladefs_rust_test(
     name = "test_cases_host_test",
     crate = ":test_cases_host",
     crate_features = ["host"],
-    target_compatible_with = ["@platforms//os:linux"],
 )
 
 cladefs_rust_test(

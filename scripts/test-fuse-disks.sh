@@ -8,10 +8,12 @@
 # loop-mounted on one read back by the next daemon of the host's disks. They need root (a mount
 # every user reaches, loop devices), /dev/fuse (`modprobe fuse`, which this loads if it can),
 # loop devices, and mkfs.xfs, xfs_repair and fstrim (xfsprogs, util-linux;
-# scripts/host-packages.txt): run as root, or through sudo. Arguments are passed to cargo nextest.
+# scripts/host-packages.txt): run as root, or through sudo. Optional first argument is a test-name
+# regex (default: `.`).
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
+source "$root/scripts/lib/bazel-test.sh"
 (( EUID == 0 )) || { echo "$0: the FUSE disk files' tests need root: run it as root, or through sudo" >&2; exit 1; }
 [[ -e /dev/fuse ]] || modprobe fuse
 [[ -e /dev/fuse ]] || { echo "$0: no /dev/fuse: the kernel has no FUSE" >&2; exit 1; }
@@ -20,5 +22,9 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 for tool in mkfs.xfs xfs_repair fstrim losetup; do
     command -v "$tool" > /dev/null || { echo "$0: no $tool: install xfsprogs and util-linux" >&2; exit 1; }
 done
-cargo nextest run --manifest-path "$root/Cargo.toml" -p cladefs --test fuse \
-    --run-ignored only "$@"
+regex="${1:-.}"
+if (( $# > 1 )); then
+    echo "$0: expected at most one regex argument, got $*" >&2
+    exit 2
+fi
+(cd "$root" && bazel_run_filtered_tests --ignored-only "$regex" //crates/cladefs:fuse_test)

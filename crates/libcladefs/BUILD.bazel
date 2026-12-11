@@ -21,18 +21,12 @@ _ALIASES = {
 
 _LIB_SRCS = glob(["src/**/*.rs"])
 
-_COMPAT = select({
-    "//tools/bazel:linux_or_madsim": [],
-    "//conditions:default": ["@platforms//:incompatible"],
-})
-
 # The daemon a process embeds (board 13471): cladefsd's library and its client, as cladefsd's
 # binary has them.
 cladefs_rust_library(
     name = "libcladefs",
     srcs = _LIB_SRCS,
     aliases = _ALIASES,
-    target_compatible_with = _COMPAT,
     deps = [
         "//crates/bucket_cell",
         "//crates/cladefs_config",
@@ -49,7 +43,6 @@ cladefs_rust_library(
     srcs = _LIB_SRCS,
     aliases = _ALIASES,
     crate_name = "libcladefs",
-    target_compatible_with = _COMPAT,
     deps = [
         "//crates/bucket_cell:bucket_cell_testing",
         "//crates/cladefs_config",
@@ -66,7 +59,6 @@ cladefs_rust_test(
     aliases = _ALIASES,
     isolated = True,
     proc_macro_deps = all_crate_deps(proc_macro_dev = True),
-    target_compatible_with = _COMPAT,
     deps = [
         ":libcladefs_for_test",
         "//crates/cladefs_core:cladefs_core_for_test",

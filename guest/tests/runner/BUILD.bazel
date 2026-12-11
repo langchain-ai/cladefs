@@ -11,7 +11,6 @@ exports_files(["Cargo.toml"])
 cladefs_rust_binary(
     name = "runner",
     srcs = glob(["src/**/*.rs"]),
-    target_compatible_with = ["@platforms//os:linux"],
     deps = [
         "//guest/tests/test_cases:test_cases_host",
         "@crates//:anyhow",
@@ -26,5 +25,4 @@ cladefs_rust_binary(
 cladefs_rust_test(
     name = "runner_test",
     crate = ":runner",
-    target_compatible_with = ["@platforms//os:linux"],
 )

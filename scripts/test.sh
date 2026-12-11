@@ -5,27 +5,23 @@
 
 # Run clippy's rules (clippy.toml), the test suite, the simulation of the bucket's protocol, the concurrency
 # tests under Shuttle and the models of memory orderings under loom, the scripts' tests
-# (scripts/tests) and the mutant runners' checks, the Go client's (go/), and on Linux the guest
-# tests' own tests (guest/tests, both halves) and the VMM's own that cladefs adds to
-# (vendor/firecracker, built as cladefs builds it: scripts/firecracker-cargo.sh): what CI runs, a
-# part a job; on an arm64 Mac, libmachine's, its Firecracker-compatible VMM's and machined's with
-# their guests on Hypervisor.framework (the part hvf).
-# Arguments are passed to the suite's and the simulation's `cargo nextest run`. CLADEFS_TEST_PARTS
-# names the parts to run, separated by spaces (default: all of clippy, workspace, sim, madsim,
-# shuttle, scripts, go, and guest and firecracker on Linux, hvf and guest on an arm64
-# Mac). The part unit, in no default, runs the
-# workspace's unit tests alone, about a minute: the workspace part's tests but the slow ones the
-# nextest profile unit leaves out (.config/nextest.toml). The part worker, in no default, as it
-# needs Node, pnpm and wasm-bindgen, builds the Cloudflare Worker collector as it is deployed and
-# runs its checks and tests (workers/cladefs-gc).
+# (scripts/tests) and the mutant runners' checks, the Go client's (go/), the guest tests' own tests
+# (guest/tests), and on Linux the VMM's own that cladefs adds to (vendor/firecracker): what CI runs,
+# a part a job; on an arm64 Mac, libmachine's, its Firecracker-compatible VMM's and machined's with
+# their guests on Hypervisor.framework (the part hvf). All Rust, Go, guest, Firecracker, macOS, and
+# Cloudflare Worker parts build and run via Bazel.
+# CLADEFS_TEST_PARTS names the parts to run, separated by spaces (default: all of clippy, workspace,
+# sim, madsim, shuttle, scripts, go, and guest and firecracker on Linux, hvf and guest on an arm64
+# Mac). The part unit, in no default, runs the workspace's unit tests alone, about a minute: the
+# workspace part's tests minus the slow ones the unit profile leaves out (.config/nextest.toml). The
+# part worker, in no default, builds the Cloudflare Worker collector (workers/cladefs-gc) for wasm32
+# via Bazel (hermetic wasm-bindgen + Node/pnpm) and runs its checks, tests, and production bundle.
 #
-# The workspace part's ext4 disk imports need e2fsprogs 1.47.1 or later on PATH, with libarchive,
+# The workspace part's ext4 disk imports need e2fsprogs 1.47.1 or later (with libarchive) installed
+# in /usr/local/{sbin,bin} or /usr/sbin (Bazel tests use a hermetic PATH without custom user dirs),
 # whose mke2fs reads the tar they stream it (`mke2fs -d -`; docs/operating.md, board 16112):
 # on an older one they fail, refused with ENOTSUP. CI's runner builds one
 # (.github/actions/e2fsprogs).
-#
-# Every cargo call is --locked: a lock file that is not as Cargo resolves its manifests fails the
-# part, rather than being rewritten under it (board 8601).
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -84,8 +80,12 @@ if part clippy; then
                 //crates/cladefs_core:cladefs_core_shuttle_test \
                 //crates/cladefs_core:cladefs_core_loom_test \
                 //crates/virtio_extent:virtio_extent_loom_test
-            # libmachine's crates (doc-30) and machined's: all of clippy's default lints.
-            bazel build --keep_going --config=clippy-strict "${libmachine_targets[@]}"
+            # libmachine's crates (doc-30) and machined's: all of clippy's default lints, including
+            # the manual `*_unsigned` rust_test targets behind `hvf_entitlement` wrappers.
+            bazel build --keep_going --config=clippy-strict "${libmachine_targets[@]}" \
+                //crates/libmachine:libmachine_test_unsigned \
+                //crates/libmachine-firecracker:libmachine_firecracker_test_unsigned \
+                //crates/machined:machined_unit_test_unsigned
             # The madsim build's (doc-24, board 5652): .rmeta-only clippy under --cfg=madsim.
             bazel build --keep_going --config=madsim-clippy //:madsim_tests
         )
@@ -95,60 +95,48 @@ fi
 # soaks, and its rules' seed searches, each until a seed with the rule off finds what the rule
 # prevents, up to 20,000. Its own part, built with --config=sim, optimized with a debug build's
 # checks (TASK-188).
-sim='package(local_cell) & test(/^sim::/)'
 if part workspace; then
-    if [[ $(uname) == Linux ]]; then
-        source "$root/scripts/lib/bazel-test.sh"
-        bazel_check_test_args "scripts/test.sh (workspace)" "$@"
-        workspace_targets=(//crates/...)
-        if [[ -n ${CLADEFS_WORKSPACE_TARGETS:-} ]]; then
-            read -ra workspace_targets <<< "$CLADEFS_WORKSPACE_TARGETS"
-        fi
-        (cd "$root" && bazel test --keep_going --test_tag_filters=-madsim,-shuttle,-loom,-sim -- "${workspace_targets[@]}")
-    else
-        cargo nextest run --locked --manifest-path "$root/Cargo.toml" --workspace \
-            -E "not ($sim)" "$@"
+    source "$root/scripts/lib/bazel-test.sh"
+    bazel_check_test_args "scripts/test.sh (workspace)" "$@"
+    workspace_targets=(//crates/...)
+    if [[ -n ${CLADEFS_WORKSPACE_TARGETS:-} ]]; then
+        read -ra workspace_targets <<< "$CLADEFS_WORKSPACE_TARGETS"
     fi
+    (cd "$root" && bazel test --keep_going --test_tag_filters=-madsim,-shuttle,-loom,-sim,-hvf -- "${workspace_targets[@]}")
 fi
 if part unit; then
-    if [[ $(uname) == Linux ]]; then
-        source "$root/scripts/lib/bazel-test.sh"
-        bazel_check_test_args "scripts/test.sh (unit)" "$@"
-        unit_targets=(//crates/...)
-        if [[ -n ${CLADEFS_UNIT_TARGETS:-} ]]; then
-            read -ra unit_targets <<< "$CLADEFS_UNIT_TARGETS"
-        fi
-        tag_filters="-madsim,-shuttle,-loom,-sim,-slow"
-        unit_bazel_args=(--test_env=CLADEFS_UNIT_PROFILE=1)
-        if [[ ${CLADEFS_SKIP_FUSE:-0} == 1 ]]; then
-            tag_filters+=",-fuse"
-            unit_bazel_args+=(--test_env=CLADEFS_SKIP_FUSE=1)
-        fi
-        (cd "$root" && bazel test --keep_going "--test_tag_filters=$tag_filters" \
-            ${unit_bazel_args[@]+"${unit_bazel_args[@]}"} -- "${unit_targets[@]}")
-    else
-        unit_scope=(--workspace)
-        if [[ -n ${CLADEFS_UNIT_PACKAGES:-} ]]; then
-            read -ra unit_scope <<< "$CLADEFS_UNIT_PACKAGES"
-        fi
-        cargo nextest run --locked --manifest-path "$root/Cargo.toml" "${unit_scope[@]}" \
-            --profile unit "$@"
+    source "$root/scripts/lib/bazel-test.sh"
+    bazel_check_test_args "scripts/test.sh (unit)" "$@"
+    unit_targets=(//crates/...)
+    if [[ -n ${CLADEFS_UNIT_TARGETS:-} ]]; then
+        read -ra unit_targets <<< "$CLADEFS_UNIT_TARGETS"
     fi
+    tag_filters="-madsim,-shuttle,-loom,-sim,-slow,-hvf"
+    unit_bazel_args=(--test_env=CLADEFS_UNIT_PROFILE=1)
+    if [[ ${CLADEFS_SKIP_FUSE:-0} == 1 ]]; then
+        tag_filters+=",-fuse"
+        unit_bazel_args+=(--test_env=CLADEFS_SKIP_FUSE=1)
+    fi
+    (cd "$root" && bazel test --keep_going "--test_tag_filters=$tag_filters" \
+        ${unit_bazel_args[@]+"${unit_bazel_args[@]}"} -- "${unit_targets[@]}")
 fi
 if part sim; then
     source "$root/scripts/lib/bazel-test.sh"
     bazel_check_test_args "scripts/test.sh (sim)" "$@"
     (cd "$root" && bazel test --keep_going --config=sim //crates/local_cell:local_cell_sim_test)
 fi
-# The Cloudflare Worker collector (workers/cladefs-gc, board 14524): gc_wasm built for wasm32 as
-# it is deployed (its scripts/wasm.sh, wasm-bindgen of Cargo.lock's version), then the Worker
-# installed by its lockfile, type-checked, linted and formatted (`check`), its tests run against
-# Miniflare's R2 and its wasm collector (`test`), and bundled (`build`). What runs the collector on
-# wasm: the clippy part lints gc_wasm for wasm32, and runs none of it.
+# The Cloudflare Worker collector (workers/cladefs-gc, board 14524): gc_wasm built for wasm32 via
+# Bazel (hermetic wasm-bindgen at Cargo.lock's version), binding types generated, type-checked,
+# linted and formatted (`check_test`), tested against Miniflare's R2 and wasm collector
+# (`vitest_test`), and bundled (`dist`).
 if part worker; then
-    "$root/workers/cladefs-gc/scripts/wasm.sh"
-    (cd "$root/workers/cladefs-gc" && pnpm install --frozen-lockfile && pnpm run check &&
-        pnpm test --run && pnpm run build)
+    source "$root/scripts/lib/bazel-test.sh"
+    bazel_check_test_args "scripts/test.sh (worker)" "$@"
+    (
+        cd "$root"
+        bazel test --keep_going //:worker_tests
+        bazel build //workers/cladefs-gc:dist
+    )
 fi
 # The build under madsim, the daemon's deterministic simulation (doc-24, TASK-685.12): built via
 # Bazel (--config=madsim: host glibc + lld on Linux, native on macOS) and run across seeds by
@@ -283,9 +271,14 @@ if part guest; then
             fi
         )
     else
-        harness=(cargo nextest run --locked --manifest-path "$root/guest/tests/Cargo.toml")
-        "${harness[@]}" -p test_cases --features host
-        "${harness[@]}" -p runner
+        source "$root/scripts/lib/bazel-test.sh"
+        bazel_check_test_args "scripts/test.sh (guest)" "$@"
+        (
+            cd "$root"
+            bazel test --keep_going \
+                //guest/tests/test_cases:test_cases_host_test \
+                //guest/tests/runner:runner_test
+        )
     fi
 fi
 # On an arm64 Mac, libmachine's, libmachine-firecracker's and machined's tests on
@@ -295,13 +288,22 @@ fi
 # target/arm64-guest. Niced, as the Mac is the user's (the one local build). A test that
 # skipped itself, its guest missing, fails the part.
 if part hvf; then
+    source "$root/scripts/lib/bazel-test.sh"
+    bazel_check_test_args "scripts/test.sh (hvf)" "$@"
     arm64_guest=${LIBMACHINE_GUEST_DIR:-$root/target/arm64-guest}
     [[ -f $arm64_guest/initramfs.cpio && -f ${CLADEFS_GUEST_KERNEL:-$arm64_guest/Image} ]] ||
         { echo "scripts/test.sh: no arm64 guest in $arm64_guest: run crates/libmachine/scripts/arm64-guest.sh" >&2; exit 1; }
     hvf_log=$(mktemp)
-    nice -n 19 cargo nextest run --locked --manifest-path "$root/Cargo.toml" \
-        -p libmachine -p libmachine-agent -p libmachine-firecracker -p machined \
-        --success-output final "$@" 2>&1 | tee "$hvf_log"
+    (
+        cd "$root"
+        nice -n 19 bazel test --keep_going --nocache_test_results --test_output=all \
+            --test_env=CLADEFS_ISOLATED_NOCAPTURE=1 \
+            --test_env=CLADEFS_TEST_NICE=19 \
+            --test_env="LIBMACHINE_GUEST_DIR=$arm64_guest" \
+            --test_env="CLADEFS_GUEST_KERNEL=${CLADEFS_GUEST_KERNEL:-$arm64_guest/Image}" \
+            //crates/libmachine/... //crates/libmachine-agent/... \
+            //crates/libmachine-firecracker/... //crates/machined/...
+    ) 2>&1 | tee "$hvf_log"
     if grep -q "skipping:" "$hvf_log"; then
         grep "skipping:" "$hvf_log" | sort | uniq -c >&2
         echo "scripts/test.sh: libmachine's or machined's tests above skipped themselves" >&2

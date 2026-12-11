@@ -23,25 +23,13 @@ else
     kernel=$CLADEFS_GUEST_KERNEL
 fi
 source "$root/scripts/lib/musl.sh"
-musl_setup
-
-# The path of the executable named $1 that the cargo build on standard input made.
-executable() {
-    python3 -c '
-import json, sys
-for line in sys.stdin:
-    made = json.loads(line)
-    if made.get("reason") == "compiler-artifact" and made["target"]["name"] == sys.argv[1] \
-            and made.get("executable"):
-        print(made["executable"])' "$1" | tail -n 1
-}
-
-tests=$(env "${MUSL_ENV[@]}" cargo test --locked --manifest-path "$root/Cargo.toml" \
-    --target "$MUSL_TARGET" -p cladefs --test mounted --no-run \
-    --message-format json-render-diagnostics | executable mounted)
+bazel_config="musl-$(uname -m)"
+(cd "$root" && bazel build --config="$bazel_config" //crates/cladefs:mounted_test_bin //vendor:firecracker)
+tests="$(cd "$root" && bazel cquery --config="$bazel_config" --output=files //crates/cladefs:mounted_test_bin 2>/dev/null | head -n 1)"
+[[ $tests == /* ]] || tests="$root/$tests"
 musl_verify_static "$tests"
-firecracker=$("$root/scripts/firecracker-cargo.sh" build --release -p firecracker \
-    --message-format json-render-diagnostics | executable firecracker)
+firecracker="$(cd "$root" && bazel cquery --config="$bazel_config" --output=files //vendor:firecracker 2>/dev/null | head -n 1)"
+[[ $firecracker == /* ]] || firecracker="$root/$firecracker"
 
 image=cladefs-mounted-disks-guest
 podman build --quiet -t "$image" - > /dev/null <<'EOF'

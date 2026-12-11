@@ -260,6 +260,9 @@ def main() -> int:
     selected = [t for i, t in enumerate(tests) if i % total_shards == shard_index]
 
     workers = max(1, int(os.environ.get("CLADEFS_ISOLATED_JOBS", "4")))
+    nocapture = os.environ.get("CLADEFS_ISOLATED_NOCAPTURE") == "1"
+    test_nice = os.environ.get("CLADEFS_TEST_NICE", "").strip()
+    nice_prefix = ["nice", "-n", test_nice] if test_nice else []
     failures: list[tuple[str, int, str, str]] = []
     passed = 0
 
@@ -279,7 +282,7 @@ def main() -> int:
         if stop_signal:
             return name, 128 + stop_signal[0], "", "interrupted\n"
         proc = subprocess.Popen(
-            [binary, "--exact", "--nocapture", name],
+            [*nice_prefix, binary, "--exact", "--nocapture", name],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -312,6 +315,13 @@ def main() -> int:
                 name, rc, out, err = fut.result()
                 if rc == 0:
                     passed += 1
+                    if nocapture:
+                        if out:
+                            sys.stdout.write(out)
+                            sys.stdout.flush()
+                        if err:
+                            sys.stderr.write(err)
+                            sys.stderr.flush()
                 else:
                     failures.append((name, rc, out, err))
     finally:
