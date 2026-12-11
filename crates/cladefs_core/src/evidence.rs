@@ -732,12 +732,15 @@ impl DiskEvidence {
     }
 }
 
-/// Prefetches resolved disk-cell `(ExtentId, byte_offset, byte_len)` runs in boot order into both
-/// the local disk `PartCache` (at `Priority::Ahead`) and `ExtentCache` RAM (`read_ahead`), bounded
-/// by [`DISK_PREFETCH_MAX_BYTES`] and stopping immediately once `should_continue()` returns false.
+/// Prefetches resolved disk-cell `(ExtentId, byte_offset, byte_len)` runs in boot order into the
+/// local disk `PartCache` (at `Priority::Ahead`) and, as far as `how` says, into `ExtentCache` RAM
+/// (`read_ahead`): not for a device whose reads go around the extent cache ([`Ahead::Fetched`],
+/// board 16978). Bounded by [`DISK_PREFETCH_MAX_BYTES`], stopping immediately once
+/// `should_continue()` returns false.
 pub async fn prefetch_extents(
     reading: Reading,
     extents: Vec<(ExtentId, u64, u64)>,
+    how: Ahead,
     should_continue: impl Fn() -> bool + Send + Sync + 'static,
 ) {
     if !reading.fetcher.keeps_parts() || extents.is_empty() || !should_continue() {
@@ -801,7 +804,7 @@ pub async fn prefetch_extents(
                     }
                 };
                 stats::add(Counter::Prefetches, fetched);
-                if !should_continue() {
+                if !should_continue() || how == Ahead::Fetched {
                     return [fetched, 0];
                 }
                 let paged_in = match reading

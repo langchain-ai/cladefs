@@ -1775,11 +1775,11 @@ impl HostFetcher {
                     }
                 })
                 .buffer_unordered(32);
-            while stream.next().await.is_some() {
-                if !should_continue() {
-                    break;
-                }
-            }
+            // Stopped, it begins none more (each checks first), but lets those under way finish:
+            // a whole-segment GET on the wire dropped throws away what it fetched, which the
+            // cell's next opening's reads then fetch again (board 16982: a taken cell's first
+            // FUSE opening, closed at once, dropped one so). Bounded by the 32 under way.
+            while stream.next().await.is_some() {}
         }));
     }
 

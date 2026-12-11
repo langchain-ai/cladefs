@@ -1026,7 +1026,13 @@ fn open_disk(daemon: &Arc<Daemon>, cell: CellId) -> Result<Arc<Disk>, Errno> {
                                 resolved.len(),
                             );
                             if !resolved.is_empty() {
-                                warm_cell.prefetch_disk_extents(resolved, keep_going.clone()).await;
+                                // Into the part cache alone: this disk's reads go around the
+                                // extent cache (`read_uncached`), so what it held of the
+                                // prediction none of them would read (board 16978).
+                                let how = cladefs_core::evidence::Ahead::Fetched;
+                                warm_cell
+                                    .prefetch_disk_extents(resolved, how, keep_going.clone())
+                                    .await;
                             }
                         }
                         Err(err) => {

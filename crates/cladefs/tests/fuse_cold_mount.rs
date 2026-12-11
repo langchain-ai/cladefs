@@ -296,7 +296,8 @@ impl RunningDaemon {
             cfg.disk.ephemeral_journal = Some(host_dir.join("ephemeral"));
         }
         if std::env::var_os("CLADEFS_BENCH_REQUESTS").is_some() {
-            cfg.telemetry.log_level = Some("info,bucket_cell::object_bucket=debug".to_owned());
+            cfg.telemetry.log_level =
+                Some("info,bucket_cell::object_bucket=debug,bucket_cell::fetch=debug".to_owned());
         }
         cfg.disks.push(DiskEntryConfig {
             id: None,
@@ -841,6 +842,7 @@ fn cold_xfs_mount_defer_warm_and_boot_evidence() {
 
     let run_wake = |dir_name: &str, label: &str, token: u64, defer_warm: bool| {
         let host_dir = workdir.path().join(dir_name);
+        let read_before = server.reads().len();
         let s0 = S3Snapshot::capture(&server, &proxy);
         let options = Options { defer_warm, ..Options::default() };
         let (daemon, daemon_dur) = bench.daemon(&host_dir, token, options);
@@ -872,6 +874,24 @@ fn cold_xfs_mount_defer_warm_and_boot_evidence() {
         }
         let read_dur = read_t0.elapsed();
         let s5 = S3Snapshot::capture(&server, &proxy);
+        // What its reads cost: the bytes fetched for the bytes read, as browsish's profile cell
+        // measures (board 16978); what it read into memory ahead of reads that go around the
+        // extent cache (none: its prediction goes to the part cache alone); and no byte of an
+        // immutable object fetched twice.
+        let [prefetches, page_ins, read_bytes] =
+            ["prefetches", "prefetch_page_ins", "read_bytes"].map(|name| counter(&daemon, name));
+        let counters = daemon.cladefsctl(&["counters"]);
+        let downloaded = (counters.lines())
+            .find_map(|l| l.strip_prefix("object_storage.downloaded_bytes "))
+            .map_or(0, |n| n.trim().parse::<u64>().unwrap());
+        println!(
+            "  costs [{label}]: {prefetches} parts ahead, {page_ins} paged in, {downloaded} bytes \
+             downloaded for {read_bytes} read ({:.1}x)",
+            downloaded as f64 / read_bytes.max(1) as f64,
+        );
+        let twice = report_fetched_twice(dir_name, &server.reads()[read_before..]);
+        assert_eq!(page_ins, 0, "{label}: read into memory ahead of reads around it");
+        assert_eq!(twice, 0, "{label}: GETs that fetched bytes again");
 
         mnt.unmount();
         drop(fd);
@@ -994,6 +1014,25 @@ fn fetched_twice(reads: &[(String, std::ops::Range<u64>)]) -> Vec<(String, std::
     twice
 }
 
+/// Prints what of `reads`, a boot's GETs, fetched bytes of immutable objects again
+/// ([`fetched_twice`]), with the GETs of the first few such objects in order, which say which
+/// fetched them first, under `name`; and how many there were.
+fn report_fetched_twice(name: &str, reads: &[(String, std::ops::Range<u64>)]) -> usize {
+    let twice = fetched_twice(reads);
+    let bytes: u64 = twice.iter().map(|(_, range)| range.end - range.start).sum();
+    for (key, range) in &twice {
+        println!("| {name:<8} | fetched again: {key} {}..{}", range.start, range.end);
+    }
+    let mut shown: Vec<&str> = twice.iter().map(|(key, _)| key.as_str()).collect();
+    shown.dedup();
+    for key in shown.into_iter().take(3) {
+        let all = reads.iter().filter(|(k, _)| k.as_str() == key).map(|(_, r)| format!("{r:?}"));
+        println!("| {name:<8} | {key} read as {}", all.collect::<Vec<_>>().join(", "));
+    }
+    println!("| {name:<8} | {} GETs fetched bytes again, {bytes} bytes |", twice.len());
+    twice.len()
+}
+
 /// The daemon's counter `name`, as `cladefsctl stats` prints it.
 fn counter(daemon: &RunningDaemon, name: &str) -> u64 {
     let stats = daemon.cladefsctl(&["stats", "--leave-out", "vms"]);
@@ -1079,20 +1118,7 @@ fn ephemeral_forks_of_a_version_boot_from_earlier_forks_evidence() {
         drop(mnt);
         drop(fd);
         let reads = &bench.server.reads()[read_before..];
-        let twice = fetched_twice(reads);
-        let bytes: u64 = twice.iter().map(|(_, range)| range.end - range.start).sum();
-        for (key, range) in &twice {
-            println!("| {name:<8} | fetched again: {key} {}..{}", range.start, range.end);
-        }
-        // The first few such objects' GETs, in order: which fetched them first, and which again.
-        let mut shown: Vec<&str> = twice.iter().map(|(key, _)| key.as_str()).collect();
-        shown.dedup();
-        for key in shown.into_iter().take(3) {
-            let all =
-                reads.iter().filter(|(k, _)| k.as_str() == key).map(|(_, r)| format!("{r:?}"));
-            println!("| {name:<8} | {key} read as {}", all.collect::<Vec<_>>().join(", "));
-        }
-        println!("| {name:<8} | {} GETs fetched bytes again, {bytes} bytes |", twice.len());
+        let twice = report_fetched_twice(name, reads);
         // And how often it read the objects that change: each again a round trip (board 16980).
         let mut mutable: BTreeMap<&str, usize> = BTreeMap::new();
         for (key, _) in reads.iter().filter(|(key, _)| !immutable(key)) {
@@ -1109,7 +1135,7 @@ fn ephemeral_forks_of_a_version_boot_from_earlier_forks_evidence() {
             delta.summary(),
         );
         println!("|          | {} | {} |", counted.join(", "), downloaded.unwrap_or("-"));
-        (read_dur, prefetches, twice.len())
+        (read_dur, prefetches, twice)
     };
 
     println!("\n=== Ephemeral forks of a version booting (RTT = {rtt_ms} ms, {files} files) ===");

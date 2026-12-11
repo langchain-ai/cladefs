@@ -1451,11 +1451,14 @@ impl OpenCell {
         crate::evidence::prefetch_fork_on(&self.host, of, bucket, ring, reading);
     }
 
-    /// Prefetches resolved disk-cell `(ExtentId, offset, len)` runs in boot order into both
-    /// `PartCache` and `ExtentCache` RAM (bounded by `DISK_PREFETCH_MAX_BYTES`).
+    /// Prefetches resolved disk-cell `(ExtentId, offset, len)` runs in boot order into
+    /// `PartCache`, and into `ExtentCache` RAM as far as `how` says, which its reader knows: a
+    /// device this process mounts a filesystem on reads around the extent cache (board 16978).
+    /// Bounded by `DISK_PREFETCH_MAX_BYTES`.
     pub async fn prefetch_disk_extents(
         self: &Arc<Self>,
         extents: Vec<(ExtentId, u64, u64)>,
+        how: crate::evidence::Ahead,
         should_continue: impl Fn() -> bool + Send + Sync + 'static,
     ) {
         let reading = crate::evidence::Reading {
@@ -1463,7 +1466,7 @@ impl OpenCell {
             arenas: self.arenas.clone(),
             fetcher: self.fetcher.clone(),
         };
-        crate::evidence::prefetch_extents(reading, extents, should_continue).await;
+        crate::evidence::prefetch_extents(reading, extents, how, should_continue).await;
     }
 
     /// cladefs: what its cell holds, the bytes (TASK-49) and the number of its extents (TASK-454),

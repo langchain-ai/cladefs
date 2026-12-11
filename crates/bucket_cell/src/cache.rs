@@ -36,7 +36,7 @@ use std::io;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
 /// The number an object's tail is kept by, among its parts, which count from 0: its footer, table
@@ -362,6 +362,9 @@ struct Shard {
     /// The most the disk governor leaves it ([`Shard::set_limit`]): `u64::MAX` until it says.
     governed: AtomicU64,
     kept: Mutex<Index>,
+    /// Notified, under `kept`, as an object's tail being written settles, or is given up: what a
+    /// part of it waits for rather than being dropped ([`Shard::tail_settled`], board 16982).
+    settled: Condvar,
     /// cladefs: beside its files, on their filesystem, the cells at versions its host opens of its
     /// own ([`Cache::versions`], board 6589).
     versions: PathBuf,
@@ -935,6 +938,7 @@ impl Shard {
             budget: AtomicU64::new(budget),
             governed: AtomicU64::new(u64::MAX),
             kept: Mutex::new(kept),
+            settled: Condvar::new(),
             versions,
             superseding,
             health: ShardHealthState::new(),
@@ -966,6 +970,7 @@ impl Shard {
             budget: AtomicU64::new(budget),
             governed: AtomicU64::new(u64::MAX),
             kept: Mutex::new(kept),
+            settled: Condvar::new(),
             versions,
             superseding,
             health: ShardHealthState::offline(),
@@ -1580,6 +1585,9 @@ impl Shard {
             evicted.extend(kept.freed(key, TAIL));
         }
         drop(kept);
+        if !fits {
+            self.settled.notify_all();
+        }
         let evicting = self.evict(evicted);
         if !fits {
             evicting?;
@@ -1625,7 +1633,13 @@ impl Shard {
                 _ => (false, None),
             }
         };
-        let stored = match lookup() {
+        // Its tail being written by another reader of it, which `keep_tail` leaves be: waited for,
+        // rather than this part dropped, its bytes fetched for nothing (board 16982).
+        let lookup_settled = || {
+            self.tail_settled(key);
+            lookup()
+        };
+        let stored = match lookup_settled() {
             (true, Some(stored)) => stored,
             (true, None) => return Ok(false),
             (false, _) => {
@@ -1633,7 +1647,7 @@ impl Shard {
                 if !self.keep_tail(key, tail)? {
                     return Ok(false);
                 }
-                match lookup() {
+                match lookup_settled() {
                     (true, Some(stored)) => stored,
                     _ => return Ok(false),
                 }
@@ -1698,8 +1712,24 @@ impl Shard {
         Ok(true)
     }
 
+    /// Waits while the object at `key`'s tail is being written: by another writer of it, whose
+    /// write settles or is given up outside this one, which holds nothing meanwhile. Under madsim
+    /// a tail's write runs whole within one blocking step, so this never waits there.
+    fn tail_settled(&self, key: &str) {
+        let kept = self.kept.lock().unwrap();
+        let writing = |index: &mut Index| {
+            index.objects.get(key).is_some_and(|object| {
+                !object.readable() && matches!(object.busy.get(&TAIL), Some(Busy::Writing))
+            })
+        };
+        drop(self.settled.wait_while(kept, writing).unwrap());
+    }
+
     fn settle(&self, key: &str, part: u64, written: io::Result<()>) -> io::Result<()> {
         let gone = self.kept.lock().unwrap().written(key, part, written.is_ok());
+        if part == TAIL {
+            self.settled.notify_all();
+        }
         if let Err(err) = self.evict(Vec::from_iter(gone)) {
             log::warn!("cladefs: removing {key} from the cache: {err}");
         }
@@ -2571,6 +2601,13 @@ impl Cache {
         self.shards.iter().any(|s| {
             s.is_initialized() && !s.health.is_offline() && s.holds_readable_part(key, part)
         })
+    }
+
+    /// Whether any of its shards takes parts now: initialized, online, its disk taking writes.
+    /// Until one does (as a host's cache comes up, or while its disk is offline), what is fetched
+    /// only to be kept here is fetched for nothing (board 16982).
+    pub fn fills(&self) -> bool {
+        self.shards.iter().any(|shard| shard.allows_fills())
     }
 
     /// Whether the cache's index holds any stored part of the object at `key`, on any non-offline
@@ -3547,6 +3584,44 @@ mod tests {
                 state as u8
             })
             .collect()
+    }
+
+    /// board 16982: a part kept while another writer of its object's tail is still writing it
+    /// waits for that tail to settle and is kept, rather than dropped (the whole-object
+    /// hydration of a taken cell, racing a reader's tail read of the same segment, kept 0 of 2
+    /// parts, which the reads then fetched again).
+    #[test]
+    fn a_part_kept_while_its_tail_is_being_written_waits_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(Cache::open(dir.path(), 1 << 30).unwrap());
+        let object = Object::noise("a/segments/1/0", 2 * extent_frame::PART, 7);
+        let shard = &cache.shards[0];
+        // Another writer has begun its tail, as `Shard::keep_tail` does, and not settled it.
+        let len = object.tail_len();
+        {
+            let mut kept = shard.kept.lock().unwrap();
+            let writing = super::Object::writing(object.tail.parts.clone(), TAIL);
+            kept.objects.insert(object.key.clone(), writing);
+            kept.take(len);
+            kept.disk.cache_writing.add(len);
+        }
+        let keeping = {
+            let (cache, object) = (cache.clone(), object.clone());
+            std::thread::spawn(move || {
+                let stored = object.stored(1);
+                cache.keep_part_verified(&object.key, 1, object.part(1), &stored, &object.tail)
+            })
+        };
+        // Its part waits while the tail is being written (unbounded: it ends as the tail settles).
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(!keeping.is_finished(), "the part waits for its tail");
+        let frame = object.tail.parts.frame;
+        let written = (shard.files.create(&object.key, frame.size()))
+            .and_then(|()| shard.files.write(&object.key, frame.tail().start, &object.tail.bytes));
+        shard.settle(&object.key, TAIL, written).unwrap();
+        assert!(keeping.join().unwrap().unwrap(), "kept once its tail settled");
+        assert!(cache.holds(&object.key, 1));
+        assert_eq!(object.read(&cache, 1).as_deref(), Some(object.part(1)));
     }
 
     /// An object at its key, framed: its bytes and its tail.
