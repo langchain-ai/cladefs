@@ -4362,7 +4362,7 @@ async fn flush_turn(daemon: &Daemon, open_cell: &OpenCell) -> FlushOutcome {
             FlushOutcome::Ok
         }
         Ok(Err(err)) => {
-            if open_cell.is_halted() || open_cell.is_failed() {
+            if open_cell.is_halted() || open_cell.is_failed() || open_cell.uploading().is_err() {
                 log::error!("cladefsd: making a cell's commits durable (halted/failed): {err:?}");
                 FlushOutcome::Stop
             } else {

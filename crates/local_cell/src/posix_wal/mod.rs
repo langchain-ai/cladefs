@@ -773,6 +773,12 @@ impl PosixWal {
             .saturating_add(meta.active_used_bytes)
     }
 
+    /// Returns true when `[wal].max_bytes` (or the auto-local WAL budget) is configured and live
+    /// WAL bytes have reached or exceeded that budget.
+    pub fn is_pressured(&self) -> bool {
+        self.max_bytes.is_some_and(|max| self.budget_used_bytes() >= max)
+    }
+
     /// Effective spare-segment target respecting `max_bytes` so pre-allocated spares never push
     /// on-disk WAL files over the configured budget.
     fn effective_spare_target(&self) -> usize {

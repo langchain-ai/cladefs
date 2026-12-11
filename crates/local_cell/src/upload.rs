@@ -556,8 +556,13 @@ pub struct Options {
     /// ([`relocations`], doc-27), the only way they shrink: always, but where a caller runs the
     /// rounds itself, as the simulation and tests that count a round's work do.
     pub relocate: bool,
-    /// Host-shared POSIX WAL volume (`Fsync::Wal`, board 16717), if configured on this host.
+    /// Host-shared POSIX WAL volume (`Fsync::Wal` and `Fsync::Ordered` on `storage >= 7`), if
+    /// opened on this host.
     pub wal: Option<Arc<crate::posix_wal::PosixWal>>,
+    /// Whether `wal` was explicitly configured via `[wal].dir` (allowing `Fsync::Wal` cells and
+    /// `<C>head.wal` ownership attachment). When `false` (auto-local `<disks[0]>/wal` for
+    /// `Fsync::Ordered`), `Fsync::Wal` cells are refused with `Failure::WalUnavailable`.
+    pub wal_explicit: bool,
     /// Durability level for guest `fsync` commits on this cell (`Fsync::Ordered` or `Fsync::Wal`).
     pub fsync: bucket_cell::layout::Fsync,
     /// How long an open cell remains idle after cold uploads catch up before clearing
@@ -603,6 +608,7 @@ impl Default for Options {
             relocate: true,
             fetching: None,
             wal: None,
+            wal_explicit: true,
             fsync: bucket_cell::layout::Fsync::Ordered,
             wal_detach_idle: WAL_DETACH_IDLE,
             force_drop_wal: false,
@@ -1267,6 +1273,155 @@ pub async fn inspect_cancellable_on<D: Dir>(
     Err(bucket_cell::Error::Stale.into())
 }
 
+/// Replays recovered `Fsync::Ordered` POSIX WAL entries whose stamped `head_epoch` matches the
+/// cell's current bucket head directly into `recovering`'s local cell directory, frames them
+/// durably onto disk without taking `<C>head` or populating the part cache, and releases the cell's
+/// WAL entries so FIFO WAL segment reclamation never stalls behind cells that are not reopened
+/// after a crash (review 1040 #5683).
+///
+/// Returns `Ok(true)` if at least one WAL commit was replayed and framed locally, or `Ok(false)`
+/// if no matching-epoch entries remained and the cell's recovered WAL entries were discarded.
+pub async fn drain_ordered_wal_to_local<D: Dir>(
+    mut recovering: Recovering<D>,
+    cell_options: crate::Options,
+    bucket: Arc<RoutedBucket>,
+    wal: Arc<crate::posix_wal::PosixWal>,
+    runtime: &Runtime,
+) -> Result<bool, Failure> {
+    const MAX_RETRIES: usize = 4;
+    let cell = recovering.cell();
+    let entries = wal.recovered_entries(cell);
+    if entries.is_empty() {
+        return Ok(false);
+    }
+    let kms = runtime.keys.kms.clone();
+    for _ in 0..MAX_RETRIES {
+        let read = head::read(&*bucket, cell).await?;
+        let Some(found) = read.head()? else {
+            wal.discard_recovered_cell(cell).await;
+            return Ok(false);
+        };
+        if found.deleted()
+            || found.shredded
+            || found.wal.is_some()
+            || found.level == Some(layout::Fsync::Wal)
+        {
+            wal.discard_recovered_cell(cell).await;
+            return Ok(false);
+        }
+        if !entries.iter().any(|e| e.head_epoch == found.epoch) {
+            wal.discard_recovered_cell(cell).await;
+            return Ok(false);
+        }
+        if found.deks.is_empty() {
+            wal.discard_recovered_cell(cell).await;
+            return Ok(false);
+        }
+        let cell_keys = CellKeys::fresh(cell, &found, kms.clone());
+        let ring = keys::ring(&*bucket, &cell_keys, cell, &found, true).await?;
+        let recovered = bucket_cell::recovery::recover_under_from(
+            &*bucket,
+            cell,
+            found.origin(),
+            Some(found.clone()),
+            &ring,
+        )
+        .await?;
+        if found.of_states() {
+            let still_same = match read.version() {
+                Some(version) => bucket_cell::states::unchanged(&*bucket, cell, version).await?,
+                None => false,
+            };
+            if !still_same {
+                continue;
+            }
+        }
+        if !head::unchanged(Some(&found), recovered.head.as_ref()) {
+            continue;
+        }
+        recovering.with_bucket_storage(bucket.ratchet().storage());
+        let cold_acked = recovered.state.last_commit.map_or(0, epoch_of);
+        let chain = Chain::new(cell, found.epoch, recovered.end(), 0);
+        let head_state = recovered.head.clone().unwrap_or_default();
+        let taken = Some(TakenCell::of(head_state, &recovered.state, chain));
+        let opening = Opening {
+            state: recovered.state,
+            layer: recovered.layer,
+            taken,
+            cache: None,
+            keys: ring.clone(),
+            held: None,
+        };
+        let open_cell = blocking(|| recovering.open(cell_options, opening))?;
+        let replay_res: Result<usize, Failure> = async {
+            let local_epoch_before_replay = open_cell
+                .last_commit()
+                .map_err(|err| Failure::Local(Arc::new(err.context("reading local commit"))))?;
+            let ring_view = ring.of(cell.id);
+            let mut reader = wal.recovered_reader();
+            let mut expected_seq = local_epoch_before_replay.max(cold_acked).saturating_add(1);
+            let mut replayed_count: usize = 0;
+            let mut replayed_end: u64 = 0;
+            for entry in &entries {
+                if entry.head_epoch != found.epoch {
+                    continue;
+                }
+                if entry.commit_seq < expected_seq {
+                    continue;
+                }
+                if entry.commit_seq != expected_seq {
+                    log::info!(
+                        "cladefs: boot drainer stopping Ordered POSIX WAL replay for {cell} at \
+                         gap (expected {expected_seq}, saw {})",
+                        entry.commit_seq
+                    );
+                    break;
+                }
+                replayed_end = Shared::<D, RoutedBucket>::replay_single_wal_entry(
+                    &mut reader,
+                    &ring_view,
+                    cell,
+                    &open_cell,
+                    entry,
+                )
+                .await?;
+                expected_seq = expected_seq.saturating_add(1);
+                replayed_count += 1;
+            }
+            if replayed_count > 0 {
+                log::info!(
+                    "cladefs: boot drainer replayed {replayed_count} Ordered POSIX WAL commit(s) \
+                     locally for {cell} (head_epoch={}, local_epoch={replayed_end})",
+                    found.epoch
+                );
+                open_cell.set_wal_backed(false);
+                let _closed = open_cell.close_now().await.map_err(|err| {
+                    Failure::Local(Arc::new(
+                        err.context("framing boot-drained Ordered POSIX WAL commits"),
+                    ))
+                })?;
+                let _flushed = open_cell.flush_framed().await.map_err(|err| {
+                    Failure::Local(Arc::new(
+                        err.context("retiring framed boot-drained Ordered POSIX WAL commits"),
+                    ))
+                })?;
+            }
+            Ok(replayed_count)
+        }
+        .await;
+        // Always close `open_cell` asynchronously before dropping it (never synchronously in
+        // `Drop`, which blocks async workers and panics under MadSim; doc-24, TASK-685.3).
+        let close_res = open_cell.close().await;
+        let replayed_count = replay_res?;
+        close_res.map_err(|err| {
+            Failure::Local(Arc::new(err.context("closing boot-drained Ordered cell")))
+        })?;
+        wal.discard_recovered_cell(cell).await;
+        return Ok(replayed_count > 0);
+    }
+    Err(bucket_cell::Error::Stale.into())
+}
+
 /// Like [`open_ephemeral`], stopping pre-open KMS/bucket waits with [`Failure::Cancelled`] if
 /// `cancel` resolves before opening the local cell (board 14867).
 pub async fn open_ephemeral_cancellable<D: Dir>(
@@ -1536,6 +1691,12 @@ pub(crate) struct Shared<D: Dir, B: bucket_cell::Bucket = RoutedBucket> {
     /// True once this cell has been opened in `Fsync::Wal` mode (from either `options.fsync` or
     /// the persisted `head.level == Some(Fsync::Wal)`).
     wal_active: std::sync::atomic::AtomicBool,
+    /// True when this cell persists commits through the host-shared POSIX WAL (`Fsync::Wal`, or
+    /// `Fsync::Ordered` on a `storage >= STORAGE_WAL` bucket with `options.wal.is_some()`).
+    uses_posix_wal: std::sync::atomic::AtomicBool,
+    /// `(cell_id, head_epoch, keys)` captured when an unborn cell opens so background `Ordered`
+    /// WAL syncing works immediately without waiting for S3 head creation (`born_writer`).
+    unborn_wal_ctx: std::sync::OnceLock<(CellId, u64, Arc<bucket_cell::keys::Ring>)>,
 }
 
 /// Refcounted teardown guard for an uploader and its child tasks: decrements `host.uploaders` and
@@ -1818,6 +1979,10 @@ impl<D: Dir> Uploader<D> {
         let uploaded = self.awaiting(self.waiting_uploaded(epoch));
         let shared = self.shared.clone();
         async move {
+            // Settle any deferred local cell directory (board 7420) so a cell acknowledged synced
+            // or uploaded at rest is durable locally even when `head_acknowledged >= epoch` or
+            // `uses_posix_wal()` skips `LocalCell::flush()`.
+            shared.cell().settle_deferred().await.map_err(|err| Failure::Local(Arc::new(err)))?;
             // cladefs: a cell made here is in the bucket once its head is made (board 16305): a
             // sync of it before, with nothing to upload, waits for that too, so that a cell told
             // synced another host takes.
@@ -2658,6 +2823,12 @@ impl<D: Dir> Uploader<D> {
         self.shared.waits_for_wal()
     }
 
+    /// Returns whether this cell persists commits via the host-shared POSIX WAL (true for both
+    /// `Fsync::Wal` and `Fsync::Ordered` when backed by `PosixWal` on `storage >= STORAGE_WAL`).
+    pub fn uses_posix_wal(&self) -> bool {
+        self.shared.uses_posix_wal()
+    }
+
     /// Returns the POSIX WAL UUIDv7 currently recorded on this cell's bucket head, if any.
     pub fn wal_id(&self) -> Option<[u8; 16]> {
         self.shared
@@ -2674,7 +2845,7 @@ impl<D: Dir> Uploader<D> {
     /// request future under the 4 KiB TASK-707 size cap.
     pub fn make_wal_durable(&self, through: u64) -> BoxFuture<'static, Result<(), Failure>> {
         let shared = self.shared.clone();
-        async move { shared.make_wal_durable_with_hint(through, None).await }.boxed()
+        async move { shared.sync_wal_inner(through, None, true).await }.boxed()
     }
 
     /// Like [`Self::make_wal_durable`], optionally borrowing the exact plaintext slices of a
@@ -2686,27 +2857,15 @@ impl<D: Dir> Uploader<D> {
         plaintext_hint: Option<(extent_device::ExtentId, &'a [&'a [u8]])>,
     ) -> BoxFuture<'a, Result<(), Failure>> {
         let shared = self.shared.clone();
-        async move { shared.make_wal_durable_with_hint(through, plaintext_hint).await }.boxed()
+        async move { shared.sync_wal_inner(through, plaintext_hint, true).await }.boxed()
     }
 
-    /// WAL-first fast path for single-extent ordered commits on an already-attached WAL:
-    /// runs `PosixWal::append_prebuilt_frame` (`pwritev2(RWF_DSYNC)`) inline, fires `on_durable`
-    /// the instant the WAL write is crash-durable on disk, and then completes `LocalCell`'s
-    /// AES-XTS encryption and `pages` cache write. Returns `Ok(None)` with zero side effects when
-    /// preconditions are not met so the caller falls back cleanly.
-    pub fn write_and_commit_wal_durable<'a, 'cb>(
-        &self,
-        extent: extent_device::ExtentId,
-        slices: &'a [&'a [u8]],
-        root: Option<&'a [u8]>,
-        on_durable: Option<&'a mut (dyn FnMut() + Send + 'cb)>,
-    ) -> BoxFuture<'a, Result<Option<u64>, (crate::WriteCommitPhase, Failure)>>
-    where
-        'cb: 'a,
-    {
+    /// Syncs `Fsync::Ordered` commits up through `through` to the host-shared POSIX WAL in the
+    /// background (group-committed across all cells on the host) without CAS-attaching
+    /// `<C>head.wal` in object storage.
+    pub fn sync_ordered_wal(&self, through: u64) -> BoxFuture<'static, Result<(), Failure>> {
         let shared = self.shared.clone();
-        async move { shared.write_and_commit_wal_durable(extent, slices, root, on_durable).await }
-            .boxed()
+        async move { shared.sync_wal_inner(through, None, false).await }.boxed()
     }
 
     /// What has the uploader, once it stops, or as it is stopping, stop at once (TASK-216): as a
@@ -2823,11 +2982,38 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             wal_cold_floor: std::sync::atomic::AtomicU64::new(0),
             replayed_wal_map: Mutex::new(None),
             wal_active: std::sync::atomic::AtomicBool::new(false),
+            uses_posix_wal: std::sync::atomic::AtomicBool::new(false),
+            unborn_wal_ctx: std::sync::OnceLock::new(),
         })
     }
 
+    /// Returns this cell's `CellId` for POSIX WAL operations, from either the born writer or the
+    /// unborn WAL context.
+    fn wal_cell_id(&self) -> Option<CellId> {
+        self.writer()
+            .map(|w| w.cell())
+            .or_else(|| self.unborn_wal_ctx.get().map(|(cid, _, _)| *cid))
+    }
+
+    /// For `Fsync::Ordered` cells (`!waits_for_wal`), local framed segments already provide full
+    /// host crash durability without waiting on cold object-storage acknowledgements; release
+    /// covered `PosixWal` entries through `local_durable().max(cold_acked)` immediately so WAL
+    /// usage stays bounded even during prolonged bucket outages (review 1040 #5684).
+    async fn release_ordered_wal_if_locally_durable(&self) {
+        if !self.waits_for_wal()
+            && let Some(wal) = &self.options.wal
+            && let Some(cell_id) = self.wal_cell_id()
+        {
+            let release_seq = self.cell().local_durable().max(self.progress().head_acknowledged);
+            if release_seq > 0 {
+                wal.release_cell_through(cell_id, release_seq).await;
+            }
+        }
+    }
+
     /// Returns the WAL sequence number safe to release in `PosixWal::release_cell_through` once
-    /// cold object storage has acknowledged commits through `cold_acked`.
+    /// cold object storage has acknowledged commits through `cold_acked` (or once local framing
+    /// covers commits for `Fsync::Ordered` cells).
     ///
     /// When `keep_attached_sentinel` is `true` (`<C>head.wal == Some(W)` is still set in object
     /// storage), at least the cell's latest WAL commit (`max_wal_commit`) stays pinned on the WAL
@@ -2835,6 +3021,10 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     /// and `Record::wal = None` still leaves cell `C` discoverable in `PosixWal::open` so the
     /// startup/reattach drainer always clears `<C>head.wal = None` (board 16717).
     fn wal_release_seq(&self, cold_acked: u64, keep_attached_sentinel: bool) -> Option<u64> {
+        if !self.waits_for_wal() {
+            let seq = cold_acked.max(self.cell().local_durable());
+            return (seq > 0).then_some(seq);
+        }
         let mut map = self.replayed_wal_map.lock().unwrap();
         match *map {
             Some((replay_end, max_wal_seq)) => {
@@ -2857,12 +3047,18 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         }
     }
 
-    /// Makes all local commits up through `through` durable on `options.wal` and ensures
-    /// `<C>head.wal == Some(wal.id())` before acknowledging `fsync` (board 16717).
-    async fn make_wal_durable_with_hint(
+    /// Syncs local commits up through `through` to `options.wal`.
+    ///
+    /// When `attach_head` is `true` (`Fsync::Wal`), also enforces `wal_cold_floor` / replayed-map
+    /// fences and guarantees `<C>head.wal == Some(wal.id())` via CAS before returning. When
+    /// `attach_head` is `false` (`Fsync::Ordered` background group-commit), writes encrypted
+    /// entries tagged with `(cell_id, head_epoch)` to `PosixWal` without touching `<C>head.wal` or
+    /// waiting on S3 head creation for unborn cells.
+    async fn sync_wal_inner(
         &self,
         through: u64,
         plaintext_hint: Option<(extent_device::ExtentId, &[&[u8]])>,
+        attach_head: bool,
     ) -> Result<(), Failure> {
         /// Upper bound on buffered plaintext bytes per WAL append batch so large commits and long
         /// capture queues remain strictly bounded in memory (review 899 #5299).
@@ -2883,69 +3079,100 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 "cannot make uncommitted epoch {through} WAL-durable (local commit is {local_epoch})"
             )));
         }
-        if self.progress().head_acknowledged >= through
-            || self.wal_durable_through.load(std::sync::atomic::Ordering::Acquire) >= through
-        {
+        // No commit is durable before its cell directory is (board 7420): settle any deferred
+        // cell directory before certifying WAL durability (fast-paths to a single check once
+        // settled or on non-deferred cells).
+        if through > 0 || attach_head {
+            self.cell().settle_deferred().await.map_err(|err| Failure::Local(Arc::new(err)))?;
+        }
+        let already_covered = |this: &Self| -> bool {
+            if this.progress().head_acknowledged >= through {
+                return true;
+            }
+            if attach_head {
+                this.wal_durable_through.load(std::sync::atomic::Ordering::Acquire) >= through
+            } else {
+                this.wal_synced_through.load(std::sync::atomic::Ordering::Acquire) >= through
+                    || this.cell().local_durable() >= through
+            }
+        };
+        if already_covered(self) {
+            if !attach_head {
+                self.cell().note_wal_durable(through);
+            }
             return Ok(());
         }
-        let writer = self
-            .born_writer()
-            .await?
-            .ok_or_else(|| Failure::msg("cannot write to POSIX WAL on a read-only version cell"))?;
+        let (writer_opt, cell_id, head_epoch, cell_keys_ring) = if attach_head {
+            let writer = self.born_writer().await?.ok_or_else(|| {
+                Failure::msg("cannot write to POSIX WAL on a read-only version cell")
+            })?;
+            let (cid, ep, ring) = (writer.cell(), writer.epoch(), writer.keys().clone());
+            (Some(writer), cid, ep, ring)
+        } else if let Some(writer) = self.writer() {
+            let (cid, ep, ring) = (writer.cell(), writer.epoch(), writer.keys().clone());
+            (Some(writer), cid, ep, ring)
+        } else if let Some((cid, ep, ring)) = self.unborn_wal_ctx.get() {
+            (None, *cid, *ep, ring.clone())
+        } else {
+            return Err(Failure::msg(
+                "cannot sync POSIX WAL: cell has neither a born writer nor an unborn WAL context",
+            ));
+        };
 
-        // Cover any pre-existing recovered/adopted local commits that were never captured into
-        // `PosixWal` by waiting for cold object storage to acknowledge up through `cold_floor`
-        // before certifying a later WAL barrier (review 899 #5305).
-        let cold_floor = self.wal_cold_floor.load(std::sync::atomic::Ordering::Acquire);
-        if cold_floor > 0 {
-            let need_cold = cold_floor.min(through);
-            if self.progress().head_acknowledged < need_cold
-                && !self.ask(need_cold, Awaited::Uploaded)?
-            {
-                self.wait(&Waiting::For(Awaited::Uploaded, need_cold)).await?;
+        if attach_head {
+            // Cover any pre-existing recovered/adopted local commits that were never captured into
+            // `PosixWal` by waiting for cold object storage to acknowledge up through `cold_floor`
+            // before certifying a later WAL barrier (review 899 #5305).
+            let cold_floor = self.wal_cold_floor.load(std::sync::atomic::Ordering::Acquire);
+            if cold_floor > 0 {
+                let need_cold = cold_floor.min(through);
+                if self.progress().head_acknowledged < need_cold
+                    && !self.ask(need_cold, Awaited::Uploaded)?
+                {
+                    self.wait(&Waiting::For(Awaited::Uploaded, need_cold)).await?;
+                }
+                if self.progress().head_acknowledged >= cold_floor {
+                    // Best-effort clear: if another waiter already cleared `wal_cold_floor`, no
+                    // further action is needed.
+                    let _ = self.wal_cold_floor.compare_exchange(
+                        cold_floor,
+                        0,
+                        std::sync::atomic::Ordering::AcqRel,
+                        std::sync::atomic::Ordering::Acquire,
+                    );
+                }
             }
-            if self.progress().head_acknowledged >= cold_floor {
-                // Best-effort clear: if another waiter already cleared `wal_cold_floor`, no
-                // further action is needed.
-                let _ = self.wal_cold_floor.compare_exchange(
-                    cold_floor,
-                    0,
-                    std::sync::atomic::Ordering::AcqRel,
-                    std::sync::atomic::Ordering::Acquire,
-                );
+            if already_covered(self) {
+                return Ok(());
             }
-        }
-        if self.progress().head_acknowledged >= through
-            || self.wal_durable_through.load(std::sync::atomic::Ordering::Acquire) >= through
-        {
-            return Ok(());
-        }
 
-        // If startup recovery replayed WAL entries whose on-volume `commit_seq` exceeds the
-        // resulting local epoch (e.g. WAL seqs 6..=8 replayed onto cold epoch 2 as local epochs
-        // 3..=5), fence any NEW commit (`through > replayed_local`) until cold object storage
-        // acknowledges `replayed_local` and the old WAL attachment detaches + resets so appending
-        // local epoch `replayed_local + 1` can never overwrite a live WAL entry (review 1039 #5680).
-        let mismatched_replay_floor = self
-            .replayed_wal_map
-            .lock()
-            .unwrap()
-            .filter(|&(replayed_local, max_seq)| {
-                max_seq > replayed_local && through > replayed_local
-            })
-            .map(|(replayed_local, _)| replayed_local);
-        if let Some(replayed_local) = mismatched_replay_floor {
-            if self.progress().head_acknowledged < replayed_local
-                && !self.ask(replayed_local, Awaited::Uploaded)?
-            {
-                self.wait(&Waiting::For(Awaited::Uploaded, replayed_local)).await?;
-            }
-            self.detach_wal_if_caught_up().await?;
-            if self.replayed_wal_map.lock().unwrap().is_some_and(|(rl, ms)| ms > rl) {
-                return Err(Failure::msg(format!(
-                    "cannot append new WAL commit {through} while replayed WAL sequence mapping \
-                     (local {replayed_local}) is still attached"
-                )));
+            // If startup recovery replayed WAL entries whose on-volume `commit_seq` exceeds the
+            // resulting local epoch (e.g. WAL seqs 6..=8 replayed onto cold epoch 2 as local epochs
+            // 3..=5), fence any NEW commit (`through > replayed_local`) until cold object storage
+            // acknowledges `replayed_local` and the old WAL attachment detaches + resets so
+            // appending local epoch `replayed_local + 1` can never overwrite a live WAL entry
+            // (review 1039 #5680).
+            let mismatched_replay_floor = self
+                .replayed_wal_map
+                .lock()
+                .unwrap()
+                .filter(|&(replayed_local, max_seq)| {
+                    max_seq > replayed_local && through > replayed_local
+                })
+                .map(|(replayed_local, _)| replayed_local);
+            if let Some(replayed_local) = mismatched_replay_floor {
+                if self.progress().head_acknowledged < replayed_local
+                    && !self.ask(replayed_local, Awaited::Uploaded)?
+                {
+                    self.wait(&Waiting::For(Awaited::Uploaded, replayed_local)).await?;
+                }
+                self.detach_wal_if_caught_up().await?;
+                if self.replayed_wal_map.lock().unwrap().is_some_and(|(rl, ms)| ms > rl) {
+                    return Err(Failure::msg(format!(
+                        "cannot append new WAL commit {through} while replayed WAL sequence mapping \
+                         (local {replayed_local}) is still attached"
+                    )));
+                }
             }
         }
 
@@ -2956,18 +3183,32 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         // flush and release old segments without deadlock.
         let need_wal_write = self.wal_synced_through.load(std::sync::atomic::Ordering::Acquire)
             < through
-            || self.wal_head.get().is_none_or(|h| !h.is_ready_for_wal(wal.id()));
+            || (attach_head && self.wal_head.get().is_none_or(|h| !h.is_ready_for_wal(wal.id())));
         if need_wal_write && wal.max_bytes().is_some() {
+            // For `Fsync::Ordered`, if the WAL is already at its soft budget (e.g. during a bucket
+            // outage), frame this cell's open segment locally first so we both make `through`
+            // locally durable without writing to the full WAL and release any prior WAL segments
+            // pinned by this cell (review 1040 #5683/#5684).
+            if !attach_head && wal.is_pressured() {
+                if self.cell().close_now().await.is_ok() && self.cell().flush_framed().await.is_ok()
+                {
+                    self.release_ordered_wal_if_locally_durable().await;
+                    if already_covered(self) {
+                        self.cell().note_wal_durable(through);
+                        return Ok(());
+                    }
+                }
+            }
             let mut wait_budget = std::pin::pin!(wal.wait_for_budget());
             loop {
                 let changed = self.changed.listen();
                 if let Some(err) = self.failed() {
                     return Err(err);
                 }
-                if self.progress().head_acknowledged >= through
-                    || self.wal_durable_through.load(std::sync::atomic::Ordering::Acquire)
-                        >= through
-                {
+                if already_covered(self) {
+                    if !attach_head {
+                        self.cell().note_wal_durable(through);
+                    }
                     return Ok(());
                 }
                 match futures::future::select(wait_budget.as_mut(), changed).await {
@@ -2980,43 +3221,60 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             }
         }
 
-        let wal_head = self
-            .wal_head
-            .get_or_init(|| {
-                let cold = self.progress().head_acknowledged;
-                Arc::new(crate::posix_wal::WalHeadController::new(writer.wal(), cold, 0))
-            })
-            .clone();
-        let Some(_append_guard) = wal_head.begin_append() else {
-            return Err(Failure::msg("the uploader stopped"));
+        let wal_head_opt = if attach_head {
+            let writer = writer_opt.as_ref().expect("attach_head requires born writer");
+            Some(
+                self.wal_head
+                    .get_or_init(|| {
+                        let cold = self.progress().head_acknowledged;
+                        Arc::new(crate::posix_wal::WalHeadController::new(writer.wal(), cold, 0))
+                    })
+                    .clone(),
+            )
+        } else {
+            None
+        };
+        let _append_guard = match wal_head_opt.as_ref() {
+            Some(wal_head) => {
+                let Some(guard) = wal_head.begin_append() else {
+                    return Err(Failure::msg("the uploader stopped"));
+                };
+                Some(guard)
+            }
+            None => None,
         };
         let res =
             async {
                 let _lock = self.wal_append_lock.lock().await;
-                // Wait for any already-started `Detaching` CAS to finish before reading `needs_reset`
-                // so a concurrent detach cannot flip `needs_reset = true` AFTER we append this commit
-                // without a leading `Reset` (holding `_append_guard` blocks any new detach).
-                wal_head.wait_not_detaching().await;
+                if let Some(wal_head) = wal_head_opt.as_ref() {
+                    // Wait for any already-started `Detaching` CAS to finish before reading
+                    // `needs_reset` so a concurrent detach cannot flip `needs_reset = true` AFTER
+                    // we append this commit without a leading `Reset` (holding `_append_guard`
+                    // blocks any new detach).
+                    wal_head.wait_not_detaching().await;
+                }
                 if let Some(err) = self.failed() {
                     return Err(err);
                 }
-                if self.progress().head_acknowledged >= through
-                    || self.wal_durable_through.load(std::sync::atomic::Ordering::Acquire)
-                        >= through
-                {
+                if already_covered(self) {
+                    if !attach_head {
+                        self.cell().note_wal_durable(through);
+                    }
                     return Ok(());
                 }
 
                 let cell = self.cell();
-                let cell_id = writer.cell();
-                let head_epoch = writer.epoch();
-                let mut reset_prior = wal_head.needs_reset();
+                let mut reset_prior =
+                    wal_head_opt.as_ref().is_some_and(|wh| wh.needs_reset());
                 let mut synced_through = if reset_prior {
                     0
                 } else {
                     self.wal_synced_through.load(std::sync::atomic::Ordering::Acquire)
                 };
                 let mut covered_through = synced_through.max(self.progress().head_acknowledged);
+                if !attach_head {
+                    covered_through = covered_through.max(cell.local_durable());
+                }
                 let mut cursor = covered_through;
                 let mut encrypting: Option<(Arc<extent_keys::Secret>, extent_keys::KeyId)> = None;
                 let block_size =
@@ -3040,7 +3298,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 // removing them from `wal_captures` so retries after failed/cancelled appends remain
                 // lossless while keeping memory strictly bounded even for metadata-heavy backlogs
                 // (review 899 #5283, review 916 #5353, #5359).
-                loop {
+                while cursor < through {
                     let captures =
                         cell.peek_wal_captures_batch(cursor, through, stream_batch_bytes);
                     if captures.is_empty() {
@@ -3048,26 +3306,38 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     }
                     for cap in captures {
                         cursor = cursor.max(cap.epoch);
-                        let cold_acked = self.progress().head_acknowledged;
-                        covered_through = covered_through.max(cold_acked);
+                        if !attach_head {
+                            covered_through = covered_through.max(cell.local_durable());
+                        }
                         if cap.epoch <= covered_through {
                             continue;
                         }
                         // Require a contiguous covered prefix so a later capture can never certify
-                        // across a missing earlier capture (review 1038 #5678).
-                        let expected_next =
+                        // across a missing earlier capture (review 1038 #5678). Refresh cold-acked
+                        // progress only when a gap is observed so the steady-state single-commit
+                        // path avoids an extra uploader state mutex round-trip.
+                        let mut expected_next =
                             covered_through.max(pending_last_epoch).saturating_add(1);
                         if cap.epoch != expected_next {
-                            return Err(Failure::msg(format!(
-                                "POSIX WAL capture gap: expected epoch {expected_next}, found {} \
-                                 (covered_through={covered_through}, cold_acked={cold_acked})",
-                                cap.epoch
-                            )));
+                            let cold_acked = self.progress().head_acknowledged;
+                            covered_through = covered_through.max(cold_acked);
+                            if cap.epoch <= covered_through {
+                                continue;
+                            }
+                            expected_next =
+                                covered_through.max(pending_last_epoch).saturating_add(1);
+                            if cap.epoch != expected_next {
+                                return Err(Failure::msg(format!(
+                                    "POSIX WAL capture gap: expected epoch {expected_next}, found {} \
+                                     (covered_through={covered_through}, cold_acked={cold_acked})",
+                                    cap.epoch
+                                )));
+                            }
                         }
                         let (dek, key_id) = match encrypting.as_ref() {
                             Some(pair) => pair,
                             None => {
-                                let pair = writer.keys().try_encrypting().map_err(Failure::from)?;
+                                let pair = cell_keys_ring.try_encrypting().map_err(Failure::from)?;
                                 encrypting.insert(pair)
                             }
                         };
@@ -3102,7 +3372,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                                 .map_err(|err| Failure::Local(Arc::new(err.into_anyhow())))?;
                                 if reset_prior {
                                     reset_prior = false;
-                                    wal_head.note_reset_synced();
+                                    if let Some(wh) = wal_head_opt.as_ref() {
+                                    wh.note_reset_synced();
+                                }
                                 }
                                 synced_through = synced_through.max(pending_last_epoch);
                                 covered_through = covered_through.max(pending_last_epoch);
@@ -3190,7 +3462,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                                         })?;
                                         if reset_prior {
                                             reset_prior = false;
-                                            wal_head.note_reset_synced();
+                                            if let Some(wh) = wal_head_opt.as_ref() {
+                                    wh.note_reset_synced();
+                                }
                                         }
                                         batch_bytes = 0;
                                         wal.reserve_inflight_mem(chunk_bytes as u64)
@@ -3277,7 +3551,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                                             })?;
                                             if reset_prior {
                                                 reset_prior = false;
-                                                wal_head.note_reset_synced();
+                                                if let Some(wh) = wal_head_opt.as_ref() {
+                                    wh.note_reset_synced();
+                                }
                                             }
                                             batch_bytes = 0;
                                             wal.reserve_inflight_mem(chunk_len as u64)
@@ -3338,8 +3614,13 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                                             err,
                                         )) => {
                                             let acked = self.progress().head_acknowledged;
-                                            if acked >= cap.epoch {
-                                                covered_through = covered_through.max(acked);
+                                            let cov = if attach_head {
+                                                acked
+                                            } else {
+                                                acked.max(cell.local_durable())
+                                            };
+                                            if cov >= cap.epoch {
+                                                covered_through = covered_through.max(cov);
                                                 already_cold = true;
                                                 break;
                                             }
@@ -3417,7 +3698,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                                     .map_err(|err| Failure::Local(Arc::new(err.into_anyhow())))?;
                                     if reset_prior {
                                         reset_prior = false;
-                                        wal_head.note_reset_synced();
+                                        if let Some(wh) = wal_head_opt.as_ref() {
+                                    wh.note_reset_synced();
+                                }
                                     }
                                     wal.reserve_inflight_mem(tail_bytes)
                                         .await
@@ -3463,7 +3746,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                                 .map_err(|err| Failure::Local(Arc::new(err.into_anyhow())))?;
                             if reset_prior {
                                 reset_prior = false;
-                                wal_head.note_reset_synced();
+                                if let Some(wh) = wal_head_opt.as_ref() {
+                                    wh.note_reset_synced();
+                                }
                             }
                             synced_through = synced_through.max(cap.epoch);
                             covered_through = covered_through.max(cap.epoch);
@@ -3502,7 +3787,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                                 .map_err(|err| Failure::Local(Arc::new(err.into_anyhow())))?;
                                 if reset_prior {
                                     reset_prior = false;
-                                    wal_head.note_reset_synced();
+                                    if let Some(wh) = wal_head_opt.as_ref() {
+                                    wh.note_reset_synced();
+                                }
                                 }
                                 synced_through = synced_through.max(pending_last_epoch);
                                 covered_through = covered_through.max(pending_last_epoch);
@@ -3634,8 +3921,13 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                                             err,
                                         )) => {
                                             let acked = self.progress().head_acknowledged;
-                                            if acked >= cap.epoch {
-                                                covered_through = covered_through.max(acked);
+                                            let cov = if attach_head {
+                                                acked
+                                            } else {
+                                                acked.max(cell.local_durable())
+                                            };
+                                            if cov >= cap.epoch {
+                                                covered_through = covered_through.max(cov);
                                                 continue;
                                             }
                                             return Err(Failure::Local(Arc::new(
@@ -3698,8 +3990,13 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                                     Ok(plain) => plain,
                                     Err(crate::posix_wal::format::DirectEncodeError::Read(err)) => {
                                         let acked = self.progress().head_acknowledged;
-                                        if acked >= cap.epoch {
-                                            covered_through = covered_through.max(acked);
+                                        let cov = if attach_head {
+                                            acked
+                                        } else {
+                                            acked.max(cell.local_durable())
+                                        };
+                                        if cov >= cap.epoch {
+                                            covered_through = covered_through.max(cov);
                                             continue;
                                         }
                                         return Err(Failure::Local(Arc::new(
@@ -3773,7 +4070,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                             .map_err(|err| Failure::Local(Arc::new(err.into_anyhow())))?;
                             if reset_prior {
                                 reset_prior = false;
-                                wal_head.note_reset_synced();
+                                if let Some(wh) = wal_head_opt.as_ref() {
+                                    wh.note_reset_synced();
+                                }
                             }
                             synced_through = synced_through.max(pending_last_epoch);
                             covered_through = covered_through.max(pending_last_epoch);
@@ -3793,7 +4092,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                         .await
                         .map_err(|err| Failure::Local(Arc::new(err.into_anyhow())))?;
                     if reset_prior {
-                        wal_head.note_reset_synced();
+                        if let Some(wh) = wal_head_opt.as_ref() {
+                                    wh.note_reset_synced();
+                                }
                     }
                     synced_through = synced_through.max(pending_last_epoch);
                     covered_through = covered_through.max(pending_last_epoch);
@@ -3801,12 +4102,22 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                         .fetch_max(pending_last_epoch, std::sync::atomic::Ordering::AcqRel);
                 }
 
-                let cold_acked = self.progress().head_acknowledged;
-                if cold_acked >= through {
-                    cell.discard_wal_captures_through(through);
-                    return Ok(());
+                if synced_through < through {
+                    let cold_acked = self.progress().head_acknowledged;
+                    if cold_acked >= through {
+                        cell.discard_wal_captures_through(through);
+                        if !attach_head {
+                            cell.note_wal_durable(through);
+                        }
+                        return Ok(());
+                    }
+                    covered_through = covered_through.max(synced_through).max(cold_acked);
+                    if !attach_head {
+                        covered_through = covered_through.max(cell.local_durable());
+                    }
+                } else {
+                    covered_through = covered_through.max(synced_through);
                 }
-                covered_through = covered_through.max(synced_through).max(cold_acked);
                 // Never certify `through` as WAL-durable if `wal_captures` had a gap or did not
                 // cover `through` (e.g. a future/uncommitted epoch; review 1036 #5670, review 1038
                 // #5678).
@@ -3816,157 +4127,45 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     )));
                 }
 
-                // Step 2: guarantee `<C>head.wal == Some(wal.id())` BEFORE acknowledging `fsync`!
-                // (Zero bucket requests once already attached; coalesced CAS on first WAL commit.)
-                if let Err(err) = wal_head.ensure_attached(&writer, wal.id(), through).await {
-                    let failure = Failure::from(err);
-                    if matches!(
-                        &failure,
-                        Failure::Bucket(
-                            bucket_cell::Error::Fenced
-                                | bucket_cell::Error::Stale
-                                | bucket_cell::Error::Deleted
-                                | bucket_cell::Error::NoCell
-                                | bucket_cell::Error::Lost(_)
-                                | bucket_cell::Error::Corrupt(_)
-                        )
-                    ) {
-                        self.fail(&writer, failure.clone());
-                        self.wake.notify_one();
+                if let Some(wal_head) = wal_head_opt.as_ref() {
+                    let writer = writer_opt.as_ref().expect("attach_head requires born writer");
+                    // Step 2: guarantee `<C>head.wal == Some(wal.id())` BEFORE acknowledging `fsync`!
+                    // (Zero bucket requests once already attached; coalesced CAS on first WAL commit.)
+                    if let Err(err) = wal_head.ensure_attached(writer, wal.id(), through).await {
+                        let failure = Failure::from(err);
+                        if matches!(
+                            &failure,
+                            Failure::Bucket(
+                                bucket_cell::Error::Fenced
+                                    | bucket_cell::Error::Stale
+                                    | bucket_cell::Error::Deleted
+                                    | bucket_cell::Error::NoCell
+                                    | bucket_cell::Error::Lost(_)
+                                    | bucket_cell::Error::Corrupt(_)
+                            )
+                        ) {
+                            self.fail(writer, failure.clone());
+                            self.wake.notify_one();
+                        }
+                        return Err(failure);
                     }
-                    return Err(failure);
+                    // Discard captures and advance durability watermark ONLY after BOTH WAL sync
+                    // AND head attach succeed (review 899 #5283).
+                    cell.discard_wal_captures_through(through);
+                    self.wal_durable_through
+                        .fetch_max(through, std::sync::atomic::Ordering::AcqRel);
+                    cell.note_wal_durable(through);
+                } else {
+                    cell.discard_wal_captures_through(through);
+                    cell.note_wal_durable(through);
                 }
-                // Discard captures and advance durability watermark ONLY after BOTH WAL sync AND head
-                // attach succeed (review 899 #5283).
-                cell.discard_wal_captures_through(through);
-                self.wal_durable_through.fetch_max(through, std::sync::atomic::Ordering::AcqRel);
-                cell.note_wal_durable(through);
                 Ok(())
             }
             .await;
         drop(_append_guard);
-        if wal_head.can_detach() {
-            self.wake.notify_one();
-        }
-        res
-    }
-
-    async fn write_and_commit_wal_durable<'a, 'cb>(
-        &self,
-        extent: extent_device::ExtentId,
-        slices: &[&[u8]],
-        root: Option<&[u8]>,
-        mut on_durable: Option<&'a mut (dyn FnMut() + Send + 'cb)>,
-    ) -> Result<Option<u64>, (crate::WriteCommitPhase, Failure)>
-    where
-        'cb: 'a,
-    {
-        if !self.waits_for_wal() {
-            return Ok(None);
-        }
-        let Some(wal) = self.options.wal.clone() else {
-            return Ok(None);
-        };
-        if let Some(err) = self.failed() {
-            return Err((crate::WriteCommitPhase::Commit, err));
-        }
-        if self.wal_cold_floor.load(std::sync::atomic::Ordering::Acquire) > 0 {
-            return Ok(None);
-        }
-        // Fall back to `make_wal_durable_with_hint` whenever a replayed WAL has on-volume
-        // `commit_seq > local_epoch` so cold catch-up + detach + Reset run before any new append
-        // (review 1039 #5680).
-        if self.replayed_wal_map.lock().unwrap().is_some_and(|(rl, ms)| ms > rl) {
-            return Ok(None);
-        }
-        if wal.max_bytes().is_some_and(|max| wal.budget_used_bytes() >= max) {
-            return Ok(None);
-        }
-        let Some(wal_head) = self.wal_head.get().cloned() else {
-            return Ok(None);
-        };
-        let Some(writer) = self.writer() else {
-            return Ok(None);
-        };
-        let Some(_append_guard) = wal_head.begin_append() else {
-            return Err((crate::WriteCommitPhase::Commit, Failure::msg("the uploader stopped")));
-        };
-        let res = async {
-            let _lock = self.wal_append_lock.lock().await;
-            wal_head.wait_not_detaching().await;
-            if let Some(err) = self.failed() {
-                return Err((crate::WriteCommitPhase::Commit, err));
-            }
-            if !wal_head.is_ready_for_wal(wal.id()) {
-                return Ok(None);
-            }
-            let (dek, key_id) = writer
-                .keys()
-                .try_encrypting()
-                .map_err(|err| (crate::WriteCommitPhase::Commit, Failure::from(err)))?;
-            let head_acked = self.progress().head_acknowledged;
-            let synced_through =
-                self.wal_synced_through.load(std::sync::atomic::Ordering::Acquire).max(head_acked);
-            // Enforce upload lag against the PROSPECTIVE resulting commit (`next_epoch` and
-            // `wal_bytes + len`) both here under `wal_append_lock` and inside `prep` under
-            // `committing` + `state`, so `max_lag == 0` and concurrent callers fall back to the
-            // standard path that awaits upload lag for the new epoch before acknowledging
-            // (review 1031 #5654).
-            let max_commit_epoch = head_acked.saturating_add(self.options.max_lag);
-            let max_wal_bytes = self.options.max_lag_bytes;
-            let add_bytes: u64 = slices
-                .iter()
-                .try_fold(0u64, |acc, s| acc.checked_add(s.len() as u64))
-                .unwrap_or(u64::MAX);
-            let cur_epoch = self
-                .cell()
-                .last_commit()
-                .map_err(|err| (crate::WriteCommitPhase::Commit, Failure::Local(Arc::new(err))))?;
-            let cur_wal_bytes = self
-                .cell()
-                .wal_bytes()
-                .map_err(|err| (crate::WriteCommitPhase::Commit, Failure::Local(Arc::new(err))))?;
-            if cur_epoch.saturating_add(1) > max_commit_epoch
-                || cur_wal_bytes.saturating_add(add_bytes) > max_wal_bytes
-            {
-                return Ok(None);
-            }
-            let on_wal_synced = |epoch: u64| {
-                wal_head.note_attached_commit(epoch);
-                self.wal_synced_through.fetch_max(epoch, std::sync::atomic::Ordering::AcqRel);
-                self.wal_durable_through.fetch_max(epoch, std::sync::atomic::Ordering::AcqRel);
-                if let Some(cb) = on_durable.take() {
-                    cb();
-                }
-            };
-            match self
-                .cell()
-                .write_and_commit_overlapped_wal(
-                    extent,
-                    slices,
-                    root,
-                    &wal,
-                    writer.cell(),
-                    writer.epoch(),
-                    (dek.as_ref(), key_id),
-                    synced_through,
-                    max_commit_epoch,
-                    max_wal_bytes,
-                    on_wal_synced,
-                )
-                .await
-            {
-                Ok(crate::cell::OverlappedWal::Committed(epoch)) => {
-                    self.cell().discard_wal_captures_through(epoch);
-                    Ok(Some(epoch))
-                }
-                Ok(crate::cell::OverlappedWal::Fallback) => Ok(None),
-                Err((phase, err)) => Err((phase, Failure::Local(Arc::new(err)))),
-            }
-        }
-        .await;
-        drop(_append_guard);
-        if wal_head.can_detach() {
+        if wal_head_opt.as_ref().is_some_and(|wh| wh.can_detach())
+            || (!attach_head && wal.is_pressured())
+        {
             self.wake.notify_one();
         }
         res
@@ -4080,6 +4279,18 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     /// (`Fsync::Wal`) instead of cold object storage upload.
     pub(crate) fn waits_for_wal(&self) -> bool {
         self.wal_active.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Whether this cell persists commits via the host-shared POSIX WAL (`Fsync::Wal` or
+    /// `Fsync::Ordered` on `storage >= STORAGE_WAL` with a host WAL open).
+    pub(crate) fn uses_posix_wal(&self) -> bool {
+        self.uses_posix_wal.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// WAL UUIDv7 advertised to bucket `head::take` / `check_takeable_for` when `[wal].dir` was
+    /// explicitly configured (allowing `Fsync::Wal`). Returns `None` for auto-local `Ordered` WALs.
+    fn explicit_wal_id(&self) -> Option<[u8; 16]> {
+        self.options.wal.as_ref().filter(|_| self.options.wal_explicit).map(|w| w.id())
     }
 
     /// The cell's writer, once one took it.
@@ -4562,6 +4773,35 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             // cell's log keeps, for the cell's next opening.
             if stop && cut {
                 return self.fail(&writer, Failure::msg("the uploader stopped, cut short"));
+            }
+            // Under WAL budget pressure (e.g. during a prolonged bucket outage when `in_flight`
+            // upload slots are full), `Fsync::Ordered` cells can release their WAL segments
+            // purely by framing locally without waiting on cold object-storage acknowledgements
+            // (review 1040 #5683/#5684).
+            if !stop
+                && !self.waits_for_wal()
+                && self.uses_posix_wal()
+                && self.options.wal.as_ref().is_some_and(|w| w.is_pressured())
+                && self.cell().last_commit().unwrap_or(0) > self.cell().local_durable()
+            {
+                match self.cell().close_now().await {
+                    Ok(_) => {
+                        if let Err(err) = self.cell().flush_framed().await {
+                            log::warn!(
+                                "cladefs: framing pressured Ordered cell {}: {err:#}",
+                                writer.cell()
+                            );
+                        } else {
+                            self.release_ordered_wal_if_locally_durable().await;
+                        }
+                    }
+                    Err(err) => {
+                        log::warn!(
+                            "cladefs: closing pressured Ordered cell {}: {err:#}",
+                            writer.cell()
+                        );
+                    }
+                }
             }
             if (close || more || stop)
                 && !waiting_for_framing
@@ -5353,7 +5593,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 placement,
                 recovering.kind(),
                 false,
-                self.options.wal.as_ref().map(|w| w.id()),
+                self.explicit_wal_id(),
                 self.options.force_drop_wal,
             )?;
             if let Some(required_wal) = self.options.require_wal
@@ -5367,7 +5607,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             // #5291, #5292).
             let is_wal_cell = self.options.fsync == bucket_cell::layout::Fsync::Wal
                 || found.level == Some(bucket_cell::layout::Fsync::Wal);
-            if is_wal_cell && self.options.wal.is_none() {
+            if is_wal_cell && self.explicit_wal_id().is_none() {
                 return Err(Failure::WalUnavailable);
             }
             if is_wal_cell {
@@ -5458,11 +5698,14 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 self.options.fsync != bucket_cell::layout::Fsync::Wal
                     || kept.held.head.level == Some(bucket_cell::layout::Fsync::Wal)
             });
-        let (held, cell_keys) = match kept {
+        let pre_take_level_seen = read.head()?.and_then(|h| h.level);
+        let (held, cell_keys, pre_take_head_epoch, pre_take_head_level) = match kept {
             Some(Kept { held }) => {
                 self.holders.lock().unwrap().0 = held.head.holder;
                 let cell_keys = CellKeys::of(cell, &held.head, kms.clone());
-                (held, cell_keys)
+                let prev_epoch = held.head.epoch;
+                let prev_level = held.head.level;
+                (held, cell_keys, prev_epoch, prev_level)
             }
             None => {
                 // Keep pre-write KMS/key preparation inside `keys::taking_cancellable` cancellable
@@ -5472,7 +5715,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 cancel.check()?;
                 let taking =
                     keys::taking_cancellable(&**bucket, kms, cell, read, taking, cancel.take());
-                taking.await?.ok_or(Failure::Cancelled)?
+                let (held, cell_keys) = taking.await?.ok_or(Failure::Cancelled)?;
+                let prev_epoch = held.head.epoch.saturating_sub(1);
+                (held, cell_keys, prev_epoch, pre_take_level_seen)
             }
         };
         // cladefs: the host serves a cell of the tenant's: its pool of new cell KEKs, which forks
@@ -5491,8 +5736,16 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             false => bucket_cell::writer::Open::Eager,
         };
         let writer = Writer::holding(bucket.clone(), cell, held, before, keys, open).await?;
-        let opened =
-            Box::pin(self.opened(writer, bucket, recovering, options, placement, lazy)).await?;
+        let opened = Box::pin(self.opened(
+            writer,
+            bucket,
+            recovering,
+            options,
+            placement,
+            lazy,
+            (pre_take_head_epoch, pre_take_head_level),
+        ))
+        .await?;
         Ok(Started::Writer(Some(opened)))
     }
 
@@ -5510,7 +5763,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             keys: None,
             for_promotion: false,
             without_states: false,
-            wal: self.options.wal.as_ref().map(|w| w.id()),
+            wal: self.explicit_wal_id(),
             force_drop_wal: self.options.force_drop_wal,
             require_wal: self.options.require_wal,
             level: (self.options.fsync == bucket_cell::layout::Fsync::Wal)
@@ -5927,25 +6180,36 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         let opening = Opening { state, layer, taken: Some(taken), cache, keys: keys.clone(), held };
         let is_wal = self.options.fsync == bucket_cell::layout::Fsync::Wal
             || unborn.head.level == Some(bucket_cell::layout::Fsync::Wal);
-        if is_wal && self.options.wal.is_none() {
+        if is_wal && self.explicit_wal_id().is_none() {
             return Err(Failure::WalUnavailable);
         }
+        let use_posix_wal =
+            self.options.wal.is_some() && storage >= bucket_cell::layout::STORAGE_WAL;
         let open_cell = blocking(|| recovering.open(options, opening))?;
         // OnceLock: initialized once when the unborn cell opens.
         let _ = self.wal_head.set(Arc::new(crate::posix_wal::WalHeadController::new(None, 0, 0)));
-        if is_wal {
-            // An adopted unborn cell may already have local commits from its previous opening
-            // that are not in the fresh `wal_captures` queue; require cold upload to cover them
-            // before any later WAL barrier certifies a prefix past them (review 899 #5305).
+        if use_posix_wal {
+            // OnceLock: initialized once when the unborn cell opens.
+            let _ = self.unborn_wal_ctx.set((cell, unborn.head.epoch, keys.clone()));
             let local_epoch = open_cell
                 .last_commit()
                 .map_err(|err| Failure::Local(Arc::new(err.context("reading local commit"))))?;
-            if local_epoch > 0 {
-                self.wal_cold_floor.store(local_epoch, std::sync::atomic::Ordering::Release);
-                self.progress().wanted = true;
-                self.wake.notify_one();
+            if is_wal {
+                // An adopted unborn cell may already have local commits from its previous opening
+                // that are not in the fresh `wal_captures` queue; require cold upload to cover
+                // them before any later WAL barrier certifies a prefix past them (review 899
+                // #5305).
+                if local_epoch > 0 {
+                    self.wal_cold_floor.store(local_epoch, std::sync::atomic::Ordering::Release);
+                    self.progress().wanted = true;
+                    self.wake.notify_one();
+                }
+                self.wal_active.store(true, std::sync::atomic::Ordering::Release);
+            } else if local_epoch > 0 {
+                self.wal_synced_through.fetch_max(local_epoch, std::sync::atomic::Ordering::AcqRel);
             }
-            self.wal_active.store(true, std::sync::atomic::Ordering::Release);
+            self.uses_posix_wal.store(true, std::sync::atomic::Ordering::Release);
+            open_cell.set_wal_backed(is_wal);
             open_cell.enable_wal_capture();
         }
         assert!(self.cell.set(Arc::new(open_cell)).is_ok(), "an uploader opens its cell once");
@@ -6027,8 +6291,30 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             if self.progress().stop
                 && let Some(host) = &self.host
             {
-                // A log that can't be read: its commits taken as not uploaded.
-                let unuploaded = self.cell().wal_bytes().map_or(true, |bytes| bytes > 0);
+                // Persist any WAL-only commits made while unborn into a framed local segment before
+                // handing `unborn` back to `host.takings`, so an immediate `start_adopted` or
+                // `sync_unuploaded` sees them directly on JBOD without waiting on WAL replay.
+                // Best-effort during shutdown leave: `unborn.making` outlives this opening and
+                // commits remain durable in `PosixWal` for same-epoch replay if local framing fails
+                // transiently here (review 1040 #5687).
+                let mut leave_framing_failed = false;
+                if self.uses_posix_wal()
+                    && self.cell().last_commit().unwrap_or(0) > self.cell().local_durable()
+                {
+                    if let Err(err) = self.cell().close_now().await {
+                        leave_framing_failed = true;
+                        log::warn!("cladefs: closing unborn cell segment before leave: {err:#}");
+                    } else if let Err(err) = self.cell().flush_framed().await {
+                        leave_framing_failed = true;
+                        log::warn!("cladefs: framing unborn cell segment before leave: {err:#}");
+                    } else {
+                        self.release_ordered_wal_if_locally_durable().await;
+                    }
+                }
+                // A log that can't be read (or whose leave framing failed): its commits taken as
+                // not uploaded.
+                let unuploaded =
+                    leave_framing_failed || self.cell().wal_bytes().map_or(true, |bytes| bytes > 0);
                 self.unborn.store(false, std::sync::atomic::Ordering::Release);
                 self.changed.notify(usize::MAX);
                 host.takings.leave(unborn, unuploaded);
@@ -6038,10 +6324,120 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         }
     }
 
+    /// Replays one recovered POSIX WAL commit entry (monolithic or streamed) into `open_cell`,
+    /// returning the resulting local commit epoch.
+    async fn replay_single_wal_entry(
+        reader: &mut crate::posix_wal::RecoveredReader<'_>,
+        ring_view: &(dyn extent_frame::Keys + Sync),
+        cell_id: CellId,
+        open_cell: &LocalCell<D>,
+        entry: &crate::posix_wal::RecoveredEntry,
+    ) -> Result<u64, Failure> {
+        if entry.streamed {
+            // Streamed large commit: read the final `CommitTail` first so any capacity growth and
+            // tail frees are staged before streaming bounded `FreeSlice` / `ExtentSlice` parts
+            // (review 899 #5294, #5299; review 916 #5347, #5353).
+            let Some((tail_part, slice_parts)) = entry.parts.split_last() else {
+                return Err(Failure::msg(format!(
+                    "corrupt empty streamed POSIX WAL entry (cell {cell_id}, seq {})",
+                    entry.commit_seq
+                )));
+            };
+            let crate::posix_wal::WalCommitPayload::CommitTail {
+                frees,
+                root,
+                capacity,
+                next_sequence: _,
+            } = reader.decrypt_stream_part(tail_part, ring_view).await.map_err(|err| {
+                Failure::Local(Arc::new(err.into_anyhow().context(format!(
+                    "decrypting POSIX WAL stream tail (cell {cell_id}, seq {})",
+                    entry.commit_seq
+                ))))
+            })?
+            else {
+                return Err(Failure::msg(format!(
+                    "POSIX WAL stream end (cell {cell_id}, seq {}) is not CommitTail",
+                    entry.commit_seq
+                )));
+            };
+            let _growth = open_cell.replay_wal_stage_capacity(capacity).map_err(|err| {
+                Failure::Local(Arc::new(err.context("staging capacity for streamed WAL replay")))
+            })?;
+            let mut had_extents_or_frees = !frees.is_empty();
+            if !frees.is_empty() {
+                open_cell.replay_wal_stage_frees(&frees).map_err(|err| {
+                    Failure::Local(Arc::new(
+                        err.context("staging tail frees for streamed WAL replay"),
+                    ))
+                })?;
+            }
+            for part in slice_parts {
+                let part_payload =
+                    reader.decrypt_stream_part(part, ring_view).await.map_err(|err| {
+                        Failure::Local(Arc::new(err.into_anyhow().context(format!(
+                            "decrypting POSIX WAL stream part {} (cell {cell_id}, seq {})",
+                            part.part_idx, entry.commit_seq
+                        ))))
+                    })?;
+                match part_payload {
+                    crate::posix_wal::WalCommitPayload::FreeSlice { frees } => {
+                        if !frees.is_empty() {
+                            had_extents_or_frees = true;
+                            open_cell.replay_wal_stage_frees(&frees).map_err(|err| {
+                                Failure::Local(Arc::new(
+                                    err.context("staging POSIX WAL free slice"),
+                                ))
+                            })?;
+                        }
+                    }
+                    crate::posix_wal::WalCommitPayload::ExtentSlice { extent, offset, data } => {
+                        if !data.is_empty() {
+                            had_extents_or_frees = true;
+                        }
+                        open_cell.replay_wal_extent_slice(extent, offset, &data).await.map_err(
+                            |err| {
+                                Failure::Local(Arc::new(
+                                    err.context("replaying POSIX WAL extent slice"),
+                                ))
+                            },
+                        )?;
+                    }
+                    _ => {
+                        return Err(Failure::msg(format!(
+                            "POSIX WAL stream part {} (cell {cell_id}, seq {}) is neither \
+                             FreeSlice nor ExtentSlice",
+                            part.part_idx, entry.commit_seq
+                        )));
+                    }
+                }
+            }
+            open_cell
+                .replay_wal_commit_tail(&[], root.as_deref(), capacity, had_extents_or_frees)
+                .await
+                .map_err(|err| {
+                    Failure::Local(Arc::new(
+                        err.context("committing replayed streamed POSIX WAL commit"),
+                    ))
+                })
+        } else {
+            let payload = reader.decrypt_entry(entry, ring_view).await.map_err(|err| {
+                Failure::Local(Arc::new(err.into_anyhow().context(format!(
+                    "decrypting POSIX WAL entry (cell {cell_id}, seq {})",
+                    entry.commit_seq
+                ))))
+            })?;
+            open_cell
+                .replay_wal_commit(&payload)
+                .await
+                .map_err(|err| Failure::Local(Arc::new(err.context("replaying POSIX WAL commit"))))
+        }
+    }
+
     /// cladefs: the cell `recovering` recovered, opened with `writer`, which holds its head, taken
     /// with the fencing token `placement`, then the cell opened as the writer found it; `lazy`, its
     /// writer opened lazily ([`bucket_cell::writer::Open::Lazy`]), its first state counted in the
     /// background (doc-33 Take steps 3-5). Returns the writer.
+    #[allow(clippy::too_many_arguments)]
     async fn opened(
         self: &Arc<Self>,
         writer: Writer<B>,
@@ -6050,6 +6446,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         options: crate::Options,
         placement: u64,
         lazy: bool,
+        (pre_take_head_epoch, pre_take_head_level): (u64, Option<bucket_cell::layout::Fsync>),
     ) -> Result<Arc<Writer<B>>, Failure> {
         let (cache, parts) = (self.options.cache.clone(), self.options.held.clone());
         let writer = Arc::new(writer.uploading_within(self.uploads.clone()));
@@ -6085,9 +6482,11 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         let head_wal = writer.wal();
         let is_wal = self.options.fsync == bucket_cell::layout::Fsync::Wal
             || head_level == Some(bucket_cell::layout::Fsync::Wal);
-        if is_wal && self.options.wal.is_none() {
+        if is_wal && self.explicit_wal_id().is_none() {
             return Err(Failure::WalUnavailable);
         }
+        let use_posix_wal =
+            self.options.wal.is_some() && writer.storage() >= bucket_cell::layout::STORAGE_WAL;
         let state = writer.state();
         let cold_acked = state.last_commit.map_or(0, epoch_of);
         let layer = writer.layer();
@@ -6156,126 +6555,14 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                         }
                         continue;
                     }
-                    if entry.streamed {
-                        // Streamed large commit: read the final `CommitTail` first so any
-                        // capacity growth and tail frees are staged before streaming bounded
-                        // `FreeSlice` / `ExtentSlice` parts (review 899 #5294, #5299; review 916
-                        // #5347, #5353).
-                        let Some((tail_part, slice_parts)) = entry.parts.split_last() else {
-                            return Err(Failure::msg(format!(
-                                "corrupt empty streamed POSIX WAL entry (cell {cell_id}, seq {})",
-                                entry.commit_seq
-                            )));
-                        };
-                        let crate::posix_wal::WalCommitPayload::CommitTail {
-                            frees,
-                            root,
-                            capacity,
-                            next_sequence: _,
-                        } = reader.decrypt_stream_part(tail_part, &ring_view).await.map_err(
-                            |err| {
-                                Failure::Local(Arc::new(err.into_anyhow().context(format!(
-                                    "decrypting POSIX WAL stream tail (cell {cell_id}, seq {})",
-                                    entry.commit_seq
-                                ))))
-                            },
-                        )?
-                        else {
-                            return Err(Failure::msg(format!(
-                                "POSIX WAL stream end (cell {cell_id}, seq {}) is not CommitTail",
-                                entry.commit_seq
-                            )));
-                        };
-                        let _growth =
-                            open_cell.replay_wal_stage_capacity(capacity).map_err(|err| {
-                                Failure::Local(Arc::new(
-                                    err.context("staging capacity for streamed WAL replay"),
-                                ))
-                            })?;
-                        let mut had_extents_or_frees = !frees.is_empty();
-                        if !frees.is_empty() {
-                            open_cell.replay_wal_stage_frees(&frees).map_err(|err| {
-                                Failure::Local(Arc::new(
-                                    err.context("staging tail frees for streamed WAL replay"),
-                                ))
-                            })?;
-                        }
-                        for part in slice_parts {
-                            let part_payload = reader
-                                .decrypt_stream_part(part, &ring_view)
-                                .await
-                                .map_err(|err| {
-                                Failure::Local(Arc::new(err.into_anyhow().context(format!(
-                                    "decrypting POSIX WAL stream part {} (cell \
-                                                 {cell_id}, seq {})",
-                                    part.part_idx, entry.commit_seq
-                                ))))
-                            })?;
-                            match part_payload {
-                                crate::posix_wal::WalCommitPayload::FreeSlice { frees } => {
-                                    if !frees.is_empty() {
-                                        had_extents_or_frees = true;
-                                        open_cell.replay_wal_stage_frees(&frees).map_err(
-                                            |err| {
-                                                Failure::Local(Arc::new(
-                                                    err.context("staging POSIX WAL free slice"),
-                                                ))
-                                            },
-                                        )?;
-                                    }
-                                }
-                                crate::posix_wal::WalCommitPayload::ExtentSlice {
-                                    extent,
-                                    offset,
-                                    data,
-                                } => {
-                                    if !data.is_empty() {
-                                        had_extents_or_frees = true;
-                                    }
-                                    open_cell
-                                        .replay_wal_extent_slice(extent, offset, &data)
-                                        .await
-                                        .map_err(|err| {
-                                            Failure::Local(Arc::new(
-                                                err.context("replaying POSIX WAL extent slice"),
-                                            ))
-                                        })?;
-                                }
-                                _ => {
-                                    return Err(Failure::msg(format!(
-                                        "POSIX WAL stream part {} (cell {cell_id}, seq {}) is \
-                                         neither FreeSlice nor ExtentSlice",
-                                        part.part_idx, entry.commit_seq
-                                    )));
-                                }
-                            }
-                        }
-                        replayed_end = open_cell
-                            .replay_wal_commit_tail(
-                                &[],
-                                root.as_deref(),
-                                capacity,
-                                had_extents_or_frees,
-                            )
-                            .await
-                            .map_err(|err| {
-                                Failure::Local(Arc::new(
-                                    err.context("committing replayed streamed POSIX WAL commit"),
-                                ))
-                            })?;
-                    } else {
-                        let payload =
-                            reader.decrypt_entry(&entry, &ring_view).await.map_err(|err| {
-                                Failure::Local(Arc::new(err.into_anyhow().context(format!(
-                                    "decrypting POSIX WAL entry (cell {cell_id}, seq {})",
-                                    entry.commit_seq
-                                ))))
-                            })?;
-                        replayed_end =
-                            open_cell.replay_wal_commit(&payload).await.map_err(|err| {
-                                Failure::Local(Arc::new(err.context("replaying POSIX WAL commit")))
-                            })?;
-                    }
+                    replayed_end = Self::replay_single_wal_entry(
+                        &mut reader,
+                        &ring_view,
+                        cell_id,
+                        &open_cell,
+                        &entry,
+                    )
+                    .await?;
                     applied_seq = applied_seq.max(entry.commit_seq);
                     replayed_count += 1;
                 }
@@ -6344,10 +6631,79 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                         }
                     }
                 }
+            } else if head_wal.is_none()
+                && pre_take_head_level != Some(bucket_cell::layout::Fsync::Wal)
+                && wal.has_recovered(cell_id)
+            {
+                // `Fsync::Ordered` same-host crash recovery: `<C>head.wal` is always `None` on
+                // `Ordered` cells, so replay strictly the contiguous prefix whose `head_epoch`
+                // matches `pre_take_head_epoch` (proving no foreign host took the cell over since
+                // this host crashed), frame it durably onto JBOD immediately, and discard the
+                // prior-epoch WAL entries so double-crashes stay clean without cross-epoch maps.
+                let entries = wal.recovered_entries(cell_id);
+                let ring_view = keys.of(cell_id.id);
+                let mut reader = wal.recovered_reader();
+                let mut expected_seq = local_epoch_before_replay.max(cold_acked).saturating_add(1);
+                let mut replayed_end: u64 = 0;
+                let mut replayed_count: usize = 0;
+                for entry in entries {
+                    if entry.head_epoch != pre_take_head_epoch {
+                        continue;
+                    }
+                    if entry.commit_seq < expected_seq {
+                        continue;
+                    }
+                    if entry.commit_seq != expected_seq {
+                        log::info!(
+                            "cladefs: stopping Ordered POSIX WAL replay for {cell_id} at gap \
+                             (expected {expected_seq}, saw {})",
+                            entry.commit_seq
+                        );
+                        break;
+                    }
+                    replayed_end = Self::replay_single_wal_entry(
+                        &mut reader,
+                        &ring_view,
+                        cell_id,
+                        &open_cell,
+                        &entry,
+                    )
+                    .await?;
+                    expected_seq = expected_seq.saturating_add(1);
+                    replayed_count += 1;
+                }
+                if replayed_count > 0 {
+                    log::info!(
+                        "cladefs: replayed {replayed_count} Ordered POSIX WAL commit(s) for cell \
+                         {cell_id} (head_epoch={pre_take_head_epoch}, local_epoch={replayed_end})"
+                    );
+                    // Persist replayed Ordered commits durably in a framed segment on JBOD before
+                    // discarding prior-epoch WAL entries so a second crash before cold upload
+                    // never loses them.
+                    open_cell.set_wal_backed(false);
+                    let _closed = open_cell.close_now().await.map_err(|err| {
+                        Failure::Local(Arc::new(
+                            err.context("framing replayed Ordered POSIX WAL commits"),
+                        ))
+                    })?;
+                    let _flushed = open_cell.flush_framed().await.map_err(|err| {
+                        Failure::Local(Arc::new(
+                            err.context("retiring framed replayed Ordered POSIX WAL commits"),
+                        ))
+                    })?;
+                    self.progress().wanted = true;
+                    self.wake.notify_one();
+                } else {
+                    log::info!(
+                        "cladefs: discarding stale Ordered POSIX WAL entries for cell {cell_id} \
+                         (pre_take_head_epoch={pre_take_head_epoch})"
+                    );
+                }
+                wal.discard_cell_on_open(cell_id).await;
             } else if head_wal.is_none() && wal.has_recovered(cell_id) {
-                // `<C>head.wal == None`: entries on disk for this cell were pre-CAS un-acked
-                // writes or stale live entries superseded by `--force-drop-wal`; discard safely
-                // under the exclusive cell opening lock without replaying (review 916 #5351).
+                // `<C>head.wal == None` on an `Fsync::Wal` cell: entries on disk were pre-CAS
+                // un-acked writes or stale entries superseded by `--force-drop-wal`; discard
+                // safely without replaying (`Wal.tla` `replayOnlyIfHeadMatches`, review 916 #5351).
                 log::info!(
                     "cladefs: discarding stale POSIX WAL entries for cell {cell_id} (head.wal is \
                      None)"
@@ -6356,17 +6712,27 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             }
         }
 
-        if is_wal {
-            // If local storage holds recovered commits that were never confirmed in this WAL,
-            // require cold object storage to acknowledge them before certifying any later WAL
-            // barrier (review 899 #5305).
-            if local_epoch_before_replay > cold_acked && !local_covered_by_wal {
-                self.wal_cold_floor
-                    .store(local_epoch_before_replay, std::sync::atomic::Ordering::Release);
-                self.progress().wanted = true;
-                self.wake.notify_one();
+        if use_posix_wal {
+            let post_replay_local = open_cell
+                .last_commit()
+                .map_err(|err| Failure::Local(Arc::new(err.context("reading local commit"))))?;
+            if is_wal {
+                // If local storage holds recovered commits that were never confirmed in this WAL,
+                // require cold object storage to acknowledge them before certifying any later WAL
+                // barrier (review 899 #5305).
+                if post_replay_local > cold_acked && !local_covered_by_wal {
+                    self.wal_cold_floor
+                        .store(post_replay_local, std::sync::atomic::Ordering::Release);
+                    self.progress().wanted = true;
+                    self.wake.notify_one();
+                }
+                self.wal_active.store(true, std::sync::atomic::Ordering::Release);
+            } else if post_replay_local > cold_acked {
+                self.wal_synced_through
+                    .fetch_max(post_replay_local, std::sync::atomic::Ordering::AcqRel);
             }
-            self.wal_active.store(true, std::sync::atomic::Ordering::Release);
+            self.uses_posix_wal.store(true, std::sync::atomic::Ordering::Release);
+            open_cell.set_wal_backed(is_wal);
             open_cell.enable_wal_capture();
         }
 
@@ -6555,7 +6921,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         // still try taking any already-durable earlier WAL prefix first so uploads can release
         // local storage before retrying the flush (review 257 #1405).
         let mut flush_err: Option<Failure> = None;
-        let pre_flush_res: Option<Result<(), anyhow::Error>> = if self.waits_for_wal() {
+        let pre_flush_res: Option<Result<(), anyhow::Error>> = if self.uses_posix_wal() {
             if cell.flush_requeued() || cell.has_unflushed_unprotected_closed_wal() {
                 Some(cell.flush().await)
             } else if cell.has_unflushed_framed_wal() {
@@ -6574,6 +6940,8 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             } else {
                 return Err(err.into());
             }
+        } else if pre_flush_res.is_some() {
+            self.release_ordered_wal_if_locally_durable().await;
         }
         // Take ready segments without blocking inside `wait_for_writings` so the uploader run loop
         // keeps polling in-flight uploads and acknowledgements while a background framer retries
@@ -6583,7 +6951,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             mut waiting_for_background_framer,
             mut deferred_retry,
         } = cell.take_closed_or_pending(room).await?;
-        if self.waits_for_wal()
+        if self.uses_posix_wal()
             && closed.is_empty()
             && !waiting_for_background_framer
             && !deferred_retry
@@ -6592,6 +6960,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         {
             match cell.flush_framed().await {
                 Ok(true) => {
+                    self.release_ordered_wal_if_locally_durable().await;
                     let next = cell.take_closed_or_pending(room).await?;
                     closed = next.closed;
                     waiting_for_background_framer = next.waiting_for_background_framer;
@@ -6639,25 +7008,29 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     }
                     false => cell.start_close_for_upload(true).await?,
                 };
-                if self.waits_for_wal() {
+                if self.uses_posix_wal() {
                     if cell.has_unflushed_unprotected_closed_wal() {
                         cell.flush().await?;
+                        self.release_ordered_wal_if_locally_durable().await;
                     } else if closed_now && cell.has_unflushed_framed_wal() {
                         cell.flush_framed().await?;
+                        self.release_ordered_wal_if_locally_durable().await;
                     }
                 } else {
                     cell.flush().await?;
                 }
                 let mut more_ready = cell.take_closed_or_pending(room - closed.len()).await?;
-                if self.waits_for_wal()
+                if self.uses_posix_wal()
                     && more_ready.closed.is_empty()
                     && !more_ready.waiting_for_background_framer
                     && !more_ready.deferred_retry
                 {
                     if cell.has_unflushed_framed_wal() && cell.flush_framed().await? {
+                        self.release_ordered_wal_if_locally_durable().await;
                         more_ready = cell.take_closed_or_pending(room - closed.len()).await?;
-                    } else if cell.has_unflushed_closed_wal() {
+                    } else if cell.has_unflushed_unprotected_closed_wal() {
                         cell.flush().await?;
+                        self.release_ordered_wal_if_locally_durable().await;
                         more_ready = cell.take_closed_or_pending(room - closed.len()).await?;
                     }
                 }

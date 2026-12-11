@@ -1765,12 +1765,25 @@ impl OpenCell {
     pub async fn frame_open_segment(&self) -> Result<()> {
         self.local.close_segment().map_err(errno)?;
         self.commit_ordered(None).await?;
-        self.flush().await?;
+        self.local.flush().await.map_err(errno)?;
         self.local.wait_framed().await.map_err(errno)
     }
 
-    /// Makes the commits ordered so far local.
+    /// Makes the commits ordered so far durable on the host: through the host-shared POSIX WAL
+    /// when this cell uses one (group-committed; attaching `<C>head.wal` iff `Fsync::Wal`), or
+    /// through the legacy per-cell local log for ephemeral/standalone/pre-v7 cells.
     pub async fn flush(&self) -> Result<()> {
+        if let Some(uploader) = self.uploader.as_ref()
+            && uploader.uses_posix_wal()
+        {
+            self.local.settle_deferred().await.map_err(errno)?;
+            let epoch = self.local.last_commit().map_err(errno)?;
+            return if uploader.waits_for_wal() {
+                uploader.make_wal_durable(epoch).await.map_err(upload_errno)
+            } else {
+                uploader.sync_ordered_wal(epoch).await.map_err(upload_errno)
+            };
+        }
         self.local.flush().await.map_err(errno)
     }
 
@@ -1828,6 +1841,13 @@ impl OpenCell {
         self.uploader.as_ref().is_some_and(|uploader| uploader.waits_for_wal())
     }
 
+    /// Returns whether local durability for this open cell routes through the host-shared POSIX
+    /// WAL (both `Fsync::Wal` synchronously and `Fsync::Ordered` asynchronously via background
+    /// group commit).
+    pub fn uses_posix_wal(&self) -> bool {
+        self.uploader.as_ref().is_some_and(|uploader| uploader.uses_posix_wal())
+    }
+
     /// Returns the POSIX WAL UUIDv7 currently recorded on this cell's bucket head, if any.
     pub fn wal_id(&self) -> Option<[u8; 16]> {
         self.uploader.as_ref().and_then(|uploader| uploader.wal_id())
@@ -1835,13 +1855,21 @@ impl OpenCell {
 
     /// Makes the commits ordered so far uploaded, if the open cell has an uploader; local, if not.
     async fn make_uploaded(&self) -> Result<()> {
-        let epoch = self.make_local().await?;
         match self.uploader.as_ref() {
-            Some(uploader) => {
+            Some(uploader) if uploader.uses_posix_wal() => {
+                let epoch = self.local.last_commit().map_err(errno)?;
                 let uploaded = uploader.uploaded(epoch);
                 upload_wait(epoch).run_async(uploaded).await.map_err(upload_errno)
             }
-            None => Ok(()),
+            Some(uploader) => {
+                let epoch = self.make_local().await?;
+                let uploaded = uploader.uploaded(epoch);
+                upload_wait(epoch).run_async(uploaded).await.map_err(upload_errno)
+            }
+            None => {
+                let _ = self.make_local().await?;
+                Ok(())
+            }
         }
     }
 
@@ -1922,7 +1950,7 @@ impl OpenCell {
         slices: &[&[u8]],
         root: Option<&[u8]>,
         capacity: Option<u64>,
-        mut on_durable: Option<&mut (dyn FnMut() + Send)>,
+        on_durable: Option<&mut (dyn FnMut() + Send)>,
     ) -> std::result::Result<(), (local_cell::WriteCommitPhase, Errno)> {
         let span = trace::Span::start("store.commit");
         span.set_cell(self.cell());
@@ -1938,50 +1966,22 @@ impl OpenCell {
                     phase = local_cell::WriteCommitPhase::Write;
                 }
                 let started = std::time::Instant::now();
-                if capacity.is_none()
-                    && let Some(uploader) = self.uploader.as_ref()
-                    && uploader.waits_for_wal()
-                {
-                    // Wait for upload lag BEFORE taking `opening.read` so a stalled bucket upload
-                    // never blocks `make_version` / fork writers on the fair `opening` rwlock
-                    // (review 1019 #5627).
-                    phase = local_cell::WriteCommitPhase::Commit;
-                    self.within_lag().await?;
-                    phase = local_cell::WriteCommitPhase::Write;
-                    let opening = self.opening.read(&self.halt).await?;
-                    let overlapped = std::time::Instant::now();
-                    let cb_opt = on_durable.as_deref_mut();
-                    let overlapped_res =
-                        uploader.write_and_commit_wal_durable(extent, slices, root, cb_opt).await;
-                    drop(opening);
-                    match overlapped_res {
-                        Ok(Some(_epoch)) => {
-                            stats::add_since(Counter::CommitWaitNs, overlapped);
-                            stats::count_since(Counter::Commits, Counter::CommitNs, started);
-                            return Ok(());
-                        }
-                        Ok(None) => {}
-                        Err((err_phase, err)) => {
-                            phase = err_phase;
-                            return Err(upload_errno(err));
-                        }
-                    }
-                }
                 // Hold `opening.read` ONLY across the local write+commit, releasing it before
-                // waiting for WAL head attach or upload lag (review 1019 #5627).
-                let res = {
+                // waiting for WAL sync, head attach, or upload lag (review 1019 #5627). Defer any
+                // raw-segment write-behind until after `on_durable` wakes the guest.
+                let (res, behind) = {
                     let _opening = self.opening.read(&self.halt).await?;
                     let committing = std::time::Instant::now();
-                    let res = admitted
+                    let out = admitted
                         .local()
-                        .write_and_commit_ordered(extent, slices, root, capacity)
+                        .write_and_commit_ordered_deferred(extent, slices, root, capacity)
                         .await
                         .map_err(|(err_phase, err)| {
                             phase = err_phase;
                             errno(err)
                         })?;
                     stats::add_since(Counter::CommitStoreNs, committing);
-                    res
+                    out
                 };
                 phase = local_cell::WriteCommitPhase::Commit;
                 let waiting = std::time::Instant::now();
@@ -2005,6 +2005,9 @@ impl OpenCell {
                 {
                     cb();
                 }
+                if let Some(behind) = behind {
+                    behind.run().await;
+                }
                 waited
             })
             .await;
@@ -2014,7 +2017,11 @@ impl OpenCell {
     /// Whether commits ordered are not yet durable on the host (local disk or POSIX WAL): waiting
     /// for [`OpenCell::flush`], or taken by a flush in flight, which it waits for.
     pub fn flush_pending(&self) -> bool {
-        if self.waits_for_wal() { self.local.durable_pending() } else { self.local.flush_pending() }
+        if self.uses_posix_wal() {
+            self.local.durable_pending()
+        } else {
+            self.local.flush_pending()
+        }
     }
 
     /// Whether periodic background local flushing (`flush_behind`) still has work for this cell.
@@ -2023,6 +2030,8 @@ impl OpenCell {
     pub fn background_flush_pending(&self, grace: std::time::Duration) -> bool {
         if self.waits_for_wal() {
             self.local.background_flush_pending_wal(grace)
+        } else if self.uses_posix_wal() {
+            self.local.durable_pending()
         } else {
             self.local.flush_pending()
         }

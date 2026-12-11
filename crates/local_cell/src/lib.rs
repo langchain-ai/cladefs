@@ -221,7 +221,7 @@ pub use cell::{
     InspectedMetadata, LastSequence, LocalCell, LocalCheckpoint, LocatedParts, NoSpace,
     NotQuiescent, Opening, Options, PROMOTE_PREPARED_MARKER, PROMOTED_MARKER, PROMOTING_MARKER,
     Parent, PartlyRelocated, Recovering, Relocated, Relocating, SpentExtent, TooLong, TooSmall,
-    Unaligned, Unmade, Usage, Write, WriteCommitPhase, WriteCommitResult,
+    Unaligned, Unmade, Usage, Write, WriteBehind, WriteCommitPhase, WriteCommitResult,
 };
 #[cfg(not(madsim))]
 pub use dir::closed;

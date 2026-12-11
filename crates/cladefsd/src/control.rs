@@ -893,7 +893,7 @@ async fn check_fsync_level(
             Ok(bucket_cell::layout::Fsync::Ordered)
         }
         Ok(FsyncLevel::Wal) => {
-            if daemon.wal().is_none() {
+            if !daemon.wal_explicit() {
                 return Err(saying(
                     Errno::ENOTSUP,
                     "FSYNC_LEVEL_WAL requires [wal].dir to be configured on this daemon".to_owned(),

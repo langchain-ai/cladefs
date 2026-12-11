@@ -947,21 +947,6 @@ impl<F: File> Segments<F> {
             + self.full.first().map_or(0, |&first| self.full_window(first).sealed_bytes)
     }
 
-    /// Upper bound on bytes that closing every full segment plus the open segment can add to
-    /// `state.wal.bytes()`, accounting for raw segment length (including abandoned/freed bytes)
-    /// and any own-extent bytes sealed into those segments (review 1036 #5667).
-    pub fn max_close_wal_bytes(&self) -> u64 {
-        let seg_bound = |id: SegmentId, window: &Window| -> u64 {
-            let raw_len = self.len(id);
-            raw_len.saturating_add(window.own_bytes)
-        };
-        let mut total = seg_bound(self.open, &self.window);
-        for &id in &self.full {
-            total = total.saturating_add(seg_bound(id, self.full_window(id)));
-        }
-        total.max(self.open_bytes())
-    }
-
     /// Upper bound on bytes that commits folded into the currently open and full (not yet
     /// enqueued) segments can add to an ephemeral cell's next `local-checkpoint` rewrite
     /// (board 14993, review 484 #3060).
@@ -2406,9 +2391,6 @@ struct Window {
     /// Running sum of lengths across `sealed`, kept in sync by [`Window::fold`] so
     /// [`Segments::open_bytes`] is O(1) instead of scanning every sealed extent per commit.
     sealed_bytes: u64,
-    /// Running sum of own-file extent lengths (`offset == None`) in `sealed`, kept in sync by
-    /// [`Window::try_fold`] so [`Segments::max_close_wal_bytes`] is O(1) (review 1036 #5667).
-    own_bytes: u64,
     /// The extents they freed.
     frees: BTreeSet<ExtentId>,
     /// The root and capacity they set last, if any did.
@@ -2439,17 +2421,11 @@ impl Window {
     #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     fn try_fold(&mut self, commit: &Contents) -> Result<(), Error> {
         for extent in &commit.frees {
-            if let Some((offset, len)) = self.sealed.remove(extent) {
+            if let Some((_, len)) = self.sealed.remove(extent) {
                 self.sealed_bytes = self
                     .sealed_bytes
                     .checked_sub(len)
                     .ok_or_else(|| anyhow::anyhow!("segment window sealed bytes underflow"))?;
-                if offset.is_none() {
-                    self.own_bytes = self
-                        .own_bytes
-                        .checked_sub(len)
-                        .ok_or_else(|| anyhow::anyhow!("segment window own bytes underflow"))?;
-                }
             }
             self.frees.insert(*extent);
         }
@@ -2461,28 +2437,16 @@ impl Window {
             commit.extents.iter().map(|&(extent, offset, len)| (extent, (Some(offset), len)));
         for (extent, sealed) in runs.chain(own).collect::<Vec<_>>() {
             self.frees.remove(&extent);
-            if let Some((prev_off, prev)) = self.sealed.insert(extent, sealed) {
+            if let Some((_, prev)) = self.sealed.insert(extent, sealed) {
                 self.sealed_bytes = self
                     .sealed_bytes
                     .checked_sub(prev)
                     .ok_or_else(|| anyhow::anyhow!("segment window sealed bytes underflow"))?;
-                if prev_off.is_none() {
-                    self.own_bytes = self
-                        .own_bytes
-                        .checked_sub(prev)
-                        .ok_or_else(|| anyhow::anyhow!("segment window own bytes underflow"))?;
-                }
             }
             self.sealed_bytes = self
                 .sealed_bytes
                 .checked_add(sealed.1)
                 .ok_or_else(|| anyhow::anyhow!("segment window sealed bytes overflow"))?;
-            if sealed.0.is_none() {
-                self.own_bytes = self
-                    .own_bytes
-                    .checked_add(sealed.1)
-                    .ok_or_else(|| anyhow::anyhow!("segment window own bytes overflow"))?;
-            }
         }
         if commit.root.is_some() {
             self.root.clone_from(&commit.root);

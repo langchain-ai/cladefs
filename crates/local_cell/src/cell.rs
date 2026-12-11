@@ -258,10 +258,16 @@ pub struct LocalCell<D: Dir> {
     /// When its commits are durable: those ordered that no flush has taken yet, oldest first, for
     /// [`LocalCell::flush`] to make durable, and the last that is.
     durability: SharedLock<Mutex<Durability<Pending<D::File>>>>,
-    /// Set once this cell has recorded commits durable on the host-shared POSIX WAL, suppressing
-    /// eager raw-segment write-behind so closed segments frame directly from `PageCache` RAM and
-    /// unlink without flushing raw bytes to disk.
+    /// Set when this cell persists commits via the host-shared POSIX WAL (`Fsync::Wal` or
+    /// `Fsync::Ordered` on `storage >= STORAGE_WAL`), suppressing eager raw-segment write-behind so
+    /// closed segments frame directly from `PageCache` RAM and unlink without flushing raw bytes to
+    /// disk.
     wal_backed: std::sync::atomic::AtomicBool,
+    /// When `true` (`Fsync::Wal`), [`Self::flush_framed`] only retires closed segments already
+    /// durable on the POSIX WAL (`<= wal_durable`) so `wal_captures` are never discarded before
+    /// surviving a JBOD wipe / PVC reattach. When `false` (`Fsync::Ordered` on `PosixWal`), any
+    /// closed durable framed segment retires immediately and discards its covered `wal_captures`.
+    require_wal_for_framed: std::sync::atomic::AtomicBool,
     /// Held by a flush: commits become durable in order. cladefs: and the logs flushes append
     /// records to, of the open segment, and of those closed since whose commits wait (TASK-165.9).
     flushing: AsyncMutex<Logs<D::File>>,
@@ -679,6 +685,20 @@ pub enum WriteCommitPhase {
     Commit,
 }
 
+/// Deferred page-cache write-behind work produced by [`LocalCell::write_and_commit_ordered_deferred`].
+///
+/// Running this after durability + guest wakeup (`on_durable`) keeps synchronous `raw.write_back`
+/// waits off the `fsync` critical path for both `Fsync::Ordered` and `Fsync::Wal`.
+pub struct WriteBehind<F: File>(Behind<F>);
+
+impl<F: File> WriteBehind<F> {
+    /// Enqueues the newly written segment stripe for background write-back and waits on any
+    /// older in-flight stripe once the write-behind window fills.
+    pub async fn run(self) {
+        host_fs::blocking_async(|| run_write_behind(self.0)).await;
+    }
+}
+
 /// Outcome of [`LocalCell::write_and_commit_ordered`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WriteCommitResult {
@@ -687,16 +707,6 @@ pub struct WriteCommitResult {
     /// True iff `extent` was not open before this call, was written exclusively from offset 0 with
     /// the caller's slices, and was sealed immediately in `epoch` with no concurrent writers.
     pub exact_plaintext: bool,
-}
-
-/// Outcome of [`LocalCell::write_and_commit_overlapped_wal`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum OverlappedWal {
-    /// Commit was written to `LocalCell`, synced on `PosixWal`, and finalized at this epoch.
-    Committed(u64),
-    /// Fast-path preconditions were not met; caller falls back to the sequential path with zero
-    /// state changes.
-    Fallback,
 }
 
 fn copy_slices_at(slices: &[&[u8]], mut at: usize, mut dst: &mut [u8]) {
@@ -2053,7 +2063,6 @@ impl<D: Dir> LocalCell<D> {
                     granted: None,
                     checkpoint_bytes,
                     snapshot: Arc::clone(&snapshot),
-                    wal_inflight: None,
                     #[cfg(any(test, feature = "audit"))]
                     replay,
                 }),
@@ -2062,6 +2071,7 @@ impl<D: Dir> LocalCell<D> {
             committing: AsyncMutex::new("store commit", ()),
             durability: SharedLock::new("store durability", Mutex::new(Durability::new(epoch))),
             wal_backed: std::sync::atomic::AtomicBool::new(false),
+            require_wal_for_framed: std::sync::atomic::AtomicBool::new(true),
             flushing: AsyncMutex::new(
                 "store flush",
                 Logs {
@@ -3294,7 +3304,7 @@ impl<D: Dir> LocalCell<D> {
         self.written(state);
         self.see_ahead(state);
         let number = write.segment?;
-        if self.wal_backed.load(std::sync::atomic::Ordering::Relaxed) {
+        if self.wal_backed.load(std::sync::atomic::Ordering::Acquire) {
             return None;
         }
         state.segments.write_behind(number, write.offset + write.len)
@@ -3635,15 +3645,6 @@ impl<D: Dir> LocalCell<D> {
     pub fn free(&self, extent: ExtentId) -> Result<(), Error> {
         let mut state = self.writable()?;
         let state = &mut *state;
-        // If an overlapped WAL commit is currently staging/syncing `extent`, defer the free until
-        // right after that commit seals `extent` in `LocalCell`, so `finish_write` never drops an
-        // extent already sealed in the WAL frame (review 1031 #5651).
-        if let Some((inflight, freed)) = &mut state.wal_inflight
-            && *inflight == extent
-        {
-            *freed = true;
-            return Ok(());
-        }
         // Handle an open `Packing::Own` raw file BEFORE mutating `uncommitted`/`extents`:
         // - If no concurrent `Write` or reader holds the `Arc<RawFile>` (`strong_count == 1`),
         //   unlink its opening-specific raw file immediately and propagate non-`NotFound` errors
@@ -3733,44 +3734,6 @@ impl<D: Dir> LocalCell<D> {
         Ok(())
     }
 
-    /// Infallible in-memory free for a `Packing::Segment` (open or sealed) extent while holding
-    /// `state` lock, used to apply a [`LocalCell::free`] that arrived while an overlapped WAL
-    /// commit was in flight for `extent` (review 1031 #5651).
-    fn free_segment_extent_in(&self, state: &mut State<D::File>, extent: ExtentId) {
-        debug_assert!(!matches!(state.uncommitted.opening_ref(extent), Some((Packing::Own(_), _))));
-        let removed = state.uncommitted.remove(extent);
-        let was_open = removed.is_some();
-        if was_open {
-            self.idle.notify(usize::MAX);
-        }
-        let Some(entry) = state.extents.remove(&extent) else {
-            return;
-        };
-        if was_open {
-            state.uncommitted.shrank(entry.len);
-            if let Some(footprint) = self.dir.footprint() {
-                footprint.set_open(state.uncommitted.open_bytes());
-            }
-        }
-        if !was_open && extent.cell == self.cell.id {
-            state.spent.insert(extent.sequence);
-        }
-        state.space.removed(entry.len, extent.cell == self.cell.id);
-        state.uncommitted.push(Change::Free(extent));
-        if !was_open {
-            state.segments.displace(extent, &entry.data);
-            let uploader = rules().keep_frees;
-            state.kept.insert(extent, Kept { entry, freed: kept::PENDING, uploader });
-        } else if let Data::Pieces(pieces) = &entry.data {
-            for piece in pieces {
-                state.segments.let_go(piece);
-                state.uncommitted.let_go(piece.len);
-            }
-        }
-        Self::regrant(state);
-        self.update_ephemeral_checkpoint_reserve(state);
-    }
-
     /// Updates an ephemeral cell's footprint reserve for its next `local-checkpoint` rewrite: the
     /// current on-disk checkpoint size (rewritten whole through `.new` alongside the old file) plus
     /// an upper bound on entries, frees, and keys from uncovered segments and pending commits
@@ -3846,6 +3809,24 @@ impl<D: Dir> LocalCell<D> {
         root: Option<&[u8]>,
         capacity: Option<u64>,
     ) -> Result<WriteCommitResult, (WriteCommitPhase, Error)> {
+        let (res, behind) =
+            self.write_and_commit_ordered_deferred(extent, slices, root, capacity).await?;
+        if let Some(behind) = behind {
+            behind.run().await;
+        }
+        Ok(res)
+    }
+
+    /// Like [`LocalCell::write_and_commit_ordered`], but returns any page-cache [`WriteBehind`]
+    /// work so callers (such as `OpenCell`) can finish WAL sync and wake the guest before waiting
+    /// on raw-segment write-back.
+    pub async fn write_and_commit_ordered_deferred(
+        &self,
+        extent: ExtentId,
+        slices: &[&[u8]],
+        root: Option<&[u8]>,
+        capacity: Option<u64>,
+    ) -> Result<(WriteCommitResult, Option<WriteBehind<D::File>>), (WriteCommitPhase, Error)> {
         const MAX_WRITE_PIECE: u64 = 2 << 20;
         let len: u64 = slices
             .iter()
@@ -3862,7 +3843,7 @@ impl<D: Dir> LocalCell<D> {
                 .await
                 .map_err(|err| (WriteCommitPhase::Commit, err))?;
             let epoch = self.last_commit().map_err(|err| (WriteCommitPhase::Commit, err))?;
-            return Ok(WriteCommitResult { epoch, exact_plaintext: false });
+            return Ok((WriteCommitResult { epoch, exact_plaintext: false }, None));
         }
         self.check_io(0, len).map_err(|err| (WriteCommitPhase::Write, err))?;
         if extent.cell != self.cell.id {
@@ -3883,531 +3864,93 @@ impl<D: Dir> LocalCell<D> {
         if writing {
             drop(self.lock_when(|state| !state.gate.is_writing()).await);
         }
-        let (was_open, write) =
-            host_fs::blocking_async(|| -> Result<(bool, Write<'_, D>), Error> {
-                let state = Writable::rechecked(self.lock(), self.cell)?;
-                let was_open = state.uncommitted.is_open(extent);
-                let write = self.begin_write_locked(state, extent, 0, len)?;
-                Ok((was_open, write))
-            })
-            .await
-            .map_err(|err| (WriteCommitPhase::Write, err))?;
+        // Run `begin_write_locked` + `write_in_place` + `finish_in_state` + `commit_in` inside ONE
+        // `blocking_async` scope (still dropping `self.state` around `write_in_place`) to avoid
+        // repeated `block_in_place` transitions on every commit.
         let piece = (len.min(MAX_WRITE_PIECE) / SECTOR).max(1) * SECTOR;
-        let write_res = host_fs::blocking_async(|| -> Result<(), Error> {
-            let need = len.min(piece) as usize;
-            let mut run = |scratch: &mut [u8]| -> Result<(), Error> {
-                let mut at = 0;
-                while at < len {
-                    let buf = &mut scratch[..(len - at).min(piece) as usize];
-                    copy_slices_at(slices, at as usize, buf);
-                    write.write_in_place(buf, at)?;
-                    at += buf.len() as u64;
-                }
-                Ok(())
-            };
-            self.with_write_scratch(need, &mut run)
-        })
-        .await;
-        if let Err(write_err) = write_res {
-            // Drop `write` before locking `state` so `abandon_write` releases `gate.pass()` and
-            // segment/space reservations without deadlocking, then remove an empty
-            // `Packing::Segment` opening we just created so retries leave `uncommitted` clean
-            // (review 1019 #5626).
-            drop(write);
-            let mut state = self.lock();
-            if !was_open
-                && state.extents.get(&extent).is_none()
-                && matches!(state.uncommitted.packing(extent), Some(Packing::Segment))
-            {
-                let removed = state.uncommitted.remove(extent);
-                debug_assert!(matches!(removed, Some((Packing::Segment, _))));
-            }
-            state.gate.release();
-            held.kept();
-            self.idle.notify(usize::MAX);
-            drop(state);
-            drop(committing);
-            return Err((WriteCommitPhase::Write, write_err));
-        }
-        host_fs::blocking_async(|| write.finish()).await;
-        let mut state = Writable::rechecked(self.lock(), self.cell)
-            .map_err(|err| (WriteCommitPhase::Commit, err))?;
-        let effective_capacity = match capacity {
-            Some(target) => {
-                let block_size = self.block_size as u64;
-                if target < block_size {
-                    return Err((
-                        WriteCommitPhase::Commit,
-                        anyhow!("a capacity of {target} is less than a block"),
-                    ));
-                }
-                target
-            }
-            None => state.space.capacity(),
-        };
-        state
-            .space
-            .check_capacity(effective_capacity)
-            .map_err(|err| (WriteCommitPhase::Commit, err.into()))?;
-        let committed = crate::upload::blocking(|| self.commit_in(&mut state, root, capacity));
-        if let Err(error) = &committed
-            && !is_transient_io(error)
-        {
-            state.fail(error);
-        }
-        committed
-            .context("committing the extent store")
-            .map_err(|err| (WriteCommitPhase::Commit, err))?;
-        let epoch = state.epoch;
-        state.gate.release();
-        held.kept();
-        self.idle.notify(usize::MAX);
-        drop(state);
-        drop(committing);
-        Ok(WriteCommitResult { epoch, exact_plaintext: !was_open })
-    }
-
-    /// WAL-first single-extent commit fast path: builds the sealed [`PrebuiltFullFrame`], runs
-    /// `begin_write_locked` + `write_in_place` (so every fallible local disk/cache operation runs
-    /// before touching the WAL and transient errors never fail the cell; review 1014 #5620), runs
-    /// `wal.append_prebuilt_frame` (`pwritev2(RWF_DSYNC)`) inline on the calling thread, invokes
-    /// `on_wal_synced(next_epoch)` immediately once the WAL write is crash-durable on disk (so a
-    /// VM worker can wake the guest vCPU right away), and then completes `write.finish()` and
-    /// `commit_in_with_capture` while still holding `committing` + `gate`.
-    ///
-    /// Commits strictly the `frees` snapshotted into the WAL frame so any concurrent
-    /// [`LocalCell::free`] staged after the snapshot stays in `state.uncommitted` for the next
-    /// commit (review 1014 #5619).
-    ///
-    /// Returns [`OverlappedWal::Fallback`] with zero state changes whenever any fast-path
-    /// precondition does not hold (zero-length or `large_extent` payload, open extents, staged
-    /// capacity change, prior unsynced commits, or payload exceeding one single-frame WAL entry).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn write_and_commit_overlapped_wal(
-        &self,
-        extent: ExtentId,
-        slices: &[&[u8]],
-        root: Option<&[u8]>,
-        wal: &Arc<crate::posix_wal::PosixWal>,
-        cell_id: CellId,
-        head_epoch: u64,
-        key: (&extent_keys::Secret, extent_keys::KeyId),
-        wal_synced_through: u64,
-        max_commit_epoch: u64,
-        max_wal_bytes: u64,
-        mut on_wal_synced: impl FnMut(u64),
-    ) -> Result<OverlappedWal, (WriteCommitPhase, Error)> {
-        const MAX_WRITE_PIECE: u64 = 2 << 20;
-        if !rules().commit_waits_for_writes {
-            return Ok(OverlappedWal::Fallback);
-        }
-        let len: u64 = slices
-            .iter()
-            .try_fold(0u64, |acc, s| acc.checked_add(s.len() as u64))
-            .ok_or_else(|| (WriteCommitPhase::Write, anyhow!("write length overflow")))?;
-        self.check_io(0, len).map_err(|err| (WriteCommitPhase::Write, err))?;
-        if extent.cell != self.cell.id {
-            return Err((WriteCommitPhase::Write, anyhow!(OtherCell(extent))));
-        }
-        if extent.sequence == u64::MAX {
-            return Err((WriteCommitPhase::Write, anyhow!(LastSequence(extent))));
-        }
-        if len == 0 || len >= self.options.large_extent {
-            return Ok(OverlappedWal::Fallback);
-        }
-        let committing =
-            self.acquire_committing().await.map_err(|err| (WriteCommitPhase::Commit, err))?;
-        let writing = {
-            let mut locked =
-                self.writable().map_err(|err| (WriteCommitPhase::Write, err))?.into_locked();
-            locked.gate.hold();
-            locked.gate.is_writing()
-        };
-        let held = HeldWrites(Some(self));
-        if writing {
-            drop(self.lock_when(|state| !state.gate.is_writing()).await);
-        }
-
-        // Check preconditions under `state` lock without mutating anything yet:
-        // - no open extents, no staged capacity change, and no temporary staged capacity headroom
-        //   (review 1031 #5652);
-        // - `len` fits within durable `capacity` given strictly the snapshotted `frees` so WAL
-        //   replay can never hit `ENOSPC` (review 1031 #5652);
-        // - the resulting `next_epoch` and prospective `wal_bytes` stay within upload lag bounds
-        //   (review 1031 #5654).
-        let prep = {
-            let state = Writable::rechecked(self.lock(), self.cell)
-                .map_err(|err| (WriteCommitPhase::Write, err))?;
-            let next_epoch = state.epoch + 1;
-            // Use `max_close_wal_bytes()` so even if `close_if_due` rotates the open segment
-            // (charging its full raw length including abandoned/freed bytes), post-commit
-            // `wal_bytes()` stays within `max_wal_bytes` (review 1036 #5667).
-            let prospective_wal_bytes = state
-                .wal
-                .bytes()
-                .saturating_add(state.segments.max_close_wal_bytes())
-                .saturating_add(len);
-            if !state.uncommitted.only_frees()
-                || state.epoch > wal_synced_through
-                || state.space.has_staged_capacity()
-                || state.space.check_durable(len, state.uncommitted.wasted()).is_err()
-                || next_epoch > max_commit_epoch
-                || prospective_wal_bytes > max_wal_bytes
-            {
-                None
-            } else {
-                let frees: Vec<ExtentId> = state.uncommitted.frees().collect();
-                let meta_bytes = (frees.len() as u64)
-                    .saturating_mul(16)
-                    .saturating_add(root.map_or(0, |r| r.len() as u64))
-                    .saturating_add(256);
-                let block_size = usize::try_from(self.block_size.max(1)).unwrap_or(4096);
-                let slice_max = (wal.max_stream_slice_bytes() / block_size).max(1) * block_size;
-                let est_bytes = len.saturating_add(meta_bytes);
-                if est_bytes > slice_max as u64 {
-                    None
-                } else {
-                    let next_sequence = state.next_sequence.max(extent.sequence.saturating_add(1));
-                    Some((frees, next_epoch, next_sequence, est_bytes))
-                }
-            }
-        };
-        let Some((frees, next_epoch, next_sequence, est_bytes)) = prep else {
-            let mut state = self.lock();
-            state.gate.release();
-            held.kept();
-            self.idle.notify(usize::MAX);
-            drop(state);
-            drop(committing);
-            return Ok(OverlappedWal::Fallback);
-        };
-
-        // Reserve aggregate host WAL memory BEFORE allocating the prebuilt frame (review 1031 #5656).
-        let wal_mem = match wal.reserve_inflight_mem(est_bytes).await {
-            Ok(permit) => permit,
-            Err(wal_err) => {
-                let mut state = self.lock();
-                state.gate.release();
-                held.kept();
-                self.idle.notify(usize::MAX);
-                drop(state);
-                drop(committing);
-                return Err((WriteCommitPhase::Commit, wal_err.into_anyhow()));
-            }
-        };
-
-        // Build the sealed WAL frame BEFORE `begin_write_locked` so any frame-size fallback
-        // leaves `LocalCell` completely untouched.
-        let salt = extent_keys::Salt::random();
-        let max_chunk = wal.max_chunk_bytes();
-        let max_frame = wal.max_single_frame_bytes();
-        let extents_meta = [(extent, len)];
-        let frame = match crate::posix_wal::format::PrebuiltFullFrame::build_data::<anyhow::Error>(
-            wal.id(),
-            cell_id,
-            head_epoch,
-            next_epoch,
-            key,
-            salt,
-            max_chunk,
-            max_frame,
-            &extents_meta,
-            &frees,
-            root,
-            None,
-            next_sequence,
-            |_ext, dst| {
-                let mut off = 0usize;
-                for &s in slices {
-                    dst[off..off + s.len()].copy_from_slice(s);
-                    off += s.len();
-                }
-                debug_assert_eq!(off, dst.len());
-                Ok(())
-            },
-        ) {
-            Ok(Some(frame)) => frame,
-            Ok(None) => {
-                drop(wal_mem);
-                let mut state = self.lock();
-                state.gate.release();
-                held.kept();
-                self.idle.notify(usize::MAX);
-                drop(state);
-                drop(committing);
-                return Ok(OverlappedWal::Fallback);
-            }
-            Err(err) => {
-                drop(wal_mem);
-                let mut state = self.lock();
-                state.gate.release();
-                held.kept();
-                self.idle.notify(usize::MAX);
-                drop(state);
-                drop(committing);
-                let err = match err {
-                    crate::posix_wal::format::DirectEncodeError::Format(e) => {
-                        anyhow!("building WAL frame: {e}")
-                    }
-                    crate::posix_wal::format::DirectEncodeError::Read(e) => e,
+        let out = host_fs::blocking_async(
+            || -> Result<(WriteCommitResult, Option<WriteBehind<D::File>>), (WriteCommitPhase, Error)> {
+                let (was_open, write) = {
+                    let state = Writable::rechecked(self.lock(), self.cell)
+                        .map_err(|err| (WriteCommitPhase::Write, err))?;
+                    let was_open = state.uncommitted.is_open(extent);
+                    let write = self
+                        .begin_write_locked(state, extent, 0, len)
+                        .map_err(|err| (WriteCommitPhase::Write, err))?;
+                    (was_open, write)
                 };
-                return Err((WriteCommitPhase::Commit, err));
-            }
-        };
-
-        // RAII guard returned alongside `write` INSIDE `host_fs::blocking_async` so even if
-        // MadSim cancels the future during simulated post-I/O latency before `.await` returns,
-        // `write` drops (`abandon_write`) and then `WalInflightGuard` clears `wal_inflight` and
-        // removes the empty opening (review 1036 #5669).
-        struct WalInflightGuard<'a, D: Dir> {
-            cell: &'a LocalCell<D>,
-            extent: ExtentId,
-            armed: bool,
-            fail_on_cancel: bool,
-        }
-        impl<D: Dir> Drop for WalInflightGuard<'_, D> {
-            fn drop(&mut self) {
-                if self.armed {
-                    let mut state = self.cell.lock();
-                    state.wal_inflight = None;
-                    if self.fail_on_cancel {
-                        state.fail(&anyhow!("overlapped WAL append cancelled in flight"));
-                    } else if state.extents.get(&self.extent).is_none() {
-                        // Empty `Packing::Segment` opening cleanup on drop; `None` only if already
-                        // removed.
-                        let _ = state.uncommitted.remove(self.extent);
+                let need = len.min(piece) as usize;
+                let mut run = |scratch: &mut [u8]| -> Result<(), Error> {
+                    let mut at = 0;
+                    while at < len {
+                        let buf = &mut scratch[..(len - at).min(piece) as usize];
+                        copy_slices_at(slices, at as usize, buf);
+                        write.write_in_place(buf, at)?;
+                        at += buf.len() as u64;
                     }
-                }
-            }
-        }
-
-        // Allocate the local segment slot and register `wal_inflight` under the SAME state lock so
-        // any concurrent `LocalCell::free(extent)` is deferred until after epoch `next_epoch` seals
-        // `extent` (review 1031 #5651), and stage the encrypted payload into the page cache BEFORE
-        // touching the WAL (review 1014 #5620).
-        let (write, mut inflight_guard) = host_fs::blocking_async(
-            || -> Result<(Write<'_, D>, WalInflightGuard<'_, D>), Error> {
-                let mut state = Writable::rechecked(self.lock(), self.cell)?;
-                state.wal_inflight = Some((extent, false));
-                match self.begin_write_locked(state, extent, 0, len) {
-                    Ok(write) => Ok((
-                        write,
-                        WalInflightGuard { cell: self, extent, armed: true, fail_on_cancel: false },
-                    )),
-                    Err(err) => {
-                        self.lock().wal_inflight = None;
-                        Err(err)
+                    Ok(())
+                };
+                if let Err(write_err) = self.with_write_scratch(need, &mut run) {
+                    // Drop `write` before locking `state` so `abandon_write` releases `gate.pass()`
+                    // and segment/space reservations without deadlocking, then remove an empty
+                    // `Packing::Segment` opening we just created so retries leave `uncommitted`
+                    // clean (review 1019 #5626).
+                    drop(write);
+                    let mut state = self.lock();
+                    if !was_open
+                        && state.extents.get(&extent).is_none()
+                        && matches!(state.uncommitted.packing(extent), Some(Packing::Segment))
+                    {
+                        let removed = state.uncommitted.remove(extent);
+                        debug_assert!(matches!(removed, Some((Packing::Segment, _))));
                     }
+                    state.gate.release();
+                    held.kept();
+                    self.idle.notify(usize::MAX);
+                    return Err((WriteCommitPhase::Write, write_err));
                 }
+                let mut state = Writable::rechecked(self.lock(), self.cell)
+                    .map_err(|err| (WriteCommitPhase::Commit, err))?;
+                let behind = write.finish_in_state(&mut state);
+                let effective_capacity = match capacity {
+                    Some(target) => {
+                        let block_size = self.block_size as u64;
+                        if target < block_size {
+                            return Err((
+                                WriteCommitPhase::Commit,
+                                anyhow!("a capacity of {target} is less than a block"),
+                            ));
+                        }
+                        target
+                    }
+                    None => state.space.capacity(),
+                };
+                state
+                    .space
+                    .check_capacity(effective_capacity)
+                    .map_err(|err| (WriteCommitPhase::Commit, err.into()))?;
+                let committed = self.commit_in(&mut state, root, capacity);
+                if let Err(error) = &committed
+                    && !is_transient_io(error)
+                {
+                    state.fail(error);
+                }
+                committed
+                    .context("committing the extent store")
+                    .map_err(|err| (WriteCommitPhase::Commit, err))?;
+                let epoch = state.epoch;
+                state.gate.release();
+                held.kept();
+                self.idle.notify(usize::MAX);
+                Ok((
+                    WriteCommitResult { epoch, exact_plaintext: !was_open },
+                    behind.map(WriteBehind),
+                ))
             },
         )
-        .await
-        .map_err(|err| (WriteCommitPhase::Write, err))?;
-
-        let piece = (len.min(MAX_WRITE_PIECE) / SECTOR).max(1) * SECTOR;
-        let write_res = host_fs::blocking_async(|| -> Result<(), Error> {
-            let need = len.min(piece) as usize;
-            let mut run = |scratch: &mut [u8]| -> Result<(), Error> {
-                let mut at = 0;
-                while at < len {
-                    let buf = &mut scratch[..(len - at).min(piece) as usize];
-                    copy_slices_at(slices, at as usize, buf);
-                    write.write_in_place(buf, at)?;
-                    at += buf.len() as u64;
-                }
-                Ok(())
-            };
-            self.with_write_scratch(need, &mut run)
-        })
         .await;
-        if let Err(write_err) = write_res {
-            inflight_guard.armed = false;
-            drop(wal_mem);
-            // Drop `write` before locking `state` so `abandon_write` releases `gate.pass()` and
-            // segment/space reservations without deadlocking, then remove the empty
-            // `Packing::Segment` opening we just created so retries remain eligible for the
-            // overlapped WAL fast path.
-            drop(write);
-            let mut state = self.lock();
-            state.wal_inflight = None;
-            if state.extents.get(&extent).is_none() {
-                let removed = state.uncommitted.remove(extent);
-                debug_assert!(matches!(removed, Some((Packing::Segment, _))));
-            }
-            if !is_transient_io(&write_err) {
-                state.fail(&write_err);
-            }
-            state.gate.release();
-            held.kept();
-            self.idle.notify(usize::MAX);
-            drop(state);
-            drop(committing);
-            return Err((WriteCommitPhase::Write, write_err));
-        }
-
-        // Sync to the POSIX WAL inline on this thread (zero cross-thread wakeup latency).
-        inflight_guard.fail_on_cancel = true;
-        let wal_res = wal.append_prebuilt_frame(frame, wal_mem).await;
-        inflight_guard.armed = false;
-        if let Err(wal_err) = wal_res {
-            // WAL append failed: complete the local write + commit with `capture_wal = true` and
-            // apply any deferred free of `extent` inside ONE atomic `state` lock acquisition and
-            // blocking scope so a freed extent is never visible to concurrent readers and framing
-            // never runs outside `may_block` (review 1036 #5668/#5671).
-            let (committed, behind) = crate::upload::blocking(|| {
-                let rechecked = Writable::rechecked(self.lock(), self.cell);
-                match rechecked {
-                    Ok(mut state) => {
-                        let behind = write.finish_in_state(&mut state);
-                        let committed = self.commit_in(&mut state, root, None);
-                        let deferred_free =
-                            state.wal_inflight.take().is_some_and(|(_, freed)| freed);
-                        if deferred_free {
-                            self.free_segment_extent_in(&mut state, extent);
-                        }
-                        if let Err(error) = &committed
-                            && !is_transient_io(error)
-                        {
-                            state.fail(error);
-                        }
-                        state.gate.release();
-                        held.kept();
-                        self.idle.notify(usize::MAX);
-                        (committed.context("committing the extent store"), behind)
-                    }
-                    Err(err) => {
-                        drop(write);
-                        let mut state = self.lock();
-                        state.wal_inflight = None;
-                        state.gate.release();
-                        held.kept();
-                        self.idle.notify(usize::MAX);
-                        (Err(err), None)
-                    }
-                }
-            });
-            drop(committing);
-            if let Some(behind) = behind {
-                host_fs::blocking_async(|| run_write_behind(behind)).await;
-            }
-            committed.map_err(|err| (WriteCommitPhase::Commit, err))?;
-            return Err((WriteCommitPhase::Commit, wal_err.into_anyhow()));
-        }
-
-        // RAII guard completing the in-memory `LocalCell` write+commit+deferred-free synchronously
-        // in ONE `state` lock acquisition and `upload::blocking` scope even if `on_wal_synced`
-        // panics/unwinds, so `LocalCell` never lags `wal_durable_through`, a freed extent is never
-        // briefly visible to readers, and fallback framing stays inside `may_block`
-        // (review 1031 #5653, review 1036 #5668/#5671).
-        struct PostWalCommit<'a, D: Dir> {
-            cell: &'a LocalCell<D>,
-            write: Option<Write<'a, D>>,
-            extent: ExtentId,
-            root: Option<&'a [u8]>,
-            frees: Vec<ExtentId>,
-            next_epoch: u64,
-            held: Option<HeldWrites<'a, D>>,
-            committing: Option<AsyncMutexGuard<'a, ()>>,
-            applied: bool,
-        }
-        impl<D: Dir> PostWalCommit<'_, D> {
-            fn apply(
-                &mut self,
-            ) -> (Result<u64, (WriteCommitPhase, Error)>, Option<Behind<D::File>>) {
-                self.applied = true;
-                crate::upload::blocking(|| {
-                    let mut state = match Writable::rechecked(self.cell.lock(), self.cell.cell) {
-                        Ok(state) => state,
-                        Err(err) => {
-                            drop(self.write.take());
-                            let mut state = self.cell.lock();
-                            state.wal_inflight = None;
-                            state.fail(&err);
-                            state.gate.release();
-                            if let Some(held) = self.held.take() {
-                                held.kept();
-                            }
-                            self.cell.idle.notify(usize::MAX);
-                            drop(state);
-                            drop(self.committing.take());
-                            return (Err((WriteCommitPhase::Commit, err)), None);
-                        }
-                    };
-                    let behind = self.write.take().and_then(|w| w.finish_in_state(&mut state));
-                    let committed = self.cell.commit_in_with_capture(
-                        &mut state,
-                        self.root,
-                        None,
-                        false,
-                        Some(&self.frees),
-                    );
-                    let deferred_free = state.wal_inflight.take().is_some_and(|(_, freed)| freed);
-                    match &committed {
-                        Ok(()) => {
-                            if deferred_free {
-                                self.cell.free_segment_extent_in(&mut state, self.extent);
-                            }
-                            self.cell.discard_wal_captures_through(self.next_epoch);
-                        }
-                        Err(error) => {
-                            // Transient local I/O errors cannot reach here (`write_in_place`
-                            // already completed, `seal_open` is pure in-memory for
-                            // `< large_extent`, and `close_if_due` defers transient rotation
-                            // errors). Fail the cell so reopening replays `next_epoch` from the
-                            // WAL rather than diverging.
-                            state.fail(error);
-                        }
-                    }
-                    let epoch = state.epoch;
-                    state.gate.release();
-                    if let Some(held) = self.held.take() {
-                        held.kept();
-                    }
-                    self.cell.idle.notify(usize::MAX);
-                    drop(state);
-                    drop(self.committing.take());
-                    let res = committed
-                        .context("committing the extent store")
-                        .map(|()| epoch)
-                        .map_err(|err| (WriteCommitPhase::Commit, err));
-                    (res, behind)
-                })
-            }
-        }
-        impl<D: Dir> Drop for PostWalCommit<'_, D> {
-            fn drop(&mut self) {
-                if !self.applied {
-                    // Unwinding from `on_wal_synced`: `apply()` already fails `state` on error and
-                    // `Drop` cannot return a `Result`.
-                    let _ = self.apply();
-                }
-            }
-        }
-
-        let mut post_wal = PostWalCommit {
-            cell: self,
-            write: Some(write),
-            extent,
-            root,
-            frees,
-            next_epoch,
-            held: Some(held),
-            committing: Some(committing),
-            applied: false,
-        };
-
-        // The commit is now 100% crash-durable on disk in the POSIX WAL: notify the caller
-        // immediately so guest fsync replies while `LocalCell` finish/commit and tree apply run.
-        on_wal_synced(next_epoch);
-
-        let (res, behind) = post_wal.apply();
-        drop(post_wal);
-        if let Some(behind) = behind {
-            host_fs::blocking_async(|| run_write_behind(behind)).await;
-        }
-        let epoch = res?;
-        debug_assert_eq!(epoch, next_epoch);
-        Ok(OverlappedWal::Committed(epoch))
+        drop(committing);
+        out
     }
 
     /// Flushes any requeued WAL backlog, acquires `committing`, re-verifies that no intervening
@@ -4424,9 +3967,18 @@ impl<D: Dir> LocalCell<D> {
                 drop(committing);
                 continue;
             }
-            host_fs::blocking_async(|| self.check_framing_backpressure()).await?;
+            if self.needs_framing_backpressure_check() {
+                host_fs::blocking_async(|| self.check_framing_backpressure()).await?;
+            }
             return Ok(committing);
         }
+    }
+
+    /// Fast in-memory check for whether framing retry backpressure requires a blocking retry kick.
+    fn needs_framing_backpressure_check(&self) -> bool {
+        let state = self.lock();
+        state.framing.has_retry_backlog()
+            && state.segments.framings().len() >= MAX_PENDING_DURABLE_SEGMENTS
     }
 
     /// Rejects new commits with the underlying transient OS error when framing or durable segment
@@ -4733,62 +4285,28 @@ impl<D: Dir> LocalCell<D> {
         root: Option<&[u8]>,
         capacity: Option<u64>,
     ) -> Result<(), Error> {
-        self.commit_in_with_capture(state, root, capacity, true, None)
-    }
-
-    fn commit_in_with_capture(
-        &self,
-        state: &mut State<D::File>,
-        root: Option<&[u8]>,
-        capacity: Option<u64>,
-        capture_wal: bool,
-        wal_frees: Option<&[ExtentId]>,
-    ) -> Result<(), Error> {
         let epoch = state.epoch + 1;
         let seal = trace::Span::start("commit.seal");
         seal.run(|| self.seal_open(state, &seal))?;
         drop(seal);
         let write = trace::Span::start("commit.write");
         write.set_count(trace::COMMIT, epoch);
-        write.run(|| {
-            self.write_commit_with_capture(state, epoch, root, capacity, capture_wal, wal_frees)
-        })
+        write.run(|| self.write_commit(state, epoch, root, capacity))
     }
 
     /// Writes commit `epoch`, which sets `root`, if any, its open extents sealed: lets go of the
     /// frees the uploader needs no more, records it in the open segment, and queues its flush.
-    /// When `wal_frees` is `Some(expected)`, commits strictly those snapshotted frees and leaves
-    /// any concurrently-staged `LocalCell::free` calls in `state.uncommitted` for the next epoch
-    /// so the local commit matches the already-synced WAL frame identically (review 1014 #5619).
-    fn write_commit_with_capture(
+    fn write_commit(
         &self,
         state: &mut State<D::File>,
         epoch: u64,
         root: Option<&[u8]>,
         explicit_capacity: Option<u64>,
-        capture_wal: bool,
-        wal_frees: Option<&[ExtentId]>,
     ) -> Result<(), Error> {
         if let Some(target) = explicit_capacity {
             state.space.check_capacity(target)?;
         }
-        let (changes, mut capacity) = match wal_frees {
-            Some(expected) => {
-                let changes = state.uncommitted.take_with_free_limit(expected.len());
-                debug_assert!(
-                    changes
-                        .iter()
-                        .filter_map(|change| match *change {
-                            Change::Free(extent) => Some(extent),
-                            _ => None,
-                        })
-                        .eq(expected.iter().copied()),
-                    "overlapped WAL commit frees diverged from snapshotted WAL frame"
-                );
-                (changes, state.uncommitted.take_capacity())
-            }
-            None => (state.uncommitted.take(), state.uncommitted.take_capacity()),
-        };
+        let (changes, mut capacity) = (state.uncommitted.take(), state.uncommitted.take_capacity());
         // cladefs: the frees it makes are its, by its number, from now on: kept as freed by a
         // commit to come until one makes them, whichever commits come between (a relocation's,
         // doc-27).
@@ -4818,17 +4336,7 @@ impl<D: Dir> LocalCell<D> {
             Self::regrant(state);
             state.space.clear_staged_capacity(None);
         }
-        self.committed_with_capture(state, epoch, records, None, capture_wal)
-    }
-
-    fn committed(
-        &self,
-        state: &mut State<D::File>,
-        epoch: u64,
-        records: Vec<(SegmentId, Contents)>,
-        prepared: Option<PreparedOpen<D::File>>,
-    ) -> Result<(), Error> {
-        self.committed_with_capture(state, epoch, records, prepared, true)
+        self.committed(state, epoch, records, None)
     }
 
     /// cladefs: what follows commit `epoch`, whose contents are `records`, by the segments it
@@ -4838,13 +4346,12 @@ impl<D: Dir> LocalCell<D> {
     /// already-prepared successor infallibly; otherwise a transient OS error creating the next
     /// open segment defers rotation (`want_close`) rather than failing the commit or cell
     /// (board 15015, review 245).
-    fn committed_with_capture(
+    fn committed(
         &self,
         state: &mut State<D::File>,
         epoch: u64,
         records: Vec<(SegmentId, Contents)>,
         prepared: Option<PreparedOpen<D::File>>,
-        capture_wal: bool,
     ) -> Result<(), Error> {
         // cladefs: with the rule off, the segments the last commit closed are framed only now, by a
         // commit that may never come (TASK-150.2).
@@ -4903,14 +4410,11 @@ impl<D: Dir> LocalCell<D> {
             .collect();
         self.frame_behind(state, closed);
         due?;
-        if capture_wal && self.wal_capture.load(std::sync::atomic::Ordering::Acquire) {
+        if self.wal_capture.load(std::sync::atomic::Ordering::Acquire) {
             self.record_wal_capture(epoch, &records);
         }
         let Unreferenced { doomed } = state.unreferenced.take();
         self.queue_flush(state, epoch, records, doomed);
-        if !capture_wal {
-            self.note_wal_durable(epoch);
-        }
         Ok(())
     }
 
@@ -6296,11 +5800,12 @@ impl<D: Dir> LocalCell<D> {
                 let segments = &state.segments;
                 let deferred = &state.deferred;
                 let wal_durable = self.durability.with(Mutex::lock).wal_durable();
+                let framed_cap = self.framed_cap(wal_durable);
                 !state
                     .wal
                     .pending_writing_with(
                         durable,
-                        wal_durable,
+                        framed_cap,
                         remaining,
                         |number| {
                             let segment = SegmentId { cell: self.cell.id, number };
@@ -7038,11 +6543,33 @@ impl<D: Dir> LocalCell<D> {
         self.durability.with(Mutex::lock).durable_pending()
     }
 
+    /// Enables POSIX WAL backing on this cell: suppresses raw-segment `write_behind` and configures
+    /// whether [`Self::flush_framed`] must wait for `wal_durable` (`true` for `Fsync::Wal`,
+    /// `false` for `Fsync::Ordered` so fast-framing segments retire without double-writing to WAL).
+    pub(crate) fn set_wal_backed(&self, require_wal_for_framed: bool) {
+        self.require_wal_for_framed
+            .store(require_wal_for_framed, std::sync::atomic::Ordering::Release);
+        self.wal_backed.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Highest commit epoch already durable on local disk (via framed segments or local flush).
+    pub(crate) fn local_durable(&self) -> u64 {
+        self.durability.with(Mutex::lock).local()
+    }
+
+    fn framed_cap(&self, wal_durable: u64) -> u64 {
+        if self.require_wal_for_framed.load(std::sync::atomic::Ordering::Acquire) {
+            wal_durable
+        } else {
+            u64::MAX
+        }
+    }
+
     /// Notes that commits up through `epoch` are already durable on the host-shared POSIX WAL,
     /// recording their durability lag once and suppressing redundant periodic local-segment
     /// `fdatasync`s while the open segment is still filling.
     pub fn note_wal_durable(&self, epoch: u64) {
-        self.wal_backed.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.wal_backed.store(true, std::sync::atomic::Ordering::Release);
         self.durability.with(Mutex::lock).note_wal_durable(epoch, self.dir.host().map(|h| &**h));
     }
 
@@ -7066,35 +6593,73 @@ impl<D: Dir> LocalCell<D> {
     }
 
     /// Whether any untaken closed WAL segment holds commits not yet durable on the POSIX WAL
-    /// (requiring a traditional raw-segment/log `flush()`).
+    /// (requiring a traditional raw-segment/log `flush()`). On `Fsync::Ordered` POSIX-WAL cells
+    /// (`!require_wal_for_framed`), closed segments always retire once their framed file finishes
+    /// without needing raw/log syncs.
     pub(crate) fn has_unflushed_unprotected_closed_wal(&self) -> bool {
+        if !self.wal_backed.load(std::sync::atomic::Ordering::Acquire) {
+            return self.has_unflushed_closed_wal();
+        }
+        if !self.require_wal_for_framed.load(std::sync::atomic::Ordering::Acquire) {
+            return false;
+        }
         let wal_durable = self.durability.with(Mutex::lock).wal_durable();
         self.lock().wal.has_unflushed(wal_durable)
     }
 
     /// Whether at least one contiguous closed WAL segment past `durability.local()` is already
-    /// durable on both the POSIX WAL and its framed segment file (`segments/seg-N`), ready for
-    /// zero-raw-I/O retirement via [`LocalCell::flush_framed`].
+    /// durable on its framed segment file (`segments/seg-N`) (and on the POSIX WAL when
+    /// `require_wal_for_framed` is set), ready for zero-raw-I/O retirement via
+    /// [`LocalCell::flush_framed`].
     pub(crate) fn has_unflushed_framed_wal(&self) -> bool {
         let (durable, wal_durable) = {
             let d = self.durability.with(Mutex::lock);
             (d.local(), d.wal_durable())
         };
+        let cap = self.framed_cap(wal_durable);
         let state = self.lock();
         let cell_id = self.cell.id;
         let segments = &state.segments;
         state
             .wal
-            .framed_durable_prefix(durable, wal_durable, |number| {
+            .framed_durable_prefix(durable, cap, |number| {
                 segments.is_framed_durable(SegmentId { cell: cell_id, number })
             })
             .0
             > durable
     }
 
-    /// Drains commits covered by segments already durable on both the POSIX WAL and their framed
-    /// segment files (`Phase::Closed`), advancing `durability.local()` and unlinking their raw
-    /// segment files without ever writing or syncing raw segments or per-segment logs.
+    /// Makes a cell directory whose durability was deferred (board 7420) durable on disk before
+    /// acknowledging any commit or sync at rest, matching [`LocalCell::flush`] without syncing
+    /// raw segment logs. Fast-paths to zero locks/I/O once settled or on non-deferred cells.
+    pub async fn settle_deferred(&self) -> Result<(), Error> {
+        if !self.dir.made_deferred() {
+            return Ok(());
+        }
+        {
+            let state = self.state()?;
+            if state.standing.is_closed() || self.opened.with(Mutex::lock).is_none() {
+                return Ok(());
+            }
+        }
+        let settled = host_fs::blocking_async(|| self.dir.settle()).await;
+        if let Err(err) = settled {
+            let transient = is_transient_os_error(&err);
+            let error = Error::new(err).context("making the cell durable, its durability deferred");
+            if transient {
+                self.durability.with(Mutex::lock).mark_requeued();
+            } else {
+                self.lock().fail(&error);
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Drains commits covered by segments already durable on their framed segment files
+    /// (`Phase::Closed`) (and on the POSIX WAL when `require_wal_for_framed` is set), advancing
+    /// `durability.local()` and unlinking their raw segment files without ever writing or syncing
+    /// raw segments or per-segment logs.
     pub(crate) async fn flush_framed(&self) -> Result<bool, Error> {
         let mut logs = self.flushing.lock().await;
         let _turn = match self.dir.host() {
@@ -7123,12 +6688,12 @@ impl<D: Dir> LocalCell<D> {
                 let d = self.durability.with(Mutex::lock);
                 (d.local(), d.wal_durable())
             };
+            let cap = self.framed_cap(wal_durable);
             let cell_id = self.cell.id;
             let segments = &state.segments;
-            let (max_epoch, numbers) =
-                state.wal.framed_durable_prefix(durable, wal_durable, |number| {
-                    segments.is_framed_durable(SegmentId { cell: cell_id, number })
-                });
+            let (max_epoch, numbers) = state.wal.framed_durable_prefix(durable, cap, |number| {
+                segments.is_framed_durable(SegmentId { cell: cell_id, number })
+            });
             if max_epoch <= durable {
                 return Ok(false);
             }
@@ -7187,6 +6752,9 @@ impl<D: Dir> LocalCell<D> {
             }
         }
         self.durability.with(Mutex::lock).finish(last, self.dir.host().map(Arc::as_ref));
+        if !self.require_wal_for_framed.load(std::sync::atomic::Ordering::Acquire) {
+            self.discard_wal_captures_through(last);
+        }
         drop(flushing);
         let mut leaving = Vec::new();
         for pending in &mut commits {

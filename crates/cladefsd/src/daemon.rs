@@ -122,9 +122,14 @@ pub struct Daemon {
     pub(super) bucket: OnceLock<Arc<RoutedBucket>>,
     /// The daemon's part cache, opened once from `CLADEFSD_PART_CACHE`.
     pub(super) part_cache: Mutex<Option<Option<Arc<Cache>>>>,
-    /// Host-shared POSIX write-ahead log (`[wal].dir`, board 16717), if configured.
+    /// Host-shared POSIX write-ahead log (`[wal].dir` or auto-local `<disks[0]>/wal`), if opened.
     pub(super) wal: OnceLock<Arc<local_cell::posix_wal::PosixWal>>,
-    /// Open directory descriptor for `[wal].dir`, sampled periodically by the disk governor.
+    /// True iff `[wal].dir` was explicitly configured (unlocking `Fsync::Wal` and advertising
+    /// `wal_id` in `GetStats` / `/metrics`); false for the auto-local `<disks[0]>/wal` used by
+    /// `Fsync::Ordered`.
+    pub(super) wal_explicit: AtomicBool,
+    /// Open directory descriptor for the POSIX WAL directory, sampled periodically by the disk
+    /// governor.
     pub(super) wal_dir: OnceLock<host_fs::File>,
     /// Most recent cached `fstatvfs` sample of `[wal].dir` (read by `/metrics` without syscalls).
     pub(super) wal_device_space: Mutex<Option<bucket_cell::host_disk::Sample>>,
@@ -283,6 +288,7 @@ const _: () = {
             bucket,
             part_cache,
             wal,
+            wal_explicit,
             wal_dir,
             wal_device_space,
             accepting,
@@ -358,6 +364,7 @@ const _: () = {
         assert_send_sync(bucket);
         assert_send_sync(part_cache);
         assert_send_sync(wal);
+        assert_send_sync(wal_explicit);
         assert_send_sync(wal_dir);
         assert_send_sync(wal_device_space);
         assert_send_sync(accepting);
@@ -445,6 +452,7 @@ impl Daemon {
             bucket: OnceLock::new(),
             part_cache: Mutex::new(None),
             wal: OnceLock::new(),
+            wal_explicit: AtomicBool::new(false),
             wal_dir: OnceLock::new(),
             wal_device_space: Mutex::new(None),
             accepting: Mutex::new(Vec::new()),
@@ -517,19 +525,34 @@ impl Daemon {
         &self.host
     }
 
-    /// The daemon's opened host-shared POSIX WAL (`[wal].dir`, board 16717), if configured.
+    /// The daemon's opened host-shared POSIX WAL (explicit `[wal].dir` or auto-local
+    /// `<disks[0]>/wal`), if opened.
     pub fn wal(&self) -> Option<&Arc<local_cell::posix_wal::PosixWal>> {
         self.wal.get()
     }
 
-    /// Persistent RFC 9562 UUIDv7 of this daemon's open POSIX WAL, if configured (board 16717).
+    /// Whether `[wal].dir` was explicitly configured on this daemon (required for `Fsync::Wal`
+    /// cells and for advertising `wal_id` in `GetStats` / `cladefsd_wal_info`).
+    pub fn wal_explicit(&self) -> bool {
+        self.wal.get().is_some() && self.wal_explicit.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Persistent RFC 9562 UUIDv7 of this daemon's explicitly configured `[wal].dir` POSIX WAL
+    /// (board 16717). Returns `None` for the auto-local `<disks[0]>/wal` used by `Fsync::Ordered`.
     pub fn wal_id(&self) -> Option<[u8; 16]> {
-        self.wal.get().map(|wal| wal.id())
+        self.wal_explicit().then(|| self.wal.get().map(|wal| wal.id())).flatten()
     }
 
     /// Installs the opened POSIX WAL and its directory descriptor for periodic `fstatvfs` sampling
-    /// (board 16717). Must be called on a blocking thread / inside `host_fs::blocking_async`.
-    pub(super) fn set_wal(&self, wal: Arc<local_cell::posix_wal::PosixWal>, dir: &Path) {
+    /// (board 16717). `explicit` is `true` iff `[wal].dir` was configured by the operator. Must be
+    /// called on a blocking thread / inside `host_fs::blocking_async`.
+    pub(super) fn set_wal(
+        &self,
+        wal: Arc<local_cell::posix_wal::PosixWal>,
+        dir: &Path,
+        explicit: bool,
+    ) {
+        self.wal_explicit.store(explicit, std::sync::atomic::Ordering::Release);
         let _ = self.wal.set(wal);
         match host_fs::File::open(dir) {
             Ok(file) => {

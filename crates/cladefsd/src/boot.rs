@@ -198,11 +198,45 @@ pub(super) async fn boot_embedded(
             let daemon = Arc::clone(daemon);
             let wal = Arc::clone(&wal);
             let dir = dir.clone();
-            host_fs::blocking_async(move || daemon.set_wal(wal, &dir)).await;
+            host_fs::blocking_async(move || daemon.set_wal(wal, &dir, true)).await;
         }
         Some(wal)
     } else {
-        None
+        // When `[wal].dir` is not configured, open a host-local POSIX WAL on the primary managed
+        // disk (`<disks[0]>/wal`) so `Fsync::Ordered` cells share the exact same group-committed
+        // WAL write path without per-cell raw/log `fdatasync`s, while keeping `Fsync::Wal`
+        // strictly gated on explicit `[wal].dir`. Fail hard if disk 0 is offline or cannot open
+        // its WAL (never silently fall back to another disk or to per-cell raw/log syncs).
+        let disk0_id = config.disks[0].effective_id(0);
+        let disk0 = pool.disks().iter().find(|d| d.id == disk0_id).ok_or_else(|| {
+            anyhow::anyhow!(
+                "opening auto-local POSIX WAL on primary disk {disk0_id}: disk is offline; \
+                 configure [wal].dir explicitly or repair disk {disk0_id}"
+            )
+        })?;
+        let disk0_root = disk0
+            .cells_dir
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("primary disk {disk0_id} has no root directory"))?;
+        let dir = disk0_root.join("wal");
+        let opts = auto_wal_options(disk0);
+        let wal = local_cell::posix_wal::PosixWal::open_on(daemon.host.local(), &dir, opts)
+            .await
+            .with_context(|| format!("opening auto-local POSIX WAL at {}", dir.display()))?;
+        let recovered = wal.recovered_cells().len();
+        log::info!(
+            "cladefsd: opened auto-local POSIX WAL {} at {} (segment_bytes={}, {recovered} \
+             cell(s) with recovered entries)",
+            bucket_cell::layout::format_wal_uuid(wal.id()),
+            dir.display(),
+            wal.segment_bytes(),
+        );
+        {
+            let daemon = Arc::clone(daemon);
+            let wal = Arc::clone(&wal);
+            host_fs::blocking_async(move || daemon.set_wal(wal, &dir, false)).await;
+        }
+        Some(wal)
     };
 
     if governed {
@@ -365,6 +399,35 @@ pub(super) async fn boot_embedded(
         daemon.serving.send_replace(true);
     }
     Ok(())
+}
+
+/// Sizes the auto-local POSIX WAL opened on `<disks[0]>/wal` when `[wal].dir` is unset: 64 MiB
+/// segments on production disks, scaled down on small/capped disks and 64 KiB under MadSim so
+/// in-memory `SimFs` stays compact and frequently exercises segment rolls and recycling, with a
+/// bounded `max_bytes` soft budget derived from the disk's effective allowance so prolonged bucket
+/// outages or idle pinning cells cannot fill disk 0 (review 1040 #5683).
+fn auto_wal_options(disk: &crate::disks::ManagedDisk) -> local_cell::posix_wal::WalOptions {
+    let default_seg = if cfg!(madsim) {
+        local_cell::posix_wal::MIN_SEGMENT_BYTES
+    } else {
+        local_cell::posix_wal::DEFAULT_SEGMENT_BYTES
+    };
+    let effective_bytes = match disk.cap() {
+        Some(cap) => disk.host_disk.allowance().min(cap),
+        None => disk.host_disk.allowance(),
+    };
+    let sector = local_cell::posix_wal::format::SECTOR_SIZE as u64;
+    let segment_bytes = (effective_bytes / 16)
+        .clamp(local_cell::posix_wal::MIN_SEGMENT_BYTES, default_seg)
+        & !(sector - 1);
+    let segment_bytes = segment_bytes.max(local_cell::posix_wal::MIN_SEGMENT_BYTES);
+    let max_cap = if cfg!(madsim) { segment_bytes.saturating_mul(2) } else { 2 << 30 };
+    let max_bytes = (effective_bytes / 4).clamp(segment_bytes.saturating_mul(2), max_cap);
+    local_cell::posix_wal::WalOptions {
+        segment_bytes,
+        preallocate_segments: 1,
+        max_bytes: Some(max_bytes),
+    }
 }
 
 /// Wall-clock cap for startup home-bucket formatting / warm-up (`format_for_host`, `probed`,

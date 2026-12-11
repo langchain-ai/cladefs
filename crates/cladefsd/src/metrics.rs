@@ -586,17 +586,19 @@ fn render_rest(daemon: &Daemon, mut out: String, mut laps: Laps) -> String {
     let _ = writeln!(out, "# TYPE {name} gauge");
     let _ = writeln!(out, "{name}{{commit=\"{}\"}} 1", label_value(cladefs_core::BUILD_COMMIT));
     if let Some(wal) = daemon.wal() {
-        let name = "cladefsd_wal_info";
-        let _ = writeln!(
-            out,
-            "# HELP {name} The daemon's open POSIX WAL volume, by its persistent RFC 9562 UUIDv7."
-        );
-        let _ = writeln!(out, "# TYPE {name} gauge");
-        let _ = writeln!(
-            out,
-            "{name}{{wal_id=\"{}\"}} 1",
-            bucket_cell::layout::format_wal_uuid(wal.id())
-        );
+        if daemon.wal_explicit() {
+            let name = "cladefsd_wal_info";
+            let _ = writeln!(
+                out,
+                "# HELP {name} The daemon's open POSIX WAL volume, by its persistent RFC 9562 UUIDv7."
+            );
+            let _ = writeln!(out, "# TYPE {name} gauge");
+            let _ = writeln!(
+                out,
+                "{name}{{wal_id=\"{}\"}} 1",
+                bucket_cell::layout::format_wal_uuid(wal.id())
+            );
+        }
         let used = "cladefsd_wal_used_bytes";
         family(
             &mut out,

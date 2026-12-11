@@ -1007,6 +1007,7 @@ impl World {
             relocate: false,
             fetching: None,
             wal: None,
+            wal_explicit: true,
             wal_detach_idle: Duration::ZERO,
             fsync: bucket_cell::layout::Fsync::Ordered,
             force_drop_wal: false,

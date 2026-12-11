@@ -118,10 +118,6 @@ pub(crate) struct State<F> {
     /// Lock-free snapshot updated on every [`Locked`] release so `/metrics` and lag checks never
     /// contend on `LocalCell::state` (board 7416).
     pub snapshot: Arc<StateSnapshot>,
-    /// Extent currently staged by an in-flight overlapped WAL commit together with whether a
-    /// concurrent [`LocalCell::free`] requested freeing it while the WAL append was in flight
-    /// (review 1031 #5651).
-    pub wal_inflight: Option<(ExtentId, bool)>,
     /// cladefs: the cell as the replay of its footers has it, from its opening on, in the builds
     /// of the tests ([`Replay`], TASK-165.9).
     #[cfg(any(test, feature = "audit"))]
@@ -968,29 +964,10 @@ impl Space {
         self.staged_capacity.map_or(self.capacity, |(_, cap)| cap.max(self.capacity))
     }
 
-    /// Whether a temporary in-memory staged capacity growth is currently active.
-    pub fn has_staged_capacity(&self) -> bool {
-        self.staged_capacity.is_some()
-    }
-
     /// Fails with [`NoSpace`], saying the numbers (TASK-79.105), unless a write may add `grows`
     /// bytes, writes since the last commit, this one's included, wasting `wasted` bytes.
     pub fn check(&self, grows: u64, wasted: u64) -> anyhow::Result<()> {
         let limit = self.write_limit();
-        let used = self.holding.all.bytes + wasted.saturating_sub(limit);
-        if used + self.reserved + grows > limit {
-            return Err(anyhow::Error::new(NoSpace).context(format!(
-                "{used} bytes used, {} reserved and {grows} written past the capacity's {limit}",
-                self.reserved
-            )));
-        }
-        Ok(())
-    }
-
-    /// Like [`Space::check`], but checks against durable `capacity` rather than any temporary
-    /// in-memory `staged_capacity` headroom (review 1031 #5652).
-    pub fn check_durable(&self, grows: u64, wasted: u64) -> anyhow::Result<()> {
-        let limit = self.capacity;
         let used = self.holding.all.bytes + wasted.saturating_sub(limit);
         if used + self.reserved + grows > limit {
             return Err(anyhow::Error::new(NoSpace).context(format!(
@@ -1276,12 +1253,6 @@ impl<F> Uncommitted<F> {
     #[cfg(any(test, feature = "audit"))]
     pub fn is_empty(&self) -> bool {
         self.open.is_empty() && self.changes.is_empty() && self.capacity.is_none()
-    }
-
-    /// Returns `true` if no extents are open, no capacity change is staged, and every staged
-    /// change (if any) is `Change::Free`.
-    pub fn only_frees(&self) -> bool {
-        self.open.is_empty() && self.capacity.is_none() && self.changes.len() == self.freed_count
     }
 
     /// cladefs: how many extents open are in raw files of their own, each holding one open
@@ -1645,14 +1616,6 @@ impl<F> Uncommitted<F> {
         self.changes.push(change);
     }
 
-    /// cladefs: the extents freed since the last commit, which the next frees.
-    pub fn frees(&self) -> impl Iterator<Item = ExtentId> + '_ {
-        self.changes.iter().filter_map(|change| match change {
-            Change::Free(extent) => Some(*extent),
-            _ => None,
-        })
-    }
-
     /// cladefs: the cell's capacity is `capacity`, as of the next commit.
     pub fn resize(&mut self, capacity: u64) {
         self.capacity = Some(capacity);
@@ -1671,34 +1634,6 @@ impl<F> Uncommitted<F> {
         self.open_bytes = 0;
         self.freed_count = 0;
         std::mem::take(&mut self.changes)
-    }
-
-    /// Like [`Uncommitted::take`], but takes at most `max_frees` `Change::Free` entries (those
-    /// already snapshotted into an overlapped WAL frame) and leaves any later concurrently-staged
-    /// `Change::Free` entries in `self.changes` for the next commit (review 1014 #5619).
-    pub fn take_with_free_limit(&mut self, max_frees: usize) -> Vec<Change> {
-        self.let_go_open();
-        self.overwritten = 0;
-        self.let_go = 0;
-        self.open_bytes = 0;
-        let mut taken = Vec::with_capacity(self.changes.len());
-        let mut deferred = Vec::new();
-        let mut frees_taken = 0usize;
-        for change in self.changes.drain(..) {
-            if matches!(change, Change::Free(_)) {
-                if frees_taken < max_frees {
-                    frees_taken += 1;
-                    taken.push(change);
-                } else {
-                    deferred.push(change);
-                }
-            } else {
-                taken.push(change);
-            }
-        }
-        self.freed_count = deferred.len();
-        self.changes = deferred;
-        taken
     }
 
     /// cladefs: panics unless what it counts of the open extents, which `extents` holds as the
