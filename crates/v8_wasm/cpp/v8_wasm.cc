@@ -447,6 +447,12 @@ V8wIsolate* v8w_isolate_new(void) {
 
   v8::Isolate::CreateParams params;
   params.array_buffer_allocator = iso->allocator.get();
+  // Cap V8's JS heap (unkernel_host never runs JavaScript; Wasm linear memory
+  // and compiled Wasm code live outside the JS heap). Without an explicit cap,
+  // V8 scales max old-space with host RAM (up to 4 GiB) on large machines
+  // (board 17007).
+  constexpr size_t kMaxJsHeapBytes = 64u * 1024u * 1024u;
+  params.constraints.ConfigureDefaultsFromHeapSize(0, kMaxJsHeapBytes);
   iso->isolate = v8::Isolate::New(params);
   if (!iso->isolate) return nullptr;
 

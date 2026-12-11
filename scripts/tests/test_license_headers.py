@@ -53,6 +53,10 @@ class LicenseHeadersTest(unittest.TestCase):
         )
         # The crate's Rust is cladefs's, BSD.
         self.assertEqual(headers.problems("crates/fxfs-sim-diff/src/lib.rs", CLADEFS_BSD), [])
+        self.assertEqual(
+            headers.needs("gpl/patches/0001-kwdax.patch", "# SPDX-License-Identifier: GPL-2.0\n"),
+            ("spdx", "GPL-2.0"),
+        )
 
     def test_ports_without_the_checkout_need_fuchsias_copyright_and_one_notice(self):
         path = "crates/fxfs/src/lib.rs"

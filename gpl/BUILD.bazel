@@ -1,0 +1,96 @@
+# Copyright 2026 The cladefs Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""Native Bazel targets for building unkernel's Wasm64 DAX kernel with pinned toolchains (board 17009)
+without modifying the `gpl/unkernel` git submodule."""
+
+load(
+    "//tools/bazel:unkernel_kernel.bzl",
+    "unkernel_dax_kernel",
+    "unkernel_kwemu",
+    "unkernel_wasm_ld",
+)
+
+package(default_visibility = ["//visibility:public"])
+
+filegroup(
+    name = "unkernel_llvm_patches",
+    srcs = glob(["unkernel/kernel/patches/llvm/*.patch"]),
+)
+
+filegroup(
+    name = "unkernel_linux_patches",
+    srcs = glob([
+        "unkernel/kernel/patches/linux/series",
+        "unkernel/kernel/patches/linux/*.patch",
+    ]),
+)
+
+filegroup(
+    name = "cladefs_unkernel_patches",
+    srcs = glob(["patches/*.patch"], allow_empty = True),
+)
+
+filegroup(
+    name = "unkernel_fake_llvm",
+    srcs = glob(["unkernel/kernel/tools/fake-llvm/*"]),
+)
+
+filegroup(
+    name = "unkernel_kwemu_srcs",
+    srcs = glob(
+        [
+            "unkernel/build.zig",
+            "unkernel/build.zig.zon",
+            "unkernel/include/**",
+            "unkernel/src/**",
+            "unkernel/test/guest/**",
+        ],
+        exclude = [
+            "unkernel/vendor/**",
+            "unkernel/zig-out/**",
+            "unkernel/.zig-cache/**",
+            "unkernel/node_modules/**",
+        ],
+    ),
+)
+
+unkernel_wasm_ld(
+    name = "unkernel_wasm_ld",
+    patches = [":unkernel_llvm_patches"],
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
+unkernel_kwemu(
+    name = "unkernel_kwemu",
+    srcs = [":unkernel_kwemu_srcs"],
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
+unkernel_dax_kernel(
+    name = "unkernel-vmlinux-dax",
+    extra_patches = [":cladefs_unkernel_patches"],
+    fake_llvm = [":unkernel_fake_llvm"],
+    kw_emu_h = "unkernel/include/kw_emu.h",
+    kwemu = ":unkernel_kwemu",
+    linux_patches = [":unkernel_linux_patches"],
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:linux"],
+    wasm_ld = ":unkernel_wasm_ld",
+)
+
+alias(
+    name = "vmlinux-dax",
+    actual = ":unkernel-vmlinux-dax",
+    tags = ["manual"],
+)
+
+filegroup(
+    name = "vmlinux-dax-file",
+    srcs = [":unkernel-vmlinux-dax"],
+    output_group = "vmlinux",
+    tags = ["manual"],
+)

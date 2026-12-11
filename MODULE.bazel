@@ -444,3 +444,18 @@ use_repo(npm, "worker_gc_npm")
 # -----------------------------------------------------------------------------
 amazon_linux_kernel = use_extension("//tools/bazel:kernel.bzl", "amazon_linux_kernel")
 use_repo(amazon_linux_kernel, "amazon_linux_kernel")
+
+# -----------------------------------------------------------------------------
+# Pinned Dependencies for unkernel's Wasm64 DAX Kernel (//gpl:unkernel-vmlinux-dax)
+# Fetched lazily only when manual //gpl:unkernel* targets are built (board 17009).
+# -----------------------------------------------------------------------------
+unkernel_deps = use_extension("//tools/bazel:unkernel.bzl", "unkernel_deps")
+use_repo(
+    unkernel_deps,
+    "unkernel_cmake",
+    "unkernel_linux",
+    "unkernel_llvm_src",
+    "unkernel_llvm_toolchain",
+    "unkernel_ninja",
+    "unkernel_zig",
+)

@@ -1,0 +1,60 @@
+# SPDX-License-Identifier: GPL-2.0
+# Copyright 2026 The cladefs Authors.
+From: cladefs Authors <cladefs@semistrict.com>
+Subject: [PATCH] kwdax: coalesce REQ_PREFLUSH | REQ_FUA writes when host has atomic commits (board 17008)
+
+When the host advertises KWDAX_F_ATOMIC_COMMIT (bit 1 of kwdax_info.flags),
+a single host COMMIT persists all dirty DAX pages atomically in one COW root
+transaction (as cladefs's BlockDevice does). Coalesce REQ_PREFLUSH | REQ_FUA
+write bios (such as XFS's iclog commit bio on fsync) into one copy + one
+atomic commit under the copying write lock instead of two back-to-back host
+commits, matching Firecracker's virtio_extent F_DISK driver.
+
+Note on host-initiated background commits (board 17007): the host may also
+flush dirty DAX pages between guest VM turns to bound private RSS without
+taking kwdax->copying. That is crash-safe under XFS (iclog records are CRC
+protected and Linux block semantics impose no multi-page atomicity before
+REQ_PREFLUSH/REQ_FUA); kwdax_commit_sync provides the guest barrier.
+
+---
+ drivers/block/kwdax.c | 21 +++++++++++++++++++++
+ 1 file changed, 21 insertions(+)
+
+diff --git a/drivers/block/kwdax.c b/drivers/block/kwdax.c
+--- a/drivers/block/kwdax.c
++++ b/drivers/block/kwdax.c
+@@ -41,6 +41,7 @@
+ 
+ /* Shared with the host (js/core/dax.ts); little-endian, packed. */
+ #define KWDAX_F_RO		(1U << 0)
++#define KWDAX_F_ATOMIC_COMMIT	(1U << 1)
+ 
+ struct kwdax_info {
+ 	u64 phys_base;		/*  0: linear (= physical = kernel virtual) base */
+@@ -387,6 +388,26 @@ static void kwdax_submit_bio(struct bio *bio)
+ 	bool fua = bio->bi_opf & REQ_FUA;
+ 	int err = 0;
+ 
++	/*
++	 * When the host commits all dirty DAX pages atomically in a single
++	 * transaction (KWDAX_F_ATOMIC_COMMIT, e.g. cladefs BlockDevice COW
++	 * roots), coalesce REQ_PREFLUSH | REQ_FUA writes (such as XFS's
++	 * iclog commit bio on fsync) into one copy + one atomic commit
++	 * under the copying write lock instead of two back-to-back commits.
++	 */
++	if ((kd->flags & KWDAX_F_ATOMIC_COMMIT) &&
++	    preflush && fua && bio_op(bio) == REQ_OP_WRITE) {
++		down_write(&kd->copying);
++		err = kwdax_rw_locked(kd, bio);
++		if (!err)
++			err = kwdax_commit_sync(kd);
++		up_write(&kd->copying);
++		if (err)
++			bio->bi_status = errno_to_blk_status(err);
++		bio_endio(bio);
++		return;
++	}
++
+ 	if (preflush || bio_op(bio) == REQ_OP_FLUSH)
+ 		err = kwdax_flush(kd);
+ 	if (!err) {

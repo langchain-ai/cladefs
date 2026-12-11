@@ -14,10 +14,29 @@
 //!
 //! Any missing, truncated, corrupt (including any single-bit flip in the native-code payload), or
 //! mismatched cache file returns `None` so callers fall back cleanly to fresh compilation.
+//!
+//! **Concurrency (board 17010):** multiple `cladefs-gofer` processes (including ones in separate
+//! Linux PID namespaces) may safely share a single `--wasm-cache` file path:
+//! - Writers create a uniquely named sibling temp file using OS random entropy and `O_CREAT|O_EXCL`
+//!   (`create_new(true)`, mode `0o644` on Unix so a permissive umask never creates a world-writable
+//!   cache), write and `sync_all()` it, then atomically `rename()` it into place.
+//! - Concurrent readers see either the previous complete inode or the newly renamed complete inode
+//!   (never a partial write), and any corrupt/half-written file left externally is rejected by the
+//!   header and SHA-256 payload digest and cleanly falls back to compilation.
+//!
+//! **Trust boundary:** the cache holds V8-serialized native machine code that every reader maps and
+//! executes; the SHA-256 digest detects accidental corruption, not malicious tampering by another
+//! writer. Do **not** share a writable `--wasm-cache` path across mutually untrusted gofers. On
+//! multi-tenant hosts, pre-warm the cache file once from a trusted host process in a root-owned
+//! directory and mount it read-only into per-sandbox gofers (or give each trust domain its own
+//! cache path).
 
 use sha2::{Digest as _, Sha256};
+use std::collections::hash_map::RandomState;
+use std::fs::OpenOptions;
+use std::hash::{BuildHasher as _, Hasher as _};
 use std::io::{self, Write as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const CACHE_MAGIC: &[u8; 8] = b"CLDWASM1";
@@ -122,7 +141,56 @@ pub fn load(path: &Path, expected_key: WasmCacheKey, expected_v8_version: &str) 
     decode(&bytes, expected_key, expected_v8_version)
 }
 
-/// Atomically writes a serialized V8 compiled module payload to `path` via sibling temp-file rename.
+/// Generates a 64-bit random nonce so sibling temp files never collide even across separate Linux
+/// PID namespaces sharing one `--wasm-cache` directory (board 17010).
+fn random_u64() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        let mut buf = [0u8; 8];
+        // SAFETY: `buf` is a valid 8-byte writable buffer for `getrandom(2)`.
+        let n = unsafe { libc::getrandom(buf.as_mut_ptr().cast(), buf.len(), 0) };
+        if n == buf.len() as isize {
+            return u64::from_le_bytes(buf);
+        }
+    }
+    let mut h = RandomState::new().build_hasher();
+    h.write_u32(std::process::id());
+    h.write_u64(TMP_COUNTER.fetch_add(1, Ordering::Relaxed));
+    h.finish()
+}
+
+fn create_unique_tmp(parent: &Path, file_name: &str) -> io::Result<(PathBuf, std::fs::File)> {
+    const MAX_ATTEMPTS: usize = 32;
+    let pid = std::process::id();
+    for _ in 0..MAX_ATTEMPTS {
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nonce = random_u64();
+        let tmp_path = parent.join(format!(".{file_name}.tmp.{pid}.{nonce:016x}.{seq}"));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            // Never create a world-writable native-code cache even when callers clear umask(0).
+            opts.mode(0o644);
+        }
+        match opts.open(&tmp_path) {
+            Ok(f) => return Ok((tmp_path, f)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "failed to create unique wasm cache temp file after retries",
+    ))
+}
+
+/// Atomically writes a serialized V8 compiled module payload to `path` via an exclusively created
+/// (`O_CREAT | O_EXCL`) sibling temp file, `sync_all()`, and POSIX `rename()`.
+///
+/// Safe for concurrent `cladefs-gofer` processes (including across separate PID namespaces) sharing
+/// the same `path`.
 pub fn save(path: &Path, key: WasmCacheKey, v8_version: &str, payload: &[u8]) -> io::Result<()> {
     if payload.is_empty() {
         return Ok(());
@@ -135,10 +203,8 @@ pub fn save(path: &Path, key: WasmCacheKey, v8_version: &str, payload: &[u8]) ->
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
-    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+    let (tmp_path, mut f) = create_unique_tmp(parent, file_name)?;
     let write_res = (|| -> io::Result<()> {
-        let mut f = std::fs::File::create(&tmp_path)?;
         f.write_all(&encoded)?;
         f.sync_all()
     })();
@@ -147,10 +213,89 @@ pub fn save(path: &Path, key: WasmCacheKey, v8_version: &str, payload: &[u8]) ->
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err);
     }
+    drop(f);
     if let Err(err) = std::fs::rename(&tmp_path, path) {
         // Best-effort cleanup of temp file before returning rename error.
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Barrier};
+
+    #[test]
+    fn concurrent_shared_cache_save_and_load_never_corrupts() {
+        let dir = std::env::temp_dir().join(format!(
+            "unkernel_wasm_cache_conc_{}_{:016x}",
+            std::process::id(),
+            random_u64()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache_path = Arc::new(dir.join("unkernel.v8cache"));
+        let key = WasmCacheKey::from_wire_bytes(b"fake-unkernel-wasm-wire-bytes");
+        let ver = "14.3.127.18";
+        let payload_a = Arc::new(vec![0xA5u8; 64 * 1024]);
+        let payload_b = Arc::new(vec![0x5Au8; 96 * 1024]);
+
+        let writers = 4;
+        let readers = 4;
+        let barrier = Arc::new(Barrier::new(writers + readers));
+        let mut handles = Vec::new();
+
+        for w in 0..writers {
+            let path = Arc::clone(&cache_path);
+            let b = Arc::clone(&barrier);
+            let payload = if w % 2 == 0 { Arc::clone(&payload_a) } else { Arc::clone(&payload_b) };
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                for _ in 0..16 {
+                    save(&path, key, ver, &payload).unwrap();
+                }
+            }));
+        }
+
+        for _ in 0..readers {
+            let path = Arc::clone(&cache_path);
+            let b = Arc::clone(&barrier);
+            let pa = Arc::clone(&payload_a);
+            let pb = Arc::clone(&payload_b);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                for _ in 0..64 {
+                    if let Some(got) = load(&path, key, ver) {
+                        assert!(
+                            got == *pa || got == *pb,
+                            "concurrent reader observed torn/unexpected cache payload (len={})",
+                            got.len()
+                        );
+                    }
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().unwrap();
+        }
+        let final_got = load(&cache_path, key, ver).expect("final cache must be readable");
+        assert!(final_got == *payload_a || final_got == *payload_b);
+
+        // No leftover `.tmp.*` sibling files after clean writes.
+        let leftover: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp."))
+            .collect();
+        assert!(leftover.is_empty(), "leftover temp files: {leftover:?}");
+
+        // Half-written/corrupt file left externally is safely rejected as `None`.
+        std::fs::write(&*cache_path, &encode(key, ver, &payload_a).unwrap()[..100]).unwrap();
+        assert!(load(&cache_path, key, ver).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

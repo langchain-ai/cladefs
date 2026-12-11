@@ -261,6 +261,7 @@ fn run_flipcall_channel<C: RpcConnection>(
         }
     };
 
+    let mut tx_frame: Vec<u8> = Vec::with_capacity(4096);
     loop {
         let req_bytes = match endpoint.read_data(recv_len) {
             Ok(b) => b,
@@ -291,11 +292,12 @@ fn run_flipcall_channel<C: RpcConnection>(
         }
         drop(donated_fds);
 
-        let mut frame = Vec::with_capacity(CHANNEL_HEADER_LEN + resp_payload.len());
-        frame.extend_from_slice(&ChannelHeader { mid: resp_mid, num_fds: sent_fds }.encode());
-        frame.extend_from_slice(&resp_payload);
+        tx_frame.clear();
+        tx_frame.reserve(CHANNEL_HEADER_LEN + resp_payload.len());
+        tx_frame.extend_from_slice(&ChannelHeader { mid: resp_mid, num_fds: sent_fds }.encode());
+        tx_frame.extend_from_slice(&resp_payload);
 
-        let send_len = match endpoint.write_data(&frame) {
+        let send_len = match endpoint.write_data(&tx_frame) {
             Ok(n) => n,
             Err(err) => {
                 log::warn!("cladefs-gofer: flipcall write_data failed: {err}");

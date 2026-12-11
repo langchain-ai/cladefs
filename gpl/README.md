@@ -15,7 +15,7 @@ Whenever `vmlinux` or `base.cpio` is distributed to third parties, GPL-2.0 requi
 | Artifact | Component | License | Source Location / Upstream Pin |
 | --- | --- | --- | --- |
 | `vmlinux` | **Linux 7.3.4** kernel base | GPL-2.0 | Upstream commit `7595a62d45ee1a2297eafa5f2ef5d0a45142d84d` on `https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git` (pinned in `gpl/unkernel/kernel/build.sh` as `LINUX_BASE`) |
-| `vmlinux` | **unkernel** `arch/wasm`, `kwemu`, `kwdax`, XFS-DAX & `knfsd` kernel patches | GPL-2.0 | `gpl/unkernel/kernel/patches/linux/` + `gpl/unkernel/src/` (`kwemu`) + `gpl/unkernel/kernel/build.sh` |
+| `vmlinux` | **unkernel** `arch/wasm`, `kwemu`, `kwdax`, XFS-DAX & `knfsd` kernel patches + cladefs overlay patches | GPL-2.0 | `gpl/unkernel/kernel/patches/linux/` + `gpl/patches/` + `gpl/unkernel/src/` (`kwemu`) + `gpl/unkernel/kernel/build.sh` |
 | `base.cpio` | **BusyBox 1.37.0** (Alpine `busybox-static-1.37.0-r31.apk`) | GPL-2.0 | Pinned in `gpl/unkernel/guest/base/pins.sh` (upstream tarball `https://busybox.net/downloads/busybox-1.37.0.tar.bz2`, Alpine `aports` `3.24-stable` `main/busybox`) |
 | `base.cpio` | **`kwbox`**, **`kwtty`**, guest init & base scripts | GPL-2.0-or-later | `gpl/unkernel/guest/src/` and `gpl/unkernel/guest/base/` |
 
@@ -37,7 +37,15 @@ git submodule update --init gpl/unkernel
 
 ## Rebuilding `vmlinux` and `base.cpio` from Source
 
-From the repository root (on Linux x86-64 with the `unkernel` prerequisites documented in `gpl/unkernel/setup.sh`):
+From the repository root on Linux (canonical pinned, Bazel-cached target — downloads and caches pinned Linux 7.3.4, LLVM 22.1.8, Zig 0.16.0, CMake 3.31.6, Ninja 1.12.1, and patched `wasm-ld` inside Bazel's cache; requires standard host kbuild utilities `make`, `gcc`, `patch`, `flex`, `bison`, `bc`, `perl`, `awk`, `tar`, and `git`; board 17009):
+
+```sh
+# Pinned, Bazel-cached build of the Wasm64 Linux 7.3.4 DAX kernel (includes gpl/patches/):
+bazel build //gpl:unkernel-vmlinux-dax
+# Output: bazel-bin/gpl/out/vmlinux-dax/vmlinux
+```
+
+Upstream `unkernel` manual scripts (note: `./gpl/unkernel/kernel/build.sh dax` builds upstream `gpl/unkernel` *without* cladefs's `gpl/patches/*.patch` overlay, such as `KWDAX_F_ATOMIC_COMMIT` `fsync` coalescing; prefer `bazel build //gpl:unkernel-vmlinux-dax` for `cladefs-gofer`):
 
 ```sh
 # 1. Build the Wasm64 Linux 7.3.4 kernel with kwdax, XFS-DAX, and knfsd:

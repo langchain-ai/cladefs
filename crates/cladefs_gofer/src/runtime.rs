@@ -7,7 +7,9 @@
 //! `/mnt/cell`, uploads and starts `cladefs-lisafsd --shared-session` over `AF_VSOCK`, and
 //! provides a [`VsockRpcBackend`] for [`crate::transport`].
 
-use crate::external_dax::{DaxHostReader, ExternalDaxDisk};
+use crate::external_dax::{
+    DEFAULT_DAX_PRIVATE_MIB, DaxHostReader, DaxRuntimeStats, ExternalDaxDisk,
+};
 use crate::fiemap_cache::{FiemapInterceptChannel, FiemapSessionState, FiemapStats};
 use crate::transport::{RpcBackend, RpcChannel, RpcConnection};
 use anyhow::{Context, Result, bail, ensure};
@@ -40,8 +42,17 @@ pub struct GoferVmConfig {
     pub initrd: Option<PathBuf>,
     pub lisafsd_bin: PathBuf,
     /// Optional on-disk path for caching V8's compiled native Wasm module across boots.
+    ///
+    /// Safe to share across concurrent `cladefs-gofer` processes (including across separate PID
+    /// namespaces): writes use exclusively created random-nonce sibling temp files + `sync_all()`
+    /// + atomic `rename()`, and reads validate the `CLDWASM1` header and payload SHA-256 digest,
+    /// falling back cleanly to compilation on miss or corruption (board 17010).
     pub wasm_cache: Option<PathBuf>,
     pub memory_mib: u64,
+    /// Cap (in MiB) on anonymous/private DAX pages retained in this process before clean private
+    /// pages are reclaimed back to `PROT_NONE` (board 17007). Defaults to `64` MiB (`0` disables
+    /// reclaim).
+    pub dax_private_mib: u64,
     pub read_only: bool,
     pub vsock_port: u32,
 }
@@ -54,6 +65,7 @@ impl GoferVmConfig {
             lisafsd_bin,
             wasm_cache: None,
             memory_mib: 256,
+            dax_private_mib: DEFAULT_DAX_PRIVATE_MIB,
             read_only: false,
             vsock_port: DEFAULT_VSOCK_PORT,
         }
@@ -96,7 +108,8 @@ impl GoferVm {
         cell: CellId,
         cfg: &GoferVmConfig,
     ) -> Result<Self> {
-        let disk = ExternalDaxDisk::open(vm_socket, cell, cfg.read_only)?;
+        let mut disk = ExternalDaxDisk::open(vm_socket, cell, cfg.read_only)?;
+        disk.set_max_private_bytes(cfg.dax_private_mib.saturating_mul(1024 * 1024));
         let reader: Arc<dyn DaxHostReader> = Arc::new(disk.host_reader());
         Self::start_with_disk_and_reader(Box::new(disk), Some(reader), cfg)
     }
@@ -165,6 +178,11 @@ impl GoferVm {
 
         match setup_res {
             Ok(shutdown_mode) => {
+                // Populate a missing shared `--wasm-cache` asynchronously right after boot so
+                // concurrent sandboxes on the same host hit the cache immediately (board 17010).
+                if cfg.wasm_cache.is_some() {
+                    vm.save_wasm_cache_if_missing();
+                }
                 let guest_ready_ms = ready_t0.elapsed().as_secs_f64() * 1000.0;
                 let total_ms = boot_t0.elapsed().as_secs_f64() * 1000.0;
                 let boot_stats = GoferBootStats {
@@ -195,6 +213,11 @@ impl GoferVm {
     /// Returns cold-boot stage timing and cache telemetry for this VM instance.
     pub fn boot_stats(&self) -> GoferBootStats {
         self.boot_stats
+    }
+
+    /// Returns live DAX reclaim and commit counters when backed by [`ExternalDaxDisk`].
+    pub fn dax_stats(&self) -> Option<DaxRuntimeStats> {
+        self.dax_reader.as_ref().and_then(|r| r.dax_stats())
     }
 
     /// Returns an [`RpcBackend`] that opens `AF_VSOCK` streams to `cladefs-lisafsd` inside this VM.
@@ -555,10 +578,10 @@ fn setup_guest_legacy(vm: &UnkernelVm, read_only: bool, vsock_port: u32) -> Resu
         "dax=always,noatime,nodev,nosuid"
     };
     let guest_bin = "/opt/cladefs-gofer/cladefs-lisafsd";
-    let ro_flag = if read_only { " --read-only" } else { "" };
+    let mode_flags = if read_only { " --read-only" } else { " --grow-xfs /dev/kwdax0" };
     let cmd = format!(
         "mkdir -p /mnt/cell && mount -t xfs -o {mount_opts} /dev/kwdax0 /mnt/cell && \
-         (trap '' HUP; exec {guest_bin} --root /mnt/cell --vsock {vsock_port} --shared-session{ro_flag} </dev/null >/tmp/cladefs-lisafsd.log 2>&1) & echo $!"
+         (trap '' HUP; exec {guest_bin} --root /mnt/cell --vsock {vsock_port} --shared-session{mode_flags} </dev/null >/tmp/cladefs-lisafsd.log 2>&1) & echo $!"
     );
     let out = exec_checked(
         vm,
@@ -647,4 +670,427 @@ fn exec_checked(
         );
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transport::serve_unix_listener;
+    use block_device::BlockDevice;
+    use cladefs_lisafs_guest::wire::{
+        CreateCommon, Cursor, Inode, MID_FSTAT_FS, MID_FSYNC, MID_MOUNT, MID_OPEN_AT,
+        MID_OPEN_CREATE_AT, MID_PREAD, MID_PWRITE, MID_WALK, MountResp, NO_GID, NO_UID,
+        SOCK_HEADER_LEN, SockHeader, StatFs, WALK_SUCCESS, Writer,
+    };
+    use cladefs_wire::{DaemonConnection, DaemonDevice};
+    use extent_device::DeviceHolder;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::process::Command;
+
+    fn send_lisafs_sock(sock: &mut UnixStream, mid: Mid, payload: &[u8]) -> (Mid, Vec<u8>) {
+        let hdr = SockHeader { payload_len: payload.len() as u32, mid }.encode();
+        sock.write_all(&hdr).unwrap();
+        if !payload.is_empty() {
+            sock.write_all(payload).unwrap();
+        }
+        let mut resp_hdr = [0u8; SOCK_HEADER_LEN];
+        sock.read_exact(&mut resp_hdr).unwrap();
+        let decoded = SockHeader::decode(&resp_hdr);
+        let mut body = vec![0u8; decoded.payload_len as usize];
+        if !body.is_empty() {
+            sock.read_exact(&mut body).unwrap();
+        }
+        (decoded.mid, body)
+    }
+
+    fn find_artifact(rel_paths: &[&str]) -> Option<PathBuf> {
+        let mut bases: Vec<PathBuf> = Vec::new();
+        for var in ["RUNFILES_DIR", "TEST_SRCDIR"] {
+            if let Ok(dir) = std::env::var(var) {
+                let d = PathBuf::from(dir);
+                bases.push(d.join("_main"));
+                bases.push(d);
+            }
+        }
+        for base in &bases {
+            for rel in rel_paths {
+                let p = base.join(rel);
+                if p.exists() {
+                    return Some(p);
+                }
+            }
+        }
+        for rel in rel_paths {
+            let p = PathBuf::from(rel);
+            if p.exists() {
+                return Some(p);
+            }
+        }
+        None
+    }
+
+    fn resolve_unkernel_artifacts() -> Option<(PathBuf, Option<PathBuf>, PathBuf)> {
+        let (kernel, initrd) = if let Ok(k) = std::env::var("UNKERNEL_KERNEL") {
+            let p = PathBuf::from(k);
+            if !p.exists() {
+                return None;
+            }
+            let initrd =
+                std::env::var("UNKERNEL_INITRD").ok().map(PathBuf::from).filter(|p| p.exists());
+            (p, initrd)
+        } else {
+            // Only pick up the Bazel-built DAX kernel (which includes `gpl/patches/` such as
+            // `KWDAX_F_ATOMIC_COMMIT` fsync coalescing), never an unpatched `vendor/build` image.
+            let k = find_artifact(&[
+                "gpl/out/vmlinux-dax/vmlinux",
+                "bazel-bin/gpl/out/vmlinux-dax/vmlinux",
+                "../../bazel-bin/gpl/out/vmlinux-dax/vmlinux",
+            ])?;
+            (k, None)
+        };
+
+        let lisafsd = std::env::var("CLADEFS_LISAFSD_BIN")
+            .ok()
+            .map(PathBuf::from)
+            .filter(|p| p.exists())
+            .or_else(|| {
+                find_artifact(&[
+                    "crates/cladefs_lisafs_guest/cladefs-lisafsd",
+                    "bazel-bin/crates/cladefs_lisafs_guest/cladefs-lisafsd",
+                    "../../bazel-bin/crates/cladefs_lisafs_guest/cladefs-lisafsd",
+                ])
+            })?;
+        Some((kernel, initrd, lisafsd))
+    }
+
+    fn seed_xfs_image_into_cell(
+        vm_sock: &std::path::Path,
+        xfs_img: &std::path::Path,
+        initial_size: u64,
+        grown_size: u64,
+    ) -> CellId {
+        let seed_conn = DaemonConnection::connect(vm_sock).unwrap();
+        let seed_client = Arc::new(seed_conn.create_disk_cell(0, grown_size * 2).unwrap());
+        let cell_id = CellId { tenant: seed_client.tenant(), id: seed_client.cell() };
+        {
+            let dev = DaemonDevice::new(Arc::clone(&seed_client)).unwrap();
+            let blocks = BlockDevice::open(
+                DeviceHolder::new(dev),
+                block_device::Options { max_extent_blocks: 512 },
+            )
+            .unwrap();
+            blocks.resize(initial_size).unwrap();
+            let mut f = std::fs::File::open(xfs_img).unwrap();
+            let mut buf = vec![0u8; 1024 * 1024];
+            let mut off = 0u64;
+            while off < initial_size {
+                let n = f.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                if buf[..n].iter().any(|&b| b != 0) {
+                    blocks.write(off, &buf[..n]).unwrap();
+                }
+                off += n as u64;
+            }
+            // Simulate host `ResizeCell` growing a forked snapshot cell before gofer mount.
+            blocks.resize(grown_size).unwrap();
+            blocks.flush().unwrap();
+            blocks.close().unwrap();
+        }
+        cell_id
+    }
+
+    /// End-to-end verification of boards 17006, 17007, 17008, and 17010 against a real `cladefsd`
+    /// VM socket, real `unkernel` DAX kernel, and real `cladefs-lisafsd --init-xfs`:
+    /// - 17006: 320 MiB XFS cell grown to 640 MiB is auto-grown on mount (`MID_FSTAT_FS`).
+    /// - 17007: writing 48 MiB with `dax_private_mib = 32` triggers private DAX page reclaim
+    ///   while keeping all written data intact.
+    /// - 17010: missing `--wasm-cache` is populated asynchronously after boot #1 and hit on boot #2.
+    /// - 17008: single-commit `fsync` + host `FIEMAP` direct-read bypass on reopen.
+    #[test]
+    fn gofer_vm_grow_reclaim_cache_and_fsync_e2e() {
+        let required = std::env::var("CLADEFS_REQUIRE_GOFER_E2E").as_deref() == Ok("1");
+        if !v8_wasm::is_available() {
+            assert!(!required, "CLADEFS_REQUIRE_GOFER_E2E=1 but v8_wasm is not linked");
+            return;
+        }
+        let Some((kernel, initrd, lisafsd_bin)) = resolve_unkernel_artifacts() else {
+            assert!(
+                !required,
+                "CLADEFS_REQUIRE_GOFER_E2E=1 but unkernel DAX kernel or cladefs-lisafsd not found"
+            );
+            eprintln!(
+                "skipping GoferVm E2E test: unkernel DAX kernel or cladefs-lisafsd not found"
+            );
+            return;
+        };
+        let mkfs_xfs = ["mkfs.xfs", "/sbin/mkfs.xfs", "/usr/sbin/mkfs.xfs"]
+            .into_iter()
+            .find(|bin| Command::new(bin).arg("-V").output().is_ok());
+        let Some(mkfs_xfs) = mkfs_xfs else {
+            assert!(!required, "CLADEFS_REQUIRE_GOFER_E2E=1 but mkfs.xfs not installed");
+            eprintln!("skipping GoferVm E2E test: mkfs.xfs not installed");
+            return;
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let initial_size: u64 = 320 * 1024 * 1024;
+        let grown_size: u64 = 640 * 1024 * 1024;
+        let xfs_img = dir.path().join("cell.xfs");
+        let f = std::fs::File::create(&xfs_img).unwrap();
+        f.set_len(initial_size).unwrap();
+        drop(f);
+        let status = Command::new(mkfs_xfs)
+            .args(["-q", "-b", "size=4096", "-m", "crc=1,reflink=0"])
+            .arg(&xfs_img)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfs.xfs failed: {status}");
+
+        let vm_sock = crate::test_vm_socket();
+        let cell_id = seed_xfs_image_into_cell(vm_sock, &xfs_img, initial_size, grown_size);
+        let cache_path = dir.path().join("shared-unkernel.v8cache");
+
+        let mut vm_cfg = GoferVmConfig::new(kernel, lisafsd_bin);
+        vm_cfg.initrd = initrd;
+        vm_cfg.wasm_cache = Some(cache_path.clone());
+        vm_cfg.dax_private_mib = 32;
+
+        // 1. RW boot: XFS must auto-grow 320 MiB -> 640 MiB, survive private-DAX reclaim past
+        //    32 MiB, and populate `cache_path` asynchronously before shutdown.
+        let payload_mib = 48usize;
+        let chunk_len = 512 * 1024usize;
+        {
+            let gofer_vm = GoferVm::start_external(vm_sock, cell_id, &vm_cfg).unwrap();
+            let boot1 = gofer_vm.boot_stats();
+            eprintln!("gofer_vm E2E boot1: {boot1:?}");
+            assert!(!boot1.wasm_cache_hit);
+
+            let backend = gofer_vm.rpc_backend();
+            let sock_path = dir.path().join("gofer-rw.sock");
+            let listener = UnixListener::bind(&sock_path).unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_s = Arc::clone(&stop);
+            let srv = std::thread::spawn(move || {
+                serve_unix_listener(OwnedFd::from(listener), backend, stop_s).unwrap();
+            });
+
+            let mut client = UnixStream::connect(&sock_path).unwrap();
+            let (mid, body) = send_lisafs_sock(&mut client, MID_MOUNT, &[]);
+            assert_eq!(mid, MID_MOUNT);
+            let root_fd = MountResp::decode(&mut Cursor::new(&body)).unwrap().root.control_fd;
+
+            // Verify #17006: mounted XFS grew to ~576 MiB usable (640 MiB minus the ~64 MiB
+            // internal XFS journal log, vs ~256 MiB usable before grow).
+            let mut w = Writer::new();
+            w.u64(root_fd);
+            let (mid, body) = send_lisafs_sock(&mut client, MID_FSTAT_FS, w.as_slice());
+            assert_eq!(mid, MID_FSTAT_FS);
+            let stfs = StatFs::decode(&mut Cursor::new(&body)).unwrap();
+            let fs_bytes = stfs.blocks.saturating_mul(stfs.block_size as u64);
+            eprintln!(
+                "gofer_vm E2E statfs after grow: blocks={} bsize={} total={} MiB",
+                stfs.blocks,
+                stfs.block_size,
+                fs_bytes / (1024 * 1024)
+            );
+            assert!(
+                fs_bytes >= 560 * 1024 * 1024,
+                "expected XFS auto-grow to ~576 MiB usable (640 MiB minus log), got {} MiB",
+                fs_bytes / (1024 * 1024)
+            );
+
+            // Create file and write 48 MiB (> 32 MiB dax_private_mib) with fsyncs to exercise
+            // private-page reclaim (board 17007) and coalesced fsync (board 17008).
+            let mut w = Writer::new();
+            CreateCommon { dir_fd: root_fd, uid: NO_UID, gid: NO_GID, mode: 0o644 }.encode(&mut w);
+            w.u32(libc::O_RDWR as u32);
+            w.sized_bytes(b"big.bin").unwrap();
+            let (mid, body) = send_lisafs_sock(&mut client, MID_OPEN_CREATE_AT, w.as_slice());
+            assert_eq!(mid, MID_OPEN_CREATE_AT);
+            let mut c = Cursor::new(&body);
+            let _inode = Inode::decode(&mut c).unwrap();
+            let open_fd = c.u64().unwrap();
+
+            let total_bytes = payload_mib * 1024 * 1024;
+            let mut off = 0u64;
+            let mut chunk = vec![0u8; chunk_len];
+            while (off as usize) < total_bytes {
+                let tag = ((off / chunk_len as u64) as u8).wrapping_mul(37).wrapping_add(11);
+                chunk.fill(tag);
+                let mut w = Writer::with_capacity(20 + chunk_len);
+                w.u64(off);
+                w.u64(open_fd);
+                w.u32(chunk_len as u32);
+                w.bytes(&chunk);
+                let (mid, _) = send_lisafs_sock(&mut client, MID_PWRITE, w.as_slice());
+                assert_eq!(mid, MID_PWRITE);
+                if (off / chunk_len as u64).is_multiple_of(8) {
+                    let mut w = Writer::new();
+                    w.fd_array(&[open_fd]).unwrap();
+                    let (mid, _) = send_lisafs_sock(&mut client, MID_FSYNC, w.as_slice());
+                    assert_eq!(mid, MID_FSYNC);
+                }
+                off += chunk_len as u64;
+            }
+            let mut w = Writer::new();
+            w.fd_array(&[open_fd]).unwrap();
+            let (mid, _) = send_lisafs_sock(&mut client, MID_FSYNC, w.as_slice());
+            assert_eq!(mid, MID_FSYNC);
+
+            // Verify #17007: private DAX reclaim actually ran and kept retained private pages
+            // within the configured 32 MiB cap.
+            let dax_after_burst = gofer_vm.dax_stats().expect("ExternalDaxDisk stats available");
+            eprintln!("gofer_vm E2E dax_stats after 48 MiB write burst: {dax_after_burst:?}");
+            assert!(
+                dax_after_burst.reclaimed_pages > 0,
+                "expected private DAX reclaim to evict pages after 48 MiB burst (> 32 MiB cap), got {dax_after_burst:?}"
+            );
+            let retained_bytes =
+                dax_after_burst.private_pages.saturating_mul(dax_after_burst.host_page_size);
+            assert!(
+                retained_bytes <= vm_cfg.dax_private_mib * 1024 * 1024,
+                "expected retained private DAX bytes ({retained_bytes}) <= {} MiB",
+                vm_cfg.dax_private_mib
+            );
+
+            // Verify #17008: in-place 4 KiB overwrite + fsync executes exactly ONE host commit per
+            // fsync (KWDAX_F_ATOMIC_COMMIT coalescing REQ_PREFLUSH | REQ_FUA), not two.
+            let commits_before = gofer_vm.dax_stats().unwrap().commits;
+            let small_page = vec![0xA5u8; 4096];
+            let fsync_base_off = (chunk_len / 2) as u64;
+            let fsync_iters = 8u64;
+            for i in 0..fsync_iters {
+                let mut w = Writer::with_capacity(20 + 4096);
+                w.u64(fsync_base_off + i * 4096);
+                w.u64(open_fd);
+                w.u32(4096);
+                w.bytes(&small_page);
+                let (mid, _) = send_lisafs_sock(&mut client, MID_PWRITE, w.as_slice());
+                assert_eq!(mid, MID_PWRITE);
+
+                let mut w = Writer::new();
+                w.fd_array(&[open_fd]).unwrap();
+                let (mid, _) = send_lisafs_sock(&mut client, MID_FSYNC, w.as_slice());
+                assert_eq!(mid, MID_FSYNC);
+            }
+            let commits_after = gofer_vm.dax_stats().unwrap().commits;
+            let commit_delta = commits_after.saturating_sub(commits_before);
+            eprintln!(
+                "gofer_vm E2E fsync commit count: {commit_delta} commits across {fsync_iters} fsyncs"
+            );
+            assert_eq!(
+                commit_delta, fsync_iters,
+                "expected 1 host commit per fsync with KWDAX_F_ATOMIC_COMMIT, got {commit_delta} for {fsync_iters} fsyncs"
+            );
+
+            // Spot-check early chunk (reclaimed and re-faulted from cladefsd) and last chunk.
+            for idx in [0u64, 1, (total_bytes / chunk_len - 1) as u64] {
+                let expected = (idx as u8).wrapping_mul(37).wrapping_add(11);
+                let mut w = Writer::new();
+                w.u64(idx * chunk_len as u64);
+                w.u64(open_fd);
+                w.u32(4096);
+                w.u32(0);
+                let (mid, body) = send_lisafs_sock(&mut client, MID_PREAD, w.as_slice());
+                assert_eq!(mid, MID_PREAD);
+                let mut c = Cursor::new(&body);
+                let n = c.u64().unwrap() as usize;
+                assert_eq!(n, 4096);
+                assert!(c.take(n).unwrap().iter().all(|&b| b == expected));
+            }
+
+            // Verify #17010: cache file is populated asynchronously before stop.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !cache_path.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(
+                cache_path.exists(),
+                "expected shared --wasm-cache to be populated before stop"
+            );
+
+            drop(client);
+            stop.store(true, Ordering::Release);
+            srv.join().unwrap();
+            gofer_vm.stop().unwrap();
+        }
+
+        // 2. Reopen read-only with the shared Wasm cache: verify cache hit, grown size persisted,
+        //    data integrity across unmount/reopen, and FIEMAP direct-read bypass hits.
+        vm_cfg.read_only = true;
+        {
+            let gofer_vm = GoferVm::start_external(vm_sock, cell_id, &vm_cfg).unwrap();
+            let boot2 = gofer_vm.boot_stats();
+            eprintln!("gofer_vm E2E boot2 (cached): {boot2:?}");
+            assert!(boot2.wasm_cache_hit, "expected V8 Wasm cache hit on reopen, got {boot2:?}");
+
+            let backend = gofer_vm.rpc_backend();
+            let backend_stats = Arc::clone(&backend);
+            let sock_path = dir.path().join("gofer-ro.sock");
+            let listener = UnixListener::bind(&sock_path).unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_s = Arc::clone(&stop);
+            let srv = std::thread::spawn(move || {
+                serve_unix_listener(OwnedFd::from(listener), backend, stop_s).unwrap();
+            });
+
+            let mut client = UnixStream::connect(&sock_path).unwrap();
+            let (mid, body) = send_lisafs_sock(&mut client, MID_MOUNT, &[]);
+            assert_eq!(mid, MID_MOUNT);
+            let root_fd = MountResp::decode(&mut Cursor::new(&body)).unwrap().root.control_fd;
+
+            let mut w = Writer::new();
+            w.u64(root_fd);
+            let (mid, body) = send_lisafs_sock(&mut client, MID_FSTAT_FS, w.as_slice());
+            assert_eq!(mid, MID_FSTAT_FS);
+            let stfs = StatFs::decode(&mut Cursor::new(&body)).unwrap();
+            assert!(stfs.blocks.saturating_mul(stfs.block_size as u64) >= 560 * 1024 * 1024);
+
+            let mut w = Writer::new();
+            w.u64(root_fd);
+            w.string_array(&[b"big.bin"]).unwrap();
+            let (mid, body) = send_lisafs_sock(&mut client, MID_WALK, w.as_slice());
+            assert_eq!(mid, MID_WALK);
+            let mut c = Cursor::new(&body);
+            assert_eq!(c.u8().unwrap(), WALK_SUCCESS);
+            assert_eq!(c.u16().unwrap(), 1);
+            let inode = Inode::decode(&mut c).unwrap();
+
+            let mut w = Writer::new();
+            w.u64(inode.control_fd);
+            w.u32(libc::O_RDONLY as u32);
+            w.u32(0);
+            let (mid, body) = send_lisafs_sock(&mut client, MID_OPEN_AT, w.as_slice());
+            assert_eq!(mid, MID_OPEN_AT);
+            let open_fd = Cursor::new(&body).u64().unwrap();
+
+            for idx in [0u64, 15, (payload_mib * 1024 * 1024 / chunk_len - 1) as u64] {
+                let expected = (idx as u8).wrapping_mul(37).wrapping_add(11);
+                let mut w = Writer::new();
+                w.u64(idx * chunk_len as u64);
+                w.u64(open_fd);
+                w.u32(4096);
+                w.u32(0);
+                let (mid, body) = send_lisafs_sock(&mut client, MID_PREAD, w.as_slice());
+                assert_eq!(mid, MID_PREAD);
+                let mut c = Cursor::new(&body);
+                let n = c.u64().unwrap() as usize;
+                assert_eq!(n, 4096);
+                assert!(c.take(n).unwrap().iter().all(|&b| b == expected));
+            }
+
+            drop(client);
+            stop.store(true, Ordering::Release);
+            srv.join().unwrap();
+            let stats = backend_stats.last_fiemap_stats().expect("fiemap bypass enabled");
+            assert!(
+                stats.pread_bypass_hits >= 1,
+                "expected host FIEMAP direct-read bypass hit, got {stats:?}"
+            );
+            gofer_vm.stop().unwrap();
+        }
+    }
 }

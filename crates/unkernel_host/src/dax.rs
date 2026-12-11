@@ -11,6 +11,9 @@ use v8_wasm::{Isolate, WasmMemory};
 
 pub const IRQ_DAX: u32 = 15;
 pub const DAX_F_RO: u32 = 1;
+/// Advertises that `commit()` persists all dirty pages in one atomic COW root update, allowing
+/// `kwdax_submit_bio` to coalesce `REQ_PREFLUSH | REQ_FUA` writes into a single commit (board 17008).
+pub const DAX_F_ATOMIC_COMMIT: u32 = 1 << 1;
 pub const DAX_DEFAULT_BASE: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
 pub const DAX_SECTION_SIZE: u64 = 128 * 1024 * 1024; // 128 MiB
 pub const DAX_SUBSECTION_SIZE: u64 = 2 * 1024 * 1024; // 2 MiB
@@ -55,6 +58,11 @@ pub trait DaxDevice: Send {
     fn read_only(&self) -> bool {
         false
     }
+    /// Whether `commit()` persists all dirty pages atomically in a single transaction, enabling
+    /// `REQ_PREFLUSH | REQ_FUA` commit coalescing in guest `kwdax` (board 17008).
+    fn atomic_commit(&self) -> bool {
+        false
+    }
 
     /// Optionally supply an externally `mmap`'d `memory64` [`WasmMemory`].
     fn create_memory(
@@ -74,6 +82,12 @@ pub trait DaxDevice: Send {
 
     /// Persist dirty writes in `[0, disk_size)` to durable storage.
     fn commit(&mut self, _mem: &WasmMemory, _disk_size: u64) -> Result<()> {
+        Ok(())
+    }
+
+    /// Opportunistically reclaim clean private DAX pages between VM turns (off the `fsync` reply
+    /// path) when a device enforces a private-memory cap (board 17007).
+    fn maybe_reclaim(&mut self, _mem: &WasmMemory) -> Result<()> {
         Ok(())
     }
 
@@ -285,7 +299,10 @@ impl DaxHost {
                 );
             }
             spans.push((i, phys_base, span_end));
-            let flags = if dev.read_only() { DAX_F_RO } else { 0 };
+            let mut flags = if dev.read_only() { DAX_F_RO } else { 0 };
+            if dev.atomic_commit() {
+                flags |= DAX_F_ATOMIC_COMMIT;
+            }
             entries.push(DaxEntry {
                 device: dev,
                 phys_base,
@@ -368,6 +385,15 @@ impl DaxHost {
             if e.attached && !e.device.read_only() {
                 let sz = e.device.disk_size();
                 e.device.commit(mem, sz)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn maybe_reclaim_all(&mut self, mem: &WasmMemory) -> Result<()> {
+        for e in &mut self.entries {
+            if e.attached && !e.device.read_only() {
+                e.device.maybe_reclaim(mem)?;
             }
         }
         Ok(())

@@ -19,6 +19,7 @@ fn main() {
 #[cfg(all(target_os = "linux", not(madsim)))]
 fn main() {
     use cladefs_core::CellId;
+    use cladefs_gofer::external_dax::DEFAULT_DAX_PRIVATE_MIB;
     use cladefs_gofer::runtime::{GoferVm, GoferVmConfig};
     use cladefs_gofer::transport::InProcessRpcBackend;
     use cladefs_lisafs_guest::DEFAULT_VSOCK_PORT;
@@ -49,6 +50,7 @@ fn main() {
     let mut lisafsd_bin: Option<PathBuf> = None;
     let mut wasm_cache: Option<PathBuf> = None;
     let mut memory_mib: u64 = 256;
+    let mut dax_private_mib: u64 = DEFAULT_DAX_PRIVATE_MIB;
     let mut vsock_port: u32 = DEFAULT_VSOCK_PORT;
     let mut read_only = false;
     let mut listen_sock: Option<PathBuf> = None;
@@ -76,6 +78,12 @@ fn main() {
                     .and_then(|s| s.parse().ok())
                     .unwrap_or_else(|| usage("invalid --memory-mib"));
             }
+            "--dax-private-mib" => {
+                dax_private_mib = args
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or_else(|| usage("invalid --dax-private-mib"));
+            }
             "--vsock-port" => {
                 vsock_port = args
                     .next()
@@ -94,8 +102,13 @@ fn main() {
             "-h" | "--help" => {
                 eprintln!(
                     "usage:\n  \
-                     cladefs-gofer --vm-socket PATH --cell TENANT/CELL --kernel PATH --lisafsd-bin PATH [--wasm-cache PATH] [--initrd PATH] [--memory-mib N] [--read-only] (--listen PATH | --io-fd FD)\n  \
-                     cladefs-gofer --root DIR [--read-only] (--listen PATH | --io-fd FD)"
+                     cladefs-gofer --vm-socket PATH --cell TENANT/CELL --kernel PATH --lisafsd-bin PATH [--wasm-cache PATH] [--initrd PATH] [--memory-mib N] [--dax-private-mib N] [--read-only] (--listen PATH | --io-fd FD)\n  \
+                     cladefs-gofer --root DIR [--read-only] (--listen PATH | --io-fd FD)\n\n\
+                     options:\n  \
+                     --wasm-cache PATH      Shared V8 compiled Wasm cache file (atomic O_EXCL tmp + rename; safe across concurrent gofers in one trust domain; mount read-only when shared across untrusted sandboxes)\n  \
+                     --memory-mib N         Guest RAM cap in MiB (default: 256)\n  \
+                     --dax-private-mib N    Anonymous/private DAX page cap in MiB before reclaim (default: 64; 0 disables reclaim)\n\n\
+                     cgroup memory.max guidance: memory_mib + dax_private_mib + 320 MiB (e.g. 640 MiB at defaults)."
                 );
                 std::process::exit(0);
             }
@@ -134,6 +147,7 @@ fn main() {
     cfg.initrd = initrd;
     cfg.wasm_cache = wasm_cache;
     cfg.memory_mib = memory_mib;
+    cfg.dax_private_mib = dax_private_mib;
     cfg.read_only = read_only;
     cfg.vsock_port = vsock_port;
 

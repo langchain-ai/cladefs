@@ -46,6 +46,7 @@ fn main() {
 
     let mut root: Option<PathBuf> = None;
     let mut init_xfs: Option<PathBuf> = None;
+    let mut grow_xfs: Option<PathBuf> = None;
     let mut listen: Option<Listen> = None;
     let mut read_only = false;
     let mut shared_session = false;
@@ -61,6 +62,13 @@ fn main() {
                     args.next()
                         .map(PathBuf::from)
                         .unwrap_or_else(|| usage("missing --init-xfs DEV")),
+                );
+            }
+            "--grow-xfs" => {
+                grow_xfs = Some(
+                    args.next()
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| usage("missing --grow-xfs DEV")),
                 );
             }
             "--vsock" => {
@@ -87,7 +95,7 @@ fn main() {
             }
             "-h" | "--help" => {
                 eprintln!(
-                    "usage: cladefs-lisafsd --root DIR [--init-xfs DEV] [--vsock PORT | --unix PATH | --tcp ADDR] [--read-only] [--shared-session]"
+                    "usage: cladefs-lisafsd --root DIR [--init-xfs DEV] [--grow-xfs DEV] [--vsock PORT | --unix PATH | --tcp ADDR] [--read-only] [--shared-session]"
                 );
                 std::process::exit(0);
             }
@@ -107,6 +115,12 @@ fn main() {
             );
             std::process::exit(1);
         }
+    } else if let Some(dev) = &grow_xfs
+        && !read_only
+        && let Err(err) = grow_xfs_to_device(dev, &root_path)
+    {
+        eprintln!("cladefs-lisafsd: grow-xfs {} -> {}: {err}", dev.display(), root_path.display());
+        std::process::exit(1);
     }
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -295,6 +309,118 @@ fn mount_init_xfs(
     {
         return Err(std::io::Error::last_os_error());
     }
+    if !read_only {
+        grow_xfs_to_device(dev, target)?;
+    }
+    Ok(())
+}
+
+/// Grows the mounted XFS filesystem at `target` to match the underlying block device `dev`'s
+/// capacity (board 17006), matching Firecracker guests' `xfs_growfs` on `/dev/vext0`.
+#[cfg(target_os = "linux")]
+fn grow_xfs_to_device(dev: &std::path::Path, target: &std::path::Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    use std::os::unix::ffi::OsStrExt as _;
+
+    // Linux UAPI ioctl numbers (identical on x86_64 and aarch64).
+    const BLKGETSIZE64: u32 = 0x8008_1272; // _IOR(0x12, 114, size_t)
+    const XFS_IOC_FSGEOMETRY_V1: u32 = 0x8070_5864; // _IOR('X', 100, struct xfs_fsop_geom_v1)
+    const XFS_IOC_FSGROWFSDATA: u32 = 0x4010_586e; // _IOW('X', 110, struct xfs_growfs_data)
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct XfsFsopGeomV1 {
+        blocksize: u32,
+        rtextsize: u32,
+        agblocks: u32,
+        agcount: u32,
+        logblocks: u32,
+        sectsize: u32,
+        inodesize: u32,
+        imaxpct: u32,
+        datablocks: u64,
+        rtblocks: u64,
+        rtextents: u64,
+        logstart: u64,
+        uuid: [u8; 16],
+        sunit: u32,
+        swidth: u32,
+        version: i32,
+        flags: u32,
+        logsectsize: u32,
+        rtsectsize: u32,
+        dirblocksize: u32,
+    }
+
+    #[repr(C)]
+    struct XfsGrowfsData {
+        newblocks: u64,
+        imaxpct: u32,
+    }
+
+    const _: () = assert!(std::mem::size_of::<XfsFsopGeomV1>() == 112);
+    const _: () = assert!(std::mem::size_of::<XfsGrowfsData>() == 16);
+
+    let dev_c = CString::new(dev.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+    // SAFETY: `dev_c` is NUL-terminated; `open` returns a new fd or -1.
+    let dev_raw = unsafe { libc::open(dev_c.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+    if dev_raw < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `dev_raw` is a newly opened valid fd.
+    let dev_fd = unsafe { OwnedFd::from_raw_fd(dev_raw) };
+
+    let mut dev_bytes: u64 = 0;
+    // SAFETY: `dev_fd` is a valid block device fd and `&mut dev_bytes` is a valid `u64` out-param.
+    if unsafe { libc::ioctl(dev_fd.as_raw_fd(), BLKGETSIZE64 as _, &mut dev_bytes) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    drop(dev_fd);
+
+    let target_c = CString::new(target.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+    // SAFETY: `target_c` is NUL-terminated; `open` returns a new directory fd or -1.
+    let mnt_raw = unsafe {
+        libc::open(target_c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC)
+    };
+    if mnt_raw < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `mnt_raw` is a newly opened valid directory fd.
+    let mnt_fd = unsafe { OwnedFd::from_raw_fd(mnt_raw) };
+
+    // SAFETY: `XfsFsopGeomV1` is a plain C struct of integers/byte arrays valid when zeroed.
+    let mut geo: XfsFsopGeomV1 = unsafe { std::mem::zeroed() };
+    // SAFETY: `mnt_fd` is a valid XFS mountpoint fd and `&mut geo` matches `xfs_fsop_geom_v1`.
+    if unsafe { libc::ioctl(mnt_fd.as_raw_fd(), XFS_IOC_FSGEOMETRY_V1 as _, &mut geo) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    let Some(newblocks) = cladefs_lisafs_guest::compute_growfs_target_blocks(
+        dev_bytes,
+        geo.blocksize,
+        geo.datablocks,
+        geo.agblocks,
+    )
+    .map_err(std::io::Error::from_raw_os_error)?
+    else {
+        return Ok(());
+    };
+
+    let req = XfsGrowfsData { newblocks, imaxpct: geo.imaxpct };
+    // SAFETY: `mnt_fd` is a valid writable XFS mountpoint fd and `&req` matches `xfs_growfs_data`.
+    if unsafe { libc::ioctl(mnt_fd.as_raw_fd(), XFS_IOC_FSGROWFSDATA as _, &req) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    eprintln!(
+        "cladefs-lisafsd: grew xfs {} from {} to {} blocks ({} B)",
+        target.display(),
+        geo.datablocks,
+        newblocks,
+        newblocks.saturating_mul(u64::from(geo.blocksize)),
+    );
     Ok(())
 }
 
@@ -318,7 +444,7 @@ fn unmount_init_xfs(target: &std::path::Path) -> Result<(), i32> {
 fn usage(msg: &str) -> ! {
     eprintln!("cladefs-lisafsd: {msg}");
     eprintln!(
-        "usage: cladefs-lisafsd --root DIR [--init-xfs DEV] [--vsock PORT | --unix PATH | --tcp ADDR] [--read-only] [--shared-session]"
+        "usage: cladefs-lisafsd --root DIR [--init-xfs DEV] [--grow-xfs DEV] [--vsock PORT | --unix PATH | --tcp ADDR] [--read-only] [--shared-session]"
     );
     std::process::exit(2);
 }

@@ -71,8 +71,9 @@ BUILD_FILES = ("Makefile", "Kconfig")
 MUTANT = re.compile(r"(^|/)(loom-)?mutants/[^/]+\.patch$")
 # Crates vendored as their upstream published them, under their own licenses.
 VENDORED = "vendor/"
-# Under the kernel's license as well as cladefs's: guest/linux's, and what runs it outside the kernel.
-DUAL = ("guest/linux/", "guest/sim/", "crates/fxfs-sim-diff/shim/")
+# Under the kernel's license as well as cladefs's: guest/linux's, gpl/patches's Linux kernel
+# patches, and what runs guest/linux outside the kernel.
+DUAL = ("guest/linux/", "guest/sim/", "crates/fxfs-sim-diff/shim/", "gpl/patches/")
 
 
 def git(*args, cwd=ROOT):

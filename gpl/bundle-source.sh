@@ -47,9 +47,12 @@ fi
 mkdir -p "$OUT_DIR"
 OUT_DIR=$(cd "$OUT_DIR" && pwd)
 
-echo "==> Copying gpl/README.md and gpl/LICENSE"
+echo "==> Copying gpl/README.md, gpl/LICENSE, and gpl/patches"
 cp "$SCRIPT_DIR/README.md" "$OUT_DIR/README.md"
 cp "$SCRIPT_DIR/LICENSE" "$OUT_DIR/LICENSE"
+if [[ -d "$SCRIPT_DIR/patches" ]]; then
+    tar -czf "$OUT_DIR/cladefs-unkernel-patches.tar.gz" -C "$SCRIPT_DIR" patches
+fi
 
 echo "==> Archiving gpl/unkernel source (commit $(git -C "$UNKERNEL_DIR" rev-parse HEAD))"
 git -C "$UNKERNEL_DIR" archive --format=tar.gz --prefix=unkernel/ HEAD -o "$OUT_DIR/unkernel-src.tar.gz"
@@ -87,11 +90,15 @@ echo "==> Writing MANIFEST.txt"
         echo "busybox_apk_sha256=$BUSYBOX_STATIC_SHA256"
         echo ""
         echo "# SHA-256 checksums"
+        EXTRA_ARCHIVES=()
+        if [[ -f cladefs-unkernel-patches.tar.gz ]]; then
+            EXTRA_ARCHIVES+=(cladefs-unkernel-patches.tar.gz)
+        fi
         if command -v sha256sum >/dev/null 2>&1; then
-            sha256sum README.md LICENSE unkernel-src.tar.gz "linux-${LINUX_BASE:0:12}.tar.gz" \
+            sha256sum README.md LICENSE unkernel-src.tar.gz "${EXTRA_ARCHIVES[@]}" "linux-${LINUX_BASE:0:12}.tar.gz" \
                 "$BUSYBOX_TAR" "alpine-${BUSYBOX_ALPINE}-aports-busybox.tar.gz"
         else
-            shasum -a 256 README.md LICENSE unkernel-src.tar.gz "linux-${LINUX_BASE:0:12}.tar.gz" \
+            shasum -a 256 README.md LICENSE unkernel-src.tar.gz "${EXTRA_ARCHIVES[@]}" "linux-${LINUX_BASE:0:12}.tar.gz" \
                 "$BUSYBOX_TAR" "alpine-${BUSYBOX_ALPINE}-aports-busybox.tar.gz"
         fi
     } > MANIFEST.txt
