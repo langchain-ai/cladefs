@@ -1011,6 +1011,7 @@ impl World {
             fsync: bucket_cell::layout::Fsync::Ordered,
             force_drop_wal: false,
             require_wal: None,
+            require_ordered_lineage: false,
         };
         let (uploads, keys) = (self.hosts[host].uploads.clone(), self.hosts[host].keys.clone());
         let kept = Arc::<Mutex<Vec<BoxFuture<'static, ()>>>>::default();

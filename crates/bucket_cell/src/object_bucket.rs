@@ -4406,4 +4406,178 @@ pub(crate) mod tests {
             std::env::var("CLADEFS_AZURE_URL").expect("CLADEFS_AZURE_URL names the container");
         over_a_real_bucket(&url);
     }
+
+    /// Aborting a lazy-open background settle while `First.put` holds an `ObjectBucket::Turns`
+    /// permit must drop the retained `Shared` future when `Writer::abandon_first` runs; otherwise
+    /// keeping the failed `Writer` alive permanently pins `in_flight == 1` and deadlocks every
+    /// `Request::Create` on the host once any transient 503 shrinks `Turns.limit` to 1.
+    #[test]
+    fn abandoning_lazy_first_state_releases_create_turn_slot() {
+        use futures::stream::BoxStream;
+        use object_store::{GetResult, PutResult};
+        use std::time::Duration;
+
+        #[derive(Debug)]
+        struct HoldingStateStore {
+            inner: object_store::memory::InMemory,
+            fail_next_create: std::sync::atomic::AtomicBool,
+            hold_state_put: std::sync::atomic::AtomicBool,
+            entered: tokio::sync::Notify,
+            release: tokio::sync::Notify,
+        }
+
+        impl std::fmt::Display for HoldingStateStore {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("HoldingStateStore")
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl ObjectStore for HoldingStateStore {
+            async fn put_opts(
+                &self,
+                location: &Path,
+                payload: PutPayload,
+                opts: PutOptions,
+            ) -> object_store::Result<PutResult> {
+                if matches!(opts.mode, object_store::PutMode::Create)
+                    && self.fail_next_create.swap(false, Ordering::AcqRel)
+                {
+                    let source = "HTTP status server error (503 Service Unavailable)".into();
+                    return Err(object_store::Error::Generic {
+                        store: "HoldingStateStore",
+                        source,
+                    });
+                }
+                if self.hold_state_put.load(Ordering::Acquire)
+                    && location.as_ref().contains("/e/0000000000002/state/0000000000000")
+                {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                }
+                self.inner.put_opts(location, payload, opts).await
+            }
+
+            async fn put_multipart_opts(
+                &self,
+                location: &Path,
+                opts: object_store::PutMultipartOptions,
+            ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+                self.inner.put_multipart_opts(location, opts).await
+            }
+
+            async fn get_opts(
+                &self,
+                location: &Path,
+                options: GetOptions,
+            ) -> object_store::Result<GetResult> {
+                self.inner.get_opts(location, options).await
+            }
+
+            fn delete_stream(
+                &self,
+                locations: BoxStream<'static, object_store::Result<Path>>,
+            ) -> BoxStream<'static, object_store::Result<Path>> {
+                self.inner.delete_stream(locations)
+            }
+
+            fn list(
+                &self,
+                prefix: Option<&Path>,
+            ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+                self.inner.list(prefix)
+            }
+
+            async fn list_with_delimiter(
+                &self,
+                prefix: Option<&Path>,
+            ) -> object_store::Result<object_store::ListResult> {
+                self.inner.list_with_delimiter(prefix).await
+            }
+
+            async fn copy_opts(
+                &self,
+                from: &Path,
+                to: &Path,
+                options: object_store::CopyOptions,
+            ) -> object_store::Result<()> {
+                self.inner.copy_opts(from, to, options).await
+            }
+        }
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let store = Arc::new(HoldingStateStore {
+                inner: object_store::memory::InMemory::new(),
+                fail_next_create: std::sync::atomic::AtomicBool::new(false),
+                hold_state_put: std::sync::atomic::AtomicBool::new(false),
+                entered: tokio::sync::Notify::new(),
+                release: tokio::sync::Notify::new(),
+            });
+            let bucket = Arc::new(ObjectBucket::new(store.clone(), ""));
+            let cell = test_cell(901);
+            lifecycle::create(&*bucket, cell, 0).await.unwrap();
+            let first = Writer::open(bucket.clone(), cell, 10, 1).await.unwrap();
+            let ext = ExtentId::new(cell.id, first.chain().next_sequence());
+            let seg = add(
+                &first,
+                Commit { tag: 1, extents: vec![(ext, b"seed".to_vec())], ..Commit::default() },
+            );
+            first.upload(seg).await.unwrap();
+            first.acknowledge().await.unwrap();
+            drop(first);
+
+            // Arm `Turns[Request::Create]` with a transient 503 (`limit = Some(1)`), then widen
+            // it to `Some(2)` so the lazy first-state PUT acquires a `Turn` (`in_flight = 1`)
+            // while a second concurrent create can still fail and shrink `limit` back to `Some(1)`.
+            store.fail_next_create.store(true, Ordering::Release);
+            assert!(matches!(
+                bucket
+                    .put("probe/arm-turns", bytes::Bytes::from_static(b"a"), PutMode::Create)
+                    .await,
+                Err(Error::Unavailable)
+            ));
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            bucket
+                .put("probe/widen-turns", bytes::Bytes::from_static(b"b"), PutMode::Create)
+                .await
+                .unwrap();
+
+            store.hold_state_put.store(true, Ordering::Release);
+            let second = Arc::new(Writer::open_lazily(bucket.clone(), cell, 11, 2).await.unwrap());
+            let settling = second.clone();
+            let handle = tokio::spawn(async move { settling.settle().await });
+            tokio::time::timeout(Duration::from_secs(2), store.entered.notified())
+                .await
+                .expect("lazy first-state PUT must acquire a Create turn and enter put_opts");
+
+            // Simulate `Shared::wind_up`: abort the background settle task and abandon `First.put`
+            // while keeping `second: Arc<Writer<_>>` alive (as an open failed cell does).
+            handle.abort();
+            let _ = handle.await;
+            second.abandon_first();
+
+            // Shrink `Turns[Create].limit` back to `Some(1)` via another cell's transient 503.
+            store.fail_next_create.store(true, Ordering::Release);
+            assert!(matches!(
+                bucket
+                    .put("probe/shrink-turns", bytes::Bytes::from_static(b"c"), PutMode::Create)
+                    .await,
+                Err(Error::Unavailable)
+            ));
+
+            // Subsequent `Request::Create` must complete rather than deadlocking at `in_flight == 1`.
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                crate::bucket::create(&*bucket, "probe/after-abandon", b"ok".to_vec()),
+            )
+            .await
+            .expect("Create turn slot must be released once First.put is abandoned")
+            .expect("subsequent Create must succeed");
+
+            // Calling `settle` after abandoning must fail cleanly without hanging.
+            assert!(second.settle().await.is_err());
+            drop(second);
+        });
+    }
 }
