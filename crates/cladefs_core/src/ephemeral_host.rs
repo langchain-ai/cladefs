@@ -70,6 +70,16 @@ pub struct Host {
     verify_calls: std::sync::atomic::AtomicU64,
 }
 
+/// Proof that an accepted cell's staged promotion belongs to this host and
+/// the journal records it as taken. Only the transfer can issue this proof.
+pub struct PromotionTransferred(Entry);
+
+impl PromotionTransferred {
+    pub fn into_entry(self) -> Entry {
+        self.0
+    }
+}
+
 /// Per-host state holding the opened ephemeral cells' directory (board 10962).
 pub struct State(Mutex<Option<Arc<Host>>>);
 
@@ -243,6 +253,26 @@ impl Host {
             &encode_bounded(entry, MAX_ENTRY_RECORD_BYTES)?,
         )
         .await
+    }
+
+    /// Finish a verified acceptance, including at boot (board 17160). Keep
+    /// Receiving durable until transfer succeeds. Otherwise a bucket failure
+    /// followed by a crash would leave nothing for recovery to retry.
+    pub async fn take_accepted(&self, mut entry: Entry) -> Result<PromotionTransferred, Error> {
+        let host = self.host.upgrade().context("ephemeral host context dropped")?;
+        let bucket = crate::host_cell::bucket_loaded_on(&host, &entry.bucket).await?;
+        fail::fail_point!("ephemeral_host::transfer_promotion", |_| {
+            Err(anyhow::anyhow!("transferring promotion: injected bucket failure"))
+        });
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            bucket_cell::lifecycle::transfer_promotion(&*bucket, entry.child, self.incarnation),
+        )
+        .await
+        .context("transferring staged promotion timed out")??;
+        entry.migrating = None;
+        self.note(&entry).await?;
+        Ok(PromotionTransferred(entry))
     }
 
     /// Forgets `child`, its reference gone: durably, so that no crash brings its entry back
@@ -542,8 +572,7 @@ impl Host {
         if accepted {
             let reason = self.verify_held(&entry).await?;
             if reason.is_none() {
-                let taken = Entry { migrating: None, ..entry };
-                self.note(&taken).await?;
+                self.take_accepted(entry).await?;
                 return Ok(false);
             }
             // Only retire an accepted `Receiving` entry if the cell on disk was genuinely
@@ -1661,6 +1690,9 @@ async fn write_staged_durably(staged: &Path, path: &Path, bytes: &[u8]) -> Resul
     let Some(parent) = path.parent() else { bail!("{} has no directory", path.display()) };
     // An acceptance renamed into place, its directory not synced: a power cut may lose it, so a
     // migration's target writes it again before it notes the cell taken (board 10705).
+    fail::fail_point!("ephemeral_host::entry_renamed", parent.ends_with(CELLS), |_| {
+        Err(anyhow::anyhow!("syncing {}: failpoint entry_renamed", parent.display()))
+    });
     fail::fail_point!("ephemeral_host::accepted_renamed", parent.ends_with(ACCEPTED), |_| {
         Err(anyhow::anyhow!("syncing {}: failpoint accepted_renamed", parent.display()))
     });

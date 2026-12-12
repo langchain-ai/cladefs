@@ -267,6 +267,17 @@ pub struct Hold<C: ?Sized, S, P> {
     key: PathBuf,
 }
 
+/// An exclusive daemon hold. A writer's last close has finished and no
+/// shared cell remains. Consume the proof before opening under the same hold.
+#[must_use]
+pub struct AloneHold<C: ?Sized, S, P>(Hold<C, S, P>);
+
+impl<C: ?Sized, S, P> AloneHold<C, S, P> {
+    pub fn into_hold(self) -> Hold<C, S, P> {
+        self.0
+    }
+}
+
 /// A cell held, with the cell kept open of it that the claim took out, to close, if one was:
 /// what a writer's claim, and the mount's, get.
 pub type HeldTaking<C, S, P> = (Hold<C, S, P>, Option<P>);
@@ -994,6 +1005,26 @@ impl<C: ?Sized, S, P> Hold<C, S, P> {
         }
     }
 
+    /// Claim exclusive use without acquiring another reference to a closing
+    /// cell (board 17165). A live shared cell has no closing notification.
+    pub async fn alone(self, wait: Duration) -> Result<AloneHold<C, S, P>, Errno> {
+        let wanted = {
+            let inner = self.table.inner.lock().unwrap();
+            match inner.entries.get(&self.key) {
+                Some(Entry::Daemon(Open::Closing(_, wanted))) => wanted.clone(),
+                Some(Entry::Daemon(open)) if open.is_closed() => None,
+                Some(Entry::Daemon(_)) => return Err(Errno::EBUSY),
+                _ => return Err(Errno::EIO),
+            }
+        };
+        // A hurry callback may itself close the cell and re-enter the table.
+        if let Some(hurry) = wanted {
+            hurry();
+        }
+        self.wait_closed_async(wait).await?;
+        Ok(AloneHold(self))
+    }
+
     /// Waits for any closing cell under this daemon hold to finish closing (`Open::Nothing`)
     /// without releasing the hold (review 541 #3502, board 16200).
     pub async fn wait_closed_async(&self, wait: Duration) -> Result<(), Errno> {
@@ -1573,6 +1604,48 @@ mod shuttle_tests {
         let shared = counts.wrote_shared.load(Ordering::SeqCst);
         assert!(!shared, "a writer wrote a cell others have open");
         assert!(table.is_empty(), "the cell is held or open once all let it go");
+    }
+
+    /// A control request retains a writer's cell across Connection::drop.
+    /// Only the hurry callback lets its last clone go, so failing to ask or
+    /// waiting while retaining our own clone deadlocks under Shuttle.
+    #[test]
+    fn exclusive_claim_waits_for_writer_clone() {
+        set_rules(Rules::ALL);
+        Runner::new(RandomScheduler::new(runs(100)), config()).run(|| {
+            let table: &'static Table = Box::leak(Box::new(CellTable::new()));
+            let counts = Arc::new(Counts::default());
+            let conn = Conn::new();
+            write(table, &counts, &conn).unwrap();
+            let key = Path::new(KEY);
+            let (hurry, wanted) = mpsc::channel();
+            let clone = {
+                let Holding::Writer(writer) = table.writer_or_hold(key).unwrap() else {
+                    unreachable!()
+                };
+                let writing = writer.writing.lock().unwrap();
+                let writing = writing.as_ref().unwrap();
+                writing.hold.hold().when_wanted(Arc::new(move || hurry.send(()).unwrap()));
+                writing.cell.clone()
+            };
+            conn.going.store(true, Ordering::SeqCst);
+            let dropping = thread::spawn(move || drop(conn));
+            let rpc = thread::spawn(move || {
+                wanted.recv().unwrap();
+                drop(clone);
+            });
+            let hold = block_on(table.hold_async(key, Duration::MAX)).unwrap();
+            let alone = block_on(hold.alone(Duration::MAX)).unwrap();
+            assert_eq!(counts.open.load(Ordering::SeqCst), 0);
+            assert!(table.try_hold(key).is_none());
+            drop(alone);
+            dropping.join().unwrap();
+            rpc.join().unwrap();
+            let shared = attach(table, &counts).unwrap();
+            let hold = block_on(table.hold_async(key, Duration::MAX)).unwrap();
+            assert!(matches!(block_on(hold.alone(Duration::MAX)), Err(Errno::EBUSY)));
+            drop(shared);
+        });
     }
 
     fn randomly() {

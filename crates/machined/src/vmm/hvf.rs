@@ -220,7 +220,7 @@ impl Vm {
         kill_grace: Duration,
     ) -> Result<(Self, Option<proto::MachineSpec>), Status> {
         if *cancel.borrow() {
-            return Err(Status::cancelled("machine start aborted by forced delete"));
+            return Err(Status::cancelled("machine startup cancelled"));
         }
         let (ours, theirs) = std::os::unix::net::UnixStream::pair()
             .map_err(|e| Status::resource_exhausted(format!("a helper's socket: {e}")))?;
@@ -253,6 +253,8 @@ impl Vm {
                 return Err(Status::internal("spawned helper exited before reporting its PID"));
             }
             let sock = per_vm_cladefs_socket(&vsock_socket);
+            // Keep the PID reserved until a pending bind yields its guard.
+            // The cancellable write below closes that guard before reaping.
             match daemon.serve_vm_cells(grants, &sock, None, None, Some(pid)).await {
                 Ok(guard) => {
                     start.cladefs_socket = sock.to_string_lossy().into_owned();
@@ -295,7 +297,7 @@ impl Vm {
                 }
                 let _ = child.kill().await;
                 let _ = child.wait().await;
-                return Err(Status::cancelled("machine start aborted by forced delete"));
+                return Err(Status::cancelled("machine startup cancelled"));
             }
             Some(Err(e)) => {
                 // Reap the spawned helper before returning an error so restore reservations cannot
@@ -393,7 +395,7 @@ impl Vm {
                     let _ = shared.signal_tx.send(libc::SIGKILL);
                     let _ = ended.wait_for(Option::is_some).await;
                 }
-                return Err(Status::cancelled("machine start aborted by forced delete"));
+                return Err(Status::cancelled("machine startup cancelled"));
             }
             Some(Ok(Ok(started))) => started,
             Some(Ok(Err(status))) => {
@@ -534,7 +536,45 @@ impl Vm {
     }
 
     async fn command(&self, kind: command::Kind) -> Result<Option<wire::SnapshotReply>, Status> {
+        // Include lock acquisition and the write. A late reply could describe
+        // a successful pause or release, so an ambiguous timeout stops the VM.
+        let bound = match &kind {
+            // Persist alone gets 120s after writing the state and private pages.
+            command::Kind::Snapshot(_) => Duration::from_secs(180),
+            _ => Duration::from_secs(30),
+        };
+        self.command_within(kind, bound).await
+    }
+
+    async fn command_within(
+        &self,
+        kind: command::Kind,
+        bound: Duration,
+    ) -> Result<Option<wire::SnapshotReply>, Status> {
         let id = self.next_cmd.fetch_add(1, Ordering::Relaxed);
+        let snapshot = matches!(kind, command::Kind::Snapshot(_));
+        let mut written = false;
+        match tokio::time::timeout(bound, self.exchange(id, kind, &mut written)).await {
+            Ok(result) => result,
+            Err(_) => {
+                self.shared.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+                // A complete snapshot command leaves the machine paused.
+                // The helper serializes later commands behind it. A partial
+                // write, however, leaves the command stream unusable.
+                if !snapshot || !written {
+                    self.stop();
+                }
+                Err(Status::deadline_exceeded("machine helper command timed out"))
+            }
+        }
+    }
+
+    async fn exchange(
+        &self,
+        id: u64,
+        kind: command::Kind,
+        written: &mut bool,
+    ) -> Result<Option<wire::SnapshotReply>, Status> {
         let (tx, rx) = oneshot::channel();
         self.shared.pending.lock().unwrap_or_else(|e| e.into_inner()).insert(id, tx);
         let write_res = {
@@ -551,6 +591,7 @@ impl Vm {
             self.shared.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
             return Err(Status::failed_precondition(format!("machine helper unavailable: {e}")));
         }
+        *written = true;
         let reply = rx.await.map_err(|_| {
             Status::failed_precondition("the machine's helper exited while handling the request")
         })?;
@@ -639,5 +680,53 @@ async fn read_events(
                 return Some(how);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stalled_helper_cannot_hold_the_command_or_prevent_escalation() {
+        let (socket, _stalled_helper) = tokio::net::UnixStream::pair().unwrap();
+        let (signal_tx, mut signals) = mpsc::unbounded_channel();
+        let (_end_tx, ended) = watch::channel(None);
+        let vm = Vm {
+            pid: 0,
+            vsock_socket: PathBuf::new(),
+            cpu_fingerprint: String::new(),
+            shared: Arc::new(Shared {
+                pid: 0,
+                to: tokio::sync::Mutex::new(Some(socket.into_split().1)),
+                pending: Mutex::new(HashMap::new()),
+                stop_requested: AtomicBool::new(false),
+                signal_tx,
+            }),
+            ended,
+            next_cmd: AtomicU64::new(1),
+            stop_grace: Duration::from_millis(10),
+            kill_grace: Duration::from_millis(10),
+        };
+        // A slow snapshot on a paused VM can finish after the caller's
+        // deadline. Its late reply must not stop or resume the guest.
+        let snapshot = command::Kind::Snapshot(wire::SnapshotCmd::default());
+        let err = vm.command_within(snapshot, Duration::from_millis(10)).await.unwrap_err();
+        assert_eq!(err.code(), Code::DeadlineExceeded);
+        assert!(!vm.shared.stop_requested.load(Ordering::Acquire));
+        assert!(vm.shared.pending.lock().unwrap().is_empty());
+
+        // Even the cooperative Stop cannot write while this lock is held.
+        let _blocked_write = vm.shared.to.lock().await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let pause = command::Kind::Pause(wire::Empty {});
+            let err = vm.command_within(pause, Duration::from_millis(10)).await.unwrap_err();
+            assert_eq!(err.code(), Code::DeadlineExceeded);
+            assert!(vm.shared.pending.lock().unwrap().is_empty());
+            assert_eq!(signals.recv().await, Some(libc::SIGTERM));
+            assert_eq!(signals.recv().await, Some(libc::SIGKILL));
+        })
+        .await
+        .expect("a stalled helper blocked shutdown");
     }
 }

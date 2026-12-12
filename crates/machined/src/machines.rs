@@ -150,6 +150,17 @@ impl Entry {
         });
     }
 
+    /// Interrupt whoever owns the lifecycle turn before waiting for it.
+    /// Boot publishes running before removing its cancellation sender.
+    fn interrupt(&self) {
+        if let Some(cancel) = lock(&self.starting_cancel).as_ref() {
+            cancel.send_replace(true);
+        }
+        if let Some(running) = self.running() {
+            running.vm.stop();
+        }
+    }
+
     /// Stops `running` and waits until it is freed.
     async fn stop_running(&self, running: &Arc<Running>) {
         self.stopping(running);
@@ -164,17 +175,23 @@ impl Entry {
 #[derive(Default)]
 struct Entries {
     map: BTreeMap<String, Arc<Entry>>,
-    /// Machine names currently undergoing `Vm::restore`. Each value is a mutex held locked by the
+    /// Machine names currently undergoing `Vm::restore`. Each mutex is held by the
     /// restoring call's [`RestoreReservation`] until the restore commits into `map`, fails, or
     /// stops its freshly restored helper after seeing `closed = true`, so [`Machines::close`]
     /// awaits every in-flight restore before returning (board 15699).
-    restoring: BTreeMap<String, Arc<tokio::sync::Mutex<()>>>,
+    restoring: BTreeMap<String, Restoring>,
     closed: bool,
+}
+
+struct Restoring {
+    inflight: Arc<tokio::sync::Mutex<()>>,
+    cancel: watch::Sender<bool>,
 }
 
 /// RAII name and capacity reservation held across `Vm::restore` (board 15699).
 struct RestoreReservation<'a> {
     machines: &'a Machines,
+    cancel: watch::Receiver<bool>,
     name: String,
     /// Cleared under `machines.entries` when committed into `entries.map` so `Drop` cannot remove
     /// a later reservation for the same name if the committed machine is deleted immediately.
@@ -210,6 +227,9 @@ pub(crate) struct Machines {
     #[cfg(target_os = "linux")]
     uid_pool: Arc<crate::vmm::jail::UidPool>,
     entries: Mutex<Entries>,
+    /// Each Linux start and its deferred memory cleanup owns a receiver.
+    #[cfg(target_os = "linux")]
+    memory_work: watch::Sender<()>,
     /// The next vsock socket's number.
     next_socket: AtomicU32,
 }
@@ -305,6 +325,8 @@ impl Machines {
             #[cfg(target_os = "linux")]
             uid_pool,
             entries: Mutex::default(),
+            #[cfg(target_os = "linux")]
+            memory_work: watch::channel(()).0,
             next_socket: AtomicU32::new(1),
         })
     }
@@ -337,6 +359,8 @@ impl Machines {
             allow_ungoverned_cgroup: self.allow_ungoverned_cgroup,
             #[cfg(target_os = "linux")]
             uid_pool: Arc::clone(&self.uid_pool),
+            #[cfg(target_os = "linux")]
+            memory_work: self.memory_work.subscribe(),
             cancel,
         })
     }
@@ -402,9 +426,11 @@ impl Machines {
                 "machined holds {MAX_MACHINES} machines, its most"
             )));
         }
-        entries.restoring.insert(name.to_owned(), inflight);
+        let (cancel, rx) = watch::channel(false);
+        entries.restoring.insert(name.to_owned(), Restoring { inflight, cancel });
         Ok(RestoreReservation {
             machines: self,
+            cancel: rx,
             name: name.to_owned(),
             active: true,
             _inflight: guard,
@@ -469,7 +495,15 @@ impl Machines {
             }
         }
         let (cancel_tx, cancel_rx) = watch::channel(false);
-        *lock(&entry.starting_cancel) = Some(cancel_tx);
+        {
+            // Publish cancellation under the same lock that closes admissions.
+            // Otherwise close can miss a boot between admission and registration.
+            let entries = lock(&self.entries);
+            if entries.closed {
+                return Err(Status::unavailable("machined is shutting down"));
+            }
+            *lock(&entry.starting_cancel) = Some(cancel_tx);
+        }
         let _clear_starting = ClearStarting(&entry.starting_cancel);
 
         entry.status.send_replace(Current::new(MachineState::Starting, None));
@@ -506,19 +540,8 @@ impl Machines {
 
     /// Deletes a machine: one not running, or with `force`, any, stopped first.
     pub(crate) async fn delete(&self, entry: &Arc<Entry>, force: bool) -> Result<(), Status> {
-        // When `force` is set, signal any STARTING helper AND any running VM BEFORE awaiting
-        // `entry.turn()` so a wedged in-flight RPC (starting helper or stalled SnapshotMachine) is
-        // unblocked immediately instead of blocking forced deletion (review 541 #3514, review 550
-        // #3563). Checking `running` after signaling `starting_cancel` closes the STARTING ->
-        // RUNNING transition window because `boot` publishes `running` before clearing
-        // `starting_cancel`.
         if force {
-            if let Some(cancel) = lock(&entry.starting_cancel).as_ref() {
-                let _ = cancel.send(true);
-            }
-            if let Some(running) = entry.running() {
-                running.vm.stop();
-            }
+            entry.interrupt();
         }
         let _turn = entry.turn().await?;
         if let Some(running) = entry.running() {
@@ -690,8 +713,7 @@ impl Machines {
             vsock_listen_ports: req.vsock_listen_ports,
             resume: req.resume,
         };
-        let (_cancel_tx, cancel_rx) = watch::channel(false);
-        let ctx = self.start_context(&req.name, socket, cancel_rx)?;
+        let ctx = self.start_context(&req.name, socket, reservation.cancel.clone())?;
         let (vm, mut spec) = Vm::restore(ctx, restore_spec, console.writer()).await?;
         spec.labels = req.labels;
 
@@ -745,7 +767,13 @@ impl Machines {
             guard.closed = true;
             (std::mem::take(&mut guard.map), std::mem::take(&mut guard.restoring))
         };
-        // Each in its turn, so that a start under way ends first, and its machine is stopped too.
+        // Signal the entire set before waiting for any one lifecycle turn.
+        for restore in restoring.values() {
+            restore.cancel.send_replace(true);
+        }
+        for entry in entries.values() {
+            entry.interrupt();
+        }
         let closing = entries.values().map(|entry| async move {
             let _turn = entry.lifecycle.lock().await;
             if let Some(running) = entry.running() {
@@ -755,13 +783,64 @@ impl Machines {
         });
         // Await every in-flight restore reservation so `close()` never returns while a restore
         // helper is still being spawned or torn down (board 15699).
-        let draining_restores = restoring.into_values().map(|inflight| async move {
-            let _done = inflight.lock().await;
+        let draining_restores = restoring.into_values().map(|restore| async move {
+            let _done = restore.inflight.lock().await;
         });
         futures::future::join(
             futures::future::join_all(closing),
             futures::future::join_all(draining_restores),
         )
         .await;
+        // No new starts or restores can register after their turns drain.
+        #[cfg(target_os = "linux")]
+        self.memory_work.closed().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Hold two lifecycle turns as a stuck boot and a restore would. A drain
+    /// must signal both before either returns, then wait for both cleanups.
+    #[tokio::test]
+    async fn close_interrupts_before_waiting_for_start_and_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = libcladefs::Daemon::new().unwrap();
+        let machines = Machines::new(
+            dir.path(),
+            &std::env::current_exe().unwrap(),
+            &dir.path().join("state"),
+            CladefsBackend::Embedded(daemon),
+            #[cfg(target_os = "linux")]
+            None,
+            #[cfg(target_os = "linux")]
+            true,
+            #[cfg(target_os = "linux")]
+            None,
+        )
+        .unwrap();
+        let entry = machines.insert("starting", proto::MachineSpec::default()).unwrap();
+        let turn = entry.turn().await.unwrap();
+        let (cancel, started) = watch::channel(false);
+        *lock(&entry.starting_cancel) = Some(cancel);
+        let restore = machines.reserve_restore("restoring").unwrap();
+        #[cfg(target_os = "linux")]
+        let deferred_delete = machines.memory_work.subscribe();
+        let close = machines.close();
+        tokio::pin!(close);
+        assert!(futures::poll!(&mut close).is_pending());
+        assert!(*started.borrow() && *restore.cancel.borrow());
+        drop(turn);
+        assert!(futures::poll!(&mut close).is_pending());
+        assert!(machines.reserve_restore("late").is_err());
+        drop(restore);
+        #[cfg(target_os = "linux")]
+        {
+            assert!(futures::poll!(&mut close).is_pending());
+            drop(deferred_delete);
+        }
+        close.await;
+        assert!(*entry.deleted.borrow());
     }
 }

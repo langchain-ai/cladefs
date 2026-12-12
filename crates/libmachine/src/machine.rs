@@ -175,6 +175,7 @@ pub enum ExitReason {
 /// A process has one Hypervisor.framework VM: while a machine exists, making
 /// another fails.
 pub struct Machine {
+    devices: Quiescence,
     /// The hypervisor VM and what runs it.
     live: Live,
     platform: Platform,
@@ -201,6 +202,52 @@ pub struct Machine {
     extent_streams: Option<ExtentStreams>,
     /// Whether its vCPUs have EL2 (nested virtualization), which no snapshot holds yet.
     nested: bool,
+}
+
+/// The device thread stays parked across snapshots, including a failed
+/// multi-disk release until every device has reopened (board 17169).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Quiescence {
+    Active,
+    Paused,
+    NeedsReopen,
+}
+
+impl Quiescence {
+    fn may_resume(self) -> Result<()> {
+        if self == Self::NeedsReopen {
+            return Err(Error::ExtentStore("reopen all released cells before resuming".into()));
+        }
+        Ok(())
+    }
+
+    fn change_cells(
+        &mut self,
+        release: bool,
+        mut change: impl FnMut(bool) -> Result<()>,
+    ) -> Result<()> {
+        if *self == Self::Active {
+            return Err(Error::ExtentStore("pause the machine before changing cells".into()));
+        }
+        // Both operations can fail after any prefix. Only a complete reopen
+        // (explicit or rollback) lifts the prohibition on running the guest.
+        *self = Self::NeedsReopen;
+        if release {
+            if let Err(original) = change(true) {
+                if let Err(rollback) = change(false) {
+                    return Err(Error::ExtentStore(format!(
+                        "{original}, reopening cells: {rollback}"
+                    )));
+                }
+                *self = Self::Paused;
+                return Err(original);
+            }
+        } else {
+            change(false)?;
+            *self = Self::Paused;
+        }
+        Ok(())
+    }
 }
 
 /// A machine's hypervisor VM and what runs it.
@@ -669,6 +716,7 @@ impl Machine {
         Self {
             platform,
             mem_size,
+            devices: Quiescence::Active,
             cpu_fingerprint: live.vm.cpu_fingerprint().to_owned(),
             vcpu_count: live.vcpus.len() as u32,
             live,
@@ -1179,15 +1227,21 @@ impl Machine {
     /// uncommitted open extents. Their daemon must listen at a socket
     /// ([`ExtentDaemon::at_socket`](crate::ExtentDaemon::at_socket)), where they are opened again.
     pub fn release_extent_cells(&mut self) -> Result<()> {
-        let pci = self.live.pci.as_ref().expect("a board machine has a PCI bus");
-        pci.quiesce().release_cells()
+        self.change_extent_cells(true)
     }
 
     /// Takes back the cells [`release_extent_cells`](Machine::release_extent_cells) let go of,
     /// between runs: the migration aborted, the machine goes on.
     pub fn reopen_extent_cells(&mut self) -> Result<()> {
-        let pci = self.live.pci.as_ref().expect("a board machine has a PCI bus");
-        pci.quiesce().reopen_cells()
+        self.change_extent_cells(false)
+    }
+
+    fn change_extent_cells(&mut self, release: bool) -> Result<()> {
+        let pci = self.live.pci.as_ref().ok_or_else(|| Error::ExtentStore("no PCI bus".into()))?;
+        let mut devices = pci.quiesce();
+        self.devices.change_cells(release, |release| {
+            if release { devices.release_cells() } else { devices.reopen_cells() }
+        })
     }
 
     /// The GIC's state and the host's clock, every vCPU's (read on its own thread), the UART's
@@ -1272,7 +1326,8 @@ impl Machine {
     }
 
     /// [`restore`](Machine::restore), onto `ram` if given ([`restore_onto`](Machine::restore_onto)).
-    fn restore_with(
+    /// When `start_paused`, park devices before restoring any queue.
+    pub fn restore_with(
         snapshot: &crate::Snapshot,
         config: MachineConfig,
         ram: Option<Arc<crate::GuestRam>>,
@@ -1377,6 +1432,9 @@ impl Machine {
 
         let mut machine =
             Self::from_live(live, Platform::Board, config.mem_size, stop, exits, output);
+        if start_paused {
+            machine.devices = Quiescence::Paused;
+        }
         if let Some(streams) = &extent_streams {
             streams.start(&vsock)?;
         }
@@ -1542,10 +1600,19 @@ impl Machine {
         }
     }
 
+    /// Whether the guest must stay stopped between control requests.
+    pub fn is_paused(&self) -> bool {
+        self.devices != Quiescence::Active
+    }
+
     /// Parks the virtio device thread while the machine is suspended so host network/vsock
     /// wakeups cannot complete RX descriptors or mutate guest RAM until [`Machine::resume_devices`]
     /// or [`Machine::start_run`] (review 541 #3507). Idempotent.
     pub fn pause_devices(&mut self) {
+        if self.is_paused() {
+            return;
+        }
+        self.devices = Quiescence::Paused;
         if let Some(pci) = &self.live.pci {
             pci.pause();
         }
@@ -1553,10 +1620,13 @@ impl Machine {
 
     /// Resumes the virtio device thread after [`Machine::pause_devices`] (review 541 #3507).
     /// Idempotent.
-    pub fn resume_devices(&mut self) {
+    pub fn resume_devices(&mut self) -> Result<()> {
+        self.devices.may_resume()?;
         if let Some(pci) = &self.live.pci {
             pci.resume();
         }
+        self.devices = Quiescence::Active;
+        Ok(())
     }
 
     /// Starts a run like [`run`](Machine::run) (or, with a `timeout`,
@@ -1568,7 +1638,9 @@ impl Machine {
     /// The timeout is enforced while someone waits on the run; a run left
     /// unwaited past its timeout ends at the next wait.
     pub fn start_run(&mut self, timeout: Option<Duration>) -> Run<'_> {
-        self.resume_devices();
+        if let Err(err) = self.resume_devices() {
+            return Run { machine: self, ready: Some(Err(err)) };
+        }
         let ready = self.live.vcpus.start(timeout.map(|t| Instant::now() + t));
         Run { machine: self, ready }
     }
@@ -1689,5 +1761,41 @@ impl std::fmt::Debug for Machine {
             .field("vcpus", &self.vcpu_count)
             .field("serial_bytes", &self.output().len())
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod quiescence_tests {
+    use super::*;
+
+    #[test]
+    fn partial_release_blocks_resume_until_all_disks_reopen() {
+        for fail_rollback in [false, true] {
+            let mut state = Quiescence::Paused;
+            let mut disks = [true; 3];
+            let result = state.change_cells(true, |release| {
+                if release {
+                    disks[0] = false;
+                    disks[1] = false;
+                    return Err(Error::ExtentStore("third disk busy".into()));
+                }
+                disks[0] = true;
+                if fail_rollback {
+                    return Err(Error::ExtentStore("second disk unavailable".into()));
+                }
+                disks[1] = true;
+                Ok(())
+            });
+            assert!(result.unwrap_err().to_string().contains("third disk busy"));
+            assert_eq!(disks, [true, !fail_rollback, true]);
+            assert_eq!(state.may_resume().is_err(), fail_rollback);
+            state
+                .change_cells(false, |_| {
+                    disks.fill(true);
+                    Ok(())
+                })
+                .unwrap();
+            state.may_resume().unwrap();
+        }
     }
 }

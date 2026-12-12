@@ -374,7 +374,9 @@ impl Daemon {
     /// Serves an existing managed `Kind::Memory` cell over Firecracker's `Mappings` Unix socket
     /// at `socket`, owned by `(uid, gid)`, returning a [`ServedMemory`] handle that allows
     /// cancelling an unconnected listener or waiting for its open cell reference to drop before
-    /// deleting an ephemeral cell.
+    /// deleting an ephemeral cell. Dropping this future also cancels an
+    /// unclaimed listener. The daemon task owns the cancellation guard even
+    /// if it finishes opening the cell after its caller goes away.
     pub async fn serve_memory(
         &self,
         cell: CellId,

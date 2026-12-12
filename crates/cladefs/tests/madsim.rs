@@ -3257,6 +3257,132 @@ async fn fork_ephemeral(
     Ok((parent, child.into_inner().cell))
 }
 
+use cladefs::cladefsd::migration::{TargetFault, target_fault};
+
+/// Board 17160. Lose the source before it can retry a durable acceptance. The
+/// reaper and boot recovery must each save the staged head from the collector.
+#[madsim::test]
+async fn accepted_promotion_survives_idle_reaping() {
+    recover_staged_promotion(false).await;
+}
+
+#[madsim::test]
+async fn accepted_promotion_survives_target_restart() {
+    recover_staged_promotion(true).await;
+}
+
+async fn recover_staged_promotion(restart: bool) {
+    use cladefs::cladefsd::control::proto::{
+        AbortEphemeralPromotionRequest, HandOverEphemeralCellRequest, MigrateEphemeralCellRequest,
+        PrepareEphemeralPromotionRequest, PromoteEphemeralCellRequest,
+    };
+    let (bucket, faults) = world();
+    faults.set(bucket_cell::faults::Odds::NONE);
+    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::ephemeral(2));
+    let manager = manager();
+    let (parent, child) = fork_ephemeral(&nodes[0], &manager).await.unwrap();
+    let id = cladefs::CellId { tenant: 0, id: child };
+    manager
+        .spawn(async move {
+            let mut client = connect(1).await;
+            client
+                .prepare_ephemeral_promotion(PrepareEphemeralPromotionRequest {
+                    tenant: 0,
+                    cell: child,
+                    token: 1,
+                })
+                .await
+                .unwrap();
+            // Stop pre-copy to permit migration. The staged head survives the abort.
+            client
+                .abort_ephemeral_promotion(AbortEphemeralPromotionRequest {
+                    tenant: 0,
+                    cell: child,
+                })
+                .await
+                .unwrap();
+            client
+                .migrate_ephemeral_cell(MigrateEphemeralCellRequest {
+                    tenant: 0,
+                    cell: child,
+                    peer: peer(2).to_string(),
+                })
+                .await
+                .unwrap();
+        })
+        .await
+        .unwrap();
+    let head = bucket_cell::head::get(&*bucket, id).await.unwrap().unwrap();
+    let source = head.promoting.unwrap();
+    let target = daemon_on(nodes[1].id()).unwrap();
+    target_fault(&target, Some(TargetFault::NotingTaken));
+    let result = manager
+        .spawn(async move {
+            connect(1)
+                .await
+                .hand_over_ephemeral_cell(HandOverEphemeralCellRequest { tenant: 0, cell: child })
+                .await
+                .map_err(|s| cladefs::cladefsd::control::errno(&s))
+        })
+        .await
+        .unwrap();
+    target_fault(&target, None);
+    drop(target);
+    assert_eq!(result.unwrap_err(), Some(cladefs::Errno::ENOTCONN));
+    kill_down(nodes[0].id()).await;
+    if restart {
+        restart_host(nodes[1].id()).await;
+        // Check boot itself, before the first 75s reaper tick can repair it.
+        let boot = madsim::time::Instant::now();
+        while !daemon_on(nodes[1].id()).is_some_and(|d| d.serving()) {
+            assert!(boot.elapsed() < Duration::from_secs(60), "target did not restart");
+            madsim::time::sleep(Duration::from_millis(100)).await;
+        }
+    } else {
+        madsim::time::sleep(Duration::from_secs(310)).await;
+    }
+    let parent = cladefs::CellId { tenant: 0, id: parent };
+    let buckets = [bucket_cell::layout::ephemeral_bucket(parent)].into_iter().collect();
+    bucket_cell::lifecycle::decommission(&*bucket, &buckets, source, 100).await.unwrap();
+    let mut gc = bucket_cell::collector::Collector::new();
+    gc.collect(&*bucket, 1).await.unwrap();
+    let staged = bucket_cell::head::get(&*bucket, id).await.unwrap().unwrap();
+    let destination = cladefs::ephemeral_host::host_on(daemon_on(nodes[1].id()).unwrap().host())
+        .unwrap()
+        .incarnation();
+    assert_ne!(source, destination);
+    assert!(!staged.deleted());
+    assert_eq!(staged.promoting, Some(destination));
+    manager
+        .spawn(async move {
+            connect(2)
+                .await
+                .promote_ephemeral_cell(PromoteEphemeralCellRequest {
+                    tenant: 0,
+                    cell: child,
+                    token: 2,
+                })
+                .await
+                .unwrap();
+        })
+        .await
+        .unwrap();
+    madsim::runtime::Handle::current()
+        .get_node(nodes[1].id())
+        .unwrap()
+        .spawn(async move {
+            let g = guest().await;
+            g.open_cell(id).await.unwrap();
+            assert_eq!(
+                g.read(cladefs::ExtentId { cell: parent.id, sequence: 1 }, 0, 4096).await.unwrap(),
+                block_of(99, 1)
+            );
+            g.close();
+        })
+        .await
+        .unwrap();
+}
+
 /// Board 8577: a target that takes a migration's files and never answers (failpoint
 /// `migration::file_unanswered`: its handler wedged, as a stalled disk leaves it, its connection
 /// alive) holds neither the source's rounds nor its hand-over. The rounds' request of a kept
@@ -3332,7 +3458,8 @@ async fn hand_overs_to_wedged_targets_end_within_their_bound() {
     let kept = files.iter().any(|path| path.starts_with(&segments));
     assert!(kept, "no kept segment for the rounds to send: {files:?}");
 
-    fail::cfg("migration::file_unanswered", "return").unwrap();
+    let target = daemon_on(nodes[1].id()).unwrap();
+    target_fault(&target, Some(TargetFault::FileUnanswered));
     let migrate = move || {
         let request =
             MigrateEphemeralCellRequest { tenant: 0, cell: child, peer: peer(2).to_string() };
@@ -3351,7 +3478,7 @@ async fn hand_overs_to_wedged_targets_end_within_their_bound() {
         (answered, started.elapsed())
     });
     let (answered, took) = timed.await.unwrap();
-    fail::remove("migration::file_unanswered");
+    target_fault(&target, None);
     assert_eq!(answered, Err(Some(Errno::ENOTCONN)));
     assert!(took >= PIECE_BOUND && took < PIECE_BOUND + Duration::from_secs(5), "{took:?}");
     // Given up still: it opens not.

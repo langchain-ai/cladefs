@@ -38,6 +38,7 @@ pub(super) type Table = CellTable<dyn CellWriter, OpenCell, Kept>;
 /// A cell held (`daemon.table`): by a writer, or by the daemon working on it, which no writer
 /// opens meanwhile; until it is dropped.
 pub(super) type Hold = cell_table::Hold<dyn CellWriter, OpenCell, Kept>;
+pub(super) type AloneHold = cell_table::AloneHold<dyn CellWriter, OpenCell, Kept>;
 
 /// cladefs: what writes a cell the daemon holds (board 13909): a VM process's connection
 /// ([`crate::server::Connection`]), or a cell the daemon's own process has open, with no VM process
@@ -158,8 +159,18 @@ async fn hold_to_fork_within(
 /// cladefs: holds the cell at `path` on `daemon`, which nothing has open (`EBUSY` otherwise), and
 /// waits for any in-flight async close/write-back to release its directory claim before scanning
 /// files on disk (TASK-698.4, board 11530).
-pub(super) async fn hold_cell_alone(daemon: &Arc<Daemon>, path: &Path) -> Result<Hold, Errno> {
-    let hold = hold_alone(daemon, path).await?;
+pub(super) async fn hold_cell_alone(daemon: &Arc<Daemon>, path: &Path) -> Result<AloneHold, Errno> {
+    hold_cell_alone_within(daemon, path, CLOSE_WAIT).await
+}
+
+/// A background sweep or a paused memory swap has no caller to cancel a
+/// blocked table claim. Give those operations their own waiting budget.
+pub(super) async fn hold_cell_alone_within(
+    daemon: &Arc<Daemon>,
+    path: &Path,
+    wait: std::time::Duration,
+) -> Result<AloneHold, Errno> {
+    let hold = hold_alone_within(daemon, path, wait).await?;
     cladefs_core::caller::until_gone(local_cell::unclaimed_on(daemon.host.local(), path))
         .await
         .ok_or(Errno::ECONNABORTED)?
@@ -173,7 +184,7 @@ pub(super) async fn hold_cell_alone(daemon: &Arc<Daemon>, path: &Path) -> Result
     Ok(hold)
 }
 
-async fn hold_alone(daemon: &Arc<Daemon>, path: &Path) -> Result<Hold, Errno> {
+async fn hold_alone(daemon: &Arc<Daemon>, path: &Path) -> Result<AloneHold, Errno> {
     hold_alone_within(daemon, path, CLOSING_WAIT).await
 }
 
@@ -186,14 +197,9 @@ async fn hold_alone_within(
     daemon: &Arc<Daemon>,
     path: &Path,
     wait: std::time::Duration,
-) -> Result<Hold, Errno> {
+) -> Result<AloneHold, Errno> {
     let hold = hold_within(daemon, path, wait).await?;
-    if let Some(cell) = hold.instance() {
-        inspect(daemon, cell, |_| ());
-        return Err(Errno::EBUSY);
-    }
-    hold.wait_closed_async(wait).await?;
-    Ok(hold)
+    hold.alone(wait).await
 }
 
 /// Runs `work`, which blocks, on one of the runtime's blocking threads, and returns what it
@@ -854,6 +860,7 @@ pub(super) async fn ensure_capacity(
     capacity: u64,
     source_capacity: u64,
 ) -> Result<(), Errno> {
+    fail::fail_point!("cladefsd::sizing_fork_err", |_| Err(Errno::ENOSPC));
     let cell_cap = open_cell.info()?.capacity;
     if open_cell.kind() == Some(Kind::Disk) {
         let disk_size = read_disk_image_size(open_cell).await?;
@@ -955,7 +962,7 @@ pub(super) fn delete_held_bucket_cell<'a>(
     path: &'a Path,
     expected: bucket_cell::lifecycle::UnmadeHead,
 ) -> futures::future::BoxFuture<'a, ()> {
-    Box::pin(held_deleted(daemon, path, expected))
+    Box::pin(cladefs_core::caller::finish_to_end(held_deleted(daemon, path, expected)))
 }
 
 /// [`delete_held_bucket_cell`]'s deletion, unboxed.
@@ -2294,7 +2301,9 @@ async fn take_cell_detailed(
 /// still exist, leaves `.staging-*` intact so daemon startup (`reap_owned_staging`) retries
 /// retirement instead of erasing the sole local record.
 pub(super) async fn cleanup_staged_cell(daemon: &Arc<Daemon>, staged: &Path) {
-    if let Err(err) = remove_unmade_bucket_cell(daemon, staged).await {
+    if let Err(err) =
+        cladefs_core::caller::finish_to_end(remove_unmade_bucket_cell(daemon, staged)).await
+    {
         log::warn!(
             "cladefsd: preserving staged cell {} for later bucket retirement after {err}",
             staged.display()
@@ -2968,7 +2977,8 @@ pub(super) async fn retire_failed_fork(
     path: PathBuf,
     failed: &CellError,
 ) {
-    match delete_result(daemon, path).await.outcome {
+    fail::fail_point!("cladefsd::retiring_fork");
+    match cladefs_core::caller::finish_to_end(delete_result(daemon, path)).await.outcome {
         Ok(_) => {}
         Err(err) if err.errno == Errno::ENOENT => {}
         Err(err) => {
@@ -3593,10 +3603,7 @@ async fn fork_live_local_held(
                     && let Err(err) = place(daemon, path.clone(), token).await
                 {
                     if fresh {
-                        cladefs_core::caller::finish_to_end(retire_failed_fork(
-                            daemon, child, path, &err,
-                        ))
-                        .await;
+                        retire_failed_fork(daemon, child, path, &err).await;
                     }
                     return Err(err);
                 }
@@ -3604,10 +3611,7 @@ async fn fork_live_local_held(
                     && let Err(err) = set_fsync_wal(daemon, path.clone()).await
                 {
                     if fresh {
-                        cladefs_core::caller::finish_to_end(retire_failed_fork(
-                            daemon, child, path, &err,
-                        ))
-                        .await;
+                        retire_failed_fork(daemon, child, path, &err).await;
                     }
                     return Err(err);
                 }
@@ -3616,10 +3620,7 @@ async fn fork_live_local_held(
             Err(err) => {
                 drop(child_held);
                 if fresh {
-                    cladefs_core::caller::finish_to_end(retire_failed_fork(
-                        daemon, child, path, &err,
-                    ))
-                    .await;
+                    retire_failed_fork(daemon, child, path, &err).await;
                 }
                 Err(err)
             }
@@ -5547,7 +5548,7 @@ pub(super) async fn place(
 /// Makes the cell at `path` on `daemon` a public base.
 pub(super) async fn make_public(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), Errno> {
     let held = hold_alone_within(daemon, &path, CLOSE_WAIT).await?;
-    let here = Here::open(daemon, &path, held).await?;
+    let here = Here::open(daemon, &path, held.into_hold()).await?;
     let making = Arc::clone(here.held());
     let daemon_bg = Arc::clone(daemon);
     // Track the blocking worker in `cleanup_work` BEFORE handing off to the blocking pool so

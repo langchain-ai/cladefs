@@ -23,6 +23,15 @@ tokio::task_local! {
     static GONE: Option<Shared<oneshot::Receiver<()>>>;
 }
 
+/// Both spawn paths exercise early disconnects while still observing the
+/// detached task's result, including control calls on the daemon runtime.
+fn disconnect() -> (Option<oneshot::Sender<()>>, oneshot::Receiver<()>) {
+    let (waits, gone) = oneshot::channel();
+    let waits =
+        (!bucket_cell::buggify_fault!("caller::detached_disconnect", 0.05)).then_some(waits);
+    (waits, gone)
+}
+
 /// Runs `work`, a call's, to its end, in a task of its own, its caller's giving up, which drops
 /// what this returns, stopping nothing but what waits for [`gone`]: `Err` if the task ended
 /// otherwise than by finishing `work`, as when the runtime shuts down; a panic of `work` is this
@@ -33,7 +42,7 @@ where
     F::Output: Send + 'static,
 {
     // Held by what awaits the answer: dropped with it, which `gone` hears.
-    let (waits, gone) = oneshot::channel::<()>();
+    let (waits, gone) = disconnect();
     let task = tokio::spawn(GONE.scope(Some(gone.shared()), work));
     async move {
         let answered = task.await;
@@ -59,7 +68,7 @@ where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
-    let (waits, gone) = oneshot::channel::<()>();
+    let (waits, gone) = disconnect();
     let task = runtime.spawn(GONE.scope(Some(gone.shared()), work));
     async move {
         let answered = task.await;

@@ -103,6 +103,117 @@ fn within<T: Send + 'static>(
     finished.recv_timeout(wait)
 }
 
+/// Board 17168. Lose the result of the daemon task after it binds but
+/// before the VM connects, just as a cancelled embedded startup does.
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn unclaimed_memory_listener_releases_its_cell() {
+    use std::os::unix::fs::MetadataExt as _;
+    use std::time::Duration;
+    host();
+    let daemon = crate::Daemon::process();
+    let dir = tempfile::tempdir().unwrap();
+    let root = host_fs::canonicalize(dir.path()).unwrap();
+    daemon.configure_disks(&[root.join("disk")]).unwrap();
+    let owner = std::fs::metadata(&root).unwrap();
+    let socket = root.join("mem.sock");
+    control(async {
+        let cell = daemon.create_ephemeral_memory_cell(0, 8 << 20).await.unwrap();
+        let path = host_fs::blocking_async(|| daemon.cell_path(cell)).await.unwrap();
+        let listening = socket.clone();
+        let (ready, bound) = tokio::sync::oneshot::channel();
+        let task = daemon.spawn(async move {
+            let served =
+                daemon.serve_memory_cell(cell, listening, owner.uid(), owner.gid()).await.unwrap();
+            ready.send(()).unwrap();
+            served
+        });
+        bound.await.unwrap();
+        assert!(socket.exists());
+        drop(task);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while socket.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            daemon.embedded_work.done().await;
+            daemon.delete_managed_cell(cell).await.unwrap();
+        })
+        .await
+        .expect("listener retained a cancelled start's cell");
+        assert!(!path.exists());
+    });
+}
+
+/// Board 17167. Disconnect after sizing fails and another request has
+/// claimed the child. Even a rollback that must wait has to finish.
+#[test]
+fn disconnected_failed_local_fork_retires_child() {
+    host();
+    let daemon = crate::Daemon::process();
+    let dir = tempfile::tempdir().unwrap();
+    let root = host_fs::canonicalize(dir.path()).unwrap();
+    let pool = crate::disks::DiskPool::from_roots(daemon.host.bucket_host(), &[root.join("disk")])
+        .unwrap();
+    let disk = pool.pick_disk().unwrap();
+    let children = crate::disks::DiskPool::ensure_tenant_dir(&disk, 0).unwrap();
+    let base = root.join("base");
+    let (client, served) = connect(&base, 1 << 24);
+    let parent = cladefs_core::CellId { tenant: 0, id: client.cell() };
+    write(&client, ExtentId { cell: parent.id, sequence: 1 }, 0, &pattern(3, BLOCK)).unwrap();
+    client.commit(None).unwrap();
+    drop(client);
+    served.join().unwrap();
+    let version = control(crate::cells::make_version(daemon, base.clone(), None)).unwrap();
+    control(crate::cells::sync(daemon, base)).unwrap();
+    let (retiring, started) = std::sync::mpsc::channel();
+    fail::cfg_callback("cladefsd::retiring_fork", move || {
+        retiring.send(()).unwrap();
+        futures::executor::block_on(cladefs_core::caller::gone());
+    })
+    .unwrap();
+    fail::cfg("cladefsd::sizing_fork_err", "return").unwrap();
+    let (done, finished) = std::sync::mpsc::channel();
+    let runtime =
+        tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let call = {
+        let _entered = runtime.enter();
+        cladefs_core::caller::detached(async move {
+            let result = crate::cells::fork_local(
+                daemon,
+                (parent, version, None),
+                (&disk, 0),
+                (None, 1 << 25),
+            )
+            .await;
+            done.send(result.map_err(|err| err.errno)).unwrap();
+        })
+    };
+    let wait = std::time::Duration::from_secs(30);
+    started.recv_timeout(wait).unwrap();
+    let mut dirs = host_fs::read_dir(&children).unwrap();
+    let child = dirs.next().unwrap().unwrap().path();
+    assert!(dirs.next().is_none());
+    let key = crate::cells::cell_dir_key(&child);
+    let other_request = daemon.table.try_hold(&key).unwrap();
+    drop(call);
+    let deadline = std::time::Instant::now() + wait;
+    while !daemon.table.is_waited_for(&key) {
+        assert!(std::time::Instant::now() < deadline, "rollback never waited for the child");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    drop(other_request);
+    assert_eq!(finished.recv_timeout(wait).unwrap(), Err(Errno::ENOSPC));
+    fail::remove("cladefsd::retiring_fork");
+    fail::remove("cladefsd::sizing_fork_err");
+    assert_eq!(host_fs::read_dir(children).unwrap().count(), 0);
+    let bucket = crate::cells::daemon_bucket().unwrap();
+    runtime.block_on(async {
+        let mut gc = bucket_cell::collector::Collector::new();
+        gc.collect(&*bucket, 1).await.unwrap();
+        assert!(bucket_cell::lifecycle::referenced_at(&*bucket, parent).await.unwrap().is_empty());
+    });
+}
+
 /// Board 16943: an ephemeral fork of a version whose image this process mounts, as a FUSE disk
 /// file's, records what its device reads of the version as the version's evidence of its tenant's,
 /// not its own cell's, which no later fork is: written as its boot goes on, while its cell is still

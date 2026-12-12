@@ -1571,13 +1571,13 @@ pub async fn retire_and_discard_created_on(
     owned_head: Option<bucket_cell::lifecycle::UnmadeHead>,
 ) {
     if let (Some(head_kind), Some(bucket), Some(cell)) = (owned_head, bucket, expected_cell) {
-        match bucket_cell::lifecycle::delete_unmade_child(
+        match crate::caller::finish_to_end(bucket_cell::lifecycle::delete_unmade_child(
             bucket,
             cell,
             bucket.random_u64(),
             token,
             head_kind,
-        )
+        ))
         .await
         {
             Ok(_) => {}

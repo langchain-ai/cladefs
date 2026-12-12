@@ -235,12 +235,8 @@ struct Vmm {
     machine: Machine,
     kept: Kept,
     _vsock: Option<Server>,
-    paused: bool,
     /// Its memory as cladefsd's memory backend serves it, if it does (board 15017).
     backend: Option<BackendMemory>,
-    /// Whether its extent store devices' cells are let go of: it stays paused until they are
-    /// taken back.
-    released: bool,
 }
 
 fn run(args: &Args, log: &Log) -> Result<i32, Ending> {
@@ -289,20 +285,19 @@ impl Vmm {
         }
         .map_err(|e| ending("booting", e))?;
         let kept = Kept { vsock: plan.vsock, cladefsd_socket: plan.cladefsd_socket };
-        Ok(Self::serving(machine, kept, false, backend)?)
+        Ok(Self::serving(machine, kept, backend)?)
     }
 
     /// The microVM around `machine`: its console on standard output (a file, as the tests give
-    /// it), its vsock served, paused if `paused`, its memory served by `backend` if given.
+    /// it), its vsock served, its memory served by `backend` if given.
     fn serving(
         mut machine: Machine,
         kept: Kept,
-        paused: bool,
         backend: Option<BackendMemory>,
     ) -> Result<Self, String> {
         machine.set_console(std::io::stdout());
         let vsock = kept.vsock.as_deref().map(|path| serve_vsock(&machine, path)).transpose()?;
-        Ok(Self { machine, kept, _vsock: vsock, paused, backend, released: false })
+        Ok(Self { machine, kept, _vsock: vsock, backend })
     }
 
     /// Waits for the API's `PUT /snapshot/load`, refusing every other request meanwhile, and
@@ -388,18 +383,17 @@ impl Vmm {
         if let Some(vsock) = load.vsock {
             kept.vsock = Some(vsock);
         }
-        let (machine, backend) = match load.memory {
-            MemoryFrom::File(_) => (Machine::restore(&snapshot, config), None),
+        let backend = match load.memory {
+            MemoryFrom::File(_) => None,
             MemoryFrom::Backend(path) => {
                 let wake = interrupt.clone();
-                let backend =
-                    BackendMemory::connect(&path, config.mem_size, move || wake.interrupt())?;
-                let machine = Machine::restore_onto(&snapshot, config, backend.ram().clone());
-                (machine, Some(backend))
+                Some(BackendMemory::connect(&path, config.mem_size, move || wake.interrupt())?)
             }
         };
-        let machine = machine.map_err(|e| ending("loading the snapshot", e))?;
-        Ok(Self::serving(machine, kept, !load.resume, backend)?)
+        let ram = backend.as_ref().map(|b| b.ram().clone());
+        let machine = Machine::restore_with(&snapshot, config, ram, !load.resume)
+            .map_err(|e| ending("loading the snapshot", e))?;
+        Ok(Self::serving(machine, kept, backend)?)
     }
 
     fn backend_lost(&self) -> bool {
@@ -421,7 +415,7 @@ impl Vmm {
                 log.say("the memory backend went");
                 return Ok(CLADEFSD_LOST);
             }
-            if !self.paused {
+            if !self.machine.is_paused() {
                 // A request or backend loss ends the run (`Interrupt`), and is handled below.
                 match self.machine.run() {
                     Ok(ExitReason::Stopped) => {}
@@ -443,7 +437,7 @@ impl Vmm {
                     return Ok(CLADEFSD_LOST);
                 }
             }
-            let request = match self.paused {
+            let request = match self.machine.is_paused() {
                 true if self.backend.is_some() => {
                     match rx.recv_timeout(std::time::Duration::from_millis(100)) {
                         Ok(request) => request,
@@ -475,34 +469,28 @@ impl Vmm {
             Action::Vm { paused: false } if self.backend_lost() => {
                 Err("the memory backend went".into())
             }
-            Action::Vm { paused: false } if self.released => {
-                Err("the extent store devices' cells are released: open them first (PATCH \
-                 /cladefs/extents)"
-                    .into())
-            }
-            Action::Vm { paused } => {
-                self.paused = paused;
+            Action::Vm { paused: true } => {
+                self.machine.pause_devices();
                 Ok(None)
             }
-            Action::Extents { .. } if !self.paused => {
-                Err("the microVM must be paused to release or open its cells".into())
+            Action::Vm { paused: false } => {
+                self.machine.resume_devices().map_err(|e| e.to_string())?;
+                Ok(None)
             }
             Action::Extents { released: true } => {
                 self.machine
                     .release_extent_cells()
                     .map_err(|e| format!("releasing the extent store devices' cells: {e}"))?;
-                self.released = true;
                 Ok(None)
             }
             Action::Extents { released: false } => {
                 self.machine
                     .reopen_extent_cells()
                     .map_err(|e| format!("opening the extent store devices' cells: {e}"))?;
-                self.released = false;
                 Ok(None)
             }
             Action::Create(create) => {
-                if !self.paused {
+                if !self.machine.is_paused() {
                     return Err("the microVM must be paused to snapshot it".into());
                 }
                 self.create(create)

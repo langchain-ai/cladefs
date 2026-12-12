@@ -483,7 +483,8 @@ pub async fn release(cell: Arc<OpenCell>) {
         // Mark closing synchronously before awaiting close so a concurrent opener waits for close
         // instead of observing `claimed[id] == false` and failing with `EBUSY` (board 11340).
         cell.mark_closing();
-        cell.close().await;
+        // Last-owner cleanup must outlive even a disconnected control call.
+        crate::caller::finish_to_end(cell.close()).await;
     }
 }
 

@@ -1042,6 +1042,18 @@ pub struct ServedMemory {
     handle: Option<std::thread::JoinHandle<Result<(), String>>>,
 }
 
+impl Drop for ServedMemory {
+    fn drop(&mut self) {
+        // The caller may have disappeared while the daemon task was opening
+        // the cell. Its unclaimed result must still interrupt accept. The
+        // listener owns unlink and the embedded cell tracks its own close.
+        #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+        if self.handle.is_some() {
+            self.cancel.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
 impl ServedMemory {
     /// Signals any still-pending `accept` on the original listener to cancel (leaving socket
     /// unlinking exclusively to the listener thread that created it), then joins the serving
@@ -1131,7 +1143,10 @@ async fn serve_memory(
     cell_dir: &Path,
     served: MemoryServed,
 ) -> Result<ServeMemoryResponse, Errno> {
-    drop(serve_memory_handle(daemon, tenant, cell_dir, served).await?);
+    // A successful RPC hands ownership to the remote VM. It connects
+    // *after* this reply, so explicitly detach from the local drop guard.
+    let mut listener = serve_memory_handle(daemon, tenant, cell_dir, served).await?;
+    drop(listener.handle.take());
     Ok(ServeMemoryResponse {})
 }
 
