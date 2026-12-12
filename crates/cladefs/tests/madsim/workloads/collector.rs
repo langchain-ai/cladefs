@@ -200,6 +200,10 @@ pub(crate) async fn healed(healed: &Healed<'_>) -> Result<(), String> {
     }
     let node = collector_node(healed.bucket, HEALED_AT);
     let bucket = healed.bucket.clone();
+    if quiesced && !healed.profile.kept.ephemeral {
+        let fenced = bucket.clone();
+        node.spawn(async move { crate::retire_fenced_readers(&fenced).await }).await.unwrap()?;
+    }
     let sweeping =
         async move { bucket_cell::testing::collect_until_quiet(&*bucket).await.map(drop) };
     let swept = node.spawn(sweeping).await.unwrap();

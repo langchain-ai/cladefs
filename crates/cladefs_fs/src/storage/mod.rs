@@ -17,7 +17,7 @@ mod device;
 use cladefs_core::error::{Error, Result};
 use cladefs_core::host_cell::{self, Opened};
 use cladefs_core::open_cell::{OpenCell, Opening, release};
-pub use device::OpenCellDevice;
+pub use device::{OpenCellDevice, VersionDevice};
 use extent_device::DeviceHolder;
 use extent_device::fake_device::FakeDevice;
 use std::fmt;

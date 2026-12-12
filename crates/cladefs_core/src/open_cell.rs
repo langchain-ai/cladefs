@@ -3089,6 +3089,20 @@ impl OpenCell {
         Ok(theirs.iter().all(|entry| mine.contains(entry)))
     }
 
+    /// Check every inherited extent before skipping an equal disk subtree.
+    pub fn matches_version(
+        &self,
+        version: &crate::read_only::VersionReader,
+        exact: bool,
+    ) -> Result<bool> {
+        let mine: std::collections::HashSet<_> =
+            self.local.extents().map_err(errno)?.into_iter().collect();
+        if exact && (mine.len() != version.extents().len() || self.root()? != version.root()?) {
+            return Ok(false);
+        }
+        Ok(version.extents().all(|entry| mine.contains(&entry)))
+    }
+
     /// Whether nothing is open: nothing changed since the last commit, no extent written nor a free
     /// uncommitted, which a fork of the open cell as of that commit would not hold; as with its
     /// guest's filesystem frozen, a version a snapshot of its VM is taken at (board 14745).

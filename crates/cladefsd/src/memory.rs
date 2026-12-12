@@ -203,6 +203,7 @@ pub(super) fn governed_bytes_on(daemon: &Daemon) -> u64 {
         + daemon.host.local().pages().bytes()
         + local_cell::framing_buffers_bytes()
         + cladefs_core::host_cell::decoded_kept_bytes_on(&daemon.host)
+        + daemon.versions.bytes(daemon)
 }
 
 /// cladefs: the memory the process's default daemon's governor governs.
@@ -230,7 +231,9 @@ fn trim_derived_caches(daemon: &Daemon, allowance: u64) {
     // cladefs: every tenant's bytes in flight within a share of what it allows (board 8465).
     total_in_flight_on(daemon).govern(allowance / GOVERNED_IN_FLIGHT_SHARE);
     let parts = held_parts_on(daemon);
-    let room = allowance.saturating_sub(daemon.host.slabs().arenas_bytes());
+    let room = allowance
+        .saturating_sub(daemon.host.slabs().arenas_bytes())
+        .saturating_sub(daemon.versions.bytes(daemon));
     if parts.bytes() > room {
         parts.evict_to(room);
     }

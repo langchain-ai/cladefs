@@ -15,4 +15,4 @@ pub mod import;
 mod sparse_shrink_tests;
 pub mod storage;
 
-pub use storage::{OpenCellDevice, Storage};
+pub use storage::{OpenCellDevice, Storage, VersionDevice};

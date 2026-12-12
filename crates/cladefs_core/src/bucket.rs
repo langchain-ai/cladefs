@@ -685,7 +685,7 @@ pub fn kms_on(host: &crate::Host) -> Result<Arc<keys::CachingKms>, Failure> {
 
 /// Returns whether `cell` or its tenant has been forgotten/shredded on `host`, checking both the
 /// initialized `CachingKms` and any pre-init `early_forgets` (board 15152, board 15153).
-pub(crate) fn is_forgotten_on(host: &crate::Host, cell: crate::CellId) -> bool {
+pub fn is_forgotten_on(host: &crate::Host, cell: crate::CellId) -> bool {
     let state = host.bucket_state();
     {
         let pending = state.early_forgets.lock().unwrap();

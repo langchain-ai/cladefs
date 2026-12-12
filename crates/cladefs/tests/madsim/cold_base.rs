@@ -79,6 +79,8 @@ const LAN_LATENCY_MAX: Duration = Duration::from_millis(2);
 #[derive(Debug)]
 struct WanBucket {
     inner: Arc<object_store::memory::InMemory>,
+    blocked: std::sync::Mutex<Option<madsim::task::NodeId>>,
+    stalled: AtomicU64,
     rtt_ms: AtomicU64,
     bytes_per_sec: AtomicU64,
     gets: AtomicU64,
@@ -119,6 +121,8 @@ impl WanBucket {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             inner: Arc::new(object_store::memory::InMemory::new()),
+            blocked: Default::default(),
+            stalled: AtomicU64::new(0),
             rtt_ms: AtomicU64::new(0),
             bytes_per_sec: AtomicU64::new(0),
             gets: AtomicU64::new(0),
@@ -226,6 +230,10 @@ impl ObjectStore for WanBucket {
         location: &Path,
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
+        while *self.blocked.lock().unwrap() == Some(madsim::plugin::node()) {
+            self.stalled.fetch_add(1, Ordering::Relaxed);
+            madsim::time::sleep(Duration::from_secs(1)).await;
+        }
         if options.head {
             self.heads.fetch_add(1, Ordering::Relaxed);
             self.sleep_wan(0).await;
@@ -1961,4 +1969,119 @@ async fn cold_base_adaptive_hydrator_respects_part_cache_capacity_guardrail() {
         tight_cache.bytes() <= tight_cache.capacity(),
         "PartCache must never exceed its configured capacity"
     );
+}
+
+/// The last untouched extent must remain fetchable on another host even
+/// after the owner and its versions disappear for longer than a pin lease.
+#[madsim::test]
+async fn named_reader_survives_remote_drop_and_collection() {
+    use cladefs::cladefsd::control::proto::{DeleteCellRequest, DropVersionsRequest};
+    let (bucket, wan) = wan_world();
+    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept { more_shards: 1, ..Kept::part_cache() });
+    let mgr = manager();
+    wait_cluster_ready(&nodes).await;
+    let base = create_multi_segment_base(&nodes[0], &mgr, 2, 1).await;
+    let cell = CellId { tenant: 0, id: base.parent };
+    let version = base.version;
+    let (ready, opened) = futures::channel::oneshot::channel();
+    let (resume, collected) = futures::channel::oneshot::channel();
+    let reading = nodes[1].spawn(async move {
+        let host = current_daemon().unwrap();
+        let open = || host.open_version_reader(cell, version);
+        let (a, b) = futures::join!(open(), open());
+        let (a, b) = (a.unwrap(), b.unwrap());
+        assert!(Arc::ptr_eq(&a, &b));
+        drop(a);
+        ready.send(()).unwrap();
+        collected.await.unwrap();
+        let extent = ExtentId { cell: cell.id, sequence: 2 };
+        let mut data = vec![0; 4096];
+        b.read_uncached(extent, PART, &mut data).await.unwrap();
+        verify_part_header(2, 1, &data);
+        assert!(matches!(open().await, Err(cladefs::Errno::ENOENT)));
+    });
+    opened.await.unwrap();
+    mgr.spawn(async move {
+        let mut client = connect(1).await;
+        client
+            .drop_versions(DropVersionsRequest {
+                tenant: 0,
+                cell: cell.id,
+                versions: vec![version, base.version2],
+            })
+            .await
+            .unwrap();
+        client.delete_cell(DeleteCellRequest { tenant: 0, cell: cell.id }).await.unwrap();
+    })
+    .await
+    .unwrap();
+    *wan.blocked.lock().unwrap() = Some(nodes[1].id());
+    resume.send(()).unwrap();
+    madsim::time::sleep(Duration::from_secs(11 * 60)).await;
+    assert!(wan.stalled.load(Ordering::Relaxed) >= 600);
+    bucket_cell::collector::collect_cell(&*bucket, cell, 77).await.unwrap();
+    assert_eq!(bucket_cell::lifecycle::referenced_at(&*bucket, cell).await.unwrap().len(), 1);
+    wan.reset_metrics();
+    *wan.blocked.lock().unwrap() = None;
+    reading.await.unwrap();
+    assert!(wan.get_bytes.load(Ordering::Relaxed) >= 4096);
+    for _ in 0..100 {
+        if bucket_cell::lifecycle::referenced_at(&*bucket, cell).await.unwrap().is_empty() {
+            break;
+        }
+        madsim::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(bucket_cell::lifecycle::referenced_at(&*bucket, cell).await.unwrap().is_empty());
+    bucket_cell::collector::collect_cell(&*bucket, cell, 78).await.unwrap();
+}
+
+/// Boot degraded on disk 1, lose a live reader there, then recover with
+/// disk 0 healthy again. No further open should be needed to retire it.
+#[madsim::test]
+async fn named_reader_recovers_after_disk_order_changes() {
+    let (bucket, _) = wan_world();
+    let (nodes, roots) =
+        hosts_keeping(2, &bucket, Kept { extra_rw_disks: 1, ..Kept::part_cache() });
+    let mgr = manager();
+    wait_cluster_ready(&nodes).await;
+    let base = create_multi_segment_base(&nodes[0], &mgr, 2, 1).await;
+    let cell = CellId { tenant: 0, id: base.parent };
+    let host = nodes[1].id();
+    let first = roots[1].join("disk0");
+    host_fs::faults::kill_disk(host, &first);
+    crate::restart_host(host).await;
+    wait_cluster_ready(&nodes).await;
+    let (ready, opened) = futures::channel::oneshot::channel();
+    let node = madsim::runtime::Handle::current().get_node(host).unwrap();
+    let reading = node.spawn(async move {
+        let reader =
+            current_daemon().unwrap().open_version_reader(cell, base.version).await.unwrap();
+        ready.send(()).unwrap();
+        std::future::pending::<()>().await;
+        drop(reader);
+    });
+    opened.await.unwrap();
+    let members = bucket.ephemeral_buckets().await.unwrap();
+    let inventory = || bucket_cell::lifecycle::ephemeral_hosts(&*bucket, &members);
+    let (old, _) =
+        inventory().await.unwrap().into_iter().find(|(_, info)| info.references == 1).unwrap();
+    host_fs::faults::revive_disk(host, &first);
+    crate::restart_host(host).await;
+    drop(reading);
+    wait_cluster_ready(&nodes).await;
+    for _ in 0..100 {
+        if inventory()
+            .await
+            .unwrap()
+            .get(&old)
+            .is_some_and(|h| h.decommissioned && h.references == 0)
+        {
+            assert!(
+                bucket_cell::lifecycle::referenced_at(&*bucket, cell).await.unwrap().is_empty()
+            );
+            return;
+        }
+        madsim::time::sleep(Duration::from_millis(250)).await;
+    }
+    panic!("old reader on the second disk survived restart: {:?}", inventory().await.unwrap());
 }

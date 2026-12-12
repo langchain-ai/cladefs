@@ -261,10 +261,7 @@ pub struct Daemon {
     pub(super) enospc_refusals: AtomicU64,
     pub(super) transfer_refusals: AtomicU64,
     pub(super) malformed_messages: AtomicU64,
-    /// Temporary `cladefs-versions/` directories whose removal failed (e.g. transient `EIO`) and
-    /// must be retried by the disk governor and never reused without re-checking the bucket head
-    /// (board 15050).
-    pub(super) pending_version_discards: Mutex<std::collections::BTreeSet<PathBuf>>,
+    pub(super) versions: crate::versions::Versions,
     /// Canonical cell directory paths whose unborn `DeleteCell` has taken ownership of the
     /// tombstone and is finishing `sync_dir`, `lifecycle::delete_as_made`, and local directory
     /// removal in the background, scoped to the original directory `(dev, ino)` and tracking
@@ -272,9 +269,6 @@ pub struct Daemon {
     /// 16430, review 862 finding 5053, review 866 finding 5095).
     pub(super) pending_unborn_deletes:
         Mutex<std::collections::HashMap<PathBuf, cells::PendingUnbornDelete>>,
-    /// Number of times `kept_or_open` opened a version/kept cell store (TASK-549, board 2494).
-    #[cfg(test)]
-    pub(super) kept_opens: AtomicU64,
 }
 
 // SAFETY: Every field of `Daemon` is `Send + Sync`, verified exhaustively by
@@ -357,10 +351,8 @@ const _: () = {
             enospc_refusals,
             transfer_refusals,
             malformed_messages,
-            pending_version_discards,
+            versions,
             pending_unborn_deletes,
-            #[cfg(test)]
-            kept_opens,
         } = d;
         assert_send_sync(host);
         assert_send_sync(serving);
@@ -430,10 +422,8 @@ const _: () = {
         assert_send_sync(enospc_refusals);
         assert_send_sync(transfer_refusals);
         assert_send_sync(malformed_messages);
-        assert_send_sync(pending_version_discards);
+        assert_send_sync(versions);
         assert_send_sync(pending_unborn_deletes);
-        #[cfg(test)]
-        assert_send_sync(kept_opens);
     }
 };
 
@@ -515,10 +505,8 @@ impl Daemon {
             enospc_refusals: AtomicU64::new(0),
             transfer_refusals: AtomicU64::new(0),
             malformed_messages: AtomicU64::new(0),
-            pending_version_discards: Mutex::new(std::collections::BTreeSet::new()),
+            versions: Default::default(),
             pending_unborn_deletes: Mutex::new(std::collections::HashMap::new()),
-            #[cfg(test)]
-            kept_opens: AtomicU64::new(0),
         });
         server::register_daemon(&daemon);
         // cladefs: a cell made here whose head was made after its last opening here closed,
@@ -1142,6 +1130,16 @@ impl Daemon {
         pages: crate::Pages,
     ) -> std::io::Result<()> {
         crate::http::serve_http_on(self, listener, pages)
+    }
+
+    /// Exercise the same admission and read path as a mount in the simulated world.
+    #[cfg(madsim)]
+    pub async fn open_version_reader(
+        self: &Arc<Self>,
+        cell: cladefs_core::CellId,
+        version: u64,
+    ) -> Result<Arc<cladefs_core::read_only::VersionReader>, cladefs_core::Errno> {
+        crate::cells::pin_version(self, (cell, version)).await.map_err(|err| err.errno)
     }
 
     /// Injects `bucket` as this daemon's bucket before any cell opens (tests and `madsim`).

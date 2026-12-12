@@ -544,7 +544,6 @@ fn govern_disks(
         cache.probe_unhealthy();
     }
     daemon.sample_wal_devices();
-    crate::cells::drain_pending_version_discards(daemon);
 }
 
 /// cladefs: each host's disk's gauges on `daemon`, by name.

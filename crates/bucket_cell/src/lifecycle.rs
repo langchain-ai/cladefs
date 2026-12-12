@@ -1579,7 +1579,12 @@ mod full_ops {
         // Into another tenant's cell, a version of the default tenant's, or one shared.
         let crosses = layout::crosses(cell, child.tenant);
         let mut parent_head = None;
-        if rules().forks_check_versions || crosses {
+        // A protected reader can keep the bytes available even after an
+        // invalid fork. Record the trusted observation in simulation so we
+        // can also check the permission to make the child at publication.
+        #[cfg(madsim)]
+        let mut authorized = false;
+        if rules().forks_check_versions || crosses || cfg!(madsim) {
             // cladefs: a trusted read (doc-33): the version named by the cell's history, not by a
             // late state of a writer taken over.
             let head = crate::states::trusted_waiting(bucket, cell).await?;
@@ -1595,6 +1600,10 @@ mod full_ops {
             }
             if crosses && !named.is_some_and(|named| named.shared) {
                 return Err(Error::NotShared(cell));
+            }
+            #[cfg(madsim)]
+            {
+                authorized = named.is_some();
             }
             parent_head = head;
         }
@@ -1667,6 +1676,12 @@ mod full_ops {
         })
         .await?;
         if made {
+            #[cfg(madsim)]
+            if !authorized {
+                crate::buggify::violated(|| {
+                    format!("{child} made from dropped version {version} of {cell}")
+                });
+            }
             failpoint!("version::made");
         }
         Ok(left)

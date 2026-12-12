@@ -189,6 +189,8 @@ pub(super) async fn boot_embedded_with_vars(
         log::info!("cladefsd: retired {retired} references of ephemeral cells held no more");
     }
 
+    crate::versions::Versions::recover_on_boot(daemon);
+
     let opened_wals: Vec<(
         Option<String>,
         Option<std::path::PathBuf>,

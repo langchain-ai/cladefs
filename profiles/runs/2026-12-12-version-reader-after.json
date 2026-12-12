@@ -1,0 +1,103 @@
+{
+  "schema_version": 1,
+  "id": "2026-12-12-version-reader-after",
+  "recorded_at": "2026-12-12T15:26:42Z",
+  "kind": "microbench",
+  "title": "Named version fork and reader cost after reader sharing",
+  "tags": [
+    "version-reader",
+    "fork",
+    "after"
+  ],
+  "source": {
+    "commit": "fa265ca5b8d510df13e779dbf5dbbd82c1b28d4e",
+    "branch": "t3/version-retention-architecture",
+    "dirty": true,
+    "pr": 68,
+    "board_task": 17046,
+    "baseline_id": "2026-12-12-version-reader-before"
+  },
+  "environment": {
+    "host": "local-mac",
+    "arch": "arm64",
+    "os": "macOS",
+    "kernel": "27.2.0",
+    "cpu_model": "Apple M5 Pro",
+    "cpus": 15,
+    "filesystem": "APFS",
+    "isolated_bench": false,
+    "build_config": "bazel fastbuild"
+  },
+  "command": "cat profiles/version-reader-cost.rs >> crates/cladefsd/src/tests.rs\nbazel test --runs_per_test=5 --test_filter=measure_named_reader --test_env=CLADEFS_ISOLATED_NOCAPTURE=1 --test_output=all //crates/cladefsd:cladefsd_test",
+  "cases": [
+    {
+      "suite": "named-reader",
+      "name": "first-fork",
+      "parameters": {
+        "samples": 5,
+        "extents": 16,
+        "shards": 1
+      },
+      "metrics": [
+        {
+          "name": "median_latency",
+          "value": 20942,
+          "unit": "us",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "median_bucket_requests",
+          "value": 23,
+          "unit": "count",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "named-reader",
+      "name": "fork-with-open-reader",
+      "parameters": {
+        "samples": 40,
+        "extents": 16,
+        "shards": 1
+      },
+      "metrics": [
+        {
+          "name": "median_latency",
+          "value": 22813.5,
+          "unit": "us",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "median_bucket_requests",
+          "value": 13.0,
+          "unit": "count",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "named-reader",
+      "name": "additional-reader",
+      "parameters": {
+        "batch": 32,
+        "samples": 5
+      },
+      "metrics": [
+        {
+          "name": "inline_handle",
+          "value": 8,
+          "unit": "B",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "mean_bucket_requests",
+          "value": 5.0,
+          "unit": "count",
+          "direction": "lower_is_better"
+        }
+      ]
+    }
+  ],
+  "notes": "Run in a temporary archive of source.commit with the same benchmark appended from this PR. In-memory bucket, one synced 16-extent disk, synchronous fork_of_version, one first fork and eight forks with a reader held per run. Request deltas include concurrent cleanup. Handle size excludes heap, shared map and allocator overhead. Bazel ran trials concurrently on a busy machine. Timings do not estimate production RPC latency."
+}

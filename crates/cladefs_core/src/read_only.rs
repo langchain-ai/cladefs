@@ -112,7 +112,7 @@ impl PinLease {
 /// extents can page in through [`crate::bucket::HostFetcher`] without any local cell directory.
 pub(crate) struct BucketSnapshot {
     cell: CellId,
-    state: State,
+    state: Arc<State>,
     keys: Arc<Ring>,
     /// Local monotonic deadline for the active GC pin (`None` only for empty root cells with no
     /// segments or origin).
@@ -342,6 +342,269 @@ impl Drop for PinKeeper {
     }
 }
 
+/// A named cut has one recovered extent map, one private arena and a
+/// non-expiring reference. The extent cache can retain metadata after the
+/// last reader closes, but never owns the reference.
+pub struct VersionReader {
+    reader: ReadOnlyCell,
+    source: local_cell::upload::VersionSource,
+    public: std::collections::BTreeSet<u64>,
+}
+
+impl std::ops::Deref for VersionReader {
+    type Target = ReadOnlyCell;
+    fn deref(&self) -> &Self::Target {
+        &self.reader
+    }
+}
+
+impl VersionReader {
+    /// The caller published protection and revalidated this trusted head.
+    pub async fn recover(
+        host: Arc<crate::Host>,
+        bucket: Arc<RoutedBucket>,
+        cell: CellId,
+        version: u64,
+        head: bucket_cell::layout::Head,
+        cache: Option<Arc<bucket_cell::cache::Cache>>,
+        protection: Arc<dyn Send + Sync>,
+    ) -> Result<Self, Error> {
+        let kind = head.kind.ok_or(Errno::ENOENT)?;
+        let runtime = crate::bucket::runtime_on(&host).map_err(failure_err)?;
+        let (source, ring) = local_cell::upload::VersionSource::recover(
+            bucket.clone(),
+            cell,
+            head,
+            version,
+            &runtime,
+            protection,
+        )
+        .await
+        .map_err(failure_err)?;
+        if let Some(decoded) = bucket.decoded() {
+            decoded.track_version(source.state());
+        }
+        let keys = runtime.keys.ring.hold(ring.clone());
+        let halt =
+            Halt::new_on(&host, std::path::Path::new(&format!("version:{cell}/{version}")), cell);
+        // Pair registration with forget_on and on_kms_revoked_on, as in ReadOnlyCell::open.
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if ring.is_revoked() || crate::bucket::is_forgotten_on(&host, cell) {
+            return Err(Errno::EACCES.into());
+        }
+        let fetcher =
+            crate::bucket::HostFetcher::new_on(&host, bucket, cache).map_err(failure_err)?;
+        let public = match crate::host_cell::version_made_of_on(&host, cell, version) {
+            Some(path) => host_fs::blocking_async(|| crate::cell_dir::public_cells(&path)).await?,
+            None => Default::default(),
+        };
+        let state = source.state().clone();
+        let used = state
+            .extents
+            .values()
+            .try_fold(0u64, |n, loc| n.checked_add(loc.len))
+            .ok_or(Errno::EIO)?;
+        let capacity =
+            state.capacity.unwrap_or(used).max(used).max(u64::from(crate::OpenCell::BLOCK_SIZE));
+        let arena = Some(Arena::new_on(&host).map_err(Error::new)?);
+        let snapshot = Arc::new(BucketSnapshot {
+            cell,
+            state,
+            keys: ring,
+            pin_lease: None,
+            pin_lost: AtomicBool::new(false),
+        });
+        let reader = ReadOnlyCell {
+            host,
+            kind,
+            capacity,
+            used,
+            snapshot,
+            arena,
+            fetcher,
+            _keys: keys,
+            pin: None,
+            dax: CellMutex::new("version dax", None),
+            changes: CellMutex::new("version window changes", WindowChanges::default()),
+            halt,
+        };
+        reader.check_live()?;
+        Ok(Self { reader, source, public })
+    }
+
+    pub fn origin(&self) -> bucket_cell::layout::Origin {
+        self.source.origin()
+    }
+
+    pub async fn read_uncached(
+        &self,
+        extent: ExtentId,
+        offset: u64,
+        data: &mut [u8],
+    ) -> Result<()> {
+        self.check_live()?;
+        let location = self.snapshot.state.extents.get(&extent).ok_or(Errno::ENOENT)?;
+        let len = data.len() as u64;
+        if offset.checked_add(len).is_none_or(|end| end > MAX_EXTENT) {
+            return Err(Errno::EINVAL);
+        }
+        stats::add(Counter::Reads, 1);
+        stats::add(Counter::ReadBytes, len);
+        stats::add(Counter::ReadStoredBytes, len);
+        let count = location.len.saturating_sub(offset).min(len);
+        if count > 0 {
+            let read = self
+                .fetcher
+                .read_chunks(extent, location.clone(), offset, count)
+                .await
+                .map_err(|err| crate::bucket::errno(&err).unwrap_or(Errno::EIO))?;
+            if read.copy_into(&mut data[..count as usize]) != count as usize {
+                return Err(Errno::EIO);
+            }
+        }
+        data[count as usize..].fill(0);
+        self.check_live()
+    }
+
+    pub async fn extent_for_list(
+        &self,
+        extent: ExtentId,
+        offset: u64,
+        len: u64,
+    ) -> Result<(Arc<CachedExtent>, u64)> {
+        self.check_live()?;
+        let extent_len = self.extent_len(extent).ok_or(Errno::ENOENT)?;
+        let unit = crate::dax::map_unit();
+        let end = offset.checked_add(len).ok_or(Errno::EINVAL)?;
+        if !offset.is_multiple_of(unit) {
+            return Err(Errno::EINVAL);
+        }
+        let cached = self.cached(extent, extent_len).await?;
+        self.check_live()?;
+        Ok((cached, end.min(extent_len.next_multiple_of(unit)).saturating_sub(offset)))
+    }
+
+    pub(crate) fn extents(&self) -> impl ExactSizeIterator<Item = (ExtentId, u64)> + '_ {
+        self.snapshot.state.extents.iter().map(|(extent, loc)| (*extent, loc.len))
+    }
+
+    fn base(&self, path: &std::path::Path) -> Result<crate::host_cell::ChildBase, Error> {
+        self.check_live()?;
+        Ok(crate::host_cell::ChildBase {
+            capacity: self.capacity,
+            kind: self.kind(),
+            url: crate::host_cell::bucket_for_on(&self.host, path).map_err(Error::new)?,
+        })
+    }
+
+    fn child(cell: CellId) -> bucket_cell::layout::Child {
+        bucket_cell::layout::Child {
+            cell,
+            owner: node_local::sim_random_u64().unwrap_or_else(rand::random),
+        }
+    }
+
+    pub async fn fork_local(
+        &self,
+        path: &std::path::Path,
+        (cell, token): (CellId, Option<u64>),
+        opening: crate::Opening,
+    ) -> Result<crate::OpenCell, Error> {
+        let child = Self::child(cell);
+        let base = self.base(path)?;
+        let fork = self.source.local_fork(child).await?;
+        let opened = Box::pin(crate::host_cell::fork_local_with_on(
+            &self.host,
+            base,
+            (path, child, token),
+            |m| crate::cell_dir::inherit_version(&self.public, m),
+            opening.keeping.clone(),
+            fork,
+        ))
+        .await?;
+        Box::pin(crate::OpenCell::new(path, opened, opening)).await
+    }
+
+    pub async fn fork_into(&self, path: &std::path::Path, cell: CellId) -> Result<(), Error> {
+        crate::host_cell::fork_with_on(
+            &self.host,
+            self.base(path)?,
+            crate::host_cell::ForkSource::Named(&self.source),
+            path,
+            Self::child(cell),
+            |m| crate::cell_dir::inherit_version(&self.public, m),
+            |child, keys| self.source.forked(child, keys),
+        )
+        .await
+    }
+
+    pub async fn fork(&self, path: &std::path::Path, tenant: u64) -> Result<CellId, Error> {
+        let cell = crate::host_cell::new_cell(self.source.bucket(), tenant).await?;
+        self.fork_into(path, cell).await?;
+        Ok(cell)
+    }
+
+    pub fn retire(&self) {
+        self.halt.halt(|| "version reader incarnation decommissioned".to_owned());
+    }
+
+    pub(crate) fn source(&self) -> &local_cell::upload::VersionSource {
+        &self.source
+    }
+
+    pub fn warm_base(self: &Arc<Self>) -> bool {
+        if self.check_live().is_err() {
+            return false;
+        }
+        self.host.hydrator().warm_named(self.clone(), &self.fetcher)
+    }
+
+    pub fn prefetch_forks_prediction(self: &Arc<Self>, tenant: u64) {
+        if self.check_live().is_ok() && self.fetcher.keeps_parts() {
+            crate::evidence::prefetch_named(
+                &self.host,
+                self.clone(),
+                tenant,
+                self.snapshot.keys.clone(),
+                self.fetcher.clone(),
+            );
+        }
+    }
+
+    pub async fn fork_ephemeral_in(
+        &self,
+        dir: &std::path::Path,
+        tenant: u64,
+    ) -> Result<(CellId, std::path::PathBuf), Error> {
+        let cell = crate::host_cell::new_cell(self.source.bucket(), tenant).await?;
+        let path = dir.join(base32_id::Padded(cell.id).to_string());
+        self.ephemeral_to(&path, cell).await?;
+        Ok((cell, path))
+    }
+
+    pub async fn fork_ephemeral(
+        &self,
+        path: &std::path::Path,
+        tenant: u64,
+    ) -> Result<CellId, Error> {
+        let cell = crate::host_cell::new_cell(self.source.bucket(), tenant).await?;
+        self.ephemeral_to(path, cell).await?;
+        Ok(cell)
+    }
+
+    async fn ephemeral_to(&self, path: &std::path::Path, cell: CellId) -> Result<(), Error> {
+        crate::host_cell::fork_ephemeral_from(
+            &self.host,
+            self.base(path)?,
+            &self.source,
+            path,
+            Self::child(cell),
+            |m| crate::cell_dir::inherit_version(&self.public, m),
+        )
+        .await
+    }
+}
+
 /// A pure in-memory read-only snapshot of a cell's latest uploaded bucket state (board 16957).
 pub struct ReadOnlyCell {
     pub host: Arc<crate::Host>,
@@ -557,7 +820,7 @@ impl ReadOnlyCell {
             let capacity = recovered.state.capacity.unwrap_or(used).max(used).max(min_cap);
             let snapshot = Arc::new(BucketSnapshot {
                 cell,
-                state: recovered.state,
+                state: Arc::new(recovered.state),
                 keys: ring,
                 pin_lease,
                 pin_lost: AtomicBool::new(false),

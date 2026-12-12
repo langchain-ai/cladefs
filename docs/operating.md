@@ -970,13 +970,23 @@ Reads fetch lazily from the bucket and part cache.
 
 ### 3. Remote 9P2000.L and NFSv4 exports (`[serve_9p]`, `[serve_nfs]`)
 
-Expose a `CELL_KIND_DISK` cell (live writable, live read-only, or an immutable version via a
-temporary ephemeral fork) over 9P2000.L (`Serve9p` / `Stop9p` / `List9pExports`) or NFSv4
+Expose a `CELL_KIND_DISK` cell (live writable, live read-only, or an immutable version)
+over 9P2000.L (`Serve9p` / `Stop9p` / `List9pExports`) or NFSv4
 (`ServeNfs` / `StopNfs` / `ListNfsExports`) through sandboxed in-process `unkernel` Wasm/Linux
 workers sharing the daemon's DAX page cache. Configure `[serve_9p]` / `[serve_nfs]` (`enabled =
 true`, `listen`, optional mTLS `tls_dir`, guest binary, `kernel`/`initrd`, `max_connections`,
 `threads`). Helper CLI commands: `cladefsctl serve-9p|stop-9p|list-9p|mount-9p` and
 `serve-nfs|stop-nfs|list-nfs|mount-nfs`.
+
+A named version is always read-only. Mounts, 9P and NFS exports share one
+[version reader](design/version-readers.md) per host. Dropping the name
+prevents new opens. Existing readers can still fetch untouched blocks,
+including after a bucket outage. Their references appear in
+`ListEphemeralHosts` under the reader incarnation logged by the daemon.
+The daemon retires old readers at restart. If its disk is permanently
+lost, verify that the old host has stopped before using
+`DecommissionHost` for that incarnation. A network timeout alone is
+insufficient.
 
 ### 4. SQLite loadable extension (`libsqlite_cladefs_ext.so`)
 

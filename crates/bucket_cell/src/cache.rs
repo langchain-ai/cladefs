@@ -35,7 +35,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -278,8 +278,6 @@ pub struct Cache {
     shards: Vec<Shard>,
     /// Total budget across all shards (`u64::MAX` when governed by disk headroom alone).
     total_budget: u64,
-    /// Round-robin cursor for selecting a healthy shard's `versions` directory.
-    versions_rr: AtomicUsize,
     /// Striped per-key locks held across `Cache::adopt`'s mark/rename/drop/settle sequence and
     /// `Cache::settle_superseding`'s check/unmark sequence so concurrent settlement cannot unlink
     /// a fresh adoption's marker before superseded peer copies are dropped (review 354 #2082).
@@ -366,7 +364,7 @@ struct Shard {
     /// part of it waits for rather than being dropped ([`Shard::tail_settled`], board 16982).
     settled: Condvar,
     /// cladefs: beside its files, on their filesystem, the cells at versions its host opens of its
-    /// own ([`Cache::versions`], board 6589).
+    /// own (legacy cleanup, board 6589).
     versions: PathBuf,
     /// cladefs: beside its files, the keys of objects it adopted while other shards held earlier
     /// copies of them ([`SUPERSEDING`]): what makes those copies' removal outlive a restart.
@@ -768,7 +766,7 @@ impl Index {
 const FILES: &str = "cladefs-parts";
 
 /// cladefs: where, under the directory it is given, the cells at versions its host opens of its
-/// own are ([`Cache::versions`]).
+/// own are (legacy cleanup).
 const VERSIONS: &str = "cladefs-versions";
 
 /// cladefs: where, under the directory it is given, a shard marks each key it adopted an object at
@@ -913,7 +911,7 @@ impl Shard {
         // hold nothing of their own.
         match host_fs::remove_dir_all(&versions) {
             Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
-            _ => host_fs::create_dir(&versions)?,
+            _ => {}
         }
         let files = Files::new_on(host, parts_dir)?;
         let disk = files.disk();
@@ -1005,7 +1003,7 @@ impl Shard {
         let disk_id = load_or_create_disk_id(&self.root)?;
         match host_fs::remove_dir_all(&self.versions) {
             Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
-            _ => host_fs::create_dir(&self.versions)?,
+            _ => {}
         }
         bypassed(&self.files.dir)?;
         let disk = HostDisk::of_disks(&self.disks, &self.files.dir)?;
@@ -1970,7 +1968,7 @@ impl Cache {
     /// and what the disk governor leaves it, once it says ([`Cache::set_limit`]): what an earlier
     /// one kept, read from its files, those that fail their checks removed, then evicted, those
     /// read least recently first, as far as `budget` needs; and its directory of cells at versions
-    /// emptied ([`Cache::versions`]). Fails while another cache has the directory.
+    /// emptied (legacy cleanup). Fails while another cache has the directory.
     pub fn open_on(host: &crate::Host, dir: &Path, budget: u64) -> io::Result<Self> {
         Self::open_all_on(host, &[dir.to_owned()], budget)
     }
@@ -2063,12 +2061,7 @@ impl Cache {
                 })
                 .collect();
         let budgets = apportion(budget, &weights);
-        let cache = Self {
-            shards,
-            total_budget: budget,
-            versions_rr: AtomicUsize::new(0),
-            marker_locks: new_marker_locks(),
-        };
+        let cache = Self { shards, total_budget: budget, marker_locks: new_marker_locks() };
         cache.drop_superseded_found()?;
         // If any shard booted offline, its `superseding/` directory could not be scanned at
         // startup; drop pre-boot cached objects on the online shards rather than risk serving
@@ -2515,30 +2508,6 @@ impl Cache {
     /// Human-readable display of the cache's shard directories (`:`-separated when multiple).
     pub fn dirs_display(&self) -> String {
         self.shards.iter().map(|s| s.files.dir.display().to_string()).collect::<Vec<_>>().join(":")
-    }
-
-    /// cladefs: a directory, on the filesystem of one of the cache's healthy shards, for cells at
-    /// versions the host opens of its own, to fork them (board 6589): as every cell the cache
-    /// serves, they must sit on a shard's filesystem (TASK-359). Spread round-robin across healthy
-    /// shards so temporary version dirs share JBOD IOPS.
-    pub fn versions(&self) -> &Path {
-        if self.shards.len() == 1 {
-            return &self.shards[0].versions;
-        }
-        let start = self.versions_rr.fetch_add(1, Ordering::Relaxed) % self.shards.len();
-        for offset in 0..self.shards.len() {
-            let shard = &self.shards[(start + offset) % self.shards.len()];
-            if shard.is_initialized() && shard.health.is_online() {
-                return &shard.versions;
-            }
-        }
-        for offset in 0..self.shards.len() {
-            let shard = &self.shards[(start + offset) % self.shards.len()];
-            if shard.is_initialized() {
-                return &shard.versions;
-            }
-        }
-        &self.shards[start].versions
     }
 
     /// The tail of the object at `key`, if it is kept on any shard, checked against its CRCs: one

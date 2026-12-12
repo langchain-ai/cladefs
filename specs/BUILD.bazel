@@ -19,6 +19,7 @@ _SPECS = [
     "placed-parts",
     "promote",
     "reader-pins",
+    "version-readers",
     "wal",
 ]
 

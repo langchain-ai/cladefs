@@ -361,3 +361,91 @@ impl Device for OpenCellDevice {
         self.cell.access().may_write().is_err()
     }
 }
+
+/// A block image can outlive the request opening it. Keep the protected
+/// reader until the last device and asynchronous block request are gone.
+pub struct VersionDevice {
+    reader: Arc<cladefs_core::read_only::VersionReader>,
+    allocator: TransferBudget,
+    blocks: u64,
+    cached: bool,
+}
+
+impl VersionDevice {
+    pub fn new(
+        reader: Arc<cladefs_core::read_only::VersionReader>,
+        cached: bool,
+    ) -> Result<Self, Error> {
+        let unit = OpenCell::BLOCK_SIZE;
+        let blocks = reader.info()?.capacity / u64::from(unit);
+        Ok(Self {
+            reader,
+            allocator: TransferBudget::new(unit as usize, TRANSFER_BUDGET),
+            blocks,
+            cached,
+        })
+    }
+}
+
+#[async_trait]
+impl Device for VersionDevice {
+    fn allocate_buffer(&self, size: usize) -> BufferFuture<'_> {
+        self.allocator.allocate_buffer(size)
+    }
+    fn block_size(&self) -> u32 {
+        OpenCell::BLOCK_SIZE
+    }
+    fn block_count(&self) -> u64 {
+        self.blocks
+    }
+    fn cell(&self) -> u64 {
+        self.reader.cell().id
+    }
+    fn is_read_only(&self) -> bool {
+        true
+    }
+    async fn next_sequence(&self) -> Result<u64, Error> {
+        Ok(self.reader.info()?.next_sequence)
+    }
+    async fn root(&self) -> Result<Vec<u8>, Error> {
+        Ok(self.reader.root()?)
+    }
+    async fn read(
+        &self,
+        extent: ExtentId,
+        offset: u64,
+        mut buffer: MutableBufferRef<'_>,
+    ) -> Result<(), Error> {
+        let bytes = buffer.as_mut_slice();
+        let result = if self.cached {
+            self.reader.read(extent, offset, &mut [VolatileSliceMut::from(bytes)]).await
+        } else {
+            self.reader.read_uncached(extent, offset, bytes).await
+        };
+        match result {
+            Err(Errno::ENOENT) => Err(NoExtent(extent).into()),
+            other => other.map_err(Error::new),
+        }
+    }
+    async fn write_with_opts(
+        &self,
+        _: ExtentId,
+        _: u64,
+        _: BufferRef<'_>,
+        _: WriteOptions<'_>,
+    ) -> Result<(), Error> {
+        Err(Errno::EROFS.into())
+    }
+    async fn free(&self, _: ExtentId) -> Result<(), Error> {
+        Err(Errno::EROFS.into())
+    }
+    async fn commit_root(&self, _: &[u8]) -> Result<(), Error> {
+        Err(Errno::EROFS.into())
+    }
+    async fn close(&self) -> Result<(), Error> {
+        Ok(())
+    }
+    async fn flush(&self) -> Result<(), Error> {
+        Ok(())
+    }
+}

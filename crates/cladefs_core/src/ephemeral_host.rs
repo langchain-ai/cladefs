@@ -229,6 +229,104 @@ pub fn host_on(host_ctx: &crate::Host) -> Result<Arc<Host>, crate::Errno> {
 
 const CELLS: &str = "cells";
 const ACCEPTED: &str = "accepted";
+/// Exclusive ownership of the daemon's reader incarnation. It is separate
+/// from the incarnation used by durable ephemeral cells, which survive restart.
+pub struct Readers {
+    pub incarnation: u64,
+    path: Option<PathBuf>,
+    primary: Option<u64>,
+    _lock: Option<aio::Flock>,
+}
+
+impl Host {
+    pub fn readers_dir(&self) -> PathBuf {
+        self.dir.join("readers")
+    }
+}
+
+impl Readers {
+    pub async fn open(
+        dir: Option<PathBuf>,
+        bucket: &bucket_cell::object_bucket::RoutedBucket,
+        primary: Option<u64>,
+    ) -> Result<Self, Error> {
+        let mut readers = Self::locked(dir, primary).await?;
+        readers.replace(bucket).await?;
+        Ok(readers)
+    }
+
+    async fn locked(dir: Option<PathBuf>, primary: Option<u64>) -> Result<Self, Error> {
+        let (path, lock, old) = if let Some(dir) = dir {
+            aio::create_dir_all_durably(&dir).await?;
+            let lock = aio::Flock::try_lock(aio::File::open(&dir).await?).await?;
+            let path = dir.join(INCARNATION);
+            let old = read_bounded::<u64>(&path, MAX_FIXED_RECORD_BYTES).await?;
+            if old.is_some_and(|v| v % 2 == 0 || Some(v) == primary) {
+                bail!("invalid previous reader incarnation in {}", path.display());
+            }
+            (Some(path), Some(lock), old)
+        } else {
+            // With no persistent identity a lost host needs operator retirement.
+            (None, None, None)
+        };
+        Ok(Self { incarnation: old.unwrap_or(0), path, primary, _lock: lock })
+    }
+
+    /// Retire a journal on a disk used by a previous boot. It can safely
+    /// reappear after a crash during unlink, since retirement is idempotent.
+    pub async fn retire_at(
+        dir: &Path,
+        bucket: &bucket_cell::object_bucket::RoutedBucket,
+        primary: Option<u64>,
+    ) -> Result<(), Error> {
+        let old = Self::locked(Some(dir.to_owned()), primary).await?;
+        if old.incarnation != 0 {
+            old.retire(bucket).await?;
+            aio::remove_file(dir.join(INCARNATION)).await?;
+            aio::sync_dir(dir).await?;
+        }
+        Ok(())
+    }
+
+    async fn retire(&self, bucket: &bucket_cell::object_bucket::RoutedBucket) -> Result<(), Error> {
+        let old = self.incarnation;
+        if old != 0 {
+            let buckets = bucket.ephemeral_buckets().await?;
+            loop {
+                let done = bucket_cell::lifecycle::decommission(bucket, &buckets, old, 256).await?;
+                if done.left == 0 {
+                    break;
+                }
+                if done.retired == 0 {
+                    bail!("reader retirement made no progress");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Exclusive ownership is required, including all outstanding publications
+    /// and releases. Keep the directory locked while replacing the durable ID.
+    pub async fn replace(
+        &mut self,
+        bucket: &bucket_cell::object_bucket::RoutedBucket,
+    ) -> Result<(), Error> {
+        self.retire(bucket).await?;
+        let old = self.incarnation;
+        let next = loop {
+            let id = node_local::sim_random_u64().unwrap_or_else(rand::random) | 1;
+            if Some(id) != self.primary && id != old {
+                break id;
+            }
+        };
+        if let Some(path) = &self.path {
+            write_durably(path, &encode_bounded(&next, MAX_FIXED_RECORD_BYTES)?).await?;
+        }
+        self.incarnation = next;
+        Ok(())
+    }
+}
+
 const INCARNATION: &str = "incarnation";
 
 impl Host {

@@ -1983,8 +1983,7 @@ impl Cladefsd for Control {
         if version != 0 {
             // cladefs: made on the host, in its canonical directory, opened on the version's state
             // as the host holds it, sized and placed as asked, its fork's protocol in the background
-            // (board 16305, doc-33 "Cells made off the bucket path"): the call writes nothing to the
-            // bucket.
+            // (board 16305). The first reader publishes protection before the child can use it.
             let disk = pool.pick_disk().map_err(status)?;
             let of_version = (of, version, explicit_tenant);
             let into = (&disk, dest_tenant);
@@ -2317,7 +2316,10 @@ impl Cladefsd for Control {
             // the daemon has no incarnation to be.
             let own = cladefs_core::ephemeral_host::host_on(&self.daemon.host)
                 .is_ok_and(|host| host.incarnation() == incarnation);
-            if incarnation % 2 == 0 || own {
+            if incarnation % 2 == 0
+                || own
+                || self.daemon.versions.incarnation() == Some(incarnation)
+            {
                 log::warn!(
                     "cladefsd: decommissioning host {said}: refused, no host's to decommission"
                 );

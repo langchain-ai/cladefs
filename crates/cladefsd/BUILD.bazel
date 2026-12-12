@@ -116,3 +116,32 @@ cladefs_rust_test(
     timeout = "long",
     deps = all_crate_deps(normal_dev = True) + ["//crates/fault_injection"],
 )
+
+# Real TCP clients against both V8 guests. See gpl/README.md for the two
+# aarch64 server binaries built separately with --config=musl-aarch64.
+cladefs_rust_test(
+    name = "version_exports_test",
+    size = "large",
+    aliases = _DAEMON_ALIASES,
+    args = [
+        "--ignored",
+        "--exact",
+        "tests::guest_exports::read_after_drop",
+        "--nocapture",
+    ],
+    compile_data = ["//crates/unkernel_host:test_support/dirty.rs"],
+    crate = ":cladefsd_for_test",
+    crate_features = ["failpoints", "testing", "tests-kms"],
+    data = [
+        "//gpl:unkernel-base",
+        "//gpl:vmlinux-dax-file",
+    ],
+    env = {
+        "CLADEFS_EXPORT_INITRD": "$(rootpath //gpl:unkernel-base)",
+        "CLADEFS_EXPORT_KERNEL": "$(rootpath //gpl:vmlinux-dax-file)",
+    },
+    proc_macro_deps = all_crate_deps(proc_macro_dev = True),
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:linux"],
+    deps = all_crate_deps(normal_dev = True) + ["//crates/fault_injection"],
+)

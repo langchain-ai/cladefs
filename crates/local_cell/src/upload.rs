@@ -810,6 +810,7 @@ pub struct LocalFork {
     /// Optional RAII guard dropped once the child's background fork protocol completes (whether
     /// `Ok` or `Err`) or if the [`LocalFork`] is discarded before starting (board 16541: releases
     /// a live fork's scratch version into the parent uploader's background drop queue).
+    protection: Option<Arc<dyn Send + Sync>>,
     release: Option<ScratchVersionHold>,
 }
 
@@ -1633,7 +1634,9 @@ pub(crate) struct Shared<D: Dir, B: bucket_cell::Bucket = RoutedBucket> {
     /// its writer will say once it holds the head ([`Uploader::forked_from`], board 16305).
     unborn_fork: std::sync::OnceLock<Forked>,
     /// cladefs: the version the cell is at, if it is one (TASK-476).
-    at_version: std::sync::OnceLock<AtVersion>,
+    at_version: std::sync::OnceLock<Arc<AtVersion>>,
+    // On a failed provisional fork the local child can still have reads in flight.
+    parent_hold: std::sync::OnceLock<crate::takings::ParentHold>,
     progress: Mutex<Progress>,
     /// Notified as the progress changes: what waits for uploads listens to it, blocking or not
     /// (TASK-43.6).
@@ -1841,6 +1844,224 @@ struct AtVersion {
     /// in the bucket (either loaded directly during `version()` recovery or ensured by an earlier
     /// fork; board 15702).
     checkpointed: std::sync::atomic::AtomicBool,
+}
+
+/// Immutable state shared by a named reader and all forks of its cut. The holder
+/// protects the origin independently of the name while a fork is provisional.
+pub struct VersionSource {
+    at: Arc<AtVersion>,
+    bucket: Arc<RoutedBucket>,
+    keys: keys::Host,
+    spawn: Spawn,
+    protection: Option<Arc<dyn Send + Sync>>,
+}
+
+impl AtVersion {
+    async fn recover<B: bucket_cell::Bucket>(
+        bucket: &Arc<B>,
+        cell: CellId,
+        head: Head,
+        id: u64,
+        host: &keys::Host,
+    ) -> Result<(Arc<Self>, Recovered, Arc<Ring>), Failure> {
+        let Some(version) = head.version(id).copied() else {
+            return Err(Failure::VersionDropped);
+        };
+        let origin = Origin { parent: cell, at: version.at, epoch: version.epoch };
+        let cell_keys = CellKeys::of(cell, &head, host.kms.clone());
+        let keys = keys::ring(&**bucket, &cell_keys, cell, &head, true).await?;
+        let recovering = bucket_cell::recovery::recover_version_with_head(
+            &**bucket,
+            cell,
+            Some(&head),
+            version.at,
+            &keys,
+        );
+        let (recovered, exact_checkpoint) = recovering.await?;
+        // cladefs: its cell's open segment, which nothing writes, encrypted as every cell's is
+        // (TASK-411.28); its forks' checkpoints sealed under its cell's.
+        let sealing = keys.clone();
+        let keys = keys.for_version(cell);
+        let state = (recovered.layer.clone()).unwrap_or_else(|| Arc::new(recovered.state.clone()));
+        let at_version = AtVersion {
+            origin,
+            version: id,
+            sealing: std::sync::Mutex::new(sealing),
+            state,
+            checkpointed: std::sync::atomic::AtomicBool::new(exact_checkpoint),
+        };
+
+        Ok((Arc::new(at_version), recovered, keys))
+    }
+}
+
+impl VersionSource {
+    pub async fn recover(
+        bucket: Arc<RoutedBucket>,
+        cell: CellId,
+        head: Head,
+        id: u64,
+        runtime: &Runtime,
+        protection: Arc<dyn Send + Sync>,
+    ) -> Result<(Self, Arc<Ring>), Failure> {
+        let (at, _, ring) = AtVersion::recover(&bucket, cell, head, id, &runtime.keys).await?;
+        let handle = runtime.handle.clone();
+        let spawn: Spawn = Arc::new(move |future| {
+            handle.spawn(future);
+        });
+        Ok((
+            Self { at, bucket, keys: runtime.keys.clone(), spawn, protection: Some(protection) },
+            ring,
+        ))
+    }
+
+    pub fn state(&self) -> &Arc<bucket_cell::State> {
+        &self.at.state
+    }
+    pub fn origin(&self) -> Origin {
+        self.at.origin
+    }
+    pub fn version(&self) -> u64 {
+        self.at.version
+    }
+    pub fn bucket(&self) -> &Arc<RoutedBucket> {
+        &self.bucket
+    }
+
+    pub async fn forked(
+        &self,
+        child: Child,
+        mut inheriting: keys::Inheriting,
+    ) -> Result<(), Failure> {
+        failing!("upload::forked");
+        let at = &self.at;
+        let sealing = at.sealing.lock().unwrap().clone();
+        let keys = keys::Parents::Held(&sealing);
+        let hint = if at.checkpointed.load(std::sync::atomic::Ordering::Acquire) {
+            lifecycle::CheckpointHint::Confirmed
+        } else {
+            lifecycle::CheckpointHint::State(&at.state)
+        };
+        let forking = lifecycle::fork_version_keyed_with(
+            &*self.bucket,
+            child.cell,
+            at.version,
+            at.origin,
+            (child.owner, Some(&mut inheriting)),
+            keys,
+            hint,
+        );
+        match forking.await {
+            Err(bucket_cell::Error::Deleted) => return Err(Failure::VersionDropped),
+            Err(err) => return Err(err.into()),
+            Ok(()) => {}
+        }
+        at.checkpointed.store(true, std::sync::atomic::Ordering::Release);
+        inheriting.made();
+        mirror_wanted(&self.spawn, &self.bucket, child.cell, at.origin);
+        Ok(())
+    }
+
+    pub async fn local_fork(&self, child: Child) -> Result<LocalFork, Failure> {
+        failing!("upload::forked");
+        let at = &self.at;
+        let inheriting = self.inheriting(child).await?;
+        let sealing = at.sealing.lock().unwrap().clone();
+        let checkpointed = at.checkpointed.load(std::sync::atomic::Ordering::Acquire);
+        lifecycle::check_fork_root_storage(
+            &*self.bucket,
+            child.cell,
+            at.version,
+            at.origin,
+            keys::Parents::Held(&sealing),
+            lifecycle::CheckpointHint::State(&at.state),
+        )
+        .await?;
+        let (saved, spawn, bucket) = (at.clone(), self.spawn.clone(), self.bucket.clone());
+        let made = Box::new(move || {
+            saved.checkpointed.store(true, std::sync::atomic::Ordering::Release);
+            mirror_wanted(&spawn, &bucket, child.cell, saved.origin);
+        });
+        Ok(LocalFork {
+            child,
+            version: at.version,
+            origin: at.origin,
+            state: at.state.clone(),
+            sealing,
+            checkpointed,
+            inheriting,
+            made,
+            protection: self.protection.clone(),
+            release: None,
+        })
+    }
+
+    pub async fn forked_ephemeral(
+        &self,
+        child: Child,
+        mut inheriting: keys::Inheriting,
+        incarnation: u64,
+    ) -> Result<(crate::LocalCheckpoint, Arc<Ring>), Failure> {
+        failing!("upload::forked_ephemeral");
+        let at = &self.at;
+        // What it gives, before anything of the fork is made: refused, it makes nothing (board
+        // 14744).
+        let given = inheriting.spend()?;
+        let sealing = at.sealing.lock().unwrap().clone();
+        let hint = if at.checkpointed.load(std::sync::atomic::Ordering::Acquire) {
+            lifecycle::CheckpointHint::Confirmed
+        } else {
+            lifecycle::CheckpointHint::State(&at.state)
+        };
+        let forking = lifecycle::fork_ephemeral_with(
+            &*self.bucket,
+            child.cell,
+            at.version,
+            at.origin,
+            (incarnation, keys::Parents::Held(&sealing)),
+            hint,
+        );
+        match forking.await {
+            Err(bucket_cell::Error::Deleted) => return Err(Failure::VersionDropped),
+            Err(err) => return Err(err.into()),
+            Ok(()) => {}
+        }
+        at.checkpointed.store(true, std::sync::atomic::Ordering::Release);
+        let (deks, inherited) = given.deks.unwrap_or_default();
+        let keys = EphemeralKeys { owner: child.owner, kek: given.kek, deks, inherited };
+        // Its head, below, holds the KEK given.
+        inheriting.left(keys.kek.as_slice());
+        inheriting.made();
+        let mut head = Head::of(bucket_cell::record::Made::Clone(at.origin), child.owner);
+        head.keks.extend(keys.kek.clone());
+        (head.deks, head.inherited) = (keys.deks.clone(), keys.inherited.clone());
+        let cell_keys = CellKeys::fresh(child.cell, &head, self.keys.kms.clone());
+        let ring = keys::ring(&*self.bucket, &cell_keys, child.cell, &head, true).await?;
+        let parent = crate::Parent {
+            cell: at.origin.parent,
+            version: at.version,
+            at: at.origin.at,
+            epoch: at.origin.epoch,
+        };
+        let dir_format = crate::layout::format_for_storage(self.bucket.ratchet().storage());
+        let checkpoint = crate::LocalCheckpoint::fork(
+            parent,
+            &at.state,
+            crate::layout::versioned_as(&keys, dir_format),
+        );
+        Ok((checkpoint, ring))
+    }
+
+    pub async fn inheriting(&self, child: Child) -> Result<keys::Inheriting, Failure> {
+        let source = self.at.sealing.lock().unwrap().clone();
+        let (inherited, fresh) =
+            keys::inheriting_from_bucket(&*self.bucket, &self.keys.kms, &source, child).await?;
+        let mut sealing = self.at.sealing.lock().unwrap();
+        if Arc::ptr_eq(&source, &sealing) {
+            *sealing = fresh;
+        }
+        Ok(inherited)
+    }
 }
 
 /// cladefs: what a commit stalled behind object storage waits for, said as it stalls: the bytes not
@@ -2103,38 +2324,8 @@ impl<D: Dir> Uploader<D> {
     /// a KEK from the host's pool, its DEK and those it inherits, rewrapped under that KEK
     /// (TASK-411.4). Failing, the fork fails, which its host deletes. It says what it left of the
     /// child's head to the child's cell's first opening here ([`Learned`], TASK-449).
-    pub async fn forked(
-        &self,
-        child: Child,
-        mut inheriting: keys::Inheriting,
-    ) -> Result<(), Failure> {
-        failing!("upload::forked");
-        let at = self.shared.at_version.get().expect("a fork is of a cell at a version");
-        let sealing = at.sealing.lock().unwrap().clone();
-        let keys = keys::Parents::Held(&sealing);
-        let hint = if at.checkpointed.load(std::sync::atomic::Ordering::Acquire) {
-            lifecycle::CheckpointHint::Confirmed
-        } else {
-            lifecycle::CheckpointHint::State(&at.state)
-        };
-        let forking = lifecycle::fork_version_keyed_with(
-            &*self.bucket,
-            child.cell,
-            at.version,
-            at.origin,
-            (child.owner, Some(&mut inheriting)),
-            keys,
-            hint,
-        );
-        match forking.await {
-            Err(bucket_cell::Error::Deleted) => return Err(Failure::VersionDropped),
-            Err(err) => return Err(err.into()),
-            Ok(()) => {}
-        }
-        at.checkpointed.store(true, std::sync::atomic::Ordering::Release);
-        inheriting.made();
-        mirror_wanted(&self.shared.spawn, &self.bucket, child.cell, at.origin);
-        Ok(())
+    pub async fn forked(&self, child: Child, inheriting: keys::Inheriting) -> Result<(), Failure> {
+        self.version_source().forked(child, inheriting).await
     }
 
     /// cladefs: a fork of the version the cell is at to `child`, made on this host, its child's
@@ -2143,29 +2334,7 @@ impl<D: Dir> Uploader<D> {
     /// what its head is given ([`Uploader::inheriting`]). Refused, as a fork is, before anything is
     /// made.
     pub async fn local_fork(&self, child: Child) -> Result<LocalFork, Failure> {
-        failing!("upload::forked");
-        let at = self.shared.at_version.get().expect("a fork is of a cell at a version");
-        let inheriting = self.inheriting(child).await?;
-        let sealing = at.sealing.lock().unwrap().clone();
-        let checkpointed = at.checkpointed.load(std::sync::atomic::Ordering::Acquire);
-        let (shared, bucket, origin) = (self.shared.clone(), self.bucket.clone(), at.origin);
-        let made = Box::new(move || {
-            if let Some(at) = shared.at_version.get() {
-                at.checkpointed.store(true, std::sync::atomic::Ordering::Release);
-            }
-            mirror_wanted(&shared.spawn, &bucket, child.cell, origin);
-        });
-        Ok(LocalFork {
-            child,
-            version: at.version,
-            origin,
-            state: at.state.clone(),
-            sealing,
-            checkpointed,
-            inheriting,
-            made,
-            release: None,
-        })
+        self.version_source().local_fork(child).await
     }
 
     /// cladefs: pins a live fork's scratch version `version` in `pending_drops.held` before the
@@ -2295,6 +2464,7 @@ impl<D: Dir> Uploader<D> {
             checkpointed: false,
             inheriting,
             made,
+            protection: None,
             release: Some(scratch),
         }))
     }
@@ -2357,57 +2527,10 @@ impl<D: Dir> Uploader<D> {
     pub async fn forked_ephemeral(
         &self,
         child: Child,
-        mut inheriting: keys::Inheriting,
+        inheriting: keys::Inheriting,
         incarnation: u64,
     ) -> Result<(crate::LocalCheckpoint, Arc<Ring>), Failure> {
-        failing!("upload::forked_ephemeral");
-        let at = self.shared.at_version.get().expect("a fork is of a cell at a version");
-        // What it gives, before anything of the fork is made: refused, it makes nothing (board
-        // 14744).
-        let given = inheriting.spend()?;
-        let sealing = at.sealing.lock().unwrap().clone();
-        let hint = if at.checkpointed.load(std::sync::atomic::Ordering::Acquire) {
-            lifecycle::CheckpointHint::Confirmed
-        } else {
-            lifecycle::CheckpointHint::State(&at.state)
-        };
-        let forking = lifecycle::fork_ephemeral_with(
-            &*self.bucket,
-            child.cell,
-            at.version,
-            at.origin,
-            (incarnation, keys::Parents::Held(&sealing)),
-            hint,
-        );
-        match forking.await {
-            Err(bucket_cell::Error::Deleted) => return Err(Failure::VersionDropped),
-            Err(err) => return Err(err.into()),
-            Ok(()) => {}
-        }
-        at.checkpointed.store(true, std::sync::atomic::Ordering::Release);
-        let (deks, inherited) = given.deks.unwrap_or_default();
-        let keys = EphemeralKeys { owner: child.owner, kek: given.kek, deks, inherited };
-        // Its head, below, holds the KEK given.
-        inheriting.left(keys.kek.as_slice());
-        inheriting.made();
-        let mut head = Head::of(bucket_cell::record::Made::Clone(at.origin), child.owner);
-        head.keks.extend(keys.kek.clone());
-        (head.deks, head.inherited) = (keys.deks.clone(), keys.inherited.clone());
-        let cell_keys = CellKeys::fresh(child.cell, &head, self.shared.keys.kms.clone());
-        let ring = keys::ring(&*self.bucket, &cell_keys, child.cell, &head, true).await?;
-        let parent = crate::Parent {
-            cell: at.origin.parent,
-            version: at.version,
-            at: at.origin.at,
-            epoch: at.origin.epoch,
-        };
-        let dir_format = crate::layout::format_for_storage(self.bucket.ratchet().storage());
-        let checkpoint = crate::LocalCheckpoint::fork(
-            parent,
-            &at.state,
-            crate::layout::versioned_as(&keys, dir_format),
-        );
-        Ok((checkpoint, ring))
+        self.version_source().forked_ephemeral(child, inheriting, incarnation).await
     }
 
     /// cladefs: what a fork of the cell to `child` gives its child, asked for before anything of
@@ -2416,18 +2539,21 @@ impl<D: Dir> Uploader<D> {
     /// Refused if the host's KMS last heard a tenant of theirs revoked or destroyed, or as the KMS
     /// refuses a KEK (`keys::inheriting`). No KMS call is made with the pool not empty.
     pub async fn inheriting(&self, child: Child) -> Result<keys::Inheriting, Failure> {
-        if let Some(at) = self.shared.at_version.get() {
-            let source = at.sealing.lock().unwrap().clone();
-            let (inherited, fresh) =
-                keys::inheriting_from_bucket(&*self.bucket, &self.shared.keys.kms, &source, child)
-                    .await?;
-            if !Arc::ptr_eq(&source, &fresh) {
-                *at.sealing.lock().unwrap() = fresh;
-            }
-            return Ok(inherited);
+        if self.shared.at_version.get().is_some() {
+            return self.version_source().inheriting(child).await;
         }
         let source = self.cell().keys();
         Ok(keys::inheriting(&self.shared.keys.kms, source, child).await?)
+    }
+
+    pub fn version_source(&self) -> VersionSource {
+        VersionSource {
+            at: self.shared.at_version.get().expect("a fork is of a cell at a version").clone(),
+            bucket: self.bucket.clone(),
+            keys: self.shared.keys.clone(),
+            spawn: self.shared.spawn.clone(),
+            protection: None,
+        }
     }
 
     /// Deletes `child` in object storage, a fork of the version the cell is at that
@@ -2963,6 +3089,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             unborn: Default::default(),
             unborn_fork: Default::default(),
             at_version: Default::default(),
+            parent_hold: Default::default(),
             progress: Mutex::new(Progress::default()),
             changed: Arc::new(Event::new()),
             wake: tokio::sync::Notify::new(),
@@ -5943,6 +6070,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             keys,
             state,
             layer: None,
+            parent_hold: None,
             token,
             initial_token: placement,
             published,
@@ -5983,7 +6111,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             inheriting,
             made,
             release,
+            protection,
         } = fork;
+        let parent_hold = protection.map(|hold| Arc::new(std::sync::Mutex::new(Some(hold))));
         if child.cell != cell {
             return Err(Failure::msg(format!(
                 "cell {cell} opened as a fork's child {}",
@@ -6030,6 +6160,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         let published = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let confirmed_token = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let making = {
+            let parent_hold = parent_hold.clone();
             let (bucket, head, token, published, confirmed_token) = (
                 bucket.clone(),
                 head.clone(),
@@ -6071,6 +6202,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 match forked {
                     Ok(held) => {
                         made();
+                        if let Some(hold) = parent_hold {
+                            hold.lock().unwrap().take();
+                        }
                         confirmed_token
                             .fetch_max(held.head.token, std::sync::atomic::Ordering::Release);
                         // Best-effort post-create raise: NEVER fail making after the fork head
@@ -6144,6 +6278,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             keys,
             state: base.state,
             layer: base.layer,
+            parent_hold,
             token,
             initial_token: placement,
             published,
@@ -6289,6 +6424,11 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         self.cell().wake_on_segment_written(self.segment_ready.clone());
         self.hold_ring(&keys);
         self.token.set(placement).expect("an uploader's writers take one placement's token");
+        // An Ordered opening can close, then a different uploader can
+        // adopt this provisional fork before publication finishes.
+        if let Some(hold) = &unborn.parent_hold {
+            assert!(self.parent_hold.set(hold.clone()).is_ok(), "one parent per opening");
+        }
         if let Some(origin) = unborn.head.origin() {
             // Set once, as the cell above: an uploader opens its cell once.
             let _ = self.unborn_fork.set(Forked { origin, ring: keys });
@@ -6938,32 +7078,8 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         head: Head,
         id: u64,
     ) -> Result<(Recovered, Arc<Ring>), Failure> {
-        let Some(version) = head.version(id).copied() else {
-            return Err(Failure::VersionDropped);
-        };
-        let origin = Origin { parent: cell, at: version.at, epoch: version.epoch };
-        let cell_keys = CellKeys::of(cell, &head, self.keys.kms.clone());
-        let keys = keys::ring(&**bucket, &cell_keys, cell, &head, true).await?;
-        let recovering = bucket_cell::recovery::recover_version_with_head(
-            &**bucket,
-            cell,
-            Some(&head),
-            version.at,
-            &keys,
-        );
-        let (recovered, exact_checkpoint) = recovering.await?;
-        // cladefs: its cell's open segment, which nothing writes, encrypted as every cell's is
-        // (TASK-411.28); its forks' checkpoints sealed under its cell's.
-        let sealing = keys.clone();
-        let keys = keys.for_version(cell);
-        let state = (recovered.layer.clone()).unwrap_or_else(|| Arc::new(recovered.state.clone()));
-        let at_version = AtVersion {
-            origin,
-            version: id,
-            sealing: std::sync::Mutex::new(sealing),
-            state,
-            checkpointed: std::sync::atomic::AtomicBool::new(exact_checkpoint),
-        };
+        let (at_version, recovered, keys) =
+            AtVersion::recover(bucket, cell, head, id, &self.keys).await?;
         assert!(self.at_version.set(at_version).is_ok(), "an uploader opens one version");
         Ok((recovered, keys))
     }

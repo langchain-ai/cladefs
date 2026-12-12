@@ -25,7 +25,6 @@ use crate::error::{Errno, Error};
 use crate::faults::failpoint;
 use anyhow::Context as _;
 use bucket_cell::Bucket as _;
-use bucket_cell::cache::Cache;
 use bucket_cell::cell;
 use bucket_cell::layout::{CellId, Child};
 use bucket_cell::object_bucket::{ObjectBucket, RoutedBucket};
@@ -1650,9 +1649,15 @@ pub async fn fork_on(
     child: Child,
     prepare: impl FnOnce(&mut Making<'_, HostDir>) -> anyhow::Result<()> + Send,
 ) -> Result<(), Error> {
-    fork_with_on(host, local, uploader, path, child, prepare, |child, inheriting| {
-        uploader.forked(child, inheriting)
-    })
+    fork_with_on(
+        host,
+        ChildBase::local(local)?,
+        ForkSource::Local(local, uploader),
+        path,
+        child,
+        prepare,
+        |child, inheriting| uploader.forked(child, inheriting),
+    )
     .await
 }
 
@@ -1673,7 +1678,8 @@ pub async fn fork_local_on(
 ) -> Result<Opened, Error> {
     may_fork_into(local.description().cell, uploader, child.cell.tenant)?;
     let fork = uploader.local_fork(child).await?;
-    fork_local_with_on(host, local, (path, child, token), prepare, keeping, fork).await
+    fork_local_with_on(host, ChildBase::local(local)?, (path, child, token), prepare, keeping, fork)
+        .await
 }
 
 /// cladefs: forks an uploaded scratch version `version` of the writable cell `local`, whose
@@ -1707,11 +1713,16 @@ pub async fn fork_local_version_on(
     let fork = match uploader.local_fork_version(version, child, scratch).await {
         Ok(upload::LocalForkAttempt::Local(fork)) => fork,
         Ok(upload::LocalForkAttempt::Fallback(scratch)) => {
-            let forked =
-                fork_with_on(host, local, uploader, path, child, prepare, |child, inheriting| {
-                    uploader.fork_version(version, child, inheriting)
-                })
-                .await;
+            let forked = fork_with_on(
+                host,
+                ChildBase::local(local)?,
+                ForkSource::Local(local, uploader),
+                path,
+                child,
+                prepare,
+                |child, inheriting| uploader.fork_version(version, child, inheriting),
+            )
+            .await;
             if forked.is_ok() {
                 // Dropping `scratch` atomically moves `version` from `pending_drops.held` into
                 // `pending_drops.queued` with no unguarded window (review 897 #5259).
@@ -1740,14 +1751,16 @@ pub async fn fork_local_version_on(
             return Err(err.into());
         }
     };
-    fork_local_with_on(host, local, (path, child, token), prepare, keeping, fork).await.map(Some)
+    fork_local_with_on(host, ChildBase::local(local)?, (path, child, token), prepare, keeping, fork)
+        .await
+        .map(Some)
 }
 
 /// Shared local child directory creation and unborn opening used by [`fork_local_on`] and
 /// [`fork_local_version_on`] (boards 16305, 16541).
-async fn fork_local_with_on(
+pub(crate) async fn fork_local_with_on(
     host: &crate::Host,
-    local: &LocalCell<HostDir>,
+    base: ChildBase,
     (path, child, token): (&Path, Child, Option<u64>),
     prepare: impl FnOnce(&mut Making<'_, HostDir>) -> anyhow::Result<()> + Send,
     keeping: upload::Options,
@@ -1764,7 +1777,7 @@ async fn fork_local_with_on(
     let cell = child.cell;
     let opened = async {
         host_fs::blocking_async(|| -> anyhow::Result<()> {
-            make_child_on(host, local, path, cell, prepare)
+            make_child_on(host, base, path, cell, prepare)
                 .with_context(|| format!("forking to cell {cell}: making its cell directory"))?;
             if let Some(token) = token {
                 local_cell::place_host_on(host.local(), path, token, false)?;
@@ -1790,12 +1803,53 @@ async fn fork_local_with_on(
     opened
 }
 
+/// Only real children need a directory. A named parent supplies these
+/// fields directly from the recovered cut and the host bucket.
+pub(crate) struct ChildBase {
+    pub capacity: u64,
+    pub url: String,
+    pub kind: bucket_cell::cell::Kind,
+}
+
+impl ChildBase {
+    fn local(local: &LocalCell<HostDir>) -> Result<Self, Error> {
+        Ok(Self {
+            capacity: local.description().capacity,
+            url: local.bucket().ok_or(Errno::EINVAL)?.to_owned(),
+            kind: local.kind().ok_or(Errno::EINVAL)?,
+        })
+    }
+}
+
+pub(crate) enum ForkSource<'a> {
+    Local(&'a LocalCell<HostDir>, &'a Uploader<HostDir>),
+    Named(&'a upload::VersionSource),
+}
+
+impl ForkSource<'_> {
+    async fn unfork(&self, host: &crate::Host, child: Child) -> Result<(), Failure> {
+        match self {
+            Self::Local(_, uploader) => uploader.unfork(child).await,
+            Self::Named(source) => {
+                bucket_cell::lifecycle::delete_fork(
+                    &**source.bucket(),
+                    child.cell,
+                    child.owner,
+                    (next_holder(), token_on(host)?),
+                )
+                .await?;
+                Ok(())
+            }
+        }
+    }
+}
+
 /// Shared bucket-fork and local child directory creation used by both at-version forks
 /// ([`fork_on`]) and direct version forks of writable cells ([`fork_through_on`]).
-async fn fork_with_on<F>(
+pub(crate) async fn fork_with_on<F>(
     host: &crate::Host,
-    local: &LocalCell<HostDir>,
-    uploader: &Uploader<HostDir>,
+    base: ChildBase,
+    source: ForkSource<'_>,
     path: &Path,
     child: Child,
     prepare: impl FnOnce(&mut Making<'_, HostDir>) -> anyhow::Result<()> + Send,
@@ -1804,8 +1858,13 @@ async fn fork_with_on<F>(
 where
     F: std::future::Future<Output = Result<(), Failure>>,
 {
-    may_fork_into(local.description().cell, uploader, child.cell.tenant)?;
-    let inheriting = uploader.inheriting(child).await?;
+    let inheriting = match source {
+        ForkSource::Local(local, uploader) => {
+            may_fork_into(local.description().cell, uploader, child.cell.tenant)?;
+            uploader.inheriting(child).await?
+        }
+        ForkSource::Named(version) => version.inheriting(child).await?,
+    };
     let created_inode = host_fs::blocking_async(|| local_cell::create_cell_dir_inode(path))
         .await
         .map_err(|err| match err.kind() {
@@ -1826,7 +1885,7 @@ where
         Ok(()) => {
             host_fs::blocking_async(|| -> anyhow::Result<()> {
                 failpoint!("fork::recorded");
-                make_child_on(host, local, path, cell, prepare).with_context(|| {
+                make_child_on(host, base, path, cell, prepare).with_context(|| {
                     format!("forking to cell {cell}: making its cell directory")
                 })?;
                 failpoint!("fork::made");
@@ -1857,7 +1916,7 @@ where
             );
         })
         .await;
-        if let Err(why) = uploader.unfork(child).await {
+        if let Err(why) = source.unfork(host, child).await {
             log::warn!("cladefs: leaving cell {cell}, whose fork failed: {why}");
         }
     }
@@ -1911,19 +1970,6 @@ pub fn version_made_of_on(host: &crate::Host, cell: CellId, version: u64) -> Opt
     host.host_cells().versions_made.lock().unwrap().get(&(cell, version)).cloned()
 }
 
-/// cladefs: where a cell at the version `version` of `cell` is kept for forks of it, served by
-/// `cache`, the host's, if it has one: a directory of its own, among the cache's cells at versions,
-/// on its filesystem, as a cell elsewhere than the cache is refused (board 6589,
-/// [`Cache::versions`]); without, in the process's temporary directory. Such a cell holds nothing
-/// of its own.
-pub fn version_dir(cell: CellId, version: u64, cache: Option<&Cache>) -> PathBuf {
-    let root = match cache {
-        Some(cache) => cache.versions().to_owned(),
-        None => std::env::temp_dir().join(format!("cladefs-versions-{}", std::process::id())),
-    };
-    root.join(format!("{:x}.{:x}.{:x}", cell.tenant, cell.id, version))
-}
-
 /// Forks `local`, its cell's version `version` made and uploaded, directly in the bucket to
 /// `child` on `host`, without materializing a temporary version directory on disk (board 11701).
 pub async fn fork_through_on(
@@ -1935,9 +1981,15 @@ pub async fn fork_through_on(
     child: Child,
     prepare: impl FnOnce(&mut Making<'_, HostDir>) -> anyhow::Result<()> + Send,
 ) -> Result<(), Error> {
-    let forked = fork_with_on(host, local, uploader, path, child, prepare, |child, inheriting| {
-        uploader.fork_version(version, child, inheriting)
-    })
+    let forked = fork_with_on(
+        host,
+        ChildBase::local(local)?,
+        ForkSource::Local(local, uploader),
+        path,
+        child,
+        prepare,
+        |child, inheriting| uploader.fork_version(version, child, inheriting),
+    )
     .await;
     // On success, drop the fork's scratch version asynchronously on the uploader loop so `ForkCell`
     // does not wait on the drop's bucket state write and confirmation GET (board 16542). On
@@ -2002,10 +2054,30 @@ pub async fn fork_ephemeral_on(
     prepare: impl FnOnce(&mut Making<'_, HostDir>) -> anyhow::Result<()> + Send,
 ) -> Result<(), Error> {
     may_fork_into(local.description().cell, uploader, child.cell.tenant)?;
-    let origin = uploader.at_version_origin().ok_or(Errno::EINVAL)?;
+    if !uploader.is_at_version() {
+        return Err(Errno::EINVAL.into());
+    }
+    fork_ephemeral_from(
+        host_ctx,
+        ChildBase::local(local)?,
+        &uploader.version_source(),
+        path,
+        child,
+        prepare,
+    )
+    .await
+}
+
+pub(crate) async fn fork_ephemeral_from(
+    host_ctx: &crate::Host,
+    ChildBase { capacity, url, kind }: ChildBase,
+    uploader: &upload::VersionSource,
+    path: &Path,
+    child: Child,
+    prepare: impl FnOnce(&mut Making<'_, HostDir>) -> anyhow::Result<()> + Send,
+) -> Result<(), Error> {
+    let origin = uploader.origin();
     let host = crate::ephemeral_host::host_on(host_ctx)?;
-    let url = local.bucket().map(str::to_owned).ok_or(Errno::EINVAL)?;
-    let kind = local.kind().ok_or(Errno::EINVAL)?;
     let inheriting = uploader.inheriting(child).await?;
     make_dir(path)?;
     let cell = child.cell;
@@ -2024,7 +2096,6 @@ pub async fn fork_ephemeral_on(
             Err(err) => Err(fork_failure(cell, err)),
             Ok((checkpoint, ring)) => {
                 host_fs::blocking_async(|| -> anyhow::Result<()> {
-                    let capacity = local.description().capacity;
                     let description = Description { block_size: BLOCK_SIZE, capacity, cell };
                     local_cell::create_host_ephemeral_on(
                         host_ctx.local(),
@@ -2308,17 +2379,11 @@ fn taken(cell: CellId) -> anyhow::Error {
 /// Makes the cell directory of `cell` on `host`.
 fn make_child_on(
     host: &crate::Host,
-    parent: &LocalCell<HostDir>,
+    ChildBase { capacity, url, kind }: ChildBase,
     path: &Path,
     cell: CellId,
     prepare: impl FnOnce(&mut Making<'_, HostDir>) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    let capacity = parent.description().capacity;
-    let named = || anyhow::anyhow!("{} names no bucket", parent.dir().path().display());
-    let url = parent.bucket().map(str::to_owned).ok_or_else(named)?;
-    let kind = parent
-        .kind()
-        .ok_or_else(|| anyhow::anyhow!("{} names no cell's kind", parent.dir().path().display()))?;
     let description = Description { block_size: BLOCK_SIZE, capacity, cell };
     // cladefs: in a span of its own, its files and directories synced on the host's disk, which a
     // fork's caller waits for: a disk that stalls a sync shows as what the fork waited for (board

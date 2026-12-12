@@ -471,3 +471,11 @@ use_repo(
     "unkernel_ninja",
     "unkernel_zig",
 )
+
+# Alpine replaced the r31 build pinned in unkernel with r32.
+http_file = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_file")
+http_file(
+    name = "unkernel_busybox",
+    sha256 = "677be92640c267bb276d96701dbda9c771fcfea7a08a8b7b43d3b2c67e520834",
+    urls = ["https://dl-cdn.alpinelinux.org/alpine/v3.24/main/aarch64/busybox-static-1.37.0-r32.apk"],
+)

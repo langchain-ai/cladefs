@@ -277,6 +277,13 @@ _Avoid_: file set (retired 2026-11-21, board 5790), volume
 A read-only state of a bucket-backed cell, made by its writer with a local commit. Other hosts can fork it once it has been uploaded. Only the writer can make or drop versions.
 _Avoid_: checkpoint (recovery's)
 
+**Version reader** ([board 17046](docs/design/version-readers.md)):
+An authorized handle to one named version. Readers on a host share immutable state by bucket, cell, version ID and exact origin. Each open must hold a reference and recheck the trusted name and permission, even on a cache hit. Dropping the name or withdrawing a share stops new grants. The reference lasts through outstanding reads, mapping teardown and handoff to a fork's own reference. Cached metadata alone grants no access and keeps no objects alive.
+_Avoid_: reader pin (the expiring protection for latest uploaded state)
+
+**Reader incarnation** (board 17046):
+An identity for a group of version readers on one daemon, separate from its recoverable ephemeral cells. Each reference lifetime uses a fresh ID and survives a bucket outage. The daemon can retire the incarnation when all users and publishers are gone. After a crash, its replacement or an operator can retire it once the former owner has stopped.
+
 **SQLite extension**:
 `libsqlite_cladefs_ext.so` (`crates/sqlite_cladefs_ext`, board 16879): a SQLite loadable extension any program's SQLite loads, registering the VFS `cladefs`, whose databases are `Kind::Sqlite` cells of the host's running daemon, opened as a VM process opens a cell, their pages the daemon's cache's mapped into its memory. The program grants each cell through a C function (`sqlite_cladefs_grant` for the cell's writer; `sqlite_cladefs_grant_readonly` for a placement-free read-only snapshot of its latest uploaded bucket state without a fencing token or head write, board 16957) and opens it by the name the grant gives (`file:NAME?vfs=cladefs` or `file:NAME?vfs=cladefs&mode=ro`), a capability no SQL can make up (board 16904).
 _Avoid_: plugin, driver (the program's SQLite binding's), embedded (the daemon in the caller's process, `create_embedded`)
@@ -326,7 +333,7 @@ The VM manager's saying a host is gone for good, which retires every reference n
 _Avoid_: forget (a shredded tenant's or cell's keys), evict
 
 **Origin**:
-Where a child was forked from: its parent and the segment its version closed. The collector keeps an origin's state while children of other cells live on it.
+The cell, closed segment number and writer epoch of a version's cut. A fork names this origin as its parent state. The collector groups references by cell and closed segment number. A version reader must also check the epoch against the trusted name.
 
 **VM snapshot**:
 A VM's saved state and the record needed to restore it. A persistent snapshot names versions of its disk and memory cells. Before a cross-host restore, wait for `SyncCell` on each. A host-local suspend of ephemeral cells records their identities and commit numbers for in-place resume.

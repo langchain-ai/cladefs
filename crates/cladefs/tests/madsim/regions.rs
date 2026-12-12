@@ -1640,6 +1640,14 @@ async fn mirrored(plan: Plan) -> Result<Reached, String> {
     for node in &world.nodes {
         crate::kill_down(node.id()).await;
     }
+    collectors[0]
+        .spawn(async {
+            let resolve = Arc::new(Registered::from_env());
+            let bucket = resolve.open_url(&url_of(1)).unwrap().routed(resolve.clone());
+            crate::retire_fenced_readers(&bucket).await
+        })
+        .await
+        .unwrap()?;
     let kept = bucket_cell::evidence::KEPT_FOR + bucket_cell::bucket::PROBE_KEPT;
     madsim::time::sleep(Duration::from_millis(kept) + stale).await;
     sweep_until_quiet(&collectors).await?;

@@ -319,6 +319,42 @@ pub fn prefetch_fork_on(
     drop(runtime.spawn(prefetch(predicted, reading, Ahead::Fetched)));
 }
 
+/// A named parent warms only the part cache. It has no guest arena.
+/// Keep the reference until all outstanding fetches have returned.
+pub(crate) fn prefetch_named(
+    host: &crate::Host,
+    source: Arc<crate::read_only::VersionReader>,
+    tenant: u64,
+    ring: Arc<Ring>,
+    fetcher: Arc<HostFetcher>,
+) {
+    let runtime = fetcher.runtime().clone();
+    let of = Of { origin: source.origin(), tenant };
+    let predict = || predict(&runtime, source.source().bucket().clone(), of, ring.clone());
+    let (predicted, _) = host.evidence.kept(of, predict, false);
+    drop(runtime.spawn(async move {
+        let Some(prediction) = predicted.await else { return };
+        futures::stream::iter(prediction.units.iter().copied())
+            .for_each_concurrent(PREFETCHED_AT_ONCE, |unit| {
+                let (source, fetcher, ring) = (&source, &fetcher, &ring);
+                async move {
+                    if ring.is_revoked() {
+                        return;
+                    }
+                    let Some(location) = source.source().state().extents.get(&unit.extent) else {
+                        return;
+                    };
+                    let Some(offset) = unit.byte_offset() else { return };
+                    match fetcher.fetch_ahead(unit.extent, location, offset, UNIT).await {
+                        Ok(n) => stats::add(Counter::Prefetches, n),
+                        Err(err) => log::debug!("cladefs: prefetching {:?}: {err}", unit.extent),
+                    }
+                }
+            })
+            .await;
+    }));
+}
+
 /// What `host_ctx` keeps of `of`'s prediction, if anything: for tests of what reads it, and when.
 #[cfg(any(test, feature = "testing"))]
 pub fn predicted_on(host_ctx: &crate::Host, of: Of) -> Option<Predicted> {

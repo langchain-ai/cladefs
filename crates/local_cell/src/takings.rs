@@ -38,6 +38,10 @@ pub(crate) type Making = Shared<BoxFuture<'static, Result<head::Held, Failure>>>
 /// the cell had unuploaded local commits left behind before settlement.
 pub(crate) type Raiser = Arc<dyn Fn(head::Held, Arc<AtomicU64>, bool) + Send + Sync>;
 
+/// The maker and all openings share one reference. Success releases it
+/// for everyone. After a failure the last opening releases it.
+pub(crate) type ParentHold = Arc<Mutex<Option<Arc<dyn Send + Sync>>>>;
+
 /// A cell made on this host whose head is being made in the background ([`crate::upload::First`]):
 /// what any opening of it here opens on, with no request, and the making its uploading waits for.
 pub(crate) struct Unborn {
@@ -56,6 +60,7 @@ pub(crate) struct Unborn {
     pub(crate) state: State,
     /// The decoded state its extents' map shares, a fork's origin's.
     pub(crate) layer: Option<Arc<State>>,
+    pub(crate) parent_hold: Option<ParentHold>,
     /// The placement token its head carries before anything of it is uploaded: its planned head's,
     /// raised as an opening of a later placement adopts it (PlaceCell since).
     pub(crate) token: Arc<AtomicU64>,
@@ -86,6 +91,7 @@ pub(crate) struct Plan {
     pub(crate) keys: Arc<Ring>,
     pub(crate) state: State,
     pub(crate) layer: Option<Arc<State>>,
+    pub(crate) parent_hold: Option<ParentHold>,
     pub(crate) token: Arc<AtomicU64>,
     pub(crate) initial_token: u64,
     pub(crate) published: Arc<AtomicBool>,
@@ -102,6 +108,7 @@ impl Unborn {
             keys,
             state,
             layer,
+            parent_hold,
             token,
             initial_token,
             published,
@@ -116,6 +123,7 @@ impl Unborn {
             keys,
             state,
             layer,
+            parent_hold,
             token,
             initial_token,
             published,

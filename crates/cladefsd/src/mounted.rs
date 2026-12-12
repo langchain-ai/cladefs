@@ -304,7 +304,7 @@ type Held = tokio::sync::OwnedMutexGuard<Option<Disk>>;
 struct Disk {
     device: Box<dyn Device>,
     size: u64,
-    _image: Arc<dyn Source>,
+    image: Arc<VersionImage>,
 }
 
 impl Default for State {
@@ -446,8 +446,14 @@ async fn mount_held(
         );
         detach(disk, true).await?;
     }
-    if let Some(mounted) = disk.as_ref() {
-        return Ok(mounted.mounted(key));
+    if let Some((mounted, existing)) =
+        disk.as_ref().map(|d| (d.mounted(key), d.image.version.clone()))
+    {
+        let current = cells::pin_version(daemon, key).await?;
+        if !Arc::ptr_eq(&existing, &current) {
+            return Err(Errno::ESTALE.into());
+        }
+        return Ok(mounted);
     }
     // Its drain detaches what is mounted, and mounts nothing more.
     if crate::drain::draining(daemon) {
@@ -618,7 +624,7 @@ pub(crate) fn count(daemon: &Daemon) -> usize {
 struct VersionImage {
     /// Its block device, over the version's cell, read-only: dropped before the version.
     blocks: Arc<BlockDevice>,
-    version: cells::PinnedVersion,
+    version: Arc<cladefs_core::read_only::VersionReader>,
     size: u64,
     /// Shared daemon in-flight memory budget charged for each read's block-rounded buffer until
     /// copied to the kernel and dropped (board 15944).
@@ -662,7 +668,7 @@ impl VersionImage {
                 Errno::EIO
             })?;
         let mut data = vec![0u8; alloc_usize];
-        let cell = self.version.open_cell();
+        let cell = &self.version;
         let (mut rest, mut at) = (&mut data[..], first);
         let mut reads = Vec::new();
         for (range, contents) in runs {
@@ -738,8 +744,8 @@ async fn mount_now(daemon: &Arc<Daemon>, key: Key) -> Result<Disk, cells::CellEr
     }
     sweep(daemon, &backend).await;
     let version = cells::pin_version(daemon, key).await?;
-    let open_cell = Arc::clone(version.open_cell());
-    if open_cell.kind() != Some(local_cell::Kind::Disk) {
+    let open_cell = version.clone();
+    if open_cell.kind() != local_cell::Kind::Disk {
         log::warn!("cladefsd: mounting version {:x} of {}: not a disk cell", key.1, key.0);
         return Err(Errno::EINVAL.into());
     }
@@ -750,7 +756,7 @@ async fn mount_now(daemon: &Arc<Daemon>, key: Key) -> Result<Disk, cells::CellEr
             return Err(Errno::EINVAL);
         }
         let device =
-            cladefs_fs::OpenCellDevice::new(Arc::clone(&open_cell), None).map_err(|err| {
+            cladefs_fs::VersionDevice::new(Arc::clone(&open_cell), false).map_err(|err| {
                 log::error!(
                     "cladefsd: opening disk cell {} as a device: {err:#}",
                     open_cell.cell()
@@ -784,7 +790,7 @@ async fn mount_now(daemon: &Arc<Daemon>, key: Key) -> Result<Disk, cells::CellEr
         );
         return Err(errno.into());
     }
-    let image: Arc<dyn Source> = Arc::new(VersionImage {
+    let image = Arc::new(VersionImage {
         blocks,
         version,
         size,
@@ -824,5 +830,5 @@ async fn mount_now(daemon: &Arc<Daemon>, key: Key) -> Result<Disk, cells::CellEr
         key.0,
         device.path().display()
     );
-    Ok(Disk { device, size, _image: image })
+    Ok(Disk { device, size, image })
 }

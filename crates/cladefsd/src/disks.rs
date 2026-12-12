@@ -27,8 +27,6 @@ pub(crate) struct ManagedDisk {
     pub id: String,
     /// `<root>/cells` where cell directories live as `<TENANT_PADDED>/<CELL_PADDED>`.
     pub cells_dir: PathBuf,
-    /// `<root>/part-cache` shard directory on the same filesystem (`st_dev`) as `cells_dir`.
-    pub part_cache_dir: PathBuf,
     /// Per-filesystem [`HostDisk`] carrying live accounting, allowance, caps, and health.
     pub host_disk: Arc<HostDisk>,
     /// Per-entry policy copy so virtual multi-disk setups sharing one test filesystem still track
@@ -128,7 +126,7 @@ impl CommitStagedError {
 }
 
 /// RAII guard reserving a caller-named [`CellId`] across concurrent `CreateCell(cell != 0)` calls
-/// so retries cannot race on `find_cell`, `removed_if_unmade_on`, or `pick_disk` across disks.
+/// so retries cannot race on `find_cell`, `removed_if_unmade_marked_on`, or `pick_disk` across disks.
 pub(crate) struct CellReservation {
     pool: Arc<DiskPool>,
     cell: CellId,
@@ -260,8 +258,8 @@ impl DiskPool {
                             );
                         }
                     }
-                    part_cache_dirs.push(part_cache_dir.clone());
-                    raw_disks.push((id, cells_dir, part_cache_dir, host_disk, policy, owned));
+                    part_cache_dirs.push(part_cache_dir);
+                    raw_disks.push((id, cells_dir, host_disk, policy, owned));
                 }
                 Err((true, msg)) if multi => {
                     log::warn!(
@@ -279,7 +277,7 @@ impl DiskPool {
         }
         let mut disks = Vec::with_capacity(raw_disks.len());
         let mut shared_devs: HashSet<u64> = HashSet::new();
-        for (id, cells_dir, part_cache_dir, host_disk, policy, owned) in raw_disks {
+        for (id, cells_dir, host_disk, policy, owned) in raw_disks {
             let shared_fs =
                 host_disk.dev().is_some_and(|dev| dev_counts.get(&dev).copied().unwrap_or(0) > 1);
             if !shared_fs {
@@ -290,7 +288,6 @@ impl DiskPool {
             disks.push(Arc::new(ManagedDisk {
                 id,
                 cells_dir,
-                part_cache_dir,
                 host_disk,
                 policy: Mutex::new(policy),
                 shared_fs,
@@ -565,7 +562,7 @@ impl DiskPool {
     }
 
     /// Reserves a caller-named `cell` against concurrent `CreateCell(cell != 0)` calls so retries
-    /// receive `EEXIST` instead of racing on `find_cell`, `removed_if_unmade_on`, or `pick_disk`.
+    /// receive `EEXIST` instead of racing on `find_cell`, `removed_if_unmade_marked_on`, or `pick_disk`.
     pub(crate) fn reserve_cell(self: &Arc<Self>, cell: CellId) -> Result<CellReservation, Errno> {
         let mut inflight = self.inflight.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if !inflight.insert(cell) {
