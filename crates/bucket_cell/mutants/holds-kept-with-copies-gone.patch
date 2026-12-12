@@ -4,8 +4,8 @@
 # Killer: sim::versions_mirrored_across_regions
 --- a/crates/bucket_cell/src/collector.rs
 +++ b/crates/bucket_cell/src/collector.rs
-@@ -554,7 +554,6 @@
-             self.observe_copy(own, cell, &listed, false, &[]);
+@@ -662,7 +662,6 @@
+             }
              return Ok(report);
          }
 -        bucket::delete_all(bucket, &holds).await?;

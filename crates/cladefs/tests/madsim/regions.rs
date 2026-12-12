@@ -1809,6 +1809,53 @@ async fn cut_large_version(round: u64, count: u64) -> Option<(u64, u64, Blocks)>
     Some((cell, version, blocks))
 }
 
+/// Board 17164. Deleting all parents hides growth on a long-lived base. Drain the
+/// collectors after each child and compare the entire remaining copy by key.
+#[madsim::test]
+async fn mirrored_base_returns_to_its_original_size() {
+    let world = Regions::boot(vec![Kms::trusting(); 2], Odds::NONE).await;
+    let manager = manager();
+    let collectors = [collector_of(1), collector_of(2)];
+    let (cell, version, _) = on(world.node(1), cut_version(None, 1, 2)).await.flatten().unwrap();
+    manager
+        .spawn(async move {
+            connect(1).await.sync_cell(SyncCellRequest { tenant: 0, cell }).await.unwrap();
+        })
+        .await
+        .unwrap();
+    let mut baseline = None;
+    for _ in 0..4 {
+        let child = manager
+            .spawn(fork_on((3, world.nodes[2].id()), world.seen_each(), cell, version))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let head = world.head(CellId { tenant: 0, id: child }).await.unwrap();
+        let origin = head.origin().unwrap();
+        madsim::time::timeout(Duration::from_secs(60), async {
+            while !world.marked(2, origin).await {
+                madsim::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("mirror never marked");
+        assert!(manager.spawn(delete_on(3, child)).await.unwrap());
+        sweep_until_quiet(&collectors).await.unwrap();
+        let keys = world.of_mirrors(2).await;
+        assert!(world.marked(2, origin).await);
+        assert!(
+            !keys.iter().any(|key| matches!(layout::kind(key), Kind::Retired { .. })),
+            "{keys:?}"
+        );
+        assert_eq!(baseline.get_or_insert_with(|| keys.clone()), &keys);
+    }
+    assert!(manager.spawn(delete_on(1, cell)).await.unwrap());
+    sweep_until_quiet(&collectors).await.unwrap();
+    assert!(world.of_mirrors(2).await.is_empty());
+    assert!(world.of_mirrors(1).await.is_empty());
+}
+
 /// Board 14521, TASK-633.4: peers serve parts within their cloud region alone, whatever a host's
 /// list of them says. Two regions, two hosts each, every host told all four as its peers. A cell
 /// of region 1's, taken by its second host, is read there; a version of it forked in region 2,

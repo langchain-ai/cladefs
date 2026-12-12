@@ -4,12 +4,12 @@
 # Killer: sim::versions_mirrored_across_regions
 --- a/crates/bucket_cell/src/collector.rs
 +++ b/crates/bucket_cell/src/collector.rs
-@@ -550,7 +550,7 @@
+@@ -651,7 +651,7 @@
              }
              bucket::delete_all(own, stale_pins).await?;
          }
 -        if !whole {
 +        if !whole || true {
-             self.observe_copy(own, cell, &listed, false, &[]);
-             return Ok(report);
-         }
+             if prune_marks && !marks.is_empty() {
+                 bucket::delete_all(own, &marks.into_iter().collect::<Vec<_>>()).await?;
+                 report.deleted += mark_metas.len();

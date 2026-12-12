@@ -209,6 +209,7 @@ pub(crate) struct Listed {
 }
 
 /// Lists `cell`, once.
+#[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) async fn list(bucket: &impl Bucket, cell: CellId) -> Result<Listed, bucket::Refused> {
     let measured = bucket.now();
     let mut listed = bucket::list(bucket, &cell.prefix()).await?;
@@ -227,12 +228,25 @@ pub(crate) async fn list(bucket: &impl Bucket, cell: CellId) -> Result<Listed, b
         if let Some(at) = layout::referenced_at_key(&refs_prefix, &meta.key) {
             referenced_origins.insert((cell, at));
         }
-        match layout::kind(&meta.key) {
+        match layout::kind(&meta.key).role() {
             // cladefs: a mirror's pin, and its hold, are references of its own (TASK-633.8).
-            layout::Kind::Reference { .. }
-            | layout::Kind::Pin { .. }
-            | layout::Kind::Hold { .. } => references.push(meta.key),
-            _ => drop(objects.insert(meta.key.clone(), meta)),
+            layout::Role::Keeper(
+                layout::Keeper::Fork { .. }
+                | layout::Keeper::MirrorPin { .. }
+                | layout::Keeper::MirrorHold { .. },
+            ) => references.push(meta.key),
+            layout::Role::Keeper(
+                layout::Keeper::Ephemeral { .. } | layout::Keeper::ReaderPin { .. },
+            )
+            | layout::Role::CellData(_)
+            | layout::Role::Head { .. }
+            | layout::Role::Evidence { .. }
+            | layout::Role::Retired { .. }
+            | layout::Role::Mirror { .. }
+            | layout::Role::CollectorLease { .. }
+            | layout::Role::Former { .. }
+            | layout::Role::External
+            | layout::Role::Unknown => drop(objects.insert(meta.key.clone(), meta)),
         }
     }
     let count = references.len();
@@ -258,6 +272,7 @@ pub(crate) fn digest<'a>(cell: CellId, listed: impl IntoIterator<Item = &'a Meta
 
 /// Feeds `meta` to `digest`, every part of it after its length, so that no two listings feed the
 /// same bytes.
+#[deny(clippy::wildcard_enum_match_arm)]
 fn digest_of(digest: &mut Sha256, meta: &Meta) {
     let text = |digest: &mut Sha256, text: Option<&str>| match text {
         None => digest.update([0]),
@@ -269,12 +284,29 @@ fn digest_of(digest: &mut Sha256, meta: &Meta) {
     };
     text(digest, Some(&meta.key));
     digest.update(meta.size.to_le_bytes());
-    if matches!(layout::kind(&meta.key), layout::Kind::ReaderPin { .. }) {
-        // Expiring reader pins rewrite the same key periodically to renew their TTL; omitting
-        // `modified` and `version` lets idle cells with live readers still skip via
-        // `Looked::Unchanged`, while `has_stale_reader_pins` checks `meta.modified` directly to
-        // break the skip as soon as any pin expires (board 16957, review 1004 #5603).
-        return;
+    match layout::kind(&meta.key).role() {
+        layout::Role::Keeper(layout::Keeper::ReaderPin { .. }) => {
+            // Expiring reader pins rewrite the same key periodically to renew their TTL; omitting
+            // `modified` and `version` lets idle cells with live readers still skip via
+            // `Looked::Unchanged`, while `has_stale_reader_pins` checks `meta.modified` directly to
+            // break the skip as soon as any pin expires (board 16957, review 1004 #5603).
+            return;
+        }
+        layout::Role::Keeper(
+            layout::Keeper::Fork { .. }
+            | layout::Keeper::Ephemeral { .. }
+            | layout::Keeper::MirrorHold { .. }
+            | layout::Keeper::MirrorPin { .. },
+        )
+        | layout::Role::CellData(_)
+        | layout::Role::Head { .. }
+        | layout::Role::Evidence { .. }
+        | layout::Role::Retired { .. }
+        | layout::Role::Mirror { .. }
+        | layout::Role::CollectorLease { .. }
+        | layout::Role::Former { .. }
+        | layout::Role::External
+        | layout::Role::Unknown => {}
     }
     digest.update(meta.modified.to_le_bytes());
     text(digest, meta.version.e_tag.as_deref());

@@ -144,6 +144,9 @@
 (*   took over Copying or B's collector deleted the copy is rejected       *)
 (*   instead of marking a deleted copy (MarkersWhole) or an unheld copy    *)
 (*   (MarkedHeld).                                                         *)
+(* - pruneCopyMarks: a pass that saw no pin clears the marks it listed   *)
+(*   even while the copy stays. A late reference is checked by its next   *)
+(*   pass under copyChecksDead (board 17164).                             *)
 (* - copyChecksDead (NoCopyChecksDead): B's collector retires a child's    *)
 (*   reference in B when the child's head is deleted and holds no          *)
 (*   references of its own (collector.rs's collect_copy, board 10446): a   *)
@@ -188,7 +191,7 @@ AllRules == {"forksReferFirst", "forksRecheck", "forksLeaveA", "forksRereadBefor
              "mirrorListsAfterMark", "mirrorRereadsBeforeRetiring", "mirrorPins", "mirrorChecks",
              "mirrorResumesMarked", "mirrorHolds", "mirrorHoldsUnmarked", "markerAfterCopy",
              "copiesKeptWhileAlive", "markerGoesFirst", "copyRelists", "releasesOwn", "marksOwn",
-             "copyChecksDead"}
+             "copyChecksDead", "pruneCopyMarks"}
 
 R(rule) == rule \in Rules
 
@@ -628,8 +631,12 @@ GoingParts(g) ==
 
 \* A pass over the copy, its reads done: on to its deletions, if any, its holds first
 \* (mirrorHolds); else ended (preserving g.missed so NoDeadRefKept sees a missed dead child).
+\* Both fresh and stranded mirror pins defer pruning. g.rs also includes
+\* standing children, which need the copy but never need a retired mark.
+Prunable(g) == g.mk # {} /\ ~\E r \in g.rs : r[2] = "mirror"
+
 CopyNext(g) ==
-    IF GoingMarkers(g) = {} /\ GoingParts(g) = {} /\ (CopyKept(g) \/ g.mk = {})
+    IF GoingMarkers(g) = {} /\ GoingParts(g) = {} /\ ~Prunable(g)
     THEN [GcIdle EXCEPT !.missed = g.missed]
     ELSE [g EXCEPT !.pc = CASE GoingMarkers(g) # {} /\ R("mirrorHolds") -> "unhold"
                             [] GoingMarkers(g) # {} \/ GoingParts(g) # {} -> "unmark"
@@ -769,10 +776,12 @@ GcUnmark(i) ==
 
 \* The parts going deleted: of P in A, those neither its head nor a reference named; of its copy in
 \* B, after the markers (or, without markerGoesFirst, the markers after the parts), and under
-\* "dead" the marks of references retired in B once the copy goes whole (collector.rs:494).
+\* "dead" the listed marks even on a live copy. Record any marks from this
+\* pass left at completion. A later retirement may of course write another.
 GcDelete(i) ==
     LET g == gc[i]
         goingSlots == IF CopyKept(g) THEN {} ELSE Versions
+        prune == ~CopyKept(g) \/ (R("pruneCopyMarks") /\ Prunable(g))
     IN /\ g.pc = "delete" /\ Up(IF g.kind = "P" THEN "A" ELSE "B")
        /\ IF g.kind = "P"
           THEN /\ objs' = [objs EXCEPT !["A"] = @ \ (g.os \ PartsOf(Named(g.rs)))]
@@ -783,9 +792,10 @@ GcDelete(i) ==
                   ELSE /\ marker' = marker \ GoingMarkers(g)
                        /\ mir' = ClearSlots(goingSlots)
                        /\ UNCHANGED objs
-               /\ marked' = IF Dead /\ ~CopyKept(g)
+               /\ marked' = IF Dead /\ prune
                             THEN [marked EXCEPT !["B"] = @ \ g.mk] ELSE marked
-       /\ gc' = [gc EXCEPT ![i] = [GcIdle EXCEPT !.missed = g.missed]]
+       /\ gc' = [gc EXCEPT ![i] = [GcIdle EXCEPT !.missed = g.missed,
+                    !.mk = IF g.kind = "copy" /\ Prunable(g) THEN g.mk \cap marked'["B"] ELSE {}]]
        /\ UNCHANGED <<UNCH, rec, refs, fork, down, passes, downs, restarts, late>>
 
 \* Without "dead": a deleted child's references retired, marked, in bucket b, if it holds one.
@@ -967,6 +977,11 @@ MarkedHeld ==
 \* A pass over P's copy in B never keeps as standing a reference of a dead child whose own pass
 \* already ran (passed): no future pass of that child will retire it, so keeping it standing leaves
 \* the reference (and the copy) in B for good (copyChecksDead, board 10446).
+NoCopyMarksLeft == \A i \in 1..MaxPasses : gc[i].pc = "idle" => gc[i].mk = {}
+NoLiveCopyPruned ==
+    ~(~ended /\ marker # {} /\ marked["B"] = {} /\
+      (\E c \in Children : rec[c] # None /\ rec[c].passed))
+
 NoDeadRefKept == \A i \in 1..MaxPasses : ~gc[i].missed
 
 \* Reached, as models of specs/buckets/mutations show they are violated (Reaches*): a child made, a

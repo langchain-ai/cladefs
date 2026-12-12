@@ -3766,6 +3766,114 @@ async fn ephemeral_attrition(disk: bool, aborts: bool) -> Result<(), String> {
     }
 }
 
+/// A missing origin must stop the pass before it deletes even one candidate.
+/// None of these keepers has a child head that could prove its liveness.
+#[madsim::test]
+async fn lost_history_with_standing_references() {
+    use bucket_cell::Bucket as _;
+    use bucket_cell::{bucket, collector, layout, lifecycle};
+
+    let (_, _, objects) = world_of_objects();
+    let own = ObjectBucket::new(objects, "");
+    let parent = cladefs::CellId { tenant: 0, id: 1 };
+    let child = cladefs::CellId { tenant: 0, id: 2 };
+    lifecycle::delete(&own, parent, 1, 1).await.unwrap();
+    let segment = layout::flat::segment(parent, 0, 1);
+    bucket::create(&own, &segment, vec![1]).await.unwrap();
+    for key in [
+        layout::reader_pin(parent, 1, 11),
+        layout::ephemeral_reference(parent, 1, 12, child),
+        layout::hold(parent, 1, 2, 13),
+        layout::legacy_hold(parent, 1, 2),
+        format!("{}future", layout::origin(parent, 1)),
+    ] {
+        bucket::create(&own, &key, vec![]).await.unwrap();
+        let result = collector::collect_cell(&own, parent, 2).await;
+        assert!(matches!(result, Err(bucket_cell::Error::Lost(_))), "{key}: {result:?}");
+        assert!(bucket::head(&own, &segment).await.unwrap().is_some());
+        own.delete(&key).await.unwrap();
+    }
+    collector::collect_cell(&own, parent, 3).await.unwrap();
+    assert!(bucket::head(&own, &segment).await.unwrap().is_none());
+}
+
+/// Board 17158. A GET can acknowledge a whole run before its next EpochState.
+/// Read on a different host for the first time *after* collecting the deleted cell.
+#[madsim::test]
+async fn read_only_deleted_before_state() {
+    use bucket_cell::Bucket as _;
+    use bucket_cell::layout::{self, Kind};
+    use cladefs::cladefsd::control::proto::CellKind;
+
+    let (bucket, faults, objects) = world_of_objects();
+    // Keep background BUGGIFY checkpointing off (world_of_objects enables BUGGIFY) so the 3
+    // commits stay acknowledged by GET ahead of `EpochState` (`at >= head.end`) on every seed.
+    bucket_cell::buggify::disable();
+    faults.set(bucket_cell::faults::Odds::NONE);
+    let (nodes, _roots) = hosts(2, &bucket);
+    let cell = manager()
+        .spawn(async {
+            let made = connect(1)
+                .await
+                .create_cell(CreateCellRequest {
+                    capacity: 1 << 24,
+                    kind: CellKind::Sqlite as i32,
+                    token: Some(10),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .into_inner();
+            cladefs::CellId { tenant: made.tenant, id: made.cell }
+        })
+        .await
+        .unwrap();
+    let extent = move |sequence| cladefs::ExtentId { cell: cell.id, sequence };
+    let _writer = nodes[0]
+        .spawn(async move {
+            let g = guest().await;
+            g.open_sqlite_cell(cell).await.unwrap();
+            for i in 1..=3 {
+                g.write(extent(i), 0, &block_of(i, i)).await.unwrap();
+                g.commit(cladefs::Commit::Uploaded).await.unwrap();
+            }
+            g
+        })
+        .await
+        .unwrap();
+    let reader = nodes[1]
+        .spawn(async move {
+            let g = guest().await;
+            g.open_sqlite_cell_read_only(cell).await.unwrap();
+            g
+        })
+        .await
+        .unwrap();
+    let own = ObjectBucket::new(objects, "");
+    bucket_cell::lifecycle::delete(&own, cell, 11, 11).await.unwrap();
+    let head = bucket_cell::head::get(&own, cell).await.unwrap().unwrap();
+    assert!(head.deleted() && head.of_states());
+    let listed = own.list(&cell.prefix()).await.unwrap();
+    let at = listed
+        .iter()
+        .find_map(|meta| match layout::kind(&meta.key) {
+            Kind::ReaderPin { at, .. } => Some(at),
+            _ => None,
+        })
+        .unwrap();
+    assert!(at >= head.end, "pin at {at} must require walking from {}", head.end);
+    let mut gc = bucket_cell::collector::Collector::new();
+    gc.collect(&own, 1).await.unwrap();
+    nodes[1]
+        .spawn(async move {
+            for i in 1..=3 {
+                assert_eq!(reader.read(extent(i), 0, 4096).await.unwrap(), block_of(i, i));
+            }
+        })
+        .await
+        .unwrap();
+}
+
 /// Board 16957: read-only SQLite cell opens across multiple hosts alongside an active writer,
 /// concurrent GC passes, background `ReaderPin` refresh, reader-host crash + expiry reaping, and
 /// transient vs. prolonged bucket outages.

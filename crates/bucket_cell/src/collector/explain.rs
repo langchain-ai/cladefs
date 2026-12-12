@@ -14,7 +14,7 @@
 
 use super::{Collector, DrySurvey, Pass, fenced, terminal};
 use crate::bucket::{self, Bucket};
-use crate::layout::{self, CellId, Kind, Location};
+use crate::layout::{self, CellData, CellId, Keeper, Location, Role};
 use crate::recovery::{self, Checkpoints, State};
 use crate::{Error, passed, reader_pin};
 use serde::Serialize;
@@ -271,6 +271,7 @@ impl Trace {
         Ok(estimate)
     }
 
+    #[deny(clippy::wildcard_enum_match_arm)]
     fn objects(
         &mut self,
         pass: &Pass,
@@ -290,11 +291,11 @@ impl Trace {
             paths.in_flight = pass.ahead(kind);
             let mut replaced = false;
             let mut private = false;
-            let name = match kind {
-                Kind::Segment { .. } => "segment",
-                Kind::Extent { .. } => "extent",
-                Kind::Checkpoint { .. } => "checkpoint",
-                Kind::Evidence { at, tenant, .. } => {
+            let name = match kind.role() {
+                Role::CellData(CellData::Segment { .. }) => "segment",
+                Role::CellData(CellData::Extent { .. }) => "extent",
+                Role::CellData(CellData::Checkpoint { .. }) => "checkpoint",
+                Role::Evidence { at, tenant, .. } => {
                     private = tenant != pass.cell.tenant;
                     if let Some(head) = head
                         && !before.contains(key)
@@ -307,7 +308,7 @@ impl Trace {
                     }
                     "evidence"
                 }
-                Kind::State { epoch, n, .. } => {
+                Role::CellData(CellData::State { epoch, n, .. }) => {
                     if pass.record.as_ref().and_then(|h| h.state) == Some((epoch, n)) {
                         paths.recovery.extend(head);
                         replaced = estimate.is_some();
@@ -316,11 +317,17 @@ impl Trace {
                     }
                     "state"
                 }
-                Kind::Head { .. } => {
+                Role::Head { .. } => {
                     paths.recovery.extend(head);
                     "head"
                 }
-                _ => continue,
+                Role::Keeper(_)
+                | Role::Retired { .. }
+                | Role::Mirror { .. }
+                | Role::CollectorLease { .. }
+                | Role::Former { .. }
+                | Role::External
+                | Role::Unknown => continue,
             };
             let fate = if before.contains(key) {
                 Fate::AlreadyCollectible
@@ -409,6 +416,7 @@ fn visible(cell: CellId, other: CellId) -> String {
 impl Collector {
     /// Only the first hop decides retention. Trace nested forks for context, stopping at the
     /// tenant boundary. A deleted intermediate can still have children and hold its own parent.
+    #[deny(clippy::wildcard_enum_match_arm)]
     async fn references(&self, bucket: &impl Bucket, pass: &Pass) -> Result<Vec<Reference>, Error> {
         let mut result = Vec::new();
         let mut pending = BTreeSet::from([pass.cell]);
@@ -444,8 +452,8 @@ impl Collector {
                     incarnation: None,
                     mirror_bucket: None,
                 };
-                match layout::kind(&meta.key) {
-                    Kind::Reference { child, .. } => {
+                match layout::kind(&meta.key).role() {
+                    Role::Keeper(Keeper::Fork { child, .. }) => {
                         reference.kind = "fork";
                         reference.child = Some(visible(parent, child));
                         if parent == pass.cell && pass.recording.stale.contains(&meta.key) {
@@ -461,7 +469,7 @@ impl Collector {
                             pending.insert(child);
                         }
                     }
-                    Kind::Ephemeral { child, incarnation, .. } => {
+                    Role::Keeper(Keeper::Ephemeral { child, incarnation, .. }) => {
                         reference.kind = "ephemeral";
                         reference.child = Some(visible(parent, child));
                         if child.tenant == parent.tenant {
@@ -471,17 +479,17 @@ impl Collector {
                             reference.status = "retiring, host decommissioned or tenant shredded";
                         }
                     }
-                    Kind::Hold { bucket, .. } => {
+                    Role::Keeper(Keeper::MirrorHold { bucket, .. }) => {
                         reference.kind = "mirror_hold";
                         reference.mirror_bucket = Some(bucket);
                     }
-                    Kind::Pin { .. } => {
+                    Role::Keeper(Keeper::MirrorPin { .. }) => {
                         reference.kind = "mirror_pin";
                         if crate::mirror::stale(bucket, meta) {
                             reference.status = "stale, awaiting mirror recovery";
                         }
                     }
-                    Kind::ReaderPin { .. } => {
+                    Role::Keeper(Keeper::ReaderPin { .. }) => {
                         reference.kind = "reader_pin";
                         let expired = reader_pin::stale(bucket, meta);
                         if parent == pass.cell
@@ -495,7 +503,15 @@ impl Collector {
                             continue;
                         }
                     }
-                    _ => {}
+                    Role::Former { cell, format } => return Err(Error::Format { cell, format }),
+                    Role::CellData(_)
+                    | Role::Head { .. }
+                    | Role::Evidence { .. }
+                    | Role::Retired { .. }
+                    | Role::Mirror { .. }
+                    | Role::CollectorLease { .. }
+                    | Role::External
+                    | Role::Unknown => {}
                 }
                 active.insert((parent, at));
                 result.push(reference);
@@ -510,6 +526,7 @@ impl Collector {
 
 /// The skip digest alone deliberately ignores reader refreshes, recordings and the lease.
 /// Compare those too. Expiry can change the result even if no object changed.
+#[deny(clippy::wildcard_enum_match_arm)]
 async fn check_cut(
     bucket: &impl Bucket,
     pass: &Pass,
@@ -520,9 +537,25 @@ async fn check_cut(
     if Some(listed.digest) != first
         || listed.objects != pass.objects
         || fenced(bucket, pass.cell, epoch).await?
-        || listed.objects.values().any(|meta| {
-            matches!(layout::kind(&meta.key), Kind::ReaderPin { .. })
-                && reader_pin::stale(bucket, meta) != pass.reapable_reader_pins.contains(&meta.key)
+        || listed.objects.values().any(|meta| match layout::kind(&meta.key).role() {
+            Role::Keeper(Keeper::ReaderPin { .. }) => {
+                reader_pin::stale(bucket, meta) != pass.reapable_reader_pins.contains(&meta.key)
+            }
+            Role::Keeper(
+                Keeper::Fork { .. }
+                | Keeper::Ephemeral { .. }
+                | Keeper::MirrorHold { .. }
+                | Keeper::MirrorPin { .. },
+            )
+            | Role::CellData(_)
+            | Role::Head { .. }
+            | Role::Evidence { .. }
+            | Role::Retired { .. }
+            | Role::Mirror { .. }
+            | Role::CollectorLease { .. }
+            | Role::Former { .. }
+            | Role::External
+            | Role::Unknown => false,
         })
     {
         return Err(Error::Raced);

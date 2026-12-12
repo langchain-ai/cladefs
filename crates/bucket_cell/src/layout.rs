@@ -1058,7 +1058,118 @@ pub enum Kind {
     Unknown,
 }
 
+/// Closed classification of every [`Kind`] for garbage collection (board 17158).
+///
+/// Destructive collector paths match this enum exhaustively under
+/// `#[deny(clippy::wildcard_enum_match_arm)]` so adding any new object or keeper kind cannot
+/// compile without defining its liveness check, fail-safe error behavior, and deletion rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    /// A key under `<C>refs/<at>/` that retains an origin `(parent, at)` against collection.
+    Keeper(Keeper),
+    /// A cell-owned data or writer-state object evaluated against recovered states and epochs.
+    CellData(CellData),
+    /// The cell's head/taking record (retained until whole-cell removal; legacy mirror payload).
+    Head { cell: CellId },
+    /// Per-tenant read evidence trimmed by `evidence::doomed`.
+    Evidence { parent: CellId, at: u64, tenant: u64 },
+    /// A retired-reference mark (`<C>retired/<at>/<child>`).
+    Retired { parent: CellId, at: u64, child: CellId },
+    /// A cross-bucket mirror marker (`<C>mirrors/<at>`).
+    Mirror { cell: CellId, at: u64 },
+    /// The collector's own lease (`<C>gc/lease`).
+    CollectorLease { cell: CellId },
+    /// A key from an unsupported older format: stops the pass with [`crate::Error::Format`].
+    Former { cell: CellId, format: u32 },
+    /// Global, host-owned, or zonal metadata never deleted by a cell's cold-bucket GC pass.
+    External,
+    /// Unrecognized key: fail-safe (never deleted; treated as a live keeper when under `refs/`).
+    Unknown,
+}
+
+/// Every recognized object kind that retains an origin `(parent, at)` under `<C>refs/<at>/`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Keeper {
+    /// A durable fork's reference (`refs/<at>/<child>`).
+    Fork { parent: CellId, at: u64, child: CellId },
+    /// A host-ephemeral fork's reference (`refs/<at>/ephemeral/<incarnation>/<child>`).
+    Ephemeral { parent: CellId, at: u64, incarnation: u64, child: CellId },
+    /// An expiring read-only open pin (`refs/<at>/reader-pins/<run>`).
+    ReaderPin { parent: CellId, at: u64 },
+    /// A cross-bucket mirror hold in the parent's home bucket (`refs/<at>/mirror-holds/<B>/<run>`).
+    MirrorHold { parent: CellId, at: u64, bucket: u16 },
+    /// A cross-bucket mirror pin in the mirror's bucket (`refs/<at>/mirror-pins/<run>`).
+    MirrorPin { parent: CellId, at: u64 },
+}
+
+impl Keeper {
+    /// The `(parent, at)` origin retained by this keeper.
+    #[deny(clippy::wildcard_enum_match_arm)]
+    pub const fn origin(self) -> (CellId, u64) {
+        match self {
+            Self::Fork { parent, at, .. }
+            | Self::Ephemeral { parent, at, .. }
+            | Self::ReaderPin { parent, at }
+            | Self::MirrorHold { parent, at, .. }
+            | Self::MirrorPin { parent, at } => (parent, at),
+        }
+    }
+}
+
+/// Cell-owned data and writer-state objects evaluated against recovered live states and epochs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CellData {
+    Segment { cell: CellId, segment: u64, epoch: u64 },
+    Extent { cell: CellId, epoch: u64, segment: u64, sequence: u64 },
+    Checkpoint { cell: CellId, segment: u64, epoch: u64 },
+    State { cell: CellId, epoch: u64, n: u64 },
+}
+
 impl Kind {
+    /// Closed collector role for this object kind (board 17158).
+    #[deny(clippy::wildcard_enum_match_arm)]
+    pub const fn role(self) -> Role {
+        match self {
+            Self::Segment { cell, segment, epoch } => {
+                Role::CellData(CellData::Segment { cell, segment, epoch })
+            }
+            Self::Extent { cell, epoch, segment, sequence } => {
+                Role::CellData(CellData::Extent { cell, epoch, segment, sequence })
+            }
+            Self::Checkpoint { cell, segment, epoch } => {
+                Role::CellData(CellData::Checkpoint { cell, segment, epoch })
+            }
+            Self::State { cell, epoch, n } => Role::CellData(CellData::State { cell, epoch, n }),
+            Self::Head { cell } => Role::Head { cell },
+            Self::Evidence { parent, at, tenant } => Role::Evidence { parent, at, tenant },
+            Self::Retired { parent, at, child } => Role::Retired { parent, at, child },
+            Self::Mirror { cell, at } => Role::Mirror { cell, at },
+            Self::CollectorLease { cell } => Role::CollectorLease { cell },
+            Self::Former { cell, format } => Role::Former { cell, format },
+            Self::Reference { parent, at, child } => {
+                Role::Keeper(Keeper::Fork { parent, at, child })
+            }
+            Self::Ephemeral { parent, at, incarnation, child } => {
+                Role::Keeper(Keeper::Ephemeral { parent, at, incarnation, child })
+            }
+            Self::ReaderPin { parent, at } => Role::Keeper(Keeper::ReaderPin { parent, at }),
+            Self::Hold { parent, at, bucket } => {
+                Role::Keeper(Keeper::MirrorHold { parent, at, bucket })
+            }
+            Self::Pin { parent, at } => Role::Keeper(Keeper::MirrorPin { parent, at }),
+            Self::ObjectIds { .. }
+            | Self::Identity
+            | Self::Buckets
+            | Self::Kek { .. }
+            | Self::EphemeralIndex { .. }
+            | Self::Decommissioned { .. }
+            | Self::Wal { .. }
+            | Self::SharedWal { .. }
+            | Self::Made { .. } => Role::External,
+            Self::Unknown => Role::Unknown,
+        }
+    }
+
     /// cladefs: its name, as an operator reads it (`cladefs-gc --dry-run`).
     pub fn name(&self) -> &'static str {
         match self {

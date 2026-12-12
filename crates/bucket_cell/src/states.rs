@@ -609,7 +609,10 @@ pub async fn view_to(
 }
 
 /// `head`, read before, as a reader of its segment `at` finds it ([`view_to`]): walked only if it
-/// is a record of 39 and `at` is past its newest state's end.
+/// is a record of 39 and `at` is past its newest state's end. Also walks a deleted record of 39+
+/// via [`Head::opened_epoch`] so pinned historical origins (such as a live `ReaderPin` acquired
+/// over `acknowledge_by_get` segments before deletion) remain resolvable without reopening the
+/// cell to writers (board 17158).
 pub(crate) async fn walked_to(
     bucket: &impl Bucket,
     cell: CellId,
@@ -618,7 +621,7 @@ pub(crate) async fn walked_to(
     keys: &Ring,
 ) -> Result<Head, Error> {
     match head.of_states() && at >= head.end {
-        true => walked(bucket, cell, head, keys).await,
+        true => Ok(walked_reading(bucket, cell, head, keys, true).await?.0),
         false => Ok(head),
     }
 }
@@ -636,22 +639,34 @@ pub async fn walked(
     head: Head,
     keys: &Ring,
 ) -> Result<Head, Error> {
-    Ok(walked_reading(bucket, cell, head, keys).await?.0)
+    Ok(walked_reading(bucket, cell, head, keys, false).await?.0)
 }
 
-/// [`walked`], with the footers it read.
+/// [`walked`], with the footers it read. When `walk_deleted` is `true` (used by [`walked_to`] /
+/// [`view_to`] for pinned historical origins), walks a deleted record of 39+ via its immutable
+/// [`Head::opened_epoch`] without repopulating `versions`.
 async fn walked_reading(
     bucket: &impl Bucket,
     cell: CellId,
     mut head: Head,
     keys: &Ring,
+    walk_deleted: bool,
 ) -> Result<(Head, Footers), Error> {
-    if !head.of_states() || head.deleted() || (head.state.is_none() && head.legacy.is_some()) {
+    if !head.of_states()
+        || (head.deleted() && !walk_deleted)
+        || (head.state.is_none() && head.legacy.is_some())
+    {
         return Ok((head, Footers::new()));
     }
     let Some(from) = head.opened_epoch() else { return Ok((head, Footers::new())) };
     let walked = walk(bucket, cell, (from, head.end), head.paths, keys).await?;
     let Walked { end, cuts, footers } = walked;
+    let end = end.max(head.end);
+    if head.deleted() {
+        // A deleted cell's versions are gone with it (`Head::joined`), so only advance the segment
+        // runs needed to resolve pinned historical origins (board 17158).
+        return Ok((head.holding(from, end), footers));
+    }
     let kept: Vec<_> = (cuts.iter())
         .filter(|(_, cut)| !head.dropped.contains(&cut.id))
         .map(|(at, cut)| (*at, cut))
@@ -659,7 +674,6 @@ async fn walked_reading(
     // Any dropped ID whose cutting segment was just walked is now below `end` and can no longer be
     // replayed from either the bucket or a rebased local WAL (review 855 #5003).
     head.dropped.retain(|id| !cuts.iter().any(|(_, cut)| cut.id == *id));
-    let end = end.max(head.end);
     Ok((head.holding(from, end).naming(kept), footers))
 }
 
@@ -697,7 +711,7 @@ pub async fn freeze(
         let Joined::Head(base) = Head::joined(cell, record, newest)? else {
             return Err(Error::Fenced);
         };
-        return walked_reading(bucket, cell, base, keys).await;
+        return walked_reading(bucket, cell, base, keys, false).await;
     }
     Err(Error::Raced)
 }
