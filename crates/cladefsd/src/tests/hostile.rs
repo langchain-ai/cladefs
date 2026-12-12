@@ -3307,6 +3307,119 @@ fn acknowledgements_of_operations_never_sent_let_their_vm_process_go() {
     assert!(comes_true(WAIT, || pages.iter().all(free)), "its pages kept once it was let go");
 }
 
+/// Board 17162. A tenant pacing payloads just inside the idle timeout must
+/// leave another tenant room immediately and eventually lose its reservations.
+#[test]
+fn paced_payloads_leave_other_tenants_room_and_expire() {
+    use super::stream::{RESPONSE, TOKEN, ask, bytes, guest_at_within};
+    use cladefs_core::extent_requests::protocol as doc4;
+    use std::io::Write as _;
+
+    host();
+    let dir = tempfile::tempdir().unwrap();
+    let (_, socket, mallory) = served_tenant(dir.path(), "mallory", MALLORY);
+    let (cells, other, alice) = served_tenant(dir.path(), "alice", ALICE);
+    let total = crate::memory::total_in_flight_on(crate::Daemon::process());
+    total.govern(8 * MAX_PAYLOAD);
+    let streams: Vec<_> = (1..=12)
+        .map(|n| {
+            let mut stream = UnixStream::connect(&socket).unwrap();
+            let mut header = Header::new(WRITE, n);
+            header.len = MAX_PAYLOAD;
+            stream.write_all(header.as_bytes()).unwrap();
+            stream.write_all(&[1]).unwrap();
+            stream
+        })
+        .collect();
+    assert!(comes_true(WAIT, || mallory.in_flight().held() >= 4 * MAX_PAYLOAD));
+    let pacing = std::thread::spawn(move || {
+        let mut open = streams;
+        let until = std::time::Instant::now() + WAIT;
+        while !open.is_empty() && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(250));
+            open.retain_mut(|stream| stream.write_all(&[1]).is_ok());
+        }
+        open.len()
+    });
+
+    // The operations must finish while the first wave still holds its bytes.
+    within(STALL.min(WAIT), move || {
+        let client = CellClient::connect(&other, cells.join("data"), CELL_BYTES).unwrap();
+        let extent = ExtentId { cell: client.cell(), sequence: 1 };
+        let data = super::pattern(7, 1 << 20);
+        write(&client, extent, 0, &data).unwrap();
+        assert_eq!(read(&client, extent, 0, data.len()).unwrap(), data);
+        let disk = alice.memory_windows().test_disk("disk", CELL_BYTES);
+        let cell = CellClient::connect(&other, cells.join("image"), CELL_BYTES).unwrap();
+        let port = cells.join("port");
+        let bound = UnixListener::bind(&port).unwrap();
+        cell.guest_stream(false, false, TOKEN, Some("disk"), true, false, bound.as_fd()).unwrap();
+        let mut guest = guest_at_within(&port, WAIT).unwrap();
+        let commit = bytes(doc4::VIRTIO_EXTENT_T_COMMIT, 0, Some(doc4::CommitArgs::default()), &[]);
+        assert_eq!(ask(&mut guest, &commit, RESPONSE), Ok(vec![]));
+        drop(guest);
+        drop(cell);
+        disk.join().unwrap();
+    })
+    .expect("Alice's I/O waited for Mallory to time out");
+    assert!(mallory.in_flight().peak() <= 4 * MAX_PAYLOAD);
+    assert_eq!(pacing.join().unwrap(), 0, "paced connections survived the deadline");
+    assert!(comes_true(WAIT, || total.held() == 0));
+}
+
+/// Board 17162: even when two tenants each try to fill their 50% cap of a governed total pool,
+/// the per-tenant reserved share keeps `RESERVED_IN_FLIGHT` free for a third live tenant so its
+/// I/O completes immediately without waiting for timeouts.
+#[test]
+fn reserved_in_flight_share_protects_third_tenant_from_two_flooders() {
+    use std::io::Write as _;
+
+    host();
+    let dir = tempfile::tempdir().unwrap();
+    let (_, msocket, mallory) = served_tenant(dir.path(), "mallory", MALLORY);
+    let (_, esocket, eve) = served_tenant(dir.path(), "eve", 3);
+    let (cells, asocket, _alice) = served_tenant(dir.path(), "alice", ALICE);
+    let total = crate::memory::total_in_flight_on(crate::Daemon::process());
+    total.govern(8 * MAX_PAYLOAD);
+
+    let flood = |socket: &Path| -> Vec<UnixStream> {
+        (1..=6)
+            .map(|n| {
+                let mut stream = UnixStream::connect(socket).unwrap();
+                let mut header = Header::new(WRITE, n);
+                header.len = MAX_PAYLOAD;
+                stream.write_all(header.as_bytes()).unwrap();
+                stream.write_all(&[1]).unwrap();
+                stream
+            })
+            .collect()
+    };
+    let mstreams = flood(&msocket);
+    let estreams = flood(&esocket);
+    // Mallory + Eve together must leave at least Alice's reserved share free in `total`.
+    assert!(
+        comes_true(WAIT, || mallory.in_flight().held() + eve.in_flight().held() >= 6 * MAX_PAYLOAD)
+    );
+    assert!(
+        total.held() <= 8 * MAX_PAYLOAD - crate::memory::RESERVED_IN_FLIGHT,
+        "two flooders consumed Alice's reserved share: held {} MiB",
+        total.held() >> 20
+    );
+
+    within(STALL.min(WAIT), move || {
+        let client = CellClient::connect(&asocket, cells.join("data"), CELL_BYTES).unwrap();
+        let extent = ExtentId { cell: client.cell(), sequence: 1 };
+        let data = super::pattern(9, 1 << 20);
+        write(&client, extent, 0, &data).unwrap();
+        assert_eq!(read(&client, extent, 0, data.len()).unwrap(), data);
+    })
+    .expect("Alice waited on two flooding tenants despite reserved in-flight share");
+
+    drop(mstreams);
+    drop(estreams);
+    assert!(comes_true(WAIT, || total.held() == 0));
+}
+
 /// Board 8465: what tenants hold of the daemon together is bounded, however many there are, and
 /// leaves another tenant room: three tenants each connecting past their share of the most
 /// connections the daemon serves at once (12 here, 2 kept for each tenant alive) hold no more than

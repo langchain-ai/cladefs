@@ -56,10 +56,9 @@ impl State {
             governed: AtomicU64::new(u64::MAX),
             held_parts: local_cell::HeldParts::new(),
             tenant_in_flight: Arc::new(AtomicU64::new(DEFAULT_TENANT_IN_FLIGHT)),
-            total_in_flight: Arc::new(InFlight::made(
-                DefaultBudget::Fixed(DEFAULT_TOTAL_IN_FLIGHT),
-                None,
-            )),
+            total_in_flight: Arc::new(InFlight::made(DefaultBudget::Fixed(
+                DEFAULT_TOTAL_IN_FLIGHT,
+            ))),
             idle_empty: Mutex::new(None),
         }
     }
@@ -1128,10 +1127,18 @@ pub fn set_in_flight(tenant: Option<u64>, bytes: Option<u64>) -> Result<(), Errn
 
 pub use cladefs_wire::in_flight::{DefaultBudget, InFlight};
 
-/// cladefs: a tenant's [`InFlight`] on `daemon`, within every tenant's together (board 8465).
-pub(super) fn in_flight_of_a_tenant(daemon: &Daemon) -> InFlight {
-    InFlight::made(
+/// cladefs: how many bytes in flight each live tenant reserves within `total_in_flight` before
+/// other tenants can borrow above their own reserved shares (mirrors `RESERVED_CONNECTIONS`,
+/// board 17162): one full payload so a single request of any valid size is not starved by other
+/// tenants saturating the shared pool.
+pub const RESERVED_IN_FLIGHT: u64 = crate::wire::MAX_PAYLOAD;
+
+/// cladefs: a tenant's [`InFlight`] on `daemon`, within every tenant's together (boards 8465,
+/// 17162).
+pub(super) fn in_flight_of_a_tenant(daemon: &Daemon) -> Arc<InFlight> {
+    InFlight::within(
+        &daemon.memory.total_in_flight,
         DefaultBudget::Shared(Arc::clone(&daemon.memory.tenant_in_flight)),
-        Some(Arc::clone(&daemon.memory.total_in_flight)),
+        RESERVED_IN_FLIGHT,
     )
 }

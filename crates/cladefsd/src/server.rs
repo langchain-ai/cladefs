@@ -664,7 +664,7 @@ impl Memory {
             .expect("a new arena")?;
         let connections = Default::default();
         // cladefs: within every tenant's together (board 8465).
-        let in_flight = Arc::new(crate::memory::in_flight_of_a_tenant(daemon));
+        let in_flight = crate::memory::in_flight_of_a_tenant(daemon);
         Ok(Self {
             arena,
             memory,
@@ -5580,9 +5580,7 @@ async fn watch(daemon: Weak<Daemon>) {
             let unresponsive = (peers.iter())
                 .filter_map(|peer| Some((peer.clone(), peer.unresponsive(now)?)))
                 .collect();
-            // cladefs: and those whose sockets took nothing of what is queued for them for
-            // [`STALL`], which their tenant's bytes in flight held for good, whatever else they
-            // said (board 8459).
+            // Bound both silence and the age of queued replies (boards 8459, 17162).
             let stall = stall_bound();
             let stalled = (peers.iter())
                 .map(|peer| (peer.clone(), peer.sender.stalled(now)))
@@ -5601,8 +5599,7 @@ async fn watch(daemon: Weak<Daemon>) {
         for (peer, stalled) in stalled {
             let queued = peer.sender.queued();
             peer.let_go(format_args!(
-                "read nothing of the {queued} bytes queued for it for {stalled:?}, of {stall:?} \
-                 allowed"
+                "slow reader with {queued} bytes queued, stalled {stalled:?} of {stall:?} allowed"
             ));
         }
     }

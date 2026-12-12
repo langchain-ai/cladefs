@@ -5,6 +5,8 @@
 //! Host side of `kwvsock` (`net/vmw_vsock/kwvsock.c`): packet pipe + virtio-vsock
 //! stream state machine with credit flow control and `poll`-ready [`VsockStream`].
 
+#![deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+
 use crate::wasi::RamSlice;
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -30,10 +32,23 @@ pub const VSOCK_OP_CREDIT_REQUEST: u16 = 7;
 pub const VSOCK_SHUTDOWN_RCV: u32 = 1;
 pub const VSOCK_SHUTDOWN_SEND: u32 = 2;
 
-const ENODEV: i32 = 19;
+const ERR_ENODEV: i32 = -19;
+const ERR_EINVAL: i32 = -22;
 const FIRST_HOST_PORT: u32 = 49152;
-const DEFAULT_BUF_ALLOC: u32 = 256 * 1024;
-const DEFAULT_MAX_PAYLOAD: usize = 64 * 1024;
+const DEFAULT_BUF_ALLOC: u32 = 256 << 10;
+const DEFAULT_MAX_PAYLOAD: usize = 64 << 10;
+/// Maximum payload accepted from the guest (`VIRTIO_VSOCK_MAX_PKT_BUF_SIZE` / `kwvsock`'s
+/// `tx_bounce`), independent of the guest's receive buffer size (`rx_max`).
+const MAX_GUEST_TX_PAYLOAD: usize = DEFAULT_MAX_PAYLOAD;
+const MAX_TO_GUEST_PACKETS: usize = 1024;
+const MAX_TO_GUEST_BYTES: usize = 4 << 20;
+/// Headroom inside `to_guest` reserved for established-connection lifecycle packets
+/// (`CREDIT_UPDATE`, `SHUTDOWN`, `RST`) so unsolicited control floods or unread TX bursts cannot
+/// drop them (board 17163, review 1094).
+const CONTROL_RESERVE_PACKETS: usize = 64;
+const CONTROL_RESERVE_BYTES: usize = CONTROL_RESERVE_PACKETS * VSOCK_HEADER_SIZE;
+const DATA_TO_GUEST_PACKETS: usize = MAX_TO_GUEST_PACKETS - CONTROL_RESERVE_PACKETS;
+const DATA_TO_GUEST_BYTES: usize = MAX_TO_GUEST_BYTES - CONTROL_RESERVE_BYTES;
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(8);
 const CREDIT_RETRY: Duration = Duration::from_millis(500);
 
@@ -57,26 +72,27 @@ impl VsockHeader {
             return None;
         }
         Some(Self {
-            src_cid: u64::from_le_bytes(pkt[0..8].try_into().ok()?),
-            dst_cid: u64::from_le_bytes(pkt[8..16].try_into().ok()?),
-            src_port: u32::from_le_bytes(pkt[16..20].try_into().ok()?),
-            dst_port: u32::from_le_bytes(pkt[20..24].try_into().ok()?),
-            len: u32::from_le_bytes(pkt[24..28].try_into().ok()?),
-            sock_type: u16::from_le_bytes(pkt[28..30].try_into().ok()?),
-            op: u16::from_le_bytes(pkt[30..32].try_into().ok()?),
-            flags: u32::from_le_bytes(pkt[32..36].try_into().ok()?),
-            buf_alloc: u32::from_le_bytes(pkt[36..40].try_into().ok()?),
-            fwd_cnt: u32::from_le_bytes(pkt[40..44].try_into().ok()?),
+            src_cid: u64::from_le_bytes(pkt.get(0..8)?.try_into().ok()?),
+            dst_cid: u64::from_le_bytes(pkt.get(8..16)?.try_into().ok()?),
+            src_port: u32::from_le_bytes(pkt.get(16..20)?.try_into().ok()?),
+            dst_port: u32::from_le_bytes(pkt.get(20..24)?.try_into().ok()?),
+            len: u32::from_le_bytes(pkt.get(24..28)?.try_into().ok()?),
+            sock_type: u16::from_le_bytes(pkt.get(28..30)?.try_into().ok()?),
+            op: u16::from_le_bytes(pkt.get(30..32)?.try_into().ok()?),
+            flags: u32::from_le_bytes(pkt.get(32..36)?.try_into().ok()?),
+            buf_alloc: u32::from_le_bytes(pkt.get(36..40)?.try_into().ok()?),
+            fwd_cnt: u32::from_le_bytes(pkt.get(40..44)?.try_into().ok()?),
         })
     }
 
     pub fn encode_packet(self, payload: &[u8]) -> Vec<u8> {
-        let mut pkt = Vec::with_capacity(VSOCK_HEADER_SIZE + payload.len());
+        let mut pkt = Vec::with_capacity(VSOCK_HEADER_SIZE.saturating_add(payload.len()));
         pkt.extend_from_slice(&self.src_cid.to_le_bytes());
         pkt.extend_from_slice(&self.dst_cid.to_le_bytes());
         pkt.extend_from_slice(&self.src_port.to_le_bytes());
         pkt.extend_from_slice(&self.dst_port.to_le_bytes());
-        pkt.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        let len_u32 = u32::try_from(payload.len()).unwrap_or(u32::MAX);
+        pkt.extend_from_slice(&len_u32.to_le_bytes());
         pkt.extend_from_slice(&self.sock_type.to_le_bytes());
         pkt.extend_from_slice(&self.op.to_le_bytes());
         pkt.extend_from_slice(&self.flags.to_le_bytes());
@@ -102,6 +118,9 @@ pub enum VsockAction {
 
 struct RxState {
     buf: VecDeque<u8>,
+    /// Leading bytes pushed back by [`VsockStream::unread_prefix`] whose receive credit was
+    /// already reported when they were first read (board 17183).
+    uncredited_prefix: usize,
     eof: bool,
     err: Option<io::ErrorKind>,
     #[cfg(target_os = "linux")]
@@ -112,6 +131,7 @@ impl RxState {
     fn new() -> Self {
         Self {
             buf: VecDeque::new(),
+            uncredited_prefix: 0,
             eof: false,
             err: None,
             #[cfg(target_os = "linux")]
@@ -199,13 +219,26 @@ fn deque_drain_into(buf: &mut VecDeque<u8>, out: &mut [u8]) -> usize {
     }
     let (front, back) = buf.as_slices();
     let first = n.min(front.len());
-    out[..first].copy_from_slice(&front[..first]);
+    if let (Some(dst), Some(src)) = (out.get_mut(..first), front.get(..first)) {
+        dst.copy_from_slice(src);
+    }
     if first < n {
-        let rest = n - first;
-        out[first..n].copy_from_slice(&back[..rest]);
+        let rest = n.saturating_sub(first);
+        if let (Some(dst), Some(src)) = (out.get_mut(first..n), back.get(..rest)) {
+            dst.copy_from_slice(src);
+        }
     }
     buf.drain(..n);
     n
+}
+
+fn drain_rx(rx: &mut RxState, out: &mut [u8]) -> (usize, u32) {
+    let n = deque_drain_into(&mut rx.buf, out);
+    let already_credited = n.min(rx.uncredited_prefix);
+    rx.uncredited_prefix = rx.uncredited_prefix.saturating_sub(already_credited);
+    let newly_consumed = n.saturating_sub(already_credited);
+    rx.sync_eventfd();
+    (n, u32::try_from(newly_consumed).unwrap_or(u32::MAX))
 }
 
 pub(crate) struct StreamShared {
@@ -339,6 +372,7 @@ impl VsockStream {
         for &b in prefix.iter().rev() {
             rx.buf.push_front(b);
         }
+        rx.uncredited_prefix = rx.uncredited_prefix.saturating_add(prefix.len());
         rx.sync_eventfd();
         self.shared.rx_cv.notify_all();
     }
@@ -350,14 +384,15 @@ impl VsockStream {
         }
         let mut rx = self.shared.rx.lock().unwrap_or_else(|e| e.into_inner());
         if !rx.buf.is_empty() {
-            let n = deque_drain_into(&mut rx.buf, out);
-            rx.sync_eventfd();
+            let (n, consumed) = drain_rx(&mut rx, out);
             drop(rx);
-            (self.notify)(VsockAction::Consumed {
-                local_port: self.local_port,
-                remote_port: self.remote_port,
-                bytes: n as u32,
-            });
+            if consumed > 0 {
+                (self.notify)(VsockAction::Consumed {
+                    local_port: self.local_port,
+                    remote_port: self.remote_port,
+                    bytes: consumed,
+                });
+            }
             return Ok(n);
         }
         if rx.eof {
@@ -377,14 +412,15 @@ impl VsockStream {
         let mut rx = self.shared.rx.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if !rx.buf.is_empty() {
-                let n = deque_drain_into(&mut rx.buf, out);
-                rx.sync_eventfd();
+                let (n, consumed) = drain_rx(&mut rx, out);
                 drop(rx);
-                (self.notify)(VsockAction::Consumed {
-                    local_port: self.local_port,
-                    remote_port: self.remote_port,
-                    bytes: n as u32,
-                });
+                if consumed > 0 {
+                    (self.notify)(VsockAction::Consumed {
+                        local_port: self.local_port,
+                        remote_port: self.remote_port,
+                        bytes: consumed,
+                    });
+                }
                 return Ok(n);
             }
             if rx.eof {
@@ -434,7 +470,9 @@ impl VsockStream {
             return Err(io::Error::from(io::ErrorKind::WouldBlock));
         }
         let n = avail.min(data.len());
-        tx.buf.extend(&data[..n]);
+        if let Some(chunk) = data.get(..n) {
+            tx.buf.extend(chunk);
+        }
         tx.sync_eventfd();
         drop(tx);
         (self.notify)(VsockAction::WakeTx {
@@ -460,14 +498,16 @@ impl VsockStream {
             let avail = tx.cap.saturating_sub(tx.buf.len());
             if avail > 0 {
                 let n = avail.min(data.len());
-                tx.buf.extend(&data[..n]);
+                if let Some(chunk) = data.get(..n) {
+                    tx.buf.extend(chunk);
+                }
                 tx.sync_eventfd();
                 drop(tx);
                 (self.notify)(VsockAction::WakeTx {
                     local_port: self.local_port,
                     remote_port: self.remote_port,
                 });
-                data = &data[n..];
+                data = data.get(n..).unwrap_or(&[]);
                 continue;
             }
             match deadline {
@@ -555,7 +595,9 @@ impl io::Write for VsockStream {
             let avail = tx.cap.saturating_sub(tx.buf.len());
             if avail > 0 {
                 let n = avail.min(buf.len());
-                tx.buf.extend(&buf[..n]);
+                if let Some(chunk) = buf.get(..n) {
+                    tx.buf.extend(chunk);
+                }
                 tx.sync_eventfd();
                 drop(tx);
                 (self.notify)(VsockAction::WakeTx {
@@ -611,6 +653,7 @@ struct Conn {
     shut_sent: u32,
     shut_write_wanted: bool,
     close_wanted: bool,
+    credit_update_pending: bool,
     credit_retry_at: Option<Instant>,
     close_timeout_at: Option<Instant>,
     connect_reply: Option<ConnectReply>,
@@ -625,6 +668,7 @@ impl Conn {
 
     fn header(&mut self, guest_cid: u64, buf_alloc: u32, op: u16, flags: u32) -> VsockHeader {
         self.sent_fwd = self.fwd_cnt;
+        self.credit_update_pending = false;
         VsockHeader {
             src_cid: VSOCK_HOST_CID,
             dst_cid: guest_cid,
@@ -640,6 +684,85 @@ impl Conn {
     }
 }
 
+/// Bounded host -> guest packet queue: enforces both packet-count and total-byte caps in one
+/// place so neither unsolicited RST/credit floods nor unread TX bursts can grow host memory
+/// unboundedly (board 17163), while keeping reserved headroom for established-connection lifecycle
+/// packets (`CREDIT_UPDATE`, `SHUTDOWN`, `RST`).
+#[derive(Default)]
+struct GuestQueue {
+    packets: VecDeque<Vec<u8>>,
+    bytes: usize,
+}
+
+impl GuestQueue {
+    fn len(&self) -> usize {
+        self.packets.len()
+    }
+
+    fn front_len(&self) -> i32 {
+        self.packets.front().map_or(0, |p| i32::try_from(p.len()).unwrap_or(i32::MAX))
+    }
+
+    fn can_queue_normal(&self, len: usize) -> bool {
+        self.packets.len() < DATA_TO_GUEST_PACKETS
+            && self.bytes.saturating_add(len) <= DATA_TO_GUEST_BYTES
+    }
+
+    fn can_queue_priority(&self, len: usize) -> bool {
+        self.packets.len() < MAX_TO_GUEST_PACKETS
+            && self.bytes.saturating_add(len) <= MAX_TO_GUEST_BYTES
+    }
+
+    /// Remaining payload bytes that can fit in one queued TX data packet (header excluded), or
+    /// `None` if the normal data/unsolicited tier is at its packet or byte limit.
+    fn room_for_payload(&self) -> Option<usize> {
+        if self.packets.len() >= DATA_TO_GUEST_PACKETS {
+            return None;
+        }
+        let rem = DATA_TO_GUEST_BYTES.saturating_sub(self.bytes);
+        let payload = rem.checked_sub(VSOCK_HEADER_SIZE)?;
+        (payload > 0).then_some(payload)
+    }
+
+    fn push_normal(&mut self, pkt: Vec<u8>) -> bool {
+        if !self.can_queue_normal(pkt.len()) {
+            return false;
+        }
+        self.bytes = self.bytes.saturating_add(pkt.len());
+        self.packets.push_back(pkt);
+        true
+    }
+
+    fn push_priority(&mut self, pkt: Vec<u8>) -> bool {
+        if !self.can_queue_priority(pkt.len()) {
+            return false;
+        }
+        self.bytes = self.bytes.saturating_add(pkt.len());
+        self.packets.push_back(pkt);
+        true
+    }
+
+    /// Pushes an unsolicited control packet, coalescing an identical packet already at the tail
+    /// and dropping when the normal tier is full.
+    fn push_control(&mut self, pkt: Vec<u8>) -> bool {
+        if self.packets.back().is_some_and(|back| back == &pkt) {
+            return false;
+        }
+        self.push_normal(pkt)
+    }
+
+    fn pop(&mut self) -> Option<Vec<u8>> {
+        let pkt = self.packets.pop_front()?;
+        self.bytes = self.bytes.saturating_sub(pkt.len());
+        Some(pkt)
+    }
+
+    fn clear(&mut self) {
+        self.packets.clear();
+        self.bytes = 0;
+    }
+}
+
 /// VM-thread-owned vsock device + host connection table.
 pub struct VsockHost {
     enabled: bool,
@@ -647,7 +770,7 @@ pub struct VsockHost {
     pub rx_max: usize,
     buf_alloc: u32,
     next_local_port: u32,
-    to_guest: VecDeque<Vec<u8>>,
+    to_guest: GuestQueue,
     conns: HashMap<(u32, u32), Conn>,
     notify: VsockNotifyFn,
     closed: bool,
@@ -658,23 +781,24 @@ impl VsockHost {
         Self {
             enabled,
             guest_cid: VSOCK_GUEST_CID,
-            rx_max: DEFAULT_MAX_PAYLOAD + VSOCK_HEADER_SIZE,
+            rx_max: DEFAULT_MAX_PAYLOAD.saturating_add(VSOCK_HEADER_SIZE),
             buf_alloc: DEFAULT_BUF_ALLOC,
             next_local_port: FIRST_HOST_PORT,
-            to_guest: VecDeque::new(),
+            to_guest: GuestQueue::default(),
             conns: HashMap::new(),
             notify,
             closed: false,
         }
     }
 
-    fn max_payload(&self) -> usize {
+    /// Largest host -> guest payload the guest's RX buffer (`rx_max`) can receive in one packet.
+    fn max_tx_to_guest_payload(&self) -> usize {
         self.rx_max.saturating_sub(VSOCK_HEADER_SIZE).clamp(4096, DEFAULT_MAX_PAYLOAD)
     }
 
     pub fn driver_init(&mut self, guest_cid: u32, rx_max: u32) -> i32 {
         if !self.enabled {
-            return -ENODEV;
+            return ERR_ENODEV;
         }
         self.guest_cid = u64::from(guest_cid);
         if rx_max as usize > VSOCK_HEADER_SIZE {
@@ -684,18 +808,20 @@ impl VsockHost {
     }
 
     pub fn driver_rx_len(&self) -> i32 {
-        self.to_guest.front().map_or(0, |p| p.len() as i32)
+        self.to_guest.front_len()
     }
 
     pub fn driver_recv(&mut self, ram: &RamSlice, buf_ptr: usize, max: usize) -> i32 {
-        let Some(pkt) = self.to_guest.pop_front() else {
+        let Some(pkt) = self.to_guest.pop() else {
             return 0;
         };
         if buf_ptr != 0 {
             let n = pkt.len().min(max);
-            let _ = ram.write_bytes(buf_ptr, &pkt[..n]);
+            if let Some(slice) = pkt.get(..n) {
+                let _ = ram.write_bytes(buf_ptr, slice);
+            }
         }
-        pkt.len() as i32
+        i32::try_from(pkt.len()).unwrap_or(i32::MAX)
     }
 
     /// Processes a packet sent from the guest (`wasm_driver_vsock_send`).
@@ -708,21 +834,24 @@ impl VsockHost {
         len: usize,
     ) -> (i32, bool) {
         let Some(hdr_bytes) = ram.get(hdr_ptr, VSOCK_HEADER_SIZE) else {
-            return (-22, false);
+            return (ERR_EINVAL, false);
         };
         let Some(h) = VsockHeader::decode(hdr_bytes) else {
-            return (-22, false);
+            return (ERR_EINVAL, false);
         };
-        let payload = if len > 0 {
+        if len > MAX_GUEST_TX_PAYLOAD || usize::try_from(h.len).ok() != Some(len) {
+            return (ERR_EINVAL, false);
+        }
+        let payload: &[u8] = if len > 0 {
             let Some(p) = ram.get(data_ptr, len) else {
-                return (-22, false);
+                return (ERR_EINVAL, false);
             };
-            p.to_vec()
+            p
         } else {
-            Vec::new()
+            &[]
         };
         let before = self.to_guest.len();
-        self.on_guest_packet(h, &payload);
+        self.on_guest_packet(h, payload);
         (0, self.to_guest.len() > before)
     }
 
@@ -738,6 +867,13 @@ impl VsockHost {
             let _ = reply.send(Err(io::Error::new(
                 io::ErrorKind::ConnectionAborted,
                 "vsock host is closed",
+            )));
+            return false;
+        }
+        if !self.to_guest.can_queue_normal(VSOCK_HEADER_SIZE) {
+            let _ = reply.send(Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "vsock guest RX queue is full",
             )));
             return false;
         }
@@ -759,16 +895,16 @@ impl VsockHost {
             shut_sent: 0,
             shut_write_wanted: false,
             close_wanted: false,
+            credit_update_pending: false,
             credit_retry_at: None,
             close_timeout_at: None,
             connect_reply: Some(reply),
-            connect_deadline: Some(Instant::now() + timeout),
+            connect_deadline: Instant::now().checked_add(timeout),
         };
         let pkt =
             conn.header(self.guest_cid, self.buf_alloc, VSOCK_OP_REQUEST, 0).encode_packet(&[]);
         self.conns.insert((local_port, remote_port), conn);
-        self.to_guest.push_back(pkt);
-        true
+        self.to_guest.push_normal(pkt)
     }
 
     /// Handles a host-side stream action (`WakeTx`, `Consumed`, `ShutdownWrite`, `Close`, `Reset`).
@@ -782,7 +918,8 @@ impl VsockHost {
             VsockAction::Consumed { local_port, remote_port, bytes } => {
                 let key = (local_port, remote_port);
                 if let Some(c) = self.conns.get_mut(&key) {
-                    c.fwd_cnt = c.fwd_cnt.wrapping_add(bytes);
+                    let unread_in_flight = c.rx_cnt.wrapping_sub(c.fwd_cnt);
+                    c.fwd_cnt = c.fwd_cnt.wrapping_add(bytes.min(unread_in_flight));
                     if c.state == ConnState::Established {
                         let buf = if c.peer_buf_alloc > 0 {
                             self.buf_alloc.min(c.peer_buf_alloc)
@@ -792,10 +929,22 @@ impl VsockHost {
                         let in_flight = c.rx_cnt.wrapping_sub(c.sent_fwd);
                         let peer_free = buf.saturating_sub(in_flight);
                         if peer_free < buf / 2 && c.fwd_cnt != c.sent_fwd {
-                            let pkt = c
-                                .header(self.guest_cid, self.buf_alloc, VSOCK_OP_CREDIT_UPDATE, 0)
-                                .encode_packet(&[]);
-                            self.to_guest.push_back(pkt);
+                            if self.to_guest.can_queue_priority(VSOCK_HEADER_SIZE) {
+                                let pkt = c
+                                    .header(
+                                        self.guest_cid,
+                                        self.buf_alloc,
+                                        VSOCK_OP_CREDIT_UPDATE,
+                                        0,
+                                    )
+                                    .encode_packet(&[]);
+                                self.to_guest.push_priority(pkt);
+                            } else {
+                                c.credit_update_pending = true;
+                                if c.credit_retry_at.is_none() {
+                                    c.credit_retry_at = Instant::now().checked_add(CREDIT_RETRY);
+                                }
+                            }
                         }
                     }
                 }
@@ -897,7 +1046,7 @@ impl VsockHost {
     fn alloc_local_port(&mut self, remote_port: u32) -> u32 {
         for _ in 0..16384 {
             let p = self.next_local_port;
-            self.next_local_port = if p == u32::MAX { FIRST_HOST_PORT } else { p + 1 };
+            self.next_local_port = p.checked_add(1).unwrap_or(FIRST_HOST_PORT);
             if !self.conns.contains_key(&(p, remote_port)) {
                 return p;
             }
@@ -925,7 +1074,7 @@ impl VsockHost {
                 fwd_cnt: 0,
             }
             .encode_packet(&[]);
-            self.to_guest.push_back(rst);
+            self.to_guest.push_control(rst);
             return;
         }
 
@@ -944,7 +1093,7 @@ impl VsockHost {
                     fwd_cnt: 0,
                 }
                 .encode_packet(&[]);
-                self.to_guest.push_back(rst);
+                self.to_guest.push_control(rst);
             }
             return;
         };
@@ -980,7 +1129,15 @@ impl VsockHost {
                 if !payload.is_empty()
                     && matches!(c.state, ConnState::Established | ConnState::Closing)
                 {
-                    c.rx_cnt = c.rx_cnt.wrapping_add(payload.len() as u32);
+                    let in_flight = c.rx_cnt.wrapping_sub(c.fwd_cnt);
+                    let remaining =
+                        usize::try_from(self.buf_alloc.saturating_sub(in_flight)).unwrap_or(0);
+                    if payload.len() > remaining {
+                        self.reset_conn(key, io::ErrorKind::ConnectionReset);
+                        return;
+                    }
+                    let len_u32 = u32::try_from(payload.len()).unwrap_or(u32::MAX);
+                    c.rx_cnt = c.rx_cnt.wrapping_add(len_u32);
                     c.shared.push_rx(payload);
                 }
             }
@@ -997,7 +1154,7 @@ impl VsockHost {
                     let pkt = c
                         .header(self.guest_cid, self.buf_alloc, VSOCK_OP_RST, 0)
                         .encode_packet(&[]);
-                    self.to_guest.push_back(pkt);
+                    self.to_guest.push_priority(pkt);
                     c.state = ConnState::Closed;
                     c.shared.set_rx_eof();
                     self.conns.remove(&key);
@@ -1028,10 +1185,12 @@ impl VsockHost {
                 return;
             }
             VSOCK_OP_CREDIT_REQUEST => {
-                let pkt = c
-                    .header(self.guest_cid, self.buf_alloc, VSOCK_OP_CREDIT_UPDATE, 0)
-                    .encode_packet(&[]);
-                self.to_guest.push_back(pkt);
+                if self.to_guest.can_queue_normal(VSOCK_HEADER_SIZE) {
+                    let pkt = c
+                        .header(self.guest_cid, self.buf_alloc, VSOCK_OP_CREDIT_UPDATE, 0)
+                        .encode_packet(&[]);
+                    self.to_guest.push_control(pkt);
+                }
             }
             VSOCK_OP_CREDIT_UPDATE => {}
             _ => {
@@ -1041,7 +1200,7 @@ impl VsockHost {
         }
 
         if let Some(c) = self.conns.get_mut(&key) {
-            if c.credit() > before_credit {
+            if c.credit() > before_credit && !c.credit_update_pending {
                 c.credit_retry_at = None;
             }
         }
@@ -1049,7 +1208,7 @@ impl VsockHost {
     }
 
     fn flush_conn(&mut self, key: (u32, u32)) {
-        let max_payload = self.max_payload();
+        let max_payload = self.max_tx_to_guest_payload();
         let guest_cid = self.guest_cid;
         let buf_alloc = self.buf_alloc;
 
@@ -1070,22 +1229,41 @@ impl VsockHost {
             let credit = c.credit() as usize;
             if credit == 0 {
                 if c.credit_retry_at.is_none() {
-                    let pkt = c
-                        .header(guest_cid, buf_alloc, VSOCK_OP_CREDIT_REQUEST, 0)
-                        .encode_packet(&[]);
-                    self.to_guest.push_back(pkt);
-                    c.credit_retry_at = Some(Instant::now() + CREDIT_RETRY);
+                    if self.to_guest.can_queue_normal(VSOCK_HEADER_SIZE) {
+                        let pkt = c
+                            .header(guest_cid, buf_alloc, VSOCK_OP_CREDIT_REQUEST, 0)
+                            .encode_packet(&[]);
+                        self.to_guest.push_normal(pkt);
+                    }
+                    c.credit_retry_at = Instant::now().checked_add(CREDIT_RETRY);
                 }
-                return;
+                break;
             }
-            let take = credit.min(max_payload);
+            let Some(room) = self.to_guest.room_for_payload() else {
+                if c.credit_retry_at.is_none() {
+                    c.credit_retry_at = Instant::now().checked_add(CREDIT_RETRY);
+                }
+                break;
+            };
+            let take = credit.min(max_payload).min(room);
             let chunk = c.shared.take_tx(take);
             if chunk.is_empty() {
                 break;
             }
-            c.tx_cnt = c.tx_cnt.wrapping_add(chunk.len() as u32);
+            let len_u32 = u32::try_from(chunk.len()).unwrap_or(u32::MAX);
+            c.tx_cnt = c.tx_cnt.wrapping_add(len_u32);
             let pkt = c.header(guest_cid, buf_alloc, VSOCK_OP_RW, 0).encode_packet(&chunk);
-            self.to_guest.push_back(pkt);
+            self.to_guest.push_normal(pkt);
+        }
+
+        if c.credit_update_pending && c.fwd_cnt != c.sent_fwd {
+            if self.to_guest.can_queue_priority(VSOCK_HEADER_SIZE) {
+                let pkt =
+                    c.header(guest_cid, buf_alloc, VSOCK_OP_CREDIT_UPDATE, 0).encode_packet(&[]);
+                self.to_guest.push_priority(pkt);
+            } else if c.credit_retry_at.is_none() {
+                c.credit_retry_at = Instant::now().checked_add(CREDIT_RETRY);
+            }
         }
 
         // Send SHUTDOWN_SEND / SHUTDOWN_RCV once pending TX has drained.
@@ -1098,24 +1276,36 @@ impl VsockHost {
         }
         let add = want_flags & !c.shut_sent;
         if add != 0 {
+            if !self.to_guest.can_queue_priority(VSOCK_HEADER_SIZE) {
+                if c.credit_retry_at.is_none() {
+                    c.credit_retry_at = Instant::now().checked_add(CREDIT_RETRY);
+                }
+                return;
+            }
             c.shut_sent |= add;
             let pkt =
                 c.header(guest_cid, buf_alloc, VSOCK_OP_SHUTDOWN, c.shut_sent).encode_packet(&[]);
-            self.to_guest.push_back(pkt);
+            self.to_guest.push_priority(pkt);
         }
 
         let both_done = ((c.shut_sent & VSOCK_SHUTDOWN_SEND) != 0 || c.peer_shut_rcv)
             && (c.peer_shut_send || c.close_wanted);
         if both_done {
             if c.shut_sent != (VSOCK_SHUTDOWN_RCV | VSOCK_SHUTDOWN_SEND) {
+                if !self.to_guest.can_queue_priority(VSOCK_HEADER_SIZE) {
+                    if c.credit_retry_at.is_none() {
+                        c.credit_retry_at = Instant::now().checked_add(CREDIT_RETRY);
+                    }
+                    return;
+                }
                 c.shut_sent = VSOCK_SHUTDOWN_RCV | VSOCK_SHUTDOWN_SEND;
                 let pkt = c
                     .header(guest_cid, buf_alloc, VSOCK_OP_SHUTDOWN, c.shut_sent)
                     .encode_packet(&[]);
-                self.to_guest.push_back(pkt);
+                self.to_guest.push_priority(pkt);
             }
             c.state = ConnState::Closing;
-            c.close_timeout_at = Some(Instant::now() + CLOSE_TIMEOUT);
+            c.close_timeout_at = Instant::now().checked_add(CLOSE_TIMEOUT);
         }
     }
 
@@ -1125,7 +1315,7 @@ impl VsockHost {
         };
         if c.state != ConnState::Closed {
             let pkt = c.header(self.guest_cid, self.buf_alloc, VSOCK_OP_RST, 0).encode_packet(&[]);
-            self.to_guest.push_back(pkt);
+            self.to_guest.push_priority(pkt);
             c.state = ConnState::Closed;
         }
         if let Some(reply) = c.connect_reply.take() {

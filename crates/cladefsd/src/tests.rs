@@ -731,3 +731,5 @@ mod transient;
 
 #[cfg(all(target_os = "linux", not(madsim)))]
 mod stream;
+
+mod vsock;

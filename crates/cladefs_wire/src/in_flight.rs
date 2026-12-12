@@ -4,8 +4,9 @@
 
 //! In-flight byte accounting for a tenant's VM connections (TASK-149.35).
 
-use std::sync::Arc;
+use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 
 /// Where an [`InFlight`]'s default budget comes from when no per-tenant budget is set.
 pub enum DefaultBudget {
@@ -40,11 +41,18 @@ pub struct InFlight {
     default: DefaultBudget,
     /// cladefs: a tenant's, what every tenant's together hold within too.
     within: Option<Arc<InFlight>>,
+    /// Per-member share kept available in `within` before other members borrow above their own
+    /// share (mirrors `RESERVED_CONNECTIONS`, board 17162).
+    reserved: u64,
+    /// Live member pools sharing this parent pool, also serializing multi-pool admission checks.
+    members: Mutex<Vec<Weak<InFlight>>>,
 }
 
 impl InFlight {
-    /// Creates an [`InFlight`] counter with the given default budget and optional parent ceiling.
-    pub fn made(default: DefaultBudget, within: Option<Arc<InFlight>>) -> Self {
+    /// Creates a root [`InFlight`] counter with the given default budget. Member pools sharing a
+    /// parent must be created via [`InFlight::within`] so they are registered and keep a reserved
+    /// share.
+    pub fn made(default: DefaultBudget) -> Self {
         Self {
             held: AtomicU64::new(0),
             budget: AtomicU64::new(0),
@@ -52,8 +60,31 @@ impl InFlight {
             peak: AtomicU64::new(0),
             less: event_listener::Event::new(),
             default,
-            within,
+            within: None,
+            reserved: 0,
+            members: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Creates a member [`InFlight`] counter sharing `parent`, reserving `reserved` bytes of
+    /// `parent` for this member before other members can borrow past their own reserved shares
+    /// (board 17162).
+    pub fn within(parent: &Arc<InFlight>, default: DefaultBudget, reserved: u64) -> Arc<Self> {
+        let child = Arc::new(Self {
+            held: AtomicU64::new(0),
+            budget: AtomicU64::new(0),
+            governed: AtomicU64::new(u64::MAX),
+            peak: AtomicU64::new(0),
+            less: event_listener::Event::new(),
+            default,
+            within: Some(Arc::clone(parent)),
+            reserved,
+            members: Mutex::new(Vec::new()),
+        });
+        let mut members = parent.members.lock().unwrap();
+        members.retain(|w| w.strong_count() > 0);
+        members.push(Arc::downgrade(&child));
+        child
     }
 
     /// cladefs: the governor allows it `bytes` at most, a payload's at least (board 8465).
@@ -74,13 +105,19 @@ impl InFlight {
         self.peak.load(Ordering::Relaxed)
     }
 
-    /// Its budget: its own, or its default; no more than the governor allows.
+    /// Its budget: its own, or its default; no more than the governor allows, and for a member of
+    /// a shared total pool, capped at half the shared total (at least one `MAX_PAYLOAD`, board
+    /// 17162) so one tenant cannot monopolize a governed total.
     pub fn budget(&self) -> u64 {
-        let budget = match self.budget.load(Ordering::Relaxed) {
+        let own = match self.budget.load(Ordering::Relaxed) {
             0 => self.default.get(),
             budget => budget,
-        };
-        budget.min(self.governed.load(Ordering::Relaxed))
+        }
+        .min(self.governed.load(Ordering::Relaxed));
+        match &self.within {
+            Some(within) => own.min((within.budget() / 2).max(crate::wire::MAX_PAYLOAD)),
+            None => own,
+        }
     }
 
     /// Sets or clears an explicit per-tenant budget override.
@@ -115,48 +152,110 @@ impl InFlight {
         }
     }
 
-    /// Holds `bytes` more, if they are within its budget, or it holds nothing.
-    fn try_take(&self, bytes: u64) -> bool {
+    /// Holds `bytes` more on a standalone/root pool, if they are within its budget, or it holds
+    /// nothing.
+    fn try_take_root(&self, bytes: u64) -> bool {
+        let _guard = self.members.lock().unwrap();
+        let held = self.held.load(Ordering::Relaxed);
         let budget = self.budget();
-        let taken = self.held.try_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
-            (held == 0 || held + bytes <= budget).then_some(held + bytes)
-        });
-        if let Ok(held) = taken {
-            self.peak.fetch_max(held + bytes, Ordering::Relaxed);
+        if held != 0 && held.saturating_add(bytes) > budget {
+            return false;
         }
-        taken.is_ok()
+        let now = self.held.fetch_add(bytes, Ordering::Relaxed).saturating_add(bytes);
+        self.peak.fetch_max(now, Ordering::Relaxed);
+        true
+    }
+
+    /// Atomically checks both this member's budget and `within`'s budget (preserving every other
+    /// live member's unspent reserved share when this member borrows above its own `reserved`
+    /// share) and commits `bytes` to both counters if admitted.
+    fn try_take_within(&self, within: &InFlight, bytes: u64) -> bool {
+        let mut members = within.members.lock().unwrap();
+        let own = self.held.load(Ordering::Relaxed);
+        let own_budget = self.budget();
+        let own_after = own.saturating_add(bytes);
+        if own != 0 && own_after > own_budget {
+            return false;
+        }
+        let total_held = within.held.load(Ordering::Relaxed);
+        let total_budget = within.budget();
+        let fits = if own_after <= self.reserved {
+            total_held == 0 || total_held.saturating_add(bytes) <= total_budget
+        } else {
+            let mut other_kept: u64 = 0;
+            members.retain(|w| {
+                let Some(member) = w.upgrade() else {
+                    return false;
+                };
+                if !std::ptr::eq(Arc::as_ptr(&member), self as *const Self) {
+                    let member_held = member.held.load(Ordering::Relaxed);
+                    let member_reserved = member.reserved.min(member.budget());
+                    other_kept =
+                        other_kept.saturating_add(member_reserved.saturating_sub(member_held));
+                }
+                true
+            });
+            total_held == 0
+                || total_held.saturating_add(bytes).saturating_add(other_kept) <= total_budget
+        };
+        if !fits {
+            return false;
+        }
+        let own_now = self.held.fetch_add(bytes, Ordering::Relaxed).saturating_add(bytes);
+        self.peak.fetch_max(own_now, Ordering::Relaxed);
+        let total_now = within.held.fetch_add(bytes, Ordering::Relaxed).saturating_add(bytes);
+        within.peak.fetch_max(total_now, Ordering::Relaxed);
+        true
     }
 
     /// Holds `bytes` more, once they are within its budget, or it holds nothing: waiting, holding
-    /// no thread, until then. cladefs: a tenant's, then within every tenant's, as it is (board
-    /// 8465): what it took of its own given back if it is dropped waiting for that.
+    /// no thread, until then. cladefs: a tenant's and every tenant's together (boards 8465,
+    /// 17162), checked atomically so waiting leaks no reservation and never hides another member's
+    /// reserved share.
     pub async fn take(&self, bytes: u64) {
-        self.take_own(bytes).await;
-        let Some(within) = &self.within else { return };
-        /// What a tenant took of its own, given back unless every tenant's is taken too.
-        struct Taken<'a>(&'a InFlight, u64);
-        impl Drop for Taken<'_> {
-            fn drop(&mut self) {
-                self.0.held.fetch_sub(self.1, Ordering::Relaxed);
-                self.0.changed();
+        let Some(within) = &self.within else {
+            loop {
+                if self.try_take_root(bytes) {
+                    return;
+                }
+                let less = self.less.listen();
+                if self.try_take_root(bytes) {
+                    return;
+                }
+                less.await;
             }
-        }
-        let taken = Taken(self, bytes);
-        within.take_own(bytes).await;
-        std::mem::forget(taken);
-    }
-
-    /// Holds `bytes` more of its own, as [`InFlight::take`] does, its budget alone looked at.
-    async fn take_own(&self, bytes: u64) {
+        };
         loop {
-            if self.try_take(bytes) {
+            if self.try_take_within(within, bytes) {
                 return;
             }
-            let less = self.less.listen();
-            if self.try_take(bytes) {
+            let own_less = self.less.listen();
+            let total_less = within.less.listen();
+            if self.try_take_within(within, bytes) {
                 return;
             }
-            less.await;
+            wait_either(own_less, total_less).await;
         }
     }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        if let Some(within) = &self.within {
+            within.changed();
+        }
+    }
+}
+
+async fn wait_either(a: event_listener::EventListener, b: event_listener::EventListener) {
+    let mut a = std::pin::pin!(a);
+    let mut b = std::pin::pin!(b);
+    std::future::poll_fn(|cx| {
+        if a.as_mut().poll(cx).is_ready() || b.as_mut().poll(cx).is_ready() {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await;
 }

@@ -597,9 +597,16 @@ impl Windows {
             let attach = requests.recv().unwrap();
             assert!(matches!(attach.change, Change::Disk { .. }));
             attach.answer.send(Ok(size)).unwrap();
-            let detach = requests.recv().unwrap();
-            assert!(matches!(detach.change, Change::DetachDisk));
-            detach.answer.send(Ok(0)).unwrap();
+            while let Ok(req) = requests.recv() {
+                match req.change {
+                    Change::Commit { .. } => req.answer.send(Ok(0)).unwrap(),
+                    Change::DetachDisk => {
+                        req.answer.send(Ok(0)).unwrap();
+                        break;
+                    }
+                    _ => panic!("unexpected change on test_disk"),
+                }
+            }
             drop(registered);
         })
     }

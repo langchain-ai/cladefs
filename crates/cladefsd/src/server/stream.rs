@@ -1369,7 +1369,13 @@ impl Connection {
                 return;
             }
             let mut bytes = vec![0u8; readable];
-            if let Err(err) = read_exact_async(&stream, &mut bytes).await {
+            // A stream may be idle between requests. Once it holds credit, the
+            // deadline covers the entire body, regardless of partial progress.
+            let limit = super::stall_bound() + crate::wire::transfer_time(readable as u64);
+            if let Err(err) = tokio::time::timeout(limit, read_exact_async(&stream, &mut bytes))
+                .await
+                .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
+            {
                 log::info!("cladefsd: a guest's stream ended within a request: {err}");
                 replies.credit.give(held);
                 return;

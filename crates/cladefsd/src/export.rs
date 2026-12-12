@@ -863,6 +863,9 @@ mod real {
 
             let disk = InProcessDaxDisk::open(daemon, spec.effective_cell, spec.read_only)?;
             let mut cfg = VmConfig::new(kernel_bytes);
+            // Export guests run stock Linux 9pd/knfsd and do not need guest-driven Wasm JIT
+            // compilation inside the shared multi-tenant daemon (board 17172).
+            cfg.jit = false;
             cfg.initrd = initrd_bytes;
             cfg.cmdline = Some("console=hvc0 rdinit=/init".to_owned());
             cfg.memory_mib = u64::from(runtime.memory_mib.unwrap_or(512));

@@ -1026,6 +1026,15 @@ pub const MAX_FDS: usize = 2;
 /// a message whole, at once, as it sends and reads on threads of its own (hotbed question 481).
 pub const STALL: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// Allow the idle grace period plus transfer time at 16 MiB/s. One deadline
+/// per message, including partial reads, so a trickle cannot renew a reservation.
+pub fn transfer_time(bytes: u64) -> std::time::Duration {
+    const MIN_RATE: u128 = 16 << 20;
+    let nanos =
+        (u128::from(bytes).saturating_mul(1_000_000_000) / MIN_RATE).min(u128::from(u64::MAX));
+    std::time::Duration::from_nanos(nanos as u64)
+}
+
 /// A message received.
 pub struct Message {
     pub header: Header,
@@ -1177,6 +1186,11 @@ struct Queue {
 
 /// A message, as much of it as the socket has not taken.
 struct Queued {
+    enqueued: std::time::Instant,
+    /// Minimum-rate transfer allowance covering all bytes queued ahead of this message plus this
+    /// message itself when it was enqueued (board 17162), so pipelined readers draining at >=
+    /// `MIN_RATE` are not evicted while slow-drip readers time out even across queued messages.
+    allowance: std::time::Duration,
     header: [u8; size_of::<Header>()],
     payload: Vec<u8>,
     /// How many of its bytes, its header's then its payload's, were sent.
@@ -1312,26 +1326,38 @@ impl AsyncSender {
         header.len = payload.len() as u64;
         header.fds = fds.len() as u32;
         let header = header.as_bytes().try_into().unwrap();
-        let message = Queued { header, payload, sent: 0 };
+        let bytes_ahead = self.queued();
+        let total_for_msg = bytes_ahead
+            .saturating_add(size_of::<Header>() as u64)
+            .saturating_add(payload.len() as u64);
+        let message = Queued {
+            enqueued: std::time::Instant::now(),
+            allowance: transfer_time(total_for_msg),
+            header,
+            payload,
+            sent: 0,
+        };
         if let Some(failed) = queue.failed {
             return Err(failed.into());
         }
         self.queue_more(message.left());
         if queue.messages.is_empty() {
-            queue.moved = Some(std::time::Instant::now());
+            queue.moved = Some(message.enqueued);
         }
         queue.messages.push_back((message, fds));
         Ok(())
     }
 
-    /// cladefs: how long, as of `now`, its socket has taken none of what is queued: none with
-    /// nothing queued (board 8459). A VM process past [`STALL`] the daemon lets go.
+    /// Time without progress, or the oldest queued message's age beyond its
+    /// transfer allowance, whichever is longer. The watchdog adds its idle grace.
     pub fn stalled(&self, now: std::time::Instant) -> std::time::Duration {
         let queue = self.queue.lock().unwrap();
-        match (queue.messages.is_empty(), queue.moved) {
-            (false, Some(moved)) => now.saturating_duration_since(moved),
-            _ => std::time::Duration::ZERO,
-        }
+        let Some((first, _)) = queue.messages.front() else {
+            return std::time::Duration::ZERO;
+        };
+        let age = now.saturating_duration_since(first.enqueued);
+        let idle = now.saturating_duration_since(queue.moved.unwrap_or(first.enqueued));
+        idle.max(age.saturating_sub(first.allowance))
     }
 
     /// Writes what `queue` holds, unless the task draining it does: fails once the socket failed.
@@ -1807,9 +1833,7 @@ impl AsyncReceiver {
     /// [`Receiver::receive`] gives it, a payload of [`MAX_PAYLOAD`] at most: if `admit`, given its
     /// header, admits it, before its payload is read (TASK-79.16), with what admitting it gave, as
     /// what the daemon holds for it counted: which, its payload never read whole, is dropped
-    /// with it (TASK-548). cladefs: `TimedOut` once no byte of a payload it admitted has come for
-    /// [`STALL`], as a VM process sending a header and nothing more held what it was admitted
-    /// with for good (board 8459).
+    /// with it (TASK-548). Time out both idle and slow payloads (boards 8459, 17162).
     pub async fn receive<A, F: std::future::Future<Output = io::Result<A>>>(
         &mut self,
         admit: impl FnOnce(&Header) -> F,
@@ -1840,15 +1864,21 @@ impl AsyncReceiver {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "a message too large"));
         }
         let admitted = admit(&header).await?;
+        let deadline = tokio::time::Instant::now() + STALL + transfer_time(header.len);
         let mut payload = vec![0; header.len as usize];
         let mut at = 0;
         while at < payload.len() {
-            let Ok(read) = tokio::time::timeout(STALL, self.read(&mut payload[at..], false)).await
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                let what =
+                    format!("payload deadline reached, {at} of {} bytes received", payload.len());
+                return Err(io::Error::new(io::ErrorKind::TimedOut, what));
+            }
+            let Ok(read) =
+                tokio::time::timeout(left.min(STALL), self.read(&mut payload[at..], false)).await
             else {
-                let what = format!(
-                    "a payload stalled, {at} of its {} bytes received and none for {STALL:?}",
-                    payload.len()
-                );
+                let what =
+                    format!("payload deadline reached, {at} of {} bytes received", payload.len());
                 return Err(io::Error::new(io::ErrorKind::TimedOut, what));
             };
             match read? {
