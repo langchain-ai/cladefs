@@ -300,6 +300,75 @@ _tlx_manifests_repo = repository_rule(
     doc = "Mirrors vendor/tlx's Cargo manifests into an external repo so crate_universe never writes inside the git submodule.",
 )
 
+def _sashiko_manifests_repo_impl(rctx):
+    vendor_build = rctx.path(rctx.attr.vendor_build)
+    sashiko_dir = vendor_build.dirname.get_child("sashiko")
+    root_toml = sashiko_dir.get_child("Cargo.toml")
+
+    if not root_toml.exists:
+        # Submodule not initialized (e.g. CI jobs with submodules: false): emit a valid empty
+        # workspace stub so @crates and other crate_universe repos still evaluate cleanly.
+        rctx.file(
+            "Cargo.toml",
+            '[package]\nname = "sashiko-uninitialized"\nversion = "0.0.0"\nedition = "2024"\n',
+        )
+        rctx.file(
+            "Cargo.lock",
+            'version = 4\n\n[[package]]\nname = "sashiko-uninitialized"\nversion = "0.0.0"\n',
+        )
+        rctx.file("src/lib.rs", "")
+        rctx.file(
+            "BUILD.bazel",
+            'exports_files(["Cargo.toml", "Cargo.lock"], visibility = ["//visibility:public"])\n',
+        )
+        return
+
+    # Mirror Cargo.toml with default = [] so Bazel resolves only local-review dependencies
+    # (skipping heavy server-only C/TLS deps like libsql/aws-lc-rs).
+    root_text = rctx.read(root_toml).replace('default = ["server"]', "default = []")
+    rctx.file("Cargo.toml", root_text)
+    rctx.file("Cargo.lock", rctx.read(sashiko_dir.get_child("Cargo.lock")))
+
+    # Symlink root src/ and build.rs so cargo metadata resolves the root package cleanly.
+    for name in ("src", "build.rs"):
+        child = sashiko_dir.get_child(name)
+        if child.exists:
+            rctx.symlink(child, name)
+
+    exported = ['"Cargo.toml"', '"Cargo.lock"']
+    for rel_dir in (
+        "crates/sashiko-notes-pack",
+        "projects/linux/prompts/notes/6.18",
+        "projects/linux/prompts/notes/7.3",
+    ):
+        member_dir = sashiko_dir
+        for part in rel_dir.split("/"):
+            member_dir = member_dir.get_child(part)
+        manifest = member_dir.get_child("Cargo.toml")
+        if not manifest.exists:
+            continue
+        rctx.file(rel_dir + "/Cargo.toml", rctx.read(manifest))
+        for entry in member_dir.readdir():
+            if entry.basename in ("Cargo.toml", "BUILD", "BUILD.bazel"):
+                continue
+            rctx.symlink(entry, rel_dir + "/" + entry.basename)
+        exported.append('"{}/Cargo.toml"'.format(rel_dir))
+
+    rctx.file(
+        "BUILD.bazel",
+        'exports_files([{}], visibility = ["//visibility:public"])\n'.format(
+            ", ".join(exported),
+        ),
+    )
+
+_sashiko_manifests_repo = repository_rule(
+    implementation = _sashiko_manifests_repo_impl,
+    attrs = {
+        "vendor_build": attr.label(mandatory = True, allow_single_file = True),
+    },
+    doc = "Mirrors vendor/sashiko's Cargo manifests into an external repo so crate_universe never writes inside the git submodule.",
+)
+
 def _cargo_manifests_ext_impl(mctx):
     for mod in mctx.modules:
         for cfg in mod.tags.workspace:
@@ -316,6 +385,11 @@ def _cargo_manifests_ext_impl(mctx):
             )
         for cfg in mod.tags.tlx:
             _tlx_manifests_repo(
+                name = cfg.name,
+                vendor_build = cfg.vendor_build,
+            )
+        for cfg in mod.tags.sashiko:
+            _sashiko_manifests_repo(
                 name = cfg.name,
                 vendor_build = cfg.vendor_build,
             )
@@ -343,10 +417,18 @@ _tlx_tag = tag_class(
     },
 )
 
+_sashiko_tag = tag_class(
+    attrs = {
+        "name": attr.string(mandatory = True),
+        "vendor_build": attr.label(mandatory = True, allow_single_file = True),
+    },
+)
+
 cargo_manifests = module_extension(
     implementation = _cargo_manifests_ext_impl,
     tag_classes = {
         "firecracker": _firecracker_tag,
+        "sashiko": _sashiko_tag,
         "tlx": _tlx_tag,
         "workspace": _workspace_tag,
     },

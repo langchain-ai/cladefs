@@ -10,3 +10,7 @@
 	path = vendor/tlx
 	url = https://github.com/semistrict/tlx.git
 	branch = main
+[submodule "vendor/sashiko"]
+	path = vendor/sashiko
+	url = https://github.com/semistrict/sashiko.git
+	branch = main
