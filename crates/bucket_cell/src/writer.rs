@@ -1124,7 +1124,7 @@ impl<B: Bucket> Writer<B> {
                 return Err(error.clone());
             }
             let grant = if acquire_budget {
-                Some(self.budget.enter(Priority::Demand, body.len).1.await)
+                Some(self.budget.hold(Priority::Demand, body.len).await)
             } else {
                 None
             };
@@ -1158,6 +1158,17 @@ impl<B: Bucket> Writer<B> {
         }
     }
 
+    /// Executes one object-storage create PUT while tracking active PUT concurrency and recording
+    /// per-PUT duration and payload size on [`Self::budget`] (board 17254).
+    async fn put_object(&self, key: &str, bytes: Vec<u8>) -> Result<Created, Error> {
+        let len = bytes.len() as u64;
+        let _in_flight = self.budget.start_put();
+        let started = std::time::Instant::now();
+        let created = bucket::create(&*self.bucket, key, bytes).await?;
+        self.budget.record_put(started.elapsed(), len);
+        Ok(created)
+    }
+
     /// Creates the object at `key` of `body`'s bytes, unless an object is there
     /// ([`bucket::create`]), once `check` passes them: read once the writer's budget has room for
     /// them, and held only until the create is done.
@@ -1169,7 +1180,7 @@ impl<B: Bucket> Writer<B> {
     ) -> Result<Created, Error> {
         let (bytes, _grant) = self.read_body_for_upload(key, body, true).await?;
         check(&bytes)?;
-        Ok(bucket::create(&*self.bucket, key, bytes).await?)
+        self.put_object(key, bytes).await
     }
 
     async fn create_pregranted(
@@ -1180,7 +1191,7 @@ impl<B: Bucket> Writer<B> {
     ) -> Result<Created, Error> {
         let (bytes, _grant) = self.read_body_for_upload(key, body, false).await?;
         check(&bytes)?;
-        Ok(bucket::create(&*self.bucket, key, bytes).await?)
+        self.put_object(key, bytes).await
     }
 
     /// cladefs: the head as it last swapped it, or took it. Of layout 39, as its newest state
@@ -1859,8 +1870,8 @@ impl<B: Bucket> Writer<B> {
             (state, checkpoint_bytes)
         };
         let key = self.paths.checkpoint(self.cell, through, self.epoch);
-        match bucket::create(&*self.bucket, &key, checkpoint_bytes).await {
-            Err(error) => return Err(self.stop(Error::from(error))),
+        match self.put_object(&key, checkpoint_bytes).await {
+            Err(error) => return Err(self.stop(error)),
             Ok(Created::Created(_)) => {}
             Ok(Created::Exists(_)) => {
                 return Err(self.stop(Error::Corrupt(format!("{key} holds another checkpoint"))));
@@ -2159,7 +2170,7 @@ impl<B: Bucket> Writer<B> {
         let format = layout::format_for_storage(storage);
         let (checkpoint, kept) =
             crate::checkpoint::encode_kept_as(&state, self.keys.try_encrypting()?, format);
-        bucket::create(&*self.bucket, &key, checkpoint).await?;
+        self.put_object(&key, checkpoint).await?;
         if self.states {
             // cladefs: named by a state of its own, counted by its GET (doc-33).
             {

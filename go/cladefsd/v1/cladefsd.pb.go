@@ -4468,7 +4468,8 @@ func (x *Version) GetShared() bool {
 // The versions of the cell.
 type ListVersionsResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Oldest first: those its head names, then those made here not yet uploaded.
+	// Oldest first: those its head in the bucket names as of the call (`uploaded`), followed (when
+	// this host holds a copy of the cell) by those made here not yet uploaded.
 	Versions      []*Version `protobuf:"bytes,1,rep,name=versions,proto3" json:"versions,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

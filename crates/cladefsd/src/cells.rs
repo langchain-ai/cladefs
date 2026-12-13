@@ -3135,6 +3135,37 @@ pub(super) async fn versions(
     .await
 }
 
+/// cladefs: the uploaded versions of `cell` read directly from its head in `daemon`'s bucket when
+/// this host holds no local copy (board 17336): strictly read-only — takes no placement, fences no
+/// writer, and creates no local directory. Returns `ENOENT` if the cell has no live branch in the
+/// bucket (missing, deleted, or an unfinished fork) and `EACCES` if the cell or its tenant is
+/// shredded/forgotten.
+pub(super) async fn bucket_versions(
+    daemon: &Arc<Daemon>,
+    cell: CellId,
+) -> Result<Vec<cladefs_core::VersionInfo>, CellError> {
+    if cladefs_core::bucket::is_forgotten_on(&daemon.host, cell) {
+        return Err(Errno::EACCES.into());
+    }
+    let read = read_trusted(daemon, cell).await?;
+    let found = read_head(&read)?;
+    let Some(head) = found.filter(|head| !head.deleted() && head.forking().is_none()) else {
+        return Err(Errno::ENOENT.into());
+    };
+    if head.shredded {
+        return Err(Errno::EACCES.into());
+    }
+    Ok(head
+        .versions
+        .into_iter()
+        .map(|version| cladefs_core::VersionInfo {
+            id: version.id,
+            uploaded: true,
+            shared: version.shared,
+        })
+        .collect())
+}
+
 /// cladefs: drops the versions `ids` of the cell at `path` on `daemon`.
 pub(super) async fn drop_versions(
     daemon: &Arc<Daemon>,

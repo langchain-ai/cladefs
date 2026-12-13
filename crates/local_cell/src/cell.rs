@@ -4607,7 +4607,8 @@ impl<D: Dir> LocalCell<D> {
         let sealing = state.uncommitted.open_extents();
         // cladefs: what sealing copied, which the commit's flush syncs: said once past 8 MiB, which
         // the flush of cladefsd's turn writes at once (TASK-221).
-        let (mut copies, mut copied, mut largest) = (0, 0, 0);
+        let (mut copies, mut copied, mut largest) = (0u64, 0u64, 0u64);
+        let (mut sealed_new, mut sealed_new_bytes) = (0u64, 0u64);
         // cladefs: why it copies what it copies, with CLADEFS_SEAL_STATS set (TASK-92.41).
         let mut why = seals::enabled().then(seals::Sealing::default);
         let mut staged = StagedSeal::default();
@@ -4617,6 +4618,8 @@ impl<D: Dir> LocalCell<D> {
             {
                 why.sealed(sealed, len, pieces);
             }
+            let extent_len =
+                state.extents.get(&extent).and_then(Entry::own).map_or(0, |entry| entry.len);
             let bytes = match self.seal(state, extent, &mut staged) {
                 Ok(bytes) => bytes,
                 Err(err) => {
@@ -4624,9 +4627,14 @@ impl<D: Dir> LocalCell<D> {
                     return Err(err);
                 }
             };
-            copies += u64::from(bytes > 0);
-            copied += bytes;
-            largest = largest.max(bytes);
+            if bytes > 0 {
+                copies += 1;
+                copied += bytes;
+                largest = largest.max(bytes);
+            } else if extent_len > 0 {
+                sealed_new += 1;
+                sealed_new_bytes += extent_len;
+            }
         }
         // Phase 2: finalize deferred in-place seals (hard-link first, then write framing tail and
         // fallibly write back dirty pages; if `Dir::link` is unsupported, fall back to a copy that
@@ -4671,6 +4679,12 @@ impl<D: Dir> LocalCell<D> {
                     })
                     .map(|size| {
                         linked_in_place.push(path.clone());
+                        // In-place link unsupported: fell back to copying `*end` bytes.
+                        sealed_new = sealed_new.saturating_sub(1);
+                        sealed_new_bytes = sealed_new_bytes.saturating_sub(*end);
+                        copies += 1;
+                        copied += *end;
+                        largest = largest.max(*end);
                         FinalizedInPlace::Evicted(size)
                     })
                 }
@@ -4731,6 +4745,9 @@ impl<D: Dir> LocalCell<D> {
                 let data = entry.data.clone();
                 state.segments.place(extent, &data);
             }
+        }
+        if let Some(host) = self.dir.host() {
+            host.upload_metrics.record_commit_sealed(sealed_new, sealed_new_bytes, copies, copied);
         }
         if copied > 8 << 20 {
             log::warn!(

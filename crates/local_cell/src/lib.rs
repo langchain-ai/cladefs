@@ -245,7 +245,8 @@ pub use framing::{
 pub use host::{
     CommitDeleteOutcome, DELETE_BUCKET_INTENT, DeleteBucketIntent, DeletedKind, EmptyDirRemoval,
     ExpectedTombstone, GivenUpUnborn, Host, LiveCellMeta, LockedLiveDir, PinnedDir,
-    RemovedAfterSyncError, TombstonedDir, UnmadeOwnership, commit_delete_host, create_cell_dir,
+    RemovedAfterSyncError, SEGMENT_FRAMING_DURATION_BOUNDS_SECS, TombstonedDir, UploadHostStats,
+    UnmadeOwnership, commit_delete_host, create_cell_dir,
     create_cell_dir_inode, create_host_at_version_on, create_host_ephemeral_on, create_host_on,
     create_host_owned_head_with_on, create_host_owned_with_on, create_host_with_on, delete_host_on,
     delete_live_host_on, deleting_host, discard_created_unmade_dir_on, host_bucket, host_cell,

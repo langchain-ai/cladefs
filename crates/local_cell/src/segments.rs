@@ -2093,6 +2093,17 @@ impl Ahead {
 /// 1.9 times over on fxfs-guest-sandboxes against 1.16 in the clear. Its parts looked at ahead are
 /// seen as stored, and held packed in the clear until its framing encrypts them ([`framing`],
 /// TASK-421).
+/// Records one completed segment framing in both the process-wide counters and `dir`'s per-host
+/// upload metrics (board 17254).
+fn record_segment_framing<D: Dir>(dir: &D, started: Instant, in_place: bool, len: u64) {
+    let took = started.elapsed();
+    SEGMENT_CLOSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    SEGMENT_CLOSE_NS.fetch_add(took.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    if let Some(host) = dir.host() {
+        host.upload_metrics.record_segment_framing(took, in_place, len);
+    }
+}
+
 fn frame_segment<D: Dir>(
     dir: &D,
     path: &str,
@@ -2130,9 +2141,7 @@ fn frame_segment<D: Dir>(
             timing.took(framing_phase::COMPRESS);
             if let Some(file) = frame_in_place(dir, (raw_path, raw.file()), path, end, &tail)? {
                 timing.took(framing_phase::WRITE);
-                SEGMENT_CLOSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let nanos = started.elapsed().as_nanos() as u64;
-                SEGMENT_CLOSE_NS.fetch_add(nanos, std::sync::atomic::Ordering::Relaxed);
+                record_segment_framing(dir, started, true, len);
                 return Ok((
                     Arc::new(Framed::new(file, parts, crate::framed::unpacked_for(dir.host()))),
                     How { in_place: true, len, read, held: 0 },
@@ -2150,9 +2159,7 @@ fn frame_segment<D: Dir>(
             }
             write_framed(&file, &tail, end)?;
             timing.took(framing_phase::WRITE);
-            SEGMENT_CLOSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let nanos = started.elapsed().as_nanos() as u64;
-            SEGMENT_CLOSE_NS.fetch_add(nanos, std::sync::atomic::Ordering::Relaxed);
+            record_segment_framing(dir, started, false, len);
             return Ok((
                 Arc::new(Framed::new(
                     Arc::new(file),
@@ -2182,9 +2189,7 @@ fn frame_segment<D: Dir>(
         timing.took(framing_phase::COMPRESS);
         write_framed(&file, &tail, end)?;
         timing.took(framing_phase::WRITE);
-        SEGMENT_CLOSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let nanos = started.elapsed().as_nanos() as u64;
-        SEGMENT_CLOSE_NS.fetch_add(nanos, std::sync::atomic::Ordering::Relaxed);
+        record_segment_framing(dir, started, false, len);
         return Ok((
             Arc::new(Framed::new(Arc::new(file), parts, crate::framed::unpacked_for(dir.host()))),
             How { in_place: false, len, read: len, held: 0 },
@@ -2273,9 +2278,7 @@ fn frame_segment<D: Dir>(
         }
     };
     timing.took(framing_phase::WRITE);
-    SEGMENT_CLOSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let nanos = started.elapsed().as_nanos() as u64;
-    SEGMENT_CLOSE_NS.fetch_add(nanos, std::sync::atomic::Ordering::Relaxed);
+    record_segment_framing(dir, started, how.in_place, len);
     Ok((Arc::new(framed), how))
 }
 

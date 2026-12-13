@@ -3276,6 +3276,21 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     /// thread while it waits (TASK-685.3). Listener is registered before checking state so
     /// lock-free fast-WAL / replicator durability updates can never lose a wakeup.
     async fn wait(&self, waiting: &Waiting) -> Result<(), Failure> {
+        struct LagWaitGuard<'a> {
+            host: Option<&'a crate::Host>,
+            started: std::time::Instant,
+        }
+        impl Drop for LagWaitGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(host) = self.host {
+                    host.upload_metrics.record_lag_wait(self.started.elapsed());
+                }
+            }
+        }
+        let _lag_guard = matches!(waiting, Waiting::For(Awaited::Lag, _)).then(|| LagWaitGuard {
+            host: self.host.as_deref(),
+            started: std::time::Instant::now(),
+        });
         loop {
             let changed = self.changed.listen();
             {

@@ -17,12 +17,30 @@ Standard Linux kbuild host utilities (`make`, `gcc`, `patch`, `flex`, `bison`, `
 
 _KERNEL_BUILD_DATE = "2026-04-08T00:00:00Z"
 
+def _rust_lld(ctx):
+    """Returns (@rules_rust hermetic gcc-ld/ld.lld, rust_tc.all_files).
+
+    Upstream prebuilt LLVM 22.1.8's bin/ld.lld dynamically links host libxml2.so.2, which newer
+    distros (e.g. Ubuntu 26.04, libxml2.so.16 only) do not ship (board 17334). Using @rules_rust's
+    hermetic ld.lld keeps unkernel host links independent of host distro shared libraries.
+    """
+    rust_tc = ctx.toolchains["@rules_rust//rust:toolchain_type"]
+    ld_lld = [
+        f
+        for f in rust_tc.all_files.to_list()
+        if f.path.endswith("/gcc-ld/ld.lld")
+    ]
+    if not ld_lld:
+        fail("rules_rust toolchain ({}) does not provide bin/gcc-ld/ld.lld".format(rust_tc.exec_triple))
+    return ld_lld[0], rust_tc.all_files
+
 def _unkernel_wasm_ld_impl(ctx):
     out_lld = ctx.actions.declare_file("out/wasm-ld")
     clang_bin = ctx.file.clang_bin
     cmake_bin = ctx.file.cmake_bin
     ninja_bin = ctx.file.ninja_bin
     tc_root = clang_bin.dirname[:-len("/bin")]
+    rust_lld, rust_files = _rust_lld(ctx)
     patch_paths = sorted([f.path for f in ctx.files.patches])
     patch_list = " ".join(['"$root/{}"'.format(p) for p in patch_paths])
 
@@ -45,12 +63,17 @@ for p in {patch_list}; do
 done
 
 tc="$root/{tc_root}"
+rust_lld="$root/{rust_lld}"
 cmake_bin="$root/{cmake_bin}"
 ninja_bin="$root/{ninja_bin}"
 export LD_LIBRARY_PATH="$tc/lib:${{LD_LIBRARY_PATH:-}}"
-export PATH="$tc/bin:$(dirname "$cmake_bin"):$(dirname "$ninja_bin"):$PATH"
+export PATH="$(dirname "$rust_lld"):$tc/bin:$(dirname "$cmake_bin"):$(dirname "$ninja_bin"):$PATH"
 jobs="${{CLADEFS_UNKERNEL_JOBS:-$(nproc)}}"
 
+# Link patched wasm-ld with @rules_rust's hermetic gcc-ld/ld.lld rather than
+# @unkernel_llvm_toolchain's bin/ld.lld: upstream's prebuilt LLVM 22.1.8 lld dynamically links
+# host libxml2.so.2, which newer distros (e.g. Ubuntu 26.04, libxml2.so.16 only) do not ship
+# (board 17334). The built wasm-ld itself disables libxml2 (-DLLVM_ENABLE_LIBXML2=OFF).
 "$cmake_bin" -G Ninja -S "$src/llvm" -B "$bld" \\
     -DCMAKE_MAKE_PROGRAM="$ninja_bin" \\
     -DCMAKE_BUILD_TYPE=Release \\
@@ -59,7 +82,7 @@ jobs="${{CLADEFS_UNKERNEL_JOBS:-$(nproc)}}"
     -DLLVM_ENABLE_ASSERTIONS=ON \\
     -DCMAKE_C_COMPILER="$tc/bin/clang" \\
     -DCMAKE_CXX_COMPILER="$tc/bin/clang++" \\
-    -DLLVM_USE_LINKER="$tc/bin/ld.lld" \\
+    -DLLVM_USE_LINKER="$rust_lld" \\
     -DLLVM_INCLUDE_TESTS=OFF \\
     -DLLVM_INCLUDE_BENCHMARKS=OFF \\
     -DLLVM_INCLUDE_EXAMPLES=OFF \\
@@ -73,18 +96,22 @@ chmod 755 "$root/{out_lld}"
         llvm_tar = ctx.file.llvm_archive.path,
         patch_list = patch_list,
         tc_root = tc_root,
+        rust_lld = rust_lld.path,
         cmake_bin = cmake_bin.path,
         ninja_bin = ninja_bin.path,
         out_lld = out_lld.path,
     )
 
     ctx.actions.run_shell(
-        inputs = ctx.files.patches + ctx.files.llvm_toolchain + ctx.files.cmake_files + [
-            ctx.file.llvm_archive,
-            clang_bin,
-            cmake_bin,
-            ninja_bin,
-        ],
+        inputs = depset(
+            direct = ctx.files.patches + ctx.files.llvm_toolchain + ctx.files.cmake_files + [
+                ctx.file.llvm_archive,
+                clang_bin,
+                cmake_bin,
+                ninja_bin,
+            ],
+            transitive = [rust_files],
+        ),
         outputs = [out_lld],
         command = cmd,
         use_default_shell_env = True,
@@ -96,6 +123,7 @@ chmod 755 "$root/{out_lld}"
 
 unkernel_wasm_ld = rule(
     implementation = _unkernel_wasm_ld_impl,
+    toolchains = ["@rules_rust//rust:toolchain_type"],
     attrs = {
         "patches": attr.label_list(mandatory = True, allow_files = True),
         "llvm_archive": attr.label(
@@ -123,7 +151,7 @@ unkernel_wasm_ld = rule(
             allow_single_file = True,
         ),
     },
-    doc = "Builds unkernel's patched LLVM 22.1.8 wasm-ld linker using pinned LLVM, CMake, and Ninja.",
+    doc = "Builds unkernel's patched LLVM 22.1.8 wasm-ld linker using pinned LLVM clang, CMake, Ninja, and @rules_rust's hermetic ld.lld (no host libxml2.so.2 dependency; board 17334).",
 )
 
 def _unkernel_kwemu_impl(ctx):
@@ -731,6 +759,7 @@ def _unkernel_w2c_bin_impl(ctx):
     out_bin = ctx.actions.declare_file("out/{}".format(ctx.attr.bin_name))
     clang_bin = ctx.file.clang_bin
     tc_root = clang_bin.dirname[:-len("/bin")]
+    rust_lld, rust_files = _rust_lld(ctx)
 
     cmd = """set -euo pipefail
 root="$PWD"
@@ -825,10 +854,11 @@ for pid in "${{pids[@]}}"; do
     wait "$pid"
 done
 
-"$cc" -O3 -fuse-ld=lld "${{objs[@]}}" -lpthread -lm -o "$root/{out_bin}"
+"$cc" -O3 --ld-path="$root/{rust_lld}" "${{objs[@]}}" -lpthread -lm -o "$root/{out_bin}"
 chmod 755 "$root/{out_bin}"
 """.format(
         tc_root = tc_root,
+        rust_lld = rust_lld.path,
         wasm2c = ctx.file.wasm2c.path,
         vmlinux = ctx.file.vmlinux.path,
         shards = ctx.attr.shards,
@@ -836,11 +866,14 @@ chmod 755 "$root/{out_bin}"
     )
 
     ctx.actions.run_shell(
-        inputs = ctx.files.runtime_srcs + ctx.files.llvm_toolchain + [
-            ctx.file.wasm2c,
-            ctx.file.vmlinux,
-            clang_bin,
-        ],
+        inputs = depset(
+            direct = ctx.files.runtime_srcs + ctx.files.llvm_toolchain + [
+                ctx.file.wasm2c,
+                ctx.file.vmlinux,
+                clang_bin,
+            ],
+            transitive = [rust_files],
+        ),
         outputs = [out_bin],
         command = cmd,
         use_default_shell_env = True,
@@ -853,6 +886,7 @@ chmod 755 "$root/{out_bin}"
 
 unkernel_w2c_bin = rule(
     implementation = _unkernel_w2c_bin_impl,
+    toolchains = ["@rules_rust//rust:toolchain_type"],
     attrs = {
         "vmlinux": attr.label(mandatory = True, allow_single_file = True),
         "wasm2c": attr.label(mandatory = True, allow_single_file = True),

@@ -144,8 +144,11 @@ service Cladefsd {
   // bucket: the cell's head names it once its commit is uploaded, behind. Forks are made of a
   // version on any host (ForkCell's `version`, a VM snapshot's restores).
   rpc MakeVersion(MakeVersionRequest) returns (MakeVersionResponse);
-  // Lists the versions of a cell: those its head names, then those made here not yet
-  // uploaded.
+  // Lists the versions of a cell, oldest first. When this host holds a copy of the cell, returns
+  // those its head names followed by those made here not yet uploaded. When this host has no local
+  // copy, reads the cell's head in the bucket as of the call and returns the versions it names
+  // (all `uploaded`), taking no placement, fencing no writer, and leaving no copy on this host;
+  // returns NOT_FOUND (ENOENT) if the cell has no live branch in the bucket.
   rpc ListVersions(ListVersionsRequest) returns (ListVersionsResponse);
   // Drops versions of a cell. What forks of one inherited stays until they go.
   rpc DropVersions(DropVersionsRequest) returns (DropVersionsResponse);
@@ -1165,7 +1168,8 @@ message Version {
 
 // The versions of the cell.
 message ListVersionsResponse {
-  // Oldest first: those its head names, then those made here not yet uploaded.
+  // Oldest first: those its head in the bucket names as of the call (`uploaded`), followed (when
+  // this host holds a copy of the cell) by those made here not yet uploaded.
   repeated Version versions = 1;
 }
 

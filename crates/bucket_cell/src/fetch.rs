@@ -58,7 +58,7 @@ use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Whether a read waits for its data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -450,6 +450,81 @@ pub async fn read<B: Bucket>(
     fetcher.read(extent, location, 0, location.len, Priority::Demand).await
 }
 
+/// Upper bounds for host-wide object-storage upload PUT duration histograms, in seconds
+/// (board 17254).
+pub const UPLOAD_PUT_DURATION_BOUNDS_SECS: [f64; 14] = [
+    0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0,
+];
+
+/// Upper bounds for host-wide object-storage upload PUT payload size histograms, in bytes
+/// (4 KiB through 128 MiB; board 17254).
+pub const UPLOAD_PUT_BYTES_BOUNDS: [u64; 11] = [
+    4 << 10,
+    16 << 10,
+    64 << 10,
+    256 << 10,
+    1 << 20,
+    4 << 20,
+    8 << 20,
+    16 << 20,
+    32 << 20,
+    64 << 20,
+    128 << 20,
+];
+
+/// Snapshot of host-wide object-storage upload PUT concurrency, latency, and payload size
+/// histograms tracked on a [`Budget`] (board 17254).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UploadPutStats {
+    /// PUTs currently uploading over object storage on this host.
+    pub puts_in_flight: u64,
+    /// Per-bucket counts (non-cumulative) matching [`UPLOAD_PUT_DURATION_BOUNDS_SECS`].
+    pub duration_buckets: [u64; UPLOAD_PUT_DURATION_BOUNDS_SECS.len()],
+    /// Total completed PUTs across all duration buckets (including `> 30 s`, matching `+Inf`).
+    pub duration_count: u64,
+    /// Cumulative nanoseconds across completed PUTs.
+    pub duration_ns: u64,
+    /// Per-bucket counts (non-cumulative) matching [`UPLOAD_PUT_BYTES_BOUNDS`].
+    pub bytes_buckets: [u64; UPLOAD_PUT_BYTES_BOUNDS.len()],
+    /// Total completed PUTs across all byte buckets (including `> 128 MiB`, matching `+Inf`).
+    pub bytes_count: u64,
+    /// Cumulative bytes across completed PUTs.
+    pub bytes_sum: u64,
+}
+
+struct UploadPutMetrics {
+    puts_in_flight: AtomicU64,
+    duration_buckets: [AtomicU64; UPLOAD_PUT_DURATION_BOUNDS_SECS.len() + 1],
+    duration_ns: AtomicU64,
+    bytes_buckets: [AtomicU64; UPLOAD_PUT_BYTES_BOUNDS.len() + 1],
+    bytes_sum: AtomicU64,
+}
+
+impl Default for UploadPutMetrics {
+    fn default() -> Self {
+        Self {
+            puts_in_flight: AtomicU64::new(0),
+            duration_buckets: [const { AtomicU64::new(0) };
+                UPLOAD_PUT_DURATION_BOUNDS_SECS.len() + 1],
+            duration_ns: AtomicU64::new(0),
+            bytes_buckets: [const { AtomicU64::new(0) }; UPLOAD_PUT_BYTES_BOUNDS.len() + 1],
+            bytes_sum: AtomicU64::new(0),
+        }
+    }
+}
+
+/// RAII guard tracking one active object-storage upload PUT on a [`Budget`] (board 17254).
+/// Decrements `puts_in_flight` on drop so cancelled or failed PUTs never leak the gauge.
+pub(crate) struct PutGuard<'a> {
+    metrics: &'a UploadPutMetrics,
+}
+
+impl Drop for PutGuard<'_> {
+    fn drop(&mut self) {
+        self.metrics.puts_in_flight.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// Requests in flight, and those waiting to go, demand first, each in the order it came: a host's
 /// GETs, which hold the parts they fetch, or the PUTs its writers upload objects with, which hold
 /// the objects' bytes ([`Writer::uploading_within`](crate::Writer::uploading_within)).
@@ -457,6 +532,7 @@ pub struct Budget {
     limits: Limits,
     ahead: AheadLimits,
     queues: Mutex<Queues>,
+    puts: UploadPutMetrics,
 }
 
 /// cladefs: the budgets a fetcher's GETs go under (TASK-633.4): one for all, or one for each bucket
@@ -579,7 +655,69 @@ impl Budget {
     /// Creates a budget with explicit [`AheadLimits`] overriding the default QoS headroom
     /// (board 15557).
     pub fn with_ahead_limits(limits: Limits, ahead: AheadLimits) -> Arc<Self> {
-        Arc::new(Self { limits, ahead, queues: Mutex::default() })
+        Arc::new(Self {
+            limits,
+            ahead,
+            queues: Mutex::default(),
+            puts: UploadPutMetrics::default(),
+        })
+    }
+
+    /// Marks one upload PUT as in flight on this budget until the returned guard drops
+    /// (board 17254).
+    pub(crate) fn start_put(&self) -> PutGuard<'_> {
+        self.puts.puts_in_flight.fetch_add(1, Ordering::Relaxed);
+        PutGuard { metrics: &self.puts }
+    }
+
+    /// Records one completed upload PUT's duration and payload size in this budget's histograms
+    /// (board 17254).
+    pub(crate) fn record_put(&self, took: Duration, bytes: u64) {
+        let secs = took.as_secs_f64();
+        let dur_idx = UPLOAD_PUT_DURATION_BOUNDS_SECS
+            .iter()
+            .position(|bound| secs <= *bound)
+            .unwrap_or(UPLOAD_PUT_DURATION_BOUNDS_SECS.len());
+        self.puts.duration_buckets[dur_idx].fetch_add(1, Ordering::Relaxed);
+        self.puts.duration_ns.fetch_add(took.as_nanos() as u64, Ordering::Relaxed);
+
+        let bytes_idx = UPLOAD_PUT_BYTES_BOUNDS
+            .iter()
+            .position(|bound| bytes <= *bound)
+            .unwrap_or(UPLOAD_PUT_BYTES_BOUNDS.len());
+        self.puts.bytes_buckets[bytes_idx].fetch_add(1, Ordering::Relaxed);
+        self.puts.bytes_sum.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// Snapshot of active upload PUT concurrency and per-PUT duration/size histograms (board 17254).
+    pub fn upload_put_stats(&self) -> UploadPutStats {
+        let mut duration_buckets = [0u64; UPLOAD_PUT_DURATION_BOUNDS_SECS.len()];
+        let mut duration_count = 0u64;
+        for (i, slot) in self.puts.duration_buckets.iter().enumerate() {
+            let v = slot.load(Ordering::Relaxed);
+            if i < duration_buckets.len() {
+                duration_buckets[i] = v;
+            }
+            duration_count = duration_count.saturating_add(v);
+        }
+        let mut bytes_buckets = [0u64; UPLOAD_PUT_BYTES_BOUNDS.len()];
+        let mut bytes_count = 0u64;
+        for (i, slot) in self.puts.bytes_buckets.iter().enumerate() {
+            let v = slot.load(Ordering::Relaxed);
+            if i < bytes_buckets.len() {
+                bytes_buckets[i] = v;
+            }
+            bytes_count = bytes_count.saturating_add(v);
+        }
+        UploadPutStats {
+            puts_in_flight: self.puts.puts_in_flight.load(Ordering::Relaxed),
+            duration_buckets,
+            duration_count,
+            duration_ns: self.puts.duration_ns.load(Ordering::Relaxed),
+            bytes_buckets,
+            bytes_count,
+            bytes_sum: self.puts.bytes_sum.load(Ordering::Relaxed),
+        }
     }
 
     /// What it lets go at once.
@@ -693,9 +831,14 @@ impl Budget {
     /// immediately (TASK-542, board 2480).
     fn cancel(self: &Arc<Self>, ticket: u64) {
         let mut queues = self.queues.lock().unwrap();
-        for queue in &mut queues.waiting {
-            if let Some(at) = queue.iter().position(|waiter| waiter.ticket == ticket) {
-                queue.remove(at);
+        for p in 0..queues.waiting.len() {
+            if let Some(at) = queues.waiting[p].iter().position(|waiter| waiter.ticket == ticket) {
+                let waiter = queues.waiting[p].remove(at).unwrap();
+                if let Some(entered) = waiter.entered_at {
+                    queues.wait_events[p] = queues.wait_events[p].saturating_add(1);
+                    queues.wait_ns[p] =
+                        queues.wait_ns[p].saturating_add(entered.elapsed().as_nanos() as u64);
+                }
                 self.admit(&mut queues);
                 return;
             }
@@ -5168,5 +5311,58 @@ mod tests {
         let of_key = asked.iter().filter(|a| a.starts_with(&format!("get {KEY} "))).count();
         // KEY's tail, its part 2, then parts 0 and 1 in one range.
         assert_eq!(of_key, 3, "{asked:?}");
+    }
+
+    /// board 17254: `Budget` upload PUT metrics track active concurrency via RAII guards, bucket
+    /// edge durations and payload sizes accurately (including `+Inf` overflow), and preserve
+    /// queued wait time even when a waiting caller cancels before admission.
+    #[test]
+    fn upload_put_metrics_track_in_flight_buckets_and_cancelled_budget_waits() {
+        let budget = Budget::new(Limits { requests: 1, bytes: 1 << 20 });
+        {
+            let g1 = budget.start_put();
+            let g2 = budget.start_put();
+            assert_eq!(budget.upload_put_stats().puts_in_flight, 2);
+            drop(g1);
+            assert_eq!(budget.upload_put_stats().puts_in_flight, 1);
+            drop(g2);
+        }
+        assert_eq!(budget.upload_put_stats().puts_in_flight, 0);
+
+        // Edge durations: 0s (bucket 0), exact 1ms (bucket 0), 30s (last finite bucket), 31s (+Inf).
+        budget.record_put(Duration::ZERO, 0);
+        budget.record_put(Duration::from_millis(1), 4 << 10);
+        budget.record_put(Duration::from_secs(30), 128 << 20);
+        budget.record_put(Duration::from_secs(31), 200 << 20);
+
+        let stats = budget.upload_put_stats();
+        assert_eq!(stats.duration_count, 4);
+        assert_eq!(stats.duration_buckets[0], 2);
+        assert_eq!(stats.duration_buckets[UPLOAD_PUT_DURATION_BOUNDS_SECS.len() - 1], 1);
+        assert_eq!(stats.duration_buckets.iter().sum::<u64>(), 3);
+        assert_eq!(stats.duration_ns, Duration::from_millis(61_001).as_nanos() as u64);
+
+        assert_eq!(stats.bytes_count, 4);
+        assert_eq!(stats.bytes_buckets[0], 2);
+        assert_eq!(stats.bytes_buckets[UPLOAD_PUT_BYTES_BOUNDS.len() - 1], 1);
+        assert_eq!(stats.bytes_buckets.iter().sum::<u64>(), 3);
+        assert_eq!(stats.bytes_sum, (4 << 10) + (128 << 20) + (200 << 20));
+
+        // Hold the sole budget slot, queue a second waiter, sleep briefly, cancel it, and verify
+        // its wait was recorded rather than silently dropped.
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let _held = budget.hold(Priority::Demand, 1 << 20).await;
+            let waiter = budget.hold(Priority::Demand, 1 << 20);
+            tokio::pin!(waiter);
+            // Poll once so the waiter registers in the queue with `entered_at`.
+            assert!(futures::poll!(waiter.as_mut()).is_pending());
+            std::thread::sleep(Duration::from_millis(5));
+            // Dropping `waiter` triggers `Budget::cancel`.
+            drop(waiter);
+        });
+        let bstats = budget.stats();
+        assert_eq!(bstats.wait_events_demand, 1);
+        assert!(bstats.wait_ns_demand >= Duration::from_millis(1).as_nanos() as u64);
     }
 }

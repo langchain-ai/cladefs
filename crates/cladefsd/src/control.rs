@@ -2477,8 +2477,13 @@ impl Cladefsd for Control {
         request: Request<ListVersionsRequest>,
     ) -> Result<Response<ListVersionsResponse>, Status> {
         let ListVersionsRequest { tenant, cell } = request.into_inner();
-        let (_, cell_dir) = self.resolve_cell(tenant, cell).await?;
-        let versions = cells::versions(&self.daemon, cell_dir).await.map_err(status)?;
+        let id = cell_id(tenant, cell)?;
+        let pool = Arc::clone(self.disk_pool()?);
+        let found = cells::blocking(move || pool.find_cell(id)).await.map_err(status)?;
+        let versions = match found {
+            Some(cell_dir) => cells::versions(&self.daemon, cell_dir).await.map_err(status)?,
+            None => cells::bucket_versions(&self.daemon, id).await.map_err(cell_status)?,
+        };
         let listed = ListVersionsResponse {
             versions: (versions.into_iter())
                 .map(|cladefs_core::VersionInfo { id, uploaded, shared }| Version {
