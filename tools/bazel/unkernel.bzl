@@ -339,13 +339,14 @@ _unkernel_ninja_repo = repository_rule(
     doc = "Downloads and verifies the prebuilt Ninja 1.12.1 Linux binary for building patched wasm-ld.",
 )
 
-def _unkernel_deps_impl(_mctx):
+def _unkernel_deps_impl(mctx):
     _unkernel_linux_repo(name = "unkernel_linux")
     _unkernel_llvm_src_repo(name = "unkernel_llvm_src")
     _unkernel_llvm_toolchain_repo(name = "unkernel_llvm_toolchain")
     _unkernel_zig_repo(name = "unkernel_zig")
     _unkernel_cmake_repo(name = "unkernel_cmake")
     _unkernel_ninja_repo(name = "unkernel_ninja")
+    return mctx.extension_metadata(reproducible = True)
 
 unkernel_deps = module_extension(
     implementation = _unkernel_deps_impl,

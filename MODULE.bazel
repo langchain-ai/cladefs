@@ -239,6 +239,11 @@ crate.from_cargo(
         )
         for member in _MEMBER_MANIFESTS
     ],
+    # Never overwrite @cladefs_cargo_manifests//:Cargo.lock in place: mutating a file inside a
+    # generated external repo causes Bazel to record the post-overwrite hash in MODULE.bazel.lock
+    # and then immediately re-fetch @cladefs_cargo_manifests on the next invocation, invalidating
+    # MODULE.bazel.lock on every build.
+    skip_cargo_lockfile_overwrite = True,
     supported_platform_triples = _SUPPORTED_TRIPLES,
 )
 
@@ -356,11 +361,22 @@ crate.from_specs(
     ],
 )
 
+use_repo(crate, "crates", "guest_tests_crates", "wasm_bindgen_crates")
+
+# Isolate submodule-backed crate universes so CI jobs and worktrees that do not check out
+# optional vendor submodules (or edit only root Cargo.toml/Cargo.lock) still hit the committed
+# MODULE.bazel.lock entry for @crates without re-splicing or dirtying MODULE.bazel.lock.
+
 # Firecracker VMM crate universe (resolved from vendor/firecracker/Cargo.lock without touching the submodule).
-crate.from_cargo(
+firecracker_crate = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate", isolate = True)
+firecracker_crate.render_config(
+    platforms_template = "@@//tools/platforms:{triple}",
+)
+firecracker_crate.from_cargo(
     name = "firecracker_crates",
     cargo_lockfile = "@firecracker_cargo_manifests//:Cargo.lock",
     manifests = ["@firecracker_cargo_manifests//:Cargo.toml"],
+    skip_cargo_lockfile_overwrite = True,
     supported_platform_triples = [
         "x86_64-unknown-linux-gnu",
         "aarch64-unknown-linux-gnu",
@@ -371,22 +387,28 @@ crate.from_cargo(
 
 # Unify serde and serde_core between @firecracker_crates and @crates (both pinned to 1.0.229)
 # so Firecracker's ExtentState can embed virtio_extent::persist::State with a single serde crate.
-crate.annotation(
+firecracker_crate.annotation(
     crate = "serde",
     override_target_lib = "@crates//:serde",
     repositories = ["firecracker_crates"],
 )
-crate.annotation(
+firecracker_crate.annotation(
     crate = "serde_core",
     override_target_lib = "@crates//:serde_core",
     repositories = ["firecracker_crates"],
 )
+use_repo(firecracker_crate, "firecracker_crates")
 
 # tlx TLA+ model checker crate universe (resolved from vendor/tlx/Cargo.lock without touching the submodule).
-crate.from_cargo(
+tlx_crate = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate", isolate = True)
+tlx_crate.render_config(
+    platforms_template = "@@//tools/platforms:{triple}",
+)
+tlx_crate.from_cargo(
     name = "tlx_crates",
     cargo_lockfile = "@tlx_cargo_manifests//:Cargo.lock",
     manifests = ["@tlx_cargo_manifests//:Cargo.toml"],
+    skip_cargo_lockfile_overwrite = True,
     supported_platform_triples = [
         "x86_64-unknown-linux-gnu",
         "aarch64-unknown-linux-gnu",
@@ -394,12 +416,18 @@ crate.from_cargo(
         "x86_64-apple-darwin",
     ],
 )
+use_repo(tlx_crate, "tlx_crates")
 
 # sashiko code review engine crate universe (resolved from vendor/sashiko/Cargo.lock, local-review + cache deps).
-crate.from_cargo(
+sashiko_crate = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate", isolate = True)
+sashiko_crate.render_config(
+    platforms_template = "@@//tools/platforms:{triple}",
+)
+sashiko_crate.from_cargo(
     name = "sashiko_crates",
     cargo_lockfile = "@sashiko_cargo_manifests//:Cargo.lock",
     manifests = ["@sashiko_cargo_manifests//:Cargo.toml"],
+    skip_cargo_lockfile_overwrite = True,
     supported_platform_triples = [
         "x86_64-unknown-linux-gnu",
         "aarch64-unknown-linux-gnu",
@@ -411,15 +439,14 @@ crate.from_cargo(
 # libsql-ffi's build.rs reads bundled/bindings/bindgen.rs via compile-time env!("CARGO_MANIFEST_DIR"),
 # which bakes in the build-script compile sandbox path that no longer exists when the script runs.
 # Setting it to "." resolves relative to the build script's runtime cwd (its manifest dir).
-crate.annotation(
+sashiko_crate.annotation(
     build_script_rustc_env = {
         "CARGO_MANIFEST_DIR": ".",
     },
     crate = "libsql-ffi",
     repositories = ["sashiko_crates"],
 )
-
-use_repo(crate, "crates", "firecracker_crates", "guest_tests_crates", "sashiko_crates", "tlx_crates", "wasm_bindgen_crates")
+use_repo(sashiko_crate, "sashiko_crates")
 
 # -----------------------------------------------------------------------------
 # Go Toolchain & Dependencies (pinned via go/go.mod: Go 1.26.0)
