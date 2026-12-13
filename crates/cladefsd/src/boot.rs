@@ -191,32 +191,67 @@ pub(super) async fn boot_embedded_with_vars(
 
     crate::versions::Versions::recover_on_boot(daemon);
 
+    // Record configured `[wal].detach_idle_secs` (`None` = keep `Record::wal` attached while
+    // writable, board 17272).
+    let _ = daemon.wal_detach_idle.set(config.wal.detach_idle_secs.map(Duration::from_secs));
+
+    // Static per-disk cap derived from `[disk].cap` (apportioned evenly across healthy managed
+    // disks) and `[[disks]].cap`, independent of transient boot-time `HostDisk::allowance()` so
+    // co-located WAL `segment_bytes`/`max_bytes` remain deterministic across restarts of populated
+    // or full disks (board 17272).
+    let global_disk_cap = config.disk.cap.map(|b| b.bytes() / (pool.disks().len().max(1) as u64));
+
     let opened_wals: Vec<(
         Option<String>,
         Option<std::path::PathBuf>,
         std::path::PathBuf,
         Arc<local_cell::posix_wal::PosixWal>,
     )> = if let Some(dir) = &config.wal.dir {
-        let mut opts = local_cell::posix_wal::WalOptions::default();
-        if let Some(bytes) = config.wal.segment_bytes {
-            opts.segment_bytes = bytes.bytes();
-        }
-        if let Some(prealloc) = config.wal.preallocate_segments {
-            opts.preallocate_segments = prealloc;
-        }
-        if let Some(max_bytes) = config.wal.max_bytes {
-            opts.max_bytes = Some(max_bytes.bytes());
-        }
-        let wal = local_cell::posix_wal::PosixWal::open_on(daemon.host.local(), dir, opts)
-            .await
-            .with_context(|| format!("opening POSIX WAL at {}", dir.display()))?;
+        let dir_check = dir.clone();
+        let (canonical_dir, fs_info) = host_fs::blocking_async(move || -> anyhow::Result<_> {
+            host_fs::create_dir_all(&dir_check).with_context(|| {
+                format!("creating shared POSIX WAL dir {}", dir_check.display())
+            })?;
+            let canonical = host_fs::canonicalize(&dir_check).with_context(|| {
+                format!("canonicalizing shared POSIX WAL dir {}", dir_check.display())
+            })?;
+            let fs_info = sample_wal_fs_sync(&canonical)?;
+            Ok((canonical, fs_info))
+        })
+        .await?;
+        // Under madsim, `host_fs::sim::MetadataExt::dev()` returns one constant device ID for
+        // every simulated directory; treat an explicit `[wal].dir` as a dedicated shared WAL
+        // volume rather than co-located with `disk-0` (board 17272).
+        #[cfg(madsim)]
+        let shared_disk_allowance: Option<(Option<u64>, u64)> = None;
+        #[cfg(not(madsim))]
+        let shared_disk_allowance = {
+            let (wal_dev, _, _) = fs_info;
+            pool.disks().iter().find(|d| d.host_disk.dev() == Some(wal_dev)).map(|d| {
+                let static_cap = match (d.cap(), global_disk_cap) {
+                    (Some(a), Some(b)) => a.min(b),
+                    (Some(a), None) => a,
+                    (None, Some(b)) => b,
+                    (None, None) => u64::MAX,
+                };
+                (Some(wal_dev), static_cap)
+            })
+        };
+        let opts = wal_options_for_dir("shared", fs_info, shared_disk_allowance, 1, &config.wal)?;
+        let wal =
+            local_cell::posix_wal::PosixWal::open_on(daemon.host.local(), &canonical_dir, opts)
+                .await
+                .with_context(|| format!("opening POSIX WAL at {}", canonical_dir.display()))?;
         let recovered = wal.recovered_cells().len();
         log::info!(
-            "cladefsd: opened shared POSIX WAL {} at {} ({recovered} cell(s) with recovered entries)",
+            "cladefsd: opened shared POSIX WAL {} at {} (segment_bytes={}, max_bytes={:?}, \
+             {recovered} cell(s) with recovered entries)",
             bucket_cell::layout::format_wal_uuid(wal.id()),
-            dir.display()
+            canonical_dir.display(),
+            wal.segment_bytes(),
+            wal.max_bytes(),
         );
-        vec![(None, None, dir.clone(), wal)]
+        vec![(None, None, canonical_dir, wal)]
     } else {
         // Default multi-WAL architecture (board 16996): open one independent `PosixWal` per
         // healthy managed disk (`[[disks]].wal_dir` if set, else `<disk_root>/wal`). Each JBOD
@@ -234,7 +269,9 @@ pub(super) async fn boot_embedded_with_vars(
             .collect();
         let mut seen_wal_roots: std::collections::HashMap<std::path::PathBuf, String> =
             std::collections::HashMap::new();
-        let mut opened = Vec::with_capacity(pool.disks().len());
+        let mut prepared = Vec::with_capacity(pool.disks().len());
+        let mut wals_per_dev: std::collections::HashMap<u64, usize> =
+            std::collections::HashMap::new();
         for disk in pool.disks() {
             let dir = match custom_wal_dirs.get(&disk.id) {
                 Some(custom) => custom.clone(),
@@ -247,19 +284,21 @@ pub(super) async fn boot_embedded_with_vars(
             };
             let dir_check = dir.clone();
             let disk_id_check = disk.id.clone();
-            let canonical_dir = host_fs::blocking_async(move || -> anyhow::Result<_> {
+            let (canonical_dir, fs_info) = host_fs::blocking_async(move || -> anyhow::Result<_> {
                 host_fs::create_dir_all(&dir_check).with_context(|| {
                     format!(
                         "creating POSIX WAL dir for disk {disk_id_check} ({})",
                         dir_check.display()
                     )
                 })?;
-                host_fs::canonicalize(&dir_check).with_context(|| {
+                let canonical = host_fs::canonicalize(&dir_check).with_context(|| {
                     format!(
                         "canonicalizing POSIX WAL dir for disk {disk_id_check} ({})",
                         dir_check.display()
                     )
-                })
+                })?;
+                let fs_info = sample_wal_fs_sync(&canonical)?;
+                Ok((canonical, fs_info))
             })
             .await?;
             if let Some(other) = seen_wal_roots.insert(canonical_dir.clone(), disk.id.clone()) {
@@ -269,7 +308,20 @@ pub(super) async fn boot_embedded_with_vars(
                     canonical_dir.display()
                 );
             }
-            let opts = disk_wal_options(disk, &config.wal)?;
+            *wals_per_dev.entry(fs_info.0).or_insert(0) += 1;
+            prepared.push((disk, canonical_dir, fs_info));
+        }
+        let mut opened = Vec::with_capacity(prepared.len());
+        for (disk, canonical_dir, fs_info) in prepared {
+            #[cfg(madsim)]
+            let shared_on_dev = {
+                let _ = &wals_per_dev;
+                1usize
+            };
+            #[cfg(not(madsim))]
+            let shared_on_dev = wals_per_dev.get(&fs_info.0).copied().unwrap_or(1);
+            let opts =
+                disk_wal_options(disk, fs_info, shared_on_dev, global_disk_cap, &config.wal)?;
             let wal =
                 local_cell::posix_wal::PosixWal::open_on(daemon.host.local(), &canonical_dir, opts)
                     .await
@@ -461,14 +513,70 @@ pub(super) async fn boot_embedded_with_vars(
     Ok(())
 }
 
-/// Sizes a per-disk POSIX WAL from `disk`'s effective allowance and any explicit `[wal]` overrides
-/// (`segment_bytes`, `preallocate_segments`, `max_bytes`): 64 MiB segments on production disks,
-/// scaled down on small/capped disks and 64 KiB under MadSim so in-memory `SimFs` stays compact
-/// and frequently exercises segment rolls and recycling, with a bounded `max_bytes` soft budget
-/// derived from the disk's own effective allowance unless overridden (review 1040 #5683, board
-/// 16996).
+/// Default upper cap on filesystem reserve headroom subtracted from a WAL mount's total size
+/// when auto-sizing `[wal].max_bytes` (board 17272).
+const DEFAULT_WAL_RESERVE_CAP: u64 = 16 << 30;
+
+/// Samples `(st_dev, total_bytes, free_bytes)` for a POSIX WAL directory using `host_fs::Fs`.
+/// Must be called from inside [`host_fs::blocking_async`]. Fails hard on I/O or `statvfs` errors
+/// rather than silently falling back to an uncapped budget (review 1117 #5854).
+fn sample_wal_fs_sync(dir: &std::path::Path) -> anyhow::Result<(u64, u64, u64)> {
+    use host_fs::MetadataExt as _;
+    let dev = host_fs::metadata(dir)
+        .with_context(|| format!("statting POSIX WAL dir {}", dir.display()))?
+        .dev();
+    let file = host_fs::File::open(dir)
+        .with_context(|| format!("opening POSIX WAL dir {}", dir.display()))?;
+    let sample = bucket_cell::host_disk::sample_dir(&file)
+        .with_context(|| format!("sampling filesystem space for WAL dir {}", dir.display()))?;
+    Ok((dev, sample.size, sample.free))
+}
+
+/// Sizes a per-disk POSIX WAL from its actual WAL mount filesystem (`fs_info`), the managed
+/// `disk`'s static configured cap (when co-located on the same filesystem), the number of WALs
+/// sharing that backing device (`shared_on_dev`), and any explicit `[wal]` overrides (boards
+/// 16996, 17272, review 1117 #5851/#5854).
 fn disk_wal_options(
     disk: &crate::disks::ManagedDisk,
+    fs_info: (u64, u64, u64),
+    shared_on_dev: usize,
+    global_disk_cap: Option<u64>,
+    cfg: &cladefs_config::WalConfig,
+) -> anyhow::Result<local_cell::posix_wal::WalOptions> {
+    let static_cap = match (disk.cap(), global_disk_cap) {
+        (Some(a), Some(b)) => a.min(b),
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => u64::MAX,
+    };
+    wal_options_for_dir(
+        &disk.id,
+        fs_info,
+        Some((disk.host_disk.dev(), static_cap)),
+        shared_on_dev,
+        cfg,
+    )
+}
+
+/// Computes [`local_cell::posix_wal::WalOptions`] from the WAL filesystem's own capacity and
+/// device identity rather than clamping to a fixed 2 GiB ceiling (board 17272, review 1117
+/// #5851/#5854/#5855).
+///
+/// - On a dedicated WAL volume (different `st_dev` from any managed disk, e.g. EBS / Hyperdisk /
+///   Kubernetes PVC), auto-sized `max_bytes` uses `(fs_total - reserve_bytes) / shared_on_dev`
+///   where `reserve_bytes` defaults to `min(16 GiB, 10% of volume)`.
+/// - When co-located on the same filesystem as a managed disk (`<disk>/wal`), clamps
+///   `HostDisk::allowance()` (which is `u64::MAX` before the disk governor's first pass) to
+///   `fs_total`, and auto-sizes `max_bytes` to `(min(fs_total, allowance) / 2 - reserve_bytes) /
+///   shared_on_dev`.
+/// - Under `madsim`, preserves compact `2 * segment_bytes` defaults on co-located disks and
+///   uncapped (or explicit `max_bytes`) on shared `[wal].dir` so existing `SimFs` suites remain
+///   compact and deterministic.
+fn wal_options_for_dir(
+    label: &str,
+    fs_info: (u64, u64, u64),
+    co_located_disk: Option<(Option<u64>, u64)>,
+    shared_on_dev: usize,
     cfg: &cladefs_config::WalConfig,
 ) -> anyhow::Result<local_cell::posix_wal::WalOptions> {
     let default_seg = if cfg!(madsim) {
@@ -476,17 +584,30 @@ fn disk_wal_options(
     } else {
         local_cell::posix_wal::DEFAULT_SEGMENT_BYTES
     };
-    let effective_bytes = match disk.cap() {
-        Some(cap) => disk.host_disk.allowance().min(cap),
-        None => disk.host_disk.allowance(),
+    let (wal_dev, fs_total, _fs_free) = fs_info;
+    let is_dedicated = match co_located_disk {
+        None => true,
+        Some((Some(disk_dev), _)) => wal_dev != disk_dev,
+        Some((None, _)) => false,
     };
+    let effective_capacity = if is_dedicated {
+        fs_total
+    } else {
+        let mut cap = fs_total;
+        if let Some((_, allowance)) = co_located_disk {
+            cap = cap.min(allowance);
+        }
+        cap
+    };
+    let divisor = shared_on_dev.max(1) as u64;
     let sector = local_cell::posix_wal::format::SECTOR_SIZE as u64;
     let segment_bytes = match cfg.segment_bytes {
         Some(bytes) => bytes.bytes(),
         None => {
-            let mut seg = (effective_bytes / 16)
-                .clamp(local_cell::posix_wal::MIN_SEGMENT_BYTES, default_seg)
-                & !(sector - 1);
+            let per_wal_cap = effective_capacity / divisor;
+            let base = if per_wal_cap > 0 { per_wal_cap / 16 } else { default_seg };
+            let mut seg =
+                base.clamp(local_cell::posix_wal::MIN_SEGMENT_BYTES, default_seg) & !(sector - 1);
             if let Some(max) = cfg.max_bytes {
                 seg = seg.min(max.bytes() & !(sector - 1));
             }
@@ -497,18 +618,43 @@ fn disk_wal_options(
         Some(max) => {
             anyhow::ensure!(
                 max.bytes() >= segment_bytes,
-                "disk {} wal.max_bytes ({}) must be >= segment_bytes ({segment_bytes})",
-                disk.id,
+                "wal {label} wal.max_bytes ({}) must be >= segment_bytes ({segment_bytes})",
                 max.bytes()
             );
             Some(max.bytes())
         }
+        None if cfg!(madsim) => {
+            if co_located_disk.is_none() {
+                None
+            } else {
+                Some(segment_bytes.saturating_mul(2))
+            }
+        }
         None => {
-            let max_cap = if cfg!(madsim) { segment_bytes.saturating_mul(2) } else { 2 << 30 };
-            Some((effective_bytes / 4).clamp(segment_bytes.saturating_mul(2), max_cap))
+            anyhow::ensure!(
+                effective_capacity > 0,
+                "wal {label}: backing filesystem/disk cap has 0 bytes of capacity; configure \
+                 explicit [wal].max_bytes or a non-zero disk cap"
+            );
+            let base = if is_dedicated { effective_capacity } else { effective_capacity / 2 };
+            let reserve = match cfg.reserve_bytes {
+                Some(explicit) => {
+                    let min_usable = segment_bytes.saturating_mul(2).saturating_mul(divisor);
+                    anyhow::ensure!(
+                        explicit.bytes().saturating_add(min_usable) <= base,
+                        "wal {label}: wal.reserve_bytes ({}) leaves less than {min_usable} bytes \
+                         of usable capacity out of {base} bytes",
+                        explicit.bytes()
+                    );
+                    explicit.bytes()
+                }
+                None => (effective_capacity / 10).min(DEFAULT_WAL_RESERVE_CAP),
+            };
+            let usable = base.saturating_sub(reserve) / divisor;
+            Some(usable.max(segment_bytes.saturating_mul(2)))
         }
     };
-    let preallocate_segments = cfg.preallocate_segments.unwrap_or(1);
+    let preallocate_segments = cfg.preallocate_segments.unwrap_or(if is_dedicated { 2 } else { 1 });
     Ok(local_cell::posix_wal::WalOptions { segment_bytes, preallocate_segments, max_bytes })
 }
 
@@ -1180,4 +1326,77 @@ fn serve_control(
         }
     }));
     Ok(())
+}
+
+#[cfg(all(test, not(madsim)))]
+mod wal_sizing_tests {
+    use super::*;
+    use cladefs_config::{ByteSize, WalConfig};
+
+    #[test]
+    fn dedicated_wal_volume_sizes_from_mount_without_2gib_clamp() {
+        let cfg = WalConfig::default();
+        // Dedicated 500 GiB EBS/PVC volume (dev 200) beside a small 20 GiB JBOD disk (dev 100).
+        let opts = wal_options_for_dir(
+            "disk-0",
+            (200, 500 << 30, 500 << 30),
+            Some((Some(100), 20 << 30)),
+            1,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(opts.segment_bytes, local_cell::posix_wal::DEFAULT_SEGMENT_BYTES);
+        assert_eq!(opts.max_bytes, Some((500 << 30) - DEFAULT_WAL_RESERVE_CAP));
+    }
+
+    #[test]
+    fn colocated_wal_clamps_uninitialized_u64_max_allowance_to_fs_size() {
+        let cfg = WalConfig { reserve_bytes: Some(ByteSize(4 << 30)), ..WalConfig::default() };
+        // Before the disk governor's first pass, `HostDisk::allowance()` is `u64::MAX`; must clamp
+        // to the sampled 200 GiB filesystem size rather than yielding ~2^63 (review 1117 #5851).
+        let opts = wal_options_for_dir(
+            "disk-0",
+            (100, 200 << 30, 180 << 30),
+            Some((Some(100), u64::MAX)),
+            1,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(opts.max_bytes, Some(96 << 30));
+    }
+
+    #[test]
+    fn shared_pvc_divides_capacity_across_per_disk_wals_and_rejects_excessive_reserve() {
+        let cfg = WalConfig::default();
+        // Two per-disk `wal_dir`s sharing one 100 GiB PVC: 100 GiB - 10 GiB = 90 GiB / 2 = 45 GiB.
+        let opts = wal_options_for_dir(
+            "disk-0",
+            (200, 100 << 30, 100 << 30),
+            Some((Some(100), 20 << 30)),
+            2,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(opts.max_bytes, Some(45 << 30));
+
+        // Explicit `reserve_bytes` exceeding usable capacity fails hard instead of silently
+        // shrinking to 2 segments (review 1117 #5855).
+        let bad = WalConfig { reserve_bytes: Some(ByteSize(100 << 30)), ..WalConfig::default() };
+        assert!(
+            wal_options_for_dir(
+                "disk-0",
+                (200, 100 << 30, 100 << 30),
+                Some((Some(100), 20 << 30)),
+                1,
+                &bad,
+            )
+            .is_err()
+        );
+
+        // Zero effective capacity fails hard instead of silently opening uncapped (board 17272).
+        assert!(
+            wal_options_for_dir("disk-0", (100, 0, 0), Some((Some(100), u64::MAX)), 1, &cfg)
+                .is_err()
+        );
+    }
 }

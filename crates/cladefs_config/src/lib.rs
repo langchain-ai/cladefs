@@ -877,9 +877,20 @@ pub struct WalConfig {
     pub preallocate_segments: Option<usize>,
     /// Optional soft cap on total bytes retained in the host-shared POSIX WAL before new WAL
     /// commits pause and proactively nudge pinning cells' cold uploads to flush (`>= segment_bytes`;
-    /// unset = uncapped, bounded only by the WAL filesystem).
+    /// unset = auto-sized from the WAL filesystem's capacity minus `reserve_bytes`).
     #[serde(default)]
     pub max_bytes: Option<ByteSize>,
+    /// Filesystem free-space headroom reserved when auto-sizing WAL `max_bytes` from the WAL
+    /// mount's capacity (default `min(16 GiB, 10% of WAL volume)` on dedicated WAL volumes, board
+    /// 17272).
+    #[serde(default)]
+    pub reserve_bytes: Option<ByteSize>,
+    /// Optional idle grace window in seconds after cold uploads catch up before detaching
+    /// `<C>head.wal = None` on an open `Fsync::Wal` cell. Unset (default, board 17272) keeps
+    /// `Record::wal` attached while writable so writes after an idle gap never stall on a bucket
+    /// CAS round trip (still detaching on clean close, `SyncCell`, or WAL budget pressure).
+    #[serde(default)]
+    pub detach_idle_secs: Option<u64>,
 }
 
 impl WalConfig {

@@ -209,7 +209,7 @@ async fn wal_commits_survive_crashes_and_pvc_reattach() {
     const HEAD_SPACE: Duration = Duration::from_secs(5);
 
     let (bucket, faults, _) = world_spaced(HEAD_SPACE);
-    let (nodes, roots) = hosts_keeping(3, &bucket, Kept::wal());
+    let (nodes, roots) = hosts_keeping(3, &bucket, Kept::wal().with_wal_detach_idle_secs(2));
     let handle = madsim::runtime::Handle::current();
     let node = |host: usize| handle.get_node(nodes[host].id()).unwrap();
     let mgr = manager();
@@ -869,7 +869,7 @@ async fn wal_cold_catchup_detaches_while_open_under_gcs_spacing() {
     let _latency = WalLatencyGuard::nvme();
     let (bucket, faults, _) = world_spaced(GCS_REWRITE_EVERY);
     faults.set(bucket_cell::faults::Odds::NONE);
-    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::wal());
+    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::wal().with_wal_detach_idle_secs(2));
     let handle = madsim::runtime::Handle::current();
     let node = |host: usize| handle.get_node(nodes[host].id()).unwrap();
     let mgr = manager();
@@ -4250,4 +4250,265 @@ async fn ordered_foreign_takeover_after_mid_take_crash_rejects_stale_wal() {
         .await
         .unwrap();
     h1_check2.unwrap();
+}
+
+/// Board 17272: By default (`detach_idle_secs` unset), an open writable `Fsync::Wal` cell
+/// attaches `<C>head.wal = Some(wal_id)` on the first write and keeps it attached across idle periods
+/// longer than `WAL_DETACH_IDLE`, so subsequent writes during a 100% bucket outage complete
+/// locally against the POSIX WAL with zero bucket CAS round trips, then drain once healed.
+#[madsim::test]
+async fn wal_keeps_head_attached_across_idle_and_survives_outage_without_cas() {
+    let _latency = WalLatencyGuard::nvme();
+    let (bucket, faults) = world();
+    faults.set(bucket_cell::faults::Odds::NONE);
+    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::wal());
+    let handle = madsim::runtime::Handle::current();
+    let node = |host: usize| handle.get_node(nodes[host].id()).unwrap();
+    let mgr = manager();
+
+    let wal1 = mgr.spawn(async move { wait_for_wal_id(1).await }).await.unwrap();
+    let cell = mgr
+        .spawn(async move {
+            connect(1)
+                .await
+                .create_cell(CreateCellRequest {
+                    tenant: 0,
+                    cell: 0,
+                    capacity: 64 << 20,
+                    kind: CellKind::Disk as i32,
+                    token: Some(1),
+                    fsync: FsyncLevel::Wal as i32,
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .into_inner()
+                .cell
+        })
+        .await
+        .unwrap();
+
+    let (ready_tx, ready_rx) = futures::channel::oneshot::channel::<()>();
+    let (outage_go_tx, outage_go_rx) = futures::channel::oneshot::channel::<()>();
+    let (outage_done_tx, outage_done_rx) = futures::channel::oneshot::channel::<()>();
+    let (finish_tx, finish_rx) = futures::channel::oneshot::channel::<()>();
+
+    let mut expected = BTreeMap::new();
+    for seq in 1..=12u64 {
+        expected.insert(seq, wal_block(91, seq, 4096));
+    }
+    let expected_writer = expected.clone();
+
+    let writer = node(0).spawn(async move {
+        let g = guest().await;
+        g.open_cell(cladefs::CellId { tenant: 0, id: cell }).await.unwrap();
+        // Seed one WAL-backed commit so `head.wal = Some(wal1)` attaches, then let cold upload
+        // catch up during the idle period while verifying `head.wal` stays attached.
+        g.write(cladefs::ExtentId { cell, sequence: 1 }, 0, &expected_writer[&1]).await.unwrap();
+        g.commit(cladefs::Commit::Ordered).await.unwrap();
+        g.commit(cladefs::Commit::Uploaded).await.unwrap();
+        let _ = ready_tx.send(());
+
+        // Wait until manager verified head.wal stayed attached across a 5s idle window and
+        // black-holed object storage.
+        outage_go_rx.await.unwrap();
+        for seq in 2..=12u64 {
+            g.write(cladefs::ExtentId { cell, sequence: seq }, 0, &expected_writer[&seq])
+                .await
+                .unwrap();
+            g.commit(cladefs::Commit::Ordered).await.unwrap();
+        }
+        let _ = outage_done_tx.send(());
+        finish_rx.await.unwrap();
+        g.commit(cladefs::Commit::Uploaded).await.unwrap();
+        g.close();
+    });
+
+    ready_rx.await.unwrap();
+    // Sleep well past `WAL_DETACH_IDLE` (2s) while caught up and idle: head.wal MUST stay attached.
+    madsim::time::sleep(Duration::from_secs(5)).await;
+    let stat = mgr
+        .spawn(async move {
+            connect(1)
+                .await
+                .stat_cell(StatCellRequest { tenant: 0, cell })
+                .await
+                .unwrap()
+                .into_inner()
+        })
+        .await
+        .unwrap();
+    assert_eq!(stat.wal_id, wal1, "open Fsync::Wal cell must stay attached across idle period");
+
+    // Black-hole object storage completely: all 11 WAL commits must succeed without any bucket CAS.
+    faults.set(bucket_cell::faults::Odds { fail_before: 1.0, ..bucket_cell::faults::Odds::NONE });
+    let _ = outage_go_tx.send(());
+    outage_done_rx.await.unwrap();
+
+    // Heal bucket, let writer finish uploaded commit + close (clean detach), then verify on Host 2.
+    faults.set(bucket_cell::faults::Odds::NONE);
+    let _ = finish_tx.send(());
+    writer.await.unwrap();
+    wait_head_wal_cleared(&bucket, cell, Duration::from_secs(20)).await.unwrap();
+
+    mgr.spawn(async move {
+        take_wal_cell(2, cell, 2, false).await.unwrap();
+    })
+    .await
+    .unwrap();
+    verify_blocks(node(1), cell, expected).await.unwrap();
+}
+
+/// Review 1117 #5849 regression: reopening a `Fsync::Wal` cell in keep-attached mode without
+/// writing must NOT prematurely set `<C>head.wal = Some(W1)` before a durable `Reset` + commit.
+/// If Host 1 previously had un-uploaded WAL commits 2 & 3 superseded by a foreign `--force-drop-wal`
+/// commit 2' on Host 2, then Host 1 reopens the cell without writing and crashes, rebooting Host 1
+/// must NOT phantom-replay stale commit 3 on top of 2'.
+#[madsim::test]
+async fn wal_reopen_without_write_stays_detached_preventing_stale_replay_after_crash() {
+    let _latency = WalLatencyGuard::nvme();
+    let (bucket, faults) = world();
+    faults.set(bucket_cell::faults::Odds::NONE);
+    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::wal());
+    let handle = madsim::runtime::Handle::current();
+    let node = |host: usize| handle.get_node(nodes[host].id()).unwrap();
+    let mgr = manager();
+
+    let wal1 = mgr.spawn(async move { wait_for_wal_id(1).await }).await.unwrap();
+    let cell = mgr
+        .spawn(async move {
+            connect(1)
+                .await
+                .create_cell(CreateCellRequest {
+                    tenant: 0,
+                    cell: 0,
+                    capacity: 64 << 20,
+                    kind: CellKind::Disk as i32,
+                    token: Some(1),
+                    fsync: FsyncLevel::Wal as i32,
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .into_inner()
+                .cell
+        })
+        .await
+        .unwrap();
+
+    let b1 = wal_block(101, 1, 4096);
+    let b2_stale = wal_block(102, 2, 4096);
+    let b3_stale = wal_block(103, 3, 4096);
+    let b2_foreign = wal_block(202, 2, 4096);
+
+    // Step 1: Host 1 attaches W1 via an Ordered commit, waits for commit 1 to upload (staying
+    // attached in default keep-attached mode), then during a bucket outage writes un-uploaded WAL
+    // commits 2 and 3 onto W1 and dies.
+    let (seeded_tx, seeded_rx) = futures::channel::oneshot::channel::<()>();
+    let (outage_tx, outage_rx) = futures::channel::oneshot::channel::<()>();
+    let (wal_done_tx, wal_done_rx) = futures::channel::oneshot::channel::<()>();
+    let h1_writer = node(0).spawn({
+        let (b1, b2s, b3s) = (b1.clone(), b2_stale.clone(), b3_stale.clone());
+        async move {
+            let g = guest().await;
+            g.open_cell(cladefs::CellId { tenant: 0, id: cell }).await.unwrap();
+            g.write(cladefs::ExtentId { cell, sequence: 1 }, 0, &b1).await.unwrap();
+            g.commit(cladefs::Commit::Ordered).await.unwrap();
+            g.commit(cladefs::Commit::Uploaded).await.unwrap();
+            let _ = seeded_tx.send(());
+            outage_rx.await.unwrap();
+            g.write(cladefs::ExtentId { cell, sequence: 2 }, 0, &b2s).await.unwrap();
+            g.commit(cladefs::Commit::Ordered).await.unwrap();
+            g.write(cladefs::ExtentId { cell, sequence: 3 }, 0, &b3s).await.unwrap();
+            g.commit(cladefs::Commit::Ordered).await.unwrap();
+            let _ = wal_done_tx.send(());
+            std::future::pending::<()>().await;
+        }
+    });
+    seeded_rx.await.unwrap();
+    faults.set(bucket_cell::faults::Odds { fail_before: 1.0, ..bucket_cell::faults::Odds::NONE });
+    let _ = outage_tx.send(());
+    wal_done_rx.await.unwrap();
+
+    // Kill Host 1 while commits 2 & 3 exist ONLY on W1.
+    h1_writer.abort();
+    kill_down(nodes[0].id()).await;
+    faults.set(bucket_cell::faults::Odds::NONE);
+
+    // Step 2: Foreign Host 2 takes via --force-drop-wal, uploads its own commit 2' (sequence 2),
+    // and closes cleanly so head.wal == None and cold_acked == 2.
+    mgr.spawn(async move {
+        take_wal_cell(2, cell, 2, true).await.unwrap();
+    })
+    .await
+    .unwrap();
+    node(1)
+        .spawn({
+            let b2f = b2_foreign.clone();
+            async move {
+                let g = guest().await;
+                g.open_cell(cladefs::CellId { tenant: 0, id: cell }).await.unwrap();
+                g.write(cladefs::ExtentId { cell, sequence: 2 }, 0, &b2f).await.unwrap();
+                g.commit(cladefs::Commit::Uploaded).await.unwrap();
+                g.close();
+            }
+        })
+        .await
+        .unwrap();
+    wait_head_wal_cleared(&bucket, cell, Duration::from_secs(20)).await.unwrap();
+
+    // Step 3: Host 1 reboots with W1 still holding stale commits 2 & 3 on disk. Host 1 takes and
+    // opens the cell writable WITHOUT writing; head.wal must stay None so no stale entry can
+    // replay if Host 1 crashes before its first write.
+    node_local::start(nodes[0].id());
+    let wal1_again = mgr.spawn(async move { wait_for_wal_id(1).await }).await.unwrap();
+    assert_eq!(wal1_again, wal1);
+    mgr.spawn(async move {
+        take_wal_cell(1, cell, 3, false).await.unwrap();
+    })
+    .await
+    .unwrap();
+    let (opened_tx, opened_rx) = futures::channel::oneshot::channel::<()>();
+    let h1_open = node(0).spawn(async move {
+        let g = guest().await;
+        g.open_cell(cladefs::CellId { tenant: 0, id: cell }).await.unwrap();
+        let _ = opened_tx.send(());
+        std::future::pending::<()>().await;
+    });
+    opened_rx.await.unwrap();
+    madsim::time::sleep(Duration::from_millis(200)).await;
+    let head =
+        bucket_cell::head::get(&*bucket, bucket_cell::layout::CellId { tenant: 0, id: cell })
+            .await
+            .unwrap()
+            .unwrap();
+    assert!(head.wal.is_none(), "idle open must not set head.wal before first WAL write");
+
+    // Crash Host 1 before any write/fsync!
+    h1_open.abort();
+    kill_down(nodes[0].id()).await;
+
+    // Step 4: Reboot Host 1 again and verify stale commit 3 was NOT replayed!
+    node_local::start(nodes[0].id());
+    let _ = mgr.spawn(async move { wait_for_wal_id(1).await }).await.unwrap();
+    let mut want = BTreeMap::new();
+    want.insert(1, b1);
+    want.insert(2, b2_foreign);
+    verify_blocks(node(0), cell, want).await.unwrap();
+    let stale_check: Result<(), String> = node(0)
+        .spawn(async move {
+            let g = guest().await;
+            g.open_cell(cladefs::CellId { tenant: 0, id: cell })
+                .await
+                .map_err(|e| format!("reopen after crash: {e:?}"))?;
+            let res = g.read(cladefs::ExtentId { cell, sequence: 3 }, 0, 4096).await;
+            g.close();
+            if res != Err(cladefs::Errno::ENOENT) {
+                return Err(format!("stale commit 3 must not phantom-replay: got {res:?}"));
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    stale_check.unwrap();
 }

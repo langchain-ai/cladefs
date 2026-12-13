@@ -72,7 +72,7 @@ pub struct WalOptions {
     /// Number of spare pre-allocated segment files maintained for fast rolls.
     pub preallocate_segments: usize,
     /// Optional soft cap on total bytes retained in the host-shared POSIX WAL (`>= segment_bytes`).
-    /// When set, new WAL commits pause in [`PosixWal::wait_for_budget`] and proactively nudge
+    /// When set, new WAL commits reserve space in [`PosixWal::reserve_budget`] and proactively nudge
     /// pinning cells' cold uploaders once live WAL usage reaches `max_bytes`.
     pub max_bytes: Option<u64>,
 }
@@ -417,6 +417,9 @@ struct WalMetaState {
     /// Per-cell recovered + live un-released commits indexed by `commit_seq` in $O(\log N)$
     /// ascending order (review 916 #5351, #5355).
     recovered: HashMap<CellId, BTreeMap<u64, RecoveredEntry>>,
+    /// O(1)-maintained sum of `part.entry_len` across `recovered[cell]` for fair-share admission
+    /// without linearly scanning `recovered` under `self.meta` (board 17272).
+    cell_live_bytes: HashMap<CellId, u64>,
     recovered_resets: HashMap<CellId, RecoveredPart>,
     /// Live multi-part / streamed partials accumulated across synced batches before `Last` /
     /// `StreamEnd` (review 916 #5351).
@@ -424,6 +427,75 @@ struct WalMetaState {
     /// Statistics for observability and tests.
     total_batches_synced: u64,
     total_entries_synced: u64,
+    /// Bytes reserved by in-flight pre-append [`WalReservation`]s (board 17272).
+    reserved_bytes: u64,
+    /// Per-cell reserved bytes for fair-share admission under WAL pressure.
+    cell_reserved: HashMap<CellId, u64>,
+    /// Per-cell count of callers currently waiting in [`PosixWal::reserve_budget`], used so
+    /// high-usage borrowers yield above the soft pressure watermark to waiting cells below their
+    /// fair share.
+    waiting_cells: HashMap<CellId, usize>,
+}
+
+/// Cancellation-safe RAII reservation of physical POSIX WAL bytes acquired before appending
+/// (board 17272). Dropping the guard returns any reserved bytes and wakes waiting callers.
+pub struct WalReservation {
+    wal: Arc<PosixWal>,
+    cell: CellId,
+    bytes: u64,
+}
+
+impl WalReservation {
+    /// Bytes reserved by this handle.
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+}
+
+impl Drop for WalReservation {
+    fn drop(&mut self) {
+        if self.bytes == 0 {
+            return;
+        }
+        {
+            let mut meta = self.wal.meta.lock().unwrap();
+            meta.reserved_bytes = meta.reserved_bytes.saturating_sub(self.bytes);
+            if let Some(cell_res) = meta.cell_reserved.get_mut(&self.cell) {
+                *cell_res = cell_res.saturating_sub(self.bytes);
+                if *cell_res == 0 {
+                    meta.cell_reserved.remove(&self.cell);
+                }
+            }
+        }
+        self.wal.space_notify.notify(usize::MAX);
+    }
+}
+
+impl WalMetaState {
+    fn budget_used_bytes(&self, segment_bytes: u64) -> u64 {
+        (self.closed_segments.len() as u64)
+            .saturating_mul(segment_bytes)
+            .saturating_add(self.active_used_bytes)
+    }
+
+    fn effective_used_bytes(&self, segment_bytes: u64) -> u64 {
+        self.budget_used_bytes(segment_bytes).saturating_add(self.reserved_bytes)
+    }
+
+    /// O(1) unreleased + reserved bytes attributed to `cell` for fair-share admission.
+    fn cell_usage_bytes(&self, cell: CellId) -> u64 {
+        let live = self.cell_live_bytes.get(&cell).copied().unwrap_or(0);
+        let reserved = self.cell_reserved.get(&cell).copied().unwrap_or(0);
+        live.saturating_add(reserved)
+    }
+
+    fn active_cell_count(&self) -> usize {
+        let mut cells = BTreeSet::new();
+        cells.extend(self.recovered.keys().copied());
+        cells.extend(self.cell_reserved.keys().copied());
+        cells.extend(self.waiting_cells.keys().copied());
+        cells.len().max(1)
+    }
 }
 
 type FlushWaker = Arc<dyn Fn() + Send + Sync>;
@@ -466,7 +538,8 @@ pub struct PosixWal {
     /// Per-cell cold-upload flush wakers invoked when the WAL approaches or reaches `max_bytes`.
     flush_wakers: Mutex<HashMap<CellId, (u64, FlushWaker)>>,
     next_waker_id: std::sync::atomic::AtomicU64,
-    /// Wakes callers waiting in [`PosixWal::wait_for_budget`] when segments reclaim or WAL closes.
+    /// Wakes callers waiting in [`PosixWal::reserve_budget`] when segments reclaim, reservations
+    /// drop, or WAL closes.
     space_notify: Event,
     /// Aggregate in-flight payload memory admission semaphore (in `SECTOR_SIZE` units) bounding
     /// queued WAL frames/entries across concurrent cells under disk stall (review 1031 #5656).
@@ -656,11 +729,23 @@ impl PosixWal {
                 active_used_bytes: 0,
                 closed_segments,
                 released_cells: HashMap::new(),
+                cell_live_bytes: recovered
+                    .iter()
+                    .filter_map(|(&cell, entries)| {
+                        let bytes = entries.values().fold(0u64, |acc, entry| {
+                            acc.saturating_add(recovered_entry_bytes(entry))
+                        });
+                        (bytes > 0).then_some((cell, bytes))
+                    })
+                    .collect(),
                 recovered,
                 recovered_resets,
                 live_partials: BTreeMap::new(),
                 total_batches_synced: 0,
                 total_entries_synced: 0,
+                reserved_bytes: 0,
+                cell_reserved: HashMap::new(),
+                waiting_cells: HashMap::new(),
             }),
             flush_wakers: Mutex::new(HashMap::new()),
             next_waker_id: std::sync::atomic::AtomicU64::new(1),
@@ -748,10 +833,16 @@ impl PosixWal {
         self.max_bytes
     }
 
-    /// Returns true when `[wal].max_bytes` is configured and live WAL usage has crossed 50% of
-    /// budget, signalling callers to skip idle detach delays and release segments promptly.
+    /// Returns true when `[wal].max_bytes` is configured and either live plus reserved WAL usage
+    /// has crossed 50% of budget or at least one caller is currently blocked waiting for WAL
+    /// reservation space, signalling callers to skip idle detach delays and release segments
+    /// promptly (board 17272).
     pub fn near_budget(&self) -> bool {
-        self.max_bytes.is_some_and(|max| self.budget_used_bytes() >= max / 2)
+        let Some(max) = self.max_bytes else {
+            return false;
+        };
+        let meta = self.meta.lock().unwrap();
+        !meta.waiting_cells.is_empty() || meta.effective_used_bytes(self.segment_bytes) >= max / 2
     }
 
     /// Total pre-extended bytes currently allocated across live (closed + active) WAL segments.
@@ -765,18 +856,33 @@ impl PosixWal {
     /// Bytes counted against [`Self::max_bytes`]: full closed segments plus synced payload bytes
     /// written into the active segment. Guaranteed `< max_bytes` whenever `closed_segments` is
     /// empty (since `max_bytes >= segment_bytes` and active payload `< segment_bytes`), so
-    /// [`Self::wait_for_budget`] can never stall without at least one closed segment to reclaim.
+    /// [`Self::reserve_budget`] can never stall without at least one closed segment to reclaim or
+    /// active reservation to drop.
     pub fn budget_used_bytes(&self) -> u64 {
         let meta = self.meta.lock().unwrap();
-        (meta.closed_segments.len() as u64)
-            .saturating_mul(self.segment_bytes)
-            .saturating_add(meta.active_used_bytes)
+        meta.budget_used_bytes(self.segment_bytes)
     }
 
-    /// Returns true when `[wal].max_bytes` (or the auto-local WAL budget) is configured and live
-    /// WAL bytes have reached or exceeded that budget.
+    /// Bytes currently held by in-flight pre-append [`WalReservation`]s (board 17272).
+    pub fn reserved_bytes(&self) -> u64 {
+        self.meta.lock().unwrap().reserved_bytes
+    }
+
+    /// Synced WAL bytes plus active pre-append reservations counted against [`Self::max_bytes`].
+    pub fn effective_used_bytes(&self) -> u64 {
+        let meta = self.meta.lock().unwrap();
+        meta.effective_used_bytes(self.segment_bytes)
+    }
+
+    /// Returns true when `[wal].max_bytes` (or the auto-local WAL budget) is configured and either
+    /// live plus reserved WAL bytes have reached or exceeded that budget or at least one caller is
+    /// currently blocked waiting for WAL reservation space (board 17272).
     pub fn is_pressured(&self) -> bool {
-        self.max_bytes.is_some_and(|max| self.budget_used_bytes() >= max)
+        let Some(max) = self.max_bytes else {
+            return false;
+        };
+        let meta = self.meta.lock().unwrap();
+        !meta.waiting_cells.is_empty() || meta.effective_used_bytes(self.segment_bytes) >= max
     }
 
     /// Effective spare-segment target respecting `max_bytes` so pre-allocated spares never push
@@ -855,35 +961,107 @@ impl PosixWal {
         wakers.len()
     }
 
-    /// Admission-level backpressure for `[wal].max_bytes`: returns immediately when `max_bytes` is
-    /// unset or live WAL usage is below budget; otherwise reclaims any eligible segments,
-    /// proactively nudges cells pinning the oldest closed segment to flush to cold storage, and
-    /// awaits space without holding `active` or `wal_append_lock`.
-    pub async fn wait_for_budget(&self) -> Result<(), WalError> {
+    /// Reserves `bytes` of physical POSIX WAL capacity for `cell` before appending (board 17272).
+    ///
+    /// Returns a cancellation-safe [`WalReservation`] that releases its reserved bytes on drop.
+    /// When `[wal].max_bytes` is unset, returns immediately with a zero-byte reservation. Under
+    /// pressure (effective occupancy >= 80% of `max_bytes`), a cell already above its equal share
+    /// yields to any other waiting cell still below its share, while an otherwise idle WAL allows
+    /// a single hot cell to burst up to the full budget.
+    pub async fn reserve_budget(
+        self: &Arc<Self>,
+        cell: CellId,
+        bytes: u64,
+    ) -> Result<WalReservation, WalError> {
         let Some(max_bytes) = self.max_bytes else {
-            return Ok(());
+            return Ok(WalReservation { wal: Arc::clone(self), cell, bytes: 0 });
         };
+        let charge = if bytes == 0 { 0 } else { bytes.max(SECTOR_SIZE as u64).min(max_bytes) };
+        struct WaiterGuard<'a> {
+            wal: &'a PosixWal,
+            cell: CellId,
+            registered: bool,
+        }
+        impl Drop for WaiterGuard<'_> {
+            fn drop(&mut self) {
+                if self.registered {
+                    let mut meta = self.wal.meta.lock().unwrap();
+                    if let Some(count) = meta.waiting_cells.get_mut(&self.cell) {
+                        *count = count.saturating_sub(1);
+                        if *count == 0 {
+                            meta.waiting_cells.remove(&self.cell);
+                        }
+                    }
+                    drop(meta);
+                    self.wal.space_notify.notify(usize::MAX);
+                }
+            }
+        }
+        let mut waiter_guard = WaiterGuard { wal: self, cell, registered: false };
         let mut logged = false;
         loop {
             let listener = self.space_notify.listen();
             if self.queue.lock().unwrap().closed {
                 return Err(WalError::Closed);
             }
-            let used = self.budget_used_bytes();
-            if used < max_bytes {
-                return Ok(());
+            let try_admit = |meta: &mut WalMetaState| -> Option<WalReservation> {
+                let effective = meta.effective_used_bytes(self.segment_bytes);
+                let empty_idle = meta.closed_segments.is_empty() && meta.reserved_bytes == 0;
+                let fits = empty_idle || effective.saturating_add(charge) <= max_bytes;
+                if !fits {
+                    return None;
+                }
+                // Above 80% occupancy, yield to any other waiting cell below its fair share so a
+                // single hot borrower cannot starve sibling cells sharing the WAL volume.
+                let soft_threshold = max_bytes.saturating_mul(4) / 5;
+                if !empty_idle && effective >= soft_threshold {
+                    let active = meta.active_cell_count() as u64;
+                    if active > 1 {
+                        let fair_share = (max_bytes / active).max(self.segment_bytes);
+                        let my_usage = meta.cell_usage_bytes(cell);
+                        if my_usage >= fair_share {
+                            let deserving_other = meta.waiting_cells.keys().any(|&other| {
+                                other != cell && meta.cell_usage_bytes(other) < fair_share
+                            });
+                            if deserving_other {
+                                return None;
+                            }
+                        }
+                    }
+                }
+                meta.reserved_bytes = meta.reserved_bytes.saturating_add(charge);
+                if charge > 0 {
+                    *meta.cell_reserved.entry(cell).or_insert(0) += charge;
+                }
+                Some(WalReservation { wal: Arc::clone(self), cell, bytes: charge })
+            };
+
+            {
+                let mut meta = self.meta.lock().unwrap();
+                if let Some(res) = try_admit(&mut meta) {
+                    return Ok(res);
+                }
+                if !waiter_guard.registered {
+                    *meta.waiting_cells.entry(cell).or_insert(0) += 1;
+                    waiter_guard.registered = true;
+                }
             }
+
             // Drain any already-released segments (e.g. if background reclamation has not run yet).
             self.reclaim_eligible_segments().await;
-            let used = self.budget_used_bytes();
-            if used < max_bytes {
-                return Ok(());
+            {
+                let mut meta = self.meta.lock().unwrap();
+                if let Some(res) = try_admit(&mut meta) {
+                    return Ok(res);
+                }
             }
             let nudged = self.nudge_pinning_cells();
             if !logged {
+                let used = self.effective_used_bytes();
                 log::warn!(
-                    "cladefs: POSIX WAL {} reached max_bytes budget ({used}/{max_bytes} bytes); \
-                     nudged {nudged} pinning cell uploader(s) and waiting for cold uploads to catch up",
+                    "cladefs: POSIX WAL {} reached max_bytes budget ({used}/{max_bytes} bytes, \
+                     requesting {charge} bytes for {cell}); nudged {nudged} pinning cell \
+                     uploader(s) and waiting for cold uploads to catch up",
                     format_wal_uuid(self.wal_id)
                 );
                 logged = true;
@@ -1069,10 +1247,25 @@ impl PosixWal {
         {
             let mut guard = self.meta.lock().unwrap();
             let cutoff = self.recovered_max_seg_seq;
+            let mut dropped_bytes = 0u64;
             if let Some(entries) = guard.recovered.get_mut(&cell) {
-                entries.retain(|_, e| e.parts.iter().any(|p| p.seg_seq > cutoff));
+                entries.retain(|_, e| {
+                    let keep = e.parts.iter().any(|p| p.seg_seq > cutoff);
+                    if !keep {
+                        dropped_bytes = dropped_bytes.saturating_add(recovered_entry_bytes(e));
+                    }
+                    keep
+                });
                 if entries.is_empty() {
                     guard.recovered.remove(&cell);
+                    guard.cell_live_bytes.remove(&cell);
+                } else if dropped_bytes > 0
+                    && let Some(live) = guard.cell_live_bytes.get_mut(&cell)
+                {
+                    *live = live.saturating_sub(dropped_bytes);
+                    if *live == 0 {
+                        guard.cell_live_bytes.remove(&cell);
+                    }
                 }
             }
             if guard.recovered_resets.get(&cell).is_some_and(|r| r.seg_seq <= cutoff) {
@@ -1126,6 +1319,7 @@ impl PosixWal {
             st.active_cells_max.remove(&cell);
             let mut guard = self.meta.lock().unwrap();
             guard.recovered.remove(&cell);
+            guard.cell_live_bytes.remove(&cell);
             guard.recovered_resets.remove(&cell);
             guard.live_partials.retain(|k, _| k.0 != cell);
             for seg in &mut guard.closed_segments {
@@ -1721,6 +1915,7 @@ impl PosixWal {
                     part,
                     &mut meta.live_partials,
                     &mut meta.recovered,
+                    Some(&mut meta.cell_live_bytes),
                     false,
                 );
                 meta.active_used_bytes =
@@ -1923,6 +2118,7 @@ impl PosixWal {
                             }
                             meta.released_cells.remove(&cell);
                             meta.recovered.remove(&cell);
+                            meta.cell_live_bytes.remove(&cell);
                             meta.live_partials.retain(|k, _| k.0 != cell);
                             meta.recovered_resets.insert(cell, reset_part);
                         }
@@ -1940,6 +2136,7 @@ impl PosixWal {
                             part,
                             &mut meta.live_partials,
                             &mut meta.recovered,
+                            Some(&mut meta.cell_live_bytes),
                             false,
                         );
                     }
@@ -2172,10 +2369,25 @@ impl PosixWal {
             let slot = meta.released_cells.entry(cell).or_insert(0);
             *slot = (*slot).max(through_commit);
 
+            let mut released_bytes = 0u64;
             if let Some(entries) = meta.recovered.get_mut(&cell) {
-                entries.retain(|&seq, _| seq > through_commit);
+                entries.retain(|&seq, e| {
+                    let keep = seq > through_commit;
+                    if !keep {
+                        released_bytes = released_bytes.saturating_add(recovered_entry_bytes(e));
+                    }
+                    keep
+                });
                 if entries.is_empty() {
                     meta.recovered.remove(&cell);
+                    meta.cell_live_bytes.remove(&cell);
+                } else if released_bytes > 0
+                    && let Some(live) = meta.cell_live_bytes.get_mut(&cell)
+                {
+                    *live = live.saturating_sub(released_bytes);
+                    if *live == 0 {
+                        meta.cell_live_bytes.remove(&cell);
+                    }
                 }
             }
             // Retire any reset locator whose `commit_seq <= through_commit` even when newer
@@ -2275,15 +2487,39 @@ struct PartialMulti {
     parts: Vec<RecoveredPart>,
 }
 
+fn recovered_entry_bytes(entry: &RecoveredEntry) -> u64 {
+    entry.parts.iter().fold(0u64, |acc, part| acc.saturating_add(part.entry_len as u64))
+}
+
+fn insert_recovered_entry(
+    recovered: &mut HashMap<CellId, BTreeMap<u64, RecoveredEntry>>,
+    cell_live_bytes: Option<&mut HashMap<CellId, u64>>,
+    cell: CellId,
+    entry: RecoveredEntry,
+) {
+    let added = recovered_entry_bytes(&entry);
+    let prev = recovered.entry(cell).or_default().insert(entry.commit_seq, entry);
+    if let Some(live_map) = cell_live_bytes {
+        let removed = prev.as_ref().map_or(0, recovered_entry_bytes);
+        let slot = live_map.entry(cell).or_insert(0);
+        *slot = slot.saturating_sub(removed).saturating_add(added);
+        if *slot == 0 {
+            live_map.remove(&cell);
+        }
+    }
+}
+
 /// Indexes one non-`Reset` [`RecoveredPart`] into `partials` and `recovered`, returning the
 /// completed [`RecoveredEntry`]'s parts when this part completes a commit (`Full`, `Last`, or
 /// `StreamEnd`) in $O(\log N)$ time (review 916 #5350, #5351, #5355).
+#[allow(clippy::too_many_arguments)]
 fn index_wal_part(
     cell: CellId,
     head_epoch: u64,
     part: RecoveredPart,
     partials: &mut BTreeMap<(CellId, u64, u64), PartialMulti>,
     recovered: &mut HashMap<CellId, BTreeMap<u64, RecoveredEntry>>,
+    cell_live_bytes: Option<&mut HashMap<CellId, u64>>,
     collect_completed: bool,
 ) -> Option<Vec<RecoveredPart>> {
     let key = (cell, head_epoch, part.commit_seq);
@@ -2292,8 +2528,10 @@ fn index_wal_part(
             partials.remove(&key);
             let parts = vec![part];
             let ret = if collect_completed { Some(parts.clone()) } else { None };
-            recovered.entry(cell).or_default().insert(
-                part.commit_seq,
+            insert_recovered_entry(
+                recovered,
+                cell_live_bytes,
+                cell,
                 RecoveredEntry {
                     cell,
                     head_epoch,
@@ -2342,8 +2580,10 @@ fn index_wal_part(
                 {
                     acc.parts.push(part);
                     let parts = acc.parts.clone();
-                    recovered.entry(cell).or_default().insert(
-                        part.commit_seq,
+                    insert_recovered_entry(
+                        recovered,
+                        cell_live_bytes,
+                        cell,
                         RecoveredEntry {
                             cell,
                             head_epoch,
@@ -2387,8 +2627,10 @@ fn index_wal_part(
             if part.part_idx == 0 {
                 partials.remove(&key);
                 let parts = vec![part];
-                recovered.entry(cell).or_default().insert(
-                    part.commit_seq,
+                insert_recovered_entry(
+                    recovered,
+                    cell_live_bytes,
+                    cell,
                     RecoveredEntry {
                         cell,
                         head_epoch,
@@ -2408,8 +2650,10 @@ fn index_wal_part(
                 {
                     acc.parts.push(part);
                     let parts = acc.parts.clone();
-                    recovered.entry(cell).or_default().insert(
-                        part.commit_seq,
+                    insert_recovered_entry(
+                        recovered,
+                        cell_live_bytes,
+                        cell,
                         RecoveredEntry {
                             cell,
                             head_epoch,
@@ -2772,6 +3016,7 @@ async fn scan_segments(
                     part,
                     &mut partials,
                     &mut recovered,
+                    None,
                     true,
                 ) {
                     pin_parts_in_segments(
@@ -2986,6 +3231,11 @@ impl WalHeadController {
         }
         inner.in_flight = inner.in_flight.saturating_add(1);
         Some(WalAppendGuard { ctrl: self })
+    }
+
+    /// Returns true if a background `Detaching` bucket CAS is currently in flight.
+    pub fn is_detaching(&self) -> bool {
+        self.inner.lock().unwrap().state == AttachState::Detaching
     }
 
     /// Waits for any in-flight `Detaching` CAS to finish before an active append inspects
@@ -3401,5 +3651,128 @@ impl WalHeadController {
             }
             AttachState::Detached | AttachState::Attaching => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod reservation_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn reserve_budget_prevents_overshoot_and_releases_on_drop() {
+        let store = MemWalStore::new();
+        let wal = PosixWal::open_with_store(
+            store,
+            WalOptions {
+                segment_bytes: 64 << 10,
+                preallocate_segments: 1,
+                max_bytes: Some(128 << 10),
+            },
+        )
+        .await
+        .unwrap();
+        let cell_a = CellId { tenant: 1, id: 1 };
+        let cell_b = CellId { tenant: 1, id: 2 };
+
+        let r1 = wal.reserve_budget(cell_a, 96 << 10).await.unwrap();
+        assert_eq!(wal.reserved_bytes(), 96 << 10);
+
+        // Second reservation would overshoot 128 KiB and must block until `r1` drops.
+        let wal2 = Arc::clone(&wal);
+        let blocked = tokio::spawn(async move { wal2.reserve_budget(cell_b, 64 << 10).await });
+        tokio::task::yield_now().await;
+        assert!(!blocked.is_finished(), "second reservation must not overshoot max_bytes");
+
+        drop(r1);
+        let r2 = blocked.await.unwrap().unwrap();
+        assert_eq!(wal.reserved_bytes(), 64 << 10);
+        drop(r2);
+        assert_eq!(wal.reserved_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn reserve_budget_yields_above_soft_threshold_to_fair_share_waiter() {
+        let store = MemWalStore::new();
+        let wal = PosixWal::open_with_store(
+            store,
+            WalOptions {
+                segment_bytes: 64 << 10,
+                preallocate_segments: 1,
+                max_bytes: Some(256 << 10),
+            },
+        )
+        .await
+        .unwrap();
+        let hog = CellId { tenant: 1, id: 10 };
+        let sibling = CellId { tenant: 2, id: 20 };
+
+        // Hog takes 224 KiB (> 80% of 256 KiB and > fair share 128 KiB).
+        let hog_hold = wal.reserve_budget(hog, 224 << 10).await.unwrap();
+        assert_eq!(wal.reserved_bytes(), 224 << 10);
+
+        // Sibling requests 64 KiB (blocks on total capacity) and registers as waiting below share.
+        let wal_s = Arc::clone(&wal);
+        let sib_task = tokio::spawn(async move { wal_s.reserve_budget(sibling, 64 << 10).await });
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!sib_task.is_finished());
+
+        // Hog tries to grab another 16 KiB while sibling is waiting below fair share: must yield!
+        let wal_h = Arc::clone(&wal);
+        let hog_more = tokio::spawn(async move { wal_h.reserve_budget(hog, 16 << 10).await });
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !hog_more.is_finished(),
+            "borrower above fair share must yield above 80% occupancy when sibling is waiting"
+        );
+
+        drop(hog_hold);
+        let r_sib = sib_task.await.unwrap().unwrap();
+        let r_hog = hog_more.await.unwrap().unwrap();
+        drop((r_sib, r_hog));
+        assert_eq!(wal.reserved_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn blocked_waiter_below_half_budget_signals_near_budget_and_is_pressured() {
+        let store = MemWalStore::new();
+        let wal = PosixWal::open_with_store(
+            store,
+            WalOptions {
+                segment_bytes: 64 << 10,
+                preallocate_segments: 1,
+                max_bytes: Some(512 << 10),
+            },
+        )
+        .await
+        .unwrap();
+        let cell_a = CellId { tenant: 1, id: 100 };
+        let cell_b = CellId { tenant: 1, id: 101 };
+
+        // Hold 64 KiB (< 50% of 512 KiB): neither `near_budget` nor `is_pressured` yet.
+        let hold = wal.reserve_budget(cell_a, 64 << 10).await.unwrap();
+        assert!(!wal.near_budget());
+        assert!(!wal.is_pressured());
+
+        // A large reservation (512 KiB) cannot fit beside `hold`, so it registers a waiter and
+        // MUST make both `near_budget()` and `is_pressured()` true so nudged uploaders detach or
+        // frame locally instead of deadlocking (board 17272).
+        let wal2 = Arc::clone(&wal);
+        let waiter = tokio::spawn(async move { wal2.reserve_budget(cell_b, 512 << 10).await });
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!waiter.is_finished());
+        assert!(wal.near_budget(), "blocked waiter must signal near_budget()");
+        assert!(wal.is_pressured(), "blocked waiter must signal is_pressured()");
+
+        drop(hold);
+        let r2 = waiter.await.unwrap().unwrap();
+        drop(r2);
+        assert!(!wal.near_budget());
+        assert!(!wal.is_pressured());
     }
 }

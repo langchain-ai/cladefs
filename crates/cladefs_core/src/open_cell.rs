@@ -1823,8 +1823,9 @@ impl OpenCell {
     }
 
     /// Makes the commits ordered so far durable on the host-shared POSIX WAL and guarantees
-    /// `<C>head.wal == Some(wal_id)` via CAS before returning (board 16717), then respects upload
-    /// lag bounds.
+    /// `<C>head.wal == Some(wal_id)` via CAS before returning (board 16717, board 17272), then
+    /// respects local cell-disk pressure via [`Self::within_lag`] (ignoring upload lag bounds
+    /// while the local disk has room).
     async fn make_wal_durable(&self) -> Result<()> {
         let epoch = self.local.last_commit().map_err(errno)?;
         if let Some(uploader) = self.uploader.as_ref() {
@@ -2123,9 +2124,11 @@ impl OpenCell {
     }
 
     /// cladefs: returns once the open cell's commits are within the lag its uploader allows
-    /// (doc-12), which every commit level waits for: a lost host costs what is past the bucket, no
-    /// more, and the host's disk holds no more (doc-14). Fails once the uploader failed for good,
-    /// as no commit made since is its cell's (TASK-550, TASK-582).
+    /// (doc-12) for non-WAL cells: a lost host costs what is past the bucket, no more, and the
+    /// host's disk holds no more (doc-14). For `Fsync::Wal` cells backed by a durable POSIX WAL
+    /// (board 17272), `Uploader::lag` bypasses `max_lag` / `max_lag_bytes` while still enforcing
+    /// cell-disk pressure and immediately surfacing any terminal uploader failure (TASK-550,
+    /// TASK-582).
     async fn within_lag(&self) -> Result<()> {
         let Some(uploader) = self.uploader.as_ref() else { return Ok(()) };
         let epoch = self.local.last_commit().map_err(errno)?;

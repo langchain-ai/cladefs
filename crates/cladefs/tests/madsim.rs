@@ -94,6 +94,8 @@ struct Kept {
     /// Optional explicit `[wal].max_bytes` override for tests comparing per-disk WALs against a
     /// shared `[wal].dir` under identical WAL budgets.
     wal_max_bytes: Option<u64>,
+    /// Optional `[wal].detach_idle_secs` override for tests exercising idle detach while open.
+    wal_detach_idle_secs: Option<u64>,
 }
 
 impl Kept {
@@ -108,6 +110,7 @@ impl Kept {
         extra_rw_disks: 0,
         per_disk_wal_pvcs: false,
         wal_max_bytes: None,
+        wal_detach_idle_secs: None,
     };
 
     /// Host-shared POSIX WAL (`Fsync::Wal`, board 16717).
@@ -136,6 +139,12 @@ impl Kept {
     /// Overrides `[wal].max_bytes` on booted hosts.
     const fn with_wal_max_bytes(mut self, bytes: u64) -> Self {
         self.wal_max_bytes = Some(bytes);
+        self
+    }
+
+    /// Overrides `[wal].detach_idle_secs` on booted hosts.
+    const fn with_wal_detach_idle_secs(mut self, secs: u64) -> Self {
+        self.wal_detach_idle_secs = Some(secs);
         self
     }
 
@@ -303,6 +312,9 @@ async fn boot_at(seat: Seat, root: &Path, home: Home, kept: Kept) {
     }
     if let Some(max_bytes) = kept.wal_max_bytes {
         cfg.wal.max_bytes = Some(ByteSize(max_bytes));
+    }
+    if let Some(secs) = kept.wal_detach_idle_secs {
+        cfg.wal.detach_idle_secs = Some(secs);
     }
     if let Some(peers) = peers {
         cfg.peers.address = Some(SocketAddr::new(ip, PEERS).to_string());

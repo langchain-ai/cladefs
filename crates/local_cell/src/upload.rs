@@ -78,6 +78,12 @@ use std::time::{Duration, SystemTime};
 /// any body from disk (TASK-79.19).
 pub const IN_FLIGHT: usize = 32;
 
+/// Maximum segments held across active PUTs and completed-but-unacknowledged uploads per cell
+/// (board 17272): bounds `InFlight::segments` / `Writer::pending` metadata when an early PUT or
+/// head acknowledgement stalls while still leaving a full second `IN_FLIGHT` window for
+/// coalesced acknowledgements.
+pub const MAX_UNACKNOWLEDGED_SEGMENTS: usize = IN_FLIGHT * 2;
+
 /// How many segments go between checkpoints, by default ([`Options::checkpoint_every`]).
 pub const CHECKPOINT_EVERY: u64 = 64;
 
@@ -561,9 +567,11 @@ pub struct Options {
     pub wal: Option<Arc<crate::posix_wal::PosixWal>>,
     /// Durability level for guest `fsync` commits on this cell (`Fsync::Ordered` or `Fsync::Wal`).
     pub fsync: bucket_cell::layout::Fsync,
-    /// How long an open cell remains idle after cold uploads catch up before clearing
-    /// `<C>head.wal = None` in the background (bypassed on clean close or WAL budget pressure).
-    pub wal_detach_idle: Duration,
+    /// Optional idle grace window after cold uploads catch up before detaching `<C>head.wal = None`
+    /// on an open cell (`None` by default, board 17272: keep `Record::wal` attached while the cell
+    /// stays writable so writes after an idle gap never stall on a bucket CAS round trip; still
+    /// detaches on clean close, explicit `SyncCell`, or WAL budget pressure).
+    pub wal_detach_idle: Option<Duration>,
     /// Operator disaster-recovery override allowing takeover of a cell whose head names an
     /// unavailable POSIX WAL UUIDv7, clearing `Record::wal` and dropping un-uploaded WAL commits.
     pub force_drop_wal: bool,
@@ -611,7 +619,7 @@ impl Default for Options {
             fetching: None,
             wal: None,
             fsync: bucket_cell::layout::Fsync::Ordered,
-            wal_detach_idle: WAL_DETACH_IDLE,
+            wal_detach_idle: None,
             force_drop_wal: false,
             require_wal: None,
             require_ordered_lineage: false,
@@ -3068,6 +3076,10 @@ impl<D: Dir, B: bucket_cell::Bucket> bucket_cell::host_disk::Urge for Shared<D, 
         self.progress().wanted = true;
         self.wake.notify_one();
     }
+
+    fn relieved(&self) {
+        self.changed.notify(usize::MAX);
+    }
 }
 
 impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
@@ -3166,11 +3178,25 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         let mut map = self.replayed_wal_map.lock().unwrap();
         match *map {
             Some((replay_end, max_wal_seq)) => {
-                if !keep_attached_sentinel && cold_acked >= replay_end {
+                if cold_acked < replay_end {
+                    return None;
+                }
+                if !keep_attached_sentinel {
                     *map = None;
                     Some(cold_acked.max(max_wal_seq))
                 } else {
-                    None
+                    // Cold storage now covers every replayed commit through `replay_end`. Keep
+                    // `replayed_wal_map` ONLY while a higher verified Reset/replayed seq still
+                    // sits above `max_wal_commit`; otherwise clear it so keep-attached cells
+                    // continue reclaiming already-uploaded closed WAL segments normally (board
+                    // 17272).
+                    let max_wal = self.wal_head.get().map_or(0, |wh| wh.max_wal_commit());
+                    let highest_on_wal = max_wal.max(max_wal_seq);
+                    if max_wal_seq <= replay_end || max_wal >= max_wal_seq {
+                        *map = None;
+                    }
+                    let seq = cold_acked.min(highest_on_wal.saturating_sub(1));
+                    (seq > 0).then_some(seq)
                 }
             }
             None => {
@@ -3314,51 +3340,6 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             }
         }
 
-        // Enforce optional `[wal].max_bytes` admission backpressure ONLY when this barrier must
-        // write new bytes to the WAL (already-synced commits on an attached WAL do not consume
-        // new WAL space; review 1039 #5682). Run BEFORE calling `wal_head.begin_append()` or
-        // taking `wal_append_lock` so any pinning cell (including this cell's own detach) can
-        // flush and release old segments without deadlock.
-        let need_wal_write = self.wal_synced_through.load(std::sync::atomic::Ordering::Acquire)
-            < through
-            || (attach_head && self.wal_head.get().is_none_or(|h| !h.is_ready_for_wal(wal.id())));
-        if need_wal_write && wal.max_bytes().is_some() {
-            // For `Fsync::Ordered`, if the WAL is already at its soft budget (e.g. during a bucket
-            // outage), frame this cell's open segment locally first so we both make `through`
-            // locally durable without writing to the full WAL and release any prior WAL segments
-            // pinned by this cell (review 1040 #5683/#5684).
-            if !attach_head && wal.is_pressured() {
-                if self.cell().close_now().await.is_ok() && self.cell().flush_framed().await.is_ok()
-                {
-                    self.release_ordered_wal_if_locally_durable().await;
-                    if already_covered(self) {
-                        self.cell().note_wal_durable(through);
-                        return Ok(());
-                    }
-                }
-            }
-            let mut wait_budget = std::pin::pin!(wal.wait_for_budget());
-            loop {
-                let changed = self.changed.listen();
-                if let Some(err) = self.failed() {
-                    return Err(err);
-                }
-                if already_covered(self) {
-                    if !attach_head {
-                        self.cell().note_wal_durable(through);
-                    }
-                    return Ok(());
-                }
-                match futures::future::select(wait_budget.as_mut(), changed).await {
-                    futures::future::Either::Left((res, _)) => {
-                        res.map_err(|err| Failure::Local(Arc::new(err.into_anyhow())))?;
-                        break;
-                    }
-                    futures::future::Either::Right(((), _)) => continue,
-                }
-            }
-        }
-
         let wal_head_opt = if attach_head {
             let writer = writer_opt.as_ref().expect("attach_head requires born writer");
             Some(
@@ -3372,25 +3353,121 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         } else {
             None
         };
-        let _append_guard = match wal_head_opt.as_ref() {
-            Some(wal_head) => {
-                let Some(guard) = wal_head.begin_append() else {
-                    return Err(Failure::msg("the uploader stopped"));
-                };
-                Some(guard)
+
+        // Acquire the pre-append WAL budget reservation, `_append_guard`, and `wal_append_lock`
+        // without ever holding a shared WAL byte reservation across an unbounded bucket CAS wait
+        // (`Detaching` or `ensure_attached`) and without holding `_append_guard` while blocked in
+        // `reserve_budget` (so this cell can still detach if it pins the oldest segment; board
+        // 17272).
+        let (mut wal_reservation, _append_guard, append_lock) = loop {
+            if let Some(wal_head) = wal_head_opt.as_ref()
+                && wal_head.is_detaching()
+            {
+                wal_head.wait_not_detaching().await;
             }
-            None => None,
+            if let Some(err) = self.failed() {
+                return Err(err);
+            }
+            if already_covered(self) {
+                if !attach_head {
+                    self.cell().note_wal_durable(through);
+                }
+                return Ok(());
+            }
+
+            let wal_synced_now = self.wal_synced_through.load(std::sync::atomic::Ordering::Acquire);
+            let need_wal_write = wal_synced_now < through
+                || (attach_head
+                    && self.wal_head.get().is_none_or(|h| !h.is_ready_for_wal(wal.id())));
+            let mut reservation = None;
+            if need_wal_write && wal.max_bytes().is_some() {
+                // For `Fsync::Ordered`, if the WAL is already at its soft budget (e.g. during a
+                // bucket outage), frame this cell's open segment locally first so we both make
+                // `through` locally durable without writing to the full WAL and release any prior
+                // WAL segments pinned by this cell (review 1040 #5683/#5684).
+                if !attach_head && wal.is_pressured() {
+                    if self.cell().close_now().await.is_ok()
+                        && self.cell().flush_framed().await.is_ok()
+                    {
+                        self.release_ordered_wal_if_locally_durable().await;
+                        if already_covered(self) {
+                            self.cell().note_wal_durable(through);
+                            return Ok(());
+                        }
+                    }
+                }
+                'reserve: loop {
+                    let est_after = self
+                        .wal_synced_through
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        .max(self.progress().head_acknowledged);
+                    let est_bytes = self
+                        .cell()
+                        .estimate_wal_capture_bytes(est_after, through)
+                        .max(crate::posix_wal::format::SECTOR_SIZE as u64);
+                    let mut reserve_fut = std::pin::pin!(wal.reserve_budget(cell_id, est_bytes));
+                    loop {
+                        let changed = self.changed.listen();
+                        if let Some(err) = self.failed() {
+                            return Err(err);
+                        }
+                        if already_covered(self) {
+                            if !attach_head {
+                                self.cell().note_wal_durable(through);
+                            }
+                            return Ok(());
+                        }
+                        let cur_after = self
+                            .wal_synced_through
+                            .load(std::sync::atomic::Ordering::Acquire)
+                            .max(self.progress().head_acknowledged);
+                        if cur_after > est_after {
+                            // A concurrent WAL sync or cold ack advanced the covered prefix: drop
+                            // the stale larger reservation request and re-estimate the smaller
+                            // remaining range (board 17272).
+                            continue 'reserve;
+                        }
+                        match futures::future::select(reserve_fut.as_mut(), changed).await {
+                            futures::future::Either::Left((res, _)) => {
+                                reservation =
+                                    Some(res.map_err(|err| {
+                                        Failure::Local(Arc::new(err.into_anyhow()))
+                                    })?);
+                                break 'reserve;
+                            }
+                            futures::future::Either::Right(((), _)) => continue,
+                        }
+                    }
+                }
+            }
+
+            let guard = match wal_head_opt.as_ref() {
+                Some(wal_head) => {
+                    let Some(guard) = wal_head.begin_append() else {
+                        return Err(Failure::msg("the uploader stopped"));
+                    };
+                    Some(guard)
+                }
+                None => None,
+            };
+            let lock = self.wal_append_lock.lock().await;
+            if let Some(wal_head) = wal_head_opt.as_ref()
+                && wal_head.is_detaching()
+            {
+                // A background detach CAS entered `Detaching` before `begin_append()` ran: drop
+                // the shared WAL reservation before waiting on the bucket CAS so healthy sibling
+                // cells are never starved during a bucket outage (board 17272).
+                drop(lock);
+                drop(guard);
+                drop(reservation);
+                wal_head.wait_not_detaching().await;
+                continue;
+            }
+            break (reservation, guard, lock);
         };
         let res =
             async {
-                let _lock = self.wal_append_lock.lock().await;
-                if let Some(wal_head) = wal_head_opt.as_ref() {
-                    // Wait for any already-started `Detaching` CAS to finish before reading
-                    // `needs_reset` so a concurrent detach cannot flip `needs_reset = true` AFTER
-                    // we append this commit without a leading `Reset` (holding `_append_guard`
-                    // blocks any new detach).
-                    wal_head.wait_not_detaching().await;
-                }
+                let mut append_lock = Some(append_lock);
                 if let Some(err) = self.failed() {
                     return Err(err);
                 }
@@ -4265,6 +4342,18 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     )));
                 }
 
+                // Release both the pre-append WAL byte reservation and `wal_append_lock` now that
+                // the synced bytes (and any `Reset` boundary) are durable on `PosixWal`, BEFORE
+                // awaiting any bucket head CAS so queued callers on this cell cannot pin shared
+                // WAL reservations across a bucket outage (`_append_guard` stays held across
+                // `ensure_attached`; board 17272).
+                drop(wal_reservation.take());
+                drop(append_lock.take());
+                // Wake any concurrent caller on this cell waiting in `reserve_budget` so it
+                // re-estimates only the unsynced tail after `wal_synced_through` advanced (board
+                // 17272).
+                self.changed.notify(usize::MAX);
+
                 if let Some(wal_head) = wal_head_opt.as_ref() {
                     let writer = writer_opt.as_ref().expect("attach_head requires born writer");
                     // Step 2: guarantee `<C>head.wal == Some(wal.id())` BEFORE acknowledging `fsync`!
@@ -4527,7 +4616,24 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     /// waiters do (board 16616): by the record of it
     /// on the cell's disk, a commit waited for that record behind its upload's waiter told; the
     /// bytes, the cell's disk's, go by that record.
+    ///
+    /// For `Fsync::Wal` cells backed by a durable POSIX WAL (board 17272, review 1117 #5852),
+    /// commits bypass `max_lag` / `max_lag_bytes` while the cell's own local disk has headroom,
+    /// stalling only if that local disk itself comes under pressure while un-uploaded local
+    /// segments remain (until Phase 4 removes JBOD double storage).
     fn within_lag(&self, acknowledged: u64, epoch: u64) -> Result<bool, Failure> {
+        if self.waits_for_wal() {
+            let pressured =
+                crate::dir::Dir::disk(self.cell().dir()).is_some_and(|disk| disk.under_pressure());
+            if !pressured {
+                return Ok(true);
+            }
+            let local_last = self
+                .cell()
+                .last_commit()
+                .map_err(|err| Failure::Local(Arc::new(err.context("reading local commit"))))?;
+            return Ok(self.cell().wal_bytes()? == 0 || acknowledged >= local_last);
+        }
         let max_bytes = self.options.max_lag_bytes;
         Ok(acknowledged >= epoch && self.cell().wal_bytes()? <= max_bytes)
     }
@@ -4961,7 +5067,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             }
             if (close || more || stop)
                 && !waiting_for_framing
-                && in_flight.len() < IN_FLIGHT
+                && in_flight.room() > 0
                 && (gather_retry_wait.is_none() || stop)
             {
                 let closing = (close || stop, urgent || stop);
@@ -5186,9 +5292,10 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     wal_detach_wait = None;
                     wal_detach_ready = false;
                 } else if wal_detach_work.is_none() && !stop {
-                    let immediate = self.options.wal_detach_idle.is_zero()
+                    let near_budget = self.options.wal.as_ref().is_some_and(|w| w.near_budget());
+                    let immediate = near_budget
                         || wal_detach_ready
-                        || self.options.wal.as_ref().is_some_and(|w| w.near_budget());
+                        || self.options.wal_detach_idle.is_some_and(|idle| idle.is_zero());
                     if immediate {
                         wal_detach_wait = None;
                         wal_detach_ready = false;
@@ -5201,8 +5308,10 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                             }
                             .boxed(),
                         );
-                    } else if wal_detach_wait.is_none() {
-                        wal_detach_wait = Some((self.clock)(self.options.wal_detach_idle));
+                    } else if let Some(idle) = self.options.wal_detach_idle
+                        && wal_detach_wait.is_none()
+                    {
+                        wal_detach_wait = Some((self.clock)(idle));
                     }
                 }
             }
@@ -5336,7 +5445,10 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     segments += 1;
                     if in_flight.ready_to_ack() {
                         ack_wanted = true;
-                        if ack_wait.is_none()
+                        if in_flight.unacknowledged_len() >= IN_FLIGHT {
+                            ack_urgent = true;
+                            ack_wait = None;
+                        } else if ack_wait.is_none()
                             && !self.options.ack_coalesce.is_zero()
                             && !ack_urgent
                             && !urgent
@@ -5415,7 +5527,10 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                             }
                             if in_flight.ready_to_ack() {
                                 ack_wanted = true;
-                                if ack_wait.is_none()
+                                if in_flight.unacknowledged_len() >= IN_FLIGHT {
+                                    ack_urgent = true;
+                                    ack_wait = None;
+                                } else if ack_wait.is_none()
                                     && !self.options.ack_coalesce.is_zero()
                                     && !ack_urgent
                                     && !urgent
@@ -6826,6 +6941,27 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     // Kick uploader immediately so local/replayed WAL commits upload to cold storage.
                     self.progress().wanted = true;
                     self.wake.notify_one();
+                } else if self.options.wal_detach_idle.is_none()
+                    && self.options.require_wal.is_none()
+                    && !self.options.require_ordered_lineage
+                    && is_wal
+                {
+                    // Cold storage already holds every recovered commit, and this opening keeps
+                    // `Record::wal` attached while writable (board 17272, review 1117 #5849):
+                    // release all older segments while preserving the latest entry/Reset sentinel
+                    // on the WAL volume so `WalPresenceInvariant` holds across a crash before the
+                    // next write.
+                    let release_seq = cold_acked.min(max_wal_seq.saturating_sub(1));
+                    if release_seq > 0 {
+                        wal.release_cell_through(cell_id, release_seq).await;
+                    }
+                    if max_wal_seq > cold_acked {
+                        // Preserve any verified Reset/sentinel seq above `cold_acked` (e.g. from a
+                        // mid-stream crash before `StreamEnd`) so subsequent detach releases the
+                        // pinned WAL segment cleanly (board 17272).
+                        *self.replayed_wal_map.lock().unwrap() = Some((cold_acked, max_wal_seq));
+                    }
+                    wal_head.note_replayed_through(max_wal_seq.min(cold_acked));
                 } else {
                     // Cold object storage already holds every commit from both LocalCell and this
                     // WAL: clear `Record::wal = None` immediately and release the WAL's segments
@@ -7115,7 +7251,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         failing!("upload::gather");
         let cell = self.cell();
         let mut untake = UntakeOnDrop { cell, numbers: Vec::new() };
-        let room = IN_FLIGHT.saturating_sub(in_flight.len());
+        let room = in_flight.room();
         // What a waiter wants is durable; then closed, if fewer segments wait than may upload, and
         // what the closing closed durable too. Skip when nothing is pending so the uploader's
         // startup probe (`upload_closed = true`) does not immediately settle a freshly restored
@@ -7869,9 +8005,28 @@ impl InFlight {
         acked
     }
 
-    /// How many uploads are in flight.
-    fn len(&self) -> usize {
-        self.uploads.len()
+    /// How many segments are still unacknowledged (both active PUTs and completed PUTs waiting
+    /// behind an earlier segment or head acknowledgement).
+    fn unacknowledged_len(&self) -> usize {
+        self.segments.len()
+    }
+
+    /// Remaining upload slots respecting both active PUT concurrency ([`IN_FLIGHT`]) and total
+    /// unacknowledged segment metadata ([`MAX_UNACKNOWLEDGED_SEGMENTS`], board 17272).
+    ///
+    /// When every tracked segment in `self.segments` is part of an unfinished continued commit
+    /// (`continues == true`), `Writer::acknowledge` cannot retire any prefix until the commit's
+    /// final non-continuing segment uploads; allow `put_room` so commits spanning more than
+    /// `MAX_UNACKNOWLEDGED_SEGMENTS` segments never deadlock (review 1117 #5850).
+    fn room(&self) -> usize {
+        let put_room = IN_FLIGHT.saturating_sub(self.uploads.len());
+        if put_room == 0 {
+            return 0;
+        }
+        if !self.segments.is_empty() && self.segments.iter().all(|seg| seg.continues) {
+            return put_room;
+        }
+        put_room.min(MAX_UNACKNOWLEDGED_SEGMENTS.saturating_sub(self.segments.len()))
     }
 
     fn is_empty(&self) -> bool {
@@ -7916,4 +8071,41 @@ fn is_eio(err: &anyhow::Error) -> bool {
     err.chain()
         .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
         .any(|io| io.raw_os_error() == Some(libc::EIO))
+}
+
+#[cfg(test)]
+mod in_flight_window_tests {
+    use super::*;
+
+    #[test]
+    fn in_flight_room_bounds_stalled_ack_but_allows_giant_continued_commit() {
+        // Case 1: stalled non-continuing segment at head caps total unacknowledged metadata at
+        // `MAX_UNACKNOWLEDGED_SEGMENTS` even when `uploads` has spare slots.
+        let mut st = InFlight::default();
+        for seg in 0..MAX_UNACKNOWLEDGED_SEGMENTS as u64 {
+            st.segments.push_back(Uploading {
+                segment: seg,
+                number: seg,
+                tag: seg,
+                continues: false,
+            });
+        }
+        assert_eq!(st.room(), 0);
+        let _ = st.acknowledged(Some(0));
+        assert_eq!(st.room(), 1);
+
+        // Case 2: a single giant commit spanning > `MAX_UNACKNOWLEDGED_SEGMENTS` continuing
+        // segments must still admit the final segment so `ready_to_ack()` can become true
+        // (review 1117 #5850).
+        let mut giant = InFlight::default();
+        for seg in 0..(MAX_UNACKNOWLEDGED_SEGMENTS as u64 + 5) {
+            giant.segments.push_back(Uploading {
+                segment: seg,
+                number: seg,
+                tag: seg,
+                continues: true,
+            });
+        }
+        assert_eq!(giant.room(), IN_FLIGHT);
+    }
 }

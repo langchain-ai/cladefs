@@ -157,6 +157,9 @@ pub struct Daemon {
     /// Opened POSIX write-ahead logs: either one per healthy managed disk (`<disk>/wal` or
     /// `[[disks]].wal_dir`, default) or a single shared volume (`[wal].dir`) (boards 16717, 16996).
     pub(super) wals: OnceLock<Arc<[ManagedWal]>>,
+    /// Configured `[wal].detach_idle_secs` (`None` = keep `Record::wal` attached while writable,
+    /// board 17272).
+    pub(super) wal_detach_idle: OnceLock<Option<std::time::Duration>>,
     /// Listening VM socket FDs, and what stops their accepts, stopped on drain.
     pub(super) accepting: Mutex<Vec<(std::os::fd::RawFd, Arc<server::StopAccepting>)>>,
     /// Total active VM connections across all tenants.
@@ -306,6 +309,7 @@ const _: () = {
             bucket,
             part_cache,
             wals,
+            wal_detach_idle,
             accepting,
             connected,
             default_tenant,
@@ -377,6 +381,7 @@ const _: () = {
         assert_send_sync(bucket);
         assert_send_sync(part_cache);
         assert_send_sync(wals);
+        assert_send_sync(wal_detach_idle);
         assert_send_sync(accepting);
         assert_send_sync(connected);
         assert_send_sync(default_tenant);
@@ -460,6 +465,7 @@ impl Daemon {
             bucket: OnceLock::new(),
             part_cache: Mutex::new(None),
             wals: OnceLock::new(),
+            wal_detach_idle: OnceLock::new(),
             accepting: Mutex::new(Vec::new()),
             connected: Mutex::new(0),
             default_tenant: OnceLock::new(),
@@ -532,6 +538,12 @@ impl Daemon {
     /// shared volume when `[wal].dir` is configured; boards 16717, 16996).
     pub(super) fn wals(&self) -> &[ManagedWal] {
         self.wals.get().map_or(&[], |wals| &wals[..])
+    }
+
+    /// Configured idle detach window for open `Fsync::Wal` cells (`[wal].detach_idle_secs`;
+    /// `None` keeps `Record::wal` attached while writable, board 17272).
+    pub(super) fn wal_detach_idle(&self) -> Option<std::time::Duration> {
+        self.wal_detach_idle.get().copied().flatten()
     }
 
     /// Whether at least one POSIX WAL is open on this daemon.

@@ -293,6 +293,9 @@ impl Tally {
 /// so that what it held leaves the disk.
 pub trait Urge: Send + Sync {
     fn urge(&self);
+    /// Called when the disk transitions out of pressure (`true -> false`) so writers parked on
+    /// disk pressure wake immediately without waiting for an upload acknowledgement (board 17272).
+    fn relieved(&self) {}
 }
 
 /// How a disk is sampled: a host's filesystem through a descriptor of a directory of it, or a
@@ -538,7 +541,7 @@ impl HostDisk {
 
     /// Whether it is under pressure, as the governor last said.
     pub fn under_pressure(&self) -> bool {
-        self.pressure.load(Ordering::Relaxed)
+        self.pressure.load(Ordering::Acquire)
     }
 
     /// Has it urge `urged` as it comes under pressure, while `urged` lives.
@@ -567,11 +570,19 @@ impl HostDisk {
     }
 
     /// The governor's look at it: what it allows, the headroom it leaves, and whether it is under
-    /// pressure.
+    /// pressure. Notifies registered uploaders when pressure clears (`true -> false`) so
+    /// lag-waiting writers wake even during a bucket outage (board 17272).
     pub fn govern(&self, allowance: u64, headroom: u64, pressure: bool) {
         self.allowance.store(allowance, Ordering::Relaxed);
         self.headroom.store(headroom, Ordering::Relaxed);
-        self.pressure.store(pressure, Ordering::Relaxed);
+        let was_pressured = self.pressure.swap(pressure, Ordering::AcqRel);
+        if was_pressured && !pressure {
+            let urged: Vec<_> =
+                self.urged.lock().unwrap().iter().filter_map(Weak::upgrade).collect();
+            for urged in urged {
+                urged.relieved();
+            }
+        }
     }
 
     /// Applies `policy` to this disk, waking the governor so new caps take effect immediately.

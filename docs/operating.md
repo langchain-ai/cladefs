@@ -488,7 +488,9 @@ path = "/var/lib/cladefsd/nvme0"
 # dir = "/var/lib/cladefsd/wal" # optional single shared WAL volume for all disks (default: per-disk <disk>/wal)
 segment_bytes = "64MiB"        # 4 KiB multiple in 64KiB..=1GiB (default 64MiB, scaled on small disks)
 preallocate_segments = 1       # recycled/pre-extended spare segments per WAL (default 1, max 64)
-# max_bytes = "4GiB"           # optional soft byte cap per WAL (>= segment_bytes; default: auto-bounded per disk)
+# max_bytes = "4GiB"           # optional soft byte cap per WAL (>= segment_bytes; default: auto-sized from WAL mount minus reserve_bytes)
+# reserve_bytes = "16GiB"      # filesystem headroom reserved when auto-sizing max_bytes (default: min(16GiB, 10% of WAL volume))
+# detach_idle_secs = 2         # optional idle detach grace window (unset: keep head.wal attached while open and writable)
 ```
 
 - **Persistent identity (`wal_id`):** on first boot, `cladefsd` writes a persistent RFC 9562 UUIDv7

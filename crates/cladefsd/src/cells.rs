@@ -1655,6 +1655,7 @@ fn keeping_for(daemon: &Daemon, path: &Path) -> Result<local_cell::upload::Optio
         interval,
         upload_closed: upload_closed(),
         wal,
+        wal_detach_idle: daemon.wal_detach_idle(),
         ..Default::default()
     })
 }
@@ -5235,8 +5236,13 @@ pub(super) fn use_bucket(bucket: impl Into<Arc<bucket_cell::object_bucket::Route
 pub(super) async fn set_fsync_wal(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), CellError> {
     let _hold = hold_alone(daemon, &path).await?;
     let open_cell = attached_detailed(daemon, &path, async |keeping| {
-        let keeping =
-            local_cell::upload::Options { fsync: bucket_cell::layout::Fsync::Wal, ..keeping };
+        let keeping = local_cell::upload::Options {
+            fsync: bucket_cell::layout::Fsync::Wal,
+            // Opening solely to stamp `Head::level = Fsync::Wal` and immediately closing: avoid
+            // an eager attach + close detach round trip (board 17272).
+            wal_detach_idle: Some(local_cell::upload::WAL_DETACH_IDLE),
+            ..keeping
+        };
         let opening = Opening::keeping_on(daemon.host.clone(), keeping).guest(false);
         OpenCell::open_with(&path, opening).await
     })
