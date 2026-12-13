@@ -457,6 +457,14 @@ impl Regions {
         found.is_some_and(|object| layout::Mirror::decode(&object.bytes).unwrap().is_marked())
     }
 
+    /// Whether any mirror run still holds a pin for `origin`'s version in region `number`'s
+    /// bucket.
+    async fn pinned(&self, number: u16, origin: layout::Origin) -> bool {
+        let prefix = layout::origin(origin.parent, origin.at);
+        let listed = bucket_cell::bucket::list(&*self.region(number).seen, &prefix).await.unwrap();
+        listed.iter().any(|meta| matches!(layout::kind(&meta.key), Kind::Pin { .. }))
+    }
+
     /// The keys region `number`'s bucket holds of mirrors: copies of other regions' cells'
     /// objects, markers and pins; and holds, in whichever bucket.
     async fn of_mirrors(&self, number: u16) -> Vec<String> {
@@ -1841,17 +1849,22 @@ async fn mirrored_base_returns_to_its_original_size() {
             .unwrap();
         let head = world.head(CellId { tenant: 0, id: child }).await.unwrap();
         let origin = head.origin().unwrap();
-        madsim::time::timeout(Duration::from_secs(60), async {
-            while !world.marked(2, origin).await {
+        // Wait for the mirror run to finish completely (marked, references moved, and pin
+        // released): `collect_copy` defers pruning `Kind::Retired` marks while any mirror pin
+        // stands, and `of_mirrors` includes `Kind::Pin`, so sweeping as soon as `marked` flips
+        // races with an in-flight `refer_here` + `pin.release` (board 17164 comment 17306).
+        madsim::time::timeout(Duration::from_secs(120), async {
+            while !world.marked(2, origin).await || world.pinned(2, origin).await {
                 madsim::time::sleep(Duration::from_millis(100)).await;
             }
         })
         .await
-        .expect("mirror never marked");
+        .expect("mirror never finished");
         assert!(manager.spawn(delete_on(3, child)).await.unwrap());
         sweep_until_quiet(&collectors).await.unwrap();
         let keys = world.of_mirrors(2).await;
         assert!(world.marked(2, origin).await);
+        assert!(!keys.iter().any(|key| matches!(layout::kind(key), Kind::Pin { .. })), "{keys:?}");
         assert!(
             !keys.iter().any(|key| matches!(layout::kind(key), Kind::Retired { .. })),
             "{keys:?}"
