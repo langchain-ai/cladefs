@@ -237,7 +237,7 @@ e2e //crates/sqlite_cladefs_ext:extension_test sqlite_cladefs_ext/tests/extensio
 
 crate unkernel_host production
 hostile //crates/unkernel_host:unkernel_host_test unkernel_host/src/block.rs hostile_kwblk_requests_refused
-  block.rs cpio.rs dax.rs dax/dirty.rs jit.rs kernel.rs lib.rs tty.rs vsock.rs wasi.rs
+  block.rs cpio.rs dax.rs dax/dirty.rs jit.rs kernel.rs lib.rs shm.rs tty.rs vsock.rs wasi.rs
   wasm_cache.rs
 
 crate v8_wasm production

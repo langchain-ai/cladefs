@@ -102,6 +102,16 @@ impl RamSlice {
         Some(unsafe { std::slice::from_raw_parts(self.ptr.add(offset), len) })
     }
 
+    pub fn get_mut(&mut self, offset: usize, len: usize) -> Option<&mut [u8]> {
+        let end = offset.checked_add(len)?;
+        if end > self.len {
+            return None;
+        }
+        // SAFETY: `[offset..end]` is within `self.len` of the mapped RAM prefix and `&mut self`
+        // ensures no other Rust reference aliases this view on the V8 isolate thread.
+        Some(unsafe { std::slice::from_raw_parts_mut(self.ptr.add(offset), len) })
+    }
+
     pub fn checked_ptr(&self, offset: usize, len: usize) -> Option<*mut u8> {
         let end = offset.checked_add(len)?;
         if end > self.len {

@@ -16,13 +16,23 @@ use cladefs_lisafs_guest::wire::{
     CreateCommon, Cursor, DEFAULT_MAX_MESSAGE_SIZE, Dirent64, ErrorResp, Fdid, Inode,
     MAX_ALLOWED_MESSAGE_SIZE, MID_CLOSE, MID_ERROR, MID_FALLOCATE, MID_FGET_XATTR, MID_FLIST_XATTR,
     MID_FREMOVE_XATTR, MID_FSET_XATTR, MID_FSTAT, MID_FSTAT_FS, MID_FSYNC, MID_GETDENTS64,
-    MID_INTERNAL_SHUTDOWN, MID_INTERNAL_SYNCFS, MID_LINK_AT, MID_MKDIR_AT, MID_MOUNT, MID_OPEN_AT,
-    MID_OPEN_CREATE_AT, MID_PREAD, MID_PWRITE, MID_READ_LINK_AT, MID_RENAME_AT, MID_RENAME_AT2,
-    MID_SET_STAT, MID_SYMLINK_AT, MID_UNLINK_AT, MID_WALK, MID_WALK_STAT, Mid, MountResp,
-    SOCK_HEADER_LEN, SetStatReq, SetStatResp, SockHeader, StatFs, Statx,
+    MID_INTERNAL_PREAD_SHM, MID_INTERNAL_PWRITE_SHM, MID_INTERNAL_SHM_INIT, MID_INTERNAL_SHUTDOWN,
+    MID_INTERNAL_SYNCFS, MID_LINK_AT, MID_MKDIR_AT, MID_MOUNT, MID_OPEN_AT, MID_OPEN_CREATE_AT,
+    MID_PREAD, MID_PWRITE, MID_READ_LINK_AT, MID_RENAME_AT, MID_RENAME_AT2, MID_SET_STAT,
+    MID_SYMLINK_AT, MID_UNLINK_AT, MID_WALK, MID_WALK_STAT, Mid, MountResp, SOCK_HEADER_LEN,
+    SetStatReq, SetStatResp, ShmInitReq, ShmInitResp, ShmIoReq, SockHeader, StatFs, Statx,
     WALK_COMPONENT_DOES_NOT_EXIST, WALK_COMPONENT_SYMLINK, WALK_SUCCESS, Writer,
 };
 use std::io::{Read, Write};
+use std::sync::Arc;
+use unkernel_host::{ShmSlotPool, UnkernelVm};
+
+/// Minimum read/write payload size routed through `kwshm` bulk slots instead of inline vsock.
+///
+/// Small transfers (`<= 16 KiB`, e.g. 4 KiB random I/O and 8 KiB database pages) already fit in a
+/// single `kwvsock` packet without fragmentation, so keeping them inline avoids an extra V8
+/// isolate command hop while `>= 32 KiB` transfers bypass `kwvsock` packet fragmentation entirely.
+pub const SHM_MIN_TRANSFER: usize = 32 * 1024;
 
 /// Result type carrying host POSIX errno on failure.
 pub type FsResult<T> = std::result::Result<T, i32>;
@@ -44,6 +54,7 @@ pub struct LisafsClient<S> {
     max_message_size: u32,
     tx_buf: Vec<u8>,
     rx_buf: Vec<u8>,
+    shm: Option<Arc<ShmSlotPool>>,
 }
 
 impl<S: Read + Write> LisafsClient<S> {
@@ -54,6 +65,7 @@ impl<S: Read + Write> LisafsClient<S> {
             max_message_size: DEFAULT_MAX_MESSAGE_SIZE,
             tx_buf: Vec::with_capacity(4096),
             rx_buf: Vec::with_capacity(4096),
+            shm: None,
         }
     }
 
@@ -62,49 +74,94 @@ impl<S: Read + Write> LisafsClient<S> {
         self.max_message_size
     }
 
+    /// Returns `true` when `kwshm` bulk-slot transport is active for large reads/writes.
+    pub fn has_shm(&self) -> bool {
+        self.shm.is_some()
+    }
+
+    /// Negotiates a pinned `/dev/kwshm` bulk-slot pool with the guest `cladefs-lisafsd`.
+    ///
+    /// Fails hard on any error (no silent fallback to inline vsock).
+    pub fn init_shm(
+        &mut self,
+        vm: Arc<UnkernelVm>,
+        slot_size: u32,
+        num_slots: u32,
+    ) -> FsResult<()> {
+        let mut w = Writer::with_capacity(ShmInitReq::WIRE_SIZE);
+        ShmInitReq { slot_size, num_slots }.encode(&mut w);
+        let resp_buf = self.rpc(MID_INTERNAL_SHM_INIT, w.as_slice())?;
+        let mut c = Cursor::new(resp_buf);
+        let resp = ShmInitResp::decode(&mut c).map_err(|_| libc::EIO)?;
+        if resp.export_id == 0 || resp.slot_size < 4096 || resp.num_slots == 0 {
+            return Err(libc::EIO);
+        }
+        let slot_usize = usize::try_from(resp.slot_size).map_err(|_| libc::EIO)?;
+        let pool = ShmSlotPool::new(vm, resp.export_id, slot_usize, resp.num_slots)
+            .map_err(|_| libc::EIO)?;
+        self.shm = Some(Arc::new(pool));
+        Ok(())
+    }
+
     /// Writes `self.tx_buf` (already framed with `SockHeader` + payload) in a single `write_all`
-    /// and reads the framed reply into `self.rx_buf`, returning a slice of the reply payload.
-    fn send_framed_and_recv(&mut self, mid: Mid) -> FsResult<&[u8]> {
-        self.stream.write_all(&self.tx_buf).map_err(|_| libc::EIO)?;
+    /// and reads the framed reply into `self.rx_buf`.
+    ///
+    /// Returns `Ok(payload)` on success, `Err((errno, true))` when the guest replied with
+    /// `MID_ERROR` (confirming it finished handling the request), or `Err((errno, false))` on
+    /// transport/framing failure (where the guest may still be accessing an in-flight SHM slot).
+    fn send_framed_and_recv_checked(&mut self, mid: Mid) -> Result<&[u8], (i32, bool)> {
+        self.stream.write_all(&self.tx_buf).map_err(|_| (libc::EIO, false))?;
 
         let mut resp_hdr_bytes = [0u8; SOCK_HEADER_LEN];
-        self.stream.read_exact(&mut resp_hdr_bytes).map_err(|_| libc::EIO)?;
+        self.stream.read_exact(&mut resp_hdr_bytes).map_err(|_| (libc::EIO, false))?;
         let resp_hdr = SockHeader::decode(&resp_hdr_bytes);
         let limit =
             self.max_message_size.max(DEFAULT_MAX_MESSAGE_SIZE).min(MAX_ALLOWED_MESSAGE_SIZE);
         if resp_hdr.payload_len > limit {
-            return Err(libc::EIO);
+            return Err((libc::EIO, false));
         }
         let resp_len = resp_hdr.payload_len as usize;
         self.rx_buf.resize(resp_len, 0);
         if resp_len > 0 {
-            self.stream.read_exact(&mut self.rx_buf).map_err(|_| libc::EIO)?;
+            self.stream.read_exact(&mut self.rx_buf).map_err(|_| (libc::EIO, false))?;
         }
         if resp_hdr.mid == MID_ERROR {
             let mut c = Cursor::new(&self.rx_buf);
-            let err = ErrorResp::decode(&mut c).map_err(|_| libc::EIO)?;
+            let err = ErrorResp::decode(&mut c).map_err(|_| (libc::EIO, true))?;
             let linux_err = i32::try_from(err.errno).unwrap_or(libc::EIO);
-            return Err(linux_errno_to_host(linux_err));
+            return Err((linux_errno_to_host(linux_err), true));
         }
         if resp_hdr.mid != mid {
-            return Err(libc::EIO);
+            return Err((libc::EIO, false));
         }
         Ok(&self.rx_buf)
+    }
+
+    /// Writes `self.tx_buf` (already framed with `SockHeader` + payload) in a single `write_all`
+    /// and reads the framed reply into `self.rx_buf`, returning a slice of the reply payload.
+    fn send_framed_and_recv(&mut self, mid: Mid) -> FsResult<&[u8]> {
+        self.send_framed_and_recv_checked(mid).map_err(|(errno, _)| errno)
+    }
+
+    /// Sends one LISAFS request and returns the raw response payload, distinguishing guest
+    /// protocol errors (`reply_seen = true`) from transport failures (`reply_seen = false`).
+    fn rpc_checked(&mut self, mid: Mid, payload: &[u8]) -> Result<&[u8], (i32, bool)> {
+        let payload_len = u32::try_from(payload.len()).map_err(|_| (libc::EINVAL, true))?;
+        if payload_len > self.max_message_size.max(DEFAULT_MAX_MESSAGE_SIZE) {
+            return Err((libc::EMSGSIZE, true));
+        }
+        let total = SOCK_HEADER_LEN.checked_add(payload.len()).ok_or((libc::EINVAL, true))?;
+        self.tx_buf.clear();
+        self.tx_buf.reserve(total);
+        self.tx_buf.extend_from_slice(&SockHeader { payload_len, mid }.encode());
+        self.tx_buf.extend_from_slice(payload);
+        self.send_framed_and_recv_checked(mid)
     }
 
     /// Sends one LISAFS request and returns the raw response payload, mapping `MID_ERROR` into
     /// a host POSIX errno.
     fn rpc(&mut self, mid: Mid, payload: &[u8]) -> FsResult<&[u8]> {
-        let payload_len = u32::try_from(payload.len()).map_err(|_| libc::EINVAL)?;
-        if payload_len > self.max_message_size.max(DEFAULT_MAX_MESSAGE_SIZE) {
-            return Err(libc::EMSGSIZE);
-        }
-        let total = SOCK_HEADER_LEN.checked_add(payload.len()).ok_or(libc::EINVAL)?;
-        self.tx_buf.clear();
-        self.tx_buf.reserve(total);
-        self.tx_buf.extend_from_slice(&SockHeader { payload_len, mid }.encode());
-        self.tx_buf.extend_from_slice(payload);
-        self.send_framed_and_recv(mid)
+        self.rpc_checked(mid, payload).map_err(|(errno, _)| errno)
     }
 
     pub fn mount(&mut self) -> FsResult<MountResp> {
@@ -230,9 +287,14 @@ impl<S: Read + Write> LisafsClient<S> {
         Ok(())
     }
 
-    /// Reads up to `dst.len()` bytes from `open_fd` starting at `offset`, transparently chunking
-    /// across `max_message_size`.
+    /// Reads up to `dst.len()` bytes from `open_fd` starting at `offset`, using `kwshm` bulk slots
+    /// for transfers `>= SHM_MIN_TRANSFER` when negotiated and transparently chunking otherwise.
     pub fn pread(&mut self, open_fd: Fdid, offset: u64, dst: &mut [u8]) -> FsResult<usize> {
+        if dst.len() >= SHM_MIN_TRANSFER
+            && let Some(pool) = self.shm.clone()
+        {
+            return self.pread_shm(&pool, open_fd, offset, dst);
+        }
         let max_chunk =
             usize::try_from(self.max_message_size.saturating_sub(64)).unwrap_or(4096).max(4096);
         let mut total_read: usize = 0;
@@ -267,9 +329,68 @@ impl<S: Read + Write> LisafsClient<S> {
         Ok(total_read)
     }
 
-    /// Writes `src` to `open_fd` starting at `offset`, transparently chunking across
-    /// `max_message_size` directly in `self.tx_buf` (zero intermediate allocation).
+    fn pread_shm(
+        &mut self,
+        pool: &Arc<ShmSlotPool>,
+        open_fd: Fdid,
+        offset: u64,
+        dst: &mut [u8],
+    ) -> FsResult<usize> {
+        let mut lease = pool.acquire().map_err(|_| libc::EIO)?;
+        let slot_cap = pool.slot_size();
+        let mut total_read: usize = 0;
+        while total_read < dst.len() {
+            let rem = dst.len().checked_sub(total_read).ok_or(libc::EIO)?;
+            let want = rem.min(slot_cap);
+            let want_u32 = u32::try_from(want).map_err(|_| libc::EINVAL)?;
+            let off = offset
+                .checked_add(u64::try_from(total_read).map_err(|_| libc::EINVAL)?)
+                .ok_or(libc::EINVAL)?;
+
+            let mut w = Writer::with_capacity(ShmIoReq::WIRE_SIZE);
+            ShmIoReq { offset: off, fd: open_fd, count: want_u32, slot_idx: lease.slot_idx() }
+                .encode(&mut w);
+            lease.mark_in_flight();
+            let resp_buf = match self.rpc_checked(MID_INTERNAL_PREAD_SHM, w.as_slice()) {
+                Ok(buf) => {
+                    lease.mark_idle();
+                    buf
+                }
+                Err((errno, reply_seen)) => {
+                    if reply_seen {
+                        lease.mark_idle();
+                    }
+                    return Err(errno);
+                }
+            };
+            let mut c = Cursor::new(resp_buf);
+            let got_u64 = c.u64().map_err(|_| libc::EIO)?;
+            let got = usize::try_from(got_u64).map_err(|_| libc::EIO)?;
+            if got > want {
+                return Err(libc::EIO);
+            }
+            let end = total_read.checked_add(got).ok_or(libc::EIO)?;
+            if got > 0 {
+                let target = dst.get_mut(total_read..end).ok_or(libc::EIO)?;
+                lease.read_into(target).map_err(|_| libc::EIO)?;
+            }
+            total_read = end;
+            if got < want {
+                break;
+            }
+        }
+        Ok(total_read)
+    }
+
+    /// Writes `src` to `open_fd` starting at `offset`, using `kwshm` bulk slots for transfers
+    /// `>= SHM_MIN_TRANSFER` when negotiated and transparently chunking directly in `self.tx_buf`
+    /// otherwise.
     pub fn pwrite(&mut self, open_fd: Fdid, offset: u64, src: &[u8]) -> FsResult<usize> {
+        if src.len() >= SHM_MIN_TRANSFER
+            && let Some(pool) = self.shm.clone()
+        {
+            return self.pwrite_shm(&pool, open_fd, offset, src);
+        }
         let max_chunk =
             usize::try_from(self.max_message_size.saturating_sub(64)).unwrap_or(4096).max(4096);
         let mut total_written: usize = 0;
@@ -294,6 +415,57 @@ impl<S: Read + Write> LisafsClient<S> {
             self.tx_buf.extend_from_slice(chunk);
 
             let resp_buf = self.send_framed_and_recv(MID_PWRITE)?;
+            let mut c = Cursor::new(resp_buf);
+            let written_u64 = c.u64().map_err(|_| libc::EIO)?;
+            let written = usize::try_from(written_u64).map_err(|_| libc::EIO)?;
+            if written > want {
+                return Err(libc::EIO);
+            }
+            total_written = total_written.checked_add(written).ok_or(libc::EIO)?;
+            if written == 0 {
+                break;
+            }
+        }
+        Ok(total_written)
+    }
+
+    fn pwrite_shm(
+        &mut self,
+        pool: &Arc<ShmSlotPool>,
+        open_fd: Fdid,
+        offset: u64,
+        src: &[u8],
+    ) -> FsResult<usize> {
+        let mut lease = pool.acquire().map_err(|_| libc::EIO)?;
+        let slot_cap = pool.slot_size();
+        let mut total_written: usize = 0;
+        while total_written < src.len() {
+            let rem = src.len().checked_sub(total_written).ok_or(libc::EIO)?;
+            let want = rem.min(slot_cap);
+            let end = total_written.checked_add(want).ok_or(libc::EIO)?;
+            let chunk = src.get(total_written..end).ok_or(libc::EIO)?;
+            let want_u32 = u32::try_from(want).map_err(|_| libc::EINVAL)?;
+            let off = offset
+                .checked_add(u64::try_from(total_written).map_err(|_| libc::EINVAL)?)
+                .ok_or(libc::EINVAL)?;
+
+            lease.write_from(chunk).map_err(|_| libc::EIO)?;
+            let mut w = Writer::with_capacity(ShmIoReq::WIRE_SIZE);
+            ShmIoReq { offset: off, fd: open_fd, count: want_u32, slot_idx: lease.slot_idx() }
+                .encode(&mut w);
+            lease.mark_in_flight();
+            let resp_buf = match self.rpc_checked(MID_INTERNAL_PWRITE_SHM, w.as_slice()) {
+                Ok(buf) => {
+                    lease.mark_idle();
+                    buf
+                }
+                Err((errno, reply_seen)) => {
+                    if reply_seen {
+                        lease.mark_idle();
+                    }
+                    return Err(errno);
+                }
+            };
             let mut c = Cursor::new(resp_buf);
             let written_u64 = c.u64().map_err(|_| libc::EIO)?;
             let written = usize::try_from(written_u64).map_err(|_| libc::EIO)?;

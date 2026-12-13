@@ -104,6 +104,34 @@ pub const MID_INTERNAL_SHUTDOWN: Mid = 0xFF02;
 /// untrusted Sentry-facing transport boundary (`transport.rs`).
 pub const MID_INTERNAL_SYNCFS: Mid = 0xFF03;
 
+/// Private host↔guest opcode (`unkernel_host` ↔ `cladefs-lisafsd`) initializing a guest-exported
+/// `/dev/kwshm` sealed `memfd` bulk-slot pool for zero-fragmentation `PRead`/`PWrite` transfers.
+///
+/// NEVER advertised in `SUPPORTED_GUEST_MIDS` and explicitly rejected by `cladefs-gofer`'s
+/// untrusted Sentry-facing transport boundary (`transport.rs`).
+pub const MID_INTERNAL_SHM_INIT: Mid = 0xFF04;
+
+/// Private host↔guest opcode performing `pread(2)` directly into a negotiated `kwshm` slot.
+///
+/// NEVER advertised in `SUPPORTED_GUEST_MIDS` and explicitly rejected by `cladefs-gofer`'s
+/// untrusted Sentry-facing transport boundary (`transport.rs`).
+pub const MID_INTERNAL_PREAD_SHM: Mid = 0xFF05;
+
+/// Private host↔guest opcode performing `pwrite(2)` directly from a negotiated `kwshm` slot.
+///
+/// NEVER advertised in `SUPPORTED_GUEST_MIDS` and explicitly rejected by `cladefs-gofer`'s
+/// untrusted Sentry-facing transport boundary (`transport.rs`).
+pub const MID_INTERNAL_PWRITE_SHM: Mid = 0xFF06;
+
+/// Maximum `kwshm` bulk slot size accepted by `MID_INTERNAL_SHM_INIT` (2 MiB).
+pub const MAX_SHM_SLOT_SIZE: u32 = 2 << 20;
+
+/// Maximum number of `kwshm` bulk slots accepted by `MID_INTERNAL_SHM_INIT`.
+pub const MAX_SHM_SLOTS: u32 = 16;
+
+/// Maximum total `kwshm` bulk pool bytes accepted by `MID_INTERNAL_SHM_INIT` (16 MiB).
+pub const MAX_SHM_TOTAL_BYTES: usize = 16 << 20;
+
 /// Maximum extents returned in a single `MID_INTERNAL_FIEMAP` response.
 pub const MAX_FIEMAP_EXTENTS: u32 = 256;
 
@@ -784,6 +812,84 @@ impl FiemapResp {
             extents.push(FiemapExtentWire::decode(c)?);
         }
         Ok(Self { dev_major, dev_minor, ino, file_size, complete, extents })
+    }
+}
+
+/// Request payload for `MID_INTERNAL_SHM_INIT` (8 bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShmInitReq {
+    pub slot_size: u32,
+    pub num_slots: u32,
+}
+
+impl ShmInitReq {
+    pub const WIRE_SIZE: usize = 8;
+
+    pub fn encode(&self, w: &mut Writer) {
+        w.u32(self.slot_size);
+        w.u32(self.num_slots);
+    }
+
+    pub fn decode(c: &mut Cursor<'_>) -> Result<Self, WireError> {
+        let slot_size = c.u32()?;
+        let num_slots = c.u32()?;
+        Ok(Self { slot_size, num_slots })
+    }
+}
+
+/// Response payload for `MID_INTERNAL_SHM_INIT` (16 bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShmInitResp {
+    pub export_id: u32,
+    pub slot_size: u32,
+    pub num_slots: u32,
+    pub flags: u32,
+}
+
+impl ShmInitResp {
+    pub const WIRE_SIZE: usize = 16;
+
+    pub fn encode(&self, w: &mut Writer) {
+        w.u32(self.export_id);
+        w.u32(self.slot_size);
+        w.u32(self.num_slots);
+        w.u32(self.flags);
+    }
+
+    pub fn decode(c: &mut Cursor<'_>) -> Result<Self, WireError> {
+        let export_id = c.u32()?;
+        let slot_size = c.u32()?;
+        let num_slots = c.u32()?;
+        let flags = c.u32()?;
+        Ok(Self { export_id, slot_size, num_slots, flags })
+    }
+}
+
+/// Request payload for `MID_INTERNAL_PREAD_SHM` and `MID_INTERNAL_PWRITE_SHM` (24 bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShmIoReq {
+    pub offset: u64,
+    pub fd: Fdid,
+    pub count: u32,
+    pub slot_idx: u32,
+}
+
+impl ShmIoReq {
+    pub const WIRE_SIZE: usize = 24;
+
+    pub fn encode(&self, w: &mut Writer) {
+        w.u64(self.offset);
+        w.u64(self.fd);
+        w.u32(self.count);
+        w.u32(self.slot_idx);
+    }
+
+    pub fn decode(c: &mut Cursor<'_>) -> Result<Self, WireError> {
+        let offset = c.u64()?;
+        let fd = c.u64()?;
+        let count = c.u32()?;
+        let slot_idx = c.u32()?;
+        Ok(Self { offset, fd, count, slot_idx })
     }
 }
 

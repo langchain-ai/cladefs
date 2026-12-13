@@ -16,7 +16,8 @@ use cladefs_wire::{DaemonConnection, DaemonDevice};
 use extent_device::DeviceHolder;
 use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
-use std::io;
+use std::io::{self, IoSlice, IoSliceMut};
+use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::{FileExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -245,8 +246,38 @@ pub trait BlockBacking: Send + Sync + 'static {
     /// Reads exactly `buf.len()` bytes starting at `offset` (zero-filling any tail past EOF).
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()>;
 
+    /// Reads scattered buffers contiguously starting at `offset`. Default falls back to per-buffer
+    /// [`Self::read_at`]; [`FileBacking`] overrides this with `preadv(2)`.
+    fn read_vectored_at(&self, mut offset: u64, bufs: &mut [IoSliceMut<'_>]) -> io::Result<()> {
+        for buf in bufs {
+            if buf.is_empty() {
+                continue;
+            }
+            self.read_at(offset, buf)?;
+            offset = offset
+                .checked_add(buf.len() as u64)
+                .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
+        }
+        Ok(())
+    }
+
     /// Writes `data` starting at `offset`.
     fn write_at(&self, offset: u64, data: &[u8]) -> io::Result<()>;
+
+    /// Writes scattered buffers contiguously starting at `offset`. Default falls back to
+    /// per-buffer [`Self::write_at`]; [`FileBacking`] overrides this with `pwritev(2)`.
+    fn write_vectored_at(&self, mut offset: u64, bufs: &[IoSlice<'_>]) -> io::Result<()> {
+        for buf in bufs {
+            if buf.is_empty() {
+                continue;
+            }
+            self.write_at(offset, buf)?;
+            offset = offset
+                .checked_add(buf.len() as u64)
+                .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
+        }
+        Ok(())
+    }
 
     /// Flushes durable writes to the backing store.
     fn flush(&self) -> io::Result<()>;
@@ -317,6 +348,91 @@ impl BlockBacking for FileBacking {
         Ok(())
     }
 
+    fn read_vectored_at(&self, offset: u64, bufs: &mut [IoSliceMut<'_>]) -> io::Result<()> {
+        const MAX_IOV: usize = 64;
+        if bufs.len() <= 1 {
+            return match bufs.first_mut() {
+                Some(b) => self.read_at(offset, b),
+                None => Ok(()),
+            };
+        }
+        if offset >= self.size {
+            for b in bufs {
+                b.fill(0);
+            }
+            return Ok(());
+        }
+        let mut remaining_readable = (self.size - offset) as usize;
+        let mut cur_off = offset;
+        let mut idx = 0usize;
+        let mut in_buf_off = 0usize;
+        let fd = self.file.as_raw_fd();
+
+        while idx < bufs.len() && remaining_readable > 0 {
+            let mut iovs = [libc::iovec { iov_base: std::ptr::null_mut(), iov_len: 0 }; MAX_IOV];
+            let mut iov_cnt = 0usize;
+            let mut budget = remaining_readable;
+            let mut scan_idx = idx;
+            let mut scan_off = in_buf_off;
+
+            while scan_idx < bufs.len() && iov_cnt < MAX_IOV && budget > 0 {
+                let slice = &mut bufs[scan_idx][scan_off..];
+                if !slice.is_empty() {
+                    let take = slice.len().min(budget);
+                    iovs[iov_cnt] =
+                        libc::iovec { iov_base: slice.as_mut_ptr().cast(), iov_len: take };
+                    iov_cnt += 1;
+                    budget -= take;
+                }
+                scan_idx += 1;
+                scan_off = 0;
+            }
+            if iov_cnt == 0 {
+                break;
+            }
+            let off_t = libc::off_t::try_from(cur_off)
+                .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+            // SAFETY: `fd` is a valid file descriptor and every `iovs[..iov_cnt]` points into
+            // disjoint writable `IoSliceMut` buffers in `bufs`.
+            let rc = unsafe { libc::preadv(fd, iovs.as_ptr(), iov_cnt as libc::c_int, off_t) };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if rc == 0 {
+                break;
+            }
+            let mut adv = rc as usize;
+            cur_off = cur_off
+                .checked_add(adv as u64)
+                .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
+            remaining_readable = remaining_readable.saturating_sub(adv);
+            while adv > 0 && idx < bufs.len() {
+                let avail = bufs[idx].len() - in_buf_off;
+                if adv < avail {
+                    in_buf_off += adv;
+                    adv = 0;
+                } else {
+                    adv -= avail;
+                    idx += 1;
+                    in_buf_off = 0;
+                }
+            }
+        }
+
+        // Zero-fill any tail beyond EOF / `self.size`.
+        if idx < bufs.len() {
+            bufs[idx][in_buf_off..].fill(0);
+            for b in &mut bufs[idx + 1..] {
+                b.fill(0);
+            }
+        }
+        Ok(())
+    }
+
     fn write_at(&self, offset: u64, data: &[u8]) -> io::Result<()> {
         if self.read_only {
             return Err(io::Error::from_raw_os_error(libc::EROFS));
@@ -332,6 +448,83 @@ impl BlockBacking for FileBacking {
                 return Err(io::Error::from_raw_os_error(libc::EIO));
             }
             done += n;
+        }
+        Ok(())
+    }
+
+    fn write_vectored_at(&self, offset: u64, bufs: &[IoSlice<'_>]) -> io::Result<()> {
+        const MAX_IOV: usize = 64;
+        if self.read_only {
+            return Err(io::Error::from_raw_os_error(libc::EROFS));
+        }
+        if bufs.len() <= 1 {
+            return match bufs.first() {
+                Some(b) => self.write_at(offset, b),
+                None => Ok(()),
+            };
+        }
+        if offset >= self.size {
+            return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+        }
+        let mut remaining_writable = (self.size - offset) as usize;
+        let mut cur_off = offset;
+        let mut idx = 0usize;
+        let mut in_buf_off = 0usize;
+        let fd = self.file.as_raw_fd();
+
+        while idx < bufs.len() && remaining_writable > 0 {
+            let mut iovs = [libc::iovec { iov_base: std::ptr::null_mut(), iov_len: 0 }; MAX_IOV];
+            let mut iov_cnt = 0usize;
+            let mut budget = remaining_writable;
+            let mut scan_idx = idx;
+            let mut scan_off = in_buf_off;
+
+            while scan_idx < bufs.len() && iov_cnt < MAX_IOV && budget > 0 {
+                let slice = &bufs[scan_idx][scan_off..];
+                if !slice.is_empty() {
+                    let take = slice.len().min(budget);
+                    iovs[iov_cnt] =
+                        libc::iovec { iov_base: slice.as_ptr().cast_mut().cast(), iov_len: take };
+                    iov_cnt += 1;
+                    budget -= take;
+                }
+                scan_idx += 1;
+                scan_off = 0;
+            }
+            if iov_cnt == 0 {
+                break;
+            }
+            let off_t = libc::off_t::try_from(cur_off)
+                .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+            // SAFETY: `fd` is a valid writable file descriptor and `iovs[..iov_cnt]` point to
+            // readable slices in `bufs` (pwritev does not mutate input buffers).
+            let rc = unsafe { libc::pwritev(fd, iovs.as_ptr(), iov_cnt as libc::c_int, off_t) };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if rc == 0 {
+                return Err(io::Error::from_raw_os_error(libc::EIO));
+            }
+            let mut adv = rc as usize;
+            cur_off = cur_off
+                .checked_add(adv as u64)
+                .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
+            remaining_writable = remaining_writable.saturating_sub(adv);
+            while adv > 0 && idx < bufs.len() {
+                let avail = bufs[idx].len() - in_buf_off;
+                if adv < avail {
+                    in_buf_off += adv;
+                    adv = 0;
+                } else {
+                    adv -= avail;
+                    idx += 1;
+                    in_buf_off = 0;
+                }
+            }
         }
         Ok(())
     }

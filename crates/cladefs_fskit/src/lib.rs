@@ -503,6 +503,28 @@ mod tests {
                 total_bytes > 200 * 1024 * 1024,
                 "expected grown ext4 > 200 MiB (from 32 MiB seed), got {total_bytes}"
             );
+            assert!(vol.shm_enabled(), "expected /dev/kwshm bulk transport to attach on unkernel");
+            // Exercise multi-slot kwshm bulk write + read (2.5 MiB + unaligned tail + short read).
+            let bulk_len: usize = 2 * 1024 * 1024 + 512 * 1024 + 137;
+            let bulk_src: Vec<u8> = (0usize..bulk_len)
+                .map(|i| ((i.wrapping_mul(31) ^ (i >> 7)) & 0xff) as u8)
+                .collect();
+            let bulk_f =
+                vol.create_file(FSKIT_ROOT_ID, b"bulk_shm.bin", 0o644, 0, 0).expect("bulk");
+            assert_eq!(vol.write(bulk_f.item_id, 0, &bulk_src).expect("bulk write"), bulk_len);
+            let mut bulk_dst = vec![0u8; bulk_len + 4096];
+            let got = vol.read(bulk_f.item_id, 0, &mut bulk_dst).expect("bulk read");
+            assert_eq!(got, bulk_len);
+            assert_eq!(&bulk_dst[..bulk_len], &bulk_src[..]);
+            // Exercise unaligned offset read across kwshm boundary.
+            let mut mid_dst = vec![0u8; 64 * 1024];
+            let mid_off = 1024 * 1024 - 123;
+            assert_eq!(
+                vol.read(bulk_f.item_id, mid_off as u64, &mut mid_dst).expect("unaligned read"),
+                mid_dst.len()
+            );
+            assert_eq!(&mid_dst[..], &bulk_src[mid_off..mid_off + mid_dst.len()]);
+
             // Exercise multi-file creation + batch syncfs + repeated clean sync no-op + single-FD fsync.
             let mut last_id = 0;
             for i in 0..16u32 {
@@ -523,6 +545,14 @@ mod tests {
             let mut ro_cfg = MountConfig::new(PathBuf::from(kernel), PathBuf::from(lisafsd));
             ro_cfg.read_only = true;
             let vol = MountedVolume::mount_in_process(backing, &ro_cfg).expect("remount ext4 RO");
+            assert!(vol.shm_enabled(), "expected /dev/kwshm bulk transport on RO remount");
+            let bulk_f = vol.lookup(FSKIT_ROOT_ID, b"bulk_shm.bin").expect("lookup bulk_shm.bin");
+            let bulk_len = 2 * 1024 * 1024 + 512 * 1024 + 137;
+            let mut bulk_dst = vec![0u8; bulk_len];
+            assert_eq!(vol.read(bulk_f.item_id, 0, &mut bulk_dst).expect("read bulk RO"), bulk_len);
+            for (i, &b) in bulk_dst.iter().enumerate() {
+                assert_eq!(b, ((i.wrapping_mul(31) ^ (i >> 7)) & 0xff) as u8, "mismatch at {i}");
+            }
             let f0 = vol.lookup(FSKIT_ROOT_ID, b"file_00.txt").expect("lookup persisted 00");
             let f15 = vol.lookup(FSKIT_ROOT_ID, b"file_15.txt").expect("lookup persisted 15");
             let mut buf = [0u8; 32];
@@ -531,6 +561,173 @@ mod tests {
             let n15 = vol.read(f15.item_id, 0, &mut buf).expect("read persisted 15");
             assert_eq!(&buf[..n15], b"updated ext4!!!");
             vol.unmount().expect("unmount RO");
+        }
+    }
+
+    #[test]
+    fn file_backing_vectored_io_handles_scatter_gather_and_eof_zero_fill() {
+        let dir = tempfile::tempdir().unwrap();
+        let img = dir.path().join("vec.img");
+        let f = std::fs::File::create(&img).unwrap();
+        f.set_len(16 * 1024).unwrap();
+        drop(f);
+
+        let backing = backing::FileBacking::open(&img, false).unwrap();
+        let p1 = [0xAAu8; 4096];
+        let p2 = [0xBBu8; 2048];
+        let p3 = [0xCCu8; 4096];
+        backing
+            .write_vectored_at(
+                4096,
+                &[
+                    std::io::IoSlice::new(&p1),
+                    std::io::IoSlice::new(&p2),
+                    std::io::IoSlice::new(&p3),
+                ],
+            )
+            .unwrap();
+
+        let mut r1 = [0xFFu8; 3000];
+        let mut r2 = [0xFFu8; 3144];
+        let mut r3 = [0xFFu8; 6144]; // extends past 16 KiB EOF; trailing 2048 bytes must be zeroed
+        backing
+            .read_vectored_at(
+                4096,
+                &mut [
+                    std::io::IoSliceMut::new(&mut r1),
+                    std::io::IoSliceMut::new(&mut r2),
+                    std::io::IoSliceMut::new(&mut r3),
+                ],
+            )
+            .unwrap();
+        let mut combined = Vec::new();
+        combined.extend_from_slice(&r1);
+        combined.extend_from_slice(&r2);
+        combined.extend_from_slice(&r3);
+        assert_eq!(&combined[..4096], &p1);
+        assert_eq!(&combined[4096..6144], &p2);
+        assert_eq!(&combined[6144..10240], &p3);
+        assert!(combined[10240..].iter().all(|&b| b == 0));
+    }
+
+    /// Reproducible A/B throughput benchmark comparing `kwshm` bulk slots against inline `kwvsock`
+    /// directly across `MountedVolume` on fresh ext4 and XFS images.
+    #[test]
+    #[ignore = "A/B throughput benchmark; run manually with CLADEFS_UNKERNEL_WASM and CLADEFS_LISAFSD"]
+    fn bench_kwshm_vs_vsock_inline() {
+        let kernel = PathBuf::from(
+            std::env::var("CLADEFS_UNKERNEL_WASM").expect("set CLADEFS_UNKERNEL_WASM"),
+        );
+        let lisafsd = PathBuf::from(std::env::var("CLADEFS_LISAFSD").expect("set CLADEFS_LISAFSD"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let total_mib = 256usize;
+        let total_bytes = total_mib * 1024 * 1024;
+        let buf_1m = vec![0x5Au8; 1024 * 1024];
+        let mut rd_1m = vec![0u8; 1024 * 1024];
+        let buf_128k = vec![0x3Cu8; 128 * 1024];
+        let mut rd_128k = vec![0u8; 128 * 1024];
+        let mut rd_4k = vec![0u8; 4096];
+
+        for fs in ["ext4", "xfs"] {
+            let img = dir.path().join(format!("bench_{fs}.img"));
+            let f = std::fs::File::create(&img).unwrap();
+            f.set_len(1024 * 1024 * 1024).unwrap();
+            drop(f);
+            let backing = FileBacking::open(&img, false).unwrap();
+            let uuid = [
+                0x42, 0x11, 0x22, 0x33, 0x44, 0x55, 0x46, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
+                0xee, 0xff,
+            ];
+            if fs == "ext4" {
+                ext4_seed::format_ext4_backing(&backing, uuid).unwrap();
+            } else {
+                xfs_seed::format_xfs_backing(&backing, uuid).unwrap();
+            }
+            drop(backing);
+
+            // Grow filesystem to full 1 GiB once before benchmarking.
+            {
+                let backing = open_target(&ResourceTarget::File(img.clone()), false).unwrap();
+                let mut grow_cfg = MountConfig::new(kernel.clone(), lisafsd.clone());
+                grow_cfg.grow_fs = true;
+                let vol = MountedVolume::mount_in_process(backing, &grow_cfg).expect("grow mount");
+                vol.unmount().unwrap();
+            }
+
+            for enable_shm in [false, true] {
+                let backing = open_target(&ResourceTarget::File(img.clone()), false).unwrap();
+                let mut cfg = MountConfig::new(kernel.clone(), lisafsd.clone());
+                cfg.enable_shm = enable_shm;
+                let vol = MountedVolume::mount_in_process(backing, &cfg).expect("bench mount");
+                assert_eq!(vol.shm_enabled(), enable_shm);
+
+                let fname = format!("bench_{}.dat", if enable_shm { "shm" } else { "inline" });
+                let file = vol
+                    .create_file(FSKIT_ROOT_ID, fname.as_bytes(), 0o644, 0, 0)
+                    .expect("create bench file");
+
+                // 1. Sequential 1 MiB write (256 MiB) + end fsync
+                let t0 = std::time::Instant::now();
+                let mut off = 0u64;
+                while (off as usize) < total_bytes {
+                    assert_eq!(vol.write(file.item_id, off, &buf_1m).unwrap(), buf_1m.len());
+                    off += buf_1m.len() as u64;
+                }
+                vol.sync().unwrap();
+                let seq_w_1m = total_mib as f64 / t0.elapsed().as_secs_f64();
+
+                // 2. Sequential 1 MiB read (256 MiB, hot in guest page cache -> pure transport speed)
+                let t1 = std::time::Instant::now();
+                off = 0;
+                while (off as usize) < total_bytes {
+                    assert_eq!(vol.read(file.item_id, off, &mut rd_1m).unwrap(), rd_1m.len());
+                    off += rd_1m.len() as u64;
+                }
+                let seq_r_1m_hot = total_mib as f64 / t1.elapsed().as_secs_f64();
+
+                // 3. Sequential 128 KiB write (128 MiB) + end fsync
+                let bytes_128 = 128 * 1024 * 1024usize;
+                let t2 = std::time::Instant::now();
+                off = 0;
+                while (off as usize) < bytes_128 {
+                    assert_eq!(vol.write(file.item_id, off, &buf_128k).unwrap(), buf_128k.len());
+                    off += buf_128k.len() as u64;
+                }
+                vol.sync().unwrap();
+                let seq_w_128k = 128.0 / t2.elapsed().as_secs_f64();
+
+                // 4. Sequential 128 KiB read (128 MiB)
+                let t3 = std::time::Instant::now();
+                off = 0;
+                while (off as usize) < bytes_128 {
+                    assert_eq!(vol.read(file.item_id, off, &mut rd_128k).unwrap(), rd_128k.len());
+                    off += rd_128k.len() as u64;
+                }
+                let seq_r_128k_hot = 128.0 / t3.elapsed().as_secs_f64();
+
+                // 5. Random 4 KiB read (4000 ops -> verify no small-I/O regression)
+                let ops_4k = 4000usize;
+                let t4 = std::time::Instant::now();
+                let mut rng = 0x1234_5678_9abc_def0u64;
+                for _ in 0..ops_4k {
+                    rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    let page = ((rng >> 16) as usize) % (total_bytes / 4096);
+                    assert_eq!(
+                        vol.read(file.item_id, (page * 4096) as u64, &mut rd_4k).unwrap(),
+                        4096
+                    );
+                }
+                let rand_r_4k_iops = ops_4k as f64 / t4.elapsed().as_secs_f64();
+
+                vol.unlink(FSKIT_ROOT_ID, fname.as_bytes(), false).unwrap();
+                vol.unmount().unwrap();
+
+                let mode = if enable_shm { "kwshm" } else { "vsock-inline" };
+                eprintln!(
+                    "BENCH fs={fs} mode={mode} seq_write_1m_mib_s={seq_w_1m:.2} seq_read_1m_mib_s={seq_r_1m_hot:.2} seq_write_128k_mib_s={seq_w_128k:.2} seq_read_128k_mib_s={seq_r_128k_hot:.2} rand_read_4k_iops={rand_r_4k_iops:.1}"
+                );
+            }
         }
     }
 

@@ -11,7 +11,7 @@
 #![deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 
 use crate::wasi::RamSlice;
-use std::io;
+use std::io::{self, IoSlice, IoSliceMut};
 
 const MAX_DEVS: usize = 16;
 
@@ -21,9 +21,6 @@ const MAX_SEGMENTS: usize = 256;
 
 /// Maximum total byte length accepted per guest `kwblk` read/write/write-zeroes request (16 MiB).
 const MAX_REQ_BYTES: u64 = 16 * 1024 * 1024;
-
-/// Maximum host scratch buffer size allocated for chunked reads (1 MiB).
-const READ_CHUNK_BYTES: usize = 1024 * 1024;
 
 /// Scratch buffer size for `OP_WRITE_ZEROES` (64 KiB).
 const ZERO_CHUNK_BYTES: usize = 65_536;
@@ -72,6 +69,38 @@ pub trait BlockDisk: Send + Sync {
 
     /// Writes `data` starting at byte offset `offset`.
     fn write_at(&self, offset: u64, data: &[u8]) -> io::Result<()>;
+
+    /// Reads into multiple disjoint scatter-gather buffers starting at `offset`.
+    /// Default implementation loops over [`Self::read_at`]; file-backed disks override with
+    /// `preadv` to collapse multi-page guest requests into a single syscall.
+    fn read_vectored_at(&self, offset: u64, bufs: &mut [IoSliceMut<'_>]) -> io::Result<()> {
+        let mut cur = offset;
+        for b in bufs {
+            if !b.is_empty() {
+                self.read_at(cur, b)?;
+                cur = cur
+                    .checked_add(b.len() as u64)
+                    .ok_or_else(|| io::Error::from_raw_os_error(EINVAL))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes from multiple scatter-gather buffers starting at `offset`.
+    /// Default implementation loops over [`Self::write_at`]; file-backed disks override with
+    /// `pwritev`.
+    fn write_vectored_at(&self, offset: u64, bufs: &[IoSlice<'_>]) -> io::Result<()> {
+        let mut cur = offset;
+        for b in bufs {
+            if !b.is_empty() {
+                self.write_at(cur, b)?;
+                cur = cur
+                    .checked_add(b.len() as u64)
+                    .ok_or_else(|| io::Error::from_raw_os_error(EINVAL))?;
+            }
+        }
+        Ok(())
+    }
 
     /// Flushes durable writes to storage.
     fn flush(&self) -> io::Result<()> {
@@ -125,7 +154,8 @@ impl BlockHost {
 
     /// Decodes and validates all scatter-gather descriptors for a read or write request up front:
     /// checks segment count <= [`MAX_SEGMENTS`], `bytes <= MAX_REQ_BYTES`, every segment's guest
-    /// RAM range is mapped, and the exact checked sum of segment lengths equals `bytes`.
+    /// RAM range is mapped, the exact checked sum of segment lengths equals `bytes`, and coalesces
+    /// adjacent contiguous guest RAM segments.
     fn decode_segments(
         ram: &RamSlice,
         req_ptr: usize,
@@ -140,7 +170,7 @@ impl BlockHost {
             return Err(-EINVAL);
         }
         let segs_base = req_ptr.checked_add(REQ_SEGS_OFFSET).ok_or(-EIO)?;
-        let mut segs = Vec::with_capacity(count);
+        let mut segs: Vec<ValidSeg> = Vec::with_capacity(count);
         let mut total: u64 = 0;
         for i in 0..count {
             let entry_off = i.checked_mul(SEG_ENTRY_SIZE).ok_or(-EIO)?;
@@ -157,7 +187,17 @@ impl BlockHost {
             if ram.get(addr_u, len_u).is_none() {
                 return Err(-EIO);
             }
-            segs.push(ValidSeg { addr: addr_u, len: len_u });
+            if len_u == 0 {
+                continue;
+            }
+            if let Some(last) = segs.last_mut()
+                && last.addr.checked_add(last.len) == Some(addr_u)
+                && let Some(merged) = last.len.checked_add(len_u)
+            {
+                last.len = merged;
+            } else {
+                segs.push(ValidSeg { addr: addr_u, len: len_u });
+            }
         }
         if total != bytes {
             return Err(-EINVAL);
@@ -165,8 +205,32 @@ impl BlockHost {
         Ok(segs)
     }
 
+    /// Returns `true` iff every non-empty segment in `segs` occupies a mutually disjoint guest RAM
+    /// interval (required before constructing simultaneous `&mut [u8]` `IoSliceMut` views).
+    fn segments_are_disjoint(segs: &[ValidSeg]) -> bool {
+        if segs.len() <= 1 {
+            return true;
+        }
+        let mut intervals: Vec<(usize, usize)> = Vec::with_capacity(segs.len());
+        for s in segs {
+            let Some(end) = s.addr.checked_add(s.len) else {
+                return false;
+            };
+            intervals.push((s.addr, end));
+        }
+        intervals.sort_unstable_by_key(|&(start, _)| start);
+        let mut prev_end: usize = 0;
+        for (start, end) in intervals {
+            if start < prev_end {
+                return false;
+            }
+            prev_end = end;
+        }
+        true
+    }
+
     /// `wasm_driver_block_submit(req_ptr) -> i32` (0 = completed synchronously, <0 = -errno).
-    pub(crate) fn driver_submit(&self, ram: &RamSlice, req_ptr: usize) -> i32 {
+    pub(crate) fn driver_submit(&self, ram: &mut RamSlice, req_ptr: usize) -> i32 {
         let (Some(op_ptr), Some(sec_ptr), Some(bytes_ptr), Some(nr_ptr)) = (
             req_ptr.checked_add(4),
             req_ptr.checked_add(8),
@@ -217,40 +281,51 @@ impl BlockHost {
                     Ok(s) => s,
                     Err(e) => return e,
                 };
-                let buf_cap = segs.iter().map(|s| s.len).max().unwrap_or(0).min(READ_CHUNK_BYTES);
-                let mut tmp = vec![0u8; buf_cap];
+                if segs.is_empty() {
+                    return 0;
+                }
+                if let [single] = segs.as_slice() {
+                    let Some(dst) = ram.get_mut(single.addr, single.len) else {
+                        return -EIO;
+                    };
+                    if let Err(err) = disk.read_at(off, dst) {
+                        log::error!("kwblk read dev={dev} off={off:#x} len={}: {err}", single.len);
+                        return -EIO;
+                    }
+                    return 0;
+                }
+                if Self::segments_are_disjoint(&segs) {
+                    let mut bufs: Vec<IoSliceMut<'_>> = Vec::with_capacity(segs.len());
+                    for seg in &segs {
+                        let Some(ptr) = ram.checked_ptr(seg.addr, seg.len) else {
+                            return -EIO;
+                        };
+                        // SAFETY: Every segment was checked within `ram` and `segments_are_disjoint`
+                        // verified no two segments overlap; `&mut RamSlice` guarantees exclusive
+                        // access on the V8 isolate thread while Wasm is paused in this hostcall.
+                        let slice = unsafe { std::slice::from_raw_parts_mut(ptr, seg.len) };
+                        bufs.push(IoSliceMut::new(slice));
+                    }
+                    if let Err(err) = disk.read_vectored_at(off, &mut bufs) {
+                        log::error!("kwblk readv dev={dev} off={off:#x} len={bytes}: {err}");
+                        return -EIO;
+                    }
+                    return 0;
+                }
+                // Hostile or unusual overlapping destinations: execute sequentially per segment.
                 let mut cur_off = off;
                 for seg in segs {
-                    let mut done: usize = 0;
-                    while done < seg.len {
-                        let Some(rem) = seg.len.checked_sub(done) else {
-                            return -EIO;
-                        };
-                        let chunk_len = rem.min(tmp.len());
-                        let Some(chunk) = tmp.get_mut(..chunk_len) else {
-                            return -EIO;
-                        };
-                        if let Err(err) = disk.read_at(cur_off, chunk) {
-                            log::error!(
-                                "kwblk read dev={dev} off={cur_off:#x} len={chunk_len}: {err}"
-                            );
-                            return -EIO;
-                        }
-                        let Some(dst_addr) = seg.addr.checked_add(done) else {
-                            return -EIO;
-                        };
-                        if ram.write_bytes(dst_addr, chunk).is_none() {
-                            return -EIO;
-                        }
-                        let Some(next_off) = cur_off.checked_add(chunk_len as u64) else {
-                            return -EIO;
-                        };
-                        let Some(next_done) = done.checked_add(chunk_len) else {
-                            return -EIO;
-                        };
-                        cur_off = next_off;
-                        done = next_done;
+                    let Some(dst) = ram.get_mut(seg.addr, seg.len) else {
+                        return -EIO;
+                    };
+                    if let Err(err) = disk.read_at(cur_off, dst) {
+                        log::error!("kwblk read dev={dev} off={cur_off:#x} len={}: {err}", seg.len);
+                        return -EIO;
                     }
+                    let Some(next_off) = cur_off.checked_add(seg.len as u64) else {
+                        return -EIO;
+                    };
+                    cur_off = next_off;
                 }
                 0
             }
@@ -262,22 +337,29 @@ impl BlockHost {
                     Ok(s) => s,
                     Err(e) => return e,
                 };
-                let mut cur_off = off;
-                for seg in segs {
+                if segs.is_empty() {
+                    return 0;
+                }
+                if let [single] = segs.as_slice() {
+                    let Some(src) = ram.get(single.addr, single.len) else {
+                        return -EIO;
+                    };
+                    if let Err(err) = disk.write_at(off, src) {
+                        log::error!("kwblk write dev={dev} off={off:#x} len={}: {err}", single.len);
+                        return -EIO;
+                    }
+                    return 0;
+                }
+                let mut bufs: Vec<IoSlice<'_>> = Vec::with_capacity(segs.len());
+                for seg in &segs {
                     let Some(src) = ram.get(seg.addr, seg.len) else {
                         return -EIO;
                     };
-                    if let Err(err) = disk.write_at(cur_off, src) {
-                        log::error!(
-                            "kwblk write dev={dev} off={cur_off:#x} len={}: {err}",
-                            seg.len
-                        );
-                        return -EIO;
-                    }
-                    let Some(next_off) = cur_off.checked_add(seg.len as u64) else {
-                        return -EIO;
-                    };
-                    cur_off = next_off;
+                    bufs.push(IoSlice::new(src));
+                }
+                if let Err(err) = disk.write_vectored_at(off, &bufs) {
+                    log::error!("kwblk writev dev={dev} off={off:#x} len={bytes}: {err}");
+                    return -EIO;
                 }
                 0
             }
@@ -411,53 +493,53 @@ mod tests {
 
         // 1. req_ptr overflow near usize::MAX
         {
-            let ram = unsafe { RamSlice::new(mem.as_mut_ptr(), mem.len()) };
-            assert_eq!(host.driver_submit(&ram, usize::MAX - 2), -EIO);
+            let mut ram = unsafe { RamSlice::new(mem.as_mut_ptr(), mem.len()) };
+            assert_eq!(host.driver_submit(&mut ram, usize::MAX - 2), -EIO);
             assert_eq!(host.driver_info(&ram, 0, usize::MAX - 4), -EIO);
         }
 
         // 2. nr_segs exceeding MAX_SEGMENTS
         write_req(&mut mem, 0, 0, OP_READ, 0, 512, (MAX_SEGMENTS as u32) + 1, &[]);
         {
-            let ram = unsafe { RamSlice::new(mem.as_mut_ptr(), mem.len()) };
-            assert_eq!(host.driver_submit(&ram, 0), -EINVAL);
+            let mut ram = unsafe { RamSlice::new(mem.as_mut_ptr(), mem.len()) };
+            assert_eq!(host.driver_submit(&mut ram, 0), -EINVAL);
         }
 
         // 3. Segment length sum != bytes (too large / u64::MAX / too small)
         write_req(&mut mem, 0, 0, OP_READ, 0, 512, 1, &[(4096, u64::MAX)]);
         {
-            let ram = unsafe { RamSlice::new(mem.as_mut_ptr(), mem.len()) };
-            assert_eq!(host.driver_submit(&ram, 0), -EINVAL);
+            let mut ram = unsafe { RamSlice::new(mem.as_mut_ptr(), mem.len()) };
+            assert_eq!(host.driver_submit(&mut ram, 0), -EINVAL);
         }
         write_req(&mut mem, 0, 0, OP_READ, 0, 512, 2, &[(4096, 256), (4352, 128)]);
         {
-            let ram = unsafe { RamSlice::new(mem.as_mut_ptr(), mem.len()) };
-            assert_eq!(host.driver_submit(&ram, 0), -EINVAL);
+            let mut ram = unsafe { RamSlice::new(mem.as_mut_ptr(), mem.len()) };
+            assert_eq!(host.driver_submit(&mut ram, 0), -EINVAL);
         }
         write_req(&mut mem, 0, 0, OP_READ, 0, 512, 2, &[(4096, 256), (4352, u64::MAX - 10)]);
         {
-            let ram = unsafe { RamSlice::new(mem.as_mut_ptr(), mem.len()) };
-            assert_eq!(host.driver_submit(&ram, 0), -EINVAL);
+            let mut ram = unsafe { RamSlice::new(mem.as_mut_ptr(), mem.len()) };
+            assert_eq!(host.driver_submit(&mut ram, 0), -EINVAL);
         }
 
         // 4. sector * 512 overflow and off + bytes overflow
         write_req(&mut mem, 0, 0, OP_READ, u64::MAX, 512, 1, &[(4096, 512)]);
         {
-            let ram = unsafe { RamSlice::new(mem.as_mut_ptr(), mem.len()) };
-            assert_eq!(host.driver_submit(&ram, 0), -EINVAL);
+            let mut ram = unsafe { RamSlice::new(mem.as_mut_ptr(), mem.len()) };
+            assert_eq!(host.driver_submit(&mut ram, 0), -EINVAL);
         }
         write_req(&mut mem, 0, 0, OP_READ, 1, u64::MAX, 1, &[(4096, 512)]);
         {
-            let ram = unsafe { RamSlice::new(mem.as_mut_ptr(), mem.len()) };
-            assert_eq!(host.driver_submit(&ram, 0), -EINVAL);
+            let mut ram = unsafe { RamSlice::new(mem.as_mut_ptr(), mem.len()) };
+            assert_eq!(host.driver_submit(&mut ram, 0), -EINVAL);
         }
 
         // 5. Out-of-bounds guest RAM segment address
         let oob_addr = mem.len() as u64 - 16;
         write_req(&mut mem, 0, 0, OP_READ, 0, 512, 1, &[(oob_addr, 512)]);
         {
-            let ram = unsafe { RamSlice::new(mem.as_mut_ptr(), mem.len()) };
-            assert_eq!(host.driver_submit(&ram, 0), -EIO);
+            let mut ram = unsafe { RamSlice::new(mem.as_mut_ptr(), mem.len()) };
+            assert_eq!(host.driver_submit(&mut ram, 0), -EIO);
         }
 
         // 6. Valid scatter-gather write followed by read round-trip succeeds
@@ -465,16 +547,16 @@ mod tests {
         mem[8192..8448].fill(0xBB);
         write_req(&mut mem, 0, 0, OP_WRITE, 2, 512, 2, &[(4096, 256), (8192, 256)]);
         {
-            let ram = unsafe { RamSlice::new(mem.as_mut_ptr(), mem.len()) };
-            assert_eq!(host.driver_submit(&ram, 0), 0);
+            let mut ram = unsafe { RamSlice::new(mem.as_mut_ptr(), mem.len()) };
+            assert_eq!(host.driver_submit(&mut ram, 0), 0);
         }
-        write_req(&mut mem, 0, 0, OP_READ, 2, 512, 1, &[(12288, 512)]);
+        write_req(&mut mem, 0, 0, OP_READ, 2, 512, 2, &[(12288, 256), (16384, 256)]);
         {
-            let ram = unsafe { RamSlice::new(mem.as_mut_ptr(), mem.len()) };
-            assert_eq!(host.driver_submit(&ram, 0), 0);
+            let mut ram = unsafe { RamSlice::new(mem.as_mut_ptr(), mem.len()) };
+            assert_eq!(host.driver_submit(&mut ram, 0), 0);
         }
         assert!(mem[12288..12544].iter().all(|&b| b == 0xAA));
-        assert!(mem[12544..12800].iter().all(|&b| b == 0xBB));
+        assert!(mem[16384..16640].iter().all(|&b| b == 0xBB));
     }
 
     #[test]
@@ -504,7 +586,7 @@ mod tests {
         })]);
         let mut mem = vec![0u8; 4096];
         write_req(&mut mem, 0, 0, OP_WRITE_ZEROES, 0, target_bytes, 0, &[]);
-        let ram = unsafe { RamSlice::new(mem.as_mut_ptr(), mem.len()) };
-        assert_eq!(host.driver_submit(&ram, 0), 0);
+        let mut ram = unsafe { RamSlice::new(mem.as_mut_ptr(), mem.len()) };
+        assert_eq!(host.driver_submit(&mut ram, 0), 0);
     }
 }

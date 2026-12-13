@@ -16,6 +16,7 @@ pub mod cpio;
 pub mod dax;
 pub mod jit;
 pub mod kernel;
+pub mod shm;
 pub mod tty;
 pub mod vsock;
 pub mod wasi;
@@ -28,6 +29,7 @@ pub use dax::{
     DaxDevice, DaxMemoryLayout, MemoryDaxDisk,
 };
 pub use kernel::{ExitKind, ExitResult, UnkernelVm, VmConfig};
+pub use shm::{ShmBacking, ShmSlotLease, ShmSlotPool};
 pub use tty::ExecOutput;
 pub use vsock::VsockStream;
 pub use wasi::ConsoleSink;

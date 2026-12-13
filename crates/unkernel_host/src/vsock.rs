@@ -97,19 +97,30 @@ impl VsockHeader {
         })
     }
 
+    pub fn encode_header(self, payload_len: u32) -> [u8; VSOCK_HEADER_SIZE] {
+        let mut hdr = [0u8; VSOCK_HEADER_SIZE];
+        let mut write = |range: std::ops::Range<usize>, bytes: &[u8]| {
+            if let Some(slot) = hdr.get_mut(range) {
+                slot.copy_from_slice(bytes);
+            }
+        };
+        write(0..8, &self.src_cid.to_le_bytes());
+        write(8..16, &self.dst_cid.to_le_bytes());
+        write(16..20, &self.src_port.to_le_bytes());
+        write(20..24, &self.dst_port.to_le_bytes());
+        write(24..28, &payload_len.to_le_bytes());
+        write(28..30, &self.sock_type.to_le_bytes());
+        write(30..32, &self.op.to_le_bytes());
+        write(32..36, &self.flags.to_le_bytes());
+        write(36..40, &self.buf_alloc.to_le_bytes());
+        write(40..44, &self.fwd_cnt.to_le_bytes());
+        hdr
+    }
+
     pub fn encode_packet(self, payload: &[u8]) -> Vec<u8> {
-        let mut pkt = Vec::with_capacity(VSOCK_HEADER_SIZE.saturating_add(payload.len()));
-        pkt.extend_from_slice(&self.src_cid.to_le_bytes());
-        pkt.extend_from_slice(&self.dst_cid.to_le_bytes());
-        pkt.extend_from_slice(&self.src_port.to_le_bytes());
-        pkt.extend_from_slice(&self.dst_port.to_le_bytes());
         let len_u32 = u32::try_from(payload.len()).unwrap_or(u32::MAX);
-        pkt.extend_from_slice(&len_u32.to_le_bytes());
-        pkt.extend_from_slice(&self.sock_type.to_le_bytes());
-        pkt.extend_from_slice(&self.op.to_le_bytes());
-        pkt.extend_from_slice(&self.flags.to_le_bytes());
-        pkt.extend_from_slice(&self.buf_alloc.to_le_bytes());
-        pkt.extend_from_slice(&self.fwd_cnt.to_le_bytes());
+        let mut pkt = Vec::with_capacity(VSOCK_HEADER_SIZE.saturating_add(payload.len()));
+        pkt.extend_from_slice(&self.encode_header(len_u32));
         pkt.extend_from_slice(payload);
         pkt
     }
@@ -312,24 +323,26 @@ impl StreamShared {
         self.tx_cv.notify_all();
     }
 
-    fn take_tx(&self, max: usize) -> Vec<u8> {
-        let mut tx = self.shared_take_tx_locked(max);
-        tx.shrink_to_fit();
-        tx
-    }
-
-    fn shared_take_tx_locked(&self, max: usize) -> Vec<u8> {
+    fn take_tx_packet(
+        &self,
+        max: usize,
+        encode_hdr: impl FnOnce(usize) -> [u8; VSOCK_HEADER_SIZE],
+    ) -> Option<(Vec<u8>, usize)> {
         let mut tx = self.tx.lock().unwrap_or_else(|e| e.into_inner());
         let n = max.min(tx.buf.len());
-        let mut out = vec![0u8; n];
-        if n > 0 {
-            deque_drain_into(&mut tx.buf, &mut out);
+        if n == 0 {
+            return None;
+        }
+        let total = VSOCK_HEADER_SIZE.checked_add(n)?;
+        let mut pkt = vec![0u8; total];
+        let hdr = encode_hdr(n);
+        if let Some((hdr_dst, body_dst)) = pkt.split_at_mut_checked(VSOCK_HEADER_SIZE) {
+            hdr_dst.copy_from_slice(&hdr);
+            deque_drain_into(&mut tx.buf, body_dst);
         }
         tx.sync_eventfd();
-        if n > 0 {
-            self.tx_cv.notify_all();
-        }
-        out
+        self.tx_cv.notify_all();
+        Some((pkt, n))
     }
 
     fn tx_is_empty(&self) -> bool {
@@ -1267,13 +1280,14 @@ impl VsockHost {
                 break;
             };
             let take = credit.min(max_payload).min(room);
-            let chunk = c.shared.take_tx(take);
-            if chunk.is_empty() {
+            let hdr_template = c.header(guest_cid, buf_alloc, VSOCK_OP_RW, 0);
+            let Some((pkt, n)) = c.shared.take_tx_packet(take, |len| {
+                hdr_template.encode_header(u32::try_from(len).unwrap_or(u32::MAX))
+            }) else {
                 break;
-            }
-            let len_u32 = u32::try_from(chunk.len()).unwrap_or(u32::MAX);
+            };
+            let len_u32 = u32::try_from(n).unwrap_or(u32::MAX);
             c.tx_cnt = c.tx_cnt.wrapping_add(len_u32);
-            let pkt = c.header(guest_cid, buf_alloc, VSOCK_OP_RW, 0).encode_packet(&chunk);
             self.to_guest.push_normal(pkt);
         }
 

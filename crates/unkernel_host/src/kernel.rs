@@ -10,6 +10,7 @@ use crate::dax::{
     DAX_REQUIRED_IMPORTS, DaxDevice, DaxHost, IRQ_DAX, WASM_PAGE_SIZE, apply_dax_mem_limit,
 };
 use crate::jit::JitHost;
+use crate::shm::ShmHost;
 use crate::tty::{self, ExecOutput, TTY_PORT};
 use crate::vsock::{
     DEFAULT_BUF_ALLOC, IRQ_VSOCK, VsockAction, VsockHost, VsockNotifyFn, VsockStream,
@@ -67,6 +68,8 @@ pub struct VmConfig {
     /// Per-connection `kwvsock` receive/transmit credit window in bytes (clamped to
     /// `[64 KiB, MAX_BUF_ALLOC]`). Defaults to `DEFAULT_BUF_ALLOC` (256 KiB).
     pub vsock_buf_alloc: u32,
+    /// Enable `kwshm` (`/dev/kwshm` guest-exported shared memory). Defaults to `true`.
+    pub shm: bool,
     /// Attached `kwdax` devices (`/dev/kwdax0`, ...).
     pub dax: Vec<Box<dyn DaxDevice>>,
     /// Attached `kwblk` block devices (`/dev/wda`, `/dev/wdb`, ...) for stock `unkernel.wasm`.
@@ -87,6 +90,7 @@ impl VmConfig {
             jit: true,
             vsock: true,
             vsock_buf_alloc: DEFAULT_BUF_ALLOC,
+            shm: true,
             dax: Vec::new(),
             block: Vec::new(),
             console_sink: None,
@@ -96,11 +100,38 @@ impl VmConfig {
 }
 
 enum VmCommand {
-    VsockConnect { port: u32, timeout: Duration, reply: mpsc::Sender<io::Result<VsockStream>> },
+    VsockConnect {
+        port: u32,
+        timeout: Duration,
+        reply: mpsc::Sender<io::Result<VsockStream>>,
+    },
     VsockAction(VsockAction),
-    CommitDax { reply: mpsc::Sender<Result<()>> },
+    /// Copies `len` bytes out of guest `kwshm` export `export_id` at `offset` into `dst_ptr`.
+    /// Caller blocks unconditionally on `reply` until the VM thread completes or drops the command.
+    ShmRead {
+        export_id: u32,
+        offset: usize,
+        dst_ptr: usize,
+        len: usize,
+        reply: mpsc::Sender<io::Result<()>>,
+    },
+    /// Copies `len` bytes from `src_ptr` into guest `kwshm` export `export_id` at `offset`.
+    /// Caller blocks unconditionally on `reply` until the VM thread completes or drops the command.
+    ShmWrite {
+        export_id: u32,
+        offset: usize,
+        src_ptr: usize,
+        len: usize,
+        reply: mpsc::Sender<io::Result<()>>,
+    },
+    CommitDax {
+        reply: mpsc::Sender<Result<()>>,
+    },
     SaveWasmCache,
-    Stop { commit_dax: bool, reply: mpsc::Sender<Result<Option<ExitResult>>> },
+    Stop {
+        commit_dax: bool,
+        reply: mpsc::Sender<Result<Option<ExitResult>>>,
+    },
 }
 
 struct WakeState {
@@ -177,6 +208,7 @@ struct VmState {
     block: BlockHost,
     jit: JitHost,
     vsock: VsockHost,
+    shm: ShmHost,
     resumers: HashMap<i64, PromiseId>,
     pending_forks: VecDeque<(i64, i64)>,
     pending_wake: bool,
@@ -238,6 +270,7 @@ impl VmState {
             let _ = self.iso.reject_promise_stack_dropped(poll.promise_id);
         }
         self.vsock.abort_all();
+        self.shm.clear();
     }
 
     fn wake_idle_if_needed(&mut self, now: Instant) -> bool {
@@ -346,6 +379,56 @@ impl UnkernelVm {
             Ok(Ok(stream)) => Ok(stream),
             Ok(Err(err)) => Err(err.into()),
             Err(_) => bail!("timed out connecting to guest vsock:{port}"),
+        }
+    }
+
+    /// Reads `dst.len()` bytes from guest `kwshm` export `export_id` at `offset` directly into
+    /// `dst` on the V8 isolate thread (zero intermediate allocation).
+    pub fn shm_read_slice(&self, export_id: u32, offset: usize, dst: &mut [u8]) -> io::Result<()> {
+        if dst.is_empty() {
+            return Ok(());
+        }
+        if self.exit_result().is_some() {
+            return Err(io::Error::from_raw_os_error(libc::ECONNRESET));
+        }
+        let (tx, rx) = mpsc::channel();
+        self.wake.push(VmCommand::ShmRead {
+            export_id,
+            offset,
+            dst_ptr: dst.as_mut_ptr() as usize,
+            len: dst.len(),
+            reply: tx,
+        });
+        // Block unconditionally until the VM thread replies or closes the queue, guaranteeing `dst`
+        // remains alive for the full duration of the VM thread's slice access.
+        match rx.recv() {
+            Ok(res) => res,
+            Err(_) => Err(io::Error::from_raw_os_error(libc::ECONNRESET)),
+        }
+    }
+
+    /// Writes `src` into writable guest `kwshm` export `export_id` at `offset` directly from
+    /// `src` on the V8 isolate thread (zero intermediate allocation).
+    pub fn shm_write_slice(&self, export_id: u32, offset: usize, src: &[u8]) -> io::Result<()> {
+        if src.is_empty() {
+            return Ok(());
+        }
+        if self.exit_result().is_some() {
+            return Err(io::Error::from_raw_os_error(libc::ECONNRESET));
+        }
+        let (tx, rx) = mpsc::channel();
+        self.wake.push(VmCommand::ShmWrite {
+            export_id,
+            offset,
+            src_ptr: src.as_ptr() as usize,
+            len: src.len(),
+            reply: tx,
+        });
+        // Block unconditionally until the VM thread replies or closes the queue, guaranteeing `src`
+        // remains alive for the full duration of the VM thread's slice access.
+        match rx.recv() {
+            Ok(res) => res,
+            Err(_) => Err(io::Error::from_raw_os_error(libc::ECONNRESET)),
         }
     }
 
@@ -567,6 +650,37 @@ fn run_vm_thread(
                     if st.vsock.handle_action(action) {
                         st.raise_irq(IRQ_VSOCK);
                     }
+                }
+                VmCommand::ShmRead { export_id, offset, dst_ptr, len, reply } => {
+                    let st = state_rc.borrow();
+                    let res = if st.exit_result.is_some() {
+                        Err(io::Error::from_raw_os_error(libc::ECONNRESET))
+                    } else {
+                        let ram = st.ram();
+                        // SAFETY: Caller in `UnkernelVm::shm_read_slice` blocks unconditionally on
+                        // `reply` until we send and drop `reply` below, so `dst_ptr..dst_ptr+len`
+                        // is exclusively borrowed and live for this call.
+                        let dst =
+                            unsafe { std::slice::from_raw_parts_mut(dst_ptr as *mut u8, len) };
+                        st.shm.read_export(&ram, export_id, offset, dst)
+                    };
+                    // A closed channel means the receiver has gone.
+                    let _ = reply.send(res);
+                }
+                VmCommand::ShmWrite { export_id, offset, src_ptr, len, reply } => {
+                    let st = state_rc.borrow();
+                    let res = if st.exit_result.is_some() {
+                        Err(io::Error::from_raw_os_error(libc::ECONNRESET))
+                    } else {
+                        let ram = st.ram();
+                        // SAFETY: Caller in `UnkernelVm::shm_write_slice` blocks unconditionally on
+                        // `reply` until we send and drop `reply` below, so `src_ptr..src_ptr+len`
+                        // is readable and live for this call.
+                        let src = unsafe { std::slice::from_raw_parts(src_ptr as *const u8, len) };
+                        st.shm.write_export(&ram, export_id, offset, src)
+                    };
+                    // A closed channel means the receiver has gone.
+                    let _ = reply.send(res);
                 }
                 VmCommand::CommitDax { reply } => {
                     let mut guard = state_rc.borrow_mut();
@@ -963,6 +1077,7 @@ fn init_vm(
         wake_for_vsock.push(VmCommand::VsockAction(action));
     });
     let vsock = VsockHost::new(config.vsock, vsock_notify).with_buf_alloc(config.vsock_buf_alloc);
+    let shm = ShmHost::new(config.shm);
 
     let state_rc = Rc::new(RefCell::new(VmState {
         iso: iso.clone(),
@@ -976,6 +1091,7 @@ fn init_vm(
         block,
         jit,
         vsock,
+        shm,
         resumers: HashMap::new(),
         pending_forks: VecDeque::new(),
         pending_wake: false,
@@ -1565,8 +1681,8 @@ fn register_unkernel_imports(
         WasmVal::I32(st.block.driver_info(&ram, a[0].as_u32(), a[1].as_u64() as usize))
     });
     reg_sync!("wasm_driver_block_submit", |st, a| {
-        let ram = st.ram();
-        WasmVal::I32(st.block.driver_submit(&ram, a[0].as_u64() as usize))
+        let mut ram = st.ram();
+        WasmVal::I32(st.block.driver_submit(&mut ram, a[0].as_u64() as usize))
     });
     reg_sync!("wasm_driver_block_reap", |st, _a| WasmVal::I64(st.block.driver_reap()));
 
@@ -1634,6 +1750,32 @@ fn register_unkernel_imports(
     reg_sync!("wasm_driver_vsock_recv", |st, a| {
         let ram = st.ram();
         WasmVal::I32(st.vsock.driver_recv(&ram, a[0].as_u64() as usize, a[1].as_u32() as usize))
+    });
+
+    // kwshm imports (`/dev/kwshm`).
+    reg_sync!("wasm_driver_shm_init", |st, a| WasmVal::I32(st.shm.driver_init(a[0].as_u32())));
+    reg_sync!("wasm_driver_shm_request", |st, _a| WasmVal::I32(st.shm.driver_request() as i32));
+    reg_sync!("wasm_driver_shm_attach", |st, a| {
+        let ram = st.ram();
+        // Void Wasm host import: invalid guest attach calls are refused inside driver_attach.
+        let _ = st.shm.driver_attach(
+            &ram,
+            a[0].as_u32(),
+            a[1].as_u32(),
+            a[2].as_u32(),
+            a[3].as_u64(),
+            a[4].as_u64() as usize,
+            a[5].as_u32(),
+        );
+        WasmVal::Void
+    });
+    reg_sync!("wasm_driver_shm_detach", |st, a| {
+        st.shm.driver_detach(a[0].as_u32());
+        WasmVal::Void
+    });
+    reg_sync!("wasm_driver_shm_reply", |st, a| {
+        st.shm.driver_reply(a[0].as_u32(), a[1].as_i32());
+        WasmVal::Void
     });
 
     Ok(())

@@ -59,11 +59,26 @@ impl BlockDisk for BackingBlockDisk {
         self.backing.read_at(offset, buf)
     }
 
+    fn read_vectored_at(
+        &self,
+        offset: u64,
+        bufs: &mut [std::io::IoSliceMut<'_>],
+    ) -> std::io::Result<()> {
+        self.backing.read_vectored_at(offset, bufs)
+    }
+
     fn write_at(&self, offset: u64, data: &[u8]) -> std::io::Result<()> {
         if self.read_only() {
             return Err(std::io::Error::from_raw_os_error(libc::EROFS));
         }
         self.backing.write_at(offset, data)
+    }
+
+    fn write_vectored_at(&self, offset: u64, bufs: &[std::io::IoSlice<'_>]) -> std::io::Result<()> {
+        if self.read_only() {
+            return Err(std::io::Error::from_raw_os_error(libc::EROFS));
+        }
+        self.backing.write_vectored_at(offset, bufs)
     }
 
     fn flush(&self) -> std::io::Result<()> {
@@ -131,6 +146,8 @@ pub struct MountConfig {
     /// `BTRFS_IOC_RESIZE`) to expand a newly seeded filesystem to fill the full device capacity.
     /// Must stay `false` for normal mounts so existing user disk images are never grown unexpectedly.
     pub grow_fs: bool,
+    /// Negotiate `/dev/kwshm` bulk-transfer slots with `cladefs-lisafsd` (default: `true`).
+    pub enable_shm: bool,
 }
 
 impl MountConfig {
@@ -142,6 +159,7 @@ impl MountConfig {
             memory_mib: 256,
             read_only: false,
             grow_fs: false,
+            enable_shm: true,
         }
     }
 }
@@ -715,14 +733,20 @@ impl MountedVolume {
             }
         };
 
-        Self::from_stream(ClientStream::Vsock(vsock), Some(vm), Some(console), read_only)
+        Self::from_stream(
+            ClientStream::Vsock(vsock),
+            Some(vm),
+            Some(console),
+            read_only,
+            config.enable_shm,
+        )
     }
 
     /// Connects to an already-running LISAFS Unix socket proxy (split-process helper fallback).
     pub fn mount_unix_proxy(socket_path: &Path, read_only: bool) -> Result<Self> {
         let stream = UnixStream::connect(socket_path)
             .with_context(|| format!("connecting to LISAFS proxy {}", socket_path.display()))?;
-        Self::from_stream(ClientStream::Unix(stream), None, None, read_only)
+        Self::from_stream(ClientStream::Unix(stream), None, None, read_only, false)
     }
 
     fn from_stream(
@@ -730,11 +754,23 @@ impl MountedVolume {
         vm: Option<Arc<UnkernelVm>>,
         console: Option<Arc<ConsoleReadySignal>>,
         read_only: bool,
+        enable_shm: bool,
     ) -> Result<Self> {
         let mut client = LisafsClient::new(stream);
         let mount_resp = client.mount().map_err(|errno| {
             anyhow::anyhow!("LISAFS Mount failed: {}", std::io::Error::from_raw_os_error(errno))
         })?;
+        if enable_shm && let Some(vm_ref) = &vm {
+            if let Err(errno) = client.init_shm(Arc::clone(vm_ref), 1024 * 1024, 2) {
+                // Fail hard rather than silently falling back to the costlier inline vsock path.
+                let _ = vm_ref.stop(false);
+                anyhow::bail!(
+                    "cladefs_fskit: kwshm bulk transport init failed: {}",
+                    std::io::Error::from_raw_os_error(errno)
+                );
+            }
+            log::info!("cladefs_fskit: kwshm bulk transport enabled (2 x 1 MiB slots)");
+        }
         let root_stat = mount_resp.root.stat;
         let root_ino = root_stat.ino;
         let mut items = HashMap::new();
@@ -779,6 +815,11 @@ impl MountedVolume {
 
     pub fn read_only(&self) -> bool {
         self.read_only
+    }
+
+    /// Returns `true` when the volume negotiated `/dev/kwshm` bulk slots with the guest.
+    pub fn shm_enabled(&self) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).client.has_shm()
     }
 
     pub fn console_tail(&self) -> String {
@@ -1841,8 +1882,9 @@ mod sync_tests {
             }
         });
 
-        let vol = MountedVolume::from_stream(ClientStream::Unix(client_sock), None, None, false)
-            .expect("mount mock volume");
+        let vol =
+            MountedVolume::from_stream(ClientStream::Unix(client_sock), None, None, false, false)
+                .expect("mount mock volume");
         log.take();
         (vol, log, handle)
     }

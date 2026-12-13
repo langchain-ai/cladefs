@@ -16,8 +16,9 @@ use crate::flipcall::{
 };
 use cladefs_lisafs_guest::wire::{
     CHANNEL_HEADER_LEN, ChannelHeader, ChannelResp, Cursor, DEFAULT_MAX_MESSAGE_SIZE, ErrorResp,
-    MAX_ALLOWED_MESSAGE_SIZE, MID_CHANNEL, MID_ERROR, MID_INTERNAL_FIEMAP, MID_INTERNAL_SHUTDOWN,
-    MID_INTERNAL_SYNCFS, MID_MOUNT, Mid, MountResp, SOCK_HEADER_LEN, SockHeader, Writer,
+    MAX_ALLOWED_MESSAGE_SIZE, MID_CHANNEL, MID_ERROR, MID_INTERNAL_FIEMAP, MID_INTERNAL_PREAD_SHM,
+    MID_INTERNAL_PWRITE_SHM, MID_INTERNAL_SHM_INIT, MID_INTERNAL_SHUTDOWN, MID_INTERNAL_SYNCFS,
+    MID_MOUNT, Mid, MountResp, SOCK_HEADER_LEN, SockHeader, Writer,
 };
 use std::io;
 use std::os::fd::{AsRawFd as _, OwnedFd, RawFd};
@@ -196,7 +197,12 @@ fn dispatch_rpc<C: RpcConnection>(
 ) -> (Mid, Vec<u8>, Vec<OwnedFd>) {
     match mid {
         // Private host↔guest opcodes are never accepted from untrusted Sentry clients.
-        MID_INTERNAL_FIEMAP | MID_INTERNAL_SHUTDOWN | MID_INTERNAL_SYNCFS => {
+        MID_INTERNAL_FIEMAP
+        | MID_INTERNAL_SHUTDOWN
+        | MID_INTERNAL_SYNCFS
+        | MID_INTERNAL_SHM_INIT
+        | MID_INTERNAL_PREAD_SHM
+        | MID_INTERNAL_PWRITE_SHM => {
             let (m, b) = encode_error(libc::EOPNOTSUPP);
             (m, b, Vec::new())
         }
@@ -644,6 +650,46 @@ mod bounds {
                 let expected = if payload_len <= limit {Ok(header)} else {Err(Some(libc::EMSGSIZE))};
                 prop_assert_eq!(got, expected);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct PanicChannel;
+    impl RpcChannel for PanicChannel {
+        fn call(&mut self, mid: Mid, _payload: &[u8]) -> io::Result<(Mid, Vec<u8>)> {
+            panic!("internal mid {mid:#x} must never be forwarded to guest");
+        }
+    }
+
+    struct PanicConn;
+    impl RpcConnection for PanicConn {
+        type Channel = PanicChannel;
+        fn open_channel(&self) -> io::Result<Self::Channel> {
+            Ok(PanicChannel)
+        }
+    }
+
+    #[test]
+    fn dispatch_rpc_refuses_all_internal_mids_from_untrusted_sentry() {
+        let mgr = Arc::new(ChannelManager::new(Arc::new(PanicConn)).unwrap());
+        let mut ch = PanicChannel;
+        for internal_mid in [
+            MID_INTERNAL_FIEMAP,
+            MID_INTERNAL_SHUTDOWN,
+            MID_INTERNAL_SYNCFS,
+            MID_INTERNAL_SHM_INIT,
+            MID_INTERNAL_PREAD_SHM,
+            MID_INTERNAL_PWRITE_SHM,
+        ] {
+            let (resp_mid, body, fds) = dispatch_rpc(internal_mid, &[], &mut ch, &mgr);
+            assert_eq!(resp_mid, MID_ERROR, "mid {internal_mid:#x} must fail");
+            assert!(fds.is_empty());
+            let err = ErrorResp::decode(&mut Cursor::new(&body)).unwrap();
+            assert_eq!(err.errno, libc::EOPNOTSUPP as u32);
         }
     }
 }
