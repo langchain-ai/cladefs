@@ -1,7 +1,7 @@
 [submodule "vendor/firecracker"]
 	path = vendor/firecracker
 	url = https://github.com/semistrict/firecracker.git
-	branch = cladefs-v1.18.0-r9
+	branch = cladefs-v1.18.0-r9-large-disks
 [submodule "vendor/unkernel"]
 	path = gpl/unkernel
 	url = https://github.com/semistrict/unkernel.git

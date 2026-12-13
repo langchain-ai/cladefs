@@ -174,6 +174,7 @@ static void vext_window_unmake(void *data)
 
 	for_each_set_bit(part, window->made_parts, window->nr_parts)
 		memunmap_pages(&window->parts[part]);
+	kvfree(window->parts);
 }
 
 /*
@@ -194,9 +195,14 @@ static int vext_map_window_dax(struct device *dev, struct vext_window *window,
 	window->direct_addr = __va(region->addr);
 	window->nid = dev_to_node(dev);
 	window->nr_parts = vext_window_part(window, region->len - 1) + 1;
-	window->parts = devm_kcalloc(dev, window->nr_parts, sizeof(*window->parts), GFP_KERNEL);
 	window->made_parts = devm_bitmap_zalloc(dev, window->nr_parts, GFP_KERNEL);
-	if (!window->parts || !window->made_parts)
+	if (!window->made_parts)
+		return -ENOMEM;
+	/* A 10 TiB disk needs 81920 descriptors on x86, more than kmalloc can hold.
+	 * Each pgmap needs a stable address, but the array may span discontiguous pages.
+	 */
+	window->parts = kvcalloc(window->nr_parts, sizeof(*window->parts), GFP_KERNEL);
+	if (!window->parts)
 		return -ENOMEM;
 	mutex_init(&window->lock);
 	for (part = 0; part < window->nr_parts; part++) {

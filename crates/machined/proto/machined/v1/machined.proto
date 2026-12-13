@@ -112,8 +112,8 @@ message MachineSpec {
   // The caller's own labels, kept and returned as they are: at most 32, each key 1 to 63 bytes
   // and value at most 256 bytes.
   map<string, string> labels = 7;
-  // The size of its root's DAX window, a multiple of 2 MiB up to 512 GiB on Linux (Firecracker)
-  // or 64 GiB on macOS (libmachine/HVF), through which the guest accesses its `F_DISK` XFS root
+  // The size of its root's DAX window, a multiple of 2 MiB subject to the combined Linux limit
+  // in ExtraDisk or up to 64 GiB on macOS. The guest accesses its `F_DISK` XFS root
   // block device (`/dev/vext0`) from the daemon's extent cache, shared by every machine on the
   // host: 0 infers the window from the root cell's capacity on Linux and selects the default
   // 64 GiB sparse window reservation on macOS; any non-zero value must be at least the root disk's
@@ -183,7 +183,9 @@ message ExtraDisk {
   // Size of this disk's DAX window in bytes, a multiple of 2 MiB, or 0 for automatic sizing:
   // - On Linux (Firecracker): 0 infers the window from the cell's capacity (rounded up to 2 MiB);
   //   any non-zero value must be at least the cell's logical size. The sum of `root` and all
-  //   `extra_disks` DAX windows must fit within Firecracker's 512 GiB 64-bit MMIO aperture.
+  //   `extra_disks` DAX windows is limited to 512 GiB on arm64 and 15.5 TiB on x86_64.
+  //   On x86_64 the guest CPU must address all windows starting at 512 GiB. The portable
+  //   x86-64-v2 and x86-64-v3 templates expose 42 physical address bits, allowing 3.5 TiB.
   // - On macOS (`libmachine`/HVF): 0 selects the largest power-of-two sparse PCI BAR (up to
   //   64 GiB) such that `root` and all `extra_disks` fit within arm64's 256 GiB 64-bit PCI BAR
   //   aperture; any non-zero value must be at most 64 GiB and fit with natural power-of-two BAR

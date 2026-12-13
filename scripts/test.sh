@@ -342,12 +342,12 @@ if part firecracker; then
                 CLADEFSD_BUCKET=memory:///vmm CLADEFSD_TOKEN=1 \
                     bazel_run_filtered_tests --sequential '.' //vendor:vmm_test
             else
+                # Exercise pmem slot teardown and restore address checks alongside PCI.
+                kvm_regex='(transport::pci::|device_manager::(pci_mngr|persist)::|pmem::|builder::tests::test_(pmem_|restore_rejects_pmem))'
                 tap=/sys/class/net/hostname/owner
                 if (( EUID != 0 )) && ! [[ -r $tap && $(< "$tap") == "$EUID" ]]; then
-                    kvm_regex='^(?!.*::test_device_manager_persistence$).*(transport::pci::|device_manager::(pci_mngr|persist)::)'
+                    kvm_regex='^(?!.*::test_device_manager_persistence$).*'"$kvm_regex"
                     echo "scripts/test.sh: the VMM's persistence tests open the tap device hostname, which needs root or one of this user's (ip tuntap add dev hostname mode tap user $(id -un)), and are left out" >&2
-                else
-                    kvm_regex='(transport::pci::|device_manager::(pci_mngr|persist)::)'
                 fi
                 bazel_run_filtered_tests --sequential "$kvm_regex" //vendor:vmm_test
             fi

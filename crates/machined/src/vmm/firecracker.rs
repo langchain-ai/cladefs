@@ -2426,7 +2426,7 @@ fn validate_restored_vm_config(
         .collect();
 
     // Require pmem to contain only backend-served DAX windows for authorized devices (no host
-    // backing file `path_on_host`, no extra pmem devices, and combined size <= 512 GiB).
+    // backing file `path_on_host`, no extra pmem devices, and combined size within the pmem aperture).
     let mut pmem_sizes: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
     let mut total_pmem_bytes: u64 = 0;
     if let Some(pmem_val) = vm_cfg.get("pmem")

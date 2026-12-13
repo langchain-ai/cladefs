@@ -171,6 +171,9 @@ pub fn test_cases() -> Vec<TestCase> {
     vec![
         TestCase::new("dax-disk", &[Tag::E2e, Tag::Nightly], Box::new(TestDaxDisk::Ext4)),
         TestCase::new("dax-disk-sparse", &[Tag::E2e, Tag::Nightly], Box::new(TestDaxDisk::Sparse)),
+        // Require x86 KVM with at least 44 guest physical address bits and 4 GiB guest RAM.
+        TestCase::new("dax-disk-sparse-10t", &[Tag::Manual], Box::new(TestDaxDisk::LargeSparse)),
+        TestCase::new("dax-disk-xfs-10t", &[Tag::Manual], Box::new(TestDaxDisk::LargeXfs)),
         TestCase::new(
             "dax-disk-profile-16g",
             &[Tag::Manual],
