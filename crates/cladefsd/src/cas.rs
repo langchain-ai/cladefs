@@ -49,6 +49,15 @@ pub fn sha256(bytes: &[u8]) -> [u8; 32] {
     format::sha256(bytes)
 }
 
+#[doc(hidden)]
+pub mod fuzz_hooks {
+    pub use super::format::{
+        AC_MAGIC, ActionResult, Corrupt, ENTRY, Encoding, HEADER, Listed, MANIFEST_MAGIC, MAX_BLOB,
+        MAX_PACK, Output, PACK_MAGIC, Record, SHA_LEN, Sha, Stored, TRAILER, Table, VERSION, civil,
+        crc, date, decode_manifest, encode_manifest, is_pack_key, pack_bytes, scan_with, sha256,
+    };
+}
+
 use crate::Daemon;
 use bucket_cell::host_disk::HostDisk;
 use bucket_cell::object_bucket::ObjectBucket;

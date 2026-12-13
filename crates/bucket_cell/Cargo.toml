@@ -18,6 +18,10 @@ required-features = ["full"]
 name = "gc_explain"
 required-features = ["full"]
 
+[[test]]
+name = "fuzz_bucket_cell"
+required-features = ["full", "testing"]
+
 [dependencies]
 formats.workspace = true
 cladefs_config = { workspace = true, optional = true }
@@ -88,6 +92,7 @@ extent_frame = { path = "../extent_frame", features = ["testing"] }
 extent_keys = { workspace = true, features = ["testing"] }
 madsim = "=0.2.34"
 node_local.workspace = true
+fuzz_engine.workspace = true
 
 [lints]
 workspace = true

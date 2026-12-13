@@ -114,6 +114,19 @@ build:madsim --@rules_rust//rust/settings:per_crate_rustc_flag=@-Copt-level=3
 # Alias kept for compatibility with existing scripts/docs.
 build:sim-madsim --config=madsim
 
+# Bazel-native coverage-guided fuzzing (LLVM SanCov 8-bit counters + CmpLog on stable rustc).
+# Keeps debug assertions, overflow checks, frame pointers, and line tables enabled so invariant
+# violations and integer overflows trap immediately with readable backtraces.
+build:fuzz -c opt
+build:fuzz --strip=never
+build:fuzz --//tools/bazel:fuzz=true
+build:fuzz --@rules_rust//rust/settings:extra_rustc_flags=-Cdebuginfo=1,-Cstrip=none,-Cpanic=unwind,-Cdebug-assertions=yes,-Coverflow-checks=yes,-Cforce-frame-pointers=yes
+build:fuzz --@rules_rust//rust/settings:per_crate_rustc_flag=@-Copt-level=3
+
+# Coverage-guided madsim fuzzing (deterministic full-stack simulation + LLVM SanCov + CmpLog).
+build:madsim-fuzz --config=madsim
+build:madsim-fuzz --//tools/bazel:fuzz=true
+
 # Guest Linux kernel build (uses host rustup nightly-2026-10-12 + rust-src + kbuild toolchain).
 build:guest-kernel --action_env=CARGO_HOME
 build:guest-kernel --action_env=RUSTUP_HOME

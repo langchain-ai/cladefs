@@ -6,6 +6,7 @@ load("@crates//:defs.bzl", "aliases", "all_crate_deps")
 load(
     "//tools/bazel:rust.bzl",
     "cladefs_rust_binary",
+    "cladefs_rust_fuzz_test",
     "cladefs_rust_library",
     "cladefs_rust_shared_library",
     "cladefs_rust_test",
@@ -84,4 +85,15 @@ cladefs_rust_test(
     crate = ":cladefs_fskit",
     proc_macro_deps = all_crate_deps(proc_macro_dev = True),
     deps = all_crate_deps(normal_dev = True),
+)
+
+cladefs_rust_fuzz_test(
+    name = "cladefs_fskit_fuzz_test",
+    srcs = ["tests/fuzz_fskit.rs"],
+    aliases = with_madsim_tokio(aliases()),
+    compile_data = _COMPILE_DATA,
+    deps = [
+        ":cladefs_fskit",
+        "//crates/cladefs_lisafs_guest",
+    ],
 )

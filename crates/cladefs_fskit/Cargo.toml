@@ -38,6 +38,7 @@ url.workspace = true
 v8_wasm.workspace = true
 
 [dev-dependencies]
+fuzz_engine.workspace = true
 
 [lints]
 workspace = true

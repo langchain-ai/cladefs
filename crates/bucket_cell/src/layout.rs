@@ -2814,7 +2814,10 @@ impl Record {
     /// bytes ending with the first ones name none. Nothing may follow.
     #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     fn decode_v39_fields(bytes: &[u8]) -> Result<Self, crate::Error> {
-        let options = bincode::DefaultOptions::new().with_fixint_encoding().allow_trailing_bytes();
+        let options = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .with_limit(bytes.len() as u64)
+            .allow_trailing_bytes();
         // A reader of a slice, which a read moves past what it read.
         let mut rest = bytes;
         let first: v39_first::Record = options
@@ -3609,7 +3612,10 @@ pub fn encode<T: Serialize>(value: &T) -> Vec<u8> {
 /// Decodes a bincode-encoded bucket object, refusing trailing bytes (doc-28, board 10038).
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, crate::Error> {
-    let options = bincode::DefaultOptions::new().with_fixint_encoding().reject_trailing_bytes();
+    let options = bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .with_limit(bytes.len() as u64)
+        .reject_trailing_bytes();
     options.deserialize(bytes).map_err(|error| crate::Error::Corrupt(error.to_string()))
 }
 

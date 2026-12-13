@@ -1601,7 +1601,7 @@ async fn held(local: &Arc<local_cell::Host>, entry: &Entry) -> Result<bool, Erro
 
 /// `value` as a file of the host's ephemeral cells' directory holds it: its version's line, then
 /// its JSON.
-fn encode(value: &impl Serialize) -> Result<Vec<u8>, Error> {
+pub fn encode(value: &impl Serialize) -> Result<Vec<u8>, Error> {
     let mut bytes = format!("{HEADER}{}\n", FORMAT.current).into_bytes();
     serde_json::to_writer(&mut bytes, value)?;
     Ok(bytes)
@@ -1725,9 +1725,8 @@ fn parse_header_version(found: &[u8]) -> Result<u32, Error> {
 /// names no version of [`FORMAT`] ([`Format`]), one this build doesn't read
 /// ([`formats::Refused`]), or if it is not whole (board 8461). Its bytes are untrusted (AGENTS.md,
 /// Trust boundaries): split once, the version's digits alone parsed.
-#[cfg(test)]
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Error> {
+pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Error> {
     let mut lines = bytes.splitn(2, |&byte| byte == b'\n');
     let found = lines.next().unwrap_or_default();
     let version = parse_header_version(found)?;

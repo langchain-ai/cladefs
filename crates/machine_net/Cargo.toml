@@ -15,5 +15,12 @@ thiserror.workspace = true
 [features]
 fuzzing = []
 
+[[test]]
+name = "fuzz_machine_net"
+required-features = ["fuzzing"]
+
+[dev-dependencies]
+fuzz_engine.workspace = true
+
 [lints]
 workspace = true

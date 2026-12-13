@@ -21,6 +21,10 @@ on:
         description: "cladefsd's compromised VM process too"
         type: boolean
         default: true
+      fuzz:
+        description: "deep SanCov+CmpLog and Go coverage-guided fuzzing"
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -125,4 +129,74 @@ jobs:
         if: always()
         with:
           name: cladefsd-soak
+          path: hunt
+
+  # Deep nightly coverage-guided fuzzing across all Tier 1/2/3 Bazel SanCov+CmpLog fuzz targets,
+  # coverage-guided madsim, and Go native `go test -fuzz` targets.
+  fuzz:
+    name: coverage-guided fuzz
+    if: github.event_name == 'schedule' || inputs.fuzz
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install lld for Bazel fuzz links
+        uses: ./.github/actions/apt-install
+        with:
+          packages: lld
+      - name: Bazel
+        uses: ./.github/actions/bazel
+        with:
+          cache-key: hunt-fuzz
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache-dependency-path: go/go.sum
+      - name: Run Bazel SanCov+CmpLog fuzz suites (30s per harness)
+        run: |
+          mkdir -p hunt/fuzz-artifacts
+          seed=$(( $(date -u +%Y%m%d) * 1000 + GITHUB_RUN_NUMBER ))
+          echo "fuzz seed: $seed"
+          status=0
+          bazel test --keep_going --config=fuzz --test_output=all --test_arg=--nocapture \
+            --test_env="CLADEFS_FUZZ_SECS=30" \
+            --test_env="CLADEFS_FUZZ_SEED=$seed" \
+            --test_env="CLADEFS_FUZZ_ARTIFACT_DIR=$PWD/hunt/fuzz-artifacts" \
+            //:fuzz_tests > hunt/fuzz.log 2>&1 || status=$?
+          bazel test --keep_going --config=madsim-fuzz --test_output=all --test_arg=--nocapture \
+            --test_env="CLADEFS_FUZZ_SECS=30" \
+            --test_env="CLADEFS_FUZZ_SEED=$seed" \
+            --test_env="CLADEFS_FUZZ_ARTIFACT_DIR=$PWD/hunt/fuzz-artifacts" \
+            //:madsim_fuzz_tests >> hunt/fuzz.log 2>&1 || status=$?
+          {
+            echo "### Coverage-guided fuzzing (seed=$seed)"
+            echo '```'
+            grep -E '^fuzz\[|FUZZ CRASH|PASSED|FAILED' hunt/fuzz.log || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat hunt/fuzz.log | tail -n 120
+          exit "$status"
+      - name: Run Go native coverage-guided fuzzers (15s each)
+        run: |
+          status=0
+          (
+            cd go
+            for pair in \
+              "./cladefsd/v1:^FuzzWithErrnoInterceptor$" \
+              "./cladefsd/v1:^FuzzLocalErrnoMapping$" \
+              "./cladefsd/v1:^FuzzCladefsdProtoWire$" \
+              "./cas/v1:^FuzzCasProtoWire$" \
+              "./machined/v1:^FuzzMachinedProtoWire$"; do
+              pkg="${pair%%:*}"
+              fn="${pair#*:}"
+              go test -run=^$ -fuzz="$fn" -fuzztime=15s "$pkg" || status=$?
+            done
+            exit "$status"
+          ) > hunt/go-fuzz.log 2>&1 || status=$?
+          cat hunt/go-fuzz.log
+          exit "$status"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: fuzz-hunt
           path: hunt

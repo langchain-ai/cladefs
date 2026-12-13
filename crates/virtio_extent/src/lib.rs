@@ -57,7 +57,9 @@ pub use cladefs::extent_requests::{
 };
 #[cfg(target_os = "linux")]
 pub use window::dax_window_at;
-pub use window::{DaxWindowError, PmemWindow, PrefaultGuestMemory, WindowVm};
+pub use window::{
+    DaxWindowError, PmemWindow, PrefaultGuestMemory, WindowVm, validate_window_placement,
+};
 #[cfg(not(target_os = "linux"))]
 pub use window::{is_window, window_fault, window_fault_until};
 

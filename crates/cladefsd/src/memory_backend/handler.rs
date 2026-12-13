@@ -1925,12 +1925,11 @@ enum CommitQueueControl {
 }
 
 /// One validated, non-pmem guest RAM span for lock-free GPA->HVA translation on `CommitVqWorker`.
-#[cfg(target_os = "linux")]
 #[derive(Clone, Copy)]
-struct RamSpan {
-    gpa: u64,
-    hva: u64,
-    len: u64,
+pub(super) struct RamSpan {
+    pub(super) gpa: u64,
+    pub(super) hva: u64,
+    pub(super) len: u64,
 }
 
 /// Snapshot of an attached disk's fast-path commit state shared between `Vm` and `CommitVqWorker`.
@@ -15706,9 +15705,8 @@ fn validate_and_prepare_eventfd(fd: &File, label: &str) -> Result<(), String> {
 
 /// Translates `[gpa, gpa + len)` within validated non-pmem guest RAM spans into a host virtual
 /// address (checked arithmetic, no wrap or split across regions).
-#[cfg(target_os = "linux")]
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-fn translate_ram_gpa(spans: &[RamSpan], gpa: u64, len: u64) -> Option<u64> {
+pub(super) fn translate_ram_gpa(spans: &[RamSpan], gpa: u64, len: u64) -> Option<u64> {
     if len == 0 {
         return None;
     }
@@ -17085,19 +17083,21 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
     }
 }
 
-#[cfg(target_os = "linux")]
-struct VqCommitChain {
-    out_descs: Vec<(u64, usize)>,
-    out_total: usize,
-    resp_gpa: u64,
+pub(super) struct VqCommitChain {
+    pub(super) out_descs: Vec<(u64, usize)>,
+    pub(super) out_total: usize,
+    pub(super) resp_gpa: u64,
 }
 
 /// Walks and validates one Virtio 1.0 split-virtqueue descriptor chain for a direct `F_DISK`
 /// `COMMIT_DIRTY` request (`F_COMMIT_VQ`). Untrusted guest descriptor table: checked arithmetic
 /// and slice indexing only.
-#[cfg(target_os = "linux")]
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-fn parse_vq_commit_chain(desc_bytes: &[u8], size: u16, head: u16) -> Result<VqCommitChain, Errno> {
+pub(super) fn parse_vq_commit_chain(
+    desc_bytes: &[u8],
+    size: u16,
+    head: u16,
+) -> Result<VqCommitChain, Errno> {
     const VRING_DESC_F_NEXT: u16 = 1;
     const VRING_DESC_F_WRITE: u16 = 2;
     const ALLOWED_DESC_FLAGS: u16 = VRING_DESC_F_NEXT | VRING_DESC_F_WRITE;
@@ -17166,9 +17166,8 @@ fn parse_vq_commit_chain(desc_bytes: &[u8], size: u16, head: u16) -> Result<VqCo
 /// Validates and decodes an untrusted `F_COMMIT_VQ` OUT payload (`VqCommitReq` + `nr_runs`
 /// `DirtyRun` entries) into `out_runs`, matching the vsock stream decoder's trust-boundary checks
 /// (`len > 0`, host-page alignment, no overflow, and `end <= disk_size`).
-#[cfg(target_os = "linux")]
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-fn parse_vq_commit_req(
+pub(super) fn parse_vq_commit_req(
     bytes: &[u8],
     disk_size: u64,
     ps: u64,
@@ -17240,8 +17239,7 @@ fn rewrite(blocks: &BlockDevice, range: Range<u64>) -> Result<(), String> {
 /// Sorts, coalesces, clamps to `0..disk_size`, and subtracts `lazy_ranges` from `raw_runs` +
 /// `extra_pages` so a hostile guest naming untouched `Entry::Lazy` ranges cannot trigger
 /// page-ins during `commit_disk`.
-#[cfg(target_os = "linux")]
-fn normalize_guest_dirty_runs(
+pub(super) fn normalize_guest_dirty_runs(
     mut raw_runs: Vec<Range<u64>>,
     extra_pages: &BTreeSet<u64>,
     lazy_ranges: &[Range<u64>],
@@ -17296,8 +17294,7 @@ fn normalize_guest_dirty_runs(
 
 /// Merges sorted non-overlapping `runs` and sorted `extra_pages` into coalesced runs clamped
 /// to `0..disk_size`.
-#[cfg(target_os = "linux")]
-fn merge_dirty_runs(
+pub(super) fn merge_dirty_runs(
     runs: &[Range<u64>],
     extra_pages: &BTreeSet<u64>,
     disk_size: u64,
@@ -17328,7 +17325,7 @@ fn merge_dirty_runs(
                     push(out, kr.start, kr.end);
                 } else {
                     let ep = ei.next().unwrap();
-                    push(out, ep, ep + ps);
+                    push(out, ep, ep.saturating_add(ps));
                 }
             }
             (Some(_), None) => {
@@ -17337,7 +17334,7 @@ fn merge_dirty_runs(
             }
             (None, Some(_)) => {
                 let ep = ei.next().unwrap();
-                push(out, ep, ep + ps);
+                push(out, ep, ep.saturating_add(ps));
             }
             (None, None) => break,
         }

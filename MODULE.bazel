@@ -166,6 +166,7 @@ _MEMBER_MANIFESTS = [
     "//crates/fault_injection:Cargo.toml",
     "//crates/formats:Cargo.toml",
     "//crates/formats_macros:Cargo.toml",
+    "//crates/fuzz_engine:Cargo.toml",
     "//crates/gc_wasm:Cargo.toml",
     "//crates/gcs_proto:Cargo.toml",
     "//crates/host_fs:Cargo.toml",

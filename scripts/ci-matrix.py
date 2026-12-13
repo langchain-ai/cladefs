@@ -135,6 +135,7 @@ def linux_entry(name, parts, **overrides):
         "madsim_seeds": 20,
         "madsim_searches": 0,
         "madsim_shard": "",
+        "fuzz_secs": "",
     }
     entry.update(overrides)
     return entry
@@ -204,6 +205,12 @@ def compute(event, files):
             "clippy",
             cache_key="clippy-extra",
             clippy_part="extra",
+        ))
+        linux.append(linux_entry(
+            "fuzz",
+            "fuzz",
+            cache_key="fuzz",
+            fuzz_secs="5" if full else "2",
         ))
 
     if full:

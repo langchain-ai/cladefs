@@ -38,6 +38,7 @@ cladefs_core = { workspace = true, features = ["testing", "tests-kms"] }
 cladefs_wire = { path = ".", features = ["failpoints", "testing", "tests-kms"] }
 proptest.workspace = true
 tempfile.workspace = true
+fuzz_engine.workspace = true
 
 [lints]
 workspace = true

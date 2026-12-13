@@ -44,3 +44,66 @@ pub use handler::{
 };
 pub(crate) use handler::{LiveBackendHandle, LiveBackends};
 pub use window::{Window, Windows};
+
+#[doc(hidden)]
+pub mod fuzz_hooks {
+    use super::{handler, window};
+    use cladefs_core::Errno;
+    use std::collections::BTreeSet;
+    use std::ops::Range;
+
+    pub fn parse_fdinfo_pid(fdinfo: &str) -> std::io::Result<libc::pid_t> {
+        window::parse_fdinfo_pid(fdinfo)
+    }
+
+    pub fn parse_proc_stat_starttime(
+        stat: &[u8],
+        expected_pid: libc::pid_t,
+    ) -> std::io::Result<u64> {
+        window::parse_proc_stat_starttime(stat, expected_pid)
+    }
+
+    pub fn translate_ram_gpa(spans: &[(u64, u64, u64)], gpa: u64, len: u64) -> Option<u64> {
+        let spans: Vec<handler::RamSpan> =
+            spans.iter().map(|&(gpa, hva, len)| handler::RamSpan { gpa, hva, len }).collect();
+        handler::translate_ram_gpa(&spans, gpa, len)
+    }
+
+    pub fn parse_vq_commit_chain(
+        desc_bytes: &[u8],
+        size: u16,
+        head: u16,
+    ) -> Result<(usize, usize, u64), Errno> {
+        let chain = handler::parse_vq_commit_chain(desc_bytes, size, head)?;
+        Ok((chain.out_descs.len(), chain.out_total, chain.resp_gpa))
+    }
+
+    pub fn parse_vq_commit_req(
+        bytes: &[u8],
+        disk_size: u64,
+        ps: u64,
+    ) -> Result<Vec<Range<u64>>, Errno> {
+        let mut out = Vec::new();
+        handler::parse_vq_commit_req(bytes, disk_size, ps, &mut out)?;
+        Ok(out)
+    }
+
+    pub fn normalize_guest_dirty_runs(
+        raw_runs: Vec<Range<u64>>,
+        extra_pages: &BTreeSet<u64>,
+        lazy_ranges: &[Range<u64>],
+        disk_size: u64,
+        ps: u64,
+    ) -> Vec<Range<u64>> {
+        let mut out = Vec::new();
+        handler::normalize_guest_dirty_runs(
+            raw_runs,
+            extra_pages,
+            lazy_ranges,
+            disk_size,
+            ps,
+            &mut out,
+        );
+        out
+    }
+}

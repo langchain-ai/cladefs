@@ -16,4 +16,5 @@ thiserror = { workspace = true }
 v8_wasm = { path = "../v8_wasm" }
 
 [dev-dependencies]
+fuzz_engine.workspace = true
 proptest.workspace = true

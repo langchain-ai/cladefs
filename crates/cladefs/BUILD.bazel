@@ -4,7 +4,13 @@
 
 load("@crates//:defs.bzl", "all_crate_deps")
 load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
-load("//tools/bazel:rust.bzl", "cladefs_rust_binary", "cladefs_rust_library", "cladefs_rust_test")
+load(
+    "//tools/bazel:rust.bzl",
+    "cladefs_rust_binary",
+    "cladefs_rust_fuzz_test",
+    "cladefs_rust_library",
+    "cladefs_rust_test",
+)
 
 package(default_visibility = ["//visibility:public"])
 
@@ -190,6 +196,28 @@ cladefs_rust_test(
     deps = _TEST_BIN_DEPS + [
         "//crates/host_fs",
         "//crates/node_local",
+    ] + all_crate_deps(normal_dev = True),
+)
+
+cladefs_rust_fuzz_test(
+    name = "madsim_fuzz_test",
+    srcs = ["tests/madsim_fuzz.rs"],
+    crate_root = "tests/madsim_fuzz.rs",
+    aliases = _CLADEFS_ALIASES,
+    data = [":peer_tls_testdata"],
+    proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
+    tags = ["madsim", "fuzz"],
+    target_compatible_with = select({
+        "//tools/bazel:madsim_enabled": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    timeout = "moderate",
+    deps = [":cladefs_for_test"] + _TEST_INTERNAL_DEPS + [
+        "//crates/host_fs",
+        "//crates/node_local",
+        "@crates//:log",
+        "@crates//:madsim-tokio",
+        "@crates//:tonic",
     ] + all_crate_deps(normal_dev = True),
 )
 

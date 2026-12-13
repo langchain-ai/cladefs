@@ -223,6 +223,12 @@ impl std::fmt::Debug for WindowMemory {
     }
 }
 
+/// Validates a DAX window length `len` and optional guest placement `at` before any side effects
+/// (board 14716).
+pub fn validate_window_placement(len: u64, at: Option<u64>) -> Result<(), DaxWindowError> {
+    WindowMemory::validate_placement(len, at)
+}
+
 impl WindowMemory {
     /// Validates `len` and optional guest placement `at` before any side effects (board 14716).
     pub(crate) fn validate_placement(len: u64, at: Option<u64>) -> Result<(), DaxWindowError> {

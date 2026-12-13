@@ -113,7 +113,7 @@ pub trait BlockDisk: Send + Sync {
     }
 }
 
-pub(crate) struct BlockHost {
+pub struct BlockHost {
     disks: Vec<Box<dyn BlockDisk>>,
 }
 
@@ -125,13 +125,13 @@ struct ValidSeg {
 }
 
 impl BlockHost {
-    pub(crate) fn new(mut disks: Vec<Box<dyn BlockDisk>>) -> Self {
+    pub fn new(mut disks: Vec<Box<dyn BlockDisk>>) -> Self {
         disks.truncate(MAX_DEVS);
         Self { disks }
     }
 
     /// `wasm_driver_block_info(dev, info_ptr) -> i32`
-    pub(crate) fn driver_info(&self, ram: &RamSlice, dev: u32, info_ptr: usize) -> i32 {
+    pub fn driver_info(&self, ram: &RamSlice, dev: u32, info_ptr: usize) -> i32 {
         let Some(disk) = self.disks.get(dev as usize) else {
             return -ENODEV;
         };
@@ -230,7 +230,7 @@ impl BlockHost {
     }
 
     /// `wasm_driver_block_submit(req_ptr) -> i32` (0 = completed synchronously, <0 = -errno).
-    pub(crate) fn driver_submit(&self, ram: &mut RamSlice, req_ptr: usize) -> i32 {
+    pub fn driver_submit(&self, ram: &mut RamSlice, req_ptr: usize) -> i32 {
         let (Some(op_ptr), Some(sec_ptr), Some(bytes_ptr), Some(nr_ptr)) = (
             req_ptr.checked_add(4),
             req_ptr.checked_add(8),

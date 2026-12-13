@@ -40,6 +40,7 @@ bucket_cell = { workspace = true, features = ["testing"] }
 cladefs_core = { workspace = true, features = ["failpoints", "testing", "tests-kms"] }
 cladefs_fs = { path = ".", features = ["failpoints", "testing", "tests-kms"] }
 extent_keys = { workspace = true, features = ["testing"] }
+fuzz_engine.workspace = true
 local_cell = { workspace = true, features = ["testing"] }
 object_store.workspace = true
 proptest.workspace = true

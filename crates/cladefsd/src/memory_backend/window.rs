@@ -431,9 +431,8 @@ fn pidfd_live(pidfd: BorrowedFd<'_>) -> std::io::Result<bool> {
 }
 
 /// Parses the `Pid:` field of `/proc/self/fdinfo/<pidfd>`.
-#[cfg(target_os = "linux")]
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-fn parse_fdinfo_pid(fdinfo: &str) -> std::io::Result<libc::pid_t> {
+pub(super) fn parse_fdinfo_pid(fdinfo: &str) -> std::io::Result<libc::pid_t> {
     let raw = fdinfo
         .lines()
         .find_map(|line| line.strip_prefix("Pid:"))
@@ -449,9 +448,11 @@ fn parse_fdinfo_pid(fdinfo: &str) -> std::io::Result<libc::pid_t> {
 /// Linux emits field 2 (`comm`) as raw bytes inside `(...)`, which may contain non-UTF-8 bytes,
 /// spaces, newlines, or parentheses. Fields 1 and 3..52 are pure ASCII and never contain `')'`, so
 /// splitting on the last `b')'` skips `comm` without requiring it to be valid UTF-8.
-#[cfg(target_os = "linux")]
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-fn parse_proc_stat_starttime(stat: &[u8], expected_pid: libc::pid_t) -> std::io::Result<u64> {
+pub(super) fn parse_proc_stat_starttime(
+    stat: &[u8],
+    expected_pid: libc::pid_t,
+) -> std::io::Result<u64> {
     let close = stat
         .iter()
         .rposition(|&b| b == b')')

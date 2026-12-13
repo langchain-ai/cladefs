@@ -73,6 +73,46 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tonic::Status;
 
+#[doc(hidden)]
+pub mod fuzz_hooks {
+    use super::target;
+    use crate::peers;
+    use crate::peers::proto::{Formats, MigrateFileRequest, Range};
+    use std::path::{Path, PathBuf};
+
+    pub fn within(staged: &Path, path: &str) -> Option<PathBuf> {
+        target::within(staged, path)
+    }
+
+    pub fn cell_path_in_roots(roots: &[PathBuf], to: &str) -> Option<PathBuf> {
+        target::cell_path_in_roots(roots, to)
+    }
+
+    pub fn max_file_len(path: &str) -> u64 {
+        target::max_file_len(path)
+    }
+
+    pub fn is_segment(relative: &str) -> bool {
+        super::is_segment(relative)
+    }
+
+    pub fn gaps(data: &[(u64, u64)], len: u64) -> Vec<Range> {
+        super::gaps(data, len)
+    }
+
+    pub fn validate_file_request(staged: &Path, request: &MigrateFileRequest) -> Result<bool, ()> {
+        target::validate_file_request(staged, request).map(|dir| dir.is_some()).map_err(|_| ())
+    }
+
+    pub fn check_site(site: &str) -> Result<(), String> {
+        peers::check_site(site)
+    }
+
+    pub fn check_migration_formats(migration: u64, theirs: Option<Formats>) -> Result<(), ()> {
+        peers::check_migration_formats(migration, theirs).map_err(|_| ())
+    }
+}
+
 /// The marker of a cell given up to a migration, in its directory ([`Marker`]).
 pub(crate) const MARKER: &str = "migrating";
 
@@ -2733,7 +2773,7 @@ pub(super) mod target {
     }
 
     /// Checks `to` against any of the configured `CLADEFSD_EPHEMERAL_CELLS` JBOD roots.
-    fn cell_path_in_roots(roots: &[PathBuf], to: &str) -> Option<PathBuf> {
+    pub(super) fn cell_path_in_roots(roots: &[PathBuf], to: &str) -> Option<PathBuf> {
         roots.iter().find_map(|root| cell_path(root, to))
     }
 
@@ -3396,7 +3436,7 @@ pub(super) mod target {
 
     /// Per-file length limit for `path` in a migration staging directory, by its format role
     /// (board 9316).
-    fn max_file_len(path: &str) -> u64 {
+    pub(super) fn max_file_len(path: &str) -> u64 {
         if path == "local-checkpoint" {
             local_cell::MAX_LOCAL_CHECKPOINT_BYTES
         } else if path.starts_with("logs/") {
@@ -3415,17 +3455,15 @@ pub(super) mod target {
         }
     }
 
-    /// Writes the piece of a file `request` carries into `staging`, its migration's staging
-    /// directory: what it adds to the disk admitted by the disk governor first (board 8451),
-    /// `RESOURCE_EXHAUSTED` if it has no room, and counted in the directory's footprint as it is
-    /// written: its bytes, and the length it gives the file, holes and all. Refuses per-file and
-    /// total lengths past their protocol bounds where they enter (board 9316).
+    /// Validates the path, offset/length bounds, and hole ranges of a `MigrateFileRequest` before
+    /// touching disk (AGENTS.md, Trust boundaries). Returns `Ok(Some(dir))` for directory entries
+    /// and `Ok(None)` for regular files.
     #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-    fn write(staging: &local_cell::HostDir, request: MigrateFileRequest) -> Result<(), Status> {
-        use local_cell::{Dir as _, File as _};
-        fail::fail_point!("migration::writing");
-        let MigrateFileRequest { migration, path, offset, bytes, len, holes } = request;
-        let staged = staging.path();
+    pub(super) fn validate_file_request<'a>(
+        staged: &Path,
+        request: &'a MigrateFileRequest,
+    ) -> Result<Option<&'a str>, Status> {
+        let MigrateFileRequest { path, offset, bytes, len, holes, .. } = request;
         if path
             .split('/')
             .next()
@@ -3439,20 +3477,20 @@ pub(super) mod target {
         let left = || Status::invalid_argument(format!("{path:?} leaves the cell"));
         if let Some(dir) = path.strip_suffix('/') {
             within(staged, dir).ok_or_else(left)?;
-            if offset != 0 || len != 0 || !bytes.is_empty() || !holes.is_empty() {
+            if *offset != 0 || *len != 0 || !bytes.is_empty() || !holes.is_empty() {
                 return Err(Status::invalid_argument(format!("{path:?}: directory has file data")));
             }
-            return made_dirs(staging, dir).map_err(|err| status(&path, err));
+            return Ok(Some(dir));
         }
-        within(staged, &path).ok_or_else(left)?;
-        let limit = max_file_len(&path);
+        within(staged, path).ok_or_else(left)?;
+        let limit = max_file_len(path);
         // Direct writes, including the last byte of a sparse file, round up to DIRECT_BLOCK.
         let end = offset.checked_add(bytes.len() as u64);
-        let valid_len = len <= limit
+        let valid_len = *len <= limit
             && len
                 .checked_next_multiple_of(bucket_cell::direct::DIRECT_BLOCK)
                 .is_some_and(|end| end <= i64::MAX as u64);
-        if !valid_len || bytes.len() > PIECE || end.is_none_or(|end| end > len) {
+        if !valid_len || bytes.len() > PIECE || end.is_none_or(|end| end > *len) {
             return Err(Status::invalid_argument(format!(
                 "{path:?}: offset {offset} or len {len} out of range (limit {limit})"
             )));
@@ -3461,14 +3499,31 @@ pub(super) mod target {
             return Err(Status::invalid_argument(format!("{path:?}: too many holes")));
         }
         // Validate the whole list before making directories, changing bytes, or punching a hole.
-        for hole in &holes {
-            if hole.len == 0 || hole.offset.checked_add(hole.len).is_none_or(|end| end > len) {
+        for hole in holes {
+            if hole.len == 0 || hole.offset.checked_add(hole.len).is_none_or(|end| end > *len) {
                 return Err(Status::invalid_argument(format!(
                     "{path:?}: hole at {} of length {} outside {len} bytes or empty",
                     hole.offset, hole.len
                 )));
             }
         }
+        Ok(None)
+    }
+
+    /// Writes the piece of a file `request` carries into `staging`, its migration's staging
+    /// directory: what it adds to the disk admitted by the disk governor first (board 8451),
+    /// `RESOURCE_EXHAUSTED` if it has no room, and counted in the directory's footprint as it is
+    /// written: its bytes, and the length it gives the file, holes and all. Refuses per-file and
+    /// total lengths past their protocol bounds where they enter (board 9316).
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    fn write(staging: &local_cell::HostDir, request: MigrateFileRequest) -> Result<(), Status> {
+        use local_cell::{Dir as _, File as _};
+        fail::fail_point!("migration::writing");
+        let staged = staging.path();
+        if let Some(dir) = validate_file_request(staged, &request)? {
+            return made_dirs(staging, dir).map_err(|err| status(&request.path, err));
+        }
+        let MigrateFileRequest { migration, path, offset, bytes, len, holes } = request;
         let failed = |err: std::io::Error| status(&path, err);
         if let Some((dir, _)) = path.rsplit_once('/') {
             made_dirs(staging, dir).map_err(failed)?;
@@ -4259,7 +4314,7 @@ pub(super) mod target {
     /// neither empty nor `.` nor `..`, joined by `/` (board 5374). A peer's paths are untrusted
     /// (AGENTS.md, Trust boundaries): an absolute one joined replaced `staged`, and one through
     /// `..` left it, which every use of a peer's path checks here, never by itself.
-    fn within(staged: &Path, path: &str) -> Option<PathBuf> {
+    pub(super) fn within(staged: &Path, path: &str) -> Option<PathBuf> {
         let normal = |name: &str| !matches!(name, "" | "." | "..");
         (!path.is_empty() && path.split('/').all(normal)).then(|| staged.join(path))
     }

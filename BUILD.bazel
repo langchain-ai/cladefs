@@ -112,3 +112,44 @@ test_suite(
     ],
     visibility = ["//visibility:public"],
 )
+
+# Bazel-native coverage-guided fuzz tests (run with `--config=fuzz` for LLVM SanCov + CmpLog,
+# or plain `bazel test` for fast seed replay + smoke mutations).
+test_suite(
+    name = "fuzz_tests",
+    tags = ["fuzz"],
+    tests = [
+        "//crates/block_device:block_device_fuzz_test",
+        "//crates/bucket_cell:bucket_cell_fuzz_test",
+        "//crates/cladefs_9p_guest:cladefs_9p_guest_fuzz_test",
+        "//crates/cladefs_core:cladefs_core_fuzz_test",
+        "//crates/cladefs_fs:cladefs_fs_fuzz_test",
+        "//crates/cladefs_fskit:cladefs_fskit_fuzz_test",
+        "//crates/cladefs_gofer:cladefs_gofer_fuzz_test",
+        "//crates/cladefs_lisafs_guest:cladefs_lisafs_guest_fuzz_test",
+        "//crates/cladefs_nfs_guest:cladefs_nfs_guest_fuzz_test",
+        "//crates/cladefs_wire:cladefs_wire_fuzz_test",
+        "//crates/cladefsd:cladefsd_fuzz_test",
+        "//crates/extent_frame:extent_frame_fuzz_test",
+        "//crates/formats:formats_fuzz_test",
+        "//crates/fuzz_engine:fuzz_engine_sancov_test",
+        "//crates/local_cell:local_cell_fuzz_test",
+        "//crates/machine_net:machine_net_fuzz_test",
+        "//crates/unkernel_host:unkernel_host_fuzz_test",
+        "//crates/virtio_extent:virtio_extent_fuzz_test",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+# Coverage-guided madsim fuzz tests (run with `--config=madsim-fuzz`).
+test_suite(
+    name = "madsim_fuzz_tests",
+    tags = [
+        "fuzz",
+        "madsim",
+    ],
+    tests = [
+        "//crates/cladefs:madsim_fuzz_test",
+    ],
+    visibility = ["//visibility:public"],
+)

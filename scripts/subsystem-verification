@@ -158,6 +158,10 @@ crate formats_macros production
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_hosts_and_one_takes_the_others_cell
   lib.rs
 
+crate fuzz_engine harness
+fuzz //crates/fuzz_engine:fuzz_engine_sancov_test fuzz_engine/tests/sancov_integration.rs sancov_and_cmplog_solve_nested_magic_puzzle
+  alloc.rs cursor.rs engine.rs lib.rs mutator.rs sancov.rs
+
 crate gc_wasm production
 hostile //crates/gc_wasm:gc_wasm_test gc_wasm/src/lib.rs malformed_collection_arguments_cannot_select_a_partial_tenant_set
   lib.rs

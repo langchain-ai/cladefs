@@ -7,16 +7,28 @@ never panic, hang or allocate past what its input says.
 
 | Target | Input |
 | --- | --- |
-| `message` | a `Header`'s bytes, then its payload |
+| `fuzz_codec_messages` | a `Header`'s bytes, then its payload (`Request`, `Made`, `Told`, `Stage`, `Opened`, `Info`, `Forked`, `mappings`) |
+| `fuzz_memory_backend_json` | JSON frames for `memory_backend::FromVmm` and `memory_backend::ToVmm` |
+| `fuzz_memory_backend_private_runs` | `memory_backend::for_each_private_run` run-table parser |
 
-It needs nightly and cargo-fuzz (`MIT OR Apache-2.0`; libfuzzer-sys is `(MIT OR Apache-2.0) AND NCSA`):
+## Bazel-native coverage-guided fuzzing (recommended)
 
-    cargo install cargo-fuzz
-    cd crates/cladefs_wire
-    RUSTFLAGS="-Cforce-frame-pointers=yes" cargo +nightly fuzz run message
+All targets run natively through Bazel (`crates/cladefs_wire/tests/fuzz_wire.rs`, backed by
+`//crates/fuzz_engine` with `BoundedAlloc` heap limits):
 
-cargo-fuzz builds in release with RUSTFLAGS of its own, which replace .cargo/config.toml's:
-cladefs_core's build script refuses a release build without frame pointers. A panic, a hang or a
-large allocation stops it and leaves its input under `fuzz/artifacts`.
+    # Fast seed replay + smoke mutations (runs in ordinary CI):
+    bazel test //crates/cladefs_wire:cladefs_wire_fuzz_test
+
+    # Full LLVM SanCov 8-bit edge + CmpLog coverage-guided fuzzing:
+    bazel test --config=fuzz --test_output=all //crates/cladefs_wire:cladefs_wire_fuzz_test
+
+    # Longer campaign with a custom duration (seconds):
+    bazel test --config=fuzz --test_output=all \
+        --test_env=CLADEFS_FUZZ_SECS=60 \
+        //crates/cladefs_wire:cladefs_wire_fuzz_test
+
+## Legacy cargo-fuzz target
+
+The original `libfuzzer-sys` target (`fuzz/fuzz_targets/message.rs`) is retained for reference.
 
 First run (2026-11-28, 5 min, no findings): 3.1M inputs.

@@ -51,6 +51,12 @@ bool_flag(
     build_setting_default = False,
 )
 
+# Enables Bazel-native coverage-guided fuzzing (LLVM SanCov 8-bit counters + CmpLog, --config=fuzz).
+bool_flag(
+    name = "fuzz",
+    build_setting_default = False,
+)
+
 # Opt-in in-process V8 engine for v8_wasm / unkernel_host (--config=v8); off by default so normal
 # builds and benchmarks don't compile V8's ~4,000 C++ files.
 bool_flag(
@@ -71,6 +77,11 @@ config_setting(
 config_setting(
     name = "rewind_sancov_enabled",
     flag_values = {":rewind_sancov": "true"},
+)
+
+config_setting(
+    name = "fuzz_enabled",
+    flag_values = {":fuzz": "true"},
 )
 
 config_setting(

@@ -78,6 +78,7 @@ cladefsd = { path = ".", features = ["failpoints", "testing", "tests-kms"] }
 extent_keys = { workspace = true, features = ["testing"] }
 # System calls and the bucket failing for a while, then answering again (board 15000).
 fault_injection.workspace = true
+fuzz_engine.workspace = true
 local_cell = { workspace = true, features = ["testing"] }
 memchr.workspace = true
 object_store.workspace = true

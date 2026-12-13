@@ -42,6 +42,7 @@ object_store.workspace = true
 tempfile.workspace = true
 # A KMS counting its calls, for tests of encrypted cells (TASK-411.3).
 extent_keys = { workspace = true, features = ["testing"] }
+fuzz_engine.workspace = true
 
 [lints]
 workspace = true

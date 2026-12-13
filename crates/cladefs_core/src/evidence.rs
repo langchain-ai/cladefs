@@ -555,8 +555,15 @@ impl Boot {
         if extent.cell == self.own || len == 0 {
             return;
         }
-        let mibs = offset / UNIT..=offset.saturating_add(len - 1) / UNIT;
-        self.take(mibs.map(|mib| (extent, mib)), began);
+        let first = offset / UNIT;
+        let last = offset.saturating_add(len - 1) / UNIT;
+        self.take_range(
+            first,
+            last,
+            |mib| (extent, mib),
+            |&(e, mib)| e == extent && (first..=last).contains(&mib),
+            began,
+        );
     }
 
     /// Takes a read of `len` bytes at `offset` of a disk cell's image, begun at `began`: each
@@ -567,26 +574,61 @@ impl Boot {
             return;
         }
         let chunk = bucket_cell::evidence::DISK_CHUNK;
-        let chunks = offset / chunk..=offset.saturating_add(len - 1) / chunk;
-        self.take(chunks.map(|sequence| (ExtentId { cell: 0, sequence }, 0)), began);
+        let first = offset / chunk;
+        let last = offset.saturating_add(len - 1) / chunk;
+        self.take_range(
+            first,
+            last,
+            |sequence| (ExtentId { cell: 0, sequence }, 0),
+            |&(e, mib)| e.cell == 0 && mib == 0 && (first..=last).contains(&e.sequence),
+            began,
+        );
     }
 
-    /// Takes `units`, read at `began`: each first read then, if not before, within the window and
-    /// its most units.
-    fn take(&self, units: impl Iterator<Item = (ExtentId, u64)>, began: Instant) {
+    /// Takes the contiguous range `first..=last` of units in `O(self.most)` worst-case time even
+    /// for huge `len` values (e.g. `u64::MAX`), without spinning once `self.most` units are filled.
+    fn take_range(
+        &self,
+        first: u64,
+        last: u64,
+        make: impl Fn(u64) -> (ExtentId, u64),
+        contains: impl Fn(&(ExtentId, u64)) -> bool,
+        began: Instant,
+    ) {
         if !self.within(began) {
             return;
         }
         let at = began.saturating_duration_since(self.opened).as_millis();
         let at = u32::try_from(at).unwrap_or(u32::MAX);
         let mut taken = self.units.lock().unwrap();
-        for unit in units {
-            let room = taken.len() < self.most;
-            match taken.get_mut(&unit) {
-                Some(first) => *first = (*first).min(at),
-                None if room => drop(taken.insert(unit, at)),
-                None => {}
+        let span = last.saturating_sub(first);
+        if span <= self.most as u64 {
+            for idx in first..=last {
+                let unit = make(idx);
+                let room = taken.len() < self.most;
+                match taken.get_mut(&unit) {
+                    Some(ts) => *ts = (*ts).min(at),
+                    None if room => drop(taken.insert(unit, at)),
+                    None => {}
+                }
             }
+            return;
+        }
+        // Range wider than `self.most`: update any already-recorded units in O(self.most), then
+        // insert only until the cap `self.most` is reached.
+        for (unit, ts) in taken.iter_mut() {
+            if contains(unit) {
+                *ts = (*ts).min(at);
+            }
+        }
+        if taken.len() >= self.most {
+            return;
+        }
+        for idx in first..=last {
+            if taken.len() >= self.most {
+                break;
+            }
+            taken.entry(make(idx)).or_insert(at);
         }
     }
 
@@ -872,4 +914,38 @@ pub async fn prefetch_extents(
     log::debug!(
         "cladefs: disk boot prefetch done: {total_fetched} parts fetched, {total_paged_in} paged in"
     );
+}
+
+/// Pure-Rust boot-recording and prediction-measurement helpers exposed for integration fuzz tests.
+#[doc(hidden)]
+pub mod fuzz_hooks {
+    use super::*;
+
+    pub fn exercise_boot_and_measure(
+        own: u64,
+        most: usize,
+        reads: &[(ExtentId, u64, u64)],
+        logical_reads: &[(u64, u64)],
+        recordings: &[Vec<Unit>],
+    ) -> [u64; 3] {
+        let of = Of {
+            origin: bucket_cell::layout::Origin {
+                parent: CellId { tenant: 0, id: 1 },
+                at: 1,
+                epoch: 0,
+            },
+            tenant: 0,
+        };
+        let boot = Boot::new(of, own, most.min(MOST_UNITS));
+        let now = Instant::now();
+        for &(extent, off, len) in reads {
+            boot.read(extent, off, len, now);
+        }
+        for &(off, len) in logical_reads {
+            boot.read_logical(off, len, now);
+        }
+        let units = boot.units();
+        let prediction = Prediction::of(recordings);
+        measured(Some(&prediction), &units)
+    }
 }

@@ -812,6 +812,7 @@ dependencies = [
  "extent_device",
  "formats",
  "futures",
+ "fuzz_engine",
  "log",
  "rand 0.10.3",
  "thiserror",
@@ -836,6 +837,7 @@ dependencies = [
  "fail",
  "formats",
  "futures",
+ "fuzz_engine",
  "gcs_proto",
  "getrandom 0.2.17",
  "host_fs",
@@ -978,6 +980,7 @@ dependencies = [
  "fail",
  "formats",
  "futures",
+ "fuzz_engine",
  "host_fs",
  "libc",
  "libcladefs",
@@ -1028,6 +1031,7 @@ dependencies = [
 name = "cladefs_9p_guest"
 version = "0.1.0"
 dependencies = [
+ "fuzz_engine",
  "libc",
  "tempfile",
 ]
@@ -1058,6 +1062,7 @@ dependencies = [
  "fail",
  "formats",
  "futures",
+ "fuzz_engine",
  "host_fs",
  "libc",
  "local_cell",
@@ -1100,6 +1105,7 @@ dependencies = [
  "fail",
  "flate2",
  "futures",
+ "fuzz_engine",
  "host_fs",
  "libc",
  "local_cell",
@@ -1129,6 +1135,7 @@ dependencies = [
  "cladefs_wire",
  "cladefsd",
  "extent_device",
+ "fuzz_engine",
  "libc",
  "local_cell",
  "log",
@@ -1150,6 +1157,7 @@ dependencies = [
  "cladefs_wire",
  "extent_device",
  "futures",
+ "fuzz_engine",
  "libc",
  "libcladefs",
  "log",
@@ -1163,6 +1171,7 @@ dependencies = [
 name = "cladefs_lisafs_guest"
 version = "0.1.0"
 dependencies = [
+ "fuzz_engine",
  "libc",
  "tempfile",
 ]
@@ -1171,6 +1180,7 @@ dependencies = [
 name = "cladefs_nfs_guest"
 version = "0.1.0"
 dependencies = [
+ "fuzz_engine",
  "libc",
  "tempfile",
 ]
@@ -1201,6 +1211,7 @@ dependencies = [
  "extent_device",
  "fail",
  "futures",
+ "fuzz_engine",
  "host_fs",
  "libc",
  "log",
@@ -1238,6 +1249,7 @@ dependencies = [
  "formats",
  "fuser",
  "futures",
+ "fuzz_engine",
  "host_fs",
  "http-body",
  "hyper-util",
@@ -1730,6 +1742,7 @@ dependencies = [
  "extent_device",
  "extent_keys",
  "formats",
+ "fuzz_engine",
  "node_local",
  "ruzstd",
  "serde",
@@ -1886,6 +1899,7 @@ name = "formats"
 version = "0.1.0"
 dependencies = [
  "formats_macros",
+ "fuzz_engine",
  "tempfile",
  "thiserror",
 ]
@@ -2018,6 +2032,10 @@ dependencies = [
  "pin-project-lite",
  "slab",
 ]
+
+[[package]]
+name = "fuzz_engine"
+version = "0.1.0"
 
 [[package]]
 name = "gc_wasm"
@@ -2809,6 +2827,7 @@ dependencies = [
  "fail",
  "formats",
  "futures",
+ "fuzz_engine",
  "host_fs",
  "libc",
  "local_cell",
@@ -2894,6 +2913,7 @@ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 name = "machine_net"
 version = "0.1.0"
 dependencies = [
+ "fuzz_engine",
  "libc",
  "smoltcp",
  "socket2",
@@ -5355,6 +5375,7 @@ name = "unkernel_host"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "fuzz_engine",
  "libc",
  "log",
  "proptest",
@@ -5469,6 +5490,7 @@ dependencies = [
  "cladefs_core",
  "formats",
  "futures",
+ "fuzz_engine",
  "libc",
  "log",
  "loom",

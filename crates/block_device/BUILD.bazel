@@ -3,7 +3,7 @@
 # found in the LICENSE file.
 
 load("@crates//:defs.bzl", "aliases", "all_crate_deps")
-load("//tools/bazel:rust.bzl", "cladefs_rust_library", "cladefs_rust_test")
+load("//tools/bazel:rust.bzl", "cladefs_rust_fuzz_test", "cladefs_rust_library", "cladefs_rust_test")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -65,3 +65,15 @@ cladefs_rust_test(
         "crash",
     ]
 ]
+
+cladefs_rust_fuzz_test(
+    name = "block_device_fuzz_test",
+    srcs = ["tests/fuzz_block_device.rs"],
+    aliases = aliases(normal = True, normal_dev = True),
+    args = ["--test-threads=1"],
+    data = ["//formats:all"],
+    proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
+    deps = [
+        ":block_device_testing",
+    ] + _COMMON_DEPS + all_crate_deps(normal = True, normal_dev = True),
+)

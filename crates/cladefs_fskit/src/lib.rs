@@ -15,7 +15,7 @@ pub mod daemon;
 pub mod errno;
 pub mod ext4_seed;
 pub mod ffi;
-pub(crate) mod fs_seed;
+pub mod fs_seed;
 pub mod lisafs_client;
 pub mod volume;
 pub mod xfs_seed;

@@ -51,6 +51,7 @@ mimalloc = { workspace = true, features = ["extended"] }
 cladefs_core = { path = ".", features = ["failpoints", "testing", "tests-kms"] }
 bucket_cell = { workspace = true, features = ["testing"] }
 extent_keys = { workspace = true, features = ["testing"] }
+fuzz_engine.workspace = true
 local_cell = { workspace = true, features = ["testing"] }
 object_store.workspace = true
 proptest.workspace = true

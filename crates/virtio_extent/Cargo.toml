@@ -32,6 +32,7 @@ zerocopy.workspace = true
 # The daemon tests' cells encrypt under the tests' KMS (TASK-411.28), as `-p virtio_extent` alone
 # builds them too, not only the workspace, whose dev-dependencies turn it on.
 cladefs_core = { workspace = true, features = ["tests-kms"] }
+fuzz_engine.workspace = true
 proptest.workspace = true
 serde_json = "1.0.154"
 

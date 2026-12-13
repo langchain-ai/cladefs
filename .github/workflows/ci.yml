@@ -106,6 +106,7 @@ jobs:
       CLADEFS_MADSIM_SEEDS: ${{ matrix.madsim_seeds }}
       CLADEFS_MADSIM_SEARCHES: ${{ matrix.madsim_searches }}
       CLADEFS_MADSIM_SHARD: ${{ matrix.madsim_shard }}
+      CLADEFS_FUZZ_SECS: ${{ matrix.fuzz_secs }}
       CLADEFS_SKIP_COCCI: ${{ matrix.skip_cocci && '1' || '0' }}
       CLADEFS_SKIP_FIRECRACKER_LOCK: ${{ matrix.skip_firecracker_lock && '1' || '0' }}
     steps:

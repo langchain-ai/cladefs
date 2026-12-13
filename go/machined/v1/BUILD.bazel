@@ -1,0 +1,32 @@
+# Copyright 2026 The cladefs Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+package(default_visibility = ["//visibility:public"])
+
+go_library(
+    name = "machinedv1",
+    srcs = [
+        "machined.pb.go",
+        "machined_grpc.pb.go",
+    ],
+    importpath = "github.com/semistrict/cladefs/go/machined/v1",
+    deps = [
+        "@org_golang_google_grpc//:grpc",
+        "@org_golang_google_grpc//codes",
+        "@org_golang_google_grpc//status",
+        "@org_golang_google_protobuf//reflect/protoreflect",
+        "@org_golang_google_protobuf//runtime/protoimpl",
+    ],
+)
+
+go_test(
+    name = "machinedv1_fuzz_test",
+    srcs = ["machined_fuzz_test.go"],
+    deps = [
+        ":machinedv1",
+        "@org_golang_google_protobuf//proto",
+    ],
+)

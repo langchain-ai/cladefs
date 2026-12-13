@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 /// Pure-Rust Castagnoli CRC32C WITHOUT final inversion (polynomial `0x82F6_3B78`, initial
 /// `0xFFFF_FFFF`), matching Linux kernel `crc32c_le(~0, ...)` used by ext4 `metadata_csum`.
-pub(crate) fn crc32c_raw(data: &[u8]) -> u32 {
+pub fn crc32c_raw(data: &[u8]) -> u32 {
     let mut crc = 0xffff_ffff_u32;
     for &byte in data {
         crc ^= u32::from(byte);
@@ -24,7 +24,7 @@ pub(crate) fn crc32c_raw(data: &[u8]) -> u32 {
 
 /// Pure-Rust Castagnoli CRC32C (polynomial `0x82F6_3B78`, initial `0xFFFF_FFFF`, final XOR
 /// `0xFFFF_FFFF`), matching Linux `xfs_cksum` (`crc32c`).
-pub(crate) fn crc32c(data: &[u8]) -> u32 {
+pub fn crc32c(data: &[u8]) -> u32 {
     !crc32c_raw(data)
 }
 
@@ -68,7 +68,7 @@ pub(crate) fn random_uuid_v4() -> Result<[u8; 16]> {
 ///
 /// Each record is `(blk_idx: u32 LE, off: u16 LE, len: u16 LE, payload: [u8; len])`.
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-pub(crate) fn decode_seed_blocks<const BLOCK_SIZE: usize>(
+pub fn decode_seed_blocks<const BLOCK_SIZE: usize>(
     label: &str,
     rle: &[u8],
 ) -> Result<BTreeMap<u32, [u8; BLOCK_SIZE]>> {

@@ -65,7 +65,7 @@ class Ci(unittest.TestCase):
     def test_each_part_installs_its_own_tools_alone(self):
         installed = packages()
         self.assertEqual(sorted(installed), sorted(["workspace", "sim", "madsim", "shuttle",
-                                                    "clippy", "scripts", "guest", "go",
+                                                    "clippy", "fuzz", "scripts", "guest", "go",
                                                     "firecracker", "worker"]))
         for package, users in OWN.items():
             self.assertEqual({part for part, has in installed.items() if package in has}, users,
@@ -144,6 +144,10 @@ class Ci(unittest.TestCase):
         self.assertNotIn("workspace (2/2)", linux_by_name)
         self.assertIn("clippy (core)", linux_by_name)
         self.assertIn("clippy (extra)", linux_by_name)
+        self.assertIn("fuzz", linux_by_name)
+        self.assertEqual(linux_by_name["fuzz"]["parts"], "fuzz")
+        self.assertEqual(linux_by_name["fuzz"]["fuzz_secs"], "2")
+        self.assertTrue(linux_by_name["fuzz"]["use_bazel"])
         self.assertTrue(linux_by_name["clippy (core)"]["use_bazel"])
         self.assertTrue(linux_by_name["clippy (extra)"]["use_bazel"])
         self.assertEqual(linux_by_name["clippy (core)"]["clippy_part"], "core")
@@ -187,6 +191,8 @@ class Ci(unittest.TestCase):
         self.assertFalse(main_by_name["workspace (1/2)"]["skip_fuse"])
         self.assertIn("clippy (core)", main_by_name)
         self.assertIn("clippy (extra)", main_by_name)
+        self.assertIn("fuzz", main_by_name)
+        self.assertEqual(main_by_name["fuzz"]["fuzz_secs"], "5")
         self.assertIn("sim", main_by_name)
         self.assertEqual(main_by_name["madsim"]["madsim_seeds"], 200)
         self.assertEqual(main_by_name["madsim"]["madsim_searches"], 1)
