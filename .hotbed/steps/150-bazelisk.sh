@@ -28,6 +28,12 @@ cat > "$HOTBED_BIN/bazel" <<'WRAPPER'
 set -euo pipefail
 cache_root="${XDG_CACHE_HOME:-/work/.hotbed/cache}/bazel"
 mkdir -p "$cache_root"
+# Reuse Hotbed's persistent $CARGO_HOME (/work/.hotbed/cargo) during rules_rust's cargo-bazel
+# splice instead of creating a fresh empty .cargo_home inside modextwd (which re-downloads and
+# unpacks ~800 MiB of crates on every Cargo.lock/manifest edit and timed out on mac arm64 VMs;
+# board 17067).
+export CARGO_BAZEL_ISOLATED="${CARGO_BAZEL_ISOLATED:-false}"
+export CARGO_BAZEL_TIMEOUT="${CARGO_BAZEL_TIMEOUT:-1800}"
 if [ "$#" -eq 0 ] || [ "$1" = "--version" ] || [ "$1" = "-v" ] || [ "$1" = "--help" ] || [ "$1" = "-h" ]; then
   exec "${HOTBED_BIN:-/work/.hotbed/bin}/bazelisk" "$@"
 fi

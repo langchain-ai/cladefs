@@ -740,12 +740,21 @@ class BazelAction(unittest.TestCase):
             "common --http_connector_retry_max_timeout=15s",
             "common --experimental_repository_downloader_retries=8",
             "common --http_timeout_scaling=2.0",
+            "common --repo_env=CARGO_BAZEL_TIMEOUT=1800",
         ]:
             self.assertIn(required, bazelrc)
 
+        for step in [
+            ROOT / ".hotbed" / "steps" / "150-bazelisk.sh",
+            ROOT / ".hotbed" / "steps" / "160-bazel-build.sh",
+        ]:
+            text = step.read_text()
+            self.assertIn('CARGO_BAZEL_ISOLATED="${CARGO_BAZEL_ISOLATED:-false}"', text, step.name)
+            self.assertIn('CARGO_BAZEL_TIMEOUT="${CARGO_BAZEL_TIMEOUT:-1800}"', text, step.name)
+
     def test_bazel_action_splits_repo_and_disk_caches_and_reuses_bazelisk(self):
         action = (ROOT / ".github" / "actions" / "bazel" / "action.yml").read_text()
-        repo_pos = action.index("bazel-repo-v2-")
+        repo_pos = action.index("bazel-repo-v3-")
         disk_pos = action.index("bazel-disk-v2-")
         post_prune_pos = action.index("uses: ./.github/actions/bazel-prune")
         install_pos = action.index("install-bazelisk.sh")
@@ -758,6 +767,13 @@ class BazelAction(unittest.TestCase):
         self.assertLess(disk_pos, post_prune_pos)
         self.assertLess(disk_pos, prune_pos)
         self.assertIn("common --repo_contents_cache=\n", action)
+        # Pin BAZELISK_HOME to ~/.cache/bazelisk so Bazelisk matches actions/cache even when
+        # XDG_CACHE_HOME points elsewhere (Hotbed CI) or on macOS (~/Library/Caches).
+        self.assertIn('echo "BAZELISK_HOME=$HOME/.cache/bazelisk" >> "$GITHUB_ENV"', action)
+        # Skip redundant per-job bazel-disk-v2 tarball restore/save when a worker-level
+        # --remote_cache is already configured (Hotbed CI).
+        self.assertIn("if: steps.cache-meta.outputs.use-disk-cache == 'true'", action)
+        self.assertIn("if [[ $USE_DISK_CACHE == true ]]; then", action)
 
         # Separate repo groups prevent fast subset jobs from locking out musl/firecracker/go/guest,
         # and on Linux only clippy-extra writes the shared workspace repo cache (other workspace
@@ -770,7 +786,7 @@ class BazelAction(unittest.TestCase):
                            "uses: actions/cache/restore@"]:
             self.assertIn(group_case, action)
 
-        repo_key = re.search(r"key: (bazel-repo-v2-.+)", action).group(1)
+        repo_key = re.search(r"key: (bazel-repo-v3-.+)", action).group(1)
         self.assertNotIn(".bazelrc", repo_key)
         self.assertIn("go/go.mod", repo_key)
         self.assertIn("vendor/firecracker.lock", repo_key)

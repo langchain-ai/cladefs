@@ -17,6 +17,9 @@ common --http_connector_attempts=10
 common --http_connector_retry_max_timeout=15s
 common --experimental_repository_downloader_retries=8
 common --http_timeout_scaling=2.0
+# Raise rules_rust's cargo-bazel splice/generate timeout from Bazel's 600s default so cold
+# multi-platform splices on slower VM I/O (e.g. mac arm64 Linux VMs; board 17067) never abort.
+common --repo_env=CARGO_BAZEL_TIMEOUT=1800
 
 # Stamp git commit into STABLE_CLADEFS_BUILD_COMMIT when --stamp is enabled.
 build --workspace_status_command=scripts/bazel-status.sh
