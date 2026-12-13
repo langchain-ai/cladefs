@@ -6,7 +6,8 @@
 //! the extent device's window is a pmem device's memory, the memory backend's, which serves it from
 //! the cell's image, and the guest's virtio-extent driver makes a disk of it, `/dev/vext0`.
 //!
-//! Two VMs, one after the other, on the one cell:
+//! Both cases reset a writer and boot a reader on the same cell. The sparse case probes
+//! raw disk offsets directly (sparse.rs). The ext4 case also exercises journal replay:
 //!
 //! 1. `write`: makes ext4 on the disk (discarding it whole), mounts it `-o dax`, writes a file with
 //!    write(2) and another through a shared mapping, each synced, both DAX; writes a third, synced,
@@ -20,12 +21,25 @@
 
 use macros::{guest, host};
 
-pub struct TestDaxDisk;
+#[cfg(feature = "guest")]
+mod sparse;
+
+pub enum TestDaxDisk {
+    Ext4,
+    Sparse,
+}
+
+impl TestDaxDisk {
+    fn window(&self) -> u64 {
+        match self {
+            Self::Ext4 => 256 << 20,
+            Self::Sparse => 64 << 30,
+        }
+    }
+}
 
 /// What the guest is: `write`, the first VM, or `read`, the second.
 const ROLE: &str = "CLADEFS_DAX_DISK_ROLE";
-/// The disk: its window's, 256 MiB.
-const WINDOW: u64 = 256 << 20;
 /// The written files' bytes, and the byte at each offset of each: a pattern a lost or torn write
 /// would break.
 #[cfg_attr(feature = "host", allow(dead_code))]
@@ -50,9 +64,6 @@ FROM alpine:3.22
 RUN apk add --no-cache e2fsprogs util-linux
 ";
 
-    /// The cell's capacity: room for the disk's image, and its tree.
-    const CAPACITY: u64 = 2 * WINDOW;
-
     /// Boots a VM in role `role` on the disk of `cell`, and waits for it to end, passing on what
     /// its guest said.
     fn boot(
@@ -60,13 +71,14 @@ RUN apk add --no-cache e2fsprogs util-linux
         root: &Path,
         role: &str,
         cell: cladefs::CellId,
+        window: u64,
         cladefsd: &Path,
     ) -> anyhow::Result<()> {
         let mut vm = Vm::new(2, 512)?;
         vm.memory_backend(cladefsd);
         vm.guest_kernel()?;
-        vm.cell_id_served("disk", cell, CAPACITY, 0, cladefsd);
-        vm.disk_window(WINDOW);
+        vm.cell_id_served("disk", cell, 2 * window, 0, cladefsd);
+        vm.disk_window(window);
         vm.env(&CString::new(format!("{ROLE}={role}"))?);
         vm.root_image(&format!("{role}.rootfs.ext4"));
         let firecracker = vm.spawn_api(root, &test_setup.test_case, role, &Vm::api_socket(role))?;
@@ -93,9 +105,10 @@ RUN apk add --no-cache e2fsprogs util-linux
             let root = setup_rootfs(&test_setup)?;
             let cladefsd: PathBuf =
                 std::env::var_os("CLADEFSD").context("CLADEFSD not set")?.into();
-            let cell = create_disk_cell(&cladefsd, CAPACITY)?;
-            boot(&test_setup, &root, "write", cell, &cladefsd)?;
-            boot(&test_setup, &root, "read", cell, &cladefsd)
+            // Room for both the disk image and its tree.
+            let cell = create_disk_cell(&cladefsd, 2 * self.window())?;
+            boot(&test_setup, &root, "write", cell, self.window(), &cladefsd)?;
+            boot(&test_setup, &root, "read", cell, self.window(), &cladefsd)
         }
 
         fn check(self: Box<Self>, stdout: Vec<u8>, _test_setup: TestSetup) -> TestOutcome {
@@ -241,25 +254,10 @@ mod guest {
     fn write_mapped(data: &[u8]) {
         let file = fs::OpenOptions::new().read(true).write(true).create(true).open(MAPPED).unwrap();
         file.set_len(data.len() as u64).unwrap();
-        // SAFETY: maps the file, its length, shared; unmapped below.
-        let at = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                data.len(),
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                file.as_raw_fd(),
-                0,
-            )
-        };
-        assert_ne!(at, libc::MAP_FAILED, "mmap: {}", std::io::Error::last_os_error());
-        // SAFETY: the mapping just made, of `data.len()` bytes, writable.
-        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), at.cast::<u8>(), data.len()) };
-        // SAFETY: the mapping, synced and unmapped.
-        unsafe {
-            assert_eq!(libc::msync(at, data.len(), libc::MS_SYNC), 0, "msync");
-            assert_eq!(libc::munmap(at, data.len()), 0, "munmap");
-        }
+        let mut mapping = crate::guest_dax::SharedMapping::new(&file, 0, data.len());
+        mapping.write(0, data);
+        mapping.sync();
+        drop(mapping);
         file.sync_all().unwrap();
     }
 
@@ -315,9 +313,17 @@ mod guest {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
             let sectors = fs::read_to_string("/sys/block/vext0/size").unwrap();
-            assert_eq!(sectors.trim().parse::<u64>().unwrap(), WINDOW >> 9, "the disk's size");
+            assert_eq!(
+                sectors.trim().parse::<u64>().unwrap(),
+                self.window() >> 9,
+                "the disk's size"
+            );
+            let role = std::env::var(ROLE).expect("the VM's role");
+            if matches!(*self, TestDaxDisk::Sparse) {
+                return sparse::exercise(DEVICE, self.window(), &role);
+            }
             fs::create_dir_all(MNT).unwrap();
-            match std::env::var(ROLE).expect("the VM's role").as_str() {
+            match role.as_str() {
                 "write" => {
                     run("mkfs.ext4", &["-q", "-F", "-b", "4096", DEVICE]);
                     mount("dax");

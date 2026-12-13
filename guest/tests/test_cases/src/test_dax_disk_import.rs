@@ -458,33 +458,11 @@ mod guest {
                 // 3. `mmap(MAP_SHARED)` CoW write fault + `msync` on page 2.
                 let mmap_off = 8192usize;
                 let mmap_len = 4096usize;
-                // SAFETY: `cow_file` is open R/W and >= 12 KiB; mapping is unmapped below.
-                let mapped = unsafe {
-                    libc::mmap(
-                        std::ptr::null_mut(),
-                        mmap_len,
-                        libc::PROT_READ | libc::PROT_WRITE,
-                        libc::MAP_SHARED,
-                        cow_file.as_raw_fd(),
-                        mmap_off as libc::off_t,
-                    )
-                };
-                assert_ne!(
-                    mapped,
-                    libc::MAP_FAILED,
-                    "mmap clone-cow: {}",
-                    std::io::Error::last_os_error()
-                );
-                // SAFETY: `mapped` is a valid `mmap_len`-byte writable mapping.
-                unsafe {
-                    std::slice::from_raw_parts_mut(mapped.cast::<u8>(), mmap_len).fill(0xC3);
-                    assert_eq!(
-                        libc::msync(mapped, mmap_len, libc::MS_SYNC),
-                        0,
-                        "msync clone-cow: {}",
-                        std::io::Error::last_os_error()
-                    );
-                    assert_eq!(libc::munmap(mapped, mmap_len), 0, "munmap clone-cow");
+                {
+                    let mut mapping =
+                        crate::guest_dax::SharedMapping::new(&cow_file, mmap_off, mmap_len);
+                    mapping.write(0, &[0xC3; 4096]);
+                    mapping.sync();
                 }
                 expected_cow[mmap_off..mmap_off + mmap_len].fill(0xC3);
                 // 4. Tail-page CoW overwrite across the non-page-aligned EOF.

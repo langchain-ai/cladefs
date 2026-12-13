@@ -13,10 +13,13 @@
 //!    larger than the initial 320 MiB disk!), clones `first` via `FICLONE` and CoW-overwrites the
 //!    clone, syncs, unmounts, and runs `xfs_repair -n`.
 //! 2. `reopen`: boots a second VM on the same cell (1 GiB DAX window), verifies `/dev/vext0`
-//!    reopens at 768 MiB, mounts `-o dax=always`, and checks both `first` and `second` byte for
-//!    byte.
+//!    reopens at 768 MiB, mounts `-o dax=always`, and checks the source, clone and second file
+//!    byte for byte.
 
 use macros::{guest, host};
+
+#[cfg(feature = "guest")]
+mod coherence;
 
 pub struct TestDaxDiskResize;
 
@@ -33,6 +36,8 @@ const STEPS: [(&str, u64); 3] =
 
 #[cfg_attr(feature = "host", allow(dead_code))]
 const FIRST_LEN: usize = 8 * MIB as usize;
+#[cfg(feature = "guest")]
+const SOURCE_SEED: u8 = 0x33;
 #[cfg_attr(feature = "host", allow(dead_code))]
 const SECOND_LEN: usize = 352 * MIB as usize;
 
@@ -180,7 +185,6 @@ mod guest {
     use std::fs;
     use std::io::{BufReader, Read, Write};
     use std::os::fd::AsRawFd as _;
-    use std::os::unix::fs::FileExt as _;
     use std::time::{Duration, Instant};
 
     const DEVICE: &str = "/dev/vext0";
@@ -189,9 +193,6 @@ mod guest {
     const FIRST_CLONE: &str = "/mnt/disk/first-clone";
     const SECOND: &str = "/mnt/disk/second";
     const FICLONE: u64 = 0x4004_9409;
-    const CLONE_COW_OFFSET: u64 = 16 * 4096 + 73;
-    const CLONE_COW_LEN: usize = 512;
-    const CLONE_COW_BYTE: u8 = 0xE7;
 
     fn disk_bytes() -> u64 {
         let sectors: u64 =
@@ -277,13 +278,7 @@ mod guest {
 
     impl Host {
         fn connect() -> Self {
-            use nix::sys::socket::{AddressFamily, SockFlag, SockType, VsockAddr, connect, socket};
-            use std::os::fd::{AsRawFd as _, FromRawFd as _, IntoRawFd as _};
-            let fd = socket(AddressFamily::Vsock, SockType::Stream, SockFlag::empty(), None)
-                .expect("a vsock socket");
-            connect(fd.as_raw_fd(), &VsockAddr::new(2, PORT)).expect("connecting to host");
-            // SAFETY: transfers ownership of the newly connected vsock fd to `File`.
-            let asks = unsafe { fs::File::from_raw_fd(fd.into_raw_fd()) };
+            let asks = crate::guest_dax::try_vsock_connect(PORT).expect("connecting to host");
             let answers = BufReader::new(asks.try_clone().unwrap());
             Self { asks, answers }
         }
@@ -307,7 +302,7 @@ mod guest {
                     mount_xfs();
                     let initial_fs = fs_bytes();
                     assert!(initial_fs <= INITIAL, "initial fs {initial_fs} <= {INITIAL}");
-                    write_file(FIRST, FIRST_LEN, 0x33);
+                    write_file(FIRST, FIRST_LEN, SOURCE_SEED);
                     assert!(is_dax(FIRST), "{FIRST} must be DAX");
 
                     let mut host = Host::connect();
@@ -334,8 +329,8 @@ mod guest {
                     write_file(SECOND, SECOND_LEN, 0x77);
                     assert!(is_dax(SECOND), "{SECOND} must be DAX");
 
-                    // Clone `FIRST` after online `xfs_growfs` and CoW-overwrite an unaligned slice
-                    // to verify reflink + DAX + online grow persistence across VM reopen.
+                    // Clone `FIRST` after online `xfs_growfs` and mix mapped and positional
+                    // writes while the two files still share extents.
                     {
                         let src = fs::File::open(FIRST).unwrap();
                         let dst = fs::OpenOptions::new()
@@ -354,11 +349,10 @@ mod guest {
                             "FICLONE {FIRST} -> {FIRST_CLONE}: {}",
                             std::io::Error::last_os_error()
                         );
-                        dst.write_all_at(&[CLONE_COW_BYTE; CLONE_COW_LEN], CLONE_COW_OFFSET)
-                            .unwrap();
-                        dst.sync_all().unwrap();
+                        assert!(is_dax(FIRST_CLONE), "{FIRST_CLONE} must be DAX");
+                        coherence::exercise(&dst);
                     }
-                    assert!(is_dax(FIRST_CLONE), "{FIRST_CLONE} must be DAX");
+                    verify_file(FIRST, FIRST_LEN, SOURCE_SEED);
                     umount();
                     run("xfs_repair", &["-n", DEVICE]);
                     crate::guest_init::say_out("GROWN");
@@ -370,17 +364,9 @@ mod guest {
                         is_dax(FIRST) && is_dax(FIRST_CLONE) && is_dax(SECOND),
                         "files must still be DAX"
                     );
-                    verify_file(FIRST, FIRST_LEN, 0x33);
+                    verify_file(FIRST, FIRST_LEN, SOURCE_SEED);
                     verify_file(SECOND, SECOND_LEN, 0x77);
-                    // Verify `FIRST_CLONE` persisted its CoW overwrite while `FIRST` stayed intact.
-                    let mut clone_chunk0 = vec![0u8; MIB as usize];
-                    let clone_file = fs::File::open(FIRST_CLONE).unwrap();
-                    clone_file.read_exact_at(&mut clone_chunk0, 0).unwrap();
-                    drop(clone_file);
-                    let mut expected_chunk0 = chunk_pattern(0x33, 0);
-                    let cow_start = CLONE_COW_OFFSET as usize;
-                    expected_chunk0[cow_start..cow_start + CLONE_COW_LEN].fill(CLONE_COW_BYTE);
-                    assert_eq!(clone_chunk0, expected_chunk0, "{FIRST_CLONE} CoW chunk 0 mismatch");
+                    coherence::verify(&fs::File::open(FIRST_CLONE).unwrap());
                     umount();
                     println!("OK");
                 }
