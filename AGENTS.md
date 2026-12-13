@@ -281,13 +281,20 @@ Models make tests and code agree by weakening the tests, and approve their own w
   cladefs's customized multi-stage profile (`--project cladefs`, configured in
   `tools/sashiko/Settings.toml`, defaulting to `agy-cli` / `gemini-4-neon`), rather than standard
   `hotbed review request` / `start` / `findings` / `finish` flows:
-  - Run `scripts/sashiko-review.sh` (defaults to `origin/main..HEAD` when commits are ahead of
-    `origin/main`, else `HEAD`), or pass `--base origin/main`, `--commit SHA`, `--agent` (concise
-    JSON for agents), or `--cheap` (single-pass exploratory analysis).
+  - Run `scripts/sashiko-review.sh` (defaults to `--cheap` single-pass exploratory analysis on
+    `origin/main..HEAD` when commits are ahead of `origin/main`, else `HEAD`); pass `--full` for
+    the full multi-stage review on load-bearing pre-merge reviews, `--base origin/main`,
+    `--commit SHA`, `--agent` (concise JSON for agents), or `--resume` (backed by the compiled-in
+    `cache` feature and `ai.response_cache` in `tools/sashiko/Settings.toml`) to continue an
+    interrupted run without re-paying completed stages.
+  - **Do not amend or squash commits between review rounds.** Commit review fixes as separate
+    commits and review only the fix-up commit (`scripts/sashiko-review.sh --commit <fix_sha>` or
+    `scripts/sashiko-review.sh <prev_sha>..HEAD`) on follow-up rounds so earlier already-reviewed
+    commits are not re-analyzed from scratch.
   - Load-bearing changes (dax.c and the fs/dax.c patches, the journal and super-block, the extent
     store's and bucket's commit paths, frozen formats/ratchets, unsafe code, atomics) must pass a
-    Sashiko `--project cladefs` review before landing; a finding counts once its reproducer is
-    written and red.
+    full (`--full`) Sashiko `--project cladefs` review before landing; a finding counts once its
+    reproducer is written and red.
   - Refresh or inspect CladeFS code notes with `bazel run //vendor:sashiko_opt -- --project cladefs notes plan`
     and `notes build`.
 

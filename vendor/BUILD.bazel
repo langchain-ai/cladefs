@@ -544,7 +544,7 @@ opt_binary(
 
 # -----------------------------------------------------------------------------
 # sashiko agentic code reviewer (vendor/sashiko submodule, built natively in Bazel)
-# Exposed via //vendor:sashiko_opt (local review + notes, lean non-server deps).
+# Exposed via //vendor:sashiko_opt (local review + response cache + notes, lean non-server deps).
 # -----------------------------------------------------------------------------
 _SASHIKO_RUSTC_FLAGS = [
     "-Awarnings",
@@ -653,6 +653,7 @@ _SASHIKO_COMMON_DEPS = [
     "@sashiko_crates//:cvss",
     "@sashiko_crates//:fastrand",
     "@sashiko_crates//:futures-util",
+    "@sashiko_crates//:libsql",
     "@sashiko_crates//:mail-parser",
     "@sashiko_crates//:regex",
     "@sashiko_crates//:reqwest",
@@ -688,6 +689,7 @@ rust_library(
             "sashiko/src/bin/**",
         ],
     ),
+    crate_features = ["cache"],
     crate_name = "sashiko",
     crate_root = "sashiko/src/lib.rs",
     edition = "2024",
@@ -701,6 +703,7 @@ rust_binary(
     name = "sashiko_bin",
     srcs = ["sashiko/src/main.rs"],
     compile_data = ["sashiko/docs/examples/Settings.example.toml"],
+    crate_features = ["cache"],
     crate_name = "sashiko",
     crate_root = "sashiko/src/main.rs",
     edition = "2024",
@@ -723,6 +726,7 @@ rust_test(
     ],
     compile_data = glob(["sashiko/src/ai/testdata/**"], allow_empty = True),
     crate = ":sashiko_lib",
+    crate_features = ["cache"],
     edition = "2024",
     rustc_flags = _SASHIKO_RUSTC_FLAGS,
     tags = ["noclippy"],

@@ -394,7 +394,7 @@ crate.from_cargo(
     ],
 )
 
-# sashiko code review engine crate universe (resolved from vendor/sashiko/Cargo.lock, local-review deps).
+# sashiko code review engine crate universe (resolved from vendor/sashiko/Cargo.lock, local-review + cache deps).
 crate.from_cargo(
     name = "sashiko_crates",
     cargo_lockfile = "@sashiko_cargo_manifests//:Cargo.lock",
@@ -405,6 +405,17 @@ crate.from_cargo(
         "aarch64-apple-darwin",
         "x86_64-apple-darwin",
     ],
+)
+
+# libsql-ffi's build.rs reads bundled/bindings/bindgen.rs via compile-time env!("CARGO_MANIFEST_DIR"),
+# which bakes in the build-script compile sandbox path that no longer exists when the script runs.
+# Setting it to "." resolves relative to the build script's runtime cwd (its manifest dir).
+crate.annotation(
+    build_script_rustc_env = {
+        "CARGO_MANIFEST_DIR": ".",
+    },
+    crate = "libsql-ffi",
+    repositories = ["sashiko_crates"],
 )
 
 use_repo(crate, "crates", "firecracker_crates", "guest_tests_crates", "sashiko_crates", "tlx_crates", "wasm_bindgen_crates")

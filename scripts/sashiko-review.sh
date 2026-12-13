@@ -8,11 +8,12 @@
 #
 # Usage:
 #   scripts/sashiko-review.sh [GIT_REV_OR_RANGE] [sashiko review options...]
-#   scripts/sashiko-review.sh --base origin/main [--cheap] [--agent]
+#   scripts/sashiko-review.sh --base origin/main [--full] [--agent] [--resume]
 #   scripts/sashiko-review.sh --commit HEAD [--model gemini-4-neon]
 #
 # Defaults:
-#   - Settings: tools/sashiko/Settings.toml (agy-cli / gemini-4-neon, dynamic effort)
+#   - Mode:     --cheap (single-pass exploratory analysis; pass --full for full multi-stage review)
+#   - Settings: tools/sashiko/Settings.toml (agy-cli / gemini-4-neon, dynamic effort, response cache)
 #   - Target:   origin/main..HEAD when commits exist ahead of origin/main, else HEAD
 set -euo pipefail
 
@@ -20,6 +21,7 @@ root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 settings="$root/tools/sashiko/Settings.toml"
 
 target=""
+cheap=1
 sashiko_args=()
 
 while (($#)); do
@@ -35,6 +37,14 @@ while (($#)); do
         --settings)
             settings="$2"
             shift 2
+            ;;
+        --cheap)
+            cheap=1
+            shift
+            ;;
+        --full)
+            cheap=0
+            shift
             ;;
         -h|--help)
             sed -n '6,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
@@ -67,6 +77,10 @@ if [[ -z $target ]]; then
     fi
 fi
 
+if ((cheap)); then
+    sashiko_args=(--cheap ${sashiko_args[@]+"${sashiko_args[@]}"})
+fi
+
 bazel build //vendor:sashiko_opt
 sashiko_bin="$root/bazel-bin/vendor/sashiko_opt"
 if [[ ! -x "$sashiko_bin" ]]; then
@@ -77,5 +91,5 @@ fi
 exec "$sashiko_bin" review \
     --project cladefs \
     --settings "$settings" \
-    "${sashiko_args[@]}" \
+    ${sashiko_args[@]+"${sashiko_args[@]}"} \
     "$target"

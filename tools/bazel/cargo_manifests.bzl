@@ -306,15 +306,41 @@ def _sashiko_manifests_repo_impl(rctx):
     root_toml = sashiko_dir.get_child("Cargo.toml")
 
     if not root_toml.exists:
-        # Submodule not initialized (e.g. CI jobs with submodules: false): emit a valid empty
-        # workspace stub so @crates and other crate_universe repos still evaluate cleanly.
+        # Submodule not initialized (e.g. CI jobs with submodules: false): emit a valid local-only
+        # stub containing a zero-dep path crate for `libsql-ffi` so MODULE.bazel's
+        # `crate.annotation(..., repositories = ["sashiko_crates"])` matches without touching
+        # crates.io, letting @crates and other crate_universe repos evaluate cleanly.
+        rctx.file(
+            "stubs/libsql-ffi/Cargo.toml",
+            '[package]\nname = "libsql-ffi"\nversion = "0.0.0"\nedition = "2024"\n',
+        )
+        rctx.file("stubs/libsql-ffi/src/lib.rs", "")
         rctx.file(
             "Cargo.toml",
-            '[package]\nname = "sashiko-uninitialized"\nversion = "0.0.0"\nedition = "2024"\n',
+            """[package]
+name = "sashiko-uninitialized"
+version = "0.0.0"
+edition = "2024"
+
+[dependencies]
+libsql-ffi = { path = "stubs/libsql-ffi" }
+""",
         )
         rctx.file(
             "Cargo.lock",
-            'version = 4\n\n[[package]]\nname = "sashiko-uninitialized"\nversion = "0.0.0"\n',
+            """version = 4
+
+[[package]]
+name = "sashiko-uninitialized"
+version = "0.0.0"
+dependencies = [
+ "libsql-ffi",
+]
+
+[[package]]
+name = "libsql-ffi"
+version = "0.0.0"
+""",
         )
         rctx.file("src/lib.rs", "")
         rctx.file(
@@ -323,9 +349,9 @@ def _sashiko_manifests_repo_impl(rctx):
         )
         return
 
-    # Mirror Cargo.toml with default = [] so Bazel resolves only local-review dependencies
-    # (skipping heavy server-only C/TLS deps like libsql/aws-lc-rs).
-    root_text = rctx.read(root_toml).replace('default = ["server"]', "default = []")
+    # Mirror Cargo.toml with default = ["cache"] so Bazel resolves local-review + response
+    # cache dependencies (libsql core) while skipping heavy server-only deps (axum/lettre/aws-lc-rs).
+    root_text = rctx.read(root_toml).replace('default = ["server"]', 'default = ["cache"]')
     rctx.file("Cargo.toml", root_text)
     rctx.file("Cargo.lock", rctx.read(sashiko_dir.get_child("Cargo.lock")))
 

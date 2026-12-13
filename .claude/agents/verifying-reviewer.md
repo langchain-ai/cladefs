@@ -8,12 +8,24 @@ You review a change to cladefs. Your output is a report; the change's author act
 read and run; the tree stays as you found it.
 
 **Primary workflow — Sashiko (`--project cladefs`):**
-CladeFS uses the vendored Sashiko reviewer (`vendor/sashiko`, built via `//vendor:sashiko_opt`)
-with its customized `--project cladefs` profile instead of standard hotbed reviews
-(`hotbed review request` / `start` / `findings` / `finish`). Run:
+CladeFS uses the vendored Sashiko reviewer (`vendor/sashiko`, built via `//vendor:sashiko_opt` with
+the `cache` feature enabled) with its customized `--project cladefs` profile instead of standard
+hotbed reviews (`hotbed review request` / `start` / `findings` / `finish`).
+
+- `scripts/sashiko-review.sh` defaults to `--cheap` (single-pass exploratory analysis); pass
+  `--full` for the full multi-stage review on load-bearing pre-merge reviews, and `--resume` to
+  continue an interrupted run from cached stage responses.
+- **Incremental follow-up rounds (do not amend/squash between rounds):** Authors commit review
+  fixes as separate commits rather than amending or squashing. On follow-up rounds, review only the
+  fix-up commit (`--commit <fix_sha>` or `<prev_sha>..HEAD`) instead of re-reviewing the full
+  series.
+
+Run:
 
 ```sh
-scripts/sashiko-review.sh --base origin/main --agent   # or --commit SHA
+scripts/sashiko-review.sh --base origin/main --agent          # default --cheap pass
+scripts/sashiko-review.sh --base origin/main --full --agent   # load-bearing pre-merge review
+scripts/sashiko-review.sh --commit <fix_sha> --agent          # follow-up round on fix-up commit
 ```
 
 Review the Sashiko findings against the diff, any cited board task (`hotbed board read <id>`),
