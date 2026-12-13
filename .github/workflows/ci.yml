@@ -421,13 +421,15 @@ jobs:
   # Static Linux musl release binaries (cladefsd, cladefsctl, cladefs-gc, machined) for both
   # x86-64 and arm64, built hermetically via Bazel (`--config=musl-*` + `toolchains_musl` + LLD)
   # with mimalloc so one binary per architecture runs across Ubuntu, Debian, and Fedora Asahi
-  # (16 KiB pages) with zero glibc version coupling.
+  # (16 KiB pages) with zero glibc version coupling. Both targets cross-compile on ubuntu-24.04
+  # (amd64) so CI never blocks on the single arm64 runner or maintains a separate arm64 Bazel
+  # repo cache; the arm64 binary is smoke-tested under qemu-aarch64-static.
   # Runs on push to main and workflow_dispatch (skipped on PRs to save ~21 runner-min/PR).
   musl-release:
     name: musl release (${{ matrix.target }})
     needs: [firecracker-lock, changes]
     if: needs.changes.outputs.run_musl_release == 'true'
-    runs-on: ${{ matrix.runner }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -435,18 +437,22 @@ jobs:
         include:
           - target: x86_64-unknown-linux-musl
             bazel_config: musl-x86_64
-            runner: ubuntu-24.04
+            packages: lld
+            elf_machine: Advanced Micro Devices X86-64
+            smoke_runner: ""
           - target: aarch64-unknown-linux-musl
             bazel_config: musl-aarch64
-            runner: ubuntu-24.04-arm
+            packages: lld qemu-user-static
+            elf_machine: AArch64
+            smoke_runner: qemu-aarch64-static
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: true
-      - name: Install lld for Bazel host links
+      - name: Install build and verification tools
         uses: ./.github/actions/apt-install
         with:
-          packages: lld
+          packages: ${{ matrix.packages }}
       - name: Bazel
         uses: ./.github/actions/bazel
         with:
@@ -462,4 +468,15 @@ jobs:
             bins+=("$bin")
           done
           musl_verify_static --require-debug-line "${bins[@]}"
-          "${bins[1]}" --version
+          for bin in "${bins[@]}"; do
+            readelf -h "$bin" | grep "Machine:.*${{ matrix.elf_machine }}" > /dev/null || {
+              echo "unexpected ELF machine for $bin (expected ${{ matrix.elf_machine }})" >&2
+              readelf -h "$bin" >&2
+              exit 1
+            }
+          done
+          if [[ -n "${{ matrix.smoke_runner }}" ]]; then
+            "${{ matrix.smoke_runner }}" "${bins[1]}" --version
+          else
+            "${bins[1]}" --version
+          fi

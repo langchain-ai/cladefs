@@ -18,6 +18,7 @@ from script import SCRIPTS
 ROOT = SCRIPTS.parent
 SCRIPT = SCRIPTS / "build-musl.sh"
 CI = ROOT / ".github" / "workflows" / "ci.yml"
+RELEASE = ROOT / ".github" / "workflows" / "release.yml"
 
 
 def write_exec(path: Path, content: str) -> None:
@@ -163,12 +164,30 @@ fi
         match = re.search(r"^  musl-release:\n(.*?)(?=^  \S|\Z)", text, re.MULTILINE | re.DOTALL)
         self.assertIsNotNone(match, "ci.yml missing musl-release job")
         job = match.group(1)
+        self.assertIn("runs-on: ubuntu-24.04\n", job)
+        self.assertNotIn("ubuntu-24.04-arm", job)
         self.assertIn("x86_64-unknown-linux-musl", job)
         self.assertIn("aarch64-unknown-linux-musl", job)
         self.assertIn("musl-x86_64", job)
         self.assertIn("musl-aarch64", job)
         self.assertIn("//:release_bins", job)
         self.assertIn("musl_verify_static --require-debug-line", job)
+        self.assertIn("qemu-user-static", job)
+        self.assertIn("qemu-aarch64-static", job)
+        self.assertIn("readelf -h", job)
+
+    def test_release_binaries_cross_build_both_musl_targets_on_amd64(self):
+        text = RELEASE.read_text()
+        match = re.search(r"^  binaries:\n(.*?)(?=^  \S|\Z)", text, re.MULTILINE | re.DOTALL)
+        self.assertIsNotNone(match, "release.yml missing binaries job")
+        job = match.group(1)
+        self.assertIn("runs-on: ubuntu-24.04\n", job)
+        self.assertNotIn("ubuntu-24.04-arm", job)
+        self.assertIn("musl-x86_64", job)
+        self.assertIn("musl-aarch64", job)
+        self.assertIn("qemu-user-static", job)
+        self.assertIn("qemu-aarch64-static", job)
+        self.assertIn("readelf -h", job)
 
 
 if __name__ == "__main__":
