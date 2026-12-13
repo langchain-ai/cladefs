@@ -380,6 +380,26 @@ pub unsafe extern "C" fn cladefs_fskit_getattr(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn cladefs_fskit_cached_stat(
+    vol: *const CladefsVolume,
+    item_id: u64,
+    out: *mut CladefsStat,
+) -> i32 {
+    if vol.is_null() || out.is_null() {
+        return libc::EINVAL;
+    }
+    match catch_unwind(AssertUnwindSafe(|| unsafe { &*vol }.inner.cached_stat(item_id))) {
+        Ok(Ok(st)) => {
+            unsafe { *out = fill_stat(item_id, &st) };
+            0
+        }
+        Ok(Err(e)) => e,
+        // Convert panic to an FFI failure without unwinding across the boundary.
+        Err(_) => libc::EIO,
+    }
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn cladefs_fskit_setattr(
     vol: *const CladefsVolume,
     item_id: u64,
@@ -604,13 +624,15 @@ pub unsafe extern "C" fn cladefs_fskit_unlink(
     name: *const u8,
     name_len: usize,
     is_dir: bool,
+    target_id: u64,
 ) -> i32 {
     if vol.is_null() || name.is_null() {
         return libc::EINVAL;
     }
     match catch_unwind(AssertUnwindSafe(|| {
         let name_slice = unsafe { slice::from_raw_parts(name, name_len) };
-        unsafe { &*vol }.inner.unlink(dir_id, name_slice, is_dir)
+        let target = (target_id != 0).then_some(target_id);
+        unsafe { &*vol }.inner.unlink_item(dir_id, name_slice, is_dir, target)
     })) {
         Ok(Ok(())) => 0,
         Ok(Err(e)) => e,
@@ -628,6 +650,8 @@ pub unsafe extern "C" fn cladefs_fskit_rename(
     new_dir_id: u64,
     new_name: *const u8,
     new_name_len: usize,
+    moved_id: u64,
+    over_id: u64,
 ) -> i32 {
     if vol.is_null() || old_name.is_null() || new_name.is_null() {
         return libc::EINVAL;
@@ -635,7 +659,11 @@ pub unsafe extern "C" fn cladefs_fskit_rename(
     match catch_unwind(AssertUnwindSafe(|| {
         let old_slice = unsafe { slice::from_raw_parts(old_name, old_name_len) };
         let new_slice = unsafe { slice::from_raw_parts(new_name, new_name_len) };
-        unsafe { &*vol }.inner.rename(old_dir_id, old_slice, new_dir_id, new_slice)
+        let moved = (moved_id != 0).then_some(moved_id);
+        let over = (over_id != 0).then_some(over_id);
+        unsafe { &*vol }
+            .inner
+            .rename_item(old_dir_id, old_slice, new_dir_id, new_slice, moved, over)
     })) {
         Ok(Ok(())) => 0,
         Ok(Err(e)) => e,
@@ -688,6 +716,66 @@ pub unsafe extern "C" fn cladefs_fskit_write(
     })) {
         Ok(Ok(n)) => {
             unsafe { *out_written = n };
+            0
+        }
+        Ok(Err(e)) => e,
+        // Convert panic to an FFI failure without unwinding across the boundary.
+        Err(_) => libc::EIO,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cladefs_fskit_read_stat(
+    vol: *const CladefsVolume,
+    item_id: u64,
+    offset: u64,
+    dst: *mut u8,
+    len: usize,
+    out_read: *mut usize,
+    out_stat: *mut CladefsStat,
+) -> i32 {
+    if vol.is_null() || out_read.is_null() || out_stat.is_null() || (len > 0 && dst.is_null()) {
+        return libc::EINVAL;
+    }
+    match catch_unwind(AssertUnwindSafe(|| {
+        let buf = if len == 0 { &mut [] } else { unsafe { slice::from_raw_parts_mut(dst, len) } };
+        unsafe { &*vol }.inner.read_with_stat(item_id, offset, buf)
+    })) {
+        Ok(Ok((n, st))) => {
+            unsafe {
+                *out_read = n;
+                *out_stat = fill_stat(item_id, &st);
+            }
+            0
+        }
+        Ok(Err(e)) => e,
+        // Convert panic to an FFI failure without unwinding across the boundary.
+        Err(_) => libc::EIO,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cladefs_fskit_write_stat(
+    vol: *const CladefsVolume,
+    item_id: u64,
+    offset: u64,
+    src: *const u8,
+    len: usize,
+    out_written: *mut usize,
+    out_stat: *mut CladefsStat,
+) -> i32 {
+    if vol.is_null() || out_written.is_null() || out_stat.is_null() || (len > 0 && src.is_null()) {
+        return libc::EINVAL;
+    }
+    match catch_unwind(AssertUnwindSafe(|| {
+        let buf = if len == 0 { &[] } else { unsafe { slice::from_raw_parts(src, len) } };
+        unsafe { &*vol }.inner.write_with_stat(item_id, offset, buf)
+    })) {
+        Ok(Ok((n, st))) => {
+            unsafe {
+                *out_written = n;
+                *out_stat = fill_stat(item_id, &st);
+            }
             0
         }
         Ok(Err(e)) => e,

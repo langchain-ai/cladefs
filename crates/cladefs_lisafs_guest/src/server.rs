@@ -2002,6 +2002,33 @@ pub fn bind_vsock(port: u32) -> std::io::Result<OwnedFd> {
     // SAFETY: `fd` is a newly created valid socket descriptor.
     let owned = unsafe { OwnedFd::from_raw_fd(fd) };
 
+    // Request a 2 MiB AF_VSOCK buffer window (inherited by accepted streams) so 1 MiB LISAFS
+    // reads/writes stream without credit-update stalls. Best-effort: kernels with lower caps keep
+    // their default buffer size.
+    const SOL_VSOCK: libc::c_int = libc::AF_VSOCK;
+    const SO_VM_SOCKETS_BUFFER_SIZE: libc::c_int = 0;
+    const SO_VM_SOCKETS_BUFFER_MAX_SIZE: libc::c_int = 2;
+    let buf_bytes: u64 = 2 * 1024 * 1024;
+    // SAFETY: `owned` is a valid AF_VSOCK socket and `buf_bytes` is a valid `u64`.
+    unsafe {
+        // Best-effort tuning: kernels with lower vsock buffer caps keep their default.
+        let _ = libc::setsockopt(
+            owned.as_raw_fd(),
+            SOL_VSOCK,
+            SO_VM_SOCKETS_BUFFER_MAX_SIZE,
+            (&raw const buf_bytes).cast(),
+            std::mem::size_of::<u64>() as libc::socklen_t,
+        );
+        // Best-effort tuning: kernels with lower vsock buffer caps keep their default.
+        let _ = libc::setsockopt(
+            owned.as_raw_fd(),
+            SOL_VSOCK,
+            SO_VM_SOCKETS_BUFFER_SIZE,
+            (&raw const buf_bytes).cast(),
+            std::mem::size_of::<u64>() as libc::socklen_t,
+        );
+    }
+
     let mut addr: libc::sockaddr_vm = unsafe { std::mem::zeroed() };
     addr.svm_family = libc::AF_VSOCK as libc::sa_family_t;
     addr.svm_cid = libc::VMADDR_CID_ANY;

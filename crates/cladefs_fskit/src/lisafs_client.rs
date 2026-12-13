@@ -35,15 +35,26 @@ pub struct WalkResult {
 }
 
 /// Synchronous LISAFS client over a framed socket stream (`SockHeader` + payload).
+///
+/// Reuses `tx_buf` and `rx_buf` across RPCs and coalesces header + payload into a single
+/// `write_all` call so each RPC triggers only one host→guest vsock wakeup with zero per-call heap
+/// allocations on the steady-state I/O path.
 pub struct LisafsClient<S> {
     stream: S,
     max_message_size: u32,
+    tx_buf: Vec<u8>,
+    rx_buf: Vec<u8>,
 }
 
 impl<S: Read + Write> LisafsClient<S> {
     /// Creates a new client over `stream` prior to `mount()`.
     pub fn new(stream: S) -> Self {
-        Self { stream, max_message_size: DEFAULT_MAX_MESSAGE_SIZE }
+        Self {
+            stream,
+            max_message_size: DEFAULT_MAX_MESSAGE_SIZE,
+            tx_buf: Vec::with_capacity(4096),
+            rx_buf: Vec::with_capacity(4096),
+        }
     }
 
     /// Negotiated maximum message payload size.
@@ -51,19 +62,10 @@ impl<S: Read + Write> LisafsClient<S> {
         self.max_message_size
     }
 
-    /// Sends one LISAFS request and returns the raw response payload, mapping `MID_ERROR` into
-    /// a host POSIX errno.
-    fn rpc(&mut self, mid: Mid, payload: &[u8]) -> FsResult<Vec<u8>> {
-        let payload_len = u32::try_from(payload.len()).map_err(|_| libc::EINVAL)?;
-        if payload_len > self.max_message_size.max(DEFAULT_MAX_MESSAGE_SIZE) {
-            return Err(libc::EMSGSIZE);
-        }
-        let hdr = SockHeader { payload_len, mid }.encode();
-        self.stream.write_all(&hdr).map_err(|_| libc::EIO)?;
-        if !payload.is_empty() {
-            self.stream.write_all(payload).map_err(|_| libc::EIO)?;
-        }
-        self.stream.flush().map_err(|_| libc::EIO)?;
+    /// Writes `self.tx_buf` (already framed with `SockHeader` + payload) in a single `write_all`
+    /// and reads the framed reply into `self.rx_buf`, returning a slice of the reply payload.
+    fn send_framed_and_recv(&mut self, mid: Mid) -> FsResult<&[u8]> {
+        self.stream.write_all(&self.tx_buf).map_err(|_| libc::EIO)?;
 
         let mut resp_hdr_bytes = [0u8; SOCK_HEADER_LEN];
         self.stream.read_exact(&mut resp_hdr_bytes).map_err(|_| libc::EIO)?;
@@ -74,12 +76,12 @@ impl<S: Read + Write> LisafsClient<S> {
             return Err(libc::EIO);
         }
         let resp_len = resp_hdr.payload_len as usize;
-        let mut resp_buf = vec![0u8; resp_len];
+        self.rx_buf.resize(resp_len, 0);
         if resp_len > 0 {
-            self.stream.read_exact(&mut resp_buf).map_err(|_| libc::EIO)?;
+            self.stream.read_exact(&mut self.rx_buf).map_err(|_| libc::EIO)?;
         }
         if resp_hdr.mid == MID_ERROR {
-            let mut c = Cursor::new(&resp_buf);
+            let mut c = Cursor::new(&self.rx_buf);
             let err = ErrorResp::decode(&mut c).map_err(|_| libc::EIO)?;
             let linux_err = i32::try_from(err.errno).unwrap_or(libc::EIO);
             return Err(linux_errno_to_host(linux_err));
@@ -87,13 +89,30 @@ impl<S: Read + Write> LisafsClient<S> {
         if resp_hdr.mid != mid {
             return Err(libc::EIO);
         }
-        Ok(resp_buf)
+        Ok(&self.rx_buf)
+    }
+
+    /// Sends one LISAFS request and returns the raw response payload, mapping `MID_ERROR` into
+    /// a host POSIX errno.
+    fn rpc(&mut self, mid: Mid, payload: &[u8]) -> FsResult<&[u8]> {
+        let payload_len = u32::try_from(payload.len()).map_err(|_| libc::EINVAL)?;
+        if payload_len > self.max_message_size.max(DEFAULT_MAX_MESSAGE_SIZE) {
+            return Err(libc::EMSGSIZE);
+        }
+        let total = SOCK_HEADER_LEN.checked_add(payload.len()).ok_or(libc::EINVAL)?;
+        self.tx_buf.clear();
+        self.tx_buf.reserve(total);
+        self.tx_buf.extend_from_slice(&SockHeader { payload_len, mid }.encode());
+        self.tx_buf.extend_from_slice(payload);
+        self.send_framed_and_recv(mid)
     }
 
     pub fn mount(&mut self) -> FsResult<MountResp> {
-        let resp_buf = self.rpc(MID_MOUNT, &[])?;
-        let mut c = Cursor::new(&resp_buf);
-        let resp = MountResp::decode(&mut c).map_err(|_| libc::EIO)?;
+        let resp = {
+            let resp_buf = self.rpc(MID_MOUNT, &[])?;
+            let mut c = Cursor::new(resp_buf);
+            MountResp::decode(&mut c).map_err(|_| libc::EIO)?
+        };
         if resp.max_message_size >= 4096 {
             self.max_message_size = resp.max_message_size.min(MAX_ALLOWED_MESSAGE_SIZE);
         }
@@ -104,7 +123,7 @@ impl<S: Read + Write> LisafsClient<S> {
         let mut w = Writer::with_capacity(8);
         w.u64(fd);
         let resp_buf = self.rpc(MID_FSTAT, w.as_slice())?;
-        let mut c = Cursor::new(&resp_buf);
+        let mut c = Cursor::new(resp_buf);
         Statx::decode(&mut c).map_err(|_| libc::EIO)
     }
 
@@ -112,7 +131,7 @@ impl<S: Read + Write> LisafsClient<S> {
         let mut w = Writer::with_capacity(64);
         req.encode(&mut w);
         let resp_buf = self.rpc(MID_SET_STAT, w.as_slice())?;
-        let mut c = Cursor::new(&resp_buf);
+        let mut c = Cursor::new(resp_buf);
         let resp = SetStatResp::decode(&mut c).map_err(|_| libc::EIO)?;
         if resp.failure_mask != 0 {
             let linux_err = i32::try_from(resp.failure_errno).unwrap_or(libc::EIO);
@@ -126,7 +145,7 @@ impl<S: Read + Write> LisafsClient<S> {
         w.u64(dir_fd);
         w.string_array(components).map_err(|_| libc::ENAMETOOLONG)?;
         let resp_buf = self.rpc(MID_WALK, w.as_slice())?;
-        let mut c = Cursor::new(&resp_buf);
+        let mut c = Cursor::new(resp_buf);
         let status = c.u8().map_err(|_| libc::EIO)?;
         if status != WALK_SUCCESS
             && status != WALK_COMPONENT_DOES_NOT_EXIST
@@ -152,7 +171,7 @@ impl<S: Read + Write> LisafsClient<S> {
         w.u64(dir_fd);
         w.string_array(components).map_err(|_| libc::ENAMETOOLONG)?;
         let resp_buf = self.rpc(MID_WALK_STAT, w.as_slice())?;
-        let mut c = Cursor::new(&resp_buf);
+        let mut c = Cursor::new(resp_buf);
         let count = usize::from(c.u16().map_err(|_| libc::EIO)?);
         if count > components.len() {
             return Err(libc::EIO);
@@ -170,7 +189,7 @@ impl<S: Read + Write> LisafsClient<S> {
         w.u32(linux_flags);
         w.u32(0);
         let resp_buf = self.rpc(MID_OPEN_AT, w.as_slice())?;
-        let mut c = Cursor::new(&resp_buf);
+        let mut c = Cursor::new(resp_buf);
         c.u64().map_err(|_| libc::EIO)
     }
 
@@ -185,7 +204,7 @@ impl<S: Read + Write> LisafsClient<S> {
         w.u32(linux_flags);
         w.sized_bytes(name).map_err(|_| libc::ENAMETOOLONG)?;
         let resp_buf = self.rpc(MID_OPEN_CREATE_AT, w.as_slice())?;
-        let mut c = Cursor::new(&resp_buf);
+        let mut c = Cursor::new(resp_buf);
         let inode = Inode::decode(&mut c).map_err(|_| libc::EIO)?;
         let open_fd = c.u64().map_err(|_| libc::EIO)?;
         Ok((inode, open_fd))
@@ -225,13 +244,12 @@ impl<S: Read + Write> LisafsClient<S> {
                 .checked_add(u64::try_from(total_read).map_err(|_| libc::EINVAL)?)
                 .ok_or(libc::EINVAL)?;
 
-            let mut w = Writer::with_capacity(24);
-            w.u64(off);
-            w.u64(open_fd);
-            w.u32(want_u32);
-            w.u32(0);
-            let resp_buf = self.rpc(MID_PREAD, w.as_slice())?;
-            let mut c = Cursor::new(&resp_buf);
+            let mut req_bytes = [0u8; 24];
+            req_bytes.get_mut(0..8).ok_or(libc::EIO)?.copy_from_slice(&off.to_le_bytes());
+            req_bytes.get_mut(8..16).ok_or(libc::EIO)?.copy_from_slice(&open_fd.to_le_bytes());
+            req_bytes.get_mut(16..20).ok_or(libc::EIO)?.copy_from_slice(&want_u32.to_le_bytes());
+            let resp_buf = self.rpc(MID_PREAD, &req_bytes)?;
+            let mut c = Cursor::new(resp_buf);
             let got_u64 = c.u64().map_err(|_| libc::EIO)?;
             let got = usize::try_from(got_u64).map_err(|_| libc::EIO)?;
             if got > want {
@@ -250,7 +268,7 @@ impl<S: Read + Write> LisafsClient<S> {
     }
 
     /// Writes `src` to `open_fd` starting at `offset`, transparently chunking across
-    /// `max_message_size`.
+    /// `max_message_size` directly in `self.tx_buf` (zero intermediate allocation).
     pub fn pwrite(&mut self, open_fd: Fdid, offset: u64, src: &[u8]) -> FsResult<usize> {
         let max_chunk =
             usize::try_from(self.max_message_size.saturating_sub(64)).unwrap_or(4096).max(4096);
@@ -264,14 +282,19 @@ impl<S: Read + Write> LisafsClient<S> {
             let off = offset
                 .checked_add(u64::try_from(total_written).map_err(|_| libc::EINVAL)?)
                 .ok_or(libc::EINVAL)?;
+            let payload_len = 20u32.checked_add(want_u32).ok_or(libc::EINVAL)?;
+            let total = SOCK_HEADER_LEN.checked_add(payload_len as usize).ok_or(libc::EINVAL)?;
 
-            let mut w = Writer::with_capacity(20usize.saturating_add(want));
-            w.u64(off);
-            w.u64(open_fd);
-            w.u32(want_u32);
-            w.bytes(chunk);
-            let resp_buf = self.rpc(MID_PWRITE, w.as_slice())?;
-            let mut c = Cursor::new(&resp_buf);
+            self.tx_buf.clear();
+            self.tx_buf.reserve(total);
+            self.tx_buf.extend_from_slice(&SockHeader { payload_len, mid: MID_PWRITE }.encode());
+            self.tx_buf.extend_from_slice(&off.to_le_bytes());
+            self.tx_buf.extend_from_slice(&open_fd.to_le_bytes());
+            self.tx_buf.extend_from_slice(&want_u32.to_le_bytes());
+            self.tx_buf.extend_from_slice(chunk);
+
+            let resp_buf = self.send_framed_and_recv(MID_PWRITE)?;
+            let mut c = Cursor::new(resp_buf);
             let written_u64 = c.u64().map_err(|_| libc::EIO)?;
             let written = usize::try_from(written_u64).map_err(|_| libc::EIO)?;
             if written > want {
@@ -290,7 +313,7 @@ impl<S: Read + Write> LisafsClient<S> {
         common.encode(&mut w);
         w.sized_bytes(name).map_err(|_| libc::ENAMETOOLONG)?;
         let resp_buf = self.rpc(MID_MKDIR_AT, w.as_slice())?;
-        let mut c = Cursor::new(&resp_buf);
+        let mut c = Cursor::new(resp_buf);
         Inode::decode(&mut c).map_err(|_| libc::EIO)
     }
 
@@ -309,7 +332,7 @@ impl<S: Read + Write> LisafsClient<S> {
         w.sized_bytes(name).map_err(|_| libc::ENAMETOOLONG)?;
         w.sized_bytes(target).map_err(|_| libc::ENAMETOOLONG)?;
         let resp_buf = self.rpc(MID_SYMLINK_AT, w.as_slice())?;
-        let mut c = Cursor::new(&resp_buf);
+        let mut c = Cursor::new(resp_buf);
         Inode::decode(&mut c).map_err(|_| libc::EIO)
     }
 
@@ -319,7 +342,7 @@ impl<S: Read + Write> LisafsClient<S> {
         w.u64(target_fd);
         w.sized_bytes(name).map_err(|_| libc::ENAMETOOLONG)?;
         let resp_buf = self.rpc(MID_LINK_AT, w.as_slice())?;
-        let mut c = Cursor::new(&resp_buf);
+        let mut c = Cursor::new(resp_buf);
         Inode::decode(&mut c).map_err(|_| libc::EIO)
     }
 
@@ -327,7 +350,7 @@ impl<S: Read + Write> LisafsClient<S> {
         let mut w = Writer::with_capacity(8);
         w.u64(control_fd);
         let resp_buf = self.rpc(MID_FSTAT_FS, w.as_slice())?;
-        let mut c = Cursor::new(&resp_buf);
+        let mut c = Cursor::new(resp_buf);
         StatFs::decode(&mut c).map_err(|_| libc::EIO)
     }
 
@@ -351,7 +374,7 @@ impl<S: Read + Write> LisafsClient<S> {
         let mut w = Writer::with_capacity(8);
         w.u64(control_fd);
         let resp_buf = self.rpc(MID_READ_LINK_AT, w.as_slice())?;
-        let mut c = Cursor::new(&resp_buf);
+        let mut c = Cursor::new(resp_buf);
         Ok(c.sized_bytes().map_err(|_| libc::EIO)?.to_vec())
     }
 
@@ -393,7 +416,7 @@ impl<S: Read + Write> LisafsClient<S> {
         w.i32(count);
         w.u32(0);
         let resp_buf = self.rpc(MID_GETDENTS64, w.as_slice())?;
-        let mut c = Cursor::new(&resp_buf);
+        let mut c = Cursor::new(resp_buf);
         let n = usize::from(c.u16().map_err(|_| libc::EIO)?);
         // Each wire dirent is at least 27 bytes; bound allocation against remaining bytes.
         let min_bytes = n.checked_mul(27).ok_or(libc::EIO)?;
@@ -418,7 +441,7 @@ impl<S: Read + Write> LisafsClient<S> {
         w.u32(buf_size);
         w.sized_bytes(name).map_err(|_| libc::ENAMETOOLONG)?;
         let resp_buf = self.rpc(MID_FGET_XATTR, w.as_slice())?;
-        let mut c = Cursor::new(&resp_buf);
+        let mut c = Cursor::new(resp_buf);
         Ok(c.sized_bytes().map_err(|_| libc::EIO)?.to_vec())
     }
 
@@ -443,7 +466,7 @@ impl<S: Read + Write> LisafsClient<S> {
         w.u64(control_fd);
         w.u64(req_size);
         let resp_buf = self.rpc(MID_FLIST_XATTR, w.as_slice())?;
-        let mut c = Cursor::new(&resp_buf);
+        let mut c = Cursor::new(resp_buf);
         let items = c.string_array(4096).map_err(|_| libc::EIO)?;
         Ok(items.into_iter().map(|s| s.to_vec()).collect())
     }

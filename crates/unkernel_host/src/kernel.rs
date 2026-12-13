@@ -11,7 +11,9 @@ use crate::dax::{
 };
 use crate::jit::JitHost;
 use crate::tty::{self, ExecOutput, TTY_PORT};
-use crate::vsock::{IRQ_VSOCK, VsockAction, VsockHost, VsockNotifyFn, VsockStream};
+use crate::vsock::{
+    DEFAULT_BUF_ALLOC, IRQ_VSOCK, VsockAction, VsockHost, VsockNotifyFn, VsockStream,
+};
 use crate::wasi::{ConsoleSink, ERRNO_SUCCESS, EXIT_PANIC, RamSlice, WasiHost};
 use crate::wasm_cache::{self, WasmCacheKey};
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -62,6 +64,9 @@ pub struct VmConfig {
     pub jit: bool,
     /// Enable `kwvsock` (`AF_VSOCK`). Defaults to `true`.
     pub vsock: bool,
+    /// Per-connection `kwvsock` receive/transmit credit window in bytes (clamped to
+    /// `[64 KiB, MAX_BUF_ALLOC]`). Defaults to `DEFAULT_BUF_ALLOC` (256 KiB).
+    pub vsock_buf_alloc: u32,
     /// Attached `kwdax` devices (`/dev/kwdax0`, ...).
     pub dax: Vec<Box<dyn DaxDevice>>,
     /// Attached `kwblk` block devices (`/dev/wda`, `/dev/wdb`, ...) for stock `unkernel.wasm`.
@@ -81,6 +86,7 @@ impl VmConfig {
             memory_mib: 256,
             jit: true,
             vsock: true,
+            vsock_buf_alloc: DEFAULT_BUF_ALLOC,
             dax: Vec::new(),
             block: Vec::new(),
             console_sink: None,
@@ -956,7 +962,7 @@ fn init_vm(
     let vsock_notify: VsockNotifyFn = Arc::new(move |action| {
         wake_for_vsock.push(VmCommand::VsockAction(action));
     });
-    let vsock = VsockHost::new(config.vsock, vsock_notify);
+    let vsock = VsockHost::new(config.vsock, vsock_notify).with_buf_alloc(config.vsock_buf_alloc);
 
     let state_rc = Rc::new(RefCell::new(VmState {
         iso: iso.clone(),

@@ -35,7 +35,9 @@ pub const VSOCK_SHUTDOWN_SEND: u32 = 2;
 const ERR_ENODEV: i32 = -19;
 const ERR_EINVAL: i32 = -22;
 const FIRST_HOST_PORT: u32 = 49152;
-const DEFAULT_BUF_ALLOC: u32 = 256 << 10;
+pub const DEFAULT_BUF_ALLOC: u32 = 256 << 10;
+const MIN_BUF_ALLOC: u32 = 64 << 10;
+pub const MAX_BUF_ALLOC: u32 = 2 << 20;
 const DEFAULT_MAX_PAYLOAD: usize = 64 << 10;
 /// Maximum payload accepted from the guest (`VIRTIO_VSOCK_MAX_PKT_BUF_SIZE` / `kwvsock`'s
 /// `tx_bounce`), independent of the guest's receive buffer size (`rx_max`).
@@ -805,6 +807,13 @@ impl VsockHost {
             notify,
             closed: false,
         }
+    }
+
+    /// Configures the per-connection vsock receive/transmit buffer window advertised to the guest,
+    /// clamped to `[64 KiB, MAX_BUF_ALLOC]`.
+    pub fn with_buf_alloc(mut self, buf_alloc: u32) -> Self {
+        self.buf_alloc = buf_alloc.clamp(MIN_BUF_ALLOC, MAX_BUF_ALLOC);
+        self
     }
 
     /// Largest host -> guest payload the guest's RX buffer (`rx_max`) can receive in one packet.

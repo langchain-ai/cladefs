@@ -194,9 +194,20 @@ fn main() {
     install_signal_handlers(Arc::clone(&stop));
 
     let allow_internal_shutdown = init_mount.is_some();
+    let max_message_size = if matches!(init_mount, Some(InitMount::Auto(_))) {
+        2 << 20
+    } else {
+        cladefs_lisafs_guest::wire::DEFAULT_MAX_MESSAGE_SIZE
+    };
     let export = match ExportRoot::open(
         &root_path,
-        Config { read_only, shared_session, allow_internal_shutdown, ..Default::default() },
+        Config {
+            read_only,
+            shared_session,
+            allow_internal_shutdown,
+            max_message_size,
+            ..Default::default()
+        },
     ) {
         Ok(e) => Arc::new(e),
         Err(err) => {

@@ -92,7 +92,7 @@ private func probeMapJit() -> Bool {
 
 @objc
 final class CladeFSUnaryFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations {
-    private var loadedVolume: CladeFSVolume?
+    private var loadedVolume: CladeFSBaseVolume?
     private var securityScopedURL: URL?
 
     func didFinishLoading() {
@@ -166,12 +166,22 @@ final class CladeFSUnaryFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperatio
             volName = "LinuxDisk"
         }
 
-        let volume = CladeFSVolume(
-            volumeID: FSVolume.Identifier(uuid: UUID()),
-            volumeName: FSFileName(string: volName),
-            resource: resource,
-            loadOptions: options.taskOptions
-        )
+        let volume: CladeFSBaseVolume
+        if #available(macOS 27.0, *) {
+            volume = CladeFSVolumeV3(
+                volumeID: FSVolume.Identifier(uuid: UUID()),
+                volumeName: FSFileName(string: volName),
+                resource: resource,
+                loadOptions: options.taskOptions
+            )
+        } else {
+            volume = CladeFSVolume(
+                volumeID: FSVolume.Identifier(uuid: UUID()),
+                volumeName: FSFileName(string: volName),
+                resource: resource,
+                loadOptions: options.taskOptions
+            )
+        }
         self.loadedVolume = volume
         self.containerStatus = .ready
         replyHandler(volume, nil)
