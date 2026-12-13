@@ -30,8 +30,8 @@ m.set_console(std::io::stdout());                 // stream the console as it ru
 assert_eq!(m.run()?, ExitReason::Poweroff);       // `reboot` gives ExitReason::Reset
 ```
 
-The kernel is cladefs's arm64 `Image`, the one Firecracker boots: Linux with Fxfs and the virtio
-extent-store driver, built by `scripts/build-guest-kernel.sh arm64`. It needs `CONFIG_PCI` with
+The kernel is cladefs's arm64 `Image`, the one Firecracker boots: Linux with the `virtio_extent`
+DAX block-device driver, built by `scripts/build-guest-kernel.sh arm64`. It needs `CONFIG_PCI` with
 MSI-X, `CONFIG_VIRTIO_PCI` and a console on the 16550 (`console=ttyS0`).
 
 ### Running commands in the guest

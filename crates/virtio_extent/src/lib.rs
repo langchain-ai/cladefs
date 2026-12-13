@@ -7,12 +7,12 @@
 //! (vendor/firecracker) and libmachine (crates/libmachine), so that its versioned protocol,
 //! which never migrates, can't drift between them.
 //!
-//! A guest that runs Fxfs itself stores its filesystem through this device, as extents its Fxfs
-//! names: immutable pieces of data, written once and sealed by the next commit, freed whole, and
-//! a root naming where the filesystem starts. cladefs's extent daemon, which the device connects
-//! to, keeps them in an cladefs extent store on local disk, and maps sealed extents into the
-//! device's DAX window, its shared memory region 0, from its cache of their pages, which the
-//! host's VMs share.
+//! In disk mode (`VIRTIO_EXTENT_F_DISK`), the guest Linux `virtio_extent` driver presents the
+//! cell's `BlockDevice` as a DAX-capable block device (`/dev/vextN`) for XFS or ext4, reading
+//! shared sealed extents straight from the DAX window and flushing dirty runs via `COMMIT_DIRTY`.
+//! cladefs's extent daemon, which the device connects to, keeps the cell's extents in a local
+//! extent store backed by object storage and maps sealed pages from its extent cache, shared across
+//! VMs on the host.
 //!
 //! - [`protocol`]: the requests, flags, features and configuration space, and the version a
 //!   driver and a snapshot are checked against: `cladefs::extent_requests`'s, which a local

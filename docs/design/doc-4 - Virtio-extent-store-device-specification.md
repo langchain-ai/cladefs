@@ -32,6 +32,11 @@ configuration-change interrupts (for `F_RESIZE` and `F_STATS`), and optionally t
 BAR (`F_DAX`). Feature bits 12 (`F_STREAM`) and 14 (`F_STREAM_WINDOW`) and configuration fields
 `num_request_queues` and `max_segments` are retired.
 
+*Revised (Fxfs retirement / `F_DISK`):* the guest Fxfs port described in the original 2026-10-13
+specification below was retired. Current guests run Linux XFS or ext4 on `/dev/vextN` via disk mode
+(`VIRTIO_EXTENT_F_DISK`), flushing dirty runs over `COMMIT_DIRTY`; see `CONTEXT.md` and
+`docs/architecture.md` for the current guest path.
+
 ## Purpose
 
 Efficient access to object storage from within a guest's kernel. Fxfs is the first client: it

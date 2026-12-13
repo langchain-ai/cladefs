@@ -18,9 +18,9 @@
 //! rises, `current` never falls, and no case of the corpus changes.
 //!
 //! Upgrade ratchets ([`gates::Gates`], [`gates::Ratchet`]) are kept separate from golden-corpus
-//! pinning: each bucket stores just two linear monotonic versions — `storage` (for all host
-//! binaries) and `fxfs` (for guest Linux kernels) — so partial upgrades and rollbacks remain safe
-//! without per-format gate knobs.
+//! pinning: each bucket stores one active monotonic `storage` version (for all host binaries),
+//! alongside the retired `fxfs 66` compatibility line, so partial upgrades and rollbacks remain
+//! safe without per-format gate knobs.
 
 extern crate self as formats;
 

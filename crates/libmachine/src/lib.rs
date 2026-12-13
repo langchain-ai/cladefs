@@ -28,9 +28,9 @@
 //! number of machines restored from it ([`Snapshot`], [`Machine::restore`]), each with its RAM a
 //! copy-on-write mapping of the file, or of memory its caller keeps ([`Machine::restore_onto`]).
 //!
-//! A machine may have cladefs's extent store devices ([`extent`]): its guest's Fxfs on a cell of
-//! cladefs's extent daemon, embedded in the process, which every machine of the process shares
-//! ([`MachineConfig::extent_daemon`], [`MachineConfig::extent_stores`]), its files' data mapped
+//! A machine may have cladefs's extent store devices ([`extent`]): its guest's disks (`/dev/vextN`)
+//! on cells of cladefs's extent daemon, embedded in the process, which every machine of the process
+//! shares ([`MachineConfig::extent_daemon`], [`MachineConfig::extent_stores`]), their data mapped
 //! through a DAX window.
 //!
 //! A machine counts the vCPU exits it takes, by kind ([`Machine::exit_counts`]), so that tests

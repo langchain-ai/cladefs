@@ -159,10 +159,8 @@ ephemeral journal, version directories and the part cache take a root `Dir` each
   server, peers, boot, migration}`, and an image's device, which an import's storage and FUSE's
   read and write through. A simulated host's file has no descriptor: the device's I/O, by its
   files' descriptors on a real host (io_uring, `storage::io`), runs each operation in place on the
-  simulated disk instead, as it is submitted. And Fxfs, which an import fills the image's
-  filesystem with: its executor (`cladefs::executor`) is the simulated host's node, and
-  fuchsia-async's tasks and timers are madsim's; its executors, real tokio runtimes, stay outside
-  (board 5687).
+  simulated disk instead, as it is submitted. (The earlier Fxfs import executor and Fuchsia shims
+  described in the 2026-11-20 spike below have since been retired.)
 - **What stays on the real file system**, outside the simulation: FUSE, the VM sockets and a VM
   process's client, procfs, read traces and stats, the image an import reads, a `file://` bucket,
   the tools.

@@ -3,8 +3,8 @@
 // found in the LICENSE file.
 
 //! cladefs's own: an extent store on local disk, as backlog doc-4's host keeps extents
-//! (TASK-26.10), behind the device Fxfs writes its filesystem to: cladefs's images, and the
-//! extent-store device of a VM's host.
+//! (TASK-26.10), backing cladefs's cells (`BlockDevice` disks, SQLite databases, and VM memory
+//! images) and the extent-store device of a VM's host.
 //!
 //! Extents are written once: from their first write until the next commit, which seals them. They
 //! are freed whole. A cell holds a filesystem, which mints its extents' IDs under its cell's ID; it

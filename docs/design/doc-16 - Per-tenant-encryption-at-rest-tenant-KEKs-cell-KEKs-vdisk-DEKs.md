@@ -110,7 +110,7 @@ say of the clear:
 
 **Not a goal:** keeping plaintext from a compromised host. The extent cache holds plaintext pages,
 as DAX needs: one copy, mapped into every VM's window (README, doc-13). Keeping the host blind needs
-encryption in the guest (Fxfs's fscrypt), and Linux turns DAX off for encrypted inodes, which
+encryption in the guest (e.g., `fscrypt`), and Linux turns DAX off for encrypted inodes, which
 loses cladefs's reason to be. Guest-side encryption stays possible as a tenant's opt-in without DAX;
 it is not this design.
 
@@ -171,9 +171,9 @@ GCM's authentication key. A salt per object makes every subkey new, whatever key
   HMAC-SHA256 under `dek.derive(salt, ["cladefs frame mac"])` in the trailer; restamping a footer
   needs the key and keeps the salt). The
   collector reads them without keys, checking CRCs, as now. They show extent IDs, sizes, the fork
-  tree and live bytes; Fxfs's own metadata (names, inodes, directories) is data inside extents, so
-  encrypted. A bucket writer could tamper with what the collector reads; it can delete objects
-  anyway, so that is no new power.
+  tree and live bytes; the guest filesystem's own metadata (names, inodes, directories) is data inside
+  extents, so encrypted. A bucket writer could tamper with what the collector reads; it can delete
+  objects anyway, so that is no new power.
 - **The trailer** gains the salt, the branch and DEK generation, and a flag: FORMAT 2 of
   `extent_frame` (doc-11 rule 1: a FORMAT 1 reader names FORMAT 2, not corrupt). An object in the
   clear says so, its MACs and tags zeros; as its `encryption` is not authenticated, a reader of a branch
