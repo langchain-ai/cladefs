@@ -394,11 +394,18 @@ fn mount_init_dev(
     if read_only {
         base_flags |= libc::MS_RDONLY;
     }
+    let is_kwdax = dev.as_os_str().as_bytes().windows(5).any(|w| w == b"kwdax");
     let attempts: &[(&str, &str, bool)] = if xfs_only {
-        if read_only {
-            &[("xfs", "dax=always,norecovery", false)]
+        if is_kwdax {
+            if read_only {
+                &[("xfs", "dax=always,norecovery", false)]
+            } else {
+                &[("xfs", "dax=always", false)]
+            }
+        } else if read_only {
+            &[("xfs", "norecovery", false)]
         } else {
-            &[("xfs", "dax=always", false)]
+            &[("xfs", "", false)]
         }
     } else if read_only {
         &[

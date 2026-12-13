@@ -598,6 +598,11 @@ struct Policy {
     /// When set, connections on this tenant view may only open managed cells listed here (`EACCES`
     /// for any other cell ID or cell creation). Maps each allowed cell ID to its `read_only` flag.
     allowed_cells: Option<Arc<HashMap<cladefs_core::CellId, bool>>>,
+    /// When set, connections on this tenant view open an independent read-only view of this
+    /// pinned immutable [`cladefs_core::read_only::VersionReader`] (for out-of-process `Serve9p` /
+    /// `ServeNfs` exports of named versions).
+    #[cfg(not(madsim))]
+    pinned_version: Option<Arc<cladefs_core::read_only::VersionReader>>,
 }
 
 /// cladefs: where a tenant's VM processes name cells ([`Policy`]).
@@ -614,12 +619,22 @@ enum CellDirs {
 impl Policy {
     /// A granted tenant's, whose cells are in `dirs`, canonical, sorted and deduplicated.
     fn granted(dirs: Vec<PathBuf>) -> Self {
-        Self { cell_dirs: CellDirs::Dirs(dirs.into()), allowed_cells: None }
+        Self {
+            cell_dirs: CellDirs::Dirs(dirs.into()),
+            allowed_cells: None,
+            #[cfg(not(madsim))]
+            pinned_version: None,
+        }
     }
 
     /// The default tenant's ([`default_tenant_on`]).
     fn default_tenant(daemon: &Daemon) -> Self {
-        Self { cell_dirs: CellDirs::Roots(roots(daemon)), allowed_cells: None }
+        Self {
+            cell_dirs: CellDirs::Roots(roots(daemon)),
+            allowed_cells: None,
+            #[cfg(not(madsim))]
+            pinned_version: None,
+        }
     }
 
     /// Scoped to an explicit set of managed cells `(cell, canonical_dir, read_only)`.
@@ -630,7 +645,23 @@ impl Policy {
         dirs.dedup();
         let allowed: HashMap<cladefs_core::CellId, bool> =
             cells.into_iter().map(|(cell, _, read_only)| (cell, read_only)).collect();
-        Self { cell_dirs: CellDirs::Dirs(dirs.into()), allowed_cells: Some(Arc::new(allowed)) }
+        Self {
+            cell_dirs: CellDirs::Dirs(dirs.into()),
+            allowed_cells: Some(Arc::new(allowed)),
+            pinned_version: None,
+        }
+    }
+
+    /// Scoped exclusively to one pinned immutable version reader (read-only).
+    #[cfg(not(madsim))]
+    fn version(version: Arc<cladefs_core::read_only::VersionReader>) -> Self {
+        let mut allowed = HashMap::with_capacity(1);
+        allowed.insert(version.cell(), true);
+        Self {
+            cell_dirs: CellDirs::Dirs(Arc::from([])),
+            allowed_cells: Some(Arc::new(allowed)),
+            pinned_version: Some(version),
+        }
     }
 }
 
@@ -658,10 +689,14 @@ struct Memory {
 impl Memory {
     /// An arena of its own, and the default one, each read-only (board 13541).
     fn new(daemon: &Daemon) -> std::io::Result<Self> {
-        let public = cladefs_core::pages::physical_memory_read_only_on(&daemon.host)?;
         let arena = cladefs_core::pages::Arena::new_on(&daemon.host)?;
+        Self::for_arena(daemon, arena)
+    }
+
+    fn for_arena(daemon: &Daemon, arena: Arc<cladefs_core::pages::Arena>) -> std::io::Result<Self> {
+        let public = cladefs_core::pages::physical_memory_read_only_on(&daemon.host)?;
         let memory = cladefs_core::pages::arena_memory_read_only_on(&daemon.host, arena.id())
-            .expect("a new arena")?;
+            .expect("arena exists")?;
         let connections = Default::default();
         // cladefs: within every tenant's together (board 8465).
         let in_flight = crate::memory::in_flight_of_a_tenant(daemon);
@@ -965,6 +1000,29 @@ impl Tenant {
             disk: self.disk.clone(),
             _owner: Some(Arc::clone(self)),
         })
+    }
+
+    /// Returns a read-only tenant view exposing one pinned immutable [`VersionReader`] and its
+    /// private slab arena to an out-of-process export helper (`cladefs-unkernel-dax`).
+    #[cfg(not(madsim))]
+    pub(super) fn for_version(
+        daemon: &Arc<Daemon>,
+        version: Arc<cladefs_core::read_only::VersionReader>,
+    ) -> Result<Arc<Self>, Errno> {
+        let arena = version.arena().cloned().ok_or(Errno::EIO)?;
+        let memory = Arc::new(Memory::for_arena(daemon, arena).map_err(|err| {
+            log::error!("cladefsd: version export memory for {}: {err}", version.cell());
+            Errno::EIO
+        })?);
+        let id = version.cell().tenant;
+        Ok(Arc::new(Self {
+            daemon: Arc::clone(daemon),
+            id,
+            policy: Policy::version(version),
+            memory,
+            disk: None,
+            _owner: None,
+        }))
     }
 
     /// Checks whether `cell` is authorized on a cell-scoped tenant view, returning `Some(read_only)`
@@ -2794,6 +2852,12 @@ impl Connection {
                 Request::Open { path, opening: codec::Opening::ReadOnlySqlite, .. } => {
                     self.named(path).map(drop)?;
                 }
+                #[cfg(not(madsim))]
+                Request::Open { path, opening: codec::Opening::Existing, .. }
+                    if self.tenant.policy.pinned_version.is_some() =>
+                {
+                    self.named(path).map(drop)?;
+                }
                 _ => {
                     request.paths().try_for_each(|path| self.authorize(path))?;
                 }
@@ -3624,6 +3688,29 @@ impl Connection {
             return Err(Errno::ENOTSUP);
         }
         let opening = self.opening()?;
+        #[cfg(not(madsim))]
+        if let Some(pinned) = self.tenant.policy.pinned_version.as_ref() {
+            if !matches!(how, codec::Opening::Existing) {
+                return Err(Errno::EROFS);
+            }
+            let cell = self.named(path)?.cell;
+            if cell != pinned.cell() {
+                return Err(Errno::EACCES);
+            }
+            let ro = pinned.open_view()?;
+            let capacity = match ro.info() {
+                Ok(info) => info.capacity,
+                Err(errno) => {
+                    ro.close().await;
+                    return Err(errno);
+                }
+            };
+            let cell = ro.cell();
+            opening.opened_read_only(Arc::new(ro));
+            // Build-ID telemetry is advisory; failure does not invalidate the opened view.
+            let _ = self.report.said_build(build);
+            return Ok((cell, false, capacity));
+        }
         if matches!(how, codec::Opening::ReadOnlySqlite) {
             let cell = self.named(path)?.cell;
             if cell.id == 0 {

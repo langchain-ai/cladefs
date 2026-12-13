@@ -17,3 +17,6 @@ pub mod server;
 /// Default `AF_VSOCK` port on which `cladefs-9pd` listens inside the `unkernel` guest.
 /// Distinct from port 564 (`kw9p` host-to-guest 9P).
 pub const DEFAULT_VSOCK_PORT: u32 = 5640;
+
+/// Default `AF_VSOCK` control port used to request clean unmount + shutdown in `--init-xfs` mode.
+pub const DEFAULT_SHUTDOWN_VSOCK_PORT: u32 = 5641;

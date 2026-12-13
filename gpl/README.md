@@ -1,25 +1,24 @@
-# GPL-2.0 Guest Kernel & Initramfs Corresponding Source
+# GPL-2.0 Guest Kernel & Subprocess Corresponding Source
 
-This directory is the single home in this repository for the **GNU General Public License v2 (GPL-2.0)** source and build scripts used to produce the standalone `unkernel` guest artifacts (`vmlinux` and `base.cpio`) loaded at runtime by `cladefsd` exports (`Serve9p`, `ServeNfs`).
+This directory is the single home in this repository for the **GNU General Public License v2 (GPL-2.0)** source and build rules used to produce the standalone `rekernel` / `unkernel` AOT `wasm2c` subprocess binaries (`cladefs-unkernel-dax` and `unkernel-fs-hardened`) spawned by `cladefsd` (`Serve9p`, `ServeNfs`), `cladefs-gofer`, and `cladefs_fskit`.
 
-> **License boundary:** Nothing under `gpl/` is compiled or linked into `cladefsd` or any other host binary. All host Rust and C++ crates (`crates/cladefsd`, `crates/unkernel_host`, `crates/v8_wasm`, patched V8 14.3, `crates/cladefs_9p_guest`, `crates/cladefs_nfs_guest`, etc.) are licensed under the root **BSD-3-Clause** [LICENSE](../LICENSE). The GPL-2.0 guest artifacts (`vmlinux`, `base.cpio`) are standalone VM images loaded from disk at runtime into an isolated Wasm64 sandbox.
+> **License boundary:** Nothing under `gpl/` is compiled or linked into `cladefsd`, `cladefs-gofer`, `libcladefs_fskit.dylib`, or any other BSD-3-Clause host binary. All host Rust crates (`crates/cladefsd`, `crates/cladefs_gofer`, `crates/cladefs_fskit`, `crates/unkernel_host`, `crates/cladefs_9p_guest`, `crates/cladefs_nfs_guest`, `crates/cladefs_lisafs_guest`, etc.) are licensed under the root **BSD-3-Clause** [LICENSE](../LICENSE). The GPL-2.0 AOT `wasm2c` kernels run strictly as standalone subprocesses communicating with host processes over `AF_UNIX` (`--vm-socket`, `--vsock-fd`, `--blk-fd`, `--dax-read-fd`) with zero Node.js and zero V8.
 
 The full text of the GNU General Public License version 2 is included in [LICENSE](LICENSE).
 
 ---
 
-## What Is Included in Distributed Guest Artifacts
+## What Is Included in Distributed Subprocess Binaries
 
-Whenever `vmlinux` or `base.cpio` is distributed to third parties, GPL-2.0 requires providing (or making a written offer for) the complete **Corresponding Source** for every GPL-2.0 component inside those artifacts:
+Whenever `cladefs-unkernel-dax` or `unkernel-fs-hardened` is distributed to third parties, GPL-2.0 requires providing (or making a written offer for) the complete **Corresponding Source** for every GPL-2.0 component inside those binaries:
 
 | Artifact | Component | License | Source Location / Upstream Pin |
 | --- | --- | --- | --- |
-| `vmlinux` | **Linux 7.3.4** kernel base | GPL-2.0 | Upstream commit `7595a62d45ee1a2297eafa5f2ef5d0a45142d84d` on `https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git` (pinned in `gpl/unkernel/kernel/build.sh` as `LINUX_BASE`) |
-| `vmlinux` | **unkernel** `arch/wasm`, `kwemu`, `kwdax`, XFS-DAX & `knfsd` kernel patches + cladefs overlay patches | GPL-2.0 | `gpl/unkernel/kernel/patches/linux/` + `gpl/patches/` + `gpl/unkernel/src/` (`kwemu`) + `gpl/unkernel/kernel/build.sh` |
-| `base.cpio` | **BusyBox 1.37.0** (Alpine `busybox-static-1.37.0-r31.apk`) | GPL-2.0 | Pinned in `gpl/unkernel/guest/base/pins.sh` (upstream tarball `https://busybox.net/downloads/busybox-1.37.0.tar.bz2`, Alpine `aports` `3.24-stable` `main/busybox`) |
-| `base.cpio` | **`kwbox`**, **`kwtty`**, guest init & base scripts | GPL-2.0-or-later | `gpl/unkernel/guest/src/` and `gpl/unkernel/guest/base/` |
+| `cladefs-unkernel-dax` & `unkernel-fs-hardened` | **Linux 7.3.8** kernel base | GPL-2.0 | Upstream commit `5c986616994475d0e5f56f22dfddd2fadcd2c07b` on `https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git` (pinned in `gpl/rekernel/unkernel/kernel/build.sh` as `LINUX_BASE`) |
+| `cladefs-unkernel-dax` & `unkernel-fs-hardened` | **rekernel / unkernel** `arch/wasm`, `kwemu`, `kwdax`, `kwblk`, `kwvsock`, XFS-DAX, `knfsd`, & `wasm2c-host.c` + cladefs overlay patches | GPL-2.0-or-later | `gpl/rekernel/`, `gpl/rekernel/unkernel/`, `gpl/patches/`, `gpl/cladefs_unkernel_dax/` |
+| `cladefs-unkernel-dax` & `unkernel-fs-hardened` | **wabt (`wasm2c` runtime with `WASM_RT_DAX`)** | Apache-2.0 | `gpl/rekernel/wabt/` |
 
-See also `gpl/unkernel/THIRD-PARTY.md` for full third-party notices carried by `unkernel` outputs.
+All guest initrds (`cladefs-9pd`, `cladefs-nfsd`, `cladefs-lisafsd`) are synthesized in-memory as minimal single-binary PID-1 `newc` CPIO archives—no `base.cpio` or BusyBox image is required.
 
 > **Note on Firecracker / HVF guest kernel:** `cladefs`'s separate x86-64/aarch64 Firecracker/HVF guest kernel patches and drivers (`GPL-2.0` / `GPL-2.0 OR BSD-3-Clause`) live in [`guest/linux/`](../guest/linux/) and are built via [`scripts/guest-kernel.sh`](../scripts/guest-kernel.sh).
 
@@ -27,82 +26,57 @@ See also `gpl/unkernel/THIRD-PARTY.md` for full third-party notices carried by `
 
 ## Submodule Checkout
 
-Initialize or update the `gpl/unkernel` submodule (pinned to the exact commit recorded in git):
+Initialize or update the unified `gpl/rekernel` submodule (which contains `unkernel` and `wabt` recursively):
 
 ```sh
-git submodule update --init gpl/unkernel
+git submodule update --init --recursive gpl/rekernel
 ```
 
 ---
 
-## Rebuilding `vmlinux` and `base.cpio` from Source
+## Rebuilding from Source
 
-From the repository root on Linux (canonical pinned, Bazel-cached target — downloads and caches pinned Linux 7.3.4, LLVM 22.1.8, Zig 0.16.0, CMake 3.31.6, Ninja 1.12.1, and patched `wasm-ld` inside Bazel's cache; requires standard host kbuild utilities `make`, `gcc`, `patch`, `flex`, `bison`, `bc`, `perl`, `awk`, `tar`, `python3`, and `git`; board 17009):
+From the repository root on Linux (canonical pinned, Bazel-cached targets — downloads and caches pinned Linux 7.3.8, LLVM 22.1.8, Zig 0.16.0, CMake 3.31.6, Ninja 1.12.1, and patched `wasm-ld` inside Bazel's cache; zero Node.js and zero V8):
 
 ```sh
-# Pinned, Bazel-cached build of the Wasm64 Linux 7.3.4 DAX kernel (includes gpl/patches/ and
-# 1 TiB wasm64 linear-memory max for cells up to cladefs_core::protocol::MAX_WINDOW = 512 GiB):
-bazel build //gpl:unkernel-vmlinux-dax
-# Output: bazel-bin/gpl/out/vmlinux-dax/vmlinux
+# 1. Standalone GPL-2.0 zero-copy kwdax AOT wasm2c subprocess for cladefsd (Serve9p / ServeNfs)
+#    and cladefs-gofer (includes 1 TiB wasm64 linear-memory max and gpl/patches/*.patch):
+bazel build //gpl:cladefs-unkernel-dax
+# Output: bazel-bin/gpl/cladefs-unkernel-dax
 
-# Guest shell, static BusyBox and kwtty for the 9P and NFS workers.
-bazel build //gpl:unkernel-base
-# Output: bazel-bin/gpl/out/base.cpio
+# 2. Standalone hardened ext4 + XFS wasm2c subprocess for FSKit / kwblk mounts:
+bazel build //gpl:unkernel-fs-hardened
+# Output: bazel-bin/gpl/out/unkernel-fs-hardened
 ```
-
-The base image uses the upstream release builder without the desktop graphics drivers.
-Alpine removed the BusyBox r31 package pinned in the submodule. The Bazel target
-fetches r32 by checksum and stages it in a temporary copy of the guest sources.
 
 ### Verify a named version through both export protocols
 
-On Linux with XFS tools installed, the following test imports a file into XFS,
-boots the two export guests, and reads over TCP. The same clients read previously
-untouched blocks after deletion and collection. A normal stop with an active
-client must return `EBUSY`. The last forced disconnect must release the reference.
+On Linux with XFS tools installed, the following test imports a file into XFS, boots both `Serve9p` and `ServeNfs` exports via `//gpl:cladefs-unkernel-dax`, and verifies reads over TCP, pinned-version isolation across deletion/GC, `EBUSY` on stop with active clients, and release on disconnect:
 
 ```sh
 (
     set -eu
-    # The Linux test sandbox has a private /tmp. Use an absolute path outside it.
     guests=$(mktemp -d "$PWD/.export-guests.XXXXXXXX")
     trap 'rm -rf "$guests"' EXIT
     bazel build --config=musl-aarch64 \
         //crates/cladefs_9p_guest:cladefs-9pd //crates/cladefs_nfs_guest:cladefs-nfsd
     cp -L bazel-bin/crates/cladefs_9p_guest/cladefs-9pd "$guests/"
     cp -L bazel-bin/crates/cladefs_nfs_guest/cladefs-nfsd "$guests/"
-    bazel test --config=v8 --config=sim \
+    bazel test --config=sim \
         --test_env=CLADEFS_9PD_BIN="$guests/cladefs-9pd" \
         --test_env=CLADEFS_NFSD_BIN="$guests/cladefs-nfsd" \
         //crates/cladefsd:version_exports_test
 )
 ```
 
-The `sim` build profile keeps debug assertions enabled for the daemon test
-dependencies. Both guests run on V8 with the real Wasm64 kernel.
-
-### Upstream build
-
-Upstream `unkernel` manual scripts (note: `./gpl/unkernel/kernel/build.sh dax` builds upstream `gpl/unkernel` *without* cladefs's `gpl/patches/*.patch` overlay and caps Wasm64 linear memory at 16 GiB / ~12 GiB max cell size; prefer `bazel build //gpl:unkernel-vmlinux-dax` for `cladefs-gofer`):
-
-```sh
-# 1. Build the Wasm64 Linux 7.3.4 kernel with kwdax, XFS-DAX, and knfsd:
-./gpl/unkernel/kernel/build.sh dax
-# Output: gpl/unkernel/vendor/build/kernel-dax/vmlinux
-
-# 2. Build the base initramfs (BusyBox + kwbox + kwtty):
-./gpl/unkernel/guest/build.sh base
-# Output: gpl/unkernel/vendor/build/initramfs/base.cpio
-```
-
 ---
 
 ## Bundling Complete Corresponding Source for Distribution
 
-To materialize a single self-contained GPL-2.0 Corresponding Source directory (including the exact pinned upstream Linux 7.3.4 source tree, all `gpl/unkernel` patches & `kwbox` sources, the exact upstream BusyBox 1.37.0 source tarball, Alpine `aports` `main/busybox` build/patch files, `LICENSE`, and a SHA-256 `MANIFEST.txt`):
+To materialize a single self-contained GPL-2.0 Corresponding Source directory (including the exact pinned upstream Linux 7.3.8 source tree, `gpl/rekernel`, `gpl/rekernel/unkernel`, `gpl/rekernel/wabt`, `gpl/patches`, `gpl/cladefs_unkernel_dax`, `LICENSE`, and a SHA-256 `MANIFEST.txt`):
 
 ```sh
 ./gpl/bundle-source.sh ./dist/gpl-corresponding-source
 ```
 
-Ship or host the resulting archive alongside any distributed `vmlinux` / `base.cpio` binaries to satisfy GPL-2.0 Section 3 source obligations.
+Ship or host the resulting archive alongside any distributed `cladefs-unkernel-dax` / `unkernel-fs-hardened` binaries to satisfy GPL-2.0 Section 3 source obligations.

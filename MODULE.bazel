@@ -181,7 +181,6 @@ _MEMBER_MANIFESTS = [
     "//crates/sqlite_cladefs:Cargo.toml",
     "//crates/sqlite_cladefs_ext:Cargo.toml",
     "//crates/unkernel_host:Cargo.toml",
-    "//crates/v8_wasm:Cargo.toml",
     "//crates/virtio_extent:Cargo.toml",
 ]
 
@@ -472,31 +471,6 @@ python = use_extension("@rules_python//python/extensions:python.bzl", "python")
 python.toolchain(
     is_default = True,
     python_version = "3.12",
-)
-
-pip = use_extension("@rules_python//python/extensions:pip.bzl", "pip")
-pip.parse(
-    hub_name = "v8_python_deps",
-    python_version = "3.12",
-    requirements_lock = "//tools/bazel:v8.requirements.txt",
-)
-use_repo(pip, "v8_python_deps")
-
-# -----------------------------------------------------------------------------
-# Patched V8 14.3.127.18 for In-Process Wasm + memory64 DAX + WasmJitPool
-# (board 16258)
-# -----------------------------------------------------------------------------
-v8_archive = use_repo_rule("//tools/bazel:v8.bzl", "v8_archive")
-v8_archive(
-    name = "v8",
-    patches = [
-        "//crates/v8_wasm:patches/0001-v8-src-add-memory64-DAX-bounds-check-instrumentation.patch",
-        "//crates/v8_wasm:patches/0002-v8-src-harden-DAX-shared-detach-commit-snapshot-read.patch",
-        "//crates/v8_wasm:patches/0003-v8-restore-memory64-RAM-bulk-op-fast-path-and-tighte.patch",
-        "//crates/v8_wasm:patches/0004-v8-src-add-in-instance-WasmJitPool-with-LRU-warm-cod.patch",
-        "//crates/v8_wasm:patches/0005-v8-use-precomputed-memory0_safe_limit-for-2-insn-mem.patch",
-        "//crates/v8_wasm:patches/0006-v8-liftoff-use-64-bit-compare-for-dax-total-size-in.patch",
-    ],
 )
 
 # -----------------------------------------------------------------------------

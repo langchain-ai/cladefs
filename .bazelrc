@@ -68,16 +68,6 @@ build:linux --host_linkopt=-fuse-ld=lld
 # (board 16820).
 build --@rules_rust//rust/settings:pipelined_compilation=True
 
-# In-process V8 (board 16258): opt-in via --config=v8 so routine builds do not compile V8.
-# Disable pointer compression so memory64 DAX backing stores can be externally mmap'd up to 1 TiB,
-# and compile V8 optimized with -fno-exceptions (except torque).
-build:v8 --//tools/bazel:v8=true
-build --@v8//:v8_enable_pointer_compression=False
-build --per_file_copt=external/.*v8@-fno-exceptions,-Wno-error,-Wno-invalid-offsetof,-Wno-unused-function,-Wno-deprecated-declarations,-Wno-unneeded-internal-declaration
-build --per_file_copt=external/.*v8/src/torque@-fexceptions
-build --per_file_copt=external/.*v8/src/objects/simd\.cc@-flax-vector-conversions
-build --per_file_copt=external/.*v8/src@-O3
-
 build --incompatible_default_to_explicit_init_py
 
 # Always show error output on failing tests and send glibc fatal errors to stderr (TASK-100).

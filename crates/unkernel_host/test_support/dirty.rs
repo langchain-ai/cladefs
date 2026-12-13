@@ -36,7 +36,7 @@ impl<'a> Report<'a> {
         }
         let count = if overflow { opts.dirty_cap + 1 } else { pfns.len() as u32 };
         // SAFETY: the count is an AtomicU32 owned by pages.
-        unsafe { AtomicU32::from_ptr(opts.dirty_count) }.store(count, Ordering::Release);
+        unsafe { &*opts.dirty_count }.store(count, Ordering::Release);
         Self { pages, pfns, paused: Cell::new(false) }
     }
 
@@ -45,14 +45,13 @@ impl<'a> Report<'a> {
     }
 }
 
-// The normal Bazel suite links without V8. Model its destructive rearm,
-// deliberately allowing duplicate PFNs on the fast path.
+// Model wasm2c's destructive rearm, deliberately allowing duplicate PFNs on the fast path.
 impl DirtyReport for Report<'_> {
     fn begin(&self, out: &mut [u32]) -> usize {
         assert!(!self.paused.replace(true));
         let opts = self.pages.options(None, ptr::null_mut(), false);
         // SAFETY: same owner and lifetime as in new.
-        let n = unsafe { AtomicU32::from_ptr(opts.dirty_count) }.swap(0, Ordering::AcqRel);
+        let n = unsafe { &*opts.dirty_count }.swap(0, Ordering::AcqRel);
         if n > opts.dirty_cap {
             assert!(out.len() >= self.pfns.len());
             let mut total = 0;
@@ -205,37 +204,29 @@ pub fn exercise(disk: Disk, inspect: impl FnOnce(&State), clean: bool) {
     blocks.write(0, &[7; 65536]).unwrap();
     blocks.flush().unwrap();
 
-    mem = if v8_wasm::is_available() {
-        let iso = v8_wasm::Isolate::new().unwrap();
-        let mem =
-            disk.create_memory(&iso, layout.ram_bytes, layout.total_bytes, false).unwrap().unwrap();
-        disk.attach_memory(&mem, layout).unwrap();
-        Some(mem)
-    } else {
-        let len = layout.total_bytes as usize;
-        // SAFETY: reserve a sparse PROT_NONE window. Only demand faults make it accessible.
-        let base = unsafe {
-            libc::mmap(
-                ptr::null_mut(),
-                len,
-                libc::PROT_NONE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            )
-        };
-        assert_ne!(base, libc::MAP_FAILED);
-        reservation = Reservation(base.cast(), len);
-        let span = v8_wasm::MemorySpan {
-            data: reservation.0,
-            byte_length: 65536,
-            byte_capacity: len,
-            is_memory64: true,
-            is_shared: false,
-        };
-        disk.state = Some(disk.prepare(span, layout).unwrap());
-        None
+    let len = layout.total_bytes as usize;
+    // SAFETY: reserve a sparse PROT_NONE window. Only demand faults make it accessible.
+    let base = unsafe {
+        libc::mmap(
+            ptr::null_mut(),
+            len,
+            libc::PROT_NONE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
     };
+    assert_ne!(base, libc::MAP_FAILED);
+    reservation = Reservation(base.cast(), len);
+    let span = unkernel_host::dax::MemorySpan {
+        data: reservation.0,
+        byte_length: 65536,
+        byte_capacity: len,
+        is_memory64: true,
+        is_shared: false,
+    };
+    mem = unkernel_host::dax::DaxMemory::new(span, None, None);
+    disk.attach_memory(&mem, layout).unwrap();
     let state = disk.state.as_ref().unwrap().clone();
     let mut image = BTreeMap::from([(0, 7), (PAGE, 7), (2 * PAGE, 7), (LAST - PAGE, 0), (LAST, 0)]);
     for (writes, overflow) in [
@@ -251,11 +242,7 @@ pub fn exercise(disk: Disk, inspect: impl FnOnce(&State), clean: bool) {
             image.insert(off, value);
         }
         let report = Report::new(&state.dirty, &offsets, overflow);
-        if let Some(mem) = &mem {
-            disk.commit(mem, SIZE).unwrap();
-        } else {
-            state.commit(&report).unwrap();
-        }
+        state.commit(&report).unwrap();
         report.resumed();
         assert_eq!(state.dirty.count(), 0);
         assert!(offsets.iter().all(|&off| {
@@ -287,19 +274,21 @@ pub fn exercise(disk: Disk, inspect: impl FnOnce(&State), clean: bool) {
         report.resumed();
         assert!(state.fault_lock.lock().unwrap().contains(0));
     }
-    if let Some(mem) = &mem {
-        disk.detach_and_close(mem, clean).unwrap();
-    } else if clean {
+    if clean {
         let empty = Report::new(&state.dirty, &[], false);
         disk.close_with(&empty, true, || {
             empty.resumed();
             assert!(!state.fault_lock.lock().unwrap().contains(0));
             state.blocks.abort_staged().unwrap();
             check(&state, 0, 73);
+            mem.detach_dax();
         })
         .unwrap();
         assert!(disk.state.is_none());
+    } else {
+        disk.detach_and_close(&mem, false).unwrap();
     }
     drop(state);
     drop(disk);
+    drop(reservation);
 }

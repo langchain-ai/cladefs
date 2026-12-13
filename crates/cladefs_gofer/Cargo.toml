@@ -24,7 +24,6 @@ libc.workspace = true
 log.workspace = true
 extent_device.workspace = true
 unkernel_host.workspace = true
-v8_wasm.workspace = true
 
 [dev-dependencies]
 fuzz_engine.workspace = true

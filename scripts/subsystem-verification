@@ -110,7 +110,7 @@ e2e //crates/cladefsd:cladefsd_test cladefsd/src/tests.rs named_reader_survives_
 e2e //crates/cladefsd:version_exports_test cladefsd/src/tests/guest_exports.rs tests::guest_exports::read_after_drop
   tests/guest_exports.rs
 hostile //crates/cladefsd:cladefsd_test cladefsd/src/tests/hostile.rs a_compromised_vm_process_harms_no_tenant_beside_it
-  export_dax.rs memory_backend.rs memory_backend/handler.rs memory_backend/pagemap.rs
+  memory_backend.rs memory_backend/handler.rs memory_backend/pagemap.rs
   memory_backend/peer.rs memory_backend/uffd.rs memory_backend/window.rs server.rs
   server/stream.rs
 shuttle //crates/cladefsd:cladefsd_shuttle_test cladefsd/src/cells.rs exclusive_operations_and_fork_openers_cannot_overlap
@@ -240,13 +240,8 @@ e2e //crates/sqlite_cladefs_ext:extension_test sqlite_cladefs_ext/tests/extensio
   lib.rs
 
 crate unkernel_host production
-hostile //crates/unkernel_host:unkernel_host_test unkernel_host/src/block.rs hostile_kwblk_requests_refused
-  block.rs cpio.rs dax.rs dax/dirty.rs jit.rs kernel.rs lib.rs shm.rs tty.rs vsock.rs wasi.rs
-  wasm_cache.rs
-
-crate v8_wasm production
-madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_hosts_and_one_takes_the_others_cell
-  ffi.rs lib.rs
+hostile //crates/unkernel_host:unkernel_host_test unkernel_host/src/w2c.rs framed_packet_reader_rejects_hostile_lengths_and_handles_fragmentation
+  block.rs cpio.rs dax.rs dax/dirty.rs lib.rs shm.rs vsock.rs w2c.rs w2c_lib.rs wasi.rs
 
 crate virtio_extent production
 hostile //crates/virtio_extent:virtio_extent_test virtio_extent/src/persist.rs versions_outside_the_range_and_malformed_bytes_are_refused

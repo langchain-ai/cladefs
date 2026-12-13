@@ -1072,6 +1072,41 @@ impl Daemon {
         Ok(VmSocketGuard { daemon: Arc::clone(self), stop, socket })
     }
 
+    /// Serves a per-export Unix socket at `socket` backed strictly read-only by a pinned immutable
+    /// [`cladefs_core::read_only::VersionReader`] and its private slab arena. Dropping the
+    /// returned [`VmSocketGuard`] stops accepting new connections and unlinks `socket`.
+    #[cfg(not(madsim))]
+    pub(crate) async fn serve_vm_socket_for_version(
+        self: &Arc<Self>,
+        version: Arc<cladefs_core::read_only::VersionReader>,
+        socket: PathBuf,
+        uid: Option<u32>,
+        gid: Option<u32>,
+    ) -> Result<VmSocketGuard, cladefs_core::Errno> {
+        let scoped = server::Tenant::for_version(self, version)?;
+        let Some(accepting) = self.accepting_work.begin(self) else {
+            return Err(cladefs_core::Errno::ECONNABORTED);
+        };
+        let stop = server::StopAccepting::new().map_err(|err| {
+            err.raw_os_error().map_or(cladefs_core::Errno::EIO, cladefs_core::Errno::from_raw)
+        })?;
+        let listener = crate::bind_given(&socket, 0o600, uid, gid).map_err(|err| {
+            err.raw_os_error().map_or(cladefs_core::Errno::EIO, cladefs_core::Errno::from_raw)
+        })?;
+        let serving = Arc::clone(self);
+        let stopping = Arc::clone(&stop);
+        if let Err(err) = crate::run::thread("cladefsd vm ver", move || {
+            server::serve_tenant_guarded(&serving, listener, scoped, stopping, accepting, None);
+        }) {
+            // Real host Unix socket file cleanup on spawn failure, outside the simulation.
+            let _ = std::fs::remove_file(&socket);
+            return Err(err
+                .raw_os_error()
+                .map_or(cladefs_core::Errno::EIO, cladefs_core::Errno::from_raw));
+        }
+        Ok(VmSocketGuard { daemon: Arc::clone(self), stop, socket })
+    }
+
     /// cladefs: the daemon's control API, its services (Cladefsd, health, its FUSE mount's
     /// Mount), for a process embedding it to serve on an endpoint of its own; the sockets of the
     /// tenants it grants in the directory `tenants`, made if it isn't there (board 13471).

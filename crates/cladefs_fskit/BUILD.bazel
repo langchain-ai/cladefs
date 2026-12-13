@@ -37,7 +37,6 @@ _DEPS = [
     "//crates/extent_device",
     "//crates/local_cell",
     "//crates/unkernel_host",
-    "//crates/v8_wasm",
 ] + all_crate_deps(normal = True)
 
 cladefs_rust_binary(

@@ -4,9 +4,9 @@ Per-sandbox gVisor LISAFS/flipcall gofer attaching a CladeFS XFS cell to an unmo
 
 ## Architecture
 
-1. **Tenant boundary (same as Firecracker):** `cladefs-gofer` runs as a per-sandbox host process connecting to `cladefsd`'s existing tenant VM socket (`cladefs_wire::CellClient` + `CustomStage`), mapping sealed tenant slab arenas zero-copy into `v8_wasm`'s `memory64` DAX window (`ExternalDaxDisk`) up to `cladefs_core::protocol::MAX_WINDOW` (512 GiB; `//gpl:unkernel-vmlinux-dax` links with a 1 TiB Wasm64 linear-memory ceiling, board 17016).
-2. **Self-contained minimal PID 1 `unkernel` guest:** `cladefs-gofer` synthesizes an in-memory `newc` CPIO initramfs containing only `/init` (`cladefs-lisafsd` static `musl-aarch64` binary), boots `unkernel` directly into `cladefs-lisafsd --init-xfs /dev/kwdax0`, mounts XFS `dax=always`, automatically grows the XFS to `/dev/kwdax0`'s capacity when mounted RW (matching Firecracker guests' `xfs_growfs` on `/dev/vext0`; board 17006), and serves LISAFS over `AF_VSOCK`. No `base.cpio` or busybox image is required.
-3. **Host-side `FIEMAP` direct-read bypass:** `cladefs-gofer` caches verified `STATX_ATTR_DAX` physical extent maps (`FS_IOC_FIEMAP`) per inode (globally bounded to 131,072 extents / ~4 MiB) and satisfies regular-file `PRead`s directly from host DAX memory across all CPUs (~98.6% hit rate), while XFS inside `unkernel` remains the single source of truth for metadata, writes, and `fsync`.
+1. **Tenant boundary & GPL-2.0 isolation (same as Firecracker):** `cladefs-gofer` runs as a BSD-3-Clause per-sandbox host process and spawns the standalone GPL-2.0 AOT `wasm2c` helper (`//gpl:cladefs-unkernel-dax`, built from `gpl/rekernel` with zero Node.js and zero V8). Inside `cladefs-unkernel-dax`, `ExternalDaxDisk` connects to `cladefsd`'s existing tenant VM socket (`cladefs_wire::CellClient` + `CustomStage`) and maps sealed tenant slab arenas zero-copy into `wasm2c`'s 1 TiB `WASM_RT_DAX` linear memory up to `cladefs_core::protocol::MAX_WINDOW` (512 GiB; board 17016).
+2. **Self-contained minimal PID 1 `unkernel` guest:** `cladefs-gofer` synthesizes an in-memory `newc` CPIO initramfs containing only `/init` (`cladefs-lisafsd` static `musl-aarch64` binary), passes it via an anonymous memfd to `cladefs-unkernel-dax`, boots `unkernel` directly into `cladefs-lisafsd --init-xfs /dev/kwdax0`, mounts XFS `dax=always`, automatically grows the XFS to `/dev/kwdax0`'s capacity when mounted RW (matching Firecracker guests' `xfs_growfs` on `/dev/vext0`; board 17006), and serves LISAFS over `AF_VSOCK`. No `base.cpio`, BusyBox, Node.js, or V8 runtime is required.
+3. **Host-side `FIEMAP` direct-read bypass:** `cladefs-gofer` caches verified `STATX_ATTR_DAX` physical extent maps (`FS_IOC_FIEMAP`) per inode (globally bounded to 131,072 extents / ~4 MiB) and satisfies regular-file `PRead`s directly from the helper's zero-copy DAX mapping (`--dax-read-fd`) without touching the guest kernel, while XFS inside `unkernel` remains the single source of truth for metadata, writes, and `fsync`.
 4. **Single-commit atomic `fsync`:** `ExternalDaxDisk` advertises `DAX_F_ATOMIC_COMMIT` so `kwdax` coalesces XFS's `REQ_PREFLUSH | REQ_FUA` iclog writes into one atomic `cladefsd` commit per `fsync` (board 17008).
 
 ## Building
@@ -15,14 +15,14 @@ Per-sandbox gVisor LISAFS/flipcall gofer attaching a CladeFS XFS cell to an unmo
 # 1. Static in-guest LISAFS server (runs inside unkernel's aarch64 Wasm64 guest)
 bazel build --config=musl-aarch64 //crates/cladefs_lisafs_guest:cladefs-lisafsd
 
-# 2. Host gofer binary with in-process V8
-bazel build --config=release --config=v8 //crates/cladefs_gofer:cladefs-gofer
+# 2. BSD-3-Clause host gofer binary (zero V8 / zero Node.js)
+bazel build --config=release //crates/cladefs_gofer:cladefs-gofer
 
-# 3. unkernel Wasm64 DAX kernel (pinned, Bazel-cached build — caches Linux 7.3.4, LLVM 22.1.8, Zig 0.16.0, CMake 3.31.6, Ninja 1.12.1, and patched wasm-ld)
-bazel build //gpl:unkernel-vmlinux-dax
+# 3. Standalone GPL-2.0 AOT wasm2c DAX helper (built from gpl/rekernel)
+bazel build //gpl:cladefs-unkernel-dax
 
-# 4. End-to-end VM test (fails hard if V8, vmlinux, cladefs-lisafsd, or mkfs.xfs is missing)
-bazel test --config=release --config=v8 //crates/cladefs_gofer:gofer_vm_e2e_test \
+# 4. End-to-end VM test (fails hard if cladefs-unkernel-dax, cladefs-lisafsd, or mkfs.xfs is missing)
+bazel test --config=release //crates/cladefs_gofer:gofer_vm_e2e_test \
   --test_env=CLADEFS_LISAFSD_BIN="$PWD/bazel-bin/crates/cladefs_lisafs_guest/cladefs-lisafsd"
 ```
 
@@ -33,15 +33,14 @@ bazel test --config=release --config=v8 //crates/cladefs_gofer:gofer_vm_e2e_test
 cladefs-gofer \
   --vm-socket /run/cladefsd/vm.sock \
   --cell 0000000000000000/cell-id \
-  --kernel bazel-bin/gpl/out/vmlinux-dax/vmlinux \
+  --kernel bazel-bin/gpl/cladefs-unkernel-dax \
   --lisafsd-bin bazel-bin/crates/cladefs_lisafs_guest/cladefs-lisafsd \
-  --wasm-cache /var/cache/cladefs-gofer/unkernel.v8cache \
   --listen /run/sandbox/cladefs-data.sock
 ```
 
 Attach the socket to unmodified `runsc` (`--platform=systrap --directfs=false`) by passing the connected client end of `/run/sandbox/cladefs-data.sock` in `sandbox.Args.IOFiles` alongside `lisafs:none` in `GoferMountConfs` (matching `runsc`'s standard gofer mount convention).
 
-Set `CLADEFS_GOFER_STATS=1` to log cold-boot stage timings (`vm_init_ms`, `guest_ready_ms`, `wasm_cache_hit`) and `FIEMAP` bypass counters on exit.
+Set `CLADEFS_GOFER_STATS=1` to log cold-boot stage timings (`vm_init_ms`, `guest_ready_ms`) and `FIEMAP` bypass counters on exit.
 
 ## Shared `--wasm-cache` concurrency (board 17010)
 

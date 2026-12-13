@@ -3,22 +3,19 @@
 // found in the LICENSE file.
 
 //! Coverage-guided fuzz tests for `unkernel_host` guest/host trust boundaries:
-//! - CPIO archive builder & initrd concatenation (`cpio`), Wasm compiled cache (`wasm_cache`),
+//! - CPIO archive builder & initrd concatenation (`cpio`), `w2c` framed vsock packet decoder,
 //!   and DAX command-line / alignment helpers (`dax`)
 //! - Virtio-vsock header decoding and `VsockHost` stateful packet machine (`vsock`)
-//! - Untrusted guest Wasm linear-memory parsers: `WasiHost`, `ShmHost`, `ShmSlotPool`, and
-//!   `BlockHost` (`wasi`, `shm`, `block`)
+//! - Untrusted guest Wasm linear-memory parsers: `RamSlice`, `ShmHost`, and `ShmSlotPool` (`wasi`, `shm`)
 //! - Memory64 DAX dirty-page tracking and commit coalescing (`dax::dirty`)
 
 use std::cell::Cell;
-use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use fuzz_engine::{FuzzConfig, InputCursor};
-use unkernel_host::block::{BlockDisk, BlockHost};
 use unkernel_host::cpio::{CpioBuilder, concat_initrd};
 use unkernel_host::dax::dirty::{DirtyCommit, DirtyPages, DirtyReport};
 use unkernel_host::dax::{DAX_PAGE_SIZE, DaxMemoryLayout, align_up, apply_dax_mem_limit};
@@ -31,37 +28,62 @@ use unkernel_host::vsock::{
     VSOCK_OP_SHUTDOWN, VSOCK_SHUTDOWN_RCV, VSOCK_SHUTDOWN_SEND, VSOCK_TYPE_STREAM, VsockAction,
     VsockHeader, VsockHost,
 };
-use unkernel_host::wasi::{RamSlice, WasiHost};
-use unkernel_host::wasm_cache::{self, WasmCacheKey};
-use v8_wasm::PromiseId;
+use unkernel_host::w2c::{FramedPacketReader, is_native_executable_magic};
+use unkernel_host::wasi::RamSlice;
 
 #[global_allocator]
 static ALLOCATOR: fuzz_engine::BoundedAlloc = fuzz_engine::BoundedAlloc;
 
 #[test]
-fn fuzz_cpio_wasm_cache_and_dax_cmdline() {
-    let key = WasmCacheKey::from_wire_bytes(b"fuzz-kernel-wasm");
-    let ver = "14.3.127.18";
-    let valid_cache = wasm_cache::encode(key, ver, b"compiled-payload").expect("encode seed");
+fn fuzz_cpio_w2c_framing_and_dax_cmdline() {
+    let mut valid_frame = Vec::new();
+    let pkt = VsockHeader {
+        src_cid: VSOCK_GUEST_CID,
+        dst_cid: VSOCK_HOST_CID,
+        src_port: 8080,
+        dst_port: 49152,
+        len: 5,
+        sock_type: VSOCK_TYPE_STREAM,
+        op: VSOCK_OP_RW,
+        flags: 0,
+        buf_alloc: 65536,
+        fwd_cnt: 0,
+    }
+    .encode_packet(b"hello");
+    valid_frame.extend_from_slice(&(pkt.len() as u32).to_le_bytes());
+    valid_frame.extend_from_slice(&pkt);
 
-    let cfg = FuzzConfig::new("unkernel_host::cpio_cache_cmdline")
+    let cfg = FuzzConfig::new("unkernel_host::cpio_w2c_cmdline")
         .max_len(8192)
         .max_duration(Duration::from_secs(2))
-        .seed_bytes(valid_cache)
+        .seed_bytes(valid_frame)
         .seed_bytes(b"070701\0init\0console=hvc0 mem=64M -- mem=1M".to_vec())
         .dictionary(vec![
-            b"CLDWASM1".to_vec(),
             b"TRAILER!!!".to_vec(),
             b"..".to_vec(),
             b"mem=".to_vec(),
             b" -- ".to_vec(),
+            b"\x7fELF".to_vec(),
+            b"\xcf\xfa\xed\xfe".to_vec(),
         ]);
 
     let stats = fuzz_engine::run(cfg, |input| {
-        // 1. Wasm cache binary decoder (magic, version, lengths, SHA-256 verification).
-        if let Some(payload) = wasm_cache::decode(input, key, ver) {
-            let reencoded = wasm_cache::encode(key, ver, &payload).expect("re-encode cache");
-            assert_eq!(wasm_cache::decode(&reencoded, key, ver), Some(payload));
+        // 1. w2c framed vsock stream decoder (split across arbitrary chunk boundaries).
+        let _ = is_native_executable_magic(input);
+        let mut reader = FramedPacketReader::new();
+        let mut frames = Vec::new();
+        let mut pos = 0usize;
+        let mut chunk_step = 1usize;
+        while pos < input.len() {
+            let end = pos.saturating_add(chunk_step).min(input.len());
+            if reader.feed(&input[pos..end], &mut frames).is_err() {
+                break;
+            }
+            pos = end;
+            chunk_step = (chunk_step.wrapping_mul(3) % 64).max(1);
+        }
+        for frame in &frames {
+            assert!(frame.len() >= VSOCK_HEADER_SIZE);
         }
 
         // 2. CPIO builder path normalization, archive framing, and initrd concatenation.
@@ -271,42 +293,6 @@ fn fuzz_vsock_framing_and_state_machine() {
     assert!(stats.executions > 0);
 }
 
-struct MemBlockDisk {
-    data: Mutex<Vec<u8>>,
-    read_only: bool,
-}
-
-impl BlockDisk for MemBlockDisk {
-    fn size(&self) -> u64 {
-        self.data.lock().unwrap_or_else(|e| e.into_inner()).len() as u64
-    }
-
-    fn read_only(&self) -> bool {
-        self.read_only
-    }
-
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        let data = self.data.lock().unwrap_or_else(|e| e.into_inner());
-        let start = usize::try_from(offset).map_err(|_| io::ErrorKind::InvalidInput)?;
-        let end = start.checked_add(buf.len()).ok_or(io::ErrorKind::InvalidInput)?;
-        let src = data.get(start..end).ok_or(io::ErrorKind::UnexpectedEof)?;
-        buf.copy_from_slice(src);
-        Ok(())
-    }
-
-    fn write_at(&self, offset: u64, src: &[u8]) -> io::Result<()> {
-        if self.read_only {
-            return Err(io::Error::from_raw_os_error(libc::EROFS));
-        }
-        let mut data = self.data.lock().unwrap_or_else(|e| e.into_inner());
-        let start = usize::try_from(offset).map_err(|_| io::ErrorKind::InvalidInput)?;
-        let end = start.checked_add(src.len()).ok_or(io::ErrorKind::InvalidInput)?;
-        let dst = data.get_mut(start..end).ok_or(io::ErrorKind::UnexpectedEof)?;
-        dst.copy_from_slice(src);
-        Ok(())
-    }
-}
-
 struct MemShmBacking(Mutex<Vec<u8>>);
 
 impl ShmBacking for MemShmBacking {
@@ -328,18 +314,13 @@ impl ShmBacking for MemShmBacking {
 }
 
 #[test]
-fn fuzz_wasi_shm_and_block_guest_ram() {
-    // Seed with a valid kwblk OP_WRITE + kwshm page table + WASI subscription layout.
+fn fuzz_ram_slice_and_shm_guest_ram() {
+    // Seed with a valid kwshm page table layout.
     let mut seed = vec![0u8; 512];
-    seed[0..4].copy_from_slice(&0u32.to_le_bytes()); // dev 0
-    seed[4..8].copy_from_slice(&1u32.to_le_bytes()); // OP_WRITE
-    seed[8..16].copy_from_slice(&0u64.to_le_bytes()); // sector 0
-    seed[16..24].copy_from_slice(&512u64.to_le_bytes()); // bytes 512
-    seed[24..28].copy_from_slice(&1u32.to_le_bytes()); // nr_segs 1
-    seed[32..40].copy_from_slice(&4096u64.to_le_bytes()); // seg[0].addr
-    seed[40..48].copy_from_slice(&512u64.to_le_bytes()); // seg[0].len
+    seed[0..4].copy_from_slice(&(KWSHM_PAGE_SIZE as u32).to_le_bytes());
+    seed[4..8].copy_from_slice(&(2 * KWSHM_PAGE_SIZE as u32).to_le_bytes());
 
-    let cfg = FuzzConfig::new("unkernel_host::wasi_shm_block")
+    let cfg = FuzzConfig::new("unkernel_host::ram_shm")
         .max_len(8192)
         .max_duration(Duration::from_secs(2))
         .seed_bytes(seed);
@@ -350,66 +331,21 @@ fn fuzz_wasi_shm_and_block_guest_ram() {
         let guest_fill = c.bytes(4096);
         mem[..guest_fill.len()].copy_from_slice(guest_fill);
 
-        // 1. WasiHost untrusted guest syscall arguments & subscription parsing.
-        let mut files = HashMap::new();
-        files.insert("init".to_owned(), Arc::<[u8]>::from(b"hello-wasi".as_slice()));
-        let mut wasi = WasiHost::new(vec!["vmlinux".into(), "console=hvc0".into()], files, None);
-        wasi.push_stdin(c.bytes(64));
+        // 1. RamSlice checked guest memory accessors with arbitrary/overflowing offsets.
         {
             // SAFETY: `mem` stays alive for the scope of `ram`.
-            let ram = unsafe { RamSlice::new(mem.as_mut_ptr(), mem.len()) };
+            let mut ram = unsafe { RamSlice::new(mem.as_mut_ptr(), mem.len()) };
             let off = c.usize_below(mem.len() + 64);
-            let nsubs = c.usize_below(16);
-            let _ = wasi.parse_subscriptions(&ram, off, nsubs);
-            let _ = wasi.poll_oneoff(
-                &ram,
-                PromiseId(1),
-                off,
-                c.usize_below(mem.len() + 64),
-                nsubs,
-                c.usize_below(mem.len() + 64),
-            );
-            let _ = wasi.args_sizes_get(
-                &ram,
-                c.usize_below(mem.len() + 16),
-                c.usize_below(mem.len() + 16),
-            );
-            let _ =
-                wasi.args_get(&ram, c.usize_below(mem.len() + 16), c.usize_below(mem.len() + 16));
-            let _ = wasi.clock_time_get(&ram, c.u32(), c.usize_below(mem.len() + 16));
-            let _ = wasi.fd_filestat_get(&ram, c.u32() % 6, c.usize_below(mem.len() + 16));
-            let _ = wasi.fd_prestat_get(&ram, c.u32() % 6, c.usize_below(mem.len() + 16));
-            let _ = wasi.fd_prestat_dir_name(
-                &ram,
-                c.u32() % 6,
-                c.usize_below(mem.len() + 16),
-                c.usize_below(64),
-            );
-            let _ = wasi.path_open(
-                &ram,
-                c.u32() % 6,
-                c.usize_below(mem.len() + 16),
-                c.usize_below(64),
-                c.u32(),
-                c.usize_below(mem.len() + 16),
-            );
-            let _ = wasi.fd_write(
-                &ram,
-                c.u32() % 6,
-                c.usize_below(mem.len() + 16),
-                c.usize_below(8),
-                c.usize_below(mem.len() + 16),
-            );
-            let _ = wasi.fd_read(
-                &ram,
-                c.u32() % 6,
-                c.usize_below(mem.len() + 16),
-                c.usize_below(8),
-                c.usize_below(mem.len() + 16),
-            );
-            let _ = wasi.fd_close(c.u32() % 6);
-            let _ = ram.read_cstr(c.usize_below(mem.len() + 16), c.usize_below(128));
-            let _ = ram.atomic_or_u32(c.usize_below(mem.len() + 16), c.u32());
+            let len = c.usize_below(mem.len() + 64);
+            let _ = ram.get(off, len);
+            let _ = ram.get_mut(off, len);
+            let _ = ram.read_u8(off);
+            let _ = ram.read_u32(off);
+            let _ = ram.read_u64(off);
+            let _ = ram.write_u16(off, c.u16());
+            let _ = ram.write_u32(off, c.u32());
+            let _ = ram.write_u64(off, c.u64());
+            let _ = ram.write_bytes(off, c.bytes(64));
         }
 
         // 2. ShmHost page-table validation + read/write export + ShmSlotPool bounds.
@@ -455,20 +391,6 @@ fn fuzz_wasi_shm_and_block_guest_ram() {
                     lease.mark_idle();
                 }
             }
-        }
-
-        // 3. BlockHost scatter-gather request decoder & executor (RW + RO disks).
-        let block = BlockHost::new(vec![
-            Box::new(MemBlockDisk { data: Mutex::new(vec![0u8; 16 * 1024]), read_only: false }),
-            Box::new(MemBlockDisk { data: Mutex::new(vec![0u8; 16 * 1024]), read_only: true }),
-        ]);
-        {
-            // SAFETY: `mem` stays alive for the scope of `ram`.
-            let mut ram = unsafe { RamSlice::new(mem.as_mut_ptr(), mem.len()) };
-            let info_ptr = c.usize_below(mem.len() + 32);
-            let _ = block.driver_info(&ram, c.u32() % 4, info_ptr);
-            let req_ptr = if c.bool() { 0 } else { c.usize_below(mem.len() + 32) };
-            let _ = block.driver_submit(&mut ram, req_ptr);
         }
     });
 

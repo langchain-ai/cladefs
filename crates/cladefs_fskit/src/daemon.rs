@@ -570,7 +570,7 @@ impl EmbeddedDaemon {
         if needs_grow {
             ensure!(
                 kernel_path.is_file(),
-                "missing bundled unkernel.wasm at {}",
+                "missing bundled unkernel-fs-hardened binary at {}",
                 kernel_path.display()
             );
             ensure!(

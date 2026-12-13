@@ -4,7 +4,7 @@
 
 [package]
 name = "cladefs_fskit"
-description = "In-process V8 unkernel + LISAFS volume engine and C FFI for macOS FSKit"
+description = "Hardened wasm2c unkernel + LISAFS volume engine and C FFI for macOS FSKit"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
@@ -35,7 +35,6 @@ tempfile.workspace = true
 tokio.workspace = true
 unkernel_host.workspace = true
 url.workspace = true
-v8_wasm.workspace = true
 
 [dev-dependencies]
 fuzz_engine.workspace = true

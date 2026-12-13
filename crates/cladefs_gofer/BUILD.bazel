@@ -26,7 +26,6 @@ _DEPS = [
     "//crates/cladefs_wire",
     "//crates/extent_device",
     "//crates/unkernel_host",
-    "//crates/v8_wasm",
 ] + all_crate_deps(normal = True)
 
 cladefs_rust_library(
@@ -39,6 +38,29 @@ cladefs_rust_library(
     proc_macro_deps = all_crate_deps(proc_macro = True),
     target_compatible_with = _COMPAT,
     deps = _DEPS,
+)
+
+# Variant compiled against `unkernel_host_w2c_lib` so `//gpl:cladefs-unkernel-dax` links a single
+# `unkernel_host` crate (same `DaxDevice` trait) with zero GPL linkage into BSD-3-Clause binaries.
+cladefs_rust_library(
+    name = "cladefs_gofer_w2c_lib",
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = ["src/main.rs"],
+    ),
+    aliases = aliases(),
+    crate_name = "cladefs_gofer",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    tags = ["manual"],
+    target_compatible_with = _COMPAT,
+    deps = [
+        "//crates/block_device",
+        "//crates/cladefs_core",
+        "//crates/cladefs_lisafs_guest",
+        "//crates/cladefs_wire",
+        "//crates/extent_device",
+        "//crates/unkernel_host:unkernel_host_w2c_lib",
+    ] + all_crate_deps(normal = True),
 )
 
 cladefs_rust_binary(
@@ -76,9 +98,9 @@ cladefs_rust_fuzz_test(
 )
 
 # Full VM end-to-end tests verifying XFS auto-grow (17006), live private-DAX reclaim (17007),
-# single-commit fsync (17008), Bazel-built DAX vmlinux (17009), shared wasm-cache (17010),
-# >16 GiB cell support (17016), and real-XFS reflink CoW FIEMAP invalidation.
-# Requires `--config=release --config=v8` and `--test_env=CLADEFS_LISAFSD_BIN=<musl-aarch64-path>`.
+# single-commit fsync (17008), Bazel-built AOT wasm2c DAX helper, >16 GiB cell support (17016),
+# and real-XFS reflink CoW FIEMAP invalidation.
+# Requires `--config=release` and `--test_env=CLADEFS_LISAFSD_BIN=<musl-aarch64-path>`.
 cladefs_rust_test(
     name = "gofer_vm_e2e_test",
     size = "large",
@@ -90,7 +112,7 @@ cladefs_rust_test(
     ],
     compile_data = ["//crates/unkernel_host:test_support/dirty.rs"],
     crate = ":cladefs_gofer",
-    data = ["//gpl:vmlinux-dax-file"],
+    data = ["//gpl:cladefs-unkernel-dax"],
     env = {
         "CLADEFS_REQUIRE_GOFER_E2E": "1",
     },

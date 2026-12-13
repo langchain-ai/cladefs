@@ -109,7 +109,7 @@ fn nfs_read(stream: &mut TcpStream, xid: u32, offset: u32) -> Vec<u8> {
 }
 
 #[test]
-#[ignore = "requires the V8 guest images from //crates/cladefsd:version_exports_test"]
+#[ignore = "requires the wasm2c guest helper from //crates/cladefsd:version_exports_test"]
 fn read_after_drop() {
     host();
     let daemon = crate::Daemon::process();
@@ -143,11 +143,8 @@ fn read_after_drop() {
     .unwrap();
     let version = version.unwrap();
     let artifact = |name: &str| Some(PathBuf::from(std::env::var_os(name).expect(name)));
-    let runtime = UnkernelRuntimeConfig {
-        kernel: artifact("CLADEFS_EXPORT_KERNEL"),
-        initrd: artifact("CLADEFS_EXPORT_INITRD"),
-        ..Default::default()
-    };
+    let runtime =
+        UnkernelRuntimeConfig { kernel: artifact("CLADEFS_EXPORT_KERNEL"), ..Default::default() };
     daemon.exports.configure(
         Serve9pConfig {
             enabled: true,

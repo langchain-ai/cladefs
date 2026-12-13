@@ -437,6 +437,45 @@ impl VersionReader {
         self.source.origin()
     }
 
+    /// Returns this version reader's private slab arena, if allocated.
+    pub fn arena(&self) -> Option<&Arc<Arena>> {
+        self.reader.arena.as_ref()
+    }
+
+    /// Opens an independent [`ReadOnlyCell`] view sharing this version's recovered snapshot,
+    /// private arena, and fetcher, with its own DAX window slot so concurrent VM-socket exports
+    /// (such as `Serve9p` and `ServeNfs` on the same version) each attach their own DAX window.
+    pub fn open_view(&self) -> Result<ReadOnlyCell> {
+        self.reader.check_live()?;
+        let runtime = crate::bucket::runtime_on(&self.reader.host).map_err(|_| Errno::EIO)?;
+        let keys = runtime.keys.ring.hold(self.reader.snapshot.keys.clone());
+        let halt = Halt::new_on(
+            &self.reader.host,
+            std::path::Path::new(&format!("version-view:{}", self.reader.snapshot.cell)),
+            self.reader.snapshot.cell,
+        );
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if self.reader.snapshot.keys.is_revoked()
+            || crate::bucket::is_forgotten_on(&self.reader.host, self.reader.snapshot.cell)
+        {
+            return Err(Errno::EACCES);
+        }
+        Ok(ReadOnlyCell {
+            host: Arc::clone(&self.reader.host),
+            kind: self.reader.kind,
+            capacity: self.reader.capacity,
+            used: self.reader.used,
+            snapshot: Arc::clone(&self.reader.snapshot),
+            arena: self.reader.arena.clone(),
+            fetcher: Arc::clone(&self.reader.fetcher),
+            _keys: keys,
+            pin: None,
+            dax: CellMutex::new("version dax", None),
+            changes: CellMutex::new("version window changes", WindowChanges::default()),
+            halt,
+        })
+    }
+
     pub async fn read_uncached(
         &self,
         extent: ExtentId,

@@ -142,9 +142,6 @@ pub mod drain;
 #[cfg(not(madsim))]
 pub mod embedded;
 pub mod events;
-// cladefs: zero-copy in-process memory64 DAX backing for `unkernel_host` exports (board 16258).
-#[cfg(not(madsim))]
-mod export_dax;
 /// Client for connecting to an already-running external `cladefsd` control socket.
 #[cfg(not(madsim))]
 pub mod external;

@@ -4,8 +4,8 @@
 
 """Bzlmod repository extension for building unkernel's Wasm64 DAX kernel with pinned toolchains (board 17009).
 
-Pins match `gpl/unkernel/kernel/build.sh` and `gpl/unkernel/build.zig.zon`:
-- `@unkernel_linux//:kernel.tar`: Linux 7.3.4 base commit (`7595a62d45ee1a2297eafa5f2ef5d0a45142d84d`)
+Pins match `gpl/rekernel/unkernel/kernel/build.sh` and `gpl/rekernel/unkernel/build.zig.zon`:
+- `@unkernel_linux//:kernel.tar`: Linux 7.3.8 base commit (`5c986616994475d0e5f56f22dfddd2fadcd2c07b`)
 - `@unkernel_llvm_src//:llvm.tar`: sparse `llvmorg-22.1.8` sources for patched `wasm-ld`
 - `@unkernel_llvm_toolchain//:all`: prebuilt LLVM 22.1.8 Linux toolchain (`clang`, `clang++`, `ld.lld`, `llvm-*`)
 - `@unkernel_zig//:all`: prebuilt Zig 0.16.0 Linux toolchain for `libkwemu.a`
@@ -15,9 +15,9 @@ Pins match `gpl/unkernel/kernel/build.sh` and `gpl/unkernel/build.zig.zon`:
 All repositories are fetched lazily only when a manual `//gpl:unkernel*` target is built.
 """
 
-# Pinned to gpl/unkernel/kernel/build.sh.
+# Pinned to gpl/rekernel/unkernel/kernel/build.sh.
 _LINUX_REPO = "https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git"
-_LINUX_BASE = "7595a62d45ee1a2297eafa5f2ef5d0a45142d84d"
+_LINUX_BASE = "5c986616994475d0e5f56f22dfddd2fadcd2c07b"
 
 _LLVM_REPO = "https://github.com/llvm/llvm-project.git"
 _LLVM_TAG = "llvmorg-22.1.8"

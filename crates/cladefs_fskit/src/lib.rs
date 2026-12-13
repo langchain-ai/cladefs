@@ -2,12 +2,11 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! In-process V8 `unkernel` + LISAFS filesystem volume engine and C FFI for macOS FSKit.
+//! Hardened `wasm2c` AOT `unkernel` + LISAFS filesystem volume engine and C FFI for macOS FSKit.
 //!
-//! Mounts either local Linux disk images / FSKit block devices (`ext4`, `xfs`, `erofs`, `btrfs`,
-//! `vfat`, `exfat`, `squashfs`) or `cladefs` `Kind::Disk` cells (standalone cell directory or
-//! `cladefsd` VM socket) inside a single-process V8 `unkernel` running `cladefs-lisafsd` as PID 1,
-//! with zero VM hypervisor and zero kernel extensions.
+//! Mounts either local Linux disk images / FSKit block devices (`ext4`, `xfs`) or `cladefs`
+//! `Kind::Disk` cells inside a jailed `wasm2c` AOT `unkernel` running `cladefs-lisafsd` as PID 1,
+//! with zero V8, zero Node.js, zero VM hypervisor, and zero kernel extensions.
 
 pub mod backing;
 mod config_dir;
@@ -23,7 +22,8 @@ pub mod xfs_seed;
 pub use backing::{
     BlockBacking, CallbackBacking, CladefsCellBacking, FileBacking, ResourceTarget, open_target,
 };
-pub use volume::{DirEntry, FSKIT_ROOT_ID, ItemAttr, MountConfig, MountedVolume};
+pub use unkernel_host::SandboxMode;
+pub use volume::{DirEntry, FSKIT_ROOT_ID, ItemAttr, MountBackend, MountConfig, MountedVolume};
 
 #[cfg(test)]
 mod tests {
@@ -390,13 +390,14 @@ mod tests {
             assert_eq!(&log_blk[32..36], &[0u8; 4], "clean unmount h_crc must stay 0");
         }
 
-        // When unkernel.wasm + cladefs-lisafsd are provided, mount RW with `grow_fs = true` to
-        // verify XFS_IOC_FSGROWFSDATA expands past 300 MiB, write a file, unmount, and remount RO.
-        let (Ok(kernel), Ok(lisafsd)) =
-            (std::env::var("CLADEFS_UNKERNEL_WASM"), std::env::var("CLADEFS_LISAFSD"))
-        else {
+        // When a hardened wasm2c binary (`CLADEFS_UNKERNEL_W2C` or `CLADEFS_UNKERNEL_WASM`) +
+        // `CLADEFS_LISAFSD` are provided, mount RW with `grow_fs = true` to verify
+        // `XFS_IOC_FSGROWFSDATA` expands past 300 MiB, write a file, unmount, and remount RO.
+        let kernel = std::env::var("CLADEFS_UNKERNEL_W2C")
+            .or_else(|_| std::env::var("CLADEFS_UNKERNEL_WASM"));
+        let (Ok(kernel), Ok(lisafsd)) = (kernel, std::env::var("CLADEFS_LISAFSD")) else {
             eprintln!(
-                "SKIPPED in-guest XFS grow check: set CLADEFS_UNKERNEL_WASM and CLADEFS_LISAFSD"
+                "SKIPPED in-guest XFS grow check: set CLADEFS_UNKERNEL_W2C and CLADEFS_LISAFSD"
             );
             return;
         };
@@ -413,6 +414,11 @@ mod tests {
             );
             let f = vol.create_file(FSKIT_ROOT_ID, b"hello.txt", 0o644, 0, 0).expect("create");
             assert_eq!(vol.write(f.item_id, 0, b"fresh xfs cell").expect("write"), 14);
+            vol.setxattr(f.item_id, b"com.apple.FinderInfo", b"XFSTAG", 0).expect("xfs setxattr");
+            assert_eq!(
+                vol.getxattr(f.item_id, b"com.apple.FinderInfo").expect("xfs getxattr"),
+                b"XFSTAG"
+            );
             vol.sync().expect("sync");
             vol.unmount().expect("unmount");
         }
@@ -425,6 +431,14 @@ mod tests {
             let mut buf = [0u8; 32];
             let n = vol.read(f.item_id, 0, &mut buf).expect("read persisted");
             assert_eq!(&buf[..n], b"fresh xfs cell");
+            assert_eq!(
+                vol.getxattr(f.item_id, b"com.apple.FinderInfo").expect("xfs getxattr RO"),
+                b"XFSTAG"
+            );
+            assert_eq!(
+                vol.create_file(FSKIT_ROOT_ID, b"ro_fail.txt", 0o644, 0, 0).unwrap_err(),
+                libc::EROFS
+            );
             vol.unmount().expect("unmount RO");
         }
     }
@@ -481,14 +495,14 @@ mod tests {
             assert_eq!(stored_csum, fs_seed::crc32c_raw(&sb[..0x3fc]), "s_checksum mismatch");
         }
 
-        // When unkernel.wasm + cladefs-lisafsd are provided, mount RW with `grow_fs = true` to
-        // verify EXT4_IOC_RESIZE_FS expands from 32 MiB to 256 MiB, exercise batch syncfs +
-        // single-FD fsync + clean-sync no-op, unmount, and remount RO.
-        let (Ok(kernel), Ok(lisafsd)) =
-            (std::env::var("CLADEFS_UNKERNEL_WASM"), std::env::var("CLADEFS_LISAFSD"))
-        else {
+        // When a hardened wasm2c binary + cladefs-lisafsd are provided, mount RW with `grow_fs =
+        // true` to verify EXT4_IOC_RESIZE_FS expands from 32 MiB to 256 MiB, exercise 2.5 MiB bulk
+        // read/write + batch syncfs + single-FD fsync + clean-sync no-op, unmount, and remount RO.
+        let kernel = std::env::var("CLADEFS_UNKERNEL_W2C")
+            .or_else(|_| std::env::var("CLADEFS_UNKERNEL_WASM"));
+        let (Ok(kernel), Ok(lisafsd)) = (kernel, std::env::var("CLADEFS_LISAFSD")) else {
             eprintln!(
-                "SKIPPED in-guest ext4 grow check: set CLADEFS_UNKERNEL_WASM and CLADEFS_LISAFSD"
+                "SKIPPED in-guest ext4 grow check: set CLADEFS_UNKERNEL_W2C and CLADEFS_LISAFSD"
             );
             return;
         };
@@ -503,8 +517,7 @@ mod tests {
                 total_bytes > 200 * 1024 * 1024,
                 "expected grown ext4 > 200 MiB (from 32 MiB seed), got {total_bytes}"
             );
-            assert!(vol.shm_enabled(), "expected /dev/kwshm bulk transport to attach on unkernel");
-            // Exercise multi-slot kwshm bulk write + read (2.5 MiB + unaligned tail + short read).
+            // Exercise multi-packet bulk write + read (2.5 MiB + unaligned tail + short read).
             let bulk_len: usize = 2 * 1024 * 1024 + 512 * 1024 + 137;
             let bulk_src: Vec<u8> = (0usize..bulk_len)
                 .map(|i| ((i.wrapping_mul(31) ^ (i >> 7)) & 0xff) as u8)
@@ -516,7 +529,7 @@ mod tests {
             let got = vol.read(bulk_f.item_id, 0, &mut bulk_dst).expect("bulk read");
             assert_eq!(got, bulk_len);
             assert_eq!(&bulk_dst[..bulk_len], &bulk_src[..]);
-            // Exercise unaligned offset read across kwshm boundary.
+            // Exercise unaligned offset read across chunk boundary.
             let mut mid_dst = vec![0u8; 64 * 1024];
             let mid_off = 1024 * 1024 - 123;
             assert_eq!(
@@ -545,7 +558,6 @@ mod tests {
             let mut ro_cfg = MountConfig::new(PathBuf::from(kernel), PathBuf::from(lisafsd));
             ro_cfg.read_only = true;
             let vol = MountedVolume::mount_in_process(backing, &ro_cfg).expect("remount ext4 RO");
-            assert!(vol.shm_enabled(), "expected /dev/kwshm bulk transport on RO remount");
             let bulk_f = vol.lookup(FSKIT_ROOT_ID, b"bulk_shm.bin").expect("lookup bulk_shm.bin");
             let bulk_len = 2 * 1024 * 1024 + 512 * 1024 + 137;
             let mut bulk_dst = vec![0u8; bulk_len];
@@ -610,13 +622,14 @@ mod tests {
         assert!(combined[10240..].iter().all(|&b| b == 0));
     }
 
-    /// Reproducible A/B throughput benchmark comparing `kwshm` bulk slots against inline `kwvsock`
-    /// directly across `MountedVolume` on fresh ext4 and XFS images.
+    /// Reproducible throughput benchmark across `MountedVolume` on fresh ext4 and XFS images.
     #[test]
-    #[ignore = "A/B throughput benchmark; run manually with CLADEFS_UNKERNEL_WASM and CLADEFS_LISAFSD"]
+    #[ignore = "throughput benchmark; run manually with CLADEFS_UNKERNEL_W2C and CLADEFS_LISAFSD"]
     fn bench_kwshm_vs_vsock_inline() {
         let kernel = PathBuf::from(
-            std::env::var("CLADEFS_UNKERNEL_WASM").expect("set CLADEFS_UNKERNEL_WASM"),
+            std::env::var("CLADEFS_UNKERNEL_W2C")
+                .or_else(|_| std::env::var("CLADEFS_UNKERNEL_WASM"))
+                .expect("set CLADEFS_UNKERNEL_W2C"),
         );
         let lisafsd = PathBuf::from(std::env::var("CLADEFS_LISAFSD").expect("set CLADEFS_LISAFSD"));
 
@@ -655,83 +668,75 @@ mod tests {
                 vol.unmount().unwrap();
             }
 
-            for enable_shm in [false, true] {
-                let backing = open_target(&ResourceTarget::File(img.clone()), false).unwrap();
-                let mut cfg = MountConfig::new(kernel.clone(), lisafsd.clone());
-                cfg.enable_shm = enable_shm;
-                let vol = MountedVolume::mount_in_process(backing, &cfg).expect("bench mount");
-                assert_eq!(vol.shm_enabled(), enable_shm);
+            let backing = open_target(&ResourceTarget::File(img.clone()), false).unwrap();
+            let cfg = MountConfig::new(kernel.clone(), lisafsd.clone());
+            let vol = MountedVolume::mount_in_process(backing, &cfg).expect("bench mount");
 
-                let fname = format!("bench_{}.dat", if enable_shm { "shm" } else { "inline" });
-                let file = vol
-                    .create_file(FSKIT_ROOT_ID, fname.as_bytes(), 0o644, 0, 0)
-                    .expect("create bench file");
+            let fname = "bench_inline.dat";
+            let file = vol
+                .create_file(FSKIT_ROOT_ID, fname.as_bytes(), 0o644, 0, 0)
+                .expect("create bench file");
 
-                // 1. Sequential 1 MiB write (256 MiB) + end fsync
-                let t0 = std::time::Instant::now();
-                let mut off = 0u64;
-                while (off as usize) < total_bytes {
-                    assert_eq!(vol.write(file.item_id, off, &buf_1m).unwrap(), buf_1m.len());
-                    off += buf_1m.len() as u64;
-                }
-                vol.sync().unwrap();
-                let seq_w_1m = total_mib as f64 / t0.elapsed().as_secs_f64();
-
-                // 2. Sequential 1 MiB read (256 MiB, hot in guest page cache -> pure transport speed)
-                let t1 = std::time::Instant::now();
-                off = 0;
-                while (off as usize) < total_bytes {
-                    assert_eq!(vol.read(file.item_id, off, &mut rd_1m).unwrap(), rd_1m.len());
-                    off += rd_1m.len() as u64;
-                }
-                let seq_r_1m_hot = total_mib as f64 / t1.elapsed().as_secs_f64();
-
-                // 3. Sequential 128 KiB write (128 MiB) + end fsync
-                let bytes_128 = 128 * 1024 * 1024usize;
-                let t2 = std::time::Instant::now();
-                off = 0;
-                while (off as usize) < bytes_128 {
-                    assert_eq!(vol.write(file.item_id, off, &buf_128k).unwrap(), buf_128k.len());
-                    off += buf_128k.len() as u64;
-                }
-                vol.sync().unwrap();
-                let seq_w_128k = 128.0 / t2.elapsed().as_secs_f64();
-
-                // 4. Sequential 128 KiB read (128 MiB)
-                let t3 = std::time::Instant::now();
-                off = 0;
-                while (off as usize) < bytes_128 {
-                    assert_eq!(vol.read(file.item_id, off, &mut rd_128k).unwrap(), rd_128k.len());
-                    off += rd_128k.len() as u64;
-                }
-                let seq_r_128k_hot = 128.0 / t3.elapsed().as_secs_f64();
-
-                // 5. Random 4 KiB read (4000 ops -> verify no small-I/O regression)
-                let ops_4k = 4000usize;
-                let t4 = std::time::Instant::now();
-                let mut rng = 0x1234_5678_9abc_def0u64;
-                for _ in 0..ops_4k {
-                    rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
-                    let page = ((rng >> 16) as usize) % (total_bytes / 4096);
-                    assert_eq!(
-                        vol.read(file.item_id, (page * 4096) as u64, &mut rd_4k).unwrap(),
-                        4096
-                    );
-                }
-                let rand_r_4k_iops = ops_4k as f64 / t4.elapsed().as_secs_f64();
-
-                vol.unlink(FSKIT_ROOT_ID, fname.as_bytes(), false).unwrap();
-                vol.unmount().unwrap();
-
-                let mode = if enable_shm { "kwshm" } else { "vsock-inline" };
-                eprintln!(
-                    "BENCH fs={fs} mode={mode} seq_write_1m_mib_s={seq_w_1m:.2} seq_read_1m_mib_s={seq_r_1m_hot:.2} seq_write_128k_mib_s={seq_w_128k:.2} seq_read_128k_mib_s={seq_r_128k_hot:.2} rand_read_4k_iops={rand_r_4k_iops:.1}"
-                );
+            // 1. Sequential 1 MiB write (256 MiB) + end fsync
+            let t0 = std::time::Instant::now();
+            let mut off = 0u64;
+            while (off as usize) < total_bytes {
+                assert_eq!(vol.write(file.item_id, off, &buf_1m).unwrap(), buf_1m.len());
+                off += buf_1m.len() as u64;
             }
+            vol.sync().unwrap();
+            let seq_w_1m = total_mib as f64 / t0.elapsed().as_secs_f64();
+
+            // 2. Sequential 1 MiB read (256 MiB, hot in guest page cache -> pure transport speed)
+            let t1 = std::time::Instant::now();
+            off = 0;
+            while (off as usize) < total_bytes {
+                assert_eq!(vol.read(file.item_id, off, &mut rd_1m).unwrap(), rd_1m.len());
+                off += rd_1m.len() as u64;
+            }
+            let seq_r_1m_hot = total_mib as f64 / t1.elapsed().as_secs_f64();
+
+            // 3. Sequential 128 KiB write (128 MiB) + end fsync
+            let bytes_128 = 128 * 1024 * 1024usize;
+            let t2 = std::time::Instant::now();
+            off = 0;
+            while (off as usize) < bytes_128 {
+                assert_eq!(vol.write(file.item_id, off, &buf_128k).unwrap(), buf_128k.len());
+                off += buf_128k.len() as u64;
+            }
+            vol.sync().unwrap();
+            let seq_w_128k = 128.0 / t2.elapsed().as_secs_f64();
+
+            // 4. Sequential 128 KiB read (128 MiB)
+            let t3 = std::time::Instant::now();
+            off = 0;
+            while (off as usize) < bytes_128 {
+                assert_eq!(vol.read(file.item_id, off, &mut rd_128k).unwrap(), rd_128k.len());
+                off += rd_128k.len() as u64;
+            }
+            let seq_r_128k_hot = 128.0 / t3.elapsed().as_secs_f64();
+
+            // 5. Random 4 KiB read (4000 ops -> verify no small-I/O regression)
+            let ops_4k = 4000usize;
+            let t4 = std::time::Instant::now();
+            let mut rng = 0x1234_5678_9abc_def0u64;
+            for _ in 0..ops_4k {
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let page = ((rng >> 16) as usize) % (total_bytes / 4096);
+                assert_eq!(vol.read(file.item_id, (page * 4096) as u64, &mut rd_4k).unwrap(), 4096);
+            }
+            let rand_r_4k_iops = ops_4k as f64 / t4.elapsed().as_secs_f64();
+
+            vol.unlink(FSKIT_ROOT_ID, fname.as_bytes(), false).unwrap();
+            vol.unmount().unwrap();
+
+            eprintln!(
+                "BENCH fs={fs} mode=w2c-inline seq_write_1m_mib_s={seq_w_1m:.2} seq_read_1m_mib_s={seq_r_1m_hot:.2} seq_write_128k_mib_s={seq_w_128k:.2} seq_read_128k_mib_s={seq_r_128k_hot:.2} rand_read_4k_iops={rand_r_4k_iops:.1}"
+            );
         }
     }
 
-    /// End-to-end in-process V8 `unkernel` mount test when `CLADEFS_FSKIT_KERNEL`,
+    /// End-to-end hardened `wasm2c` `unkernel` mount test when `CLADEFS_FSKIT_KERNEL`,
     /// `CLADEFS_FSKIT_LISAFSD`, and `CLADEFS_FSKIT_TEST_IMG` are provided in the environment.
     #[test]
     fn end_to_end_unkernel_mount_if_configured() {
@@ -747,11 +752,15 @@ mod tests {
         let mut cfg = MountConfig::new(PathBuf::from(kernel), PathBuf::from(lisafsd));
         cfg.wasm_cache_path = Some(cache_path.clone());
 
-        // Boot 1 (cold): exercise mkdir, create, write, read, xattrs, symlink, hardlink, readdir,
-        // rename, setattr, unlink, sync, and clean unmount.
+        // Boot 1 (RW): exercise mkdir, create, write, read, xattrs, symlink, hardlink, readdir,
+        // rename, unlink, sync, and clean unmount.
         {
             let backing = open_target(&ResourceTarget::parse(&img).unwrap(), false).unwrap();
             let vol = MountedVolume::mount_in_process(backing, &cfg).expect("mount #1");
+            if !unkernel_host::is_process_already_sandboxed() {
+                assert_eq!(vol.backend_name(), "w2c-process");
+                assert!(vol.is_sandboxed(), "expected Seatbelt/seccomp sandbox on w2c helper");
+            }
             let stfs = vol.statfs().expect("statfs");
             assert!(stfs.block_size > 0);
 
@@ -761,6 +770,21 @@ mod tests {
             let mut buf = [0u8; 32];
             let n = vol.read(file.item_id, 0, &mut buf).expect("read");
             assert_eq!(&buf[..n], b"hello macOS FSKit!");
+
+            // Multi-packet write/read (> 32 KiB KWVSOCK_RX_MAX) verifies vsock segmentation.
+            let big = vol.create_file(dir.item_id, b"big.bin", 0o644, 0, 0).expect("create big");
+            let big_payload: Vec<u8> = (0..(128 * 1024)).map(|i| (i % 251) as u8).collect();
+            assert_eq!(
+                vol.write(big.item_id, 0, &big_payload).expect("write 128K"),
+                big_payload.len()
+            );
+            let mut big_back = vec![0u8; big_payload.len()];
+            assert_eq!(
+                vol.read(big.item_id, 0, &mut big_back).expect("read 128K"),
+                big_payload.len()
+            );
+            assert_eq!(big_back, big_payload);
+            vol.unlink(dir.item_id, b"big.bin", false).expect("unlink big");
 
             // macOS xattr <-> Linux user.* round-trip
             vol.setxattr(file.item_id, b"com.apple.FinderInfo", b"TAGDATA", 0).expect("setxattr");
@@ -787,9 +811,8 @@ mod tests {
             vol.sync().expect("sync");
             vol.unmount().expect("unmount #1");
         }
-        assert!(cache_path.exists(), "V8 Wasm cache should be written after boot #1");
 
-        // Boot 2 (warm cache): verify persistence across reboot.
+        // Boot 2 (RO): verify persistence across reboot and host-enforced EROFS.
         {
             let backing = open_target(&ResourceTarget::parse(&img).unwrap(), true).unwrap();
             let mut ro_cfg = cfg.clone();
@@ -806,7 +829,24 @@ mod tests {
             );
             let sym = vol.lookup(dir.item_id, b"link.txt").expect("lookup symlink");
             assert_eq!(vol.readlink(sym.item_id).expect("readlink persisted"), b"hello.txt");
+            assert_eq!(
+                vol.create_file(dir.item_id, b"forbidden.txt", 0o644, 0, 0).unwrap_err(),
+                libc::EROFS
+            );
             vol.unmount().expect("unmount #2");
+        }
+
+        // Untrusted corrupt/garbage disk image must fail cleanly without hanging or leaking.
+        {
+            let corrupt_path = cache_dir.path().join("corrupt.img");
+            std::fs::write(&corrupt_path, vec![0xDEu8; 64 * 1024]).expect("write corrupt img");
+            let backing = open_target(&ResourceTarget::File(corrupt_path), true).unwrap();
+            let mut ro_cfg = cfg.clone();
+            ro_cfg.read_only = true;
+            assert!(
+                MountedVolume::mount_in_process(backing, &ro_cfg).is_err(),
+                "corrupt garbage image must fail mount cleanly"
+            );
         }
     }
 
