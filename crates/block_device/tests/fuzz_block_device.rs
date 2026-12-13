@@ -395,7 +395,31 @@ fn fuzz_block_device_stateful_reference_model() {
                 }
                 // 6: Stage pending writes without committing root (unmapped only).
                 6 if !mapped => {
+                    let epoch_before = blocks.tree_epoch();
                     blocks.stage().expect("stage");
+                    assert_eq!(blocks.tree_epoch(), epoch_before, "stage must not bump tree_epoch");
+                    let span =
+                        (committed_model.len() as u64).next_multiple_of(u64::from(block_size));
+                    if span > 0 {
+                        let sealed: std::collections::BTreeSet<_> = blocks
+                            .device()
+                            .snapshot()
+                            .expect("snapshot sealed extents")
+                            .extents()
+                            .into_iter()
+                            .collect();
+                        let (runs, epoch, _lease) =
+                            blocks.runs_pinned(0, span).expect("runs_pinned");
+                        assert_eq!(epoch, epoch_before);
+                        for (_, contents) in runs {
+                            if let Some(block_device::Contents::Extent { extent, .. }) = contents {
+                                assert!(
+                                    sealed.contains(&extent),
+                                    "step {step}: runs_pinned exposed open staged extent {extent:?}"
+                                );
+                            }
+                        }
+                    }
                 }
                 // 7: Abort uncommitted / staged changes back to last committed root.
                 7 if !mapped => {
