@@ -175,6 +175,11 @@ pub const STORAGE_WAL: u32 = 7;
 /// expiring GC pins for read-only opens, board 16957).
 pub const STORAGE_READER_PINS: u32 = 8;
 
+/// Bucket `storage` ratchet version that ungates `cell directory` v21: in-place `Encryption::Sectors`
+/// local segments and authenticated local punch-tail journals (`FALLOC_FL_PUNCH_HOLE`) for
+/// bucket-backed cells' un-uploaded tails (board 17310).
+pub const STORAGE_LOCAL_PUNCH_TAIL: u32 = 9;
+
 /// Minimum `storage` ratchet version required to decode a cell's persisted `root` bytes.
 ///
 /// Block-device roots begin with `"CLADEBLK"` followed by a little-endian `u32` format version;

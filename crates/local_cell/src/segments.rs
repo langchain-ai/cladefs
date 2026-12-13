@@ -33,6 +33,11 @@ use std::io;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[cfg(not(madsim))]
+type ClockInstant = std::time::Instant;
+#[cfg(madsim)]
+type ClockInstant = tokio::time::Instant;
+
 /// cladefs: the bytes of a sector of an open segment, whose raw file an encrypted cell encrypts a
 /// sector at a time, AES-256-XTS, the sector its tweak (doc-16, TASK-411.5, [`crate::raw`]):
 /// which takes no reading, modifying and writing again only if what reaches the segment is whole
@@ -342,9 +347,9 @@ pub(crate) struct Segments<F> {
     /// [`Segments::pending_checkpoint_growth`] is O(1) (board 14993, review 484 #3060).
     full_checkpoint_growth: u64,
     /// When it opened.
-    opened: Instant,
+    opened: ClockInstant,
     /// When data was last written to the open segment (hotbed question 534).
-    last_written: Option<Instant>,
+    last_written: Option<ClockInstant>,
     /// Whether the next commit closes it, whatever it holds.
     close_wanted: bool,
     /// cladefs: the versions the next commit cuts at its end, which close the open segment
@@ -397,6 +402,14 @@ pub(crate) struct Segments<F> {
     /// frame in place as `Encryption::Sectors` without compression and are read sector-by-sector
     /// so freed runs can be punched in place once covered by a local checkpoint.
     ephemeral: bool,
+    /// When `true` on a v21 (`storage >= 9`) bucket-backed cell (board 17310), newly closed
+    /// segments frame in place as `Encryption::Sectors` so dead 4 KiB sectors can be punched out
+    /// locally before S3 upload while still reading pre-upgrade compressed segments cleanly.
+    sector_in_place: bool,
+    /// Closed bucket-backed `Encryption::Sectors` segments that have had dead sectors punched out
+    /// via v21 `local-punch`, requiring sector-by-sector `Source::Raw` reads for surviving sibling
+    /// extents (board 17310).
+    punched: BTreeSet<SegmentId>,
     /// cladefs: the runs of acknowledged ephemeral segments let go of, to give back
     /// ([`Segments::take_punches`]).
     punches: Vec<(SegmentId, u64, u64)>,
@@ -488,7 +501,7 @@ impl<F: File> Segments<F> {
             full: Vec::new(),
             full_open: BTreeSet::new(),
             full_checkpoint_growth: 0,
-            opened: Instant::now(),
+            opened: ClockInstant::now(),
             last_written: None,
             close_wanted: false,
             cutting: Vec::new(),
@@ -507,8 +520,21 @@ impl<F: File> Segments<F> {
             keys,
             seeing: Vec::new(),
             ephemeral,
+            sector_in_place: ephemeral,
+            punched: BTreeSet::new(),
             punches: Vec::new(),
         })
+    }
+
+    /// Toggles in-place `Encryption::Sectors` framing for newly closed segments on v21
+    /// (`storage >= 9`) bucket-backed cells during upload backlogs (board 17310).
+    pub fn set_sector_in_place(&mut self, enabled: bool) {
+        self.sector_in_place = self.ephemeral || enabled;
+    }
+
+    /// Marks `number` as having punched dead 1 MiB parts (board 17310).
+    pub fn mark_punched(&mut self, number: SegmentId) {
+        self.punched.insert(number);
     }
 
     /// The segment taking writes.
@@ -546,7 +572,7 @@ impl<F: File> Segments<F> {
         let open = self.open;
         Unsectored::check(self.tracked[&open].len, len)?;
         if len > 0 {
-            self.last_written = Some(Instant::now());
+            self.last_written = Some(ClockInstant::now());
         }
         Ok(self.change(open, |segment| {
             let Phase::Open { raw: file, .. } = &segment.phase else {
@@ -619,7 +645,7 @@ impl<F: File> Segments<F> {
         Unsectored::check(self.tracked[&self.open].len, len)?;
         self.written = true;
         if len > 0 {
-            self.last_written = Some(Instant::now());
+            self.last_written = Some(ClockInstant::now());
         }
         Ok(self.change(self.open, |segment| {
             let Phase::Open { raw: file, .. } = &segment.phase else {
@@ -679,7 +705,9 @@ impl<F: File> Segments<F> {
         match &segment.phase {
             Phase::Open { raw, .. }
             | Phase::Full { raw: Some(raw), .. }
-            | Phase::Framing { raw: Some(raw), .. } => Some((raw.clone(), look, self.ephemeral)),
+            | Phase::Framing { raw: Some(raw), .. } => {
+                Some((raw.clone(), look, self.ephemeral || self.sector_in_place))
+            }
             Phase::Full { raw: None, .. }
             | Phase::Framing { raw: None, .. }
             | Phase::Failed { .. }
@@ -1096,7 +1124,7 @@ impl<F: File> Segments<F> {
         self.unsynced_entries.insert(next);
         self.open = next;
         self.committed_len = 0;
-        self.opened = Instant::now();
+        self.opened = ClockInstant::now();
         self.last_written = None;
         self.close_wanted = false;
         unframed
@@ -1215,7 +1243,7 @@ impl<F: File> Segments<F> {
             footer,
             quiet,
             keys: self.keys.clone(),
-            ephemeral: self.ephemeral,
+            ephemeral: self.ephemeral || self.sector_in_place,
         }
     }
 
@@ -1290,7 +1318,7 @@ impl<F: File> Segments<F> {
         self.unsynced_entries.insert(next);
         self.open = next;
         self.committed_len = 0;
-        self.opened = Instant::now();
+        self.opened = ClockInstant::now();
         self.last_written = None;
         // What is in it, the commit closing it syncs (`seal_off`); the next's entry with those of
         // segments closed.
@@ -1343,20 +1371,32 @@ impl<F: File> Segments<F> {
     }
 
     /// cladefs: segment `number`'s framed file, which the uploader uploads: one written, being made
-    /// durable (TASK-384), or a closed one's.
+    /// durable (TASK-384), or a closed one's (including v21 `local-punch` sector-framed segments
+    /// whose `source()` intentionally returns `Source::Raw` for sector-by-sector reads; board
+    /// 17310).
     pub fn framed_file<D: Dir<File = F>>(
         &mut self,
         dir: &D,
         number: SegmentId,
     ) -> Result<Arc<Framed<F>>, Error> {
-        if let Some(Segment { phase: Phase::Framing { written: Some(framed), .. }, .. }) =
-            self.tracked.get(&number)
-        {
-            return Ok(framed.clone());
-        }
-        match self.source(dir, number)? {
-            Source::Framed(framed) => Ok(framed),
-            Source::Raw(..) => bail!("{number:?} is not framed"),
+        let segment = self.tracked.get(&number).ok_or_else(|| anyhow!("no segment {number:?}"))?;
+        match &segment.phase {
+            Phase::Framing { written: Some(framed), .. } => Ok(framed.clone()),
+            Phase::Closed => {
+                if let Some(framed) = self.files.get(number) {
+                    return Ok(framed);
+                }
+                let path = segment_path(number);
+                let keys = self.keys.of(number.cell);
+                let framed = Arc::new(Framed::open(
+                    dir.open(&path, true)?,
+                    &path,
+                    &keys,
+                    crate::framed::unpacked_for(dir.host()),
+                )?);
+                Ok(self.files.insert(number, framed))
+            }
+            _ => bail!("{number:?} is not framed"),
         }
     }
 
@@ -1581,11 +1621,21 @@ impl<F: File> Segments<F> {
             let keys = self.keys.of(number.cell);
             let dek = keys
                 .dek(key)
-                .ok_or_else(|| anyhow!("no key {key:?} for ephemeral segment {number:?}"))?;
+                .ok_or_else(|| anyhow!("no key {key:?} for sector-encrypted segment {number:?}"))?;
             let encryption = Arc::new(RawEncryption::of(dek, key, salt));
             return Ok(Source::Raw(Arc::new(RawFile::from_arc(framed.file.clone(), encryption))));
         }
         Ok(Source::Framed(framed))
+    }
+
+    /// Pure in-memory lookup of closed segment `number`'s open file handle (no disk I/O under
+    /// the cell mutex): returns `None` if not tracked/closed, `Some(Some(file))` if already open
+    /// in `self.files`, or `Some(None)` if closed on disk and needs opening outside the lock.
+    pub fn closed_file_cached(&mut self, number: SegmentId) -> Option<Option<Arc<F>>> {
+        if !matches!(self.tracked.get(&number).map(|s| &s.phase), Some(Phase::Closed)) {
+            return None;
+        }
+        Some(self.files.get(number).map(|framed| framed.file.clone()))
     }
 
     /// cladefs: the underlying file of closed segment `number`, if it is tracked and closed: what
@@ -1646,6 +1696,7 @@ impl<F: File> Segments<F> {
         let mut reaped = Vec::with_capacity(dead.len());
         for number in dead {
             self.empty.remove(&number);
+            self.punched.remove(&number);
             let segment = self.tracked.remove(&number).unwrap();
             self.files.remove(number);
             let key = segment.acknowledged.expect("a segment reaped is acknowledged");

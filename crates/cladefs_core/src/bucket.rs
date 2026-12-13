@@ -2380,21 +2380,12 @@ mod tests {
         let objects: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
         let gated = Arc::new(Gated::over(objects.clone()));
         let bucket = Arc::new(ObjectBucket::new(gated.clone(), "wal-lag").unrouted());
-        let wal = local_cell::posix_wal::PosixWal::open(
-            dir.path().join("wal"),
-            local_cell::posix_wal::WalOptions {
-                segment_bytes: 256 << 10,
-                preallocate_segments: 1,
-                max_bytes: Some(4 << 20),
-            },
-        )
-        .await
-        .unwrap();
+        let volume = local_cell::wal_volume::WalVolume::open(dir.path(), None).await.unwrap();
         let options = local_cell::upload::Options {
             interval: Duration::from_millis(50),
             max_lag: 2,
             max_lag_bytes: 4096,
-            wal: Some(wal),
+            volume: Some(volume),
             fsync: bucket_cell::layout::Fsync::Wal,
             ..Default::default()
         };
@@ -2428,5 +2419,52 @@ mod tests {
         let (extents, root) = uploaded(&bucket, cell);
         assert_eq!(extents.len(), 14);
         assert_eq!(root.as_deref(), Some(b"outage-14".as_slice()));
+    }
+
+    /// Board 17329: default `Fsync::Ordered` cells must NOT stall on an arbitrary commit-count
+    /// (`max_lag`) or 1 GiB (`max_lag_bytes`) S3 backlog cap while local disk headroom remains
+    /// available; backpressure is governed by `HostDisk::under_pressure()` instead.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ordered_cell_default_does_not_stall_on_upload_backlog() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let dir = tempfile::tempdir().unwrap();
+        let objects: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let gated = Arc::new(Gated::over(objects.clone()));
+        let bucket = Arc::new(ObjectBucket::new(gated.clone(), "ordered-lag").unrouted());
+        let options = local_cell::upload::Options {
+            interval: Duration::from_millis(50),
+            ..Default::default()
+        };
+        assert_eq!(options.max_lag, u64::MAX);
+        assert_eq!(options.max_lag_bytes, u64::MAX);
+        let cell_dir = dir.path().join("cell");
+        let open = kept_in(cell_dir, (1 << 30, None), &bucket, options).await.unwrap();
+        let cell = open.cell();
+
+        write(&open, 1, &pattern(1, BLOCK)).await;
+        open.commit(Some(b"seed")).await.unwrap();
+
+        // Black-hole object storage and push 4,200 ordered commits (past the old 4,096 default
+        // `max_lag` cap) with overwrite/free churn; zero commits may stall on S3 lag.
+        gated.shut.store(true, Relaxed);
+        for seq in 2..=4_201u64 {
+            if seq % 32 == 0 {
+                write(&open, seq, &pattern((seq % 251) as u8, BLOCK)).await;
+                if seq > 64 {
+                    open.free(ExtentId { cell: cell.id, sequence: seq - 32 }).unwrap();
+                }
+            }
+            open.commit_ordered(Some(format!("ord-{seq}").as_bytes())).await.unwrap();
+        }
+        assert_eq!(
+            open.uploader().unwrap().stalls(),
+            0,
+            "default Fsync::Ordered cell must not stall on S3 backlog while local disk has room"
+        );
+
+        gated.shut.store(false, Relaxed);
+        open.wait_uploaded().await.unwrap();
+        let (_, root) = uploaded(&bucket, cell);
+        assert_eq!(root.as_deref(), Some(b"ord-4201".as_slice()));
     }
 }

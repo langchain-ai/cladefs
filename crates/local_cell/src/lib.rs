@@ -177,17 +177,19 @@ mod cell;
 mod deferral;
 mod host;
 mod kept;
+pub mod wal_volume;
 #[cfg(not(madsim))]
 pub use deferral::defer_durability;
 pub use deferral::{Deferring, defer_durability_on};
 mod making;
 pub use making::Making;
 mod layout;
+#[cfg(any(test, feature = "testing"))]
+pub use layout::LocalPunchTail;
 mod mem;
 mod metered;
 pub use metered::{Metered, MeteredFile};
 pub mod footprint;
-pub mod hot_budget;
 mod on_disk;
 pub mod pages;
 pub mod pool;

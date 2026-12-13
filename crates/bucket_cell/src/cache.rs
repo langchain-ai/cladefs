@@ -278,6 +278,11 @@ pub struct Cache {
     shards: Vec<Shard>,
     /// Total budget across all shards (`u64::MAX` when governed by disk headroom alone).
     total_budget: u64,
+    /// When `true`, this cache was explicitly configured on separate mount(s) (e.g., local NVMe
+    /// `part_cache_dirs` separate from durable EBS/PVC `cells/`): cell directories on other
+    /// filesystems are allowed and seed the cache from upload buffers instead of `rename(2)`
+    /// (board 17308).
+    cross_device: bool,
     /// Striped per-key locks held across `Cache::adopt`'s mark/rename/drop/settle sequence and
     /// `Cache::settle_superseding`'s check/unmark sequence so concurrent settlement cannot unlink
     /// a fresh adoption's marker before superseded peer copies are dropped (review 354 #2082).
@@ -1982,6 +1987,26 @@ impl Cache {
     /// JBOD mode and re-initializes them when probes succeed (board 15027); a single-directory
     /// cache or a JBOD cache where every directory fails still returns the error.
     pub fn open_all_on(host: &crate::Host, dirs: &[PathBuf], budget: u64) -> io::Result<Self> {
+        Self::open_all_on_mode(host, dirs, budget, false)
+    }
+
+    /// Like [`Cache::open_all_on`], explicitly marking the cache as living on separate mount(s)
+    /// from durable `cells/` directories (e.g., local ephemeral NVMe `[disk].part_cache_dirs`
+    /// paired with durable EBS/PVC `[[disks]]`; board 17308).
+    pub fn open_all_on_cross_device(
+        host: &crate::Host,
+        dirs: &[PathBuf],
+        budget: u64,
+    ) -> io::Result<Self> {
+        Self::open_all_on_mode(host, dirs, budget, true)
+    }
+
+    fn open_all_on_mode(
+        host: &crate::Host,
+        dirs: &[PathBuf],
+        budget: u64,
+        cross_device: bool,
+    ) -> io::Result<Self> {
         if dirs.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -2061,7 +2086,8 @@ impl Cache {
                 })
                 .collect();
         let budgets = apportion(budget, &weights);
-        let cache = Self { shards, total_budget: budget, marker_locks: new_marker_locks() };
+        let cache =
+            Self { shards, total_budget: budget, cross_device, marker_locks: new_marker_locks() };
         cache.drop_superseded_found()?;
         // If any shard booted offline, its `superseding/` directory could not be scanned at
         // startup; drop pre-boot cached objects on the online shards rather than risk serving
@@ -2934,6 +2960,53 @@ impl Cache {
     /// allowing zero-copy `rename(2)` adoption from cell directories on `dev`.
     pub fn has_disk(&self, dev: u64) -> bool {
         self.shards.iter().any(|s| s.is_initialized() && s.files.disk().dev() == Some(dev))
+    }
+
+    /// Whether this cache was explicitly configured on separate mount(s) from cell directories
+    /// (e.g., local NVMe `part_cache_dirs` paired with EBS/PVC `cells/`; board 17308).
+    pub fn allows_cross_device(&self) -> bool {
+        self.cross_device
+    }
+
+    /// Whether a cell directory on filesystem `dev` is compatible with this cache (either shares a
+    /// filesystem with a shard for zero-copy `rename(2)`, or the cache was explicitly configured in
+    /// cross-device mode so uploads seed it from RAM buffers; board 17308).
+    pub fn accepts_cell_dev(&self, dev: u64) -> bool {
+        self.cross_device || self.has_disk(dev)
+    }
+
+    /// Seeds a complete framed object's tail and parts directly from RAM into the cache (used when
+    /// `cell_dir` lives on EBS/PVC and `part-cache` lives on separate local NVMe so uploaded
+    /// objects stay warm on NVMe with zero EBS reads and zero cross-FS `rename`; board 17308).
+    pub fn keep_framed_object(&self, key: &str, framed: &[u8]) -> io::Result<bool> {
+        let len = framed.len() as u64;
+        if len < extent_frame::TRAILER {
+            return Ok(false);
+        }
+        let trailer_start = (len - extent_frame::TRAILER) as usize;
+        let frame = extent_frame::Frame::of_trailer(&framed[trailer_start..])
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
+        let tail_range = frame.tail();
+        if tail_range.end > len || tail_range.start > tail_range.end {
+            return Ok(false);
+        }
+        let tail_bytes = framed[tail_range.start as usize..tail_range.end as usize].to_vec();
+        let tail = object::Tail::of(key, tail_bytes)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
+        self.keep_tail(key, &tail)?;
+        for (idx, stored) in tail.parts.stored.iter().enumerate() {
+            let start = stored.offset as usize;
+            let Some(end) = start.checked_add(stored.len as usize) else {
+                return Ok(false);
+            };
+            let Some(slice) = framed.get(start..end) else {
+                return Ok(false);
+            };
+            // Best-effort per-part cache fill: `keep_part_checked` returns `Ok(false)` when a part
+            // is already cached or does not fit the shard budget.
+            let _ = self.keep_part_checked(key, idx as u64, slice)?;
+        }
+        Ok(true)
     }
 
     /// How many bytes the shard(s) on `disk` currently hold, or `None` if no initialized shard is

@@ -106,6 +106,11 @@ pub struct Left {
     pub fuse: usize,
     /// Cells whose uploaders have not stopped: open, or closing, uploading still.
     pub uploaders: usize,
+    /// Unborn cells whose background bucket head creation has not settled (High #13).
+    pub pending_makings: usize,
+    /// Whether a final local durability barrier (`flush`/`close`) failed during `DrainMode::Wal`
+    /// shutdown (High #12).
+    pub wal_drain_failed: bool,
     /// cladefs: whether the CAS's flush failed: blobs given it, or action results kept, not all in
     /// the bucket (board 15894, review 509 finding 3219).
     pub cas: bool,
@@ -126,6 +131,8 @@ impl std::fmt::Display for Left {
             exports,
             fuse,
             uploaders,
+            pending_makings,
+            wal_drain_failed,
             cas,
         } = self;
         write!(
@@ -133,6 +140,12 @@ impl std::fmt::Display for Left {
             "{connections} VM processes' connections, {embedded} embedded cells, {calls} control \
              calls and {uploaders} cells' uploaders left"
         )?;
+        if *pending_makings > 0 {
+            write!(f, ", and {pending_makings} pending cell head makings")?;
+        }
+        if *wal_drain_failed {
+            write!(f, ", and WAL-drain local durability barrier failed")?;
+        }
         if *peers > 0 {
             write!(f, ", and {peers} peer RPCs")?;
         }
@@ -178,7 +191,12 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
              {REPORTING:?}: draining all the same"
         );
     }
+    let wal_drain = daemon.drain_mode() == cladefs_config::DrainMode::Wal && daemon.has_wal();
+    if wal_drain {
+        daemon.host.local().set_wal_drain(true);
+    }
     daemon.draining.send_replace(true);
+    daemon.wal_drainers.cancel_all();
     // cladefs: before waiting for anything, as what a mounted disk's reads wait for may hold an
     // unmount in flight (hotbed review 516 #3307).
     crate::mounted::stop_reads(daemon);
@@ -206,6 +224,7 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
     daemon.host.hydrator().forget(|_| true);
     crate::server::stop_accepting(daemon);
     let mut cas_failed = false;
+    let mut makings_timed_out = false;
     let drained = async {
         tokio::time::timeout(within.saturating_sub(began.elapsed()), async {
             daemon.accepting_work.done().await;
@@ -228,15 +247,72 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
             // cell told made at the Ordered level is lost with its host alone, not a drain. Before
             // the cleanup work: a making settling with its cell's commits left not uploaded queues
             // their upload there, counted before its making is (hotbed review 701 #4347).
-            daemon.host.local().makings_settled().await;
+            // Even in `DrainMode::Wal` (board 17273), unborn cells whose bucket head has never
+            // landed live only in memory, so we must NOT silently abandon them and report clean
+            // success (High #13): await `makings_settled` (0ms when no unborn cells exist) within
+            // the drain timeout and surface any remaining pending makings in `Left`.
+            if wal_drain {
+                if daemon.host.local().pending_makings() > 0 {
+                    let wait = Duration::from_secs(2).min(within.saturating_sub(began.elapsed()));
+                    if tokio::time::timeout(wait, daemon.host.local().makings_settled())
+                        .await
+                        .is_err()
+                    {
+                        log::warn!(
+                            "cladefsd: WAL drain timed out waiting for {} pending cell head \
+                             making(s)",
+                            daemon.host.local().pending_makings()
+                        );
+                        makings_timed_out = true;
+                    }
+                }
+            } else {
+                daemon.host.local().makings_settled().await;
+            }
             daemon.cleanup_work.done().await;
             let mut uploaders = cladefs_core::bucket::uploaders_on(&daemon.host);
             let uploaded = uploaders.wait_for(|uploading| *uploading == 0).await.is_ok();
+            let wal_drain_failed = daemon.host.local().wal_drain_failure().is_some();
+            let pending_makings = daemon.host.local().pending_makings();
+            // Never release durable volume locks unless makings settled BEFORE the cleanup and
+            // uploader barriers, uploaders reached zero, no durability error was recorded, and no
+            // makings remain pending (H4).
+            if !makings_timed_out && uploaded && !wal_drain_failed && pending_makings == 0 {
+                let mut total_cells = 0usize;
+                let mut total_bytes = 0u64;
+                if wal_drain && let Some(pool) = daemon.disk_pool() {
+                    let dirs: Vec<std::path::PathBuf> =
+                        pool.disks().iter().map(|d| d.cells_dir.clone()).collect();
+                    let (cells, bytes) = host_fs::blocking_async(move || {
+                        let mut c = 0usize;
+                        let mut b = 0u64;
+                        for dir in dirs {
+                            let (dc, db) = local_cell::wal_volume::unuploaded_volume_summary(&dir);
+                            c += dc;
+                            b = b.saturating_add(db);
+                        }
+                        (c, b)
+                    })
+                    .await;
+                    total_cells = cells;
+                    total_bytes = bytes;
+                }
+                for entry in daemon.wals() {
+                    entry.wal.shutdown().await;
+                }
+                if wal_drain {
+                    log::info!(
+                        "cladefsd: WAL drain preserved {total_cells} cell(s) ({total_bytes} local \
+                         bytes) and released {} durable volume lock(s)",
+                        daemon.wals().len(),
+                    );
+                }
+            }
             // Stop the published control API listener and wait for its socket + flock to release
             // once all control RPCs and uploaders have drained (board 16769).
             daemon.control_shutdown.send_replace(true);
             daemon.control_listener_work.done().await;
-            (uploaded, undetached)
+            (uploaded, undetached, pending_makings, wal_drain_failed)
         })
         .await
     };
@@ -245,8 +321,20 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
     // lingering control server releases its Unix socket and `.lock` flock (review 928 #5387).
     daemon.control_shutdown.send_replace(true);
     let exports_left = exports_failed.max(crate::export::count(daemon));
+    let pending_makings = daemon.host.local().pending_makings();
+    let wal_drain_failed = daemon.host.local().wal_drain_failure().is_some();
     match drained {
-        Ok((true, 0)) if !health && !cas_failed && exports_left == 0 && fuse_failed == 0 => Ok(()),
+        Ok((true, 0, 0, false))
+            if !health
+                && !cas_failed
+                && !makings_timed_out
+                && exports_left == 0
+                && fuse_failed == 0
+                && pending_makings == 0
+                && !wal_drain_failed =>
+        {
+            Ok(())
+        }
         _ => Err(Left {
             health,
             accepting: daemon.accepting_work.count() + daemon.control_listener_work.count(),
@@ -262,10 +350,16 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
             },
             cleanup: daemon.cleanup_work.count(),
             mounted: crate::mounted::count(daemon),
-            undetached: drained.as_ref().map_or(0, |(_, undetached)| *undetached),
+            undetached: drained.as_ref().map_or(0, |(_, undetached, _, _)| *undetached),
             exports: exports_left,
             fuse: fuse_failed,
             uploaders: *cladefs_core::bucket::uploaders_on(&daemon.host).borrow(),
+            pending_makings: if makings_timed_out {
+                pending_makings.max(1)
+            } else {
+                pending_makings
+            },
+            wal_drain_failed,
             cas: cas_failed,
         }),
     }

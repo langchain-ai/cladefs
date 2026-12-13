@@ -709,7 +709,11 @@ async fn embed_adopting(
         cells::hold_to_write_taking_kept(daemon, &cells::cell_dir_key(path), writer).await?;
     if let Some(kept) = kept {
         match kept.try_adopt(tenant, shared_arena.as_ref()) {
-            Ok(open_cell) => return embed_with_open_cell(daemon, embedded, hold, open_cell).await,
+            Ok(open_cell) => {
+                // Restore the daemon's foreground detach policy on embedded adoption too (M20).
+                open_cell.set_wal_detach_idle(daemon.wal_detach_idle());
+                return embed_with_open_cell(daemon, embedded, hold, open_cell).await;
+            }
             Err(kept) => cells::close_kept(daemon, Some(kept)).await,
         }
     }

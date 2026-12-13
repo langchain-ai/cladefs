@@ -108,8 +108,11 @@ _EXAMPLE_DEPS = [
     "//crates/block_device",
     "//crates/bucket_cell",
     "//crates/cladefs",
-    "//crates/local_cell",
+    "//crates/cladefs_core",
     "//crates/extent_device",
+    "//crates/extent_keys",
+    "//crates/host_fs",
+    "//crates/local_cell",
 ] + all_crate_deps(normal = True, normal_dev = True)
 
 [
@@ -124,3 +127,17 @@ _EXAMPLE_DEPS = [
         "sqlite-bench",
     ]
 ]
+
+# Real-workload SQLite OLTP overwrite benchmark exercising WalVolume + pre-upload coalescing
+# against a throttled object store (board 17271 / 17309).
+cladefs_rust_binary(
+    name = "sqlite-wal-bench",
+    srcs = ["examples/sqlite-wal-bench.rs"],
+    aliases = MADSIM_TOKIO_ALIAS,
+    proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
+    target_compatible_with = select({
+        "//tools/bazel:madsim_enabled": ["@platforms//:incompatible"],
+        "//conditions:default": [],
+    }),
+    deps = _EXAMPLE_DEPS,
+)

@@ -593,7 +593,7 @@ fn render_rest(daemon: &Daemon, mut out: String, mut laps: Laps) -> String {
         let name = "cladefsd_wal_info";
         let _ = writeln!(
             out,
-            "# HELP {name} The daemon's open POSIX WAL volumes, by managed disk and persistent RFC 9562 UUIDv7."
+            "# HELP {name} The daemon's open durable volumes, by managed disk and persistent RFC 9562 UUIDv7."
         );
         let _ = writeln!(out, "# TYPE {name} gauge");
         for entry in wals {
@@ -603,29 +603,6 @@ fn render_rest(daemon: &Daemon, mut out: String, mut laps: Laps) -> String {
                 "{name}{{disk=\"{disk}\",wal_id=\"{}\"}} 1",
                 bucket_cell::layout::format_wal_uuid(entry.wal.id())
             );
-        }
-        let used = "cladefsd_wal_used_bytes";
-        family(
-            &mut out,
-            used,
-            "gauge",
-            "Pre-extended bytes allocated across live (closed + active) POSIX WAL segments.",
-        );
-        for entry in wals {
-            let disk = label_value(entry.metric_label());
-            let _ = writeln!(out, "{used}{{disk=\"{disk}\"}} {}", entry.wal.allocated_bytes());
-        }
-        let max = "cladefsd_wal_max_bytes";
-        family(
-            &mut out,
-            max,
-            "gauge",
-            "Configured or auto-sized soft byte budget for each POSIX WAL (0 if uncapped).",
-        );
-        for entry in wals {
-            let disk = label_value(entry.metric_label());
-            let _ =
-                writeln!(out, "{max}{{disk=\"{disk}\"}} {}", entry.wal.max_bytes().unwrap_or(0));
         }
         let samples: Vec<(&str, bucket_cell::host_disk::Sample)> = wals
             .iter()

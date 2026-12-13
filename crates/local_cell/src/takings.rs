@@ -625,4 +625,9 @@ impl Takings {
             listener.await;
         }
     }
+
+    /// Number of unborn cell head-makings currently in flight (board 17273).
+    pub(crate) fn pending(&self) -> usize {
+        self.makings.load(Ordering::Acquire)
+    }
 }

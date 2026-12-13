@@ -95,9 +95,13 @@ dirty_budget = "256MiB"      # optional per-disk cell page-cache dirty budget
 placement = "read_write"     # read_write | drain | read_only
 ```
 
-`cladefsd` owns the on-disk layout under each disk root (`<path>/cells/<TENANT>/<CELL>`,
-`<path>/part-cache/`) and chooses which disk holds each new cell based on placement mode, health
-state, and remaining spare capacity. Control RPCs identify cells by `(tenant, cell)`.
+`cladefsd` owns the on-disk layout under each disk root (`<path>/volume.sb`, `<path>/volume.lock`,
+`<path>/cells/<TENANT>/<CELL>`, and `<path>/part-cache/` unless `[disk].part_cache_dirs` places
+the part-cache on separate ephemeral NVMe volumes) and chooses which disk holds each new cell based
+on placement mode, health state, and remaining spare capacity. On startup, `cladefsd` automatically
+upgrades legacy `<path>/wal/wal.sb` volumes to `<path>/volume.sb` (inheriting the exact UUIDv7) and
+upgrades local cell `store` descriptions to the bucket's ratcheted storage version (e.g. v20 -> v21
+for local EBS hole-punching at `storage >= 9`). Control RPCs identify cells by `(tenant, cell)`.
 Paths for other resources, such as an import's source image or a VM's memory socket, must be
 accessible on the daemon's host.
 
@@ -463,69 +467,69 @@ runs without the upload flag. Guest `fsync`, `sync`, `syncfs` and unmount cannot
 moving a snapshot, pause and capture the VM, then sync each persistent cell as described
 [below](#snapshotting-and-restoring-across-hosts).
 
-### WAL placement and recovery
+### Durable volume (`WalVolume`) placement and recovery
 
-By default (`[wal].dir` unset), `cladefsd` opens **one independent POSIX WAL per healthy managed
-disk** at `<disk.path>/wal` (or `[[disks]].wal_dir` when a disk uses a dedicated NVMe partition or
-per-disk PVC). Every managed disk gets its own group-commit writer, segment ring, bounded soft
-budget, and persistent RFC 9562 UUIDv7 (`wal_id`), preserving per-disk JBOD fault isolation (an
-offline disk never blocks boot or other disks) and scaling `Fsync::Ordered` and `Fsync::Wal` write
-throughput across disks.
+By default (`[wal].dir` unset), `cladefsd` opens **one independent durable volume (`WalVolume`) per
+healthy managed disk** at `<disk.path>` (`volume.sb` + `volume.lock`). Every managed disk stores
+un-uploaded `Fsync::Ordered` and `Fsync::Wal` commits directly inside `<disk.path>/cells/`,
+eliminating the legacy host-shared POSIX WAL ring buffer, preserving per-disk JBOD fault isolation,
+and enabling pre-upload extent coalescing and v21 whole-part local hole-punching during object
+storage outages. Optional ephemeral NVMe read caches can be placed off the durable PVC/EBS volume
+via `[disk].part_cache_dirs`.
 
-Wal requires an open POSIX WAL and a home bucket gated at `storage >= 7`. Follow the
-[upgrade procedure](#upgrading-and-rolling-back-a-host) before advancing an older bucket.
-`[wal]` settings apply to each per-disk WAL, or set `[wal].dir` when all managed
-disks should share a single dedicated WAL volume (e.g. a single Kubernetes StatefulSet PVC / EBS /
-Hyperdisk mount):
+`Fsync::Wal` requires a home bucket gated at `storage >= 7` (and v21 local hole-punching activates
+once the owning bucket is ratcheted to `storage >= 9`). Follow the
+[upgrade procedure](#upgrading-and-rolling-back-a-host) before advancing an older bucket. Mount
+each durable EBS/PVC volume at `[[disks]].path`:
 
 ```toml
 [[disks]]
-id = "nvme0"
-path = "/var/lib/cladefsd/nvme0"
-# wal_dir = "/mnt/wal0"        # optional per-disk dedicated WAL mount (mutually exclusive with [wal].dir)
+id = "ebs0"
+path = "/var/lib/cladefsd/ebs0"   # durable EBS/PVC mount holding volume.sb, volume.lock, and cells/
+cap = "200GiB"                    # optional per-disk capacity cap enforced by the disk governor
+headroom = "16GiB"                # free-space headroom reserved by the disk governor
+
+[disk]
+part_cache_dirs = ["/mnt/nvme0/part-cache"] # optional local NVMe part-cache off the durable EBS/PVC
 
 [wal]
-# dir = "/var/lib/cladefsd/wal" # optional single shared WAL volume for all disks (default: per-disk <disk>/wal)
-segment_bytes = "64MiB"        # 4 KiB multiple in 64KiB..=1GiB (default 64MiB, scaled on small disks)
-preallocate_segments = 1       # recycled/pre-extended spare segments per WAL (default 1, max 64)
-# max_bytes = "4GiB"           # optional soft byte cap per WAL (>= segment_bytes; default: auto-sized from WAL mount minus reserve_bytes)
-# reserve_bytes = "16GiB"      # filesystem headroom reserved when auto-sizing max_bytes (default: min(16GiB, 10% of WAL volume))
-# detach_idle_secs = 2         # optional idle detach grace window (unset: keep head.wal attached while open and writable)
+# detach_idle_secs = 2            # optional idle detach grace window (unset: keep head.wal attached while open and writable)
 ```
 
-- **Persistent identity (`wal_id`):** on first boot, `cladefsd` writes a persistent RFC 9562 UUIDv7
-  into each WAL directory's `wal.sb` and holds an exclusive `flock` on `wal.lock`. Advertised via
-  `ListDisks` (`DiskInfo.wal_id`, `cladefsctl disks`), `GetStatsResponse.wal_ids` / `wal_id`
-  (`cladefsctl stats`), and `cladefsd_wal_info{disk="...",wal_id="..."} 1`.
-- **Migrating between `[wal].dir` and per-disk WALs:** because active `FSYNC_LEVEL_WAL` cells
-  record their owning WAL's `wal_id` in `<C>head.wal`, switching a host between a shared `[wal].dir`
-  and per-disk `<disk>/wal` (or changing `[[disks]].wal_dir`) while cells still reference the old
-  WAL will safely refuse takes with `WalHeld` until the old WAL is mounted again to drain (or
-  explicitly dropped via `--force-drop-wal`). Before changing the layout, stop writers and run
-  `cladefsctl sync TENANT/CELL` for each affected cell. Check `cladefsctl cells --json` or
-  `cladefsctl stat --json TENANT/CELL` for a null per-cell `wal_id`. The disk's own WAL ID
-  persists. Drain the daemon before changing the configuration and restarting.
-- **Space backpressure and metrics:** each per-disk WAL's `max_bytes` nudges cells pinning the
-  oldest closed WAL segment to flush once live usage exceeds 50%, and applies admission
-  backpressure at `max_bytes`. The disk governor accounts on-disk WAL bytes into per-disk
-  governance (`cladefsd_host_disk_wal_bytes`), samples every WAL device every 100 ms, and exports
-  `cladefsd_wal_used_bytes{disk="..."}`, `cladefsd_wal_max_bytes{disk="..."}`,
-  `cladefsd_wal_device_size_bytes{disk="..."}`, and `cladefsd_wal_device_free_bytes{disk="..."}`.
-- **Ownership and automatic reattach drain:** while a cell has un-uploaded `FSYNC_LEVEL_WAL`
-  commits, `<C>head.wal` records `Some(wal_id)`. A host without that WAL volume cannot take
-  the cell (`FAILED_PRECONDITION` naming the owning `wal_id`).
-  When the pod restarts or the PVC reattaches to a replacement node, `cladefsd`'s startup drainer
-  automatically replays every cell owned by `wal_id`, uploads commits to cold storage, clears
-  `<C>head.wal = None`, and recycles WAL segments — even on an empty local JBOD disk with no VM
-  opening those cells.
-- **Disaster recovery (`--force-drop-wal`):** if a WAL volume is permanently destroyed before its
-  tail uploaded, check the reported WAL ID against `cladefsd_wal_info` and the volume
-  inventory. Only after confirming the loss, take the cell on another host with a higher
-  fencing token. For a disk cell, use this command.
+- **Retired ring controls:** `wal.segment_bytes`, `wal.preallocate_segments`, `wal.max_bytes`, and
+  `wal.reserve_bytes` were retired with the POSIX WAL ring and are explicitly rejected at config
+  validation time; govern durable volume space via `[[disks]].cap` and `[[disks]].headroom`.
+  Separate `[wal].dir` or `[[disks]].wal_dir` mounts outside `[[disks]].path` are also rejected at
+  startup because durable payloads live directly in each disk's `cells/` directory.
+- **Persistent identity (`wal_id`) & legacy upgrade:** on first boot, `cladefsd` writes a
+  persistent RFC 9562 UUIDv7 into `<disk>/volume.sb` and holds an exclusive `flock` on
+  `<disk>/volume.lock` (plus `<disk>/wal/wal.lock` whenever a legacy `wal.sb` is present so older
+  binaries cannot open the volume concurrently). When upgrading from a legacy `<disk>/wal/wal.sb`,
+  `cladefsd` verifies that no un-drained commit frames remain in `<disk>/wal/seg-*.wal` (refusing
+  startup if any do, so operators drain with the previous release first), then inherits the exact
+  legacy UUIDv7 into `volume.sb`. Advertised via `ListDisks` (`DiskInfo.wal_id`, `cladefsctl
+  disks`), `GetStatsResponse.wal_ids` / `wal_id` (`cladefsctl stats`), and
+  `cladefsd_wal_info{disk="...",wal_id="..."} 1`.
+- **Migrating durable volume layout:** because active `FSYNC_LEVEL_WAL` cells record their owning
+  volume's `wal_id` in `<C>head.wal`, changing a disk's volume identity while cells still reference
+  the old volume will safely refuse takes with `WalHeld` until the old volume is mounted again to
+  drain (or explicitly dropped via `--force-drop-wal`). Before changing layout, stop writers and
+  run `cladefsctl sync TENANT/CELL` for each affected cell, checking `cladefsctl stat --json
+  TENANT/CELL` for a null `wal_id`.
+- **Ownership and automatic O(cells) reattach drain:** while a cell has un-uploaded
+  `FSYNC_LEVEL_WAL` commits, `<C>head.wal` records `Some(wal_id)`. A host without that volume
+  cannot take the cell (`FAILED_PRECONDITION` naming the owning `wal_id`). When the pod restarts
+  or the PVC reattaches to a replacement node, `cladefsd`'s startup scanner discovers un-uploaded
+  cells in O(cells) under `<disk>/cells/`, resumes background coalesced uploads to cold storage,
+  clears `<C>head.wal = None`, and lets foreground VM opens adopt any draining cell in place.
+- **Disaster recovery (`--force-drop-wal`):** if a durable volume is permanently destroyed before
+  its tail uploaded, check the reported WAL ID against `cladefsd_wal_info` and the volume
+  inventory. Only after confirming the loss, take the cell on another host with a higher fencing
+  token. For a disk cell, use this command.
   ```sh
   cladefsctl take --force-drop-wal CAPACITY TENANT/CELL TOKEN
   ```
-  This explicitly drops the unrecoverable WAL tail and resumes from the latest cold-uploaded state.
+  This explicitly drops the unrecoverable local tail and resumes from the latest cold-uploaded state.
 
 ## Encryption, KMS backends, and shredding
 
@@ -1316,8 +1320,15 @@ matching `insecure_disable_mtls` on all hosts):
    - VM sockets, control API (`UNAVAILABLE`), mounted disks, remote exports (`Serve9p`/`ServeNfs`),
      and FUSE disk files stop accepting new work and flush/close;
    - any remaining VM connections are closed (VMs exit 158/160), in-flight requests and control
-     calls finish, open fork versions close, CAS flushes, and every cell's uploader finishes
-     uploading local commits and stops.
+     calls finish, open fork versions close, and CAS flushes.
+   - under the default `[daemon].drain_mode = "bucket"` (ephemeral local NVMe hosts), every cell's
+     uploader finishes uploading local commits to object storage, checkpoints if due, clears
+     `Record::wal = None`, and stops.
+   - under `[daemon].drain_mode = "wal"` (hosts with durable, reattachable EBS/PVC WAL volumes),
+     accepted commits are synced to the POSIX WAL / local storage, uploaders stop cleanly without
+     waiting for object storage, `Record::wal` stays attached, remaining un-uploaded cells/bytes
+     are logged, and each WAL closes cleanly releasing `wal.lock`. On restart, foreground opens
+     adopt recovered cells cleanly without waiting for background cold uploads to finish.
    - Clean completion logs `"drained in ...: every store closed"` and exits `0`. Timeout logs what
      remained and exits `1` (local commits remain on disk and are uploaded on next open).
 4. **Install the new binaries in lockstep:** upgrade `cladefsd`, `cladefsctl`, `cladefs-gc`,

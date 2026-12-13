@@ -61,7 +61,6 @@ pub struct Host {
     pub(crate) bucket_runtime: crate::upload::BucketRuntime,
     pub(crate) bucket_threads: std::sync::atomic::AtomicUsize,
     pub(crate) durability_lags: Mutex<crate::durability::Lags>,
-    pub(crate) hot_budget: Arc<crate::hot_budget::HotBudget>,
     pub(crate) left_unmade: Mutex<HashMap<PathBuf, Arc<LeftUnmadeEntry>>>,
     unpacked: Arc<crate::framed::Unpacked>,
     pub(crate) deferred: Mutex<HashMap<PathBuf, Arc<crate::deferral::Deferral>>>,
@@ -69,6 +68,13 @@ pub struct Host {
     /// cladefs: what its cells' openings left, their takings and their cells unborn, which their
     /// next openings here go on from (board 16305).
     pub(crate) takings: crate::takings::Takings,
+    /// Set to `true` when `cladefsd` begins a `DrainMode::Wal` shutdown (board 17273): closing
+    /// uploaders stop immediately without waiting for object storage or detaching `Record::wal`.
+    pub(crate) wal_drain: tokio::sync::watch::Sender<bool>,
+    /// Records any final local durability barrier failure (`flush`/`close` `ENOSPC`/`EIO`) during
+    /// `DrainMode::Wal` shutdown so the daemon never reports a clean drain after losing dirty
+    /// writes (High #12).
+    wal_drain_failure: Mutex<Option<String>>,
 }
 
 impl Host {
@@ -89,12 +95,13 @@ impl Host {
             bucket_runtime: crate::upload::BucketRuntime::new(),
             bucket_threads: std::sync::atomic::AtomicUsize::new(0),
             durability_lags: Mutex::new(crate::durability::Lags::new()),
-            hot_budget: crate::hot_budget::HotBudget::new(),
             left_unmade: Mutex::new(HashMap::new()),
             unpacked,
             deferred: Mutex::new(HashMap::new()),
             flush_turns: tokio::sync::Semaphore::new(FLUSH_TURNS),
             takings: crate::takings::Takings::default(),
+            wal_drain: tokio::sync::watch::channel(false).0,
+            wal_drain_failure: Mutex::new(None),
         })
     }
 
@@ -141,6 +148,46 @@ impl Host {
         self.takings.settled().await;
     }
 
+    /// Number of unborn cells whose background head-making is currently in flight (board 17273).
+    pub fn pending_makings(&self) -> usize {
+        self.takings.pending()
+    }
+
+    /// Signals whether this host is executing a `DrainMode::Wal` shutdown (board 17273), waking
+    /// active uploaders so closing cells exit cleanly without waiting for object storage.
+    ///
+    /// Preserves any previously recorded `wal_drain_failure` across repeated drain attempts so a
+    /// failed final durability flush is never forgotten on retry (M-lossy durability failure).
+    pub fn set_wal_drain(&self, draining: bool) {
+        self.wal_drain.send_replace(draining);
+    }
+
+    /// Records a final local durability failure (`ENOSPC`/`EIO`) encountered during `DrainMode::Wal`
+    /// shutdown so `drain_daemon` reports an error rather than false success (High #12).
+    pub fn record_wal_drain_failure(&self, detail: String) {
+        let mut slot =
+            self.wal_drain_failure.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.is_none() {
+            *slot = Some(detail);
+        }
+    }
+
+    /// Returns the first local durability failure recorded during `DrainMode::Wal` shutdown, if
+    /// any.
+    pub fn wal_drain_failure(&self) -> Option<String> {
+        self.wal_drain_failure.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    /// Whether this host is currently in a `DrainMode::Wal` shutdown (board 17273).
+    pub fn wal_draining(&self) -> bool {
+        *self.wal_drain.borrow()
+    }
+
+    /// Subscribes to `DrainMode::Wal` shutdown transitions on this host (board 17273).
+    pub(crate) fn wal_drain_rx(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.wal_drain.subscribe()
+    }
+
     /// The underlying `bucket_cell::Host`.
     pub fn bucket(&self) -> &Arc<bucket_cell::Host> {
         &self.bucket
@@ -170,11 +217,6 @@ impl Host {
     /// How long this host's cells' commits waited to be made durable.
     pub fn durability_lags(&self) -> crate::durability::Lags {
         crate::durability::durability_lags_on(self)
-    }
-
-    /// Total bytes held in staged commit buffers on this host.
-    pub fn hot_bytes(&self) -> u64 {
-        crate::hot_budget::hot_bytes_on(self)
     }
 
     /// This host's bucket Tokio runtime.

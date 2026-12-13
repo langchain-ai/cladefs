@@ -194,6 +194,8 @@ cladefs_rust_test(
     }),
     timeout = "long",
     deps = _TEST_BIN_DEPS + [
+        "//crates/block_device",
+        "//crates/extent_device",
         "//crates/host_fs",
         "//crates/node_local",
     ] + all_crate_deps(normal_dev = True),

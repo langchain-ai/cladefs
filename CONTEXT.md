@@ -268,7 +268,7 @@ A tenant's unit of placement, fencing, encryption and collection, with one write
 _Avoid_: volume, disk, store
 
 **Cell directory**:
-The directory holding a cell's description, checkpoint, segments and logs on a managed disk (`<disk>/cells/<TENANT>/<CELL>`). Control RPCs identify it by tenant and cell ID. The POSIX WAL is separate.
+The directory holding a cell's description, checkpoint, segments and logs on a managed disk (`<disk>/cells/<TENANT>/<CELL>`). Control RPCs identify it by tenant and cell ID. On a **WAL volume**, the cell directory itself holds un-uploaded `Fsync::Wal` commits (there is no separate POSIX WAL ring).
 _Avoid_: store, store directory
 
 **Open cell**:
@@ -359,14 +359,14 @@ _Avoid_: working set, boot profile (TASK-38's per-host file, which it replaces)
 What a version's next fork will read, as its tenant's newest recordings say: every unit any of them read, the earliest read first. A host fetches it into its part cache as the fork opens, behind the guest's reads, then reads it from there into the extent cache, as the guest's page-ins would (board 6225); but for a host-mounted image (an embedded cell, a FUSE disk file's), whose device reads around the extent cache, its opening says so, and the host fetches it into the part cache alone (board 16958). The host counts how well each boot was predicted as it goes, every second (TASK-702.3, board 16958). One read of no recordings is not kept: the next fork reads it again (board 5337).
 
 **Head**:
-A cell's one record that changes: what made it, its keys, who writes it, the commit it ends at, and its versions, one object swapped in place, conditional on the version its writer last saw (doc-27). Taking it is taking the cell. From bucket layout 39 (storage 6, doc-33) the object is the cell's **taking record** alone, and "head" in code (`layout::Head`) is a reader's view of it: the record joined with its newest **state**. From bucket layout 40 (storage 7, board 16717) the record also carries `wal` (`Option<[u8; 16]>`), the RFC 9562 UUIDv7 of the **POSIX WAL** holding un-uploaded `Fsync::Wal` commits.
+A cell's one record that changes: what made it, its keys, who writes it, the commit it ends at, and its versions, one object swapped in place, conditional on the version its writer last saw (doc-27). Taking it is taking the cell. From bucket layout 39 (storage 6, doc-33) the object is the cell's **taking record** alone, and "head" in code (`layout::Head`) is a reader's view of it: the record joined with its newest **state**. From bucket layout 40 (storage 7, board 16717) the record also carries `wal` (`Option<[u8; 16]>`), the RFC 9562 UUIDv7 of the **WAL volume** holding un-uploaded `Fsync::Wal` commits.
 
-**POSIX WAL**:
-The sector-aligned write-ahead log shared by cells on a managed disk (`local_cell::posix_wal`, frozen `local wal` v1). By default each healthy disk has its own at `<disk>/wal` or `[[disks]].wal_dir`. Setting `[wal].dir` selects one WAL for all disks. Each has an exclusive lock and a persistent UUIDv7 in `wal.sb`. At `storage >= 7`, Ordered can use it in the background and Wal waits for it. Only Wal records ownership in the bucket. See [POSIX WAL](docs/operating.md#posix-wal).
-_Avoid_: Fast WAL (removed object-storage WAL, board 16674), local log (a cell directory's per-cell commit log)
+**WAL volume**:
+A managed disk (`local_cell::wal_volume::WalVolume`) carrying an exclusive `volume.lock` and persistent RFC 9562 UUIDv7 in `volume.sb` (auto-upgraded on startup from a legacy `<disk>/wal/wal.sb` superblock) whose **cell directories** hold un-uploaded `Fsync::Wal` commits until acknowledged in the bucket (boards 17271, 17308). Setting `[wal].dir` shares one WAL volume identity across disks. Legacy frozen `local wal` v1 (`local_cell::posix_wal`) is read-only for backward compatibility. See [WAL volumes](docs/operating.md#posix-wal).
+_Avoid_: Fast WAL (removed object-storage WAL, board 16674), POSIX WAL (retired live ring buffer), durable volume, local log (a cell directory's per-cell commit log)
 
 **Taking record**:
-A cell's head object from bucket layout 39 on (`layout::Record`, doc-33): what made it, its keys, its epoch, holder and token, and the epoch its first claim opened; updated conditionally on the version last seen, including when attaching or detaching a POSIX WAL.
+A cell's head object from bucket layout 39 on (`layout::Record`, doc-33): what made it, its keys, its epoch, holder and token, and the epoch its first claim opened; updated conditionally on the version last seen, including when attaching or detaching a WAL volume.
 _Avoid_: head (for the object alone, from 39 on), lease
 
 **State** (of an epoch):
@@ -415,7 +415,7 @@ Sealed extents packed in commit order, with a footer saying what each commit did
 The segment an open cell is writing, raw, with its log of commits.
 
 **Write-ahead log**:
-In the cell directory, the closed segments awaiting bucket acknowledgement. The separate **POSIX WAL** can protect commits before those segments are uploaded.
+In the cell directory, the closed segments awaiting bucket acknowledgement (which on a **WAL volume** directly back `Fsync::Wal`, with pre-upload coalescing and `storage >= 9` local hole-punching).
 _Avoid_: log (the log is an open segment's)
 
 **Own extent**:
@@ -493,10 +493,10 @@ once every output it names is there.
 ### Durability
 
 **Ordered**:
-The daemon has captured the changes in order. The default guest flush policy (`FSYNC_LEVEL_ORDERED`) allows a reply before local sync or upload. Background WAL writes can aid same-host recovery without pinning a WAL in the bucket.
+The daemon has captured the changes in order. The default guest flush policy (`FSYNC_LEVEL_ORDERED`) allows a reply before local sync or upload.
 
 **Wal**:
-The guest flush policy (`FSYNC_LEVEL_WAL`) that waits for synced POSIX WAL records and bucket-recorded ownership while the WAL holds unuploaded commits. Recovery requires the owning volume until the bucket catches up.
+The guest flush policy (`FSYNC_LEVEL_WAL`) that waits for synced cell-directory segments on the **WAL volume** and bucket-recorded ownership (`Record::wal`) while the volume holds un-uploaded commits. Recovery requires the owning WAL volume until the bucket catches up.
 _Avoid_: replicated (the WAL volume determines what failures it survives)
 
 **Local**:

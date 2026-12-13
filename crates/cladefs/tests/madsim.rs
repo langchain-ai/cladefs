@@ -91,11 +91,13 @@ struct Kept {
     /// at a separate top-level PVC directory (`<root>/pvc{i}`) via `[[disks]].wal_dir` so per-disk
     /// WAL PVCs can be detached and reattached independently across hosts.
     per_disk_wal_pvcs: bool,
-    /// Optional explicit `[wal].max_bytes` override for tests comparing per-disk WALs against a
-    /// shared `[wal].dir` under identical WAL budgets.
-    wal_max_bytes: Option<u64>,
     /// Optional `[wal].detach_idle_secs` override for tests exercising idle detach while open.
     wal_detach_idle_secs: Option<u64>,
+    /// Optional `[daemon].drain_mode` override (`Bucket` default, `Wal` for fast SIGTERM).
+    drain_mode: cladefs_core::config::DrainMode,
+    /// When true, places `part-cache` on a separate local NVMe mount (`<root>/nvme-part-cache`)
+    /// via `[disk].part_cache_dirs` so cross-device seeding is exercised (board 17308).
+    nvme_part_cache: bool,
 }
 
 impl Kept {
@@ -109,8 +111,9 @@ impl Kept {
         wal: false,
         extra_rw_disks: 0,
         per_disk_wal_pvcs: false,
-        wal_max_bytes: None,
         wal_detach_idle_secs: None,
+        drain_mode: cladefs_core::config::DrainMode::Bucket,
+        nvme_part_cache: false,
     };
 
     /// Host-shared POSIX WAL (`Fsync::Wal`, board 16717).
@@ -136,15 +139,21 @@ impl Kept {
         Self { wal: true, extra_rw_disks: extra, ..Self::NONE }
     }
 
-    /// Overrides `[wal].max_bytes` on booted hosts.
-    const fn with_wal_max_bytes(mut self, bytes: u64) -> Self {
-        self.wal_max_bytes = Some(bytes);
-        self
-    }
-
     /// Overrides `[wal].detach_idle_secs` on booted hosts.
     const fn with_wal_detach_idle_secs(mut self, secs: u64) -> Self {
         self.wal_detach_idle_secs = Some(secs);
+        self
+    }
+
+    /// Overrides `[daemon].drain_mode` on booted hosts (board 17273).
+    const fn with_drain_mode(mut self, mode: cladefs_core::config::DrainMode) -> Self {
+        self.drain_mode = mode;
+        self
+    }
+
+    /// Places `part-cache` on a separate local NVMe directory via `[disk].part_cache_dirs` (board 17308).
+    const fn with_nvme_part_cache(mut self) -> Self {
+        self.nvme_part_cache = true;
         self
     }
 
@@ -254,25 +263,36 @@ async fn boot_at(seat: Seat, root: &Path, home: Home, kept: Kept) {
     cfg.daemon.token = Some(token);
     cfg.daemon.control_socket = Some(PathBuf::from(SocketAddr::new(ip, CONTROL).to_string()));
     cfg.daemon.tenants_dir = Some(root.join("tenants"));
+    cfg.daemon.drain_mode = kept.drain_mode;
     cfg.memory.bytes = Some(ByteSize(256 << 20));
     if kept.extra_rw_disks > 0 {
         for idx in 0..=kept.extra_rw_disks {
+            let disk_path = if kept.wal {
+                wal_dir(root).join(format!("disk{idx}"))
+            } else if kept.per_disk_wal_pvcs {
+                root.join(format!("pvc{idx}"))
+            } else {
+                root.join(format!("disk{idx}"))
+            };
             cfg.disks.push(DiskEntryConfig {
                 id: Some(format!("disk-{idx}")),
-                path: root.join(format!("disk{idx}")),
+                path: disk_path,
                 cap: None,
                 headroom: None,
                 cache_cap: None,
                 dirty_budget: None,
                 placement: PlacementSpec::ReadWrite,
-                wal_dir: (kept.per_disk_wal_pvcs && !kept.wal)
-                    .then(|| root.join(format!("pvc{idx}"))),
+                wal_dir: None,
             });
         }
     } else {
+        // When `kept.wal` is set, mount `disk-0` itself at `wal_dir(root)` (`<root>-wal`) so
+        // `volume.sb` + `cells/` live together on the simulated EBS/PVC volume while `<root>`
+        // holds ephemeral host state (boards 16717, 17308).
+        let disk0_path = if kept.wal { wal_dir(root) } else { root.to_path_buf() };
         cfg.disks.push(DiskEntryConfig {
             id: Some("disk-0".to_owned()),
-            path: root.to_path_buf(),
+            path: disk0_path,
             cap: None,
             headroom: None,
             cache_cap: None,
@@ -295,23 +315,17 @@ async fn boot_at(seat: Seat, root: &Path, home: Home, kept: Kept) {
             });
         }
     }
-    cfg.disk.part_cache = kept.part_cache || kept.peers.is_some() || kept.more_shards > 0;
+    cfg.disk.part_cache =
+        kept.part_cache || kept.nvme_part_cache || kept.peers.is_some() || kept.more_shards > 0;
+    if kept.nvme_part_cache {
+        cfg.disk.part_cache_dirs = vec![root.join("nvme-part-cache")];
+    }
     cfg.disk.cache_cap = kept.cache_bytes.map(ByteSize);
     if kept.ephemeral {
         cfg.disk.ephemeral_journal = Some(root.join("ephemeral"));
     }
-    if kept.wal {
+    if kept.wal && kept.extra_rw_disks > 0 {
         cfg.wal.dir = Some(wal_dir(root));
-        // Small 64 KiB segments so MadSim runs trigger frequent rolls, recycling, and multi-part
-        // chunking under fault injection.
-        cfg.wal.segment_bytes = Some(ByteSize(64 << 10));
-        cfg.wal.preallocate_segments = Some(2);
-    } else if kept.extra_rw_disks > 0 {
-        cfg.wal.segment_bytes = Some(ByteSize(64 << 10));
-        cfg.wal.preallocate_segments = Some(2);
-    }
-    if let Some(max_bytes) = kept.wal_max_bytes {
-        cfg.wal.max_bytes = Some(ByteSize(max_bytes));
     }
     if let Some(secs) = kept.wal_detach_idle_secs {
         cfg.wal.detach_idle_secs = Some(secs);

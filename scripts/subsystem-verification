@@ -54,7 +54,7 @@ madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_
   open_cell/opening.rs open_cell/tests.rs pages.rs protocol.rs read_only.rs request.rs
   shuttle_testing.rs signals.rs slabs.rs slabs/arena.rs slabs/object.rs slabs/quarantine.rs
   slabs/relief.rs slabs/shuttle_tests.rs slabs/sync.rs stacks.rs stats.rs sync.rs
-  test_checkpoints.rs test_data.rs testing.rs thread.rs
+  test_checkpoints.rs test_data.rs testing.rs thread.rs wal_drainer.rs
 shuttle //crates/cladefs_core:cladefs_core_shuttle_test cladefs_core/src/dax/shuttle_tests.rs faults_wait_for_the_pager_randomly
   dax.rs dax/failures.rs dax/hvf.rs dax/hvf/ram.rs dax/shuttle_tests.rs dax/uffd.rs
   dax/uffd/shuttle_tests.rs
@@ -207,11 +207,11 @@ hostile //crates/libmachine-firecracker:libmachine_firecracker_test libmachine-f
 crate local_cell production
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_hosts_and_one_takes_the_others_cell
   cached.rs cell.rs cell/ephemeral.rs deferral.rs dir.rs durability.rs extents.rs footprint.rs
-  framed.rs frames.rs framing.rs golden.rs held.rs host.rs hot_budget.rs kept.rs layout.rs lib.rs
-  making.rs mem.rs metered.rs on_disk.rs pages.rs pool.rs posix_wal/format.rs posix_wal/io.rs
+  framed.rs frames.rs framing.rs golden.rs held.rs host.rs kept.rs layout.rs lib.rs
+  making.rs mem.rs metered.rs on_disk.rs pages.rs pool.rs posix_wal/format.rs
   posix_wal/mod.rs raw.rs relocations.rs seals.rs segments.rs shared.rs sim/mod.rs sim/world.rs
   state.rs sync.rs takings.rs timings.rs untrusted.rs upload.rs upload/encrypted.rs
-  upload/shuttle_tests.rs uploads.rs wal.rs written.rs
+  upload/shuttle_tests.rs uploads.rs wal.rs wal_volume.rs written.rs
 
 crate machine_net production
 fuzz //crates/machine_net:machine_net_test machine_net/src/fuzz.rs harness_survives_mutated_and_random_inputs

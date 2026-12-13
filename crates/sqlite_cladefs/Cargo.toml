@@ -22,8 +22,11 @@ workspace = true
 [dev-dependencies]
 async-trait.workspace = true
 block_device = { workspace = true, features = ["testing"] }
+cladefs_core = { path = "../cladefs_core" }
 extent_keys.workspace = true
+host_fs.workspace = true
 local_cell.workspace = true
+object_store.workspace = true
 rand.workspace = true
 # Its tests' cells encrypted under the tests' KMS, their environment naming none (TASK-411.28).
 cladefs = { path = "../cladefs", features = ["testing", "tests-kms"] }

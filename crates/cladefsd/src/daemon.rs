@@ -66,21 +66,21 @@ impl Drop for VmSocketGuard {
     }
 }
 
-/// One opened POSIX WAL volume managed by [`Daemon`] (boards 16717, 16996): either bound to a
-/// single managed disk (`disk_id = Some(...)`, `cells_dir = Some(...)`) or shared across all
-/// managed disks when `[wal].dir` is explicitly configured (`disk_id = None`, `cells_dir = None`).
+/// One opened durable EBS/PVC volume managed by [`Daemon`] (boards 16717, 16996, 17308): either
+/// bound to a single managed disk (`disk_id = Some(...)`, `cells_dir = Some(...)`) or shared
+/// across all managed disks when `[wal].dir` is explicitly configured (`disk_id = None`,
+/// `cells_dir = None`).
 pub(super) struct ManagedWal {
     /// Owning managed disk ID (`[[disks]].id`), or `None` for a shared `[wal].dir` volume.
     pub(super) disk_id: Option<String>,
-    /// Canonical `<disk>/cells` prefix routed to this WAL, or `None` for a shared `[wal].dir`.
+    /// Canonical `<disk>/cells` prefix routed to this volume, or `None` for a shared `[wal].dir`.
     pub(super) cells_dir: Option<PathBuf>,
-    /// Filesystem device (`st_dev`) of this WAL directory for per-disk governor accounting.
-    pub(super) wal_dev: Option<u64>,
-    /// The opened [`local_cell::posix_wal::PosixWal`] instance.
-    pub(super) wal: Arc<local_cell::posix_wal::PosixWal>,
+    /// The opened [`local_cell::wal_volume::WalVolume`] instance (`volume.sb` +
+    /// `volume.lock`).
+    pub(super) wal: Arc<local_cell::wal_volume::WalVolume>,
     /// Open directory descriptor for periodic `fstatvfs` space sampling.
     pub(super) dir: Option<host_fs::File>,
-    /// Most recent cached `fstatvfs` sample of this WAL directory (read by `/metrics` without
+    /// Most recent cached `fstatvfs` sample of this volume directory (read by `/metrics` without
     /// syscalls).
     pub(super) device_space: Mutex<Option<bucket_cell::host_disk::Sample>>,
 }
@@ -160,6 +160,12 @@ pub struct Daemon {
     /// Configured `[wal].detach_idle_secs` (`None` = keep `Record::wal` attached while writable,
     /// board 17272).
     pub(super) wal_detach_idle: OnceLock<Option<std::time::Duration>>,
+    /// Configured `[daemon].drain_mode` (`Bucket` default, or `Wal` for fast WAL-preserving
+    /// `SIGTERM` shutdown on reattachable EBS/PVC WAL volumes; board 17273).
+    pub(super) drain_mode: OnceLock<cladefs_config::DrainMode>,
+    /// Coordinates background POSIX WAL recovery draining with foreground opens and `SIGTERM`
+    /// shutdown (board 17273).
+    pub(super) wal_drainers: cladefs_core::wal_drainer::WalDrainerCoord,
     /// Listening VM socket FDs, and what stops their accepts, stopped on drain.
     pub(super) accepting: Mutex<Vec<(std::os::fd::RawFd, Arc<server::StopAccepting>)>>,
     /// Total active VM connections across all tenants.
@@ -310,6 +316,8 @@ const _: () = {
             part_cache,
             wals,
             wal_detach_idle,
+            drain_mode,
+            wal_drainers,
             accepting,
             connected,
             default_tenant,
@@ -382,6 +390,8 @@ const _: () = {
         assert_send_sync(part_cache);
         assert_send_sync(wals);
         assert_send_sync(wal_detach_idle);
+        assert_send_sync(drain_mode);
+        assert_send_sync(wal_drainers);
         assert_send_sync(accepting);
         assert_send_sync(connected);
         assert_send_sync(default_tenant);
@@ -466,6 +476,8 @@ impl Daemon {
             part_cache: Mutex::new(None),
             wals: OnceLock::new(),
             wal_detach_idle: OnceLock::new(),
+            drain_mode: OnceLock::new(),
+            wal_drainers: cladefs_core::wal_drainer::WalDrainerCoord::new(),
             accepting: Mutex::new(Vec::new()),
             connected: Mutex::new(0),
             default_tenant: OnceLock::new(),
@@ -546,33 +558,45 @@ impl Daemon {
         self.wal_detach_idle.get().copied().flatten()
     }
 
-    /// Whether at least one POSIX WAL is open on this daemon.
+    /// Configured `SIGTERM` drain mode (`[daemon].drain_mode`, defaulting to `Bucket`; board
+    /// 17273).
+    pub fn drain_mode(&self) -> cladefs_config::DrainMode {
+        self.drain_mode.get().copied().unwrap_or_default()
+    }
+
+    /// Yields any active background POSIX WAL drainer holding `cell` so a foreground open or
+    /// `CreateCell` can take/adopt `cell` immediately without `EBUSY`/`EEXIST` (board 17273).
+    pub(super) async fn yield_wal_drainer(&self, cell: cladefs_core::CellId) {
+        self.wal_drainers.yield_for_foreground(cell).await;
+    }
+
+    /// Whether at least one durable volume is open on this daemon.
     pub fn has_wal(&self) -> bool {
         !self.wals().is_empty()
     }
 
-    /// The daemon's primary (first) opened POSIX WAL, if any.
-    pub fn wal(&self) -> Option<&Arc<local_cell::posix_wal::PosixWal>> {
+    /// The daemon's primary (first) opened durable volume, if any.
+    pub fn wal(&self) -> Option<&Arc<local_cell::wal_volume::WalVolume>> {
         self.wals().first().map(|entry| &entry.wal)
     }
 
-    /// The POSIX WAL bound to managed disk `disk_id` (or the single shared `[wal].dir` WAL).
-    pub fn disk_wal(&self, disk_id: &str) -> Option<&Arc<local_cell::posix_wal::PosixWal>> {
+    /// The durable volume bound to managed disk `disk_id` (or the single shared `[wal].dir`).
+    pub fn disk_wal(&self, disk_id: &str) -> Option<&Arc<local_cell::wal_volume::WalVolume>> {
         self.wal_for_disk(disk_id).map(|entry| &entry.wal)
     }
 
-    /// Persistent RFC 9562 UUIDv7 of this daemon's primary (first) opened POSIX WAL, if any.
+    /// Persistent RFC 9562 UUIDv7 of this daemon's primary (first) opened durable volume, if any.
     pub fn wal_id(&self) -> Option<[u8; 16]> {
         self.wal().map(|wal| wal.id())
     }
 
-    /// Persistent RFC 9562 UUIDv7s of all opened POSIX WALs on this daemon in disk/config order.
+    /// Persistent RFC 9562 UUIDv7s of all opened durable volumes on this daemon in disk/config order.
     pub fn wal_ids(&self) -> Vec<[u8; 16]> {
         self.wals().iter().map(|entry| entry.wal.id()).collect()
     }
 
-    /// Returns the POSIX WAL bound to managed disk `disk_id` (or the single shared `[wal].dir` WAL
-    /// when configured).
+    /// Returns the durable volume bound to managed disk `disk_id` (or the single shared
+    /// `[wal].dir` volume when configured).
     pub(super) fn wal_for_disk(&self, disk_id: &str) -> Option<&ManagedWal> {
         let wals = self.wals();
         wals.iter()
@@ -580,14 +604,14 @@ impl Daemon {
             .or_else(|| wals.iter().find(|entry| entry.disk_id.is_none()))
     }
 
-    /// Routes a cell directory `path` to its managed disk's POSIX WAL (or the single shared
-    /// `[wal].dir` WAL when configured). On single-disk hosts (`disks + degraded <= 1`), falls
-    /// back to the sole open WAL for non-pool test paths; on multi-disk hosts, never routes an
-    /// unmatched path to another disk's WAL regardless of whether sibling disks degraded at boot.
+    /// Routes a cell directory `path` to its managed disk's durable volume (or the single shared
+    /// `[wal].dir` volume when configured). On single-disk hosts (`disks + degraded <= 1`), falls
+    /// back to the sole open volume for non-pool test paths; on multi-disk hosts, never routes an
+    /// unmatched path to another disk's volume regardless of whether sibling disks degraded at boot.
     pub(super) fn wal_for_path(
         &self,
         path: &Path,
-    ) -> Option<&Arc<local_cell::posix_wal::PosixWal>> {
+    ) -> Option<&Arc<local_cell::wal_volume::WalVolume>> {
         let wals = self.wals();
         if let Some(entry) = wals
             .iter()
@@ -604,59 +628,37 @@ impl Daemon {
         }
         if !wals.is_empty() {
             log::warn!(
-                "cladefsd: cell path {} matched no managed disk's WAL on {total_disks}-disk host",
+                "cladefsd: cell path {} matched no managed disk's durable volume on {total_disks}-disk host",
                 path.display()
             );
         }
         None
     }
 
-    /// Looks up an opened POSIX WAL on this daemon by its persistent RFC 9562 UUIDv7.
+    /// Looks up an opened durable volume on this daemon by its persistent RFC 9562 UUIDv7.
     pub(super) fn wal_by_id(&self, id: [u8; 16]) -> Option<&ManagedWal> {
         self.wals().iter().find(|entry| entry.wal.id() == id)
     }
 
-    /// Returns the first opened POSIX WAL that currently holds un-released (boot-recovered or
-    /// live post-boot) entries for `cell`, if any.
-    pub(super) fn wal_with_recovered(&self, cell: cladefs_core::CellId) -> Option<&ManagedWal> {
-        self.wals().iter().find(|entry| entry.wal.has_recovered(cell))
-    }
-
-    /// Returns whether any opened POSIX WAL other than `excluding` currently holds un-released
-    /// entries for `cell` (fast lock check avoiding bucket `head` reads on the normal same-disk
-    /// hot path).
-    pub(super) fn has_other_wal_with_recovered(
-        &self,
-        cell: cladefs_core::CellId,
-        excluding: Option<&Arc<local_cell::posix_wal::PosixWal>>,
-    ) -> bool {
-        self.wals().iter().any(|entry| {
-            excluding.is_none_or(|w| !Arc::ptr_eq(&entry.wal, w)) && entry.wal.has_recovered(cell)
-        })
-    }
-
-    /// Installs all opened POSIX WALs and their directory descriptors for periodic `fstatvfs`
-    /// sampling and per-disk governance accounting (boards 16717, 16996). Must be called on a
-    /// blocking thread / inside `host_fs::blocking_async`.
+    /// Installs all opened durable volumes and their directory descriptors for periodic `fstatvfs`
+    /// sampling (boards 16717, 16996, 17308). Must be called on a blocking thread / inside
+    /// `host_fs::blocking_async`.
     pub(super) fn set_wals(
         &self,
         entries: Vec<(
             Option<String>,
             Option<PathBuf>,
             PathBuf,
-            Arc<local_cell::posix_wal::PosixWal>,
+            Arc<local_cell::wal_volume::WalVolume>,
         )>,
     ) {
-        use host_fs::MetadataExt as _;
         let mut managed = Vec::with_capacity(entries.len());
         for (disk_id, cells_dir, wal_dir, wal) in entries {
-            // Telemetry only. Missing samples do not authorize allocations.
-            let wal_dev = host_fs::metadata(&wal_dir).ok().map(|meta| meta.dev());
             let dir = match host_fs::File::open(&wal_dir) {
                 Ok(file) => Some(file),
                 Err(err) => {
                     log::warn!(
-                        "cladefsd: opening POSIX WAL dir {} for space metrics failed: {err}",
+                        "cladefsd: opening WAL volume dir {} for space metrics failed: {err}",
                         wal_dir.display()
                     );
                     None
@@ -665,7 +667,6 @@ impl Daemon {
             managed.push(ManagedWal {
                 disk_id,
                 cells_dir,
-                wal_dev,
                 wal,
                 dir,
                 device_space: Mutex::new(None),
@@ -677,8 +678,8 @@ impl Daemon {
         self.refresh_host_disk_wal_bytes();
     }
 
-    /// Refreshes the cached `fstatvfs` space sample of every open POSIX WAL from the disk governor
-    /// thread.
+    /// Refreshes the cached `fstatvfs` space sample of every open durable volume from the disk
+    /// governor thread.
     pub(super) fn sample_wal_devices(&self) {
         for entry in self.wals() {
             let Some(dir) = &entry.dir else { continue };
@@ -689,7 +690,7 @@ impl Daemon {
                 }
                 Err(err) => {
                     log::warn!(
-                        "cladefsd: sampling POSIX WAL device space ({}) failed: {err}",
+                        "cladefsd: sampling durable volume space ({}) failed: {err}",
                         entry.metric_label()
                     );
                 }
@@ -697,22 +698,12 @@ impl Daemon {
         }
     }
 
-    /// Updates `HostDisk::wal` on every live filesystem disk to match the live allocated segment
-    /// bytes of all open POSIX WALs residing on that filesystem (`st_dev`).
+    /// Keeps `HostDisk::wal` at 0 now that durable commits live directly inside each disk's
+    /// `cells/` directory and are already counted by `HostDisk::cells` (board 17308).
     pub(super) fn refresh_host_disk_wal_bytes(&self) {
         for disk in bucket_cell::host_disk::HostDisk::all_on(self.host.bucket_host()) {
-            let bytes = disk.dev().map_or(0, |dev| self.wal_bytes_on_dev(dev));
-            disk.wal.set(bytes);
+            disk.wal.set(0);
         }
-    }
-
-    /// Total pre-extended bytes allocated across all open POSIX WALs residing on filesystem `dev`.
-    pub(super) fn wal_bytes_on_dev(&self, dev: u64) -> u64 {
-        self.wals()
-            .iter()
-            .filter(|entry| entry.wal_dev == Some(dev))
-            .map(|entry| entry.wal.allocated_bytes())
-            .fold(0u64, u64::saturating_add)
     }
 
     /// The daemon's opened part cache, if configured (`CLADEFSD_PART_CACHE`), for tests.
@@ -866,7 +857,7 @@ impl Daemon {
 
     /// Opens a part-cache explicitly over `dirs` with aggregate `capacity` (for white-box tests).
     pub fn configure_part_cache(&self, dirs: &[PathBuf], capacity: u64) -> Result<(), String> {
-        crate::storage::open_part_cache_with(self, dirs, capacity).map(drop)
+        crate::storage::open_part_cache_with(self, dirs, capacity, false).map(drop)
     }
 
     /// Configures the periodic stats file path for white-box unit tests.

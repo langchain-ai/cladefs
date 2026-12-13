@@ -33,6 +33,10 @@ use serde::{Deserialize, Serialize};
 /// Frozen format family of the POSIX WAL (`formats/local-wal/1/`).
 pub const FORMAT: formats::Format = formats::Format::new("local wal", 1, 1);
 
+/// Legacy POSIX WAL superblock filename (`<disk>/wal/wal.sb`), read on startup upgrade into
+/// `WalVolume` (`volume.sb`) so `Record::wal` UUIDv7 continuity is preserved (board 17308).
+pub const SUPERBLOCK_FILE: &str = "wal.sb";
+
 /// On-disk alignment unit matching `bucket_cell::direct::DIRECT_BLOCK`.
 pub const SECTOR_SIZE: usize = 4096;
 

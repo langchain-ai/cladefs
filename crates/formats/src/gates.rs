@@ -55,7 +55,9 @@ pub const OLDEST_STORAGE: u32 = 1;
 /// acknowledged by a GET of the record.
 /// 7 (board 16717): `bucket layout` v40 (`Fsync::Wal`, `Record::wal` UUIDv7) and `local wal` v1.
 /// 8 (board 16957): `bucket layout` v41 (`Kind::ReaderPin` expiring GC pins for read-only opens).
-pub const CURRENT_STORAGE: u32 = 8;
+/// 9 (board 17310): `cell directory` v21 (in-place `Encryption::Sectors` local segments and
+/// authenticated local punch-tail journals for bucket-backed cells' un-uploaded tails).
+pub const CURRENT_STORAGE: u32 = 9;
 
 /// Oldest retired guest `fxfs` version accepted in frozen `format-gates` v1 objects (hotbed
 /// question 673).

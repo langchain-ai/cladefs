@@ -168,6 +168,16 @@ impl Body {
     pub fn read(&self) -> std::io::Result<Vec<u8>> {
         (self.read)()
     }
+
+    /// Approximate byte length used for upload budget accounting.
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// Whether the approximate byte length is zero.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
 }
 
 impl From<Vec<u8>> for Body {
@@ -371,6 +381,8 @@ struct Inner {
     /// (review 899 #5288): the next `set_wal` must reconcile against `head::read` before
     /// short-circuiting or swapping, and `held_for_handoff` returns `None`.
     wal_uncertain: bool,
+    /// `head.level` observed before this writer's `head::take` (board 17308).
+    prior_level: Option<layout::Fsync>,
 }
 
 /// What an acknowledgement names ([`Writer::naming`]): the last segment and the versions cut at
@@ -530,6 +542,7 @@ impl<B: Bucket> Writer<B> {
         let inherited_dropped: BTreeSet<u64> = held.head.dropped.iter().copied().collect();
         let dropped = inherited_dropped.clone();
         let initial_wal = held.head.wal;
+        let prior_level = held.prior_level;
         let lazy = open == Open::Lazy;
         let mut writer = Self {
             bucket,
@@ -558,6 +571,7 @@ impl<B: Bucket> Writer<B> {
                 cached_root: None,
                 wal: initial_wal,
                 wal_uncertain: false,
+                prior_level,
             }),
             keys,
             layer,
@@ -811,9 +825,14 @@ impl<B: Bucket> Writer<B> {
         self.inner().stopped.clone()
     }
 
-    /// The POSIX WAL UUIDv7 currently recorded on this writer's cell head, if any (board 16717).
+    /// The durable volume UUIDv7 currently recorded on this writer's cell head, if any (boards 16717, 17308).
     pub fn wal(&self) -> Option<[u8; 16]> {
         self.inner().wal
+    }
+
+    /// The cell's `Fsync` level recorded on `<C>head` before this writer's `head::take`, if any.
+    pub fn prior_level(&self) -> Option<layout::Fsync> {
+        self.inner().prior_level
     }
 
     /// Reconciles `held` ETag and `Record::wal` against object storage after an earlier

@@ -850,10 +850,18 @@ pub struct Rules {
     /// acknowledging the commit to the guest.
     /// TLA+: `specs/wal/mutations/NoCasBeforeAck.cfg`.
     pub wal_cas_before_ack: bool,
-    /// cladefs (board 16717): `WalHeadController::maybe_detach` never clears `<C>head.wal` while
-    /// an `Fsync::Wal` append is in flight.
+    /// cladefs (board 16717): `VolumeHeadAttachment::detach_if_caught_up` never clears `<C>head.wal`
+    /// while an `Fsync::Wal` commit barrier is in flight.
     /// TLA+: `specs/wal/mutations/NoDetachWaitsInFlight.cfg`.
     pub wal_detach_waits_in_flight: bool,
+    /// cladefs (board 17310): pre-upload coalescing never uploads a segment with punched dead runs
+    /// (`local-punch`) without covering its freeing commit `punched_through_commit`.
+    /// TLA+: `specs/wal/mutations/NoCoalesceCoversPunched.cfg`.
+    pub wal_coalesce_covers_punched: bool,
+    /// cladefs (board 17308): `DropCell` refuses to remove a local cell directory while
+    /// `wal-attached` indicates un-uploaded durable WAL commits on this volume.
+    /// TLA+: `specs/wal/mutations/NoKeepDirWhileAttached.cfg`.
+    pub wal_drop_refuses_attached: bool,
 }
 
 impl Rules {
@@ -894,6 +902,8 @@ impl Rules {
         wal_preserve_on_take: true,
         wal_cas_before_ack: true,
         wal_detach_waits_in_flight: true,
+        wal_coalesce_covers_punched: true,
+        wal_drop_refuses_attached: true,
     };
 
     /// cladefs: turns off the rule named `name`, as its field is named: whether there is one. What a
@@ -938,6 +948,8 @@ impl Rules {
             "wal_preserve_on_take" => rules.wal_preserve_on_take = false,
             "wal_cas_before_ack" => rules.wal_cas_before_ack = false,
             "wal_detach_waits_in_flight" => rules.wal_detach_waits_in_flight = false,
+            "wal_coalesce_covers_punched" => rules.wal_coalesce_covers_punched = false,
+            "wal_drop_refuses_attached" => rules.wal_drop_refuses_attached = false,
             _ => return false,
         }
         true

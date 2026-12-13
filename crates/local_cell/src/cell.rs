@@ -23,7 +23,7 @@ use crate::pool::spawn_or_return;
 use crate::raw::{RawEncryption, RawFile};
 use crate::seals;
 use crate::segments::{
-    self, Behind, LogInit, PreparedOpen, SECTOR, Segments, Unframed, Unsectored, footer_last,
+    self, Behind, LogInit, PreparedOpen, SECTOR, Segments, Unframed, Unsectored,
 };
 use crate::shared::SharedLock;
 use crate::state::{
@@ -258,16 +258,6 @@ pub struct LocalCell<D: Dir> {
     /// When its commits are durable: those ordered that no flush has taken yet, oldest first, for
     /// [`LocalCell::flush`] to make durable, and the last that is.
     durability: SharedLock<Mutex<Durability<Pending<D::File>>>>,
-    /// Set when this cell persists commits via the host-shared POSIX WAL (`Fsync::Wal` or
-    /// `Fsync::Ordered` on `storage >= STORAGE_WAL`), suppressing eager raw-segment write-behind so
-    /// closed segments frame directly from `PageCache` RAM and unlink without flushing raw bytes to
-    /// disk.
-    wal_backed: std::sync::atomic::AtomicBool,
-    /// When `true` (`Fsync::Wal`), [`Self::flush_framed`] only retires closed segments already
-    /// durable on the POSIX WAL (`<= wal_durable`) so `wal_captures` are never discarded before
-    /// surviving a JBOD wipe / PVC reattach. When `false` (`Fsync::Ordered` on `PosixWal`), any
-    /// closed durable framed segment retires immediately and discards its covered `wal_captures`.
-    require_wal_for_framed: std::sync::atomic::AtomicBool,
     /// Held by a flush: commits become durable in order. cladefs: and the logs flushes append
     /// records to, of the open segment, and of those closed since whose commits wait (TASK-165.9).
     flushing: AsyncMutex<Logs<D::File>>,
@@ -300,46 +290,75 @@ pub struct LocalCell<D: Dir> {
     /// since the last checkpoint reconciled them, so deferred punches stay in every subsequent
     /// `LocalCheckpoint::punch` until punched (board 5432).
     ephemeral_punched: std::sync::Mutex<BTreeSet<(u64, u64, u64)>>,
-    /// Per-segment active read pins for ephemeral cells so `give_back` defers hole punches on
-    /// segments with in-flight located reads (board 15828, review 460 #2930).
+    /// Per-segment active read pins for ephemeral cells and v21 punched bucket-backed cells so
+    /// hole punches defer on segments with in-flight located reads (board 15828, board 17310).
     punch_pins: Arc<PunchPins>,
+    /// True when this bucket-backed cell is at v21 (`format_for_dir >= 21` and `storage >= 9`),
+    /// enabling local `Encryption::Sectors` framing + `local-punch` EBS hole-punching (board 17310).
+    local_punch_enabled: bool,
+    /// Persistent v21 `local-punch` state tracking dead extents punched out of closed un-uploaded
+    /// `Encryption::Sectors` segments before S3 upload (board 17310).
+    local_punch: std::sync::Mutex<LocalPunchState>,
     /// cladefs: the simulated host incarnation this cell was opened on, so dropping it as its
     /// host dies skips `close()` just as a killed process does (doc-24, board 16323).
     incarnation: node_local::Incarnation,
-    /// Enabled on `Fsync::Wal` cells after startup WAL replay so subsequent commits capture
-    /// metadata into [`Self::wal_captures`] for the host-shared POSIX WAL (board 16717).
-    wal_capture: std::sync::atomic::AtomicBool,
-    /// Ordered queue of commits pending write to the host-shared POSIX WAL (drained on
-    /// `Uploader::make_wal_durable` and discarded as cold uploads acknowledge them).
-    wal_captures: std::sync::Mutex<std::collections::VecDeque<WalCapture>>,
     /// cladefs: told as each commit is ordered ([`LocalCell::listen_ordered`]): what a daemon's
     /// flusher of an idle cell sleeps on, with no timer (board 16889).
     ordered: event_listener::Event,
 }
 
-/// Metadata captured by [`LocalCell`] for one commit when POSIX WAL capture is enabled
-/// (board 16717). Extent bytes are read lazily from `read_kept` only if the commit is flushed to
-/// the POSIX WAL before cold object storage acknowledges it.
-#[derive(Clone, Debug)]
-pub(crate) struct WalCapture {
-    pub epoch: u64,
-    pub kind: WalCaptureKind,
+/// Maximum segment span (`f_idx - s_idx + 1 <= MAX_PUNCH_SPAN_SEGMENTS`) across which v21
+/// local hole-punching may punch a dead 1 MiB part in segment `S` based on a free in segment `F`.
+/// Strictly bounded below the uploader's `IN_FLIGHT` (32) window so the coalescer can always
+/// gather `[S ..= F]` in a single pass without deadlocking (High #8).
+const MAX_PUNCH_SPAN_SEGMENTS: usize = 16;
+
+/// In-memory mirror of `<cell_dir>/local-punch` (`crate::layout::LocalPunchTail`, v21, board
+/// 17310).
+#[derive(Default)]
+struct LocalPunchState {
+    punched_through_commit: u64,
+    /// Exact minimum commit epoch each punched local segment must cover atomically when
+    /// coalesced, derived from authenticated segment footers so independent punched ranges (e.g.
+    /// separated by a `MakeVersion` cut or spanning > 32 segments) never block one another.
+    punched_through_by_seg: BTreeMap<u64, u64>,
+    punched_extents: BTreeSet<ExtentId>,
+    punched_segments: BTreeSet<u64>,
+    /// Whole-part byte ranges whose `FALLOC_FL_PUNCH_HOLE` failed transiently or was deferred by
+    /// a read pin; retried on the next wake so transient errors never disable reclamation.
+    pending_reclaim: BTreeSet<(u64, u64, u64)>,
+    /// Highest `local_durable` already scanned by `punch_dead_local_segments`.
+    last_scanned_durable: u64,
 }
 
-#[derive(Clone, Debug)]
-pub(crate) enum WalCaptureKind {
-    Data {
-        extents: Vec<(ExtentId, u64)>,
-        frees: Vec<ExtentId>,
-        root: Option<Vec<u8>>,
-        capacity: Option<u64>,
-        next_sequence: u64,
+/// How one bucket-acknowledged upload unit maps back to local WAL segment number(s) in
+/// [`LocalCell`] (board 17309).
+pub(crate) enum AckSpec {
+    /// Single local segment uploaded verbatim (or restamped at a shifted `(bucket_segment,
+    /// bucket_epoch)` after an earlier coalesced group).
+    Single { number: u64, shifted: Option<(u64, u64)> },
+    /// Intermediate `Continued` bucket segment of a coalesced upload group (its local segments
+    /// release atomically when the group's ending `Coalesced` spec is acknowledged).
+    Continued,
+    /// Ending bucket segment of a coalesced upload group: releases all `numbers` atomically and
+    /// places surviving extents at their repacked bucket `overrides` / `own` locations.
+    Coalesced {
+        numbers: Vec<u64>,
+        overrides: HashMap<ExtentId, Location>,
+        own: Vec<(ExtentId, Location)>,
+        elided_own: Vec<ExtentId>,
+        sizes: Vec<(String, u64)>,
     },
-    Version {
-        cut: NewVersion,
-        capacity: Option<u64>,
-        next_sequence: u64,
-    },
+}
+
+impl AckSpec {
+    fn numbers(&self) -> &[u64] {
+        match self {
+            Self::Single { number, .. } => std::slice::from_ref(number),
+            Self::Continued => &[],
+            Self::Coalesced { numbers, .. } => numbers,
+        }
+    }
 }
 
 /// Active read pins per ephemeral segment number, shared across all openings of a cell directory
@@ -1539,6 +1558,10 @@ impl<D: Dir> Recovering<D> {
         for kind in [SEGMENTS, EXTENTS] {
             dir.sync_dir(&cell_dir(kind, cell.id))?;
         }
+        // Dropping local WAL also invalidates any local-punch tail (best-effort; may not exist).
+        let _ = dir.remove(crate::layout::LOCAL_PUNCH);
+        // Dropping local WAL also invalidates any wal-attached marker (best-effort; may not exist).
+        let _ = dir.remove(crate::wal_volume::WAL_ATTACHED);
         self.wal.start_file.write(dir, None)?;
         dir.barrier()?;
         self.wal.start = None;
@@ -1574,15 +1597,19 @@ impl<D: Dir> Recovering<D> {
         // taken by none, holds no segment of its own to key.
         let paths =
             found.as_ref().map_or(bucket_cell::layout::Paths::FLAT, |found| found.head.paths);
-        // cladefs: the segments its recovery closed again framed, first, under its keys, as nothing
-        // before them is (TASK-411.9).
+        // cladefs: authenticate every recovered segment (both unframed raw/log segments and whole
+        // framed segments' trailer, table, and footer MAC) under `keys` BEFORE framing raw logs,
+        // rebasing, or trusting `local-punch` (C2), then frame any remaining raw logs under `keys`
+        // (TASK-411.9).
+        recovered.verify_read_only(&*dir, cell, &keys)?;
         recovered.close(&*dir, cell, &keys, false, bucket_storage)?;
-        // cladefs: what the bucket acknowledged goes into the host's cache by a rename, which can't
-        // cross filesystems: a cell elsewhere than any of the cache's JBOD disks is refused, not
-        // left to read every segment back from the bucket (TASK-359).
+        // cladefs: what the bucket acknowledged goes into the host's cache by a rename when they
+        // share a filesystem, or seeded from in-RAM upload buffers when the cache was explicitly
+        // configured on separate NVMe mounts (`allows_cross_device`, board 17308). Accidental
+        // cross-FS mismatches on single-mount setups are still refused up front (TASK-359).
         if let (Some(cache), Some(here)) = (&cache, dir.disk().and_then(|disk| disk.dev())) {
             ensure!(
-                cache.has_disk(here),
+                cache.accepts_cell_dev(here),
                 "the cell is on another filesystem than the host's cache at {}: the cell's \
                  segments go into the cache by renaming them",
                 cache.dirs_display()
@@ -1609,17 +1636,15 @@ impl<D: Dir> Recovering<D> {
                 (Rebased { landed: Vec::new() }, Chain::new(cell, 0, 0, 0))
             }
         };
-        // What the head names is the bucket's: into the host's cache, as an acknowledgement's
-        // files go.
+        // What the head already names is in the bucket: remove landed local files WITHOUT
+        // adopting them into the host's part-cache, because coalesced repacking can upload a
+        // repacked object at `(footer.segment, footer.epoch)` whose layout differs from this
+        // un-repacked local file (part-cache was already seeded with exact repacked bytes on PUT).
         let mut leaving = Vec::new();
         for (footer, number) in landed {
             let segment = SegmentId { cell: cell.id, number };
-            let key = paths.segment(cell, footer.segment, footer.epoch);
-            leaving.push((segment_path(segment), Some(key)));
-            leaving.extend(
-                (footer.own(paths))
-                    .map(|(extent, at)| (extent_path(extent), Some(at.key.to_string()))),
-            );
+            leaving.push((segment_path(segment), None));
+            leaving.extend((footer.own(paths)).map(|(extent, _)| (extent_path(extent), None)));
         }
         leave(&*dir, cache.as_deref(), leaving);
 
@@ -1692,6 +1717,138 @@ impl<D: Dir> Recovering<D> {
         let opened = (epoch, recovered.next, chain);
         let files = (options.open_files, keys.clone());
         let mut segments = Segments::open(&*dir, (cell.id, tracked), opened, files, false)?;
+        let local_punch_enabled = bucket_storage
+            .is_some_and(|s| s >= bucket_cell::layout::STORAGE_LOCAL_PUNCH_TAIL)
+            && crate::layout::format_for_dir(&*dir) >= 21;
+        if local_punch_enabled && wal.segments().len() > 0 {
+            segments.set_sector_in_place(true);
+        }
+        // Load persisted v21 `local-punch` tail (if present), cross-checking every recorded extent
+        // against the HMAC-SHA256-authenticated `wal.segments()` footers and computing exact
+        // per-segment covering commits `punched_through_by_seg` (board 17310).
+        let mut local_punch = LocalPunchState::default();
+        match dir.open(crate::layout::LOCAL_PUNCH, false) {
+            Ok(file) => {
+                let raw = crate::dir::read_file(&file, crate::layout::MAX_LOCAL_PUNCH_BYTES as u64)
+                    .context("reading local-punch tail")?;
+                let tail = crate::layout::LocalPunchTail::decode(&raw)
+                    .context("decoding local-punch tail")?;
+                let cold_acked = found.as_ref().and_then(|s| s.last_commit).map_or(0, epoch_of);
+                if cold_acked >= tail.punched_through_commit || wal.segments().len() == 0 {
+                    // Cold object storage already acknowledged past `punched_through_commit`;
+                    // remove the obsolete `local-punch` tail cleanly.
+                    let _ = dir.remove(crate::layout::LOCAL_PUNCH);
+                } else {
+                    // Build authenticated seal -> free map across `wal.segments()` respecting
+                    // `MakeVersion` cuts and continuation boundaries (H1a) so tampered or
+                    // un-gatherable `local-punch` entries are refused on recovery.
+                    let wal_segs: Vec<_> = wal.segments().collect();
+                    let mut sealed_in: HashMap<ExtentId, (usize, u64)> = HashMap::new();
+                    let mut freed_after: HashMap<ExtentId, (usize, u64, usize, u64)> =
+                        HashMap::new();
+                    let mut prev_continued = false;
+                    for (idx, (footer, number)) in wal_segs.iter().enumerate() {
+                        let seg_last = crate::segments::footer_last(footer);
+                        let is_cont = prev_continued || footer.contents.continued.is_some();
+                        prev_continued = footer.contents.continued.is_some();
+                        if is_cont {
+                            // Never anchor or bridge a persisted punch across a multi-segment
+                            // continuation (H1a).
+                            sealed_in.clear();
+                            continue;
+                        }
+                        for &freed in &footer.contents.frees {
+                            if let Some((seal_idx, seal_seg)) = sealed_in.remove(&freed) {
+                                freed_after.insert(freed, (seal_idx, seal_seg, idx, seg_last));
+                            }
+                        }
+                        if footer.contents.versions.is_empty() {
+                            for &(ext, _, _) in footer.contents.runs() {
+                                sealed_in.insert(ext, (idx, *number));
+                            }
+                        } else {
+                            sealed_in.clear();
+                        }
+                    }
+                    let mut unuploaded_runs: HashSet<ExtentId> = HashSet::new();
+                    for (footer, _) in &wal_segs {
+                        for &(ext, _, _) in footer.contents.runs() {
+                            unuploaded_runs.insert(ext);
+                        }
+                    }
+                    let mut recovered_deps: BTreeMap<usize, usize> = BTreeMap::new();
+                    for &ext in &tail.punched_extents {
+                        ensure!(
+                            ext.cell == cell.id,
+                            "local-punch names foreign cell extent {ext:?} in cell {}",
+                            cell.id
+                        );
+                        ensure!(
+                            extents.get(&ext).is_none(),
+                            "local-punch names still-live extent {ext:?}"
+                        );
+                        if unuploaded_runs.contains(&ext) {
+                            let Some(&(seal_idx, seal_seg, free_idx, free_commit)) =
+                                freed_after.get(&ext)
+                            else {
+                                bail!(
+                                    "local-punch names unfreed, continuation-crossing, or \
+                                     version-pinned extent {ext:?}"
+                                );
+                            };
+                            ensure!(
+                                free_commit <= tail.punched_through_commit,
+                                "local-punch extent {ext:?} freed at {free_commit} past \
+                                 punched_through_commit {}",
+                                tail.punched_through_commit
+                            );
+                            recovered_deps
+                                .entry(seal_idx)
+                                .and_modify(|e| *e = (*e).max(free_idx))
+                                .or_insert(free_idx);
+                            local_punch.punched_segments.insert(seal_seg);
+                            local_punch
+                                .punched_through_by_seg
+                                .entry(seal_seg)
+                                .and_modify(|m| *m = (*m).max(free_commit))
+                                .or_insert(free_commit);
+                            segments.mark_punched(SegmentId { cell: cell.id, number: seal_seg });
+                        }
+                    }
+                    // Verify recovered transitive punch chains respect `MAX_PUNCH_SPAN_SEGMENTS`
+                    // (16 <= IN_FLIGHT/2) so recovery can never restore an un-gatherable chain
+                    // (H1a).
+                    let mut cur_span: Option<(usize, usize)> = None;
+                    for (s_idx, f_idx) in recovered_deps {
+                        match cur_span {
+                            Some((start, end)) if s_idx <= end => {
+                                let new_end = end.max(f_idx);
+                                ensure!(
+                                    new_end.saturating_sub(start).saturating_add(1)
+                                        <= MAX_PUNCH_SPAN_SEGMENTS,
+                                    "recovered local-punch dependency chain [{start}..={new_end}] \
+                                     exceeds MAX_PUNCH_SPAN_SEGMENTS ({MAX_PUNCH_SPAN_SEGMENTS})"
+                                );
+                                cur_span = Some((start, new_end));
+                            }
+                            _ => {
+                                ensure!(
+                                    f_idx.saturating_sub(s_idx).saturating_add(1)
+                                        <= MAX_PUNCH_SPAN_SEGMENTS,
+                                    "recovered local-punch dependency [{s_idx}..={f_idx}] exceeds \
+                                     MAX_PUNCH_SPAN_SEGMENTS ({MAX_PUNCH_SPAN_SEGMENTS})"
+                                );
+                                cur_span = Some((s_idx, f_idx));
+                            }
+                        }
+                    }
+                    local_punch.punched_through_commit = tail.punched_through_commit;
+                    local_punch.punched_extents = tail.punched_extents;
+                }
+            }
+            Err(err) if not_found(&err) => {}
+            Err(err) => return Err(Error::new(err).context("opening local-punch tail")),
+        }
         // cladefs: the sealed extents in each, read in the bucket once it is acknowledged there
         // (TASK-165.8).
         for (extent, entry) in extents.own() {
@@ -1746,6 +1903,8 @@ impl<D: Dir> Recovering<D> {
             checkpoint_bytes: 0,
             bucket_storage,
             paths,
+            local_punch_enabled,
+            local_punch,
         };
         Ok(LocalCell::assemble(
             (dir, taken, claim),
@@ -1953,6 +2112,8 @@ struct Assembled<D: Dir> {
     bucket_storage: Option<u32>,
     /// cladefs: its cell's paths ([`LocalCell::paths`]).
     paths: bucket_cell::layout::Paths,
+    local_punch_enabled: bool,
+    local_punch: LocalPunchState,
 }
 
 impl<D: Dir> LocalCell<D> {
@@ -1992,6 +2153,8 @@ impl<D: Dir> LocalCell<D> {
             checkpoint_bytes,
             bucket_storage,
             paths,
+            local_punch_enabled,
+            local_punch,
         } = assembled;
         // cladefs: its footprint reserves for its own work as it frames and seals: in place, if it
         // is ephemeral (doc-22, board 14868), plus its local checkpoint rewrite (board 14993).
@@ -2070,8 +2233,6 @@ impl<D: Dir> LocalCell<D> {
             snapshot,
             committing: AsyncMutex::new("store commit", ()),
             durability: SharedLock::new("store durability", Mutex::new(Durability::new(epoch))),
-            wal_backed: std::sync::atomic::AtomicBool::new(false),
-            require_wal_for_framed: std::sync::atomic::AtomicBool::new(true),
             flushing: AsyncMutex::new(
                 "store flush",
                 Logs {
@@ -2090,9 +2251,9 @@ impl<D: Dir> LocalCell<D> {
             ephemeral: ephemeral.map(std::sync::Mutex::new),
             ephemeral_punched: std::sync::Mutex::new(BTreeSet::new()),
             punch_pins,
+            local_punch_enabled,
+            local_punch: std::sync::Mutex::new(local_punch),
             incarnation: node_local::Incarnation::now(),
-            wal_capture: std::sync::atomic::AtomicBool::new(false),
-            wal_captures: std::sync::Mutex::new(std::collections::VecDeque::new()),
             ordered: event_listener::Event::new(),
         }
     }
@@ -2173,8 +2334,14 @@ fn own_footer(extent: ExtentId, host: Option<&Arc<crate::Host>>, storage: Option
 /// renamed; or removed (TASK-165.8). What fails to leave is logged, and removed, the bucket
 /// holding it.
 fn leave<D: Dir>(dir: &D, cache: Option<&Cache>, leaving: Vec<(String, Option<String>)>) {
+    // Only attempt same-FS `rename(2)` adoption when a cache shard shares this directory's
+    // filesystem (`has_disk`). When `part-cache` lives on separate NVMe storage (`cross_device`,
+    // board 17308), uploaded segments are seeded from upload buffers and the EBS copy is unlinked.
+    let same_fs_cache = cache.filter(|cache| {
+        dir.disk().and_then(|disk| disk.dev()).is_none_or(|dev| cache.has_disk(dev))
+    });
     for (path, key) in leaving {
-        let adopted = match (cache, key) {
+        let adopted = match (same_fs_cache, key) {
             (Some(cache), Some(key)) => {
                 dir.give(&path, &mut |from| cache.adopt(&key, from)).unwrap_or_else(|err| {
                     log::warn!("extent store: {path} into the cache, as {key}: {err}");
@@ -3304,9 +3471,6 @@ impl<D: Dir> LocalCell<D> {
         self.written(state);
         self.see_ahead(state);
         let number = write.segment?;
-        if self.wal_backed.load(std::sync::atomic::Ordering::Acquire) {
-            return None;
-        }
         state.segments.write_behind(number, write.offset + write.len)
     }
 
@@ -3432,7 +3596,7 @@ impl<D: Dir> LocalCell<D> {
                             for (start, end, source) in paint(&overlays, offset, held_end) {
                                 match source {
                                     Some((number, at)) => {
-                                        if self.ephemeral.is_some() {
+                                        if self.ephemeral.is_some() || self.local_punch_enabled {
                                             pins.pin(number.number);
                                         }
                                         let source = self.segment_file(state, number)?;
@@ -3469,7 +3633,7 @@ impl<D: Dir> LocalCell<D> {
                     match source {
                         None => parts.push(Located::Zeros(end - start)),
                         Some((number, at)) => {
-                            if self.ephemeral.is_some() {
+                            if self.ephemeral.is_some() || self.local_punch_enabled {
                                 pins.pin(number.number);
                             }
                             let source = self.segment_file(state, number)?;
@@ -4177,21 +4341,6 @@ impl<D: Dir> LocalCell<D> {
         let bucket_seg = state.segments.next_bucket_segment();
         let records =
             records.into_iter().map(|(seg, contents)| (seg, bucket_seg, contents)).collect();
-        // Record a lightweight empty capture on relocation when WAL capture is active so local
-        // commit epochs stay strictly 1:1 with `PosixWal` `commit_seq` across crash-mid-recovery
-        // (review 916 #5352).
-        if self.wal_capture.load(std::sync::atomic::Ordering::Acquire) {
-            self.wal_captures.lock().unwrap().push_back(WalCapture {
-                epoch,
-                kind: WalCaptureKind::Data {
-                    extents: Vec::new(),
-                    frees: Vec::new(),
-                    root: None,
-                    capacity: None,
-                    next_sequence,
-                },
-            });
-        }
         self.queue_flush(state, epoch, records, Vec::new());
         Ok((Relocated { bytes: relocated, commit: Some(epoch) }, failed))
     }
@@ -4410,244 +4559,9 @@ impl<D: Dir> LocalCell<D> {
             .collect();
         self.frame_behind(state, closed);
         due?;
-        if self.wal_capture.load(std::sync::atomic::Ordering::Acquire) {
-            self.record_wal_capture(epoch, &records);
-        }
         let Unreferenced { doomed } = state.unreferenced.take();
         self.queue_flush(state, epoch, records, doomed);
         Ok(())
-    }
-
-    /// Enables capturing subsequent commits into the in-memory POSIX WAL queue (called by
-    /// `Uploader` after any startup WAL replay has completed, board 16717).
-    pub(crate) fn enable_wal_capture(&self) {
-        self.wal_capture.store(true, std::sync::atomic::Ordering::Release);
-    }
-
-    /// Captures the commit metadata from `records` into `self.wal_captures` (called under
-    /// `state` lock right before `queue_flush` so commits enter the queue in strict epoch order).
-    fn record_wal_capture(&self, epoch: u64, records: &[(SegmentId, u64, Contents)]) {
-        let mut extents: Vec<(ExtentId, u64)> = Vec::new();
-        let mut frees: Vec<ExtentId> = Vec::new();
-        let mut root: Option<Vec<u8>> = None;
-        let mut capacity: Option<u64> = None;
-        let mut next_sequence: u64 = 0;
-        let mut version: Option<NewVersion> = None;
-        for (_, _, contents) in records {
-            // Visit both top-level runs AND `contents.continued.extents` so multi-segment commits
-            // capture every extent written into earlier full segments (review 899 #5284).
-            for &(extent, _offset, len) in contents.runs() {
-                extents.push((extent, len));
-            }
-            for &(sequence, len) in &contents.own {
-                extents.push((ExtentId::new(self.cell.id, sequence), len));
-            }
-            frees.extend_from_slice(&contents.frees);
-            if contents.root.is_some() {
-                root.clone_from(&contents.root);
-            }
-            if contents.capacity.is_some() {
-                capacity = contents.capacity;
-            }
-            next_sequence = next_sequence.max(contents.next_sequence);
-            if let Some(&cut) = contents.versions.last() {
-                version = Some(cut);
-            }
-        }
-        let kind = match version {
-            Some(cut) if extents.is_empty() && frees.is_empty() && root.is_none() => {
-                WalCaptureKind::Version { cut, capacity, next_sequence }
-            }
-            _ => WalCaptureKind::Data { extents, frees, root, capacity, next_sequence },
-        };
-        self.wal_captures.lock().unwrap().push_back(WalCapture { epoch, kind });
-    }
-
-    /// Estimates the serialized byte footprint (extents + frees + root + overhead) of one
-    /// [`WalCapture`] for bounded batch pagination (review 916 #5359).
-    fn wal_capture_estimated_bytes(cap: &WalCapture) -> usize {
-        match &cap.kind {
-            WalCaptureKind::Data { extents, frees, root, .. } => {
-                let ext_bytes: usize = extents.iter().fold(0usize, |acc, &(_, l)| {
-                    acc.saturating_add(usize::try_from(l).unwrap_or(usize::MAX))
-                });
-                let free_bytes = frees.len().saturating_mul(16);
-                let root_bytes = root.as_ref().map_or(0, Vec::len);
-                ext_bytes.saturating_add(free_bytes).saturating_add(root_bytes).saturating_add(128)
-            }
-            WalCaptureKind::Version { .. } => 128,
-        }
-    }
-
-    /// Returns a bounded page of captured commits with `after_epoch < epoch <= through` in
-    /// ascending epoch order WITHOUT removing them from the queue (always returning at least one
-    /// capture when available so forward progress is guaranteed; review 899 #5283, review 916
-    /// #5359).
-    pub(crate) fn peek_wal_captures_batch(
-        &self,
-        after_epoch: u64,
-        through: u64,
-        max_bytes: usize,
-    ) -> Vec<WalCapture> {
-        let q = self.wal_captures.lock().unwrap();
-        let mut out = Vec::new();
-        let mut total_bytes: usize = 0;
-        for cap in q.iter() {
-            if cap.epoch <= after_epoch {
-                continue;
-            }
-            if cap.epoch > through {
-                break;
-            }
-            let est = Self::wal_capture_estimated_bytes(cap);
-            if !out.is_empty() && total_bytes.saturating_add(est) > max_bytes {
-                break;
-            }
-            total_bytes = total_bytes.saturating_add(est);
-            out.push(cap.clone());
-        }
-        out
-    }
-
-    /// Estimates the worst-case serialized POSIX WAL bytes required to persist captured commits
-    /// with `after_epoch < epoch <= through` (for pre-append WAL budget reservation, board 17272).
-    pub(crate) fn estimate_wal_capture_bytes(&self, after_epoch: u64, through: u64) -> u64 {
-        let q = self.wal_captures.lock().unwrap();
-        let mut total: u64 = 0;
-        for cap in q.iter() {
-            if cap.epoch <= after_epoch {
-                continue;
-            }
-            if cap.epoch > through {
-                break;
-            }
-            let est = Self::wal_capture_estimated_bytes(cap) as u64;
-            // Account for per-chunk encryption overhead + sector alignment rounding.
-            let padded = est.saturating_add(4096);
-            total = total.saturating_add(padded);
-        }
-        total
-    }
-
-    /// Discards captured commits already confirmed durable in the POSIX WAL or cold object storage.
-    pub(crate) fn discard_wal_captures_through(&self, through: u64) {
-        let mut q = self.wal_captures.lock().unwrap();
-        while q.front().is_some_and(|c| c.epoch <= through) {
-            q.pop_front();
-        }
-    }
-
-    /// Stages in-memory capacity headroom before replaying a streamed WAL commit whose `CommitTail`
-    /// grows capacity (review 899 #5299).
-    pub(crate) fn replay_wal_stage_capacity(
-        &self,
-        capacity: Option<u64>,
-    ) -> Result<Option<CapacityGrowth<D>>, Error> {
-        match capacity {
-            Some(cap) if cap > self.description().capacity => self.stage_capacity_growth(cap),
-            _ => Ok(None),
-        }
-    }
-
-    /// Stages freed extents BEFORE replaying replacement writes so a full cell at quota can free
-    /// old extents and write equal-sized replacements within the same atomic commit (review 916
-    /// #5347).
-    pub(crate) fn replay_wal_stage_frees(&self, frees: &[ExtentId]) -> Result<(), Error> {
-        for &extent in frees {
-            self.free(extent)?;
-        }
-        Ok(())
-    }
-
-    /// Replays one bounded extent slice of a streamed WAL commit (review 899 #5299).
-    pub(crate) async fn replay_wal_extent_slice(
-        &self,
-        extent: ExtentId,
-        offset: u64,
-        data: &[u8],
-    ) -> Result<(), Error> {
-        if !data.is_empty() {
-            self.write(extent, offset, data).await?;
-        }
-        Ok(())
-    }
-
-    /// Atomically commits frees, root, and optional capacity at the end of a streamed WAL commit
-    /// (review 899 #5299, review 916 #5347) and returns the resulting local commit epoch.
-    pub(crate) async fn replay_wal_commit_tail(
-        &self,
-        frees: &[ExtentId],
-        root: Option<&[u8]>,
-        capacity: Option<u64>,
-        had_extents_or_frees: bool,
-    ) -> Result<u64, Error> {
-        if !had_extents_or_frees
-            && frees.is_empty()
-            && root.is_none()
-            && let Some(cap) = capacity
-        {
-            self.set_capacity(cap).await?;
-            return self.last_commit();
-        }
-        self.replay_wal_stage_frees(frees)?;
-        match capacity {
-            Some(cap) => self.commit_ordered_with_capacity(root, cap).await?,
-            None => self.commit_ordered(root).await?,
-        }
-        self.last_commit()
-    }
-
-    /// Replays one decrypted [`crate::posix_wal::WalCommitPayload`] onto this cell during
-    /// startup/reattach recovery (before enabling live WAL capture) and returns the resulting
-    /// local commit epoch.
-    pub(crate) async fn replay_wal_commit(
-        &self,
-        payload: &crate::posix_wal::WalCommitPayload,
-    ) -> Result<u64, Error> {
-        match payload {
-            crate::posix_wal::WalCommitPayload::Data {
-                extents,
-                frees,
-                root,
-                capacity,
-                next_sequence: _,
-            } => {
-                if extents.is_empty()
-                    && frees.is_empty()
-                    && root.is_none()
-                    && let Some(cap) = *capacity
-                {
-                    self.set_capacity(cap).await?;
-                    return self.last_commit();
-                }
-                let _growth = self.replay_wal_stage_capacity(*capacity)?;
-                // Apply frees BEFORE replacement writes so a full cell at quota never fails with
-                // `ENOSPC` during WAL replay (review 916 #5347).
-                self.replay_wal_stage_frees(frees)?;
-                for (extent, data) in extents {
-                    if !data.is_empty() {
-                        self.write(*extent, 0, data).await?;
-                    }
-                }
-                self.replay_wal_commit_tail(
-                    &[],
-                    root.as_deref(),
-                    *capacity,
-                    !extents.is_empty() || !frees.is_empty(),
-                )
-                .await
-            }
-            crate::posix_wal::WalCommitPayload::Version { cut, capacity, next_sequence: _ } => {
-                // Apply both the version cut and any accompanying capacity change in ONE atomic
-                // local commit epoch so replay epochs stay 1:1 with WAL commits (review 899 #5304).
-                self.commit_version_inner(*cut, false, *capacity).await
-            }
-            crate::posix_wal::WalCommitPayload::ExtentSlice { .. }
-            | crate::posix_wal::WalCommitPayload::FreeSlice { .. }
-            | crate::posix_wal::WalCommitPayload::CommitTail { .. } => {
-                bail!("streamed WAL commit payload must be replayed through streaming replay")
-            }
-        }
     }
 
     /// cladefs: commit `epoch`, whose contents are `records`, by the segments it spans, is the
@@ -5233,6 +5147,13 @@ impl<D: Dir> LocalCell<D> {
         let own: u64 = unframed.footer.contents.own.iter().map(|(_, len)| len).sum();
         let bytes = unframed.len() + own;
         state.wal.push(unframed.number().number, unframed.footer.clone(), bytes);
+        if self.ephemeral.is_none() {
+            let cell_id = self.cell.id;
+            let segments = &state.segments;
+            state.wal.evict_excess_footers(|number| {
+                segments.is_framed_durable(SegmentId { cell: cell_id, number })
+            });
+        }
         self.update_ephemeral_checkpoint_reserve(state);
     }
 
@@ -5698,21 +5619,14 @@ impl<D: Dir> LocalCell<D> {
             let deferred = &state.deferred;
             state
                 .wal
-                .pending_writing_with(
-                    durable,
-                    durable,
-                    limit,
-                    |number| {
-                        // When Shuttle tests turn `framings_end_themselves` off (board 13424),
-                        // segments in `state.deferred` have not started framing yet; waiting on
-                        // them would deadlock instead of surfacing the missing segment to the
-                        // caller.
-                        let segment = SegmentId { cell: self.cell.id, number };
-                        segments.is_writing(segment)
-                            && !deferred.iter().any(|u| u.number() == segment)
-                    },
-                    |_| false,
-                )
+                .pending_writing(durable, limit, |number| {
+                    // When Shuttle tests turn `framings_end_themselves` off (board 13424),
+                    // segments in `state.deferred` have not started framing yet; waiting on
+                    // them would deadlock instead of surfacing the missing segment to the
+                    // caller.
+                    let segment = SegmentId { cell: self.cell.id, number };
+                    segments.is_writing(segment) && !deferred.iter().any(|u| u.number() == segment)
+                })
                 .into_iter()
                 .map(|number| SegmentId { cell: self.cell.id, number })
                 .collect()
@@ -5743,12 +5657,13 @@ impl<D: Dir> LocalCell<D> {
             let durable = self.uploadable();
             let segments = &state.segments;
             let writing = |number| segments.is_writing(SegmentId { cell: self.cell.id, number });
-            let taken: Vec<(u64, Footer, bool, u64)> = (state.wal.take(durable, writing, limit))
-                .into_iter()
-                .map(|queued| {
-                    (queued.number, queued.footer.clone(), queued.restamped, queued.data_len())
-                })
-                .collect();
+            let taken: Vec<(u64, Option<Footer>, bool, u64)> =
+                (state.wal.take(durable, writing, limit))
+                    .into_iter()
+                    .map(|queued| {
+                        (queued.number, queued.footer.clone(), queued.restamped, queued.data_len())
+                    })
+                    .collect();
             let taken_numbers: Vec<u64> = taken.iter().map(|(number, ..)| *number).collect();
             let mut closed = Vec::with_capacity(taken.len());
             let mut open_deferred = false;
@@ -5756,6 +5671,18 @@ impl<D: Dir> LocalCell<D> {
                 let opened_one = (|| -> Result<Closed<D::File>, Error> {
                     let segment = SegmentId { cell: self.cell.id, number };
                     let file = state.segments.framed_file(&*self.dir, segment)?.file.clone();
+                    let footer = match footer {
+                        Some(footer) => footer,
+                        None => {
+                            let Some((_, raw_footer)) =
+                                crate::framed::read_frame(&*file, &self.keys.of(self.cell.id))?
+                            else {
+                                bail!("segment {} framed file tail unreadable", Short(number));
+                            };
+                            crate::segments::segment_footer(&raw_footer)?
+                                .ok_or_else(|| anyhow!("segment {} has no footer", Short(number)))?
+                        }
+                    };
                     let mut own = Vec::with_capacity(footer.contents.own.len());
                     for (extent, location) in footer.own(self.paths) {
                         let path = extent_path(extent);
@@ -5819,25 +5746,13 @@ impl<D: Dir> LocalCell<D> {
             let has_pending_writing = if remaining > 0 {
                 let segments = &state.segments;
                 let deferred = &state.deferred;
-                let wal_durable = self.durability.with(Mutex::lock).wal_durable();
-                let framed_cap = self.framed_cap(wal_durable);
                 !state
                     .wal
-                    .pending_writing_with(
-                        durable,
-                        framed_cap,
-                        remaining,
-                        |number| {
-                            let segment = SegmentId { cell: self.cell.id, number };
-                            segments.is_writing(segment)
-                                && !deferred.iter().any(|u| u.number() == segment)
-                        },
-                        |number| {
-                            let segment = SegmentId { cell: self.cell.id, number };
-                            segments.is_framing(segment)
-                                && !deferred.iter().any(|u| u.number() == segment)
-                        },
-                    )
+                    .pending_writing(durable, remaining, |number| {
+                        let segment = SegmentId { cell: self.cell.id, number };
+                        segments.is_writing(segment)
+                            && !deferred.iter().any(|u| u.number() == segment)
+                    })
                     .is_empty()
             } else {
                 false
@@ -5877,7 +5792,7 @@ impl<D: Dir> LocalCell<D> {
             // cladefs: and framed: its framed file is what is uploaded.
             let segments = &state.segments;
             let writing = |number| segments.is_writing(SegmentId { cell: self.cell.id, number });
-            let taken: Vec<(u64, Footer, bool, u64)> =
+            let taken: Vec<(u64, Option<Footer>, bool, u64)> =
                 (state.wal.take(self.uploadable(), writing, limit))
                     .into_iter()
                     .map(|queued| {
@@ -5890,6 +5805,18 @@ impl<D: Dir> LocalCell<D> {
                 for (number, footer, restamped, data_len) in taken {
                     let segment = SegmentId { cell: self.cell.id, number };
                     let file = state.segments.framed_file(&*self.dir, segment)?.file.clone();
+                    let footer = match footer {
+                        Some(footer) => footer,
+                        None => {
+                            let Some((_, raw_footer)) =
+                                crate::framed::read_frame(&*file, &self.keys.of(self.cell.id))?
+                            else {
+                                bail!("segment {} framed file tail unreadable", Short(number));
+                            };
+                            crate::segments::segment_footer(&raw_footer)?
+                                .ok_or_else(|| anyhow!("segment {} has no footer", Short(number)))?
+                        }
+                    };
                     let mut own = Vec::with_capacity(footer.contents.own.len());
                     for (extent, location) in footer.own(self.paths) {
                         let path = extent_path(extent);
@@ -5966,61 +5893,191 @@ impl<D: Dir> LocalCell<D> {
         self.finish_acknowledged_batch(numbers).await
     }
 
-    /// Non-blocking variant of [`LocalCell::acknowledged_batch`] for the uploader: locally
-    /// acknowledges the longest contiguous prefix of `numbers` whose segments are already locally
-    /// durable and end at a complete commit boundary, returning `(acknowledged_count,
-    /// background_worker_running)`. When `acknowledged_count < numbers.len()`, the boolean
-    /// distinguishes a running background framer/syncer (which will notify `segment_written`)
-    /// from caller-thread deferral with no worker (which requires a timer retry)
-    /// (review 255 #1391, review 256 #1403, review 257 #1408).
-    pub(crate) async fn try_acknowledged_batch(
+    /// Non-blocking acknowledgement for a batch of [`AckSpec`]s (supporting verbatim, shifted, and
+    /// coalesced multi-segment upload groups; board 17309).
+    ///
+    /// Returns `(specs_acknowledged, background_worker_running)`.
+    pub(crate) async fn try_acknowledged_specs(
         &self,
-        numbers: &[u64],
+        specs: &[&AckSpec],
     ) -> Result<(usize, bool), Error> {
-        if numbers.is_empty() {
+        if specs.is_empty() {
             return Ok((0, false));
         }
-        let (ready_prefix, worker_running) =
-            crate::upload::blocking(|| -> Result<(usize, bool), Error> {
+        let (ready_specs, ready_numbers, worker_running) =
+            crate::upload::blocking(|| -> Result<(usize, Vec<u64>, bool), Error> {
                 let mut state = self.lock();
                 let deferred_err = self.kick_framing(&mut state);
-                for &number in numbers {
-                    let segment = SegmentId { cell: self.cell.id, number };
-                    if let Some(error) = state.segments.framing_failure(segment) {
-                        bail!("framing segment {}: {error}", Short(number));
+                for spec in specs {
+                    for &number in spec.numbers() {
+                        let segment = SegmentId { cell: self.cell.id, number };
+                        if let Some(error) = state.segments.framing_failure(segment) {
+                            bail!("framing segment {}: {error}", Short(number));
+                        }
                     }
                 }
-                let mut ready_len = 0usize;
-                for (i, &number) in numbers.iter().enumerate() {
-                    if state
-                        .segments
-                        .framings()
-                        .iter()
-                        .any(|s| s.cell == self.cell.id && s.number <= number)
+                let mut ready_specs = 0usize;
+                let mut ready_numbers = Vec::new();
+                for spec in specs {
+                    let max_num = spec.numbers().iter().copied().max();
+                    if let Some(max_num) = max_num
+                        && state
+                            .segments
+                            .framings()
+                            .iter()
+                            .any(|s| s.cell == self.cell.id && s.number <= max_num)
                     {
                         break;
                     }
-                    ready_len = i + 1;
+                    ready_specs += 1;
+                    ready_numbers.extend_from_slice(spec.numbers());
                 }
-                let prefix = if ready_len == numbers.len() {
-                    ready_len
-                } else {
-                    state.wal.complete_prefix(ready_len)
-                };
+                // Never split a local multi-segment continuation when only a partial prefix is
+                // ready, and never acknowledge a leading `Continued` spec without its ending
+                // `Coalesced` spec.
+                if ready_specs < specs.len() {
+                    let complete_nums = state.wal.complete_prefix(ready_numbers.len());
+                    while ready_numbers.len() > complete_nums && ready_specs > 0 {
+                        ready_specs -= 1;
+                        let drop_n = specs[ready_specs].numbers().len();
+                        ready_numbers.truncate(ready_numbers.len().saturating_sub(drop_n));
+                    }
+                    while ready_specs > 0 && matches!(specs[ready_specs - 1], AckSpec::Continued) {
+                        ready_specs -= 1;
+                    }
+                }
                 let worker_running = state.framing.running || state.framing.syncing;
-                if prefix == 0 && !worker_running {
-                    let last = *numbers.last().expect("non-empty");
+                if ready_specs == 0 && !worker_running {
+                    let last =
+                        specs.iter().rev().find_map(|s| s.numbers().last().copied()).unwrap_or(0);
                     let err = deferred_err
                         .unwrap_or_else(|| anyhow!("deferred framing for segment {}", Short(last)));
                     return Err(err.context(format!("framing segment {}", Short(last))));
                 }
-                Ok((prefix, worker_running))
+                Ok((ready_specs, ready_numbers, worker_running))
             })?;
-        if ready_prefix == 0 {
+        if ready_specs == 0 {
             return Ok((0, worker_running));
         }
-        self.finish_acknowledged_batch(&numbers[..ready_prefix]).await?;
-        Ok((ready_prefix, worker_running))
+        if !ready_numbers.is_empty() {
+            self.finish_acknowledged_specs(&specs[..ready_specs], &ready_numbers).await?;
+        }
+        Ok((ready_specs, worker_running))
+    }
+
+    async fn finish_acknowledged_specs(
+        &self,
+        specs: &[&AckSpec],
+        numbers: &[u64],
+    ) -> Result<(), Error> {
+        crate::upload::blocking(|| {
+            let mut start = self.start.with(Mutex::lock);
+            let after = {
+                let state = self.state()?;
+                match state.wal.start_after(numbers) {
+                    Some(after) => after,
+                    None => bail!(
+                        "segment {} is not the next of the write-ahead log",
+                        Short(numbers[0])
+                    ),
+                }
+            };
+            let span = trace::Span::start("wal.start");
+            span.run(|| start.write(&*self.dir, after).context("recording an acknowledgement"))?;
+            let (leaving, raw, clear_punch) =
+                {
+                    let mut state = self.state()?;
+                    let state = &mut *state;
+                    let mut leaving = Vec::new();
+                    for spec in specs {
+                        match spec {
+                            AckSpec::Continued => {}
+                            AckSpec::Single { number, shifted } => {
+                                if let Some((seg, epoch)) = *shifted {
+                                    state.wal.set_shifted(*number, seg, epoch);
+                                }
+                                let whole =
+                                    state.wal.acknowledge(*number).expect("the first, as found");
+                                for queued in &whole {
+                                    state.release_kept(queued.last_commit);
+                                }
+                                for queued in whole {
+                                    let key = self.paths.segment(
+                                        self.cell,
+                                        queued.bucket_segment,
+                                        queued.bucket_epoch,
+                                    );
+                                    let own = queued.own_locations(self.cell, self.paths);
+                                    let segment =
+                                        SegmentId { cell: self.cell.id, number: queued.number };
+                                    let at = (key.as_str(), !queued.restamped);
+                                    leaving.extend(state.acknowledge(
+                                        segment,
+                                        at,
+                                        &own,
+                                        queued.data_len(),
+                                    ));
+                                }
+                            }
+                            AckSpec::Coalesced { numbers, overrides, own, elided_own, sizes } => {
+                                let mut seg_ids = Vec::with_capacity(numbers.len());
+                                for &number in numbers {
+                                    let whole =
+                                        state.wal.acknowledge(number).expect("the first, as found");
+                                    for queued in whole {
+                                        state.release_kept(queued.last_commit);
+                                        seg_ids.push(SegmentId {
+                                            cell: self.cell.id,
+                                            number: queued.number,
+                                        });
+                                    }
+                                }
+                                leaving.extend(state.acknowledge_repacked(
+                                    &seg_ids, overrides, own, elided_own, sizes,
+                                ));
+                            }
+                        }
+                    }
+                    state.trim_kept(state.epoch);
+                    let reaped = state.segments.reap().into_iter();
+                    leaving.extend(reaped.map(|(number, key)| (segment_path(number), key)));
+                    let raw = state.segments.raw(self.durability.with(Mutex::lock).local());
+                    let wal_empty = state.wal.is_empty();
+                    if self.local_punch_enabled && wal_empty {
+                        state.segments.set_sector_in_place(false);
+                    }
+                    let clear_punch = {
+                        let mut punch = self.local_punch.lock().unwrap();
+                        let acked_epoch = after.map_or(0, epoch_of);
+                        for &n in numbers {
+                            punch.punched_segments.remove(&n);
+                            punch.punched_through_by_seg.remove(&n);
+                            punch.pending_reclaim.retain(|&(seg, _, _)| seg != n);
+                        }
+                        if punch.punched_through_commit > 0
+                            && (acked_epoch >= punch.punched_through_commit
+                                || punch.punched_segments.is_empty()
+                                || wal_empty)
+                        {
+                            *punch = LocalPunchState::default();
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    (leaving, raw, clear_punch)
+                };
+            if clear_punch {
+                // Best-effort cleanup of obsolete `local-punch` once cold ack passes it; any
+                // leftover file is also pruned on next open.
+                let _ = self.dir.remove(crate::layout::LOCAL_PUNCH);
+            }
+            self.remove_raw(raw);
+            leave(&*self.dir, self.cache.as_deref(), leaving);
+            Ok::<_, Error>(())
+        })?;
+        self.let_logs_go(&mut *self.flushing.lock().await);
+        Ok(())
     }
 
     /// Writes and syncs the WAL start file for `numbers` (whose framings are already durable) and
@@ -6046,7 +6103,7 @@ impl<D: Dir> LocalCell<D> {
             // cladefs: in a span of its own, as a commit's upload waits for it (board 16616).
             let span = trace::Span::start("wal.start");
             span.run(|| start.write(&*self.dir, after).context("recording an acknowledgement"))?;
-            let (leaving, raw) = {
+            let (leaving, raw, clear_punch) = {
                 let mut state = self.state()?;
                 let state = &mut *state;
                 let mut leaving = Vec::new();
@@ -6055,12 +6112,15 @@ impl<D: Dir> LocalCell<D> {
                     // segments all once its last is acknowledged (`Queue::acknowledge`, TASK-338).
                     let whole = state.wal.acknowledge(number).expect("the first, as found");
                     for queued in &whole {
-                        state.release_kept(footer_last(&queued.footer));
+                        state.release_kept(queued.last_commit);
                     }
                     for queued in whole {
-                        let footer = &queued.footer;
-                        let key = self.paths.segment(self.cell, footer.segment, footer.epoch);
-                        let own: Vec<_> = footer.own(self.paths).collect();
+                        let key = self.paths.segment(
+                            self.cell,
+                            queued.bucket_segment,
+                            queued.bucket_epoch,
+                        );
+                        let own = queued.own_locations(self.cell, self.paths);
                         let segment = SegmentId { cell: self.cell.id, number: queued.number };
                         let at = (key.as_str(), !queued.restamped);
                         leaving.extend(state.acknowledge(segment, at, &own, queued.data_len()));
@@ -6074,8 +6134,36 @@ impl<D: Dir> LocalCell<D> {
                 // durable, as those acknowledged are, which no flush may come to remove
                 // (TASK-165.9).
                 let raw = state.segments.raw(self.durability.with(Mutex::lock).local());
-                (leaving, raw)
+                let wal_empty = state.wal.is_empty();
+                if self.local_punch_enabled && wal_empty {
+                    state.segments.set_sector_in_place(false);
+                }
+                let clear_punch = {
+                    let mut punch = self.local_punch.lock().unwrap();
+                    let acked_epoch = after.map_or(0, epoch_of);
+                    for &n in numbers {
+                        punch.punched_segments.remove(&n);
+                        punch.punched_through_by_seg.remove(&n);
+                        punch.pending_reclaim.retain(|&(seg, _, _)| seg != n);
+                    }
+                    if punch.punched_through_commit > 0
+                        && (acked_epoch >= punch.punched_through_commit
+                            || punch.punched_segments.is_empty()
+                            || wal_empty)
+                    {
+                        *punch = LocalPunchState::default();
+                        true
+                    } else {
+                        false
+                    }
+                };
+                (leaving, raw, clear_punch)
             };
+            if clear_punch {
+                // Best-effort cleanup of obsolete `local-punch` once cold ack passes it; any
+                // leftover file is also pruned on next open.
+                let _ = self.dir.remove(crate::layout::LOCAL_PUNCH);
+            }
             self.remove_raw(raw);
             leave(&*self.dir, self.cache.as_deref(), leaving);
             Ok::<_, Error>(())
@@ -6557,47 +6645,477 @@ impl<D: Dir> LocalCell<D> {
         self.ordered.listen()
     }
 
-    /// Whether commits ordered are not yet durable on either local disk or the host-shared POSIX
-    /// WAL.
-    pub fn durable_pending(&self) -> bool {
-        self.durability.with(Mutex::lock).durable_pending()
-    }
-
-    /// Enables POSIX WAL backing on this cell: suppresses raw-segment `write_behind` and configures
-    /// whether [`Self::flush_framed`] must wait for `wal_durable` (`true` for `Fsync::Wal`,
-    /// `false` for `Fsync::Ordered` so fast-framing segments retire without double-writing to WAL).
-    pub(crate) fn set_wal_backed(&self, require_wal_for_framed: bool) {
-        self.require_wal_for_framed
-            .store(require_wal_for_framed, std::sync::atomic::Ordering::Release);
-        self.wal_backed.store(true, std::sync::atomic::Ordering::Release);
-    }
-
-    /// Highest commit epoch already durable on local disk (via framed segments or local flush).
+    /// Highest commit epoch already durable on local disk.
     pub(crate) fn local_durable(&self) -> u64 {
         self.durability.with(Mutex::lock).local()
     }
 
-    fn framed_cap(&self, wal_durable: u64) -> u64 {
-        if self.require_wal_for_framed.load(std::sync::atomic::Ordering::Acquire) {
-            wal_durable
-        } else {
-            u64::MAX
+    /// Whether closed local segment `number` has had dead 1 MiB parts punched out via v21
+    /// `local-punch` (board 17310) and therefore MUST be repacked by the pre-upload coalescer.
+    pub(crate) fn is_segment_punched(&self, number: u64) -> bool {
+        self.local_punch.lock().unwrap().punched_segments.contains(&number)
+    }
+
+    /// Per-segment minimum commit epoch that a coalesced upload group containing punched segment
+    /// `number` must cover atomically (returns `None` when `number` is not punched).
+    pub(crate) fn segment_punched_through(&self, number: u64) -> Option<u64> {
+        self.local_punch.lock().unwrap().punched_through_by_seg.get(&number).copied()
+    }
+
+    /// Whether v21 (`storage >= 9`) local EBS/PVC hole-punching is enabled for this cell
+    /// (board 17310).
+    pub(crate) fn local_punch_enabled(&self) -> bool {
+        self.local_punch_enabled
+    }
+
+    /// Reclaims local EBS/PVC blocks on v21 (`storage >= 9`) bucket-backed cells by punching
+    /// whole 1 MiB `extent_frame::PART` parts (or an entire `< 1 MiB` final part) whose
+    /// overlapping runs are 100% dead inside closed, untaken, non-continuation
+    /// `Encryption::Sectors` segments, freed by a locally durable commit within
+    /// `MAX_PUNCH_SPAN_SEGMENTS` with no intervening `MakeVersion` cut (board 17310).
+    ///
+    /// Every surviving extent remains inside an untouched 1 MiB part with its full HMAC-SHA256
+    /// part MAC intact. Always persists `<cell_dir>/local-punch` atomically via `Dir::replace`
+    /// (bounded by `MAX_LOCAL_PUNCH_BYTES`) BEFORE punching any bytes, and runs disk I/O strictly
+    /// outside `self.state()` and off the guest `fsync` reply path.
+    ///
+    /// Returns the total bytes punched on disk.
+    pub async fn punch_dead_local_segments(&self) -> Result<u64, Error> {
+        if !self.local_punch_enabled {
+            return Ok(0);
         }
+        let Some(storage) = self.bucket_storage else {
+            return Ok(0);
+        };
+        if storage < bucket_cell::layout::STORAGE_LOCAL_PUNCH_TAIL {
+            return Ok(0);
+        }
+        crate::upload::blocking(|| -> Result<u64, Error> {
+            let local_durable = self.durability.with(Mutex::lock).local();
+            // Step 0: Retry any previously deferred/failed punch ranges outside `self.state()`.
+            let mut punched_bytes: u64 = 0;
+            let retry_ranges: Vec<(SegmentId, u64, u64)> = {
+                let mut punch = self.local_punch.lock().unwrap();
+                if local_durable <= punch.last_scanned_durable && punch.pending_reclaim.is_empty() {
+                    return Ok(0);
+                }
+                std::mem::take(&mut punch.pending_reclaim)
+                    .into_iter()
+                    .map(|(seg, off, len)| {
+                        (SegmentId { cell: self.cell.id, number: seg }, off, len)
+                    })
+                    .collect()
+            };
+            if !retry_ranges.is_empty() {
+                let attempted: u64 = retry_ranges.iter().map(|&(_, _, len)| len).sum();
+                let still_deferred = self.give_back(retry_ranges);
+                let deferred_bytes: u64 = still_deferred.iter().map(|&(_, _, len)| len).sum();
+                punched_bytes =
+                    punched_bytes.saturating_add(attempted.saturating_sub(deferred_bytes));
+                if !still_deferred.is_empty() {
+                    let mut punch = self.local_punch.lock().unwrap();
+                    for (seg_id, off, len) in still_deferred {
+                        punch.pending_reclaim.insert((seg_id.number, off, len));
+                    }
+                }
+            }
+            let (already_punched, skip_scan) = {
+                let punch = self.local_punch.lock().unwrap();
+                if local_durable <= punch.last_scanned_durable {
+                    (BTreeSet::new(), true)
+                } else {
+                    (punch.punched_extents.clone(), false)
+                }
+            };
+            if skip_scan {
+                return Ok(punched_bytes);
+            }
+
+            // Step 1: Under `state` lock (microseconds, ZERO disk I/O), snapshot up to
+            // `MAX_PUNCH_SCAN_SEGMENTS` durable closed segments starting at the first untaken
+            // segment, and enable in-place `Encryption::Sectors` framing while a backlog exists.
+            const MAX_PUNCH_SCAN_SEGMENTS: usize = 64;
+            let (queued_meta, truncated_scan, initial_prev_cont): (
+                Vec<(u64, u64, bool, bool, Option<Footer>)>,
+                bool,
+                bool,
+            ) = {
+                let mut state = self.state()?;
+                let mut iter = state
+                    .wal
+                    .queued_segments()
+                    .iter()
+                    .take_while(|q| q.last_commit <= local_durable)
+                    .peekable();
+                // Preserve continuation state across any skipped taken prefix so the untaken
+                // ending segment of a split continuation is NEVER eligible for punching (H1).
+                let mut prev_taken_cont = false;
+                while let Some(q) = iter.peek() {
+                    if !q.is_taken() {
+                        break;
+                    }
+                    prev_taken_cont =
+                        q.footer.as_ref().is_none_or(|f| f.contents.continued.is_some());
+                    iter.next();
+                }
+                let mut meta = Vec::new();
+                for q in iter.by_ref().take(MAX_PUNCH_SCAN_SEGMENTS) {
+                    let seg_id = SegmentId { cell: self.cell.id, number: q.number };
+                    let framing = state.segments.is_framing(seg_id);
+                    meta.push((q.number, q.last_commit, q.is_taken(), framing, q.footer.clone()));
+                }
+                let truncated = iter.next().is_some();
+                if !meta.is_empty() {
+                    state.segments.set_sector_in_place(true);
+                }
+                (meta, truncated, prev_taken_cont)
+            };
+
+            // Step 2: Outside `state` lock, load any evicted footers and inspect `Encryption::Sectors`
+            // `data_len` for untaken closed segments.
+            let keys = self.keys.of(self.cell.id);
+            let mut segs: Vec<(u64, u64, bool, Footer, Option<u64>)> = Vec::new();
+            let mut incomplete_scan = truncated_scan;
+            for (seg_num, last_commit, taken, framing, cached_footer) in queued_meta {
+                if framing {
+                    incomplete_scan = true;
+                    break;
+                }
+                let seg_id = SegmentId { cell: self.cell.id, number: seg_num };
+                let need_frame = !taken || cached_footer.is_none();
+                let (footer, sector_data_len) = if need_frame {
+                    let path = segment_path(seg_id);
+                    let file = match self.dir.open(&path, true) {
+                        Ok(f) => f,
+                        Err(err) if not_found(&err) => {
+                            incomplete_scan = true;
+                            break;
+                        }
+                        Err(err) => {
+                            return Err(Error::new(err).context(format!("opening {path}")));
+                        }
+                    };
+                    let Some((parts, raw_footer)) = crate::framed::read_frame(&file, &keys)? else {
+                        incomplete_scan = true;
+                        break;
+                    };
+                    let footer = match cached_footer {
+                        Some(f) => f,
+                        None => match crate::segments::segment_footer(&raw_footer)? {
+                            Some(f) => f,
+                            None => {
+                                incomplete_scan = true;
+                                break;
+                            }
+                        },
+                    };
+                    let sector_len = match parts.frame.encryption {
+                        extent_frame::Encryption::Sectors { .. } => Some(parts.frame.data_len),
+                        _ => None,
+                    };
+                    (footer, sector_len)
+                } else {
+                    (cached_footer.unwrap(), None)
+                };
+                segs.push((seg_num, last_commit, taken, footer, sector_data_len));
+            }
+            if segs.len() < 2 {
+                if !incomplete_scan {
+                    self.local_punch.lock().unwrap().last_scanned_durable = local_durable;
+                }
+                return Ok(punched_bytes);
+            }
+
+            // Identify segments that belong to multi-segment continuations so we NEVER punch them.
+            let mut in_continuation = vec![false; segs.len()];
+            let mut prev_cont = initial_prev_cont;
+            for (i, (_, _, _, footer, _)) in segs.iter().enumerate() {
+                let cont = footer.contents.continued.is_some();
+                if prev_cont || cont {
+                    in_continuation[i] = true;
+                }
+                prev_cont = cont;
+            }
+
+            // Track transitive punched-dependency chains `[seg_idx ..= covering_free_idx]` seeded
+            // from any already-punched segments in `segs`, so overlapping chains NEVER exceed
+            // `MAX_PUNCH_SPAN_SEGMENTS` (16 <= IN_FLIGHT/2) and gathering can NEVER deadlock (H1).
+            let mut dep_by_idx: BTreeMap<usize, usize> = BTreeMap::new();
+            {
+                let punch = self.local_punch.lock().unwrap();
+                for (i, &(seg_num, _, _, _, _)) in segs.iter().enumerate() {
+                    if let Some(&pt) = punch.punched_through_by_seg.get(&seg_num) {
+                        let target_idx = segs
+                            .iter()
+                            .enumerate()
+                            .find(|(_, (_, lc, _, _, _))| *lc >= pt)
+                            .map_or(segs.len().saturating_sub(1), |(idx, _)| idx);
+                        dep_by_idx.insert(i, target_idx.max(i));
+                    }
+                }
+            }
+            let would_chain_exceed_limit =
+                |deps: &BTreeMap<usize, usize>, s_idx: usize, f_idx: usize| -> bool {
+                    let mut start = s_idx;
+                    let mut end = f_idx;
+                    loop {
+                        let mut expanded = false;
+                        for (&i, &t) in deps {
+                            if i <= end && t >= start {
+                                if i < start {
+                                    start = i;
+                                    expanded = true;
+                                }
+                                if t > end {
+                                    end = t;
+                                    expanded = true;
+                                }
+                            }
+                        }
+                        if !expanded {
+                            break;
+                        }
+                    }
+                    end.saturating_sub(start).saturating_add(1) > MAX_PUNCH_SPAN_SEGMENTS
+                };
+
+            // Step 3: For each untaken, non-continuation, version-free `Encryption::Sectors`
+            // segment `s_idx`, find whole 1 MiB parts (`extent_frame::PART`) whose overlapping
+            // runs are 100% dead within `[s_idx + 1 ..= window_end]` (capped by
+            // `MAX_PUNCH_SPAN_SEGMENTS` transitively across overlapping chains and stopping at any
+            // `MakeVersion` cut).
+            struct PartPunch {
+                seg_num: u64,
+                offset: u64,
+                len: u64,
+                free_commit: u64,
+                new_extents: Vec<ExtentId>,
+            }
+            let mut part_punches: Vec<PartPunch> = Vec::new();
+            for s_idx in 0..segs.len().saturating_sub(1) {
+                let (seg_num, _, taken, ref footer, sector_data_len) = segs[s_idx];
+                if taken
+                    || in_continuation[s_idx]
+                    || !footer.contents.versions.is_empty()
+                    || self.punch_pins.is_pinned(seg_num)
+                {
+                    continue;
+                }
+                let Some(data_len) = sector_data_len else { continue };
+                if data_len < crate::raw::SECTOR {
+                    continue;
+                }
+                // Build map of extents freed in `(s_idx + 1 ..= max_f_idx)` before any version cut,
+                // recording both `(free_commit, f_idx)` so we can enforce transitive chain bounds.
+                let max_f_idx = (s_idx + MAX_PUNCH_SPAN_SEGMENTS - 1).min(segs.len() - 1);
+                let mut freed_in_window: HashMap<ExtentId, (u64, usize)> = HashMap::new();
+                for f_idx in (s_idx + 1)..=max_f_idx {
+                    if in_continuation[f_idx] {
+                        // Never anchor or bridge a punch dependency across a multi-segment
+                        // continuation: gather requires the full continuation commit unit before
+                        // submitting the punched group, which could push it past `IN_FLIGHT` (H1).
+                        break;
+                    }
+                    let (_, f_last, _, ref f_footer, _) = segs[f_idx];
+                    for &freed in &f_footer.contents.frees {
+                        freed_in_window.entry(freed).or_insert((f_last, f_idx));
+                    }
+                    if !f_footer.contents.versions.is_empty() {
+                        // Never cross a `MakeVersion` cut when authorizing a punch.
+                        break;
+                    }
+                }
+                if freed_in_window.is_empty() {
+                    continue;
+                }
+                let runs: Vec<_> = footer.contents.runs().copied().collect();
+                let part_size = extent_frame::PART;
+                let part_count = data_len.div_ceil(part_size);
+                for part_idx in 0..part_count {
+                    let part_start = part_idx.saturating_mul(part_size);
+                    let part_end = part_start.saturating_add(part_size).min(data_len);
+                    let part_len = part_end.saturating_sub(part_start);
+                    if part_len < crate::raw::SECTOR
+                        || !part_start.is_multiple_of(crate::raw::SECTOR)
+                        || !part_len.is_multiple_of(crate::raw::SECTOR)
+                    {
+                        continue;
+                    }
+                    let mut any_overlap = false;
+                    let mut all_dead = true;
+                    let mut new_extents = Vec::new();
+                    let mut max_part_free_commit: u64 = 0;
+                    let mut max_part_free_idx: usize = s_idx;
+                    for &(ext, off, len) in &runs {
+                        let run_end = off.saturating_add(len);
+                        if off < part_end && run_end > part_start {
+                            any_overlap = true;
+                            if already_punched.contains(&ext) {
+                                continue;
+                            }
+                            if let Some(&(f_commit, f_idx)) = freed_in_window.get(&ext) {
+                                new_extents.push(ext);
+                                max_part_free_commit = max_part_free_commit.max(f_commit);
+                                max_part_free_idx = max_part_free_idx.max(f_idx);
+                            } else {
+                                all_dead = false;
+                                break;
+                            }
+                        }
+                    }
+                    if any_overlap
+                        && all_dead
+                        && !new_extents.is_empty()
+                        && !would_chain_exceed_limit(&dep_by_idx, s_idx, max_part_free_idx)
+                    {
+                        dep_by_idx
+                            .entry(s_idx)
+                            .and_modify(|e| *e = (*e).max(max_part_free_idx))
+                            .or_insert(max_part_free_idx);
+                        part_punches.push(PartPunch {
+                            seg_num,
+                            offset: part_start,
+                            len: part_len,
+                            free_commit: max_part_free_commit,
+                            new_extents,
+                        });
+                    }
+                }
+            }
+            if part_punches.is_empty() {
+                if !incomplete_scan {
+                    self.local_punch.lock().unwrap().last_scanned_durable = local_durable;
+                }
+                return Ok(punched_bytes);
+            }
+
+            // Step 4: Enforce the shared `MAX_LOCAL_PUNCH_BYTES` bound before persisting so a long
+            // overwrite backlog can never produce a journal larger than recovery accepts.
+            let (accepted_punches, encoded) = {
+                let punch = self.local_punch.lock().unwrap();
+                let mut merged_extents = punch.punched_extents.clone();
+                let mut merged_through = punch.punched_through_commit;
+                let mut accepted = Vec::new();
+                // Each `ExtentId` serializes as 16 bytes in fixint bincode; reserve 1 KiB headroom
+                // for header/length/CRC.
+                const EXTENT_WIRE_BYTES: usize = 16;
+                const HEADER_HEADROOM: usize = 1024;
+                let max_extents = crate::layout::MAX_LOCAL_PUNCH_BYTES
+                    .saturating_sub(HEADER_HEADROOM)
+                    / EXTENT_WIRE_BYTES;
+                for pp in part_punches {
+                    if merged_extents.len().saturating_add(pp.new_extents.len()) > max_extents {
+                        break;
+                    }
+                    for &ext in &pp.new_extents {
+                        merged_extents.insert(ext);
+                    }
+                    merged_through = merged_through.max(pp.free_commit);
+                    accepted.push(pp);
+                }
+                if accepted.is_empty() {
+                    return Ok(punched_bytes);
+                }
+                let encoded = crate::layout::LocalPunchTail {
+                    punched_through_commit: merged_through,
+                    punched_extents: merged_extents,
+                }
+                .encode_for_storage(storage)?;
+                if encoded.len() > crate::layout::MAX_LOCAL_PUNCH_BYTES {
+                    return Ok(punched_bytes);
+                }
+                (accepted, encoded)
+            };
+
+            // Step 5: Persist updated `local-punch` tail atomically via `Dir::replace` BEFORE
+            // punching any part on disk (avoids stale `local-punch.tmp` on crash/transient error).
+            self.dir
+                .replace(crate::layout::LOCAL_PUNCH, &encoded)
+                .context("publishing local-punch tail")?;
+            self.dir.sync_dir("").context("syncing cell dir for local-punch tail")?;
+            bucket_cell::buggify::maybe_yield_sync("local_cell::punch_after_persist");
+
+            // Step 6: Under `state` lock, filter out any segment the uploader raced to take, mark
+            // surviving targets punched in `segments` + `local_punch`, and collect their 1 MiB
+            // part ranges.
+            let mut to_punch: Vec<(SegmentId, u64, u64)> = Vec::new();
+            let mut newly_attempted: u64 = 0;
+            {
+                let mut state = self.state()?;
+                let taken_set: BTreeSet<u64> = state
+                    .wal
+                    .queued_segments()
+                    .iter()
+                    .filter(|q| q.is_taken())
+                    .map(|q| q.number)
+                    .collect();
+                let mut punch = self.local_punch.lock().unwrap();
+                if !incomplete_scan {
+                    punch.last_scanned_durable = local_durable;
+                }
+                for pp in accepted_punches {
+                    if taken_set.contains(&pp.seg_num) || self.punch_pins.is_pinned(pp.seg_num) {
+                        continue;
+                    }
+                    let seg_id = SegmentId { cell: self.cell.id, number: pp.seg_num };
+                    punch.punched_through_commit = punch.punched_through_commit.max(pp.free_commit);
+                    punch
+                        .punched_through_by_seg
+                        .entry(pp.seg_num)
+                        .and_modify(|m| *m = (*m).max(pp.free_commit))
+                        .or_insert(pp.free_commit);
+                    for ext in pp.new_extents {
+                        punch.punched_extents.insert(ext);
+                    }
+                    punch.punched_segments.insert(pp.seg_num);
+                    state.segments.mark_punched(seg_id);
+                    to_punch.push((seg_id, pp.offset, pp.len));
+                    newly_attempted = newly_attempted.saturating_add(pp.len);
+                }
+            }
+            if !to_punch.is_empty() {
+                let deferred = self.give_back(to_punch);
+                let deferred_bytes: u64 = deferred.iter().map(|&(_, _, len)| len).sum();
+                punched_bytes =
+                    punched_bytes.saturating_add(newly_attempted.saturating_sub(deferred_bytes));
+                if !deferred.is_empty() {
+                    let mut punch = self.local_punch.lock().unwrap();
+                    for (seg_id, off, len) in deferred {
+                        punch.pending_reclaim.insert((seg_id.number, off, len));
+                    }
+                }
+            }
+            Ok(punched_bytes)
+        })
     }
 
-    /// Notes that commits up through `epoch` are already durable on the host-shared POSIX WAL,
-    /// recording their durability lag once and suppressing redundant periodic local-segment
-    /// `fdatasync`s while the open segment is still filling.
-    pub fn note_wal_durable(&self, epoch: u64) {
-        self.wal_backed.store(true, std::sync::atomic::Ordering::Release);
-        self.durability.with(Mutex::lock).note_wal_durable(epoch, self.dir.host().map(|h| &**h));
+    /// Durably records the `wal-attached` marker file in this cell's directory before attaching
+    /// `<C>head.wal = Some(volume_id)` so O(cells) startup discovery always finds the cell even if
+    /// all local segments finish uploading before a crash or fast `SIGTERM` shutdown.
+    ///
+    /// Serialized under `self.opened` (`Option<Claim<D>>`) so it never touches the directory after
+    /// `LocalCell::close` has released the directory claim (C3).
+    pub(crate) fn mark_wal_attached(&self) -> Result<(), Error> {
+        let opened = self.opened.with(Mutex::lock);
+        ensure!(opened.is_some(), "cannot mark wal-attached on closed cell {}", self.cell);
+        self.dir.replace(crate::wal_volume::WAL_ATTACHED, &[])?;
+        self.dir.sync_dir("")?;
+        Ok(())
     }
 
-    /// Whether periodic background local flushing (`flush_behind`) still has work for a WAL-backed
-    /// cell: either a prior flush failed transiently (`requeued`) or an un-WAL-synced ordered commit
-    /// has waited at least `grace`.
-    pub fn background_flush_pending_wal(&self, grace: std::time::Duration) -> bool {
-        self.durability.with(Mutex::lock).background_pending_wal(grace)
+    /// Removes the `wal-attached` marker file after `<C>head.wal = None` has been cleared in the
+    /// bucket (best-effort; leaving the marker on error only causes a harmless check on reboot).
+    ///
+    /// Serialized under `self.opened` (`Option<Claim<D>>`): if this opening has already closed and
+    /// released its directory claim, returns without unlinking so an outliving detach future can
+    /// NEVER delete a replacement opening's `wal-attached` marker (C3).
+    pub(crate) fn clear_wal_attached(&self) {
+        let opened = self.opened.with(Mutex::lock);
+        if opened.is_some() {
+            // Best-effort cleanup after bucket `set_wal(None)`: leaving the marker only triggers a
+            // harmless metadata check on the next startup.
+            let _ = self.dir.remove(crate::wal_volume::WAL_ATTACHED);
+        }
     }
 
     /// Whether a previous local flush failed transiently and requeued commits for retry.
@@ -6610,43 +7128,6 @@ impl<D: Dir> LocalCell<D> {
     pub fn has_unflushed_closed_wal(&self) -> bool {
         let durable = self.uploadable();
         self.lock().wal.has_unflushed(durable)
-    }
-
-    /// Whether any untaken closed WAL segment holds commits not yet durable on the POSIX WAL
-    /// (requiring a traditional raw-segment/log `flush()`). On `Fsync::Ordered` POSIX-WAL cells
-    /// (`!require_wal_for_framed`), closed segments always retire once their framed file finishes
-    /// without needing raw/log syncs.
-    pub(crate) fn has_unflushed_unprotected_closed_wal(&self) -> bool {
-        if !self.wal_backed.load(std::sync::atomic::Ordering::Acquire) {
-            return self.has_unflushed_closed_wal();
-        }
-        if !self.require_wal_for_framed.load(std::sync::atomic::Ordering::Acquire) {
-            return false;
-        }
-        let wal_durable = self.durability.with(Mutex::lock).wal_durable();
-        self.lock().wal.has_unflushed(wal_durable)
-    }
-
-    /// Whether at least one contiguous closed WAL segment past `durability.local()` is already
-    /// durable on its framed segment file (`segments/seg-N`) (and on the POSIX WAL when
-    /// `require_wal_for_framed` is set), ready for zero-raw-I/O retirement via
-    /// [`LocalCell::flush_framed`].
-    pub(crate) fn has_unflushed_framed_wal(&self) -> bool {
-        let (durable, wal_durable) = {
-            let d = self.durability.with(Mutex::lock);
-            (d.local(), d.wal_durable())
-        };
-        let cap = self.framed_cap(wal_durable);
-        let state = self.lock();
-        let cell_id = self.cell.id;
-        let segments = &state.segments;
-        state
-            .wal
-            .framed_durable_prefix(durable, cap, |number| {
-                segments.is_framed_durable(SegmentId { cell: cell_id, number })
-            })
-            .0
-            > durable
     }
 
     /// Makes a cell directory whose durability was deferred (board 7420) durable on disk before
@@ -6674,123 +7155,6 @@ impl<D: Dir> LocalCell<D> {
             return Err(error);
         }
         Ok(())
-    }
-
-    /// Drains commits covered by segments already durable on their framed segment files
-    /// (`Phase::Closed`) (and on the POSIX WAL when `require_wal_for_framed` is set), advancing
-    /// `durability.local()` and unlinking their raw segment files without ever writing or syncing
-    /// raw segments or per-segment logs.
-    pub(crate) async fn flush_framed(&self) -> Result<bool, Error> {
-        let mut logs = self.flushing.lock().await;
-        let _turn = match self.dir.host() {
-            Some(host) => Some(host.flush_turns.acquire().await.expect("never closed")),
-            None => None,
-        };
-        let res = host_fs::blocking_async(|| self.flush_framed_locked(&mut logs)).await;
-        drop(_turn);
-        drop(logs);
-        res
-    }
-
-    fn flush_framed_locked(&self, logs: &mut Logs<D::File>) -> Result<bool, Error> {
-        if self.durability.with(Mutex::lock).requeued() {
-            return Ok(false);
-        }
-        let (max_epoch, framed_segments) = {
-            let mut state = self.state()?;
-            if state.standing.is_closed() || self.opened.with(Mutex::lock).is_none() {
-                return Ok(false);
-            }
-            // Retry any framing or durable-sync work deferred on the caller-thread path; any
-            // deferred error surfaces through `take_closed_or_pending`.
-            let _ = self.kick_framing(&mut state);
-            let (durable, wal_durable) = {
-                let d = self.durability.with(Mutex::lock);
-                (d.local(), d.wal_durable())
-            };
-            let cap = self.framed_cap(wal_durable);
-            let cell_id = self.cell.id;
-            let segments = &state.segments;
-            let (max_epoch, numbers) = state.wal.framed_durable_prefix(durable, cap, |number| {
-                segments.is_framed_durable(SegmentId { cell: cell_id, number })
-            });
-            if max_epoch <= durable {
-                return Ok(false);
-            }
-            let framed_segments: BTreeSet<SegmentId> =
-                numbers.into_iter().map(|number| SegmentId { cell: cell_id, number }).collect();
-            (max_epoch, framed_segments)
-        };
-        if let Err(err) = self.dir.settle() {
-            let transient = is_transient_os_error(&err);
-            let error = Error::new(err).context("making the cell durable, its durability deferred");
-            if transient {
-                self.durability.with(Mutex::lock).mark_requeued();
-            } else {
-                self.lock().fail(&error);
-            }
-            return Err(error);
-        }
-        let Some(Due { last, mut commits }) =
-            self.durability.with(Mutex::lock).take_through(max_epoch)
-        else {
-            let durable = self.durability.with(Mutex::lock).local();
-            let raw = self.state()?.segments.raw(durable);
-            self.remove_raw(raw);
-            self.let_logs_go(logs);
-            return Ok(false);
-        };
-        let all_framed = commits
-            .iter()
-            .all(|pending| pending.records.iter().all(|(seg, _, _)| framed_segments.contains(seg)));
-        if !all_framed {
-            self.durability.with(Mutex::lock).put_back_unrequeued(commits);
-            return Ok(false);
-        }
-        let flushing = Flushing::of(self.dir.footprint(), &commits);
-        let mut own_syncs = Syncs::default();
-        for pending in &mut commits {
-            own_syncs.extend(pending.syncs.take_own());
-        }
-        if own_syncs.holds_own() {
-            let synced = (|| -> Result<(), Error> {
-                own_syncs.sync_files(&*self.dir)?;
-                own_syncs.sync_dirs(&*self.dir)?;
-                self.dir.barrier()?;
-                Ok(())
-            })();
-            if let Err(error) = synced {
-                let error = error.context("committing the extent store");
-                commits[0].syncs.extend(own_syncs);
-                if is_transient_io(&error) {
-                    flushing.keep();
-                    self.durability.with(Mutex::lock).put_back(commits);
-                } else {
-                    self.lock().fail(&error);
-                }
-                return Err(error);
-            }
-        }
-        self.durability.with(Mutex::lock).finish(last, self.dir.host().map(Arc::as_ref));
-        if !self.require_wal_for_framed.load(std::sync::atomic::Ordering::Acquire) {
-            self.discard_wal_captures_through(last);
-        }
-        drop(flushing);
-        let mut leaving = Vec::new();
-        for pending in &mut commits {
-            self.remove(std::mem::take(&mut pending.doomed));
-            leaving.extend(std::mem::take(&mut pending.leaving));
-        }
-        leave(&*self.dir, self.cache.as_deref(), leaving);
-        // Unlink retired raw segment files BEFORE dropping `commits` (whose `pending.syncs.cached`
-        // may still hold `Arc<F>` references to those raw files) so `Shared::closed` sees
-        // `unlinked == true` and discards dirty `PageCache` pages without writing them to disk
-        // (board 16815).
-        let raw = self.state()?.segments.raw(last);
-        self.remove_raw(raw);
-        drop(commits);
-        self.let_logs_go(logs);
-        Ok(true)
     }
 
     /// cladefs: whether this local cell has entered a permanent failed state (`state.fail()`,

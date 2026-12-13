@@ -62,6 +62,11 @@ pub struct Held {
     /// so `Shared::opened` replays strictly that epoch's entries. `None` whenever a foreign take
     /// intervened, the head was `Fsync::Wal` / WAL-attached, or no recovery epochs were supplied.
     pub ordered_recovery_origin: Option<u64>,
+    /// The cell's `Fsync` level recorded on `<C>head` BEFORE [`take`] replaced it (boards 17308).
+    /// Lets `Shared::opened` distinguish an already-`Fsync::Wal` cell reopening with
+    /// `head.wal == None` (pre-CAS crash or post-`force_drop_wal` — must discard stale local WAL)
+    /// from an in-place `Ordered -> Fsync::Wal` upgrade.
+    pub prior_level: Option<layout::Fsync>,
 }
 
 /// cladefs: the keys of `cell`'s epochs, as its head object says (doc-33, Keys): format 38's flat
@@ -151,6 +156,7 @@ impl Read {
                 #[cfg(feature = "full")]
                 opens_later: false,
                 ordered_recovery_origin: None,
+                prior_level: None,
             }),
             _ => None,
         })
@@ -729,10 +735,18 @@ pub async fn take(
         match write(bucket, cell, &found, next).await {
             Ok(held) => {
                 #[cfg(feature = "full")]
-                let held =
-                    Held { opens_later, ordered_recovery_origin: matched_ordered_origin, ..held };
+                let held = Held {
+                    opens_later,
+                    ordered_recovery_origin: matched_ordered_origin,
+                    prior_level: head.level,
+                    ..held
+                };
                 #[cfg(not(feature = "full"))]
-                let held = Held { ordered_recovery_origin: matched_ordered_origin, ..held };
+                let held = Held {
+                    ordered_recovery_origin: matched_ordered_origin,
+                    prior_level: head.level,
+                    ..held
+                };
                 return Ok(held);
             }
             Err(Unwritten::Changed) => found = read(bucket, cell).await?,
@@ -858,6 +872,7 @@ async fn write(
         #[cfg(feature = "full")]
         opens_later: false,
         ordered_recovery_origin: None,
+        prior_level: None,
     })
 }
 
@@ -918,6 +933,7 @@ pub(crate) async fn birth(
             #[cfg(feature = "full")]
             opens_later: false,
             ordered_recovery_origin: None,
+            prior_level: None,
         }),
         Created::Exists(_) => Err(Unwritten::Changed),
     }

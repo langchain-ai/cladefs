@@ -197,7 +197,6 @@ pub(super) fn governed_bytes_on(daemon: &Daemon) -> u64 {
     let fetch_mem = cladefs_core::bucket::memory_on(&daemon.host);
     daemon.host.slabs().arenas_bytes()
         + held_parts_on(daemon).bytes()
-        + local_cell::hot_budget::hot_bytes_on(daemon.host.local())
         + fetch_mem.recent_bytes()
         + fetch_mem.tails_bytes()
         + daemon.host.local().pages().bytes()
@@ -246,7 +245,6 @@ fn trim_derived_caches(daemon: &Daemon, allowance: u64) {
     // FUSE page cache (board 12313). Without FUSE cells, `ExtentCache` holds unpacked extents for
     // VMs, so keep `PartMemory` bounded to `RECENT.min(room)`.
     let fetch_mem = cladefs_core::bucket::memory_on(&daemon.host);
-    let room = room.saturating_sub(local_cell::hot_budget::hot_bytes_on(daemon.host.local()));
     let recent_limit = recent_limit_for(room, false);
     fetch_mem.size_recent_to(recent_limit);
     let room = room.saturating_sub(fetch_mem.recent_bytes());

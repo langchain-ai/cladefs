@@ -3072,6 +3072,7 @@ pub(super) mod target {
         let _pool_reserved = if token.is_none()
             && let Some(pool) = daemon.disk_pool()
         {
+            daemon.yield_wal_drainer(child).await;
             Some(pool.reserve_cell(child).map_err(|_| {
                 Status::already_exists(format!("cell {child} is being created on this host"))
             })?)

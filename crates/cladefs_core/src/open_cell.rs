@@ -632,6 +632,12 @@ impl OpenCell {
         }
         if let Err(err) = self.local.close().await {
             log::error!("cladefs: closing an extent store: {err:#}");
+            if self.host.local().wal_draining() {
+                self.host.local().record_wal_drain_failure(format!(
+                    "closing extent store for cell {} failed: {err:#}",
+                    self.cell()
+                ));
+            }
         }
         if self.is_ephemeral() {
             // Reclaim what is free now. No caller needs the reclaimed count.
@@ -1782,21 +1788,8 @@ impl OpenCell {
         self.local.wait_framed().await.map_err(errno)
     }
 
-    /// Makes the commits ordered so far durable on the host: through the host-shared POSIX WAL
-    /// when this cell uses one (group-committed; attaching `<C>head.wal` iff `Fsync::Wal`), or
-    /// through the legacy per-cell local log for ephemeral/standalone/pre-v7 cells.
+    /// Makes the commits ordered so far durable on the host's local disk (`cell_dir`).
     pub async fn flush(&self) -> Result<()> {
-        if let Some(uploader) = self.uploader.as_ref()
-            && uploader.uses_posix_wal()
-        {
-            self.local.settle_deferred().await.map_err(errno)?;
-            let epoch = self.local.last_commit().map_err(errno)?;
-            return if uploader.waits_for_wal() {
-                uploader.make_wal_durable(epoch).await.map_err(upload_errno)
-            } else {
-                uploader.sync_ordered_wal(epoch).await.map_err(upload_errno)
-            };
-        }
         self.local.flush().await.map_err(errno)
     }
 
@@ -1849,41 +1842,27 @@ impl OpenCell {
         self.within_lag().await
     }
 
-    /// Returns whether guest `fsync` commits on this open cell wait for the host-shared POSIX WAL
-    /// (`Fsync::Wal`, board 16717) rather than completing asynchronously as `Ordered`.
+    /// Returns whether guest `fsync` commits on this open cell wait for durable EBS/PVC local
+    /// flush + `Record::wal` volume attachment (`Fsync::Wal`, boards 16717, 17308) rather than
+    /// completing asynchronously as `Ordered`.
     pub fn waits_for_wal(&self) -> bool {
         self.uploader.as_ref().is_some_and(|uploader| uploader.waits_for_wal())
     }
 
-    /// Returns whether local durability for this open cell routes through the host-shared POSIX
-    /// WAL (both `Fsync::Wal` synchronously and `Fsync::Ordered` asynchronously via background
-    /// group commit).
-    pub fn uses_posix_wal(&self) -> bool {
-        self.uploader.as_ref().is_some_and(|uploader| uploader.uses_posix_wal())
-    }
-
-    /// Returns the POSIX WAL UUIDv7 currently recorded on this cell's bucket head, if any.
+    /// Returns the durable volume UUIDv7 currently recorded on this cell's bucket head, if any.
     pub fn wal_id(&self) -> Option<[u8; 16]> {
         self.uploader.as_ref().and_then(|uploader| uploader.wal_id())
     }
 
     /// Makes the commits ordered so far uploaded, if the open cell has an uploader; local, if not.
     async fn make_uploaded(&self) -> Result<()> {
+        let epoch = self.make_local().await?;
         match self.uploader.as_ref() {
-            Some(uploader) if uploader.uses_posix_wal() => {
-                let epoch = self.local.last_commit().map_err(errno)?;
-                let uploaded = uploader.uploaded(epoch);
-                upload_wait(epoch).run_async(uploaded).await.map_err(upload_errno)
-            }
             Some(uploader) => {
-                let epoch = self.make_local().await?;
                 let uploaded = uploader.uploaded(epoch);
                 upload_wait(epoch).run_async(uploaded).await.map_err(upload_errno)
             }
-            None => {
-                self.make_local().await?;
-                Ok(())
-            }
+            None => Ok(()),
         }
     }
 
@@ -1926,6 +1905,14 @@ impl OpenCell {
         }
     }
 
+    /// Updates the idle grace window for background `<C>head.wal = None` detachment when a
+    /// foreground open adopts a drainer-parked cell (Medium #20).
+    pub fn set_wal_detach_idle(&self, idle: Option<std::time::Duration>) {
+        if let Some(uploader) = &self.uploader {
+            uploader.set_wal_detach_idle(idle);
+        }
+    }
+
     /// cladefs: what the open cell's uploader has done, and has left to do, if it has one
     /// (TASK-50.5).
     pub fn upload_status(&self) -> Result<Option<local_cell::upload::UploadStatus>> {
@@ -1940,6 +1927,19 @@ impl OpenCell {
             return Err(Errno::ENOTSUP);
         }
         self.make_uploaded().await
+    }
+
+    /// Returns a `'static` future resolving once all currently committed epochs are acknowledged in
+    /// the bucket, without retaining a strong reference to `OpenCell` (so the `OpenCell` can be
+    /// parked in `Kept` and adopted in-place by a foreground writer while a background drainer
+    /// waits for cold upload completion; board 17273).
+    pub fn wait_uploaded_future(&self) -> Result<futures::future::BoxFuture<'static, Result<()>>> {
+        let uploader = self.uploader.as_ref().ok_or(Errno::ENOTSUP)?;
+        let epoch = self.local.last_commit().map_err(errno)?;
+        let uploaded = uploader.uploaded(epoch);
+        Ok(Box::pin(
+            async move { upload_wait(epoch).run_async(uploaded).await.map_err(upload_errno) },
+        ))
     }
 
     /// Writes `slices` at offset 0 of `extent` and immediately commits `root` (and optional
@@ -2003,9 +2003,8 @@ impl OpenCell {
                     if let Some(uploader) = self.uploader.as_ref()
                         && uploader.waits_for_wal()
                     {
-                        let hint = res.exact_plaintext.then_some((extent, slices));
                         upload_wait(res.epoch)
-                            .run_async(uploader.make_wal_durable_with_hint(res.epoch, hint))
+                            .run_async(uploader.make_wal_durable(res.epoch))
                             .await
                             .map_err(upload_errno)?;
                     }
@@ -2028,27 +2027,15 @@ impl OpenCell {
         res.map_err(|e| (phase, e))
     }
 
-    /// Whether commits ordered are not yet durable on the host (local disk or POSIX WAL): waiting
-    /// for [`OpenCell::flush`], or taken by a flush in flight, which it waits for.
+    /// Whether commits ordered are not yet durable on local disk: waiting for
+    /// [`OpenCell::flush`], or taken by a flush in flight, which it waits for.
     pub fn flush_pending(&self) -> bool {
-        if self.uses_posix_wal() {
-            self.local.durable_pending()
-        } else {
-            self.local.flush_pending()
-        }
+        self.local.flush_pending()
     }
 
     /// Whether periodic background local flushing (`flush_behind`) still has work for this cell.
-    /// Commits already durable (or currently mid-append within `grace`) on the host-shared POSIX
-    /// WAL do not need periodic open-segment `fdatasync`s while the open segment is still filling.
-    pub fn background_flush_pending(&self, grace: std::time::Duration) -> bool {
-        if self.waits_for_wal() {
-            self.local.background_flush_pending_wal(grace)
-        } else if self.uses_posix_wal() {
-            self.local.durable_pending()
-        } else {
-            self.local.flush_pending()
-        }
+    pub fn background_flush_pending(&self, _grace: std::time::Duration) -> bool {
+        self.local.flush_pending()
     }
 
     /// cladefs: a listener told once a commit is ordered after it was made
