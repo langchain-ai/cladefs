@@ -6,7 +6,7 @@
 //! the extent device's window is a pmem device's memory, the memory backend's, which serves it from
 //! the cell's image, and the guest's virtio-extent driver makes a disk of it, `/dev/vext0`.
 //!
-//! Both cases reset a writer and boot a reader on the same cell. The sparse case probes
+//! All cases reset a writer and boot a reader on the same cell. The sparse cases probe
 //! raw disk offsets directly (sparse.rs). The ext4 case also exercises journal replay:
 //!
 //! 1. `write`: makes ext4 on the disk (discarding it whole), mounts it `-o dax`, writes a file with
@@ -27,6 +27,8 @@ mod sparse;
 pub enum TestDaxDisk {
     Ext4,
     Sparse,
+    /// Compare the same set of sparse I/Os on different window sizes and kernels.
+    Profile(u64),
 }
 
 impl TestDaxDisk {
@@ -34,6 +36,7 @@ impl TestDaxDisk {
         match self {
             Self::Ext4 => 256 << 20,
             Self::Sparse => 64 << 30,
+            Self::Profile(window) => *window,
         }
     }
 }
@@ -128,7 +131,7 @@ RUN apk add --no-cache e2fsprogs util-linux
 mod guest {
     use super::*;
     use crate::Test;
-    use crate::guest_dax::is_dax;
+    use crate::guest_dax::{disk_window, is_dax};
     use nix::libc;
     use std::ffi::CString;
     use std::fs;
@@ -319,8 +322,10 @@ mod guest {
                 "the disk's size"
             );
             let role = std::env::var(ROLE).expect("the VM's role");
-            if matches!(*self, TestDaxDisk::Sparse) {
-                return sparse::exercise(DEVICE, self.window(), &role);
+            match *self {
+                TestDaxDisk::Sparse => return sparse::exercise(DEVICE, self.window(), &role),
+                TestDaxDisk::Profile(window) => return sparse::profile(DEVICE, window, &role),
+                TestDaxDisk::Ext4 => {}
             }
             fs::create_dir_all(MNT).unwrap();
             match role.as_str() {
@@ -332,8 +337,17 @@ mod guest {
                     file.sync_all().unwrap();
                     drop(file);
                     assert!(is_dax(WRITTEN), "{WRITTEN} isn't DAX");
+                    assert_eq!(
+                        disk_window(self.window()).made,
+                        0,
+                        "ext4 writes built struct pages"
+                    );
                     write_mapped(&pattern(0xa5));
                     assert!(is_dax(MAPPED), "{MAPPED} isn't DAX");
+                    assert!(
+                        disk_window(self.window()).made > 0,
+                        "no DAX fault on a shared mapping"
+                    );
                     let small = small_fsyncs();
                     // Pre-allocate `WHERE` before trimming so noting the trimmed ranges overwrites
                     // its existing block in place and can't reuse a trimmed block.
@@ -372,6 +386,7 @@ mod guest {
                         "{SMALL}"
                     );
                     assert!(is_dax(WRITTEN) && is_dax(MAPPED), "the files, mounted again, DAX");
+                    assert_eq!(disk_window(self.window()).made, 0, "ext4 reads built struct pages");
                     let noted = fs::read_to_string(WHERE).unwrap();
                     assert!(!noted.is_empty(), "no trimmed blocks noted");
                     for line in noted.lines() {

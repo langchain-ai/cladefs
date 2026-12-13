@@ -5,6 +5,7 @@
 //! Direct block I/O on a window much larger than guest RAM. No filesystem can
 //! relocate these writes, and no guest page cache can satisfy the reads.
 
+use crate::guest_dax::disk_window;
 use nix::libc;
 use std::fs::{self, File};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
@@ -23,17 +24,44 @@ fn check_page(disk: &File, at: u64, expected: u8) {
     }
 }
 
-/// Number of window bytes with struct pages, not the size of the metadata.
-fn made(window: u64) -> u64 {
-    let stats = fs::read_to_string("/sys/block/vext0/device/window").unwrap();
-    let field = |key| {
-        stats.lines().find_map(|line| line.strip_prefix(key)).unwrap().parse::<u64>().unwrap()
+/// Measure a fixed 64 sparse pages in separate sections, regardless of capacity.
+/// The same agent runs against a baseline kernel that still builds struct pages.
+pub(super) fn profile(device: &str, window: u64, role: &str) {
+    // Keep both zero guards in the same section even at an aligned boundary.
+    let offsets: Vec<_> = (0..64).map(|i| i * (window / 64) + PAGE as u64).collect();
+    let (disk, writing) = open(device, role);
+    let free_kib = || {
+        let info = fs::read_to_string("/proc/meminfo").unwrap();
+        let free = info.lines().find_map(|line| line.strip_prefix("MemFree:")).unwrap();
+        free.split_whitespace().next().unwrap().parse::<u64>().unwrap()
     };
-    assert_eq!(field("len "), window);
-    field("made ")
+    let flushes = || {
+        let stats = fs::read_to_string("/sys/block/vext0/flushes").unwrap();
+        let (count, ns) = stats.trim().split_once(' ').unwrap();
+        (count.parse::<u64>().unwrap(), ns.parse::<u64>().unwrap())
+    };
+    let (count, ns) = flushes();
+    let before = disk_window(window);
+    let free_before = free_kib();
+    let start = std::time::Instant::now();
+    probe(&disk, window, &offsets, writing);
+    let elapsed = start.elapsed().as_nanos();
+    let free_after = free_kib();
+    let after = disk_window(window);
+    let (after_count, after_ns) = flushes();
+    crate::guest_init::complain_out(&format!(
+        "dax-profile window={window} role={role} free_before_kib={free_before} free_after_kib={free_after} \
+         made_before={} made_after={} make_ns={} elapsed_ns={elapsed} flushes={} flush_ns={}",
+        before.made,
+        after.made,
+        after.made_ns - before.made_ns,
+        after_count - count,
+        after_ns - ns,
+    ));
+    finish(writing);
 }
 
-pub(super) fn exercise(device: &str, window: u64, role: &str) {
+fn open(device: &str, role: &str) -> (File, bool) {
     let writing = match role {
         "write" => true,
         "read" => false,
@@ -45,6 +73,11 @@ pub(super) fn exercise(device: &str, window: u64, role: &str) {
         .custom_flags(libc::O_DIRECT)
         .open(device)
         .unwrap();
+    (disk, writing)
+}
+
+pub(super) fn exercise(device: &str, window: u64, role: &str) {
+    let (disk, writing) = open(device, role);
     let page = PAGE as u64;
     // Give each side of every boundary a different value, including pages
     // with identical low 32 bits. Leave a zero guard on either side.
@@ -52,27 +85,32 @@ pub(super) fn exercise(device: &str, window: u64, role: &str) {
     for boundary in [64 * page, 2 << 20, 64 * 64 * page, SECTION, 1 << 32, window / 2] {
         offsets.extend([boundary - page, boundary]);
     }
-    let before = made(window);
-    assert!(before <= 2 * SECTION, "eager mapping at boot: {before} bytes");
+    assert_eq!(disk_window(window).made, 0, "eager mapping at boot");
+    probe(&disk, window, &offsets, writing);
+    assert_eq!(disk_window(window).made, 0, "block I/O built struct pages");
+    finish(writing);
+}
+
+fn probe(disk: &File, window: u64, offsets: &[u64], writing: bool) {
+    let page = PAGE as u64;
     if writing {
         for (i, &at) in offsets.iter().enumerate() {
-            check_page(&disk, at, 0);
+            check_page(disk, at, 0);
             disk.write_all_at(&Page([i as u8 + 1; PAGE]).0, at).unwrap();
         }
         disk.sync_all().unwrap();
     }
     for (i, &at) in offsets.iter().enumerate().rev() {
-        check_page(&disk, at, i as u8 + 1);
+        check_page(disk, at, i as u8 + 1);
         for guard in [at.checked_sub(page), at.checked_add(page)].into_iter().flatten() {
             if guard < window && !offsets.contains(&guard) {
-                check_page(&disk, guard, 0);
+                check_page(disk, guard, 0);
             }
         }
     }
-    // Aligned probes touch at most two sections per boundary, plus both ends.
-    // An implementation that needs no struct pages for these copies also passes.
-    let after = made(window);
-    assert!(after <= before + offsets.len() as u64 * SECTION, "sparse I/O mapped {after} bytes");
+}
+
+fn finish(writing: bool) {
     if writing {
         crate::guest_init::say_out("WRITTEN");
         crate::guest_init::crash();

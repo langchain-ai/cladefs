@@ -179,7 +179,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
 mod guest {
     use super::*;
     use crate::Test;
-    use crate::guest_dax::is_dax;
+    use crate::guest_dax::{disk_window, is_dax};
     use nix::libc;
     use std::ffi::CString;
     use std::fs;
@@ -328,6 +328,7 @@ mod guest {
                     // Write more data than the original 320 MiB disk could ever hold.
                     write_file(SECOND, SECOND_LEN, 0x77);
                     assert!(is_dax(SECOND), "{SECOND} must be DAX");
+                    assert_eq!(disk_window(WINDOW).made, 0, "XFS writes built struct pages");
 
                     // Clone `FIRST` after online `xfs_growfs` and mix mapped and positional
                     // writes while the two files still share extents.
@@ -351,6 +352,7 @@ mod guest {
                         );
                         assert!(is_dax(FIRST_CLONE), "{FIRST_CLONE} must be DAX");
                         coherence::exercise(&dst);
+                        assert!(disk_window(WINDOW).made > 0, "no DAX fault on a shared mapping");
                     }
                     verify_file(FIRST, FIRST_LEN, SOURCE_SEED);
                     umount();
@@ -367,6 +369,7 @@ mod guest {
                     verify_file(FIRST, FIRST_LEN, SOURCE_SEED);
                     verify_file(SECOND, SECOND_LEN, 0x77);
                     coherence::verify(&fs::File::open(FIRST_CLONE).unwrap());
+                    assert_eq!(disk_window(WINDOW).made, 0, "XFS reads built struct pages");
                     umount();
                     println!("OK");
                 }

@@ -5,10 +5,8 @@
  * F_DISK, board 14870), as a disk: a gendisk over the window, which stock filesystems (ext4, XFS)
  * mount, with -o dax too, the window's dax_device its DAX host.
  *
- * The window is the disk, so the bios' bytes and DAX's are one memory: a read copies from the
- * window, a write into it, as pmem.c's do, through dax_direct_access, which makes the struct pages
- * of the window's parts as they are first reached (driver.c, TASK-92.8), rather than all of them
- * as the disk is added, which pmem.c's would. The host serves the window from the cell's image as
+ * Bios and filesystem DAX share the same memory. Bios ask dax_direct_access only for a kernel
+ * address, so window.c serves them without making struct pages. The host serves the image as
  * the guest touches it, and copies a page on the guest's first store to it, into a private page.
  *
  * A flush is a COMMIT: the host writes the window's private pages into the cell's image, and
@@ -414,7 +412,7 @@ static int vext_disk_discard(struct vext_disk *vd, u64 offset, u64 len)
 
 /*
  * Copies `bvec`, at the disk's byte `offset`, into the window (`write`) or out of it: 0, or a
- * -errno. Its struct pages are made first, if its part has none, which may sleep.
+ * -errno. Hold the DAX read lock across the copy so the mapping stays live.
  */
 static int vext_disk_copy(struct vext_disk *vd, struct bio_vec *bvec, u64 offset, bool write,
 			  bool mark_dirty)

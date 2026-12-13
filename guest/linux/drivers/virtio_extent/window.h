@@ -12,8 +12,10 @@ struct virtio_device;
 struct vext_window {
 	phys_addr_t phys;
 	u64 len;
-	/* Its memory, mapped in the kernel, where each part's making maps it (the direct map). */
-	void *kaddr;
+	/* Stable write-back mapping for kernel copies on F_DISK only. */
+	void *copy_addr;
+	/* Direct map, valid only for parts with struct pages. */
+	void *direct_addr;
 	struct dax_device *dax;
 	/* Attached F_DISK instance for dirty tracking from dax_operations->flush, or NULL. */
 	struct vext_disk __rcu *disk;

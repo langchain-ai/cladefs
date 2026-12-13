@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
 // Copyright 2026 The cladefs Authors.
 /*
- * A disk byte has the same offset in its DAX window. Both block I/O and filesystem DAX
- * reach the window through direct_access. Build the direct map and struct pages one
- * memory section at a time on first access (TASK-92.8). Each section stays mapped until
- * the DAX device is dead. A part at either end may cover less than a full section.
+ * A disk byte has the same offset in both mappings of its DAX window. Kernel copies use
+ * a write-back mapping of the whole disk. Filesystem DAX faults need struct pages, so
+ * build those and the direct map one memory section at a time (TASK-92.8). Both mappings
+ * stay valid until the DAX device is dead, even if a fault races a copy of the same page.
  */
 
 #include <linux/bitmap.h>
@@ -44,7 +44,7 @@ static int vext_window_make_part(struct vext_window *window, unsigned int part)
 	memalloc_nofs_restore(nofs);
 	if (IS_ERR(kaddr))
 		return PTR_ERR(kaddr);
-	WARN_ON_ONCE(kaddr != window->kaddr + (pgmap->range.start - window->phys));
+	WARN_ON_ONCE(kaddr != window->direct_addr + (pgmap->range.start - window->phys));
 	atomic64_add(range_len(&pgmap->range), &window->made);
 	atomic64_add(ktime_get_ns() - start, &window->made_ns);
 	/* Pairs with vext_window_make's test_bit_acquire: a part seen made has its pages. */
@@ -74,32 +74,50 @@ static int vext_window_make(struct vext_window *window, u64 offset, u64 len)
 	return err;
 }
 
-/* Translate a flush address back to the same disk offset used by direct_access. */
+/*
+ * dax_copy_from_iter flushes its copy address. Writeback of a DAX entry flushes
+ * page_address(), in the direct map. Unsigned subtraction rejects addresses
+ * below each base too, without comparing pointers into unrelated mappings.
+ */
 static bool vext_window_offset(const struct vext_window *window, const void *addr, u64 *offset)
 {
-	if (addr < window->kaddr)
-		return false;
-	*offset = (const char *)addr - (const char *)window->kaddr;
-	return *offset <= window->len;
+	if (window->copy_addr) {
+		*offset = (unsigned long)addr - (unsigned long)window->copy_addr;
+		if (*offset < window->len)
+			return true;
+	}
+	*offset = (unsigned long)addr - (unsigned long)window->direct_addr;
+	return *offset < window->len;
 }
 
-/* Both kernel copies and filesystem DAX faults need the direct map today. */
+/* A PFN request must have struct pages ready before fs/dax.c installs its entry. */
 static long vext_dax_direct_access(struct dax_device *dax_dev, pgoff_t pgoff, long nr_pages,
 				   enum dax_access_mode mode, void **kaddr, unsigned long *pfn)
 {
 	struct vext_window *window = dax_get_private(dax_dev);
-	phys_addr_t offset = PFN_PHYS(pgoff);
-	long pages = min_t(long, nr_pages, window->len / PAGE_SIZE - pgoff);
+	unsigned long capacity = PHYS_PFN(window->len);
+	phys_addr_t offset;
+	long pages;
 	int err;
 
-	might_sleep();
+	if (pgoff >= capacity)
+		return -ERANGE;
+	pages = min_t(long, nr_pages, capacity - pgoff);
 	if (pages <= 0)
 		return pages;
+	offset = PFN_PHYS(pgoff);
+	if (!pfn && window->copy_addr) {
+		if (kaddr)
+			*kaddr = window->copy_addr + offset;
+		return pages;
+	}
+
+	might_sleep();
 	err = vext_window_make(window, offset, PFN_PHYS(pages));
 	if (err)
 		return err;
 	if (kaddr)
-		*kaddr = window->kaddr + offset;
+		*kaddr = window->direct_addr + offset;
 	if (pfn)
 		*pfn = PHYS_PFN(window->phys + offset);
 	return pages;
@@ -112,6 +130,8 @@ static int vext_dax_zero_page_range(struct dax_device *dax_dev, pgoff_t pgoff, s
 
 	if (rc < 0)
 		return dax_mem2blk_err(rc);
+	if (rc != nr_pages)
+		return -EIO;
 	memset(kaddr, 0, nr_pages << PAGE_SHIFT);
 	dax_flush(dax_dev, kaddr, nr_pages << PAGE_SHIFT);
 	return 0;
@@ -171,7 +191,7 @@ static int vext_map_window_dax(struct device *dev, struct vext_window *window,
 	window->phys = region->addr;
 	window->len = region->len;
 	/* Where memremap_pages maps each part of a pgmap of FS_DAX's. */
-	window->kaddr = __va(region->addr);
+	window->direct_addr = __va(region->addr);
 	window->nid = dev_to_node(dev);
 	window->nr_parts = vext_window_part(window, region->len - 1) + 1;
 	window->parts = devm_kcalloc(dev, window->nr_parts, sizeof(*window->parts), GFP_KERNEL);
@@ -241,8 +261,19 @@ int vext_map_window(struct virtio_device *vdev, struct vext_window *window)
 			", as virtio_pmem's: is it on the command line (virtio_extent.windows)?" : "");
 		return -EBUSY;
 	}
+	if (virtio_has_feature(vdev, VIRTIO_EXTENT_F_DISK)) {
+		/*
+		 * Match the direct map's cache type. Register this first so devres
+		 * kills the DAX device and removes its parts before unmapping it.
+		 */
+		window->copy_addr = devm_memremap(&vdev->dev, region.addr, region.len,
+						  MEMREMAP_WB);
+		if (IS_ERR(window->copy_addr))
+			return dev_err_probe(&vdev->dev, PTR_ERR(window->copy_addr),
+					     "cannot map the disk window write-back\n");
+	}
 	err = vext_map_window_dax(&vdev->dev, window, &region);
-	if (!err && virtio_has_feature(vdev, VIRTIO_EXTENT_F_DISK))
+	if (!err && window->copy_addr)
 		dax_write_cache(window->dax, true);
 	return err;
 }

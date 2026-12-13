@@ -2,12 +2,29 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Guest helpers shared by DAX disk tests: `STATX_ATTR_DAX` check and host vsock coordination.
+//! Guest helpers shared by DAX disk tests.
 
 use nix::libc;
 use std::ffi::CString;
 use std::fs;
 use std::os::fd::AsRawFd;
+
+/// The driver's counters cover bytes of the disk with struct pages and the
+/// time spent creating them. `made` is not the size of the metadata itself.
+#[derive(Debug)]
+pub(crate) struct DiskWindow {
+    pub made: u64,
+    pub made_ns: u64,
+}
+
+pub(crate) fn disk_window(len: u64) -> DiskWindow {
+    let stats = fs::read_to_string("/sys/block/vext0/device/window").unwrap();
+    let field = |key| {
+        stats.lines().find_map(|line| line.strip_prefix(key)).unwrap().parse::<u64>().unwrap()
+    };
+    assert_eq!(field("len "), len);
+    DiskWindow { made: field("made "), made_ns: field("made_ns ") }
+}
 
 /// Whether the kernel accesses `path` through the DAX window: STATX_ATTR_DAX.
 pub fn is_dax(path: &str) -> bool {
