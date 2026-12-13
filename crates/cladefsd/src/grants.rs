@@ -48,7 +48,9 @@ impl Drop for AcceptThreadLock {
                 // Thread spawn failed before `grant_many` recorded the grant: clean up the newly
                 // bound socket and sidecar while holding `flock(LOCK_EX)`.
                 let _ = remove_file_if_present(&self.socket);
+                // Remove the temporary socket binding on teardown. It may already be gone.
                 let _ = remove_file_if_present(&state.pin_path);
+                // Remove the temporary socket binding on teardown. It may already be gone.
                 let _ = remove_dir_if_present(&state.lock_dir);
                 drop(state.lock.take());
             } else if !state.taken_by_revoke {

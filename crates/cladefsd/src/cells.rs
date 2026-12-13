@@ -213,6 +213,7 @@ pub(super) async fn blocking<T: Send + 'static>(
 async fn blocking_detailed<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, CellError> + Send + 'static,
 ) -> Result<T, CellError> {
+    // Convert task failure into an error for the caller below.
     crate::run::off_the_runtime(work).await.unwrap_or_else(|err| {
         log::error!("cladefsd: a cell's blocking work: {err}");
         Err(CellError { errno: Errno::EIO, reason: Some(err.to_string()) })
@@ -297,6 +298,7 @@ impl Here {
             }
         }
         let mut guard = CloseIfDropped { daemon: Arc::clone(daemon), task: Some(opened) };
+        // Convert task failure into an error for the caller below.
         let res = guard.task.as_mut().expect("open task present").await.unwrap_or_else(|err| {
             log::error!("cladefsd: opening cell task: {err}");
             Err(CellError { errno: Errno::EIO, reason: Some(err.to_string()) })
@@ -857,16 +859,24 @@ async fn held_deleted(
     // retire our holder's bucket head directly while reachable.
     let check_host = daemon.host.clone();
     let check_path = path.to_owned();
-    let still_unmade = blocking(move || unmade_on(&check_host, &check_path)).await.unwrap_or(false);
-    if still_unmade {
-        if let Err(err) = remove_unmade_bucket_cell(daemon, path).await {
-            log::warn!(
-                "cladefsd: deleting failed fork at {} after marker failure (preserving unmade \
-                 state for retry): {err}",
-                path.display()
-            );
+    match blocking(move || unmade_on(&check_host, &check_path)).await {
+        Ok(true) => {
+            if let Err(err) = remove_unmade_bucket_cell(daemon, path).await {
+                log::warn!(
+                    "cladefsd: deleting failed fork at {} after marker failure (preserving unmade \
+                     state for retry): {err}",
+                    path.display()
+                );
+            }
+            return;
         }
-        return;
+        Ok(false) => {}
+        // A read failure authorizes no local removal. The in-memory expected head and the
+        // holder token still fence bucket retirement, even if no marker remains for a retry.
+        Err(err) => log::warn!(
+            "cladefsd: cannot verify failed fork marker at {}: {err}. Retiring only the expected head",
+            path.display()
+        ),
     }
     let bucket_res = bucket_of(daemon, path).await;
     let info_path = path.to_owned();
@@ -1707,6 +1717,7 @@ async fn inspect_closed(
         .await
         .map_err(|err| err.errno)
     })));
+    // Convert task failure into an error for the caller below.
     task.await.unwrap_or_else(|err| {
         log::error!("cladefsd: inspecting closed cell task: {err}");
         Err(Errno::EIO)
@@ -2131,6 +2142,7 @@ pub(super) async fn cleanup_staged_cell(daemon: &Arc<Daemon>, staged: &Path) {
     }
     let local = Arc::clone(daemon.host.local());
     let staged = staged.to_owned();
+    // Discard scratch files after the operation. They are never published.
     let _ = blocking(move || {
         discard_staged(&local, &staged);
         Ok(())
@@ -3129,6 +3141,7 @@ pub(super) async fn sync(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), Errn
     if let Some(open_cell) = open_by_connection(daemon, &path) {
         let synced = cladefs_core::caller::until_gone(uploaded_and_detach(&open_cell))
             .await
+            // Channel loss is returned as a connection failure.
             .unwrap_or(Err(Errno::ECONNABORTED));
         if let Err(err) = release_or_behind(daemon, open_cell).await {
             return Err(err);
@@ -3243,6 +3256,7 @@ async fn unuploadable(daemon: &Arc<Daemon>, cell: CellId, errno: Errno) -> bool 
             let Ok(bucket) = daemon_bucket_on(daemon) else { return false };
             match bucket_cell::head::get(&*bucket, cell).await {
                 Ok(head) => head.is_some_and(|head| head.shredded || head.deleted()),
+                // An inconclusive check keeps the work pending for retry.
                 Err(_) => false,
             }
         }
@@ -3516,6 +3530,7 @@ async fn remove_locked_or_retry(
     match first {
         Ok(CleanupStep::Removed) => finish_removed_cell_bookkeeping(daemon, path, cell),
         Ok(CleanupStep::GoneOrReplaced) => {}
+        // An inconclusive check keeps the work pending for retry.
         Ok(CleanupStep::Retry) | Err(_) => {
             remove_tombstoned_dir_with_retry(daemon, path, orig_inode, cell).await;
         }
@@ -3584,6 +3599,7 @@ async fn remove_tombstoned_dir_with_retry(
                 return;
             }
             Ok(CleanupStep::GoneOrReplaced) => return,
+            // An inconclusive check keeps the work pending for retry.
             Ok(CleanupStep::Retry) | Err(_) => {}
         }
         tokio::time::sleep(pause).await;
@@ -3767,10 +3783,12 @@ async fn unborn_ended_behind<G: Send + 'static>(
         let locked = match locked_res {
             Ok(Some(locked)) => locked,
             Ok(None) => {
+                // A closed channel means the receiver has gone.
                 let _ = tx.send(Ok(UnbornDelete::NotUnborn(guards)));
                 return;
             }
             Err(errno) => {
+                // A closed channel means the receiver has gone.
                 let _ = tx.send(Err(CellError::from(errno)));
                 return;
             }
@@ -3779,6 +3797,7 @@ async fn unborn_ended_behind<G: Send + 'static>(
         let orig_inode = locked.dir_id();
         if meta.version.is_some() {
             drop(locked);
+            // A closed channel means the receiver has gone.
             let _ = tx.send(Ok(UnbornDelete::NotUnborn(guards)));
             return;
         }
@@ -3788,6 +3807,7 @@ async fn unborn_ended_behind<G: Send + 'static>(
                 Ok(keeping) => keeping.token,
                 Err(err) => {
                     drop(locked);
+                    // A closed channel means the receiver has gone.
                     let _ = tx.send(Err(error_of(
                         format_args!("deleting {}", path_bg.display()),
                         err.into(),
@@ -3807,11 +3827,13 @@ async fn unborn_ended_behind<G: Send + 'static>(
             Ok(Some(given_up)) => given_up,
             Ok(None) => {
                 drop(locked);
+                // A closed channel means the receiver has gone.
                 let _ = tx.send(Ok(UnbornDelete::NotUnborn(guards)));
                 return;
             }
             Err(()) => {
                 drop(locked);
+                // A closed channel means the receiver has gone.
                 let _ = tx.send(Err(Errno::ESTALE.into()));
                 return;
             }
@@ -3841,6 +3863,7 @@ async fn unborn_ended_behind<G: Send + 'static>(
                 given_up.restore(daemon_bg.host.local());
                 drop(locked);
                 drop(guards);
+                // A closed channel means the receiver has gone.
                 let _ = tx.send(Err(err));
                 return;
             }
@@ -3866,6 +3889,7 @@ async fn unborn_ended_behind<G: Send + 'static>(
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .remove(&key_bg);
                 drop(guards);
+                // A closed channel means the receiver has gone.
                 let _ = tx.send(Ok(UnbornDelete::Handled));
                 false
             }
@@ -3879,6 +3903,7 @@ async fn unborn_ended_behind<G: Send + 'static>(
                 };
                 drop(pending_guard);
                 drop(guards);
+                // A closed channel means the receiver has gone.
                 let _ = tx.send(Err(CellError::from(errno)));
                 return;
             }
@@ -3899,6 +3924,7 @@ async fn unborn_ended_behind<G: Send + 'static>(
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .remove(&key_bg);
                 drop(guards);
+                // A closed channel means the receiver has gone.
                 let _ = tx.send(Err(CellError::from(Errno::EIO)));
                 true
             }
@@ -3906,6 +3932,7 @@ async fn unborn_ended_behind<G: Send + 'static>(
                 given_up.restore(daemon_bg.host.local());
                 drop(pending_guard);
                 drop(guards);
+                // A closed channel means the receiver has gone.
                 let _ = tx.send(Err(CellError::from(errno)));
                 return;
             }
@@ -4773,7 +4800,9 @@ async fn check_ephemeral_owned(
                 Err(Errno::EIO)
             }
         },
+        // host_on returns ENOTSUP only when no ephemeral journal is configured.
         Err(_) if unmade => Ok(true),
+        // host_on returns ENOTSUP only when no ephemeral journal is configured.
         Err(_) => {
             if is_forked().await? {
                 Err(Errno::EBUSY)
@@ -4950,6 +4979,7 @@ impl Charged {
         Self {
             bytes: open_cell.disk_bytes(),
             charged: open_cell.disk_charged(),
+            // Telemetry only. Missing samples do not authorize allocations.
             granted: open_cell.granted().ok().flatten().unwrap_or(0),
         }
     }
@@ -5530,7 +5560,9 @@ async fn drain_recovered_wal_cells(
                             let detached = uploaded.is_ok()
                                 && bucket_cell::head::read(&*bucket, cell_id)
                                     .await
+                                    // A failed read leaves the WAL pending for retry.
                                     .ok()
+                                    // A malformed head cannot prove detachment either.
                                     .and_then(|r| r.head().ok().flatten())
                                     .is_some_and(|h| h.wal != Some(wal.id()));
                             if let Err(err) = uploaded {
@@ -5591,6 +5623,7 @@ async fn drain_recovered_wal_cells(
                     .await
                     {
                         Ok(true) => {}
+                        // Retry unless the marker is known to be present.
                         Ok(false) | Err(_) => {
                             retry.push(cell_id);
                             continue;
@@ -5686,7 +5719,9 @@ async fn drain_recovered_wal_cells(
                         let detached = uploaded.is_ok()
                             && bucket_cell::head::read(&*bucket, cell_id)
                                 .await
+                                // A failed read leaves the WAL pending for retry.
                                 .ok()
+                                // A malformed head cannot prove detachment either.
                                 .and_then(|r| r.head().ok().flatten())
                                 .is_some_and(|h| h.wal != Some(wal.id()));
                         if let Err(err) = uploaded {
@@ -5711,7 +5746,9 @@ async fn drain_recovered_wal_cells(
                 }
             }
             let cleanup_dir = drain_dir.clone();
+            // Discard scratch files after the operation. They are never published.
             let _ = blocking(move || {
+                // Discard scratch files after the operation. They are never published.
                 let _ = host_fs::remove_dir_all(&cleanup_dir);
                 Ok(())
             })
@@ -5725,5 +5762,47 @@ async fn drain_recovered_wal_cells(
             tokio::time::sleep(backoff).await;
             backoff = (backoff * 2).min(std::time::Duration::from_secs(2));
         }
+    }
+}
+
+#[cfg(all(test, feature = "shuttle"))]
+mod shuttle_tests {
+    use super::*;
+    use shuttle::{future::block_on, thread};
+    use std::time::Duration;
+
+    #[test]
+    fn exclusive_operations_and_fork_openers_cannot_overlap() {
+        shuttle::check_random(
+            || {
+                let daemon = Daemon::new();
+                let path = Path::new("pending-cell");
+                let fork = {
+                    let daemon = daemon.clone();
+                    thread::spawn(move || {
+                        match block_on(hold_to_fork_within(&daemon, path, Duration::ZERO)) {
+                            Ok(held) => {
+                                thread::yield_now();
+                                assert!(daemon.table.try_hold(&cell_dir_key(path)).is_none());
+                                drop(held);
+                            }
+                            Err(errno) => assert_eq!(errno, Errno::EBUSY),
+                        }
+                    })
+                };
+                match block_on(hold_alone_within(&daemon, path, Duration::ZERO)) {
+                    Ok(held) => {
+                        thread::yield_now();
+                        assert!(daemon.table.try_hold(&cell_dir_key(path)).is_none());
+                        drop(held);
+                    }
+                    Err(errno) => assert_eq!(errno, Errno::EBUSY),
+                }
+                fork.join().unwrap();
+                // Neither a failed claim nor a completed operation may prevent the next migration.
+                drop(block_on(hold_alone_within(&daemon, path, Duration::ZERO)).unwrap());
+            },
+            32,
+        );
     }
 }

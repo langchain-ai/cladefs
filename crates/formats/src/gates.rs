@@ -299,6 +299,7 @@ impl Ratchet {
     /// Shared read-only ratchet pinned at current versions for default `Bucket::ratchet()` impls
     /// (immutable: never mutated at runtime, safe across all hosts and `madsim`).
     pub fn default_current() -> &'static Self {
+        // A process-wide constant for readers pinned to the current version.
         static DEFAULT: OnceLock<Ratchet> = OnceLock::new();
         DEFAULT.get_or_init(Self::current)
     }
@@ -353,6 +354,7 @@ fn parse_u32(text: &str) -> Option<u32> {
     if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
+    // None rejects an invalid or out-of-range field.
     text.parse().ok()
 }
 

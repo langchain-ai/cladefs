@@ -4557,6 +4557,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         let mut progress = self.progress();
         let newer = progress.seen.back().is_none_or(|(seen, _)| *seen < epoch);
         if epoch > progress.head_acknowledged && newer {
+            // madsim supplies the virtual clock through clock_gettime and gettimeofday.
             progress.seen.push_back((epoch, SystemTime::now()));
         }
         Ok(())
@@ -6553,6 +6554,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             // As its writer will say once it holds the head ([`Shared::took`]).
             let mut progress = self.progress();
             progress.next_sequence = chain.next_sequence();
+            // madsim supplies the virtual clock through clock_gettime and gettimeofday.
             let taken = SystemTime::now();
             let epoch = unborn.head.epoch;
             progress.taking = Some(Taking { token: placement, epoch, taken });
@@ -7156,6 +7158,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     fn took(&self, writer: &Arc<Writer<B>>, token: u64) {
         *self.writer.lock().unwrap() = Some(writer.clone());
         self.unborn.store(false, std::sync::atomic::Ordering::Release);
+        // madsim supplies the virtual clock through clock_gettime and gettimeofday.
         let taking = Taking { token, epoch: writer.epoch(), taken: SystemTime::now() };
         let mut progress = self.progress();
         (progress.next_sequence, progress.taking) = (writer.chain().next_sequence(), Some(taking));

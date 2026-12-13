@@ -108,6 +108,7 @@ impl Trace {
 
     /// A trace of the reads of a VM whose cell of `cell` opened now, written in `dir`.
     fn in_dir(dir: &Path, cell: u64) -> Self {
+        // madsim supplies the virtual clock through clock_gettime and gettimeofday.
         let opened_ms = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .map_or(0, |since| since.as_millis());

@@ -75,18 +75,21 @@ fn main() {
             "--memory-mib" => {
                 memory_mib = args
                     .next()
+                    // Invalid numeric input follows the same path as an omitted option.
                     .and_then(|s| s.parse().ok())
                     .unwrap_or_else(|| usage("invalid --memory-mib"));
             }
             "--dax-private-mib" => {
                 dax_private_mib = args
                     .next()
+                    // Invalid numeric input follows the same path as an omitted option.
                     .and_then(|s| s.parse().ok())
                     .unwrap_or_else(|| usage("invalid --dax-private-mib"));
             }
             "--vsock-port" => {
                 vsock_port = args
                     .next()
+                    // Invalid numeric input follows the same path as an omitted option.
                     .and_then(|s| s.parse().ok())
                     .unwrap_or_else(|| usage("invalid --vsock-port"));
             }
@@ -95,6 +98,7 @@ fn main() {
             "--io-fd" => {
                 io_fd = Some(
                     args.next()
+                        // Invalid numeric input follows the same path as an omitted option.
                         .and_then(|s| s.parse().ok())
                         .unwrap_or_else(|| usage("invalid --io-fd")),
                 );
@@ -231,6 +235,7 @@ extern "C" fn handle_signal(_sig: libc::c_int) {
 
 #[cfg(all(target_os = "linux", not(madsim)))]
 fn install_signal_handlers(stop: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    // The first signal handler owns the stop flag.
     let _ = STOP_FLAG.set(stop);
     // SAFETY: `handle_signal` only stores to an `AtomicBool`.
     unsafe {

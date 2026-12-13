@@ -375,6 +375,7 @@ pub(super) async fn serve_control_with(
         });
     let shutdown = async {
         let mut rx = shutdown_daemon.control_shutdown.subscribe();
+        // Closing the channel also ends the wait.
         let _ = rx.wait_for(|&stop| stop).await;
     };
     let server =
@@ -1063,6 +1064,7 @@ impl ServedMemory {
         {
             self.cancel.store(true, std::sync::atomic::Ordering::Release);
             if let Some(handle) = self.handle.take() {
+                // Joining for teardown. A panicked worker has already stopped.
                 let _ = handle.join();
             }
         }
@@ -1073,6 +1075,7 @@ impl ServedMemory {
     pub fn join(&mut self) {
         #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
         if let Some(handle) = self.handle.take() {
+            // Joining for teardown. A panicked worker has already stopped.
             let _ = handle.join();
         }
     }
@@ -1781,7 +1784,7 @@ impl Cladefsd for Control {
                     return Err(cell_status(err));
                 }
             };
-            let _ = commit_staged(&self.daemon, disk, made, staging).await?;
+            commit_staged(&self.daemon, disk, made, staging).await?;
             return Ok(Response::new(CreateCellResponse { tenant: made.tenant, cell: made.id }));
         }
         if !ephemeral {
@@ -1821,7 +1824,7 @@ impl Cladefsd for Control {
                 return Err(cell_status(err));
             }
         };
-        let _ = commit_staged(&self.daemon, disk, made, staging).await?;
+        commit_staged(&self.daemon, disk, made, staging).await?;
         Ok(Response::new(CreateCellResponse { tenant: made.tenant, cell: made.id }))
     }
 
@@ -1976,6 +1979,7 @@ impl Cladefsd for Control {
             };
             pool.register_cell(forked, final_path);
             if warm == Some(true) {
+                // Speculative warming only. Demand reads report their own failures.
                 let _ = cells::warm_version(&self.daemon, of, version, explicit_tenant).await;
             }
             return Ok(Response::new(ForkCellResponse { tenant: forked.tenant, cell: forked.id }));
@@ -1998,6 +2002,7 @@ impl Cladefsd for Control {
             };
             pool.register_cell(forked, path);
             if warm == Some(true) {
+                // Speculative warming only. Demand reads report their own failures.
                 let _ = cells::warm_version(&self.daemon, of, version, explicit_tenant).await;
             }
             return Ok(Response::new(ForkCellResponse { tenant: forked.tenant, cell: forked.id }));

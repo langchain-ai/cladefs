@@ -251,6 +251,7 @@ pub fn new_wal_uuid_v7() -> [u8; 16] {
     let (mut bytes, ts) = {
         let mut bytes = [0u8; 16];
         extent_keys::random::fill(&mut bytes);
+        // This branch runs outside the simulation. The simulated ID is built above.
         let ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()

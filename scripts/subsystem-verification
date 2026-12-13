@@ -1,0 +1,249 @@
+# Each test owns the exact Rust source paths below it, relative to the crate’s src/.
+# Format: kind Bazel-label test-file-relative-to-crates function-name.
+
+crate base32_id production
+madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_hosts_and_one_takes_the_others_cell
+  lib.rs
+
+crate block_device production
+madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_hosts_and_one_takes_the_others_cell
+  block_device.rs format.rs lib.rs pages.rs testing.rs window.rs
+
+crate bucket_cell production
+madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_hosts_and_one_takes_the_others_cell
+  any_bucket.rs batch.rs bucket.rs bucket_kms.rs
+  buggify.rs cache.rs cache/tests/audit_tests.rs cell.rs checkpoint.rs client.rs clock.rs
+  clouds.rs collector.rs collector/explain.rs direct.rs epochs.rs events.rs evidence.rs
+  fault_proxy.rs faults.rs fetch.rs fetch/tests/audit_tests.rs gates.rs gc_metrics.rs gcs/mod.rs
+  gcs/read.rs gcs/write.rs gcs_server.rs golden.rs head.rs heap.rs host.rs host_disk.rs
+  identity.rs keys.rs layout.rs lib.rs lifecycle.rs local.rs lru.rs mirror.rs object.rs
+  object_bucket.rs objectid.rs passed.rs peer.rs reader_pin.rs record.rs recovery.rs routed.rs
+  s3_server.rs states.rs sweep.rs testing.rs trace.rs waits.rs wal.rs writer.rs
+e2e //crates/cladefs:cli_refusals_test cladefs/tests/cli_refusals.rs malformed_arguments_are_rejected_before_startup
+  bin/cladefs-gc-fill.rs
+e2e //crates/bucket_cell:gc_explain_test bucket_cell/tests/gc_explain.rs cli_never_probes_or_publishes_partial_savings
+  bin/cladefs-gc.rs
+
+crate cladefs production
+madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_hosts_and_one_takes_the_others_cell
+  lib.rs
+e2e //crates/cladefs:cli_refusals_test cladefs/tests/cli_refusals.rs malformed_arguments_are_rejected_before_startup
+  bin/cladefs-gets.rs
+e2e //crates/cladefs:cladefsctl_test cladefs/tests/cladefsctl.rs copies_are_dropped_through_the_daemon
+  bin/cladefsctl.rs bin/cladefsd.rs
+
+crate cladefs-examples examples
+
+crate cladefs_9p_guest production
+hostile //crates/cladefs_9p_guest:cladefs_9p_guest_test cladefs_9p_guest/src/wire.rs truncated_and_misdeclared_frames_are_refused
+  lib.rs server.rs wire.rs
+e2e //crates/cladefs:cli_refusals_test cladefs/tests/cli_refusals.rs malformed_arguments_are_rejected_before_startup
+  main.rs
+
+crate cladefs_config production
+madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_hosts_and_one_takes_the_others_cell
+  lib.rs
+
+crate cladefs_core production
+madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_hosts_and_one_takes_the_others_cell
+  bucket.rs bucket/lifecycle.rs bucket/peers.rs bucket/write_budgets.rs cache.rs caller.rs
+  cell_dir.rs cell_table.rs collect.rs ephemeral_host.rs errno.rs error.rs evidence.rs
+  extent_requests/backend.rs extent_requests/buffers.rs extent_requests/guest.rs
+  extent_requests/interpret.rs extent_requests/mod.rs extent_requests/protocol.rs faults.rs
+  halt.rs heap.rs hearing.rs host.rs host_cell.rs hydrate.rs lib.rs memory.rs open_cell.rs
+  open_cell/opening.rs open_cell/tests.rs pages.rs protocol.rs read_only.rs request.rs
+  shuttle_testing.rs signals.rs slabs.rs slabs/arena.rs slabs/object.rs slabs/quarantine.rs
+  slabs/relief.rs slabs/shuttle_tests.rs slabs/sync.rs stacks.rs stats.rs sync.rs
+  test_checkpoints.rs test_data.rs testing.rs thread.rs
+shuttle //crates/cladefs_core:cladefs_core_shuttle_test cladefs_core/src/dax/shuttle_tests.rs faults_wait_for_the_pager_randomly
+  dax.rs dax/failures.rs dax/hvf.rs dax/hvf/ram.rs dax/shuttle_tests.rs dax/uffd.rs
+  dax/uffd/shuttle_tests.rs
+
+crate cladefs_fs production
+madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_hosts_and_one_takes_the_others_cell
+  import.rs import/disk.rs import/disk/mke2fs.rs import/testing.rs lib.rs sparse_shrink_tests.rs
+  storage/device.rs storage/mod.rs
+
+crate cladefs_fskit production
+e2e //crates/cladefs_fskit:cladefs_fskit_test cladefs_fskit/src/lib.rs xfs_seed_formats_unique_uuids_valid_crcs_and_grows_end_to_end
+  backing.rs config_dir.rs daemon.rs errno.rs ffi.rs lib.rs lisafs_client.rs volume.rs
+  xfs_seed.rs
+e2e //crates/cladefs:cli_refusals_test cladefs/tests/cli_refusals.rs malformed_arguments_are_rejected_before_startup
+  setup.rs
+
+crate cladefs_gofer production
+e2e //crates/cladefs_gofer:gofer_vm_e2e_test cladefs_gofer/src/runtime.rs gofer_vm_grow_reclaim_cache_and_fsync_e2e
+  external_dax.rs fiemap_cache.rs flipcall.rs lib.rs runtime.rs transport.rs
+e2e //crates/cladefs:cli_refusals_test cladefs/tests/cli_refusals.rs malformed_arguments_are_rejected_before_startup
+  main.rs
+
+crate cladefs_lisafs_guest production
+e2e //crates/cladefs_gofer:gofer_vm_e2e_test cladefs_gofer/src/runtime.rs gofer_vm_grow_reclaim_cache_and_fsync_e2e
+  lib.rs server.rs wire.rs
+e2e //crates/cladefs:cli_refusals_test cladefs/tests/cli_refusals.rs malformed_arguments_are_rejected_before_startup
+  main.rs tools.rs
+
+crate cladefs_nfs_guest production
+hostile //crates/cladefs_nfs_guest:cladefs_nfs_guest_test cladefs_nfs_guest/src/sunrpc.rs upcalls_reject_oversized_fields_and_partial_escapes
+  knfsd.rs lib.rs sunrpc.rs
+e2e //crates/cladefs:cli_refusals_test cladefs/tests/cli_refusals.rs malformed_arguments_are_rejected_before_startup
+  main.rs
+
+crate cladefs_proto production
+madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_hosts_and_one_takes_the_others_cell
+  lib.rs
+
+crate cladefs_wire production
+hostile //crates/cladefs_wire:cladefs_wire_test cladefs_wire/src/codec.rs requests_malformed_otherwise_are_refused
+  client.rs codec.rs device.rs in_flight.rs lib.rs memory_backend.rs memory_cell.rs wire.rs
+  wire/memory.rs
+
+crate cladefsd production
+e2e //crates/cladefs:cas_test cladefs/tests/cas.rs blobs_are_read_from_peers_before_the_bucket_has_them
+  cas.rs cas/format.rs cas/peer.rs cas/remote.rs cas/service.rs cas/store.rs cas/upload.rs
+e2e //crates/cladefs:migration_test cladefs/tests/migration.rs ephemeral_cells_migrate_live_between_hosts
+  migration.rs
+hostile //crates/cladefsd:cladefsd_test cladefsd/src/tests/vsock.rs guest_queue_bounds_apply_to_resets_credit_and_data
+  tests/vsock.rs
+e2e //crates/cladefsd:cladefsd_test cladefsd/src/tests.rs named_reader_survives_drop_and_collection
+  versions.rs
+e2e //crates/cladefsd:version_exports_test cladefsd/src/tests/guest_exports.rs tests::guest_exports::read_after_drop
+  tests/guest_exports.rs
+hostile //crates/cladefsd:cladefsd_test cladefsd/src/tests/hostile.rs a_compromised_vm_process_harms_no_tenant_beside_it
+  export_dax.rs memory_backend.rs memory_backend/handler.rs memory_backend/pagemap.rs
+  memory_backend/peer.rs memory_backend/uffd.rs memory_backend/window.rs server.rs
+  server/stream.rs
+shuttle //crates/cladefsd:cladefsd_shuttle_test cladefsd/src/cells.rs exclusive_operations_and_fork_openers_cannot_overlap
+  cells.rs
+shuttle //crates/cladefsd:cladefsd_shuttle_test cladefsd/src/export.rs a_waiting_export_cannot_reuse_a_slot_removed_during_stop
+  export.rs
+shuttle //crates/cladefsd:cladefsd_shuttle_test cladefsd/src/drain.rs drain_waits_for_admitted_calls_and_their_cleanup
+  drain.rs
+shuttle //crates/cladefsd:cladefsd_shuttle_test cladefsd/src/ublk/shuttle_tests.rs recycled_id_survives_sweep_and_drain_stops_even_late_registrations
+  ublk.rs
+shuttle //crates/cladefsd:cladefsd_shuttle_test cladefsd/src/ublk/shuttle_tests.rs concurrent_sweeps_cache_unsupported_delete_before_any_probe
+  ublk/shuttle_tests.rs
+transient //crates/cladefsd:cladefsd_test cladefsd/src/tests/transient.rs cells_upload_again_once_their_bucket_is_reached_again
+  boot.rs control.rs daemon.rs disk.rs disk_image.rs disks.rs doctor.rs embedded.rs
+  events.rs external.rs fuse.rs fuse/kernel.rs governor.rs grants.rs grpc.rs guest.rs held.rs
+  http.rs lib.rs logging.rs memory.rs metrics.rs mounted.rs otel.rs otel/batch.rs peers.rs pool.rs
+  process.rs promote.rs quota.rs reads.rs rewind_faults.rs run.rs stats.rs storage.rs telemetry.rs
+  testing_control.rs tests.rs tests/hostile.rs tests/soak.rs tests/stream.rs tests/transient.rs
+  zpages/mod.rs zpages/pprof.rs
+
+crate extent_device production
+madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_hosts_and_one_takes_the_others_cell
+  buffer.rs extent.rs fake_device.rs lib.rs
+
+crate extent_frame production
+madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_hosts_and_one_takes_the_others_cell
+  lib.rs segment.rs spent.rs table.rs
+
+crate extent_keys production
+madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_hosts_and_one_takes_the_others_cell
+  kms/aws.rs kms/azure.rs kms/background.rs kms/bucket.rs kms/fake_http.rs kms/gcp.rs
+  kms/gcp/service.rs kms/http.rs kms/local.rs kms/master.rs kms/mod.rs kms/names.rs kms/openbao.rs
+  kms/real.rs kms/retry.rs kms/trust.rs kms/vars.rs lib.rs pure_crypto.rs random.rs testing.rs
+  testing/gcp.rs testing/openbao.rs xts.rs
+
+crate fault_injection harness
+transient //crates/cladefsd:cladefsd_test cladefsd/src/tests/transient.rs cells_upload_again_once_their_bucket_is_reached_again
+  lib.rs seccomp.rs syscalls.rs
+
+crate formats production
+hostile //crates/formats:formats_test formats/src/gates.rs malformed_and_hostile_gates_are_refused
+  adversarial.rs fingerprint.rs gates.rs golden.rs lib.rs
+
+crate formats_macros production
+madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_hosts_and_one_takes_the_others_cell
+  lib.rs
+
+crate gc_wasm production
+hostile //crates/gc_wasm:gc_wasm_test gc_wasm/src/lib.rs malformed_collection_arguments_cannot_select_a_partial_tenant_set
+  lib.rs
+
+crate gcs_proto production
+madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_hosts_and_one_takes_the_others_cell
+  lib.rs
+
+crate host_fs production
+madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_hosts_and_one_takes_the_others_cell
+  aio.rs blocking.rs crash.rs flock.rs lib.rs mem.rs real.rs sim.rs
+
+crate libcladefs production
+e2e //crates/libcladefs:embedded_test libcladefs/tests/embedded.rs embedded_daemon_serves_cells_in_process_and_to_vm_processes
+  lib.rs
+
+crate libmachine production
+e2e //crates/libmachine:hvf_linux_test libmachine/tests/hvf_linux.rs the_agent_runs_a_command
+  agent.rs arch/aarch64/boot.rs arch/aarch64/fdt.rs arch/aarch64/layout.rs arch/aarch64/mod.rs
+  arch/mod.rs backend/hvf/ffi.rs backend/hvf/irqfd.rs backend/hvf/kick.rs backend/hvf/mod.rs
+  backend/hvf/psci.rs backend/hvf/ram.rs backend/hvf/state.rs backend/mod.rs devices/bus.rs
+  devices/mod.rs devices/pci/config.rs devices/pci/mod.rs devices/pci/msix.rs devices/rtc.rs
+  devices/serial.rs devices/virtio/balloon.rs devices/virtio/balloon/hostile_tests.rs
+  devices/virtio/blk.rs devices/virtio/blk/hostile_tests.rs devices/virtio/extent.rs
+  devices/virtio/mod.rs devices/virtio/net.rs devices/virtio/pci.rs devices/virtio/pmem.rs
+  devices/virtio/queue.rs devices/virtio/queue/hostile_tests.rs devices/virtio/rng.rs
+  devices/virtio/test_driver.rs devices/virtio/vsock/host.rs devices/virtio/vsock/hostile_tests.rs
+  devices/virtio/vsock/mod.rs devices/virtio/vsock/packet.rs devices/virtio/vsock/state.rs
+  devices/virtio/worker.rs error.rs exits.rs extent.rs lib.rs machine.rs memory.rs
+  memory_backend.rs net/host.rs net/mod.rs snapshot/codec.rs snapshot/mod.rs stop.rs sys.rs
+  vcpus.rs vsock_unix.rs
+
+crate libmachine-agent production
+hostile //crates/libmachine-agent:libmachine_agent_test libmachine-agent/src/lib.rs truncated_or_oversized_frames_never_decode_as_commands
+  lib.rs
+e2e //crates/cladefs:cli_refusals_test cladefs/tests/cli_refusals.rs malformed_arguments_are_rejected_before_startup
+  agent.rs jobs.rs main.rs
+
+crate libmachine-firecracker production
+hostile //crates/libmachine-firecracker:libmachine_firecracker_test libmachine-firecracker/src/hvf.rs boot_rejects_overflowing_pmem_windows_before_creating_a_vm
+  backend.rs hvf.rs main.rs
+
+crate local_cell production
+madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_hosts_and_one_takes_the_others_cell
+  cached.rs cell.rs cell/ephemeral.rs deferral.rs dir.rs durability.rs extents.rs footprint.rs
+  framed.rs frames.rs framing.rs golden.rs held.rs host.rs hot_budget.rs kept.rs layout.rs lib.rs
+  making.rs mem.rs metered.rs on_disk.rs pages.rs pool.rs posix_wal/format.rs posix_wal/io.rs
+  posix_wal/mod.rs raw.rs relocations.rs seals.rs segments.rs shared.rs sim/mod.rs sim/world.rs
+  state.rs sync.rs takings.rs timings.rs untrusted.rs upload.rs upload/encrypted.rs
+  upload/shuttle_tests.rs uploads.rs wal.rs written.rs
+
+crate machine_net production
+fuzz //crates/machine_net:machine_net_test machine_net/src/fuzz.rs harness_survives_mutated_and_random_inputs
+  decide.rs dns.rs error.rs fuzz.rs hosts.rs lib.rs log.rs policy.rs stack.rs
+
+crate machined production
+e2e //crates/machined:machined_unit_test machined/src/listen.rs external_start_fails_before_creating_socket_when_unreachable
+  checks.rs cladefs.rs client.rs config.rs console.rs errors.rs helper/mod.rs
+  helper/wire.rs lib.rs listen.rs machines.rs service.rs vmm/cgroup.rs vmm/cpu_template.rs
+  vmm/fc_http.rs vmm/firecracker.rs vmm/hvf.rs vmm/jail.rs vmm/mod.rs vmm/net_linux.rs vsock.rs
+e2e //crates/cladefs:cli_refusals_test cladefs/tests/cli_refusals.rs malformed_arguments_are_rejected_before_startup
+  main.rs
+e2e //crates/cladefs:helper_disconnect_test cladefs/tests/helper_disconnect.rs disconnected_controller_cannot_start_a_vm
+  bin/machined-vm.rs
+
+crate node_local production
+madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_hosts_and_one_takes_the_others_cell
+  env.rs lib.rs
+
+crate sqlite_cladefs production
+e2e //crates/sqlite_cladefs:sqlite_test sqlite_cladefs/tests/sqlite.rs a_crash_leaves_the_transactions_committed
+  daemon.rs database.rs extension.rs lib.rs locks.rs vfs.rs
+
+crate sqlite_cladefs_ext production
+e2e //crates/sqlite_cladefs_ext:extension_test sqlite_cladefs_ext/tests/extension.rs a_programs_sqlite_opens_cells_of_the_running_daemon_through_the_extension
+  lib.rs
+
+crate unkernel_host production
+hostile //crates/unkernel_host:unkernel_host_test unkernel_host/src/block.rs hostile_kwblk_requests_refused
+  block.rs cpio.rs dax.rs dax/dirty.rs jit.rs kernel.rs lib.rs tty.rs vsock.rs wasi.rs
+  wasm_cache.rs
+
+crate v8_wasm production
+madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_hosts_and_one_takes_the_others_cell
+  ffi.rs lib.rs
+
+crate virtio_extent production
+hostile //crates/virtio_extent:virtio_extent_test virtio_extent/src/persist.rs versions_outside_the_range_and_malformed_bytes_are_refused
+  config.rs device.rs kvm.rs lib.rs notices.rs persist.rs sync.rs vcpu.rs window.rs

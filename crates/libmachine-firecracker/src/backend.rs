@@ -383,6 +383,7 @@ impl BackendMemory {
         }
         let result = match self.persisted.recv() {
             Ok(result) => result,
+            // Translate the failure to the caller's error type.
             Err(_) => {
                 self.lost.store(true, Ordering::Release);
                 return Err("the memory backend went".into());
@@ -547,6 +548,7 @@ impl Diffs {
 
 impl Drop for BackendMemory {
     fn drop(&mut self) {
+        // The peer may already have disconnected during teardown.
         let _ = self.writer.lock().unwrap_or_else(|e| e.into_inner()).shutdown(Shutdown::Both);
     }
 }

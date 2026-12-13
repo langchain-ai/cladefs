@@ -3075,6 +3075,7 @@ fn run_xfs_db_script(
 fn xfs_mkfs_m_flag(mkfs_xfs: &Path) -> Option<&'static str> {
     use std::sync::{Mutex, OnceLock};
 
+    // The installed mkfs.xfs binary is common to the process.
     static CACHE: OnceLock<Mutex<HashMap<PathBuf, Option<&'static str>>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(&cached) =

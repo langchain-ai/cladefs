@@ -106,11 +106,14 @@ fn decode_seed_blocks(rle: &[u8]) -> Result<BTreeMap<u32, [u8; XFS_BLOCK_SIZE]>>
             rest.split_at_checked(8).context("truncated XFS seed chunk header")?;
         let blk_bytes: [u8; 4] = hdr
             .get(0..4)
+            // An invalid field width fails the header check below.
             .and_then(|s| s.try_into().ok())
             .context("invalid XFS seed block index")?;
         let off_bytes: [u8; 2] =
+            // An invalid field width fails the header check below.
             hdr.get(4..6).and_then(|s| s.try_into().ok()).context("invalid XFS seed offset")?;
         let len_bytes: [u8; 2] =
+            // An invalid field width fails the header check below.
             hdr.get(6..8).and_then(|s| s.try_into().ok()).context("invalid XFS seed length")?;
 
         let blk_idx = u32::from_le_bytes(blk_bytes);

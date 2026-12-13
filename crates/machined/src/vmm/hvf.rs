@@ -181,6 +181,7 @@ impl Vm {
                 .await?;
         let Some(spec) = restored else {
             vm.stop();
+            // Reap on teardown. The child may already be gone.
             let _ = vm.wait().await;
             return Err(Status::internal("helper restored a machine without reporting its spec"));
         };
@@ -242,13 +243,16 @@ impl Vm {
                 Status::internal(format!("starting the helper {}: {e}", helper.display()))
             })?;
         let pid = child.id().unwrap_or(0);
+        // No representable PID means there is no signal target.
         let child_pid = child.id().and_then(|id| libc::pid_t::try_from(id).ok());
         // Bind the per-VM cell-scoped cladefsd socket strictly to this helper's OS peer PID
         // (`LOCAL_PEERPID`) BEFORE sending `wire::Start` so sibling helpers running under the same
         // service UID cannot connect to each other's scoped sockets (review 593 #3787).
         let cladefs_guard = if let Some((daemon, grants)) = cladefs_setup {
             if pid == 0 {
+                // Reap on teardown. The child may already be gone.
                 let _ = child.kill().await;
+                // Reap on teardown. The child may already be gone.
                 let _ = child.wait().await;
                 return Err(Status::internal("spawned helper exited before reporting its PID"));
             }
@@ -261,7 +265,9 @@ impl Vm {
                     Some(guard)
                 }
                 Err(e) => {
+                    // Reap on teardown. The child may already be gone.
                     let _ = child.kill().await;
+                    // Reap on teardown. The child may already be gone.
                     let _ = child.wait().await;
                     return Err(errno_status("serving per-VM cladefs socket", e));
                 }
@@ -295,7 +301,9 @@ impl Vm {
                 {
                     log::error!("machined: closing per-VM cladefs socket for pid {pid}: {e}");
                 }
+                // Reap on teardown. The child may already be gone.
                 let _ = child.kill().await;
+                // Reap on teardown. The child may already be gone.
                 let _ = child.wait().await;
                 return Err(Status::cancelled("machine startup cancelled"));
             }
@@ -308,7 +316,9 @@ impl Vm {
                 {
                     log::error!("machined: closing per-VM cladefs socket for pid {pid}: {e}");
                 }
+                // Reap on teardown. The child may already be gone.
                 let _ = child.kill().await;
+                // Reap on teardown. The child may already be gone.
                 let _ = child.wait().await;
                 return Err(Status::internal(format!("starting the helper: {e}")));
             }
@@ -388,11 +398,14 @@ impl Vm {
                 // DeleteMachine.
                 shared.stop_requested.store(true, Ordering::Release);
                 shared.to.lock().await.take();
+                // A closed channel means the receiver has gone.
                 let _ = shared.signal_tx.send(libc::SIGTERM);
                 let mut ended = ended.clone();
                 if tokio::time::timeout(kill_grace, ended.wait_for(Option::is_some)).await.is_err()
                 {
+                    // A closed channel means the receiver has gone.
                     let _ = shared.signal_tx.send(libc::SIGKILL);
+                    // Closing the channel also ends the wait.
                     let _ = ended.wait_for(Option::is_some).await;
                 }
                 return Err(Status::cancelled("machine startup cancelled"));
@@ -407,16 +420,21 @@ impl Vm {
                 let mut ended = ended.clone();
                 if tokio::time::timeout(stop_grace, ended.wait_for(Option::is_some)).await.is_err()
                 {
+                    // A closed channel means the receiver has gone.
                     let _ = shared.signal_tx.send(libc::SIGKILL);
+                    // Closing the channel also ends the wait.
                     let _ = ended.wait_for(Option::is_some).await;
                 }
                 return Err(status);
             }
+            // Wait for exit with a bound even if the stop reply was lost.
             Some(Err(_)) => {
                 let mut ended = ended.clone();
                 if tokio::time::timeout(stop_grace, ended.wait_for(Option::is_some)).await.is_err()
                 {
+                    // A closed channel means the receiver has gone.
                     let _ = shared.signal_tx.send(libc::SIGKILL);
+                    // Closing the channel also ends the wait.
                     let _ = ended.wait_for(Option::is_some).await;
                 }
                 let how = ended.borrow().clone();
@@ -482,6 +500,7 @@ impl Vm {
             if let Ok(mut to) = shared.to.try_lock() {
                 to.take();
             }
+            // A closed channel means the receiver has gone.
             let _ = shared.signal_tx.send(libc::SIGTERM);
             if tokio::time::timeout(kill_grace, ended.wait_for(Option::is_some)).await.is_ok() {
                 return;
@@ -491,6 +510,7 @@ impl Vm {
                 shared.pid,
                 kill_grace,
             );
+            // A closed channel means the receiver has gone.
             let _ = shared.signal_tx.send(libc::SIGKILL);
         });
     }
@@ -556,6 +576,7 @@ impl Vm {
         let mut written = false;
         match tokio::time::timeout(bound, self.exchange(id, kind, &mut written)).await {
             Ok(result) => result,
+            // Report the missed deadline after removing the stale reply slot.
             Err(_) => {
                 self.shared.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
                 // A complete snapshot command leaves the machine paused.
@@ -605,6 +626,7 @@ impl Vm {
     /// Waits until the machine has ended and its helper is gone; says how.
     pub(crate) async fn wait(&self) -> Ended {
         let mut ended = self.ended.clone();
+        // Missing exit status is handled as a lost worker below.
         let how = ended.wait_for(Option::is_some).await.ok().and_then(|h| h.clone());
         how.unwrap_or_else(|| Ended::Failed("its helper's reader went".into()))
     }
@@ -649,16 +671,19 @@ async fn read_events(
         match event {
             event::Kind::Started(info) => {
                 if let Some(started) = started.take() {
+                    // A closed channel means the receiver has gone.
                     let _ = started.send(Ok(*info));
                 }
             }
             event::Kind::Console(data) => {
+                // Diagnostic output only. The console consumer may be gone.
                 let _ = console.write_all(&data);
             }
             event::Kind::Reply(reply) => {
                 if let Some(tx) =
                     shared.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&reply.id)
                 {
+                    // A closed channel means the receiver has gone.
                     let _ = tx.send(reply);
                 }
             }
@@ -671,10 +696,12 @@ async fn read_events(
                     Ok(How::BootFailed) => {
                         if let Some(started) = started.take() {
                             let status = Status::new(ended.code.into(), ended.detail.clone());
+                            // A closed channel means the receiver has gone.
                             let _ = started.send(Err(status));
                         }
                         Ended::Failed(ended.detail)
                     }
+                    // Translate the failure to the caller's error type.
                     Ok(How::Failed | How::Unspecified) | Err(_) => Ended::Failed(ended.detail),
                 };
                 return Some(how);

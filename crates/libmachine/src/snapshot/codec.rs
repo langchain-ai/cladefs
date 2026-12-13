@@ -113,6 +113,7 @@ impl Encoder {
         }
         match u32::try_from(n) {
             Ok(v) => self.u32(v),
+            // Record the length error on the encoder.
             Err(_) => {
                 self.error =
                     Some(Error::Snapshot(format!("snapshot field length {n} exceeds u32::MAX")));

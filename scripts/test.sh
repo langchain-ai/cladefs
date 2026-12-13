@@ -78,6 +78,7 @@ if part clippy; then
                 //crates/local_cell:local_cell_shuttle_lib_test \
                 //crates/local_cell:shuttle_test \
                 //crates/cladefs_core:cladefs_core_shuttle_test \
+                //crates/cladefsd:cladefsd_shuttle_test \
                 //crates/cladefs_core:cladefs_core_loom_test \
                 //crates/virtio_extent:virtio_extent_loom_test
             # libmachine's crates (doc-30) and machined's: all of clippy's default lints, including
@@ -176,6 +177,9 @@ fi
 # stopped applying would test nothing (guest/sim's need a kernel tree, so are CI's guest-sim job's,
 # but for those of its model of Fxfs, which crates/fxfs-sim-diff runs).
 if part scripts; then
+    "$root/scripts/check-subsystem-verification.py"
+    "$root/scripts/rust-rules.py"
+    "$root/scripts/rust-rules.py" --mutants
     python3 - "$root/scripts/tests" "${CLADEFS_SKIP_COCCI:-0}" <<'PY'
 import concurrent.futures, os, re, subprocess, sys, time
 from pathlib import Path

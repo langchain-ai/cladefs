@@ -212,6 +212,7 @@ impl ExtentCell {
         match path.parse::<CellId>() {
             Ok(cell) if cell.id == 0 => Self::New { tenant: cell.tenant },
             Ok(cell) => Self::Existing(cell),
+            // The argument also accepts a directory instead of a cell ID.
             Err(_) => Self::Directory(path.into()),
         }
     }

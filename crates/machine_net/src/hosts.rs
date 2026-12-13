@@ -82,6 +82,7 @@ impl Hosts {
     pub fn get(&self, name: &str) -> &[Ipv4Addr] {
         match normalize_name(name) {
             Ok(n) => self.by_name.get(&n).map_or(&[], Vec::as_slice),
+            // Invalid names cannot match a hosts entry.
             Err(_) => &[],
         }
     }

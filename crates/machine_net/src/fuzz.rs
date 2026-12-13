@@ -232,10 +232,12 @@ pub(crate) mod frames {
     }
 
     fn ipv4(frame: &[u8]) -> Option<Ipv4Packet<&[u8]>> {
+        // Malformed packets have no parsed representation.
         let eth = EthernetFrame::new_checked(frame).ok()?;
         if eth.ethertype() != EthernetProtocol::Ipv4 {
             return None;
         }
+        // Malformed packets have no parsed representation.
         Ipv4Packet::new_checked(eth.payload()).ok()
     }
 
@@ -247,9 +249,11 @@ pub(crate) mod frames {
         if ip.next_header() != IpProtocol::Tcp {
             return None;
         }
+        // Malformed packets have no parsed representation.
         let tcp = TcpPacket::new_checked(ip.payload()).ok()?;
         let src = ip.src_addr().into();
         let dst = ip.dst_addr().into();
+        // Malformed packets have no parsed representation.
         let repr = TcpRepr::parse(&tcp, &src, &dst, &ChecksumCapabilities::default()).ok()?;
         let payload = repr.payload.to_vec();
         Some((ip.src_addr(), TcpRepr { payload: &[], ..repr }, payload))
@@ -740,9 +744,11 @@ pub fn dns_query(data: &[u8]) {
             let addrs = [Ipv4Addr::new(1, 2, 3, 4); 40];
             let reply = super::dns::reply(&q, super::dns::Rcode::NoError, &addrs, 60);
             assert!(reply.len() <= 512);
+            // The fuzz oracle checks the reply or rejection.
             assert_eq!(super::policy::normalize_name(&q.name).ok().as_deref(), Some(&*q.name));
         }
         Err(invalid) => {
+            // The fuzz oracle checks the reply or rejection.
             let _ = super::dns::error_reply(invalid);
         }
     }

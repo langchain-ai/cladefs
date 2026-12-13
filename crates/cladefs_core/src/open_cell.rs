@@ -587,6 +587,7 @@ impl Drop for OpenCell {
             log::error!("cladefs: closing an extent store: {err:#}");
         }
         if self.is_ephemeral() {
+            // Reclaim what is free now. No caller needs the reclaimed count.
             let _ = self.host.cache().evict_owned_cell(self.cell(), Some(&self.local));
         }
     }
@@ -633,6 +634,7 @@ impl OpenCell {
             log::error!("cladefs: closing an extent store: {err:#}");
         }
         if self.is_ephemeral() {
+            // Reclaim what is free now. No caller needs the reclaimed count.
             let _ = self.host.cache().evict_owned_cell(self.cell(), Some(&self.local));
         }
         self.closed = true;
@@ -1869,7 +1871,7 @@ impl OpenCell {
                 upload_wait(epoch).run_async(uploaded).await.map_err(upload_errno)
             }
             None => {
-                let _ = self.make_local().await?;
+                self.make_local().await?;
                 Ok(())
             }
         }
@@ -1964,7 +1966,7 @@ impl OpenCell {
                 let admitted = self.admit(Changing::Contents)?;
                 if capacity.is_some() {
                     phase = local_cell::WriteCommitPhase::Commit;
-                    let _ = self.admit(Changing::Capacity)?;
+                    drop(self.admit(Changing::Capacity)?);
                     phase = local_cell::WriteCommitPhase::Write;
                 }
                 let started = std::time::Instant::now();
@@ -2083,7 +2085,7 @@ impl OpenCell {
         span.run_async(async {
             let admitted = self.admit(Changing::Contents)?;
             if capacity.is_some() {
-                let _ = self.admit(Changing::Capacity)?;
+                drop(self.admit(Changing::Capacity)?);
             }
             let started = std::time::Instant::now();
             let committed = self.commit_and_wait(&admitted, root, capacity, request).await;
@@ -2607,6 +2609,7 @@ impl OpenCell {
                 continue;
             };
             for (promoted, offset, within) in post_warm {
+                // Speculative warming only. Demand reads report their own failures.
                 let _ = promoted.warm(offset, within).await;
             }
             break;

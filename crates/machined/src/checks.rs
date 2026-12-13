@@ -322,6 +322,7 @@ pub(crate) fn network(network: &proto::Network) -> Result<NetworkConfig, Status>
             (0, 0) => Ports::ANY,
             (first, last) => {
                 let port = |p: u32| {
+                    // Conversion failure is returned as an invalid port.
                     u16::try_from(p).ok().filter(|&p| p != 0).ok_or_else(|| {
                         invalid(format!("egress rule port {p}: from 1 to 65535, or 0 and 0"))
                     })

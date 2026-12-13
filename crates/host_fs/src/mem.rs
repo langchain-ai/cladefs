@@ -136,6 +136,7 @@ impl FileData {
             changes: Vec::new(),
             holes: BTreeSet::new(),
             durable_holes: BTreeSet::new(),
+            // madsim supplies the virtual clock through clock_gettime and gettimeofday.
             modified: SystemTime::now(),
         }
     }
@@ -151,6 +152,7 @@ impl FileData {
         let blocks = at as u64 / HOLE..(at + bytes.len()).div_ceil(HOLE as usize) as u64;
         self.holes.retain(|block| !blocks.contains(block));
         self.changes.push(FileChange::Write(at, bytes.to_vec()));
+        // madsim supplies the virtual clock through clock_gettime and gettimeofday.
         self.modified = SystemTime::now();
     }
 
@@ -530,6 +532,7 @@ impl Fs {
             }
         }
         file.changes.push(FileChange::SetLen(len as usize));
+        // madsim supplies the virtual clock through clock_gettime and gettimeofday.
         file.modified = SystemTime::now();
         Ok(())
     }
@@ -546,6 +549,7 @@ impl Fs {
         file.data[from..to].fill(0);
         file.changes.push(FileChange::Write(from, vec![0; to - from]));
         file.holes.extend(offset.div_ceil(HOLE)..end / HOLE);
+        // madsim supplies the virtual clock through clock_gettime and gettimeofday.
         file.modified = SystemTime::now();
         Ok(())
     }

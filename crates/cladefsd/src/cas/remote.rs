@@ -665,6 +665,7 @@ impl Refresher {
         };
         match tokio::time::timeout(REFRESH_WAIT, rx.wait_for(Option::is_some)).await {
             Ok(Ok(done)) => done.as_ref().expect("wait_for guarantees Some").clone(),
+            // Translate the failure to the caller's error type.
             Ok(Err(_)) => Err("CAS index reader stopped".to_owned()),
             Err(_) => Err(format!("refreshing the bucket index timed out after {REFRESH_WAIT:?}")),
         }
@@ -790,6 +791,7 @@ pub(crate) async fn read_at_gen(
                 confirmed: true,
                 verified_direct: true,
             }),
+            // Invalid empty payload cannot satisfy this digest.
             Err(_) => ReadAtGen::Missing,
         });
     }
@@ -949,6 +951,7 @@ pub(crate) async fn read_stream(
         return match read_at_gen(cas, digest, remote, seen_gen).await {
             Ok(ReadAtGen::Found(outcome)) => {
                 if req_len == 0 {
+                    // A closed channel means the receiver has gone.
                     let _ = tx
                         .send(Ok(super::proto::GetBlobResponse {
                             data: Vec::new(),
@@ -1026,6 +1029,7 @@ pub(crate) async fn read_stream(
                 remote.key
             ));
         }
+        // Report the expired deadline as a failed read or connection.
         Err(_) => {
             return StreamReadOutcome::Failed(format!(
                 "reading {}: no answer within {DEADLINE:?}",
@@ -1079,6 +1083,7 @@ pub(crate) async fn read_stream(
                 if !sent_any {
                     return StreamReadOutcome::Failed(msg);
                 }
+                // A closed channel means the receiver has gone.
                 let _ = tx.send(Err(tonic::Status::unavailable(msg))).await;
                 return StreamReadOutcome::Streamed;
             }
@@ -1091,6 +1096,7 @@ pub(crate) async fn read_stream(
                 if !sent_any {
                     return StreamReadOutcome::Failed(msg);
                 }
+                // A closed channel means the receiver has gone.
                 let _ = tx.send(Err(tonic::Status::unavailable(msg))).await;
                 return StreamReadOutcome::Streamed;
             }
@@ -1112,6 +1118,7 @@ pub(crate) async fn read_stream(
                         StreamReadOutcome::Superseded
                     };
                 }
+                // A closed channel means the receiver has gone.
                 let _ = tx
                     .send(Err(tonic::Status::unavailable(format!(
                         "{}: vanished mid-stream from {}",
@@ -1129,6 +1136,7 @@ pub(crate) async fn read_stream(
                         remote.key
                     ));
                 }
+                // A closed channel means the receiver has gone.
                 let _ = tx
                     .send(Err(tonic::Status::unavailable(format!(
                         "reading {} of {}: {err}",
@@ -1138,11 +1146,13 @@ pub(crate) async fn read_stream(
                     .await;
                 return StreamReadOutcome::Streamed;
             }
+            // Report the expired deadline as a failed read or connection.
             Err(_) => {
                 let msg = format!("reading {}: no answer within {DEADLINE:?}", remote.key);
                 if !sent_any {
                     return StreamReadOutcome::Failed(msg);
                 }
+                // A closed channel means the receiver has gone.
                 let _ = tx.send(Err(tonic::Status::unavailable(msg))).await;
                 return StreamReadOutcome::Streamed;
             }
@@ -1197,6 +1207,7 @@ pub(crate) async fn read_stream(
                 StreamReadOutcome::Superseded
             };
         }
+        // A closed channel means the receiver has gone.
         let _ = tx
             .send(Err(tonic::Status::data_loss(format!(
                 "{}: corrupt bytes in {}",
@@ -1207,14 +1218,17 @@ pub(crate) async fn read_stream(
         return StreamReadOutcome::Streamed;
     }
     if req_len == 0 {
+        // A closed channel means the receiver has gone.
         let _ = tx
             .send(Ok(super::proto::GetBlobResponse { data: Vec::new(), offset: req_offset }))
             .await;
     } else if let Some((offset, data)) = held_final {
+        // A closed channel means the receiver has gone.
         let _ = tx.send(Ok(super::proto::GetBlobResponse { data, offset })).await;
     }
     bucket_cell::buggify::probe("cas_hit_bucket");
     cas.counts.from_bucket.fetch_add(1, Ordering::Relaxed);
+    // A concurrent replacement wins. Never retry against newer metadata.
     let _ = cas.confirm_remote_if_current(digest.sha, remote.clone(), seen_gen);
     StreamReadOutcome::Streamed
 }
@@ -3250,6 +3264,7 @@ async fn reconcile_not_found_retired_packs(
                     Ok(Err(err)) => {
                         ProbeOutcome::Failed(format!("checking retired pack {}: {err}", item.key))
                     }
+                    // Translate the failure to the caller's error type.
                     Err(_) => ProbeOutcome::Failed(format!(
                         "checking retired pack {}: timed out within {RETIRED_PROBE_DEADLINE:?}",
                         item.key
@@ -3501,6 +3516,7 @@ pub(crate) async fn keep_up(cas: Arc<Cas>) {
                 tokio::select! {
                     () = tokio::time::sleep(sleep_for) => {
                         if Instant::now() >= periodic_due {
+                            // Background index polling retries on the next tick.
                             let _ = poll_recent_manifests(&cas, &mut known).await;
                             periodic_due = Instant::now() + cas.settings.manifest_every;
                         }
@@ -3512,6 +3528,7 @@ pub(crate) async fn keep_up(cas: Arc<Cas>) {
                 let sleep_for = periodic_due.saturating_duration_since(Instant::now());
                 tokio::select! {
                     () = tokio::time::sleep(sleep_for) => {
+                        // Background index polling retries on the next tick.
                         let _ = poll_recent_manifests(&cas, &mut known).await;
                         periodic_due = Instant::now() + cas.settings.manifest_every;
                     }
@@ -3598,7 +3615,9 @@ async fn lookup_evicted_inner(
     let wait = budget.deadline.min(REFRESH_WAIT);
     let _permit = match tokio::time::timeout(wait, cas.refresher.evicted_gate.acquire()).await {
         Ok(Ok(permit)) => permit,
+        // Translate the failure to the caller's error type.
         Ok(Err(_)) => return (found, Some("CAS evicted lookup gate closed".to_owned())),
+        // Mark the search incomplete on timeout so absence is not authoritative.
         Err(_) => {
             return (
                 found,
@@ -3805,6 +3824,7 @@ async fn lookup_evicted_inner(
                 first_err.get_or_insert_with(|| format!("listing {prefix}: {err}"));
                 None
             }
+            // Mark the search incomplete on timeout so absence is not authoritative.
             Err(_) => {
                 *budget_exhausted = true;
                 None
@@ -4093,6 +4113,7 @@ async fn lookup_evicted_inner(
                                 match tokio::time::timeout(step_left, reads.next()).await {
                                     Ok(Some(item)) => item,
                                     Ok(None) => break,
+                                    // Mark the search incomplete on timeout so absence is not authoritative.
                                     Err(_) => {
                                         batch_timed_out = true;
                                         phase1_exhausted = true;
@@ -4262,6 +4283,7 @@ async fn lookup_evicted_inner(
                                                         first_err.get_or_insert(err);
                                                         break;
                                                     }
+                                                    // Mark the search incomplete on timeout so absence is not authoritative.
                                                     Err(_) => {
                                                         batch_timed_out = true;
                                                         phase1_exhausted = true;
@@ -4351,6 +4373,7 @@ async fn lookup_evicted_inner(
                                                             }
                                                         }
                                                         Ok(Ok(StableTable::NotFound)) => {
+                                                            // A concurrent replacement wins. Never retry against newer metadata.
                                                             let _ = cas.retire_pack_if_current(
                                                                 &pack_key, q_gen,
                                                             );
@@ -4359,6 +4382,7 @@ async fn lookup_evicted_inner(
                                                             meta_hash,
                                                             ..
                                                         })) => {
+                                                            // A concurrent replacement wins. Never retry against newer metadata.
                                                             let _ = cas
                                                                 .retire_corrupt_pack_if_current(
                                                                     &pack_key, q_gen, meta_hash,
@@ -4371,6 +4395,7 @@ async fn lookup_evicted_inner(
                                                             first_err.get_or_insert(err);
                                                             break;
                                                         }
+                                                        // Mark the search incomplete on timeout so absence is not authoritative.
                                                         Err(_) => {
                                                             batch_timed_out = true;
                                                             phase1_exhausted = true;
@@ -4815,7 +4840,7 @@ pub(crate) async fn write_manifest(cas: &Cas, listed: &[Listed]) -> Result<(), S
         "{}{}/{millis:016x}-{:016x}.idx",
         cas.settings.manifests(),
         format::date(millis),
-        rand::random::<u64>()
+        bucket_cell::bucket::Bucket::random_u64(&*cas.bucket)
     );
     let bytes = format::encode_manifest(listed);
     cas.bucket

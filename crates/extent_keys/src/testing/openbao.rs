@@ -74,6 +74,7 @@ impl DevServer {
             .map_err(|err| err.to_string())?
             .port();
         let root = format!("root-{}", hex(crate::Secret::random().expose()));
+        // The OpenBao integration server lives outside the simulation.
         let log = std::fs::File::create(dir.path().join("bao.log")).map_err(|e| e.to_string())?;
         let mut command = Command::new(bao);
         command
@@ -113,10 +114,12 @@ impl DevServer {
 
     /// Whether the CA its TLS needs is written, if it needs one.
     fn ca_ready(&self) -> bool {
+        // The OpenBao integration server lives outside the simulation.
         !self.tls || self.ca().exists()
     }
 
     fn log(&self) -> String {
+        // The OpenBao integration server lives outside the simulation.
         std::fs::read_to_string(self.dir.path().join("bao.log")).unwrap_or_default()
     }
 
@@ -191,6 +194,7 @@ impl DevServer {
     /// Writes the policy `name`, `hcl`.
     pub fn policy(&self, name: &str, hcl: &str) {
         let path = self.dir.path().join(format!("{name}.hcl"));
+        // The OpenBao integration server lives outside the simulation.
         std::fs::write(&path, hcl).unwrap();
         self.bao(&["policy", "write", name, path.to_str().unwrap()]);
     }

@@ -1408,10 +1408,12 @@ impl CellClient {
                 wait_on_lost: true,
             });
             if let Err(err) = self.start_window_worker(wrapped, faults_of.clone()) {
+                // Return the worker startup error even if rollback fails.
                 let _ = self.unmap_window_for_release(size);
                 slot.take();
                 return Err(err);
             }
+            // Once initialized, keep the first registration.
             let _ = self.window_faults.set(faults_of);
         }
 
@@ -1554,6 +1556,7 @@ impl CellClient {
             return Err(Error::from(err));
         }
         if let Some(ram) = ram {
+            // Once initialized, keep the first registration.
             let _ = self.client.ram_stage.set(ram);
         }
         self.client.tell_budget();
@@ -1604,6 +1607,7 @@ impl Drop for CellClient {
         if released {
             self.client.close();
             if let Some(thread) = self.make_private_thread.get_mut().unwrap().take() {
+                // Joining for teardown. A panicked worker has already stopped.
                 let _ = thread.join();
             }
         } else {
@@ -1873,6 +1877,7 @@ impl DaemonConnection {
                         w.is_some() && !client.receiver_entered.load(Ordering::Acquire)
                     })
                     .unwrap();
+                // Only a bounded pause. The loop rechecks available room.
                 let _ = client.room.wait_timeout_while(
                     waiting,
                     std::time::Duration::from_millis(200),
@@ -2265,6 +2270,7 @@ impl Client {
                         released = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             stage.on_daemon_lost()
                         }))
+                        // Log the panic below and continue receiver teardown.
                         .unwrap_or_else(|_| {
                             log::error!(
                                 "window stage on_daemon_lost panicked during receiver cleanup"
@@ -2424,6 +2430,7 @@ impl Client {
                 // hypervisor-prefault the window's pages (board 15014, hotbed review 247).
                 Ok(Told::Prefault { offset, len }) => {
                     if let Some(tx) = self.window_work.lock().unwrap().as_ref() {
+                        // Prefault is advisory. The receiver may have shut down.
                         let _ = tx.send(WindowWork::Prefault { offset, len });
                     }
                     continue;
@@ -2448,6 +2455,7 @@ impl Client {
                 }
                 Ok(Told::Refused { reason }) => {
                     log::error!("the extent daemon refused the connection: {reason}");
+                    // Once initialized, keep the first registration.
                     let _ = self.refused.set(reason);
                     break;
                 }
@@ -2997,9 +3005,11 @@ fn fixed_shared_memory(len: u64, shm_prefix: Option<&str>) -> std::io::Result<st
         // Within macOS's 31 bytes of a name (PSHMNAMLEN).
         let name = if let Some(prefix) = shm_prefix {
             let hex_len = (31usize.saturating_sub(prefix.len() + 1)).min(16);
+            // POSIX shared memory names must be unpredictable outside the simulation.
             let full_hex = format!("{:016x}", rand::random::<u64>());
             format!("{prefix}/{}", &full_hex[..hex_len])
         } else {
+            // POSIX shared memory names must be unpredictable outside the simulation.
             format!("/cladefs-{:016x}", rand::random::<u64>())
         };
         let name = std::ffi::CString::new(name).map_err(std::io::Error::other)?;

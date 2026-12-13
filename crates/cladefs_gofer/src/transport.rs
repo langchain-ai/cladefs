@@ -219,12 +219,14 @@ fn dispatch_rpc<C: RpcConnection>(
                     let mut w = Writer::with_capacity(body.len() + 2);
                     match mount.encode(&mut w) {
                         Ok(()) => (MID_MOUNT, w.into_vec(), Vec::new()),
+                        // Encode the failure as an EIO reply.
                         Err(_) => {
                             let (m, b) = encode_error(libc::EIO);
                             (m, b, Vec::new())
                         }
                     }
                 }
+                // Encode the failure as an EIO reply.
                 Err(_) => {
                     let (m, b) = encode_error(libc::EIO);
                     (m, b, Vec::new())

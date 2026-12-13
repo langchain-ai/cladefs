@@ -1194,6 +1194,7 @@ async fn send(outgoing: &Outgoing, path: &Path, relative: &str, len: u64) -> Res
             }
             match tokio::time::timeout(PIECE_BOUND, tx.send(request)).await {
                 Ok(Ok(())) => bytes_sent += sent,
+                // An incomplete round cannot establish convergence.
                 Ok(Err(_)) => return Ok((bytes_sent, false)),
                 Err(_) => {
                     return Err(Status::deadline_exceeded(format!(
@@ -1213,6 +1214,7 @@ async fn send(outgoing: &Outgoing, path: &Path, relative: &str, len: u64) -> Res
             };
             match tokio::time::timeout(PIECE_BOUND, tx.send(request)).await {
                 Ok(Ok(())) => {}
+                // An incomplete round cannot establish convergence.
                 Ok(Err(_)) => return Ok((bytes_sent, false)),
                 Err(_) => {
                     return Err(Status::deadline_exceeded(format!(
@@ -1276,6 +1278,7 @@ async fn send_requests(
         for request in requests {
             match tokio::time::timeout(PIECE_BOUND, tx.send(request)).await {
                 Ok(Ok(())) => {}
+                // An incomplete round cannot establish convergence.
                 Ok(Err(_)) => return Ok(false),
                 Err(_) => {
                     return Err(Status::deadline_exceeded(format!(
@@ -1430,21 +1433,36 @@ async fn hold_outgoing(
     }
 }
 
+/// A completed hand-over can already have removed the description. Only absence lets
+/// the journal settle a retry without reading the kind of the cell.
+async fn bucket_backed(path: PathBuf) -> Result<bool, Errno> {
+    crate::cells::blocking(move || match local_cell::host_ephemeral(&path) {
+        Ok(ephemeral) => Ok(!ephemeral),
+        Err(err)
+            if err.chain().any(|cause| {
+                cause
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+            }) =>
+        {
+            Ok(false)
+        }
+        Err(err) => {
+            log::warn!("cladefsd: reading migration cell {}: {err:#}", path.display());
+            Err(Errno::EIO)
+        }
+    })
+    .await
+}
+
 pub(super) async fn hand_over_on(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), Status> {
     let path = crate::cells::cell_dir_key(&path);
     let (_taking, _held) =
+        // No configured journal means no journal child to lock. Checked again below.
         hold_outgoing(daemon, ephemeral_host::host_on(&daemon.host).ok().as_ref(), &path)
             .await
             .map_err(control_errno)?;
-    let check = path.clone();
-    let is_bucket_backed =
-        crate::cells::blocking(move || match local_cell::host_ephemeral(&check) {
-            Ok(ephemeral) => Ok(!ephemeral),
-            Err(_) => Ok(false),
-        })
-        .await
-        .map_err(control_errno)?;
-    if is_bucket_backed {
+    if bucket_backed(path.clone()).await.map_err(control_errno)? {
         return Err(bucket_backed_refusal("HandOverEphemeralCell"));
     }
     let host = ephemeral_host::host_on(&daemon.host).map_err(control_errno)?;
@@ -1927,15 +1945,7 @@ pub(super) async fn abort_on(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), 
     if let Some(moving) = take_moving(daemon, &path, false).map_err(control_errno)? {
         return abort_moving(daemon, &moving).await.map_err(control_errno);
     }
-    let check = path.clone();
-    let is_bucket_backed =
-        crate::cells::blocking(move || match local_cell::host_ephemeral(&check) {
-            Ok(ephemeral) => Ok(!ephemeral),
-            Err(_) => Ok(false),
-        })
-        .await
-        .map_err(control_errno)?;
-    if is_bucket_backed {
+    if bucket_backed(path.clone()).await.map_err(control_errno)? {
         return Err(bucket_backed_refusal("AbortEphemeralMigration"));
     }
     let host = ephemeral_host::host_on(&daemon.host).map_err(control_errno)?;
@@ -2575,6 +2585,7 @@ pub(super) mod target {
                                 path_for_check.display()
                             ))
                         })?;
+                    // Only a matching ID permits reuse. Otherwise verify the full entry.
                     let cell = local_cell::host_cell(&path_for_check).ok();
                     Ok(EphemeralKind::Ephemeral { unmade, cell })
                 }
@@ -3249,12 +3260,14 @@ pub(super) mod target {
                 // the journal entry is gone: clean up the orphaned staging directory while still
                 // holding `_guard` (review 473 #2986, review 479 #3031).
                 let staged = staging(&entry_bg.path, migration);
+                // Discard scratch files after the operation. They are never published.
                 let _ =
                     host_fs::blocking_async(|| drop_staged(daemon_bg.host.local(), &staged)).await;
             }
         });
         match tokio::time::timeout(BUCKET_BOUND, rx).await {
             Ok(Ok(retired)) => retired.map_err(|err| status("retiring its reference", err)),
+            // Translate the failure to the caller's error type.
             Ok(Err(_)) => Err(Status::unavailable(format!(
                 "retiring {child}'s reference was interrupted by daemon drain"
             ))),
@@ -5549,6 +5562,33 @@ pub(super) mod target {
                     .expect("board 15860: start_rounds did not exit promptly after drain started")
                     .expect("start_rounds task panicked");
             });
+        }
+    }
+}
+
+#[cfg(all(test, not(madsim)))]
+mod description_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn unreadable_or_corrupt_kind_cannot_begin_hand_over_or_abort() {
+        let daemon = Daemon::new();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_owned();
+        let store = path.join("store");
+        assert_eq!(bucket_backed(path.clone()).await, Ok(false));
+        for corrupt in [true, false] {
+            if corrupt {
+                std::fs::write(&store, b"broken description").unwrap();
+            } else {
+                std::fs::remove_file(&store).unwrap();
+                std::fs::create_dir(&store).unwrap();
+            }
+            for result in
+                [abort_on(&daemon, path.clone()).await, hand_over_on(&daemon, path.clone()).await]
+            {
+                assert_eq!(crate::control::errno(&result.unwrap_err()), Some(Errno::EIO));
+            }
         }
     }
 }

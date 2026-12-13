@@ -119,6 +119,7 @@ fn checked(
             Ok(stream) => check_peer(stream)
                 .map_err(|e| log::warn!("machined: a caller refused: {e}"))
                 .is_ok(),
+            // Pass the accept error through the filter. It contains no stream.
             Err(_) => true,
         };
         std::future::ready(admitted)
@@ -195,6 +196,7 @@ impl Server {
         };
         match rx.wait_for(Option::is_some).await {
             Ok(reason) => reason.clone().unwrap_or_else(|| "external cladefsd stopped".to_owned()),
+            // A dropped signal sender does not request shutdown.
             Err(_) => std::future::pending().await,
         }
     }
@@ -216,6 +218,7 @@ impl Server {
                 Ok(Ok(Ok(()))) => {}
                 Ok(Ok(Err(e))) => failed = Some(io::Error::other(e)),
                 Ok(Err(e)) => failed = Some(io::Error::other(e)),
+                // Abort remaining streams after logging the timeout.
                 Err(_) => {
                     log::warn!(
                         "machined: gRPC listener did not drain within {SERVER_STOP_GRACE:?}; \
@@ -254,6 +257,7 @@ impl Server {
             OwnedCladefs::External { watcher, .. } => {
                 // Watcher was already signalled via `self.shutdown`; abort as a safety net.
                 watcher.abort();
+                // Joining on shutdown. The task may already be cancelled.
                 let _ = watcher.await;
             }
         }

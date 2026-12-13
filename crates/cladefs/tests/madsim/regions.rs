@@ -1861,12 +1861,29 @@ async fn mirrored_base_returns_to_its_original_size() {
         .await
         .expect("mirror never finished");
         assert!(manager.spawn(delete_on(3, child)).await.unwrap());
+        // Deletion can race the reference move after marking (board 17249). A fresh
+        // pin forbids pruning even if two sweeps do no work. Require the mirror to
+        // release it itself, well before PIN_STALE, before measuring retained keys.
+        let pins = layout::pins(origin.parent, origin.at);
+        madsim::time::timeout(Duration::from_secs(30), async {
+            while !bucket_cell::bucket::list(&*world.region(2).seen, &pins)
+                .await
+                .unwrap()
+                .is_empty()
+            {
+                madsim::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("marked mirror never released its pin");
         sweep_until_quiet(&collectors).await.unwrap();
         let keys = world.of_mirrors(2).await;
         assert!(world.marked(2, origin).await);
         assert!(!keys.iter().any(|key| matches!(layout::kind(key), Kind::Pin { .. })), "{keys:?}");
         assert!(
-            !keys.iter().any(|key| matches!(layout::kind(key), Kind::Retired { .. })),
+            !keys
+                .iter()
+                .any(|key| matches!(layout::kind(key), Kind::Retired { .. } | Kind::Pin { .. })),
             "{keys:?}"
         );
         assert_eq!(baseline.get_or_insert_with(|| keys.clone()), &keys);

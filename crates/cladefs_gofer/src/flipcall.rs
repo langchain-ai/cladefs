@@ -210,6 +210,7 @@ impl ShutdownHandle {
         // SAFETY: `packet` is page-aligned and holds the 4-byte `conn_state` at offset 0.
         let cs = unsafe { &*(self.mapping.packet.cast::<AtomicU32>()) };
         cs.store(CS_SHUTDOWN, Ordering::Release);
+        // Shutdown wakes any waiter still attached to this mapping.
         let _ = futex_wake(self.mapping.packet.cast::<u32>(), i32::MAX);
     }
 }

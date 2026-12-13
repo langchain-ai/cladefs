@@ -593,3 +593,21 @@ pub fn read_frame(mut r: impl Read) -> io::Result<Option<Frame>> {
     r.read_exact(&mut body)?;
     Frame::decode(body[0], &body[1..]).map(Some)
 }
+
+#[test]
+fn truncated_or_oversized_frames_never_decode_as_commands() {
+    let attach = Frame::Attach { id: u64::MAX, stdout: 0, stderr: 1 }.encode();
+    for end in 1..attach.len() {
+        assert!(read_frame(&attach[..end]).is_err());
+    }
+    assert!(matches!(
+        read_frame(&attach[..]),
+        Ok(Some(Frame::Attach { id: u64::MAX, stdout: 0, stderr: 1 }))
+    ));
+    for len in [0, MAX_FRAME as u32 + 2, u32::MAX] {
+        assert_eq!(
+            read_frame(&len.to_le_bytes()[..]).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+}

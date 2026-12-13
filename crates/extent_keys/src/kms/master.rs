@@ -191,6 +191,7 @@ impl MasterKeys {
     #[cfg(feature = "crypto")]
     pub fn from_file(path: &std::path::Path) -> Result<Self, String> {
         let source = format!("{MASTER_KEY_FILE_VAR} {}", path.display());
+        // The operator master key lives outside the simulation.
         let mut bytes = std::fs::read(path).map_err(|err| format!("{source}: {err}"))?;
         let keys = Self::of_file(&bytes, &source);
         bytes.zeroize();

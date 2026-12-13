@@ -2219,7 +2219,7 @@ impl StreamReader {
                 continue;
             }
             if e.kind() == std::io::ErrorKind::WouldBlock {
-                let _ = poll_events(self.fd, libc::POLLIN, 200)?;
+                poll_events(self.fd, libc::POLLIN, 200)?;
                 continue;
             }
             if stop.load(Ordering::Acquire) {
@@ -2267,7 +2267,7 @@ fn write_sock_frame_fd(
                 continue;
             }
             if e.kind() == std::io::ErrorKind::WouldBlock {
-                let _ = poll_events(fd, libc::POLLOUT, 200)?;
+                poll_events(fd, libc::POLLOUT, 200)?;
                 continue;
             }
             return Err(e);
@@ -2299,7 +2299,7 @@ fn read_exact_fd_or_eof(fd: RawFd, buf: &mut [u8], stop: &AtomicBool) -> std::io
                 continue;
             }
             if e.kind() == std::io::ErrorKind::WouldBlock {
-                let _ = poll_events(fd, libc::POLLIN, 200)?;
+                poll_events(fd, libc::POLLIN, 200)?;
                 continue;
             }
             if stop.load(Ordering::Acquire) {

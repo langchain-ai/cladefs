@@ -8,6 +8,7 @@ publish = false
 
 [features]
 default = []
+shuttle = []
 testing = ["cladefs_core/testing", "cladefs_fs/testing", "cladefs_wire/testing"]
 failpoints = ["fail/failpoints", "cladefs_core/failpoints", "cladefs_fs/failpoints", "cladefs_wire/failpoints"]
 tests-kms = ["testing", "cladefs_core/tests-kms", "cladefs_fs/tests-kms", "cladefs_wire/tests-kms"]
@@ -83,6 +84,7 @@ object_store.workspace = true
 openmetrics-parser = "0.5.1"
 opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace", "testing"] }
 proptest.workspace = true
+shuttle.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 

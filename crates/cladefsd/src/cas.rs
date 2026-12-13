@@ -426,6 +426,7 @@ impl Settings {
             value.map_or(default, cladefs_config::ByteSize::bytes)
         };
         #[cfg(feature = "failpoints")]
+        // Only a valid failpoint override changes the test limit.
         let env_u64 = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
         #[cfg(not(feature = "failpoints"))]
         let env_u64 = |_name: &str| -> Option<u64> { None };
@@ -2314,6 +2315,7 @@ impl Cas {
     /// under strict `index -> retired_packs -> replaced_packs -> pending_reconcile_packs ->
     /// progress` lock order (review 563 #3623, review 564 #3628).
     pub(crate) fn retire_pack(&self, pack_key: &Arc<str>) {
+        // Unconditional update. No generation comparison result is needed.
         let _ = self.retire_pack_if_current(pack_key, u64::MAX);
     }
 
@@ -2428,6 +2430,7 @@ impl Cas {
     /// `pack_key` is neither actively conflict-quarantined nor already whole-pack retired before
     /// clearing `pending_reconcile_packs` and installing `replacement` (review 652 #4080).
     fn replace_pack_entries_from_manifest(&self, pack_key: &Arc<str>, replacement: &format::Table) {
+        // Unconditional update. No generation comparison result is needed.
         let _ = self.replace_pack_entries_inner(pack_key, replacement, u64::MAX, false);
     }
 
@@ -3412,6 +3415,7 @@ impl Cas {
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         self.runtime.off_workers(move || {
             let outcome = cas.evict_for_write_blocking(enforce_zero, true);
+            // A closed channel means the receiver has gone.
             let _ = done_tx.send(outcome);
         });
         match done_rx.await {
@@ -3509,9 +3513,7 @@ impl Cas {
         }
         use bucket_cell::bucket::Bucket as _;
         match self.bucket.now() {
-            0 => std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX)),
+            0 => bucket_cell::clock::Clock::Host.now(),
             now => now,
         }
     }
@@ -3695,6 +3697,7 @@ impl Cas {
                 };
             let reservation = match self.store.admit(packed) {
                 Ok(reservation) => reservation,
+                // Reclaim pinned cache space before retrying admission.
                 Err(_) if self.store.cache_pinned() > 0 => {
                     // Charge EVERY buffer still retained on this future's stack before awaiting
                     // `reclaim_cache` / `evict_for_write` so stalled writers cannot accumulate
@@ -3744,6 +3747,7 @@ impl Cas {
             .await;
             match written {
                 Ok(pack) => {
+                    // Commit the reservation. Its byte count is already accounted for.
                     let _ = reservation.commit();
                     self.learn_pack(&pack);
                     self.uploads.sealed(pack);
@@ -3805,6 +3809,7 @@ impl Cas {
                                 self.settings.pack_bytes,
                             ) {
                                 Ok(reservation) => Ok(reservation),
+                                // Reclaim pinned cache space before retrying admission.
                                 Err(_) if self.store.cache_pinned() > 0 => {
                                     // Reclaim space pinned by partial `.copen` cache packs before
                                     // retrying admission (review 571 #3672, review 578 #3718).
@@ -4031,6 +4036,7 @@ impl Cas {
             .saturating_add(format::TRAILER);
         let reservation = match self.store.admit(packed) {
             Ok(reservation) => reservation,
+            // Reclaim pinned cache space before retrying admission.
             Err(_) if self.store.cache_pinned() > 0 => {
                 self.writer.reclaim_cache().await;
                 self.store.admit(packed)?
@@ -4180,6 +4186,7 @@ impl Cas {
             bucket_cell::buggify::probe("cas_hit_memory");
             self.counts.from_memory.fetch_add(1, Ordering::Relaxed);
             if want == 0 {
+                // A closed channel means the receiver has gone.
                 let _ = tx.send(Ok(proto::GetBlobResponse { data: Vec::new(), offset })).await;
                 return;
             }
@@ -4244,6 +4251,7 @@ impl Cas {
                         let take = (digest.size - pos).min(format::STREAM_CHUNK as u64) as usize;
                         let Some(file_off) = local.stored.offset.checked_add(pos) else {
                             if sent_any {
+                                // A closed channel means the receiver has gone.
                                 let _ = tx
                                     .send(Err(Status::data_loss("local pack offset overflow")))
                                     .await;
@@ -4263,6 +4271,7 @@ impl Cas {
                                     self.forget_placed(&digest.sha, local.pack, local.stored);
                                 }
                                 if sent_any {
+                                    // A closed channel means the receiver has gone.
                                     let _ = tx
                                         .send(Err(Status::unavailable(format!(
                                             "reading local pack mid-stream: {err}"
@@ -4310,6 +4319,7 @@ impl Cas {
                             self.counts.corrupt.fetch_add(1, Ordering::Relaxed);
                             self.forget_placed(&digest.sha, local.pack, local.stored);
                             if sent_any {
+                                // A closed channel means the receiver has gone.
                                 let _ = tx
                                     .send(Err(Status::data_loss(format!(
                                         "{}: corrupt local pack",
@@ -4320,10 +4330,12 @@ impl Cas {
                             }
                         } else {
                             if want == 0 {
+                                // A closed channel means the receiver has gone.
                                 let _ = tx
                                     .send(Ok(proto::GetBlobResponse { data: Vec::new(), offset }))
                                     .await;
                             } else if let Some((chunk_off, buf)) = held_final {
+                                // A closed channel means the receiver has gone.
                                 let _ = tx
                                     .send(Ok(proto::GetBlobResponse {
                                         data: buf,
@@ -4339,6 +4351,7 @@ impl Cas {
                 }
             } else if let Some(blob) = self.here_with(&digest, Some(local)).await {
                 if want == 0 {
+                    // A closed channel means the receiver has gone.
                     let _ = tx.send(Ok(proto::GetBlobResponse { data: Vec::new(), offset })).await;
                     return;
                 }
@@ -4381,6 +4394,7 @@ impl Cas {
                 bucket_cell::buggify::probe("cas_hit_peer_inline");
                 self.counts.from_peers.fetch_add(1, Ordering::Relaxed);
                 if want == 0 {
+                    // A closed channel means the receiver has gone.
                     let _ = tx.send(Ok(proto::GetBlobResponse { data: Vec::new(), offset })).await;
                     return;
                 }
@@ -4620,6 +4634,7 @@ impl Cas {
                 Status::not_found(format!("{sha}: no host has it, nor the bucket"))
             }
         };
+        // A closed channel means the receiver has gone.
         let _ = tx.send(Err(status)).await;
     }
 
@@ -6261,6 +6276,7 @@ impl Cas {
         // `Flush` never succeeds before any unmanifested legacy `.up` pack has a durable manifest
         // published in `_cas/index/` (board 16051).
         if !*self.up_reconciled.borrow() {
+            // The watch sender lives as long as this operation.
             let _ = self.up_reconciled.subscribe().wait_for(|done| *done).await;
         }
         flush.wait().await

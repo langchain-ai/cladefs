@@ -197,7 +197,7 @@ impl<S: Read + Write> LisafsClient<S> {
         }
         let mut w = Writer::with_capacity(2usize.saturating_add(fds.len().saturating_mul(8)));
         w.fd_array(fds).map_err(|_| libc::EINVAL)?;
-        let _ = self.rpc(MID_CLOSE, w.as_slice())?;
+        self.rpc(MID_CLOSE, w.as_slice())?;
         Ok(())
     }
 
@@ -207,7 +207,7 @@ impl<S: Read + Write> LisafsClient<S> {
         }
         let mut w = Writer::with_capacity(2usize.saturating_add(fds.len().saturating_mul(8)));
         w.fd_array(fds).map_err(|_| libc::EINVAL)?;
-        let _ = self.rpc(MID_FSYNC, w.as_slice())?;
+        self.rpc(MID_FSYNC, w.as_slice())?;
         Ok(())
     }
 
@@ -343,7 +343,7 @@ impl<S: Read + Write> LisafsClient<S> {
         w.u64(mode);
         w.u64(offset);
         w.u64(length);
-        let _ = self.rpc(MID_FALLOCATE, w.as_slice())?;
+        self.rpc(MID_FALLOCATE, w.as_slice())?;
         Ok(())
     }
 
@@ -360,7 +360,7 @@ impl<S: Read + Write> LisafsClient<S> {
         w.u64(dir_fd);
         w.u32(linux_flags);
         w.sized_bytes(name).map_err(|_| libc::ENAMETOOLONG)?;
-        let _ = self.rpc(MID_UNLINK_AT, w.as_slice())?;
+        self.rpc(MID_UNLINK_AT, w.as_slice())?;
         Ok(())
     }
 
@@ -383,7 +383,7 @@ impl<S: Read + Write> LisafsClient<S> {
             w.u32(linux_flags);
             MID_RENAME_AT2
         };
-        let _ = self.rpc(mid, w.as_slice())?;
+        self.rpc(mid, w.as_slice())?;
         Ok(())
     }
 
@@ -434,7 +434,7 @@ impl<S: Read + Write> LisafsClient<S> {
         w.u32(linux_flags);
         w.sized_bytes(name).map_err(|_| libc::ENAMETOOLONG)?;
         w.sized_bytes(value).map_err(|_| libc::E2BIG)?;
-        let _ = self.rpc(MID_FSET_XATTR, w.as_slice())?;
+        self.rpc(MID_FSET_XATTR, w.as_slice())?;
         Ok(())
     }
 
@@ -452,12 +452,12 @@ impl<S: Read + Write> LisafsClient<S> {
         let mut w = Writer::with_capacity(64);
         w.u64(control_fd);
         w.sized_bytes(name).map_err(|_| libc::ENAMETOOLONG)?;
-        let _ = self.rpc(MID_FREMOVE_XATTR, w.as_slice())?;
+        self.rpc(MID_FREMOVE_XATTR, w.as_slice())?;
         Ok(())
     }
 
     pub fn internal_shutdown(&mut self) -> FsResult<()> {
-        let _ = self.rpc(MID_INTERNAL_SHUTDOWN, &[])?;
+        self.rpc(MID_INTERNAL_SHUTDOWN, &[])?;
         Ok(())
     }
 }

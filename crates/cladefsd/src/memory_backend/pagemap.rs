@@ -39,6 +39,7 @@ const PTE_MARKER_UFFD_WP_OFFSET: u64 = 1;
 /// `/proc/kpageflags` bit 24 (`include/uapi/linux/kernel-page-flags.h`, Linux 2.6.29+).
 const KPF_ZERO_PAGE: u64 = 1 << 24;
 
+// This kernel property is common to the process.
 static PTE_MARKER_SWAP_TYPE: OnceLock<Option<u64>> = OnceLock::new();
 
 /// Dynamically discovers the running kernel's `SWP_PTE_MARKER` swap type (5-bit value, e.g. 31)
@@ -124,6 +125,7 @@ fn probe_pte_marker_swap_type() -> Option<u64> {
                             {
                                 let mut raw = [0u8; size_of::<u64>()];
                                 let byte_off = (ptr as u64 / ps as u64) * size_of::<u64>() as u64;
+                                // Without a complete kernel sample the page cannot be classified.
                                 if read_at_to_eof(&pm, byte_off, &mut raw).ok()
                                     == Some(size_of::<u64>())
                                 {
@@ -196,11 +198,14 @@ const PREAD_ENTRIES: usize = 4096;
 /// Whether the running kernel supports `PAGEMAP_SCAN` (Linux 6.7+). Cleared once `ENOTTY`,
 /// `ENOSYS`, or `EOPNOTSUPP` is observed so Linux 6.5–6.6 hosts fall back to `pread` without
 /// retrying the ioctl on every scan (board 15517).
+// The ioctl is a kernel capability shared by the process.
 static PAGEMAP_SCAN_SUPPORTED: AtomicBool = AtomicBool::new(true);
 
+// This process reads one host kernel page table.
 static KPAGEFLAGS: OnceLock<Option<File>> = OnceLock::new();
 
 fn kpageflags() -> Option<&'static File> {
+    // Without a complete kernel sample the page cannot be classified.
     KPAGEFLAGS.get_or_init(|| File::open("/proc/kpageflags").ok()).as_ref()
 }
 
@@ -398,6 +403,7 @@ fn is_zero_pfn(kpf: &File, pfn: u64, zero_pfns: &mut HashSet<u64>) -> bool {
         return false;
     };
     let mut raw = [0u8; size_of::<u64>()];
+    // Without a complete kernel sample the page cannot be classified.
     if read_at_to_eof(kpf, off, &mut raw).ok() != Some(size_of::<u64>()) {
         return false;
     }

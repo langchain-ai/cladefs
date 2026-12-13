@@ -226,6 +226,7 @@ fn copy_and_sha256_bounded(src: &Path, dst: &Path, max_bytes: u64) -> Result<Str
             Ok(n) => n,
             Err(e) => {
                 drop(out);
+                // Cleanup only. The path may already be gone.
                 let _ = std::fs::remove_file(dst);
                 return Err(Status::failed_precondition(format!(
                     "reading snapshot file {}: {e}",
@@ -236,6 +237,7 @@ fn copy_and_sha256_bounded(src: &Path, dst: &Path, max_bytes: u64) -> Result<Str
         total = total.saturating_add(n as u64);
         if total > max_bytes {
             drop(out);
+            // Cleanup only. The path may already be gone.
             let _ = std::fs::remove_file(dst);
             return Err(Status::failed_precondition(format!(
                 "snapshot file {} exceeds limit of {max_bytes} bytes",
@@ -244,6 +246,7 @@ fn copy_and_sha256_bounded(src: &Path, dst: &Path, max_bytes: u64) -> Result<Str
         }
         if let Err(e) = out.write_all(&buf[..n]) {
             drop(out);
+            // Cleanup only. The path may already be gone.
             let _ = std::fs::remove_file(dst);
             return Err(Status::internal(format!(
                 "writing private snapshot copy {}: {e}",
@@ -290,6 +293,7 @@ impl ScratchDir {
                         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
                         .open(&path)
                         .map_err(|e| {
+                            // Cleanup only. The path may already be gone.
                             let _ = std::fs::remove_dir(&path);
                             Status::failed_precondition(format!(
                                 "opening snapshot scratch directory {}: {e}",
@@ -297,6 +301,7 @@ impl ScratchDir {
                             ))
                         })?;
                     let meta = dir.metadata().map_err(|e| {
+                        // Cleanup only. The path may already be gone.
                         let _ = std::fs::remove_dir(&path);
                         Status::failed_precondition(format!(
                             "stat snapshot scratch directory {}: {e}",
@@ -590,6 +595,7 @@ impl VsockBridge {
         use std::os::unix::ffi::OsStrExt as _;
         use std::os::unix::fs::PermissionsExt as _;
 
+        // Cleanup only. The path may already be gone.
         let _ = std::fs::remove_file(&public_vsock);
         let public_target = symlink_target_from(&public_vsock, private_vsock)?;
         symlink(&public_target, &public_vsock).map_err(|e| {
@@ -612,6 +618,7 @@ impl VsockBridge {
             jail_os.push(format!("_{port}"));
             let jail_sock = PathBuf::from(jail_os);
 
+            // Cleanup only. The path may already be gone.
             let _ = std::fs::remove_file(&jail_sock);
             let listener = tokio::net::UnixListener::bind(&jail_sock).map_err(|e| {
                 Status::internal(format!(
@@ -629,6 +636,7 @@ impl VsockBridge {
             // SAFETY: valid NUL-terminated path to the socket we just bound in our exclusive dir.
             if unsafe { libc::lchown(c_sock.as_ptr(), vm_uid, vm_gid) } < 0 {
                 let err = std::io::Error::last_os_error();
+                // Cleanup only. The path may already be gone.
                 let _ = std::fs::remove_file(&jail_sock);
                 return Err(Status::internal(format!(
                     "chown jailed vsock port proxy {}: {err}",
@@ -638,6 +646,7 @@ impl VsockBridge {
             if let Err(e) =
                 std::fs::set_permissions(&jail_sock, std::fs::Permissions::from_mode(0o600))
             {
+                // Cleanup only. The path may already be gone.
                 let _ = std::fs::remove_file(&jail_sock);
                 return Err(Status::internal(format!(
                     "chmod jailed vsock port proxy {}: {e}",
@@ -662,6 +671,7 @@ impl VsockBridge {
                         tokio::time::sleep(Duration::from_millis(50)).await;
                         continue;
                     };
+                    // No credentials means the connection is refused.
                     let allowed = from_fc.peer_cred().ok().is_some_and(|cred| cred.uid() == vm_uid);
                     if !allowed {
                         continue;
@@ -690,13 +700,16 @@ impl VsockBridge {
 
 impl Drop for VsockBridge {
     fn drop(&mut self) {
+        // The worker may already have stopped.
         let _ = self.stop.send(true);
         for task in &self.tasks {
             task.abort();
         }
         for sock in &self.port_sockets {
+            // Cleanup only. The path may already be gone.
             let _ = std::fs::remove_file(sock);
         }
+        // Cleanup only. The path may already be gone.
         let _ = std::fs::remove_file(&self.public_vsock);
     }
 }
@@ -706,6 +719,7 @@ struct RemoveFileOnDrop(PathBuf);
 
 impl Drop for RemoveFileOnDrop {
     fn drop(&mut self) {
+        // Cleanup only. The path may already be gone.
         let _ = std::fs::remove_file(&self.0);
     }
 }
@@ -740,6 +754,7 @@ impl VmCleanup {
             }
         }
         if let Some(cg) = self.cgroup.take() {
+            // Already shutting down. No new work depends on this cleanup.
             let _ = tokio::task::spawn_blocking(move || cg.cleanup()).await;
         }
         if let Some(auto_mem) = self.auto_mem.take() {
@@ -752,6 +767,7 @@ impl VmCleanup {
         // Remove the per-VM jail directory and release the UID/GID lease LAST, only after
         // Firecracker is reaped and all socket listeners inside the jail have stopped.
         if let Some(jail) = self.jail.take() {
+            // Already shutting down. No new work depends on this cleanup.
             let _ = tokio::task::spawn_blocking(move || jail.cleanup()).await;
         }
     }
@@ -1413,11 +1429,13 @@ impl Vm {
             let meta = match read_snapshot_meta(&verify_src) {
                 Ok(m) => m,
                 Err(err) => {
+                    // Cleanup only. The path may already be gone.
                     let _ = std::fs::remove_file(&verify_dst);
                     return Err(err);
                 }
             };
             if actual_sha256 != meta.state_sha256 {
+                // Cleanup only. The path may already be gone.
                 let _ = std::fs::remove_file(&verify_dst);
                 return Err(Status::failed_precondition(format!(
                     "snapshot file {} digest does not match its metadata sidecar (mismatched or \
@@ -1709,6 +1727,7 @@ impl Vm {
             let load_call =
                 fc_http::request(&api_sock, "PUT", "/snapshot/load", Some(&body), SNAPSHOT_TIMEOUT)
                     .await;
+            // Cleanup only. The path may already be gone.
             let _ = std::fs::remove_file(&verified_snap);
             load_call?;
 
@@ -1924,6 +1943,7 @@ impl Vm {
             }
             let mut guard = child_slot.lock().await;
             if let Some(c) = guard.as_mut() {
+                // Reap on teardown. The child may already be gone.
                 let _ = c.kill();
             }
         });
@@ -2155,6 +2175,7 @@ impl Vm {
 
     pub(crate) async fn wait(&self) -> Ended {
         let mut ended = self.ended.clone();
+        // Missing exit status is handled as a lost worker below.
         let how = ended.wait_for(Option::is_some).await.ok().and_then(|h| h.clone());
         how.unwrap_or_else(|| Ended::Failed("firecracker waiter ended unexpectedly".into()))
     }
@@ -2183,6 +2204,7 @@ fn write_snapshot_meta_file(
             },
         )?;
     if let Err(e) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+        // Cleanup only. The path may already be gone.
         let _ = std::fs::remove_file(tmp);
         return Err(Status::internal(format!(
             "writing snapshot metadata {}: {e}",
@@ -2672,8 +2694,11 @@ impl ChildKillOnDrop {
 
     async fn kill_and_wait(&mut self) {
         if let Some(mut child) = self.0.take() {
+            // Already shutting down. No new work depends on this cleanup.
             let _ = tokio::task::spawn_blocking(move || {
+                // Reap on teardown. The child may already be gone.
                 let _ = child.kill();
+                // Reap on teardown. The child may already be gone.
                 let _ = child.wait();
             })
             .await;
@@ -2690,6 +2715,7 @@ impl Drop for ChildKillOnDrop {
         if let Some(mut child) = self.0.take() {
             // Last resort if even the task awaiting the spawner disappeared.
             let _ = child.kill();
+            // Reap even if the child exited before kill. Drop has no caller to notify.
             let _ = child.wait();
         }
     }
@@ -2747,11 +2773,14 @@ fn raise_negative_oom_score_adj(path: &std::ffi::CStr) {
         }
         let mut first = [0u8; 1];
         let n = libc::read(rfd, first.as_mut_ptr().cast::<libc::c_void>(), 1);
+        // Close the handoff pipe even if the child already exited.
         let _ = libc::close(rfd);
         if n == 1 && first[0] == b'-' {
             let wfd = libc::open(path.as_ptr(), libc::O_WRONLY | libc::O_TRUNC | libc::O_CLOEXEC);
             if wfd >= 0 {
+                // Close the handoff pipe even if the child already exited.
                 let _ = libc::write(wfd, b"0\n".as_ptr().cast::<libc::c_void>(), 2);
+                // Close the handoff pipe even if the child already exited.
                 let _ = libc::close(wfd);
             }
         }
@@ -2885,8 +2914,9 @@ fn spawn_console_pump(
     // SAFETY: valid owned pipe fd; setting O_NONBLOCK for Tokio AsyncFd polling.
     unsafe {
         let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
-        if flags >= 0 {
-            let _ = libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+        if flags < 0 || libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            log::warn!("machined: cannot poll console pipe: {}", std::io::Error::last_os_error());
+            return;
         }
     }
     // SAFETY: `fd` is an exclusively owned `OwnedFd` that remains open until `AsyncFd` is dropped.
@@ -2908,9 +2938,11 @@ fn spawn_console_pump(
             match res {
                 Ok(Ok(0)) => return,
                 Ok(Err(e)) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                // Stop forwarding on a failed read.
                 Ok(Err(_)) => return,
                 Ok(Ok(n)) => {
                     let mut out = console.lock().unwrap_or_else(|e| e.into_inner());
+                    // Diagnostic output only. The console consumer may be gone.
                     let _ = out.write_all(&buf[..n]);
                 }
                 Err(_would_block) => {}

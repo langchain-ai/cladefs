@@ -295,6 +295,7 @@ impl PinKeeper {
                                 );
                                 wait = TRANSIENT_REFRESH_RETRY.min(snapshot.lease_remaining_at(now));
                             }
+                            // A timeout halts the snapshot just like an expired lease.
                             Err(_) => {
                                 log::warn!(
                                     "cladefs: reader pin {} for cell {} refresh timed out at local lease deadline; halting snapshot",
@@ -730,6 +731,7 @@ impl ReadOnlyCell {
                 let after = match bucket_cell::states::read_trusted(&*bucket, cell).await {
                     Ok(after) => after,
                     Err(bucket_cell::Error::Raced) => {
+                        // Preserve the open error. An unreleased pin expires with its lease.
                         let _ = pin.release(&*bucket).await;
                         if attempt + 1 < MAX_OPEN_RETRIES {
                             bucket.pause(attempt as u32 + 1).await;
@@ -745,6 +747,7 @@ impl ReadOnlyCell {
                 let after_head = match after.head() {
                     Ok(h) => h,
                     Err(err) => {
+                        // Preserve the open error. An unreleased pin expires with its lease.
                         let _ = pin.release(&*bucket).await;
                         return Err(bucket_err(err));
                     }
@@ -758,6 +761,7 @@ impl ReadOnlyCell {
                 let lease = PinLease::new(acquired_at);
                 if !(head_same && version_same) || lease.is_expired_at(Monotonic::now()) {
                     bucket_cell::buggify::probe("read_only_open_retried");
+                    // Preserve the open error. An unreleased pin expires with its lease.
                     let _ = pin.release(&*bucket).await;
                     continue;
                 }
@@ -770,6 +774,7 @@ impl ReadOnlyCell {
             let keys_hold = runtime.keys.ring.hold(Arc::clone(&ring));
             if crate::bucket::is_forgotten_on(&host, cell) {
                 if let Some((pin, _)) = pin_and_lease {
+                    // Preserve the open error. An unreleased pin expires with its lease.
                     let _ = pin.release(&*bucket).await;
                 }
                 return Err(Errno::EACCES.into());
@@ -783,6 +788,7 @@ impl ReadOnlyCell {
                 Ok(fetcher) => fetcher,
                 Err(failure) => {
                     if let Some((pin, _)) = pin_and_lease {
+                        // Preserve the open error. An unreleased pin expires with its lease.
                         let _ = pin.release(&*bucket).await;
                     }
                     return Err(failure_err(failure));
@@ -797,6 +803,7 @@ impl ReadOnlyCell {
             std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
             if ring.is_revoked() || crate::bucket::is_forgotten_on(&host, cell) {
                 if let Some((pin, _)) = pin_and_lease {
+                    // Preserve the open error. An unreleased pin expires with its lease.
                     let _ = pin.release(&*bucket).await;
                 }
                 return Err(Errno::EACCES.into());
@@ -806,6 +813,7 @@ impl ReadOnlyCell {
                 .is_some_and(|(_, lease)| lease.is_expired_at(Monotonic::now()))
             {
                 if let Some((pin, _)) = pin_and_lease {
+                    // Preserve the open error. An unreleased pin expires with its lease.
                     let _ = pin.release(&*bucket).await;
                 }
                 continue;

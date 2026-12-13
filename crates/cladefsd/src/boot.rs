@@ -53,6 +53,7 @@ pub(super) async fn boot_embedded_with_vars(
             .rev()
             .find(|(k, v)| k == "CLADEFSD_TOKEN" && !v.is_empty())
             .map(|(_, v)| v.clone())
+            // An unset token supplies no override.
             .or_else(|| node_local::env::var("CLADEFSD_TOKEN").ok().filter(|v| !v.is_empty()));
         if let Some(raw) = token_raw {
             let token: u64 = raw.parse().with_context(|| {
@@ -66,16 +67,20 @@ pub(super) async fn boot_embedded_with_vars(
     // Install typed host configuration (home bucket URL, token, KMS & per-bucket overrides,
     // zstd level, bucket & pager worker thread counts) before opening any bucket or cell.
     daemon.host.configure_with_vars(&config, extra_vars).map_err(anyhow::Error::msg)?;
+    // Once initialized, keep the first registration.
     let _ = daemon.stats_file.set(config.telemetry.stats_file.clone());
+    // Once initialized, keep the first registration.
     let _ = daemon.peer_tls_dir.set(config.peers.tls_dir.clone());
+    // Once initialized, keep the first registration.
     let _ = daemon.peer_insecure_disable_mtls.set(config.peers.insecure_disable_mtls);
     daemon.exports.configure(config.serve_9p.clone(), config.serve_nfs.clone());
+    // Once initialized, keep the first registration.
     let _ = daemon.migration_idle.set(
         config.peers.migration_idle_secs.map(Duration::from_secs).unwrap_or(crate::migration::IDLE),
     );
 
     let socket = config.daemon.vm_socket.clone();
-    let _ = cladefs_core::bucket::Host::from_host(&daemon.host).map_err(anyhow::Error::msg)?;
+    cladefs_core::bucket::Host::from_host(&daemon.host).map_err(anyhow::Error::msg)?;
 
     // Apply all host-wide memory and upload settings BEFORE opening the bucket or starting any
     // background thread (e.g. the stats thread started by `daemon_bucket_on`) so nothing can
@@ -85,9 +90,11 @@ pub(super) async fn boot_embedded_with_vars(
             .map_err(anyhow::Error::msg)?;
     }
     if let Some(secs) = config.bucket.upload_interval_secs {
+        // Once initialized, keep the first registration.
         let _ = daemon.default_upload_interval.set(Duration::from_secs(secs));
     }
     if let Some(disk_private) = config.memory.disk_private_bytes {
+        // Once initialized, keep the first registration.
         let _ = daemon.disk_private_bytes.set(disk_private.bytes());
     }
     let governed = if let Some(memory) = config.memory.bytes {
@@ -500,6 +507,7 @@ pub(super) async fn boot_embedded_with_vars(
     })();
 
     if let Err(err) = publish_rest {
+        // Startup already failed. Preserve its error after bounded teardown.
         let _ = daemon.drain(Duration::from_secs(5)).await;
         daemon.serving.send_replace(false);
         return Err(err);
@@ -978,6 +986,7 @@ impl BucketWarmTask {
             },
             None => Ok(()),
         };
+        // Dropping the cancellation sender disarms it.
         let _ = self.cancel.take();
         result
     }
@@ -987,6 +996,7 @@ impl BucketWarmTask {
     /// and cancelled on `daemon.draining`.
     fn detach(mut self, daemon: &Arc<Daemon>) {
         if let Some(cancel) = self.cancel.take() {
+            // The worker may already have stopped.
             let _ = cancel.send(false);
         }
         if let Some(handle) = self.handle.take() {
@@ -1012,6 +1022,7 @@ impl BucketWarmTask {
 impl Drop for BucketWarmTask {
     fn drop(&mut self) {
         if let Some(cancel) = self.cancel.take() {
+            // The worker may already have stopped.
             let _ = cancel.send(true);
         }
     }
@@ -1039,6 +1050,7 @@ fn start_bucket_warm(
         let cancelled = async move {
             match cancel_rx.await {
                 Ok(true) => {}
+                // Only an explicit true cancels warm-up.
                 Ok(false) | Err(_) => std::future::pending::<()>().await,
             }
         };
@@ -1086,6 +1098,7 @@ fn start_bucket_warm(
             {
                 Ok(Ok(((), ()))) => Ok(()),
                 Ok(Err(err)) => Err(err),
+                // Startup prefetch only. An incomplete warm-up leaves normal loading to the RPC.
                 Err(_) => {
                     log::warn!(
                         "cladefsd: startup home bucket warm-up timed out after {}s; deferring to \
@@ -1124,7 +1137,7 @@ pub(crate) async fn warm_home_bucket_if_formatted(daemon: &Arc<Daemon>) {
     if home_bucket.is_warm()
         && cladefs_core::host_cell::has_loaded_gates_on(&daemon.host, &host_cfg.bucket)
     {
-        let _ = crate::storage::install_daemon_bucket_on(daemon, home_bucket);
+        crate::storage::install_daemon_bucket_on(daemon, home_bucket);
         return;
     }
     if tokio::time::timeout(STARTUP_WARM_TIMEOUT, async {
@@ -1134,14 +1147,16 @@ pub(crate) async fn warm_home_bucket_if_formatted(daemon: &Arc<Daemon>) {
             bucket_cell::identity::registry_once(&*home_bucket.own()),
         )
         .await;
-        let (Ok(Some(gates)), Ok(Some(identity)), mut registry) =
-            (formats_res, identity_res, registry_res.ok().flatten())
+        let (Ok(Some(gates)), Ok(Some(identity)), Ok(mut registry)) =
+            (formats_res, identity_res, registry_res)
         else {
             return;
         };
         if registry.is_none() {
-            registry =
-                bucket_cell::identity::registry_once(&*home_bucket.own()).await.ok().flatten();
+            let Ok(loaded) = bucket_cell::identity::registry_once(&*home_bucket.own()).await else {
+                return;
+            };
+            registry = loaded;
         }
         let Some(registry) = registry else {
             return;

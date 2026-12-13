@@ -362,6 +362,7 @@ impl VmJail {
         require_isolation_privileges()?;
         let jail_dir = fc_dir.join(format!("{seq}"));
         let root_dir = jail_dir.join("r");
+        // Cleanup only. The path may already be gone.
         let _ = fs::remove_dir_all(&jail_dir);
 
         fs::DirBuilder::new().mode(0o700).create(&jail_dir).map_err(|e| {
@@ -369,6 +370,7 @@ impl VmJail {
         })?;
         // Ensure exact 0700 independent of umask.
         fs::set_permissions(&jail_dir, fs::Permissions::from_mode(0o700)).map_err(|e| {
+            // Cleanup only. The path may already be gone.
             let _ = fs::remove_dir_all(&jail_dir);
             Status::internal(format!("chmod VM jail directory {}: {e}", jail_dir.display()))
         })?;
@@ -389,6 +391,7 @@ impl VmJail {
         })();
 
         if let Err(e) = init {
+            // Cleanup only. The path may already be gone.
             let _ = fs::remove_dir_all(&jail_dir);
             return Err(Status::internal(format!(
                 "initializing VM jail skeleton in {}: {e}",
@@ -657,6 +660,7 @@ impl VmJail {
     /// Removes the per-VM jail directory (must be called only after Firecracker has exited) and
     /// releases the per-VM UID/GID lease back to [`UidPool`].
     pub(crate) fn cleanup(self) {
+        // Cleanup only. The path may already be gone.
         let _ = fs::remove_dir_all(&self.jail_dir);
         drop(self.uid_lease);
     }
@@ -904,6 +908,7 @@ fn parse_misc_dev_minor(misc: &str, dev_name: &str) -> Option<u32> {
         if let (Some(minor), Some(name)) = (fields.next(), fields.next())
             && name == dev_name
         {
+            // None rejects an invalid or out-of-range field.
             return minor.parse().ok();
         }
     }
@@ -1054,18 +1059,21 @@ mod elf_deps {
 
     fn read_u16_le(buf: &[u8], off: usize) -> Option<u16> {
         let end = off.checked_add(2)?;
+        // A truncated ELF field invalidates the input.
         let bytes: [u8; 2] = buf.get(off..end)?.try_into().ok()?;
         Some(u16::from_le_bytes(bytes))
     }
 
     fn read_u32_le(buf: &[u8], off: usize) -> Option<u32> {
         let end = off.checked_add(4)?;
+        // A truncated ELF field invalidates the input.
         let bytes: [u8; 4] = buf.get(off..end)?.try_into().ok()?;
         Some(u32::from_le_bytes(bytes))
     }
 
     fn read_u64_le(buf: &[u8], off: usize) -> Option<u64> {
         let end = off.checked_add(8)?;
+        // A truncated ELF field invalidates the input.
         let bytes: [u8; 8] = buf.get(off..end)?.try_into().ok()?;
         Some(u64::from_le_bytes(bytes))
     }
@@ -1074,6 +1082,7 @@ mod elf_deps {
         let tail = buf.get(off..)?;
         let nul = tail.iter().position(|&b| b == 0)?;
         let slice = tail.get(..nul)?;
+        // None rejects an invalid or out-of-range field.
         std::str::from_utf8(slice).ok().map(str::to_owned)
     }
 
@@ -1183,6 +1192,7 @@ mod elf_deps {
                     }
                     DT_STRTAB => strtab_vaddr = Some(val),
                     DT_STRSZ => {
+                        // None rejects an invalid or out-of-range field.
                         strsz = usize::try_from(val).ok().filter(|&n| n <= MAX_STRTAB_BYTES);
                     }
                     DT_RPATH | DT_RUNPATH => {

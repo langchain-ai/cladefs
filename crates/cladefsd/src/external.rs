@@ -86,6 +86,7 @@ impl ExternalVmSocketGuard {
                     status.message(),
                 );
             }
+            // Timeout is logged below and local teardown continues.
             Err(_) => {
                 log::warn!(
                     "cladefsd: ServeVmCells close for {} timed out after {CLOSE_TIMEOUT:?}; \

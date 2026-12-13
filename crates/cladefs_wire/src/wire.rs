@@ -1651,6 +1651,7 @@ pub fn try_send_frame(stream: &Stream, mut header: Header, payload: &[u8]) {
         let header_bytes = header.as_bytes();
         let parts: &[&[u8]] =
             if payload.is_empty() { &[header_bytes] } else { &[header_bytes, payload] };
+        // Final nonblocking notification. Disconnect also signals loss.
         let _ = send_parts_flags(stream, parts, &[], SEND_FLAGS | libc::MSG_DONTWAIT);
     }
     #[cfg(madsim)]

@@ -402,6 +402,7 @@ impl Drop for EmbeddedCell {
         drop(self.daemon.spawn(async move {
             if let Some((stop, task)) = behind {
                 drop(stop);
+                // Joining on shutdown. The task may already be cancelled.
                 let _ = task.await;
             }
             // Its cell, opened under its hold, says as it closes, which the table waits for
@@ -571,6 +572,7 @@ impl EmbeddedCell {
         let behind = self.behind.lock().unwrap_or_else(PoisonError::into_inner).take();
         if let Some((stop, task)) = behind {
             drop(stop);
+            // Joining on shutdown. The task may already be cancelled.
             let _ = task.await;
         }
         let hold = self

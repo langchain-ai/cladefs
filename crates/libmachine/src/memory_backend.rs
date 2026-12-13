@@ -344,6 +344,7 @@ impl MemoryBackend {
                         Ok(()) => FromVmm::Mapped { id },
                         Err(error) => FromVmm::MapRefused { id, error: error.clone() },
                     };
+                    // Final notification only. Disconnect also tells the peer to stop.
                     let _ = protocol::send_nonblocking(&stream, &answer, &[], wait_write);
                     applied?;
                 }
@@ -455,6 +456,7 @@ impl MemoryBackend {
                 }
                 reader_lost.store(true, Ordering::Release);
                 reader_pending.lock().unwrap_or_else(|e| e.into_inner()).take();
+                // Final notification only. Disconnect also tells the peer to stop.
                 let _ = reader_writer
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -565,12 +567,14 @@ impl MemoryBackend {
 
     fn mark_lost(&self) {
         self.lost.store(true, Ordering::Release);
+        // The peer may already have disconnected during teardown.
         let _ = self.writer.lock().unwrap_or_else(|e| e.into_inner()).shutdown(Shutdown::Both);
     }
 }
 
 impl Drop for MemoryBackend {
     fn drop(&mut self) {
+        // The peer may already have disconnected during teardown.
         let _ = self.writer.lock().unwrap_or_else(|e| e.into_inner()).shutdown(Shutdown::Both);
     }
 }

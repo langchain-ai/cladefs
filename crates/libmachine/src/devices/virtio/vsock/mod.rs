@@ -149,6 +149,7 @@ fn read_packet(
         let take = (desc.len() as usize).min(limit - bytes.len());
         let start = bytes.len();
         bytes.resize(start + take, 0);
+        // An invalid descriptor or unavailable ring yields no packet.
         mem.read_slice(&mut bytes[start..], desc.addr()).ok()?;
         if bytes.len() == limit {
             break;
@@ -329,6 +330,7 @@ impl VirtioDevice for VsockDevice {
         s.transport_reset();
         drop(s);
         self.shared.notify();
+        // Wakeups coalesce. The consumer rechecks the shared state.
         let _ = self.wake.write(1);
         Ok(())
     }
@@ -414,6 +416,7 @@ impl VsockDevice {
         drop(s);
         if self.active {
             self.shared.notify();
+            // Wakeups coalesce. The consumer rechecks the shared state.
             let _ = self.wake.write(1);
         }
         Ok(())

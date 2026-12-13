@@ -390,6 +390,7 @@ fn init_daemon_logging(
         ensure!(rc >= 0, "dup2(stderr) failed: {}", std::io::Error::last_os_error());
     }
     cladefsd::logging::to_stderr_with(telemetry)?;
+    // Once initialized, keep the first registration.
     let _ = LOGGING_INIT.set(());
     Ok(())
 }

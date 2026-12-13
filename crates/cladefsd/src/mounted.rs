@@ -424,6 +424,7 @@ pub(crate) async fn mount(daemon: &Arc<Daemon>, key: Key) -> Result<Mounted, cel
         work.mounted.forget(key, &slot, &disk);
         mounted
     });
+    // Convert task failure into an error for the caller below.
     mounting.await.unwrap_or_else(|err| {
         log::error!("cladefsd: mounting a disk: {err}");
         Err(Errno::EIO.into())
@@ -486,6 +487,7 @@ pub(crate) async fn unmount(daemon: &Arc<Daemon>, key: Key, force: bool) -> Resu
         work.mounted.forget(key, &slot, &disk);
         unmounted
     });
+    // Convert task failure into an error for the caller below.
     unmounting.await.unwrap_or_else(|err| {
         log::error!("cladefsd: unmounting a disk: {err}");
         Err(Errno::EIO)
@@ -523,6 +525,7 @@ async fn detach(held: &mut Option<Disk>, force: bool) -> Result<(), Errno> {
 pub(crate) fn list(daemon: &Daemon) -> Vec<Mounted> {
     let all = daemon.mounted.all().into_iter();
     all.filter_map(|(key, slot)| {
+        // A busy slot is skipped by this nonblocking inspection.
         let disk = slot.try_lock().ok()?;
         let disk = disk.as_ref().filter(|disk| disk.device.failed().is_none())?;
         Some(disk.mounted(key))
@@ -602,6 +605,7 @@ async fn abandon(daemon: &Arc<Daemon>, key: Key) -> bool {
         work.mounted.forget(key, &slot, &held);
         had
     });
+    // Convert task failure into an error for the caller below.
     abandoning.await.unwrap_or_else(|err| {
         log::error!("cladefsd: letting a mounted disk go: {err}");
         false

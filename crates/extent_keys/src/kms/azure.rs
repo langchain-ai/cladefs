@@ -725,6 +725,7 @@ impl Fetcher {
             Source::Static(_) => unreachable!("never fetched"),
             Source::Federated { url, client_id, file } => {
                 let assertion =
+                    // Azure client credentials live outside the simulation.
                     std::fs::read_to_string(file).map(Zeroizing::new).map_err(|err| {
                         Failed::refused(format!(
                             "AZURE_FEDERATED_TOKEN_FILE {}: {err}",

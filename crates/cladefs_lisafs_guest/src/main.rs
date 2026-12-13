@@ -85,7 +85,9 @@ fn main() {
                 let spec = args.next().unwrap_or_else(|| usage("missing image owner"));
                 let (uid, gid) = spec.split_once(':').unwrap_or_else(|| usage("expected uid:gid"));
                 owner = Some((
+                    // Usage terminates on malformed IDs.
                     uid.parse().unwrap_or_else(|_| usage("invalid uid")),
+                    // Usage terminates on malformed IDs.
                     gid.parse().unwrap_or_else(|_| usage("invalid gid")),
                 ));
             }
@@ -109,6 +111,7 @@ fn main() {
             "--vsock" => {
                 let port: u32 = args
                     .next()
+                    // Invalid numeric input follows the same path as an omitted option.
                     .and_then(|s| s.parse().ok())
                     .unwrap_or_else(|| usage("invalid --vsock PORT"));
                 listen = Some(Listen::Vsock(port));
@@ -316,8 +319,11 @@ fn mount_init_dev(
         let cfd = unsafe { libc::open(console.as_ptr(), libc::O_RDWR) };
         if cfd >= 0 {
             unsafe {
+                // Early console redirection is optional on a headless guest.
                 let _ = libc::dup2(cfd, 0);
+                // Early console redirection is optional on a headless guest.
                 let _ = libc::dup2(cfd, 1);
+                // Early console redirection is optional on a headless guest.
                 let _ = libc::dup2(cfd, 2);
                 if cfd > 2 {
                     libc::close(cfd);
@@ -640,6 +646,7 @@ extern "C" fn handle_signal(_sig: libc::c_int) {
 
 #[cfg(target_os = "linux")]
 fn install_signal_handlers(stop: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    // The first signal handler owns the stop flag.
     let _ = STOP_FLAG.set(stop);
     // SAFETY: `handle_signal` only touches an `AtomicBool` (async-signal-safe).
     unsafe {

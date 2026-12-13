@@ -281,6 +281,7 @@ pub fn assert_tamper_rejected<T, E: std::fmt::Debug>(
 
     for (name, mutated) in tamper_cases {
         match catch_unwind(AssertUnwindSafe(|| decode(&mutated))) {
+            // Rejection is an expected outcome for malformed input.
             Ok(Err(_)) => {}
             Ok(Ok(_)) => panic!("{label}: tampered input {name:?} was unexpectedly accepted"),
             Err(payload) => panic!(

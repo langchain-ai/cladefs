@@ -650,6 +650,7 @@ impl<C: Writer + ?Sized, S, P> CellTable<C, S, P> {
         match self.try_claim(key, &Claim::Daemon, false) {
             Ok(Ok(Claimed::Held { .. })) => Some(self.held(key)),
             Ok(Ok(Claimed::Writer(_))) => unreachable!("the daemon's claim got a writer"),
+            // A failed or timed-out claim grants no hold.
             Ok(Err(_)) | Err(_) => None,
         }
     }

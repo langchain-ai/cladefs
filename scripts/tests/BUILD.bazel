@@ -33,6 +33,14 @@ _RUST_TOOL_TESTS = {
     ],
 }
 
+# Supply the same dependency closure used by scripts/rust-rules.py in the checkout.
+genquery(
+    name = "madsim_libraries",
+    expression = 'filter("^//crates/", kind("rust_library|rust_proc_macro", deps(//crates/cladefs:madsim_test)))',
+    opts = ["--noimplicit_deps"],
+    scope = ["//crates/cladefs:madsim_test"],
+)
+
 _PY_TESTS = glob(
     ["test_*.py"],
     exclude = list(_RUST_TOOL_TESTS.keys()),
@@ -42,7 +50,7 @@ _PY_TESTS = glob(
     py_test(
         name = f[:-3],
         srcs = [f],
-        data = _COMMON_DATA,
+        data = _COMMON_DATA + ([":madsim_libraries"] if f == "test_rust_rules.py" else []),
         imports = ["."],
         main = f,
         tags = ["scripts"],

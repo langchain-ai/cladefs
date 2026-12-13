@@ -122,6 +122,7 @@ impl Clock {
         match self {
             Clock::Host => {
                 // Before the epoch, a host's clock is broken past measuring anything by.
+                // madsim supplies the virtual clock through clock_gettime and gettimeofday.
                 let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
                 u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
             }

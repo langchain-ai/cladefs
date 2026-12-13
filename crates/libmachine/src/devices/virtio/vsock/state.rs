@@ -746,6 +746,7 @@ impl State {
         let stopped = self.stopped;
         let conn = match self.conn(id) {
             Ok(c) => c,
+            // Translate the failure to the caller's error type.
             Err(_) if stopped => return Poll::Ready(Err(guest_stopped())),
             Err(e) => return Poll::Ready(Err(e)),
         };

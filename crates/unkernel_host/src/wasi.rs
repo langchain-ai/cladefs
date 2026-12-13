@@ -235,6 +235,7 @@ impl WasiHost {
 
     pub fn clock_ns(&self, id: u32) -> u64 {
         if id == CLOCK_REALTIME {
+            // Guest WASI runs outside the simulation.
             SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64)
         } else {
             self.boot_instant.elapsed().as_nanos() as u64
@@ -697,6 +698,7 @@ fn fill_random(dst: &mut [u8]) -> std::io::Result<()> {
     #[cfg(not(target_os = "linux"))]
     {
         use std::io::Read as _;
+        // The WASI entropy device lives outside the simulation.
         let mut f = std::fs::File::open("/dev/urandom")?;
         f.read_exact(dst)
     }

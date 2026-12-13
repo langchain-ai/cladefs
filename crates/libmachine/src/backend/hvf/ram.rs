@@ -332,6 +332,7 @@ impl GuestRam {
         &self,
         taken: impl Fn(u64, u64) -> std::result::Result<u64, String> + Send + Sync + 'static,
     ) {
+        // Once initialized, keep the first registration.
         let _ = self.given_back.set(Box::new(taken));
     }
 
@@ -730,6 +731,7 @@ impl GuestRam {
                 for prev in done {
                     // SAFETY: Roll back subranges mapped earlier in this call.
                     unsafe {
+                        // Roll back earlier mappings without losing the map failure.
                         let _ =
                             hv_vm_unmap(guest_addr + prev.start, (prev.end - prev.start) as usize);
                     }

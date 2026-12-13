@@ -439,7 +439,7 @@ pub fn ratchet_bucket(
     let (gates, changed) =
         on_buckets(bucket_cell::gates::ratchet(&*bucket, storage, removed_fxfs))?;
     // Advance this process's cached ratchet for `url` immediately too (review 288 finding 1653).
-    let _ = bucket_cell::Bucket::ratchet(&*bucket).advance(gates);
+    bucket_cell::Bucket::ratchet(&*bucket).advance(gates).map_err(crate::Error::new)?;
     let own = on_buckets(bucket_cell::identity::get(&*bucket))?;
     if let Some(registry) = on_buckets(bucket_cell::identity::registry(&*bucket))? {
         for entry in &registry.buckets {
@@ -452,7 +452,7 @@ pub fn ratchet_bucket(
                 let member = crate::host_cell::bucket_of(member_url, entry.number)
                     .map_err(crate::Error::new)?;
                 on_buckets(bucket_cell::gates::spread_to(gates, entry, &*member))?;
-                let _ = bucket_cell::Bucket::ratchet(&*member).advance(gates);
+                bucket_cell::Bucket::ratchet(&*member).advance(gates).map_err(crate::Error::new)?;
             }
         }
     }
@@ -1768,8 +1768,10 @@ impl HostFetcher {
                         // Best-effort speculative warm: errors are ignored here and will be
                         // surfaced authoritatively if a foreground demand read requests `key`.
                         if whole_hydrate {
+                            // Speculative warming only. Demand reads report their own failures.
                             let _ = parts.hydrate_object(&key).await;
                         } else {
+                            // Speculative warming only. Demand reads report their own failures.
                             let _ = parts.warm_small_tail(&key).await;
                         }
                     }

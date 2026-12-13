@@ -519,6 +519,7 @@ impl Writer {
             && let Err(err) = reply.write_rest_async(&self.stream, super::stall_bound()).await
         {
             log::warn!("cladefsd: replying on a guest's stream: {err}");
+            // The peer may already have disconnected during teardown.
             let _ = self.stream.get_ref().shutdown(std::net::Shutdown::Both);
             self.writing.lock().unwrap_or_else(PoisonError::into_inner).failed = true;
         }
@@ -569,6 +570,7 @@ impl Owed {
                     }
                     Err(err) => {
                         log::info!("cladefsd: replying on a guest's stream: {err}");
+                        // The peer may already have disconnected during teardown.
                         let _ = writer.stream.get_ref().shutdown(std::net::Shutdown::Both);
                         writing.failed = true;
                         drop(writing);
@@ -682,6 +684,7 @@ impl Pending {
         let counted = count.try_update(Ordering::AcqRel, Ordering::Acquire, |pending| {
             (pending < MAX_PENDING).then_some(pending + 1)
         });
+        // Counter overflow refuses admission.
         counted.ok().map(|_| Self(count.clone()))
     }
 }
@@ -694,6 +697,7 @@ impl Drop for Pending {
 
 impl Drop for Reading {
     fn drop(&mut self) {
+        // The peer may already have disconnected during teardown.
         let _ = self.stream.get_ref().shutdown(std::net::Shutdown::Both);
     }
 }
@@ -988,6 +992,7 @@ impl Connection {
                                                 });
                                                 self.frozen.store(frozen, Ordering::Release);
                                                 if let Some(window) = window {
+                                                    // Once initialized, keep the first registration.
                                                     let _ = self.stream_window.set(window.into());
                                                 }
                                                 if disk {
@@ -1261,6 +1266,7 @@ impl Connection {
                 log::info!("cladefsd: a guest's stream ended, or waited, before its token: {err}");
                 return None;
             }
+            // The expired handshake ends this stream.
             Err(_) => {
                 log::info!(
                     "cladefsd: a guest's stream ended, or waited, before its token: timed out"
@@ -1295,6 +1301,7 @@ impl Connection {
             };
             for older in open.iter() {
                 bucket_cell::buggify::probe("stream_supersede");
+                // The peer may already have disconnected during teardown.
                 let _ = older.get_ref().shutdown(std::net::Shutdown::Both);
             }
             open.push(reading.stream.clone());
@@ -1330,6 +1337,7 @@ impl Connection {
             write_replies(writing, queued, giving).await;
         });
         let replies = Replies { sender, credit, writer, slot: Arc::default() };
+        // Once initialized, keep the first registration.
         let _ = replies.slot.set(slot);
         let replies = &replies;
         let stream = reading.stream.clone();
@@ -1374,6 +1382,7 @@ impl Connection {
             let limit = super::stall_bound() + crate::wire::transfer_time(readable as u64);
             if let Err(err) = tokio::time::timeout(limit, read_exact_async(&stream, &mut bytes))
                 .await
+                // Treat deadline expiry as a failed read so the same path releases credit.
                 .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
             {
                 log::info!("cladefsd: a guest's stream ended within a request: {err}");
@@ -1402,6 +1411,7 @@ impl Connection {
     /// Its VM process's pid: this process's, a test's in-process VM; none once it exited.
     fn vm_pid(&self) -> Option<libc::pid_t> {
         match &self.peer.process {
+            // An unrepresentable process ID cannot identify a peer.
             None => libc::pid_t::try_from(std::process::id()).ok(),
             Some(process) => process.pid(),
         }
@@ -1421,6 +1431,7 @@ impl Connection {
             // SAFETY: Shuts down a listener this holds.
             unsafe { libc::shutdown(listener.as_raw_fd(), libc::SHUT_RDWR) };
             for stream in streams.lock().unwrap_or_else(PoisonError::into_inner).drain(..) {
+                // The peer may already have disconnected during teardown.
                 let _ = stream.get_ref().shutdown(std::net::Shutdown::Both);
             }
         }
@@ -1443,6 +1454,7 @@ impl Connection {
         let mut answer = StreamAnswer::new(self.clone(), owed);
         // Counted out of its turns' requests as its serving ends, as its turn does just after.
         let _admitted = admitted;
+        // An incomplete prefix has no request header yet.
         let header = RequestHeader::read_from_prefix(&readable).ok().map(|(header, _)| header);
         let type_ = header.map_or(0, |header| u32::from_le(header.type_));
         let guest_request = header
@@ -1664,6 +1676,7 @@ async fn write_replies(
                     next_item = Some(next);
                     continue;
                 }
+                // Handle the incomplete write through the queued reply path.
                 Err(_) => {
                     enum NextStep {
                         Partial(Reply),
@@ -2554,6 +2567,7 @@ impl Connection {
                 self.pull_and_apply_dirty_disk(disk).await?;
                 if let Err(err) = disk.blocks.resize(capacity) {
                     log::error!("cladefsd: resizing DAX disk to {capacity} bytes: {err:#}");
+                    // Abandon this failed batch. Preserve the original request error.
                     let _ = disk.blocks.abort_staged();
                     disk.failed = true;
                     return Err(Errno::EIO);
@@ -2917,6 +2931,7 @@ fn finish_dirty_disk_transfer(
         Some(file) => apply_dirty_disk_file(blocks, file, units, unit, disk_size),
     };
     if let Err(errno) = res {
+        // Abandon this failed batch. Preserve the original request error.
         let _ = blocks.abort_staged();
         *failed = true;
         return Err(errno);

@@ -306,6 +306,7 @@ impl Live {
         let serial = self.bus.serial();
         if serial.state().interrupt_identification & UART_NO_INTERRUPT == 0 {
             use vm_superio::Trigger;
+            // Wakeups coalesce. The consumer rechecks the shared state.
             let _ = serial.interrupt_evt().trigger();
         }
     }
@@ -1734,6 +1735,7 @@ impl Drop for Run<'_> {
     fn drop(&mut self) {
         if self.machine.live.vcpus.in_run() {
             self.machine.live.vcpus.stop();
+            // Drop has no caller to receive a teardown error.
             let _ = self.finish();
         }
     }

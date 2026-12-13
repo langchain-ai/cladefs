@@ -389,6 +389,7 @@ impl MountCowState {
     }
 
     fn record_mutation(&self, key: InodeKey) {
+        // Only invalidate here. No in-place write depends on the answer.
         let _ = self.record_mutation_and_check_inplace_safe(key);
     }
 
@@ -775,6 +776,7 @@ impl<C: RpcChannel> FiemapInterceptChannel<C> {
 
     fn handle_open_at(&mut self, payload: &[u8]) -> io::Result<(Mid, Vec<u8>)> {
         let mut rc = Cursor::new(payload);
+        // An incomplete request gives no cacheable range.
         let parsed = (rc.u64().ok(), rc.u32().ok());
         let (Some(ctrl_fd), Some(flags)) = parsed else {
             return self.inner.call(MID_OPEN_AT, payload);
@@ -942,9 +944,13 @@ impl<C: RpcChannel> RpcChannel for FiemapInterceptChannel<C> {
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 fn parse_pread_req(payload: &[u8]) -> Option<(u64, Fdid, u32)> {
     let mut c = Cursor::new(payload);
+    // An incomplete request gives no cacheable range.
     let offset = c.u64().ok()?;
+    // An incomplete request gives no cacheable range.
     let fd_id = c.u64().ok()?;
+    // An incomplete request gives no cacheable range.
     let count = c.u32().ok()?;
+    // An incomplete request gives no cacheable range.
     let _pad = c.u32().ok()?;
     Some((offset, fd_id, count))
 }
@@ -952,7 +958,9 @@ fn parse_pread_req(payload: &[u8]) -> Option<(u64, Fdid, u32)> {
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 fn parse_pwrite_header(payload: &[u8]) -> Option<(u64, Fdid)> {
     let mut c = Cursor::new(payload);
+    // An incomplete request gives no cacheable range.
     let offset = c.u64().ok()?;
+    // An incomplete request gives no cacheable range.
     let fd_id = c.u64().ok()?;
     Some((offset, fd_id))
 }

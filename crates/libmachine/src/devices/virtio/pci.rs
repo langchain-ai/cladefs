@@ -427,6 +427,7 @@ impl VirtioPci {
             return;
         }
         let before = self.used_positions();
+        // Queue processing ends when guest memory is no longer mapped.
         let _ = self.mem.with_mapped(|m| self.device.woken(&mut self.queues, m));
         self.signal_moved(&before);
         if self.device.take_config_change() {
@@ -766,6 +767,7 @@ impl VirtioPci {
             // A notification no ioeventfd caught: hand it to the device
             // thread the same way.
             let q = ((offset - NOTIFY_OFFSET) / stride) as usize;
+            // Wakeups coalesce. The consumer rechecks the shared state.
             let _ = self.notify[q].write(1);
         } else if within(table) {
             self.msix.table_write((offset - MSIX_TABLE_OFFSET) as usize, data, host)?;

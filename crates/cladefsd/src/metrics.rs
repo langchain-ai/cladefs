@@ -336,6 +336,7 @@ struct DiskMetrics {
     lookahead_suppressed: AtomicU64,
 }
 
+// Aggregate counters for the entire process.
 static DISK: DiskMetrics = DiskMetrics {
     commits: AtomicU64::new(0),
     committed_bytes: AtomicU64::new(0),
@@ -359,6 +360,7 @@ static DISK: DiskMetrics = DiskMetrics {
     lookahead_suppressed: AtomicU64::new(0),
 };
 
+// Queue latency is reported across the process.
 static UFFD_FAULT_QUEUE: LazyLock<Timed> = LazyLock::new(|| Timed::new(&BUCKETS));
 
 /// Records one completed `F_DISK` commit (committed bytes and commit phase timings) into live
@@ -430,6 +432,7 @@ pub(crate) fn inc_uffd_faults_in_flight() {
 /// Decrements the gauge of asynchronous cold UFFD faults currently paging in (board 15558).
 #[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
 pub(crate) fn dec_uffd_faults_in_flight(count: u64) {
+    // Telemetry only. Missing samples do not authorize allocations.
     let _ = DISK
         .uffd_faults_in_flight
         .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| Some(cur.saturating_sub(count)));

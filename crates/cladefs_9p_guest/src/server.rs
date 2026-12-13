@@ -833,7 +833,7 @@ impl<'a> Session<'a> {
 
     fn handle_statfs(&mut self, tag: u16, cur: &mut Cursor<'_>) -> Result<Vec<u8>, u32> {
         let fid = cur.read_u32().map_err(|e| e.0)?;
-        let _ = self.path_fd_of(fid)?;
+        self.path_fd_of(fid)?;
         // SAFETY: zero-initialized `statvfs` filled by `fstatvfs` on `root_fd`.
         let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
         if unsafe { libc::fstatvfs(self.root.raw_fd(), &mut st) } != 0 {
@@ -1596,6 +1596,7 @@ pub fn serve_listener(
         let stop_conn = Arc::clone(&stop);
         if let Ok(handle) =
             std::thread::Builder::new().name("cladefs-9p-conn".into()).spawn(move || {
+                // Failure ends this connection without affecting other clients.
                 let _ = serve_stream_file(&root, file, &stop_conn);
             })
         {
@@ -1603,6 +1604,7 @@ pub fn serve_listener(
         }
     }
     for handle in workers {
+        // Joining for teardown. A panicked worker has already stopped.
         let _ = handle.join();
     }
     Ok(())
@@ -1613,6 +1615,7 @@ fn reap_finished(workers: &mut Vec<std::thread::JoinHandle<()>>) {
     while i < workers.len() {
         if workers[i].is_finished() {
             let h = workers.swap_remove(i);
+            // Joining for teardown. A panicked worker has already stopped.
             let _ = h.join();
         } else {
             i += 1;

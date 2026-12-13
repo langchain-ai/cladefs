@@ -650,6 +650,7 @@ impl Daemon {
         use host_fs::MetadataExt as _;
         let mut managed = Vec::with_capacity(entries.len());
         for (disk_id, cells_dir, wal_dir, wal) in entries {
+            // Telemetry only. Missing samples do not authorize allocations.
             let wal_dev = host_fs::metadata(&wal_dir).ok().map(|meta| meta.dev());
             let dir = match host_fs::File::open(&wal_dir) {
                 Ok(file) => Some(file),
@@ -670,6 +671,7 @@ impl Daemon {
                 device_space: Mutex::new(None),
             });
         }
+        // Once initialized, keep the first registration.
         let _ = self.wals.set(managed.into());
         self.sample_wal_devices();
         self.refresh_host_disk_wal_bytes();

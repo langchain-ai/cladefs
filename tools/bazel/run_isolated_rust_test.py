@@ -201,6 +201,24 @@ def _kill_pgid(pid: int) -> None:
         pass
 
 
+def missing_schedules(registry: Path, target: str, names: list[str]) -> list[str]:
+    """Check the linked schedules before optional user filters or sharding."""
+    missing = []
+    registered = False
+    for line in registry.read_text().splitlines():
+        fields = line.split("#", 1)[0].split()
+        if fields[:2] != ["shuttle", target]:
+            continue
+        registered = True
+        _, _, source, case = fields
+        # The ublk driver is built only on Linux.
+        if "/ublk/" in source and sys.platform != "linux":
+            continue
+        if not any(name.endswith("shuttle_tests::" + case) for name in names):
+            missing.append(case)
+    return missing if registered else ["no registered schedules"]
+
+
 def main() -> int:
     if len(sys.argv) < 2:
         print("usage: run_isolated_rust_test.py <test-binary> [libtest-args...]", file=sys.stderr)
@@ -225,6 +243,20 @@ def main() -> int:
     for line in listed.stdout.splitlines():
         if line.endswith(": test"):
             tests.append(line[: -len(": test")])
+
+    if registry := os.environ.get("CLADEFS_SHUTTLE_MAP"):
+        target = os.environ["TEST_TARGET"].lstrip("@")
+        schedules = tests
+        if len(extra_args) > 1:
+            # An explicit --test_arg can intentionally select a subset of the binary.
+            all_cases = subprocess.check_output(
+                [binary, "--list", "--format", "terse", extra_args[0]], text=True)
+            schedules = [line.removesuffix(": test") for line in all_cases.splitlines()
+                         if line.endswith(": test")]
+        missing = missing_schedules(Path(registry), target, schedules)
+        if not schedules or missing:
+            print(f"{target}: missing Shuttle schedules: {missing or 'all'}", file=sys.stderr)
+            return 1
 
     if os.environ.get("CLADEFS_SKIP_FUSE") == "1":
         tests = [t for t in tests if not t.startswith("fuse::")]

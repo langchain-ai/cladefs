@@ -631,6 +631,7 @@ impl MountedVolume {
 
         let vm = Arc::new(UnkernelVm::boot(vm_cfg).context("booting in-process unkernel")?);
         if let Err(err) = console.wait(&vm, BOOT_READY_TIMEOUT) {
+            // Undo partial startup while preserving the original error.
             let _ = vm.stop(false);
             return Err(err);
         }
@@ -639,6 +640,7 @@ impl MountedVolume {
             Ok(s) => s,
             Err(err) => {
                 let tail = console.tail();
+                // Undo partial startup while preserving the original error.
                 let _ = vm.stop(false);
                 return Err(err)
                     .with_context(|| format!("connecting vsock:{vsock_port}; console:\n{tail}"));
@@ -838,6 +840,7 @@ impl MountedVolume {
                         Err(libc::ENOENT),
                     );
                 }
+                // The original operation already failed and supplies the error.
                 Err(_) => {}
             }
         }
@@ -872,9 +875,11 @@ impl MountedVolume {
         }
         if let Some(entry) = st.items.get_mut(&item_id) {
             if let Some(prev) = entry.open_rw.replace(open_fd) {
+                // Release a spare handle without replacing the operation's result.
                 let _ = st.client.close(&[prev]);
             }
         } else {
+            // Release a spare handle without replacing the operation's result.
             let _ = st.client.close(&[open_fd]);
         }
         Ok(ItemAttr { item_id, stat: inode.stat })
@@ -902,6 +907,7 @@ impl MountedVolume {
         let inode = st.client.mkdir_at(common, name)?;
         let (item_id, dup_fd) = st.register_inode(inode.control_fd, &inode.stat);
         if let Some(dup) = dup_fd {
+            // Release a spare handle without replacing the operation's result.
             let _ = st.client.close(&[dup]);
         }
         Ok(ItemAttr { item_id, stat: inode.stat })
@@ -929,6 +935,7 @@ impl MountedVolume {
         )?;
         let (item_id, dup_fd) = st.register_inode(inode.control_fd, &inode.stat);
         if let Some(dup) = dup_fd {
+            // Release a spare handle without replacing the operation's result.
             let _ = st.client.close(&[dup]);
         }
         Ok(ItemAttr { item_id, stat: inode.stat })
@@ -964,6 +971,7 @@ impl MountedVolume {
         let inode = st.client.link_at(dir_fd, target_fd, name)?;
         let (item_id, dup_fd) = st.register_inode(inode.control_fd, &inode.stat);
         if let Some(dup) = dup_fd {
+            // Release a spare handle without replacing the operation's result.
             let _ = st.client.close(&[dup]);
         }
         Ok(ItemAttr { item_id, stat: inode.stat })

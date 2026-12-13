@@ -6,7 +6,6 @@
 crates pass them, each finds the mutants it names, every mutant has a rule or a why, and what each
 rule takes for its shape."""
 
-import subprocess
 import tempfile
 import textwrap
 import unittest
@@ -23,17 +22,52 @@ def matches(rule, source):
     return [(match.line, match.rule) for match in rule(Path("x.rs"), textwrap.dedent(source))]
 
 
-class TheCrates(unittest.TestCase):
-    def run_rules(self, *args):
-        ran = subprocess.run([script.SCRIPTS / "rust-rules.py", *args], capture_output=True,
-                             text=True)
-        return ran.returncode, ran.stdout
+class SplitCrates(unittest.TestCase):
+    # scripts/test.sh runs the whole-tree and --mutants commands in the checkout.
+    # These probes also run in the Bazel sandbox, which has no ambient workspace.
+    def test_real_dependency_graph_and_default_on_error_checks(self):
+        simulated = rules.simulated_crates()
+        source = """static NEXT: AtomicU64 = AtomicU64::new(0);
+read().ok();
+let x = rand::random::<u64>();
+let t = SystemTime::now();
+slot.load(Ordering::Acquire);
+slot.load(Ordering::Relaxed);
+Bytes::copy_from_slice(buf);
+Semaphore::MAX_PERMITS;
+std::fs::read(path)?;
+host_fs::read(path)?;
+std::thread::spawn(f);
+"""
+        seen = set()
+        for crate in ("cladefsd", "cladefs_core", "cladefs_wire", "unkernel_host", "cladefs_gofer"):
+            with self.subTest(crate=crate), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "crates" / crate / "src/ephemeral_host.rs"
+                path.parent.mkdir(parents=True)
+                path.write_text(source)
+                if crate != "cladefs_gofer":
+                    self.assertIn(crate, simulated)
+                expected = {"mixed-orderings", "bytes-copied", "unbounded-semaphore",
+                            "silent-fallback", "process-wide-static", "unseeded-rand"}
+                expected.add("off-host-fs")
+                if crate == "cladefs_core":
+                    expected.add("async-host-fs")
+                if crate == "cladefsd":
+                    expected.add("outside-the-seam")
+                # Exercise the real walker, also modeling the standalone gofer joining the graph.
+                with mock.patch.object(rules, "simulated_crates", return_value=simulated | {crate}):
+                    hits = rules.check([tmp])
+                self.assertEqual({m.rule for m in hits}, expected)
+                self.assertEqual([m.line for m in hits if m.rule == "unseeded-rand"], [3, 4])
+                seen.update(expected)
+        self.assertEqual(seen, {fn.__name__.replace("_", "-") for fn, _ in rules.RULES})
 
-    def test_they_pass_every_rule(self):
-        self.assertEqual(self.run_rules(), (0, ""))
-
-    def test_each_rule_finds_the_mutants_it_names_and_each_mutant_has_a_rule_or_a_why(self):
-        self.assertEqual(self.run_rules("--mutants"), (0, ""))
+    def test_new_dependency_and_seeded_draw_next_to_unseeded_draw(self):
+        path = Path("crates/next_split/src/lib.rs")
+        with mock.patch.object(rules, "simulated_crates", return_value={"next_split"}):
+            source = ("node_local::sim_random_u64().unwrap_or_else(rand::random);\n"
+                      "node_local::sim_random_u64().unwrap_or_else(rand::random); rand::rng();")
+            self.assertEqual([m.line for m in rules.unseeded_rand(path, source)], [2])
 
 
 class OutsideTheSeam(unittest.TestCase):
@@ -347,10 +381,11 @@ class SilentFallback(unittest.TestCase):
             }
             """), [])
 
-    def test_tests_simulations_and_other_crates_pass(self):
+    def test_only_test_sources_are_excluded(self):
         source = "fn f() { let n = count().ok(); }\n"
         self.assertEqual(self.matches(source), [(1, "silent-fallback")])
-        self.assertEqual(self.matches(source, "/nowhere/crates/fxfs/src/x.rs"), [])
+        self.assertEqual(self.matches(source, "/nowhere/crates/new_split/src/x.rs"),
+                         [(1, "silent-fallback")])
         self.assertEqual(self.matches(source, "/nowhere/crates/cladefs/src/cladefsd/tests.rs"), [])
         self.assertEqual(self.matches(source, "/nowhere/crates/cladefs/tests/x.rs"), [])
         self.assertEqual(self.matches(source, "/nowhere/crates/cladefs/src/x_tests.rs"), [])

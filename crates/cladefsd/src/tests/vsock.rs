@@ -141,8 +141,14 @@ fn guest_queue_bounds_apply_to_resets_credit_and_data() {
                 send(&mut host, &ram, h, 0);
             }
         }
-        let mut count = 0;
-        let mut bytes = 0;
+        // An invalid destination must neither consume the head nor report a delivery.
+        let head = host.driver_rx_len();
+        assert!(head > 0);
+        assert_eq!(host.driver_recv(&ram, usize::MAX, VSOCK_HEADER_SIZE), 0);
+        assert_eq!(host.driver_rx_len(), head);
+        let mut count = 1;
+        let mut bytes = host.driver_recv(&ram, 1, VSOCK_HEADER_SIZE) as usize;
+        assert_eq!(bytes, head as usize);
         while host.driver_rx_len() > 0 {
             count += 1;
             bytes += host.driver_recv(&ram, 0, 0) as usize;

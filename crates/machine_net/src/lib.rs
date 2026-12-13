@@ -282,10 +282,12 @@ impl HostStream for TcpStream {
     }
 
     fn shutdown_write(&self) {
+        // The peer may already have disconnected during teardown.
         let _ = self.shutdown(Shutdown::Write);
     }
 
     fn reset_on_drop(&self) {
+        // A socket tuning hint only. The connection remains usable.
         let _ = SockRef::from(self).set_linger(Some(Duration::ZERO));
     }
 }

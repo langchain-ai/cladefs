@@ -243,6 +243,7 @@ impl Filesystem for Files {
         reply: ReplyEmpty,
     ) {
         match self.with(|daemon| super::flush(daemon, fh.0)) {
+            // FUSE reply.ok sends success and returns no Result.
             Ok(()) => reply.ok(),
             Err(err) => reply.error(errno(err)),
         }
@@ -261,11 +262,13 @@ impl Filesystem for Files {
         if let Some(daemon) = self.daemon.upgrade() {
             super::release(&daemon, fh.0);
         }
+        // FUSE reply.ok sends success and returns no Result.
         reply.ok();
     }
 
     fn fsync(&self, _req: &Request, _ino: INodeNo, fh: FileHandle, _data: bool, reply: ReplyEmpty) {
         match self.with(|daemon| super::fsync(daemon, fh.0)) {
+            // FUSE reply.ok sends success and returns no Result.
             Ok(()) => reply.ok(),
             Err(err) => reply.error(errno(err)),
         }
@@ -296,6 +299,7 @@ impl Filesystem for Files {
                 break;
             }
         }
+        // FUSE reply.ok sends success and returns no Result.
         reply.ok();
     }
 
@@ -310,6 +314,7 @@ impl Filesystem for Files {
         if let Some(daemon) = self.daemon.upgrade() {
             super::release(&daemon, fh.0);
         }
+        // FUSE reply.ok sends success and returns no Result.
         reply.ok();
     }
 
@@ -329,6 +334,7 @@ impl Filesystem for Files {
         reply: ReplyEmpty,
     ) {
         match self.with(|daemon| super::fallocate(daemon, fh.0, offset, length, mode)) {
+            // FUSE reply.ok sends success and returns no Result.
             Ok(()) => reply.ok(),
             Err(err) => reply.error(errno(err)),
         }

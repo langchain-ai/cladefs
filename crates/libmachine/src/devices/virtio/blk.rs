@@ -158,6 +158,7 @@ impl Block {
             VIRTIO_BLK_T_FLUSH if self.unsafe_flushes => (VIRTIO_BLK_S_OK, 0),
             VIRTIO_BLK_T_FLUSH => match self.file.sync_data() {
                 Ok(()) => (VIRTIO_BLK_S_OK, 0),
+                // Return the block protocol I/O error.
                 Err(_) => (VIRTIO_BLK_S_IOERR, 0),
             },
             VIRTIO_BLK_T_GET_ID => match data.iter().find(|s| s.writable) {
@@ -165,6 +166,7 @@ impl Block {
                     let n = (seg.len as usize).min(ID_BYTES);
                     match mem.write_slice(&self.id[..n], seg.addr) {
                         Ok(()) => (VIRTIO_BLK_S_OK, n as u32),
+                        // Return the block protocol I/O error.
                         Err(_) => (VIRTIO_BLK_S_IOERR, 0),
                     }
                 }
@@ -248,10 +250,12 @@ impl VirtioDevice for Block {
                                 .collect();
                             self.serve(mem, kind, sector, &data)
                         }
+                        // Return the block protocol I/O error.
                         Err(_) => (VIRTIO_BLK_S_IOERR, 0),
                     };
                     match mem.write_obj(code, status.addr()) {
                         Ok(()) => written + 1,
+                        // Report zero bytes written when guest memory rejects the response.
                         Err(_) => 0,
                     }
                 }

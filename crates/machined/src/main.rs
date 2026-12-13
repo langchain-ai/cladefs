@@ -96,7 +96,9 @@ mod run {
     pub(crate) fn main() -> std::io::Result<()> {
         let flags = Flags::parse();
         let level = std::env::var("RUST_LOG")
+            // Only a valid environment override changes the default.
             .ok()
+            // Only a valid environment override changes the default.
             .and_then(|level| level.parse().ok())
             .unwrap_or(log::LevelFilter::Info);
         log::set_logger(&Stderr).map_err(std::io::Error::other)?;

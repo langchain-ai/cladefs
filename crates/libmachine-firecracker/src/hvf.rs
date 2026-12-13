@@ -59,6 +59,7 @@ struct Log(Arc<Mutex<Option<std::fs::File>>>);
 impl Log {
     fn open(path: Option<&Path>) -> Self {
         let file = path
+            // Diagnostic output only. The console consumer may be gone.
             .and_then(|path| std::fs::OpenOptions::new().create(true).append(true).open(path).ok());
         Self(Arc::new(Mutex::new(file)))
     }
@@ -307,6 +308,7 @@ impl Vmm {
         loop {
             let request = rx.recv().map_err(|_| "the API went before a snapshot was loaded")?;
             let Action::Load(load) = request.action else {
+                // A closed channel means the receiver has gone.
                 let _ = request.reply.send(Err("no microVM yet: load a snapshot first".into()));
                 continue;
             };
@@ -317,10 +319,12 @@ impl Vmm {
                     return Ok(vmm);
                 }
                 Err(Ending::DaemonLost(why)) => {
+                    // A closed channel means the receiver has gone.
                     let _ = request.reply.send(Err(why.clone()));
                     return Err(Ending::DaemonLost(why));
                 }
                 Err(Ending::Failed(why)) => {
+                    // A closed channel means the receiver has gone.
                     let _ = request.reply.send(Err(why));
                 }
             }
@@ -682,6 +686,7 @@ fn plan(config: &Value) -> Result<Plan, String> {
             Some("Unsafe") => ExtentCache::Unsafe,
             _ => ExtentCache::Writeback,
         };
+        // Invalid numeric input supplies no usable port.
         store.stream_port = device["stream"]["port"].as_u64().and_then(|p| u32::try_from(p).ok());
         store.disk = device["disk"].as_bool().unwrap_or(false);
         stores.push(store);
@@ -900,3 +905,11 @@ fn action(method: &str, path: &str, body: &[u8]) -> Result<Action, String> {
 /// What only a microVM restored from a memory cell has: its window's private pages, which are
 /// what its guest wrote, are what a diff snapshot holds.
 const MEMORY_BACKEND_ONLY: &str = "anonymous guest RAM tracks no writes on macOS";
+
+#[test]
+fn boot_rejects_overflowing_pmem_windows_before_creating_a_vm() {
+    for size in [(u64::MAX >> 20) + 1, u64::MAX] {
+        let config = serde_json::json!({"pmem": [{"id": "disk", "size_mib": size}]});
+        assert!(matches!(plan(&config), Err(reason) if reason.contains("overflows")));
+    }
+}

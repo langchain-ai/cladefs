@@ -235,6 +235,7 @@ impl Stored {
     /// The blob these bytes, read from where this says, hold, checked: their CRC, then, unpacked,
     /// its length and SHA-256 `sha`. Its bytes come from outside the process.
     pub(crate) fn unpack(&self, sha: &Sha, stored: &[u8]) -> Result<Vec<u8>, Corrupt> {
+        // An unrepresentable length also fails the size check.
         if u64::try_from(stored.len()).ok() != Some(self.len) {
             return Err(corrupt(
                 "blob",
@@ -256,6 +257,7 @@ impl Stored {
                     .map_err(|err| corrupt("blob", format!("decompressing: {err}")))?
             }
         };
+        // An unrepresentable length also fails the size check.
         if u64::try_from(raw.len()).ok() != Some(self.raw_len) {
             return Err(corrupt("blob", format!("{} bytes, not {}", raw.len(), self.raw_len)));
         }
@@ -381,6 +383,7 @@ pub(crate) fn scan_with<E>(
         let Some(header_end) = at.checked_add(HEADER).filter(|end| *end <= size) else { break };
         let Some(header) = parse_header(&read(at, HEADER as usize)?) else { break };
         let closed = |end: u64| {
+            // Invalid input yields no usable record.
             let entries = u64::try_from(found.len()).ok()?.checked_add(1)?;
             end.checked_add(entries.checked_mul(ENTRY)?)?.checked_add(TRAILER)
         };
@@ -684,6 +687,7 @@ pub(crate) fn decode_manifest(bytes: &[u8], packs_prefix: &str) -> Result<Vec<Li
         if entries > MAX_ENTRIES || total > MAX_MANIFEST_ENTRIES {
             return Err(corrupt("manifest", format!("{total} entries")));
         }
+        // Invalid input yields no usable record.
         let len = entries.checked_mul(ENTRY).and_then(|len| usize::try_from(len).ok());
         let bytes = cursor.take(len.ok_or_else(short)?).ok_or_else(short)?;
         let entries = decode_entries(bytes, entries, MAX_PACK)?;

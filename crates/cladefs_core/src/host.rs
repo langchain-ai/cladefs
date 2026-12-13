@@ -180,6 +180,7 @@ impl Host {
             return Ok(Arc::clone(vars));
         }
         let vars = extent_keys::kms::Vars::from_env()?.shared();
+        // Once initialized, keep the first registration.
         let _ = self.kms_vars.set(Arc::clone(&vars));
         Ok(self.kms_vars.get().cloned().unwrap_or(vars))
     }

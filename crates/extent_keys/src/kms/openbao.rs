@@ -267,6 +267,7 @@ impl OpenBao {
             .https_only(tls);
         if let Some(path) = ca {
             let pem =
+                // OpenBao client credentials live outside the simulation.
                 std::fs::read(&path).map_err(|err| at(&format!("the CAs {path:?}: {err}")))?;
             let cas = reqwest::Certificate::from_pem_bundle(&pem)
                 .map_err(|err| at(&format!("the CAs {path:?}: {err}")))?;
@@ -780,6 +781,7 @@ impl Credentials {
             Token::Value(token) => token.trim(),
             Token::File(path) => {
                 from_file = Zeroizing::new(
+                    // OpenBao client credentials live outside the simulation.
                     std::fs::read_to_string(path)
                         .map_err(|err| format!("the token file {path:?}: {err}"))?,
                 );

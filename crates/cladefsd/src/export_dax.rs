@@ -573,6 +573,7 @@ unsafe extern "C" fn on_dax_fault(
             let detail = format_panic_payload(payload.as_ref());
             let msg = format!("panic in DAX demand fault at {dax_offset:#x}: {detail}");
             log::error!("cladefsd: {msg}");
+            // Contain a second panic during FFI cleanup.
             let _ = catch_unwind(AssertUnwindSafe(|| {
                 let mut fatal = state.fatal_err.lock().unwrap_or_else(|e| e.into_inner());
                 if fatal.is_none() {

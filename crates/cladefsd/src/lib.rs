@@ -301,6 +301,7 @@ pub(crate) fn bind_daemon_socket(socket: impl AsRef<Path>) -> std::io::Result<Ow
         match bind_given_inner(socket, 0o600, None, None, Some(&pin_path), false) {
             Ok(bound) => bound,
             Err(err) => {
+                // Remove the temporary socket binding on teardown. It may already be gone.
                 let _ = std::fs::remove_dir(&lock_dir);
                 return Err(err);
             }
@@ -325,6 +326,7 @@ pub(crate) fn bind_daemon_socket_given(
     {
         Ok(bound) => bound,
         Err(err) => {
+            // Remove the temporary socket binding on teardown. It may already be gone.
             let _ = std::fs::remove_dir(&lock_dir);
             return Err(err);
         }
@@ -454,6 +456,7 @@ fn is_dead_legacy_unix_socket(socket: &Path) -> bool {
 /// Monotonic sequence mixed with PID to allocate per-bind private staging directories so
 /// concurrent `bind_given` / `bind_daemon_socket` calls on the same target path never interfere
 /// with one another's staging socket (review 496 #3119).
+// All sockets bound by this process share a staging namespace.
 static BIND_STAGING_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// Creates a unique `0700` staging directory beside `socket` (`.XXXX`, 7 bytes with `/s`) so
@@ -540,6 +543,7 @@ fn bind_given_inner(
                 // published inode pinned against recycling (review 496 #3118).
                 std::fs::hard_link(&bound, pin_path)?;
                 if let Err(err) = std::fs::hard_link(&bound, socket) {
+                    // Remove the temporary socket binding on teardown. It may already be gone.
                     let _ = std::fs::remove_file(pin_path);
                     return Err(err);
                 }

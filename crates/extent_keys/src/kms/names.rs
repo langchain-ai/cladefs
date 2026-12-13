@@ -288,6 +288,7 @@ fn named(template: &str, overrides: &Overrides, tenant: u64) -> String {
 
 /// The overrides file `path` holds.
 fn read(path: &Path) -> Result<String, String> {
+    // Operator key overrides live outside the simulation.
     std::fs::read_to_string(path).map_err(|err| format!("the key overrides {path:?}: {err}"))
 }
 

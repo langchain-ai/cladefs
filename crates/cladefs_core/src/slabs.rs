@@ -1121,6 +1121,7 @@ impl Arena {
         match freed {
             Freed::Spare => node.pulse(),
             Freed::Punch => {
+                // Reclaim what is free now. No caller needs the reclaimed count.
                 let _ = self.punch(run, populated);
             }
         }
@@ -1550,6 +1551,7 @@ impl PartSlab {
     /// hole: no VM process it was staged to. Does NOT enqueue into `pending_scrub`, because an
     /// unrevoked placed home may be refilled by a later page-in (review 291 finding 1677).
     pub fn depopulate(&self) {
+        // Reclaim what is free now. No caller needs the reclaimed count.
         let _ = self.held().depopulate();
     }
 
@@ -1724,6 +1726,7 @@ impl Drop for PartSlab {
 /// `pages` as a run's: of a slab at most, one at least. Past a u16, or out of that: a run of no
 /// slab, which panics.
 fn run_pages(pages: u64) -> u16 {
+    // Oversized runs cannot use this slab size.
     let run = u16::try_from(pages).ok().filter(|pages| (1..=slab_pages()).contains(pages));
     run.unwrap_or_else(|| panic!("a run of {pages} pages, not of a slab"))
 }

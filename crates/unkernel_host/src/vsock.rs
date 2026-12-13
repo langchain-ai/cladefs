@@ -72,15 +72,25 @@ impl VsockHeader {
             return None;
         }
         Some(Self {
+            // Invalid fields reject the entire vsock header.
             src_cid: u64::from_le_bytes(pkt.get(0..8)?.try_into().ok()?),
+            // Invalid fields reject the entire vsock header.
             dst_cid: u64::from_le_bytes(pkt.get(8..16)?.try_into().ok()?),
+            // Invalid fields reject the entire vsock header.
             src_port: u32::from_le_bytes(pkt.get(16..20)?.try_into().ok()?),
+            // Invalid fields reject the entire vsock header.
             dst_port: u32::from_le_bytes(pkt.get(20..24)?.try_into().ok()?),
+            // Invalid fields reject the entire vsock header.
             len: u32::from_le_bytes(pkt.get(24..28)?.try_into().ok()?),
+            // Invalid fields reject the entire vsock header.
             sock_type: u16::from_le_bytes(pkt.get(28..30)?.try_into().ok()?),
+            // Invalid fields reject the entire vsock header.
             op: u16::from_le_bytes(pkt.get(30..32)?.try_into().ok()?),
+            // Invalid fields reject the entire vsock header.
             flags: u32::from_le_bytes(pkt.get(32..36)?.try_into().ok()?),
+            // Invalid fields reject the entire vsock header.
             buf_alloc: u32::from_le_bytes(pkt.get(36..40)?.try_into().ok()?),
+            // Invalid fields reject the entire vsock header.
             fwd_cnt: u32::from_le_bytes(pkt.get(40..44)?.try_into().ok()?),
         })
     }
@@ -751,10 +761,16 @@ impl GuestQueue {
         self.push_normal(pkt)
     }
 
-    fn pop(&mut self) -> Option<Vec<u8>> {
+    // A failed guest write leaves the packet and its budget in place for retry.
+    // A null destination explicitly consumes the packet without copying.
+    fn recv(&mut self, ram: &RamSlice, buf_ptr: usize, max: usize) -> Option<usize> {
+        if buf_ptr != 0 {
+            let pkt = self.packets.front()?;
+            ram.write_bytes(buf_ptr, pkt.get(..pkt.len().min(max))?)?;
+        }
         let pkt = self.packets.pop_front()?;
         self.bytes = self.bytes.saturating_sub(pkt.len());
-        Some(pkt)
+        Some(pkt.len())
     }
 
     fn clear(&mut self) {
@@ -812,16 +828,8 @@ impl VsockHost {
     }
 
     pub fn driver_recv(&mut self, ram: &RamSlice, buf_ptr: usize, max: usize) -> i32 {
-        let Some(pkt) = self.to_guest.pop() else {
-            return 0;
-        };
-        if buf_ptr != 0 {
-            let n = pkt.len().min(max);
-            if let Some(slice) = pkt.get(..n) {
-                let _ = ram.write_bytes(buf_ptr, slice);
-            }
-        }
-        i32::try_from(pkt.len()).unwrap_or(i32::MAX)
+        let len = self.to_guest.recv(ram, buf_ptr, max).unwrap_or(0);
+        i32::try_from(len).unwrap_or(i32::MAX)
     }
 
     /// Processes a packet sent from the guest (`wasm_driver_vsock_send`).
@@ -839,7 +847,7 @@ impl VsockHost {
         let Some(h) = VsockHeader::decode(hdr_bytes) else {
             return (ERR_EINVAL, false);
         };
-        if len > MAX_GUEST_TX_PAYLOAD || usize::try_from(h.len).ok() != Some(len) {
+        if len > MAX_GUEST_TX_PAYLOAD || usize::try_from(h.len) != Ok(len) {
             return (ERR_EINVAL, false);
         }
         let payload: &[u8] = if len > 0 {
@@ -864,6 +872,7 @@ impl VsockHost {
         reply: ConnectReply,
     ) -> bool {
         if self.closed || !self.enabled {
+            // A closed channel means the receiver has gone.
             let _ = reply.send(Err(io::Error::new(
                 io::ErrorKind::ConnectionAborted,
                 "vsock host is closed",
@@ -871,6 +880,7 @@ impl VsockHost {
             return false;
         }
         if !self.to_guest.can_queue_normal(VSOCK_HEADER_SIZE) {
+            // The caller may have abandoned the connection before receiving the refusal.
             let _ = reply.send(Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "vsock guest RX queue is full",
@@ -1036,6 +1046,7 @@ impl VsockHost {
         self.to_guest.clear();
         for (_, mut c) in self.conns.drain() {
             if let Some(reply) = c.connect_reply.take() {
+                // A closed channel means the receiver has gone.
                 let _ = reply
                     .send(Err(io::Error::new(io::ErrorKind::ConnectionAborted, "unkernel exited")));
             }
@@ -1170,6 +1181,7 @@ impl VsockHost {
                     removed.state = ConnState::Closed;
                     if was_connecting {
                         if let Some(reply) = removed.connect_reply.take() {
+                            // A closed channel means the receiver has gone.
                             let _ = reply.send(Err(io::Error::new(
                                 io::ErrorKind::ConnectionRefused,
                                 format!("vsock port {} refused by guest", removed.remote_port),
@@ -1319,6 +1331,7 @@ impl VsockHost {
             c.state = ConnState::Closed;
         }
         if let Some(reply) = c.connect_reply.take() {
+            // A closed channel means the receiver has gone.
             let _ = reply.send(Err(io::Error::new(
                 err_kind,
                 format!("vsock connect to port {} failed", c.remote_port),

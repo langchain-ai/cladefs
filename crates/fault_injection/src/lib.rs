@@ -27,6 +27,7 @@ pub mod syscalls;
 pub fn seed() -> u64 {
     let seed = match std::env::var("CLADEFS_FAULT_SEED") {
         Ok(seed) => seed.parse().unwrap_or_else(|_| panic!("CLADEFS_FAULT_SEED={seed}: no u64")),
+        // Without an explicit seed this harness chooses and reports one.
         Err(_) => {
             // A run's own: its time and process, mixed.
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);

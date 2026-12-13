@@ -207,6 +207,7 @@ fn of_daemon(daemon: &Daemon, vms: Vec<Vm>) -> HostStats {
     let gauges =
         crate::metrics::gauges_on(daemon).into_iter().map(|(name, _, value)| (name, value));
     HostStats {
+        // madsim supplies the virtual clock through clock_gettime and gettimeofday.
         taken: SystemTime::now(),
         build: cladefs_core::BUILD_COMMIT,
         counters,
@@ -321,6 +322,7 @@ impl Report {
     /// The connection made its window, whose gauges are `gauges`, its VM process keeping `budget`
     /// runs of pages installed at most, 0 if it didn't say.
     pub fn windowed(&self, gauges: Arc<Gauges>, budget: u64) {
+        // Once initialized, keep the first registration.
         let _ = self.window.set(gauges);
         self.budget.store(budget, Ordering::Relaxed);
     }

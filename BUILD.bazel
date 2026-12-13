@@ -72,6 +72,7 @@ test_suite(
     tests = [
         "//crates/local_cell:local_cell_shuttle_lib_test",
         "//crates/cladefs_core:cladefs_core_shuttle_test",
+        "//crates/cladefsd:cladefsd_shuttle_test",
         "//crates/cladefs_core:cladefs_core_loom_test",
         "//crates/virtio_extent:virtio_extent_loom_test",
     ],
