@@ -13,7 +13,9 @@ pub mod backing;
 mod config_dir;
 pub mod daemon;
 pub mod errno;
+pub mod ext4_seed;
 pub mod ffi;
+pub(crate) mod fs_seed;
 pub mod lisafs_client;
 pub mod volume;
 pub mod xfs_seed;
@@ -354,8 +356,8 @@ mod tests {
 
         let b1 = FileBacking::open(&img1, false).unwrap();
         let b2 = FileBacking::open(&img2, false).unwrap();
-        let u1 = xfs_seed::random_uuid_v4().unwrap();
-        let u2 = xfs_seed::random_uuid_v4().unwrap();
+        let u1 = fs_seed::random_uuid_v4().unwrap();
+        let u2 = fs_seed::random_uuid_v4().unwrap();
         assert_ne!(u1, u2);
 
         xfs_seed::format_xfs_backing(&b1, u1).unwrap();
@@ -377,7 +379,7 @@ mod tests {
                 assert_eq!(&sb[32..48], &expected_uuid);
                 let stored_crc = u32::from_le_bytes(sb[224..228].try_into().unwrap());
                 sb[224..228].fill(0);
-                assert_eq!(stored_crc, xfs_seed::crc32c(&sb), "AG {ag_blk} sb_crc mismatch");
+                assert_eq!(stored_crc, fs_seed::crc32c(&sb), "AG {ag_blk} sb_crc mismatch");
             }
             let mut log_blk = [0u8; 4096];
             backing.read_at(38_407 * 4096, &mut log_blk).unwrap();
@@ -388,15 +390,18 @@ mod tests {
             assert_eq!(&log_blk[32..36], &[0u8; 4], "clean unmount h_crc must stay 0");
         }
 
-        // When unkernel.wasm + cladefs-lisafsd are provided, mount RW with `grow_xfs = true` to
+        // When unkernel.wasm + cladefs-lisafsd are provided, mount RW with `grow_fs = true` to
         // verify XFS_IOC_FSGROWFSDATA expands past 300 MiB, write a file, unmount, and remount RO.
         let (Ok(kernel), Ok(lisafsd)) =
             (std::env::var("CLADEFS_UNKERNEL_WASM"), std::env::var("CLADEFS_LISAFSD"))
         else {
+            eprintln!(
+                "SKIPPED in-guest XFS grow check: set CLADEFS_UNKERNEL_WASM and CLADEFS_LISAFSD"
+            );
             return;
         };
         let mut grow_cfg = MountConfig::new(PathBuf::from(&kernel), PathBuf::from(&lisafsd));
-        grow_cfg.grow_xfs = true;
+        grow_cfg.grow_fs = true;
         {
             let backing = open_target(&ResourceTarget::File(img1.clone()), false).unwrap();
             let vol = MountedVolume::mount_in_process(backing, &grow_cfg).expect("mount+grow XFS");
@@ -420,6 +425,111 @@ mod tests {
             let mut buf = [0u8; 32];
             let n = vol.read(f.item_id, 0, &mut buf).expect("read persisted");
             assert_eq!(&buf[..n], b"fresh xfs cell");
+            vol.unmount().expect("unmount RO");
+        }
+    }
+
+    #[test]
+    fn ext4_seed_formats_unique_uuids_valid_csums_and_grows_end_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let img1 = dir.path().join("cell1.ext4");
+        let img2 = dir.path().join("cell2.ext4");
+        let size = 256 * 1024 * 1024u64; // 256 MiB (8× the 32 MiB seed, crossing the 128 MiB group boundary)
+
+        for p in [&img1, &img2] {
+            let f = std::fs::File::create(p).unwrap();
+            f.set_len(size).unwrap();
+        }
+
+        let b1 = FileBacking::open(&img1, false).unwrap();
+        let b2 = FileBacking::open(&img2, false).unwrap();
+        let u1 = fs_seed::random_uuid_v4().unwrap();
+        let u2 = fs_seed::random_uuid_v4().unwrap();
+        assert_ne!(u1, u2);
+
+        // Corrupt RLE input names the ext4 label in error context rather than XFS.
+        let err = fs_seed::decode_seed_blocks::<4096>("ext4", &[1, 2, 3]).unwrap_err();
+        assert!(err.to_string().contains("ext4 seed"), "unexpected error: {err}");
+
+        ext4_seed::format_ext4_backing(&b1, u1).unwrap();
+        ext4_seed::format_ext4_backing(&b2, u2).unwrap();
+
+        // Undersized and read-only backings must fail hard.
+        let tiny_path = dir.path().join("tiny.ext4");
+        let tiny_file = std::fs::File::create(&tiny_path).unwrap();
+        tiny_file.set_len(16 * 1024 * 1024).unwrap();
+        let tiny_backing = FileBacking::open(&tiny_path, false).unwrap();
+        assert!(ext4_seed::format_ext4_backing(&tiny_backing, u1).is_err());
+        let ro_backing = FileBacking::open(&img2, true).unwrap();
+        assert!(ext4_seed::format_ext4_backing(&ro_backing, u1).is_err());
+
+        // Verify primary superblock magic, stamped UUID, non-zero s_checksum_seed, and raw CRC32C.
+        let mut seed_csum_ref = None;
+        for (backing, expected_uuid) in [(&b1, u1), (&b2, u2)] {
+            let mut sb = [0u8; 1024];
+            backing.read_at(1024, &mut sb).unwrap();
+            assert_eq!(&sb[0x38..0x3a], &0xef53_u16.to_le_bytes());
+            assert_eq!(&sb[0x68..0x78], &expected_uuid);
+            let csum_seed = u32::from_le_bytes(sb[0x270..0x274].try_into().unwrap());
+            assert_ne!(csum_seed, 0);
+            if let Some(prev) = seed_csum_ref {
+                assert_eq!(csum_seed, prev, "s_checksum_seed must stay preserved");
+            } else {
+                seed_csum_ref = Some(csum_seed);
+            }
+            let stored_csum = u32::from_le_bytes(sb[0x3fc..0x400].try_into().unwrap());
+            assert_eq!(stored_csum, fs_seed::crc32c_raw(&sb[..0x3fc]), "s_checksum mismatch");
+        }
+
+        // When unkernel.wasm + cladefs-lisafsd are provided, mount RW with `grow_fs = true` to
+        // verify EXT4_IOC_RESIZE_FS expands from 32 MiB to 256 MiB, exercise batch syncfs +
+        // single-FD fsync + clean-sync no-op, unmount, and remount RO.
+        let (Ok(kernel), Ok(lisafsd)) =
+            (std::env::var("CLADEFS_UNKERNEL_WASM"), std::env::var("CLADEFS_LISAFSD"))
+        else {
+            eprintln!(
+                "SKIPPED in-guest ext4 grow check: set CLADEFS_UNKERNEL_WASM and CLADEFS_LISAFSD"
+            );
+            return;
+        };
+        let mut grow_cfg = MountConfig::new(PathBuf::from(&kernel), PathBuf::from(&lisafsd));
+        grow_cfg.grow_fs = true;
+        {
+            let backing = open_target(&ResourceTarget::File(img1.clone()), false).unwrap();
+            let vol = MountedVolume::mount_in_process(backing, &grow_cfg).expect("mount+grow ext4");
+            let stfs = vol.statfs().expect("statfs after grow");
+            let total_bytes = stfs.blocks * u64::try_from(stfs.block_size).unwrap();
+            assert!(
+                total_bytes > 200 * 1024 * 1024,
+                "expected grown ext4 > 200 MiB (from 32 MiB seed), got {total_bytes}"
+            );
+            // Exercise multi-file creation + batch syncfs + repeated clean sync no-op + single-FD fsync.
+            let mut last_id = 0;
+            for i in 0..16u32 {
+                let name = format!("file_{i:02}.txt");
+                let f =
+                    vol.create_file(FSKIT_ROOT_ID, name.as_bytes(), 0o644, 0, 0).expect("create");
+                assert_eq!(vol.write(f.item_id, 0, b"fresh ext4 cell").expect("write"), 15);
+                last_id = f.item_id;
+            }
+            vol.sync().expect("batch syncfs");
+            vol.sync().expect("clean sync no-op");
+            assert_eq!(vol.write(last_id, 0, b"updated ext4!!!").expect("overwrite"), 15);
+            vol.sync().expect("single-FD fsync");
+            vol.unmount().expect("unmount");
+        }
+        {
+            let backing = open_target(&ResourceTarget::File(img1), true).unwrap();
+            let mut ro_cfg = MountConfig::new(PathBuf::from(kernel), PathBuf::from(lisafsd));
+            ro_cfg.read_only = true;
+            let vol = MountedVolume::mount_in_process(backing, &ro_cfg).expect("remount ext4 RO");
+            let f0 = vol.lookup(FSKIT_ROOT_ID, b"file_00.txt").expect("lookup persisted 00");
+            let f15 = vol.lookup(FSKIT_ROOT_ID, b"file_15.txt").expect("lookup persisted 15");
+            let mut buf = [0u8; 32];
+            let n0 = vol.read(f0.item_id, 0, &mut buf).expect("read persisted 00");
+            assert_eq!(&buf[..n0], b"fresh ext4 cell");
+            let n15 = vol.read(f15.item_id, 0, &mut buf).expect("read persisted 15");
+            assert_eq!(&buf[..n15], b"updated ext4!!!");
             vol.unmount().expect("unmount RO");
         }
     }

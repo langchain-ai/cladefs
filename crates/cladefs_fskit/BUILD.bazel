@@ -50,8 +50,14 @@ cladefs_rust_binary(
     ],
 )
 
-_SRCS = glob(["src/**/*.rs"], exclude = ["src/setup.rs"])
-_COMPILE_DATA = ["src/xfs_seed.bin"]
+_SRCS = glob(
+    ["src/**/*.rs"],
+    exclude = ["src/setup.rs"],
+)
+_COMPILE_DATA = [
+    "src/ext4_seed.bin",
+    "src/xfs_seed.bin",
+]
 
 cladefs_rust_library(
     name = "cladefs_fskit",

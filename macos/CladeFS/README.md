@@ -146,3 +146,21 @@ Repeat this check for **Settings…**, **Mount Image or Cell…** and, with the 
    a window left on a different desktop.
 4. Click the other app to check that the form can go behind it. Reopen the form from the menu,
    close it with the red close button, then reopen it again and check that the draft is gone.
+
+## Linux Filesystems: Mounting vs. Embedded Seed + Online Kernel Resize
+
+`unkernel.wasm` (`v0.3.0-261211-8c60aa6`) compiles in writable `xfs`, `ext4`, `vfat`, and `exfat`
+plus read-only `erofs`, `squashfs`, and `iso9660`. For creating new Linux cells on macOS without
+bundling `mkfs.*` tools, `crates/cladefs_fskit` writes a tiny RLE-encoded seed image, stamps a
+fresh RFC 4122 v4 UUID + checksum, and boots `unkernel` once with `cladefs-lisafsd --grow` to
+expand it online via the Linux kernel's resize ioctl:
+
+| Filesystem | In `unkernel.wasm` | Mount RW/RO | Online Kernel Grow Ioctl | Embedded Seed + Grow Status |
+|---|---|---|---|---|
+| **XFS v5** | Yes | RW / RO | `XFS_IOC_FSGROWFSDATA` (`0x4010586e`) | **Implemented** (`xfs_seed.bin`, 11,204 B for 300 MiB min; `META_UUID` + 4 AG SB + log header UUID stamp) |
+| **ext4** | Yes | RW / RO | `EXT4_IOC_RESIZE_FS` (`0x40086610`) | **Implemented** (`ext4_seed.bin`, 8,036 B for 32 MiB min; `meta_bg,^resize_inode,metadata_csum_seed` + primary SB raw CRC32C) |
+| **btrfs** | No (`CONFIG_BTRFS_FS` off) | — | `BTRFS_IOC_RESIZE` (`0x50009403`, `"max"`) | **`--grow` wired** in `cladefs-lisafsd`; seed trick works via `BTRFS_FEATURE_INCOMPAT_METADATA_UUID` once enabled in `unkernel.wasm` |
+| **vfat / exfat** | Yes | RW / RO | None in Linux kernel | Mounts existing images RW; no POSIX perms/symlinks/hardlinks/xattrs/journal, so unsuitable for CladeFS Linux cells (trivial ~150-line pure-Rust formatter if ever needed for removable media) |
+| **f2fs** | No | — | None (offline `resize.f2fs` only) | Cannot use template + online kernel resize |
+| **nilfs2 / bcachefs** | No | — | `NILFS_IOCTL_RESIZE` / `BCH_IOCTL_DISK_RESIZE` | Kernel ioctls exist, but filesystems are not compiled into `unkernel.wasm` |
+| **erofs / squashfs / iso9660** | Yes | RO only | None (immutable by design) | Supported for read-only image mounts |

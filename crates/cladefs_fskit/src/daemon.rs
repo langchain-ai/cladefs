@@ -27,7 +27,7 @@ const DEFAULT_MACOS_HEADROOM_BYTES: u64 = 8u64 << 30;
 /// Default persistent NVMe `PartCache` cap on macOS (16 GiB).
 const DEFAULT_MACOS_CACHE_CAP_BYTES: u64 = 16u64 << 30;
 
-/// Maximum XFS cell capacity accepted by [`EmbeddedDaemon::create_xfs_cell`] (64 GiB).
+/// Maximum formatted disk cell capacity accepted by [`EmbeddedDaemon::create_formatted_cell`] (64 GiB).
 ///
 /// The embedded 300 MiB seed uses 75 MiB allocation groups (`agblocks = 19,200`), and `xfs_growfs`
 /// preserves the seed's `agsize`. Capping at 64 GiB keeps the AG count bounded (~873 AGs) so
@@ -48,6 +48,31 @@ pub struct SaveConfigParams {
     pub secret_access_key: Option<String>,
     pub kms_url: Option<String>,
     pub master_key_file: Option<PathBuf>,
+}
+
+/// Supported Linux filesystems for embedded sparse-seed + online-kernel-resize cell creation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CellFilesystem {
+    /// XFS v5 (`xfs_seed.bin`, 300 MiB min, `XFS_IOC_FSGROWFSDATA`).
+    Xfs,
+    /// ext4 (`ext4_seed.bin`, 32 MiB min, `EXT4_IOC_RESIZE_FS`).
+    Ext4,
+}
+
+impl CellFilesystem {
+    pub fn min_bytes(self) -> u64 {
+        match self {
+            Self::Xfs => crate::xfs_seed::XFS_SEED_MIN_BYTES,
+            Self::Ext4 => crate::ext4_seed::EXT4_SEED_MIN_BYTES,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Xfs => "XFS",
+            Self::Ext4 => "ext4",
+        }
+    }
 }
 
 /// Live in-process status snapshot of the embedded `cladefsd` service.
@@ -516,29 +541,32 @@ impl EmbeddedDaemon {
     }
 
     /// Creates a new persistent `Kind::Disk` cell on the running in-process daemon, formats it
-    /// with a fresh-UUID XFS v5 filesystem (`xfs_seed`), and—when `capacity_bytes` exceeds the
-    /// 300 MiB embedded seed—boots `unkernel` once with `--init-xfs` so `XFS_IOC_FSGROWFSDATA`
-    /// expands the filesystem to the full cell capacity.
-    pub fn create_xfs_cell(
+    /// with a fresh-UUID embedded seed (`xfs_seed` or `ext4_seed`), and—when `capacity_bytes`
+    /// exceeds the seed's minimum size—boots `unkernel` once with `--grow` (`XFS_IOC_FSGROWFSDATA`
+    /// or `EXT4_IOC_RESIZE_FS`) to expand the filesystem to fill the full cell capacity.
+    pub fn create_formatted_cell(
         &self,
+        fs: CellFilesystem,
         tenant: u64,
         capacity_bytes: u64,
         kernel_path: &Path,
         lisafsd_path: &Path,
         wasm_cache_path: Option<&Path>,
     ) -> Result<cladefs_core::CellId> {
+        let min_bytes = fs.min_bytes();
+        let label = fs.label();
         ensure!(
-            capacity_bytes >= crate::xfs_seed::XFS_SEED_MIN_BYTES,
-            "XFS cell size must be at least {} MiB",
-            crate::xfs_seed::XFS_SEED_MIN_BYTES / (1024 * 1024)
+            capacity_bytes >= min_bytes,
+            "{label} cell size must be at least {} MiB",
+            min_bytes / (1024 * 1024)
         );
         ensure!(
             capacity_bytes <= MAX_XFS_CELL_BYTES,
-            "XFS cell size exceeds maximum {} GiB",
+            "{label} cell size exceeds maximum {} GiB",
             MAX_XFS_CELL_BYTES >> 30
         );
-        ensure!(capacity_bytes.is_multiple_of(4096), "XFS cell size must be 4 KiB aligned");
-        let needs_grow = capacity_bytes > crate::xfs_seed::XFS_SEED_MIN_BYTES;
+        ensure!(capacity_bytes.is_multiple_of(4096), "{label} cell size must be 4 KiB aligned");
+        let needs_grow = capacity_bytes > min_bytes;
         if needs_grow {
             ensure!(
                 kernel_path.is_file(),
@@ -553,7 +581,7 @@ impl EmbeddedDaemon {
         }
 
         let target_tenant = if tenant != 0 { tenant } else { crate::backing::FSKIT_TENANT_ID };
-        let uuid = crate::xfs_seed::random_uuid_v4()?;
+        let uuid = crate::fs_seed::random_uuid_v4()?;
         let cell_cap = cladefs_core::memory::disk_cell_capacity(capacity_bytes);
 
         let daemon = Arc::clone(&self.daemon);
@@ -586,8 +614,14 @@ impl EmbeddedDaemon {
             let backing = Arc::new(crate::backing::CladefsCellBacking::from_block_device(
                 blocks, false, None,
             )?);
-            crate::xfs_seed::format_xfs_backing(backing.as_ref(), uuid)
-                .with_context(|| format!("formatting XFS seed on new cell {cell_id}"))?;
+            match fs {
+                CellFilesystem::Xfs => crate::xfs_seed::format_xfs_backing(backing.as_ref(), uuid)
+                    .with_context(|| format!("formatting XFS seed on new cell {cell_id}"))?,
+                CellFilesystem::Ext4 => {
+                    crate::ext4_seed::format_ext4_backing(backing.as_ref(), uuid)
+                        .with_context(|| format!("formatting ext4 seed on new cell {cell_id}"))?
+                }
+            }
 
             if needs_grow {
                 let mut mount_cfg = crate::volume::MountConfig::new(
@@ -596,30 +630,32 @@ impl EmbeddedDaemon {
                 );
                 mount_cfg.wasm_cache_path = wasm_cache_path.map(Path::to_path_buf);
                 mount_cfg.read_only = false;
-                mount_cfg.grow_xfs = true;
+                mount_cfg.grow_fs = true;
                 let vol = crate::volume::MountedVolume::mount_in_process(
                     Arc::clone(&backing) as Arc<dyn crate::backing::BlockBacking>,
                     &mount_cfg,
                 )
                 .with_context(|| {
-                    format!("growing XFS on new cell {cell_id} to {capacity_bytes} bytes")
+                    format!("growing {label} on new cell {cell_id} to {capacity_bytes} bytes")
                 })?;
                 vol.sync().map_err(|errno| {
                     anyhow::anyhow!(
-                        "syncing grown XFS cell {cell_id}: {}",
+                        "syncing grown {label} cell {cell_id}: {}",
                         std::io::Error::from_raw_os_error(errno)
                     )
                 })?;
                 vol.unmount().map_err(|errno| {
                     anyhow::anyhow!(
-                        "unmounting newly grown XFS cell {cell_id}: {}",
+                        "unmounting newly grown {label} cell {cell_id}: {}",
                         std::io::Error::from_raw_os_error(errno)
                     )
                 })?;
             }
 
             use crate::backing::BlockBacking as _;
-            backing.flush().with_context(|| format!("flushing formatted XFS cell {cell_id}"))?;
+            backing
+                .flush()
+                .with_context(|| format!("flushing formatted {label} cell {cell_id}"))?;
             Ok(())
         })();
 
@@ -635,7 +671,7 @@ impl EmbeddedDaemon {
                     Ok(c) => c,
                     Err(cerr) => {
                         log::warn!(
-                            "cladefs_fskit: failed to connect to {} to clean up failed XFS cell {cell_id}: {cerr:#}",
+                            "cladefs_fskit: failed to connect to {} to clean up failed {label} cell {cell_id}: {cerr:#}",
                             grpc_path.display()
                         );
                         return;
@@ -701,8 +737,9 @@ impl EmbeddedDaemon {
         }
     }
 
-    pub fn create_xfs_cell(
+    pub fn create_formatted_cell(
         &self,
+        _fs: CellFilesystem,
         _tenant: u64,
         _capacity_bytes: u64,
         _kernel_path: &Path,

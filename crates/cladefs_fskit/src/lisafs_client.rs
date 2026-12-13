@@ -16,11 +16,11 @@ use cladefs_lisafs_guest::wire::{
     CreateCommon, Cursor, DEFAULT_MAX_MESSAGE_SIZE, Dirent64, ErrorResp, Fdid, Inode,
     MAX_ALLOWED_MESSAGE_SIZE, MID_CLOSE, MID_ERROR, MID_FALLOCATE, MID_FGET_XATTR, MID_FLIST_XATTR,
     MID_FREMOVE_XATTR, MID_FSET_XATTR, MID_FSTAT, MID_FSTAT_FS, MID_FSYNC, MID_GETDENTS64,
-    MID_INTERNAL_SHUTDOWN, MID_LINK_AT, MID_MKDIR_AT, MID_MOUNT, MID_OPEN_AT, MID_OPEN_CREATE_AT,
-    MID_PREAD, MID_PWRITE, MID_READ_LINK_AT, MID_RENAME_AT, MID_RENAME_AT2, MID_SET_STAT,
-    MID_SYMLINK_AT, MID_UNLINK_AT, MID_WALK, MID_WALK_STAT, Mid, MountResp, SOCK_HEADER_LEN,
-    SetStatReq, SetStatResp, SockHeader, StatFs, Statx, WALK_COMPONENT_DOES_NOT_EXIST,
-    WALK_COMPONENT_SYMLINK, WALK_SUCCESS, Writer,
+    MID_INTERNAL_SHUTDOWN, MID_INTERNAL_SYNCFS, MID_LINK_AT, MID_MKDIR_AT, MID_MOUNT, MID_OPEN_AT,
+    MID_OPEN_CREATE_AT, MID_PREAD, MID_PWRITE, MID_READ_LINK_AT, MID_RENAME_AT, MID_RENAME_AT2,
+    MID_SET_STAT, MID_SYMLINK_AT, MID_UNLINK_AT, MID_WALK, MID_WALK_STAT, Mid, MountResp,
+    SOCK_HEADER_LEN, SetStatReq, SetStatResp, SockHeader, StatFs, Statx,
+    WALK_COMPONENT_DOES_NOT_EXIST, WALK_COMPONENT_SYMLINK, WALK_SUCCESS, Writer,
 };
 use std::io::{Read, Write};
 
@@ -453,6 +453,11 @@ impl<S: Read + Write> LisafsClient<S> {
         w.u64(control_fd);
         w.sized_bytes(name).map_err(|_| libc::ENAMETOOLONG)?;
         self.rpc(MID_FREMOVE_XATTR, w.as_slice())?;
+        Ok(())
+    }
+
+    pub fn internal_syncfs(&mut self) -> FsResult<()> {
+        self.rpc(MID_INTERNAL_SYNCFS, &[])?;
         Ok(())
     }
 

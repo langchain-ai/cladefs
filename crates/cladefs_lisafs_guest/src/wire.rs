@@ -91,11 +91,18 @@ pub const MID_CONNECT_WITH_GROUPS: Mid = 34;
 pub const MID_INTERNAL_FIEMAP: Mid = 0xFF01;
 
 /// Private host↔guest opcode (`cladefs-gofer` ↔ `cladefs-lisafsd`) requesting clean session drain,
-/// filesystem sync + unmount (when booted with `--init-xfs`), and server exit.
+/// filesystem sync + unmount (when booted with `--init-xfs` / `--init-dev`), and server exit.
 ///
 /// NEVER advertised in `SUPPORTED_GUEST_MIDS` and explicitly rejected by `cladefs-gofer`'s
 /// untrusted Sentry-facing transport boundary (`transport.rs`).
 pub const MID_INTERNAL_SHUTDOWN: Mid = 0xFF02;
+
+/// Private host↔guest opcode (`cladefs_fskit` ↔ `cladefs-lisafsd`) issuing a single `syncfs(2)`
+/// on the exported filesystem root to flush all dirty data and metadata in one syscall.
+///
+/// NEVER advertised in `SUPPORTED_GUEST_MIDS` and explicitly rejected by `cladefs-gofer`'s
+/// untrusted Sentry-facing transport boundary (`transport.rs`).
+pub const MID_INTERNAL_SYNCFS: Mid = 0xFF03;
 
 /// Maximum extents returned in a single `MID_INTERNAL_FIEMAP` response.
 pub const MAX_FIEMAP_EXTENTS: u32 = 256;

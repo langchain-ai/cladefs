@@ -12,6 +12,7 @@
 //! executes `XFS_IOC_FSGROWFSDATA` to grow the filesystem to fill the full cell capacity.
 
 use crate::backing::BlockBacking;
+use crate::fs_seed::{crc32c, decode_seed_blocks};
 use anyhow::{Context as _, Result, ensure};
 use std::collections::BTreeMap;
 
@@ -46,91 +47,6 @@ const XLOG_FS_UUID_RANGE: std::ops::Range<usize> = 304..320;
 /// Sparse RLE-encoded 300 MiB XFS v5 seed (`mkfs.xfs -b size=4096 -m reflink=1,metadir=0` with
 /// `XFS_SB_FEAT_INCOMPAT_META_UUID` set and `xfs_repair -n` verified).
 const XFS_SEED_RLE: &[u8] = include_bytes!("xfs_seed.bin");
-
-/// Pure-Rust Castagnoli CRC32C (polynomial `0x82F6_3B78`, initial `0xFFFF_FFFF`, final XOR
-/// `0xFFFF_FFFF`), matching Linux `xfs_cksum` (`crc32c`).
-pub(crate) fn crc32c(data: &[u8]) -> u32 {
-    let mut crc = 0xffff_ffff_u32;
-    for &byte in data {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0x82f6_3b78 & mask);
-        }
-    }
-    !crc
-}
-
-/// Generates a random RFC 4122 version 4 UUID using OS cryptographic entropy.
-pub(crate) fn random_uuid_v4() -> Result<[u8; 16]> {
-    let mut uuid = [0u8; 16];
-    #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd"))]
-    {
-        // SAFETY: `uuid` is a valid 16-byte stack buffer (well under macOS's 256-byte `getentropy` limit).
-        let rc = unsafe { libc::getentropy(uuid.as_mut_ptr().cast::<libc::c_void>(), uuid.len()) };
-        ensure!(rc == 0, "getentropy failed: {}", std::io::Error::last_os_error());
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let mut filled = 0;
-        while filled < uuid.len() {
-            // SAFETY: `uuid[filled..]` is a valid writable slice.
-            let n = unsafe {
-                libc::getrandom(
-                    uuid.as_mut_ptr().add(filled).cast::<libc::c_void>(),
-                    uuid.len() - filled,
-                    0,
-                )
-            };
-            if n < 0 {
-                let err = std::io::Error::last_os_error();
-                if err.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(err).context("getrandom failed");
-            }
-            filled += n as usize;
-        }
-    }
-    uuid[6] = (uuid[6] & 0x0f) | 0x40;
-    uuid[8] = (uuid[8] & 0x3f) | 0x80;
-    Ok(uuid)
-}
-
-#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-fn decode_seed_blocks(rle: &[u8]) -> Result<BTreeMap<u32, [u8; XFS_BLOCK_SIZE]>> {
-    let mut blocks: BTreeMap<u32, [u8; XFS_BLOCK_SIZE]> = BTreeMap::new();
-    let mut rest = rle;
-    while !rest.is_empty() {
-        let (hdr, after_hdr) =
-            rest.split_at_checked(8).context("truncated XFS seed chunk header")?;
-        let blk_bytes: [u8; 4] = hdr
-            .get(0..4)
-            // An invalid field width fails the header check below.
-            .and_then(|s| s.try_into().ok())
-            .context("invalid XFS seed block index")?;
-        let off_bytes: [u8; 2] =
-            // An invalid field width fails the header check below.
-            hdr.get(4..6).and_then(|s| s.try_into().ok()).context("invalid XFS seed offset")?;
-        let len_bytes: [u8; 2] =
-            // An invalid field width fails the header check below.
-            hdr.get(6..8).and_then(|s| s.try_into().ok()).context("invalid XFS seed length")?;
-
-        let blk_idx = u32::from_le_bytes(blk_bytes);
-        let off = usize::from(u16::from_le_bytes(off_bytes));
-        let len = usize::from(u16::from_le_bytes(len_bytes));
-        let end = off.checked_add(len).context("XFS seed chunk offset overflow")?;
-        ensure!(end <= XFS_BLOCK_SIZE, "XFS seed chunk past 4 KiB block boundary");
-
-        let (payload, next) =
-            after_hdr.split_at_checked(len).context("truncated XFS seed chunk payload")?;
-        let blk = blocks.entry(blk_idx).or_insert([0u8; XFS_BLOCK_SIZE]);
-        let dst = blk.get_mut(off..end).context("XFS seed destination out of range")?;
-        dst.copy_from_slice(payload);
-        rest = next;
-    }
-    Ok(blocks)
-}
 
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 fn stamp_uuid_and_crcs(
@@ -193,7 +109,7 @@ pub fn format_xfs_backing(backing: &dyn BlockBacking, uuid: [u8; 16]) -> Result<
         disk_size
     );
 
-    let mut blocks = decode_seed_blocks(XFS_SEED_RLE)?;
+    let mut blocks = decode_seed_blocks::<XFS_BLOCK_SIZE>("XFS", XFS_SEED_RLE)?;
     stamp_uuid_and_crcs(&mut blocks, uuid)?;
 
     for (&blk_idx, data) in &blocks {

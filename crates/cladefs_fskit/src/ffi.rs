@@ -1054,8 +1054,10 @@ pub unsafe extern "C" fn cladefs_daemon_status(
     }
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn cladefs_daemon_create_xfs_cell(
+#[allow(clippy::too_many_arguments)]
+unsafe fn daemon_create_formatted_cell(
+    fs: crate::daemon::CellFilesystem,
+    fn_name: &str,
     daemon: *const CladefsDaemon,
     tenant: u64,
     capacity_bytes: u64,
@@ -1080,7 +1082,8 @@ pub unsafe extern "C" fn cladefs_daemon_create_xfs_cell(
             .filter(|s| !s.is_empty())
             .map(std::path::Path::new);
         // SAFETY: Checked non-null; caller guarantees valid daemon handle for the call duration.
-        unsafe { &*daemon }.inner.create_xfs_cell(
+        unsafe { &*daemon }.inner.create_formatted_cell(
+            fs,
             tenant,
             capacity_bytes,
             std::path::Path::new(kernel),
@@ -1098,9 +1101,71 @@ pub unsafe extern "C" fn cladefs_daemon_create_xfs_cell(
         }
         // Convert panic to an FFI failure without unwinding across the boundary.
         Err(_) => {
-            write_err(err_buf, err_cap, "panic in cladefs_daemon_create_xfs_cell");
+            write_err(err_buf, err_cap, &format!("panic in {fn_name}"));
             libc::EIO
         }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cladefs_daemon_create_xfs_cell(
+    daemon: *const CladefsDaemon,
+    tenant: u64,
+    capacity_bytes: u64,
+    kernel_path: *const c_char,
+    lisafsd_path: *const c_char,
+    wasm_cache_path: *const c_char,
+    cell_id_buf: *mut c_char,
+    cell_id_cap: usize,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> i32 {
+    unsafe {
+        daemon_create_formatted_cell(
+            crate::daemon::CellFilesystem::Xfs,
+            "cladefs_daemon_create_xfs_cell",
+            daemon,
+            tenant,
+            capacity_bytes,
+            kernel_path,
+            lisafsd_path,
+            wasm_cache_path,
+            cell_id_buf,
+            cell_id_cap,
+            err_buf,
+            err_cap,
+        )
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cladefs_daemon_create_ext4_cell(
+    daemon: *const CladefsDaemon,
+    tenant: u64,
+    capacity_bytes: u64,
+    kernel_path: *const c_char,
+    lisafsd_path: *const c_char,
+    wasm_cache_path: *const c_char,
+    cell_id_buf: *mut c_char,
+    cell_id_cap: usize,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> i32 {
+    unsafe {
+        daemon_create_formatted_cell(
+            crate::daemon::CellFilesystem::Ext4,
+            "cladefs_daemon_create_ext4_cell",
+            daemon,
+            tenant,
+            capacity_bytes,
+            kernel_path,
+            lisafsd_path,
+            wasm_cache_path,
+            cell_id_buf,
+            cell_id_cap,
+            err_buf,
+            err_cap,
+        )
     }
 }
 

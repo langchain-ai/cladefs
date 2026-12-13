@@ -17,7 +17,7 @@ use crate::flipcall::{
 use cladefs_lisafs_guest::wire::{
     CHANNEL_HEADER_LEN, ChannelHeader, ChannelResp, Cursor, DEFAULT_MAX_MESSAGE_SIZE, ErrorResp,
     MAX_ALLOWED_MESSAGE_SIZE, MID_CHANNEL, MID_ERROR, MID_INTERNAL_FIEMAP, MID_INTERNAL_SHUTDOWN,
-    MID_MOUNT, Mid, MountResp, SOCK_HEADER_LEN, SockHeader, Writer,
+    MID_INTERNAL_SYNCFS, MID_MOUNT, Mid, MountResp, SOCK_HEADER_LEN, SockHeader, Writer,
 };
 use std::io;
 use std::os::fd::{AsRawFd as _, OwnedFd, RawFd};
@@ -196,7 +196,7 @@ fn dispatch_rpc<C: RpcConnection>(
 ) -> (Mid, Vec<u8>, Vec<OwnedFd>) {
     match mid {
         // Private host↔guest opcodes are never accepted from untrusted Sentry clients.
-        MID_INTERNAL_FIEMAP | MID_INTERNAL_SHUTDOWN => {
+        MID_INTERNAL_FIEMAP | MID_INTERNAL_SHUTDOWN | MID_INTERNAL_SYNCFS => {
             let (m, b) = encode_error(libc::EOPNOTSUPP);
             (m, b, Vec::new())
         }

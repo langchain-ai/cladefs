@@ -13,9 +13,11 @@ private func posixError(_ code: Int32) -> NSError {
 /// FSKit item wrapper carrying our Rust `item_id` (matching `FSItem.Identifier`).
 final class CladeFSItem: FSItem {
     let itemID: UInt64
+    var itemType: UInt32
 
-    init(itemID: UInt64) {
+    init(itemID: UInt64, itemType: UInt32 = 0) {
         self.itemID = itemID
+        self.itemType = itemType
         super.init()
     }
 }
@@ -78,13 +80,16 @@ final class CladeFSVolume: FSVolume,
         return h
     }
 
-    private func item(for id: UInt64) -> CladeFSItem {
+    private func item(for id: UInt64, itemType: UInt32 = 0) -> CladeFSItem {
         lock.lock()
         defer { lock.unlock() }
         if let existing = itemCache[id] {
+            if itemType != 0 {
+                existing.itemType = itemType
+            }
             return existing
         }
-        let created = CladeFSItem(itemID: id)
+        let created = CladeFSItem(itemID: id, itemType: itemType)
         itemCache[id] = created
         return created
     }
@@ -238,7 +243,7 @@ final class CladeFSVolume: FSVolume,
                     return
                 }
             }
-            let root = self.item(for: FSItem.Identifier.rootDirectory.rawValue)
+            let root = self.item(for: FSItem.Identifier.rootDirectory.rawValue, itemType: UInt32(CLADEFS_ITEM_DIR))
             replyHandler(root, nil)
         }
     }
@@ -269,7 +274,7 @@ final class CladeFSVolume: FSVolume,
                     replyHandler(nil, nil, posixError(rc))
                     return
                 }
-                replyHandler(self.item(for: st.item_id), name, nil)
+                replyHandler(self.item(for: st.item_id, itemType: st.item_type), name, nil)
             } catch {
                 replyHandler(nil, nil, error)
             }
@@ -306,7 +311,7 @@ final class CladeFSVolume: FSVolume,
                     replyHandler(nil, nil, posixError(rc))
                     return
                 }
-                replyHandler(self.item(for: st.item_id), name, nil)
+                replyHandler(self.item(for: st.item_id, itemType: st.item_type), name, nil)
             } catch {
                 replyHandler(nil, nil, error)
             }
@@ -339,7 +344,7 @@ final class CladeFSVolume: FSVolume,
                     replyHandler(nil, nil, posixError(rc))
                     return
                 }
-                replyHandler(self.item(for: st.item_id), name, nil)
+                replyHandler(self.item(for: st.item_id, itemType: st.item_type), name, nil)
             } catch {
                 replyHandler(nil, nil, error)
             }
@@ -409,8 +414,14 @@ final class CladeFSVolume: FSVolume,
                 let h = try self.getHandle()
                 let dirID = self.itemID(of: directory)
                 let targetID = self.itemID(of: item)
-                var st = CladefsStat()
-                let isDir = cladefs_fskit_getattr(h, targetID, &st) == 0 && st.item_type == UInt32(CLADEFS_ITEM_DIR)
+                let knownType = (item as? CladeFSItem)?.itemType ?? 0
+                let isDir: Bool
+                if knownType != 0 {
+                    isDir = knownType == UInt32(CLADEFS_ITEM_DIR)
+                } else {
+                    var st = CladefsStat()
+                    isDir = cladefs_fskit_getattr(h, targetID, &st) == 0 && st.item_type == UInt32(CLADEFS_ITEM_DIR)
+                }
                 let rc = name.data.withUnsafeBytes { raw -> Int32 in
                     guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return EINVAL }
                     return cladefs_fskit_unlink(h, dirID, base, raw.count, isDir)
@@ -454,23 +465,47 @@ final class CladeFSVolume: FSVolume,
                 let h = try self.getHandle()
                 let id = self.itemID(of: item)
                 var mask: UInt32 = 0
-                if newAttributes.isValid(.mode) { mask |= UInt32(CLADEFS_SETATTR_MODE) }
-                if newAttributes.isValid(.uid) { mask |= UInt32(CLADEFS_SETATTR_UID) }
-                if newAttributes.isValid(.gid) { mask |= UInt32(CLADEFS_SETATTR_GID) }
-                if newAttributes.isValid(.size) { mask |= UInt32(CLADEFS_SETATTR_SIZE) }
-                if newAttributes.isValid(.accessTime) { mask |= UInt32(CLADEFS_SETATTR_ATIME) }
-                if newAttributes.isValid(.modifyTime) { mask |= UInt32(CLADEFS_SETATTR_MTIME) }
+                var mode: UInt32 = 0
+                var uid: UInt32 = 0
+                var gid: UInt32 = 0
+                var size: UInt64 = 0
+                var atime = timespec(tv_sec: 0, tv_nsec: 0)
+                var mtime = timespec(tv_sec: 0, tv_nsec: 0)
+                if newAttributes.isValid(.mode) {
+                    mask |= UInt32(CLADEFS_SETATTR_MODE)
+                    mode = newAttributes.mode
+                }
+                if newAttributes.isValid(.uid) {
+                    mask |= UInt32(CLADEFS_SETATTR_UID)
+                    uid = newAttributes.uid
+                }
+                if newAttributes.isValid(.gid) {
+                    mask |= UInt32(CLADEFS_SETATTR_GID)
+                    gid = newAttributes.gid
+                }
+                if newAttributes.isValid(.size) {
+                    mask |= UInt32(CLADEFS_SETATTR_SIZE)
+                    size = newAttributes.size
+                }
+                if newAttributes.isValid(.accessTime) {
+                    mask |= UInt32(CLADEFS_SETATTR_ATIME)
+                    atime = newAttributes.accessTime
+                }
+                if newAttributes.isValid(.modifyTime) {
+                    mask |= UInt32(CLADEFS_SETATTR_MTIME)
+                    mtime = newAttributes.modifyTime
+                }
 
                 var req = CladefsSetAttr(
                     mask: mask,
-                    mode: newAttributes.mode,
-                    uid: newAttributes.uid,
-                    gid: newAttributes.gid,
-                    size: newAttributes.size,
-                    atime_sec: Int64(newAttributes.accessTime.tv_sec),
-                    atime_nsec: Int64(newAttributes.accessTime.tv_nsec),
-                    mtime_sec: Int64(newAttributes.modifyTime.tv_sec),
-                    mtime_nsec: Int64(newAttributes.modifyTime.tv_nsec)
+                    mode: mode,
+                    uid: uid,
+                    gid: gid,
+                    size: size,
+                    atime_sec: Int64(atime.tv_sec),
+                    atime_nsec: Int64(atime.tv_nsec),
+                    mtime_sec: Int64(mtime.tv_sec),
+                    mtime_nsec: Int64(mtime.tv_nsec)
                 )
                 var out = CladefsStat()
                 let rc = cladefs_fskit_setattr(h, id, &req, &out)

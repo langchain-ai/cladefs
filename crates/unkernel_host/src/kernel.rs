@@ -834,6 +834,11 @@ fn init_vm(
     wake: Arc<WakeQueue>,
     exit_shared: Arc<Mutex<Option<ExitResult>>>,
 ) -> Result<InitVmOutput> {
+    // Tier up hot Wasm functions (`unkernel` VFS/FS/`kwemu` + `WasmJitPool` blocks) and host
+    // import wrappers (`kwblk`, `kwvsock`, `clock_time_get`) quickly to TurboFan while retaining
+    // Liftoff's `call_indirect` type feedback (avoiding V8's default 13 MB bytecode budget).
+    v8_wasm::init(Some("--wasm-tiering-budget=1000 --wasm-wrapper-tiering-budget=10"))
+        .context("initializing V8 flags")?;
     let iso = Isolate::new().context("creating V8 isolate")?;
     let terminate = iso.terminate_handle();
     let (module, wasm_cache) = match config.wasm_cache {

@@ -48,9 +48,83 @@ pub fn compute_growfs_target_blocks(
     Ok(Some(newblocks))
 }
 
+/// Ext4 superblock magic (`EXT4_SUPER_MAGIC`), little-endian at offset `0x38` inside the 1024-byte
+/// primary superblock (byte offset `1024` on disk).
+pub const EXT4_SUPER_MAGIC: u16 = 0xEF53;
+
+/// Ext4 `s_feature_incompat` flag indicating 64-bit block counts (`s_blocks_count_hi` at `0x150`).
+pub const EXT4_FEATURE_INCOMPAT_64BIT: u32 = 0x0080;
+
+/// Maximum valid ext4 `s_log_block_size` (`1024 << 6 = 65536` bytes, Linux `EXT4_MAX_BLOCK_SIZE`).
+const EXT4_MAX_LOG_BLOCK_SIZE: u32 = 6;
+
+/// Parses `(block_size, total_blocks)` from a 1024-byte ext4 primary superblock slice.
+///
+/// Enforces checked indexing and arithmetic on untrusted disk bytes.
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+pub fn parse_ext4_superblock_geometry(sb: &[u8]) -> Result<(u32, u64), i32> {
+    if sb.len() < 1024 {
+        return Err(libc::EINVAL);
+    }
+    let magic =
+        u16::from_le_bytes(sb.get(0x38..0x3a).and_then(|s| s.try_into().ok()).ok_or(libc::EINVAL)?);
+    if magic != EXT4_SUPER_MAGIC {
+        return Err(libc::EINVAL);
+    }
+    let log_block_size =
+        u32::from_le_bytes(sb.get(0x18..0x1c).and_then(|s| s.try_into().ok()).ok_or(libc::EINVAL)?);
+    if log_block_size > EXT4_MAX_LOG_BLOCK_SIZE {
+        return Err(libc::EINVAL);
+    }
+    let block_size = 1024u32.checked_shl(log_block_size).ok_or(libc::EINVAL)?;
+    let blocks_lo =
+        u32::from_le_bytes(sb.get(0x04..0x08).and_then(|s| s.try_into().ok()).ok_or(libc::EINVAL)?);
+    let incompat =
+        u32::from_le_bytes(sb.get(0x60..0x64).and_then(|s| s.try_into().ok()).ok_or(libc::EINVAL)?);
+    let blocks_hi = if (incompat & EXT4_FEATURE_INCOMPAT_64BIT) != 0 {
+        u32::from_le_bytes(
+            sb.get(0x150..0x154).and_then(|s| s.try_into().ok()).ok_or(libc::EINVAL)?,
+        )
+    } else {
+        0
+    };
+    let total_blocks = (u64::from(blocks_hi) << 32) | u64::from(blocks_lo);
+    if total_blocks == 0 {
+        return Err(libc::EINVAL);
+    }
+    Ok((block_size, total_blocks))
+}
+
+/// Computes the target `newblocks` argument for `EXT4_IOC_RESIZE_FS` given a block device's byte
+/// capacity and the mounted ext4 superblock's `(block_size, current_blocks)`.
+///
+/// Returns `Ok(Some(newblocks))` when the device is larger than `current_blocks`, `Ok(None)` when
+/// already at or below capacity, and `Err(libc::EINVAL)` if `block_size` is invalid.
+/// Note that Linux's `ext4_resize_fs` handles any trailing partial block group smaller than group
+/// metadata overhead cleanly (clamping down to the last usable block group).
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+pub fn compute_ext4_growfs_target_blocks(
+    dev_bytes: u64,
+    block_size: u32,
+    current_blocks: u64,
+) -> Result<Option<u64>, i32> {
+    if block_size == 0 || !block_size.is_power_of_two() {
+        return Err(libc::EINVAL);
+    }
+    let newblocks = dev_bytes.checked_div(u64::from(block_size)).ok_or(libc::EINVAL)?;
+    if newblocks <= current_blocks {
+        return Ok(None);
+    }
+    Ok(Some(newblocks))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{XFS_MIN_AG_BLOCKS, compute_growfs_target_blocks};
+    use super::{
+        EXT4_FEATURE_INCOMPAT_64BIT, EXT4_SUPER_MAGIC, XFS_MIN_AG_BLOCKS,
+        compute_ext4_growfs_target_blocks, compute_growfs_target_blocks,
+        parse_ext4_superblock_geometry,
+    };
 
     #[test]
     fn growfs_target_blocks_handles_boundaries_and_runt_ags() {
@@ -94,5 +168,42 @@ mod tests {
 
         // Zero agblocks skips AG clamping without panicking.
         assert_eq!(compute_growfs_target_blocks(100 * u64::from(bs), bs, 50, 0), Ok(Some(100)));
+    }
+
+    #[test]
+    fn ext4_superblock_geometry_and_growfs_target_edges() {
+        // Short buffer and bad magic rejected.
+        assert_eq!(parse_ext4_superblock_geometry(&[0u8; 512]), Err(libc::EINVAL));
+        let mut sb = [0u8; 1024];
+        assert_eq!(parse_ext4_superblock_geometry(&sb), Err(libc::EINVAL));
+
+        sb[0x38..0x3a].copy_from_slice(&EXT4_SUPER_MAGIC.to_le_bytes());
+        // Zero block count rejected.
+        assert_eq!(parse_ext4_superblock_geometry(&sb), Err(libc::EINVAL));
+
+        // 4 KiB blocks (s_log_block_size = 2), 8192 blocks (32 MiB), 32-bit.
+        sb[0x18..0x1c].copy_from_slice(&2u32.to_le_bytes());
+        sb[0x04..0x08].copy_from_slice(&8192u32.to_le_bytes());
+        // High bits ignored unless EXT4_FEATURE_INCOMPAT_64BIT is set.
+        sb[0x150..0x154].copy_from_slice(&3u32.to_le_bytes());
+        assert_eq!(parse_ext4_superblock_geometry(&sb), Ok((4096, 8192)));
+
+        // Enable 64-bit feature -> combines s_blocks_count_hi.
+        sb[0x60..0x64].copy_from_slice(&EXT4_FEATURE_INCOMPAT_64BIT.to_le_bytes());
+        assert_eq!(parse_ext4_superblock_geometry(&sb), Ok((4096, (3u64 << 32) | 8192)));
+
+        // Excessive s_log_block_size rejected (no shift overflow).
+        sb[0x18..0x1c].copy_from_slice(&7u32.to_le_bytes());
+        assert_eq!(parse_ext4_superblock_geometry(&sb), Err(libc::EINVAL));
+        sb[0x18..0x1c].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(parse_ext4_superblock_geometry(&sb), Err(libc::EINVAL));
+
+        // Target block calculation edge cases.
+        assert_eq!(compute_ext4_growfs_target_blocks(64 << 20, 0, 8192), Err(libc::EINVAL));
+        assert_eq!(compute_ext4_growfs_target_blocks(64 << 20, 3000, 8192), Err(libc::EINVAL));
+        assert_eq!(compute_ext4_growfs_target_blocks(32 << 20, 4096, 8192), Ok(None));
+        assert_eq!(compute_ext4_growfs_target_blocks(16 << 20, 4096, 8192), Ok(None));
+        assert_eq!(compute_ext4_growfs_target_blocks(512 << 20, 4096, 8192), Ok(Some(131_072)));
+        assert_eq!(compute_ext4_growfs_target_blocks(64 << 30, 4096, 8192), Ok(Some(16_777_216)));
     }
 }

@@ -66,8 +66,8 @@ madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_
 
 crate cladefs_fskit production
 e2e //crates/cladefs_fskit:cladefs_fskit_test cladefs_fskit/src/lib.rs xfs_seed_formats_unique_uuids_valid_crcs_and_grows_end_to_end
-  backing.rs config_dir.rs daemon.rs errno.rs ffi.rs lib.rs lisafs_client.rs volume.rs
-  xfs_seed.rs
+  backing.rs config_dir.rs daemon.rs errno.rs ext4_seed.rs ffi.rs fs_seed.rs lib.rs
+  lisafs_client.rs volume.rs xfs_seed.rs
 e2e //crates/cladefs:cli_refusals_test cladefs/tests/cli_refusals.rs malformed_arguments_are_rejected_before_startup
   setup.rs
 

@@ -326,6 +326,21 @@ int32_t cladefs_daemon_create_xfs_cell(
     char *err_buf,
     size_t err_cap);
 
+// Create and format a new persistent ext4 `Kind::Disk` cell on the running daemon.
+// `tenant == 0` selects the default macOS FSKit tenant; `capacity_bytes` must be >= 32 MiB and
+// 4 KiB aligned. Writes the formatted cell ID (`<tenant>/<cell>`) into `cell_id_buf`.
+int32_t cladefs_daemon_create_ext4_cell(
+    const CladefsDaemon *daemon,
+    uint64_t tenant,
+    uint64_t capacity_bytes,
+    const char *kernel_path,
+    const char *lisafsd_path,
+    const char *wasm_cache_path,
+    char *cell_id_buf,
+    size_t cell_id_cap,
+    char *err_buf,
+    size_t err_cap);
+
 // Drain every open cell, flush WAL, unlink the CLI symlink, and free the daemon handle.
 int32_t cladefs_daemon_stop(
     CladefsDaemon *daemon,
