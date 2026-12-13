@@ -2,6 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("@rules_python//python:defs.bzl", "py_binary")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
 package(default_visibility = ["//visibility:public"])
@@ -21,6 +22,12 @@ filegroup(
         ["**/*"],
         exclude = ["tests/**/*"],
     ),
+)
+
+py_binary(
+    name = "bench-nfs-rwx",
+    srcs = ["bench-nfs-rwx.py"],
+    tags = ["manual"],
 )
 
 sh_test(

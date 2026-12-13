@@ -922,6 +922,56 @@ true`, `listen`, optional mTLS `tls_dir`, guest binary, `kernel`/`initrd`, `max_
 `threads`). Helper CLI commands: `cladefsctl serve-9p|stop-9p|list-9p|mount-9p` and
 `serve-nfs|stop-nfs|list-nfs|mount-nfs`.
 
+#### Measuring small writes on a disposable NFS export
+
+Use an isolated Linux test host with root, XFS tools, and an NFSv4.1 client. The benchmark
+creates and deletes a 10 GiB disk cell. The export uses plaintext loopback TCP; do not run it on a
+shared host. Initialize the pinned `gpl/unkernel` submodule and prepare its base initramfs
+as described in `gpl/unkernel/guest/README.md`. Build the guest helper separately from the host binaries:
+
+```sh
+bazel build --config=musl-aarch64 //crates/cladefs_nfs_guest:cladefs-nfsd
+install -Dm755 bazel-bin/crates/cladefs_nfs_guest/cladefs-nfsd /opt/rwx/cladefs-nfsd
+bazel build //gpl:unkernel-vmlinux-dax //crates/cladefs:cladefsd //crates/cladefs:cladefsctl //scripts:bench-nfs-rwx
+install -m644 bazel-bin/gpl/out/vmlinux-dax/vmlinux /opt/rwx/vmlinux
+install -m644 gpl/unkernel/vendor/build/initramfs/base.cpio /opt/rwx/base.cpio
+```
+
+Point a local test daemon at its own test bucket. Add the following to its configuration,
+using absolute paths to the DAX kernel and the matching unkernel base initramfs with kwtty:
+
+```toml
+[serve_nfs]
+enabled = true
+listen = "127.0.0.1:0"
+guest_nfsd_bin = "/opt/rwx/cladefs-nfsd"
+kernel = "/opt/rwx/vmlinux"
+initrd = "/opt/rwx/base.cpio"
+```
+
+Start the daemon, then run from the checkout with its control socket:
+
+```sh
+export PATH="$PWD/bazel-bin/crates/cladefs:$PATH"
+export CLADEFSD_GRPC=/run/cladefsd/control.sock
+for n in 1 3 10; do
+  bazel-bin/scripts/bench-nfs-rwx --local-control /tmp --writers "$n" || exit 1
+  bazel-bin/scripts/bench-nfs-rwx --cladefs --writers "$n" || exit 1
+done
+```
+
+Each JSON line reports aggregate operations/s and per-operation latency for exclusive file
+creation, 4 KiB write through close, and 4 KiB write with file fsync through close. These are
+new files, not overwrites. The last case does not fsync the parent directory or measure remote
+bucket persistence. The final cell sync after stopping the export is timed separately.
+
+Each writer uses a distinct mount with a separate cache on **one Linux client kernel**. This
+exercises concurrent writes, locked increments and cross-mount reads, not distinct VM identities
+or network placement. After clean unmount, stop and sync, a new export must return every file
+and the expected counter. This is not a crash recovery test. Run on a disposable host: a hard
+NFS mount can block if the server fails. The probe prints the temporary cell ID to stderr for
+cleanup if interrupted.
+
 ### 4. SQLite loadable extension (`libsqlite_cladefs_ext.so`)
 
 Build with `bazel build //crates/sqlite_cladefs_ext`. Any host program can load it into SQLite
