@@ -456,7 +456,7 @@ fn vm_processes_are_told_enospc_while_the_disk_is_full() {
 /// serves the guest once the fault window ends, and still stops cleanly when the connection ends.
 #[test]
 fn streams_are_accepted_again_once_accept4_succeeds() {
-    let accepts = Rule::descriptors()
+    let mut accepts = Rule::descriptors()
         .threads(the_daemons())
         .only(|(call, _)| [libc::SYS_accept, libc::SYS_accept4].contains(&call.nr));
     let mut rig = Rig::new(&[&accepts], fault_injection::seed());
@@ -485,7 +485,7 @@ fn streams_are_accepted_again_once_accept4_succeeds() {
 /// as the daemon tries an accept again (TASK-79.35).
 #[test]
 fn vm_processes_are_served_once_descriptors_free() {
-    let accepts = Rule::descriptors()
+    let mut accepts = Rule::descriptors()
         .threads(the_daemons())
         .only(|(call, _)| [libc::SYS_accept, libc::SYS_accept4].contains(&call.nr));
     let mut rig = Rig::new(&[&accepts], fault_injection::seed());
@@ -962,4 +962,164 @@ fn abandoned_closed_sync_cell_while_path_held_still_runs_and_drains() {
 
     let drained = daemon.block_on(crate::drain::drain_daemon(daemon, Duration::from_secs(5)));
     assert_eq!(drained, Ok(()), "drain must succeed after detached SyncCell finishes");
+}
+
+use super::surfaces::{Handshake, Services, Surface, memory_session};
+
+impl Rig {
+    /// The managed paths use the same process and storage throughout.
+    /// Start every client on an exempt thread, including its tonic runtime.
+    fn probe(services: &Services, surface: Surface, round: usize) -> Result<(), Failure> {
+        match surface {
+            Surface::VmSocket => {
+                CellClient::connect_new(&services.socket, 0, 16 << 20).map(drop).map_err(Into::into)
+            }
+            Surface::GuestStream => services.stream(&services.guest),
+            Surface::Disk => services.stream(&services.disk),
+            Surface::MemoryBackend => memory_session(
+                &services.dir.path().join(format!("memory-{round}")),
+                Handshake::Valid,
+            ),
+            Surface::ExportVsock => services.export(false),
+            Surface::Control => services.stat(),
+            Surface::Granted => {
+                let cell = CellClient::connect_new(&services.granted, 2, 16 << 20)?;
+                assert_eq!(cell.tenant(), 2);
+                let extent = ExtentId { cell: cell.cell(), sequence: 1 };
+                let data = pattern(0x43, BLOCK);
+                write(&cell, extent, 0, &data)?;
+                cell.commit(None)?;
+                assert_eq!(read(&cell, extent, 0, BLOCK)?, data);
+                Ok(())
+            }
+            Surface::Peer => match services.peer_part(0) {
+                Err(status) if status.code() == tonic::Code::NotFound => Ok(()),
+                other => Err(Failure::Other(format!("missing peer part: {other:?}"))),
+            },
+            Surface::Cas => {
+                use crate::cas::proto::*;
+                let cas = crate::testing_control::Cas::connect(&services.control)?;
+                let data = pattern(round as u8, BLOCK);
+                let digest =
+                    Digest { sha256: crate::cas::sha256(&data).to_vec(), size: data.len() as u64 };
+                let blob =
+                    PutBlobRequest { digest: Some(digest.clone()), data: data.clone(), offset: 0 };
+                let failed = |err: tonic::Status| Failure::Other(err.to_string());
+                let put = cas
+                    .call(async |c| {
+                        c.batch_put_blobs(BatchPutBlobsRequest { blobs: vec![blob] }).await
+                    })
+                    .map_err(failed)?;
+                let [status] = put.statuses.as_slice() else {
+                    panic!("one put must have one status")
+                };
+                if status.code != 0 {
+                    return Err(Failure::Other(format!("put: {status:?}")));
+                }
+                let get = BatchGetBlobsRequest { digests: vec![digest], ..Default::default() };
+                let reply = cas.call(async |c| c.batch_get_blobs(get).await).map_err(failed)?;
+                let [blob] = reply.blobs.as_slice() else { panic!("one get must have one result") };
+                let status = blob.status.as_ref().expect("missing blob status");
+                if status.code != 0 {
+                    return Err(Failure::Other(format!("get: {status:?}")));
+                }
+                assert_eq!(blob.data, data);
+                Ok(())
+            }
+        }
+    }
+}
+
+#[test]
+fn managed_surfaces_recover_after_fault_windows() {
+    let mut accepts = Rule::descriptors()
+        .threads(the_daemons())
+        .only(|(call, _)| [libc::SYS_accept, libc::SYS_accept4].contains(&call.nr));
+    for (_, errors) in &mut accepts.calls {
+        *errors = vec![libc::EMFILE];
+    }
+    let full = Rule::no_space().threads(the_daemons());
+    let stall = Rule::stalled_disk().threads(the_daemons());
+    let io_error = Rule::failing_disk().threads(the_daemons());
+    // The S3 service and its proxy represent a remote machine. Only
+    // threads started after installation inherit the daemon's filter.
+    let bucket = Bucket::host();
+    let injector = Injector::install([&accepts, &full, &io_error, &stall], fault_injection::seed());
+    injector.exempt();
+    let services = Arc::new(Services::start());
+    let prove = |round: usize| {
+        for &surface in Surface::ALL {
+            let services = services.clone();
+            let result = exempt_within(&injector, HEALED_WITHIN, move || {
+                Rig::probe(&services, surface, round)
+            });
+            assert_eq!(result, Ok(()), "round {round}, {surface:?}");
+        }
+        services.honest(round as u64 + 1).unwrap();
+    };
+    prove(0);
+    for (index, (rule, expected)) in [
+        (Some(accepts), Some(Errno::EMFILE)),
+        (Some(full.under(services.dir.path())), Some(Errno::ENOSPC)),
+        (Some(io_error.under(services.dir.path())), Some(Errno::EIO)),
+        (Some(stall.under(services.dir.path())), None),
+        (None, Some(Errno::EIO)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let before = bucket.proxy.counts().requests;
+        let window = rule.map(|r| injector.fault(r));
+        if window.is_none() {
+            bucket.proxy.set_mode(Mode::INTERNAL);
+        }
+        let probes: Vec<_> = Surface::ALL
+            .iter()
+            .map(|&surface| {
+                let (injector, services) = (injector.clone(), services.clone());
+                std::thread::spawn(move || {
+                    injector.exempt();
+                    (surface, Rig::probe(&services, surface, 100 + index))
+                })
+            })
+            .collect();
+        if let Some(window) = window {
+            until("managed service fault", &window, &injector, || window.failed().total() > 0);
+            std::thread::sleep(Duration::from_millis(150));
+            window.end();
+        } else {
+            let deadline = Instant::now() + HEALED_WITHIN;
+            while bucket.proxy.counts().requests == before {
+                assert!(Instant::now() < deadline, "no bucket request during outage");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            bucket.proxy.set_mode(Mode::Serve);
+        }
+        let results = super::within(ANSWERED_WITHIN, move || {
+            probes.into_iter().map(|p| p.join().unwrap()).collect::<Vec<_>>()
+        })
+        .expect("managed calls hung");
+        for (surface, result) in results {
+            match result {
+                Ok(()) => {}
+                Err(Failure::Errno(errno)) => {
+                    assert_eq!(Some(errno), expected, "window {index}, {surface:?}");
+                }
+                Err(Failure::Other(message)) if matches!(surface, Surface::MemoryBackend) => {
+                    // A one-shot VM listener reports accept errors to its owner.
+                    assert_eq!(expected, Some(Errno::EMFILE));
+                    assert!(message.contains("accepting: Too many open files"), "{message}");
+                }
+                // Peer and CAS responses carry gRPC statuses instead of a host errno.
+                Err(Failure::Other(message)) => {
+                    assert!(
+                        expected.is_some() && matches!(surface, Surface::Peer | Surface::Cas),
+                        "window {index}, {surface:?}: {message}"
+                    );
+                }
+            }
+        }
+        prove(index + 1);
+    }
+    Arc::into_inner(services).expect("all probes joined").finish();
 }

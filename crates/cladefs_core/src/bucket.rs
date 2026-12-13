@@ -2050,7 +2050,7 @@ mod tests {
         keeping: local_cell::upload::Options,
     ) -> Result<OpenCell, crate::Error> {
         let cell = cell.unwrap_or_else(crate::host_cell::new_alone);
-        crate::open_cell::Opening::here()?
+        crate::open_cell::Opening::here(crate::ArenaChoice::PublicOnly)?
             .with_keeping(keeping)
             .create_kept(path, capacity, crate::CellOf::Named(cell), &url_of(bucket))
             .await
@@ -2061,7 +2061,10 @@ mod tests {
         path: impl AsRef<std::path::Path>,
         keeping: local_cell::upload::Options,
     ) -> Result<OpenCell, crate::Error> {
-        crate::open_cell::Opening::here()?.with_keeping(keeping).open(path).await
+        crate::open_cell::Opening::here(crate::ArenaChoice::PublicOnly)?
+            .with_keeping(keeping)
+            .open(path)
+            .await
     }
 
     /// Uploads only when a commit waits.

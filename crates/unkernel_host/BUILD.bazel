@@ -41,6 +41,7 @@ rust_test(
         "@crates//:anyhow",
         "@crates//:libc",
         "@crates//:log",
+        "@crates//:proptest",
         "@crates//:sha2",
         "@crates//:thiserror",
     ],

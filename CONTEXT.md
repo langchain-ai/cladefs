@@ -139,12 +139,18 @@ _Avoid_: tenant 0, common tenant, no tenant
 **Grant**:
 Giving a tenant its own VM socket, for the VM manager to put in the tenant's jails.
 
+**Tenant scope**:
+The path and access a VM socket may use while the daemon holds the cell for writing. An authorized cell is a name checked against that socket's grant.
+
 **Physical memory**:
 The daemon's memory, in arenas of shared memory, from which every cached and mapped page comes.
 _Avoid_: PMM, page pool
 
 **Arena**:
 One shared memory object of physical memory, one per tenant plus the default one.
+
+**Arena choice**:
+Where an opening can cache pages of its own extents. It names the tenant's arena, allows only the default tenant and public cells, or bypasses the cache and forbids mappings.
 
 **Slab**:
 The 1 MiB unit of an arena, a part's size, at an offset of its memory object: a part in the extent cache holds a whole one, or a run of a small slab's pages (doc-26, `cladefs_core::slabs`). A whole slab freed may be kept as a **spare**, populated still, for the next whole part.

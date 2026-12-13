@@ -29,7 +29,7 @@ mod opening;
 #[cfg(test)]
 mod tests;
 
-pub use opening::{InspectedCell, Opening};
+pub use opening::{ArenaChoice, InspectedCell, Opening};
 
 use crate::cache::{CachedExtent, CachedIn};
 use crate::cell_dir;
@@ -43,7 +43,7 @@ use crate::host_cell;
 #[cfg(not(madsim))]
 use crate::host_cell::CellOf;
 use crate::memory::{VolatileSlice, VolatileSliceMut, gather, scatter};
-use crate::pages::{Arena, ArenaId};
+use crate::pages::ArenaId;
 use crate::stats::{self, Counter};
 use bucket_cell::cell::Kind;
 use bucket_cell::layout::CellId;
@@ -673,7 +673,9 @@ impl OpenCell {
     /// ([`Opening::here`]).
     #[cfg(not(madsim))]
     pub async fn create(path: impl AsRef<Path>, capacity: u64) -> Result<Self, Error> {
-        Opening::here()?.create(path, capacity, CellOf::New(host_cell::DEFAULT_TENANT)).await
+        Opening::here(crate::ArenaChoice::PublicOnly)?
+            .create(path, capacity, CellOf::New(host_cell::DEFAULT_TENANT))
+            .await
     }
 
     /// cladefs: where this open cell lives on the host.
@@ -1573,7 +1575,9 @@ impl OpenCell {
             if end > Self::MAX_EXTENT {
                 return Err(Errno::EINVAL);
             }
-            if self.host.cache().try_read_present(self.arenas.of(extent), extent, offset, data)? {
+            if let Some(arena) = self.arenas.of(extent)
+                && self.host.cache().try_read_present(arena, extent, offset, data)?
+            {
                 self.halt.check()?;
                 return Ok(());
             }
@@ -1588,6 +1592,9 @@ impl OpenCell {
     /// extent's, nor one the open cell doesn't hold.
     async fn read_cached(&self, extent: ExtentId, offset: u64, data: &mut [u8]) -> Result<bool> {
         self.halt.check()?;
+        if self.arenas.own().is_none() {
+            return Ok(false);
+        }
         let Some((len, false)) = self.local.extent(extent).map_err(errno)? else {
             return Ok(false);
         };
@@ -1702,7 +1709,10 @@ impl OpenCell {
         admitted.local().free(extent).map_err(errno)?;
         // cladefs: its pages, unless another open cell that asked for them holds it still, which
         // reads them through itself (TASK-79.7): one that holds it reads them anew.
-        let _ = self.host.cache().freed(&self.local, self.arenas.of(extent), extent);
+        if let Some(arena) = self.arenas.of(extent) {
+            // Cache eviction is best-effort; another live opener reloads from storage.
+            let _ = self.host.cache().freed(&self.local, arena, extent);
+        }
         // cladefs: the window's mappings of it, which kept its pages, map zeros instead: a guest
         // rewriting the same blocks, sealing each version (a database's log, fsynced at each
         // transaction), filled the cache with pages only the window's mappings kept, which no
@@ -2155,7 +2165,14 @@ impl OpenCell {
         size: u64,
         second_stage: Option<Arc<dyn SecondStage>>,
     ) -> Result<DaxWindow, Error> {
-        self.install_dax(|| Ok(Dax::new_on(&self.host, self.arenas.own(), size, second_stage)?))
+        self.install_dax(|| {
+            Ok(Dax::new_on(
+                &self.host,
+                self.arenas.own().ok_or(Errno::EACCES)?,
+                size,
+                second_stage,
+            )?)
+        })
     }
 
     /// cladefs: creates the DAX window as [`create_dax_window`](Self::create_dax_window) does, one
@@ -2187,7 +2204,12 @@ impl OpenCell {
             return Err(Errno::EEXIST.into());
         }
         drop(dax);
-        let (new, window) = Dax::copying_on(&self.host, self.arenas.own(), size, second_stage)?;
+        let (new, window) = Dax::copying_on(
+            &self.host,
+            self.arenas.own().ok_or(Errno::EACCES)?,
+            size,
+            second_stage,
+        )?;
         Ok((PreparedDax(new), window))
     }
 
@@ -2342,10 +2364,7 @@ impl OpenCell {
         if !offset.is_multiple_of(unit) {
             return Err(Errno::EINVAL);
         }
-        let cached_in = match self.arenas.public_reach(&self.local, extent) {
-            Some(reach) => CachedIn::Public(reach),
-            None => CachedIn::Arena(self.arenas.of(extent)),
-        };
+        let cached_in = self.arenas.cached_in(&self.local, extent)?;
         let Some(cached) =
             self.host.cache().try_cached_sync(&self.local, cached_in, Some(self.fetcher()), extent)
         else {
@@ -2375,10 +2394,7 @@ impl OpenCell {
         if !offset.is_multiple_of(unit) {
             return Err(Errno::EINVAL);
         }
-        let cached_in = match self.arenas.public_reach(&self.local, extent) {
-            Some(reach) => CachedIn::Public(reach),
-            None => CachedIn::Arena(self.arenas.of(extent)),
-        };
+        let cached_in = self.arenas.cached_in(&self.local, extent)?;
         let Some(cached) = self.host.cache().cached_for_lookahead(
             &self.local,
             cached_in,
@@ -3156,8 +3172,8 @@ impl OpenCell {
     }
 
     /// cladefs: the arena of physical memory its own extents' pages are of
-    /// ([`Opening::arena`]): its tenant's, or the default.
-    pub fn arena(&self) -> ArenaId {
+    /// ([`ArenaChoice`]): its tenant's, or the default.
+    pub fn arena(&self) -> Option<ArenaId> {
         self.arenas.own()
     }
 }
@@ -3181,8 +3197,8 @@ impl PublicReach {
 pub struct Arenas {
     host: Arc<crate::Host>,
     /// The open cell's, its tenant's, held for as long as the open cell and what reads into the
-    /// extent cache for it, which clone these, allocate in it (TASK-79.36); or none, the default.
-    own: Option<Arc<Arena>>,
+    /// extent cache for it, which clone these, allocate in it (TASK-79.36); or the explicit host policy.
+    own: ArenaChoice,
     /// The public cells of its own and those it was forked from, as its directory marks them,
     /// whose extents' pages are of the default arena.
     public: Arc<std::collections::BTreeSet<u64>>,
@@ -3190,13 +3206,25 @@ pub struct Arenas {
 
 impl Arenas {
     /// The open cell's arena.
-    fn own(&self) -> ArenaId {
-        self.own.as_ref().map_or(ArenaId::DEFAULT, |arena| arena.id())
+    fn own(&self) -> Option<ArenaId> {
+        match &self.own {
+            ArenaChoice::Tenant(arena) => Some(arena.id()),
+            ArenaChoice::PublicOnly => Some(ArenaId::DEFAULT),
+            ArenaChoice::BypassCache => None,
+        }
     }
 
-    /// The arena `extent`'s pages are of.
-    fn of(&self, extent: ExtentId) -> ArenaId {
-        if self.public.contains(&extent.cell) { ArenaId::DEFAULT } else { self.own() }
+    fn of(&self, extent: ExtentId) -> Option<ArenaId> {
+        let own = self.own()?;
+        Some(if self.public.contains(&extent.cell) { ArenaId::DEFAULT } else { own })
+    }
+
+    fn cached_in(&self, local: &LocalCell<HostDir>, extent: ExtentId) -> Result<CachedIn> {
+        let arena = self.of(extent).ok_or(Errno::EACCES)?;
+        Ok(match self.public_reach(local, extent) {
+            Some(reach) => CachedIn::Public(reach),
+            None => CachedIn::Arena(arena),
+        })
     }
 
     /// The sealed `extent`, of `len` bytes, of `local`, the cell of the open cell these are the
@@ -3210,10 +3238,7 @@ impl Arenas {
         extent: ExtentId,
         len: u64,
     ) -> Result<Arc<CachedExtent>> {
-        let cached_in = match self.public_reach(local, extent) {
-            Some(reach) => CachedIn::Public(reach),
-            None => CachedIn::Arena(self.of(extent)),
-        };
+        let cached_in = self.cached_in(local, extent)?;
         self.host.cache().cached(local, cached_in, Some(fetcher), extent, len).await
     }
 

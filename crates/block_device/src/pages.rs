@@ -4323,7 +4323,7 @@ impl JournalPlan {
             };
             return written
                 .with_context(|| format!("writing delta-journal extent {:?}", self.extent))
-                .map_err(Failure::Committing);
+                .map_err(Failure::from_fused_commit);
         }
         let len = self.data.len();
         if len <= TRANSFER_PIECE {
@@ -4343,7 +4343,7 @@ impl JournalPlan {
                 .await;
             return written
                 .with_context(|| format!("writing delta-journal extent {:?}", self.extent))
-                .map_err(Failure::Committing);
+                .map_err(Failure::from_fused_commit);
         }
         let pieces: Vec<Range<usize>> = (0..len)
             .step_by(TRANSFER_PIECE)
@@ -4366,7 +4366,7 @@ impl JournalPlan {
                 )
                 .await;
             written.map_err(|error| match commits {
-                Some(_) => Failure::Committing(error),
+                Some(_) => Failure::from_fused_commit(error),
                 None => Failure::Writing(
                     error.context(format!("writing {:?} at {}", self.extent, piece.start)),
                 ),
@@ -4504,7 +4504,7 @@ impl Plan {
                 device.write_slices_with_opts(extent, offset, &slices[..n], options).await
             };
             written.map_err(|error| match commits {
-                Some(_) => Failure::Committing(error),
+                Some(_) => Failure::from_fused_commit(error),
                 None => Failure::Writing(error.context(format!("writing {extent:?} at {offset}"))),
             })?;
         }
@@ -4540,4 +4540,14 @@ pub(crate) enum Failure {
     Writing(Error),
     /// Committing the root: whether the device holds it, its next opening finds.
     Committing(Error),
+}
+
+impl Failure {
+    fn from_fused_commit(error: Error) -> Self {
+        if error.is::<extent_device::BeforeCommit>() {
+            Self::Writing(error)
+        } else {
+            Self::Committing(error)
+        }
+    }
 }

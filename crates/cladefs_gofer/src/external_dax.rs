@@ -255,7 +255,6 @@ struct ExternalDaxState {
     /// across failed `blocks.write` / `blocks.flush` calls so a retried `fsync` never drops
     /// unwritten pages after `begin_dax_commit` has already rearmed V8's dirty list.
     fault_lock: Mutex<DirtyCommit>,
-    fatal_err: Mutex<Option<String>>,
     /// Innermost leaf lock synchronizing concurrent host-side reads (`read_disk_bytes`) against
     /// `map_prot_none` during discard (`unmap_range`) and teardown (`revoke_all_mappings_locked`,
     /// `detach_and_close`, `Drop`). Holds `true` while `base_ptr` mappings are live; set to
@@ -912,11 +911,9 @@ impl ExternalDaxState {
         flush: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         let mut commit = self.fault_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(err) = self.fatal_err.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            bail!("refusing commit after DAX fault failure: {err}");
-        }
         let stage = self.stage.get().context("GoferCustomStage not attached")?;
-        let result = commit.commit(
+        let discarded = commit.has_pending_discard();
+        commit.commit(
             &self.dirty,
             report,
             |off, buf| {
@@ -926,7 +923,15 @@ impl ExternalDaxState {
                 write(off, buf)
             },
             |offsets, _paused| {
-                if !offsets.is_empty() {
+                if !offsets.is_empty() || discarded {
+                    // On a discard-only barrier there was no capture to check
+                    // stage liveness. Do not start a flush after revocation.
+                    if offsets.is_empty() {
+                        ensure!(
+                            *self.read_guard.read().unwrap_or_else(|e| e.into_inner()),
+                            "external DAX window detached or revoked"
+                        );
+                    }
                     flush()?;
                 }
                 // V8 already rearmed the pages. Never store clean over a new write
@@ -936,21 +941,9 @@ impl ExternalDaxState {
                 // so checking stage liveness fails closed instead of confirming fsync.
                 stage.note_private_disk_pages(self, offsets)
             },
-        );
-        match &result {
-            Ok(()) => {
-                self.commit_count.fetch_add(1, Ordering::Release);
-            }
-            Err(err) if commit.is_truncated() => {
-                self.fatal_err
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get_or_insert_with(|| format!("{err:#}"));
-            }
-            // Write and flush errors leave all pages pending for the next commit.
-            Err(_) => {}
-        }
-        result
+        )?;
+        self.commit_count.fetch_add(1, Ordering::Release);
+        Ok(())
     }
 
     fn is_host_page_dirty(&self, hp_idx: u64, pending_dirty: &DirtyCommit) -> bool {
@@ -1252,10 +1245,7 @@ unsafe extern "C" fn on_dax_fault(
         Ok(Err(err)) => {
             let msg = format!("external DAX demand fault failed at {dax_offset:#x}: {err:#}");
             log::error!("cladefs-gofer: {msg}");
-            let mut fatal = state.fatal_err.lock().unwrap_or_else(|e| e.into_inner());
-            if fatal.is_none() {
-                *fatal = Some(msg);
-            }
+            state.dirty.fault_failed(msg);
         }
         // Report failure to the caller even on panic.
         Err(_) => {
@@ -1263,10 +1253,7 @@ unsafe extern "C" fn on_dax_fault(
             log::error!("cladefs-gofer: {msg}");
             // Contain a second panic during FFI cleanup.
             let _ = catch_unwind(AssertUnwindSafe(|| {
-                let mut fatal = state.fatal_err.lock().unwrap_or_else(|e| e.into_inner());
-                if fatal.is_none() {
-                    *fatal = Some(msg);
-                }
+                state.dirty.fault_failed(msg);
             }));
         }
     }
@@ -1401,7 +1388,6 @@ impl ExternalDaxDisk {
             commit_count: AtomicU64::new(0),
             stage: OnceLock::new(),
             fault_lock: Mutex::default(),
-            fatal_err: Mutex::new(None),
             read_guard: RwLock::new(true),
         });
 
@@ -1422,6 +1408,50 @@ impl ExternalDaxDisk {
         let _ = state.stage.set(stage);
 
         Ok(state)
+    }
+
+    fn close_with(
+        &mut self,
+        report: &impl DirtyReport,
+        commit_dirty: bool,
+        detach: impl FnOnce(),
+    ) -> Result<()> {
+        let mut first_err: Option<anyhow::Error> = None;
+        if commit_dirty
+            && !self.read_only
+            && let Some(state) = &self.state
+            && let Err(err) = state.commit(report)
+        {
+            first_err = Some(err);
+        }
+        // Quiesce and permanently disable host-side readers AND cold-page demand faults BEFORE
+        // detaching V8/cladefsd DAX mappings so no host `memcpy` or `handle_fault` `mmap(MAP_FIXED)`
+        // can race `detach_dax` or `WasmMemory` drop (lock order: `fault_lock -> read_guard`).
+        *self.reader_slot.write().unwrap_or_else(|e| e.into_inner()) = None;
+        if let Some(state) = &self.state {
+            let _fault = state.fault_lock.lock().unwrap_or_else(|e| e.into_inner());
+            *state.read_guard.write().unwrap_or_else(|e| e.into_inner()) = false;
+        }
+        detach();
+        if let Some(client) = &self.client
+            && let Err(err) = client.detach_custom_window()
+            && first_err.is_none()
+        {
+            first_err = Some(anyhow::anyhow!("detach_custom_window: {err:#}"));
+        }
+        self.state = None;
+        if let Some(blocks) = self.blocks.take()
+            && !self.read_only
+            && let Err(err) = blocks.close()
+            && first_err.is_none()
+        {
+            first_err = Some(anyhow::Error::from(err).context("closing BlockDevice"));
+        }
+        self.client = None;
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 }
 
@@ -1538,7 +1568,7 @@ impl DaxDevice for ExternalDaxDisk {
         let Some(state) = &self.state else {
             return Ok(());
         };
-        if state.fatal_err.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        if state.dirty.failed() {
             // Fatal demand-fault error is already logged and surfaced on guest `commit()`; do not
             // retry or flood logs on every VM loop iteration.
             return Ok(());
@@ -1629,41 +1659,7 @@ impl DaxDevice for ExternalDaxDisk {
     }
 
     fn detach_and_close(&mut self, mem: &WasmMemory, commit_dirty: bool) -> Result<()> {
-        let mut first_err: Option<anyhow::Error> = None;
-        if commit_dirty
-            && !self.read_only
-            && let Err(err) = self.commit(mem, self.disk_size)
-        {
-            first_err = Some(err);
-        }
-        // Quiesce and permanently disable host-side readers AND cold-page demand faults BEFORE
-        // detaching V8/cladefsd DAX mappings so no host `memcpy` or `handle_fault` `mmap(MAP_FIXED)`
-        // can race `detach_dax` or `WasmMemory` drop (lock order: `fault_lock -> read_guard`).
-        *self.reader_slot.write().unwrap_or_else(|e| e.into_inner()) = None;
-        if let Some(state) = &self.state {
-            let _fault = state.fault_lock.lock().unwrap_or_else(|e| e.into_inner());
-            *state.read_guard.write().unwrap_or_else(|e| e.into_inner()) = false;
-        }
-        mem.detach_dax();
-        if let Some(client) = &self.client
-            && let Err(err) = client.detach_custom_window()
-            && first_err.is_none()
-        {
-            first_err = Some(anyhow::anyhow!("detach_custom_window: {err:#}"));
-        }
-        self.state = None;
-        if let Some(blocks) = self.blocks.take()
-            && !self.read_only
-            && let Err(err) = blocks.close()
-            && first_err.is_none()
-        {
-            first_err = Some(anyhow::Error::from(err).context("closing BlockDevice"));
-        }
-        self.client = None;
-        match first_err {
-            Some(err) => Err(err),
-            None => Ok(()),
-        }
+        self.close_with(mem, commit_dirty, || mem.detach_dax())
     }
 }
 
@@ -1818,7 +1814,6 @@ mod tests {
             commit_count: AtomicU64::new(0),
             stage: OnceLock::new(),
             fault_lock: Mutex::default(),
-            fatal_err: Mutex::new(None),
             read_guard: RwLock::new(true),
         });
         let arenas: HashMap<ArenaId, OwnedFd> =
@@ -1953,7 +1948,6 @@ mod tests {
             commit_count: AtomicU64::new(0),
             stage: OnceLock::new(),
             fault_lock: Mutex::default(),
-            fatal_err: Mutex::new(None),
             read_guard: RwLock::new(true),
         });
         let stage = Arc::new(GoferCustomStage {
@@ -2035,8 +2029,8 @@ mod scenarios {
     include!("../../unkernel_host/test_support/dirty.rs");
 }
 
-#[test]
-fn dirty_commit_scenarios() {
+#[cfg(test)]
+fn scenario_disk() -> ExternalDaxDisk {
     let conn = DaemonConnection::connect(crate::test_vm_socket()).unwrap();
     let client = Arc::new(conn.create_disk_cell(0, scenarios::SIZE * 2).unwrap());
     let dev = DaemonDevice::new(Arc::clone(&client)).unwrap();
@@ -2048,62 +2042,46 @@ fn dirty_commit_scenarios() {
     blocks.resize(scenarios::SIZE).unwrap();
     blocks.flush().unwrap();
     drop(blocks);
-    let disk = ExternalDaxDisk::from_client(client, false, slabs::page_size()).unwrap();
-    scenarios::run(disk, |state, report| {
-        let last = state.disk_size - DAX_PAGE_SIZE;
-        let result = state.commit_with(
-            report,
-            |off, bytes| {
-                if off != 0 {
-                    bail!("interrupted capture");
-                }
-                state.blocks.write(off, bytes)?;
-                Ok(())
-            },
-            || panic!("partial capture must not flush"),
-        );
-        assert!(result.unwrap_err().to_string().contains("interrupted capture"));
-        report.resumed();
-        state.blocks.abort_staged().unwrap();
-        scenarios::write(state, 0, 41);
-        scenarios::write(state, DAX_PAGE_SIZE, 42);
-        let more = scenarios::Report::new(&state.dirty, &[0, DAX_PAGE_SIZE], false);
-        let result = state.commit_with(
-            &more,
-            |off, bytes| Ok(state.blocks.write(off, bytes)?),
-            || bail!("interrupted flush"),
-        );
-        assert!(result.unwrap_err().to_string().contains("interrupted flush"));
-        more.resumed();
-        state.blocks.abort_staged().unwrap();
-        state.commit(&scenarios::Report::new(&state.dirty, &[], false)).unwrap();
-        scenarios::check(state, 0, 41);
-        scenarios::check(state, DAX_PAGE_SIZE, 42);
-        scenarios::check(state, last, 32);
+    ExternalDaxDisk::from_client(client, false, slabs::page_size()).unwrap()
+}
 
-        // Board 17063: revoke while the first write is in flight. A borrowed
-        // arena slice here could be PROT_NONE by the time the write reads it.
-        let last_hp = (last / state.host_ps) * state.host_ps;
-        scenarios::write(state, 0, 51);
-        scenarios::write(state, last, 52);
-        assert!(state.is_host_page_mapped(0));
-        assert!(state.is_host_page_mapped(last_hp));
-        let interrupted = scenarios::Report::new(&state.dirty, &[0, last], false);
-        let stage = state.stage.get().unwrap();
-        let result = state.commit_with(
-            &interrupted,
-            |off, bytes| {
-                assert_eq!(off, 0, "capture accessed a released mapping");
-                std::thread::scope(|s| s.spawn(|| stage.on_daemon_lost()).join().unwrap());
-                assert!(bytes.iter().all(|&b| b == 51));
-                Ok(())
-            },
-            || panic!("revoked capture must not flush"),
-        );
-        assert!(result.is_err());
-        interrupted.resumed();
-        assert!(state.commit(&scenarios::Report::new(&state.dirty, &[], false)).is_err());
-        assert!(!state.is_host_page_mapped(0));
-        assert!(!state.is_host_page_mapped(last_hp));
-    });
+#[test]
+fn dirty_commit_scenarios() {
+    scenarios::run(scenario_disk(), |_| {});
+}
+
+#[test]
+fn revoke_during_capture() {
+    let disk = scenario_disk();
+    scenarios::exercise(
+        disk,
+        |state| {
+            let last = state.disk_size - DAX_PAGE_SIZE;
+            // Board 17063: revoke while the first write is in flight. A borrowed
+            // arena slice here could be PROT_NONE by the time the write reads it.
+            let last_hp = (last / state.host_ps) * state.host_ps;
+            scenarios::write(state, 0, 51);
+            scenarios::write(state, last, 52);
+            assert!(state.is_host_page_mapped(0));
+            assert!(state.is_host_page_mapped(last_hp));
+            let interrupted = scenarios::Report::new(&state.dirty, &[0, last], false);
+            let stage = state.stage.get().unwrap();
+            let result = state.commit_with(
+                &interrupted,
+                |off, bytes| {
+                    assert_eq!(off, 0, "capture accessed a released mapping");
+                    std::thread::scope(|s| s.spawn(|| stage.on_daemon_lost()).join().unwrap());
+                    assert!(bytes.iter().all(|&b| b == 51));
+                    Ok(())
+                },
+                || panic!("revoked capture must not flush"),
+            );
+            assert!(result.is_err());
+            interrupted.resumed();
+            assert!(state.commit(&scenarios::Report::new(&state.dirty, &[], false)).is_err());
+            assert!(!state.is_host_page_mapped(0));
+            assert!(!state.is_host_page_mapped(last_hp));
+        },
+        false,
+    );
 }

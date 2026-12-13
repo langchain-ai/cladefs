@@ -5,7 +5,7 @@
 use super::*;
 use crate::cache;
 use crate::dax::{Access, SecondStage};
-use crate::pages::{PhysLocation, page_size};
+use crate::pages::{Arena, PhysLocation, page_size};
 use futures::executor::block_on;
 
 const BLOCK: usize = OpenCell::BLOCK_SIZE as usize;
@@ -21,7 +21,7 @@ async fn cell(capacity: u64) -> (OpenCell, tempfile::TempDir) {
 /// directory `path` is in ([`cell`]).
 async fn made(path: &Path, capacity: u64) -> OpenCell {
     let named = path.parent().unwrap().file_name().unwrap().to_string_lossy().into_owned();
-    Opening::here()
+    Opening::here(crate::ArenaChoice::PublicOnly)
         .unwrap()
         .create_kept(path, capacity, CellOf::New(0), &format!("memory:///{named}"))
         .await
@@ -51,6 +51,53 @@ async fn read(cell: &OpenCell, extent: ExtentId, offset: u64, len: usize) -> Res
     Ok(data)
 }
 
+/// Host metadata work on a private cell cannot put its data into the
+/// default arena, even on a reopen that reads a sealed extent.
+#[tokio::test(flavor = "multi_thread")]
+async fn private_reopen_requires_a_tenant_arena_for_mappings() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("private");
+    let url = format!("memory:///{}", dir.path().file_name().unwrap().to_string_lossy());
+    let denied = Opening::here(ArenaChoice::PublicOnly)
+        .unwrap()
+        .create_kept(&path, 64 << 20, CellOf::New(7), &url)
+        .await
+        .err()
+        .expect("private create");
+    assert_eq!(denied.errno(), Some(Errno::EACCES));
+    assert!(!path.try_exists().unwrap(), "refused create left a directory");
+    let held = Arena::new().unwrap();
+    let cell = Opening::here(ArenaChoice::Tenant(held.clone()))
+        .unwrap()
+        .create_kept(&path, 64 << 20, CellOf::New(7), &url)
+        .await
+        .unwrap();
+    let extent = id(&cell, 1);
+    let bytes = pattern(42, BLOCK);
+    write(&cell, extent, 0, &bytes).await.unwrap();
+    cell.commit(None).await.unwrap();
+    drop(cell);
+    let denied = Opening::here(ArenaChoice::PublicOnly)
+        .unwrap()
+        .open(&path)
+        .await
+        .err()
+        .expect("private cell opened in the public arena");
+    assert_eq!(denied.errno(), Some(Errno::EACCES));
+    let host = Opening::here(ArenaChoice::BypassCache).unwrap().open(&path).await.unwrap();
+    assert_eq!(read(&host, extent, 0, BLOCK).await.unwrap(), bytes);
+    assert!(cache::find(ArenaId::DEFAULT, extent).is_none());
+    let denied = host.create_dax_window(1 << 20, None).err().expect("mapped without an arena");
+    assert_eq!(denied.errno(), Some(Errno::EACCES));
+    drop(host);
+    let tenant =
+        Opening::here(ArenaChoice::Tenant(held.clone())).unwrap().open(&path).await.unwrap();
+    let _window = tenant.create_dax_window(1 << 20, None).unwrap();
+    tenant.map(extent, 0, BLOCK as u64, 0).await.unwrap();
+    assert!(cache::find(held.id(), extent).is_some());
+    assert!(cache::find(ArenaId::DEFAULT, extent).is_none());
+}
+
 /// TASK-50.3: makes a cell directory at `path` of `extents` sealed extents of a MiB each, and
 /// opens it in `arena`, with a window mapping them all, read-only.
 async fn mapped_extents(path: &Path, extents: u64, arena: &Arc<Arena>) -> (OpenCell, DaxWindow) {
@@ -63,7 +110,8 @@ async fn mapped_extents(path: &Path, extents: u64, arena: &Arc<Arena>) -> (OpenC
     }
     cell.commit(None).await.unwrap();
     drop(cell);
-    let cell = Opening::here().unwrap().arena(Some(arena.clone())).open(path).await.unwrap();
+    let cell =
+        Opening::here(crate::ArenaChoice::Tenant(arena.clone())).unwrap().open(path).await.unwrap();
     let window = cell.create_dax_window(extents * EXTENT, None).unwrap();
     for sequence in 1..=extents {
         cell.map(id(&cell, sequence), 0, EXTENT, (sequence - 1) * EXTENT).await.unwrap();
@@ -242,7 +290,8 @@ async fn forks_of_a_version_fetch_their_prediction_ahead() {
     let at = dir.path().join("version");
     base.uploaded_version_at(&at).await.unwrap();
     drop(base);
-    let version = Opening::here().unwrap().for_host().open(&at).await.unwrap();
+    let version =
+        Opening::here(crate::ArenaChoice::PublicOnly).unwrap().for_host().open(&at).await.unwrap();
     let fork = async |name: &str| {
         let path = dir.path().join(name);
         version.fork_to(&path, host_cell::named(5)).await.unwrap();
@@ -251,14 +300,16 @@ async fn forks_of_a_version_fetch_their_prediction_ahead() {
     let (first, second) = (fork("first").await, fork("second").await);
 
     // The first boot reads two of the extent's units, and the other extent's.
-    let one = OpenCell::open(&first).await.unwrap();
+    let tenant = ArenaChoice::Tenant(Arena::new().unwrap());
+    let one = Opening::here(tenant.clone()).unwrap().open(&first).await.unwrap();
     let now = std::time::Instant::now();
     let at = |ms| now + std::time::Duration::from_millis(ms);
     one.guest_read(extent, 3 * UNIT, 1, at(1));
     one.guest_read(extent, UNIT, 1, at(2));
     one.guest_read(freed, 0, 1, at(3));
     one.close().await;
-    let worked_on = Opening::here().unwrap().for_host().open(&second).await.unwrap();
+    let worked_on =
+        Opening::here(ArenaChoice::BypassCache).unwrap().for_host().open(&second).await.unwrap();
     worked_on.free(freed).unwrap();
     worked_on.commit(None).await.unwrap();
     worked_on.close().await;
@@ -269,9 +320,8 @@ async fn forks_of_a_version_fetch_their_prediction_ahead() {
         host_fs::may_block(|| bucket_cell::cache::Cache::open(&dir.path().join("cache"), 1 << 30))
             .unwrap();
     let cache = Arc::new(cache);
-    let here = Opening::here().unwrap();
-    let keeping = local_cell::upload::Options { cache: Some(cache.clone()), ..here.keeping };
-    let opening = Opening { keeping, ..here };
+    let mut opening = Opening::here(tenant).unwrap();
+    opening.keeping.cache = Some(cache.clone());
     let before = stats::stats();
     let two = OpenCell::open_with(&second, opening).await.unwrap();
     two.evidence().unwrap().prefetched().await;

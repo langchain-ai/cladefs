@@ -843,6 +843,9 @@ mod transient;
 #[cfg(all(target_os = "linux", not(madsim)))]
 mod stream;
 
+#[cfg(all(target_os = "linux", not(madsim)))]
+mod surfaces;
+
 mod vsock;
 
 /// The mount's source is still the last reader when the writer disappears.

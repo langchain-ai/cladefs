@@ -111,7 +111,83 @@ pub fn check(state: &State, off: u64, expected: u8) {
     );
 }
 
-pub fn run(disk: Disk, interrupt: impl FnOnce(&State, &Report<'_>)) {
+pub fn run(disk: Disk, inspect: impl FnOnce(&State)) {
+    exercise(
+        disk,
+        |state| {
+            inspect(state);
+            for (step, errno) in [libc::ENOSPC, libc::EIO, libc::ENOSPC].into_iter().enumerate() {
+                let value = 31 + step as u8;
+                write(state, 0, value);
+                write(state, LAST, 32);
+                let report = Report::new(&state.dirty, &[LAST, 0], false);
+                let fail = || anyhow::Error::from(std::io::Error::from_raw_os_error(errno));
+                let result = state.commit_with(
+                    &report,
+                    |off, bytes| {
+                        if step == 0 && off != 0 {
+                            return Err(fail());
+                        }
+                        Ok(state.blocks.write(off, bytes)?)
+                    },
+                    || {
+                        assert_ne!(step, 0, "partial capture must not flush");
+                        if step == 2 {
+                            state.blocks.flush()?;
+                        }
+                        Err(fail())
+                    },
+                );
+                assert_eq!(
+                    result.unwrap_err().downcast_ref::<std::io::Error>().unwrap().raw_os_error(),
+                    Some(errno)
+                );
+                report.resumed();
+                state.blocks.abort_staged().unwrap();
+                if step == 0 {
+                    check(state, 0, 23);
+                    check(state, LAST, 21);
+                }
+                assert!(state.fault_lock.lock().unwrap().contains(LAST));
+                if step == 1 {
+                    // A new write supersedes a pending one. Keep both generations' other pages.
+                    write(state, 0, 41);
+                    write(state, PAGE, 42);
+                    state.commit(&Report::new(&state.dirty, &[0, PAGE], false)).unwrap();
+                    check(state, PAGE, 42);
+                } else {
+                    if step == 2 {
+                        state.unmap_range(LAST, PAGE, || {}).unwrap();
+                        assert!(!state.fault_lock.lock().unwrap().contains(LAST));
+                    }
+                    state.commit(&Report::new(&state.dirty, &[], false)).unwrap();
+                }
+                state.blocks.abort_staged().unwrap();
+                check(state, 0, if step == 1 { 41 } else { value });
+                check(state, LAST, if step == 2 { 0 } else { 32 });
+            }
+            // Discard can remove the only pending page. Its hole still
+            // needs a barrier, even though there are no bytes to capture.
+            write(state, 0, 92);
+            let dirty = Report::new(&state.dirty, &[0], false);
+            state
+                .commit_with(
+                    &dirty,
+                    |_, _| Err(std::io::Error::from_raw_os_error(libc::ENOSPC).into()),
+                    || panic!("failed capture flushed"),
+                )
+                .unwrap_err();
+            dirty.resumed();
+            state.unmap_range(0, PAGE, || {}).unwrap();
+            state.commit(&Report::new(&state.dirty, &[], false)).unwrap();
+            state.blocks.abort_staged().unwrap();
+            check(state, 0, 0);
+        },
+        true,
+    );
+}
+
+pub fn exercise(disk: Disk, inspect: impl FnOnce(&State), clean: bool) {
     // Drop the mapping owner before the reservation even on test failure.
     let reservation;
     let mem;
@@ -191,14 +267,39 @@ pub fn run(disk: Disk, interrupt: impl FnOnce(&State, &Report<'_>)) {
             check(&state, off, expected);
         }
     }
-    write(&state, 0, 31);
-    write(&state, LAST, 32);
-    let report = Report::new(&state.dirty, &[LAST, 0], false);
-    interrupt(&state, &report);
-    report.resumed();
-    drop(state);
-    if let Some(mem) = &mem {
-        disk.detach_and_close(mem, false).unwrap();
+    inspect(&state);
+    if clean {
+        // The last guest fsync failed before stop. No guest retry or new
+        // dirty pages arrive. Close itself must persist the pending bytes.
+        write(&state, 0, 73);
+        let report = Report::new(&state.dirty, &[0], false);
+        let err = state
+            .commit_with(
+                &report,
+                |_, _| Err(std::io::Error::from_raw_os_error(libc::ENOSPC).into()),
+                || panic!("failed capture flushed"),
+            )
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>().unwrap().raw_os_error(),
+            Some(libc::ENOSPC)
+        );
+        report.resumed();
+        assert!(state.fault_lock.lock().unwrap().contains(0));
     }
+    if let Some(mem) = &mem {
+        disk.detach_and_close(mem, clean).unwrap();
+    } else if clean {
+        let empty = Report::new(&state.dirty, &[], false);
+        disk.close_with(&empty, true, || {
+            empty.resumed();
+            assert!(!state.fault_lock.lock().unwrap().contains(0));
+            state.blocks.abort_staged().unwrap();
+            check(&state, 0, 73);
+        })
+        .unwrap();
+        assert!(disk.state.is_none());
+    }
+    drop(state);
     drop(disk);
 }

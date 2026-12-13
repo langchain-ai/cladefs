@@ -8,6 +8,8 @@
 //! consumers such as `cladefs-gofer` can boot directly into a static guest binary as PID 1
 //! (`rdinit=/init`) without needing `base.cpio`, busybox, or uploading binaries over `hvc0`.
 
+#![deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+
 use anyhow::{Result, bail, ensure};
 use std::fmt::Write as _;
 
@@ -113,7 +115,7 @@ impl CpioBuilder {
 /// Concatenates a second `initramfs` CPIO archive onto `base` with the 4-byte NUL alignment
 /// required by Linux's `init/initramfs.c`.
 pub fn concat_initrd(base: &[u8], overlay: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(base.len() + 3 + overlay.len());
+    let mut out = Vec::with_capacity(base.len().saturating_add(3).saturating_add(overlay.len()));
     out.extend_from_slice(base);
     pad_to_4(&mut out);
     out.extend_from_slice(overlay);
@@ -123,7 +125,7 @@ pub fn concat_initrd(base: &[u8], overlay: &[u8]) -> Vec<u8> {
 fn pad_to_4(buf: &mut Vec<u8>) {
     let rem = buf.len() & 3;
     if rem != 0 {
-        buf.resize(buf.len() + (4 - rem), 0);
+        buf.resize(buf.len().next_multiple_of(4), 0);
     }
 }
 
@@ -138,4 +140,27 @@ fn normalize_entry_path(raw: &str) -> Result<&str> {
         }
     }
     Ok(trimmed)
+}
+
+#[cfg(test)]
+mod bounds {
+    use super::*;
+    use proptest::prelude::*;
+    proptest! {
+        #[test]
+        fn archive_components_and_padding(
+            component in prop_oneof![Just(String::new()), Just(".".into()), Just("..".into()), Just("a\0b".into()), "[a-z.]{1,40}"],
+            data in prop::collection::vec(any::<u8>(), 0..65),
+        ) {
+            let mut archive = CpioBuilder::new();
+            let ok = archive.add_file(&format!("dir/{component}"), 0o644, &data).is_ok();
+            prop_assert_eq!(ok, !matches!(component.as_str(), "" | "." | "..") && !component.contains('\0'));
+            if ok {
+                let bytes = archive.finish();
+                prop_assert!(bytes.len().is_multiple_of(4));
+                let start = (CPIO_HEADER_LEN.saturating_add(5).saturating_add(component.len())).next_multiple_of(4);
+                prop_assert_eq!(bytes.get(start..start.saturating_add(data.len())), Some(data.as_slice()));
+            }
+        }
+    }
 }

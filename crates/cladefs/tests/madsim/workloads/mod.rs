@@ -15,6 +15,7 @@ use std::sync::Arc;
 pub(crate) mod collector;
 pub(crate) mod forks;
 pub(crate) mod stale;
+pub(crate) mod tenants;
 pub(crate) mod zombies;
 
 /// cladefs: a run's tasks that kill a host and start it again, which the heal waits for before its

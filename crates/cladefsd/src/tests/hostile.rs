@@ -3904,3 +3904,164 @@ fn transfer_areas_of_hugetlbfs_memory_never_touched_are_refused() {
         "the daemon took an untouched hugetlbfs area"
     );
 }
+
+/// Keep an honest granted writer live through every refusal, including the
+/// teardown and re-creation of a different tenant's listeners.
+#[test]
+fn managed_surfaces_isolate_tenants() {
+    use super::stream::{Failure, RESPONSE, TOKEN, ask, bytes, guest_at_within};
+    use super::surfaces::{Handshake, Services, Surface, memory_session};
+    use crate::control::proto::{GrantRequest, ResizeCellRequest, RevokeRequest};
+    use crate::testing_control::Control;
+    use cladefs_core::extent_requests::protocol as p;
+    use std::io::Write;
+    host();
+    let s = Services::start();
+    let admin = Control::connect(&s.control).unwrap();
+    let refused = |socket: &Path| {
+        let err = CellClient::connect_cell(socket, s.alice)
+            .err()
+            .expect("other tenant opened Alice's cell");
+        assert_eq!(err.errno(), Some(Errno::EACCES));
+    };
+    s.honest(1).unwrap();
+    for (index, &surface) in Surface::ALL.iter().enumerate() {
+        match surface {
+            Surface::VmSocket => {
+                refused(&s.granted);
+                let cell = CellClient::connect_new(&s.granted, 0, 16 << 20).unwrap();
+                assert_eq!(cell.tenant(), 2);
+                assert_ne!(identity(cell.physical_memory()), identity(s.client.physical_memory()));
+                assert_eq!(identity(cell.public_memory()), identity(s.client.public_memory()));
+                // The VM wire bounds STATS_GUEST before the stats collector sees it.
+                let answer = cell.answer_stats(u64::MAX, Some(&"x".repeat(MAX_STATS + 1)));
+                assert!(answer.is_err(), "oversized stats accepted");
+            }
+            Surface::GuestStream => {
+                let mut wrong = UnixStream::connect(&s.guest).unwrap();
+                wrong.write_all(&[0; 16]).unwrap();
+                assert!(hung_up(&wrong, Duration::from_secs(3)));
+                let mut partial = UnixStream::connect(&s.guest).unwrap();
+                partial.write_all(&TOKEN).unwrap();
+                partial.write_all(&[0; 7]).unwrap();
+                drop(partial);
+                s.stream(&s.guest).unwrap();
+            }
+            Surface::Disk => {
+                let mut guest = guest_at_within(&s.disk, Duration::from_secs(3)).unwrap();
+                let dirty = p::DirtyRun { offset: u64::MAX, len: 4096 };
+                let unmap = p::UnmapArgs { window_offset: u64::MAX, len: 4096 };
+                for request in [
+                    bytes(
+                        p::VIRTIO_EXTENT_T_COMMIT,
+                        p::VIRTIO_EXTENT_COMMIT_DIRTY,
+                        Some(p::CommitArgs::default()),
+                        dirty.as_bytes(),
+                    ),
+                    bytes(
+                        p::VIRTIO_EXTENT_T_COMMIT,
+                        p::VIRTIO_EXTENT_COMMIT_DIRTY,
+                        Some(p::CommitArgs::default()),
+                        &[1],
+                    ),
+                    bytes(
+                        p::VIRTIO_EXTENT_T_COMMIT,
+                        p::VIRTIO_EXTENT_COMMIT_DIRTY,
+                        Some(p::CommitArgs::default()),
+                        &vec![0; p::MAX_COMMIT_DIRTY_DATA + size_of::<p::DirtyRun>()],
+                    ),
+                    bytes(p::VIRTIO_EXTENT_T_UNMAP, 0, Some(unmap), &[]),
+                    bytes(
+                        p::VIRTIO_EXTENT_T_STATS,
+                        0,
+                        Some(p::StatsArgs { asked: u64::MAX }),
+                        &[0xff],
+                    ),
+                ] {
+                    assert_eq!(
+                        ask(&mut guest, &request, RESPONSE),
+                        Err(Failure::Errno(Errno::EINVAL))
+                    );
+                }
+                s.stream(&s.disk).unwrap();
+            }
+            Surface::MemoryBackend => {
+                for case in [
+                    Handshake::Missing,
+                    Handshake::WrongDescriptor,
+                    Handshake::Idle,
+                    Handshake::WrongRegion,
+                    Handshake::Valid,
+                ] {
+                    memory_session(&s.dir.path().join("memory"), case).unwrap();
+                }
+            }
+            Surface::ExportVsock => {
+                refused(&s.granted);
+                s.export(true).unwrap();
+            }
+            Surface::Control => {
+                for request in [
+                    ResizeCellRequest { tenant: 1, cell: s.alice.id, capacity: 0 },
+                    ResizeCellRequest { tenant: 2, cell: s.alice.id, capacity: 16 << 20 },
+                    ResizeCellRequest { tenant: 0, cell: s.disk_client.cell(), capacity: u64::MAX },
+                ] {
+                    let rejected = admin.call(async |c| c.resize_cell(request).await);
+                    assert!(rejected.is_err(), "accepted invalid resize: {request:?}");
+                }
+                s.stat().unwrap();
+            }
+            Surface::Granted => {
+                for turn in 0..2 {
+                    let cell = CellClient::connect_new(&s.granted, 2, 16 << 20).unwrap();
+                    let id = cladefs_core::CellId { tenant: 2, id: cell.cell() };
+                    let path = s.dir.path().join("scoped");
+                    control(async {
+                        let (remote, _watch) = crate::external::ExternalDaemon::connect(
+                            &s.control,
+                            Duration::from_secs(3),
+                        )
+                        .await
+                        .unwrap();
+                        let grants = vec![crate::VmCellGrant { cell: id, read_only: true }];
+                        let guard =
+                            remote.serve_vm_cells(grants, &path, None, None, None).await.unwrap();
+                        refused(&path);
+                        admin_revoke(&s.control).await;
+                        assert!(UnixStream::connect(&s.granted).is_err());
+                        guard.close().await.unwrap();
+                        assert!(UnixStream::connect(&path).is_err());
+                    });
+                    drop(cell);
+                    s.honest(10 * index as u64 + turn + 1).unwrap();
+                    let restored = admin
+                        .call(async |c| {
+                            c.grant(GrantRequest { tenant: 2, ..Default::default() }).await
+                        })
+                        .unwrap();
+                    assert_eq!(Path::new(&restored.socket), s.granted);
+                    refused(&s.granted);
+                }
+            }
+            Surface::Peer => {
+                assert_eq!(s.peer_part(u32::MAX).unwrap_err().code(), tonic::Code::InvalidArgument);
+            }
+            Surface::Cas => {
+                for len in [0, 1, 31, 33] {
+                    assert_eq!(
+                        s.cas(vec![1; len]).unwrap_err().code(),
+                        tonic::Code::InvalidArgument
+                    );
+                }
+            }
+        }
+        s.honest(10 * (index as u64 + 1)).unwrap();
+    }
+
+    s.finish();
+
+    async fn admin_revoke(socket: &Path) {
+        let mut client = crate::control::connect(socket).await.unwrap();
+        client.revoke(RevokeRequest { tenant: 2 }).await.unwrap();
+    }
+}

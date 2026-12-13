@@ -839,3 +839,29 @@ pub(crate) fn date(millis: u64) -> String {
     let (year, month, day) = civil(millis / 86_400_000);
     format!("{year:04}{month:02}{day:02}")
 }
+
+#[cfg(test)]
+mod bounds {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn table_checks_size_truncation_and_integrity(raw in prop::collection::vec(any::<u8>(), 1..4097), seed in any::<usize>()) {
+            let sha = sha256(&raw);
+            let record = Record::of(sha, &raw, 1);
+            let end = record.encode().len() as u64;
+            let table = Table { entries: vec![(sha, record.stored_at(0))] };
+            let mut suffix = table.encode(end);
+            let size = end.checked_add(suffix.len() as u64).unwrap();
+            prop_assert_eq!(Table::decode(&suffix, size).unwrap(), table);
+            for wrong in [0, 1, size.saturating_sub(1), size.saturating_add(1), u64::MAX] {
+                prop_assert!(Table::decode(&suffix, wrong).is_err());
+            }
+            let at = seed.checked_rem(suffix.len()).unwrap();
+            prop_assert!(Table::decode(suffix.get(..at).unwrap(), size).is_err());
+            *suffix.get_mut(at).unwrap() ^= 1;
+            prop_assert!(Table::decode(&suffix, size).is_err());
+        }
+    }
+}

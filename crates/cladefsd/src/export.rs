@@ -2029,6 +2029,55 @@ mod real {
     }
 }
 
+/// The Linux test binary has no guest kernel. Substitute only the guest end
+/// of the stream, retaining Serve9p admission, live TCP proxy, and Stop9p.
+#[cfg(all(test, target_os = "linux", not(madsim)))]
+pub(crate) mod testing {
+    use super::*;
+    use std::os::unix::net::UnixStream;
+    use std::sync::mpsc::Sender;
+
+    pub(crate) struct Guest(pub CellId, pub Sender<UnixStream>);
+
+    impl Backend for Guest {
+        fn available(&self, protocol: Protocol) -> bool {
+            protocol == Protocol::NineP
+        }
+
+        fn start(&self, _: &Arc<Daemon>, spec: Spec) -> Result<Box<dyn Export>, Errno> {
+            assert_eq!(spec.key.0, self.0);
+            let listener = std::net::TcpListener::bind(spec.listen_addr).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let send = self.1.clone();
+            real::start_live_export(
+                listener,
+                "9p",
+                spec.read_only,
+                None,
+                u64::from(spec.max_connections),
+                real::HANDSHAKE_TIMEOUT,
+                Arc::new(move || {
+                    let (host, guest) = UnixStream::pair()?;
+                    host.set_nonblocking(true)?;
+                    send.send(guest).map_err(|_| std::io::ErrorKind::BrokenPipe)?;
+                    Ok(host)
+                }),
+                None,
+                Box::new(Guest(self.0, self.1.clone())),
+            )
+        }
+    }
+
+    impl real::ExportRuntime for Guest {
+        fn check_failed(&self) -> Option<Errno> {
+            None
+        }
+        fn shutdown(&mut self, _: bool) -> Result<(), Errno> {
+            Ok(())
+        }
+    }
+}
+
 #[cfg(all(test, feature = "shuttle"))]
 mod shuttle_tests {
     use super::*;

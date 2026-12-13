@@ -5237,11 +5237,14 @@ pub(super) mod target {
         ) -> (CellId, Origin, MigrateHandOverRequest) {
             let parent_dir = src.with_extension("parent");
             let child = runtime.block_on(async {
-                let parent = cladefs_core::Opening::here_on(daemon.host.clone())
-                    .unwrap()
-                    .create(&parent_dir, 1 << 20, cladefs_core::host_cell::CellOf::New(1))
-                    .await
-                    .unwrap();
+                let parent = cladefs_core::Opening::here_on(
+                    daemon.host.clone(),
+                    cladefs_core::ArenaChoice::BypassCache,
+                )
+                .unwrap()
+                .create(&parent_dir, 1 << 20, cladefs_core::host_cell::CellOf::New(1))
+                .await
+                .unwrap();
                 let parent_id = parent.cell();
                 parent.commit(None).await.unwrap();
                 let version = parent.make_version(None).await.unwrap();
@@ -5353,8 +5356,14 @@ pub(super) mod target {
             // `CLADEFSD_EPHEMERAL` (forked ephemerals require ownership evidence in the host
             // journal, review 318 #1838 / review 319 #1846-#1849).
             let without_journal = cladefs_core::Host::new();
-            let opened_no_journal = runtime
-                .block_on(cladefs_core::Opening::here_on(without_journal).unwrap().open(&cell));
+            let opened_no_journal = runtime.block_on(
+                cladefs_core::Opening::here_on(
+                    without_journal,
+                    cladefs_core::ArenaChoice::BypassCache,
+                )
+                .unwrap()
+                .open(&cell),
+            );
             assert_eq!(
                 opened_no_journal.err().and_then(|err| err.errno()),
                 Some(Errno::EBUSY),
@@ -5414,8 +5423,14 @@ pub(super) mod target {
                 Some(tonic::Code::NotFound),
                 "renew must return NOT_FOUND once retirement begins"
             );
-            let opened = runtime
-                .block_on(cladefs_core::Opening::here_on(daemon.host.clone()).unwrap().open(&cell));
+            let opened = runtime.block_on(
+                cladefs_core::Opening::here_on(
+                    daemon.host.clone(),
+                    cladefs_core::ArenaChoice::BypassCache,
+                )
+                .unwrap()
+                .open(&cell),
+            );
             match opened {
                 Ok(open_cell) => {
                     runtime.block_on(async {

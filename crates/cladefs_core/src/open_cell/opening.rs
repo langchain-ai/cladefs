@@ -18,13 +18,37 @@ use local_cell::{HostDir, LocalCell};
 use std::path::Path;
 use std::sync::Arc;
 
+/// Where an opening may place data. Only default-tenant and published
+/// cells may use the default arena for their own pages.
+#[derive(Clone)]
+pub enum ArenaChoice {
+    Tenant(Arc<Arena>),
+    PublicOnly,
+    /// Host work without mappings or extent-cache reads.
+    BypassCache,
+}
+
+impl ArenaChoice {
+    /// A newly created directory cannot already be published. Reject a
+    /// mismatch before allocating a cell ID or acquiring a writer's placement.
+    fn check_creation(&self, of: CellOf) -> Result<(), Error> {
+        let tenant = match of {
+            CellOf::New(tenant) => tenant,
+            CellOf::Named(cell) | CellOf::Minted(cell) | CellOf::Taken(cell) => cell.tenant,
+        };
+        if matches!(self, Self::PublicOnly) && tenant != host_cell::DEFAULT_TENANT {
+            return Err(Errno::EACCES.into());
+        }
+        Ok(())
+    }
+}
+
 /// cladefs: how an open cell is opened, created, or taken ([`Opening::open`], [`Opening::create`],
 /// [`Opening::take`], TASK-165.9).
 pub struct Opening {
     /// The host context this open cell runs on (board 10962).
     pub host: Arc<crate::Host>,
-    /// The arena of physical memory its own extents' pages are of; the default arena's if none.
-    pub arena: Option<Arc<Arena>>,
+    arena: ArenaChoice,
     /// Whether a guest boots from it: of a fork of a version, what its version's read evidence
     /// predicts its guest reads is fetched ahead, and what it reads measured and recorded
     /// (`crate::evidence`, TASK-702.3).
@@ -60,35 +84,28 @@ pub struct InspectedCell {
 
 impl Opening {
     /// As `host` opens open cells where no host's daemon serves them.
-    pub fn here_on(host: Arc<crate::Host>) -> Result<Self, Error> {
+    pub fn here_on(host: Arc<crate::Host>, arena: ArenaChoice) -> Result<Self, Error> {
         let keeping = host_cell::keeping_on(&host)?;
-        Ok(Self { host, arena: None, guest: true, around_cache: false, keeping })
+        Ok(Self::keeping_on(host, keeping, arena))
     }
 
-    /// As this process opens open cells where no host's daemon serves them, as [`crate::Storage`]
-    /// does: a copy never placed taking its cell with this host's token, or the first
-    /// placement's (`host_cell::keeping`); its pages the default arena's, a guest booting from
-    /// it.
     #[cfg(not(madsim))]
-    pub fn here() -> Result<Self, Error> {
-        Self::here_on(crate::Host::process().clone())
+    pub fn here(arena: ArenaChoice) -> Result<Self, Error> {
+        Self::here_on(crate::Host::process().clone(), arena)
     }
 
-    /// Opens on `host` with uploader options `keeping`: the default arena, a guest booting from it.
-    pub fn keeping_on(host: Arc<crate::Host>, keeping: local_cell::upload::Options) -> Self {
-        Self { host, arena: None, guest: true, around_cache: false, keeping }
+    pub fn keeping_on(
+        host: Arc<crate::Host>,
+        keeping: local_cell::upload::Options,
+        arena: ArenaChoice,
+    ) -> Self {
+        let around_cache = matches!(arena, ArenaChoice::BypassCache);
+        Self { host, arena, guest: true, around_cache, keeping }
     }
 
-    /// Opens with uploader options `keeping`: the default arena, a guest booting from it.
     #[cfg(not(madsim))]
-    pub fn keeping(keeping: local_cell::upload::Options) -> Self {
-        Self::keeping_on(crate::Host::process().clone(), keeping)
-    }
-
-    /// Sets the arena of physical memory the open cell's own extents' pages are of (TASK-43).
-    pub fn arena(mut self, arena: Option<Arc<Arena>>) -> Self {
-        self.arena = arena;
-        self
+    pub fn keeping(keeping: local_cell::upload::Options, arena: ArenaChoice) -> Self {
+        Self::keeping_on(crate::Host::process().clone(), keeping, arena)
     }
 
     /// Sets whether a guest boots from the open cell ([`Opening::guest`]).
@@ -289,6 +306,7 @@ impl Opening {
         of: CellOf,
         kind: Kind,
     ) -> Result<OpenCell, Error> {
+        self.arena.check_creation(of)?;
         let path = path.as_ref();
         let creating = OpenCell::creating(path, async |span| {
             let keeping = self.keeping.clone();
@@ -311,6 +329,7 @@ impl Opening {
         tenant: u64,
         kind: Kind,
     ) -> Result<OpenCell, Error> {
+        self.arena.check_creation(CellOf::New(tenant))?;
         let path = path.as_ref();
         let creating = OpenCell::creating(path, async |span| {
             let (local, bucket, keys) = host_cell::create_ephemeral_on(
@@ -357,6 +376,7 @@ impl Opening {
         token: Option<u64>,
         initial_head: Option<bucket_cell::head::Read>,
     ) -> Result<OpenCell, Error> {
+        self.arena.check_creation(CellOf::Taken(cell))?;
         let path = path.as_ref();
         // cladefs: an open cell made here is opened once, as made, not made, closed and opened
         // again (TASK-449).
@@ -402,6 +422,7 @@ impl Opening {
         of: CellOf,
         url: &str,
     ) -> Result<OpenCell, Error> {
+        self.arena.check_creation(of)?;
         let path = path.as_ref();
         let kept = (Kind::Disk, Some(url), self.keeping.clone());
         let opened =
@@ -495,7 +516,7 @@ impl OpenCell {
     /// open cells ([`Opening::here`]).
     #[cfg(not(madsim))]
     pub async fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
-        Opening::here()?.open(path).await
+        Opening::here(crate::ArenaChoice::PublicOnly)?.open(path).await
     }
 
     /// cladefs: the cell directory at `path`, as of its last commit, opened as `opening` says
@@ -541,6 +562,13 @@ impl OpenCell {
             fail::fail_point!("open_cell::assembling", |_| Err(Errno::EMFILE.into()));
             opening.host.cache().relieve_pressure();
             let public = cell_dir::public_cells(path)?;
+            let cell = local.description().cell;
+            if matches!(opening.arena, ArenaChoice::PublicOnly)
+                && cell.tenant != host_cell::DEFAULT_TENANT
+                && !public.contains(&cell.id)
+            {
+                return Err(Errno::EACCES.into());
+            }
             let forked_from = Arc::new(cell_dir::ancestry(path)?);
             let cache = opening.keeping.cache.clone();
             let fetcher = crate::bucket::HostFetcher::new_for_origin_on(
@@ -774,6 +802,7 @@ impl OpenCell {
         kind: Kind,
         opening: Opening,
     ) -> Result<Self, Error> {
+        opening.arena.check_creation(of)?;
         let staging = staging.as_ref();
         let final_path = final_path.as_ref();
         let opened = Self::made_placed_with_mode_staged_on(

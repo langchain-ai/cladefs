@@ -6,6 +6,8 @@
 //!
 //! Pure-Rust implementation with checked linear-memory access over `0..ram_bytes`.
 
+#![deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -129,23 +131,26 @@ impl RamSlice {
         Some(())
     }
 
+    /// One WASI iovec consists of a guest pointer followed by a byte count.
+    fn iovec(&self, array: usize, index: usize) -> Option<(usize, usize)> {
+        let base = array.checked_add(index.checked_mul(8)?)?;
+        Some((self.read_u32(base)? as usize, self.read_u32(base.checked_add(4)?)? as usize))
+    }
+
     pub fn read_u8(&self, off: usize) -> Option<u8> {
-        Some(self.get(off, 1)?[0])
+        self.get(off, 1)?.first().copied()
     }
 
     pub fn read_u16(&self, off: usize) -> Option<u16> {
-        let b = self.get(off, 2)?;
-        Some(u16::from_le_bytes([b[0], b[1]]))
+        self.get(off, 2)?.first_chunk::<2>().copied().map(u16::from_le_bytes)
     }
 
     pub fn read_u32(&self, off: usize) -> Option<u32> {
-        let b = self.get(off, 4)?;
-        Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        self.get(off, 4)?.first_chunk::<4>().copied().map(u32::from_le_bytes)
     }
 
     pub fn read_u64(&self, off: usize) -> Option<u64> {
-        let b = self.get(off, 8)?;
-        Some(u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+        self.get(off, 8)?.first_chunk::<8>().copied().map(u64::from_le_bytes)
     }
 
     pub fn write_u8(&self, off: usize, v: u8) -> Option<()> {
@@ -174,7 +179,7 @@ impl RamSlice {
             return String::new();
         };
         let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
-        String::from_utf8_lossy(&slice[..end]).into_owned()
+        String::from_utf8_lossy(slice.split_at(end).0).into_owned()
     }
 }
 
@@ -254,7 +259,7 @@ impl WasiHost {
 
     pub fn args_get(&self, ram: &RamSlice, argv_ptr: usize, mut buf_ptr: usize) -> i32 {
         for (i, arg) in self.args.iter().enumerate() {
-            let Some(slot) = argv_ptr.checked_add(i * 4) else {
+            let Some(slot) = i.checked_mul(4).and_then(|n| argv_ptr.checked_add(n)) else {
                 return ERRNO_FAULT;
             };
             if ram.write_u32(slot, buf_ptr as u32).is_none() {
@@ -309,19 +314,19 @@ impl WasiHost {
             Some(OpenFd::Stderr) => false,
             _ => return ERRNO_BADF,
         };
-        let mut total = 0usize;
+        let mut total = 0u32;
         for i in 0..iovs_len {
-            let Some(base) = iovs_ptr.checked_add(i * 8) else {
+            let Some((ptr, len)) = ram.iovec(iovs_ptr, i) else {
                 return ERRNO_FAULT;
             };
-            let (Some(ptr), Some(len)) = (ram.read_u32(base), ram.read_u32(base + 4)) else {
+            let Some(next) = total.checked_add(len as u32) else {
                 return ERRNO_FAULT;
             };
-            let len = len as usize;
+            total = next;
             if len == 0 {
                 continue;
             }
-            let Some(bytes) = ram.get(ptr as usize, len) else {
+            let Some(bytes) = ram.get(ptr, len) else {
                 return ERRNO_FAULT;
             };
             if is_stdout {
@@ -331,7 +336,7 @@ impl WasiHost {
             } else {
                 self.stderr_tail.push_str(&String::from_utf8_lossy(bytes));
                 if self.stderr_tail.len() > 4096 {
-                    let cut = self.stderr_tail.len() - 4096;
+                    let cut = self.stderr_tail.len().saturating_sub(4096);
                     let start = self
                         .stderr_tail
                         .char_indices()
@@ -340,9 +345,8 @@ impl WasiHost {
                     self.stderr_tail.drain(..start);
                 }
             }
-            total = total.saturating_add(len);
         }
-        if ram.write_u32(nwritten_ptr, total as u32).is_none() {
+        if ram.write_u32(nwritten_ptr, total).is_none() {
             return ERRNO_FAULT;
         }
         ERRNO_SUCCESS
@@ -356,32 +360,31 @@ impl WasiHost {
         iovs_len: usize,
         nread_ptr: usize,
     ) -> i32 {
-        let mut total = 0usize;
+        let mut total = 0u32;
         match self.fds.get_mut(&fd) {
             Some(OpenFd::Stdin) => {
                 for i in 0..iovs_len {
-                    let Some(base) = iovs_ptr.checked_add(i * 8) else {
+                    let Some((ptr, want)) = ram.iovec(iovs_ptr, i) else {
                         return ERRNO_FAULT;
                     };
-                    let (Some(ptr), Some(len)) = (ram.read_u32(base), ram.read_u32(base + 4))
-                    else {
-                        return ERRNO_FAULT;
-                    };
-                    let want = len as usize;
-                    if ram.checked_ptr(ptr as usize, want).is_none() {
+                    if ram.checked_ptr(ptr, want).is_none() {
                         return ERRNO_FAULT;
                     }
                     let take = want.min(self.stdin.len());
+                    let Some(next) = total.checked_add(take as u32) else {
+                        return ERRNO_FAULT;
+                    };
+                    total = next;
                     if take > 0 {
                         let mut tmp = Vec::with_capacity(take);
                         for _ in 0..take {
                             tmp.push(self.stdin.pop_front().unwrap_or(0));
                         }
-                        if ram.write_bytes(ptr as usize, &tmp).is_none() {
+                        if ram.write_bytes(ptr, &tmp).is_none() {
                             return ERRNO_FAULT;
                         }
                     }
-                    total += take;
+
                     if take < want {
                         break;
                     }
@@ -392,22 +395,22 @@ impl WasiHost {
             }
             Some(OpenFd::File { data, pos }) => {
                 for i in 0..iovs_len {
-                    let Some(base) = iovs_ptr.checked_add(i * 8) else {
+                    let Some((ptr, want)) = ram.iovec(iovs_ptr, i) else {
                         return ERRNO_FAULT;
                     };
-                    let (Some(ptr), Some(len)) = (ram.read_u32(base), ram.read_u32(base + 4))
-                    else {
-                        return ERRNO_FAULT;
-                    };
-                    let want = len as usize;
                     let avail = data.len().saturating_sub(*pos);
                     let take = want.min(avail);
+                    let Some(next) = total.checked_add(take as u32) else {
+                        return ERRNO_FAULT;
+                    };
+                    total = next;
                     if take > 0 {
-                        if ram.write_bytes(ptr as usize, &data[*pos..*pos + take]).is_none() {
+                        let Some(end) = pos.checked_add(take) else { return ERRNO_FAULT };
+                        let Some(chunk) = data.get(*pos..end) else { return ERRNO_FAULT };
+                        if ram.write_bytes(ptr, chunk).is_none() {
                             return ERRNO_FAULT;
                         }
-                        *pos += take;
-                        total += take;
+                        *pos = end;
                     }
                     if take < want {
                         break;
@@ -416,7 +419,7 @@ impl WasiHost {
             }
             _ => return ERRNO_BADF,
         }
-        if ram.write_u32(nread_ptr, total as u32).is_none() {
+        if ram.write_u32(nread_ptr, total).is_none() {
             return ERRNO_FAULT;
         }
         ERRNO_SUCCESS
@@ -456,7 +459,7 @@ impl WasiHost {
             return ERRNO_BADF;
         };
         if ram.write_u32(buf_ptr, 0).is_none()
-            || ram.write_u32(buf_ptr + 4, name.len() as u32).is_none()
+            || buf_ptr.checked_add(4).and_then(|p| ram.write_u32(p, name.len() as u32)).is_none()
         {
             return ERRNO_FAULT;
         }
@@ -474,7 +477,7 @@ impl WasiHost {
             return ERRNO_BADF;
         };
         let copy_len = path_len.min(name.len());
-        if ram.write_bytes(path_ptr, &name[..copy_len]).is_none() {
+        if ram.write_bytes(path_ptr, name.split_at(copy_len).0).is_none() {
             return ERRNO_FAULT;
         }
         ERRNO_SUCCESS
@@ -532,15 +535,20 @@ impl WasiHost {
         inp: usize,
         nsubs: usize,
     ) -> Option<Vec<Subscription>> {
-        let mut out = Vec::with_capacity(nsubs);
+        // The count comes from guest RAM. Check the complete array (including
+        // padding) before reserving host memory or advancing a cursor.
+        ram.checked_ptr(inp, nsubs.checked_mul(48)?)?;
+        let mut out = Vec::new();
+        // Allocation failure returns None so the WASI syscall rejects the request.
+        out.try_reserve_exact(nsubs).ok()?;
         for i in 0..nsubs {
             let b = inp.checked_add(i.checked_mul(48)?)?;
             let userdata = ram.read_u64(b)?;
-            let tag = ram.read_u8(b + 8)?;
+            let tag = ram.read_u8(b.checked_add(8)?)?;
             if tag == EVENTTYPE_CLOCK {
-                let clock_id = ram.read_u32(b + 16)?;
-                let timeout = ram.read_u64(b + 24)?;
-                let flags = ram.read_u16(b + 40)?;
+                let clock_id = ram.read_u32(b.checked_add(16)?)?;
+                let timeout = ram.read_u64(b.checked_add(24)?)?;
+                let flags = ram.read_u16(b.checked_add(40)?)?;
                 let deadline_ns = if (flags & SUBCLOCK_ABSTIME) != 0 {
                     timeout
                 } else {
@@ -548,7 +556,7 @@ impl WasiHost {
                 };
                 out.push(Subscription { userdata, tag, clock_id, deadline_ns, fd: 0 });
             } else {
-                let fd = ram.read_u32(b + 16)?;
+                let fd = ram.read_u32(b.checked_add(16)?)?;
                 out.push(Subscription { userdata, tag, clock_id: 0, deadline_ns: 0, fd });
             }
         }
@@ -605,7 +613,7 @@ impl WasiHost {
     ) -> i32 {
         let events = self.ready_events(subs);
         for (i, ev) in events.iter().enumerate() {
-            let Some(b) = out_ptr.checked_add(i * 32) else {
+            let Some(b) = i.checked_mul(32).and_then(|n| out_ptr.checked_add(n)) else {
                 return ERRNO_FAULT;
             };
             let mut slot = [0u8; 32];
@@ -652,7 +660,9 @@ impl WasiHost {
             if s.tag == EVENTTYPE_CLOCK {
                 let cur = self.clock_ns(s.clock_id);
                 let delta_ns = s.deadline_ns.saturating_sub(cur);
-                let at = now + Duration::from_nanos(delta_ns);
+                let Some(at) = now.checked_add(Duration::from_nanos(delta_ns)) else {
+                    return Some(ERRNO_INVAL);
+                };
                 earliest = Some(match earliest {
                     Some(prev) => prev.min(at),
                     None => at,
@@ -691,7 +701,9 @@ fn fill_random(dst: &mut [u8]) -> std::io::Result<()> {
                 }
                 return Err(err);
             }
-            dst = &mut dst[n as usize..];
+            dst = dst
+                .get_mut(n as usize..)
+                .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EIO))?;
         }
         Ok(())
     }
@@ -701,5 +713,27 @@ fn fill_random(dst: &mut [u8]) -> std::io::Result<()> {
         // The WASI entropy device lives outside the simulation.
         let mut f = std::fs::File::open("/dev/urandom")?;
         f.read_exact(dst)
+    }
+}
+
+#[cfg(test)]
+mod bounds {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn subscriptions_require_the_whole_array(
+            offset in prop_oneof![Just(0usize), Just(1), Just(48), Just(49), Just(usize::MAX), 0usize..100],
+            count in prop_oneof![Just(0usize), Just(1), Just(2), Just(3), Just(usize::MAX), any::<usize>()],
+        ) {
+            let mut bytes = [0u8; 96];
+            // SAFETY: the fixed buffer stays live and is accessed only through ram.
+            let ram = unsafe { RamSlice::new(bytes.as_mut_ptr(), bytes.len()) };
+            let host = WasiHost::new(Vec::new(), HashMap::new(), None);
+            let result = host.parse_subscriptions(&ram, offset, count);
+            let fits = offset <= 96 && count <= 96usize.saturating_sub(offset) / 48;
+            prop_assert_eq!(result.map(|subs| subs.len()), fits.then_some(count));
+        }
     }
 }

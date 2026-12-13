@@ -128,8 +128,8 @@ transient //crates/cladefsd:cladefsd_test cladefsd/src/tests/transient.rs cells_
   events.rs external.rs fuse.rs fuse/kernel.rs governor.rs grants.rs grpc.rs guest.rs held.rs
   http.rs lib.rs logging.rs memory.rs metrics.rs mounted.rs otel.rs otel/batch.rs peers.rs pool.rs
   process.rs promote.rs quota.rs reads.rs rewind_faults.rs run.rs stats.rs storage.rs telemetry.rs
-  testing_control.rs tests.rs tests/hostile.rs tests/soak.rs tests/stream.rs tests/transient.rs
-  zpages/mod.rs zpages/pprof.rs
+  testing_control.rs tests.rs tests/hostile.rs tests/soak.rs tests/stream.rs tests/surfaces.rs
+  tests/transient.rs zpages/mod.rs zpages/pprof.rs
 
 crate extent_device production
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_hosts_and_one_takes_the_others_cell

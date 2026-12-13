@@ -27,6 +27,7 @@ pub struct DirtyPages {
     layout: DaxMemoryLayout,
     disk_pfns: Range<u32>,
     shared: bool,
+    fatal_err: std::sync::OnceLock<String>,
     pub state_table: Box<[AtomicU8]>,
     list: Box<[AtomicU32]>,
     count: Box<AtomicU32>,
@@ -66,7 +67,25 @@ impl DirtyPages {
                 Box::<[AtomicU32]>::new_zeroed_slice(cap).assume_init(),
             )
         };
-        Ok(Self { layout, disk_pfns: first..end, shared, state_table, list, count: Box::default() })
+        Ok(Self {
+            fatal_err: Default::default(),
+            layout,
+            disk_pfns: first..end,
+            shared,
+            state_table,
+            list,
+            count: Box::default(),
+        })
+    }
+
+    /// Only a demand fault that could not populate memory or a lost report
+    /// invalidates the image. Storage errors never enter this latch.
+    pub fn fault_failed(&self, message: String) {
+        self.fatal_err.get_or_init(|| message);
+    }
+
+    pub fn failed(&self) -> bool {
+        self.fatal_err.get().is_some()
     }
 
     pub fn options(
@@ -167,21 +186,22 @@ impl Drop for WritersPaused<'_> {
 pub struct DirtyCommit {
     pfns: Vec<u32>,
     pending: Vec<u64>,
+    // A staged hole needs a barrier even if it erased the last dirty page.
+    pending_discard: bool,
     buffer: Vec<u8>,
-    truncated: bool,
 }
 
 impl DirtyCommit {
-    /// A truncated rearm makes even background reclaim unsafe.
-    pub fn is_truncated(&self) -> bool {
-        self.truncated
-    }
-
     pub fn contains(&self, offset: u64) -> bool {
         self.pending.binary_search(&offset).is_ok()
     }
 
+    pub fn has_pending_discard(&self) -> bool {
+        self.pending_discard
+    }
+
     pub fn discard(&mut self, range: Range<u64>) {
+        self.pending_discard |= !range.is_empty();
         let start = self.pending.partition_point(|&off| off < range.start);
         let end = self.pending.partition_point(|&off| off < range.end);
         if start < end {
@@ -200,7 +220,9 @@ impl DirtyCommit {
         mut capture: impl FnMut(u64, &mut [u8]) -> Result<()>,
         finish: impl FnOnce(&[u64], WritersPaused<'_>) -> Result<()>,
     ) -> Result<()> {
-        ensure!(!self.truncated, "refusing commit after a truncated DAX dirty report");
+        if let Some(err) = pages.fatal_err.get() {
+            anyhow::bail!("refusing commit after DAX fault failure: {err}");
+        }
         let cap = pages.report_capacity();
         if self.pfns.len() < cap {
             self.pfns = vec![0; cap];
@@ -208,11 +230,12 @@ impl DirtyCommit {
         let total = report.begin(&mut self.pfns[..cap]);
         let paused = WritersPaused(report);
         // A short report cannot be retried. V8 already rearmed the missing pages.
-        self.truncated = total > cap;
-        ensure!(
-            !self.truncated,
-            "DAX commit dirty count ({total}) exceeded buffer capacity ({cap})"
-        );
+        if total > cap {
+            let message =
+                format!("DAX commit dirty count ({total}) exceeded buffer capacity ({cap})");
+            pages.fault_failed(message.clone());
+            anyhow::bail!(message);
+        }
         self.pending.extend(self.pfns.iter().take(total).filter_map(|&pfn| pages.disk_offset(pfn)));
         self.pending.sort_unstable();
         self.pending.dedup();
@@ -232,6 +255,7 @@ impl DirtyCommit {
         }
         finish(&self.pending, paused)?;
         self.pending.clear();
+        self.pending_discard = false;
         Ok(())
     }
 }

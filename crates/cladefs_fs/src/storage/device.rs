@@ -31,7 +31,9 @@ use anyhow::{Context as _, Error, ensure};
 use async_trait::async_trait;
 use cladefs_core::{Commit, Errno, OpenCell, VolatileSlice, VolatileSliceMut};
 use extent_device::buffer::{BufferFuture, BufferRef, MutableBufferRef, TransferBudget};
-use extent_device::{Device, ExtentId, NoExtent, SealedExtent, WriteFlags, WriteOptions};
+use extent_device::{
+    BeforeCommit, Device, ExtentId, NoExtent, SealedExtent, WriteFlags, WriteOptions,
+};
 use std::sync::Arc;
 
 /// The most bytes of transfer buffers alive at once.
@@ -257,11 +259,13 @@ impl Device for OpenCellDevice {
                     return Ok(());
                 }
                 Err((local_cell::WriteCommitPhase::Write, Errno::EPERM)) => {
-                    return Err(Error::new(SealedExtent(extent)).context(Errno::EPERM))
-                        .with_context(|| format!("writing {extent:?} at {offset}"));
+                    return Err(Error::new(SealedExtent(extent))
+                        .context(Errno::EPERM)
+                        .context(BeforeCommit))
+                    .with_context(|| format!("writing {extent:?} at {offset}"));
                 }
                 Err((local_cell::WriteCommitPhase::Write, errno)) => {
-                    return Err(Error::new(errno))
+                    return Err(Error::new(errno).context(BeforeCommit))
                         .with_context(|| format!("writing {extent:?} at {offset}"));
                 }
                 Err((local_cell::WriteCommitPhase::Commit, errno)) => {
@@ -270,7 +274,9 @@ impl Device for OpenCellDevice {
             }
         }
         if flags.contains(WriteFlags::PRE_BARRIER) {
-            self.commit(None, None, Commit::Ordered).await?;
+            self.commit(None, None, Commit::Ordered)
+                .await
+                .map_err(|err| err.context(BeforeCommit))?;
         }
         let res = match slices {
             [a] => self.cell.write(extent, offset, &[VolatileSlice::from(*a)]).await,
@@ -287,8 +293,10 @@ impl Device for OpenCellDevice {
         };
         let written = match res {
             Ok(()) => Ok(()),
-            Err(Errno::EPERM) => Err(Error::new(SealedExtent(extent)).context(Errno::EPERM)),
-            Err(errno) => Err(Error::new(errno)),
+            Err(Errno::EPERM) => {
+                Err(Error::new(SealedExtent(extent)).context(Errno::EPERM).context(BeforeCommit))
+            }
+            Err(errno) => Err(Error::new(errno).context(BeforeCommit)),
         };
         written.with_context(|| format!("writing {extent:?} at {offset}"))?;
         if flags.contains(WriteFlags::POST_BARRIER) {

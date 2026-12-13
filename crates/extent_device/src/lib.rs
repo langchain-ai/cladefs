@@ -45,7 +45,9 @@ impl<T> Mutex<T> {
     }
 }
 
-pub use extent::{ExtentId, ExtentRange, NoExtent, NoRoom, OpenExtents, OtherCell, SealedExtent};
+pub use extent::{
+    BeforeCommit, ExtentId, ExtentRange, NoExtent, NoRoom, OpenExtents, OtherCell, SealedExtent,
+};
 #[cfg(any(test, feature = "fake-device"))]
 pub mod fake_device;
 

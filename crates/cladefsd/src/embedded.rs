@@ -736,8 +736,8 @@ async fn embed_into(
 ) -> Result<Arc<EmbeddedCell>, Errno> {
     // Closed before its hold lets its path go, if it fails here.
     let opening = match around_cache {
-        true => cells::open_cell_around_cache_at(daemon, path, new, Some(&arena)),
-        false => cells::open_cell_at(daemon, path, new, Some(&arena)),
+        true => cells::open_cell_around_cache_at(daemon, path, new, &arena),
+        false => cells::open_cell_at(daemon, path, new, &arena),
     };
     let open_cell = Arc::new(opening.await?);
     embed_with_open_cell(daemon, embedded, hold, open_cell).await
