@@ -9,4 +9,3 @@
 # with the bug's fix, as its seeds join madsim-seeds.
 #
 # BOARD TEST                                            PANIC
-14617 regions::versions_forked_across_regions_are_mirrored_and_read_there non-determinism detected

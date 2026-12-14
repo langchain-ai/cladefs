@@ -249,6 +249,7 @@ pub struct LocalAwsKms {
     admin: aws_sdk_kms::Client,
     /// Its admin calls' runtime: None once dropped ([`LocalAwsKms::run`]).
     runtime: Option<tokio::runtime::Runtime>,
+    // Outside the simulation: real-host local-kms subprocess harness.
     _dir: tempfile::TempDir,
 }
 
@@ -276,6 +277,7 @@ impl LocalAwsKms {
             "no AWS credentials in the environment for the SDK to sign with: \
              scripts/test-local-kms.sh gives dummy ones"
         );
+        // Outside the simulation: real-host local-kms subprocess harness.
         let dir = tempfile::tempdir().unwrap();
         let seed_path = dir.path().join("seed.yaml");
         std::fs::write(&seed_path, seed).unwrap();

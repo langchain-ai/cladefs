@@ -311,6 +311,72 @@ impl bucket_cell::Bucket for Own {
     }
 }
 
+/// Host-disk scratch directory for a simulation's `LocalKms` trees (board 14617).
+///
+/// Must not use `tempfile::tempdir()`: `tempfile` seeds `fastrand` from `Instant::now()` (which
+/// madsim pins to `0ns` on every run) and `thread::current().id()` (identical across concurrent
+/// `--exact` subprocesses), so >= 4 parallel madsim processes collide on the first 3 names and
+/// trigger `tempfile`'s `getrandom::u64()` re-seed — which madsim interposes onto `GlobalRng`,
+/// breaking `MADSIM_TEST_CHECK_DETERMINISM=1` at `0ns` / `79ns` / `99ns`.
+///
+/// Instead, allocate the lowest unused in-process slot under `std::env::temp_dir()` keyed by
+/// `std::process::id()` via atomic `mkdir` alone (never calling `getrandom` or `fastrand`).
+/// Sequential `check_determinism` runs drop slot 0 before run 2 starts, reusing the exact same
+/// directory path byte-for-byte, while parallel `--test-threads` runs take distinct slots.
+struct KmsDirs {
+    path: PathBuf,
+    slot: usize,
+}
+
+impl KmsDirs {
+    fn active() -> &'static Mutex<BTreeSet<usize>> {
+        // Process-wide registry of live host-disk KMS scratch slots across simulations in this
+        // process (outside the simulation).
+        static ACTIVE: std::sync::OnceLock<Mutex<BTreeSet<usize>>> = std::sync::OnceLock::new();
+        ACTIVE.get_or_init(Default::default)
+    }
+
+    fn create() -> Self {
+        let slot = {
+            let mut active = Self::active().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let slot = (0usize..).find(|slot| !active.contains(slot)).unwrap();
+            active.insert(slot);
+            slot
+        };
+        let pid = std::process::id();
+        let base = std::env::temp_dir();
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        for attempt in 0u64.. {
+            let path = base.join(format!("cladefs-madsim-kms-{pid}-{slot}-{attempt}"));
+            match builder.create(&path) {
+                Ok(()) => return Self { path, slot },
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => {
+                    Self::active()
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .remove(&slot);
+                    panic!("creating KMS directory {}: {err}", path.display());
+                }
+            }
+        }
+        unreachable!()
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for KmsDirs {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+        Self::active().lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&self.slot);
+    }
+}
+
 /// Cloud regions, their buckets, KMSes and hosts.
 struct Regions {
     regions: Vec<Region>,
@@ -318,7 +384,7 @@ struct Regions {
     nodes: Vec<NodeHandle>,
     /// The regions' KMSes' directories, on the real host's disk: a KMS is no host's, and outlives
     /// every host's crash.
-    _kmses: tempfile::TempDir,
+    _kmses: KmsDirs,
 }
 
 /// What a region's hosts trust of the KMSes the registry of buckets records: whether each allows
@@ -344,7 +410,7 @@ impl Regions {
         // Once a process: a determinism check runs the test twice in it.
         let _ = cladefs::cladefsd::logging::to_stderr();
         bucket_cell::buggify::enable(madsim::runtime::Handle::current().seed());
-        let kms_dirs = tempfile::tempdir().unwrap();
+        let kms_dirs = KmsDirs::create();
         let count = kmses.len() as u16;
         let order = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let journals: Vec<Arc<Journal>> =
