@@ -1053,6 +1053,18 @@ use this probe with each daemon, for example:
 bazel-bin/scripts/bench-nfs-rwx --cladefs --wal --writers 3 --samples 300
 ```
 
+For a WAL reopen regression, run:
+
+```sh
+bazel-bin/scripts/bench-nfs-rwx --cladefs --wal --single-mount --writers 3 --samples 5 --reopen-cycles 6
+```
+
+Before timing, each cycle writes and fsyncs a distinct file, stops the export and immediately
+re-exports it without an intervening control-plane sync. Every reopen checks all prior files.
+The first WAL barrier needs a verified starting epoch even when the previous export uploaded
+everything and detached its WAL. WAL opens therefore finish counting the recovered bucket
+state before serving writes, instead of counting it in the background.
+
 The probe fails on a counter mismatch. Separate caches on one client can return different
 counter values even when workers use `flock`. A failed run does not establish the cause;
 repeat on independent clients before relying on cross-client locking.
@@ -1062,7 +1074,8 @@ creation, 4 KiB write through close, and 4 KiB write with file fsync through clo
 new files, not overwrites. The last case does not fsync the parent directory or measure remote
 bucket persistence. The final cell sync after stopping the export is timed separately.
 
-Each writer uses a distinct mount with a separate cache on **one Linux client kernel**. This
+By default, each writer uses a distinct mount with a separate cache on **one Linux client
+kernel**. Use `--single-mount` to share one mount and cache among all writers. The default
 exercises concurrent writes, locked increments and cross-mount reads, not distinct VM identities
 or network placement. After clean unmount, stop and sync, a new export must return every file
 and the expected counter. This is not a crash recovery test. Run on a disposable host: a hard

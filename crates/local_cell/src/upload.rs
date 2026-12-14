@@ -6040,9 +6040,11 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         // cladefs: open lazily (doc-33 Take steps 3-5, board 16161), its first state counted in the
         // background, only if this host's WAL holds nothing of the cell (rule
         // `wal_acks_after_state`: its open acknowledges and trims that WAL's prefix the cell holds).
-        let has_posix_wal_recovery = held.head.wal.is_some()
+        let needs_wal_prefix = self.options.fsync == bucket_cell::layout::Fsync::Wal
+            || held.head.level == Some(bucket_cell::layout::Fsync::Wal)
+            || held.head.wal.is_some()
             || self.options.wal.as_ref().is_some_and(|wal| wal.has_recovered(cell));
-        let lazy = !(has_posix_wal_recovery
+        let lazy = !(needs_wal_prefix
             || (recovering.has_wal() && bucket_cell::rules().wal_acks_after_state));
         let open = match lazy {
             true => bucket_cell::writer::Open::Lazy,

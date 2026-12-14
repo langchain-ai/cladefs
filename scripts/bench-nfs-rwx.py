@@ -151,6 +151,21 @@ def exercise(roots, samples):
     return report
 
 
+def check_reopens(cell, cycles):
+    for index in range(cycles + 1):
+        with mounted(cell, 1) as (root,):
+            for previous in range(index):
+                path = root / f"reopen-{previous}"
+                if path.read_bytes() != payload(path.name, 4096):
+                    raise ValueError(f"Data mismatch after export restart: {path.name}")
+            if index < cycles:
+                path = root / f"reopen-{index}"
+                with path.open("xb") as out:
+                    out.write(payload(path.name, 4096))
+                    out.flush()
+                    os.fsync(out.fileno())
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--writers", type=int, choices=range(1, 11), default=3)
@@ -159,7 +174,13 @@ def main():
     mode.add_argument("--local-control", type=Path)
     mode.add_argument("--cladefs", action="store_true")
     parser.add_argument("--wal", action="store_true", help="take the test cell with --fsync wal")
+    parser.add_argument("--single-mount", action="store_true", help="share one NFS mount across writers")
+    parser.add_argument("--reopen-cycles", type=int, default=0, help="verify WAL reopens before timing")
     args = parser.parse_args()
+    if args.single_mount and not args.cladefs:
+        parser.error("--single-mount requires --cladefs")
+    if args.reopen_cycles and (not args.wal or not 1 <= args.reopen_cycles <= 100):
+        parser.error("--reopen-cycles requires --wal and 1..100 cycles")
     if args.wal and not args.cladefs:
         parser.error("--wal requires --cladefs")
     if not 1 <= args.samples <= 10000:
@@ -168,8 +189,12 @@ def main():
         if not os.environ.get("CLADEFSD_GRPC"):
             parser.error("set CLADEFSD_GRPC to a local test daemon socket")
         with fresh_cell(args.wal) as cell:
-            with mounted(cell, args.writers) as roots:
-                report = exercise(roots, args.samples)
+            if args.reopen_cycles:
+                check_reopens(cell, args.reopen_cycles)
+            with mounted(cell, 1 if args.single_mount else args.writers) as roots:
+                report = exercise(roots * args.writers if args.single_mount else roots, args.samples)
+                report["mounts"] = len(roots)
+                report["reopen_cycles"] = args.reopen_cycles
                 stat = json.loads(ctl("stat", "--json", cell))
                 report["fsync_policy"] = stat["fsync"]
                 report["pending_upload_bytes"] = stat["pending_upload_bytes"]
