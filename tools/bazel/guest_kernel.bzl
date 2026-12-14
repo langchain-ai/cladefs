@@ -95,9 +95,11 @@ if [[ "{guestarch}" != "$(uname -m)" ]]; then
 fi
 make -C "$src" "${{make_args[@]}}" olddefconfig
 
-for opt in VIRTIO_EXTENT VIRTIO_PMEM XFS_FS SERIAL_8250_CONSOLE FTRACE BPF_EVENTS PANIC_ON_OOPS VIRTUALIZATION KVM; do
-    grep -q "^CONFIG_${{opt}}=y" "$src/.config" || {{ echo "missing CONFIG_${{opt}}=y" >&2; exit 1; }}
+for opt in VIRTIO_EXTENT VIRTIO_PMEM XFS_FS SERIAL_8250_CONSOLE FTRACE BPF_EVENTS PANIC_ON_OOPS VIRTUALIZATION KVM \\
+    NFS_FS NFS_V4 NFS_V4_1 SUNRPC; do
+    grep -qx "CONFIG_${{opt}}=y" "$src/.config" || {{ echo "missing CONFIG_${{opt}}=y" >&2; exit 1; }}
 done
+grep -qxF '# CONFIG_ROOT_NFS is not set' "$src/.config" || {{ echo 'expected CONFIG_ROOT_NFS to be disabled' >&2; exit 1; }}
 grep -q '^CONFIG_PANIC_TIMEOUT=-1' "$src/.config"
 if [[ "{arch}" == "x86_64" ]]; then
     grep -q '^CONFIG_KVM_AMD=y' "$src/.config"
