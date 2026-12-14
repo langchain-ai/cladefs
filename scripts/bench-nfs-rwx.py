@@ -25,7 +25,7 @@ def ctl(*args):
 
 
 @contextmanager
-def fresh_cell():
+def fresh_cell(wal=False):
     with tempfile.TemporaryDirectory() as tmp:
         image = Path(tmp) / "seed.tar"
         with tarfile.open(image, "w") as tar:
@@ -34,6 +34,12 @@ def fresh_cell():
     if not re.fullmatch(r"[a-zA-Z0-9]+/[a-zA-Z0-9]+", cell):
         raise ValueError(f"Unexpected imported cell: {cell!r}")
     print(f"Imported temporary cell {cell}", file=sys.stderr)
+    if wal:
+        ctl("sync", cell)
+        ctl("drop", cell)
+        ctl("take", "--fsync", "wal", str(10 << 30), cell)
+        if json.loads(ctl("stat", "--json", cell))["fsync"] != "FSYNC_LEVEL_WAL":
+            raise ValueError("Expected WAL durability for the test cell")
     yield cell
     ctl("delete", cell)
 
@@ -152,15 +158,23 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--local-control", type=Path)
     mode.add_argument("--cladefs", action="store_true")
+    parser.add_argument("--wal", action="store_true", help="take the test cell with --fsync wal")
     args = parser.parse_args()
+    if args.wal and not args.cladefs:
+        parser.error("--wal requires --cladefs")
     if not 1 <= args.samples <= 10000:
         parser.error("expected 1..10000 samples per writer")
     if args.cladefs:
         if not os.environ.get("CLADEFSD_GRPC"):
             parser.error("set CLADEFSD_GRPC to a local test daemon socket")
-        with fresh_cell() as cell:
+        with fresh_cell(args.wal) as cell:
             with mounted(cell, args.writers) as roots:
                 report = exercise(roots, args.samples)
+                stat = json.loads(ctl("stat", "--json", cell))
+                report["fsync_policy"] = stat["fsync"]
+                report["pending_upload_bytes"] = stat["pending_upload_bytes"]
+                t = now()
+            report["unmount_and_stop_ms"] = (now() - t) / 1e6
             t = now()
             ctl("sync", cell)
             report["post_stop_sync_ms"] = (now() - t) / 1e6

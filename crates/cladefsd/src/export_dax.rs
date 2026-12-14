@@ -11,6 +11,7 @@
 
 use crate::Daemon;
 use crate::embedded::EmbeddedCell;
+use crate::export::Protocol;
 use anyhow::{Context, Result, bail, ensure};
 use block_device::{BlockDevice, Contents};
 use cladefs_core::cache::CachedExtent;
@@ -132,8 +133,17 @@ unsafe impl Send for InProcessDaxState {}
 // SAFETY: Same as `Send`.
 unsafe impl Sync for InProcessDaxState {}
 
+enum Barrier {
+    NfsWrite,
+    Upload,
+}
+
 impl InProcessDaxState {
     fn commit(&self, report: &impl DirtyReport) -> Result<()> {
+        self.commit_barrier(report, Barrier::Upload)
+    }
+
+    fn commit_barrier(&self, report: &impl DirtyReport, barrier: Barrier) -> Result<()> {
         let Image::Live(embedded) = &self.image else { bail!("commit on immutable version") };
         self.commit_with(
             report,
@@ -145,7 +155,14 @@ impl InProcessDaxState {
             || {
                 self.blocks.flush().context("flushing BlockDevice during DAX commit")?;
                 // This is the VM thread, outside the simulation.
-                self.daemon.block_on(embedded.open_cell().commit(None)).map_err(|errno| {
+                let cell = embedded.open_cell();
+                let result = match barrier {
+                    Barrier::NfsWrite if cell.waits_for_wal() => {
+                        self.daemon.block_on(cell.commit_ordered(None))
+                    }
+                    _ => self.daemon.block_on(cell.commit(None)),
+                };
+                result.map_err(|errno| {
                     anyhow::Error::new(errno).context("sealing OpenCell during DAX commit")
                 })
             },
@@ -178,7 +195,7 @@ impl InProcessDaxState {
             },
             |_, paused| {
                 // BlockDevice owns the captured bytes. Resume before the export's
-                // flush and Uploaded wait, including on an empty commit.
+                // flush and durability wait, including on an empty commit.
                 drop(paused);
                 finish()
             },
@@ -655,6 +672,7 @@ unsafe extern "C" fn munmap_deleter(data: *mut c_void, length: usize, deleter_da
 
 /// In-process `cladefsd` DAX device for `unkernel_host` (no Unix socket, no Node/N-API).
 pub(crate) struct InProcessDaxDisk {
+    protocol: Protocol,
     daemon: Arc<Daemon>,
     image: Option<Image>,
     blocks: Option<Arc<BlockDevice>>,
@@ -677,6 +695,7 @@ impl InProcessDaxDisk {
     pub(crate) fn open(
         daemon: &Arc<Daemon>,
         cell: CellId,
+        protocol: Protocol,
         read_only: bool,
         version: Option<Arc<cladefs_core::read_only::VersionReader>>,
     ) -> Result<Self, Errno> {
@@ -734,6 +753,7 @@ impl InProcessDaxDisk {
         let window_len =
             unkernel_host::dax::align_up(disk_size, DAX_SUBSECTION_SIZE).max(DAX_SECTION_SIZE);
         Ok(Self {
+            protocol,
             daemon: Arc::clone(daemon),
             image: Some(image),
             blocks: Some(blocks),
@@ -905,7 +925,11 @@ impl DaxDevice for InProcessDaxDisk {
             return Ok(());
         };
         ensure!(disk_size == state.disk_size, "DAX commit size changed");
-        state.commit(mem)
+        let barrier = match self.protocol {
+            Protocol::Nfs4 => Barrier::NfsWrite,
+            Protocol::NineP => Barrier::Upload,
+        };
+        state.commit_barrier(mem, barrier)
     }
 
     fn unmap(&mut self, mem: &WasmMemory, offset: u64, len: u64) -> Result<()> {
@@ -950,7 +974,7 @@ fn dirty_commit_scenarios() {
         .unwrap();
     let id = cell.id();
     drop(cell);
-    let disk = InProcessDaxDisk::open(daemon, id, false, None).unwrap();
+    let disk = InProcessDaxDisk::open(daemon, id, Protocol::Nfs4, false, None).unwrap();
     scenarios::run(disk, |state| {
         assert!(!state.pins.lock().unwrap().map.is_empty());
         // A real storage refusal, with no test rollback between attempts.
@@ -958,11 +982,12 @@ fn dirty_commit_scenarios() {
         scenarios::write(state, offset, 89);
         let dirty = scenarios::Report::new(&state.dirty, &[offset], false);
         crate::disk::set_limit(Some(tenant), Some(0)).unwrap();
-        let error = state.commit(&dirty).unwrap_err();
+        let error = state.commit_barrier(&dirty, Barrier::NfsWrite).unwrap_err();
         crate::disk::set_limit(Some(tenant), None).unwrap();
         dirty.resumed();
         assert_eq!(error.downcast_ref::<Errno>(), Some(&Errno::ENOSPC), "{error:#}");
-        state.commit(&scenarios::Report::new(&state.dirty, &[], false)).unwrap();
+        let empty = scenarios::Report::new(&state.dirty, &[], false);
+        state.commit_barrier(&empty, Barrier::NfsWrite).unwrap();
         state.blocks.abort_staged().unwrap();
         scenarios::check(state, offset, 89);
     });

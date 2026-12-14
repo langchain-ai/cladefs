@@ -776,8 +776,13 @@ mod real {
                 errno_of(&err)
             })?;
 
-            let disk =
-                InProcessDaxDisk::open(daemon, spec.key.0, spec.read_only, spec.version.clone())?;
+            let disk = InProcessDaxDisk::open(
+                daemon,
+                spec.key.0,
+                spec.key.2,
+                spec.read_only,
+                spec.version.clone(),
+            )?;
             let mut cfg = VmConfig::new(kernel_bytes);
             // Export guests run stock Linux 9pd/knfsd and do not need guest-driven Wasm JIT
             // compilation inside the shared multi-tenant daemon (board 17172).

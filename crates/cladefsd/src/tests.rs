@@ -914,7 +914,7 @@ fn named_reader_exports_share_one_cut_and_reject_new_opens() {
             let reader = spec.version.unwrap();
             assert_eq!(reader.cell(), spec.key.0);
             self.0.lock().unwrap().push(Arc::downgrade(&reader));
-            let disk = InProcessDaxDisk::open(daemon, spec.key.0, true, Some(reader))?;
+            let disk = InProcessDaxDisk::open(daemon, spec.key.0, spec.key.2, true, Some(reader))?;
             Ok(Box::new(Server(Counters::default(), disk)))
         }
     }
@@ -986,7 +986,7 @@ fn named_reader_exports_share_one_cut_and_reject_new_opens() {
             readers[0].upgrade().unwrap()
         };
         assert!(matches!(
-            InProcessDaxDisk::open(daemon, cell, false, Some(reader)),
+            InProcessDaxDisk::open(daemon, cell, Protocol::Nfs4, false, Some(reader)),
             Err(Errno::EACCES)
         ));
         for shard in &shards {

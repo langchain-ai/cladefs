@@ -980,6 +980,16 @@ true`, `listen`, optional mTLS `tls_dir`, guest binary, `kernel`/`initrd`, `max_
 `threads`). Helper CLI commands: `cladefsctl serve-9p|stop-9p|list-9p|mount-9p` and
 `serve-nfs|stop-nfs|list-nfs|mount-nfs`.
 
+A named version is always read-only. Mounts, 9P and NFS exports share one
+[version reader](design/version-readers.md) per host. Dropping the name
+prevents new opens. Existing readers can still fetch untouched blocks,
+including after a bucket outage. Their references appear in
+`ListEphemeralHosts` under the reader incarnation logged by the daemon.
+The daemon retires old readers at restart. If its disk is permanently
+lost, verify that the old host has stopped before using
+`DecommissionHost` for that incarnation. A network timeout alone is
+insufficient.
+
 #### Measuring small writes on a disposable NFS export
 
 Use an isolated Linux test host with root, XFS tools, and an NFSv4.1 client. The benchmark
@@ -990,7 +1000,8 @@ as described in `gpl/unkernel/guest/README.md`. Build the guest helper separatel
 ```sh
 bazel build --config=musl-aarch64 //crates/cladefs_nfs_guest:cladefs-nfsd
 install -Dm755 bazel-bin/crates/cladefs_nfs_guest/cladefs-nfsd /opt/rwx/cladefs-nfsd
-bazel build //gpl:unkernel-vmlinux-dax //crates/cladefs:cladefsd //crates/cladefs:cladefsctl //scripts:bench-nfs-rwx
+bazel build //gpl:unkernel-vmlinux-dax
+bazel build --config=v8 --config=musl-x86_64 //crates/cladefs:cladefsd //crates/cladefs:cladefsctl //scripts:bench-nfs-rwx
 install -m644 bazel-bin/gpl/out/vmlinux-dax/vmlinux /opt/rwx/vmlinux
 install -m644 gpl/unkernel/vendor/build/initramfs/base.cpio /opt/rwx/base.cpio
 ```
@@ -1018,6 +1029,34 @@ for n in 1 3 10; do
 done
 ```
 
+For WAL-backed NFS writes, use a persistent POSIX volume and a test bucket at storage
+version 7 or later. For example, set `upload_interval_secs = 30` and `upload_memory = "512MiB"`
+in the existing `[bucket]` section, then add:
+
+```toml
+[wal]
+dir = "/mnt/persistent-ssd/cladefs-wal"
+segment_bytes = "64MiB"
+preallocate_segments = 2
+max_bytes = "20GiB"
+```
+
+Pass `--wal` with `--cladefs` to sync the imported image, drop only its local copy, then
+take it with `--fsync wal`. NFS stable writes wait for the WAL on these cells, not for
+bucket upload. Keep the WAL volume for recovery. Closed segments can upload before the
+interval expires. Other NFS cells and 9P still wait for upload. Clean export stop and
+`cladefsctl sync` wait for upload even on WAL cells; client unmount alone is not a bucket
+barrier. Compare both builds with the same cell policy and storage. For a matched run,
+use this probe with each daemon, for example:
+
+```sh
+bazel-bin/scripts/bench-nfs-rwx --cladefs --wal --writers 3 --samples 300
+```
+
+The probe fails on a counter mismatch. Separate caches on one client can return different
+counter values even when workers use `flock`. A failed run does not establish the cause;
+repeat on independent clients before relying on cross-client locking.
+
 Each JSON line reports aggregate operations/s and per-operation latency for exclusive file
 creation, 4 KiB write through close, and 4 KiB write with file fsync through close. These are
 new files, not overwrites. The last case does not fsync the parent directory or measure remote
@@ -1029,16 +1068,6 @@ or network placement. After clean unmount, stop and sync, a new export must retu
 and the expected counter. This is not a crash recovery test. Run on a disposable host: a hard
 NFS mount can block if the server fails. The probe prints the temporary cell ID to stderr for
 cleanup if interrupted.
-
-A named version is always read-only. Mounts, 9P and NFS exports share one
-[version reader](design/version-readers.md) per host. Dropping the name
-prevents new opens. Existing readers can still fetch untouched blocks,
-including after a bucket outage. Their references appear in
-`ListEphemeralHosts` under the reader incarnation logged by the daemon.
-The daemon retires old readers at restart. If its disk is permanently
-lost, verify that the old host has stopped before using
-`DecommissionHost` for that incarnation. A network timeout alone is
-insufficient.
 
 ### 4. SQLite loadable extension (`libsqlite_cladefs_ext.so`)
 

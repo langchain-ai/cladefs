@@ -1,0 +1,415 @@
+{
+  "schema_version": 1,
+  "id": "2026-12-14-nfs-dax-upload",
+  "recorded_at": "2026-12-14T04:26:41Z",
+  "kind": "benchmark",
+  "title": "NFSv4.1 DAX stable writes: upload",
+  "tags": [
+    "nfs",
+    "wal",
+    "fsync"
+  ],
+  "source": {
+    "pr": 1,
+    "commit": "94a75cde3",
+    "branch": "robin/cladefs-rwx-write-probe",
+    "dirty": false,
+    "baseline_id": null
+  },
+  "environment": {
+    "host": "LangSmith DEV sandbox",
+    "arch": "x86_64",
+    "os": "Ubuntu 26.04",
+    "kernel": "6.18.62+",
+    "cpu_model": "Intel(R) Xeon(R) Processor @ 2.80GHz",
+    "cpus": 16,
+    "filesystem": "XFS over DAX; file bucket, pool and POSIX WAL on ext4",
+    "isolated_bench": false,
+    "build_config": "bazel build --config=v8 --config=musl-x86_64"
+  },
+  "command": "for n in 1 3 10; do python3 - upload \"$n\" 300 <<'PYTHON' || { rc=$?; test \"$rc\" = 42 || exit \"$rc\"; }\nimport runpy,sys,json,time,os\nb=runpy.run_path('scripts/bench-nfs-rwx.py')\nmode,n,s=sys.argv[1:]; n=int(n); s=int(s); checks=[]; stats=[]\ndef check(roots,writers,samples):\n    record=json.loads(b['ctl']('stat','--json',cell))\n    stats.append({k:record[k] for k in ['fsync','committed','uploaded','pending_upload_bytes','oldest_pending_ms','open','wal_id']})\n    counts=[(r/'counter').read_text() for r in roots]\n    try: b['verify'](roots,writers,samples)\n    except ValueError as e:\n        if str(e)!='Lost locked increments': raise\n    checks.append(dict(expected=30*writers,observed=counts,payload_ok=True,lock_ok=all(x==str(30*writers) for x in counts)))\nb['exercise'].__globals__['verify']=check\nwith b['fresh_cell'](mode!='ordered') as cell:\n    with b['mounted'](cell,n) as roots:\n        report=b['exercise'](roots,s)\n        t=time.perf_counter()\n    report['unmount_and_stop_ms']=(time.perf_counter()-t)*1000\n    t=time.perf_counter(); b['ctl']('sync',cell); report['post_stop_sync_ms']=(time.perf_counter()-t)*1000\n    with b['mounted'](cell,1) as roots: check(roots,n,s)\n    print(json.dumps(dict(mode=mode,cell=cell,writers=n,samples=s,results=report,stats=stats,checks=checks)),flush=True)\n    if not all(x['lock_ok'] for x in checks): sys.exit(42)\n\nPYTHON\ndone",
+  "cases": [
+    {
+      "suite": "bench-nfs-rwx",
+      "name": "1-writers",
+      "parameters": {
+        "writers": 1,
+        "samples_per_writer": 300,
+        "upload_interval_secs": 30,
+        "fsync": "wal",
+        "commit": "upload"
+      },
+      "metrics": [
+        {
+          "name": "create_p50",
+          "value": 41.122832,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "create_p95",
+          "value": 344.455449,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "create_p99",
+          "value": 478.543838,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "create_throughput",
+          "value": 8.994095705802748,
+          "unit": "ops/s",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "write4k_close_p50",
+          "value": 62.461765,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "write4k_close_p95",
+          "value": 468.044688,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "write4k_close_p99",
+          "value": 597.691273,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "write4k_close_throughput",
+          "value": 8.089319209696543,
+          "unit": "ops/s",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "write4k_fsync_p50",
+          "value": 61.232825,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "write4k_fsync_p95",
+          "value": 455.144891,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "write4k_fsync_p99",
+          "value": 549.022985,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "write4k_fsync_throughput",
+          "value": 8.201594890305689,
+          "unit": "ops/s",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "unmount_and_stop_ms",
+          "value": 697.9789160000109,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "post_stop_sync_ms",
+          "value": 85.95856600004481,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "pending_upload_bytes",
+          "value": 0,
+          "unit": "B",
+          "direction": "informational"
+        },
+        {
+          "name": "expected_counter",
+          "value": 30,
+          "unit": "count",
+          "direction": "informational"
+        },
+        {
+          "name": "persisted_counter",
+          "value": 30,
+          "unit": "count",
+          "direction": "informational"
+        },
+        {
+          "name": "incorrect_mounts",
+          "value": 0,
+          "unit": "count",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "verified_files_per_pass",
+          "value": 900,
+          "unit": "count",
+          "direction": "informational"
+        }
+      ]
+    },
+    {
+      "suite": "bench-nfs-rwx",
+      "name": "3-writers",
+      "parameters": {
+        "writers": 3,
+        "samples_per_writer": 300,
+        "upload_interval_secs": 30,
+        "fsync": "wal",
+        "commit": "upload"
+      },
+      "metrics": [
+        {
+          "name": "create_p50",
+          "value": 142.8974,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "create_p95",
+          "value": 1082.310492,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "create_p99",
+          "value": 1297.357441,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "create_throughput",
+          "value": 7.080869857309834,
+          "unit": "ops/s",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "write4k_close_p50",
+          "value": 199.531176,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "write4k_close_p95",
+          "value": 1459.783643,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "write4k_close_p99",
+          "value": 1745.241483,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "write4k_close_throughput",
+          "value": 6.482560159210631,
+          "unit": "ops/s",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "write4k_fsync_p50",
+          "value": 241.827284,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "write4k_fsync_p95",
+          "value": 1566.949175,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "write4k_fsync_p99",
+          "value": 1793.457126,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "write4k_fsync_throughput",
+          "value": 4.234105212644193,
+          "unit": "ops/s",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "unmount_and_stop_ms",
+          "value": 1322.0294519999243,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "post_stop_sync_ms",
+          "value": 140.63743399992745,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "pending_upload_bytes",
+          "value": 0,
+          "unit": "B",
+          "direction": "informational"
+        },
+        {
+          "name": "expected_counter",
+          "value": 90,
+          "unit": "count",
+          "direction": "informational"
+        },
+        {
+          "name": "persisted_counter",
+          "value": 76,
+          "unit": "count",
+          "direction": "informational"
+        },
+        {
+          "name": "incorrect_mounts",
+          "value": 3,
+          "unit": "count",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "verified_files_per_pass",
+          "value": 2700,
+          "unit": "count",
+          "direction": "informational"
+        }
+      ]
+    },
+    {
+      "suite": "bench-nfs-rwx",
+      "name": "10-writers",
+      "parameters": {
+        "writers": 10,
+        "samples_per_writer": 300,
+        "upload_interval_secs": 30,
+        "fsync": "wal",
+        "commit": "upload"
+      },
+      "metrics": [
+        {
+          "name": "create_p50",
+          "value": 461.423398,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "create_p95",
+          "value": 2794.609934,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "create_p99",
+          "value": 3398.737174,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "create_throughput",
+          "value": 9.359244348976581,
+          "unit": "ops/s",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "write4k_close_p50",
+          "value": 619.172354,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "write4k_close_p95",
+          "value": 3971.054732,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "write4k_close_p99",
+          "value": 4725.918378,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "write4k_close_throughput",
+          "value": 6.6100657674366134,
+          "unit": "ops/s",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "write4k_fsync_p50",
+          "value": 609.098491,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "write4k_fsync_p95",
+          "value": 3994.007418,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "write4k_fsync_p99",
+          "value": 4871.193616,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "write4k_fsync_throughput",
+          "value": 6.603708856649346,
+          "unit": "ops/s",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "unmount_and_stop_ms",
+          "value": 2015.7603640000161,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "post_stop_sync_ms",
+          "value": 454.48150700030965,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "pending_upload_bytes",
+          "value": 0,
+          "unit": "B",
+          "direction": "informational"
+        },
+        {
+          "name": "expected_counter",
+          "value": 300,
+          "unit": "count",
+          "direction": "informational"
+        },
+        {
+          "name": "persisted_counter",
+          "value": 285,
+          "unit": "count",
+          "direction": "informational"
+        },
+        {
+          "name": "incorrect_mounts",
+          "value": 10,
+          "unit": "count",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "verified_files_per_pass",
+          "value": 9000,
+          "unit": "count",
+          "direction": "informational"
+        }
+      ]
+    }
+  ],
+  "notes": "Start the respective daemon per docs/operating.md and run from the candidate checkout. Diagnostic wrapper around scripts/bench-nfs-rwx.py --cladefs --wal --writers N --samples 300. One client kernel, separate mounts, loopback TCP. The wrapper records lock mismatches before and after re-export and returns failure after collecting timings. Payload failures abort the trial. Both daemons use the same candidate harness."
+}
