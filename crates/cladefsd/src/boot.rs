@@ -85,10 +85,6 @@ pub(super) async fn boot_embedded_with_vars(
     // Apply all host-wide memory and upload settings BEFORE opening the bucket or starting any
     // background thread (e.g. the stats thread started by `daemon_bucket_on`) so nothing can
     // observe or lock default values before config is applied (board 5390).
-    if let Some(upload_mem) = config.bucket.upload_memory {
-        cladefs_core::bucket::set_upload_memory_on(&daemon.host, upload_mem.bytes())
-            .map_err(anyhow::Error::msg)?;
-    }
     if let Some(secs) = config.bucket.upload_interval_secs {
         // Once initialized, keep the first registration.
         let _ = daemon.default_upload_interval.set(Duration::from_secs(secs));
@@ -97,12 +93,12 @@ pub(super) async fn boot_embedded_with_vars(
         // Once initialized, keep the first registration.
         let _ = daemon.disk_private_bytes.set(disk_private.bytes());
     }
-    let governed = if let Some(memory) = config.memory.bytes {
+    let (memory, governed) = if let Some(memory) = config.memory.bytes {
         cladefs_core::pages::configure_on(
             &daemon.host,
             cladefs_core::pages::Config::with_memory(memory.bytes()),
         )?;
-        false
+        (memory.bytes(), false)
     } else {
         anyhow::ensure!(!cfg!(madsim), "a simulated host is given its memory");
         let memory = crate::governor::memory_bytes().map_err(anyhow::Error::msg)?;
@@ -110,8 +106,20 @@ pub(super) async fn boot_embedded_with_vars(
             &daemon.host,
             cladefs_core::pages::Config::with_memory(memory),
         )?;
-        true
+        (memory, true)
     };
+    if let Some(upload_mem) = config.bucket.upload_memory {
+        cladefs_core::bucket::set_upload_memory_on(&daemon.host, upload_mem.bytes())
+            .map_err(anyhow::Error::msg)?;
+    } else {
+        // Clamp physical host RAM to cgroup v2 `memory.max` when governed so non-evictable upload
+        // buffers stay proportional to the container/slice limit (board 17253).
+        let effective_memory = if governed { crate::governor::limit(memory) } else { memory };
+        cladefs_core::bucket::set_default_upload_memory_on(
+            &daemon.host,
+            local_cell::upload::default_upload_memory_for(effective_memory),
+        );
+    }
 
     // cladefs: load and validate the home bucket's storage-version ratchet (`formats`, doc-28)
     // and its bucket-registry KMS pin (board 15645) before opening disks, ephemeral state, peers,

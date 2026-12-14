@@ -452,9 +452,8 @@ pub async fn read<B: Bucket>(
 
 /// Upper bounds for host-wide object-storage upload PUT duration histograms, in seconds
 /// (board 17254).
-pub const UPLOAD_PUT_DURATION_BOUNDS_SECS: [f64; 14] = [
-    0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0,
-];
+pub const UPLOAD_PUT_DURATION_BOUNDS_SECS: [f64; 14] =
+    [0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0];
 
 /// Upper bounds for host-wide object-storage upload PUT payload size histograms, in bytes
 /// (4 KiB through 128 MiB; board 17254).
@@ -624,6 +623,33 @@ pub struct Slot {
     budget: Option<Arc<Budget>>,
     bytes: u64,
     priority: Priority,
+}
+
+impl Slot {
+    /// Bytes currently charged to the owning [`Budget`] by this slot.
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Reduces the byte charge held by this slot to `new_bytes` (no-op if `new_bytes >= self.bytes`),
+    /// immediately releasing the freed headroom to waiting requests in the [`Budget`] (board 17253).
+    pub fn shrink(&mut self, new_bytes: u64) {
+        if new_bytes >= self.bytes {
+            return;
+        }
+        let Some(budget) = self.budget.as_ref() else {
+            return;
+        };
+        let delta = self.bytes - new_bytes;
+        let mut queues = budget.queues.lock().unwrap();
+        queues.bytes -= delta;
+        match self.priority {
+            Priority::Demand => queues.demand_bytes -= delta,
+            Priority::Ahead => queues.ahead_bytes -= delta,
+        }
+        self.bytes = new_bytes;
+        budget.admit(&mut queues);
+    }
 }
 
 impl Drop for Slot {
@@ -5364,5 +5390,47 @@ mod tests {
         let bstats = budget.stats();
         assert_eq!(bstats.wait_events_demand, 1);
         assert!(bstats.wait_ns_demand >= Duration::from_millis(1).as_nanos() as u64);
+    }
+
+    /// Board 17253: shrinking a granted upload slot after temporary framing/repack buffers are
+    /// dropped immediately wakes queued waiters and keeps byte/stat accounting exact.
+    #[test]
+    fn slot_shrink_wakes_waiters_and_preserves_accounting() {
+        let budget = Budget::new(Limits { requests: 8, bytes: 100 });
+        let (_, first_fut) = budget.enter(Priority::Demand, 98);
+        let mut first = first_fut.now_or_never().expect("first fits immediately");
+        assert_eq!(first.bytes(), 98);
+        assert_eq!(budget.held(), (98, 98));
+
+        let (_, second_fut) = budget.enter(Priority::Demand, 30);
+        let (_, third_fut) = budget.enter(Priority::Demand, 30);
+        let mut second_fut = std::pin::pin!(second_fut);
+        let mut third_fut = std::pin::pin!(third_fut);
+        assert!(second_fut.as_mut().now_or_never().is_none(), "second must wait while 98/100 held");
+        assert!(third_fut.as_mut().now_or_never().is_none(), "third must wait while 98/100 held");
+
+        // Growing via `shrink` is a no-op.
+        first.shrink(120);
+        assert_eq!(first.bytes(), 98);
+        assert_eq!(budget.held(), (98, 98));
+
+        // Shrinking from 98 to 20 frees 78 bytes, admitting both 30-byte waiters (total 80 <= 100).
+        first.shrink(20);
+        assert_eq!(first.bytes(), 20);
+        let second = second_fut.now_or_never().expect("second admitted immediately on shrink");
+        let third = third_fut.now_or_never().expect("third admitted immediately on shrink");
+        assert_eq!(budget.held(), (80, 98));
+        let stats = budget.stats();
+        assert_eq!(stats.in_flight_demand, 3);
+        assert_eq!(stats.in_flight_demand_bytes, 80);
+        assert_eq!(stats.waiting_demand, 0);
+
+        drop(first);
+        drop(second);
+        drop(third);
+        assert_eq!(budget.held(), (0, 98));
+        let stats = budget.stats();
+        assert_eq!(stats.in_flight_demand, 0);
+        assert_eq!(stats.in_flight_demand_bytes, 0);
     }
 }

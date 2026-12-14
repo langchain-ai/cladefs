@@ -1545,6 +1545,14 @@ pub fn set_upload_memory_on(host: &crate::Host, bytes: u64) -> Result<(), String
     }
 }
 
+/// Sets the default upload memory budget on `host` (scaled to host RAM at daemon boot, board
+/// 17253) only if no explicit `[bucket].upload_memory` or test override has already initialized it.
+pub fn set_default_upload_memory_on(host: &crate::Host, bytes: u64) {
+    let clamped = bytes.max(crate::OpenCell::MAX_EXTENT);
+    // An existing explicit upload_memory override (or already-opened cell) takes precedence.
+    let _ = host.bucket_state().upload_memory.set(clamped);
+}
+
 /// cladefs: has the host's uploads hold at most `bytes` of the objects they upload at once
 /// (TASK-317): cladefsd's `CLADEFSD_UPLOAD_MEMORY`. However far behind the bucket its open cells
 /// fall, what waits for it is on the host's disk, their write-ahead logs, and what of it is in
@@ -2502,8 +2510,9 @@ mod tests {
             max_lag_bytes: 4096,
             ..Default::default()
         };
-        let open =
-            Arc::new(kept_in(dir.path().join("cell"), (1 << 30, None), &bucket, options).await.unwrap());
+        let open = Arc::new(
+            kept_in(dir.path().join("cell"), (1 << 30, None), &bucket, options).await.unwrap(),
+        );
 
         // Seed the first commit before black-holing the bucket.
         write(&open, 1, &pattern(1, BLOCK)).await;

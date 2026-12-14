@@ -138,8 +138,23 @@ fn logged(mirrored: Result<Option<Mirrored>, bucket_cell::Error>, parent: CellId
     }
 }
 
-/// The most bytes of objects a host's uploads hold at once: its budget's ([`Runtime::uploads`]).
+/// Minimum / baseline bytes of objects a host's uploads hold at once: its budget's
+/// ([`Runtime::uploads`]).
 pub const UPLOAD_BYTES: u64 = 512 << 20;
+
+/// Maximum automatic default upload memory budget on large hosts when `[bucket].upload_memory` is
+/// not explicitly configured (board 17253): 4 GiB lets a 128–768 GiB host keep tens of large
+/// segments uploading concurrently while staying <= 0.5–3% of host RAM under the single memory
+/// budget.
+pub const MAX_DEFAULT_UPLOAD_BYTES: u64 = 4 << 30;
+
+/// Computes the default host-wide upload memory budget from available host/daemon memory
+/// (board 17253): `host_memory / 32`, clamped to [`UPLOAD_BYTES`]..=[`MAX_DEFAULT_UPLOAD_BYTES`].
+/// Preserves the legacy 512 MiB default on hosts <= 16 GiB RAM (and small-RAM tests) while scaling
+/// up to 4 GiB on 128+ GiB hosts.
+pub fn default_upload_memory_for(host_memory: u64) -> u64 {
+    (host_memory / 32).clamp(UPLOAD_BYTES, MAX_DEFAULT_UPLOAD_BYTES)
+}
 
 /// A step of the uploader's, which the failpoint of its name fails (the `fail` crate's): the
 /// function it is in returns a [`Failure`] there, or whatever a test set the failpoint to do
@@ -325,7 +340,7 @@ fn built_bucket_runtime_on(host: &crate::Host) -> Result<&BuiltRuntime, Failure>
         // TASK-685.1: madsim's runtime starts no threads of its own.
         #[cfg(not(madsim))]
         building
-            .max_blocking_threads(crate::host::FLUSH_TURNS)
+            .max_blocking_threads(crate::host::FLUSH_TURNS.max(threads.saturating_mul(2)))
             .on_thread_start(crate::shared::prepare_thread);
         #[cfg(all(not(madsim), any(test, feature = "testing")))]
         let parked_workers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1568,6 +1583,23 @@ impl Drop for RunningUploader {
         }
         self.stop.say();
         fail::fail_point!("upload::stopped");
+    }
+}
+
+/// Upgrades `stop_token` to a strong `Arc<RunningUploader>` for the duration of an offloaded
+/// `Body::read` closure so `Stopped` / `Uploader::close` / `DirHold` release cannot complete while
+/// a detached `spawn_blocking` thread is still reading local cell files or seeding `part-cache`
+/// (board 17253). Stored as `Weak` inside `Body` so unread queued bodies never form a reference
+/// cycle with `Writer::pending`.
+fn hold_running_for_body(
+    stop_token: &Option<std::sync::Weak<RunningUploader>>,
+) -> std::io::Result<Option<Arc<RunningUploader>>> {
+    match stop_token {
+        Some(weak) => match weak.upgrade() {
+            Some(running) => Ok(Some(running)),
+            None => Err(std::io::Error::other("the uploader stopped")),
+        },
+        None => Ok(None),
     }
 }
 
@@ -3364,6 +3396,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         let writer = self.writer.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
         if let Some(writer) = writer {
             writer.abandon_first();
+            writer.drain_blocking_reads().await;
         }
         if let Some((abort, gone)) = settling {
             abort.abort();
@@ -5870,6 +5903,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                             own_keys.len(),
                         )));
                     }
+                    let stop_token = self.stop_token.get().cloned();
                     let (own, size) = blocking(|| -> Result<_, Failure> {
                         let own = closed
                             .own
@@ -5877,7 +5911,11 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                             .zip(own_keys)
                             .map(|(own, key)| {
                                 let reader = own.clone();
-                                let body = Body::new(own.size, move || blocking(|| reader.bytes()));
+                                let stop_token = stop_token.clone();
+                                let body = Body::new(own.size, move || {
+                                    let _running = hold_running_for_body(&stop_token)?;
+                                    blocking(|| reader.bytes())
+                                });
                                 Ok((key, body))
                             })
                             .collect::<Result<_, Failure>>()?;
@@ -5891,6 +5929,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     let seed_cache = if need_seed { cache.clone() } else { None };
                     let closed = Arc::new(closed);
                     let body = Body::new(size, move || {
+                        let _running = hold_running_for_body(&stop_token)?;
                         blocking(|| {
                             let bytes = closed.bytes()?;
                             if let Some(cache) = &seed_cache
@@ -5980,6 +6019,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     let secret = Arc::clone(&enc_secret);
                     let seed_cache = cache.clone();
                     let format = framing.format;
+                    let stop_token = self.stop_token.get().cloned();
                     // Reserve full peak RAM without pre-budget allocation (H5):
                     // - allocation-free upper bound on `Footer::encode` (256B fixed headers/lens +
                     //   exact per-entry bincode bounds) × 4 for concurrent footer clone, serialized
@@ -6010,6 +6050,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                         .saturating_add(part_working)
                         .saturating_add(64 << 10);
                     Body::new(budget_len, move || {
+                        let _running = hold_running_for_body(&stop_token)?;
                         blocking(|| {
                             let ring_view = ring.of(cell_id.id);
                             let mut seg_parts: Vec<Option<extent_frame::Parts>> =
@@ -6192,12 +6233,17 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 }
                 let own_locs: Vec<(extent_device::ExtentId, extent_frame::segment::Location)> =
                     footer.own(paths).collect();
+                let own_stop_token = self.stop_token.get().cloned();
                 let own_bodies: Vec<(String, Body)> = own_locs
                     .iter()
                     .zip(surviving_own_readers)
                     .map(|((_, loc), reader)| {
                         let size = reader.size;
-                        let body = Body::new(size, move || blocking(|| reader.bytes()));
+                        let stop_token = own_stop_token.clone();
+                        let body = Body::new(size, move || {
+                            let _running = hold_running_for_body(&stop_token)?;
+                            blocking(|| reader.bytes())
+                        });
                         (loc.key.to_string(), body)
                     })
                     .collect();
@@ -6237,7 +6283,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             segments.push(Uploading { segment, spec, tag, continues });
         }
         let took = !segments.is_empty();
-        in_flight.upload(writer, segments);
+        in_flight.upload(writer, &self.spawn, &self.stop_token, segments);
         Ok(Gathered {
             took,
             data,
@@ -6771,16 +6817,61 @@ impl InFlight {
     fn new(next_bucket_segment: u64) -> Self {
         Self { next_bucket_segment, ..Self::default() }
     }
-    /// Uploads `segments`, which `writer` took, after those uploading.
+    /// Uploads `segments`, which `writer` took, after those uploading, spawning each upload on
+    /// `spawn` so per-segment disk reads, repacking, and HTTP PUTs run concurrently without
+    /// serializing inside the single uploader coordinator task (board 17253).
     fn upload<B: bucket_cell::Bucket>(
         &mut self,
         writer: &Arc<Writer<B>>,
+        spawn: &Spawn,
+        stop_token: &std::sync::OnceLock<std::sync::Weak<RunningUploader>>,
         segments: Vec<Uploading>,
     ) {
+        struct AbortOnDrop(futures::future::AbortHandle);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
         for uploading in segments {
-            let (writer, segment) = (writer.clone(), uploading.segment);
-            self.uploads
-                .push(async move { writer.upload(segment).await.map(|()| segment) }.boxed());
+            let (writer, writer_drain, segment) =
+                (writer.clone(), writer.clone(), uploading.segment);
+            let (tx, rx) = futures::channel::oneshot::channel();
+            let (abort, reg) = futures::future::AbortHandle::new_pair();
+            let child_token = stop_token.get().and_then(std::sync::Weak::upgrade);
+            spawn(
+                ChildGuard {
+                    future: async move {
+                        let work = futures::future::Abortable::new(
+                            async move { writer.upload(segment).await.map(|()| segment) },
+                            reg,
+                        );
+                        if let Ok(result) = work.await {
+                            // Receiver drops only when `InFlight` is dropped on cancellation/stop.
+                            let _ = tx.send(result);
+                        } else {
+                            // Wait for any detached `spawn_blocking` body read to finish and drop
+                            // its `Body` (DiskFile/Cached/PartCache), buffer, and `fetch::Slot`
+                            // before releasing `ChildGuard._running` (`RunningUploader` /
+                            // `Stopped` / `DirHold`; board 17253).
+                            writer_drain.drain_blocking_reads().await;
+                        }
+                    }
+                    .boxed(),
+                    _running: child_token,
+                }
+                .boxed(),
+            );
+            let abort = AbortOnDrop(abort);
+            self.uploads.push(
+                async move {
+                    let _abort = abort;
+                    rx.await.unwrap_or_else(|_| {
+                        Err(bucket_cell::Error::Read("segment upload task cancelled".to_owned()))
+                    })
+                }
+                .boxed(),
+            );
             self.segments.push_back(uploading);
         }
     }
@@ -6924,5 +7015,104 @@ mod in_flight_window_tests {
             });
         }
         assert_eq!(giant.room(), IN_FLIGHT);
+    }
+
+    #[test]
+    fn default_upload_memory_scales_with_host_ram() {
+        assert_eq!(default_upload_memory_for(4 << 30), UPLOAD_BYTES);
+        assert_eq!(default_upload_memory_for(16 << 30), UPLOAD_BYTES);
+        assert_eq!(default_upload_memory_for(32 << 30), 1 << 30);
+        assert_eq!(default_upload_memory_for(64 << 30), 2 << 30);
+        assert_eq!(default_upload_memory_for(128 << 30), MAX_DEFAULT_UPLOAD_BYTES);
+        assert_eq!(default_upload_memory_for(768 << 30), MAX_DEFAULT_UPLOAD_BYTES);
+    }
+
+    /// Board 17253: `InFlight` spawns each segment upload on the multi-thread runtime and
+    /// `Writer::read_body_for_upload` offloads blocking reads, keeping many segment PUTs in flight
+    /// concurrently over real HTTP S3 connections instead of serializing behind one task.
+    #[cfg(all(not(madsim), not(feature = "shuttle")))]
+    #[test]
+    fn uploader_keeps_many_segment_puts_in_flight_concurrently() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let server = bucket_cell::s3_server::S3Server::start(None);
+            let bucket = Arc::new(RoutedBucket::unrouted(server.bucket("conc")));
+            let cell_id = bucket_cell::layout::test_cell(42);
+            lifecycle::create(&*bucket, cell_id, 1).await.unwrap();
+            let dir = crate::MemDir::new();
+            let desc = crate::Description { block_size: 4096, capacity: 1 << 30, cell: cell_id };
+            crate::LocalCell::make(&dir, desc, None, None).unwrap();
+            let recovering = crate::LocalCell::recover_unmade(dir).unwrap();
+            let cell_opts = crate::Options {
+                segment_size: 64 << 10,
+                max_extent: 256 << 10,
+                large_extent: 128 << 10,
+                ..crate::Options::default()
+            };
+            let runtime = Runtime {
+                handle: tokio::runtime::Handle::current(),
+                uploads: Budget::new(bucket_cell::fetch::Limits {
+                    requests: 32,
+                    bytes: 64 << 20,
+                }),
+                keys: keys::testing::host(),
+            };
+            let options = Options {
+                upload_closed: false,
+                interval: Duration::from_secs(3600),
+                token: 1,
+                ..Options::default()
+            };
+            let (cell, uploader) =
+                open(recovering, cell_opts, bucket, (1, options), &runtime).await.unwrap();
+
+            // Write 12 incompressible 64 KiB segments (each cut with a version so pre-upload
+            // coalescing keeps them as 12 distinct segment PUTs) while background uploads are
+            // paused, then add 100 ms per-PUT latency on the S3 server and flush all 12 in one
+            // concurrent wave.
+            let mut target = 0;
+            for i in 1..=12u64 {
+                let mut data = vec![0u8; 64 << 10];
+                for (j, byte) in data.iter_mut().enumerate() {
+                    let v = (i.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+                        .wrapping_add((j as u64).wrapping_mul(0x517c_c1b7_2722_0a95));
+                    *byte = (v ^ (v >> 32)) as u8;
+                }
+                let ext = extent_device::ExtentId::new(cell_id.id, i);
+                cell.write(ext, 0, &data).await.unwrap();
+                cell.commit_ordered(None).await.unwrap();
+                target = cell
+                    .commit_version(
+                        extent_frame::segment::NewVersion { id: i, keep_last: None },
+                        false,
+                    )
+                    .await
+                    .unwrap();
+            }
+            cell.flush().await.unwrap();
+            cell.wait_framed().await.unwrap();
+
+            // 100 ms per PUT: serial dispatch of 12 segments takes >= 1,200 ms; parallel dispatch
+            // completes all 12 segment PUTs in ~100-350 ms across >= 6 concurrent TCP connections.
+            server.set_prefix_latency("conc/", Duration::from_millis(100));
+            let started = std::time::Instant::now();
+            uploader.uploaded(target).await.unwrap();
+            let elapsed = started.elapsed();
+            drop(uploader);
+
+            assert!(
+                server.connections() >= 6,
+                "expected >= 6 concurrent HTTP connections for 12-segment wave, got {}",
+                server.connections()
+            );
+            assert!(
+                elapsed < Duration::from_millis(900),
+                "12 concurrent 100 ms segment PUTs took {elapsed:?} (expected parallel wave << 1.2 s)"
+            );
+        });
     }
 }
