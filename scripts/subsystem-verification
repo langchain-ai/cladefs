@@ -58,6 +58,8 @@ madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_
 shuttle //crates/cladefs_core:cladefs_core_shuttle_test cladefs_core/src/dax/shuttle_tests.rs faults_wait_for_the_pager_randomly
   dax.rs dax/failures.rs dax/hvf.rs dax/hvf/ram.rs dax/shuttle_tests.rs dax/uffd.rs
   dax/uffd/shuttle_tests.rs
+shuttle //crates/cladefs_core:cladefs_core_shuttle_test cladefs_core/src/dax/tracker/shuttle_tests.rs demand_fault_publication_races_revocation_random
+  dax/tracker.rs dax/tracker/shuttle_tests.rs
 
 crate cladefs_fs production
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_hosts_and_one_takes_the_others_cell
@@ -113,6 +115,10 @@ hostile //crates/cladefsd:cladefsd_test cladefsd/src/tests/hostile.rs a_compromi
   memory_backend.rs memory_backend/handler.rs memory_backend/pagemap.rs
   memory_backend/peer.rs memory_backend/uffd.rs memory_backend/window.rs server.rs
   server/stream.rs
+hostile //crates/cladefsd:cladefsd_test cladefsd/src/memory_backend/handler_tests.rs vq_commit_decoders_reject_hostile_chains_and_overflows
+  memory_backend/handler_tests.rs
+shuttle //crates/cladefsd:cladefsd_shuttle_test cladefsd/src/memory_backend/shuttle_tests.rs vq_fast_path_commit_races_revoke_pause_and_reclaim_protect
+  memory_backend/shuttle_tests.rs
 shuttle //crates/cladefsd:cladefsd_shuttle_test cladefsd/src/cells.rs exclusive_operations_and_fork_openers_cannot_overlap
   cells.rs
 shuttle //crates/cladefsd:cladefsd_shuttle_test cladefsd/src/export.rs a_waiting_export_cannot_reuse_a_slot_removed_during_stop

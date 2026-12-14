@@ -93,7 +93,7 @@ pub fn write(state: &State, off: u64, value: u8) {
     // SAFETY: one VM thread, just faulted in, no concurrent revocation.
     unsafe {
         ptr::write_bytes(
-            state.base_ptr.add((state.phys_base + off) as usize),
+            state.tracker.page_ops().base_ptr.add((state.phys_base + off) as usize),
             value,
             PAGE as usize,
         );
