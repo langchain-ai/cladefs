@@ -12,6 +12,7 @@ formats_macros.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+fuzz_engine.workspace = true
 tempfile.workspace = true
 
 [lints]

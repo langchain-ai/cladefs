@@ -14,6 +14,7 @@ filegroup(
 _SPECS = [
     "bucket",
     "buckets",
+    "dax-revocation",
     "ephemeral",
     "part-slabs",
     "placed-parts",

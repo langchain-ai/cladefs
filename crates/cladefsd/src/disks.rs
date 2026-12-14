@@ -459,32 +459,6 @@ impl DiskPool {
         self.pick_disk()
     }
 
-    /// Picks a scratch disk for a temporary WAL drainer staging directory (immediately deleted
-    /// after draining to cold storage): prefers [`Self::pick_disk_preferring`], falling back to
-    /// any online non-`ReadOnly` disk with spare space if every disk on the host is in `Drain`.
-    pub(crate) fn pick_disk_for_drain(
-        &self,
-        preferred_id: Option<&str>,
-    ) -> Result<Arc<ManagedDisk>, Errno> {
-        if let Ok(disk) = self.pick_disk_preferring(preferred_id) {
-            return Ok(disk);
-        }
-        let drain_ok = |d: &Arc<ManagedDisk>| {
-            d.host_disk.health() == bucket_cell::host_disk::DiskHealthState::Online
-                && d.placement() != DiskPlacement::ReadOnly
-                && d.spare() > 0
-        };
-        if let Some(disk) = preferred_id.and_then(|id| self.by_id(id)).filter(drain_ok) {
-            return Ok(disk);
-        }
-        self.disks
-            .iter()
-            .filter(|d| drain_ok(d))
-            .max_by_key(|d| d.spare())
-            .cloned()
-            .ok_or(Errno::ENOSPC)
-    }
-
     /// Canonical path where `cell` lives on `disk`: `<disk.cells_dir>/<TENANT_PADDED>/<CELL_PADDED>`.
     pub(crate) fn cell_path(disk: &ManagedDisk, cell: CellId) -> PathBuf {
         disk.cells_dir

@@ -88,7 +88,7 @@ if part clippy; then
                 //crates/libmachine-firecracker:libmachine_firecracker_test_unsigned \
                 //crates/machined:machined_unit_test_unsigned
             # The madsim build's (doc-24, board 5652): .rmeta-only clippy under --cfg=madsim.
-            bazel build --keep_going --config=madsim-clippy //:madsim_tests
+            bazel build --keep_going --config=madsim-clippy //:madsim_tests //:madsim_fuzz_tests
         )
     fi
 fi
@@ -125,6 +125,24 @@ if part sim; then
     source "$root/scripts/lib/bazel-test.sh"
     bazel_check_test_args "scripts/test.sh (sim)" "$@"
     (cd "$root" && bazel test --keep_going --config=sim //crates/local_cell:local_cell_sim_test)
+fi
+# Bazel-native coverage-guided fuzzing (LLVM SanCov 8-bit counters + CmpLog on stable rustc).
+if part fuzz; then
+    source "$root/scripts/lib/bazel-test.sh"
+    bazel_check_test_args "scripts/test.sh (fuzz)" "$@"
+    fuzz_env_args=()
+    for var in CLADEFS_FUZZ_SECS CLADEFS_FUZZ_ITERS CLADEFS_FUZZ_SEED CLADEFS_FUZZ_CORPUS_DIR CLADEFS_FUZZ_ARTIFACT_DIR; do
+        if [[ -n ${!var:-} ]]; then
+            fuzz_env_args+=(--test_env="$var=${!var}")
+        fi
+    done
+    (
+        cd "$root"
+        bazel test --keep_going --config=fuzz \
+            ${fuzz_env_args[@]+"${fuzz_env_args[@]}"} //:fuzz_tests
+        bazel test --keep_going --config=madsim-fuzz \
+            ${fuzz_env_args[@]+"${fuzz_env_args[@]}"} //:madsim_fuzz_tests
+    )
 fi
 # The Cloudflare Worker collector (workers/cladefs-gc, board 14524): gc_wasm built for wasm32 via
 # Bazel (hermetic wasm-bindgen at Cargo.lock's version), binding types generated, type-checked,
@@ -240,9 +258,9 @@ if part go; then
     unformatted=$(gofmt -l "$root/go")
     [[ -z $unformatted ]] || { echo "not gofmt'd: $unformatted" >&2; exit 1; }
     if [[ $(uname) == Linux ]]; then
-        (cd "$root" && bazel test --keep_going //go/cladefsd/v1:cladefsdv1_test //go/cladefsd/v1:daemon_test)
+        (cd "$root" && bazel test --keep_going //go/cladefsd/v1:cladefsdv1_test //go/cladefsd/v1:cladefsdv1_fuzz_test //go/cladefsd/v1:daemon_test //go/cas/v1:casv1_fuzz_test //go/machined/v1:machinedv1_fuzz_test)
     else
-        (cd "$root" && bazel test --keep_going //go/cladefsd/v1:cladefsdv1_test)
+        (cd "$root" && bazel test --keep_going //go/cladefsd/v1:cladefsdv1_test //go/cladefsd/v1:cladefsdv1_fuzz_test //go/cas/v1:casv1_fuzz_test //go/machined/v1:machinedv1_fuzz_test)
     fi
 fi
 # The guest tests' own tests, the host's half and the guest's: built and tested via Bazel on Linux
@@ -342,12 +360,12 @@ if part firecracker; then
                 CLADEFSD_BUCKET=memory:///vmm CLADEFSD_TOKEN=1 \
                     bazel_run_filtered_tests --sequential '.' //vendor:vmm_test
             else
+                # Exercise pmem slot teardown and restore address checks alongside PCI.
+                kvm_regex='(transport::pci::|device_manager::(pci_mngr|persist)::|pmem::|builder::tests::test_(pmem_|restore_rejects_pmem))'
                 tap=/sys/class/net/hostname/owner
                 if (( EUID != 0 )) && ! [[ -r $tap && $(< "$tap") == "$EUID" ]]; then
-                    kvm_regex='^(?!.*::test_device_manager_persistence$).*(transport::pci::|device_manager::(pci_mngr|persist)::)'
+                    kvm_regex='^(?!.*::test_device_manager_persistence$).*'"$kvm_regex"
                     echo "scripts/test.sh: the VMM's persistence tests open the tap device hostname, which needs root or one of this user's (ip tuntap add dev hostname mode tap user $(id -un)), and are left out" >&2
-                else
-                    kvm_regex='(transport::pci::|device_manager::(pci_mngr|persist)::)'
                 fi
                 bazel_run_filtered_tests --sequential "$kvm_regex" //vendor:vmm_test
             fi

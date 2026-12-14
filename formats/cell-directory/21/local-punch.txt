@@ -1,0 +1,13 @@
+LocalPunchTail {
+    punched_through_commit: 12,
+    punched_extents: {
+        ExtentId {
+            cell: 7,
+            sequence: 3,
+        },
+        ExtentId {
+            cell: 7,
+            sequence: 9,
+        },
+    },
+}

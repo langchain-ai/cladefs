@@ -143,6 +143,9 @@ func locateBundledUnkernelArtifacts() throws -> (kernel: String, lisafsd: String
     var kernelPath: String?
     var lisafsdPath: String?
     for b in candidates {
+        if kernelPath == nil, let p = b.path(forResource: "unkernel-fs-hardened", ofType: nil) {
+            kernelPath = p
+        }
         if kernelPath == nil, let p = b.path(forResource: "unkernel", ofType: "wasm") {
             kernelPath = p
         }
@@ -154,7 +157,7 @@ func locateBundledUnkernelArtifacts() throws -> (kernel: String, lisafsd: String
         throw NSError(
             domain: NSPOSIXErrorDomain,
             code: Int(ENOENT),
-            userInfo: [NSLocalizedDescriptionKey: "Missing bundled unkernel.wasm or cladefs-lisafsd in CladeFS.app"]
+            userInfo: [NSLocalizedDescriptionKey: "Missing bundled unkernel-fs-hardened/unkernel.wasm or cladefs-lisafsd in CladeFS.app"]
         )
     }
     let cacheDir = realUserHomeDirectory()

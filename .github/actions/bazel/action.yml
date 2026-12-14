@@ -5,18 +5,23 @@
 # Installs pinned Bazelisk v1.30.0 (verified by SHA-256) and configures persistent Bazel
 # repository + disk caches via ~/.bazelrc for CI jobs.
 #
-# Cache layout (v2):
-# - Repository + Bazelisk cache (`bazel-repo-v2-*`) is shared per (OS, arch, repo-group) and
-#   excludes `.bazelrc` from its key so flag tweaks stay warm. Separate groups (`workspace`,
-#   `musl`, `firecracker`, `go`, `guest`) isolate distinct dependency universes while falling back
-#   to `workspace` on cold start. On Linux, only `clippy-extra` saves the shared `workspace` repo
-#   cache (it builds shuttle, loom, libmachine*, machined, and `--config=madsim-clippy //:madsim_tests`,
-#   covering the complete workspace + madsim + shuttle + bazel_lib superset on every Rust/Bazel PR
-#   and main push); other Linux `workspace` jobs restore read-only so faster subsets (`clippy-core`,
-#   `unit-*`) cannot lock out madsim/shuttle crates. `--repo_contents_cache=` disables Bazel 9's
-#   multi-GiB unpacked `contents/` directory so only compact compressed archives are cached.
+# Cache layout (v3 repo / v2 disk):
+# - Repository + Bazelisk cache (`bazel-repo-v3-*`, falling back to `v2`) is shared per
+#   (OS, arch, repo-group) and excludes `.bazelrc` from its key so flag tweaks stay warm.
+#   `BAZELISK_HOME` is pinned to `~/.cache/bazelisk` (seeded from `$XDG_CACHE_HOME/bazelisk`
+#   when pre-warmed in a Hotbed base) so Bazelisk does not miss the cache on Hotbed CI
+#   (`XDG_CACHE_HOME=/work/.hotbed/cache`) or macOS (`~/Library/Caches`). Separate groups
+#   (`workspace`, `musl`, `firecracker`, `go`, `guest`) isolate distinct dependency universes while
+#   falling back to `workspace` on cold start. On Linux, only `clippy-extra` saves the shared
+#   `workspace` repo cache (it builds shuttle, loom, libmachine*, machined, and
+#   `--config=madsim-clippy //:madsim_tests`, covering the complete workspace + madsim + shuttle +
+#   bazel_lib superset on every Rust/Bazel PR and main push); other Linux `workspace` jobs restore
+#   read-only so faster subsets (`clippy-core`, `unit-*`) cannot lock out madsim/shuttle crates.
+#   `--repo_contents_cache=` disables Bazel 9's multi-GiB unpacked `contents/` directory so only
+#   compact compressed archives are cached.
 # - Disk cache (`bazel-disk-v2-*`) is scoped strictly to `inputs.cache-key` (no cross-job fallback
-#   that would restore 3 GiB of musl outputs into a glibc madsim job and snowball cache size).
+#   that would restore 3 GiB of musl outputs into a glibc madsim job and snowball cache size), and
+#   is skipped automatically when a worker-level `--remote_cache` is already active (Hotbed CI).
 # - `.github/actions/bazel-prune` is registered immediately after the `actions/cache` steps so its
 #   `post` hook prunes `disk` (896 -> 768 MiB uncompressed, ~250-380 MiB compressed) and `repo`
 #   (640 -> 512 MiB) in LIFO order AFTER Bazel finishes and BEFORE `actions/cache` saves. Compared
@@ -58,6 +63,16 @@ runs:
         esac
         echo "repo-group=$repo_group" >> "$GITHUB_OUTPUT"
         echo "save-repo=$save_repo" >> "$GITHUB_OUTPUT"
+        # When Hotbed CI (or a runner) already configured a worker-level --remote_cache, skip the
+        # per-job bazel-disk-v2 R2 tarball restore/save and local --disk_cache duplication.
+        use_disk_cache=true
+        for rc in "$HOME/.bazelrc" /etc/bazel.bazelrc /run/hotbed/reapi/bazelrc; do
+          if [[ -f $rc ]] && grep -Eq '^[[:space:]]*(common|build)[[:space:]]+([^#]*[[:space:]])?--remote_cache(=|[[:space:]])' "$rc"; then
+            use_disk_cache=false
+            break
+          fi
+        done
+        echo "use-disk-cache=$use_disk_cache" >> "$GITHUB_OUTPUT"
     - name: Restore and save Bazel repository and Bazelisk cache
       if: steps.cache-meta.outputs.save-repo == 'true'
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -65,11 +80,13 @@ runs:
         path: |
           ~/.cache/cladefs-bazel/repo
           ~/.cache/bazelisk
-        key: bazel-repo-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache-meta.outputs.repo-group }}-${{ hashFiles('.bazelversion', 'MODULE.bazel', 'MODULE.bazel.lock', 'Cargo.lock', 'go/go.mod', 'vendor/firecracker.lock', 'tools/bazel/**') }}
+        key: bazel-repo-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache-meta.outputs.repo-group }}-${{ hashFiles('.bazelversion', 'MODULE.bazel', 'MODULE.bazel.lock', 'Cargo.lock', 'go/go.mod', 'vendor/firecracker.lock', 'tools/bazel/**') }}
         restore-keys: |
+          bazel-repo-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache-meta.outputs.repo-group }}-
+          bazel-repo-v3-${{ runner.os }}-${{ runner.arch }}-workspace-
+          bazel-repo-v3-${{ runner.os }}-${{ runner.arch }}-
           bazel-repo-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache-meta.outputs.repo-group }}-
           bazel-repo-v2-${{ runner.os }}-${{ runner.arch }}-workspace-
-          bazel-repo-v2-${{ runner.os }}-${{ runner.arch }}-
     - name: Restore Bazel repository and Bazelisk cache (read-only)
       if: steps.cache-meta.outputs.save-repo != 'true'
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -77,12 +94,15 @@ runs:
         path: |
           ~/.cache/cladefs-bazel/repo
           ~/.cache/bazelisk
-        key: bazel-repo-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache-meta.outputs.repo-group }}-${{ hashFiles('.bazelversion', 'MODULE.bazel', 'MODULE.bazel.lock', 'Cargo.lock', 'go/go.mod', 'vendor/firecracker.lock', 'tools/bazel/**') }}
+        key: bazel-repo-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache-meta.outputs.repo-group }}-${{ hashFiles('.bazelversion', 'MODULE.bazel', 'MODULE.bazel.lock', 'Cargo.lock', 'go/go.mod', 'vendor/firecracker.lock', 'tools/bazel/**') }}
         restore-keys: |
+          bazel-repo-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache-meta.outputs.repo-group }}-
+          bazel-repo-v3-${{ runner.os }}-${{ runner.arch }}-workspace-
+          bazel-repo-v3-${{ runner.os }}-${{ runner.arch }}-
           bazel-repo-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache-meta.outputs.repo-group }}-
           bazel-repo-v2-${{ runner.os }}-${{ runner.arch }}-workspace-
-          bazel-repo-v2-${{ runner.os }}-${{ runner.arch }}-
     - name: Restore and save Bazel disk cache
+      if: steps.cache-meta.outputs.use-disk-cache == 'true'
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ~/.cache/cladefs-bazel/disk
@@ -96,13 +116,29 @@ runs:
       run: '"$GITHUB_ACTION_PATH/install-bazelisk.sh"'
     - name: Configure Bazel repository and disk cache
       shell: bash
+      env:
+        USE_DISK_CACHE: ${{ steps.cache-meta.outputs.use-disk-cache }}
       run: |
         set -euo pipefail
-        mkdir -p "$HOME/.cache/cladefs-bazel/repo" "$HOME/.cache/cladefs-bazel/disk"
-        python3 "$GITHUB_ACTION_PATH/prune-disk-cache.py" "$HOME/.cache/cladefs-bazel/disk"
+        # Pin BAZELISK_HOME to the actions/cache path (~/.cache/bazelisk) so Bazelisk does not
+        # follow XDG_CACHE_HOME (/work/.hotbed/cache on Hotbed CI) or ~/Library/Caches (macOS)
+        # and re-download the Bazel binary on every job. If a Hotbed base pre-warmed
+        # $XDG_CACHE_HOME/bazelisk/downloads, seed ~/.cache/bazelisk/downloads from it.
+        if [[ -n ${XDG_CACHE_HOME:-} && "$XDG_CACHE_HOME/bazelisk" != "$HOME/.cache/bazelisk" \
+              && -d "$XDG_CACHE_HOME/bazelisk/downloads" && ! -d "$HOME/.cache/bazelisk/downloads" ]]; then
+          mkdir -p "$HOME/.cache/bazelisk"
+          cp -al "$XDG_CACHE_HOME/bazelisk/downloads" "$HOME/.cache/bazelisk/downloads" 2>/dev/null \
+            || cp -a "$XDG_CACHE_HOME/bazelisk/downloads" "$HOME/.cache/bazelisk/downloads"
+        fi
+        echo "BAZELISK_HOME=$HOME/.cache/bazelisk" >> "$GITHUB_ENV"
+        mkdir -p "$HOME/.cache/cladefs-bazel/repo"
         python3 "$GITHUB_ACTION_PATH/prune-disk-cache.py" --repo-cache "$HOME/.cache/cladefs-bazel/repo"
         cat >> "$HOME/.bazelrc" <<EOF
         common --repository_cache=$HOME/.cache/cladefs-bazel/repo
         common --repo_contents_cache=
-        build --disk_cache=$HOME/.cache/cladefs-bazel/disk
         EOF
+        if [[ $USE_DISK_CACHE == true ]]; then
+          mkdir -p "$HOME/.cache/cladefs-bazel/disk"
+          python3 "$GITHUB_ACTION_PATH/prune-disk-cache.py" "$HOME/.cache/cladefs-bazel/disk"
+          echo "build --disk_cache=$HOME/.cache/cladefs-bazel/disk" >> "$HOME/.bazelrc"
+        fi

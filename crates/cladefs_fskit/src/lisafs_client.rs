@@ -25,7 +25,7 @@ use cladefs_lisafs_guest::wire::{
 };
 use std::io::{Read, Write};
 use std::sync::Arc;
-use unkernel_host::{ShmSlotPool, UnkernelVm};
+use unkernel_host::{ShmBacking, ShmSlotPool};
 
 /// Minimum read/write payload size routed through `kwshm` bulk slots instead of inline vsock.
 ///
@@ -84,7 +84,7 @@ impl<S: Read + Write> LisafsClient<S> {
     /// Fails hard on any error (no silent fallback to inline vsock).
     pub fn init_shm(
         &mut self,
-        vm: Arc<UnkernelVm>,
+        backing: Arc<dyn ShmBacking>,
         slot_size: u32,
         num_slots: u32,
     ) -> FsResult<()> {
@@ -97,7 +97,7 @@ impl<S: Read + Write> LisafsClient<S> {
             return Err(libc::EIO);
         }
         let slot_usize = usize::try_from(resp.slot_size).map_err(|_| libc::EIO)?;
-        let pool = ShmSlotPool::new(vm, resp.export_id, slot_usize, resp.num_slots)
+        let pool = ShmSlotPool::new(backing, resp.export_id, slot_usize, resp.num_slots)
             .map_err(|_| libc::EIO)?;
         self.shm = Some(Arc::new(pool));
         Ok(())

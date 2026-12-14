@@ -333,7 +333,8 @@ pub fn serve_connection<B: RpcBackend>(
     serve_connection_shared(Arc::new(sock_fd), backend, stop)
 }
 
-fn frame_header(bytes: &[u8; SOCK_HEADER_LEN], limit: u32) -> io::Result<SockHeader> {
+/// Decodes and validates an untrusted LISAFS Unix-socket frame header against `limit`.
+pub fn frame_header(bytes: &[u8; SOCK_HEADER_LEN], limit: u32) -> io::Result<SockHeader> {
     let hdr = SockHeader::decode(bytes);
     if hdr.payload_len > limit {
         return Err(io::Error::from_raw_os_error(libc::EMSGSIZE));

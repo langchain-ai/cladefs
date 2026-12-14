@@ -258,7 +258,7 @@ fn check_part_cache_fs(daemon: &Daemon, path: &Path) -> Result<(), Status> {
         control_errno(Errno::EIO)
     })?;
     if let Some(dev) = dir.disk().and_then(|disk| disk.dev())
-        && !cache.has_disk(dev)
+        && !cache.accepts_cell_dev(dev)
     {
         return Err(saying(
             Errno::EXDEV,

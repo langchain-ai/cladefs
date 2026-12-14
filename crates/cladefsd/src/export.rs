@@ -8,10 +8,12 @@
 //! an immutable version (`version != 0`, read-only through a protected reader) —
 //! remotely over TCP (plain TCP by default, or mutual TLS when `tls_dir` is configured).
 //!
-//! Each export runs `unkernel` (Linux 7.3 Wasm64 + `kwemu` JIT) **in-process** over patched V8
-//! (`unkernel_host` + `v8_wasm`), mapping this daemon's sealed tenant slab arenas directly into
-//! V8's `memory64` DAX window (`crate::export_dax::InProcessDaxDisk`) with zero Node.js
-//! subprocesses, zero `.mjs` workers, zero `SCM_RIGHTS` VM sockets, and zero bridge Unix sockets.
+//! Each export spawns the standalone GPL-2.0 `cladefs-unkernel-dax` AOT `wasm2c` subprocess
+//! (`unkernel_host::W2cProcessVm::boot_dax`) over a per-export scoped VM Unix socket (`SCM_RIGHTS`
+//! read-only tenant slab arenas `mmap(MAP_FIXED | MAP_PRIVATE)` into `wasm2c`'s `memory64` DAX
+//! window) with a minimal single-binary PID-1 initrd (`cladefs-9pd --init-xfs` or
+//! `cladefs-nfsd --init-xfs`) — zero V8, zero Node.js, zero BusyBox, and zero GPL-2.0 linkage
+//! into `cladefsd`.
 
 use crate::{Daemon, cells};
 use cladefs_config::{Serve9pConfig, ServeNfsConfig};
@@ -44,6 +46,14 @@ impl Protocol {
         match self {
             Self::NineP => 5640,
             Self::Nfs4 => 2049,
+        }
+    }
+
+    #[cfg_attr(madsim, allow(dead_code, reason = "no real unkernel runtime runs under madsim"))]
+    pub(crate) fn shutdown_vsock_port(self) -> u32 {
+        match self {
+            Self::NineP => 5641,
+            Self::Nfs4 => 2050,
         }
     }
 }
@@ -79,17 +89,23 @@ pub(crate) struct Counters {
 #[cfg_attr(madsim, allow(dead_code, reason = "no real unkernel runtime runs under madsim"))]
 pub(crate) struct Spec {
     pub key: Key,
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "inspected by named-reader export tests; live backend accesses the pinned version via vm_socket"
+        )
+    )]
     pub version: Option<Arc<cladefs_core::read_only::VersionReader>>,
     pub read_only: bool,
     pub listen_addr: String,
-    /// Populated only when [`Backend::needs_vm_socket`] returns `true`.
-    #[cfg_attr(not(test), allow(dead_code, reason = "only used by test VM-socket backend"))]
+    /// Populated when [`Backend::needs_vm_socket`] returns `true`.
     pub vm_socket: Option<PathBuf>,
     pub tls_dir: Option<PathBuf>,
     pub max_connections: u32,
 }
 
-/// Runtime backend that launches and bridges exports (in-process `unkernel_host` or test double).
+/// Runtime backend that launches and bridges exports (out-of-process `cladefs-unkernel-dax` or test double).
 pub(crate) trait Backend: Send + Sync + 'static {
     fn available(&self, protocol: Protocol) -> bool;
     /// Whether `start_now` must bind a per-export VM Unix socket. In-process backends open the
@@ -488,7 +504,7 @@ async fn start_now(
         Some(reader)
     };
 
-    let (runtime_dir, vm_socket) = if version.is_none() && backend.needs_vm_socket() {
+    let (runtime_dir, vm_socket) = if backend.needs_vm_socket() {
         let dir = make_export_dir(key)?;
         let sock = dir.join("vm.sock");
         (Some(dir), Some(sock))
@@ -497,8 +513,23 @@ async fn start_now(
     };
 
     #[cfg(not(madsim))]
-    let vm_guard = if let (Some(sock), true) = (&vm_socket, daemon.disk_pool().is_some()) {
-        match daemon.serve_vm_socket_for_cell(key.0, sock.clone(), None, None).await {
+    let vm_guard = if let Some(sock) = &vm_socket {
+        let bind_res = if let Some(ref reader) = version {
+            daemon.serve_vm_socket_for_version(Arc::clone(reader), sock.clone(), None, None).await
+        } else if daemon.disk_pool().is_some() {
+            daemon
+                .serve_vm_socket_for_cells(
+                    vec![crate::VmCellGrant { cell: key.0, read_only }],
+                    sock.clone(),
+                    None,
+                    None,
+                    None,
+                )
+                .await
+        } else {
+            Err(Errno::ENOTSUP)
+        };
+        match bind_res {
             Ok(guard) => Some(guard),
             Err(errno) => {
                 remove_opt_dir(&runtime_dir);
@@ -586,21 +617,22 @@ fn make_export_dir(key: Key) -> Result<PathBuf, Errno> {
 #[cfg(not(madsim))]
 mod real {
     use super::*;
-    use crate::export_dax::InProcessDaxDisk;
     use std::io::{Read as _, Write as _};
     use std::net::{Shutdown, TcpListener, TcpStream};
     use std::os::fd::AsRawFd as _;
     use std::os::unix::net::UnixStream;
     use std::path::Path;
+    use std::sync::Condvar;
     use std::sync::atomic::{AtomicBool, AtomicI32};
     use std::time::{Duration, Instant};
-    use unkernel_host::{UnkernelVm, VmConfig, VsockStream};
+    use unkernel_host::{CpioBuilder, VsockStream, W2cDaxProcessConfig, W2cProcessVm};
 
-    const START_TIMEOUT: Duration = Duration::from_secs(60);
-    const READY_TIMEOUT: Duration = Duration::from_secs(15);
+    const READY_TIMEOUT: Duration = Duration::from_secs(30);
     const GUEST_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+    const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(15);
     pub(super) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
     const HEALTH_INTERVAL: Duration = Duration::from_secs(2);
+    const MAX_CONSOLE_TAIL: usize = 8192;
 
     /// Serializes client connection admission with non-forced `Stop*` idle checks (review 575
     /// #3691).
@@ -687,7 +719,6 @@ mod real {
         serve_9p: Serve9pConfig,
         serve_nfs: ServeNfsConfig,
         handshake_timeout: Duration,
-        start_timeout: Duration,
         ready_timeout: Duration,
     }
 
@@ -697,7 +728,6 @@ mod real {
                 serve_9p,
                 serve_nfs,
                 handshake_timeout: HANDSHAKE_TIMEOUT,
-                start_timeout: START_TIMEOUT,
                 ready_timeout: READY_TIMEOUT,
             }
         }
@@ -711,12 +741,11 @@ mod real {
             }
         }
 
-        fn start(&self, daemon: &Arc<Daemon>, spec: Spec) -> Result<Box<dyn Export>, Errno> {
-            if !v8_wasm::is_available() {
-                log::error!("cladefsd: in-process V8 is not linked in this build");
-                return Err(Errno::ENOTSUP);
-            }
+        fn needs_vm_socket(&self) -> bool {
+            true
+        }
 
+        fn start(&self, _daemon: &Arc<Daemon>, spec: Spec) -> Result<Box<dyn Export>, Errno> {
             let (section, runtime, guest_bin_path, nfs_threads) = match spec.key.2 {
                 Protocol::NineP => {
                     let bin = self.serve_9p.guest_9pd_bin.clone().ok_or_else(|| {
@@ -734,9 +763,13 @@ mod real {
                 }
             };
 
-            let kernel_path = runtime.kernel.clone().ok_or_else(|| {
-                log::error!("cladefsd: {section}.kernel is required");
+            let helper_path = runtime.kernel.clone().ok_or_else(|| {
+                log::error!("cladefsd: {section}.kernel (cladefs-unkernel-dax binary) is required");
                 Errno::ENOTSUP
+            })?;
+            let vm_socket = spec.vm_socket.clone().ok_or_else(|| {
+                log::error!("cladefsd: missing per-export VM socket for {}", spec.key.0);
+                Errno::EIO
             })?;
 
             let tls_cfg = match &spec.tls_dir {
@@ -747,26 +780,13 @@ mod real {
                 None => None,
             };
 
-            // Bind TCP listener first so invalid bind addresses fail before booting the VM.
+            // Bind TCP listener first so invalid bind addresses fail before spawning the helper.
             let listener = TcpListener::bind(&spec.listen_addr).map_err(|err| {
                 log::warn!("cladefsd: binding export listener {}: {err}", spec.listen_addr);
                 errno_of(&err)
             })?;
             listener.set_nonblocking(true).map_err(|err| errno_of(&err))?;
 
-            // Real host kernel artifact read, outside the simulation.
-            let kernel_bytes = std::fs::read(&kernel_path).map_err(|err| {
-                log::error!("cladefsd: reading {section}.kernel {}: {err}", kernel_path.display());
-                errno_of(&err)
-            })?;
-            let initrd_bytes = match &runtime.initrd {
-                // Real host initrd artifact read, outside the simulation.
-                Some(path) => Some(std::fs::read(path).map_err(|err| {
-                    log::error!("cladefsd: reading {section}.initrd {}: {err}", path.display());
-                    errno_of(&err)
-                })?),
-                None => None,
-            };
             // Real host guest binary read, outside the simulation.
             let guest_bin_bytes = std::fs::read(&guest_bin_path).map_err(|err| {
                 log::error!(
@@ -775,127 +795,82 @@ mod real {
                 );
                 errno_of(&err)
             })?;
+            let initrd = build_export_initrd(&guest_bin_bytes).map_err(|err| {
+                log::error!("cladefsd: building {section} initrd: {err:#}");
+                Errno::EIO
+            })?;
 
-            let disk =
-                InProcessDaxDisk::open(daemon, spec.key.0, spec.read_only, spec.version.clone())?;
-            let mut cfg = VmConfig::new(kernel_bytes);
-            // Export guests run stock Linux 9pd/knfsd and do not need guest-driven Wasm JIT
-            // compilation inside the shared multi-tenant daemon (board 17172).
-            cfg.jit = false;
-            cfg.initrd = initrd_bytes;
-            cfg.cmdline = Some("console=hvc0 rdinit=/init".to_owned());
-            cfg.memory_mib = u64::from(runtime.memory_mib.unwrap_or(512));
-            cfg.dax.push(Box::new(disk));
+            let guest_port = spec.key.2.default_guest_port();
+            let shutdown_port = spec.key.2.shutdown_vsock_port();
+            let ro_flag = if spec.read_only { " --read-only" } else { "" };
+            let (cmdline, ready_needle) = match spec.key.2 {
+                Protocol::NineP => (
+                    format!(
+                        "console=hvc0 rdinit=/init -- --init-xfs /dev/kwdax0 --root /mnt/cell --vsock {guest_port} --shutdown-vsock {shutdown_port}{ro_flag}"
+                    ),
+                    format!("cladefs-9pd: ready vsock:{guest_port}"),
+                ),
+                Protocol::Nfs4 => (
+                    format!(
+                        "console=hvc0 rdinit=/init -- --init-xfs /dev/kwdax0 --root /mnt/cell --port {guest_port} --vsock {guest_port} --shutdown-vsock {shutdown_port} --threads {}{ro_flag}",
+                        nfs_threads.unwrap_or(ServeNfsConfig::DEFAULT_THREADS),
+                    ),
+                    format!("cladefs-nfsd: ready tcp:127.0.0.1:{guest_port}"),
+                ),
+            };
 
-            let vm = Arc::new(UnkernelVm::boot(cfg).map_err(|err| {
-                log::error!("cladefsd: booting in-process unkernel for {}: {err:#}", spec.key.0);
+            let ready = Arc::new(ConsoleReadySignal::new(ready_needle));
+            let mut proc_cfg =
+                W2cDaxProcessConfig::for_vm_socket(helper_path, vm_socket, spec.key.0.to_string());
+            proc_cfg.read_only = spec.read_only;
+            proc_cfg.read_only_cell = spec.key.1 != 0;
+            proc_cfg.initrd = Some(initrd);
+            proc_cfg.cmdline = Some(cmdline);
+            proc_cfg.memory_mib = u64::from(runtime.memory_mib.unwrap_or(256));
+            let ready_sink = Arc::clone(&ready);
+            proc_cfg.console_sink = Some(Arc::new(move |chunk| ready_sink.push(chunk)));
+
+            let vm = Arc::new(W2cProcessVm::boot_dax(proc_cfg).map_err(|err| {
+                log::error!("cladefsd: spawning cladefs-unkernel-dax for {}: {err:#}", spec.key.0);
                 Errno::EIO
             })?);
 
-            let guest_port = spec.key.2.default_guest_port();
-            let guest_pid = match setup_guest(
-                &vm,
-                spec.key.2,
-                spec.read_only,
-                &guest_bin_bytes,
-                guest_port,
-                nfs_threads.unwrap_or(ServeNfsConfig::DEFAULT_THREADS),
-                self.start_timeout,
-                self.ready_timeout,
-            ) {
-                Ok(pid) => pid,
-                Err(err) => {
-                    log::error!(
-                        "cladefsd: in-process unkernel {:?} setup failed for {}: {err:#}",
-                        spec.key.2,
-                        spec.key.0
-                    );
-                    // Undo partial startup while preserving the original error.
-                    let _ = vm.stop(false);
-                    return Err(Errno::EIO);
-                }
-            };
+            if let Err(err) = ready.wait(&vm, self.ready_timeout) {
+                log::error!(
+                    "cladefsd: unkernel {:?} export startup failed for {}: {err:#}",
+                    spec.key.2,
+                    spec.key.0
+                );
+                // Undo partial startup while preserving the original error.
+                let _ = vm.stop();
+                return Err(Errno::EIO);
+            }
 
             let open_vm = Arc::clone(&vm);
-            let protocol = spec.key.2;
             let open_guest: Arc<dyn Fn() -> std::io::Result<VsockStream> + Send + Sync> =
                 Arc::new(move || {
-                    let res = match protocol {
-                        Protocol::NineP => open_vm.connect_vsock(guest_port, GUEST_CONNECT_TIMEOUT),
-                        Protocol::Nfs4 => {
-                            open_vm.connect_guest_tcp(guest_port as u16, GUEST_CONNECT_TIMEOUT)
-                        }
-                    };
-                    res.map_err(|err| std::io::Error::other(format!("{err:#}")))
+                    open_vm
+                        .connect_vsock(guest_port, GUEST_CONNECT_TIMEOUT)
+                        .map_err(|err| std::io::Error::other(format!("{err:#}")))
                 });
 
             let health_vm = Arc::clone(&vm);
-            let probe_errors = Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let protocol = spec.key.2;
             let health_check: Arc<dyn Fn() -> Option<Errno> + Send + Sync> = Arc::new(move || {
-                const MAX_CONSECUTIVE_PROBE_ERRORS: u32 = 5;
                 if let Some(ex) = health_vm.exit_result() {
                     log::error!(
-                        "cladefsd: in-process unkernel {:?} guest exited unexpectedly ({:?}: {})",
+                        "cladefsd: unkernel {:?} helper exited unexpectedly ({:?}: {})",
                         protocol,
                         ex.kind,
                         ex.reason
                     );
-                    return Some(Errno::EIO);
-                }
-                match probe_guest_pid(&health_vm, guest_pid, Duration::from_secs(5)) {
-                    GuestPidState::Alive => {
-                        probe_errors.store(0, Ordering::Relaxed);
-                        None
-                    }
-                    GuestPidState::Dead => {
-                        let log_file = match protocol {
-                            Protocol::NineP => "/tmp/cladefs-9pd.log",
-                            Protocol::Nfs4 => "/tmp/cladefs-nfsd.log",
-                        };
-                        let tail = health_vm
-                            .exec(
-                                "sh",
-                                &["-c", &format!("tail -n 20 {log_file} 2>/dev/null || true")],
-                                None,
-                                Duration::from_secs(2),
-                            )
-                            .map(|o| o.stdout_lossy())
-                            .unwrap_or_default();
-                        log::error!(
-                            "cladefsd: in-process unkernel {:?} helper pid {guest_pid} exited unexpectedly{}",
-                            protocol,
-                            if tail.trim().is_empty() {
-                                String::new()
-                            } else {
-                                format!(":\n{}", tail.trim())
-                            }
-                        );
-                        Some(Errno::EIO)
-                    }
-                    GuestPidState::ProbeError(err) => {
-                        // Distinguish transient kwtty timeouts under heavy single-vCPU load from
-                        // definite helper exit (review 686 #4309).
-                        let count = probe_errors.fetch_add(1, Ordering::Relaxed) + 1;
-                        log::warn!(
-                            "cladefsd: in-process unkernel {:?} health probe for pid {guest_pid} \
-                             failed ({count}/{MAX_CONSECUTIVE_PROBE_ERRORS}): {err:#}",
-                            protocol
-                        );
-                        if count >= MAX_CONSECUTIVE_PROBE_ERRORS {
-                            log::error!(
-                                "cladefsd: in-process unkernel {:?} guest unresponsive after \
-                                 {count} consecutive health probe failures",
-                                protocol
-                            );
-                            Some(Errno::EIO)
-                        } else {
-                            None
-                        }
-                    }
+                    Some(Errno::EIO)
+                } else {
+                    None
                 }
             });
 
-            let runtime = Box::new(InProcessVmRuntime { vm: Arc::clone(&vm), protocol, guest_pid });
+            let runtime = Box::new(SubprocessVmRuntime { vm: Arc::clone(&vm), shutdown_port });
 
             start_live_export(
                 listener,
@@ -911,402 +886,145 @@ mod real {
         }
     }
 
-    #[allow(clippy::too_many_arguments, reason = "guest bootstrap parameters")]
-    fn setup_guest(
-        vm: &UnkernelVm,
-        protocol: Protocol,
-        read_only: bool,
-        guest_bin_bytes: &[u8],
-        guest_port: u32,
-        nfs_threads: u16,
-        start_timeout: Duration,
-        ready_timeout: Duration,
-    ) -> anyhow::Result<u32> {
-        // Mount XFS with `nodev,nosuid` so guest-side special inodes never expose devices or
-        // privileged bits inside the unkernel sandbox (review 575 #3686).
-        let mount_opts = if read_only {
-            "ro,norecovery,dax=always,nodev,nosuid"
-        } else {
-            "dax=always,discard,nodev,nosuid"
-        };
-        exec_checked(
-            vm,
-            "mount cell xfs",
-            "sh",
-            &[
-                "-c",
-                &format!(
-                    "mkdir -p /mnt/cell && mount -t xfs -o {mount_opts} /dev/kwdax0 /mnt/cell"
-                ),
-            ],
-            None,
-            start_timeout,
-        )?;
+    fn build_export_initrd(guest_bin: &[u8]) -> anyhow::Result<Vec<u8>> {
+        let mut cpio = CpioBuilder::with_capacity(guest_bin.len() + 1024);
+        cpio.add_dir("dev", 0o755)?;
+        cpio.add_dir("proc", 0o555)?;
+        cpio.add_dir("sys", 0o555)?;
+        cpio.add_dir("mnt", 0o755)?;
+        cpio.add_dir("mnt/cell", 0o755)?;
+        cpio.add_file("init", 0o755, guest_bin)?;
+        Ok(cpio.finish())
+    }
 
-        let guest_bin_path = match protocol {
-            Protocol::NineP => "/opt/cladefs-export/cladefs-9pd",
-            Protocol::Nfs4 => "/opt/cladefs-export/cladefs-nfsd",
-        };
-        let expected_len = guest_bin_bytes.len();
-        let install_out = exec_checked(
-            vm,
-            "install guest export binary",
-            "sh",
-            &[
-                "-c",
-                &format!(
-                    "mkdir -p /opt/cladefs-export && cat > {guest_bin_path} && chmod 0755 {guest_bin_path} && wc -c < {guest_bin_path}"
-                ),
-            ],
-            Some(guest_bin_bytes),
-            start_timeout,
-        )?;
-        let written_len: usize = install_out.stdout_lossy().trim().parse().map_err(|e| {
-            anyhow::anyhow!(
-                "invalid uploaded size for {guest_bin_path} {:?}: {e}",
-                install_out.stdout_lossy()
-            )
-        })?;
-        if written_len != expected_len {
-            anyhow::bail!(
-                "truncated upload for {guest_bin_path}: wrote {written_len} bytes, expected {expected_len}"
-            );
-        }
+    struct ConsoleReadyState {
+        ready: bool,
+        tail: String,
+    }
 
-        let ro_flag = if read_only { " --read-only" } else { "" };
-        match protocol {
-            Protocol::NineP => {
-                // Ignore SIGHUP and detach stdin so `kwtty`'s pipe-session teardown can never race
-                // with `sh` exiting and kill the freshly forked background server before it boots.
-                let cmd = format!(
-                    "(trap '' HUP; exec {guest_bin_path} --root /mnt/cell --vsock {guest_port}{ro_flag} </dev/null >/tmp/cladefs-9pd.log 2>&1) & echo $!"
-                );
-                let out = exec_checked(
-                    vm,
-                    "start cladefs-9pd",
-                    "sh",
-                    &["-c", &cmd],
-                    None,
-                    start_timeout,
-                )?;
-                let pid: u32 = out.stdout_lossy().trim().parse().map_err(|e| {
-                    anyhow::anyhow!("invalid cladefs-9pd pid {:?}: {e}", out.stdout_lossy())
-                })?;
-                wait_for_9p_ready(vm, guest_port, pid, ready_timeout)?;
-                Ok(pid)
-            }
-            Protocol::Nfs4 => {
-                let cmd = format!(
-                    "(trap '' HUP; exec {guest_bin_path} --root /mnt/cell --port {guest_port} --threads {nfs_threads}{ro_flag} </dev/null >/tmp/cladefs-nfsd.log 2>&1) & echo $!"
-                );
-                let out = exec_checked(
-                    vm,
-                    "start cladefs-nfsd",
-                    "sh",
-                    &["-c", &cmd],
-                    None,
-                    start_timeout,
-                )?;
-                let pid: u32 = out.stdout_lossy().trim().parse().map_err(|e| {
-                    anyhow::anyhow!("invalid cladefs-nfsd pid {:?}: {e}", out.stdout_lossy())
-                })?;
-                wait_for_nfs_ready(vm, guest_port as u16, pid, ready_timeout)?;
-                Ok(pid)
+    struct ConsoleReadySignal {
+        needle: String,
+        state: Mutex<ConsoleReadyState>,
+        cv: Condvar,
+    }
+
+    impl ConsoleReadySignal {
+        fn new(needle: String) -> Self {
+            Self {
+                needle,
+                state: Mutex::new(ConsoleReadyState { ready: false, tail: String::new() }),
+                cv: Condvar::new(),
             }
         }
-    }
 
-    fn exec_checked(
-        vm: &UnkernelVm,
-        label: &str,
-        program: &str,
-        args: &[&str],
-        input: Option<&[u8]>,
-        timeout: Duration,
-    ) -> anyhow::Result<unkernel_host::ExecOutput> {
-        let out = vm.exec(program, args, input, timeout)?;
-        if !out.success() {
-            let detail =
-                if !out.stderr.is_empty() { out.stderr_lossy() } else { out.stdout_lossy() };
-            anyhow::bail!(
-                "{label} failed (exit={:?}, signal={:?}): {}",
-                out.exit_code,
-                out.signal,
-                detail.trim()
-            );
-        }
-        Ok(out)
-    }
-
-    enum GuestPidState {
-        Alive,
-        Dead,
-        ProbeError(anyhow::Error),
-    }
-
-    fn probe_guest_pid(vm: &UnkernelVm, pid: u32, timeout: Duration) -> GuestPidState {
-        match vm.exec("sh", &["-c", &format!("kill -0 {pid} 2>/dev/null")], None, timeout) {
-            Ok(o) if o.success() => GuestPidState::Alive,
-            Ok(_) => GuestPidState::Dead,
-            Err(err) => GuestPidState::ProbeError(err),
-        }
-    }
-
-    fn read_guest_log(vm: &UnkernelVm, path: &str) -> String {
-        let log = vm
-            .exec(
-                "sh",
-                &["-c", &format!("cat {path} 2>/dev/null || true")],
-                None,
-                Duration::from_secs(2),
-            )
-            .map(|o| o.stdout_lossy().trim().to_owned())
-            .unwrap_or_default();
-        if !log.is_empty() {
-            return log;
-        }
-        vm.exec(
-            "sh",
-            &[
-                "-c",
-                "echo '[empty log]'; ls -la /opt/cladefs-export /tmp 2>&1; dmesg | tail -n 10 2>&1 || true",
-            ],
-            None,
-            Duration::from_secs(2),
-        )
-        .map(|o| o.stdout_lossy().trim().to_owned())
-        .unwrap_or_default()
-    }
-
-    fn wait_for_9p_ready(
-        vm: &UnkernelVm,
-        port: u32,
-        pid: u32,
-        timeout: Duration,
-    ) -> anyhow::Result<()> {
-        let deadline = Instant::now() + timeout;
-        let mut last_err = None;
-        let mut attempts = 0u32;
-        while Instant::now() < deadline {
-            if let Some(ex) = vm.exit_result() {
-                anyhow::bail!(
-                    "guest kernel exited before cladefs-9pd ready ({:?}: {})",
-                    ex.kind,
-                    ex.reason
-                );
+        fn push(&self, chunk: &[u8]) {
+            let text = String::from_utf8_lossy(chunk);
+            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            st.tail.push_str(&text);
+            if st.tail.len() > MAX_CONSOLE_TAIL {
+                let mut cut = st.tail.len() - MAX_CONSOLE_TAIL;
+                while !st.tail.is_char_boundary(cut) {
+                    cut += 1;
+                }
+                st.tail.drain(..cut);
             }
-            match vm.connect_vsock(port, Duration::from_secs(1)) {
-                Ok(probe) => {
-                    drop(probe);
+            if !st.ready && st.tail.contains(&self.needle) {
+                st.ready = true;
+                self.cv.notify_all();
+            }
+        }
+
+        fn wait(&self, vm: &W2cProcessVm, timeout: Duration) -> anyhow::Result<()> {
+            let deadline = Instant::now() + timeout;
+            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            loop {
+                if st.ready {
                     return Ok(());
                 }
-                Err(err) => {
-                    last_err = Some(err);
-                    attempts += 1;
-                    if attempts.is_multiple_of(5)
-                        && matches!(
-                            probe_guest_pid(vm, pid, Duration::from_secs(3)),
-                            GuestPidState::Dead
-                        )
-                    {
-                        let log = read_guest_log(vm, "/tmp/cladefs-9pd.log");
-                        anyhow::bail!(
-                            "cladefs-9pd exited prematurely before becoming ready: {log}"
-                        );
-                    }
-                    std::thread::sleep(Duration::from_millis(50));
+                if let Some(ex) = vm.exit_result() {
+                    let tail = st.tail.clone();
+                    drop(st);
+                    anyhow::bail!(
+                        "cladefs-unkernel-dax exited before ready ({:?}: {}): {}",
+                        ex.kind,
+                        ex.reason,
+                        tail.trim()
+                    );
                 }
+                let now = Instant::now();
+                if now >= deadline {
+                    let tail = st.tail.clone();
+                    drop(st);
+                    anyhow::bail!(
+                        "export guest did not report ready within {timeout:?}: {}",
+                        tail.trim()
+                    );
+                }
+                let slice = deadline.saturating_duration_since(now).min(Duration::from_millis(10));
+                let (guard, _) =
+                    self.cv.wait_timeout(st, slice).unwrap_or_else(PoisonError::into_inner);
+                st = guard;
             }
         }
-        let log = read_guest_log(vm, "/tmp/cladefs-9pd.log");
-        anyhow::bail!(
-            "cladefs-9pd did not become ready on vsock:{port} within {timeout:?}{}{}",
-            last_err.map_or(String::new(), |e| format!(" ({e:#})")),
-            if log.is_empty() { String::new() } else { format!(": {log}") }
-        );
     }
 
-    fn wait_for_nfs_ready(
-        vm: &UnkernelVm,
-        port: u16,
-        pid: u32,
-        timeout: Duration,
-    ) -> anyhow::Result<()> {
-        let deadline = Instant::now() + timeout;
-        let mut last_err = None;
-        let mut logged_ready = false;
-        while Instant::now() < deadline {
-            if let Some(ex) = vm.exit_result() {
-                anyhow::bail!(
-                    "guest kernel exited before cladefs-nfsd ready ({:?}: {})",
-                    ex.kind,
-                    ex.reason
-                );
-            }
-            if !logged_ready {
-                let check = vm.exec(
-                    "sh",
-                    &["-c", r#"grep -q "cladefs-nfsd: ready" /tmp/cladefs-nfsd.log 2>/dev/null"#],
-                    None,
-                    Duration::from_secs(2),
-                );
-                if check.is_ok_and(|o| o.success()) {
-                    logged_ready = true;
-                } else if matches!(
-                    probe_guest_pid(vm, pid, Duration::from_secs(3)),
-                    GuestPidState::Dead
-                ) {
-                    let log = read_guest_log(vm, "/tmp/cladefs-nfsd.log");
-                    anyhow::bail!("cladefs-nfsd exited prematurely before becoming ready: {log}");
-                }
-            }
-            if logged_ready {
-                match vm.connect_guest_tcp(port, Duration::from_secs(1)) {
-                    Ok(probe) => {
-                        drop(probe);
-                        return Ok(());
-                    }
-                    Err(err) => {
-                        last_err = Some(err);
-                    }
-                }
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        let log = read_guest_log(vm, "/tmp/cladefs-nfsd.log");
-        anyhow::bail!(
-            "cladefs-nfsd did not become ready on tcp:127.0.0.1:{port} within {timeout:?}{}{}",
-            last_err.map_or(String::new(), |e| format!(" ({e:#})")),
-            if log.is_empty() { String::new() } else { format!(": {log}") }
-        );
+    struct SubprocessVmRuntime {
+        vm: Arc<W2cProcessVm>,
+        shutdown_port: u32,
     }
 
-    fn wait_for_pid_exit(vm: &UnkernelVm, pid: u32, label: &str) -> anyhow::Result<()> {
-        // Poll `kill -0` because `vm.exec` runs in a separate shell that is not the parent of the
-        // background server process (review 575 #3694).
-        let script = format!(
-            "kill -TERM {pid} 2>/dev/null || true; \
-             i=0; while kill -0 {pid} 2>/dev/null; do \
-               if [ \"$i\" -ge 50 ]; then break; fi; \
-               i=$((i + 1)); sleep 0.1; \
-             done; \
-             if kill -0 {pid} 2>/dev/null; then \
-               kill -KILL {pid} 2>/dev/null || true; \
-               j=0; while kill -0 {pid} 2>/dev/null; do \
-                 if [ \"$j\" -ge 20 ]; then echo \"{label} pid {pid} did not exit\" >&2; exit 1; fi; \
-                 j=$((j + 1)); sleep 0.1; \
-               done; \
-             fi"
-        );
-        exec_checked(
-            vm,
-            &format!("stop {label}"),
-            "sh",
-            &["-c", &script],
-            None,
-            Duration::from_secs(15),
-        )?;
-        Ok(())
-    }
-
-    struct InProcessVmRuntime {
-        vm: Arc<UnkernelVm>,
-        protocol: Protocol,
-        guest_pid: u32,
-    }
-
-    impl ExportRuntime for InProcessVmRuntime {
+    impl ExportRuntime for SubprocessVmRuntime {
         fn check_failed(&self) -> Option<Errno> {
             self.vm.exit_result().map(|_| Errno::EIO)
         }
 
-        fn shutdown(&mut self, read_only: bool) -> Result<(), Errno> {
+        fn shutdown(&mut self, _read_only: bool) -> Result<(), Errno> {
             let mut unmount_err: Option<anyhow::Error> = None;
-            let mut clean_unmount = false;
 
             if let Some(ex) = self.vm.exit_result() {
-                // Guest kernel already exited before we could cleanly stop and unmount `/mnt/cell`
-                // (review 587 #3744, review 588 #3749).
                 unmount_err = Some(anyhow::anyhow!(
-                    "guest kernel exited before clean unmount of /mnt/cell ({:?}: {})",
+                    "cladefs-unkernel-dax exited before clean unmount of /mnt/cell ({:?}: {})",
                     ex.kind,
                     ex.reason
                 ));
             } else {
                 let teardown: anyhow::Result<()> = (|| {
-                    match self.protocol {
-                        Protocol::NineP => {
-                            wait_for_pid_exit(&self.vm, self.guest_pid, "cladefs-9pd")?;
+                    let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
+                    let stream = self.vm.connect_vsock(
+                        self.shutdown_port,
+                        GUEST_CONNECT_TIMEOUT.min(SHUTDOWN_TIMEOUT),
+                    )?;
+                    let mut reply = Vec::new();
+                    let mut buf = [0u8; 64];
+                    loop {
+                        let n = stream.read_timeout(&mut buf, Some(deadline))?;
+                        if n == 0 {
+                            break;
                         }
-                        Protocol::Nfs4 => {
-                            wait_for_pid_exit(&self.vm, self.guest_pid, "cladefs-nfsd")?;
-                            // Belt-and-suspenders: ensure knfsd threads are stopped and sunrpc
-                            // export caches flushed so `umount /mnt/cell` never sees EBUSY.
-                            // Propagate any failure when `/proc/fs/nfsd/threads` exists
-                            // (review 588 #3753).
-                            exec_checked(
-                                &self.vm,
-                                "flush knfsd threads and caches",
-                                "sh",
-                                &[
-                                    "-c",
-                                    "if [ -e /proc/fs/nfsd/threads ]; then \
-                                       err=0; \
-                                       if ! echo 0 > /proc/fs/nfsd/threads; then err=1; fi; \
-                                       ts=$(( $(date +%s) + 1 )); \
-                                       for c in nfsd.export nfsd.fh auth.unix.ip; do \
-                                         if ! echo \"$ts\" > \"/proc/net/rpc/$c/flush\"; then err=1; fi; \
-                                       done; \
-                                       exit \"$err\"; \
-                                     fi",
-                                ],
-                                None,
-                                Duration::from_secs(10),
-                            )?;
+                        reply.extend_from_slice(&buf[..n]);
+                        if reply.contains(&b'\n') {
+                            break;
                         }
                     }
-
-                    // Require an ordinary non-lazy `umount /mnt/cell` (retrying briefly for
-                    // transient EBUSY while kernel references drain); never fall back to
-                    // `umount -l` and report clean commit (review 575 #3694).
-                    exec_checked(
-                        &self.vm,
-                        "umount and sync cell",
-                        "sh",
-                        &[
-                            "-c",
-                            "sync; \
-                             i=0; until umount /mnt/cell; do \
-                               if [ \"$i\" -ge 20 ]; then exit 1; fi; \
-                               i=$((i + 1)); sleep 0.1; \
-                             done; \
-                             sync",
-                        ],
-                        None,
-                        Duration::from_secs(15),
-                    )?;
+                    let text = String::from_utf8_lossy(&reply);
+                    if text.trim() != "OK" {
+                        anyhow::bail!("guest clean shutdown/umount failed: {:?}", text.trim());
+                    }
                     Ok(())
                 })();
-                match teardown {
-                    Ok(()) => clean_unmount = true,
-                    Err(err) => unmount_err = Some(err),
+                if let Err(err) = teardown {
+                    unmount_err = Some(err);
                 }
             }
 
-            // Only allow committing dirty DAX pages once the guest filesystem unmounted cleanly
-            // and the guest kernel did not panic (#3694, #3749).
-            let commit_dax = !read_only
-                && clean_unmount
-                && unmount_err.is_none()
-                && self.vm.exit_result().is_none();
-            let stop_res = self.vm.stop(commit_dax);
+            let stop_res = self.vm.stop();
 
             if let Some(err) = unmount_err {
-                log::error!("cladefsd: in-process export teardown failed: {err:#}");
+                log::error!("cladefsd: export teardown failed: {err:#}");
                 return Err(Errno::EIO);
             }
             if let Err(err) = stop_res {
-                log::error!("cladefsd: in-process export DAX commit/stop failed: {err:#}");
+                log::error!("cladefsd: export helper stop failed: {err:#}");
                 return Err(Errno::EIO);
             }
             Ok(())

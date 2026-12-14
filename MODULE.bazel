@@ -166,6 +166,7 @@ _MEMBER_MANIFESTS = [
     "//crates/fault_injection:Cargo.toml",
     "//crates/formats:Cargo.toml",
     "//crates/formats_macros:Cargo.toml",
+    "//crates/fuzz_engine:Cargo.toml",
     "//crates/gc_wasm:Cargo.toml",
     "//crates/gcs_proto:Cargo.toml",
     "//crates/host_fs:Cargo.toml",
@@ -180,7 +181,6 @@ _MEMBER_MANIFESTS = [
     "//crates/sqlite_cladefs:Cargo.toml",
     "//crates/sqlite_cladefs_ext:Cargo.toml",
     "//crates/unkernel_host:Cargo.toml",
-    "//crates/v8_wasm:Cargo.toml",
     "//crates/virtio_extent:Cargo.toml",
 ]
 
@@ -238,6 +238,11 @@ crate.from_cargo(
         )
         for member in _MEMBER_MANIFESTS
     ],
+    # Never overwrite @cladefs_cargo_manifests//:Cargo.lock in place: mutating a file inside a
+    # generated external repo causes Bazel to record the post-overwrite hash in MODULE.bazel.lock
+    # and then immediately re-fetch @cladefs_cargo_manifests on the next invocation, invalidating
+    # MODULE.bazel.lock on every build.
+    skip_cargo_lockfile_overwrite = True,
     supported_platform_triples = _SUPPORTED_TRIPLES,
 )
 
@@ -355,11 +360,22 @@ crate.from_specs(
     ],
 )
 
+use_repo(crate, "crates", "guest_tests_crates", "wasm_bindgen_crates")
+
+# Isolate submodule-backed crate universes so CI jobs and worktrees that do not check out
+# optional vendor submodules (or edit only root Cargo.toml/Cargo.lock) still hit the committed
+# MODULE.bazel.lock entry for @crates without re-splicing or dirtying MODULE.bazel.lock.
+
 # Firecracker VMM crate universe (resolved from vendor/firecracker/Cargo.lock without touching the submodule).
-crate.from_cargo(
+firecracker_crate = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate", isolate = True)
+firecracker_crate.render_config(
+    platforms_template = "@@//tools/platforms:{triple}",
+)
+firecracker_crate.from_cargo(
     name = "firecracker_crates",
     cargo_lockfile = "@firecracker_cargo_manifests//:Cargo.lock",
     manifests = ["@firecracker_cargo_manifests//:Cargo.toml"],
+    skip_cargo_lockfile_overwrite = True,
     supported_platform_triples = [
         "x86_64-unknown-linux-gnu",
         "aarch64-unknown-linux-gnu",
@@ -370,22 +386,28 @@ crate.from_cargo(
 
 # Unify serde and serde_core between @firecracker_crates and @crates (both pinned to 1.0.229)
 # so Firecracker's ExtentState can embed virtio_extent::persist::State with a single serde crate.
-crate.annotation(
+firecracker_crate.annotation(
     crate = "serde",
     override_target_lib = "@crates//:serde",
     repositories = ["firecracker_crates"],
 )
-crate.annotation(
+firecracker_crate.annotation(
     crate = "serde_core",
     override_target_lib = "@crates//:serde_core",
     repositories = ["firecracker_crates"],
 )
+use_repo(firecracker_crate, "firecracker_crates")
 
 # tlx TLA+ model checker crate universe (resolved from vendor/tlx/Cargo.lock without touching the submodule).
-crate.from_cargo(
+tlx_crate = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate", isolate = True)
+tlx_crate.render_config(
+    platforms_template = "@@//tools/platforms:{triple}",
+)
+tlx_crate.from_cargo(
     name = "tlx_crates",
     cargo_lockfile = "@tlx_cargo_manifests//:Cargo.lock",
     manifests = ["@tlx_cargo_manifests//:Cargo.toml"],
+    skip_cargo_lockfile_overwrite = True,
     supported_platform_triples = [
         "x86_64-unknown-linux-gnu",
         "aarch64-unknown-linux-gnu",
@@ -393,12 +415,18 @@ crate.from_cargo(
         "x86_64-apple-darwin",
     ],
 )
+use_repo(tlx_crate, "tlx_crates")
 
 # sashiko code review engine crate universe (resolved from vendor/sashiko/Cargo.lock, local-review + cache deps).
-crate.from_cargo(
+sashiko_crate = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate", isolate = True)
+sashiko_crate.render_config(
+    platforms_template = "@@//tools/platforms:{triple}",
+)
+sashiko_crate.from_cargo(
     name = "sashiko_crates",
     cargo_lockfile = "@sashiko_cargo_manifests//:Cargo.lock",
     manifests = ["@sashiko_cargo_manifests//:Cargo.toml"],
+    skip_cargo_lockfile_overwrite = True,
     supported_platform_triples = [
         "x86_64-unknown-linux-gnu",
         "aarch64-unknown-linux-gnu",
@@ -410,15 +438,14 @@ crate.from_cargo(
 # libsql-ffi's build.rs reads bundled/bindings/bindgen.rs via compile-time env!("CARGO_MANIFEST_DIR"),
 # which bakes in the build-script compile sandbox path that no longer exists when the script runs.
 # Setting it to "." resolves relative to the build script's runtime cwd (its manifest dir).
-crate.annotation(
+sashiko_crate.annotation(
     build_script_rustc_env = {
         "CARGO_MANIFEST_DIR": ".",
     },
     crate = "libsql-ffi",
     repositories = ["sashiko_crates"],
 )
-
-use_repo(crate, "crates", "firecracker_crates", "guest_tests_crates", "sashiko_crates", "tlx_crates", "wasm_bindgen_crates")
+use_repo(sashiko_crate, "sashiko_crates")
 
 # -----------------------------------------------------------------------------
 # Go Toolchain & Dependencies (pinned via go/go.mod: Go 1.26.0)
@@ -444,31 +471,6 @@ python = use_extension("@rules_python//python/extensions:python.bzl", "python")
 python.toolchain(
     is_default = True,
     python_version = "3.12",
-)
-
-pip = use_extension("@rules_python//python/extensions:pip.bzl", "pip")
-pip.parse(
-    hub_name = "v8_python_deps",
-    python_version = "3.12",
-    requirements_lock = "//tools/bazel:v8.requirements.txt",
-)
-use_repo(pip, "v8_python_deps")
-
-# -----------------------------------------------------------------------------
-# Patched V8 14.3.127.18 for In-Process Wasm + memory64 DAX + WasmJitPool
-# (board 16258)
-# -----------------------------------------------------------------------------
-v8_archive = use_repo_rule("//tools/bazel:v8.bzl", "v8_archive")
-v8_archive(
-    name = "v8",
-    patches = [
-        "//crates/v8_wasm:patches/0001-v8-src-add-memory64-DAX-bounds-check-instrumentation.patch",
-        "//crates/v8_wasm:patches/0002-v8-src-harden-DAX-shared-detach-commit-snapshot-read.patch",
-        "//crates/v8_wasm:patches/0003-v8-restore-memory64-RAM-bulk-op-fast-path-and-tighte.patch",
-        "//crates/v8_wasm:patches/0004-v8-src-add-in-instance-WasmJitPool-with-LRU-warm-cod.patch",
-        "//crates/v8_wasm:patches/0005-v8-use-precomputed-memory0_safe_limit-for-2-insn-mem.patch",
-        "//crates/v8_wasm:patches/0006-v8-liftoff-use-64-bit-compare-for-dax-total-size-in.patch",
-    ],
 )
 
 # -----------------------------------------------------------------------------

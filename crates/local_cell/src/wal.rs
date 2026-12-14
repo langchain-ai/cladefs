@@ -1547,13 +1547,26 @@ pub(crate) fn contents_checkpoint_growth(contents: &Contents) -> u64 {
         .saturating_add(root)
 }
 
-/// A segment of the WAL, closed, and not yet acknowledged: its number, its footer, stamped by its
-/// writer's chain, and, if its writer's chain stamped it anew after a takeover, which its framed
-/// file says not, so ([`Queue`]); the bytes of its data and of the extents stored on their own it
-/// names; and whether the uploader took it.
+/// Maximum number of full [`Footer`] structs retained in memory per cell's [`Queue`] before
+/// older durably-framed segments evict their footers and reload them on demand from disk at
+/// upload time (board 17310).
+const WAL_FOOTER_CACHE_LIMIT: usize = 64;
+
+/// A segment of the WAL, closed, and not yet acknowledged: its number, lightweight metadata kept
+/// in RAM for O(1) backlog scaling, optional cached [`Footer`] (evicted when deep backlogs grow
+/// past [`WAL_FOOTER_CACHE_LIMIT`] and reloaded from the framed file tail on upload), whether its
+/// writer's chain stamped it anew after a takeover, its data/own byte counts, and whether the
+/// uploader took it.
 pub(crate) struct Queued {
     pub number: u64,
-    pub footer: Footer,
+    pub last_commit: u64,
+    pub commit_end: Option<u64>,
+    pub continues: bool,
+    pub bucket_segment: u64,
+    pub bucket_epoch: u64,
+    pub own: Vec<(u64, u64)>,
+    pub data_len: u64,
+    pub footer: Option<Footer>,
     pub restamped: bool,
     pub bytes: u64,
     checkpoint_growth: u64,
@@ -1597,9 +1610,48 @@ impl Queue {
         self.segments.push_back(queued);
     }
 
+    /// Evicts cached [`Footer`] structs from queued segments past [`WAL_FOOTER_CACHE_LIMIT`] when
+    /// `can_evict(number)` confirms the segment's framed file is already durable on disk and not
+    /// restamped (board 17310).
+    pub fn evict_excess_footers(&mut self, can_evict: impl Fn(u64) -> bool) {
+        if self.segments.len() <= WAL_FOOTER_CACHE_LIMIT {
+            return;
+        }
+        let mut cached = self.segments.iter().filter(|q| q.footer.is_some()).count();
+        if cached <= WAL_FOOTER_CACHE_LIMIT {
+            return;
+        }
+        // Evict from the back first (deepest backlog segments furthest from upload) so the front
+        // window stays hot in RAM.
+        for queued in self.segments.iter_mut().rev() {
+            if cached <= WAL_FOOTER_CACHE_LIMIT {
+                break;
+            }
+            if queued.footer.is_some()
+                && !queued.taken
+                && !queued.restamped
+                && can_evict(queued.number)
+            {
+                queued.footer = None;
+                cached -= 1;
+            }
+        }
+    }
+
     /// The bytes of the segments not yet acknowledged: what the uploader's lag counts.
     pub fn bytes(&self) -> u64 {
         self.bytes.min(u128::from(u64::MAX)) as u64
+    }
+
+    /// Read-only view of queued closed segments in order (used by v21 local EBS hole-punching;
+    /// board 17310).
+    pub fn queued_segments(&self) -> &VecDeque<Queued> {
+        &self.segments
+    }
+
+    /// Returns whether the queue holds no un-acknowledged closed segments.
+    pub fn is_empty(&self) -> bool {
+        self.segments.is_empty() && self.held.is_empty()
     }
 
     /// Upper bound on bytes that queued segments not yet covered by a local checkpoint can add to
@@ -1619,8 +1671,7 @@ impl Queue {
     ) -> Vec<&Queued> {
         let mut taken = Vec::new();
         for queued in self.segments.iter_mut().filter(|queued| !queued.taken) {
-            let last = footer_last(&queued.footer);
-            if taken.len() == limit || last > durable || framing(queued.number) {
+            if taken.len() == limit || queued.last_commit > durable || framing(queued.number) {
                 break;
             }
             queued.taken = true;
@@ -1632,41 +1683,7 @@ impl Queue {
     /// Whether any untaken closed segment contains commits past `durable` and therefore needs a
     /// local flush before it can be handed to the uploader.
     pub fn has_unflushed(&self, durable: u64) -> bool {
-        self.segments.iter().any(|queued| !queued.taken && footer_last(&queued.footer) > durable)
-    }
-
-    /// Highest complete-commit epoch of the contiguous prefix of queued segments past `durable`
-    /// that are already durable on the POSIX WAL (`<= wal_durable`) and framed durably on disk
-    /// (`is_framed_durable`), backing off past any trailing `continued` segment, together with the
-    /// segment numbers covered by that prefix.
-    pub fn framed_durable_prefix(
-        &self,
-        durable: u64,
-        wal_durable: u64,
-        is_framed_durable: impl Fn(u64) -> bool,
-    ) -> (u64, Vec<u64>) {
-        let mut complete = durable;
-        let mut numbers = Vec::new();
-        let mut complete_len = 0usize;
-        for queued in &self.segments {
-            let seg_last = footer_last(&queued.footer);
-            if seg_last <= durable {
-                if is_framed_durable(queued.number) {
-                    numbers.push(queued.number);
-                }
-                continue;
-            }
-            if seg_last > wal_durable || !is_framed_durable(queued.number) {
-                break;
-            }
-            numbers.push(queued.number);
-            if queued.footer.contents.continued.is_none() {
-                complete = seg_last;
-                complete_len = numbers.len();
-            }
-        }
-        numbers.truncate(complete_len);
-        (complete, numbers)
+        self.segments.iter().any(|queued| !queued.taken && queued.last_commit > durable)
     }
 
     /// Marks segments in `numbers` untaken again when taking or gathering them fails transiently
@@ -1679,29 +1696,22 @@ impl Queue {
         }
     }
 
-    /// Numbers of untaken durable (or POSIX-WAL-durable) segments (up to `limit`) whose framed
-    /// files are still being written (`writing` for locally durable segments, `framing` for
-    /// WAL-durable segments waiting for `segments::make_durable`), in order.
-    pub fn pending_writing_with(
+    /// Numbers of untaken durable segments (up to `limit`) whose framed files are still being
+    /// written (`writing`), in order.
+    pub fn pending_writing(
         &self,
         durable: u64,
-        wal_durable: u64,
         limit: usize,
         writing: impl Fn(u64) -> bool,
-        framing: impl Fn(u64) -> bool,
     ) -> Vec<u64> {
-        let cap = durable.max(wal_durable);
         let mut pending = Vec::new();
         let mut seen = 0;
         for queued in self.segments.iter().filter(|queued| !queued.taken) {
-            let seg_last = footer_last(&queued.footer);
-            if seen == limit || seg_last > cap {
+            if seen == limit || queued.last_commit > durable {
                 break;
             }
             seen += 1;
-            let waiting =
-                if seg_last <= durable { writing(queued.number) } else { framing(queued.number) };
-            if waiting {
+            if writing(queued.number) {
                 pending.push(queued.number);
             }
         }
@@ -1719,7 +1729,7 @@ impl Queue {
             if queued.number != number {
                 return None;
             }
-            after = queued.footer.contents.commits.last().copied().or(after);
+            after = queued.commit_end.or(after);
         }
         Some(after)
     }
@@ -1729,7 +1739,7 @@ impl Queue {
     /// even while a later segment is still syncing (review 256 #1403).
     pub fn complete_prefix(&self, max_len: usize) -> usize {
         let mut len = max_len.min(self.segments.len());
-        while len > 0 && self.segments[len - 1].footer.contents.continued.is_some() {
+        while len > 0 && self.segments[len - 1].continues {
             len -= 1;
         }
         len
@@ -1739,14 +1749,33 @@ impl Queue {
     /// no commit goes on past them, by their numbers, with their footers: what an ephemeral cell's
     /// checkpoint covers (doc-25, TASK-698.2).
     pub fn covering(&self, durable: u64) -> Vec<(u64, Footer)> {
-        let durable =
-            self.segments.iter().take_while(|queued| footer_last(&queued.footer) <= durable);
-        let mut covering: Vec<_> =
-            durable.map(|queued| (queued.number, queued.footer.clone())).collect();
+        let durable = self.segments.iter().take_while(|queued| queued.last_commit <= durable);
+        let mut covering: Vec<_> = durable
+            .map(|queued| {
+                (
+                    queued.number,
+                    queued
+                        .footer
+                        .as_ref()
+                        .expect("ephemeral queued segments retain footers")
+                        .clone(),
+                )
+            })
+            .collect();
         while covering.last().is_some_and(|(_, footer)| footer.contents.continued.is_some()) {
             covering.pop();
         }
         covering
+    }
+
+    /// Overrides the bucket `(segment, epoch)` for a queued segment whose bucket number shifted
+    /// after an earlier coalesced upload group and marks it `restamped = true` (board 17309).
+    pub fn set_shifted(&mut self, number: u64, bucket_segment: u64, bucket_epoch: u64) {
+        if let Some(queued) = self.segments.iter_mut().find(|q| q.number == number) {
+            queued.bucket_segment = bucket_segment;
+            queued.bucket_epoch = bucket_epoch;
+            queued.restamped = true;
+        }
     }
 
     /// Segment `number`, the first, is acknowledged: it leaves the queue, which goes on from its
@@ -1763,8 +1792,8 @@ impl Queue {
         }
         let queued = self.segments.pop_front().unwrap();
         self.bytes = self.bytes.saturating_sub(u128::from(queued.bytes));
-        self.start = queued.footer.contents.commits.last().copied().or(self.start);
-        let continues = queued.footer.contents.continued.is_some();
+        self.start = queued.commit_end.or(self.start);
+        let continues = queued.continues;
         self.held.push(queued);
         if continues {
             Some(Vec::new())
@@ -1783,15 +1812,57 @@ impl Queue {
 }
 
 impl Queued {
+    /// Whether the uploader has already taken this queued segment.
+    pub fn is_taken(&self) -> bool {
+        self.taken
+    }
+
     /// cladefs: the bytes of its data: what it holds but its footer's extents stored on their own
     /// (doc-27: what its density is measured against once acknowledged).
     pub fn data_len(&self) -> u64 {
-        let own: u64 = self.footer.contents.own.iter().map(|(_, len)| len).sum();
-        self.bytes - own
+        self.data_len
+    }
+
+    /// Bucket object locations for extents stored on their own in this segment.
+    pub fn own_locations(
+        &self,
+        cell: CellId,
+        paths: bucket_cell::layout::Paths,
+    ) -> Vec<(extent_device::ExtentId, extent_frame::segment::Location)> {
+        self.own
+            .iter()
+            .map(|&(sequence, len)| {
+                let extent = extent_device::ExtentId::new(cell.id, sequence);
+                let key = paths.extent(cell, self.bucket_epoch, self.bucket_segment, extent);
+                (extent, extent_frame::segment::Location { key: key.into(), offset: 0, len })
+            })
+            .collect()
     }
 
     pub fn new(number: u64, footer: Footer, restamped: bool, bytes: u64) -> Self {
+        let last_commit = footer_last(&footer);
+        let commit_end = footer.contents.commits.last().copied();
+        let continues = footer.contents.continued.is_some();
+        let bucket_segment = footer.segment;
+        let bucket_epoch = footer.epoch;
+        let own = footer.contents.own.clone();
+        let own_bytes: u64 = own.iter().map(|(_, len)| len).sum();
+        let data_len = bytes.saturating_sub(own_bytes);
         let checkpoint_growth = contents_checkpoint_growth(&footer.contents);
-        Self { number, footer, restamped, bytes, checkpoint_growth, taken: false }
+        Self {
+            number,
+            last_commit,
+            commit_end,
+            continues,
+            bucket_segment,
+            bucket_epoch,
+            own,
+            data_len,
+            footer: Some(footer),
+            restamped,
+            bytes,
+            checkpoint_growth,
+            taken: false,
+        }
     }
 }

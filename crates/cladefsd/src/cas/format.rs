@@ -37,10 +37,10 @@ use local_cell::untrusted::Cursor;
 use std::sync::Arc;
 
 /// The length of a SHA-256.
-pub(crate) const SHA_LEN: usize = 32;
+pub const SHA_LEN: usize = 32;
 
 /// A blob's name: its SHA-256.
-pub(crate) type Sha = [u8; SHA_LEN];
+pub type Sha = [u8; SHA_LEN];
 
 /// Maximum blob/batch size carried in a single unary `BatchPutBlobs` / `BatchGetBlobs` call or
 /// multi-digest `CasRead` response, under the 64 MiB gRPC message cap with room for metadata.
@@ -52,31 +52,31 @@ pub(crate) const STREAM_CHUNK: usize = 1 << 20;
 
 /// The largest blob kept (4 GiB, streamed via `PutBlob`/`GetBlob`/`CasRead` without ever holding
 /// the blob whole in memory; board 15908).
-pub(crate) const MAX_BLOB: u64 = 4 << 30;
+pub const MAX_BLOB: u64 = 4 << 30;
 
 /// A record's header's bytes.
-pub(crate) const HEADER: u64 = 64;
+pub const HEADER: u64 = 64;
 
 /// A table entry's bytes.
-pub(crate) const ENTRY: u64 = 64;
+pub const ENTRY: u64 = 64;
 
 /// A pack's trailer's bytes.
-pub(crate) const TRAILER: u64 = 32;
+pub const TRAILER: u64 = 32;
 
 /// What begins a record.
 const RECORD_MAGIC: [u8; 4] = *b"CASR";
 
 /// What ends a pack.
-pub(crate) const PACK_MAGIC: [u8; 8] = *b"cladecas";
+pub const PACK_MAGIC: [u8; 8] = *b"cladecas";
 
 /// What begins an index manifest.
-pub(crate) const MANIFEST_MAGIC: [u8; 8] = *b"cladeidx";
+pub const MANIFEST_MAGIC: [u8; 8] = *b"cladeidx";
 
 /// What begins an action's result's wrapper.
-pub(crate) const AC_MAGIC: [u8; 8] = *b"cladeact";
+pub const AC_MAGIC: [u8; 8] = *b"cladeact";
 
 /// The version of every format here this build writes, and the only one it reads.
-pub(crate) const VERSION: u32 = 1;
+pub const VERSION: u32 = 1;
 
 /// The most records a pack holds: a pack is closed at 16 MiB of blobs, its smallest blobs empty;
 /// past this, a table read is refused before it is held.
@@ -89,7 +89,7 @@ pub(crate) const MAX_MANIFEST_ENTRIES: u64 = 1 << 20;
 
 /// The largest pack: room for one [`MAX_BLOB`] standalone record plus its header, table entry,
 /// and trailer (board 15908).
-pub(crate) const MAX_PACK: u64 = MAX_BLOB + HEADER + ENTRY + TRAILER;
+pub const MAX_PACK: u64 = MAX_BLOB + HEADER + ENTRY + TRAILER;
 
 /// The longest key a manifest or an action's wrapper names.
 pub(crate) const MAX_KEY: usize = 512;
@@ -123,7 +123,7 @@ pub(crate) const MAX_ACTION_BYTES: u64 =
 
 /// How a blob's bytes are stored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) enum Encoding {
+pub enum Encoding {
     /// As they are.
     Raw,
     /// Compressed by zstd, one frame of their own.
@@ -131,14 +131,14 @@ pub(crate) enum Encoding {
 }
 
 impl Encoding {
-    pub(crate) fn code(self) -> u8 {
+    pub fn code(self) -> u8 {
         match self {
             Self::Raw => 0,
             Self::Zstd => 1,
         }
     }
 
-    pub(crate) fn of(code: u32) -> Option<Self> {
+    pub fn of(code: u32) -> Option<Self> {
         match code {
             0 => Some(Self::Raw),
             1 => Some(Self::Zstd),
@@ -149,7 +149,7 @@ impl Encoding {
 
 /// Why bytes read are not what a format says.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Corrupt {
+pub struct Corrupt {
     what: &'static str,
     why: String,
 }
@@ -167,12 +167,12 @@ fn corrupt(what: &'static str, why: impl Into<String>) -> Corrupt {
 }
 
 /// The CRC32C of `bytes`, as extent frames' are.
-pub(crate) fn crc(bytes: &[u8]) -> u32 {
+pub fn crc(bytes: &[u8]) -> u32 {
     extent_frame::crc(bytes)
 }
 
 /// The SHA-256 of `bytes`.
-pub(crate) fn sha256(bytes: &[u8]) -> Sha {
+pub fn sha256(bytes: &[u8]) -> Sha {
     use sha2::Digest as _;
     sha2::Sha256::digest(bytes).into()
 }
@@ -189,7 +189,7 @@ pub(crate) fn hex(sha: &Sha) -> String {
 
 /// Where a blob's stored bytes are in a pack, and how.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct Stored {
+pub struct Stored {
     /// Where they start.
     pub offset: u64,
     /// How many.
@@ -215,7 +215,7 @@ impl Stored {
 
     /// The place a peer says a blob of `raw_len` bytes is stored at, `len` bytes at `offset` of a
     /// pack, so `encoding`, of CRC `crc`: checked to be one a pack may hold.
-    pub(crate) fn checked(
+    pub fn checked(
         offset: u64,
         len: u64,
         raw_len: u64,
@@ -234,7 +234,7 @@ impl Stored {
 
     /// The blob these bytes, read from where this says, hold, checked: their CRC, then, unpacked,
     /// its length and SHA-256 `sha`. Its bytes come from outside the process.
-    pub(crate) fn unpack(&self, sha: &Sha, stored: &[u8]) -> Result<Vec<u8>, Corrupt> {
+    pub fn unpack(&self, sha: &Sha, stored: &[u8]) -> Result<Vec<u8>, Corrupt> {
         // An unrepresentable length also fails the size check.
         if u64::try_from(stored.len()).ok() != Some(self.len) {
             return Err(corrupt(
@@ -269,7 +269,7 @@ impl Stored {
 }
 
 /// A blob's bytes as a pack stores them: compressed by zstd at `level` if that is smaller.
-pub(crate) fn pack_bytes(raw: &[u8], level: i32) -> (Encoding, Vec<u8>) {
+pub fn pack_bytes(raw: &[u8], level: i32) -> (Encoding, Vec<u8>) {
     match zstd::bulk::compress(raw, level) {
         Ok(mut packed) if packed.len() < raw.len() => {
             // `zstd::bulk::compress` allocates `compress_bound(raw.len())` capacity; shrink when
@@ -287,7 +287,7 @@ pub(crate) fn pack_bytes(raw: &[u8], level: i32) -> (Encoding, Vec<u8>) {
 
 /// A record of a pack: a blob's header and its stored bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Record {
+pub struct Record {
     pub sha: Sha,
     pub raw_len: u64,
     pub encoding: Encoding,
@@ -296,14 +296,14 @@ pub(crate) struct Record {
 
 impl Record {
     /// The record of `raw`, whose SHA-256 is `sha`, stored as [`pack_bytes`] stores it.
-    pub(crate) fn of(sha: Sha, raw: &[u8], level: i32) -> Self {
+    pub fn of(sha: Sha, raw: &[u8], level: i32) -> Self {
         let (encoding, stored) = pack_bytes(raw, level);
         Self { sha, raw_len: raw.len() as u64, encoding, stored }
     }
 
     /// Encodes a 64-byte record header for a record whose stored bytes are already known/hashed
     /// (used both by [`Record::encode`] and streaming standalone packs in [`super::store`]).
-    pub(crate) fn encode_header(
+    pub fn encode_header(
         sha: Sha,
         raw_len: u64,
         stored_len: u64,
@@ -324,7 +324,7 @@ impl Record {
     }
 
     /// Its bytes in a pack: its header, then its stored bytes.
-    pub(crate) fn encode(&self) -> Vec<u8> {
+    pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.stored.len().saturating_add(HEADER as usize));
         let header = Self::encode_header(
             self.sha,
@@ -339,7 +339,7 @@ impl Record {
     }
 
     /// Its stored bytes' place, its record at `at` in its pack.
-    pub(crate) fn stored_at(&self, at: u64) -> Stored {
+    pub fn stored_at(&self, at: u64) -> Stored {
         Stored {
             offset: at.saturating_add(HEADER),
             len: self.stored.len() as u64,
@@ -373,7 +373,7 @@ pub(crate) fn scan(bytes: &[u8]) -> (Vec<(Sha, Stored)>, u64) {
 /// many as its table may name; and as many as leave room for their table within the largest pack,
 /// [`MAX_PACK`], which is as large as one is uploaded (review 509 finding 3227). An error of
 /// `read`'s is returned as it is: a disk failing is no torn record, which the pack would be cut at.
-pub(crate) fn scan_with<E>(
+pub fn scan_with<E>(
     size: u64,
     mut read: impl FnMut(u64, usize) -> Result<Vec<u8>, E>,
 ) -> Result<(Vec<(Sha, Stored)>, u64), E> {
@@ -473,13 +473,13 @@ fn parse_header(bytes: &[u8]) -> Option<Header> {
 
 /// A pack's table: its blobs, in their records' order.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Table {
+pub struct Table {
     pub entries: Vec<(Sha, Stored)>,
 }
 
 impl Table {
     /// Its bytes: its entries, then the trailer of a pack whose records end at `records_end`.
-    pub(crate) fn encode(&self, records_end: u64) -> Vec<u8> {
+    pub fn encode(&self, records_end: u64) -> Vec<u8> {
         let mut out = encode_entries(&self.entries);
         let toc_crc = crc(&out);
         let mut trailer = Vec::with_capacity(TRAILER as usize);
@@ -496,14 +496,14 @@ impl Table {
 
     /// What of a pack of `size` bytes its suffix must hold for its table: its trailer says how
     /// much, read from `trailer`, the pack's last [`TRAILER`] bytes.
-    pub(crate) fn suffix_len(trailer: &[u8], size: u64) -> Result<u64, Corrupt> {
+    pub fn suffix_len(trailer: &[u8], size: u64) -> Result<u64, Corrupt> {
         let (toc_offset, _, _) = parse_trailer(trailer, size)?;
         size.checked_sub(toc_offset).ok_or_else(|| corrupt("pack", "its table past its end"))
     }
 
     /// The table of a pack of `size` bytes, from `suffix`, its last bytes (as many as
     /// [`Table::suffix_len`] says, or more): checked, its entries each within the pack's records.
-    pub(crate) fn decode(suffix: &[u8], size: u64) -> Result<Self, Corrupt> {
+    pub fn decode(suffix: &[u8], size: u64) -> Result<Self, Corrupt> {
         let at = suffix.len().checked_sub(TRAILER as usize).ok_or_else(|| {
             corrupt("pack", format!("{} bytes, short of a trailer", suffix.len()))
         })?;
@@ -626,13 +626,13 @@ fn parse_trailer(trailer: &[u8], size: u64) -> Result<(u64, u64, u32), Corrupt> 
 
 /// A pack's key in the bucket and its table, as a manifest lists it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Listed {
+pub struct Listed {
     pub key: Arc<str>,
     pub table: Table,
 }
 
 /// An index manifest's bytes, listing `packs`.
-pub(crate) fn encode_manifest(packs: &[Listed]) -> Vec<u8> {
+pub fn encode_manifest(packs: &[Listed]) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&MANIFEST_MAGIC);
     out.extend_from_slice(&VERSION.to_le_bytes());
@@ -651,7 +651,7 @@ pub(crate) fn encode_manifest(packs: &[Listed]) -> Vec<u8> {
 /// The packs a manifest's bytes list, each key under `packs_prefix`: checked. A pack's records'
 /// end is not in a manifest: its entries are bounded by the largest pack's ([`MAX_PACK`]) instead,
 /// a range past its pack's end read as none ([`Stored::unpack`] refuses what is short).
-pub(crate) fn decode_manifest(bytes: &[u8], packs_prefix: &str) -> Result<Vec<Listed>, Corrupt> {
+pub fn decode_manifest(bytes: &[u8], packs_prefix: &str) -> Result<Vec<Listed>, Corrupt> {
     let (body, sum) =
         bytes.split_last_chunk::<4>().ok_or_else(|| corrupt("manifest", "short of its CRC"))?;
     if crc(body) != u32::from_le_bytes(*sum) {
@@ -700,7 +700,7 @@ pub(crate) fn decode_manifest(bytes: &[u8], packs_prefix: &str) -> Result<Vec<Li
 }
 
 /// Whether `key` names a pack under `packs_prefix`: `<packs_prefix><yyyymmdd>/<32 hex>.pack`.
-pub(crate) fn is_pack_key(key: &str, packs_prefix: &str) -> bool {
+pub fn is_pack_key(key: &str, packs_prefix: &str) -> bool {
     let Some(rest) = key.strip_prefix(packs_prefix) else { return false };
     let Some((date, name)) = rest.split_once('/') else { return false };
     let Some(id) = name.strip_suffix(".pack") else { return false };
@@ -712,7 +712,7 @@ pub(crate) fn is_pack_key(key: &str, packs_prefix: &str) -> bool {
 
 /// An output of an action's result: its SHA-256, length, and where in the bucket it is.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Output {
+pub struct Output {
     pub sha: Sha,
     pub size: u64,
     pub at: Option<(Arc<str>, Stored)>,
@@ -720,14 +720,14 @@ pub(crate) struct Output {
 
 /// An action's result as kept: the result and its outputs.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ActionResult {
+pub struct ActionResult {
     pub result: Vec<u8>,
     pub outputs: Vec<Output>,
 }
 
 impl ActionResult {
     /// Its wrapper's bytes in the bucket, every output's location in it.
-    pub(crate) fn encode(&self) -> Vec<u8> {
+    pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.result.len().saturating_add(64));
         out.extend_from_slice(&AC_MAGIC);
         out.extend_from_slice(&VERSION.to_le_bytes());
@@ -753,7 +753,7 @@ impl ActionResult {
 
     /// The result a wrapper's bytes hold, read from the bucket: checked, every output's location a
     /// pack's under `packs_prefix`.
-    pub(crate) fn decode(bytes: &[u8], packs_prefix: &str) -> Result<Self, Corrupt> {
+    pub fn decode(bytes: &[u8], packs_prefix: &str) -> Result<Self, Corrupt> {
         let (body, sum) = bytes
             .split_last_chunk::<4>()
             .ok_or_else(|| corrupt("action result", "short of its CRC"))?;
@@ -820,7 +820,7 @@ impl ActionResult {
 /// The civil date `(year, month, day)` of `days` since 1970-01-01 (Howard Hinnant's
 /// `civil_from_days`), for the date prefixes of the keys written.
 #[allow(clippy::arithmetic_side_effects, reason = "bounded: days of a u64 of milliseconds")]
-pub(crate) fn civil(days: u64) -> (u64, u64, u64) {
+pub fn civil(days: u64) -> (u64, u64, u64) {
     let z = days + 719_468;
     let era = z / 146_097;
     let doe = z - era * 146_097;
@@ -835,7 +835,7 @@ pub(crate) fn civil(days: u64) -> (u64, u64, u64) {
 
 /// `yyyymmdd` of `millis` since the epoch.
 #[allow(clippy::arithmetic_side_effects, reason = "a division by a constant")]
-pub(crate) fn date(millis: u64) -> String {
+pub fn date(millis: u64) -> String {
     let (year, month, day) = civil(millis / 86_400_000);
     format!("{year:04}{month:02}{day:02}")
 }

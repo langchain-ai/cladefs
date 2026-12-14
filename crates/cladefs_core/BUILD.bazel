@@ -4,7 +4,13 @@
 
 load("@crates//:defs.bzl", "all_crate_deps")
 load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
-load("//tools/bazel:rust.bzl", "MADSIM_TOKIO_ALIAS", "cladefs_rust_library", "cladefs_rust_test")
+load(
+    "//tools/bazel:rust.bzl",
+    "MADSIM_TOKIO_ALIAS",
+    "cladefs_rust_fuzz_test",
+    "cladefs_rust_library",
+    "cladefs_rust_test",
+)
 load("//tools/bazel:stamp.bzl", "cladefs_stamp_env")
 
 package(default_visibility = ["//visibility:public"])
@@ -16,7 +22,7 @@ exports_files([
 
 filegroup(
     name = "crate_files",
-    srcs = glob(["Cargo.toml", "build.rs", "build/**/*.rs", "src/**/*.rs"], allow_empty = True),
+    srcs = glob(["Cargo.toml", "build.rs", "build/**/*.rs", "src/**/*.rs", "tests/**/*.rs"], allow_empty = True),
 )
 
 cladefs_stamp_env(
@@ -162,4 +168,16 @@ cladefs_rust_test(
     proc_macro_deps = all_crate_deps(proc_macro_dev = True),
     tags = ["loom"],
     deps = all_crate_deps(normal_dev = True),
+)
+
+cladefs_rust_fuzz_test(
+    name = "cladefs_core_fuzz_test",
+    srcs = ["tests/fuzz_cladefs_core.rs"],
+    aliases = MADSIM_TOKIO_ALIAS,
+    data = ["//formats:all"],
+    deps = [
+        ":cladefs_core",
+        "//crates/bucket_cell",
+        "@crates//:zerocopy",
+    ],
 )

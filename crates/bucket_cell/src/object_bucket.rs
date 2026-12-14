@@ -92,16 +92,39 @@ pub struct ObjectBucket {
     file_create: FileCreate,
 }
 
-/// S3 endpoint, signing, encryption, and requester-pays configuration captured from
-/// `AmazonS3Builder` so streaming multipart create preserves all configured S3 options and works
-/// without credential lookup when `skip_signature` is set (review 865 #5074/#5075).
+/// Minimum object size (16 MiB) at which S3/R2/S3 Express `PutMode::Create` uploads switch from a
+/// single HTTP PUT to parallel 8 MiB multipart uploads across multiple TCP connections (board 17253).
+pub const S3_MULTIPART_THRESHOLD: usize = 16 << 20;
+
+/// Part size (8 MiB) used by S3 multipart create uploads (>= S3's 5 MiB minimum part size).
+const S3_MULTIPART_PART_BYTES: usize = 8 << 20;
+
+/// Maximum concurrent `UploadPart` HTTP requests per large S3 object upload (board 17253).
+const S3_MULTIPART_CONCURRENCY: usize = 8;
+
+/// Maximum total concurrent `UploadPart` HTTP requests across all multipart uploads on one bucket
+/// instance so many busy cells saturate the NIC without opening unbounded sockets (board 17253).
+const S3_MULTIPART_MAX_PARTS_IN_FLIGHT: usize = 64;
+
+/// Maximum transient retries per individual `UploadPart` inside a multipart upload before aborting
+/// the upload and deferring to the outer `bucket::create` retry loop.
+const S3_MULTIPART_PART_RETRIES: u32 = 2;
+
+/// S3 endpoint, signing, encryption, requester-pays, stall-timeout, clock, and part-concurrency
+/// configuration captured from `AmazonS3Builder` so streaming and parallel multipart creates
+/// preserve all configured S3 options and work without credential lookup when `skip_signature` is
+/// set (review 865 #5074/#5075, board 17253).
 #[derive(Clone, Debug)]
 pub(crate) struct S3MultipartConfig {
+    bucket_name: String,
     bucket_endpoint: String,
     unsigned_payload: bool,
     request_payer: bool,
     encryption_headers: Vec<(String, String)>,
     ssec_configured: bool,
+    stall: std::time::Duration,
+    clock: Arc<crate::clock::Served>,
+    part_permits: Arc<tokio::sync::Semaphore>,
 }
 
 /// How a bucket performs streaming atomic create-if-absent uploads ([`ObjectBucket::put_file_create`],
@@ -116,6 +139,7 @@ pub(crate) enum FileCreate {
         s3_express: bool,
         skip_signature: bool,
         multipart: S3MultipartConfig,
+        faults: Option<Arc<crate::faults::Faults>>,
     },
     /// Local file bucket, staged and atomically hard-linked under the directory flock.
     Local(crate::local::Local),
@@ -1580,6 +1604,23 @@ pub(crate) fn reach<V: AsRef<str>>(
                 FileCreate::Gcs { gcs, faults: _ } => {
                     FileCreate::Gcs { gcs, faults: Some(faults.clone()) }
                 }
+                FileCreate::HttpS3 {
+                    s3,
+                    client,
+                    region,
+                    s3_express,
+                    skip_signature,
+                    multipart,
+                    faults: _,
+                } => FileCreate::HttpS3 {
+                    s3,
+                    client,
+                    region,
+                    s3_express,
+                    skip_signature,
+                    multipart,
+                    faults: Some(faults.clone()),
+                },
                 other => other,
             };
             (Arc::new(crate::faults::Faulty::new(backend, faults)), no_retry, pages, file_create)
@@ -1867,12 +1908,19 @@ fn cloud<V: AsRef<str>>(
                     s3_express,
                     skip_signature,
                     multipart: S3MultipartConfig {
+                        bucket_name: bucket()?,
                         bucket_endpoint: origin_endpoint.clone(),
                         unsigned_payload,
                         request_payer,
                         encryption_headers,
                         ssec_configured,
+                        stall: client.stall,
+                        clock: served.clone(),
+                        part_permits: Arc::new(tokio::sync::Semaphore::new(
+                            S3_MULTIPART_MAX_PARTS_IN_FLIGHT,
+                        )),
                     },
+                    faults: None,
                 };
                 (
                     backend,
@@ -2222,6 +2270,17 @@ fn failure_of(source: &(dyn std::error::Error + 'static)) -> Error {
 fn refusal_of(source: &(dyn std::error::Error + 'static)) -> Option<Refusal> {
     let mut cause = Some(source);
     while let Some(error) = cause {
+        if let Some(err) = error.downcast_ref::<S3HttpError>() {
+            if err.retryable {
+                return None;
+            }
+            let passes = [408, 409, 416, 429].contains(&err.status);
+            return match err.status {
+                401 | 403 => Some(Refusal::Denied),
+                400..=499 if !passes => Some(Refusal::Request),
+                _ => None,
+            };
+        }
         if let Some(status) = http_status(error) {
             let passes = [408, 409, 416, 429].contains(&status);
             return match status {
@@ -2658,7 +2717,7 @@ impl ObjectBucket {
         mode: PutMode,
     ) -> Result<Version, Error> {
         let backend = self.no_retry.as_ref().unwrap_or(&self.backend).clone();
-        self.object_put_on(backend, key, bytes, mode).await
+        self.object_put_on(backend, key, bytes, mode, false).await
     }
 
     /// Streams `size` bytes from `file` (bypassing the host OS page cache via `direct::read_at`)
@@ -2698,20 +2757,39 @@ impl ObjectBucket {
                     Err(err) => Err(err),
                 }
             }
-            FileCreate::HttpS3 { s3, client, region, s3_express, skip_signature, multipart } => {
-                s3_multipart_create(
-                    s3,
-                    client,
-                    region,
-                    *s3_express,
-                    *skip_signature,
-                    multipart,
-                    &path,
-                    file,
-                    size,
-                    expected_sha256,
-                )
-                .await
+            FileCreate::HttpS3 {
+                s3,
+                client,
+                region,
+                s3_express,
+                skip_signature,
+                multipart,
+                faults,
+            } => {
+                let admit = match faults {
+                    Some(faults) => crate::faults::admit(faults, crate::faults::Op::Write, size)
+                        .await
+                        .map(|_| ()),
+                    None => Ok(()),
+                };
+                match admit {
+                    Ok(()) => {
+                        s3_multipart_create(
+                            s3,
+                            client,
+                            region,
+                            *s3_express,
+                            *skip_signature,
+                            multipart,
+                            &path,
+                            file,
+                            size,
+                            expected_sha256,
+                        )
+                        .await
+                    }
+                    Err(err) => Err(err),
+                }
             }
             FileCreate::InProcess => {
                 in_process_put_file_create(
@@ -2757,7 +2835,7 @@ impl ObjectBucket {
         bytes: bytes::Bytes,
         mode: PutMode,
     ) -> impl Future<Output = Result<Version, Error>> + Send {
-        self.object_put_on(self.backend.clone(), key, bytes, mode)
+        self.object_put_on(self.backend.clone(), key, bytes, mode, true)
     }
 
     fn object_put_on(
@@ -2766,6 +2844,7 @@ impl ObjectBucket {
         key: &str,
         bytes: bytes::Bytes,
         mode: PutMode,
+        allow_multipart: bool,
     ) -> impl Future<Output = Result<Version, Error>> + Send {
         let path = self.path(key);
         let (request, mode) = match mode {
@@ -2805,7 +2884,45 @@ impl ObjectBucket {
             if let Some(slot) = slot.as_mut() {
                 slot.arm();
             }
-            let result = backend.put_opts(&path, PutPayload::from(bytes), options).await;
+            let result = match &self.file_create {
+                FileCreate::HttpS3 {
+                    s3,
+                    client,
+                    region,
+                    s3_express,
+                    skip_signature,
+                    multipart,
+                    faults,
+                } if allow_multipart
+                    && matches!(options.mode, object_store::PutMode::Create)
+                    && bytes.len() >= S3_MULTIPART_THRESHOLD
+                    && !multipart.ssec_configured =>
+                {
+                    let admit = match faults {
+                        Some(faults) => crate::faults::admit(faults, crate::faults::Op::Write, len)
+                            .await
+                            .map(|_| ()),
+                        None => Ok(()),
+                    };
+                    match admit {
+                        Ok(()) => {
+                            s3_multipart_bytes_create(
+                                s3,
+                                client,
+                                region,
+                                *s3_express,
+                                *skip_signature,
+                                multipart,
+                                &path,
+                                bytes,
+                            )
+                            .await
+                        }
+                        Err(err) => Err(err),
+                    }
+                }
+                _ => backend.put_opts(&path, PutPayload::from(bytes), options).await,
+            };
             if let Some(slot) = slot {
                 slot.wrote();
             }
@@ -3456,6 +3573,74 @@ fn s3_object_url(bucket_endpoint: &str, path: &Path) -> object_store::Result<req
     Ok(url)
 }
 
+/// Typed non-2xx HTTP response from direct S3 multipart calls so [`refusal_of`] classifies
+/// 401/403/4xx/5xx identically to `object_store`'s retry client while keeping recoverable S3
+/// multipart errors (`404 NoSuchUpload`, `400 RequestTimeout`, `SlowDown`, `5xx`, `429`, `408`)
+/// retryable and letting [`failure_of`] catch `ExpiredToken`/`TokenRefreshRequired`/
+/// `RequestExpired` for credential refresh (board 17253).
+#[derive(Debug)]
+struct S3HttpError {
+    status: u16,
+    retryable: bool,
+    message: String,
+}
+
+impl std::fmt::Display for S3HttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for S3HttpError {}
+
+fn s3_error_code(body: &str) -> Option<String> {
+    match parse_s3_xml_doc(body) {
+        Ok((root, children)) if root == "Error" => {
+            s3_xml_child(&children, "Code").map(str::to_owned)
+        }
+        _ => None,
+    }
+}
+
+/// Whether an S3 `UploadPart` response error can succeed if retried on the SAME `upload_id`.
+/// AWS S3 returns HTTP 400 `RequestTimeout` (not 408) when a congested upload socket stalls.
+fn s3_is_retryable_part_error(status: reqwest::StatusCode, code: Option<&str>) -> bool {
+    status.is_server_error()
+        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        || status == reqwest::StatusCode::REQUEST_TIMEOUT
+        || matches!(
+            code,
+            Some("RequestTimeout" | "SlowDown" | "InternalError" | "ServiceUnavailable")
+        )
+}
+
+/// Whether an S3 multipart HTTP error should classify as retryable (`Error::Unavailable`, letting
+/// the outer `bucket::create` retry loop initiate a fresh multipart upload) rather than latching
+/// `Error::Refused`. Includes `404 NoSuchUpload` (incomplete multipart upload expired or store
+/// restarted mid-upload) in addition to per-part transient errors.
+fn s3_is_retryable_upload_error(status: reqwest::StatusCode, code: Option<&str>) -> bool {
+    s3_is_retryable_part_error(status, code)
+        || (status == reqwest::StatusCode::NOT_FOUND && code == Some("NoSuchUpload"))
+}
+
+fn s3_http_error(
+    path: &Path,
+    op: &str,
+    status: reqwest::StatusCode,
+    body: &str,
+) -> object_store::Error {
+    let code = s3_error_code(body);
+    let retryable = s3_is_retryable_upload_error(status, code.as_deref());
+    object_store::Error::Generic {
+        store: "cladefs",
+        source: Box::new(S3HttpError {
+            status: status.as_u16(),
+            retryable,
+            message: format!("{path}: {op} failed with {status}: {body}"),
+        }),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn s3_send_signed(
     s3: &Arc<object_store::aws::AmazonS3>,
@@ -3488,16 +3673,22 @@ async fn s3_send_signed(
             .try_authorize(&mut http_req, None)?;
     }
     let (parts, _) = http_req.into_parts();
-    let mut req = client.request(method, url).body(body);
+    let mut req = reqwest::Request::new(method, url);
     for (header_name, header_value) in parts.headers {
         if let Some(header_name) = header_name {
-            req = req.header(header_name, header_value);
+            req.headers_mut().append(header_name, header_value);
         }
     }
-    req.send().await.map_err(|err| object_store::Error::Generic {
-        store: "cladefs",
-        source: Box::new(err.without_url()),
-    })
+    crate::client::execute_watched(
+        client,
+        req,
+        body,
+        multipart.stall,
+        &multipart.clock,
+        &multipart.bucket_name,
+    )
+    .await
+    .map_err(|err| object_store::Error::Generic { store: "cladefs", source: Box::new(err) })
 }
 
 struct S3AbortState {
@@ -3578,15 +3769,8 @@ impl Drop for S3AbortGuard {
     }
 }
 
-/// Streams `size` bytes from `file` to S3/R2/S3 Express via native multipart upload in 8 MiB parts,
-/// verifying `expected_sha256` before `CompleteMultipartUpload`, preserving configured S3
-/// encryption/requester-pays headers, working without credentials when `skip_signature` is set,
-/// enforcing atomic create-if-absent via `If-None-Match: *` on `CompleteMultipartUpload`, requiring
-/// a complete parsed `<CompleteMultipartUploadResult>` with `<ETag>`, and aborting unfinished
-/// uploads on any error or cancellation (board 15908, review 861 #5034/#5037/#5051, review 865
-/// #5071/#5074/#5075).
 #[allow(clippy::too_many_arguments)]
-async fn s3_multipart_create(
+async fn s3_initiate_multipart(
     s3: &Arc<object_store::aws::AmazonS3>,
     client: &reqwest::Client,
     region: &str,
@@ -3594,22 +3778,8 @@ async fn s3_multipart_create(
     skip_signature: bool,
     multipart: &S3MultipartConfig,
     path: &Path,
-    file: Arc<host_fs::File>,
-    size: u64,
-    expected_sha256: [u8; 32],
-) -> object_store::Result<object_store::PutResult> {
-    use sha2::Digest as _;
-    const PART_BYTES: usize = 8 << 20;
-
-    if multipart.ssec_configured {
-        return Err(object_store::Error::NotSupported {
-            source: "streaming S3 multipart create does not support SSE-C customer keys".into(),
-        });
-    }
-
-    let base = s3_object_url(&multipart.bucket_endpoint, path)?;
-
-    // 1. CreateMultipartUpload (`POST /{key}?uploads`).
+    base: &reqwest::Url,
+) -> object_store::Result<(String, S3AbortGuard)> {
     let mut create_url = base.clone();
     create_url.set_query(Some("uploads="));
     let mut create_headers: Vec<(&str, &str)> =
@@ -3629,18 +3799,11 @@ async fn s3_multipart_create(
     )
     .await?;
     let create_status = create_resp.status();
-    let create_body = create_resp.text().await.map_err(|err| object_store::Error::Generic {
-        store: "cladefs",
-        source: Box::new(err.without_url()),
-    })?;
+    let create_body = crate::client::response_text_watched(create_resp, multipart.stall)
+        .await
+        .map_err(|err| object_store::Error::Generic { store: "cladefs", source: Box::new(err) })?;
     if !create_status.is_success() {
-        return Err(object_store::Error::Generic {
-            store: "cladefs",
-            source: format!(
-                "{path}: CreateMultipartUpload failed with {create_status}: {create_body}"
-            )
-            .into(),
-        });
+        return Err(s3_http_error(path, "CreateMultipartUpload", create_status, &create_body));
     }
     let (create_root, create_children) =
         parse_s3_xml_doc(&create_body).map_err(|reason| object_store::Error::Generic {
@@ -3664,8 +3827,7 @@ async fn s3_multipart_create(
             source: format!("{path}: CreateMultipartUpload missing <UploadId>").into(),
         })?
         .to_owned();
-
-    let mut guard = S3AbortGuard(Some(S3AbortState {
+    let guard = S3AbortGuard(Some(S3AbortState {
         s3: Arc::clone(s3),
         client: client.clone(),
         region: region.to_owned(),
@@ -3675,109 +3837,102 @@ async fn s3_multipart_create(
         base: base.clone(),
         upload_id: upload_id.clone(),
     }));
+    Ok((upload_id, guard))
+}
 
-    // 2. UploadPart (`PUT /{key}?partNumber={n}&uploadId={id}`) in 8 MiB slices while hashing.
-    let mut hasher = sha2::Sha256::new();
-    let mut parts: Vec<(u32, String)> = Vec::new();
-    let mut offset = 0u64;
-    let mut part_number = 1u32;
-    loop {
-        let take = (size - offset).min(PART_BYTES as u64) as usize;
-        let buf = if take == 0 {
-            Vec::new()
-        } else {
-            match read_file_slice(&file, offset, take).await {
-                Ok(buf) => buf,
-                Err(err) => {
-                    guard.abort_now().await;
-                    return Err(err);
-                }
-            }
-        };
-        hasher.update(&buf);
-        let mut part_url = base.clone();
-        part_url
-            .query_pairs_mut()
-            .append_pair("partNumber", &part_number.to_string())
-            .append_pair("uploadId", &upload_id);
-        let part_resp = match s3_send_signed(
-            s3,
-            client,
-            region,
-            s3_express,
-            skip_signature,
-            multipart,
-            hyper::Method::PUT,
-            part_url,
-            &[],
-            bytes::Bytes::from(buf),
-        )
-        .await
-        {
-            Ok(resp) => resp,
-            Err(err) => {
-                guard.abort_now().await;
-                return Err(err);
-            }
-        };
-        if !part_resp.status().is_success() {
-            let status = part_resp.status();
-            let text = match part_resp.text().await {
-                Ok(text) => text,
-                Err(err) => format!("<unreadable error body: {err}>"),
-            };
-            guard.abort_now().await;
-            return Err(object_store::Error::Generic {
-                store: "cladefs",
-                source: format!("{path}: UploadPart {part_number} failed with {status}: {text}")
-                    .into(),
-            });
-        }
-        let etag = match part_resp.headers().get(reqwest::header::ETAG).map(|v| v.to_str()) {
-            Some(Ok(etag)) => etag.to_owned(),
-            Some(Err(err)) => {
-                guard.abort_now().await;
-                return Err(object_store::Error::Generic {
+#[allow(clippy::too_many_arguments)]
+async fn s3_upload_part_once(
+    s3: &Arc<object_store::aws::AmazonS3>,
+    client: &reqwest::Client,
+    region: &str,
+    s3_express: bool,
+    skip_signature: bool,
+    multipart: &S3MultipartConfig,
+    path: &Path,
+    base: &reqwest::Url,
+    upload_id: &str,
+    part_number: u32,
+    body: bytes::Bytes,
+) -> Result<String, (object_store::Error, bool)> {
+    let mut part_url = base.clone();
+    part_url
+        .query_pairs_mut()
+        .append_pair("partNumber", &part_number.to_string())
+        .append_pair("uploadId", upload_id);
+    let part_resp = s3_send_signed(
+        s3,
+        client,
+        region,
+        s3_express,
+        skip_signature,
+        multipart,
+        hyper::Method::PUT,
+        part_url,
+        &[],
+        body,
+    )
+    .await
+    .map_err(|err| {
+        let retryable = matches!(error(&err), Error::Unavailable);
+        (err, retryable)
+    })?;
+    if !part_resp.status().is_success() {
+        let status = part_resp.status();
+        // Propagate transport resets/stalls while reading error bodies as retryable transport
+        // errors instead of swallowing them into a 4xx S3HttpError (which could mask
+        // ExpiredToken/RequestTimeout and latch Refusal::Request; board 17253).
+        let text = crate::client::response_text_watched(part_resp, multipart.stall).await.map_err(
+            |err| (object_store::Error::Generic { store: "cladefs", source: Box::new(err) }, true),
+        )?;
+        let code = s3_error_code(&text);
+        let err = s3_http_error(path, &format!("UploadPart {part_number}"), status, &text);
+        return Err((err, s3_is_retryable_part_error(status, code.as_deref())));
+    }
+    let etag = match part_resp.headers().get(reqwest::header::ETAG).map(|v| v.to_str()) {
+        Some(Ok(etag)) => etag.to_owned(),
+        Some(Err(err)) => {
+            return Err((
+                object_store::Error::Generic {
                     store: "cladefs",
                     source: format!("{path}: UploadPart {part_number} invalid ETag: {err}").into(),
-                });
-            }
-            None => {
-                guard.abort_now().await;
-                return Err(object_store::Error::Generic {
+                },
+                false,
+            ));
+        }
+        None => {
+            return Err((
+                object_store::Error::Generic {
                     store: "cladefs",
                     source: format!("{path}: UploadPart {part_number} missing ETag").into(),
-                });
-            }
-        };
-        parts.push((part_number, etag));
-        offset = offset.saturating_add(take as u64);
-        part_number = part_number.saturating_add(1);
-        if offset >= size {
-            break;
+                },
+                false,
+            ));
         }
-    }
+    };
+    Ok(etag)
+}
 
-    // 3. Verify whole-pack SHA-256 BEFORE calling CompleteMultipartUpload.
-    let actual: [u8; 32] = hasher.finalize().into();
-    if actual != expected_sha256 {
-        guard.abort_now().await;
-        return Err(object_store::Error::Generic {
-            store: "cladefs",
-            source: Box::new(IntegrityMismatch(format!(
-                "pack content changed on disk before upload of {path}"
-            ))),
-        });
-    }
-
-    // 4. CompleteMultipartUpload (`POST /{key}?uploadId={id}`) with `If-None-Match: *`.
+#[allow(clippy::too_many_arguments)]
+async fn s3_complete_multipart(
+    s3: &Arc<object_store::aws::AmazonS3>,
+    client: &reqwest::Client,
+    region: &str,
+    s3_express: bool,
+    skip_signature: bool,
+    multipart: &S3MultipartConfig,
+    path: &Path,
+    base: &reqwest::Url,
+    upload_id: &str,
+    parts: &[(u32, String)],
+    guard: &mut S3AbortGuard,
+) -> object_store::Result<object_store::PutResult> {
     let mut xml = String::from("<CompleteMultipartUpload>");
-    for (num, etag) in &parts {
+    for (num, etag) in parts {
         xml.push_str(&format!("<Part><PartNumber>{num}</PartNumber><ETag>{etag}</ETag></Part>"));
     }
     xml.push_str("</CompleteMultipartUpload>");
     let mut complete_url = base.clone();
-    complete_url.query_pairs_mut().append_pair("uploadId", &upload_id);
+    complete_url.query_pairs_mut().append_pair("uploadId", upload_id);
     let complete_resp = match s3_send_signed(
         s3,
         client,
@@ -3804,14 +3959,11 @@ async fn s3_multipart_create(
     // completing: propagate body read failures and require a parsed
     // `<CompleteMultipartUploadResult>` with non-empty `<ETag>` before acknowledging durability
     // (#5071).
-    let body = match complete_resp.text().await {
+    let body = match crate::client::response_text_watched(complete_resp, multipart.stall).await {
         Ok(body) => body,
         Err(err) => {
             guard.abort_now().await;
-            return Err(object_store::Error::Generic {
-                store: "cladefs",
-                source: Box::new(err.without_url()),
-            });
+            return Err(object_store::Error::Generic { store: "cladefs", source: Box::new(err) });
         }
     };
     // Parse the XML document strictly so `<Error ...>` with attributes or diagnostic CDATA
@@ -3840,10 +3992,7 @@ async fn s3_multipart_create(
     }
     if !status.is_success() {
         guard.abort_now().await;
-        return Err(object_store::Error::Generic {
-            store: "cladefs",
-            source: format!("{path}: CompleteMultipartUpload failed ({status}): {body}").into(),
-        });
+        return Err(s3_http_error(path, "CompleteMultipartUpload", status, &body));
     }
     let e_tag = match parsed {
         Ok((root, children)) if root == "CompleteMultipartUploadResult" => {
@@ -3896,6 +4045,241 @@ async fn s3_multipart_create(
         None => None,
     };
     Ok(object_store::PutResult { e_tag: Some(e_tag), version, extensions: Default::default() })
+}
+
+/// Uploads an already-buffered large object (`bytes.len() >= S3_MULTIPART_THRESHOLD`) to
+/// S3/R2/S3 Express via parallel zero-copy 8 MiB `UploadPart` requests (`Bytes::slice`) bounded
+/// both per-object ([`S3_MULTIPART_CONCURRENCY`]) and per-bucket
+/// ([`S3_MULTIPART_MAX_PARTS_IN_FLIGHT`]), completing atomically with `If-None-Match: *` and
+/// aborting cleanly on any error or future cancellation (board 17253).
+#[allow(clippy::too_many_arguments)]
+async fn s3_multipart_bytes_create(
+    s3: &Arc<object_store::aws::AmazonS3>,
+    client: &reqwest::Client,
+    region: &str,
+    s3_express: bool,
+    skip_signature: bool,
+    multipart: &S3MultipartConfig,
+    path: &Path,
+    bytes: bytes::Bytes,
+) -> object_store::Result<object_store::PutResult> {
+    if multipart.ssec_configured {
+        return Err(object_store::Error::NotSupported {
+            source: "S3 multipart create does not support SSE-C customer keys".into(),
+        });
+    }
+    let base = s3_object_url(&multipart.bucket_endpoint, path)?;
+    let (upload_id, mut guard) = s3_initiate_multipart(
+        s3,
+        client,
+        region,
+        s3_express,
+        skip_signature,
+        multipart,
+        path,
+        &base,
+    )
+    .await?;
+
+    let total = bytes.len();
+    let mut part_ranges: Vec<(u32, std::ops::Range<usize>)> = Vec::new();
+    let mut offset = 0usize;
+    let mut part_number = 1u32;
+    while offset < total {
+        let end = (offset + S3_MULTIPART_PART_BYTES).min(total);
+        part_ranges.push((part_number, offset..end));
+        offset = end;
+        part_number = part_number.saturating_add(1);
+    }
+
+    let upload_id_ref = upload_id.as_str();
+    let base_ref = &base;
+    let bytes_ref = &bytes;
+    let uploaded = stream::iter(part_ranges)
+        .map(|(part_number, range)| async move {
+            let mut attempt = 0u32;
+            loop {
+                let permit = multipart.part_permits.acquire().await.map_err(|_| {
+                    object_store::Error::Generic {
+                        store: "cladefs",
+                        source: "S3 multipart part semaphore closed".into(),
+                    }
+                })?;
+                let res = s3_upload_part_once(
+                    s3,
+                    client,
+                    region,
+                    s3_express,
+                    skip_signature,
+                    multipart,
+                    path,
+                    base_ref,
+                    upload_id_ref,
+                    part_number,
+                    bytes_ref.slice(range.clone()),
+                )
+                .await;
+                drop(permit);
+                match res {
+                    Ok(etag) => return Ok((part_number, etag)),
+                    Err((err, true)) if attempt < S3_MULTIPART_PART_RETRIES => {
+                        attempt += 1;
+                        log::debug!(
+                            "cladefs: transient S3 UploadPart {part_number} error for {path} \
+                             (attempt {attempt}/{S3_MULTIPART_PART_RETRIES}): {err}; retrying"
+                        );
+                        let delay = std::time::Duration::from_millis(100 * u64::from(attempt));
+                        tokio::time::sleep(delay).await;
+                    }
+                    Err((err, _)) => return Err(err),
+                }
+            }
+        })
+        .buffer_unordered(S3_MULTIPART_CONCURRENCY)
+        .try_collect::<Vec<(u32, String)>>()
+        .await;
+
+    let mut parts = match uploaded {
+        Ok(parts) => parts,
+        Err(err) => {
+            guard.abort_now().await;
+            return Err(err);
+        }
+    };
+    parts.sort_unstable_by_key(|(num, _)| *num);
+
+    s3_complete_multipart(
+        s3,
+        client,
+        region,
+        s3_express,
+        skip_signature,
+        multipart,
+        path,
+        &base,
+        &upload_id,
+        &parts,
+        &mut guard,
+    )
+    .await
+}
+
+/// Streams `size` bytes from `file` to S3/R2/S3 Express via native multipart upload in 8 MiB parts,
+/// verifying `expected_sha256` before `CompleteMultipartUpload`, preserving configured S3
+/// encryption/requester-pays headers, working without credentials when `skip_signature` is set,
+/// enforcing atomic create-if-absent via `If-None-Match: *` on `CompleteMultipartUpload`, requiring
+/// a complete parsed `<CompleteMultipartUploadResult>` with `<ETag>`, and aborting unfinished
+/// uploads on any error or cancellation (board 15908, review 861 #5034/#5037/#5051, review 865
+/// #5071/#5074/#5075).
+#[allow(clippy::too_many_arguments)]
+async fn s3_multipart_create(
+    s3: &Arc<object_store::aws::AmazonS3>,
+    client: &reqwest::Client,
+    region: &str,
+    s3_express: bool,
+    skip_signature: bool,
+    multipart: &S3MultipartConfig,
+    path: &Path,
+    file: Arc<host_fs::File>,
+    size: u64,
+    expected_sha256: [u8; 32],
+) -> object_store::Result<object_store::PutResult> {
+    use sha2::Digest as _;
+
+    if multipart.ssec_configured {
+        return Err(object_store::Error::NotSupported {
+            source: "streaming S3 multipart create does not support SSE-C customer keys".into(),
+        });
+    }
+
+    let base = s3_object_url(&multipart.bucket_endpoint, path)?;
+    let (upload_id, mut guard) = s3_initiate_multipart(
+        s3,
+        client,
+        region,
+        s3_express,
+        skip_signature,
+        multipart,
+        path,
+        &base,
+    )
+    .await?;
+
+    // 2. UploadPart (`PUT /{key}?partNumber={n}&uploadId={id}`) in 8 MiB slices while hashing.
+    let mut hasher = sha2::Sha256::new();
+    let mut parts: Vec<(u32, String)> = Vec::new();
+    let mut offset = 0u64;
+    let mut part_number = 1u32;
+    loop {
+        let take = (size - offset).min(S3_MULTIPART_PART_BYTES as u64) as usize;
+        let buf = if take == 0 {
+            Vec::new()
+        } else {
+            match read_file_slice(&file, offset, take).await {
+                Ok(buf) => buf,
+                Err(err) => {
+                    guard.abort_now().await;
+                    return Err(err);
+                }
+            }
+        };
+        hasher.update(&buf);
+        let etag = match s3_upload_part_once(
+            s3,
+            client,
+            region,
+            s3_express,
+            skip_signature,
+            multipart,
+            path,
+            &base,
+            &upload_id,
+            part_number,
+            bytes::Bytes::from(buf),
+        )
+        .await
+        {
+            Ok(etag) => etag,
+            Err((err, _)) => {
+                guard.abort_now().await;
+                return Err(err);
+            }
+        };
+        parts.push((part_number, etag));
+        offset = offset.saturating_add(take as u64);
+        part_number = part_number.saturating_add(1);
+        if offset >= size {
+            break;
+        }
+    }
+
+    // 3. Verify whole-pack SHA-256 BEFORE calling CompleteMultipartUpload.
+    let actual: [u8; 32] = hasher.finalize().into();
+    if actual != expected_sha256 {
+        guard.abort_now().await;
+        return Err(object_store::Error::Generic {
+            store: "cladefs",
+            source: Box::new(IntegrityMismatch(format!(
+                "pack content changed on disk before upload of {path}"
+            ))),
+        });
+    }
+
+    // 4. CompleteMultipartUpload (`POST /{key}?uploadId={id}`) with `If-None-Match: *`.
+    s3_complete_multipart(
+        s3,
+        client,
+        region,
+        s3_express,
+        skip_signature,
+        multipart,
+        path,
+        &base,
+        &upload_id,
+        &parts,
+        &mut guard,
+    )
+    .await
 }
 
 /// cladefs: the longest a write is held by [`zombie_hold`].
@@ -4578,6 +4962,176 @@ pub(crate) mod tests {
             // Calling `settle` after abandoning must fail cleanly without hanging.
             assert!(second.settle().await.is_err());
             drop(second);
+        });
+    }
+
+    /// Board 17253: large S3 `PutMode::Create` objects (>= `S3_MULTIPART_THRESHOLD`) upload via
+    /// parallel 8 MiB multipart parts across multiple TCP connections, beating single-connection
+    /// bandwidth while preserving exact bytes and leaving zero leaked multipart uploads.
+    #[cfg(not(madsim))]
+    #[test]
+    fn s3_large_create_uses_parallel_multipart_and_scales_throughput() {
+        runtime().block_on(async {
+            let server = S3Server::start(None);
+            // 16 MiB/s per TCP request: a 32 MiB single PUT takes ~2,005 ms, while 4 parallel
+            // 8 MiB multipart parts finish in ~510 ms.
+            server.set_prefix_network("", std::time::Duration::from_millis(5), Some(16 << 20));
+            let bucket = s3(&server, "mp", &Client::DEFAULT);
+
+            let small = vec![0x5Au8; 1 << 20];
+            let small_created =
+                crate::bucket::create(&*bucket, "segments/small", small.clone()).await.unwrap();
+            assert!(matches!(small_created, crate::bucket::Created::Created(_)));
+            assert_eq!(server.requests().get("put").copied().unwrap_or(0), 1);
+            assert_eq!(server.requests().get("create-multipart").copied().unwrap_or(0), 0);
+
+            let large_len = S3_MULTIPART_THRESHOLD * 2;
+            let large: Vec<u8> = (0..large_len).map(|i| ((i * 31) ^ (i >> 9)) as u8).collect();
+            let started = std::time::Instant::now();
+            let created =
+                crate::bucket::create(&*bucket, "segments/large", large.clone()).await.unwrap();
+            let elapsed = started.elapsed();
+            assert!(matches!(created, crate::bucket::Created::Created(_)));
+
+            let reqs = server.requests();
+            assert_eq!(reqs.get("create-multipart").copied().unwrap_or(0), 1, "{reqs:?}");
+            assert_eq!(reqs.get("put-part").copied().unwrap_or(0), 4, "{reqs:?}");
+            assert_eq!(reqs.get("complete-multipart").copied().unwrap_or(0), 1, "{reqs:?}");
+            assert_eq!(server.active_multipart_uploads(), 0);
+            assert!(
+                server.connections() >= 2,
+                "expected parallel TCP connections for multipart parts, got {}",
+                server.connections()
+            );
+            assert!(
+                elapsed < std::time::Duration::from_millis(1600),
+                "parallel 4-part multipart upload took {elapsed:?}, expected well below 2s single-stream time"
+            );
+
+            let fetched = bucket.get("segments/large").await.unwrap();
+            assert_eq!(fetched.bytes.len(), large.len());
+            assert_eq!(fetched.bytes.as_slice(), large.as_slice());
+        });
+    }
+
+    /// Board 17253: parallel S3 multipart create enforces `If-None-Match: *` (`AlreadyExists`),
+    /// classifies 403 refusals as `Refusal::Denied`, and aborts incomplete multipart uploads with
+    /// zero leaks on collision or error.
+    #[cfg(not(madsim))]
+    #[test]
+    fn s3_multipart_create_enforces_if_none_match_and_aborts_cleanly() {
+        runtime().block_on(async {
+            let server = S3Server::start(None);
+            let bucket = s3(&server, "mp-err", &Client::DEFAULT);
+
+            bucket
+                .put("segments/existing", bytes::Bytes::from_static(b"original"), PutMode::Create)
+                .await
+                .unwrap();
+
+            let payload = bytes::Bytes::from(vec![0xABu8; S3_MULTIPART_THRESHOLD]);
+            let err = bucket.put("segments/existing", payload.clone(), PutMode::Create).await;
+            assert_eq!(err, Err(Error::AlreadyExists));
+            assert_eq!(server.requests().get("abort-multipart").copied().unwrap_or(0), 1);
+            assert_eq!(server.active_multipart_uploads(), 0);
+            assert_eq!(
+                bucket.get("segments/existing").await.unwrap().bytes.as_slice(),
+                b"original"
+            );
+
+            server.answering(Some(403));
+            let err = bucket.put("segments/denied", payload, PutMode::Create).await;
+            assert_eq!(err, Err(Error::Refused(Refusal::Denied)));
+            assert_eq!(server.active_multipart_uploads(), 0);
+        });
+    }
+
+    /// Board 17253: recoverable S3 multipart 4xx errors (`400 RequestTimeout` on `UploadPart`,
+    /// `404 NoSuchUpload` when an upload expires mid-flight) retry as transient / `Unavailable`
+    /// instead of latching `Error::Refused(Refusal::Request)`, while permanent `400 InvalidArgument`
+    /// still refuses cleanly.
+    #[cfg(not(madsim))]
+    #[test]
+    fn s3_multipart_transient_400_request_timeout_and_404_no_such_upload_retry() {
+        runtime().block_on(async {
+            let server = S3Server::start(None);
+            let bucket = s3(&server, "mp-retry", &Client::DEFAULT);
+            let payload = vec![0x7Cu8; S3_MULTIPART_THRESHOLD];
+
+            // 400 RequestTimeout on UploadPart retries the part within the same multipart upload.
+            server.fail_next_upload_part(400, "RequestTimeout");
+            let created = crate::bucket::create(&*bucket, "segments/req-timeout", payload.clone())
+                .await
+                .unwrap();
+            assert!(matches!(created, crate::bucket::Created::Created(_)));
+            assert_eq!(server.requests().get("create-multipart").copied().unwrap_or(0), 1);
+            assert_eq!(server.requests().get("put-part").copied().unwrap_or(0), 3);
+            assert_eq!(server.active_multipart_uploads(), 0);
+
+            // 404 NoSuchUpload classifies as retryable Error::Unavailable (not Refusal::Request),
+            // so outer `bucket::create` initiates a fresh multipart upload and succeeds.
+            server.fail_next_upload_part(404, "NoSuchUpload");
+            let single = bucket
+                .put(
+                    "segments/no-such-single",
+                    bytes::Bytes::from(payload.clone()),
+                    PutMode::Create,
+                )
+                .await;
+            assert_eq!(single, Err(Error::Unavailable));
+            assert_eq!(server.active_multipart_uploads(), 0);
+
+            server.fail_next_upload_part(404, "NoSuchUpload");
+            let retried =
+                crate::bucket::create(&*bucket, "segments/no-such-retry", payload.clone())
+                    .await
+                    .unwrap();
+            assert!(matches!(retried, crate::bucket::Created::Created(_)));
+            assert_eq!(server.active_multipart_uploads(), 0);
+
+            // Permanent 400 InvalidArgument still refuses without retrying forever.
+            server.fail_next_upload_part(400, "InvalidArgument");
+            let refused = bucket
+                .put("segments/invalid-arg", bytes::Bytes::from(payload), PutMode::Create)
+                .await;
+            assert_eq!(refused, Err(Error::Refused(Refusal::Request)));
+            assert_eq!(server.active_multipart_uploads(), 0);
+        });
+    }
+
+    /// Board 17253: `FileCreate::HttpS3` honors `Faults` injection on >= 16 MiB S3 multipart
+    /// creates rather than bypassing `Faulty` when routing directly over `reqwest::Client`.
+    #[cfg(not(madsim))]
+    #[test]
+    fn s3_multipart_create_honors_fault_injection() {
+        runtime().block_on(async {
+            let server = S3Server::start(None);
+            let url = "s3://cladefs/mp-faults";
+            let mut reached = reach(url, server.options(), &Client::DEFAULT).unwrap();
+            let faults = crate::faults::Faults::new(std::time::Duration::ZERO, None);
+            if let FileCreate::HttpS3 { faults: slot, .. } = &mut reached.file_create {
+                *slot = Some(faults.clone());
+            } else {
+                panic!("expected FileCreate::HttpS3");
+            }
+            let bucket = ObjectBucket::reached(reached);
+            let payload = bytes::Bytes::from(vec![0x33u8; S3_MULTIPART_THRESHOLD]);
+
+            faults.set(crate::faults::Fault {
+                failing: crate::faults::Failing::Unavailable,
+                ..Default::default()
+            });
+            let err = bucket.put("segments/unavail", payload.clone(), PutMode::Create).await;
+            assert_eq!(err, Err(Error::Unavailable));
+            assert_eq!(server.requests().get("create-multipart").copied().unwrap_or(0), 0);
+
+            faults.set(crate::faults::Fault {
+                failing: crate::faults::Failing::Forbidden,
+                ..Default::default()
+            });
+            let err = bucket.put("segments/forbid", payload, PutMode::Create).await;
+            assert_eq!(err, Err(Error::Refused(Refusal::Denied)));
+            assert_eq!(server.requests().get("create-multipart").copied().unwrap_or(0), 0);
         });
     }
 }

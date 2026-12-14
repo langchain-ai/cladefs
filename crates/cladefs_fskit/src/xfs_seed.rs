@@ -97,6 +97,17 @@ fn stamp_uuid_and_crcs(
     Ok(())
 }
 
+/// Decodes a sparse RLE XFS v5 seed image, validates all 4 AG superblocks and the clean-unmount
+/// log header, stamps `uuid`, and recomputes little-endian CRC32C checksums.
+pub fn parse_and_stamp_xfs_seed(
+    rle: &[u8],
+    uuid: [u8; 16],
+) -> Result<BTreeMap<u32, [u8; XFS_BLOCK_SIZE]>> {
+    let mut blocks = decode_seed_blocks::<XFS_BLOCK_SIZE>("XFS", rle)?;
+    stamp_uuid_and_crcs(&mut blocks, uuid)?;
+    Ok(blocks)
+}
+
 /// Formats `backing` with a clean XFS v5 filesystem stamped with `uuid`, flushing durably before
 /// returning. `backing` must be writable and have capacity `>= XFS_SEED_MIN_BYTES`.
 pub fn format_xfs_backing(backing: &dyn BlockBacking, uuid: [u8; 16]) -> Result<()> {
@@ -109,8 +120,7 @@ pub fn format_xfs_backing(backing: &dyn BlockBacking, uuid: [u8; 16]) -> Result<
         disk_size
     );
 
-    let mut blocks = decode_seed_blocks::<XFS_BLOCK_SIZE>("XFS", XFS_SEED_RLE)?;
-    stamp_uuid_and_crcs(&mut blocks, uuid)?;
+    let blocks = parse_and_stamp_xfs_seed(XFS_SEED_RLE, uuid)?;
 
     for (&blk_idx, data) in &blocks {
         let offset = u64::from(blk_idx)

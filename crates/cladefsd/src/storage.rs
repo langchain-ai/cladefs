@@ -106,11 +106,12 @@ pub(super) fn part_cache(daemon: &Daemon) -> Result<Option<Arc<Cache>>, Errno> {
 pub(super) const DEFAULT_PART_CACHE_BYTES: u64 = u64::MAX;
 
 /// Opens `daemon`'s part cache explicitly over `dirs` with aggregate `capacity` (used by TOML
-/// `boot_with_config` via `DiskPool`).
+/// `boot_with_config` via `DiskPool` or explicit `[disk].part_cache_dirs`).
 pub(super) fn open_part_cache_with(
     daemon: &Daemon,
     dirs: &[PathBuf],
     capacity: u64,
+    cross_device: bool,
 ) -> Result<Option<Arc<Cache>>, String> {
     let mut opened = daemon.part_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(cache) = &*opened {
@@ -120,7 +121,11 @@ pub(super) fn open_part_cache_with(
         return Ok(opened.insert(None).clone());
     }
     let cache = local_cell::upload::blocking(|| {
-        Cache::open_all_on(daemon.host.bucket_host(), dirs, capacity)
+        if cross_device {
+            Cache::open_all_on_cross_device(daemon.host.bucket_host(), dirs, capacity)
+        } else {
+            Cache::open_all_on(daemon.host.bucket_host(), dirs, capacity)
+        }
     })
     .map_err(|err| {
         let shown = dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(":");

@@ -1545,6 +1545,14 @@ pub fn set_upload_memory_on(host: &crate::Host, bytes: u64) -> Result<(), String
     }
 }
 
+/// Sets the default upload memory budget on `host` (scaled to host RAM at daemon boot, board
+/// 17253) only if no explicit `[bucket].upload_memory` or test override has already initialized it.
+pub fn set_default_upload_memory_on(host: &crate::Host, bytes: u64) {
+    let clamped = bytes.max(crate::OpenCell::MAX_EXTENT);
+    // An existing explicit upload_memory override (or already-opened cell) takes precedence.
+    let _ = host.bucket_state().upload_memory.set(clamped);
+}
+
 /// cladefs: has the host's uploads hold at most `bytes` of the objects they upload at once
 /// (TASK-317): cladefsd's `CLADEFSD_UPLOAD_MEMORY`. However far behind the bucket its open cells
 /// fall, what waits for it is on the host's disk, their write-ahead logs, and what of it is in
@@ -1571,6 +1579,25 @@ pub fn upload_memory_on(host: &crate::Host) -> UploadMemory {
     let uploads = host.bucket_state().uploads();
     let (held, max_held) = uploads.held();
     UploadMemory { held, max_held, budget: uploads.limits().bytes }
+}
+
+/// Host-wide upload dispatch budget limits, queue wait stats, and per-PUT histograms (board 17254).
+#[derive(Clone, Copy, Debug)]
+pub struct UploadBudgetStats {
+    pub limits: fetch::Limits,
+    pub budget: fetch::BudgetStats,
+    pub puts: fetch::UploadPutStats,
+}
+
+/// Snapshot of `host`'s upload budget limits, wait stats, and per-PUT concurrency/histograms
+/// (board 17254).
+pub fn upload_budget_stats_on(host: &crate::Host) -> UploadBudgetStats {
+    let uploads = host.bucket_state().uploads();
+    UploadBudgetStats {
+        limits: uploads.limits(),
+        budget: uploads.stats(),
+        puts: uploads.upload_put_stats(),
+    }
 }
 
 /// cladefs: what the host's uploads hold now, the most they held, and their budget (TASK-317).
@@ -2380,21 +2407,12 @@ mod tests {
         let objects: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
         let gated = Arc::new(Gated::over(objects.clone()));
         let bucket = Arc::new(ObjectBucket::new(gated.clone(), "wal-lag").unrouted());
-        let wal = local_cell::posix_wal::PosixWal::open(
-            dir.path().join("wal"),
-            local_cell::posix_wal::WalOptions {
-                segment_bytes: 256 << 10,
-                preallocate_segments: 1,
-                max_bytes: Some(4 << 20),
-            },
-        )
-        .await
-        .unwrap();
+        let volume = local_cell::wal_volume::WalVolume::open(dir.path(), None).await.unwrap();
         let options = local_cell::upload::Options {
             interval: Duration::from_millis(50),
             max_lag: 2,
             max_lag_bytes: 4096,
-            wal: Some(wal),
+            volume: Some(volume),
             fsync: bucket_cell::layout::Fsync::Wal,
             ..Default::default()
         };
@@ -2428,5 +2446,108 @@ mod tests {
         let (extents, root) = uploaded(&bucket, cell);
         assert_eq!(extents.len(), 14);
         assert_eq!(root.as_deref(), Some(b"outage-14".as_slice()));
+    }
+
+    /// Board 17329: default `Fsync::Ordered` cells must NOT stall on an arbitrary commit-count
+    /// (`max_lag`) or 1 GiB (`max_lag_bytes`) S3 backlog cap while local disk headroom remains
+    /// available; backpressure is governed by `HostDisk::under_pressure()` instead.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ordered_cell_default_does_not_stall_on_upload_backlog() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let dir = tempfile::tempdir().unwrap();
+        let objects: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let gated = Arc::new(Gated::over(objects.clone()));
+        let bucket = Arc::new(ObjectBucket::new(gated.clone(), "ordered-lag").unrouted());
+        let options = local_cell::upload::Options {
+            interval: Duration::from_millis(50),
+            ..Default::default()
+        };
+        assert_eq!(options.max_lag, u64::MAX);
+        assert_eq!(options.max_lag_bytes, u64::MAX);
+        let cell_dir = dir.path().join("cell");
+        let open = kept_in(cell_dir, (1 << 30, None), &bucket, options).await.unwrap();
+        let cell = open.cell();
+
+        write(&open, 1, &pattern(1, BLOCK)).await;
+        open.commit(Some(b"seed")).await.unwrap();
+
+        // Black-hole object storage and push 4,200 ordered commits (past the old 4,096 default
+        // `max_lag` cap) with overwrite/free churn; zero commits may stall on S3 lag.
+        gated.shut.store(true, Relaxed);
+        for seq in 2..=4_201u64 {
+            if seq % 32 == 0 {
+                write(&open, seq, &pattern((seq % 251) as u8, BLOCK)).await;
+                if seq > 64 {
+                    open.free(ExtentId { cell: cell.id, sequence: seq - 32 }).unwrap();
+                }
+            }
+            open.commit_ordered(Some(format!("ord-{seq}").as_bytes())).await.unwrap();
+        }
+        assert_eq!(
+            open.uploader().unwrap().stalls(),
+            0,
+            "default Fsync::Ordered cell must not stall on S3 backlog while local disk has room"
+        );
+
+        gated.shut.store(false, Relaxed);
+        open.wait_uploaded().await.unwrap();
+        let (_, root) = uploaded(&bucket, cell);
+        assert_eq!(root.as_deref(), Some(b"ord-4201".as_slice()));
+    }
+
+    /// Board 17254: commits stalling at the upload lag bound record cumulative wait time in the
+    /// host's `upload_metrics().lag_wait_ns` counter.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn upload_lag_wait_duration_is_recorded_on_host() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let dir = tempfile::tempdir().unwrap();
+        let objects: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let gated = Arc::new(Gated::over(objects.clone()));
+        let bucket = Arc::new(ObjectBucket::new(gated.clone(), "lag-wait-metric").unrouted());
+        let options = local_cell::upload::Options {
+            interval: Duration::from_millis(20),
+            max_lag: 1,
+            max_lag_bytes: 4096,
+            ..Default::default()
+        };
+        let open = Arc::new(
+            kept_in(dir.path().join("cell"), (1 << 30, None), &bucket, options).await.unwrap(),
+        );
+
+        // Seed the first commit before black-holing the bucket.
+        write(&open, 1, &pattern(1, BLOCK)).await;
+        open.commit(Some(b"seed")).await.unwrap();
+
+        let before_ns = local_cell::Host::process().upload_metrics().lag_wait_ns;
+
+        // Black-hole object storage and write enough data to exceed `max_lag_bytes = 4096` so the
+        // ordered commit stalls at `Awaited::Lag`; spawn the ungate task before committing so it
+        // waits for the stall to register, holds the gate shut briefly, and then releases it.
+        gated.shut.store(true, Relaxed);
+        let ungate = Arc::clone(&gated);
+        let open_poll = Arc::clone(&open);
+        let ungate_task = tokio::spawn(async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while open_poll.uploader().unwrap().stalls() == 0
+                && tokio::time::Instant::now() < deadline
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            ungate.shut.store(false, Relaxed);
+        });
+        write(&open, 2, &pattern(2, 2 * BLOCK)).await;
+        open.commit_ordered(Some(b"past-bound")).await.unwrap();
+        write(&open, 3, &pattern(3, 2 * BLOCK)).await;
+        open.commit_ordered(Some(b"stalled")).await.unwrap();
+        ungate_task.await.unwrap();
+        open.wait_uploaded().await.unwrap();
+
+        let after_ns = local_cell::Host::process().upload_metrics().lag_wait_ns;
+        assert!(open.uploader().unwrap().stalls() >= 1, "expected at least one upload lag stall");
+        assert!(
+            after_ns.saturating_sub(before_ns) >= Duration::from_millis(10).as_nanos() as u64,
+            "expected lag_wait_ns to record the stall wait (before={before_ns}, after={after_ns})"
+        );
     }
 }

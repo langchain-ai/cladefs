@@ -51,6 +51,25 @@ _REWIND_SANCOV_FLAGS = select({
     "//conditions:default": [],
 })
 
+_FUZZ_CFG_FLAGS = select({
+    "//tools/bazel:fuzz_enabled": [
+        "--cfg=fuzz",
+    ],
+    "//conditions:default": [],
+})
+
+_FUZZ_SANCOV_FLAGS = select({
+    "//tools/bazel:fuzz_enabled": [
+        "--cfg=fuzz",
+        "-Cpasses=sancov-module",
+        "-Cllvm-args=-sanitizer-coverage-level=3",
+        "-Cllvm-args=-sanitizer-coverage-inline-8bit-counters",
+        "-Cllvm-args=-sanitizer-coverage-pc-table",
+        "-Cllvm-args=-sanitizer-coverage-trace-compares",
+    ],
+    "//conditions:default": [],
+})
+
 # Link every Linux Rust target (glibc, static musl x86_64/aarch64, madsim, rewind, rewind-sancov)
 # with the hermetic lld bundled inside Bazel's rules_rust toolchain (gcc-ld/ld.lld).
 # Why lld everywhere on Linux (instead of GNU ld.bfd or mold):
@@ -87,11 +106,14 @@ def cladefs_rust_library(
         edition = "2024",
         rustc_env = None,
         rustc_flags = None,
+        sancov = True,
         **kwargs):
     merged_rustc_env = {"CARGO_MANIFEST_DIR": native.package_name()}
     if rustc_env:
         merged_rustc_env.update(rustc_env)
-    merged_rustc_flags = (rustc_flags + _REWIND_COV_LIB_FLAGS) if rustc_flags != None else _REWIND_COV_LIB_FLAGS
+    fuzz_flags = _FUZZ_SANCOV_FLAGS if sancov else _FUZZ_CFG_FLAGS
+    cov_flags = _REWIND_COV_LIB_FLAGS + fuzz_flags
+    merged_rustc_flags = (rustc_flags + cov_flags) if rustc_flags != None else cov_flags
     rust_library(
         name = name,
         edition = edition,
@@ -323,4 +345,42 @@ def cladefs_rust_test(
         rustc_flags = rustc_flags,
         link_deps = merged_link_deps,
         **dict(kwargs, **extra)
+    )
+
+def cladefs_rust_fuzz_test(
+        name,
+        deps = None,
+        tags = None,
+        args = None,
+        rustc_flags = None,
+        **kwargs):
+    """A Bazel-native coverage-guided fuzz test backed by `//crates/fuzz_engine`.
+
+    Runs fast seed replay + smoke mutations under ordinary `bazel test`, and full LLVM SanCov
+    8-bit edge + CmpLog coverage-guided fuzzing under `bazel test --config=fuzz`.
+    Defaults to `--test-threads=1` so multiple fuzz functions in one binary do not contend on
+    process-wide SanCov counters, CmpLog, or `BoundedAlloc` heap limits.
+    """
+    if deps == None:
+        merged_deps = ["//crates/fuzz_engine"]
+    elif type(deps) == "list":
+        merged_deps = list(deps)
+        if "//crates/fuzz_engine" not in merged_deps and "//crates/fuzz_engine:fuzz_engine" not in merged_deps:
+            merged_deps.append("//crates/fuzz_engine")
+    else:
+        merged_deps = deps + ["//crates/fuzz_engine"]
+    merged_tags = list(tags) if tags else []
+    if "fuzz" not in merged_tags:
+        merged_tags.append("fuzz")
+    merged_args = list(args) if args else []
+    if "--test-threads=1" not in merged_args:
+        merged_args.append("--test-threads=1")
+    merged_rustc_flags = (rustc_flags + _FUZZ_CFG_FLAGS) if rustc_flags != None else _FUZZ_CFG_FLAGS
+    cladefs_rust_test(
+        name = name,
+        deps = merged_deps,
+        tags = merged_tags,
+        args = merged_args,
+        rustc_flags = merged_rustc_flags,
+        **kwargs
     )

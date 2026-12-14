@@ -17,7 +17,7 @@ use extent_device::DeviceHolder;
 use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
 use std::io::{self, IoSlice, IoSliceMut};
-use std::os::fd::AsRawFd as _;
+use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd};
 use std::os::unix::fs::{FileExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -243,6 +243,13 @@ pub trait BlockBacking: Send + Sync + 'static {
         None
     }
 
+    /// Underlying OS file descriptor when backed directly by a local seekable disk image file,
+    /// allowing the jailed `wasm2c` subprocess (`unkernel-fs-hardened --blk-fd FD[:ro]`) to serve
+    /// block I/O directly without filesystem path access inside the Seatbelt / seccomp sandbox.
+    fn raw_file_fd(&self) -> Option<BorrowedFd<'_>> {
+        None
+    }
+
     /// Reads exactly `buf.len()` bytes starting at `offset` (zero-filling any tail past EOF).
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()>;
 
@@ -318,6 +325,10 @@ impl FileBacking {
 impl BlockBacking for FileBacking {
     fn image_owner(&self) -> Option<(u32, u32)> {
         Some(self.owner)
+    }
+
+    fn raw_file_fd(&self) -> Option<BorrowedFd<'_>> {
+        Some(self.file.as_fd())
     }
 
     fn disk_size(&self) -> u64 {

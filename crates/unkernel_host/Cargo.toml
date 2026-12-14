@@ -7,13 +7,18 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+# Opt-in in-process FFI against unkernel's libunkernel_w2c.a / libunkernel_dax_w2c.a static archive.
+w2c_lib = []
+
 [dependencies]
 anyhow = { workspace = true }
 libc = { workspace = true }
 log = { workspace = true }
-sha2 = { workspace = true }
 thiserror = { workspace = true }
-v8_wasm = { path = "../v8_wasm" }
 
 [dev-dependencies]
+fuzz_engine.workspace = true
 proptest.workspace = true
+sha2.workspace = true

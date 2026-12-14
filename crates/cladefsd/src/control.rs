@@ -1325,19 +1325,14 @@ async fn stage_for(
     stage_for_cell(daemon, tenant, None).await
 }
 
-/// Like [`stage_for`], pinning placement to the disk whose POSIX WAL holds un-released entries
-/// for `target` when that disk accepts new cells (`Online` + `ReadWrite` + spare space; board
-/// 16996).
+/// Like [`stage_for`], choosing a managed disk for staging a new cell directory.
 async fn stage_for_cell(
     daemon: &Daemon,
     tenant: u64,
-    target: Option<cladefs_core::CellId>,
+    _target: Option<cladefs_core::CellId>,
 ) -> Result<(Arc<crate::disks::ManagedDisk>, PathBuf), Status> {
     let pool = Arc::clone(disk_pool_of(daemon)?);
-    let preferred_id = target
-        .and_then(|cell| daemon.wal_with_recovered(cell))
-        .and_then(|entry| entry.disk_id.as_deref());
-    let disk = pool.pick_disk_preferring(preferred_id).map_err(status)?;
+    let disk = pool.pick_disk_preferring(None).map_err(status)?;
     let disk_for_stage = Arc::clone(&disk);
     let staging =
         cells::blocking(move || crate::disks::DiskPool::staging_path(&disk_for_stage, tenant))
@@ -1694,6 +1689,10 @@ impl Cladefsd for Control {
         let pool = Arc::clone(self.disk_pool()?);
         if cell != 0 {
             let target_id = cladefs_core::CellId { tenant, id: cell };
+            // Yield any background POSIX WAL startup drainer currently staging or opening
+            // `target_id` so foreground `CreateCell` takes/opens it immediately without `EEXIST`
+            // or waiting for cold uploads (board 17273).
+            self.daemon.yield_wal_drainer(target_id).await;
             let _reserved = pool.reserve_cell(target_id).map_err(status)?;
             let pool_find = Arc::clone(&pool);
             let existing =
@@ -2478,8 +2477,13 @@ impl Cladefsd for Control {
         request: Request<ListVersionsRequest>,
     ) -> Result<Response<ListVersionsResponse>, Status> {
         let ListVersionsRequest { tenant, cell } = request.into_inner();
-        let (_, cell_dir) = self.resolve_cell(tenant, cell).await?;
-        let versions = cells::versions(&self.daemon, cell_dir).await.map_err(status)?;
+        let id = cell_id(tenant, cell)?;
+        let pool = Arc::clone(self.disk_pool()?);
+        let found = cells::blocking(move || pool.find_cell(id)).await.map_err(status)?;
+        let versions = match found {
+            Some(cell_dir) => cells::versions(&self.daemon, cell_dir).await.map_err(status)?,
+            None => cells::bucket_versions(&self.daemon, id).await.map_err(cell_status)?,
+        };
         let listed = ListVersionsResponse {
             versions: (versions.into_iter())
                 .map(|cladefs_core::VersionInfo { id, uploaded, shared }| Version {
@@ -2970,11 +2974,9 @@ impl Cladefsd for Control {
                     DiskPlacement::ReadOnly => DiskPlacementMode::DiskPlacementReadOnly,
                 } as i32;
                 let (wal_id, wal_used_bytes, wal_max_bytes) = match daemon.wal_for_disk(&disk.id) {
-                    Some(entry) => (
-                        bucket_cell::layout::format_wal_uuid(entry.wal.id()),
-                        entry.wal.allocated_bytes(),
-                        entry.wal.max_bytes().unwrap_or(0),
-                    ),
+                    Some(entry) => {
+                        (bucket_cell::layout::format_wal_uuid(entry.wal.id()), hd.cells.bytes(), 0)
+                    }
                     None => (String::new(), 0, 0),
                 };
                 out.push(DiskInfo {

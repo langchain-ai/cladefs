@@ -896,26 +896,46 @@ fn named_reader_survives_drop_and_collection() {
 }
 
 /// Drive both configured export slots without a guest kernel. Their backend
-/// opens the real read-only device. The first data read happens after GC.
+/// connects over the real per-export read-only VM socket (`serve_vm_socket_for_version`)
+/// and opens a read-only `BlockDevice`. The first data read happens after GC.
 #[test]
 fn named_reader_exports_share_one_cut_and_reject_new_opens() {
     use crate::export::{self, Backend, Counters, Export, Protocol, Spec};
-    use crate::export_dax::InProcessDaxDisk;
     use std::sync::{Arc, Mutex, Weak};
     type Reader = cladefs_core::read_only::VersionReader;
     struct BackendState(Mutex<Vec<Weak<Reader>>>);
-    struct Server(Counters, InProcessDaxDisk);
+    struct Server(
+        Counters,
+        Arc<block_device::BlockDevice>,
+        std::path::PathBuf,
+        cladefs_core::CellId,
+    );
     impl Backend for BackendState {
         fn available(&self, _: Protocol) -> bool {
             true
         }
-        fn start(&self, daemon: &Arc<crate::Daemon>, spec: Spec) -> Result<Box<dyn Export>, Errno> {
+        fn needs_vm_socket(&self) -> bool {
+            true
+        }
+        fn start(
+            &self,
+            _daemon: &Arc<crate::Daemon>,
+            spec: Spec,
+        ) -> Result<Box<dyn Export>, Errno> {
             assert!(spec.read_only);
             let reader = spec.version.unwrap();
             assert_eq!(reader.cell(), spec.key.0);
             self.0.lock().unwrap().push(Arc::downgrade(&reader));
-            let disk = InProcessDaxDisk::open(daemon, spec.key.0, true, Some(reader))?;
-            Ok(Box::new(Server(Counters::default(), disk)))
+            let socket = spec.vm_socket.clone().expect("version export vm socket");
+            let conn = cladefs_wire::DaemonConnection::connect(&socket).unwrap();
+            let client = Arc::new(conn.open_cell(spec.key.0).unwrap());
+            let device = cladefs_wire::DaemonDevice::new(client).unwrap();
+            let blocks = block_device::BlockDevice::open_read_only(
+                extent_device::DeviceHolder::new(device),
+                block_device::Options { max_extent_blocks: 512 },
+            )
+            .unwrap();
+            Ok(Box::new(Server(Counters::default(), blocks, socket, spec.key.0)))
         }
     }
     impl Export for Server {
@@ -937,8 +957,19 @@ fn named_reader_exports_share_one_cut_and_reject_new_opens() {
         fn stop(&mut self, _: bool) -> Result<(), Errno> {
             // A last request while tearing down still owns the disk.
             let mut buffer = vec![0; BLOCK];
-            assert_eq!(self.1.test_blocks().read(65536, &mut buffer).unwrap(), BLOCK);
+            assert_eq!(self.1.read(65536, &mut buffer).unwrap(), BLOCK);
             assert_eq!(buffer, pattern(77, BLOCK));
+            assert!(self.1.write(65536, &buffer).is_err());
+            // Server-side VM socket also refuses writes even if a client opens RW.
+            let conn = cladefs_wire::DaemonConnection::connect(&self.2).unwrap();
+            let client = Arc::new(conn.open_cell(self.3).unwrap());
+            let device = cladefs_wire::DaemonDevice::new(client).unwrap();
+            let rw = block_device::BlockDevice::open(
+                extent_device::DeviceHolder::new(device),
+                block_device::Options { max_extent_blocks: 512 },
+            )
+            .unwrap();
+            assert!(rw.write(65536, &buffer).and_then(|_| rw.flush()).is_err());
             Ok(())
         }
     }
@@ -979,16 +1010,12 @@ fn named_reader_exports_share_one_cut_and_reject_new_opens() {
             export::serve(daemon, nine, false, None)
         );
         assert!(a.unwrap().read_only && b.unwrap().read_only);
-        let reader = {
+        {
             let readers = backend.0.lock().unwrap();
             assert_eq!(readers.len(), 2);
             assert!(readers[0].ptr_eq(&readers[1]));
-            readers[0].upgrade().unwrap()
-        };
-        assert!(matches!(
-            InProcessDaxDisk::open(daemon, cell, false, Some(reader)),
-            Err(Errno::EACCES)
-        ));
+            let _ = readers[0].upgrade().unwrap();
+        }
         for shard in &shards {
             assert!(
                 !host_fs::blocking_async(|| host_fs::exists(&shard.join("cladefs-versions")))

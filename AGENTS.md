@@ -71,11 +71,11 @@ commit but leaves the submodule checkout on disk at its old commit—so `git sta
 
 The user's rule (2026-11-23, updated 2026-11-26; doc-28, board 10033): every persistent on-disk and
 bucket format family (bucket layout, bucket events, format gates, cell directories, cell records,
-replica directories, ephemeral hosts, extent frames, block devices, Fxfs, all KMS
-backends, and Firecracker snapshot extent state) is pinned by its golden corpus under
-`formats/<family>/`, while upgrade gating is collapsed to **two linear monotonic ratchet numbers**
-stored in each bucket's `formats` object (`storage` for the host binary release train, and `fxfs`
-for guest Linux kernels).
+ephemeral hosts, extent frames, block devices, local WAL, all KMS backends, and Firecracker
+snapshot extent state) is pinned by its golden corpus under `formats/<family>/`, while upgrade
+gating uses a single active monotonic ratchet number stored in each bucket's `formats` object
+(`storage` for the host binary release train; the retired `fxfs` field stays frozen at `66` for
+wire compatibility with `format-gates` v1).
 
 - **Do not discourage new storage versions when they are the best design — just ask the user for
   confirmation.** If bumping a storage version is the cleanest way to solve a problem, recommend it
@@ -85,19 +85,20 @@ for guest Linux kernels).
   family's frozen `oldest` through `current` (`oldest..=current` of its `formats::Format`, through
   `Format::check`) and refuse any other by name. Never make backwards-incompatible changes: stored
   data from every frozen version must remain readable indefinitely, with old types and decoders
-  preserved and converted on read (Fxfs's `versioned_type!` model: `From<V27> for V28`). Nothing is
-  rewritten in place to convert it.
+  preserved and converted on read (e.g., `From<V27> for V28`). Nothing is rewritten in place to
+  convert it.
 - **New versions are not written until ungated by the home bucket's ratchet.** Each bucket stores
-  its `formats` object (`formats::Gates`: `storage` + `fxfs`) at format time (`format-bucket`
-  initializes both to this build's current versions; `add-bucket` copies the root bucket's gates).
-  Host writers consult `formats::Ratchet` (`ratchet.storage() >= N`) only where a format actually
-  differs between `N-1` and `N`; existing per-format header numbers stay private to each format's
-  decoder. During partial/rolling upgrades and potential rollbacks, new builds read
-  `oldest..=current` while continuing to write the gated version until an operator explicitly
-  ratchets forward (`cladefsctl ratchet`), so mixed old/new nodes interoperate and rollbacks stay
-  safe. When adding a new `storage` version `N+1` (or `fxfs` version), keep the `N` encoder working
-  and fail hard (`ENOTSUP` / format-gated error) if a caller explicitly requests an `N+1`-only
-  feature before the bucket is ratcheted.
+  its `formats` object (`formats::Gates`: active `storage` plus the retired `removed_fxfs` field,
+  serialized as `fxfs 66` for compatibility) at format time (`format-bucket` initializes `storage`
+  to this build's current version; `add-bucket` copies the root bucket's gates). Host writers
+  consult `formats::Ratchet` (`ratchet.storage() >= N`) only where a format actually differs
+  between `N-1` and `N`; existing per-format header numbers stay private to each format's decoder.
+  During partial/rolling upgrades and potential rollbacks, new builds read `oldest..=current` while
+  continuing to write the gated version until an operator explicitly ratchets forward
+  (`cladefsctl ratchet`), so mixed old/new nodes interoperate and rollbacks stay safe. When adding
+  a new `storage` version `N+1`, keep the `N` encoder working and fail hard (`ENOTSUP` /
+  format-gated error) if a caller explicitly requests an `N+1`-only feature before the bucket is
+  ratcheted.
 - **The corpus is append-only.** An approved new version adds its cases (`CLADEFS_FORMATS_WRITE=1`
   on the family's corpus test writes the missing ones) and never edits, deletes or moves an old
   case, nor raises `oldest`. `scripts/format-freeze.py` refuses corpus edits, deletions, and raised
@@ -157,7 +158,7 @@ The user's rule (2026-11-15, TASK-433): cladefs holds what it caches in memory o
 ## Keep `fsync` minimal: do only what its guarantees require
 
 The user's rule (2026-12-06, after board 16619): `fsync` (`VIRTIO_EXTENT_COMMIT_DIRTY` on `F_DISK`,
-and the FUSE/9P/NFS/Fxfs sync paths) does the minimum work needed to satisfy its ordering or
+and the FUSE/9P/NFS sync paths) does the minimum work needed to satisfy its ordering or
 durability guarantee—nothing else. Keep the commit reply path limited to capturing dirty data and
 enforcing the requested barrier (`Ordered` copies and enqueues; stronger durability levels wait for
 their barrier); move housekeeping and non-barrier work (private-page reclaim, RSS scans, discard
@@ -291,8 +292,9 @@ Models make tests and code agree by weakening the tests, and approve their own w
     commits and review only the fix-up commit (`scripts/sashiko-review.sh --commit <fix_sha>` or
     `scripts/sashiko-review.sh <prev_sha>..HEAD`) on follow-up rounds so earlier already-reviewed
     commits are not re-analyzed from scratch.
-  - Load-bearing changes (dax.c and the fs/dax.c patches, the journal and super-block, the extent
-    store's and bucket's commit paths, frozen formats/ratchets, unsafe code, atomics) must pass a
+  - Load-bearing changes (`virtio_extent` and the `fs/dax.c` patches, the POSIX WAL and `BlockDevice`
+    journal, the extent store's and bucket's commit paths, frozen formats/ratchets, unsafe code,
+    atomics) must pass a
     full (`--full`) Sashiko `--project cladefs` review before landing; a finding counts once its
     reproducer is written and red.
   - Refresh or inspect CladeFS code notes with `bazel run //vendor:sashiko_opt -- --project cladefs notes plan`
@@ -310,8 +312,9 @@ or don't check. The fix is half the work. For each one:
    invariant, so that it finds this bug and its kin. Put the bug back and see the test go red. A
    seed pinned as a regression test is on top of this, not instead of it.
 3. **Look around it:** find the same blind spot elsewhere. Search for code sharing the pattern, and
-   use coverage (`CLADEFS_GUEST_KERNEL_BUILD=coverage` and `scripts/guest-coverage.py` for `fs/cladefs`)
-   to list what near the bug no test runs. Each place found gets a test or a task.
+   use coverage (`scripts/sim-coverage.sh` and `scripts/coverage-branches.py` for protocol code, or
+   `CLADEFS_GUEST_KERNEL_BUILD=coverage` for the guest kernel) to list what near the bug no test
+   runs. Each place found gets a test or a task.
 4. **Record it** in the fix's task notes: how it was found, the blind spot, the test added, and what
    step 3 turned up. Testing too large for the fix goes in a task under TASK-149, ranked by how
    likely it is to find bugs.

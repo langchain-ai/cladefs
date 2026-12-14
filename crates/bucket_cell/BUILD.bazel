@@ -4,7 +4,7 @@
 
 load("@crates//:defs.bzl", "all_crate_deps")
 load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
-load("//tools/bazel:rust.bzl", "MADSIM_TOKIO_ALIAS", "cladefs_rust_binary", "cladefs_rust_library", "cladefs_rust_test", "with_madsim_tokio")
+load("//tools/bazel:rust.bzl", "MADSIM_TOKIO_ALIAS", "cladefs_rust_binary", "cladefs_rust_fuzz_test", "cladefs_rust_library", "cladefs_rust_test", "with_madsim_tokio")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -194,4 +194,18 @@ cladefs_rust_test(
     deps = [
         ":bucket_cell_testing",
     ] + _TEST_DEPS + all_crate_deps(normal = True, normal_dev = True),
+)
+
+cladefs_rust_fuzz_test(
+    name = "bucket_cell_fuzz_test",
+    srcs = ["tests/fuzz_bucket_cell.rs"],
+    aliases = _ALIASES,
+    args = ["--test-threads=1"],
+    data = ["//formats:all"],
+    deps = [
+        ":bucket_cell_testing",
+        "//crates/extent_device",
+        "//crates/extent_frame:extent_frame_testing",
+        "//crates/formats",
+    ],
 )

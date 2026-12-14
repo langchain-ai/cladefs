@@ -3,7 +3,13 @@
 # found in the LICENSE file.
 
 load("@crates//:defs.bzl", "all_crate_deps")
-load("//tools/bazel:rust.bzl", "MADSIM_TOKIO_ALIAS", "cladefs_rust_library", "cladefs_rust_test")
+load(
+    "//tools/bazel:rust.bzl",
+    "MADSIM_TOKIO_ALIAS",
+    "cladefs_rust_fuzz_test",
+    "cladefs_rust_library",
+    "cladefs_rust_test",
+)
 
 package(default_visibility = ["//visibility:public"])
 
@@ -11,7 +17,7 @@ exports_files(["Cargo.toml"])
 
 filegroup(
     name = "crate_files",
-    srcs = glob(["Cargo.toml", "src/**/*.rs"], allow_empty = True),
+    srcs = glob(["Cargo.toml", "src/**/*.rs", "tests/**/*.rs"], allow_empty = True),
 )
 
 _LIB_SRCS = glob(["src/**/*.rs"])
@@ -84,4 +90,16 @@ cladefs_rust_test(
     deps = [
         "//crates/extent_keys:extent_keys_testing",
     ] + all_crate_deps(normal_dev = True),
+)
+
+cladefs_rust_fuzz_test(
+    name = "cladefs_fs_fuzz_test",
+    srcs = ["tests/fuzz_cladefs_fs.rs"],
+    aliases = MADSIM_TOKIO_ALIAS,
+    deps = [
+        ":cladefs_fs",
+        "@crates//:flate2",
+        "@crates//:tar",
+        "@crates//:tempfile",
+    ],
 )

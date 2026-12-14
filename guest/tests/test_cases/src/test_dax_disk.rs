@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! A block-device cell as a disk, which stock ext4 mounts with DAX (doc-4's `F_DISK`, board 14870):
+//! A block-device cell as a disk, which stock ext4 or XFS mounts with DAX (doc-4's `F_DISK`, board 14870):
 //! the extent device's window is a pmem device's memory, the memory backend's, which serves it from
 //! the cell's image, and the guest's virtio-extent driver makes a disk of it, `/dev/vext0`.
 //!
@@ -27,6 +27,8 @@ mod sparse;
 pub enum TestDaxDisk {
     Ext4,
     Sparse,
+    LargeSparse,
+    LargeXfs,
     /// Compare the same set of sparse I/Os on different window sizes and kernels.
     Profile(u64),
 }
@@ -35,6 +37,7 @@ impl TestDaxDisk {
     fn window(&self) -> u64 {
         match self {
             Self::Ext4 => 256 << 20,
+            Self::LargeSparse | Self::LargeXfs => 10 << 40,
             Self::Sparse => 64 << 30,
             Self::Profile(window) => *window,
         }
@@ -67,28 +70,44 @@ FROM alpine:3.22
 RUN apk add --no-cache e2fsprogs util-linux
 ";
 
-    /// Boots a VM in role `role` on the disk of `cell`, and waits for it to end, passing on what
-    /// its guest said.
-    fn boot(
-        test_setup: &TestSetup,
-        root: &Path,
-        role: &str,
-        cell: cladefs::CellId,
-        window: u64,
-        cladefsd: &Path,
-    ) -> anyhow::Result<()> {
-        let mut vm = Vm::new(2, 512)?;
-        vm.memory_backend(cladefsd);
-        vm.guest_kernel()?;
-        vm.cell_id_served("disk", cell, 2 * window, 0, cladefsd);
-        vm.disk_window(window);
-        vm.env(&CString::new(format!("{ROLE}={role}"))?);
-        vm.root_image(&format!("{role}.rootfs.ext4"));
-        let firecracker = vm.spawn_api(root, &test_setup.test_case, role, &Vm::api_socket(role))?;
-        let (status, console) = firecracker.wait()?;
-        crate::vm::split_console(std::fs::File::open(&console)?)?;
-        anyhow::ensure!(status.success(), "the {role} VM exited {status}");
-        Ok(())
+    impl TestDaxDisk {
+        fn capacity(&self) -> u64 {
+            match self {
+                // Match the default Firecracker launch plan, where cell capacity sizes the window.
+                Self::LargeSparse | Self::LargeXfs => self.window(),
+                // Leave the small fixtures room for both the disk image and its tree.
+                _ => 2 * self.window(),
+            }
+        }
+
+        /// Boots a VM in role `role` on the disk of `cell`, and waits for it to end, passing on what
+        /// its guest said.
+        fn boot(
+            &self,
+            test_setup: &TestSetup,
+            root: &Path,
+            role: &str,
+            cell: cladefs::CellId,
+            cladefsd: &Path,
+        ) -> anyhow::Result<()> {
+            let ram_mib = match self {
+                Self::LargeSparse | Self::LargeXfs => 4096,
+                _ => 512,
+            };
+            let mut vm = Vm::new(2, ram_mib)?;
+            vm.memory_backend(cladefsd);
+            vm.guest_kernel()?;
+            vm.cell_id_served("disk", cell, self.capacity(), 0, cladefsd);
+            vm.disk_window(self.window());
+            vm.env(&CString::new(format!("{ROLE}={role}"))?);
+            vm.root_image(&format!("{role}.rootfs.ext4"));
+            let firecracker =
+                vm.spawn_api(root, &test_setup.test_case, role, &Vm::api_socket(role))?;
+            let (status, console) = firecracker.wait()?;
+            crate::vm::split_console(std::fs::File::open(&console)?)?;
+            anyhow::ensure!(status.success(), "the {role} VM exited {status}");
+            Ok(())
+        }
     }
 
     impl Test for TestDaxDisk {
@@ -97,7 +116,11 @@ RUN apk add --no-cache e2fsprogs util-linux
         }
 
         fn rootfs_image(&self) -> Option<crate::rootfs::Image> {
-            Some(crate::rootfs::Image::new(CONTAINERFILE))
+            let image = match *self {
+                Self::LargeXfs => "FROM alpine:3.22\nRUN apk add --no-cache xfsprogs util-linux\n",
+                _ => CONTAINERFILE,
+            };
+            Some(crate::rootfs::Image::new(image))
         }
 
         fn timeout_secs(&self) -> u64 {
@@ -108,10 +131,9 @@ RUN apk add --no-cache e2fsprogs util-linux
             let root = setup_rootfs(&test_setup)?;
             let cladefsd: PathBuf =
                 std::env::var_os("CLADEFSD").context("CLADEFSD not set")?.into();
-            // Room for both the disk image and its tree.
-            let cell = create_disk_cell(&cladefsd, 2 * self.window())?;
-            boot(&test_setup, &root, "write", cell, self.window(), &cladefsd)?;
-            boot(&test_setup, &root, "read", cell, self.window(), &cladefsd)
+            let cell = create_disk_cell(&cladefsd, self.capacity())?;
+            self.boot(&test_setup, &root, "write", cell, &cladefsd)?;
+            self.boot(&test_setup, &root, "read", cell, &cladefsd)
         }
 
         fn check(self: Box<Self>, stdout: Vec<u8>, _test_setup: TestSetup) -> TestOutcome {
@@ -157,14 +179,13 @@ mod guest {
         (0..FILE_LEN).map(|i| byte_at(i, seed)).collect()
     }
 
-    /// Mounts the ext4 on the disk at `MNT`, with `options`.
-    fn mount(options: &str) {
+    fn mount(kind: &std::ffi::CStr, options: &str) {
         let source = CString::new(DEVICE).unwrap();
         let target = CString::new(MNT).unwrap();
         let data = CString::new(options).unwrap();
         // SAFETY: plain C strings, alive for the call.
         let ret = unsafe {
-            libc::mount(source.as_ptr(), target.as_ptr(), c"ext4".as_ptr(), 0, data.as_ptr().cast())
+            libc::mount(source.as_ptr(), target.as_ptr(), kind.as_ptr(), 0, data.as_ptr().cast())
         };
         assert_eq!(ret, 0, "mount -o {options:?}: {}", std::io::Error::last_os_error());
     }
@@ -323,81 +344,107 @@ mod guest {
             );
             let role = std::env::var(ROLE).expect("the VM's role");
             match *self {
-                TestDaxDisk::Sparse => return sparse::exercise(DEVICE, self.window(), &role),
+                TestDaxDisk::Sparse | TestDaxDisk::LargeSparse => {
+                    return sparse::exercise(DEVICE, self.window(), &role);
+                }
                 TestDaxDisk::Profile(window) => return sparse::profile(DEVICE, window, &role),
-                TestDaxDisk::Ext4 => {}
+                TestDaxDisk::Ext4 | TestDaxDisk::LargeXfs => {}
             }
             fs::create_dir_all(MNT).unwrap();
+            let xfs = matches!(*self, TestDaxDisk::LargeXfs);
+            let mount_dax = || {
+                if xfs {
+                    mount(c"xfs", "dax=always");
+                    let capacity = crate::guest_dax::fs_bytes(MNT);
+                    crate::guest_init::complain_out(&format!("XFS {role} capacity={capacity}"));
+                    // XFS excludes its internal log from f_blocks.
+                    assert!(
+                        (self.window() - (2 << 30)..=self.window()).contains(&capacity),
+                        "XFS capacity {capacity}"
+                    );
+                } else {
+                    mount(c"ext4", "dax");
+                }
+            };
             match role.as_str() {
                 "write" => {
-                    run("mkfs.ext4", &["-q", "-F", "-b", "4096", DEVICE]);
-                    mount("dax");
+                    if xfs {
+                        // The fresh cell already reads as zeros. Skip discarding the entire disk.
+                        run("mkfs.xfs", &["-K", "-f", "-b", "size=4096", DEVICE]);
+                    } else {
+                        run("mkfs.ext4", &["-q", "-F", "-b", "4096", DEVICE]);
+                    }
+                    mount_dax();
                     let mut file = fs::File::create(WRITTEN).unwrap();
                     file.write_all(&pattern(0x5a)).unwrap();
                     file.sync_all().unwrap();
                     drop(file);
                     assert!(is_dax(WRITTEN), "{WRITTEN} isn't DAX");
-                    assert_eq!(
-                        disk_window(self.window()).made,
-                        0,
-                        "ext4 writes built struct pages"
-                    );
+                    assert_eq!(disk_window(self.window()).made, 0, "writes built struct pages");
                     write_mapped(&pattern(0xa5));
                     assert!(is_dax(MAPPED), "{MAPPED} isn't DAX");
                     assert!(
                         disk_window(self.window()).made > 0,
                         "no DAX fault on a shared mapping"
                     );
-                    let small = small_fsyncs();
-                    // Pre-allocate `WHERE` before trimming so noting the trimmed ranges overwrites
-                    // its existing block in place and can't reuse a trimmed block.
-                    let mut where_file = fs::File::create(WHERE).unwrap();
-                    where_file.write_all(&[b' '; 4096]).unwrap();
-                    where_file.sync_all().unwrap();
-                    let blocks = trim();
-                    for &(offset, len) in &blocks {
-                        zeros_at(offset, len);
+                    if !xfs {
+                        write_and_trim_ext4();
                     }
-                    let noted: String =
-                        blocks.iter().map(|(offset, len)| format!("{offset} {len}\n")).collect();
-                    assert!(noted.len() <= 4096, "{WHERE} exceeded its pre-allocated block");
-                    where_file.write_all_at(noted.as_bytes(), 0).unwrap();
-                    where_file.set_len(noted.len() as u64).unwrap();
-                    where_file.sync_all().unwrap();
                     fs::File::open(MNT).unwrap().sync_all().unwrap();
-                    let flushes = fs::read_to_string("/sys/block/vext0/flushes").unwrap();
-                    crate::guest_init::complain_out(&format!("flushes, ns: {flushes}"));
-                    crate::guest_init::complain_out(&format!("a 4 KiB fsync's flushes: {small}"));
                     crate::guest_init::say_out("WRITTEN");
-                    // Neither synced nor unmounted: only what the fsyncs committed is the cell's.
                     crate::guest_init::crash();
                 }
                 "read" => {
-                    // Its journal replayed, then checked.
-                    mount("");
-                    umount();
-                    run("e2fsck", &["-f", "-n", DEVICE]);
-                    mount("dax");
+                    if !xfs {
+                        mount(c"ext4", "");
+                        umount();
+                        run("e2fsck", &["-f", "-n", DEVICE]);
+                    }
+                    mount_dax();
                     assert_eq!(fs::read(WRITTEN).unwrap(), pattern(0x5a), "{WRITTEN}");
                     assert_eq!(fs::read(MAPPED).unwrap(), pattern(0xa5), "{MAPPED}");
-                    assert_eq!(
-                        fs::read(SMALL).unwrap(),
-                        vec![0x77u8; SMALL_PAGES * 4096],
-                        "{SMALL}"
-                    );
                     assert!(is_dax(WRITTEN) && is_dax(MAPPED), "the files, mounted again, DAX");
-                    assert_eq!(disk_window(self.window()).made, 0, "ext4 reads built struct pages");
-                    let noted = fs::read_to_string(WHERE).unwrap();
-                    assert!(!noted.is_empty(), "no trimmed blocks noted");
-                    for line in noted.lines() {
-                        let (offset, len) = line.split_once(' ').unwrap();
-                        zeros_at(offset.parse().unwrap(), len.parse().unwrap());
+                    assert_eq!(disk_window(self.window()).made, 0, "reads built struct pages");
+                    if !xfs {
+                        verify_ext4();
                     }
                     umount();
                     println!("OK");
                 }
                 role => panic!("no role {role:?}"),
             }
+        }
+    }
+
+    fn write_and_trim_ext4() {
+        let small = small_fsyncs();
+        // Pre-allocate `WHERE` before trimming so noting the trimmed ranges overwrites
+        // its existing block in place and can't reuse a trimmed block.
+        let mut where_file = fs::File::create(WHERE).unwrap();
+        where_file.write_all(&[b' '; 4096]).unwrap();
+        where_file.sync_all().unwrap();
+        let blocks = trim();
+        for &(offset, len) in &blocks {
+            zeros_at(offset, len);
+        }
+        let noted: String =
+            blocks.iter().map(|(offset, len)| format!("{offset} {len}\n")).collect();
+        assert!(noted.len() <= 4096, "{WHERE} exceeded its pre-allocated block");
+        where_file.write_all_at(noted.as_bytes(), 0).unwrap();
+        where_file.set_len(noted.len() as u64).unwrap();
+        where_file.sync_all().unwrap();
+        let flushes = fs::read_to_string("/sys/block/vext0/flushes").unwrap();
+        crate::guest_init::complain_out(&format!("flushes, ns: {flushes}"));
+        crate::guest_init::complain_out(&format!("a 4 KiB fsync's flushes: {small}"));
+    }
+
+    fn verify_ext4() {
+        assert_eq!(fs::read(SMALL).unwrap(), vec![0x77u8; SMALL_PAGES * 4096], "{SMALL}");
+        let noted = fs::read_to_string(WHERE).unwrap();
+        assert!(!noted.is_empty(), "no trimmed blocks noted");
+        for line in noted.lines() {
+            let (offset, len) = line.split_once(' ').unwrap();
+            zeros_at(offset.parse().unwrap(), len.parse().unwrap());
         }
     }
 }

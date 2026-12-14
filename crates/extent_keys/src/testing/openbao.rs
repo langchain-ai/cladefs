@@ -33,6 +33,7 @@ pub struct DevServer {
     port: u16,
     root: String,
     tls: bool,
+    // Outside the simulation: real-host OpenBao dev-server subprocess harness.
     dir: tempfile::TempDir,
 }
 
@@ -68,6 +69,7 @@ impl DevServer {
     }
 
     fn spawn(bao: &Path, tls: bool) -> Result<Self, String> {
+        // Outside the simulation: real-host OpenBao dev-server subprocess harness.
         let dir = tempfile::tempdir().map_err(|err| err.to_string())?;
         let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .and_then(|listener| listener.local_addr())

@@ -150,7 +150,17 @@ impl Guest {
 
     /// Writes `data` at `offset` in `extent`.
     pub async fn write(&self, extent: ExtentId, offset: u64, data: &[u8]) -> Result<(), Errno> {
-        let barriers = WriteBarriers::default();
+        self.write_barriers(extent, offset, data, WriteBarriers::default()).await
+    }
+
+    /// Writes `data` at `offset` in `extent` with explicit ordering barriers / piggybacked root.
+    pub async fn write_barriers(
+        &self,
+        extent: ExtentId,
+        offset: u64,
+        data: &[u8],
+        barriers: WriteBarriers<'_>,
+    ) -> Result<(), Errno> {
         let data = Data::Inline(data);
         self.call(&Request::Write { extent, offset, data, barriers }).await.map(drop)
     }
@@ -158,6 +168,16 @@ impl Guest {
     /// Commits what it wrote, the commit complete as `commit` says.
     pub async fn commit(&self, commit: Commit) -> Result<(), Errno> {
         self.call(&Request::Commit { commit, root: None }).await.map(drop)
+    }
+
+    /// Commits what it wrote and sets the cell's root bytes across a barrier.
+    pub async fn commit_root(&self, commit: Commit, root: &[u8]) -> Result<(), Errno> {
+        self.call(&Request::Commit { commit, root: Some(root) }).await.map(drop)
+    }
+
+    /// Returns the cell's committed root bytes (empty if unset).
+    pub async fn root(&self) -> Result<Vec<u8>, Errno> {
+        Ok(self.call(&Request::Root).await?.payload)
     }
 
     /// `len` bytes at `offset` in `extent`.
@@ -175,6 +195,13 @@ impl Guest {
         let reply = self.call(&Request::Info).await?;
         let info = crate::codec::Info::decode(&reply.header)?.0;
         Ok(info.next_sequence.max(info.sequence_floor))
+    }
+
+    /// The lowest sequence number the writer may mint from.
+    pub async fn sequence_floor(&self) -> Result<u64, Errno> {
+        let reply = self.call(&Request::Info).await?;
+        let info = crate::codec::Info::decode(&reply.header)?.0;
+        Ok(info.sequence_floor)
     }
 
     /// Frees `extent`.

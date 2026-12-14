@@ -64,6 +64,7 @@ pub mod test_data;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 pub mod thread;
+pub mod wal_drainer;
 
 pub use bucket_cell::layout::CellId;
 #[cfg(target_os = "linux")]

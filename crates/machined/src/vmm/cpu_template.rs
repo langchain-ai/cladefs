@@ -181,9 +181,8 @@ pub(crate) struct HostCpu {
 
 /// Minimum physical address width (bits) exposed by `x86-64-v3` and `x86-64-v2`.
 ///
-/// 42 bits = 4 TiB, which comfortably covers Firecracker's `[512 GiB, 1 TiB)` 64-bit MMIO/DAX
-/// aperture while remaining `<=` AMD Zen+ mobile/APU (43 bits), Intel Xeon (46 bits), AMD Zen 4
-/// (48 bits), and AMD Zen 5 (52 bits).
+/// 42 bits = 4 TiB, leaving 3.5 TiB for pmem above Firecracker's MMIO gap. This fits AMD
+/// Zen+ mobile/APU (43 bits), Intel Xeon (46 bits), AMD Zen 4 (48 bits), and AMD Zen 5 (52 bits).
 const PORTABLE_X86_PHYS_BITS: u32 = 42;
 const PORTABLE_X86_VIRT_BITS: u32 = 48;
 /// Canonical x86_64 leaf 0x1 / 0x80000001 EAX signature (Family 6, Model 63, Stepping 2), matching

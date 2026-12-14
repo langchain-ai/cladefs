@@ -29,6 +29,8 @@ if [ "$jobs" -gt "$max_jobs" ]; then jobs="$max_jobs"; fi
 jvm_xmx=2g
 if [ "$mem_bytes" -ge $((32 * 1024 * 1024 * 1024)) ]; then jvm_xmx=4g; fi
 echo "bazel-build: HOTBED_MEMORY_BYTES=${HOTBED_MEMORY_BYTES:-unset} mem_bytes=$mem_bytes nproc=$ncpu -> --jobs=$jobs -Xmx$jvm_xmx"
+export CARGO_BAZEL_ISOLATED="${CARGO_BAZEL_ISOLATED:-false}"
+export CARGO_BAZEL_TIMEOUT="${CARGO_BAZEL_TIMEOUT:-1800}"
 trap 'bazel "--host_jvm_args=-Xmx${jvm_xmx}" shutdown >/dev/null 2>&1 || true' EXIT
 bazel "--host_jvm_args=-Xmx${jvm_xmx}" build --jobs="$jobs" \
   //:release_bins \

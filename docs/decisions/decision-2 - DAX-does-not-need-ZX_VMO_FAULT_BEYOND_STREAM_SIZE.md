@@ -2,8 +2,11 @@
 id: decision-2
 title: DAX does not need ZX_VMO_FAULT_BEYOND_STREAM_SIZE
 date: '2026-09-28 04:46'
-status: accepted
+status: superseded
 ---
+> **Superseded.** The Fuchsia/Fxfs guest port and the early `crates/fxdax` virtio-fs/FUSE prototype
+> were retired; current guests mount Linux XFS or ext4 on `/dev/vextN` via `virtio_extent`
+> `F_DISK`. Kept as a historical record.
 ## Context
 
 The kernel port lacks `ZX_VMO_FAULT_BEYOND_STREAM_SIZE`, which upstream uses so that mappings of a file fault past its stream size instead of seeing zero pages (mmap's `SIGBUS`). TASK-7 asked whether DAX mappings need it.

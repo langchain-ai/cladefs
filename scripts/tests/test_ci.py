@@ -65,7 +65,7 @@ class Ci(unittest.TestCase):
     def test_each_part_installs_its_own_tools_alone(self):
         installed = packages()
         self.assertEqual(sorted(installed), sorted(["workspace", "sim", "madsim", "shuttle",
-                                                    "clippy", "scripts", "guest", "go",
+                                                    "clippy", "fuzz", "scripts", "guest", "go",
                                                     "firecracker", "worker"]))
         for package, users in OWN.items():
             self.assertEqual({part for part, has in installed.items() if package in has}, users,
@@ -112,7 +112,7 @@ class Ci(unittest.TestCase):
                 self.assertTrue(entry["use_bazel"], entry["name"])
                 self.assertNotIn("workspaces", entry, entry["name"])
 
-        crate_bazel_pr = CI_MATRIX.compute("pull_request", ["crates/v8_wasm/BUILD.bazel"])
+        crate_bazel_pr = CI_MATRIX.compute("pull_request", ["crates/unkernel_host/BUILD.bazel"])
         self.assertIn("unit (core)", {e["name"] for e in crate_bazel_pr["linux"]})
 
         # Mutant-only edits under crates/ run scripts alone (not heavy Rust/madsim jobs).
@@ -144,6 +144,10 @@ class Ci(unittest.TestCase):
         self.assertNotIn("workspace (2/2)", linux_by_name)
         self.assertIn("clippy (core)", linux_by_name)
         self.assertIn("clippy (extra)", linux_by_name)
+        self.assertIn("fuzz", linux_by_name)
+        self.assertEqual(linux_by_name["fuzz"]["parts"], "fuzz")
+        self.assertEqual(linux_by_name["fuzz"]["fuzz_secs"], "2")
+        self.assertTrue(linux_by_name["fuzz"]["use_bazel"])
         self.assertTrue(linux_by_name["clippy (core)"]["use_bazel"])
         self.assertTrue(linux_by_name["clippy (extra)"]["use_bazel"])
         self.assertEqual(linux_by_name["clippy (core)"]["clippy_part"], "core")
@@ -187,6 +191,8 @@ class Ci(unittest.TestCase):
         self.assertFalse(main_by_name["workspace (1/2)"]["skip_fuse"])
         self.assertIn("clippy (core)", main_by_name)
         self.assertIn("clippy (extra)", main_by_name)
+        self.assertIn("fuzz", main_by_name)
+        self.assertEqual(main_by_name["fuzz"]["fuzz_secs"], "5")
         self.assertIn("sim", main_by_name)
         self.assertEqual(main_by_name["madsim"]["madsim_seeds"], 200)
         self.assertEqual(main_by_name["madsim"]["madsim_searches"], 1)
@@ -740,12 +746,21 @@ class BazelAction(unittest.TestCase):
             "common --http_connector_retry_max_timeout=15s",
             "common --experimental_repository_downloader_retries=8",
             "common --http_timeout_scaling=2.0",
+            "common --repo_env=CARGO_BAZEL_TIMEOUT=1800",
         ]:
             self.assertIn(required, bazelrc)
 
+        for step in [
+            ROOT / ".hotbed" / "steps" / "150-bazelisk.sh",
+            ROOT / ".hotbed" / "steps" / "160-bazel-build.sh",
+        ]:
+            text = step.read_text()
+            self.assertIn('CARGO_BAZEL_ISOLATED="${CARGO_BAZEL_ISOLATED:-false}"', text, step.name)
+            self.assertIn('CARGO_BAZEL_TIMEOUT="${CARGO_BAZEL_TIMEOUT:-1800}"', text, step.name)
+
     def test_bazel_action_splits_repo_and_disk_caches_and_reuses_bazelisk(self):
         action = (ROOT / ".github" / "actions" / "bazel" / "action.yml").read_text()
-        repo_pos = action.index("bazel-repo-v2-")
+        repo_pos = action.index("bazel-repo-v3-")
         disk_pos = action.index("bazel-disk-v2-")
         post_prune_pos = action.index("uses: ./.github/actions/bazel-prune")
         install_pos = action.index("install-bazelisk.sh")
@@ -758,6 +773,13 @@ class BazelAction(unittest.TestCase):
         self.assertLess(disk_pos, post_prune_pos)
         self.assertLess(disk_pos, prune_pos)
         self.assertIn("common --repo_contents_cache=\n", action)
+        # Pin BAZELISK_HOME to ~/.cache/bazelisk so Bazelisk matches actions/cache even when
+        # XDG_CACHE_HOME points elsewhere (Hotbed CI) or on macOS (~/Library/Caches).
+        self.assertIn('echo "BAZELISK_HOME=$HOME/.cache/bazelisk" >> "$GITHUB_ENV"', action)
+        # Skip redundant per-job bazel-disk-v2 tarball restore/save when a worker-level
+        # --remote_cache is already configured (Hotbed CI).
+        self.assertIn("if: steps.cache-meta.outputs.use-disk-cache == 'true'", action)
+        self.assertIn("if [[ $USE_DISK_CACHE == true ]]; then", action)
 
         # Separate repo groups prevent fast subset jobs from locking out musl/firecracker/go/guest,
         # and on Linux only clippy-extra writes the shared workspace repo cache (other workspace
@@ -770,7 +792,7 @@ class BazelAction(unittest.TestCase):
                            "uses: actions/cache/restore@"]:
             self.assertIn(group_case, action)
 
-        repo_key = re.search(r"key: (bazel-repo-v2-.+)", action).group(1)
+        repo_key = re.search(r"key: (bazel-repo-v3-.+)", action).group(1)
         self.assertNotIn(".bazelrc", repo_key)
         self.assertIn("go/go.mod", repo_key)
         self.assertIn("vendor/firecracker.lock", repo_key)

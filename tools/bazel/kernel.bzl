@@ -48,10 +48,11 @@ _full_kernel_repo = repository_rule(
     doc = "Fetches and verifies the pinned Amazon Linux 6.18 kernel source archive for guest/linux.",
 )
 
-def _kernel_ext_impl(_mctx):
+def _kernel_ext_impl(mctx):
     _full_kernel_repo(
         name = "amazon_linux_kernel",
     )
+    return mctx.extension_metadata(reproducible = True)
 
 amazon_linux_kernel = module_extension(
     implementation = _kernel_ext_impl,

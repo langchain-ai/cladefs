@@ -102,6 +102,7 @@ bucket_cell = { path = "crates/bucket_cell" }
 base32_id = { path = "crates/base32_id" }
 formats = { path = "crates/formats" }
 formats_macros = { path = "crates/formats_macros" }
+fuzz_engine = { path = "crates/fuzz_engine" }
 node_local = { path = "crates/node_local" }
 fault_injection = { path = "crates/fault_injection" }
 host_fs = { path = "crates/host_fs" }
@@ -114,7 +115,6 @@ cladefs_fs = { path = "crates/cladefs_fs" }
 cladefsd = { path = "crates/cladefsd" }
 libcladefs = { path = "crates/libcladefs" }
 unkernel_host = { path = "crates/unkernel_host" }
-v8_wasm = { path = "crates/v8_wasm" }
 cladefs_lisafs_guest = { path = "crates/cladefs_lisafs_guest" }
 
 # libmachine, the library VMM (crates/libmachine, board 13054), and its guest agent: on the

@@ -1229,7 +1229,6 @@ dependencies = [
  "tower",
  "unkernel_host",
  "url",
- "v8_wasm",
  "zerocopy",
  "zstd",
 ]
@@ -5204,9 +5203,7 @@ dependencies = [
  "anyhow",
  "libc",
  "log",
- "sha2 0.11.1",
  "thiserror 2.0.21",
- "v8_wasm",
 ]
 
 [[package]]
@@ -5296,13 +5293,6 @@ dependencies = [
  "js-sys",
  "rand 0.10.3",
  "wasm-bindgen",
-]
-
-[[package]]
-name = "v8_wasm"
-version = "0.1.0"
-dependencies = [
- "thiserror 2.0.21",
 ]
 
 [[package]]

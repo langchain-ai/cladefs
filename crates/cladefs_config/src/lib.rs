@@ -184,6 +184,21 @@ pub struct Config {
     pub wal: WalConfig,
 }
 
+/// What `SIGTERM`/`SIGINT`/`SIGHUP` graceful drain waits for before exiting (`[daemon].drain_mode`,
+/// board 17273).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DrainMode {
+    /// Wait for every open cell's commits to be uploaded to object storage before exiting
+    /// (default for ephemeral local NVMe hosts).
+    #[default]
+    Bucket,
+    /// Sync accepted commits to the durable POSIX WAL / local storage, stop uploaders cleanly
+    /// without waiting on object storage, preserve `Record::wal` in the bucket, release the WAL
+    /// lock, and exit within seconds (for hosts with reattachable EBS/PVC WAL volumes).
+    Wal,
+}
+
 /// `[daemon]` section: sockets, placement token, drain behaviour, and pager thread tuning.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -205,6 +220,10 @@ pub struct DaemonConfig {
     /// Maximum seconds to wait for clean drain on SIGTERM/SIGINT/SIGHUP (default 60).
     #[serde(default)]
     pub drain_secs: Option<u64>,
+    /// Graceful drain mode on SIGTERM/SIGINT/SIGHUP (`"bucket"` default, or `"wal"` for fast
+    /// WAL-preserving shutdown on reattachable EBS/PVC volumes; board 17273).
+    #[serde(default)]
+    pub drain_mode: DrainMode,
     /// Polling interval in milliseconds for global control-plane bucket events.
     #[serde(default)]
     pub events_poll_ms: Option<u64>,
@@ -386,6 +405,12 @@ pub struct DiskDefaultsConfig {
     /// Whether the daemon opens a part-cache shard on each managed disk (default `true`).
     #[serde(default = "default_true")]
     pub part_cache: bool,
+    /// Optional explicit part-cache directories (e.g., local ephemeral NVMe mounts) kept separate
+    /// from durable EBS/PVC `[[disks]]` cell directories (board 17308). When non-empty, the daemon
+    /// opens `PartCache` exclusively on these directories in cross-device mode (zero `part-cache`
+    /// data stored on EBS).
+    #[serde(default)]
+    pub part_cache_dirs: Vec<PathBuf>,
 }
 
 impl Default for DiskDefaultsConfig {
@@ -397,6 +422,7 @@ impl Default for DiskDefaultsConfig {
             dirty_budget: None,
             ephemeral_journal: None,
             part_cache: true,
+            part_cache_dirs: Vec::new(),
         }
     }
 }
@@ -912,35 +938,34 @@ impl WalConfig {
         {
             return Err("wal.dir must not be empty when set".to_owned());
         }
-        let effective_segment_bytes =
-            self.segment_bytes.map(|size| size.bytes()).unwrap_or(Self::DEFAULT_SEGMENT_BYTES);
-        if let Some(size) = self.segment_bytes {
-            let bytes = size.bytes();
-            if !(Self::MIN_SEGMENT_BYTES..=Self::MAX_SEGMENT_BYTES).contains(&bytes)
-                || !bytes.is_multiple_of(Self::SECTOR_BYTES)
-            {
-                return Err(format!(
-                    "wal.segment_bytes must be a 4 KiB multiple in {}..={}, got {bytes}",
-                    Self::MIN_SEGMENT_BYTES,
-                    Self::MAX_SEGMENT_BYTES
-                ));
-            }
+        // Retired host-shared POSIX WAL ring controls (boards 17271, 17308): reject explicitly
+        // rather than silently accepting knobs that no longer have live enforcement.
+        if self.segment_bytes.is_some() {
+            return Err(
+                "wal.segment_bytes was retired with the POSIX WAL ring; durable cell_dir volumes \
+                 use per-cell segments governed by [[disks]].cap and headroom"
+                    .to_owned(),
+            );
         }
-        if let Some(n) = self.preallocate_segments
-            && n > Self::MAX_PREALLOCATE_SEGMENTS
-        {
-            return Err(format!(
-                "wal.preallocate_segments must be <= {}, got {n}",
-                Self::MAX_PREALLOCATE_SEGMENTS
-            ));
+        if self.preallocate_segments.is_some() {
+            return Err(
+                "wal.preallocate_segments was retired with the POSIX WAL ring; remove it from [wal]"
+                    .to_owned(),
+            );
         }
-        if let Some(max) = self.max_bytes
-            && max.bytes() < effective_segment_bytes
-        {
-            return Err(format!(
-                "wal.max_bytes must be >= wal.segment_bytes ({effective_segment_bytes}), got {}",
-                max.bytes()
-            ));
+        if self.max_bytes.is_some() {
+            return Err(
+                "wal.max_bytes was retired with the POSIX WAL ring; govern durable volume space \
+                 via [[disks]].cap and [[disks]].headroom"
+                    .to_owned(),
+            );
+        }
+        if self.reserve_bytes.is_some() {
+            return Err(
+                "wal.reserve_bytes was retired with the POSIX WAL ring; govern durable volume \
+                 headroom via [[disks]].headroom"
+                    .to_owned(),
+            );
         }
         Ok(())
     }
@@ -1248,6 +1273,18 @@ impl Config {
         {
             return Err("disk.cap must be positive".to_owned());
         }
+        let mut seen_part_cache_dirs = std::collections::HashSet::new();
+        for dir in &self.disk.part_cache_dirs {
+            if dir.as_os_str().is_empty() {
+                return Err("disk.part_cache_dirs entries must not be empty".to_owned());
+            }
+            if !seen_part_cache_dirs.insert(dir.clone()) {
+                return Err(format!(
+                    "disk.part_cache_dirs contains duplicate path {}",
+                    dir.display()
+                ));
+            }
+        }
         if let Some(cap) = self.disk.cache_cap
             && cap.bytes() == 0
         {
@@ -1474,19 +1511,30 @@ mod tests {
             [[disks]]
             id = "nvme0"
             path = "/mnt/nvme0"
-            wal_dir = "/mnt/wal0"
+            wal_dir = "/mnt/nvme0/wal"
             [[disks]]
             id = "nvme1"
             path = "/mnt/nvme1"
-            wal_dir = "/mnt/wal1"
+            wal_dir = "/mnt/nvme1/wal"
             [wal]
-            segment_bytes = "64MiB"
-            max_bytes = "1GiB"
+            detach_idle_secs = 5
             "#,
         )
         .expect("valid per-disk wal_dir config");
-        assert_eq!(ok.disks[0].wal_dir.as_deref(), Some(Path::new("/mnt/wal0")));
-        assert_eq!(ok.disks[1].wal_dir.as_deref(), Some(Path::new("/mnt/wal1")));
+        assert_eq!(ok.disks[0].wal_dir.as_deref(), Some(Path::new("/mnt/nvme0/wal")));
+        assert_eq!(ok.disks[1].wal_dir.as_deref(), Some(Path::new("/mnt/nvme1/wal")));
+        assert_eq!(ok.wal.detach_idle_secs, Some(5));
+
+        // Retired POSIX WAL ring controls are refused explicitly so operators are never misled.
+        for (field, val) in [
+            ("segment_bytes", "\"64MiB\""),
+            ("preallocate_segments", "2"),
+            ("max_bytes", "\"1GiB\""),
+            ("reserve_bytes", "\"16GiB\""),
+        ] {
+            let err = Config::from_toml_str(&format!("[wal]\n{field} = {val}\n")).unwrap_err();
+            assert!(err.contains("retired"), "expected retired error for {field}, got: {err}");
+        }
 
         // Empty per-disk wal_dir is refused.
         let empty = Config::from_toml_str(

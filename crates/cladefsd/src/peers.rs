@@ -1373,6 +1373,7 @@ impl<IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> tokio::io::AsyncW
                     std::task::Poll::Ready(Ok(())) => {
                         self.activity.touch();
                     }
+                    // Peer closed or reset during drain linger after SHUT_WR; finish closing cleanly.
                     std::task::Poll::Ready(Err(_)) => {
                         return std::task::Poll::Ready(Ok(()));
                     }
@@ -1543,6 +1544,8 @@ where
                     accept_failed.get().map(|e| std::io::Error::new(e.kind(), e.to_string()))
                 })
                 .unwrap_or_else(|| std::io::Error::other("the peer listener ended"));
+            // Receiver is dropped if `serve_on_with`'s `select!` already took another teardown
+            // branch; any listener error remains stored in `accept_failed`.
             let _ = fatal_tx.send(err);
         }
     })));
@@ -1579,6 +1582,7 @@ where
         biased;
         Ok(err) = fatal_rx => {
             if let Some(handle) = accept_task.0.take() {
+                // Join the finished accept task; its fatal error was already delivered via `fatal_rx`.
                 let _ = handle.await;
             }
             force_close.trigger();
@@ -1598,6 +1602,7 @@ where
         }
     };
     if let Some(handle) = accept_task.0.take() {
+        // Wait for the accept task to finish dropping the listener before teardown.
         let _ = handle.await;
     }
     // Wake every lingering detached connection task so it closes its OS descriptor and drops its

@@ -35,8 +35,13 @@ pub mod failures;
 pub mod hvf;
 #[cfg(all(test, feature = "shuttle", target_os = "linux"))]
 mod shuttle_tests;
+pub mod tracker;
 #[cfg(target_os = "linux")]
 pub mod uffd;
+
+pub use tracker::{
+    DaxWindowTracker, FenceError, PageOps, PageStateTable, RevocationFence, StageGen, StagePinGuard,
+};
 
 /// Reads `bytes.len()` bytes of `fd`'s memory object at `offset` into `bytes`, retrying `EINTR`.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -493,6 +498,10 @@ struct WindowState {
     /// cladefs: what those are, counted, for whoever reads them without the lock: the daemon's
     /// gauges (TASK-131.6, TASK-111.5).
     gauges: Arc<Gauges>,
+    /// Monotonic generation-fenced revocation state bumped on every mapping/eviction/rebind
+    /// change so demand-fault publication (`Window::resolve` and `install_eager_composed`) can
+    /// detect concurrent changes across unlocked I/O (board 17172).
+    fence: RevocationFence,
 }
 
 /// cladefs: what a change to a window's range does to the private pages in it, its second stage's
@@ -607,6 +616,7 @@ impl WindowState {
             composed_count,
             kept: BTreeMap::new(),
             gauges,
+            fence: RevocationFence::new(),
         }
     }
 
@@ -1235,12 +1245,13 @@ impl Window {
         let ps = page_size();
         let mut waited = false;
         loop {
-            let step = {
+            let (step, gen_before) = {
                 let mut state = self.state.with(Mutex::lock);
                 if state.has_pte(offset) {
                     return Ok(waited);
                 }
-                match self.host_page_plan(&state, offset) {
+                let gen_before = state.fence.stage_gen();
+                let step = match self.host_page_plan(&state, offset) {
                     HostPagePlan::Unmapped => return Err(Errno::ENOENT),
                     HostPagePlan::DirectZeros => {
                         self.install(&mut state, offset, offset + ps);
@@ -1256,7 +1267,8 @@ impl Window {
                         ResolveStep::Direct { source, src_page, mapped }
                     }
                     HostPagePlan::Composed(slices) => ResolveStep::Compose { slices },
-                }
+                };
+                (step, gen_before)
             };
             match step {
                 ResolveStep::Direct { source, src_page, mapped } => {
@@ -1267,12 +1279,13 @@ impl Window {
                             if state.has_pte(offset) {
                                 return Ok(waited);
                             }
-                            let same = matches!(
-                                self.host_page_plan(&state, offset),
-                                HostPagePlan::Direct { source: ref now, src_page: now_page }
-                                    if source_identity(now) == source_identity(&source)
-                                        && now_page == src_page
-                            );
+                            let same = state.fence.matches_live(gen_before)
+                                || matches!(
+                                    self.host_page_plan(&state, offset),
+                                    HostPagePlan::Direct { source: ref now, src_page: now_page }
+                                        if source_identity(now) == source_identity(&source)
+                                            && now_page == src_page
+                                );
                             if !same {
                                 continue;
                             }
@@ -1283,12 +1296,13 @@ impl Window {
                     if state.has_pte(offset) {
                         return Ok(waited);
                     }
-                    let same = matches!(
-                        self.host_page_plan(&state, offset),
-                        HostPagePlan::Direct { source: ref now, src_page: now_page }
-                            if source_identity(now) == source_identity(&source)
-                                && now_page == src_page
-                    );
+                    let same = state.fence.matches_live(gen_before)
+                        || matches!(
+                            self.host_page_plan(&state, offset),
+                            HostPagePlan::Direct { source: ref now, src_page: now_page }
+                                if source_identity(now) == source_identity(&source)
+                                    && now_page == src_page
+                        );
                     if same {
                         self.install(&mut state, offset, offset + mapped * ps);
                         if state.has_pte(offset) {
@@ -1318,11 +1332,12 @@ impl Window {
                             if state.has_pte(offset) {
                                 return Ok(waited);
                             }
-                            let same = matches!(
-                                self.host_page_plan(&state, offset),
-                                HostPagePlan::Composed(ref now)
-                                    if same_compose_slices(&slices, now)
-                            );
+                            let same = state.fence.matches_live(gen_before)
+                                || matches!(
+                                    self.host_page_plan(&state, offset),
+                                    HostPagePlan::Composed(ref now)
+                                        if same_compose_slices(&slices, now)
+                                );
                             if !same {
                                 continue;
                             }
@@ -1344,10 +1359,11 @@ impl Window {
                         drop(slab);
                         return Ok(waited);
                     }
-                    let same = matches!(
-                        self.host_page_plan(&state, offset),
-                        HostPagePlan::Composed(ref now) if same_compose_slices(&slices, now)
-                    );
+                    let same = state.fence.matches_live(gen_before)
+                        || matches!(
+                            self.host_page_plan(&state, offset),
+                            HostPagePlan::Composed(ref now) if same_compose_slices(&slices, now)
+                        );
                     if same {
                         if slices.iter().any(|slice| slice.source.is_revoked()) {
                             drop(state);
@@ -1485,6 +1501,7 @@ impl Window {
                 dropped.extend(slabs);
             }
             self.kept_ranges(&mut state, &gone);
+            state.fence.bump();
             (evicted, dropped)
         };
         drop(dropped);
@@ -1643,6 +1660,7 @@ impl Window {
         if first {
             source.mapped(self);
         }
+        state.fence.bump();
         (dropped, forgotten)
     }
 
@@ -1796,6 +1814,7 @@ impl Window {
         let end = offset + len;
         let dropped = self.unmap_ptes(state, offset, end, private, true);
         let forgotten = state.forget(offset, end);
+        state.fence.bump();
         self.unmapped(state, forgotten);
         dropped
     }
@@ -1859,6 +1878,7 @@ impl Window {
             // slabs before `to` knows about this window (board 15068).
             to.mapped(self);
             from.unmapped(self);
+            state.fence.bump();
             dropped
         };
         drop(dropped);
@@ -1920,6 +1940,9 @@ impl Window {
                 dropped.extend(slabs);
             }
             self.kept_ranges(&mut state, &gone);
+            if !gone.is_empty() {
+                state.fence.bump();
+            }
             dropped
         };
         drop(dropped);

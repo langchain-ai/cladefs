@@ -700,6 +700,74 @@ fn stalled(stall: Duration) -> HttpError {
     HttpError::new(HttpErrorKind::Timeout, Stalled(stall))
 }
 
+/// Maximum response body size buffered by [`response_text_watched`] for small XML/error replies.
+const MAX_WATCHED_TEXT_BYTES: usize = 1 << 20;
+
+/// Executes `request` with `body` sliced through [`Sending`] under the progress-based `stall`
+/// timeout (matching [`Watched`]), updating `clock` with the response `Date` header when present
+/// (board 17253).
+pub(crate) async fn execute_watched(
+    client: &reqwest::Client,
+    mut request: reqwest::Request,
+    body: Bytes,
+    stall: Duration,
+    clock: &crate::clock::Served,
+    bucket: &str,
+) -> Result<reqwest::Response, HttpError> {
+    let dated = names(bucket, request.url());
+    let progress = Arc::new(Progress::new());
+    let body = Sending {
+        body: HttpRequestBody::from(body),
+        slice: Bytes::new(),
+        progress: progress.clone(),
+    };
+    *request.body_mut() = Some(reqwest::Body::wrap(body));
+    let response = std::pin::pin!(client.execute(request));
+    let stalls = std::pin::pin!(progress.stalls(stall));
+    let response = match futures::future::select(response, stalls).await {
+        Either::Left((Ok(response), _)) => response,
+        Either::Left((Err(err), _)) => return Err(http_error(err)),
+        Either::Right(((), _)) => return Err(stalled(stall)),
+    };
+    if let Some(date) = response.headers().get(reqwest::header::DATE).filter(|_| dated) {
+        clock.heard(date.as_bytes(), std::time::Instant::now());
+    }
+    Ok(response)
+}
+
+/// Reads a bounded UTF-8 response body (XML control reply or error message) under the `stall`
+/// timeout so a stalled direct-`reqwest` response can never hang indefinitely (board 17253).
+pub(crate) async fn response_text_watched(
+    mut response: reqwest::Response,
+    stall: Duration,
+) -> Result<String, HttpError> {
+    let mut bytes = Vec::new();
+    loop {
+        let chunk = std::pin::pin!(response.chunk());
+        let timer = std::pin::pin!(tokio::time::sleep(stall));
+        match futures::future::select(chunk, timer).await {
+            Either::Left((Ok(Some(data)), _)) => {
+                if bytes.len().saturating_add(data.len()) > MAX_WATCHED_TEXT_BYTES {
+                    return Err(HttpError::new(
+                        HttpErrorKind::Decode,
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!(
+                                "S3 response body exceeded {MAX_WATCHED_TEXT_BYTES} byte limit"
+                            ),
+                        ),
+                    ));
+                }
+                bytes.extend_from_slice(&data);
+            }
+            Either::Left((Ok(None), _)) => break,
+            Either::Left((Err(err), _)) => return Err(http_error(err)),
+            Either::Right(((), _)) => return Err(stalled(stall)),
+        }
+    }
+    String::from_utf8(bytes).map_err(|err| HttpError::new(HttpErrorKind::Decode, err))
+}
+
 /// reqwest's client, whose requests time out once they stall, and the dates of whose responses to
 /// `bucket`'s own requests `clock` hears.
 #[derive(Debug)]

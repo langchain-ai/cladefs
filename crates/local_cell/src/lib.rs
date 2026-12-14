@@ -3,8 +3,8 @@
 // found in the LICENSE file.
 
 //! cladefs's own: an extent store on local disk, as backlog doc-4's host keeps extents
-//! (TASK-26.10), behind the device Fxfs writes its filesystem to: cladefs's images, and the
-//! extent-store device of a VM's host.
+//! (TASK-26.10), backing cladefs's cells (`BlockDevice` disks, SQLite databases, and VM memory
+//! images) and the extent-store device of a VM's host.
 //!
 //! Extents are written once: from their first write until the next commit, which seals them. They
 //! are freed whole. A cell holds a filesystem, which mints its extents' IDs under its cell's ID; it
@@ -177,17 +177,19 @@ mod cell;
 mod deferral;
 mod host;
 mod kept;
+pub mod wal_volume;
 #[cfg(not(madsim))]
 pub use deferral::defer_durability;
 pub use deferral::{Deferring, defer_durability_on};
 mod making;
 pub use making::Making;
 mod layout;
+#[cfg(any(test, feature = "testing"))]
+pub use layout::LocalPunchTail;
 mod mem;
 mod metered;
 pub use metered::{Metered, MeteredFile};
 pub mod footprint;
-pub mod hot_budget;
 mod on_disk;
 pub mod pages;
 pub mod pool;
@@ -243,8 +245,9 @@ pub use framing::{
 pub use host::{
     CommitDeleteOutcome, DELETE_BUCKET_INTENT, DeleteBucketIntent, DeletedKind, EmptyDirRemoval,
     ExpectedTombstone, GivenUpUnborn, Host, LiveCellMeta, LockedLiveDir, PinnedDir,
-    RemovedAfterSyncError, TombstonedDir, UnmadeOwnership, commit_delete_host, create_cell_dir,
-    create_cell_dir_inode, create_host_at_version_on, create_host_ephemeral_on, create_host_on,
+    RemovedAfterSyncError, SEGMENT_FRAMING_DURATION_BOUNDS_SECS, TombstonedDir, UnmadeOwnership,
+    UploadHostStats, commit_delete_host, create_cell_dir, create_cell_dir_inode,
+    create_host_at_version_on, create_host_ephemeral_on, create_host_on,
     create_host_owned_head_with_on, create_host_owned_with_on, create_host_with_on, delete_host_on,
     delete_live_host_on, deleting_host, discard_created_unmade_dir_on, host_bucket, host_cell,
     host_deleted_bucket_cell, host_deleted_ephemeral_cell, host_dir_inode, host_ephemeral,

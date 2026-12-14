@@ -51,42 +51,63 @@ private func blockDropCallback(ctx: UnsafeMutableRawPointer?) {
     Unmanaged<BlockResourceBridge>.fromOpaque(ctx).release()
 }
 
-/// Checks bundled `unkernel.wasm` and `cladefs-lisafsd` paths inside the containing `.app` or `.appex`.
-private func locateBundledArtifacts() -> (kernel: String, lisafsd: String, cache: String)? {
+/// Checks bundled `unkernel-fs-hardened` (AOT wasm2c helper), optional `unkernel.wasm` (legacy
+/// V8 fallback for non-ext4/XFS images), and `cladefs-lisafsd` inside the containing `.app` or
+/// `.appex`.
+private func locateBundledArtifacts() -> (w2c: String?, wasm: String?, lisafsd: String, cache: String)? {
     let candidates: [Bundle] = [
         Bundle.main,
         // Extension lives at `CladeFS.app/Contents/Extensions/CladeFSExtension.appex`
         Bundle(url: Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()),
     ].compactMap { $0 }
 
-    var kernelPath: String?
+    var w2cPath: String?
+    var wasmPath: String?
     var lisafsdPath: String?
     for b in candidates {
-        if kernelPath == nil, let p = b.path(forResource: "unkernel", ofType: "wasm") {
-            kernelPath = p
+        if w2cPath == nil, let p = b.path(forResource: "unkernel-fs-hardened", ofType: nil) {
+            w2cPath = p
+        }
+        if wasmPath == nil, let p = b.path(forResource: "unkernel", ofType: "wasm") {
+            wasmPath = p
         }
         if lisafsdPath == nil, let p = b.path(forResource: "cladefs-lisafsd", ofType: nil) {
             lisafsdPath = p
         }
     }
-    guard let kernel = kernelPath, let lisafsd = lisafsdPath else {
+    guard (w2cPath != nil || wasmPath != nil), let lisafsd = lisafsdPath else {
         return nil
     }
     let cacheDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
         ?? FileManager.default.temporaryDirectory
     let cachePath = cacheDir.appendingPathComponent("unkernel.wasm.v8cache").path
-    return (kernel, lisafsd, cachePath)
+    return (w2cPath, wasmPath, lisafsd, cachePath)
 }
 
-/// Runs a fast startup check verifying whether `MAP_JIT` is allowed inside this FSKit sandbox.
+/// Checks whether a local disk image starts with ext4 (`0xEF53 @ 0x438`) or XFS (`"XFSB" @ 0x0`)
+/// superblock magic, which are handled directly by the lean hardened `unkernel-fs-hardened` AOT
+/// kernel with zero JIT.
+private func isExt4OrXfsImage(_ url: URL) -> Bool {
+    guard let fh = try? FileHandle(forReadingFrom: url) else { return false }
+    defer { try? fh.close() }
+    guard let data = try? fh.read(upToCount: 0x440), data.count >= 0x440 else { return false }
+    let bytes = [UInt8](data)
+    let isXfs = bytes[0] == 0x58 && bytes[1] == 0x46 && bytes[2] == 0x53 && bytes[3] == 0x42
+    let isExt4 = bytes[0x438] == 0x53 && bytes[0x439] == 0xEF
+    return isXfs || isExt4
+}
+
+/// Runs a fast startup check verifying whether `MAP_JIT` is allowed inside this FSKit sandbox
+/// (only needed when falling back to legacy V8 `unkernel.wasm`; the AOT `unkernel-fs-hardened`
+/// backend requires zero JIT).
 private func probeMapJit() -> Bool {
     let ptr = mmap(nil, 65536, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0)
     if ptr == MAP_FAILED {
-        logger.error("MAP_JIT unavailable in FSKit sandbox (errno=\(errno)); split-process helper mode required")
+        logger.notice("MAP_JIT unavailable in FSKit sandbox (errno=\(errno)); AOT wasm2c backend unaffected")
         return false
     }
     munmap(ptr!, 65536)
-    logger.notice("MAP_JIT available in FSKit sandbox; in-process V8 unkernel enabled")
+    logger.notice("MAP_JIT available in FSKit sandbox")
     return true
 }
 
@@ -236,15 +257,28 @@ func mountCladeFSResource(
         throw NSError(
             domain: NSPOSIXErrorDomain,
             code: Int(ENOENT),
-            userInfo: [NSLocalizedDescriptionKey: "Missing bundled unkernel.wasm or cladefs-lisafsd (MAP_JIT=\(jitOk))"]
+            userInfo: [NSLocalizedDescriptionKey: "Missing bundled unkernel-fs-hardened/unkernel.wasm or cladefs-lisafsd (MAP_JIT=\(jitOk))"]
         )
     }
+
+    // Prefer the hardened AOT `wasm2c` subprocess (`unkernel-fs-hardened`) for local ext4 and XFS
+    // disk images (zero JIT, OS process isolation). Use `unkernel.wasm` (when bundled) for
+    // callback/cell backings or non-ext4/XFS filesystems (NTFS, exFAT, FAT, EROFS, squashfs).
+    let selectedKernel: String = {
+        if let pathRes = resource as? FSPathURLResource,
+           (cellOpt == nil || cellOpt!.isEmpty),
+           let w2c = artifacts.w2c,
+           (artifacts.wasm == nil || isExt4OrXfsImage(pathRes.url)) {
+            return w2c
+        }
+        return artifacts.wasm ?? artifacts.w2c!
+    }()
 
     var errBuf = [CChar](repeating: 0, count: 1024)
     var errCode: Int32 = EIO
     var handle: OpaquePointer?
 
-    try artifacts.kernel.withCString { kPtr in
+    try selectedKernel.withCString { kPtr in
         try artifacts.lisafsd.withCString { lPtr in
             try artifacts.cache.withCString { cPtr in
                 var cfg = CladefsMountConfig(

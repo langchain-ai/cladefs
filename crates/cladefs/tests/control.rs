@@ -329,3 +329,251 @@ fn key_overrides_reload_without_a_restart_openbao() {
     // OpenBao has, byok-7b not.
     daemon.create(of(7), None).unwrap();
 }
+
+/// Board 17336: `ListVersions` on a host with no local copy of a cell reads its head in the
+/// bucket, returning all uploaded versions (with their `shared` flags, oldest first) without
+/// taking a placement, fencing an active writer, or creating a local directory, so that host can
+/// then fork the version (`persistent=false`) and read the writer's data. Missing and deleted
+/// cells return `NOT_FOUND` (`ENOENT`), and shredded tenants return `PERMISSION_DENIED` (`EACCES`).
+#[test]
+fn list_versions_from_bucket_without_local_copy_and_fork_ephemeral() {
+    let dir = tempfile::tempdir().unwrap();
+    let bucket = dir.path().join("bucket");
+    std::fs::create_dir(&bucket).unwrap();
+    let master: String = (0..32).map(|byte| format!("{byte:02x}")).collect();
+    // SAFETY: isolated test runner runs each test in its own process before daemon threads start.
+    unsafe {
+        std::env::remove_var("CLADEFS_KMS");
+        std::env::set_var("CLADEFS_MASTER_KEY", &master);
+        std::env::set_var("CLADEFSD_BUCKET", format!("file://{}", bucket.display()));
+        std::env::set_var("CLADEFSD_TOKEN", "1");
+    }
+
+    let host_a_dir = dir.path().join("host-a");
+    let host_b_dir = dir.path().join("host-b");
+    std::fs::create_dir_all(&host_a_dir).unwrap();
+    std::fs::create_dir_all(&host_b_dir).unwrap();
+    let mut host_a = Daemon::cold(&host_a_dir);
+    let mut host_b = Daemon::cold(&host_b_dir);
+    let ephemeral_dir = host_b_dir.join("ephemeral");
+    std::fs::create_dir(&ephemeral_dir).unwrap();
+    host_b
+        .runtime
+        .block_on(cladefs::ephemeral_host::open_on(host_b.inner.host(), &ephemeral_dir))
+        .unwrap();
+
+    // Host A creates a cell under tenant 1, writes data, syncs, makes two versions (the second
+    // shared), and syncs so the bucket head names both.
+    let cell = host_a.create(CellId { tenant: 1, id: 0 }, Some(10)).unwrap();
+    let vm_a = host_a.open(cell);
+    let payload_v1 = pattern(41);
+    write(&vm_a, &payload_v1, b"v1");
+    drop(vm_a);
+    host_a.wait_closed(cell);
+    host_a.sync(cell).unwrap();
+    let v1 = host_a.version(cell).unwrap();
+    host_a.sync(cell).unwrap();
+
+    let vm_a2 = host_a.open(cell);
+    let payload_v2 = pattern(42);
+    let extent2 = cladefs::ExtentId { cell: cell.id, sequence: 2 };
+    vm_a2
+        .write(extent2, 0, &[cladefs::VolatileSlice::from(&payload_v2[..])])
+        .unwrap();
+    vm_a2.commit(Some(b"v2")).unwrap();
+    drop(vm_a2);
+    host_a.wait_closed(cell);
+    host_a.sync(cell).unwrap();
+    let v2 = host_a.version(cell).unwrap();
+    host_a.sync(cell).unwrap();
+    host_a.share(cell, v2.version, true).unwrap();
+
+    // Keep an active writer open on host A while host B lists versions to prove host B takes no
+    // placement and fences no writer.
+    let vm_a_live = host_a.open(cell);
+
+    // Host B has never held `cell`, yet `ListVersions` answers both uploaded versions oldest-first
+    // with accurate `uploaded` and `shared` flags.
+    let listed = host_b.list_versions(cell).unwrap();
+    assert_eq!(
+        listed,
+        vec![
+            Version { id: v1.version, uploaded: true, shared: false },
+            Version { id: v2.version, uploaded: true, shared: true },
+        ]
+    );
+    // Listing left no local copy on host B.
+    assert_eq!(failure(host_b.stat(cell)), (Code::NotFound, Errno::ENOENT));
+    assert!(!common::cell_dir(&host_b_dir.join("disk0"), cell).exists());
+
+    // Host A's active writer was not fenced and can still commit and sync.
+    let extent3 = cladefs::ExtentId { cell: cell.id, sequence: 3 };
+    vm_a_live
+        .write(extent3, 0, &[cladefs::VolatileSlice::from(&pattern(43)[..])])
+        .unwrap();
+    vm_a_live.commit(Some(b"after-list")).unwrap();
+    drop(vm_a_live);
+    host_a.wait_closed(cell);
+    host_a.sync(cell).unwrap();
+
+    // Host B forks the newest listed version into an ephemeral cell (`persistent=false`) and reads
+    // host A's data.
+    let newest = listed.last().unwrap().id;
+    let forked = host_b
+        .runtime
+        .block_on(host_b.client.fork_cell(ForkCellRequest {
+            version: newest,
+            tenant: cell.tenant,
+            cell: cell.id,
+            persistent: Some(false),
+            ..Default::default()
+        }))
+        .unwrap()
+        .into_inner();
+    let forked_id = CellId { tenant: forked.tenant, id: forked.cell };
+    let vm_b = host_b.open(forked_id);
+    assert_eq!(vm_b.root().unwrap(), b"v2");
+    let mut buf1 = vec![0u8; payload_v1.len()];
+    vm_b.read(
+        cladefs::ExtentId { cell: cell.id, sequence: 1 },
+        0,
+        &mut [cladefs::VolatileSliceMut::from(&mut buf1[..])],
+    )
+    .unwrap();
+    assert_eq!(buf1, payload_v1);
+    let mut buf2 = vec![0u8; payload_v2.len()];
+    vm_b.read(extent2, 0, &mut [cladefs::VolatileSliceMut::from(&mut buf2[..])]).unwrap();
+    assert_eq!(buf2, payload_v2);
+    drop(vm_b);
+    host_b.wait_closed(forked_id);
+    host_b.delete(forked_id).unwrap();
+
+    // A cell with no branch in the bucket stays NOT_FOUND (ENOENT).
+    let missing = CellId { tenant: 1, id: 0xdead_beef };
+    assert_eq!(failure(host_b.list_versions(missing)), (Code::NotFound, Errno::ENOENT));
+
+    // A deleted cell also returns NOT_FOUND (ENOENT) on host B.
+    host_a.delete(cell).unwrap();
+    assert_eq!(failure(host_b.list_versions(cell)), (Code::NotFound, Errno::ENOENT));
+
+    // A shredded cell (`head.shredded = true`) returns PERMISSION_DENIED (EACCES) on host B.
+    let shredded_cell = host_a.create(CellId { tenant: 2, id: 0 }, Some(10)).unwrap();
+    let vm_s = host_a.open(shredded_cell);
+    write(&vm_s, &pattern(44), b"shred");
+    drop(vm_s);
+    host_a.wait_closed(shredded_cell);
+    host_a.sync(shredded_cell).unwrap();
+    let _ = host_a.version(shredded_cell).unwrap();
+    host_a.sync(shredded_cell).unwrap();
+    host_a
+        .runtime
+        .block_on(host_a.client.shred_cell(ShredCellRequest {
+            tenant: shredded_cell.tenant,
+            cell: shredded_cell.id,
+        }))
+        .unwrap();
+    assert_eq!(
+        failure(host_b.list_versions(shredded_cell)),
+        (Code::PermissionDenied, Errno::EACCES)
+    );
+}
+
+/// Board 17254: host-wide upload dispatch, per-PUT duration/size histograms, segment framing, and
+/// commit-seal copied-vs-new metrics populate cleanly during real cell writes and uploads with no
+/// per-cell labels and no leaked in-flight PUTs.
+#[test]
+fn upload_dispatch_and_framing_metrics_exported_per_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let bucket = dir.path().join("bucket");
+    std::fs::create_dir(&bucket).unwrap();
+    let master: String = (0..32).map(|byte| format!("{byte:02x}")).collect();
+    // SAFETY: isolated test runner runs each test in its own process before daemon threads start.
+    unsafe {
+        std::env::remove_var("CLADEFS_KMS");
+        std::env::set_var("CLADEFS_MASTER_KEY", &master);
+        std::env::set_var("CLADEFSD_BUCKET", format!("file://{}", bucket.display()));
+        std::env::set_var("CLADEFSD_TOKEN", "1");
+    }
+
+    let host_dir = dir.path().join("host");
+    std::fs::create_dir_all(&host_dir).unwrap();
+    let mut daemon = Daemon::cold(&host_dir);
+
+    let parse_sample = |page: &str, key: &str| -> f64 {
+        let prefix = format!("{key} ");
+        let line = page
+            .lines()
+            .find(|line| line.starts_with(&prefix))
+            .unwrap_or_else(|| panic!("metric {key} not found in /metrics"));
+        line[prefix.len()..].trim().parse::<f64>().unwrap()
+    };
+
+    // Before any cell opens, host-wide metrics are present at zero (with the host PUT limit set).
+    let idle = daemon.inner.metrics();
+    assert_eq!(parse_sample(&idle, "cladefsd_upload_puts_in_flight"), 0.0);
+    assert!(parse_sample(&idle, "cladefsd_upload_puts_limit") >= 1.0);
+    assert_eq!(parse_sample(&idle, "cladefsd_upload_put_duration_seconds_count"), 0.0);
+    assert_eq!(parse_sample(&idle, "cladefsd_upload_put_bytes_count"), 0.0);
+
+    // Open a cell, commit one contiguous extent (sealed in place as `new`) and one fragmented
+    // extent interleaved with another write (sealed as `copied`), then sync so segments frame and
+    // upload via object-storage PUTs.
+    let cell = daemon.create(NEW, Some(1)).unwrap();
+    let vm = daemon.open(cell);
+    let e1 = cladefs::ExtentId { cell: cell.id, sequence: 1 };
+    let e2 = cladefs::ExtentId { cell: cell.id, sequence: 2 };
+    let e3 = cladefs::ExtentId { cell: cell.id, sequence: 3 };
+    let contiguous = vec![b'a'; 128 << 10];
+    vm.write(e1, 0, &[cladefs::VolatileSlice::from(&contiguous[..])]).unwrap();
+    // Interleave writes to e2 and e3 before committing so e2 is split across non-contiguous pieces
+    // in the open segment and must be copied when sealed.
+    let half = pattern(51);
+    vm.write(e2, 0, &[cladefs::VolatileSlice::from(&half[..])]).unwrap();
+    vm.write(e3, 0, &[cladefs::VolatileSlice::from(&pattern(52)[..])]).unwrap();
+    vm.write(e2, half.len() as u64, &[cladefs::VolatileSlice::from(&pattern(53)[..])]).unwrap();
+    vm.commit(Some(b"metrics")).unwrap();
+    drop(vm);
+    daemon.wait_closed(cell);
+    daemon.sync(cell).unwrap();
+
+    let after = daemon.inner.metrics();
+    assert_eq!(parse_sample(&after, "cladefsd_upload_puts_in_flight"), 0.0);
+    let put_count = parse_sample(&after, "cladefsd_upload_put_duration_seconds_count");
+    assert!(put_count >= 1.0, "expected >= 1 completed upload PUT, got {put_count}");
+    assert_eq!(parse_sample(&after, "cladefsd_upload_put_duration_seconds_bucket{le=\"+Inf\"}"), put_count);
+    assert_eq!(parse_sample(&after, "cladefsd_upload_put_bytes_count"), put_count);
+    assert_eq!(parse_sample(&after, "cladefsd_upload_put_bytes_bucket{le=\"+Inf\"}"), put_count);
+    assert!(parse_sample(&after, "cladefsd_upload_put_bytes_sum") > 0.0);
+
+    let framing_count = parse_sample(&after, "cladefsd_segment_framing_duration_seconds_count");
+    assert!(framing_count >= 1.0, "expected >= 1 framed segment, got {framing_count}");
+    assert_eq!(
+        parse_sample(&after, "cladefsd_segment_framings_total{mode=\"in_place\"}")
+            + parse_sample(&after, "cladefsd_segment_framings_total{mode=\"copy\"}"),
+        framing_count
+    );
+    assert!(
+        parse_sample(&after, "cladefsd_segment_framing_bytes_total{mode=\"in_place\"}")
+            + parse_sample(&after, "cladefsd_segment_framing_bytes_total{mode=\"copy\"}")
+            > 0.0
+    );
+
+    assert!(
+        parse_sample(&after, "cladefsd_commit_sealed_extents_total{kind=\"new\"}") >= 2.0,
+        "expected contiguous extents e1 and e3 sealed as new"
+    );
+    assert!(
+        parse_sample(&after, "cladefsd_commit_sealed_bytes_total{kind=\"new\"}")
+            >= (contiguous.len() + 64 * 1024) as f64
+    );
+    assert!(
+        parse_sample(&after, "cladefsd_commit_sealed_extents_total{kind=\"copied\"}") >= 1.0,
+        "expected fragmented extent e2 sealed as copied"
+    );
+    assert!(
+        parse_sample(&after, "cladefsd_commit_sealed_bytes_total{kind=\"copied\"}")
+            >= (2 * half.len()) as f64
+    );
+    assert!(parse_sample(&after, "cladefsd_upload_lag_wait_seconds_total") >= 0.0);
+    assert!(parse_sample(&after, "cladefsd_upload_budget_wait_seconds_total") >= 0.0);
+}

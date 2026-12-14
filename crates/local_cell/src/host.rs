@@ -15,7 +15,146 @@ use bucket_cell::cell::Kind;
 use extent_frame::segment::CellId;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+/// Upper bounds for host-wide segment framing duration histograms, in seconds (board 17254).
+pub const SEGMENT_FRAMING_DURATION_BOUNDS_SECS: [f64; 13] =
+    [0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0];
+
+/// Host-wide upload-lag wait, segment framing, and commit-seal copy vs. new counters/histograms
+/// owned per [`Host`] (board 17254).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UploadHostStats {
+    /// Cumulative nanoseconds commits spent waiting at the upload lag bound (`Awaited::Lag`).
+    pub lag_wait_ns: u64,
+    /// Per-bucket non-cumulative counts matching [`SEGMENT_FRAMING_DURATION_BOUNDS_SECS`].
+    pub framing_duration_buckets: [u64; SEGMENT_FRAMING_DURATION_BOUNDS_SECS.len()],
+    /// Total segment framings across all buckets (including `> 10 s`, matching `+Inf`).
+    pub framing_duration_count: u64,
+    /// Cumulative nanoseconds spent framing segments.
+    pub framing_duration_ns: u64,
+    /// Segments framed in place (no data copy).
+    pub framings_in_place: u64,
+    /// Segments framed in a copy (compressed/rewritten).
+    pub framings_copy: u64,
+    /// Logical segment bytes framed in place.
+    pub framing_bytes_in_place: u64,
+    /// Logical segment bytes framed in a copy.
+    pub framing_bytes_copy: u64,
+    /// Open extents sealed in place without copying during commits.
+    pub sealed_extents_new: u64,
+    /// Open extents copied while sealing during commits.
+    pub sealed_extents_copied: u64,
+    /// Bytes of open extents sealed in place without copying during commits.
+    pub sealed_bytes_new: u64,
+    /// Bytes of open extents copied while sealing during commits.
+    pub sealed_bytes_copied: u64,
+}
+
+pub(crate) struct UploadHostMetrics {
+    lag_wait_ns: AtomicU64,
+    framing_duration_buckets: [AtomicU64; SEGMENT_FRAMING_DURATION_BOUNDS_SECS.len() + 1],
+    framing_duration_ns: AtomicU64,
+    framings_in_place: AtomicU64,
+    framings_copy: AtomicU64,
+    framing_bytes_in_place: AtomicU64,
+    framing_bytes_copy: AtomicU64,
+    sealed_extents_new: AtomicU64,
+    sealed_extents_copied: AtomicU64,
+    sealed_bytes_new: AtomicU64,
+    sealed_bytes_copied: AtomicU64,
+}
+
+impl Default for UploadHostMetrics {
+    fn default() -> Self {
+        Self {
+            lag_wait_ns: AtomicU64::new(0),
+            framing_duration_buckets: [const { AtomicU64::new(0) };
+                SEGMENT_FRAMING_DURATION_BOUNDS_SECS.len() + 1],
+            framing_duration_ns: AtomicU64::new(0),
+            framings_in_place: AtomicU64::new(0),
+            framings_copy: AtomicU64::new(0),
+            framing_bytes_in_place: AtomicU64::new(0),
+            framing_bytes_copy: AtomicU64::new(0),
+            sealed_extents_new: AtomicU64::new(0),
+            sealed_extents_copied: AtomicU64::new(0),
+            sealed_bytes_new: AtomicU64::new(0),
+            sealed_bytes_copied: AtomicU64::new(0),
+        }
+    }
+}
+
+impl UploadHostMetrics {
+    pub(crate) fn record_lag_wait(&self, took: Duration) {
+        self.lag_wait_ns.fetch_add(took.as_nanos() as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_segment_framing(&self, took: Duration, in_place: bool, len: u64) {
+        let secs = took.as_secs_f64();
+        let idx = SEGMENT_FRAMING_DURATION_BOUNDS_SECS
+            .iter()
+            .position(|bound| secs <= *bound)
+            .unwrap_or(SEGMENT_FRAMING_DURATION_BOUNDS_SECS.len());
+        self.framing_duration_buckets[idx].fetch_add(1, Ordering::Relaxed);
+        self.framing_duration_ns.fetch_add(took.as_nanos() as u64, Ordering::Relaxed);
+        if in_place {
+            self.framings_in_place.fetch_add(1, Ordering::Relaxed);
+            self.framing_bytes_in_place.fetch_add(len, Ordering::Relaxed);
+        } else {
+            self.framings_copy.fetch_add(1, Ordering::Relaxed);
+            self.framing_bytes_copy.fetch_add(len, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn record_commit_sealed(
+        &self,
+        new_extents: u64,
+        new_bytes: u64,
+        copied_extents: u64,
+        copied_bytes: u64,
+    ) {
+        if new_extents > 0 {
+            self.sealed_extents_new.fetch_add(new_extents, Ordering::Relaxed);
+        }
+        if new_bytes > 0 {
+            self.sealed_bytes_new.fetch_add(new_bytes, Ordering::Relaxed);
+        }
+        if copied_extents > 0 {
+            self.sealed_extents_copied.fetch_add(copied_extents, Ordering::Relaxed);
+        }
+        if copied_bytes > 0 {
+            self.sealed_bytes_copied.fetch_add(copied_bytes, Ordering::Relaxed);
+        }
+    }
+
+    fn snapshot(&self) -> UploadHostStats {
+        let mut framing_duration_buckets = [0u64; SEGMENT_FRAMING_DURATION_BOUNDS_SECS.len()];
+        let mut framing_duration_count = 0u64;
+        for (i, slot) in self.framing_duration_buckets.iter().enumerate() {
+            let v = slot.load(Ordering::Relaxed);
+            if i < framing_duration_buckets.len() {
+                framing_duration_buckets[i] = v;
+            }
+            framing_duration_count = framing_duration_count.saturating_add(v);
+        }
+        UploadHostStats {
+            lag_wait_ns: self.lag_wait_ns.load(Ordering::Relaxed),
+            framing_duration_buckets,
+            framing_duration_count,
+            framing_duration_ns: self.framing_duration_ns.load(Ordering::Relaxed),
+            framings_in_place: self.framings_in_place.load(Ordering::Relaxed),
+            framings_copy: self.framings_copy.load(Ordering::Relaxed),
+            framing_bytes_in_place: self.framing_bytes_in_place.load(Ordering::Relaxed),
+            framing_bytes_copy: self.framing_bytes_copy.load(Ordering::Relaxed),
+            sealed_extents_new: self.sealed_extents_new.load(Ordering::Relaxed),
+            sealed_extents_copied: self.sealed_extents_copied.load(Ordering::Relaxed),
+            sealed_bytes_new: self.sealed_bytes_new.load(Ordering::Relaxed),
+            sealed_bytes_copied: self.sealed_bytes_copied.load(Ordering::Relaxed),
+        }
+    }
+}
 
 /// Most concurrent `LocalCell::flush` disk syncs per host: bounds blocking threads spawned on the
 /// bucket and daemon runtimes when hundreds of cells' uploaders or background flushers flush at
@@ -61,7 +200,6 @@ pub struct Host {
     pub(crate) bucket_runtime: crate::upload::BucketRuntime,
     pub(crate) bucket_threads: std::sync::atomic::AtomicUsize,
     pub(crate) durability_lags: Mutex<crate::durability::Lags>,
-    pub(crate) hot_budget: Arc<crate::hot_budget::HotBudget>,
     pub(crate) left_unmade: Mutex<HashMap<PathBuf, Arc<LeftUnmadeEntry>>>,
     unpacked: Arc<crate::framed::Unpacked>,
     pub(crate) deferred: Mutex<HashMap<PathBuf, Arc<crate::deferral::Deferral>>>,
@@ -69,6 +207,15 @@ pub struct Host {
     /// cladefs: what its cells' openings left, their takings and their cells unborn, which their
     /// next openings here go on from (board 16305).
     pub(crate) takings: crate::takings::Takings,
+    /// Set to `true` when `cladefsd` begins a `DrainMode::Wal` shutdown (board 17273): closing
+    /// uploaders stop immediately without waiting for object storage or detaching `Record::wal`.
+    pub(crate) wal_drain: tokio::sync::watch::Sender<bool>,
+    /// Records any final local durability barrier failure (`flush`/`close` `ENOSPC`/`EIO`) during
+    /// `DrainMode::Wal` shutdown so the daemon never reports a clean drain after losing dirty
+    /// writes (High #12).
+    wal_drain_failure: Mutex<Option<String>>,
+    /// Host-wide upload lag-wait, segment framing, and commit-seal copy vs. new metrics (board 17254).
+    pub(crate) upload_metrics: UploadHostMetrics,
 }
 
 impl Host {
@@ -89,12 +236,14 @@ impl Host {
             bucket_runtime: crate::upload::BucketRuntime::new(),
             bucket_threads: std::sync::atomic::AtomicUsize::new(0),
             durability_lags: Mutex::new(crate::durability::Lags::new()),
-            hot_budget: crate::hot_budget::HotBudget::new(),
             left_unmade: Mutex::new(HashMap::new()),
             unpacked,
             deferred: Mutex::new(HashMap::new()),
             flush_turns: tokio::sync::Semaphore::new(FLUSH_TURNS),
             takings: crate::takings::Takings::default(),
+            wal_drain: tokio::sync::watch::channel(false).0,
+            wal_drain_failure: Mutex::new(None),
+            upload_metrics: UploadHostMetrics::default(),
         })
     }
 
@@ -141,9 +290,55 @@ impl Host {
         self.takings.settled().await;
     }
 
+    /// Number of unborn cells whose background head-making is currently in flight (board 17273).
+    pub fn pending_makings(&self) -> usize {
+        self.takings.pending()
+    }
+
+    /// Signals whether this host is executing a `DrainMode::Wal` shutdown (board 17273), waking
+    /// active uploaders so closing cells exit cleanly without waiting for object storage.
+    ///
+    /// Preserves any previously recorded `wal_drain_failure` across repeated drain attempts so a
+    /// failed final durability flush is never forgotten on retry (M-lossy durability failure).
+    pub fn set_wal_drain(&self, draining: bool) {
+        self.wal_drain.send_replace(draining);
+    }
+
+    /// Records a final local durability failure (`ENOSPC`/`EIO`) encountered during `DrainMode::Wal`
+    /// shutdown so `drain_daemon` reports an error rather than false success (High #12).
+    pub fn record_wal_drain_failure(&self, detail: String) {
+        let mut slot =
+            self.wal_drain_failure.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.is_none() {
+            *slot = Some(detail);
+        }
+    }
+
+    /// Returns the first local durability failure recorded during `DrainMode::Wal` shutdown, if
+    /// any.
+    pub fn wal_drain_failure(&self) -> Option<String> {
+        self.wal_drain_failure.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    /// Whether this host is currently in a `DrainMode::Wal` shutdown (board 17273).
+    pub fn wal_draining(&self) -> bool {
+        *self.wal_drain.borrow()
+    }
+
+    /// Subscribes to `DrainMode::Wal` shutdown transitions on this host (board 17273).
+    pub(crate) fn wal_drain_rx(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.wal_drain.subscribe()
+    }
+
     /// The underlying `bucket_cell::Host`.
     pub fn bucket(&self) -> &Arc<bucket_cell::Host> {
         &self.bucket
+    }
+
+    /// Snapshot of host-wide upload lag-wait, segment framing, and commit-seal copy vs. new
+    /// metrics (board 17254).
+    pub fn upload_metrics(&self) -> UploadHostStats {
+        self.upload_metrics.snapshot()
     }
 
     /// Configures the worker thread count for this host's `cladefs bucket` runtime (from TOML
@@ -170,11 +365,6 @@ impl Host {
     /// How long this host's cells' commits waited to be made durable.
     pub fn durability_lags(&self) -> crate::durability::Lags {
         crate::durability::durability_lags_on(self)
-    }
-
-    /// Total bytes held in staged commit buffers on this host.
-    pub fn hot_bytes(&self) -> u64 {
-        crate::hot_budget::hot_bytes_on(self)
     }
 
     /// This host's bucket Tokio runtime.

@@ -175,6 +175,11 @@ pub const STORAGE_WAL: u32 = 7;
 /// expiring GC pins for read-only opens, board 16957).
 pub const STORAGE_READER_PINS: u32 = 8;
 
+/// Bucket `storage` ratchet version that ungates `cell directory` v21: in-place `Encryption::Sectors`
+/// local segments and authenticated local punch-tail journals (`FALLOC_FL_PUNCH_HOLE`) for
+/// bucket-backed cells' un-uploaded tails (board 17310).
+pub const STORAGE_LOCAL_PUNCH_TAIL: u32 = 9;
+
 /// Minimum `storage` ratchet version required to decode a cell's persisted `root` bytes.
 ///
 /// Block-device roots begin with `"CLADEBLK"` followed by a little-endian `u32` format version;
@@ -2814,7 +2819,10 @@ impl Record {
     /// bytes ending with the first ones name none. Nothing may follow.
     #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     fn decode_v39_fields(bytes: &[u8]) -> Result<Self, crate::Error> {
-        let options = bincode::DefaultOptions::new().with_fixint_encoding().allow_trailing_bytes();
+        let options = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .with_limit(bytes.len() as u64)
+            .allow_trailing_bytes();
         // A reader of a slice, which a read moves past what it read.
         let mut rest = bytes;
         let first: v39_first::Record = options
@@ -3609,7 +3617,10 @@ pub fn encode<T: Serialize>(value: &T) -> Vec<u8> {
 /// Decodes a bincode-encoded bucket object, refusing trailing bytes (doc-28, board 10038).
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, crate::Error> {
-    let options = bincode::DefaultOptions::new().with_fixint_encoding().reject_trailing_bytes();
+    let options = bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .with_limit(bytes.len() as u64)
+        .reject_trailing_bytes();
     options.deserialize(bytes).map_err(|error| crate::Error::Corrupt(error.to_string()))
 }
 

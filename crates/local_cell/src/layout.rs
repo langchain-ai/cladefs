@@ -44,16 +44,25 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 /// suspend/resume — need no parent version in a bucket.
 /// 20: a cell description may name `kind disk` (`Kind::Disk`, ungated at `storage` v3); version
 /// 18 and 19 descriptions refuse `kind disk`.
-pub const FORMAT: formats::Format = formats::Format::new("cell directory", 18, 20);
+/// 21 (board 17310, ungated at `storage` v9): bucket-backed cell directories may frame closed
+/// local segments in place as `Encryption::Sectors` and maintain an authenticated `local-punch`
+/// file recording dead extents punched via `FALLOC_FL_PUNCH_HOLE` prior to coalesced upload.
+pub const FORMAT: formats::Format = formats::Format::new("cell directory", 18, 21);
 
 /// Cell directory format written when a bucket's `storage` ratchet is below `STORAGE_DISK_KIND`
 /// (v1 or v2, doc-28), keeping local directories readable across rolling upgrades and rollbacks.
 pub const FORMAT_STORAGE_V2: u32 = 19;
 
+/// Cell directory format written when a bucket's `storage` ratchet is at least `STORAGE_DISK_KIND`
+/// (v3) and below `STORAGE_LOCAL_PUNCH_TAIL` (v9, doc-28).
+pub const FORMAT_STORAGE_V3: u32 = 20;
+
 /// Returns the cell directory format version to write for a bucket gated at `storage` (doc-28).
 pub const fn format_for_storage(storage: u32) -> u32 {
-    if storage >= bucket_cell::layout::STORAGE_DISK_KIND {
+    if storage >= bucket_cell::layout::STORAGE_LOCAL_PUNCH_TAIL {
         FORMAT.current
+    } else if storage >= bucket_cell::layout::STORAGE_DISK_KIND {
+        FORMAT_STORAGE_V3
     } else {
         FORMAT_STORAGE_V2
     }
@@ -178,6 +187,11 @@ fn number(fields: &HashMap<String, String>, key: &str) -> Result<u64, Error> {
 impl CellFile {
     #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub(crate) fn parse(text: &str) -> Result<Self, Error> {
+        Self::parse_with_version(text).map(|(_, file)| file)
+    }
+
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    pub(crate) fn parse_with_version(text: &str) -> Result<(u32, Self), Error> {
         let mut lines = text.lines();
         let format = version_of(lines.next().unwrap_or_default())?;
         let fields = fields(lines)?;
@@ -208,21 +222,24 @@ impl CellFile {
             Some("yes") => true,
             Some(value) => return Err(anyhow!("bad ephemeral {value:?}")),
         };
-        Ok(Self {
-            block_size: number(&fields, "block_size")?.try_into().context("bad block_size")?,
-            cell: (fields.get("cell").ok_or_else(|| anyhow!("no cell"))?)
-                .parse()
-                .map_err(|err: String| anyhow!("bad cell: {err}"))?,
-            bucket: fields.get("bucket").cloned(),
-            capacity: number(&fields, "capacity")?,
-            token,
-            forced,
-            forced_after,
-            writer_copies,
-            kind,
-            version,
-            ephemeral,
-        })
+        Ok((
+            format,
+            Self {
+                block_size: number(&fields, "block_size")?.try_into().context("bad block_size")?,
+                cell: (fields.get("cell").ok_or_else(|| anyhow!("no cell"))?)
+                    .parse()
+                    .map_err(|err: String| anyhow!("bad cell: {err}"))?,
+                bucket: fields.get("bucket").cloned(),
+                capacity: number(&fields, "capacity")?,
+                token,
+                forced,
+                forced_after,
+                writer_copies,
+                kind,
+                version,
+                ephemeral,
+            },
+        ))
     }
 
     /// Formats `self` for a bucket gated at `storage` (doc-28): writes v20 when `storage >= 3`,
@@ -302,6 +319,88 @@ pub(crate) const LOGS: &str = "logs";
 /// cladefs: an ephemeral cell's local checkpoint: its state as of the last segment it covers
 /// ([`crate::ephemeral::LocalCheckpoint`], TASK-698.2).
 pub const LOCAL_CHECKPOINT: &str = "local-checkpoint";
+/// Cell-directory v21 (`storage >= 9`, board 17310): authenticated record of dead extents punched
+/// via `FALLOC_FL_PUNCH_HOLE` out of closed un-uploaded `Encryption::Sectors` segments, together
+/// with the minimum commit boundary `punched_through_commit` that coalesced upload must cover
+/// atomically before releasing those segments.
+pub const LOCAL_PUNCH: &str = "local-punch";
+/// Shared upper bound on the encoded byte size of `<cell_dir>/local-punch`, enforced identically
+/// by both the writer and crash recovery so a long overwrite backlog can never produce a journal
+/// that recovery refuses to open.
+pub const MAX_LOCAL_PUNCH_BYTES: usize = 16 << 20;
+
+/// Authenticated cell-directory v21 (`storage >= 9`, board 17310) record of dead extents whose
+/// sectors were punched via `FALLOC_FL_PUNCH_HOLE` in closed un-uploaded local segments prior to
+/// coalesced upload.
+#[derive(
+    Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, formats::TypeFingerprint,
+)]
+pub struct LocalPunchTail {
+    /// Highest durably synced local commit that freed one or more extents in `punched_extents`.
+    /// Any coalesced upload group covering a segment with punched extents must include at least
+    /// through this commit (and never crosses a `MakeVersion` cut).
+    pub punched_through_commit: u64,
+    /// Extents sealed in closed un-uploaded segments and freed at or before
+    /// `punched_through_commit` whose 4 KiB-aligned sectors have been (or are being) punched.
+    pub punched_extents: BTreeSet<ExtentId>,
+}
+
+impl LocalPunchTail {
+    /// Encodes `self` as a v21 cell-directory record with a trailing CRC32C checksum, gated on
+    /// `storage >= STORAGE_LOCAL_PUNCH_TAIL` (9).
+    pub fn encode_for_storage(&self, storage: u32) -> Result<Vec<u8>, Error> {
+        if storage < bucket_cell::layout::STORAGE_LOCAL_PUNCH_TAIL {
+            return Err(bucket_cell::Error::FormatGated {
+                family: "storage",
+                needed: bucket_cell::layout::STORAGE_LOCAL_PUNCH_TAIL,
+                gated: storage,
+            }
+            .into());
+        }
+        ensure!(
+            self.punched_extents.is_empty() || self.punched_through_commit > 0,
+            "local-punch tail has punched extents with punched_through_commit == 0"
+        );
+        let mut bytes = versioned_as(self, FORMAT.current);
+        let crc = extent_frame::crc(&bytes);
+        bytes.extend_from_slice(&crc.to_le_bytes());
+        Ok(bytes)
+    }
+
+    /// Decodes and validates a v21 `local-punch` file, refusing versions below 21, bad CRCs,
+    /// trailing bytes, or illegal field combinations (`punched_through_commit == 0` with non-empty
+    /// `punched_extents`).
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        use bincode::Options as _;
+        let payload_len =
+            bytes.len().checked_sub(4).ok_or_else(|| anyhow!("local-punch truncated"))?;
+        let (payload, crc_slice) =
+            bytes.split_at_checked(payload_len).ok_or_else(|| anyhow!("local-punch truncated"))?;
+        let crc_bytes: [u8; 4] = crc_slice.try_into()?;
+        let expected_crc = u32::from_le_bytes(crc_bytes);
+        let actual_crc = extent_frame::crc(payload);
+        ensure!(
+            actual_crc == expected_crc,
+            "local-punch crc mismatch: expected {expected_crc:#x}, got {actual_crc:#x}"
+        );
+        read_versioned_with(payload, |version, record| {
+            ensure!(
+                version >= 21,
+                "local-punch requires cell directory version >= 21, got {version}"
+            );
+            let options =
+                bincode::DefaultOptions::new().with_fixint_encoding().reject_trailing_bytes();
+            let parsed: Self = options.deserialize(record)?;
+            ensure!(
+                parsed.punched_extents.is_empty() || parsed.punched_through_commit > 0,
+                "local-punch illegal combination: non-empty punched_extents with \
+                 punched_through_commit == 0"
+            );
+            Ok(parsed)
+        })
+    }
+}
 
 /// The directory of open segments' files, raw, a directory for each cell's.
 pub(crate) const OPEN_SEGMENTS: &str = "open-segments";

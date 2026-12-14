@@ -5,8 +5,8 @@
 //! Storage-version upgrade ratchets stored in each bucket (`formats`, doc-28).
 //!
 //! Separate from per-format golden-corpus pinning (`formats/<family>/`), the upgrade ratchet
-//! collapses cluster-wide write gating to **two linear monotonic numbers** stored at bucket
-//! format time:
+//! collapses cluster-wide write gating to a single active monotonic `storage` number stored at
+//! bucket format time (plus the retired `fxfs 66` line kept for wire compatibility):
 //!
 //! - **`storage`** (`1..=CURRENT_STORAGE`): single linear version for the host release train
 //!   (`cladefsd`, `cladefs-gc`, `cladefsctl`, VMM). Writers branch directly on
@@ -55,7 +55,9 @@ pub const OLDEST_STORAGE: u32 = 1;
 /// acknowledged by a GET of the record.
 /// 7 (board 16717): `bucket layout` v40 (`Fsync::Wal`, `Record::wal` UUIDv7) and `local wal` v1.
 /// 8 (board 16957): `bucket layout` v41 (`Kind::ReaderPin` expiring GC pins for read-only opens).
-pub const CURRENT_STORAGE: u32 = 8;
+/// 9 (board 17310): `cell directory` v21 (in-place `Encryption::Sectors` local segments and
+/// authenticated local punch-tail journals for bucket-backed cells' un-uploaded tails).
+pub const CURRENT_STORAGE: u32 = 9;
 
 /// Oldest retired guest `fxfs` version accepted in frozen `format-gates` v1 objects (hotbed
 /// question 673).

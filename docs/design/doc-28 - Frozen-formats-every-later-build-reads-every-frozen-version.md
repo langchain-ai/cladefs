@@ -27,7 +27,7 @@ So, once a format is **frozen**:
    and refuses any other by name (newer ones too: a rollback past a change is still refused).
 2. **A change is a new version, never an edit of an old one.** The old version's decoder, and the
    types it decodes into, stay as they are for good; the new reader converts what it reads into
-   the current types (Fxfs's `versioned_type!` model: `From<V27> for V28`). Or the change goes
+   the current types (e.g., `From<V27> for V28`). Or the change goes
    through an extension point the format already has (an unknown key kind the collector keeps, a
    protobuf field), which needs no version.
 3. **Nothing frozen is rewritten to convert it, and new versions wait for the ratchet.** Old
@@ -50,8 +50,8 @@ What isn't frozen keeps the old rule: refused unless it is this build's.
 | Class | Formats | Frozen? |
 |---|---|---|
 | Only copy, in the bucket | cell heads, collector leases, the bucket's identity and registry, references, retired marks, mirrors, pins, holds, the ephemeral index and tombstones (keys), checkpoints, segment and moves footers, marks, objectid blocks, read evidence; extent frames; KMS objects and wrapped keys of every backend; the key grammar | Yes |
-| Only copy, on a host's disk | cell directories (`store`, segment logs, `wal`, local checkpoints, ephemeral keys, migration markers, attached bases and ancestry); replica directories; ephemeral host directories; block devices' roots and nodes | Yes |
-| Only copy, inside a cell | Fxfs (`LATEST_VERSION`), block devices | Yes |
+| Only copy, on a host's disk | cell directories (`store`, segment logs, `wal`, local checkpoints, ephemeral keys, migration markers, attached bases and ancestry); local POSIX WAL (`local-wal`); ephemeral host directories; block devices' roots and nodes | Yes |
+| Only copy, inside a cell | block devices (Fxfs was retired; `Kind::RemovedFxfs` is decode-only in cell metadata) | Yes |
 | Long-lived files | Firecracker snapshots' extent device state (zygotes outlive builds) | Yes |
 | Wire across builds | the peer service (a rolling upgrade's hosts), the control and mount APIs (a VM manager upgraded apart), the virtio device (a guest restored onto a newer VMM) | Grows only, checked (`buf breaking` in CI, `go/compat.sh`; versioned state) |
 | Wire within a build | VM process and daemon (`wire::VERSION`): installed together, and a daemon's restart ends its VMs | No: exact, as now |
@@ -60,9 +60,9 @@ What isn't frozen keeps the old rule: refused unless it is this build's.
 ## One version per family, read by range
 
 A family is the formats one writer writes together: the bucket's objects (`bucket_cell::layout`),
-a cell directory's files (`local_cell::layout`), a replica directory, an ephemeral host directory,
-Fxfs, a block device, extent frames, each KMS backend's. Each family has one version number, as
-Fxfs has `LATEST_VERSION`: every object it writes says the version it was written in, and a type
+a cell directory's files (`local_cell::layout`), an ephemeral host directory, a local WAL, a block
+device, extent frames, each KMS backend's. Each family has one version number: every object it
+writes says the version it was written in, and a type
 that didn't change between two versions decodes the same in both (`27.. => HeadV27`). A bump for
 a checkpoint's change doesn't darken a bucket's identity: the identity of 27 is still read.
 
@@ -115,9 +115,8 @@ incompatible change, where it lacks the means to grow (board 10033's subtasks):
   local checkpoints, ephemeral keys, migration markers and the cell directory's records say theirs
   (board 10044). A block device's nodes and owners' lists say theirs (board 10052). Every KMS
   backend's KEK objects and wrapped keys are frozen under `extent_keys::kms::*::FORMAT` (board
-  10042). Fxfs is frozen at version 66 (`EARLIEST_SUPPORTED_VERSION` pinned, golden image with
-  shared base layers, manifest, and `get_type_fingerprints` under `formats/fxfs/66/`, board
-  10050).
+  10042). Fxfs was frozen at version 66 (board 10050) and later retired (hotbed question 673); its
+  corpus was removed while `format-gates` v1 keeps the frozen `fxfs 66` wire line for compatibility.
 - **Extent frames name their version as a number**, not one ASCII digit, which reads frames of 10
   on as corrupt; the table's MAC covers it (board 10040).
 - **Unknown fields are refused, not ignored**: the `store` file's unknown keys, a migration
@@ -147,8 +146,9 @@ upgraded node writes version `V+1`, any node still on version `V` (or rolled bac
 it.
 
 Golden-corpus pinning (`formats/<family>/` + `Format::check`) stays per format, while upgrade
-ratchets collapse to **two linear monotonic numbers** stored at the bucket root key `formats`
-(itself a frozen family, `format-gates` v1, under `formats/format-gates/1/`):
+ratchets use one active monotonic version number stored at the bucket root key `formats` (itself a
+frozen family, `format-gates` v1, under `formats/format-gates/1/`), alongside the frozen retired
+`fxfs 66` compatibility line:
 
 ```text
 cladefs format 1
@@ -159,41 +159,40 @@ fxfs 66
 - **`storage`** (`1..=CURRENT_STORAGE`): single linear monotonic version for the host binary release
   train (`cladefsd`, `cladefs-gc`, `cladefsctl`, VMM). Writers branch directly on
   `ratchet.storage() >= N` only where a format actually changes between `N-1` and `N`; existing
-  per-format header numbers stay private to each format's decoder (`storage = 1` is today's
-  baseline; bump to `storage = 2` when the next host storage format change ships).
-- **`fxfs`** (`OLDEST_FXFS..=CURRENT_FXFS`): the guest Linux kernel's Fxfs version, kept separate
-  so a slower guest-kernel rollout never blocks ratcheting a host-only storage bump.
+  per-format header numbers stay private to each format's decoder (`storage = 1` was the initial
+  baseline; bump by 1 whenever a host storage format change ships).
+- **`fxfs` (`removed_fxfs`, frozen at `66`)**: retired guest Fxfs format version (hotbed question
+  673), preserved in the `format-gates` v1 wire format so existing buckets stay readable. Guest
+  filesystems now run Linux XFS or ext4 on `/dev/vextN` (`VIRTIO_EXTENT_F_DISK`), so `fxfs` is
+  never bumped.
 - **Format time:** `cladefsctl format-bucket` (and automatic `identity::format`) creates `formats`
-  with this build's current `storage` and `fxfs` versions, so freshly formatted buckets immediately
-  use the latest formats without a separate step.
+  with this build's current `storage` version (and frozen `fxfs 66`), so freshly formatted buckets
+  immediately use the latest formats without a separate step.
 - **Multi-bucket `add-bucket`:** copies the root bucket's `formats` object into the newly added
   bucket so adding a bucket to an existing cluster never jumps ahead of existing hosts.
 - **Boot & live polling:** `cladefsd` loads and validates `formats` from its home bucket at boot
-  (refusing to start if either knob is outside this build's supported range) and polls it via
+  (refusing to start if a field is outside this build's supported range) and polls it via
   `If-None-Match` alongside `events` so ratchets take effect live without restarts.
 - **Writers & peers:** host writers branch directly on `ratchet.storage() >= N` only where a format
   actually differs between `N-1` and `N` (failing hard with `ENOTSUP` / `Error::FormatGated` if a
   caller explicitly asks for an `N`-only feature while gated below `N`). Peer RPCs
   (`cladefsd::peers`) advertise the active gated write versions so upgraded hosts gated at `N-1`
-  replicate cleanly with older peers on `N-1`.
+  interoperate cleanly with older peers on `N-1`.
 - **Advancing the ratchet:** once all nodes run the new build and rollback is no longer needed, an
-  operator runs `cladefsctl ratchet URL` (or `--storage N` / `--fxfs N`), which conditionally
-  updates `formats` via CAS (strictly monotonic: never lowers a version) and spreads it to every
-  bucket in the registry.
-- **Guest Fxfs note:** `fxfs` is tracked in `formats` (`fxfs 66`) and validated on the host. When a
-  future `fxfs` v67+ bump ships, the host/VMM will pass the gated `fxfs` version into the guest
-  over `virtio_extent` before the guest writes v67.
+  operator runs `cladefsctl ratchet URL` (or `--storage N`), which conditionally updates `formats`
+  via CAS (strictly monotonic: never lowers a version) and spreads it to every bucket in the
+  registry.
 
 ## Upgrading, once frozen
 
-A host's upgrade is still its drain (doc-11, `docs/upgrading-a-host.md`), and with ratchets a
-rolling upgrade across a format version bump is two-phase:
+A host's upgrade is still its drain (`docs/operating.md`), and with ratchets a rolling upgrade
+across a format version bump is two-phase:
 
-1. Roll out the new build across all hosts (daemons, `cladefs-gc`, VMMs, and guest kernels when
-   Fxfs changes). While mixed builds run or during bake, writers stay at the bucket's gated version
-   so old and new hosts interoperate and any host can roll back cleanly.
+1. Roll out the new build across all hosts (daemons, `cladefs-gc`, VMMs). While mixed builds run or
+   during bake, writers stay at the bucket's gated version so old and new hosts interoperate and any
+   host can roll back cleanly.
 2. Once the fleet is upgraded and rollback is no longer needed, run `cladefsctl ratchet` to ungate
-   the new version(s). After ratcheting, older builds refuse the bucket on boot.
+   the new `storage` version. After ratcheting, older builds refuse the bucket on boot.
 
 ## Undoing it
 

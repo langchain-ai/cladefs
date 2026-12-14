@@ -3800,9 +3800,24 @@ pub(crate) async fn read_extent_pieces(
             .copy_to_slice(&mut buf[p.buf_offset..p.buf_offset + p.copy_len]);
         return Ok(());
     }
+    async fn read_one(
+        device: &dyn Device,
+        no_fill: bool,
+        p: ExtentPiece,
+        dst: &mut [u8],
+    ) -> Result<(), Error> {
+        let mut transfer = device.allocate_buffer(p.transfer_len).await;
+        if no_fill {
+            device.read_no_fill(p.extent, p.extent_offset, transfer.as_mut()).await?;
+        } else {
+            device.read(p.extent, p.extent_offset, transfer.as_mut()).await?;
+        }
+        transfer.subslice(p.within..p.within + p.copy_len).copy_to_slice(dst);
+        Ok(())
+    }
     let mut cursor = 0usize;
     let mut rest = buf;
-    let mut tasks = Vec::with_capacity(pieces.len());
+    let mut futs = Vec::with_capacity(pieces.len());
     for p in pieces {
         debug_assert!(p.buf_offset >= cursor);
         let skip = p.buf_offset - cursor;
@@ -3810,20 +3825,9 @@ pub(crate) async fn read_extent_pieces(
         let (dst, tail) = after_skip.split_at_mut(p.copy_len);
         cursor = p.buf_offset + p.copy_len;
         rest = tail;
-        tasks.push((p, dst));
+        futs.push(read_one(device, no_fill, p, dst));
     }
-    let mut stream = futures::stream::iter(tasks)
-        .map(|(p, dst)| async move {
-            let mut transfer = device.allocate_buffer(p.transfer_len).await;
-            if no_fill {
-                device.read_no_fill(p.extent, p.extent_offset, transfer.as_mut()).await?;
-            } else {
-                device.read(p.extent, p.extent_offset, transfer.as_mut()).await?;
-            }
-            transfer.subslice(p.within..p.within + p.copy_len).copy_to_slice(dst);
-            Ok::<(), Error>(())
-        })
-        .buffer_unordered(READS_IN_FLIGHT);
+    let mut stream = futures::stream::iter(futs).buffer_unordered(READS_IN_FLIGHT);
     while let Some(res) = stream.next().await {
         res?;
     }

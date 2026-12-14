@@ -90,18 +90,18 @@ impl Default for Options {
 /// ([`BlockDevice::stage`]), published together by the next [`BlockDevice::flush`] or rolled back
 /// by [`BlockDevice::abort_staged`] (board 15220).
 struct Staged {
-    /// The durable tree root before the first `stage()` in this batch.
-    base_root: TreeRoot,
-    /// The durable delta journal before the first `stage()` in this batch, restored by
-    /// `abort_staged()` (block device v3).
-    base_journal: Vec<JournalEntry>,
+    /// The last committed, sealed tree + delta journal before the first `stage()` in this batch:
+    /// served to `runs*` / `warm_tree*` / `resolve_extents_async` so concurrent DAX mappers never
+    /// observe uncommitted open staged extents (board 16700), and restored directly on
+    /// `abort_staged()`.
+    committed: Pages,
     /// The `mint` watermark of the durable root before the first `stage()` in this batch, used to
     /// cap staged sequence advancement within `MAX_STAGED_SPAN` so crash recovery never skips
     /// staged orphans (review 265 finding 1460).
     base_minted: u64,
-    /// Extents minted and written during this staged batch (never referenced by `base_root`).
+    /// Extents minted and written during this staged batch (never referenced by `committed`).
     extents: BTreeSet<ExtentId>,
-    /// Extents from `base_root` (or staged extents whose immediate free failed) left unreferenced
+    /// Extents from `committed` (or staged extents whose immediate free failed) left unreferenced
     /// by staged writes, freed only after the final root commit.
     dead: Vec<ExtentId>,
 }
@@ -168,6 +168,19 @@ struct Inner {
     /// initialized from the committed root on recovery so an image that already wrote v3 metadata
     /// can never downgrade its root header back to v2 (review 453 #2894).
     min_write_version: u32,
+}
+
+impl Inner {
+    /// The last committed, sealed view of the tree and delta journal: `staged.committed` while a
+    /// multi-chunk `stage()` batch is open, otherwise `self.pages`.
+    fn committed_pages(&self) -> &Pages {
+        self.staged.as_ref().map_or(&self.pages, |staged| &staged.committed)
+    }
+
+    /// Mutable counterpart to [`Self::committed_pages`].
+    fn committed_pages_mut(&mut self) -> &mut Pages {
+        self.staged.as_mut().map_or(&mut self.pages, |staged| &mut staged.committed)
+    }
 }
 
 /// Fast-only bookkeeping for unlocked `runs_async*` snapshots and deferred dying-extent reclamation
@@ -1099,7 +1112,11 @@ impl BlockDevice {
         }
         let (total_len, unresolved, runs, _guard) = {
             let mut inner = self.lock_async().await?;
-            let epoch = self.tree_epoch.load(Ordering::Acquire);
+            // When a `stage()` batch is open, `inner.pages` holds the staged (uncommitted) tree
+            // rather than `committed_pages()`; pass epoch 0 so `try_merge_loaded` never merges
+            // staged tree nodes into `staged.committed`.
+            let epoch =
+                if inner.staged.is_some() { 0 } else { self.tree_epoch.load(Ordering::Acquire) };
             let plan = inner.pages.plan_unlocked_read(offset, buf, epoch);
             let Some(runs) = plan.runs else {
                 return Ok(plan.total_len);
@@ -1177,7 +1194,7 @@ impl BlockDevice {
             bail!(Failed(failed.clone()));
         }
         let chunks = offset / block_size..end / block_size;
-        let Some(runs) = inner.pages.try_runs_cached(chunks) else {
+        let Some(runs) = inner.committed_pages_mut().try_runs_cached(chunks) else {
             return Ok(None);
         };
         let bytes = |chunks: Range<u64>| chunks.start * block_size..chunks.end * block_size;
@@ -1209,10 +1226,10 @@ impl BlockDevice {
                 reclaim.active_runs = reclaim.active_runs.saturating_add(1);
             }
             let lease = PinnedRuns { blocks: Arc::clone(self) };
-            if let Some(runs) = inner.pages.try_runs_cached(chunks.clone()) {
+            if let Some(runs) = inner.committed_pages_mut().try_runs_cached(chunks.clone()) {
                 (Ok(runs), epoch, lease)
             } else {
-                let snapshot = inner.pages.snapshot_tree_for(chunks.clone(), epoch);
+                let snapshot = inner.committed_pages().snapshot_tree_for(chunks.clone(), epoch);
                 (Err(snapshot), epoch, lease)
             }
         };
@@ -1254,7 +1271,7 @@ impl BlockDevice {
             bail!(Failed(failed.clone()));
         }
         let chunks = offset / block_size..end / block_size;
-        let Some(runs) = inner.pages.try_runs_cached(chunks) else {
+        let Some(runs) = inner.committed_pages_mut().try_runs_cached(chunks) else {
             return Ok(None);
         };
         let epoch = self.tree_epoch.load(Ordering::Acquire);
@@ -1381,7 +1398,7 @@ impl BlockDevice {
             && inner.failed.is_none()
             && self.tree_epoch.load(Ordering::Acquire) == loaded.epoch
         {
-            inner.pages.merge_loaded_nodes(loaded);
+            inner.committed_pages_mut().merge_loaded_nodes(loaded);
         }
     }
 
@@ -1423,10 +1440,10 @@ impl BlockDevice {
                 reclaim.active_runs = reclaim.active_runs.saturating_add(1);
             }
             let lease = PinnedRuns { blocks: Arc::clone(self) };
-            if let Some(runs) = inner.pages.try_runs_cached(chunks.clone()) {
+            if let Some(runs) = inner.committed_pages_mut().try_runs_cached(chunks.clone()) {
                 (Ok(runs), epoch, lease)
             } else {
-                let snapshot = inner.pages.snapshot_tree_for(chunks.clone(), epoch);
+                let snapshot = inner.committed_pages().snapshot_tree_for(chunks.clone(), epoch);
                 (Err(snapshot), epoch, lease)
             }
         };
@@ -1465,14 +1482,14 @@ impl BlockDevice {
         let bytes = |chunks: Range<u64>| chunks.start * block_size..chunks.end * block_size;
         let snapshot = {
             let mut inner = self.lock_async().await?;
-            if let Some(runs) = inner.pages.try_runs_cached(chunks.clone()) {
+            if let Some(runs) = inner.committed_pages_mut().try_runs_cached(chunks.clone()) {
                 return Ok(Some((
                     runs.into_iter().map(|(chunks, contents)| (bytes(chunks), contents)).collect(),
                     0,
                 )));
             }
             let epoch = self.tree_epoch.load(Ordering::Acquire);
-            let snapshot = inner.pages.snapshot_tree_for(chunks.clone(), epoch);
+            let snapshot = inner.committed_pages().snapshot_tree_for(chunks.clone(), epoch);
             let mut reclaim = self.reclaim.lock().unwrap_or_else(|e| e.into_inner());
             reclaim.active_runs = reclaim.active_runs.saturating_add(1);
             snapshot
@@ -1524,13 +1541,13 @@ impl BlockDevice {
         let bytes = |chunks: Range<u64>| chunks.start * block_size..chunks.end * block_size;
         let snapshot = {
             let mut inner = self.lock_async().await?;
-            if let Some(runs) = inner.pages.try_runs_cached(chunks.clone()) {
+            if let Some(runs) = inner.committed_pages_mut().try_runs_cached(chunks.clone()) {
                 return Ok(Some(
                     runs.into_iter().map(|(chunks, contents)| (bytes(chunks), contents)).collect(),
                 ));
             }
             let epoch = self.tree_epoch.load(Ordering::Acquire);
-            let snapshot = inner.pages.snapshot_tree_for(chunks.clone(), epoch);
+            let snapshot = inner.committed_pages().snapshot_tree_for(chunks.clone(), epoch);
             let mut reclaim = self.reclaim.lock().unwrap_or_else(|e| e.into_inner());
             reclaim.active_runs = reclaim.active_runs.saturating_add(1);
             snapshot
@@ -1578,7 +1595,7 @@ impl BlockDevice {
         let snapshot = {
             let inner = self.lock_async().await?;
             let epoch = self.tree_epoch.load(Ordering::Acquire);
-            let snapshot = inner.pages.snapshot_tree_root(epoch);
+            let snapshot = inner.committed_pages().snapshot_tree_root(epoch);
             let mut reclaim = self.reclaim.lock().unwrap_or_else(|e| e.into_inner());
             reclaim.active_runs = reclaim.active_runs.saturating_add(1);
             snapshot
@@ -1612,7 +1629,7 @@ impl BlockDevice {
         let snapshot = {
             let inner = self.lock_async().await?;
             let epoch = self.tree_epoch.load(Ordering::Acquire);
-            let snapshot = inner.pages.snapshot_tree_root(epoch);
+            let snapshot = inner.committed_pages().snapshot_tree_root(epoch);
             let mut reclaim = self.reclaim.lock().unwrap_or_else(|e| e.into_inner());
             reclaim.active_runs = reclaim.active_runs.saturating_add(1);
             snapshot
@@ -1661,7 +1678,7 @@ impl BlockDevice {
         let snapshot = {
             let inner = self.lock_async().await?;
             let epoch = self.tree_epoch.load(Ordering::Acquire);
-            let snapshot = inner.pages.snapshot_tree_root(epoch);
+            let snapshot = inner.committed_pages().snapshot_tree_root(epoch);
             let mut reclaim = self.reclaim.lock().unwrap_or_else(|e| e.into_inner());
             reclaim.active_runs = reclaim.active_runs.saturating_add(1);
             snapshot
@@ -1851,6 +1868,9 @@ impl BlockDevice {
         let denom = denom.max(2);
         inner.sparse_denom = denom;
         inner.pages.set_sparse_denom(denom);
+        if let Some(staged) = &mut inner.staged {
+            staged.committed.set_sparse_denom(denom);
+        }
     }
 
     /// Bounds the number of committed radix-tree nodes cached in memory for this device.
@@ -1861,6 +1881,9 @@ impl BlockDevice {
         let mut inner = self.inner.lock_sync();
         inner.max_cached_nodes = max_nodes;
         inner.pages.set_max_nodes(max_nodes);
+        if let Some(staged) = &mut inner.staged {
+            staged.committed.set_max_nodes(max_nodes);
+        }
     }
 
     /// Writes uncommitted changes to extents on the extent device without committing a new root,
@@ -1886,6 +1909,18 @@ impl BlockDevice {
         }
         let device = &**self.device;
         let base_minted = inner.staged.as_ref().map_or(inner.mint, |staged| staged.base_minted);
+        let mut new_committed = if inner.staged.is_none() {
+            let base_root = inner.pages.root();
+            let base_journal = inner.pages.journal();
+            let mut committed =
+                Pages::open(device.block_size() as usize, &base_root, &base_journal)
+                    .context("snapshotting committed tree before staging")?;
+            committed.set_sparse_denom(inner.sparse_denom);
+            committed.set_max_nodes(inner.max_cached_nodes);
+            Some(committed)
+        } else {
+            None
+        };
         let (cell, mut next) = (device.cell(), inner.mint);
         let mint = || {
             let seq = next;
@@ -1920,17 +1955,16 @@ impl BlockDevice {
             return Err(error.context("staging the block device"));
         }
         let staged = inner.staged.get_or_insert_with(|| Staged {
-            base_root: inner.pages.root(),
-            base_journal: inner.pages.journal(),
+            committed: new_committed.take().expect("initialized when staged was None"),
             base_minted,
             extents: BTreeSet::new(),
             dead: Vec::new(),
         });
         staged.extents.extend(plan.extents());
-        // Extents minted during this staged batch were never referenced by the durable `base_root`
+        // Extents minted during this staged batch were never referenced by `staged.committed`
         // and can be freed as soon as a later stage replaces them — unless an unlocked `runs_async`
-        // snapshot may still be traversing them, in which case defer them until `flush()` or
-        // `abort_staged()` (review 387 finding 2326).
+        // or `read_unlocked_async` snapshot may still be traversing them, in which case defer them
+        // until `flush()` or `abort_staged()` (review 387 finding 2326).
         let active_runs = self.reclaim.lock().unwrap_or_else(|e| e.into_inner()).active_runs;
         let mut free_now = Vec::new();
         for extent in &plan.dead {
@@ -1946,7 +1980,9 @@ impl BlockDevice {
             staged.dead.extend(failed);
         }
         inner.pages.apply(plan);
-        self.tree_epoch.fetch_add(1, Ordering::Release);
+        // Do not bump `tree_epoch`: `committed_pages()` (served to `runs*`, `warm_tree*`, and
+        // `resolve_extents_async`) stays pinned to `staged.committed` until `flush()` commits and
+        // seals the staged extents (board 16700).
         Ok(())
     }
 
@@ -1983,8 +2019,7 @@ impl BlockDevice {
                     let _ = device.flush().await;
                 }
             }
-            inner.pages = Pages::open(block_size, &staged.base_root, &staged.base_journal)
-                .context("restoring the committed tree after aborting staged changes")?;
+            inner.pages = staged.committed;
             inner.pages.set_sparse_denom(inner.sparse_denom);
             inner.pages.set_max_nodes(inner.max_cached_nodes);
             self.tree_epoch.fetch_add(1, Ordering::Release);
@@ -2200,6 +2235,10 @@ impl BlockDevice {
                 inner.pages.apply(plan);
                 self.tree_epoch.fetch_add(1, Ordering::Release);
                 inner.flush_stats.apply_ns += t_apply.elapsed_ns();
+            } else if staged.is_some() {
+                // `committed_pages()` just transitioned from `staged.committed` to the newly
+                // sealed `inner.pages`; bump `tree_epoch` so concurrent readers refresh.
+                self.tree_epoch.fetch_add(1, Ordering::Release);
             }
         }
         // Reclaim superseded dying-list metadata extents (never mapped in DAX window) and dying

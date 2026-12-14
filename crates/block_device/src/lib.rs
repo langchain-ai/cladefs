@@ -2,11 +2,11 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! cladefs's own: a block device kept straight on an extent device, with no filesystem between: a
-//! [`BlockDevice`] on a `extent_device::Device`, the interface Fxfs keeps itself on. It is what
-//! a SQLite cell holds, its database (sqlite_cladefs, TASK-296), and a memory cell, a VM's memory
-//! (TASK-456). Not a filesystem: one array of bytes, no names, no files; a cell needing those is
-//! an Fxfs cell.
+//! cladefs's own: a block device kept straight on an extent device: a [`BlockDevice`] on an
+//! `extent_device::Device`. It backs disk cells (`Kind::Disk`, holding guest Linux XFS or ext4
+//! filesystems on `/dev/vextN`), SQLite cells (`Kind::Sqlite`, `sqlite_cladefs`, TASK-296), and VM
+//! memory cells (`Kind::Memory`, TASK-456). Not a filesystem itself: one array of logical blocks,
+//! with no names or files.
 //!
 //! The contents are blocks in write-once extents, which a tree in the same extents names
 //! (`pages`), read as it is used (TASK-440); a flush is one commit of the extent device, the root

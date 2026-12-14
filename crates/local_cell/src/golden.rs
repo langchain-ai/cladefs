@@ -7,9 +7,11 @@
 //! family's, their footers the bucket layout's; a local checkpoint's table is the bucket layout's
 //! checkpoints', so its rest alone is the cell directory's here.
 
-use crate::layout::{CellFile, FORMAT};
+use crate::layout::{CellFile, FORMAT, LocalPunchTail};
 use bucket_cell::cell::Kind;
+use extent_device::ExtentId;
 use extent_frame::segment::CellId;
+use std::collections::BTreeSet;
 
 #[test]
 fn every_frozen_version_is_read() {
@@ -61,6 +63,10 @@ impl formats::golden::Family for Files {
             ..described()
         };
         let disk = CellFile { kind: Some(Kind::Disk), ephemeral: false, ..described() };
+        let punch = LocalPunchTail {
+            punched_through_commit: 12,
+            punched_extents: BTreeSet::from([ExtentId::new(7, 3), ExtentId::new(7, 9)]),
+        };
         vec![
             ("description", described().text().into_bytes()),
             ("description-least", least.text().into_bytes()),
@@ -70,11 +76,17 @@ impl formats::golden::Family for Files {
             ("local-checkpoint-rest", crate::cell::ephemeral::golden_rest()),
             ("local-checkpoint-rest-root", crate::cell::ephemeral::golden_rest_root()),
             ("ephemeral-keys", crate::upload::golden_keys()),
+            (
+                "local-punch",
+                punch
+                    .encode_for_storage(formats::gates::CURRENT_STORAGE)
+                    .expect("encode v21 local-punch"),
+            ),
         ]
     }
 
     fn written(version: u32, case: &str, bytes: &[u8]) -> Result<String, String> {
-        if !matches!(version, 18 | 19 | 20) {
+        if !matches!(version, 18 | 19 | 20 | 21) {
             return Err(format!("no decoder of version {version}"));
         }
         Self::read_written(version, case, bytes)
@@ -87,7 +99,12 @@ impl formats::golden::Family for Files {
     fn fingerprint(version: u32) -> Option<String> {
         let rest = crate::cell::ephemeral::rest_fingerprint(version)?;
         let keys = crate::upload::keys_fingerprint();
-        Some(format!("{}\n{rest}\n{keys}\n", crate::wal::golden::fingerprint()))
+        if version >= 21 {
+            let punch = <LocalPunchTail as formats::TypeFingerprint>::fingerprint();
+            Some(format!("{}\n{rest}\n{keys}\n{punch}\n", crate::wal::golden::fingerprint()))
+        } else {
+            Some(format!("{}\n{rest}\n{keys}\n", crate::wal::golden::fingerprint()))
+        }
     }
 }
 
@@ -105,6 +122,7 @@ impl Files {
                 crate::cell::ephemeral::rest_written(version, bytes)
             }
             "ephemeral-keys" => crate::upload::keys_said(bytes),
+            "local-punch" => LocalPunchTail::decode(bytes).map(|tail| format!("{tail:#?}")),
             _ => return Err(format!("no file {case}")),
         };
         said.map_err(|err| format!("{err:#}"))
@@ -123,8 +141,38 @@ impl Files {
                 crate::cell::ephemeral::rest_read(bytes)
             }
             "ephemeral-keys" => crate::upload::keys_said(bytes).map(drop),
+            "local-punch" => LocalPunchTail::decode(bytes).map(drop),
             _ => return Err(format!("no file {case}")),
         };
         res.map_err(|err| format!("{err:#}"))
     }
+}
+
+#[test]
+fn local_punch_tail_rejects_illegal_combinations_and_pre_ratchet() {
+    let illegal = LocalPunchTail {
+        punched_through_commit: 0,
+        punched_extents: BTreeSet::from([ExtentId::new(1, 1)]),
+    };
+    assert!(illegal.encode_for_storage(formats::gates::CURRENT_STORAGE).is_err());
+
+    let valid = LocalPunchTail {
+        punched_through_commit: 5,
+        punched_extents: BTreeSet::from([ExtentId::new(1, 2)]),
+    };
+    assert!(valid.encode_for_storage(8).is_err(), "must refuse pre-ratchet storage=8");
+    let mut raw = crate::layout::versioned_as(&illegal, 21);
+    let crc = extent_frame::crc(&raw);
+    raw.extend_from_slice(&crc.to_le_bytes());
+    assert!(
+        LocalPunchTail::decode(&raw).is_err(),
+        "decode must refuse non-empty punched_extents with punched_through_commit == 0"
+    );
+    let mut pre_v21 = crate::layout::versioned_as(&valid, 20);
+    let crc20 = extent_frame::crc(&pre_v21);
+    pre_v21.extend_from_slice(&crc20.to_le_bytes());
+    assert!(
+        LocalPunchTail::decode(&pre_v21).is_err(),
+        "decode must refuse cell directory version < 21"
+    );
 }

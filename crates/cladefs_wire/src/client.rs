@@ -46,6 +46,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 pub trait CustomStage: Send + Sync {
     /// Total DAX window size in bytes.
     fn size(&self) -> u64;
+    /// Whether this stage requests a writable (`copying`) DAX window (`false` for read-only
+    /// mounts and immutable version exports).
+    fn copying(&self) -> bool {
+        true
+    }
     /// Maps `len` bytes of arena physical memory at `phys` into `offset` in the window.
     fn map(&self, offset: u64, phys: PhysLocation, len: u64) -> std::io::Result<()>;
     /// Unmaps `len` bytes at `offset` (`Private::Keep` preserves dirty/private COW pages).
@@ -1370,6 +1375,7 @@ impl CellClient {
             return Err(Error::new(Errno::EEXIST));
         }
         let size = stage.size();
+        let copying = stage.copying();
         let budget = stage.budget() as u64;
 
         let (wrapped, slot, inserted) = if let Some(existing) = self.client.stage() {
@@ -1388,7 +1394,7 @@ impl CellClient {
 
         if !slot.window_registered.load(Ordering::Acquire) {
             if let Err(err) =
-                self.client.request_blocking(&Request::Window { size, copying: true, budget })
+                self.client.request_blocking(&Request::Window { size, copying, budget })
             {
                 slot.take();
                 if inserted {
@@ -1397,7 +1403,7 @@ impl CellClient {
                 return Err(Error::from(err));
             }
             slot.window_registered.store(true, Ordering::Release);
-            self.copying.store(true, Ordering::Release);
+            self.copying.store(copying, Ordering::Release);
         }
 
         if self.window_faults.get().is_none() {

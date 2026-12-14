@@ -148,8 +148,10 @@ unsafe fn parse_mount_config(cfg: *const CladefsMountConfig) -> anyhow::Result<M
     }
     // SAFETY: Checked non-null; caller guarantees valid struct pointer.
     let c = unsafe { &*cfg };
-    let kernel = unsafe { cstr_to_str(c.kernel_path) }
-        .ok_or_else(|| anyhow::anyhow!("missing kernel_path"))?;
+    let kernel = unsafe { cstr_to_str(c.kernel_path) }.unwrap_or("");
+    if kernel.is_empty() && !unkernel_host::w2c_lib::is_available() {
+        anyhow::bail!("missing kernel_path");
+    }
     let lisafsd = unsafe { cstr_to_str(c.lisafsd_path) }
         .ok_or_else(|| anyhow::anyhow!("missing lisafsd_path"))?;
     let mut out = MountConfig::new(PathBuf::from(kernel), PathBuf::from(lisafsd));

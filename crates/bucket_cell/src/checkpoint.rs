@@ -92,9 +92,23 @@ pub(crate) fn encode_appendix_as(numbered: &[(u64, u64, u64)], format: u32) -> V
 pub(crate) fn decode_appendix(bytes: &[u8]) -> Result<Vec<(u64, u64, u64)>, Error> {
     let (version, rest) = layout::check_version(bytes)?;
     match version {
-        31.. => varint().deserialize(rest).map_err(|err| Error::Corrupt(err.to_string())),
+        31.. => varint()
+            .with_limit(rest.len() as u64)
+            .deserialize(rest)
+            .map_err(|err| Error::Corrupt(err.to_string())),
         _ => unreachable!("FORMAT.check enforces oldest..=current"),
     }
+}
+
+/// Decodes a checkpoint footer's versioned [`State`] through `BTreeMap` rather than
+/// `imbl::OrdMap`: `imbl`'s `MapVisitor::visit_map` passes bincode's untrusted `size_hint()`
+/// straight into `Vec::with_capacity`, allowing a crafted checkpoint footer to trigger an
+/// immediate `capacity overflow` panic or OOM before MAC verification.
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+fn decode_state(bytes: &[u8]) -> Result<State, Error> {
+    let decoded: State<std::collections::BTreeMap<ExtentId, Location>> =
+        layout::decode_versioned(bytes)?;
+    Ok(decoded.placed(|extents| extents.into_iter().collect()))
 }
 
 /// How a checkpoint's lengths are encoded in its table's appendix: their numbers as varints,
@@ -137,7 +151,7 @@ pub(crate) fn decode_under_with_key(
 ) -> Result<(State, extent_frame::KeyId), Error> {
     let (table::Decoded { footer, entries, appendix }, auth_key) =
         table::decode_with_key(bytes, keys, layout::FORMAT)?;
-    let mut state: State = layout::decode_versioned(&footer.rest)?;
+    let mut state: State = decode_state(&footer.rest)?;
     if state.through == Some(u64::MAX) {
         return Err(Error::Corrupt(format!(
             "{}: checkpoint through segment exhausted",
@@ -189,7 +203,7 @@ impl Table {
     #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub(crate) fn decode(footer: &[u8]) -> Result<Self, Error> {
         let footer = TableFooter::decode(footer, layout::FORMAT)?;
-        let state: State = layout::decode_versioned(&footer.rest)?;
+        let state: State = decode_state(&footer.rest)?;
         if state.through == Some(u64::MAX) {
             return Err(Error::Corrupt(format!(
                 "{}: checkpoint through segment exhausted",

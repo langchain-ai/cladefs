@@ -11,7 +11,6 @@
 
 #![deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 
-use crate::kernel::UnkernelVm;
 use crate::wasi::RamSlice;
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -37,6 +36,7 @@ const MAX_TOTAL_EXPORT_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum page count accepted in a single `wasm_driver_shm_attach` call.
 const MAX_EXPORT_PAGES: usize = MAX_TOTAL_EXPORT_BYTES / KWSHM_PAGE_SIZE;
 
+#[allow(dead_code)]
 const ENODEV: i32 = 19;
 
 /// Contiguous run of validated guest physical/linear RAM pages inside a `kwshm` export.
@@ -55,20 +55,21 @@ struct ShmExport {
     runs: Vec<ShmRun>,
 }
 
-/// Host state for `kwshm` exports owned exclusively by the V8 isolate thread.
-pub(crate) struct ShmHost {
+/// Host state for `kwshm` exports.
+pub struct ShmHost {
     enabled: bool,
     exports: HashMap<u32, ShmExport>,
     total_bytes: usize,
 }
 
+#[allow(dead_code)]
 impl ShmHost {
-    pub(crate) fn new(enabled: bool) -> Self {
+    pub fn new(enabled: bool) -> Self {
         Self { enabled, exports: HashMap::new(), total_bytes: 0 }
     }
 
     /// `wasm_driver_shm_init(req_size: u32) -> i32`
-    pub(crate) fn driver_init(&self, req_size: u32) -> i32 {
+    pub fn driver_init(&self, req_size: u32) -> i32 {
         if !self.enabled || req_size == 0 {
             return -ENODEV;
         }
@@ -76,19 +77,19 @@ impl ShmHost {
     }
 
     /// `wasm_driver_shm_request(buf_ptr, max) -> u32` (no host-originated `/dev/shm` requests).
-    pub(crate) fn driver_request(&self) -> u32 {
+    pub fn driver_request(&self) -> u32 {
         0
     }
 
     /// `wasm_driver_shm_reply(tag, result)` (no-op when no host-originated requests are queued).
-    pub(crate) fn driver_reply(&self, _tag: u32, _result: i32) {}
+    pub fn driver_reply(&self, _tag: u32, _result: i32) {}
 
     /// `wasm_driver_shm_attach(id, flags, gen, size, pages_ptr, npages)`
     ///
     /// Copies and validates the guest's 32-bit linear page table up front, coalescing contiguous
     /// pages into [`ShmRun`] spans. Invalid exports are refused (and any prior mapping for `id` is
     /// dropped so the host never retains stale pages).
-    pub(crate) fn driver_attach(
+    pub fn driver_attach(
         &mut self,
         ram: &RamSlice,
         id: u32,
@@ -174,20 +175,20 @@ impl ShmHost {
     }
 
     /// `wasm_driver_shm_detach(id)`: synchronously drops `id` before Linux unpins its folios.
-    pub(crate) fn driver_detach(&mut self, id: u32) {
+    pub fn driver_detach(&mut self, id: u32) {
         if let Some(prev) = self.exports.remove(&id) {
             self.total_bytes = self.total_bytes.saturating_sub(prev.size);
         }
     }
 
     /// Drops every active export on VM shutdown.
-    pub(crate) fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.exports.clear();
         self.total_bytes = 0;
     }
 
     /// Reads `dst.len()` bytes from export `id` starting at `offset` directly out of guest RAM.
-    pub(crate) fn read_export(
+    pub fn read_export(
         &self,
         ram: &RamSlice,
         id: u32,
@@ -249,7 +250,7 @@ impl ShmHost {
     }
 
     /// Writes `src` into writable export `id` starting at `offset` directly in guest RAM.
-    pub(crate) fn write_export(
+    pub fn write_export(
         &self,
         ram: &RamSlice,
         id: u32,
@@ -312,20 +313,18 @@ impl ShmHost {
 }
 
 /// Host-side byte transport backing a [`ShmSlotPool`].
-///
-/// Implemented by [`Arc<UnkernelVm>`] in production and by in-memory mocks in unit tests.
 pub trait ShmBacking: Send + Sync {
     fn shm_read_slice(&self, export_id: u32, offset: usize, dst: &mut [u8]) -> io::Result<()>;
     fn shm_write_slice(&self, export_id: u32, offset: usize, src: &[u8]) -> io::Result<()>;
 }
 
-impl ShmBacking for Arc<UnkernelVm> {
+impl ShmBacking for Arc<dyn ShmBacking> {
     fn shm_read_slice(&self, export_id: u32, offset: usize, dst: &mut [u8]) -> io::Result<()> {
-        UnkernelVm::shm_read_slice(self, export_id, offset, dst)
+        (**self).shm_read_slice(export_id, offset, dst)
     }
 
     fn shm_write_slice(&self, export_id: u32, offset: usize, src: &[u8]) -> io::Result<()> {
-        UnkernelVm::shm_write_slice(self, export_id, offset, src)
+        (**self).shm_write_slice(export_id, offset, src)
     }
 }
 
@@ -343,7 +342,7 @@ struct PoolState {
 /// Slots with an uncertain in-flight guest RPC (e.g. transport disconnect before receiving a
 /// reply frame) are quarantined permanently for this pool rather than returned to `free`,
 /// preventing a stale guest worker from racing a newly leased transfer on the same slot.
-pub struct ShmSlotPool<B: ShmBacking = Arc<UnkernelVm>> {
+pub struct ShmSlotPool<B: ShmBacking = Arc<dyn ShmBacking>> {
     backing: B,
     export_id: u32,
     slot_size: usize,
@@ -411,7 +410,7 @@ impl<B: ShmBacking> ShmSlotPool<B> {
 }
 
 /// Exclusive RAII lease on one bulk transfer slot inside a [`ShmSlotPool`].
-pub struct ShmSlotLease<'a, B: ShmBacking = Arc<UnkernelVm>> {
+pub struct ShmSlotLease<'a, B: ShmBacking = Arc<dyn ShmBacking>> {
     pool: &'a ShmSlotPool<B>,
     slot_idx: u32,
     /// When `true`, an RPC referencing this slot has been sent to the guest and no reply frame

@@ -2,64 +2,56 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! `unkernel` guest lifecycle for `cladefs-gofer` (board 16864): boots `UnkernelVm` over an
-//! [`ExternalDaxDisk`] (connected to `cladefsd`'s tenant VM socket), mounts the XFS cell at
-//! `/mnt/cell`, uploads and starts `cladefs-lisafsd --shared-session` over `AF_VSOCK`, and
-//! provides a [`VsockRpcBackend`] for [`crate::transport`].
+//! `unkernel` guest lifecycle for `cladefs-gofer` (board 16864): spawns the standalone GPL-2.0
+//! `cladefs-unkernel-dax` AOT `wasm2c` subprocess over `cladefsd`'s tenant VM socket, mounts the
+//! XFS cell at `/mnt/cell` with `cladefs-lisafsd --init-xfs --shared-session`, and provides a
+//! [`VsockRpcBackend`] for [`crate::transport`] (with `FIEMAP` direct-read bypass over
+//! `--dax-read-fd`).
 
 use crate::external_dax::{
-    DEFAULT_DAX_PRIVATE_MIB, DaxHostReader, DaxRuntimeStats, ExternalDaxDisk,
+    DEFAULT_DAX_PRIVATE_MIB, DaxHostReader, DaxRuntimeStats, SubprocessDaxReader,
 };
 use crate::fiemap_cache::{FiemapInterceptChannel, FiemapSessionState, FiemapStats, MountCowState};
 use crate::transport::{RpcBackend, RpcChannel, RpcConnection};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, bail};
 use cladefs_core::CellId;
 use cladefs_lisafs_guest::DEFAULT_VSOCK_PORT;
 use cladefs_lisafs_guest::wire::{
     Cursor, DEFAULT_MAX_MESSAGE_SIZE, ErrorResp, MAX_ALLOWED_MESSAGE_SIZE, MID_ERROR,
-    MID_INTERNAL_PREAD_SHM, MID_INTERNAL_PWRITE_SHM, MID_INTERNAL_SHM_INIT, MID_INTERNAL_SHUTDOWN,
-    MID_MOUNT, MID_PREAD, MID_PWRITE, Mid, MountResp, SOCK_HEADER_LEN, ShmInitReq, ShmInitResp,
-    ShmIoReq, SockHeader, Writer,
+    MID_INTERNAL_PREAD_SHM, MID_INTERNAL_PWRITE_SHM, MID_INTERNAL_SHUTDOWN, MID_MOUNT, MID_PREAD,
+    MID_PWRITE, Mid, MountResp, SOCK_HEADER_LEN, ShmIoReq, SockHeader, Writer,
 };
 use std::io::{self, Read as _, Write as _};
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use unkernel_host::{
-    CpioBuilder, DaxDevice, ShmBacking, ShmSlotPool, UnkernelVm, VmConfig, VsockStream,
-    concat_initrd,
+    CpioBuilder, ShmBacking, ShmSlotPool, VsockStream, W2cDaxProcessConfig, W2cProcessVm,
 };
 
 /// Minimum read/write payload size routed through `kwshm` bulk slots instead of inline vsock.
 const GOFER_SHM_MIN_TRANSFER: usize = 32 * 1024;
-const GOFER_SHM_SLOT_SIZE: u32 = 1024 * 1024;
-const GOFER_SHM_NUM_SLOTS: u32 = 4;
 
-const START_TIMEOUT: Duration = Duration::from_secs(60);
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const STOP_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_CONSOLE_TAIL: usize = 8192;
 
-/// Configuration for booting an XFS cell inside `unkernel` and running `cladefs-lisafsd`.
+/// Configuration for booting an XFS cell inside `cladefs-unkernel-dax` and running `cladefs-lisafsd`.
 #[derive(Clone, Debug)]
 pub struct GoferVmConfig {
+    /// Path to the standalone GPL-2.0 `cladefs-unkernel-dax` executable.
     pub kernel: PathBuf,
-    /// Optional custom initramfs (`base.cpio`). When `None` (the default), `cladefs-gofer`
-    /// synthesizes a minimal `newc` CPIO initramfs in memory containing only `/init`
-    /// (`cladefs-lisafsd`), eliminating `base.cpio`, busybox `/init`, `kwtty`, and binary upload.
+    /// Unused legacy field retained for CLI compatibility.
     pub initrd: Option<PathBuf>,
     pub lisafsd_bin: PathBuf,
-    /// Optional on-disk path for caching V8's compiled native Wasm module across boots.
-    ///
-    /// Safe to share across concurrent `cladefs-gofer` processes (including across separate PID
-    /// namespaces): writes use exclusively created random-nonce sibling temp files + `sync_all()`
-    /// + atomic `rename()`, and reads validate the `CLDWASM1` header and payload SHA-256 digest,
-    /// falling back cleanly to compilation on miss or corruption (board 17010).
+    /// Unused legacy field retained for CLI compatibility (AOT `wasm2c` requires no JIT cache).
     pub wasm_cache: Option<PathBuf>,
     pub memory_mib: u64,
-    /// Cap (in MiB) on anonymous/private DAX pages retained in this process before clean private
+    /// Cap (in MiB) on anonymous/private DAX pages retained in the helper before clean private
     /// pages are reclaimed back to `PROT_NONE` (board 17007). Defaults to `64` MiB (`0` disables
     /// reclaim).
     pub dax_private_mib: u64,
@@ -83,7 +75,7 @@ impl GoferVmConfig {
             dax_private_mib: DEFAULT_DAX_PRIVATE_MIB,
             read_only: false,
             vsock_port: DEFAULT_VSOCK_PORT,
-            enable_shm: true,
+            enable_shm: false,
             #[cfg(test)]
             init_ficlones: Vec::new(),
         }
@@ -100,19 +92,11 @@ pub struct GoferBootStats {
     pub pid1_initrd: bool,
 }
 
-enum ShutdownMode {
-    /// Minimal PID 1 `cladefs-lisafsd --init-xfs`: shut down via `MID_INTERNAL_SHUTDOWN` over vsock.
-    InternalRpc,
-    /// Legacy custom `--initrd` (`base.cpio`): shut down via `kwtty` `kill -TERM` + `umount`.
-    LegacyKwtty { guest_pid: u32 },
-}
-
-/// Running `unkernel` instance mounting an XFS cell and serving `cladefs-lisafsd` over `AF_VSOCK`.
+/// Running `cladefs-unkernel-dax` subprocess mounting an XFS cell and serving `cladefs-lisafsd`
+/// over `AF_VSOCK`.
 pub struct GoferVm {
-    vm: Arc<UnkernelVm>,
-    shutdown_mode: ShutdownMode,
+    vm: Arc<W2cProcessVm>,
     vsock_port: u32,
-    read_only: bool,
     next_generation: Arc<AtomicU64>,
     dax_reader: Option<Arc<dyn DaxHostReader>>,
     mount_cow: Arc<MountCowState>,
@@ -121,153 +105,101 @@ pub struct GoferVm {
 }
 
 impl GoferVm {
-    /// Connects to `cladefsd`'s VM socket at `vm_socket`, opens `cell`, boots `unkernel`, mounts
-    /// XFS, and starts `cladefs-lisafsd --shared-session`.
+    /// Spawns `cladefs-unkernel-dax` connected to `cladefsd`'s VM socket at `vm_socket`, opens
+    /// `cell`, mounts XFS, and starts `cladefs-lisafsd --init-xfs --shared-session`.
     pub fn start_external(
         vm_socket: &std::path::Path,
         cell: CellId,
         cfg: &GoferVmConfig,
     ) -> Result<Self> {
-        let mut disk = ExternalDaxDisk::open(vm_socket, cell, cfg.read_only)?;
-        disk.set_max_private_bytes(cfg.dax_private_mib.saturating_mul(1024 * 1024));
-        let reader: Arc<dyn DaxHostReader> = Arc::new(disk.host_reader());
-        Self::start_with_disk_and_reader(Box::new(disk), Some(reader), cfg)
-    }
-
-    /// Boots `unkernel` with any [`DaxDevice`] (e.g. [`ExternalDaxDisk`] in production or a
-    /// [`unkernel_host::MemoryDaxDisk`] XFS image in tests), mounts XFS, and starts
-    /// `cladefs-lisafsd --shared-session`.
-    pub fn start_with_disk(disk: Box<dyn DaxDevice>, cfg: &GoferVmConfig) -> Result<Self> {
-        Self::start_with_disk_and_reader(disk, None, cfg)
-    }
-
-    /// Boots `unkernel` with `disk` and an optional host-side [`DaxHostReader`] enabling the
-    /// `FIEMAP` direct-read bypass in [`VsockRpcBackend`].
-    pub fn start_with_disk_and_reader(
-        disk: Box<dyn DaxDevice>,
-        dax_reader: Option<Arc<dyn DaxHostReader>>,
-        cfg: &GoferVmConfig,
-    ) -> Result<Self> {
-        ensure!(v8_wasm::is_available(), "in-process V8 is not linked in this build");
-
         let boot_t0 = Instant::now();
-        let kernel_bytes = std::fs::read(&cfg.kernel)
-            .with_context(|| format!("reading unkernel wasm {}", cfg.kernel.display()))?;
         let bin_bytes = std::fs::read(&cfg.lisafsd_bin)
             .with_context(|| format!("reading cladefs-lisafsd {}", cfg.lisafsd_bin.display()))?;
         validate_aarch64_elf(&bin_bytes, &cfg.lisafsd_bin)?;
 
-        let mut vm_cfg = VmConfig::new(kernel_bytes);
-        vm_cfg.memory_mib = cfg.memory_mib;
-        vm_cfg.wasm_cache = cfg.wasm_cache.clone();
-        vm_cfg.dax.push(disk);
+        let (parent_dax_stream, child_dax_stream) =
+            UnixStream::pair().context("creating --dax-read-fd socketpair")?;
+        let host_reader: Arc<dyn DaxHostReader> =
+            Arc::new(SubprocessDaxReader::new(OwnedFd::from(parent_dax_stream)));
+        let child_dax_fd = OwnedFd::from(child_dax_stream);
 
-        let pid1_initrd = cfg.initrd.is_none();
         let ready_signal = Arc::new(ConsoleReadySignal::new(format!(
             "cladefs-lisafsd: ready vsock:{}",
             cfg.vsock_port
         )));
 
-        if let Some(initrd_path) = &cfg.initrd {
-            let base_initrd = std::fs::read(initrd_path)
-                .with_context(|| format!("reading unkernel initrd {}", initrd_path.display()))?;
-            let overlay = build_legacy_overlay_cpio(&bin_bytes)?;
-            vm_cfg.initrd = Some(concat_initrd(&base_initrd, &overlay));
-            vm_cfg.cmdline = Some("console=hvc0 rdinit=/init".to_owned());
-        } else {
-            vm_cfg.initrd = Some(build_pid1_initrd_cpio(&bin_bytes)?);
-            let ro_flag = if cfg.read_only { " --read-only" } else { "" };
-            let cmdline = format!(
-                "console=hvc0 rdinit=/init -- --init-xfs /dev/kwdax0 --root /mnt/cell --vsock {} --shared-session{ro_flag}",
-                cfg.vsock_port
-            );
-            #[cfg(test)]
-            let cmdline = {
-                let mut cmdline = cmdline;
-                for (src, dst) in &cfg.init_ficlones {
-                    assert!(
-                        !src.is_empty()
-                            && !dst.is_empty()
-                            && !src.contains([' ', ':', '/'])
-                            && !dst.contains([' ', ':', '/']),
-                        "invalid test init_ficlone spec {src}:{dst}"
-                    );
-                    cmdline.push_str(&format!(" --ficlone {src}:{dst}"));
-                }
-                cmdline
-            };
-            vm_cfg.cmdline = Some(cmdline);
-            let sig = Arc::clone(&ready_signal);
-            vm_cfg.console_sink = Some(Arc::new(move |chunk| sig.push(chunk)));
-        }
+        let ro_flag = if cfg.read_only { " --read-only" } else { "" };
+        let cmdline = format!(
+            "console=hvc0 rdinit=/init -- --init-xfs /dev/kwdax0 --root /mnt/cell --vsock {} --shared-session{ro_flag}",
+            cfg.vsock_port
+        );
+        #[cfg(test)]
+        let cmdline = {
+            let mut cmdline = cmdline;
+            for (src, dst) in &cfg.init_ficlones {
+                assert!(
+                    !src.is_empty()
+                        && !dst.is_empty()
+                        && !src.contains([' ', ':', '/'])
+                        && !dst.contains([' ', ':', '/']),
+                    "invalid test init_ficlone spec {src}:{dst}"
+                );
+                cmdline.push_str(&format!(" --ficlone {src}:{dst}"));
+            }
+            cmdline
+        };
 
-        let vm = Arc::new(UnkernelVm::boot(vm_cfg).context("booting unkernel VM")?);
+        let mut proc_cfg = W2cDaxProcessConfig::for_vm_socket(
+            cfg.kernel.clone(),
+            vm_socket.to_path_buf(),
+            cell.to_string(),
+        );
+        proc_cfg.read_only = cfg.read_only;
+        proc_cfg.memory_mib = cfg.memory_mib;
+        proc_cfg.dax_private_mib = cfg.dax_private_mib;
+        proc_cfg.initrd = Some(build_pid1_initrd_cpio(&bin_bytes)?);
+        proc_cfg.cmdline = Some(cmdline);
+        proc_cfg.dax_read_fd = Some(child_dax_fd);
+        let sig = Arc::clone(&ready_signal);
+        proc_cfg.console_sink = Some(Arc::new(move |chunk| sig.push(chunk)));
+
+        let vm =
+            Arc::new(W2cProcessVm::boot_dax(proc_cfg).context("booting cladefs-unkernel-dax")?);
         let vm_init_ms = boot_t0.elapsed().as_secs_f64() * 1000.0;
         let ready_t0 = Instant::now();
 
-        let setup_res = if pid1_initrd {
-            ready_signal.wait(&vm, READY_TIMEOUT).map(|()| ShutdownMode::InternalRpc)
-        } else {
-            setup_guest_legacy(&vm, cfg.read_only, cfg.vsock_port)
-                .map(|guest_pid| ShutdownMode::LegacyKwtty { guest_pid })
-        };
-
-        match setup_res {
-            Ok(shutdown_mode) => {
-                // Populate a missing shared `--wasm-cache` asynchronously right after boot so
-                // concurrent sandboxes on the same host hit the cache immediately (board 17010).
-                if cfg.wasm_cache.is_some() {
-                    vm.save_wasm_cache_if_missing();
-                }
-                let next_generation = Arc::new(AtomicU64::new(1));
-                let shm_pool = if cfg.enable_shm {
-                    let shm_gen = next_generation.fetch_add(1, Ordering::Relaxed);
-                    match init_guest_shm_rpc(&vm, cfg.vsock_port, shm_gen) {
-                        Ok(pool) => Some(pool),
-                        Err(err) => {
-                            // Fail hard rather than silently falling back to inline vsock.
-                            let _ = vm.stop(false);
-                            return Err(err);
-                        }
-                    }
-                } else {
-                    None
-                };
-                let guest_ready_ms = ready_t0.elapsed().as_secs_f64() * 1000.0;
-                let total_ms = boot_t0.elapsed().as_secs_f64() * 1000.0;
-                let boot_stats = GoferBootStats {
-                    total_ms,
-                    vm_init_ms,
-                    guest_ready_ms,
-                    wasm_cache_hit: vm.used_wasm_cache(),
-                    pid1_initrd,
-                };
-                Ok(Self {
-                    vm,
-                    shutdown_mode,
-                    vsock_port: cfg.vsock_port,
-                    read_only: cfg.read_only,
-                    next_generation,
-                    dax_reader,
-                    mount_cow: MountCowState::new(),
-                    shm_pool,
-                    boot_stats,
-                })
-            }
-            Err(err) => {
-                // Returning the primary setup error; best-effort VM teardown without commit.
-                let _ = vm.stop(false);
-                Err(err)
-            }
+        if let Err(err) = ready_signal.wait(&vm, READY_TIMEOUT) {
+            // Returning the primary setup error; best-effort VM teardown without commit.
+            let _ = vm.stop();
+            return Err(err);
         }
+
+        let guest_ready_ms = ready_t0.elapsed().as_secs_f64() * 1000.0;
+        let total_ms = boot_t0.elapsed().as_secs_f64() * 1000.0;
+        let boot_stats = GoferBootStats {
+            total_ms,
+            vm_init_ms,
+            guest_ready_ms,
+            wasm_cache_hit: false,
+            pid1_initrd: true,
+        };
+        Ok(Self {
+            vm,
+            vsock_port: cfg.vsock_port,
+            next_generation: Arc::new(AtomicU64::new(1)),
+            dax_reader: Some(host_reader),
+            mount_cow: MountCowState::new(),
+            shm_pool: None,
+            boot_stats,
+        })
     }
 
-    /// Returns cold-boot stage timing and cache telemetry for this VM instance.
+    /// Returns cold-boot stage timing telemetry for this VM instance.
     pub fn boot_stats(&self) -> GoferBootStats {
         self.boot_stats
     }
 
-    /// Returns live DAX reclaim and commit counters when backed by [`ExternalDaxDisk`].
+    /// Returns live DAX reclaim and commit counters from `cladefs-unkernel-dax`.
     pub fn dax_stats(&self) -> Option<DaxRuntimeStats> {
         self.dax_reader.as_ref().and_then(|r| r.dax_stats())
     }
@@ -292,43 +224,12 @@ impl GoferVm {
     }
 
     /// Cleanly stops `cladefs-lisafsd`, syncs and unmounts `/mnt/cell`, and commits dirty DAX pages.
-    /// Always tears down the VM and returns the first failure from drain/unmount or VM stop.
+    /// Always tears down the helper process and returns the first failure from drain/unmount or stop.
     pub fn stop(self) -> Result<()> {
-        let guest_res = match self.shutdown_mode {
-            ShutdownMode::InternalRpc => {
-                let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
-                shutdown_guest_rpc(&self.vm, self.vsock_port, generation)
-            }
-            ShutdownMode::LegacyKwtty { guest_pid } => {
-                let script = format!(
-                    "if kill -0 {pid} 2>/dev/null; then \
-                         kill -TERM {pid}; \
-                         i=0; \
-                         while [ $i -lt 100 ]; do \
-                             kill -0 {pid} 2>/dev/null || break; \
-                             sleep 0.05; \
-                             i=$((i + 1)); \
-                         done; \
-                         if kill -0 {pid} 2>/dev/null; then \
-                             echo 'cladefs-lisafsd did not exit after SIGTERM' >&2; \
-                             exit 1; \
-                         fi; \
-                     fi; \
-                     sync && umount /mnt/cell",
-                    pid = guest_pid
-                );
-                exec_checked(
-                    &self.vm,
-                    "drain cladefs-lisafsd and umount /mnt/cell",
-                    "sh",
-                    &["-c", &script],
-                    None,
-                    STOP_TIMEOUT,
-                )
-                .map(|_| ())
-            }
-        };
-        let vm_res = self.vm.stop(!self.read_only).context("stopping unkernel VM");
+        let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
+        let guest_res = shutdown_guest_rpc(&self.vm, self.vsock_port, generation);
+        drop(self.dax_reader);
+        let vm_res = self.vm.stop().context("stopping cladefs-unkernel-dax");
         match (guest_res, vm_res) {
             (Err(err), _) => Err(err),
             (Ok(()), Err(err)) => Err(err),
@@ -337,14 +238,15 @@ impl GoferVm {
     }
 }
 
-/// [`RpcBackend`] opening `AF_VSOCK` streams to `cladefs-lisafsd` running inside `unkernel`.
+/// [`RpcBackend`] opening `AF_VSOCK` streams to `cladefs-lisafsd` running inside
+/// `cladefs-unkernel-dax`.
 ///
 /// Enforces a single active LISAFS client connection at a time and stamps every stream with a
 /// strictly increasing non-zero connection generation (8-byte LE prefix) so `cladefs-lisafsd
 /// --shared-session` starts a fresh `Session` immediately on reconnect without racing delayed EOF
 /// on the previous client's streams.
 pub struct VsockRpcBackend {
-    vm: Arc<UnkernelVm>,
+    vm: Arc<W2cProcessVm>,
     port: u32,
     active_client: Arc<AtomicBool>,
     next_generation: Arc<AtomicU64>,
@@ -363,7 +265,7 @@ impl VsockRpcBackend {
 }
 
 pub struct VsockRpcConnection {
-    vm: Arc<UnkernelVm>,
+    vm: Arc<W2cProcessVm>,
     port: u32,
     generation: u64,
     active_client: Arc<AtomicBool>,
@@ -755,14 +657,6 @@ fn build_pid1_initrd_cpio(lisafsd_bin: &[u8]) -> Result<Vec<u8>> {
     Ok(cpio.finish())
 }
 
-fn build_legacy_overlay_cpio(lisafsd_bin: &[u8]) -> Result<Vec<u8>> {
-    let mut cpio = CpioBuilder::with_capacity(lisafsd_bin.len() + 1024);
-    cpio.add_dir("opt", 0o755)?;
-    cpio.add_dir("opt/cladefs-gofer", 0o755)?;
-    cpio.add_file("opt/cladefs-gofer/cladefs-lisafsd", 0o755, lisafsd_bin)?;
-    Ok(cpio.finish())
-}
-
 struct ConsoleReadyState {
     ready: bool,
     tail: String,
@@ -800,7 +694,7 @@ impl ConsoleReadySignal {
         }
     }
 
-    fn wait(&self, vm: &UnkernelVm, timeout: Duration) -> Result<()> {
+    fn wait(&self, vm: &W2cProcessVm, timeout: Duration) -> Result<()> {
         let deadline = Instant::now() + timeout;
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
@@ -848,72 +742,7 @@ fn read_exact_vsock_timeout(
     Ok(())
 }
 
-fn init_guest_shm_rpc(
-    vm: &Arc<UnkernelVm>,
-    port: u32,
-    generation: u64,
-) -> Result<Arc<ShmSlotPool>> {
-    let deadline = Instant::now() + CONNECT_TIMEOUT;
-    let stream = vm
-        .connect_vsock(port, CONNECT_TIMEOUT)
-        .with_context(|| format!("connecting to cladefs-lisafsd vsock:{port} for kwshm init"))?;
-    let mut w = Writer::with_capacity(ShmInitReq::WIRE_SIZE);
-    ShmInitReq { slot_size: GOFER_SHM_SLOT_SIZE, num_slots: GOFER_SHM_NUM_SLOTS }.encode(&mut w);
-    let hdr =
-        SockHeader { payload_len: w.as_slice().len() as u32, mid: MID_INTERNAL_SHM_INIT }.encode();
-    let mut frame = Vec::with_capacity(8 + SOCK_HEADER_LEN + w.as_slice().len());
-    frame.extend_from_slice(&generation.to_le_bytes());
-    frame.extend_from_slice(&hdr);
-    frame.extend_from_slice(w.as_slice());
-    stream
-        .write_all_timeout(&frame, Some(deadline))
-        .context("sending MID_INTERNAL_SHM_INIT request")?;
-
-    let mut resp_hdr = [0u8; SOCK_HEADER_LEN];
-    read_exact_vsock_timeout(&stream, &mut resp_hdr, deadline)
-        .context("reading MID_INTERNAL_SHM_INIT reply header")?;
-    let decoded = SockHeader::decode(&resp_hdr);
-    if decoded.payload_len > MAX_ALLOWED_MESSAGE_SIZE {
-        bail!("oversized kwshm init reply ({} bytes)", decoded.payload_len);
-    }
-    let mut body = vec![0u8; decoded.payload_len as usize];
-    if !body.is_empty() {
-        read_exact_vsock_timeout(&stream, &mut body, deadline)
-            .context("reading MID_INTERNAL_SHM_INIT reply body")?;
-    }
-    match decoded.mid {
-        MID_INTERNAL_SHM_INIT => {
-            let resp = ShmInitResp::decode(&mut Cursor::new(&body))
-                .map_err(|err| anyhow::anyhow!("malformed kwshm init reply: {err:?}"))?;
-            ensure!(
-                resp.export_id > 0 && resp.slot_size >= 4096 && resp.num_slots > 0,
-                "invalid kwshm init reply: {resp:?}"
-            );
-            let pool = ShmSlotPool::new(
-                Arc::clone(vm),
-                resp.export_id,
-                resp.slot_size as usize,
-                resp.num_slots,
-            )
-            .context("creating host kwshm slot pool")?;
-            log::info!(
-                "cladefs-gofer: kwshm bulk transport enabled ({} x {} KiB slots)",
-                resp.num_slots,
-                resp.slot_size / 1024
-            );
-            Ok(Arc::new(pool))
-        }
-        MID_ERROR => {
-            let errno = ErrorResp::decode(&mut Cursor::new(&body))
-                .map(|e| e.errno as i32)
-                .unwrap_or(libc::EIO);
-            bail!("cladefs-gofer: kwshm init failed: {}", io::Error::from_raw_os_error(errno));
-        }
-        other => bail!("cladefs-gofer: unexpected reply mid {other:#x} to MID_INTERNAL_SHM_INIT"),
-    }
-}
-
-fn shutdown_guest_rpc(vm: &UnkernelVm, port: u32, generation: u64) -> Result<()> {
+fn shutdown_guest_rpc(vm: &W2cProcessVm, port: u32, generation: u64) -> Result<()> {
     let deadline = Instant::now() + STOP_TIMEOUT;
     let stream = vm
         .connect_vsock(port, CONNECT_TIMEOUT.min(STOP_TIMEOUT))
@@ -949,107 +778,6 @@ fn shutdown_guest_rpc(vm: &UnkernelVm, port: u32, generation: u64) -> Result<()>
         }
         other => bail!("unexpected reply mid {other:#x} to MID_INTERNAL_SHUTDOWN"),
     }
-}
-
-fn setup_guest_legacy(vm: &UnkernelVm, read_only: bool, vsock_port: u32) -> Result<u32> {
-    let mount_opts = if read_only {
-        "ro,norecovery,dax=always,noatime,nodev,nosuid"
-    } else {
-        "dax=always,noatime,nodev,nosuid"
-    };
-    let guest_bin = "/opt/cladefs-gofer/cladefs-lisafsd";
-    let mode_flags = if read_only { " --read-only" } else { " --grow-xfs /dev/kwdax0" };
-    let cmd = format!(
-        "mkdir -p /mnt/cell && mount -t xfs -o {mount_opts} /dev/kwdax0 /mnt/cell && \
-         (trap '' HUP; exec {guest_bin} --root /mnt/cell --vsock {vsock_port} --shared-session{mode_flags} </dev/null >/tmp/cladefs-lisafsd.log 2>&1) & echo $!"
-    );
-    let out = exec_checked(
-        vm,
-        "mount xfs and start cladefs-lisafsd",
-        "sh",
-        &["-c", &cmd],
-        None,
-        START_TIMEOUT,
-    )?;
-    let pid: u32 = out
-        .stdout_lossy()
-        .trim()
-        .parse()
-        .with_context(|| format!("invalid cladefs-lisafsd pid {:?}", out.stdout_lossy()))?;
-
-    wait_for_vsock_ready(vm, vsock_port, pid, READY_TIMEOUT)?;
-    Ok(pid)
-}
-
-fn wait_for_vsock_ready(vm: &UnkernelVm, port: u32, pid: u32, timeout: Duration) -> Result<()> {
-    let deadline = Instant::now() + timeout;
-    let mut last_err = None;
-    let mut backoff_ms = 2u64;
-    let mut attempts = 0u32;
-    while Instant::now() < deadline {
-        if let Some(ex) = vm.exit_result() {
-            bail!(
-                "guest kernel exited before cladefs-lisafsd ready ({:?}: {})",
-                ex.kind,
-                ex.reason
-            );
-        }
-        match vm.connect_vsock(port, Duration::from_secs(2)) {
-            Ok(stream) => {
-                drop(stream);
-                return Ok(());
-            }
-            Err(err) => {
-                last_err = Some(err);
-                attempts = attempts.saturating_add(1);
-                if attempts.is_multiple_of(5)
-                    && let Ok(out) = vm.exec(
-                        "sh",
-                        &["-c", &format!("kill -0 {pid} 2>/dev/null && echo alive || echo dead")],
-                        None,
-                        Duration::from_secs(2),
-                    )
-                    && out.stdout_lossy().trim() == "dead"
-                {
-                    let log = read_guest_log(vm, "/tmp/cladefs-lisafsd.log");
-                    bail!("cladefs-lisafsd exited prematurely: {log}");
-                }
-                std::thread::sleep(Duration::from_millis(backoff_ms));
-                backoff_ms = (backoff_ms * 2).min(50);
-            }
-        }
-    }
-    let log = read_guest_log(vm, "/tmp/cladefs-lisafsd.log");
-    bail!(
-        "cladefs-lisafsd did not become ready on vsock:{port} within {timeout:?} (last_err={last_err:?}): {log}"
-    );
-}
-
-fn read_guest_log(vm: &UnkernelVm, path: &str) -> String {
-    vm.exec("sh", &["-c", &format!("cat {path} 2>/dev/null || true")], None, Duration::from_secs(2))
-        .map(|o| o.stdout_lossy())
-        .unwrap_or_default()
-}
-
-fn exec_checked(
-    vm: &UnkernelVm,
-    label: &str,
-    program: &str,
-    args: &[&str],
-    input: Option<&[u8]>,
-    timeout: Duration,
-) -> Result<unkernel_host::ExecOutput> {
-    let out = vm.exec(program, args, input, timeout)?;
-    if !out.success() {
-        let detail = if !out.stderr.is_empty() { out.stderr_lossy() } else { out.stdout_lossy() };
-        bail!(
-            "{label} failed (exit={:?}, signal={:?}): {}",
-            out.exit_code,
-            out.signal,
-            detail.trim()
-        );
-    }
-    Ok(out)
 }
 
 #[cfg(test)]
@@ -1111,23 +839,20 @@ mod tests {
     }
 
     fn resolve_unkernel_artifacts() -> Option<(PathBuf, Option<PathBuf>, PathBuf)> {
-        let (kernel, initrd) = if let Ok(k) = std::env::var("UNKERNEL_KERNEL") {
+        let kernel = if let Ok(k) =
+            std::env::var("UNKERNEL_DAX_BIN").or_else(|_| std::env::var("UNKERNEL_KERNEL"))
+        {
             let p = PathBuf::from(k);
             if !p.exists() {
                 return None;
             }
-            let initrd =
-                std::env::var("UNKERNEL_INITRD").ok().map(PathBuf::from).filter(|p| p.exists());
-            (p, initrd)
+            p
         } else {
-            // Only pick up the Bazel-built DAX kernel (which includes `gpl/patches/` such as
-            // `KWDAX_F_ATOMIC_COMMIT` fsync coalescing), never an unpatched `vendor/build` image.
-            let k = find_artifact(&[
-                "gpl/out/vmlinux-dax/vmlinux",
-                "bazel-bin/gpl/out/vmlinux-dax/vmlinux",
-                "../../bazel-bin/gpl/out/vmlinux-dax/vmlinux",
-            ])?;
-            (k, None)
+            find_artifact(&[
+                "gpl/cladefs-unkernel-dax",
+                "bazel-bin/gpl/cladefs-unkernel-dax",
+                "../../bazel-bin/gpl/cladefs-unkernel-dax",
+            ])?
         };
 
         let lisafsd = std::env::var("CLADEFS_LISAFSD_BIN")
@@ -1141,7 +866,7 @@ mod tests {
                     "../../bazel-bin/crates/cladefs_lisafs_guest/cladefs-lisafsd",
                 ])
             })?;
-        Some((kernel, initrd, lisafsd))
+        Some((kernel, None, lisafsd))
     }
 
     fn seed_xfs_image_into_cell(
@@ -1192,17 +917,13 @@ mod tests {
     #[test]
     fn gofer_vm_grow_reclaim_cache_and_fsync_e2e() {
         let required = std::env::var("CLADEFS_REQUIRE_GOFER_E2E").as_deref() == Ok("1");
-        if !v8_wasm::is_available() {
-            assert!(!required, "CLADEFS_REQUIRE_GOFER_E2E=1 but v8_wasm is not linked");
-            return;
-        }
         let Some((kernel, initrd, lisafsd_bin)) = resolve_unkernel_artifacts() else {
             assert!(
                 !required,
-                "CLADEFS_REQUIRE_GOFER_E2E=1 but unkernel DAX kernel or cladefs-lisafsd not found"
+                "CLADEFS_REQUIRE_GOFER_E2E=1 but cladefs-unkernel-dax or cladefs-lisafsd not found"
             );
             eprintln!(
-                "skipping GoferVm E2E test: unkernel DAX kernel or cladefs-lisafsd not found"
+                "skipping GoferVm E2E test: cladefs-unkernel-dax or cladefs-lisafsd not found"
             );
             return;
         };
@@ -1379,30 +1100,19 @@ mod tests {
                 assert!(c.take(n).unwrap().iter().all(|&b| b == expected));
             }
 
-            // Verify #17010: cache file is populated asynchronously before stop.
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !cache_path.exists() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            assert!(
-                cache_path.exists(),
-                "expected shared --wasm-cache to be populated before stop"
-            );
-
             drop(client);
             stop.store(true, Ordering::Release);
             srv.join().unwrap();
             gofer_vm.stop().unwrap();
         }
 
-        // 2. Reopen read-only with the shared Wasm cache: verify cache hit, grown size persisted,
-        //    data integrity across unmount/reopen, and FIEMAP direct-read bypass hits.
+        // 2. Reopen read-only: verify grown size persisted, data integrity across unmount/reopen,
+        //    and FIEMAP direct-read bypass hits.
         vm_cfg.read_only = true;
         {
             let gofer_vm = GoferVm::start_external(vm_sock, cell_id, &vm_cfg).unwrap();
             let boot2 = gofer_vm.boot_stats();
-            eprintln!("gofer_vm E2E boot2 (cached): {boot2:?}");
-            assert!(boot2.wasm_cache_hit, "expected V8 Wasm cache hit on reopen, got {boot2:?}");
+            eprintln!("gofer_vm E2E boot2: {boot2:?}");
 
             let backend = gofer_vm.rpc_backend();
             let backend_stats = Arc::clone(&backend);
@@ -1478,14 +1188,10 @@ mod tests {
     #[test]
     fn gofer_vm_large_cell_gt_16gib_e2e() {
         let required = std::env::var("CLADEFS_REQUIRE_GOFER_E2E").as_deref() == Ok("1");
-        if !v8_wasm::is_available() {
-            assert!(!required, "CLADEFS_REQUIRE_GOFER_E2E=1 but v8_wasm is not linked");
-            return;
-        }
         let Some((kernel, initrd, lisafsd_bin)) = resolve_unkernel_artifacts() else {
             assert!(
                 !required,
-                "CLADEFS_REQUIRE_GOFER_E2E=1 but unkernel DAX kernel or cladefs-lisafsd not found"
+                "CLADEFS_REQUIRE_GOFER_E2E=1 but cladefs-unkernel-dax or cladefs-lisafsd not found"
             );
             return;
         };
@@ -1713,14 +1419,10 @@ mod tests {
     #[test]
     fn gofer_vm_reflink_cow_fiemap_e2e() {
         let required = std::env::var("CLADEFS_REQUIRE_GOFER_E2E").as_deref() == Ok("1");
-        if !v8_wasm::is_available() {
-            assert!(!required, "CLADEFS_REQUIRE_GOFER_E2E=1 but v8_wasm is not linked");
-            return;
-        }
         let Some((kernel, initrd, lisafsd_bin)) = resolve_unkernel_artifacts() else {
             assert!(
                 !required,
-                "CLADEFS_REQUIRE_GOFER_E2E=1 but unkernel DAX kernel or cladefs-lisafsd not found"
+                "CLADEFS_REQUIRE_GOFER_E2E=1 but cladefs-unkernel-dax or cladefs-lisafsd not found"
             );
             return;
         };
@@ -1778,10 +1480,6 @@ mod tests {
             let (mid, _) = send_lisafs_sock(&mut client, MID_FSYNC, w.as_slice());
             assert_eq!(mid, MID_FSYNC);
 
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !cache_path.exists() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(20));
-            }
             drop(client);
             stop.store(true, Ordering::Release);
             srv.join().unwrap();

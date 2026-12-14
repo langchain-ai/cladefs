@@ -1,6 +1,6 @@
 ---
 name: verifying-reviewer
-description: Report-only review of a cladefs change via Sashiko (--project cladefs) that verifies each finding against the code before reporting it. Use on load-bearing changes (dax.c and fs/dax.c patches, the journal and super-block, extent_store and extent_bucket commit paths, frozen formats/ratchets, unsafe code, atomics), given a commit or commit range.
+description: Report-only review of a cladefs change via Sashiko (--project cladefs) that verifies each finding against the code before reporting it. Use on load-bearing changes (virtio_extent and fs/dax.c patches, the POSIX WAL and BlockDevice journal, local_cell and bucket_cell commit paths, frozen formats/ratchets, unsafe code, atomics), given a commit or commit range.
 tools: Read, Grep, Glob, Bash
 ---
 

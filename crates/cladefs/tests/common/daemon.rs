@@ -182,6 +182,12 @@ impl Daemon {
         Ok(CellId { tenant: response.tenant, id: response.cell })
     }
 
+    /// Lists the versions of `cell` (`ListVersions`).
+    pub fn list_versions(&mut self, cell: CellId) -> Result<Vec<Version>, tonic::Status> {
+        let request = ListVersionsRequest { tenant: cell.tenant, cell: cell.id };
+        Ok(self.runtime.block_on(self.client.list_versions(request))?.into_inner().versions)
+    }
+
     /// Drops the versions `versions` of `cell` (`DropVersions`).
     pub fn drop_versions(&mut self, cell: CellId, versions: &[u64]) -> Result<(), tonic::Status> {
         let request =

@@ -46,11 +46,13 @@ const MAX_FIRECRACKER_VCPUS: u32 = 64;
 pub(crate) const ROOT_TAG: &str = "root";
 /// A DAX window's size is a multiple of this (2 MiB).
 pub(crate) const DAX_ALIGN: u64 = 2 << 20;
-/// Maximum DAX window size (and combined DAX window budget on Linux Firecracker, matching
-/// `PAST_64BITS_MMIO_SIZE`, `512 GiB` `[512 GiB, 1 TiB)` on both x86_64 and aarch64, board 15798),
-/// aligned with `cladefs_core::protocol::MAX_WINDOW`. On macOS arm64, PCI BAR placement is
-/// additionally bounded by arm64's 256 GiB 64-bit PCI BAR aperture
-/// (`ExtentStore::MAX_DAX_WINDOW_SIZE`).
+/// Firecracker's backend pmem devices share the range after 64-bit MMIO.
+/// On x86_64 the cladefs build ends it at 16 TiB. Guest CPUID may narrow it.
+/// This is independent of the daemon's MAP/UNMAP protocol window.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) const MAX_DAX_WINDOW: u64 = (1 << 44) - (512 << 30);
+/// Arm Firecracker retains its original range. HVF also enforces its PCI BAR budget.
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 pub(crate) const MAX_DAX_WINDOW: u64 = 512 << 30;
 /// Default DAX window size for `F_DISK` root cells on macOS when `root_dax_window_bytes` is unset
 /// (0): sparse 64 GiB PCI BAR reservation without preallocating host RAM (hotbed review 292
@@ -1012,10 +1014,12 @@ mod platform {
         }
         let boot_args = parts.join(" ");
         // Firecracker loads the final command line (plus its own ` virtio_extent.windows=0x...`
-        // suffix, 13 bytes per window in [512 GiB, 1 TiB)) into CMDLINE_MAX_SIZE (2048 bytes,
-        // NUL-terminated; review 601 #3812).
+        // suffix) into CMDLINE_MAX_SIZE (NUL-terminated, review 601 #3812). Each
+        // window needs a separator, 0x and up to 11 hex digits on x86_64.
         const FIRECRACKER_CMDLINE_MAX: usize = 2048;
-        let windows_reserve = " virtio_extent.windows=".len() + (1 + extra_disks.len()) * 13;
+        let address_bytes = if MAX_DAX_WINDOW > 512 << 30 { 14 } else { 13 };
+        let windows_reserve =
+            " virtio_extent.windows=".len() + (1 + extra_disks.len()) * address_bytes;
         if boot_args.len().saturating_add(windows_reserve) >= FIRECRACKER_CMDLINE_MAX {
             return Err(invalid(format!(
                 "effective boot command line ({} bytes + {windows_reserve} bytes reserved for DAX \
@@ -1038,6 +1042,36 @@ mod platform {
             memory_backend_socket,
             cpu_template,
         })
+    }
+
+    // Check the public request boundary with both a root and an additional disk.
+    #[cfg(all(test, target_arch = "x86_64"))]
+    #[test]
+    fn large_disk_windows_share_the_guest_address_space() {
+        let images = tempfile::tempdir().unwrap();
+        std::fs::write(images.path().join("kernel"), []).unwrap();
+        let mut spec = proto::MachineSpec {
+            boot: Some(proto::Boot { kernel: "kernel".into(), ..Default::default() }),
+            root: Some(proto::Cell { tenant: 1, cell: 1 }),
+            root_dax_window_bytes: 10 << 40,
+            extra_disks: vec![proto::ExtraDisk {
+                cell: Some(proto::Cell { tenant: 1, cell: 2 }),
+                tag: "data".into(),
+                dax_window_bytes: (5 << 40) + (512 << 30),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let planned = plan(images.path(), &spec).unwrap();
+        assert_eq!(planned.root_dax_window_bytes, Some(10 << 40));
+        assert_eq!(planned.extra_disks[0].dax_window_bytes, Some((5 << 40) + (512 << 30)));
+        for extra in [(5 << 40) + (512 << 30) + DAX_ALIGN, (1 << 40) + 1, u64::MAX] {
+            spec.extra_disks[0].dax_window_bytes = extra;
+            assert_eq!(
+                plan(images.path(), &spec).unwrap_err().code(),
+                tonic::Code::InvalidArgument
+            );
+        }
     }
 }
 

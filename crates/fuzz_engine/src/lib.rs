@@ -1,0 +1,26 @@
+// Copyright 2026 The cladefs Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+//! Bazel-native coverage-guided fuzzing engine for `cladefs`.
+//!
+//! When built with `--config=fuzz`, workspace crates are instrumented by LLVM's `sancov-module`
+//! pass with 8-bit inline edge counters and comparison tracing (`trace-compares`), while this
+//! crate stays uninstrumented and implements the SanCov C ABI hooks, AFL-style hit-count
+//! bucketing, CmpLog input-to-state (I2S) solving, havoc/splice mutation, per-input heap
+//! budgeting ([`BoundedAlloc`]), and automatic crash minimization.
+//!
+//! Without `--config=fuzz` (ordinary `bazel test`), the same harnesses replay every seed corpus
+//! file and run a short deterministic mutation smoke pass so every fuzz target stays green and
+//! regression-tested in standard CI runs.
+
+pub mod alloc;
+pub mod cursor;
+pub mod engine;
+pub mod mutator;
+pub mod sancov;
+
+pub use alloc::{BoundedAlloc, HeapGuard};
+pub use cursor::InputCursor;
+pub use engine::{FuzzConfig, FuzzStats, run, run_with_fixup};
+pub use sancov::sancov_active;

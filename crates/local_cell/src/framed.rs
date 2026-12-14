@@ -591,6 +591,69 @@ impl<F> Packed<F> {
     }
 }
 
+/// Reads `len` plaintext bytes at logical offset `at` from a closed framed segment `file` for
+/// pre-upload extent coalescing (board 17309).
+///
+/// Always unpacks and verifies each 1 MiB part's authenticated MAC, keeping at most ONE decoded
+/// 1 MiB part in `last_part` at a time so sparse repacking stays strictly bounded in RAM (H5).
+pub(crate) fn read_closed_run<F: File>(
+    file: &Arc<F>,
+    parts: &Parts,
+    at: u64,
+    len: u64,
+    seg_idx: usize,
+    last_part: &mut Option<(usize, u64, Vec<u8>)>,
+) -> Result<Vec<u8>, Error> {
+    let end =
+        at.checked_add(len).ok_or_else(|| anyhow::anyhow!("extent run offset+len overflow"))?;
+    let frame = &parts.frame;
+    if end > frame.data_len {
+        anyhow::bail!("{len} bytes at {at} past framed segment's {}", frame.data_len);
+    }
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::with_capacity(usize::try_from(len).context("extent run length")?);
+    for part_idx in frame.parts_of(at..end) {
+        let opened = parts.part(part_idx)?;
+        let place = opened.place.clone();
+        let from = at.max(place.start);
+        let to = end.min(place.end);
+        let skip = usize::try_from(from - place.start).context("part skip")?;
+        let take = usize::try_from(to - from).context("part take")?;
+        let hit = last_part.as_ref().is_some_and(|&(cached_seg, cached_part, _)| {
+            cached_seg == seg_idx && cached_part == part_idx
+        });
+        if !hit {
+            // Drop any previous decoded part BEFORE allocating the next so peak working memory is
+            // strictly bounded to a single 1 MiB part across arbitrarily sparse source segments.
+            *last_part = None;
+            let stored_offset = opened.stored.offset;
+            let read_len = usize::try_from(
+                (stored_offset + opened.stored.len).next_multiple_of(ALIGN) - stored_offset,
+            )
+            .context("stored part aligned len")?;
+            let mut stored = read_aligned(&**file, stored_offset, read_len)?;
+            let part_len = usize::try_from(opened.len()).context("part len")?;
+            let decoded = match opened.stored.encoding {
+                Encoding::Raw => {
+                    opened.open(stored.as_mut_slice()).map_err(unread)?;
+                    stored.as_slice()[..part_len].to_vec()
+                }
+                Encoding::Zstd => {
+                    let mut buf = vec![0u8; part_len];
+                    opened.unpack_into(stored.as_mut_slice(), &mut buf).map_err(unread)?;
+                    buf
+                }
+            };
+            *last_part = Some((seg_idx, part_idx, decoded));
+        }
+        let plain = &last_part.as_ref().expect("part just populated").2;
+        out.extend_from_slice(&plain[skip..skip + take]);
+    }
+    Ok(out)
+}
+
 /// How many parts stored compressed this process unpacked.
 static UNPACKS: AtomicU64 = AtomicU64::new(0);
 

@@ -20,6 +20,11 @@ tenants_dir = "/run/cladefsd/tenants"
 # Placement fencing token (or omit here and inject via --token / CLADEFSD_TOKEN).
 token = 1
 drain_secs = 60
+# Graceful drain mode on SIGTERM/SIGINT/SIGHUP:
+#   "bucket" (default) — wait for all open cells to finish uploading to object storage
+#   "wal"              — sync accepted commits to durable POSIX WAL, stop uploaders without waiting
+#                        on object storage, preserve Record::wal, release wal.lock, and exit fast
+# drain_mode = "bucket"
 # Optional pager Tokio worker thread count (1..=32; default scales with CPU count).
 # pager_threads = 6
 
@@ -73,6 +78,9 @@ headroom = "5%"
 # Small metadata journal for ephemeral cells (if using ephemeral forks).
 ephemeral_journal = "/var/lib/cladefsd/ephemeral"
 part_cache = true
+# Optional separate ephemeral NVMe directories for the object part-cache (keeps object-store
+# cache off EBS/PVC volumes while `[[disks]]` hosts durable `cells/` + `volume.sb`; board 17308).
+# part_cache_dirs = ["/mnt/nvme0/part-cache"]
 
 # Managed JBOD disks. cladefsd owns cells/ and part-cache/ inside each path
 # and automatically places cells on the healthiest ReadWrite disk with the most spare space.

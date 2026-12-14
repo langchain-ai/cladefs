@@ -72,8 +72,15 @@ MUTANT = re.compile(r"(^|/)(loom-)?mutants/[^/]+\.patch$")
 # Crates vendored as their upstream published them, under their own licenses.
 VENDORED = "vendor/"
 # Under the kernel's license as well as cladefs's: guest/linux's, gpl/patches's Linux kernel
-# patches, and what runs guest/linux outside the kernel.
-DUAL = ("guest/linux/", "guest/sim/", "crates/fxfs-sim-diff/shim/", "gpl/patches/")
+# patches, gpl/cladefs_unkernel_dax (links libunkernel_dax_w2c), and what runs guest/linux outside
+# the kernel.
+DUAL = (
+    "guest/linux/",
+    "guest/sim/",
+    "crates/fxfs-sim-diff/shim/",
+    "gpl/patches/",
+    "gpl/cladefs_unkernel_dax/",
+)
 
 
 def git(*args, cwd=ROOT):

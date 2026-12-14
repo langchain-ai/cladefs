@@ -18,6 +18,13 @@ pub mod sunrpc;
 /// `vm.connect(2049)`).
 pub const DEFAULT_NFS_PORT: u16 = 2049;
 
+/// Default `AF_VSOCK` port on which `cladefs-nfsd` bridges NFSv4 connections to `127.0.0.1:2049`.
+pub const DEFAULT_VSOCK_PORT: u32 = 2049;
+
+/// Default `AF_VSOCK` control port used to request clean `knfsd` stop + unmount in `--init-xfs`
+/// mode.
+pub const DEFAULT_SHUTDOWN_VSOCK_PORT: u32 = 2050;
+
 /// Default number of kernel `nfsd` worker threads inside the `unkernel` guest.
 pub const DEFAULT_NFS_THREADS: u16 = 4;
 

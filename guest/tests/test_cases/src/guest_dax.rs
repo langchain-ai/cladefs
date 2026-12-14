@@ -26,6 +26,15 @@ pub(crate) fn disk_window(len: u64) -> DiskWindow {
     DiskWindow { made: field("made "), made_ns: field("made_ns ") }
 }
 
+pub(crate) fn fs_bytes(mount: &str) -> u64 {
+    let target = CString::new(mount).unwrap();
+    // SAFETY: zeroed `statvfs` filled by kernel for valid C string `target`.
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `target` and `stat` are valid for the call.
+    assert_eq!(unsafe { libc::statvfs(target.as_ptr(), &mut stat) }, 0, "statvfs");
+    stat.f_blocks * stat.f_frsize
+}
+
 /// Whether the kernel accesses `path` through the DAX window: STATX_ATTR_DAX.
 pub fn is_dax(path: &str) -> bool {
     const STATX_ATTR_DAX: u64 = 0x200000;

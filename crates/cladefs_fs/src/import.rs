@@ -1089,3 +1089,80 @@ fn check_digest(digest: &str, sha256: &[u8]) -> anyhow::Result<()> {
     ensure!(digest == format!("sha256:{actual}"), "the blob {digest} holds sha256:{actual}");
     Ok(())
 }
+
+/// Internal pure-Rust parser entrypoints exposed for integration fuzz harnesses.
+#[doc(hidden)]
+pub mod fuzz_hooks {
+    use super::*;
+    use std::io::BufRead as _;
+
+    pub fn parse_pax_records(data: &[u8]) -> anyhow::Result<Vec<(String, Vec<u8>)>> {
+        parse_pax(data)
+    }
+
+    pub fn parse_pax_time(value: &str) -> anyhow::Result<SystemTime> {
+        pax_time(value)
+    }
+
+    pub fn validate_xattr(name: &str) -> anyhow::Result<()> {
+        validate_xattr_name(name)
+    }
+
+    pub fn normalize_entry_path(path: &[u8]) -> anyhow::Result<Vec<u8>> {
+        normalize(path)
+    }
+
+    pub fn verify_tar_header_checksum(raw: &[u8; 512]) -> anyhow::Result<()> {
+        verify_tar_checksum(raw)
+    }
+
+    pub fn parse_tar_stream_metadata(input: &[u8]) -> anyhow::Result<usize> {
+        let mut reader = std::io::BufReader::new(input);
+        let magic = reader.fill_buf().context("reading the layer")?;
+        let layer: Box<dyn Read + '_> = match magic {
+            [0x1f, 0x8b, ..] => Box::new(flate2::bufread::MultiGzDecoder::new(reader)),
+            [0x28, 0xb5, 0x2f, 0xfd, ..] => {
+                return Err(refused("zstd-compressed layers are not supported"));
+            }
+            _ => Box::new(reader),
+        };
+        let mut archive = TarReader::new(layer);
+        let mut count = 0usize;
+        while let Some(entry) = archive.next_entry()? {
+            let _normalized = normalize(&entry.path)?;
+            let _meta = metadata(&entry)?;
+            if let Some(link) = &entry.link_name {
+                // Fuzz harness exercises link path validation; refusal is an expected outcome.
+                let _ = normalize(link);
+            }
+            count = count.saturating_add(1);
+            if count >= 256 {
+                break;
+            }
+        }
+        Ok(count)
+    }
+
+    pub fn parse_oci_blob_json(input: &[u8]) -> anyhow::Result<()> {
+        let blob: Blob = serde_json::from_slice(input)?;
+        if let Some(manifests) = blob.manifests {
+            for desc in &manifests {
+                // Fuzz harness exercises digest validation; invalid digests are expected.
+                let _ = blob_hex(&desc.digest);
+            }
+            // Fuzz harness exercises platform selection; unmatched platforms are expected.
+            let _ = platform(manifests);
+        }
+        if let Some(layers) = blob.layers {
+            for desc in &layers {
+                // Fuzz harness exercises digest validation; invalid digests are expected.
+                let _ = blob_hex(&desc.digest);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn data_runs_check(data: &[u8]) -> usize {
+        data_runs(data).count()
+    }
+}

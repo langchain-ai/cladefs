@@ -18,6 +18,8 @@ use crate::server::Tenant;
 use block_device::{BlockDevice, Contents};
 use cladefs_core::cache::CachedExtent;
 use cladefs_core::dax::Source;
+#[cfg(target_os = "linux")]
+use cladefs_core::dax::{RevocationFence, StageGen};
 use cladefs_core::open_cell::OpenCell;
 use cladefs_core::pages::page_size;
 use cladefs_core::slabs::{ArenaId, PhysLocation};
@@ -600,7 +602,7 @@ impl Budget {
 }
 
 /// What kind of VMA a [`Layout`] span represents in the VM process.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum VmaKind {
     /// Inaccessible `Entry::None`: adjacent mappings merge in the kernel.
     None,
@@ -1925,20 +1927,19 @@ enum CommitQueueControl {
 }
 
 /// One validated, non-pmem guest RAM span for lock-free GPA->HVA translation on `CommitVqWorker`.
-#[cfg(target_os = "linux")]
 #[derive(Clone, Copy)]
-struct RamSpan {
-    gpa: u64,
-    hva: u64,
-    len: u64,
+pub(super) struct RamSpan {
+    pub(super) gpa: u64,
+    pub(super) hva: u64,
+    pub(super) len: u64,
 }
 
 /// Snapshot of an attached disk's fast-path commit state shared between `Vm` and `CommitVqWorker`.
 /// Held only for brief in-memory checks (never across remote peer memory accesses).
 #[cfg(target_os = "linux")]
-struct VqDiskState {
+struct VqDiskState<B = CellBlocks> {
     disk_id: u64,
-    blocks: CellBlocks,
+    blocks: B,
     region_base: u64,
     disk_size: u64,
     lazy_ranges: Vec<Range<u64>>,
@@ -1952,14 +1953,15 @@ struct VqDiskState {
     /// Shared byte counter incremented by `CommitVqWorker` on `Plan::Fast` enqueues so `Vm::run`
     /// detects heavy write bursts without forcing `CommitVqWorker` onto `Plan::Slow` (board 16619).
     vq_fast_bytes_since_rss_scan: Arc<AtomicU64>,
-    flush: Arc<FlushShared>,
+    flush: Arc<FlushShared<B>>,
 }
 
 /// Per-queue fast-path coordination state shared between `Vm` and `CommitVqWorker`.
 #[cfg(target_os = "linux")]
-struct VqDiskFastPath {
-    /// Incremented on every disk state mutation, pause, resume, range protection update, or revoke.
-    epoch: u64,
+struct VqDiskFastPath<B = CellBlocks> {
+    /// Shared generation-fenced revocation latch (`stage_gen` + terminal `revoked` bit) bumped on
+    /// every disk state mutation, pause, resume, range protection update, or revoke (board 17172).
+    fence: RevocationFence,
     /// True while `Vm` is executing a whole-disk barrier op (resize, discard, vsock commit,
     /// persist).
     paused: bool,
@@ -1973,13 +1975,66 @@ struct VqDiskFastPath {
     /// for this region, forcing `CommitVqWorker` onto `Plan::Slow` so fast-path commits cannot
     /// overtake an already-admitted device barrier (review 864 #5069).
     barrier_parked: bool,
-    /// True once `DetachDisk` detached this queue's disk: permanently invalidates the queue until
-    /// a fresh `AttachCommitQueue`.
-    revoked: bool,
     /// Monotonic `Disk::id` bound at attach or first commit; prevents a replacement disk from
     /// receiving work from a prior disk's queue.
     bound_disk_id: Option<u64>,
-    active: Option<VqDiskState>,
+    active: Option<VqDiskState<B>>,
+}
+
+#[cfg(target_os = "linux")]
+impl<B> VqDiskFastPath<B> {
+    fn revoke(&mut self) {
+        self.active = None;
+        self.fence.revoke();
+    }
+
+    fn pause(&mut self) {
+        self.paused = true;
+        self.fence.bump();
+    }
+
+    fn update_active(&mut self, state: Option<VqDiskState<B>>, unpause: bool) {
+        self.fence.bump();
+        if self.fence.is_revoked() {
+            self.active = None;
+            if unpause {
+                self.paused = false;
+            }
+            return;
+        }
+        if let Some(ref s) = state
+            && self.bound_disk_id.is_some_and(|bound| bound != s.disk_id)
+        {
+            self.active = None;
+            if unpause {
+                self.paused = false;
+            }
+            return;
+        }
+        self.active = state;
+        if unpause {
+            self.paused = false;
+        }
+    }
+
+    fn disable_fast(&mut self) {
+        if let Some(s) = self.active.as_mut() {
+            s.fast_allowed = false;
+        }
+        self.fence.bump();
+    }
+
+    fn set_reclaim_protected(&mut self, protect_ranges: Vec<Range<u64>>) {
+        self.reclaim_protected = protect_ranges;
+        self.fence.bump();
+    }
+
+    fn validate_fast_commit(&self, expected_gen: StageGen, disk_id: u64) -> bool {
+        self.fence.matches_live(expected_gen)
+            && !self.paused
+            && !self.barrier_parked
+            && self.active.as_ref().is_some_and(|s| s.disk_id == disk_id && s.fast_allowed)
+    }
 }
 
 /// Slow-path commit forwarded from `CommitVqWorker` to `Vm` (when paused, queue full, pending
@@ -2078,9 +2133,7 @@ impl CommitQueueHandle {
         }
         {
             let mut fp = self.fast_path.lock().unwrap_or_else(PoisonError::into_inner);
-            fp.revoked = true;
-            fp.active = None;
-            fp.epoch = fp.epoch.wrapping_add(1);
+            fp.revoke();
         }
         // The worker may already have stopped.
         let _ = self.ctrl_tx.send(VqWorkerCtrl::Stop);
@@ -4807,7 +4860,7 @@ impl Vm {
                 changed = true;
             }
             if changed {
-                fp.epoch = fp.epoch.wrapping_add(1);
+                fp.fence.bump();
             }
         }
     }
@@ -4825,11 +4878,11 @@ impl Vm {
             let mut fp = q.fast_path.lock().unwrap_or_else(PoisonError::into_inner);
             if Self::window_is_device_barrier(&req.change) {
                 fp.barrier_parked = true;
-                fp.epoch = fp.epoch.wrapping_add(1);
+                fp.fence.bump();
             } else if let window::Change::Commit { runs: Some(runs), sync: false } = &req.change {
                 if !runs.is_empty() {
                     union_ranges_bulk(&mut fp.reclaim_protected, runs);
-                    fp.epoch = fp.epoch.wrapping_add(1);
+                    fp.fence.bump();
                 }
             }
         }
@@ -6156,27 +6209,7 @@ impl Vm {
         let state = self.build_vq_disk_state(region_index)?;
         let mut fp =
             self.commit_queues[q_idx].fast_path.lock().unwrap_or_else(PoisonError::into_inner);
-        fp.epoch = fp.epoch.wrapping_add(1);
-        if fp.revoked {
-            fp.active = None;
-            if unpause {
-                fp.paused = false;
-            }
-            return Ok(());
-        }
-        if let Some(ref s) = state
-            && fp.bound_disk_id.is_some_and(|bound| bound != s.disk_id)
-        {
-            fp.active = None;
-            if unpause {
-                fp.paused = false;
-            }
-            return Ok(());
-        }
-        fp.active = state;
-        if unpause {
-            fp.paused = false;
-        }
+        fp.update_active(state, unpause);
         Ok(())
     }
 
@@ -6186,10 +6219,7 @@ impl Vm {
     fn disable_vq_fast_path(&self, region_index: usize) {
         if let Some(q) = self.commit_queues.iter().find(|q| q.region_index == region_index) {
             let mut fp = q.fast_path.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(s) = fp.active.as_mut() {
-                s.fast_allowed = false;
-            }
-            fp.epoch = fp.epoch.wrapping_add(1);
+            fp.disable_fast();
         }
     }
 
@@ -6225,8 +6255,7 @@ impl Vm {
         {
             let mut fp =
                 self.commit_queues[q_idx].fast_path.lock().unwrap_or_else(PoisonError::into_inner);
-            fp.paused = true;
-            fp.epoch = fp.epoch.wrapping_add(1);
+            fp.pause();
         }
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let reply_bell = self.commit_queues[q_idx].reply_bell.clone();
@@ -6268,8 +6297,7 @@ impl Vm {
         {
             let mut fp =
                 self.commit_queues[q_idx].fast_path.lock().unwrap_or_else(PoisonError::into_inner);
-            fp.reclaim_protected = protect_ranges;
-            fp.epoch = fp.epoch.wrapping_add(1);
+            fp.set_reclaim_protected(protect_ranges);
         }
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let reply_bell = self.commit_queues[q_idx].reply_bell.clone();
@@ -6297,8 +6325,7 @@ impl Vm {
     fn set_vq_reclaim_protected(&self, region_index: usize, protect_ranges: Vec<Range<u64>>) {
         if let Some(q) = self.commit_queues.iter().find(|q| q.region_index == region_index) {
             let mut fp = q.fast_path.lock().unwrap_or_else(PoisonError::into_inner);
-            fp.reclaim_protected = protect_ranges;
-            fp.epoch = fp.epoch.wrapping_add(1);
+            fp.set_reclaim_protected(protect_ranges);
         }
     }
 
@@ -6332,8 +6359,7 @@ impl Vm {
                     add_range(&mut s.lazy_ranges, r.clone());
                 }
             }
-            fp.reclaim_protected = remaining_parked_ranges;
-            fp.epoch = fp.epoch.wrapping_add(1);
+            fp.set_reclaim_protected(remaining_parked_ranges);
         }
     }
 
@@ -6345,9 +6371,7 @@ impl Vm {
             log::error!("cladefsd: resuming VQ fast path for region {region_index}: {err}");
             if let Some(q) = self.commit_queues.iter().find(|q| q.region_index == region_index) {
                 let mut fp = q.fast_path.lock().unwrap_or_else(PoisonError::into_inner);
-                fp.active = None;
-                fp.paused = false;
-                fp.epoch = fp.epoch.wrapping_add(1);
+                fp.update_active(None, true);
             }
         }
     }
@@ -6390,9 +6414,7 @@ impl Vm {
         let handle = self.commit_queues.remove(q_idx);
         {
             let mut fp = handle.fast_path.lock().unwrap_or_else(PoisonError::into_inner);
-            fp.revoked = true;
-            fp.active = None;
-            fp.epoch = fp.epoch.wrapping_add(1);
+            fp.revoke();
         }
         // Fail any slow-path commit for `region_index` that was parked in `deferred_reclaim_ops`
         // (e.g. behind a parked `DetachDisk`) before waiting on `VqWorkerCtrl::Detach` so the
@@ -6998,11 +7020,10 @@ impl Vm {
             }
         }
         let fast_path = Arc::new(Mutex::new(VqDiskFastPath {
-            epoch: 0,
+            fence: RevocationFence::new(),
             paused: false,
             reclaim_protected: initial_reclaim_protected,
             barrier_parked: initial_barrier_parked,
-            revoked: false,
             bound_disk_id,
             active: initial_state,
         }));
@@ -15706,9 +15727,8 @@ fn validate_and_prepare_eventfd(fd: &File, label: &str) -> Result<(), String> {
 
 /// Translates `[gpa, gpa + len)` within validated non-pmem guest RAM spans into a host virtual
 /// address (checked arithmetic, no wrap or split across regions).
-#[cfg(target_os = "linux")]
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-fn translate_ram_gpa(spans: &[RamSpan], gpa: u64, len: u64) -> Option<u64> {
+pub(super) fn translate_ram_gpa(spans: &[RamSpan], gpa: u64, len: u64) -> Option<u64> {
     if len == 0 {
         return None;
     }
@@ -16319,7 +16339,7 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                                         sync_flush: bool,
                                     },
                                     Fast {
-                                        epoch: u64,
+                                        stage_gen: StageGen,
                                         disk_id: u64,
                                         region_base: u64,
                                         blocks: CellBlocks,
@@ -16339,7 +16359,7 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                                         .fast_path
                                         .lock()
                                         .unwrap_or_else(PoisonError::into_inner);
-                                    if fp.revoked {
+                                    if fp.fence.is_revoked() {
                                         return VqStep::Immediate(Err(Errno::EINVAL));
                                     }
                                     if let Some(s) = fp.active.as_ref() {
@@ -16408,7 +16428,7 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                                             {
                                                 let buf = flush.take_buf(total_bytes as usize);
                                                 Plan::Fast {
-                                                    epoch: fp.epoch,
+                                                    stage_gen: fp.fence.stage_gen(),
                                                     disk_id,
                                                     region_base,
                                                     blocks,
@@ -16477,7 +16497,7 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                                         }
                                     }
                                     Plan::Fast {
-                                        epoch,
+                                        stage_gen,
                                         disk_id,
                                         region_base,
                                         blocks,
@@ -16506,7 +16526,7 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                                                 .fast_path
                                                 .lock()
                                                 .unwrap_or_else(PoisonError::into_inner);
-                                            if fp.revoked {
+                                            if fp.fence.is_revoked() {
                                                 flush.recycle_buf(bytes);
                                                 return VqStep::Immediate(Err(Errno::EINVAL));
                                             }
@@ -16516,12 +16536,7 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                                                 flush.recycle_buf(bytes);
                                                 return VqStep::Immediate(Err(errno));
                                             }
-                                            fp.epoch == epoch
-                                                && !fp.paused
-                                                && !fp.barrier_parked
-                                                && fp.active.as_ref().is_some_and(|s| {
-                                                    s.disk_id == disk_id && s.fast_allowed
-                                                })
+                                            fp.validate_fast_commit(stage_gen, disk_id)
                                         };
                                         if !still_valid {
                                             flush.recycle_buf(bytes);
@@ -17085,19 +17100,21 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
     }
 }
 
-#[cfg(target_os = "linux")]
-struct VqCommitChain {
-    out_descs: Vec<(u64, usize)>,
-    out_total: usize,
-    resp_gpa: u64,
+pub(super) struct VqCommitChain {
+    pub(super) out_descs: Vec<(u64, usize)>,
+    pub(super) out_total: usize,
+    pub(super) resp_gpa: u64,
 }
 
 /// Walks and validates one Virtio 1.0 split-virtqueue descriptor chain for a direct `F_DISK`
 /// `COMMIT_DIRTY` request (`F_COMMIT_VQ`). Untrusted guest descriptor table: checked arithmetic
 /// and slice indexing only.
-#[cfg(target_os = "linux")]
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-fn parse_vq_commit_chain(desc_bytes: &[u8], size: u16, head: u16) -> Result<VqCommitChain, Errno> {
+pub(super) fn parse_vq_commit_chain(
+    desc_bytes: &[u8],
+    size: u16,
+    head: u16,
+) -> Result<VqCommitChain, Errno> {
     const VRING_DESC_F_NEXT: u16 = 1;
     const VRING_DESC_F_WRITE: u16 = 2;
     const ALLOWED_DESC_FLAGS: u16 = VRING_DESC_F_NEXT | VRING_DESC_F_WRITE;
@@ -17166,9 +17183,8 @@ fn parse_vq_commit_chain(desc_bytes: &[u8], size: u16, head: u16) -> Result<VqCo
 /// Validates and decodes an untrusted `F_COMMIT_VQ` OUT payload (`VqCommitReq` + `nr_runs`
 /// `DirtyRun` entries) into `out_runs`, matching the vsock stream decoder's trust-boundary checks
 /// (`len > 0`, host-page alignment, no overflow, and `end <= disk_size`).
-#[cfg(target_os = "linux")]
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-fn parse_vq_commit_req(
+pub(super) fn parse_vq_commit_req(
     bytes: &[u8],
     disk_size: u64,
     ps: u64,
@@ -17240,8 +17256,7 @@ fn rewrite(blocks: &BlockDevice, range: Range<u64>) -> Result<(), String> {
 /// Sorts, coalesces, clamps to `0..disk_size`, and subtracts `lazy_ranges` from `raw_runs` +
 /// `extra_pages` so a hostile guest naming untouched `Entry::Lazy` ranges cannot trigger
 /// page-ins during `commit_disk`.
-#[cfg(target_os = "linux")]
-fn normalize_guest_dirty_runs(
+pub(super) fn normalize_guest_dirty_runs(
     mut raw_runs: Vec<Range<u64>>,
     extra_pages: &BTreeSet<u64>,
     lazy_ranges: &[Range<u64>],
@@ -17296,8 +17311,7 @@ fn normalize_guest_dirty_runs(
 
 /// Merges sorted non-overlapping `runs` and sorted `extra_pages` into coalesced runs clamped
 /// to `0..disk_size`.
-#[cfg(target_os = "linux")]
-fn merge_dirty_runs(
+pub(super) fn merge_dirty_runs(
     runs: &[Range<u64>],
     extra_pages: &BTreeSet<u64>,
     disk_size: u64,
@@ -17328,7 +17342,7 @@ fn merge_dirty_runs(
                     push(out, kr.start, kr.end);
                 } else {
                     let ep = ei.next().unwrap();
-                    push(out, ep, ep + ps);
+                    push(out, ep, ep.saturating_add(ps));
                 }
             }
             (Some(_), None) => {
@@ -17337,7 +17351,7 @@ fn merge_dirty_runs(
             }
             (None, Some(_)) => {
                 let ep = ei.next().unwrap();
-                push(out, ep, ep + ps);
+                push(out, ep, ep.saturating_add(ps));
             }
             (None, None) => break,
         }
@@ -17416,3 +17430,11 @@ fn write_pages(blocks: &BlockDevice, offset: u64, bytes: &[u8], ps: u64) -> Resu
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "handler_tests.rs"]
+mod tests;
+
+#[cfg(all(test, feature = "shuttle"))]
+#[path = "shuttle_tests.rs"]
+mod shuttle_tests;
