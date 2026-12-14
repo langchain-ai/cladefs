@@ -190,6 +190,7 @@ impl VirtioDevice for PmemDevice {
                     let answer: i32 = if done { 0 } else { -1 };
                     match mem.write_obj(answer.to_le(), response.addr()) {
                         Ok(()) => 4,
+                        // Report zero bytes written when guest memory rejects the response.
                         Err(_) => 0,
                     }
                 }

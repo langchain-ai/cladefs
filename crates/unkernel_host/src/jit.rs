@@ -114,6 +114,7 @@ impl JitHost {
 
     pub fn free(&mut self, slot: u32) {
         if let Some(pool) = self.pool.as_mut() {
+            // Release the slot on teardown. Nothing can reuse this handle.
             let _ = pool.free_slot(slot);
         }
     }

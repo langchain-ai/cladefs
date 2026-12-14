@@ -707,6 +707,7 @@ impl<H: HostNet> Stack<H> {
                 self.tuples.insert((guest, dst), id);
                 self.count_open();
             }
+            // Fail this connection and keep serving the rest.
             Err(_) => {
                 self.push_rx(syn);
                 bump(&self.shared.counters.connections_failed);
@@ -1278,14 +1279,17 @@ impl<H: HostNet> Stack<H> {
 /// Extracts `(guest, dst)` if `frame` is an IPv4 TCP segment carrying the `RST` flag (board 16089,
 /// review 595 #3772).
 fn rst_tuple(frame: &[u8]) -> Option<(SocketAddrV4, SocketAddrV4)> {
+    // Malformed packets have no parsed representation.
     let eth = EthernetFrame::new_checked(frame).ok()?;
     if eth.ethertype() != EthernetProtocol::Ipv4 {
         return None;
     }
+    // Malformed packets have no parsed representation.
     let ip = Ipv4Packet::new_checked(eth.payload()).ok()?;
     if ip.next_header() != IpProtocol::Tcp {
         return None;
     }
+    // Malformed packets have no parsed representation.
     let tcp = TcpPacket::new_checked(ip.payload()).ok()?;
     tcp.rst().then(|| {
         (
@@ -1337,11 +1341,13 @@ fn relay_data<S: HostStream>(conn: &mut Conn<S>, socket: &mut tcp::Socket<'_>) -
             }
             Ok(Err(e)) if e.kind() == io::ErrorKind::WouldBlock => conn.readable = false,
             Ok(Err(e)) if e.kind() == io::ErrorKind::Interrupted => {}
+            // Fail this connection and keep serving the rest.
             Ok(Err(_)) => {
                 socket.abort();
                 conn.remove = true;
                 return true;
             }
+            // The loop ends when the channel no longer supplies work.
             Err(_) => break,
         }
     }
@@ -1367,11 +1373,13 @@ fn relay_data<S: HostStream>(conn: &mut Conn<S>, socket: &mut tcp::Socket<'_>) -
             }
             Ok(Err(e)) if e.kind() == io::ErrorKind::WouldBlock => conn.writable = false,
             Ok(Err(e)) if e.kind() == io::ErrorKind::Interrupted => {}
+            // Fail this connection and keep serving the rest.
             Ok(Err(_)) => {
                 socket.abort();
                 conn.remove = true;
                 return true;
             }
+            // The loop ends when the channel no longer supplies work.
             Err(_) => break,
         }
     }

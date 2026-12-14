@@ -10,21 +10,31 @@
 use crate::external_dax::{
     DEFAULT_DAX_PRIVATE_MIB, DaxHostReader, DaxRuntimeStats, ExternalDaxDisk,
 };
-use crate::fiemap_cache::{FiemapInterceptChannel, FiemapSessionState, FiemapStats};
+use crate::fiemap_cache::{FiemapInterceptChannel, FiemapSessionState, FiemapStats, MountCowState};
 use crate::transport::{RpcBackend, RpcChannel, RpcConnection};
 use anyhow::{Context, Result, bail, ensure};
 use cladefs_core::CellId;
 use cladefs_lisafs_guest::DEFAULT_VSOCK_PORT;
 use cladefs_lisafs_guest::wire::{
-    Cursor, ErrorResp, MAX_ALLOWED_MESSAGE_SIZE, MID_ERROR, MID_INTERNAL_SHUTDOWN, Mid,
-    SOCK_HEADER_LEN, SockHeader,
+    Cursor, DEFAULT_MAX_MESSAGE_SIZE, ErrorResp, MAX_ALLOWED_MESSAGE_SIZE, MID_ERROR,
+    MID_INTERNAL_PREAD_SHM, MID_INTERNAL_PWRITE_SHM, MID_INTERNAL_SHM_INIT, MID_INTERNAL_SHUTDOWN,
+    MID_MOUNT, MID_PREAD, MID_PWRITE, Mid, MountResp, SOCK_HEADER_LEN, ShmInitReq, ShmInitResp,
+    ShmIoReq, SockHeader, Writer,
 };
 use std::io::{self, Read as _, Write as _};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
-use unkernel_host::{CpioBuilder, DaxDevice, UnkernelVm, VmConfig, VsockStream, concat_initrd};
+use unkernel_host::{
+    CpioBuilder, DaxDevice, ShmBacking, ShmSlotPool, UnkernelVm, VmConfig, VsockStream,
+    concat_initrd,
+};
+
+/// Minimum read/write payload size routed through `kwshm` bulk slots instead of inline vsock.
+const GOFER_SHM_MIN_TRANSFER: usize = 32 * 1024;
+const GOFER_SHM_SLOT_SIZE: u32 = 1024 * 1024;
+const GOFER_SHM_NUM_SLOTS: u32 = 4;
 
 const START_TIMEOUT: Duration = Duration::from_secs(60);
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -55,6 +65,11 @@ pub struct GoferVmConfig {
     pub dax_private_mib: u64,
     pub read_only: bool,
     pub vsock_port: u32,
+    /// Negotiate `/dev/kwshm` sealed-memfd bulk slots at boot (default `true`). When enabled,
+    /// setup failures fail hard instead of silently falling back to inline vsock.
+    pub enable_shm: bool,
+    #[cfg(test)]
+    pub(crate) init_ficlones: Vec<(String, String)>,
 }
 
 impl GoferVmConfig {
@@ -68,6 +83,9 @@ impl GoferVmConfig {
             dax_private_mib: DEFAULT_DAX_PRIVATE_MIB,
             read_only: false,
             vsock_port: DEFAULT_VSOCK_PORT,
+            enable_shm: true,
+            #[cfg(test)]
+            init_ficlones: Vec::new(),
         }
     }
 }
@@ -97,6 +115,8 @@ pub struct GoferVm {
     read_only: bool,
     next_generation: Arc<AtomicU64>,
     dax_reader: Option<Arc<dyn DaxHostReader>>,
+    mount_cow: Arc<MountCowState>,
+    shm_pool: Option<Arc<ShmSlotPool>>,
     boot_stats: GoferBootStats,
 }
 
@@ -157,10 +177,26 @@ impl GoferVm {
         } else {
             vm_cfg.initrd = Some(build_pid1_initrd_cpio(&bin_bytes)?);
             let ro_flag = if cfg.read_only { " --read-only" } else { "" };
-            vm_cfg.cmdline = Some(format!(
+            let cmdline = format!(
                 "console=hvc0 rdinit=/init -- --init-xfs /dev/kwdax0 --root /mnt/cell --vsock {} --shared-session{ro_flag}",
                 cfg.vsock_port
-            ));
+            );
+            #[cfg(test)]
+            let cmdline = {
+                let mut cmdline = cmdline;
+                for (src, dst) in &cfg.init_ficlones {
+                    assert!(
+                        !src.is_empty()
+                            && !dst.is_empty()
+                            && !src.contains([' ', ':', '/'])
+                            && !dst.contains([' ', ':', '/']),
+                        "invalid test init_ficlone spec {src}:{dst}"
+                    );
+                    cmdline.push_str(&format!(" --ficlone {src}:{dst}"));
+                }
+                cmdline
+            };
+            vm_cfg.cmdline = Some(cmdline);
             let sig = Arc::clone(&ready_signal);
             vm_cfg.console_sink = Some(Arc::new(move |chunk| sig.push(chunk)));
         }
@@ -183,6 +219,20 @@ impl GoferVm {
                 if cfg.wasm_cache.is_some() {
                     vm.save_wasm_cache_if_missing();
                 }
+                let next_generation = Arc::new(AtomicU64::new(1));
+                let shm_pool = if cfg.enable_shm {
+                    let shm_gen = next_generation.fetch_add(1, Ordering::Relaxed);
+                    match init_guest_shm_rpc(&vm, cfg.vsock_port, shm_gen) {
+                        Ok(pool) => Some(pool),
+                        Err(err) => {
+                            // Fail hard rather than silently falling back to inline vsock.
+                            let _ = vm.stop(false);
+                            return Err(err);
+                        }
+                    }
+                } else {
+                    None
+                };
                 let guest_ready_ms = ready_t0.elapsed().as_secs_f64() * 1000.0;
                 let total_ms = boot_t0.elapsed().as_secs_f64() * 1000.0;
                 let boot_stats = GoferBootStats {
@@ -197,8 +247,10 @@ impl GoferVm {
                     shutdown_mode,
                     vsock_port: cfg.vsock_port,
                     read_only: cfg.read_only,
-                    next_generation: Arc::new(AtomicU64::new(1)),
+                    next_generation,
                     dax_reader,
+                    mount_cow: MountCowState::new(),
+                    shm_pool,
                     boot_stats,
                 })
             }
@@ -220,6 +272,11 @@ impl GoferVm {
         self.dax_reader.as_ref().and_then(|r| r.dax_stats())
     }
 
+    /// Returns `true` when `/dev/kwshm` bulk slots were negotiated with `cladefs-lisafsd`.
+    pub fn shm_enabled(&self) -> bool {
+        self.shm_pool.is_some()
+    }
+
     /// Returns an [`RpcBackend`] that opens `AF_VSOCK` streams to `cladefs-lisafsd` inside this VM.
     pub fn rpc_backend(&self) -> Arc<VsockRpcBackend> {
         Arc::new(VsockRpcBackend {
@@ -228,6 +285,8 @@ impl GoferVm {
             active_client: Arc::new(AtomicBool::new(false)),
             next_generation: Arc::clone(&self.next_generation),
             dax_reader: self.dax_reader.clone(),
+            mount_cow: Arc::clone(&self.mount_cow),
+            shm_pool: self.shm_pool.clone(),
             last_fiemap: Mutex::new(None),
         })
     }
@@ -290,6 +349,8 @@ pub struct VsockRpcBackend {
     active_client: Arc<AtomicBool>,
     next_generation: Arc<AtomicU64>,
     dax_reader: Option<Arc<dyn DaxHostReader>>,
+    mount_cow: Arc<MountCowState>,
+    shm_pool: Option<Arc<ShmSlotPool>>,
     last_fiemap: Mutex<Option<Arc<FiemapSessionState>>>,
 }
 
@@ -307,6 +368,8 @@ pub struct VsockRpcConnection {
     generation: u64,
     active_client: Arc<AtomicBool>,
     fiemap: Option<Arc<FiemapSessionState>>,
+    shm_pool: Option<Arc<ShmSlotPool>>,
+    max_message_size: Arc<AtomicU32>,
 }
 
 impl Drop for VsockRpcConnection {
@@ -318,10 +381,218 @@ impl Drop for VsockRpcConnection {
 struct RawVsockRpcChannel {
     stream: VsockStream,
     tx_buf: Vec<u8>,
+    shm: Option<Arc<ShmSlotPool>>,
+    max_message_size: Arc<AtomicU32>,
 }
 
-impl RpcChannel for RawVsockRpcChannel {
-    fn call(&mut self, mid: Mid, payload: &[u8]) -> io::Result<(Mid, Vec<u8>)> {
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+fn try_pwrite_shm_with<B, F>(
+    pool: &ShmSlotPool<B>,
+    payload: &[u8],
+    mut call_raw: F,
+) -> Option<io::Result<(Mid, Vec<u8>)>>
+where
+    B: ShmBacking,
+    F: FnMut(Mid, &[u8]) -> io::Result<(Mid, Vec<u8>)>,
+{
+    let mut c = Cursor::new(payload);
+    let (Ok(offset), Ok(fd), Ok(count_u32)) = (c.u64(), c.u64(), c.u32()) else {
+        return None;
+    };
+    let Ok(count) = usize::try_from(count_u32) else {
+        return None;
+    };
+    if count < GOFER_SHM_MIN_TRANSFER || c.remaining() != count {
+        return None;
+    }
+    let Ok(data) = c.take(count) else {
+        return None;
+    };
+    let mut lease = match pool.acquire() {
+        Ok(l) => l,
+        Err(err) => return Some(Err(err)),
+    };
+    let slot_cap = pool.slot_size();
+    let mut total_written: usize = 0;
+    while total_written < data.len() {
+        let Some(rem) = data.len().checked_sub(total_written) else {
+            return Some(Err(io::Error::from_raw_os_error(libc::EIO)));
+        };
+        let chunk_len = rem.min(slot_cap);
+        let Some(end) = total_written.checked_add(chunk_len) else {
+            return Some(Err(io::Error::from_raw_os_error(libc::EIO)));
+        };
+        let Some(chunk) = data.get(total_written..end) else {
+            return Some(Err(io::Error::from_raw_os_error(libc::EIO)));
+        };
+        let Ok(written_u64) = u64::try_from(total_written) else {
+            return Some(Err(io::Error::from_raw_os_error(libc::EFBIG)));
+        };
+        let Some(off) = offset.checked_add(written_u64) else {
+            return Some(Err(io::Error::from_raw_os_error(libc::EFBIG)));
+        };
+        let Ok(chunk_u32) = u32::try_from(chunk_len) else {
+            return Some(Err(io::Error::from_raw_os_error(libc::EMSGSIZE)));
+        };
+        if let Err(err) = lease.write_from(chunk) {
+            return Some(Err(err));
+        }
+        let mut w = Writer::with_capacity(ShmIoReq::WIRE_SIZE);
+        ShmIoReq { offset: off, fd, count: chunk_u32, slot_idx: lease.slot_idx() }.encode(&mut w);
+        lease.mark_in_flight();
+        let (resp_mid, resp_body) = match call_raw(MID_INTERNAL_PWRITE_SHM, w.as_slice()) {
+            Ok(r) => {
+                lease.mark_idle();
+                r
+            }
+            Err(err) => return Some(Err(err)),
+        };
+        if resp_mid != MID_INTERNAL_PWRITE_SHM {
+            if total_written > 0 {
+                break;
+            }
+            return Some(Ok((resp_mid, resp_body)));
+        }
+        let Ok(written_u64) = Cursor::new(&resp_body).u64() else {
+            return Some(Err(io::Error::from_raw_os_error(libc::EIO)));
+        };
+        let Ok(written) = usize::try_from(written_u64) else {
+            return Some(Err(io::Error::from_raw_os_error(libc::EIO)));
+        };
+        if written > chunk_len {
+            return Some(Err(io::Error::from_raw_os_error(libc::EIO)));
+        }
+        let Some(next_total) = total_written.checked_add(written) else {
+            return Some(Err(io::Error::from_raw_os_error(libc::EIO)));
+        };
+        total_written = next_total;
+        if written < chunk_len {
+            break;
+        }
+    }
+    let Ok(total_u64) = u64::try_from(total_written) else {
+        return Some(Err(io::Error::from_raw_os_error(libc::EIO)));
+    };
+    let mut w = Writer::with_capacity(8);
+    w.u64(total_u64);
+    Some(Ok((MID_PWRITE, w.into_vec())))
+}
+
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+fn try_pread_shm_with<B, F>(
+    pool: &ShmSlotPool<B>,
+    negotiated_max_message_size: u32,
+    payload: &[u8],
+    mut call_raw: F,
+) -> Option<io::Result<(Mid, Vec<u8>)>>
+where
+    B: ShmBacking,
+    F: FnMut(Mid, &[u8]) -> io::Result<(Mid, Vec<u8>)>,
+{
+    let mut c = Cursor::new(payload);
+    let (Ok(offset), Ok(fd), Ok(count_u32), Ok(_pad)) = (c.u64(), c.u64(), c.u32(), c.u32()) else {
+        return None;
+    };
+    let Ok(count) = usize::try_from(count_u32) else {
+        return None;
+    };
+    if c.remaining() != 0 || count < GOFER_SHM_MIN_TRANSFER {
+        return None;
+    }
+    let max_msg = negotiated_max_message_size.min(MAX_ALLOWED_MESSAGE_SIZE);
+    let Some(wire_resp_len) = u64::from(count_u32).checked_add(8) else {
+        return None;
+    };
+    if wire_resp_len > u64::from(max_msg) {
+        return None;
+    }
+    let Some(out_cap) = count.checked_add(8) else {
+        return None;
+    };
+    let mut lease = match pool.acquire() {
+        Ok(l) => l,
+        Err(err) => return Some(Err(err)),
+    };
+    let slot_cap = pool.slot_size();
+    let mut out = vec![0u8; out_cap];
+    let mut total_read: usize = 0;
+    while total_read < count {
+        let Some(rem) = count.checked_sub(total_read) else {
+            return Some(Err(io::Error::from_raw_os_error(libc::EIO)));
+        };
+        let chunk_len = rem.min(slot_cap);
+        let Ok(read_u64) = u64::try_from(total_read) else {
+            return Some(Err(io::Error::from_raw_os_error(libc::EINVAL)));
+        };
+        let Some(off) = offset.checked_add(read_u64) else {
+            return Some(Err(io::Error::from_raw_os_error(libc::EINVAL)));
+        };
+        let Ok(chunk_u32) = u32::try_from(chunk_len) else {
+            return Some(Err(io::Error::from_raw_os_error(libc::EMSGSIZE)));
+        };
+        let mut w = Writer::with_capacity(ShmIoReq::WIRE_SIZE);
+        ShmIoReq { offset: off, fd, count: chunk_u32, slot_idx: lease.slot_idx() }.encode(&mut w);
+        lease.mark_in_flight();
+        let (resp_mid, resp_body) = match call_raw(MID_INTERNAL_PREAD_SHM, w.as_slice()) {
+            Ok(r) => {
+                lease.mark_idle();
+                r
+            }
+            Err(err) => return Some(Err(err)),
+        };
+        if resp_mid != MID_INTERNAL_PREAD_SHM {
+            if total_read > 0 {
+                break;
+            }
+            return Some(Ok((resp_mid, resp_body)));
+        }
+        let Ok(got_u64) = Cursor::new(&resp_body).u64() else {
+            return Some(Err(io::Error::from_raw_os_error(libc::EIO)));
+        };
+        let Ok(got) = usize::try_from(got_u64) else {
+            return Some(Err(io::Error::from_raw_os_error(libc::EIO)));
+        };
+        if got > chunk_len {
+            return Some(Err(io::Error::from_raw_os_error(libc::EIO)));
+        }
+        if got > 0 {
+            let Some(dst_start) = total_read.checked_add(8) else {
+                return Some(Err(io::Error::from_raw_os_error(libc::EIO)));
+            };
+            let Some(dst_end) = dst_start.checked_add(got) else {
+                return Some(Err(io::Error::from_raw_os_error(libc::EIO)));
+            };
+            let Some(dst) = out.get_mut(dst_start..dst_end) else {
+                return Some(Err(io::Error::from_raw_os_error(libc::EIO)));
+            };
+            if let Err(err) = lease.read_into(dst) {
+                return Some(Err(err));
+            }
+        }
+        let Some(next_total) = total_read.checked_add(got) else {
+            return Some(Err(io::Error::from_raw_os_error(libc::EIO)));
+        };
+        total_read = next_total;
+        if got < chunk_len {
+            break;
+        }
+    }
+    let Some(final_len) = total_read.checked_add(8) else {
+        return Some(Err(io::Error::from_raw_os_error(libc::EIO)));
+    };
+    let Ok(total_u64) = u64::try_from(total_read) else {
+        return Some(Err(io::Error::from_raw_os_error(libc::EIO)));
+    };
+    out.truncate(final_len);
+    let Some(hdr_dst) = out.get_mut(..8) else {
+        return Some(Err(io::Error::from_raw_os_error(libc::EIO)));
+    };
+    hdr_dst.copy_from_slice(&total_u64.to_le_bytes());
+    Some(Ok((MID_PREAD, out)))
+}
+
+impl RawVsockRpcChannel {
+    fn call_raw(&mut self, mid: Mid, payload: &[u8]) -> io::Result<(Mid, Vec<u8>)> {
         let len = u32::try_from(payload.len())
             .map_err(|_| io::Error::from_raw_os_error(libc::EMSGSIZE))?;
         let hdr = SockHeader { payload_len: len, mid }.encode();
@@ -346,6 +617,41 @@ impl RpcChannel for RawVsockRpcChannel {
     }
 }
 
+impl RpcChannel for RawVsockRpcChannel {
+    fn call(&mut self, mid: Mid, payload: &[u8]) -> io::Result<(Mid, Vec<u8>)> {
+        if let Some(pool) = self.shm.clone() {
+            match mid {
+                MID_PWRITE => {
+                    if let Some(res) =
+                        try_pwrite_shm_with(&pool, payload, |m, p| self.call_raw(m, p))
+                    {
+                        return res;
+                    }
+                }
+                MID_PREAD => {
+                    let max_msg = self.max_message_size.load(Ordering::Acquire);
+                    if let Some(res) =
+                        try_pread_shm_with(&pool, max_msg, payload, |m, p| self.call_raw(m, p))
+                    {
+                        return res;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let res = self.call_raw(mid, payload)?;
+        if mid == MID_MOUNT
+            && res.0 == MID_MOUNT
+            && let Ok(mount) = MountResp::decode(&mut Cursor::new(&res.1))
+            && mount.max_message_size >= 4096
+        {
+            self.max_message_size
+                .store(mount.max_message_size.min(MAX_ALLOWED_MESSAGE_SIZE), Ordering::Release);
+        }
+        Ok(res)
+    }
+}
+
 enum VsockRpcChannelInner {
     Raw(RawVsockRpcChannel),
     Fiemap(FiemapInterceptChannel<RawVsockRpcChannel>),
@@ -365,7 +671,9 @@ impl RpcBackend for VsockRpcBackend {
             return Err(io::Error::from_raw_os_error(libc::EBUSY));
         }
         let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
-        let fiemap = self.dax_reader.as_ref().map(|r| FiemapSessionState::new(Arc::clone(r)));
+        let fiemap = self.dax_reader.as_ref().map(|r| {
+            FiemapSessionState::with_mount_cow(Arc::clone(r), Arc::clone(&self.mount_cow))
+        });
         if let Some(session) = &fiemap {
             *self.last_fiemap.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(session));
         }
@@ -375,6 +683,8 @@ impl RpcBackend for VsockRpcBackend {
             generation,
             active_client: Arc::clone(&self.active_client),
             fiemap,
+            shm_pool: self.shm_pool.clone(),
+            max_message_size: Arc::new(AtomicU32::new(DEFAULT_MAX_MESSAGE_SIZE)),
         })
     }
 }
@@ -387,7 +697,12 @@ impl RpcConnection for VsockRpcConnection {
             io::Error::other(format!("vsock connect port {}: {err:#}", self.port))
         })?;
         stream.write_all(&self.generation.to_le_bytes())?;
-        let raw = RawVsockRpcChannel { stream, tx_buf: Vec::with_capacity(4096) };
+        let raw = RawVsockRpcChannel {
+            stream,
+            tx_buf: Vec::with_capacity(4096),
+            shm: self.shm_pool.clone(),
+            max_message_size: Arc::clone(&self.max_message_size),
+        };
         match &self.fiemap {
             Some(session) => Ok(VsockRpcChannel(VsockRpcChannelInner::Fiemap(
                 FiemapInterceptChannel::new(raw, Arc::clone(session)),
@@ -531,6 +846,71 @@ fn read_exact_vsock_timeout(
         buf = &mut buf[n..];
     }
     Ok(())
+}
+
+fn init_guest_shm_rpc(
+    vm: &Arc<UnkernelVm>,
+    port: u32,
+    generation: u64,
+) -> Result<Arc<ShmSlotPool>> {
+    let deadline = Instant::now() + CONNECT_TIMEOUT;
+    let stream = vm
+        .connect_vsock(port, CONNECT_TIMEOUT)
+        .with_context(|| format!("connecting to cladefs-lisafsd vsock:{port} for kwshm init"))?;
+    let mut w = Writer::with_capacity(ShmInitReq::WIRE_SIZE);
+    ShmInitReq { slot_size: GOFER_SHM_SLOT_SIZE, num_slots: GOFER_SHM_NUM_SLOTS }.encode(&mut w);
+    let hdr =
+        SockHeader { payload_len: w.as_slice().len() as u32, mid: MID_INTERNAL_SHM_INIT }.encode();
+    let mut frame = Vec::with_capacity(8 + SOCK_HEADER_LEN + w.as_slice().len());
+    frame.extend_from_slice(&generation.to_le_bytes());
+    frame.extend_from_slice(&hdr);
+    frame.extend_from_slice(w.as_slice());
+    stream
+        .write_all_timeout(&frame, Some(deadline))
+        .context("sending MID_INTERNAL_SHM_INIT request")?;
+
+    let mut resp_hdr = [0u8; SOCK_HEADER_LEN];
+    read_exact_vsock_timeout(&stream, &mut resp_hdr, deadline)
+        .context("reading MID_INTERNAL_SHM_INIT reply header")?;
+    let decoded = SockHeader::decode(&resp_hdr);
+    if decoded.payload_len > MAX_ALLOWED_MESSAGE_SIZE {
+        bail!("oversized kwshm init reply ({} bytes)", decoded.payload_len);
+    }
+    let mut body = vec![0u8; decoded.payload_len as usize];
+    if !body.is_empty() {
+        read_exact_vsock_timeout(&stream, &mut body, deadline)
+            .context("reading MID_INTERNAL_SHM_INIT reply body")?;
+    }
+    match decoded.mid {
+        MID_INTERNAL_SHM_INIT => {
+            let resp = ShmInitResp::decode(&mut Cursor::new(&body))
+                .map_err(|err| anyhow::anyhow!("malformed kwshm init reply: {err:?}"))?;
+            ensure!(
+                resp.export_id > 0 && resp.slot_size >= 4096 && resp.num_slots > 0,
+                "invalid kwshm init reply: {resp:?}"
+            );
+            let pool = ShmSlotPool::new(
+                Arc::clone(vm),
+                resp.export_id,
+                resp.slot_size as usize,
+                resp.num_slots,
+            )
+            .context("creating host kwshm slot pool")?;
+            log::info!(
+                "cladefs-gofer: kwshm bulk transport enabled ({} x {} KiB slots)",
+                resp.num_slots,
+                resp.slot_size / 1024
+            );
+            Ok(Arc::new(pool))
+        }
+        MID_ERROR => {
+            let errno = ErrorResp::decode(&mut Cursor::new(&body))
+                .map(|e| e.errno as i32)
+                .unwrap_or(libc::EIO);
+            bail!("cladefs-gofer: kwshm init failed: {}", io::Error::from_raw_os_error(errno));
+        }
+        other => bail!("cladefs-gofer: unexpected reply mid {other:#x} to MID_INTERNAL_SHM_INIT"),
+    }
 }
 
 fn shutdown_guest_rpc(vm: &UnkernelVm, port: u32, generation: u64) -> Result<()> {
@@ -679,8 +1059,8 @@ mod tests {
     use block_device::BlockDevice;
     use cladefs_lisafs_guest::wire::{
         CreateCommon, Cursor, Inode, MID_FSTAT_FS, MID_FSYNC, MID_MOUNT, MID_OPEN_AT,
-        MID_OPEN_CREATE_AT, MID_PREAD, MID_PWRITE, MID_WALK, MountResp, NO_GID, NO_UID,
-        SOCK_HEADER_LEN, SockHeader, StatFs, WALK_SUCCESS, Writer,
+        MID_OPEN_CREATE_AT, MID_PREAD, MID_PWRITE, MID_UNLINK_AT, MID_WALK, MountResp, NO_GID,
+        NO_UID, SOCK_HEADER_LEN, SockHeader, StatFs, WALK_SUCCESS, Writer,
     };
     use cladefs_wire::{DaemonConnection, DaemonDevice};
     use extent_device::DeviceHolder;
@@ -842,11 +1222,8 @@ mod tests {
         let f = std::fs::File::create(&xfs_img).unwrap();
         f.set_len(initial_size).unwrap();
         drop(f);
-        let status = Command::new(mkfs_xfs)
-            .args(["-q", "-b", "size=4096", "-m", "crc=1,reflink=0"])
-            .arg(&xfs_img)
-            .status()
-            .unwrap();
+        let status =
+            Command::new(mkfs_xfs).args(["-q", "-b", "size=4096"]).arg(&xfs_img).status().unwrap();
         assert!(status.success(), "mkfs.xfs failed: {status}");
 
         let vm_sock = crate::test_vm_socket();
@@ -1130,11 +1507,8 @@ mod tests {
         let f = std::fs::File::create(&xfs_img).unwrap();
         f.set_len(initial_size).unwrap();
         drop(f);
-        let status = Command::new(mkfs_xfs)
-            .args(["-q", "-b", "size=4096", "-m", "crc=1,reflink=0"])
-            .arg(&xfs_img)
-            .status()
-            .unwrap();
+        let status =
+            Command::new(mkfs_xfs).args(["-q", "-b", "size=4096"]).arg(&xfs_img).status().unwrap();
         assert!(status.success(), "mkfs.xfs failed: {status}");
 
         let vm_sock = crate::test_vm_socket();
@@ -1218,5 +1592,523 @@ mod tests {
         stop.store(true, Ordering::Release);
         srv.join().unwrap();
         gofer_vm.stop().unwrap();
+    }
+
+    fn lisafs_walk_open(client: &mut UnixStream, root_fd: u64, name: &[u8], flags: u32) -> u64 {
+        let mut w = Writer::new();
+        w.u64(root_fd);
+        w.string_array(&[name]).unwrap();
+        let (mid, body) = send_lisafs_sock(client, MID_WALK, w.as_slice());
+        assert_eq!(mid, MID_WALK);
+        let mut c = Cursor::new(&body);
+        assert_eq!(c.u8().unwrap(), WALK_SUCCESS);
+        assert_eq!(c.u16().unwrap(), 1);
+        let inode = Inode::decode(&mut c).unwrap();
+
+        let mut w = Writer::new();
+        w.u64(inode.control_fd);
+        w.u32(flags);
+        w.u32(0);
+        let (mid, body) = send_lisafs_sock(client, MID_OPEN_AT, w.as_slice());
+        assert_eq!(mid, MID_OPEN_AT);
+        Cursor::new(&body).u64().unwrap()
+    }
+
+    fn lisafs_pread_page(client: &mut UnixStream, fd: u64, offset: u64) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.u64(offset);
+        w.u64(fd);
+        w.u32(4096);
+        w.u32(0);
+        let (mid, body) = send_lisafs_sock(client, MID_PREAD, w.as_slice());
+        assert_eq!(mid, MID_PREAD);
+        let mut c = Cursor::new(&body);
+        let n = c.u64().unwrap() as usize;
+        assert_eq!(n, 4096);
+        c.take(n).unwrap().to_vec()
+    }
+
+    fn lisafs_pwrite_page(client: &mut UnixStream, fd: u64, offset: u64, fill: u8) {
+        let data = vec![fill; 4096];
+        let mut w = Writer::with_capacity(20 + 4096);
+        w.u64(offset);
+        w.u64(fd);
+        w.u32(4096);
+        w.bytes(&data);
+        let (mid, body) = send_lisafs_sock(client, MID_PWRITE, w.as_slice());
+        assert_eq!(mid, MID_PWRITE);
+        assert_eq!(Cursor::new(&body).u64().unwrap(), 4096);
+    }
+
+    /// Formats `xfs_img` unprivileged via `mkfs.xfs -p <proto>` with base files:
+    /// - `src`: 64 KiB (`0x11`)
+    /// - `peer`: 128 KiB (`0x33`)
+    /// - `plain`: 64 KiB (`0x44`, never reflinked)
+    ///
+    /// No root, `sudo`, or loopback mount is required; reflinks (`adj` <- `src`, `b` <- `peer`)
+    /// are created inside the `unkernel` DAX XFS guest via `--ficlone` in a seed boot.
+    fn format_xfs_with_base_files(
+        mkfs_xfs: &str,
+        dir: &std::path::Path,
+        xfs_img: &std::path::Path,
+    ) {
+        let src_host = dir.path_join_write("seed_src", 16 * 4096, 0x11);
+        let peer_host = dir.path_join_write("seed_peer", 32 * 4096, 0x33);
+        let plain_host = dir.path_join_write("seed_plain", 16 * 4096, 0x44);
+        let proto = dir.join("seed.proto");
+        let proto_text = format!(
+            "/\n0 0\nd--755 0 0\npeer ---666 0 0 {}\nplain ---666 0 0 {}\nsrc ---666 0 0 {}\n$\n",
+            peer_host.display(),
+            plain_host.display(),
+            src_host.display(),
+        );
+        std::fs::write(&proto, proto_text).unwrap();
+        let out = Command::new(mkfs_xfs)
+            .args(["-q", "-b", "size=4096", "-p"])
+            .arg(&proto)
+            .arg(xfs_img)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "mkfs.xfs -p failed ({}): stdout={} stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+    }
+
+    trait SeedDirExt {
+        fn path_join_write(&self, name: &str, len: usize, fill: u8) -> PathBuf;
+    }
+
+    impl SeedDirExt for std::path::Path {
+        fn path_join_write(&self, name: &str, len: usize, fill: u8) -> PathBuf {
+            let p = self.join(name);
+            assert!(
+                !p.to_str().unwrap().chars().any(char::is_whitespace),
+                "tempdir path contains whitespace unsupported by mkfs.xfs -p: {}",
+                p.display()
+            );
+            std::fs::write(&p, vec![fill; len]).unwrap();
+            p
+        }
+    }
+
+    /// End-to-end verification against real Linux 7.3.4 `unkernel` DAX XFS (`reflink=1`,
+    /// `-o dax=always`) + `cladefs-lisafsd` + host `FiemapInterceptChannel` (review #1059 #5743,
+    /// review #1062 #5751):
+    /// - Runs 100% unprivileged (no root/sudo/loop mount): `mkfs.xfs -p` populates `src`, `peer`,
+    ///   and `plain`, and a seed `unkernel` boot performs real `FICLONE` ioctls (`src -> adj`,
+    ///   `peer -> b`) on DAX XFS and appends an unshared tail to `adj`.
+    /// - CoW overwrite on a shared extent invalidates host FIEMAP cache and leaves the source file
+    ///   intact.
+    /// - Subsequent overwrite on an adjacent UNSHARED extent of the same file (covered by XFS's
+    ///   speculative CoW fork `ip->i_cowfp`) invalidates and reads the CoW-remapped physical block.
+    /// - Mutation on a reflinked file *before* its first `FIEMAP` + unlinking the sibling + client
+    ///   reconnect (so `FIEMAP` reports zero `FIEMAP_EXTENT_SHARED` while `ip->i_cowfp` stays
+    ///   active) still invalidates on write and never serves stale bytes.
+    /// - Pre-existing unshared `plain` file scanned clean before mutation preserves in-place cache.
+    /// - All CoW writes persist across `fsync` + unmount + read-only reopen with host DAX bypass.
+    #[test]
+    fn gofer_vm_reflink_cow_fiemap_e2e() {
+        let required = std::env::var("CLADEFS_REQUIRE_GOFER_E2E").as_deref() == Ok("1");
+        if !v8_wasm::is_available() {
+            assert!(!required, "CLADEFS_REQUIRE_GOFER_E2E=1 but v8_wasm is not linked");
+            return;
+        }
+        let Some((kernel, initrd, lisafsd_bin)) = resolve_unkernel_artifacts() else {
+            assert!(
+                !required,
+                "CLADEFS_REQUIRE_GOFER_E2E=1 but unkernel DAX kernel or cladefs-lisafsd not found"
+            );
+            return;
+        };
+        let mkfs_xfs = ["mkfs.xfs", "/sbin/mkfs.xfs", "/usr/sbin/mkfs.xfs"]
+            .into_iter()
+            .find(|bin| Command::new(bin).arg("-V").output().is_ok());
+        let Some(mkfs_xfs) = mkfs_xfs else {
+            assert!(!required, "CLADEFS_REQUIRE_GOFER_E2E=1 but mkfs.xfs not installed");
+            return;
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let disk_size: u64 = 320 * 1024 * 1024;
+        let xfs_img = dir.path().join("reflink.xfs");
+        let f = std::fs::File::create(&xfs_img).unwrap();
+        f.set_len(disk_size).unwrap();
+        drop(f);
+        format_xfs_with_base_files(mkfs_xfs, dir.path(), &xfs_img);
+
+        let vm_sock = crate::test_vm_socket();
+        let cell_id = seed_xfs_image_into_cell(vm_sock, &xfs_img, disk_size, disk_size);
+        let cache_path = dir.path().join("reflink-unkernel.v8cache");
+
+        // 0. Seed boot: create real `FICLONE` reflinks (`src -> adj`, `peer -> b`) inside Linux
+        //    7.3.4 `unkernel` DAX XFS, append 64 KiB of unshared `0x22` to `adj`, fsync, and
+        //    cleanly unmount so boot #1 starts with a fresh `MountCowState` and clean XFS mount.
+        {
+            let mut seed_cfg = GoferVmConfig::new(kernel.clone(), lisafsd_bin.clone());
+            // Always use PID 1 `--init-xfs` mode for `--ficlone` seeding.
+            seed_cfg.initrd = None;
+            seed_cfg.wasm_cache = Some(cache_path.clone());
+            seed_cfg.init_ficlones =
+                vec![("src".to_owned(), "adj".to_owned()), ("peer".to_owned(), "b".to_owned())];
+            let seed_vm = GoferVm::start_external(vm_sock, cell_id, &seed_cfg).unwrap();
+
+            let backend = seed_vm.rpc_backend();
+            let sock_path = dir.path().join("gofer-reflink-seed.sock");
+            let listener = UnixListener::bind(&sock_path).unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_s = Arc::clone(&stop);
+            let srv = std::thread::spawn(move || {
+                serve_unix_listener(OwnedFd::from(listener), backend, stop_s).unwrap();
+            });
+
+            let mut client = UnixStream::connect(&sock_path).unwrap();
+            let (mid, body) = send_lisafs_sock(&mut client, MID_MOUNT, &[]);
+            assert_eq!(mid, MID_MOUNT);
+            let root_fd = MountResp::decode(&mut Cursor::new(&body)).unwrap().root.control_fd;
+            let adj_fd = lisafs_walk_open(&mut client, root_fd, b"adj", libc::O_RDWR as u32);
+            for page in 16u64..32 {
+                lisafs_pwrite_page(&mut client, adj_fd, page * 4096, 0x22);
+            }
+            let mut w = Writer::new();
+            w.fd_array(&[adj_fd]).unwrap();
+            let (mid, _) = send_lisafs_sock(&mut client, MID_FSYNC, w.as_slice());
+            assert_eq!(mid, MID_FSYNC);
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !cache_path.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            drop(client);
+            stop.store(true, Ordering::Release);
+            srv.join().unwrap();
+            seed_vm.stop().unwrap();
+        }
+
+        let mut vm_cfg = GoferVmConfig::new(kernel, lisafsd_bin);
+        vm_cfg.initrd = initrd;
+        vm_cfg.wasm_cache = Some(cache_path);
+
+        // 1. RW boot with real reflinked files: drive all CoW-fork + reconnect scenarios.
+        {
+            let gofer_vm = GoferVm::start_external(vm_sock, cell_id, &vm_cfg).unwrap();
+
+            // Connection 1: shared CoW + adjacent unshared speculative CoW + pre-FIEMAP mutation
+            // + sibling unlink.
+            {
+                let backend = gofer_vm.rpc_backend();
+                let backend_stats = Arc::clone(&backend);
+                let sock_path = dir.path().join("gofer-reflink-1.sock");
+                let listener = UnixListener::bind(&sock_path).unwrap();
+                let stop = Arc::new(AtomicBool::new(false));
+                let stop_s = Arc::clone(&stop);
+                let srv = std::thread::spawn(move || {
+                    serve_unix_listener(OwnedFd::from(listener), backend, stop_s).unwrap();
+                });
+
+                let mut client = UnixStream::connect(&sock_path).unwrap();
+                let (mid, body) = send_lisafs_sock(&mut client, MID_MOUNT, &[]);
+                assert_eq!(mid, MID_MOUNT);
+                let root_fd = MountResp::decode(&mut Cursor::new(&body)).unwrap().root.control_fd;
+
+                let src_fd = lisafs_walk_open(&mut client, root_fd, b"src", libc::O_RDONLY as u32);
+                let adj_fd = lisafs_walk_open(&mut client, root_fd, b"adj", libc::O_RDWR as u32);
+                let b_fd = lisafs_walk_open(&mut client, root_fd, b"b", libc::O_RDWR as u32);
+                let plain_fd =
+                    lisafs_walk_open(&mut client, root_fd, b"plain", libc::O_RDWR as u32);
+
+                // Scenario A: read shared block 0 and adjacent unshared block 16 via host bypass,
+                // then CoW-overwrite shared block 0.
+                assert!(lisafs_pread_page(&mut client, adj_fd, 0).iter().all(|&x| x == 0x11));
+                assert!(
+                    lisafs_pread_page(&mut client, adj_fd, 16 * 4096).iter().all(|&x| x == 0x22)
+                );
+                lisafs_pwrite_page(&mut client, adj_fd, 0, 0xAA);
+                assert!(
+                    lisafs_pread_page(&mut client, adj_fd, 0).iter().all(|&x| x == 0xAA),
+                    "shared CoW overwrite on adj block 0 must invalidate FIEMAP cache"
+                );
+                assert!(
+                    lisafs_pread_page(&mut client, src_fd, 0).iter().all(|&x| x == 0x11),
+                    "source file src must remain intact after adj CoW overwrite"
+                );
+
+                // Scenario B: overwrite adjacent UNSHARED block 16 (covered by speculative CoW
+                // fork after block 0 CoW write) and verify host bypass sees the remapped block.
+                lisafs_pwrite_page(&mut client, adj_fd, 16 * 4096, 0xBB);
+                assert!(
+                    lisafs_pread_page(&mut client, adj_fd, 16 * 4096).iter().all(|&x| x == 0xBB),
+                    "adjacent unshared block 16 remapped via XFS CoW fork must not read stale 0x22"
+                );
+
+                // Scenario C (part 1): write `b` block 0 BEFORE any FIEMAP fetch, then unlink
+                // `peer` so `b`'s remaining blocks drop refcount to 1 (FIEMAP_EXTENT_SHARED = 0).
+                lisafs_pwrite_page(&mut client, b_fd, 0, 0xCC);
+                let mut w = Writer::new();
+                w.u64(root_fd);
+                w.u32(0);
+                w.sized_bytes(b"peer").unwrap();
+                let (mid, _) = send_lisafs_sock(&mut client, MID_UNLINK_AT, w.as_slice());
+                assert_eq!(mid, MID_UNLINK_AT);
+
+                // Scenario D: pre-existing unshared `plain` read before mutation preserves cache.
+                assert!(lisafs_pread_page(&mut client, plain_fd, 0).iter().all(|&x| x == 0x44));
+                lisafs_pwrite_page(&mut client, plain_fd, 0, 0xEE);
+                assert!(lisafs_pread_page(&mut client, plain_fd, 0).iter().all(|&x| x == 0xEE));
+
+                let mut w = Writer::new();
+                w.fd_array(&[adj_fd, b_fd, plain_fd]).unwrap();
+                let (mid, _) = send_lisafs_sock(&mut client, MID_FSYNC, w.as_slice());
+                assert_eq!(mid, MID_FSYNC);
+
+                drop(client);
+                stop.store(true, Ordering::Release);
+                srv.join().unwrap();
+                let stats = backend_stats.last_fiemap_stats().expect("fiemap bypass enabled");
+                eprintln!("gofer_vm reflink E2E conn1 stats: {stats:?}");
+                assert!(stats.pread_bypass_hits >= 5, "expected host bypass hits, got {stats:?}");
+                assert_eq!(
+                    stats.pwrite_inplace_preserved, 1,
+                    "expected only proven-unshared `plain` overwrite to preserve cache (not `adj` or `b`), got {stats:?}"
+                );
+            }
+
+            // Connection 2 on the SAME live mount: shares `MountCowState` so `b` is still known
+            // unproven-mutated even though `peer` was unlinked and FIEMAP shows 0 shared flags.
+            {
+                let backend = gofer_vm.rpc_backend();
+                let backend_stats = Arc::clone(&backend);
+                let sock_path = dir.path().join("gofer-reflink-2.sock");
+                let listener = UnixListener::bind(&sock_path).unwrap();
+                let stop = Arc::new(AtomicBool::new(false));
+                let stop_s = Arc::clone(&stop);
+                let srv = std::thread::spawn(move || {
+                    serve_unix_listener(OwnedFd::from(listener), backend, stop_s).unwrap();
+                });
+
+                let mut client = UnixStream::connect(&sock_path).unwrap();
+                let (mid, body) = send_lisafs_sock(&mut client, MID_MOUNT, &[]);
+                assert_eq!(mid, MID_MOUNT);
+                let root_fd = MountResp::decode(&mut Cursor::new(&body)).unwrap().root.control_fd;
+                let b_fd = lisafs_walk_open(&mut client, root_fd, b"b", libc::O_RDWR as u32);
+
+                assert!(lisafs_pread_page(&mut client, b_fd, 4096).iter().all(|&x| x == 0x33));
+                lisafs_pwrite_page(&mut client, b_fd, 4096, 0xDD);
+                assert!(
+                    lisafs_pread_page(&mut client, b_fd, 4096).iter().all(|&x| x == 0xDD),
+                    "write to `b` block 1 after sibling unlink & reconnect must not read stale 0x33"
+                );
+
+                let mut w = Writer::new();
+                w.fd_array(&[b_fd]).unwrap();
+                let (mid, _) = send_lisafs_sock(&mut client, MID_FSYNC, w.as_slice());
+                assert_eq!(mid, MID_FSYNC);
+
+                drop(client);
+                stop.store(true, Ordering::Release);
+                srv.join().unwrap();
+                let stats = backend_stats.last_fiemap_stats().expect("fiemap bypass enabled");
+                eprintln!("gofer_vm reflink E2E conn2 stats: {stats:?}");
+                assert!(stats.pread_bypass_hits >= 2, "expected host bypass hits, got {stats:?}");
+                assert_eq!(
+                    stats.pwrite_inplace_preserved, 0,
+                    "unproven-mutated `b` must not preserve cache across reconnect, got {stats:?}"
+                );
+            }
+
+            gofer_vm.stop().unwrap();
+        }
+
+        // 2. Reopen read-only and verify every CoW write persisted on DAX XFS.
+        vm_cfg.read_only = true;
+        {
+            let gofer_vm = GoferVm::start_external(vm_sock, cell_id, &vm_cfg).unwrap();
+            let backend = gofer_vm.rpc_backend();
+            let backend_stats = Arc::clone(&backend);
+            let sock_path = dir.path().join("gofer-reflink-ro.sock");
+            let listener = UnixListener::bind(&sock_path).unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_s = Arc::clone(&stop);
+            let srv = std::thread::spawn(move || {
+                serve_unix_listener(OwnedFd::from(listener), backend, stop_s).unwrap();
+            });
+
+            let mut client = UnixStream::connect(&sock_path).unwrap();
+            let (mid, body) = send_lisafs_sock(&mut client, MID_MOUNT, &[]);
+            assert_eq!(mid, MID_MOUNT);
+            let root_fd = MountResp::decode(&mut Cursor::new(&body)).unwrap().root.control_fd;
+
+            let src_fd = lisafs_walk_open(&mut client, root_fd, b"src", libc::O_RDONLY as u32);
+            let adj_fd = lisafs_walk_open(&mut client, root_fd, b"adj", libc::O_RDONLY as u32);
+            let b_fd = lisafs_walk_open(&mut client, root_fd, b"b", libc::O_RDONLY as u32);
+            let plain_fd = lisafs_walk_open(&mut client, root_fd, b"plain", libc::O_RDONLY as u32);
+
+            assert!(lisafs_pread_page(&mut client, src_fd, 0).iter().all(|&x| x == 0x11));
+            assert!(lisafs_pread_page(&mut client, adj_fd, 0).iter().all(|&x| x == 0xAA));
+            assert!(lisafs_pread_page(&mut client, adj_fd, 4096).iter().all(|&x| x == 0x11));
+            assert!(lisafs_pread_page(&mut client, adj_fd, 16 * 4096).iter().all(|&x| x == 0xBB));
+            assert!(lisafs_pread_page(&mut client, adj_fd, 17 * 4096).iter().all(|&x| x == 0x22));
+            assert!(lisafs_pread_page(&mut client, b_fd, 0).iter().all(|&x| x == 0xCC));
+            assert!(lisafs_pread_page(&mut client, b_fd, 4096).iter().all(|&x| x == 0xDD));
+            assert!(lisafs_pread_page(&mut client, b_fd, 8192).iter().all(|&x| x == 0x33));
+            assert!(lisafs_pread_page(&mut client, plain_fd, 0).iter().all(|&x| x == 0xEE));
+
+            drop(client);
+            stop.store(true, Ordering::Release);
+            srv.join().unwrap();
+            let stats = backend_stats.last_fiemap_stats().expect("fiemap bypass enabled");
+            eprintln!("gofer_vm reflink E2E reopen stats: {stats:?}");
+            assert!(stats.pread_bypass_hits >= 9, "expected host bypass hits, got {stats:?}");
+            gofer_vm.stop().unwrap();
+        }
+    }
+
+    #[derive(Clone)]
+    struct MockShmRegion {
+        bytes: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl MockShmRegion {
+        fn new(size: usize) -> Self {
+            Self { bytes: Arc::new(Mutex::new(vec![0u8; size])) }
+        }
+    }
+
+    impl ShmBacking for MockShmRegion {
+        fn shm_read_slice(&self, _export_id: u32, offset: usize, dst: &mut [u8]) -> io::Result<()> {
+            let mem = self.bytes.lock().unwrap();
+            dst.copy_from_slice(&mem[offset..offset + dst.len()]);
+            Ok(())
+        }
+
+        fn shm_write_slice(&self, _export_id: u32, offset: usize, src: &[u8]) -> io::Result<()> {
+            let mut mem = self.bytes.lock().unwrap();
+            mem[offset..offset + src.len()].copy_from_slice(src);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn gofer_shm_pread_pwrite_roundtrip_bounds_and_quarantine() {
+        let slot_size = 64 * 1024usize;
+        let num_slots = 2u32;
+        let region = MockShmRegion::new(slot_size * num_slots as usize);
+        let pool = ShmSlotPool::new(region.clone(), 7, slot_size, num_slots).unwrap();
+
+        // Backing simulated file for guest PWRITE_SHM / PREAD_SHM.
+        let file_buf = Mutex::new(vec![0u8; 256 * 1024]);
+
+        // 1. Sub-threshold transfer (< 32 KiB) returns None so inline path handles it.
+        let mut small_w = Writer::with_capacity(64);
+        small_w.u64(0);
+        small_w.u64(1);
+        small_w.u32(4096);
+        small_w.bytes(&vec![0xAA; 4096]);
+        assert!(try_pwrite_shm_with(&pool, small_w.as_slice(), |_, _| unreachable!()).is_none());
+
+        // 2. Multi-slot PWrite (150 KiB across 3 x 64 KiB chunks) + PRead round-trip.
+        let payload: Vec<u8> =
+            (0..150 * 1024usize).map(|i| (i.wrapping_mul(37) & 0xFF) as u8).collect();
+        let mut pw_req = Writer::with_capacity(20 + payload.len());
+        pw_req.u64(1024);
+        pw_req.u64(42);
+        pw_req.u32(payload.len() as u32);
+        pw_req.bytes(&payload);
+
+        let mut pwrite_chunks = 0usize;
+        let (mid, body) = try_pwrite_shm_with(&pool, pw_req.as_slice(), |m, req_bytes| {
+            assert_eq!(m, MID_INTERNAL_PWRITE_SHM);
+            let req = ShmIoReq::decode(&mut Cursor::new(req_bytes)).unwrap();
+            assert_eq!(req.fd, 42);
+            pwrite_chunks += 1;
+            let slot_off = req.slot_idx as usize * slot_size;
+            let mem = region.bytes.lock().unwrap();
+            let mut file = file_buf.lock().unwrap();
+            let off = req.offset as usize;
+            let len = req.count as usize;
+            file[off..off + len].copy_from_slice(&mem[slot_off..slot_off + len]);
+            let mut w = Writer::with_capacity(8);
+            w.u64(u64::from(req.count));
+            Ok((MID_INTERNAL_PWRITE_SHM, w.into_vec()))
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(mid, MID_PWRITE);
+        assert_eq!(pwrite_chunks, 3);
+        assert_eq!(Cursor::new(&body).u64().unwrap(), payload.len() as u64);
+        assert_eq!(pool.live_slots(), 2);
+
+        // Multi-slot PRead + EOF truncation (request 200 KiB from 1024 when file has 256 KiB;
+        // return short read at 150 KiB).
+        let mut pr_req = Writer::with_capacity(24);
+        pr_req.u64(1024);
+        pr_req.u64(42);
+        pr_req.u32(200 * 1024);
+        pr_req.u32(0);
+        let eof_limit = 1024 + payload.len();
+        let (mid, body) =
+            try_pread_shm_with(&pool, 512 * 1024, pr_req.as_slice(), |m, req_bytes| {
+                assert_eq!(m, MID_INTERNAL_PREAD_SHM);
+                let req = ShmIoReq::decode(&mut Cursor::new(req_bytes)).unwrap();
+                let off = req.offset as usize;
+                let avail = eof_limit.saturating_sub(off).min(req.count as usize);
+                let slot_off = req.slot_idx as usize * slot_size;
+                let file = file_buf.lock().unwrap();
+                let mut mem = region.bytes.lock().unwrap();
+                mem[slot_off..slot_off + avail].copy_from_slice(&file[off..off + avail]);
+                let mut w = Writer::with_capacity(8);
+                w.u64(avail as u64);
+                Ok((MID_INTERNAL_PREAD_SHM, w.into_vec()))
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(mid, MID_PREAD);
+        let mut c = Cursor::new(&body);
+        assert_eq!(c.u64().unwrap(), payload.len() as u64);
+        assert_eq!(c.take(payload.len()).unwrap(), payload.as_slice());
+        assert_eq!(pool.live_slots(), 2);
+
+        // 3. Negotiated max_message_size enforcement: count exceeding negotiated limit (even though
+        //    under MAX_ALLOWED_MESSAGE_SIZE) returns None so inline path enforces ENOBUFS.
+        assert!(
+            try_pread_shm_with(&pool, 128 * 1024, pr_req.as_slice(), |_, _| unreachable!())
+                .is_none()
+        );
+
+        // 4. Hostile guest reply claiming got > chunk_len fails with EIO, while still releasing
+        //    the slot (guest sent a complete reply frame).
+        let err = try_pread_shm_with(&pool, 512 * 1024, pr_req.as_slice(), |_, _| {
+            let mut w = Writer::with_capacity(8);
+            w.u64((slot_size as u64) + 1);
+            Ok((MID_INTERNAL_PREAD_SHM, w.into_vec()))
+        })
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EIO));
+        assert_eq!(pool.live_slots(), 2);
+
+        // 5. Protocol MID_ERROR reply propagates and returns the slot to the free list.
+        let (mid, body) = try_pread_shm_with(&pool, 512 * 1024, pr_req.as_slice(), |_, _| {
+            let mut w = Writer::with_capacity(4);
+            ErrorResp { errno: libc::EBADF as u32 }.encode(&mut w);
+            Ok((MID_ERROR, w.into_vec()))
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(mid, MID_ERROR);
+        assert_eq!(ErrorResp::decode(&mut Cursor::new(&body)).unwrap().errno, libc::EBADF as u32);
+        assert_eq!(pool.live_slots(), 2);
+
+        // 6. Transport I/O error mid-RPC quarantines the slot so a stale guest worker cannot race.
+        let err = try_pread_shm_with(&pool, 512 * 1024, pr_req.as_slice(), |_, _| {
+            Err(io::Error::new(io::ErrorKind::ConnectionReset, "generation superseded"))
+        })
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
+        assert_eq!(pool.live_slots(), 1, "transport error must quarantine in-flight slot");
     }
 }

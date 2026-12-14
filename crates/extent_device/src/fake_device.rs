@@ -1230,6 +1230,7 @@ impl Device for FakeDevice {
         if self.atomic_commits {
             inner.discard_all(self.allocator.block_size());
         } else {
+            // The standalone fake-device crash harness runs outside the simulation.
             inner.discard_random(&mut rand::rng(), self.allocator.block_size());
         }
         Ok(())

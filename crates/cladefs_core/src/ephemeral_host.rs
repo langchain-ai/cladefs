@@ -70,6 +70,16 @@ pub struct Host {
     verify_calls: std::sync::atomic::AtomicU64,
 }
 
+/// Proof that an accepted cell's staged promotion belongs to this host and
+/// the journal records it as taken. Only the transfer can issue this proof.
+pub struct PromotionTransferred(Entry);
+
+impl PromotionTransferred {
+    pub fn into_entry(self) -> Entry {
+        self.0
+    }
+}
+
 /// Per-host state holding the opened ephemeral cells' directory (board 10962).
 pub struct State(Mutex<Option<Arc<Host>>>);
 
@@ -219,6 +229,104 @@ pub fn host_on(host_ctx: &crate::Host) -> Result<Arc<Host>, crate::Errno> {
 
 const CELLS: &str = "cells";
 const ACCEPTED: &str = "accepted";
+/// Exclusive ownership of the daemon's reader incarnation. It is separate
+/// from the incarnation used by durable ephemeral cells, which survive restart.
+pub struct Readers {
+    pub incarnation: u64,
+    path: Option<PathBuf>,
+    primary: Option<u64>,
+    _lock: Option<aio::Flock>,
+}
+
+impl Host {
+    pub fn readers_dir(&self) -> PathBuf {
+        self.dir.join("readers")
+    }
+}
+
+impl Readers {
+    pub async fn open(
+        dir: Option<PathBuf>,
+        bucket: &bucket_cell::object_bucket::RoutedBucket,
+        primary: Option<u64>,
+    ) -> Result<Self, Error> {
+        let mut readers = Self::locked(dir, primary).await?;
+        readers.replace(bucket).await?;
+        Ok(readers)
+    }
+
+    async fn locked(dir: Option<PathBuf>, primary: Option<u64>) -> Result<Self, Error> {
+        let (path, lock, old) = if let Some(dir) = dir {
+            aio::create_dir_all_durably(&dir).await?;
+            let lock = aio::Flock::try_lock(aio::File::open(&dir).await?).await?;
+            let path = dir.join(INCARNATION);
+            let old = read_bounded::<u64>(&path, MAX_FIXED_RECORD_BYTES).await?;
+            if old.is_some_and(|v| v % 2 == 0 || Some(v) == primary) {
+                bail!("invalid previous reader incarnation in {}", path.display());
+            }
+            (Some(path), Some(lock), old)
+        } else {
+            // With no persistent identity a lost host needs operator retirement.
+            (None, None, None)
+        };
+        Ok(Self { incarnation: old.unwrap_or(0), path, primary, _lock: lock })
+    }
+
+    /// Retire a journal on a disk used by a previous boot. It can safely
+    /// reappear after a crash during unlink, since retirement is idempotent.
+    pub async fn retire_at(
+        dir: &Path,
+        bucket: &bucket_cell::object_bucket::RoutedBucket,
+        primary: Option<u64>,
+    ) -> Result<(), Error> {
+        let old = Self::locked(Some(dir.to_owned()), primary).await?;
+        if old.incarnation != 0 {
+            old.retire(bucket).await?;
+            aio::remove_file(dir.join(INCARNATION)).await?;
+            aio::sync_dir(dir).await?;
+        }
+        Ok(())
+    }
+
+    async fn retire(&self, bucket: &bucket_cell::object_bucket::RoutedBucket) -> Result<(), Error> {
+        let old = self.incarnation;
+        if old != 0 {
+            let buckets = bucket.ephemeral_buckets().await?;
+            loop {
+                let done = bucket_cell::lifecycle::decommission(bucket, &buckets, old, 256).await?;
+                if done.left == 0 {
+                    break;
+                }
+                if done.retired == 0 {
+                    bail!("reader retirement made no progress");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Exclusive ownership is required, including all outstanding publications
+    /// and releases. Keep the directory locked while replacing the durable ID.
+    pub async fn replace(
+        &mut self,
+        bucket: &bucket_cell::object_bucket::RoutedBucket,
+    ) -> Result<(), Error> {
+        self.retire(bucket).await?;
+        let old = self.incarnation;
+        let next = loop {
+            let id = node_local::sim_random_u64().unwrap_or_else(rand::random) | 1;
+            if Some(id) != self.primary && id != old {
+                break id;
+            }
+        };
+        if let Some(path) = &self.path {
+            write_durably(path, &encode_bounded(&next, MAX_FIXED_RECORD_BYTES)?).await?;
+        }
+        self.incarnation = next;
+        Ok(())
+    }
+}
+
 const INCARNATION: &str = "incarnation";
 
 impl Host {
@@ -243,6 +351,26 @@ impl Host {
             &encode_bounded(entry, MAX_ENTRY_RECORD_BYTES)?,
         )
         .await
+    }
+
+    /// Finish a verified acceptance, including at boot (board 17160). Keep
+    /// Receiving durable until transfer succeeds. Otherwise a bucket failure
+    /// followed by a crash would leave nothing for recovery to retry.
+    pub async fn take_accepted(&self, mut entry: Entry) -> Result<PromotionTransferred, Error> {
+        let host = self.host.upgrade().context("ephemeral host context dropped")?;
+        let bucket = crate::host_cell::bucket_loaded_on(&host, &entry.bucket).await?;
+        fail::fail_point!("ephemeral_host::transfer_promotion", |_| {
+            Err(anyhow::anyhow!("transferring promotion: injected bucket failure"))
+        });
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            bucket_cell::lifecycle::transfer_promotion(&*bucket, entry.child, self.incarnation),
+        )
+        .await
+        .context("transferring staged promotion timed out")??;
+        entry.migrating = None;
+        self.note(&entry).await?;
+        Ok(PromotionTransferred(entry))
     }
 
     /// Forgets `child`, its reference gone: durably, so that no crash brings its entry back
@@ -542,8 +670,7 @@ impl Host {
         if accepted {
             let reason = self.verify_held(&entry).await?;
             if reason.is_none() {
-                let taken = Entry { migrating: None, ..entry };
-                self.note(&taken).await?;
+                self.take_accepted(entry).await?;
                 return Ok(false);
             }
             // Only retire an accepted `Receiving` entry if the cell on disk was genuinely
@@ -1581,9 +1708,11 @@ async fn read_bounded<T: DeserializeOwned>(
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 fn parse_header_version(found: &[u8]) -> Result<u32, Error> {
     let version = std::str::from_utf8(found)
+        // Only numeric staging names participate in this scan.
         .ok()
         .and_then(|line| line.strip_prefix(HEADER))
         .filter(|digits| !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()))
+        // Only numeric staging names participate in this scan.
         .and_then(|digits| digits.parse::<u32>().ok());
     let Some(version) = version else {
         let found = String::from_utf8_lossy(found).chars().take(64).collect();
@@ -1661,6 +1790,9 @@ async fn write_staged_durably(staged: &Path, path: &Path, bytes: &[u8]) -> Resul
     let Some(parent) = path.parent() else { bail!("{} has no directory", path.display()) };
     // An acceptance renamed into place, its directory not synced: a power cut may lose it, so a
     // migration's target writes it again before it notes the cell taken (board 10705).
+    fail::fail_point!("ephemeral_host::entry_renamed", parent.ends_with(CELLS), |_| {
+        Err(anyhow::anyhow!("syncing {}: failpoint entry_renamed", parent.display()))
+    });
     fail::fail_point!("ephemeral_host::accepted_renamed", parent.ends_with(ACCEPTED), |_| {
         Err(anyhow::anyhow!("syncing {}: failpoint accepted_renamed", parent.display()))
     });

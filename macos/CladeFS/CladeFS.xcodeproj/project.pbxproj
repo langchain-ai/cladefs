@@ -1,0 +1,375 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		AA0000010000000000000001 /* CladeFSApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000010000000000000001 /* CladeFSApp.swift */; };
+		AA0000020000000000000001 /* CladeFSExtension.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000020000000000000001 /* CladeFSExtension.swift */; };
+		AA0000030000000000000001 /* CladeFSVolume.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000030000000000000001 /* CladeFSVolume.swift */; };
+		AA0000040000000000000001 /* CladeFSExtension.appex in Embed ExtensionKit Extensions */ = {isa = PBXBuildFile; fileRef = BB0000050000000000000001 /* CladeFSExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		AA0000050000000000000001 /* libcladefs_fskit.dylib in Frameworks */ = {isa = PBXBuildFile; fileRef = BB0000060000000000000001 /* libcladefs_fskit.dylib */; };
+		AA0000060000000000000001 /* libcladefs_fskit.dylib in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = BB0000060000000000000001 /* libcladefs_fskit.dylib */; settings = {ATTRIBUTES = (CodeSignOnCopy, ); }; };
+		AA0000070000000000000001 /* unkernel.wasm in Resources */ = {isa = PBXBuildFile; fileRef = BB0000070000000000000001 /* unkernel.wasm */; };
+		AA0000080000000000000001 /* cladefs-lisafsd in Resources */ = {isa = PBXBuildFile; fileRef = BB0000080000000000000001 /* cladefs-lisafsd */; };
+		AA0000090000000000000001 /* AppIcon.icns in Resources */ = {isa = PBXBuildFile; fileRef = BB0000090000000000000001 /* AppIcon.icns */; };
+		AA0000120000000000000001 /* libcladefs_fskit.dylib in Frameworks */ = {isa = PBXBuildFile; fileRef = BB0000060000000000000001 /* libcladefs_fskit.dylib */; };
+		AA0000130000000000000001 /* BucketSetup.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000130000000000000001; };
+		AA0000160000000000000001 /* DiskImage.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000160000000000000001; };
+		AA0000170000000000000001 /* GuestTools.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000170000000000000001; };
+		AC0000170000000000000001 /* GuestTools.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000170000000000000001; };
+		AA0000180000000000000001 /* GuestCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000180000000000000001; };
+		AC0000180000000000000001 /* GuestCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000180000000000000001; };
+		AA0000150000000000000001 /* SetupTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000150000000000000001; };
+		AA0000140000000000000001 /* cladefs-setup in Helpers */ = {isa = PBXBuildFile; fileRef = BB0000140000000000000001; settings = {ATTRIBUTES = (CodeSignOnCopy, ); }; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		CC0000010000000000000001 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = PP0000010000000000000001 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = TT0000020000000000000001;
+			remoteInfo = CladeFSExtension;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		DD0000010000000000000001 /* Embed ExtensionKit Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "$(EXTENSIONS_FOLDER_PATH)";
+			dstSubfolderSpec = 16;
+			files = (
+				AA0000040000000000000001 /* CladeFSExtension.appex in Embed ExtensionKit Extensions */,
+			);
+			name = "Embed ExtensionKit Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		DD0000020000000000000001 /* Embed Frameworks */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 10;
+			files = (
+				AA0000060000000000000001 /* libcladefs_fskit.dylib in Embed Frameworks */,
+			);
+			name = "Embed Frameworks";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		DD0000030000000000000001 /* Embed Helpers */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 6;
+			files = (AA0000140000000000000001 /* cladefs-setup in Helpers */, );
+			name = "Embed Helpers";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
+/* Begin PBXFileReference section */
+		BB0000010000000000000001 /* CladeFSApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/CladeFSApp.swift; sourceTree = "<group>"; };
+		BB0000020000000000000001 /* CladeFSExtension.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Extension/CladeFSExtension.swift; sourceTree = "<group>"; };
+		BB0000030000000000000001 /* CladeFSVolume.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Extension/CladeFSVolume.swift; sourceTree = "<group>"; };
+		BB0000040000000000000001 /* CladeFS.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = CladeFS.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		BB0000050000000000000001 /* CladeFSExtension.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.extensionkit-extension"; includeInIndex = 0; path = CladeFSExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		BB0000060000000000000001 /* libcladefs_fskit.dylib */ = {isa = PBXFileReference; lastKnownFileType = "compiled.mach-o.dylib"; path = staged/libcladefs_fskit.dylib; sourceTree = "<group>"; };
+		BB0000070000000000000001 /* unkernel.wasm */ = {isa = PBXFileReference; lastKnownFileType = file; path = staged/unkernel.wasm; sourceTree = "<group>"; };
+		BB0000080000000000000001 /* cladefs-lisafsd */ = {isa = PBXFileReference; lastKnownFileType = file; path = staged/cladefs-lisafsd; sourceTree = "<group>"; };
+		BB0000090000000000000001 /* AppIcon.icns */ = {isa = PBXFileReference; lastKnownFileType = image.icns; path = App/AppIcon.icns; sourceTree = "<group>"; };
+		BB0000130000000000000001 /* BucketSetup.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/BucketSetup.swift; sourceTree = "<group>"; };
+		BB0000160000000000000001 /* DiskImage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/DiskImage.swift; sourceTree = "<group>"; };
+		BB0000170000000000000001 /* GuestTools.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GuestTools.swift; sourceTree = "<group>"; };
+		BB0000180000000000000001 /* GuestCatalog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GuestCatalog.swift; sourceTree = "<group>"; };
+		BB0000150000000000000001 /* SetupTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Tests/SetupTests.swift; sourceTree = "<group>"; };
+		BB0000140000000000000001 /* cladefs-setup */ = {isa = PBXFileReference; lastKnownFileType = "compiled.mach-o.executable"; path = staged/cladefs-setup; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		FF0000010000000000000001 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				AA0000120000000000000001 /* libcladefs_fskit.dylib in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		FF0000020000000000000001 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				AA0000050000000000000001 /* libcladefs_fskit.dylib in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		GG0000010000000000000001 = {
+			isa = PBXGroup;
+			children = (
+				BB0000010000000000000001 /* CladeFSApp.swift */,
+				BB0000130000000000000001 /* BucketSetup.swift */,
+				BB0000160000000000000001 /* DiskImage.swift */,
+				BB0000170000000000000001 /* GuestTools.swift */,
+				BB0000180000000000000001 /* GuestCatalog.swift */,
+				BB0000150000000000000001 /* SetupTests.swift */,
+				BB0000140000000000000001 /* cladefs-setup */,
+				BB0000020000000000000001 /* CladeFSExtension.swift */,
+				BB0000030000000000000001 /* CladeFSVolume.swift */,
+				BB0000060000000000000001 /* libcladefs_fskit.dylib */,
+				BB0000070000000000000001 /* unkernel.wasm */,
+				BB0000080000000000000001 /* cladefs-lisafsd */,
+				BB0000090000000000000001 /* AppIcon.icns */,
+				GG0000020000000000000001 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		GG0000020000000000000001 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				BB0000040000000000000001 /* CladeFS.app */,
+				BB0000050000000000000001 /* CladeFSExtension.appex */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		TT0000010000000000000001 /* CladeFS */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = CL0000020000000000000001 /* Build configuration list for PBXNativeTarget "CladeFS" */;
+			buildPhases = (
+				SS0000010000000000000001 /* Sources */,
+				FF0000010000000000000001 /* Frameworks */,
+				RR0000020000000000000001 /* App Resources */,
+				DD0000020000000000000001 /* Embed Frameworks */,
+				DD0000030000000000000001 /* Embed Helpers */,
+				DD0000010000000000000001 /* Embed ExtensionKit Extensions */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				TD0000010000000000000001 /* PBXTargetDependency */,
+			);
+			name = CladeFS;
+			productName = CladeFS;
+			productReference = BB0000040000000000000001 /* CladeFS.app */;
+			productType = "com.apple.product-type.application";
+		};
+		TT0000020000000000000001 /* CladeFSExtension */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = CL0000030000000000000001 /* Build configuration list for PBXNativeTarget "CladeFSExtension" */;
+			buildPhases = (
+				SS0000020000000000000001 /* Sources */,
+				RR0000010000000000000001 /* Resources */,
+				FF0000020000000000000001 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = CladeFSExtension;
+			productName = CladeFSExtension;
+			productReference = BB0000050000000000000001 /* CladeFSExtension.appex */;
+			productType = "com.apple.product-type.extensionkit-extension";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		PP0000010000000000000001 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 2700;
+				LastUpgradeCheck = 2700;
+				TargetAttributes = {
+					TT0000010000000000000001 = {
+						DevelopmentTeam = D9G32AG3E5;
+						ProvisioningStyle = Automatic;
+					};
+					TT0000020000000000000001 = {
+						DevelopmentTeam = D9G32AG3E5;
+						ProvisioningStyle = Automatic;
+					};
+				};
+			};
+			buildConfigurationList = CL0000010000000000000001 /* Build configuration list for PBXProject "CladeFS" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+			);
+			mainGroup = GG0000010000000000000001;
+			productRefGroup = GG0000020000000000000001 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				TT0000010000000000000001 /* CladeFS */,
+				TT0000020000000000000001 /* CladeFSExtension */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		RR0000010000000000000001 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				AA0000070000000000000001 /* unkernel.wasm in Resources */,
+				AA0000080000000000000001 /* cladefs-lisafsd in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		RR0000020000000000000001 /* App Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				AA0000090000000000000001 /* AppIcon.icns in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		SS0000010000000000000001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				AA0000010000000000000001 /* CladeFSApp.swift in Sources */,
+				AA0000130000000000000001 /* BucketSetup.swift in Sources */,
+				AA0000160000000000000001 /* DiskImage.swift in Sources */,
+				AA0000170000000000000001 /* GuestTools.swift in Sources */,
+				AA0000180000000000000001 /* GuestCatalog.swift in Sources */,
+				AA0000150000000000000001 /* SetupTests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		SS0000020000000000000001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				AA0000020000000000000001 /* CladeFSExtension.swift in Sources */,
+				AC0000170000000000000001 /* GuestTools.swift in Sources */,
+				AC0000180000000000000001 /* GuestCatalog.swift in Sources */,
+				AA0000030000000000000001 /* CladeFSVolume.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		TD0000010000000000000001 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = TT0000020000000000000001 /* CladeFSExtension */;
+			targetProxy = CC0000010000000000000001 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		BC0000010000000000000001 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ARCHS = arm64;
+				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = D9G32AG3E5;
+				ENABLE_HARDENED_RUNTIME = YES;
+				MACOSX_DEPLOYMENT_TARGET = 26.0;
+				SDKROOT = macosx;
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+		BC0000020000000000000001 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = App/CladeFS.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = D9G32AG3E5;
+				ENABLE_APP_SANDBOX = NO;
+				ENABLE_HARDENED_RUNTIME = YES;
+				HEADER_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/../../crates/cladefs_fskit/include",
+				);
+				INFOPLIST_FILE = App/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				LIBRARY_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/staged",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.semistrict.cladefs;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_OBJC_BRIDGING_HEADER = Extension/Bridging-Header.h;
+			};
+			name = Release;
+		};
+		BC0000030000000000000001 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = Extension/CladeFSExtension.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = D9G32AG3E5;
+				ENABLE_APP_SANDBOX = YES;
+				ENABLE_HARDENED_RUNTIME = YES;
+				HEADER_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/../../crates/cladefs_fskit/include",
+				);
+				INFOPLIST_FILE = Extension/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../../../../Frameworks",
+				);
+				LIBRARY_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/staged",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.semistrict.cladefs.filesystem;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SWIFT_OBJC_BRIDGING_HEADER = Extension/Bridging-Header.h;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		CL0000010000000000000001 /* Build configuration list for PBXProject "CladeFS" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				BC0000010000000000000001 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		CL0000020000000000000001 /* Build configuration list for PBXNativeTarget "CladeFS" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				BC0000020000000000000001 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		CL0000030000000000000001 /* Build configuration list for PBXNativeTarget "CladeFSExtension" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				BC0000030000000000000001 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = PP0000010000000000000001 /* Project object */;
+}

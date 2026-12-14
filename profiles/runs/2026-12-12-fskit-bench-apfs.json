@@ -1,0 +1,347 @@
+{
+  "schema_version": 1,
+  "id": "2026-12-12-fskit-bench-apfs",
+  "recorded_at": "2026-12-12T12:17:00Z",
+  "kind": "benchmark",
+  "title": "macOS APFS native baseline (fio + metadata + PostgreSQL 17 pgbench)",
+  "tags": [
+    "fskit",
+    "baseline",
+    "apfs",
+    "fio",
+    "pgbench",
+    "macos"
+  ],
+  "source": {
+    "commit": "060052b79dcfca3d269e6263f2c356f2ffb2ab5e",
+    "branch": "t3/ext4-online-resize-benchmarks",
+    "dirty": false,
+    "baseline_id": null
+  },
+  "environment": {
+    "host": "ramons-macbook-pro",
+    "arch": "arm64",
+    "os": "macos-27.2.1",
+    "kernel": "Darwin 27.2.0 (arm64)",
+    "cpu_model": "Apple M5 Pro",
+    "cpus": 15,
+    "isolated_bench": false,
+    "filesystem": "apfs",
+    "build_config": "macos-native"
+  },
+  "command": "python3 macos/CladeFS/scripts/bench-fskit.py apfs_native /tmp/cladefs-bench-apfs",
+  "cases": [
+    {
+      "suite": "fio",
+      "name": "seq-write-1m",
+      "parameters": {
+        "bs": "1M",
+        "size": "256M",
+        "end_fsync": true
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 3710.14,
+          "unit": "MiB/s",
+          "direction": "higher_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "fio",
+      "name": "seq-read-1m",
+      "parameters": {
+        "bs": "1M",
+        "size": "256M"
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 9481.48,
+          "unit": "MiB/s",
+          "direction": "higher_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "fio",
+      "name": "rand-read-4k",
+      "parameters": {
+        "bs": "4k",
+        "size": "256M",
+        "runtime_s": 6,
+        "qd": 1
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 47798.3,
+          "unit": "ops/s",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "latency_mean",
+          "value": 20.75,
+          "unit": "us",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "fio",
+      "name": "rand-write-4k",
+      "parameters": {
+        "bs": "4k",
+        "size": "256M",
+        "runtime_s": 6,
+        "qd": 1,
+        "end_fsync": true
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 44040.3,
+          "unit": "ops/s",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "latency_mean",
+          "value": 21.96,
+          "unit": "us",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "fio",
+      "name": "sync-write-4k",
+      "parameters": {
+        "bs": "4k",
+        "size": "64M",
+        "runtime_s": 6,
+        "qd": 1,
+        "fsync": 1
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 253.5,
+          "unit": "ops/s",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "latency_mean",
+          "value": 3779.94,
+          "unit": "us",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "latency_p99",
+          "value": 6848.51,
+          "unit": "us",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "metadata",
+      "name": "create-2k-1k",
+      "parameters": {
+        "dirs": 20,
+        "files_per_dir": 100,
+        "file_bytes": 1024
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 16000.2,
+          "unit": "ops/s",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "elapsed",
+          "value": 125.0,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "metadata",
+      "name": "stat-2k",
+      "parameters": {
+        "files": 2000
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 574492.6,
+          "unit": "ops/s",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "elapsed",
+          "value": 3.5,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "metadata",
+      "name": "readdir-20-dirs",
+      "parameters": {
+        "dirs": 20,
+        "files_per_dir": 100
+      },
+      "metrics": [
+        {
+          "name": "elapsed",
+          "value": 0.8,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "metadata",
+      "name": "read-2k-1k",
+      "parameters": {
+        "files": 2000,
+        "file_bytes": 1024
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 100875.9,
+          "unit": "ops/s",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "elapsed",
+          "value": 19.8,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "metadata",
+      "name": "unlink-2k",
+      "parameters": {
+        "files": 2000
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 35071.1,
+          "unit": "ops/s",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "elapsed",
+          "value": 57.0,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "pgbench",
+      "name": "init",
+      "parameters": {
+        "scale": 10,
+        "shared_buffers": "128MB",
+        "fsync": true,
+        "synchronous_commit": true
+      },
+      "metrics": [
+        {
+          "name": "elapsed",
+          "value": 0.63,
+          "unit": "s",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "pgbench",
+      "name": "tpcb-1c",
+      "parameters": {
+        "scale": 10,
+        "clients": 1,
+        "threads": 1,
+        "duration_s": 12,
+        "fsync": true,
+        "synchronous_commit": true
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 9283.7,
+          "unit": "ops/s",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "latency_mean",
+          "value": 0.108,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "pgbench",
+      "name": "tpcb-4c",
+      "parameters": {
+        "scale": 10,
+        "clients": 4,
+        "threads": 4,
+        "duration_s": 12,
+        "fsync": true,
+        "synchronous_commit": true
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 23093.9,
+          "unit": "ops/s",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "latency_mean",
+          "value": 0.173,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "pgbench",
+      "name": "select-4c",
+      "parameters": {
+        "scale": 10,
+        "clients": 4,
+        "threads": 4,
+        "duration_s": 12,
+        "select_only": true
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 178119.6,
+          "unit": "ops/s",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "latency_mean",
+          "value": 0.022,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        }
+      ]
+    }
+  ],
+  "notes": "Native macOS APFS baseline on Apple M5 Pro (Homebrew fio + postgresql@17)."
+}

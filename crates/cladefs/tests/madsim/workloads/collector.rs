@@ -132,7 +132,8 @@ pub(crate) fn during(round: &Round<'_>) -> Vec<madsim::task::JoinHandle<()>> {
         let n = round.round;
         tasks.push(madsim::task::spawn(async move {
             madsim::time::sleep(dies_after).await;
-            node_local::kill(id).await;
+            // Collector nodes never call `exit_and_restart` and lose no disk after kill.
+            let _ = node_local::kill(id).await;
             log::info!("round {n}: its collector killed after {dies_after:?}");
         }));
     }
@@ -199,6 +200,10 @@ pub(crate) async fn healed(healed: &Healed<'_>) -> Result<(), String> {
     }
     let node = collector_node(healed.bucket, HEALED_AT);
     let bucket = healed.bucket.clone();
+    if quiesced && !healed.profile.kept.ephemeral {
+        let fenced = bucket.clone();
+        node.spawn(async move { crate::retire_fenced_readers(&fenced).await }).await.unwrap()?;
+    }
     let sweeping =
         async move { bucket_cell::testing::collect_until_quiet(&*bucket).await.map(drop) };
     let swept = node.spawn(sweeping).await.unwrap();

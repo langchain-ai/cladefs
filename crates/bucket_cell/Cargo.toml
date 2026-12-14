@@ -14,6 +14,10 @@ required-features = ["full"]
 name = "cladefs-gc-fill"
 required-features = ["full"]
 
+[[test]]
+name = "gc_explain"
+required-features = ["full"]
+
 [dependencies]
 formats.workspace = true
 cladefs_config = { workspace = true, optional = true }

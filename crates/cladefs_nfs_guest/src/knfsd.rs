@@ -295,12 +295,14 @@ impl RpcChannel {
                             },
                         );
                         for resp in replies.drain(..) {
+                            // Stop servicing this upcall on channel failure. The kernel can retry.
                             let _ = self.write_entry(&resp);
                         }
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                // Stop servicing this upcall on channel failure. The kernel can retry.
                 Err(_) => break,
             }
         }
@@ -354,12 +356,12 @@ pub fn run(cfg: &Config, stop: Arc<AtomicBool>) -> io::Result<()> {
     // `CONFIG_NFSD_LEGACY_CLIENT_TRACKING=y` can track clients. Check whether prior client
     // recovery entries already exist before deciding whether to lift the NFSv4 grace period.
     let v4recovery_dir = Path::new("/var/lib/nfs/v4recovery");
-    let _ = fs::create_dir_all(v4recovery_dir);
-    let has_prior_clients =
-        fs::read_dir(v4recovery_dir).ok().is_some_and(|mut entries| entries.next().is_some());
+    fs::create_dir_all(v4recovery_dir)?;
+    let has_prior_clients = fs::read_dir(v4recovery_dir)?.next().transpose()?.is_some();
 
     // Ensure a clean starting state before changing versions/ports (best-effort on cold boot).
     let _ = write_proc_file(&cfg.nfsd_proc_dir.join("threads"), "0\n");
+    // Optional kernel tuning. Required channel setup is checked separately.
     let _ = flush_caches(&cfg.rpc_proc_dir);
 
     // Enable NFSv4.0 (`+4`, for macOS mount_nfs) + NFSv4.1 + NFSv4.2 (Linux mount -t nfs4);
@@ -371,6 +373,7 @@ pub fn run(cfg: &Config, stop: Arc<AtomicBool>) -> io::Result<()> {
         &cfg.nfsd_proc_dir.join("max_block_size"),
         &format!("{MAX_BLOCK_SIZE_BYTES}\n"),
     );
+    // Optional kernel tuning. Required channel setup is checked separately.
     let _ = write_proc_file(Path::new("/sys/module/nfsd/parameters/nfs4_disable_idmapping"), "Y\n");
 
     // Open and pre-seed the three sunrpc cache channels BEFORE starting nfsd threads.
@@ -395,6 +398,7 @@ pub fn run(cfg: &Config, stop: Arc<AtomicBool>) -> io::Result<()> {
     if let Err(err) =
         write_proc_file(&cfg.nfsd_proc_dir.join("threads"), &format!("{}\n", cfg.threads))
     {
+        // Already failing. Preserve the first error during shutdown.
         let _ = shutdown_knfsd(cfg);
         return Err(err);
     }
@@ -442,6 +446,7 @@ pub fn run(cfg: &Config, stop: Arc<AtomicBool>) -> io::Result<()> {
             if err.kind() == io::ErrorKind::Interrupted {
                 continue;
             }
+            // Already failing. Preserve the first error during shutdown.
             let _ = shutdown_knfsd(cfg);
             return Err(err);
         }
@@ -454,6 +459,7 @@ pub fn run(cfg: &Config, stop: Arc<AtomicBool>) -> io::Result<()> {
             }
         }
         if last_refresh.elapsed() >= refresh_interval {
+            // Periodic refresh retries on the next pass. Initial seeding is mandatory.
             let _ = seed_all(&mut channels, &policy, now);
             last_refresh = Instant::now();
         }

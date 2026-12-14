@@ -93,6 +93,22 @@ class XfsImageTests(unittest.TestCase):
                 mode, _ = xfs_image._xfs_db_stat(xfs_db, out, "/tmp")
                 self.assertEqual(mode, stat.S_IFDIR | 0o1777)
 
+                # Verify modern reflink=1 default (XFS_SB_FEAT_RO_COMPAT_REFLINK = 0x4)
+                # and metadir=0 (XFS_SB_FEAT_INCOMPAT_METADIR = 0x100).
+                import re
+                import subprocess
+
+                sb = subprocess.run(
+                    [xfs_db, "-r", "-c", "sb 0", "-c", "print features_ro_compat features_incompat", str(out)],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                ro_compat = int(re.search(r"features_ro_compat\s*=\s*(0x[0-9a-fA-F]+)", sb.stdout).group(1), 16)
+                incompat = int(re.search(r"features_incompat\s*=\s*(0x[0-9a-fA-F]+)", sb.stdout).group(1), 16)
+                self.assertNotEqual(ro_compat & 0x4, 0, f"expected reflink=1 in features_ro_compat=0x{ro_compat:x}")
+                self.assertEqual(incompat & 0x100, 0, f"expected metadir=0 in features_incompat=0x{incompat:x}")
+
     def test_verify_traverses_merged_usr_sbin_symlink(self):
         """Hotbed review 305 #1777: merged-/usr `/sbin -> usr/sbin` must resolve cleanly."""
         with tempfile.TemporaryDirectory() as td:

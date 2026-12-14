@@ -817,6 +817,7 @@ fn cgroup_max_and_room(dir: &std::path::Path) -> std::io::Result<Option<(u64, u6
     else {
         return Ok(None);
     };
+    // Reject an invalid limit in the else branch.
     let Some(max) = max_raw.trim().parse::<u64>().ok() else {
         return Ok(None);
     };

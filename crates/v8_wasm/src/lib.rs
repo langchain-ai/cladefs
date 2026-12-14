@@ -1075,6 +1075,7 @@ impl Imports {
                         write_c_err(err_buf, err_cap, &msg);
                         1
                     }
+                    // Convert panic to an FFI failure without unwinding across the boundary.
                     Err(_) => {
                         write_c_err(err_buf, err_cap, "Rust host callback panicked");
                         1
@@ -1154,6 +1155,7 @@ impl Imports {
                         write_c_err(err_buf, err_cap, &msg);
                         1
                     }
+                    // Convert panic to an FFI failure without unwinding across the boundary.
                     Err(_) => {
                         write_c_err(err_buf, err_cap, "Rust suspending host callback panicked");
                         1
@@ -1314,6 +1316,7 @@ impl WasmInstance {
                 err_msg: *const c_char,
                 err_len: usize,
             ) {
+                // Contain a second panic during FFI cleanup.
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     // SAFETY: `ctx` is a `Box<Option<BoxedDoneHandler>>` invoked at most once.
                     let slot = unsafe { &mut *ctx.cast::<Option<BoxedDoneHandler>>() };

@@ -293,6 +293,9 @@ impl Tally {
 /// so that what it held leaves the disk.
 pub trait Urge: Send + Sync {
     fn urge(&self);
+    /// Called when the disk transitions out of pressure (`true -> false`) so writers parked on
+    /// disk pressure wake immediately without waiting for an upload acknowledgement (board 17272).
+    fn relieved(&self) {}
 }
 
 /// How a disk is sampled: a host's filesystem through a descriptor of a directory of it, or a
@@ -323,6 +326,9 @@ pub struct HostDisk {
     /// cache packs, and queued cache fills) so the disk governor and CAS never double-spend the
     /// same allowance (board 15951, review 570 #3661).
     pub cas_pinned: Count,
+    /// Pre-extended bytes allocated by POSIX WAL volumes residing on this disk's filesystem
+    /// (board 16996), refreshed on each disk governor tick.
+    pub wal: Count,
     /// What the governor allows the daemon to keep on it, cells and part cache together:
     /// `u64::MAX` while no governor looks at it.
     allowance: AtomicU64,
@@ -430,6 +436,7 @@ impl HostDisk {
             dirty: Count::default(),
             cas: Count::default(),
             cas_pinned: Count::default(),
+            wal: Count::default(),
             allowance: AtomicU64::new(u64::MAX),
             headroom: AtomicU64::new(0),
             pressure: AtomicBool::new(false),
@@ -512,9 +519,14 @@ impl HostDisk {
         }
     }
 
-    /// What the daemon keeps on it: its cells', its part cache's, and its CAS packs'.
+    /// What the daemon keeps on it: its cells', its part cache's, its CAS packs', and its POSIX
+    /// WAL segments'.
     pub fn held(&self) -> u64 {
-        self.cells.bytes().saturating_add(self.cache.get()).saturating_add(self.cas.get())
+        self.cells
+            .bytes()
+            .saturating_add(self.cache.get())
+            .saturating_add(self.cas.get())
+            .saturating_add(self.wal.get())
     }
 
     /// What the governor allows the daemon to keep on it: `u64::MAX` while none looks at it.
@@ -529,7 +541,7 @@ impl HostDisk {
 
     /// Whether it is under pressure, as the governor last said.
     pub fn under_pressure(&self) -> bool {
-        self.pressure.load(Ordering::Relaxed)
+        self.pressure.load(Ordering::Acquire)
     }
 
     /// Has it urge `urged` as it comes under pressure, while `urged` lives.
@@ -558,11 +570,19 @@ impl HostDisk {
     }
 
     /// The governor's look at it: what it allows, the headroom it leaves, and whether it is under
-    /// pressure.
+    /// pressure. Notifies registered uploaders when pressure clears (`true -> false`) so
+    /// lag-waiting writers wake even during a bucket outage (board 17272).
     pub fn govern(&self, allowance: u64, headroom: u64, pressure: bool) {
         self.allowance.store(allowance, Ordering::Relaxed);
         self.headroom.store(headroom, Ordering::Relaxed);
-        self.pressure.store(pressure, Ordering::Relaxed);
+        let was_pressured = self.pressure.swap(pressure, Ordering::AcqRel);
+        if was_pressured && !pressure {
+            let urged: Vec<_> =
+                self.urged.lock().unwrap().iter().filter_map(Weak::upgrade).collect();
+            for urged in urged {
+                urged.relieved();
+            }
+        }
     }
 
     /// Applies `policy` to this disk, waking the governor so new caps take effect immediately.
@@ -694,9 +714,12 @@ impl HostDisk {
         }
     }
 
-    /// Bytes of spare capacity left by cells under the current governed allowance (and hard cap).
+    /// Bytes of spare capacity left by cells and on-disk WAL segments under the current governed
+    /// allowance (and hard cap).
     pub fn spare(&self) -> u64 {
-        self.effective_allowance().saturating_sub(self.cells.charged())
+        self.effective_allowance()
+            .saturating_sub(self.cells.charged())
+            .saturating_sub(self.wal.get())
     }
 
     /// Bytes of spare capacity available to CAS non-evictable space after subtracting both cell
@@ -783,4 +806,33 @@ pub fn wait_for_governor_on(host: &crate::Host, most: Duration) {
     let (woken, wake) = &*host.disks.woken;
     let waited = wake.wait_timeout_while(woken.lock().unwrap(), most, |woken| !*woken);
     *waited.unwrap().0 = false;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn per_disk_wal_bytes_isolated_across_host_disks() {
+        let disk0 = HostDisk::in_memory(|| Sample { size: 1 << 30, free: 1 << 30, used: 0 });
+        let disk1 = HostDisk::in_memory(|| Sample { size: 1 << 30, free: 1 << 30, used: 0 });
+        disk0.allowance.store(512 << 20, Ordering::Relaxed);
+        disk1.allowance.store(512 << 20, Ordering::Relaxed);
+        disk0.cas.set(64 << 20);
+        disk1.cas.set(64 << 20);
+        disk0.cache.set(32 << 20);
+        disk1.cache.set(32 << 20);
+
+        // Charging WAL bytes on disk0 reduces disk0's spare, spare_for_cas, and
+        // spare_for_part_cache and increases held() without affecting disk1 at all.
+        disk0.wal.set(128 << 20);
+        assert_eq!(disk0.held(), (64 + 32 + 128) << 20);
+        assert_eq!(disk1.held(), (64 + 32) << 20);
+        assert_eq!(disk0.spare(), (512 - 128) << 20);
+        assert_eq!(disk1.spare(), 512 << 20);
+        assert_eq!(disk0.spare_for_cas(), (512 - 128 - 32) << 20);
+        assert_eq!(disk1.spare_for_cas(), (512 - 32) << 20);
+        assert_eq!(disk0.spare_for_part_cache(), (512 - 128 - 64) << 20);
+        assert_eq!(disk1.spare_for_part_cache(), (512 - 64) << 20);
+    }
 }

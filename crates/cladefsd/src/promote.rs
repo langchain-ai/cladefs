@@ -1447,15 +1447,16 @@ async fn promote_live_memory_inner(
     // interrupted by a late caller disconnect.
     let mut paused = live.pause_for_swap().await.map_err(control_errno)?;
     cladefs_core::caller::finish_to_end(async move {
-        let hold_res = if let Some(ref mut p) = paused {
-            match p.take_embedded() {
-                Some(embedded) => embedded.release_for_swap(&path).await,
-                None => crate::cells::hold_cell_alone(&daemon, &path)
-                    .await
-                    .map_err(|errno| (errno, None)),
-            }
-        } else {
-            crate::cells::hold_cell_alone(&daemon, &path).await.map_err(|errno| (errno, None))
+        let hold_res = match paused.as_mut().and_then(|p| p.take_embedded()) {
+            Some(embedded) => embedded.release_for_swap(&path).await,
+            None => crate::cells::hold_cell_alone_within(
+                &daemon,
+                &path,
+                crate::cells::CLOSING_WAIT,
+            )
+            .await
+            .map(crate::cells::AloneHold::into_hold)
+            .map_err(|errno| (errno, None)),
         };
         let (cutover, crossed_barrier, hold) = match hold_res {
             Ok(hold) => {
@@ -1628,7 +1629,7 @@ async fn read_cell_id(daemon: &Daemon, path: &Path) -> Result<CellId, Errno> {
 pub(crate) async fn hold_for_promote(
     daemon: &Arc<Daemon>,
     path: &Path,
-) -> Result<(crate::migration::target::Taking, crate::cells::Hold), Errno> {
+) -> Result<(crate::migration::target::Taking, crate::cells::AloneHold), Errno> {
     loop {
         let child = read_cell_id(daemon, path).await?;
         let taking = crate::migration::target::taking(daemon, child).await;

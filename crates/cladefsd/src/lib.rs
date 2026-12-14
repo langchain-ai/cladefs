@@ -94,16 +94,41 @@
 #[global_allocator]
 static ALLOCATOR: cladefs_core::heap::Bounded = cladefs_core::heap::Bounded;
 
+// Declare modules serving daemon protocols here. Each registered surface
+// must be exercised by both exhaustive matches in tests/hostile and tests/transient.
+macro_rules! daemon_surfaces {
+    ($($(#[$attr:meta])* $vis:vis mod $module:ident => [$($name:ident),+]),* $(,)?) => {
+        $($(#[$attr])* $vis mod $module;)*
+        #[cfg(all(test, target_os = "linux", not(madsim)))]
+        #[derive(Clone, Copy, Debug)]
+        enum Surface { $($($name,)+)* }
+        #[cfg(all(test, target_os = "linux", not(madsim)))]
+        impl Surface {
+            const ALL: &[Self] = &[$($(Self::$name,)+)*];
+        }
+    }
+}
+
+daemon_surfaces! {
+    pub mod server => [VmSocket, GuestStream, Disk],
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+    pub mod memory_backend => [MemoryBackend],
+    mod export => [ExportVsock],
+    pub mod control => [Control],
+    mod grants => [Granted],
+    pub mod peers => [Peer],
+    pub mod cas => [Cas],
+}
+
 mod boot;
-pub mod cas;
 pub mod cells;
+mod versions;
 /// cladefs: what a simulated daemon's node says as it dies where a daemon's process exits for good
 /// (`std::process::exit`): its simulation starts the node again on it, as a host's supervisor starts
 /// a daemon that exited (board 14567).
 pub const EXITS: &str = "cladefsd exits";
 pub use cladefs_wire::client;
 pub use cladefs_wire::codec;
-pub mod control;
 mod daemon;
 pub use cladefs_wire::device;
 pub mod disk;
@@ -117,15 +142,16 @@ pub mod drain;
 #[cfg(not(madsim))]
 pub mod embedded;
 pub mod events;
-mod export;
 // cladefs: zero-copy in-process memory64 DAX backing for `unkernel_host` exports (board 16258).
 #[cfg(not(madsim))]
 mod export_dax;
+/// Client for connecting to an already-running external `cladefsd` control socket.
+#[cfg(not(madsim))]
+pub mod external;
 // cladefs: every disk cell as a file of a FUSE mount (board 16153), outside the simulation.
 #[cfg(not(madsim))]
 mod fuse;
 pub mod governor;
-mod grants;
 mod grpc;
 /// cladefs: a simulated guest's connection, under madsim (doc-24, TASK-685.6).
 #[cfg(madsim)]
@@ -137,13 +163,10 @@ pub mod held;
 mod http;
 pub mod logging;
 pub mod memory;
-#[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
-pub mod memory_backend;
 pub mod metrics;
 pub mod migration;
 mod mounted;
 pub mod otel;
-pub mod peers;
 mod pool;
 pub mod process;
 pub mod promote;
@@ -151,7 +174,6 @@ mod quota;
 mod reads;
 pub mod rewind_faults;
 mod run;
-pub mod server;
 mod stats;
 mod storage;
 mod telemetry;
@@ -181,6 +203,8 @@ pub use run::supervised;
 pub use server::Tenant;
 #[cfg(not(madsim))]
 pub use server::{serve, serve_tenant};
+#[cfg(not(madsim))]
+pub use tonic_health;
 
 /// cladefs: whether the process's default daemon serves VM processes: booted, and not draining.
 #[cfg(not(madsim))]
@@ -295,6 +319,7 @@ pub(crate) fn bind_daemon_socket(socket: impl AsRef<Path>) -> std::io::Result<Ow
         match bind_given_inner(socket, 0o600, None, None, Some(&pin_path), false) {
             Ok(bound) => bound,
             Err(err) => {
+                // Remove the temporary socket binding on teardown. It may already be gone.
                 let _ = std::fs::remove_dir(&lock_dir);
                 return Err(err);
             }
@@ -319,6 +344,7 @@ pub(crate) fn bind_daemon_socket_given(
     {
         Ok(bound) => bound,
         Err(err) => {
+            // Remove the temporary socket binding on teardown. It may already be gone.
             let _ = std::fs::remove_dir(&lock_dir);
             return Err(err);
         }
@@ -448,6 +474,7 @@ fn is_dead_legacy_unix_socket(socket: &Path) -> bool {
 /// Monotonic sequence mixed with PID to allocate per-bind private staging directories so
 /// concurrent `bind_given` / `bind_daemon_socket` calls on the same target path never interfere
 /// with one another's staging socket (review 496 #3119).
+// All sockets bound by this process share a staging namespace.
 static BIND_STAGING_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// Creates a unique `0700` staging directory beside `socket` (`.XXXX`, 7 bytes with `/s`) so
@@ -534,6 +561,7 @@ fn bind_given_inner(
                 // published inode pinned against recycling (review 496 #3118).
                 std::fs::hard_link(&bound, pin_path)?;
                 if let Err(err) = std::fs::hard_link(&bound, socket) {
+                    // Remove the temporary socket binding on teardown. It may already be gone.
                     let _ = std::fs::remove_file(pin_path);
                     return Err(err);
                 }

@@ -42,3 +42,6 @@
 70005   board 14718: a zombies crash task, its host's restart not waited for by the heal, killed host 1 after the last take, its disk lost: the check's open found no cell (ENOENT)
 202612060354 board 16727: SipHash rendezvous hashing over 32 parts across 4 peers assigned 17 parts to host2 (peer=15, bucket=17, 0 fallbacks), tripping an overly tight per-host peer > bucket assertion
 202612060333 board 16729: an unborn local fork on host 1 finished writing its parent version checkpoint after collect_until_quiet returned, obsoleting older checkpoints/segments right before uncollected() ran
+110     board 17030: wal::wal_commits_survive_attrition discarded `node_local::kill` returning false when a prior failed boot's `exit_and_restart` supervisor revived the node mid-drain, then panicked in `host_fs::lose`
+119     board 17030: reopen::reopened_daemons_compute_what_live_ones_hold timed out its 1 s shadow lazy-open settle wait while `ObjectBucket::put_opts` held `states::create` under `ZOMBIE_HOLD` (8 s)
+162     board 17030: reopen::reopened_daemons_compute_what_live_ones_hold timed out its 1 s shadow lazy-open settle wait on a reopened cell under `ZOMBIE_HOLD`

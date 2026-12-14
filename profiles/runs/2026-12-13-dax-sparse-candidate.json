@@ -1,0 +1,479 @@
+{
+  "schema_version": 1,
+  "id": "2026-12-13-dax-sparse-candidate",
+  "recorded_at": "2026-12-13T03:32:23Z",
+  "kind": "benchmark",
+  "title": "Sparse direct disk I/O with the write-back mapping",
+  "tags": [
+    "dax",
+    "firecracker",
+    "sparse"
+  ],
+  "source": {
+    "commit": "6fbf60ace3ed4bfc2b4c8a144a230878977399be",
+    "branch": "t3/dax-kernel-copies",
+    "dirty": false,
+    "pr": 81,
+    "board_task": 17281,
+    "baseline_id": "2026-12-13-dax-sparse-base"
+  },
+  "environment": {
+    "host": "ubu1",
+    "arch": "x86_64",
+    "os": "Linux",
+    "kernel": "6.18.62+",
+    "cpu_model": "AMD EPYC",
+    "cpus": 8,
+    "filesystem": "xfs",
+    "isolated_bench": true,
+    "build_config": "Bazel vmlinux and runner, musl-x86_64 guest agent and Firecracker"
+  },
+  "command": "CLADEFS_E2E_REPEATS=3 CLADEFS_E2E_PREBUILT=$artifacts CLADEFS_GUEST_KERNEL=$kernel scripts/test-e2e.sh dax-disk-profile-16g dax-disk-profile-64g dax-disk-profile-256g",
+  "cases": [
+    {
+      "suite": "dax-disk-sparse",
+      "name": "16g-write",
+      "parameters": {
+        "window_gib": 16,
+        "guest_ram_mib": 512,
+        "guest_cpus": 2,
+        "probes": 64,
+        "page_bytes": 4096,
+        "samples": 6
+      },
+      "metrics": [
+        {
+          "name": "boot_kernel_ns",
+          "value": 223323500.0,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "free_before_kib",
+          "value": 455074.0,
+          "unit": "KiB",
+          "direction": "informational"
+        },
+        {
+          "name": "free_after_kib",
+          "value": 455074.0,
+          "unit": "KiB",
+          "direction": "informational"
+        },
+        {
+          "name": "free_drop_kib",
+          "value": 0.0,
+          "unit": "KiB",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "made_before",
+          "value": 0.0,
+          "unit": "B",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "made_after",
+          "value": 0.0,
+          "unit": "B",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "make_ns",
+          "value": 0.0,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "elapsed_ns",
+          "value": 125163783.0,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "flushes",
+          "value": 1.0,
+          "unit": "count",
+          "direction": "informational"
+        },
+        {
+          "name": "flush_ns",
+          "value": 492974.5,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "dax-disk-sparse",
+      "name": "16g-read",
+      "parameters": {
+        "window_gib": 16,
+        "guest_ram_mib": 512,
+        "guest_cpus": 2,
+        "probes": 64,
+        "page_bytes": 4096,
+        "samples": 6
+      },
+      "metrics": [
+        {
+          "name": "boot_kernel_ns",
+          "value": 223016000.0,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "free_before_kib",
+          "value": 455620.0,
+          "unit": "KiB",
+          "direction": "informational"
+        },
+        {
+          "name": "free_after_kib",
+          "value": 455620.0,
+          "unit": "KiB",
+          "direction": "informational"
+        },
+        {
+          "name": "free_drop_kib",
+          "value": 0.0,
+          "unit": "KiB",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "made_before",
+          "value": 0.0,
+          "unit": "B",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "made_after",
+          "value": 0.0,
+          "unit": "B",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "make_ns",
+          "value": 0.0,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "elapsed_ns",
+          "value": 11204586.5,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "flushes",
+          "value": 0.0,
+          "unit": "count",
+          "direction": "informational"
+        },
+        {
+          "name": "flush_ns",
+          "value": 0.0,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "dax-disk-sparse",
+      "name": "64g-write",
+      "parameters": {
+        "window_gib": 64,
+        "guest_ram_mib": 512,
+        "guest_cpus": 2,
+        "probes": 64,
+        "page_bytes": 4096,
+        "samples": 6
+      },
+      "metrics": [
+        {
+          "name": "boot_kernel_ns",
+          "value": 294938500.0,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "free_before_kib",
+          "value": 453686.0,
+          "unit": "KiB",
+          "direction": "informational"
+        },
+        {
+          "name": "free_after_kib",
+          "value": 453686.0,
+          "unit": "KiB",
+          "direction": "informational"
+        },
+        {
+          "name": "free_drop_kib",
+          "value": 0.0,
+          "unit": "KiB",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "made_before",
+          "value": 0.0,
+          "unit": "B",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "made_after",
+          "value": 0.0,
+          "unit": "B",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "make_ns",
+          "value": 0.0,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "elapsed_ns",
+          "value": 211965732.0,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "flushes",
+          "value": 1.0,
+          "unit": "count",
+          "direction": "informational"
+        },
+        {
+          "name": "flush_ns",
+          "value": 536286.5,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "dax-disk-sparse",
+      "name": "64g-read",
+      "parameters": {
+        "window_gib": 64,
+        "guest_ram_mib": 512,
+        "guest_cpus": 2,
+        "probes": 64,
+        "page_bytes": 4096,
+        "samples": 6
+      },
+      "metrics": [
+        {
+          "name": "boot_kernel_ns",
+          "value": 243391000.0,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "free_before_kib",
+          "value": 453166.0,
+          "unit": "KiB",
+          "direction": "informational"
+        },
+        {
+          "name": "free_after_kib",
+          "value": 453166.0,
+          "unit": "KiB",
+          "direction": "informational"
+        },
+        {
+          "name": "free_drop_kib",
+          "value": 0.0,
+          "unit": "KiB",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "made_before",
+          "value": 0.0,
+          "unit": "B",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "made_after",
+          "value": 0.0,
+          "unit": "B",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "make_ns",
+          "value": 0.0,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "elapsed_ns",
+          "value": 11967121.5,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "flushes",
+          "value": 0.0,
+          "unit": "count",
+          "direction": "informational"
+        },
+        {
+          "name": "flush_ns",
+          "value": 0.0,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "dax-disk-sparse",
+      "name": "256g-write",
+      "parameters": {
+        "window_gib": 256,
+        "guest_ram_mib": 512,
+        "guest_cpus": 2,
+        "probes": 64,
+        "page_bytes": 4096,
+        "samples": 6
+      },
+      "metrics": [
+        {
+          "name": "boot_kernel_ns",
+          "value": 287343000.0,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "free_before_kib",
+          "value": 446662.0,
+          "unit": "KiB",
+          "direction": "informational"
+        },
+        {
+          "name": "free_after_kib",
+          "value": 447116.0,
+          "unit": "KiB",
+          "direction": "informational"
+        },
+        {
+          "name": "free_drop_kib",
+          "value": 0.0,
+          "unit": "KiB",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "made_before",
+          "value": 0.0,
+          "unit": "B",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "made_after",
+          "value": 0.0,
+          "unit": "B",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "make_ns",
+          "value": 0.0,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "elapsed_ns",
+          "value": 213196916.0,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "flushes",
+          "value": 1.0,
+          "unit": "count",
+          "direction": "informational"
+        },
+        {
+          "name": "flush_ns",
+          "value": 518157.5,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "dax-disk-sparse",
+      "name": "256g-read",
+      "parameters": {
+        "window_gib": 256,
+        "guest_ram_mib": 512,
+        "guest_cpus": 2,
+        "probes": 64,
+        "page_bytes": 4096,
+        "samples": 6
+      },
+      "metrics": [
+        {
+          "name": "boot_kernel_ns",
+          "value": 225254500.0,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "free_before_kib",
+          "value": 447718.0,
+          "unit": "KiB",
+          "direction": "informational"
+        },
+        {
+          "name": "free_after_kib",
+          "value": 447718.0,
+          "unit": "KiB",
+          "direction": "informational"
+        },
+        {
+          "name": "free_drop_kib",
+          "value": 0.0,
+          "unit": "KiB",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "made_before",
+          "value": 0.0,
+          "unit": "B",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "made_after",
+          "value": 0.0,
+          "unit": "B",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "make_ns",
+          "value": 0.0,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "elapsed_ns",
+          "value": 13108131.5,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "flushes",
+          "value": 0.0,
+          "unit": "count",
+          "direction": "informational"
+        },
+        {
+          "name": "flush_ns",
+          "value": 0.0,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        }
+      ]
+    }
+  ],
+  "notes": "Median of six fresh VM pairs per size. Hotbed measure-sparse-s5sd ran three pairs per size with the baseline kernel first. Hotbed check-boot-and-yz2n repeated with the candidate first. The source commit identifies the guest kernel. Both kernels run the same test binaries from 6fbf60ace3. boot_kernel_ns comes from the guest boot log. The writer checks holes, writes 64 pages, syncs and verifies them with adjacent guards. The rebooted reader verifies pages and guards. made counts window bytes with struct pages. free_drop_kib is a guest-wide MemFree delta. make_ns is section creation time. flush_ns includes waiting for the host commit. Elapsed time includes all probes and the writer sync. Timings are descriptive."
+}

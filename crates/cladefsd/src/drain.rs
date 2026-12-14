@@ -190,6 +190,7 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
         crate::export::stop_all(daemon),
     )
     .await
+    // Count outstanding work in the drain failure on timeout.
     .unwrap_or_else(|_| crate::export::count(daemon));
     // cladefs: its FUSE disk files' images committed and let go of, their cells closing, before
     // the embedded cells they are are waited for (board 16153).
@@ -197,6 +198,7 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
     let fuse_failed =
         tokio::time::timeout(within.saturating_sub(began.elapsed()), crate::fuse::stop(daemon))
             .await
+            // Count outstanding work in the drain failure on timeout.
             .unwrap_or_else(|_| crate::fuse::open_count(daemon).max(1));
     #[cfg(madsim)]
     let fuse_failed = 0;
@@ -289,17 +291,17 @@ impl Work {
     /// once `daemon` drains: counted first, and given up if then the daemon drains, so that a
     /// drain that finds none counted finds none begun after, whatever their order.
     pub fn begin(&self, daemon: &Daemon) -> Option<Doing> {
-        self.0.send_modify(|count| *count += 1);
-        let doing = Doing(Arc::clone(&self.0));
-        (!draining(daemon)).then_some(doing)
+        self.begin_with(daemon, ()).map(|(doing, ())| doing)
     }
 
     /// Like [`Work::begin`], taking ownership of `resource` so that if `daemon` is already
     /// draining, `resource` is dropped (e.g. closing a pre-bound `UnixListener`) before `Doing`
     /// releases its count and wakes `drain_daemon` (review 364 #2144).
     pub fn begin_with<T>(&self, daemon: &Daemon, resource: T) -> Option<(Doing, T)> {
-        self.0.send_modify(|count| *count += 1);
-        let doing = Doing(Arc::clone(&self.0));
+        let doing = self.track();
+        // Schedule shutdown between counting a request and observing the drain latch.
+        #[cfg(all(test, feature = "shuttle"))]
+        shuttle::thread::yield_now();
         if draining(daemon) {
             drop(resource);
             drop(doing);
@@ -335,5 +337,62 @@ pub(super) struct Doing(Arc<watch::Sender<usize>>);
 impl Drop for Doing {
     fn drop(&mut self) {
         self.0.send_modify(|count| *count -= 1);
+    }
+}
+
+#[cfg(all(test, feature = "shuttle"))]
+mod shuttle_tests {
+    use super::*;
+    use shuttle::thread;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn drain_waits_for_admitted_calls_and_their_cleanup() {
+        // The full shutdown future needs the same stack as the cell and DAX schedules.
+        let mut config = shuttle::Config::new();
+        config.stack_size = 4 << 20;
+        shuttle::Runner::new(shuttle::scheduler::RandomScheduler::new(100), config).run(|| {
+            let daemon = Daemon::new();
+            let finished = Arc::new(AtomicBool::new(false));
+            let caller = {
+                let daemon = daemon.clone();
+                let finished = finished.clone();
+                thread::spawn(move || {
+                    if let Some(call) = daemon.calls_work.begin(&daemon) {
+                        thread::yield_now();
+                        let cleanup = daemon.cleanup_work.track();
+                        drop(call);
+                        thread::yield_now();
+                        assert!(!finished.load(Ordering::Acquire));
+                        drop(cleanup);
+                    }
+                })
+            };
+            thread::yield_now();
+            // Even an unmounted daemon spawns a Tokio task to stop FUSE. Let Tokio run
+            // those tasks. Once drain starts waiting for connections and calls, give the
+            // scheduled caller a turn on every pending poll until it releases its work.
+            let runtime =
+                tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+            let mut drain = Box::pin(drain_daemon(&daemon, Duration::from_secs(30)));
+            runtime
+                .block_on(std::future::poll_fn(|cx| {
+                    let result = drain.as_mut().poll(cx);
+                    if result.is_pending()
+                        && *daemon.closing_connections.borrow()
+                        && (daemon.calls_work.count() > 0 || daemon.cleanup_work.count() > 0)
+                    {
+                        thread::yield_now();
+                        cx.waker().wake_by_ref();
+                    }
+                    result
+                }))
+                .unwrap();
+            finished.store(true, Ordering::Release);
+            assert!(daemon.calls_work.begin(&daemon).is_none());
+            caller.join().unwrap();
+            assert_eq!(daemon.calls_work.count(), 0);
+            assert_eq!(daemon.cleanup_work.count(), 0);
+        });
     }
 }

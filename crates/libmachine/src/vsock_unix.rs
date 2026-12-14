@@ -124,8 +124,10 @@ impl Drop for Server {
         self.stopped.store(true, Ordering::SeqCst);
         // Close the write end of the wakeup pipe to unblock `poll(2)` in `vsock-accept`.
         drop(self.stop_write.take());
+        // Cleanup only. The path may already be gone.
         let _ = std::fs::remove_file(&self.path);
         for handle in self.threads.drain(..) {
+            // Joining for teardown. A panicked worker has already stopped.
             let _ = handle.join();
         }
     }

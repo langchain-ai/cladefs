@@ -216,6 +216,7 @@ impl Msix {
                 let _ = evt.write(n);
                 true
             }
+            // An invalid vector cannot deliver an interrupt.
             Err(_) => false,
         }
     }
@@ -253,6 +254,7 @@ impl Msix {
                 control: d.u32()? & VECTOR_CONTROL_MASK,
             };
             if d.bool()? {
+                // Wakeups coalesce. The consumer rechecks the shared state.
                 let _ = self.vectors[v].irqfd.write(1);
             }
         }

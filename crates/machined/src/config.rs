@@ -27,10 +27,12 @@ pub struct Config {
     /// starts. Short: its vsock sockets' paths, past it, must fit a Unix socket's (about 100
     /// bytes).
     pub state: PathBuf,
-    /// cladefs's extent daemon, which machined embeds (libcladefs, one a process): what its
-    /// machines' roots are cells of, and whose control API (cladefsd's Cladefsd service) machined
-    /// serves on its endpoint beside its own. [`Config::default_cladefs`] is a developer's.
-    pub cladefs: CladefsConfig,
+    /// How machined reaches cladefs's extent daemon: embedded in this process
+    /// ([`CladefsMode::Embedded`], serving its control API on machined's endpoint beside
+    /// `Machined`), or an already-running external daemon over its control gRPC Unix socket
+    /// ([`CladefsMode::External`], `--cladefs-socket`). [`Config::default_cladefs`] is a
+    /// developer's embedded daemon.
+    pub cladefs: CladefsMode,
     /// Optional base directory under `/sys/fs/cgroup` where each Linux Firecracker VM gets its own
     /// leaf cgroup v2 for `cladefsd`'s TMO+zram governor (defaults to
     /// `/sys/fs/cgroup/machined-vms`). Ignored on macOS.
@@ -50,6 +52,26 @@ pub struct Config {
 
 /// cladefs's daemon's configuration: cladefsd's TOML (`cladefsd --config`), or built.
 pub use libcladefs::Config as CladefsConfig;
+
+/// How machined connects to cladefs's extent daemon.
+#[derive(Debug, Clone)]
+pub enum CladefsMode {
+    /// Embed cladefs's extent daemon inside machined's process (one per process), serving its
+    /// `Cladefsd`, `Cas`, and health services alongside `Machined` on machined's endpoint.
+    Embedded(Box<CladefsConfig>),
+    /// Connect as a secondary client to an already-running external `cladefsd` control gRPC Unix
+    /// socket (such as `CladeFS.app`'s `~/.cladefs/cladefsd.sock`). In this mode machined does
+    /// not embed `cladefsd` or proxy `Cladefsd` RPCs on `machined.sock`; callers dial the external
+    /// socket directly for `Cladefsd` RPCs, and machined watches `grpc.health.v1.Health/Watch` to
+    /// stop all VMs and exit cleanly whenever the external daemon drains or exits.
+    External(PathBuf),
+}
+
+impl From<CladefsConfig> for CladefsMode {
+    fn from(config: CladefsConfig) -> Self {
+        Self::Embedded(Box::new(config))
+    }
+}
 
 impl Config {
     /// The default VMM binary: `firecracker` on Linux (beside machined, on `PATH`, or

@@ -565,4 +565,78 @@ fn paused_host_kill_start_and_exit_restart_do_not_deadlock() {
             "supervisor must not double-boot a replacement started during its drain window"
         );
     });
+
+    // 6. An explicit `kill` whose 1 s drain overlaps `exit_and_restart`'s supervisor firing must
+    // win `true` and leave the node down; the supervisor's racing `kill` observes the bumped
+    // generation, returns `false`, and must NOT revive the killed node (board 17030).
+    let before_supervisor_fires = total - Duration::from_millis(1500);
+    let rt = madsim::runtime::Runtime::new();
+    rt.block_on(async {
+        let handle = madsim::runtime::Handle::current();
+        let boots = Arc::new(AtomicU64::new(0));
+        let boots_init = boots.clone();
+        let node = node_local::build_node(
+            |b| b.name("explicit-kill").ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
+            move || {
+                let boots = boots_init.clone();
+                async move {
+                    node_local::starting();
+                    if boots.fetch_add(1, Ordering::Relaxed) == 0 {
+                        node_local::exit_and_restart();
+                    }
+                    std::future::pending::<()>().await
+                }
+            },
+        );
+        // Sleep until 500 ms before the supervisor's timer wakes up so the supervisor wakes mid-way
+        // through our explicit `kill`'s 1 s drain window.
+        madsim::time::sleep(before_supervisor_fires).await;
+        assert_eq!(boots.load(Ordering::Relaxed), 1);
+        assert!(
+            node_local::kill(node.id()).await,
+            "explicit kill finishing first must observe the node down and win"
+        );
+        // Wait well past the supervisor's racing `kill` drain window: the node must stay dead.
+        madsim::time::sleep(Duration::from_secs(3)).await;
+        assert!(
+            handle.is_exit(node.id()),
+            "supervisor whose kill raced an explicit kill must not revive the dead node"
+        );
+        assert_eq!(
+            boots.load(Ordering::Relaxed),
+            1,
+            "supervisor must not reboot a node after an explicit kill won"
+        );
+    });
+
+    // 7. Conversely, when `exit_and_restart`'s supervisor wins and calls `start` during an
+    // explicit `kill`'s drain window, the explicit `kill` returns `false`, and retrying until
+    // `true` leaves the node permanently down (board 17030).
+    let rt = madsim::runtime::Runtime::new();
+    rt.block_on(async {
+        let handle = madsim::runtime::Handle::current();
+        let boots = Arc::new(AtomicU64::new(0));
+        let boots_init = boots.clone();
+        let node = node_local::build_node(
+            |b| b.name("retry-kill").ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
+            move || {
+                let boots = boots_init.clone();
+                async move {
+                    node_local::starting();
+                    if boots.fetch_add(1, Ordering::Relaxed) == 0 {
+                        node_local::exit_and_restart();
+                    }
+                    std::future::pending::<()>().await
+                }
+            },
+        );
+        madsim::time::sleep(mid_drain).await;
+        assert!(
+            !node_local::kill(node.id()).await,
+            "kill must return false when the supervisor restarted the node mid-drain"
+        );
+        assert!(!handle.is_exit(node.id()), "restarted node is running after lost kill");
+        while !node_local::kill(node.id()).await {}
+        assert!(handle.is_exit(node.id()), "retried kill must leave the node down");
+    });
 }

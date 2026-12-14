@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 128" width="560" height="128" role="img" aria-label="cladefs">
+  <defs>
+    <linearGradient id="bg" x1="12" y1="4" x2="116" y2="124" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#211E1C"/>
+      <stop offset="100%" stop-color="#0B0A09"/>
+    </linearGradient>
+    <linearGradient id="ember" x1="24" y1="28" x2="79" y2="94" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FDBA74"/>
+      <stop offset="32%" stop-color="#FB923C"/>
+      <stop offset="100%" stop-color="#DC4E09"/>
+    </linearGradient>
+    <linearGradient id="ivory" x1="50" y1="34" x2="106" y2="100" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFBF5"/>
+      <stop offset="62%" stop-color="#FFEDD5"/>
+      <stop offset="100%" stop-color="#FDBA74"/>
+    </linearGradient>
+    <clipPath id="hl">
+      <polygon points="50,28 78.6,44.5 78.6,77.5 50,94 21.4,77.5 21.4,44.5"/>
+    </clipPath>
+  </defs>
+
+  <rect x="4" y="4" width="120" height="120" rx="27" fill="url(#bg)" stroke="#332B26" stroke-width="1.5"/>
+  <polygon points="50,28 78.6,44.5 78.6,77.5 50,94 21.4,77.5 21.4,44.5" fill="url(#ember)"/>
+  <polygon points="78,34 106.6,50.5 106.6,83.5 78,100 49.4,83.5 49.4,50.5" fill="url(#ivory)" clip-path="url(#hl)"/>
+  <polygon points="78,34 106.6,50.5 106.6,83.5 78,100 49.4,83.5 49.4,50.5" fill="none" stroke="url(#ivory)" stroke-width="7" stroke-linejoin="round"/>
+  <circle cx="64" cy="64" r="6.75" fill="#EA580C"/>
+
+  <text x="154" y="88"
+        font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', system-ui, sans-serif"
+        font-size="72" font-weight="700" letter-spacing="-2.5" fill="currentColor">clade<tspan fill="#F97316">fs</tspan></text>
+</svg>

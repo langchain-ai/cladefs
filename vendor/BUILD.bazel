@@ -541,3 +541,196 @@ opt_binary(
     name = "tlx_opt",
     src = ":tlx_bin",
 )
+
+# -----------------------------------------------------------------------------
+# sashiko agentic code reviewer (vendor/sashiko submodule, built natively in Bazel)
+# Exposed via //vendor:sashiko_opt (local review + response cache + notes, lean non-server deps).
+# -----------------------------------------------------------------------------
+_SASHIKO_RUSTC_FLAGS = [
+    "-Awarnings",
+]
+
+rust_library(
+    name = "sashiko_notes_pack",
+    srcs = glob(["sashiko/crates/sashiko-notes-pack/src/**/*.rs"], allow_empty = True),
+    crate_name = "sashiko_notes_pack",
+    crate_root = "sashiko/crates/sashiko-notes-pack/src/lib.rs",
+    edition = "2024",
+    rustc_flags = _SASHIKO_RUSTC_FLAGS,
+    tags = ["noclippy"],
+    deps = [
+        "@sashiko_crates//:flate2",
+    ],
+)
+
+cargo_build_script(
+    name = "sashiko_linux_notes_6_18_build_script",
+    srcs = ["sashiko/projects/linux/prompts/notes/6.18/build.rs"],
+    build_script_env = {
+        "SASHIKO_NOTES_DIR": "sashiko/projects/linux/prompts/notes/6.18",
+    },
+    data = glob(
+        [
+            "sashiko/projects/linux/prompts/notes/6.18/manifest.json",
+            "sashiko/projects/linux/prompts/notes/6.18/units/**/*.md",
+        ],
+        allow_empty = True,
+    ),
+    edition = "2024",
+    pkg_name = "sashiko-linux-notes-6-18",
+    version = "0.1.0",
+    deps = [":sashiko_notes_pack"],
+)
+
+rust_library(
+    name = "sashiko_linux_notes_6_18",
+    srcs = ["sashiko/projects/linux/prompts/notes/6.18/src/lib.rs"],
+    crate_name = "sashiko_linux_notes_6_18",
+    crate_root = "sashiko/projects/linux/prompts/notes/6.18/src/lib.rs",
+    edition = "2024",
+    rustc_flags = _SASHIKO_RUSTC_FLAGS,
+    tags = ["noclippy"],
+    deps = [":sashiko_linux_notes_6_18_build_script"],
+)
+
+cargo_build_script(
+    name = "sashiko_linux_notes_7_3_build_script",
+    srcs = ["sashiko/projects/linux/prompts/notes/7.3/build.rs"],
+    build_script_env = {
+        "SASHIKO_NOTES_DIR": "sashiko/projects/linux/prompts/notes/7.3",
+    },
+    data = glob(
+        [
+            "sashiko/projects/linux/prompts/notes/7.3/manifest.json",
+            "sashiko/projects/linux/prompts/notes/7.3/units/**/*.md",
+        ],
+        allow_empty = True,
+    ),
+    edition = "2024",
+    pkg_name = "sashiko-linux-notes-7-3",
+    version = "0.1.0",
+    deps = [":sashiko_notes_pack"],
+)
+
+rust_library(
+    name = "sashiko_linux_notes_7_3",
+    srcs = ["sashiko/projects/linux/prompts/notes/7.3/src/lib.rs"],
+    crate_name = "sashiko_linux_notes_7_3",
+    crate_root = "sashiko/projects/linux/prompts/notes/7.3/src/lib.rs",
+    edition = "2024",
+    rustc_flags = _SASHIKO_RUSTC_FLAGS,
+    tags = ["noclippy"],
+    deps = [":sashiko_linux_notes_7_3_build_script"],
+)
+
+cargo_build_script(
+    name = "sashiko_build_script",
+    srcs = [
+        "sashiko/build.rs",
+        "sashiko/src/prompt_fingerprint.rs",
+        "sashiko/src/prompt_namespaces.rs",
+    ],
+    crate_root = "sashiko/build.rs",
+    data = glob(
+        ["sashiko/projects/**/prompts/**"],
+        allow_empty = True,
+        exclude = ["**/*.facts.json"],
+    ),
+    edition = "2024",
+    pkg_name = "sashiko",
+    version = "0.9.9",
+)
+
+_SASHIKO_COMMON_DEPS = [
+    ":sashiko_build_script",
+    ":sashiko_linux_notes_6_18",
+    ":sashiko_linux_notes_7_3",
+    ":sashiko_notes_pack",
+    "@sashiko_crates//:anyhow",
+    "@sashiko_crates//:chrono",
+    "@sashiko_crates//:clap",
+    "@sashiko_crates//:config",
+    "@sashiko_crates//:cvss",
+    "@sashiko_crates//:fastrand",
+    "@sashiko_crates//:futures-util",
+    "@sashiko_crates//:libsql",
+    "@sashiko_crates//:mail-parser",
+    "@sashiko_crates//:regex",
+    "@sashiko_crates//:reqwest",
+    "@sashiko_crates//:rustix",
+    "@sashiko_crates//:serde",
+    "@sashiko_crates//:serde_json",
+    "@sashiko_crates//:sha2",
+    "@sashiko_crates//:subtle",
+    "@sashiko_crates//:tempfile",
+    "@sashiko_crates//:termcolor",
+    "@sashiko_crates//:terminfo",
+    "@sashiko_crates//:thiserror",
+    "@sashiko_crates//:tokio",
+    "@sashiko_crates//:toml",
+    "@sashiko_crates//:tracing",
+    "@sashiko_crates//:tracing-subscriber",
+    "@sashiko_crates//:tree-sitter",
+    "@sashiko_crates//:tree-sitter-c",
+    "@sashiko_crates//:uuid",
+]
+
+_SASHIKO_PROC_MACRO_DEPS = [
+    "@sashiko_crates//:async-trait",
+]
+
+rust_library(
+    name = "sashiko_lib",
+    srcs = glob(
+        ["sashiko/src/**/*.rs"],
+        allow_empty = True,
+        exclude = [
+            "sashiko/src/main.rs",
+            "sashiko/src/bin/**",
+        ],
+    ),
+    crate_features = ["cache"],
+    crate_name = "sashiko",
+    crate_root = "sashiko/src/lib.rs",
+    edition = "2024",
+    proc_macro_deps = _SASHIKO_PROC_MACRO_DEPS,
+    rustc_flags = _SASHIKO_RUSTC_FLAGS,
+    tags = ["noclippy"],
+    deps = _SASHIKO_COMMON_DEPS,
+)
+
+rust_binary(
+    name = "sashiko_bin",
+    srcs = ["sashiko/src/main.rs"],
+    compile_data = ["sashiko/docs/examples/Settings.example.toml"],
+    crate_features = ["cache"],
+    crate_name = "sashiko",
+    crate_root = "sashiko/src/main.rs",
+    edition = "2024",
+    link_deps = LINUX_LLD_LINK_DEPS,
+    proc_macro_deps = _SASHIKO_PROC_MACRO_DEPS,
+    rustc_flags = _SASHIKO_RUSTC_FLAGS,
+    tags = ["noclippy"],
+    deps = [":sashiko_lib"] + _SASHIKO_COMMON_DEPS,
+)
+
+opt_binary(
+    name = "sashiko_opt",
+    src = ":sashiko_bin",
+)
+
+rust_test(
+    name = "sashiko_cladefs_test",
+    args = [
+        "cladefs_patch_review::tests",
+    ],
+    compile_data = glob(["sashiko/src/ai/testdata/**"], allow_empty = True),
+    crate = ":sashiko_lib",
+    crate_features = ["cache"],
+    edition = "2024",
+    rustc_flags = _SASHIKO_RUSTC_FLAGS,
+    tags = ["noclippy"],
+    deps = [
+        "@sashiko_crates//:rcgen",
+    ],
+)

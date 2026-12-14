@@ -69,8 +69,10 @@ impl Forwarder {
     /// Ends the thread and waits for it.
     pub(crate) fn stop(&mut self) {
         lock(&self.table).quit = true;
+        // Wakeups coalesce. The consumer rechecks the shared state.
         let _ = self.changed.write(1);
         if let Some(handle) = self.handle.take() {
+            // Joining for teardown. A panicked worker has already stopped.
             let _ = handle.join();
         }
     }
@@ -98,6 +100,7 @@ fn run(table: &Mutex<Table>, changed: &EventFd, shared: &Shared) {
         };
         for i in ready {
             if i == fds.len() {
+                // Wakeups coalesce. The consumer rechecks the shared state.
                 let _ = changed.read();
                 continue;
             }

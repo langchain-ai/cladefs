@@ -115,8 +115,22 @@ impl Host {
     /// Performs fallible validation and claims `kms_vars` before publishing any other host
     /// mutation so a rejected call leaves the host's prior configuration intact (review 430 #2686).
     pub fn configure(&self, cfg: &cladefs_config::Config) -> Result<(), String> {
-        let vars =
-            extent_keys::kms::Vars::from_overrides_and_env(cfg.kms_and_bucket_vars())?.shared();
+        self.configure_with_vars(cfg, [])
+    }
+
+    /// Applies structured TOML configuration together with per-host `(NAME, VALUE)` overrides
+    /// (such as cloud credentials loaded from a mount's `cladefsd.env`) without mutating the
+    /// process environment.
+    pub fn configure_with_vars(
+        &self,
+        cfg: &cladefs_config::Config,
+        extra_vars: impl IntoIterator<Item = (String, String)>,
+    ) -> Result<(), String> {
+        let extra: Vec<(String, String)> = extra_vars.into_iter().collect();
+        let vars = extent_keys::kms::Vars::from_overrides_and_env(
+            extra.iter().cloned().chain(cfg.kms_and_bucket_vars()),
+        )?
+        .shared();
         if self.kms_vars.set(vars).is_err() {
             return Err(
                 "Host::configure called after KMS variables were already initialized".to_owned()
@@ -137,7 +151,8 @@ impl Host {
         if let Some(threads) = cfg.daemon.pager_threads {
             self.cache.set_pager_threads(threads);
         }
-        let registered = Arc::new(bucket_cell::object_bucket::Registered::from_config_and_env(cfg));
+        let registered =
+            Arc::new(bucket_cell::object_bucket::Registered::from_config_and_vars(cfg, extra));
         self.host_cells.set_registered(registered);
         Ok(())
     }
@@ -165,6 +180,7 @@ impl Host {
             return Ok(Arc::clone(vars));
         }
         let vars = extent_keys::kms::Vars::from_env()?.shared();
+        // Once initialized, keep the first registration.
         let _ = self.kms_vars.set(Arc::clone(&vars));
         Ok(self.kms_vars.get().cloned().unwrap_or(vars))
     }

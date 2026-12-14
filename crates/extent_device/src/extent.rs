@@ -62,6 +62,13 @@ pub struct SealedExtent(pub ExtentId);
 #[error("extent {0:?} is another cell's")]
 pub struct OtherCell(pub ExtentId);
 
+/// Marker attached to a fused `POST_BARRIER` write error when the failure happened before the
+/// root commit began, so callers such as `BlockDevice` know the committed root is untouched and
+/// the device remains usable for retry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("write failed before root commit")]
+pub struct BeforeCommit;
+
 /// What a device knows to be open: the extents its filesystem minted since the last seal. An extent
 /// goes minted, open, sealed, and never back (TASK-153.3). A write opens nothing: one sent after a
 /// seal to an extent minted before it, which no request reached, finds a store that takes it, as

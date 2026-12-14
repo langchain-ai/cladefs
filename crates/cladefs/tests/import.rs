@@ -284,3 +284,58 @@ fn cladefsctl_and_daemon_import_disk_cells() {
         .expect("opening Kind::Disk cell with open_memory must fail");
     assert_eq!(wrong_kind.errno(), Some(Errno::EINVAL), "{wrong_kind}");
 }
+
+/// `DiskFs::Xfs` formats with XFS's modern `reflink=1` default (`XFS_SB_FEAT_RO_COMPAT_REFLINK`)
+/// while keeping `metadir=0` (`XFS_SB_FEAT_INCOMPAT_METADIR` unset) for Linux < 6.13 host/guest
+/// compatibility.
+#[test]
+fn xfs_import_enables_reflink_and_disables_metadir() {
+    use cladefs::import::{DiskFs, DiskImporter};
+    use std::process::Command;
+
+    let dir = tempfile::tempdir().unwrap();
+    let host_root = dir.path().join("root");
+    std::fs::create_dir_all(&host_root).unwrap();
+    std::fs::write(host_root.join("hello"), b"world\n").unwrap();
+
+    let mut importer = DiskImporter::new(300 << 20, DiskFs::Xfs).unwrap();
+    importer.apply_host_dir(&host_root).unwrap();
+    let img_path = dir.path().join("out.xfs");
+    importer.write_to_image_file(&img_path).unwrap();
+
+    let xfs_db = common::host_tool("xfs_db");
+    let out = Command::new(&xfs_db)
+        .args(["-r", "-c", "sb 0", "-c", "print features_ro_compat features_incompat"])
+        .arg(&img_path)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "xfs_db failed: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let parse_hex = |field: &str| -> u32 {
+        let line = stdout
+            .lines()
+            .find(|l| l.trim_start().starts_with(field))
+            .unwrap_or_else(|| panic!("missing {field} in xfs_db output: {stdout:?}"));
+        let hex = line
+            .split("0x")
+            .nth(1)
+            .and_then(|s| s.split_whitespace().next())
+            .unwrap_or_else(|| panic!("unexpected {field} line: {line:?}"));
+        u32::from_str_radix(hex, 16).unwrap_or_else(|e| panic!("parsing {field} hex {hex:?}: {e}"))
+    };
+
+    const XFS_SB_FEAT_RO_COMPAT_REFLINK: u32 = 1 << 2;
+    const XFS_SB_FEAT_INCOMPAT_METADIR: u32 = 1 << 8;
+    let ro_compat = parse_hex("features_ro_compat");
+    let incompat = parse_hex("features_incompat");
+    assert_ne!(
+        ro_compat & XFS_SB_FEAT_RO_COMPAT_REFLINK,
+        0,
+        "XFS image should use default reflink=1 (features_ro_compat = 0x{ro_compat:x})"
+    );
+    assert_eq!(
+        incompat & XFS_SB_FEAT_INCOMPAT_METADIR,
+        0,
+        "XFS image should keep metadir=0 (features_incompat = 0x{incompat:x})"
+    );
+}

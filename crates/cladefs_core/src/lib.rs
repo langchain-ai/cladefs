@@ -81,7 +81,7 @@ pub use host::Host;
 pub use host_cell::CellOf;
 pub use memory::{VolatileSlice, VolatileSliceMut};
 pub use open_cell::{
-    CellAccess, CellHolding, CellRole, CellSnapshot, CellVersion, Commit, ExtentInfo,
+    ArenaChoice, CellAccess, CellHolding, CellRole, CellSnapshot, CellVersion, Commit, ExtentInfo,
     InspectedCell, MappingContents, OpenCell, Opening, PreparedDax, VersionInfo, Whose,
     WindowMapping, WriteBarriers,
 };

@@ -213,6 +213,17 @@ pub fn inherit(
     write(ANCESTRY, &ancestry_text(&ancestry), "recording what it was forked from")
 }
 
+/// A version has no parent directory to record in local ancestry.
+pub(crate) fn inherit_version(
+    cells: &BTreeSet<u64>,
+    making: &mut local_cell::Making<'_, local_cell::HostDir>,
+) -> anyhow::Result<()> {
+    for &cell in cells {
+        making.write(&public(cell), b"")?;
+    }
+    Ok(())
+}
+
 /// The record of `ancestry`, nearest first, as [`ancestry`] reads it.
 fn ancestry_text(ancestry: &[(u64, PathBuf)]) -> String {
     let mut text = header();

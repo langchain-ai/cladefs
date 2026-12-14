@@ -254,6 +254,7 @@ impl log::Log for Logger {
         }
         let trace = bucket_cell::trace::current_ids();
         let request = cladefs_core::request::current();
+        // madsim supplies the virtual clock through clock_gettime and gettimeofday.
         let mut line = line(self.format, record, request, trace, SystemTime::now());
         match &self.sink {
             Sink::Stderr => {

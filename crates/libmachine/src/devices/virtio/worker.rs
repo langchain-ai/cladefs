@@ -81,6 +81,7 @@ impl DeviceThread {
             return;
         }
         state.pause_requested = true;
+        // Wakeups coalesce. The consumer rechecks the shared state.
         let _ = self.gate.wake.write(1);
         while !state.paused && !state.stopped {
             state = self.gate.cvar.wait(state).unwrap_or_else(|e| e.into_inner());
@@ -134,6 +135,7 @@ fn run(stop: &EventFd, gate: &PauseGate, sources: &[Source], devices: &[Arc<Mute
         }
         let ready = match wait_readable(&fds, -1) {
             Ok(ready) => ready,
+            // The loop ends when the channel no longer supplies work.
             Err(_) => break,
         };
         // Check control events first so a pending pause or stop takes effect before servicing
@@ -142,6 +144,7 @@ fn run(stop: &EventFd, gate: &PauseGate, sources: &[Source], devices: &[Arc<Mute
             break;
         }
         if ready.contains(&pause_idx) {
+            // Wakeups coalesce. The consumer rechecks the shared state.
             let _ = gate.wake.read();
             if park_if_paused(gate) {
                 break;
@@ -180,9 +183,12 @@ impl Drop for DeviceThread {
             state.pause_requested = false;
             self.gate.cvar.notify_all();
         }
+        // Wakeups coalesce. The consumer rechecks the shared state.
         let _ = self.stop.write(1);
+        // Wakeups coalesce. The consumer rechecks the shared state.
         let _ = self.gate.wake.write(1);
         if let Some(handle) = self.handle.take() {
+            // Joining for teardown. A panicked worker has already stopped.
             let _ = handle.join();
         }
     }

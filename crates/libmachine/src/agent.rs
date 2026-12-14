@@ -120,6 +120,7 @@ impl Link for VsockStream {
         self.set_write_timeout(timeout)
     }
     fn cancel(&self) {
+        // The peer may already have disconnected during teardown.
         let _ = self.shutdown(std::net::Shutdown::Both);
     }
 }
@@ -782,6 +783,7 @@ impl Agent {
                 s.spawn(move || {
                     // The command may end without reading it all.
                     if process.write_stdin(data).is_ok() {
+                        // The process or its control connection may have already exited.
                         let _ = process.close_stdin();
                     }
                 });
@@ -1670,6 +1672,7 @@ impl Process {
             if !blocks_oob {
                 let link = lock(&self.current).link.clone();
                 if let Some(link) = link {
+                    // The process or its control connection may have already exited.
                     let _ = write_frame(
                         DeadlineIo {
                             link: &*link,
@@ -1701,6 +1704,7 @@ impl Process {
 
 impl Drop for Process {
     fn drop(&mut self) {
+        // Drop has no caller to receive a teardown error.
         let _ = self.release();
     }
 }

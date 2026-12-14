@@ -20,3 +20,8 @@ crates/libmachine-py/python/libmachine/*.so
 !/docs/measurements/**/
 !/docs/measurements/**/*.md
 !/docs/measurements/**/night.json
+# Staged binaries and Xcode build outputs for the standalone macOS FSKit app.
+macos/CladeFS/staged/
+macos/CladeFS/build/
+macos/CladeFS/CladeFS.xcodeproj/**/xcuserdata/
+macos/CladeFS/CladeFS.xcodeproj/xcuserdata/

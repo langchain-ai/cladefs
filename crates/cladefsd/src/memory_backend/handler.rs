@@ -319,10 +319,13 @@ const RSS_SCAN_INTERVAL: Duration = Duration::from_secs(1);
 fn rss_scan_interval() -> Duration {
     #[cfg(feature = "failpoints")]
     {
+        // One environment override for the process.
         static OVERRIDE: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
         *OVERRIDE.get_or_init(|| {
             std::env::var("CLADEFS_RSS_SCAN_MS")
+                // Only a valid environment override changes the default.
                 .ok()
+                // Only a valid environment override changes the default.
                 .and_then(|v| v.parse::<u64>().ok())
                 .map(Duration::from_millis)
                 .unwrap_or(RSS_SCAN_INTERVAL)
@@ -428,6 +431,7 @@ impl Default for Limits {
     fn default() -> Self {
         #[cfg(feature = "failpoints")]
         let env_override =
+            // Only a valid environment override changes the default.
             std::env::var("CLADEFS_DISK_PRIVATE_BYTES").ok().and_then(|v| v.parse::<u64>().ok());
         #[cfg(not(feature = "failpoints"))]
         let env_override: Option<u64> = None;
@@ -1018,6 +1022,7 @@ impl ReclaimScan {
         } else if let Some(&top) = self.coldest.peek() {
             self.truncated = true;
             if (last_gen, node) < (top.0, top.1) {
+                // Remove the entry. Its old value is no longer needed.
                 let _ = self.coldest.pop();
                 self.coldest.push(item);
             }
@@ -1665,6 +1670,7 @@ impl DiskStats {
 impl Drop for Disk {
     fn drop(&mut self) {
         #[cfg(target_os = "linux")]
+        // Finish pending work during teardown. No further requests will be served.
         let _ = self.stop_and_wait_lookahead();
         let s = &self.stats;
         if s.hot_maps > 0 {
@@ -1782,6 +1788,7 @@ impl Deadline {
                 if let Err(err) = peer.kill() {
                     log::error!("cladefsd: killing a VM process past its persist: {err}");
                 }
+                // The peer may already have disconnected during teardown.
                 let _ = socket.shutdown(Shutdown::Both);
             }
         })?;
@@ -1992,6 +1999,7 @@ struct VqSlowCommit {
 #[cfg(target_os = "linux")]
 impl VqSlowCommit {
     fn reply(self, outcome: Result<(), Errno>) {
+        // A closed channel means the receiver has gone.
         let _ = self.answer.send(outcome);
         self.reply_bell.ring();
     }
@@ -2074,6 +2082,7 @@ impl CommitQueueHandle {
             fp.active = None;
             fp.epoch = fp.epoch.wrapping_add(1);
         }
+        // The worker may already have stopped.
         let _ = self.ctrl_tx.send(VqWorkerCtrl::Stop);
         self.ctrl_bell.ring();
     }
@@ -2093,6 +2102,7 @@ impl Drop for CommitQueueHandle {
                 std::thread::sleep(Duration::from_millis(2));
             }
             if handle.is_finished() {
+                // Joining for teardown. A panicked worker has already stopped.
                 let _ = handle.join();
             } else {
                 log::error!(
@@ -2222,6 +2232,7 @@ impl SwapWaitGuard {
             && let Some(reopen) = self.reopen_tx.take()
         {
             let (ack_tx, _ack_rx) = tokio::sync::oneshot::channel();
+            // A closed channel means the receiver has gone.
             let _ = reopen.send(ReopenCell { embedded: Ok(embedded), ack: ack_tx });
         }
     }
@@ -2339,6 +2350,7 @@ impl PausedBackend {
     pub(crate) fn abort(mut self, reason: String) {
         if let Some(reopen) = self.reopen.take() {
             let (ack_tx, _ack_rx) = tokio::sync::oneshot::channel();
+            // A closed channel means the receiver has gone.
             let _ = reopen.send(ReopenCell { embedded: Err(reason), ack: ack_tx });
         }
     }
@@ -3900,6 +3912,7 @@ impl Vm {
                     }
                 }
                 Ok(None) => {}
+                // Record worker failure and wake pending requests below.
                 Err(_) => {
                     if let Some(disk) = self.regions[i].disk_mut() {
                         disk.failed = true;
@@ -4153,6 +4166,7 @@ impl Vm {
                     && !s.queue.iter().any(|(c, _, _, _)| c.disk_id == disk_id)
             },
             |bell| {
+                // Bounded wait only. Recheck the worker state after every wake.
                 let _ = bell.wait(100);
                 Ok(())
             },
@@ -4187,6 +4201,7 @@ impl Vm {
         };
         worker.drain_blocking();
         for index in 0..self.regions.len() {
+            // Finish pending work during teardown. No further requests will be served.
             let _ = self.harvest_disk_outcomes(index);
         }
     }
@@ -4362,8 +4377,10 @@ impl Vm {
                 // Best-effort release of UFFD-WP before propagating or skipping so no guest vCPU
                 // stays wedged on `protect_ranges`.
                 for r in &protect_ranges {
+                    // Undo partial fault registration while preserving the original error.
                     let _ = self.uffd().writeprotect(base + r.start, r.end - r.start, false);
                     for uz in self.regions[index].layout.unregistered_zeros_in(r.clone()) {
+                        // Undo partial fault registration while preserving the original error.
                         let _ = self.uffd().unregister(base + uz.start, uz.end - uz.start);
                     }
                 }
@@ -4632,8 +4649,10 @@ impl Vm {
     fn release_reclaim_wp_and_vq(&mut self, index: usize, base: u64, wp: ReclaimWpState) {
         let ReclaimWpState { protect_ranges, deferred_wp, .. } = wp;
         for r in &protect_ranges {
+            // Undo partial fault registration while preserving the original error.
             let _ = self.uffd().writeprotect(base + r.start, r.end - r.start, false);
             for uz in self.regions[index].layout.unregistered_zeros_in(r.clone()) {
+                // Undo partial fault registration while preserving the original error.
                 let _ = self.uffd().unregister(base + uz.start, uz.end - uz.start);
             }
         }
@@ -4863,6 +4882,7 @@ impl Vm {
     #[cfg(target_os = "linux")]
     fn discard_active_reclaim_on_dead_peer(&mut self) {
         self.gone.store(true, Ordering::Release);
+        // Remove the entry. Its old value is no longer needed.
         let _ = std::mem::replace(&mut self.filling, Filling::Eager);
         self.pending_faults.clear();
         let active_index = self.active_reclaim.take().map(|a| a.index);
@@ -4887,12 +4907,14 @@ impl Vm {
                 }
                 DeferredReclaimOp::Window(req) => {
                     release_cell_async(&self.runtime, req.cell);
+                    // A closed channel means the receiver has gone.
                     let _ = req.answer.send(Err(Errno::EIO));
                 }
             }
         }
         while let Some(req) = self.pending_windows.pop_front() {
             release_cell_async(&self.runtime, req.cell);
+            // A closed channel means the receiver has gone.
             let _ = req.answer.send(Err(Errno::EIO));
         }
         self.refresh_vq_parked_barriers();
@@ -5538,9 +5560,11 @@ impl Vm {
             }
             if let Some(err) = arm_err {
                 for prev in &protect_ranges[..=armed] {
+                    // Undo partial fault registration while preserving the original error.
                     let _ =
                         self.uffd().writeprotect(base + prev.start, prev.end - prev.start, false);
                     for uz in self.regions[index].layout.unregistered_zeros_in(prev.clone()) {
+                        // Undo partial fault registration while preserving the original error.
                         let _ = self.uffd().unregister(base + uz.start, uz.end - uz.start);
                     }
                 }
@@ -5980,6 +6004,7 @@ impl Vm {
                 }
             }
             if let Some(disk) = self.regions[index].disk_mut() {
+                // Finish pending work during teardown. No further requests will be served.
                 let _ = disk.stop_and_wait_lookahead();
             }
             if !peer_exited && self.peer.has_exited() {
@@ -6057,6 +6082,7 @@ impl Vm {
                 && window_len > 0
                 && let Filling::Faults(uffd) = &self.filling
             {
+                // A concurrent fault resolution may already have woken the waiter.
                 let _ = uffd.wake(base, window_len);
             }
         }
@@ -6340,6 +6366,7 @@ impl Vm {
                     if slow.region_index == region_index { Errno::EINVAL } else { Errno::EIO };
                 slow.reply(Err(err));
             }
+            // Bounded wait only. Recheck the worker state after every wake.
             let _ = handle.reply_bell.wait(2);
         }
         while let Ok(slow) = self.vq_slow_rx.try_recv() {
@@ -6434,6 +6461,7 @@ impl Vm {
                         self.vq_broken.store(true, Ordering::Release);
                     }
                 } else {
+                    // Bounded wait only. Recheck the worker state after every wake.
                     let _ = handle.reply_bell.wait(5);
                 }
             }
@@ -6480,6 +6508,7 @@ impl Vm {
                 self.revoked_commit_queues.remove(&handle.device);
                 handle.signal_stop();
                 self.quiesce_commit_queue_publish(&handle);
+                // Remove the entry. Its old value is no longer needed.
                 let _ = handle.thread.take();
                 self.vq_broken.store(true, Ordering::Release);
                 RevokeOutcome::Failed
@@ -6596,7 +6625,7 @@ impl Vm {
         serve_slow: bool,
     ) -> Result<T, String> {
         loop {
-            let _ = self.drain_ready_cold_faults()?;
+            self.drain_ready_cold_faults()?;
             while let Some(fault) = self.pending_faults.pop_front() {
                 self.fault_sync(fault)?;
             }
@@ -6677,6 +6706,7 @@ impl Vm {
             Ok(inner) => (inner, Ok(())),
             Err(err) => (Err(Errno::EIO), Err(err)),
         };
+        // A closed channel means the receiver has gone.
         let _ = answer.send(reply);
         reply_bell.ring();
         ended
@@ -6816,6 +6846,7 @@ impl Vm {
         if self.commit_queues[q_idx].ctrl_tx.send(VqWorkerCtrl::Detach { reply: reply_tx }).is_err()
         {
             self.failed_commit_queues.insert(device.to_owned());
+            // Remove the entry. Its old value is no longer needed.
             let _ = self.commit_queues.remove(q_idx);
             return Ok(Err(format!("commit queue for {device:?} exited before detach")));
         }
@@ -6843,6 +6874,7 @@ impl Vm {
                 self.failed_commit_queues.insert(device.to_owned());
                 handle.signal_stop();
                 self.quiesce_commit_queue_publish(&handle);
+                // Remove the entry. Its old value is no longer needed.
                 let _ = handle.thread.take();
                 self.vq_broken.store(true, Ordering::Release);
                 Err(err)
@@ -7342,7 +7374,7 @@ impl Vm {
             };
             #[cfg(not(target_os = "linux"))]
             let wait_ms = 100;
-            let _ = self.wait_timeout(wait_ms)?;
+            self.wait_timeout(wait_ms)?;
         }
         #[cfg(target_os = "linux")]
         self.finish_disk_commits();
@@ -7361,7 +7393,7 @@ impl Vm {
         if self.turns_since_reclaim_check >= RECLAIM_BUSY_TURN_CADENCE {
             self.turns_since_reclaim_check = 0;
             if let Some(index) = self.next_reclaim_disk() {
-                let _ = self.step_reclaim_disk_private(index)?;
+                self.step_reclaim_disk_private(index)?;
             }
         }
         Ok(())
@@ -7509,6 +7541,7 @@ impl Vm {
         let embedded = match embedded {
             Ok(embedded) => embedded,
             Err(err) => {
+                // A closed channel means the receiver has gone.
                 let _ = ack.send(Err(err.clone()));
                 return Err(err);
             }
@@ -7517,6 +7550,7 @@ impl Vm {
         let blocks = match open_blocks(&embedded) {
             Ok(blocks) => blocks,
             Err(err) => {
+                // A closed channel means the receiver has gone.
                 let _ = ack.send(Err(err.clone()));
                 return Err(err);
             }
@@ -7524,6 +7558,7 @@ impl Vm {
         self.memory = Some(MemoryHandle { blocks, cell, embedded });
         let rebound = self.rebind_memory_extents(&placed);
         drop(swap_hold);
+        // A closed channel means the receiver has gone.
         let _ = ack.send(rebound.clone());
         rebound
     }
@@ -7723,7 +7758,7 @@ impl Vm {
             }
             return Ok(());
         }
-        let _ = self.fault_inner(fault, true, Instant::now(), false, false)?;
+        self.fault_inner(fault, true, Instant::now(), false, false)?;
         Ok(())
     }
 
@@ -7739,7 +7774,7 @@ impl Vm {
             }
             return Ok(());
         }
-        let _ = self.fault_inner(fault, false, Instant::now(), true, false)?;
+        self.fault_inner(fault, false, Instant::now(), true, false)?;
         Ok(())
     }
 
@@ -7747,7 +7782,7 @@ impl Vm {
     /// `force_wp` is true, preserving a UFFD-WP freeze during `reclaim_disk_private` (board 15781).
     #[cfg(target_os = "linux")]
     fn fault_sync_wp(&mut self, fault: Fault, force_wp: bool) -> Result<(), String> {
-        let _ = self.fault_inner(fault, false, Instant::now(), true, force_wp)?;
+        self.fault_inner(fault, false, Instant::now(), true, force_wp)?;
         Ok(())
     }
 
@@ -7777,6 +7812,7 @@ impl Vm {
         if self.regions[index].layout.is_unmapped(offset)
             || self.regions[index].disk().is_some_and(|disk| offset >= disk.size)
         {
+            // A concurrent fault resolution may already have woken the waiter.
             let _ = self.uffd().wake(address, ps);
             return Ok(FaultOutcome::Resolved(Some(address..address + ps)));
         }
@@ -8371,6 +8407,7 @@ impl Vm {
         // A stream gone, none waits for the answer.
         let _ = answer.send(answered);
         for extra in extra_answers {
+            // A closed channel means the receiver has gone.
             let _ = extra.send(answered);
         }
         ended
@@ -8694,11 +8731,13 @@ impl Vm {
         if self.regions[index].layout.is_unmapped(offset)
             || self.regions[index].disk().is_some_and(|disk| offset >= disk.size)
         {
+            // A concurrent fault resolution may already have woken the waiter.
             let _ = uffd.wake(address, ps);
             return Ok(false);
         }
         if fault.wp {
             if self.regions[index].layout.is_unregistered_zeros(offset) {
+                // A concurrent fault resolution may already have woken the waiter.
                 let _ = uffd.wake(address, ps);
                 return Ok(false);
             }
@@ -8888,17 +8927,20 @@ impl Vm {
                         if active.unregister(base, size).is_err() {
                             for (&start, &(len, _)) in &region.layout.0 {
                                 if len > 0 {
+                                    // Undo partial fault registration while preserving the original error.
                                     let _ = active.unregister(base + start, len);
                                 }
                             }
                         }
                     }
                     if let Some(addr) = fault_addr {
+                        // Undo partial fault registration while preserving the original error.
                         let _ = active.unregister(addr, ps);
                     }
                     drop(active);
                 }
                 if !self.peer.is_self() {
+                    // The failed peer may already have exited.
                     let _ = self.peer.kill();
                 }
             };
@@ -10315,7 +10357,7 @@ impl Vm {
                     if self.regions[index].nodes().is_some_and(|nodes| nodes.contains_key(&node)) {
                         return Ok(ColdFinishOutcome::Done);
                     }
-                    let _ = self.map_node(index, node)?;
+                    self.map_node(index, node)?;
                     return Ok(ColdFinishOutcome::Done);
                 }
                 drop(steps);
@@ -10580,6 +10622,7 @@ impl Vm {
             // cladefs: outside the simulation: a VM memory thread blocks on the runtime.
             self.runtime.block_on(async {
                 for handle in handles {
+                    // The background task can be cancelled during teardown.
                     let _ = handle.await;
                 }
             });
@@ -10644,6 +10687,7 @@ impl Vm {
             let cancel_ref = &cancel;
             let daemon_ref = &daemon;
             let cell_ref = &cell;
+            // Speculative warming only. Demand reads report their own failures.
             let _ = blocks
                 .warm_tree_async_with(
                     MAX_WARM_LEAVES,
@@ -10672,6 +10716,7 @@ impl Vm {
                             let mut buf = vec![0u8; block_len].into_boxed_slice();
                             match cached.try_read_present(offset, &mut buf) {
                                 Ok(true) => {}
+                                // Speculative lookahead stops on a failed cache probe.
                                 Ok(false) | Err(_) => return Ok(None),
                             }
                             if cell.halted().is_some() {
@@ -10904,6 +10949,7 @@ impl Vm {
                             let mut buf = vec![0u8; block_len].into_boxed_slice();
                             match cached.try_read_present(offset, &mut buf) {
                                 Ok(true) => {}
+                                // Speculative lookahead stops on a failed cache probe.
                                 Ok(false) | Err(_) => return Ok(None),
                             }
                             // Post-read halt check before parsing metadata from shared cache.
@@ -10921,6 +10967,7 @@ impl Vm {
                 tracker_for_task.schedule_reclaim_if_needed(&runtime, &blocks);
                 match res {
                     Ok(Some(runs)) => runs,
+                    // Speculative lookahead stops on a failed cache probe.
                     Ok(None) | Err(_) => return,
                 }
             };
@@ -11490,6 +11537,7 @@ impl Drop for Vm {
                     DeferredReclaimOp::VqSlow(slow) => slow.reply(Err(Errno::EIO)),
                     DeferredReclaimOp::Window(req) => {
                         release_cell_async(&self.runtime, req.cell);
+                        // A closed channel means the receiver has gone.
                         let _ = req.answer.send(Err(Errno::EIO));
                     }
                 }
@@ -11506,11 +11554,13 @@ impl Drop for Vm {
         drop(self.registered.take());
         while let Some(req) = self.pending_windows.pop_front() {
             release_cell_async(&self.runtime, req.cell);
+            // A closed channel means the receiver has gone.
             let _ = req.answer.send(Err(Errno::EIO));
         }
         if let Some(windows) = self.windows.take() {
             while let Ok(req) = windows.try_recv() {
                 release_cell_async(&self.runtime, req.cell);
+                // A closed channel means the receiver has gone.
                 let _ = req.answer.send(Err(Errno::EIO));
             }
             drop(windows);
@@ -11615,6 +11665,7 @@ fn fence_eager_pinned_until_exit(
                                 deadline.saturating_duration_since(tokio::time::Instant::now());
                             tokio::time::sleep(RETRY_INTERVAL.min(left)).await;
                         }
+                        // Retry until the kill deadline checked by the loop.
                         Err(_) => {
                             // Loop iteration above enforces `deadline` and sends `SIGKILL`.
                         }
@@ -13143,6 +13194,7 @@ impl FlushShared<CellBlocks> {
                 }
                 Ok(TryInlineFlush::Done(Err(())))
             }
+            // Record worker failure and wake pending requests below.
             Err(_) => {
                 {
                     let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -13421,6 +13473,7 @@ struct DiskCopyPool {
 #[cfg(target_os = "linux")]
 impl DiskCopyPool {
     fn global() -> &'static Self {
+        // The process shares worker threads across disks. Jobs carry their own disk state.
         static POOL: OnceLock<DiskCopyPool> = OnceLock::new();
         POOL.get_or_init(|| {
             let count = disk_pool_threads();
@@ -13571,6 +13624,7 @@ impl PermitWaitGuard {
         if !s.waiters[pos].granted {
             return None;
         }
+        // Remove the entry. Its old value is no longer needed.
         let _ = s.waiters.remove(pos);
         self.taken = true;
         Some(DiskReclaimPermit { state: Arc::clone(&self.state) })
@@ -13677,6 +13731,7 @@ impl DiskReclaimPool {
                         cv.notify_all();
                     }
                     for handle in handles {
+                        // Joining for teardown. A panicked worker has already stopped.
                         let _ = handle.join();
                     }
                     return Err(format!("spawning shared disk reclaim pool worker {i}: {err}"));
@@ -13689,6 +13744,7 @@ impl DiskReclaimPool {
     }
 
     fn global() -> Result<Arc<Self>, String> {
+        // The process shares worker threads across disks. Jobs carry their own disk state.
         static POOL: Mutex<Option<Arc<DiskReclaimPool>>> = Mutex::new(None);
         let mut guard = POOL.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(pool) = guard.as_ref() {
@@ -13820,6 +13876,7 @@ impl ReclaimWorker {
             // and are already dropped before `_guard` signals `in_flight == 0`.
             drop(_permit);
             if let Ok(outcome) = res {
+                // A closed channel means the receiver has gone.
                 let _ = done_tx.send(outcome);
             }
             drop(done_tx);
@@ -13985,6 +14042,7 @@ struct DiskFlushPool {
 #[cfg(target_os = "linux")]
 impl DiskFlushPool {
     fn global() -> &'static Self {
+        // The process shares worker threads across disks. Jobs carry their own disk state.
         static POOL: OnceLock<DiskFlushPool> = OnceLock::new();
         POOL.get_or_init(|| {
             let state = Arc::new((Mutex::new(FlushPoolState::default()), Condvar::new()));
@@ -14447,6 +14505,7 @@ where
                     drop(s);
                     self.shared.ring_all();
                 }
+                // Record worker failure and wake pending requests below.
                 Err(_) => {
                     let mut s = self.shared.state.lock().unwrap_or_else(PoisonError::into_inner);
                     s.panicked = true;
@@ -14592,11 +14651,13 @@ impl<J: Send + 'static, O: Send + 'static, B: Send + 'static> CommitWorker<J, O,
                     Ok(output) => {
                         let tx = done_tx.lock().unwrap_or_else(PoisonError::into_inner);
                         if let Some(tx) = tx.as_ref() {
+                            // A closed channel means the receiver has gone.
                             let _ = tx.send(output);
                         }
                         drop(tx);
                         bell.ring();
                     }
+                    // Record worker failure and wake pending requests below.
                     Err(_) => {
                         // Drop `done_tx` before ringing `bell` so `try_recv_copy` immediately sees
                         // `Disconnected` when woken, matching the dedicated-thread exit order.
@@ -14630,6 +14691,7 @@ impl<J: Send + 'static, O: Send + 'static, B: Send + 'static> CommitWorker<J, O,
             idle_shrink_delay,
         });
         let weak_driver = Arc::downgrade(&driver);
+        // Once initialized, keep the first registration.
         let _ = flush.wake_pool.set(Arc::new(move || {
             if let Some(drv) = weak_driver.upgrade() {
                 drv.schedule();
@@ -15360,11 +15422,13 @@ fn flush_queued_batch_with(
         write_coalesced_commits(blocks, &batch[seg_start..], coalesce_buf, ps)
     })();
     if let Err(err) = write_res {
+        // Abandon this failed batch. Preserve the original request error.
         let _ = blocks.abort_staged();
         return Err(err);
     }
     if !should_flush {
         if let Err(err) = blocks.stage().map_err(|err| format!("staging its image: {err:#}")) {
+            // Abandon this failed batch. Preserve the original request error.
             let _ = blocks.abort_staged();
             return Err(err);
         }
@@ -15763,6 +15827,7 @@ fn poll_pending_vq_completion<B>(
     match flush.poll_flushed_seq(disk_id) {
         Ok(Ok(flushed)) if flushed >= target_seq => Some(0),
         Ok(Ok(_)) => None,
+        // Translate the failure to the caller's error type.
         Ok(Err(())) | Err(_) => Some(Errno::EIO.raw().cast_unsigned()),
     }
 }
@@ -16734,6 +16799,7 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
         // Complete any durable Fast WAL flushes and answered slow-path commits before checking
         // control commands.
         if broken_err.is_none() && !pending_durable.is_empty() {
+            // Failure is recorded through broken_err.
             let _ = drain_ready_durable(
                 &mut cfg,
                 &mut broken_err,
@@ -16789,6 +16855,7 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                         )
                     }
                     .map_err(vq_err_string);
+                    // A closed channel means the receiver has gone.
                     let _ = reply.send(res);
                     cfg.reply_bell.ring();
                 }
@@ -16837,6 +16904,7 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                         (cfg.next_avail, cfg.next_used, dirty, all)
                     })
                     .map_err(vq_err_string);
+                    // A closed channel means the receiver has gone.
                     let _ = reply.send(res);
                     cfg.reply_bell.ring();
                 }
@@ -16890,6 +16958,7 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                             (cfg.next_avail, cfg.next_used, dirty, all)
                         })
                     };
+                    // A closed channel means the receiver has gone.
                     let _ = reply.send(res);
                     cfg.reply_bell.ring();
                     stop = true;

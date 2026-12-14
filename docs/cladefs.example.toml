@@ -140,4 +140,6 @@ lease_secs = 600
 # dir = "/var/lib/cladefsd/wal"
 # segment_bytes = "64MiB"      # 4 KiB multiple in 64KiB..=1GiB (default 64MiB)
 # preallocate_segments = 2     # recycled/pre-extended spare segments kept ready (default 2, max 64)
-# max_bytes = "4GiB"           # optional soft byte budget before WAL commits wait and nudge cold uploads (unset = uncapped)
+# max_bytes = "4GiB"           # optional soft byte budget before WAL commits reserve/wait and nudge cold uploads (unset = auto-sized from WAL filesystem minus reserve_bytes)
+# reserve_bytes = "16GiB"      # filesystem free-space headroom reserved when auto-sizing max_bytes (default min(16GiB, 10% of WAL volume))
+# detach_idle_secs = 2         # optional idle grace window before clearing head.wal on caught-up open Fsync::Wal cells (unset = keep attached while writable)

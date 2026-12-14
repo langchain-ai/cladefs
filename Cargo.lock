@@ -1116,6 +1116,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "cladefs_fskit"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "block_device",
+ "bucket_cell",
+ "cladefs_config",
+ "cladefs_core",
+ "cladefs_fs",
+ "cladefs_lisafs_guest",
+ "cladefs_wire",
+ "cladefsd",
+ "extent_device",
+ "libc",
+ "local_cell",
+ "log",
+ "madsim-tokio",
+ "tempfile",
+ "unkernel_host",
+ "url",
+ "v8_wasm",
+]
+
+[[package]]
 name = "cladefs_gofer"
 version = "0.1.0"
 dependencies = [
@@ -1129,6 +1153,7 @@ dependencies = [
  "libc",
  "libcladefs",
  "log",
+ "proptest",
  "tempfile",
  "unkernel_host",
  "v8_wasm",
@@ -1240,6 +1265,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.0",
+ "shuttle",
  "tempfile",
  "tokio-stream",
  "tonic-health",
@@ -5331,6 +5357,7 @@ dependencies = [
  "anyhow",
  "libc",
  "log",
+ "proptest",
  "sha2 0.11.0",
  "thiserror",
  "v8_wasm",

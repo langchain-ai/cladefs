@@ -26,6 +26,14 @@ permissions:
   contents: read
 
 jobs:
+  hand-mutants:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/bazel
+      - run: scripts/check-hand-mutants.sh
+
   # board 8605: RustSec's advisories against every lock (scripts/audit.sh advisories, deny.toml,
   # which allows the known ones by ID, each with its reason and task): nightly, not on each push, so
   # that one published overnight fails no unrelated push and none lands unseen. What it found is

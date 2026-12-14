@@ -1,0 +1,347 @@
+{
+  "schema_version": 1,
+  "id": "2026-12-12-fskit-bench-lima-xfs",
+  "recorded_at": "2026-12-12T12:17:00Z",
+  "kind": "benchmark",
+  "title": "Lima vz Ubuntu 26.04 native XFS baseline (fio + metadata + pgbench)",
+  "tags": [
+    "fskit",
+    "baseline",
+    "lima",
+    "xfs",
+    "fio",
+    "pgbench"
+  ],
+  "source": {
+    "commit": "060052b79dcfca3d269e6263f2c356f2ffb2ab5e",
+    "branch": "t3/ext4-online-resize-benchmarks",
+    "dirty": false,
+    "baseline_id": "2026-12-12-fskit-bench-apfs"
+  },
+  "environment": {
+    "host": "ramons-macbook-pro-lima-vz",
+    "arch": "arm64",
+    "os": "ubuntu-26.04",
+    "kernel": "Linux arm64 (Lima vz)",
+    "cpu_model": "Apple M5 Pro (4 vCPUs)",
+    "cpus": 4,
+    "isolated_bench": false,
+    "build_config": "lima-vz-native",
+    "filesystem": "xfs (lima vz)"
+  },
+  "command": "limactl shell cladefs-bench python3 macos/CladeFS/scripts/bench-fskit.py lima_xfs /var/tmp/mnt_xfs",
+  "cases": [
+    {
+      "suite": "fio",
+      "name": "seq-write-1m",
+      "parameters": {
+        "bs": "1M",
+        "size": "256M",
+        "end_fsync": true
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 1790.21,
+          "unit": "MiB/s",
+          "direction": "higher_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "fio",
+      "name": "seq-read-1m",
+      "parameters": {
+        "bs": "1M",
+        "size": "256M"
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 9846.15,
+          "unit": "MiB/s",
+          "direction": "higher_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "fio",
+      "name": "rand-read-4k",
+      "parameters": {
+        "bs": "4k",
+        "size": "256M",
+        "runtime_s": 6,
+        "qd": 1
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 47635.9,
+          "unit": "ops/s",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "latency_mean",
+          "value": 20.57,
+          "unit": "us",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "fio",
+      "name": "rand-write-4k",
+      "parameters": {
+        "bs": "4k",
+        "size": "256M",
+        "runtime_s": 6,
+        "qd": 1,
+        "end_fsync": true
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 577225.9,
+          "unit": "ops/s",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "latency_mean",
+          "value": 1.01,
+          "unit": "us",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "fio",
+      "name": "sync-write-4k",
+      "parameters": {
+        "bs": "4k",
+        "size": "64M",
+        "runtime_s": 6,
+        "qd": 1,
+        "fsync": 1
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 7724.5,
+          "unit": "ops/s",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "latency_mean",
+          "value": 126.61,
+          "unit": "us",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "latency_p99",
+          "value": 436.22,
+          "unit": "us",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "metadata",
+      "name": "create-2k-1k",
+      "parameters": {
+        "dirs": 20,
+        "files_per_dir": 100,
+        "file_bytes": 1024
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 68721.1,
+          "unit": "ops/s",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "elapsed",
+          "value": 29.1,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "metadata",
+      "name": "stat-2k",
+      "parameters": {
+        "files": 2000
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 1143729.6,
+          "unit": "ops/s",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "elapsed",
+          "value": 1.7,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "metadata",
+      "name": "readdir-20-dirs",
+      "parameters": {
+        "dirs": 20,
+        "files_per_dir": 100
+      },
+      "metrics": [
+        {
+          "name": "elapsed",
+          "value": 0.4,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "metadata",
+      "name": "read-2k-1k",
+      "parameters": {
+        "files": 2000,
+        "file_bytes": 1024
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 277699.0,
+          "unit": "ops/s",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "elapsed",
+          "value": 7.2,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "metadata",
+      "name": "unlink-2k",
+      "parameters": {
+        "files": 2000
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 291403.9,
+          "unit": "ops/s",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "elapsed",
+          "value": 6.9,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "pgbench",
+      "name": "init",
+      "parameters": {
+        "scale": 10,
+        "shared_buffers": "128MB",
+        "fsync": true,
+        "synchronous_commit": true
+      },
+      "metrics": [
+        {
+          "name": "elapsed",
+          "value": 0.47,
+          "unit": "s",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "pgbench",
+      "name": "tpcb-1c",
+      "parameters": {
+        "scale": 10,
+        "clients": 1,
+        "threads": 1,
+        "duration_s": 12,
+        "fsync": true,
+        "synchronous_commit": true
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 3031.4,
+          "unit": "ops/s",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "latency_mean",
+          "value": 0.33,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "pgbench",
+      "name": "tpcb-4c",
+      "parameters": {
+        "scale": 10,
+        "clients": 4,
+        "threads": 4,
+        "duration_s": 12,
+        "fsync": true,
+        "synchronous_commit": true
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 7075.5,
+          "unit": "ops/s",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "latency_mean",
+          "value": 0.565,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "pgbench",
+      "name": "select-4c",
+      "parameters": {
+        "scale": 10,
+        "clients": 4,
+        "threads": 4,
+        "duration_s": 12,
+        "select_only": true
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 283196.0,
+          "unit": "ops/s",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "latency_mean",
+          "value": 0.014,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        }
+      ]
+    }
+  ],
+  "notes": "Lima vz VM (4 vCPU, 4 GiB RAM) native XFS loopback image."
+}

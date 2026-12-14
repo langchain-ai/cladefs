@@ -78,10 +78,24 @@ struct Kept {
     /// cladefs: the most their part caches keep, if not all they can (`CLADEFSD_PART_CACHE_BYTES`):
     /// so that they evict.
     cache_bytes: Option<u64>,
-    /// cladefs (board 16717): whether each host mounts a POSIX WAL volume (`[wal].dir`) at
-    /// [`wal_dir`], separate from its local JBOD root so crashes and StatefulSet PVC reattachment
-    /// can be simulated independently.
+    /// cladefs (board 16717): whether each host mounts a single shared POSIX WAL volume
+    /// (`[wal].dir`) at [`wal_dir`], separate from its local JBOD root so crashes and StatefulSet
+    /// PVC reattachment can be simulated independently.
     wal: bool,
+    /// cladefs (board 16996): additional `ReadWrite` JBOD disks (`disk-1..disk-N`) alongside
+    /// `disk-0`, each under its own sibling directory (`<root>/disk0`, `<root>/disk1`, ...) so
+    /// per-disk WALs, single-disk `kill_disk`, and per-disk `stall_disk` faults are completely
+    /// isolated from one another.
+    extra_rw_disks: u8,
+    /// cladefs (board 16996): when `extra_rw_disks > 0` and `wal == false`, mount each disk's WAL
+    /// at a separate top-level PVC directory (`<root>/pvc{i}`) via `[[disks]].wal_dir` so per-disk
+    /// WAL PVCs can be detached and reattached independently across hosts.
+    per_disk_wal_pvcs: bool,
+    /// Optional explicit `[wal].max_bytes` override for tests comparing per-disk WALs against a
+    /// shared `[wal].dir` under identical WAL budgets.
+    wal_max_bytes: Option<u64>,
+    /// Optional `[wal].detach_idle_secs` override for tests exercising idle detach while open.
+    wal_detach_idle_secs: Option<u64>,
 }
 
 impl Kept {
@@ -93,11 +107,45 @@ impl Kept {
         more_shards: 0,
         cache_bytes: None,
         wal: false,
+        extra_rw_disks: 0,
+        per_disk_wal_pvcs: false,
+        wal_max_bytes: None,
+        wal_detach_idle_secs: None,
     };
 
     /// Host-shared POSIX WAL (`Fsync::Wal`, board 16717).
     const fn wal() -> Self {
         Self { wal: true, ..Self::NONE }
+    }
+
+    /// Multi-disk JBOD host (`1 + extra` independent `ReadWrite` disks, each with its own
+    /// `<disk>/wal`, board 16996).
+    const fn multi_disk(extra: u8) -> Self {
+        Self { extra_rw_disks: extra, ..Self::NONE }
+    }
+
+    /// Multi-disk JBOD host with separate per-disk WAL PVC directories (`[[disks]].wal_dir`,
+    /// board 16996).
+    const fn multi_disk_pvc_wals(extra: u8) -> Self {
+        Self { extra_rw_disks: extra, per_disk_wal_pvcs: true, ..Self::NONE }
+    }
+
+    /// Multi-disk JBOD host forced onto a single shared `[wal].dir` (for comparing single-WAL vs
+    /// per-disk multi-WAL behavior on identical JBOD topologies).
+    const fn multi_disk_shared_wal(extra: u8) -> Self {
+        Self { wal: true, extra_rw_disks: extra, ..Self::NONE }
+    }
+
+    /// Overrides `[wal].max_bytes` on booted hosts.
+    const fn with_wal_max_bytes(mut self, bytes: u64) -> Self {
+        self.wal_max_bytes = Some(bytes);
+        self
+    }
+
+    /// Overrides `[wal].detach_idle_secs` on booted hosts.
+    const fn with_wal_detach_idle_secs(mut self, secs: u64) -> Self {
+        self.wal_detach_idle_secs = Some(secs);
+        self
     }
 
     /// Local disk part cache without peer sharing.
@@ -207,27 +255,45 @@ async fn boot_at(seat: Seat, root: &Path, home: Home, kept: Kept) {
     cfg.daemon.control_socket = Some(PathBuf::from(SocketAddr::new(ip, CONTROL).to_string()));
     cfg.daemon.tenants_dir = Some(root.join("tenants"));
     cfg.memory.bytes = Some(ByteSize(256 << 20));
-    cfg.disks.push(DiskEntryConfig {
-        id: Some("disk-0".to_owned()),
-        path: root.to_path_buf(),
-        cap: None,
-        headroom: None,
-        cache_cap: None,
-        dirty_budget: None,
-        placement: PlacementSpec::ReadWrite,
-    });
-    for shard in 1..=kept.more_shards {
+    if kept.extra_rw_disks > 0 {
+        for idx in 0..=kept.extra_rw_disks {
+            cfg.disks.push(DiskEntryConfig {
+                id: Some(format!("disk-{idx}")),
+                path: root.join(format!("disk{idx}")),
+                cap: None,
+                headroom: None,
+                cache_cap: None,
+                dirty_budget: None,
+                placement: PlacementSpec::ReadWrite,
+                wal_dir: (kept.per_disk_wal_pvcs && !kept.wal)
+                    .then(|| root.join(format!("pvc{idx}"))),
+            });
+        }
+    } else {
         cfg.disks.push(DiskEntryConfig {
-            id: Some(format!("disk-{shard}")),
-            path: root.join(format!("cache{shard}")),
+            id: Some("disk-0".to_owned()),
+            path: root.to_path_buf(),
             cap: None,
             headroom: None,
             cache_cap: None,
             dirty_budget: None,
-            // Drain placement keeps cells on disk-0 while letting this shard cache parts and
-            // survive simulated `kill_disk` independently (board 15001, board 15027).
-            placement: PlacementSpec::Drain,
+            placement: PlacementSpec::ReadWrite,
+            wal_dir: None,
         });
+        for shard in 1..=kept.more_shards {
+            cfg.disks.push(DiskEntryConfig {
+                id: Some(format!("disk-{shard}")),
+                path: root.join(format!("cache{shard}")),
+                cap: None,
+                headroom: None,
+                cache_cap: None,
+                dirty_budget: None,
+                // Drain placement keeps cells on disk-0 while letting this shard cache parts and
+                // survive simulated `kill_disk` independently (board 15001, board 15027).
+                placement: PlacementSpec::Drain,
+                wal_dir: None,
+            });
+        }
     }
     cfg.disk.part_cache = kept.part_cache || kept.peers.is_some() || kept.more_shards > 0;
     cfg.disk.cache_cap = kept.cache_bytes.map(ByteSize);
@@ -240,6 +306,15 @@ async fn boot_at(seat: Seat, root: &Path, home: Home, kept: Kept) {
         // chunking under fault injection.
         cfg.wal.segment_bytes = Some(ByteSize(64 << 10));
         cfg.wal.preallocate_segments = Some(2);
+    } else if kept.extra_rw_disks > 0 {
+        cfg.wal.segment_bytes = Some(ByteSize(64 << 10));
+        cfg.wal.preallocate_segments = Some(2);
+    }
+    if let Some(max_bytes) = kept.wal_max_bytes {
+        cfg.wal.max_bytes = Some(ByteSize(max_bytes));
+    }
+    if let Some(secs) = kept.wal_detach_idle_secs {
+        cfg.wal.detach_idle_secs = Some(secs);
     }
     if let Some(peers) = peers {
         cfg.peers.address = Some(SocketAddr::new(ip, PEERS).to_string());
@@ -377,6 +452,15 @@ fn unfence_host(node: madsim::task::NodeId) {
     fenced_hosts().lock().unwrap().retain(|entry| *entry != key);
 }
 
+/// Kills `node` and retries until `node_local::kill` confirms it stayed down through the full
+/// drain window, then forgets its daemon handle so a delayed `exit_and_restart` timer from an
+/// earlier failed boot cannot leave the node running before `host_fs::lose` or quiet checks
+/// (board 17030).
+async fn kill_down(node: madsim::task::NodeId) {
+    while !node_local::kill(node).await {}
+    forget_daemon(node);
+}
+
 /// Fences `node` so any delayed supervised restart parks before touching disk or bucket, then
 /// kills it until `node_local::kill` observes it stayed down through its full drain (board 16324,
 /// review 696 #4333).
@@ -388,15 +472,15 @@ async fn fence_host(node: madsim::task::NodeId) {
             fenced.push(key);
         }
     }
-    while !node_local::kill(node).await {}
-    forget_daemon(node);
+    kill_down(node).await;
 }
 
 /// cladefs: kills simulated host `node` and starts it again, as `node_local::restart` does, its
 /// daemon forgotten between: so that none takes the killed one, which says it serves still, for
 /// the one its start boots (board 15001).
 async fn restart_host(node: madsim::task::NodeId) {
-    node_local::kill(node).await;
+    // Down still or started again meanwhile, `start` kills and replaces it next.
+    let _ = node_local::kill(node).await;
     forget_daemon(node);
     node_local::start(node);
 }
@@ -1432,6 +1516,9 @@ async fn try_take(host: u8, cell: u64, token: u64) -> Result<(), String> {
                         err.code(),
                         err.message()
                     );
+                    last = format!("AlreadyExists (drop_cell: {:?} {})", err.code(), err.message());
+                } else {
+                    last = "AlreadyExists".to_owned();
                 }
                 madsim::time::sleep(Duration::from_millis(200)).await;
             }
@@ -2926,7 +3013,8 @@ async fn ephemeral_promotion_survives_crashes_and_takeover() {
     if kill_mid {
         let after = Duration::from_millis(madsim::rand::thread_rng().gen_range(5..80));
         madsim::time::sleep(after).await;
-        node_local::kill(nodes[0].id()).await;
+        // Replaced immediately by `node_local::restart` next.
+        let _ = node_local::kill(nodes[0].id()).await;
         node_local::restart(nodes[0].id()).await;
     }
     let first = promoting.await.unwrap();
@@ -3181,6 +3269,132 @@ async fn fork_ephemeral(
     Ok((parent, child.into_inner().cell))
 }
 
+use cladefs::cladefsd::migration::{TargetFault, target_fault};
+
+/// Board 17160. Lose the source before it can retry a durable acceptance. The
+/// reaper and boot recovery must each save the staged head from the collector.
+#[madsim::test]
+async fn accepted_promotion_survives_idle_reaping() {
+    recover_staged_promotion(false).await;
+}
+
+#[madsim::test]
+async fn accepted_promotion_survives_target_restart() {
+    recover_staged_promotion(true).await;
+}
+
+async fn recover_staged_promotion(restart: bool) {
+    use cladefs::cladefsd::control::proto::{
+        AbortEphemeralPromotionRequest, HandOverEphemeralCellRequest, MigrateEphemeralCellRequest,
+        PrepareEphemeralPromotionRequest, PromoteEphemeralCellRequest,
+    };
+    let (bucket, faults) = world();
+    faults.set(bucket_cell::faults::Odds::NONE);
+    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::ephemeral(2));
+    let manager = manager();
+    let (parent, child) = fork_ephemeral(&nodes[0], &manager).await.unwrap();
+    let id = cladefs::CellId { tenant: 0, id: child };
+    manager
+        .spawn(async move {
+            let mut client = connect(1).await;
+            client
+                .prepare_ephemeral_promotion(PrepareEphemeralPromotionRequest {
+                    tenant: 0,
+                    cell: child,
+                    token: 1,
+                })
+                .await
+                .unwrap();
+            // Stop pre-copy to permit migration. The staged head survives the abort.
+            client
+                .abort_ephemeral_promotion(AbortEphemeralPromotionRequest {
+                    tenant: 0,
+                    cell: child,
+                })
+                .await
+                .unwrap();
+            client
+                .migrate_ephemeral_cell(MigrateEphemeralCellRequest {
+                    tenant: 0,
+                    cell: child,
+                    peer: peer(2).to_string(),
+                })
+                .await
+                .unwrap();
+        })
+        .await
+        .unwrap();
+    let head = bucket_cell::head::get(&*bucket, id).await.unwrap().unwrap();
+    let source = head.promoting.unwrap();
+    let target = daemon_on(nodes[1].id()).unwrap();
+    target_fault(&target, Some(TargetFault::NotingTaken));
+    let result = manager
+        .spawn(async move {
+            connect(1)
+                .await
+                .hand_over_ephemeral_cell(HandOverEphemeralCellRequest { tenant: 0, cell: child })
+                .await
+                .map_err(|s| cladefs::cladefsd::control::errno(&s))
+        })
+        .await
+        .unwrap();
+    target_fault(&target, None);
+    drop(target);
+    assert_eq!(result.unwrap_err(), Some(cladefs::Errno::ENOTCONN));
+    kill_down(nodes[0].id()).await;
+    if restart {
+        restart_host(nodes[1].id()).await;
+        // Check boot itself, before the first 75s reaper tick can repair it.
+        let boot = madsim::time::Instant::now();
+        while !daemon_on(nodes[1].id()).is_some_and(|d| d.serving()) {
+            assert!(boot.elapsed() < Duration::from_secs(60), "target did not restart");
+            madsim::time::sleep(Duration::from_millis(100)).await;
+        }
+    } else {
+        madsim::time::sleep(Duration::from_secs(310)).await;
+    }
+    let parent = cladefs::CellId { tenant: 0, id: parent };
+    let buckets = [bucket_cell::layout::ephemeral_bucket(parent)].into_iter().collect();
+    bucket_cell::lifecycle::decommission(&*bucket, &buckets, source, 100).await.unwrap();
+    let mut gc = bucket_cell::collector::Collector::new();
+    gc.collect(&*bucket, 1).await.unwrap();
+    let staged = bucket_cell::head::get(&*bucket, id).await.unwrap().unwrap();
+    let destination = cladefs::ephemeral_host::host_on(daemon_on(nodes[1].id()).unwrap().host())
+        .unwrap()
+        .incarnation();
+    assert_ne!(source, destination);
+    assert!(!staged.deleted());
+    assert_eq!(staged.promoting, Some(destination));
+    manager
+        .spawn(async move {
+            connect(2)
+                .await
+                .promote_ephemeral_cell(PromoteEphemeralCellRequest {
+                    tenant: 0,
+                    cell: child,
+                    token: 2,
+                })
+                .await
+                .unwrap();
+        })
+        .await
+        .unwrap();
+    madsim::runtime::Handle::current()
+        .get_node(nodes[1].id())
+        .unwrap()
+        .spawn(async move {
+            let g = guest().await;
+            g.open_cell(id).await.unwrap();
+            assert_eq!(
+                g.read(cladefs::ExtentId { cell: parent.id, sequence: 1 }, 0, 4096).await.unwrap(),
+                block_of(99, 1)
+            );
+            g.close();
+        })
+        .await
+        .unwrap();
+}
+
 /// Board 8577: a target that takes a migration's files and never answers (failpoint
 /// `migration::file_unanswered`: its handler wedged, as a stalled disk leaves it, its connection
 /// alive) holds neither the source's rounds nor its hand-over. The rounds' request of a kept
@@ -3256,7 +3470,8 @@ async fn hand_overs_to_wedged_targets_end_within_their_bound() {
     let kept = files.iter().any(|path| path.starts_with(&segments));
     assert!(kept, "no kept segment for the rounds to send: {files:?}");
 
-    fail::cfg("migration::file_unanswered", "return").unwrap();
+    let target = daemon_on(nodes[1].id()).unwrap();
+    target_fault(&target, Some(TargetFault::FileUnanswered));
     let migrate = move || {
         let request =
             MigrateEphemeralCellRequest { tenant: 0, cell: child, peer: peer(2).to_string() };
@@ -3275,7 +3490,7 @@ async fn hand_overs_to_wedged_targets_end_within_their_bound() {
         (answered, started.elapsed())
     });
     let (answered, took) = timed.await.unwrap();
-    fail::remove("migration::file_unanswered");
+    target_fault(&target, None);
     assert_eq!(answered, Err(Some(Errno::ENOTCONN)));
     assert!(took >= PIECE_BOUND && took < PIECE_BOUND + Duration::from_secs(5), "{took:?}");
     // Given up still: it opens not.
@@ -3370,7 +3585,8 @@ async fn ephemeral_attrition(disk: bool, aborts: bool) -> Result<(), String> {
         if madsim::time::timeout(wait, &mut written).await.is_err() {
             // Killed as it writes: what it was told committed is Local, on the disk kept.
             if madsim::rand::thread_rng().gen_bool(0.5) {
-                node_local::kill(nodes[host].id()).await;
+                // Replaced immediately by `restart(host)` next.
+                let _ = node_local::kill(nodes[host].id()).await;
                 restart(host).await;
             } else {
                 written.await.unwrap();
@@ -3401,7 +3617,8 @@ async fn ephemeral_attrition(disk: bool, aborts: bool) -> Result<(), String> {
         madsim::time::sleep(Duration::from_millis(madsim::rand::thread_rng().gen_range(0..1000)))
             .await;
         if madsim::rand::thread_rng().gen_bool(0.3) {
-            node_local::kill(nodes[target].id()).await;
+            // Replaced immediately by `restart(target)` next.
+            let _ = node_local::kill(nodes[target].id()).await;
             restart(target).await;
         }
         // Board 8577: ended now and then rather than handed over, after a hand-over tried once
@@ -3686,6 +3903,114 @@ async fn ephemeral_attrition(disk: bool, aborts: bool) -> Result<(), String> {
         }
         (true, false) => Err(format!("the cell noted on hosts {noted:?}, held on {host}")),
     }
+}
+
+/// A missing origin must stop the pass before it deletes even one candidate.
+/// None of these keepers has a child head that could prove its liveness.
+#[madsim::test]
+async fn lost_history_with_standing_references() {
+    use bucket_cell::Bucket as _;
+    use bucket_cell::{bucket, collector, layout, lifecycle};
+
+    let (_, _, objects) = world_of_objects();
+    let own = ObjectBucket::new(objects, "");
+    let parent = cladefs::CellId { tenant: 0, id: 1 };
+    let child = cladefs::CellId { tenant: 0, id: 2 };
+    lifecycle::delete(&own, parent, 1, 1).await.unwrap();
+    let segment = layout::flat::segment(parent, 0, 1);
+    bucket::create(&own, &segment, vec![1]).await.unwrap();
+    for key in [
+        layout::reader_pin(parent, 1, 11),
+        layout::ephemeral_reference(parent, 1, 12, child),
+        layout::hold(parent, 1, 2, 13),
+        layout::legacy_hold(parent, 1, 2),
+        format!("{}future", layout::origin(parent, 1)),
+    ] {
+        bucket::create(&own, &key, vec![]).await.unwrap();
+        let result = collector::collect_cell(&own, parent, 2).await;
+        assert!(matches!(result, Err(bucket_cell::Error::Lost(_))), "{key}: {result:?}");
+        assert!(bucket::head(&own, &segment).await.unwrap().is_some());
+        own.delete(&key).await.unwrap();
+    }
+    collector::collect_cell(&own, parent, 3).await.unwrap();
+    assert!(bucket::head(&own, &segment).await.unwrap().is_none());
+}
+
+/// Board 17158. A GET can acknowledge a whole run before its next EpochState.
+/// Read on a different host for the first time *after* collecting the deleted cell.
+#[madsim::test]
+async fn read_only_deleted_before_state() {
+    use bucket_cell::Bucket as _;
+    use bucket_cell::layout::{self, Kind};
+    use cladefs::cladefsd::control::proto::CellKind;
+
+    let (bucket, faults, objects) = world_of_objects();
+    // Keep background BUGGIFY checkpointing off (world_of_objects enables BUGGIFY) so the 3
+    // commits stay acknowledged by GET ahead of `EpochState` (`at >= head.end`) on every seed.
+    bucket_cell::buggify::disable();
+    faults.set(bucket_cell::faults::Odds::NONE);
+    let (nodes, _roots) = hosts(2, &bucket);
+    let cell = manager()
+        .spawn(async {
+            let made = connect(1)
+                .await
+                .create_cell(CreateCellRequest {
+                    capacity: 1 << 24,
+                    kind: CellKind::Sqlite as i32,
+                    token: Some(10),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .into_inner();
+            cladefs::CellId { tenant: made.tenant, id: made.cell }
+        })
+        .await
+        .unwrap();
+    let extent = move |sequence| cladefs::ExtentId { cell: cell.id, sequence };
+    let _writer = nodes[0]
+        .spawn(async move {
+            let g = guest().await;
+            g.open_sqlite_cell(cell).await.unwrap();
+            for i in 1..=3 {
+                g.write(extent(i), 0, &block_of(i, i)).await.unwrap();
+                g.commit(cladefs::Commit::Uploaded).await.unwrap();
+            }
+            g
+        })
+        .await
+        .unwrap();
+    let reader = nodes[1]
+        .spawn(async move {
+            let g = guest().await;
+            g.open_sqlite_cell_read_only(cell).await.unwrap();
+            g
+        })
+        .await
+        .unwrap();
+    let own = ObjectBucket::new(objects, "");
+    bucket_cell::lifecycle::delete(&own, cell, 11, 11).await.unwrap();
+    let head = bucket_cell::head::get(&own, cell).await.unwrap().unwrap();
+    assert!(head.deleted() && head.of_states());
+    let listed = own.list(&cell.prefix()).await.unwrap();
+    let at = listed
+        .iter()
+        .find_map(|meta| match layout::kind(&meta.key) {
+            Kind::ReaderPin { at, .. } => Some(at),
+            _ => None,
+        })
+        .unwrap();
+    assert!(at >= head.end, "pin at {at} must require walking from {}", head.end);
+    let mut gc = bucket_cell::collector::Collector::new();
+    gc.collect(&own, 1).await.unwrap();
+    nodes[1]
+        .spawn(async move {
+            for i in 1..=3 {
+                assert_eq!(reader.read(extent(i), 0, 4096).await.unwrap(), block_of(i, i));
+            }
+        })
+        .await
+        .unwrap();
 }
 
 /// Board 16957: read-only SQLite cell opens across multiple hosts alongside an active writer,
@@ -4402,3 +4727,23 @@ async fn read_only_sqlite_buggify_storm() {
 // simulator; boards 14565-14568). Last in the file, so that the macros above are theirs too.
 #[path = "madsim/workloads/mod.rs"]
 mod workloads;
+
+/// Operator retirement in worlds where *all* hosts have been fenced or
+/// destroyed, including hosts whose disks were lost mid-fork. These worlds
+/// have no persistent ephemeral children. Leave the normal collector and
+/// the complete garbage oracle in place, including unindexed references.
+async fn retire_fenced_readers(bucket: &RoutedBucket) -> Result<(), String> {
+    use bucket_cell::lifecycle;
+    let members = bucket.ephemeral_buckets().await.map_err(|e| e.to_string())?;
+    let lost = lifecycle::ephemeral_hosts(bucket, &members).await.map_err(|e| e.to_string())?;
+    for (inc, host) in lost {
+        if host.references == 0 {
+            continue;
+        }
+        let done = lifecycle::decommission(bucket, &members, inc, usize::MAX)
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(done.left, 0);
+    }
+    Ok(())
+}

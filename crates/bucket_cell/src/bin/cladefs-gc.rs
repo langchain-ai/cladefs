@@ -11,6 +11,7 @@
 //!     [--lease SECONDS] [--metrics FILE] [--max-delete-objects N] [--max-delete-bytes N]
 //!     [--max-requests-per-second N] [--max-refused-passes N]
 //! cladefs-gc URL [--cell TENANT/CELL] --dry-run
+//! cladefs-gc URL --explain TENANT/CELL [--drop-version HEX]
 //! cladefs-gc URL --cells [--cell TENANT/CELL] [--held FILE]
 //! cladefs-gc URL --delete-cell TENANT/CELL [--force-missing]
 //! cladefs-gc URL --usage [--tenant TENANT]
@@ -146,6 +147,7 @@ fn usage() -> String {
      [--max-delete-objects N] [--max-delete-bytes N] [--max-requests-per-second N] \
      [--max-refused-passes N] | \
      cladefs-gc URL [--cell TENANT/CELL] --dry-run | \
+     cladefs-gc URL --explain TENANT/CELL [--drop-version HEX] | \
      cladefs-gc URL --cells [--cell TENANT/CELL] [--held FILE] | \
      cladefs-gc URL --delete-cell TENANT/CELL [--force-missing] | \
      cladefs-gc URL --delete-tenant TENANT | \
@@ -167,6 +169,8 @@ struct Args {
 enum Command {
     /// Collects, every so long if more than once, every cell or one.
     Collect { every: Option<Duration>, mode: Mode, cell: Option<CellId>, run: Run },
+    /// Explain a dry run, optionally modelling removal of one uploaded version.
+    Explain { cell: CellId, version: Option<u64> },
     /// Lists the live cells, of every cell or one, but those a file names.
     Cells { held: Option<PathBuf>, cell: Option<CellId> },
     /// Deletes a cell: one of no head only if `missing` says so (board 8511).
@@ -247,6 +251,14 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let args: Vec<String> = args.collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let command = match args.as_slice() {
+        ["--explain", cell, rest @ ..] => Command::Explain {
+            cell: cell.parse().map_err(|_| usage())?,
+            version: match rest {
+                [] => None,
+                ["--drop-version", id] => Some(u64::from_str_radix(id, 16).map_err(|_| usage())?),
+                _ => return Err(usage()),
+            },
+        },
         ["--cells", rest @ ..] => parse_cells(rest)?,
         ["--delete-cell", cell] => {
             Command::DeleteCell { cell: cell.parse().map_err(|_| usage())?, missing: false }
@@ -928,6 +940,47 @@ async fn dry_run_cells(
     Ok(())
 }
 
+/// A separate read-only entry point, before the write probe and the sweep machinery. Bound
+/// even retries of a transiently unavailable authority. Publish nothing until all reads succeed.
+async fn explain(bucket: &RoutedBucket, cell: CellId, version: Option<u64>) -> Result<(), String> {
+    let read = async {
+        let own = bucket.own();
+        if let Some(home) = foreign_bucket(own_number(&*own).await?, cell) {
+            return Err(format!("run against home bucket {home}"));
+        }
+        load_gc_gates(&*own).await?;
+        let shredded = shredded_tenants(bucket).await?;
+        let collector = Collector::new().shredded(shredded.clone());
+        let report = collector.explain_cell(bucket, cell, version).await.map_err(|err| {
+            // A bucket error can contain a different tenant's key. Only print the reason.
+            use bucket_cell::Error;
+            match err {
+                Error::Refused(refused) => format!("bucket read refused: {}", refused.refusal),
+                Error::NoBucket(number) => format!("bucket {number} unavailable"),
+                Error::NoCell => "cell or uploaded version not found".into(),
+                Error::Deleted => "cell deleted".into(),
+                Error::Fenced | Error::Left(_) | Error::Raced => {
+                    "roots changed or unsettled, retry".into()
+                }
+                Error::Lost(_) => "missing recovery object".into(),
+                Error::Corrupt(_) => "corrupt recovery metadata".into(),
+                Error::Read(message) => message,
+                _ => "could not read the cell or its retaining paths".into(),
+            }
+        })?;
+        if shredded != shredded_tenants(bucket).await? {
+            return Err("tenant list changed, retry".into());
+        }
+        Ok(report)
+    };
+    let report = tokio::time::timeout(Duration::from_secs(120), read)
+        .await
+        .map_err(|_| "bucket read timed out".to_owned())??;
+    let mut out = std::io::stdout().lock();
+    serde_json::to_writer(&mut out, &report).map_err(|err| err.to_string())?;
+    std::io::Write::write_all(&mut out, b"\n").map_err(|err| err.to_string())
+}
+
 /// What the requests `requests` were, of each kind made: `get 3, list 1`; `none` if none.
 fn requests_text(requests: &Requests) -> String {
     let made: Vec<String> = (Request::ALL.into_iter())
@@ -1343,7 +1396,12 @@ fn load_toml_args(raw: Vec<String>) -> Result<(Vec<String>, cladefs_config::Conf
     let is_special = rest.first().is_some_and(|f| {
         matches!(
             f.as_str(),
-            "--cells" | "--delete-cell" | "--delete-tenant" | "--usage" | "--rotate-master-key"
+            "--explain"
+                | "--cells"
+                | "--delete-cell"
+                | "--delete-tenant"
+                | "--usage"
+                | "--rotate-master-key"
         )
     });
     let is_dry_run = rest.iter().any(|a| a == "--dry-run");
@@ -1418,7 +1476,12 @@ fn main() -> Result<(), String> {
         _ => Arc::default(),
     };
     log::set_logger(&Stderr).map_err(|err| format!("a log: {err}"))?;
-    log::set_max_level(log::LevelFilter::Warn);
+    // Backend log messages can include the key of a cross-tenant reference.
+    log::set_max_level(if matches!(command, Command::Explain { .. }) {
+        log::LevelFilter::Off
+    } else {
+        log::LevelFilter::Warn
+    });
     // cladefs: its passes' requests of other buckets' cells go there (TASK-633.7): a child's pass
     // retires its reference, under its parent's cell, in its parent's bucket, and a parent's pass
     // reads its children's heads in theirs. One filtered snapshot shared across the run (board
@@ -1445,6 +1508,11 @@ fn main() -> Result<(), String> {
     runtime.block_on(async {
         let own = bucket.own();
         let own_num = match &command {
+            Command::Explain { cell, version } => {
+                return explain(&bucket, *cell, *version)
+                    .await
+                    .map_err(|err| format!("incomplete explanation for {cell}: {err}"));
+            }
             Command::Collect { .. } | Command::RotateMasterKey => None,
             _ => own_number(&*own).await?,
         };
@@ -1479,6 +1547,7 @@ fn main() -> Result<(), String> {
             probe(&*own, rand::random()).await?;
         }
         match command {
+            Command::Explain { .. } => unreachable!("returned before the write probe"),
             Command::Collect { every, mode, cell, run } => {
                 collect(&bucket, every, mode, cell, (run, stop)).await
             }

@@ -267,7 +267,7 @@ line of its message: the bug's task, or why it is no weaker. CI's `test-weakenin
 without one (`scripts/test-weakening.py`; `git config core.hooksPath scripts/hooks` checks at
 commit).
 
-## Agents check agents: split roles, a second model's review
+## Agents check agents: split roles, Sashiko reviews
 
 Models make tests and code agree by weakening the tests, and approve their own work (doc-17). So:
 
@@ -276,11 +276,27 @@ Models make tests and code agree by weakening the tests, and approve their own w
   worktree's root before anything else, and `scripts/agent-role-guard.py` (a hook in
   `.claude/settings.json`) holds it to its side: an implementer can't touch tests, specs, mutants
   or known failures, nor take an assertion out of code; a test writer can't touch code.
-- **Load-bearing changes** (dax.c and the fs/dax.c patches, the journal and super-block, the
-  extent store's and bucket's commit paths, unsafe code, atomics) get two reviews before landing:
-  the `verifying-reviewer` agent (`.claude/agents/`), and a second model through
-  `scripts/review-change.sh`, given the same instructions. Both report only; a finding counts once
-  its reproducer is written and red.
+- **Use Sashiko (`--project cladefs`) instead of standard hotbed reviews.** Code reviews run
+  through the vendored Sashiko submodule (`vendor/sashiko`, built via `//vendor:sashiko_opt`) with
+  cladefs's customized multi-stage profile (`--project cladefs`, configured in
+  `tools/sashiko/Settings.toml`, defaulting to `agy-cli` / `gemini-4-neon`), rather than standard
+  `hotbed review request` / `start` / `findings` / `finish` flows:
+  - Run `scripts/sashiko-review.sh` (defaults to `--cheap` single-pass exploratory analysis on
+    `origin/main..HEAD` when commits are ahead of `origin/main`, else `HEAD`); pass `--full` for
+    the full multi-stage review on load-bearing pre-merge reviews, `--base origin/main`,
+    `--commit SHA`, `--agent` (concise JSON for agents), or `--resume` (backed by the compiled-in
+    `cache` feature and `ai.response_cache` in `tools/sashiko/Settings.toml`) to continue an
+    interrupted run without re-paying completed stages.
+  - **Do not amend or squash commits between review rounds.** Commit review fixes as separate
+    commits and review only the fix-up commit (`scripts/sashiko-review.sh --commit <fix_sha>` or
+    `scripts/sashiko-review.sh <prev_sha>..HEAD`) on follow-up rounds so earlier already-reviewed
+    commits are not re-analyzed from scratch.
+  - Load-bearing changes (dax.c and the fs/dax.c patches, the journal and super-block, the extent
+    store's and bucket's commit paths, frozen formats/ratchets, unsafe code, atomics) must pass a
+    full (`--full`) Sashiko `--project cladefs` review before landing; a finding counts once its
+    reproducer is written and red.
+  - Refresh or inspect CladeFS code notes with `bazel run //vendor:sashiko_opt -- --project cladefs notes plan`
+    and `notes build`.
 
 ## Every bug exposes a blind spot: close it, then look around it
 

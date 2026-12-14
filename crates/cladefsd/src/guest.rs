@@ -32,7 +32,25 @@ pub struct Guest {
 impl Guest {
     /// A guest of `daemon`, of its default tenant, its connection served as a VM process's is.
     pub fn connect(daemon: &Arc<Daemon>) -> Result<Self, Errno> {
-        let tenant = crate::server::default_tenant_on(daemon)?;
+        Self::connect_as(crate::server::default_tenant_on(daemon)?)
+    }
+
+    /// The simulated counterpart of a granted VM socket. Use the real
+    /// tenant, including its disk allotment and its own arena.
+    pub fn connect_tenant(daemon: &Arc<Daemon>, id: u64) -> Result<Self, Errno> {
+        crate::grants::check_tenant(id)?;
+        let pool = daemon.disk_pool().ok_or(Errno::EINVAL)?;
+        let mut dirs = pool.ensure_tenant_dirs(id)?;
+        dirs.sort();
+        let tenant = match crate::memory::alive_on(daemon, id, &dirs) {
+            Some(tenant) => tenant,
+            None => crate::server::Tenant::new_many_on(daemon, id, &dirs)
+                .map_err(|err| Errno::from_raw(err.raw_os_error().unwrap_or(libc::EIO)))?,
+        };
+        Self::connect_as(tenant)
+    }
+
+    fn connect_as(tenant: Arc<crate::server::Tenant>) -> Result<Self, Errno> {
         let failed = |err: std::io::Error| {
             log::error!("a simulated guest's connection: {err}");
             Errno::EIO

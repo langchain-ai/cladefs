@@ -7,6 +7,9 @@
 //! Usage:
 //!   `cladefs-lisafsd --root DIR (--vsock PORT | --unix PATH | --tcp ADDR) [--read-only] [--shared-session]`
 
+#[cfg(target_os = "linux")]
+mod tools;
+
 #[cfg(not(target_os = "linux"))]
 fn main() {
     eprintln!("cladefs-lisafsd is supported on Linux only");
@@ -44,11 +47,19 @@ fn main() {
         Tcp(String),
     }
 
+    enum InitMount {
+        Xfs(PathBuf),
+        Auto(PathBuf),
+    }
+
     let mut root: Option<PathBuf> = None;
-    let mut init_xfs: Option<PathBuf> = None;
+    let mut init_mount: Option<InitMount> = None;
     let mut grow_xfs: Option<PathBuf> = None;
+    let mut auto_grow = false;
+    let mut init_ficlones: Vec<(String, String)> = Vec::new();
     let mut listen: Option<Listen> = None;
     let mut read_only = false;
+    let mut owner = None;
     let mut shared_session = false;
 
     let mut args = std::env::args().skip(1);
@@ -58,11 +69,28 @@ fn main() {
                 root = args.next().map(PathBuf::from);
             }
             "--init-xfs" => {
-                init_xfs = Some(
+                init_mount = Some(InitMount::Xfs(
                     args.next()
                         .map(PathBuf::from)
                         .unwrap_or_else(|| usage("missing --init-xfs DEV")),
-                );
+                ));
+            }
+            "--init-dev" => {
+                init_mount = Some(InitMount::Auto(
+                    args.next()
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| usage("missing --init-dev DEV")),
+                ));
+            }
+            "--image-owner" => {
+                let spec = args.next().unwrap_or_else(|| usage("missing image owner"));
+                let (uid, gid) = spec.split_once(':').unwrap_or_else(|| usage("expected uid:gid"));
+                owner = Some((
+                    // Usage terminates on malformed IDs.
+                    uid.parse().unwrap_or_else(|_| usage("invalid uid")),
+                    // Usage terminates on malformed IDs.
+                    gid.parse().unwrap_or_else(|_| usage("invalid gid")),
+                ));
             }
             "--grow-xfs" => {
                 grow_xfs = Some(
@@ -71,9 +99,23 @@ fn main() {
                         .unwrap_or_else(|| usage("missing --grow-xfs DEV")),
                 );
             }
+            "--grow" => {
+                auto_grow = true;
+            }
+            "--ficlone" => {
+                let spec = args.next().unwrap_or_else(|| usage("missing --ficlone SRC:DST"));
+                let Some((src, dst)) = spec.split_once(':') else {
+                    usage("invalid --ficlone SRC:DST");
+                };
+                if !is_plain_filename(src) || !is_plain_filename(dst) {
+                    usage("invalid --ficlone SRC:DST (must be plain filenames under --root)");
+                }
+                init_ficlones.push((src.to_owned(), dst.to_owned()));
+            }
             "--vsock" => {
                 let port: u32 = args
                     .next()
+                    // Invalid numeric input follows the same path as an omitted option.
                     .and_then(|s| s.parse().ok())
                     .unwrap_or_else(|| usage("invalid --vsock PORT"));
                 listen = Some(Listen::Vsock(port));
@@ -95,7 +137,7 @@ fn main() {
             }
             "-h" | "--help" => {
                 eprintln!(
-                    "usage: cladefs-lisafsd --root DIR [--init-xfs DEV] [--grow-xfs DEV] [--vsock PORT | --unix PATH | --tcp ADDR] [--read-only] [--shared-session]"
+                    "usage: cladefs-lisafsd --root DIR [--init-xfs DEV | --init-dev DEV [--grow]] [--grow-xfs DEV] [--ficlone SRC:DST] [--vsock PORT | --unix PATH | --tcp ADDR] [--read-only] [--shared-session]"
                 );
                 std::process::exit(0);
             }
@@ -106,30 +148,66 @@ fn main() {
     let root_path = root.unwrap_or_else(|| usage("missing --root DIR"));
     let listen = listen.unwrap_or(Listen::Vsock(DEFAULT_VSOCK_PORT));
 
-    if let Some(dev) = &init_xfs {
-        if let Err(err) = mount_init_xfs(dev, &root_path, read_only) {
-            eprintln!(
-                "cladefs-lisafsd: init-xfs {} -> {}: {err}",
-                dev.display(),
-                root_path.display()
-            );
-            std::process::exit(1);
-        }
-    } else if let Some(dev) = &grow_xfs
-        && !read_only
-        && let Err(err) = grow_xfs_to_device(dev, &root_path)
-    {
-        eprintln!("cladefs-lisafsd: grow-xfs {} -> {}: {err}", dev.display(), root_path.display());
-        std::process::exit(1);
+    if !init_ficlones.is_empty() && (!matches!(init_mount, Some(InitMount::Xfs(_))) || read_only) {
+        usage("--ficlone requires writable --init-xfs");
     }
+
+    let driver = match &init_mount {
+        Some(InitMount::Xfs(dev) | InitMount::Auto(dev)) => {
+            let xfs_only = matches!(init_mount, Some(InitMount::Xfs(_)));
+            let grow = xfs_only || auto_grow;
+            let driver = mount_init_dev(dev, &root_path, read_only, xfs_only, grow, owner)
+                .unwrap_or_else(|err| {
+                    let mode = if xfs_only { "init-xfs" } else { "init-dev" };
+                    eprintln!(
+                        "cladefs-lisafsd: {mode} {} -> {}: {err}",
+                        dev.display(),
+                        root_path.display()
+                    );
+                    std::process::exit(1);
+                });
+            for (src_name, dst_name) in &init_ficlones {
+                if let Err(err) = ficlone_in_root(&root_path, src_name, dst_name) {
+                    eprintln!("cladefs-lisafsd: ficlone {src_name} -> {dst_name}: {err}");
+                    std::process::exit(1);
+                }
+            }
+            driver
+        }
+        None => {
+            if let Some(dev) = &grow_xfs
+                && !read_only
+                && let Err(err) = grow_xfs_to_device(dev, &root_path)
+            {
+                eprintln!(
+                    "cladefs-lisafsd: grow-xfs {} -> {}: {err}",
+                    dev.display(),
+                    root_path.display()
+                );
+                std::process::exit(1);
+            }
+            None
+        }
+    };
 
     let stop = Arc::new(AtomicBool::new(false));
     install_signal_handlers(Arc::clone(&stop));
 
-    let allow_internal_shutdown = init_xfs.is_some();
+    let allow_internal_shutdown = init_mount.is_some();
+    let max_message_size = if matches!(init_mount, Some(InitMount::Auto(_))) {
+        2 << 20
+    } else {
+        cladefs_lisafs_guest::wire::DEFAULT_MAX_MESSAGE_SIZE
+    };
     let export = match ExportRoot::open(
         &root_path,
-        Config { read_only, shared_session, allow_internal_shutdown, ..Default::default() },
+        Config {
+            read_only,
+            shared_session,
+            allow_internal_shutdown,
+            max_message_size,
+            ..Default::default()
+        },
     ) {
         Ok(e) => Arc::new(e),
         Err(err) => {
@@ -177,7 +255,7 @@ fn main() {
     };
 
     // Move our sole `Arc<ExportRoot>` into `serve_listener_with_shutdown` so every open FD under
-    // `root_path` is closed before `unmount_init_xfs` runs below.
+    // `root_path` is closed before `unmount_init_dev` runs below.
     let responder = match serve_listener_with_shutdown(listener_fd, export, Arc::clone(&stop)) {
         Ok(r) => r,
         Err(err) => {
@@ -186,8 +264,8 @@ fn main() {
         }
     };
 
-    if init_xfs.is_some() {
-        let umount_res = unmount_init_xfs(&root_path);
+    if init_mount.is_some() {
+        let umount_res = unmount_init_dev(&root_path).and_then(|()| tools::finish(driver));
         if let Err(errno) = umount_res {
             eprintln!(
                 "cladefs-lisafsd: umount {} failed: {}",
@@ -221,11 +299,14 @@ fn main() {
 }
 
 #[cfg(target_os = "linux")]
-fn mount_init_xfs(
+fn mount_init_dev(
     dev: &std::path::Path,
     target: &std::path::Path,
     read_only: bool,
-) -> std::io::Result<()> {
+    xfs_only: bool,
+    auto_grow: bool,
+    owner: Option<(u32, u32)>,
+) -> std::io::Result<Option<std::process::Child>> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt as _;
 
@@ -255,8 +336,11 @@ fn mount_init_xfs(
         let cfd = unsafe { libc::open(console.as_ptr(), libc::O_RDWR) };
         if cfd >= 0 {
             unsafe {
+                // Early console redirection is optional on a headless guest.
                 let _ = libc::dup2(cfd, 0);
+                // Early console redirection is optional on a headless guest.
                 let _ = libc::dup2(cfd, 1);
+                // Early console redirection is optional on a headless guest.
                 let _ = libc::dup2(cfd, 2);
                 if cfd > 2 {
                     libc::close(cfd);
@@ -290,29 +374,98 @@ fn mount_init_xfs(
     }
 
     std::fs::create_dir_all(target)?;
+    if !xfs_only
+        && std::process::id() == 1
+        && std::path::Path::new("/tools").try_exists()?
+        && let Some(driver) = tools::prepare(
+            dev,
+            target,
+            read_only,
+            owner.ok_or_else(|| std::io::Error::other("guest tools require a local image"))?,
+        )?
+    {
+        return Ok(Some(driver));
+    }
     let src = CString::new(dev.as_os_str().as_bytes())
         .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
     let dst = CString::new(target.as_os_str().as_bytes())
         .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
-    let fstype = CString::new("xfs").unwrap();
-    let mut flags = libc::MS_NOATIME | libc::MS_NODEV | libc::MS_NOSUID;
-    let opts = if read_only {
-        flags |= libc::MS_RDONLY;
-        CString::new("dax=always,norecovery").unwrap()
+    let mut base_flags = libc::MS_NOATIME | libc::MS_NODEV | libc::MS_NOSUID;
+    if read_only {
+        base_flags |= libc::MS_RDONLY;
+    }
+    let attempts: &[(&str, &str, bool)] = if xfs_only {
+        if read_only {
+            &[("xfs", "dax=always,norecovery", false)]
+        } else {
+            &[("xfs", "dax=always", false)]
+        }
+    } else if read_only {
+        &[
+            ("xfs", "dax=always,norecovery", false),
+            ("xfs", "norecovery", false),
+            ("ext4", "dax=always,noload", false),
+            ("ext4", "noload", false),
+            ("ext4", "", false),
+            ("erofs", "", true),
+            ("btrfs", "", false),
+            ("vfat", "", false),
+            ("exfat", "", false),
+            ("squashfs", "", true),
+            ("iso9660", "", true),
+        ]
     } else {
-        CString::new("dax=always").unwrap()
+        &[
+            ("xfs", "dax=always", false),
+            ("xfs", "", false),
+            ("ext4", "dax=always", false),
+            ("ext4", "", false),
+            ("btrfs", "", false),
+            ("vfat", "", false),
+            ("exfat", "", false),
+            ("erofs", "", true),
+            ("squashfs", "", true),
+            ("iso9660", "", true),
+        ]
     };
-    // SAFETY: All CStrings remain alive for the duration of `mount`.
-    if unsafe {
-        libc::mount(src.as_ptr(), dst.as_ptr(), fstype.as_ptr(), flags, opts.as_ptr().cast())
-    } != 0
-    {
-        return Err(std::io::Error::last_os_error());
+
+    let mut last_err = std::io::Error::from_raw_os_error(libc::EINVAL);
+    for &(fs, opts_str, force_ro) in attempts {
+        let fstype = CString::new(fs).unwrap();
+        // FAT variants cannot chown individual files. Match the owner FSKit
+        // supplies on create, including when the image is opened again.
+        let mount_owner;
+        let opts_str = match (fs, owner) {
+            ("vfat" | "exfat", Some((uid, gid))) => {
+                mount_owner = format!("uid={uid},gid={gid}");
+                mount_owner.as_str()
+            }
+            _ => opts_str,
+        };
+        let opts = CString::new(opts_str).unwrap();
+        let flags = if force_ro { base_flags | libc::MS_RDONLY } else { base_flags };
+        let data_ptr = if opts_str.is_empty() { std::ptr::null() } else { opts.as_ptr().cast() };
+        // SAFETY: All CStrings remain alive for the duration of `mount`.
+        if unsafe { libc::mount(src.as_ptr(), dst.as_ptr(), fstype.as_ptr(), flags, data_ptr) } == 0
+        {
+            eprintln!("cladefs-lisafsd: mounted {} as {fs} (opts={opts_str})", dev.display());
+            // Only auto-grow for cladefs-managed `--init-xfs` or explicit `--grow` mounts
+            // (board 17006), never for arbitrary user images mounted via plain `--init-dev`.
+            if auto_grow && !read_only && !force_ro {
+                match fs {
+                    "xfs" => grow_xfs_to_device(dev, target)?,
+                    "ext4" => grow_ext4_to_device(dev, target)?,
+                    "btrfs" => grow_btrfs_to_device(target)?,
+                    _ => {
+                        return Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP));
+                    }
+                }
+            }
+            return Ok(None);
+        }
+        last_err = std::io::Error::last_os_error();
     }
-    if !read_only {
-        grow_xfs_to_device(dev, target)?;
-    }
-    Ok(())
+    Err(last_err)
 }
 
 /// Grows the mounted XFS filesystem at `target` to match the underlying block device `dev`'s
@@ -424,8 +577,196 @@ fn grow_xfs_to_device(dev: &std::path::Path, target: &std::path::Path) -> std::i
     Ok(())
 }
 
+/// Grows the mounted ext4 filesystem at `target` to match the underlying block device `dev`'s
+/// capacity using Linux's online `EXT4_IOC_RESIZE_FS` ioctl (`fs/ext4/resize.c`).
 #[cfg(target_os = "linux")]
-fn unmount_init_xfs(target: &std::path::Path) -> Result<(), i32> {
+fn grow_ext4_to_device(dev: &std::path::Path, target: &std::path::Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    use std::os::unix::ffi::OsStrExt as _;
+
+    // Linux UAPI ioctl numbers (identical on x86_64 and aarch64).
+    const BLKGETSIZE64: u32 = 0x8008_1272; // _IOR(0x12, 114, size_t)
+    const EXT4_IOC_RESIZE_FS: u32 = 0x4008_6610; // _IOW('f', 16, __u64)
+
+    let dev_c = CString::new(dev.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+    // SAFETY: `dev_c` is NUL-terminated; `open` returns a new fd or -1.
+    let dev_raw = unsafe { libc::open(dev_c.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+    if dev_raw < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `dev_raw` is a newly opened valid fd.
+    let dev_fd = unsafe { OwnedFd::from_raw_fd(dev_raw) };
+
+    let mut dev_bytes: u64 = 0;
+    // SAFETY: `dev_fd` is a valid block device fd and `&mut dev_bytes` is a valid `u64` out-param.
+    if unsafe { libc::ioctl(dev_fd.as_raw_fd(), BLKGETSIZE64 as _, &mut dev_bytes) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    let mut sb = [0u8; 1024];
+    let mut read_done = 0usize;
+    while read_done < sb.len() {
+        // SAFETY: `sb[read_done..]` is valid writable memory of length `sb.len() - read_done`.
+        let n = unsafe {
+            libc::pread(
+                dev_fd.as_raw_fd(),
+                sb.as_mut_ptr().add(read_done).cast(),
+                sb.len() - read_done,
+                (1024 + read_done) as libc::off_t,
+            )
+        };
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if n == 0 {
+            return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        read_done += n as usize;
+    }
+    drop(dev_fd);
+
+    let (block_size, current_blocks) = cladefs_lisafs_guest::parse_ext4_superblock_geometry(&sb)
+        .map_err(std::io::Error::from_raw_os_error)?;
+    let Some(newblocks) = cladefs_lisafs_guest::compute_ext4_growfs_target_blocks(
+        dev_bytes,
+        block_size,
+        current_blocks,
+    )
+    .map_err(std::io::Error::from_raw_os_error)?
+    else {
+        return Ok(());
+    };
+
+    let target_c = CString::new(target.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+    // SAFETY: `target_c` is NUL-terminated; `open` returns a new directory fd or -1.
+    let mnt_raw = unsafe {
+        libc::open(target_c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC)
+    };
+    if mnt_raw < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `mnt_raw` is a newly opened valid directory fd.
+    let mnt_fd = unsafe { OwnedFd::from_raw_fd(mnt_raw) };
+
+    // SAFETY: `mnt_fd` is a valid writable ext4 mountpoint fd and `&newblocks` is a valid `__u64`.
+    if unsafe { libc::ioctl(mnt_fd.as_raw_fd(), EXT4_IOC_RESIZE_FS as _, &newblocks) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    eprintln!(
+        "cladefs-lisafsd: grew ext4 {} from {} to {} blocks ({} B)",
+        target.display(),
+        current_blocks,
+        newblocks,
+        newblocks.saturating_mul(u64::from(block_size)),
+    );
+    Ok(())
+}
+
+/// Grows a mounted btrfs filesystem at `target` to fill its underlying block device using
+/// `BTRFS_IOC_RESIZE` with `"max"`.
+#[cfg(target_os = "linux")]
+fn grow_btrfs_to_device(target: &std::path::Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    use std::os::unix::ffi::OsStrExt as _;
+
+    // Linux UAPI `BTRFS_IOC_RESIZE = _IOW(0x94, 3, struct btrfs_ioctl_vol_args)`.
+    const BTRFS_IOC_RESIZE: u32 = 0x5000_9403;
+
+    #[repr(C)]
+    struct BtrfsIoctlVolArgs {
+        fd: i64,
+        name: [u8; 4088],
+    }
+
+    const _: () = assert!(std::mem::size_of::<BtrfsIoctlVolArgs>() == 4096);
+
+    let target_c = CString::new(target.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+    // SAFETY: `target_c` is NUL-terminated; `open` returns a new directory fd or -1.
+    let mnt_raw = unsafe {
+        libc::open(target_c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC)
+    };
+    if mnt_raw < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `mnt_raw` is a newly opened valid directory fd.
+    let mnt_fd = unsafe { OwnedFd::from_raw_fd(mnt_raw) };
+
+    let mut args = BtrfsIoctlVolArgs { fd: 0, name: [0u8; 4088] };
+    args.name[..3].copy_from_slice(b"max");
+    // SAFETY: `mnt_fd` is a valid writable btrfs mountpoint fd and `&args` matches `btrfs_ioctl_vol_args`.
+    if unsafe { libc::ioctl(mnt_fd.as_raw_fd(), BTRFS_IOC_RESIZE as _, &args) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    eprintln!("cladefs-lisafsd: grew btrfs {} to max device size", target.display());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn is_plain_filename(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains('/') && !name.contains('\0')
+}
+
+/// Runs a boot-time `FICLONE` (`_IOW(0x94, 9, int)`) between two plain filenames directly under
+/// `root` before `cladefs-lisafsd` begins serving LISAFS. Host-cmdline only; never exposed on the
+/// LISAFS wire.
+#[cfg(target_os = "linux")]
+fn ficlone_in_root(root: &std::path::Path, src_name: &str, dst_name: &str) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    use std::os::unix::ffi::OsStrExt as _;
+
+    // Linux UAPI `FICLONE = _IOW(0x94, 9, int)` (identical on x86_64 and aarch64).
+    const FICLONE: u32 = 0x4004_9409;
+
+    let src_path = root.join(src_name);
+    let dst_path = root.join(dst_name);
+    let src_c = CString::new(src_path.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+    let dst_c = CString::new(dst_path.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+
+    // SAFETY: `src_c` is NUL-terminated; `open` returns a new fd or -1.
+    let src_raw =
+        unsafe { libc::open(src_c.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW) };
+    if src_raw < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `src_raw` is a newly opened valid fd.
+    let src_fd = unsafe { OwnedFd::from_raw_fd(src_raw) };
+
+    // SAFETY: `dst_c` is NUL-terminated; `open` returns a new fd or -1.
+    let dst_raw = unsafe {
+        libc::open(
+            dst_c.as_ptr(),
+            libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            0o666,
+        )
+    };
+    if dst_raw < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `dst_raw` is a newly opened valid fd.
+    let dst_fd = unsafe { OwnedFd::from_raw_fd(dst_raw) };
+
+    // SAFETY: Both `dst_fd` and `src_fd` are valid open regular-file descriptors; `FICLONE` takes
+    // the source fd by value.
+    if unsafe { libc::ioctl(dst_fd.as_raw_fd(), FICLONE as _, src_fd.as_raw_fd()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn unmount_init_dev(target: &std::path::Path) -> Result<(), i32> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt as _;
 
@@ -444,7 +785,7 @@ fn unmount_init_xfs(target: &std::path::Path) -> Result<(), i32> {
 fn usage(msg: &str) -> ! {
     eprintln!("cladefs-lisafsd: {msg}");
     eprintln!(
-        "usage: cladefs-lisafsd --root DIR [--init-xfs DEV] [--grow-xfs DEV] [--vsock PORT | --unix PATH | --tcp ADDR] [--read-only] [--shared-session]"
+        "usage: cladefs-lisafsd --root DIR [--init-xfs DEV | --init-dev DEV [--grow]] [--grow-xfs DEV] [--vsock PORT | --unix PATH | --tcp ADDR] [--read-only] [--shared-session]"
     );
     std::process::exit(2);
 }
@@ -462,6 +803,7 @@ extern "C" fn handle_signal(_sig: libc::c_int) {
 
 #[cfg(target_os = "linux")]
 fn install_signal_handlers(stop: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    // The first signal handler owns the stop flag.
     let _ = STOP_FLAG.set(stop);
     // SAFETY: `handle_signal` only touches an `AtomicBool` (async-signal-safe).
     unsafe {

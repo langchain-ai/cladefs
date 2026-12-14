@@ -4,6 +4,8 @@
 
 //! Host side of `kwdax` (`drivers/block/kwdax.c`) over V8 `memory64` linear memory.
 
+pub mod dirty;
+
 use crate::wasi::RamSlice;
 use anyhow::{Result, bail, ensure};
 use std::sync::{Arc, Mutex};

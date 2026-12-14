@@ -82,6 +82,7 @@ impl Daemon {
             cache_cap: None,
             dirty_budget: None,
             placement: cladefs::config::PlacementSpec::ReadWrite,
+            wal_dir: None,
         });
         cfg.cas.enabled = true;
         cfg.cas.flush_ms = Some(flush_ms);

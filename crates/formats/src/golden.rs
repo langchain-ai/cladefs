@@ -67,6 +67,7 @@ pub fn cases(format: Format, manifest_dir: &str, version: u32) -> Vec<(String, V
     let at = root(manifest_dir).join(format.slug()).join(version.to_string());
     let cases: Vec<_> = files(&at, "bin")
         .into_iter()
+        // The checked-in corpus lives outside the simulation.
         .map(|case| (stem(&case), std::fs::read(&case).expect("reading a case")))
         .collect();
     assert!(!cases.is_empty(), "{}: no case of version {version}", at.display());
@@ -140,8 +141,10 @@ pub fn problems<F: Family>(root: &Path, write: bool) -> Vec<String> {
             problems.push(format!("{}: no case of version {version}", at.display()));
         }
         for case in cases {
+            // The checked-in corpus lives outside the simulation.
             let bytes = std::fs::read(&case).expect("reading a case");
             let name = stem(&case);
+            // The checked-in corpus lives outside the simulation.
             let said = std::fs::read_to_string(case.with_extension("txt"));
             match (F::written(version, &name, &bytes), said) {
                 (Ok(decoded), Ok(said)) if decoded == said => {}
@@ -150,6 +153,7 @@ pub fn problems<F: Family>(root: &Path, write: bool) -> Vec<String> {
                     case.display(),
                     difference(&said, &decoded)
                 )),
+                // Record a corpus failure and continue checking the remaining cases.
                 (Ok(_), Err(_)) => problems.push(format!("{}: no .txt", case.display())),
                 (Err(error), _) => problems.push(format!(
                     "{}: version {version}'s decoder refuses it: {error}",
@@ -162,6 +166,7 @@ pub fn problems<F: Family>(root: &Path, write: bool) -> Vec<String> {
             }
         }
         if let Some(fingerprint) = F::fingerprint(version) {
+            // The checked-in corpus lives outside the simulation.
             match std::fs::read_to_string(at.join("fingerprint")) {
                 Ok(held) if held == fingerprint => {}
                 Ok(held) => problems.push(format!(
@@ -169,6 +174,7 @@ pub fn problems<F: Family>(root: &Path, write: bool) -> Vec<String> {
                     at.join("fingerprint").display(),
                     difference(&held, &fingerprint)
                 )),
+                // Record a corpus failure and continue checking the remaining cases.
                 Err(_) => problems.push(format!("{}: missing", at.join("fingerprint").display())),
             }
         }
@@ -189,6 +195,7 @@ impl Current {
     /// is missing and `write`, saying in `problems` if it is otherwise.
     fn keep(&self, file: &str, now: &[u8], what: &str, problems: &mut Vec<String>) {
         let path = self.dir.join(file);
+        // The checked-in corpus lives outside the simulation.
         match std::fs::read(&path) {
             Ok(held) if held == now => {}
             Ok(_) => problems.push(format!(
@@ -197,10 +204,13 @@ impl Current {
                 path.display(),
                 self.format.current
             )),
-            Err(_) if self.write => {
+            Err(err) if self.write && err.kind() == std::io::ErrorKind::NotFound => {
+                // The checked-in corpus lives outside the simulation.
                 std::fs::create_dir_all(&self.dir).expect("making the corpus's directory");
+                // The checked-in corpus lives outside the simulation.
                 std::fs::write(&path, now).expect("writing a case");
             }
+            // Record a corpus failure and continue checking the remaining cases.
             Err(_) => problems.push(format!(
                 "{}: missing; {WRITE}=1 writes version {}'s cases",
                 path.display(),
@@ -212,6 +222,7 @@ impl Current {
 
 /// The names of `dir`'s subdirectories, none if it has none.
 fn subdirectories(dir: &Path) -> Vec<String> {
+    // The checked-in corpus lives outside the simulation.
     let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
     let mut names: Vec<String> = entries
         .map(|entry| entry.expect("listing a corpus"))
@@ -224,6 +235,7 @@ fn subdirectories(dir: &Path) -> Vec<String> {
 
 /// `dir`'s files ending `.extension`, in order, none if it has none.
 fn files(dir: &Path, extension: &str) -> Vec<PathBuf> {
+    // The checked-in corpus lives outside the simulation.
     let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
     let mut paths: Vec<PathBuf> = entries
         .map(|entry| entry.expect("listing a corpus").path())

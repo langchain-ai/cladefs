@@ -402,6 +402,7 @@ impl Drop for EmbeddedCell {
         drop(self.daemon.spawn(async move {
             if let Some((stop, task)) = behind {
                 drop(stop);
+                // Joining on shutdown. The task may already be cancelled.
                 let _ = task.await;
             }
             // Its cell, opened under its hold, says as it closes, which the table waits for
@@ -571,6 +572,7 @@ impl EmbeddedCell {
         let behind = self.behind.lock().unwrap_or_else(PoisonError::into_inner).take();
         if let Some((stop, task)) = behind {
             drop(stop);
+            // Joining on shutdown. The task may already be cancelled.
             let _ = task.await;
         }
         let hold = self
@@ -734,8 +736,8 @@ async fn embed_into(
 ) -> Result<Arc<EmbeddedCell>, Errno> {
     // Closed before its hold lets its path go, if it fails here.
     let opening = match around_cache {
-        true => cells::open_cell_around_cache_at(daemon, path, new, Some(&arena)),
-        false => cells::open_cell_at(daemon, path, new, Some(&arena)),
+        true => cells::open_cell_around_cache_at(daemon, path, new, &arena),
+        false => cells::open_cell_at(daemon, path, new, &arena),
     };
     let open_cell = Arc::new(opening.await?);
     embed_with_open_cell(daemon, embedded, hold, open_cell).await

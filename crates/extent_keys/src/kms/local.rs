@@ -8,6 +8,7 @@
 
 use super::{Error, Kms};
 use crate::{KEY_LEN, SALT_LEN, Salt, Secret, Unauthentic, WRAPPED_LEN, Wrapped};
+// Development KMS files live outside the simulation.
 use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
@@ -401,6 +402,7 @@ fn create_file(path: &Path) -> io::Result<fs::File> {
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
+    // Development KMS files live outside the simulation.
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     options.open(path)
 }
@@ -419,6 +421,7 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
 }
 
 fn exists(path: &Path) -> io::Result<bool> {
+    // Development KMS files live outside the simulation.
     path.try_exists()
 }
 

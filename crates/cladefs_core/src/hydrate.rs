@@ -353,8 +353,38 @@ struct OriginState {
     warm_hold: Option<WarmHold>,
 }
 
+#[derive(Clone)]
+enum PlanSource {
+    Local(Arc<LocalCell<HostDir>>),
+    Named(Arc<crate::read_only::VersionReader>),
+}
+
+impl PlanSource {
+    fn segments(&self, origin: Origin) -> anyhow::Result<Vec<(String, u64)>> {
+        match self {
+            Self::Local(local) if local.description().cell == origin.parent => {
+                local.all_bucket_segments()
+            }
+            Self::Local(local) => local.inherited_bucket_segments(),
+            Self::Named(source) => {
+                // The map iterates in extent order, as the live cell plan does.
+                let mut by_key = std::collections::HashMap::new();
+                let mut segments: Vec<(String, u64)> = Vec::new();
+                for loc in source.source().state().extents.values() {
+                    let i = *by_key.entry(loc.key.clone()).or_insert_with(|| {
+                        segments.push((loc.key.to_string(), 0));
+                        segments.len() - 1
+                    });
+                    segments[i].1 = segments[i].1.saturating_add(loc.len);
+                }
+                Ok(segments)
+            }
+        }
+    }
+}
+
 struct WarmHold {
-    local: Option<Arc<LocalCell<HostDir>>>,
+    local: Option<PlanSource>,
     fetcher: Arc<HostFetcher>,
 }
 
@@ -418,11 +448,11 @@ impl OriginState {
 
     /// Live `(LocalCell, HostFetcher)` suitable for building a Stage 2 segment plan: prefers an
     /// active guest fork, falling back to an explicit `warm_hold` (board 15656).
-    fn live_plan_source(&mut self) -> Option<(Arc<LocalCell<HostDir>>, Arc<HostFetcher>)> {
-        self.live_fork().or_else(|| {
+    fn live_plan_source(&mut self) -> Option<(PlanSource, Arc<HostFetcher>)> {
+        self.live_fork().map(|(l, f)| (PlanSource::Local(l), f)).or_else(|| {
             self.warm_hold
                 .as_ref()
-                .and_then(|h| h.local.as_ref().map(|l| (Arc::clone(l), Arc::clone(&h.fetcher))))
+                .and_then(|h| h.local.as_ref().map(|l| (l.clone(), Arc::clone(&h.fetcher))))
         })
     }
 
@@ -831,6 +861,26 @@ impl HostHydrator {
         if !fetcher.keeps_parts() || local.keys().is_revoked() {
             return false;
         }
+        self.warm_source(origin, PlanSource::Local(local.clone()), fetcher)
+    }
+
+    pub(crate) fn warm_named(
+        self: &Arc<Self>,
+        source: Arc<crate::read_only::VersionReader>,
+        fetcher: &Arc<HostFetcher>,
+    ) -> bool {
+        if !fetcher.keeps_parts() {
+            return false;
+        }
+        self.warm_source(source.origin(), PlanSource::Named(source), fetcher)
+    }
+
+    fn warm_source(
+        self: &Arc<Self>,
+        origin: Origin,
+        source: PlanSource,
+        fetcher: &Arc<HostFetcher>,
+    ) -> bool {
         bucket_cell::buggify::probe("hydrator_warm_scheduled");
         let now = Instant::now();
         let spawn_worker = {
@@ -853,8 +903,7 @@ impl HostHydrator {
             if entry.worker_running && (entry.stage == Stage::Full || entry.stage2_requested) {
                 return true;
             }
-            entry.warm_hold =
-                Some(WarmHold { local: Some(Arc::clone(local)), fetcher: Arc::clone(fetcher) });
+            entry.warm_hold = Some(WarmHold { local: Some(source), fetcher: Arc::clone(fetcher) });
             entry.warm_hint = true;
             entry.stage2_requested = true;
             entry.stage2_denied_capacity = false;
@@ -885,14 +934,15 @@ impl HostHydrator {
     pub fn forget(&self, scope: impl Fn(CellId) -> bool) {
         let mut state = self.state.lock().unwrap();
         for (origin, entry) in state.origins.iter_mut() {
-            let matches_hold = entry
-                .warm_hold
-                .as_ref()
-                .and_then(|h| h.local.as_ref())
-                .is_some_and(|l| scope(l.description().cell));
+            let matches_hold = entry.warm_hold.as_ref().and_then(|h| h.local.as_ref()).is_some_and(
+                |l| matches!(l, PlanSource::Local(cell) if scope(cell.description().cell)),
+            );
             if scope(origin.parent) || matches_hold {
                 entry.cancelled = true;
-                entry.warm_hold = None;
+                // Let the worker release a named hold after in-flight requests return.
+                if !entry.worker_running {
+                    entry.warm_hold = None;
+                }
                 entry.bump_cancel();
                 entry.notify.notify_one();
             }
@@ -923,7 +973,7 @@ impl HostHydrator {
                 SleepFor(Duration, Arc<Notify>),
                 WaitNotify(Arc<Notify>, Option<Duration>),
                 BuildStage2Plan {
-                    local: Arc<LocalCell<HostDir>>,
+                    local: PlanSource,
                     fetcher: Arc<HostFetcher>,
                     recent: Vec<String>,
                     max_stage2_base_pct: u64,
@@ -1153,11 +1203,7 @@ impl HostHydrator {
                     // A kept version snapshot (`local.cell == origin.parent`) includes the
                     // version's own segments; a live fork (`local.cell != origin.parent`) hydrates
                     // only inherited parent/ancestor segments (board 15656).
-                    let segments_res = if local.description().cell == origin.parent {
-                        local.all_bucket_segments()
-                    } else {
-                        local.inherited_bucket_segments()
-                    };
+                    let segments_res = local.segments(origin);
                     let segments = match segments_res {
                         Ok(segments) => segments,
                         Err(err) => {
@@ -1230,7 +1276,10 @@ impl HostHydrator {
                     entry.stage2_plan = Some(ordered.into_iter().collect());
                     // Release the `LocalCell` hold immediately once the Stage 2 plan is built so
                     // explicit `WarmVersion` never pins a closing version directory (board 15656).
-                    if let Some(hold) = entry.warm_hold.as_mut() {
+                    // A named source also owns GC protection for the fetches.
+                    if let Some(hold) = entry.warm_hold.as_mut()
+                        && matches!(hold.local, Some(PlanSource::Local(_)))
+                    {
                         hold.local = None;
                     }
                     entry.stage = Stage::Full;
@@ -1490,6 +1539,7 @@ impl Drop for WorkerActiveGuard<'_> {
             && let Ok(mut state) = self.hydrator.state.lock()
             && let Some(entry) = state.origins.get_mut(&self.origin)
         {
+            entry.reset_run();
             entry.worker_running = false;
         }
     }

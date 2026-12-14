@@ -61,7 +61,9 @@ pub fn main() -> io::Result<()> {
         fn flush(&self) {}
     }
     let level = std::env::var("RUST_LOG")
+        // Only a valid environment override changes the default.
         .ok()
+        // Only a valid environment override changes the default.
         .and_then(|l| l.parse().ok())
         .unwrap_or(log::LevelFilter::Info);
     log::set_logger(&Stderr).map_err(io::Error::other)?;
@@ -173,7 +175,6 @@ struct Built {
     machine: Machine,
     vsock_server: vsock::Server,
     backend: Option<MemoryBackend>,
-    paused: bool,
     cpu_fingerprint: String,
     read_only_tags: Vec<String>,
     restored_spec: Option<proto::MachineSpec>,
@@ -222,14 +223,9 @@ async fn run(
         .name("machined-vm-run".into())
         .stack_size(THREAD_STACK)
         .spawn(move || {
-            let outcome = run_thread(
-                built.machine,
-                built.backend,
-                built.paused,
-                built.read_only_tags,
-                cmd_rx,
-                run_events,
-            );
+            let outcome =
+                run_thread(built.machine, built.backend, built.read_only_tags, cmd_rx, run_events);
+            // A closed channel means the receiver has gone.
             let _ = ended_tx.send(outcome);
         });
     if let Err(e) = spawned {
@@ -245,11 +241,13 @@ async fn run(
     let mut reading = true;
     let how = loop {
         tokio::select! {
+            // Translate the failure to the caller's error type.
             how = &mut ended_rx => break how.unwrap_or_else(|_| ended(How::Failed, "the machine's run thread panicked")),
             frame = wire::read::<_, Command>(from), if reading => {
                 match frame {
                     Ok(Some(cmd)) => {
                         let is_stop = matches!(cmd.kind, Some(command::Kind::Stop(_)));
+                        // A closed channel means the receiver has gone.
                         let _ = cmd_tx.send(cmd);
                         stop.stop();
                         if is_stop {
@@ -259,6 +257,7 @@ async fn run(
                     // machined gone or socket broken: stop the machine cleanly.
                     Ok(None) | Err(_) => {
                         reading = false;
+                        // A closed channel means the receiver has gone.
                         let _ = cmd_tx.send(Command { id: 0, kind: Some(command::Kind::Stop(wire::Empty {})) });
                         stop.stop();
                     }
@@ -315,7 +314,6 @@ fn make(
         machine,
         vsock_server,
         backend,
-        paused: false,
         cpu_fingerprint,
         read_only_tags,
         restored_spec: None,
@@ -377,32 +375,16 @@ fn make_restore(
     // When restoring suspended (`!restore.resume`), park virtio devices inside `Machine::restore*`
     // BEFORE queues activate, BEFORE `vsock::Server::start`, and BEFORE `Started` is reported
     // (review 541 #3507, review 550 #3560).
-    let (machine, backend) = match backend_sock {
-        Some(sock) => {
+    let backend = backend_sock
+        .map(|sock| {
             let wake = interrupt.clone();
-            let b = MemoryBackend::connect(&sock, config.mem_size, move || wake.interrupt())
-                .map_err(|e| {
-                    Status::failed_precondition(format!("connecting memory backend: {e}"))
-                })?;
-            let m = if restore.resume {
-                Machine::restore_onto(&snapshot, config, b.ram().clone())
-            } else {
-                Machine::restore_onto_paused(&snapshot, config, b.ram().clone())
-            }
-            .map_err(errors::status)?;
-            (m, Some(b))
-        }
-        None => {
-            let m = if restore.resume {
-                Machine::restore(&snapshot, config)
-            } else {
-                Machine::restore_paused(&snapshot, config)
-            }
-            .map_err(errors::status)?;
-            (m, None)
-        }
-    };
-    let mut machine = machine;
+            MemoryBackend::connect(&sock, config.mem_size, move || wake.interrupt())
+                .map_err(|e| Status::failed_precondition(format!("connecting memory backend: {e}")))
+        })
+        .transpose()?;
+    let ram = backend.as_ref().map(|b| b.ram().clone());
+    let mut machine =
+        Machine::restore_with(&snapshot, config, ram, !restore.resume).map_err(errors::status)?;
     machine.set_console(Console(events));
     let cpu_fingerprint = machine.cpu_fingerprint().to_owned();
     let vsock =
@@ -433,7 +415,6 @@ fn make_restore(
         machine,
         vsock_server,
         backend,
-        paused: !restore.resume,
         cpu_fingerprint,
         read_only_tags,
         restored_spec: Some(restored_spec),
@@ -445,20 +426,15 @@ fn make_restore(
 fn run_thread(
     mut machine: Machine,
     mut backend: Option<MemoryBackend>,
-    mut paused: bool,
     read_only_tags: Vec<String>,
     cmd_rx: std_mpsc::Receiver<Command>,
     events: mpsc::Sender<Event>,
 ) -> event::Kind {
-    // When restored suspended (`paused == true`), `make_restore` already parked the virtio device
-    // thread synchronously via `Machine::restore*_paused` before `Started` was emitted (review 550
-    // #3560).
-    let mut released = false;
     let how = loop {
         if backend.as_ref().is_some_and(MemoryBackend::is_lost) {
             break ended(How::Failed, "the memory backend went");
         }
-        if !paused {
+        if !machine.is_paused() {
             match machine.run() {
                 Ok(ExitReason::Stopped) => {}
                 Ok(ExitReason::Poweroff) => break ended(How::Poweroff, ""),
@@ -471,7 +447,7 @@ fn run_thread(
                 break ended(How::Failed, "the memory backend went");
             }
         }
-        let cmd = match paused {
+        let cmd = match machine.is_paused() {
             true if backend.is_some() => match cmd_rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(cmd) => cmd,
                 Err(std_mpsc::RecvTimeoutError::Timeout) => continue,
@@ -479,6 +455,7 @@ fn run_thread(
             },
             true => match cmd_rx.recv() {
                 Ok(cmd) => cmd,
+                // The command sender has disconnected.
                 Err(_) => break ended(How::Stopped, ""),
             },
             false => match cmd_rx.try_recv() {
@@ -493,78 +470,42 @@ fn run_thread(
         match kind {
             command::Kind::Stop(_) => {
                 if cmd.id != 0 {
+                    // A closed channel means the receiver has gone.
                     let _ = events.blocking_send(Event { kind: Some(reply_ok(cmd.id, None)) });
                 }
                 break ended(How::Stopped, "");
             }
             command::Kind::Pause(_) => {
                 machine.pause_devices();
-                paused = true;
+                // A closed channel means the receiver has gone.
                 let _ = events.blocking_send(Event { kind: Some(reply_ok(cmd.id, None)) });
             }
             command::Kind::Resume(_) => {
                 let rep = if backend.as_ref().is_some_and(MemoryBackend::is_lost) {
                     reply_err(cmd.id, &Status::failed_precondition("the memory backend went"))
-                } else if released {
-                    reply_err(
-                        cmd.id,
-                        &Status::failed_precondition(
-                            "machine cells are released: call ReopenMachineCells before ResumeMachine",
-                        ),
-                    )
+                } else if let Err(e) = machine.resume_devices() {
+                    reply_err(cmd.id, &errors::status(e))
                 } else {
-                    machine.resume_devices();
-                    paused = false;
                     reply_ok(cmd.id, None)
                 };
+                // A closed channel means the receiver has gone.
                 let _ = events.blocking_send(Event { kind: Some(rep) });
             }
-            command::Kind::ReleaseCells(_) => {
-                let rep = if !paused {
-                    reply_err(
-                        cmd.id,
-                        &Status::failed_precondition("machine must be paused to release its cells"),
-                    )
+            command::Kind::ReleaseCells(_) | command::Kind::ReopenCells(_) => {
+                let result = if matches!(kind, command::Kind::ReleaseCells(_)) {
+                    machine.release_extent_cells()
                 } else {
-                    match machine.release_extent_cells() {
-                        Ok(()) => {
-                            released = true;
-                            reply_ok(cmd.id, None)
-                        }
-                        Err(e) => {
-                            // Earlier extent devices may already have been released before `e`
-                            // occurred; attempt idempotent rollback and keep `released = true`
-                            // if rollback fails so `ResumeMachine` cannot resume with half-open
-                            // cells (review 593 #3781).
-                            released = true;
-                            if machine.reopen_extent_cells().is_ok() {
-                                released = false;
-                            }
-                            reply_err(cmd.id, &errors::status(e))
-                        }
-                    }
+                    machine.reopen_extent_cells()
                 };
-                let _ = events.blocking_send(Event { kind: Some(rep) });
-            }
-            command::Kind::ReopenCells(_) => {
-                let rep = if !paused {
-                    reply_err(
-                        cmd.id,
-                        &Status::failed_precondition("machine must be paused to reopen its cells"),
-                    )
-                } else {
-                    match machine.reopen_extent_cells() {
-                        Ok(()) => {
-                            released = false;
-                            reply_ok(cmd.id, None)
-                        }
-                        Err(e) => reply_err(cmd.id, &errors::status(e)),
-                    }
+                let rep = match result {
+                    Ok(()) => reply_ok(cmd.id, None),
+                    Err(e) => reply_err(cmd.id, &errors::status(e)),
                 };
+                // A closed channel means the receiver has gone.
                 let _ = events.blocking_send(Event { kind: Some(rep) });
             }
             command::Kind::Snapshot(snap) => {
-                let rep = if !paused {
+                let rep = if !machine.is_paused() {
                     reply_err(
                         cmd.id,
                         &Status::failed_precondition("machine must be paused to snapshot it"),
@@ -575,6 +516,7 @@ fn run_thread(
                         Err(status) => reply_err(cmd.id, &status),
                     }
                 };
+                // A closed channel means the receiver has gone.
                 let _ = events.blocking_send(Event { kind: Some(rep) });
             }
         }

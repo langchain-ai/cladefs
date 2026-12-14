@@ -3194,6 +3194,7 @@ mod cli {
                 "incarnation": (stats.incarnation != 0)
                     .then(|| base32_id::Short(stats.incarnation).to_string()),
                 "wal_id": nonempty(&stats.wal_id),
+                "wal_ids": (!stats.wal_ids.is_empty()).then_some(&stats.wal_ids),
             },
             "vms": vms.collect::<Vec<_>>(),
         })
@@ -3239,11 +3240,13 @@ mod cli {
             disk_charged_bytes,
             disk_granted_bytes,
             wal_id,
+            logical_capacity,
         } = stat;
         serde_json::json!({
             "tenant": base32_id::Short(*tenant).to_string(),
             "cell": base32_id::Short(*cell).to_string(),
             "capacity": capacity,
+            "logical_capacity": logical_capacity,
             "used": used,
             "available": available,
             "public": public,
@@ -3386,6 +3389,9 @@ mod cli {
             "spare_bytes": disk.spare_bytes,
             "under_pressure": disk.under_pressure,
             "dirty_budget_bytes": opt(disk.dirty_budget_bytes),
+            "wal_id": (!disk.wal_id.is_empty()).then_some(&disk.wal_id),
+            "wal_used_bytes": disk.wal_used_bytes,
+            "wal_max_bytes": opt(disk.wal_max_bytes),
         })
     }
 

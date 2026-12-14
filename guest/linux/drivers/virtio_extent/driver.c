@@ -3,24 +3,17 @@
 /*
  * The virtio extent-store device's driver (cladefs's backlog doc-4; include/linux/virtio_extent.h).
  *
- * Every request goes over a vsock stream to the host's extent daemon (doc-4's stream transport,
- * boards 14663, 15014): the virtio-PCI device itself has no request queues, carrying only the
- * configuration space, configuration-change interrupts (for resize and stats), and optionally the
- * DAX window's shared memory BAR. The DAX window, if the device has one, is memremapped, so that
- * the guest's Fxfs reads extents mapped into it in place: as pages of a dax_device, with FS_DAX,
- * as virtio_fs_setup_dax makes its cache window, which files map (fs/cladefs/dax.c). cladefs:
- * without FS_DAX, the driver takes no window: nothing would map it. cladefs: a window is the
- * device's shared memory region (F_DAX), or a virtio-pmem device's memory (F_PMEM_WINDOW, board
- * 14666), which pmem.c claims.
+ * Requests use a vsock stream to the extent daemon. F_DISK can also send dirty commits
+ * directly through the F_COMMIT_VQ virtqueue. The driver handles device configuration,
+ * notifications and transport here. window.c maps the DAX window, disk.c serves block I/O
+ * and pmem.c claims the virtio-pmem devices that supply F_PMEM_WINDOW windows.
  */
 
 #include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/dax.h>
 #include <linux/device/driver.h>
-#include <linux/io.h>
 #include <linux/kthread.h>
-#include <linux/memremap.h>
 #include <linux/list.h>
 #include <linux/mm.h>
 #include <linux/module.h>
@@ -45,38 +38,7 @@
 #include "disk.h"
 #include "pmem.h"
 #include "selftest.h"
-
-/*
- * cladefs: the device's DAX window, its shared memory region, as the pages of a dax_device, which
- * mappings of files map (fs/cladefs/dax.c).
- *
- * Its struct pages are made a part at a time, as dax_direct_access first reaches a part
- * (TASK-92.8). Made whole as the device was probed, a 2 GiB window's took a third of the guest's
- * boot, and 32 MiB of its memory (64 bytes a page), most of which a guest never maps: Fxfs hands
- * the window's space out first fit, from its start and from its middle (fs/cladefs/dax.c). A part is
- * a memory section of the window, or what of one it covers: hotplug maps a whole section's struct
- * pages on huge pages, and each making waits for an RCU grace period (mem_hotplug_begin).
- * Nothing reaches the window's memory but through dax_direct_access, so no page is used before it
- * has a struct page.
- */
-struct vext_window {
-	phys_addr_t phys;
-	u64 len;
-	/* Its memory, mapped in the kernel, where each part's making maps it (the direct map). */
-	void *kaddr;
-	struct dax_device *dax;
-	/* Attached F_DISK instance for dirty tracking from dax_operations->flush, or NULL. */
-	struct vext_disk __rcu *disk;
-	/* Its parts' pages, the first's section the window's first; their node's. */
-	struct dev_pagemap *parts;
-	unsigned int nr_parts;
-	int nid;
-	/* Which parts have struct pages, which `lock` serializes the making of. */
-	unsigned long *made_parts;
-	struct mutex lock;
-	/* How much of it has struct pages, and the time making them took. */
-	atomic64_t made, made_ns;
-};
+#include "window.h"
 
 /*
  * cladefs: doc-4's stream transport (F_STREAM, board 14663): the data requests, READ, WRITE, FREE,
@@ -282,8 +244,7 @@ void vext_selftest_end(struct virtio_extent *vext)
 
 /*
  * cladefs: the device tagged `tag`, once probes in progress are done if none is bound yet: devices
- * are probed asynchronously (vext_driver), so that the window's memmap, built as a device is
- * probed, a third of a fork's boot, overlaps the rest of the boot (TASK-92.8); a mount by tag
+ * are probed asynchronously (vext_driver). A mount by tag
  * waits for its device's probe, as the kernel waits for probes before it mounts the root.
  */
 struct virtio_extent *virtio_extent_find(const char *tag)
@@ -1643,232 +1604,11 @@ static int vext_read_config(struct virtio_extent *vext)
 }
 
 #if IS_ENABLED(CONFIG_FS_DAX)
-/* The window's part holding its byte at `offset`. */
-static unsigned int vext_window_part(const struct vext_window *window, u64 offset)
-{
-	return ((window->phys + offset) >> PA_SECTION_SHIFT) - (window->phys >> PA_SECTION_SHIFT);
-}
-
-/* Makes the struct pages of the window's part `part`, with its lock held: 0, or a -errno. */
-static int vext_window_make_part(struct vext_window *window, unsigned int part)
-{
-	struct dev_pagemap *pgmap = &window->parts[part];
-	u64 start = ktime_get_ns();
-	unsigned int nofs;
-	void *kaddr;
-
-	/* Its allocations reclaim nothing of a filesystem, whose locks the caller may hold. */
-	nofs = memalloc_nofs_save();
-	kaddr = memremap_pages(pgmap, window->nid);
-	memalloc_nofs_restore(nofs);
-	if (IS_ERR(kaddr))
-		return PTR_ERR(kaddr);
-	WARN_ON_ONCE(kaddr != window->kaddr + (pgmap->range.start - window->phys));
-	atomic64_add(range_len(&pgmap->range), &window->made);
-	atomic64_add(ktime_get_ns() - start, &window->made_ns);
-	/* Pairs with vext_window_make's test_bit_acquire: a part seen made has its pages. */
-	smp_mb__before_atomic();
-	set_bit(part, window->made_parts);
-	return 0;
-}
-
-/*
- * Makes the struct pages of the window's parts holding its `len` bytes from `offset`, if they
- * have none yet: 0, or a -errno. Sleeps, if it makes one.
- */
-static int vext_window_make(struct vext_window *window, u64 offset, u64 len)
-{
-	unsigned int part = vext_window_part(window, offset);
-	unsigned int last = vext_window_part(window, offset + len - 1);
-	int err = 0;
-
-	for (; part <= last && !err; part++) {
-		if (test_bit_acquire(part, window->made_parts))
-			continue;
-		mutex_lock(&window->lock);
-		if (!test_bit(part, window->made_parts))
-			err = vext_window_make_part(window, part);
-		mutex_unlock(&window->lock);
-	}
-	return err;
-}
-
-/*
- * The window's memory at page `pgoff` of it, up to `nr_pages` of it, as virtio_fs's. cladefs: their
- * struct pages made first, if they have none (TASK-92.8): the caller may sleep.
- */
-static long vext_dax_direct_access(struct dax_device *dax_dev, pgoff_t pgoff, long nr_pages,
-				   enum dax_access_mode mode, void **kaddr, unsigned long *pfn)
-{
-	struct vext_window *window = dax_get_private(dax_dev);
-	phys_addr_t offset = PFN_PHYS(pgoff);
-	long pages = min_t(long, nr_pages, window->len / PAGE_SIZE - pgoff);
-	int err;
-
-	might_sleep();
-	if (pages <= 0)
-		return pages;
-	err = vext_window_make(window, offset, PFN_PHYS(pages));
-	if (err)
-		return err;
-	if (kaddr)
-		*kaddr = window->kaddr + offset;
-	if (pfn)
-		*pfn = PHYS_PFN(window->phys + offset);
-	return pages;
-}
-
-static int vext_dax_zero_page_range(struct dax_device *dax_dev, pgoff_t pgoff, size_t nr_pages)
-{
-	void *kaddr;
-	long rc = dax_direct_access(dax_dev, pgoff, nr_pages, DAX_ACCESS, &kaddr, NULL);
-
-	if (rc < 0)
-		return dax_mem2blk_err(rc);
-	memset(kaddr, 0, nr_pages << PAGE_SHIFT);
-	dax_flush(dax_dev, kaddr, nr_pages << PAGE_SHIFT);
-	return 0;
-}
-
-static void vext_dax_flush(struct dax_device *dax_dev, void *addr, size_t size)
-{
-	struct vext_window *window = dax_get_private(dax_dev);
-	struct vext_disk *vd;
-	u64 off;
-
-	if (!window || !size)
-		return;
-	rcu_read_lock();
-	vd = rcu_dereference(window->disk);
-	if (vd && !WARN_ON_ONCE(addr < window->kaddr ||
-			(u64)((const char *)addr - (const char *)window->kaddr) > window->len)) {
-		off = (const char *)addr - (const char *)window->kaddr;
-		vext_disk_mark_dirty(vd, off, min_t(u64, size, window->len - off));
-	}
-	rcu_read_unlock();
-}
-
-static const struct dax_operations vext_dax_ops = {
-	.direct_access = vext_dax_direct_access,
-	.zero_page_range = vext_dax_zero_page_range,
-	.flush = vext_dax_flush,
-};
-
 void virtio_extent_set_disk(struct virtio_extent *vext, struct vext_disk *vd)
 {
 	rcu_assign_pointer(vext->window.disk, vd);
 	if (!vd)
 		synchronize_rcu();
-}
-
-static void vext_put_dax(void *data)
-{
-	struct dax_device *dax = data;
-
-	kill_dax(dax);
-	put_dax(dax);
-}
-
-/* Lets the window's made parts go, after its dax_device: unbinding, nothing uses them. */
-static void vext_window_unmake(void *data)
-{
-	struct vext_window *window = data;
-	unsigned int part;
-
-	for_each_set_bit(part, window->made_parts, window->nr_parts)
-		memunmap_pages(&window->parts[part]);
-}
-
-/*
- * Sets the window up, `region`, as pages a dax_device hands out, which mappings of files can map,
- * their struct pages made as they are reached: 0, or a -errno.
- */
-static int vext_map_window_dax(struct device *dev, struct vext_window *window,
-			       const struct virtio_shm_region *region)
-{
-	u64 end = region->addr + region->len;
-	struct dax_device *dax;
-	unsigned int part;
-	int err;
-
-	window->phys = region->addr;
-	window->len = region->len;
-	/* Where memremap_pages maps each part of a pgmap of FS_DAX's. */
-	window->kaddr = __va(region->addr);
-	window->nid = dev_to_node(dev);
-	window->nr_parts = vext_window_part(window, region->len - 1) + 1;
-	window->parts = devm_kcalloc(dev, window->nr_parts, sizeof(*window->parts), GFP_KERNEL);
-	window->made_parts = devm_bitmap_zalloc(dev, window->nr_parts, GFP_KERNEL);
-	if (!window->parts || !window->made_parts)
-		return -ENOMEM;
-	mutex_init(&window->lock);
-	for (part = 0; part < window->nr_parts; part++) {
-		u64 section = (region->addr >> PA_SECTION_SHIFT) + part;
-		struct dev_pagemap *pgmap = &window->parts[part];
-
-		pgmap->type = MEMORY_DEVICE_FS_DAX;
-		pgmap->range = (struct range) {
-			.start = max_t(u64, region->addr, section << PA_SECTION_SHIFT),
-			.end = min_t(u64, end, (section + 1) << PA_SECTION_SHIFT) - 1,
-		};
-		pgmap->nr_range = 1;
-	}
-	/* Released after the dax_device's put, below: no direct access is left then. */
-	err = devm_add_action_or_reset(dev, vext_window_unmake, window);
-	if (err)
-		return err;
-	dax = alloc_dax(window, &vext_dax_ops);
-	if (IS_ERR(dax))
-		return PTR_ERR(dax);
-	window->dax = dax;
-	return devm_add_action_or_reset(dev, vext_put_dax, dax);
-}
-
-/*
- * cladefs: where the window is, a pmem device's (F_PMEM_WINDOW, board 14666): the configuration's
- * window_start and window_len, the pmem device's memory, which pmem.c claimed, its place on the
- * kernel's command line, so that no nvdimm region holds it.
- */
-static int vext_pmem_window(struct virtio_device *vdev, struct virtio_shm_region *region)
-{
-	virtio_cread_le(vdev, struct virtio_extent_config, window_start, &region->addr);
-	virtio_cread_le(vdev, struct virtio_extent_config, window_len, &region->len);
-	if (!region->len || !IS_ALIGNED(region->addr | region->len, PAGE_SIZE)) {
-		dev_err(&vdev->dev, "the pmem window at %#llx, of %#llx bytes, is not of whole pages\n",
-			region->addr, region->len);
-		return -ENODEV;
-	}
-	return 0;
-}
-
-/* Maps the DAX window, if the device has one: its shared memory region, or a pmem device's. */
-static int vext_map_window(struct virtio_extent *vext)
-{
-	struct virtio_device *vdev = vext->vdev;
-	struct virtio_shm_region region;
-	int err;
-
-	if (virtio_has_feature(vdev, VIRTIO_EXTENT_F_PMEM_WINDOW)) {
-		err = vext_pmem_window(vdev, &region);
-		if (err)
-			return err;
-	} else if (!virtio_has_feature(vdev, VIRTIO_EXTENT_F_DAX)) {
-		return 0;
-	} else if (!virtio_get_shm_region(vdev, &region, 0)) {
-		dev_err(&vdev->dev, "the device offers DAX but has no shared memory region\n");
-		return -ENODEV;
-	}
-	if (!devm_request_mem_region(&vdev->dev, region.addr, region.len,
-				     dev_name(&vdev->dev))) {
-		dev_err(&vdev->dev, "the DAX window's memory is in use%s\n",
-			virtio_has_feature(vdev, VIRTIO_EXTENT_F_PMEM_WINDOW) ?
-			", as virtio_pmem's: is it on the command line (virtio_extent.windows)?" : "");
-		return -EBUSY;
-	}
-	err = vext_map_window_dax(&vdev->dev, &vext->window, &region);
-	if (!err && virtio_has_feature(vdev, VIRTIO_EXTENT_F_DISK))
-		dax_write_cache(vext->window.dax, true);
-	return err;
 }
 #else
 void virtio_extent_set_disk(struct virtio_extent *vext, struct vext_disk *vd)
@@ -1988,11 +1728,9 @@ static int vext_probe(struct virtio_device *vdev)
 	if (err)
 		return err;
 #if IS_ENABLED(CONFIG_FS_DAX)
-	err = vext_map_window(vext);
+	err = vext_map_window(vdev, &vext->window);
 	if (err)
 		return err;
-#endif
-#if IS_ENABLED(CONFIG_FS_DAX)
 	if (virtio_has_feature(vdev, VIRTIO_EXTENT_F_COMMIT_VQ)) {
 		vext->commit_buf = devm_kzalloc(&vdev->dev, PAGE_SIZE, GFP_KERNEL);
 		vext->commit_resp = devm_kzalloc(&vdev->dev, sizeof(*vext->commit_resp), GFP_KERNEL);
@@ -2267,7 +2005,7 @@ static const unsigned int vext_features[] = {
 
 static struct virtio_driver vext_driver = {
 	.driver.name = "virtio_extent",
-	/* cladefs: its window's memmap built beside the rest of the boot (virtio_extent_find). */
+	/* cladefs: probe alongside the rest of the boot (virtio_extent_find). */
 	.driver.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	.id_table = vext_ids,
 	.feature_table = vext_features,

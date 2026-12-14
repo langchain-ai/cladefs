@@ -4,6 +4,5 @@ config VIRTIO_EXTENT
 	tristate "Virtio extent-store device"
 	depends on VIRTIO && NET && VSOCKETS
 	help
-	  The driver of cladefs's virtio extent-store device, which a guest's Fxfs
-	  stores its filesystem through: extents it names, written once and freed
-	  whole, a root, and a DAX window that extents map into.
+	  Serve a cladefs disk as /dev/vextN. With FS_DAX, XFS and ext4 can
+	  access the disk directly through the device's DAX window.

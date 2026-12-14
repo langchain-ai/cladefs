@@ -1197,6 +1197,7 @@ impl ExtentCache {
             doomed.iter().filter_map(|key| extents.remove(key)).collect()
         };
         let evicted = gone.iter().map(|cached| cached.extent.revoke()).sum();
+        // Reclaim what is free now. No caller needs the reclaimed count.
         let _ = self.slabs.release_all_spares();
         (evicted, gone.len() as u64)
     }
@@ -1362,6 +1363,7 @@ impl ExtentCache {
                 promoted_others.iter().map(|other| other.holders.as_ref()).collect();
             cached.holders.adopt_all(&other_holders);
             for other in promoted_others {
+                // Once initialized, keep the first registration.
                 let _ = other.extent.promoted_to.set(Arc::downgrade(&cached.extent));
                 moved.push(other.extent);
             }
@@ -1730,6 +1732,7 @@ fn waiting_for_memory() {
     // When the process last said its page-ins wait: one warning for every host, at most every 10 s.
     static SAID_AT: AtomicU64 = AtomicU64::new(0);
     let waited = WAITS_FOR_MEMORY.fetch_add(1, Ordering::Relaxed) + 1;
+    // madsim supplies the virtual clock through clock_gettime and gettimeofday.
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.as_secs());
@@ -3844,6 +3847,7 @@ impl CachedExtent {
         // Freed past the extent's lock.
         drop(freed);
         if evict_retired {
+            // Reclaim what is free now. No caller needs the reclaimed count.
             let _ = self.evict();
         }
     }

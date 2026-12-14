@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="cladefs mark">
+  <defs>
+    <linearGradient id="ember" x1="36" y1="42" x2="162" y2="196" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FDBA74"/>
+      <stop offset="32%" stop-color="#FB923C"/>
+      <stop offset="100%" stop-color="#DC4E09"/>
+    </linearGradient>
+    <linearGradient id="ivory" x1="94" y1="58" x2="224" y2="212" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFBF5"/>
+      <stop offset="62%" stop-color="#FFEDD5"/>
+      <stop offset="100%" stop-color="#FDBA74"/>
+    </linearGradient>
+    <clipPath id="hexLeft">
+      <polygon points="96,46 161.8,84 161.8,160 96,198 30.2,160 30.2,84"/>
+    </clipPath>
+  </defs>
+
+  <polygon points="96,46 161.8,84 161.8,160 96,198 30.2,160 30.2,84" fill="url(#ember)"/>
+  <polygon points="160,58 225.8,96 225.8,172 160,210 94.2,172 94.2,96"
+           fill="url(#ivory)" clip-path="url(#hexLeft)"/>
+  <polygon points="160,58 225.8,96 225.8,172 160,210 94.2,172 94.2,96"
+           fill="none" stroke="url(#ivory)" stroke-width="16" stroke-linejoin="round"/>
+  <circle cx="128" cy="128" r="15.5" fill="#EA580C"/>
+</svg>

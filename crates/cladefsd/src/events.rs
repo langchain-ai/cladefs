@@ -106,7 +106,11 @@ impl EventsRunner {
         }
     }
 
-    async fn tick(&mut self, daemon: &Daemon, bucket: &bucket_cell::object_bucket::RoutedBucket) {
+    async fn tick(
+        &mut self,
+        daemon: &Arc<Daemon>,
+        bucket: &bucket_cell::object_bucket::RoutedBucket,
+    ) {
         // Poll root `events` FIRST with bounded timeouts so a root outage cannot block home/foreign
         // `formats` polling, ephemeral pruning, or deferred scrub retries, and a failed authority
         // refresh never falls through to a stale provisional `(home, 0)` log (review 291 #1681,
@@ -130,6 +134,7 @@ impl EventsRunner {
                     authority_ok = false;
                     log::warn!("cladefsd: resolving events authority bucket: {err}");
                 }
+                // Log the timeout and retry on the next poll.
                 Err(_) => {
                     authority_ok = false;
                     log::warn!("cladefsd: resolving events authority bucket: timed out");
@@ -146,6 +151,7 @@ impl EventsRunner {
                 Ok(Err(err)) => {
                     log::warn!("cladefsd: polling events: {err}");
                 }
+                // Log the timeout and retry on the next poll.
                 Err(_) => {
                     log::warn!("cladefsd: polling events: timed out");
                 }
@@ -180,13 +186,16 @@ impl EventsRunner {
                 }
                 let bucket_ratchet = bucket_cell::Bucket::ratchet(bucket);
                 if !std::ptr::eq(bucket_ratchet, host_ratchet.as_ref()) {
-                    let _ = bucket_ratchet.advance(gates);
+                    if let Err(err) = bucket_ratchet.advance(gates) {
+                        log::error!("cladefsd: incompatible bucket format gates: {err}");
+                    }
                 }
             }
             Ok(Ok(None)) => {}
             Ok(Err(err)) => {
                 log::warn!("cladefsd: polling home bucket format gates: {err}");
             }
+            // Log the timeout and retry on the next poll.
             Err(_) => {
                 log::warn!("cladefsd: polling home bucket format gates: timed out");
             }
@@ -236,7 +245,7 @@ impl Applied {
 
     async fn apply(
         &mut self,
-        daemon: &Daemon,
+        daemon: &Arc<Daemon>,
         bucket: &bucket_cell::object_bucket::RoutedBucket,
         update: Update,
         my_bucket: u32,
@@ -256,6 +265,11 @@ impl Applied {
                 cladefs_core::bucket::forget_on(&daemon.host, Scope::Cell(cell), &why);
                 self.reconcile_pending.remove(&cell);
             }
+        }
+        if let Some(inc) = daemon.versions.incarnation()
+            && update.log.decommissioned_hosts.binary_search(&inc).is_ok()
+        {
+            daemon.versions.retire(daemon);
         }
         if !self.decommissioned_logged
             && let Ok(host) = cladefs_core::ephemeral_host::host_on(&daemon.host)

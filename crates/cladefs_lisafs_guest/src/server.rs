@@ -14,16 +14,18 @@
 use crate::wire::{
     self, CreateCommon, Cursor, DEFAULT_MAX_MESSAGE_SIZE, Dirent64, ErrorResp, FIEMAP_EXTENT_LAST,
     Fdid, FiemapExtentWire, FiemapReq, FiemapResp, INVALID_FDID, Inode, MAX_ALLOWED_MESSAGE_SIZE,
-    MAX_BATCH_FDS, MAX_FIEMAP_EXTENTS, MAX_WALK_COMPONENTS, MID_CLOSE, MID_ERROR, MID_FALLOCATE,
-    MID_FGET_XATTR, MID_FLIST_XATTR, MID_FLUSH, MID_FREMOVE_XATTR, MID_FSET_XATTR, MID_FSTAT,
-    MID_FSTAT_FS, MID_FSYNC, MID_GETDENTS64, MID_INTERNAL_FIEMAP, MID_INTERNAL_SHUTDOWN,
-    MID_LINK_AT, MID_MKDIR_AT, MID_MKNOD_AT, MID_MOUNT, MID_OPEN_AT, MID_OPEN_CREATE_AT, MID_PREAD,
-    MID_PWRITE, MID_READ_LINK_AT, MID_RENAME_AT, MID_RENAME_AT2, MID_SET_STAT, MID_SYMLINK_AT,
-    MID_UNLINK_AT, MID_WALK, MID_WALK_STAT, Mid, MountResp, NO_GID, NO_UID,
-    SET_STAT_SUPPORTED_MASK, SOCK_HEADER_LEN, STATX_ATIME, STATX_BASIC_STATS, STATX_GID,
-    STATX_MODE, STATX_MTIME, STATX_SIZE, STATX_UID, SetStatReq, SetStatResp, SockHeader, StatFs,
-    Statx, StatxTimestamp, UTIME_OMIT, WALK_COMPONENT_DOES_NOT_EXIST, WALK_COMPONENT_SYMLINK,
-    WALK_SUCCESS, Writer, is_safe_name,
+    MAX_BATCH_FDS, MAX_FIEMAP_EXTENTS, MAX_SHM_SLOT_SIZE, MAX_SHM_SLOTS, MAX_SHM_TOTAL_BYTES,
+    MAX_WALK_COMPONENTS, MID_CLOSE, MID_ERROR, MID_FALLOCATE, MID_FGET_XATTR, MID_FLIST_XATTR,
+    MID_FLUSH, MID_FREMOVE_XATTR, MID_FSET_XATTR, MID_FSTAT, MID_FSTAT_FS, MID_FSYNC,
+    MID_GETDENTS64, MID_INTERNAL_FIEMAP, MID_INTERNAL_PREAD_SHM, MID_INTERNAL_PWRITE_SHM,
+    MID_INTERNAL_SHM_INIT, MID_INTERNAL_SHUTDOWN, MID_INTERNAL_SYNCFS, MID_LINK_AT, MID_MKDIR_AT,
+    MID_MKNOD_AT, MID_MOUNT, MID_OPEN_AT, MID_OPEN_CREATE_AT, MID_PREAD, MID_PWRITE,
+    MID_READ_LINK_AT, MID_RENAME_AT, MID_RENAME_AT2, MID_SET_STAT, MID_SYMLINK_AT, MID_UNLINK_AT,
+    MID_WALK, MID_WALK_STAT, Mid, MountResp, NO_GID, NO_UID, SET_STAT_SUPPORTED_MASK,
+    SOCK_HEADER_LEN, STATX_ATIME, STATX_BASIC_STATS, STATX_GID, STATX_MODE, STATX_MTIME,
+    STATX_SIZE, STATX_UID, SetStatReq, SetStatResp, ShmInitReq, ShmInitResp, ShmIoReq, SockHeader,
+    StatFs, Statx, StatxTimestamp, UTIME_OMIT, WALK_COMPONENT_DOES_NOT_EXIST,
+    WALK_COMPONENT_SYMLINK, WALK_SUCCESS, Writer, is_safe_name,
 };
 use std::collections::HashMap;
 use std::ffi::CString;
@@ -141,11 +143,199 @@ impl Default for Config {
     }
 }
 
+/// Guest-side pinned `/dev/kwshm` sealed `memfd` bulk-slot pool shared across concurrent streams
+/// belonging to one [`ExportRoot`].
+struct GuestShmPool {
+    export_id: u32,
+    slot_size: usize,
+    num_slots: u32,
+    ptr: *mut u8,
+    len: usize,
+    _memfd: Option<OwnedFd>,
+    _kwshm_fd: Option<OwnedFd>,
+}
+
+// SAFETY: `ptr..ptr+len` is a fixed `MAP_SHARED` mapping kept alive until `Drop`, and the host
+// serializes per-slot ownership via `ShmSlotPool`; guest handlers pass raw pointers straight to
+// `libc::pread`/`libc::pwrite` without forming aliasing Rust `&mut [u8]` references.
+unsafe impl Send for GuestShmPool {}
+unsafe impl Sync for GuestShmPool {}
+
+impl Drop for GuestShmPool {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() && self.len > 0 {
+            // SAFETY: `self.ptr` and `self.len` came from a successful `libc::mmap` in `create`.
+            unsafe {
+                libc::munmap(self.ptr.cast(), self.len);
+            }
+        }
+        // `_kwshm_fd` drops next, triggering `kwshm_release` -> `wasm_driver_shm_detach` + unpin.
+    }
+}
+
+impl GuestShmPool {
+    fn create(slot_size: u32, num_slots: u32) -> Result<Self, i32> {
+        const KWSHM_IOC_EXPORT: libc::c_ulong = 0xC028_BB00;
+
+        #[repr(C)]
+        struct KwshmExport {
+            fd: i32,
+            flags: u32,
+            offset: u64,
+            length: u64,
+            size: u64,
+            id: u32,
+            pages: u32,
+        }
+        const _: () = assert!(std::mem::size_of::<KwshmExport>() == 40);
+
+        if slot_size < 4096 || slot_size > MAX_SHM_SLOT_SIZE || (slot_size & 4095) != 0 {
+            return Err(libc::EINVAL);
+        }
+        if num_slots == 0 || num_slots > MAX_SHM_SLOTS {
+            return Err(libc::EINVAL);
+        }
+        let slot_usize = slot_size as usize;
+        let total = slot_usize.checked_mul(num_slots as usize).ok_or(libc::EINVAL)?;
+        if total > MAX_SHM_TOTAL_BYTES {
+            return Err(libc::EINVAL);
+        }
+
+        // Open `/dev/kwshm` first so environments without the host driver fail fast with EOPNOTSUPP.
+        // SAFETY: Static NUL-terminated path.
+        let kwshm_raw =
+            unsafe { libc::open(c"/dev/kwshm".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+        if kwshm_raw < 0 {
+            let e = last_errno();
+            return Err(if e == libc::ENOENT || e == libc::ENODEV { libc::EOPNOTSUPP } else { e });
+        }
+        // SAFETY: `kwshm_raw` is a newly opened valid fd.
+        let kwshm_fd = unsafe { OwnedFd::from_raw_fd(kwshm_raw) };
+
+        // SAFETY: Static NUL-terminated name and valid memfd flags.
+        let memfd_raw = unsafe {
+            libc::memfd_create(
+                c"cladefs-lisafs-shm".as_ptr(),
+                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+            )
+        };
+        if memfd_raw < 0 {
+            return Err(last_errno());
+        }
+        // SAFETY: `memfd_raw` is a newly created valid memfd.
+        let memfd = unsafe { OwnedFd::from_raw_fd(memfd_raw) };
+
+        // SAFETY: `memfd` is valid and `total <= MAX_SHM_TOTAL_BYTES <= i64::MAX`.
+        if unsafe { libc::ftruncate(memfd.as_raw_fd(), total as libc::off_t) } != 0 {
+            return Err(last_errno());
+        }
+        // Seal size so pages can never shrink or grow while exported to the host.
+        let seals = libc::F_SEAL_SHRINK | libc::F_SEAL_GROW;
+        // SAFETY: `memfd` was created with `MFD_ALLOW_SEALING`.
+        if unsafe { libc::fcntl(memfd.as_raw_fd(), libc::F_ADD_SEALS, seals) } != 0 {
+            return Err(last_errno());
+        }
+
+        // SAFETY: Maps `total` bytes of `memfd` read-write shared.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                total,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                memfd.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(last_errno());
+        }
+
+        let mut arg = KwshmExport {
+            fd: memfd.as_raw_fd(),
+            flags: 0,
+            offset: 0,
+            length: total as u64,
+            size: 0,
+            id: 0,
+            pages: 0,
+        };
+        // SAFETY: `kwshm_fd` is `/dev/kwshm` and `arg` matches `struct kwshm_export`.
+        let rc = unsafe { libc::ioctl(kwshm_fd.as_raw_fd(), KWSHM_IOC_EXPORT as _, &mut arg) };
+        if rc != 0 {
+            let e = last_errno();
+            // SAFETY: Unmap before returning error.
+            unsafe {
+                libc::munmap(ptr, total);
+            }
+            return Err(e);
+        }
+        if arg.id == 0 || arg.size != total as u64 {
+            // SAFETY: Unmap before returning error.
+            unsafe {
+                libc::munmap(ptr, total);
+            }
+            return Err(libc::EIO);
+        }
+
+        Ok(Self {
+            export_id: arg.id,
+            slot_size: slot_usize,
+            num_slots,
+            ptr: ptr.cast::<u8>(),
+            len: total,
+            _memfd: Some(memfd),
+            _kwshm_fd: Some(kwshm_fd),
+        })
+    }
+
+    #[cfg(test)]
+    fn new_for_test(slot_size: usize, num_slots: u32) -> Self {
+        let len = slot_size.checked_mul(num_slots as usize).unwrap();
+        // SAFETY: Anonymous private mapping of `len` bytes for unit tests.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(ptr, libc::MAP_FAILED, "anonymous mmap failed");
+        Self {
+            export_id: 1,
+            slot_size,
+            num_slots,
+            ptr: ptr.cast::<u8>(),
+            len,
+            _memfd: None,
+            _kwshm_fd: None,
+        }
+    }
+
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    fn slot_ptr(&self, slot_idx: u32, count: usize) -> Result<*mut u8, i32> {
+        if slot_idx >= self.num_slots || count > self.slot_size {
+            return Err(libc::EINVAL);
+        }
+        let off = (slot_idx as usize).checked_mul(self.slot_size).ok_or(libc::EINVAL)?;
+        let end = off.checked_add(count).ok_or(libc::EINVAL)?;
+        if end > self.len {
+            return Err(libc::EINVAL);
+        }
+        // SAFETY: `[off..end]` is within the mapped `[0..self.len]` region.
+        Ok(unsafe { self.ptr.add(off) })
+    }
+}
+
 /// An exported root directory handle shared across sessions.
 pub struct ExportRoot {
     root_fd: OwnedFd,
     config: Config,
     namespace_lock: Mutex<()>,
+    shm_pool: Mutex<Option<Arc<GuestShmPool>>>,
 }
 
 impl ExportRoot {
@@ -165,7 +355,7 @@ impl ExportRoot {
         }
         // SAFETY: `fd` is a newly opened valid file descriptor.
         let root_fd = unsafe { OwnedFd::from_raw_fd(fd) };
-        Ok(Self { root_fd, config, namespace_lock: Mutex::new(()) })
+        Ok(Self { root_fd, config, namespace_lock: Mutex::new(()), shm_pool: Mutex::new(None) })
     }
 
     pub fn config(&self) -> &Config {
@@ -406,6 +596,10 @@ impl Session {
             MID_FLIST_XATTR => self.handle_flist_xattr(payload),
             MID_FREMOVE_XATTR => self.handle_fremove_xattr(payload),
             MID_INTERNAL_FIEMAP => self.handle_internal_fiemap(payload),
+            MID_INTERNAL_SYNCFS => self.handle_internal_syncfs(payload),
+            MID_INTERNAL_SHM_INIT => self.handle_internal_shm_init(payload),
+            MID_INTERNAL_PREAD_SHM => self.handle_internal_pread_shm(payload),
+            MID_INTERNAL_PWRITE_SHM => self.handle_internal_pwrite_shm(payload),
             MID_ERROR => Err(libc::EINVAL),
             _ => Err(libc::EOPNOTSUPP),
         };
@@ -869,6 +1063,20 @@ impl Session {
         }
     }
 
+    fn handle_internal_syncfs(&self, payload: &[u8]) -> Result<Vec<u8>, i32> {
+        if !payload.is_empty() {
+            return Err(libc::EINVAL);
+        }
+        if self.export.config.read_only {
+            return Ok(Vec::new());
+        }
+        // SAFETY: `self.export.root_fd` is a valid open directory descriptor (`O_RDONLY | O_DIRECTORY`).
+        if unsafe { libc::syncfs(self.export.root_fd.as_raw_fd()) } != 0 {
+            return Err(last_errno());
+        }
+        Ok(Vec::new())
+    }
+
     fn handle_pwrite(&self, payload: &[u8]) -> Result<Vec<u8>, i32> {
         if self.export.config.read_only {
             return Err(libc::EROFS);
@@ -975,6 +1183,165 @@ impl Session {
         out.truncate(8 + read_total);
         out[..8].copy_from_slice(&(read_total as u64).to_le_bytes());
         Ok(out)
+    }
+
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    fn handle_internal_shm_init(&self, payload: &[u8]) -> Result<Vec<u8>, i32> {
+        let mut c = Cursor::new(payload);
+        let req = ShmInitReq::decode(&mut c).map_err(|_| libc::EIO)?;
+        if c.remaining() != 0 {
+            return Err(libc::EIO);
+        }
+        let mut guard = self.export.shm_pool.lock().unwrap_or_else(PoisonError::into_inner);
+        let pool = match guard.as_ref() {
+            Some(existing) => Arc::clone(existing),
+            None => {
+                let created = Arc::new(GuestShmPool::create(req.slot_size, req.num_slots)?);
+                *guard = Some(Arc::clone(&created));
+                created
+            }
+        };
+        drop(guard);
+
+        let slot_size_u32 = u32::try_from(pool.slot_size).map_err(|_| libc::EIO)?;
+        let resp = ShmInitResp {
+            export_id: pool.export_id,
+            slot_size: slot_size_u32,
+            num_slots: pool.num_slots,
+            flags: 0,
+        };
+        let mut w = Writer::with_capacity(ShmInitResp::WIRE_SIZE);
+        resp.encode(&mut w);
+        Ok(w.into_vec())
+    }
+
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    fn handle_internal_pread_shm(&self, payload: &[u8]) -> Result<Vec<u8>, i32> {
+        let mut c = Cursor::new(payload);
+        let req = ShmIoReq::decode(&mut c).map_err(|_| libc::EIO)?;
+        if c.remaining() != 0 {
+            return Err(libc::EIO);
+        }
+        if req.offset > i64::MAX as u64 {
+            return Err(libc::EINVAL);
+        }
+
+        let pool = {
+            let guard = self.export.shm_pool.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.as_ref().cloned().ok_or(libc::EOPNOTSUPP)?
+        };
+        let total = usize::try_from(req.count).map_err(|_| libc::EINVAL)?;
+        let slot_base = pool.slot_ptr(req.slot_idx, total)?;
+
+        let entry = self.lookup_open(req.fd)?;
+        let FdEntry::Open(ofd) = &*entry else {
+            return Err(libc::EBADF);
+        };
+        if !ofd.readable {
+            return Err(libc::EBADF);
+        }
+
+        let mut read_total: usize = 0;
+        while read_total < total {
+            let read_u64 = u64::try_from(read_total).map_err(|_| libc::EINVAL)?;
+            let off = req
+                .offset
+                .checked_add(read_u64)
+                .and_then(|v| i64::try_from(v).ok())
+                .ok_or(libc::EINVAL)?;
+            let rem = total.checked_sub(read_total).ok_or(libc::EIO)?;
+            // SAFETY: `ofd.fd` is valid and `slot_base..slot_base+total` lies inside the pinned
+            // `GuestShmPool` mapping kept alive by `pool`; host serializes per-slot access.
+            let n = unsafe {
+                libc::pread(ofd.fd.as_raw_fd(), slot_base.add(read_total).cast(), rem, off)
+            };
+            if n < 0 {
+                let e = last_errno();
+                if e == libc::EINTR {
+                    continue;
+                }
+                if read_total > 0 {
+                    break;
+                }
+                return Err(e);
+            }
+            if n == 0 {
+                break;
+            }
+            let got = usize::try_from(n).map_err(|_| libc::EIO)?;
+            read_total = read_total.checked_add(got).ok_or(libc::EIO)?;
+        }
+
+        let read_u64 = u64::try_from(read_total).map_err(|_| libc::EIO)?;
+        let mut w = Writer::with_capacity(8);
+        w.u64(read_u64);
+        Ok(w.into_vec())
+    }
+
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    fn handle_internal_pwrite_shm(&self, payload: &[u8]) -> Result<Vec<u8>, i32> {
+        if self.export.config.read_only {
+            return Err(libc::EROFS);
+        }
+        let mut c = Cursor::new(payload);
+        let req = ShmIoReq::decode(&mut c).map_err(|_| libc::EIO)?;
+        if c.remaining() != 0 {
+            return Err(libc::EIO);
+        }
+        if req.offset > i64::MAX as u64 {
+            return Err(libc::EINVAL);
+        }
+
+        let pool = {
+            let guard = self.export.shm_pool.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.as_ref().cloned().ok_or(libc::EOPNOTSUPP)?
+        };
+        let total = usize::try_from(req.count).map_err(|_| libc::EINVAL)?;
+        let slot_base = pool.slot_ptr(req.slot_idx, total)?;
+
+        let entry = self.lookup_open(req.fd)?;
+        let FdEntry::Open(ofd) = &*entry else {
+            return Err(libc::EBADF);
+        };
+        if !ofd.writable {
+            return Err(libc::EBADF);
+        }
+
+        let mut written: usize = 0;
+        while written < total {
+            let written_u64 = u64::try_from(written).map_err(|_| libc::EFBIG)?;
+            let off = req
+                .offset
+                .checked_add(written_u64)
+                .and_then(|v| i64::try_from(v).ok())
+                .ok_or(libc::EFBIG)?;
+            let rem = total.checked_sub(written).ok_or(libc::EIO)?;
+            // SAFETY: `ofd.fd` is valid and `slot_base..slot_base+total` lies inside the pinned
+            // `GuestShmPool` mapping kept alive by `pool`; host serializes per-slot access.
+            let n = unsafe {
+                libc::pwrite(ofd.fd.as_raw_fd(), slot_base.add(written).cast(), rem, off)
+            };
+            if n < 0 {
+                let e = last_errno();
+                if e == libc::EINTR {
+                    continue;
+                }
+                if written > 0 {
+                    break;
+                }
+                return Err(e);
+            }
+            if n == 0 {
+                break;
+            }
+            let wrote = usize::try_from(n).map_err(|_| libc::EIO)?;
+            written = written.checked_add(wrote).ok_or(libc::EIO)?;
+        }
+
+        let written_u64 = u64::try_from(written).map_err(|_| libc::EIO)?;
+        let mut w = Writer::with_capacity(8);
+        w.u64(written_u64);
+        Ok(w.into_vec())
     }
 
     fn handle_internal_fiemap(&self, payload: &[u8]) -> Result<Vec<u8>, i32> {
@@ -1987,6 +2354,33 @@ pub fn bind_vsock(port: u32) -> std::io::Result<OwnedFd> {
     // SAFETY: `fd` is a newly created valid socket descriptor.
     let owned = unsafe { OwnedFd::from_raw_fd(fd) };
 
+    // Request a 2 MiB AF_VSOCK buffer window (inherited by accepted streams) so 1 MiB LISAFS
+    // reads/writes stream without credit-update stalls. Best-effort: kernels with lower caps keep
+    // their default buffer size.
+    const SOL_VSOCK: libc::c_int = libc::AF_VSOCK;
+    const SO_VM_SOCKETS_BUFFER_SIZE: libc::c_int = 0;
+    const SO_VM_SOCKETS_BUFFER_MAX_SIZE: libc::c_int = 2;
+    let buf_bytes: u64 = 2 * 1024 * 1024;
+    // SAFETY: `owned` is a valid AF_VSOCK socket and `buf_bytes` is a valid `u64`.
+    unsafe {
+        // Best-effort tuning: kernels with lower vsock buffer caps keep their default.
+        let _ = libc::setsockopt(
+            owned.as_raw_fd(),
+            SOL_VSOCK,
+            SO_VM_SOCKETS_BUFFER_MAX_SIZE,
+            (&raw const buf_bytes).cast(),
+            std::mem::size_of::<u64>() as libc::socklen_t,
+        );
+        // Best-effort tuning: kernels with lower vsock buffer caps keep their default.
+        let _ = libc::setsockopt(
+            owned.as_raw_fd(),
+            SOL_VSOCK,
+            SO_VM_SOCKETS_BUFFER_SIZE,
+            (&raw const buf_bytes).cast(),
+            std::mem::size_of::<u64>() as libc::socklen_t,
+        );
+    }
+
     let mut addr: libc::sockaddr_vm = unsafe { std::mem::zeroed() };
     addr.svm_family = libc::AF_VSOCK as libc::sa_family_t;
     addr.svm_cid = libc::VMADDR_CID_ANY;
@@ -2219,7 +2613,7 @@ impl StreamReader {
                 continue;
             }
             if e.kind() == std::io::ErrorKind::WouldBlock {
-                let _ = poll_events(self.fd, libc::POLLIN, 200)?;
+                poll_events(self.fd, libc::POLLIN, 200)?;
                 continue;
             }
             if stop.load(Ordering::Acquire) {
@@ -2267,7 +2661,7 @@ fn write_sock_frame_fd(
                 continue;
             }
             if e.kind() == std::io::ErrorKind::WouldBlock {
-                let _ = poll_events(fd, libc::POLLOUT, 200)?;
+                poll_events(fd, libc::POLLOUT, 200)?;
                 continue;
             }
             return Err(e);
@@ -2299,7 +2693,7 @@ fn read_exact_fd_or_eof(fd: RawFd, buf: &mut [u8], stop: &AtomicBool) -> std::io
                 continue;
             }
             if e.kind() == std::io::ErrorKind::WouldBlock {
-                let _ = poll_events(fd, libc::POLLIN, 200)?;
+                poll_events(fd, libc::POLLIN, 200)?;
                 continue;
             }
             if stop.load(Ordering::Acquire) {
@@ -2583,4 +2977,171 @@ pub fn serve_listener_with_shutdown(
     drop(shared_pool);
     drop(export);
     Ok(shutdown_sock.map(|sock| ShutdownResponder { sock }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn internal_syncfs_flushes_and_rejects_non_empty_payload() {
+        let dir = tempfile::tempdir().unwrap();
+        let export = Arc::new(ExportRoot::open(dir.path(), Config::default()).unwrap());
+        let session = Session::new(export);
+
+        assert_eq!(session.handle_internal_syncfs(&[]), Ok(Vec::new()));
+        assert_eq!(session.handle_internal_syncfs(&[1]), Err(libc::EINVAL));
+
+        let ro_export = Arc::new(
+            ExportRoot::open(dir.path(), Config { read_only: true, ..Default::default() }).unwrap(),
+        );
+        let ro_session = Session::new(ro_export);
+        assert_eq!(ro_session.handle_internal_syncfs(&[]), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn shm_handlers_reject_hostile_edges_and_roundtrip_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let export = Arc::new(ExportRoot::open(dir.path(), Config::default()).unwrap());
+        let session = Session::new(Arc::clone(&export));
+
+        let encode_io = |offset: u64, fd: u64, count: u32, slot_idx: u32| {
+            let mut w = Writer::with_capacity(ShmIoReq::WIRE_SIZE);
+            ShmIoReq { offset, fd, count, slot_idx }.encode(&mut w);
+            w.into_vec()
+        };
+
+        // 1. handle_internal_shm_init rejects truncated, trailing, zero, unaligned, and oversized params.
+        assert_eq!(session.handle_internal_shm_init(&[0u8; 4]), Err(libc::EIO));
+        let mut init_trailing = Writer::with_capacity(12);
+        ShmInitReq { slot_size: 4096, num_slots: 2 }.encode(&mut init_trailing);
+        init_trailing.u8(0);
+        assert_eq!(session.handle_internal_shm_init(init_trailing.as_slice()), Err(libc::EIO));
+        for (slot_size, num_slots) in [
+            (0u32, 1u32),
+            (4095, 1),
+            (4097, 1),
+            (4096, 0),
+            (4096, MAX_SHM_SLOTS + 1),
+            (MAX_SHM_SLOT_SIZE + 4096, 1),
+        ] {
+            let mut w = Writer::with_capacity(ShmInitReq::WIRE_SIZE);
+            ShmInitReq { slot_size, num_slots }.encode(&mut w);
+            assert_eq!(
+                session.handle_internal_shm_init(w.as_slice()),
+                Err(libc::EINVAL),
+                "slot_size={slot_size} num_slots={num_slots} must fail with EINVAL"
+            );
+        }
+
+        // 2. Before pool is initialized, pread_shm and pwrite_shm return EOPNOTSUPP.
+        assert_eq!(
+            session.handle_internal_pread_shm(&encode_io(0, 1, 0, 0)),
+            Err(libc::EOPNOTSUPP)
+        );
+        assert_eq!(
+            session.handle_internal_pwrite_shm(&encode_io(0, 1, 0, 0)),
+            Err(libc::EOPNOTSUPP)
+        );
+
+        // 3. Install an anonymous-mmap test pool (2 slots x 8192 bytes) and create a real file.
+        let slot_size = 8192usize;
+        let num_slots = 2u32;
+        let pool = Arc::new(GuestShmPool::new_for_test(slot_size, num_slots));
+        *export.shm_pool.lock().unwrap() = Some(Arc::clone(&pool));
+
+        // Mount + create an open RW file through normal Session handlers.
+        let mount_bytes = session.handle_mount(&[]).unwrap();
+        let mount_resp = MountResp::decode(&mut Cursor::new(&mount_bytes)).unwrap();
+        let mut cw = Writer::with_capacity(64);
+        CreateCommon {
+            dir_fd: mount_resp.root.control_fd,
+            mode: 0o644,
+            uid: u32::MAX,
+            gid: u32::MAX,
+        }
+        .encode(&mut cw);
+        cw.u32(libc::O_RDWR as u32);
+        cw.sized_bytes(b"shm_test.bin").unwrap();
+        let create_bytes = session.handle_open_create_at(cw.as_slice()).unwrap();
+        let mut cc = Cursor::new(&create_bytes);
+        let _inode = Inode::decode(&mut cc).unwrap();
+        let open_fd = cc.u64().unwrap();
+
+        // 4. Hostile edge cases for slot_idx, count, offset, and framing.
+        assert_eq!(session.handle_internal_pread_shm(&[0u8; 4]), Err(libc::EIO));
+        assert_eq!(session.handle_internal_pwrite_shm(&[0u8; 4]), Err(libc::EIO));
+        let mut io_trailing = encode_io(0, open_fd, 0, 0);
+        io_trailing.push(0);
+        assert_eq!(session.handle_internal_pread_shm(&io_trailing), Err(libc::EIO));
+        assert_eq!(session.handle_internal_pwrite_shm(&io_trailing), Err(libc::EIO));
+
+        for (slot_idx, count, offset) in [
+            (num_slots, 4096u32, 0u64),
+            (u32::MAX, 4096, 0),
+            (0, (slot_size as u32) + 1, 0),
+            (num_slots - 1, u32::MAX, 0),
+            (0, 4096, (i64::MAX as u64) + 1),
+            (0, 4096, u64::MAX),
+        ] {
+            let req = encode_io(offset, open_fd, count, slot_idx);
+            assert_eq!(
+                session.handle_internal_pread_shm(&req),
+                Err(libc::EINVAL),
+                "pread slot={slot_idx} count={count} off={offset}"
+            );
+            assert_eq!(
+                session.handle_internal_pwrite_shm(&req),
+                Err(libc::EINVAL),
+                "pwrite slot={slot_idx} count={count} off={offset}"
+            );
+        }
+
+        // Zero-byte transfer at valid boundary slot (num_slots - 1) succeeds with 0.
+        let r0 =
+            session.handle_internal_pwrite_shm(&encode_io(0, open_fd, 0, num_slots - 1)).unwrap();
+        assert_eq!(Cursor::new(&r0).u64().unwrap(), 0);
+        let r0 =
+            session.handle_internal_pread_shm(&encode_io(0, open_fd, 0, num_slots - 1)).unwrap();
+        assert_eq!(Cursor::new(&r0).u64().unwrap(), 0);
+
+        // 5. Full slot_size write from slot 1 and read back into slot 0.
+        let pattern: Vec<u8> = (0..slot_size).map(|i| (i.wrapping_mul(17) & 0xFF) as u8).collect();
+        // SAFETY: slot 1 is valid for `slot_size` bytes inside `pool`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                pattern.as_ptr(),
+                pool.slot_ptr(1, slot_size).unwrap(),
+                slot_size,
+            );
+        }
+        let wresp = session
+            .handle_internal_pwrite_shm(&encode_io(0, open_fd, slot_size as u32, 1))
+            .unwrap();
+        assert_eq!(Cursor::new(&wresp).u64().unwrap(), slot_size as u64);
+
+        let rresp =
+            session.handle_internal_pread_shm(&encode_io(0, open_fd, slot_size as u32, 0)).unwrap();
+        assert_eq!(Cursor::new(&rresp).u64().unwrap(), slot_size as u64);
+        let mut readback = vec![0u8; slot_size];
+        // SAFETY: slot 0 is valid for `slot_size` bytes inside `pool`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                pool.slot_ptr(0, slot_size).unwrap(),
+                readback.as_mut_ptr(),
+                slot_size,
+            );
+        }
+        assert_eq!(readback, pattern);
+
+        // 6. Read-only export rejects pwrite_shm with EROFS.
+        let ro_export = Arc::new(
+            ExportRoot::open(dir.path(), Config { read_only: true, ..Default::default() }).unwrap(),
+        );
+        let ro_session = Session::new(ro_export);
+        assert_eq!(
+            ro_session.handle_internal_pwrite_shm(&encode_io(0, open_fd, 4, 0)),
+            Err(libc::EROFS)
+        );
+    }
 }

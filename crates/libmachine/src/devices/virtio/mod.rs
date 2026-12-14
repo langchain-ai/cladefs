@@ -151,6 +151,7 @@ pub(crate) trait VirtioDevice: Send {
         queues: &mut [DeviceQueue],
         mem: &crate::backend::GuestMem,
     ) {
+        // Queue processing ends when guest memory is no longer mapped.
         let _ = mem.with_mapped(|m| self.process_queue(index, queues, m));
     }
     /// An eventfd the host side of the device signals when it has work for

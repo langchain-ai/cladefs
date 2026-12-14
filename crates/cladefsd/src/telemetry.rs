@@ -177,6 +177,7 @@ fn daemon_line(daemon: &Daemon) -> String {
     let mut written: Vec<String> =
         all.named().map(|(kind, bytes)| format!("written_{kind}_bytes={bytes}")).into();
     written.push(format!("written_writes={}", all.writes));
+    written.push(daemon.versions.stats());
     written.push(format!("stats_written_bytes={}", daemon.stats_written.load(Ordering::Relaxed)));
     let (framing_read, seen_ahead) = local_cell::framing_reads();
     let once = [

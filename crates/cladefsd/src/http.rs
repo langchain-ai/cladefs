@@ -243,6 +243,7 @@ fn serve_http_on_stoppable(
         }
         let stream = match guarded.listener.accept() {
             Ok((stream, _)) => stream,
+            // Listener shutdown was requested. There is no next accept.
             Err(_) if stop.is_stopped() => return Ok(()),
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => continue,
             Err(err) if err.raw_os_error() == Some(libc::EINVAL) => return Err(err),

@@ -1013,6 +1013,7 @@ impl HvfSecondStage {
         if dirty.is_empty() {
             return Ok((0, None));
         }
+        // HVF names are unique within the process, across VMs.
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let name = format!(
             "cladefs-disk-dirty-{}-{}",
@@ -1144,6 +1145,7 @@ impl HvfSecondStage {
         }
         let file = match writer.into_inner() {
             Ok(file) => file,
+            // Roll back the transition and return EIO below.
             Err(_) => {
                 rollback(&mut state, &transitioned);
                 return Err(Errno::EIO);

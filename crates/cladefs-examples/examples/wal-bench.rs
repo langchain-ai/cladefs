@@ -15,8 +15,10 @@
 //! wal-bench [CASE...]
 //! ```
 //!
-//! Cases: `local-only`, `raw-wal`, `cell-wal`, `multi-cell`, `burst-idle` (default: all).
+//! Cases: `local-only`, `raw-wal`, `cell-wal`, `multi-cell`, `multi-wal`, `burst-idle` (default: all).
 //! `CLADEFS_BENCH_DIR` overrides the directory used for benchmark files.
+//! `CLADEFS_BENCH_DIRS` (colon-separated paths, e.g. `/mnt/nvme0:/mnt/nvme1`) specifies multiple
+//! disk directories for the `multi-wal` comparison (defaults to 4 subdirs in `CLADEFS_BENCH_DIR`).
 
 use bucket_cell::object_bucket::ObjectBucket;
 use cladefs::testing::heap::{self, Bounded};
@@ -510,6 +512,200 @@ async fn bench_burst_idle() {
     env.wal.close();
 }
 
+/// Compares 1 shared `PosixWal` against `N` independent per-disk `PosixWal` instances across
+/// concurrent cells (board 16996). Set `CLADEFS_BENCH_DIRS=dir0:dir1:...` to spread per-disk WALs
+/// across distinct physical NVMe mounts; otherwise creates 4 independent WAL directories inside
+/// `CLADEFS_BENCH_DIR` (still exercising multi-queue NVMe parallelism and writer/lock isolation).
+async fn bench_multi_wal() {
+    let wal_dirs: Vec<tempfile::TempDir> = match std::env::var_os("CLADEFS_BENCH_DIRS") {
+        Some(raw) => std::env::split_paths(&raw)
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| tempfile::tempdir_in(p).unwrap())
+            .collect(),
+        None => (0..4).map(|_| bench_dir()).collect(),
+    };
+    let n_wals = wal_dirs.len().max(2);
+
+    for &(label, size, cells_per_wal, ops_per_cell) in &[
+        ("4k", 4096usize, 1usize, 400usize),
+        ("64k", 65536usize, 1usize, 250usize),
+        ("64k-2x", 65536usize, 2usize, 200usize),
+    ] {
+        let total_cells = n_wals * cells_per_wal;
+        let total_ops = total_cells * ops_per_cell;
+        let payload = Arc::new(pattern(size as u64 ^ 0x55, size));
+
+        // 1. Shared single PosixWal on disk 0 (all cells contend on one writer + one fdatasync queue).
+        let shared_env = BenchEnv::new(Duration::ZERO).await;
+        let mut shared_cells = Vec::with_capacity(total_cells);
+        for id in 1..=(total_cells as u64) {
+            let (cell, uploader) = shared_env.open_cell(id, Duration::from_secs(3600)).await;
+            cell.write(ExtentId::new(id, 1), 0, &pattern(id, BLOCK)).await.unwrap();
+            cell.commit_ordered(None).await.unwrap();
+            uploader.make_wal_durable(cell.last_commit().unwrap()).await.unwrap();
+            shared_cells.push((id, cell, Arc::new(uploader)));
+        }
+        let snap = heap::Snapshot::start();
+        let cpu0 = cpu_micros();
+        let t0 = Instant::now();
+        let mut handles = Vec::with_capacity(total_cells);
+        for (id, cell, uploader) in &shared_cells {
+            let id = *id;
+            let cell = Arc::clone(cell);
+            let uploader = Arc::clone(uploader);
+            let payload = Arc::clone(&payload);
+            handles.push(tokio::spawn(async move {
+                let mut lats = Vec::with_capacity(ops_per_cell);
+                for i in 0..ops_per_cell {
+                    let ext = ExtentId::new(id, 100 + i as u64);
+                    let s0 = Instant::now();
+                    cell.write(ext, 0, &payload).await.unwrap();
+                    cell.commit_ordered(None).await.unwrap();
+                    let epoch = cell.last_commit().unwrap();
+                    uploader.make_wal_durable(epoch).await.unwrap();
+                    lats.push(s0.elapsed());
+                }
+                lats
+            }));
+        }
+        let mut shared_lats = Vec::with_capacity(total_ops);
+        for h in handles {
+            shared_lats.extend(h.await.unwrap());
+        }
+        let shared_wall = t0.elapsed();
+        let shared_cpu = cpu_micros() - cpu0;
+        let shared_alloc = snap.elapsed();
+        report(
+            &format!("multi-wal/1wal-{total_cells}c/{label}"),
+            total_ops,
+            shared_wall,
+            &mut shared_lats,
+            shared_cpu,
+            shared_alloc,
+            &[],
+        );
+        for (_, _, uploader) in shared_cells {
+            Arc::try_unwrap(uploader).ok().unwrap().close().await;
+        }
+        shared_env.wal.close();
+
+        // 2. Per-disk multi-WAL: N independent PosixWal instances (one per disk dir).
+        let base_env = BenchEnv::new(Duration::ZERO).await;
+        let mut wals = Vec::with_capacity(n_wals);
+        for (idx, d) in wal_dirs.iter().enumerate() {
+            let wal = PosixWal::open(
+                d.path().join(format!("wal-{label}-{idx}")),
+                WalOptions { segment_bytes: 64 << 20, preallocate_segments: 2, max_bytes: None },
+            )
+            .await
+            .unwrap();
+            wals.push(wal);
+        }
+        let mut multi_cells = Vec::with_capacity(total_cells);
+        for idx in 0..total_cells {
+            let id = 100 + idx as u64;
+            let wal_idx = idx % n_wals;
+            let cell_dir = wal_dirs[wal_idx].path().join(format!("cell-{label}-{id}"));
+            std::fs::create_dir_all(&cell_dir).unwrap();
+            let dir = HostDir::new(&cell_dir).unwrap();
+            let cell_id = local_cell::CellId { tenant: TENANT, id };
+            let description =
+                Description { block_size: BLOCK as u32, capacity: 64 << 30, cell: cell_id };
+            LocalCell::make(
+                &dir,
+                description,
+                Some("memory:///wal-bench"),
+                Some(bucket_cell::cell::Kind::Disk),
+            )
+            .unwrap();
+            bucket_cell::lifecycle::create(&*base_env.bucket, cell_id, id).await.unwrap();
+            let recovering = LocalCell::recover_unmade(dir).unwrap();
+            let uploading = local_cell::upload::Options {
+                interval: Duration::from_secs(3600),
+                ack_coalesce: local_cell::upload::ACK_COALESCE,
+                upload_closed: false,
+                held: Some(HeldParts::new()),
+                wal: Some(Arc::clone(&wals[wal_idx])),
+                fsync: bucket_cell::layout::Fsync::Wal,
+                ..Default::default()
+            };
+            let (local, uploader) = local_cell::upload::open(
+                recovering,
+                Options::default(),
+                Arc::clone(&base_env.bucket),
+                (id, uploading),
+                &base_env.upload,
+            )
+            .await
+            .unwrap();
+            local.made().unwrap();
+            local.write(ExtentId::new(id, 1), 0, &pattern(id, BLOCK)).await.unwrap();
+            local.commit_ordered(None).await.unwrap();
+            uploader.make_wal_durable(local.last_commit().unwrap()).await.unwrap();
+            multi_cells.push((id, local, Arc::new(uploader)));
+        }
+        let snap = heap::Snapshot::start();
+        let cpu0 = cpu_micros();
+        let t0 = Instant::now();
+        let mut handles = Vec::with_capacity(total_cells);
+        for (id, cell, uploader) in &multi_cells {
+            let id = *id;
+            let cell = Arc::clone(cell);
+            let uploader = Arc::clone(uploader);
+            let payload = Arc::clone(&payload);
+            handles.push(tokio::spawn(async move {
+                let mut lats = Vec::with_capacity(ops_per_cell);
+                for i in 0..ops_per_cell {
+                    let ext = ExtentId::new(id, 100 + i as u64);
+                    let s0 = Instant::now();
+                    cell.write(ext, 0, &payload).await.unwrap();
+                    cell.commit_ordered(None).await.unwrap();
+                    let epoch = cell.last_commit().unwrap();
+                    uploader.make_wal_durable(epoch).await.unwrap();
+                    lats.push(s0.elapsed());
+                }
+                lats
+            }));
+        }
+        let mut multi_lats = Vec::with_capacity(total_ops);
+        for h in handles {
+            multi_lats.extend(h.await.unwrap());
+        }
+        let multi_wall = t0.elapsed();
+        let multi_cpu = cpu_micros() - cpu0;
+        let multi_alloc = snap.elapsed();
+        report(
+            &format!("multi-wal/{n_wals}wal-{total_cells}c/{label}"),
+            total_ops,
+            multi_wall,
+            &mut multi_lats,
+            multi_cpu,
+            multi_alloc,
+            &[],
+        );
+        let shared_ops = total_ops as f64 / shared_wall.as_secs_f64();
+        let multi_ops = total_ops as f64 / multi_wall.as_secs_f64();
+        let shared_p99 =
+            shared_lats[((shared_lats.len() - 1) as f64 * 0.99) as usize].as_secs_f64() * 1e6;
+        let multi_p99 =
+            multi_lats[((multi_lats.len() - 1) as f64 * 0.99) as usize].as_secs_f64() * 1e6;
+        println!(
+            "  speedup[{label}]: {n_wals} WALs vs 1 WAL = {:.2}x ops/s ({multi_ops:.0} vs {shared_ops:.0}), p99 {:.1}µs vs {:.1}µs ({:.2}x)",
+            multi_ops / shared_ops,
+            multi_p99,
+            shared_p99,
+            shared_p99 / multi_p99.max(1e-9),
+        );
+        for (_, _, uploader) in multi_cells {
+            Arc::try_unwrap(uploader).ok().unwrap().close().await;
+        }
+        for wal in wals {
+            wal.close();
+        }
+        base_env.wal.close();
+    }
+}
+
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn main() {
     assert!(!cfg!(debug_assertions), "measure an optimized build: run with --config=release");
@@ -529,6 +725,9 @@ async fn main() {
     }
     if want("multi-cell") {
         bench_multi_cell().await;
+    }
+    if want("multi-wal") {
+        bench_multi_wal().await;
     }
     if want("burst-idle") {
         bench_burst_idle().await;

@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<!-- Developer ID host app: Hardened Runtime without App Sandbox, sharing the
+     $(TeamIdentifierPrefix)cladefs App Group with CladeFSExtension.appex so both
+     share the in-process daemon's Unix sockets, plus allow-jit for running V8
+     unkernel in-process when growing newly created XFS cells. -->
+<dict>
+    <key>com.apple.developer.fskit.mount</key>
+    <true/>
+    <key>com.apple.security.application-groups</key>
+    <array>
+        <string>$(TeamIdentifierPrefix)cladefs</string>
+    </array>
+    <key>com.apple.security.cs.allow-jit</key>
+    <true/>
+</dict>
+</plist>

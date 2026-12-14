@@ -922,6 +922,9 @@ impl<'a, B: Bucket> Checkpoints<'a, B> {
 #[derive(Default)]
 pub struct Decoded {
     kept: Mutex<States>,
+    // Replayed cuts can differ from the checkpoint retained in the LRU.
+    // A weak entry is accounting only and never retains a cut.
+    readers: Mutex<Vec<Weak<State>>>,
 }
 
 /// The states [`Decoded`] keeps, by their checkpoints' keys, and those, oldest first; and every one
@@ -1240,6 +1243,29 @@ impl Decoded {
     /// Estimated heap bytes of strong entries currently retained in the idle decoded cache.
     pub fn kept_bytes(&self) -> u64 {
         self.kept.lock().unwrap().kept_bytes()
+    }
+
+    pub fn track_version(&self, state: &Arc<State>) {
+        let mut tracked = self.readers.lock().unwrap();
+        tracked.retain(|weak| weak.strong_count() > 0);
+        if !tracked.iter().any(|weak| std::ptr::eq(weak.as_ptr(), Arc::as_ptr(state))) {
+            tracked.push(Arc::downgrade(state));
+        }
+    }
+
+    /// Additional resident bytes beyond the idle LRU. Count a map once
+    /// while it is shared and keep charging it after eviction.
+    pub fn reader_bytes(&self) -> u64 {
+        let readers: Vec<_> =
+            self.readers.lock().unwrap().iter().filter_map(Weak::upgrade).collect();
+        if readers.is_empty() {
+            return 0;
+        }
+        let kept = self.kept.lock().unwrap();
+        let roots =
+            readers.iter().map(|r| r.root.as_ref().map_or(0, |v| v.capacity() as u64)).sum::<u64>();
+        let extra = readers.iter().filter(|r| !kept.states.values().any(|s| Arc::ptr_eq(s, r)));
+        roots.saturating_add(account_held(extra.map(|r| (r, None))).bytes())
     }
 
     /// Evicts oldest strong entries from the idle decoded cache until at most `target` bytes

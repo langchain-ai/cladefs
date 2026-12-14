@@ -19,11 +19,13 @@ each, put back in a copy of the files it changes, it must match. And every mutan
 why no rule finds its kind.
 """
 
+import os
 import re
 import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -235,7 +237,7 @@ def outside_the_seam(path, text):
     why it is outside the simulation (the VM socket, FUSE, metrics, signals, clients). Its tests
     aside, a file's test module and what follows it among them."""
     posix = path.as_posix()
-    if "crates/cladefsd/src/" not in posix or posix.endswith(("/run.rs", "/tests.rs", "/fuse_control.rs", "/testing_control.rs")) \
+    if "crates/cladefsd/src/" not in posix or built_only_in(path, ("test",)) or posix.endswith(("/run.rs", "/tests.rs", "/fuse_control.rs", "/testing_control.rs")) \
             or "/tests/" in posix:
         return
     lines = text.splitlines()
@@ -255,7 +257,6 @@ def outside_the_seam(path, text):
 # `Path` asks the file system itself.
 OFF_HOST_FS = re.compile(r"\bstd::fs\b|\bstd::os::unix::fs::(FileExt|MetadataExt|OpenOptionsExt)\b|"
                          r"\.(exists|canonicalize|try_exists)\(\)")
-OFF_HOST_FS_CRATES = ("crates/cladefs/src/", "crates/cladefs_core/src/", "crates/cladefs_fs/src/", "crates/cladefs_wire/src/", "crates/cladefsd/src/", "crates/local_cell/src/", "crates/bucket_cell/src/")
 # The files whose reading or writing of the host's file system is outside the simulation as a
 # whole (doc-24): the VM sockets and a VM process's client, procfs, a VM process's memory
 # backend (its userfaultfd, pagemap, pidfd and socket, none built under madsim), the image an import
@@ -279,7 +280,9 @@ def off_host_fs(path, text):
     simulation, or its file is (OFF_HOST_FS_FILES). Its tests aside, a file's test module and what
     follows it among them."""
     posix = path.as_posix()
-    if not any(crate in posix for crate in OFF_HOST_FS_CRATES) \
+    crate = re.search(r"crates/([^/]+)/src/", posix)
+    # host_fs itself implements the disk seam.
+    if crate is None or crate[1] == "host_fs" or crate[1] not in simulated_crates() \
             or any(file in posix for file in OFF_HOST_FS_FILES) \
             or posix.endswith("/tests.rs") or "/tests/" in posix:
         return
@@ -458,12 +461,6 @@ def async_host_fs(path, text):
                     "or justify with a `sync host_fs:` comment")
 
 
-# cladefs: the crates whose code falls back silently at its peril: the daemon's, and what it is
-# built of, cladefs's own. Fuchsia's crates are upstream's; the simulations and examples are tests.
-FALLBACK_CRATES = (
-    "block_device", "bucket_cell", "cladefs", "extent_frame", "extent_keys",
-    "host_fs", "local_cell", "node_local", "sqlite_cladefs", "sqlite_cladefs_ext", "virtio_extent",
-)
 # An error dropped: a pattern of any `Err`, its error unnamed; a `Result` made an `Option`; a
 # closure given the error that ignores it; a `Result` awaited and made a value at once.
 DROPPED = re.compile(r"\bErr\((?:_|\.\.)\)|\.ok\(\)|\.unwrap_or_else\(\|_\||"
@@ -626,7 +623,7 @@ def silent_fallback(path, text):
     or fails (board 6908). Tests aside: their files, modules and harnesses."""
     posix = path.as_posix()
     crate = re.search(r"crates/([^/]+)/src/", posix)
-    if crate is None or crate.group(1) not in FALLBACK_CRATES or "/tests/" in posix \
+    if crate is None or "/tests/" in posix \
             or posix.endswith(("/tests.rs", "_tests.rs", "/testing.rs")) \
             or built_only_in(path, TESTS_AND_HARNESSES):
         return
@@ -654,8 +651,27 @@ def silent_fallback(path, text):
                     "its statement, or let it fail (board 6908)")
 
 
-# cladefs: the crates the full-stack simulation runs, and what they link into the daemon (doc-24).
-SIMULATED_CRATES = ("bucket_cell", "cladefs", "extent_frame", "extent_keys", "host_fs", "local_cell")
+@lru_cache(maxsize=1)
+def simulated_crates():
+    """Use Bazel's transitive graph, including new libraries introduced by a split.
+    In a Bazel test, genquery supplies the same labels without a nested Bazel invocation.
+    """
+    if "TEST_SRCDIR" in os.environ:
+        generated = (Path(os.environ["TEST_SRCDIR"]) / os.environ["TEST_WORKSPACE"]
+                     / "scripts/tests/madsim_libraries")
+        labels = generated.read_text()
+    else:
+        labels = subprocess.check_output([
+            "bazel", "query", "--noimplicit_deps",
+            'filter("^//crates/", kind("rust_library|rust_proc_macro", '
+            'deps(//crates/cladefs:madsim_test)))',
+        ], cwd=ROOT, text=True)
+    crates = set(re.findall(r"^@{0,2}//crates/([^:/]+):", labels, re.MULTILINE))
+    if "cladefsd" not in crates:
+        raise ValueError("madsim_test no longer links the daemon")
+    return crates
+
+
 # A static's declaration: its name and type.
 STATIC = re.compile(r"^\s*(?:pub(?:\([\w:]+\))? )?static (?:mut )?([A-Z_0-9]+)\s*:\s*(.*)")
 # A static's type that holds nothing that changes: a string, a slice or array of plain values, a
@@ -691,7 +707,7 @@ def process_wide_static(path, text):
     7583). Tests aside: their files, modules and harnesses."""
     posix = path.as_posix()
     crate = re.search(r"crates/([^/]+)/src/", posix)
-    if crate is None or crate.group(1) not in SIMULATED_CRATES or "/tests/" in posix \
+    if crate is None or crate.group(1) not in simulated_crates() or "/tests/" in posix \
             or "/src/bin/" in posix \
             or posix.endswith(("/tests.rs", "_tests.rs", "/testing.rs")) \
             or built_only_in(path, TESTS_AND_HARNESSES):
@@ -718,20 +734,17 @@ def process_wide_static(path, text):
                     "(board 7583, board 10962)")
 
 
-# Crates exercised by the deterministic `local_cell::sim` replay harness (`sim::seeds_replay`).
-SIM_REPLAY_CRATES = ("bucket_cell", "local_cell")
-UNSEEDED_RAND = re.compile(r"\brand::(?:random|thread_rng|rng)\b")
-UNSEEDED_RAND_OK = ("outside the simulation", "shuttle", "not(madsim)")
+UNSEEDED_RAND = re.compile(r"(?<!madsim::)\brand::(?:random|thread_rng|rng)\b|\bSystemTime::now\b")
+UNSEEDED_RAND_OK = ("outside the simulation", "shuttle", "not(madsim)", "virtual clock")
 
 
 def unseeded_rand(path, text):
-    """Unseeded process RNG (`rand::random` / `rand::thread_rng` / `rand::rng`) in crates run by
-    `local_cell::sim` breaks seed replay (`sim::seeds_replay`, board 12982). Draw deterministic
+    """Unseeded draws and wall time break replay in the madsim world (board 12982). Draw deterministic
     values from `Bucket::random_u64()` or a seeded RNG instead, or explain on the line / comment
     above why the call is outside the simulation."""
     posix = path.as_posix()
     crate = re.search(r"crates/([^/]+)/src/", posix)
-    if crate is None or crate.group(1) not in SIM_REPLAY_CRATES or "/tests/" in posix \
+    if crate is None or crate.group(1) not in simulated_crates() or "/tests/" in posix \
             or "/src/bin/" in posix or "/sim/" in posix \
             or posix.endswith(("/tests.rs", "_tests.rs", "/testing.rs")) \
             or built_only_in(path, TESTS_AND_HARNESSES):
@@ -739,12 +752,14 @@ def unseeded_rand(path, text):
     lines = text.splitlines()
     for number, line in outside_tests(lines, TESTS_AND_HARNESSES):
         code = line.split("//", 1)[0]
+        # The fallback executes only outside the simulator. Still check other draws on the line.
+        code = code.replace("node_local::sim_random_u64().unwrap_or_else(rand::random)", "")
         hit = UNSEEDED_RAND.search(code)
         if hit is None or said_above(lines, number, UNSEEDED_RAND_OK):
             continue
         yield Match(path, number, "unseeded-rand",
-                    f"`{hit.group(0)}` uses unseeded process RNG inside a simulation crate: use "
-                    "`Bucket::random_u64()` or say why it is outside the simulation (board 12982)")
+                    f"`{hit.group(0)}` in simulation code: use the seeded RNG or virtual clock, "
+                    "or explain why it is outside the simulation (board 12982)")
 
 
 # Each rule, and the mutants of the bugs it is from.
@@ -784,7 +799,8 @@ def rust_files(path):
 def check(paths):
     """Every rule's matches in `paths`."""
     return [match for path in paths for file in rust_files(path)
-            for rule, _ in RULES for match in rule(file, file.read_text(errors="replace"))]
+            for text in [file.read_text(errors="replace")]
+            for rule, _ in RULES for match in rule(file, text)]
 
 
 def unruled():
@@ -843,6 +859,8 @@ def check_mutants():
 
 
 def main():
+    if not sys.argv[1:] and not any((ROOT / "crates").glob("*/src/**/*.rs")):
+        sys.exit("rust-rules: no workspace sources")
     if sys.argv[1:] == ["--mutants"]:
         failures = check_mutants()
     else:

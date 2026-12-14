@@ -1,0 +1,87 @@
+# Copyright 2026 The cladefs Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@crates//:defs.bzl", "aliases", "all_crate_deps")
+load(
+    "//tools/bazel:rust.bzl",
+    "cladefs_rust_binary",
+    "cladefs_rust_library",
+    "cladefs_rust_shared_library",
+    "cladefs_rust_test",
+    "with_madsim_tokio",
+)
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "Cargo.toml",
+    "include/cladefs_fskit.h",
+])
+
+filegroup(
+    name = "crate_files",
+    srcs = glob(["Cargo.toml", "include/**/*", "src/**/*", "tests/**/*"], allow_empty = True),
+)
+
+_DEPS = [
+    "//crates/block_device",
+    "//crates/bucket_cell",
+    "//crates/cladefs_config",
+    "//crates/cladefs_core",
+    "//crates/cladefs_fs",
+    "//crates/cladefs_lisafs_guest",
+    "//crates/cladefs_wire",
+    "//crates/cladefsd",
+    "//crates/extent_device",
+    "//crates/local_cell",
+    "//crates/unkernel_host",
+    "//crates/v8_wasm",
+] + all_crate_deps(normal = True)
+
+cladefs_rust_binary(
+    name = "cladefs-setup",
+    srcs = ["src/config_dir.rs", "src/setup.rs"],
+    crate_root = "src/setup.rs",
+    deps = [
+        "//crates/cladefs_config",
+        "//crates/cladefs_core",
+        "@crates//:anyhow",
+    ],
+)
+
+_SRCS = glob(
+    ["src/**/*.rs"],
+    exclude = ["src/setup.rs"],
+)
+_COMPILE_DATA = [
+    "src/ext4_seed.bin",
+    "src/xfs_seed.bin",
+]
+
+cladefs_rust_library(
+    name = "cladefs_fskit",
+    srcs = _SRCS,
+    aliases = with_madsim_tokio(aliases()),
+    compile_data = _COMPILE_DATA,
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    deps = _DEPS,
+)
+
+cladefs_rust_shared_library(
+    name = "cladefs_fskit_cdylib",
+    srcs = _SRCS,
+    aliases = with_madsim_tokio(aliases()),
+    compile_data = _COMPILE_DATA,
+    crate_name = "cladefs_fskit",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    deps = _DEPS,
+)
+
+cladefs_rust_test(
+    name = "cladefs_fskit_test",
+    aliases = with_madsim_tokio(aliases(normal_dev = True, proc_macro_dev = True)),
+    crate = ":cladefs_fskit",
+    proc_macro_deps = all_crate_deps(proc_macro_dev = True),
+    deps = all_crate_deps(normal_dev = True),
+)

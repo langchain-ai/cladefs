@@ -277,6 +277,7 @@ impl DaemonMesh {
                 crate::peers::evict_cas_channel_on(daemon, address, channel.incarnation());
                 Err(CallError::Transient(err))
             }
+            // Report the expired deadline as a failed read or connection.
             Err(_) => {
                 crate::peers::evict_cas_channel_on(daemon, address, channel.incarnation());
                 Err(CallError::Transient(format!("no connection within {deadline:?}")))
@@ -394,6 +395,7 @@ impl Mesh for DaemonMesh {
     }
 
     fn transport_incarnation(&self, address: &str, peer_gen: u64) -> Option<u64> {
+        // An unavailable channel cannot provide a peer candidate.
         let (_, channel) = self.channel_at(address, peer_gen).ok()?;
         Some(channel.incarnation())
     }
@@ -422,6 +424,7 @@ impl Mesh for DaemonMesh {
                         let err = Self::finish_call(&daemon, &addr, &channel, res).unwrap_err();
                         Err(err)
                     }
+                    // Report the expired deadline as a failed read or connection.
                     Err(_) => {
                         let res: Result<(), CallError> =
                             Err(CallError::Transient(format!("no chunk within {READ_DEADLINE:?}")));
@@ -461,6 +464,7 @@ impl Mesh for DaemonMesh {
             Ok(_) => {
                 crate::peers::evict_cas_channel_on(&daemon, address, channel.incarnation());
             }
+            // finish_call below owns the error. No extra eviction here.
             Err(_) => {}
         }
         Self::finish_call(&daemon, address, &channel, res).map(|resp| (resp, verified_inc))
@@ -662,6 +666,7 @@ pub(crate) async fn read_blob_stream(
                 if !sent_any {
                     return Err(err);
                 }
+                // A closed channel means the receiver has gone.
                 let _ = tx
                     .send(Err(Status::unavailable(format!(
                         "peer {address} failed mid-stream: {err:?}"
@@ -675,6 +680,7 @@ pub(crate) async fn read_blob_stream(
             if !sent_any {
                 return Err(CallError::Transient(msg));
             }
+            // A closed channel means the receiver has gone.
             let _ = tx.send(Err(Status::unavailable(msg.clone()))).await;
             return Ok(PeerStreamOutcome::FailedAfterPartial(CallError::Transient(msg)));
         }
@@ -682,6 +688,7 @@ pub(crate) async fn read_blob_stream(
             if !already_sent {
                 Err(CallError::Transient(msg))
             } else {
+                // A closed channel means the receiver has gone.
                 let _ = tx.send(Err(Status::unavailable(msg.clone()))).await;
                 Ok(PeerStreamOutcome::FailedAfterPartial(CallError::Transient(msg)))
             }
@@ -750,6 +757,7 @@ pub(crate) async fn read_blob_stream(
                 if !sent_any {
                     return Err(CallError::Transient(msg));
                 }
+                // A closed channel means the receiver has gone.
                 let _ = tx.send(Err(Status::data_loss(msg.clone()))).await;
                 return Ok(PeerStreamOutcome::FailedAfterPartial(CallError::Transient(msg)));
             }
@@ -781,6 +789,7 @@ pub(crate) async fn read_blob_stream(
         if !sent_any {
             return Err(CallError::Transient(msg));
         }
+        // A closed channel means the receiver has gone.
         let _ = tx.send(Err(Status::unavailable(msg.clone()))).await;
         return Ok(PeerStreamOutcome::FailedAfterPartial(CallError::Transient(msg)));
     }
@@ -997,6 +1006,7 @@ pub(crate) async fn serve_read(
             if let Some(blob) = mem_blob {
                 let total_size = blob.len() as u64;
                 if ranged && req_offset > total_size {
+                    // A closed channel means the receiver has gone.
                     let _ = tx
                         .send(Err(Status::out_of_range(format!(
                             "offset {req_offset} past blob size {total_size}"
@@ -1070,6 +1080,7 @@ pub(crate) async fn serve_read(
             let Some(local) = local else { continue };
             let total_size = local.stored.raw_len;
             if ranged && req_offset > total_size {
+                // A closed channel means the receiver has gone.
                 let _ = tx
                     .send(Err(Status::out_of_range(format!(
                         "offset {req_offset} past blob size {total_size}"
@@ -1111,6 +1122,7 @@ pub(crate) async fn serve_read(
                     let take = (total_size - pos).min(format::STREAM_CHUNK as u64) as usize;
                     let Some(file_off) = local.stored.offset.checked_add(pos) else {
                         if sent_for_blob {
+                            // A closed channel means the receiver has gone.
                             let _ =
                                 tx.send(Err(Status::data_loss("local pack offset overflow"))).await;
                             return;
@@ -1127,6 +1139,7 @@ pub(crate) async fn serve_read(
                                 cas.forget_placed(&sha, local.pack, local.stored);
                             }
                             if sent_for_blob {
+                                // A closed channel means the receiver has gone.
                                 let _ = tx
                                     .send(Err(Status::unavailable(format!(
                                         "reading local pack mid-stream: {err}"
@@ -1179,6 +1192,7 @@ pub(crate) async fn serve_read(
                     cas.counts.corrupt.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     cas.forget_placed(&sha, local.pack, local.stored);
                     if sent_for_blob {
+                        // A closed channel means the receiver has gone.
                         let _ = tx
                             .send(Err(Status::data_loss(format!(
                                 "{}: corrupt local pack mid-stream",

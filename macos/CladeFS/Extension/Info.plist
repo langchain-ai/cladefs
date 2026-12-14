@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CladeFSAppGroup</key>
+    <string>$(DEVELOPMENT_TEAM).cladefs</string>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleDisplayName</key>
+    <string>Linux File Systems</string>
+    <key>CFBundleExecutable</key>
+    <string>$(EXECUTABLE_NAME)</string>
+    <key>CFBundleIdentifier</key>
+    <string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>$(PRODUCT_NAME)</string>
+    <key>CFBundlePackageType</key>
+    <string>XPC!</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.1.0</string>
+    <key>CFBundleVersion</key>
+    <string>2</string>
+    <key>EXAppExtensionAttributes</key>
+    <dict>
+        <key>EXExtensionPointIdentifier</key>
+        <string>com.apple.fskit.fsmodule</string>
+        <key>FSActivateOptionSyntax</key>
+        <dict>
+            <key>shortOptions</key>
+            <string>o:</string>
+        </dict>
+        <key>FSPersonalities</key>
+        <dict>
+            <key>CladeFS</key>
+            <dict>
+                <key>FSName</key>
+                <string>Linux File Systems</string>
+                <key>FSfileObjectsAreCaseSensitive</key>
+                <true/>
+            </dict>
+        </dict>
+        <key>FSRequiresSecurityScopedPathURLResources</key>
+        <false/>
+        <key>FSShortName</key>
+        <string>cladefs</string>
+        <key>FSSupportedSchemes</key>
+        <array>
+            <string>cladefs</string>
+        </array>
+        <key>FSSupportsBlockResources</key>
+        <false/>
+        <key>FSSupportsGenericURLs</key>
+        <true/>
+        <key>FSSupportsPathURLs</key>
+        <true/>
+        <key>FSSupportsServerURLs</key>
+        <false/>
+    </dict>
+</dict>
+</plist>

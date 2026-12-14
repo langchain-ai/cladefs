@@ -245,6 +245,7 @@ fn read_frame(chain: DescriptorChain<&GuestMemoryMmap>, mem: &GuestMemoryMmap) -
         }
         let start = bytes.len();
         bytes.resize(start + len, 0);
+        // An invalid descriptor or unavailable ring yields no packet.
         mem.read_slice(&mut bytes[start..], desc.addr()).ok()?;
     }
     if bytes.len() < HEADER_LEN + 14 {

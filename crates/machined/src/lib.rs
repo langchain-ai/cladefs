@@ -32,6 +32,7 @@ pub mod proto {
 }
 
 mod checks;
+mod cladefs;
 pub mod client;
 mod config;
 mod console;
@@ -47,5 +48,5 @@ mod vmm;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod vsock;
 
-pub use config::{CladefsConfig, Config, Tcp};
+pub use config::{CladefsConfig, CladefsMode, Config, Tcp};
 pub use listen::{Server, start};

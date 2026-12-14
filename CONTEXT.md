@@ -1,6 +1,6 @@
 # cladefs
 
-Linux XFS on cladefs's custom DAX block device (`/dev/vext0`, `BlockDevice`), backed by immutable
+Linux XFS or ext4 on cladefs's custom DAX block device (`/dev/vext0`, `BlockDevice`), backed by immutable
 extents its host keeps for it and maps straight from the host's memory (DAX), one copy shared by
 every VM of a clade.
 This is the project's glossary: the words to use, and the ones to avoid.
@@ -21,13 +21,13 @@ The machine that runs the VMs, their VM processes and one extent daemon.
 _Avoid_: hypervisor; "host" for a test host (say **test host**)
 
 **VM process**:
-The Firecracker process of one VM, which holds its extent device and its DAX window's host memory.
+A process hosting a VM and its devices. Firecracker hosts one VM per process on Linux. A libmachine process on Apple Silicon can host several VMs.
 _Avoid_: VMM (when the process is meant), jail
 
 ### Extents and the device
 
 **Extent store device**:
-The virtio device (`virtio_extent`) through which the guest accesses its custom DAX block device (`/dev/vext0`, `VIRTIO_EXTENT_F_DISK`) or raw extent operations.
+The virtio device (`virtio_extent`) whose disk mode (`VIRTIO_EXTENT_F_DISK`) presents the cell's block device to Linux as `/dev/vextN`. The guest sees disk offsets. The host manages extent IDs.
 _Avoid_: extent device (fine in passing)
 
 **Extent**:
@@ -39,7 +39,7 @@ The name of an extent: the cell that wrote it and the sequence number it gave it
 _Avoid_: key, ref (a ref names blocks of an extent)
 
 **Sequence number**:
-The half of an extent ID the guest advances as it mints.
+The part of an extent ID the writer advances as it mints extents.
 _Avoid_: seq
 
 **Segment number**:
@@ -70,20 +70,20 @@ _Avoid_: flush, sync (a sync waits for a commit's level)
 The one mutable record of a cell: where its metadata starts.
 
 **Free**:
-The guest's telling the extent store an extent is no longer referenced.
+The writer's telling the extent store an extent is no longer referenced. The disk guest discards logical blocks instead.
 _Avoid_: delete, trim, discard
 
 **Orphan**:
-An extent written whose references the guest's journal lost in a crash.
+A written extent left allocated without a reference after a crash.
 
 ### DAX
 
 **DAX window**:
-A range of guest physical memory into which the host maps sealed extents' pages, read-only.
-_Avoid_: window alone where another window could be meant, region (a virtio shared memory region is the device's)
+A range of guest physical addresses. With `F_DISK`, each offset names the same byte in the disk image. The window bounds online growth. Firecracker uses a same-ID backend-served pmem device (`F_PMEM_WINDOW`). On Apple Silicon, libmachine uses the extent device's own shared memory region (`F_DAX`).
+_Avoid_: window alone where another window could be meant
 
 **Map**:
-The `MAP` request: names the pages of a sealed extent at a window's address.
+To associate a range of a DAX window with data or zeros. The raw extent protocol's `MAP` names sealed extents. A disk guest accesses its window directly.
 
 **Install**:
 The first touch of a named page, which puts it into the VM process's memory.
@@ -97,46 +97,27 @@ A window page the VM owns, copied on the guest's write or by `PRIVATE`, at the s
 _Avoid_: dirty page (dirty is the guest's view), COW page
 
 **private_max**:
-The most private pages a window holds at once; a write past it stops the VM.
+The host-page limit on private memory for the extent device's own DAX window. On macOS it defaults to the full disk window. Linux's pmem-backed disk uses a separate reclaim target (`[memory].disk_private_bytes`).
 
 **Rebind**:
 Mapping a private page back to the sealed extent its writeback wrote, sharing it again.
 _Avoid_: map back
 
-**Dirty set**:
-A file's private pages not yet written back.
-
-**Writeback set**:
-The dirty set a writeback swapped out and is writing.
+**Dirty run**:
+A contiguous span of pages the guest disk driver reports as modified in a `COMMIT_DIRTY` request. The request can travel over the device's vsock stream or a negotiated `F_COMMIT_VQ` virtqueue.
 
 **Second stage**:
-The translation of a window outside the daemon that follows its mappings: in the VM process, userfaultfd over the host memory KVM follows.
-_Avoid_: stage alone, uffd stage
-
-**Range**:
-A unit of the guest's window, mapping one chunk of a file.
-
-**Slice**:
-A small file's chunk that is part of one sealed extent's region, shared with other files.
-
-**Region**:
-The guest's mapping of a whole sealed extent in its window, of which small files' slices are parts.
-_Avoid_: region for virtio's (say **shared memory region**)
-
-**Staging extent**:
-An extent the guest's allocator packs small files' blocks into at writeback.
-
-**Page-cache inode**:
-A file created in this mount, served from the guest's page cache until it is next read in.
+The translation from guest physical addresses to host memory. KVM follows mappings in the VM process on Linux. On macOS, libmachine installs mappings through Hypervisor.framework.
+_Avoid_: stage alone
 
 ### The extent daemon
 
 **Extent daemon**:
-The one process on a host that owns the physical memory, the extent cache and the open cells, and serves them to VM processes.
+The service that owns the physical memory, extent cache and open cells. It can run as a standalone process or as an embedded daemon.
 _Avoid_: server, remote; `cladefsd`, its name on the command line, in its module, protocol and files
 
 **Embedded daemon**:
-The extent daemon running inside another program's process, one per process, shared by that process's VMs (`libcladefs`, as machined and libmachine run it); `cladefsd` is a thin binary over it. Its devices connect to it in process, through a socket pair with no listener or path.
+The extent daemon running inside another program's process, one per process, shared by that process's VMs (`libcladefs`, used by machined unless configured for an external daemon); `cladefsd` is a thin binary over it. Its devices connect to it in process, through a socket pair with no listener or path.
 _Avoid_: in-memory daemon, local daemon
 
 **Daemon client**:
@@ -158,6 +139,9 @@ _Avoid_: tenant 0, common tenant, no tenant
 **Grant**:
 Giving a tenant its own VM socket, for the VM manager to put in the tenant's jails.
 
+**Tenant scope**:
+The path and access a VM socket may use while the daemon holds the cell for writing. An authorized cell is a name checked against that socket's grant.
+
 **Physical memory**:
 The daemon's memory, in arenas of shared memory, from which every cached and mapped page comes.
 _Avoid_: PMM, page pool
@@ -165,8 +149,11 @@ _Avoid_: PMM, page pool
 **Arena**:
 One shared memory object of physical memory, one per tenant plus the default one.
 
+**Arena choice**:
+Where an opening can cache pages of its own extents. It names the tenant's arena, allows only the default tenant and public cells, or bypasses the cache and forbids mappings.
+
 **Slab**:
-The 1 MiB unit of an arena, a part's size, at an offset of its memory object: a part in the extent cache holds a whole one, or a run of a small slab's pages (doc-26, `cladefs::slabs`). A whole slab freed may be kept as a **spare**, populated still, for the next whole part.
+The 1 MiB unit of an arena, a part's size, at an offset of its memory object: a part in the extent cache holds a whole one, or a run of a small slab's pages (doc-26, `cladefs_core::slabs`). A whole slab freed may be kept as a **spare**, populated still, for the next whole part.
 _Avoid_: chunk (the 2 MiB unit of physmem, which slabs replaced), frame
 
 **Staged** (a slab, to a VM process):
@@ -234,7 +221,7 @@ _Avoid_: page cache alone (that is the kernel's)
 ### Cells, cell directories and the bucket
 
 **Bucket**:
-The object storage holding every cell's durable copy.
+The object storage holding the uploaded state of bucket-backed cells.
 _Avoid_: remote, object store, S3
 
 **Bucket number**:
@@ -250,13 +237,13 @@ The record of every bucket, its number and details, in the root of every bucket:
 
 **Cloud region**:
 A cloud provider's geographic region, which has one bucket, its hosts' home bucket, and its own KMS (doc-23). Peers serve parts within one alone.
-_Avoid_: region alone (that is the guest's mapping of a sealed extent), zone
+_Avoid_: region alone (ambiguous with a virtio shared memory region), zone
 
 **Peer site**:
 A locality, datacenter, or private network domain (`[peers].site`, e.g. `home-lan`, `vultr-cdg`) within which hosts sharing a bucket peer over mTLS TCP (`GetPart`, CAS peer RPCs, live migration; plain TCP with `[peers].insecure_disable_mtls`). Hosts in different peer sites sharing a bucket never peer over TCP; they share cells and CAS blobs through the bucket alone. Empty/unset is the default unscoped site.
 
 **Home bucket**:
-The bucket a host keeps its own cells in (`CLADEFSD_BUCKET`), its cloud region's; and, of a cell, the bucket its ID names. A host reaches other buckets through the registry.
+The bucket a host keeps its own cells in (`[bucket].url`), its cloud region's; and, of a cell, the bucket its ID names. A host reaches other buckets through the registry.
 _Avoid_: local bucket, own bucket for the root bucket
 
 **Mirror**:
@@ -267,7 +254,7 @@ _Avoid_: replica, cache, sync
 Making a bucket never formatted the root of buckets of its own, number 1 (`cladefsctl format-bucket`, or its first allocator), writing its identity, registry, and initial format gates.
 
 **Format gate** / **Ratchet**:
-The two monotonic write-version numbers (`storage` for the host binary release train, and `fxfs` for guest Linux kernels) stored in a bucket's `formats` object at format time (`formats::Gates`, `formats::Ratchet`, doc-28). Writers never emit a version above the home bucket's gate; operators advance it monotonically (`cladefsctl ratchet`) once all nodes run the new build, keeping partial upgrades and rollbacks safe.
+The monotonic `storage` number in a bucket's `formats` object (`formats::Gates`, `formats::Ratchet`, doc-28). Operators advance it with `cladefsctl ratchet` once the fleet supports the new writes. The retired `fxfs` field stays at 66 for compatibility.
 
 **Adding** (a bucket):
 Giving a bucket never formatted the next number, by a conditional write of the root bucket's registry, then copying the registry to every bucket (`cladefsctl add-bucket`).
@@ -277,11 +264,11 @@ The time by the bucket's backend, which dates its objects, as a host reads it: f
 _Avoid_: now, wall clock, host time (the host's own)
 
 **Cell**:
-A tenant's data of one kind (a DAX block-device disk `Kind::Disk`, SQLite `Kind::Sqlite`, or a VM's memory image `Kind::Memory`; legacy `Kind::Fxfs` metadata remains readable on decode only), with a root and a capacity, one writer at a time, its head, its key and its versions. A tenant's unit of concurrency, placement, fencing, encryption and collection; a host holds it whole. Its ID is unique across buckets, given by its bucket and carrying its bucket number; no caller names a new one. On a host, a cell is kept in its cell directory: its open segment, its write-ahead log and the extents not yet uploaded, a write-back cache of the bucket's copy.
+A tenant's unit of placement, fencing, encryption and collection, with one writer at a time. A cell has a root, a capacity and a bucket-assigned ID. Its kind is a disk (`Kind::Disk`), a database (`Kind::Sqlite`) or a VM memory image (`Kind::Memory`). `Kind::RemovedFxfs` preserves decoding of old metadata.
 _Avoid_: volume, disk, store
 
 **Cell directory**:
-The directory on a host's disk a cell is kept in, named by its path: its description, its local checkpoint, its segments and their logs, its write-ahead log. Control calls name a cell on a host by it (`path`). An ephemeral cell's is its only copy.
+The directory holding a cell's description, checkpoint, segments and logs on a managed disk (`<disk>/cells/<TENANT>/<CELL>`). Control RPCs identify it by tenant and cell ID. The POSIX WAL is separate.
 _Avoid_: store, store directory
 
 **Open cell**:
@@ -289,12 +276,19 @@ A cell opened from its cell directory in the extent daemon (`OpenCell`), which V
 _Avoid_: store
 
 **Block device**:
-A cell's contents as one array of blocks, read and written at offsets, discarded, resized and flushed, each flush one commit, kept straight on its extent store with no filesystem between: what a disk cell (`Kind::Disk`, formatted with XFS or ext4 in the guest), a SQLite cell (its one database) and a memory cell (a VM's memory) hold (`block_device::BlockDevice`).
+A cell's contents as an array of logical blocks backed by extents (`block_device::BlockDevice`). A disk cell can hold XFS, ext4 or a raw image. SQLite and VM memory cells use the block device directly.
 _Avoid_: file set (retired 2026-11-21, board 5790), volume
 
 **Version**:
-A read-only state of a cell in its past, kept inside the cell. Only the cell's writer makes or drops one. Making one is local: one commit in the cell's local log that closes its segment, nothing touching the bucket; uploading it and naming it in the head come later, in the background.
+A read-only state of a bucket-backed cell, made by its writer with a local commit. Other hosts can fork it once it has been uploaded. Only the writer can make or drop versions.
 _Avoid_: checkpoint (recovery's)
+
+**Version reader** ([board 17046](docs/design/version-readers.md)):
+An authorized handle to one named version. Readers on a host share immutable state by bucket, cell, version ID and exact origin. Each open must hold a reference and recheck the trusted name and permission, even on a cache hit. Dropping the name or withdrawing a share stops new grants. The reference lasts through outstanding reads, mapping teardown and handoff to a fork's own reference. Cached metadata alone grants no access and keeps no objects alive.
+_Avoid_: reader pin (the expiring protection for latest uploaded state)
+
+**Reader incarnation** (board 17046):
+An identity for a group of version readers on one daemon, separate from its recoverable ephemeral cells. Each reference lifetime uses a fresh ID and survives a bucket outage. The daemon can retire the incarnation when all users and publishers are gone. After a crash, its replacement or an operator can retire it once the former owner has stopped.
 
 **SQLite extension**:
 `libsqlite_cladefs_ext.so` (`crates/sqlite_cladefs_ext`, board 16879): a SQLite loadable extension any program's SQLite loads, registering the VFS `cladefs`, whose databases are `Kind::Sqlite` cells of the host's running daemon, opened as a VM process opens a cell, their pages the daemon's cache's mapped into its memory. The program grants each cell through a C function (`sqlite_cladefs_grant` for the cell's writer; `sqlite_cladefs_grant_readonly` for a placement-free read-only snapshot of its latest uploaded bucket state without a fencing token or head write, board 16957) and opens it by the name the grant gives (`file:NAME?vfs=cladefs` or `file:NAME?vfs=cladefs&mode=ro`), a capability no SQL can make up (board 16904).
@@ -306,10 +300,10 @@ _Avoid_: lease (a collector lease), mirror pin (a cross-bucket mirror's pin unde
 
 **Mounted disk**:
 A version of a `Kind::Disk` cell the daemon serves on its host as a read-only kernel block device (`/dev/ublkbN`, through Linux's ublk; MountDisk, board 15893), for the host to mount the filesystem on it read-only where it wants: a build worker's toolchain images, say. Its reads are the version's, fetched as they are first read.
-_Avoid_: FUSE mount (retired with Fxfs; a disk cell's file is a **FUSE disk file**), host mount alone (that is the filesystem the host mounts on it)
+_Avoid_: FUSE disk file (the live image), host mount alone (that is the filesystem the host mounts on it)
 
 **FUSE disk file**:
-A `Kind::Disk` cell kept on the daemon's disks, shown as one regular file of its FUSE mount, `MOUNTPOINT/TENANT/CELL/volume.img` (`[fuse].mountpoint`, `cladefsd::fuse`, board 16153): its disk image, read and written as the cell's head, beside `cell.json`, what the cell is. Opening it opens the cell in the daemon's process as its writer; its last file let go of closes it. For a host with FUSE and no kernel block devices, whose consumer loop-mounts the file.
+On Linux, a `Kind::Disk` cell shown as a regular file on the daemon's FUSE mount, `MOUNTPOINT/TENANT/CELL/volume.img` (`[fuse].mountpoint`, `cladefsd::fuse`, board 16153): its disk image, read and written as the cell's head, beside `cell.json`, what the cell is. Opening it opens the cell in the daemon's process as its writer; its last file let go of closes it. A consumer can loop-mount the file. The old Fxfs file-tree mount is retired.
 _Avoid_: FUSE mount alone, volume (Fxfs's), disk image alone (the cell's contents, whatever serves them)
 
 **9P export**:
@@ -345,10 +339,10 @@ The VM manager's saying a host is gone for good, which retires every reference n
 _Avoid_: forget (a shredded tenant's or cell's keys), evict
 
 **Origin**:
-Where a child was forked from: its parent and the segment its version closed. The collector keeps an origin's state while children of other cells live on it.
+The cell, closed segment number and writer epoch of a version's cut. A fork names this origin as its parent state. The collector groups references by cell and closed segment number. A version reader must also check the epoch against the trusted name.
 
 **VM snapshot**:
-A VM's saved state: a version of each of the VM's cells (its disk and its memory) plus the record naming them. Host-local: it pauses the VM, makes a version in each cell, and writes the record last; no bucket round trip, no cross-host coordination.
+A VM's saved state and the record needed to restore it. A persistent snapshot names versions of its disk and memory cells. Before a cross-host restore, wait for `SyncCell` on each. A host-local suspend of ephemeral cells records their identities and commit numbers for in-place resume.
 
 **Base**:
 A cell VMs boot forks of, such as an imported container image.
@@ -368,11 +362,11 @@ What a version's next fork will read, as its tenant's newest recordings say: eve
 A cell's one record that changes: what made it, its keys, who writes it, the commit it ends at, and its versions, one object swapped in place, conditional on the version its writer last saw (doc-27). Taking it is taking the cell. From bucket layout 39 (storage 6, doc-33) the object is the cell's **taking record** alone, and "head" in code (`layout::Head`) is a reader's view of it: the record joined with its newest **state**. From bucket layout 40 (storage 7, board 16717) the record also carries `wal` (`Option<[u8; 16]>`), the RFC 9562 UUIDv7 of the **POSIX WAL** holding un-uploaded `Fsync::Wal` commits.
 
 **POSIX WAL**:
-The host-shared, `flock`-exclusive, sector-aligned (`O_DIRECT` + `fdatasync` / `F_NOCACHE` + `F_FULLFSYNC`) write-ahead log (`[wal].dir`, `local_cell::posix_wal`, frozen format `local wal` v1, board 16717) backing **`Fsync::Wal`** (`FSYNC_LEVEL_WAL`) cells. Mountable on local NVMe or an attached zonal/replicated block volume (EBS, Hyperdisk, Kubernetes StatefulSet PVC, LINSTOR/DRBD, Mayastor). Each volume carries a persistent RFC 9562 UUIDv7 in `wal.sb` (`wal_id`), recorded via CAS into `<C>head.wal` before acknowledging `fsync` and cleared back to `None` as soon as background cold uploads catch up, on clean close, or after startup/reattach drain.
+The sector-aligned write-ahead log shared by cells on a managed disk (`local_cell::posix_wal`, frozen `local wal` v1). By default each healthy disk has its own at `<disk>/wal` or `[[disks]].wal_dir`. Setting `[wal].dir` selects one WAL for all disks. Each has an exclusive lock and a persistent UUIDv7 in `wal.sb`. At `storage >= 7`, Ordered can use it in the background and Wal waits for it. Only Wal records ownership in the bucket. See [POSIX WAL](docs/operating.md#posix-wal).
 _Avoid_: Fast WAL (removed object-storage WAL, board 16674), local log (a cell directory's per-cell commit log)
 
 **Taking record**:
-A cell's head object from bucket layout 39 on (`layout::Record`, doc-33): what made it, its keys, its epoch, holder and token, and the epoch its first claim opened; written only by a take's claim, a deletion, a shred, a key rotation and a promotion's cutover, conditional on the version last seen.
+A cell's head object from bucket layout 39 on (`layout::Record`, doc-33): what made it, its keys, its epoch, holder and token, and the epoch its first claim opened; updated conditionally on the version last seen, including when attaching or detaching a POSIX WAL.
 _Avoid_: head (for the object alone, from 39 on), lease
 
 **State** (of an epoch):
@@ -421,7 +415,7 @@ Sealed extents packed in commit order, with a footer saying what each commit did
 The segment an open cell is writing, raw, with its log of commits.
 
 **Write-ahead log**:
-A cell's closed segments not yet acknowledged by the bucket, each byte for byte the object it will be.
+In the cell directory, the closed segments awaiting bucket acknowledgement. The separate **POSIX WAL** can protect commits before those segments are uploaded.
 _Avoid_: log (the log is an open segment's)
 
 **Own extent**:
@@ -461,6 +455,9 @@ _Avoid_: cleaner
 **Pass**:
 One run of the collector over one cell, under its collector lease.
 
+**Retaining path**:
+What keeps a bucket object through a pass, from a head, named version or standing reference to the data or recovery metadata it needs. Several paths can keep the same object.
+
 **Sweep**:
 A pass over every cell of a bucket.
 
@@ -495,17 +492,19 @@ once every output it names is there.
 
 ### Durability
 
-A commit's **levels**, each including the one before:
-
 **Ordered**:
-A commit the daemon has, in order, not yet on disk.
+The daemon has captured the changes in order. The default guest flush policy (`FSYNC_LEVEL_ORDERED`) allows a reply before local sync or upload. Background WAL writes can aid same-host recovery without pinning a WAL in the bucket.
+
+**Wal**:
+The guest flush policy (`FSYNC_LEVEL_WAL`) that waits for synced POSIX WAL records and bucket-recorded ownership while the WAL holds unuploaded commits. Recovery requires the owning volume until the bucket catches up.
+_Avoid_: replicated (the WAL volume determines what failures it survives)
 
 **Local**:
-A commit synced to the host's disk.
+A commit synced to host storage. The default FUSE disk file fsync setting. The deprecated guest RPC value `FSYNC_LEVEL_LOCAL` maps to Ordered.
 _Avoid_: durable, durable locally
 
 **Uploaded**:
-A commit whose segments the bucket has acknowledged.
+A commit acknowledged by the home bucket. `SyncCell` waits for the cell's commits as of the call. Guest disk flushes, including those from `sync`, carry no upload request.
 _Avoid_: durable
 
 **Incarnation**:
@@ -513,10 +512,10 @@ A random number an ephemeral host's directory is made with, new when its disk is
 _Avoid_: cookie (Erlang's is a shared secret for authentication), generation
 
 **Crash bound**:
-How much of what was ordered a crash may lose: at most a second's worth.
+The suffix of changes recovery can lose. Ordered alone gives no fixed time guarantee if flushing stalls or fails.
 
 **Drain**:
-What a daemon does on SIGTERM: every open cell closed and its commits uploaded before it exits.
+The daemon's bounded shutdown on SIGTERM. It stops new work, closes open cells and waits for bucket-backed uploads. It reports failure on timeout. Ephemeral changes stay local.
 
 **Format**:
 The version an on-disk, bucket or wire format names. A **frozen** family's (doc-28) every later build reads from its oldest on, converting on read; one not frozen yet, its reader refuses every other.
@@ -548,17 +547,14 @@ A host's dropping the keys of a shredded tenant or cell, fencing its open cells.
 ### Testing and measurement
 
 **Test host**:
-A Linux machine of one's own that runs cladefs's Linux tests through hotbed, named by `CLADEFS_TEST_HOST`. Its drivers keep the `-host.sh` suffix, short for "on the test host"; its env vars say `TEST_HOST` (`CLADEFS_TEST_HOST*`).
+A Linux machine used for tests or measurements through hotbed.
 _Avoid_: host alone
-
-**Driver**:
-A `scripts/*-host.sh` script that runs a job on the test host and copies its results back.
 
 **Job**:
 One hotbed command on the test host: **work** (builds, tests) or a **measurement** (`hotbed run --bench`, alone on its cores).
 
 **Run**:
-One driver's job on the test host, in a worktree of its own, numbered like `r1040`.
+One job on the test host, in a worktree of its own, numbered like `r1040`.
 _Avoid_: run for a case's repeats or a GitHub run, unqualified
 
 **Case**:
@@ -576,7 +572,7 @@ _Avoid_: pin for a toolchain, Firecracker release or tool version (say **pinned 
 A commit offered to become the next pin.
 
 **Qualification**:
-A candidate measured against the pin on the test host: the sandboxes' long mode and the bucket soak, every daemon held to its budgets.
+A candidate measured against the pin on the test host, with each daemon held to its budgets.
 
 **A/B**:
 Two commits measured in interleaved rounds, each a **side**.
@@ -614,17 +610,16 @@ lets them answer, and checks that every path works again with no restart (`fault
 _Avoid_: window alone, which is a **DAX window**
 
 **Nightly**:
-The test host's nightly A/B of main's head against the night before.
-_Avoid_: nightly for GitHub's nightly suite (say **nightly suite**), or Rust's toolchain
+In historical measurements, the test host's A/B of main against the night before. The current **nightly suite** selects guest cases tagged `nightly` in [the registry](guest/tests/test_cases/src/lib.rs).
 
 **Cells per host** (a cell a host holds):
-How many concurrent microVMs on XFS-DAX (`F_DISK`) forks of one Alpine base a single host with one governed extent daemon holds before hitting a limit (`guest/tests/test_cases/src/test_cells_per_host.rs`, `scripts/cells-per-host-host.sh`, `scripts/cells-per-host.py`, board 5581). Each cell is a Firecracker VM (`CLADEFS_CELLS_VCPUS`, default 1 vCPU; `CLADEFS_CELLS_VM_MIB`, default 256 MiB RAM; `CLADEFS_CELLS_WINDOW_MIB`, default 1024 MiB XFS-DAX root on `/dev/vext0`; `virtio-balloon` free-page reporting enabled; per-VM cgroup v2 leaf), either cold-booted (`cells-per-host-dax`) or restored from a paused snapshot with a forked `Mappings` memory cell (`cells-per-host-dax-zygote`). Every second each guest runs four probes (`tick`, `echo`, `cat /etc/os-release`, and a 4 KiB `fsync` on its fork). VMs are added in steps up to half the remaining governor room (`memory`, `full` on `ENOMEM`, `latency:<probe|boot>` after two consecutive 10 s windows past budget — 100 ms p99 for `tick`/`echo`/`cat`, 250 ms for `fsync`, 10 s for `boot` — or `max`); any VM exit, guest hang, or daemon let-go is a bug, never a limit.
+The number of concurrent VMs on forks of a base that a single host can sustain within its resource and latency budgets. For current density cases, see [measurements](docs/testing.md#measurements).
 
 **Hunt**:
 The nightly CI workflow hunting bugs with seeds and faults the push CI doesn't reach.
 
 **Mutant**:
-A past bug put back, as a patch, which named tests must fail; a **hand mutant**, as against cargo-mutants' generated ones.
+A deliberate change that a test must catch. A **hand mutant** is a patch paired with named tests that must fail when it is applied.
 
 **Spec mutation**:
 A TLA+ spec with one rule removed, whose violation TLC must find.
@@ -642,30 +637,28 @@ identifiers too (types, protos, env vars, binaries), not prose alone; the names 
 code does not have yet are said so.
 
 - **seal**: extents' alone; encryption is **encrypted**, in code too.
-- **remote**: retired, in code too; say **bucket** or **daemon client** (`CLADEFSD_BUCKET`).
-- **store**: retired for a cell on a host, in code too (2026-11-21, board 5622): its directory is the **cell directory** (`cell_dir`), the cell opened from it an **open cell** (`OpenCell`), and else just the **cell**. Left to the **extent store**, the component (`local_cell`, the daemon's storage), and to Fxfs's **object stores**. A CPU's is a **write** (a **store instruction** where a syscall's write could be meant); the object-storage backend's calls are `object_*`, its `ObjectStore` implementations `...Backend`. The cell directory's files (`store`, `store.deleted`), metric names, proto fields and CLI flags keep the word until their own rename.
-- **volume**: Fxfs's alone. A cell's array of blocks on an extent device, with no filesystem, is
+- **remote**: retired, in code too; say **bucket** or **daemon client** (`[bucket].url`).
+- **store**: retired for a cell on a host, in code too (2026-11-21, board 5622): its directory is the **cell directory** (`cell_dir`), the cell opened from it an **open cell** (`OpenCell`), and else just the **cell**. Left to the **extent store**, the component (`local_cell`, the daemon's storage), and to **object stores** in historical Fxfs records. A CPU's is a **write** (a **store instruction** where a syscall's write could be meant); the object-storage backend's calls are `object_*`, its `ObjectStore` implementations `...Backend`. The cell directory's files (`store`, `store.deleted`), metric names, proto fields and CLI flags keep the word until their own rename.
+- **volume**: qualify a **WAL volume** or a historical **Fxfs volume**. A cell's array of blocks on an extent device, with no filesystem, is
   its **block device** (`block_device::BlockDevice`).
-- **snapshot**: VMs' (Firecracker's) and Fxfs's alone. A cell's named state is a **version**; the daemon's counters are **stats** (no `GetSnapshot`).
+- **snapshot**: say **VM snapshot** for a saved VM. A cell's named state is a **version**; the daemon's counters are **stats** (no `GetSnapshot`).
 - **version**: a cell's past state alone; a format's is its **format**, a tool's a **pinned version**.
 - **epoch**: a taking's number alone. A commit's number is a **commit number**, in StatCell's
   `committed`, `LocalCell::last_commit_held` and the trace's `cladefs.commit`.
-- **fence**: being cut off by a later taking alone (a writer, a placement, a collector pass). An open cell stopped after a panic or a shred is **halted** (`cladefs::halt`).
+- **fence**: being cut off by a later taking alone (a writer, a placement, a collector pass). An open cell stopped after a panic or a shred is **halted** (`cladefs_core::halt`).
 - **lease**: only the collector's; writers have none since TASK-407.
-- **durable**: names no level; say **local** or **uploaded**, in code too (`COMMIT_UPLOADED`,
+- **durable**: names no level; name the guarantee (**Ordered**, **Wal**, **Local** or **Uploaded**), in code too (`COMMIT_UPLOADED`,
   the `local_lag` stats, the trace's `cladefs.level`).
 - **blob**: the CAS's alone (bytes named by their SHA-256); an extent is never a blob, nor a
   bucket's object.
 - **cache**: the extent cache, the part cache, the cell page cache, the host's page cache. Name it,
-  env vars too (`CLADEFSD_PART_CACHE`, `CLADEFSD_PART_CACHE_BYTES`).
-- **region**: the guest's; virtio's is a **shared memory region**.
-- **format**: a format's version alone (**Format**); making a bucket a root is **formatting** it, and making a filesystem is Fxfs's mkfs.
-- **base**: a cell VMs fork. The WAL's is its **start**; **generation** is keys' alone.
-- **super-block**: Fxfs's on-disk record; **superblock** is the kernel's.
-- **Fxfs** / **cladefs** in the guest: Fxfs is Fuchsia's filesystem, its crates and its format; the guest
-  kernel's module that runs it is `cladefs` (`fs/cladefs`, `mount -t cladefs`, `cladefs.*` parameters,
-  the `cladefs` tracepoints); cases keep `fxfs-guest-*`, named for what they test.
-- **mutation**: Fxfs's journal mutation; testing's are **mutants** and **spec mutations**.
+  including in configuration (`[disk].part_cache`, `[disk].cache_cap`).
+- **region**: qualify **cloud region** and **shared memory region**.
+- **format**: a format's version alone (**Format**). Making a bucket a root is **formatting** it. Name the filesystem when creating one.
+- **base**: a cell VMs fork. The WAL's is its **start**. **Generation** is keys' alone.
+- **super-block**: historical Fxfs record. **Superblock** is the kernel's.
+- **Fxfs** / **cladefs** in the guest: Fxfs is Fuchsia's filesystem, used by the retired guest port. The current guest driver is `virtio_extent`. Name the filesystem mounted on `/dev/vextN` (XFS or ext4).
+- **mutation**: in testing, say **mutant** or **spec mutation**.
 - **stage**: the second stage alone. A segment's life is its **phase**; a commit's durability, its **level**.
 - **pin**: LangSmith's commit is **LangSmith's pin**, never the candidate; a toolchain's or tool's is a **pinned version** (`pinned_version`).
 - **round**, **run**, **job**, **repeat**: as defined above, not interchangeably, in code too

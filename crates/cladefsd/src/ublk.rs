@@ -164,6 +164,7 @@ fn parse_devtmpfs_control_path(
         return false;
     }
     let Some(mnt_id) = fdinfo.lines().find_map(|line| {
+        // Invalid input yields no usable record.
         line.strip_prefix("mnt_id:").and_then(|rest| rest.trim().parse::<u64>().ok())
     }) else {
         return false;
@@ -173,6 +174,7 @@ fn parse_devtmpfs_control_path(
         if fields.len() < 8 {
             continue;
         }
+        // Invalid input yields no usable record.
         if fields[0].parse::<u64>().ok() != Some(mnt_id) {
             continue;
         }
@@ -339,6 +341,7 @@ impl OwnerClaim {
 
     fn acquire_with_inode(file: File, path: &Path, shared_ino: Option<u32>) -> Result<Self, Errno> {
         for _ in 0..64 {
+            // Real kernel OFD lock tokens are allocated outside the simulation.
             let token = (rand::random::<u32>() & TOKEN_MASK).max(1);
             let fl = ofd_flock(token, libc::F_WRLCK as libc::c_short);
             // SAFETY: `file` is an open fd we own and `fl` is a valid `libc::flock` with
@@ -562,12 +565,14 @@ const MIN_ASYNC_DELETE_KERNEL: (u32, u32) = (6, 11);
 /// `"6.11.0-generic"` or `"6.9-rc1"` -> `Some((6, 11))` / `Some((6, 9))`).
 fn parse_kernel_release(release: &str) -> Option<(u32, u32)> {
     let mut parts = release.split('.');
+    // Invalid input yields no usable record.
     let major = parts.next()?.parse::<u32>().ok()?;
     let minor_part = parts.next()?;
     let minor_digits = minor_part.split(|c: char| !c.is_ascii_digit()).next()?;
     if minor_digits.is_empty() {
         return None;
     }
+    // Invalid input yields no usable record.
     let minor = minor_digits.parse::<u32>().ok()?;
     Some((major, minor))
 }
@@ -583,6 +588,7 @@ fn host_kernel_release() -> Option<(u32, u32)> {
     }
     // SAFETY: `libc::uname` NUL-terminates `uts.release` when it returns 0.
     let release = unsafe { std::ffi::CStr::from_ptr(uts.release.as_ptr()) };
+    // Invalid input yields no usable record.
     parse_kernel_release(release.to_str().ok()?)
 }
 
@@ -606,6 +612,9 @@ pub(crate) struct Ublk {
     /// before adding any device so PID reuse can never hide an orphaned device (board 15966).
     owner: Mutex<Option<OwnerClaim>>,
     /// The queues of the devices it started, while any holds them, plus the drain stop latch.
+    #[cfg(all(test, feature = "shuttle"))]
+    serving: shuttle::sync::Mutex<Serving>,
+    #[cfg(not(all(test, feature = "shuttle")))]
     serving: Mutex<Serving>,
 }
 
@@ -1180,6 +1189,7 @@ mod control {
                     );
                     return false;
                 }
+                // Nonblocking reap. Unfinished rings stay on the abandoned list.
                 let _ = entry.ring.submit_and_wait(0);
                 if let Some(result) = entry.ring.next_cqe() {
                     entry.reconcile_on_complete(result);
@@ -1237,6 +1247,7 @@ mod control {
         }
     }
 
+    // Kernel rings retained for the process lifetime, outside the simulation.
     static ABANDONED: LazyLock<AbandonedRings> = LazyLock::new(AbandonedRings::default);
 
     /// Reaps any parked control rings whose commands completed since the last control call,
@@ -1618,6 +1629,19 @@ impl Drop for Descriptors {
     }
 }
 
+/// Publish a new device and clear its recycled ID under the same lock as the orphan sweep.
+fn add_device<K: Kernel>(kernel: &K, info: sys::DevInfo) -> Result<sys::DevInfo, Errno> {
+    let _exclusive = kernel.exclusive()?;
+    let info = kernel.add(info).inspect_err(|errno| {
+        log::warn!("cladefsd: adding a ublk device: {errno}");
+    })?;
+    // The kernel only allocates a free ID: any earlier leftover under `info.dev_id` is
+    // already gone, so clear it while `exclusive` is held lest a later sweep mistake this
+    // live device for it (board 16008).
+    kernel.leftovers().remove(info.dev_id);
+    Ok(info)
+}
+
 impl Device {
     /// Adds and starts through `kernel` a read-only device of `source`'s bytes, its reads run on
     /// the daemon's runtime: once its block device ([`block_path`]) is there. Blocks meanwhile, the
@@ -1643,17 +1667,7 @@ impl Device {
             ublksrv_flags: owner_flags(kernel.owner()),
             ..Default::default()
         };
-        let info = {
-            let _exclusive = kernel.exclusive()?;
-            let info = kernel.add(info).inspect_err(|errno| {
-                log::warn!("cladefsd: adding a ublk device: {errno}");
-            })?;
-            // The kernel only allocates a free ID: any earlier leftover under `info.dev_id` is
-            // already gone, so clear it while `exclusive` is held lest a later sweep mistake this
-            // live device for it (board 16008).
-            kernel.leftovers().remove(info.dev_id);
-            info
-        };
+        let info = add_device(kernel, info)?;
         let id = info.dev_id;
         let started = (|| {
             // A kernel without user copy (before 6.5) drops the flag it doesn't know.
@@ -1950,6 +1964,7 @@ impl Queue {
                 drop(thread.join());
                 Err(errno)
             }
+            // A lost startup channel fails queue creation.
             Err(_) => {
                 drop(thread.join());
                 Err(Errno::EIO)
@@ -2316,7 +2331,7 @@ impl Drop for Queue {
 /// has a device open still, a filesystem left mounted on it (hotbed review 500 #3135). How many it
 /// deleted; `Err` if any it found couldn't be looked at or deleted, after trying every other.
 /// Blocks: called on a blocking thread.
-#[cfg(test)]
+#[cfg(all(test, feature = "shuttle"))]
 fn sweep_on<K: Kernel>(
     kernel: &K,
     own: Option<OwnerId>,
@@ -2433,3 +2448,6 @@ fn alive(pid: u32) -> bool {
     let sent = unsafe { libc::kill(pid, 0) };
     sent == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
+
+#[cfg(all(test, feature = "shuttle"))]
+mod shuttle_tests;

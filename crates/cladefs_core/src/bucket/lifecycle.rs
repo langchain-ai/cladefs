@@ -545,7 +545,7 @@ fn memory() -> Arc<dyn ObjectStore> {
 
 /// How the host measured opens open cells: uploading only as a commit waits.
 fn opening() -> Opening {
-    Opening::here().unwrap().with_keeping(idle())
+    Opening::here(crate::ArenaChoice::PublicOnly).unwrap().with_keeping(idle())
 }
 
 /// `objects`, its requests noted, each as late as the run says, of a base of `extents` extents:

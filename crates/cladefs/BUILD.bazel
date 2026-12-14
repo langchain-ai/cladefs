@@ -254,3 +254,37 @@ _BIN_TARGETS = {
     for test_name, cfg in _INTEGRATION_TESTS.items()
 ]
 
+
+# Invalid command lines must fail before opening a volume, socket or VM.
+_CLI_PROGRAMS = [
+    ":cladefs-gets",
+    "//crates/bucket_cell:cladefs-gc-fill",
+    "//crates/cladefs_9p_guest:cladefs-9pd",
+    "//crates/cladefs_fskit:cladefs-setup",
+    "//crates/cladefs_gofer:cladefs-gofer",
+    "//crates/cladefs_lisafs_guest:cladefs-lisafsd",
+    "//crates/cladefs_nfs_guest:cladefs-nfsd",
+    "//crates/libmachine-agent:libmachine-agent",
+    "//crates/machined:machined",
+]
+
+cladefs_rust_test(
+    name = "cli_refusals_test",
+    srcs = ["tests/cli_refusals.rs"],
+    data = _CLI_PROGRAMS,
+    rustc_env = {
+        "CARGO_BIN_EXE_" + label.split(":")[1]: "$(rootpath " + label + ")"
+        for label in _CLI_PROGRAMS
+    },
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
+cladefs_rust_test(
+    name = "helper_disconnect_test",
+    srcs = ["tests/helper_disconnect.rs"],
+    data = ["//crates/machined:machined-vm"],
+    rustc_env = {
+        "CARGO_BIN_EXE_machined-vm": "$(rootpath //crates/machined:machined-vm)",
+    },
+    target_compatible_with = ["@platforms//os:macos"],
+)

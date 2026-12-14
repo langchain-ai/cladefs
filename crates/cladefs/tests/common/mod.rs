@@ -24,17 +24,17 @@ pub fn cell_of(client: &cladefs::CellClient) -> cladefs::CellId {
     cladefs::CellId { tenant: client.tenant(), id: client.cell() }
 }
 
-/// Resolves `debugfs` across `PATH` plus standard sbin directories, since Bazel's Linux test
-/// sandbox omits `/usr/sbin` and `/sbin` where `e2fsprogs` installs it (board 15907, review 503
-/// #3191).
-pub fn debugfs() -> std::path::PathBuf {
+/// Resolves a host binary across `PATH` plus standard sbin directories, since Bazel's Linux test
+/// sandbox omits `/usr/sbin` and `/sbin` where `e2fsprogs` and `xfsprogs` install tools (board
+/// 15907, review 503 #3191).
+pub fn host_tool(name: &str) -> std::path::PathBuf {
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
     std::env::var_os("PATH")
         .into_iter()
         .flat_map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>())
         .chain(["/usr/sbin", "/sbin", "/usr/bin", "/bin"].into_iter().map(std::path::PathBuf::from))
-        .map(|dir| dir.join("debugfs"))
+        .map(|dir| dir.join(name))
         .find(|path| {
             std::fs::metadata(path).is_ok_and(|meta| {
                 #[cfg(unix)]
@@ -47,7 +47,12 @@ pub fn debugfs() -> std::path::PathBuf {
                 }
             })
         })
-        .unwrap_or_else(|| std::path::PathBuf::from("debugfs"))
+        .unwrap_or_else(|| std::path::PathBuf::from(name))
+}
+
+/// Resolves `debugfs` across `PATH` plus standard sbin directories.
+pub fn debugfs() -> std::path::PathBuf {
+    host_tool("debugfs")
 }
 
 /// Builds a minimal single-disk `cladefs::config::Config` for tests spawning `cladefsd --config`.
@@ -69,6 +74,7 @@ pub fn test_daemon_config(
         cache_cap: None,
         dirty_budget: None,
         placement: cladefs::config::PlacementSpec::ReadWrite,
+        wal_dir: None,
     });
     cfg
 }

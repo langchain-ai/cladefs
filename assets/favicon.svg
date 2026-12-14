@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="cladefs favicon">
+  <defs>
+    <clipPath id="fl">
+      <polygon points="24,13 39.6,22 39.6,40 24,49 8.4,40 8.4,22"/>
+    </clipPath>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="#141211"/>
+  <polygon points="24,13 39.6,22 39.6,40 24,49 8.4,40 8.4,22" fill="#F97316"/>
+  <polygon points="40,15 55.6,24 55.6,42 40,51 24.4,42 24.4,24" fill="none" stroke="#FFF7ED" stroke-width="4.5" stroke-linejoin="round"/>
+  <polygon points="40,15 55.6,24 55.6,42 40,51 24.4,42 24.4,24" fill="#FFF7ED" clip-path="url(#fl)"/>
+  <circle cx="32" cy="32" r="4" fill="#EA580C"/>
+</svg>

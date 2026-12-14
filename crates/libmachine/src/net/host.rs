@@ -89,6 +89,7 @@ impl Link {
     }
 
     pub(crate) fn wake_device(&self) {
+        // Wakeups coalesce. The consumer rechecks the shared state.
         let _ = self.device_wake.write(1);
     }
 
@@ -134,6 +135,7 @@ impl DeciderThread {
                 if answers.send((q.id, answer)).is_err() {
                     return;
                 }
+                // Wakeups coalesce. The consumer rechecks the shared state.
                 let _ = wake.write(1);
             }
         })?;
@@ -195,11 +197,14 @@ impl HostNet for RealStreams {
             let result = machine_net::lookup_ipv4(&name);
             // The machine may be gone; then nobody is waiting.
             if thread_tx.send((id, result)).is_ok() {
+                // Wakeups coalesce. The consumer rechecks the shared state.
                 let _ = thread_wake.write(1);
             }
         });
         if spawned.is_err() {
+            // A closed channel means the receiver has gone.
             let _ = tx.send((id, Err(LookupError::Failed)));
+            // Wakeups coalesce. The consumer rechecks the shared state.
             let _ = wake.write(1);
         }
     }
@@ -209,6 +214,7 @@ impl HostNet for RealStreams {
             return;
         };
         if self.decider.is_none() {
+            // Failed startup leaves no decider and the request is refused below.
             self.decider = DeciderThread::spawn(tx.clone(), wake.clone()).ok();
         }
         let timeout = decider.timeout();
@@ -217,7 +223,9 @@ impl HostNet for RealStreams {
             // No thread to ask on: the decider failed, and its default
             // applies.
             self.decider = None;
+            // A closed channel means the receiver has gone.
             let _ = tx.send((id, None));
+            // Wakeups coalesce. The consumer rechecks the shared state.
             let _ = wake.write(1);
         }
     }
@@ -289,8 +297,10 @@ impl NetThread {
 
 impl Drop for NetThread {
     fn drop(&mut self) {
+        // Wakeups coalesce. The consumer rechecks the shared state.
         let _ = self.stop.write(1);
         if let Some(handle) = self.handle.take() {
+            // Joining for teardown. A panicked worker has already stopped.
             let _ = handle.join();
         }
     }
@@ -328,15 +338,18 @@ fn serve(link: &Link, mut stack: Stack<RealStreams>, start: std::time::Instant, 
             match event.token {
                 STOP => return,
                 WAKE => {
+                    // Wakeups coalesce. The consumer rechecks the shared state.
                     let _ = link.stack_wake.read();
                 }
                 LOOKUP => {
+                    // Wakeups coalesce. The consumer rechecks the shared state.
                     let _ = wakes.lookup_wake.read();
                     while let Ok((id, result)) = wakes.lookups.try_recv() {
                         stack.resolved(id, result);
                     }
                 }
                 DECIDE => {
+                    // Wakeups coalesce. The consumer rechecks the shared state.
                     let _ = wakes.decide_wake.read();
                     while let Ok((id, answer)) = wakes.decisions.try_recv() {
                         stack.decided(id, answer);

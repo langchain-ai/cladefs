@@ -17,7 +17,7 @@ mod device;
 use cladefs_core::error::{Error, Result};
 use cladefs_core::host_cell::{self, Opened};
 use cladefs_core::open_cell::{OpenCell, Opening, release};
-pub use device::OpenCellDevice;
+pub use device::{OpenCellDevice, VersionDevice};
 use extent_device::DeviceHolder;
 use extent_device::fake_device::FakeDevice;
 use std::fmt;
@@ -85,7 +85,12 @@ impl Storage {
         on_bucket_runtime_on(host, async move {
             let context = || format!("opening {}", dir.display());
             if host_fs::blocking_async(|| host_cell::is_ephemeral(&dir)).await? {
-                let opening = Opening::keeping_on(task_host.clone(), keeping).for_host();
+                let opening = Opening::keeping_on(
+                    task_host.clone(),
+                    keeping,
+                    cladefs_core::ArenaChoice::BypassCache,
+                )
+                .for_host();
                 let cell =
                     Arc::new(opening.open(&dir).await.map_err(|err| err.context(context()))?);
                 return Self::wrap_cell(dir, cell, None).await;
@@ -166,7 +171,12 @@ impl Storage {
                 &task_host, &path, size, tenant, kind, &keeping,
             )
             .await?;
-            let opening = Opening::keeping_on(task_host.clone(), keeping).for_host();
+            let opening = Opening::keeping_on(
+                task_host.clone(),
+                keeping,
+                cladefs_core::ArenaChoice::BypassCache,
+            )
+            .for_host();
             let cell = Arc::new(
                 OpenCell::from_ephemeral_parts(&path, local, bucket, keys, opening).await?,
             );
@@ -248,7 +258,9 @@ impl Storage {
             let url = opened.local.bucket().unwrap_or_default().to_owned();
             collect::of_on(host, &url, &opened.bucket)
         });
-        let opening = Opening::keeping_on(host.clone(), keeping).for_host();
+        let opening =
+            Opening::keeping_on(host.clone(), keeping, cladefs_core::ArenaChoice::BypassCache)
+                .for_host();
         let cell = Arc::new(OpenCell::new(&dir, opened, opening).await?);
         Self::wrap_cell(dir, cell, collecting).await
     }

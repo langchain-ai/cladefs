@@ -56,6 +56,12 @@ pub struct Held {
     /// (board 16378).
     #[cfg(feature = "full")]
     pub(crate) opens_later: bool,
+    /// cladefs (review 1068 #5759): when [`take`] replaced an `Fsync::Ordered` head matching one
+    /// of [`Taking::ordered_recovery_epochs`] on [`Taking::wal`] (either directly by `head.epoch`
+    /// or via an unbroken [`ordered_recovery_holder`] lineage), records that matched origin epoch
+    /// so `Shared::opened` replays strictly that epoch's entries. `None` whenever a foreign take
+    /// intervened, the head was `Fsync::Wal` / WAL-attached, or no recovery epochs were supplied.
+    pub ordered_recovery_origin: Option<u64>,
 }
 
 /// cladefs: the keys of `cell`'s epochs, as its head object says (doc-33, Keys): format 38's flat
@@ -144,6 +150,7 @@ impl Read {
                 version,
                 #[cfg(feature = "full")]
                 opens_later: false,
+                ordered_recovery_origin: None,
             }),
             _ => None,
         })
@@ -346,6 +353,19 @@ pub struct Taking {
     /// cladefs (format 40, board 16717): optional explicit fsync durability level to record in
     /// `Head::level` on takeover (`None` preserves the existing head's `level`).
     pub level: Option<layout::Fsync>,
+    /// cladefs (review 1068 #5759, review 1083 #5788): distinct `head_epoch` values present in this
+    /// host's local POSIX WAL recovered entries for `cell` (empty when none). When non-empty and
+    /// `wal` is `Some(W)`, each [`take`] CAS attempt checks whether the pre-take `<C>head` still
+    /// matches one of these epochs via [`ordered_matching_origin`]; if so, `next.holder` is
+    /// stamped with [`ordered_recovery_holder`] so a second crash before local framing remains
+    /// recoverable on this host (including across an `Ordered -> Fsync::Wal` upgrade) while any
+    /// foreign takeover breaks the lineage and causes stale entries to be discarded.
+    pub ordered_recovery_epochs: Vec<u64>,
+    /// cladefs (review 1086): recovery-only drainer guard for absent/unmade local Ordered cells;
+    /// when `true`, require that EVERY takeover CAS attempt still matches an origin in
+    /// `ordered_recovery_epochs` via [`ordered_matching_origin`], returning [`Error::Fenced`]
+    /// instead of fencing a live replacement writer if another host already took `<C>head`.
+    pub require_ordered_lineage: bool,
 }
 
 impl std::fmt::Debug for Taking {
@@ -361,8 +381,101 @@ impl std::fmt::Debug for Taking {
             .field("force_drop_wal", &self.force_drop_wal)
             .field("require_wal", &self.require_wal.map(layout::format_wal_uuid))
             .field("level", &self.level)
+            .field("ordered_recovery_epochs", &self.ordered_recovery_epochs)
+            .field("require_ordered_lineage", &self.require_ordered_lineage)
             .finish()
     }
+}
+
+/// Domain tag for per-attempt nonced `head.holder` stamps carried across `Fsync::Ordered`
+/// same-host POSIX WAL recovery takes (review 1068 #5759, review 1083).
+const ORDERED_RECOVERY_HOLDER_DOMAIN: &[u8] = b"cladefs-ordered-wal-recovery-holder-v2";
+
+/// Bit mask for the 24-bit per-attempt nonce packed into the low bits of an ordered recovery
+/// `head.holder` so concurrent same-WAL takes never emit identical head bytes (which
+/// `bucket::update` would mistake for its own landed write on `Precondition`; review 1083).
+const ORDERED_RECOVERY_NONCE_MASK: u64 = 0x00ff_ffff;
+
+/// Computes a non-zero `head.holder` stamped on `<C>head` when a same-host foreground recovery
+/// take advances `<C>head.epoch` to `target_epoch` over pending recovered `Fsync::Ordered` POSIX
+/// WAL entries originally written at `origin_epoch` on `wal_id`.
+///
+/// Layout: low 24 bits hold the non-zero per-attempt `nonce` (derived from `taking.holder`), and
+/// high 40 bits hold a SHA-256 MAC bound to `(wal_id, cell, origin_epoch, target_epoch, nonce)`.
+/// Distinct attempts on the same WAL therefore produce distinct serialized head bytes, while any
+/// intervening foreign host take writes an unrelated `holder` and breaks the lineage with
+/// probability `1 - 2^-40` (review 1068 #5759, review 1083).
+pub fn ordered_recovery_holder(
+    wal_id: [u8; 16],
+    cell: CellId,
+    origin_epoch: u64,
+    target_epoch: u64,
+    nonce: u32,
+) -> u64 {
+    use sha2::{Digest, Sha256};
+    let nonce24 = (nonce & (ORDERED_RECOVERY_NONCE_MASK as u32)).max(1);
+    let mut h = Sha256::new();
+    h.update(ORDERED_RECOVERY_HOLDER_DOMAIN);
+    h.update(wal_id);
+    h.update(cell.tenant.to_le_bytes());
+    h.update(cell.id.to_le_bytes());
+    h.update(origin_epoch.to_le_bytes());
+    h.update(target_epoch.to_le_bytes());
+    h.update(nonce24.to_le_bytes());
+    let digest = h.finalize();
+    let mut mac_bytes = [0u8; 8];
+    mac_bytes.copy_from_slice(&digest[..8]);
+    let mac40 = u64::from_le_bytes(mac_bytes) & 0x00ff_ffff_ffff;
+    (mac40 << 24) | u64::from(nonce24)
+}
+
+/// Returns whether `holder` is a valid [`ordered_recovery_holder`] proof for
+/// `(wal_id, cell, origin_epoch, target_epoch)`.
+pub fn is_ordered_recovery_holder(
+    wal_id: [u8; 16],
+    cell: CellId,
+    origin_epoch: u64,
+    target_epoch: u64,
+    holder: u64,
+) -> bool {
+    let nonce24 = (holder & ORDERED_RECOVERY_NONCE_MASK) as u32;
+    nonce24 != 0
+        && holder == ordered_recovery_holder(wal_id, cell, origin_epoch, target_epoch, nonce24)
+}
+
+/// Returns the matching `origin_epoch` from `candidate_epochs` that `head` still proves unbroken
+/// same-WAL `Fsync::Ordered` recovery lineage from on `wal_id`, or `None` if a foreign host took
+/// `<C>head` or `head` is WAL-attached (review 1068 #5759, review 1083 #5788).
+///
+/// - When `head.wal.is_some()`, returns `None` (WAL-attached cells recover via `head.wal`).
+/// - When `head.level != Some(Fsync::Wal)`, prefers a direct `head.epoch` match over an earlier
+///   chained recovery epoch (any WAL entry stamped with `head.epoch` can only exist after
+///   `head.epoch` finished opening and locally framing prior-epoch WAL entries).
+/// - When `head.level == Some(Fsync::Wal)` and `head.wal.is_none()`, NEVER accepts a direct
+///   `head.epoch` match (so un-acked pre-CAS `Fsync::Wal` writes at `head.epoch` are still
+///   discarded per `replayOnlyIfHeadMatches`), and accepts ONLY a chained `origin < head.epoch`
+///   matching [`is_ordered_recovery_holder`] left by a mid-take crash during an `Ordered -> Wal`
+///   upgrade (review 1083 #5788).
+pub fn ordered_matching_origin(
+    wal_id: [u8; 16],
+    cell: CellId,
+    candidate_epochs: &[u64],
+    head: &Head,
+) -> Option<u64> {
+    if head.wal.is_some() {
+        return None;
+    }
+    if head.level != Some(layout::Fsync::Wal) && candidate_epochs.contains(&head.epoch) {
+        return Some(head.epoch);
+    }
+    candidate_epochs
+        .iter()
+        .copied()
+        .filter(|&origin| {
+            head.epoch > origin
+                && is_ordered_recovery_holder(wal_id, cell, origin, head.epoch, head.holder)
+        })
+        .max()
 }
 
 /// cladefs: keys a taking gives the head it takes, made for the head as found then
@@ -473,7 +586,7 @@ pub async fn take(
     found: Read,
     taking: &Taking,
 ) -> Result<Held, Error> {
-    let Taking { holder, token, .. } = *taking;
+    let (holder, token) = (taking.holder, taking.token);
     let mut found = found;
     loop {
         let Some(head) = found.head()? else { return Err(Error::NoCell) };
@@ -523,7 +636,30 @@ pub async fn take(
         if level == Some(layout::Fsync::Wal) && taking.wal.is_none() {
             return Err(Error::WalUnavailable { cell });
         }
-        let mut next = Head { epoch, holder, token, kind, wal: next_wal, level, ..head.clone() };
+        let matched_ordered_origin = taking.wal.and_then(|wal_id| {
+            if taking.ordered_recovery_epochs.is_empty() {
+                None
+            } else {
+                ordered_matching_origin(wal_id, cell, &taking.ordered_recovery_epochs, &head)
+            }
+        });
+        if taking.require_ordered_lineage && matched_ordered_origin.is_none() {
+            return Err(Error::Fenced);
+        }
+        let take_holder = match (matched_ordered_origin, taking.wal) {
+            (Some(origin), Some(wal_id)) => {
+                // Mix low 24 bits of this taking's unique `holder` as a per-attempt nonce so
+                // concurrent same-WAL takes never emit identical serialized head bytes (which
+                // `bucket::update` treats as its own landed write; review 1083). Also stamp on
+                // `Ordered -> Fsync::Wal` upgrades so a mid-upgrade crash before framing still
+                // recovers pre-upgrade Ordered WAL entries (review 1083 #5788).
+                let nonce = (holder & ORDERED_RECOVERY_NONCE_MASK) as u32;
+                ordered_recovery_holder(wal_id, cell, origin, epoch, nonce)
+            }
+            _ => holder,
+        };
+        let mut next =
+            Head { epoch, holder: take_holder, token, kind, wal: next_wal, level, ..head.clone() };
         // cladefs: a claim of a record of 39+ (doc-33), the bucket ratcheted to it or the cell's
         // head one already.
         let storage = bucket.storage_for(cell).await?;
@@ -593,7 +729,10 @@ pub async fn take(
         match write(bucket, cell, &found, next).await {
             Ok(held) => {
                 #[cfg(feature = "full")]
-                let held = Held { opens_later, ..held };
+                let held =
+                    Held { opens_later, ordered_recovery_origin: matched_ordered_origin, ..held };
+                #[cfg(not(feature = "full"))]
+                let held = Held { ordered_recovery_origin: matched_ordered_origin, ..held };
                 return Ok(held);
             }
             Err(Unwritten::Changed) => found = read(bucket, cell).await?,
@@ -718,6 +857,7 @@ async fn write(
         version,
         #[cfg(feature = "full")]
         opens_later: false,
+        ordered_recovery_origin: None,
     })
 }
 
@@ -777,6 +917,7 @@ pub(crate) async fn birth(
             version,
             #[cfg(feature = "full")]
             opens_later: false,
+            ordered_recovery_origin: None,
         }),
         Created::Exists(_) => Err(Unwritten::Changed),
     }
@@ -858,5 +999,240 @@ async fn overwrite(
                 bucket.pause(failures).await;
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "full"))]
+mod tests {
+    use super::*;
+    use crate::lifecycle;
+    use crate::object_bucket::ObjectBucket;
+    use std::sync::Arc;
+
+    fn memory_bucket() -> ObjectBucket {
+        ObjectBucket::new(Arc::new(object_store::memory::InMemory::new()), "")
+    }
+
+    #[test]
+    fn ordered_matching_origin_edges() {
+        let cell = layout::test_cell(42);
+        let wal_a = [0x11; 16];
+        let wal_b = [0x22; 16];
+
+        // Direct epoch match beats an earlier chained lineage match on Ordered heads (once epoch 2
+        // writes WAL entries, epoch 1 was already framed locally on open).
+        let h_chain = Head {
+            epoch: 2,
+            holder: ordered_recovery_holder(wal_a, cell, 1, 2, 0x1234),
+            ..Head::default()
+        };
+        assert_eq!(ordered_matching_origin(wal_a, cell, &[1, 2], &h_chain), Some(2));
+        assert_eq!(ordered_matching_origin(wal_a, cell, &[1], &h_chain), Some(1));
+
+        // Different WAL, foreign holder, or WAL-attached head never match.
+        assert_eq!(ordered_matching_origin(wal_b, cell, &[1], &h_chain), None);
+        let h_foreign = Head { epoch: 2, holder: 0xdead_beef, ..Head::default() };
+        assert_eq!(ordered_matching_origin(wal_a, cell, &[1], &h_foreign), None);
+        let h_wal_attached = Head { wal: Some(wal_a), ..h_chain.clone() };
+        assert_eq!(ordered_matching_origin(wal_a, cell, &[1], &h_wal_attached), None);
+
+        // On an unattached Fsync::Wal head (review 1083 #5788): NEVER direct-match head.epoch (so
+        // un-acked pre-CAS Fsync::Wal entries at epoch 2 stay discarded), while STILL matching a
+        // chained pre-upgrade Ordered origin (< head.epoch) proven by ordered_recovery_holder.
+        let h_wal_upgrading = Head { level: Some(layout::Fsync::Wal), ..h_chain };
+        assert_eq!(ordered_matching_origin(wal_a, cell, &[2], &h_wal_upgrading), None);
+        assert_eq!(ordered_matching_origin(wal_a, cell, &[1, 2], &h_wal_upgrading), Some(1));
+        assert_eq!(ordered_matching_origin(wal_a, cell, &[1], &h_wal_upgrading), Some(1));
+        let h_wal_normal = Head {
+            epoch: 2,
+            holder: 0x1234_5678_9abc_def0,
+            level: Some(layout::Fsync::Wal),
+            ..Head::default()
+        };
+        assert_eq!(ordered_matching_origin(wal_a, cell, &[1, 2], &h_wal_normal), None);
+    }
+
+    #[tokio::test]
+    async fn concurrent_same_wal_recovery_takes_never_emit_identical_head_bytes() {
+        let bucket = memory_bucket();
+        let cell = layout::test_cell(98);
+        let wal_a = [0x55; 16];
+        lifecycle::create(&bucket, cell, 1).await.unwrap();
+
+        let r0 = read(&bucket, cell).await.unwrap();
+        let h1 = take(
+            &bucket,
+            cell,
+            r0,
+            &Taking { holder: 10, token: 1, wal: Some(wal_a), ..Taking::default() },
+        )
+        .await
+        .unwrap();
+        assert_eq!(h1.head.epoch, 1);
+
+        // Two distinct recovery attempts read the same epoch-1 head on the same WAL.
+        let r_a = read(&bucket, cell).await.unwrap();
+        let r_b = read(&bucket, cell).await.unwrap();
+        let h_a = take(
+            &bucket,
+            cell,
+            r_a,
+            &Taking {
+                holder: 100,
+                token: 1,
+                wal: Some(wal_a),
+                ordered_recovery_epochs: vec![1],
+                ..Taking::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(h_a.head.epoch, 2);
+        assert_eq!(h_a.ordered_recovery_origin, Some(1));
+
+        // Attempt B starts from the stale epoch-1 read with a different taking.holder: because the
+        // recovery holder embeds a per-attempt nonce, bucket::update must observe Changed (NOT
+        // byte-equal Updated) and retry onto epoch 3 with a distinct holder while preserving
+        // same-WAL lineage from origin 1!
+        let h_b = take(
+            &bucket,
+            cell,
+            r_b,
+            &Taking {
+                holder: 200,
+                token: 1,
+                wal: Some(wal_a),
+                ordered_recovery_epochs: vec![1],
+                ..Taking::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(h_b.head.epoch, 3);
+        assert_ne!(h_b.head.holder, h_a.head.holder);
+        assert_eq!(h_b.ordered_recovery_origin, Some(1));
+        assert!(is_ordered_recovery_holder(wal_a, cell, 1, 3, h_b.head.holder));
+    }
+
+    #[tokio::test]
+    async fn take_cas_retry_drops_ordered_lineage_after_competing_foreign_take() {
+        let bucket = memory_bucket();
+        let cell = layout::test_cell(99);
+        let wal_a = [0xaa; 16];
+        let wal_b = [0xbb; 16];
+        lifecycle::create(&bucket, cell, 1).await.unwrap();
+
+        // Host A takes epoch 1 and simulates having pending Ordered WAL entries from epoch 1.
+        let r0 = read(&bucket, cell).await.unwrap();
+        let t1 = Taking { holder: 10, token: 1, wal: Some(wal_a), ..Taking::default() };
+        let h1 = take(&bucket, cell, r0, &t1).await.unwrap();
+        assert_eq!(h1.head.epoch, 1);
+
+        // Host A reads epoch 1 preparing for recovery take, then Host B races in and takes epoch 2.
+        let stale_read = read(&bucket, cell).await.unwrap();
+        let r_foreign = read(&bucket, cell).await.unwrap();
+        let t_foreign = Taking { holder: 777, token: 1, wal: Some(wal_b), ..Taking::default() };
+        let h_foreign = take(&bucket, cell, r_foreign, &t_foreign).await.unwrap();
+        assert_eq!(h_foreign.head.epoch, 2);
+
+        // Host A's take retries on Unwritten::Changed against Host B's epoch 2: it must NOT stamp
+        // ordered_recovery_holder and must return ordered_recovery_origin = None.
+        let t_retry = Taking {
+            holder: 20,
+            token: 1,
+            wal: Some(wal_a),
+            ordered_recovery_epochs: vec![1],
+            ..Taking::default()
+        };
+        let h_after = take(&bucket, cell, stale_read, &t_retry).await.unwrap();
+        assert_eq!(h_after.head.epoch, 3);
+        assert_eq!(h_after.head.holder, 20);
+        assert_eq!(h_after.ordered_recovery_origin, None);
+        assert_eq!(ordered_matching_origin(wal_a, cell, &[1], &h_after.head), None);
+    }
+
+    #[tokio::test]
+    async fn require_ordered_lineage_fences_after_competing_foreign_take() {
+        let bucket = memory_bucket();
+        let cell = layout::test_cell(100);
+        let wal_a = [0x12; 16];
+        let wal_b = [0x34; 16];
+        lifecycle::create(&bucket, cell, 1).await.unwrap();
+
+        // Host A takes epoch 1 (Ordered), then upgrades to Fsync::Wal at epoch 2 with lineage.
+        let r0 = read(&bucket, cell).await.unwrap();
+        let h1 = take(
+            &bucket,
+            cell,
+            r0,
+            &Taking { holder: 10, token: 1, wal: Some(wal_a), ..Taking::default() },
+        )
+        .await
+        .unwrap();
+        assert_eq!(h1.head.epoch, 1);
+
+        let r1 = read(&bucket, cell).await.unwrap();
+        let h2 = take(
+            &bucket,
+            cell,
+            r1,
+            &Taking {
+                holder: 11,
+                token: 1,
+                wal: Some(wal_a),
+                level: Some(layout::Fsync::Wal),
+                ordered_recovery_epochs: vec![1],
+                ..Taking::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(h2.head.epoch, 2);
+        assert_eq!(h2.head.level, Some(layout::Fsync::Wal));
+        assert_eq!(h2.ordered_recovery_origin, Some(1));
+
+        // Drainer reads epoch 2 (lineage valid), then foreign Host B takes epoch 3 at the same
+        // token (`token: 1`) before CAS so `check_takeable_for` stays satisfied and only
+        // `require_ordered_lineage` blocks the drainer from fencing Host B.
+        let stale_drainer_read = read(&bucket, cell).await.unwrap();
+        let r_foreign = read(&bucket, cell).await.unwrap();
+        let h_foreign = take(
+            &bucket,
+            cell,
+            r_foreign,
+            &Taking {
+                holder: 999,
+                token: 1,
+                wal: Some(wal_b),
+                level: Some(layout::Fsync::Wal),
+                ..Taking::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(h_foreign.head.epoch, 3);
+
+        // Drainer with `require_ordered_lineage: true` retries against Host B's epoch 3 and must
+        // fail with `Error::Fenced` WITHOUT clobbering Host B's head!
+        let err = take(
+            &bucket,
+            cell,
+            stale_drainer_read,
+            &Taking {
+                holder: 12,
+                token: 1,
+                wal: Some(wal_a),
+                level: Some(layout::Fsync::Wal),
+                ordered_recovery_epochs: vec![1],
+                require_ordered_lineage: true,
+                ..Taking::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::Fenced), "expected Fenced, got {err:?}");
+        let live = get(&bucket, cell).await.unwrap().unwrap();
+        assert_eq!(live.epoch, 3, "drainer must not fence live foreign writer");
+        assert_eq!(live.holder, 999);
     }
 }

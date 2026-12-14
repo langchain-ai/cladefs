@@ -53,6 +53,9 @@ pub use cladefs_core::{CellId, CellVersion, Errno, Error, Result};
 pub use cladefs_wire::{CellClient, DaemonConnection};
 pub use cladefsd::control::unix_channel;
 pub use cladefsd::embedded::{EmbeddedCell, Kind};
+pub use cladefsd::external::{ExternalDaemon, ExternalHealthWatch, ExternalVmSocketGuard};
+/// The gRPC health service crate, for embedders and external-daemon clients serving health.
+pub use cladefsd::tonic_health;
 pub use cladefsd::{ServedMemory, VmCellGrant, VmSocketGuard};
 /// The gRPC crate [`Daemon::control_service`]'s routes are of, for the process's server.
 pub use tonic;
@@ -61,28 +64,50 @@ pub use tonic;
 /// built here. An embedded daemon needs no socket: `daemon.vm_socket` and `daemon.control_socket`
 /// are served if set, as cladefsd serves them; unset, the process serves what it wants through
 /// [`Daemon::serve_vm_processes`] and [`Daemon::control_service`].
-#[derive(Clone, Debug)]
-pub struct Config(cladefs_config::Config);
+#[derive(Clone)]
+pub struct Config {
+    inner: cladefs_config::Config,
+    extra_env: Vec<(String, String)>,
+}
+
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let env_keys: Vec<&str> = self.extra_env.iter().map(|(k, _)| k.as_str()).collect();
+        f.debug_struct("Config")
+            .field("inner", &self.inner)
+            .field("extra_env_keys", &env_keys)
+            .finish()
+    }
+}
 
 impl Config {
     /// The configuration that TOML `text` says, as cladefsd reads its file.
     pub fn from_toml(text: &str) -> Result<Self, Error> {
-        cladefs_config::Config::from_toml_str(text).map(Self).map_err(config_error)
+        cladefs_config::Config::from_toml_str(text).map(Self::from_config).map_err(config_error)
     }
 
     /// The configuration in the TOML file at `path`.
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, Error> {
-        cladefs_config::Config::from_toml_file(path.as_ref()).map(Self).map_err(config_error)
+        cladefs_config::Config::from_toml_file(path.as_ref())
+            .map(Self::from_config)
+            .map_err(config_error)
     }
 
     /// Wraps a parsed [`cladefs_config::Config`] directly.
     pub fn from_config(config: cladefs_config::Config) -> Self {
-        Self(config)
+        Self { inner: config, extra_env: Vec::new() }
+    }
+
+    /// Attaches per-daemon `(NAME, VALUE)` credential/option overrides (for example from a
+    /// `secrets/cladefsd.env` file) without mutating the process environment.
+    pub fn with_env_vars(mut self, vars: impl IntoIterator<Item = (String, String)>) -> Self {
+        self.extra_env.extend(vars);
+        self
     }
 
     /// Borrows the underlying [`cladefs_config::Config`].
     pub fn inner(&self) -> &cladefs_config::Config {
-        &self.0
+        &self.inner
     }
 
     /// One local disk at `dir`, holding the cells, the part cache and the tenants' sockets, and a
@@ -104,60 +129,61 @@ impl Config {
             cache_cap: None,
             dirty_budget: None,
             placement: Default::default(),
+            wal_dir: None,
         });
-        Self(config)
+        Self::from_config(config)
     }
 
     /// Cells uploaded to the bucket at `url` (`s3://`, `gs://`, `file://`, ...).
     pub fn bucket(mut self, url: impl Into<String>) -> Self {
-        self.0.bucket.url = Some(url.into());
+        self.inner.bucket.url = Some(url.into());
         self
     }
 
     /// The KMS at `url` encrypting every tenant's keys.
     pub fn kms(mut self, url: impl Into<String>) -> Self {
-        self.0.kms.url = Some(url.into());
+        self.inner.kms.url = Some(url.into());
         self
     }
 
     /// The master key in the file at `path` encrypting every tenant's keys, where no KMS does.
     pub fn master_key_file(mut self, path: impl Into<PathBuf>) -> Self {
-        self.0.kms.master_key_file = Some(path.into());
+        self.inner.kms.master_key_file = Some(path.into());
         self
     }
 
     /// The memory the daemon's pages and caches may hold, all told: its one budget. Unset, the
     /// daemon's governor sizes it from the host's memory as that changes.
     pub fn memory(mut self, bytes: u64) -> Self {
-        self.0.memory.bytes = Some(cladefs_config::ByteSize(bytes));
+        self.inner.memory.bytes = Some(cladefs_config::ByteSize(bytes));
         self
     }
 
     /// Per-VM clean private DAX page target (bytes) when reclaiming under host or VM-cgroup memory
     /// pressure (default: 2 GiB; 0 reclaims eagerly after every commit).
     pub fn disk_private_bytes(mut self, bytes: u64) -> Self {
-        self.0.memory.disk_private_bytes = Some(cladefs_config::ByteSize(bytes));
+        self.inner.memory.disk_private_bytes = Some(cladefs_config::ByteSize(bytes));
         self
     }
 
     /// The bytes each disk keeps free, which the daemon's cells never fill: unless said, on macOS
     /// 8 GiB, elsewhere max(5%, 4 GiB) of the disk (`DiskHeadroom::resolve`).
     pub fn disk_headroom(mut self, bytes: u64) -> Self {
-        self.0.disk.headroom =
+        self.inner.disk.headroom =
             Some(cladefs_config::HeadroomSpec(cladefs_config::DiskHeadroom::Bytes(bytes)));
         self
     }
 
     /// The most bytes of parts the disks' part cache holds.
     pub fn cache_cap(mut self, bytes: u64) -> Self {
-        self.0.disk.cache_cap = Some(cladefs_config::ByteSize(bytes));
+        self.inner.disk.cache_cap = Some(cladefs_config::ByteSize(bytes));
         self
     }
 
     /// Where the sockets of the tenants the control API grants go: `daemon.tenants_dir`, or
     /// beside the control socket, as cladefsd's, or in the first disk's directory.
     fn tenants(&self) -> Option<PathBuf> {
-        let config = &self.0;
+        let config = &self.inner;
         (config.daemon.tenants_dir.clone())
             .or_else(|| config.daemon.control_socket.as_ref().map(|c| c.with_file_name("tenants")))
             .or_else(|| config.disks.first().map(|disk| disk.path.join("tenants")))
@@ -226,7 +252,9 @@ impl Daemon {
         self.booting(config.tenants())?;
         let daemon = Arc::clone(&self.daemon);
         self.daemon
-            .run(async move { daemon.boot_embedded(config.0).await })
+            .run(
+                async move { daemon.boot_embedded_with_vars(config.inner, config.extra_env).await },
+            )
             .await
             .map_err(Error::new)?;
         self.ready.store(true, std::sync::atomic::Ordering::Release);
@@ -346,7 +374,9 @@ impl Daemon {
     /// Serves an existing managed `Kind::Memory` cell over Firecracker's `Mappings` Unix socket
     /// at `socket`, owned by `(uid, gid)`, returning a [`ServedMemory`] handle that allows
     /// cancelling an unconnected listener or waiting for its open cell reference to drop before
-    /// deleting an ephemeral cell.
+    /// deleting an ephemeral cell. Dropping this future also cancels an
+    /// unclaimed listener. The daemon task owns the cancellation guard even
+    /// if it finishes opening the cell after its caller goes away.
     pub async fn serve_memory(
         &self,
         cell: CellId,

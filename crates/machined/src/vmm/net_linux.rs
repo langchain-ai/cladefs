@@ -117,6 +117,7 @@ impl LinuxNetwork {
 
 impl Drop for LinuxNetwork {
     fn drop(&mut self) {
+        // The worker may already have stopped.
         let _ = self.stop.send(true);
         if let Some(task) = self.task.take() {
             task.abort();
@@ -189,6 +190,7 @@ impl HostNet for TokioHostNet {
         let tx = self.dns_tx.clone();
         tokio::task::spawn_blocking(move || {
             let result = machine_net::lookup_ipv4(&name);
+            // A closed channel means the receiver has gone.
             let _ = tx.send((id, result));
         });
     }

@@ -393,7 +393,7 @@ mod wasm_api {
         }
 
         async fn delete(&self, key: &str) -> Result<(), BucketError> {
-            let _ = await_promise(self.bridge.delete(key)).await?;
+            await_promise(self.bridge.delete(key)).await?;
             Ok(())
         }
 
@@ -405,7 +405,7 @@ mod wasm_api {
             for (i, key) in keys.iter().enumerate() {
                 arr.set(i as u32, JsValue::from_str(key));
             }
-            let _ = await_promise(self.bridge.delete_batch(arr)).await?;
+            await_promise(self.bridge.delete_batch(arr)).await?;
             Ok(())
         }
 
@@ -420,6 +420,7 @@ mod wasm_api {
             let ms = (100u32 << shift).min(5_000);
             // Backoff sleep failure is non-fatal; retry proceeds immediately if JS timer fails.
             if let Ok(promise) = self.bridge.sleep(ms) {
+                // The promise only yields to the event loop.
                 let _ = JsFuture::from(promise).await;
             }
         }
@@ -621,5 +622,19 @@ mod wasm_api {
             None => (false, None, None),
         };
         to_json(&LiveCellResult { cell: cell.to_string(), live, origin_parent, origin_at })
+    }
+}
+
+#[test]
+fn malformed_collection_arguments_cannot_select_a_partial_tenant_set() {
+    let tenant = base32_id::Short(u64::MAX).to_string();
+    let valid = format!(r#"["{tenant}", "{tenant}"]"#);
+    assert_eq!(parse_shredded(&valid).unwrap(), BTreeSet::from([u64::MAX]));
+    for bad in ["?", "!", " ", "xxxxxxxxxxxxxxxxxxxxxxxxxx"] {
+        assert!(parse_shredded(&format!(r#"["{tenant}", "{bad}"]"#)).is_err());
+    }
+    assert_eq!(parse_holder(&u64::MAX.to_string()).unwrap(), u64::MAX);
+    for invalid in ["0", "-1", "18446744073709551616"] {
+        assert!(parse_holder(invalid).is_err());
     }
 }

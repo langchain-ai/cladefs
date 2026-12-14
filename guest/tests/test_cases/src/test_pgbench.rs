@@ -1100,7 +1100,7 @@ mod guest {
             if role == "base" {
                 if fs == "xfs" {
                     let status = Command::new("mkfs.xfs")
-                        .args(["-q", "-f", "-b", "size=4096", "-m", "reflink=0", &device])
+                        .args(["-q", "-f", "-b", "size=4096", &device])
                         .status();
                     assert!(status.expect("mkfs.xfs").success(), "mkfs.xfs {device}");
                 } else {

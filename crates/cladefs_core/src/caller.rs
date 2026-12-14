@@ -23,6 +23,15 @@ tokio::task_local! {
     static GONE: Option<Shared<oneshot::Receiver<()>>>;
 }
 
+/// Both spawn paths exercise early disconnects while still observing the
+/// detached task's result, including control calls on the daemon runtime.
+fn disconnect() -> (Option<oneshot::Sender<()>>, oneshot::Receiver<()>) {
+    let (waits, gone) = oneshot::channel();
+    let waits =
+        (!bucket_cell::buggify_fault!("caller::detached_disconnect", 0.05)).then_some(waits);
+    (waits, gone)
+}
+
 /// Runs `work`, a call's, to its end, in a task of its own, its caller's giving up, which drops
 /// what this returns, stopping nothing but what waits for [`gone`]: `Err` if the task ended
 /// otherwise than by finishing `work`, as when the runtime shuts down; a panic of `work` is this
@@ -33,7 +42,7 @@ where
     F::Output: Send + 'static,
 {
     // Held by what awaits the answer: dropped with it, which `gone` hears.
-    let (waits, gone) = oneshot::channel::<()>();
+    let (waits, gone) = disconnect();
     let task = tokio::spawn(GONE.scope(Some(gone.shared()), work));
     async move {
         let answered = task.await;
@@ -59,7 +68,7 @@ where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
-    let (waits, gone) = oneshot::channel::<()>();
+    let (waits, gone) = disconnect();
     let task = runtime.spawn(GONE.scope(Some(gone.shared()), work));
     async move {
         let answered = task.await;
@@ -84,6 +93,7 @@ pub fn finish_to_end<F: Future>(work: F) -> impl Future<Output = F::Output> {
 /// Captures the current task's caller-cancellation scope synchronously and applies it to `work` so
 /// a spawned subtask still observes [`gone`] / [`until_gone`] / [`cancelled`] (board 15620).
 pub fn inherit<F: Future>(work: F) -> impl Future<Output = F::Output> {
+    // Outside a caller scope there is no cancellation to observe.
     let scope = GONE.try_with(Clone::clone).ok().flatten();
     GONE.scope(scope, work)
 }
@@ -96,9 +106,11 @@ pub struct Unfinished(String);
 /// Completes once the caller of the call this runs in gives up on its answer ([`detached`]); run
 /// in no call's task, as a VM process's requests, or inside [`finish_to_end`], never.
 pub async fn gone() {
+    // Outside a caller scope there is no cancellation to observe.
     match GONE.try_with(Clone::clone).ok().flatten() {
         // Its sender dropped, never sent on: what the answer's awaiter held.
         Some(gone) => {
+            // Sender dropped also means the caller is gone.
             let _ = gone.await;
         }
         // Outside an answer's task or inside `finish_to_end`: never gone.
@@ -111,6 +123,7 @@ pub async fn gone() {
 /// forwarding to tasks spawned on another runtime (such as the bucket uploader runtime, board
 /// 14867).
 pub fn cancelled() -> Option<futures::future::BoxFuture<'static, ()>> {
+    // Outside a caller scope there is no cancellation to observe.
     GONE.try_with(Clone::clone).ok().flatten().map(|gone| {
         async move {
             // Its sender dropped, never sent on: what the answer's awaiter held.

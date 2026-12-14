@@ -375,6 +375,7 @@ pub(super) async fn serve_control_with(
         });
     let shutdown = async {
         let mut rx = shutdown_daemon.control_shutdown.subscribe();
+        // Closing the channel also ends the wait.
         let _ = rx.wait_for(|&stop| stop).await;
     };
     let server =
@@ -512,7 +513,7 @@ pub(super) async fn serve_control_on(
 
 /// cladefs: a client of the API over `channel`, which takes answers as large as the daemon sends
 /// ([`MAX_MESSAGE_BYTES`], board 8581).
-fn client(channel: tonic::transport::Channel) -> CladefsdClient<tonic::transport::Channel> {
+pub fn client(channel: tonic::transport::Channel) -> CladefsdClient<tonic::transport::Channel> {
     CladefsdClient::new(channel).max_decoding_message_size(MAX_MESSAGE_BYTES)
 }
 
@@ -586,6 +587,7 @@ fn stats_response(
         incarnation: cladefs_core::ephemeral_host::host_on(&daemon.host)
             .map_or(0, |host| host.incarnation()),
         wal_id: daemon.wal_id().map(bucket_cell::layout::format_wal_uuid).unwrap_or_default(),
+        wal_ids: daemon.wal_ids().into_iter().map(bucket_cell::layout::format_wal_uuid).collect(),
     }
 }
 
@@ -893,10 +895,10 @@ async fn check_fsync_level(
             Ok(bucket_cell::layout::Fsync::Ordered)
         }
         Ok(FsyncLevel::Wal) => {
-            if !daemon.wal_explicit() {
+            if !daemon.has_wal() {
                 return Err(saying(
                     Errno::ENOTSUP,
-                    "FSYNC_LEVEL_WAL requires [wal].dir to be configured on this daemon".to_owned(),
+                    "FSYNC_LEVEL_WAL requires an open POSIX WAL on this daemon".to_owned(),
                 ));
             }
             check_wal_storage_gate(daemon, target, "FSYNC_LEVEL_WAL").await?;
@@ -1007,6 +1009,7 @@ fn stat_response(state: cells::CellState) -> StatCellResponse {
         disk_charged_bytes: state.disk.charged,
         disk_granted_bytes: state.disk.granted,
         wal_id,
+        logical_capacity: state.logical_capacity,
     }
 }
 
@@ -1040,6 +1043,18 @@ pub struct ServedMemory {
     handle: Option<std::thread::JoinHandle<Result<(), String>>>,
 }
 
+impl Drop for ServedMemory {
+    fn drop(&mut self) {
+        // The caller may have disappeared while the daemon task was opening
+        // the cell. Its unclaimed result must still interrupt accept. The
+        // listener owns unlink and the embedded cell tracks its own close.
+        #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+        if self.handle.is_some() {
+            self.cancel.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
 impl ServedMemory {
     /// Signals any still-pending `accept` on the original listener to cancel (leaving socket
     /// unlinking exclusively to the listener thread that created it), then joins the serving
@@ -1049,6 +1064,7 @@ impl ServedMemory {
         {
             self.cancel.store(true, std::sync::atomic::Ordering::Release);
             if let Some(handle) = self.handle.take() {
+                // Joining for teardown. A panicked worker has already stopped.
                 let _ = handle.join();
             }
         }
@@ -1059,6 +1075,7 @@ impl ServedMemory {
     pub fn join(&mut self) {
         #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
         if let Some(handle) = self.handle.take() {
+            // Joining for teardown. A panicked worker has already stopped.
             let _ = handle.join();
         }
     }
@@ -1129,7 +1146,10 @@ async fn serve_memory(
     cell_dir: &Path,
     served: MemoryServed,
 ) -> Result<ServeMemoryResponse, Errno> {
-    drop(serve_memory_handle(daemon, tenant, cell_dir, served).await?);
+    // A successful RPC hands ownership to the remote VM. It connects
+    // *after* this reply, so explicitly detach from the local drop guard.
+    let mut listener = serve_memory_handle(daemon, tenant, cell_dir, served).await?;
+    drop(listener.handle.take());
     Ok(ServeMemoryResponse {})
 }
 
@@ -1302,8 +1322,22 @@ async fn stage_for(
     daemon: &Daemon,
     tenant: u64,
 ) -> Result<(Arc<crate::disks::ManagedDisk>, PathBuf), Status> {
+    stage_for_cell(daemon, tenant, None).await
+}
+
+/// Like [`stage_for`], pinning placement to the disk whose POSIX WAL holds un-released entries
+/// for `target` when that disk accepts new cells (`Online` + `ReadWrite` + spare space; board
+/// 16996).
+async fn stage_for_cell(
+    daemon: &Daemon,
+    tenant: u64,
+    target: Option<cladefs_core::CellId>,
+) -> Result<(Arc<crate::disks::ManagedDisk>, PathBuf), Status> {
     let pool = Arc::clone(disk_pool_of(daemon)?);
-    let disk = pool.pick_disk().map_err(status)?;
+    let preferred_id = target
+        .and_then(|cell| daemon.wal_with_recovered(cell))
+        .and_then(|entry| entry.disk_id.as_deref());
+    let disk = pool.pick_disk_preferring(preferred_id).map_err(status)?;
     let disk_for_stage = Arc::clone(&disk);
     let staging =
         cells::blocking(move || crate::disks::DiskPool::staging_path(&disk_for_stage, tenant))
@@ -1591,8 +1625,19 @@ impl Daemon {
     }
 }
 
+/// Maximum number of cell grants accepted in a single `ServeVmCells` request (bounds untrusted
+/// input; machined attaches at most 1 root + 8 extra disks).
+#[cfg(not(madsim))]
+const MAX_VM_CELL_GRANTS: usize = 64;
+
+/// Server-side response stream for `Cladefsd.ServeVmCells`.
+type ServeVmCellsStream =
+    std::pin::Pin<Box<dyn futures::Stream<Item = Result<ServeVmCellsResponse, Status>> + Send>>;
+
 #[tonic::async_trait]
 impl Cladefsd for Control {
+    type ServeVmCellsStream = ServeVmCellsStream;
+
     async fn create_cell(
         &self,
         request: Request<CreateCellRequest>,
@@ -1687,7 +1732,7 @@ impl Cladefsd for Control {
             // publish the `UNMADE`-marked directory to `final_path` before opening so the taken
             // `OpenCell` stays parked in `daemon.table` (`Kept`) for zero-RTT `FUSE_LOOKUP` and
             // `FUSE_OPEN` adoption (board 16873).
-            let (disk, staging) = stage_for(&self.daemon, tenant).await?;
+            let (disk, staging) = stage_for_cell(&self.daemon, tenant, Some(target_id)).await?;
             #[cfg(not(madsim))]
             if kind == Kind::Disk {
                 let final_path = crate::disks::DiskPool::cell_path(&disk, target_id);
@@ -1739,7 +1784,7 @@ impl Cladefsd for Control {
                     return Err(cell_status(err));
                 }
             };
-            let _ = commit_staged(&self.daemon, disk, made, staging).await?;
+            commit_staged(&self.daemon, disk, made, staging).await?;
             return Ok(Response::new(CreateCellResponse { tenant: made.tenant, cell: made.id }));
         }
         if !ephemeral {
@@ -1779,7 +1824,7 @@ impl Cladefsd for Control {
                 return Err(cell_status(err));
             }
         };
-        let _ = commit_staged(&self.daemon, disk, made, staging).await?;
+        commit_staged(&self.daemon, disk, made, staging).await?;
         Ok(Response::new(CreateCellResponse { tenant: made.tenant, cell: made.id }))
     }
 
@@ -1934,6 +1979,7 @@ impl Cladefsd for Control {
             };
             pool.register_cell(forked, final_path);
             if warm == Some(true) {
+                // Speculative warming only. Demand reads report their own failures.
                 let _ = cells::warm_version(&self.daemon, of, version, explicit_tenant).await;
             }
             return Ok(Response::new(ForkCellResponse { tenant: forked.tenant, cell: forked.id }));
@@ -1941,8 +1987,7 @@ impl Cladefsd for Control {
         if version != 0 {
             // cladefs: made on the host, in its canonical directory, opened on the version's state
             // as the host holds it, sized and placed as asked, its fork's protocol in the background
-            // (board 16305, doc-33 "Cells made off the bucket path"): the call writes nothing to the
-            // bucket.
+            // (board 16305). The first reader publishes protection before the child can use it.
             let disk = pool.pick_disk().map_err(status)?;
             let of_version = (of, version, explicit_tenant);
             let into = (&disk, dest_tenant);
@@ -1957,6 +2002,7 @@ impl Cladefsd for Control {
             };
             pool.register_cell(forked, path);
             if warm == Some(true) {
+                // Speculative warming only. Demand reads report their own failures.
                 let _ = cells::warm_version(&self.daemon, of, version, explicit_tenant).await;
             }
             return Ok(Response::new(ForkCellResponse { tenant: forked.tenant, cell: forked.id }));
@@ -2275,7 +2321,10 @@ impl Cladefsd for Control {
             // the daemon has no incarnation to be.
             let own = cladefs_core::ephemeral_host::host_on(&self.daemon.host)
                 .is_ok_and(|host| host.incarnation() == incarnation);
-            if incarnation % 2 == 0 || own {
+            if incarnation % 2 == 0
+                || own
+                || self.daemon.versions.incarnation() == Some(incarnation)
+            {
                 log::warn!(
                     "cladefsd: decommissioning host {said}: refused, no host's to decommission"
                 );
@@ -2893,6 +2942,7 @@ impl Cladefsd for Control {
     ) -> Result<Response<ListDisksResponse>, Status> {
         use bucket_cell::host_disk::{DiskHealthState, DiskPlacement};
         let pool = Arc::clone(self.disk_pool()?);
+        let daemon = Arc::clone(&self.daemon);
         let disks = cells::blocking(move || {
             let mut out = Vec::with_capacity(pool.disks().len() + pool.degraded().len());
             for disk in pool.disks() {
@@ -2919,6 +2969,14 @@ impl Cladefsd for Control {
                     DiskPlacement::Drain => DiskPlacementMode::DiskPlacementDrain,
                     DiskPlacement::ReadOnly => DiskPlacementMode::DiskPlacementReadOnly,
                 } as i32;
+                let (wal_id, wal_used_bytes, wal_max_bytes) = match daemon.wal_for_disk(&disk.id) {
+                    Some(entry) => (
+                        bucket_cell::layout::format_wal_uuid(entry.wal.id()),
+                        entry.wal.allocated_bytes(),
+                        entry.wal.max_bytes().unwrap_or(0),
+                    ),
+                    None => (String::new(), 0, 0),
+                };
                 out.push(DiskInfo {
                     id: disk.id.clone(),
                     device,
@@ -2936,6 +2994,9 @@ impl Cladefsd for Control {
                     spare_bytes: disk.spare(),
                     under_pressure: hd.under_pressure(),
                     dirty_budget_bytes: disk.dirty_budget().unwrap_or(0),
+                    wal_id,
+                    wal_used_bytes,
+                    wal_max_bytes,
                 });
             }
             for degraded in pool.degraded() {
@@ -2961,6 +3022,9 @@ impl Cladefsd for Control {
                     spare_bytes: 0,
                     under_pressure: false,
                     dirty_budget_bytes: degraded.policy.dirty_budget.unwrap_or(0),
+                    wal_id: String::new(),
+                    wal_used_bytes: 0,
+                    wal_max_bytes: 0,
                 });
             }
             Ok(out)
@@ -3026,6 +3090,78 @@ impl Cladefsd for Control {
         };
         let pool = self.disk_pool()?;
         reply(pool.update_governance(&id, update).map(|()| SetDiskGovernanceResponse {}))
+    }
+
+    #[cfg(not(madsim))]
+    async fn serve_vm_cells(
+        &self,
+        request: Request<tonic::Streaming<ServeVmCellsRequest>>,
+    ) -> Result<Response<Self::ServeVmCellsStream>, Status> {
+        use std::path::Component;
+        let mut inbound = request.into_inner();
+        let Some(first) = inbound.message().await? else {
+            return Err(status(Errno::EINVAL));
+        };
+        let ServeVmCellsRequest { cells, socket, uid, gid, peer_pid } = first;
+        if cells.is_empty() || cells.len() > MAX_VM_CELL_GRANTS {
+            return Err(status(Errno::EINVAL));
+        }
+        if peer_pid == Some(0) {
+            return Err(status(Errno::EINVAL));
+        }
+        let socket_path = input_path(socket)?;
+        if !socket_path.is_absolute()
+            || socket_path.file_name().is_none()
+            || socket_path.components().any(|c| matches!(c, Component::ParentDir))
+        {
+            return Err(status(Errno::EINVAL));
+        }
+        let grants: Vec<crate::VmCellGrant> = cells
+            .into_iter()
+            .map(|g| crate::VmCellGrant {
+                cell: cladefs_core::CellId { tenant: g.tenant, id: g.cell },
+                read_only: g.read_only,
+            })
+            .collect();
+        let guard = self
+            .daemon
+            .serve_vm_socket_for_cells(grants, socket_path, uid, gid, peer_pid)
+            .await
+            .map_err(status)?;
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        // Channel has capacity 2 and `rx` is still alive, so sending the ready marker cannot fail.
+        let _ = tx.send(Ok(ServeVmCellsResponse {})).await;
+        let daemon = Arc::clone(&self.daemon);
+        // Track cleanup BEFORE spawning so `drain_daemon`'s `cleanup_work.done()` cannot race
+        // ahead of the keeper task waking up to stop the listener and unlink the socket.
+        let cleanup = self.daemon.cleanup_work.track();
+        self.daemon.runtime().spawn(async move {
+            let _cleanup = cleanup;
+            let mut draining = daemon.draining.subscribe();
+            let extra_msg = tokio::select! {
+                biased;
+                _ = draining.wait_for(|d| *d) => false,
+                msg = inbound.message() => matches!(msg, Ok(Some(_))),
+                _ = tx.closed() => false,
+            };
+            // cladefs: outside the simulation (`#[cfg(not(madsim))]`): stop the real host Unix
+            // socket listener and unlink the socket path off Tokio workers before response EOF.
+            let _ = tokio::task::spawn_blocking(move || drop(guard)).await;
+            if extra_msg {
+                // Best-effort protocol error if the caller is still listening on the response stream.
+                let _ = tx.send(Err(status(Errno::EINVAL))).await;
+            }
+            drop(tx);
+        });
+        Ok(Response::new(Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx))))
+    }
+
+    #[cfg(madsim)]
+    async fn serve_vm_cells(
+        &self,
+        _request: Request<tonic::Streaming<ServeVmCellsRequest>>,
+    ) -> Result<Response<Self::ServeVmCellsStream>, Status> {
+        Err(status(Errno::ENOTSUP))
     }
 }
 

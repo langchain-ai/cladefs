@@ -18,7 +18,9 @@
 //!    its version, boots a Firecracker VM on `/dev/vext0` inside a 512 MiB DAX window, runs
 //!    `xfs_repair -n`, mounts `-o dax=always`, verifies permissions (including sticky/setuid),
 //!    uid/gid, mtimes, symlinks, devices, FIFO, `user.origin` xattr, whiteouts, opaque dir,
-//!    file contents, DAX, writes on the fork, and post-write `xfs_repair -n`.
+//!    file contents, DAX, `FICLONE` reflinks + CoW overwrites (full-page, sub-page copy-around,
+//!    tail-page, `mmap(MAP_SHARED)` CoW fault, and `FALLOC_FL_UNSHARE_RANGE`) + `fsync` +
+//!    post-write `xfs_repair -n` + persistence across remount.
 
 use macros::{guest, host};
 
@@ -213,10 +215,67 @@ mod guest {
     use nix::libc;
     use std::ffi::CString;
     use std::fs;
-    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::{FileExt as _, FileTypeExt as _, MetadataExt as _};
 
     const DEVICE: &str = "/dev/vext0";
     const MNT: &str = "/mnt/disk";
+    const FICLONE: u64 = 0x4004_9409;
+    const FS_IOC_FIEMAP: u64 = 0xC020_660B;
+    const FIEMAP_EXTENT_SHARED: u32 = 0x2000;
+    const FALLOC_FL_UNSHARE_RANGE: libc::c_int = 0x40;
+
+    fn ficlone(src_path: &str, dst_path: &str) {
+        let src = fs::File::open(src_path).unwrap();
+        let dst = fs::File::create(dst_path).unwrap();
+        // SAFETY: `dst` and `src` are valid open file descriptors on the same XFS mount.
+        let ret = unsafe { libc::ioctl(dst.as_raw_fd(), FICLONE as _, src.as_raw_fd()) };
+        assert_eq!(ret, 0, "FICLONE {src_path} -> {dst_path}: {}", std::io::Error::last_os_error());
+    }
+
+    fn has_shared_extents(file_path: &str) -> bool {
+        #[repr(C)]
+        struct Fiemap {
+            fm_start: u64,
+            fm_length: u64,
+            fm_flags: u32,
+            fm_mapped_extents: u32,
+            fm_extent_count: u32,
+            fm_reserved: u32,
+        }
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct FiemapExtent {
+            fe_logical: u64,
+            fe_physical: u64,
+            fe_length: u64,
+            fe_reserved64: [u64; 2],
+            fe_flags: u32,
+            fe_reserved: [u32; 3],
+        }
+        const MAX_EXTS: usize = 64;
+        let hdr_size = std::mem::size_of::<Fiemap>();
+        let ext_size = std::mem::size_of::<FiemapExtent>();
+        let mut buf = vec![0u64; (hdr_size + MAX_EXTS * ext_size).div_ceil(8)];
+        let file = fs::File::open(file_path).unwrap();
+        let hdr_ptr = buf.as_mut_ptr().cast::<Fiemap>();
+        // SAFETY: `buf` is 8-byte aligned and sized for `Fiemap` + `MAX_EXTS` extents.
+        unsafe {
+            hdr_ptr.write(Fiemap {
+                fm_start: 0,
+                fm_length: u64::MAX,
+                fm_flags: 0,
+                fm_mapped_extents: 0,
+                fm_extent_count: MAX_EXTS as u32,
+                fm_reserved: 0,
+            });
+            let ret = libc::ioctl(file.as_raw_fd(), FS_IOC_FIEMAP as _, hdr_ptr);
+            assert_eq!(ret, 0, "FS_IOC_FIEMAP {file_path}: {}", std::io::Error::last_os_error());
+            let mapped = ((*hdr_ptr).fm_mapped_extents as usize).min(MAX_EXTS);
+            let exts = buf.as_ptr().cast::<u8>().add(hdr_size).cast::<FiemapExtent>();
+            (0..mapped).any(|i| ((*exts.add(i)).fe_flags & FIEMAP_EXTENT_SHARED) != 0)
+        }
+    }
 
     fn run(program: &str, args: &[&str]) {
         let status = std::process::Command::new(program)
@@ -365,10 +424,105 @@ mod guest {
             // Guest writes to the forked disk persist across unmount/fsck/remount.
             fs::write(path(WRITTEN), b"the fork's own").unwrap();
             assert!(is_dax(&path(WRITTEN)), "written file must be DAX");
+
+            // On XFS (default `reflink=1` + `-o dax=always`), verify `FICLONE` block sharing,
+            // CoW overwrites across full-page pwrite, sub-page copy-around, tail-page pwrite,
+            // `mmap(MAP_SHARED)` CoW faults, and `FALLOC_FL_UNSHARE_RANGE`, plus persistence.
+            let mut expected_cow = Vec::new();
+            if self.fs == DiskFsKind::Xfs {
+                let src = path("data/large");
+                let cow = path("clone-cow");
+                let unshared = path("clone-unshare");
+                ficlone(&src, &cow);
+                ficlone(&src, &unshared);
+                assert!(is_dax(&cow), "reflink clone-cow must be DAX");
+                assert!(is_dax(&unshared), "reflink clone-unshare must be DAX");
+                assert!(has_shared_extents(&cow), "clone-cow must share extents after FICLONE");
+                assert!(
+                    has_shared_extents(&unshared),
+                    "clone-unshare must share extents after FICLONE"
+                );
+
+                expected_cow = large();
+                let cow_file = fs::OpenOptions::new().read(true).write(true).open(&cow).unwrap();
+                // 1. Full-page CoW overwrite at offset 0.
+                let page0 = vec![0xA1u8; 4096];
+                cow_file.write_all_at(&page0, 0).unwrap();
+                expected_cow[0..4096].copy_from_slice(&page0);
+                // 2. Sub-page unaligned CoW overwrite (exercises `dax_iomap_copy_around`).
+                let unaligned_off = 4096 + 137;
+                let unaligned_patch = vec![0xB2u8; 500];
+                cow_file.write_all_at(&unaligned_patch, unaligned_off as u64).unwrap();
+                expected_cow[unaligned_off..unaligned_off + unaligned_patch.len()]
+                    .copy_from_slice(&unaligned_patch);
+                // 3. `mmap(MAP_SHARED)` CoW write fault + `msync` on page 2.
+                let mmap_off = 8192usize;
+                let mmap_len = 4096usize;
+                {
+                    let mut mapping =
+                        crate::guest_dax::SharedMapping::new(&cow_file, mmap_off, mmap_len);
+                    mapping.write(0, &[0xC3; 4096]);
+                    mapping.sync();
+                }
+                expected_cow[mmap_off..mmap_off + mmap_len].fill(0xC3);
+                // 4. Tail-page CoW overwrite across the non-page-aligned EOF.
+                let tail_off = 3 << 20;
+                let tail_patch = vec![0xD4u8; expected_cow.len() - tail_off];
+                cow_file.write_all_at(&tail_patch, tail_off as u64).unwrap();
+                expected_cow[tail_off..].copy_from_slice(&tail_patch);
+                cow_file.sync_all().unwrap();
+
+                // 5. Explicit `FALLOC_FL_UNSHARE_RANGE` (exercises `dax_unshare_iter`).
+                let unshare_file =
+                    fs::OpenOptions::new().read(true).write(true).open(&unshared).unwrap();
+                // SAFETY: valid open R/W fd on DAX XFS.
+                let ret = unsafe {
+                    libc::fallocate(
+                        unshare_file.as_raw_fd(),
+                        FALLOC_FL_UNSHARE_RANGE,
+                        0,
+                        expected_cow.len() as libc::off_t,
+                    )
+                };
+                assert_eq!(
+                    ret,
+                    0,
+                    "fallocate(FALLOC_FL_UNSHARE_RANGE): {}",
+                    std::io::Error::last_os_error()
+                );
+                unshare_file.sync_all().unwrap();
+                assert!(
+                    !has_shared_extents(&unshared),
+                    "clone-unshare must have no shared extents after FALLOC_FL_UNSHARE_RANGE"
+                );
+            }
+
             umount();
             fsck(self.fs);
             mount(self.fs);
             assert_eq!(fs::read(path(WRITTEN)).unwrap(), b"the fork's own");
+            if self.fs == DiskFsKind::Xfs {
+                assert_eq!(
+                    fs::read(path("data/large")).unwrap(),
+                    large(),
+                    "original imported file must stay intact after clone CoW writes"
+                );
+                assert_eq!(
+                    fs::read(path("clone-cow")).unwrap(),
+                    expected_cow,
+                    "CoW overwrites on reflinked DAX file must persist across remount"
+                );
+                assert!(is_dax(&path("clone-cow")), "clone-cow must remain DAX after remount");
+                assert_eq!(
+                    fs::read(path("clone-unshare")).unwrap(),
+                    large(),
+                    "unshared clone must retain original bytes across remount"
+                );
+                assert!(
+                    !has_shared_extents(&path("clone-unshare")),
+                    "clone-unshare must stay unshared after remount"
+                );
+            }
             umount();
             println!("OK");
         }

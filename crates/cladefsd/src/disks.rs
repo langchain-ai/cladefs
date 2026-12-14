@@ -27,8 +27,6 @@ pub(crate) struct ManagedDisk {
     pub id: String,
     /// `<root>/cells` where cell directories live as `<TENANT_PADDED>/<CELL_PADDED>`.
     pub cells_dir: PathBuf,
-    /// `<root>/part-cache` shard directory on the same filesystem (`st_dev`) as `cells_dir`.
-    pub part_cache_dir: PathBuf,
     /// Per-filesystem [`HostDisk`] carrying live accounting, allowance, caps, and health.
     pub host_disk: Arc<HostDisk>,
     /// Per-entry policy copy so virtual multi-disk setups sharing one test filesystem still track
@@ -88,7 +86,9 @@ impl ManagedDisk {
             Some(cap) => allowance.min(cap),
             None => allowance,
         };
-        effective.saturating_sub(self.host_disk.cells.charged())
+        effective
+            .saturating_sub(self.host_disk.cells.charged())
+            .saturating_sub(self.host_disk.wal.get())
     }
 }
 
@@ -126,7 +126,7 @@ impl CommitStagedError {
 }
 
 /// RAII guard reserving a caller-named [`CellId`] across concurrent `CreateCell(cell != 0)` calls
-/// so retries cannot race on `find_cell`, `removed_if_unmade_on`, or `pick_disk` across disks.
+/// so retries cannot race on `find_cell`, `removed_if_unmade_marked_on`, or `pick_disk` across disks.
 pub(crate) struct CellReservation {
     pool: Arc<DiskPool>,
     cell: CellId,
@@ -258,8 +258,8 @@ impl DiskPool {
                             );
                         }
                     }
-                    part_cache_dirs.push(part_cache_dir.clone());
-                    raw_disks.push((id, cells_dir, part_cache_dir, host_disk, policy, owned));
+                    part_cache_dirs.push(part_cache_dir);
+                    raw_disks.push((id, cells_dir, host_disk, policy, owned));
                 }
                 Err((true, msg)) if multi => {
                     log::warn!(
@@ -277,7 +277,7 @@ impl DiskPool {
         }
         let mut disks = Vec::with_capacity(raw_disks.len());
         let mut shared_devs: HashSet<u64> = HashSet::new();
-        for (id, cells_dir, part_cache_dir, host_disk, policy, owned) in raw_disks {
+        for (id, cells_dir, host_disk, policy, owned) in raw_disks {
             let shared_fs =
                 host_disk.dev().is_some_and(|dev| dev_counts.get(&dev).copied().unwrap_or(0) > 1);
             if !shared_fs {
@@ -288,7 +288,6 @@ impl DiskPool {
             disks.push(Arc::new(ManagedDisk {
                 id,
                 cells_dir,
-                part_cache_dir,
                 host_disk,
                 policy: Mutex::new(policy),
                 shared_fs,
@@ -325,6 +324,7 @@ impl DiskPool {
                 cache_cap: None,
                 dirty_budget: None,
                 placement: cladefs_core::config::PlacementSpec::ReadWrite,
+                wal_dir: None,
             })
             .collect();
         Self::open(host, &entries, &DiskDefaultsConfig::default(), false)
@@ -444,6 +444,47 @@ impl DiskPool {
         best_healthy.or(best_pressured).map(|(_, d)| Arc::clone(d)).ok_or(Errno::ENOSPC)
     }
 
+    /// Picks `preferred_id` if it is online, `ReadWrite` ([`ManagedDisk::accepts_new_cells`]),
+    /// and has spare bytes; otherwise falls back to [`Self::pick_disk`].
+    pub(crate) fn pick_disk_preferring(
+        &self,
+        preferred_id: Option<&str>,
+    ) -> Result<Arc<ManagedDisk>, Errno> {
+        if let Some(disk) = preferred_id
+            .and_then(|id| self.by_id(id))
+            .filter(|d| d.accepts_new_cells() && d.spare() > 0)
+        {
+            return Ok(disk);
+        }
+        self.pick_disk()
+    }
+
+    /// Picks a scratch disk for a temporary WAL drainer staging directory (immediately deleted
+    /// after draining to cold storage): prefers [`Self::pick_disk_preferring`], falling back to
+    /// any online non-`ReadOnly` disk with spare space if every disk on the host is in `Drain`.
+    pub(crate) fn pick_disk_for_drain(
+        &self,
+        preferred_id: Option<&str>,
+    ) -> Result<Arc<ManagedDisk>, Errno> {
+        if let Ok(disk) = self.pick_disk_preferring(preferred_id) {
+            return Ok(disk);
+        }
+        let drain_ok = |d: &Arc<ManagedDisk>| {
+            d.host_disk.health() == bucket_cell::host_disk::DiskHealthState::Online
+                && d.placement() != DiskPlacement::ReadOnly
+                && d.spare() > 0
+        };
+        if let Some(disk) = preferred_id.and_then(|id| self.by_id(id)).filter(drain_ok) {
+            return Ok(disk);
+        }
+        self.disks
+            .iter()
+            .filter(|d| drain_ok(d))
+            .max_by_key(|d| d.spare())
+            .cloned()
+            .ok_or(Errno::ENOSPC)
+    }
+
     /// Canonical path where `cell` lives on `disk`: `<disk.cells_dir>/<TENANT_PADDED>/<CELL_PADDED>`.
     pub(crate) fn cell_path(disk: &ManagedDisk, cell: CellId) -> PathBuf {
         disk.cells_dir
@@ -521,7 +562,7 @@ impl DiskPool {
     }
 
     /// Reserves a caller-named `cell` against concurrent `CreateCell(cell != 0)` calls so retries
-    /// receive `EEXIST` instead of racing on `find_cell`, `removed_if_unmade_on`, or `pick_disk`.
+    /// receive `EEXIST` instead of racing on `find_cell`, `removed_if_unmade_marked_on`, or `pick_disk`.
     pub(crate) fn reserve_cell(self: &Arc<Self>, cell: CellId) -> Result<CellReservation, Errno> {
         let mut inflight = self.inflight.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if !inflight.insert(cell) {

@@ -4509,6 +4509,26 @@ impl<D: Dir> LocalCell<D> {
         out
     }
 
+    /// Estimates the worst-case serialized POSIX WAL bytes required to persist captured commits
+    /// with `after_epoch < epoch <= through` (for pre-append WAL budget reservation, board 17272).
+    pub(crate) fn estimate_wal_capture_bytes(&self, after_epoch: u64, through: u64) -> u64 {
+        let q = self.wal_captures.lock().unwrap();
+        let mut total: u64 = 0;
+        for cap in q.iter() {
+            if cap.epoch <= after_epoch {
+                continue;
+            }
+            if cap.epoch > through {
+                break;
+            }
+            let est = Self::wal_capture_estimated_bytes(cap) as u64;
+            // Account for per-chunk encryption overhead + sector alignment rounding.
+            let padded = est.saturating_add(4096);
+            total = total.saturating_add(padded);
+        }
+        total
+    }
+
     /// Discards captured commits already confirmed durable in the POSIX WAL or cold object storage.
     pub(crate) fn discard_wal_captures_through(&self, through: u64) {
         let mut q = self.wal_captures.lock().unwrap();

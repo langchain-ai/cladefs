@@ -455,6 +455,7 @@ impl State {
         let (uid, gid) = daemon_owner();
         let mounted = Mounted {
             fsync: config.fsync,
+            // FUSE is mounted by real hosts outside the simulation.
             at: std::time::SystemTime::now(),
             owner: (config.uid.unwrap_or(uid), config.gid.unwrap_or(gid)),
             mode,

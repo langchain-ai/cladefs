@@ -573,3 +573,41 @@ pub(super) fn peer_identity(pidfd: &Arc<OwnedFd>) -> std::io::Result<PeerIdentit
     };
     Ok(PeerIdentity { key, pidfd: held })
 }
+
+#[cfg(all(test, target_os = "linux", not(madsim)))]
+impl Windows {
+    /// Register this process's pmem window for a guest stream test. Only attachment and
+    /// detachment need a memory backend when the guest never touches the disk's pages.
+    pub(crate) fn test_disk(
+        self: &Arc<Self>,
+        device: &str,
+        size: u64,
+    ) -> std::thread::JoinHandle<()> {
+        let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let identity = super::peer::Peer::of(&socket).unwrap().identity().unwrap();
+        let (send, requests) = mpsc::channel();
+        let window = Window::new(
+            HashMap::from([(device.to_owned(), size)]),
+            send,
+            Default::default(),
+            Arc::new(Bell::new().unwrap()),
+        );
+        let registered = self.register(identity, window).unwrap().unwrap();
+        std::thread::spawn(move || {
+            let attach = requests.recv().unwrap();
+            assert!(matches!(attach.change, Change::Disk { .. }));
+            attach.answer.send(Ok(size)).unwrap();
+            while let Ok(req) = requests.recv() {
+                match req.change {
+                    Change::Commit { .. } => req.answer.send(Ok(0)).unwrap(),
+                    Change::DetachDisk => {
+                        req.answer.send(Ok(0)).unwrap();
+                        break;
+                    }
+                    _ => panic!("unexpected change on test_disk"),
+                }
+            }
+            drop(registered);
+        })
+    }
+}

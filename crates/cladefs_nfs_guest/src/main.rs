@@ -36,12 +36,14 @@ fn main() {
             "--port" => {
                 port = args
                     .next()
+                    // Invalid numeric input follows the same path as an omitted option.
                     .and_then(|s| s.parse().ok())
                     .unwrap_or_else(|| usage("invalid --port PORT"));
             }
             "--threads" => {
                 threads = args
                     .next()
+                    // Invalid numeric input follows the same path as an omitted option.
                     .and_then(|s| s.parse().ok())
                     .unwrap_or_else(|| usage("invalid --threads N"));
             }
@@ -86,6 +88,7 @@ fn install_signal_handlers(stop: std::sync::Arc<std::sync::atomic::AtomicBool>) 
     use std::sync::atomic::{AtomicBool, Ordering};
 
     static STOP_FLAG: OnceLock<std::sync::Arc<AtomicBool>> = OnceLock::new();
+    // The first signal handler owns the stop flag.
     let _ = STOP_FLAG.set(stop);
 
     extern "C" fn on_signal(_sig: libc::c_int) {

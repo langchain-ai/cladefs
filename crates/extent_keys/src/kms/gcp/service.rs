@@ -55,6 +55,7 @@ fn keys_wrap_unwrap_and_bind_their_tenant() {
         let dir = tempfile::tempdir().unwrap();
         let overrides = dir.path().join("keys");
         let foreign = "projects/cloud-samples-data/locations/global/keyRings/r/cryptoKeys/k";
+        // Test credentials live outside the simulation.
         std::fs::write(&overrides, format!("11 fxdax-test-1\nbeef {foreign}\n")).unwrap();
         let kms = kms_of(&admin, Some(&overrides));
         let key = Secret::random();

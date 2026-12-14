@@ -88,12 +88,32 @@ pub enum Open {
 /// cladefs: a lazy open's first state ([`Open::Lazy`]): its PUT, begun at the open, and whether a
 /// GET of the record sent after it returned found the claim still.
 struct First {
-    put: futures::future::Shared<futures::future::BoxFuture<'static, Result<(), Error>>>,
+    /// Retained handle to the shared first-state PUT future. Cleared once counted, stopped, or
+    /// abandoned ([`Writer::abandon_first`]) so a cancelled caller never leaves a partially-polled
+    /// `states::create` future (and any `ObjectBucket` `Turns` slot it acquired) pinned in memory
+    /// while the `Writer` stays alive.
+    put: std::sync::Mutex<
+        Option<futures::future::Shared<futures::future::BoxFuture<'static, Result<(), Error>>>>,
+    >,
     counted: std::sync::atomic::AtomicBool,
     /// The versions its claim found named, by the newest state, with no take mid-way:
     /// acknowledged, unlike those its take's walk found cut past that state's end, until the first
     /// state counts.
     named: Vec<layout::Version>,
+}
+
+impl First {
+    fn put(
+        &self,
+    ) -> Option<futures::future::Shared<futures::future::BoxFuture<'static, Result<(), Error>>>>
+    {
+        self.put.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    fn clear_put(&self) {
+        let dropped = self.put.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        drop(dropped);
+    }
 }
 
 /// cladefs: a state of a writer's, as [`Writer::write_state`] builds it: the head it names and
@@ -574,7 +594,11 @@ impl<B: Bucket> Writer<B> {
         let put =
             futures::FutureExt::shared(Box::pin(put) as futures::future::BoxFuture<'static, _>);
         self.landed_state(&mut held, prepared, n)?;
-        Ok(First { put, counted: std::sync::atomic::AtomicBool::new(false), named })
+        Ok(First {
+            put: std::sync::Mutex::new(Some(put)),
+            counted: std::sync::atomic::AtomicBool::new(false),
+            named,
+        })
     }
 
     /// cladefs: whether its taking counts: opened eagerly, or its lazy open's first state counted
@@ -591,6 +615,29 @@ impl<B: Bucket> Writer<B> {
         (!first.counted.load(std::sync::atomic::Ordering::Acquire)).then_some(first)
     }
 
+    /// Drops the retained handle to a lazy open's first-state PUT future when the writer's caller
+    /// stops or abandons uploading, so a cancelled background settle cannot keep a partially-polled
+    /// `states::create` future (or an `ObjectBucket` `Turns` slot it acquired) alive for the
+    /// remaining lifetime of this `Writer`.
+    pub fn abandon_first(&self) {
+        if let Some(first) = &self.first {
+            first.clear_put();
+        }
+    }
+
+    async fn await_first(&self, first: &First) -> Result<(), Error> {
+        let Some(put) = first.put() else {
+            if first.counted.load(std::sync::atomic::Ordering::Acquire) {
+                return Ok(());
+            }
+            if let Some(error) = self.inner().stopped.clone() {
+                return Err(error);
+            }
+            return Err(self.stop(Error::Fenced));
+        };
+        put.await.map_err(|error| self.stop(error))
+    }
+
     /// cladefs: counts its lazy open's first state ([`Open::Lazy`], doc-33 Take step 5): its PUT
     /// awaited, then a GET of the record, which must find the claim still; a writer taken over
     /// stops, having acknowledged nothing. What a writer with nothing to commit counts it by, its
@@ -601,8 +648,9 @@ impl<B: Bucket> Writer<B> {
         if let Some(error) = &self.inner().stopped {
             return Err(error.clone());
         }
-        if let Err(error) = first.put.clone().await {
-            return Err(self.stop(error));
+        self.await_first(first).await?;
+        if first.counted.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(());
         }
         if let Err(error) = states::count(&*self.bucket, self.cell, (self.epoch, self.holder)).await
         {
@@ -615,11 +663,14 @@ impl<B: Bucket> Writer<B> {
     /// meanwhile, another of its GETs finding it taken over, whose answer then came first (review
     /// 739; specs/bucket's `Ready` where a GET's answer applies). Under the lock that stops it.
     fn count_first(&self, first: &First) -> Result<(), Error> {
-        let inner = self.inner();
-        if let Some(error) = &inner.stopped {
-            return Err(error.clone());
+        {
+            let inner = self.inner();
+            if let Some(error) = &inner.stopped {
+                return Err(error.clone());
+            }
+            first.counted.store(true, std::sync::atomic::Ordering::Release);
         }
-        first.counted.store(true, std::sync::atomic::Ordering::Release);
+        first.clear_put();
         Ok(())
     }
 
@@ -886,14 +937,18 @@ impl<B: Bucket> Writer<B> {
     }
 
     fn stop(&self, error: Error) -> Error {
-        let mut inner = self.inner();
-        // Release any retained framed segment bodies immediately so a failed writer never holds
-        // uncharged upload payloads in memory after its budget slot is dropped (board 15048,
-        // review 241 finding 1253).
-        for pending in inner.pending.values_mut() {
-            pending.objects = None;
-        }
-        inner.stopped.get_or_insert(error).clone()
+        let stopped = {
+            let mut inner = self.inner();
+            // Release any retained framed segment bodies immediately so a failed writer never holds
+            // uncharged upload payloads in memory after its budget slot is dropped (board 15048,
+            // review 241 finding 1253).
+            for pending in inner.pending.values_mut() {
+                pending.objects = None;
+            }
+            inner.stopped.get_or_insert(error).clone()
+        };
+        self.abandon_first();
+        stopped
     }
 
     /// Takes a segment, `objects`, as the next to upload ([`Writer::upload`]): one a cell closed,
@@ -1352,10 +1407,8 @@ impl<B: Bucket> Writer<B> {
             drop(_in_flight);
             drop(held);
         }
-        if let Some(first) = first
-            && let Err(error) = first.put.clone().await
-        {
-            return Err(self.stop(error));
+        if let Some(first) = first {
+            self.await_first(first).await?;
         }
         if let Err(error) = states::count(&*self.bucket, self.cell, (self.epoch, self.holder)).await
         {
@@ -1383,8 +1436,11 @@ impl<B: Bucket> Writer<B> {
             let mut inner = self.inner();
             let before = inner.state.through;
             self.retire_locked(&mut inner, through)?;
+            let enforce = rules().versions_acked;
             let fresh = cuts.into_iter().filter(|(at, _)| before.is_none_or(|done| *at > done));
-            let fresh: Vec<_> = fresh.filter(|(at, _)| *at <= through).collect();
+            // Without `versions_acked` (board 17030), retain cuts past `through` so layout-39
+            // state writes exercise the same premature-version bug class as v38 head swaps.
+            let fresh: Vec<_> = fresh.filter(|(at, _)| !enforce || *at <= through).collect();
             inner.cuts.extend(fresh);
             // Periodic `STATE_EVERY` state writes run asynchronously off the acknowledgement
             // reply path (`Writer::periodic_state_due` / `Writer::write_periodic_state`, board
@@ -1457,8 +1513,10 @@ impl<B: Bucket> Writer<B> {
             return Err(error.clone());
         }
         let before = inner.state.through;
-        let fresh_cuts =
-            cuts.iter().any(|(at, _)| *at <= through && before.is_none_or(|done| *at > done));
+        let enforce = rules().versions_acked;
+        let fresh_cuts = cuts
+            .iter()
+            .any(|(at, _)| (!enforce || *at <= through) && before.is_none_or(|done| *at > done));
         Ok(!inner.cuts.is_empty()
             || fresh_cuts
             || (!inner.in_flight_state && inner.uncounted_pub.is_some()))
@@ -1577,17 +1635,17 @@ impl<B: Bucket> Writer<B> {
                 next = next.holding(self.epoch, through.saturating_add(1));
             }
             let end = next.end;
+            let enforce = rules().versions_acked;
             // Exclude cuts already applied to `uncounted_pub.head` so a retry after a cancelled
             // batched acknowledgement never re-applies (and resurrects) a version that was pruned
             // by a later `keep_last` cut in the same batch (review 853 #4993).
             let mut ready: Vec<(u64, layout::NewVersion)> = (inner.cuts.iter())
-                .filter(|(at, cut)| *at < end && !prior_named.contains(&cut.id))
+                .filter(|(at, cut)| (!enforce || *at < end) && !prior_named.contains(&cut.id))
                 .cloned()
                 .collect();
             if let Some((through, cuts)) = acknowledging {
                 for (at, cut) in cuts {
-                    if *at <= through
-                        && *at < end
+                    if (!enforce || (*at <= through && *at < end))
                         && before.is_none_or(|done| *at > done)
                         && !prior_named.contains(&cut.id)
                         && !ready.iter().any(|(_, existing)| existing.id == cut.id)

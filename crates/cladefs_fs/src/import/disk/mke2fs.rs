@@ -139,6 +139,7 @@ fn parse_version(banner: &str) -> Option<Version> {
     let mut number = || -> Option<Option<u32>> {
         let Some(part) = parts.next() else { return Some(None) };
         let digits = part.find(|c: char| !c.is_ascii_digit()).map_or(part, |end| &part[..end]);
+        // None rejects an invalid or out-of-range field.
         digits.parse().ok().map(Some)
     };
     let major = number()??;

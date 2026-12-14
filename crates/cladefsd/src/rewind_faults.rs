@@ -92,6 +92,7 @@ pub fn install() {
     if !fail::has_failpoints() {
         return;
     }
+    // The fault handler is installed once per process.
     static INSTALLED: std::sync::Once = std::sync::Once::new();
     INSTALLED.call_once(|| {
         let existing: std::collections::HashSet<String> =

@@ -49,10 +49,16 @@ mod run {
         /// machined on macOS unless given).
         #[arg(long, alias = "firecracker")]
         helper: Option<PathBuf>,
-        /// cladefs's daemon's configuration, cladefsd's TOML (`cladefsd --config`): unless given,
-        /// one local disk in <state>/cladefs, under a master key of its own there.
-        #[arg(long)]
+        /// cladefs's daemon's configuration, cladefsd's TOML (`cladefsd --config`): unless given
+        /// (or `--cladefs-socket` is given), one local disk in `<state>/cladefs`, under a master
+        /// key of its own there. Mutually exclusive with `--cladefs-socket`.
+        #[arg(long, conflicts_with = "cladefs_socket")]
         cladefs_config: Option<PathBuf>,
+        /// Connect to an already-running external `cladefsd` control gRPC Unix socket (such as
+        /// `CladeFS.app`'s `~/.cladefs/cladefsd.sock`) instead of embedding `cladefsd` in
+        /// machined. Mutually exclusive with `--cladefs-config`.
+        #[arg(long, conflicts_with = "cladefs_config")]
+        cladefs_socket: Option<PathBuf>,
         /// Base directory under /sys/fs/cgroup for per-VM cgroup v2 leaves on Linux (default:
         /// /sys/fs/cgroup/machined-vms).
         #[cfg(target_os = "linux")]
@@ -90,7 +96,9 @@ mod run {
     pub(crate) fn main() -> std::io::Result<()> {
         let flags = Flags::parse();
         let level = std::env::var("RUST_LOG")
+            // Only a valid environment override changes the default.
             .ok()
+            // Only a valid environment override changes the default.
             .and_then(|level| level.parse().ok())
             .unwrap_or(log::LevelFilter::Info);
         log::set_logger(&Stderr).map_err(std::io::Error::other)?;
@@ -105,11 +113,13 @@ mod run {
             Some(helper) => helper,
             None => Config::default_helper()?,
         };
-        let cladefs = match flags.cladefs_config {
-            Some(file) => {
-                machined::CladefsConfig::from_file(file).map_err(std::io::Error::other)?
-            }
-            None => Config::default_cladefs(&flags.state)?,
+        let cladefs = match (flags.cladefs_socket, flags.cladefs_config) {
+            (Some(socket), None) => machined::CladefsMode::External(socket),
+            (None, Some(file)) => machined::CladefsMode::from(
+                machined::CladefsConfig::from_file(file).map_err(std::io::Error::other)?,
+            ),
+            (None, None) => machined::CladefsMode::from(Config::default_cladefs(&flags.state)?),
+            (Some(_), Some(_)) => unreachable!("clap conflicts_with enforces mutual exclusion"),
         };
         let config = Config {
             cladefs,
@@ -137,10 +147,18 @@ mod run {
             let (mut term, mut int) =
                 (signal(SignalKind::terminate())?, signal(SignalKind::interrupt())?);
             tokio::select! {
-                _ = term.recv() => {}
-                _ = int.recv() => {}
+                _ = term.recv() => {
+                    log::info!("machined: received SIGTERM; stopping every machine");
+                }
+                _ = int.recv() => {
+                    log::info!("machined: received SIGINT; stopping every machine");
+                }
+                reason = server.daemon_lost() => {
+                    log::info!(
+                        "machined: external cladefsd stopped ({reason}); stopping every machine"
+                    );
+                }
             }
-            log::info!("machined: stopping every machine");
             server.shutdown().await
         })
     }

@@ -1214,10 +1214,13 @@ async fn settled(healed: &Healed<'_>, forks: &Forks) -> Result<(), String> {
         if let Some(head) = head
             && head.mid_take()
         {
-            let token = head.token.saturating_add(1);
-            if !healed.manager.spawn(take_over(1, cell, token)).await.unwrap() {
-                return Err(format!("mid-take cell {cell} was not settled"));
-            }
+            let token = head.token.max(token_of(100) + 100).saturating_add(1);
+            healed
+                .manager
+                .spawn(crate::try_take(1, cell, token))
+                .await
+                .unwrap()
+                .map_err(|err| format!("mid-take cell {cell} was not settled: {err}"))?;
         }
     }
     if healed.profile.collector {

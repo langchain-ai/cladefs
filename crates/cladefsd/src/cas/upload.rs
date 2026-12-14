@@ -921,6 +921,7 @@ impl Flush<'_> {
         // The senders live as long as the CAS.
         let _ = uploads.uploaded.subscribe().wait_for(|done| *done >= packs).await;
         uploads.kicked.notify_one();
+        // The watch sender lives as long as this operation.
         let _ = uploads.published.subscribe().wait_for(|done| *done >= self.actions).await;
         let manifest_target = packs.saturating_add(1);
         {
@@ -930,6 +931,7 @@ impl Flush<'_> {
             }
         }
         uploads.kicked.notify_one();
+        // The watch sender lives as long as this operation.
         let _ = uploads.manifests.subscribe().wait_for(|done| *done >= manifest_target).await;
         let (blobs, results) = {
             let mut progress = uploads.progress.lock().unwrap();
@@ -1229,7 +1231,9 @@ fn check_stream(pack: &Pack) -> std::io::Result<Checked> {
 /// The stored bytes of `entry`, a blob of a table, in `bytes`, its pack's, if they unpack to its
 /// SHA-256's blob.
 fn whole<'a>(bytes: &'a [u8], (sha, stored): &(Sha, format::Stored)) -> Option<&'a [u8]> {
+    // Invalid input yields no usable record.
     let start = usize::try_from(stored.offset).ok()?;
+    // Invalid input yields no usable record.
     let end = usize::try_from(stored.offset.checked_add(stored.len)?).ok()?;
     bytes.get(start..end).filter(|stored_bytes| stored.unpack(sha, stored_bytes).is_ok())
 }
@@ -1424,6 +1428,7 @@ fn repack(cas: &Cas, old: &Arc<Pack>, records: &[Record]) -> std::io::Result<Opt
             cas.evict_for_write_blocking(false, false)
                 .map_err(|status| std::io::Error::other(status.message().to_owned()))?;
             let pack = cas.store.pack_of(records, reservation.total())?;
+            // Commit the reservation. Its byte count is already accounted for.
             let _ = reservation.commit();
             cas.learn_pack(&pack);
             Some(pack)
@@ -1459,6 +1464,7 @@ fn repack_stream(
             cas.evict_for_write_blocking(false, false)
                 .map_err(|status| std::io::Error::other(status.message().to_owned()))?;
             let pack = cas.store.repack_streaming(old, entries, reservation.total())?;
+            // Commit the reservation. Its byte count is already accounted for.
             let _ = reservation.commit();
             cas.learn_pack(&pack);
             Some(pack)

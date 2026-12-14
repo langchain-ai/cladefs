@@ -439,7 +439,7 @@ pub fn ratchet_bucket(
     let (gates, changed) =
         on_buckets(bucket_cell::gates::ratchet(&*bucket, storage, removed_fxfs))?;
     // Advance this process's cached ratchet for `url` immediately too (review 288 finding 1653).
-    let _ = bucket_cell::Bucket::ratchet(&*bucket).advance(gates);
+    bucket_cell::Bucket::ratchet(&*bucket).advance(gates).map_err(crate::Error::new)?;
     let own = on_buckets(bucket_cell::identity::get(&*bucket))?;
     if let Some(registry) = on_buckets(bucket_cell::identity::registry(&*bucket))? {
         for entry in &registry.buckets {
@@ -452,7 +452,7 @@ pub fn ratchet_bucket(
                 let member = crate::host_cell::bucket_of(member_url, entry.number)
                     .map_err(crate::Error::new)?;
                 on_buckets(bucket_cell::gates::spread_to(gates, entry, &*member))?;
-                let _ = bucket_cell::Bucket::ratchet(&*member).advance(gates);
+                bucket_cell::Bucket::ratchet(&*member).advance(gates).map_err(crate::Error::new)?;
             }
         }
     }
@@ -685,7 +685,7 @@ pub fn kms_on(host: &crate::Host) -> Result<Arc<keys::CachingKms>, Failure> {
 
 /// Returns whether `cell` or its tenant has been forgotten/shredded on `host`, checking both the
 /// initialized `CachingKms` and any pre-init `early_forgets` (board 15152, board 15153).
-pub(crate) fn is_forgotten_on(host: &crate::Host, cell: crate::CellId) -> bool {
+pub fn is_forgotten_on(host: &crate::Host, cell: crate::CellId) -> bool {
     let state = host.bucket_state();
     {
         let pending = state.early_forgets.lock().unwrap();
@@ -1768,8 +1768,10 @@ impl HostFetcher {
                         // Best-effort speculative warm: errors are ignored here and will be
                         // surfaced authoritatively if a foreground demand read requests `key`.
                         if whole_hydrate {
+                            // Speculative warming only. Demand reads report their own failures.
                             let _ = parts.hydrate_object(&key).await;
                         } else {
+                            // Speculative warming only. Demand reads report their own failures.
                             let _ = parts.warm_small_tail(&key).await;
                         }
                     }
@@ -2048,7 +2050,7 @@ mod tests {
         keeping: local_cell::upload::Options,
     ) -> Result<OpenCell, crate::Error> {
         let cell = cell.unwrap_or_else(crate::host_cell::new_alone);
-        crate::open_cell::Opening::here()?
+        crate::open_cell::Opening::here(crate::ArenaChoice::PublicOnly)?
             .with_keeping(keeping)
             .create_kept(path, capacity, crate::CellOf::Named(cell), &url_of(bucket))
             .await
@@ -2059,7 +2061,10 @@ mod tests {
         path: impl AsRef<std::path::Path>,
         keeping: local_cell::upload::Options,
     ) -> Result<OpenCell, crate::Error> {
-        crate::open_cell::Opening::here()?.with_keeping(keeping).open(path).await
+        crate::open_cell::Opening::here(crate::ArenaChoice::PublicOnly)?
+            .with_keeping(keeping)
+            .open(path)
+            .await
     }
 
     /// Uploads only when a commit waits.
@@ -2363,5 +2368,65 @@ mod tests {
         assert_eq!(parent.wait_uploaded().await, Ok(()));
         let record = futures::executor::block_on(bucket_cell::head::get(&*bucket, other)).unwrap();
         assert_eq!((record.map(made), live(&others, &bucket).await), (Some(OWN), lives()));
+    }
+
+    /// Board 17272: a `Fsync::Wal` cell backed by a POSIX WAL must NOT stall on `max_lag` or
+    /// `max_lag_bytes` while the bucket is black-holed and WAL space remains available; once
+    /// bucket connectivity returns, every committed block uploads cleanly.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn wal_cell_ignores_upload_lag_bounds_during_outage() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let dir = tempfile::tempdir().unwrap();
+        let objects: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let gated = Arc::new(Gated::over(objects.clone()));
+        let bucket = Arc::new(ObjectBucket::new(gated.clone(), "wal-lag").unrouted());
+        let wal = local_cell::posix_wal::PosixWal::open(
+            dir.path().join("wal"),
+            local_cell::posix_wal::WalOptions {
+                segment_bytes: 256 << 10,
+                preallocate_segments: 1,
+                max_bytes: Some(4 << 20),
+            },
+        )
+        .await
+        .unwrap();
+        let options = local_cell::upload::Options {
+            interval: Duration::from_millis(50),
+            max_lag: 2,
+            max_lag_bytes: 4096,
+            wal: Some(wal),
+            fsync: bucket_cell::layout::Fsync::Wal,
+            ..Default::default()
+        };
+        let cell_dir = dir.path().join("cell");
+        let open = kept_in(cell_dir, (1 << 30, None), &bucket, options).await.unwrap();
+        let cell = open.cell();
+
+        // First commit establishes the cell's head before the outage begins.
+        write(&open, 1, &pattern(1, BLOCK)).await;
+        open.commit(Some(b"seed")).await.unwrap();
+        // Verify eager/sticky WAL attachment on a `Fsync::Wal` cell before cutting the bucket.
+        write(&open, 2, &pattern(2, BLOCK)).await;
+        open.commit_ordered(Some(b"attached")).await.unwrap();
+
+        // Black-hole object storage completely and commit far past both `max_lag = 2` and
+        // `max_lag_bytes = 4096`.
+        gated.shut.store(true, Relaxed);
+        for seq in 3..=14u64 {
+            write(&open, seq, &pattern(seq as u8, 2 * BLOCK)).await;
+            open.commit_ordered(Some(format!("outage-{seq}").as_bytes())).await.unwrap();
+        }
+        assert_eq!(
+            open.uploader().unwrap().stalls(),
+            0,
+            "Fsync::Wal cell must not stall on upload lag while WAL has space"
+        );
+
+        // Restore object storage and verify every block uploaded cleanly.
+        gated.shut.store(false, Relaxed);
+        open.wait_uploaded().await.unwrap();
+        let (extents, root) = uploaded(&bucket, cell);
+        assert_eq!(extents.len(), 14);
+        assert_eq!(root.as_deref(), Some(b"outage-14".as_slice()));
     }
 }

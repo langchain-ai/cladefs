@@ -8,13 +8,16 @@
 //! `SCM_RIGHTS`) and spawns `flipcall` shared-memory channels on `MID_CHANNEL` (supporting
 //! channel creation over both the main UDS and existing `flipcall` channels via `fdchannel`).
 
+#![deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+
 use crate::flipcall::{
     Endpoint, FlipcallError, PACKET_HEADER_BYTES, PacketWindowAllocator, ShutdownHandle,
     new_fd_channel_pair,
 };
 use cladefs_lisafs_guest::wire::{
     CHANNEL_HEADER_LEN, ChannelHeader, ChannelResp, Cursor, DEFAULT_MAX_MESSAGE_SIZE, ErrorResp,
-    MAX_ALLOWED_MESSAGE_SIZE, MID_CHANNEL, MID_ERROR, MID_INTERNAL_FIEMAP, MID_INTERNAL_SHUTDOWN,
+    MAX_ALLOWED_MESSAGE_SIZE, MID_CHANNEL, MID_ERROR, MID_INTERNAL_FIEMAP, MID_INTERNAL_PREAD_SHM,
+    MID_INTERNAL_PWRITE_SHM, MID_INTERNAL_SHM_INIT, MID_INTERNAL_SHUTDOWN, MID_INTERNAL_SYNCFS,
     MID_MOUNT, Mid, MountResp, SOCK_HEADER_LEN, SockHeader, Writer,
 };
 use std::io;
@@ -194,7 +197,12 @@ fn dispatch_rpc<C: RpcConnection>(
 ) -> (Mid, Vec<u8>, Vec<OwnedFd>) {
     match mid {
         // Private host↔guest opcodes are never accepted from untrusted Sentry clients.
-        MID_INTERNAL_FIEMAP | MID_INTERNAL_SHUTDOWN => {
+        MID_INTERNAL_FIEMAP
+        | MID_INTERNAL_SHUTDOWN
+        | MID_INTERNAL_SYNCFS
+        | MID_INTERNAL_SHM_INIT
+        | MID_INTERNAL_PREAD_SHM
+        | MID_INTERNAL_PWRITE_SHM => {
             let (m, b) = encode_error(libc::EOPNOTSUPP);
             (m, b, Vec::new())
         }
@@ -216,15 +224,17 @@ fn dispatch_rpc<C: RpcConnection>(
                         mount.supported_ms.push(MID_CHANNEL);
                     }
                     mgr.set_max_message_size(mount.max_message_size);
-                    let mut w = Writer::with_capacity(body.len() + 2);
+                    let mut w = Writer::with_capacity(body.len().saturating_add(2));
                     match mount.encode(&mut w) {
                         Ok(()) => (MID_MOUNT, w.into_vec(), Vec::new()),
+                        // Encode the failure as an EIO reply.
                         Err(_) => {
                             let (m, b) = encode_error(libc::EIO);
                             (m, b, Vec::new())
                         }
                     }
                 }
+                // Encode the failure as an EIO reply.
                 Err(_) => {
                     let (m, b) = encode_error(libc::EIO);
                     (m, b, Vec::new())
@@ -270,15 +280,14 @@ fn run_flipcall_channel<C: RpcConnection>(
                 return;
             }
         };
-        let (resp_mid, resp_payload, donated_fds) = if req_bytes.len() < CHANNEL_HEADER_LEN {
-            let (m, b) = encode_error(libc::EIO);
-            (m, b, Vec::new())
-        } else {
-            let hdr_arr: [u8; CHANNEL_HEADER_LEN] =
-                [req_bytes[0], req_bytes[1], req_bytes[2], req_bytes[3]];
-            let hdr = ChannelHeader::decode(&hdr_arr);
-            dispatch_rpc(hdr.mid, &req_bytes[CHANNEL_HEADER_LEN..], &mut rpc, &mgr)
-        };
+        let (resp_mid, resp_payload, donated_fds) =
+            if let Some((header, payload)) = req_bytes.split_first_chunk::<CHANNEL_HEADER_LEN>() {
+                let hdr = ChannelHeader::decode(header);
+                dispatch_rpc(hdr.mid, payload, &mut rpc, &mgr)
+            } else {
+                let (m, b) = encode_error(libc::EIO);
+                (m, b, Vec::new())
+            };
 
         // Donate any supplementary FDs (e.g. nested `MID_CHANNEL` requests) over `fdchannel`
         // BEFORE handing control back over `flipcall` (matches gVisor `channel.sendFDs`).
@@ -293,7 +302,7 @@ fn run_flipcall_channel<C: RpcConnection>(
         drop(donated_fds);
 
         tx_frame.clear();
-        tx_frame.reserve(CHANNEL_HEADER_LEN + resp_payload.len());
+        tx_frame.reserve(CHANNEL_HEADER_LEN.saturating_add(resp_payload.len()));
         tx_frame.extend_from_slice(&ChannelHeader { mid: resp_mid, num_fds: sent_fds }.encode());
         tx_frame.extend_from_slice(&resp_payload);
 
@@ -324,6 +333,14 @@ pub fn serve_connection<B: RpcBackend>(
     serve_connection_shared(Arc::new(sock_fd), backend, stop)
 }
 
+fn frame_header(bytes: &[u8; SOCK_HEADER_LEN], limit: u32) -> io::Result<SockHeader> {
+    let hdr = SockHeader::decode(bytes);
+    if hdr.payload_len > limit {
+        return Err(io::Error::from_raw_os_error(libc::EMSGSIZE));
+    }
+    Ok(hdr)
+}
+
 fn serve_connection_shared<B: RpcBackend>(
     sock_fd: Arc<OwnedFd>,
     backend: Arc<B>,
@@ -341,15 +358,12 @@ fn serve_connection_shared<B: RpcBackend>(
             if !read_exact_fd_or_eof(raw, &mut hdr_buf, &stop)? {
                 return Ok(());
             }
-            let hdr = SockHeader::decode(&hdr_buf);
-            let max_msg = mgr.max_message_size() as usize;
-            let payload_len = hdr.payload_len as usize;
-            if payload_len > max_msg {
+            let hdr = frame_header(&hdr_buf, mgr.max_message_size()).inspect_err(|_| {
                 let (m, b) = encode_error(libc::EIO);
-                // Best-effort error reply before closing oversized framing connection.
+                // Closing the connection regardless, preserve the framing error.
                 let _ = write_sock_msg(raw, m, &b, &[], &stop);
-                return Err(io::Error::from_raw_os_error(libc::EMSGSIZE));
-            }
+            })?;
+            let payload_len = hdr.payload_len as usize;
             payload_buf.resize(payload_len, 0);
             if payload_len > 0 && !read_exact_fd_or_eof(raw, &mut payload_buf, &stop)? {
                 if stop.load(Ordering::Acquire) {
@@ -386,14 +400,14 @@ pub fn serve_unix_listener<B: RpcBackend>(
     let mut workers: Vec<(Arc<AtomicBool>, Arc<OwnedFd>, JoinHandle<()>)> = Vec::new();
 
     while !stop.load(Ordering::Acquire) {
-        let mut i = 0;
-        while i < workers.len() {
-            if workers[i].0.load(Ordering::Acquire) {
+        let mut i = 0usize;
+        while let Some(worker) = workers.get(i) {
+            if worker.0.load(Ordering::Acquire) {
                 let (_, _, h) = workers.swap_remove(i);
                 // Worker logs its own error; ignore join panic during cleanup.
                 let _ = h.join();
             } else {
-                i += 1;
+                i = i.saturating_add(1);
             }
         }
         if !poll_events(listener_fd.as_raw_fd(), libc::POLLIN, 200)? {
@@ -478,10 +492,9 @@ fn read_exact_fd_or_eof(fd: RawFd, buf: &mut [u8], stop: &AtomicBool) -> io::Res
         if !poll_events(fd, libc::POLLIN, 200)? {
             continue;
         }
+        let rest = buf.get_mut(got..).ok_or_else(|| io::Error::from_raw_os_error(libc::EIO))?;
         // SAFETY: `fd` is a valid socket and `buf[got..]` is writable.
-        let n = unsafe {
-            libc::recv(fd, buf[got..].as_mut_ptr().cast(), buf.len() - got, libc::MSG_DONTWAIT)
-        };
+        let n = unsafe { libc::recv(fd, rest.as_mut_ptr().cast(), rest.len(), libc::MSG_DONTWAIT) };
         if n < 0 {
             let e = io::Error::last_os_error();
             if matches!(e.kind(), io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock) {
@@ -502,7 +515,7 @@ fn read_exact_fd_or_eof(fd: RawFd, buf: &mut [u8], stop: &AtomicBool) -> io::Res
                 Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short read on LISAFS socket"))
             };
         }
-        got += n as usize;
+        got = got.checked_add(n as usize).ok_or_else(|| io::Error::from_raw_os_error(libc::EIO))?;
     }
     Ok(true)
 }
@@ -556,7 +569,7 @@ fn write_sock_msg(
     let payload_len =
         u32::try_from(payload.len()).map_err(|_| io::Error::from_raw_os_error(libc::EMSGSIZE))?;
     let hdr = SockHeader { payload_len, mid }.encode();
-    let mut frame = Vec::with_capacity(SOCK_HEADER_LEN + payload.len());
+    let mut frame = Vec::with_capacity(SOCK_HEADER_LEN.saturating_add(payload.len()));
     frame.extend_from_slice(&hdr);
     frame.extend_from_slice(payload);
 
@@ -569,12 +582,12 @@ fn write_sock_msg(
         if !poll_events(sock_fd, libc::POLLOUT, 200)? {
             continue;
         }
-        let chunk = &frame[sent..];
+        let chunk = frame.get(sent..).ok_or_else(|| io::Error::from_raw_os_error(libc::EIO))?;
         let mut iov =
             libc::iovec { iov_base: chunk.as_ptr().cast_mut().cast(), iov_len: chunk.len() };
         let cmsg_fds: Vec<libc::c_int> =
             if !fds_sent { fds.iter().map(|&f| f as libc::c_int).collect() } else { Vec::new() };
-        let data_len = cmsg_fds.len() * std::mem::size_of::<libc::c_int>();
+        let data_len = std::mem::size_of_val(cmsg_fds.as_slice());
         let mut cmsg_buf = if !cmsg_fds.is_empty() {
             // SAFETY: `CMSG_SPACE` computes standard control buffer size.
             vec![0u8; unsafe { libc::CMSG_SPACE(data_len as libc::c_uint) } as usize]
@@ -617,8 +630,66 @@ fn write_sock_msg(
                 "zero-byte sendmsg on LISAFS UDS",
             ));
         }
-        sent += n as usize;
+        sent =
+            sent.checked_add(n as usize).ok_or_else(|| io::Error::from_raw_os_error(libc::EIO))?;
         fds_sent = true;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod bounds {
+    use super::*;
+    use proptest::prelude::*;
+    proptest! {
+        #[test]
+        fn negotiated_frame_limit(limit in 4096..=MAX_ALLOWED_MESSAGE_SIZE, random in any::<u32>()) {
+            for payload_len in [0,1,limit.saturating_sub(1),limit,limit.saturating_add(1),u32::MAX,random] {
+                let header = SockHeader { mid: MID_MOUNT, payload_len };
+                let got = frame_header(&header.encode(), limit).map_err(|err|err.raw_os_error());
+                let expected = if payload_len <= limit {Ok(header)} else {Err(Some(libc::EMSGSIZE))};
+                prop_assert_eq!(got, expected);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct PanicChannel;
+    impl RpcChannel for PanicChannel {
+        fn call(&mut self, mid: Mid, _payload: &[u8]) -> io::Result<(Mid, Vec<u8>)> {
+            panic!("internal mid {mid:#x} must never be forwarded to guest");
+        }
+    }
+
+    struct PanicConn;
+    impl RpcConnection for PanicConn {
+        type Channel = PanicChannel;
+        fn open_channel(&self) -> io::Result<Self::Channel> {
+            Ok(PanicChannel)
+        }
+    }
+
+    #[test]
+    fn dispatch_rpc_refuses_all_internal_mids_from_untrusted_sentry() {
+        let mgr = Arc::new(ChannelManager::new(Arc::new(PanicConn)).unwrap());
+        let mut ch = PanicChannel;
+        for internal_mid in [
+            MID_INTERNAL_FIEMAP,
+            MID_INTERNAL_SHUTDOWN,
+            MID_INTERNAL_SYNCFS,
+            MID_INTERNAL_SHM_INIT,
+            MID_INTERNAL_PREAD_SHM,
+            MID_INTERNAL_PWRITE_SHM,
+        ] {
+            let (resp_mid, body, fds) = dispatch_rpc(internal_mid, &[], &mut ch, &mgr);
+            assert_eq!(resp_mid, MID_ERROR, "mid {internal_mid:#x} must fail");
+            assert!(fds.is_empty());
+            let err = ErrorResp::decode(&mut Cursor::new(&body)).unwrap();
+            assert_eq!(err.errno, libc::EOPNOTSUPP as u32);
+        }
+    }
 }

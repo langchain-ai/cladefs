@@ -18,11 +18,11 @@
 //!    `mtime`/`atime`, symlinks, hard links, char/block devices, FIFOs, sparse holes, and extended
 //!    attributes (`SCHILY.xattr.*`), and spills only non-zero file chunks to a private temp file.
 //! 2. **Filesystem materialization ([`DiskFs`])**: builds a sparse ext4 (`mke2fs -d -` + batched
-//!    `debugfs`) or XFS image (`mkfs.xfs -m reflink=0` populated via a private mount-namespace
-//!    loopback mount as root for full POSIX fidelity — hard links, arbitrary bytes/spaces in names
-//!    and symlink targets, and all xattr namespaces — with an unprivileged `mkfs.xfs -p` +
-//!    `xfs_db` fallback) sized to exact page-aligned `disk_size` bytes (`<= window_len`,
-//!    compatible with online grow).
+//!    `debugfs`) or XFS image (`mkfs.xfs -b size=4096`, using XFS's modern `reflink=1` default,
+//!    populated via a private mount-namespace loopback mount as root for full POSIX fidelity —
+//!    hard links, arbitrary bytes/spaces in names and symlink targets, and all xattr namespaces —
+//!    with an unprivileged `mkfs.xfs -p` + `xfs_db` fallback) sized to exact page-aligned
+//!    `disk_size` bytes (`<= window_len`, compatible with online grow).
 //! 3. **Sparse `BlockDevice` write**: walks only allocated data regions (`SEEK_DATA`/`SEEK_HOLE`)
 //!    while stripping any zero pages (`runs_of_zeros`), evicting temp-file pages from the host OS
 //!    page cache (`POSIX_FADV_DONTNEED`), and writing into `BlockDevice` with
@@ -96,13 +96,13 @@ pub enum DiskFs {
     /// permissions (`0o7777`), arbitrary uid/gid, mtime/atime, symlinks, hard links, device nodes,
     /// FIFOs, and all xattr namespaces (`security.capability`, `user.*`, `trusted.*`, `system.*`).
     Ext4,
-    /// Stock XFS (`-b size=4096`, `-m reflink=0`), mountable with `-o dax=always` and resizable
-    /// online via `xfs_growfs`; minimum capacity 300 MiB. When running as root with
-    /// `CAP_SYS_ADMIN` and `/dev/loop-control`, populates the freshly formatted image via a
-    /// private mount-namespace loopback mount with full POSIX fidelity (hard links, arbitrary
-    /// bytes/spaces/control chars in file names and symlink targets, and all xattr namespaces).
-    /// When unprivileged, falls back to `mkfs.xfs -p` + `xfs_db`, refusing features the protofile
-    /// cannot represent with `ENOTSUP` rather than silently dropping them.
+    /// Stock XFS (`-b size=4096`, using XFS's modern `reflink=1` default), mountable with
+    /// `-o dax=always` and resizable online via `xfs_growfs`; minimum capacity 300 MiB. When
+    /// running as root with `CAP_SYS_ADMIN` and `/dev/loop-control`, populates the freshly
+    /// formatted image via a private mount-namespace loopback mount with full POSIX fidelity (hard
+    /// links, arbitrary bytes/spaces/control chars in file names and symlink targets, and all
+    /// xattr namespaces). When unprivileged, falls back to `mkfs.xfs -p` + `xfs_db`, refusing
+    /// features the protofile cannot represent with `ENOTSUP` rather than silently dropping them.
     Xfs,
     /// Caller-built raw sparse disk image file (e.g. XFS or ext4), streamed directly into
     /// `BlockDevice` via `SEEK_DATA`/`SEEK_HOLE` without running `mkfs` or mounting on the host.
@@ -1577,11 +1577,12 @@ impl DiskImporter {
         self.materialize_xfs_proto(image_path)
     }
 
-    /// Formats `image_path` with `mkfs.xfs -b size=4096 -m reflink=0` and populates it directly
-    /// through a host loopback XFS mount inside a dedicated one-shot thread's private mount
-    /// namespace (`CLONE_NEWNS` + `MS_PRIVATE`). Supports full POSIX fidelity: hard links,
-    /// arbitrary non-UTF-8/space/control-char filenames and symlink targets, all xattr namespaces,
-    /// device nodes, FIFOs, suid/sgid/sticky modes, arbitrary uid/gid, and nanosecond timestamps.
+    /// Formats `image_path` with `mkfs.xfs -b size=4096` (keeping XFS's default `reflink=1`) and
+    /// populates it directly through a host loopback XFS mount inside a dedicated one-shot
+    /// thread's private mount namespace (`CLONE_NEWNS` + `MS_PRIVATE`). Supports full POSIX
+    /// fidelity: hard links, arbitrary non-UTF-8/space/control-char filenames and symlink targets,
+    /// all xattr namespaces, device nodes, FIFOs, suid/sgid/sticky modes, arbitrary uid/gid, and
+    /// nanosecond timestamps.
     ///
     /// Returns `Ok(MountedXfsOutcome::Unavailable)` if the current environment lacks mount or
     /// loop-device privileges (`EPERM`/`EACCES`/`ENOENT`/`ENODEV`) so the caller can fall back to
@@ -1661,9 +1662,12 @@ impl DiskImporter {
                         .with_context(|| format!("sizing {}", image_path.display()))?;
                     drop(img);
 
-                    let m_opt = xfs_mkfs_m_flag(&mkfs_xfs);
-                    let output = Command::new(&mkfs_xfs)
-                        .args(["-q", "-b", "size=4096", "-m", m_opt])
+                    let mut cmd = Command::new(&mkfs_xfs);
+                    cmd.args(["-q", "-b", "size=4096"]);
+                    if let Some(m_opt) = xfs_mkfs_m_flag(&mkfs_xfs) {
+                        cmd.args(["-m", m_opt]);
+                    }
+                    let output = cmd
                         .arg(image_path)
                         .output()
                         .with_context(|| format!("running {}", mkfs_xfs.display()))?;
@@ -2083,9 +2087,13 @@ impl DiskImporter {
         img.set_len(self.disk_size).with_context(|| format!("sizing {}", image_path.display()))?;
         drop(img);
 
-        let m_opt = xfs_mkfs_m_flag(&mkfs_xfs);
-        let output = Command::new(&mkfs_xfs)
-            .args(["-q", "-b", "size=4096", "-m", m_opt, "-p"])
+        let mut cmd = Command::new(&mkfs_xfs);
+        cmd.args(["-q", "-b", "size=4096"]);
+        if let Some(m_opt) = xfs_mkfs_m_flag(&mkfs_xfs) {
+            cmd.args(["-m", m_opt]);
+        }
+        let output = cmd
+            .arg("-p")
             .arg(&proto_path)
             .arg(image_path)
             .output()
@@ -3009,9 +3017,6 @@ fn find_tool(name: &str) -> anyhow::Result<PathBuf> {
         .context(format!("required host tool `{name}` not found in PATH or /usr/sbin:/sbin")))
 }
 
-/// Returns the `-m` option argument for `mkfs.xfs`: `"reflink=0,metadir=0"` when `mkfs.xfs`
-/// supports `metadir=0` (preventing newer xfsprogs from enabling the experimental metadata
-/// directory tree feature), otherwise `"reflink=0"`.
 /// Filters non-fatal `libedit`/`libtinfo` termcap fallback notices from `xfs_db` stderr while
 /// preserving every genuine `xfs_db` error line (board 15658).
 #[cfg(any(all(target_os = "linux", not(madsim)), test))]
@@ -3058,26 +3063,33 @@ fn run_xfs_db_script(
     Ok(())
 }
 
+/// Returns the optional `-m` option argument for `mkfs.xfs`: `Some("metadir=0")` when `mkfs.xfs`
+/// supports `metadir=0`, otherwise `None`.
+///
+/// Leaves `reflink` at XFS's modern `reflink=1` default (supported with `-o dax=always` since
+/// Linux 6.2) while keeping `metadir=0` so newer xfsprogs (or distro `/etc/xfs/mkfs/default`
+/// configs) never enable `XFS_SB_FEAT_INCOMPAT_METADIR` (`0x100`), which breaks loopback mounts
+/// on hosts running Linux < 6.13 (e.g. Debian 12 / Ubuntu 24.04) and older guest kernels/tools
+/// without benefiting single-data-device DAX cells (commit `4b6f605eeb`).
 #[cfg(all(target_os = "linux", not(madsim)))]
-fn xfs_mkfs_m_flag(mkfs_xfs: &Path) -> &'static str {
+fn xfs_mkfs_m_flag(mkfs_xfs: &Path) -> Option<&'static str> {
     use std::sync::{Mutex, OnceLock};
 
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, &'static str>>> = OnceLock::new();
+    // The installed mkfs.xfs binary is common to the process.
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Option<&'static str>>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(&cached) =
         cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(mkfs_xfs)
     {
         return cached;
     }
-    let supported = std::process::Command::new(mkfs_xfs)
-        .args(["-m", "reflink=0,metadir=0"])
-        .output()
-        .is_ok_and(|out| {
+    let supported =
+        std::process::Command::new(mkfs_xfs).args(["-m", "metadir=0"]).output().is_ok_and(|out| {
             let stderr = String::from_utf8_lossy(&out.stderr);
             !stderr.contains("unknown option")
                 && (stderr.contains("metadir=0|1") || stderr.contains("No device name specified"))
         });
-    let flag = if supported { "reflink=0,metadir=0" } else { "reflink=0" };
+    let flag = supported.then_some("metadir=0");
     cache
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)

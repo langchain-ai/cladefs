@@ -664,7 +664,7 @@ impl Memory {
             .expect("a new arena")?;
         let connections = Default::default();
         // cladefs: within every tenant's together (board 8465).
-        let in_flight = Arc::new(crate::memory::in_flight_of_a_tenant(daemon));
+        let in_flight = crate::memory::in_flight_of_a_tenant(daemon);
         Ok(Self {
             arena,
             memory,
@@ -975,15 +975,6 @@ impl Tenant {
             Some(allowed) => allowed.get(&cell).copied().map(Some).ok_or(Errno::EACCES),
             None => Ok(None),
         }
-    }
-
-    /// Whether `cell` is granted read-only on this tenant view.
-    fn cell_read_only(&self, cell: cladefs_core::CellId) -> bool {
-        self.policy
-            .allowed_cells
-            .as_deref()
-            .and_then(|allowed| allowed.get(&cell).copied())
-            .unwrap_or(false)
     }
 
     /// A new tenant on the process's default daemon ([`Self::new_on`]).
@@ -1525,6 +1516,7 @@ fn receive(
                                 .as_mut()
                                 .and_then(|privates| privates.remove(&id))
                             {
+                                // A closed channel means the receiver has gone.
                                 let _ = reply.send(status);
                             }
                         }
@@ -1535,6 +1527,7 @@ fn receive(
                                 .as_mut()
                                 .and_then(|acks| acks.remove(&id))
                             {
+                                // A closed channel means the receiver has gone.
                                 let _ = reply.send(());
                             }
                         }
@@ -1546,6 +1539,7 @@ fn receive(
                                 .as_mut()
                                 .and_then(|acks| acks.remove(&id))
                             {
+                                // A closed channel means the receiver has gone.
                                 let _ = reply.send(
                                     status
                                         .map(|units| (units, file))
@@ -1580,6 +1574,7 @@ fn receive(
                                     .as_mut()
                                     .and_then(|acks| acks.remove(&message.header.id))
                                 {
+                                    // A closed channel means the receiver has gone.
                                     let _ = reply.send(Err(DiskDirtyError::Fatal(errno)));
                                 }
                                 connection.peer.let_go(format_args!(
@@ -1595,6 +1590,7 @@ fn receive(
                                     .as_mut()
                                     .and_then(|privates| privates.remove(&message.header.id))
                             {
+                                // A closed channel means the receiver has gone.
                                 let _ = reply.send(Err(errno));
                             }
                             if message.header.kind == RESIZED_ACK
@@ -1642,6 +1638,63 @@ fn receive(
 /// window's, a reply to `MAPPINGS` (TASK-79.43), as many mappings as the window may hold, which
 /// [`Peer::credit`] allows for besides.
 pub(super) const QUEUED_CREDIT: u64 = 16 << 20;
+
+use scope::{AuthorizedCell, TenantScope};
+
+// The fields needed by opening are visible to the server, but only these
+// grant checks can issue a capability.
+mod scope {
+    use super::{Connection, Errno, Path, cells};
+
+    /// A name checked against this socket's grant, including its access mode.
+    pub(super) struct AuthorizedCell {
+        pub(super) cell: cladefs_core::CellId,
+        pub(super) read_only: bool,
+        _checked: (),
+    }
+
+    /// A resolved path checked under its writer hold.
+    pub(super) struct TenantScope<'a> {
+        pub(super) path: &'a Path,
+        pub(super) named_cell: Option<cladefs_core::CellId>,
+        pub(super) read_only: bool,
+        pub(super) hold: &'a cells::Hold,
+        _checked: (),
+    }
+
+    impl Connection {
+        /// The cell `path` names with a managed `DiskPool` active: a `TENANT/CELL` cell ID (`EINVAL`
+        /// for anything else, raw host paths included), `TENANT/0` a new cell of TENANT's. A granted
+        /// tenant names cells of its own alone (`EACCES`), and its new ones `0/0` too, as the
+        /// integrator guide has it: the cell named then is of the granted tenant (board 13876).
+        pub(super) fn named(&self, path: &Path) -> Result<AuthorizedCell, Errno> {
+            let mut cell: cladefs_core::CellId =
+                path.to_str().ok_or(Errno::EINVAL)?.parse().map_err(|_| Errno::EINVAL)?;
+            if let Some(read_only) = self.tenant.check_allowed_cell(cell)? {
+                return Ok(AuthorizedCell { cell, read_only, _checked: () });
+            }
+            if let Some(granted) = self.tenant.granted() {
+                if cell.id == 0 && cell.tenant == 0 {
+                    cell.tenant = granted;
+                } else if cell.tenant != granted {
+                    return Err(Errno::EACCES);
+                }
+            }
+            Ok(AuthorizedCell { cell, read_only: false, _checked: () })
+        }
+
+        pub(super) fn scope<'a>(
+            &self,
+            path: &'a Path,
+            hold: &'a cells::Hold,
+            named_cell: Option<cladefs_core::CellId>,
+            read_only: bool,
+        ) -> Result<TenantScope<'a>, Errno> {
+            self.tenant.reaches(path)?;
+            Ok(TenantScope { path, hold, named_cell, read_only, _checked: () })
+        }
+    }
+}
 
 impl Connection {
     /// cladefs: whether its VM process, should it live on, reaches pages still: those its window
@@ -2859,25 +2912,6 @@ impl Connection {
         self.read_only.load(Ordering::Acquire)
     }
 
-    /// The cell `path` names with a managed [`DiskPool`] active: a `TENANT/CELL` cell ID (`EINVAL`
-    /// for anything else, raw host paths included), `TENANT/0` a new cell of TENANT's. A granted
-    /// tenant names cells of its own alone (`EACCES`), and its new ones `0/0` too, as the
-    /// integrator guide has it: the cell named then is of the granted tenant (board 13876).
-    fn named(&self, path: &Path) -> Result<cladefs_core::CellId, Errno> {
-        let cell: cladefs_core::CellId =
-            path.to_str().ok_or(Errno::EINVAL)?.parse().map_err(|_| Errno::EINVAL)?;
-        if self.tenant.check_allowed_cell(cell)?.is_some() {
-            return Ok(cell);
-        }
-        match self.tenant.granted() {
-            Some(granted) if cell == (cladefs_core::CellId { tenant: 0, id: 0 }) => {
-                Ok(cladefs_core::CellId { tenant: granted, id: 0 })
-            }
-            Some(granted) if cell.tenant != granted => Err(Errno::EACCES),
-            _ => Ok(cell),
-        }
-    }
-
     /// Serves `request`, and replies, as `answer` owes.
     async fn serve(&self, request: &Request<'_>, answer: Answer) {
         let mut reply = answer.reply_header();
@@ -3285,6 +3319,7 @@ impl Connection {
         #[cfg(feature = "failpoints")]
         if let Some(version) = failpoint(request.kind()) {
             fail::fail_point!(version, |errno: Option<String>| {
+                // Only a valid errno supplies a diagnostic code.
                 let errno = errno.and_then(|errno| errno.parse().ok());
                 Err(Errno::from_raw(errno.unwrap_or(Errno::EIO.raw())))
             });
@@ -3587,7 +3622,7 @@ impl Connection {
         }
         let opening = self.opening()?;
         if matches!(how, codec::Opening::ReadOnlySqlite) {
-            let cell = self.named(path)?;
+            let cell = self.named(path)?.cell;
             if cell.id == 0 {
                 return Err(Errno::EINVAL);
             }
@@ -3613,14 +3648,14 @@ impl Connection {
             };
             let cell = ro.cell();
             opening.opened_read_only(Arc::new(ro));
+            // Telemetry only. Missing samples do not authorize allocations.
             let _ = self.report.said_build(build);
             return Ok((cell, false, capacity));
         }
         let (resolved, effective_how, named_cell, read_only) = if let Some(pool) =
             self.daemon().disk_pool()
         {
-            let req_cell = self.named(path)?;
-            let read_only = self.tenant.cell_read_only(req_cell);
+            let AuthorizedCell { cell: req_cell, read_only, .. } = self.named(path)?;
             if read_only && matches!(how, codec::Opening::CreateEphemeral(_, _)) {
                 return Err(Errno::EROFS);
             }
@@ -3756,12 +3791,11 @@ impl Connection {
         let writer: Weak<dyn cells::CellWriter> = self.this.clone();
         let hold = cells::hold_to_write(self.daemon(), &cell_dir_key(&resolved), writer).await?;
         // cladefs: nor one of another tenant's cells (TASK-364).
-        self.tenant.reaches(&resolved)?;
+        let scope = self.scope(&resolved, &hold, named_cell, read_only)?;
         // cladefs: a cell it makes, within its disk and its tenant's limits, as its making admits
         // it (doc-22).
         // Closed before its hold lets its path go, if it fails here.
-        let open_cell =
-            self.open_held(&resolved, &hold, &effective_how, named_cell, read_only).await?;
+        let open_cell = self.open_held(scope, &effective_how).await?;
         let capacity = match open_cell.info() {
             Ok(info) => info.capacity,
             Err(err) => {
@@ -3800,24 +3834,19 @@ impl Connection {
     /// build.
     fn open_held<'a>(
         &'a self,
-        path: &'a Path,
-        hold: &'a cells::Hold,
+        scope: TenantScope<'a>,
         how: &'a codec::Opening,
-        named_cell: Option<cladefs_core::CellId>,
-        read_only: bool,
     ) -> futures::future::BoxFuture<'a, Result<Arc<OpenCell>, Errno>> {
-        Box::pin(self.opening_held(path, hold, how, named_cell, read_only))
+        Box::pin(self.opening_held(scope, how))
     }
 
     /// [`Connection::open_held`]'s opening, unboxed.
     async fn opening_held(
         &self,
-        path: &Path,
-        hold: &cells::Hold,
+        scope: TenantScope<'_>,
         how: &codec::Opening,
-        named_cell: Option<cladefs_core::CellId>,
-        read_only: bool,
     ) -> Result<Arc<OpenCell>, Errno> {
+        let TenantScope { path, hold, named_cell, read_only, .. } = scope;
         let daemon = self.daemon();
         let arena = self.arena();
         // cladefs: a restore's cell there already, which the snapshot was taken of or an earlier
@@ -3830,7 +3859,7 @@ impl Connection {
             .await?
         {
             let caller_tenant = named_cell.map(|c| c.tenant).or_else(|| self.tenant.granted());
-            let open_cell = Arc::new(open_cell_at(daemon, path, None, Some(arena)).await?);
+            let open_cell = Arc::new(open_cell_at(daemon, path, None, arena).await?);
             if let Err(err) = cells::at_version(
                 daemon,
                 (cladefs_core::CellId { tenant, id: cell }, version),
@@ -3870,7 +3899,7 @@ impl Connection {
                     (path, self.tenant.granted(), named_cell),
                 )
                 .await?;
-                let open_cell = Arc::new(open_cell_at(daemon, path, None, Some(arena)).await?);
+                let open_cell = Arc::new(open_cell_at(daemon, path, None, arena).await?);
                 // Honor a larger requested capacity on the newly forked cell (board 14805, hotbed
                 // question 631), including initialized `Kind::Disk` `BlockDevice` resize when
                 // explicitly growing past the source cell's capacity (review 417 #2589, review 421
@@ -3915,7 +3944,7 @@ impl Connection {
                     cell: named_cell,
                     ephemeral: false,
                 });
-                let open_cell = Arc::new(open_cell_at(daemon, path, new, Some(arena)).await?);
+                let open_cell = Arc::new(open_cell_at(daemon, path, new, arena).await?);
                 // A cell there already is of the kind asked for, or refused, as `CreateEphemeral`'s
                 // is, rather than opened as if made (board 14797): one of no kind, made before
                 // cells had kinds, is any. An ephemeral cell there is opened so, as made by a fork.
@@ -3937,7 +3966,7 @@ impl Connection {
                     cell: None,
                     ephemeral: true,
                 };
-                let open_cell = Arc::new(open_cell_at(daemon, path, Some(new), Some(arena)).await?);
+                let open_cell = Arc::new(open_cell_at(daemon, path, Some(new), arena).await?);
                 if !open_cell.is_ephemeral() || open_cell.kind() != Some(*kind) {
                     cladefs_core::open_cell::release(open_cell).await;
                     return Err(Errno::EINVAL);
@@ -3952,7 +3981,7 @@ impl Connection {
                 if !exists {
                     return Err(Errno::ENOENT);
                 }
-                let open_cell = Arc::new(open_cell_at(daemon, path, None, Some(arena)).await?);
+                let open_cell = Arc::new(open_cell_at(daemon, path, None, arena).await?);
                 let expected = cladefs_core::CellId { tenant, id: cell };
                 let checked = (|| -> Result<(), Errno> {
                     if !open_cell.is_ephemeral() {
@@ -3992,7 +4021,7 @@ impl Connection {
                 if !exists {
                     return Err(Errno::ENOENT);
                 }
-                let open_cell = Arc::new(open_cell_at(daemon, path, None, Some(arena)).await?);
+                let open_cell = Arc::new(open_cell_at(daemon, path, None, arena).await?);
                 let checked = (|| -> Result<(), Errno> {
                     if !open_cell.is_ephemeral()
                         || open_cell.kind() != Some(bucket_cell::cell::Kind::Memory)
@@ -4012,7 +4041,7 @@ impl Connection {
                 open_cell
             }
             (None, codec::Opening::Existing) => {
-                Arc::new(open_cell_at(daemon, path, None, Some(arena)).await?)
+                Arc::new(open_cell_at(daemon, path, None, arena).await?)
             }
             (None, codec::Opening::ReadOnlySqlite) => {
                 return Err(Errno::EINVAL);
@@ -4020,7 +4049,7 @@ impl Connection {
             // cladefs: a SQLite VFS's opening, of a SQLite cell alone: a VM's disk or memory would
             // read as a database (board 16904).
             (None, codec::Opening::ExistingSqlite) => {
-                let open_cell = Arc::new(open_cell_at(daemon, path, None, Some(arena)).await?);
+                let open_cell = Arc::new(open_cell_at(daemon, path, None, arena).await?);
                 let kind = open_cell.kind();
                 if kind != Some(bucket_cell::cell::Kind::Sqlite) {
                     log::warn!(
@@ -5580,9 +5609,7 @@ async fn watch(daemon: Weak<Daemon>) {
             let unresponsive = (peers.iter())
                 .filter_map(|peer| Some((peer.clone(), peer.unresponsive(now)?)))
                 .collect();
-            // cladefs: and those whose sockets took nothing of what is queued for them for
-            // [`STALL`], which their tenant's bytes in flight held for good, whatever else they
-            // said (board 8459).
+            // Bound both silence and the age of queued replies (boards 8459, 17162).
             let stall = stall_bound();
             let stalled = (peers.iter())
                 .map(|peer| (peer.clone(), peer.sender.stalled(now)))
@@ -5601,8 +5628,7 @@ async fn watch(daemon: Weak<Daemon>) {
         for (peer, stalled) in stalled {
             let queued = peer.sender.queued();
             peer.let_go(format_args!(
-                "read nothing of the {queued} bytes queued for it for {stalled:?}, of {stall:?} \
-                 allowed"
+                "slow reader with {queued} bytes queued, stalled {stalled:?} of {stall:?} allowed"
             ));
         }
     }

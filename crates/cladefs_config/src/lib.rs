@@ -23,6 +23,30 @@ use std::path::{Path, PathBuf};
 /// Default environment variable pointing to a TOML configuration file when `--config` is omitted.
 pub const CONFIG_ENV: &str = "CLADEFS_CONFIG";
 
+/// Parses a `KEY=VALUE` environment file (such as `secrets/cladefsd.env`), skipping blank lines
+/// and `#` comments and trimming optional surrounding single/double quotes from values.
+pub fn parse_env_file(path: &Path) -> Result<Vec<(String, String)>, String> {
+    let bytes =
+        host_fs::read(path).map_err(|err| format!("reading env file {}: {err}", path.display()))?;
+    let text = String::from_utf8(bytes)
+        .map_err(|err| format!("env file {} is not valid UTF-8: {err}", path.display()))?;
+    let mut vars = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            let k = k.trim();
+            let v = v.trim().trim_matches('"').trim_matches('\'');
+            if !k.is_empty() {
+                vars.push((k.to_owned(), v.to_owned()));
+            }
+        }
+    }
+    Ok(vars)
+}
+
 /// What the disk governor leaves free of a filesystem (bytes or percentage of the disk).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DiskHeadroom {
@@ -407,6 +431,11 @@ pub struct DiskEntryConfig {
     /// Placement/write policy for this disk (`"read_write"`, `"drain"`, or `"read_only"`).
     #[serde(default)]
     pub placement: PlacementSpec,
+    /// Optional dedicated POSIX WAL directory for this disk (e.g. a separate NVMe partition or
+    /// per-disk PVC). When unset (and `[wal].dir` is unset), this disk's WAL opens at
+    /// `<path>/wal`. Mutually exclusive with `[wal].dir`.
+    #[serde(default)]
+    pub wal_dir: Option<PathBuf>,
 }
 
 /// `[peers]` section: peer-to-peer part sharing and live migration.
@@ -824,16 +853,20 @@ impl FuseConfig {
     }
 }
 
-/// `[wal]` section: host-shared POSIX write-ahead log (`Fsync::Wal`, board 16717).
+/// `[wal]` section: POSIX write-ahead log (`Fsync::Wal` and `Fsync::Ordered`, boards 16717, 16996).
 ///
-/// Mount on local NVMe or an attached zonal/replicated block volume (e.g. EBS / Hyperdisk /
-/// Kubernetes StatefulSet PVC / LINSTOR / Mayastor). Each WAL directory carries a persistent
-/// RFC 9562 UUIDv7 in `wal.sb` recorded into `<C>head.wal` for cells with unuploaded commits.
+/// By default (`dir` unset), `cladefsd` opens one independent `PosixWal` per managed disk at
+/// `<disk.path>/wal` (or `[[disks]].wal_dir` when set), giving each JBOD disk its own writer,
+/// segment ring, and persistent RFC 9562 UUIDv7 (`wal_id`) with zero cross-disk SPOF. Set `dir`
+/// only when all managed disks should share a single dedicated WAL volume (e.g. a single
+/// Kubernetes StatefulSet PVC / EBS / Hyperdisk mount).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WalConfig {
-    /// Directory holding `wal.sb`, `wal.lock`, and segment files (`seg-*.wal`). When unset,
-    /// `FSYNC_LEVEL_WAL` cells are refused on this daemon.
+    /// Optional single shared directory holding `wal.sb`, `wal.lock`, and segment files
+    /// (`seg-*.wal`) for all managed disks. Mutually exclusive with `[[disks]].wal_dir`. When
+    /// unset, each managed disk opens its own independent WAL at `<disk.path>/wal` (or
+    /// `[[disks]].wal_dir`).
     #[serde(default)]
     pub dir: Option<PathBuf>,
     /// Pre-extended segment file size (4 KiB multiple, `64 KiB..=1 GiB`; default `64 MiB`).
@@ -844,9 +877,20 @@ pub struct WalConfig {
     pub preallocate_segments: Option<usize>,
     /// Optional soft cap on total bytes retained in the host-shared POSIX WAL before new WAL
     /// commits pause and proactively nudge pinning cells' cold uploads to flush (`>= segment_bytes`;
-    /// unset = uncapped, bounded only by the WAL filesystem).
+    /// unset = auto-sized from the WAL filesystem's capacity minus `reserve_bytes`).
     #[serde(default)]
     pub max_bytes: Option<ByteSize>,
+    /// Filesystem free-space headroom reserved when auto-sizing WAL `max_bytes` from the WAL
+    /// mount's capacity (default `min(16 GiB, 10% of WAL volume)` on dedicated WAL volumes, board
+    /// 17272).
+    #[serde(default)]
+    pub reserve_bytes: Option<ByteSize>,
+    /// Optional idle grace window in seconds after cold uploads catch up before detaching
+    /// `<C>head.wal = None` on an open `Fsync::Wal` cell. Unset (default, board 17272) keeps
+    /// `Record::wal` attached while writable so writes after an idle gap never stall on a bucket
+    /// CAS round trip (still detaching on clean close, `SyncCell`, or WAL budget pressure).
+    #[serde(default)]
+    pub detach_idle_secs: Option<u64>,
 }
 
 impl WalConfig {
@@ -1216,6 +1260,7 @@ impl Config {
         }
         let mut seen_ids = HashSet::new();
         let mut seen_paths = HashSet::new();
+        let mut seen_wal_dirs = HashSet::new();
         for (i, disk) in self.disks.iter().enumerate() {
             if disk.path.as_os_str().is_empty() {
                 return Err(format!("disks[{i}].path must not be empty"));
@@ -1229,6 +1274,19 @@ impl Config {
             }
             if !seen_paths.insert(disk.path.clone()) {
                 return Err(format!("duplicate disk path {}", disk.path.display()));
+            }
+            if let Some(wal_dir) = &disk.wal_dir {
+                if wal_dir.as_os_str().is_empty() {
+                    return Err(format!("disks[{i}] ({id}): wal_dir must not be empty when set"));
+                }
+                if self.wal.dir.is_some() {
+                    return Err(format!(
+                        "disks[{i}] ({id}): wal_dir cannot be combined with [wal].dir"
+                    ));
+                }
+                if !seen_wal_dirs.insert(wal_dir.clone()) {
+                    return Err(format!("duplicate disk wal_dir {}", wal_dir.display()));
+                }
             }
             if let Some(cap) = disk.cap
                 && cap.bytes() == 0
@@ -1397,5 +1455,77 @@ impl Config {
             set("CLADEFSD_KMS_LOCAL", if allow_local { "1" } else { "" });
         }
         vars
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multi_wal_config_validation() {
+        // Per-disk wal_dir parses and validates cleanly when [wal].dir is unset.
+        let ok = Config::from_toml_str(
+            r#"
+            [daemon]
+            token = 1
+            [bucket]
+            url = "memory:///test"
+            [[disks]]
+            id = "nvme0"
+            path = "/mnt/nvme0"
+            wal_dir = "/mnt/wal0"
+            [[disks]]
+            id = "nvme1"
+            path = "/mnt/nvme1"
+            wal_dir = "/mnt/wal1"
+            [wal]
+            segment_bytes = "64MiB"
+            max_bytes = "1GiB"
+            "#,
+        )
+        .expect("valid per-disk wal_dir config");
+        assert_eq!(ok.disks[0].wal_dir.as_deref(), Some(Path::new("/mnt/wal0")));
+        assert_eq!(ok.disks[1].wal_dir.as_deref(), Some(Path::new("/mnt/wal1")));
+
+        // Empty per-disk wal_dir is refused.
+        let empty = Config::from_toml_str(
+            r#"
+            [[disks]]
+            path = "/mnt/nvme0"
+            wal_dir = ""
+            "#,
+        )
+        .unwrap_err();
+        assert!(empty.contains("wal_dir must not be empty"), "{empty}");
+
+        // Combining [wal].dir with [[disks]].wal_dir is refused.
+        let both = Config::from_toml_str(
+            r#"
+            [[disks]]
+            path = "/mnt/nvme0"
+            wal_dir = "/mnt/wal0"
+            [wal]
+            dir = "/mnt/shared-wal"
+            "#,
+        )
+        .unwrap_err();
+        assert!(both.contains("cannot be combined with [wal].dir"), "{both}");
+
+        // Duplicate per-disk wal_dir across two disks is refused.
+        let dup = Config::from_toml_str(
+            r#"
+            [[disks]]
+            id = "nvme0"
+            path = "/mnt/nvme0"
+            wal_dir = "/mnt/wal0"
+            [[disks]]
+            id = "nvme1"
+            path = "/mnt/nvme1"
+            wal_dir = "/mnt/wal0"
+            "#,
+        )
+        .unwrap_err();
+        assert!(dup.contains("duplicate disk wal_dir"), "{dup}");
     }
 }

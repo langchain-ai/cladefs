@@ -591,18 +591,22 @@ pub fn starting() {
 /// its next call (board 16186, seed 63: a running daemon's cell directories on a disk made anew,
 /// whose inodes its footprints' ledger had counted already, "store named twice").
 #[cfg(madsim)]
+#[must_use = "returns false if another restart or kill raced during drain; retry before touching the node's disk"]
 pub async fn kill(node: madsim::task::NodeId) -> bool {
     let handle = madsim::runtime::Handle::current();
     let key = node_of(node);
     let before = starts(key);
+    let before_gen = generation_of(key);
     // Mark killing before `handle.kill` clears `node.paused` under `TaskHandle.nodes` (review 698
     // #4339).
     mark_killing(key);
     handle.kill(node);
     madsim::time::sleep(DRAINED).await;
-    // Started since, whether up or taken down again; or started by madsim's own restart, its
-    // `init` not yet run to count it (review 640 #4031).
-    if starts(key) != before || !handle.is_exit(node) {
+    // Started since, whether up or taken down again; or another concurrent `kill` already won and
+    // bumped generation (so a racing `exit_and_restart` timer must not revive a host an explicit
+    // `kill` left down, board 17030); or started by madsim's own restart, its `init` not yet run
+    // to count it (review 640 #4031).
+    if starts(key) != before || generation_of(key) != before_gen || !handle.is_exit(node) {
         return false;
     }
     reset(key);
@@ -627,7 +631,7 @@ const DRAINED: std::time::Duration = std::time::Duration::from_secs(1);
 #[cfg(madsim)]
 pub async fn restart(node: madsim::task::NodeId) {
     // Down still or started again meanwhile, it is killed again by its start.
-    kill(node).await;
+    let _ = kill(node).await;
     start(node);
 }
 

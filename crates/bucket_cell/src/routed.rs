@@ -343,6 +343,18 @@ impl<B: Bucket> RoutedBucket<B> {
 }
 
 impl RoutedBucket<ObjectBucket> {
+    /// Single dispatch for a unique reader reference. A replay could
+    /// resurrect it after the owner observed and deleted the first PUT.
+    pub async fn create_reader_reference(&self, key: &str) -> Result<(), Error> {
+        let member = self.member(key).await?;
+        member
+            .as_ref()
+            .unwrap_or(&self.home)
+            .put_once(key, bytes::Bytes::new(), PutMode::Create)
+            .await
+            .map(drop)
+    }
+
     /// Requests and bytes of the home bucket.
     pub fn stats(&self) -> Stats {
         self.home.stats()

@@ -364,6 +364,7 @@ fn vcpu_thread<V: VcpuLoop>(
     let _scope = match scope {
         Ok(scope) => scope,
         Err(e) => {
+            // A closed channel means the receiver has gone.
             let _ = ready.send(Err(e));
             return;
         }
@@ -371,6 +372,7 @@ fn vcpu_thread<V: VcpuLoop>(
     // Dropped before `_scope`: the thread is never kicked once it
     // unregisters.
     let _registration = shared.stop.register(_scope.kicker());
+    // A closed channel means the receiver has gone.
     let _ = ready.send(Ok(()));
     drop(ready);
 

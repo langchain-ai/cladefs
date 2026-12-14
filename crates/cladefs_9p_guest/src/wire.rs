@@ -183,6 +183,7 @@ impl<'a> Cursor<'a> {
         let size = u32::from_le_bytes(
             hdr.get(0..4).and_then(|s| s.try_into().ok()).ok_or(WireError::EPROTO)?,
         );
+        // An unrepresentable length also fails the size check.
         if usize::try_from(size).ok() != Some(frame.len()) {
             return Err(WireError::EPROTO);
         }
@@ -547,4 +548,20 @@ pub fn write_all_interruptible(
         })?;
     }
     Ok(true)
+}
+
+#[test]
+fn truncated_and_misdeclared_frames_are_refused() {
+    let mut frame = [10, 0, 0, 0, 100, 255, 255, 1, 0, b'x'];
+    for end in 0..frame.len() {
+        let prefix = frame.get(..end).unwrap();
+        assert!(Cursor::from_frame(prefix).is_err());
+    }
+    let (_, tag, mut body) = Cursor::from_frame(&frame).unwrap();
+    assert_eq!(tag, u16::MAX);
+    assert_eq!(body.read_str().unwrap(), "x");
+    for len in [0, 1, 7, 9, 11, u32::MAX] {
+        frame[..4].copy_from_slice(&len.to_le_bytes());
+        assert!(Cursor::from_frame(&frame).is_err());
+    }
 }

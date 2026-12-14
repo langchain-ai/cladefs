@@ -15,10 +15,10 @@
   via a loopback mount so filenames with spaces, hard links, sticky bits, and xattrs
   are preserved with full POSIX fidelity. Unprivileged `--tar` uses the protofile path
   and rejects hard links or whitespace names rather than duplicating or dropping them.
-- Uses `-b size=4096 -m reflink=0` (plus `metadir=0` when supported by `mkfs.xfs`) so
-  the resulting XFS image mounts with `-o dax=always` on cladefs guest kernels, and
-  verifies every `--verify PATH` via `xfs_db` (following intermediate symlinks such as
-  merged-`/usr` `/sbin -> usr/sbin`).
+- Uses `-b size=4096` (keeping XFS's modern `reflink=1` default, plus `-m metadir=0` when
+  supported by `mkfs.xfs` for Linux < 6.13 host/guest compatibility) so the resulting XFS image
+  mounts with `-o dax=always` on cladefs guest kernels, and verifies every `--verify PATH` via
+  `xfs_db` (following intermediate symlinks such as merged-`/usr` `/sbin -> usr/sbin`).
 
 Usage:
   scripts/xfs-image.py --tar ROOTFS.tar --size 32G [--verify PATH ...] OUT.img
@@ -340,8 +340,14 @@ def find_tool(name):
 
 
 def xfs_m_flag(mkfs_xfs):
+    """Return 'metadir=0' when mkfs.xfs supports it, else None.
+
+    Leaves reflink at XFS's modern reflink=1 default (DAX-compatible since Linux 6.2) while
+    preventing newer xfsprogs from enabling XFS_SB_FEAT_INCOMPAT_METADIR (0x100), which breaks
+    loopback mounts on hosts running Linux < 6.13.
+    """
     probe = subprocess.run(
-        [mkfs_xfs, "-m", "reflink=0,metadir=0"],
+        [mkfs_xfs, "-m", "metadir=0"],
         capture_output=True,
         text=True,
     )
@@ -349,8 +355,8 @@ def xfs_m_flag(mkfs_xfs):
     if "unknown option" not in stderr and (
         "metadir=0|1" in stderr or "No device name specified" in stderr
     ):
-        return "reflink=0,metadir=0"
-    return "reflink=0"
+        return "metadir=0"
+    return None
 
 
 _XFS_LS_RE = re.compile(rb"^\s*(\d+)\s+(\d+)\s+(\S+)\s+0x[0-9a-fA-F]+\s+(\d+) (.*)$")
@@ -514,6 +520,7 @@ def verify_xfs_paths(image_path, verify_paths):
 def build_image(*, tar_path=None, cpio_path=None, size_bytes, out_path, verify_paths=()):
     mkfs_xfs = find_tool("mkfs.xfs")
     m_flag = xfs_m_flag(mkfs_xfs)
+    m_args = ["-m", m_flag] if m_flag is not None else []
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     if out.exists():
@@ -528,7 +535,7 @@ def build_image(*, tar_path=None, cpio_path=None, size_bytes, out_path, verify_p
             # via loopback mount so hard links, filenames with spaces, sticky bits, and xattrs
             # are preserved natively.
             subprocess.run(
-                [mkfs_xfs, "-f", "-q", "-b", f"size={BLOCK_SIZE}", "-m", m_flag, str(out)],
+                [mkfs_xfs, "-f", "-q", "-b", f"size={BLOCK_SIZE}", *m_args, str(out)],
                 check=True,
             )
             mnt = tmp_path / "mnt"
@@ -567,7 +574,7 @@ def build_image(*, tar_path=None, cpio_path=None, size_bytes, out_path, verify_p
                 [
                     mkfs_xfs, "-f", "-q",
                     "-b", f"size={BLOCK_SIZE}",
-                    "-m", m_flag,
+                    *m_args,
                     "-p", str(proto),
                     str(out),
                 ],

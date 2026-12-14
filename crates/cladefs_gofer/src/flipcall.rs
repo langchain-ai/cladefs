@@ -12,6 +12,8 @@
 //! - `[8..16]` reserved (zeroed).
 //! - `[16..]`  datagram payload buffer (`data_cap = window_len - 16`).
 
+#![deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+
 use std::ffi::c_void;
 use std::io;
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd, RawFd};
@@ -42,7 +44,7 @@ pub fn host_page_size() -> usize {
 /// Rounds `size` up to the next multiple of the host OS page size.
 pub fn round_up_to_page(size: usize) -> Option<usize> {
     let ps = host_page_size();
-    size.checked_add(ps.checked_sub(1)?).map(|v| v & !(ps - 1))
+    size.checked_next_multiple_of(ps)
 }
 
 /// Owns a `memfd` sealed with `F_SEAL_SHRINK | F_SEAL_SEAL` from which `flipcall` packet windows
@@ -210,6 +212,7 @@ impl ShutdownHandle {
         // SAFETY: `packet` is page-aligned and holds the 4-byte `conn_state` at offset 0.
         let cs = unsafe { &*(self.mapping.packet.cast::<AtomicU32>()) };
         cs.store(CS_SHUTDOWN, Ordering::Release);
+        // Shutdown wakes any waiter still attached to this mapping.
         let _ = futex_wake(self.mapping.packet.cast::<u32>(), i32::MAX);
     }
 }
@@ -258,7 +261,7 @@ impl Endpoint {
             return Err(io::Error::last_os_error());
         }
         let packet = ptr.cast::<u8>();
-        let data_cap = (desc.length - PACKET_HEADER_BYTES) as u32;
+        let data_cap = desc.length.saturating_sub(PACKET_HEADER_BYTES) as u32;
         let mapping = std::sync::Arc::new(MappedWindow { packet, window_len: desc.length });
         let shutdown = std::sync::Arc::new(ShutdownHandle {
             mapping: std::sync::Arc::clone(&mapping),
@@ -488,4 +491,27 @@ fn futex_wait(addr: *const u32, expected: u32) -> io::Result<()> {
         return Err(e);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod bounds {
+    use super::*;
+    use proptest::prelude::*;
+    proptest! {
+        #[test]
+        fn datagram_fits_the_window(edge in any::<u32>()) {
+            let mut allocator = PacketWindowAllocator::new().unwrap();
+            let window = allocator.allocate(1).unwrap();
+            let endpoint = Endpoint::new_server(allocator.fd().as_raw_fd(), window).unwrap();
+            let cap = endpoint.data_cap();
+            for len in [0, 1, cap.saturating_sub(1), cap, cap.saturating_add(1), u32::MAX, edge] {
+                let bytes = endpoint.read_data(len);
+                prop_assert_eq!(bytes.is_ok(), len <= cap);
+                if let Ok(bytes) = bytes {
+                    prop_assert_eq!(bytes.len(), len as usize);
+                    prop_assert!(bytes.iter().all(|b| *b == 0));
+                }
+            }
+        }
+    }
 }

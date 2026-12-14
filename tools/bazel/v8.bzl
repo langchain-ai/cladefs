@@ -106,6 +106,17 @@ def _v8_archive_impl(ctx):
     if wasm_obj_new != wasm_obj_src:
         ctx.file("src/wasm/wasm-objects.cc", wasm_obj_new, executable = False)
 
+    # Patch 0004 adds `jit_generation` to `UnpublishedWasmCode`; update the `#if DEBUG`
+    # structured binding in `module-compiler.cc` so non-opt/debug builds also compile cleanly.
+    mc_path = ctx.path("src/wasm/module-compiler.cc")
+    mc_src = ctx.read(mc_path)
+    mc_new = mc_src.replace(
+        "for (const auto& [code, assumptions] : unpublished_code) {",
+        "for (const auto& [code, assumptions, jit_generation] : unpublished_code) {",
+    )
+    if mc_new != mc_src:
+        ctx.file("src/wasm/module-compiler.cc", mc_new, executable = False)
+
     return ctx.repo_metadata(reproducible = True)
 
 v8_archive = repository_rule(

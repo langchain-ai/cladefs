@@ -226,6 +226,7 @@ fn copy_and_sha256_bounded(src: &Path, dst: &Path, max_bytes: u64) -> Result<Str
             Ok(n) => n,
             Err(e) => {
                 drop(out);
+                // Cleanup only. The path may already be gone.
                 let _ = std::fs::remove_file(dst);
                 return Err(Status::failed_precondition(format!(
                     "reading snapshot file {}: {e}",
@@ -236,6 +237,7 @@ fn copy_and_sha256_bounded(src: &Path, dst: &Path, max_bytes: u64) -> Result<Str
         total = total.saturating_add(n as u64);
         if total > max_bytes {
             drop(out);
+            // Cleanup only. The path may already be gone.
             let _ = std::fs::remove_file(dst);
             return Err(Status::failed_precondition(format!(
                 "snapshot file {} exceeds limit of {max_bytes} bytes",
@@ -244,6 +246,7 @@ fn copy_and_sha256_bounded(src: &Path, dst: &Path, max_bytes: u64) -> Result<Str
         }
         if let Err(e) = out.write_all(&buf[..n]) {
             drop(out);
+            // Cleanup only. The path may already be gone.
             let _ = std::fs::remove_file(dst);
             return Err(Status::internal(format!(
                 "writing private snapshot copy {}: {e}",
@@ -290,6 +293,7 @@ impl ScratchDir {
                         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
                         .open(&path)
                         .map_err(|e| {
+                            // Cleanup only. The path may already be gone.
                             let _ = std::fs::remove_dir(&path);
                             Status::failed_precondition(format!(
                                 "opening snapshot scratch directory {}: {e}",
@@ -297,6 +301,7 @@ impl ScratchDir {
                             ))
                         })?;
                     let meta = dir.metadata().map_err(|e| {
+                        // Cleanup only. The path may already be gone.
                         let _ = std::fs::remove_dir(&path);
                         Status::failed_precondition(format!(
                             "stat snapshot scratch directory {}: {e}",
@@ -448,30 +453,92 @@ fn read_snapshot_meta(snapshot_path: &Path) -> Result<SnapshotMeta, Status> {
 
 /// Owned auto-created ephemeral `Kind::Memory` cell and its `ServeMemory` listener handle.
 struct AutoMemCell {
-    cladefs: libcladefs::Daemon,
+    memory_work: watch::Receiver<()>,
+    cladefs: crate::cladefs::CladefsBackend,
     cell: libcladefs::CellId,
-    served: libcladefs::ServedMemory,
+    served: crate::cladefs::ServedMemoryHandle,
 }
 
 impl AutoMemCell {
+    /// Deletes the ephemeral memory cell, briefly retrying `EBUSY` in external-daemon mode while
+    /// the external `ServeMemory` thread drops its open cell reference after Firecracker exits.
+    async fn delete_with_retry(
+        cladefs: &crate::cladefs::CladefsBackend,
+        cell: libcladefs::CellId,
+        attempts: usize,
+        interval: Duration,
+    ) -> Result<(), libcladefs::Errno> {
+        for attempt in 0..attempts {
+            match cladefs.delete_cell(cell).await {
+                Ok(()) | Err(libcladefs::Errno::ENOENT) => return Ok(()),
+                Err(libcladefs::Errno::EBUSY) if attempt + 1 < attempts => {
+                    tokio::time::sleep(interval).await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(libcladefs::Errno::EBUSY)
+    }
+
+    /// Deletes an ephemeral memory cell after startup fails or is cancelled.
+    ///
+    /// A listener on either backend can outlive the cancelled call. The cell may remain
+    /// `EBUSY` if Firecracker never connected or if `Start` was cancelled/errored after the RPC
+    /// reached the daemon. Retry briefly inline, then finish reaping asynchronously past
+    /// the 15s deadline so neither the caller blocks for 15s nor the ephemeral memory cell leaks.
+    async fn delete_on_start_failure(
+        memory_work: watch::Receiver<()>,
+        cladefs: crate::cladefs::CladefsBackend,
+        cell: libcladefs::CellId,
+    ) {
+        match Self::delete_with_retry(&cladefs, cell, 4, Duration::from_millis(50)).await {
+            Ok(()) => {}
+            Err(libcladefs::Errno::EBUSY) => {
+                tokio::spawn(async move {
+                    let _work = memory_work;
+                    if let Err(err) =
+                        Self::delete_with_retry(&cladefs, cell, 40, Duration::from_millis(500))
+                            .await
+                    {
+                        log::warn!(
+                            "machined: deferred delete of auto-ephemeral memory cell \
+                             {cell}: {err:?}"
+                        );
+                    }
+                });
+            }
+            Err(err) => {
+                log::warn!("machined: deleting auto-ephemeral memory cell {cell}: {err:?}");
+            }
+        }
+    }
+
     /// Cancels any still-pending `ServeMemory` listener via its owned atomic cancel flag, waits
     /// for its open cell reference to drop, and deletes the ephemeral memory cell on startup
     /// failure (leaving socket unlinking exclusively to the listener thread).
     async fn abort_and_delete(self) {
-        let mut served = self.served;
-        let _ = tokio::task::spawn_blocking(move || served.abort_and_join()).await;
-        if let Err(err) = self.cladefs.delete_cell(self.cell).await {
-            log::warn!("machined: deleting auto-ephemeral memory cell {}: {err:?}", self.cell);
+        let Self { memory_work, cladefs, cell, served } = self;
+        if let crate::cladefs::ServedMemoryHandle::Embedded(mut served) = served {
+            // `ServedMemory::abort_and_join` joins a short-lived listener thread and cannot panic.
+            let _ = tokio::task::spawn_blocking(move || served.abort_and_join()).await;
         }
+        Self::delete_on_start_failure(memory_work, cladefs, cell).await;
     }
 
     /// Waits for the `ServeMemory` serving thread to finish after Firecracker exits, then deletes
     /// the ephemeral memory cell.
     async fn join_and_delete(self) {
-        let mut served = self.served;
-        let _ = tokio::task::spawn_blocking(move || served.join()).await;
-        if let Err(err) = self.cladefs.delete_cell(self.cell).await {
-            log::warn!("machined: deleting auto-ephemeral memory cell {}: {err:?}", self.cell);
+        let Self { cladefs, cell, served, memory_work: _work } = self;
+        let (attempts, interval) = match served {
+            crate::cladefs::ServedMemoryHandle::Embedded(mut served) => {
+                // `ServedMemory::join` joins the serving thread after Firecracker exited.
+                let _ = tokio::task::spawn_blocking(move || served.join()).await;
+                (1, Duration::ZERO)
+            }
+            crate::cladefs::ServedMemoryHandle::External => (100, Duration::from_millis(50)),
+        };
+        if let Err(err) = Self::delete_with_retry(&cladefs, cell, attempts, interval).await {
+            log::warn!("machined: deleting auto-ephemeral memory cell {cell}: {err:?}");
         }
     }
 }
@@ -528,6 +595,7 @@ impl VsockBridge {
         use std::os::unix::ffi::OsStrExt as _;
         use std::os::unix::fs::PermissionsExt as _;
 
+        // Cleanup only. The path may already be gone.
         let _ = std::fs::remove_file(&public_vsock);
         let public_target = symlink_target_from(&public_vsock, private_vsock)?;
         symlink(&public_target, &public_vsock).map_err(|e| {
@@ -550,6 +618,7 @@ impl VsockBridge {
             jail_os.push(format!("_{port}"));
             let jail_sock = PathBuf::from(jail_os);
 
+            // Cleanup only. The path may already be gone.
             let _ = std::fs::remove_file(&jail_sock);
             let listener = tokio::net::UnixListener::bind(&jail_sock).map_err(|e| {
                 Status::internal(format!(
@@ -567,6 +636,7 @@ impl VsockBridge {
             // SAFETY: valid NUL-terminated path to the socket we just bound in our exclusive dir.
             if unsafe { libc::lchown(c_sock.as_ptr(), vm_uid, vm_gid) } < 0 {
                 let err = std::io::Error::last_os_error();
+                // Cleanup only. The path may already be gone.
                 let _ = std::fs::remove_file(&jail_sock);
                 return Err(Status::internal(format!(
                     "chown jailed vsock port proxy {}: {err}",
@@ -576,6 +646,7 @@ impl VsockBridge {
             if let Err(e) =
                 std::fs::set_permissions(&jail_sock, std::fs::Permissions::from_mode(0o600))
             {
+                // Cleanup only. The path may already be gone.
                 let _ = std::fs::remove_file(&jail_sock);
                 return Err(Status::internal(format!(
                     "chmod jailed vsock port proxy {}: {e}",
@@ -600,6 +671,7 @@ impl VsockBridge {
                         tokio::time::sleep(Duration::from_millis(50)).await;
                         continue;
                     };
+                    // No credentials means the connection is refused.
                     let allowed = from_fc.peer_cred().ok().is_some_and(|cred| cred.uid() == vm_uid);
                     if !allowed {
                         continue;
@@ -628,13 +700,16 @@ impl VsockBridge {
 
 impl Drop for VsockBridge {
     fn drop(&mut self) {
+        // The worker may already have stopped.
         let _ = self.stop.send(true);
         for task in &self.tasks {
             task.abort();
         }
         for sock in &self.port_sockets {
+            // Cleanup only. The path may already be gone.
             let _ = std::fs::remove_file(sock);
         }
+        // Cleanup only. The path may already be gone.
         let _ = std::fs::remove_file(&self.public_vsock);
     }
 }
@@ -644,6 +719,7 @@ struct RemoveFileOnDrop(PathBuf);
 
 impl Drop for RemoveFileOnDrop {
     fn drop(&mut self) {
+        // Cleanup only. The path may already be gone.
         let _ = std::fs::remove_file(&self.0);
     }
 }
@@ -653,7 +729,7 @@ struct VmCleanup {
     vsock_bridge: Option<VsockBridge>,
     cgroup: Option<VmCgroup>,
     network: Option<LinuxNetwork>,
-    vm_cladefs_guard: Option<libcladefs::VmSocketGuard>,
+    vm_cladefs_guard: Option<crate::cladefs::VmSocketHandle>,
     caller_mem_grant: Option<CallerSocketGrant>,
     auto_mem: Option<AutoMemCell>,
     jail: Option<VmJail>,
@@ -664,7 +740,11 @@ impl VmCleanup {
         // Drop network, vsock bridge, cell-scoped cladefs listener, and cgroup first.
         drop(self.network.take());
         drop(self.vsock_bridge.take());
-        drop(self.vm_cladefs_guard.take());
+        if let Some(guard) = self.vm_cladefs_guard.take()
+            && let Err(e) = guard.close().await
+        {
+            log::warn!("machined: closing per-VM cladefs socket: {e}");
+        }
         if let Some(grant) = self.caller_mem_grant.take() {
             if aborted_before_connect {
                 grant.restore();
@@ -674,6 +754,7 @@ impl VmCleanup {
             }
         }
         if let Some(cg) = self.cgroup.take() {
+            // Already shutting down. No new work depends on this cleanup.
             let _ = tokio::task::spawn_blocking(move || cg.cleanup()).await;
         }
         if let Some(auto_mem) = self.auto_mem.take() {
@@ -686,6 +767,7 @@ impl VmCleanup {
         // Remove the per-VM jail directory and release the UID/GID lease LAST, only after
         // Firecracker is reaped and all socket listeners inside the jail have stopped.
         if let Some(jail) = self.jail.take() {
+            // Already shutting down. No new work depends on this cleanup.
             let _ = tokio::task::spawn_blocking(move || jail.cleanup()).await;
         }
     }
@@ -729,7 +811,7 @@ async fn or_cancelled<T>(
     tokio::select! {
         biased;
         _ = cancel.wait_for(|&c| c) => {
-            Err(Status::cancelled("machine start aborted by forced delete"))
+            Err(Status::cancelled("machine startup cancelled"))
         }
         res = fut => Ok(res),
     }
@@ -743,7 +825,7 @@ impl Vm {
         console: impl Write + Send + 'static,
     ) -> Result<Self, Status> {
         if *ctx.cancel.borrow() {
-            return Err(Status::cancelled("machine start aborted by forced delete"));
+            return Err(Status::cancelled("machine startup cancelled"));
         }
         let plan = checks::plan(&ctx.images, &spec)?;
         let host_cpu = if plan.cpu_template == CpuTemplate::None {
@@ -946,12 +1028,19 @@ impl Vm {
                 }
             },
             None => {
-                let mem_cell = match or_cancelled(
-                    &mut ctx.cancel,
-                    ctx.cladefs.create_ephemeral_memory_cell(root_cell.tenant, memory_bytes),
-                )
-                .await
-                {
+                if *ctx.cancel.borrow() {
+                    cleanup.jail = Some(jail);
+                    cleanup.finish(true).await;
+                    return Err(Status::cancelled("machine startup cancelled"));
+                }
+                // Creation can commit even if the caller disappears. Keep
+                // ownership of the reply until the minted ID has an owner.
+                let creator = ctx.cladefs.clone();
+                let tenant = root_cell.tenant;
+                let mut creating = Box::pin(async move {
+                    creator.create_ephemeral_memory_cell(tenant, memory_bytes).await
+                });
+                let mem_cell = match or_cancelled(&mut ctx.cancel, &mut creating).await {
                     Ok(Ok(c)) => c,
                     Ok(Err(e)) => {
                         cleanup.jail = Some(jail);
@@ -959,6 +1048,20 @@ impl Vm {
                         return Err(errno_status("creating ephemeral memory cell", e));
                     }
                     Err(cancelled) => {
+                        let backend = ctx.cladefs.clone();
+                        tokio::spawn(async move {
+                            match creating.await {
+                                Ok(cell) => {
+                                    AutoMemCell::delete_on_start_failure(
+                                        ctx.memory_work,
+                                        backend,
+                                        cell,
+                                    )
+                                    .await
+                                }
+                                Err(err) => log::debug!("cancelled memory allocation: {err:?}"),
+                            }
+                        });
                         cleanup.jail = Some(jail);
                         cleanup.finish(true).await;
                         return Err(cancelled);
@@ -973,20 +1076,34 @@ impl Vm {
                 {
                     Ok(Ok(s)) => s,
                     Ok(Err(e)) => {
-                        let _ = ctx.cladefs.delete_cell(mem_cell).await;
+                        AutoMemCell::delete_on_start_failure(
+                            ctx.memory_work,
+                            ctx.cladefs.clone(),
+                            mem_cell,
+                        )
+                        .await;
                         cleanup.jail = Some(jail);
                         cleanup.finish(true).await;
                         return Err(errno_status("serving ephemeral memory cell", e));
                     }
                     Err(cancelled) => {
-                        let _ = ctx.cladefs.delete_cell(mem_cell).await;
+                        AutoMemCell::delete_on_start_failure(
+                            ctx.memory_work,
+                            ctx.cladefs.clone(),
+                            mem_cell,
+                        )
+                        .await;
                         cleanup.jail = Some(jail);
                         cleanup.finish(true).await;
                         return Err(cancelled);
                     }
                 };
-                cleanup.auto_mem =
-                    Some(AutoMemCell { cladefs: ctx.cladefs.clone(), cell: mem_cell, served });
+                cleanup.auto_mem = Some(AutoMemCell {
+                    memory_work: ctx.memory_work.clone(),
+                    cladefs: ctx.cladefs.clone(),
+                    cell: mem_cell,
+                    served,
+                });
             }
         }
 
@@ -1021,20 +1138,13 @@ impl Vm {
         cleanup.jail = Some(jail);
 
         let fc_id = format!("vm-{seq}");
-        let mut child =
-            match or_cancelled(&mut ctx.cancel, spawn_firecracker(&fc_id, spawn_plan, netns_fd))
-                .await
-            {
-                Ok(Ok(c)) => ChildKillOnDrop::new(c),
-                Ok(Err(e)) => {
-                    cleanup.finish(true).await;
-                    return Err(e);
-                }
-                Err(cancelled) => {
-                    cleanup.finish(true).await;
-                    return Err(cancelled);
-                }
-            };
+        let mut child = match spawn_firecracker(&fc_id, spawn_plan, netns_fd, &ctx.cancel).await {
+            Ok(child) => child,
+            Err(e) => {
+                cleanup.finish(true).await;
+                return Err(e);
+            }
+        };
         let pid = child.as_ref().id();
 
         // Place Firecracker into its own per-VM cgroup v2 leaf BEFORE booting guest memory.
@@ -1319,11 +1429,13 @@ impl Vm {
             let meta = match read_snapshot_meta(&verify_src) {
                 Ok(m) => m,
                 Err(err) => {
+                    // Cleanup only. The path may already be gone.
                     let _ = std::fs::remove_file(&verify_dst);
                     return Err(err);
                 }
             };
             if actual_sha256 != meta.state_sha256 {
+                // Cleanup only. The path may already be gone.
                 let _ = std::fs::remove_file(&verify_dst);
                 return Err(Status::failed_precondition(format!(
                     "snapshot file {} digest does not match its metadata sidecar (mismatched or \
@@ -1521,20 +1633,13 @@ impl Vm {
         cleanup.jail = Some(jail);
 
         let fc_id = format!("vm-{seq}");
-        let mut child =
-            match or_cancelled(&mut ctx.cancel, spawn_firecracker(&fc_id, spawn_plan, netns_fd))
-                .await
-            {
-                Ok(Ok(c)) => ChildKillOnDrop::new(c),
-                Ok(Err(e)) => {
-                    cleanup.finish(true).await;
-                    return Err(e);
-                }
-                Err(cancelled) => {
-                    cleanup.finish(true).await;
-                    return Err(cancelled);
-                }
-            };
+        let mut child = match spawn_firecracker(&fc_id, spawn_plan, netns_fd, &ctx.cancel).await {
+            Ok(child) => child,
+            Err(e) => {
+                cleanup.finish(true).await;
+                return Err(e);
+            }
+        };
         let pid = child.as_ref().id();
 
         let cgroup = match VmCgroup::attach(
@@ -1558,7 +1663,7 @@ impl Vm {
         spawn_console_pump(stdout, console.clone());
         spawn_console_pump(stderr, console);
 
-        let load_res: Result<proto::MachineSpec, Status> = async {
+        let load = async {
             wait_for_socket(&api_sock, child.as_mut()).await?;
 
             let stream_listener = format!("{}_{}", jail::JAIL_VSOCK_PATH, CLADEFS_VSOCK_PORT);
@@ -1622,6 +1727,7 @@ impl Vm {
             let load_call =
                 fc_http::request(&api_sock, "PUT", "/snapshot/load", Some(&body), SNAPSHOT_TIMEOUT)
                     .await;
+            // Cleanup only. The path may already be gone.
             let _ = std::fs::remove_file(&verified_snap);
             load_call?;
 
@@ -1670,10 +1776,8 @@ impl Vm {
                 cpu_template: restored_cpu_template.clone().unwrap_or_default(),
                 extra_disks: restored_cfg.extra_disks,
             })
-        }
-        .await;
-
-        let restored_spec = match load_res {
+        };
+        let restored_spec = match or_cancelled(&mut ctx.cancel, load).await.and_then(|r| r) {
             Ok(spec) => spec,
             Err(err) => {
                 child.kill_and_wait().await;
@@ -1839,6 +1943,7 @@ impl Vm {
             }
             let mut guard = child_slot.lock().await;
             if let Some(c) = guard.as_mut() {
+                // Reap on teardown. The child may already be gone.
                 let _ = c.kill();
             }
         });
@@ -2070,6 +2175,7 @@ impl Vm {
 
     pub(crate) async fn wait(&self) -> Ended {
         let mut ended = self.ended.clone();
+        // Missing exit status is handled as a lost worker below.
         let how = ended.wait_for(Option::is_some).await.ok().and_then(|h| h.clone());
         how.unwrap_or_else(|| Ended::Failed("firecracker waiter ended unexpectedly".into()))
     }
@@ -2098,6 +2204,7 @@ fn write_snapshot_meta_file(
             },
         )?;
     if let Err(e) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+        // Cleanup only. The path may already be gone.
         let _ = std::fs::remove_file(tmp);
         return Err(Status::internal(format!(
             "writing snapshot metadata {}: {e}",
@@ -2587,8 +2694,11 @@ impl ChildKillOnDrop {
 
     async fn kill_and_wait(&mut self) {
         if let Some(mut child) = self.0.take() {
+            // Already shutting down. No new work depends on this cleanup.
             let _ = tokio::task::spawn_blocking(move || {
+                // Reap on teardown. The child may already be gone.
                 let _ = child.kill();
+                // Reap on teardown. The child may already be gone.
                 let _ = child.wait();
             })
             .await;
@@ -2603,7 +2713,10 @@ impl ChildKillOnDrop {
 impl Drop for ChildKillOnDrop {
     fn drop(&mut self) {
         if let Some(mut child) = self.0.take() {
+            // Last resort if even the task awaiting the spawner disappeared.
             let _ = child.kill();
+            // Reap even if the child exited before kill. Drop has no caller to notify.
+            let _ = child.wait();
         }
     }
 }
@@ -2612,7 +2725,7 @@ struct SpawnRequest {
     fc_id: String,
     jail_plan: JailSpawnPlan,
     netns_fd: Option<Arc<OwnedFd>>,
-    reply: oneshot::Sender<std::io::Result<std::process::Child>>,
+    reply: oneshot::Sender<std::io::Result<ChildKillOnDrop>>,
 }
 
 /// Process-lifetime spawner thread so `PR_SET_PDEATHSIG(SIGKILL)` is tied to a thread that lives
@@ -2638,7 +2751,8 @@ fn firecracker_spawner() -> &'static std::sync::mpsc::Sender<SpawnRequest> {
                         req.jail_plan,
                         req.netns_fd,
                     );
-                    let _ = req.reply.send(res);
+                    // A lost receiver drops the guard, even after send succeeds.
+                    let _ = req.reply.send(res.map(ChildKillOnDrop::new));
                 }
             })
             .expect("spawning machined Firecracker spawner thread");
@@ -2659,11 +2773,14 @@ fn raise_negative_oom_score_adj(path: &std::ffi::CStr) {
         }
         let mut first = [0u8; 1];
         let n = libc::read(rfd, first.as_mut_ptr().cast::<libc::c_void>(), 1);
+        // Close the handoff pipe even if the child already exited.
         let _ = libc::close(rfd);
         if n == 1 && first[0] == b'-' {
             let wfd = libc::open(path.as_ptr(), libc::O_WRONLY | libc::O_TRUNC | libc::O_CLOEXEC);
             if wfd >= 0 {
+                // Close the handoff pipe even if the child already exited.
                 let _ = libc::write(wfd, b"0\n".as_ptr().cast::<libc::c_void>(), 2);
+                // Close the handoff pipe even if the child already exited.
                 let _ = libc::close(wfd);
             }
         }
@@ -2734,15 +2851,34 @@ async fn spawn_firecracker(
     fc_id: &str,
     jail_plan: JailSpawnPlan,
     netns_fd: Option<Arc<OwnedFd>>,
-) -> Result<Child, Status> {
+    cancel: &watch::Receiver<bool>,
+) -> Result<ChildKillOnDrop, Status> {
+    if *cancel.borrow() {
+        return Err(Status::cancelled("machine startup cancelled"));
+    }
     let (reply_tx, reply_rx) = oneshot::channel();
     firecracker_spawner()
         .send(SpawnRequest { fc_id: fc_id.to_owned(), jail_plan, netns_fd, reply: reply_tx })
         .map_err(|_| Status::internal("machined Firecracker spawner thread exited"))?;
-    reply_rx
+    take_spawned(fc_id, cancel, reply_rx).await
+}
+
+/// Once submitted, retain the jail and UID lease until the spawner
+/// answers and a cancelled child has actually been reaped.
+async fn take_spawned(
+    fc_id: &str,
+    cancel: &watch::Receiver<bool>,
+    reply_rx: oneshot::Receiver<std::io::Result<ChildKillOnDrop>>,
+) -> Result<ChildKillOnDrop, Status> {
+    let mut child = reply_rx
         .await
         .map_err(|_| Status::internal("machined Firecracker spawner dropped reply"))?
-        .map_err(|e| Status::internal(format!("spawning isolated Firecracker {fc_id}: {e}")))
+        .map_err(|e| Status::internal(format!("spawning isolated Firecracker {fc_id}: {e}")))?;
+    if *cancel.borrow() {
+        child.kill_and_wait().await;
+        return Err(Status::cancelled("machine startup cancelled"));
+    }
+    Ok(child)
 }
 
 async fn wait_for_socket(api_sock: &Path, child: &mut Child) -> Result<(), Status> {
@@ -2778,8 +2914,9 @@ fn spawn_console_pump(
     // SAFETY: valid owned pipe fd; setting O_NONBLOCK for Tokio AsyncFd polling.
     unsafe {
         let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
-        if flags >= 0 {
-            let _ = libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+        if flags < 0 || libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            log::warn!("machined: cannot poll console pipe: {}", std::io::Error::last_os_error());
+            return;
         }
     }
     // SAFETY: `fd` is an exclusively owned `OwnedFd` that remains open until `AsyncFd` is dropped.
@@ -2801,9 +2938,11 @@ fn spawn_console_pump(
             match res {
                 Ok(Ok(0)) => return,
                 Ok(Err(e)) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                // Stop forwarding on a failed read.
                 Ok(Err(_)) => return,
                 Ok(Ok(n)) => {
                     let mut out = console.lock().unwrap_or_else(|e| e.into_inner());
+                    // Diagnostic output only. The console consumer may be gone.
                     let _ = out.write_all(&buf[..n]);
                 }
                 Err(_would_block) => {}
@@ -2841,4 +2980,25 @@ fn read_fc_log_tail(path: &Path) -> String {
         body = body[cut..].to_owned();
     }
     format!("{prefix}{body}")
+}
+
+#[cfg(test)]
+mod spawn_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancellation_during_spawn_waits_for_child_reaping() {
+        let (cancel, cancelled) = watch::channel(false);
+        let (reply, spawned) = oneshot::channel();
+        let receiving = take_spawned("test", &cancelled, spawned);
+        tokio::pin!(receiving);
+        assert!(futures::poll!(&mut receiving).is_pending());
+        cancel.send_replace(true);
+        assert!(futures::poll!(&mut receiving).is_pending());
+        let child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let process = PathBuf::from(format!("/proc/{}", child.id()));
+        assert!(reply.send(Ok(ChildKillOnDrop::new(child))).is_ok());
+        assert!(matches!(receiving.await, Err(e) if e.code() == Code::Cancelled));
+        assert!(!process.try_exists().unwrap(), "cancelled child is still live or unreaped");
+    }
 }

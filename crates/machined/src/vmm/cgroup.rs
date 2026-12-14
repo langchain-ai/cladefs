@@ -69,6 +69,7 @@ impl VmCgroup {
             }
             let path = entry.path();
             if path.is_dir() {
+                // Cleanup only. The path may already be gone.
                 let _ = fs::remove_dir(&path);
             }
         }
@@ -116,9 +117,11 @@ impl VmCgroup {
             match fs::remove_dir(&self.path) {
                 Ok(()) => return,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+                // Retry removal after the kernel releases the cgroup.
                 Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
             }
         }
+        // Cleanup only. The path may already be gone.
         let _ = fs::remove_dir(&self.path);
     }
 }
@@ -189,6 +192,7 @@ fn attach_inner(base: &Path, machine_name: &str, pid: u32) -> io::Result<VmCgrou
     // Verify the memory controller and PSI are active BEFORE migrating `pid` into the leaf, so on
     // failure the empty leaf can be removed immediately without stranding an occupied directory.
     if !leaf.join("memory.current").exists() || !leaf.join("memory.pressure").exists() {
+        // Cleanup only. The path may already be gone.
         let _ = fs::remove_dir(&leaf);
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -200,6 +204,7 @@ fn attach_inner(base: &Path, machine_name: &str, pid: u32) -> io::Result<VmCgrou
     }
     // Move Firecracker into the verified leaf cgroup.
     if let Err(e) = fs::write(leaf.join("cgroup.procs"), format!("{pid}\n")) {
+        // Cleanup only. The path may already be gone.
         let _ = fs::remove_dir(&leaf);
         return Err(e);
     }
@@ -211,11 +216,13 @@ fn enable_memory_subtree(dir: &Path) {
     if let Ok(cur) = fs::read_to_string(&sc)
         && !cur.split_whitespace().any(|c| c == "memory")
     {
+        // The subsequent controller file check determines availability.
         let _ = fs::write(&sc, "+memory\n");
     }
 }
 
 fn read_self_cgroup_rel() -> Option<String> {
+    // No readable cgroup location means no usable delegation.
     let raw = fs::read_to_string("/proc/self/cgroup").ok()?;
     for line in raw.lines() {
         if let Some(rest) = line.strip_prefix("0::") {

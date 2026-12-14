@@ -397,6 +397,18 @@ service Cladefsd {
   rpc StopNfs(StopNfsRequest) returns (StopNfsResponse);
   // Lists active NFSv4 exports (ServeNfs), their addresses, and traffic counters.
   rpc ListNfsExports(ListNfsExportsRequest) returns (ListNfsExportsResponse);
+  // Serves VM processes connecting to a new per-VM Unix socket scoped exclusively to the
+  // authorized managed cells (all belonging to the same tenant, sharing that tenant's arena and
+  // DAX windows, refusing any other cell ID or cell creation with EACCES, and enforcing per-cell
+  // read_only with EROFS). Mode 0600, owned by (uid, gid) when given or the daemon's user
+  // otherwise. When peer_pid is set, only connections whose OS peer PID matches peer_pid are
+  // accepted (LOCAL_PEERPID on macOS, SO_PEERCRED on Linux).
+  //
+  // The caller sends one initial ServeVmCellsRequest naming the grants and absolute socket path,
+  // receives one ServeVmCellsResponse once the listener is bound, and keeps the stream open for
+  // the VM's lifetime. Half-closing or cancelling the request stream (or daemon drain) stops the
+  // listener, unlinks the socket, and closes the response stream.
+  rpc ServeVmCells(stream ServeVmCellsRequest) returns (stream ServeVmCellsResponse);
 }
 
 // A version of a Kind::Disk cell to mount as a read-only block device.
@@ -709,6 +721,12 @@ message DiskInfo {
   bool under_pressure = 15;
   // Configured per-disk dirty-page hard ceiling in bytes (0 if auto-divided).
   uint64 dirty_budget_bytes = 16;
+  // Persistent RFC 9562 UUIDv7 of this disk's POSIX WAL (empty if offline/unset).
+  string wal_id = 17;
+  // Pre-extended bytes allocated across live POSIX WAL segments for this disk.
+  uint64 wal_used_bytes = 18;
+  // Configured or auto-sized soft byte budget for this disk's POSIX WAL (0 if uncapped).
+  uint64 wal_max_bytes = 19;
 }
 
 // Live runtime governance update for one managed disk.
@@ -886,7 +904,7 @@ enum ImportFilesystem {
   // A sparse ext4 filesystem inside a block-device cell (for `F_DISK` / `/dev/vextN` with
   // `-o dax=always` and online grow via `resize2fs`).
   IMPORT_FILESYSTEM_EXT4 = 1;
-  // A sparse XFS filesystem (`-m reflink=0`) inside a block-device cell (for `F_DISK` /
+  // A sparse XFS filesystem inside a block-device cell (for `F_DISK` /
   // `/dev/vextN` with `-o dax=always` and online grow via `xfs_growfs`; minimum 300 MiB).
   IMPORT_FILESYSTEM_XFS = 2;
   // A caller-built raw sparse disk image file (e.g. XFS or ext4) streamed directly into a
@@ -1294,6 +1312,10 @@ message StatCellResponse {
   // holding unuploaded commits (`Record::wal`, board 16717), or empty if no WAL owns unuploaded
   // commits.
   string wal_id = 37;
+  // Logical capacity (in bytes) of the cell: for initialized Kind::Disk cells, the persisted
+  // BlockDevice image size rather than the CoW-padded OpenCell quota (`capacity`). Zero on older
+  // daemons that do not populate this field.
+  uint64 logical_capacity = 38;
 }
 
 // Asks for the cells the daemon serves.
@@ -1403,9 +1425,12 @@ message GetStatsResponse {
   // The incarnation of its ephemeral cells' directory (CLADEFSD_EPHEMERAL), which their
   // references name and DecommissionHost takes (board 8521): 0 if it keeps none.
   uint64 incarnation = 6;
-  // Hyphenated RFC 9562 UUIDv7 of this daemon's open POSIX WAL (`[wal].dir`, board 16717), or
-  // empty if `[wal].dir` is not configured.
+  // Hyphenated RFC 9562 UUIDv7 of this daemon's primary (first) open POSIX WAL (boards 16717,
+  // 16996), or empty if no POSIX WAL is open.
   string wal_id = 7;
+  // Hyphenated RFC 9562 UUIDv7s of all open POSIX WALs on this daemon (one per healthy managed
+  // disk by default, or one shared volume when `[wal].dir` is configured; board 16996).
+  repeated string wal_ids = 8;
 }
 
 // A VM process, and its guest, as it answered, or as the daemon has it if it didn't.
@@ -1768,3 +1793,33 @@ message AbortEphemeralPromotionRequest {
 
 // The pre-copy promotion is aborted.
 message AbortEphemeralPromotionResponse {}
+
+// One managed cell authorized on a per-VM cell-scoped Unix socket (ServeVmCells).
+message VmCellGrant {
+  // The cell's tenant (0 for the default tenant).
+  uint64 tenant = 1;
+  // The managed cell ID (must be non-zero).
+  uint64 cell = 2;
+  // When true, cladefsd opens the cell read-only and refuses all guest mutations with EROFS.
+  bool read_only = 3;
+}
+
+// Initial request for ServeVmCells. Sent once on the request stream; keeping the request stream
+// open keeps the per-VM socket listening until half-close, cancel, or daemon drain.
+message ServeVmCellsRequest {
+  // Managed cells authorized on this per-VM socket (non-empty, all belonging to the same tenant,
+  // no duplicate cell IDs).
+  repeated VmCellGrant cells = 1;
+  // Absolute host Unix socket path to bind (mode 0600; must not exist, parent dir must exist).
+  string socket = 2;
+  // Optional UID to own the socket (default: daemon's UID).
+  optional uint32 uid = 3;
+  // Optional GID to own the socket (default: daemon's GID).
+  optional uint32 gid = 4;
+  // Optional OS peer PID allowed to connect (LOCAL_PEERPID on macOS, SO_PEERCRED on Linux).
+  optional uint32 peer_pid = 5;
+}
+
+// Emitted once on the ServeVmCells response stream as soon as the per-VM socket is bound and
+// listening. The response stream closes once the listener has been stopped and the socket unlinked.
+message ServeVmCellsResponse {}

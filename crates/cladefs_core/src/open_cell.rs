@@ -29,7 +29,7 @@ mod opening;
 #[cfg(test)]
 mod tests;
 
-pub use opening::{InspectedCell, Opening};
+pub use opening::{ArenaChoice, InspectedCell, Opening};
 
 use crate::cache::{CachedExtent, CachedIn};
 use crate::cell_dir;
@@ -43,7 +43,7 @@ use crate::host_cell;
 #[cfg(not(madsim))]
 use crate::host_cell::CellOf;
 use crate::memory::{VolatileSlice, VolatileSliceMut, gather, scatter};
-use crate::pages::{Arena, ArenaId};
+use crate::pages::ArenaId;
 use crate::stats::{self, Counter};
 use bucket_cell::cell::Kind;
 use bucket_cell::layout::CellId;
@@ -483,7 +483,8 @@ pub async fn release(cell: Arc<OpenCell>) {
         // Mark closing synchronously before awaiting close so a concurrent opener waits for close
         // instead of observing `claimed[id] == false` and failing with `EBUSY` (board 11340).
         cell.mark_closing();
-        cell.close().await;
+        // Last-owner cleanup must outlive even a disconnected control call.
+        crate::caller::finish_to_end(cell.close()).await;
     }
 }
 
@@ -586,6 +587,7 @@ impl Drop for OpenCell {
             log::error!("cladefs: closing an extent store: {err:#}");
         }
         if self.is_ephemeral() {
+            // Reclaim what is free now. No caller needs the reclaimed count.
             let _ = self.host.cache().evict_owned_cell(self.cell(), Some(&self.local));
         }
     }
@@ -632,6 +634,7 @@ impl OpenCell {
             log::error!("cladefs: closing an extent store: {err:#}");
         }
         if self.is_ephemeral() {
+            // Reclaim what is free now. No caller needs the reclaimed count.
             let _ = self.host.cache().evict_owned_cell(self.cell(), Some(&self.local));
         }
         self.closed = true;
@@ -670,7 +673,9 @@ impl OpenCell {
     /// ([`Opening::here`]).
     #[cfg(not(madsim))]
     pub async fn create(path: impl AsRef<Path>, capacity: u64) -> Result<Self, Error> {
-        Opening::here()?.create(path, capacity, CellOf::New(host_cell::DEFAULT_TENANT)).await
+        Opening::here(crate::ArenaChoice::PublicOnly)?
+            .create(path, capacity, CellOf::New(host_cell::DEFAULT_TENANT))
+            .await
     }
 
     /// cladefs: where this open cell lives on the host.
@@ -1570,7 +1575,9 @@ impl OpenCell {
             if end > Self::MAX_EXTENT {
                 return Err(Errno::EINVAL);
             }
-            if self.host.cache().try_read_present(self.arenas.of(extent), extent, offset, data)? {
+            if let Some(arena) = self.arenas.of(extent)
+                && self.host.cache().try_read_present(arena, extent, offset, data)?
+            {
                 self.halt.check()?;
                 return Ok(());
             }
@@ -1585,6 +1592,9 @@ impl OpenCell {
     /// extent's, nor one the open cell doesn't hold.
     async fn read_cached(&self, extent: ExtentId, offset: u64, data: &mut [u8]) -> Result<bool> {
         self.halt.check()?;
+        if self.arenas.own().is_none() {
+            return Ok(false);
+        }
         let Some((len, false)) = self.local.extent(extent).map_err(errno)? else {
             return Ok(false);
         };
@@ -1699,7 +1709,10 @@ impl OpenCell {
         admitted.local().free(extent).map_err(errno)?;
         // cladefs: its pages, unless another open cell that asked for them holds it still, which
         // reads them through itself (TASK-79.7): one that holds it reads them anew.
-        let _ = self.host.cache().freed(&self.local, self.arenas.of(extent), extent);
+        if let Some(arena) = self.arenas.of(extent) {
+            // Cache eviction is best-effort; another live opener reloads from storage.
+            let _ = self.host.cache().freed(&self.local, arena, extent);
+        }
         // cladefs: the window's mappings of it, which kept its pages, map zeros instead: a guest
         // rewriting the same blocks, sealing each version (a database's log, fsynced at each
         // transaction), filled the cache with pages only the window's mappings kept, which no
@@ -1822,8 +1835,9 @@ impl OpenCell {
     }
 
     /// Makes the commits ordered so far durable on the host-shared POSIX WAL and guarantees
-    /// `<C>head.wal == Some(wal_id)` via CAS before returning (board 16717), then respects upload
-    /// lag bounds.
+    /// `<C>head.wal == Some(wal_id)` via CAS before returning (board 16717, board 17272), then
+    /// respects local cell-disk pressure via [`Self::within_lag`] (ignoring upload lag bounds
+    /// while the local disk has room).
     async fn make_wal_durable(&self) -> Result<()> {
         let epoch = self.local.last_commit().map_err(errno)?;
         if let Some(uploader) = self.uploader.as_ref() {
@@ -1867,7 +1881,7 @@ impl OpenCell {
                 upload_wait(epoch).run_async(uploaded).await.map_err(upload_errno)
             }
             None => {
-                let _ = self.make_local().await?;
+                self.make_local().await?;
                 Ok(())
             }
         }
@@ -1962,7 +1976,7 @@ impl OpenCell {
                 let admitted = self.admit(Changing::Contents)?;
                 if capacity.is_some() {
                     phase = local_cell::WriteCommitPhase::Commit;
-                    let _ = self.admit(Changing::Capacity)?;
+                    drop(self.admit(Changing::Capacity)?);
                     phase = local_cell::WriteCommitPhase::Write;
                 }
                 let started = std::time::Instant::now();
@@ -2081,7 +2095,7 @@ impl OpenCell {
         span.run_async(async {
             let admitted = self.admit(Changing::Contents)?;
             if capacity.is_some() {
-                let _ = self.admit(Changing::Capacity)?;
+                drop(self.admit(Changing::Capacity)?);
             }
             let started = std::time::Instant::now();
             let committed = self.commit_and_wait(&admitted, root, capacity, request).await;
@@ -2122,9 +2136,11 @@ impl OpenCell {
     }
 
     /// cladefs: returns once the open cell's commits are within the lag its uploader allows
-    /// (doc-12), which every commit level waits for: a lost host costs what is past the bucket, no
-    /// more, and the host's disk holds no more (doc-14). Fails once the uploader failed for good,
-    /// as no commit made since is its cell's (TASK-550, TASK-582).
+    /// (doc-12) for non-WAL cells: a lost host costs what is past the bucket, no more, and the
+    /// host's disk holds no more (doc-14). For `Fsync::Wal` cells backed by a durable POSIX WAL
+    /// (board 17272), `Uploader::lag` bypasses `max_lag` / `max_lag_bytes` while still enforcing
+    /// cell-disk pressure and immediately surfacing any terminal uploader failure (TASK-550,
+    /// TASK-582).
     async fn within_lag(&self) -> Result<()> {
         let Some(uploader) = self.uploader.as_ref() else { return Ok(()) };
         let epoch = self.local.last_commit().map_err(errno)?;
@@ -2149,7 +2165,14 @@ impl OpenCell {
         size: u64,
         second_stage: Option<Arc<dyn SecondStage>>,
     ) -> Result<DaxWindow, Error> {
-        self.install_dax(|| Ok(Dax::new_on(&self.host, self.arenas.own(), size, second_stage)?))
+        self.install_dax(|| {
+            Ok(Dax::new_on(
+                &self.host,
+                self.arenas.own().ok_or(Errno::EACCES)?,
+                size,
+                second_stage,
+            )?)
+        })
     }
 
     /// cladefs: creates the DAX window as [`create_dax_window`](Self::create_dax_window) does, one
@@ -2181,7 +2204,12 @@ impl OpenCell {
             return Err(Errno::EEXIST.into());
         }
         drop(dax);
-        let (new, window) = Dax::copying_on(&self.host, self.arenas.own(), size, second_stage)?;
+        let (new, window) = Dax::copying_on(
+            &self.host,
+            self.arenas.own().ok_or(Errno::EACCES)?,
+            size,
+            second_stage,
+        )?;
         Ok((PreparedDax(new), window))
     }
 
@@ -2336,10 +2364,7 @@ impl OpenCell {
         if !offset.is_multiple_of(unit) {
             return Err(Errno::EINVAL);
         }
-        let cached_in = match self.arenas.public_reach(&self.local, extent) {
-            Some(reach) => CachedIn::Public(reach),
-            None => CachedIn::Arena(self.arenas.of(extent)),
-        };
+        let cached_in = self.arenas.cached_in(&self.local, extent)?;
         let Some(cached) =
             self.host.cache().try_cached_sync(&self.local, cached_in, Some(self.fetcher()), extent)
         else {
@@ -2369,10 +2394,7 @@ impl OpenCell {
         if !offset.is_multiple_of(unit) {
             return Err(Errno::EINVAL);
         }
-        let cached_in = match self.arenas.public_reach(&self.local, extent) {
-            Some(reach) => CachedIn::Public(reach),
-            None => CachedIn::Arena(self.arenas.of(extent)),
-        };
+        let cached_in = self.arenas.cached_in(&self.local, extent)?;
         let Some(cached) = self.host.cache().cached_for_lookahead(
             &self.local,
             cached_in,
@@ -2603,6 +2625,7 @@ impl OpenCell {
                 continue;
             };
             for (promoted, offset, within) in post_warm {
+                // Speculative warming only. Demand reads report their own failures.
                 let _ = promoted.warm(offset, within).await;
             }
             break;
@@ -3088,6 +3111,20 @@ impl OpenCell {
         Ok(theirs.iter().all(|entry| mine.contains(entry)))
     }
 
+    /// Check every inherited extent before skipping an equal disk subtree.
+    pub fn matches_version(
+        &self,
+        version: &crate::read_only::VersionReader,
+        exact: bool,
+    ) -> Result<bool> {
+        let mine: std::collections::HashSet<_> =
+            self.local.extents().map_err(errno)?.into_iter().collect();
+        if exact && (mine.len() != version.extents().len() || self.root()? != version.root()?) {
+            return Ok(false);
+        }
+        Ok(version.extents().all(|entry| mine.contains(&entry)))
+    }
+
     /// Whether nothing is open: nothing changed since the last commit, no extent written nor a free
     /// uncommitted, which a fork of the open cell as of that commit would not hold; as with its
     /// guest's filesystem frozen, a version a snapshot of its VM is taken at (board 14745).
@@ -3135,8 +3172,8 @@ impl OpenCell {
     }
 
     /// cladefs: the arena of physical memory its own extents' pages are of
-    /// ([`Opening::arena`]): its tenant's, or the default.
-    pub fn arena(&self) -> ArenaId {
+    /// ([`ArenaChoice`]): its tenant's, or the default.
+    pub fn arena(&self) -> Option<ArenaId> {
         self.arenas.own()
     }
 }
@@ -3160,8 +3197,8 @@ impl PublicReach {
 pub struct Arenas {
     host: Arc<crate::Host>,
     /// The open cell's, its tenant's, held for as long as the open cell and what reads into the
-    /// extent cache for it, which clone these, allocate in it (TASK-79.36); or none, the default.
-    own: Option<Arc<Arena>>,
+    /// extent cache for it, which clone these, allocate in it (TASK-79.36); or the explicit host policy.
+    own: ArenaChoice,
     /// The public cells of its own and those it was forked from, as its directory marks them,
     /// whose extents' pages are of the default arena.
     public: Arc<std::collections::BTreeSet<u64>>,
@@ -3169,13 +3206,25 @@ pub struct Arenas {
 
 impl Arenas {
     /// The open cell's arena.
-    fn own(&self) -> ArenaId {
-        self.own.as_ref().map_or(ArenaId::DEFAULT, |arena| arena.id())
+    fn own(&self) -> Option<ArenaId> {
+        match &self.own {
+            ArenaChoice::Tenant(arena) => Some(arena.id()),
+            ArenaChoice::PublicOnly => Some(ArenaId::DEFAULT),
+            ArenaChoice::BypassCache => None,
+        }
     }
 
-    /// The arena `extent`'s pages are of.
-    fn of(&self, extent: ExtentId) -> ArenaId {
-        if self.public.contains(&extent.cell) { ArenaId::DEFAULT } else { self.own() }
+    fn of(&self, extent: ExtentId) -> Option<ArenaId> {
+        let own = self.own()?;
+        Some(if self.public.contains(&extent.cell) { ArenaId::DEFAULT } else { own })
+    }
+
+    fn cached_in(&self, local: &LocalCell<HostDir>, extent: ExtentId) -> Result<CachedIn> {
+        let arena = self.of(extent).ok_or(Errno::EACCES)?;
+        Ok(match self.public_reach(local, extent) {
+            Some(reach) => CachedIn::Public(reach),
+            None => CachedIn::Arena(arena),
+        })
     }
 
     /// The sealed `extent`, of `len` bytes, of `local`, the cell of the open cell these are the
@@ -3189,10 +3238,7 @@ impl Arenas {
         extent: ExtentId,
         len: u64,
     ) -> Result<Arc<CachedExtent>> {
-        let cached_in = match self.public_reach(local, extent) {
-            Some(reach) => CachedIn::Public(reach),
-            None => CachedIn::Arena(self.of(extent)),
-        };
+        let cached_in = self.cached_in(local, extent)?;
         self.host.cache().cached(local, cached_in, Some(fetcher), extent, len).await
     }
 

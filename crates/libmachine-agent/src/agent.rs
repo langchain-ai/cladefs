@@ -42,6 +42,7 @@ const FORGOTTEN: usize = 4096;
 pub(crate) fn main() -> i32 {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let args: Vec<&[u8]> = args.iter().map(|a| a.as_bytes()).collect();
+    // Invalid numeric input supplies no usable port.
     let port = |s: &[u8]| std::str::from_utf8(s).ok().and_then(|s| s.parse::<u32>().ok());
     match args.as_slice() {
         [] => serve(DEFAULT_PORT),
@@ -214,6 +215,7 @@ fn serve(port: u32) -> i32 {
                 let jobs = jobs.clone();
                 let spawned =
                     std::thread::Builder::new().name("exchange".into()).spawn(move || {
+                        // Failure ends this connection without affecting other clients.
                         let _ = exchange(&conn, &jobs);
                         conn.sock.shutdown();
                     });
@@ -369,6 +371,7 @@ struct TempFile(Option<PathBuf>);
 impl Drop for TempFile {
     fn drop(&mut self) {
         if let Some(path) = self.0.take() {
+            // Cleanup only. The path may already be gone.
             let _ = std::fs::remove_file(path);
         }
     }
@@ -646,6 +649,7 @@ fn janitor_sweep(table: &mut Table, now: Instant) -> Option<Instant> {
             next = Some(next.map_or(at, |n| n.min(at)));
         } else if st.finished_at.is_none() {
             if !st.pgid_reaped {
+                // Reap on teardown. The child may already be gone.
                 let _ = kill_group(job.pid, libc::SIGKILL);
             }
             st.orphan_killed = true;
@@ -941,6 +945,7 @@ fn pump(job: &Job, mut pipe: impl Read + AsRawFd, which: fn(&mut JobState) -> &m
             Ok(0) => break,
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            // The loop ends when the channel no longer supplies work.
             Err(_) => break,
         };
         let mut st = lock(&job.state);
@@ -1007,6 +1012,7 @@ fn wait(job: &Job, jobs: &Jobs, mut child: Child, pumps: [std::thread::JoinHandl
     let status = match wait_unreaped(job.pid) {
         Ok(()) => {
             for p in pumps {
+                // Joining for teardown. A panicked worker has already stopped.
                 let _ = p.join();
             }
             {
@@ -1022,10 +1028,12 @@ fn wait(job: &Job, jobs: &Jobs, mut child: Child, pumps: [std::thread::JoinHandl
             }
             let status = child.wait();
             for p in pumps {
+                // Joining for teardown. A panicked worker has already stopped.
                 let _ = p.join();
             }
             status
         }
+        // Report loss of the job or detach from its failed connection.
         Err(_) => {
             // `start()` already verified `waitid(WNOWAIT)` support; if an unexpected error still
             // occurred, poll non-blocking `try_wait()` UNDER `job.state` so live jobs remain
@@ -1050,6 +1058,7 @@ fn wait(job: &Job, jobs: &Jobs, mut child: Child, pumps: [std::thread::JoinHandl
                 std::thread::sleep(Duration::from_millis(5));
             };
             for p in pumps {
+                // Joining for teardown. A panicked worker has already stopped.
                 let _ = p.join();
             }
             status
@@ -1061,6 +1070,7 @@ fn wait(job: &Job, jobs: &Jobs, mut child: Child, pumps: [std::thread::JoinHandl
             (None, Some(signal)) => Exit::Signal(signal),
             (None, None) => Exit::Code(-1),
         },
+        // Report loss of the job or detach from its failed connection.
         Err(_) => Exit::Code(-1),
     };
     let mut st = lock(&job.state);
@@ -1236,6 +1246,7 @@ fn take_input(conn: &Conn, jobs: &Jobs, job: &Job, me: u64) {
             }
             // Nothing else belongs in an exec: ignored.
             Ok(Some(_)) => {}
+            // Report loss of the job or detach from its failed connection.
             Ok(None) | Err(_) => return detach(jobs, job, me),
         }
     }
@@ -1301,6 +1312,7 @@ fn connect(port: u32) -> i32 {
     };
     let result = std::thread::scope(|s| {
         s.spawn(|| {
+            // Failure ends this connection without affecting other clients.
             let _ = io::copy(&mut io::stdin().lock(), &mut &conn);
             conn.shutdown_write();
         });

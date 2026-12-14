@@ -1135,7 +1135,7 @@ mod guest {
             run("ip", &["link", "set", "eth0", "up"]);
             udp_echo(&host_ip, host_port, "ping-hop0");
 
-            run("mkfs.xfs", &["-q", "-f", "-b", "size=4096", "-m", "reflink=0", DEVICE]);
+            run("mkfs.xfs", &["-q", "-f", "-b", "size=4096", DEVICE]);
             mount_xfs();
 
             // Keep live heap buffers across all 3 hosts to verify guest RAM (both pre-copy and

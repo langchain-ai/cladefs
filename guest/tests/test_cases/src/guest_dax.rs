@@ -2,12 +2,29 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Guest helpers shared by DAX disk tests: `STATX_ATTR_DAX` check and host vsock coordination.
+//! Guest helpers shared by DAX disk tests.
 
 use nix::libc;
 use std::ffi::CString;
 use std::fs;
 use std::os::fd::AsRawFd;
+
+/// The driver's counters cover bytes of the disk with struct pages and the
+/// time spent creating them. `made` is not the size of the metadata itself.
+#[derive(Debug)]
+pub(crate) struct DiskWindow {
+    pub made: u64,
+    pub made_ns: u64,
+}
+
+pub(crate) fn disk_window(len: u64) -> DiskWindow {
+    let stats = fs::read_to_string("/sys/block/vext0/device/window").unwrap();
+    let field = |key| {
+        stats.lines().find_map(|line| line.strip_prefix(key)).unwrap().parse::<u64>().unwrap()
+    };
+    assert_eq!(field("len "), len);
+    DiskWindow { made: field("made "), made_ns: field("made_ns ") }
+}
 
 /// Whether the kernel accesses `path` through the DAX window: STATX_ATTR_DAX.
 pub fn is_dax(path: &str) -> bool {
@@ -61,4 +78,59 @@ pub fn role_from_host(port: u32) -> (String, fs::File) {
     )
     .expect("reading role from host");
     (role.trim_end().to_owned(), conn.unwrap())
+}
+
+/// A shared view of a fixed-size test file. Copy bytes in and out so a positional
+/// write through another descriptor never invalidates a borrowed Rust slice.
+/// Callers keep the file at least this long until the mapping is dropped.
+pub(crate) struct SharedMapping {
+    base: *mut u8,
+    len: usize,
+}
+
+impl SharedMapping {
+    pub(crate) fn new(file: &fs::File, offset: usize, len: usize) -> Self {
+        assert!(offset.checked_add(len).unwrap() as u64 <= file.metadata().unwrap().len());
+        // SAFETY: the kernel chooses a fresh address and the file covers the entire range.
+        let base = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                offset.try_into().unwrap(),
+            )
+        };
+        assert_ne!(base, libc::MAP_FAILED, "mmap: {}", std::io::Error::last_os_error());
+        Self { base: base.cast(), len }
+    }
+
+    pub(crate) fn write(&mut self, offset: usize, data: &[u8]) {
+        assert!(offset.checked_add(data.len()).unwrap() <= self.len);
+        // SAFETY: in bounds, writable and disjoint from the caller's buffer.
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), self.base.add(offset), data.len()) };
+    }
+
+    pub(crate) fn read(&self, offset: usize, data: &mut [u8]) {
+        assert!(offset.checked_add(data.len()).unwrap() <= self.len);
+        // SAFETY: in bounds, readable and disjoint from the caller's buffer.
+        unsafe {
+            std::ptr::copy_nonoverlapping(self.base.add(offset), data.as_mut_ptr(), data.len())
+        };
+    }
+
+    pub(crate) fn sync(&self) {
+        // SAFETY: the mapping is live and starts at a page boundary.
+        let rc = unsafe { libc::msync(self.base.cast(), self.len, libc::MS_SYNC) };
+        assert_eq!(rc, 0, "msync: {}", std::io::Error::last_os_error());
+    }
+}
+
+impl Drop for SharedMapping {
+    fn drop(&mut self) {
+        // SAFETY: this object owns the mapping and never lends out its address.
+        let rc = unsafe { libc::munmap(self.base.cast(), self.len) };
+        assert_eq!(rc, 0, "munmap: {}", std::io::Error::last_os_error());
+    }
 }

@@ -18,7 +18,7 @@ cladefs_rust_library(
     name = "cladefs_lisafs_guest",
     srcs = glob(
         ["src/**/*.rs"],
-        exclude = ["src/main.rs"],
+        exclude = ["src/main.rs", "src/tools.rs"],
     ),
     aliases = aliases(),
     proc_macro_deps = all_crate_deps(proc_macro = True),
@@ -27,7 +27,7 @@ cladefs_rust_library(
 
 cladefs_rust_binary(
     name = "cladefs-lisafsd",
-    srcs = ["src/main.rs"],
+    srcs = ["src/main.rs", "src/tools.rs"],
     aliases = aliases(),
     proc_macro_deps = all_crate_deps(proc_macro = True),
     deps = [":cladefs_lisafs_guest"] + all_crate_deps(normal = True),

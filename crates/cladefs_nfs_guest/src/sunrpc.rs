@@ -333,10 +333,13 @@ impl ExportPolicy {
     /// Replies positive `<class> <ip> <expiry> <domain>\n` only for `nfsd` loopback peers, and
     /// negative `<class> <ip> <neg_expiry>\n` for any other valid peer.
     pub fn handle_ip_upcall(&self, line: &[u8], now_secs: u64) -> Option<String> {
+        // Malformed upcalls get no export mapping.
         let tokens = parse_qwords(line).ok()?;
         let class_bytes = tokens.first()?;
         let ip_bytes = tokens.get(1)?;
+        // Malformed upcalls get no export mapping.
         let class = std::str::from_utf8(class_bytes).ok()?;
+        // Malformed upcalls get no export mapping.
         let ip = std::str::from_utf8(ip_bytes).ok()?;
         if class.is_empty() || ip.is_empty() {
             return None;
@@ -359,11 +362,14 @@ impl ExportPolicy {
     /// Only `(self.domain, FSID_TYPE_NUM, [0, 0, 0, 0])` resolves to `self.root_path`; every other
     /// request is explicitly negative-cached.
     pub fn handle_fh_upcall(&self, line: &[u8], now_secs: u64) -> Option<String> {
+        // Malformed upcalls get no export mapping.
         let tokens = parse_qwords(line).ok()?;
         let client_bytes = tokens.first()?;
         let fsidtype_bytes = tokens.get(1)?;
         let fsid_bytes = tokens.get(2)?;
+        // Malformed upcalls get no export mapping.
         let fsidtype_str = std::str::from_utf8(fsidtype_bytes).ok()?;
+        // Malformed upcalls get no export mapping.
         let fsidtype: u8 = fsidtype_str.parse().ok()?;
         if client_bytes.is_empty() || fsid_bytes.is_empty() {
             return None;
@@ -390,6 +396,7 @@ impl ExportPolicy {
     /// Only `(self.domain, self.root_path)` receives a positive export entry; any other path
     /// (including `/`, `/etc`, or sibling directories) is explicitly negative-cached.
     pub fn handle_export_upcall(&self, line: &[u8], now_secs: u64) -> Option<String> {
+        // Malformed upcalls get no export mapping.
         let tokens = parse_qwords(line).ok()?;
         let client_bytes = tokens.first()?;
         let path_bytes = tokens.get(1)?;
@@ -405,4 +412,16 @@ impl ExportPolicy {
             Some(format!("{enc_client} {enc_path} {exp}\n"))
         }
     }
+}
+
+#[test]
+fn upcalls_reject_oversized_fields_and_partial_escapes() {
+    let largest = vec![b'a'; MAX_QWORD_BYTES];
+    assert_eq!(parse_qwords(&largest).unwrap(), [largest]);
+    assert!(parse_qwords(&vec![b'a'; MAX_QWORD_BYTES + 1]).is_err());
+    assert!(parse_qwords(&b"a ".repeat(MAX_UPCALL_TOKENS + 1)).is_err());
+    for invalid in [r"\x", r"\x1", r"\xgg", r"\40", r"\400", r"\999"] {
+        assert!(parse_qwords(invalid.as_bytes()).is_err(), "{invalid}");
+    }
+    assert_eq!(parse_qwords(br"\x00ff \377").unwrap(), [vec![0, 255], vec![255]]);
 }

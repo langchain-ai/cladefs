@@ -684,6 +684,7 @@ fn create_vm(el2: bool) -> Result<()> {
         } else {
             // Before macOS 26, the framework's own granule, 16 KiB.
             if let Some(set_ipa_granule) = hv_vm_config_set_ipa_granule() {
+                // Older hosts lack the optional IPA granule selector.
                 let _ = set_ipa_granule(config, HV_IPA_GRANULE_4KB);
             }
             match el2 {
@@ -852,6 +853,7 @@ impl Vcpu {
     /// Finishes the last exit's access: a load from a device gets its value.
     pub(crate) fn complete_pending(&mut self) {
         if let Some(id) = owned() {
+            // Complete the outstanding read during VCPU teardown.
             let _ = self.finish_read(id);
         }
     }
@@ -1242,6 +1244,7 @@ impl Vcpu {
         let all = self.shared.ioeventfds.read().unwrap_or_else(|e| e.into_inner());
         match all.iter().find(|(a, _)| *a == addr) {
             Some((_, evt)) => {
+                // Wakeups coalesce. The consumer rechecks the shared state.
                 let _ = evt.write(1);
                 true
             }

@@ -307,6 +307,7 @@ impl RunningDaemon {
             cache_cap: None,
             dirty_budget: None,
             placement: PlacementSpec::ReadWrite,
+            wal_dir: None,
         });
 
         let config_path = common::write_config(&host_dir.join("cladefs.toml"), &cfg);

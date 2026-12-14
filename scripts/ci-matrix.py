@@ -7,7 +7,7 @@
 All Linux and macOS Rust, Go, guest-test, Firecracker, madsim, shuttle/loom, sim, clippy, soak,
 object-stores, guide, Cloudflare Worker (`workers/cladefs-gc`), and musl-release CI jobs build and
 test via Bazel (`./.github/actions/bazel` with `lld` on Linux and Apple ld on macOS). Only
-`scripts` (fast Python runner), `deny`, and `firecracker-lock`/`firecracker-series` stay outside
+`deny`, and `firecracker-lock`/`firecracker-series` stay outside
 Bazel.
 
 On `push` (main) and `workflow_dispatch`, every Linux part (full 2-way workspace, 2-way clippy,
@@ -81,7 +81,7 @@ PATTERNS = {
         rf"gcs_proto|fault_injection)/|scripts/madsim-seeds\.py$|{BAZEL_CORE}|{RUST_CORE}|{CI_SELF})"
     ),
     "shuttle": re.compile(
-        r"^(crates/(local_cell|cladefs_core|virtio_extent|host_fs|bucket_cell|"
+        r"^(crates/(local_cell|cladefs_core|cladefsd|virtio_extent|host_fs|bucket_cell|"
         rf"extent_frame|extent_keys|formats|formats_macros|base32_id|extent_device|block_device)/|{BAZEL_CORE}|{RUST_CORE}|{CI_SELF})"
     ),
     "guest": re.compile(
@@ -237,8 +237,9 @@ def compute(event, files):
             "scripts",
             "scripts",
             packages="coccinelle" if need_cocci else "",
-            use_bazel=False,
-            cache_key="",
+            cache_key="scripts",
+            # The subsystem query follows the gofer VM test's data edge into //gpl.
+            submodules=True,
             skip_cocci=not need_cocci,
             skip_firecracker_lock=True,
         ))

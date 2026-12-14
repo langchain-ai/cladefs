@@ -1331,6 +1331,7 @@ impl Window {
                     };
                     let slab = match self.slabs.alloc(arena, 1, crate::slabs::Wait::No) {
                         Ok(slab) => slab,
+                        // Nonblocking allocation missed. Request a budgeted page with eviction.
                         Err(_) => self.cache.alloc_composed(arena).await?,
                     };
                     if let Err(err) = write_composed_slab(&slab, &buf) {

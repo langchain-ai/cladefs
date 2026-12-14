@@ -169,7 +169,23 @@ impl Shard {
 pub fn test_cases() -> Vec<TestCase> {
     // Register your test here, with the suites it is in (cladefs: TASK-160.29):
     vec![
-        TestCase::new("dax-disk", &[Tag::E2e, Tag::Nightly], Box::new(TestDaxDisk)),
+        TestCase::new("dax-disk", &[Tag::E2e, Tag::Nightly], Box::new(TestDaxDisk::Ext4)),
+        TestCase::new("dax-disk-sparse", &[Tag::E2e, Tag::Nightly], Box::new(TestDaxDisk::Sparse)),
+        TestCase::new(
+            "dax-disk-profile-16g",
+            &[Tag::Manual],
+            Box::new(TestDaxDisk::Profile(16 << 30)),
+        ),
+        TestCase::new(
+            "dax-disk-profile-64g",
+            &[Tag::Manual],
+            Box::new(TestDaxDisk::Profile(64 << 30)),
+        ),
+        TestCase::new(
+            "dax-disk-profile-256g",
+            &[Tag::Manual],
+            Box::new(TestDaxDisk::Profile(256 << 30)),
+        ),
         TestCase::new(
             "dax-disk-import-xfs",
             &[Tag::E2e, Tag::Nightly],

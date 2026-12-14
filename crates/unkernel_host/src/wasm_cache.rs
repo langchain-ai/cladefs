@@ -33,6 +33,7 @@
 
 use sha2::{Digest as _, Sha256};
 use std::collections::hash_map::RandomState;
+// Compiled V8 artifacts live outside the simulation.
 use std::fs::OpenOptions;
 use std::hash::{BuildHasher as _, Hasher as _};
 use std::io::{self, Write as _};
@@ -103,11 +104,13 @@ pub fn decode(
         return None;
     }
     let (wire_len_b, rest) = rest.split_at_checked(8)?;
+    // An unreadable or invalid compiled artifact is not a usable cache entry.
     let wire_len = u64::from_le_bytes(wire_len_b.try_into().ok()?);
     if wire_len != expected_key.wire_len {
         return None;
     }
     let (ver_len_b, rest) = rest.split_at_checked(4)?;
+    // An unreadable or invalid compiled artifact is not a usable cache entry.
     let ver_len = usize::try_from(u32::from_le_bytes(ver_len_b.try_into().ok()?)).ok()?;
     if ver_len > MAX_V8_VERSION_BYTES {
         return None;
@@ -118,6 +121,7 @@ pub fn decode(
     }
     let (payload_sha, rest) = rest.split_at_checked(32)?;
     let (payload_len_b, rest) = rest.split_at_checked(4)?;
+    // An unreadable or invalid compiled artifact is not a usable cache entry.
     let payload_len = usize::try_from(u32::from_le_bytes(payload_len_b.try_into().ok()?)).ok()?;
     if payload_len > MAX_CACHE_PAYLOAD_BYTES || rest.len() != payload_len {
         return None;
@@ -133,10 +137,13 @@ pub fn decode(
 /// or mismatch.
 pub fn load(path: &Path, expected_key: WasmCacheKey, expected_v8_version: &str) -> Option<Vec<u8>> {
     // Rebuildable host cache file; missing/unreadable/oversized simply falls back to compiling.
+    // Compiled V8 artifacts live outside the simulation.
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() || meta.len() > MAX_CACHE_FILE_BYTES {
         return None;
     }
+    // An unreadable or invalid compiled artifact is not a usable cache entry.
+    // Compiled V8 artifacts live outside the simulation.
     let bytes = std::fs::read(path).ok()?;
     decode(&bytes, expected_key, expected_v8_version)
 }
@@ -159,6 +166,7 @@ fn random_u64() -> u64 {
     h.finish()
 }
 
+// Compiled V8 artifacts live outside the simulation.
 fn create_unique_tmp(parent: &Path, file_name: &str) -> io::Result<(PathBuf, std::fs::File)> {
     const MAX_ATTEMPTS: usize = 32;
     let pid = std::process::id();
@@ -170,6 +178,7 @@ fn create_unique_tmp(parent: &Path, file_name: &str) -> io::Result<(PathBuf, std
         opts.write(true).create_new(true);
         #[cfg(unix)]
         {
+            // Compiled V8 artifacts live outside the simulation.
             use std::os::unix::fs::OpenOptionsExt as _;
             // Never create a world-writable native-code cache even when callers clear umask(0).
             opts.mode(0o644);
@@ -198,6 +207,7 @@ pub fn save(path: &Path, key: WasmCacheKey, v8_version: &str, payload: &[u8]) ->
     let encoded = encode(key, v8_version, payload)?;
     let parent =
         path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    // Compiled V8 artifacts live outside the simulation.
     std::fs::create_dir_all(parent)?;
     let file_name = path
         .file_name()
@@ -210,12 +220,15 @@ pub fn save(path: &Path, key: WasmCacheKey, v8_version: &str, payload: &[u8]) ->
     })();
     if let Err(err) = write_res {
         // Best-effort cleanup of partial temp file before returning write/fsync error.
+        // Compiled V8 artifacts live outside the simulation.
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err);
     }
     drop(f);
+    // Compiled V8 artifacts live outside the simulation.
     if let Err(err) = std::fs::rename(&tmp_path, path) {
         // Best-effort cleanup of temp file before returning rename error.
+        // Compiled V8 artifacts live outside the simulation.
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err);
     }

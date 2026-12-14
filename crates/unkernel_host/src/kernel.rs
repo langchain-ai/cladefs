@@ -5,12 +5,16 @@
 //! Dedicated VM thread owning a `v8_wasm::Isolate` and driving `unkernel.wasm`
 //! via JSPI (`wasm_switch_to`, `poll_oneoff`, `sched_yield`, `proc_exit`).
 
+use crate::block::{BlockDisk, BlockHost};
 use crate::dax::{
     DAX_REQUIRED_IMPORTS, DaxDevice, DaxHost, IRQ_DAX, WASM_PAGE_SIZE, apply_dax_mem_limit,
 };
 use crate::jit::JitHost;
+use crate::shm::ShmHost;
 use crate::tty::{self, ExecOutput, TTY_PORT};
-use crate::vsock::{IRQ_VSOCK, VsockAction, VsockHost, VsockNotifyFn, VsockStream};
+use crate::vsock::{
+    DEFAULT_BUF_ALLOC, IRQ_VSOCK, VsockAction, VsockHost, VsockNotifyFn, VsockStream,
+};
 use crate::wasi::{ConsoleSink, ERRNO_SUCCESS, EXIT_PANIC, RamSlice, WasiHost};
 use crate::wasm_cache::{self, WasmCacheKey};
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -61,8 +65,15 @@ pub struct VmConfig {
     pub jit: bool,
     /// Enable `kwvsock` (`AF_VSOCK`). Defaults to `true`.
     pub vsock: bool,
+    /// Per-connection `kwvsock` receive/transmit credit window in bytes (clamped to
+    /// `[64 KiB, MAX_BUF_ALLOC]`). Defaults to `DEFAULT_BUF_ALLOC` (256 KiB).
+    pub vsock_buf_alloc: u32,
+    /// Enable `kwshm` (`/dev/kwshm` guest-exported shared memory). Defaults to `true`.
+    pub shm: bool,
     /// Attached `kwdax` devices (`/dev/kwdax0`, ...).
     pub dax: Vec<Box<dyn DaxDevice>>,
+    /// Attached `kwblk` block devices (`/dev/wda`, `/dev/wdb`, ...) for stock `unkernel.wasm`.
+    pub block: Vec<Box<dyn BlockDisk>>,
     /// Optional callback receiving guest console stdout bytes.
     pub console_sink: Option<ConsoleSink>,
     /// Optional on-disk path for caching V8's compiled native Wasm module across boots.
@@ -78,7 +89,10 @@ impl VmConfig {
             memory_mib: 256,
             jit: true,
             vsock: true,
+            vsock_buf_alloc: DEFAULT_BUF_ALLOC,
+            shm: true,
             dax: Vec::new(),
+            block: Vec::new(),
             console_sink: None,
             wasm_cache: None,
         }
@@ -86,11 +100,38 @@ impl VmConfig {
 }
 
 enum VmCommand {
-    VsockConnect { port: u32, timeout: Duration, reply: mpsc::Sender<io::Result<VsockStream>> },
+    VsockConnect {
+        port: u32,
+        timeout: Duration,
+        reply: mpsc::Sender<io::Result<VsockStream>>,
+    },
     VsockAction(VsockAction),
-    CommitDax { reply: mpsc::Sender<Result<()>> },
+    /// Copies `len` bytes out of guest `kwshm` export `export_id` at `offset` into `dst_ptr`.
+    /// Caller blocks unconditionally on `reply` until the VM thread completes or drops the command.
+    ShmRead {
+        export_id: u32,
+        offset: usize,
+        dst_ptr: usize,
+        len: usize,
+        reply: mpsc::Sender<io::Result<()>>,
+    },
+    /// Copies `len` bytes from `src_ptr` into guest `kwshm` export `export_id` at `offset`.
+    /// Caller blocks unconditionally on `reply` until the VM thread completes or drops the command.
+    ShmWrite {
+        export_id: u32,
+        offset: usize,
+        src_ptr: usize,
+        len: usize,
+        reply: mpsc::Sender<io::Result<()>>,
+    },
+    CommitDax {
+        reply: mpsc::Sender<Result<()>>,
+    },
     SaveWasmCache,
-    Stop { commit_dax: bool, reply: mpsc::Sender<Result<Option<ExitResult>>> },
+    Stop {
+        commit_dax: bool,
+        reply: mpsc::Sender<Result<Option<ExitResult>>>,
+    },
 }
 
 struct WakeState {
@@ -164,8 +205,10 @@ struct VmState {
     init_flag_addr: u64,
     wasi: WasiHost,
     dax: DaxHost,
+    block: BlockHost,
     jit: JitHost,
     vsock: VsockHost,
+    shm: ShmHost,
     resumers: HashMap<i64, PromiseId>,
     pending_forks: VecDeque<(i64, i64)>,
     pending_wake: bool,
@@ -189,8 +232,10 @@ impl VmState {
             let ram = self.ram();
             let mask = 1u32 << bit;
             if self.shared_memory {
+                // A stale guest interrupt address cannot receive an interrupt.
                 let _ = ram.atomic_or_u32(addr, mask);
             } else if let Some(cur) = ram.read_u32(addr) {
+                // A stale guest interrupt address cannot receive an interrupt.
                 let _ = ram.write_u32(addr, cur | mask);
             }
         }
@@ -213,15 +258,19 @@ impl VmState {
         // Unwind every parked JSPI stack so V8 releases all continuation roots.
         let parked: Vec<PromiseId> = self.resumers.drain().map(|(_, p)| p).collect();
         for pid in parked {
+            // The guest may have already discarded this promise's stack.
             let _ = self.iso.reject_promise_stack_dropped(pid);
         }
         while let Some(pid) = self.wasi.yield_waiters.pop_front() {
+            // The guest may have already discarded this promise's stack.
             let _ = self.iso.reject_promise_stack_dropped(pid);
         }
         if let Some(poll) = self.wasi.idle_wait.take() {
+            // The guest may have already discarded this promise's stack.
             let _ = self.iso.reject_promise_stack_dropped(poll.promise_id);
         }
         self.vsock.abort_all();
+        self.shm.clear();
     }
 
     fn wake_idle_if_needed(&mut self, now: Instant) -> bool {
@@ -241,10 +290,12 @@ impl VmState {
             return false;
         };
         if self.exit_result.is_some() {
+            // The guest may have already discarded this promise's stack.
             let _ = self.iso.reject_promise_stack_dropped(poll.promise_id);
         } else {
             let ram = self.ram();
             let rc = self.wasi.write_events(&ram, poll.out_ptr, poll.nevents_ptr, &poll.subs);
+            // The guest may have already discarded this promise's stack.
             let _ = self.iso.resolve_promise(poll.promise_id, WasmVal::I32(rc));
         }
         true
@@ -280,10 +331,13 @@ impl UnkernelVm {
         let (fingerprint, terminate, used_wasm_cache) = match boot_rx.recv() {
             Ok(Ok(info)) => info,
             Ok(Err(err)) => {
+                // Joining for teardown. A panicked worker has already stopped.
                 let _ = thread.join();
                 return Err(err);
             }
+            // A lost bootstrap channel fails startup.
             Err(_) => {
+                // Joining for teardown. A panicked worker has already stopped.
                 let _ = thread.join();
                 bail!("cladefs-unkernel thread exited before reporting boot status");
             }
@@ -325,6 +379,56 @@ impl UnkernelVm {
             Ok(Ok(stream)) => Ok(stream),
             Ok(Err(err)) => Err(err.into()),
             Err(_) => bail!("timed out connecting to guest vsock:{port}"),
+        }
+    }
+
+    /// Reads `dst.len()` bytes from guest `kwshm` export `export_id` at `offset` directly into
+    /// `dst` on the V8 isolate thread (zero intermediate allocation).
+    pub fn shm_read_slice(&self, export_id: u32, offset: usize, dst: &mut [u8]) -> io::Result<()> {
+        if dst.is_empty() {
+            return Ok(());
+        }
+        if self.exit_result().is_some() {
+            return Err(io::Error::from_raw_os_error(libc::ECONNRESET));
+        }
+        let (tx, rx) = mpsc::channel();
+        self.wake.push(VmCommand::ShmRead {
+            export_id,
+            offset,
+            dst_ptr: dst.as_mut_ptr() as usize,
+            len: dst.len(),
+            reply: tx,
+        });
+        // Block unconditionally until the VM thread replies or closes the queue, guaranteeing `dst`
+        // remains alive for the full duration of the VM thread's slice access.
+        match rx.recv() {
+            Ok(res) => res,
+            Err(_) => Err(io::Error::from_raw_os_error(libc::ECONNRESET)),
+        }
+    }
+
+    /// Writes `src` into writable guest `kwshm` export `export_id` at `offset` directly from
+    /// `src` on the V8 isolate thread (zero intermediate allocation).
+    pub fn shm_write_slice(&self, export_id: u32, offset: usize, src: &[u8]) -> io::Result<()> {
+        if src.is_empty() {
+            return Ok(());
+        }
+        if self.exit_result().is_some() {
+            return Err(io::Error::from_raw_os_error(libc::ECONNRESET));
+        }
+        let (tx, rx) = mpsc::channel();
+        self.wake.push(VmCommand::ShmWrite {
+            export_id,
+            offset,
+            src_ptr: src.as_ptr() as usize,
+            len: src.len(),
+            reply: tx,
+        });
+        // Block unconditionally until the VM thread replies or closes the queue, guaranteeing `src`
+        // remains alive for the full duration of the VM thread's slice access.
+        match rx.recv() {
+            Ok(res) => res,
+            Err(_) => Err(io::Error::from_raw_os_error(libc::ECONNRESET)),
         }
     }
 
@@ -404,6 +508,7 @@ impl UnkernelVm {
                 Err(anyhow!("timed out waiting for unkernel VM stop"))
             }
         };
+        // Joining for teardown. A panicked worker has already stopped.
         let _ = handle.join();
         res
     }
@@ -438,6 +543,7 @@ impl UnkernelVm {
 
 impl Drop for UnkernelVm {
     fn drop(&mut self) {
+        // Drop has no caller to receive a teardown error.
         let _ = self.stop_inner(false);
     }
 }
@@ -469,6 +575,7 @@ fn run_vm_thread(
         match init_res {
             Ok(v) => v,
             Err(err) => {
+                // A closed channel means the receiver has gone.
                 let _ = boot_tx.send(Err(err));
                 return;
             }
@@ -484,6 +591,7 @@ fn run_vm_thread(
             kind: ExitKind::Stopped,
             reason: "boot caller dropped".into(),
         });
+        // Release remaining mappings after the guest has stopped.
         let _ = st.dax.close_all(&st.mem, false);
         return;
     }
@@ -543,6 +651,37 @@ fn run_vm_thread(
                         st.raise_irq(IRQ_VSOCK);
                     }
                 }
+                VmCommand::ShmRead { export_id, offset, dst_ptr, len, reply } => {
+                    let st = state_rc.borrow();
+                    let res = if st.exit_result.is_some() {
+                        Err(io::Error::from_raw_os_error(libc::ECONNRESET))
+                    } else {
+                        let ram = st.ram();
+                        // SAFETY: Caller in `UnkernelVm::shm_read_slice` blocks unconditionally on
+                        // `reply` until we send and drop `reply` below, so `dst_ptr..dst_ptr+len`
+                        // is exclusively borrowed and live for this call.
+                        let dst =
+                            unsafe { std::slice::from_raw_parts_mut(dst_ptr as *mut u8, len) };
+                        st.shm.read_export(&ram, export_id, offset, dst)
+                    };
+                    // A closed channel means the receiver has gone.
+                    let _ = reply.send(res);
+                }
+                VmCommand::ShmWrite { export_id, offset, src_ptr, len, reply } => {
+                    let st = state_rc.borrow();
+                    let res = if st.exit_result.is_some() {
+                        Err(io::Error::from_raw_os_error(libc::ECONNRESET))
+                    } else {
+                        let ram = st.ram();
+                        // SAFETY: Caller in `UnkernelVm::shm_write_slice` blocks unconditionally on
+                        // `reply` until we send and drop `reply` below, so `src_ptr..src_ptr+len`
+                        // is readable and live for this call.
+                        let src = unsafe { std::slice::from_raw_parts(src_ptr as *const u8, len) };
+                        st.shm.write_export(&ram, export_id, offset, src)
+                    };
+                    // A closed channel means the receiver has gone.
+                    let _ = reply.send(res);
+                }
                 VmCommand::CommitDax { reply } => {
                     let mut guard = state_rc.borrow_mut();
                     let st = &mut *guard;
@@ -555,6 +694,7 @@ fn run_vm_thread(
                     } else {
                         st.dax.commit_all(&st.mem)
                     };
+                    // A closed channel means the receiver has gone.
                     let _ = reply.send(res);
                 }
                 VmCommand::SaveWasmCache => {
@@ -562,6 +702,7 @@ fn run_vm_thread(
                         && !cache.used_cache
                         && !cache.saved
                         && cache_save_thread.is_none()
+                        // Compiled V8 artifacts live outside the simulation.
                         && !cache.path.exists()
                     {
                         match module.serialize() {
@@ -687,8 +828,10 @@ fn run_vm_thread(
             let exited = st.exit_result.is_some();
             while let Some(pid) = st.wasi.yield_waiters.pop_front() {
                 if exited {
+                    // The guest may have already discarded this promise's stack.
                     let _ = st.iso.reject_promise_stack_dropped(pid);
                 } else {
+                    // The guest may have already discarded this promise's stack.
                     let _ = st.iso.resolve_promise(pid, WasmVal::I32(ERRNO_SUCCESS));
                 }
             }
@@ -801,6 +944,7 @@ fn run_vm_thread(
         } else {
             close_res.map(|()| final_exit)
         };
+        // A closed channel means the receiver has gone.
         let _ = reply.send(outcome);
     }
 }
@@ -810,6 +954,11 @@ fn init_vm(
     wake: Arc<WakeQueue>,
     exit_shared: Arc<Mutex<Option<ExitResult>>>,
 ) -> Result<InitVmOutput> {
+    // Tier up hot Wasm functions (`unkernel` VFS/FS/`kwemu` + `WasmJitPool` blocks) and host
+    // import wrappers (`kwblk`, `kwvsock`, `clock_time_get`) quickly to TurboFan while retaining
+    // Liftoff's `call_indirect` type feedback (avoiding V8's default 13 MB bytecode budget).
+    v8_wasm::init(Some("--wasm-tiering-budget=1000 --wasm-wrapper-tiering-budget=10"))
+        .context("initializing V8 flags")?;
     let iso = Isolate::new().context("creating V8 isolate")?;
     let terminate = iso.terminate_handle();
     let (module, wasm_cache) = match config.wasm_cache {
@@ -847,6 +996,7 @@ fn init_vm(
         "unkernel.wasm must import its linear memory"
     );
 
+    let block = BlockHost::new(config.block);
     let mut dax = DaxHost::new(config.dax)?;
     if dax.enabled() {
         for req in DAX_REQUIRED_IMPORTS {
@@ -891,17 +1041,16 @@ fn init_vm(
     // Bundled initrd & cmdline custom sections if not overridden.
     let initrd = match config.initrd {
         Some(bytes) => Some(Arc::<[u8]>::from(bytes)),
-        None => module
-            .custom_sections("unkernel.initrd")
-            .ok()
-            .and_then(|mut v| (!v.is_empty()).then(|| Arc::<[u8]>::from(v.remove(0)))),
+        None => {
+            module.custom_sections("unkernel.initrd")?.into_iter().next().map(Arc::<[u8]>::from)
+        }
     };
     let mut cmdline = match config.cmdline {
         Some(c) => c,
         None => module
-            .custom_sections("unkernel.cmdline")
-            .ok()
-            .and_then(|v| v.into_iter().next())
+            .custom_sections("unkernel.cmdline")?
+            .into_iter()
+            .next()
             .map(|b| String::from_utf8_lossy(&b).into_owned())
             .unwrap_or_default(),
     };
@@ -927,7 +1076,8 @@ fn init_vm(
     let vsock_notify: VsockNotifyFn = Arc::new(move |action| {
         wake_for_vsock.push(VmCommand::VsockAction(action));
     });
-    let vsock = VsockHost::new(config.vsock, vsock_notify);
+    let vsock = VsockHost::new(config.vsock, vsock_notify).with_buf_alloc(config.vsock_buf_alloc);
+    let shm = ShmHost::new(config.shm);
 
     let state_rc = Rc::new(RefCell::new(VmState {
         iso: iso.clone(),
@@ -938,8 +1088,10 @@ fn init_vm(
         init_flag_addr: 0,
         wasi,
         dax,
+        block,
         jit,
         vsock,
+        shm,
         resumers: HashMap::new(),
         pending_forks: VecDeque::new(),
         pending_wake: false,
@@ -1137,6 +1289,7 @@ fn parse_wasm_imports(wasm: &[u8]) -> ParsedWasmImports {
     while pos < wasm.len() {
         let sec_id = wasm[pos];
         pos += 1;
+        // An invalid section length or count stops the module scan.
         let Some(sec_len) = read_uleb(wasm, &mut pos).and_then(|v| usize::try_from(v).ok()) else {
             break;
         };
@@ -1151,6 +1304,7 @@ fn parse_wasm_imports(wasm: &[u8]) -> ParsedWasmImports {
 
         if sec_id == 1 {
             let mut p = 0usize;
+            // An invalid section length or count stops the module scan.
             let Some(count) = read_uleb(sec, &mut p).and_then(|v| usize::try_from(v).ok()) else {
                 break;
             };
@@ -1160,11 +1314,13 @@ fn parse_wasm_imports(wasm: &[u8]) -> ParsedWasmImports {
                     break;
                 }
                 p += 1;
+                // An invalid section length or count stops the module scan.
                 let Some(nparams) = read_uleb(sec, &mut p).and_then(|v| usize::try_from(v).ok())
                 else {
                     break;
                 };
                 p = p.saturating_add(nparams);
+                // An invalid section length or count stops the module scan.
                 let Some(nresults) = read_uleb(sec, &mut p).and_then(|v| usize::try_from(v).ok())
                 else {
                     break;
@@ -1175,10 +1331,12 @@ fn parse_wasm_imports(wasm: &[u8]) -> ParsedWasmImports {
             }
         } else if sec_id == 2 {
             let mut p = 0usize;
+            // An invalid section length or count stops the module scan.
             let Some(count) = read_uleb(sec, &mut p).and_then(|v| usize::try_from(v).ok()) else {
                 break;
             };
             for _ in 0..count {
+                // An invalid section length or count stops the module scan.
                 let Some(mlen) = read_uleb(sec, &mut p).and_then(|v| usize::try_from(v).ok())
                 else {
                     break;
@@ -1187,6 +1345,7 @@ fn parse_wasm_imports(wasm: &[u8]) -> ParsedWasmImports {
                     break;
                 };
                 p += mlen;
+                // An invalid section length or count stops the module scan.
                 let Some(nlen) = read_uleb(sec, &mut p).and_then(|v| usize::try_from(v).ok())
                 else {
                     break;
@@ -1202,6 +1361,7 @@ fn parse_wasm_imports(wasm: &[u8]) -> ParsedWasmImports {
                 match kind {
                     0 => {
                         let Some(ty_idx) =
+                            // An invalid section length or count stops the module scan.
                             read_uleb(sec, &mut p).and_then(|v| usize::try_from(v).ok())
                         else {
                             break;
@@ -1344,6 +1504,7 @@ fn register_wasi_imports(
             };
             let mut st = s.borrow_mut();
             if st.exit_result.is_some() {
+                // The guest may have already discarded this promise's stack.
                 let _ = st.iso.reject_promise_stack_dropped(pid);
                 return Ok(());
             }
@@ -1356,6 +1517,7 @@ fn register_wasi_imports(
                 a[2].as_u32() as usize,
                 a[3].as_u32() as usize,
             ) {
+                // The guest may have already discarded this promise's stack.
                 let _ = st.iso.resolve_promise(pid, WasmVal::I32(rc));
             }
             Ok(())
@@ -1370,6 +1532,7 @@ fn register_wasi_imports(
             };
             let mut st = s.borrow_mut();
             if st.exit_result.is_some() {
+                // The guest may have already discarded this promise's stack.
                 let _ = st.iso.reject_promise_stack_dropped(pid);
             } else {
                 st.wasi.yields = st.wasi.yields.saturating_add(1);
@@ -1394,6 +1557,7 @@ fn register_wasi_imports(
                 ExitResult { code, kind: ExitKind::Halt, reason: "halt".into() }
             };
             st.record_exit(res);
+            // The guest may have already discarded this promise's stack.
             let _ = st.iso.reject_promise_stack_dropped(pid);
             Ok(())
         })?;
@@ -1432,7 +1596,9 @@ fn register_unkernel_imports(
             let trace = st.iso.capture_stacktrace();
             let ram = st.ram();
             let n = trace.len().min(max_len - 1);
+            // Trace output is optional if the guest supplied no writable buffer.
             let _ = ram.write_bytes(buf_ptr, &trace.as_bytes()[..n]);
+            // Trace output is optional if the guest supplied no writable buffer.
             let _ = ram.write_u8(buf_ptr + n, 0);
         }
         WasmVal::Void
@@ -1444,6 +1610,7 @@ fn register_unkernel_imports(
     reg_sync!("wasm_stack_drop", |st, a| {
         let task = a[0].as_i64();
         if let Some(pid) = st.resumers.remove(&task) {
+            // The guest may have already discarded this promise's stack.
             let _ = st.iso.reject_promise_stack_dropped(pid);
         }
         WasmVal::Void
@@ -1458,6 +1625,7 @@ fn register_unkernel_imports(
             };
             let mut st = s.borrow_mut();
             if st.exit_result.is_some() {
+                // The guest may have already discarded this promise's stack.
                 let _ = st.iso.reject_promise_stack_dropped(pid);
                 return Ok(());
             }
@@ -1467,6 +1635,7 @@ fn register_unkernel_imports(
             let prev_dead = a[3].as_i32() != 0;
 
             if prev_dead {
+                // The guest may have already discarded this promise's stack.
                 let _ = st.iso.reject_promise_stack_dropped(pid);
             } else {
                 st.resumers.insert(prev, pid);
@@ -1474,10 +1643,12 @@ fn register_unkernel_imports(
 
             if is_new {
                 if let Some(old) = st.resumers.remove(&next) {
+                    // The guest may have already discarded this promise's stack.
                     let _ = st.iso.reject_promise_stack_dropped(old);
                 }
                 st.pending_forks.push_back((prev, next));
             } else if let Some(resume_pid) = st.resumers.remove(&next) {
+                // The guest may have already discarded this promise's stack.
                 let _ = st.iso.resolve_promise(resume_pid, WasmVal::I64(prev));
             } else {
                 st.record_exit(ExitResult {
@@ -1497,11 +1668,23 @@ fn register_unkernel_imports(
                 return Err("VM state dropped".to_owned());
             };
             let st = s.borrow();
+            // The guest may have already discarded this promise's stack.
             let _ = st.iso.resolve_promise(pid, WasmVal::Void);
             Ok(())
         })?;
         registered.insert((MOD.into(), "wasm_snapshot_point".into()));
     }
+
+    // kwblk imports (`/dev/wda`, `/dev/wdb`, ...).
+    reg_sync!("wasm_driver_block_info", |st, a| {
+        let ram = st.ram();
+        WasmVal::I32(st.block.driver_info(&ram, a[0].as_u32(), a[1].as_u64() as usize))
+    });
+    reg_sync!("wasm_driver_block_submit", |st, a| {
+        let mut ram = st.ram();
+        WasmVal::I32(st.block.driver_submit(&mut ram, a[0].as_u64() as usize))
+    });
+    reg_sync!("wasm_driver_block_reap", |st, _a| WasmVal::I64(st.block.driver_reap()));
 
     // kwdax imports.
     reg_sync!("wasm_driver_dax_info", |st, a| {
@@ -1567,6 +1750,32 @@ fn register_unkernel_imports(
     reg_sync!("wasm_driver_vsock_recv", |st, a| {
         let ram = st.ram();
         WasmVal::I32(st.vsock.driver_recv(&ram, a[0].as_u64() as usize, a[1].as_u32() as usize))
+    });
+
+    // kwshm imports (`/dev/kwshm`).
+    reg_sync!("wasm_driver_shm_init", |st, a| WasmVal::I32(st.shm.driver_init(a[0].as_u32())));
+    reg_sync!("wasm_driver_shm_request", |st, _a| WasmVal::I32(st.shm.driver_request() as i32));
+    reg_sync!("wasm_driver_shm_attach", |st, a| {
+        let ram = st.ram();
+        // Void Wasm host import: invalid guest attach calls are refused inside driver_attach.
+        let _ = st.shm.driver_attach(
+            &ram,
+            a[0].as_u32(),
+            a[1].as_u32(),
+            a[2].as_u32(),
+            a[3].as_u64(),
+            a[4].as_u64() as usize,
+            a[5].as_u32(),
+        );
+        WasmVal::Void
+    });
+    reg_sync!("wasm_driver_shm_detach", |st, a| {
+        st.shm.driver_detach(a[0].as_u32());
+        WasmVal::Void
+    });
+    reg_sync!("wasm_driver_shm_reply", |st, a| {
+        st.shm.driver_reply(a[0].as_u32(), a[1].as_i32());
+        WasmVal::Void
     });
 
     Ok(())

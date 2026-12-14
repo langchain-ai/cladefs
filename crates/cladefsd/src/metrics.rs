@@ -336,6 +336,7 @@ struct DiskMetrics {
     lookahead_suppressed: AtomicU64,
 }
 
+// Aggregate counters for the entire process.
 static DISK: DiskMetrics = DiskMetrics {
     commits: AtomicU64::new(0),
     committed_bytes: AtomicU64::new(0),
@@ -359,6 +360,7 @@ static DISK: DiskMetrics = DiskMetrics {
     lookahead_suppressed: AtomicU64::new(0),
 };
 
+// Queue latency is reported across the process.
 static UFFD_FAULT_QUEUE: LazyLock<Timed> = LazyLock::new(|| Timed::new(&BUCKETS));
 
 /// Records one completed `F_DISK` commit (committed bytes and commit phase timings) into live
@@ -430,6 +432,7 @@ pub(crate) fn inc_uffd_faults_in_flight() {
 /// Decrements the gauge of asynchronous cold UFFD faults currently paging in (board 15558).
 #[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
 pub(crate) fn dec_uffd_faults_in_flight(count: u64) {
+    // Telemetry only. Missing samples do not authorize allocations.
     let _ = DISK
         .uffd_faults_in_flight
         .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| Some(cur.saturating_sub(count)));
@@ -585,18 +588,20 @@ fn render_rest(daemon: &Daemon, mut out: String, mut laps: Laps) -> String {
     let _ = writeln!(out, "# HELP {name} The daemon's build, by the commit it was built of.");
     let _ = writeln!(out, "# TYPE {name} gauge");
     let _ = writeln!(out, "{name}{{commit=\"{}\"}} 1", label_value(cladefs_core::BUILD_COMMIT));
-    if let Some(wal) = daemon.wal() {
-        if daemon.wal_explicit() {
-            let name = "cladefsd_wal_info";
+    let wals = daemon.wals();
+    if !wals.is_empty() {
+        let name = "cladefsd_wal_info";
+        let _ = writeln!(
+            out,
+            "# HELP {name} The daemon's open POSIX WAL volumes, by managed disk and persistent RFC 9562 UUIDv7."
+        );
+        let _ = writeln!(out, "# TYPE {name} gauge");
+        for entry in wals {
+            let disk = label_value(entry.metric_label());
             let _ = writeln!(
                 out,
-                "# HELP {name} The daemon's open POSIX WAL volume, by its persistent RFC 9562 UUIDv7."
-            );
-            let _ = writeln!(out, "# TYPE {name} gauge");
-            let _ = writeln!(
-                out,
-                "{name}{{wal_id=\"{}\"}} 1",
-                bucket_cell::layout::format_wal_uuid(wal.id())
+                "{name}{{disk=\"{disk}\",wal_id=\"{}\"}} 1",
+                bucket_cell::layout::format_wal_uuid(entry.wal.id())
             );
         }
         let used = "cladefsd_wal_used_bytes";
@@ -606,32 +611,44 @@ fn render_rest(daemon: &Daemon, mut out: String, mut laps: Laps) -> String {
             "gauge",
             "Pre-extended bytes allocated across live (closed + active) POSIX WAL segments.",
         );
-        let _ = writeln!(out, "{used} {}", wal.allocated_bytes());
+        for entry in wals {
+            let disk = label_value(entry.metric_label());
+            let _ = writeln!(out, "{used}{{disk=\"{disk}\"}} {}", entry.wal.allocated_bytes());
+        }
         let max = "cladefsd_wal_max_bytes";
         family(
             &mut out,
             max,
             "gauge",
-            "Configured [wal].max_bytes soft budget for the POSIX WAL (0 if uncapped).",
+            "Configured or auto-sized soft byte budget for each POSIX WAL (0 if uncapped).",
         );
-        let _ = writeln!(out, "{max} {}", wal.max_bytes().unwrap_or(0));
-        if let Some(sample) = daemon.wal_device_space() {
+        for entry in wals {
+            let disk = label_value(entry.metric_label());
+            let _ =
+                writeln!(out, "{max}{{disk=\"{disk}\"}} {}", entry.wal.max_bytes().unwrap_or(0));
+        }
+        let samples: Vec<(&str, bucket_cell::host_disk::Sample)> = wals
+            .iter()
+            .filter_map(|entry| entry.device_space().map(|sample| (entry.metric_label(), sample)))
+            .collect();
+        if !samples.is_empty() {
             let size = "cladefsd_wal_device_size_bytes";
-            family(
-                &mut out,
-                size,
-                "gauge",
-                "Total filesystem size of the POSIX WAL device ([wal].dir).",
-            );
-            let _ = writeln!(out, "{size} {}", sample.size);
+            family(&mut out, size, "gauge", "Total filesystem size of each POSIX WAL device.");
+            for &(disk, sample) in &samples {
+                let disk = label_value(disk);
+                let _ = writeln!(out, "{size}{{disk=\"{disk}\"}} {}", sample.size);
+            }
             let free = "cladefsd_wal_device_free_bytes";
             family(
                 &mut out,
                 free,
                 "gauge",
-                "Remaining free space available on the POSIX WAL device ([wal].dir).",
+                "Remaining free space available on each POSIX WAL device.",
             );
-            let _ = writeln!(out, "{free} {}", sample.free);
+            for &(disk, sample) in &samples {
+                let disk = label_value(disk);
+                let _ = writeln!(out, "{free}{{disk=\"{disk}\"}} {}", sample.free);
+            }
         }
     }
     let name = "cladefsd_vm_build_info";

@@ -96,23 +96,39 @@ impl Vars {
         overrides: impl IntoIterator<Item = (String, String)>,
         ambient: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
     ) -> Result<Self, String> {
+        let own_overrides: Vec<(String, Zeroizing<String>)> = overrides
+            .into_iter()
+            .filter_map(|(name, value)| {
+                let value = Zeroizing::new(value);
+                kept(&name).then_some((name, value))
+            })
+            .collect();
+        // Any unnumbered credential/KMS group set in `overrides` (e.g. a per-mount `cladefsd.env`)
+        // replaces the ambient environment for that group as a whole and marks the group owned so
+        // backends like `AwsKms` read these explicit credentials instead of falling back to the
+        // ambient process credential chain.
+        let own: Vec<usize> = (0..GROUPS.len())
+            .filter(|&at| own_overrides.iter().any(|(name, _)| GROUPS[at].contains(&name.as_str())))
+            .collect();
+        let replaced = |name: &str| own.iter().any(|&at| GROUPS[at].contains(&name));
+
         let mut vars = Vec::new();
         for (name, value) in ambient {
             let Some(name) = name.to_str().filter(|name| kept_ambient_for_config(name)) else {
                 continue;
             };
+            if replaced(name) {
+                value.into_encoded_bytes().zeroize();
+                continue;
+            }
             let value = value.into_string().map_err(|value| {
                 value.into_encoded_bytes().zeroize();
                 format!("{name}: not text")
             })?;
             vars.push((name.to_owned(), Zeroizing::new(value)));
         }
-        for (name, value) in overrides {
-            if kept(&name) {
-                vars.push((name, Zeroizing::new(value)));
-            }
-        }
-        Ok(Self { vars, process: true, own: Vec::new() })
+        vars.extend(own_overrides);
+        Ok(Self { vars, process: true, own })
     }
 
     /// `vars`, none of the process's: tests'.
@@ -165,8 +181,10 @@ impl Vars {
         let host = (self.vars.iter())
             .filter(|(name, _)| unnumbered(name) == name.as_str() && !replaced(name))
             .map(|(name, value)| (name.clone(), value.clone()));
-        let groups = (0..GROUPS.len())
-            .filter(|&at| own.iter().any(|(name, _)| GROUPS[at].contains(&name.as_str())));
+        let groups = (0..GROUPS.len()).filter(|&at| {
+            self.own.contains(&at)
+                || own.iter().any(|(name, _)| GROUPS[at].contains(&name.as_str()))
+        });
         let vars = host.chain(own.iter().cloned()).collect();
         Vars { vars, process: self.process, own: groups.collect() }
     }
@@ -386,5 +404,33 @@ mod tests {
         assert_eq!(vars.get("CLADEFSD_KMS_AWS_ACCOUNTS"), None);
         assert_eq!(vars.get("CLADEFS_MASTER_KEY"), Some("aa"));
         assert_eq!(vars.get("AWS_SECRET_ACCESS_KEY"), Some("sec"));
+        assert!(vars.reads_process(AWS_CREDENTIAL_VARS));
+    }
+
+    #[test]
+    fn from_overrides_and_env_marks_overridden_aws_group_owned_and_replaces_ambient() {
+        let overrides = [
+            ("AWS_ACCESS_KEY_ID".to_owned(), "mount-id".to_owned()),
+            ("AWS_SECRET_ACCESS_KEY".to_owned(), "mount-secret".to_owned()),
+        ];
+        let ambient = [
+            ("AWS_ACCESS_KEY_ID", "proc-id"),
+            ("AWS_SECRET_ACCESS_KEY", "proc-secret"),
+            ("AWS_SESSION_TOKEN", "proc-session"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (std::ffi::OsString::from(k), std::ffi::OsString::from(v)));
+        let vars = Vars::from_overrides_and_iter(overrides, ambient).unwrap();
+        assert!(vars.owns(AWS_CREDENTIAL_VARS));
+        assert!(!vars.reads_process(AWS_CREDENTIAL_VARS));
+        assert_eq!(vars.get("AWS_ACCESS_KEY_ID"), Some("mount-id"));
+        assert_eq!(vars.get("AWS_SECRET_ACCESS_KEY"), Some("mount-secret"));
+        // Ambient session token from the replaced AWS group must not mix with overridden keys.
+        assert_eq!(vars.get("AWS_SESSION_TOKEN"), None);
+        // Bucket views inheriting host credentials also stay off the process chain.
+        let bucket = vars.numbered(2);
+        assert!(bucket.owns(AWS_CREDENTIAL_VARS));
+        assert!(!bucket.reads_process(AWS_CREDENTIAL_VARS));
+        assert_eq!(bucket.get("AWS_ACCESS_KEY_ID"), Some("mount-id"));
     }
 }

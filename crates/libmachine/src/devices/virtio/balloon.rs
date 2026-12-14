@@ -311,6 +311,7 @@ impl VirtioDevice for Device {
             return;
         }
         let page = host_page();
+        // Queue processing ends when guest memory is no longer mapped.
         let _ = mem.with_mapped(|m| queues[index].quiet(m));
         let mut discards: Vec<(u64, std::ptr::NonNull<u8>, u64)> =
             Vec::with_capacity(DISCARD_BATCH);
@@ -507,6 +508,7 @@ pub(crate) fn collect_discards_batch_mmap(
                 if from < to
                     && let Some(host) = mem
                         .get_host_address(GuestAddress(from))
+                        // Missing mappings cannot be reclaimed.
                         .ok()
                         .and_then(std::ptr::NonNull::new)
                 {
@@ -546,6 +548,7 @@ pub(crate) fn collect_discards_batch_mmap(
             continue;
         }
         let Some(host) =
+            // Missing mappings cannot be reclaimed.
             mem.get_host_address(GuestAddress(from)).ok().and_then(std::ptr::NonNull::new)
         else {
             continue;

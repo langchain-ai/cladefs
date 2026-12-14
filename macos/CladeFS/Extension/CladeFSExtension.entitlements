@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>com.apple.developer.fskit.fsmodule</key>
+    <true/>
+    <key>com.apple.security.app-sandbox</key>
+    <true/>
+    <key>com.apple.security.cs.allow-jit</key>
+    <true/>
+    <key>com.apple.security.network.client</key>
+    <true/>
+    <!-- Shared App Group container so the sandboxed FSKit extension can connect() to the
+         bundled cladefsd LaunchAgent's Unix control & VM sockets (macOS App Sandbox denies
+         AF_UNIX connect() outside the container / App Group even with file exceptions). -->
+    <key>com.apple.security.application-groups</key>
+    <array>
+        <string>$(TeamIdentifierPrefix)cladefs</string>
+    </array>
+    <!-- Required because `FSRequiresSecurityScopedPathURLResources = false` (enabling it hides
+         `cladefs` from `/sbin/mount -F -t cladefs <path> <mnt>` on macOS 26/27), so the sandboxed
+         FSKit extension needs direct access to CLI-passed image/cell paths and config dirs. -->
+    <key>com.apple.security.temporary-exception.files.absolute-path.read-write</key>
+    <array>
+        <string>/</string>
+    </array>
+</dict>
+</plist>

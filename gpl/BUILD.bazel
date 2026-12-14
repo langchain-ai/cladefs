@@ -94,3 +94,26 @@ filegroup(
     output_group = "vmlinux",
     tags = ["manual"],
 )
+
+# The in-process export server uses the base shell and kwtty to mount the
+# disk and run the selected protocol daemon. No desktop drivers are needed.
+genrule(
+    name = "unkernel-base",
+    srcs = glob([
+        "unkernel/guest/base/**",
+        "unkernel/guest/lib/**",
+        "unkernel/guest/src/**",
+        "unkernel/guest/tools/mkcpio.py",
+        "unkernel/kernel/tools/env.sh",
+        "unkernel/gl/bridge/vtest-bridge.c",
+    ]) + ["@unkernel_busybox//file"],
+    outs = ["out/base.cpio"],
+    cmd = "bash $(location build-base.sh) $(location @unkernel_zig//:zig) $(location @unkernel_busybox//file) $@",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:linux"],
+    tools = [
+        "build-base.sh",
+        "@unkernel_zig//:all",
+        "@unkernel_zig//:zig",
+    ],
+)

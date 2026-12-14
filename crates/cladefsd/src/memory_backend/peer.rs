@@ -54,6 +54,7 @@ mod linux {
                 .read(true)
                 .write(true)
                 .open(format!("/proc/{}/mem", cred.pid))
+                // Optional process memory handle. Peer identity is checked separately.
                 .ok()
                 .map(Arc::new);
             let peer = Self { pid: cred.pid, pidfd, mem };

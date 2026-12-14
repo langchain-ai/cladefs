@@ -1045,11 +1045,12 @@ impl Store {
     /// durable at once if its blobs are given this host (review 501 finding 3147): its first
     /// blobs' puts answer once synced in it, and the file a crash leaves is found by its name.
     fn make(&self, kind: Kind) -> io::Result<(Arc<Pack>, host_fs::File)> {
-        let millis = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX));
+        let millis = bucket_cell::clock::Clock::Host.now();
         let pack = Arc::new(Pack {
-            id: rand::random(),
+            id: {
+                let half = || u128::from(node_local::sim_random_u64().unwrap_or_else(rand::random));
+                (half() << 64) | half()
+            },
             date: format::date(millis),
             kind,
             dir: self.dir.clone(),
@@ -1683,6 +1684,7 @@ fn parse_name(name: &str) -> Option<(&str, PackId, &str)> {
     if !(digits && hex && known) {
         return None;
     }
+    // Invalid input yields no usable record.
     Some((date, PackId::from_str_radix(id, 16).ok()?, ext))
 }
 
@@ -1843,6 +1845,7 @@ impl Writer {
     /// Fire-and-forget request to seal any open `.copen` cache pack so its bytes become evictable
     /// during disk pressure or eviction (review 571 #3672).
     pub(crate) fn seal_cache_soon(&self) {
+        // Reclamation is advisory and the packer may already have stopped.
         let _ = self.tx.send(Command::ReclaimCache(None));
     }
 
@@ -1852,6 +1855,7 @@ impl Writer {
     pub(crate) async fn reclaim_cache(&self) {
         let (answer, answered) = oneshot::channel();
         if self.tx.send(Command::ReclaimCache(Some(answer))).is_ok() {
+            // Reclamation is advisory and the packer may already have stopped.
             let _ = answered.await;
         }
     }
@@ -1976,6 +1980,7 @@ pub(crate) async fn write(cas: Arc<Cas>, Writing(mut asked): Writing) {
                             waiting.push_back(other);
                             break;
                         }
+                        // End this batch on timeout or channel closure.
                         Err(_) => break,
                     }
                 }
@@ -2016,6 +2021,7 @@ pub(crate) async fn write(cas: Arc<Cas>, Writing(mut asked): Writing) {
             Command::ReclaimCache(done) => {
                 seal(&cas, &mut packing, Kind::Cache);
                 if let Some(done) = done {
+                    // A closed channel means the receiver has gone.
                     let _ = done.send(());
                 }
             }
@@ -2514,6 +2520,7 @@ impl StreamingPack {
             self.pack.durable.store(true, Ordering::Release);
             self.finished = true;
             if let Some(reservation) = self.reservation.take() {
+                // Commit the reservation. Its byte count is already accounted for.
                 let _ = reservation.commit();
             }
             bucket_cell::buggify::probe("cas_pack_large_blob");

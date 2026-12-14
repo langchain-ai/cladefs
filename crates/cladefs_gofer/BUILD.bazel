@@ -53,6 +53,7 @@ cladefs_rust_binary(
 cladefs_rust_test(
     name = "cladefs_gofer_test",
     aliases = aliases(normal_dev = True, proc_macro_dev = True),
+    compile_data = ["//crates/unkernel_host:test_support/dirty.rs"],
     crate = ":cladefs_gofer",
     proc_macro_deps = all_crate_deps(proc_macro_dev = True),
     target_compatible_with = _COMPAT,
@@ -62,8 +63,8 @@ cladefs_rust_test(
 )
 
 # Full VM end-to-end tests verifying XFS auto-grow (17006), live private-DAX reclaim (17007),
-# single-commit fsync (17008), Bazel-built DAX vmlinux (17009), shared wasm-cache (17010), and
-# >16 GiB cell support (17016).
+# single-commit fsync (17008), Bazel-built DAX vmlinux (17009), shared wasm-cache (17010),
+# >16 GiB cell support (17016), and real-XFS reflink CoW FIEMAP invalidation.
 # Requires `--config=release --config=v8` and `--test_env=CLADEFS_LISAFSD_BIN=<musl-aarch64-path>`.
 cladefs_rust_test(
     name = "gofer_vm_e2e_test",
@@ -74,6 +75,7 @@ cladefs_rust_test(
         "--test-threads=1",
         "--nocapture",
     ],
+    compile_data = ["//crates/unkernel_host:test_support/dirty.rs"],
     crate = ":cladefs_gofer",
     data = ["//gpl:vmlinux-dax-file"],
     env = {

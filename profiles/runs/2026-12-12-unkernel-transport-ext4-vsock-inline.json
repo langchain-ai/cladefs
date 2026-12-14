@@ -1,0 +1,122 @@
+{
+  "schema_version": 1,
+  "id": "2026-12-12-unkernel-transport-ext4-vsock-inline",
+  "recorded_at": "2026-12-12T14:32:39Z",
+  "kind": "benchmark",
+  "title": "unkernel MountedVolume transport A/B baseline: ext4 vsock-inline",
+  "tags": [
+    "unkernel",
+    "v8",
+    "ext4",
+    "vsock",
+    "transport",
+    "macos"
+  ],
+  "source": {
+    "commit": "fb142b6c700f0985d2e4db3f71c7c8ed79e57d47",
+    "branch": "t3/unkernel-kwshm-bulk-transport",
+    "dirty": true
+  },
+  "environment": {
+    "host": "ramons-macbook-pro",
+    "arch": "arm64",
+    "os": "macos-27.2.1",
+    "kernel": "Darwin 27.2.0 (arm64)",
+    "cpu_model": "Apple M5 Pro",
+    "cpus": 15,
+    "isolated_bench": false,
+    "filesystem": "ext4 (in-process MountedVolume, enable_shm=false, V8 unkernel v0.3.0-261211-8c60aa6)",
+    "build_config": "bazel --config=release --config=v8"
+  },
+  "command": "bazel test --config=release --config=v8 --strategy=TestRunner=local //crates/cladefs_fskit:cladefs_fskit_test --test_arg=bench_kwshm_vs_vsock_inline --test_arg=--ignored --test_arg=--nocapture",
+  "cases": [
+    {
+      "suite": "unkernel-transport",
+      "name": "seq-write-1m",
+      "parameters": {
+        "bs": "1M",
+        "size": "256M",
+        "end_fsync": true,
+        "transport": "vsock-inline"
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 1038.45,
+          "unit": "MiB/s",
+          "direction": "higher_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "unkernel-transport",
+      "name": "seq-read-1m",
+      "parameters": {
+        "bs": "1M",
+        "size": "256M",
+        "transport": "vsock-inline"
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 1714.42,
+          "unit": "MiB/s",
+          "direction": "higher_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "unkernel-transport",
+      "name": "seq-write-128k",
+      "parameters": {
+        "bs": "128K",
+        "size": "128M",
+        "end_fsync": true,
+        "transport": "vsock-inline"
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 882.65,
+          "unit": "MiB/s",
+          "direction": "higher_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "unkernel-transport",
+      "name": "seq-read-128k",
+      "parameters": {
+        "bs": "128K",
+        "size": "128M",
+        "transport": "vsock-inline"
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 1638.43,
+          "unit": "MiB/s",
+          "direction": "higher_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "unkernel-transport",
+      "name": "rand-read-4k",
+      "parameters": {
+        "bs": "4K",
+        "ops": 4000,
+        "transport": "vsock-inline"
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 31784.1,
+          "unit": "ops/s",
+          "direction": "higher_is_better"
+        }
+      ]
+    }
+  ],
+  "notes": "In-process MountedVolume A/B baseline with enable_shm=false (inline kwvsock framing with zero-copy kwvsock and vectored preadv/pwritev kwblk)."
+}

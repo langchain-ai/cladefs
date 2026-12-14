@@ -103,6 +103,117 @@ fn within<T: Send + 'static>(
     finished.recv_timeout(wait)
 }
 
+/// Board 17168. Lose the result of the daemon task after it binds but
+/// before the VM connects, just as a cancelled embedded startup does.
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn unclaimed_memory_listener_releases_its_cell() {
+    use std::os::unix::fs::MetadataExt as _;
+    use std::time::Duration;
+    host();
+    let daemon = crate::Daemon::process();
+    let dir = tempfile::tempdir().unwrap();
+    let root = host_fs::canonicalize(dir.path()).unwrap();
+    daemon.configure_disks(&[root.join("disk")]).unwrap();
+    let owner = std::fs::metadata(&root).unwrap();
+    let socket = root.join("mem.sock");
+    control(async {
+        let cell = daemon.create_ephemeral_memory_cell(0, 8 << 20).await.unwrap();
+        let path = host_fs::blocking_async(|| daemon.cell_path(cell)).await.unwrap();
+        let listening = socket.clone();
+        let (ready, bound) = tokio::sync::oneshot::channel();
+        let task = daemon.spawn(async move {
+            let served =
+                daemon.serve_memory_cell(cell, listening, owner.uid(), owner.gid()).await.unwrap();
+            ready.send(()).unwrap();
+            served
+        });
+        bound.await.unwrap();
+        assert!(socket.exists());
+        drop(task);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while socket.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            daemon.embedded_work.done().await;
+            daemon.delete_managed_cell(cell).await.unwrap();
+        })
+        .await
+        .expect("listener retained a cancelled start's cell");
+        assert!(!path.exists());
+    });
+}
+
+/// Board 17167. Disconnect after sizing fails and another request has
+/// claimed the child. Even a rollback that must wait has to finish.
+#[test]
+fn disconnected_failed_local_fork_retires_child() {
+    host();
+    let daemon = crate::Daemon::process();
+    let dir = tempfile::tempdir().unwrap();
+    let root = host_fs::canonicalize(dir.path()).unwrap();
+    let pool = crate::disks::DiskPool::from_roots(daemon.host.bucket_host(), &[root.join("disk")])
+        .unwrap();
+    let disk = pool.pick_disk().unwrap();
+    let children = crate::disks::DiskPool::ensure_tenant_dir(&disk, 0).unwrap();
+    let base = root.join("base");
+    let (client, served) = connect(&base, 1 << 24);
+    let parent = cladefs_core::CellId { tenant: 0, id: client.cell() };
+    write(&client, ExtentId { cell: parent.id, sequence: 1 }, 0, &pattern(3, BLOCK)).unwrap();
+    client.commit(None).unwrap();
+    drop(client);
+    served.join().unwrap();
+    let version = control(crate::cells::make_version(daemon, base.clone(), None)).unwrap();
+    control(crate::cells::sync(daemon, base)).unwrap();
+    let (retiring, started) = std::sync::mpsc::channel();
+    fail::cfg_callback("cladefsd::retiring_fork", move || {
+        retiring.send(()).unwrap();
+        futures::executor::block_on(cladefs_core::caller::gone());
+    })
+    .unwrap();
+    fail::cfg("cladefsd::sizing_fork_err", "return").unwrap();
+    let (done, finished) = std::sync::mpsc::channel();
+    let runtime =
+        tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let call = {
+        let _entered = runtime.enter();
+        cladefs_core::caller::detached(async move {
+            let result = crate::cells::fork_local(
+                daemon,
+                (parent, version, None),
+                (&disk, 0),
+                (None, 1 << 25),
+            )
+            .await;
+            done.send(result.map_err(|err| err.errno)).unwrap();
+        })
+    };
+    let wait = std::time::Duration::from_secs(30);
+    started.recv_timeout(wait).unwrap();
+    let mut dirs = host_fs::read_dir(&children).unwrap();
+    let child = dirs.next().unwrap().unwrap().path();
+    assert!(dirs.next().is_none());
+    let key = crate::cells::cell_dir_key(&child);
+    let other_request = daemon.table.try_hold(&key).unwrap();
+    drop(call);
+    let deadline = std::time::Instant::now() + wait;
+    while !daemon.table.is_waited_for(&key) {
+        assert!(std::time::Instant::now() < deadline, "rollback never waited for the child");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    drop(other_request);
+    assert_eq!(finished.recv_timeout(wait).unwrap(), Err(Errno::ENOSPC));
+    fail::remove("cladefsd::retiring_fork");
+    fail::remove("cladefsd::sizing_fork_err");
+    assert_eq!(host_fs::read_dir(children).unwrap().count(), 0);
+    let bucket = crate::cells::daemon_bucket().unwrap();
+    runtime.block_on(async {
+        let mut gc = bucket_cell::collector::Collector::new();
+        gc.collect(&*bucket, 1).await.unwrap();
+        assert!(bucket_cell::lifecycle::referenced_at(&*bucket, parent).await.unwrap().is_empty());
+    });
+}
+
 /// Board 16943: an ephemeral fork of a version whose image this process mounts, as a FUSE disk
 /// file's, records what its device reads of the version as the version's evidence of its tenant's,
 /// not its own cell's, which no later fork is: written as its boot goes on, while its cell is still
@@ -730,35 +841,323 @@ mod soak;
 mod transient;
 
 #[cfg(all(target_os = "linux", not(madsim)))]
-mod stream {
-    use cladefs_core::extent_requests::protocol as doc4;
-    use doc4::{ExtentIdLe, IoArgs, RequestHeader, Response};
-    use zerocopy::{Immutable, IntoBytes};
+mod stream;
 
-    pub(super) const RESPONSE: usize = size_of::<Response>();
-    pub(super) const TOKEN: [u8; doc4::STREAM_TOKEN_LEN] = *b"sixteen byte key";
+#[cfg(all(target_os = "linux", not(madsim)))]
+mod surfaces;
 
-    pub(super) fn bytes<T: IntoBytes + Immutable>(
-        type_: u32,
-        flags: u32,
-        args: Option<T>,
-        data: &[u8],
-    ) -> Vec<u8> {
-        let header = RequestHeader { type_: type_.to_le(), flags: flags.to_le(), unique: 7 };
-        let mut bytes = header.as_bytes().to_vec();
-        if let Some(args) = &args {
-            bytes.extend_from_slice(args.as_bytes());
+mod vsock;
+
+/// The mount's source is still the last reader when the writer disappears.
+/// A local cell hold alone cannot keep the collector from deleting its data.
+#[test]
+fn named_reader_survives_drop_and_collection() {
+    use crate::cells;
+    host();
+    let daemon = crate::Daemon::process();
+    let dir = tempfile::tempdir().unwrap();
+    let root = host_fs::canonicalize(dir.path()).unwrap();
+    control(cladefs_core::ephemeral_host::open_on(&daemon.host, &root.join("ephemeral"))).unwrap();
+    let path = root.join("base");
+    let (client, served) = connect(&path, 1 << 24);
+    let cell = cladefs_core::CellId { tenant: 0, id: client.cell() };
+    let extent = ExtentId { cell: cell.id, sequence: 1 };
+    let data = pattern(42, BLOCK);
+    write(&client, extent, 0, &data).unwrap();
+    client.commit(None).unwrap();
+    drop(client);
+    served.join().unwrap();
+
+    daemon.block_on(async {
+        let bucket = crate::storage::daemon_bucket_on(daemon).unwrap();
+        let version = cells::make_version(daemon, path.clone(), None).await.unwrap();
+        let key = (cell, version);
+        let reader = cells::pin_version(daemon, key).await.unwrap();
+        cells::drop_versions(daemon, path.clone(), [version].into()).await.unwrap();
+        assert!(
+            matches!(cells::pin_version(daemon, key).await, Err(e) if e.errno == Errno::ENOENT)
+        );
+        cells::delete(daemon, path).await.unwrap();
+        bucket_cell::collector::collect_cell(&*bucket, cell, 77).await.unwrap();
+        let mut got = vec![0; BLOCK];
+        reader.read_uncached(extent, 0, &mut got).await.unwrap();
+        assert_eq!(got, data);
+        assert_eq!(bucket_cell::lifecycle::referenced_at(&*bucket, cell).await.unwrap().len(), 1);
+        drop(reader);
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !bucket_cell::lifecycle::referenced_at(&*bucket, cell).await.unwrap().is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("last release retires the reader reference");
+        bucket_cell::collector::collect_cell(&*bucket, cell, 78).await.unwrap();
+    });
+}
+
+/// Drive both configured export slots without a guest kernel. Their backend
+/// opens the real read-only device. The first data read happens after GC.
+#[test]
+fn named_reader_exports_share_one_cut_and_reject_new_opens() {
+    use crate::export::{self, Backend, Counters, Export, Protocol, Spec};
+    use crate::export_dax::InProcessDaxDisk;
+    use std::sync::{Arc, Mutex, Weak};
+    type Reader = cladefs_core::read_only::VersionReader;
+    struct BackendState(Mutex<Vec<Weak<Reader>>>);
+    struct Server(Counters, InProcessDaxDisk);
+    impl Backend for BackendState {
+        fn available(&self, _: Protocol) -> bool {
+            true
         }
-        bytes.extend_from_slice(data);
-        bytes
+        fn start(&self, daemon: &Arc<crate::Daemon>, spec: Spec) -> Result<Box<dyn Export>, Errno> {
+            assert!(spec.read_only);
+            let reader = spec.version.unwrap();
+            assert_eq!(reader.cell(), spec.key.0);
+            self.0.lock().unwrap().push(Arc::downgrade(&reader));
+            let disk = InProcessDaxDisk::open(daemon, spec.key.0, true, Some(reader))?;
+            Ok(Box::new(Server(Counters::default(), disk)))
+        }
     }
-
-    pub(super) fn io(cell: u64, sequence: u64, offset: u64, len: usize) -> IoArgs {
-        IoArgs {
-            id: ExtentIdLe { cell: cell.to_le(), sequence: sequence.to_le() },
-            offset: offset.to_le(),
-            len: (len as u32).to_le(),
-            root_len: 0,
+    impl Export for Server {
+        fn address(&self) -> String {
+            "localhost".into()
         }
+        fn read_only(&self) -> bool {
+            true
+        }
+        fn tls(&self) -> bool {
+            false
+        }
+        fn counters(&self) -> &Counters {
+            &self.0
+        }
+        fn failed(&self) -> Option<Errno> {
+            None
+        }
+        fn stop(&mut self, _: bool) -> Result<(), Errno> {
+            // A last request while tearing down still owns the disk.
+            let mut buffer = vec![0; BLOCK];
+            assert_eq!(self.1.test_blocks().read(65536, &mut buffer).unwrap(), BLOCK);
+            assert_eq!(buffer, pattern(77, BLOCK));
+            Ok(())
+        }
+    }
+    host();
+    let daemon = crate::Daemon::process();
+    let dir = tempfile::tempdir().unwrap();
+    let root = host_fs::canonicalize(dir.path()).unwrap();
+    let shards = [root.join("cache1"), root.join("cache2")];
+    for shard in &shards {
+        host_fs::create_dir_all(shard).unwrap();
+    }
+    daemon.configure_part_cache(&shards, crate::storage::DEFAULT_PART_CACHE_BYTES).unwrap();
+    let backend = Arc::new(BackendState(Mutex::default()));
+    daemon.exports.use_backend(backend.clone());
+    let path = root.join("image");
+    let (client, served) = connect(&path, 1 << 24);
+    let cell = cladefs_core::CellId { tenant: 0, id: client.cell() };
+    drop(client);
+    served.join().unwrap();
+    let arena = default_tenant().unwrap().memory_arena().clone();
+    let embedded = control(crate::embedded::embed_at(daemon, &path, arena)).unwrap();
+    let blocks = block_device::BlockDevice::open(
+        extent_device::DeviceHolder::new(embedded.device().unwrap()),
+        block_device::Options { max_extent_blocks: 512 },
+    )
+    .unwrap();
+    blocks.resize(1 << 20).unwrap();
+    blocks.write(65536, &pattern(77, BLOCK)).unwrap();
+    blocks.flush().unwrap();
+    drop(blocks);
+    drop(embedded);
+    control(async {
+        let version = crate::cells::make_version(daemon, path.clone(), None).await.unwrap();
+        let nfs = (cell, version, Protocol::Nfs4);
+        let nine = (cell, version, Protocol::NineP);
+        let (a, b) = futures::join!(
+            export::serve(daemon, nfs, false, None),
+            export::serve(daemon, nine, false, None)
+        );
+        assert!(a.unwrap().read_only && b.unwrap().read_only);
+        let reader = {
+            let readers = backend.0.lock().unwrap();
+            assert_eq!(readers.len(), 2);
+            assert!(readers[0].ptr_eq(&readers[1]));
+            readers[0].upgrade().unwrap()
+        };
+        assert!(matches!(
+            InProcessDaxDisk::open(daemon, cell, false, Some(reader)),
+            Err(Errno::EACCES)
+        ));
+        for shard in &shards {
+            assert!(
+                !host_fs::blocking_async(|| host_fs::exists(&shard.join("cladefs-versions")))
+                    .await
+                    .unwrap()
+            );
+        }
+        crate::cells::drop_versions(daemon, path.clone(), [version].into()).await.unwrap();
+        for key in [nfs, nine] {
+            assert!(
+                matches!(export::serve(daemon, key, true, None).await, Err(err) if err.errno == Errno::ENOENT)
+            );
+        }
+        let bucket = crate::storage::daemon_bucket_on(daemon).unwrap();
+        crate::cells::delete(daemon, path).await.unwrap();
+        bucket_cell::collector::collect_cell(&*bucket, cell, 81).await.unwrap();
+        for key in [nfs, nine] {
+            export::stop(daemon, key, false).await.unwrap();
+        }
+        assert!(backend.0.lock().unwrap().iter().all(|r| r.upgrade().is_none()));
+    });
+}
+
+#[test]
+fn named_reader_rechecks_sharing_on_a_live_slot() {
+    use crate::cells;
+    use std::sync::Arc;
+    host();
+    let daemon = crate::Daemon::process();
+    let dir = tempfile::tempdir().unwrap();
+    let root = host_fs::canonicalize(dir.path()).unwrap();
+    host_fs::create_dir_all(&root.join("owner")).unwrap();
+    let path = root.join("owner").join("base");
+    let (stream, server) = UnixStream::pair().unwrap();
+    let tenant = crate::server::Tenant::new(1, root.join("owner")).unwrap();
+    let served = std::thread::spawn(move || serve_connection(server, tenant));
+    let client = CellClient::over(stream, &path, Opening::Create(1 << 24, Kind::Disk)).unwrap();
+    let cell = cladefs_core::CellId { tenant: 1, id: client.cell() };
+    let extent = ExtentId { cell: cell.id, sequence: 1 };
+    write(&client, extent, 0, &pattern(9, BLOCK)).unwrap();
+    client.commit(None).unwrap();
+    drop(client);
+    served.join().unwrap();
+    control(async {
+        let version = cells::make_version(daemon, path.clone(), None).await.unwrap();
+        let key = (cell, version);
+        let owner = cells::pin_version(daemon, key).await.unwrap();
+        let foreign = || daemon.versions.open(daemon, key, Some(2));
+        assert!(matches!(foreign().await, Err(e) if e.errno == Errno::EACCES));
+        cells::share_version(daemon, path.clone(), version, true).await.unwrap();
+        let admitted = foreign().await.unwrap();
+        assert!(Arc::ptr_eq(&owner, &admitted));
+        cells::share_version(daemon, path, version, false).await.unwrap();
+        assert!(matches!(foreign().await, Err(e) if e.errno == Errno::EACCES));
+        drop(owner);
+        let mut got = vec![0; BLOCK];
+        admitted.read_uncached(extent, 0, &mut got).await.unwrap();
+        assert_eq!(got, pattern(9, BLOCK));
+    });
+}
+
+/// A replacement daemon can retire its predecessor only after the last
+/// holder lets go. Real ephemeral children survive daemon replacement.
+#[test]
+fn named_reader_restart_retires_only_dead_readers() {
+    use bucket_cell::{bucket, layout, lifecycle};
+    use cladefs_core::ephemeral_host::Readers;
+    host();
+    let daemon = crate::Daemon::process();
+    let root = tempfile::tempdir().unwrap();
+    daemon.block_on(async {
+        let bucket = crate::storage::daemon_bucket_on(daemon).unwrap();
+        let parent = cladefs_core::host_cell::new_cell(&bucket, 7).await.unwrap();
+        let child = cladefs_core::host_cell::new_cell(&bucket, 7).await.unwrap();
+        let primary = 73;
+        let dir = Some(root.path().join("readers"));
+        let start = || Readers::open(dir.clone(), &bucket, Some(primary));
+        let old = start().await.unwrap();
+        let inc = old.incarnation;
+        assert!(start().await.is_err());
+        let index = |i| layout::ephemeral_index(i, parent, 42, child);
+        let reference = |i| layout::ephemeral_reference(parent, 42, i, child);
+        for owner in [primary, inc] {
+            bucket.create_reader_reference(&index(owner)).await.unwrap();
+            bucket.create_reader_reference(&reference(owner)).await.unwrap();
+        }
+        drop(old);
+        let current = start().await.unwrap();
+        assert_ne!(current.incarnation, inc);
+        for owner in [primary, inc] {
+            assert_eq!(
+                lifecycle::decommissioned(&*bucket, owner, parent).await.unwrap(),
+                owner == inc
+            );
+            for key in [index(owner), reference(owner)] {
+                assert_eq!(bucket::head(&*bucket, &key).await.unwrap().is_some(), owner == primary);
+            }
+        }
+    });
+}
+
+/// An Ordered local fork can be reopened while its head is still being
+/// made. Losing the publication race does not end a read on that opening.
+#[test]
+fn named_reader_protects_an_adopted_fork_after_publication_fails() {
+    use crate::cells;
+    use std::sync::{Mutex, mpsc};
+    use std::time::Duration;
+    host();
+    let daemon = crate::Daemon::process();
+    let dir = tempfile::tempdir().unwrap();
+    let root = host_fs::canonicalize(dir.path()).unwrap();
+    let path = root.join("base");
+    let (client, served) = connect(&path, 1 << 24);
+    let cell = cladefs_core::CellId { tenant: 0, id: client.cell() };
+    let extent = ExtentId { cell: cell.id, sequence: 1 };
+    let bytes = pattern(84, BLOCK);
+    write(&client, extent, 0, &bytes).unwrap();
+    client.commit(None).unwrap();
+    drop(client);
+    served.join().unwrap();
+    let version = control(cells::make_version(daemon, path.clone(), None)).unwrap();
+    control(cells::sync(daemon, path.clone())).unwrap();
+    daemon.configure_disks(&[root.join("disk")]).unwrap();
+    let (reached, waiting) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    let released = Mutex::new(released);
+    fail::cfg_callback("version::record", move || {
+        reached.send(()).unwrap();
+        tokio::task::block_in_place(|| {
+            released.lock().unwrap().recv_timeout(Duration::from_secs(15)).unwrap()
+        });
+    })
+    .unwrap();
+    let disk = daemon.disk_pool().unwrap().pick_disk().unwrap();
+    let (_, child) =
+        control(cells::fork_local(daemon, (cell, version, None), (&disk, 0), (None, 0))).unwrap();
+    waiting.recv_timeout(Duration::from_secs(10)).unwrap();
+    let arena = default_tenant().unwrap().memory_arena().clone();
+    let adopted = control(crate::embedded::embed_at(daemon, &child, arena)).unwrap();
+    control(cells::drop_versions(daemon, path.clone(), [version].into())).unwrap();
+    release.send(()).unwrap();
+    fail::remove("version::record");
+    control(daemon.host.local().makings_settled());
+    let open = adopted.open_cell();
+    assert!(control(open.wait_uploaded()).is_err());
+    control(cells::delete(daemon, path)).unwrap();
+    let bucket = crate::storage::daemon_bucket_on(daemon).unwrap();
+    control(bucket_cell::collector::collect_cell(&*bucket, cell, 87)).unwrap();
+    let mut got = vec![0; BLOCK];
+    control(open.read_uncached(extent, 0, &mut got)).unwrap();
+    assert_eq!(got, bytes);
+    // A part cached during inheritance alone would let the read pass.
+    // Independently verify the bucket reference survives until teardown.
+    let inc = daemon.versions.incarnation().unwrap();
+    let members = control(bucket.ephemeral_buckets()).unwrap();
+    let refs =
+        || control(bucket_cell::lifecycle::ephemeral_references(&*bucket, &members, inc)).unwrap();
+    assert_eq!(refs().len(), 1);
+    drop(adopted);
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    while !refs().is_empty() {
+        assert!(
+            std::time::Instant::now() < until,
+            "failed fork retained its parent after teardown"
+        );
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
+
+#[cfg(all(target_os = "linux", not(madsim)))]
+mod guest_exports;

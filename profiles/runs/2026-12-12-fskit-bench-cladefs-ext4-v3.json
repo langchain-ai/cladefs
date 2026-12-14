@@ -1,0 +1,349 @@
+{
+  "schema_version": 1,
+  "id": "2026-12-12-fskit-bench-cladefs-ext4-v3",
+  "recorded_at": "2026-12-12T13:29:32Z",
+  "kind": "benchmark",
+  "title": "CladeFS.app FSKit v3 + DataCacheHandler (writeBack) ext4",
+  "tags": [
+    "fskit",
+    "fskit-v3",
+    "unkernel",
+    "v8",
+    "ext4",
+    "fio",
+    "pgbench",
+    "macos"
+  ],
+  "source": {
+    "commit": "1cafafb9ac108bb22cf5c11c24b410f4ac2eca0d",
+    "branch": "t3/fskit-perf-close-lima-gap",
+    "dirty": true,
+    "baseline_id": "2026-12-12-fskit-bench-cladefs-ext4"
+  },
+  "environment": {
+    "host": "ramons-macbook-pro",
+    "arch": "arm64",
+    "os": "macos-27.2.1",
+    "kernel": "Darwin 27.2.0 (arm64)",
+    "cpu_model": "Apple M5 Pro",
+    "cpus": 15,
+    "isolated_bench": false,
+    "filesystem": "ext4 (CladeFS FSKit v3 + DataCacheHandler writeBack + V8 unkernel v0.3.0-261211-8c60aa6)",
+    "build_config": "bazel --config=release --config=v8"
+  },
+  "command": "mount -F -t cladefs /tmp/bench-v3-ext4.img /tmp/mnt-v3-ext4 && python3 macos/CladeFS/scripts/bench-fskit.py cladefs_fskit_ext4 /tmp/mnt-v3-ext4 && umount /tmp/mnt-v3-ext4",
+  "cases": [
+    {
+      "suite": "fio",
+      "name": "seq-write-1m",
+      "parameters": {
+        "bs": "1M",
+        "size": "256M",
+        "end_fsync": true
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 494.21,
+          "unit": "MiB/s",
+          "direction": "higher_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "fio",
+      "name": "seq-read-1m",
+      "parameters": {
+        "bs": "1M",
+        "size": "256M"
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 605.2,
+          "unit": "MiB/s",
+          "direction": "higher_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "fio",
+      "name": "rand-read-4k",
+      "parameters": {
+        "bs": "4k",
+        "size": "256M",
+        "runtime_s": 6,
+        "qd": 1
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 23511.1,
+          "unit": "ops/s",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "latency_mean",
+          "value": 42.28,
+          "unit": "us",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "fio",
+      "name": "rand-write-4k",
+      "parameters": {
+        "bs": "4k",
+        "size": "256M",
+        "runtime_s": 6,
+        "qd": 1,
+        "end_fsync": true
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 20605.7,
+          "unit": "ops/s",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "latency_mean",
+          "value": 38.29,
+          "unit": "us",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "fio",
+      "name": "sync-write-4k",
+      "parameters": {
+        "bs": "4k",
+        "size": "64M",
+        "runtime_s": 6,
+        "qd": 1,
+        "fsync": 1
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 107.8,
+          "unit": "ops/s",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "latency_mean",
+          "value": 8581.02,
+          "unit": "us",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "latency_p99",
+          "value": 15007.74,
+          "unit": "us",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "metadata",
+      "name": "create-2k-1k",
+      "parameters": {
+        "dirs": 20,
+        "files_per_dir": 100,
+        "file_bytes": 1024
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 750.6,
+          "unit": "ops/s",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "elapsed",
+          "value": 2664.7,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "metadata",
+      "name": "stat-2k",
+      "parameters": {
+        "files": 2000
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 646430.0,
+          "unit": "ops/s",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "elapsed",
+          "value": 3.1,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "metadata",
+      "name": "readdir-20-dirs",
+      "parameters": {
+        "dirs": 20,
+        "files_per_dir": 100
+      },
+      "metrics": [
+        {
+          "name": "elapsed",
+          "value": 20.7,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "metadata",
+      "name": "read-2k-1k",
+      "parameters": {
+        "files": 2000,
+        "file_bytes": 1024
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 8155.5,
+          "unit": "ops/s",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "elapsed",
+          "value": 245.2,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "metadata",
+      "name": "unlink-2k",
+      "parameters": {
+        "files": 2000
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 1641.0,
+          "unit": "ops/s",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "elapsed",
+          "value": 1218.8,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "pgbench",
+      "name": "init",
+      "parameters": {
+        "scale": 10,
+        "shared_buffers": "128MB",
+        "fsync": true,
+        "synchronous_commit": true
+      },
+      "metrics": [
+        {
+          "name": "elapsed",
+          "value": 2.91,
+          "unit": "s",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "pgbench",
+      "name": "tpcb-1c",
+      "parameters": {
+        "scale": 10,
+        "clients": 1,
+        "threads": 1,
+        "duration_s": 12,
+        "fsync": true,
+        "synchronous_commit": true
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 3436.9,
+          "unit": "ops/s",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "latency_mean",
+          "value": 0.291,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "pgbench",
+      "name": "tpcb-4c",
+      "parameters": {
+        "scale": 10,
+        "clients": 4,
+        "threads": 4,
+        "duration_s": 12,
+        "fsync": true,
+        "synchronous_commit": true
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 9438.9,
+          "unit": "ops/s",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "latency_mean",
+          "value": 0.424,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "pgbench",
+      "name": "select-4c",
+      "parameters": {
+        "scale": 10,
+        "clients": 4,
+        "threads": 4,
+        "duration_s": 12,
+        "select_only": true
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 161424.3,
+          "unit": "ops/s",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "latency_mean",
+          "value": 0.025,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        }
+      ]
+    }
+  ],
+  "notes": "FSKit v3 (FSVolume.Handler + ReadWriteHandler + XattrHandler + DataCacheHandler granting writeBack, ioSize=1 MiB, bitmask MNT_NOWAIT sync skip while keeping full MNT_WAIT/MNT_DWAIT durability barriers), 2 MiB LISAFS/vsock framing, single-write tx framing, batched reclaim closes, negative xattr cache, and 250 ms RW statfs cache. Cached fio seq_read (--invalidate=0) reached 14,222 MiB/s from XNU UBC; default fio seq_read (605.2 MiB/s) reflects cold unkernel+vsock throughput after fio's default cache invalidation. pgbench TPC-B 4c (9,438.9 TPS) exceeds Lima native ext4 (8,737.0 TPS)."
+}

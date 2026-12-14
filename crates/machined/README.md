@@ -99,9 +99,18 @@ machined --images /var/lib/machined/images --state /var/lib/machined/state \
   zero-valued MSRs (e.g. `MSR_IA32_SPEC_CTRL` `0x48` and `MSR_IA32_XSS` `0xda0` saved as `0` on
   Zen 4/5 when restoring onto Zen+) while still failing hard on any non-zero unsupported MSR.
 - `--cladefs-config FILE`: the daemon's configuration, cladefsd's TOML (`cladefsd --config`):
-  its disks, bucket, KMS and memory budget. Unless given, one local disk in `<state>/cladefs`
-  with a bucket of files there and a master key of its own (`<state>/cladefs/master.key`, made
-  once): a developer's machine's. `<state>/cladefs` outlives machined's restarts, as cells do.
+  its disks, bucket, KMS and memory budget. Unless given (or `--cladefs-socket` is given), one
+  local disk in `<state>/cladefs` with a bucket of files there and a master key of its own
+  (`<state>/cladefs/master.key`, made once): a developer's machine's. `<state>/cladefs` outlives
+  machined's restarts, as cells do. Mutually exclusive with `--cladefs-socket`.
+- `--cladefs-socket PATH`: connect as a secondary client to an already-running external `cladefsd`
+  control gRPC Unix socket (such as `CladeFS.app`'s `~/.cladefs/cladefsd.sock`) instead of
+  embedding `cladefsd`. Mutually exclusive with `--cladefs-config`. In this mode `machined.sock`
+  serves `machined.v1.Machined` and its own `grpc.health.v1.Health` (callers dial `--cladefs-socket`
+  directly for `Cladefsd` RPCs), attaches per-VM cell-scoped sockets via `Cladefsd.ServeVmCells`,
+  refuses to start unless `--cladefs-socket` reports `SERVING`, and watches `Health/Watch` so that
+  as soon as the external daemon begins draining or exits, machined stops every running VM and
+  exits cleanly.
 - `--socket PATH`: serve on a Unix socket, and/or
 - `--tcp ADDR --tls-cert PEM --tls-key PEM --tls-client-ca PEM`: serve on TCP with mutual TLS.
 

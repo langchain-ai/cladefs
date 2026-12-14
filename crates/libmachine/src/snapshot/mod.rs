@@ -280,6 +280,7 @@ impl PartialEq for StoredExtentState {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Decoded(a), Self::Decoded(b)) => a == b,
+            // Equality compares decoded content, including the absence of a decoded value.
             _ => self.decode().ok().as_deref() == other.decode().ok().as_deref(),
         }
     }

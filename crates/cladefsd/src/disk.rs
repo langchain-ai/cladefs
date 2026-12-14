@@ -430,6 +430,10 @@ fn govern_disks(
     errors: &mut std::collections::HashSet<u64>,
 ) {
     let cache = crate::storage::opened_cache(daemon);
+    // Refresh per-disk POSIX WAL byte accounting before computing disk allowances and spare space
+    // so WAL segments living on a managed disk's filesystem count toward `held()` and caps
+    // (board 16996).
+    daemon.refresh_host_disk_wal_bytes();
     // Sample every disk first so global cap apportioning uses each disk's effective capacity
     // fairly without one busy disk starving its JBOD peers.
     let mut sampled: Vec<(&Arc<HostDisk>, u64, host_disk::Sample)> =
@@ -485,11 +489,16 @@ fn govern_disks(
         // subtract full live CAS usage (`max(cas, cas_pinned)`) when sizing the part cache so
         // evictable CAS packs + part cache never exceed the shared disk cap (board 15951, review
         // 570 #3661, review 571 #3674).
-        let spare =
-            allowance.saturating_sub(disk.cells.charged()).saturating_sub(disk.cas_pinned.get());
+        let wal_used = disk.wal.get();
+        let spare = allowance
+            .saturating_sub(disk.cells.charged())
+            .saturating_sub(disk.cas_pinned.get())
+            .saturating_sub(wal_used);
         let cas_used = disk.cas.get().max(disk.cas_pinned.get());
-        let part_cache_spare =
-            allowance.saturating_sub(disk.cells.charged()).saturating_sub(cas_used);
+        let part_cache_spare = allowance
+            .saturating_sub(disk.cells.charged())
+            .saturating_sub(cas_used)
+            .saturating_sub(wal_used);
         // Derived first: each part cache shard on this disk keeps what the cells and CAS leave
         // (capped by any per-disk `cache_cap`), down a band below it once it must give back, so
         // that it doesn't evict at every look.
@@ -534,8 +543,7 @@ fn govern_disks(
     if let Some(cache) = &cache {
         cache.probe_unhealthy();
     }
-    daemon.sample_wal_device();
-    crate::cells::drain_pending_version_discards(daemon);
+    daemon.sample_wal_devices();
 }
 
 /// cladefs: each host's disk's gauges on `daemon`, by name.
@@ -544,7 +552,7 @@ pub(super) fn host_disks_on(
 ) -> Vec<(&'static str, &'static str, Vec<(String, u64)>)> {
     type Gauge =
         (&'static str, &'static str, fn(&HostDisk, Option<&host_disk::Sample>) -> Option<u64>);
-    let gauges: [Gauge; 16] = [
+    let gauges: [Gauge; 17] = [
         ("cladefsd_host_disk_size_bytes", "A disk's filesystem's size.", |_, sample| {
             sample.map(|s| s.size)
         }),
@@ -590,10 +598,19 @@ pub(super) fn host_disks_on(
         ("cladefsd_host_disk_cache_bytes", "What the part cache keeps on a disk.", |disk, _| {
             Some(disk.cache.get())
         }),
+        ("cladefsd_host_disk_wal_bytes", "What POSIX WAL segments hold on a disk.", |disk, _| {
+            Some(disk.wal.get())
+        }),
         (
             "cladefsd_host_disk_spare_bytes",
-            "What the cells on a disk leave of its allowance.",
-            |disk, _| Some(disk.allowance().saturating_sub(disk.cells.charged())),
+            "What the cells and WAL on a disk leave of its allowance.",
+            |disk, _| {
+                Some(
+                    disk.allowance()
+                        .saturating_sub(disk.cells.charged())
+                        .saturating_sub(disk.wal.get()),
+                )
+            },
         ),
         (
             "cladefsd_host_disk_other_bytes",
@@ -702,8 +719,12 @@ fn share(daemon: &Daemon, disk: &Arc<HostDisk>, allowance: u64, pressure: bool) 
         }
     }
     let allotted: u64 = on_disk.iter().map(|allotment| allotment.charged()).sum();
-    let others =
-        disk.cells.charged().saturating_sub(allotted).saturating_add(disk.cas_pinned.get());
+    let others = disk
+        .cells
+        .charged()
+        .saturating_sub(allotted)
+        .saturating_add(disk.cas_pinned.get())
+        .saturating_add(disk.wal.get());
     let weighted: Vec<_> =
         on_disk.iter().enumerate().map(|(at, allotment)| (at as u64, allotment.weight())).collect();
     for (at, share) in crate::governor::shares(allowance.saturating_sub(others), &weighted) {

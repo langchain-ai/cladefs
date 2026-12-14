@@ -10,6 +10,7 @@
 //! of a bucket, however many of its images it has open, an image and its forks, which reads again
 //! only the cells' records that changed (`Collector`).
 
+use bucket_cell::bucket::Bucket as _;
 use bucket_cell::collector::{Collector, Report};
 use bucket_cell::object_bucket::RoutedBucket;
 use std::collections::BTreeMap;
@@ -198,8 +199,9 @@ impl Collecting {
             state.ended(running);
         }
         let mut collector = Collector::new();
-        let collected =
-            local_cell::upload::block_on(collector.collect(&*self.bucket, rand::random()));
+        let collected = local_cell::upload::block_on(
+            collector.collect(&*self.bucket, self.bucket.random_u64()),
+        );
         collected.unwrap().unwrap()
     }
 
@@ -243,7 +245,7 @@ fn pass(collector: &mut Collector, bucket: &Arc<RoutedBucket>) -> Report {
     fail::fail_point!("collect::pass", |_| Report::default());
     // cladefs: copies of other buckets' cells' versions here, by its own cell (TASK-633.8).
     let own = bucket.own();
-    let collected = collector.collect_with_own(&**bucket, Some(&*own), rand::random());
+    let collected = collector.collect_with_own(&**bucket, Some(&*own), bucket.random_u64());
     let failed = match local_cell::upload::block_on(collected) {
         Ok(Ok(report)) => {
             let Report { deleted, retired, deleted_bytes, skipped, removed, taking } = report;

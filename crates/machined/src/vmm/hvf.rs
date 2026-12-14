@@ -18,6 +18,7 @@ use tokio::net::unix::OwnedWriteHalf;
 use tokio::sync::{mpsc, oneshot, watch};
 use tonic::{Code, Status};
 
+use crate::cladefs::CladefsBackend;
 use crate::helper::wire::{self, Command, Event, How, Reply, command, event};
 use crate::proto;
 use crate::vmm::{Ended, RestoreSpec, SnapshotCmd, SnapshotReply, StartContext};
@@ -180,6 +181,7 @@ impl Vm {
                 .await?;
         let Some(spec) = restored else {
             vm.stop();
+            // Reap on teardown. The child may already be gone.
             let _ = vm.wait().await;
             return Err(Status::internal("helper restored a machine without reporting its spec"));
         };
@@ -192,7 +194,7 @@ impl Vm {
         vsock_socket: PathBuf,
         console: impl Write + Send + 'static,
         cancel: watch::Receiver<bool>,
-        cladefs_setup: Option<(libcladefs::Daemon, Vec<libcladefs::VmCellGrant>)>,
+        cladefs_setup: Option<(CladefsBackend, Vec<libcladefs::VmCellGrant>)>,
     ) -> Result<(Self, Option<proto::MachineSpec>), Status> {
         Self::spawn_with_grace(
             helper,
@@ -214,12 +216,12 @@ impl Vm {
         vsock_socket: PathBuf,
         console: impl Write + Send + 'static,
         mut cancel: watch::Receiver<bool>,
-        cladefs_setup: Option<(libcladefs::Daemon, Vec<libcladefs::VmCellGrant>)>,
+        cladefs_setup: Option<(CladefsBackend, Vec<libcladefs::VmCellGrant>)>,
         stop_grace: Duration,
         kill_grace: Duration,
     ) -> Result<(Self, Option<proto::MachineSpec>), Status> {
         if *cancel.borrow() {
-            return Err(Status::cancelled("machine start aborted by forced delete"));
+            return Err(Status::cancelled("machine startup cancelled"));
         }
         let (ours, theirs) = std::os::unix::net::UnixStream::pair()
             .map_err(|e| Status::resource_exhausted(format!("a helper's socket: {e}")))?;
@@ -241,24 +243,31 @@ impl Vm {
                 Status::internal(format!("starting the helper {}: {e}", helper.display()))
             })?;
         let pid = child.id().unwrap_or(0);
+        // No representable PID means there is no signal target.
         let child_pid = child.id().and_then(|id| libc::pid_t::try_from(id).ok());
         // Bind the per-VM cell-scoped cladefsd socket strictly to this helper's OS peer PID
         // (`LOCAL_PEERPID`) BEFORE sending `wire::Start` so sibling helpers running under the same
         // service UID cannot connect to each other's scoped sockets (review 593 #3787).
         let cladefs_guard = if let Some((daemon, grants)) = cladefs_setup {
             if pid == 0 {
+                // Reap on teardown. The child may already be gone.
                 let _ = child.kill().await;
+                // Reap on teardown. The child may already be gone.
                 let _ = child.wait().await;
                 return Err(Status::internal("spawned helper exited before reporting its PID"));
             }
             let sock = per_vm_cladefs_socket(&vsock_socket);
+            // Keep the PID reserved until a pending bind yields its guard.
+            // The cancellable write below closes that guard before reaping.
             match daemon.serve_vm_cells(grants, &sock, None, None, Some(pid)).await {
                 Ok(guard) => {
                     start.cladefs_socket = sock.to_string_lossy().into_owned();
                     Some(guard)
                 }
                 Err(e) => {
+                    // Reap on teardown. The child may already be gone.
                     let _ = child.kill().await;
+                    // Reap on teardown. The child may already be gone.
                     let _ = child.wait().await;
                     return Err(errno_status("serving per-VM cladefs socket", e));
                 }
@@ -287,17 +296,29 @@ impl Vm {
             None => {
                 shared.stop_requested.store(true, Ordering::Release);
                 shared.to.lock().await.take();
-                drop(cladefs_guard);
+                if let Some(guard) = cladefs_guard
+                    && let Err(e) = guard.close().await
+                {
+                    log::error!("machined: closing per-VM cladefs socket for pid {pid}: {e}");
+                }
+                // Reap on teardown. The child may already be gone.
                 let _ = child.kill().await;
+                // Reap on teardown. The child may already be gone.
                 let _ = child.wait().await;
-                return Err(Status::cancelled("machine start aborted by forced delete"));
+                return Err(Status::cancelled("machine startup cancelled"));
             }
             Some(Err(e)) => {
                 // Reap the spawned helper before returning an error so restore reservations cannot
                 // release while the child process is still alive (review 437 #2766).
                 shared.to.lock().await.take();
-                drop(cladefs_guard);
+                if let Some(guard) = cladefs_guard
+                    && let Err(e) = guard.close().await
+                {
+                    log::error!("machined: closing per-VM cladefs socket for pid {pid}: {e}");
+                }
+                // Reap on teardown. The child may already be gone.
                 let _ = child.kill().await;
+                // Reap on teardown. The child may already be gone.
                 let _ = child.wait().await;
                 return Err(Status::internal(format!("starting the helper: {e}")));
             }
@@ -328,7 +349,11 @@ impl Vm {
             reading.pending.lock().unwrap_or_else(|e| e.into_inner()).clear();
             // Stop and unlink the PID-scoped cladefsd socket BEFORE reaping `child` so the kernel
             // cannot recycle `pid` while the listener is still open (review 593 #3787).
-            drop(cladefs_guard);
+            if let Some(guard) = cladefs_guard
+                && let Err(e) = guard.close().await
+            {
+                log::error!("machined: closing per-VM cladefs socket for pid {pid}: {e}");
+            }
             let status = {
                 let wait_fut = child.wait();
                 tokio::pin!(wait_fut);
@@ -373,14 +398,17 @@ impl Vm {
                 // DeleteMachine.
                 shared.stop_requested.store(true, Ordering::Release);
                 shared.to.lock().await.take();
+                // A closed channel means the receiver has gone.
                 let _ = shared.signal_tx.send(libc::SIGTERM);
                 let mut ended = ended.clone();
                 if tokio::time::timeout(kill_grace, ended.wait_for(Option::is_some)).await.is_err()
                 {
+                    // A closed channel means the receiver has gone.
                     let _ = shared.signal_tx.send(libc::SIGKILL);
+                    // Closing the channel also ends the wait.
                     let _ = ended.wait_for(Option::is_some).await;
                 }
-                return Err(Status::cancelled("machine start aborted by forced delete"));
+                return Err(Status::cancelled("machine startup cancelled"));
             }
             Some(Ok(Ok(started))) => started,
             Some(Ok(Err(status))) => {
@@ -392,16 +420,21 @@ impl Vm {
                 let mut ended = ended.clone();
                 if tokio::time::timeout(stop_grace, ended.wait_for(Option::is_some)).await.is_err()
                 {
+                    // A closed channel means the receiver has gone.
                     let _ = shared.signal_tx.send(libc::SIGKILL);
+                    // Closing the channel also ends the wait.
                     let _ = ended.wait_for(Option::is_some).await;
                 }
                 return Err(status);
             }
+            // Wait for exit with a bound even if the stop reply was lost.
             Some(Err(_)) => {
                 let mut ended = ended.clone();
                 if tokio::time::timeout(stop_grace, ended.wait_for(Option::is_some)).await.is_err()
                 {
+                    // A closed channel means the receiver has gone.
                     let _ = shared.signal_tx.send(libc::SIGKILL);
+                    // Closing the channel also ends the wait.
                     let _ = ended.wait_for(Option::is_some).await;
                 }
                 let how = ended.borrow().clone();
@@ -467,6 +500,7 @@ impl Vm {
             if let Ok(mut to) = shared.to.try_lock() {
                 to.take();
             }
+            // A closed channel means the receiver has gone.
             let _ = shared.signal_tx.send(libc::SIGTERM);
             if tokio::time::timeout(kill_grace, ended.wait_for(Option::is_some)).await.is_ok() {
                 return;
@@ -476,6 +510,7 @@ impl Vm {
                 shared.pid,
                 kill_grace,
             );
+            // A closed channel means the receiver has gone.
             let _ = shared.signal_tx.send(libc::SIGKILL);
         });
     }
@@ -521,7 +556,46 @@ impl Vm {
     }
 
     async fn command(&self, kind: command::Kind) -> Result<Option<wire::SnapshotReply>, Status> {
+        // Include lock acquisition and the write. A late reply could describe
+        // a successful pause or release, so an ambiguous timeout stops the VM.
+        let bound = match &kind {
+            // Persist alone gets 120s after writing the state and private pages.
+            command::Kind::Snapshot(_) => Duration::from_secs(180),
+            _ => Duration::from_secs(30),
+        };
+        self.command_within(kind, bound).await
+    }
+
+    async fn command_within(
+        &self,
+        kind: command::Kind,
+        bound: Duration,
+    ) -> Result<Option<wire::SnapshotReply>, Status> {
         let id = self.next_cmd.fetch_add(1, Ordering::Relaxed);
+        let snapshot = matches!(kind, command::Kind::Snapshot(_));
+        let mut written = false;
+        match tokio::time::timeout(bound, self.exchange(id, kind, &mut written)).await {
+            Ok(result) => result,
+            // Report the missed deadline after removing the stale reply slot.
+            Err(_) => {
+                self.shared.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+                // A complete snapshot command leaves the machine paused.
+                // The helper serializes later commands behind it. A partial
+                // write, however, leaves the command stream unusable.
+                if !snapshot || !written {
+                    self.stop();
+                }
+                Err(Status::deadline_exceeded("machine helper command timed out"))
+            }
+        }
+    }
+
+    async fn exchange(
+        &self,
+        id: u64,
+        kind: command::Kind,
+        written: &mut bool,
+    ) -> Result<Option<wire::SnapshotReply>, Status> {
         let (tx, rx) = oneshot::channel();
         self.shared.pending.lock().unwrap_or_else(|e| e.into_inner()).insert(id, tx);
         let write_res = {
@@ -538,6 +612,7 @@ impl Vm {
             self.shared.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
             return Err(Status::failed_precondition(format!("machine helper unavailable: {e}")));
         }
+        *written = true;
         let reply = rx.await.map_err(|_| {
             Status::failed_precondition("the machine's helper exited while handling the request")
         })?;
@@ -551,6 +626,7 @@ impl Vm {
     /// Waits until the machine has ended and its helper is gone; says how.
     pub(crate) async fn wait(&self) -> Ended {
         let mut ended = self.ended.clone();
+        // Missing exit status is handled as a lost worker below.
         let how = ended.wait_for(Option::is_some).await.ok().and_then(|h| h.clone());
         how.unwrap_or_else(|| Ended::Failed("its helper's reader went".into()))
     }
@@ -595,16 +671,19 @@ async fn read_events(
         match event {
             event::Kind::Started(info) => {
                 if let Some(started) = started.take() {
+                    // A closed channel means the receiver has gone.
                     let _ = started.send(Ok(*info));
                 }
             }
             event::Kind::Console(data) => {
+                // Diagnostic output only. The console consumer may be gone.
                 let _ = console.write_all(&data);
             }
             event::Kind::Reply(reply) => {
                 if let Some(tx) =
                     shared.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&reply.id)
                 {
+                    // A closed channel means the receiver has gone.
                     let _ = tx.send(reply);
                 }
             }
@@ -617,14 +696,64 @@ async fn read_events(
                     Ok(How::BootFailed) => {
                         if let Some(started) = started.take() {
                             let status = Status::new(ended.code.into(), ended.detail.clone());
+                            // A closed channel means the receiver has gone.
                             let _ = started.send(Err(status));
                         }
                         Ended::Failed(ended.detail)
                     }
+                    // Translate the failure to the caller's error type.
                     Ok(How::Failed | How::Unspecified) | Err(_) => Ended::Failed(ended.detail),
                 };
                 return Some(how);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stalled_helper_cannot_hold_the_command_or_prevent_escalation() {
+        let (socket, _stalled_helper) = tokio::net::UnixStream::pair().unwrap();
+        let (signal_tx, mut signals) = mpsc::unbounded_channel();
+        let (_end_tx, ended) = watch::channel(None);
+        let vm = Vm {
+            pid: 0,
+            vsock_socket: PathBuf::new(),
+            cpu_fingerprint: String::new(),
+            shared: Arc::new(Shared {
+                pid: 0,
+                to: tokio::sync::Mutex::new(Some(socket.into_split().1)),
+                pending: Mutex::new(HashMap::new()),
+                stop_requested: AtomicBool::new(false),
+                signal_tx,
+            }),
+            ended,
+            next_cmd: AtomicU64::new(1),
+            stop_grace: Duration::from_millis(10),
+            kill_grace: Duration::from_millis(10),
+        };
+        // A slow snapshot on a paused VM can finish after the caller's
+        // deadline. Its late reply must not stop or resume the guest.
+        let snapshot = command::Kind::Snapshot(wire::SnapshotCmd::default());
+        let err = vm.command_within(snapshot, Duration::from_millis(10)).await.unwrap_err();
+        assert_eq!(err.code(), Code::DeadlineExceeded);
+        assert!(!vm.shared.stop_requested.load(Ordering::Acquire));
+        assert!(vm.shared.pending.lock().unwrap().is_empty());
+
+        // Even the cooperative Stop cannot write while this lock is held.
+        let _blocked_write = vm.shared.to.lock().await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let pause = command::Kind::Pause(wire::Empty {});
+            let err = vm.command_within(pause, Duration::from_millis(10)).await.unwrap_err();
+            assert_eq!(err.code(), Code::DeadlineExceeded);
+            assert!(vm.shared.pending.lock().unwrap().is_empty());
+            assert_eq!(signals.recv().await, Some(libc::SIGTERM));
+            assert_eq!(signals.recv().await, Some(libc::SIGKILL));
+        })
+        .await
+        .expect("a stalled helper blocked shutdown");
     }
 }

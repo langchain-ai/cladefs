@@ -160,6 +160,26 @@ config_setting(
 )
 
 config_setting(
+    name = "macos_arm64_native_v8",
+    constraint_values = [
+        "@platforms//os:macos",
+        "@platforms//cpu:aarch64",
+    ],
+    flag_values = {
+        ":madsim": "false",
+        ":v8": "true",
+    },
+)
+
+selects.config_setting_group(
+    name = "native_v8",
+    match_any = [
+        ":linux_native_v8",
+        ":macos_arm64_native_v8",
+    ],
+)
+
+config_setting(
     name = "is_musl",
     constraint_values = [
         "@platforms//os:linux",

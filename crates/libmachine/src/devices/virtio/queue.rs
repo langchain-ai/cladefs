@@ -103,6 +103,7 @@ impl DeviceQueue {
     /// [`pop`](Self::pop) asks for notifications again when it finds the
     /// queue empty.
     pub(crate) fn quiet(&mut self, mem: &GuestMemoryMmap) {
+        // Notification suppression is advisory. Queue progress is tracked separately.
         let _ = self.queue.disable_notification(mem);
     }
 
@@ -115,6 +116,7 @@ impl DeviceQueue {
 
     /// The driver's available index, as it is in guest memory now.
     pub(crate) fn avail_idx(&self, mem: &GuestMemoryMmap) -> Option<u16> {
+        // An invalid descriptor or unavailable ring yields no packet.
         self.queue.avail_idx(mem, Ordering::Acquire).ok().map(|Wrapping(i)| i)
     }
 
@@ -137,6 +139,7 @@ impl DeviceQueue {
             // avail_event, the u16 after the used ring's elements.
             let at = self.queue.used_ring().checked_add(4 + 8 * u64::from(self.queue.size()));
             if let Some(at) = at {
+                // Notification suppression is advisory. Queue progress is tracked separately.
                 let _ = mem.store(seen.to_le(), GuestAddress(at), Ordering::Relaxed);
             }
         } else {
@@ -314,6 +317,7 @@ impl WritableBuffer {
             return None;
         }
         let hint = writable.len();
+        // An invalid descriptor or unavailable ring yields no packet.
         let (segments, room) = Self::validate_segments(writable, hint).ok()?;
         Some(Self { head, segments, room })
     }

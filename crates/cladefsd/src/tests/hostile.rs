@@ -3307,6 +3307,119 @@ fn acknowledgements_of_operations_never_sent_let_their_vm_process_go() {
     assert!(comes_true(WAIT, || pages.iter().all(free)), "its pages kept once it was let go");
 }
 
+/// Board 17162. A tenant pacing payloads just inside the idle timeout must
+/// leave another tenant room immediately and eventually lose its reservations.
+#[test]
+fn paced_payloads_leave_other_tenants_room_and_expire() {
+    use super::stream::{RESPONSE, TOKEN, ask, bytes, guest_at_within};
+    use cladefs_core::extent_requests::protocol as doc4;
+    use std::io::Write as _;
+
+    host();
+    let dir = tempfile::tempdir().unwrap();
+    let (_, socket, mallory) = served_tenant(dir.path(), "mallory", MALLORY);
+    let (cells, other, alice) = served_tenant(dir.path(), "alice", ALICE);
+    let total = crate::memory::total_in_flight_on(crate::Daemon::process());
+    total.govern(8 * MAX_PAYLOAD);
+    let streams: Vec<_> = (1..=12)
+        .map(|n| {
+            let mut stream = UnixStream::connect(&socket).unwrap();
+            let mut header = Header::new(WRITE, n);
+            header.len = MAX_PAYLOAD;
+            stream.write_all(header.as_bytes()).unwrap();
+            stream.write_all(&[1]).unwrap();
+            stream
+        })
+        .collect();
+    assert!(comes_true(WAIT, || mallory.in_flight().held() >= 4 * MAX_PAYLOAD));
+    let pacing = std::thread::spawn(move || {
+        let mut open = streams;
+        let until = std::time::Instant::now() + WAIT;
+        while !open.is_empty() && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(250));
+            open.retain_mut(|stream| stream.write_all(&[1]).is_ok());
+        }
+        open.len()
+    });
+
+    // The operations must finish while the first wave still holds its bytes.
+    within(STALL.min(WAIT), move || {
+        let client = CellClient::connect(&other, cells.join("data"), CELL_BYTES).unwrap();
+        let extent = ExtentId { cell: client.cell(), sequence: 1 };
+        let data = super::pattern(7, 1 << 20);
+        write(&client, extent, 0, &data).unwrap();
+        assert_eq!(read(&client, extent, 0, data.len()).unwrap(), data);
+        let disk = alice.memory_windows().test_disk("disk", CELL_BYTES);
+        let cell = CellClient::connect(&other, cells.join("image"), CELL_BYTES).unwrap();
+        let port = cells.join("port");
+        let bound = UnixListener::bind(&port).unwrap();
+        cell.guest_stream(false, false, TOKEN, Some("disk"), true, false, bound.as_fd()).unwrap();
+        let mut guest = guest_at_within(&port, WAIT).unwrap();
+        let commit = bytes(doc4::VIRTIO_EXTENT_T_COMMIT, 0, Some(doc4::CommitArgs::default()), &[]);
+        assert_eq!(ask(&mut guest, &commit, RESPONSE), Ok(vec![]));
+        drop(guest);
+        drop(cell);
+        disk.join().unwrap();
+    })
+    .expect("Alice's I/O waited for Mallory to time out");
+    assert!(mallory.in_flight().peak() <= 4 * MAX_PAYLOAD);
+    assert_eq!(pacing.join().unwrap(), 0, "paced connections survived the deadline");
+    assert!(comes_true(WAIT, || total.held() == 0));
+}
+
+/// Board 17162: even when two tenants each try to fill their 50% cap of a governed total pool,
+/// the per-tenant reserved share keeps `RESERVED_IN_FLIGHT` free for a third live tenant so its
+/// I/O completes immediately without waiting for timeouts.
+#[test]
+fn reserved_in_flight_share_protects_third_tenant_from_two_flooders() {
+    use std::io::Write as _;
+
+    host();
+    let dir = tempfile::tempdir().unwrap();
+    let (_, msocket, mallory) = served_tenant(dir.path(), "mallory", MALLORY);
+    let (_, esocket, eve) = served_tenant(dir.path(), "eve", 3);
+    let (cells, asocket, _alice) = served_tenant(dir.path(), "alice", ALICE);
+    let total = crate::memory::total_in_flight_on(crate::Daemon::process());
+    total.govern(8 * MAX_PAYLOAD);
+
+    let flood = |socket: &Path| -> Vec<UnixStream> {
+        (1..=6)
+            .map(|n| {
+                let mut stream = UnixStream::connect(socket).unwrap();
+                let mut header = Header::new(WRITE, n);
+                header.len = MAX_PAYLOAD;
+                stream.write_all(header.as_bytes()).unwrap();
+                stream.write_all(&[1]).unwrap();
+                stream
+            })
+            .collect()
+    };
+    let mstreams = flood(&msocket);
+    let estreams = flood(&esocket);
+    // Mallory + Eve together must leave at least Alice's reserved share free in `total`.
+    assert!(
+        comes_true(WAIT, || mallory.in_flight().held() + eve.in_flight().held() >= 6 * MAX_PAYLOAD)
+    );
+    assert!(
+        total.held() <= 8 * MAX_PAYLOAD - crate::memory::RESERVED_IN_FLIGHT,
+        "two flooders consumed Alice's reserved share: held {} MiB",
+        total.held() >> 20
+    );
+
+    within(STALL.min(WAIT), move || {
+        let client = CellClient::connect(&asocket, cells.join("data"), CELL_BYTES).unwrap();
+        let extent = ExtentId { cell: client.cell(), sequence: 1 };
+        let data = super::pattern(9, 1 << 20);
+        write(&client, extent, 0, &data).unwrap();
+        assert_eq!(read(&client, extent, 0, data.len()).unwrap(), data);
+    })
+    .expect("Alice waited on two flooding tenants despite reserved in-flight share");
+
+    drop(mstreams);
+    drop(estreams);
+    assert!(comes_true(WAIT, || total.held() == 0));
+}
+
 /// Board 8465: what tenants hold of the daemon together is bounded, however many there are, and
 /// leaves another tenant room: three tenants each connecting past their share of the most
 /// connections the daemon serves at once (12 here, 2 kept for each tenant alive) hold no more than
@@ -3790,4 +3903,165 @@ fn transfer_areas_of_hugetlbfs_memory_never_touched_are_refused() {
         (2, -libc::EINVAL),
         "the daemon took an untouched hugetlbfs area"
     );
+}
+
+/// Keep an honest granted writer live through every refusal, including the
+/// teardown and re-creation of a different tenant's listeners.
+#[test]
+fn managed_surfaces_isolate_tenants() {
+    use super::stream::{Failure, RESPONSE, TOKEN, ask, bytes, guest_at_within};
+    use super::surfaces::{Handshake, Services, Surface, memory_session};
+    use crate::control::proto::{GrantRequest, ResizeCellRequest, RevokeRequest};
+    use crate::testing_control::Control;
+    use cladefs_core::extent_requests::protocol as p;
+    use std::io::Write;
+    host();
+    let s = Services::start();
+    let admin = Control::connect(&s.control).unwrap();
+    let refused = |socket: &Path| {
+        let err = CellClient::connect_cell(socket, s.alice)
+            .err()
+            .expect("other tenant opened Alice's cell");
+        assert_eq!(err.errno(), Some(Errno::EACCES));
+    };
+    s.honest(1).unwrap();
+    for (index, &surface) in Surface::ALL.iter().enumerate() {
+        match surface {
+            Surface::VmSocket => {
+                refused(&s.granted);
+                let cell = CellClient::connect_new(&s.granted, 0, 16 << 20).unwrap();
+                assert_eq!(cell.tenant(), 2);
+                assert_ne!(identity(cell.physical_memory()), identity(s.client.physical_memory()));
+                assert_eq!(identity(cell.public_memory()), identity(s.client.public_memory()));
+                // The VM wire bounds STATS_GUEST before the stats collector sees it.
+                let answer = cell.answer_stats(u64::MAX, Some(&"x".repeat(MAX_STATS + 1)));
+                assert!(answer.is_err(), "oversized stats accepted");
+            }
+            Surface::GuestStream => {
+                let mut wrong = UnixStream::connect(&s.guest).unwrap();
+                wrong.write_all(&[0; 16]).unwrap();
+                assert!(hung_up(&wrong, Duration::from_secs(3)));
+                let mut partial = UnixStream::connect(&s.guest).unwrap();
+                partial.write_all(&TOKEN).unwrap();
+                partial.write_all(&[0; 7]).unwrap();
+                drop(partial);
+                s.stream(&s.guest).unwrap();
+            }
+            Surface::Disk => {
+                let mut guest = guest_at_within(&s.disk, Duration::from_secs(3)).unwrap();
+                let dirty = p::DirtyRun { offset: u64::MAX, len: 4096 };
+                let unmap = p::UnmapArgs { window_offset: u64::MAX, len: 4096 };
+                for request in [
+                    bytes(
+                        p::VIRTIO_EXTENT_T_COMMIT,
+                        p::VIRTIO_EXTENT_COMMIT_DIRTY,
+                        Some(p::CommitArgs::default()),
+                        dirty.as_bytes(),
+                    ),
+                    bytes(
+                        p::VIRTIO_EXTENT_T_COMMIT,
+                        p::VIRTIO_EXTENT_COMMIT_DIRTY,
+                        Some(p::CommitArgs::default()),
+                        &[1],
+                    ),
+                    bytes(
+                        p::VIRTIO_EXTENT_T_COMMIT,
+                        p::VIRTIO_EXTENT_COMMIT_DIRTY,
+                        Some(p::CommitArgs::default()),
+                        &vec![0; p::MAX_COMMIT_DIRTY_DATA + size_of::<p::DirtyRun>()],
+                    ),
+                    bytes(p::VIRTIO_EXTENT_T_UNMAP, 0, Some(unmap), &[]),
+                    bytes(
+                        p::VIRTIO_EXTENT_T_STATS,
+                        0,
+                        Some(p::StatsArgs { asked: u64::MAX }),
+                        &[0xff],
+                    ),
+                ] {
+                    assert_eq!(
+                        ask(&mut guest, &request, RESPONSE),
+                        Err(Failure::Errno(Errno::EINVAL))
+                    );
+                }
+                s.stream(&s.disk).unwrap();
+            }
+            Surface::MemoryBackend => {
+                for case in [
+                    Handshake::Missing,
+                    Handshake::WrongDescriptor,
+                    Handshake::Idle,
+                    Handshake::WrongRegion,
+                    Handshake::Valid,
+                ] {
+                    memory_session(&s.dir.path().join("memory"), case).unwrap();
+                }
+            }
+            Surface::ExportVsock => {
+                refused(&s.granted);
+                s.export(true).unwrap();
+            }
+            Surface::Control => {
+                for request in [
+                    ResizeCellRequest { tenant: 1, cell: s.alice.id, capacity: 0 },
+                    ResizeCellRequest { tenant: 2, cell: s.alice.id, capacity: 16 << 20 },
+                    ResizeCellRequest { tenant: 0, cell: s.disk_client.cell(), capacity: u64::MAX },
+                ] {
+                    let rejected = admin.call(async |c| c.resize_cell(request).await);
+                    assert!(rejected.is_err(), "accepted invalid resize: {request:?}");
+                }
+                s.stat().unwrap();
+            }
+            Surface::Granted => {
+                for turn in 0..2 {
+                    let cell = CellClient::connect_new(&s.granted, 2, 16 << 20).unwrap();
+                    let id = cladefs_core::CellId { tenant: 2, id: cell.cell() };
+                    let path = s.dir.path().join("scoped");
+                    control(async {
+                        let (remote, _watch) = crate::external::ExternalDaemon::connect(
+                            &s.control,
+                            Duration::from_secs(3),
+                        )
+                        .await
+                        .unwrap();
+                        let grants = vec![crate::VmCellGrant { cell: id, read_only: true }];
+                        let guard =
+                            remote.serve_vm_cells(grants, &path, None, None, None).await.unwrap();
+                        refused(&path);
+                        admin_revoke(&s.control).await;
+                        assert!(UnixStream::connect(&s.granted).is_err());
+                        guard.close().await.unwrap();
+                        assert!(UnixStream::connect(&path).is_err());
+                    });
+                    drop(cell);
+                    s.honest(10 * index as u64 + turn + 1).unwrap();
+                    let restored = admin
+                        .call(async |c| {
+                            c.grant(GrantRequest { tenant: 2, ..Default::default() }).await
+                        })
+                        .unwrap();
+                    assert_eq!(Path::new(&restored.socket), s.granted);
+                    refused(&s.granted);
+                }
+            }
+            Surface::Peer => {
+                assert_eq!(s.peer_part(u32::MAX).unwrap_err().code(), tonic::Code::InvalidArgument);
+            }
+            Surface::Cas => {
+                for len in [0, 1, 31, 33] {
+                    assert_eq!(
+                        s.cas(vec![1; len]).unwrap_err().code(),
+                        tonic::Code::InvalidArgument
+                    );
+                }
+            }
+        }
+        s.honest(10 * (index as u64 + 1)).unwrap();
+    }
+
+    s.finish();
+
+    async fn admin_revoke(socket: &Path) {
+        let mut client = crate::control::connect(socket).await.unwrap();
+        client.revoke(RevokeRequest { tenant: 2 }).await.unwrap();
+    }
 }

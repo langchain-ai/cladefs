@@ -52,6 +52,7 @@ impl Daemon {
             cache_cap: None,
             dirty_budget: None,
             placement: cladefs::config::PlacementSpec::ReadWrite,
+            wal_dir: None,
         });
         let config_path = dir.path().join("cladefs.toml");
         std::fs::write(&config_path, cfg.to_toml_string().unwrap()).unwrap();

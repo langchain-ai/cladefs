@@ -89,15 +89,18 @@ pub(crate) struct StartContext {
     pub(crate) state: PathBuf,
     pub(crate) vsock_socket: PathBuf,
     #[cfg(target_os = "linux")]
-    pub(crate) cladefs: libcladefs::Daemon,
+    pub(crate) cladefs: crate::cladefs::CladefsBackend,
     #[cfg(not(target_os = "linux"))]
-    pub(crate) cladefs: Option<libcladefs::Daemon>,
+    pub(crate) cladefs: Option<crate::cladefs::CladefsBackend>,
     #[cfg(target_os = "linux")]
     pub(crate) cgroup_base: Option<PathBuf>,
     #[cfg(target_os = "linux")]
     pub(crate) allow_ungoverned_cgroup: bool,
     #[cfg(target_os = "linux")]
     pub(crate) uid_pool: std::sync::Arc<jail::UidPool>,
+    /// Keeps shutdown waiting for deferred allocation and deletion work.
+    #[cfg(target_os = "linux")]
+    pub(crate) memory_work: tokio::sync::watch::Receiver<()>,
     /// Signalled (`true`) when `DeleteMachine { force: true }` aborts an in-flight `STARTING`
     /// helper before it finishes booting (review 550 #3563).
     pub(crate) cancel: tokio::sync::watch::Receiver<bool>,

@@ -109,8 +109,8 @@ jobs:
       CLADEFS_SKIP_COCCI: ${{ matrix.skip_cocci && '1' || '0' }}
       CLADEFS_SKIP_FIRECRACKER_LOCK: ${{ matrix.skip_firecracker_lock && '1' || '0' }}
     steps:
-      # Only the firecracker part needs vendor/firecracker checked out here (firecracker-lock
-      # already verified vendor/firecracker.lock as a prerequisite job).
+      # Firecracker needs vendor/firecracker. The scripts job queries the gofer VM test,
+      # whose kernel target loads patch files from gpl/unkernel.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: ${{ matrix.submodules }}

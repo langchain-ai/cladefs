@@ -44,7 +44,44 @@ From the repository root on Linux (canonical pinned, Bazel-cached target — dow
 # 1 TiB wasm64 linear-memory max for cells up to cladefs_core::protocol::MAX_WINDOW = 512 GiB):
 bazel build //gpl:unkernel-vmlinux-dax
 # Output: bazel-bin/gpl/out/vmlinux-dax/vmlinux
+
+# Guest shell, static BusyBox and kwtty for the 9P and NFS workers.
+bazel build //gpl:unkernel-base
+# Output: bazel-bin/gpl/out/base.cpio
 ```
+
+The base image uses the upstream release builder without the desktop graphics drivers.
+Alpine removed the BusyBox r31 package pinned in the submodule. The Bazel target
+fetches r32 by checksum and stages it in a temporary copy of the guest sources.
+
+### Verify a named version through both export protocols
+
+On Linux with XFS tools installed, the following test imports a file into XFS,
+boots the two export guests, and reads over TCP. The same clients read previously
+untouched blocks after deletion and collection. A normal stop with an active
+client must return `EBUSY`. The last forced disconnect must release the reference.
+
+```sh
+(
+    set -eu
+    # The Linux test sandbox has a private /tmp. Use an absolute path outside it.
+    guests=$(mktemp -d "$PWD/.export-guests.XXXXXXXX")
+    trap 'rm -rf "$guests"' EXIT
+    bazel build --config=musl-aarch64 \
+        //crates/cladefs_9p_guest:cladefs-9pd //crates/cladefs_nfs_guest:cladefs-nfsd
+    cp -L bazel-bin/crates/cladefs_9p_guest/cladefs-9pd "$guests/"
+    cp -L bazel-bin/crates/cladefs_nfs_guest/cladefs-nfsd "$guests/"
+    bazel test --config=v8 --config=sim \
+        --test_env=CLADEFS_9PD_BIN="$guests/cladefs-9pd" \
+        --test_env=CLADEFS_NFSD_BIN="$guests/cladefs-nfsd" \
+        //crates/cladefsd:version_exports_test
+)
+```
+
+The `sim` build profile keeps debug assertions enabled for the daemon test
+dependencies. Both guests run on V8 with the real Wasm64 kernel.
+
+### Upstream build
 
 Upstream `unkernel` manual scripts (note: `./gpl/unkernel/kernel/build.sh dax` builds upstream `gpl/unkernel` *without* cladefs's `gpl/patches/*.patch` overlay and caps Wasm64 linear memory at 16 GiB / ~12 GiB max cell size; prefer `bazel build //gpl:unkernel-vmlinux-dax` for `cladefs-gofer`):
 

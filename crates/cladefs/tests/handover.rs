@@ -51,26 +51,27 @@ fn daemon(dir: &Path) -> (KillOnDrop, PathBuf) {
 
 /// The cell `cell`, closed by `daemon` as its VM process went, then `daemon` killed: its VM's
 /// next connection waiting for that close (the cell table's `writers_wait_for_closing`), the
-/// daemon then dying, as a crash kills it, nothing flushed past what its close did; and the
-/// daemon started again for the next round.
-fn closed_then_crashed(dir: &Path, daemon: &mut (KillOnDrop, PathBuf), cell: CellId) {
+/// daemon then dying, as a crash kills it, nothing flushed past what its close did. The caller
+/// opens the cell directory itself before starting the next round's daemon so no two processes
+/// open the same cell directory at once (board 14305).
+fn closed_then_crashed(mut daemon: (KillOnDrop, PathBuf), cell: CellId) {
     let waited = CellClient::connect_cell(&daemon.1, cell).unwrap();
     daemon.0.0.kill().unwrap();
     daemon.0.0.wait().unwrap();
     drop(waited);
     std::fs::remove_file(&daemon.1).unwrap();
-    *daemon = self::daemon(dir);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn cells_open_whole_in_another_process_once_their_vm_goes() {
     let dir = tempfile::tempdir().unwrap();
-    let mut daemon = daemon(dir.path());
-    let cell = common::cell_of(&CellClient::connect_new(&daemon.1, 0, 1 << 28).unwrap());
+    let mut daemon = Some(daemon(dir.path()));
+    let cell =
+        common::cell_of(&CellClient::connect_new(&daemon.as_ref().unwrap().1, 0, 1 << 28).unwrap());
     let path = common::cell_dir(dir.path(), cell);
     let mut sequence = 1;
     for round in 0..50 {
-        let client = CellClient::connect_cell(&daemon.1, cell).unwrap();
+        let client = CellClient::connect_cell(&daemon.as_ref().unwrap().1, cell).unwrap();
         let mut root = Vec::new();
         for commit in 0..20 {
             for _ in 0..4 {
@@ -83,11 +84,14 @@ async fn cells_open_whole_in_another_process_once_their_vm_goes() {
             client.commit(Some(&root)).unwrap();
         }
         drop(client);
-        closed_then_crashed(dir.path(), &mut daemon, cell);
+        closed_then_crashed(daemon.take().unwrap(), cell);
         let opened = OpenCell::open(&path).await.unwrap();
         assert_eq!(opened.root().unwrap(), root, "round {round}");
         sequence = opened.info().unwrap().next_sequence.max(sequence);
         opened.close().await;
+        if round + 1 < 50 {
+            daemon = Some(self::daemon(dir.path()));
+        }
     }
 }
 
@@ -98,12 +102,13 @@ async fn cells_open_whole_in_another_process_once_their_vm_goes() {
 #[tokio::test(flavor = "multi_thread")]
 async fn ordered_commits_are_whole_in_another_process_once_their_vm_goes() {
     let dir = tempfile::tempdir().unwrap();
-    let mut daemon = daemon(dir.path());
-    let cell = common::cell_of(&CellClient::connect_new(&daemon.1, 0, 1 << 28).unwrap());
+    let mut daemon = Some(daemon(dir.path()));
+    let cell =
+        common::cell_of(&CellClient::connect_new(&daemon.as_ref().unwrap().1, 0, 1 << 28).unwrap());
     let path = common::cell_dir(dir.path(), cell);
     let mut sequence = 1;
     for round in 0..50u64 {
-        let client = CellClient::connect_cell(&daemon.1, cell).unwrap();
+        let client = CellClient::connect_cell(&daemon.as_ref().unwrap().1, cell).unwrap();
         let mut last = Vec::new();
         for commit in 0..20u64 {
             let extent = ExtentId { cell: client.cell(), sequence };
@@ -114,7 +119,7 @@ async fn ordered_commits_are_whole_in_another_process_once_their_vm_goes() {
             last.push((extent, data));
         }
         drop(client);
-        closed_then_crashed(dir.path(), &mut daemon, cell);
+        closed_then_crashed(daemon.take().unwrap(), cell);
         let opened = OpenCell::open(&path).await.unwrap();
         for (extent, data) in &last {
             let mut read = vec![0; data.len()];
@@ -123,6 +128,9 @@ async fn ordered_commits_are_whole_in_another_process_once_their_vm_goes() {
         }
         sequence = opened.info().unwrap().next_sequence.max(sequence);
         opened.close().await;
+        if round + 1 < 50 {
+            daemon = Some(self::daemon(dir.path()));
+        }
     }
 }
 

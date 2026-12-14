@@ -284,16 +284,35 @@ pub fn encode(log: &EventLog) -> Vec<u8> {
     out
 }
 
+/// Both sides count the complete object, including its frozen header.
+fn check_size(len: usize) -> Result<(), crate::Error> {
+    if len > MAX_BYTES {
+        return Err(crate::Error::Corrupt(format!(
+            "{}: {len} bytes exceeds limit of {MAX_BYTES}",
+            layout::EVENTS
+        )));
+    }
+    Ok(())
+}
+
+/// The only encoding used for publication. Check before allocating the output,
+/// including a potentially large new peer list, and before either CAS operation.
+struct Encoded(Vec<u8>);
+
+impl Encoded {
+    fn new(log: &EventLog) -> Result<Self, crate::Error> {
+        check_size(8usize.saturating_add(log.encoded_len()))?;
+        validate(log)?;
+        let bytes = encode(log);
+        check_size(bytes.len())?;
+        Ok(Self(bytes))
+    }
+}
+
 /// Decodes untrusted bytes from [`layout::EVENTS`] into an [`EventLog`].
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub fn decode(bytes: &[u8]) -> Result<EventLog, crate::Error> {
-    if bytes.len() > MAX_BYTES {
-        return Err(crate::Error::Corrupt(format!(
-            "{}: {} bytes exceeds limit of {MAX_BYTES}",
-            layout::EVENTS,
-            bytes.len()
-        )));
-    }
+    check_size(bytes.len())?;
     let Some((magic, rest)) = bytes.split_at_checked(MAGIC.len()) else {
         return Err(crate::Error::Corrupt(format!("{}: truncated header", layout::EVENTS)));
     };
@@ -313,6 +332,12 @@ pub fn decode(bytes: &[u8]) -> Result<EventLog, crate::Error> {
         crate::Error::Corrupt(format!("{}: protobuf decode: {err}", layout::EVENTS))
     })?;
 
+    validate(&log)?;
+    Ok(log)
+}
+
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+fn validate(log: &EventLog) -> Result<(), crate::Error> {
     if log.latest_seq == u64::MAX {
         return Err(crate::Error::Corrupt(format!(
             "{}: latest_seq {} exhausted",
@@ -372,7 +397,7 @@ pub fn decode(bytes: &[u8]) -> Result<EventLog, crate::Error> {
             layout::EVENTS
         )));
     }
-    Ok(log)
+    Ok(())
 }
 
 /// The authoritative bucket holding [`layout::EVENTS`]: root bucket #1 when `home` is formatted
@@ -444,29 +469,26 @@ pub async fn get_authoritative(bucket: &impl Bucket) -> Result<Option<EventLog>,
 pub async fn publish(bucket: &impl Bucket, change: Publish) -> Result<EventLog, crate::Error> {
     loop {
         let now = bucket.now();
-        match bucket::get(bucket, layout::EVENTS).await? {
+        let current = bucket::get(bucket, layout::EVENTS).await?;
+        let mut log = match &current {
+            Some(object) => decode(&object.bytes)?,
+            None => EventLog::default(),
+        };
+        if !log.apply(&change, now)? {
+            return Ok(log);
+        }
+        let Encoded(bytes) = Encoded::new(&log)?;
+        let published = match current {
             None => {
-                let mut log = EventLog::default();
-                if !log.apply(&change, now)? {
-                    return Ok(log);
-                }
-                let bytes = encode(&log);
-                match bucket::create(bucket, layout::EVENTS, bytes).await? {
-                    Created::Created(_) => return Ok(log),
-                    Created::Exists(_) => continue,
-                }
+                matches!(bucket::create(bucket, layout::EVENTS, bytes).await?, Created::Created(_))
             }
-            Some(object) => {
-                let mut log = decode(&object.bytes)?;
-                if !log.apply(&change, now)? {
-                    return Ok(log);
-                }
-                let bytes = encode(&log);
-                match bucket::update(bucket, layout::EVENTS, bytes, &object.meta.version).await? {
-                    Updated::Updated(_) => return Ok(log),
-                    Updated::Changed => continue,
-                }
-            }
+            Some(object) => matches!(
+                bucket::update(bucket, layout::EVENTS, bytes, &object.meta.version).await?,
+                Updated::Updated(_)
+            ),
+        };
+        if published {
+            return Ok(log);
         }
     }
 }
@@ -701,6 +723,67 @@ mod tests {
             let gap = lagging.poll(&bucket).await.unwrap().unwrap();
             assert!(gap.skipped);
             assert_eq!(gap.log.shredded_tenants, vec![5]);
+        });
+    }
+
+    #[test]
+    fn publish_preserves_the_last_readable_events_object() {
+        block_on(async {
+            let bucket = Direct(SimBucket::new());
+            // Ten-byte packed IDs in both durable sets. Fill the last 1..=10 bytes
+            // with a single shorter ID so that an actual CAS lands exactly on the limit.
+            let mut log = EventLog::default();
+            let change = Publish::TenantShredded(42);
+            let ids = (1u64 << 63)..;
+            log.shredded_tenants = ids.clone().take(190_000).collect();
+            log.decommissioned_hosts = ids.take(210_000).collect();
+            let mut full = log.clone();
+            full.apply(&change, bucket.now()).unwrap();
+            let left = MAX_BYTES - encode(&full).len();
+            let extra = (left - 1) / 10;
+            log.decommissioned_hosts
+                .extend((1u64 << 63) + 210_000..(1u64 << 63) + 210_000 + extra as u64);
+            let width = left - extra * 10;
+            let last = if width == 10 { u64::MAX } else { 1 << (7 * (width - 1)) };
+            let pos = log.decommissioned_hosts.binary_search(&last).unwrap_err();
+            log.decommissioned_hosts.insert(pos, last);
+            bucket::create(&bucket, layout::EVENTS, encode(&log)).await.unwrap();
+            publish(&bucket, change).await.unwrap();
+            let before = bucket::get(&bucket, layout::EVENTS).await.unwrap().unwrap();
+            assert_eq!(before.bytes.len(), MAX_BYTES);
+            for change in [Publish::HostDecommissioned(77), Publish::TenantShredded(88)] {
+                assert!(publish(&bucket, change).await.is_err());
+                let after = bucket::get(&bucket, layout::EVENTS).await.unwrap().unwrap();
+                assert_eq!(after.meta.version, before.meta.version);
+                assert!(decode(&after.bytes).unwrap().shredded_tenants.contains(&42));
+            }
+            let empty = Direct(SimBucket::new());
+            let oversized =
+                Publish::PeersUpdated { bucket: 1, addresses: vec!["x".repeat(MAX_BYTES)] };
+            assert!(publish(&empty, oversized).await.is_err());
+            assert!(get(&empty).await.unwrap().is_none());
+        });
+    }
+
+    #[test]
+    fn publication_cannot_advance_to_a_counter_the_reader_refuses() {
+        block_on(async {
+            for sequence in [false, true] {
+                let bucket = Direct(SimBucket::new());
+                let log = EventLog {
+                    latest_seq: if sequence { u64::MAX - 1 } else { 1 },
+                    bucket_peers: vec![BucketPeers {
+                        bucket: 1,
+                        generation: if sequence { 1 } else { u64::MAX - 1 },
+                        addresses: vec![],
+                    }],
+                    ..Default::default()
+                };
+                bucket::create(&bucket, layout::EVENTS, encode(&log)).await.unwrap();
+                let change = Publish::PeersUpdated { bucket: 1, addresses: vec!["a:1".into()] };
+                assert!(publish(&bucket, change).await.is_err());
+                assert_eq!(get(&bucket).await.unwrap().unwrap(), log);
+            }
         });
     }
 

@@ -5,7 +5,7 @@
 //! cladefs: remote filesystem exports (`Serve9p`, `ServeNfs`; boards 16073, 16074, 16258).
 //!
 //! Exposes a `Kind::Disk` cell — either the live cell (`version == 0`, writable or read-only) or
-//! an immutable version (`version != 0`, always read-only via a temporary O(1) ephemeral fork) —
+//! an immutable version (`version != 0`, read-only through a protected reader) —
 //! remotely over TCP (plain TCP by default, or mutual TLS when `tls_dir` is configured).
 //!
 //! Each export runs `unkernel` (Linux 7.3 Wasm64 + `kwemu` JIT) **in-process** over patched V8
@@ -74,15 +74,12 @@ pub(crate) struct Counters {
     pub errors: AtomicU64,
 }
 
-/// Parameters handed to [`Backend::start`] once `cladefsd` has prepared the cell (and ephemeral
-/// fork for immutable version exports).
-#[derive(Clone, Debug)]
+/// Input to a remote filesystem server. A named image never opens the live cell.
+#[derive(Clone)]
 #[cfg_attr(madsim, allow(dead_code, reason = "no real unkernel runtime runs under madsim"))]
 pub(crate) struct Spec {
     pub key: Key,
-    /// The cell opened by the export (live cell when `version == 0`, or temporary ephemeral fork
-    /// when `version != 0`).
-    pub effective_cell: CellId,
+    pub version: Option<Arc<cladefs_core::read_only::VersionReader>>,
     pub read_only: bool,
     pub listen_addr: String,
     /// Populated only when [`Backend::needs_vm_socket`] returns `true`.
@@ -137,9 +134,6 @@ pub(crate) struct State {
     slots: Mutex<BTreeMap<Key, Slot>>,
     configs: Mutex<Configs>,
     backend: Mutex<Arc<dyn Backend>>,
-    /// Temporary immutable-version export forks whose deletion failed transiently (e.g. `EBUSY`)
-    /// and must stay registered in `DiskPool` until deletion succeeds (review 575 #3693).
-    pending_fork_deletes: Mutex<Vec<(CellId, PathBuf)>>,
 }
 
 type Slot = Arc<tokio::sync::Mutex<Option<ActiveExport>>>;
@@ -150,7 +144,7 @@ struct ActiveExport {
     #[cfg(not(madsim))]
     _vm_socket: Option<crate::VmSocketGuard>,
     temp_dir: Option<PathBuf>,
-    temp_fork: Option<(CellId, PathBuf)>,
+    _version: Option<Arc<cladefs_core::read_only::VersionReader>>,
 }
 
 impl Default for State {
@@ -159,7 +153,6 @@ impl Default for State {
             slots: Mutex::default(),
             configs: Mutex::new(Configs::default()),
             backend: Mutex::new(Arc::new(Unavailable)),
-            pending_fork_deletes: Mutex::default(),
         }
     }
 }
@@ -293,6 +286,7 @@ pub(crate) async fn serve(
         work.exports.forget(key, &slot, &active);
         res
     });
+    // Convert task failure into an error for the caller below.
     task.await.unwrap_or_else(|err| {
         log::error!("cladefsd: serving export: {err}");
         Err(Errno::EIO.into())
@@ -313,12 +307,19 @@ async fn serve_held(
             key.0,
             key.1
         );
+        // Failed cleanup remains pending for a later retry.
         let _ = tear_down(daemon, slot, true).await;
     }
-    let _ = retry_pending_fork_deletes(daemon).await;
+
     if let Some(existing) = slot.as_ref() {
         if existing.export.read_only() != read_only {
             return Err(Errno::EBUSY.into());
+        }
+        if key.1 != 0 {
+            let current = cells::pin_version(daemon, (key.0, key.1)).await?;
+            if !existing._version.as_ref().is_some_and(|old| Arc::ptr_eq(old, &current)) {
+                return Err(Errno::ESTALE.into());
+            }
         }
         return Ok(existing.summary(key));
     }
@@ -328,6 +329,7 @@ async fn serve_held(
     let started = start_now(daemon, key, read_only, listen_override).await?;
     let summary = slot.insert(started).summary(key);
     if crate::drain::draining(daemon) {
+        // Failed cleanup remains pending for a later retry.
         let _ = tear_down(daemon, slot, true).await;
         return Err(Errno::EBUSY.into());
     }
@@ -348,6 +350,7 @@ pub(crate) async fn stop(daemon: &Arc<Daemon>, key: Key, force: bool) -> Result<
         work.exports.forget(key, &slot, &active);
         res
     });
+    // Convert task failure into an error for the caller below.
     task.await.unwrap_or_else(|err| {
         log::error!("cladefsd: stopping export: {err}");
         Err(Errno::EIO)
@@ -362,6 +365,7 @@ pub(crate) fn list(daemon: &Daemon, protocol: Protocol) -> Vec<Exported> {
         .into_iter()
         .filter(|(key, _)| key.2 == protocol)
         .filter_map(|(key, slot)| {
+            // A busy slot is skipped by this nonblocking inspection.
             let guard = slot.try_lock().ok()?;
             let active = guard.as_ref().filter(|a| a.export.failed().is_none())?;
             Some(active.summary(key))
@@ -387,8 +391,20 @@ pub(crate) async fn stop_all(daemon: &Arc<Daemon>) -> usize {
             }
         }
     }
-    failed += retry_pending_fork_deletes(daemon).await;
+
     failed
+}
+
+/// Disconnect only named exports on reader-host retirement.
+pub(crate) async fn stop_versions(daemon: &Arc<Daemon>) {
+    for (key, _) in daemon.exports.all() {
+        if key.1 != 0
+            && let Err(err) = stop(daemon, key, true).await
+            && err != Errno::ENOENT
+        {
+            log::error!("cladefsd: stopping retired version export {key:?}: {err}");
+        }
+    }
 }
 
 /// Number of active exports across all protocols.
@@ -430,90 +446,23 @@ async fn tear_down(
     }
 }
 
-async fn cleanup_resources(daemon: &Arc<Daemon>, active: ActiveExport) {
+async fn cleanup_resources(_daemon: &Arc<Daemon>, active: ActiveExport) {
     let ActiveExport {
         export,
         #[cfg(not(madsim))]
         _vm_socket,
         temp_dir,
-        temp_fork,
+        _version,
     } = active;
-    // Drop export first, then any optional VM socket, then delete any temporary ephemeral fork.
+    // Keep the reference through guest shutdown and DAX teardown.
     drop(export);
     #[cfg(not(madsim))]
     drop(_vm_socket);
-    if let Some((fork_id, fork_path)) = temp_fork {
-        delete_temp_fork_or_queue(daemon, fork_id, fork_path).await;
-    }
+    drop(_version);
     if let Some(dir) = temp_dir {
         // Real host temp directory for optional test sockets, outside the simulation.
         let _ = std::fs::remove_dir_all(&dir);
     }
-}
-
-/// Retries deletion of a temporary immutable-version export fork on transient `EBUSY`, keeping the
-/// cell registered in `DiskPool` and queued for retry if deletion still fails (review 575 #3693).
-async fn delete_temp_fork_or_queue(daemon: &Arc<Daemon>, fork_id: CellId, fork_path: PathBuf) {
-    if try_delete_temp_fork(daemon, fork_id, &fork_path).await {
-        return;
-    }
-    daemon
-        .exports
-        .pending_fork_deletes
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .push((fork_id, fork_path));
-}
-
-async fn try_delete_temp_fork(daemon: &Arc<Daemon>, fork_id: CellId, fork_path: &PathBuf) -> bool {
-    for attempt in 0..20u32 {
-        match cells::delete(daemon, fork_path.clone()).await {
-            Ok(()) | Err(Errno::ENOENT) => {
-                if let Some(pool) = daemon.disk_pool() {
-                    pool.forget_cell(fork_id);
-                }
-                return true;
-            }
-            Err(Errno::EBUSY) if attempt < 19 => {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            }
-            Err(errno) => {
-                log::warn!(
-                    "cladefsd: deleting temporary export fork {fork_id} failed ({errno}); \
-                     keeping fork registered for retry"
-                );
-                return false;
-            }
-        }
-    }
-    false
-}
-
-async fn retry_pending_fork_deletes(daemon: &Arc<Daemon>) -> usize {
-    let pending = {
-        let mut guard =
-            daemon.exports.pending_fork_deletes.lock().unwrap_or_else(PoisonError::into_inner);
-        if guard.is_empty() {
-            return 0;
-        }
-        std::mem::take(&mut *guard)
-    };
-    let mut still_pending = Vec::new();
-    for (fork_id, fork_path) in pending {
-        if !try_delete_temp_fork(daemon, fork_id, &fork_path).await {
-            still_pending.push((fork_id, fork_path));
-        }
-    }
-    let remaining = still_pending.len();
-    if !still_pending.is_empty() {
-        daemon
-            .exports
-            .pending_fork_deletes
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .extend(still_pending);
-    }
-    remaining
 }
 
 async fn start_now(
@@ -529,7 +478,17 @@ async fn start_now(
     let (default_listen, max_connections, tls_dir) = daemon.exports.protocol_settings(key.2);
     let listen_addr = listen_override.filter(|s| !s.is_empty()).unwrap_or(default_listen);
 
-    let (runtime_dir, vm_socket) = if backend.needs_vm_socket() {
+    let version = if key.1 == 0 {
+        None
+    } else {
+        let reader = cells::pin_version(daemon, (key.0, key.1)).await?;
+        if reader.kind() != local_cell::Kind::Disk {
+            return Err(Errno::EINVAL.into());
+        }
+        Some(reader)
+    };
+
+    let (runtime_dir, vm_socket) = if version.is_none() && backend.needs_vm_socket() {
         let dir = make_export_dir(key)?;
         let sock = dir.join("vm.sock");
         (Some(dir), Some(sock))
@@ -537,55 +496,11 @@ async fn start_now(
         (None, None)
     };
 
-    // For `version != 0`, create an O(1) temporary ephemeral fork so immutable versions can be
-    // exported read-only without mutating or conflicting with the live cell.
-    let (effective_cell, temp_fork) = if key.1 != 0 {
-        let Some(pool) = daemon.disk_pool().cloned() else {
-            remove_opt_dir(&runtime_dir);
-            return Err(Errno::ENOTSUP.into());
-        };
-        let disk = match pool.pick_disk() {
-            Ok(d) => d,
-            Err(errno) => {
-                remove_opt_dir(&runtime_dir);
-                return Err(errno.into());
-            }
-        };
-        let dest_tenant = key.0.tenant;
-        let tenant_dir = match cells::blocking(move || {
-            crate::disks::DiskPool::ensure_tenant_dir(&disk, dest_tenant)
-        })
-        .await
-        {
-            Ok(dir) => dir,
-            Err(errno) => {
-                remove_opt_dir(&runtime_dir);
-                return Err(errno.into());
-            }
-        };
-        let explicit_tenant = (dest_tenant != 0).then_some(dest_tenant);
-        match cells::fork_ephemeral_of_version_in(daemon, key.0, key.1, tenant_dir, explicit_tenant)
-            .await
-        {
-            Ok((fork_id, fork_path)) => {
-                pool.register_cell(fork_id, fork_path.clone());
-                (fork_id, Some((fork_id, fork_path)))
-            }
-            Err(err) => {
-                remove_opt_dir(&runtime_dir);
-                return Err(err);
-            }
-        }
-    } else {
-        (key.0, None)
-    };
-
     #[cfg(not(madsim))]
     let vm_guard = if let (Some(sock), true) = (&vm_socket, daemon.disk_pool().is_some()) {
-        match daemon.serve_vm_socket_for_cell(effective_cell, sock.clone(), None, None).await {
+        match daemon.serve_vm_socket_for_cell(key.0, sock.clone(), None, None).await {
             Ok(guard) => Some(guard),
             Err(errno) => {
-                cleanup_temp_fork(daemon, temp_fork).await;
                 remove_opt_dir(&runtime_dir);
                 return Err(errno.into());
             }
@@ -594,8 +509,15 @@ async fn start_now(
         None
     };
 
-    let spec =
-        Spec { key, effective_cell, read_only, listen_addr, vm_socket, tls_dir, max_connections };
+    let spec = Spec {
+        key,
+        version: version.clone(),
+        read_only,
+        listen_addr,
+        vm_socket,
+        tls_dir,
+        max_connections,
+    };
     let daemon_for_start = Arc::clone(daemon);
     let started = cells::blocking(move || backend.start(&daemon_for_start, spec)).await;
     match started {
@@ -604,12 +526,11 @@ async fn start_now(
             #[cfg(not(madsim))]
             _vm_socket: vm_guard,
             temp_dir: runtime_dir,
-            temp_fork,
+            _version: version,
         }),
         Err(errno) => {
             #[cfg(not(madsim))]
             drop(vm_guard);
-            cleanup_temp_fork(daemon, temp_fork).await;
             remove_opt_dir(&runtime_dir);
             Err(errno.into())
         }
@@ -620,12 +541,6 @@ fn remove_opt_dir(dir: &Option<PathBuf>) {
     if let Some(d) = dir {
         // Real host temp directory cleanup, outside the simulation.
         let _ = std::fs::remove_dir_all(d);
-    }
-}
-
-async fn cleanup_temp_fork(daemon: &Arc<Daemon>, temp_fork: Option<(CellId, PathBuf)>) {
-    if let Some((fork_id, fork_path)) = temp_fork {
-        delete_temp_fork_or_queue(daemon, fork_id, fork_path).await;
     }
 }
 
@@ -861,18 +776,19 @@ mod real {
                 errno_of(&err)
             })?;
 
-            let disk = InProcessDaxDisk::open(daemon, spec.effective_cell, spec.read_only)?;
+            let disk =
+                InProcessDaxDisk::open(daemon, spec.key.0, spec.read_only, spec.version.clone())?;
             let mut cfg = VmConfig::new(kernel_bytes);
+            // Export guests run stock Linux 9pd/knfsd and do not need guest-driven Wasm JIT
+            // compilation inside the shared multi-tenant daemon (board 17172).
+            cfg.jit = false;
             cfg.initrd = initrd_bytes;
             cfg.cmdline = Some("console=hvc0 rdinit=/init".to_owned());
             cfg.memory_mib = u64::from(runtime.memory_mib.unwrap_or(512));
             cfg.dax.push(Box::new(disk));
 
             let vm = Arc::new(UnkernelVm::boot(cfg).map_err(|err| {
-                log::error!(
-                    "cladefsd: booting in-process unkernel for {}: {err:#}",
-                    spec.effective_cell
-                );
+                log::error!("cladefsd: booting in-process unkernel for {}: {err:#}", spec.key.0);
                 Errno::EIO
             })?);
 
@@ -892,8 +808,9 @@ mod real {
                     log::error!(
                         "cladefsd: in-process unkernel {:?} setup failed for {}: {err:#}",
                         spec.key.2,
-                        spec.effective_cell
+                        spec.key.0
                     );
+                    // Undo partial startup while preserving the original error.
                     let _ = vm.stop(false);
                     return Err(Errno::EIO);
                 }
@@ -1440,6 +1357,7 @@ mod real {
                 Ok(handle) => handle,
                 Err(err) => {
                     let mut rt = runtime;
+                    // Undo partial startup while preserving the original error.
                     let _ = rt.shutdown(true);
                     return Err(errno_of(&err));
                 }
@@ -1516,6 +1434,7 @@ mod real {
                 self.stop_flag.store(true, Ordering::Release);
             }
             if let Some(handle) = self.accept_thread.take() {
+                // Joining for teardown. A panicked worker has already stopped.
                 let _ = handle.join();
             }
             let runtime = self.runtime.lock().unwrap_or_else(PoisonError::into_inner).take();
@@ -1532,6 +1451,7 @@ mod real {
 
     impl Drop for LiveExport {
         fn drop(&mut self) {
+            // Drop has no caller to receive a teardown error.
             let _ = self.stop(true);
         }
     }
@@ -1587,6 +1507,7 @@ mod real {
                 adm.active_conns += 1;
                 counters.connections.store(adm.active_conns, Ordering::Release);
             }
+            // A socket tuning hint only. The connection remains usable.
             let _ = tcp.set_nodelay(true);
             let open_guest = Arc::clone(&open_guest);
             let tls_cfg = tls_cfg.clone();
@@ -1626,6 +1547,7 @@ mod real {
             conns.retain(|h: &std::thread::JoinHandle<()>| !h.is_finished());
         }
         for handle in conns {
+            // Joining for teardown. A panicked worker has already stopped.
             let _ = handle.join();
         }
     }
@@ -1805,6 +1727,7 @@ mod real {
                 match tcp.read(&mut scratch) {
                     Ok(0) => {
                         tcp_eof = true;
+                        // The peer may already have disconnected during teardown.
                         let _ = guest.shutdown_write();
                     }
                     Ok(n) => {
@@ -1825,6 +1748,7 @@ mod real {
                             t2g.clear();
                             t2g_off = 0;
                             if tcp_eof {
+                                // The peer may already have disconnected during teardown.
                                 let _ = guest.shutdown_write();
                             }
                         }
@@ -1839,6 +1763,7 @@ mod real {
                 match guest.try_read(&mut scratch) {
                     Ok(0) => {
                         guest_eof = true;
+                        // The peer may already have disconnected during teardown.
                         let _ = tcp.shutdown(Shutdown::Write);
                     }
                     Ok(n) => {
@@ -1859,6 +1784,7 @@ mod real {
                             g2t.clear();
                             g2t_off = 0;
                             if guest_eof {
+                                // The peer may already have disconnected during teardown.
                                 let _ = tcp.shutdown(Shutdown::Write);
                             }
                         }
@@ -1935,10 +1861,12 @@ mod real {
             }
             // 3. Propagate half-closes in both directions once pending bytes drain (#3688).
             if sent_close_notify && !conn.wants_write() && !tcp_shutdown {
+                // The peer may already have disconnected during teardown.
                 let _ = tcp.shutdown(Shutdown::Write);
                 tcp_shutdown = true;
             }
             if tcp_closed && to_guest_off == to_guest.len() && !guest_shutdown {
+                // The peer may already have disconnected during teardown.
                 let _ = guest.shutdown_write();
                 guest_shutdown = true;
             }
@@ -2098,5 +2026,85 @@ mod real {
 
     fn errno_of(err: &std::io::Error) -> Errno {
         err.raw_os_error().map_or(Errno::EIO, Errno::from_raw)
+    }
+}
+
+/// The Linux test binary has no guest kernel. Substitute only the guest end
+/// of the stream, retaining Serve9p admission, live TCP proxy, and Stop9p.
+#[cfg(all(test, target_os = "linux", not(madsim)))]
+pub(crate) mod testing {
+    use super::*;
+    use std::os::unix::net::UnixStream;
+    use std::sync::mpsc::Sender;
+
+    pub(crate) struct Guest(pub CellId, pub Sender<UnixStream>);
+
+    impl Backend for Guest {
+        fn available(&self, protocol: Protocol) -> bool {
+            protocol == Protocol::NineP
+        }
+
+        fn start(&self, _: &Arc<Daemon>, spec: Spec) -> Result<Box<dyn Export>, Errno> {
+            assert_eq!(spec.key.0, self.0);
+            let listener = std::net::TcpListener::bind(spec.listen_addr).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let send = self.1.clone();
+            real::start_live_export(
+                listener,
+                "9p",
+                spec.read_only,
+                None,
+                u64::from(spec.max_connections),
+                real::HANDSHAKE_TIMEOUT,
+                Arc::new(move || {
+                    let (host, guest) = UnixStream::pair()?;
+                    host.set_nonblocking(true)?;
+                    send.send(guest).map_err(|_| std::io::ErrorKind::BrokenPipe)?;
+                    Ok(host)
+                }),
+                None,
+                Box::new(Guest(self.0, self.1.clone())),
+            )
+        }
+    }
+
+    impl real::ExportRuntime for Guest {
+        fn check_failed(&self) -> Option<Errno> {
+            None
+        }
+        fn shutdown(&mut self, _: bool) -> Result<(), Errno> {
+            Ok(())
+        }
+    }
+}
+
+#[cfg(all(test, feature = "shuttle"))]
+mod shuttle_tests {
+    use super::*;
+    use shuttle::{future::block_on, thread};
+
+    #[test]
+    fn a_waiting_export_cannot_reuse_a_slot_removed_during_stop() {
+        shuttle::check_random(
+            || {
+                let state = Arc::new(State::default());
+                let key = (CellId { tenant: 1, id: 2 }, 0, Protocol::NineP);
+                let (stopping, held) = block_on(state.hold(key, true)).unwrap();
+                let restart = {
+                    let state = state.clone();
+                    thread::spawn(move || block_on(state.hold(key, true)).unwrap())
+                };
+                thread::yield_now();
+                state.forget(key, &stopping, &held);
+                drop(held);
+                let (current, guard) = restart.join().unwrap();
+                assert!(!Arc::ptr_eq(&stopping, &current));
+                assert!(state.is_slot(key, &current));
+                state.forget(key, &current, &guard);
+                drop(guard);
+                assert!(block_on(state.hold(key, false)).is_none());
+            },
+            32,
+        );
     }
 }

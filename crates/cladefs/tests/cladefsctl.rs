@@ -71,6 +71,7 @@ fn build_daemon_config(
         cache_cap: None,
         dirty_budget: None,
         placement: cladefs::config::PlacementSpec::ReadWrite,
+        wal_dir: None,
     });
     let mut extra_env = Vec::new();
     for &(name, value) in env {
@@ -88,6 +89,7 @@ fn build_daemon_config(
                         cache_cap: None,
                         dirty_budget: None,
                         placement: cladefs::config::PlacementSpec::ReadWrite,
+                        wal_dir: None,
                     })
                     .collect();
             }

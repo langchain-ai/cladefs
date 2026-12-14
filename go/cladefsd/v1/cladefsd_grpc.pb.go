@@ -149,6 +149,7 @@ const (
 	Cladefsd_ServeNfs_FullMethodName                  = "/cladefs.cladefsd.v1.Cladefsd/ServeNfs"
 	Cladefsd_StopNfs_FullMethodName                   = "/cladefs.cladefsd.v1.Cladefsd/StopNfs"
 	Cladefsd_ListNfsExports_FullMethodName            = "/cladefs.cladefsd.v1.Cladefsd/ListNfsExports"
+	Cladefsd_ServeVmCells_FullMethodName              = "/cladefs.cladefsd.v1.Cladefsd/ServeVmCells"
 )
 
 // CladefsdClient is the client API for Cladefsd service.
@@ -470,6 +471,18 @@ type CladefsdClient interface {
 	StopNfs(ctx context.Context, in *StopNfsRequest, opts ...grpc.CallOption) (*StopNfsResponse, error)
 	// Lists active NFSv4 exports (ServeNfs), their addresses, and traffic counters.
 	ListNfsExports(ctx context.Context, in *ListNfsExportsRequest, opts ...grpc.CallOption) (*ListNfsExportsResponse, error)
+	// Serves VM processes connecting to a new per-VM Unix socket scoped exclusively to the
+	// authorized managed cells (all belonging to the same tenant, sharing that tenant's arena and
+	// DAX windows, refusing any other cell ID or cell creation with EACCES, and enforcing per-cell
+	// read_only with EROFS). Mode 0600, owned by (uid, gid) when given or the daemon's user
+	// otherwise. When peer_pid is set, only connections whose OS peer PID matches peer_pid are
+	// accepted (LOCAL_PEERPID on macOS, SO_PEERCRED on Linux).
+	//
+	// The caller sends one initial ServeVmCellsRequest naming the grants and absolute socket path,
+	// receives one ServeVmCellsResponse once the listener is bound, and keeps the stream open for
+	// the VM's lifetime. Half-closing or cancelling the request stream (or daemon drain) stops the
+	// listener, unlinks the socket, and closes the response stream.
+	ServeVmCells(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[ServeVmCellsRequest, ServeVmCellsResponse], error)
 }
 
 type cladefsdClient struct {
@@ -1030,6 +1043,19 @@ func (c *cladefsdClient) ListNfsExports(ctx context.Context, in *ListNfsExportsR
 	return out, nil
 }
 
+func (c *cladefsdClient) ServeVmCells(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[ServeVmCellsRequest, ServeVmCellsResponse], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &Cladefsd_ServiceDesc.Streams[0], Cladefsd_ServeVmCells_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[ServeVmCellsRequest, ServeVmCellsResponse]{ClientStream: stream}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type Cladefsd_ServeVmCellsClient = grpc.BidiStreamingClient[ServeVmCellsRequest, ServeVmCellsResponse]
+
 // CladefsdServer is the server API for Cladefsd service.
 // All implementations must embed UnimplementedCladefsdServer
 // for forward compatibility.
@@ -1349,6 +1375,18 @@ type CladefsdServer interface {
 	StopNfs(context.Context, *StopNfsRequest) (*StopNfsResponse, error)
 	// Lists active NFSv4 exports (ServeNfs), their addresses, and traffic counters.
 	ListNfsExports(context.Context, *ListNfsExportsRequest) (*ListNfsExportsResponse, error)
+	// Serves VM processes connecting to a new per-VM Unix socket scoped exclusively to the
+	// authorized managed cells (all belonging to the same tenant, sharing that tenant's arena and
+	// DAX windows, refusing any other cell ID or cell creation with EACCES, and enforcing per-cell
+	// read_only with EROFS). Mode 0600, owned by (uid, gid) when given or the daemon's user
+	// otherwise. When peer_pid is set, only connections whose OS peer PID matches peer_pid are
+	// accepted (LOCAL_PEERPID on macOS, SO_PEERCRED on Linux).
+	//
+	// The caller sends one initial ServeVmCellsRequest naming the grants and absolute socket path,
+	// receives one ServeVmCellsResponse once the listener is bound, and keeps the stream open for
+	// the VM's lifetime. Half-closing or cancelling the request stream (or daemon drain) stops the
+	// listener, unlinks the socket, and closes the response stream.
+	ServeVmCells(grpc.BidiStreamingServer[ServeVmCellsRequest, ServeVmCellsResponse]) error
 	mustEmbedUnimplementedCladefsdServer()
 }
 
@@ -1523,6 +1561,9 @@ func (UnimplementedCladefsdServer) StopNfs(context.Context, *StopNfsRequest) (*S
 }
 func (UnimplementedCladefsdServer) ListNfsExports(context.Context, *ListNfsExportsRequest) (*ListNfsExportsResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ListNfsExports not implemented")
+}
+func (UnimplementedCladefsdServer) ServeVmCells(grpc.BidiStreamingServer[ServeVmCellsRequest, ServeVmCellsResponse]) error {
+	return status.Error(codes.Unimplemented, "method ServeVmCells not implemented")
 }
 func (UnimplementedCladefsdServer) mustEmbedUnimplementedCladefsdServer() {}
 func (UnimplementedCladefsdServer) testEmbeddedByValue()                  {}
@@ -2535,6 +2576,13 @@ func _Cladefsd_ListNfsExports_Handler(srv interface{}, ctx context.Context, dec 
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Cladefsd_ServeVmCells_Handler(srv interface{}, stream grpc.ServerStream) error {
+	return srv.(CladefsdServer).ServeVmCells(&grpc.GenericServerStream[ServeVmCellsRequest, ServeVmCellsResponse]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type Cladefsd_ServeVmCellsServer = grpc.BidiStreamingServer[ServeVmCellsRequest, ServeVmCellsResponse]
+
 // Cladefsd_ServiceDesc is the grpc.ServiceDesc for Cladefsd service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -2763,6 +2811,13 @@ var Cladefsd_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _Cladefsd_ListNfsExports_Handler,
 		},
 	},
-	Streams:  []grpc.StreamDesc{},
+	Streams: []grpc.StreamDesc{
+		{
+			StreamName:    "ServeVmCells",
+			Handler:       _Cladefsd_ServeVmCells_Handler,
+			ServerStreams: true,
+			ClientStreams: true,
+		},
+	},
 	Metadata: "cladefs/cladefsd/v1/cladefsd.proto",
 }

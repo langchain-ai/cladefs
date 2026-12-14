@@ -1,57 +1,38 @@
 # cladefs
 
-cladefs is storage for fleets of virtual machines that start from the same few images: sandboxes
-for agents, CI jobs, development environments. Object storage holds every disk durably; each host
-keeps a local write-ahead log, part cache and extent cache in front of it, as an operating system's
-page cache sits over a disk. What forked VMs have in common is kept once: once in object storage,
-once on each host's disk, and once in each host's memory, where every VM that reads a file maps the
-same pages.
+cladefs is storage for fleets of virtual machines that start from the same few images, such as
+agent sandboxes, CI jobs and development environments. Forks share immutable data in object
+storage, in the host's part cache and in memory. Each VM writes to its own disk.
 
 A clade is an ancestor and all its descendants. Here it is a base image and every fork grown from
 it, at any depth.
 
-It has three parts:
-
-- **In the guest**, Linux running XFS on cladefs's custom DAX block device (`/dev/vext0`,
-  `guest/linux/drivers/virtio_extent/`). Programs in the VM see an ordinary Linux XFS filesystem.
-- **On the host**, one extent daemon, `cladefsd`, which keeps every VM's data in extent-backed
-  `BlockDevice` cells, caches sealed extents in shared host memory, and maps that memory straight
-  into VMs (DAX). A virtio extent device (`VIRTIO_EXTENT_F_DISK`) in Firecracker or libmachine
-  connects each guest to it.
-- **In object storage**, one or more buckets (S3, Google Cloud Storage or Azure Blob Storage, one
-  per cloud region), which hold the durable copy of every cell. A host's local disk is its
-  write-ahead log and its part cache.
+- **In the guest**, Linux mounts XFS or ext4 on a DAX-capable disk (`/dev/vext0` for the
+  first disk). The `virtio_extent` driver negotiates `VIRTIO_EXTENT_F_DISK`.
+- **On the host**, the extent daemon (`cladefsd`) maps each disk's logical blocks to extents
+  through `BlockDevice`. It serves Firecracker on Linux and libmachine on Apple Silicon.
+- **In object storage**, buckets on S3, Google Cloud Storage or Azure Blob Storage hold
+  uploaded commits. Ephemeral cells keep their changes on the host.
 
 ## Why
 
-A host that runs hundreds of sandboxes from one image wants three things of their storage, and the
-usual choices give up at least one.
+A host running hundreds of sandboxes from one image needs fast metadata operations, shared
+file data and cheap forks.
 
-- **A block device with ext4 in the guest** is fast for metadata, but each guest caches the files
-  it reads in its own RAM: a hundred VMs hold a hundred copies of the same libraries. A block
-  address means nothing outside its VM, so the host can share none of it.
+- **A conventional buffered guest disk** is fast for metadata, but each guest caches the files
+  it reads in its own RAM. A hundred VMs can hold a hundred copies of the same libraries.
 - **virtio-fs with DAX** shares the host's page cache, but the filesystem is on the host, so every
   `stat`, `create` or `readdir` the guest has not cached is a round trip out of the VM. cladefs
   began this way, and measured creates, cold stats, readdirs and unlinks at 8 to 55 times ext4's
   cost under nested KVM.
 
-cladefs splits the filesystem where each half is cheap:
+XFS or ext4 handles metadata in the guest. With filesystem DAX, file data can be read directly
+from the disk window, sharing clean pages across VMs. A write makes the affected pages private.
+The host can share the data again after committing it to new extents.
 
-- **Metadata lives in the guest.** The guest runs standard Linux XFS (or ext4) on cladefs's
-  custom DAX block device (`/dev/vext0`), so a `stat` or a `create` is work in guest memory with
-  zero VM exits per metadata operation.
-- **Data lives on the host, as extents.** An extent is an immutable piece of data, written once
-  and named by an ID, not by an address. `cladefsd` maps the disk's logical blocks onto immutable
-  extents (`crates/block_device`) and exposes them directly in the guest's DAX window
-  (`VIRTIO_EXTENT_F_DISK`).
-- **Immutable extents can be shared.** The daemon maps a sealed extent's pages read-only into
-  every guest that asks for it, so file data is one copy per host, not one per VM, and is in no
-  guest's RAM. A fork names its parent's extents and copies nothing. A page a guest writes becomes
-  its own private copy until flush/commit seals a new extent and rebinds the page back to it.
-
-*(Historical note: cladefs originally ported Fuchsia's Fxfs into the guest kernel; Fxfs, host
-FUSE mounts, and non-disk pmem windows were removed in favor of XFS on the custom DAX block
-device.)*
+The original port of Fuchsia's Fxfs and its host FUSE file-tree mount were retired. Linux still
+supports [FUSE disk files](docs/operating.md#host-and-remote-storage-interfaces), which expose
+a live disk image as `volume.img`.
 
 ## Explainer films
 
@@ -60,7 +41,7 @@ Short animated films, no voice:
 - [How cladefs works](https://storage.googleapis.com/echophase-cladefs-explainers/cladefs-overview.mp4), 132 s
 - [Encryption at rest and shredding](https://storage.googleapis.com/echophase-cladefs-explainers/cladefs-encryption.mp4), 62 s
 - [Many regions: cells across buckets](https://storage.googleapis.com/echophase-cladefs-explainers/cladefs-regions.mp4), 72 s
-- [Shared volumes](https://storage.googleapis.com/echophase-cladefs-explainers/cladefs-shared-volumes.mp4), 72 s
+- [Shared volumes (historical)](https://storage.googleapis.com/echophase-cladefs-explainers/cladefs-shared-volumes.mp4), 72 s
 - [Container images as bases](https://storage.googleapis.com/echophase-cladefs-explainers/cladefs-images.mp4), 62 s
 
 ## Core model
@@ -70,60 +51,31 @@ Four abstractions carry the whole design ([CONTEXT.md](CONTEXT.md) defines every
 - **Extent:** an immutable piece of data, written while open and never modified once a barrier or
   `COMMIT` seals it. Sealed extents are packed into compressed, encrypted segments for the bucket
   and mapped read-only into guests via DAX.
-- **Cell:** a tenant's independent unit of storage, concurrency, placement, fencing and encryption:
-  one writer at a time, its own log, head, key and versions. A cell has one kind—a DAX block device
-  (`Kind::Disk`, formatted with XFS or ext4), a SQLite database (`crates/sqlite_cladefs`), or a
-  VM's memory image (`Kind::Memory`). Any host can take any cell whole.
+- **Cell:** a tenant's unit of storage, placement, fencing and encryption. Each cell has one
+  writer at a time and holds a disk, a SQLite database or a VM memory image.
 - **Version:** a named read-only state of a cell in its past, made by a single local commit on the
   cell's writer and uploaded in the background.
-- **Fork:** a new cell created in O(1) from a parent's version, inheriting its extents without
-  copying them. Any number of hosts can fork one version at once, including across buckets in
-  different cloud regions. An **ephemeral cell** is a leaf fork whose own writes stay on one host's
-  local disk, never uploaded, and move to another host by live hand-over ([doc-25](<docs/design/doc-25 - Ephemeral-cells-host-local-children-of-a-version-migrated-live.md>)).
+- **Fork:** a new cell that shares its parent's extents without copying them. Other hosts
+  can fork the same version once it is uploaded. A fork can also be
+  [ephemeral](docs/operating.md#ephemeral-cells-suspendresume-peer-migration-and-promotion).
 
 ## How it works
 
-```
-guest (Linux + XFS)      guest/linux/drivers/virtio_extent: /dev/vext0 DAX block device
-  │  virtio-extent (F_DISK): DAX window, FLUSH/COMMIT, DISCARD
-Firecracker / libmachine vendor/firecracker & crates/virtio_extent: device client of cladefsd
-  │  Unix socket; shared memfd arenas mirrored into KVM/HVF via userfaultfd
-cladefsd                 crates/cladefsd & crates/block_device: extent cache, DAX windows, BlockDevice
-  │  O_DIRECT / F_NOCACHE (one memory budget, one disk governor)
-local disk               crates/local_cell: open segment, write-ahead log, part cache
-  │  async framing & upload
-bucket(s)                crates/bucket_cell: durable cells across S3 / GCS / Azure, cladefs-gc
-```
+1. **Read.** Each byte of the disk has a fixed offset in the DAX window. Linux/KVM uses a
+   backend-served virtio-pmem device. On macOS, libmachine maps the extent device's own
+   window through Hypervisor.framework. The host resolves the blocks to shared data or zeros.
+2. **Write and flush.** The guest modifies private pages and reports dirty runs with
+   `COMMIT_DIRTY` over a negotiated commit queue or the device's vsock stream. The daemon
+   captures those bytes and updates the block device. The guest manages its own journal.
+3. **Recover.** The default **Ordered** policy allows the daemon to acknowledge writes in
+   memory. A crash can lose those writes. **Wal** waits for a synced POSIX WAL with ownership
+   recorded in the bucket while uploads lag. Recovery then depends on retaining that WAL.
+4. **Move to another host.** Make a version and wait for `SyncCell` (`cladefsctl sync`) before
+   using it elsewhere. This waits for bucket acknowledgement. Guest `sync` alone gives no
+   upload guarantee.
 
-- **A read (DAX, no host kernel module).** The guest asks the extent store device to `MAP` part of
-  a sealed extent into its DAX window, a range of guest physical address space. `cladefsd` serves
-  the pages from its extent cache (in shared `memfd` arenas)—or fetches missing 1 MiB parts from
-  the local part cache, a peer daemon in the same cloud region, or the bucket—and mirrors them
-  read-only into the VM process using `userfaultfd` and `KVM_PRE_FAULT_MEMORY` on stock Linux
-  6.1+. Two VMs mapping one extent map the same physical host pages.
-- **A write (copy-on-write DAX).** A guest write to a mapped read-only page faults through
-  `userfaultfd` and copies it to a VM-private page at the same address (bounded per VM by
-  `private_max`, charged to the VM process rather than the daemon). Writeback sends dirty pages as
-  `WRITE`s to new open extents, `COMMIT` seals them and records the filesystem's new root, and the
-  guest rebinds the pages back to the sealed extents so they can be shared again ([doc-13](<docs/design/doc-13 - Copy-on-write-DAX.md>)).
-- **A commit (durability levels).** Commits progress through four levels ([doc-12](<docs/design/doc-12 - The-fsync-durability-contract.md>)):
-  1. **Ordered:** `cladefsd` has the commit in order in memory (default for `fsync`).
-  2. **Local:** synced to the host's disk (within a second, 50 ms at the median).
-  3. **Uploaded:** sealed extents framed into compressed, encrypted segments, uploaded to the
-     bucket, and acknowledged by a conditional write of the cell's head (`sync` waits for
-     Uploaded).
-
-  A crash loses at most a suffix of recent unacknowledged history and recovers to a commit, never
-  to a torn state.
-- **Versions, forks, buckets and collection.** Making a version closes the open segment locally
-  with no bucket round trip; uploading and recording it in the head happen asynchronously. When a
-  cell in one cloud region forks a version from another bucket, it reads the parent's bucket lazily
-  while a background mirror copies the parent version's objects byte for byte into the child's
-  bucket ([doc-23](<docs/design/doc-23 - Cells-across-buckets-a-bucket-per-cloud-region-forks-that-span-them.md>)).
-  The collector (`cladefs-gc`) is the only component that deletes from a bucket, removing extents
-  once no cell, version or ephemeral-cell reference holds them.
-
-See [docs/architecture.md](docs/architecture.md) for the full mechanics.
+See [architecture](docs/architecture.md) for the data path and
+[POSIX WAL](docs/operating.md#posix-wal) for recovery and configuration.
 
 ## What it does
 
@@ -132,33 +84,30 @@ See [docs/architecture.md](docs/architecture.md) for the full mechanics.
 - **Three cell kinds:** DAX block-device disks (`Kind::Disk`, formatted with XFS or ext4),
   SQLite databases (`crates/sqlite_cladefs`), and VM memory images (`Kind::Memory`), each kept as
   a block device on the cell's extents (`crates/block_device`).
-- **Host-local versions and O(1) forks:** make a version of a cell locally and fork it in constant
-  time on any number of hosts.
-- **VM snapshots:** pause a VM, make a version of its disk cell and memory-image cell locally with
-  no bucket round trip, and restore that VM snapshot on any host ([docs/operating.md](docs/operating.md)).
-- **Ephemeral cells with live hand-over:** host-local forks over a bucket version for disposable
-  sandbox writes that never touch the bucket, with pre-copy live migration to another host
-  ([doc-25](<docs/design/doc-25 - Ephemeral-cells-host-local-children-of-a-version-migrated-live.md>)).
+- **Versions and forks:** a writer can make a local version and fork it in constant time.
+- **VM snapshots:** pause a VM, capture its disk and memory cells, then
+  [restore the snapshot](docs/operating.md#snapshotting-and-restoring-across-hosts).
+- **Ephemeral cells:** host-local forks support live hand-over, and ephemeral disks can be
+  promoted to bucket-backed cells.
 - **Container images as bases:** `cladefsctl import` turns an OCI image layout or `docker export`
   tarball into a base cell for VMs to boot forks of.
 
 ### Durability, caching and multi-region
 
-- **Object storage as the home of the data:** hosts are disposable; another host takes a cell from
-  its bucket, and fencing tokens keep a partitioned host from writing it again.
-- **Multi-region buckets:** one bucket per cloud region across S3, GCS and Azure Blob Storage,
-  coordinated by a shared bucket registry, with cross-bucket forks and automatic mirroring
-  ([doc-23](<docs/design/doc-23 - Cells-across-buckets-a-bucket-per-cloud-region-forks-that-span-them.md>)).
+- **Writer fencing:** a new placement with a higher token can take a cell from its home
+  bucket once any outstanding WAL ownership is resolved.
+- **Multi-region buckets:** a shared bucket registry supports cross-bucket forks and
+  mirroring between [buckets](docs/operating.md#buckets-and-their-numbers).
 - **One memory budget and one disk governor:** every data file and cache bypasses the host OS page
   cache (`O_DIRECT` on Linux, `F_NOCACHE` on macOS). `cladefsd` manages its extent cache, cells'
   page cache, uploads and fetches under one memory governor, and bounds local cells and the part
-  cache under one disk governor ([doc-22](<docs/design/doc-22 - Disk-governor-the-hosts-disk-as-a-managed-resource.md>)).
+  cache under one [disk governor](docs/operating.md#the-hosts-disk-and-jbod-pool).
 - **Peer part caches:** daemons in the same cloud region serve cached 1 MiB bucket parts to each
   other over the peer network before going to object storage.
 
 ### Multi-tenancy and security
 
-- **Per-tenant isolation:** each tenant gets its own Unix socket, its own shared-memory (memfd)
+- **Per-tenant isolation:** each tenant gets its own Unix socket, its own shared-memory
   arena (plus read-only access to the default arena for public bases), memory and disk limits, and
   keys. A VM process reaches only its own tenant's data.
 - **Encryption at rest, always:** envelope encryption with a tenant KEK in OpenBao, AWS KMS or
@@ -168,9 +117,8 @@ See [docs/architecture.md](docs/architecture.md) for the full mechanics.
 
 ### Linux semantics and host tooling
 
-- **Linux file semantics:** full stock Linux XFS (or ext4) semantics inside the guest—`mmap`,
-  `O_DIRECT`, reflinks, `fallocate`, ACLs, extended attributes, idmapped mounts, freezing and
-  online resize.
+- **Guest filesystems:** XFS and ext4 provide their own file semantics. After the host
+  grows the disk within the DAX window, the guest can grow its filesystem online.
 - **Host access and control API:** `cladefs` is a Rust library for creating, importing and
   managing cells; a gRPC control API on a Unix socket—with a Go client (`go/`) and the
   `cladefsctl` CLI—drives the daemon for a VM manager.
@@ -180,36 +128,31 @@ See [docs/architecture.md](docs/architecture.md) for the full mechanics.
 Storage protocols fail on rare interleavings, crashes and degraded networks, so cladefs is tested
 at several layers ([docs/testing.md](docs/testing.md)):
 
-- **Formal specifications:** TLA+ models (`specs/`) cover the bucket protocol,
-  multi-bucket mirroring, and ephemeral hand-over—each paired with spec mutations that
-  TLC must reject (`make check-tla`).
-- **Deterministic simulation:** single-threaded seeded simulations test both the storage engine
-  (`local_cell::sim`) and multi-daemon clusters under `madsim` ([doc-24](<docs/design/doc-24 - Full-stack-deterministic-simulation-N-daemons-one-seed.md>)), injecting crashes, torn disks, network partitions and failing buckets.
+- **Formal specifications:** `bazel test //specs:all_tla` checks protocol models and their
+  mutations with `tlx`.
+- **Deterministic simulation:** [madsim](<docs/design/doc-24 - Full-stack-deterministic-simulation-N-daemons-one-seed.md>)
+  runs real daemons under one seed with crashes, partitions and bucket faults.
 - **Concurrency and memory ordering:** `shuttle` explores thread schedules and `loom` verifies
   weak-ordering atomic protocols ([docs/memory-ordering.md](docs/memory-ordering.md)).
 - **Mutation testing:** hand mutants (`crates/*/mutants`) put past bugs back to prove tests catch
   them.
-- **KVM guest suites and qualification:** end-to-end tests boot Firecracker VMs with the guest
-  kernel, and release candidates are qualified against LangSmith's production pin in interleaved
-  A/B runs under strict memory, disk-write and CPU budgets.
+- **Guest suites:** tests cover disk I/O, filesystem recovery, snapshots, resize and migration.
+  [Testing](docs/testing.md) distinguishes Linux/KVM and Apple Silicon/HVF runs.
 
 ## Status
 
-LangSmith's sandboxes are its first user: their team runs cladefs at a commit they pin, and each
-candidate for the next pin is qualified against the current one under their load
-([docs/testing.md](docs/testing.md)).
-
-- **Hosts:** Linux 6.1 or later with KVM, on x86-64 and aarch64.
+- **Linux hosts:** Linux 6.5 or later (`SO_PEERPIDFD`), with KVM for Firecracker guests on
+  x86-64 or aarch64. See [host requirements](docs/operating.md#host-prerequisites-and-cladefsd---doctor).
 - **Guests:** Amazon Linux's 6.18 kernel with cladefs's `virtio_extent` DAX block-device driver
-  built in (`scripts/build-guest-kernel.sh`).
+  built in ([kernel targets](guest/linux/BUILD.bazel)).
 - **VMM:** Firecracker 1.18.0 with cladefs's series of changes (`vendor/firecracker`, a
   submodule). `crates/virtio_extent` is the device without its transport, for another VMM to host.
-- **macOS:** the workspace builds and its tests run there; `libmachine` also supports macOS VMs on
-  Hypervisor.framework. Firecracker VMs need Linux.
-- **Formats change without migration:** on-disk, bucket and wire formats change when that is the
-  better design, and new code refuses old data instead of converting it.
-- **No single-node mode:** the daemon needs a bucket and a fencing token to start. For development
-  the bucket may be a directory (`file:///DIR`).
+- **macOS hosts:** libmachine runs arm64 Linux guests on Apple Silicon with Hypervisor.framework.
+- **Compatibility:** readers retain support for frozen storage formats. Bucket ratchets gate new
+  writes. Upgrade the VM process and daemon together for their exact-version wire protocol
+  ([upgrade guide](docs/operating.md#upgrading-and-rolling-back-a-host)).
+- **Development:** the standalone daemon requires a bucket and a nonzero fencing token.
+  A local directory (`file:///DIR`) can serve as the bucket.
 - **No live followers:** read-only mounts tailing a disk another VM writes were built, frozen and
   removed (2026-11-22, board 8237).
 - **No shared volumes:** attaching a read-only base to a running VM's cell, as an Fxfs volume over a
@@ -218,48 +161,38 @@ candidate for the next pin is qualified against the current one under their load
 
 ## Try it
 
-Build and test, on macOS or Linux:
+From the repository root on Linux or an Apple Silicon Mac, build the host tools, check the
+guest runner and list the end-to-end cases. These commands do not boot a VM.
 
 ```sh
 git submodule update --init
-cargo build
-scripts/test.sh
+bazel build //crates/cladefs:cladefsd //crates/cladefs:cladefsctl
+bazel test //guest/tests/runner:runner_test //scripts/tests:test_guest_tags
+bazel run //guest/tests/runner:runner -- list --tag e2e
 ```
 
-Make a base from a container image's files and inspect it offline (no VM and no daemon needed):
+To import and fork a base on Linux, first [configure and start the daemon](docs/operating.md#configuration-three-tier-model)
+and install the [XFS import tools](docs/operating.md#disk-import-host-dependencies).
+Use the same configuration file and put a container export at `/tmp/alpine.tar` on that host,
+readable by the daemon.
 
 ```sh
-export CLADEFSD_BUCKET=file:///tmp/cladefs/bucket CLADEFSD_TOKEN=1
-export CLADEFS_MASTER_KEY=$(openssl rand -hex 32)   # cells are always encrypted
-docker export "$(docker create alpine)" > /tmp/alpine.tar
-# The host's one daemon owns its cells, which cladefsctl reaches through its control socket.
-export CLADEFSD_GRPC=/tmp/cladefs/control.sock CLADEFSD_ROOTS=/tmp/cladefs/disk0
-# 1 GiB of memory given, so no memory governor (and its host setup) is needed.
-mkdir -p /tmp/cladefs/disk0 && cargo run --bin cladefsd -- /tmp/cladefs/vms.sock 1073741824 &
-base=$(cargo run --bin cladefsctl -- import 1073741824 /tmp/alpine.tar)
-cargo run --bin cladefsctl -- stat "$base"
-fork=$(cargo run --bin cladefsctl -- fork "$base")
-cargo run --bin cladefsctl -- stat "$fork"
+export CLADEFS_CONFIG=/etc/cladefs/cladefs.toml
+base=$(bazel run //crates/cladefs:cladefsctl -- import --fs xfs 1073741824 /tmp/alpine.tar)
+fork=$(bazel run //crates/cladefs:cladefsctl -- fork "$base")
+bazel run //crates/cladefs:cladefsctl -- stat "$fork"
 ```
 
-`stat` on the fork shows its bytes as `inherited`, holding the base's extents without copying them.
-
-Boot guests, on Linux with KVM. This builds the guest kernel and Firecracker, starts a daemon and
-runs the guest tests, each of which boots VMs that mount XFS or ext4 on the custom DAX block
-device (`/dev/vext0`):
-
-```sh
-scripts/test-guest-kernel.sh   # this host, Linux with KVM; scripts/test-host.sh runs it on a test host
-```
-
-[docs/testing.md](docs/testing.md) has the other suites, and [docs/operating.md](docs/operating.md)
-covers `/dev/userfaultfd` access, operating `cladefsd`, and integrating a VM manager.
+See [testing](docs/testing.md) to run guest cases and [operating](docs/operating.md) to
+integrate a VM manager.
 
 ## What is where
 
 | Path | What |
 |---|---|
-| `crates/cladefs` | The extent daemon (`cladefsd`), `cladefsctl`, and the host's library. |
+| `crates/cladefs` | Public library, daemon and CLI entry points, control protocol. |
+| `crates/cladefsd`, `crates/cladefs_core` | Daemon, open cells, extent cache and shared memory. |
+| `crates/cladefs_fs`, `crates/cladefs_wire` | Image import, storage API, VM client and daemon wire protocol. |
 | `crates/local_cell`, `crates/bucket_cell` | An extent store on local disk, and cells in the bucket (including `cladefs-gc`). |
 | `crates/virtio_extent` | The extent store device, transport-independent, for a VMM to host. |
 | `crates/sqlite_cladefs`, `crates/block_device` | SQLite over a block device kept on extents, and the block device itself (for disk, SQLite, and VM memory-image cells). |
@@ -276,10 +209,13 @@ covers `/dev/userfaultfd` access, operating `cladefsd`, and integrating a VM man
 - [CONTEXT.md](CONTEXT.md): the glossary. One word per concept.
 - [docs/architecture.md](docs/architecture.md): requests, the DAX window, the extent daemon, ephemeral cells and whom it trusts.
 - [docs/operating.md](docs/operating.md): operator and integrator manual — host setup, memory and disk governance, buckets, encryption and shredding, VM manager integration, storage interfaces, observability, and upgrades.
-- [docs/code.md](docs/code.md): where the code comes from, crate by crate; the Firecracker series; the guest's kernel; updating from Fuchsia.
-- [docs/testing.md](docs/testing.md): the test suites, the qualification of a candidate, the nightly measurement, benchmarks.
-- [docs/memory-ordering.md](docs/memory-ordering.md): atomic protocols and `loom` models.
-- `docs/design/`: the design docs—start with [doc-4](<docs/design/doc-4 - Virtio-extent-store-device-specification.md>) (the device), [doc-13](<docs/design/doc-13 - Copy-on-write-DAX.md>) (copy-on-write DAX), [doc-7](<docs/design/doc-7 - Object-storage-how-the-host-keeps-branches-in-S3-and-GCS.md>) and [doc-14](<docs/design/doc-14 - Local-disk-as-the-buckets-write-ahead-log-and-cache-one-storage-engine.md>) (the bucket and local disk), [doc-12](<docs/design/doc-12 - The-fsync-durability-contract.md>) (what an `fsync` survives), [doc-16](<docs/design/doc-16 - Per-tenant-encryption-at-rest-tenant-KEKs-cell-KEKs-vdisk-DEKs.md>) (encryption), [doc-23](<docs/design/doc-23 - Cells-across-buckets-a-bucket-per-cloud-region-forks-that-span-them.md>) (multi-region buckets), and [doc-25](<docs/design/doc-25 - Ephemeral-cells-host-local-children-of-a-version-migrated-live.md>) (ephemeral cells).
+- [docs/code.md](docs/code.md) traces a disk flush through the driver, VMM and host crates.
+- [docs/testing.md](docs/testing.md) covers the suites and measurement tools.
+- [docs/memory-ordering.md](docs/memory-ordering.md) describes atomic protocols and `loom` models.
+- [Design records](docs/design/) include the [device protocol](<docs/design/doc-4 - Virtio-extent-store-device-specification.md>),
+  [bucket protocol](<docs/design/doc-7 - Object-storage-how-the-host-keeps-branches-in-S3-and-GCS.md>)
+  and [frozen formats](<docs/design/doc-28 - Frozen-formats-every-later-build-reads-every-frozen-version.md>).
+  Older sections describe earlier implementations.
 - [AGENTS.md](AGENTS.md): how work on cladefs is done.
 
 cladefs was fxdax (Fxfs plus DAX, the first prototype's name) until TASK-437. Records of what ran
@@ -302,7 +238,5 @@ before, such as `docs/measurements` and tasks closed before it, keep the old nam
   builds the guest kernel from, GPL-2.0, with Firecracker's configuration of
   them (`guest/linux/configs`, from Firecracker's main branch: Apache-2.0).
 
-Each source file's header says which applies to it: `make
-check-license-headers` checks that each has the header its origin needs
-(`scripts/license-headers.py`), and `make fix-license-headers` adds those
-missing.
+Each source file's header says which license applies. [The license checker](scripts/license-headers.py)
+checks headers against their origins.
