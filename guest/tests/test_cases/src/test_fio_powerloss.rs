@@ -193,11 +193,7 @@ RUN apk add --no-cache fio xfsprogs e2fsprogs util-linux
         }
 
         fn start_vm(self: Box<Self>, test_setup: TestSetup) -> anyhow::Result<()> {
-            if let Err(err) = self.run(&test_setup) {
-                eprintln!("{err:#}");
-                std::process::exit(1);
-            }
-            std::process::exit(0);
+            self.run(&test_setup)
         }
 
         fn check(self: Box<Self>, stdout: Vec<u8>, _test_setup: TestSetup) -> TestOutcome {
@@ -381,12 +377,41 @@ iodepth=4
         let kill_secs: u64 =
             std::env::var(KILL_SECS_ENV).ok().and_then(|v| v.parse().ok()).unwrap_or(5);
 
+        // fio saves a job's verify.state only once the job is writing: one stopped while it lays
+        // its file out saves none. Laid out first, apart, so that the time before the SIGTERM
+        // below is the jobs' writing alone, however slow the guest (a KASAN kernel's, on a busy
+        // host, was still laying out at 5 s: board 17614).
+        let laid_out = Command::new("fio")
+            .arg("--create_only=1")
+            .arg(&job_path)
+            .current_dir(STATE_DIR)
+            .stdout(Stdio::from(std::io::stderr()))
+            .status()
+            .expect("spawn fio layout");
+        assert!(laid_out.success(), "fio --create_only=1 failed: {laid_out}");
+        let job_files: Vec<String> =
+            JOBS.iter().map(|job| format!("{FIO_DIR}/{job}.0.0")).collect();
+        let modified = |path: &str| {
+            fs::metadata(path)
+                .and_then(|meta| meta.modified())
+                .unwrap_or_else(|err| panic!("{path} after fio's layout: {err}"))
+        };
+        let laid_out_at: Vec<_> = job_files.iter().map(|path| modified(path)).collect();
+
         let mut child = Command::new("fio")
             .arg(&job_path)
             .current_dir(STATE_DIR)
             .stdout(Stdio::from(std::io::stderr()))
             .spawn()
             .expect("spawn fio write");
+
+        // Every job writing (its file's mtime past its layout's), or fio done: only then the
+        // `kill_secs` of writing before the SIGTERM.
+        while child.try_wait().expect("poll fio").is_none()
+            && job_files.iter().zip(&laid_out_at).any(|(path, at)| modified(path) <= *at)
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
 
         // Let fio run across all 5 jobs for `kill_secs`, then signal SIGTERM mid-run so fio
         // flushes end_fsync=1 and saves its exact verify.state files to STATE_DIR (off /dev/vext0).
