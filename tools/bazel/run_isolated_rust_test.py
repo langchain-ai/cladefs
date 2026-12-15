@@ -210,9 +210,9 @@ def missing_schedules(registry: Path, target: str, names: list[str]) -> list[str
         if fields[:2] != ["shuttle", target]:
             continue
         registered = True
-        _, _, source, case = fields
-        # The ublk driver is built only on Linux.
-        if "/ublk/" in source and sys.platform != "linux":
+        _, _, _, case, *only = fields
+        # A schedule the map says is built on one OS alone is absent from the others' binaries.
+        if only and only != [sys.platform]:
             continue
         if not any(name.endswith("shuttle_tests::" + case) for name in names):
             missing.append(case)

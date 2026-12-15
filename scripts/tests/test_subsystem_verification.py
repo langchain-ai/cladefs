@@ -48,6 +48,16 @@ class Verification(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "split"):
             check.inventory(self.root, self.roles, self.files)
 
+    def test_only_a_shuttle_schedule_names_the_os_it_alone_is_built_on(self):
+        shuttle = "//crates/server:server_shuttle_test"
+        line = f"crate server production\nshuttle {shuttle} {CASE} rejects linux\n  lib.rs\n"
+        _, files = check.registry(line)
+        self.assertEqual(files, {"server/src/lib.rs": ("shuttle", shuttle, CASE, "rejects")})
+        for bad in [line.replace("linux", "darwin"), line.replace("linux", "linux macos"),
+                    f"crate server production\nhostile {TARGET} {CASE} rejects linux\n  lib.rs\n"]:
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "names its OS"):
+                check.registry(bad)
+
     def test_schedule_feature_and_filter_are_both_required(self):
         xml = f"""<query>
           <rule name="{TARGET}"><list name="args">

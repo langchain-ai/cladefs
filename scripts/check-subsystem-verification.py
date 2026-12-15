@@ -35,9 +35,13 @@ def registry(text):
             roles[crate] = role
             case = None
         elif words[0] in KINDS and crate:
-            kind, target, source, name = words
+            kind, target, source, name, *only = words
             if not re.fullmatch(r"//crates/[\w-]+:[\w-]+", target):
                 raise ValueError(f"{MAP}:{number}: expected a single Bazel label")
+            # The OS a schedule alone is built on, which the Shuttle runner's check of a binary
+            # reads (tools/bazel/run_isolated_rust_test.py); no other kind's runner checks one.
+            if only and (kind != "shuttle" or only != ["linux"]):
+                raise ValueError(f"{MAP}:{number}: only a shuttle schedule names its OS, linux")
             case = (kind, target, source, name)
             cases[case] = number
         elif case and line.startswith(" "):

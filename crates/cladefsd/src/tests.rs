@@ -5,6 +5,7 @@
 use crate::client::{CellClient, Opening};
 use crate::server::{default_tenant, serve_connection};
 use bucket_cell::cell::Kind;
+#[cfg(target_os = "linux")]
 use cladefs_core::pages::page_size;
 use cladefs_core::{Errno, ExtentId, OpenCell, VolatileSlice, VolatileSliceMut};
 use std::os::unix::net::{UnixListener, UnixStream};

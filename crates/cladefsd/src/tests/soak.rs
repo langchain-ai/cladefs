@@ -347,8 +347,12 @@ fn a_degraded_bucket_costs_the_daemon_nothing_it_does_not_bound() {
         .collect();
 
     #[cfg(all(target_os = "linux", not(madsim)))]
-    let disk_rate = rate / DISK_RATE_SHARE;
-    vms.push(disk_process(dir.path(), disk_rate, stop.clone(), wrote[EXTENT_VMS].clone()));
+    vms.push(disk_process(
+        dir.path(),
+        rate / DISK_RATE_SHARE,
+        stop.clone(),
+        wrote[EXTENT_VMS].clone(),
+    ));
 
     while connections() < VMS {
         std::thread::sleep(Duration::from_millis(10));

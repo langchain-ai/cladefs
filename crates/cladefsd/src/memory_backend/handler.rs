@@ -18233,6 +18233,8 @@ fn write_pages(blocks: &BlockDevice, offset: u64, bytes: &[u8], ps: u64) -> Resu
 #[path = "handler_tests.rs"]
 mod tests;
 
-#[cfg(all(test, feature = "shuttle"))]
+/// `VqDiskFastPath`'s races with the VM's pause, reclaim and revoke: Linux's alone, as the fast path
+/// is (`RevocationFence` itself is `cladefs_core::dax::tracker`'s, its Shuttle tests there).
+#[cfg(all(test, feature = "shuttle", target_os = "linux"))]
 #[path = "shuttle_tests.rs"]
 mod shuttle_tests;

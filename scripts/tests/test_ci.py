@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -315,8 +316,11 @@ class Ci(unittest.TestCase):
             tmp = Path(directory)
             target = "//crates/demo:demo_shuttle_test"
             registry = tmp / "registry"
+            # Board 17459: a schedule built on another OS alone (the map's fifth word) is not
+            # required of this one's binary; one built on this OS alone is.
             registry.write_text(f"shuttle {target} demo/src/lib.rs drains\n"
-                                f"shuttle {target} demo/src/lib.rs claims\n")
+                                f"shuttle {target} demo/src/lib.rs claims {sys.platform}\n"
+                                f"shuttle {target} demo/src/lib.rs elsewhere not-{sys.platform}\n")
             binary = tmp / "binary"
             binary.write_text('#!/bin/sh\nif [ "$1" = --list ]; then cat "$LIST"; fi\n')
             binary.chmod(0o755)
