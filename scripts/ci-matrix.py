@@ -43,9 +43,9 @@ import json
 import re
 import sys
 
-# Minimal apt packages per Linux CI job class (no fuse3: nothing in ci.yml mounts FUSE).
-TEST_RUNTIME_PACKAGES = "lld elfutils sqlite3"
-BAZEL_LLD_PACKAGES = "lld"
+# Minimal apt packages per Linux CI job class (no fuse3: nothing in ci.yml mounts FUSE), past the
+# lld every Bazel job's exec links take, which ./.github/actions/bazel installs (board 17457).
+TEST_RUNTIME_PACKAGES = "elfutils sqlite3"
 
 # Bazel package groups that disjointly partition `//crates/...` for full 2-way `workspace` runs
 # on `push: main` and `workflow_dispatch`.
@@ -156,7 +156,7 @@ def linux_entry(name, parts, **overrides):
     entry = {
         "name": name,
         "parts": parts,
-        "packages": BAZEL_LLD_PACKAGES,
+        "packages": "",
         "extra_args": "",
         "use_bazel": True,
         "cache_key": parts,
@@ -264,7 +264,7 @@ def compute(event, files, *, firecracker_moved=False):
         linux.append(linux_entry(
             "guest",
             "guest",
-            packages=f"{BAZEL_LLD_PACKAGES} xfsprogs",
+            packages="xfsprogs",
         ))
 
     if want("go"):
@@ -274,7 +274,7 @@ def compute(event, files, *, firecracker_moved=False):
         linux.append(linux_entry(
             "firecracker",
             "firecracker",
-            packages=f"{BAZEL_LLD_PACKAGES} clang libclang-dev libseccomp-dev",
+            packages="clang libclang-dev libseccomp-dev",
             submodules=True,
         ))
 

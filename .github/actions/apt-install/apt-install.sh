@@ -82,6 +82,11 @@ else
     exit 1
 fi
 
+# Ubuntu's archive alone, $sources: never the image's third-party sources in sources.list.d
+# (packages.microsoft.com and the like), whose outage is none of ours: Microsoft's answering 403
+# failed every Nightly's sim-coverage at its update (board 17457), and a package of theirs could
+# shadow Ubuntu's. List-Cleanup=0 leaves their indices alone for whoever wants them.
+ubuntu=(-o "Dir::Etc::SourceList=$sources" -o Dir::Etc::SourceParts=- -o APT::Get::List-Cleanup=0)
 # An index no mirror serves fails the update, not an install from indices stale or absent after it.
-sudo apt-get update -o APT::Update::Error-Mode=any
-sudo apt-get install -y "$@"
+sudo apt-get "${ubuntu[@]}" update -o APT::Update::Error-Mode=any
+sudo apt-get "${ubuntu[@]}" install -y "$@"

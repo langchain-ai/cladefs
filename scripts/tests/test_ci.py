@@ -26,13 +26,19 @@ CI_MATRIX = script.load("ci-matrix")
 IMAGE_MIRRORS = ("http://azure.archive.ubuntu.com/ubuntu/\tpriority:1\n"
                  "https://archive.ubuntu.com/ubuntu/\tpriority:2\n"
                  "https://security.ubuntu.com/ubuntu/\tpriority:3\n")
+# What apt-install.sh asks apt-get, for clang and lld: Ubuntu's archive alone, ubuntu.sources, never
+# the image's sources.list.d, which holds third-party sources (board 17457).
+UBUNTU_ONLY = ("-o Dir::Etc::SourceList=ubuntu.sources -o Dir::Etc::SourceParts=- "
+               "-o APT::Get::List-Cleanup=0")
+ASKED_UPDATE = f"{UBUNTU_ONLY} update -o APT::Update::Error-Mode=any\n"
+ASKED_INSTALL = f"{UBUNTU_ONLY} install -y clang lld\n"
 UBUNTU_COM = ["azure.archive.ubuntu.com", "archive.ubuntu.com", "security.ubuntu.com"]
 FALLBACKS = ["mirrors.edge.kernel.org", "mirrors.mit.edu"]
 TEST_SH = ROOT / "scripts" / "test.sh"
 # The packages only some parts' tests run, and the parts: Coccinelle's spatch, which the scripts'
 # tests run (test_cocci_guest.py); mkfs.xfs, which the guest tests' own do; libclang, which the
-# VMM's build needs (userfaultfd-sys's bindgen); elfutils/sqlite3 for workspace/unit/worker; lld
-# for every Bazel Linux job.
+# VMM's build needs (userfaultfd-sys's bindgen); elfutils/sqlite3 for workspace/unit/worker. lld,
+# which every Bazel Linux job's exec links need, is ./.github/actions/bazel's alone.
 OWN = {"coccinelle": {"scripts"}, "xfsprogs": {"guest"}, "libclang-dev": {"firecracker"}}
 
 
@@ -80,7 +86,7 @@ class Ci(unittest.TestCase):
             if part == "scripts":
                 continue
             self.assertTrue(entries[part]["use_bazel"], part)
-            self.assertIn("lld", has, part)
+            self.assertNotIn("lld", has, part)
             if part in ("workspace", "unit"):
                 self.assertLessEqual({"elfutils", "sqlite3"}, has, part)
             if part == "firecracker":
@@ -719,10 +725,9 @@ class AptInstall(unittest.TestCase):
             self.assertNotRegex(text, r"\bapt (install|update)\b", path)
             if "actions/apt-install" in text:
                 users.append(path.relative_to(github).as_posix())
-        self.assertEqual(users, ["actions/e2fsprogs/action.yml",
+        self.assertEqual(users, ["actions/bazel/action.yml", "actions/e2fsprogs/action.yml",
                                  "actions/guest-host/action.yml", "workflows/ci.yml",
-                                 "workflows/hunt.yml", "workflows/nightly.yml",
-                                 "workflows/release.yml"])
+                                 "workflows/nightly.yml", "workflows/release.yml"])
 
     def install(self, resolves, sources=None, update_status=0):
         """Runs apt-install.sh for clang and lld on the image's mirror list, with the names in
@@ -740,7 +745,8 @@ class AptInstall(unittest.TestCase):
         for name, script in {
             "sudo": '"$@"\n',
             "getent": 'grep -qx "$2" "$FAKE/resolves"\n',
-            "apt-get": 'echo "$*" >> "$FAKE/apt-get"\n[ "$1" != update ] || exit "$UPDATE"\n',
+            "apt-get": 'echo "$*" >> "$FAKE/apt-get"\n'
+                       'case " $* " in *" update "*) exit "$UPDATE" ;; esac\n',
         }.items():
             (bin_ / name).write_text("#!/bin/bash\n" + script)
             (bin_ / name).chmod(0o755)
@@ -751,7 +757,8 @@ class AptInstall(unittest.TestCase):
             capture_output=True, text=True)
         asked = directory / "apt-get"
         return (done.returncode, done.stdout, mirrors.read_text(),
-                asked.read_text() if asked.exists() else "")
+                asked.read_text().replace(str(ubuntu_sources), "ubuntu.sources")
+                if asked.exists() else "")
 
     def test_ubuntu_coms_mirrors_first_when_they_resolve(self):
         status, _, mirrors, asked = self.install(UBUNTU_COM + FALLBACKS)
@@ -763,7 +770,7 @@ class AptInstall(unittest.TestCase):
             "https://mirrors.edge.kernel.org/ubuntu/\tpriority:10",
             "https://mirrors.mit.edu/ubuntu/\tpriority:11",
         ]))
-        self.assertEqual(asked, "update -o APT::Update::Error-Mode=any\ninstall -y clang lld\n")
+        self.assertEqual(asked, ASKED_UPDATE + ASKED_INSTALL)
 
     def test_names_that_dont_resolve_are_dropped_so_apt_waits_on_none(self):
         """2026-11-11: no ubuntu.com name resolved on GitHub's runners for hours."""
@@ -775,7 +782,7 @@ class AptInstall(unittest.TestCase):
         ])
         for name in UBUNTU_COM:
             self.assertIn(f"::warning::{name} doesn't resolve: apt won't try it\n", out)
-        self.assertEqual(asked, "update -o APT::Update::Error-Mode=any\ninstall -y clang lld\n")
+        self.assertEqual(asked, ASKED_UPDATE + ASKED_INSTALL)
 
     def test_no_name_resolving_fails_before_apt(self):
         status, out, mirrors, asked = self.install([])
@@ -792,7 +799,7 @@ class AptInstall(unittest.TestCase):
     def test_an_update_failing_fails_the_install(self):
         """apt's update's failure, an index no mirror served, is the action's."""
         status, _, _, asked = self.install(UBUNTU_COM + FALLBACKS, update_status=100)
-        self.assertEqual((status, asked), (100, "update -o APT::Update::Error-Mode=any\n"))
+        self.assertEqual((status, asked), (100, ASKED_UPDATE))
 
     def test_arm64_ports_uses_ports_when_it_resolves(self):
         """ubuntu-24.04-arm fetches from ports.ubuntu.com directly instead of mirror+file."""
@@ -801,7 +808,7 @@ class AptInstall(unittest.TestCase):
             sources="Types: deb\nURIs: http://ports.ubuntu.com/ubuntu-ports/\n",
         )
         self.assertEqual(status, 0)
-        self.assertEqual(asked, "update -o APT::Update::Error-Mode=any\ninstall -y clang lld\n")
+        self.assertEqual(asked, ASKED_UPDATE + ASKED_INSTALL)
 
     def test_arm64_ports_falls_back_when_ports_does_not_resolve(self):
         status, out, _, asked = self.install(
@@ -810,7 +817,7 @@ class AptInstall(unittest.TestCase):
         )
         self.assertEqual(status, 0)
         self.assertIn("::warning::ports.ubuntu.com doesn't resolve", out)
-        self.assertEqual(asked, "update -o APT::Update::Error-Mode=any\ninstall -y clang lld\n")
+        self.assertEqual(asked, ASKED_UPDATE + ASKED_INSTALL)
 
     def test_skips_apt_get_when_all_requested_packages_are_already_installed(self):
         directory = Path(tempfile.mkdtemp())
@@ -832,6 +839,41 @@ class AptInstall(unittest.TestCase):
         )
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("already installed", done.stdout)
+
+
+# A Bazel command a job runs (its comments aside).
+RUNS_BAZEL = re.compile(r"^[^#\n]*\bbazel\s+(?:build|test|run|query|cquery|aquery|coverage)\b",
+                        re.MULTILINE)
+
+
+def named_files(text):
+    """The texts of the scripts and local actions `text` names (not those they name in turn)."""
+    for name in dict.fromkeys(re.findall(r"(scripts/[\w./-]+\.(?:sh|py)|\.github/actions/[\w-]+)",
+                                         text)):
+        path = ROOT / name
+        path = path / "action.yml" if path.is_dir() else path
+        if path.is_file():
+            yield path.read_text()
+
+
+def package_lists():
+    """Each `packages:` or `extra_packages:` of .github's YAML, folded (`>-`) ones too: (path,
+    its words)."""
+    for path in sorted((ROOT / ".github").rglob("*.yml")):
+        lines = path.read_text().splitlines()
+        for i, line in enumerate(lines):
+            key = re.match(r"^(\s*)(?:- )?(?:packages|extra_packages):\s*(.*)$", line)
+            if not key:
+                continue
+            value = key.group(2)
+            if value in (">-", ">", "|", "|-"):
+                block = []
+                for following in lines[i + 1:]:
+                    if len(following) - len(following.lstrip()) <= len(key.group(1)):
+                        break
+                    block.append(following.strip())
+                value = " ".join(block)
+            yield path.relative_to(ROOT).as_posix(), value.strip('"').split()
 
 
 class BazelAction(unittest.TestCase):
@@ -863,6 +905,51 @@ class BazelAction(unittest.TestCase):
             text = step.read_text()
             self.assertIn('CARGO_BAZEL_ISOLATED="${CARGO_BAZEL_ISOLATED:-false}"', text, step.name)
             self.assertIn('CARGO_BAZEL_TIMEOUT="${CARGO_BAZEL_TIMEOUT:-1800}"', text, step.name)
+
+    def test_every_linux_bazel_job_links_with_the_actions_lld_alone(self):
+        """.bazelrc's Linux exec links (rules_rust's process_wrapper, proc-macros, build scripts)
+        take the system's lld, `--host_linkopt=-fuse-ld=lld`: the action every Bazel job runs
+        installs it on Linux, and no job does on its own, so none can forget it. Nightly's
+        hand-mutants did, and failed every night at its first link (board 17457)."""
+        self.assertIn("build:linux --host_linkopt=-fuse-ld=lld", (ROOT / ".bazelrc").read_text())
+        action = (ROOT / ".github" / "actions" / "bazel" / "action.yml").read_text()
+        step = re.search(r"^    - name: Install lld for Bazel's exec-platform links\n(.*?)(?=^    - )",
+                         action, re.MULTILINE | re.DOTALL)
+        self.assertIsNotNone(step)
+        self.assertEqual(step.group(1), (
+            "      if: runner.os == 'Linux' && steps.cache-meta.outputs.query-only != 'true'\n"
+            "      uses: ./.github/actions/apt-install\n"
+            "      with:\n"
+            "        packages: lld\n"))
+        # The step comes before Bazelisk can run anything.
+        self.assertLess(step.start(), action.index("install-bazelisk.sh"))
+        # Query-only is `scripts`, the job that runs `bazel query` alone, and no other.
+        self.assertIn('if [[ $CACHE_KEY == scripts ]]; then\n          query_only=true', action)
+        listed = [(path, words) for path, words in package_lists() if "lld" in words]
+        self.assertEqual(listed, [(".github/actions/bazel/action.yml", ["lld"])])
+        for event in ("push", "pull_request"):
+            for entry in CI_MATRIX.compute(event, ["crates/cladefs/src/lib.rs"])["linux"]:
+                self.assertNotIn("lld", entry["packages"].split(), entry["name"])
+
+    def test_every_linux_job_running_bazel_sets_it_up_through_the_action(self):
+        """The runner's image has a `bazel` of its own on PATH, so a job could run Bazel without
+        the action, and without its lld: each Linux job whose steps, or a script or local action
+        they name, run Bazel uses ./.github/actions/bazel (board 17457)."""
+        bypassing = []
+        for workflow in sorted((ROOT / ".github" / "workflows").glob("*.yml")):
+            jobs = re.search(r"^jobs:\n(.*)", workflow.read_text(), re.MULTILINE | re.DOTALL)
+            for name, body in re.findall(r"^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)", jobs.group(1),
+                                         re.MULTILINE | re.DOTALL):
+                if not re.search(r"^    runs-on: ubuntu", body, re.MULTILINE):
+                    continue
+                if re.search(r"^\s*(?:- )?uses: \./\.github/actions/bazel$", body, re.MULTILINE):
+                    continue
+                if any(RUNS_BAZEL.search(text) for text in [body, *named_files(body)]):
+                    bypassing.append(f"{workflow.name}:{name}")
+        self.assertEqual(bypassing, [])
+        # The check sees a job's script: hand-mutants' runs Bazel in scripts/check-hand-mutants.sh.
+        self.assertTrue(any(RUNS_BAZEL.search(text)
+                            for text in named_files("run: scripts/check-hand-mutants.sh")))
 
     def test_bazel_action_splits_repo_and_disk_caches_and_reuses_bazelisk(self):
         action = (ROOT / ".github" / "actions" / "bazel" / "action.yml").read_text()

@@ -2,8 +2,8 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-# Installs pinned Bazelisk v1.30.0 (verified by SHA-256) and configures persistent Bazel
-# repository + disk caches via ~/.bazelrc for CI jobs.
+# Installs pinned Bazelisk v1.30.0 (verified by SHA-256) and, on Linux, the lld .bazelrc's exec
+# links use, and configures persistent Bazel repository + disk caches via ~/.bazelrc for CI jobs.
 #
 # Cache layout (v3 repo / v2 disk):
 # - Repository + Bazelisk cache (`bazel-repo-v3-*`, falling back to `v2`) is shared per
@@ -29,7 +29,7 @@
 #   to `bazel-v1`'s 3-4.6 GiB per-job entries, this cuts per-job footprint ~8-10x so the active
 #   working set and shared repo caches stay hot under GitHub's 10 GiB repository LRU cap.
 name: bazel
-description: Install pinned Bazelisk and restore Bazel repository/disk caches
+description: Install pinned Bazelisk (and lld on Linux) and restore Bazel repository/disk caches
 inputs:
   cache-key:
     description: Key prefix for the Bazel disk cache
@@ -64,10 +64,16 @@ runs:
         esac
         echo "repo-group=$repo_group" >> "$GITHUB_OUTPUT"
         echo "save-repo=$save_repo" >> "$GITHUB_OUTPUT"
-        # When Hotbed CI (or a runner) already configured a worker-level --remote_cache, or for
-        # query-only jobs (`scripts`), skip per-job bazel-disk-v2 tarball restore/save.
-        use_disk_cache=true
+        # `scripts` runs `bazel query` alone: it links nothing and builds no actions.
+        query_only=false
         if [[ $CACHE_KEY == scripts ]]; then
+          query_only=true
+        fi
+        echo "query-only=$query_only" >> "$GITHUB_OUTPUT"
+        # When Hotbed CI (or a runner) already configured a worker-level --remote_cache, or for
+        # query-only jobs, skip per-job bazel-disk-v2 tarball restore/save.
+        use_disk_cache=true
+        if [[ $query_only == true ]]; then
           use_disk_cache=false
         fi
         for rc in "$HOME/.bazelrc" /etc/bazel.bazelrc /run/hotbed/reapi/bazelrc; do
@@ -113,6 +119,17 @@ runs:
         key: bazel-disk-v2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache-key }}-${{ hashFiles('.bazelversion', '.bazelrc', 'MODULE.bazel', 'MODULE.bazel.lock', 'Cargo.lock', 'tools/bazel/**') }}
         restore-keys: |
           bazel-disk-v2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache-key }}-
+    # .bazelrc links every Linux exec-platform binary (rules_rust's process_wrapper, proc-macros,
+    # build scripts, host tools) with `--host_linkopt=-fuse-ld=lld`, which finds the system's
+    # ld.lld: only target links take the hermetic one (//tools/bazel:rust_lld). This action is
+    # what every Bazel job runs, so it installs lld, and no job lists it: Nightly's hand-mutants,
+    # the one Bazel job that forgot it, failed every night at its first link, "collect2: fatal
+    # error: cannot find 'ld'" (board 17457). A no-op where lld already is (hotbed's images).
+    - name: Install lld for Bazel's exec-platform links
+      if: runner.os == 'Linux' && steps.cache-meta.outputs.query-only != 'true'
+      uses: ./.github/actions/apt-install
+      with:
+        packages: lld
     - name: Register post-job Bazel cache pruner
       uses: ./.github/actions/bazel-prune
     - name: Install pinned Bazelisk v1.30.0
