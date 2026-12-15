@@ -37,6 +37,9 @@ export CARGO_BAZEL_TIMEOUT="${CARGO_BAZEL_TIMEOUT:-1800}"
 if [ "$#" -eq 0 ] || [ "$1" = "--version" ] || [ "$1" = "-v" ] || [ "$1" = "--help" ] || [ "$1" = "-h" ]; then
   exec "${HOTBED_BIN:-/work/.hotbed/bin}/bazelisk" "$@"
 fi
+# Share step 110's module downloads and keep compiled Go packages across
+# Gazelle repository regeneration, including builds in forked workspaces.
+export GO_REPOSITORY_USE_HOST_CACHE=1
 has_root=0
 for arg in "$@"; do
   case "$arg" in

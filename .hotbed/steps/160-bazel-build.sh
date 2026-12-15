@@ -19,7 +19,10 @@ export CARGO_BAZEL_TIMEOUT="${CARGO_BAZEL_TIMEOUT:-1800}"
 bazel_cmd=(bazel --local_startup_timeout_secs=300 "--host_jvm_args=-Xmx${heap_gib}g")
 trap '"${bazel_cmd[@]}" shutdown' EXIT
 
-# Group the default builds before sim configs discard the analysis cache.
+# Gazelle runs the Go compiler during repository setup, outside --jobs.
+# Finish that cold bootstrap before the Rust repositories compete for I/O
+# (board 17781). Analyze only the client since daemon_test builds cladefsd.
+"${bazel_cmd[@]}" build --jobs="$jobs" --nobuild //go/cladefsd/v1:cladefsdv1
 "${bazel_cmd[@]}" build --jobs="$jobs" \
   //vendor:sashiko_opt \
   //:release_bins \
