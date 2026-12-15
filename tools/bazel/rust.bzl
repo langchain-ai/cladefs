@@ -375,6 +375,10 @@ def cladefs_rust_fuzz_test(
     merged_args = list(args) if args else []
     if "--test-threads=1" not in merged_args:
         merged_args.append("--test-threads=1")
+    # libtest loses captured stderr when BoundedAlloc aborts. Let Bazel keep
+    # the diagnostic in test.log even when the test never returns.
+    if "--nocapture" not in merged_args:
+        merged_args.append("--nocapture")
     merged_rustc_flags = (rustc_flags + _FUZZ_CFG_FLAGS) if rustc_flags != None else _FUZZ_CFG_FLAGS
     cladefs_rust_test(
         name = name,
