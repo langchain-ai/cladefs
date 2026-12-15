@@ -293,9 +293,11 @@ impl Tally {
 /// so that what it held leaves the disk.
 pub trait Urge: Send + Sync {
     fn urge(&self);
-    /// Called when the disk transitions out of pressure (`true -> false`) so writers parked on
-    /// disk pressure wake immediately without waiting for an upload acknowledgement (board 17272).
-    fn relieved(&self) {}
+    /// Called as the governor looks at the disk under pressure, and as it leaves it (`true ->
+    /// false`), so that writers parked on their share of the disk look again at once, without
+    /// waiting for an upload acknowledgement: the pressure gone (board 17272), or their shares
+    /// weighed anew, a neighbour's backlog gone or a tenant's weight changed (board 17374).
+    fn reweighed(&self) {}
 }
 
 /// How a disk is sampled: a host's filesystem through a descriptor of a directory of it, or a
@@ -570,17 +572,18 @@ impl HostDisk {
     }
 
     /// The governor's look at it: what it allows, the headroom it leaves, and whether it is under
-    /// pressure. Notifies registered uploaders when pressure clears (`true -> false`) so
-    /// lag-waiting writers wake even during a bucket outage (board 17272).
+    /// pressure. Notifies registered uploaders under pressure and as it clears (`true -> false`)
+    /// so that lag-waiting writers weigh themselves again, even during a bucket outage (boards
+    /// 17272, 17374, [`Urge::reweighed`]).
     pub fn govern(&self, allowance: u64, headroom: u64, pressure: bool) {
         self.allowance.store(allowance, Ordering::Relaxed);
         self.headroom.store(headroom, Ordering::Relaxed);
         let was_pressured = self.pressure.swap(pressure, Ordering::AcqRel);
-        if was_pressured && !pressure {
+        if was_pressured || pressure {
             let urged: Vec<_> =
                 self.urged.lock().unwrap().iter().filter_map(Weak::upgrade).collect();
             for urged in urged {
-                urged.relieved();
+                urged.reweighed();
             }
         }
     }

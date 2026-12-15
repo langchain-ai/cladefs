@@ -618,8 +618,9 @@ impl Default for Options {
             upload_closed: true,
             // Board 17329: do not stall `Fsync::Ordered` guest `fsync`s behind an arbitrary
             // commit-count or 1 GiB S3 backlog cap while the local disk has headroom; `within_lag`
-            // governs backpressure by `HostDisk::under_pressure()` (and still honors any explicit
-            // finite `max_lag` / `max_lag_bytes` override set by callers/tests).
+            // governs backpressure by the cell's share of a disk under pressure (board 17374,
+            // `Shared::pressed`), and still honors any explicit finite `max_lag` /
+            // `max_lag_bytes` override set by callers/tests.
             max_lag: u64::MAX,
             max_lag_bytes: u64::MAX,
             cache: None,
@@ -1947,14 +1948,23 @@ impl VersionSource {
 /// cladefs: what a commit stalled behind object storage waits for, said as it stalls: the bytes not
 /// uploaded, and of them those past the lag bound, which a stall over the bound waits on alone,
 /// the commits not uploaded and the oldest's age, which a slow upload shows (TASK-92.52).
-fn stalled(pending: u64, max: u64, commits: u64, oldest: Option<Duration>) -> String {
+fn stalled(
+    pending: u64,
+    max: u64,
+    pressed: bool,
+    commits: u64,
+    oldest: Option<Duration>,
+) -> String {
     let oldest = oldest.map_or("none seen yet".to_owned(), |age| {
         format!("the oldest seen {} ms ago", age.as_millis())
     });
+    let bound = match pressed {
+        true => "past its share of a disk under pressure".to_owned(),
+        false => format!("{} past the lag bound of {max}", pending.saturating_sub(max)),
+    };
     format!(
-        "cladefs: commits wait for object storage: {pending} bytes not uploaded, {} past the lag \
-         bound of {max}; {commits} commits not uploaded, {oldest}",
-        pending.saturating_sub(max)
+        "cladefs: commits wait for object storage: {pending} bytes not uploaded, {bound}; \
+         {commits} commits not uploaded, {oldest}"
     )
 }
 
@@ -2933,7 +2943,7 @@ impl<D: Dir, B: bucket_cell::Bucket> bucket_cell::host_disk::Urge for Shared<D, 
         self.wake.notify_one();
     }
 
-    fn relieved(&self) {
+    fn reweighed(&self) {
         self.changed.notify(usize::MAX);
     }
 }
@@ -3243,7 +3253,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             // A clock gone back: no age to say.
             let oldest = progress.seen.front().and_then(|(_, seen)| seen.elapsed().ok());
             let max = self.options.max_lag_bytes;
-            log::warn!("{}", stalled(pending, max, commits, oldest));
+            log::warn!("{}", stalled(pending, max, self.pressed(), commits, oldest));
         }
         drop(progress);
         self.wake.notify_one();
@@ -3283,13 +3293,11 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     ///
     /// Both `Fsync::Wal` (board 17272) and default `Fsync::Ordered` (board 17329, where
     /// `Options::default()` leaves `max_lag` and `max_lag_bytes` unbounded) govern upload-backlog
-    /// backpressure by actual local disk headroom (`HostDisk::under_pressure()`), stalling only
-    /// when the local disk is under pressure while un-uploaded local segments remain (or when a
-    /// non-WAL caller explicitly configures finite `max_lag` / `max_lag_bytes`).
+    /// backpressure by actual local disk headroom, stalling only while un-uploaded local segments
+    /// remain and the cell is past its fair share of a disk under pressure ([`Shared::pressed`]),
+    /// or when a non-WAL caller explicitly configures finite `max_lag` / `max_lag_bytes`.
     fn within_lag(&self, acknowledged: u64, epoch: u64) -> Result<bool, Failure> {
-        let pressured =
-            crate::dir::Dir::disk(self.cell().dir()).is_some_and(|disk| disk.under_pressure());
-        if pressured {
+        if self.pressed() {
             let local_last = self
                 .cell()
                 .last_commit()
@@ -3303,6 +3311,19 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         }
         let max_bytes = self.options.max_lag_bytes;
         Ok(acknowledged >= epoch && self.cell().wal_bytes()? <= max_bytes)
+    }
+
+    /// Whether its cell's disk is under pressure and the cell past its fair share of it
+    /// ([`crate::footprint::Footprint::over_share`], board 17374): what has its commits wait for
+    /// its uploads. One disk's pressure is every cell's on it, the noisy tenant's backlog that
+    /// caused it and its neighbours' alike; a tenant's share is its own, so that the tenant
+    /// filling the disk waits, and a tenant within its share commits on. A directory no footprint
+    /// counts has no share: its cell waits on its disk's pressure alone.
+    fn pressed(&self) -> bool {
+        let dir = self.cell().dir();
+        let Some(disk) = crate::dir::Dir::disk(dir) else { return false };
+        disk.under_pressure()
+            && crate::dir::Dir::footprint(dir).is_none_or(|footprint| footprint.over_share())
     }
 
     /// cladefs: what `waiting` finds in `progress`: done, or failed, or, if nothing yet, `None`

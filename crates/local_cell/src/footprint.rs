@@ -182,6 +182,20 @@ impl Footprint {
         self.counted(&charging, |_| {});
     }
 
+    /// Whether its cell is past its fair share of its disk, as it is under pressure (board 17374):
+    /// its tenant's share by weight of what the disk keeps its cells below pressure, its allowance
+    /// less its headroom and what no tenant's share holds, which the governor gives its allotment
+    /// as the pressure begins ([`Allotment::lag_share`]). A cell past it has its commits wait for
+    /// its uploads (`upload::Shared::pressed`), a tenant within it committing on beside it. The
+    /// shares summed are the line the pressure begins at, so that under pressure some tenant is
+    /// always past its own, a lone one included. A cell in no allotment with a share, the default
+    /// tenant's or one no live tenant holds, has none of its own: past it as soon as its disk is
+    /// under pressure, as its writes are weighed against the disk's allowance alone.
+    pub fn over_share(&self) -> bool {
+        let Some(allotment) = self.allotment() else { return true };
+        allotment.lag_share().is_none_or(|share| allotment.charged() > share)
+    }
+
     /// The allotment it is in, if any is.
     pub fn allotment(&self) -> Option<Arc<Allotment>> {
         self.charging.lock().unwrap().allotment.clone()
@@ -928,6 +942,10 @@ pub struct Allotment {
     /// What it keeps while its disk is under pressure, its share by weight, or [`NONE`]
     /// otherwise: past it, its writes are refused (doc-22, TASK-539.10).
     share: AtomicU64,
+    /// Its share by weight of what its disk keeps its cells below pressure (its allowance less its
+    /// headroom), while it is under pressure, or [`NONE`] otherwise: past it, its cells' commits
+    /// wait for their uploads (board 17374).
+    lag_share: AtomicU64,
     /// Every allotment on its host together.
     total: Arc<Total>,
 }
@@ -991,6 +1009,7 @@ pub fn allotment_on(host: &Arc<crate::Host>, dir: &Path) -> io::Result<Arc<Allot
             disk,
             weight: AtomicU64::new(DEFAULT_WEIGHT),
             share: AtomicU64::new(NONE),
+            lag_share: AtomicU64::new(NONE),
             total: Arc::clone(&host.footprints.total),
         });
         allotments.push(Arc::downgrade(&made));
@@ -1139,6 +1158,18 @@ impl Allotment {
     /// share, its disk under pressure no more.
     pub fn set_share(&self, bytes: Option<u64>) {
         self.share.store(bytes.unwrap_or(NONE), Ordering::Relaxed);
+    }
+
+    /// What its cells may hold, while its disk is under pressure, before their commits wait for
+    /// their uploads, if it is ([`Footprint::over_share`]).
+    pub fn lag_share(&self) -> Option<u64> {
+        Some(self.lag_share.load(Ordering::Relaxed)).filter(|share| *share != NONE)
+    }
+
+    /// Has its cells' commits wait for their uploads past `bytes` while its disk is under
+    /// pressure, its share by weight of what the disk keeps below pressure; or, without, never.
+    pub fn set_lag_share(&self, bytes: Option<u64>) {
+        self.lag_share.store(bytes.unwrap_or(NONE), Ordering::Relaxed);
     }
 
     /// What its cells are charged, what they take, reserve and hold admitted: what its limit and

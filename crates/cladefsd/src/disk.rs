@@ -523,8 +523,10 @@ async fn govern_disks(
         }
         let was = disk.under_pressure();
         let pressure = crate::governor::pressured(was, spare, headroom);
+        // Shared before the pressure is published, so that no cell is weighed against shares
+        // still to come: what `govern` wakes waits on them (board 17374).
+        share(daemon, disk, (allowance, headroom), pressure);
         disk.govern(allowance, headroom, pressure);
-        share(daemon, disk, allowance, pressure);
         // Trim evictable CAS packs on this disk when a lowered cap/allowance or part-cache usage
         // leaves total CAS bytes above `spare_for_cas()` (review 571 #3674).
         if let Some(cas) = daemon.cas.get()
@@ -695,13 +697,19 @@ pub fn line() -> String {
 
 /// cladefs: shares what `disk`'s allowance leaves the tenants by their allotments' weights while it
 /// is under pressure, each allotment on it refused past its share; none otherwise (TASK-539.10).
-/// What its cells in no allotment take, the default tenant's, comes off first.
-fn share(daemon: &Daemon, disk: &Arc<HostDisk>, allowance: u64, pressure: bool) {
+/// What its cells in no allotment take, the default tenant's, comes off first. And so what it
+/// keeps them below pressure, `allowance` less `headroom`: past its share of that, an allotment's
+/// cells' commits wait for their uploads (board 17374).
+fn share(daemon: &Daemon, disk: &Arc<HostDisk>, (allowance, headroom): (u64, u64), pressure: bool) {
+    let unshare = |allotment: &footprint::Allotment| {
+        allotment.set_share(None);
+        allotment.set_lag_share(None);
+    };
     // Fast O(N) clear when healthy (review 306 finding 1790).
     if !pressure {
         for allotment in footprint::allotments_on(daemon.host.local()) {
             if Arc::ptr_eq(allotment.disk(), disk) {
-                allotment.set_share(None);
+                unshare(&allotment);
             }
         }
         return;
@@ -721,7 +729,7 @@ fn share(daemon: &Daemon, disk: &Arc<HostDisk>, allowance: u64, pressure: bool) 
         if Arc::ptr_eq(allotment.disk(), disk)
             && !live_ptrs.contains(&(Arc::as_ptr(&allotment) as usize))
         {
-            allotment.set_share(None);
+            unshare(&allotment);
         }
     }
     let allotted: u64 = on_disk.iter().map(|allotment| allotment.charged()).sum();
@@ -735,5 +743,9 @@ fn share(daemon: &Daemon, disk: &Arc<HostDisk>, allowance: u64, pressure: bool) 
         on_disk.iter().enumerate().map(|(at, allotment)| (at as u64, allotment.weight())).collect();
     for (at, share) in crate::governor::shares(allowance.saturating_sub(others), &weighted) {
         on_disk[at as usize].set_share(Some(share));
+    }
+    let below_pressure = allowance.saturating_sub(headroom).saturating_sub(others);
+    for (at, share) in crate::governor::shares(below_pressure, &weighted) {
+        on_disk[at as usize].set_lag_share(Some(share));
     }
 }
