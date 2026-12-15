@@ -1,0 +1,898 @@
+{
+  "schema_version": 2,
+  "id": "2026-12-15-0950-noise-ee49ef5e5",
+  "recorded_at": "2026-12-15T09:58:41Z",
+  "kind": "benchmark",
+  "title": "Perf nightly: main's DAX paths on the bench host",
+  "tags": [
+    "nightly",
+    "dax",
+    "firecracker",
+    "sparse",
+    "pgbench"
+  ],
+  "source": {
+    "commit": "ee49ef5e5b2fd32fa61368fae9879355b9dea924",
+    "branch": "main",
+    "dirty": false,
+    "board_task": 17470,
+    "baseline_id": null
+  },
+  "environment": {
+    "host": "ubu1",
+    "arch": "x86_64",
+    "os": "Linux",
+    "kernel": "6.18.62+",
+    "cpu_model": "AMD EPYC",
+    "cpus": 8,
+    "filesystem": "xfs on a RAM-backed loop device (results, cells, part cache); file bucket on tmpfs",
+    "isolated_bench": true,
+    "build_config": "CI nightly guest-build artifacts and vmlinux (GitHub run 49478022794)"
+  },
+  "command": "hotbed run --bench: scripts/perf_nightly.py run --noise 1 --ci-run 49478022794",
+  "cases": [
+    {
+      "suite": "dax-disk-sparse",
+      "name": "16g-write",
+      "parameters": {
+        "window_gib": 16,
+        "samples": 5
+      },
+      "metrics": [
+        {
+          "name": "boot_kernel_ns",
+          "value": 210857000,
+          "unit": "ns",
+          "direction": "lower_is_better",
+          "samples": [
+            210857000,
+            207515000,
+            223863000,
+            208773000,
+            229161000
+          ]
+        },
+        {
+          "name": "elapsed_ns",
+          "value": 16814118,
+          "unit": "ns",
+          "direction": "lower_is_better",
+          "samples": [
+            16089880,
+            14192080,
+            19479307,
+            22430753,
+            16814118
+          ]
+        },
+        {
+          "name": "flush_ns",
+          "value": 472687,
+          "unit": "ns",
+          "direction": "lower_is_better",
+          "samples": [
+            1032156,
+            472687,
+            457538,
+            471705,
+            596218
+          ]
+        },
+        {
+          "name": "flushes",
+          "value": 1,
+          "unit": "count",
+          "direction": "informational",
+          "samples": [
+            1,
+            1,
+            1,
+            1,
+            1
+          ]
+        },
+        {
+          "name": "free_after_kib",
+          "value": 455732,
+          "unit": "KiB",
+          "direction": "informational",
+          "samples": [
+            455820,
+            455732,
+            446680,
+            456716,
+            455496
+          ]
+        },
+        {
+          "name": "free_before_kib",
+          "value": 455820,
+          "unit": "KiB",
+          "direction": "informational",
+          "samples": [
+            455820,
+            456044,
+            446680,
+            456716,
+            455496
+          ]
+        },
+        {
+          "name": "free_drop_kib",
+          "value": 0,
+          "unit": "KiB",
+          "direction": "lower_is_better",
+          "samples": [
+            0,
+            312,
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "name": "made_after",
+          "value": 0,
+          "unit": "B",
+          "direction": "lower_is_better",
+          "samples": [
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "name": "made_before",
+          "value": 0,
+          "unit": "B",
+          "direction": "lower_is_better",
+          "samples": [
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "name": "make_ns",
+          "value": 0,
+          "unit": "ns",
+          "direction": "lower_is_better",
+          "samples": [
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "dax-disk-sparse",
+      "name": "16g-read",
+      "parameters": {
+        "window_gib": 16,
+        "samples": 5
+      },
+      "metrics": [
+        {
+          "name": "boot_kernel_ns",
+          "value": 202014000,
+          "unit": "ns",
+          "direction": "lower_is_better",
+          "samples": [
+            202014000,
+            197679000,
+            213845000,
+            204391000,
+            197353000
+          ]
+        },
+        {
+          "name": "elapsed_ns",
+          "value": 15145258,
+          "unit": "ns",
+          "direction": "lower_is_better",
+          "samples": [
+            17070229,
+            14311183,
+            15886228,
+            15145258,
+            14827973
+          ]
+        },
+        {
+          "name": "flush_ns",
+          "value": 0,
+          "unit": "ns",
+          "direction": "lower_is_better",
+          "samples": [
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "name": "flushes",
+          "value": 0,
+          "unit": "count",
+          "direction": "informational",
+          "samples": [
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "name": "free_after_kib",
+          "value": 455224,
+          "unit": "KiB",
+          "direction": "informational",
+          "samples": [
+            447884,
+            455224,
+            455472,
+            455556,
+            450708
+          ]
+        },
+        {
+          "name": "free_before_kib",
+          "value": 455472,
+          "unit": "KiB",
+          "direction": "informational",
+          "samples": [
+            447988,
+            455588,
+            455472,
+            455556,
+            450708
+          ]
+        },
+        {
+          "name": "free_drop_kib",
+          "value": 0,
+          "unit": "KiB",
+          "direction": "lower_is_better",
+          "samples": [
+            104,
+            364,
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "name": "made_after",
+          "value": 0,
+          "unit": "B",
+          "direction": "lower_is_better",
+          "samples": [
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "name": "made_before",
+          "value": 0,
+          "unit": "B",
+          "direction": "lower_is_better",
+          "samples": [
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "name": "make_ns",
+          "value": 0,
+          "unit": "ns",
+          "direction": "lower_is_better",
+          "samples": [
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "dax-disk-sparse",
+      "name": "64g-write",
+      "parameters": {
+        "window_gib": 64,
+        "samples": 5
+      },
+      "metrics": [
+        {
+          "name": "boot_kernel_ns",
+          "value": 223202000,
+          "unit": "ns",
+          "direction": "lower_is_better",
+          "samples": [
+            219672000,
+            223202000,
+            241709000,
+            235646000,
+            209061000
+          ]
+        },
+        {
+          "name": "elapsed_ns",
+          "value": 15438178,
+          "unit": "ns",
+          "direction": "lower_is_better",
+          "samples": [
+            19984835,
+            14006462,
+            14652795,
+            23641685,
+            15438178
+          ]
+        },
+        {
+          "name": "flush_ns",
+          "value": 473779,
+          "unit": "ns",
+          "direction": "lower_is_better",
+          "samples": [
+            497402,
+            356739,
+            473779,
+            431429,
+            533731
+          ]
+        },
+        {
+          "name": "flushes",
+          "value": 1,
+          "unit": "count",
+          "direction": "informational",
+          "samples": [
+            1,
+            1,
+            1,
+            1,
+            1
+          ]
+        },
+        {
+          "name": "free_after_kib",
+          "value": 453740,
+          "unit": "KiB",
+          "direction": "informational",
+          "samples": [
+            454560,
+            449076,
+            453740,
+            451532,
+            453756
+          ]
+        },
+        {
+          "name": "free_before_kib",
+          "value": 453740,
+          "unit": "KiB",
+          "direction": "informational",
+          "samples": [
+            454716,
+            449076,
+            453740,
+            451532,
+            453756
+          ]
+        },
+        {
+          "name": "free_drop_kib",
+          "value": 0,
+          "unit": "KiB",
+          "direction": "lower_is_better",
+          "samples": [
+            156,
+            0,
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "name": "made_after",
+          "value": 0,
+          "unit": "B",
+          "direction": "lower_is_better",
+          "samples": [
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "name": "made_before",
+          "value": 0,
+          "unit": "B",
+          "direction": "lower_is_better",
+          "samples": [
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "name": "make_ns",
+          "value": 0,
+          "unit": "ns",
+          "direction": "lower_is_better",
+          "samples": [
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "dax-disk-sparse",
+      "name": "64g-read",
+      "parameters": {
+        "window_gib": 64,
+        "samples": 5
+      },
+      "metrics": [
+        {
+          "name": "boot_kernel_ns",
+          "value": 202451000,
+          "unit": "ns",
+          "direction": "lower_is_better",
+          "samples": [
+            216336000,
+            203440000,
+            201514000,
+            199162000,
+            202451000
+          ]
+        },
+        {
+          "name": "elapsed_ns",
+          "value": 16514426,
+          "unit": "ns",
+          "direction": "lower_is_better",
+          "samples": [
+            16514426,
+            14647214,
+            16299352,
+            18320774,
+            17332270
+          ]
+        },
+        {
+          "name": "flush_ns",
+          "value": 0,
+          "unit": "ns",
+          "direction": "lower_is_better",
+          "samples": [
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "name": "flushes",
+          "value": 0,
+          "unit": "count",
+          "direction": "informational",
+          "samples": [
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "name": "free_after_kib",
+          "value": 452200,
+          "unit": "KiB",
+          "direction": "informational",
+          "samples": [
+            441568,
+            453980,
+            452200,
+            448664,
+            454536
+          ]
+        },
+        {
+          "name": "free_before_kib",
+          "value": 452200,
+          "unit": "KiB",
+          "direction": "informational",
+          "samples": [
+            441568,
+            454084,
+            452200,
+            448664,
+            454692
+          ]
+        },
+        {
+          "name": "free_drop_kib",
+          "value": 0,
+          "unit": "KiB",
+          "direction": "lower_is_better",
+          "samples": [
+            0,
+            104,
+            0,
+            0,
+            156
+          ]
+        },
+        {
+          "name": "made_after",
+          "value": 0,
+          "unit": "B",
+          "direction": "lower_is_better",
+          "samples": [
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "name": "made_before",
+          "value": 0,
+          "unit": "B",
+          "direction": "lower_is_better",
+          "samples": [
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "name": "make_ns",
+          "value": 0,
+          "unit": "ns",
+          "direction": "lower_is_better",
+          "samples": [
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "dax-disk-sparse",
+      "name": "256g-write",
+      "parameters": {
+        "window_gib": 256,
+        "samples": 5
+      },
+      "metrics": [
+        {
+          "name": "boot_kernel_ns",
+          "value": 208356000,
+          "unit": "ns",
+          "direction": "lower_is_better",
+          "samples": [
+            201895000,
+            212427000,
+            208356000,
+            210736000,
+            187304000
+          ]
+        },
+        {
+          "name": "elapsed_ns",
+          "value": 46430289,
+          "unit": "ns",
+          "direction": "lower_is_better",
+          "samples": [
+            14236112,
+            46430289,
+            53338246,
+            45889835,
+            66239004
+          ]
+        },
+        {
+          "name": "flush_ns",
+          "value": 485601,
+          "unit": "ns",
+          "direction": "lower_is_better",
+          "samples": [
+            475171,
+            470923,
+            564409,
+            492063,
+            485601
+          ]
+        },
+        {
+          "name": "flushes",
+          "value": 1,
+          "unit": "count",
+          "direction": "informational",
+          "samples": [
+            1,
+            1,
+            1,
+            1,
+            1
+          ]
+        },
+        {
+          "name": "free_after_kib",
+          "value": 447408,
+          "unit": "KiB",
+          "direction": "informational",
+          "samples": [
+            447408,
+            442056,
+            447480,
+            441992,
+            448072
+          ]
+        },
+        {
+          "name": "free_before_kib",
+          "value": 447408,
+          "unit": "KiB",
+          "direction": "informational",
+          "samples": [
+            447408,
+            442108,
+            447480,
+            441992,
+            448072
+          ]
+        },
+        {
+          "name": "free_drop_kib",
+          "value": 0,
+          "unit": "KiB",
+          "direction": "lower_is_better",
+          "samples": [
+            0,
+            52,
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "name": "made_after",
+          "value": 0,
+          "unit": "B",
+          "direction": "lower_is_better",
+          "samples": [
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "name": "made_before",
+          "value": 0,
+          "unit": "B",
+          "direction": "lower_is_better",
+          "samples": [
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "name": "make_ns",
+          "value": 0,
+          "unit": "ns",
+          "direction": "lower_is_better",
+          "samples": [
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "dax-disk-sparse",
+      "name": "256g-read",
+      "parameters": {
+        "window_gib": 256,
+        "samples": 5
+      },
+      "metrics": [
+        {
+          "name": "boot_kernel_ns",
+          "value": 204011000,
+          "unit": "ns",
+          "direction": "lower_is_better",
+          "samples": [
+            204240000,
+            210922000,
+            190437000,
+            191799000,
+            204011000
+          ]
+        },
+        {
+          "name": "elapsed_ns",
+          "value": 14337432,
+          "unit": "ns",
+          "direction": "lower_is_better",
+          "samples": [
+            14417312,
+            14337432,
+            13741755,
+            13898489,
+            14711454
+          ]
+        },
+        {
+          "name": "flush_ns",
+          "value": 0,
+          "unit": "ns",
+          "direction": "lower_is_better",
+          "samples": [
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "name": "flushes",
+          "value": 0,
+          "unit": "count",
+          "direction": "informational",
+          "samples": [
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "name": "free_after_kib",
+          "value": 447012,
+          "unit": "KiB",
+          "direction": "informational",
+          "samples": [
+            445040,
+            447760,
+            448268,
+            441308,
+            447012
+          ]
+        },
+        {
+          "name": "free_before_kib",
+          "value": 447012,
+          "unit": "KiB",
+          "direction": "informational",
+          "samples": [
+            445040,
+            447760,
+            448268,
+            441308,
+            447012
+          ]
+        },
+        {
+          "name": "free_drop_kib",
+          "value": 0,
+          "unit": "KiB",
+          "direction": "lower_is_better",
+          "samples": [
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "name": "made_after",
+          "value": 0,
+          "unit": "B",
+          "direction": "lower_is_better",
+          "samples": [
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "name": "made_before",
+          "value": 0,
+          "unit": "B",
+          "direction": "lower_is_better",
+          "samples": [
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "name": "make_ns",
+          "value": 0,
+          "unit": "ns",
+          "direction": "lower_is_better",
+          "samples": [
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "guest-bench",
+      "name": "pgbench-xfs-dax-disk",
+      "parameters": {
+        "iterations": 5
+      },
+      "metrics": [
+        {
+          "name": "pgbench.tps",
+          "value": 3898.725624,
+          "unit": "ops/s",
+          "direction": "higher_is_better",
+          "samples": [
+            4154.737787,
+            3929.021606,
+            3866.788304,
+            3874.906969,
+            3898.725624
+          ]
+        }
+      ]
+    }
+  ],
+  "notes": "Each metric is the median of its samples, one a repeat (dax-disk-sparse: a write VM and a read VM each; guest-bench: pgbench's runs). Cases as profiles/nightly.json has them, run by scripts/test-e2e.sh from a worktree of the commit, on CI's artifacts, unjailed, results on a RAM-backed loop XFS, under hotbed --bench."
+}

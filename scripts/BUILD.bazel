@@ -12,6 +12,8 @@ exports_files([
     "build-guest-kernel.sh",
     "check-tla.sh",
     "subsystem-verification",
+    "test-host-mm.sh",
+    "lib/guest-kernel-release.sh",
     "lib/user-cache.sh",
     "bpftrace/cladefs-latency.bt",
 ])
@@ -28,4 +30,19 @@ sh_test(
     name = "check_alerts_test",
     srcs = ["check-alerts.sh"],
     tags = ["manual"],
+)
+
+sh_test(
+    name = "host_mm_kselftests",
+    srcs = ["test-host-mm.sh"],
+    data = [
+        "lib/guest-kernel-release.sh",
+        "lib/user-cache.sh",
+    ],
+    tags = [
+        "host-mm",
+        "local",
+        "manual",
+    ],
+    target_compatible_with = ["@platforms//os:linux"],
 )

@@ -107,29 +107,34 @@ pub(super) const DEFAULT_PART_CACHE_BYTES: u64 = u64::MAX;
 
 /// Opens `daemon`'s part cache explicitly over `dirs` with aggregate `capacity` (used by TOML
 /// `boot_with_config` via `DiskPool` or explicit `[disk].part_cache_dirs`).
-pub(super) fn open_part_cache_with(
+pub(super) async fn open_part_cache_with(
     daemon: &Daemon,
     dirs: &[PathBuf],
     capacity: u64,
     cross_device: bool,
 ) -> Result<Option<Arc<Cache>>, String> {
-    let mut opened = daemon.part_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(cache) = &*opened {
-        return Ok(cache.clone());
-    }
-    if dirs.is_empty() {
-        return Ok(opened.insert(None).clone());
-    }
-    let cache = local_cell::upload::blocking(|| {
-        if cross_device {
-            Cache::open_all_on_cross_device(daemon.host.bucket_host(), dirs, capacity)
-        } else {
-            Cache::open_all_on(daemon.host.bucket_host(), dirs, capacity)
+    {
+        let mut opened =
+            daemon.part_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cache) = &*opened {
+            return Ok(cache.clone());
         }
-    })
+        if dirs.is_empty() {
+            return Ok(opened.insert(None).clone());
+        }
+    }
+    let cache = if cross_device {
+        Cache::open_all_on_cross_device(daemon.host.bucket_host(), dirs, capacity).await
+    } else {
+        Cache::open_all_on(daemon.host.bucket_host(), dirs, capacity).await
+    }
     .map_err(|err| {
         let shown = dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(":");
         format!("part cache ({shown}): {err}")
     })?;
+    let mut opened = daemon.part_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(existing) = &*opened {
+        return Ok(existing.clone());
+    }
     Ok(opened.insert(Some(Arc::new(cache))).clone())
 }

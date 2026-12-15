@@ -5,6 +5,7 @@
 use crate::client::{CellClient, Opening};
 use crate::server::{default_tenant, serve_connection};
 use bucket_cell::cell::Kind;
+#[cfg(target_os = "linux")]
 use cladefs_core::pages::page_size;
 use cladefs_core::{Errno, ExtentId, OpenCell, VolatileSlice, VolatileSliceMut};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -844,6 +845,9 @@ mod transient;
 mod stream;
 
 #[cfg(all(target_os = "linux", not(madsim)))]
+mod f_disk;
+
+#[cfg(all(target_os = "linux", not(madsim)))]
 mod surfaces;
 
 mod vsock;
@@ -903,7 +907,8 @@ fn named_reader_exports_share_one_cut_and_reject_new_opens() {
     use crate::export::{self, Backend, Counters, Export, Protocol, Spec};
     use std::sync::{Arc, Mutex, Weak};
     type Reader = cladefs_core::read_only::VersionReader;
-    struct BackendState(Mutex<Vec<Weak<Reader>>>);
+    #[derive(Default)]
+    struct BackendState(Mutex<Vec<Weak<Reader>>>, Mutex<Vec<cladefs_wire::CellClient>>);
     struct Server(
         Counters,
         Arc<block_device::BlockDevice>,
@@ -935,6 +940,13 @@ fn named_reader_exports_share_one_cut_and_reject_new_opens() {
                 block_device::Options { max_extent_blocks: 512 },
             )
             .unwrap();
+            // Keep a second client open past `export::stop` to verify scoped socket teardown
+            // disconnects and drains lingering connections before releasing the version reader.
+            let lingering = cladefs_wire::DaemonConnection::connect(&socket)
+                .unwrap()
+                .open_cell(spec.key.0)
+                .unwrap();
+            self.1.lock().unwrap().push(lingering);
             Ok(Box::new(Server(Counters::default(), blocks, socket, spec.key.0)))
         }
     }
@@ -982,7 +994,7 @@ fn named_reader_exports_share_one_cut_and_reject_new_opens() {
         host_fs::create_dir_all(shard).unwrap();
     }
     daemon.configure_part_cache(&shards, crate::storage::DEFAULT_PART_CACHE_BYTES).unwrap();
-    let backend = Arc::new(BackendState(Mutex::default()));
+    let backend = Arc::new(BackendState::default());
     daemon.exports.use_backend(backend.clone());
     let path = root.join("image");
     let (client, served) = connect(&path, 1 << 24);
@@ -1036,6 +1048,77 @@ fn named_reader_exports_share_one_cut_and_reject_new_opens() {
             export::stop(daemon, key, false).await.unwrap();
         }
         assert!(backend.0.lock().unwrap().iter().all(|r| r.upgrade().is_none()));
+    });
+    for client in backend.1.lock().unwrap().iter() {
+        assert!(client.info().is_err());
+    }
+}
+
+/// Board 17375: an export that fails by itself (its helper exits, its guest stops answering) is
+/// torn down at once, with no `Serve*` or `Stop*` asked for: its slot goes, from the count as
+/// from `List*Exports`, and its VM socket and version pin are released. The next `Serve*` starts
+/// it afresh.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_export_releases_its_slot_socket_and_version() {
+    use crate::export::{self, Protocol, testing::Failing};
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+    host();
+    let daemon = crate::Daemon::process();
+    let dir = tempfile::tempdir().unwrap();
+    let root = host_fs::canonicalize(dir.path()).unwrap();
+    let cache = root.join("cache");
+    host_fs::create_dir_all(&cache).unwrap();
+    daemon.configure_part_cache(&[cache], crate::storage::DEFAULT_PART_CACHE_BYTES).unwrap();
+    let path = root.join("image");
+    let (client, served) = connect(&path, 1 << 24);
+    let cell = cladefs_core::CellId { tenant: 0, id: client.cell() };
+    drop(client);
+    served.join().unwrap();
+    let backend = Arc::new(Failing::default());
+    daemon.exports.use_backend(backend.clone());
+    control(async {
+        let version = crate::cells::make_version(daemon, path.clone(), None).await.unwrap();
+        let key = (cell, version, Protocol::NineP);
+        let listen = || Some("127.0.0.1:0".to_owned());
+        let listed = || export::list(daemon, Protocol::NineP).iter().any(|e| e.key == key);
+        let gone = |path: std::path::PathBuf| async move {
+            !host_fs::blocking_async(move || host_fs::exists(&path)).await.unwrap()
+        };
+        // Once found by the accept loop's health check alone, then by `List*Exports` first, which
+        // stops that loop before its next check: each must reap the slot itself.
+        for (round, list_first) in [false, true].into_iter().enumerate() {
+            backend.fail.store(false, Ordering::Release);
+            export::serve(daemon, key, true, listen()).await.unwrap();
+            assert!(listed() && daemon.exports.holds(key));
+            backend.fail.store(true, Ordering::Release);
+            if list_first {
+                assert!(!listed());
+            }
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                while daemon.exports.holds(key) {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("round {round}: the failed export's slot is not reaped"));
+            assert!(!listed());
+            let socket = backend.sockets.lock().unwrap()[round].clone();
+            assert!(gone(socket.clone()).await, "{} left behind", socket.display());
+            assert!(
+                gone(socket.parent().unwrap().into()).await,
+                "its runtime directory left behind"
+            );
+            let version = backend.versions.lock().unwrap()[round].clone();
+            assert!(version.upgrade().is_none(), "round {round}: version still pinned");
+        }
+
+        backend.fail.store(false, Ordering::Release);
+        export::serve(daemon, key, true, listen()).await.unwrap();
+        assert!(listed());
+        export::stop(daemon, key, false).await.unwrap();
+        assert!(!daemon.exports.holds(key));
     });
 }
 
@@ -1184,6 +1267,56 @@ fn named_reader_protects_an_adopted_fork_after_publication_fails() {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// Board 17483: what the control API asks of a cell held for a process it is served to, the
+/// memory cell a VM's memory backend serves, waits for its server to let it go once that process
+/// is gone, as for a connection whose VM process hung up, rather than being refused `EBUSY` for a
+/// writer whose VM process the daemon has yet to see gone: the nightly's live migrations deleted
+/// the source's memory cell right after killing its VM process, and were refused, on three nights.
+#[test]
+fn a_cell_served_to_a_process_gone_is_waited_for() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    struct Process(Arc<AtomicBool>);
+    impl crate::embedded::ServedTo for Process {
+        fn gone(&self) -> bool {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+    host();
+    let daemon = crate::Daemon::process();
+    let dir = tempfile::tempdir().unwrap();
+    let root = host_fs::canonicalize(dir.path()).unwrap();
+    let path = root.join("memory");
+    let (client, served) = connect(&path, 1 << 24);
+    drop(client);
+    served.join().unwrap();
+    let arena = default_tenant().unwrap().memory_arena().clone();
+    let embedded = control(crate::embedded::embed_at(daemon, &path, arena)).unwrap();
+    let gone = Arc::new(AtomicBool::new(false));
+    embedded.serve_to(Arc::new(Process(gone.clone())));
+    // Its process there: refused at once, as a VM process's live connection's cell is.
+    assert_eq!(control(crate::cells::delete(daemon, path.clone())), Err(Errno::EBUSY));
+    // Its process gone, its server yet to see so: waited for, ...
+    gone.store(true, Ordering::SeqCst);
+    let deleting = std::thread::spawn({
+        let path = path.clone();
+        move || control(crate::cells::delete(daemon, path))
+    });
+    let key = crate::cells::cell_dir_key(&path);
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    while !daemon.table.is_waited_for(&key) {
+        assert!(!deleting.is_finished(), "{:?}", deleting.join());
+        assert!(std::time::Instant::now() < until, "the delete never waited for the cell");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!deleting.is_finished(), "{:?}", deleting.join());
+    // ... and deleted once its server lets it go.
+    drop(embedded);
+    deleting.join().unwrap().unwrap();
+    assert!(!host_fs::exists(&path).unwrap());
 }
 
 #[cfg(all(target_os = "linux", not(madsim)))]

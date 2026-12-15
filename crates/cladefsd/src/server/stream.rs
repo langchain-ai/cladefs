@@ -2183,6 +2183,25 @@ impl Connection {
         window.commit(device, open_cell).await
     }
 
+    /// Verifies that every live private page in this connection's attached `F_DISK` DAX window
+    /// matches its committed `BlockDevice` state byte-for-byte.
+    #[cfg(all(target_os = "linux", not(madsim)))]
+    pub(crate) async fn verify_disk_dax(
+        &self,
+        allow_mismatch: bool,
+    ) -> Result<crate::memory_backend::DaxVerifyReport, Errno> {
+        let open_cell = self.cell().ok_or(Errno::EBADF)?.clone();
+        let res = if self.is_disk() {
+            let (window, _) = self.window()?;
+            let device = self.stream_window.get().ok_or(Errno::EINVAL)?;
+            window.verify_disk_dax(device, open_cell.clone(), allow_mismatch).await
+        } else {
+            Err(Errno::EINVAL)
+        };
+        cladefs_core::open_cell::release(open_cell).await;
+        res
+    }
+
     /// Commits its guest's disk with guest-reported dirty byte runs
     /// ([`crate::memory_backend::Window::commit_dirty`] / `commit_dirty_sync`).
     #[cfg(target_os = "linux")]

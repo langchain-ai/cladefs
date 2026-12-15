@@ -1,5 +1,5 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "id": "2026-12-12-version-reader-before",
   "recorded_at": "2026-12-12T15:25:33Z",
   "kind": "microbench",

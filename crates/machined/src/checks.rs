@@ -60,6 +60,58 @@ pub(crate) const MAX_DAX_WINDOW: u64 = 512 << 30;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 const DEFAULT_ROOT_DAX_WINDOW: u64 = 64 << 30;
 
+/// The guest kernel's memory section (`PA_SECTION_SHIFT` 27, on x86_64 and on arm64 with 4 KiB
+/// pages): `virtio_extent` keeps one `struct dev_pagemap` for each section a window spans.
+const GUEST_SECTION: u64 = 128 << 20;
+/// An upper bound on the guest kernel's `sizeof(struct dev_pagemap)`: about 150 bytes in the
+/// microvm build (`CONFIG_DEBUG_LOCK_ALLOC` off), which a debug build's lock maps grow.
+const GUEST_PGMAP_BYTES: u64 = 256;
+/// The least guest RAM left beside what `virtio_extent` pins for its windows (see
+/// [`guest_ram_holds_windows`]).
+const GUEST_BASE_RAM: u64 = 64 << 20;
+
+/// Guest RAM the guest's `virtio_extent` driver pins, unreclaimable, as it probes a disk whose DAX
+/// window is `window` bytes (board 17376): the disk's dirty-page bitmap (a bit a page) and its
+/// summary (a bit a bitmap word; `vext_disk_add`, `disk.c`), and the window's `dev_pagemap`s (one
+/// a section it spans) and their bitmap (`vext_map_window_dax`, `window.c`). Each is rounded up
+/// to whole pages, as `kvcalloc` gives them; a window not aligned to a section spans one more.
+/// `window` is at most [`MAX_DAX_WINDOW`], so nothing here overflows.
+fn guest_window_ram(window: u64) -> u64 {
+    let pages = |bytes: u64| bytes.next_multiple_of(PAGE);
+    let words = window.div_ceil(PAGE).div_ceil(u64::BITS.into());
+    let dirty_pages = pages(words * 8);
+    let dirty_words = pages(words.div_ceil(u64::BITS.into()) * 8);
+    let sections = window.div_ceil(GUEST_SECTION) + 1;
+    let pgmaps = pages(sections * GUEST_PGMAP_BYTES);
+    let made_parts = pages(sections.div_ceil(u64::BITS.into()) * 8);
+    dirty_pages + dirty_words + pgmaps + made_parts
+}
+
+/// Refuses guest RAM of `memory` bytes that can't hold what the guest's `virtio_extent` driver
+/// pins for DAX windows of `windows` bytes (board 17376: a 10 TiB window pins ~345 MiB, so a
+/// default 256 MiB guest panicked at probe with no root). The rest of the guest, its kernel, init
+/// and the memmap made as it reaches the windows' sections (which grows with the windows too),
+/// gets at least as much again, and never less than [`GUEST_BASE_RAM`].
+pub(crate) fn guest_ram_holds_windows(
+    memory: u64,
+    windows: impl IntoIterator<Item = u64>,
+) -> Result<(), Status> {
+    let (total, pinned) = windows
+        .into_iter()
+        .fold((0u64, 0u64), |(total, pinned), w| (total + w, pinned + guest_window_ram(w)));
+    let required = pinned + pinned.max(GUEST_BASE_RAM);
+    if memory < required {
+        return Err(invalid(format!(
+            "memory_bytes {memory}: {total} bytes of DAX windows need at least {required} bytes \
+             ({} MiB) of guest RAM: the guest's virtio_extent driver pins {pinned} bytes as it \
+             probes them, and the rest of the guest needs at least as much again, and at least \
+             {GUEST_BASE_RAM}",
+            required.div_ceil(1 << 20)
+        )));
+    }
+    Ok(())
+}
+
 fn invalid(message: impl Into<String>) -> Status {
     Status::invalid_argument(message)
 }
@@ -712,6 +764,7 @@ mod platform {
         };
         let network = spec.network.as_ref().map(network).transpose()?;
         let extent_stores = extent_stores(spec)?;
+        guest_ram_holds_windows(memory, extent_stores.iter().filter_map(|s| s.dax_window_size))?;
         vsock_ports(&spec.vsock_listen_ports)?;
         labels(&spec.labels)?;
         nested_virtualization(spec.nested_virtualization)?;
@@ -975,6 +1028,14 @@ mod platform {
                 dax_window_bytes: dax,
             });
         }
+        // A window left unset is sized from its cell's capacity as the machine starts: it counts
+        // as the least it can be here, and Vm::start checks again with its size.
+        guest_ram_holds_windows(
+            memory,
+            std::iter::once(root_dax_window_bytes)
+                .chain(extra_disks.iter().map(|d| d.dax_window_bytes))
+                .map(|window| window.unwrap_or(DAX_ALIGN)),
+        )?;
         vsock_ports(&spec.vsock_listen_ports)?;
         labels(&spec.labels)?;
         if spec.nested_virtualization {
@@ -1053,6 +1114,8 @@ mod platform {
         let mut spec = proto::MachineSpec {
             boot: Some(proto::Boot { kernel: "kernel".into(), ..Default::default() }),
             root: Some(proto::Cell { tenant: 1, cell: 1 }),
+            // What the guest's driver pins for 15.5 TiB of windows needs about 1.1 GiB.
+            memory_bytes: 2 << 30,
             root_dax_window_bytes: 10 << 40,
             extra_disks: vec![proto::ExtraDisk {
                 cell: Some(proto::Cell { tenant: 1, cell: 2 }),
@@ -1072,6 +1135,45 @@ mod platform {
                 tonic::Code::InvalidArgument
             );
         }
+    }
+
+    // Board 17376: the guest's virtio_extent driver pins guest RAM for each window as it probes
+    // (~345 MiB at 10 TiB), so a guest whose RAM can't hold that panics with no root.
+    #[cfg(all(test, target_arch = "x86_64"))]
+    #[test]
+    fn guest_ram_holds_what_its_windows_pin() {
+        let images = tempfile::tempdir().unwrap();
+        std::fs::write(images.path().join("kernel"), []).unwrap();
+        let spec = |memory_bytes: u64, root: u64, extra: u64| proto::MachineSpec {
+            boot: Some(proto::Boot { kernel: "kernel".into(), ..Default::default() }),
+            root: Some(proto::Cell { tenant: 1, cell: 1 }),
+            memory_bytes,
+            root_dax_window_bytes: root,
+            extra_disks: vec![proto::ExtraDisk {
+                cell: Some(proto::Cell { tenant: 1, cell: 2 }),
+                tag: "data".into(),
+                dax_window_bytes: extra,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let code = |spec: &proto::MachineSpec| plan(images.path(), spec).err().map(|e| e.code());
+        let refused = Some(tonic::Code::InvalidArgument);
+        const TIB: u64 = 1 << 40;
+        // The default 256 MiB guest: one window or two adding up to too much, the largest one.
+        assert_eq!(code(&spec(0, 10 * TIB, 0)), refused);
+        assert_eq!(code(&spec(0, 0, 10 * TIB)), refused);
+        assert_eq!(code(&spec(0, 2 * TIB, 2 * TIB)), refused);
+        assert_eq!(code(&spec(0, MAX_DAX_WINDOW, 0)), refused);
+        assert_eq!(code(&spec(256 << 20, 10 * TIB, 0)), refused);
+        // ... still holds 3.5 TiB, the most a portable CPU template addresses.
+        assert_eq!(code(&spec(0, 3 * TIB + (512 << 30), 0)), None);
+        // A small guest with a small disk is not refused; nor one sized for its windows.
+        assert_eq!(code(&spec(128 << 20, 64 << 30, 0)), None);
+        assert_eq!(code(&spec(1 << 30, 10 * TIB, 0)), None);
+        assert_eq!(code(&spec(2 << 30, 10 * TIB, MAX_DAX_WINDOW - 10 * TIB)), None);
+        // Every window counts, whichever disk it is on.
+        assert_eq!(code(&spec(1 << 30, 10 * TIB, MAX_DAX_WINDOW - 10 * TIB)), refused);
     }
 }
 

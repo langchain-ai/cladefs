@@ -22,6 +22,7 @@ pub(super) use macos::Peer;
 #[cfg(target_os = "linux")]
 mod linux {
     use super::getsockopt;
+    // VM memory backend opens Linux /proc/<pid>/mem and pagemap outside the simulation.
     use std::fs::{File, OpenOptions};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::fs::FileExt;
@@ -140,6 +141,12 @@ mod linux {
                 return true;
             }
             matches!(self.check(), Err(err) if err.raw_os_error() == Some(libc::ESRCH))
+        }
+
+        /// cladefs: whether it has exited, as [`Peer::has_exited`] says, without taking anything
+        /// another thread's [`Peer::exited`] waits on: a pidfd's poll takes nothing (board 17483).
+        pub fn gone(&self) -> bool {
+            self.has_exited()
         }
 
         /// Waits asynchronously until the peer process has exited (its `pidfd` becomes readable),
@@ -384,6 +391,20 @@ mod macos {
                 return true;
             }
             false
+        }
+
+        /// cladefs: whether it has exited, without taking its kqueue's one exit event, which
+        /// [`Peer::exited`]'s waiter would then never see (board 17483, hotbed review 1152): what
+        /// [`Peer::has_exited`] took already, or no process of its PID left. A process exited but
+        /// unreaped, or its PID taken again, reads as here: as a VM process its memory backend
+        /// has yet to see gone.
+        pub fn gone(&self) -> bool {
+            if self.exited.load(Ordering::Acquire) {
+                return true;
+            }
+            // SAFETY: Signal 0 checks for the process, sending nothing.
+            let ret = unsafe { libc::kill(self.pid, 0) };
+            ret != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
         }
 
         pub async fn exited(&self) -> std::io::Result<()> {

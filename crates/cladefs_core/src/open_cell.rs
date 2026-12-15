@@ -1337,6 +1337,12 @@ impl OpenCell {
         self.local.dir().footprint().charged()
     }
 
+    /// Lets disk metrics sample the current allotment without keeping the cell
+    /// or its footprint alive across detach.
+    pub fn disk_footprint(&self) -> std::sync::Weak<local_cell::footprint::Footprint> {
+        Arc::downgrade(self.local.dir().footprint())
+    }
+
     /// cladefs: grants the cell's guest `ceiling` bytes to hold, as `INFO`'s `used` counts them:
     /// its writes within it are never refused for room after (doc-4's `RESERVE`, board 14982).
     /// `ENOSPC` if the cell's disk, or its tenant's limits, have no room for it, the grant as it

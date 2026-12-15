@@ -48,7 +48,7 @@ struct Ran {
 #[derive(Clone, Debug, PartialEq)]
 struct KernelReport {
     console: String,
-    report: String,
+    report: test_cases::vm::Report,
 }
 
 /// cladefs: the first report of each kernel of a test's VMs that complained, on their consoles in
@@ -70,7 +70,7 @@ fn first_kernel_reports(dir: &Path) -> Vec<KernelReport> {
         })
         .collect();
     for KernelReport { console, report } in &reports {
-        eprintln!("the first kernel report on {console}:\n{report}");
+        eprintln!("the first kernel report on {console}, {}:\n{}", report.title, report.text);
     }
     reports
 }
@@ -679,7 +679,11 @@ fn write_github_summary(
         for KernelReport { console, report } in
             result.ran.iter().flat_map(|ran| &ran.kernel_reports)
         {
-            writeln!(file, "**The first kernel report on {console}:**\n```\n{report}```\n---\n")?;
+            writeln!(
+                file,
+                "**The first kernel report on {console}, `{}`:**\n```\n{}```\n---\n",
+                report.title, report.text
+            )?;
         }
 
         if let TestOutcome::Report(report) = &result.outcome {
@@ -743,7 +747,13 @@ fn outcome_json(result: &TestResult, run: &serde_json::Value, repeat: u32) -> se
     knobs.extend(ran.into_iter().flat_map(|ran| ran.chosen.clone()));
     let kernel_reports: Vec<serde_json::Value> = (ran.into_iter())
         .flat_map(|ran| &ran.kernel_reports)
-        .map(|each| serde_json::json!({ "console": each.console, "report": each.report }))
+        .map(|each| {
+            serde_json::json!({
+                "console": each.console,
+                "title": each.report.title,
+                "report": each.report.text,
+            })
+        })
         .collect();
     serde_json::json!({
         "case": result.name,
@@ -1135,7 +1145,10 @@ mod tests {
             said: None,
             kernel_reports: vec![KernelReport {
                 console: "console.txt".to_owned(),
-                report: "[ 2.0] Oops: invalid opcode: 0000 [#1] SMP NOPTI\n".to_owned(),
+                report: test_cases::vm::Report {
+                    title: "Oops: invalid opcode: 0000 [#1] SMP NOPTI".to_owned(),
+                    text: "[ 2.0] Oops: invalid opcode: 0000 [#1] SMP NOPTI\n".to_owned(),
+                },
             }],
         };
         let result = TestResult {
@@ -1165,6 +1178,7 @@ mod tests {
                 "failed_checks": ["sparse"],
                 "kernel_reports": [{
                     "console": "console.txt",
+                    "title": "Oops: invalid opcode: 0000 [#1] SMP NOPTI",
                     "report": "[ 2.0] Oops: invalid opcode: 0000 [#1] SMP NOPTI\n",
                 }],
                 "took_secs": 41.5,
@@ -1202,9 +1216,19 @@ mod tests {
             [
                 KernelReport {
                     console: "console.txt".to_owned(),
-                    report: format!("[ 1.0] booting\n{oops}")
+                    report: test_cases::vm::Report {
+                        title: "Oops: invalid opcode: 0000 [#1] SMP NOPTI".to_owned(),
+                        text: format!("[ 1.0] booting\n{oops}"),
+                    },
                 },
-                KernelReport { console: "fork.console.txt".to_owned(), report: lockup.to_owned() },
+                KernelReport {
+                    console: "fork.console.txt".to_owned(),
+                    report: test_cases::vm::Report {
+                        title: "watchdog: BUG: soft lockup - CPU#1 stuck for 22s! [dockerd:9]"
+                            .to_owned(),
+                        text: lockup.to_owned(),
+                    },
+                },
             ]
         );
     }

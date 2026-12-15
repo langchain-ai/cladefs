@@ -1,0 +1,240 @@
+{
+  "repo": "semistrict/cladefs",
+  "bucket": "cladefs-perf-nightly",
+  "ram_disk_gib": 12,
+  "groups": [
+    {
+      "cases": [
+        "dax-disk-profile-16g",
+        "dax-disk-profile-64g",
+        "dax-disk-profile-256g"
+      ],
+      "repeats": 5,
+      "env": {}
+    },
+    {
+      "cases": [
+        "pgbench-xfs-dax-disk"
+      ],
+      "repeats": 1,
+      "env": {
+        "CLADEFS_PGBENCH_RUNS": "5",
+        "CLADEFS_PGBENCH_RUN_SECS": "60"
+      }
+    }
+  ],
+  "noise_runs": [
+    "2026-12-15-0950-noise-ee49ef5e5",
+    "2026-12-15-1007-noise-ee49ef5e5",
+    "2026-12-15-1023-noise-ee49ef5e5",
+    "2026-12-15-1049-noise-ee49ef5e5",
+    "2026-12-15-1104-noise-ee49ef5e5"
+  ],
+  "gates": {
+    "dax-disk-sparse/16g-read/elapsed_ns": {
+      "pct": 37.1,
+      "abs": 5610782.0,
+      "noise_pct": 18.52
+    },
+    "dax-disk-sparse/16g-read/flush_ns": {
+      "pct": null,
+      "abs": 0.0,
+      "noise_pct": null
+    },
+    "dax-disk-sparse/16g-read/free_drop_kib": {
+      "pct": null,
+      "abs": 1024,
+      "noise_pct": null
+    },
+    "dax-disk-sparse/16g-read/made_after": {
+      "pct": null,
+      "abs": 0.0,
+      "noise_pct": null
+    },
+    "dax-disk-sparse/16g-read/made_before": {
+      "pct": null,
+      "abs": 0.0,
+      "noise_pct": null
+    },
+    "dax-disk-sparse/16g-read/make_ns": {
+      "pct": null,
+      "abs": 0.0,
+      "noise_pct": null
+    },
+    "dax-disk-sparse/16g-write/free_drop_kib": {
+      "pct": null,
+      "abs": 1024,
+      "noise_pct": null
+    },
+    "dax-disk-sparse/16g-write/made_after": {
+      "pct": null,
+      "abs": 0.0,
+      "noise_pct": null
+    },
+    "dax-disk-sparse/16g-write/made_before": {
+      "pct": null,
+      "abs": 0.0,
+      "noise_pct": null
+    },
+    "dax-disk-sparse/16g-write/make_ns": {
+      "pct": null,
+      "abs": 0.0,
+      "noise_pct": null
+    },
+    "dax-disk-sparse/256g-read/boot_kernel_ns": {
+      "pct": 14.7,
+      "abs": 30446000.0,
+      "noise_pct": 7.33
+    },
+    "dax-disk-sparse/256g-read/elapsed_ns": {
+      "pct": 22.1,
+      "abs": 3164498.0,
+      "noise_pct": 11.04
+    },
+    "dax-disk-sparse/256g-read/flush_ns": {
+      "pct": null,
+      "abs": 0.0,
+      "noise_pct": null
+    },
+    "dax-disk-sparse/256g-read/free_drop_kib": {
+      "pct": null,
+      "abs": 1024,
+      "noise_pct": null
+    },
+    "dax-disk-sparse/256g-read/made_after": {
+      "pct": null,
+      "abs": 0.0,
+      "noise_pct": null
+    },
+    "dax-disk-sparse/256g-read/made_before": {
+      "pct": null,
+      "abs": 0.0,
+      "noise_pct": null
+    },
+    "dax-disk-sparse/256g-read/make_ns": {
+      "pct": null,
+      "abs": 0.0,
+      "noise_pct": null
+    },
+    "dax-disk-sparse/256g-write/boot_kernel_ns": {
+      "pct": 44.4,
+      "abs": 92436000.0,
+      "noise_pct": 22.18
+    },
+    "dax-disk-sparse/256g-write/flush_ns": {
+      "pct": 24.1,
+      "abs": 117018.0,
+      "noise_pct": 12.05
+    },
+    "dax-disk-sparse/256g-write/free_drop_kib": {
+      "pct": null,
+      "abs": 1024,
+      "noise_pct": null
+    },
+    "dax-disk-sparse/256g-write/made_after": {
+      "pct": null,
+      "abs": 0.0,
+      "noise_pct": null
+    },
+    "dax-disk-sparse/256g-write/made_before": {
+      "pct": null,
+      "abs": 0.0,
+      "noise_pct": null
+    },
+    "dax-disk-sparse/256g-write/make_ns": {
+      "pct": null,
+      "abs": 0.0,
+      "noise_pct": null
+    },
+    "dax-disk-sparse/64g-read/boot_kernel_ns": {
+      "pct": 8.5,
+      "abs": 17280000.0,
+      "noise_pct": 4.23
+    },
+    "dax-disk-sparse/64g-read/elapsed_ns": {
+      "pct": 32.1,
+      "abs": 4992624.0,
+      "noise_pct": 16.01
+    },
+    "dax-disk-sparse/64g-read/flush_ns": {
+      "pct": null,
+      "abs": 0.0,
+      "noise_pct": null
+    },
+    "dax-disk-sparse/64g-read/free_drop_kib": {
+      "pct": null,
+      "abs": 1024,
+      "noise_pct": null
+    },
+    "dax-disk-sparse/64g-read/made_after": {
+      "pct": null,
+      "abs": 0.0,
+      "noise_pct": null
+    },
+    "dax-disk-sparse/64g-read/made_before": {
+      "pct": null,
+      "abs": 0.0,
+      "noise_pct": null
+    },
+    "dax-disk-sparse/64g-read/make_ns": {
+      "pct": null,
+      "abs": 0.0,
+      "noise_pct": null
+    },
+    "dax-disk-sparse/64g-write/boot_kernel_ns": {
+      "pct": 19.7,
+      "abs": 42396000.0,
+      "noise_pct": 9.81
+    },
+    "dax-disk-sparse/64g-write/flush_ns": {
+      "pct": 17.3,
+      "abs": 83736.0,
+      "noise_pct": 8.62
+    },
+    "dax-disk-sparse/64g-write/free_drop_kib": {
+      "pct": null,
+      "abs": 1024,
+      "noise_pct": null
+    },
+    "dax-disk-sparse/64g-write/made_after": {
+      "pct": null,
+      "abs": 0.0,
+      "noise_pct": null
+    },
+    "dax-disk-sparse/64g-write/made_before": {
+      "pct": null,
+      "abs": 0.0,
+      "noise_pct": null
+    },
+    "dax-disk-sparse/64g-write/make_ns": {
+      "pct": null,
+      "abs": 0.0,
+      "noise_pct": null
+    },
+    "guest-bench/pgbench-xfs-dax-disk/pgbench.tps": {
+      "pct": 4.4,
+      "abs": 170.23232800000005,
+      "noise_pct": 2.18
+    }
+  },
+  "ungated": {
+    "dax-disk-sparse/16g-read/boot_kernel_ns": {
+      "noise_pct": 26.92
+    },
+    "dax-disk-sparse/16g-write/boot_kernel_ns": {
+      "noise_pct": 49.91
+    },
+    "dax-disk-sparse/16g-write/elapsed_ns": {
+      "noise_pct": 3005.84
+    },
+    "dax-disk-sparse/16g-write/flush_ns": {
+      "noise_pct": 73.12
+    },
+    "dax-disk-sparse/256g-write/elapsed_ns": {
+      "noise_pct": 387.6
+    },
+    "dax-disk-sparse/64g-write/elapsed_ns": {
+      "noise_pct": 646.3
+    }
+  }
+}

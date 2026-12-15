@@ -21,6 +21,7 @@ not (
     (package(local_cell) & test(/^sim::/))
     | (package(cladefs_core) & test(/^bucket::write_budgets::/))
     | binary_id(local_cell::crash)
+    | binary_id(cladefs::fdisk_shadow_fuzz)
     | binary_id(cladefs::migration)
     | (binary_id(cladefs::cas) & test(=large_blob_past_48mib_streams_peer_first_and_from_bucket))
     | (package(bucket_cell) & (

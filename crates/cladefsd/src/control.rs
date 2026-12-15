@@ -1079,6 +1079,20 @@ impl ServedMemory {
             let _ = handle.join();
         }
     }
+
+    /// Waits for the `ServeMemory` serving thread to finish and returns its outcome so integration
+    /// tests can assert clean shutdown with no backend errors or unexpected connection teardowns.
+    #[cfg(all(
+        any(test, feature = "testing"),
+        any(target_os = "linux", target_os = "macos"),
+        not(madsim)
+    ))]
+    pub fn join_result(&mut self) -> Result<(), String> {
+        match self.handle.take() {
+            Some(handle) => handle.join().map_err(|_| "ServeMemory thread panicked".to_owned())?,
+            None => Ok(()),
+        }
+    }
 }
 
 /// cladefs: serves the memory cell at `cell_dir`, `tenant`'s, as the memory of the VM process that
@@ -1090,8 +1104,25 @@ async fn serve_memory_handle(
     cell_dir: &Path,
     served: MemoryServed,
 ) -> Result<ServedMemory, Errno> {
-    let MemoryServed { socket, owner: (uid, gid), connect_deadline, persist_deadline, diff_files } =
-        served;
+    let mut limits = crate::memory_backend::Limits::default();
+    if let Some(&configured) = daemon.disk_private_bytes.get() {
+        limits.disk_private_bytes = configured;
+        limits.disk_private_reclaim_on_pressure = configured > 0;
+    }
+    limits.connect = served.connect_deadline.unwrap_or(limits.connect);
+    limits.persist = served.persist_deadline.unwrap_or(limits.persist);
+    serve_memory_handle_with_limits(daemon, tenant, cell_dir, served, limits).await
+}
+
+#[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+async fn serve_memory_handle_with_limits(
+    daemon: &Arc<Daemon>,
+    tenant: u64,
+    cell_dir: &Path,
+    served: MemoryServed,
+    limits: crate::memory_backend::Limits,
+) -> Result<ServedMemory, Errno> {
+    let MemoryServed { socket, owner: (uid, gid), diff_files, .. } = served;
     let owner = match tenant {
         cladefs_core::host_cell::DEFAULT_TENANT => crate::server::default_tenant_on(daemon)?,
         _ => memory::tenant_on(daemon, tenant).ok_or(Errno::EPERM)?,
@@ -1118,13 +1149,6 @@ async fn serve_memory_handle(
         log::warn!("cladefsd: listening for a VM's memory at {}: {err}", socket.display());
         err.raw_os_error().map_or(Errno::EIO, Errno::from_raw)
     })?;
-    let mut limits = crate::memory_backend::Limits::default();
-    if let Some(&configured) = daemon.disk_private_bytes.get() {
-        limits.disk_private_bytes = configured;
-        limits.disk_private_reclaim_on_pressure = configured > 0;
-    }
-    limits.connect = connect_deadline.unwrap_or(limits.connect);
-    limits.persist = persist_deadline.unwrap_or(limits.persist);
     // It serves until the VM process goes, and says how that went.
     let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let listening = crate::memory_backend::Listening { listener, socket };
@@ -1594,6 +1618,37 @@ impl Daemon {
         serve_memory_handle(self, cell.tenant, &cell_dir, served).await
     }
 
+    /// Like [`Daemon::serve_memory_cell`], with explicit [`crate::memory_backend::Limits`] so
+    /// integration tests can exercise specific `F_DISK` private-page reclaim budgets without
+    /// mutating process-wide environment variables.
+    #[cfg(all(
+        any(test, feature = "testing"),
+        any(target_os = "linux", target_os = "macos"),
+        not(madsim)
+    ))]
+    pub async fn serve_memory_cell_with_limits(
+        self: &Arc<Self>,
+        cell: cladefs_core::CellId,
+        socket: PathBuf,
+        uid: u32,
+        gid: u32,
+        limits: crate::memory_backend::Limits,
+    ) -> Result<ServedMemory, Errno> {
+        if cell.id == 0 {
+            return Err(Errno::EINVAL);
+        }
+        let pool = Arc::clone(self.disk_pool().ok_or(Errno::ENOTSUP)?);
+        let cell_dir = cells::blocking(move || pool.find_cell(cell)?.ok_or(Errno::ENOENT)).await?;
+        let served = MemoryServed {
+            socket,
+            owner: (Some(uid), Some(gid)),
+            connect_deadline: None,
+            persist_deadline: None,
+            diff_files: Vec::new(),
+        };
+        serve_memory_handle_with_limits(self, cell.tenant, &cell_dir, served, limits).await
+    }
+
     /// Deletes the managed cell `cell` from this host (and its bucket if persistent).
     pub async fn delete_managed_cell(
         self: &Arc<Self>,
@@ -1709,21 +1764,17 @@ impl Cladefsd for Control {
                     Err(Errno::EBUSY) => return Err(status(Errno::EEXIST)),
                     Err(errno) => return Err(status(errno)),
                 };
-                let pool_check = Arc::clone(&pool);
                 let host = Arc::clone(&self.daemon.host);
-                let still_exists = cells::blocking(move || {
-                    cells::removed_if_unmade_marked_on(&host, &existing)?;
-                    if cells::entry_exists(&existing)? {
-                        return Ok(true);
-                    }
-                    pool_check.forget_cell(target_id);
-                    Ok(false)
+                let existing_unmade = existing.clone();
+                cells::blocking(move || {
+                    cells::removed_if_unmade_marked_on(&host, &existing_unmade)
                 })
                 .await
                 .map_err(status)?;
-                if still_exists {
+                if cells::entry_exists(&existing).await.map_err(status)? {
                     return Err(status(Errno::EEXIST));
                 }
+                pool.forget_cell(target_id);
             }
             // Stage explicit-ID creation before publishing the canonical `<TENANT>/<CELL>`
             // directory so a crash mid-creation never leaves an unmarked partial directory that
@@ -3163,6 +3214,43 @@ impl Cladefsd for Control {
         &self,
         _request: Request<tonic::Streaming<ServeVmCellsRequest>>,
     ) -> Result<Response<Self::ServeVmCellsStream>, Status> {
+        Err(status(Errno::ENOTSUP))
+    }
+
+    #[cfg(all(target_os = "linux", not(madsim)))]
+    async fn verify_disk_dax(
+        &self,
+        request: Request<VerifyDiskDaxRequest>,
+    ) -> Result<Response<VerifyDiskDaxResponse>, Status> {
+        let VerifyDiskDaxRequest { tenant, cell, allow_mismatch } = request.into_inner();
+        let (_, cell_dir) = self.resolve_cell(tenant, cell).await?;
+        let report =
+            cells::verify_disk_dax(&self.daemon, cell_dir, allow_mismatch).await.map_err(status)?;
+        let samples = report
+            .samples
+            .into_iter()
+            .map(|s| DaxMismatchSample {
+                disk_offset: s.disk_offset,
+                page_offset: s.page_offset,
+                differing_bytes: s.differing_bytes,
+                live_sample: s.live_sample,
+                committed_sample: s.committed_sample,
+            })
+            .collect();
+        Ok(Response::new(VerifyDiskDaxResponse {
+            disk_size: report.disk_size,
+            scanned_private_pages: report.scanned_private_pages,
+            mismatched_pages: report.mismatched_pages,
+            mismatched_bytes: report.mismatched_bytes,
+            samples,
+        }))
+    }
+
+    #[cfg(not(all(target_os = "linux", not(madsim))))]
+    async fn verify_disk_dax(
+        &self,
+        _request: Request<VerifyDiskDaxRequest>,
+    ) -> Result<Response<VerifyDiskDaxResponse>, Status> {
         Err(status(Errno::ENOTSUP))
     }
 }

@@ -263,7 +263,9 @@ type MachineSpec struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// How many vCPUs: 0 means 1. At most 254.
 	Vcpus uint32 `protobuf:"varint,1,opt,name=vcpus,proto3" json:"vcpus,omitempty"`
-	// Guest RAM in bytes, a multiple of 4096: 0 means 256 MiB.
+	// Guest RAM in bytes, a multiple of 4096: 0 means 256 MiB. It holds what the guest's
+	// virtio_extent driver pins for the DAX windows (about 35 MiB a TiB of them) twice over, and
+	// at least 64 MiB more than that: INVALID_ARGUMENT otherwise.
 	MemoryBytes uint64 `protobuf:"varint,2,opt,name=memory_bytes,json=memoryBytes,proto3" json:"memory_bytes,omitempty"`
 	// What it boots.
 	Boot *Boot `protobuf:"bytes,3,opt,name=boot,proto3" json:"boot,omitempty"`
@@ -304,7 +306,8 @@ type MachineSpec struct {
 	// uses host passthrough, which binds snapshots strictly to the source host's exact CPU model).
 	//
 	// Supported values on Linux Firecracker:
-	// - "": host passthrough (default; snapshots require identical host family/model/stepping).
+	// - "": host passthrough (default; snapshots require identical host family/model/stepping),
+	//   but for x86_64's VMX and SVM: Linux guests get no nested virtualization.
 	// - "auto": selects the recommended portable baseline for the host architecture ("x86-64-v3" on
 	//   x86_64; "armv8.0" on aarch64).
 	// - "x86-64-v3": portable x86-64-v3 custom CPU template (`PUT /cpu-config`) compatible across

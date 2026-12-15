@@ -38,6 +38,13 @@ pub(super) async fn boot_embedded(
     boot_embedded_with_vars(daemon, config, Vec::new()).await
 }
 
+/// The longest a booting daemon waits for its BUGGIFY's late start: past the 1.5 s a migration's
+/// prepares to it take to give up (`migration::PREPARE_TRIES`). Every boot may wait it, a boot
+/// started again after a failed one too, so that a try of a host whose boot fails costs up to 15 s
+/// (madsim's 1 to 10 s restart, then this): four tries fit in the minute a madsim test gives a
+/// host's control API to answer (`STARTED_WITHIN`), against six without it.
+const LATE_BOOT_HOLD: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// As [`boot_embedded`], additionally supplying per-daemon `(NAME, VALUE)` credential/option
 /// overrides (for example from `--env-file`) without mutating the process environment.
 pub(super) async fn boot_embedded_with_vars(
@@ -45,6 +52,12 @@ pub(super) async fn boot_embedded_with_vars(
     mut config: cladefs_config::Config,
     extra_vars: Vec<(String, String)>,
 ) -> anyhow::Result<()> {
+    // cladefs: BUGGIFY (board 17462): the daemon booting late, as a slow supervisor, image pull or
+    // disk mount starts one host's process after its peers', so that a peer names it, and a
+    // manager asks of it, before it serves: a migration to it answered `ENOTCONN` meanwhile.
+    if bucket_cell::buggify!(0.5) {
+        bucket_cell::buggify::hold(LATE_BOOT_HOLD).await;
+    }
     // Allow an orchestrator (e.g. systemd drop-in or `--env-file`) to inject the placement
     // fencing token via `CLADEFSD_TOKEN` when `[daemon].token` is omitted from the static TOML file.
     if config.daemon.token.is_none() {
@@ -189,16 +202,9 @@ pub(super) async fn boot_embedded_with_vars(
             pool.part_cache_dirs()
         };
         let cache_cap = config.disk.cache_cap.map_or(u64::MAX, |b| b.bytes());
-        host_fs::blocking_async(|| {
-            crate::storage::open_part_cache_with(
-                daemon,
-                &cache_dirs,
-                cache_cap,
-                separate_part_cache,
-            )
-        })
-        .await
-        .map_err(anyhow::Error::msg)?;
+        crate::storage::open_part_cache_with(daemon, &cache_dirs, cache_cap, separate_part_cache)
+            .await
+            .map_err(anyhow::Error::msg)?;
     }
 
     crate::reads::configure_on(daemon, config.telemetry.read_traces_dir.as_deref())
@@ -569,10 +575,9 @@ pub(super) async fn boot_embedded_with_vars(
             let Some(vol) = daemon.disk_wal(&disk.id).cloned() else { continue };
             let cells_dir = disk.cells_dir.clone();
             let disk_id = disk.id.clone();
-            let cells =
-                host_fs::blocking_async(move || local_cell::wal_volume::discover_cells(&cells_dir))
-                    .await
-                    .with_context(|| format!("discovering cells on disk {disk_id}"))?;
+            let cells = local_cell::wal_volume::discover_cells(&cells_dir)
+                .await
+                .with_context(|| format!("discovering cells on disk {disk_id}"))?;
             let mut upgraded = 0usize;
             for cell in &cells {
                 use bucket_cell::Bucket as _;
@@ -603,13 +608,10 @@ pub(super) async fn boot_embedded_with_vars(
                     }
                 };
                 if cell.needs_upgrade(owning_storage) {
-                    let upgrade_path = cell.path.clone();
-                    let did = host_fs::blocking_async(move || {
-                        local_cell::wal_volume::upgrade_cell_description(
-                            &upgrade_path,
-                            owning_storage,
-                        )
-                    })
+                    let did = local_cell::wal_volume::upgrade_cell_description(
+                        &cell.path,
+                        owning_storage,
+                    )
                     .await
                     .with_context(|| {
                         format!(

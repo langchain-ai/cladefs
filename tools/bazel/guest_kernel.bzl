@@ -53,7 +53,8 @@ for patch in \\
     0011-dax-a-folio-put-for-good-keeps-no-share-count.patch \\
     0014-fs-rotate-inodes-whose-page-cache-could-not-be-dropped.patch \\
     0015-fs-dont-lose-inodes-another-lru-walker-is-isolating.patch \\
-    0016-dax-ops-flush-hook.patch; do
+    0016-dax-ops-flush-hook.patch \\
+    0017-dax-flush-dirty-entries-before-layout-break-delete.patch; do
     patch -d "$src" -p1 -s < "$root/guest/linux/patches/$patch"
 done
 

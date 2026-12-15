@@ -8,6 +8,8 @@
 
 use std::net::Ipv4Addr;
 
+use super::policy::{MAX_LABEL_LEN, MAX_NAME_LEN, is_label_byte};
+
 pub(crate) const TYPE_A: u16 = 1;
 pub(crate) const CLASS_IN: u16 = 1;
 const HEADER_LEN: usize = 12;
@@ -53,14 +55,18 @@ pub(crate) enum Invalid {
 }
 
 /// Parses a query: a standard query (opcode 0) holding exactly one
-/// question, whose name is a hostname (letters, digits, `-`, `_`).
-/// Additional records (an EDNS OPT) are ignored.
+/// question, whose name is a hostname (letters, digits, `-`, `_`) within
+/// the bounds that every name the network holds keeps to
+/// ([`normalize_name`](super::policy::normalize_name)). Additional records
+/// (an EDNS OPT) are ignored.
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub(crate) fn parse_query(msg: &[u8]) -> Result<Query, Invalid> {
-    if msg.len() < HEADER_LEN {
+    let Some((header, mut rest)) = msg.split_first_chunk::<HEADER_LEN>() else {
         return Err(Invalid::Drop);
-    }
-    let id = u16::from_be_bytes([msg[0], msg[1]]);
-    let flags = u16::from_be_bytes([msg[2], msg[3]]);
+    };
+    let [id0, id1, flags0, flags1, qd0, qd1, an0, an1, ns0, ns1, _, _] = *header;
+    let id = u16::from_be_bytes([id0, id1]);
+    let flags = u16::from_be_bytes([flags0, flags1]);
     if flags & 0x8000 != 0 {
         return Err(Invalid::Drop);
     }
@@ -70,52 +76,52 @@ pub(crate) fn parse_query(msg: &[u8]) -> Result<Query, Invalid> {
     if opcode != 0 {
         return reply(Rcode::NotImp);
     }
-    let count = |i: usize| u16::from_be_bytes([msg[i], msg[i + 1]]);
-    let (qdcount, ancount, nscount) = (count(4), count(6), count(8));
-    if qdcount != 1 || ancount != 0 || nscount != 0 {
+    let count = |hi, lo| u16::from_be_bytes([hi, lo]);
+    if count(qd0, qd1) != 1 || count(an0, an1) != 0 || count(ns0, ns1) != 0 {
         return reply(Rcode::FormErr);
     }
-    let mut at = HEADER_LEN;
     let mut name = String::new();
+    let mut question = Vec::new();
     loop {
-        let Some(&len) = msg.get(at) else {
+        let Some((&len, after_len)) = rest.split_first() else {
             return reply(Rcode::FormErr);
         };
-        at += 1;
+        question.push(len);
         if len == 0 {
+            rest = after_len;
             break;
         }
         // No compression pointers (0xc0) or extended label types in a
         // question: a query has no earlier name to point to.
-        if len > 63 {
+        if usize::from(len) > MAX_LABEL_LEN {
             return reply(Rcode::FormErr);
         }
-        let Some(label) = msg.get(at..at + usize::from(len)) else {
+        let Some((label, after_label)) = after_len.split_at_checked(usize::from(len)) else {
             return reply(Rcode::FormErr);
         };
-        at += usize::from(len);
-        if !label.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_') {
+        rest = after_label;
+        if !label.iter().copied().all(is_label_byte) {
             return reply(Rcode::Refused);
         }
+        question.extend_from_slice(label);
         if !name.is_empty() {
             name.push('.');
         }
-        name.extend(label.iter().map(|b| b.to_ascii_lowercase() as char));
-        // A name is at most 255 bytes in wire format (RFC 1035, 2.3.4).
-        if at - HEADER_LEN > 255 {
+        name.extend(label.iter().map(|b| char::from(b.to_ascii_lowercase())));
+        if name.len() > MAX_NAME_LEN {
             return reply(Rcode::FormErr);
         }
     }
-    let Some(tail) = msg.get(at..at + 4) else {
+    let Some((&[type0, type1, class0, class1], _)) = rest.split_first_chunk::<4>() else {
         return reply(Rcode::FormErr);
     };
-    let qtype = u16::from_be_bytes([tail[0], tail[1]]);
-    let qclass = u16::from_be_bytes([tail[2], tail[3]]);
-    at += 4;
+    question.extend_from_slice(&[type0, type1, class0, class1]);
     if name.is_empty() {
         return reply(Rcode::Refused);
     }
-    Ok(Query { id, rd, name, qtype, qclass, question: msg[HEADER_LEN..at].to_vec() })
+    let qtype = u16::from_be_bytes([type0, type1]);
+    let qclass = u16::from_be_bytes([class0, class1]);
+    Ok(Query { id, rd, name, qtype, qclass, question })
 }
 
 fn header(id: u16, rd: bool, rcode: Rcode, qdcount: u16, ancount: u16) -> Vec<u8> {
@@ -173,4 +179,47 @@ pub(crate) fn query_bytes(id: u16, name: &str, qtype: u16) -> Vec<u8> {
     msg.extend_from_slice(&qtype.to_be_bytes());
     msg.extend_from_slice(&CLASS_IN.to_be_bytes());
     msg
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy::normalize_name;
+
+    /// A name of `len` bytes written with dots, in labels of `label` bytes
+    /// (the last one shorter), unless a dot would end it.
+    fn name_of(len: usize, label: usize) -> Option<String> {
+        let name: String = (0..len)
+            .map(|i| if i % (label + 1) == label { '.' } else { char::from(b'a' + (i % 26) as u8) })
+            .collect();
+        (!name.ends_with('.')).then_some(name)
+    }
+
+    /// Every name length up to past the limit, in labels of sizes that land
+    /// a dot on each length near it: the parser takes a name exactly when
+    /// `normalize_name` (and so every rule and host entry) does, as the same
+    /// name, refuses the rest as malformed, and its replies fit a UDP
+    /// message.
+    #[test]
+    fn names_at_the_length_limit() {
+        let mut tried = std::collections::BTreeSet::new();
+        for label in [1, 2, 3, 62, MAX_LABEL_LEN, MAX_LABEL_LEN + 1] {
+            for len in 1..=MAX_NAME_LEN + 7 {
+                let Some(name) = name_of(len, label) else { continue };
+                tried.insert(len);
+                let parsed = parse_query(&query_bytes(1, &name, TYPE_A));
+                let normalized = normalize_name(&name).ok();
+                match (&parsed, normalized) {
+                    (Ok(q), Some(normalized)) => {
+                        assert_eq!(q.name, normalized);
+                        let addrs = [Ipv4Addr::LOCALHOST; 40];
+                        assert!(reply(q, Rcode::NoError, &addrs, 1).len() <= MAX_UDP);
+                    }
+                    (Err(Invalid::Reply { rcode: Rcode::FormErr, .. }), None) => {}
+                    _ => panic!("{len} byte name of {label} byte labels: {parsed:?}"),
+                }
+            }
+        }
+        assert!(tried.len() == MAX_NAME_LEN + 7 && tried.contains(&(MAX_NAME_LEN + 1)));
+    }
 }

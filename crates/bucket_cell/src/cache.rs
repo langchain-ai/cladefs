@@ -28,16 +28,16 @@
 use crate::host_disk::HostDisk;
 use crate::object;
 use extent_frame::{Frame, Parts, TRAILER};
-use host_fs::File;
-use host_fs::FileExt as _;
+use host_fs::aio::{self, File};
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
+use tokio::sync::{Mutex as AsyncMutex, Notify, RwLock as AsyncRwLock};
 
 /// The number an object's tail is kept by, among its parts, which count from 0: its footer, table
 /// and trailer, after its parts, which a fetcher of another of the host's cells reads here rather
@@ -260,8 +260,8 @@ pub(crate) fn is_disk_io_error(err: &io::Error) -> bool {
 /// across the full mark/drop/unmark lifecycle (review 354 #2082).
 const MARKER_LOCK_STRIPES: usize = 64;
 
-fn new_marker_locks() -> Box<[Mutex<()>; MARKER_LOCK_STRIPES]> {
-    Box::new(std::array::from_fn(|_| Mutex::new(())))
+fn new_marker_locks() -> Box<[AsyncMutex<()>; MARKER_LOCK_STRIPES]> {
+    Box::new(std::array::from_fn(|_| AsyncMutex::new(())))
 }
 
 /// The cache's lock is held only to change what it keeps, not across its files' I/O: a part's
@@ -287,7 +287,7 @@ pub struct Cache {
     /// `Cache::settle_superseding`'s check/unmark sequence so concurrent settlement cannot unlink
     /// a fresh adoption's marker before superseded peer copies are dropped (review 354 #2082).
     /// Lock order: `marker_locks[stripe]` -> `Shard::kept` -> `Shard::pending_forgets`.
-    marker_locks: Box<[Mutex<()>; MARKER_LOCK_STRIPES]>,
+    marker_locks: Box<[AsyncMutex<()>; MARKER_LOCK_STRIPES]>,
 }
 
 /// Deferred and in-flight unlinks for a [`Shard`].
@@ -365,9 +365,9 @@ struct Shard {
     /// The most the disk governor leaves it ([`Shard::set_limit`]): `u64::MAX` until it says.
     governed: AtomicU64,
     kept: Mutex<Index>,
-    /// Notified, under `kept`, as an object's tail being written settles, or is given up: what a
+    /// Notified as an object's tail being written settles, or is given up: what a
     /// part of it waits for rather than being dropped ([`Shard::tail_settled`], board 16982).
-    settled: Condvar,
+    settled: Notify,
     /// cladefs: beside its files, on their filesystem, the cells at versions its host opens of its
     /// own (legacy cleanup, board 6589).
     versions: PathBuf,
@@ -388,7 +388,7 @@ struct Shard {
     needs_marker_settle: AtomicBool,
     /// The directory, locked, so that no other cache opens it while this one has it (`None` while
     /// an offline-at-boot shard awaits initialization).
-    lock: Mutex<Option<host_fs::Flock>>,
+    lock: AsyncMutex<Option<aio::Flock>>,
 }
 
 /// The cache's index: the objects it keeps parts of, and those parts by when they were last read.
@@ -819,9 +819,9 @@ const PROBE_FILE: &str = ".health-probe";
 /// The part cache is rebuildable (`doc-28`), so a missing, torn/non-UTF-8, or invalid `.disk-id`
 /// regenerates a fresh ID instead of failing daemon boot (board 12102), while real I/O errors
 /// (such as `EIO` or `EACCES`) are still propagated.
-fn load_or_create_disk_id(root: &Path) -> io::Result<u64> {
+async fn load_or_create_disk_id(root: &Path) -> io::Result<u64> {
     let path = root.join(DISK_ID);
-    match host_fs::read(&path) {
+    match aio::read(&path).await {
         Ok(bytes) => {
             if let Ok(text) = std::str::from_utf8(&bytes)
                 && let Ok(id) = text.trim().parse::<u64>()
@@ -851,12 +851,12 @@ fn load_or_create_disk_id(root: &Path) -> io::Result<u64> {
     let content = format!("{id}\n");
     {
         let file =
-            host_fs::OpenOptions::new().write(true).create(true).truncate(true).open(&tmp)?;
-        file.write_all_at(content.as_bytes(), 0)?;
-        file.sync_all()?;
+            aio::OpenOptions::new().write(true).create(true).truncate(true).open(&tmp).await?;
+        file.write_all_at(content.as_bytes(), 0).await?;
+        file.sync_all().await?;
     }
-    host_fs::rename(&tmp, &path)?;
-    host_fs::sync_dir(root)?;
+    aio::rename(&tmp, &path).await?;
+    aio::sync_dir(root).await?;
     Ok(id)
 }
 
@@ -904,25 +904,25 @@ fn apportion(total: u64, weights: &[u64]) -> Vec<u64> {
 }
 
 impl Shard {
-    fn open_on(host: &crate::Host, dir: &Path, budget: u64) -> io::Result<Self> {
+    async fn open_on(host: &crate::Host, dir: &Path, budget: u64) -> io::Result<Self> {
         let versions = dir.join(VERSIONS);
         let superseding = dir.join(SUPERSEDING);
         let parts_dir = dir.join(FILES);
-        host_fs::create_dir_all(&parts_dir)?;
-        host_fs::create_dir_all(&superseding)?;
-        let flock = lock(&parts_dir)?;
-        let disk_id = load_or_create_disk_id(dir)?;
+        aio::create_dir_all(&parts_dir).await?;
+        aio::create_dir_all(&superseding).await?;
+        let flock = lock(&parts_dir).await?;
+        let disk_id = load_or_create_disk_id(dir).await?;
         // What an earlier cache's host left of its cells at versions, which it alone had: they
         // hold nothing of their own.
-        match host_fs::remove_dir_all(&versions) {
+        match aio::remove_dir_all(&versions).await {
             Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
             _ => {}
         }
-        let files = Files::new_on(host, parts_dir)?;
+        let files = Files::new_on(host, parts_dir).await?;
         let disk = files.disk();
         let sample_size = disk.sample().map_or(1, |s| s.size.max(1));
         let mut found = Vec::new();
-        files.walk(Path::new(""), &mut found)?;
+        files.walk(Path::new(""), &mut found).await?;
         // By when each was written last: it was read then, if not since.
         found.sort_by_key(|(_, found)| found.modified);
         let mut kept = Index::new(disk);
@@ -941,15 +941,15 @@ impl Shard {
             budget: AtomicU64::new(budget),
             governed: AtomicU64::new(u64::MAX),
             kept: Mutex::new(kept),
-            settled: Condvar::new(),
+            settled: Notify::new(),
             versions,
             superseding,
             health: ShardHealthState::new(),
             pending_forgets: Mutex::new(PendingForgets::default()),
             needs_marker_settle: AtomicBool::new(false),
-            lock: Mutex::new(Some(flock)),
+            lock: AsyncMutex::new(Some(flock)),
         };
-        shard.set_limit(u64::MAX)?;
+        shard.set_limit(u64::MAX).await?;
         Ok(shard)
     }
 
@@ -973,13 +973,13 @@ impl Shard {
             budget: AtomicU64::new(budget),
             governed: AtomicU64::new(u64::MAX),
             kept: Mutex::new(kept),
-            settled: Condvar::new(),
+            settled: Notify::new(),
             versions,
             superseding,
             health: ShardHealthState::offline(),
             pending_forgets: Mutex::new(PendingForgets::default()),
             needs_marker_settle: AtomicBool::new(false),
-            lock: Mutex::new(None),
+            lock: AsyncMutex::new(None),
         }
     }
 
@@ -997,24 +997,25 @@ impl Shard {
 
     /// Completes one-time on-disk initialization for a shard that booted offline (board 15027).
     /// Returns `Ok(true)` if this call initialized it, `Ok(false)` if already initialized.
-    fn initialize(&self) -> io::Result<bool> {
-        let mut lock_slot = self.lock.lock().unwrap();
+    async fn initialize(&self) -> io::Result<bool> {
+        let mut lock_slot = self.lock.lock().await;
         if self.is_initialized() {
             return Ok(false);
         }
-        host_fs::create_dir_all(&self.files.dir)?;
-        host_fs::create_dir_all(&self.superseding)?;
-        let flock = lock(&self.files.dir)?;
-        let disk_id = load_or_create_disk_id(&self.root)?;
-        match host_fs::remove_dir_all(&self.versions) {
+        aio::create_dir_all(&self.files.dir).await?;
+        aio::create_dir_all(&self.superseding).await?;
+        let flock = lock(&self.files.dir).await?;
+        let disk_id = load_or_create_disk_id(&self.root).await?;
+        match aio::remove_dir_all(&self.versions).await {
             Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
             _ => {}
         }
-        bypassed(&self.files.dir)?;
-        let disk = HostDisk::of_disks(&self.disks, &self.files.dir)?;
+        bypassed(&self.files.dir).await?;
+        let disk =
+            host_fs::blocking_async(|| HostDisk::of_disks(&self.disks, &self.files.dir)).await?;
         let sample_size = disk.sample().map_or(1, |s| s.size.max(1));
         let mut found = Vec::new();
-        self.files.walk(Path::new(""), &mut found)?;
+        self.files.walk(Path::new(""), &mut found).await?;
         found.sort_by_key(|(_, found)| found.modified);
         // Snapshot `pending_forgets` and build the new `Index` off-lock with O(1) `HashSet`
         // lookups so healthy-shard adoptions never stall on a linear scan during recovery
@@ -1054,17 +1055,17 @@ impl Shard {
         Ok(true)
     }
 
-    fn set_budget(&self, budget: u64) -> io::Result<u64> {
+    async fn set_budget(&self, budget: u64) -> io::Result<u64> {
         self.budget.store(budget, Ordering::Relaxed);
         let evicted = self.kept.lock().unwrap().evict_toward(self.capacity());
-        self.evict(evicted)?;
+        self.evict(evicted).await?;
         Ok(self.bytes())
     }
 
-    fn set_limit(&self, bytes: u64) -> io::Result<u64> {
+    async fn set_limit(&self, bytes: u64) -> io::Result<u64> {
         self.governed.store(bytes, Ordering::SeqCst);
         let evicted = self.kept.lock().unwrap().evict_toward(self.capacity());
-        self.evict(evicted)?;
+        self.evict(evicted).await?;
         Ok(self.bytes())
     }
 
@@ -1088,46 +1089,48 @@ impl Shard {
     /// Probes its disk, if it isn't online. Returns `Some(initialized_now)` when the probe finds
     /// the shard no longer offline (so that what was put off on it can be done, and a shard that
     /// booted offline runs post-initialization cleanup).
-    fn probe(&self) -> Option<bool> {
+    async fn probe(&self) -> Option<bool> {
         if self.health.is_online() {
             return None;
         }
         let path = self.root.join(PROBE_FILE);
-        let res = (|| -> io::Result<bool> {
-            host_fs::create_dir_all(&self.root)?;
+        let res = async {
+            aio::create_dir_all(&self.root).await?;
             let block = crate::direct::DIRECT_BLOCK as usize;
             let mut wbuf = crate::direct::Buffer::new(block);
             wbuf.bytes_mut().fill(0x5a);
             {
-                let file = host_fs::OpenOptions::new()
+                let file = aio::OpenOptions::new()
                     .read(true)
                     .write(true)
                     .create(true)
                     .truncate(true)
-                    .open(&path)?;
-                crate::direct::bypass(&file, &path)?;
-                file.write_all_at(wbuf.bytes(), 0)?;
-                file.sync_all()?;
+                    .open(&path)
+                    .await?;
+                crate::direct::aio::bypass(&file, &path).await?;
+                file.write_all_at(wbuf.bytes(), 0).await?;
+                file.sync_all().await?;
             }
             let mut rbuf = crate::direct::Buffer::new(block);
             {
-                let file = host_fs::File::open(&path)?;
-                crate::direct::bypass(&file, &path)?;
-                file.read_exact_at(rbuf.bytes_mut(), 0)?;
+                let file = aio::File::open(&path).await?;
+                crate::direct::aio::bypass(&file, &path).await?;
+                file.read_exact_at(rbuf.bytes_mut(), 0).await?;
             }
             // Best-effort cleanup of the temporary probe file; probe outcome is decided by the
             // direct-I/O read-back check and logged on error below.
-            if let Err(err) = host_fs::remove_file(&path) {
+            if let Err(err) = aio::remove_file(&path).await {
                 log::warn!("cladefs: removing probe file {}: {err}", path.display());
             }
             if rbuf.bytes() != wbuf.bytes() {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "probe mismatch"));
             }
             if !self.is_initialized() {
-                return self.initialize();
+                return self.initialize().await;
             }
             Ok(!self.reconciled.load(Ordering::Acquire))
-        })();
+        }
+        .await;
         match res {
             Ok(true) => {
                 // Keep a freshly initialized / unreconciled shard `Offline` until
@@ -1162,14 +1165,14 @@ impl Shard {
     /// `pending_forgets` if unlink fails), advancing `Index::epoch` so any concurrent eviction
     /// rollback cannot restore a stale entry after invalidation (review 352 #2071, review 353
     /// #2077).
-    fn invalidate_all(&self) {
+    async fn invalidate_all(&self) {
         let keys: Vec<String> = {
             let mut kept = self.kept.lock().unwrap();
             kept.epoch = kept.epoch.wrapping_add(1);
             kept.objects.keys().cloned().collect()
         };
         for key in keys {
-            self.drop_superseded(&key, false);
+            self.drop_superseded(&key, false).await;
         }
     }
 
@@ -1178,18 +1181,18 @@ impl Shard {
     /// healthy disk's adoption). One put off, or whose unlink fails, or busy (its file goes once
     /// done), stays `removing` and pending until a drain ([`Shard::drain_superseded`]). Returns
     /// whether nothing of it is left to do.
-    fn drop_superseded(&self, key: &str, defer: bool) -> bool {
-        self.drop_superseded_inner(key, defer, false)
+    async fn drop_superseded(&self, key: &str, defer: bool) -> bool {
+        self.drop_superseded_inner(key, defer, false).await
     }
 
     /// Drops its copy of the object at `key` because a peer shard just completed a newer
     /// [`Cache::adopt`], tagging any deferred/pending forget with `superseded_by_peer` so
     /// recovery knows this shard's own superseding marker is obsolete (review 357 #2107).
-    fn drop_superseded_by_peer(&self, key: &str, defer: bool) -> bool {
-        self.drop_superseded_inner(key, defer, true)
+    async fn drop_superseded_by_peer(&self, key: &str, defer: bool) -> bool {
+        self.drop_superseded_inner(key, defer, true).await
     }
 
-    fn drop_superseded_inner(&self, key: &str, defer: bool, by_peer: bool) -> bool {
+    async fn drop_superseded_inner(&self, key: &str, defer: bool, by_peer: bool) -> bool {
         if !self.is_initialized() {
             self.queue_pending_forget_inner(key, by_peer);
             // Re-check `initialized` after queuing in case `Shard::initialize` raced and finished
@@ -1213,12 +1216,28 @@ impl Shard {
             (unlink, busy, in_flight_remove)
         };
         if unlink && !defer {
-            match self.files.remove_durably(key) {
+            struct CancelGuard<'a> {
+                shard: &'a Shard,
+                key: &'a str,
+                by_peer: bool,
+                armed: bool,
+            }
+            impl Drop for CancelGuard<'_> {
+                fn drop(&mut self) {
+                    if self.armed {
+                        self.shard.queue_pending_forget_inner(self.key, self.by_peer);
+                    }
+                }
+            }
+            let mut guard = CancelGuard { shard: self, key, by_peer, armed: true };
+            match self.files.remove_durably(key).await {
                 Err(err) => {
+                    guard.armed = false;
                     self.health.on_io_error(&self.files.dir, &err);
                     log::warn!("cladefs: removing the superseded copy of {key}: {err}");
                 }
                 Ok(()) => {
+                    guard.armed = false;
                     let mut kept = self.kept.lock().unwrap();
                     kept.removing.remove(key);
                     kept.superseded.remove(key);
@@ -1236,7 +1255,7 @@ impl Shard {
     /// those still busy, or whose unlink fails, stay pending. Keeps in-flight unlinks visible to
     /// [`Shard::pending`] until durable removal completes so concurrent recovery cannot clear a
     /// peer's superseding marker prematurely (review 353 #2078). Returns the keys of those gone.
-    fn drain_superseded(&self) -> Vec<String> {
+    async fn drain_superseded(&self) -> Vec<String> {
         if !self.is_initialized() {
             return Vec::new();
         }
@@ -1248,8 +1267,27 @@ impl Shard {
             }
             batch
         };
+        struct DrainGuard<'a> {
+            shard: &'a Shard,
+            remaining: std::collections::VecDeque<String>,
+            current: Option<String>,
+        }
+        impl Drop for DrainGuard<'_> {
+            fn drop(&mut self) {
+                if self.current.is_none() && self.remaining.is_empty() {
+                    return;
+                }
+                let mut pending = self.shard.pending_forgets.lock().unwrap();
+                for key in self.current.take().into_iter().chain(self.remaining.drain(..)) {
+                    pending.queued.insert(key.clone());
+                    decrement_refcount(&mut pending.in_flight, &key);
+                }
+            }
+        }
+        let mut guard =
+            DrainGuard { shard: self, remaining: batch.into_iter().collect(), current: None };
         let mut gone = Vec::new();
-        for key in batch {
+        while let Some(key) = guard.remaining.pop_front() {
             let busy = {
                 let mut kept = self.kept.lock().unwrap();
                 // Busy: forgotten, its file goes once done (`Index::release`); kept anew; or owned
@@ -1268,7 +1306,10 @@ impl Shard {
                 decrement_refcount(&mut pending.in_flight, &key);
                 continue;
             }
-            match self.files.remove_durably(&key) {
+            guard.current = Some(key);
+            let res = self.files.remove_durably(guard.current.as_deref().unwrap()).await;
+            let key = guard.current.take().unwrap();
+            match res {
                 Err(err) => {
                     self.health.on_io_error(&self.files.dir, &err);
                     log::warn!("cladefs: removing the superseded copy of {key}: {err}");
@@ -1306,22 +1347,23 @@ impl Shard {
     }
 
     /// Marks, durably, that the object it is adopting at `key` supersedes other shards' copies.
-    fn mark_superseding(&self, key: &str) -> io::Result<()> {
+    async fn mark_superseding(&self, key: &str) -> io::Result<()> {
         let path = self.superseding.join(marker_name(key));
-        let marked = (|| {
-            let file = host_fs::OpenOptions::new().write(true).create(true).open(&path)?;
-            file.sync_all()?;
-            host_fs::sync_dir(&self.superseding)
-        })();
+        let marked = async {
+            let file = aio::OpenOptions::new().write(true).create(true).open(&path).await?;
+            file.sync_all().await?;
+            aio::sync_dir(&self.superseding).await
+        }
+        .await;
         self.record_io(marked)
     }
 
     /// Removes its marker of `key`, if it has one: what a stale one costs is a refetch. On
     /// non-`NotFound` error, marks `needs_marker_settle` so a later governor pass retries it
     /// (review 353 #2080).
-    fn unmark_superseding(&self, key: &str) {
+    async fn unmark_superseding(&self, key: &str) {
         let path = self.superseding.join(marker_name(key));
-        if let Err(err) = host_fs::remove_file(&path)
+        if let Err(err) = aio::remove_file(&path).await
             && err.kind() != io::ErrorKind::NotFound
         {
             self.needs_marker_settle.store(true, Ordering::Release);
@@ -1331,9 +1373,9 @@ impl Shard {
 
     /// Whether this shard still carries a superseding marker for `key` on disk; returns I/O errors
     /// rather than assuming presence (review 355 #2090, review 356 #2101).
-    fn has_superseding_marker(&self, key: &str) -> io::Result<bool> {
+    async fn has_superseding_marker(&self, key: &str) -> io::Result<bool> {
         let path = self.superseding.join(marker_name(key));
-        match host_fs::metadata(&path) {
+        match aio::metadata(&path).await {
             Ok(_) => Ok(true),
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(err) => Err(err),
@@ -1342,15 +1384,15 @@ impl Shard {
 
     /// The keys it marked superseding ([`Shard::mark_superseding`]), those of names no marker's
     /// removed.
-    fn superseding(&self) -> io::Result<Vec<String>> {
+    async fn superseding(&self) -> io::Result<Vec<String>> {
         let mut keys = Vec::new();
-        for entry in host_fs::read_dir(&self.superseding)? {
-            let entry = entry?;
+        let mut entries = aio::read_dir(&self.superseding).await?;
+        while let Some(entry) = entries.next_entry().await? {
             match entry.file_name().to_str().and_then(marker_key) {
                 Some(key) => keys.push(key),
                 None => {
                     log::warn!("cladefs: removing {}: no marker", entry.path().display());
-                    host_fs::remove_file(entry.path())?;
+                    aio::remove_file(entry.path()).await?;
                 }
             }
         }
@@ -1399,7 +1441,7 @@ impl Shard {
         })
     }
 
-    fn tail(&self, key: &str) -> io::Result<Option<object::Tail>> {
+    async fn tail(&self, key: &str) -> io::Result<Option<object::Tail>> {
         let (place, frame) = {
             let mut kept = self.kept.lock().unwrap();
             let Some(object) = kept.objects.get(key).filter(|object| object.readable()) else {
@@ -1409,14 +1451,14 @@ impl Shard {
             kept.touch(key, TAIL);
             found
         };
-        let Some(bytes) = self.read(key, place)? else { return Ok(None) };
+        let Some(bytes) = self.read(key, place).await? else { return Ok(None) };
         match object::Tail::of(key, bytes) {
             Ok(tail) if tail.parts.frame == frame => Ok(Some(tail)),
             checked => {
                 let failed =
                     checked.err().map_or("its frame changed".into(), |err| err.to_string());
                 log::warn!("cladefs: the tail of {key} in the cache: {failed}");
-                self.forget(key)?;
+                self.forget(key).await?;
                 Ok(None)
             }
         }
@@ -1424,7 +1466,7 @@ impl Shard {
 
     /// The stored bytes of part `part` of the object at `key` along with the `Stored` descriptor
     /// from the cache's tail whose CRC was verified.
-    fn part_meta(
+    async fn part_meta(
         &self,
         key: &str,
         part: u64,
@@ -1439,7 +1481,7 @@ impl Shard {
             kept.touch(key, part);
             stored
         };
-        let Some(bytes) = self.read(key, stored.range())? else { return Ok(None) };
+        let Some(bytes) = self.read(key, stored.range()).await? else { return Ok(None) };
         if stored.check(&bytes).is_ok() {
             return Ok(Some((stored, bytes)));
         }
@@ -1449,7 +1491,7 @@ impl Shard {
             true => log::debug!("cladefs: part {part} of {key} in the cache is zeros"),
             false => log::warn!("cladefs: part {part} of {key} in the cache failed its CRC"),
         }
-        self.forget_part(key, part)?;
+        self.forget_part(key, part).await?;
         Ok(None)
     }
 
@@ -1457,7 +1499,7 @@ impl Shard {
     /// the cache's tail (forgetting the part if corrupt), and passes `(stored, bytes)` to `f` in
     /// place without allocating an intermediate `Vec<u8>` (board 2530 / TASK-567, review 492
     /// #3097).
-    fn with_part<R>(
+    async fn with_part<R>(
         &self,
         key: &str,
         part: u64,
@@ -1474,13 +1516,15 @@ impl Shard {
             stored
         };
         let mut callback = Some(f);
-        let outcome = self.read_with(key, stored.range(), |bytes| {
-            if stored.check(bytes).is_ok() {
-                Ok((callback.take().unwrap())(stored, bytes))
-            } else {
-                Err(bytes.iter().all(|&byte| byte == 0))
-            }
-        })?;
+        let outcome = self
+            .read_with(key, stored.range(), |bytes| {
+                if stored.check(bytes).is_ok() {
+                    Ok((callback.take().unwrap())(stored, bytes))
+                } else {
+                    Err(bytes.iter().all(|&byte| byte == 0))
+                }
+            })
+            .await?;
         match outcome {
             Some(Ok(result)) => Ok(Some(result)),
             Some(Err(all_zeros)) => {
@@ -1490,15 +1534,15 @@ impl Shard {
                         log::warn!("cladefs: part {part} of {key} in the cache failed its CRC")
                     }
                 }
-                self.forget_part(key, part)?;
+                self.forget_part(key, part).await?;
                 Ok(None)
             }
             None => Ok(None),
         }
     }
 
-    fn read(&self, key: &str, place: Range<u64>) -> io::Result<Option<Vec<u8>>> {
-        match self.files.read(key, place) {
+    async fn read(&self, key: &str, place: Range<u64>) -> io::Result<Option<Vec<u8>>> {
+        match self.files.read(key, place).await {
             Ok(bytes) => {
                 self.health.on_io_success();
                 Ok(Some(bytes))
@@ -1506,7 +1550,7 @@ impl Shard {
             Err(err)
                 if matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::UnexpectedEof) =>
             {
-                self.forget(key)?;
+                self.forget(key).await?;
                 Ok(None)
             }
             Err(err) => {
@@ -1516,13 +1560,13 @@ impl Shard {
         }
     }
 
-    fn read_with<R>(
+    async fn read_with<R>(
         &self,
         key: &str,
         place: Range<u64>,
         f: impl FnOnce(&mut [u8]) -> R,
     ) -> io::Result<Option<R>> {
-        match self.files.read_with(key, place, f) {
+        match self.files.read_with(key, place, f).await {
             Ok(value) => {
                 self.health.on_io_success();
                 Ok(Some(value))
@@ -1530,7 +1574,7 @@ impl Shard {
             Err(err)
                 if matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::UnexpectedEof) =>
             {
-                self.forget(key)?;
+                self.forget(key).await?;
                 Ok(None)
             }
             Err(err) => {
@@ -1542,65 +1586,75 @@ impl Shard {
 
     /// Keeps `tail` on this shard. Returns `Ok(true)` if kept (or already kept/busy), `Ok(false)`
     /// if `tail` did not fit this shard's capacity (allowing JBOD failover to another shard).
-    fn keep_tail(&self, key: &str, tail: &object::Tail) -> io::Result<bool> {
+    async fn keep_tail(&self, key: &str, tail: &object::Tail) -> io::Result<bool> {
         let len = tail.bytes.len() as u64;
         if len > self.capacity() {
             return Ok(false);
         }
-        let mut kept = self.kept.lock().unwrap();
-        if let Some(object) = kept.objects.get(key)
-            && object.parts != tail.parts
-            && object.busy.is_empty()
-        {
-            let gone = Vec::from_iter(kept.evict_object(key));
-            drop(kept);
-            self.evict(gone)?;
-            kept = self.kept.lock().unwrap();
-        }
-        match kept.objects.get(key) {
-            Some(object) if object.readable() && object.parts == tail.parts => {
-                kept.touch(key, TAIL);
-                return Ok(true);
-            }
-            // Being written, or forgotten; or another object, parts of it busy.
-            Some(_) => return Ok(true),
-            None if kept.removing.contains(key) => return Ok(true),
-            None => {}
-        }
-        kept.objects.insert(key.to_owned(), Object::writing(tail.parts.clone(), TAIL));
-        let (mut fits, mut evicted) = kept.make_room(self.capacity(), len);
-        if fits {
-            kept.take(len);
-            // Publish `disk.cache` before re-checking both per-shard capacity AND aggregate
-            // `disk.cache` across sibling shards sharing the same `HostDisk` (Dekker exclusion
-            // with concurrent CAS and sibling-shard fills; review 571 #3674, review 578 #3721).
-            std::sync::atomic::fence(Ordering::SeqCst);
-            if kept.bytes > self.capacity()
-                || kept.disk.cache.get() > kept.disk.spare_for_part_cache()
+        let evicted_stale = {
+            let mut kept = self.kept.lock().unwrap();
+            if let Some(object) = kept.objects.get(key)
+                && object.parts != tail.parts
+                && object.busy.is_empty()
             {
-                kept.give(len);
-                fits = false;
+                Vec::from_iter(kept.evict_object(key))
+            } else {
+                Vec::new()
             }
+        };
+        if !evicted_stale.is_empty() {
+            self.evict(evicted_stale).await?;
         }
-        if fits {
-            kept.disk.cache_writing.add(len);
-        } else {
-            evicted.extend(kept.freed(key, TAIL));
-        }
-        drop(kept);
+        let (fits, evicted) = {
+            let mut kept = self.kept.lock().unwrap();
+            match kept.objects.get(key) {
+                Some(object) if object.readable() && object.parts == tail.parts => {
+                    kept.touch(key, TAIL);
+                    return Ok(true);
+                }
+                // Being written, or forgotten; or another object, parts of it busy.
+                Some(_) => return Ok(true),
+                None if kept.removing.contains(key) => return Ok(true),
+                None => {}
+            }
+            kept.objects.insert(key.to_owned(), Object::writing(tail.parts.clone(), TAIL));
+            let (mut fits, mut evicted) = kept.make_room(self.capacity(), len);
+            if fits {
+                kept.take(len);
+                // Publish `disk.cache` before re-checking both per-shard capacity AND aggregate
+                // `disk.cache` across sibling shards sharing the same `HostDisk` (Dekker exclusion
+                // with concurrent CAS and sibling-shard fills; review 571 #3674, review 578 #3721).
+                std::sync::atomic::fence(Ordering::SeqCst);
+                if kept.bytes > self.capacity()
+                    || kept.disk.cache.get() > kept.disk.spare_for_part_cache()
+                {
+                    kept.give(len);
+                    fits = false;
+                }
+            }
+            if fits {
+                kept.disk.cache_writing.add(len);
+            } else {
+                evicted.extend(kept.freed(key, TAIL));
+            }
+            (fits, evicted)
+        };
         if !fits {
-            self.settled.notify_all();
-        }
-        let evicting = self.evict(evicted);
-        if !fits {
-            evicting?;
+            self.settled.notify_waiters();
+            self.evict(evicted).await?;
             return Ok(false);
         }
+        let mut write_guard = WriteCancelGuard { shard: self, key, part: TAIL, armed: true };
         let frame = tail.parts.frame;
-        let written = evicting
-            .and_then(|()| self.files.create(key, frame.size()))
-            .and_then(|()| self.files.write(key, frame.tail().start, &tail.bytes));
-        self.record_io(self.settle(key, TAIL, written))?;
+        let written = match self.evict(evicted).await {
+            Ok(()) => match self.files.create(key, frame.size()).await {
+                Ok(()) => self.files.write(key, frame.tail().start, &tail.bytes).await,
+                Err(err) => Err(err),
+            },
+            Err(err) => Err(err),
+        };
+        write_guard.armed = false;
+        self.record_io(self.settle(key, TAIL, written).await)?;
         Ok(true)
     }
 
@@ -1608,8 +1662,8 @@ impl Shard {
     /// and settled on disk, or `Ok(false)` if already present, busy, mismatched with the cached
     /// tail generation (checked in both debug and release builds, review 372 #2212/#2219), or
     /// unable to fit.
-    fn keep_part(&self, key: &str, part: u64, bytes: &[u8]) -> io::Result<bool> {
-        self.keep_part_inner(key, part, bytes, None, None)
+    async fn keep_part(&self, key: &str, part: u64, bytes: &[u8]) -> io::Result<bool> {
+        self.keep_part_inner(key, part, bytes, None, None).await
     }
 
     /// Core implementation of [`Shard::keep_part`]:
@@ -1619,7 +1673,7 @@ impl Shard {
     /// - When `verified` matches the cached tail's [`extent_frame::Stored`] entry, skips the
     ///   redundant CRC32 check because the caller already verified `bytes` against the exact same
     ///   `Stored` metadata (board 2530 / TASK-567).
-    fn keep_part_inner(
+    async fn keep_part_inner(
         &self,
         key: &str,
         part: u64,
@@ -1638,19 +1692,17 @@ impl Shard {
         };
         // Its tail being written by another reader of it, which `keep_tail` leaves be: waited for,
         // rather than this part dropped, its bytes fetched for nothing (board 16982).
-        let lookup_settled = || {
-            self.tail_settled(key);
-            lookup()
-        };
-        let stored = match lookup_settled() {
+        self.tail_settled(key).await;
+        let stored = match lookup() {
             (true, Some(stored)) => stored,
             (true, None) => return Ok(false),
             (false, _) => {
                 let Some(tail) = tail else { return Ok(false) };
-                if !self.keep_tail(key, tail)? {
+                if !self.keep_tail(key, tail).await? {
                     return Ok(false);
                 }
-                match lookup_settled() {
+                self.tail_settled(key).await;
+                match lookup() {
                     (true, Some(stored)) => stored,
                     _ => return Ok(false),
                 }
@@ -1705,49 +1757,60 @@ impl Shard {
             }
             (fits, evicted)
         };
-        let evicting = self.evict(evicted);
         if !fits {
-            evicting?;
+            self.evict(evicted).await?;
             return Ok(false);
         }
-        let written = evicting.and_then(|()| self.files.write(key, stored.offset, slice));
-        self.record_io(self.settle(key, part, written))?;
+        let mut write_guard = WriteCancelGuard { shard: self, key, part, armed: true };
+        let written = match self.evict(evicted).await {
+            Ok(()) => self.files.write(key, stored.offset, slice).await,
+            Err(err) => Err(err),
+        };
+        write_guard.armed = false;
+        self.record_io(self.settle(key, part, written).await)?;
         Ok(true)
     }
 
     /// Waits while the object at `key`'s tail is being written: by another writer of it, whose
-    /// write settles or is given up outside this one, which holds nothing meanwhile. Under madsim
-    /// a tail's write runs whole within one blocking step, so this never waits there.
-    fn tail_settled(&self, key: &str) {
-        let kept = self.kept.lock().unwrap();
-        let writing = |index: &mut Index| {
-            index.objects.get(key).is_some_and(|object| {
-                !object.readable() && matches!(object.busy.get(&TAIL), Some(Busy::Writing))
-            })
-        };
-        drop(self.settled.wait_while(kept, writing).unwrap());
+    /// write settles or is given up outside this one, which holds nothing meanwhile.
+    async fn tail_settled(&self, key: &str) {
+        loop {
+            let notified = self.settled.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let writing = {
+                let index = self.kept.lock().unwrap();
+                index.objects.get(key).is_some_and(|object| {
+                    !object.readable() && matches!(object.busy.get(&TAIL), Some(Busy::Writing))
+                })
+            };
+            if !writing {
+                return;
+            }
+            notified.await;
+        }
     }
 
-    fn settle(&self, key: &str, part: u64, written: io::Result<()>) -> io::Result<()> {
+    async fn settle(&self, key: &str, part: u64, written: io::Result<()>) -> io::Result<()> {
         let gone = self.kept.lock().unwrap().written(key, part, written.is_ok());
         if part == TAIL {
-            self.settled.notify_all();
+            self.settled.notify_waiters();
         }
-        if let Err(err) = self.evict(Vec::from_iter(gone)) {
+        if let Err(err) = self.evict(Vec::from_iter(gone)).await {
             log::warn!("cladefs: removing {key} from the cache: {err}");
         }
         written
     }
 
-    fn adopt(&self, key: &str, from: &Path) -> io::Result<bool> {
-        let found = self.files.found(from, key)?.ok_or_else(|| {
+    async fn adopt(&self, key: &str, from: &Path) -> io::Result<bool> {
+        let found = self.files.found(from, key).await?.ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidData, format!("{}: no object", from.display()))
         })?;
         let len = found.bytes();
         if len > self.capacity() {
             return Ok(false);
         }
-        let (replaced, evicted) = {
+        let (fits, replaced, evicted) = {
             let mut kept = self.kept.lock().unwrap();
             let replaced = match kept.objects.get(key) {
                 _ if kept.removing.contains(key) => return Ok(false),
@@ -1778,19 +1841,42 @@ impl Shard {
                 } else {
                     kept.removing.remove(key);
                 }
-                drop(kept);
-                self.evict(evicted)?;
-                return Ok(false);
+                (false, None, evicted)
+            } else {
+                (true, replaced, evicted)
             }
-            (replaced, evicted)
         };
-        let evicting = self.evict(evicted);
-        let renamed = evicting.and_then(|()| self.files.rename(from, key));
+        if !fits {
+            self.evict(evicted).await?;
+            return Ok(false);
+        }
+        struct AdoptCancelGuard<'a> {
+            shard: &'a Shard,
+            key: &'a str,
+            len: u64,
+            armed: bool,
+        }
+        impl Drop for AdoptCancelGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.shard.kept.lock().unwrap().give(self.len);
+                    // Leave `key` in `kept.removing` and queue a durable forget so any file left
+                    // on disk (whether rename finished or not) is cleaned up safely.
+                    self.shard.queue_pending_forget(self.key);
+                }
+            }
+        }
+        let mut adopt_guard = AdoptCancelGuard { shard: self, key, len, armed: true };
+        let renamed = match self.evict(evicted).await {
+            Ok(()) => self.files.rename(from, key).await,
+            Err(err) => Err(err),
+        };
         let prune_failed = if renamed.is_err() && replaced.is_none() {
-            self.files.prune_empty_parents(&self.files.path(key)).is_err()
+            self.files.prune_empty_parents(&self.files.path(key)).await.is_err()
         } else {
             false
         };
+        adopt_guard.armed = false;
         let mut kept = self.kept.lock().unwrap();
         match renamed {
             Ok(()) => {
@@ -1815,12 +1901,12 @@ impl Shard {
         }
     }
 
-    fn forget(&self, key: &str) -> io::Result<()> {
+    async fn forget(&self, key: &str) -> io::Result<()> {
         let gone = self.kept.lock().unwrap().forget(key);
-        self.evict(Vec::from_iter(gone))
+        self.evict(Vec::from_iter(gone)).await
     }
 
-    fn forget_part(&self, key: &str, part: u64) -> io::Result<()> {
+    async fn forget_part(&self, key: &str, part: u64) -> io::Result<()> {
         let evicted = {
             let mut kept = self.kept.lock().unwrap();
             match kept.objects.get(key) {
@@ -1828,7 +1914,7 @@ impl Shard {
                 _ => return Ok(()),
             }
         };
-        self.evict(Vec::from_iter(evicted))
+        self.evict(Vec::from_iter(evicted)).await
     }
 
     fn capacity(&self) -> u64 {
@@ -1848,49 +1934,99 @@ impl Shard {
         self.kept.lock().unwrap().bytes
     }
 
-    fn evict(&self, evicted: Vec<Evicted>) -> io::Result<()> {
+    async fn evict(&self, evicted: Vec<Evicted>) -> io::Result<()> {
+        struct EvictGuard<'a> {
+            shard: &'a Shard,
+            queue: std::collections::VecDeque<Evicted>,
+            current: Option<Evicted>,
+        }
+        impl Drop for EvictGuard<'_> {
+            fn drop(&mut self) {
+                if self.current.is_none() && self.queue.is_empty() {
+                    return;
+                }
+                let mut to_forget = Vec::new();
+                {
+                    let mut kept = self.shard.kept.lock().unwrap();
+                    let mut pending: std::collections::VecDeque<Evicted> =
+                        self.current.take().into_iter().chain(self.queue.drain(..)).collect();
+                    while let Some(item) = pending.pop_front() {
+                        match item {
+                            Evicted::Punch { key, part, .. } => {
+                                if let Some(gone) = kept.restore_punched(&key, part) {
+                                    pending.push_back(gone);
+                                }
+                            }
+                            Evicted::Remove { key, .. } => {
+                                kept.evicting.remove(&key);
+                                kept.superseded.remove(&key);
+                                to_forget.push(key);
+                            }
+                        }
+                    }
+                }
+                for key in to_forget {
+                    self.shard.queue_pending_forget(&key);
+                }
+            }
+        }
+
         let present = |done: io::Result<()>| match done {
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
             done => done,
         };
         let mut done = Ok(());
-        let mut queue = std::collections::VecDeque::from(evicted);
-        while let Some(next) = queue.pop_front() {
-            match next {
+        let mut guard = EvictGuard {
+            shard: self,
+            queue: std::collections::VecDeque::from(evicted),
+            current: None,
+        };
+        while let Some(next) = guard.queue.pop_front() {
+            guard.current = Some(next);
+            match guard.current.as_ref().unwrap() {
                 Evicted::Punch { key, part, place } => {
-                    let res = present(self.files.punch(&key, place));
+                    let (key, part, place) = (key.clone(), *part, place.clone());
+                    let res = present(self.files.punch(&key, place).await);
+                    guard.current = None;
                     match res {
                         Ok(()) => {
                             let gone = self.kept.lock().unwrap().freed(&key, part);
-                            queue.extend(gone);
+                            guard.queue.extend(gone);
                         }
                         Err(err) => {
                             self.health.on_io_error(&self.files.dir, &err);
                             done = done.and(Err(err));
                             let gone = self.kept.lock().unwrap().restore_punched(&key, part);
-                            queue.extend(gone);
+                            guard.queue.extend(gone);
                         }
                     }
                 }
-                Evicted::Remove { key, rollback } => {
+                Evicted::Remove { key, .. } => {
+                    let key = key.clone();
                     // Pin the parent directory inode BEFORE unlinking so concurrent directory
                     // pruning + recreation cannot redirect the subsequent fsync onto a replacement
                     // directory inode (review 394 #2397).
-                    let res = self.files.open_parent_for_remove(&key).and_then(|pinned| {
-                        present(self.files.remove_file(&key))?;
-                        Ok(pinned)
-                    });
+                    let res = match self.files.open_parent_for_remove(&key).await {
+                        Ok(pinned) => match present(self.files.remove_file(&key).await) {
+                            Ok(()) => Ok(pinned),
+                            Err(err) => Err(err),
+                        },
+                        Err(err) => Err(err),
+                    };
                     match res {
                         Ok(pinned) => {
                             // Sync the pinned parent directory inode and surviving ancestors
                             // before clearing `kept.removing` so an ordinary eviction cannot
                             // appear gone to a peer `Cache::adopt` before its unlink is durable
                             // across power loss (board 15553, review 394 #2397).
-                            if let Err(err) =
-                                self.files.sync_removed_parent(&key, pinned).and_then(|()| {
-                                    self.files.prune_empty_parents(&self.files.path(&key))
-                                })
-                            {
+                            let synced = match self.files.sync_removed_parent(&key, pinned).await {
+                                Ok(()) => {
+                                    self.files.prune_empty_parents(&self.files.path(&key)).await
+                                }
+                                Err(err) => Err(err),
+                            };
+                            guard.current = None;
+                            if let Err(err) = synced {
                                 self.health.on_io_error(&self.files.dir, &err);
                                 done = done.and(Err(err));
                                 {
@@ -1911,6 +2047,10 @@ impl Shard {
                             }
                         }
                         Err(err) => {
+                            let rollback = match guard.current.take() {
+                                Some(Evicted::Remove { rollback, .. }) => rollback,
+                                _ => None,
+                            };
                             self.health.on_io_error(&self.files.dir, &err);
                             done = done.and(Err(err));
                             if let Some((epoch, parts, kept_parts)) = rollback {
@@ -1946,6 +2086,38 @@ impl Shard {
     }
 }
 
+/// Releases an in-flight part/tail write reservation if an async `keep_tail` / `keep_part_inner`
+/// future is cancelled across an `.await` point before [`Shard::settle`] runs.
+struct WriteCancelGuard<'a> {
+    shard: &'a Shard,
+    key: &'a str,
+    part: u64,
+    armed: bool,
+}
+
+impl Drop for WriteCancelGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let gone = {
+            let mut kept = self.shard.kept.lock().unwrap();
+            let gone = kept.written(self.key, self.part, false);
+            if let Some(Evicted::Remove { ref key, .. }) = gone {
+                kept.evicting.remove(key);
+                kept.superseded.remove(key);
+            }
+            gone
+        };
+        if self.part == TAIL {
+            self.shard.settled.notify_waiters();
+        }
+        if let Some(Evicted::Remove { key, .. }) = gone {
+            self.shard.queue_pending_forget(&key);
+        }
+    }
+}
+
 /// cladefs: what a shard kept, its files, stays on its disk, which another opening of it counts
 /// anew.
 impl Drop for Shard {
@@ -1959,14 +2131,14 @@ impl Drop for Shard {
 impl Cache {
     /// The cache in `dir` on the process's default host outside `madsim` ([`Cache::open_on`]).
     #[cfg(not(madsim))]
-    pub fn open(dir: &Path, budget: u64) -> io::Result<Self> {
-        Self::open_on(crate::Host::process(), dir, budget)
+    pub async fn open(dir: &Path, budget: u64) -> io::Result<Self> {
+        Self::open_on(crate::Host::process(), dir, budget).await
     }
 
     /// The JBOD cache across `dirs` on the process's default host outside `madsim`.
     #[cfg(not(madsim))]
-    pub fn open_all(dirs: &[PathBuf], budget: u64) -> io::Result<Self> {
-        Self::open_all_on(crate::Host::process(), dirs, budget)
+    pub async fn open_all(dirs: &[PathBuf], budget: u64) -> io::Result<Self> {
+        Self::open_all_on(crate::Host::process(), dirs, budget).await
     }
 
     /// The cache in `dir` on `host`, keeping at most `budget` bytes of objects (`u64::MAX`, none),
@@ -1974,8 +2146,8 @@ impl Cache {
     /// one kept, read from its files, those that fail their checks removed, then evicted, those
     /// read least recently first, as far as `budget` needs; and its directory of cells at versions
     /// emptied (legacy cleanup). Fails while another cache has the directory.
-    pub fn open_on(host: &crate::Host, dir: &Path, budget: u64) -> io::Result<Self> {
-        Self::open_all_on(host, &[dir.to_owned()], budget)
+    pub async fn open_on(host: &crate::Host, dir: &Path, budget: u64) -> io::Result<Self> {
+        Self::open_all_on(host, &[dir.to_owned()], budget).await
     }
 
     /// Opens a JBOD part cache across one or more directories `dirs` on `host`, keeping at most
@@ -1986,22 +2158,26 @@ impl Cache {
     /// error at startup, the failing shards start `Offline` so the host still boots in degraded
     /// JBOD mode and re-initializes them when probes succeed (board 15027); a single-directory
     /// cache or a JBOD cache where every directory fails still returns the error.
-    pub fn open_all_on(host: &crate::Host, dirs: &[PathBuf], budget: u64) -> io::Result<Self> {
-        Self::open_all_on_mode(host, dirs, budget, false)
+    pub async fn open_all_on(
+        host: &crate::Host,
+        dirs: &[PathBuf],
+        budget: u64,
+    ) -> io::Result<Self> {
+        Self::open_all_on_mode(host, dirs, budget, false).await
     }
 
     /// Like [`Cache::open_all_on`], explicitly marking the cache as living on separate mount(s)
     /// from durable `cells/` directories (e.g., local ephemeral NVMe `[disk].part_cache_dirs`
     /// paired with durable EBS/PVC `[[disks]]`; board 17308).
-    pub fn open_all_on_cross_device(
+    pub async fn open_all_on_cross_device(
         host: &crate::Host,
         dirs: &[PathBuf],
         budget: u64,
     ) -> io::Result<Self> {
-        Self::open_all_on_mode(host, dirs, budget, true)
+        Self::open_all_on_mode(host, dirs, budget, true).await
     }
 
-    fn open_all_on_mode(
+    async fn open_all_on_mode(
         host: &crate::Host,
         dirs: &[PathBuf],
         budget: u64,
@@ -2025,18 +2201,19 @@ impl Cache {
                     format!("{}: duplicate part cache directory", dir.display()),
                 ));
             }
-            let opened = (|| -> io::Result<(PathBuf, Shard)> {
-                host_fs::create_dir_all(dir)?;
-                let canonical = host_fs::canonicalize(dir)?;
+            let opened = async {
+                aio::create_dir_all(dir).await?;
+                let canonical = aio::canonicalize(dir).await?;
                 if !seen_dirs.insert(canonical.clone()) {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
                         format!("{}: duplicate part cache directory", dir.display()),
                     ));
                 }
-                let shard = Shard::open_on(host, dir, u64::MAX)?;
+                let shard = Shard::open_on(host, dir, u64::MAX).await?;
                 Ok((canonical, shard))
-            })();
+            }
+            .await;
             match opened {
                 Ok((_, shard)) => {
                     if let Some(dev) = shard.files.disk().dev()
@@ -2088,18 +2265,18 @@ impl Cache {
         let budgets = apportion(budget, &weights);
         let cache =
             Self { shards, total_budget: budget, cross_device, marker_locks: new_marker_locks() };
-        cache.drop_superseded_found()?;
+        cache.drop_superseded_found().await?;
         // If any shard booted offline, its `superseding/` directory could not be scanned at
         // startup; drop pre-boot cached objects on the online shards rather than risk serving
         // stale entries superseded while the offline shard was last healthy (review 352 #2071).
         if cache.shards.iter().any(|s| !s.is_initialized()) {
             for shard in cache.shards.iter().filter(|s| s.is_initialized()) {
-                shard.invalidate_all();
+                shard.invalidate_all().await;
             }
         }
         for (shard, shard_budget) in cache.shards.iter().zip(budgets) {
             if shard.is_initialized() {
-                shard.set_budget(shard_budget)?;
+                shard.set_budget(shard_budget).await?;
             } else {
                 shard.budget.store(shard_budget, Ordering::Relaxed);
             }
@@ -2110,8 +2287,8 @@ impl Cache {
     /// Drops the copies that adoptions superseded, as their shards' markers say, which an earlier
     /// cache put off or failed to remove: its restart finds their files, indexed anew, beside the
     /// adopted objects (board 14755).
-    fn drop_superseded_found(&self) -> io::Result<()> {
-        self.drop_superseded_found_including(None).map(|_| ())
+    async fn drop_superseded_found(&self) -> io::Result<()> {
+        self.drop_superseded_found_including(None).await.map(|_| ())
     }
 
     /// Reconciles superseding markers across initialized non-offline shards (plus an optional
@@ -2119,14 +2296,14 @@ impl Cache {
     /// completes; board 15150). Queues superseded keys onto uninitialized shards via `may_hold`,
     /// and returns every marker key processed so callers can settle markers once `include_offline`
     /// transitions out of `Offline` (review 352 #2073).
-    fn drop_superseded_found_including(
+    async fn drop_superseded_found_including(
         &self,
         include_offline: Option<usize>,
     ) -> io::Result<Vec<String>> {
-        self.drop_superseded_found_including_with_hook(include_offline, |_| {})
+        self.drop_superseded_found_including_with_hook(include_offline, |_| {}).await
     }
 
-    fn drop_superseded_found_including_with_hook(
+    async fn drop_superseded_found_including_with_hook(
         &self,
         include_offline: Option<usize>,
         mut after_list: impl FnMut(usize),
@@ -2138,7 +2315,7 @@ impl Cache {
             {
                 continue;
             }
-            let keys = match shard.superseding() {
+            let keys = match shard.superseding().await {
                 Ok(keys) => keys,
                 Err(err) => {
                     if first_err.is_none() {
@@ -2149,12 +2326,12 @@ impl Cache {
             };
             after_list(at);
             for key in keys {
-                let _marker_guard = self.marker_lock(&key).lock().unwrap();
+                let _marker_guard = self.marker_lock(&key).lock().await;
                 // Re-check under `marker_lock` that `shard` still carries this marker on disk and
                 // was not superseded by a peer's newer adoption; surface metadata errors so
                 // recovery retries rather than acting on an unverified marker (review 355 #2090,
                 // review 356 #2100, #2101, review 357 #2107).
-                match shard.has_superseding_marker(&key) {
+                match shard.has_superseding_marker(&key).await {
                     Ok(true) => {}
                     Ok(false) => continue,
                     Err(err) => {
@@ -2168,7 +2345,7 @@ impl Cache {
                 // specifically superseded `shard` (`is_superseded_by_peer`), NEVER on an ordinary
                 // local failed unlink from `Shard::evict` / `Shard::forget` (review 357 #2107).
                 if shard.is_superseded_by_peer(&key) {
-                    shard.unmark_superseding(&key);
+                    shard.unmark_superseding(&key).await;
                     continue;
                 }
                 let mut drop_self = false;
@@ -2180,7 +2357,7 @@ impl Cache {
                     let other_accessible = other.is_initialized()
                         && (!other.health.is_offline() || include_offline == Some(other_at));
                     if other_accessible && !other.is_superseded_by_peer(&key) {
-                        match other.has_superseding_marker(&key) {
+                        match other.has_superseding_marker(&key).await {
                             Ok(true) => {
                                 // Both `shard` and `other` carry unresolved superseding markers
                                 // for `key` (e.g., after a restart where two disks each adopted
@@ -2203,13 +2380,13 @@ impl Cache {
                         continue;
                     }
                     let defer = other.health.is_offline() && include_offline != Some(other_at);
-                    other.drop_superseded(&key, defer);
+                    other.drop_superseded(&key, defer).await;
                 }
                 if drop_self && shard.may_hold(&key) {
-                    shard.drop_superseded(&key, false);
+                    shard.drop_superseded(&key, false).await;
                 }
                 if !peer_err {
-                    self.settle_superseding_locked(&key);
+                    self.settle_superseding_locked(&key).await;
                     processed.push(key);
                 }
             }
@@ -2220,7 +2397,7 @@ impl Cache {
         }
     }
 
-    fn marker_lock(&self, key: &str) -> &Mutex<()> {
+    fn marker_lock(&self, key: &str) -> &AsyncMutex<()> {
         let mut h = 0xcbf2_9ce4_8422_2325u64;
         for b in key.as_bytes() {
             h ^= u64::from(*b);
@@ -2232,13 +2409,13 @@ impl Cache {
     /// Removes the markers of `key` ([`SUPERSEDING`]) once no shard has a copy it superseded
     /// pending, serialized with `Cache::adopt(key)` via `marker_lock(key)` across the full check
     /// and unlink so settlement cannot unlink a fresh adoption's marker (review 354 #2082).
-    fn settle_superseding(&self, key: &str) {
-        let _marker_guard = self.marker_lock(key).lock().unwrap();
-        self.settle_superseding_locked(key);
+    async fn settle_superseding(&self, key: &str) {
+        let _marker_guard = self.marker_lock(key).lock().await;
+        self.settle_superseding_locked(key).await;
     }
 
     /// Inner marker settlement; caller must hold `self.marker_lock(key)`.
-    fn settle_superseding_locked(&self, key: &str) {
+    async fn settle_superseding_locked(&self, key: &str) {
         if self
             .shards
             .iter()
@@ -2253,7 +2430,7 @@ impl Cache {
             if shard.health.is_offline() {
                 shard.needs_marker_settle.store(true, Ordering::Release);
             } else {
-                shard.unmark_superseding(key);
+                shard.unmark_superseding(key).await;
             }
         }
     }
@@ -2262,17 +2439,17 @@ impl Cache {
     /// have already drained. Clears `needs_marker_settle` BEFORE scanning so any concurrent failed
     /// `unmark_superseding` or offline skip during or after the scan re-sets it and is never lost
     /// (review 353 #2080, review 354 #2085).
-    fn settle_shard_markers(&self, at: usize) {
-        self.settle_shard_markers_with_hook(at, || {});
+    async fn settle_shard_markers(&self, at: usize) {
+        self.settle_shard_markers_with_hook(at, || {}).await;
     }
 
-    fn settle_shard_markers_with_hook(&self, at: usize, after_list: impl FnOnce()) {
+    async fn settle_shard_markers_with_hook(&self, at: usize, after_list: impl FnOnce()) {
         self.shards[at].needs_marker_settle.store(false, Ordering::SeqCst);
-        match self.shards[at].superseding() {
+        match self.shards[at].superseding().await {
             Ok(keys) => {
                 after_list();
                 for key in keys {
-                    self.settle_superseding(&key);
+                    self.settle_superseding(&key).await;
                 }
             }
             Err(err) => {
@@ -2287,9 +2464,9 @@ impl Cache {
 
     /// Unlinks what was put off on shard `at` ([`Shard::drain_superseded`]), and settles the
     /// markers of what that leaves nothing pending of.
-    fn drain(&self, at: usize) {
-        for key in self.shards[at].drain_superseded() {
-            self.settle_superseding(&key);
+    async fn drain(&self, at: usize) {
+        for key in self.shards[at].drain_superseded().await {
+            self.settle_superseding(&key).await;
         }
     }
 
@@ -2299,18 +2476,18 @@ impl Cache {
     /// before enforcing its budget/governed limit (review 354 #2084), drains deferred forgets,
     /// transitions shard `at` out of `Offline`, and settles processed markers (board 15150,
     /// review 352 #2073).
-    fn on_shard_recovered(&self, at: usize, initialized_now: bool) {
-        self.on_shard_recovered_with_hook(at, initialized_now, || {});
+    async fn on_shard_recovered(&self, at: usize, initialized_now: bool) {
+        self.on_shard_recovered_with_hook(at, initialized_now, || {}).await;
     }
 
-    fn on_shard_recovered_with_hook(
+    async fn on_shard_recovered_with_hook(
         &self,
         at: usize,
         initialized_now: bool,
         after_budget: impl FnOnce(),
     ) {
         if initialized_now {
-            let processed = match self.drop_superseded_found_including(Some(at)) {
+            let processed = match self.drop_superseded_found_including(Some(at)).await {
                 Ok(keys) => keys,
                 Err(err) => {
                     log::warn!(
@@ -2325,7 +2502,7 @@ impl Cache {
                 .enumerate()
                 .any(|(i, s)| i != at && (!s.is_initialized() || s.health.is_offline()));
             if any_peer_unscanned {
-                self.shards[at].invalidate_all();
+                self.shards[at].invalidate_all().await;
             }
             // Publish `reconciled = true` (`SeqCst`) BEFORE `set_budget` while shard `at` is still
             // `Offline`: paired with `SeqCst` `governed.store` -> `is_reconciled()` in
@@ -2333,19 +2510,19 @@ impl Cache {
             // budget pass (review 354 #2084).
             self.shards[at].reconciled.store(true, Ordering::SeqCst);
             let budget = self.shards[at].budget.load(Ordering::Relaxed);
-            if let Err(err) = self.shards[at].set_budget(budget) {
+            if let Err(err) = self.shards[at].set_budget(budget).await {
                 log::warn!("cladefs: applying budget after shard {at} recovery: {err}");
             }
             after_budget();
-            self.drain(at);
+            self.drain(at).await;
             self.shards[at].health.on_io_success();
             for key in processed {
-                self.settle_superseding(&key);
+                self.settle_superseding(&key).await;
             }
             return;
         }
-        self.drain(at);
-        self.settle_shard_markers(at);
+        self.drain(at).await;
+        self.settle_shard_markers(at).await;
     }
 
     /// Ranks shard indices for `key` by weighted rendezvous score (highest first), skipping
@@ -2374,9 +2551,9 @@ impl Cache {
     /// cladefs: keeps no more than `bytes` of objects across all shards combined, nor its budget,
     /// from now on, evicting what was read least recently down to that at once. Returns what it
     /// keeps then.
-    pub fn set_limit(&self, bytes: u64) -> io::Result<u64> {
+    pub async fn set_limit(&self, bytes: u64) -> io::Result<u64> {
         if self.shards.len() == 1 {
-            return self.shards[0].set_limit(bytes);
+            return self.shards[0].set_limit(bytes).await;
         }
         let weights: Vec<u64> =
             self.shards.iter().map(|s| s.disk_size.load(Ordering::Relaxed)).collect();
@@ -2391,7 +2568,7 @@ impl Cache {
             shard.governed.store(limit, Ordering::SeqCst);
             if shard.is_initialized() {
                 if shard.is_reconciled() {
-                    total += shard.set_limit(limit)?;
+                    total += shard.set_limit(limit).await?;
                 } else {
                     total += shard.bytes();
                 }
@@ -2404,7 +2581,7 @@ impl Cache {
     /// `bytes` (what `disk`'s cells leave of its allowance, doc-22), capped by any per-disk
     /// `cache_cap`, and updating `disk_size` to the disk's effective capped capacity for weighted
     /// JBOD placement. Returns `Ok(None)` if no shard lives on `disk`.
-    pub fn set_limit_on(
+    pub async fn set_limit_on(
         &self,
         disk: &Arc<HostDisk>,
         bytes: u64,
@@ -2435,7 +2612,7 @@ impl Cache {
             }
             shard.governed.store(per, Ordering::SeqCst);
             if shard.is_reconciled() {
-                kept += shard.set_limit(per)?;
+                kept += shard.set_limit(per).await?;
             } else {
                 kept += shard.bytes();
             }
@@ -2446,7 +2623,7 @@ impl Cache {
     /// Re-probes any `Suspect`, `Offline`, or `Returning` shards so recovered disks rejoin
     /// automatically. Probes are rate-limited per shard and dispatched off the governor thread so
     /// a wedged drive never stalls governance of healthy disks.
-    pub fn probe_unhealthy(self: &Arc<Self>) {
+    pub async fn probe_unhealthy(self: &Arc<Self>) {
         struct ProbeGuard<'a>(&'a ShardHealthState);
         impl Drop for ProbeGuard<'_> {
             fn drop(&mut self) {
@@ -2460,10 +2637,10 @@ impl Cache {
             // settlement failed: retried as it is governed (review 353 #2080).
             if self.shards[idx].health.is_online() {
                 if !self.shards[idx].pending_forgets.lock().unwrap().queued.is_empty() {
-                    host_fs::may_block(|| self.drain(idx));
+                    self.drain(idx).await;
                 }
                 if self.shards[idx].needs_marker_settle.load(Ordering::Acquire) {
-                    host_fs::may_block(|| self.settle_shard_markers(idx));
+                    self.settle_shard_markers(idx).await;
                 }
             }
             if !self.shards[idx].health.try_begin_probe(now) {
@@ -2476,9 +2653,11 @@ impl Cache {
                     .name(format!("cache shard probe {idx}"))
                     .spawn(move || {
                         let _guard = ProbeGuard(&cache.shards[idx].health);
-                        if let Some(initialized_now) = cache.shards[idx].probe() {
-                            cache.on_shard_recovered(idx, initialized_now);
-                        }
+                        futures::executor::block_on(async {
+                            if let Some(initialized_now) = cache.shards[idx].probe().await {
+                                cache.on_shard_recovered(idx, initialized_now).await;
+                            }
+                        });
                     });
                 if let Err(err) = spawned {
                     self.shards[idx].health.finish_probe();
@@ -2488,8 +2667,8 @@ impl Cache {
             #[cfg(madsim)]
             {
                 let _guard = ProbeGuard(&self.shards[idx].health);
-                if let Some(initialized_now) = host_fs::may_block(|| self.shards[idx].probe()) {
-                    host_fs::may_block(|| self.on_shard_recovered(idx, initialized_now));
+                if let Some(initialized_now) = self.shards[idx].probe().await {
+                    self.on_shard_recovered(idx, initialized_now).await;
                 }
             }
         }
@@ -2538,13 +2717,13 @@ impl Cache {
 
     /// The tail of the object at `key`, if it is kept on any shard, checked against its CRCs: one
     /// that fails is dropped, its object with it.
-    pub fn tail(&self, key: &str) -> io::Result<Option<object::Tail>> {
+    pub async fn tail(&self, key: &str) -> io::Result<Option<object::Tail>> {
         if self.shards.len() == 1 {
             let s = &self.shards[0];
             if !s.is_initialized() || s.health.is_offline() {
                 return Ok(None);
             }
-            return s.tail(key);
+            return s.tail(key).await;
         }
         let ranked = self.ranked_shards(key, false);
         let mut last_err = None;
@@ -2553,7 +2732,7 @@ impl Cache {
             if !shard.has_key(key) {
                 continue;
             }
-            match shard.tail(key) {
+            match shard.tail(key).await {
                 Ok(Some(tail)) => return Ok(Some(tail)),
                 Ok(None) => {}
                 // Preserve non-disk errors over disk I/O errors so a failing secondary shard
@@ -2623,14 +2802,14 @@ impl Cache {
 
     /// The stored bytes of part `part` of the object at `key`, if it is kept, and they pass the CRC
     /// its tail, kept with it, gives: one that fails is dropped.
-    pub fn part(&self, key: &str, part: u64) -> io::Result<Option<Vec<u8>>> {
-        Ok(self.part_meta(key, part)?.map(|(_, bytes)| bytes))
+    pub async fn part(&self, key: &str, part: u64) -> io::Result<Option<Vec<u8>>> {
+        Ok(self.part_meta(key, part).await?.map(|(_, bytes)| bytes))
     }
 
     /// Like [`Cache::part`], also returning the `Stored` metadata from the cache's tail whose CRC
     /// was verified so callers can confirm it matches their own tail before skipping CRC
     /// (review 492 #3096).
-    pub fn part_meta(
+    pub async fn part_meta(
         &self,
         key: &str,
         part: u64,
@@ -2640,7 +2819,7 @@ impl Cache {
             if !s.is_initialized() || s.health.is_offline() {
                 return Ok(None);
             }
-            return s.part_meta(key, part);
+            return s.part_meta(key, part).await;
         }
         let ranked = self.ranked_shards(key, false);
         let mut last_err = None;
@@ -2649,7 +2828,7 @@ impl Cache {
             if !shard.has_key(key) {
                 continue;
             }
-            match shard.part_meta(key, part) {
+            match shard.part_meta(key, part).await {
                 Ok(Some(found)) => return Ok(Some(found)),
                 Ok(None) => {}
                 // Preserve non-disk errors over disk I/O errors so a failing secondary shard
@@ -2671,7 +2850,7 @@ impl Cache {
     /// Reads part `part` of `key` into a reused direct-I/O bounce buffer, verifies the CRC from
     /// the cache's tail, and invokes `f(stored, bytes)` in place without allocating an
     /// intermediate `Vec<u8>` (board 2530 / TASK-567, review 492 #3097).
-    pub fn with_part<R>(
+    pub async fn with_part<R>(
         &self,
         key: &str,
         part: u64,
@@ -2682,7 +2861,7 @@ impl Cache {
             if !s.is_initialized() || s.health.is_offline() {
                 return Ok(None);
             }
-            return s.with_part(key, part, f);
+            return s.with_part(key, part, f).await;
         }
         let ranked = self.ranked_shards(key, false);
         let mut last_err = None;
@@ -2691,7 +2870,7 @@ impl Cache {
             if !shard.has_key(key) {
                 continue;
             }
-            match shard.with_part(key, part, &mut f) {
+            match shard.with_part(key, part, &mut f).await {
                 Ok(Some(found)) => return Ok(Some(found)),
                 Ok(None) => {}
                 Err(err) => {
@@ -2709,13 +2888,13 @@ impl Cache {
 
     /// Drops part `part` of `key` from whichever shard holds it (e.g. after AEAD/GMAC
     /// authentication detects a corrupted/poisoned entry; review 473 #2983).
-    pub fn forget_part(&self, key: &str, part: u64) -> io::Result<()> {
+    pub async fn forget_part(&self, key: &str, part: u64) -> io::Result<()> {
         let mut last_err = None;
         for shard in &self.shards {
             if !shard.is_initialized() || shard.health.is_offline() || !shard.has_key(key) {
                 continue;
             }
-            if let Err(err) = shard.forget_part(key, part) {
+            if let Err(err) = shard.forget_part(key, part).await {
                 last_err = Some(err);
             }
         }
@@ -2728,19 +2907,19 @@ impl Cache {
     /// Keeps `tail`, the tail of the object at `key`, as read, evicting what was read least
     /// recently to make room. Across JBOD shards, tries healthy shards in weighted rendezvous
     /// order so a full or failing shard transparently fails over to the next healthy shard.
-    pub fn keep_tail(&self, key: &str, tail: &object::Tail) -> io::Result<()> {
+    pub async fn keep_tail(&self, key: &str, tail: &object::Tail) -> io::Result<()> {
         if self.shards.len() == 1 {
             if !self.shards[0].allows_fills() {
                 return Ok(());
             }
-            self.shards[0].keep_tail(key, tail)?;
+            self.shards[0].keep_tail(key, tail).await?;
             return Ok(());
         }
         // If any writable non-offline shard already holds `key`, update/touch it in place rather
         // than duplicating across shards.
         for shard in &self.shards {
             if shard.allows_fills() && shard.has_key(key) {
-                shard.keep_tail(key, tail)?;
+                shard.keep_tail(key, tail).await?;
                 return Ok(());
             }
         }
@@ -2753,7 +2932,7 @@ impl Cache {
             if !self.shards[idx].allows_fills() {
                 continue;
             }
-            match self.shards[idx].keep_tail(key, tail) {
+            match self.shards[idx].keep_tail(key, tail).await {
                 Ok(true) => return Ok(()),
                 Ok(false) => continue,
                 Err(err) => last_err = Some(err),
@@ -2767,23 +2946,23 @@ impl Cache {
 
     /// Keeps `bytes`, the stored bytes of part `part` of the object at `key`, on the shard that
     /// holds its tail.
-    pub fn keep_part(&self, key: &str, part: u64, bytes: &[u8]) -> io::Result<()> {
-        self.keep_part_checked(key, part, bytes)?;
+    pub async fn keep_part(&self, key: &str, part: u64, bytes: &[u8]) -> io::Result<()> {
+        self.keep_part_checked(key, part, bytes).await?;
         Ok(())
     }
 
     /// Like [`Cache::keep_part`], returning `Ok(true)` only when the part was newly written and
     /// settled on disk (review 372 #2212/#2219).
-    pub fn keep_part_checked(&self, key: &str, part: u64, bytes: &[u8]) -> io::Result<bool> {
+    pub async fn keep_part_checked(&self, key: &str, part: u64, bytes: &[u8]) -> io::Result<bool> {
         if self.shards.len() == 1 {
             if !self.shards[0].allows_fills() {
                 return Ok(false);
             }
-            return self.shards[0].keep_part(key, part, bytes);
+            return self.shards[0].keep_part(key, part, bytes).await;
         }
         for shard in &self.shards {
             if shard.allows_fills() && shard.has_key(key) {
-                return shard.keep_part(key, part, bytes);
+                return shard.keep_part(key, part, bytes).await;
             }
         }
         Ok(false)
@@ -2792,7 +2971,7 @@ impl Cache {
     /// Keeps `bytes` (already CRC-checked against `verified`) as part `part` of `key`, re-keeping
     /// `tail` first if the cache dropped `key`'s tail while it stayed in fetcher memory (board
     /// 2528 / TASK-566, board 2530 / TASK-567).
-    pub(crate) fn keep_part_verified(
+    pub(crate) async fn keep_part_verified(
         &self,
         key: &str,
         part: u64,
@@ -2804,11 +2983,13 @@ impl Cache {
             if !self.shards[0].allows_fills() {
                 return Ok(false);
             }
-            return self.shards[0].keep_part_inner(key, part, bytes, Some(verified), Some(tail));
+            return self.shards[0]
+                .keep_part_inner(key, part, bytes, Some(verified), Some(tail))
+                .await;
         }
         for shard in &self.shards {
             if shard.allows_fills() && shard.has_key(key) {
-                if shard.keep_part_inner(key, part, bytes, Some(verified), Some(tail))? {
+                if shard.keep_part_inner(key, part, bytes, Some(verified), Some(tail)).await? {
                     return Ok(true);
                 }
                 // If `shard` still holds `key`, the part was already present/busy/didn't fit;
@@ -2818,10 +2999,10 @@ impl Cache {
                 }
             }
         }
-        self.keep_tail(key, tail)?;
+        self.keep_tail(key, tail).await?;
         for shard in &self.shards {
             if shard.allows_fills() && shard.has_key(key) {
-                return shard.keep_part_inner(key, part, bytes, Some(verified), None);
+                return shard.keep_part_inner(key, part, bytes, Some(verified), None).await;
             }
         }
         Ok(false)
@@ -2868,16 +3049,16 @@ impl Cache {
     /// the one at `key`, by renaming it onto the shard living on `from`'s filesystem (never
     /// crossing filesystems with `EXDEV`), evicting what was read least recently there to make
     /// room. If another shard held an earlier copy of `key`, it is forgotten there.
-    pub fn adopt(&self, key: &str, from: &Path) -> io::Result<bool> {
+    pub async fn adopt(&self, key: &str, from: &Path) -> io::Result<bool> {
         if self.shards.len() == 1 {
             let s = &self.shards[0];
             if !s.is_initialized() || s.health.is_offline() {
                 return Ok(false);
             }
-            return s.adopt(key, from);
+            return s.adopt(key, from).await;
         }
         use host_fs::MetadataExt as _;
-        let from_dev = host_fs::metadata(from)?.dev();
+        let from_dev = aio::metadata(from).await?.dev();
         let mut candidates: Vec<usize> = self
             .shards
             .iter()
@@ -2905,42 +3086,44 @@ impl Cache {
         // Hold `marker_lock(key)` across holder discovery, marking, rename, peer drops, and
         // settlement so concurrent `settle_superseding(key)` cannot unlink a fresh adoption's
         // marker before peer copies are dropped or queued (review 353 #2078, review 354 #2082).
-        let _marker_guard = self.marker_lock(key).lock().unwrap();
+        let _marker_guard = self.marker_lock(key).lock().await;
         let holders: Vec<usize> = (0..self.shards.len())
             .filter(|&i| i != target && self.shards[i].may_hold(key))
             .collect();
         if !holders.is_empty() {
-            self.shards[target].mark_superseding(key)?;
+            self.shards[target].mark_superseding(key).await?;
         }
-        let result = self.shards[target].adopt(key, from);
+        let result = self.shards[target].adopt(key, from).await;
         if matches!(result, Ok(true)) {
             self.shards[target].pending_forgets.lock().unwrap().superseded_by_peer.remove(key);
             for &i in &holders {
                 // Never block a healthy disk's WAL adoption on an offline disk's unlink: put off
                 // until the shard passes health probes.
-                self.shards[i].drop_superseded_by_peer(key, self.shards[i].health.is_offline());
+                self.shards[i]
+                    .drop_superseded_by_peer(key, self.shards[i].health.is_offline())
+                    .await;
             }
             // Clear any obsolete superseding markers for `key` on online peers now that
             // `target`'s newer adoption (and marker, when holders existed) is durable, so
             // concurrent recovery cannot act on a peer's stale listing (review 355 #2090).
             for (i, shard) in self.shards.iter().enumerate() {
                 if i != target && shard.is_initialized() && !shard.health.is_offline() {
-                    shard.unmark_superseding(key);
+                    shard.unmark_superseding(key).await;
                 }
             }
         }
         if !holders.is_empty() {
-            self.settle_superseding_locked(key);
+            self.settle_superseding_locked(key).await;
         }
         result
     }
 
     /// Drops the object at `key`: one whose copy failed its CRCs.
-    pub fn forget(&self, key: &str) -> io::Result<()> {
+    pub async fn forget(&self, key: &str) -> io::Result<()> {
         let mut done = Ok(());
         for shard in &self.shards {
             if shard.has_key(key) {
-                done = done.and(shard.forget(key));
+                done = done.and(shard.forget(key).await);
             }
         }
         done
@@ -2978,7 +3161,7 @@ impl Cache {
     /// Seeds a complete framed object's tail and parts directly from RAM into the cache (used when
     /// `cell_dir` lives on EBS/PVC and `part-cache` lives on separate local NVMe so uploaded
     /// objects stay warm on NVMe with zero EBS reads and zero cross-FS `rename`; board 17308).
-    pub fn keep_framed_object(&self, key: &str, framed: &[u8]) -> io::Result<bool> {
+    pub async fn keep_framed_object(&self, key: &str, framed: &[u8]) -> io::Result<bool> {
         let len = framed.len() as u64;
         if len < extent_frame::TRAILER {
             return Ok(false);
@@ -2993,7 +3176,7 @@ impl Cache {
         let tail_bytes = framed[tail_range.start as usize..tail_range.end as usize].to_vec();
         let tail = object::Tail::of(key, tail_bytes)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
-        self.keep_tail(key, &tail)?;
+        self.keep_tail(key, &tail).await?;
         for (idx, stored) in tail.parts.stored.iter().enumerate() {
             let start = stored.offset as usize;
             let Some(end) = start.checked_add(stored.len as usize) else {
@@ -3004,7 +3187,7 @@ impl Cache {
             };
             // Best-effort per-part cache fill: `keep_part_checked` returns `Ok(false)` when a part
             // is already cached or does not fit the shard budget.
-            let _ = self.keep_part_checked(key, idx as u64, slice)?;
+            let _ = self.keep_part_checked(key, idx as u64, slice).await?;
         }
         Ok(true)
     }
@@ -3033,6 +3216,15 @@ impl Cache {
     /// How many bytes of objects are kept across all shards combined.
     pub fn bytes(&self) -> u64 {
         self.shards.iter().map(Shard::bytes).sum()
+    }
+
+    /// cladefs: the bytes it wrote to its disks since it opened, all shards' files together: each
+    /// object's tail and parts it keeps, whether a fetch read them or an upload seeded them
+    /// ([`Cache::keep_framed_object`]), in the blocks the disk takes of each write
+    /// ([`crate::direct::written`]). What the extent daemon's stats say of its cache, which
+    /// `scripts/budgets.py` allows its kernel to have written for it (board 17485).
+    pub fn written(&self) -> u64 {
+        self.shards.iter().map(|shard| shard.files.written.load(Ordering::Relaxed)).sum()
     }
 
     /// cladefs: what each shard keeps that an opening of its directory finds again (board 15001):
@@ -3091,9 +3283,9 @@ pub struct Holdings {
 }
 
 /// Locks the directory `dir`, as a cache that has it does: fails if another has. cladefs: a
-/// process's lock, which its death lets go, a simulated host's too (`host_fs::Flock`).
-fn lock(dir: &Path) -> io::Result<host_fs::Flock> {
-    match host_fs::Flock::try_lock(File::open(dir)?) {
+/// process's lock, which its death lets go, a simulated host's too (`host_fs::aio::Flock`).
+async fn lock(dir: &Path) -> io::Result<aio::Flock> {
+    match aio::Flock::try_lock(File::open(dir).await?).await {
         Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
             let held = format!("{}: another cache has it", dir.display());
             Err(io::Error::new(io::ErrorKind::WouldBlock, held))
@@ -3122,32 +3314,33 @@ impl Found {
 }
 
 /// cladefs: the file at `path`, opened to read, and to write if `write`, bypassing the host's page
-/// cache ([`crate::direct::bypass`], TASK-433.4), or failing if its file system can't (TASK-433.6).
-fn opened(path: &Path, write: bool) -> io::Result<File> {
-    let file = File::options().read(true).write(write).open(path)?;
+/// cache ([`crate::direct::aio::bypass`], TASK-433.4), or failing if its file system can't
+/// (TASK-433.6).
+async fn opened(path: &Path, write: bool) -> io::Result<File> {
+    let file = aio::OpenOptions::new().read(true).write(write).open(path).await?;
     // A directory where an object's file was is none, as a read of it would say, rather than
     // what bypassing the cache on it says (EPERM on macOS).
-    if file.metadata()?.is_dir() {
+    if file.metadata().await?.is_dir() {
         return Err(io::Error::from_raw_os_error(libc::EISDIR));
     }
-    crate::direct::bypass(&file, path)?;
+    crate::direct::aio::bypass(&file, path).await?;
     Ok(file)
 }
 
 /// The ranges of `file`, of `size` bytes, that hold data, not holes, as `SEEK_DATA` and
 /// `SEEK_HOLE` find them: all of it, on a filesystem that finds no holes.
-fn data(file: &File, size: u64) -> io::Result<Vec<Range<u64>>> {
-    host_fs::data_ranges(file, size)
+async fn data(file: &File, size: u64) -> io::Result<Vec<Range<u64>>> {
+    file.data_ranges(size).await
 }
 
 /// cladefs: the filesystem `dir` is on, checked once, as the cache opens: that its files bypass
 /// the host's page cache, or the cache fails to open, naming `dir` (TASK-433.6).
-fn bypassed(dir: &Path) -> io::Result<()> {
+async fn bypassed(dir: &Path) -> io::Result<()> {
     let path = dir.join(".bypass");
-    let mut options = host_fs::OpenOptions::new();
-    let file = options.create(true).truncate(true).read(true).write(true).open(&path)?;
-    let bypassed = crate::direct::bypass(&file, dir);
-    host_fs::remove_file(&path)?;
+    let mut options = aio::OpenOptions::new();
+    let file = options.create(true).truncate(true).read(true).write(true).open(&path).await?;
+    let bypassed = crate::direct::aio::bypass(&file, dir).await;
+    aio::remove_file(&path).await?;
     bypassed
 }
 
@@ -3177,8 +3370,8 @@ enum Change {
 /// 16703).
 const FILE_IO_LOCK_STRIPES: usize = 64;
 
-fn new_file_io_locks() -> Box<[RwLock<()>; FILE_IO_LOCK_STRIPES]> {
-    Box::new(std::array::from_fn(|_| RwLock::new(())))
+fn new_file_io_locks() -> Box<[AsyncRwLock<()>; FILE_IO_LOCK_STRIPES]> {
+    Box::new(std::array::from_fn(|_| AsyncRwLock::new(())))
 }
 
 /// The cache's files, under its directory, each its object's at its key: every change the cache
@@ -3193,24 +3386,28 @@ struct Files {
     /// `prune_empty_parents` (`rmdir`) so concurrent fills and evictions under the same parent
     /// directory never race into `NotFound` (board 16449). Leaf lock: never acquire `Shard::kept`,
     /// `Files::disk`, or perform data/fsync I/O while held.
-    parent_dirs: Mutex<()>,
-    /// Per-key leaf locks serializing `direct::write_at` / `punch` (exclusive) against other
-    /// writers and `direct::read_at` / `read_at_with` (shared) on the same cached object file
+    parent_dirs: AsyncMutex<()>,
+    /// Per-key leaf locks serializing `direct::aio::write_at` / `punch` (exclusive) against other
+    /// writers and `direct::aio::read_at` / `read_at_with` (shared) on the same cached object file
     /// (board 16703): compressed parts share 4 KiB `DIRECT_BLOCK`s and unaligned writes perform
     /// read-modify-write plus transient `i_size` extension before `set_len`. Leaf lock: never
     /// acquire `Shard::kept`, `Files::parent_dirs`, `Files::disk`, or `Cache::marker_locks` while
     /// held.
-    io_locks: Box<[RwLock<()>; FILE_IO_LOCK_STRIPES]>,
+    io_locks: Box<[AsyncRwLock<()>; FILE_IO_LOCK_STRIPES]>,
+    /// cladefs: the bytes it wrote to its files, as the disk takes them ([`Cache::written`]).
+    written: AtomicU64,
 }
 
 impl Files {
-    fn new_on(host: &crate::Host, dir: PathBuf) -> io::Result<Self> {
-        bypassed(&dir)?;
+    async fn new_on(host: &crate::Host, dir: PathBuf) -> io::Result<Self> {
+        bypassed(&dir).await?;
+        let disk = host_fs::blocking_async(|| HostDisk::of_on(host, &dir)).await?;
         Ok(Self {
-            disk: Mutex::new(HostDisk::of_on(host, &dir)?),
+            disk: Mutex::new(disk),
             dir,
-            parent_dirs: Mutex::new(()),
+            parent_dirs: AsyncMutex::new(()),
             io_locks: new_file_io_locks(),
+            written: AtomicU64::new(0),
         })
     }
 
@@ -3219,12 +3416,13 @@ impl Files {
         Self {
             disk: Mutex::new(HostDisk::in_memory(crate::host_disk::Sample::default)),
             dir,
-            parent_dirs: Mutex::new(()),
+            parent_dirs: AsyncMutex::new(()),
             io_locks: new_file_io_locks(),
+            written: AtomicU64::new(0),
         }
     }
 
-    fn io_lock(&self, key: &str) -> &RwLock<()> {
+    fn io_lock(&self, key: &str) -> &AsyncRwLock<()> {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         for b in key.as_bytes() {
             h ^= u64::from(*b);
@@ -3249,18 +3447,18 @@ impl Files {
     /// failed creates/renames do not leak empty directories until restart (board 15051). Continues
     /// climbing past `NotFound` (e.g. a partial `create_dir_all`), stops cleanly on non-empty
     /// directories, and returns `Err` only on a disk I/O error so callers can retry later.
-    fn prune_empty_parents(&self, path: &Path) -> io::Result<()> {
-        let _dirs = self.parent_dirs.lock().unwrap();
-        self.prune_empty_parents_locked(path)
+    async fn prune_empty_parents(&self, path: &Path) -> io::Result<()> {
+        let _dirs = self.parent_dirs.lock().await;
+        self.prune_empty_parents_locked(path).await
     }
 
-    fn prune_empty_parents_locked(&self, path: &Path) -> io::Result<()> {
+    async fn prune_empty_parents_locked(&self, path: &Path) -> io::Result<()> {
         let mut dir = path.parent();
         while let Some(parent) = dir {
             if parent == self.dir || !parent.starts_with(&self.dir) {
                 break;
             }
-            match host_fs::remove_dir(parent) {
+            match aio::remove_dir(parent).await {
                 Ok(()) => dir = parent.parent(),
                 Err(err) if err.kind() == io::ErrorKind::NotFound => dir = parent.parent(),
                 Err(err) if is_disk_io_error(&err) => return Err(err),
@@ -3275,66 +3473,91 @@ impl Files {
     /// empty, syncing every walked directory post-order so any unsynced unlink from before a
     /// daemon restart is durable before the shard omits that key from `may_hold` (review 394
     /// #2396). Returns whether there is any.
-    fn walk(&self, rel: &Path, found: &mut Vec<(String, Found)>) -> io::Result<bool> {
-        let mut any = false;
-        let dir = self.dir.join(rel);
-        for entry in host_fs::read_dir(&dir)? {
-            let entry = entry?;
-            let (rel, kind) = (rel.join(entry.file_name()), entry.file_type()?);
-            let path = self.dir.join(&rel);
-            if kind.is_dir() {
-                if self.walk(&rel, found)? {
-                    any = true;
-                } else if let Err(err) = host_fs::remove_dir(&path)
-                    && err.kind() != io::ErrorKind::NotFound
-                {
-                    return Err(err);
+    async fn walk(&self, rel: &Path, found: &mut Vec<(String, Found)>) -> io::Result<bool> {
+        struct Frame {
+            rel: PathBuf,
+            dir: PathBuf,
+            entries: aio::ReadDir,
+            any: bool,
+        }
+
+        let root_dir = self.dir.join(rel);
+        let mut stack = vec![Frame {
+            rel: rel.to_owned(),
+            entries: aio::read_dir(&root_dir).await?,
+            dir: root_dir,
+            any: false,
+        }];
+        while let Some(frame) = stack.last_mut() {
+            if let Some(entry) = frame.entries.next_entry().await? {
+                let child_rel = frame.rel.join(entry.file_name());
+                let kind = entry.file_type().await?;
+                let path = self.dir.join(&child_rel);
+                if kind.is_dir() {
+                    let entries = aio::read_dir(&path).await?;
+                    stack.push(Frame { rel: child_rel, dir: path, entries, any: false });
+                    continue;
                 }
-                continue;
-            }
-            let object = match rel.to_str() {
-                Some(key) if kind.is_file() => match self.found(&path, key) {
-                    Ok(object) => object.map(|object| (key.to_owned(), object)),
-                    Err(err) => {
-                        log::warn!("cladefs: reading {} in the cache: {err}", path.display());
-                        None
+                let object = match child_rel.to_str() {
+                    Some(key) if kind.is_file() => match self.found(&path, key).await {
+                        Ok(object) => object.map(|object| (key.to_owned(), object)),
+                        Err(err) => {
+                            log::warn!("cladefs: reading {} in the cache: {err}", path.display());
+                            None
+                        }
+                    },
+                    _ => None,
+                };
+                match object {
+                    Some(object) => {
+                        found.push(object);
+                        frame.any = true;
                     }
-                },
-                _ => None,
-            };
-            match object {
-                Some(object) => {
-                    found.push(object);
-                    any = true;
+                    None => {
+                        log::warn!(
+                            "cladefs: removing {} from the cache: no object",
+                            path.display()
+                        );
+                        aio::remove_file(&path).await?;
+                    }
                 }
-                None => {
-                    log::warn!("cladefs: removing {} from the cache: no object", path.display());
-                    host_fs::remove_file(&path)?;
+            } else {
+                let done = stack.pop().unwrap();
+                aio::sync_dir(&done.dir).await?;
+                if let Some(parent) = stack.last_mut() {
+                    if done.any {
+                        parent.any = true;
+                    } else if let Err(err) = aio::remove_dir(&done.dir).await
+                        && err.kind() != io::ErrorKind::NotFound
+                    {
+                        return Err(err);
+                    }
+                } else {
+                    return Ok(done.any);
                 }
             }
         }
-        host_fs::sync_dir(&dir)?;
-        Ok(any)
+        Ok(false)
     }
 
     /// The object at `key` the file at `path` holds, if its tail, at its end, passes its checks:
     /// its tail read, and where the file holds data, none of its parts.
-    fn found(&self, path: &Path, key: &str) -> io::Result<Option<Found>> {
-        let file = opened(path, false)?;
-        let metadata = file.metadata()?;
+    async fn found(&self, path: &Path, key: &str) -> io::Result<Option<Found>> {
+        let file = opened(path, false).await?;
+        let metadata = file.metadata().await?;
         let size = metadata.len();
         let Some(at) = size.checked_sub(TRAILER) else { return Ok(None) };
         let mut trailer = vec![0; TRAILER as usize];
-        self.read_exact(&file, &mut trailer, at)?;
+        self.read_exact(&file, &mut trailer, at).await?;
         let Ok(frame) = Frame::of_trailer(&trailer) else { return Ok(None) };
         if frame.size() != size {
             return Ok(None);
         }
         let tail = frame.tail();
         let mut bytes = vec![0; (tail.end - tail.start) as usize];
-        self.read_exact(&file, &mut bytes, tail.start)?;
+        self.read_exact(&file, &mut bytes, tail.start).await?;
         let Ok(tail) = object::Tail::of(key, bytes) else { return Ok(None) };
-        let data = data(&file, size)?;
+        let data = data(&file, size).await?;
         let stored = (0..).zip(&tail.parts.stored);
         let kept = stored.filter(|(_, stored)| holds(&data, stored.range())).map(|(part, _)| part);
         let kept = kept.collect();
@@ -3342,33 +3565,34 @@ impl Files {
     }
 
     /// Makes the file of the object at `key`, of `size` bytes, if there is none.
-    fn create(&self, key: &str, size: u64) -> io::Result<()> {
+    async fn create(&self, key: &str, size: u64) -> io::Result<()> {
         if !self.done(Change::Create) {
             return Ok(());
         }
         let path = self.path(key);
         let file = {
-            let _dirs = self.parent_dirs.lock().unwrap();
+            let _dirs = self.parent_dirs.lock().await;
             if let Some(parent) = path.parent()
-                && let Err(err) = host_fs::create_dir_all(parent)
+                && let Err(err) = aio::create_dir_all(parent).await
             {
                 // Best-effort cleanup; `keep_tail`'s `settle` retries via `evict` if disk I/O fails.
-                let _ = self.prune_empty_parents_locked(&path);
+                let _ = self.prune_empty_parents_locked(&path).await;
                 return Err(err);
             }
-            match host_fs::OpenOptions::new().create(true).write(true).truncate(false).open(&path) {
+            match aio::OpenOptions::new().create(true).write(true).truncate(false).open(&path).await
+            {
                 Ok(file) => file,
                 Err(err) => {
                     // Best-effort cleanup; `keep_tail`'s `settle` retries via `evict` if disk I/O fails.
-                    let _ = self.prune_empty_parents_locked(&path);
+                    let _ = self.prune_empty_parents_locked(&path).await;
                     return Err(err);
                 }
             }
         };
         // Its file is the object's size from the first, so that what is not written to it is a
         // hole: some filesystems (APFS) fill what a write past the end skips.
-        if file.metadata()?.len() < size && self.done(Change::Resize) {
-            file.set_len(size)?;
+        if file.metadata().await?.len() < size && self.done(Change::Resize) {
+            file.set_len(size).await?;
         }
         Ok(())
     }
@@ -3376,31 +3600,32 @@ impl Files {
     /// Writes `bytes` at `offset` in the file of the object at `key`, bypassing the host's page
     /// cache ([`crate::direct`], TASK-433.4): the cache's copies are on its disk alone, what is
     /// held in memory the fetchers' to hold, within their budget.
-    fn write(&self, key: &str, offset: u64, bytes: &[u8]) -> io::Result<()> {
-        let _io = self.io_lock(key).write().unwrap();
-        let file = opened(&self.path(key), true)?;
+    async fn write(&self, key: &str, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        let _io = self.io_lock(key).write().await;
+        let file = opened(&self.path(key), true).await?;
         for piece in self.pieces(Change::Write, offset..offset + bytes.len() as u64) {
             let from = (piece.start - offset) as usize..(piece.end - offset) as usize;
             let mut tail = crate::direct::Tail::default();
-            crate::direct::write_at(&file, &mut tail, &bytes[from], piece.start)?;
+            crate::direct::aio::write_at(&file, &mut tail, &bytes[from], piece.start).await?;
+            self.written.fetch_add(crate::direct::written(&piece), Ordering::Relaxed);
         }
         Ok(())
     }
 
     /// Frees the blocks wholly within `place` in the file of the object at `key`, which reads
     /// zeros there after.
-    fn punch(&self, key: &str, place: Range<u64>) -> io::Result<()> {
-        let _io = self.io_lock(key).write().unwrap();
-        let file = File::options().write(true).open(self.path(key))?;
+    async fn punch(&self, key: &str, place: Range<u64>) -> io::Result<()> {
+        let _io = self.io_lock(key).write().await;
+        let file = aio::OpenOptions::new().write(true).open(self.path(key)).await?;
         for piece in self.pieces(Change::Punch, place) {
-            punch(&file, piece.start, piece.end - piece.start)?;
+            punch(&file, piece.start, piece.end - piece.start).await?;
         }
         Ok(())
     }
 
-    fn remove_file(&self, key: &str) -> io::Result<()> {
+    async fn remove_file(&self, key: &str) -> io::Result<()> {
         match self.done(Change::Remove) {
-            true => host_fs::remove_file(self.path(key)),
+            true => aio::remove_file(self.path(key)).await,
             false => Ok(()),
         }
     }
@@ -3408,10 +3633,10 @@ impl Files {
     /// Opens `key`'s parent directory before `unlink` so [`Files::sync_removed_parent`] fsyncs the
     /// exact directory inode that held `key` even if a concurrent prune + create replaces that
     /// path name (review 394 #2397). Returns `Ok(None)` if the parent directory is already absent.
-    fn open_parent_for_remove(&self, key: &str) -> io::Result<Option<File>> {
+    async fn open_parent_for_remove(&self, key: &str) -> io::Result<Option<File>> {
         let path = self.path(key);
         let parent = path.parent().unwrap_or(&self.dir);
-        match host_fs::File::open(parent) {
+        match aio::File::open(parent).await {
             Ok(file) => Ok(Some(file)),
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(err) => Err(err),
@@ -3423,7 +3648,7 @@ impl Files {
     /// pruned-and-recreated directory nor an ancestor `rmdir` can remain unsynced across power
     /// loss before peers treat the shard as no longer holding `key` (board 15553, review 394
     /// #2397).
-    fn sync_removed_parent(&self, key: &str, pinned_parent: Option<File>) -> io::Result<()> {
+    async fn sync_removed_parent(&self, key: &str, pinned_parent: Option<File>) -> io::Result<()> {
         let path = self.path(key);
         let parent = path.parent().unwrap_or(&self.dir);
         let mut dir = match pinned_parent {
@@ -3431,7 +3656,7 @@ impl Files {
                 // On filesystems where `fsync` on a concurrently `rmdir`'d subdirectory fd returns
                 // `ENOENT`, ignore `NotFound` for subdirectories below `self.dir` and continue
                 // syncing every surviving ancestor up to `self.dir` inclusive (board 16449).
-                match file.sync_all() {
+                match file.sync_all().await {
                     Ok(()) => {}
                     Err(err) if err.kind() == io::ErrorKind::NotFound && parent != self.dir => {}
                     Err(err) => return Err(err),
@@ -3447,7 +3672,7 @@ impl Files {
             None => parent,
         };
         loop {
-            match host_fs::sync_dir(dir) {
+            match aio::sync_dir(dir).await {
                 Ok(()) => {}
                 Err(err) if err.kind() == io::ErrorKind::NotFound && dir != self.dir => {}
                 Err(err) => return Err(err),
@@ -3465,62 +3690,62 @@ impl Files {
     /// cladefs: removes the file of the object at `key`, if there, durably: its directory synced,
     /// so that a marker settled after ([`SUPERSEDING`]) goes no sooner than it on another disk
     /// (Codex's review, hotbed review 212), then prunes any empty parent directories (board 15051).
-    fn remove_durably(&self, key: &str) -> io::Result<()> {
-        let pinned = self.open_parent_for_remove(key)?;
-        match self.remove_file(key) {
+    async fn remove_durably(&self, key: &str) -> io::Result<()> {
+        let pinned = self.open_parent_for_remove(key).await?;
+        match self.remove_file(key).await {
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             removed => removed?,
         }
-        self.sync_removed_parent(key, pinned)?;
-        self.prune_empty_parents(&self.path(key))
+        self.sync_removed_parent(key, pinned).await?;
+        self.prune_empty_parents(&self.path(key)).await
     }
 
     /// Moves the file at `from` to be that of the object at `key`, replacing any there.
-    fn rename(&self, from: &Path, key: &str) -> io::Result<()> {
+    async fn rename(&self, from: &Path, key: &str) -> io::Result<()> {
         let path = self.path(key);
-        let _dirs = self.parent_dirs.lock().unwrap();
+        let _dirs = self.parent_dirs.lock().await;
         if let Some(parent) = path.parent() {
-            host_fs::create_dir_all(parent)?;
+            aio::create_dir_all(parent).await?;
         }
         if !self.done(Change::Rename) {
             return Ok(());
         }
-        host_fs::rename(from, &path)
+        aio::rename(from, &path).await
     }
 
     /// The bytes at `place` in the file of the object at `key`, read bypassing the host's page
     /// cache ([`Files::write`]).
-    fn read(&self, key: &str, place: Range<u64>) -> io::Result<Vec<u8>> {
-        let _io = self.io_lock(key).read().unwrap();
+    async fn read(&self, key: &str, place: Range<u64>) -> io::Result<Vec<u8>> {
+        let _io = self.io_lock(key).read().await;
         let mut bytes = vec![0; (place.end - place.start) as usize];
-        let file = opened(&self.path(key), false)?;
-        self.read_exact(&file, &mut bytes, place.start)?;
+        let file = opened(&self.path(key), false).await?;
+        self.read_exact(&file, &mut bytes, place.start).await?;
         Ok(bytes)
     }
 
-    fn read_with<R>(
+    async fn read_with<R>(
         &self,
         key: &str,
         place: Range<u64>,
         f: impl FnOnce(&mut [u8]) -> R,
     ) -> io::Result<R> {
-        let _io = self.io_lock(key).read().unwrap();
-        let file = opened(&self.path(key), false)?;
+        let _io = self.io_lock(key).read().await;
+        let file = opened(&self.path(key), false).await?;
         let len = (place.end - place.start) as usize;
-        if place.start + len as u64 > file.metadata()?.len() {
+        if place.start + len as u64 > file.metadata().await?.len() {
             return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
         }
-        crate::direct::read_at_with(&file, place.start, len, f)
+        crate::direct::aio::read_at_with(&file, place.start, len, f).await
     }
 
-    /// cladefs: reads all of `bytes` at `at` in `file`, as [`crate::direct::read_at`] does, failing
-    /// as `read_exact_at` does if the file ends before them (`UnexpectedEof`): one that shrank
-    /// behind the cache's back.
-    fn read_exact(&self, file: &File, bytes: &mut [u8], at: u64) -> io::Result<()> {
-        if at + bytes.len() as u64 > file.metadata()?.len() {
+    /// cladefs: reads all of `bytes` at `at` in `file`, as [`crate::direct::aio::read_at`] does,
+    /// failing as `read_exact_at` does if the file ends before them (`UnexpectedEof`): one that
+    /// shrank behind the cache's back.
+    async fn read_exact(&self, file: &File, bytes: &mut [u8], at: u64) -> io::Result<()> {
+        if at + bytes.len() as u64 > file.metadata().await?.len() {
             return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
         }
-        crate::direct::read_at(file, bytes, at)
+        crate::direct::aio::read_at(file, bytes, at).await
     }
 
     /// Whether `change`, which isn't a write, is made.
@@ -3536,8 +3761,8 @@ impl Files {
 
 /// Frees the blocks wholly within `len` bytes at `offset` of `file`, which reads zeros there after.
 /// macOS punches whole blocks only, so a part's last partial block stays.
-fn punch(file: &File, offset: u64, len: u64) -> io::Result<()> {
+async fn punch(file: &File, offset: u64, len: u64) -> io::Result<()> {
     #[cfg(target_os = "macos")]
     let len = len / BLOCK * BLOCK;
-    host_fs::punch_hole(file, offset, len)
+    file.punch_hole(offset, len).await
 }

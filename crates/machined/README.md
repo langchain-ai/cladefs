@@ -31,6 +31,11 @@ CladeFS high-density stack out of the box:
   (`disk: true`, vsock `stream` on port `0x4658_0000`) paired with a backend-served `PUT /pmem/root`
   sized to the disk cell (or `root_dax_window_bytes`), backed by either a caller-supplied
   `memory_backend_socket` or an automatically managed host-local ephemeral `Kind::Memory` cell.
+  The guest's RAM must hold what its `virtio_extent` driver pins for the windows at probe (about
+  35 MiB a TiB) twice over (board 17376); a host whose KVM has no TDP MMU (`kvm.tdp_mmu`,
+  `kvm_intel.ept`, `kvm_amd.npt`) takes at most 512 GiB of windows a VM, as does a restore of a
+  snapshot whose guest sees VMX or SVM (booted before machined hid them); the snapshot sidecar
+  records the windows so a restore checks them before Firecracker loads it (board 17371).
 - **Virtio-balloon (`balloon: true`):** configures `free_page_reporting: true`, `deflate_on_oom:
   true`, `stats_polling_interval_s: 0` (zero idle polling wakeups).
 - **Zero-thread userspace networking (`Network`):** creates a point-to-point TAP interface per
@@ -87,7 +92,9 @@ machined --images /var/lib/machined/images --state /var/lib/machined/state \
   `snapshot_path` so `RestoreMachine` enforces matching `cpu_fingerprint` and network contracts
   before resuming any vCPU.
 - **Portable CPU templates (`MachineSpec.cpu_template`, Linux Firecracker):** leave empty (`""`)
-  for raw host-passthrough (strict `vendor_id:cpu_family:model:stepping` match on restore), or set
+  for raw host-passthrough (strict `vendor_id:cpu_family:model:stepping` match on restore; on
+  x86_64 a `PUT /cpu-config` clears only VMX and SVM, as a nested guest would make KVM allocate
+  ~10 bytes of host memory a page of every DAX window outside every budget, board 17371), or set
   `"auto"` (`"x86-64-v3"` on x86_64, `"armv8.0"` on aarch64), `"x86-64-v3"`, `"x86-64-v2"`,
   `"armv8.0"`, or a Firecracker static template (`"T2A"`, `"T2CL"`, `"T2S"`, `"T2"`, `"C3"`,
   `"V1N1"`). Custom portable baselines apply via Firecracker's `PUT /cpu-config` (masking

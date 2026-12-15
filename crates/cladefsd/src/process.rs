@@ -275,6 +275,7 @@ pub fn line() -> String {
 /// (`RssAnon`, `RssShmem`): 0 of what it doesn't say.
 #[cfg(not(target_os = "macos"))]
 fn resident() -> (u64, u64) {
+    // Reading procfs process memory stats is outside the simulation.
     let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
     (kib_of(&status, "RssAnon:") << 10, kib_of(&status, "RssShmem:") << 10)
 }

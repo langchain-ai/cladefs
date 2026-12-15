@@ -451,8 +451,7 @@ async fn bench_raw_meta() {
 /// `bucket_cell::cache::Cache` (52 `host_fs` sites): keep_part, part hit (seq & 16t), tail hit, eviction.
 async fn bench_part_cache() {
     let dir = bench_dir();
-    let cache =
-        Arc::new(local_cell::upload::blocking(|| Cache::open(dir.path(), 512 << 20)).unwrap());
+    let cache = Arc::new(Cache::open(dir.path(), 512 << 20).await.unwrap());
 
     let build_single_part = |key: &str, part_len: usize, seed: u64| -> (Tail, Vec<u8>) {
         let secret = Secret::random();
@@ -486,7 +485,7 @@ async fn bench_part_cache() {
         })
         .collect();
     for (k, t, _) in &objects_64k {
-        local_cell::upload::blocking(|| cache.keep_tail(k, t)).unwrap();
+        cache.keep_tail(k, t).await.unwrap();
     }
 
     // keep_part (64 KiB single-part objects)
@@ -497,8 +496,7 @@ async fn bench_part_cache() {
         let t0 = Instant::now();
         for (k, _, part_bytes) in &objects_64k {
             let s = Instant::now();
-            let kept =
-                local_cell::upload::blocking(|| cache.keep_part_checked(k, 0, part_bytes)).unwrap();
+            let kept = cache.keep_part_checked(k, 0, part_bytes).await.unwrap();
             let elapsed = s.elapsed();
             assert!(kept, "part-cache/keep-64k {k} was not stored");
             lats.push(elapsed);
@@ -519,7 +517,7 @@ async fn bench_part_cache() {
         for i in 0..ops {
             let (k, _, part_bytes) = &objects_64k[i % ops_64k];
             let s = Instant::now();
-            let got = local_cell::upload::blocking(|| cache.part(k, 0)).unwrap();
+            let got = cache.part(k, 0).await.unwrap();
             let elapsed = s.elapsed();
             assert_eq!(got.as_deref().map(<[u8]>::len), Some(part_bytes.len()));
             lats.push(elapsed);
@@ -550,7 +548,7 @@ async fn bench_part_cache() {
                 for i in 0..per_task {
                     let (k, expected_len) = &kl[(i + task_id * 17) % ops_64k];
                     let s = Instant::now();
-                    let got = local_cell::upload::blocking(|| c.part(k, 0)).unwrap();
+                    let got = c.part(k, 0).await.unwrap();
                     let elapsed = s.elapsed();
                     assert_eq!(got.as_deref().map(<[u8]>::len), Some(*expected_len));
                     lats.push(elapsed);
@@ -576,7 +574,7 @@ async fn bench_part_cache() {
         let key_1m = "0000000000000/0000000000001/s/0000000010000";
         let ops = 32usize;
         let (tail_1m, parts_1m) = build_multi_part(key_1m, ops, 500);
-        local_cell::upload::blocking(|| cache.keep_tail(key_1m, &tail_1m)).unwrap();
+        cache.keep_tail(key_1m, &tail_1m).await.unwrap();
 
         let mut lats = Vec::with_capacity(ops);
         let snap = heap::Snapshot::start();
@@ -584,10 +582,7 @@ async fn bench_part_cache() {
         let t0 = Instant::now();
         for (i, part_bytes) in parts_1m.iter().enumerate() {
             let s = Instant::now();
-            let kept = local_cell::upload::blocking(|| {
-                cache.keep_part_checked(key_1m, i as u64, part_bytes)
-            })
-            .unwrap();
+            let kept = cache.keep_part_checked(key_1m, i as u64, part_bytes).await.unwrap();
             let elapsed = s.elapsed();
             assert!(kept, "part-cache/keep-1m part {i} was not stored");
             lats.push(elapsed);
@@ -603,7 +598,7 @@ async fn bench_part_cache() {
         let t0 = Instant::now();
         for (i, part_bytes) in parts_1m.iter().enumerate() {
             let s = Instant::now();
-            let got = local_cell::upload::blocking(|| cache.part(key_1m, i as u64)).unwrap();
+            let got = cache.part(key_1m, i as u64).await.unwrap();
             let elapsed = s.elapsed();
             assert_eq!(got.as_deref().map(<[u8]>::len), Some(part_bytes.len()));
             lats.push(elapsed);
@@ -624,7 +619,7 @@ async fn bench_part_cache() {
         for i in 0..ops {
             let (k, _, _) = &objects_64k[i % ops_64k];
             let s = Instant::now();
-            let got = local_cell::upload::blocking(|| cache.tail(k)).unwrap();
+            let got = cache.tail(k).await.unwrap();
             let elapsed = s.elapsed();
             assert!(got.is_some());
             lats.push(elapsed);
@@ -638,19 +633,15 @@ async fn bench_part_cache() {
     // eviction churn (tight 4 MiB cap while inserting 128 x 64 KiB single-part objects = ~8 MiB)
     {
         let evict_dir = bench_dir();
-        let tight =
-            local_cell::upload::blocking(|| Cache::open(evict_dir.path(), 4 << 20)).unwrap();
+        let tight = Cache::open(evict_dir.path(), 4 << 20).await.unwrap();
         let mut lats = Vec::with_capacity(ops_64k);
         let snap = heap::Snapshot::start();
         let cpu0 = cpu_micros();
         let t0 = Instant::now();
         for (k, t, part_bytes) in &objects_64k {
             let s = Instant::now();
-            let kept = local_cell::upload::blocking(|| {
-                tight.keep_tail(k, t)?;
-                tight.keep_part_checked(k, 0, part_bytes)
-            })
-            .unwrap();
+            tight.keep_tail(k, t).await.unwrap();
+            let kept = tight.keep_part_checked(k, 0, part_bytes).await.unwrap();
             let elapsed = s.elapsed();
             assert!(kept, "part-cache/evict-64k {k} was not stored");
             lats.push(elapsed);

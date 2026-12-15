@@ -5,6 +5,7 @@
 //! The userfaultfd a VM process hands its memory backend: the faults it reads, and the pages it
 //! installs, each by an ioctl on the descriptor (`include/uapi/linux/userfaultfd.h`).
 
+// VM userfaultfd descriptor runs outside the simulation.
 use std::fs::File;
 use std::os::fd::{AsRawFd, BorrowedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -124,6 +125,7 @@ impl Uffd {
     /// `file`, checked to be a userfaultfd: its anonymous inode's.
     pub fn new(file: File) -> std::io::Result<Self> {
         let fd = format!("/proc/self/fd/{}", file.as_raw_fd());
+        // Inspecting procfs fd target for userfaultfd validation runs outside the simulation.
         let is = std::fs::read_link(fd)?;
         if is.as_os_str() != "anon_inode:[userfaultfd]" {
             return Err(std::io::Error::other(format!(

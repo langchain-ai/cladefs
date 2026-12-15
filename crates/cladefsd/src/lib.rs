@@ -269,6 +269,7 @@ pub fn bind_owner_only(socket: impl AsRef<Path>) -> std::io::Result<UnixListener
 #[cfg_attr(madsim, allow(dead_code))]
 pub(crate) struct OwnedListener {
     pub listener: UnixListener,
+    // Daemon Unix socket lock file lives on the host outside the simulation.
     pub _lock: std::fs::File,
     /// `(st_dev, st_ino)` captured from the private staging socket before publishing at `socket`
     /// so startup rollback verifies ownership without racing a replaceable public path (review 910
@@ -281,6 +282,7 @@ pub(crate) struct OwnedListener {
 /// without leaking inodes (board 15892, review 566 #3642).
 pub(crate) struct OwnedGrantListener {
     pub listener: UnixListener,
+    // Tenant Unix socket lock file lives on the host outside the simulation.
     pub lock: std::fs::File,
     pub lock_dir: std::path::PathBuf,
     pub pin_path: std::path::PathBuf,
@@ -316,7 +318,8 @@ pub(crate) fn bind_daemon_socket(socket: impl AsRef<Path>) -> std::io::Result<Ow
         match bind_given_inner(socket, 0o600, None, None, Some(&pin_path), false) {
             Ok(bound) => bound,
             Err(err) => {
-                // Remove the temporary socket binding on teardown. It may already be gone.
+                // Remove the temporary socket binding on teardown (outside the simulation). It may
+                // already be gone.
                 let _ = std::fs::remove_dir(&lock_dir);
                 return Err(err);
             }
@@ -341,7 +344,8 @@ pub(crate) fn bind_daemon_socket_given(
     {
         Ok(bound) => bound,
         Err(err) => {
-            // Remove the temporary socket binding on teardown. It may already be gone.
+            // Remove the temporary socket binding on teardown (outside the simulation). It may
+            // already be gone.
             let _ = std::fs::remove_dir(&lock_dir);
             return Err(err);
         }
@@ -353,6 +357,7 @@ pub(crate) fn bind_daemon_socket_given(
 /// beside `socket` (retrying on `EINTR` and on concurrent revoke lock-directory cleanup), returning
 /// `AlreadyExists` if another live owner already holds it, together with `lock_dir` and the path
 /// of the inode-pinning hard link `.{name}.lock/pin`.
+// Host Unix domain socket lock directories live outside the simulation.
 fn lock_daemon_socket(
     socket: &Path,
 ) -> std::io::Result<(std::fs::File, std::path::PathBuf, std::path::PathBuf)> {
@@ -364,11 +369,13 @@ fn lock_daemon_socket(
     lock_name.push(".lock");
     let lock_dir = socket.with_file_name(lock_name);
     for _ in 0..4 {
+        // Host Unix socket lock directory lives outside the simulation.
         match std::fs::DirBuilder::new().mode(0o700).create(&lock_dir) {
             Ok(()) => {}
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(err) => return Err(err),
         }
+        // Host Unix socket lock directory lives outside the simulation.
         let file = match std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
@@ -405,6 +412,7 @@ fn lock_daemon_socket(
             }
             return Err(err);
         }
+        // Host Unix socket lock directory lives outside the simulation.
         let path_meta = match std::fs::symlink_metadata(&lock_dir) {
             Ok(meta) => meta,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
@@ -486,6 +494,7 @@ fn create_private_staging_dir(socket: &Path) -> std::io::Result<std::path::PathB
         let seq = BIND_STAGING_SEQ.fetch_add(1, Ordering::Relaxed) as u16;
         let tag = base.wrapping_add(seq);
         let private = socket.with_file_name(format!(".{tag:04x}"));
+        // Host Unix socket staging directory lives outside the simulation.
         match std::fs::DirBuilder::new().mode(0o700).create(&private) {
             Ok(()) => return Ok(private),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -529,11 +538,13 @@ fn bind_given_inner(
     let private = create_private_staging_dir(socket)?;
     let bound = private.join("s");
     let listener = UnixListener::bind(&bound).and_then(|listener| {
+        // Host Unix socket permissions and inode pins live outside the simulation.
         std::os::unix::fs::chown(&bound, uid, gid)?;
         std::fs::set_permissions(&bound, std::fs::Permissions::from_mode(mode))?;
         let bound_meta = std::fs::symlink_metadata(&bound)?;
         let dev_ino = (bound_meta.dev(), bound_meta.ino());
         if let Some(pin_path) = pin_path {
+            // Host Unix socket inode pin lives outside the simulation.
             let pinned = match std::fs::symlink_metadata(pin_path) {
                 Ok(meta) if meta.file_type().is_socket() => Some((meta.dev(), meta.ino())),
                 Ok(_) => {
@@ -547,6 +558,7 @@ fn bind_given_inner(
             };
             let publish_pinned = |had_pin: bool| -> std::io::Result<()> {
                 if had_pin {
+                    // Host Unix socket inode pin lives outside the simulation.
                     match std::fs::remove_file(pin_path) {
                         Ok(()) => {}
                         Err(rm) if rm.kind() == std::io::ErrorKind::NotFound => {}
@@ -555,15 +567,18 @@ fn bind_given_inner(
                 }
                 // Pin the new socket inode inside our private `.lock` directory BEFORE linking at
                 // `socket` so even a `SIGKILL` right after `hard_link(&bound, socket)` leaves the
-                // published inode pinned against recycling (review 496 #3118).
+                // published inode pinned against recycling (review 496 #3118); host Unix sockets
+                // live outside the simulation.
                 std::fs::hard_link(&bound, pin_path)?;
                 if let Err(err) = std::fs::hard_link(&bound, socket) {
-                    // Remove the temporary socket binding on teardown. It may already be gone.
+                    // Remove the temporary socket binding on teardown (outside the simulation). It
+                    // may already be gone.
                     let _ = std::fs::remove_file(pin_path);
                     return Err(err);
                 }
                 Ok(())
             };
+            // Host Unix socket path lives outside the simulation.
             match std::fs::symlink_metadata(socket) {
                 Ok(meta)
                     if meta.file_type().is_socket() && pinned == Some((meta.dev(), meta.ino())) =>
@@ -571,7 +586,7 @@ fn bind_given_inner(
                     // Board 5227 (TASK-727, review 495 #3112/#3113, review 496 #3118): `socket` is
                     // the exact still-pinned socket inode previously published under this `.lock`,
                     // and its daemon is dead because we hold `flock(LOCK_EX)`. Unlink it before
-                    // rotating the pin and linking the new socket.
+                    // rotating the pin and linking the new socket (outside the simulation).
                     match std::fs::remove_file(socket) {
                         Ok(()) => {}
                         Err(rm) if rm.kind() == std::io::ErrorKind::NotFound => {}
@@ -587,7 +602,8 @@ fn bind_given_inner(
                 {
                     // Review 566 #3641: legacy pre-lock tenant socket left behind after a base
                     // build drained/exited. Kernel confirmed `ECONNREFUSED` (no live listener on
-                    // this inode), so adopt it under our exclusive `.lock/pin` on upgrade.
+                    // this inode), so adopt it under our exclusive `.lock/pin` on upgrade
+                    // (outside the simulation).
                     match std::fs::remove_file(socket) {
                         Ok(()) => {}
                         Err(rm) if rm.kind() == std::io::ErrorKind::NotFound => {}
@@ -607,6 +623,7 @@ fn bind_given_inner(
                 Err(err) => return Err(err),
             }
         } else {
+            // Host Unix socket link lives outside the simulation.
             std::fs::hard_link(&bound, socket)?;
         }
         // The moment it is at `socket`, which tests look at.
@@ -627,6 +644,7 @@ fn remove_unfinished(private: &Path, bound: &Path) -> std::io::Result<()> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
         removed => removed,
     };
+    // Host Unix socket staging paths live outside the simulation.
     gone(std::fs::remove_file(bound))?;
     gone(std::fs::remove_dir(private))
 }

@@ -34,7 +34,7 @@ zerocopy.workspace = true
 cladefs_core = { workspace = true, features = ["tests-kms"] }
 fuzz_engine.workspace = true
 proptest.workspace = true
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 
 [lints]
 workspace = true

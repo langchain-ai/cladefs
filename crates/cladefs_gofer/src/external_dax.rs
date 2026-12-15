@@ -10,11 +10,11 @@
 //! DAX window.
 
 use anyhow::{Context, Result, ensure};
-use block_device::{BlockDevice, Contents};
+use block_device::{BlockDevice, Contents, Extents};
 use cladefs_core::dax::{Anew, DaxWindowTracker, PageOps, PageStateTable, Private};
 use cladefs_core::pages::{ArenaId, PhysLocation};
 use cladefs_core::protocol::MAX_WINDOW;
-use cladefs_core::{CellId, MappingContents, WindowMapping, slabs};
+use cladefs_core::{CellId, Errno, MappingContents, WindowMapping, slabs};
 use cladefs_wire::{CellClient, CustomStage, DaemonConnection, DaemonDevice};
 use extent_device::DeviceHolder;
 use std::collections::HashMap;
@@ -25,9 +25,10 @@ use std::os::unix::net::UnixStream;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::ptr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
+use unkernel_host::dax::FAULT_RETRY_BUDGET;
 use unkernel_host::dax::dirty::{DirtyCommit, DirtyPages, DirtyReport};
 use unkernel_host::{
     DAX_DEFAULT_BASE, DAX_MAX_LINEAR_BYTES, DAX_PAGE_SIZE, DAX_SECTION_SIZE, DAX_SUBSECTION_SIZE,
@@ -43,6 +44,103 @@ pub const DEFAULT_DAX_PRIVATE_MIB: u64 = 64;
 
 /// Demand-fault coalescing window size (64 KiB).
 const FAULT_CHUNK_BYTES: u64 = 64 * 1024;
+
+/// A demand fault's first wait after transient storage trouble, which doubles up to
+/// [`FAULT_RETRY_MAX_DELAY`] until [`FAULT_RETRY_BUDGET`] runs out.
+const FAULT_RETRY_FIRST_DELAY: Duration = Duration::from_millis(10);
+const FAULT_RETRY_MAX_DELAY: Duration = Duration::from_secs(1);
+
+/// How soon a demand fault waiting out storage trouble notices it was told to stop: well inside
+/// the 2 s its parent waits after `SIGTERM` before `SIGKILL`.
+const FAULT_STOP_POLL: Duration = Duration::from_millis(10);
+
+/// Why a demand fault could not populate its page (board 17375).
+#[derive(Debug)]
+enum FaultError {
+    /// The daemon or its storage refused for now (an errno of [`transient`]): the same fault may
+    /// succeed once the trouble passes, and waits for it to.
+    Transient(anyhow::Error),
+    /// Nothing a retry changes: the window was revoked or the disk detached, the offset is
+    /// outside the disk, an invariant broke, or the storage refused for good (`EINVAL`, an error
+    /// with no errno).
+    Fatal(anyhow::Error),
+}
+
+impl FaultError {
+    /// The error of a storage call (`BlockDevice`, the VM socket's client): transient or fatal
+    /// by its errno.
+    fn storage(err: anyhow::Error) -> Self {
+        // This crate runs on Linux alone, whose errno values `Errno`'s are.
+        let errno = err.chain().find_map(|cause| {
+            cause.downcast_ref::<Errno>().copied().or_else(|| {
+                cause.downcast_ref::<std::io::Error>()?.raw_os_error().map(Errno::from_raw)
+            })
+        });
+        if errno.is_some_and(transient) { Self::Transient(err) } else { Self::Fatal(err) }
+    }
+}
+
+/// Whether a storage call that failed with `errno` may succeed later, the host's trouble past:
+/// I/O that failed or timed out, memory, descriptors or space run out, a call interrupted.
+fn transient(errno: Errno) -> bool {
+    [
+        Errno::EIO,
+        Errno::EAGAIN,
+        Errno::EINTR,
+        Errno::EBUSY,
+        Errno::ETIMEDOUT,
+        Errno::ENOMEM,
+        Errno::ENOBUFS,
+        Errno::EMFILE,
+        Errno::ENFILE,
+        Errno::ENOSPC,
+    ]
+    .contains(&errno)
+}
+
+impl From<anyhow::Error> for FaultError {
+    fn from(err: anyhow::Error) -> Self {
+        Self::Fatal(err)
+    }
+}
+
+/// The window's own calls (the tracker's mappings) fail for good: the fault can't tell how far
+/// one got.
+impl From<std::io::Error> for FaultError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Fatal(err.into())
+    }
+}
+
+impl std::fmt::Display for FaultError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Transient(err) => write!(f, "transient: {err:#}"),
+            Self::Fatal(err) => write!(f, "{err:#}"),
+        }
+    }
+}
+
+impl std::error::Error for FaultError {}
+
+/// The storage calls a demand fault makes ([`ExternalDaxState`]'s own), which tests fail.
+trait FaultIo {
+    fn runs(&self, offset: u64, len: u64) -> Result<Extents>;
+    fn read(&self, offset: u64, buf: &mut [u8]) -> Result<usize>;
+    fn map_many_warm(&self, mappings: &[WindowMapping]) -> Result<(), Errno>;
+    fn fault_in(&self, offset: u64) -> Result<(), Errno>;
+}
+
+/// Tells a `cladefs-unkernel-dax` helper's demand faults to stop waiting out storage trouble
+/// (its parent is stopping it): a fault waiting gives up at once, and its guest traps.
+#[derive(Clone)]
+pub struct FaultStopper(Arc<AtomicBool>);
+
+impl FaultStopper {
+    pub fn stop(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
 
 /// Executes a hardware atomic read-modify-write directly at `dest` that adds zero, guaranteeing a
 /// physical write access to the page so Linux breaks `MAP_PRIVATE` COW without unmapping the page
@@ -385,6 +483,8 @@ struct ExternalDaxState {
     /// retaining dirty 4 KiB disk page offsets across transient `blocks.write` / `blocks.flush`
     /// errors so a retried `fsync` never drops unwritten pages after destructive dirty-list rearm.
     fault_lock: Mutex<DirtyCommit>,
+    /// Set by [`FaultStopper::stop`]: demand faults stop waiting out storage trouble.
+    stop_waiting: Arc<AtomicBool>,
 }
 
 /// Thin leaf-locked [`CustomStage`] adapter bridging `cladefsd`'s `STAGE_MAP` / `STAGE_REMAP` /
@@ -486,7 +586,7 @@ impl ExternalDaxState {
                 .checked_sub(self.ram_limit)
                 .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EINVAL))?;
             self.handle_fault(dax_offset)
-                .map_err(|err| std::io::Error::other(format!("DAX host read fault: {err:#}")))?;
+                .map_err(|err| std::io::Error::other(format!("DAX host read fault: {err}")))?;
         }
         Ok(())
     }
@@ -500,37 +600,101 @@ impl ExternalDaxState {
         self.tracker.is_host_page_mapped(disk_hp)
     }
 
-    fn populate_read_copy_host_page(&self, hp: u64) -> Result<()> {
+    fn populate_read_copy_host_page(&self, hp: u64, io: &impl FaultIo) -> Result<(), FaultError> {
         let host_ps = self.host_ps;
         let read_len = host_ps.min(self.disk_size.saturating_sub(hp)) as usize;
         let mut buf = vec![0u8; host_ps as usize];
         if read_len > 0 {
-            self.blocks
-                .read(hp, &mut buf[..read_len])
-                .with_context(|| format!("blocks.read({hp:#x}, {read_len})"))?;
+            io.read(hp, &mut buf[..read_len])
+                .with_context(|| format!("blocks.read({hp:#x}, {read_len})"))
+                .map_err(FaultError::storage)?;
         }
-        self.tracker
+        Ok(self
+            .tracker
             .install_read_copy(hp, &buf)
-            .with_context(|| format!("install_read_copy at disk {hp:#x}"))
+            .with_context(|| format!("install_read_copy at disk {hp:#x}"))?)
     }
 
-    fn handle_fault(&self, dax_offset: u64) -> Result<()> {
+    /// The guest's demand fault at `dax_offset`, waiting out transient storage trouble with
+    /// backoff for up to `budget` (board 17375): each attempt takes the fault lock afresh and
+    /// rechecks that the window is live (a revoked window or detached disk fails at once). Told
+    /// to stop waiting, it starts no further attempt and leaves a wait within
+    /// [`FAULT_STOP_POLL`]. Never returns [`FaultError::Transient`].
+    fn fault_retrying(
+        &self,
+        dax_offset: u64,
+        io: &impl FaultIo,
+        budget: Duration,
+    ) -> Result<(), FaultError> {
+        let start = Instant::now();
+        let mut delay = FAULT_RETRY_FIRST_DELAY;
+        let mut attempts = 0u32;
+        loop {
+            let err = match self.handle_fault_with(dax_offset, io) {
+                Err(FaultError::Transient(err)) => err,
+                done => return done,
+            };
+            attempts += 1;
+            let waited = start.elapsed();
+            let give_up = |err: anyhow::Error, waited: Duration| {
+                FaultError::Fatal(err.context(format!(
+                    "gave up on transient storage errors after {attempts} attempts in {waited:?}"
+                )))
+            };
+            if self.stop_waiting.load(Ordering::Acquire) || waited >= budget {
+                return Err(give_up(err, waited));
+            }
+            if attempts == 1 {
+                log::warn!(
+                    "cladefs-gofer: DAX demand fault at {dax_offset:#x} waiting out storage \
+                     trouble (up to {budget:?}): {err:#}"
+                );
+            }
+            if !self.wait_unless_stopped(delay.min(budget - waited)) {
+                return Err(give_up(err, start.elapsed()));
+            }
+            delay = (delay * 2).min(FAULT_RETRY_MAX_DELAY);
+        }
+    }
+
+    /// Sleeps for `wait`, in slices of [`FAULT_STOP_POLL`]; false once told to stop waiting.
+    fn wait_unless_stopped(&self, wait: Duration) -> bool {
+        let until = Instant::now() + wait;
+        loop {
+            if self.stop_waiting.load(Ordering::Acquire) {
+                return false;
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return true;
+            }
+            std::thread::sleep(left.min(FAULT_STOP_POLL));
+        }
+    }
+
+    fn handle_fault(&self, dax_offset: u64) -> Result<(), FaultError> {
+        self.handle_fault_with(dax_offset, self)
+    }
+
+    fn handle_fault_with(&self, dax_offset: u64, io: &impl FaultIo) -> Result<(), FaultError> {
         let _guard = self.fault_lock.lock().unwrap_or_else(|e| e.into_inner());
         let _fault_gen = self.tracker.begin_fault().context("DAX fault on revoked window")?;
         let lin_off =
             self.ram_limit.checked_add(dax_offset).context("DAX fault linear offset overflow")?;
         if lin_off < self.phys_base {
-            anyhow::bail!(
+            return Err(anyhow::anyhow!(
                 "DAX fault in PROT_NONE hole at {lin_off:#x} < physBase {:#x}",
                 self.phys_base
-            );
+            )
+            .into());
         }
         let disk_off = lin_off - self.phys_base;
         if disk_off >= self.disk_size {
-            anyhow::bail!(
+            return Err(anyhow::anyhow!(
                 "DAX fault at disk offset {disk_off:#x} >= disk_size {:#x}",
                 self.disk_size
-            );
+            )
+            .into());
         }
 
         let host_ps = self.host_ps;
@@ -554,10 +718,10 @@ impl ExternalDaxState {
         }
 
         let chunk_len = chunk_end - hp_start;
-        let extents = self
-            .blocks
+        let extents = io
             .runs(hp_start, chunk_len)
-            .with_context(|| format!("blocks.runs({hp_start:#x}, {chunk_len})"))?;
+            .with_context(|| format!("blocks.runs({hp_start:#x}, {chunk_len})"))
+            .map_err(FaultError::storage)?;
 
         let num_hps = (chunk_len / host_ps) as usize;
         let mut handled = vec![false; num_hps];
@@ -607,11 +771,11 @@ impl ExternalDaxState {
                 .clear_private_ranges(ext_batch.iter().map(|(m, _, _)| (m.window_offset, m.len)))?;
             let mappings: Vec<WindowMapping> =
                 ext_batch.iter().map(|(m, _, _)| m.clone()).collect();
-            self.client.map_many_warm(&mappings).map_err(|errno| {
-                anyhow::anyhow!(
-                    "external map_many_warm({} extents, {hp_start:#x}..{chunk_end:#x}): {errno}",
+            io.map_many_warm(&mappings).map_err(|errno| {
+                FaultError::storage(anyhow::Error::new(errno).context(format!(
+                    "external map_many_warm({} extents, {hp_start:#x}..{chunk_end:#x})",
                     mappings.len()
-                )
+                )))
             })?;
             for (m, first_hp, count_hp) in &ext_batch {
                 let mask = self.tracker.backed_mask(m.window_offset, *count_hp)?;
@@ -619,8 +783,11 @@ impl ExternalDaxState {
                     for (i, &mapped) in mask.iter().enumerate() {
                         if !mapped {
                             let hp = m.window_offset + (i as u64) * host_ps;
-                            self.client.fault_in(hp).map_err(|errno| {
-                                anyhow::anyhow!("external fault_in({hp:#x}): {errno}")
+                            io.fault_in(hp).map_err(|errno| {
+                                FaultError::storage(
+                                    anyhow::Error::new(errno)
+                                        .context(format!("external fault_in({hp:#x})")),
+                                )
                             })?;
                         }
                     }
@@ -639,7 +806,7 @@ impl ExternalDaxState {
         for (idx, done) in handled.into_iter().enumerate() {
             if !done {
                 let hp = hp_start + (idx as u64) * host_ps;
-                self.populate_read_copy_host_page(hp)?;
+                self.populate_read_copy_host_page(hp, io)?;
             }
         }
         Ok(())
@@ -842,6 +1009,24 @@ impl ExternalDaxState {
     }
 }
 
+impl FaultIo for ExternalDaxState {
+    fn runs(&self, offset: u64, len: u64) -> Result<Extents> {
+        self.blocks.runs(offset, len)
+    }
+
+    fn read(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        self.blocks.read(offset, buf)
+    }
+
+    fn map_many_warm(&self, mappings: &[WindowMapping]) -> Result<(), Errno> {
+        self.client.map_many_warm(mappings)
+    }
+
+    fn fault_in(&self, offset: u64) -> Result<(), Errno> {
+        self.client.fault_in(offset)
+    }
+}
+
 unsafe extern "C" fn on_dax_fault(
     ctx: *mut c_void,
     dax_offset: u64,
@@ -853,11 +1038,15 @@ unsafe extern "C" fn on_dax_fault(
     }
     // SAFETY: `ctx` is an `Arc<ExternalDaxState>` kept alive by `ExternalDaxDisk` until `detach_dax`.
     let state = unsafe { &*ctx.cast::<ExternalDaxState>() };
-    let res = catch_unwind(AssertUnwindSafe(|| state.handle_fault(dax_offset)));
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        state.fault_retrying(dax_offset, state, FAULT_RETRY_BUDGET)
+    }));
     match res {
         Ok(Ok(())) => {}
+        // Transient errors were waited out above; what is left the page can't be made from, and
+        // the guest traps on its unpopulated page.
         Ok(Err(err)) => {
-            let msg = format!("external DAX demand fault failed at {dax_offset:#x}: {err:#}");
+            let msg = format!("external DAX demand fault failed at {dax_offset:#x}: {err}");
             log::error!("cladefs-gofer: {msg}");
             state.dirty.fault_failed(msg);
         }
@@ -887,6 +1076,7 @@ pub struct ExternalDaxDisk {
     reclaim_backoff_until: Option<Instant>,
     state: Option<Arc<ExternalDaxState>>,
     reader_slot: Arc<RwLock<Option<Weak<ExternalDaxState>>>>,
+    stop_waiting: Arc<AtomicBool>,
 }
 
 impl ExternalDaxDisk {
@@ -899,6 +1089,11 @@ impl ExternalDaxDisk {
             conn.open_cell(cell).with_context(|| format!("opening cell {cell} on cladefsd"))?,
         );
         Self::from_client(client, read_only, host_ps)
+    }
+
+    /// What tells this disk's demand faults to stop waiting out storage trouble.
+    pub fn fault_stopper(&self) -> FaultStopper {
+        FaultStopper(Arc::clone(&self.stop_waiting))
     }
 
     /// Wraps an already-opened [`CellClient`] as an [`ExternalDaxDisk`].
@@ -943,6 +1138,7 @@ impl ExternalDaxDisk {
             reclaim_backoff_until: None,
             state: None,
             reader_slot: Arc::new(RwLock::new(None)),
+            stop_waiting: Arc::default(),
         })
     }
 
@@ -1012,6 +1208,7 @@ impl ExternalDaxDisk {
             commit_count: AtomicU64::new(0),
             stage: OnceLock::new(),
             fault_lock: Mutex::default(),
+            stop_waiting: Arc::clone(&self.stop_waiting),
         });
 
         let stage = Arc::new(GoferCustomStage {
@@ -1531,6 +1728,7 @@ mod tests {
             commit_count: AtomicU64::new(0),
             stage: OnceLock::new(),
             fault_lock: Mutex::default(),
+            stop_waiting: Arc::default(),
         });
         let stage = Arc::new(GoferCustomStage {
             tracker: Arc::downgrade(&tracker),
@@ -1674,6 +1872,7 @@ mod tests {
             commit_count: AtomicU64::new(0),
             stage: OnceLock::new(),
             fault_lock: Mutex::default(),
+            stop_waiting: Arc::default(),
         });
         let stage = Arc::new(GoferCustomStage {
             tracker: Arc::downgrade(&tracker),
@@ -1767,6 +1966,167 @@ fn scenario_disk() -> ExternalDaxDisk {
 #[test]
 fn dirty_commit_scenarios() {
     scenarios::run(scenario_disk(), |_| {});
+}
+
+/// A demand fault's storage call.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Call {
+    Runs,
+    Read,
+    MapManyWarm,
+    FaultIn,
+}
+
+/// The storage of a demand fault, failing its next calls of kind `failing` with `errnos`, in
+/// order, then answering as `state`'s own.
+#[cfg(test)]
+struct Flaky<'a> {
+    state: &'a ExternalDaxState,
+    failing: Call,
+    errnos: Mutex<std::collections::VecDeque<Errno>>,
+    calls: AtomicU64,
+}
+
+#[cfg(test)]
+impl<'a> Flaky<'a> {
+    fn new(
+        state: &'a ExternalDaxState,
+        failing: Call,
+        errnos: impl IntoIterator<Item = Errno>,
+    ) -> Self {
+        let errnos = Mutex::new(errnos.into_iter().collect());
+        Self { state, failing, errnos, calls: AtomicU64::new(0) }
+    }
+
+    fn next(&self, call: Call) -> Result<(), Errno> {
+        if call != self.failing {
+            return Ok(());
+        }
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        self.errnos.lock().unwrap().pop_front().map_or(Ok(()), Err)
+    }
+
+    fn calls(&self) -> u64 {
+        self.calls.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(test)]
+impl FaultIo for Flaky<'_> {
+    fn runs(&self, offset: u64, len: u64) -> Result<Extents> {
+        self.next(Call::Runs)?;
+        FaultIo::runs(self.state, offset, len)
+    }
+
+    fn read(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        self.next(Call::Read)?;
+        FaultIo::read(self.state, offset, buf)
+    }
+
+    fn map_many_warm(&self, mappings: &[WindowMapping]) -> Result<(), Errno> {
+        self.next(Call::MapManyWarm)?;
+        FaultIo::map_many_warm(self.state, mappings)
+    }
+
+    fn fault_in(&self, offset: u64) -> Result<(), Errno> {
+        self.next(Call::FaultIn)?;
+        FaultIo::fault_in(self.state, offset)
+    }
+}
+
+/// Board 17375: a demand fault's storage failing for a moment (`EIO`, `ENOSPC`, `EAGAIN`,
+/// `ENOMEM`, `EMFILE`, `ETIMEDOUT`), in its first call (`runs`) or after it mapped nothing yet
+/// (`map_many_warm`), is waited out, and the image stays good: the page is mapped, nothing
+/// latches, the next commit goes through. A refusal no retry changes (`EINVAL`, `ERANGE`) fails
+/// at once; trouble outlasting the budget, or a fault told to stop waiting, gives up rather than
+/// holding the guest; none of them as `Transient`, which the caller would take for a page.
+#[test]
+fn transient_storage_errors_during_a_demand_fault_are_waited_out() {
+    scenarios::exercise(
+        scenario_disk(),
+        |state| {
+            let dax = |off: u64| state.phys_base + off - state.ram_limit;
+            let budget = Duration::from_secs(30);
+            // Sealed extents no fault mapped yet, far apart.
+            let (first, second, refused, outlasting, stopped) =
+                (8 << 20, 16 << 20, 24 << 20, 32 << 20, 40 << 20);
+            for off in [first, second, refused, outlasting, stopped] {
+                state.blocks.write(off, &[9; 65536]).unwrap();
+            }
+            state.blocks.flush().unwrap();
+
+            for (off, call, errnos) in [
+                (first, Call::Runs, &[Errno::EIO, Errno::ENOSPC, Errno::EAGAIN][..]),
+                (
+                    second,
+                    Call::MapManyWarm,
+                    &[Errno::ENOMEM, Errno::EMFILE, Errno::ETIMEDOUT, Errno::EIO][..],
+                ),
+            ] {
+                let flaky = Flaky::new(state, call, errnos.iter().copied());
+                state.fault_retrying(dax(off), &flaky, budget).unwrap();
+                assert!(state.is_host_page_mapped(off), "{call:?}: {off:#x} not mapped");
+                assert!(flaky.errnos.lock().unwrap().is_empty(), "{call:?} never failed");
+                assert_eq!(flaky.calls(), errnos.len() as u64 + 1, "{call:?}");
+            }
+            assert!(!state.dirty.failed());
+            state.commit(&scenarios::Report::new(&state.dirty, &[], false)).unwrap();
+
+            for errno in [Errno::EINVAL, Errno::ERANGE] {
+                let flaky = Flaky::new(state, Call::Runs, [errno]);
+                let err = state.fault_retrying(dax(refused), &flaky, budget).unwrap_err();
+                assert!(matches!(err, FaultError::Fatal(_)), "{errno:?}: {err}");
+                assert_eq!(flaky.calls(), 1, "{errno:?} was retried");
+            }
+
+            let flaky = Flaky::new(state, Call::Runs, std::iter::repeat_n(Errno::EIO, 10_000));
+            let short = Duration::from_secs(1);
+            let err = state.fault_retrying(dax(outlasting), &flaky, short).unwrap_err();
+            assert!(matches!(err, FaultError::Fatal(_)), "{err}");
+            assert!(flaky.calls() > 1);
+
+            // Told to stop in the middle of a 1 s wait (its waits double from 10 ms: the eighth
+            // attempt's is the first of 1 s): it leaves the wait at once, and asks storage no more.
+            let flaky = Flaky::new(state, Call::Runs, std::iter::repeat_n(Errno::EIO, 10_000));
+            let (err, stopped_at, calls_when_stopped) = std::thread::scope(|s| {
+                let stopper = s.spawn(|| {
+                    while flaky.calls() < 8 {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    // Well inside that 1 s wait.
+                    std::thread::sleep(Duration::from_millis(200));
+                    let calls = flaky.calls();
+                    let stopped_at = Instant::now();
+                    state.stop_waiting.store(true, Ordering::Release);
+                    (stopped_at, calls)
+                });
+                let err = state.fault_retrying(dax(outlasting), &flaky, budget).unwrap_err();
+                let (stopped_at, calls) = stopper.join().unwrap();
+                (err, stopped_at, calls)
+            });
+            let left = stopped_at.elapsed();
+            state.stop_waiting.store(false, Ordering::Release);
+            assert!(matches!(err, FaultError::Fatal(_)), "{err}");
+            assert_eq!(calls_when_stopped, 8, "the stop came outside the eighth attempt's wait");
+            assert!(left < Duration::from_millis(500), "left its wait {left:?} after the stop");
+            assert_eq!(flaky.calls(), calls_when_stopped, "asked storage again after the stop");
+
+            let flaky = Flaky::new(state, Call::Runs, std::iter::repeat_n(Errno::EIO, 10_000));
+            state.stop_waiting.store(true, Ordering::Release);
+            let err = state.fault_retrying(dax(stopped), &flaky, budget).unwrap_err();
+            state.stop_waiting.store(false, Ordering::Release);
+            assert!(matches!(err, FaultError::Fatal(_)), "{err}");
+            assert_eq!(flaky.calls(), 1);
+            for off in [refused, outlasting, stopped] {
+                assert!(!state.is_host_page_mapped(off));
+            }
+            // A page the latch never saw still faults in for real once the trouble is gone.
+            state.handle_fault(dax(refused)).unwrap();
+            assert!(!state.dirty.failed());
+        },
+        false,
+    );
 }
 
 #[test]

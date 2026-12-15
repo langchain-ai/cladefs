@@ -190,6 +190,13 @@ fn blocks(range: &Range<u64>) -> Range<u64> {
     start..range.end.div_ceil(DIRECT_BLOCK) * DIRECT_BLOCK
 }
 
+/// cladefs: the bytes a write of `range` ([`write_at`], [`aio::write_at`]) has the disk take: the
+/// blocks around it, which an unaligned write merges what is there into (board 17485).
+pub fn written(range: &Range<u64>) -> u64 {
+    let around = blocks(range);
+    around.end - around.start
+}
+
 /// Reads all of `buf` at `offset` in `file`, zeros past its end.
 ///
 /// Every `file.read_at` call stays [`DIRECT_BLOCK`]-aligned for Linux `O_DIRECT` (board 16703):
@@ -370,4 +377,164 @@ fn merge_from(
         None => read_fully(file, &mut buf.bytes_mut()[place], at)?,
     }
     Ok(())
+}
+
+/// Per-syscall async direct-I/O helpers over [`host_fs::aio::File`] (board 17174).
+///
+/// Mirrors [`bypass`], [`read_at`], [`read_at_with`], and [`write_at`] while keeping every
+/// underlying `read_at`, `write_all_at`, `metadata`, and `set_len` call on its own
+/// [`host_fs::aio`] `.await` point so MadSim can interleave concurrent tasks and inject
+/// mid-syscall crashes even between read-modify-write and truncation steps.
+pub mod aio {
+    use super::{Buffer, DIRECT_BLOCK, Tail, aligned, blocks};
+    use std::io;
+    use std::path::Path;
+
+    /// Configures `file` to bypass the host's page cache (`O_DIRECT` / `F_NOCACHE`).
+    pub async fn bypass(file: &host_fs::aio::File, path: &Path) -> io::Result<()> {
+        host_fs::blocking_async(|| super::bypass(file.as_inner(), path)).await
+    }
+
+    async fn read_fully(
+        file: &host_fs::aio::File,
+        mut buf: &mut [u8],
+        mut offset: u64,
+    ) -> io::Result<()> {
+        while !buf.is_empty() {
+            debug_assert!(aligned(buf, offset), "O_DIRECT read_at requires DIRECT_BLOCK alignment");
+            match file.read_at(buf, offset).await {
+                Ok(0) => {
+                    buf.fill(0);
+                    return Ok(());
+                }
+                Ok(read) if !(read as u64).is_multiple_of(DIRECT_BLOCK) => {
+                    buf[read..].fill(0);
+                    return Ok(());
+                }
+                Ok(read) => {
+                    buf = &mut buf[read..];
+                    offset += read as u64;
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads `len` bytes at `offset` in `file` into a block-aligned bounce [`Buffer`] and passes
+    /// the exact requested slice to `f`.
+    pub async fn read_at_with<R>(
+        file: &host_fs::aio::File,
+        offset: u64,
+        len: usize,
+        f: impl FnOnce(&mut [u8]) -> R,
+    ) -> io::Result<R> {
+        if len == 0 {
+            return Ok(f(&mut []));
+        }
+        let range = offset..offset + len as u64;
+        let around = blocks(&range);
+        let mut bounce = Buffer::new((around.end - around.start) as usize);
+        read_fully(file, bounce.bytes_mut(), around.start).await?;
+        let from = (offset - around.start) as usize;
+        Ok(f(&mut bounce.bytes_mut()[from..from + len]))
+    }
+
+    /// Reads `buf.len()` bytes at `offset` in `file`, bypassing the page cache.
+    pub async fn read_at(file: &host_fs::aio::File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+        let range = offset..offset + buf.len() as u64;
+        if buf.is_empty() || aligned(buf, offset) {
+            return read_fully(file, buf, offset).await;
+        }
+        let around = blocks(&range);
+        let mut bounce = Buffer::new((around.end - around.start) as usize);
+        read_fully(file, bounce.bytes_mut(), around.start).await?;
+        let from = (offset - around.start) as usize;
+        buf.copy_from_slice(&bounce.bytes()[from..from + buf.len()]);
+        Ok(())
+    }
+
+    /// Writes `bytes` at `offset` in `file`, bypassing the page cache, with every individual
+    /// metadata/read/write/truncate syscall executed via [`host_fs::aio`].
+    pub async fn write_at(
+        file: &host_fs::aio::File,
+        tail: &mut Tail,
+        bytes: &[u8],
+        offset: u64,
+    ) -> io::Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        if offset.is_multiple_of(DIRECT_BLOCK) && (bytes.len() as u64).is_multiple_of(DIRECT_BLOCK)
+        {
+            tail.held = None;
+            if (bytes.as_ptr() as usize).is_multiple_of(DIRECT_BLOCK as usize) {
+                debug_assert!(
+                    aligned(bytes, offset),
+                    "O_DIRECT write_all_at requires DIRECT_BLOCK alignment"
+                );
+                file.write_all_at(bytes, offset).await?;
+            } else {
+                let mut buf = Buffer::new(bytes.len());
+                buf.bytes_mut().copy_from_slice(bytes);
+                debug_assert!(
+                    aligned(buf.bytes(), offset),
+                    "O_DIRECT write_all_at requires DIRECT_BLOCK alignment"
+                );
+                file.write_all_at(buf.bytes(), offset).await?;
+            }
+            return Ok(());
+        }
+        let range = offset..offset + bytes.len() as u64;
+        let around = blocks(&range);
+        let len = file.metadata().await?.len();
+        let mut buf = Buffer::new((around.end - around.start) as usize);
+        let (first, last) = (around.start, around.end - DIRECT_BLOCK);
+        if range.start > first {
+            merge_from(file, tail, len, &mut buf, around.start, first).await?;
+        }
+        if range.end < last + DIRECT_BLOCK && !(last == first && range.start > first) {
+            merge_from(file, tail, len, &mut buf, around.start, last).await?;
+        }
+        let from = (offset - around.start) as usize;
+        buf.bytes_mut()[from..from + bytes.len()].copy_from_slice(bytes);
+        fail::fail_point!("direct::write_at::after_merge");
+        tail.held = None;
+        debug_assert!(
+            aligned(buf.bytes(), around.start),
+            "O_DIRECT write_all_at requires DIRECT_BLOCK alignment"
+        );
+        file.write_all_at(buf.bytes(), around.start).await?;
+        let end = len.max(range.end);
+        if around.end > end {
+            file.set_len(end).await?;
+        }
+        let last = around.end - DIRECT_BLOCK;
+        tail.held = (range.end % DIRECT_BLOCK != 0).then(|| {
+            let at = (last - around.start) as usize;
+            (last, buf.bytes()[at..at + DIRECT_BLOCK as usize].into())
+        });
+        Ok(())
+    }
+
+    async fn merge_from(
+        file: &host_fs::aio::File,
+        tail: &Tail,
+        len: u64,
+        buf: &mut Buffer,
+        start: u64,
+        at: u64,
+    ) -> io::Result<()> {
+        let place = (at - start) as usize..(at - start + DIRECT_BLOCK) as usize;
+        if at >= len {
+            buf.bytes_mut()[place].fill(0);
+            return Ok(());
+        }
+        match tail.block(at) {
+            Some(held) => buf.bytes_mut()[place].copy_from_slice(held),
+            None => read_fully(file, &mut buf.bytes_mut()[place], at).await?,
+        }
+        Ok(())
+    }
 }

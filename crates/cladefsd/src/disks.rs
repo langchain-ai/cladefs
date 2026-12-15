@@ -551,9 +551,14 @@ impl DiskPool {
     /// be made anew on another disk (board 14795). If any disk booted degraded (offline), an
     /// inconclusive miss also returns `EIO` (review 424 #2633, review 427 #2663).
     pub(crate) fn find_cell(&self, cell: CellId) -> Result<Option<PathBuf>, Errno> {
+        let entry_exists = |path: &Path| match host_fs::symlink_metadata(path) {
+            Ok(_) => Ok(true),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(crate::cells::stat_failed(path, err)),
+        };
         let cached = self.index.lock().unwrap().get(&cell).cloned();
         if let Some(cached) = cached {
-            if crate::cells::entry_exists(&cached)? {
+            if entry_exists(&cached)? {
                 return Ok(Some(cached));
             }
             bucket_cell::buggify::maybe_yield_sync("disks::find_cell_evict");
@@ -561,7 +566,7 @@ impl DiskPool {
         }
         for disk in &self.disks {
             let candidate = Self::cell_path(disk, cell);
-            if crate::cells::entry_exists(&candidate)? {
+            if entry_exists(&candidate)? {
                 self.index.lock().unwrap().insert(cell, candidate.clone());
                 return Ok(Some(candidate));
             }

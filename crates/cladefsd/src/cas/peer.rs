@@ -1129,9 +1129,7 @@ pub(crate) async fn serve_read(
                         }
                         continue 'shas;
                     };
-                    let pack_ref = Arc::clone(&pack);
-                    let read =
-                        host_fs::blocking_async(move || pack_ref.read_slice(file_off, take)).await;
+                    let read = pack.read_slice(file_off, take).await;
                     let buf = match read {
                         Ok(buf) => buf,
                         Err(err) => {

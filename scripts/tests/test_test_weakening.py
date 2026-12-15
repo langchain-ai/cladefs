@@ -272,6 +272,23 @@ class TestWeakeningTest(unittest.TestCase):
         self.commit("skip wire")
         self.assert_flags("scope-reduced", '"wire"')
 
+    def test_growing_a_shrink_only_exemption_list_is_flagged_and_shrinking_passes(self):
+        path = "scripts/rust-rules.py"
+        self.write(path, 'SYNC_HOST_FS_LEGACY_FILES = (\n    "/local_cell/src/host.rs",\n)\n')
+        self.base = self.commit("initial legacy list")
+        self.edit(
+            path,
+            '    "/local_cell/src/host.rs",\n',
+            '    "/local_cell/src/host.rs",\n    "/cladefsd/src/new_sync.rs",\n',
+        )
+        head = self.commit("add legacy exemption")
+        self.assert_flags("scope-reduced", '"/cladefsd/src/new_sync.rs"')
+        self.base = head
+        self.edit(path, '    "/cladefsd/src/new_sync.rs",\n', '')
+        self.commit("remove legacy exemption")
+        status, said = self.check()
+        self.assertEqual(status, 0, said)
+
     def test_a_mutant_removed_is_flagged(self):
         (self.repo / "specs/bucket/mutations/NoFences.cfg").unlink()
         self.commit("NoFences gone")

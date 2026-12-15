@@ -150,6 +150,7 @@ const (
 	Cladefsd_StopNfs_FullMethodName                   = "/cladefs.cladefsd.v1.Cladefsd/StopNfs"
 	Cladefsd_ListNfsExports_FullMethodName            = "/cladefs.cladefsd.v1.Cladefsd/ListNfsExports"
 	Cladefsd_ServeVmCells_FullMethodName              = "/cladefs.cladefsd.v1.Cladefsd/ServeVmCells"
+	Cladefsd_VerifyDiskDax_FullMethodName             = "/cladefs.cladefsd.v1.Cladefsd/VerifyDiskDax"
 )
 
 // CladefsdClient is the client API for Cladefsd service.
@@ -486,6 +487,17 @@ type CladefsdClient interface {
 	// the VM's lifetime. Half-closing or cancelling the request stream (or daemon drain) stops the
 	// listener, unlinks the socket, and closes the response stream.
 	ServeVmCells(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[ServeVmCellsRequest, ServeVmCellsResponse], error)
+	// Verifies the F_DISK guest-dirty tracking contract on an attached DAX disk cell (Linux only):
+	// drains queued async commits, scans every live private anonymous page in the VM process's DAX
+	// window via PAGEMAP_SCAN, reads live bytes via process_vm_readv, and compares them
+	// byte-for-byte against the committed BlockDevice state. Returns mismatch counts and exact disk
+	// offsets + byte samples for any untracked DAX mutation. Read-only on both VM and cell state.
+	// A block the guest's filesystem freed may hold stores it never had to flush (an unlinked
+	// file's), which the daemon can't tell from lost ones until the guest discards the block: a
+	// guest discards its free space (FITRIM) before asking, so that only blocks in use are checked.
+	// NOT_FOUND (ENOENT) if no live VM connection holds the cell; INVALID_ARGUMENT (EINVAL) if the
+	// cell is not attached as an F_DISK DAX window; FAILED_PRECONDITION (ENOTSUP) outside Linux.
+	VerifyDiskDax(ctx context.Context, in *VerifyDiskDaxRequest, opts ...grpc.CallOption) (*VerifyDiskDaxResponse, error)
 }
 
 type cladefsdClient struct {
@@ -1059,6 +1071,16 @@ func (c *cladefsdClient) ServeVmCells(ctx context.Context, opts ...grpc.CallOpti
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type Cladefsd_ServeVmCellsClient = grpc.BidiStreamingClient[ServeVmCellsRequest, ServeVmCellsResponse]
 
+func (c *cladefsdClient) VerifyDiskDax(ctx context.Context, in *VerifyDiskDaxRequest, opts ...grpc.CallOption) (*VerifyDiskDaxResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(VerifyDiskDaxResponse)
+	err := c.cc.Invoke(ctx, Cladefsd_VerifyDiskDax_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // CladefsdServer is the server API for Cladefsd service.
 // All implementations must embed UnimplementedCladefsdServer
 // for forward compatibility.
@@ -1393,6 +1415,17 @@ type CladefsdServer interface {
 	// the VM's lifetime. Half-closing or cancelling the request stream (or daemon drain) stops the
 	// listener, unlinks the socket, and closes the response stream.
 	ServeVmCells(grpc.BidiStreamingServer[ServeVmCellsRequest, ServeVmCellsResponse]) error
+	// Verifies the F_DISK guest-dirty tracking contract on an attached DAX disk cell (Linux only):
+	// drains queued async commits, scans every live private anonymous page in the VM process's DAX
+	// window via PAGEMAP_SCAN, reads live bytes via process_vm_readv, and compares them
+	// byte-for-byte against the committed BlockDevice state. Returns mismatch counts and exact disk
+	// offsets + byte samples for any untracked DAX mutation. Read-only on both VM and cell state.
+	// A block the guest's filesystem freed may hold stores it never had to flush (an unlinked
+	// file's), which the daemon can't tell from lost ones until the guest discards the block: a
+	// guest discards its free space (FITRIM) before asking, so that only blocks in use are checked.
+	// NOT_FOUND (ENOENT) if no live VM connection holds the cell; INVALID_ARGUMENT (EINVAL) if the
+	// cell is not attached as an F_DISK DAX window; FAILED_PRECONDITION (ENOTSUP) outside Linux.
+	VerifyDiskDax(context.Context, *VerifyDiskDaxRequest) (*VerifyDiskDaxResponse, error)
 	mustEmbedUnimplementedCladefsdServer()
 }
 
@@ -1570,6 +1603,9 @@ func (UnimplementedCladefsdServer) ListNfsExports(context.Context, *ListNfsExpor
 }
 func (UnimplementedCladefsdServer) ServeVmCells(grpc.BidiStreamingServer[ServeVmCellsRequest, ServeVmCellsResponse]) error {
 	return status.Error(codes.Unimplemented, "method ServeVmCells not implemented")
+}
+func (UnimplementedCladefsdServer) VerifyDiskDax(context.Context, *VerifyDiskDaxRequest) (*VerifyDiskDaxResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method VerifyDiskDax not implemented")
 }
 func (UnimplementedCladefsdServer) mustEmbedUnimplementedCladefsdServer() {}
 func (UnimplementedCladefsdServer) testEmbeddedByValue()                  {}
@@ -2589,6 +2625,24 @@ func _Cladefsd_ServeVmCells_Handler(srv interface{}, stream grpc.ServerStream) e
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type Cladefsd_ServeVmCellsServer = grpc.BidiStreamingServer[ServeVmCellsRequest, ServeVmCellsResponse]
 
+func _Cladefsd_VerifyDiskDax_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(VerifyDiskDaxRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CladefsdServer).VerifyDiskDax(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Cladefsd_VerifyDiskDax_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CladefsdServer).VerifyDiskDax(ctx, req.(*VerifyDiskDaxRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // Cladefsd_ServiceDesc is the grpc.ServiceDesc for Cladefsd service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -2815,6 +2869,10 @@ var Cladefsd_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ListNfsExports",
 			Handler:    _Cladefsd_ListNfsExports_Handler,
+		},
+		{
+			MethodName: "VerifyDiskDax",
+			Handler:    _Cladefsd_VerifyDiskDax_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

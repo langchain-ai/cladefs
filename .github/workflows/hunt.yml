@@ -10,6 +10,13 @@
 # no secrets. What failed is kept, a run's artifact, with how to
 # run it again; an open bug's failure, as guest/sim/known-failures and crates/fxfs-posix/known-panics
 # list them, doesn't fail a hunt.
+#
+# It runs on GitHub's runners and as hotbed's registered `hunt` (board 17468), each at its scale
+# (the `plan` job, scripts/hunt-scale.py): on hotbed's nodes, hours of fuzzing a night, each
+# harness's corpus carried to the next night in the workflow's cache, a four-hour soak, and eight
+# times the hostile cases. hotbed's schedule runs the copy registered, not main's file (hotbed board
+# 17505): after a change here lands, register it again (`hotbed ci register hunt -p cladefs
+# --workflow .github/workflows/hunt.yml`).
 name: Hunt
 
 on:
@@ -25,31 +32,51 @@ on:
         description: "deep SanCov+CmpLog and Go coverage-guided fuzzing"
         type: boolean
         default: true
+      fdisk:
+        description: "deep Linux F_DISK shadow-disk differential fuzzing"
+        type: boolean
+        default: true
+      scale:
+        description: "the hunters' scale (scripts/hunt-scale.py): github, hotbed or smoke; where it runs if empty"
+        type: string
+        default: ''
 
 permissions:
   contents: read
 
 jobs:
-  # TASK-149.17: a_compromised_vm_process_harms_no_tenant_beside_it, at 160 times CI's 48 cases, a
-  # quarter a shard, from proptest seeds of the run's own; its cases unshrunk past two minutes, as the
-  # test bounds shrinking, each failure saying its case. Linux, as cladefsd is, with userfaultfd.
+  # How much each hunter runs, where it runs (scripts/hunt-scale.py, board 17468), and the night's
+  # seeds, each scale's its own: said once for the run, by one job.
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      scale: ${{ steps.scale.outputs.scale }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: scale
+        env:
+          SCALE: ${{ inputs.scale }}
+        run: scripts/hunt-scale.py --scale "$SCALE"
+
+  # TASK-149.17: a_compromised_vm_process_harms_no_tenant_beside_it, at 160 times CI's 48 cases on
+  # GitHub's runners (1,280 times on hotbed's), split among the plan's shards, from proptest seeds of
+  # the night's own; its cases unshrunk past two minutes, as the test bounds shrinking, each failure
+  # saying its case. Linux, as cladefsd is, with userfaultfd.
   cladefsd:
-    name: cladefsd hostile (${{ matrix.shard }} of 4)
+    name: cladefsd hostile (${{ matrix.shard }} of ${{ strategy.job-total }})
+    needs: plan
     if: github.event_name == 'schedule' || inputs.cladefsd
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: ${{ fromJson(needs.plan.outputs.scale).hostile.timeout }}
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3]
+        shard: ${{ fromJson(needs.plan.outputs.scale).hostile.shards }}
     env:
-      CLADEFS_HOSTILE_CASES: 1920
+      CLADEFS_HOSTILE_CASES: ${{ fromJson(needs.plan.outputs.scale).hostile.cases }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install lld for Bazel host links
-        uses: ./.github/actions/apt-install
-        with:
-          packages: lld
       - name: Bazel
         uses: ./.github/actions/bazel
         with:
@@ -62,12 +89,13 @@ jobs:
           sudo mkdir -p /mnt/tmp
           sudo chown "$USER" /mnt/tmp
           echo TMPDIR=/mnt/tmp >> "$GITHUB_ENV"
-      - name: The compromised VM process, at 160 times its cases
+      - name: The compromised VM process, at the plan's cases
         env:
           SHARD: ${{ matrix.shard }}
+          SEED: ${{ fromJson(needs.plan.outputs.scale).hostile.seed }}
         run: |
           source scripts/lib/bazel-test.sh
-          export PROPTEST_RNG_SEED=$(( (GITHUB_RUN_NUMBER - 1) * 4 + SHARD + 1 ))
+          export PROPTEST_RNG_SEED=$(( SEED + SHARD + 1 ))
           test='tests::hostile::a_compromised_vm_process_harms_no_tenant_beside_it'
           again="PROPTEST_RNG_SEED=$PROPTEST_RNG_SEED CLADEFS_HOSTILE_CASES=$CLADEFS_HOSTILE_CASES"
           mkdir -p hunt
@@ -90,22 +118,19 @@ jobs:
           name: cladefsd-${{ matrix.shard }}
           path: hunt
 
-  # TASK-330.3: the extent daemon against a degraded bucket for half an hour, as CI runs it for five
-  # minutes (cladefsd::tests::soak): its phases six times as long, its VM processes writing as much
-  # while the bucket fails, more slowly.
+  # TASK-330.3: the extent daemon against a degraded bucket for half an hour on GitHub's runners,
+  # four hours on hotbed's, as CI runs it for five minutes (cladefsd::tests::soak): its phases that
+  # much longer, its VM processes writing as much while the bucket fails, more slowly.
   soak:
     name: cladefsd soak
+    needs: plan
     if: github.event_name == 'schedule' || inputs.cladefsd
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: ${{ fromJson(needs.plan.outputs.scale).soak.timeout }}
     env:
-      CLADEFS_SOAK_SECS: 1800
+      CLADEFS_SOAK_SECS: ${{ fromJson(needs.plan.outputs.scale).soak.secs }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install lld for Bazel host links
-        uses: ./.github/actions/apt-install
-        with:
-          packages: lld
       - name: Bazel
         uses: ./.github/actions/bazel
         with:
@@ -115,7 +140,7 @@ jobs:
           sudo mkdir -p /mnt/tmp
           sudo chown "$USER" /mnt/tmp
           echo TMPDIR=/mnt/tmp >> "$GITHUB_ENV"
-      - name: The daemon against a degraded bucket, half an hour
+      - name: The daemon against a degraded bucket, for the plan's seconds
         run: |
           source scripts/lib/bazel-test.sh
           mkdir -p hunt
@@ -123,7 +148,12 @@ jobs:
             '^tests::soak::a_degraded_bucket_costs_the_daemon_nothing_it_does_not_bound$' \
             //crates/cladefsd:cladefsd_test_bin \
             > hunt/soak.log 2>&1 || status=$?
-          grep -E '^soak: |panicked|PASS|FAIL|bazel_run_filtered_tests:' hunt/soak.log | tee -a "$GITHUB_STEP_SUMMARY" || true
+          # The panic's message too, the line after its location, and the commit whose lines that
+          # location names: without them, board 17466's failure read as another line of main's.
+          {
+            echo "soak at $GITHUB_SHA"
+            sed -nE '/panicked at /{p;n;p;d;}; /^soak: |PASS|FAIL|bazel_run_filtered_tests:/p' hunt/soak.log
+          } | tee -a "$GITHUB_STEP_SUMMARY" || true
           exit "${status:-0}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
@@ -131,53 +161,122 @@ jobs:
           name: cladefsd-soak
           path: hunt
 
-  # Deep nightly coverage-guided fuzzing across all Tier 1/2/3 Bazel SanCov+CmpLog fuzz targets,
-  # coverage-guided madsim, and Go native `go test -fuzz` targets.
+  # Deep nightly coverage-guided fuzzing: every Tier 1/2/3 Bazel SanCov+CmpLog fuzz target, and
+  # coverage-guided madsim, a job each, each harness for the plan's seconds (30 on GitHub's
+  # runners, an hour on hotbed's). What each harness found new is its corpus, kept in the
+  # workflow's cache and started from the next night (board 17468): GitHub's and hotbed's caches
+  # each keep their own. A crash's minimized input is in the run's artifact.
   fuzz:
-    name: coverage-guided fuzz
+    name: coverage-guided fuzz (${{ matrix.suite }})
+    needs: plan
     if: github.event_name == 'schedule' || inputs.fuzz
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: ${{ fromJson(needs.plan.outputs.scale).fuzz.timeout }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - suite: fuzz_tests
+            config: fuzz
+          - suite: madsim_fuzz_tests
+            config: madsim-fuzz
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install lld for Bazel fuzz links
-        uses: ./.github/actions/apt-install
-        with:
-          packages: lld
       - name: Bazel
         uses: ./.github/actions/bazel
         with:
-          cache-key: hunt-fuzz
+          cache-key: hunt-${{ matrix.config }}
+      - name: The corpus, as the last night left it
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz-corpus
+          key: fuzz-corpus-v1-${{ matrix.suite }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: fuzz-corpus-v1-${{ matrix.suite }}-
+      # The log is in the artifact, and the step ends with what scripts/fuzz-digest.py finds in it,
+      # in its log and its summary: the log runs to thousands of lines (board 17465).
+      # Each harness its corpus's directory (fuzz_engine: CLADEFS_FUZZ_CORPUS_DIR/NAME), written
+      # from Bazel's sandbox, which lets the tests write there alone. Each harness the plan's
+      # seconds, or fewer where the node has fewer CPUs than the suite has targets: Bazel runs them
+      # in waves then, and the plan's budget holds all of them; Bazel's timeout a target's
+      # harnesses' time and some (scripts/hunt-scale.py fuzz, reviews 1167 and 1169).
+      - name: Fuzz //:${{ matrix.suite }}, each harness the plan's seconds
+        env:
+          SECS: ${{ fromJson(needs.plan.outputs.scale).fuzz.secs }}
+          BUDGET: ${{ fromJson(needs.plan.outputs.scale).fuzz.budget }}
+          SEED: ${{ fromJson(needs.plan.outputs.scale).fuzz.seed }}
+          SUITE: ${{ matrix.suite }}
+          CONFIG: ${{ matrix.config }}
+        run: |
+          mkdir -p hunt/fuzz-artifacts fuzz-corpus
+          restored=$(find fuzz-corpus -type f | wc -l)
+          # Its own line, so that a query that fails ends the step (bash -e has no pipefail here).
+          tests=$(bazel query "tests(//:$SUITE)")
+          targets=$(grep -c . <<< "$tests" || true)
+          cpus=$(nproc)
+          sizes=$(scripts/hunt-scale.py fuzz "$SECS" "$BUDGET" "$targets" "$cpus")
+          read -r secs test_timeout <<< "$sizes"
+          echo "fuzz seed: $SEED; corpus: $restored inputs; $targets targets on $cpus CPUs: ${secs}s a harness"
+          status=0
+          bazel test --keep_going --config="$CONFIG" --test_output=all --test_arg=--nocapture \
+            --nocache_test_results --test_timeout="$test_timeout" \
+            --sandbox_writable_path="$PWD/hunt" --sandbox_writable_path="$PWD/fuzz-corpus" \
+            --test_env="CLADEFS_FUZZ_SECS=$secs" \
+            --test_env="CLADEFS_FUZZ_SEED=$SEED" \
+            --test_env="CLADEFS_FUZZ_CORPUS_DIR=$PWD/fuzz-corpus" \
+            --test_env="CLADEFS_FUZZ_ARTIFACT_DIR=$PWD/hunt/fuzz-artifacts" \
+            "//:$SUITE" > hunt/fuzz.log 2>&1 || status=$?
+          scripts/fuzz-digest.py hunt/fuzz.log > hunt/fuzz-digest.txt
+          {
+            echo "### Coverage-guided fuzzing, //:$SUITE (seed=$SEED, ${secs}s a harness, $targets targets on $cpus CPUs)"
+            echo '```'
+            grep -E '^fuzz\[' hunt/fuzz.log || true
+            cat hunt/fuzz-digest.txt
+            echo "corpus: $restored inputs restored, $(find fuzz-corpus -type f | wc -l) after"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat hunt/fuzz-digest.txt
+          exit "$status"
+      - name: The corpus, for the next night
+        if: always()
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz-corpus
+          key: fuzz-corpus-v1-${{ matrix.suite }}-${{ github.run_id }}-${{ github.run_attempt }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: fuzz-hunt-${{ matrix.suite }}
+          path: hunt
+
+  # Go's native coverage-guided fuzzers (`go test -fuzz`), each the plan's seconds, one after
+  # another, their corpus (Go's fuzz cache) carried from night to night as the Bazel targets' is.
+  # A failing input, which Go writes into its package's testdata/fuzz, is in the run's artifact.
+  go-fuzz:
+    name: Go fuzz
+    needs: plan
+    if: github.event_name == 'schedule' || inputs.fuzz
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ fromJson(needs.plan.outputs.scale).go_fuzz.timeout }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: stable
           cache-dependency-path: go/go.sum
-      - name: Run Bazel SanCov+CmpLog fuzz suites (30s per harness)
+      - name: The corpus, as the last night left it
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: go-fuzz-corpus
+          key: go-fuzz-corpus-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: go-fuzz-corpus-v1-
+      - name: Go's fuzzers, each the plan's seconds
+        env:
+          SECS: ${{ fromJson(needs.plan.outputs.scale).go_fuzz.secs }}
         run: |
-          mkdir -p hunt/fuzz-artifacts
-          seed=$(( $(date -u +%Y%m%d) * 1000 + GITHUB_RUN_NUMBER ))
-          echo "fuzz seed: $seed"
-          status=0
-          bazel test --keep_going --config=fuzz --test_output=all --test_arg=--nocapture \
-            --test_env="CLADEFS_FUZZ_SECS=30" \
-            --test_env="CLADEFS_FUZZ_SEED=$seed" \
-            --test_env="CLADEFS_FUZZ_ARTIFACT_DIR=$PWD/hunt/fuzz-artifacts" \
-            //:fuzz_tests > hunt/fuzz.log 2>&1 || status=$?
-          bazel test --keep_going --config=madsim-fuzz --test_output=all --test_arg=--nocapture \
-            --test_env="CLADEFS_FUZZ_SECS=30" \
-            --test_env="CLADEFS_FUZZ_SEED=$seed" \
-            --test_env="CLADEFS_FUZZ_ARTIFACT_DIR=$PWD/hunt/fuzz-artifacts" \
-            //:madsim_fuzz_tests >> hunt/fuzz.log 2>&1 || status=$?
-          {
-            echo "### Coverage-guided fuzzing (seed=$seed)"
-            echo '```'
-            grep -E '^fuzz\[|FUZZ CRASH|PASSED|FAILED' hunt/fuzz.log || true
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-          cat hunt/fuzz.log | tail -n 120
-          exit "$status"
-      - name: Run Go native coverage-guided fuzzers (15s each)
-        run: |
+          mkdir -p hunt go-fuzz-corpus
+          cache="$(cd go && go env GOCACHE)/fuzz"
+          mkdir -p "$cache"
+          cp -a go-fuzz-corpus/. "$cache/"
           status=0
           (
             cd go
@@ -189,14 +288,87 @@ jobs:
               "./machined/v1:^FuzzMachinedProtoWire$"; do
               pkg="${pair%%:*}"
               fn="${pair#*:}"
-              go test -run=^$ -fuzz="$fn" -fuzztime=15s "$pkg" || status=$?
+              go test -run=^$ -fuzz="$fn" -fuzztime="${SECS}s" "$pkg" || status=$?
             done
             exit "$status"
           ) > hunt/go-fuzz.log 2>&1 || status=$?
+          cp -a "$cache/." go-fuzz-corpus/
+          {
+            echo "### Go fuzz (${SECS}s a fuzzer)"
+            echo '```'
+            grep -E '^(ok|FAIL|--- FAIL)|Failing input written to' hunt/go-fuzz.log || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
           cat hunt/go-fuzz.log
+          exit "$status"
+      - name: The corpus, for the next night
+        if: always()
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: go-fuzz-corpus
+          key: go-fuzz-corpus-v1-${{ github.run_id }}-${{ github.run_attempt }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: go-fuzz-hunt
+          path: |
+            hunt
+            go/**/testdata/fuzz/**
+
+  # Boards #17386, #17396: deep nightly Linux F_DISK shadow-disk differential fuzzer across
+  # aggressive reclaim budgets (0, 1 MiB, 4 MiB), >4 MiB staged commits, CommitVq, cold-restore,
+  # S3 FaultProxy latency/5xx windows, and seccomp disk stalls/ENOSPC: the plan's seeds a shard,
+  # from the night's own.
+  fdisk-shadow-fuzz:
+    name: F_DISK shadow fuzz (${{ matrix.shard }} of ${{ strategy.job-total }})
+    needs: plan
+    if: github.event_name == 'schedule' || inputs.fdisk
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ fromJson(needs.plan.outputs.scale).fdisk.timeout }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJson(needs.plan.outputs.scale).fdisk.shards }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Bazel
+        uses: ./.github/actions/bazel
+        with:
+          cache-key: hunt-fdisk-shadow
+      - name: Let the tests use userfaultfd, and give their files room
+        run: |
+          sudo setfacl -m "u:$USER:rw" /dev/userfaultfd
+          sudo mkdir -p /mnt/tmp
+          sudo chown "$USER" /mnt/tmp
+          echo TMPDIR=/mnt/tmp >> "$GITHUB_ENV"
+      - name: Run F_DISK shadow-disk fuzzer shard
+        env:
+          SHARD: ${{ matrix.shard }}
+          BASE: ${{ fromJson(needs.plan.outputs.scale).fdisk.seed }}
+          SEEDS: ${{ fromJson(needs.plan.outputs.scale).fdisk.seeds }}
+          OPS: ${{ fromJson(needs.plan.outputs.scale).fdisk.ops }}
+          TEST_TIMEOUT: ${{ fromJson(needs.plan.outputs.scale).fdisk.test_timeout }}
+        run: |
+          seed=$(( BASE + SHARD + 1 ))
+          mkdir -p hunt
+          echo "# At $GITHUB_SHA: bazel test --test_timeout=$TEST_TIMEOUT --test_env=CLADEFS_FDISK_FUZZ_SEED=$seed --test_env=CLADEFS_FDISK_FUZZ_SEEDS=$SEEDS --test_env=CLADEFS_FDISK_FUZZ_OPS=$OPS //crates/cladefs:fdisk_shadow_fuzz_test" > hunt/replay
+          status=0
+          bazel test --test_timeout="$TEST_TIMEOUT" --test_output=all --test_arg=--nocapture \
+            --nocache_test_results \
+            --test_env="CLADEFS_FDISK_FUZZ_SEED=$seed" \
+            --test_env="CLADEFS_FDISK_FUZZ_SEEDS=$SEEDS" \
+            --test_env="CLADEFS_FDISK_FUZZ_OPS=$OPS" \
+            //crates/cladefs:fdisk_shadow_fuzz_test > hunt/fdisk.log 2>&1 || status=$?
+          {
+            echo "### F_DISK shadow fuzz shard $SHARD (seed=$seed, $SEEDS seeds of $OPS ops)"
+            echo '```'
+            grep -E 'PASSED|FAILED|TIMEOUT|ORACLE [123] VIOLATION|panicked' hunt/fdisk.log || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          tail -n 120 hunt/fdisk.log
           exit "$status"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: fuzz-hunt
+          name: fdisk-shadow-fuzz-${{ matrix.shard }}
           path: hunt

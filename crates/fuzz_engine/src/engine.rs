@@ -32,7 +32,8 @@ pub struct FuzzConfig {
     pub seeds: Vec<Vec<u8>>,
     /// Directories to recursively load seed files from (e.g. `formats/extent-frame`).
     pub seed_dirs: Vec<PathBuf>,
-    /// Optional persistent corpus directory to load from and save new coverage inputs into.
+    /// Optional persistent corpus directory to load from and save new coverage inputs into: this
+    /// harness's own, under `CLADEFS_FUZZ_CORPUS_DIR` (see [`FuzzConfig::new`]).
     pub corpus_dir: Option<PathBuf>,
     /// Optional directory where crash artifacts are written.
     pub artifact_dir: Option<PathBuf>,
@@ -46,7 +47,9 @@ impl FuzzConfig {
     /// - `CLADEFS_FUZZ_ITERS`: optional iteration cap (default: unlimited under `--config=fuzz`,
     ///   `256` without SanCov so normal `bazel test` stays fast)
     /// - `CLADEFS_FUZZ_SEED`: deterministic u64 seed (default: `0x5eed_c1ad_ef50_0001`)
-    /// - `CLADEFS_FUZZ_CORPUS_DIR`: optional persistent corpus directory
+    /// - `CLADEFS_FUZZ_CORPUS_DIR`: optional persistent corpus directory, each harness's inputs in
+    ///   a directory of its own there, named for it ([`corpus_name`]), so that one directory kept
+    ///   from night to night serves every harness of every target (Hunt, board 17468)
     /// - `CLADEFS_FUZZ_ARTIFACT_DIR`: optional directory for saving minimized crash artifacts
     pub fn new(name: impl Into<String>) -> Self {
         let name = name.into();
@@ -62,7 +65,7 @@ impl FuzzConfig {
         let seed = env_u64("CLADEFS_FUZZ_SEED").unwrap_or(0x5eed_c1ad_ef50_0001);
         let corpus_dir = std::env::var_os("CLADEFS_FUZZ_CORPUS_DIR")
             .filter(|v| !v.is_empty())
-            .map(PathBuf::from);
+            .map(|dir| PathBuf::from(dir).join(corpus_name(&name)));
         let artifact_dir = std::env::var_os("CLADEFS_FUZZ_ARTIFACT_DIR")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
@@ -195,6 +198,14 @@ where
             elapsed: Duration::ZERO,
             sancov: sancov_active(),
         };
+    }
+
+    // A corpus that can't be kept fails the run here, not each save after it unseen (as a Bazel
+    // sandbox's read-only file system would have it): the next night would start from nothing.
+    if let Some(dir) = &config.corpus_dir
+        && let Err(err) = std::fs::create_dir_all(dir)
+    {
+        panic!("fuzz[{}]: corpus directory {}: {err}", config.name, dir.display());
     }
 
     let started = Instant::now();
@@ -416,7 +427,7 @@ where
     if let Some(dir) = &config.artifact_dir {
         save_artifact(dir, "crash", hash, &minimized);
     }
-    let msg = panic_message(&original_panic);
+    let msg = panic_message(original_panic);
     eprintln!(
         "\n=== FUZZ CRASH in `{}` ===\n\
          panic: {msg}\n\
@@ -491,13 +502,17 @@ where
     catch_unwind(AssertUnwindSafe(|| target(input))).is_err()
 }
 
-fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
-    if let Some(s) = payload.downcast_ref::<&str>() {
-        (*s).to_owned()
-    } else if let Some(s) = payload.downcast_ref::<String>() {
-        s.clone()
-    } else {
-        "non-string panic payload".to_owned()
+/// A panic's message. The payload is taken as the `Box` `catch_unwind`
+/// returns: a `&Box` would coerce to a `&dyn Any` of the box itself, which
+/// no message is.
+fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    match payload.downcast::<String>() {
+        Ok(s) => *s,
+        Err(payload) => match payload.downcast::<&str>() {
+            Ok(s) => (*s).to_owned(),
+            // A payload of another type (`panic_any`) has no message to say.
+            Err(_) => "non-string panic payload".to_owned(),
+        },
     }
 }
 
@@ -537,6 +552,14 @@ fn load_seed_dir(dir: &Path, max_len: usize, out: &mut Vec<Vec<u8>>) {
             out.push(bytes);
         }
     }
+}
+
+/// The directory a harness named `name` keeps its corpus in: its name, each character a path
+/// may not hold as it is (`::`'s colons) an underscore.
+pub fn corpus_name(name: &str) -> String {
+    name.chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.') { c } else { '_' })
+        .collect()
 }
 
 fn save_artifact(dir: &Path, prefix: &str, hash: u64, bytes: &[u8]) {
@@ -642,5 +665,24 @@ mod tests {
         };
         let shrunk = minimize_crash(&cfg, &mut target, &input);
         assert_eq!(shrunk, b"BOOM");
+    }
+
+    /// A crash's report carries its panic's message, a literal's or a
+    /// formatted one's (an `assert_eq!`'s), so that a log names the failure.
+    #[test]
+    fn crash_report_carries_the_panic_message() {
+        let cfg = FuzzConfig::new("message_test").heap_limit_bytes(0);
+        let mut target = |b: &[u8]| match b {
+            b"lit" => panic!("a literal"),
+            _ => assert_eq!(b.len(), 1),
+        };
+        for (input, expected) in [(&b"lit"[..], "a literal"), (b"fmt", "left: 3")] {
+            let original = catch_unwind(AssertUnwindSafe(|| target(input))).unwrap_err();
+            let report =
+                catch_unwind(AssertUnwindSafe(|| handle_crash(&cfg, &mut target, input, original)))
+                    .unwrap_err();
+            let report = panic_message(report);
+            assert!(report.contains(expected), "{report}");
+        }
     }
 }

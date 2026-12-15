@@ -44,6 +44,14 @@ impl DiskCache {
     }
 }
 
+/// Optional cgroup v2 memory limits applied to a spawned Firecracker process on Linux.
+#[derive(Clone, Copy, Debug, Default)]
+struct CgroupMemory {
+    high: Option<u64>,
+    max: Option<u64>,
+    disable_swap: bool,
+}
+
 /// A VM, as it is configured, until it boots: Firecracker's configuration.
 pub struct Vm {
     config: serde_json::Value,
@@ -77,9 +85,8 @@ pub struct Vm {
     /// Boot directly from `/dev/vext0` (`F_DISK` XFS with `-o dax=always`) with zero virtio-blk
     /// drives.
     xfs_dax_root: bool,
-    /// Optional cgroup v2 `memory.max` cap (bytes, with swap disabled) for the Firecracker process
-    /// on Linux.
-    cgroup_memory_max: Option<u64>,
+    /// Optional cgroup v2 memory limits for the Firecracker process on Linux.
+    cgroup_memory: CgroupMemory,
 }
 
 /// The guest kernel's command line, before the guest's environment and the test's name: the console
@@ -151,7 +158,7 @@ impl Vm {
             memory_backend: None,
             initrd_root: false,
             xfs_dax_root: false,
-            cgroup_memory_max: None,
+            cgroup_memory: CgroupMemory::default(),
         };
         if let Some(cladefsd) = std::env::var_os("CLADEFSD") {
             vm.memory_backend(Path::new(&cladefsd));
@@ -174,7 +181,16 @@ impl Vm {
 
     /// Caps this VM's Firecracker cgroup to `bytes` of RAM (with swap disabled) on Linux.
     pub fn cgroup_memory_max(&mut self, bytes: u64) -> &mut Self {
-        self.cgroup_memory_max = Some(bytes);
+        self.cgroup_memory = CgroupMemory { high: None, max: Some(bytes), disable_swap: true };
+        self
+    }
+
+    /// Applies real cgroup v2 `memory.high` throttling and `memory.max` watermark pressure to
+    /// this VM's Firecracker cgroup on Linux without disabling host swap, driving both kernel
+    /// direct reclaim and `cladefsd`'s `pid_cgroup_pressured` background `F_DISK` reclaim.
+    pub fn cgroup_memory_pressure(&mut self, high: u64, max: u64) -> &mut Self {
+        self.cgroup_memory =
+            CgroupMemory { high: Some(high), max: Some(max), disable_swap: false };
         self
     }
 
@@ -509,7 +525,7 @@ impl Vm {
     pub fn enter(mut self, root: &Path, test_case: &str) -> anyhow::Result<()> {
         let dir = root.parent().context("the root has no parent")?.to_owned();
         let cpus = self.cpus.clone();
-        let memory_max = self.cgroup_memory_max;
+        let cgroup_memory = self.cgroup_memory;
         let (kill_on, kill_instead) = (self.kill_on.clone(), self.kill_instead);
         let stops_with = self.stops_with;
         let loops = std::mem::take(&mut self.loops);
@@ -521,7 +537,7 @@ impl Vm {
         args.extend(log_args(&dir.join("firecracker.log")));
         let console_path = dir.join("console.txt");
         let (mut child, jail_devices) =
-            spawn(&args, &console_path, &cpus, &written_by(&config), memory_max)?;
+            spawn(&args, &console_path, &cpus, &written_by(&config), cgroup_memory)?;
         let code = match kill_on {
             Some(line) => {
                 kill_on_line(&mut child, &console_path, &line, kill_instead)?.map_or(0, exit_code)
@@ -569,19 +585,19 @@ impl Vm {
     ) -> anyhow::Result<Firecracker> {
         let dir = root.parent().context("the root has no parent")?.to_owned();
         let cpus = self.cpus.clone();
-        let memory_max = self.cgroup_memory_max;
+        let cgroup_memory = self.cgroup_memory;
         let loops = std::mem::take(&mut self.loops);
         let memory = self.serve_memory(name)?;
         let config = self.prepare(root, test_case)?;
         let config_path = dir.join(format!("{name}.json"));
         std::fs::write(&config_path, serde_json::to_vec_pretty(&config)?)?;
-        let mut firecracker = Firecracker::spawn_with_memory_max(
+        let mut firecracker = Firecracker::spawn_with_cgroup_memory(
             &dir,
             name,
             api,
             Some(&config_path),
             &cpus,
-            memory_max,
+            cgroup_memory,
         )?;
         firecracker.loops = loops;
         firecracker.memory = memory;
@@ -922,6 +938,24 @@ impl Firecracker {
         cpus: &[usize],
         memory_max: Option<u64>,
     ) -> anyhow::Result<Self> {
+        Self::spawn_with_cgroup_memory(
+            dir,
+            name,
+            api,
+            config,
+            cpus,
+            CgroupMemory { high: None, max: memory_max, disable_swap: memory_max.is_some() },
+        )
+    }
+
+    fn spawn_with_cgroup_memory(
+        dir: &Path,
+        name: &str,
+        api: &Path,
+        config: Option<&Path>,
+        cpus: &[usize],
+        cgroup_memory: CgroupMemory,
+    ) -> anyhow::Result<Self> {
         let api_guard = ApiSocketGuard::acquire(api)?;
         clean_stale_api_socket(api)?;
         let mut args: Vec<std::ffi::OsString> = vec!["--api-sock".into(), api.into()];
@@ -934,7 +968,7 @@ impl Firecracker {
         }
         args.extend(log_args(&dir.join(format!("{name}.log"))));
         let console = Self::console_path(dir, name);
-        let (child, jail_devices) = spawn(&args, &console, cpus, &written, memory_max)?;
+        let (child, jail_devices) = spawn(&args, &console, cpus, &written, cgroup_memory)?;
         let mut this = Self {
             child,
             api: api.to_owned(),
@@ -1412,7 +1446,7 @@ fn spawn(
     console: &Path,
     cpus: &[usize],
     written: &[PathBuf],
-    memory_max: Option<u64>,
+    cgroup_memory: CgroupMemory,
 ) -> anyhow::Result<(std::process::Child, JailDevices)> {
     let firecracker =
         std::env::var_os("CLADEFS_FIRECRACKER").context("CLADEFS_FIRECRACKER not set")?;
@@ -1442,14 +1476,17 @@ fn spawn(
     // extent daemon's governor reclaims; never the daemon's (board 14529, board 14533).
     #[cfg(target_os = "linux")]
     {
-        let cg = crate::cgroups::Cgroup::new("vm", memory_max)?;
-        if memory_max.is_some() {
+        let cg = crate::cgroups::Cgroup::new("vm", cgroup_memory.max)?;
+        if let Some(high) = cgroup_memory.high {
+            cg.set_memory_high(high)?;
+        }
+        if cgroup_memory.disable_swap {
             cg.disable_swap()?;
         }
         cg.enter_on_exec(&mut command);
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = memory_max;
+    let _ = cgroup_memory;
     let child = command
         .spawn()
         .with_context(|| format!("executing {}", PathBuf::from(&firecracker).display()))?;
@@ -2104,14 +2141,34 @@ mod tests {
         let console = format!("{boot}{oops}{lockups}");
         // REPORT_BEFORE lines before the oops' own: the corruption's, BUG()'s and boot's.
         let before: String = (15..20).map(|at| format!("[    0.{at:02}] booting\n")).collect();
-        assert_eq!(first_report(&console), Some(format!("{before}{oops}")));
+        assert_eq!(
+            first_report(&console),
+            Some(Report {
+                title: "Oops: invalid opcode: 0000 [#1] SMP NOPTI".to_owned(),
+                text: format!("{before}{oops}"),
+            })
+        );
         assert_eq!(first_report(&boot), None);
         // A report with no end, as a panic cuts one off, kept to REPORT_BYTES.
         let endless = format!("[ 1.0] BUG: unable to handle page fault\n{lockups}");
-        let kept = first_report(&endless).unwrap();
+        let kept = first_report(&endless).unwrap().text;
         assert!(kept.len() <= REPORT_BYTES, "{} bytes kept", kept.len());
         assert!(kept.starts_with("[ 1.0] BUG: unable to handle page fault\n"), "{kept}");
         assert!(kept.ends_with("(the rest of the report, past 16 KiB, is in the console)\n"));
+        // Board 17469: a KASAN report ends at its closing ruler, as it began, not at a trace's end,
+        // which it doesn't print.
+        let ruler = "[ 5.1] ==================================================================\n";
+        let kasan = format!(
+            "{ruler}[ 5.1] BUG: KASAN: slab-use-after-free in cladefs_dax_seal+0x1/0x2\n\
+             [ 5.1] Read of size 8 at addr ffff888004a1e2c8 by task kworker/0:1/7\n{ruler}"
+        );
+        assert_eq!(
+            first_report(&format!("{kasan}{lockups}")),
+            Some(Report {
+                title: "BUG: KASAN: slab-use-after-free in cladefs_dax_seal+0x1/0x2".to_owned(),
+                text: kasan,
+            })
+        );
         let dir = tempfile::Builder::new().prefix("console").tempdir().unwrap();
         let path = dir.path().join("gpf.console.txt");
         let gpf = "[ 3.0] Oops: general protection fault, probably for non-canonical address 0xdead000000000122: 0000 [#1] SMP NOPTI";
@@ -2181,6 +2238,21 @@ mod tests {
         assert_eq!(
             checked("lockup.console.txt", lockup),
             Err(format!("a kernel complained: {:#?}", vec![lockup.trim_end()]))
+        );
+        // Board 17469: the KASAN kernel's reports, KASAN's own and UBSAN's, which says no "BUG:".
+        let kasan = "[    5.1] BUG: KASAN: slab-use-after-free in cladefs_dax_seal+0x1/0x2\n";
+        assert_eq!(
+            checked("kasan.console.txt", kasan),
+            Err(format!("a kernel complained: {:#?}", vec![kasan.trim_end()]))
+        );
+        let ubsan = "[    5.1] UBSAN: shift-out-of-bounds in fs/cladefs/dax.c:120:9\n";
+        assert_eq!(
+            checked("ubsan.console.txt", ubsan),
+            Err(format!("a kernel complained: {:#?}", vec![ubsan.trim_end()]))
+        );
+        assert_eq!(
+            first_report(ubsan).map(|report| report.title),
+            Some("UBSAN: shift-out-of-bounds in fs/cladefs/dax.c:120:9".to_owned())
         );
         let theirs = kcsan("alloc_pid / copy_process", "0x1 -> 0x2");
         assert_eq!(checked("theirs.console.txt", &theirs), Ok(()));
@@ -2380,10 +2452,13 @@ fn kcsan_accesses<'a>(report: &[&'a str]) -> Vec<KcsanAccess<'a>> {
 /// What a kernel says as it finds itself wrong, anywhere in a line: a BUG's, after a prefix too
 /// (the watchdog's "watchdog: BUG: soft lockup"), an oops' (a BUG()'s, "kernel BUG at FILE:LINE!"
 /// then "Oops: invalid opcode", or a general protection fault's, neither of which says "BUG:"),
-/// lockdep's, KCSAN's, and a sleep in atomic context; and [`WARNING`], at a message's start.
-const COMPLAINTS: [&str; 7] = [
+/// lockdep's, KCSAN's, and a sleep in atomic context; and [`WARNING`], at a message's start. KASAN's
+/// and KFENCE's say "BUG:" too ("BUG: KASAN: slab-use-after-free in ..."); UBSAN's don't ("UBSAN:
+/// shift-out-of-bounds in ...", the KASAN kernel's, board 17469).
+const COMPLAINTS: [&str; 8] = [
     "BUG:",
     "Oops:",
+    "UBSAN:",
     "possible circular locking",
     "possible recursive locking",
     "inconsistent lock state",
@@ -2436,29 +2511,50 @@ const REPORT_BEFORE: usize = 8;
 /// report: an oops' registers, its stack and the modules linked, with room to spare.
 const REPORT_BYTES: usize = 16 << 10;
 
+/// cladefs: a kernel's first report ([`first_report`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Report {
+    /// The message of the line that complains, which names the report: "BUG: KASAN:
+    /// slab-use-after-free in cladefs_dax_seal+0x1/0x2", what a run's summary lists (board 17469).
+    pub title: String,
+    /// The report, as [`first_report`] keeps it.
+    pub text: String,
+}
+
 /// cladefs: the first report of a console's kernel, of its first complaint (as [`complaints`] finds
 /// them): from REPORT_BEFORE lines before it to the end of its trace ("---[ end trace ...]---"),
 /// REPORT_BYTES at most. A guest whose task died holding a lock prints its oops once, then soft
 /// lockups for minutes, every CPU's, till a console's tail holds them alone: what went wrong
 /// first is the one report to keep (TASK-311). None if its kernel didn't complain.
-pub fn first_report(console: &str) -> Option<String> {
+pub fn first_report(console: &str) -> Option<Report> {
     let lines: Vec<&str> = console.lines().collect();
     let first = complained(&lines).next()?;
+    let title = message(lines[first]).to_owned();
     let cut =
         format!("(the rest of the report, past {} KiB, is in the console)\n", REPORT_BYTES >> 10);
     let mut report = String::new();
-    for line in &lines[first.saturating_sub(REPORT_BEFORE)..] {
+    let start = first.saturating_sub(REPORT_BEFORE);
+    for (at, line) in lines.iter().enumerate().skip(start) {
         if report.len() + line.len() + 1 + cut.len() > REPORT_BYTES {
             report.push_str(&cut);
             break;
         }
         report.push_str(line);
         report.push('\n');
-        if line.contains("---[ end ") {
+        // A trace's end, or the ruler KASAN's, KFENCE's and KCSAN's reports end with, as they
+        // begin (board 17469).
+        if line.contains("---[ end ") || (at > first && ruler(line)) {
             break;
         }
     }
-    Some(report)
+    Some(Report { title, text: report })
+}
+
+/// cladefs: whether a console's `line` is a ruler, a message of '='s alone, which brackets a
+/// KASAN, KFENCE or KCSAN report.
+fn ruler(line: &str) -> bool {
+    let text = message(line);
+    text.len() >= 16 && text.bytes().all(|byte| byte == b'=')
 }
 
 /// The indices of the lines of a console, `lines`, in which its kernel complains, but for KCSAN's

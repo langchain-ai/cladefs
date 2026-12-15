@@ -23,8 +23,7 @@
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddrV4};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use smoltcp::phy::ChecksumCapabilities;
 use smoltcp::time::{Duration, Instant};
@@ -53,19 +52,39 @@ pub(crate) struct FakeHost {
     pub(crate) decisions: Vec<(u64, ConnectionRequest)>,
     /// Connections fail.
     pub(crate) refuse: bool,
-    /// What each connection's stream was written, by connection ID (the
-    /// latest stream with that ID).
-    pub(crate) written: HashMap<u64, Arc<Mutex<Vec<u8>>>>,
-    /// While set, every stream's writes would block: a host that does not
-    /// read.
-    pub(crate) stalled: Arc<AtomicBool>,
+    /// What the far end of each connection's stream saw, by connection ID.
+    ends: HashMap<u64, Arc<Mutex<HostEnd>>>,
 }
 
 impl FakeHost {
-    /// What connection `id`'s stream was written.
-    pub(crate) fn written(&self, id: u64) -> Vec<u8> {
-        self.written.get(&id).map(|w| w.lock().unwrap().clone()).unwrap_or_default()
+    /// What the far end of connection `id`'s stream saw, once it connected.
+    pub(crate) fn end(&self, id: u64) -> Option<MutexGuard<'_, HostEnd>> {
+        self.ends.get(&id).map(|end| lock(end))
     }
+}
+
+/// A host end, locked: a check that fails while it is held (the fuzzer goes
+/// on after a panic, and streams are dropped as it unwinds) leaves it as is.
+fn lock(end: &Mutex<HostEnd>) -> MutexGuard<'_, HostEnd> {
+    end.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What the far end of a host connection saw: the bytes written to it, and
+/// how the stream ended.
+#[derive(Debug)]
+pub(crate) struct HostEnd {
+    pub(crate) written: Vec<u8>,
+    /// The stack passed a FIN on (`shutdown_write`).
+    pub(crate) shut: bool,
+    /// The stack asked for the stream to be reset when closed.
+    pub(crate) reset: bool,
+    /// The stream is closed: with a FIN, unless reset.
+    pub(crate) dropped: bool,
+    /// The host has taken nothing since its last write would have blocked
+    /// (or since it connected). Only a write it takes clears it, not the
+    /// stack being told it can take more: smoltcp's timers run before the
+    /// relay writes, so TIME-WAIT can run out in that poll.
+    pub(crate) blocked: bool,
 }
 
 /// The byte a fake host stream sends at `offset`.
@@ -87,8 +106,7 @@ pub(crate) struct FakeStream {
     pending: usize,
     sent: usize,
     writes: usize,
-    written: Arc<Mutex<Vec<u8>>>,
-    stalled: Arc<AtomicBool>,
+    end: Arc<Mutex<HostEnd>>,
 }
 
 impl Read for FakeStream {
@@ -106,10 +124,13 @@ impl Read for FakeStream {
 impl Write for FakeStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.writes += 1;
-        if self.writes.is_multiple_of(3) || self.stalled.load(Ordering::Relaxed) {
+        let mut end = lock(&self.end);
+        if self.writes.is_multiple_of(3) {
+            end.blocked = true;
             return Err(io::ErrorKind::WouldBlock.into());
         }
-        self.written.lock().unwrap().extend_from_slice(buf);
+        end.written.extend_from_slice(buf);
+        end.blocked = false;
         Ok(buf.len())
     }
 
@@ -123,9 +144,19 @@ impl HostStream for FakeStream {
         if self.fail { Err(io::ErrorKind::ConnectionRefused.into()) } else { Ok(()) }
     }
 
-    fn shutdown_write(&self) {}
+    fn shutdown_write(&self) {
+        lock(&self.end).shut = true;
+    }
 
-    fn reset_on_drop(&self) {}
+    fn reset_on_drop(&self) {
+        lock(&self.end).reset = true;
+    }
+}
+
+impl Drop for FakeStream {
+    fn drop(&mut self) {
+        lock(&self.end).dropped = true;
+    }
 }
 
 impl HostNet for FakeHost {
@@ -133,15 +164,20 @@ impl HostNet for FakeHost {
 
     fn connect(&mut self, id: u64, to: SocketAddrV4) -> io::Result<FakeStream> {
         self.connects.push(to);
-        let written = Arc::new(Mutex::new(Vec::new()));
-        self.written.insert(id, written.clone());
+        let end = Arc::new(Mutex::new(HostEnd {
+            written: Vec::new(),
+            shut: false,
+            reset: false,
+            dropped: false,
+            blocked: true,
+        }));
+        self.ends.insert(id, end.clone());
         Ok(FakeStream {
             fail: self.refuse || to.port().is_multiple_of(7),
             pending: usize::from(to.port() % 5) * 10_000,
             sent: 0,
             writes: 0,
-            written,
-            stalled: self.stalled.clone(),
+            end,
         })
     }
 
@@ -297,6 +333,16 @@ pub(crate) struct GuestConn {
     pub(crate) acked: usize,
     /// The guest closed its end after this many bytes.
     pub(crate) fin_at: Option<usize>,
+    /// The guest's FIN came in order, within the window the stack last
+    /// gave, and after every byte it had sent: as a guest following TCP
+    /// sends it.
+    fin_in_window: bool,
+    /// The end of the furthest data the guest sent.
+    sent_end: usize,
+    /// Where the window the stack last gave ends, as an offset of the
+    /// guest's data (the stack does not scale its window: the guest's SYN
+    /// asks for no scaling).
+    window_end: usize,
     pub(crate) fin_acked: bool,
     /// The stack reset the connection, or the guest did.
     pub(crate) reset: bool,
@@ -304,8 +350,11 @@ pub(crate) struct GuestConn {
     /// acknowledged too, the connection is over, and the guest sends
     /// nothing more.
     fin_ack_sent: bool,
-    /// The stack's ID for it, when last seen.
+    /// The stack's ID for it, from when it was first seen until its host
+    /// stream closed.
     id: Option<u64>,
+    /// Its host stream closed, and was checked.
+    settled: bool,
 }
 
 impl GuestConn {
@@ -328,6 +377,12 @@ impl GuestConn {
 #[derive(Debug, Default)]
 pub(crate) struct TcpGuest {
     pub(crate) conns: Vec<GuestConn>,
+    /// Connections a new one with the same ends replaced, until their host
+    /// streams close: the stack may still be relaying them.
+    retired: Vec<GuestConn>,
+    /// Host streams reset, short of the guest's data, by a stack that gave
+    /// up on a host that stopped taking it.
+    pub(crate) gave_up: usize,
 }
 
 fn seq_offset(seq: TcpSeqNumber, base: TcpSeqNumber) -> i64 {
@@ -348,14 +403,21 @@ impl TcpGuest {
             received_fin: false,
             acked: 0,
             fin_at: None,
+            fin_in_window: false,
+            sent_end: 0,
+            window_end: 0,
             fin_acked: false,
             reset: false,
             fin_ack_sent: false,
             id: None,
+            settled: false,
         };
         let i = match self.conns.iter().position(|c| c.port == port && c.dst == dst) {
             Some(i) => {
-                self.conns[i] = conn;
+                let old = std::mem::replace(&mut self.conns[i], conn);
+                if old.id.is_some() {
+                    self.retired.push(old);
+                }
                 i
             }
             None => {
@@ -413,7 +475,10 @@ impl TcpGuest {
         };
         if flags.fin && c.fin_at.is_none() {
             c.fin_at = Some(start + len);
+            c.fin_in_window =
+                start == c.acked && start + len <= c.window_end && start + len >= c.sent_end;
         }
+        c.sent_end = c.sent_end.max(start + len);
         let control = if flags.rst {
             TcpControl::Rst
         } else if c.fin_at.is_some() && !c.fin_acked {
@@ -471,6 +536,7 @@ impl TcpGuest {
             let acked = seq_offset(ack, c.isn + 1);
             if acked >= 0 {
                 let acked = acked as usize;
+                c.window_end = acked + usize::from(repr.window_len);
                 match c.fin_at {
                     Some(n) => {
                         c.fin_acked |= acked > n;
@@ -511,38 +577,83 @@ impl TcpGuest {
         true
     }
 
-    /// Checks that each open connection's host stream got exactly the
-    /// guest's bytes, in order, and that one both ends closed cleanly got
-    /// all of them before it went; returns how many they got.
+    /// Checks what each connection's host stream saw against what the
+    /// guest sent, and returns how many bytes the streams of the stack's
+    /// connections hold. The host gets the guest's bytes in order, and is
+    /// never told of an end the guest did not make: a FIN only once it has
+    /// every byte before the guest's (so never a truncated stream that
+    /// looks whole), no close without a FIN or a reset once the guest's
+    /// data was taken. A connection both ends closed cleanly passes the
+    /// guest's FIN on, unless the stack gave up on a host that stopped
+    /// taking data and reset it (smoltcp's TIME-WAIT bounds the wait).
     pub(crate) fn check_host_side(&mut self, stack: &Stack<FakeHost>) -> usize {
+        let claimed: Vec<u64> =
+            self.conns.iter().chain(&self.retired).filter_map(|c| c.id).collect();
+        for c in self.conns.iter_mut().filter(|c| c.id.is_none() && !c.settled) {
+            c.id = stack.connection_id(c.guest(), c.dst).filter(|id| !claimed.contains(id));
+        }
         let mut total = 0;
-        for c in self.conns.iter_mut().filter(|c| c.open()) {
-            let Some(id) = stack.connection_id(c.guest(), c.dst) else {
-                let closed = c.fin_acked && c.received_fin;
-                if let (Some(id), Some(n), true) = (c.id.take(), c.fin_at, closed) {
-                    let written = stack.host().written(id);
-                    assert!(
-                        written.len() == n,
-                        "connection {id} (guest port {}) closed with {} of the guest's {n} bytes \
-                         written to the host",
-                        c.port,
-                        written.len()
-                    );
+        for c in self.conns.iter_mut().chain(self.retired.iter_mut()) {
+            let Some(id) = c.id else {
+                continue;
+            };
+            let Some(end) = stack.host().end(id) else {
+                // Waiting for the decider, with no host stream yet; once it
+                // answers, the connection (if any) has an ID of its own.
+                if stack.connection_id(c.guest(), c.dst) != Some(id) {
+                    c.id = None;
                 }
                 continue;
             };
-            c.id = Some(id);
-            let written = stack.host().written(id);
-            total += written.len();
-            for (i, b) in written.iter().enumerate() {
+            let port = c.port;
+            for (i, b) in end.written.iter().enumerate() {
                 assert_eq!(
                     *b,
                     guest_byte(i),
-                    "guest byte {i} on connection {id} (guest port {})",
-                    c.port
+                    "guest byte {i} on connection {id} (guest port {port})"
                 );
             }
+            // smoltcp 0.12 takes a FIN that comes out of order, or past its
+            // window, at once, cutting the guest's data before it short
+            // (board 17514); and a guest that sent data past its own FIN
+            // has no one stream. Both are the guest's own loss, which one
+            // following TCP never makes.
+            if end.shut && c.fin_in_window {
+                assert_eq!(
+                    Some(end.written.len()),
+                    c.fin_at,
+                    "connection {id} (guest port {port}) passed a FIN to the host after {} bytes, \
+                     not after the guest's",
+                    end.written.len()
+                );
+            }
+            if !end.dropped {
+                total += end.written.len();
+                continue;
+            }
+            if !end.shut && !end.reset {
+                assert!(
+                    end.written.is_empty() && c.acked == 0,
+                    "connection {id} (guest port {port}) closed toward the host with no FIN or \
+                     reset after the stack took {} of the guest's bytes",
+                    c.acked
+                );
+            }
+            if c.open() && c.fin_acked && c.received_fin {
+                assert!(
+                    end.shut || (end.reset && end.blocked),
+                    "connection {id} (guest port {port}) both ends closed was reset toward a \
+                     host that was taking its data, with {} of the guest's {:?} bytes written",
+                    end.written.len(),
+                    c.fin_at
+                );
+                self.gave_up += usize::from(!end.shut && Some(end.written.len()) != c.fin_at);
+            }
+            drop(end);
+            c.id = None;
+            c.settled = true;
         }
+        self.retired.retain(|c| c.id.is_some());
         total
     }
 }
@@ -618,6 +729,8 @@ struct Reach {
     to_guest: usize,
     /// The most guest data their host streams had been written.
     to_host: usize,
+    /// Host streams the stack reset as their host stopped taking data.
+    gave_up: usize,
 }
 
 fn run(data: &[u8]) -> Reach {
@@ -733,6 +846,7 @@ fn run(data: &[u8]) -> Reach {
         reach.to_host = reach.to_host.max(to_host);
         reach.to_guest = reach.to_guest.max(to_guest);
     }
+    reach.gave_up = guest.gave_up;
     reach
 }
 
@@ -863,6 +977,19 @@ pub fn seeds() -> Vec<Vec<u8>> {
         segment(0, 0, 0),
         segment(1, 0, 10),
     ];
+    // A guest that sends its last data and FIN after the host's FIN, while
+    // its host stops taking data (its third write would block), until
+    // TIME-WAIT runs out: the stack resets the host stream.
+    let stalled = [
+        record(OP_CONNECT, &[0]),
+        record(OP_HOST, &[3]),
+        segment(0, 0, 768),
+        segment(0, 0, 0),
+        segment(0, 0, 1792),
+        record(OP_SEGMENT, &[]),
+        segment(0, 1, 16),
+        record(OP_TIME, &[0; 1000]),
+    ];
     vec![
         session.concat(),
         session[..3].concat(),
@@ -870,6 +997,7 @@ pub fn seeds() -> Vec<Vec<u8>> {
         session[12..].concat(),
         guest.concat(),
         guest[..12].concat(),
+        stalled.concat(),
     ]
 }
 
@@ -973,6 +1101,78 @@ mod tests {
         let reach = run(&seeds[4]);
         assert!(reach.to_guest > 10_000, "{reach:?}");
         assert!(reach.to_host >= 4_000, "{reach:?}");
+    }
+
+    /// The stalled host's seed runs TIME-WAIT out with the guest's data
+    /// still for the host, so that the fuzzer starts from the stack giving
+    /// up on a host.
+    #[test]
+    fn the_stalled_host_seed_gives_up() {
+        let seeds = seeds();
+        let reach = run(&seeds[6]);
+        assert_eq!(reach.gave_up, 1, "{reach:?}");
+    }
+
+    /// The host says it can take more at each moment around the one
+    /// TIME-WAIT runs out at: before, it takes the guest's data and gets
+    /// its FIN; at it or after, smoltcp's timer runs before the relay
+    /// writes, and the stack resets a host that took nothing more (review
+    /// 1151).
+    #[test]
+    fn the_host_ready_as_time_wait_runs_out() {
+        let stalled = &seeds()[6];
+        // Its last record lets 10 s pass.
+        let prefix = &stalled[..stalled.len() - 3 - 1000];
+        let mut gave_up = Vec::new();
+        for waits in 0..20 {
+            let mut input = prefix.to_vec();
+            input.extend_from_slice(&[OP_TIME, 0xe7, 0x03]);
+            input.resize(input.len() + 999, 0);
+            input.extend((0..waits).flat_map(|_| [OP_TIME, 0, 0]));
+            input.extend_from_slice(&[OP_HOST, 1, 0, 3]);
+            gave_up.push(run(&input).gave_up);
+        }
+        assert!(gave_up.contains(&0) && gave_up.contains(&1), "{gave_up:?}");
+    }
+
+    /// Decodes the hex of a fuzz crash report.
+    fn from_hex(hex: &str) -> Vec<u8> {
+        let digits: Vec<u8> =
+            hex.bytes().map(|b| (b as char).to_digit(16).unwrap() as u8).collect();
+        digits.chunks(2).map(|pair| pair[0] << 4 | pair[1]).collect()
+    }
+
+    /// The Hunt's coverage-guided fuzzer's finds of 2026-12-15 (board
+    /// 17465), as it reported them.
+    #[test]
+    fn hunt_fuzz_crashes_2026_12_15() {
+        // A name of 254 bytes (256 in wire format) the DNS parser took: it
+        // counted the name's wire bytes without the root label's.
+        dns_query(&from_hex(
+            "0000000000010000000000003f6c2d2d2d6c5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f\
+             5f5f5f5f6c5f5f5f5f5f5f5f5f5f5f5f5f735f5f5f5f5f5f5f5f5f5f5f5f5f6573740171046d6f636b01\
+             6b0165046d6f636b016b017104746573710474657374016b046d6f636b017104746573740174016b046d\
+             6f636b01710474657374016b046d6f636b016b016b0474657374016b016b047465737401710474657374\
+             0171046d6f636b016b017104746573740171046d6f636b016b04746573710474657374016b046d6f636b\
+             01710474657774016b046d6f636b016b016b0474657374016b016b047465737401710474657374017104\
+             6d6f636b016b0171047465737401710000000000",
+        ));
+        // The stalled host's seed, with noise frames: the stack reset the
+        // host stream, which the fake host took for a clean close.
+        let mut input = from_hex(
+            "060100000001000000040000000000020100030704000000000307040000000000070400000000070700\
+             000000000004000000000007040000011000000000000100006b0063",
+        );
+        // The rest is the last record's, time passing: only its length counts.
+        input.resize(1070, 0);
+        guest_frames(&input);
+        // A FIN with data past the stack's window, which smoltcp takes
+        // (board 17514): the host is shut after the window's data.
+        guest_frames(&from_hex("06000000010000000400000000000201007fff0004000100f4"));
+        // Data out of order past where the guest then puts its FIN.
+        guest_frames(&from_hex(
+            "06000000020000000201000307040000080002000000060100000001000000040000000000070400000110",
+        ));
     }
 
     /// The new seeds reach the decider, the host entries and expiry: run

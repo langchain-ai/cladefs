@@ -54,6 +54,7 @@ async fn write(open_cell: &OpenCell, extent: ExtentId, data: &[u8]) {
 /// those of files gone before their writing back among them (`/proc/self/io`'s `write_bytes`).
 #[cfg(target_os = "linux")]
 fn io_written() -> u64 {
+    // Reading procfs process I/O counters is outside the simulation.
     let io = std::fs::read_to_string("/proc/self/io").unwrap();
     let line = io.lines().find_map(|line| line.strip_prefix("write_bytes: ")).unwrap();
     line.trim().parse().unwrap()

@@ -13,14 +13,31 @@ pub mod canary;
 #[cfg(feature = "host")]
 pub mod encrypted;
 
+mod crash_harness;
+mod test_cells_per_host;
+use test_cells_per_host::TestCellsPerHost;
 mod test_dax_disk;
 use test_dax_disk::TestDaxDisk;
+mod test_dax_dirty_tracking;
+use test_dax_dirty_tracking::{DirtyTrackFs, TestDaxDirtyTracking};
+mod test_dax_disk_fsx;
+use test_dax_disk_fsx::TestDaxDiskFsx;
+mod test_dax_disk_go_link;
+use test_dax_disk_go_link::TestDaxDiskGoLinkRepro;
+mod test_dax_xfstests;
+use test_dax_xfstests::{TestDaxXfstests, XfstestsFs};
 mod test_dax_disk_import;
 use test_dax_disk_import::{DiskFsKind, TestDaxDiskImport};
+mod test_dax_disk_lmdb_crash;
+use test_dax_disk_lmdb_crash::TestDaxDiskLmdbCrash;
 mod test_dax_disk_resize;
 use test_dax_disk_resize::TestDaxDiskResize;
+mod test_dax_disk_rocksdb_crash;
+use test_dax_disk_rocksdb_crash::TestDaxDiskRocksdbCrash;
 mod test_dax_disk_snapshot;
 use test_dax_disk_snapshot::{TestDaxDiskLiveMigration, TestDaxDiskSnapshot};
+mod test_fio_powerloss;
+use test_fio_powerloss::TestFioPowerloss;
 mod test_live_migration_full;
 use test_live_migration_full::{TestLiveMigrationEphemeralMultiHop, TestLiveMigrationOversizedRam};
 mod test_extent_guest;
@@ -36,6 +53,10 @@ mod measure;
 // What the guest's checks print as they fail.
 #[cfg(feature = "guest")]
 mod kernel_log;
+
+// Host-side Untracked DAX Mutation differential oracle for F_DISK tests.
+#[cfg(feature = "host")]
+pub mod dax_oracle;
 
 // Guest helpers shared by DAX disk tests (STATX_ATTR_DAX and host vsock coordination).
 #[cfg(feature = "guest")]
@@ -70,6 +91,11 @@ pub const LINUX_ONLY_LOOP: &str = "a loop device over an image, as production's 
 /// Linux TAP networking (`ip tuntap`) for Firecracker guest packet delivery verification across
 /// live migration hops (review 550 #3566).
 pub const LINUX_ONLY_TAP: &str = "Linux TAP networking (ip tuntap) for live migration verification";
+
+/// Linux `/proc` and cgroup v2 memory accounting, which `cells-per-host` needs to measure per-VM
+/// PSS/anonymous/shared pages, KVM `SecPageTables`, and governor room (board 5581).
+pub const LINUX_ONLY_HOST_MEASURES: &str =
+    "Linux /proc and cgroup memory accounting for host-wide density measurement";
 
 /// cladefs: declares [`Tag`], each tag's variant and name, its doc its help (`runner list --help`).
 macro_rules! tags {
@@ -170,10 +196,43 @@ pub fn test_cases() -> Vec<TestCase> {
     // Register your test here, with the suites it is in (cladefs: TASK-160.29):
     vec![
         TestCase::new("dax-disk", &[Tag::E2e, Tag::Nightly], Box::new(TestDaxDisk::Ext4)),
+        TestCase::new(
+            "dax-disk-dirty-tracking-xfs",
+            &[Tag::E2e, Tag::Nightly],
+            Box::new(TestDaxDirtyTracking { fs: DirtyTrackFs::Xfs }),
+        ),
+        TestCase::new(
+            "dax-disk-dirty-tracking-ext4",
+            &[Tag::E2e, Tag::Nightly],
+            Box::new(TestDaxDirtyTracking { fs: DirtyTrackFs::Ext4 }),
+        ),
+        TestCase::new(
+            "dax-disk-xfstests-xfs",
+            &[Tag::Nightly],
+            Box::new(TestDaxXfstests { fs: XfstestsFs::Xfs }),
+        ),
+        TestCase::new(
+            "dax-disk-xfstests-ext4",
+            &[Tag::Nightly],
+            Box::new(TestDaxXfstests { fs: XfstestsFs::Ext4 }),
+        ),
         TestCase::new("dax-disk-sparse", &[Tag::E2e, Tag::Nightly], Box::new(TestDaxDisk::Sparse)),
+        // How many VMs on XFS-DAX forks of one base a host holds (board 5581), each boot's cell work
+        // within its budget: scripts/gcs-budgets.sh runs the first against real GCS (board 16307).
+        TestCase::new(
+            "cells-per-host-dax",
+            &[Tag::Manual],
+            Box::new(TestCellsPerHost { zygote: false }),
+        ),
+        TestCase::new(
+            "cells-per-host-dax-zygote",
+            &[Tag::Manual],
+            Box::new(TestCellsPerHost { zygote: true }),
+        ),
         // Require x86 KVM with at least 44 guest physical address bits and 4 GiB guest RAM.
         TestCase::new("dax-disk-sparse-10t", &[Tag::Manual], Box::new(TestDaxDisk::LargeSparse)),
         TestCase::new("dax-disk-xfs-10t", &[Tag::Manual], Box::new(TestDaxDisk::LargeXfs)),
+        TestCase::new("dax-disk-xfs-go-link-repro", &[Tag::E2e], Box::new(TestDaxDiskGoLinkRepro)),
         TestCase::new(
             "dax-disk-profile-16g",
             &[Tag::Manual],
@@ -210,6 +269,19 @@ pub fn test_cases() -> Vec<TestCase> {
             &[Tag::E2e, Tag::Nightly],
             Box::new(TestDaxDiskLiveMigration),
         ),
+        TestCase::new(
+            "dax-disk-fio-powerloss-xfs",
+            &[Tag::E2e, Tag::Nightly],
+            Box::new(TestFioPowerloss { fs: crash_harness::FsKind::Xfs }),
+        ),
+        TestCase::new(
+            "dax-disk-fio-powerloss-ext4",
+            &[Tag::E2e, Tag::Nightly],
+            Box::new(TestFioPowerloss { fs: crash_harness::FsKind::Ext4 }),
+        ),
+        TestCase::new("dax-disk-lmdb-crash", &[Tag::Nightly], Box::new(TestDaxDiskLmdbCrash)),
+        TestCase::new("dax-disk-rocksdb-crash", &[Tag::Nightly], Box::new(TestDaxDiskRocksdbCrash)),
+        TestCase::new("dax-disk-xfs-fsx-hostile", &[Tag::Nightly], Box::new(TestDaxDiskFsx)),
         TestCase::new(
             "pgbench-xfs-dax-disk",
             &[Tag::E2e, Tag::Nightly],
@@ -605,6 +677,8 @@ mod tests {
         assert_eq!(
             linux_only,
             [
+                ("cells-per-host-dax", LINUX_ONLY_HOST_MEASURES),
+                ("cells-per-host-dax-zygote", LINUX_ONLY_HOST_MEASURES),
                 ("pgbench-ext4-loop-writeback", looped),
                 ("pgbench-ext4-loop-unsafe", looped),
                 ("live-migration-ephemeral-multi-hop", LINUX_ONLY_TAP),

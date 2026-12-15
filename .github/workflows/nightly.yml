@@ -12,12 +12,23 @@
 # a runner's time and its 16 GB; their results each job's artifact. And guest/sim whole, which CI
 # runs whole only when what it tests changed (scripts/guest-sim-scope.py): 3,000 seeds of each of
 # its seeded tests, and its sweep, every call of every run of one failing.
+#
+# It runs on GitHub's runners and as hotbed's registered `nightly` (board 17468), the madsim soak
+# at each one's scale (the `plan` job, scripts/hunt-scale.py), but macos-sim, which hotbed's
+# registration excludes. hotbed's schedule runs the copy registered, not main's file (hotbed board
+# 17505): after a change here lands, register it again (`hotbed ci register nightly -p cladefs
+# --workflow .github/workflows/nightly.yml --exclude-job macos-sim`).
 name: Nightly
 
 on:
   schedule:
     - cron: '0 6 * * *'
   workflow_dispatch:
+    inputs:
+      scale:
+        description: "the hunters' scale (scripts/hunt-scale.py): github, hotbed or smoke; where it runs if empty"
+        type: string
+        default: ''
 
 # cladefs: the token reads the repository and nothing more (board 8603), as no job writes to it;
 # actions are pinned by commit, their release in a comment, and Rust by rust-toolchain.toml, so
@@ -33,6 +44,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/bazel
       - run: scripts/check-hand-mutants.sh
+
+  # Host Linux kselftests/mm smoke suite gating the MM primitives cladefsd and Firecracker depend
+  # on (UFFD_FEATURE_EVENT_REMAP, WP_UNPOPULATED, PAGEMAP_SCAN, MADV_HUGEPAGE, atomic mremap).
+  host-mm-kselftests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Let the tests use userfaultfd
+        run: sudo setfacl -m "u:$USER:rw" /dev/userfaultfd
+      - name: Run host kselftests/mm smoke suite
+        run: scripts/test-host-mm.sh
 
   # board 8605: RustSec's advisories against every lock (scripts/audit.sh advisories, deny.toml,
   # which allows the known ones by ID, each with its reason and task): nightly, not on each push, so
@@ -156,43 +179,160 @@ jobs:
             /mnt/nightly/results/**/*.log
             /mnt/nightly/results/**/*.json
 
-  # The full-stack simulation's soak (doc-24, TASK-685.8): 2,000 seeds of each madsim profile,
-  # from a base the night's date makes, so that each night's are new; a failing seed's replay
-  # command is in the log (MADSIM_TEST_SEED=SEED), kept, once fixed, in
-  # crates/cladefs/tests/madsim-seeds. Two jobs of 1,000 seeds each: a seed's 64 tests take some
-  # 11 s, so 2,000 in one job outran its five hours (ci-0b9f7739). The night's base comes from one
-  # job, so that shards started either side of midnight UTC still soak the same 2,000 (review 771).
-  madsim-soak-base:
+  # The guest kernel that checks its memory accesses and undefined behaviour (KASAN, KFENCE,
+  # UBSAN, lockdep: scripts/build-guest-kernel.sh's CLADEFS_GUEST_KERNEL_KASAN), which the KASAN
+  # suites boot in place of guest-build's (board 17469): built once, for their parts.
+  guest-kasan-kernel:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    outputs:
-      base: ${{ steps.base.outputs.base }}
+    timeout-minutes: 120
     steps:
-      - id: base
-        run: echo "base=$(( $(date -u +%Y%m%d) * 10000 ))" >> "$GITHUB_OUTPUT"
-  madsim-soak:
-    needs: madsim-soak-base
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/guest-host
+      - uses: ./.github/actions/guest-kernel
+        id: kernel
+        with:
+          kind: kasan
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: guest-kasan-kernel
+          path: ${{ steps.kernel.outputs.vmlinux }}
+          retention-days: 3
+
+  # The nightly suite again, on the KASAN kernel, to catch the memory bugs of the fs/dax.c and
+  # virtio_extent patches, and of F_DISK's paths, that a release kernel runs past (board 17469):
+  # guest-build's artifacts, its kernel swapped for guest-kasan-kernel's. A report of any of its
+  # checks on a console fails its case (vm::complaints), and the job's summary names each
+  # (scripts/guest_results.py kernel-reports). Its cases' limits are four times a release
+  # kernel's (CLADEFS_GUEST_KERNEL_BUILD, common::guest_kernel_slowness); in four parts, as a
+  # release kernel's suite took half an hour of its parts' in all (ci-62f4a1ad).
+  guest-kasan:
+    name: guest-kasan (${{ matrix.part }}/${{ strategy.job-total }})
+    needs: [guest-build, guest-kasan-kernel]
     runs-on: ubuntu-24.04
-    timeout-minutes: 300
+    timeout-minutes: 330
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1]
+        part: [1, 2, 3, 4]
+    env:
+      SHARD: ${{ matrix.part }}/${{ strategy.job-total }}
+      WORK: /mnt/nightly
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install lld for Bazel madsim links
-        uses: ./.github/actions/apt-install
+      - uses: ./.github/actions/guest-host
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          packages: lld
+          name: guest-artifacts
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: guest-kasan-kernel
+          path: kasan
+      # As guest-suites unpacks them, but for the kernel.
+      - name: Unpack the artifacts, with the KASAN kernel
+        run: |
+          sudo mkdir -p "$WORK/tmp"
+          sudo chown -R "$USER" "$WORK"
+          chmod 1777 "$WORK/tmp"
+          tar -C "$WORK" -xf guest.tar
+          rm guest.tar
+          mv kasan/vmlinux "$WORK/vmlinux"
+          cat "$WORK/artifacts/artifacts.txt"
+      - name: The guest suites on the KASAN kernel, part ${{ env.SHARD }}
+        timeout-minutes: 300
+        run: |
+          vmstat -w -t 60 &
+          vmstat=$!
+          trap 'kill "$vmstat"' EXIT
+          sudo --preserve-env env "PATH=$PATH" "HOME=$HOME" "TMPDIR=$WORK/tmp" \
+            "CLADEFS_E2E_PREBUILT=$WORK/artifacts" "CLADEFS_GUEST_KERNEL=$WORK/vmlinux" \
+            CLADEFS_GUEST_KERNEL_BUILD=kasan \
+            CLADEFS_FIRECRACKER_JAIL=1 CLADEFS_FIRECRACKER_SECCOMP=real \
+            "CLADEFS_E2E_RESULTS=$WORK/results" \
+            scripts/test-e2e-rustfs.sh --tag nightly --shard "$SHARD"
+      - name: Give the results to the runner's user
+        if: always()
+        run: sudo chown -R "$USER" "$WORK"
+      - name: Name the kernels' reports in the summary
+        if: always()
+        run: scripts/guest_results.py kernel-reports "$WORK/results" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: guest-kasan-${{ matrix.part }}
+          path: |
+            /mnt/nightly/results/**/*.txt
+            /mnt/nightly/results/**/*.log
+            /mnt/nightly/results/**/*.json
+
+  # How much the night's madsim soak runs, where it runs (scripts/hunt-scale.py, board 17468):
+  # 2,000 seeds on GitHub's runners, 20,000 on hotbed's nodes, from a base the night's date makes,
+  # each scale's its own. Said once, by one job, so that shards started either side of midnight
+  # UTC still soak the same seeds (review 771).
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      scale: ${{ steps.scale.outputs.scale }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: scale
+        env:
+          SCALE: ${{ inputs.scale }}
+        run: scripts/hunt-scale.py --scale "$SCALE"
+
+  # The simulated crates' madsim binaries, built once for the soak's shards
+  # (CLADEFS_MADSIM_BUILD_ONLY): a shard building its own took 22 minutes of a hotbed node, twenty
+  # times a night (board 17468). In a tarball, which keeps their modes.
+  madsim-build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Bazel, for madsim (glibc + lld)
         uses: ./.github/actions/bazel
         with:
           cache-key: madsim
-      - name: Soak 1,000 seeds, this shard's of the night's 2,000
+      - name: Build the madsim binaries
         run: |
-          base=$(( ${{ needs.madsim-soak-base.outputs.base }} + ${{ matrix.shard }} * 1000 ))
-          echo "seeds from $base"
-          MADSIM_TEST_SEED=$base CLADEFS_MADSIM_SEEDS=1000 CLADEFS_TEST_PARTS=madsim scripts/test.sh
+          CLADEFS_MADSIM_BUILD_ONLY="$HOME/madsim" CLADEFS_TEST_PARTS=madsim scripts/test.sh
+          tar -C ~/madsim -cf ~/madsim.tar .
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: madsim-binaries
+          path: ~/madsim.tar
+          retention-days: 3
+
+  # The full-stack simulation's soak (doc-24, TASK-685.8): the plan's seeds of each madsim
+  # profile, new each night; a failing seed's replay command is in the log and the run's summary
+  # (MADSIM_TEST_SEED=SEED), kept, once fixed, in crates/cladefs/tests/madsim-seeds. Its shards
+  # split one range (`scripts/madsim-seeds.py --shard`), so that the regression seeds, cold_base
+  # and the rule searches run once: 1,000 seeds a shard, as a seed's tests take some 6 s on a
+  # runner's 4 vCPUs, and 2,000 in one job outran its five hours (ci-0b9f7739).
+  madsim-soak:
+    name: madsim-soak (${{ matrix.shard }})
+    needs: [plan, madsim-build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ fromJson(needs.plan.outputs.scale).madsim.timeout }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJson(needs.plan.outputs.scale).madsim.shards }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: madsim-binaries
+      - name: Unpack the madsim binaries
+        run: |
+          mkdir -p ~/madsim
+          tar -C ~/madsim -xf madsim.tar
+          rm madsim.tar
+      - name: Soak shard ${{ matrix.shard }} of the night's seeds
+        env:
+          MADSIM_TEST_SEED: ${{ fromJson(needs.plan.outputs.scale).madsim.first }}
+          CLADEFS_MADSIM_SEEDS: ${{ fromJson(needs.plan.outputs.scale).madsim.count }}
+          CLADEFS_MADSIM_SHARD: ${{ matrix.shard }}
+        run: CLADEFS_MADSIM_PREBUILT="$HOME/madsim" CLADEFS_TEST_PARTS=madsim scripts/test.sh
 
   # macOS deterministic simulators (madsim + shuttle): moved from per-PR/main CI to nightly so
   # scarce macOS runners stay unblocked while macOS compilation/simulation stays verified nightly.

@@ -354,16 +354,21 @@ pub(super) fn start_on(daemon: &Arc<Daemon>, config: DiskConfig) -> Result<(), S
     }
     let bucket_host = daemon.host.bucket_host().clone();
     let daemon = Arc::downgrade(daemon);
-    let mut errors = std::collections::HashSet::new();
+    let errors = Arc::new(tokio::sync::Mutex::new(std::collections::HashSet::new()));
     let governing = move || {
-        let Some(daemon) = daemon.upgrade() else { return false };
-        govern_once_on(&daemon, config, &mut errors);
-        true
+        let daemon = daemon.clone();
+        let errors = Arc::clone(&errors);
+        async move {
+            let Some(daemon) = daemon.upgrade() else { return false };
+            let mut errors = errors.lock().await;
+            govern_once_on(&daemon, config, &mut errors).await;
+            true
+        }
     };
     let every = crate::governor::INTERVAL;
     let woken = move |within| host_disk::wait_for_governor_on(&bucket_host, within);
     // cladefs: a thread of its own, or under madsim a task (`super::run`, doc-24 step 12).
-    crate::run::every("disk governor", every, woken, governing)
+    crate::run::every_async("disk governor", every, woken, governing)
         .map_err(|err| format!("starting the disk governor: {err}"))
 }
 
@@ -374,19 +379,20 @@ pub fn start(config: DiskConfig) -> Result<(), String> {
 }
 
 /// cladefs: `daemon`'s disk governor's look at the host's disks, as `config` says.
-pub(super) fn govern_once_on(
+pub(super) async fn govern_once_on(
     daemon: &Daemon,
     config: DiskConfig,
     errors: &mut std::collections::HashSet<u64>,
 ) {
     let disks = HostDisk::all_on(daemon.host.bucket_host());
-    govern_disks(daemon, &disks, config, errors);
+    govern_disks(daemon, &disks, config, errors).await;
 }
 
 /// The process's default daemon's disk governor's look at the host's disks.
 #[cfg(not(madsim))]
 pub fn govern_once(config: DiskConfig, errors: &mut std::collections::HashSet<u64>) {
-    govern_once_on(Daemon::process(), config, errors);
+    // Synchronous process/test entrypoint outside the simulation (#[cfg(not(madsim))]).
+    futures::executor::block_on(govern_once_on(Daemon::process(), config, errors));
 }
 
 /// Apportions a global fixed cap `total` across `weights` proportionally without overflow so no
@@ -423,7 +429,7 @@ fn apportion_cap(total: u64, weights: &[u64]) -> Vec<u64> {
     shares
 }
 
-fn govern_disks(
+async fn govern_disks(
     daemon: &Daemon,
     disks: &[Arc<HostDisk>],
     config: DiskConfig,
@@ -509,7 +515,7 @@ fn govern_disks(
                 true => part_cache_spare.saturating_sub(headroom / 4),
                 false => part_cache_spare,
             };
-            if let Err(err) = cache.set_limit_on(disk, limit, sample.size) {
+            if let Err(err) = cache.set_limit_on(disk, limit, sample.size).await {
                 log::warn!(
                     "cladefsd: evicting the part cache on disk {dev:#x} to {limit} bytes: {err}"
                 );
@@ -541,7 +547,7 @@ fn govern_disks(
         }
     }
     if let Some(cache) = &cache {
-        cache.probe_unhealthy();
+        cache.probe_unhealthy().await;
     }
     daemon.sample_wal_devices();
 }

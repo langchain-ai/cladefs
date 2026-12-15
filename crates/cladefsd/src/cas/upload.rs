@@ -1036,7 +1036,7 @@ pub(crate) async fn run(cas: Arc<Cas>, Uploading(mut handed): Uploading) {
                 None => handed_open = false,
             },
             Some(done) = uploading.next(), if !uploading.is_empty() => {
-                if let Some(retry_job) = uploaded(&cas, done) {
+                if let Some(retry_job) = uploaded(&cas, done).await {
                     queue.push_front(retry_job);
                 } else {
                     check_actions(&cas, false).await;
@@ -1058,7 +1058,7 @@ pub(crate) async fn run(cas: Arc<Cas>, Uploading(mut handed): Uploading) {
                         false => Instant::now().checked_add(ACTIONS_EVERY),
                     };
                 }
-                if host_fs::blocking_async(|| cas.store.rename_uploaded()).await {
+                if cas.store.rename_uploaded().await {
                     log::warn!("cladefsd: CAS: packs uploaded not yet renamed so: tried again");
                 }
                 cas.reannounce();
@@ -1104,8 +1104,8 @@ enum Checked {
 /// without allocating the full blob in memory (board 15908). Propagates transient disk I/O errors
 /// as `Err` rather than treating them as checksum damage so a temporary read failure can never
 /// discard the only copy of an acknowledged blob (review 861 #5036).
-fn verify_entry_stream(
-    file: &host_fs::File,
+async fn verify_entry_stream(
+    file: &host_fs::aio::File,
     sha: &Sha,
     stored: &format::Stored,
     mut pack_hasher: Option<&mut sha2::Sha256>,
@@ -1125,7 +1125,7 @@ fn verify_entry_stream(
                 let Some(at) = stored.offset.checked_add(pos) else {
                     return Ok(false);
                 };
-                bucket_cell::direct::read_at(file, &mut buf[..take], at)?;
+                bucket_cell::direct::aio::read_at(file, &mut buf[..take], at).await?;
                 if let Some(ph) = pack_hasher.as_deref_mut() {
                     ph.update(&buf[..take]);
                 }
@@ -1144,7 +1144,7 @@ fn verify_entry_stream(
                 return Ok(false);
             }
             let mut buf = vec![0u8; len];
-            bucket_cell::direct::read_at(file, &mut buf, stored.offset)?;
+            bucket_cell::direct::aio::read_at(file, &mut buf, stored.offset).await?;
             if let Some(ph) = pack_hasher.as_deref_mut() {
                 ph.update(&buf);
             }
@@ -1158,17 +1158,17 @@ fn verify_entry_stream(
 /// bounded 1 MiB slices, and computes the whole-pack SHA-256 from those exact verified bytes so no
 /// second unverified pass can launder a disk flip into the expected upload digest (board 15908,
 /// review 861 #5036/#5037, review 865 #5079).
-fn check_stream(pack: &Pack) -> std::io::Result<Checked> {
+async fn check_stream(pack: &Pack) -> std::io::Result<Checked> {
     use sha2::Digest as _;
     let size = pack.size();
     let table = pack.table();
-    let file = pack.open_read()?;
+    let file = pack.open_read().await?;
     let suffix_len =
         (table.entries.len() as u64).saturating_mul(format::ENTRY).saturating_add(format::TRAILER);
     let mut suffix_bytes = None;
     let table_ok = if suffix_len <= size {
         let mut suffix = vec![0u8; usize::try_from(suffix_len).map_err(std::io::Error::other)?];
-        bucket_cell::direct::read_at(&file, &mut suffix, size - suffix_len)?;
+        bucket_cell::direct::aio::read_at(&file, &mut suffix, size - suffix_len).await?;
         let ok = Table::decode(&suffix, size).is_ok_and(|read| read == table);
         suffix_bytes = Some(suffix);
         ok
@@ -1201,9 +1201,9 @@ fn check_stream(pack: &Pack) -> std::io::Result<Checked> {
         let mut header = [0u8; format::HEADER as usize];
         for &(sha, stored) in &table.entries {
             let header_off = stored.offset - format::HEADER;
-            bucket_cell::direct::read_at(&file, &mut header, header_off)?;
+            bucket_cell::direct::aio::read_at(&file, &mut header, header_off).await?;
             pack_hasher.update(header);
-            if verify_entry_stream(&file, &sha, &stored, Some(&mut pack_hasher))? {
+            if verify_entry_stream(&file, &sha, &stored, Some(&mut pack_hasher)).await? {
                 intact.push((sha, stored));
             } else {
                 damaged += 1;
@@ -1219,7 +1219,7 @@ fn check_stream(pack: &Pack) -> std::io::Result<Checked> {
     let mut intact = Vec::with_capacity(table.entries.len());
     let mut damaged = 0usize;
     for &(sha, stored) in &table.entries {
-        if verify_entry_stream(&file, &sha, &stored, None)? {
+        if verify_entry_stream(&file, &sha, &stored, None).await? {
             intact.push((sha, stored));
         } else {
             damaged += 1;
@@ -1256,11 +1256,11 @@ fn whole_records(bytes: &[u8], table: &Table) -> Vec<Record> {
 /// `pack`'s bytes, read from the host's disk and checked: its table as the writer made it, each
 /// of its blobs unpacked to its SHA-256's, before any is acknowledged as in the bucket. Large packs
 /// (`> MAX_UNARY_BLOB`) are verified by streaming slices directly from disk (board 15908).
-fn check(cas: &Cas, pack: &Pack) -> std::io::Result<Checked> {
+async fn check(cas: &Cas, pack: &Pack) -> std::io::Result<Checked> {
     if pack.size() > format::MAX_UNARY_BLOB {
-        return check_stream(pack);
+        return check_stream(pack).await;
     }
-    let bytes = cas.store.bytes_of(pack)?;
+    let bytes = cas.store.bytes_of(pack).await?;
     let table = pack.table();
     let damaged = table.entries.iter().filter(|entry| whole(&bytes, entry).is_none()).count();
     let size = bytes.len() as u64;
@@ -1308,15 +1308,15 @@ async fn put_pack_file(cas: &Cas, key: &str, pack: &Pack, size: u64, pack_sha: [
     if bucket_cell::buggify!(0.05) {
         return Put::Taken;
     }
-    let file = match host_fs::blocking_async(|| pack.open_read()).await {
-        Ok(file) => Arc::new(file),
+    let file = match pack.open_read().await {
+        Ok(file) => Arc::new(file.into_inner()),
         Err(err) => return Put::Failed(format!("opening pack for streaming upload: {err}")),
     };
-    match cas.bucket.put_file_create(key, Arc::clone(&file), size, pack_sha).await {
+    match cas.bucket.put_file_create(key, file, size, pack_sha).await {
         Ok(_) => Put::Uploaded,
         Err(bucket_cell::object_bucket::PutFileError::Bucket(Error::AlreadyExists)) => {
             match cas.bucket.head(key).await {
-                Ok(meta) => match same_object_file(cas, key, &file, size, &meta, pack_sha).await {
+                Ok(meta) => match same_object_file(cas, key, pack, size, &meta, pack_sha).await {
                     Ok(true) => {
                         bucket_cell::buggify::probe("cas_pack_upload_idempotent");
                         Put::Uploaded
@@ -1333,13 +1333,13 @@ async fn put_pack_file(cas: &Cas, key: &str, pack: &Pack, size: u64, pack_sha: [
 }
 
 /// Compares the bucket object at `key` (pinned to `meta.version` across every range GET so a
-/// concurrent replacement cannot mix two object versions; review 865 #5078) against local `file`
+/// concurrent replacement cannot mix two object versions; review 865 #5078) against local `pack`
 /// (`size` bytes) in `COMPARED_AT_ONCE` slices without buffering the full pack in memory, also
 /// confirming the local bytes match `expected_sha` (board 15908, review 861 #5037).
 async fn same_object_file(
     cas: &Cas,
     key: &str,
-    file: &Arc<host_fs::File>,
+    pack: &Pack,
     size: u64,
     meta: &bucket_cell::bucket::Meta,
     expected_sha: [u8; 32],
@@ -1348,6 +1348,7 @@ async fn same_object_file(
     if meta.size != size {
         return Ok(false);
     }
+    let file = pack.open_read().await.map_err(|err| err.to_string())?;
     let mut hasher = sha2::Sha256::new();
     let mut at = 0u64;
     while at < size {
@@ -1361,14 +1362,10 @@ async fn same_object_file(
             return Err(format!("{key}: object size changed while comparing existing pack"));
         }
         let take = (end - at) as usize;
-        let file_ref = Arc::clone(file);
-        let here = host_fs::blocking_async(move || {
-            let mut buf = vec![0u8; take];
-            bucket_cell::direct::read_at(&file_ref, &mut buf, at)?;
-            Ok::<_, std::io::Error>(buf)
-        })
-        .await
-        .map_err(|err| err.to_string())?;
+        let mut here = vec![0u8; take];
+        bucket_cell::direct::aio::read_at(&file, &mut here, at)
+            .await
+            .map_err(|err| err.to_string())?;
         if there.as_slice() != here.as_slice() {
             return Ok(false);
         }
@@ -1411,7 +1408,11 @@ async fn same_object(cas: &Cas, key: &str, bytes: &[u8]) -> Result<bool, Error> 
 
 /// A pack of blobs given this host made again of `old`'s blobs `records` (those whole), under a
 /// new ID, its key another; `old` then forgotten, its file removed. None if no blob is left.
-fn repack(cas: &Cas, old: &Arc<Pack>, records: &[Record]) -> std::io::Result<Option<Arc<Pack>>> {
+async fn repack(
+    cas: &Cas,
+    old: &Arc<Pack>,
+    records: &[Record],
+) -> std::io::Result<Option<Arc<Pack>>> {
     let pack = match records.is_empty() {
         true => None,
         false => {
@@ -1425,23 +1426,24 @@ fn repack(cas: &Cas, old: &Arc<Pack>, records: &[Record]) -> std::io::Result<Opt
                 .map_err(|status| std::io::Error::other(status.message().to_owned()))?;
             // Reclaim evictable packs so the temporary repair replacement stays within physical
             // managed-disk `spare_for_cas()` headroom before writing (review 605 #3840).
-            cas.evict_for_write_blocking(false, false)
+            cas.evict_for_write_locked(false, false)
+                .await
                 .map_err(|status| std::io::Error::other(status.message().to_owned()))?;
-            let pack = cas.store.pack_of(records, reservation.total())?;
+            let pack = cas.store.pack_of(records, reservation.total()).await?;
             // Commit the reservation. Its byte count is already accounted for.
             let _ = reservation.commit();
             cas.learn_pack(&pack);
             Some(pack)
         }
     };
-    cas.store.discard(old);
+    cas.store.discard(old).await;
     cas.forget_local(std::slice::from_ref(old));
     Ok(pack)
 }
 
 /// Stream-repacks verified `(Sha, Stored)` entries of a large pack under a new ID without
 /// buffering the full pack in memory (board 15908).
-fn repack_stream(
+async fn repack_stream(
     cas: &Cas,
     old: &Arc<Pack>,
     entries: &[(Sha, format::Stored)],
@@ -1461,16 +1463,17 @@ fn repack_stream(
                 .store
                 .admit_repack(admitted)
                 .map_err(|status| std::io::Error::other(status.message().to_owned()))?;
-            cas.evict_for_write_blocking(false, false)
+            cas.evict_for_write_locked(false, false)
+                .await
                 .map_err(|status| std::io::Error::other(status.message().to_owned()))?;
-            let pack = cas.store.repack_streaming(old, entries, reservation.total())?;
+            let pack = cas.store.repack_streaming(old, entries, reservation.total()).await?;
             // Commit the reservation. Its byte count is already accounted for.
             let _ = reservation.commit();
             cas.learn_pack(&pack);
             Some(pack)
         }
     };
-    cas.store.discard(old);
+    cas.store.discard(old).await;
     cas.forget_local(std::slice::from_ref(old));
     Ok(pack)
 }
@@ -1531,7 +1534,7 @@ async fn upload(cas: Arc<Cas>, job: UploadJob) -> Uploaded {
     };
     loop {
         let key = pack.key(&cas.settings);
-        let checked = host_fs::blocking_async(|| check(&cas, &pack)).await;
+        let checked = check(&cas, &pack).await;
         enum RepackKind {
             InMemory(Vec<Record>),
             Streaming(Vec<(Sha, format::Stored)>),
@@ -1712,12 +1715,8 @@ async fn upload(cas: Arc<Cas>, job: UploadJob) -> Uploaded {
             }
         };
         let repacked_res = match &repack_kind {
-            RepackKind::InMemory(records) => {
-                host_fs::blocking_async(|| repack(&cas, &pack, records)).await
-            }
-            RepackKind::Streaming(entries) => {
-                host_fs::blocking_async(|| repack_stream(&cas, &pack, entries)).await
-            }
+            RepackKind::InMemory(records) => repack(&cas, &pack, records).await,
+            RepackKind::Streaming(entries) => repack_stream(&cas, &pack, entries).await,
         };
         match repacked_res {
             Ok(repacked) => {
@@ -1795,7 +1794,7 @@ fn manifest_pressure(cas: &Cas, listed: &[PendingManifest]) -> bool {
 /// any accumulated `lost` damage count so the uploader retries or repacks under the bounded
 /// `AT_ONCE` queue before confirming outputs (review 685 #4304, review 688 #4311/#4312, review
 /// 690 #4318/#4319/#4320, board 16309).
-fn uploaded(cas: &Arc<Cas>, done: Uploaded) -> Option<UploadJob> {
+async fn uploaded(cas: &Arc<Cas>, done: Uploaded) -> Option<UploadJob> {
     let Uploaded { seq, is_reupload, pack, manifested, manifest_published, fence, lost } = done;
     let mut should_evict = false;
     let mut pending_manifest: Option<PendingManifest> = None;
@@ -1844,7 +1843,7 @@ fn uploaded(cas: &Arc<Cas>, done: Uploaded) -> Option<UploadJob> {
             None => 0,
         };
         if manifested {
-            if let Err(err) = local_cell::upload::blocking(|| cas.store.rename_manifested(&pack)) {
+            if let Err(err) = cas.store.rename_manifested(&pack).await {
                 log::warn!(
                     "cladefsd: CAS: renaming {key} uploaded on the host's disk: {err}: tried again"
                 );
@@ -2195,12 +2194,9 @@ async fn write_manifests(cas: &Arc<Cas>) -> (bool, Vec<(u64, Arc<Pack>, bool, bo
                                 continue;
                             }
                             if let Some(pack) = &item.pack {
-                                host_fs::blocking_async(|| {
-                                    let _unlink = cas.unlink_lock.lock().unwrap();
-                                    cas.store.discard(pack);
-                                    cas.forget_local_pack(pack);
-                                })
-                                .await;
+                                let _unlink = cas.unlink_lock.lock().await;
+                                cas.store.discard(pack).await;
+                                cas.forget_local_pack(pack);
                             }
                             continue;
                         }
@@ -2211,12 +2207,9 @@ async fn write_manifests(cas: &Arc<Cas>) -> (bool, Vec<(u64, Arc<Pack>, bool, bo
                                 continue;
                             }
                             if let Some(pack) = &item.pack {
-                                host_fs::blocking_async(|| {
-                                    let _unlink = cas.unlink_lock.lock().unwrap();
-                                    cas.store.discard(pack);
-                                    cas.forget_local_pack(pack);
-                                })
-                                .await;
+                                let _unlink = cas.unlink_lock.lock().await;
+                                cas.store.discard(pack).await;
+                                cas.forget_local_pack(pack);
                             }
                             continue;
                         }
@@ -2234,12 +2227,9 @@ async fn write_manifests(cas: &Arc<Cas>) -> (bool, Vec<(u64, Arc<Pack>, bool, bo
                                 continue;
                             }
                             if let Some(pack) = &item.pack {
-                                host_fs::blocking_async(|| {
-                                    let _unlink = cas.unlink_lock.lock().unwrap();
-                                    cas.store.discard(pack);
-                                    cas.forget_local_pack(pack);
-                                })
-                                .await;
+                                let _unlink = cas.unlink_lock.lock().await;
+                                cas.store.discard(pack).await;
+                                cas.forget_local_pack(pack);
                             }
                             if !manifest_published {
                                 continue;
@@ -2364,9 +2354,7 @@ async fn write_manifests(cas: &Arc<Cas>) -> (bool, Vec<(u64, Arc<Pack>, bool, bo
                         confirmed_gen,
                     ) {
                         super::ConfirmUpload::Confirmed(_) => {
-                            if let Err(err) =
-                                host_fs::blocking_async(|| cas.store.rename_manifested(&pack)).await
-                            {
+                            if let Err(err) = cas.store.rename_manifested(&pack).await {
                                 log::warn!(
                                     "cladefsd: CAS: renaming {key} uploaded on the host's disk: \
                                      {err}: tried again"
@@ -2414,15 +2402,10 @@ async fn write_manifests(cas: &Arc<Cas>) -> (bool, Vec<(u64, Arc<Pack>, bool, bo
                     }
                     if let Some(pack) = &pack {
                         if corrupt_local {
-                            host_fs::blocking_async(|| {
-                                let _unlink = cas.unlink_lock.lock().unwrap();
-                                cas.store.discard(pack);
-                            })
-                            .await;
+                            let _unlink = cas.unlink_lock.lock().await;
+                            cas.store.discard(pack).await;
                         } else {
-                            if let Err(err) =
-                                host_fs::blocking_async(|| cas.store.manifested(pack)).await
-                            {
+                            if let Err(err) = cas.store.manifested(pack).await {
                                 log::warn!(
                                     "cladefsd: CAS: renaming {key} uploaded on the host's disk: \
                                      {err}: tried again"
@@ -2451,12 +2434,9 @@ async fn write_manifests(cas: &Arc<Cas>) -> (bool, Vec<(u64, Arc<Pack>, bool, bo
                         continue;
                     }
                     if let Some(pack) = &pack {
-                        host_fs::blocking_async(|| {
-                            let _unlink = cas.unlink_lock.lock().unwrap();
-                            cas.store.discard(pack);
-                            cas.forget_local_pack(pack);
-                        })
-                        .await;
+                        let _unlink = cas.unlink_lock.lock().await;
+                        cas.store.discard(pack).await;
+                        cas.forget_local_pack(pack);
                     }
                     // Publish a follow-up manifest with the replacement table so cold readers
                     // whose `known.packs` observed the earlier manifest still learn the
@@ -2499,12 +2479,9 @@ async fn write_manifests(cas: &Arc<Cas>) -> (bool, Vec<(u64, Arc<Pack>, bool, bo
                         continue;
                     }
                     if let Some(pack) = &pack {
-                        host_fs::blocking_async(|| {
-                            let _unlink = cas.unlink_lock.lock().unwrap();
-                            cas.store.discard(pack);
-                            cas.forget_local_pack(pack);
-                        })
-                        .await;
+                        let _unlink = cas.unlink_lock.lock().await;
+                        cas.store.discard(pack).await;
+                        cas.forget_local_pack(pack);
                     }
                 }
                 Ok(super::remote::ReconciledTable::Corrupt) => {
@@ -2519,12 +2496,9 @@ async fn write_manifests(cas: &Arc<Cas>) -> (bool, Vec<(u64, Arc<Pack>, bool, bo
                         continue;
                     }
                     if let Some(pack) = &pack {
-                        host_fs::blocking_async(|| {
-                            let _unlink = cas.unlink_lock.lock().unwrap();
-                            cas.store.discard(pack);
-                            cas.forget_local_pack(pack);
-                        })
-                        .await;
+                        let _unlink = cas.unlink_lock.lock().await;
+                        cas.store.discard(pack).await;
+                        cas.forget_local_pack(pack);
                     }
                 }
                 Err(err) => {

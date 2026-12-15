@@ -33,6 +33,36 @@ pub(super) struct Request {
     pub answer: tokio::sync::oneshot::Sender<Result<u64, Errno>>,
 }
 
+/// One host-page mismatch found by [`Window::verify_disk_dax`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DaxMismatchSample {
+    /// Exact byte offset on the block device of the first differing byte on this page.
+    pub disk_offset: u64,
+    /// Host-page-aligned byte offset on the block device containing `disk_offset`.
+    pub page_offset: u64,
+    /// Total number of differing bytes inside this host page.
+    pub differing_bytes: u32,
+    /// Up to 16 live bytes from guest DAX RAM starting at `disk_offset` (clamped to page end).
+    pub live_sample: Vec<u8>,
+    /// Up to 16 committed bytes from `BlockDevice` at the same offset.
+    pub committed_sample: Vec<u8>,
+}
+
+/// Differential verification report returned by [`Window::verify_disk_dax`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DaxVerifyReport {
+    /// Logical size of the attached disk in bytes.
+    pub disk_size: u64,
+    /// Number of host pages found private in the VM's DAX window and compared.
+    pub scanned_private_pages: u64,
+    /// Number of host pages where live guest DAX RAM differed from committed `BlockDevice` state.
+    pub mismatched_pages: u64,
+    /// Total number of differing bytes across all mismatched pages.
+    pub mismatched_bytes: u64,
+    /// Bounded sample (up to 16) of mismatched pages with exact disk offsets and byte diffs.
+    pub samples: Vec<DaxMismatchSample>,
+}
+
 /// What a request changes.
 pub(super) enum Change {
     /// Serves its window as its cell's block device, from then on ([`Window::disk`]).
@@ -53,6 +83,12 @@ pub(super) enum Change {
     /// Detaches its disk, remapping the window to `Entry::None` and dropping its `OpenCell` and
     /// `BlockDevice` handles so the cell can be closed or handed over ([`Window::detach_disk`]).
     DetachDisk,
+    /// Verifies every live private page in the attached `F_DISK` DAX window against the committed
+    /// `BlockDevice` state ([`Window::verify_disk_dax`]).
+    VerifyDiskDax {
+        allow_mismatch: bool,
+        report: tokio::sync::oneshot::Sender<Result<DaxVerifyReport, Errno>>,
+    },
 }
 
 /// Maximum queued fire-and-forget prefault hints per VM ([`Window::prefault`], board 15132).
@@ -215,6 +251,20 @@ impl Window {
     /// if already detached.
     pub async fn detach_disk(&self, device: &str, cell: Arc<OpenCell>) -> Result<(), Errno> {
         self.ask(device, cell, Change::DetachDisk).await
+    }
+
+    /// Compares every live private anonymous page in extent device `device`'s attached `F_DISK`
+    /// DAX window against the committed `BlockDevice` state of `cell` after draining queued async
+    /// commits. Read-only on both VM and cell state.
+    pub async fn verify_disk_dax(
+        &self,
+        device: &str,
+        cell: Arc<OpenCell>,
+        allow_mismatch: bool,
+    ) -> Result<DaxVerifyReport, Errno> {
+        let (report_tx, report_rx) = tokio::sync::oneshot::channel();
+        self.ask(device, cell, Change::VerifyDiskDax { allow_mismatch, report: report_tx }).await?;
+        report_rx.await.unwrap_or(Err(Errno::EIO))
     }
 
     /// Asks its memory backend for `change` of extent device `device`'s window, and waits for its
@@ -513,6 +563,7 @@ fn legacy_identity(pidfd: BorrowedFd<'_>) -> std::io::Result<ProcessIdentity> {
     if !pidfd_live(pidfd)? {
         return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
     }
+    // Reading procfs pidfd fdinfo runs outside the simulation.
     let fdinfo = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", pidfd.as_raw_fd()))?;
     let pid = parse_fdinfo_pid(&fdinfo)?;
     if pid <= 0 {
@@ -523,6 +574,7 @@ fn legacy_identity(pidfd: BorrowedFd<'_>) -> std::io::Result<ProcessIdentity> {
             "pidfd has non-positive Pid {pid} in fdinfo (outside this PID namespace)"
         )));
     }
+    // Reading procfs process stat runs outside the simulation.
     let stat = match std::fs::read(format!("/proc/{pid}/stat")) {
         Ok(stat) => stat,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {

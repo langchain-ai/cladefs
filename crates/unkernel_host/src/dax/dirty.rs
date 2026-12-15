@@ -80,7 +80,9 @@ impl DirtyPages {
     }
 
     /// Only a demand fault that could not populate memory or a lost report
-    /// invalidates the image. Storage errors never enter this latch.
+    /// invalidates the image. A transient storage error enters this latch only
+    /// once its fault has waited it out for [`super::FAULT_RETRY_BUDGET`], or
+    /// was told to stop waiting (board 17375); a commit's never does.
     pub fn fault_failed(&self, message: String) {
         self.fatal_err.get_or_init(|| message);
     }

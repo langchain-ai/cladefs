@@ -18,7 +18,8 @@
 # the same release: patches/, the series (git am); and cladefs.config, cladefs's options over the
 # configuration. CLADEFS_GUEST_KERNEL_PROFILE (below) builds one for profiling,
 # CLADEFS_GUEST_KERNEL_LOCK_STAT one counting locks' contention, CLADEFS_GUEST_KERNEL_DEBUG one
-# checking its locking and races, CLADEFS_GUEST_KERNEL_KASAN one checking its memory accesses.
+# checking its locking and races, CLADEFS_GUEST_KERNEL_KASAN one checking its memory accesses and
+# undefined behaviour.
 # CLADEFS_GUEST_KERNEL_JOBS is make's jobs (default: the CPUs), fewer on a host others share.
 set -euo pipefail
 
@@ -91,6 +92,7 @@ commit 0011-dax-a-folio-put-for-good-keeps-no-share-count.patch
 commit 0014-fs-rotate-inodes-whose-page-cache-could-not-be-dropped.patch
 commit 0015-fs-dont-lose-inodes-another-lru-walker-is-isolating.patch
 commit 0016-dax-ops-flush-hook.patch
+commit 0017-dax-flush-dirty-entries-before-layout-break-delete.patch
 rm -f "$index"
 kgit reset -q --hard "$series"
 rm -f "$out"/patches/*.patch
@@ -116,11 +118,14 @@ if [[ ${CLADEFS_GUEST_KERNEL_DEBUG:-} == 1 ]]; then
         --enable FAULT_INJECTION_DEBUG_FS --enable FAULT_INJECTION_STACKTRACE_FILTER
 fi
 # cladefs: with CLADEFS_GUEST_KERNEL_KASAN=1, a kernel that checks its memory accesses (KASAN, and
-# KFENCE's sampled checks) and its locking, which KCSAN's can't be built with (TASK-44.8).
+# KFENCE's sampled checks), its undefined behaviour (UBSAN: out-of-bounds indices, shifts, bools
+# and enums, reported, not trapped, board 17469) and its locking, which KCSAN's can't be built with
+# (TASK-44.8).
 if [[ ${CLADEFS_GUEST_KERNEL_KASAN:-} == 1 ]]; then
     "$src/scripts/config" --file "$src/.config" --enable DEBUG_KERNEL --enable KASAN \
-        --enable KASAN_GENERIC --enable KFENCE --enable PROVE_LOCKING --enable DEBUG_ATOMIC_SLEEP \
-        --enable DEBUG_LIST --disable KCSAN --disable PVH
+        --enable KASAN_GENERIC --enable KFENCE --enable UBSAN --enable UBSAN_BOUNDS \
+        --enable UBSAN_SHIFT --disable UBSAN_TRAP --enable PROVE_LOCKING \
+        --enable DEBUG_ATOMIC_SLEEP --enable DEBUG_LIST --disable KCSAN --disable PVH
 fi
 # cladefs: with CLADEFS_GUEST_KERNEL_LOCK_STAT=1, a kernel that counts each lock's contention in
 # /proc/lock_stat.
@@ -143,7 +148,7 @@ if [[ ${CLADEFS_GUEST_KERNEL_DEBUG:-} == 1 ]]; then
     done
 fi
 if [[ ${CLADEFS_GUEST_KERNEL_KASAN:-} == 1 ]]; then
-    for option in KASAN KFENCE PROVE_LOCKING; do
+    for option in KASAN KFENCE UBSAN UBSAN_BOUNDS UBSAN_SHIFT PROVE_LOCKING; do
         grep -q "^CONFIG_$option=y" "$src/.config" ||
             { echo "the KASAN kernel has no CONFIG_$option" >&2; exit 1; }
     done

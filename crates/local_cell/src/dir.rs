@@ -199,13 +199,19 @@ pub trait Dir: Send + Sync + 'static {
     /// cladefs: lets the claim go, once claimed ([`Dir::claim`]).
     fn unclaim(&self) {}
 
-    /// cladefs: gives the file at `path` to `to`, by its path on the host's filesystem, which `to`
-    /// takes it from, by a rename, or not: as a cell's file leaving it goes into the host's cache
-    /// of objects (TASK-165.8). Returns whether `to` took it, which goes from the directory then,
-    /// as a removal would take it; a directory not on the host's filesystem gives nothing.
-    fn give(&self, path: &str, to: &mut dyn FnMut(&Path) -> io::Result<bool>) -> io::Result<bool> {
-        let _ = (path, to);
-        Ok(false)
+    /// cladefs: prepares the file at `path` to be adopted by the host's part cache (`Cache::adopt`),
+    /// returning its host filesystem path once any cached dirty pages are written back. Returns
+    /// `Ok(None)` for a directory not on the host's filesystem. Callers that adopt the file must
+    /// follow up with [`Dir::finish_give`].
+    fn prepare_give(&self, path: &str) -> io::Result<Option<PathBuf>> {
+        let _ = path;
+        Ok(None)
+    }
+
+    /// cladefs: completes an adoption started with [`Dir::prepare_give`], dropping any cached
+    /// pages and accounting for `path` once the file has been renamed out of the directory.
+    fn finish_give(&self, path: &str) {
+        let _ = path;
     }
 
     /// cladefs: whether the cell may do I/O in the directory on threads of its own, alongside its
@@ -580,8 +586,8 @@ impl Dir for DiskDir {
         Ok(names)
     }
 
-    fn give(&self, path: &str, to: &mut dyn FnMut(&Path) -> io::Result<bool>) -> io::Result<bool> {
-        to(&self.path.join(path))
+    fn prepare_give(&self, path: &str) -> io::Result<Option<PathBuf>> {
+        Ok(Some(self.path.join(path)))
     }
 
     fn sync_dir(&self, path: &str) -> io::Result<()> {

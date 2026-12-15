@@ -22,9 +22,11 @@ NAME-stats.txt), its last lines:
   (`written_*_bytes`), each write a page more at most (`written_writes`), its stats file's pages
   (`stats_written_bytes`), its log, the file beside the stats file, its bucket's objects, if a file
   bucket on a disk (`object-store:`'s `up-*`, and what was in flight as it stopped, its upload
-  memory at most), and the parts it fetched into its cache
-  (`daemon:`'s `fetched-bytes`): a write the daemon makes twice, uncounted, as TASK-310's
-  write-behind was suspected of, passes it.
+  memory at most), and what its part cache wrote, the parts fetches read and those uploads seeded
+  it with, in the blocks its disk took (`cache:`'s `written`, board 17485): a
+  write the daemon makes twice, uncounted, as TASK-310's write-behind was suspected of, passes it.
+  Every kind of write the daemon reports (`written_KIND_bytes`) is allowed, none left out by a
+  list of them here.
 
 And says, of each, what it wrote by kind for each byte its guests wrote (`written_raw_bytes`, every
 guest byte once), and its CPU time a request, which a workload's own case holds to its design
@@ -67,6 +69,7 @@ def check(stats, bucket_in_memory=False):
     kept = fields(stats)
     process, uploads = kept.get("process", {}), kept.get("uploads", {})
     daemon, objects = kept.get("daemon", {}), kept.get("object-store", {})
+    cache = kept.get("cache", {})
     checks, figures = [], {}
     mib = lambda count: f"{count / (1 << 20):.1f} MiB"
     if "over-budget" in process:
@@ -81,9 +84,10 @@ def check(stats, bucket_in_memory=False):
         held, budget = uploads["max-held"], uploads["budget"]
         checks.append(("uploads", held <= budget,
                        f"uploads held {mib(held)} at most, budget {mib(budget)}"))
-    kinds = ["raw", "copied", "framed", "own", "log"]
-    if all(f"written_{kind}_bytes" in daemon for kind in kinds) and "written_writes" in daemon:
-        written = {kind: daemon[f"written_{kind}_bytes"] for kind in kinds}
+    written = {name.removeprefix("written_").removesuffix("_bytes"): count
+               for name, count in daemon.items()
+               if name.startswith("written_") and name.endswith("_bytes")}
+    if written and "written_writes" in daemon:
         log = log_of(stats)
         allowed = {
             "cells": sum(written.values()),
@@ -98,7 +102,7 @@ def check(stats, bucket_in_memory=False):
             "bucket": 0 if bucket_in_memory else
             sum(count for name, count in objects.items() if name.startswith("up-"))
             + uploads.get("budget", 0),
-            "cache": daemon.get("fetched-bytes", 0),
+            "cache": cache.get("written", 0),
         }
         io = daemon.get("io_write_bytes", 0)
         bound = sum(allowed.values())

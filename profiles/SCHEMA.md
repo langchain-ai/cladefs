@@ -5,7 +5,7 @@ throughput, allocation, and CPU/phase profiling runs. Every run lives in its own
 `profiles/runs/<id>.json` so branches never collide on one append-only log, while
 `scripts/profiles.py` validates every record and compares runs side by side.
 
-## Current Schema Version: `1`
+## Current Schema Version: `2`
 
 The machine-readable schema lives in [`schema.json`](schema.json) and is enforced in CI by
 `scripts/profiles.py validate` (tested via `//scripts/tests:test_profiles`).
@@ -14,7 +14,7 @@ The machine-readable schema lives in [`schema.json`](schema.json) and is enforce
 
 | Field | Type | Required | Description |
 |---|---|---:|---|
-| `schema_version` | `integer` | yes | Must equal the current schema version (`1`). Older versions are never allowed to remain in `profiles/runs/`. |
+| `schema_version` | `integer` | yes | Must equal the current schema version (`2`). Older versions are never allowed to remain in `profiles/runs/`. |
 | `id` | `string` | yes | Unique kebab-case run identifier matching the filename (`profiles/runs/<id>.json`), e.g. `2026-12-08-wal-baseline-main`. |
 | `recorded_at` | `string` | yes | UTC ISO-8601 timestamp (`YYYY-MM-DDTHH:MM:SSZ`). |
 | `kind` | `string` | yes | One of `benchmark`, `microbench`, `profile`, `e2e`, `simulation`. |
@@ -45,6 +45,7 @@ The machine-readable schema lives in [`schema.json`](schema.json) and is enforce
 | `value` | `number` | yes | Finite JSON number. |
 | `unit` | `string` | yes | Canonical unit: `ns`, `us`, `ms`, `s`, `ops/s`, `rows/s`, `MiB/s`, `GiB/s`, `B`, `KiB`, `MiB`, `GiB`, `B/op`, `allocs/op`, `ratio`, `count`, `%`. |
 | `direction` | `string` | yes | `lower_is_better`, `higher_is_better`, or `informational`. |
+| `samples` | `number[]` | no | Each repeat's value, in the order measured, when the case was repeated; `value` summarises them (the median, for the [perf nightly](NIGHTLY.md)) and lies within their range. `compare` shows each side's spread (range over value) beside the delta. |
 
 ## Evolution & Full-Rewrite Rule (Mandatory for All Agents)
 
@@ -87,6 +88,10 @@ python3 scripts/profiles.py compare <baseline-id> <candidate-id> --suite wal-ben
 
 ## Schema Changelog
 
+- **v2 (2026-12-15, board 17470):** `Metric.samples`, the repeats' values behind a summarised
+  `value`, so that a comparison can tell a change from noise (the perf nightly's gates); `compare`
+  reports each side's spread. Every v1 record became v2 unchanged but for its `schema_version`
+  (none had samples).
 - **v1 (2026-12-08):** Initial structured profiling format supporting scalar typed `metrics`,
   per-case `parameters`, phase latency `breakdown`, profiler `hotspots`, explicit `source`
   provenance + `baseline_id` lineage, and `environment` metadata for cross-run comparison.

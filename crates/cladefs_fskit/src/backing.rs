@@ -891,12 +891,13 @@ impl CladefsCellBacking {
         })?;
 
         let cache_dir = standalone_part_cache_dir(cell)?;
-        let part_cache = bucket_cell::cache::Cache::open_all_on(
-            host.bucket_host(),
-            &[cache_dir.clone()],
-            STANDALONE_PART_CACHE_BYTES,
-        )
-        .with_context(|| format!("opening persistent part cache {}", cache_dir.display()))?;
+        let part_cache = rt
+            .block_on(bucket_cell::cache::Cache::open_all_on(
+                host.bucket_host(),
+                &[cache_dir.clone()],
+                STANDALONE_PART_CACHE_BYTES,
+            ))
+            .with_context(|| format!("opening persistent part cache {}", cache_dir.display()))?;
         let mut keeping = cladefs_core::host_cell::keeping_on(&host)
             .map_err(|e| anyhow::anyhow!("building cladefs keeping options: {e:#}"))?;
         keeping.cache = Some(Arc::new(part_cache));

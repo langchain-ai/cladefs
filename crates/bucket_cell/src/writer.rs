@@ -152,7 +152,9 @@ impl<B: Bucket> Drop for InFlightStateGuard<'_, B> {
 pub struct Body {
     /// About how many bytes it holds once read: what the budget counts.
     len: u64,
-    read: Arc<dyn Fn() -> std::io::Result<Vec<u8>> + Send + Sync>,
+    read: Arc<
+        dyn Fn() -> futures::future::BoxFuture<'static, std::io::Result<Vec<u8>>> + Send + Sync,
+    >,
 }
 
 impl Body {
@@ -161,12 +163,27 @@ impl Body {
         len: u64,
         read: impl Fn() -> std::io::Result<Vec<u8>> + Send + Sync + 'static,
     ) -> Self {
-        Self { len, read: Arc::new(read) }
+        let read = Arc::new(read);
+        Self {
+            len,
+            read: Arc::new(move || {
+                let read = Arc::clone(&read);
+                Box::pin(async move { read() })
+            }),
+        }
+    }
+
+    /// The bytes `read` reads asynchronously, about `len` of them.
+    pub fn new_async<F>(len: u64, read: impl Fn() -> F + Send + Sync + 'static) -> Self
+    where
+        F: std::future::Future<Output = std::io::Result<Vec<u8>>> + Send + 'static,
+    {
+        Self { len, read: Arc::new(move || Box::pin(read())) }
     }
 
     /// Its bytes.
-    pub fn read(&self) -> std::io::Result<Vec<u8>> {
-        (self.read)()
+    pub async fn read(&self) -> std::io::Result<Vec<u8>> {
+        (self.read)().await
     }
 
     /// Approximate byte length used for upload budget accounting.
@@ -1161,15 +1178,16 @@ impl<B: Bucket> Writer<B> {
             } else {
                 None
             };
-            // Offload synchronous disk reads, CRC verification, and coalesced repacking onto
-            // Tokio's blocking pool so async bucket workers stay responsive for HTTP/TLS I/O and
-            // multiple segments / own-extents read in parallel (board 17253). Wrap in
-            // `without_block_in_place` because `Body::read` closures may call `host_fs::blocking`.
-            // Move `grant` and a `BlockingReadGuard` into the blocking closure and return
-            // `(res, grant, guard)` after explicitly dropping `body` inside the closure so if this
-            // future is aborted mid-read (or while queued), `body` drops first, then tuple drop
-            // order frees `res` (Vec), then `grant` (Slot), and finally `guard` (unblocking
-            // `drain_blocking_reads`).
+            // Offload disk reads, CRC verification, and coalesced repacking onto Tokio's blocking
+            // pool so async bucket workers stay responsive for HTTP/TLS I/O and multiple segments /
+            // own-extents read in parallel (board 17253). Wrap in `without_block_in_place` because
+            // `Body::read` futures may run `host_fs::blocking_async`. Move `grant` and a
+            // `BlockingReadGuard` into the blocking closure and return `(res, grant, guard)` after
+            // explicitly dropping `body` inside the closure so if this future is aborted mid-read
+            // (or while queued), `body` drops first, then tuple drop order frees `res` (Vec), then
+            // `grant` (Slot), and finally `guard` (unblocking `drain_blocking_reads`). Under
+            // MadSim (`not(all(feature = "full", not(madsim)))`), poll `body.read().await`
+            // directly so per-syscall `host_fs::aio` yield and crash-cut points fire.
             #[cfg(all(feature = "full", not(madsim)))]
             let (read_res, mut grant) = match tokio::runtime::Handle::try_current() {
                 Ok(handle) => {
@@ -1177,8 +1195,9 @@ impl<B: Bucket> Writer<B> {
                     let guard = BlockingReadGuard::enter(&self.blocking_reads);
                     match handle
                         .spawn_blocking(move || {
+                            // sync host_fs: non-madsim blocking-pool offload of `body.read()` (board 17253).
                             let res = host_fs::without_block_in_place(|| {
-                                host_fs::may_block(|| body.read())
+                                host_fs::may_block(|| futures::executor::block_on(body.read()))
                             });
                             drop(body);
                             (res, grant, guard)
@@ -1193,10 +1212,10 @@ impl<B: Bucket> Writer<B> {
                     }
                 }
                 // Outside a Tokio runtime (e.g. Shuttle or synchronous caller): read inline.
-                Err(_) => (body.read(), grant),
+                Err(_) => (body.read().await, grant),
             };
             #[cfg(not(all(feature = "full", not(madsim))))]
-            let (read_res, mut grant) = (body.read(), grant);
+            let (read_res, mut grant) = (body.read().await, grant);
             match read_res {
                 Ok(mut bytes) => {
                     // Release oversized Vec-doubling slack from repacked/encoded payloads before

@@ -24,7 +24,6 @@ use std::sync::atomic::{AtomicBool, Ordering as StdOrdering};
 /// 3. Once revoked, `update_active` cannot resurrect `active`.
 #[test]
 fn vq_fast_path_commit_races_revoke_pause_and_reclaim_protect() {
-    #[cfg(target_os = "linux")]
     let body = || {
         let flush = Arc::new(FlushShared::<()> {
             state: Mutex::new(FlushState::default()),
@@ -133,35 +132,6 @@ fn vq_fast_path_commit_races_revoke_pause_and_reclaim_protect() {
         let g = fp.lock().unwrap();
         assert!(g.fence.is_revoked());
         assert!(g.active.is_none());
-    };
-
-    #[cfg(not(target_os = "linux"))]
-    let body = || {
-        let fence = ShuttleArc::new(ShuttleMutex::new(RevocationFence::new()));
-        let t1 = {
-            let fence = fence.clone();
-            // Shuttle concurrency test outside the simulation.
-            thread::spawn(move || {
-                let gen0 = fence.lock().unwrap().stage_gen();
-                thread::yield_now();
-                let g = fence.lock().unwrap();
-                if g.matches_live(gen0) {
-                    assert!(!g.is_revoked());
-                }
-            })
-        };
-        let t2 = {
-            let fence = fence.clone();
-            // Shuttle concurrency test outside the simulation.
-            thread::spawn(move || {
-                fence.lock().unwrap().bump();
-                thread::yield_now();
-                fence.lock().unwrap().revoke();
-            })
-        };
-        t1.join().unwrap();
-        t2.join().unwrap();
-        assert!(fence.lock().unwrap().is_revoked());
     };
 
     shuttle::check_random(body, 200);

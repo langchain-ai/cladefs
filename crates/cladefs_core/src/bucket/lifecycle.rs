@@ -458,6 +458,7 @@ impl Made {
         let elsewhere = gated(objects, storage);
         let capacity = (8 * extents * BLOCK as u64).max(1 << 30);
         let made = dir.path().join("made");
+        // Test harness scratch directories outside the simulation.
         std::fs::create_dir(&made).unwrap();
         let version = based(extents, &made, (capacity, &elsewhere), run).await;
         std::fs::create_dir(dir.path().join("host")).unwrap();
@@ -1028,6 +1029,7 @@ async fn versions_forked_on_a_host_of_another_bucket_make_children_there() {
     use bucket_cell::identity::Details;
     let dir = tempfile::tempdir().unwrap();
     let url = |name: &str| {
+        // Test harness file-bucket directory outside the simulation.
         std::fs::create_dir(dir.path().join(name)).unwrap();
         format!("file://{}", dir.path().join(name).display())
     };

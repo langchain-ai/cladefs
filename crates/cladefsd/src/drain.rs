@@ -283,17 +283,14 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
                 if wal_drain && let Some(pool) = daemon.disk_pool() {
                     let dirs: Vec<std::path::PathBuf> =
                         pool.disks().iter().map(|d| d.cells_dir.clone()).collect();
-                    let (cells, bytes) = host_fs::blocking_async(move || {
-                        let mut c = 0usize;
-                        let mut b = 0u64;
-                        for dir in dirs {
-                            let (dc, db) = local_cell::wal_volume::unuploaded_volume_summary(&dir);
-                            c += dc;
-                            b = b.saturating_add(db);
-                        }
-                        (c, b)
-                    })
-                    .await;
+                    let mut cells = 0usize;
+                    let mut bytes = 0u64;
+                    for dir in dirs {
+                        let (dc, db) =
+                            local_cell::wal_volume::unuploaded_volume_summary(&dir).await;
+                        cells += dc;
+                        bytes = bytes.saturating_add(db);
+                    }
                     total_cells = cells;
                     total_bytes = bytes;
                 }

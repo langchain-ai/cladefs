@@ -412,6 +412,17 @@ service Cladefsd {
   // the VM's lifetime. Half-closing or cancelling the request stream (or daemon drain) stops the
   // listener, unlinks the socket, and closes the response stream.
   rpc ServeVmCells(stream ServeVmCellsRequest) returns (stream ServeVmCellsResponse);
+  // Verifies the F_DISK guest-dirty tracking contract on an attached DAX disk cell (Linux only):
+  // drains queued async commits, scans every live private anonymous page in the VM process's DAX
+  // window via PAGEMAP_SCAN, reads live bytes via process_vm_readv, and compares them
+  // byte-for-byte against the committed BlockDevice state. Returns mismatch counts and exact disk
+  // offsets + byte samples for any untracked DAX mutation. Read-only on both VM and cell state.
+  // A block the guest's filesystem freed may hold stores it never had to flush (an unlinked
+  // file's), which the daemon can't tell from lost ones until the guest discards the block: a
+  // guest discards its free space (FITRIM) before asking, so that only blocks in use are checked.
+  // NOT_FOUND (ENOENT) if no live VM connection holds the cell; INVALID_ARGUMENT (EINVAL) if the
+  // cell is not attached as an F_DISK DAX window; FAILED_PRECONDITION (ENOTSUP) outside Linux.
+  rpc VerifyDiskDax(VerifyDiskDaxRequest) returns (VerifyDiskDaxResponse);
 }
 
 // A version of a Kind::Disk cell to mount as a read-only block device.
@@ -1827,3 +1838,43 @@ message ServeVmCellsRequest {
 // Emitted once on the ServeVmCells response stream as soon as the per-VM socket is bound and
 // listening. The response stream closes once the listener has been stopped and the socket unlinked.
 message ServeVmCellsResponse {}
+
+// Identifies an attached F_DISK DAX disk cell to verify against its live VM DAX window.
+message VerifyDiskDaxRequest {
+  // The cell's tenant (0 for the default tenant).
+  uint64 tenant = 1;
+  // The cell's ID.
+  uint64 cell = 2;
+  // When true, suppresses the daemon's `UNTRACKED DAX MUTATION` ERROR log line (used by negative
+  // self-tests that deliberately leave an unsynced MAP_SHARED store to verify the oracle itself).
+  bool allow_mismatch = 3;
+}
+
+// One 4 KiB (host-page) mismatch between live guest DAX RAM and committed BlockDevice state.
+message DaxMismatchSample {
+  // Exact byte offset on the block device (/dev/vextN) of the first differing byte on this page.
+  uint64 disk_offset = 1;
+  // Host-page-aligned byte offset on the block device containing `disk_offset`.
+  uint64 page_offset = 2;
+  // Total number of differing bytes inside this host page.
+  uint32 differing_bytes = 3;
+  // Up to 16 live bytes from guest DAX RAM starting at `disk_offset` (clamped to page end).
+  bytes live_sample = 4;
+  // Up to 16 committed bytes from BlockDevice at the same offset.
+  bytes committed_sample = 5;
+}
+
+// Differential oracle result comparing live guest DAX window private pages against committed
+// BlockDevice state.
+message VerifyDiskDaxResponse {
+  // Logical size of the attached disk in bytes.
+  uint64 disk_size = 1;
+  // Number of host pages found private in the VM's DAX window and compared.
+  uint64 scanned_private_pages = 2;
+  // Number of host pages where live guest DAX RAM differed from committed BlockDevice state.
+  uint64 mismatched_pages = 3;
+  // Total number of differing bytes across all mismatched pages.
+  uint64 mismatched_bytes = 4;
+  // Bounded sample (up to 16) of mismatched pages with exact disk offsets and byte diffs.
+  repeated DaxMismatchSample samples = 5;
+}

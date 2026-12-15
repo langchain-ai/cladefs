@@ -429,3 +429,420 @@ fn flush_shared_isolates_failed_disk_and_enforces_backpressure() {
     let huge = mk_commit(2, MAX_QUEUED_DISK_COMMIT_BYTES);
     assert!(matches!(shared.try_enqueue_bounded(huge, false).unwrap(), TryEnqueue::QueueFull(_)));
 }
+
+#[cfg(target_os = "linux")]
+fn monitor(metrics: &disk_metrics::Diagnostics<()>) -> disk_metrics::Monitor {
+    disk_metrics::Monitor {
+        vm: 9,
+        cell: cladefs_core::CellId { tenant: 2, id: 3 },
+        counters: metrics.counters.clone(),
+        footprint: std::sync::Weak::new(),
+        failures: Default::default(),
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn speculative_lookups_distinguish_retirement_from_invalid_committed_extents() {
+    let metrics = disk_metrics::Diagnostics::default();
+    let read = LookaheadRead { monitor: Arc::new(monitor(&metrics)), disk: 4, window: 4096..8192 };
+    let extent = ExtentId { cell: 3, sequence: 17 };
+    for errno in [Errno::ENOENT, Errno::EAGAIN, Errno::EIO] {
+        assert_eq!(read.probe::<bool>(Err(errno), extent, 4096, 4096), None);
+    }
+    assert!(bucket_cell::buggify::violations().is_empty());
+    for errno in [Errno::EPERM, Errno::EINVAL] {
+        // The probe touches only atomic counters. The monitor has no live
+        // footprint or disk sampler in this test.
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            read.probe::<bool>(Err(errno), extent, 4096, 4096)
+        }));
+        assert_eq!(outcome.is_err(), cfg!(debug_assertions));
+        let messages = bucket_cell::buggify::violations();
+        assert_eq!(messages.len(), 1);
+        for field in [
+            "disk=4",
+            "sequence: 17",
+            "offset=0x1000",
+            "window=0x1000..0x2000",
+            errno.name().unwrap(),
+        ] {
+            assert!(messages[0].contains(field), "missing {field} in {messages:?}");
+        }
+    }
+    let mut page = String::new();
+    metrics.render(&mut page);
+    assert!(page.contains("cladefsd_disk_lookahead_protocol_errors_total 2\n"));
+    assert!(page.contains("cladefsd_disk_lookahead_errors_total 1\n"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn remap_refuses_partial_overlap_across_queue_flush_and_staged_prefix() {
+    let metrics = disk_metrics::Diagnostics::default();
+    let m = monitor(&metrics);
+    let shared = make_test_flush_shared();
+    let commit = QueuedCommit {
+        disk_id: 1,
+        blocks: (),
+        discards: Vec::from([0..12288]),
+        bytes: vec![0x55; 4096],
+        slices: vec![(4096, 4096)],
+        flush: false,
+        abort_staged: false,
+    };
+    assert!(matches!(shared.try_enqueue_bounded(commit, false).unwrap(), TryEnqueue::Enqueued(_)));
+    let zeros = Entry::Zeros { offset: 0, len: 4096 };
+    let lazy = Entry::Lazy { offset: 12288, len: 4096 };
+    shared.check_map(&m, 1, &[zeros, lazy]).unwrap();
+    let overlap = [Entry::Zeros { offset: 0, len: 8192 }];
+    shared.check_map(&m, 2, &overlap).unwrap();
+    assert!(shared.check_map(&m, 1, &overlap).is_err());
+    {
+        let mut s = shared.state.lock().unwrap();
+        s.pop_target_batch(&mut Vec::new()).unwrap();
+        s.in_flight = Some(1);
+        // The next commit goes backwards in the batch. Neither sorted
+        // run may hide a pending write in the other.
+        s.in_flight_ranges.push(32768..36864);
+        s.in_flight_ranges.push(4096..8192);
+    }
+    let lazy = [Entry::Lazy { offset: 4096, len: 8192 }];
+    assert!(shared.check_map(&m, 1, &lazy).is_err());
+    {
+        let mut s = shared.state.lock().unwrap();
+        s.in_flight = None;
+        let ranges = std::mem::take(&mut s.in_flight_ranges);
+        s.unflushed_group.insert(
+            1,
+            UnflushedGroup { since: Instant::now(), blocks: (), ranges, discards: vec![] },
+        );
+    }
+    assert!(shared.check_map(&m, 1, &overlap).is_err());
+    assert!(shared.check_map(&m, 1, &lazy).is_err());
+    shared.check_map(&m, 1, &[Entry::Lazy { offset: 8192, len: 24576 }]).unwrap();
+    assert!(shared.check_map(&m, 1, &[Entry::Lazy { offset: 28672, len: 8192 }]).is_err());
+    assert_eq!(bucket_cell::buggify::violations().len(), 5);
+    assert_eq!(metrics.counters.mapping_conflicts.load(Ordering::Relaxed), 5);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn remap_checks_every_run_in_queued_and_staged_batches() {
+    // A discard can precede lower-address writes. Concurrent producers
+    // can also enqueue overlapping batches in either offset order.
+    let shared = make_test_flush_shared();
+    let runs = [12..15, 1..3, 3..4, 6..8, 14..16, 0..2, 7..10, 5..6];
+    // Disk 6 still has both commits queued. Disk 7 has staged the same
+    // changes in chunks with different boundaries.
+    for (discards, writes) in [(&runs[..1], &runs[1..5]), (&runs[5..7], &runs[7..])] {
+        let commit = QueuedCommit {
+            disk_id: 6,
+            blocks: (),
+            discards: discards.to_vec(),
+            slices: writes.iter().map(|r| (r.start, (r.end - r.start) as usize)).collect(),
+            bytes: vec![1; writes.iter().map(|r| (r.end - r.start) as usize).sum()],
+            flush: true,
+            abort_staged: false,
+        };
+        assert!(matches!(
+            shared.try_enqueue_bounded(commit, false).unwrap(),
+            TryEnqueue::Enqueued(_)
+        ));
+    }
+    let mut s = shared.state.lock().unwrap();
+    let mut staged = PendingRanges::default();
+    for chunk in runs.chunks(3) {
+        let mut batch = PendingRanges::default();
+        for range in chunk {
+            batch.push(range.clone());
+        }
+        staged.append(batch);
+    }
+    s.unflushed_group.insert(
+        7,
+        UnflushedGroup { since: Instant::now(), blocks: (), ranges: staged, discards: vec![] },
+    );
+    for start in 0..17 {
+        for end in start + 1..=18 {
+            for disk in [6, 7] {
+                let observed: Vec<_> = s.pending_ranges(disk, start..end).collect();
+                assert!(observed.iter().all(|r| r.start < end && start < r.end));
+                for offset in start..end {
+                    assert_eq!(
+                        observed.iter().any(|r| r.contains(&offset)),
+                        runs.iter().any(|r| r.contains(&offset)),
+                        "disk {disk} window {start}..{end} at {offset}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn commit_failure_preserves_errno_and_allows_reopening_an_uncertain_root() {
+    use extent_device::fake_device::{FakeDevice, Op};
+
+    let mut device = FakeDevice::new(4096, 4096).with_atomic_commits();
+    let fail = Arc::new(AtomicBool::new(false));
+    let armed = fail.clone();
+    device.set_op_callback(move |op| {
+        if matches!(op, Op::Flush | Op::PostBarrier) && armed.swap(false, Ordering::Relaxed) {
+            return Err(local_cell::footprint::DiskFull::Share.into());
+        }
+        Ok(())
+    });
+    let holder = extent_device::DeviceHolder::new(device);
+    let reopen = holder.take_when_dropped();
+    let blocks = BlockDevice::open(holder, block_device::Options::default()).unwrap();
+    blocks.write(0, &[1; 4096]).unwrap();
+    blocks.flush().unwrap();
+
+    // Before the root commit, a failed persist must discard even a staged prefix.
+    blocks.write(0, &[2; 4096]).unwrap();
+    blocks.stage().unwrap();
+    rollback_persist(&blocks, "interrupted before flush").unwrap();
+    let mut page = [0; 4096];
+    assert_eq!(blocks.read(0, &mut page).unwrap(), page.len());
+    assert_eq!(page, [1; 4096]);
+
+    // The synchronous disk path must preserve the error across the copy worker.
+    let (socket, _peer) = UnixStream::pair().unwrap();
+    let peer = Peer::of(&socket).unwrap();
+    blocks.write(0, &[3; 4096]).unwrap();
+    fail.store(true, Ordering::Relaxed);
+    let error = commit_runs(&peer, &mut vec![], &blocks, 0, &[], &[], 0).err().unwrap();
+    let metrics = disk_metrics::Diagnostics::default();
+    let message = monitor(&metrics).failed(1, error);
+    let mut text = String::new();
+    metrics.render(&mut text);
+    assert!(text.contains("cladefsd_disk_commit_failures_total{error=\"ENOSPC\"} 1"));
+
+    // At the same failure boundary for a memory image, rollback is forbidden.
+    // The persist error must reach the VMM and the next persist must still work.
+    assert!(blocks.is_failed());
+    assert!(blocks.abort_staged().is_err());
+    rollback_persist(&blocks, &message).unwrap();
+    drop(blocks);
+    let holder = futures::FutureExt::now_or_never(reopen).expect("device released");
+    let fresh = BlockDevice::open(holder, block_device::Options::default()).unwrap();
+    assert_eq!(fresh.read(0, &mut page).unwrap(), page.len());
+    assert_eq!(page, [1; 4096]);
+    fresh.write(0, &[4; 4096]).unwrap();
+    fresh.flush().unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn commit_scrape_separates_stalled_disks_and_keeps_failures_after_detach() {
+    let metrics = disk_metrics::Diagnostics::default();
+    let (started, batch) = mpsc::channel();
+    let (release, gate) = mpsc::channel();
+    let worker = CommitWorker::<(), (), ()>::spawn_with_handlers_window(
+        |_, ()| ((), vec![]),
+        move |_, items| {
+            if items[0].disk_id == 3 {
+                Ok(DiskStats::default())
+            } else if items[0].disk_id == 1 {
+                started.send(()).unwrap();
+                gate.recv_timeout(Duration::from_secs(10)).unwrap();
+                Err(anyhow::Error::new(local_cell::footprint::DiskFull::Share).context("staging"))
+            } else {
+                Err(anyhow::Error::new(std::io::Error::from_raw_os_error(libc::EIO))
+                    .context("flush"))
+            }
+        },
+        Duration::ZERO,
+    )
+    .unwrap();
+    metrics.track(&worker.flush);
+    let dir = tempfile::tempdir().unwrap();
+    let host = local_cell::Host::new();
+    let allotment = local_cell::footprint::allotment_on(&host, dir.path()).unwrap();
+    let child = tempfile::tempdir_in(dir.path()).unwrap();
+    let local = local_cell::HostDir::new_on(&host, child.path()).unwrap();
+    let pledge = local.footprint().admit_made().unwrap();
+    let charged = allotment.charged();
+    assert!(charged > 0);
+    allotment.set_limit(Some(charged + 5000));
+    allotment.set_share(Some(charged + 100));
+    for disk in [1, 2, 3] {
+        let mut m = monitor(&metrics);
+        m.footprint = Arc::downgrade(local.footprint());
+        worker.flush.state.lock().unwrap().monitors.insert(disk, Arc::new(m));
+    }
+    let commit = |disk_id, len| QueuedCommit {
+        disk_id,
+        blocks: (),
+        bytes: vec![1; len],
+        slices: vec![(0, len)],
+        discards: vec![],
+        flush: true,
+        abort_staged: false,
+    };
+    let earlier = Instant::now() - Duration::from_secs(5);
+    // No buffered bytes remain between chunks, but the partial group has
+    // not committed yet. Its age must survive recycling the first buffer.
+    let mut partial = commit(3, 4096);
+    partial.flush = false;
+    assert!(worker.enqueue_at(partial, earlier).unwrap());
+    worker.drain_blocking();
+    assert!(worker.enqueue_at(commit(1, 4096), earlier).unwrap());
+    batch.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(worker.enqueue(commit(2, 8192)).unwrap());
+    assert!(worker.enqueue(commit(1, 12288)).unwrap());
+    let scrape = || {
+        let mut page = String::new();
+        metrics.render(&mut page);
+        crate::metrics::parsed(&page).unwrap();
+        page
+    };
+    let stalled = scrape();
+    assert!(worker.enqueue(commit(3, 4096)).unwrap());
+    release.send(()).unwrap();
+    worker.drain_blocking();
+    let value = |name: &str, disk: u64| {
+        let prefix = format!("cladefsd_disk_{name}{{vm=\"9\",disk=\"{disk}\"");
+        stalled
+            .lines()
+            .find(|line| line.starts_with(&prefix))
+            .unwrap()
+            .split_whitespace()
+            .last()
+            .unwrap()
+            .parse::<f64>()
+            .unwrap()
+    };
+    assert_eq!(value("commit_queued_bytes", 1), 12288.0);
+    assert_eq!(value("commit_queued_bytes", 2), 8192.0);
+    assert_eq!(value("commit_inflight_bytes", 1), 4096.0);
+    assert_eq!(value("commit_inflight_bytes", 2), 0.0);
+    assert!(value("commit_lag_seconds", 1) >= 5.0);
+    assert_eq!(value("commit_inflight_bytes", 3), 0.0);
+    assert_eq!(value("commit_queued_bytes", 3), 0.0);
+    assert!(value("commit_lag_seconds", 3) >= 5.0);
+    assert_eq!(value("allotment_headroom_bytes", 1), 100.0);
+    allotment.set_share(Some(charged - 1));
+    let failed = scrape();
+    for (disk, class) in [(1, "ENOSPC"), (2, "EIO")] {
+        assert!(failed.lines().any(|line| {
+            line.starts_with("cladefsd_disk_attached_commit_failures_total{")
+                && line.contains(&format!("disk=\"{disk}\""))
+                && line.ends_with(&format!("error=\"{class}\"}} 1"))
+        }));
+        worker.forget_disk(disk);
+    }
+    for key in [
+        "commit_lag_seconds",
+        "allotment_headroom_bytes",
+        "commit_queued_bytes",
+        "commit_inflight_bytes",
+    ] {
+        let prefix = format!("cladefsd_disk_{key}{{");
+        let lines: Vec<_> = failed.lines().filter(|line| line.starts_with(&prefix)).collect();
+        assert_eq!(lines.len(), 3);
+        assert!(lines.iter().all(|line| line.ends_with(" 0")), "{lines:?}");
+    }
+    let remaining = scrape();
+    assert!(!remaining.contains("disk=\"1\""));
+    assert!(!remaining.contains("disk=\"2\""));
+    assert!(remaining.contains("disk=\"3\""));
+    // A detached virtqueue can still hold the shared state when the VM exits.
+    let retained = worker.flush_shared();
+    drop(worker);
+    drop(pledge);
+    let detached = scrape();
+    assert!(!detached.contains("vm=\"9\""));
+    drop(retained);
+    assert!(detached.contains("cladefsd_disk_commit_failures_total{error=\"ENOSPC\"} 1"));
+    assert!(detached.contains("cladefsd_disk_commit_failures_total{error=\"EIO\"} 1"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn reclaim_requires_full_write_protection_and_unchanged_victim_generation() {
+    let metrics = disk_metrics::Diagnostics::default();
+    let m = monitor(&metrics);
+    let victims = [(1, 8192, 16384, 2), (2, 16384, 24576, 2)];
+    let verify = |protected: &[Range<u64>], dirty: u64, generation: u64, lazy: &[Range<u64>]| {
+        ReclaimGuard {
+            monitor: &m,
+            id: 3,
+            scan_gen: 8,
+            protected,
+            dirty: &BTreeSet::from([dirty]),
+            node_last_gen: &HashMap::from([(1, 8), (2, generation), (3, 10)]),
+            lazy_ranges: lazy,
+        }
+        .check(&victims)
+    };
+    let all = Vec::from([8192..24576]);
+    let adjacent = Vec::from([24576..32768]);
+    verify(&all, 24576, 8, &adjacent).unwrap();
+    for (outcome, reason) in [
+        (verify(&[8192..16384, 20480..24576], 24576, 8, &adjacent), "wp=false"),
+        (verify(&all, 20480, 8, &adjacent), "dirty=true"),
+        (verify(&all, 24576, 9, &adjacent), "node_gen=9"),
+        (verify(&all, 24576, 8, &Vec::from([20480..32768])), "lazy=true"),
+    ] {
+        let message = outcome.unwrap_err();
+        assert!(message.contains("node=2") && message.contains(reason), "{message}");
+    }
+    assert_eq!(bucket_cell::buggify::violations().len(), 4);
+    assert_eq!(metrics.counters.reclaim_errors.load(Ordering::Relaxed), 4);
+    assert_eq!(metrics.counters.reclaim_modified.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn diff_disk_chunk_reports_exact_offsets_byte_samples_and_caps_samples() {
+    let ps = 4096u64;
+    let pages = MAX_DAX_VERIFY_SAMPLES + 4;
+    let len = pages * ps as usize;
+    let mut live = vec![0x5au8; len];
+    let committed = vec![0x5au8; len];
+
+    // Identical buffers produce zero mismatches.
+    let mut clean = window::DaxVerifyReport { disk_size: 1 << 20, ..Default::default() };
+    diff_disk_chunk(0x10_000, &live, &committed, ps, &mut clean);
+    assert_eq!(clean.mismatched_pages, 0);
+    assert_eq!(clean.mismatched_bytes, 0);
+    assert!(clean.samples.is_empty());
+
+    // Mutate exact edge offsets on multiple pages:
+    // - Page 0: single byte at end of page (4095) -> sample clamped to 1 byte.
+    // - Page 2: two bytes at offset 17 and 18 -> exact disk_offset & 16-byte sample.
+    // - Remaining pages up to `pages - 1`: 1 byte each to exercise `MAX_DAX_VERIFY_SAMPLES` cap.
+    live[4095] = 0xa5;
+    live[2 * 4096 + 17] = 0xde;
+    live[2 * 4096 + 18] = 0xad;
+    for p in 3..pages {
+        live[p * 4096 + p] = 0xff;
+    }
+
+    let mut report = window::DaxVerifyReport { disk_size: 1 << 20, ..Default::default() };
+    diff_disk_chunk(0x10_000, &live, &committed, ps, &mut report);
+
+    let expected_pages = (pages - 1) as u64; // page 1 stayed clean
+    let expected_bytes = 1 + 2 + (pages - 3) as u64;
+    assert_eq!(report.mismatched_pages, expected_pages);
+    assert_eq!(report.mismatched_bytes, expected_bytes);
+    assert_eq!(report.samples.len(), MAX_DAX_VERIFY_SAMPLES);
+
+    let s0 = &report.samples[0];
+    assert_eq!(s0.page_offset, 0x10_000);
+    assert_eq!(s0.disk_offset, 0x10_000 + 4095);
+    assert_eq!(s0.differing_bytes, 1);
+    assert_eq!(s0.live_sample, vec![0xa5]);
+    assert_eq!(s0.committed_sample, vec![0x5a]);
+
+    let s1 = &report.samples[1];
+    assert_eq!(s1.page_offset, 0x10_000 + 2 * 4096);
+    assert_eq!(s1.disk_offset, 0x10_000 + 2 * 4096 + 17);
+    assert_eq!(s1.differing_bytes, 2);
+    assert_eq!(s1.live_sample.len(), MAX_DAX_SAMPLE_BYTES);
+    assert_eq!(&s1.live_sample[..2], &[0xde, 0xad]);
+    assert_eq!(&s1.committed_sample[..2], &[0x5a, 0x5a]);
+    assert_eq!(format_hex_bytes(&s1.live_sample[..2]), "dead");
+}

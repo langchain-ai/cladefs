@@ -125,6 +125,35 @@ class ProfilesTest(unittest.TestCase):
             self.assertEqual(errs, [])
             self.assertEqual(sorted(recs.keys()), ["base-run", "cand-run"])
 
+    def test_samples_are_finite_and_hold_their_value(self):
+        rec = sample_record()
+        metric = rec["cases"][0]["metrics"][0]
+        metric["samples"] = [90.0, 100.0, 130.0]
+        self.assertEqual(profiles.validate_record(rec, expected_id=rec["id"]), [])
+        for samples, value, says in (
+            ([], 100.0, "samples"),
+            ([100.0, float("nan")], 100.0, "samples"),
+            ([100.0, True], 100.0, "samples"),
+            ("100", 100.0, "samples"),
+            ([90.0, 99.0], 100.0, "outside its samples"),
+        ):
+            bad = copy.deepcopy(rec)
+            bad["cases"][0]["metrics"][0].update(samples=samples, value=value)
+            errs = profiles.validate_record(bad, expected_id=bad["id"])
+            self.assertTrue(any(says in e for e in errs), (samples, errs))
+
+    def test_compare_shows_each_sides_spread(self):
+        left = sample_record("base", p50=100.0)
+        right = sample_record("cand", p50=100.0)
+        left["cases"][0]["metrics"][0]["samples"] = [95.0, 100.0, 105.0]
+        rows = {r["metric"]: r for r in profiles.compare_runs(left, right)["rows"]}
+        self.assertAlmostEqual(rows["latency_p50"]["left_spread_pct"], 10.0)
+        self.assertIsNone(rows["latency_p50"]["right_spread_pct"])
+        self.assertIsNone(rows["throughput"]["left_spread_pct"])
+        md = profiles.format_comparison_md(profiles.compare_runs(left, right))
+        self.assertIn("Spread (base / cand)", md)
+        self.assertIn("10.0% / –", md)
+
     def test_compare_computes_direction_aware_speedup_and_env_warnings(self):
         left = sample_record("base", p50=100.0, ops=10000.0)
         right = sample_record("opt", p50=50.0, ops=20000.0)

@@ -16,6 +16,7 @@ _SPECS = [
     "buckets",
     "dax-revocation",
     "ephemeral",
+    "fdisk-reclaim",
     "part-slabs",
     "placed-parts",
     "promote",

@@ -43,7 +43,7 @@ pub use handler::{
     serve_with_diffs_cancellable,
 };
 pub(crate) use handler::{LiveBackendHandle, LiveBackends};
-pub use window::{Window, Windows};
+pub use window::{DaxMismatchSample, DaxVerifyReport, Window, Windows};
 
 #[doc(hidden)]
 pub mod fuzz_hooks {

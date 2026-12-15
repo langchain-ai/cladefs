@@ -8,6 +8,7 @@ toolchains and zero Node.js / zero V8."""
 
 load("@rules_cc//cc:cc_import.bzl", "cc_import")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rules_cc//cc:cc_test.bzl", "cc_test")
 load("@rules_rust//rust:defs.bzl", "rust_binary")
 load("//tools/bazel:rust.bzl", "LINUX_LLD_LINK_DEPS")
 load(
@@ -115,6 +116,18 @@ filegroup(
         allow_empty = True,
         exclude = ["**/.git"],
     ),
+)
+
+cc_test(
+    name = "fd_disk_test",
+    size = "small",
+    srcs = [
+        "tests/fd_disk_test.c",
+        "rekernel/unkernel/unikernel/include/unkernel_fd_disk.h",
+        "rekernel/unkernel/unikernel/include/unkernel_w2c.h",
+    ],
+    # CI invokes this explicitly after initializing the nested submodule.
+    tags = ["manual"],
 )
 
 unkernel_wasm_ld(
@@ -249,5 +262,6 @@ rust_binary(
         "//crates/unkernel_host:unkernel_host_w2c_lib",
         "@crates//:anyhow",
         "@crates//:libc",
+        "@crates//:log",
     ],
 )

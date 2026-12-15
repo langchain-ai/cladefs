@@ -307,10 +307,10 @@ On Linux, a `Kind::Disk` cell shown as a regular file on the daemon's FUSE mount
 _Avoid_: FUSE mount alone, volume (Fxfs's), disk image alone (the cell's contents, whatever serves them)
 
 **9P export**:
-A `Kind::Disk` cell (live writable or read-only, or an immutable read-only version via a temporary ephemeral fork) the daemon exposes remotely over 9P2000.L (`Serve9p` / `Stop9p` / `List9pExports`, board 16073) through a sandboxed in-process `unkernel` Wasm/Linux VM (`v8_wasm` + `unkernel_host`, board 16258) sharing the daemon's DAX page cache, mounted by remote Linux hosts or Firecracker guests (`mount -t 9p`).
+A `Kind::Disk` cell (live writable or read-only, or an immutable read-only version via a temporary ephemeral fork) the daemon exposes remotely over 9P2000.L (`Serve9p` / `Stop9p` / `List9pExports`, board 16073) through a sandboxed `cladefs-unkernel-dax` helper process, an `unkernel` Wasm/Linux VM (`wasm2c`, `unkernel_host::W2cProcessVm`, boards 16258, 17372: seccomp-confined, no inherited environment, killed with it) sharing the daemon's DAX page cache, mounted by remote Linux hosts or Firecracker guests (`mount -t 9p`). One that fails (its helper exits, its guest stops answering) is torn down at once (board 17375).
 
 **NFS export**:
-A `Kind::Disk` cell (live writable or read-only, or an immutable read-only version via a temporary ephemeral fork) the daemon exposes remotely over NFSv4 (`ServeNfs` / `StopNfs` / `ListNfsExports`, board 16074) through a sandboxed in-process `unkernel` Wasm/Linux VM (`v8_wasm` + `unkernel_host`, board 16258) running Linux `knfsd` (`cladefs-nfsd`) and sharing the daemon's DAX page cache, mounted by remote Linux hosts (`mount -t nfs4`) or macOS hosts (`mount_nfs -o vers=4`).
+A `Kind::Disk` cell (live writable or read-only, or an immutable read-only version via a temporary ephemeral fork) the daemon exposes remotely over NFSv4 (`ServeNfs` / `StopNfs` / `ListNfsExports`, board 16074) through a sandboxed `cladefs-unkernel-dax` helper process, as a 9P export is, running Linux `knfsd` (`cladefs-nfsd`) and sharing the daemon's DAX page cache, mounted by remote Linux hosts (`mount -t nfs4`) or macOS hosts (`mount_nfs -o vers=4`).
 
 **Shared version**:
 A version other tenants' cells may fork.
@@ -611,6 +611,21 @@ _Avoid_: window alone, which is a **DAX window**
 
 **Nightly**:
 In historical measurements, the test host's A/B of main against the night before. The current **nightly suite** selects guest cases tagged `nightly` in [the registry](guest/tests/test_cases/src/lib.rs).
+
+**Perf nightly**:
+The bench host's measurement of main's DAX paths each night, on CI's nightly build, compared with
+the night before's, a metric worse past its **gate** filed as a task ([profiles/NIGHTLY.md](profiles/NIGHTLY.md),
+`scripts/perf_nightly.py`, hotbed schedule `perf-nightly`). Its records are **nights** in R2, not
+the repository.
+_Avoid_: nightly alone
+
+**Gate**:
+How much worse than the night before a perf nightly metric may get before it is a regression:
+twice the spread its **noise records** showed, 3% at least.
+
+**Noise record**:
+One of several records of one build measured back to back, from whose spread **gates** are set.
+_Avoid_: round, which is an A/B's
 
 **Cells per host** (a cell a host holds):
 The number of concurrent VMs on forks of a base that a single host can sustain within its resource and latency budgets. For current density cases, see [measurements](docs/testing.md#measurements).

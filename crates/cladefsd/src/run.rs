@@ -158,15 +158,6 @@ impl Runtime {
         #[cfg(madsim)]
         drop(tokio::spawn(future));
     }
-
-    /// Runs `work`, which blocks on the host's disk, off the runtime's workers, as long as it
-    /// takes.
-    pub(super) fn off_workers(&self, work: impl FnOnce() + Send + 'static) {
-        #[cfg(not(madsim))]
-        drop(self.handle.spawn_blocking(move || host_fs::may_block(work)));
-        #[cfg(madsim)]
-        drop(tokio::spawn(async move { host_fs::blocking_async(work).await }));
-    }
 }
 
 /// Runs `turn` now and every `period` after, until it says to stop (false), named `name`: on a
@@ -196,6 +187,36 @@ pub(super) fn every(
     Ok(())
 }
 
+/// Like [`every`], running an asynchronous turn function: on a dedicated supervised thread driven
+/// with `futures::executor::block_on` outside madsim, or directly awaited in a task on the
+/// simulation clock under madsim.
+pub(super) fn every_async<F>(
+    name: &'static str,
+    period: Duration,
+    wait: impl Fn(Duration) + Send + 'static,
+    mut turn: impl FnMut() -> F + Send + 'static,
+) -> std::io::Result<()>
+where
+    F: Future<Output = bool> + Send + 'static,
+{
+    #[cfg(not(madsim))]
+    thread(name, move || {
+        while futures::executor::block_on(turn()) {
+            wait(period);
+        }
+    })?;
+    #[cfg(madsim)]
+    {
+        let _ = (name, wait);
+        drop(tokio::spawn(async move {
+            while turn().await {
+                tokio::time::sleep(period).await;
+            }
+        }));
+    }
+    Ok(())
+}
+
 /// cladefs: runs `work`, a service of the daemon's that runs as long as it does, on a thread of its
 /// own named `name`, [`supervised`]: every service's thread is made here, or, made elsewhere, as
 /// the signal thread is, says so first (board 8501).
@@ -203,11 +224,20 @@ pub(super) fn thread(
     name: &'static str,
     work: impl FnOnce() + Send + 'static,
 ) -> std::io::Result<()> {
+    thread_joinable(name, work)?;
+    Ok(())
+}
+
+/// Like [`thread`], returning its [`std::thread::JoinHandle`] so scoped listeners (such as per-VM
+/// and per-export sockets) can wait for the supervised thread to exit on teardown.
+pub(super) fn thread_joinable(
+    name: &'static str,
+    work: impl FnOnce() + Send + 'static,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new().name(name.into()).spawn(move || {
         let _supervised = supervised(name);
         work()
-    })?;
-    Ok(())
+    })
 }
 
 /// cladefs: the calling thread doing the daemon's service `name`, a duty of the whole process's,
@@ -248,16 +278,15 @@ pub(super) async fn off_the_runtime<T: Send + 'static>(
     .await;
 }
 
-/// Runs `work`, which blocks on the host's disk, during a `Drop` cleanup: off the current Tokio
-/// runtime's workers if dropped inside one (outside madsim), or inline otherwise and under madsim
-/// (where the simulated disk is memory).
-pub(super) fn blocking_in_drop(work: impl FnOnce() + Send + 'static) {
+/// Runs async cleanup `future` during a `Drop`: spawns onto the active runtime (or runs inline via
+/// `futures::executor::block_on` outside a runtime on non-madsim).
+pub(super) fn async_in_drop(future: impl Future<Output = ()> + Send + 'static) {
     #[cfg(madsim)]
-    host_fs::may_block(work);
+    drop(tokio::spawn(future));
     #[cfg(not(madsim))]
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        drop(handle.spawn_blocking(move || host_fs::may_block(work)));
+        drop(handle.spawn(future));
     } else {
-        host_fs::may_block(work);
+        futures::executor::block_on(future);
     }
 }

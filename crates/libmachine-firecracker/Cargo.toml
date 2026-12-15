@@ -15,7 +15,7 @@ cladefs = { path = "../cladefs" }
 libc.workspace = true
 libmachine.workspace = true
 serde.workspace = true
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 sha2.workspace = true
 # A persist's private pages, sent to cladefsd's memory backend (board 15017).
 tempfile.workspace = true

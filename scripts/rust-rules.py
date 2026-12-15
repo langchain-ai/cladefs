@@ -324,22 +324,18 @@ def outside_the_seam(path, text):
                     "or say why it is outside the simulation (doc-24, TASK-685.3)")
 
 
-# The host's file system, other than through host_fs: std::fs, its extension traits, and what
-# `Path` asks the file system itself.
-OFF_HOST_FS = re.compile(r"\bstd::fs\b|\bstd::os::unix::fs::(FileExt|MetadataExt|OpenOptionsExt)\b|"
-                         r"\.(exists|canonicalize|try_exists)\(\)")
+# The host's file system, other than through host_fs: std::fs, tokio::fs, its extension traits,
+# and what `Path` asks the file system itself.
+OFF_HOST_FS = re.compile(
+    r"\b(?:std|tokio)::fs\b|\bstd::os::unix::fs::(FileExt|MetadataExt|OpenOptionsExt)\b|"
+    r"\.(exists|canonicalize|try_exists|symlink_metadata|read_link)\(\)"
+)
 # The files whose reading or writing of the host's file system is outside the simulation as a
-# whole (doc-24): the VM sockets and a VM process's client, procfs, a VM process's memory
-# backend (its userfaultfd, pagemap, pidfd and socket, none built under madsim), the image an import
-# reads, a file bucket, the tools; and those that are tests' alone. Mounted disks' ublk devices
-# (cladefsd/src/ublk.rs, none built under madsim either) say so at each use (hotbed review 500).
+# whole (doc-24): the image an import reads, a file bucket, CLI binaries, and test-only modules.
+# Daemon/core modules (VM sockets, procfs, cgroups, userfaultfd, memory backend, ublk) justify
+# each individual use with an `outside the simulation` comment instead of whole-file exemptions.
 OFF_HOST_FS_FILES = (
-    "/cladefsd/src/grants.rs", "/cladefsd/src/lib.rs",
-    "/cladefsd/src/memory_backend/", "/cladefs_wire/src/memory_backend.rs",
-    "/cladefs_wire/src/client.rs", "/cladefsd/src/governor.rs", "/cladefsd/src/process.rs", "/dax/uffd.rs",
-    "/import.rs", "/import/", "/storage/", "/bucket_cell/src/local.rs", "/bucket_cell/src/faults.rs",
-    "/src/bin/", "/testing.rs", "_faults.rs", "/bucket/lifecycle.rs", "/bucket/write_budgets.rs",
-    "/upload/encrypted.rs", "/memory_cell.rs",
+    "/import.rs", "/import/", "/bucket_cell/src/local.rs", "/src/bin/", "/testing.rs",
 )
 
 
@@ -370,20 +366,20 @@ def off_host_fs(path, text):
                     "(doc-24, TASK-685.4)")
 
 
-# Synchronous host_fs operations disallowed in modules already migrated to host_fs::aio
-# (Stage 2 ratchet): allows host_fs::aio, host_fs::blocking_async, host_fs::faults, types, etc.
+# Synchronous host_fs operations disallowed by default across all simulated crates (board 17174):
+# allows host_fs::aio, host_fs::blocking_async, host_fs::faults, metadata types, etc.
 SYNC_HOST_FS = re.compile(
-    r"\bhost_fs::(?:File\b|Flock\b|OpenOptions\b|read\b|read_to_string\b|write\b|metadata\b|"
-    r"symlink_metadata\b|exists\b|is_dir\b|is_file\b|read_dir\b|create_dir\b|"
-    r"create_dir_all\b|create_dir_all_durably\b|remove_file\b|remove_dir\b|"
-    r"remove_dir_all\b|rename\b|hard_link\b|copy\b|canonicalize\b|sync_dir\b|"
+    r"\bhost_fs::(?:File\b|FileExt\b|Flock\b|OpenOptions\b|DirEntry\b|ReadDir\b|"
+    r"read\b|read_to_string\b|write\b|metadata\b|symlink_metadata\b|exists\b|is_dir\b|is_file\b|"
+    r"read_dir\b|create_dir\b|create_dir_all\b|create_dir_all_durably\b|remove_file\b|remove_dir\b|"
+    r"remove_dir_all\b|rename\b|hard_link\b|copy\b|canonicalize\b|sync_dir\b|sync_with\b|"
     r"punch_hole\b|data_ranges\b|allocated\b|blocking\b|may_block\b)"
 )
 USE_STMT_START = re.compile(r"\b(?:pub(?:\([^)]*\))?\s+)?use\s+")
 HOST_FS_PREFIX = re.compile(r"^(?:::)?host_fs\b")
 # Items from `host_fs::` that are async or pure metadata/type definitions and may be imported
-# freely in modules migrated to `host_fs::aio`. Everything else (`File`, `Flock`, `read`, `self`,
-# `*`, module aliases, etc.) is rejected so grouped/aliased imports cannot bypass the ratchet.
+# freely in simulated crates. Everything else (`File`, `Flock`, `read`, `self`, `*`, module
+# aliases, etc.) is rejected so grouped/aliased imports cannot bypass the deny-by-default ratchet.
 ASYNC_HOST_FS_ALLOWED_IMPORTS = frozenset({
     "aio",
     "blocking_async",
@@ -396,9 +392,38 @@ ASYNC_HOST_FS_ALLOWED_IMPORTS = frozenset({
     "Permissions",
     "PermissionsExt",
 })
-# Modules fully migrated to per-syscall `host_fs::aio`; grows as each Stage 2 subsystem lands.
-ASYNC_HOST_FS_FILES = (
-    "/cladefs_core/src/ephemeral_host.rs",
+# Shrink-only allowlist of legacy files in simulated crates not yet migrated from synchronous
+# `host_fs::*` to per-syscall `host_fs::aio` (board 17174). Every other file in `simulated_crates()`
+# — including any newly added file — is denied synchronous `host_fs` by default. Never add files
+# here (guarded by `scripts/test-weakening.py`); remove entries as each legacy file migrates.
+SYNC_HOST_FS_LEGACY_FILES = (
+    "/bucket_cell/src/direct.rs",
+    "/bucket_cell/src/gcs/mod.rs",
+    "/bucket_cell/src/gcs/write.rs",
+    "/bucket_cell/src/host_disk.rs",
+    "/bucket_cell/src/local.rs",
+    "/bucket_cell/src/object_bucket.rs",
+    "/cladefs_config/src/lib.rs",
+    "/cladefs_core/src/bucket/lifecycle.rs",
+    "/cladefs_core/src/cell_dir.rs",
+    "/cladefs_core/src/host_cell.rs",
+    "/cladefs_core/src/open_cell/opening.rs",
+    "/cladefs_fs/src/import.rs",
+    "/cladefs_fs/src/import/disk.rs",
+    "/cladefs_wire/src/memory_cell.rs",
+    "/cladefsd/src/boot.rs",
+    "/cladefsd/src/daemon.rs",
+    "/cladefsd/src/disks.rs",
+    "/cladefsd/src/run.rs",
+    "/cladefsd/src/server.rs",
+    "/cladefsd/src/telemetry.rs",
+    "/cladefsd/src/versions.rs",
+    "/local_cell/src/deferral.rs",
+    "/local_cell/src/dir.rs",
+    "/local_cell/src/footprint.rs",
+    "/local_cell/src/host.rs",
+    "/local_cell/src/pages.rs",
+    "/local_cell/src/pool.rs",
 )
 
 
@@ -474,12 +499,17 @@ def _bad_host_fs_imports(use_stmt):
 
 
 def async_host_fs(path, text):
-    """Synchronous `host_fs::*` disk calls or imports in modules already migrated to `host_fs::aio`:
-    each syscall must go through `host_fs::aio` so MadSim can simulate per-syscall latency,
-    task interleavings, and mid-protocol crashes. Add a justifying `sync host_fs:` comment
+    """Synchronous `host_fs::*` disk calls or imports in simulated crates: each syscall must go
+    through `host_fs::aio` so MadSim can simulate per-syscall latency, task interleavings, and
+    mid-protocol crashes (board 17174). Enforced by default across all `simulated_crates()` except
+    the shrink-only `SYNC_HOST_FS_LEGACY_FILES` allowlist; add a justifying `sync host_fs:` comment
     only when an individual call is genuinely synchronous (e.g., an unavoidable Drop path)."""
     posix = path.as_posix()
-    if not any(posix.endswith(suffix) for suffix in ASYNC_HOST_FS_FILES):
+    crate = re.search(r"crates/([^/]+)/src/", posix)
+    if crate is None or crate[1] == "host_fs" or crate[1] not in simulated_crates() \
+            or posix.endswith("/tests.rs") or "/tests/" in posix or posix.endswith("_tests.rs") \
+            or "/src/bin/" in posix or posix.endswith("/testing.rs") \
+            or any(posix.endswith(suffix) for suffix in SYNC_HOST_FS_LEGACY_FILES):
         return
     lines = text.splitlines()
     pending_use = None  # (start_line, chunks)
@@ -730,13 +760,39 @@ def simulated_crates():
         generated = (Path(os.environ["TEST_SRCDIR"]) / os.environ["TEST_WORKSPACE"]
                      / "scripts/tests/madsim_libraries")
         labels = generated.read_text()
+        crates = set(re.findall(r"^@{0,2}//crates/([^:/]+):", labels, re.MULTILINE))
     else:
-        labels = subprocess.check_output([
-            "bazel", "query", "--noimplicit_deps",
-            'filter("^//crates/", kind("rust_library|rust_proc_macro", '
-            'deps(//crates/cladefs:madsim_test)))',
-        ], cwd=ROOT, text=True)
-    crates = set(re.findall(r"^@{0,2}//crates/([^:/]+):", labels, re.MULTILINE))
+        import xml.etree.ElementTree as ET
+        # Query only //crates/... and //tools/bazel/... instead of deps(madsim_test) so Bazel
+        # does not load 680+ external crate packages on a cold CI server; walk the same transitive
+        # rule-input closure in Python.
+        xml = subprocess.check_output([
+            "bazel", "query", "--noimplicit_deps", "--output=xml",
+            "//crates/... + //tools/bazel/...",
+        ], cwd=ROOT)
+        document = ET.fromstring(xml)
+        rules = {
+            rule.attrib["name"]: (
+                rule.attrib["class"],
+                {child.attrib["name"] for child in rule.findall("rule-input")},
+            )
+            for rule in document.findall("rule")
+        }
+        seen, todo = set(), ["//crates/cladefs:madsim_test"]
+        while todo:
+            label = todo.pop()
+            if label in seen:
+                continue
+            seen.add(label)
+            if label in rules:
+                todo.extend(rules[label][1])
+        crates = set()
+        for label in seen:
+            entry = rules.get(label)
+            if entry and entry[0] in ("rust_library", "rust_proc_macro"):
+                match = re.match(r"^@{0,2}//crates/([^:/]+):", label)
+                if match:
+                    crates.add(match.group(1))
     if "cladefsd" not in crates:
         raise ValueError("madsim_test no longer links the daemon")
     return crates

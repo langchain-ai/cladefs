@@ -18,7 +18,7 @@ import re
 import sys
 from pathlib import Path
 
-CURRENT_SCHEMA_VERSION = 1
+CURRENT_SCHEMA_VERSION = 2
 
 ROOT = Path(__file__).resolve().parent.parent
 PROFILES_DIR = ROOT / "profiles"
@@ -83,7 +83,7 @@ CASE_REQUIRED = {"suite", "name", "metrics"}
 CASE_ALLOWED = CASE_REQUIRED | {"parameters", "breakdown", "hotspots"}
 
 METRIC_REQUIRED = {"name", "value", "unit", "direction"}
-METRIC_ALLOWED = METRIC_REQUIRED
+METRIC_ALLOWED = METRIC_REQUIRED | {"samples"}
 
 BREAKDOWN_REQUIRED = {"phase", "mean_us"}
 BREAKDOWN_ALLOWED = BREAKDOWN_REQUIRED | {"p50_us", "p99_us", "share_pct"}
@@ -260,6 +260,21 @@ def validate_record(data, expected_id=None, ctx="<record>"):
                         f"{mctx}.direction: expected one of {sorted(VALID_DIRECTIONS)}, "
                         f"got {metric.get('direction')!r}"
                     )
+                if "samples" in metric:
+                    samples = metric["samples"]
+                    if (
+                        not isinstance(samples, list)
+                        or len(samples) == 0
+                        or not all(_is_finite_number(v) for v in samples)
+                    ):
+                        errors.append(f"{mctx}.samples: must be a non-empty list of finite numbers")
+                    elif _is_finite_number(metric.get("value")) and not (
+                        min(samples) <= metric["value"] <= max(samples)
+                    ):
+                        errors.append(
+                            f"{mctx}.value: {metric['value']!r} is outside its samples' range "
+                            f"[{min(samples)!r}, {max(samples)!r}]"
+                        )
 
         if "breakdown" in case:
             bd = case["breakdown"]
@@ -376,6 +391,15 @@ def load_run(profiles_dir, run_id_or_path):
     raise SystemExit(f"profile run not found: {run_id_or_path}")
 
 
+def spread_pct(metric):
+    """How far a metric's samples spread: their range as a share of its value, in percent; None
+    without two samples or with a value of 0."""
+    samples = metric.get("samples") or []
+    if len(samples) < 2 or metric["value"] == 0:
+        return None
+    return (max(samples) - min(samples)) / abs(metric["value"]) * 100.0
+
+
 def compare_runs(left, right, suite_filter=None):
     """Compare two validated runs by (suite, case.name, metric.name)."""
     warnings = []
@@ -425,6 +449,8 @@ def compare_runs(left, right, suite_filter=None):
                 "right": bv,
                 "delta_pct": pct,
                 "speedup": speedup,
+                "left_spread_pct": spread_pct(a),
+                "right_spread_pct": spread_pct(b),
             }
         )
     return {"left_id": left["id"], "right_id": right["id"], "warnings": warnings, "rows": rows}
@@ -447,17 +473,31 @@ def format_comparison_md(cmp):
         lines.append(f"> Warning: {w}")
     if cmp["warnings"]:
         lines.append("")
-    lines.append(
-        "| Suite | Case | Metric | Unit | Baseline | Candidate | Delta | Speedup |"
+    # Each side's spread, where its metrics have samples: how much of a delta is noise.
+    spreads = any(
+        r["left_spread_pct"] is not None or r["right_spread_pct"] is not None for r in cmp["rows"]
     )
-    lines.append("|---|---|---|---|---:|---:|---:|---:|")
+    header = "| Suite | Case | Metric | Unit | Baseline | Candidate | Delta | Speedup |"
+    rule = "|---|---|---|---|---:|---:|---:|---:|"
+    if spreads:
+        header += " Spread (base / cand) |"
+        rule += "---:|"
+    lines.append(header)
+    lines.append(rule)
+
+    def spread(v):
+        return f"{v:.1f}%" if v is not None else "–"
+
     for r in cmp["rows"]:
         pct = f"{r['delta_pct']:+.1f}%" if r["delta_pct"] is not None else "n/a"
         spd = f"{r['speedup']:.2f}x" if r["speedup"] is not None else "–"
-        lines.append(
+        line = (
             f"| {r['suite']} | {r['case']} | {r['metric']} | {r['unit']} "
             f"| {_fmt_num(r['left'])} | {_fmt_num(r['right'])} | {pct} | {spd} |"
         )
+        if spreads:
+            line += f" {spread(r['left_spread_pct'])} / {spread(r['right_spread_pct'])} |"
+        lines.append(line)
     return "\n".join(lines) + "\n"
 
 
@@ -507,7 +547,9 @@ def cmd_show(args):
     for case in run["cases"]:
         print(f"### {case['suite']} / {case['name']}")
         for m in case["metrics"]:
-            print(f"  - {m['name']}: {_fmt_num(m['value'])} {m['unit']} ({m['direction']})")
+            spread = spread_pct(m)
+            noise = f", spread {spread:.1f}% of {len(m['samples'])}" if spread is not None else ""
+            print(f"  - {m['name']}: {_fmt_num(m['value'])} {m['unit']} ({m['direction']}{noise})")
         if case.get("breakdown"):
             parts = ", ".join(
                 f"{p['phase']}={_fmt_num(p['mean_us'])}us"

@@ -61,7 +61,7 @@ jobs:
       - name: Install build tools
         uses: ./.github/actions/apt-install
         with:
-          packages: lld clang libclang-dev binutils libseccomp-dev ${{ matrix.extra_packages }}
+          packages: clang libclang-dev binutils libseccomp-dev ${{ matrix.extra_packages }}
       - name: Bazel
         uses: ./.github/actions/bazel
         with:
@@ -191,10 +191,6 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install lld for Bazel host links
-        uses: ./.github/actions/apt-install
-        with:
-          packages: lld
       - name: Bazel
         uses: ./.github/actions/bazel
         with:

@@ -640,10 +640,12 @@ fi
     [[ -z ${CLADEFSD_READ_TRACES:-} ]] || printf 'read_traces_dir = "%s"\n' "$CLADEFSD_READ_TRACES"
 } > "$cladefsd_toml"
 ${cladefsd_run[@]+"${cladefsd_run[@]}"} \
-env FAILPOINTS="${CLADEFS_FAILPOINTS:-}" ${cladefsd_wrap[@]+"${cladefsd_wrap[@]}"} "$cladefsd_bin" --config "$cladefsd_toml" \
+env FAILPOINTS="${CLADEFS_FAILPOINTS:-}" \
+    CLADEFSD_VERIFY_DAX_DIRTY="${CLADEFSD_VERIFY_DAX_DIRTY:-1}" \
+    ${cladefsd_wrap[@]+"${cladefsd_wrap[@]}"} "$cladefsd_bin" --config "$cladefsd_toml" \
     > "$results/$daemon_file.log" 2>&1 &
 daemon=$!
-trap 'cladefsd_peak; kill "$daemon" 2> /dev/null; cladefsd_stop; rm -r "$sockets"; [[ -z $bucket_dir ]] || rm -r "$bucket_dir"; [[ -z $cache_dir ]] || rm -r "$cache_dir"; rm -r "$disk_dir"' EXIT
+trap 'cladefsd_peak; [[ -z ${daemon:-} ]] || { kill "$daemon" 2> /dev/null; wait "$daemon" 2> /dev/null || true; }; cladefsd_stop; rm -r "$sockets"; [[ -z $bucket_dir ]] || rm -r "$bucket_dir"; [[ -z $cache_dir ]] || rm -r "$cache_dir"; rm -r "$disk_dir"' EXIT
 while [[ ! -S $socket || ! -S $control ]]; do
     if ! kill -0 "$daemon" 2> /dev/null; then
         echo "the extent daemon exited ($results/$daemon_file.log):" >&2
@@ -718,6 +720,14 @@ for (comm, call), count in sorted(seen.items()):
 ' > "$results/seccomp-log.txt"
     echo "seccomp: $(wc -l < "$results/seccomp-log.txt") thread and call pairs refused" >&2
 fi
+# cladefs: stop the extent daemon before scanning its log so any clean-detach diagnostics and
+# buffered stderr lines are flushed before the post-run log checks run.
+cladefsd_peak
+kill "$daemon" 2> /dev/null || true
+wait "$daemon" 2> /dev/null || true
+daemon=""
+cladefsd_stop
+cladefsd_scope=""
 # cladefs: the guest writes the DAX windows refused: the guest and the window disagreeing, which fails
 # the run (TASK-44.12). Not a kernel worker's, the VM processes' logs saying whose (TASK-150.16).
 firecracker_logs=()
@@ -726,6 +736,22 @@ if ! "$root/scripts/dax-refusals.py" "$results/$daemon_file.log" \
     ${firecracker_logs[@]+"${firecracker_logs[@]}"} \
     > "$results/unexplained-refusals.txt"; then
     echo "the DAX window refused a guest's writes: see $results/unexplained-refusals.txt" >&2
+    status=1
+fi
+# cladefs: untracked F_DISK guest DAX mutations or verification errors detected by cladefsd's
+# differential oracle (VerifyDiskDax or CLADEFSD_VERIFY_DAX_DIRTY=1 on clean detach): any mutation
+# in guest DAX RAM missing from committed BlockDevice state (or a failed scan) fails the run.
+dax_grep_rc=0
+grep -E "UNTRACKED DAX MUTATION|DAX VERIFY ERROR" "$results/$daemon_file.log" \
+    > "$results/untracked-dax-mutations.txt" || dax_grep_rc=$?
+if (( dax_grep_rc == 0 )); then
+    echo "cladefsd detected untracked guest DAX mutations or verification errors: see $results/untracked-dax-mutations.txt; the first:" >&2
+    sed -n 1p "$results/untracked-dax-mutations.txt" >&2
+    status=1
+elif (( dax_grep_rc == 1 )); then
+    rm "$results/untracked-dax-mutations.txt"
+else
+    echo "failed to scan $results/$daemon_file.log for DAX verification errors (grep exited $dax_grep_rc)" >&2
     status=1
 fi
 # cladefs: the bucket's requests that kept failing, as the daemon logged them (TASK-314): each is

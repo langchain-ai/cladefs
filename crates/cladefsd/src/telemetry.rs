@@ -116,10 +116,17 @@ fn uploads_line(daemon: &Daemon) -> String {
     format!("uploads: held={} max-held={} budget={}", memory.held, memory.max_held, memory.budget)
 }
 
-/// cladefs: what `daemon`'s part cache keeps, in bytes, and the most it may (TASK-406.1).
+/// cladefs: what `daemon`'s part cache keeps, in bytes, and the most it may (TASK-406.1); and the
+/// bytes it wrote to its disks, which `scripts/budgets.py` allows the daemon's kernel to have
+/// written for it (board 17485).
 fn cache_line(daemon: &Daemon) -> String {
     match crate::storage::opened_cache(daemon) {
-        Some(cache) => format!("cache: bytes={} capacity={}", cache.bytes(), cache.capacity()),
+        Some(cache) => format!(
+            "cache: bytes={} capacity={} written={}",
+            cache.bytes(),
+            cache.capacity(),
+            cache.written()
+        ),
         None => "cache: none".to_owned(),
     }
 }

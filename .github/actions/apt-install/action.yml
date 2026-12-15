@@ -16,7 +16,9 @@
 # timing out after 20 s each, a minute or more a file before it reached kernel.org's, and an
 # install of a few dozen packages took most of an hour.
 # An index no mirror serves fails the update itself (APT::Update::Error-Mode=any), not an install
-# from indices stale or absent after it. What it runs: apt-install.sh, beside it.
+# from indices stale or absent after it. So apt reads Ubuntu's sources alone, never the image's
+# third-party ones (packages.microsoft.com's 403 failed every Nightly's sim-coverage; board 17457).
+# What it runs: apt-install.sh, beside it.
 name: apt install
 description: Install Ubuntu's packages, from mirrors outside ubuntu.com when its names don't resolve
 

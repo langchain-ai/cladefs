@@ -2193,7 +2193,7 @@ async fn read_manifests(cas: &Cas, prefix: &str, known: &mut Known) -> Result<us
                                 let mut manifest_ok = true;
                                 for Listed { key: pack_key, table } in listed {
                                     let fp = table_fingerprint(&table);
-                                    cas.mark_up_manifested(&pack_key, &table);
+                                    cas.mark_up_manifested(&pack_key, &table).await;
                                     let known_conflict = cas.is_conflict_quarantined(&pack_key)
                                         || matches!(
                                             known.packs.peek(&pack_key).and_then(|kp| kp.table_fp()),
@@ -2821,7 +2821,7 @@ async fn reconcile_unverified_up(cas: &Cas) -> Result<(), String> {
                          state"
                     ));
                 }
-                cas.retire_recovered_up(&key, &pack, false);
+                cas.retire_recovered_up(&key, &pack, false).await;
                 continue;
             }
             Ok(StableTable::Corrupt { err, meta_hash }) => {
@@ -2836,7 +2836,7 @@ async fn reconcile_unverified_up(cas: &Cas) -> Result<(), String> {
                          state"
                     ));
                 }
-                cas.retire_recovered_up(&key, &pack, false);
+                cas.retire_recovered_up(&key, &pack, false).await;
                 continue;
             }
             Err(err) => {
@@ -2872,7 +2872,7 @@ async fn reconcile_unverified_up(cas: &Cas) -> Result<(), String> {
                         "reconciling recovered uploaded pack {key} superseded by newer pack state"
                     ));
                 }
-                cas.retire_recovered_up(&key, &pack, false);
+                cas.retire_recovered_up(&key, &pack, false).await;
                 continue;
             }
             log::info!(
