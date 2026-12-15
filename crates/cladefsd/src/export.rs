@@ -14,6 +14,11 @@
 //! window) with a minimal single-binary PID-1 initrd (`cladefs-9pd --init-xfs` or
 //! `cladefs-nfsd --init-xfs`) — zero V8, zero Node.js, zero BusyBox, and zero GPL-2.0 linkage
 //! into `cladefsd`.
+//!
+//! The helper runs sandboxed (board 17372; `unkernel_host::w2c`): no inherited environment,
+//! seccomp before its guest boots, and killed with this daemon. An export whose helper exits or
+//! whose guest stops answering fails, and is torn down at once, releasing its VM socket and
+//! version pin (board 17375), for the next `Serve*` to start afresh.
 
 use crate::{Daemon, cells};
 use cladefs_config::{Serve9pConfig, ServeNfsConfig};
@@ -103,6 +108,61 @@ pub(crate) struct Spec {
     pub vm_socket: Option<PathBuf>,
     pub tls_dir: Option<PathBuf>,
     pub max_connections: u32,
+    /// What the export calls once it fails by itself (see [`Reaper`]).
+    pub reaper: Reaper,
+}
+
+/// Tears an export down once it fails by itself (its helper exited, its guest stopped answering),
+/// which its backend calls as it finds the failure: the failed slot would otherwise stay, hidden
+/// from `List*Exports` but counted, holding its VM socket and version pin until the next
+/// `Serve*` of its key (board 17375).
+#[derive(Clone)]
+pub(crate) struct Reaper(Arc<dyn Fn() + Send + Sync>);
+
+impl Reaper {
+    /// Reaps `key`'s export of `daemon`, on the daemon's runtime, if it has failed by then.
+    fn of(daemon: &Arc<Daemon>, key: Key) -> Self {
+        let daemon = Arc::downgrade(daemon);
+        Self(Arc::new(move || {
+            // A daemon gone has torn its exports down already.
+            let Some(daemon) = daemon.upgrade() else {
+                return;
+            };
+            let work = Arc::clone(&daemon);
+            let cleanup = daemon.cleanup_work.track();
+            // Nobody awaits the reap; it logs its own failure.
+            drop(daemon.spawn(async move {
+                let _cleanup = cleanup;
+                reap(&work, key).await;
+            }));
+        }))
+    }
+
+    #[cfg_attr(madsim, allow(dead_code, reason = "no real unkernel runtime runs under madsim"))]
+    pub(crate) fn reap(&self) {
+        (self.0)()
+    }
+}
+
+/// Tears down `key`'s export if it has failed: what `Serve*` would before starting it again.
+async fn reap(daemon: &Arc<Daemon>, key: Key) {
+    let Some((slot, mut held)) = daemon.exports.hold(key, false).await else {
+        return;
+    };
+    // A `Serve*` that restarted the export first leaves a healthy one, which stays.
+    if let Some(errno) = held.as_ref().and_then(|a| a.export.failed()) {
+        log::warn!(
+            "cladefsd: export {:?} of {} (version {:x}) failed ({errno}): tearing it down",
+            key.2,
+            key.0,
+            key.1
+        );
+        // A failed export's teardown fails as its runtime did; its resources are released anyway.
+        if let Err(errno) = tear_down(daemon, &mut held, true).await {
+            log::warn!("cladefsd: tearing down failed export {key:?}: {errno}");
+        }
+    }
+    daemon.exports.forget(key, &slot, &held);
 }
 
 /// Runtime backend that launches and bridges exports (out-of-process `cladefs-unkernel-dax` or test double).
@@ -242,6 +302,12 @@ impl State {
                 return Some((slot, held));
             }
         }
+    }
+
+    /// Whether `key` has a slot, a failed export's included.
+    #[cfg(all(test, target_os = "linux", not(madsim)))]
+    pub(crate) fn holds(&self, key: Key) -> bool {
+        self.slots.lock().unwrap_or_else(PoisonError::into_inner).contains_key(&key)
     }
 
     fn is_slot(&self, key: Key, slot: &Slot) -> bool {
@@ -554,6 +620,7 @@ async fn start_now(
         vm_socket,
         tls_dir,
         max_connections,
+        reaper: Reaper::of(daemon, key),
     };
     let daemon_for_start = Arc::clone(daemon);
     let started = cells::blocking(move || backend.start(&daemon_for_start, spec)).await;
@@ -837,6 +904,18 @@ mod real {
             proc_cfg.memory_mib = u64::from(runtime.memory_mib.unwrap_or(256));
             let ready_sink = Arc::clone(&ready);
             proc_cfg.console_sink = Some(Arc::new(move |chunk| ready_sink.push(chunk)));
+            let helper_log = Mutex::new(HelperLog::new(Instant::now()));
+            let protocol = spec.key.2;
+            let cell = spec.key.0;
+            proc_cfg.diagnostics_sink = Some(Arc::new(move |chunk| {
+                let lines = helper_log
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(chunk, Instant::now());
+                for line in lines {
+                    log::warn!("cladefsd: {protocol:?} export helper of {cell}: {line}");
+                }
+            }));
 
             let vm = Arc::new(W2cProcessVm::boot_dax(proc_cfg).map_err(|err| {
                 log::error!("cladefsd: spawning cladefs-unkernel-dax for {}: {err:#}", spec.key.0);
@@ -864,6 +943,7 @@ mod real {
 
             let health_vm = Arc::clone(&vm);
             let protocol = spec.key.2;
+            let liveness = Mutex::new(Liveness::new(Instant::now()));
             let health_check: Arc<dyn Fn() -> Option<Errno> + Send + Sync> = Arc::new(move || {
                 if let Some(ex) = health_vm.exit_result() {
                     log::error!(
@@ -872,10 +952,17 @@ mod real {
                         ex.kind,
                         ex.reason
                     );
-                    Some(Errno::EIO)
-                } else {
-                    None
+                    return Some(Errno::EIO);
                 }
+                let mut liveness = liveness.lock().unwrap_or_else(PoisonError::into_inner);
+                let hung = liveness.hung(Instant::now(), || probe(&health_vm, guest_port));
+                hung.then(|| {
+                    log::error!(
+                        "cladefsd: unkernel {protocol:?} guest answered no probe for \
+                         {LIVENESS_GRACE:?}: taking it for hung"
+                    );
+                    Errno::ETIMEDOUT
+                })
             });
 
             let runtime = Box::new(SubprocessVmRuntime { vm: Arc::clone(&vm), shutdown_port });
@@ -890,7 +977,148 @@ mod real {
                 open_guest,
                 Some(health_check),
                 runtime,
+                spec.reaper,
             )
+        }
+    }
+
+    /// How often an export probes that its guest answers.
+    const LIVENESS_INTERVAL: Duration = Duration::from_secs(10);
+    /// How long a probe waits for the guest's answer.
+    const LIVENESS_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+    /// How long a guest may answer no probe before it is taken for hung: longer than a demand
+    /// fault waits out storage trouble, so that a guest stalled on storage either answers again
+    /// or gives up and exits first.
+    const LIVENESS_GRACE: Duration =
+        unkernel_host::dax::FAULT_RETRY_BUDGET.saturating_add(Duration::from_secs(30));
+
+    /// Opens a vsock connection to the guest's server port and closes it, on a thread of its own
+    /// so that a guest slow to answer stalls neither the accept loop nor a stop: whether it
+    /// connected is the answer. It holds the helper only while it connects.
+    fn probe(vm: &Arc<W2cProcessVm>, port: u32) -> std::sync::mpsc::Receiver<bool> {
+        let (answer, answered) = std::sync::mpsc::channel();
+        let vm = Arc::downgrade(vm);
+        // Real host probe thread of the real unkernel backend, outside the simulation. A probe
+        // that can't start answers nothing this round, as a hung guest wouldn't.
+        let _ = std::thread::Builder::new().name("export-liveness".into()).spawn(move || {
+            let connected = vm
+                .upgrade()
+                .is_some_and(|vm| vm.connect_vsock(port, LIVENESS_PROBE_TIMEOUT).is_ok());
+            // The export may have gone, and its liveness with it.
+            let _ = answer.send(connected);
+        });
+        answered
+    }
+
+    /// Whether an export's guest still answers (board 17372). Its helper alive is not enough: a
+    /// guest kernel looping in a crafted image's code burns a CPU and serves nothing, and only
+    /// this daemon's death would otherwise end it. A probe ([`probe`]) connects to the guest's
+    /// server port: the guest kernel answers the handshake itself, without the server's help, as
+    /// long as it runs.
+    struct Liveness {
+        probed: Instant,
+        answered: Instant,
+        /// The probe out, if one is: never two at once.
+        pending: Option<std::sync::mpsc::Receiver<bool>>,
+    }
+
+    impl Liveness {
+        fn new(now: Instant) -> Self {
+            Self { probed: now, answered: now, pending: None }
+        }
+
+        /// Takes in the answer of the probe out, if it came, starts one with `probe` once
+        /// [`LIVENESS_INTERVAL`] has passed since the last and none is out, and says whether the
+        /// guest has answered none for [`LIVENESS_GRACE`].
+        fn hung(
+            &mut self,
+            now: Instant,
+            probe: impl FnOnce() -> std::sync::mpsc::Receiver<bool>,
+        ) -> bool {
+            if let Some(pending) = &self.pending {
+                match pending.try_recv() {
+                    Ok(connected) => {
+                        if connected {
+                            self.answered = now;
+                        }
+                        self.pending = None;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => self.pending = None,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                }
+            }
+            if self.pending.is_none()
+                && now.saturating_duration_since(self.probed) >= LIVENESS_INTERVAL
+            {
+                self.probed = now;
+                self.pending = Some(probe());
+            }
+            now.saturating_duration_since(self.answered) >= LIVENESS_GRACE
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// A helper's lines come out whole however its chunks cut them, each cut to the cap, at
+        /// most the burst of them a window whatever floods in, the rest counted once a window
+        /// past; a line left unended logs nothing.
+        #[test]
+        fn a_helpers_log_is_whole_lines_capped_per_window() {
+            let start = Instant::now();
+            let mut log = HelperLog::new(start);
+            assert!(log.push(b"cladefs-unkernel-dax: WA", start).is_empty());
+            assert_eq!(
+                log.push(b"RN: waiting\npartial", start),
+                ["cladefs-unkernel-dax: WARN: waiting"]
+            );
+            let long = vec![b'x'; 3 * MAX_CONSOLE_TAIL];
+            let cut = log.push(&[&long[..], b"\n"].concat(), start);
+            assert_eq!(cut.len(), 1);
+            assert_eq!(cut[0].len(), MAX_CONSOLE_TAIL, "the partial line and the long one, cut");
+            let flood = b"spam\n".repeat(10_000);
+            let logged = log.push(&flood, start);
+            assert_eq!(logged.len() as u32, HELPER_LOG_BURST - 2);
+            let later = start + HELPER_LOG_WINDOW;
+            let dropped = 10_000 - (HELPER_LOG_BURST - 2) as usize;
+            assert_eq!(
+                log.push(b"after\n", later),
+                [format!("dropped {dropped} lines over the rate"), "after".to_owned()]
+            );
+        }
+
+        fn answer(connected: bool) -> std::sync::mpsc::Receiver<bool> {
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send(connected).unwrap();
+            rx
+        }
+
+        /// A probe starts once an interval and never while one is out; its answer counts once it
+        /// is in; a guest is hung exactly once the grace has passed since its last answer, a
+        /// probe still out included.
+        #[test]
+        fn a_guest_is_hung_only_after_the_grace_without_an_answer() {
+            let start = Instant::now();
+            let at = |secs: u64| start + Duration::from_secs(secs);
+            let mut liveness = Liveness::new(start);
+            assert!(!liveness.hung(at(1), || panic!("probed before the interval")));
+            let interval = LIVENESS_INTERVAL.as_secs();
+            let grace = LIVENESS_GRACE.as_secs();
+            let mut t = interval;
+            while t < grace {
+                assert!(!liveness.hung(at(t), || answer(false)), "hung at {t}s");
+                t += interval;
+            }
+            assert!(liveness.hung(at(t), || answer(false)), "not hung at {t}s");
+            // An answer counts once it is in, at the next check.
+            assert!(liveness.hung(at(t + interval), || answer(true)));
+            assert!(!liveness.hung(at(t + 2 * interval), || answer(false)));
+            // A probe that never answers is the only one out until it does.
+            let (_silent, out) = std::sync::mpsc::channel();
+            assert!(!liveness.hung(at(t + 3 * interval), || out));
+            assert!(!liveness.hung(at(t + 4 * interval), || panic!("probed while one is out")));
+            assert!(liveness.hung(at(t + 2 * interval + grace), || panic!("probed twice")));
         }
     }
 
@@ -908,6 +1136,58 @@ mod real {
     struct ConsoleReadyState {
         ready: bool,
         tail: String,
+    }
+
+    /// The most lines of a helper's own (its stderr: a demand fault waiting out storage, or
+    /// failing for good; its guest's trap) an export logs each [`HELPER_LOG_WINDOW`], the rest
+    /// counted: a compromised helper can't flood the daemon's log, which every tenant's share.
+    const HELPER_LOG_BURST: u32 = 20;
+    const HELPER_LOG_WINDOW: Duration = Duration::from_secs(60);
+
+    /// The helper's own lines to log, from its stderr, which has a pipe of its own: no guest
+    /// writes it, nor cuts into its lines (`W2cDaxProcessConfig::diagnostics_sink`).
+    struct HelperLog {
+        line: Vec<u8>,
+        window: Instant,
+        logged: u32,
+        dropped: u64,
+    }
+
+    impl HelperLog {
+        fn new(now: Instant) -> Self {
+            Self { line: Vec::new(), window: now, logged: 0, dropped: 0 }
+        }
+
+        /// Takes in `chunk` and returns what to log of the lines it ends: each line, cut to
+        /// [`MAX_CONSOLE_TAIL`] bytes, up to [`HELPER_LOG_BURST`] a window, and once a window
+        /// past one that dropped some, how many it dropped.
+        fn push(&mut self, chunk: &[u8], now: Instant) -> Vec<String> {
+            let mut out = Vec::new();
+            for &b in chunk {
+                if b != b'\n' {
+                    if self.line.len() < MAX_CONSOLE_TAIL {
+                        self.line.push(b);
+                    }
+                    continue;
+                }
+                if now.saturating_duration_since(self.window) >= HELPER_LOG_WINDOW {
+                    if self.dropped > 0 {
+                        out.push(format!("dropped {} lines over the rate", self.dropped));
+                    }
+                    self.window = now;
+                    self.logged = 0;
+                    self.dropped = 0;
+                }
+                if self.logged < HELPER_LOG_BURST {
+                    self.logged += 1;
+                    out.push(String::from_utf8_lossy(&self.line).trim_end().to_owned());
+                } else {
+                    self.dropped += 1;
+                }
+                self.line.clear();
+            }
+            out
+        }
     }
 
     struct ConsoleReadySignal {
@@ -1050,6 +1330,7 @@ mod real {
         open_guest: Arc<dyn Fn() -> std::io::Result<G> + Send + Sync>,
         health_check: Option<Arc<dyn Fn() -> Option<Errno> + Send + Sync>>,
         runtime: Box<dyn ExportRuntime>,
+        reaper: Reaper,
     ) -> Result<Box<dyn Export>, Errno> {
         let bound_addr = listener.local_addr().map_err(|err| errno_of(&err))?.to_string();
         let counters = Arc::new(Counters::default());
@@ -1063,6 +1344,7 @@ mod real {
             let admission = Arc::clone(&admission);
             let stop_flag = Arc::clone(&stop_flag);
             let failed_flag = Arc::clone(&failed);
+            let loop_reaper = reaper.clone();
             // Real host accept-loop thread for in-process unkernel TCP proxy, outside the simulation.
             match std::thread::Builder::new().name(format!("export-{proto_name}")).spawn(
                 move || {
@@ -1077,6 +1359,7 @@ mod real {
                         admission,
                         stop_flag,
                         failed_flag,
+                        loop_reaper,
                     );
                 },
             ) {
@@ -1100,6 +1383,7 @@ mod real {
             failed,
             accept_thread: Some(accept_thread),
             runtime: Mutex::new(Some(runtime)),
+            reaper,
         }))
     }
 
@@ -1113,6 +1397,9 @@ mod real {
         failed: Arc<AtomicI32>,
         accept_thread: Option<std::thread::JoinHandle<()>>,
         runtime: Mutex<Option<Box<dyn ExportRuntime>>>,
+        /// Called by whichever of the accept loop and [`Export::failed`] finds the failure
+        /// first: the accept loop stops once `failed()` has.
+        reaper: Reaper,
     }
 
     impl Export for LiveExport {
@@ -1143,6 +1430,9 @@ mod real {
             {
                 self.failed.store(errno.raw(), Ordering::Release);
                 self.stop_flag.store(true, Ordering::Release);
+                // The accept loop, stopping now, won't: a reap of a slot already torn down finds
+                // nothing to do.
+                self.reaper.reap();
                 return Some(errno);
             }
             None
@@ -1194,6 +1484,7 @@ mod real {
         admission: Arc<Mutex<Admission>>,
         stop_flag: Arc<AtomicBool>,
         failed: Arc<AtomicI32>,
+        reaper: Reaper,
     ) {
         let mut conns = Vec::new();
         let mut last_health = Instant::now();
@@ -1205,6 +1496,9 @@ mod real {
                 if let Some(errno) = check() {
                     failed.store(errno.raw(), Ordering::Release);
                     stop_flag.store(true, Ordering::Release);
+                    // Its slot goes now, not at the next `Serve*` (board 17375): the reap waits
+                    // for this thread, which `LiveExport::stop` joins, after the loop below.
+                    reaper.reap();
                     break;
                 }
             }
@@ -1790,6 +2084,7 @@ pub(crate) mod testing {
                 }),
                 None,
                 Box::new(Guest(self.0, self.1.clone())),
+                spec.reaper,
             )
         }
     }
@@ -1800,6 +2095,64 @@ pub(crate) mod testing {
         }
         fn shutdown(&mut self, _: bool) -> Result<(), Errno> {
             Ok(())
+        }
+    }
+
+    /// A backend of version exports that fail once `fail` is set, as an export's helper exiting
+    /// or its guest hanging does: through the live export's health check. It keeps what each
+    /// export held, for a test to see it released.
+    #[derive(Default)]
+    pub(crate) struct Failing {
+        pub fail: Arc<std::sync::atomic::AtomicBool>,
+        pub versions: Mutex<Vec<std::sync::Weak<cladefs_core::read_only::VersionReader>>>,
+        pub sockets: Mutex<Vec<std::path::PathBuf>>,
+    }
+
+    struct Failed(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Backend for Failing {
+        fn available(&self, _: Protocol) -> bool {
+            true
+        }
+
+        fn needs_vm_socket(&self) -> bool {
+            true
+        }
+
+        fn start(&self, _: &Arc<Daemon>, spec: Spec) -> Result<Box<dyn Export>, Errno> {
+            let version = spec.version.as_ref().expect("a version export");
+            self.versions.lock().unwrap().push(Arc::downgrade(version));
+            self.sockets.lock().unwrap().push(spec.vm_socket.clone().expect("its VM socket"));
+            let listener = std::net::TcpListener::bind(spec.listen_addr).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let fail = Arc::clone(&self.fail);
+            real::start_live_export(
+                listener,
+                "9p",
+                spec.read_only,
+                None,
+                u64::from(spec.max_connections),
+                real::HANDSHAKE_TIMEOUT,
+                Arc::new(|| -> std::io::Result<UnixStream> {
+                    Err(std::io::ErrorKind::ConnectionRefused.into())
+                }),
+                Some(Arc::new(move || {
+                    fail.load(std::sync::atomic::Ordering::Acquire).then_some(Errno::EIO)
+                })),
+                Box::new(Failed(Arc::clone(&self.fail))),
+                spec.reaper,
+            )
+        }
+    }
+
+    impl real::ExportRuntime for Failed {
+        fn check_failed(&self) -> Option<Errno> {
+            self.0.load(std::sync::atomic::Ordering::Acquire).then_some(Errno::EIO)
+        }
+
+        /// As a helper that exited: its teardown fails.
+        fn shutdown(&mut self, _: bool) -> Result<(), Errno> {
+            self.check_failed().map_or(Ok(()), Err)
         }
     }
 }

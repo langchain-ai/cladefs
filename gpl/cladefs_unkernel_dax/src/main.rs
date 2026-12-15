@@ -12,7 +12,7 @@
 //! required.
 //!
 //! Flags:
-//!   --vm-socket PATH --cell TENANT/ID | --disk-file PATH
+//!   --vm-socket PATH --cell TENANT/ID | --disk-fd FD
 //!   [--read-only]
 //!   [--mem MIB]
 //!   [--dax-private-mib MIB]
@@ -20,6 +20,14 @@
 //!   [--initrd-fd FD]
 //!   [--vsock-fd FD]
 //!   [--dax-read-fd FD]
+//!   [--no-sandbox]
+//!
+//! Its parent (`W2cProcessVm::boot_dax`) scrubs its environment and has it killed when the parent
+//! dies (board 17372). It connects to its VM socket itself, so that the daemon's peer is this
+//! process, whose slab mappings it waits out. Once its socket and descriptors are open and its
+//! signal handling is set, and before the guest boots, it confines every thread of itself with
+//! `unkernel_host::sandbox` (seccomp; `PR_SET_NO_NEW_PRIVS`), failing hard if it can't;
+//! `--no-sandbox` is for debugging only.
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
@@ -54,6 +62,28 @@ fn main() {
         }
     }
 
+    /// Warnings and errors (a demand fault waiting out storage, or failing for good) to stderr,
+    /// which the parent's console sink keeps: without it they would be dropped, and a guest that
+    /// traps on a failed fault would say nothing of why.
+    struct Stderr;
+
+    impl log::Log for Stderr {
+        fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+            metadata.level() <= log::Level::Warn
+        }
+
+        fn log(&self, record: &log::Record<'_>) {
+            if self.enabled(record.metadata()) {
+                eprintln!("cladefs-unkernel-dax: {}: {}", record.level(), record.args());
+            }
+        }
+
+        fn flush(&self) {}
+    }
+
+    // The process's one logger, outside the simulation.
+    static STDERR: Stderr = Stderr;
+
     fn take_inherited_fd(raw: RawFd, flag: &str) -> Result<OwnedFd> {
         ensure!(raw >= 3, "{flag} must be >= 3 (got {raw})");
         // SAFETY: `fcntl(F_GETFD)` safely validates that `raw` is an open descriptor.
@@ -65,6 +95,8 @@ fn main() {
     }
 
     fn run() -> Result<i32> {
+        log::set_logger(&STDERR).context("installing the stderr logger")?;
+        log::set_max_level(log::LevelFilter::Warn);
         // Ignore SIGPIPE so closed vsock/console/dax-read pipes return EPIPE cleanly instead of
         // aborting before dirty DAX pages commit.
         // SAFETY: Installing `SIG_IGN` for `SIGPIPE`.
@@ -74,7 +106,8 @@ fn main() {
 
         let mut vm_socket: Option<PathBuf> = None;
         let mut cell_str: Option<String> = None;
-        let mut disk_file: Option<PathBuf> = None;
+        let mut disk_fd: Option<RawFd> = None;
+        let mut sandbox = true;
         let mut read_only = false;
         let mut read_only_cell = false;
         let mut mem_mib: u64 = 256;
@@ -94,9 +127,12 @@ fn main() {
                 "--cell" => {
                     cell_str = Some(args.next().context("missing value for --cell")?);
                 }
-                "--disk-file" => {
-                    disk_file =
-                        Some(PathBuf::from(args.next().context("missing value for --disk-file")?));
+                "--disk-fd" => {
+                    let v = args.next().context("missing value for --disk-fd")?;
+                    disk_fd = Some(v.parse().with_context(|| format!("invalid --disk-fd {v:?}"))?);
+                }
+                "--no-sandbox" => {
+                    sandbox = false;
                 }
                 "--read-only" | "--ro" => {
                     read_only = true;
@@ -136,9 +172,27 @@ fn main() {
         }
 
         ensure!(
-            vm_socket.is_some() != disk_file.is_some(),
-            "must specify exactly one of --vm-socket or --disk-file"
+            vm_socket.is_some() != disk_fd.is_some(),
+            "must specify exactly one of --vm-socket or --disk-fd"
         );
+
+        // Install self-pipe SIGTERM/SIGINT handler so parent `W2cProcessVm::stop()` triggers clean
+        // `vm.stop()` -> `close_all(commit_dirty = true)` before exiting.
+        let mut pipe_fds = [-1i32; 2];
+        // SAFETY: `pipe_fds` is a valid 2-element `c_int` array.
+        if unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
+            bail!("pipe2 failed: {}", std::io::Error::last_os_error());
+        }
+        // SAFETY: Both descriptors were just created by `pipe2` and are owned here alone.
+        let sig_rd = unsafe { OwnedFd::from_raw_fd(pipe_fds[0]) };
+        // SAFETY: As above.
+        let sig_wr = unsafe { OwnedFd::from_raw_fd(pipe_fds[1]) };
+        STOP_PIPE_WR.store(sig_wr.as_raw_fd(), Ordering::Release);
+        // SAFETY: Installing async-signal-safe `on_term_signal` handler.
+        unsafe {
+            libc::signal(libc::SIGTERM, on_term_signal as *const () as libc::sighandler_t);
+            libc::signal(libc::SIGINT, on_term_signal as *const () as libc::sighandler_t);
+        }
 
         let initrd_bytes = if let Some(fd_num) = initrd_fd {
             let owned = take_inherited_fd(fd_num, "--initrd-fd")?;
@@ -162,6 +216,7 @@ fn main() {
         };
 
         let mut dax_read_thread = None;
+        let mut stop_faults = None;
         let dax_dev: Box<dyn DaxDevice> = if let Some(sock_path) = vm_socket {
             let cell_text = cell_str.context("--cell TENANT/ID is required with --vm-socket")?;
             let cell: CellId = cell_text
@@ -171,6 +226,7 @@ fn main() {
                 .with_context(|| format!("opening cell {cell} on {}", sock_path.display()))?;
             disk.set_read_only_cell(read_only_cell);
             disk.set_max_private_bytes(dax_private_mib.saturating_mul(1024 * 1024));
+            stop_faults = Some(disk.fault_stopper());
             if let Some(read_fd) = dax_read_owned {
                 let reader = disk.host_reader();
                 let h = std::thread::Builder::new()
@@ -181,27 +237,19 @@ fn main() {
             }
             Box::new(disk)
         } else {
-            let path = disk_file.expect("checked above");
-            let data = std::fs::read(&path)
-                .with_context(|| format!("reading --disk-file {}", path.display()))?;
+            let fd_num = disk_fd.expect("checked above");
+            let mut file = std::fs::File::from(take_inherited_fd(fd_num, "--disk-fd")?);
+            let mut data = Vec::new();
+            file.read_to_end(&mut data).context("reading --disk-fd")?;
             let len = data.len() as u64;
             Box::new(MemoryDaxDisk::new(len, Some(data), read_only))
         };
 
-        // Install self-pipe SIGTERM/SIGINT handler so parent `W2cProcessVm::stop()` triggers clean
-        // `vm.stop()` -> `close_all(commit_dirty = true)` before exiting.
-        let mut pipe_fds = [-1i32; 2];
-        // SAFETY: `pipe_fds` is a valid 2-element `c_int` array.
-        if unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
-            bail!("pipe2 failed: {}", std::io::Error::last_os_error());
-        }
-        let sig_rd = unsafe { OwnedFd::from_raw_fd(pipe_fds[0]) };
-        let sig_wr = unsafe { OwnedFd::from_raw_fd(pipe_fds[1]) };
-        STOP_PIPE_WR.store(sig_wr.as_raw_fd(), Ordering::Release);
-        // SAFETY: Installing async-signal-safe `on_term_signal` handler.
-        unsafe {
-            libc::signal(libc::SIGTERM, on_term_signal as *const () as libc::sighandler_t);
-            libc::signal(libc::SIGINT, on_term_signal as *const () as libc::sighandler_t);
+        // Every file is open and every handler set: from here the guest's host touches only what
+        // it holds (`unkernel_host::sandbox`), on every thread, the IPC thread above included.
+        if sandbox {
+            unkernel_host::sandbox::confine_dax_helper()
+                .context("confining cladefs-unkernel-dax with seccomp")?;
         }
 
         let mut cfg = W2cLibConfig::new();
@@ -230,6 +278,13 @@ fn main() {
                         break;
                     }
                     if n > 0 && (pfd.revents & (libc::POLLIN | libc::POLLHUP)) != 0 {
+                        // A demand fault waiting out storage trouble gives up now, rather than
+                        // holding the guest past its parent's SIGKILL.
+                        if let Some(stop) = &stop_faults {
+                            stop.stop();
+                        }
+                        // `stop` reports only the exit the guest's thread already recorded,
+                        // which `vm.wait()` below returns.
                         let _ = vm_sig.stop();
                         break;
                     }

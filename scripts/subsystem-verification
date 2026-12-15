@@ -252,6 +252,8 @@ e2e //crates/sqlite_cladefs_ext:extension_test sqlite_cladefs_ext/tests/extensio
 crate unkernel_host production
 hostile //crates/unkernel_host:unkernel_host_test unkernel_host/src/w2c.rs framed_packet_reader_rejects_hostile_lengths_and_handles_fragmentation
   block.rs cpio.rs dax.rs dax/dirty.rs lib.rs shm.rs vsock.rs w2c.rs w2c_lib.rs wasi.rs
+hostile //crates/unkernel_host:unkernel_host_test unkernel_host/src/sandbox.rs helper_filter_refuses_escapes_and_allows_the_guests_host
+  sandbox.rs
 
 crate virtio_extent production
 hostile //crates/virtio_extent:virtio_extent_test virtio_extent/src/persist.rs versions_outside_the_range_and_malformed_bytes_are_refused

@@ -12,6 +12,13 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
+/// How long a DAX demand fault waits out transient storage trouble (the daemon answering `EIO`,
+/// `EAGAIN`, `ENOMEM`, `ENOSPC`, ...) before it gives up and its guest traps (board 17375): a
+/// moment of trouble stalls the guest's access, as a slow disk would, and breaks nothing. An
+/// export's liveness probe waits longer (`cladefsd::export`), so that a guest waiting on storage
+/// is never taken for a hung one.
+pub const FAULT_RETRY_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Host demand-fault callback invoked by `wasm2c` (`WASM_RT_DAX`) on cold DAX accesses.
 pub type DaxFaultCb = Option<
     unsafe extern "C" fn(ctx: *mut c_void, dax_offset: u64, access_size: u32, is_write: bool),

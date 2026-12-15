@@ -1053,6 +1053,74 @@ fn named_reader_exports_share_one_cut_and_reject_new_opens() {
     }
 }
 
+/// Board 17375: an export that fails by itself (its helper exits, its guest stops answering) is
+/// torn down at once, with no `Serve*` or `Stop*` asked for: its slot goes, from the count as
+/// from `List*Exports`, and its VM socket and version pin are released. The next `Serve*` starts
+/// it afresh.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_export_releases_its_slot_socket_and_version() {
+    use crate::export::{self, Protocol, testing::Failing};
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+    host();
+    let daemon = crate::Daemon::process();
+    let dir = tempfile::tempdir().unwrap();
+    let root = host_fs::canonicalize(dir.path()).unwrap();
+    let cache = root.join("cache");
+    host_fs::create_dir_all(&cache).unwrap();
+    daemon.configure_part_cache(&[cache], crate::storage::DEFAULT_PART_CACHE_BYTES).unwrap();
+    let path = root.join("image");
+    let (client, served) = connect(&path, 1 << 24);
+    let cell = cladefs_core::CellId { tenant: 0, id: client.cell() };
+    drop(client);
+    served.join().unwrap();
+    let backend = Arc::new(Failing::default());
+    daemon.exports.use_backend(backend.clone());
+    control(async {
+        let version = crate::cells::make_version(daemon, path.clone(), None).await.unwrap();
+        let key = (cell, version, Protocol::NineP);
+        let listen = || Some("127.0.0.1:0".to_owned());
+        let listed = || export::list(daemon, Protocol::NineP).iter().any(|e| e.key == key);
+        let gone = |path: std::path::PathBuf| async move {
+            !host_fs::blocking_async(move || host_fs::exists(&path)).await.unwrap()
+        };
+        // Once found by the accept loop's health check alone, then by `List*Exports` first, which
+        // stops that loop before its next check: each must reap the slot itself.
+        for (round, list_first) in [false, true].into_iter().enumerate() {
+            backend.fail.store(false, Ordering::Release);
+            export::serve(daemon, key, true, listen()).await.unwrap();
+            assert!(listed() && daemon.exports.holds(key));
+            backend.fail.store(true, Ordering::Release);
+            if list_first {
+                assert!(!listed());
+            }
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                while daemon.exports.holds(key) {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("round {round}: the failed export's slot is not reaped"));
+            assert!(!listed());
+            let socket = backend.sockets.lock().unwrap()[round].clone();
+            assert!(gone(socket.clone()).await, "{} left behind", socket.display());
+            assert!(
+                gone(socket.parent().unwrap().into()).await,
+                "its runtime directory left behind"
+            );
+            let version = backend.versions.lock().unwrap()[round].clone();
+            assert!(version.upgrade().is_none(), "round {round}: version still pinned");
+        }
+
+        backend.fail.store(false, Ordering::Release);
+        export::serve(daemon, key, true, listen()).await.unwrap();
+        assert!(listed());
+        export::stop(daemon, key, false).await.unwrap();
+        assert!(!daemon.exports.holds(key));
+    });
+}
+
 #[test]
 fn named_reader_rechecks_sharing_on_a_live_slot() {
     use crate::cells;

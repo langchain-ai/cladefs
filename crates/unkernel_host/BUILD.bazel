@@ -68,6 +68,25 @@ rust_test(
     ],
 )
 
+# Board 17372: the real `cladefs-unkernel-dax`, spawned as `cladefsd` spawns it, runs confined
+# (seccomp, no new privileges, a scrubbed environment) and dies with its parent. Builds the GPL-2.0
+# helper, so manual like the other guest e2e tests.
+rust_test(
+    name = "dax_helper_confinement_test",
+    srcs = ["tests/dax_helper_confinement.rs"],
+    args = ["--test-threads=1"],
+    data = ["//gpl:cladefs-unkernel-dax"],
+    edition = "2024",
+    env = {"CLADEFS_UNKERNEL_DAX": "$(rootpath //gpl:cladefs-unkernel-dax)"},
+    link_deps = LINUX_LLD_LINK_DEPS,
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:linux"],
+    deps = [
+        ":unkernel_host",
+        "@crates//:libc",
+    ],
+)
+
 cladefs_rust_fuzz_test(
     name = "unkernel_host_fuzz_test",
     srcs = ["tests/fuzz_unkernel_host.rs"],
