@@ -1833,29 +1833,13 @@ impl Vm {
                 }
             }
             debug_assert!(self.inflight_faults.is_empty() && self.deferred_cold_faults.is_empty());
-            if !peer_exited && verify_dax_dirty_enabled() {
-                match self.verify_disk_dax_scan_serving_faults(index, device, false) {
-                    Ok(Ok(_)) => {}
-                    Ok(Err(errno)) => {
-                        if self.peer.has_exited() {
-                            peer_exited = true;
-                            self.gone.store(true, Ordering::Release);
-                        } else {
-                            log::error!(
-                                "cladefsd: DAX VERIFY ERROR on detach of {device}: {errno:?}"
-                            );
-                        }
-                    }
-                    Err(err) => {
-                        if self.peer.has_exited() {
-                            peer_exited = true;
-                            self.gone.store(true, Ordering::Release);
-                        } else {
-                            log::error!("cladefsd: DAX VERIFY ERROR on detach of {device}: {err}");
-                        }
-                    }
-                }
-            }
+            // Nothing here reads the window's pages to judge them. A detach is the VM process
+            // hanging up its cell, which this can't tell apart: a paused VM's `release_cell` for a
+            // migration, whose window stays mapped, or its VMM tearing down, which unmaps or
+            // reuses the window as it likes, unordered with this detach (board 17613, where a
+            // verify here read a window its exiting VMM was unmapping). Only a VM held still by
+            // whoever asks is verified (`Change::VerifyDiskDax`, its harness pausing the VM: a
+            // migration's at its hand-over, before the release).
             if let (Some(disk_id), Some(worker)) = (disk_id, self.committer.as_ref()) {
                 worker.forget_disk(disk_id);
             }

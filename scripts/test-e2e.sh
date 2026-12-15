@@ -641,7 +641,6 @@ fi
 } > "$cladefsd_toml"
 ${cladefsd_run[@]+"${cladefsd_run[@]}"} \
 env FAILPOINTS="${CLADEFS_FAILPOINTS:-}" \
-    CLADEFSD_VERIFY_DAX_DIRTY="${CLADEFSD_VERIFY_DAX_DIRTY:-1}" \
     ${cladefsd_wrap[@]+"${cladefsd_wrap[@]}"} "$cladefsd_bin" --config "$cladefsd_toml" \
     > "$results/$daemon_file.log" 2>&1 &
 daemon=$!
@@ -720,8 +719,8 @@ for (comm, call), count in sorted(seen.items()):
 ' > "$results/seccomp-log.txt"
     echo "seccomp: $(wc -l < "$results/seccomp-log.txt") thread and call pairs refused" >&2
 fi
-# cladefs: stop the extent daemon before scanning its log so any clean-detach diagnostics and
-# buffered stderr lines are flushed before the post-run log checks run.
+# cladefs: stop the extent daemon before scanning its log so its buffered stderr lines are flushed
+# before the post-run log checks run.
 cladefsd_peak
 kill "$daemon" 2> /dev/null || true
 wait "$daemon" 2> /dev/null || true
@@ -739,7 +738,7 @@ if ! "$root/scripts/dax-refusals.py" "$results/$daemon_file.log" \
     status=1
 fi
 # cladefs: untracked F_DISK guest DAX mutations or verification errors detected by cladefsd's
-# differential oracle (VerifyDiskDax or CLADEFSD_VERIFY_DAX_DIRTY=1 on clean detach): any mutation
+# differential oracle (VerifyDiskDax, at a barrier its case holds the VM still for): any mutation
 # in guest DAX RAM missing from committed BlockDevice state (or a failed scan) fails the run.
 dax_grep_rc=0
 grep -E "UNTRACKED DAX MUTATION|DAX VERIFY ERROR" "$results/$daemon_file.log" \

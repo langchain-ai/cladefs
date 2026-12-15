@@ -22,14 +22,6 @@ pub(super) const MAX_DAX_VERIFY_SAMPLES: usize = 16;
 )]
 pub(super) const MAX_DAX_SAMPLE_BYTES: usize = 16;
 
-/// Whether automatic `F_DISK` DAX differential verification on clean detach is opted in via
-/// `CLADEFSD_VERIFY_DAX_DIRTY=1` (set by `scripts/test-e2e.sh`). It reports, as `VerifyDiskDax`
-/// does, stores a guest left in blocks it freed and never discarded (board 17482).
-#[cfg(target_os = "linux")]
-pub(super) fn verify_dax_dirty_enabled() -> bool {
-    std::env::var_os("CLADEFSD_VERIFY_DAX_DIRTY").is_some_and(|v| v == "1")
-}
-
 /// Formats `bytes` as lowercase space-less hex for `UNTRACKED DAX MUTATION` diagnostics.
 #[cfg_attr(
     not(target_os = "linux"),

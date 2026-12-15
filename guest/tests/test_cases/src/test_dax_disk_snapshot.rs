@@ -464,6 +464,8 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             );
 
             // Release disk cell; verify Resume & CreateSnapshot are refused while released.
+            let disk_src_id = cladefs::CellId { tenant: disk_src.0, id: disk_src.1 };
+            crate::dax_oracle::assert_handed_over(&src_sock, disk_src_id, "mig1-handover")?;
             src_fc.request(
                 "PATCH",
                 "/cladefs/disk",
@@ -517,6 +519,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                     "for_migration": true,
                 }),
             )?;
+            crate::dax_oracle::assert_handed_over(&src_sock, disk_src_id, "mig2-handover")?;
             src_fc.request(
                 "PATCH",
                 "/cladefs/disk",
