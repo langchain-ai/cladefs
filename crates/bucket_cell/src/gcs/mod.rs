@@ -11,6 +11,10 @@
 //! [`crate::object_bucket::ObjectBucket`] holds as it holds theirs, and it appends at an offset
 //! ([`Gcs::append`], doc-29).
 //!
+//! Its channel's tasks (the channel's worker, its connection's, each request body's) run on a
+//! runtime of its own ([`Io`]), which lives as long as it does: never on a caller's, which may end
+//! before the bucket does.
+//!
 //! What `object_store`'s HTTP client gives the other backends it gives too: a connection opened
 //! within [`Client::connect`], and a request that moves no message for [`Client::stall`] failed
 //! ([`Gcs::moving`]); the bucket's clock heard from its answers ([`Gcs::hear`]); OAuth credentials
@@ -121,15 +125,68 @@ struct Inner {
     routing: AsciiMetadataValue,
     /// That of its appendable writes, which say they are.
     routing_appendable: AsciiMetadataValue,
-    /// Where its calls go, and the channel they go over, opened by its first call: a channel's
-    /// worker is a task of the runtime that opens it, which a bucket's opening may be outside.
-    connecting: Endpoint,
-    channel: std::sync::OnceLock<Channel>,
+    /// The channel its calls go over, connected by its first call and again after a connection
+    /// is lost, by tasks of its runtime's.
+    channel: Channel,
+    /// Its runtime, held for as long as its channel is.
+    #[cfg(not(madsim))]
+    _io: Io,
     credentials: Option<object_store::gcp::GcpCredentialProvider>,
     layout: tokio::sync::OnceCell<Layout>,
     stall: Duration,
     clock: Arc<Served>,
     endpoint: String,
+}
+
+/// The runtime a [`Gcs`]'s channel runs on: its own, for as long as it lives. A channel's tasks
+/// are spawned on a runtime and die with it, the channel then refusing every call ("Service was
+/// not ready"), for good: on a caller's runtime they would die with whatever runtime made the
+/// bucket's first call, which may be one made for that call alone (board 17608: a format gates'
+/// load, on a runtime of a thread of its own, left every later call of the bucket failing).
+///
+/// Under madsim the simulated network's channel spawns no task: it needs none.
+#[cfg(not(madsim))]
+struct Io(Option<tokio::runtime::Runtime>);
+
+#[cfg(not(madsim))]
+impl Io {
+    /// Its threads: one for its connection's task, which moves every call's bytes, and one for
+    /// the tasks that feed requests' bodies to it, and resolve its endpoint's name.
+    const THREADS: usize = 2;
+
+    fn new() -> std::io::Result<(Self, Spawner)> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(Self::THREADS)
+            .max_blocking_threads(Self::THREADS)
+            .thread_name("cladefs-gcs")
+            .enable_all()
+            .build()?;
+        let spawner = Spawner(runtime.handle().clone());
+        Ok((Self(Some(runtime)), spawner))
+    }
+}
+
+#[cfg(not(madsim))]
+impl Drop for Io {
+    fn drop(&mut self) {
+        // Its bucket's last holder may let go of it in an async task, where a runtime may not
+        // wait for its threads: they stop by themselves.
+        if let Some(runtime) = self.0.take() {
+            runtime.shutdown_background();
+        }
+    }
+}
+
+/// What spawns a channel's tasks on [`Io`]'s runtime, whichever runtime asks.
+#[cfg(not(madsim))]
+#[derive(Clone)]
+struct Spawner(tokio::runtime::Handle);
+
+#[cfg(not(madsim))]
+impl<F: Future<Output = ()> + Send + 'static> hyper::rt::Executor<F> for Spawner {
+    fn execute(&self, task: F) {
+        drop(self.0.spawn(task)); // Detached: the channel hears of its end, not its handle.
+    }
 }
 
 impl std::fmt::Debug for Gcs {
@@ -145,7 +202,8 @@ impl std::fmt::Display for Gcs {
 }
 
 impl Gcs {
-    /// The bucket `config` names. Its connection opens with its first call.
+    /// The bucket `config` names. Its connection opens with its first call, on its own runtime
+    /// ([`Io`]).
     pub(crate) fn new(config: Config) -> object_store::Result<Self> {
         let Config { name, endpoint, credentials, layout, allow_http, client, clock } = config;
         let generic =
@@ -203,13 +261,19 @@ impl Gcs {
             AsciiMetadataValue::try_from(value.as_str())
                 .map_err(|err| generic(format!("{name}: {err}")))
         };
+        #[cfg(not(madsim))]
+        let (io, spawner) =
+            Io::new().map_err(|err| generic(format!("{name}: its runtime: {err}")))?;
+        #[cfg(not(madsim))]
+        let channel = channel.executor(spawner);
         let inner = Inner {
             routing: parse(routing.clone())?,
             routing_appendable: parse(format!("appendable=true&{routing}"))?,
             name,
             bucket,
-            connecting: channel,
-            channel: std::sync::OnceLock::new(),
+            channel: channel.connect_lazy(),
+            #[cfg(not(madsim))]
+            _io: io,
             credentials,
             layout: match layout {
                 Some(layout) => tokio::sync::OnceCell::new_with(Some(layout)),
@@ -224,8 +288,7 @@ impl Gcs {
 
     fn client(&self) -> StorageClient<Channel> {
         // Messages of up to a write's chunk, and a read's, with room for their fields.
-        let channel = self.inner.channel.get_or_init(|| self.inner.connecting.connect_lazy());
-        StorageClient::new(channel.clone())
+        StorageClient::new(self.inner.channel.clone())
             .max_decoding_message_size(MAX_WRITE_CHUNK * 2)
             .max_encoding_message_size(MAX_WRITE_CHUNK * 2)
     }

@@ -322,10 +322,12 @@ async fn read_object(
     let said = crc.clone();
     let bytes = verified(first.checksummed_data, path)?;
     let (stall, at) = (gcs.inner.stall, path.clone());
-    let rest = futures::stream::unfold(Some(messages), move |messages| {
+    // The bucket held as long as its read is: its runtime drives the read's stream (`super::Io`).
+    let held = Some((messages, gcs.inner.clone()));
+    let rest = futures::stream::unfold(held, move |held| {
         let (at, said) = (at.clone(), said.clone());
         async move {
-            let mut messages = messages?;
+            let (mut messages, bucket) = held?;
             let next = match tokio::time::timeout(stall, messages.message()).await {
                 Err(_) => Err(stalled(stall)),
                 Ok(Err(status)) => Err(failed(status, &at)),
@@ -335,7 +337,7 @@ async fn read_object(
                     verified(message.checksummed_data, &at)
                 }
             };
-            let more = next.is_ok().then_some(messages);
+            let more = next.is_ok().then_some((messages, bucket));
             Some((next, more))
         }
     })
