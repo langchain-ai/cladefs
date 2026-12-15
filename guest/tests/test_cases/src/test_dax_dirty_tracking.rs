@@ -19,9 +19,10 @@
 //!   `MAP_SHARED` tail -> `pwrite` at `0xf5c`).
 //! - XFS `FICLONE` reflink + `MAP_SHARED` CoW + `fallocate` punch-hole (XFS case).
 //!
-//! Each scenario ends with `fsync(fd)` + `sync()` + clean `umount()`, immediately triggering the
-//! host-side Untracked DAX Mutation Oracle while vCPUs are paused, followed by a cold reboot into a
-//! fresh reader VM that runs `xfs_repair -n` / `e2fsck -f -n` and verifies every file byte-for-byte.
+//! Each scenario ends with `fsync(fd)`, then settles the filesystem (`sync()`, `FITRIM`, clean
+//! `umount()`: `DaxOracleClient::verify_settled`), immediately triggering the host-side Untracked
+//! DAX Mutation Oracle while vCPUs are paused, followed by a cold reboot into a fresh reader VM that
+//! runs `xfs_repair -n` / `e2fsck -f -n` and verifies every file byte-for-byte.
 
 use macros::{guest, host};
 
@@ -146,7 +147,7 @@ RUN apk add --no-cache e2fsprogs xfsprogs xfsprogs-extra util-linux
 mod guest {
     use super::*;
     use crate::Test;
-    use crate::guest_dax::{DaxOracleClient, SharedMapping, is_dax};
+    use crate::guest_dax::{DaxOracleClient, SharedMapping, is_dax, trim};
     use nix::libc;
     use std::ffi::CString;
     use std::fs::{self, File, OpenOptions};
@@ -231,13 +232,6 @@ mod guest {
         assert_eq!(ret, 0, "mount {fstype:?} -o {opts}: {}", std::io::Error::last_os_error());
     }
 
-    fn umount_dax() {
-        let target = CString::new(MNT).unwrap();
-        // SAFETY: plain NUL-terminated C string alive for the call.
-        let ret = unsafe { libc::umount(target.as_ptr()) };
-        assert_eq!(ret, 0, "umount {MNT}: {}", std::io::Error::last_os_error());
-    }
-
     fn fallocate(file: &File, mode: libc::c_int, offset: usize, len: usize) {
         // SAFETY: valid fd and non-negative byte offset/length.
         let ret = unsafe { libc::fallocate(file.as_raw_fd(), mode, offset as i64, len as i64) };
@@ -313,16 +307,13 @@ mod guest {
         // Deliberately do NOT call `mapping.sync()` (msync) before drop!
     }
 
-    fn sync_umount_verify(
+    fn settle_verify(
         fs_kind: DirtyTrackFs,
         oracle: &mut DaxOracleClient,
         scenario: &str,
         remount: bool,
     ) {
-        // SAFETY: plain sync(2) to flush filesystem state before clean umount.
-        unsafe { libc::sync() };
-        umount_dax();
-        oracle.verify_clean(&format!("{}-{scenario}", fs_kind.tag()));
+        oracle.verify_settled(&format!("{}-{scenario}", fs_kind.tag()), &[MNT]);
         if remount {
             mount_dax(fs_kind);
         }
@@ -457,12 +448,15 @@ mod guest {
             let phys = first_extent_physical(&file);
             let mut mapping = SharedMapping::new(&file, 0, 8 * KIB);
             mapping.write(123, &[0xee]);
+            // Discarding free space leaves a block in use alone, so settling can't hide a store
+            // lost there.
+            trim(MNT).unwrap();
             oracle.expect_dirty("oracle-selftest", phys + 123, 0xee, 0x11);
             mapping.sync();
             drop(mapping);
             file.sync_all().unwrap();
             drop(file);
-            sync_umount_verify(fs_kind, &mut oracle, "oracle-selftest-after-sync", true);
+            settle_verify(fs_kind, &mut oracle, "oracle-selftest-after-sync", true);
         }
 
         // Non-2-MiB-aligned spacer so subsequent files start at unaligned physical disk offsets.
@@ -489,7 +483,7 @@ mod guest {
             mmap_write_no_msync(&file, len1, &pattern_bytes(grow, 0x12));
             file.sync_all().unwrap();
             drop(file);
-            sync_umount_verify(fs_kind, &mut oracle, "fallocate-grow", true);
+            settle_verify(fs_kind, &mut oracle, "fallocate-grow", true);
         }
 
         // 2. fallocate(FALLOC_FL_KEEP_SIZE) past EOF and overlapping dirty PMD region (no msync).
@@ -501,7 +495,7 @@ mod guest {
             fallocate(&file, FALLOC_FL_KEEP_SIZE, MIB, 2 * MIB);
             file.sync_all().unwrap();
             drop(file);
-            sync_umount_verify(fs_kind, &mut oracle, "fallocate-keep-size", true);
+            settle_verify(fs_kind, &mut oracle, "fallocate-keep-size", true);
         }
 
         // 3. fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE): sub-page, PMD-straddling, >2 MiB.
@@ -515,7 +509,7 @@ mod guest {
             fallocate(&file, mode, 3 * MIB, 2 * MIB + 4 * KIB);
             file.sync_all().unwrap();
             drop(file);
-            sync_umount_verify(fs_kind, &mut oracle, "fallocate-punch-hole", true);
+            settle_verify(fs_kind, &mut oracle, "fallocate-punch-hole", true);
         }
 
         // 4. fallocate(FALLOC_FL_ZERO_RANGE) with & without KEEP_SIZE (unaligned + PMD + extend).
@@ -533,7 +527,7 @@ mod guest {
             fallocate(&file, FALLOC_FL_ZERO_RANGE, 4 * MIB + 8 * KIB, 32 * KIB);
             file.sync_all().unwrap();
             drop(file);
-            sync_umount_verify(fs_kind, &mut oracle, "fallocate-zero-range", true);
+            settle_verify(fs_kind, &mut oracle, "fallocate-zero-range", true);
         }
 
         // 5. fallocate(FALLOC_FL_COLLAPSE_RANGE) crossing 2 MiB PMD boundary (no msync).
@@ -544,7 +538,7 @@ mod guest {
             fallocate(&file, FALLOC_FL_COLLAPSE_RANGE, MIB, MIB + 4 * KIB);
             file.sync_all().unwrap();
             drop(file);
-            sync_umount_verify(fs_kind, &mut oracle, "fallocate-collapse-range", true);
+            settle_verify(fs_kind, &mut oracle, "fallocate-collapse-range", true);
         }
 
         // 6. fallocate(FALLOC_FL_INSERT_RANGE) crossing 2 MiB PMD boundary (no msync).
@@ -555,7 +549,7 @@ mod guest {
             fallocate(&file, FALLOC_FL_INSERT_RANGE, MIB, MIB + 4 * KIB);
             file.sync_all().unwrap();
             drop(file);
-            sync_umount_verify(fs_kind, &mut oracle, "fallocate-insert-range", true);
+            settle_verify(fs_kind, &mut oracle, "fallocate-insert-range", true);
         }
 
         // 7. ftruncate shrink (unaligned tail page + PMD teardown) and regrow (no msync).
@@ -567,7 +561,7 @@ mod guest {
             file.set_len((3 * MIB + 4 * KIB) as u64).unwrap();
             file.sync_all().unwrap();
             drop(file);
-            sync_umount_verify(fs_kind, &mut oracle, "ftruncate-shrink-regrow", true);
+            settle_verify(fs_kind, &mut oracle, "ftruncate-shrink-regrow", true);
         }
 
         // 8. ftruncate grow from dirty MAP_SHARED file + tail pwrite (no msync).
@@ -579,7 +573,7 @@ mod guest {
             file.write_all_at(&pattern_bytes(4 * KIB, 0x82), (4 * MIB + 12 * KIB) as u64).unwrap();
             file.sync_all().unwrap();
             drop(file);
-            sync_umount_verify(fs_kind, &mut oracle, "ftruncate-grow-dirty", true);
+            settle_verify(fs_kind, &mut oracle, "ftruncate-grow-dirty", true);
         }
 
         // 9. drop_caches + unlinked-inode eviction (`dax_break_layout_final`).
@@ -594,13 +588,22 @@ mod guest {
             mmap_write_no_msync(&keep_file, 0, &pattern_bytes(keep_len, 0x91));
             drop(keep_file);
 
+            let evict_phys = first_extent_physical(&evict_file);
             mmap_write_no_msync(&evict_file, 0, &pattern_bytes(evict_len, 0x92));
             fs::remove_file(&evict_path).unwrap();
             drop(evict_file); // triggers evict() -> dax_break_layout_final()
 
             fs::write("/proc/sys/vm/drop_caches", "3\n").unwrap();
             OpenOptions::new().read(true).write(true).open(&keep_path).unwrap().sync_all().unwrap();
-            sync_umount_verify(fs_kind, &mut oracle, "drop-caches-eviction", true);
+            // The unlinked file's stores are dead, so its eviction drops them unflushed (0017
+            // flushes a linked inode's alone): never committed, they are still in the window
+            // over its freed blocks, until settling discards those (board 17482). A sync first
+            // commits every tracked page, so that only those stores differ and the oracle's first
+            // samples are theirs.
+            // SAFETY: a plain system call.
+            unsafe { libc::sync() };
+            oracle.expect_dirty("drop-caches-evict-unflushed", evict_phys, 0x92, 0x0f);
+            settle_verify(fs_kind, &mut oracle, "drop-caches-eviction", true);
         }
 
         // 10. Exact Go-linker pattern (board 17386 / #17419): fallocate -> PMD-fault
@@ -630,7 +633,7 @@ mod guest {
             file.write_all_at(&[0x5cu8; 83], 0xf5c).unwrap();
             file.sync_all().unwrap();
             drop(file);
-            sync_umount_verify(
+            settle_verify(
                 fs_kind,
                 &mut oracle,
                 "go-linker-repro",
@@ -653,7 +656,7 @@ mod guest {
             fallocate(&dst, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 2 * MIB - 4 * KIB, 8 * KIB);
             dst.sync_all().unwrap();
             drop(dst);
-            sync_umount_verify(fs_kind, &mut oracle, "xfs-reflink-cow-fallocate", false);
+            settle_verify(fs_kind, &mut oracle, "xfs-reflink-cow-fallocate", false);
         }
 
         oracle.finish();
@@ -673,9 +676,8 @@ mod guest {
             !Path::new(&format!("{MNT}/drop-caches-evict")).exists(),
             "unlinked drop-caches-evict must not reappear"
         );
-        umount_dax();
         let mut oracle = DaxOracleClient::connect(ORACLE_PORT);
-        oracle.verify_clean(&format!("{}-cold-read-umounted", fs_kind.tag()));
+        settle_verify(fs_kind, &mut oracle, "cold-read-umounted", false);
         oracle.finish();
         println!("OK {}", fs_kind.tag());
     }

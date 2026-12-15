@@ -244,8 +244,6 @@ mod guest {
     const FS_IOC_FIEMAP: libc::Ioctl = 0xc020_660b_u32 as libc::Ioctl;
     const FIEMAP_FLAG_SYNC: u32 = 1;
     const FIEMAP_EXTENT_LAST: u32 = 1;
-    /// `FITRIM`: `_IOWR('X', 121, struct fstrim_range)`.
-    const FITRIM: libc::Ioctl = 0xc018_5879_u32 as libc::Ioctl;
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
@@ -352,12 +350,8 @@ mod guest {
         fs::File::open(MNT).unwrap().sync_all().unwrap();
         // SAFETY: a plain system call.
         unsafe { libc::sync() };
-        let mnt = fs::File::open(MNT).unwrap();
-        let mut range = [0u64, u64::MAX, 0];
-        // SAFETY: FITRIM of a struct fstrim_range, alive for the call.
-        let ret = unsafe { libc::ioctl(mnt.as_raw_fd(), FITRIM, range.as_mut_ptr()) };
-        assert_eq!(ret, 0, "FITRIM: {}", std::io::Error::last_os_error());
-        assert!(range[1] > 0, "FITRIM trimmed nothing");
+        let trimmed = crate::guest_dax::trim(MNT).expect("FITRIM");
+        assert!(trimmed > 0, "FITRIM trimmed nothing");
         blocks
     }
 
@@ -441,9 +435,8 @@ mod guest {
                     if !xfs {
                         verify_ext4();
                     }
-                    umount();
                     let mut oracle = crate::guest_dax::DaxOracleClient::connect(ORACLE_PORT);
-                    oracle.verify_clean("dax-disk-read-umounted");
+                    oracle.verify_settled("dax-disk-read-umounted", &[MNT]);
                     oracle.finish();
                     println!("OK");
                 }

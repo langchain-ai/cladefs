@@ -492,6 +492,9 @@ type CladefsdClient interface {
 	// window via PAGEMAP_SCAN, reads live bytes via process_vm_readv, and compares them
 	// byte-for-byte against the committed BlockDevice state. Returns mismatch counts and exact disk
 	// offsets + byte samples for any untracked DAX mutation. Read-only on both VM and cell state.
+	// A block the guest's filesystem freed may hold stores it never had to flush (an unlinked
+	// file's), which the daemon can't tell from lost ones until the guest discards the block: a
+	// guest discards its free space (FITRIM) before asking, so that only blocks in use are checked.
 	// NOT_FOUND (ENOENT) if no live VM connection holds the cell; INVALID_ARGUMENT (EINVAL) if the
 	// cell is not attached as an F_DISK DAX window; FAILED_PRECONDITION (ENOTSUP) outside Linux.
 	VerifyDiskDax(ctx context.Context, in *VerifyDiskDaxRequest, opts ...grpc.CallOption) (*VerifyDiskDaxResponse, error)
@@ -1417,6 +1420,9 @@ type CladefsdServer interface {
 	// window via PAGEMAP_SCAN, reads live bytes via process_vm_readv, and compares them
 	// byte-for-byte against the committed BlockDevice state. Returns mismatch counts and exact disk
 	// offsets + byte samples for any untracked DAX mutation. Read-only on both VM and cell state.
+	// A block the guest's filesystem freed may hold stores it never had to flush (an unlinked
+	// file's), which the daemon can't tell from lost ones until the guest discards the block: a
+	// guest discards its free space (FITRIM) before asking, so that only blocks in use are checked.
 	// NOT_FOUND (ENOENT) if no live VM connection holds the cell; INVALID_ARGUMENT (EINVAL) if the
 	// cell is not attached as an F_DISK DAX window; FAILED_PRECONDITION (ENOTSUP) outside Linux.
 	VerifyDiskDax(context.Context, *VerifyDiskDaxRequest) (*VerifyDiskDaxResponse, error)

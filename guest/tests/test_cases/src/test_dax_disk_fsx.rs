@@ -483,8 +483,6 @@ mod guest {
     /// `FS_IOC_FIEMAP`: `_IOWR('f', 11, struct fiemap)`.
     const FS_IOC_FIEMAP: libc::Ioctl = 0xc020_660b_u32 as libc::Ioctl;
     const FIEMAP_FLAG_SYNC: u32 = 1;
-    /// `FITRIM`: `_IOWR('X', 121, struct fstrim_range)`.
-    const FITRIM: libc::Ioctl = 0xc018_5879_u32 as libc::Ioctl;
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
@@ -712,14 +710,6 @@ mod guest {
             libc::fallocate(file.as_raw_fd(), mode, off as libc::off_t, len as libc::off_t)
         };
         if ret == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
-    }
-
-    fn do_fitrim() -> std::io::Result<u64> {
-        let mnt = File::open(MNT)?;
-        let mut range = [0u64, u64::MAX, 0u64];
-        // SAFETY: `range` is a valid 3x u64 `struct fstrim_range` alive for the ioctl.
-        let ret = unsafe { libc::ioctl(mnt.as_raw_fd(), FITRIM, range.as_mut_ptr()) };
-        if ret == 0 { Ok(range[1]) } else { Err(std::io::Error::last_os_error()) }
     }
 
     /// Raw page-aligned `MAP_SHARED` window into `file` covering `[off..off + len)`.
@@ -1502,7 +1492,7 @@ mod guest {
                             drop(file);
 
                             // Run FITRIM periodically to exercise concurrent discard paths.
-                            if let Err(err) = do_fitrim() {
+                            if let Err(err) = crate::guest_dax::trim(MNT) {
                                 panic!("concurrent FITRIM failed: {err}");
                             }
                             trim_rounds += 1;

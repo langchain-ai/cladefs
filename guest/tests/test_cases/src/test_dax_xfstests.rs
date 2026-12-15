@@ -287,7 +287,7 @@ OK xfs
 mod guest {
     use super::*;
     use crate::Test;
-    use crate::guest_dax::{DaxOracleClient, is_dax};
+    use crate::guest_dax::{DaxOracleClient, is_dax, is_mount_point};
     use nix::libc;
     use std::ffi::CString;
     use std::fs;
@@ -359,23 +359,6 @@ mod guest {
             libc::mount(source.as_ptr(), target.as_ptr(), fstype.as_ptr(), 0, data.as_ptr().cast())
         };
         assert_eq!(ret, 0, "mount {dev} on {mnt} ({opts}): {}", std::io::Error::last_os_error());
-    }
-
-    fn try_umount(mnt: &str) {
-        let target = CString::new(mnt).unwrap();
-        // SAFETY: plain NUL-terminated C string alive for the call.
-        let ret = unsafe { libc::umount(target.as_ptr()) };
-        if ret != 0 {
-            let err = std::io::Error::last_os_error();
-            assert_eq!(err.raw_os_error(), Some(libc::EINVAL), "umount {mnt}: {err}");
-        }
-    }
-
-    fn umount_strict(mnt: &str) {
-        let target = CString::new(mnt).unwrap();
-        // SAFETY: plain NUL-terminated C string alive for the call.
-        let ret = unsafe { libc::umount(target.as_ptr()) };
-        assert_eq!(ret, 0, "umount {mnt}: {}", std::io::Error::last_os_error());
     }
 
     fn sha256_file(path: &str) -> (u64, String) {
@@ -484,13 +467,11 @@ mod guest {
             print_failed_logs(fstyp);
         }
 
-        // Sync and cleanly unmount both filesystems before invoking the host-side DAX oracle.
-        // SAFETY: plain sync(2).
-        unsafe { libc::sync() };
-        try_umount(SCRATCH_MNT);
-        try_umount(TEST_MNT);
-
-        oracle.verify_clean(&format!("{fstyp}-xfstests-dax"));
+        // Settle and cleanly unmount whichever filesystems `check` left mounted before invoking
+        // the host-side DAX oracle.
+        let mounted: Vec<&str> =
+            [SCRATCH_MNT, TEST_MNT].into_iter().filter(|mnt| is_mount_point(mnt)).collect();
+        oracle.verify_settled(&format!("{fstyp}-xfstests-dax"), &mounted);
         assert!(check_status.success(), "xfstests ./check on {fstyp} failed with {check_status}");
 
         // Phase 2: upstream `/xfstests/ltp/fsx` exercising >2 MiB PMD extents + all fallocate
@@ -538,10 +519,7 @@ mod guest {
             println!("FSX_SHA256 {name} {len} {hash}");
         }
 
-        // SAFETY: plain sync(2) before clean umount.
-        unsafe { libc::sync() };
-        umount_strict(SCRATCH_MNT);
-        oracle.verify_clean(&format!("{fstyp}-xfstests-fsx-pmd"));
+        oracle.verify_settled(&format!("{fstyp}-xfstests-fsx-pmd"), &[SCRATCH_MNT]);
         oracle.finish();
     }
 
@@ -557,10 +535,8 @@ mod guest {
             let (len, hash) = sha256_file(&path);
             println!("FSX_READ_SHA256 {name} {len} {hash}");
         }
-        umount_strict(SCRATCH_MNT);
-
         let mut oracle = DaxOracleClient::connect(ORACLE_PORT);
-        oracle.verify_clean(&format!("{}-xfstests-cold-read", fs_kind.tag()));
+        oracle.verify_settled(&format!("{}-xfstests-cold-read", fs_kind.tag()), &[SCRATCH_MNT]);
         oracle.finish();
         println!("OK {}", fs_kind.tag());
     }
