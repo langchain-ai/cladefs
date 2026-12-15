@@ -2312,7 +2312,6 @@ impl cells::CellWriter for Connection {
         Box::pin(Connection::resize(self, capacity))
     }
 
-    #[cfg(test)]
     fn connection(self: Arc<Self>) -> Option<Arc<Connection>> {
         Some(self)
     }

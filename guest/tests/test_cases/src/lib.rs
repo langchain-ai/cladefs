@@ -16,10 +16,14 @@ pub mod encrypted;
 mod crash_harness;
 mod test_dax_disk;
 use test_dax_disk::TestDaxDisk;
+mod test_dax_dirty_tracking;
+use test_dax_dirty_tracking::{DirtyTrackFs, TestDaxDirtyTracking};
 mod test_dax_disk_fsx;
 use test_dax_disk_fsx::TestDaxDiskFsx;
 mod test_dax_disk_go_link;
 use test_dax_disk_go_link::TestDaxDiskGoLinkRepro;
+mod test_dax_xfstests;
+use test_dax_xfstests::{TestDaxXfstests, XfstestsFs};
 mod test_dax_disk_import;
 use test_dax_disk_import::{DiskFsKind, TestDaxDiskImport};
 mod test_dax_disk_lmdb_crash;
@@ -47,6 +51,10 @@ mod measure;
 // What the guest's checks print as they fail.
 #[cfg(feature = "guest")]
 mod kernel_log;
+
+// Host-side Untracked DAX Mutation differential oracle for F_DISK tests.
+#[cfg(feature = "host")]
+pub mod dax_oracle;
 
 // Guest helpers shared by DAX disk tests (STATX_ATTR_DAX and host vsock coordination).
 #[cfg(feature = "guest")]
@@ -181,6 +189,26 @@ pub fn test_cases() -> Vec<TestCase> {
     // Register your test here, with the suites it is in (cladefs: TASK-160.29):
     vec![
         TestCase::new("dax-disk", &[Tag::E2e, Tag::Nightly], Box::new(TestDaxDisk::Ext4)),
+        TestCase::new(
+            "dax-disk-dirty-tracking-xfs",
+            &[Tag::E2e, Tag::Nightly],
+            Box::new(TestDaxDirtyTracking { fs: DirtyTrackFs::Xfs }),
+        ),
+        TestCase::new(
+            "dax-disk-dirty-tracking-ext4",
+            &[Tag::E2e, Tag::Nightly],
+            Box::new(TestDaxDirtyTracking { fs: DirtyTrackFs::Ext4 }),
+        ),
+        TestCase::new(
+            "dax-disk-xfstests-xfs",
+            &[Tag::Nightly],
+            Box::new(TestDaxXfstests { fs: XfstestsFs::Xfs }),
+        ),
+        TestCase::new(
+            "dax-disk-xfstests-ext4",
+            &[Tag::Nightly],
+            Box::new(TestDaxXfstests { fs: XfstestsFs::Ext4 }),
+        ),
         TestCase::new("dax-disk-sparse", &[Tag::E2e, Tag::Nightly], Box::new(TestDaxDisk::Sparse)),
         // Require x86 KVM with at least 44 guest physical address bits and 4 GiB guest RAM.
         TestCase::new("dax-disk-sparse-10t", &[Tag::Manual], Box::new(TestDaxDisk::LargeSparse)),

@@ -383,7 +383,6 @@ impl CellWriter for EmbeddedCell {
         })
     }
 
-    #[cfg(test)]
     fn connection(self: Arc<Self>) -> Option<Arc<crate::server::Connection>> {
         None
     }

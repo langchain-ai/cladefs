@@ -143,3 +143,49 @@ impl Drop for SharedMapping {
         assert_eq!(rc, 0, "munmap: {}", std::io::Error::last_os_error());
     }
 }
+
+/// Guest client for the host-side Untracked DAX Mutation Oracle (`dax_oracle.rs`).
+pub struct DaxOracleClient {
+    conn: fs::File,
+}
+
+impl DaxOracleClient {
+    /// Connects to the host-side DAX oracle listener on AF_VSOCK port `port`.
+    pub fn connect(port: u32) -> Self {
+        let conn = crate::reconnect::exchange(|| try_vsock_connect(port), |f| f.try_clone())
+            .expect("connecting to host DAX oracle");
+        Self { conn }
+    }
+
+    /// Triggers a host-side differential verification barrier (`VerifyDiskDax`) after a clean
+    /// `sync` + `umount`, panicking immediately if the host reports an untracked DAX mutation.
+    pub fn verify_clean(&mut self, label: &str) {
+        self.send_and_expect_ok(&format!("verify {label}"));
+    }
+
+    /// Negative self-test barrier: asks the host oracle to confirm it detects a deliberate
+    /// unsynced `MAP_SHARED` mutation at `disk_offset`.
+    pub fn expect_dirty(&mut self, label: &str, disk_offset: u64, live: u8, committed: u8) {
+        self.send_and_expect_ok(&format!(
+            "expect-dirty {label} {disk_offset:#x} {live:#04x} {committed:#04x}"
+        ));
+    }
+
+    /// Cleanly terminates the oracle session before VM shutdown.
+    pub fn finish(mut self) {
+        self.send_and_expect_ok("done");
+    }
+
+    fn send_and_expect_ok(&mut self, cmd: &str) {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        writeln!(self.conn, "{cmd}").expect("writing DAX oracle barrier");
+        self.conn.flush().expect("flushing DAX oracle barrier");
+        let mut reply = String::new();
+        let n = BufReader::new(self.conn.try_clone().expect("cloning oracle stream"))
+            .read_line(&mut reply)
+            .expect("reading DAX oracle reply");
+        assert!(n > 0, "host DAX oracle closed connection during {cmd:?}");
+        let trimmed = reply.trim();
+        assert_eq!(trimmed, "ok", "host DAX oracle failed on {cmd:?}: {trimmed}");
+    }
+}

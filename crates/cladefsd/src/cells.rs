@@ -53,8 +53,8 @@ pub(super) trait CellWriter: cell_table::Writer {
         &self,
         capacity: u64,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Errno>> + Send + '_>>;
-    /// It, if it is a VM process's connection: for tests of what a connection does.
-    #[cfg(test)]
+    /// It, if it is a VM process's connection.
+    #[cfg_attr(not(all(target_os = "linux", not(madsim))), allow(dead_code))]
     fn connection(self: Arc<Self>) -> Option<Arc<crate::server::Connection>>;
 }
 
@@ -4735,6 +4735,23 @@ pub(super) async fn resize(
             |(here, _)| here.close(),
         )
         .await
+}
+
+/// Verifies that every live private page in the attached `F_DISK` DAX window of the open cell at
+/// `path` matches its committed `BlockDevice` state byte-for-byte.
+#[cfg(all(target_os = "linux", not(madsim)))]
+pub(super) async fn verify_disk_dax(
+    daemon: &Arc<Daemon>,
+    path: PathBuf,
+    allow_mismatch: bool,
+) -> Result<crate::memory_backend::DaxVerifyReport, Errno> {
+    let key = cell_dir_key(&path);
+    let writer = daemon.table.writer(&key).ok_or(Errno::ENOENT)?;
+    if writer.going() {
+        return Err(Errno::ENOENT);
+    }
+    let connection = writer.connection().ok_or(Errno::EINVAL)?;
+    connection.verify_disk_dax(allow_mismatch).await
 }
 
 /// Whether `a` and `b` refer to the same directory, propagating non-`NotFound` stat errors

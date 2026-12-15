@@ -3161,6 +3161,43 @@ impl Cladefsd for Control {
     ) -> Result<Response<Self::ServeVmCellsStream>, Status> {
         Err(status(Errno::ENOTSUP))
     }
+
+    #[cfg(all(target_os = "linux", not(madsim)))]
+    async fn verify_disk_dax(
+        &self,
+        request: Request<VerifyDiskDaxRequest>,
+    ) -> Result<Response<VerifyDiskDaxResponse>, Status> {
+        let VerifyDiskDaxRequest { tenant, cell, allow_mismatch } = request.into_inner();
+        let (_, cell_dir) = self.resolve_cell(tenant, cell).await?;
+        let report =
+            cells::verify_disk_dax(&self.daemon, cell_dir, allow_mismatch).await.map_err(status)?;
+        let samples = report
+            .samples
+            .into_iter()
+            .map(|s| DaxMismatchSample {
+                disk_offset: s.disk_offset,
+                page_offset: s.page_offset,
+                differing_bytes: s.differing_bytes,
+                live_sample: s.live_sample,
+                committed_sample: s.committed_sample,
+            })
+            .collect();
+        Ok(Response::new(VerifyDiskDaxResponse {
+            disk_size: report.disk_size,
+            scanned_private_pages: report.scanned_private_pages,
+            mismatched_pages: report.mismatched_pages,
+            mismatched_bytes: report.mismatched_bytes,
+            samples,
+        }))
+    }
+
+    #[cfg(not(all(target_os = "linux", not(madsim))))]
+    async fn verify_disk_dax(
+        &self,
+        _request: Request<VerifyDiskDaxRequest>,
+    ) -> Result<Response<VerifyDiskDaxResponse>, Status> {
+        Err(status(Errno::ENOTSUP))
+    }
 }
 
 /// cladefs: what a host forgot of a tenant's or a cell's keys, as the API has it (TASK-411.7).

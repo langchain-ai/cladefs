@@ -794,3 +794,55 @@ fn reclaim_requires_full_write_protection_and_unchanged_victim_generation() {
     assert_eq!(metrics.counters.reclaim_errors.load(Ordering::Relaxed), 4);
     assert_eq!(metrics.counters.reclaim_modified.load(Ordering::Relaxed), 0);
 }
+
+#[test]
+fn diff_disk_chunk_reports_exact_offsets_byte_samples_and_caps_samples() {
+    let ps = 4096u64;
+    let pages = MAX_DAX_VERIFY_SAMPLES + 4;
+    let len = pages * ps as usize;
+    let mut live = vec![0x5au8; len];
+    let committed = vec![0x5au8; len];
+
+    // Identical buffers produce zero mismatches.
+    let mut clean = window::DaxVerifyReport { disk_size: 1 << 20, ..Default::default() };
+    diff_disk_chunk(0x10_000, &live, &committed, ps, &mut clean);
+    assert_eq!(clean.mismatched_pages, 0);
+    assert_eq!(clean.mismatched_bytes, 0);
+    assert!(clean.samples.is_empty());
+
+    // Mutate exact edge offsets on multiple pages:
+    // - Page 0: single byte at end of page (4095) -> sample clamped to 1 byte.
+    // - Page 2: two bytes at offset 17 and 18 -> exact disk_offset & 16-byte sample.
+    // - Remaining pages up to `pages - 1`: 1 byte each to exercise `MAX_DAX_VERIFY_SAMPLES` cap.
+    live[4095] = 0xa5;
+    live[2 * 4096 + 17] = 0xde;
+    live[2 * 4096 + 18] = 0xad;
+    for p in 3..pages {
+        live[p * 4096 + p] = 0xff;
+    }
+
+    let mut report = window::DaxVerifyReport { disk_size: 1 << 20, ..Default::default() };
+    diff_disk_chunk(0x10_000, &live, &committed, ps, &mut report);
+
+    let expected_pages = (pages - 1) as u64; // page 1 stayed clean
+    let expected_bytes = 1 + 2 + (pages - 3) as u64;
+    assert_eq!(report.mismatched_pages, expected_pages);
+    assert_eq!(report.mismatched_bytes, expected_bytes);
+    assert_eq!(report.samples.len(), MAX_DAX_VERIFY_SAMPLES);
+
+    let s0 = &report.samples[0];
+    assert_eq!(s0.page_offset, 0x10_000);
+    assert_eq!(s0.disk_offset, 0x10_000 + 4095);
+    assert_eq!(s0.differing_bytes, 1);
+    assert_eq!(s0.live_sample, vec![0xa5]);
+    assert_eq!(s0.committed_sample, vec![0x5a]);
+
+    let s1 = &report.samples[1];
+    assert_eq!(s1.page_offset, 0x10_000 + 2 * 4096);
+    assert_eq!(s1.disk_offset, 0x10_000 + 2 * 4096 + 17);
+    assert_eq!(s1.differing_bytes, 2);
+    assert_eq!(s1.live_sample.len(), MAX_DAX_SAMPLE_BYTES);
+    assert_eq!(&s1.live_sample[..2], &[0xde, 0xad]);
+    assert_eq!(&s1.committed_sample[..2], &[0x5a, 0x5a]);
+    assert_eq!(format_hex_bytes(&s1.live_sample[..2]), "dead");
+}
