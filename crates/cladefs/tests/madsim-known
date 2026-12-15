@@ -9,3 +9,5 @@
 # with the bug's fix, as its seeds join madsim-seeds.
 #
 # BOARD TEST                                            PANIC
+17528 workloads::collector::collectors_killed_midway_leave_no_forks_behind the last sweeps of the collector, the bucket whole, failed: lost: .*what its recovery starts from keeps going, which ephemeral child .* lives on
+17528 workloads::forks::versions_dropped_alone_refuse_late_forks the last sweeps of the collector, the bucket whole, failed: lost: .*what its recovery starts from keeps going, which ephemeral child .* lives on
