@@ -366,8 +366,8 @@ impl BackendMemory {
             .map_err(|e| format!("writing the RAM's private pages: {e}"))?;
         // Record candidate runs BEFORE sending `FromVmm::Persist`: the daemon remaps committed
         // pages file-backed shared even when version creation subsequently fails and replies with
-        // an error on a live connection (`handler.rs:3633-3646`; review 371 #2208, review 374
-        // #2251). Preserving them in `extra_scan` ensures the next `Diff` still scans and emits
+        // an error on a live connection (cladefsd's `Vm::persist_inner`; review 371 #2208,
+        // review 374 #2251). Preserving them in `extra_scan` ensures the next `Diff` still scans and emits
         // every page changed since the last file snapshot.
         self.diffs.record_persisted(persisted_runs);
         let persist = FromVmm::Persist { id: None, private: Some(pages) };
