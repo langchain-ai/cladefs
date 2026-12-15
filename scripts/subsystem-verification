@@ -231,7 +231,8 @@ crate machined production
 e2e //crates/machined:machined_unit_test machined/src/listen.rs external_start_fails_before_creating_socket_when_unreachable
   checks.rs cladefs.rs client.rs config.rs console.rs errors.rs helper/mod.rs
   helper/wire.rs lib.rs listen.rs machines.rs service.rs vmm/cgroup.rs vmm/cpu_template.rs
-  vmm/fc_http.rs vmm/firecracker.rs vmm/hvf.rs vmm/jail.rs vmm/mod.rs vmm/net_linux.rs vsock.rs
+  vmm/fc_http.rs vmm/firecracker.rs vmm/hvf.rs vmm/jail.rs vmm/kvm_mmu.rs vmm/mod.rs
+  vmm/net_linux.rs vsock.rs
 e2e //crates/cladefs:cli_refusals_test cladefs/tests/cli_refusals.rs malformed_arguments_are_rejected_before_startup
   main.rs
 e2e //crates/cladefs:helper_disconnect_test cladefs/tests/helper_disconnect.rs disconnected_controller_cannot_start_a_vm

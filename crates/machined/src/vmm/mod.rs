@@ -31,6 +31,8 @@ mod hvf;
 #[cfg(target_os = "linux")]
 pub(crate) mod jail;
 #[cfg(target_os = "linux")]
+mod kvm_mmu;
+#[cfg(target_os = "linux")]
 mod net_linux;
 
 /// How a machine ended.

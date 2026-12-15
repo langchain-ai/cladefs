@@ -40,6 +40,7 @@ use crate::vmm::cgroup::VmCgroup;
 use crate::vmm::cpu_template::{self, CpuTemplate, FirecrackerCpuConfig, HostCpu};
 use crate::vmm::fc_http;
 use crate::vmm::jail::{self, CallerSocketGrant, JailSpawnPlan, VmJail};
+use crate::vmm::kvm_mmu;
 use crate::vmm::net_linux::LinuxNetwork;
 use crate::vmm::{Ended, RestoreSpec, SnapshotCmd, SnapshotReply, StartContext};
 
@@ -134,6 +135,10 @@ struct SnapshotMeta {
     /// Lowercase hex SHA-256 of the companion Firecracker VM state file (`snapshot_path`), binding
     /// this metadata sidecar to the exact snapshot bytes.
     state_sha256: String,
+    /// The VM's DAX windows and whether its guest sees VMX or SVM, for `RestoreMachine` to check
+    /// before Firecracker loads the snapshot (board 17371); omitted by sidecars from before then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kvm: Option<kvm_mmu::Exposure>,
 }
 
 /// One secondary `Kind::Disk` cell attached to a running Linux Firecracker VM.
@@ -787,6 +792,8 @@ pub(crate) struct Vm {
     cpu_template: Option<String>,
     /// Root cell attached to this VM (recorded in snapshot metadata).
     root_cell: libcladefs::CellId,
+    /// What this VM's windows may cost its host's KVM (recorded in snapshot metadata).
+    kvm: kvm_mmu::Exposure,
     /// Secondary `Kind::Disk` cells attached to this VM in declaration order.
     extra_disks: Vec<AttachedExtraDisk>,
     /// Whether this VM has a virtio-net interface (`eth0`).
@@ -924,6 +931,12 @@ impl Vm {
         let pmem_size_mib = dax_bytes >> 20;
         let mem_mib = u64::from(plan.mem_size_mib);
         let memory_bytes = mem_mib.saturating_mul(1 << 20);
+        // checks::plan counted the windows it left to the cells' capacity as their least.
+        checks::guest_ram_holds_windows(
+            memory_bytes,
+            std::iter::once(dax_bytes).chain(resolved_extras.iter().map(|&(_, _, win)| win)),
+        )?;
+        kvm_mmu::host().check_windows(total_dax_bytes)?;
 
         jail::require_isolation_privileges()?;
 
@@ -1358,6 +1371,7 @@ impl Vm {
             cpu_fingerprint,
             cpu_template_name,
             root_cell,
+            kvm_mmu::Exposure { dax_window_bytes: total_dax_bytes, nesting_hidden: true },
             attached_extras,
             has_network,
             caller_memory_backend,
@@ -1496,6 +1510,13 @@ impl Vm {
                 return Err(err);
             }
         };
+        // Before Firecracker registers the windows' memslots, which can cost here (board 17371).
+        let recorded_kvm = meta.kvm;
+        if let Err(err) = kvm_mmu::host().check_snapshot(recorded_kvm) {
+            cleanup.jail = Some(jail);
+            cleanup.finish(true).await;
+            return Err(err);
+        }
         if meta.has_network != has_network {
             cleanup.jail = Some(jail);
             cleanup.finish(true).await;
@@ -1749,6 +1770,17 @@ impl Vm {
                 has_network,
                 tap_name.as_deref(),
             )?;
+            // Checked against the sidecar before loading where it said; now against what was
+            // loaded, before any vCPU runs (board 17371).
+            let restored_kvm = kvm_mmu::host().check_loaded(
+                recorded_kvm,
+                restored_cfg
+                    .extra_disks
+                    .iter()
+                    .map(|d| d.dax_window_bytes)
+                    .sum::<u64>()
+                    .saturating_add(restored_cfg.root_dax_window_bytes),
+            )?;
 
             if restore.resume {
                 fc_http::request(
@@ -1761,7 +1793,7 @@ impl Vm {
                 .await?;
             }
 
-            Ok(proto::MachineSpec {
+            let spec = proto::MachineSpec {
                 vcpus: restored_cfg.vcpus,
                 memory_bytes: restored_cfg.mem_mib.saturating_mul(1 << 20),
                 boot: None,
@@ -1775,16 +1807,18 @@ impl Vm {
                 memory_backend_socket: restore.memory_backend_socket,
                 cpu_template: restored_cpu_template.clone().unwrap_or_default(),
                 extra_disks: restored_cfg.extra_disks,
-            })
+            };
+            Ok((spec, restored_kvm))
         };
-        let restored_spec = match or_cancelled(&mut ctx.cancel, load).await.and_then(|r| r) {
-            Ok(spec) => spec,
-            Err(err) => {
-                child.kill_and_wait().await;
-                cleanup.finish(true).await;
-                return Err(err);
-            }
-        };
+        let (restored_spec, restored_kvm) =
+            match or_cancelled(&mut ctx.cancel, load).await.and_then(|r| r) {
+                Ok(loaded) => loaded,
+                Err(err) => {
+                    child.kill_and_wait().await;
+                    cleanup.finish(true).await;
+                    return Err(err);
+                }
+            };
         if let Some(grant) = cleanup.caller_mem_grant.as_mut() {
             grant.disarm();
         }
@@ -1798,6 +1832,7 @@ impl Vm {
             meta.cpu_fingerprint,
             restored_cpu_template,
             root_cell,
+            restored_kvm,
             resolved_extras,
             has_network,
             true,
@@ -1817,6 +1852,7 @@ impl Vm {
         cpu_fingerprint: String,
         cpu_template: Option<String>,
         root_cell: libcladefs::CellId,
+        kvm: kvm_mmu::Exposure,
         extra_disks: Vec<AttachedExtraDisk>,
         has_network: bool,
         caller_memory_backend: bool,
@@ -1881,6 +1917,7 @@ impl Vm {
             cpu_fingerprint,
             cpu_template,
             root_cell,
+            kvm,
             extra_disks,
             has_network,
             caller_memory_backend,
@@ -2044,6 +2081,7 @@ impl Vm {
 
         let cpu_fingerprint = self.cpu_fingerprint.clone();
         let cpu_template = self.cpu_template.clone();
+        let kvm = Some(self.kvm);
         let root_tenant = self.root_cell.tenant;
         let root_cell = self.root_cell.id;
         let extra_disks: Vec<SnapshotExtraDisk> = self
@@ -2086,6 +2124,7 @@ impl Vm {
                 extra_disks,
                 has_network,
                 state_sha256,
+                kvm,
             };
             let scratch_meta = scratch.path().join("meta.json");
             write_snapshot_meta_file(&scratch_meta, &meta_path, &meta)?;
