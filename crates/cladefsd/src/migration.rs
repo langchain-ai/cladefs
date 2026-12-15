@@ -65,7 +65,6 @@ use bucket_cell::layout::Origin;
 use cladefs_core::cell_dir::Marker;
 use cladefs_core::ephemeral_host::{self, Entry, Migrating, staging};
 use cladefs_core::{CellId, Errno};
-use host_fs::FileExt as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -773,15 +772,17 @@ pub(super) async fn migrate_on(
     if daemon.promotions.is_busy(&path) {
         return Err(control_errno(Errno::EBUSY));
     }
+    // Given up to a migration or mid-promotion already: refuse concurrently.
+    if crate::cells::exists(&path.join(MARKER)).await.map_err(control_errno)?
+        || crate::cells::exists(&path.join(local_cell::PROMOTING_MARKER))
+            .await
+            .map_err(control_errno)?
+    {
+        return Err(control_errno(Errno::EBUSY));
+    }
     let read = path.clone();
     let local = Arc::clone(daemon.host.local());
     let (cell, parent) = crate::cells::blocking(move || {
-        // Given up to a migration or mid-promotion already: refuse concurrently.
-        if crate::cells::exists(&read.join(MARKER))?
-            || crate::cells::exists(&read.join(local_cell::PROMOTING_MARKER))?
-        {
-            return Err(Errno::EBUSY);
-        }
         if local_cell::unmade_host_on(&local, &read)
             .map_err(|err| crate::cells::stat_failed(&read, err))?
         {
@@ -1088,11 +1089,7 @@ fn is_segment(relative: &str) -> bool {
 
 /// A round of `outgoing`: the finalized segments of the cell at `path` not sent yet, each whole.
 async fn round(outgoing: &Outgoing, path: &Path) -> Result<(), Status> {
-    let listed = path.to_owned();
-    let listed = crate::run::off_the_runtime(move || files(&listed))
-        .await
-        .map_err(|err| status("listing", err))?
-        .map_err(|err| status("listing", err))?;
+    let listed = files(path).await.map_err(|err| status("listing", err))?;
     for (relative, len) in listed {
         if !is_segment(&relative) || outgoing.sent.lock().unwrap().contains_key(&relative) {
             continue;
@@ -1124,15 +1121,15 @@ async fn renew(outgoing: &Outgoing) -> bool {
 
 /// The directories of the cell at `path`, by their paths in it: those its files are in, and those
 /// it keeps empty, which its opening lists.
-fn dirs(path: &Path) -> std::io::Result<Vec<String>> {
+async fn dirs(path: &Path) -> std::io::Result<Vec<String>> {
     let mut found = Vec::new();
     let mut pending = vec![String::new()];
     while let Some(dir) = pending.pop() {
-        for entry in host_fs::read_dir(path.join(&dir))? {
-            let entry = entry?;
+        let mut entries = host_fs::aio::read_dir(path.join(&dir)).await?;
+        while let Some(entry) = entries.next_entry().await? {
             let name = entry.file_name().to_string_lossy().into_owned();
             let relative = if dir.is_empty() { name } else { format!("{dir}/{name}") };
-            if entry.metadata()?.is_dir() {
+            if entry.metadata().await?.is_dir() {
                 found.push(relative.clone());
                 pending.push(relative);
             }
@@ -1144,18 +1141,18 @@ fn dirs(path: &Path) -> std::io::Result<Vec<String>> {
 
 /// The files of the cell at `path`, by their paths in it, with their lengths: all but its marker,
 /// staged or not, and what deleting leaves.
-fn files(path: &Path) -> std::io::Result<Vec<(String, u64)>> {
+async fn files(path: &Path) -> std::io::Result<Vec<(String, u64)>> {
     let mut found = Vec::new();
     let mut dirs = vec![String::new()];
     while let Some(dir) = dirs.pop() {
-        for entry in host_fs::read_dir(path.join(&dir))? {
-            let entry = entry?;
+        let mut entries = host_fs::aio::read_dir(path.join(&dir)).await?;
+        while let Some(entry) = entries.next_entry().await? {
             let name = entry.file_name().to_string_lossy().into_owned();
             let relative = if dir.is_empty() { name } else { format!("{dir}/{name}") };
             if [MARKER, MARKER_STAGED, "store.deleted"].contains(&relative.as_str()) {
                 continue;
             }
-            let metadata = entry.metadata()?;
+            let metadata = entry.metadata().await?;
             match metadata.is_dir() {
                 true => dirs.push(relative),
                 false => found.push((relative, metadata.len())),
@@ -1173,15 +1170,10 @@ fn files(path: &Path) -> std::io::Result<Vec<(String, u64)>> {
 async fn send(outgoing: &Outgoing, path: &Path, relative: &str, len: u64) -> Result<u64, Status> {
     let full = path.join(relative);
     let label = relative.to_owned();
-    let (file, data, allocated) = crate::run::off_the_runtime(move || {
-        let file = host_fs::File::open(&full)?;
-        bucket_cell::direct::bypass(&file, &full)?;
-        let (data, allocated) = layout_of(&file, len)?;
-        Ok::<_, std::io::Error>((Arc::new(file), data, allocated))
-    })
-    .await
-    .map_err(|err| status(&label, err))?
-    .map_err(|err| status(&label, err))?;
+    let file = host_fs::aio::File::open(&full).await.map_err(|err| status(&label, err))?;
+    bucket_cell::direct::aio::bypass(&file, &full).await.map_err(|err| status(&label, err))?;
+    let (data, allocated) = layout_of(&file, len).await.map_err(|err| status(&label, err))?;
+    let file = Arc::new(file);
     let holes = gaps(&data, len);
     let mut holes = holes.chunks(HOLES_MOST);
     let mut pieces: Vec<(u64, usize)> = Vec::new();
@@ -1206,15 +1198,11 @@ async fn send(outgoing: &Outgoing, path: &Path, relative: &str, len: u64) -> Res
             let bytes = if take == 0 {
                 Vec::new()
             } else {
-                let file = file.clone();
-                crate::run::off_the_runtime(move || {
-                    let mut buf = vec![0u8; take];
-                    bucket_cell::direct::read_at(&file, &mut buf, offset)?;
-                    Ok::<_, std::io::Error>(buf)
-                })
-                .await
-                .map_err(|err| status(relative, err))?
-                .map_err(|err| status(relative, err))?
+                let mut buf = vec![0u8; take];
+                bucket_cell::direct::aio::read_at(&file, &mut buf, offset)
+                    .await
+                    .map_err(|err| status(relative, err))?;
+                buf
             };
             let sent = bytes.len() as u64;
             let request = MigrateFileRequest {
@@ -1386,10 +1374,10 @@ async fn send_holes(
 
 /// The ranges of data of `file`, `len` bytes long, by its holes, and the bytes it takes of the
 /// disk: as `lseek`'s `SEEK_DATA` and `SEEK_HOLE` find them.
-fn layout_of(file: &host_fs::File, len: u64) -> std::io::Result<(Vec<(u64, u64)>, u64)> {
+async fn layout_of(file: &host_fs::aio::File, len: u64) -> std::io::Result<(Vec<(u64, u64)>, u64)> {
     use host_fs::MetadataExt as _;
-    let allocated = file.metadata()?.blocks() * 512;
-    let data = host_fs::data_ranges(file, len)?;
+    let allocated = file.metadata().await?.blocks() * 512;
+    let data = file.data_ranges(len).await?;
     Ok((data.into_iter().map(|range| (range.start, range.end)).collect(), allocated))
 }
 
@@ -1411,17 +1399,17 @@ const CRC_CHUNK: usize = 64 << 10;
 
 /// The CRC32C of the file at `path`, streamed in a fixed buffer bypassing the host OS page cache
 /// (board 5997).
-fn crc_of(path: &Path) -> std::io::Result<u32> {
-    let file = host_fs::File::open(path)?;
-    bucket_cell::direct::bypass(&file, path)?;
-    let len = file.metadata()?.len();
+async fn crc_of(path: &Path) -> std::io::Result<u32> {
+    let file = host_fs::aio::File::open(path).await?;
+    bucket_cell::direct::aio::bypass(&file, path).await?;
+    let len = file.metadata().await?.len();
     let mut buf = bucket_cell::direct::Buffer::new(CRC_CHUNK);
     let mut crc = extent_frame::Crc::new();
     let mut offset = 0u64;
     while offset < len {
         let take = (len - offset).min(CRC_CHUNK as u64) as usize;
         let slice = &mut buf.bytes_mut()[..take];
-        bucket_cell::direct::read_at(&file, slice, offset)?;
+        bucket_cell::direct::aio::read_at(&file, slice, offset).await?;
         crc.update(slice);
         offset += take as u64;
     }
@@ -1510,9 +1498,7 @@ pub(super) async fn hand_over_on(daemon: &Arc<Daemon>, path: PathBuf) -> Result<
     if let_go_handed_over_at(daemon, &host, &path).await.map_err(control_errno)? {
         return Ok(());
     }
-    let marking = path.clone();
-    let marked =
-        crate::cells::blocking(move || marker_at(&marking)).await.map_err(control_errno)?;
+    let marked = marker_at(&path).await.map_err(control_errno)?;
     let Handing { outgoing, under_way, unmarked } =
         handing(daemon, &path, marked).map_err(control_errno)?;
     // Held alone, the cell changes no more: rounds are over.
@@ -1520,30 +1506,29 @@ pub(super) async fn hand_over_on(daemon: &Arc<Daemon>, path: PathBuf) -> Result<
         under_way.stop().await;
     }
     if unmarked {
-        let (daemon, path, outgoing) = (daemon.clone(), path.clone(), outgoing.clone());
-        crate::cells::blocking(move || give_up_to(&daemon, &path, &outgoing))
-            .await
-            .map_err(control_errno)?;
+        give_up_to(daemon, &path, &outgoing).await.map_err(control_errno)?;
     } else {
         // Ensure a pre-existing marker (whose rename may have succeeded before a directory sync
         // failure) is durable before contacting the target (board 11530).
-        let sync_path = path.clone();
-        crate::cells::blocking(move || sync_marker(&sync_path)).await.map_err(control_errno)?;
+        sync_marker(&path).await.map_err(control_errno)?;
     }
     ask(daemon, &host, &path, &outgoing).await.map_err(control_errno)
 }
 
 /// Syncs an existing `MARKER` file and its parent cell directory so a power loss after target
 /// takeover cannot erase an unsynced marker (board 11530).
-fn sync_marker(path: &Path) -> Result<(), Errno> {
+async fn sync_marker(path: &Path) -> Result<(), Errno> {
     let marker = path.join(MARKER);
-    host_fs::File::open(&marker)
-        .and_then(|file| file.sync_all())
-        .and_then(|()| host_fs::sync_dir(path))
-        .map_err(|err| {
-            log::warn!("cladefsd: syncing {}: {err}", marker.display());
-            Errno::EIO
-        })
+    async {
+        let file = host_fs::aio::File::open(&marker).await?;
+        file.sync_all().await?;
+        host_fs::aio::sync_dir(path).await
+    }
+    .await
+    .map_err(|err| {
+        log::warn!("cladefsd: syncing {}: {err}", marker.display());
+        Errno::EIO
+    })
 }
 
 /// Gives the cell at `path`, held alone, up to `outgoing`, its migration, its marker written
@@ -1552,11 +1537,15 @@ fn sync_marker(path: &Path) -> Result<(), Errno> {
 /// it may be aborted, or handed over again, its guest running meanwhile (board 8577's review: left
 /// [`Underway::Handing`], every abort, migration and hand-over answered `EBUSY` while the guest
 /// ran). A marker there, renamed into place, its directory's sync failing, gives the cell up still.
-fn give_up_to(daemon: &Arc<Daemon>, path: &Path, outgoing: &Arc<Outgoing>) -> Result<(), Errno> {
+async fn give_up_to(
+    daemon: &Arc<Daemon>,
+    path: &Path,
+    outgoing: &Arc<Outgoing>,
+) -> Result<(), Errno> {
     let bytes = outgoing.marker().bytes();
-    let Err(err) = write_marker(&path.join(MARKER), &bytes) else { return Ok(()) };
+    let Err(err) = write_marker(&path.join(MARKER), &bytes).await else { return Ok(()) };
     log::warn!("cladefsd: giving {} up: {err}", path.display());
-    if marker_at(path)?.is_none() {
+    if marker_at(path).await?.is_none() {
         start_rounds(daemon, outgoing, path.to_owned())?;
         let moving = Underway::Moving(outgoing.clone());
         daemon.migrations.outgoing.lock().unwrap().insert(path.to_owned(), moving);
@@ -1566,11 +1555,11 @@ fn give_up_to(daemon: &Arc<Daemon>, path: &Path, outgoing: &Arc<Outgoing>) -> Re
 
 /// Writes a cell's marker, `bytes`, at `path`, durably ([`write_durably`]); failpoint
 /// `migration::marking` fails it before anything is written.
-fn write_marker(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+async fn write_marker(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     fail::fail_point!("migration::marking", |_| {
         Err(std::io::Error::other("failpoint migration::marking"))
     });
-    write_durably(path, bytes)
+    write_durably(path, bytes).await
 }
 
 /// The hand-over of the migration of the cell at `path`, begun ([`handing`]).
@@ -1612,9 +1601,9 @@ fn handing(daemon: &Daemon, path: &Path, marked: Option<Marker>) -> Result<Handi
 /// The marker of the cell at `path`, if it has one. cladefs: a marker there but unread, its disk
 /// failing, or not whole, which its durable write never leaves, fails it (`EIO`): taken for none,
 /// a migration under way after a restart would be answered as none (board 6908).
-fn marker_at(path: &Path) -> Result<Option<Marker>, Errno> {
+async fn marker_at(path: &Path) -> Result<Option<Marker>, Errno> {
     let marker_path = path.join(MARKER);
-    let read = match host_fs::read(&marker_path) {
+    let read = match host_fs::aio::read(&marker_path).await {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         read => read,
     };
@@ -1668,14 +1657,10 @@ async fn ask(
     }
     // The hand-over names every file of the cell, so that the target takes it only whole
     // (`openAtNamed`), and the take its prepare answered (`boundToPrepare`).
-    let naming = path.to_owned();
-    let files = crate::cells::blocking(move || {
-        named(&naming).map_err(|err| {
-            log::warn!("cladefsd: naming {}'s files: {err}", naming.display());
-            Errno::EIO
-        })
-    })
-    .await?;
+    let files = named(path).await.map_err(|err| {
+        log::warn!("cladefsd: naming {}'s files: {err}", path.display());
+        Errno::EIO
+    })?;
     let (incarnation, token) = (outgoing.incarnation, outgoing.token);
     let request = MigrateHandOverRequest {
         migration,
@@ -1702,14 +1687,10 @@ async fn ask(
         // migration under way, writes its marker again, is refused again, and removes it again,
         // where it would find neither and answer ENOENT.
         let marker = path.join(MARKER);
-        let display = path.to_owned();
-        crate::cells::blocking(move || {
-            remove_durably(&marker).map_err(|err| {
-                log::warn!("cladefsd: serving {} again: {err}", display.display());
-                Errno::EIO
-            })
-        })
-        .await?;
+        remove_durably(&marker).await.map_err(|err| {
+            log::warn!("cladefsd: serving {} again: {err}", path.display());
+            Errno::EIO
+        })?;
         daemon.migrations.outgoing.lock().unwrap().remove(path);
         count(&COUNTS.refused, 1);
         return Err(Errno::EAGAIN);
@@ -1792,28 +1773,39 @@ pub(super) async fn wait_hand_over_on(
         if !active_here {
             if let Some(pool) = daemon.disk_pool().cloned() {
                 let local = Arc::clone(daemon.host.local());
-                let on_disk = super::cells::blocking(move || {
-                    let Some(check) = pool.find_cell(cell)? else {
-                        return Ok(None);
-                    };
-                    let stat = |err| crate::cells::stat_failed(&check, err);
-                    if !crate::cells::exists(&check.join(local_cell::DESCRIPTION))?
-                        || local_cell::unmade_host_on(&local, &check).map_err(stat)?
-                        || local_cell::deleting_host(&check).map_err(stat)?
-                    {
-                        return Ok(None);
+                let found_dir = super::cells::blocking(move || pool.find_cell(cell))
+                    .await
+                    .map_err(control_errno)?;
+                let on_disk = match found_dir {
+                    None => None,
+                    Some(check) => {
+                        if !crate::cells::exists(&check.join(local_cell::DESCRIPTION))
+                            .await
+                            .map_err(control_errno)?
+                        {
+                            None
+                        } else {
+                            super::cells::blocking(move || {
+                                let stat = |err| crate::cells::stat_failed(&check, err);
+                                if local_cell::unmade_host_on(&local, &check).map_err(stat)?
+                                    || local_cell::deleting_host(&check).map_err(stat)?
+                                {
+                                    return Ok(None);
+                                }
+                                // Best-effort read: if the cell was just removed concurrently, keep waiting.
+                                let Ok(found) = local_cell::host_cell(&check) else {
+                                    return Ok(None);
+                                };
+                                let Ok(ephemeral) = local_cell::host_ephemeral(&check) else {
+                                    return Ok(None);
+                                };
+                                Ok(Some((check, found, ephemeral)))
+                            })
+                            .await
+                            .map_err(control_errno)?
+                        }
                     }
-                    // Best-effort read: if the cell was just removed concurrently, keep waiting.
-                    let Ok(found) = local_cell::host_cell(&check) else {
-                        return Ok(None);
-                    };
-                    let Ok(ephemeral) = local_cell::host_ephemeral(&check) else {
-                        return Ok(None);
-                    };
-                    Ok(Some((check, found, ephemeral)))
-                })
-                .await
-                .map_err(control_errno)?;
+                };
                 if let Some((check_dir, found, ephemeral)) = on_disk
                     && found == cell
                 {
@@ -1830,18 +1822,15 @@ pub(super) async fn wait_hand_over_on(
                         // when `migration != 0`, and running full keyed checkpoint + live-segment
                         // verification for both finalized forked entries and standalone cells.
                         let local = Arc::clone(daemon.host.local());
-                        let check_dir_for_markers = check_dir.clone();
-                        let blocked_by_marker = host_fs::blocking_async(move || {
-                            Ok::<bool, Errno>(
-                                crate::cells::exists(
-                                    &check_dir_for_markers.join(crate::migration::MARKER),
-                                )? || crate::cells::exists(
-                                    &check_dir_for_markers.join(local_cell::PROMOTING_MARKER),
-                                )?,
-                            )
-                        })
-                        .await
-                        .map_err(control_errno)?;
+                        let blocked_by_marker =
+                            crate::cells::exists(&check_dir.join(crate::migration::MARKER))
+                                .await
+                                .map_err(control_errno)?
+                                || crate::cells::exists(
+                                    &check_dir.join(local_cell::PROMOTING_MARKER),
+                                )
+                                .await
+                                .map_err(control_errno)?;
                         let ready_on_disk = if blocked_by_marker {
                             false
                         } else {
@@ -1851,16 +1840,10 @@ pub(super) async fn wait_hand_over_on(
                                 .map_err(|err| status("reading ephemeral journal entry", err))?;
                             match entry {
                                 Some(entry) if entry.migrating.is_none() => {
-                                    let entry_path = entry.path.clone();
-                                    let check_dir_for_same = check_dir.clone();
-                                    let same = host_fs::blocking_async(move || {
-                                        crate::cells::same_dir_checked(
-                                            &entry_path,
-                                            &check_dir_for_same,
-                                        )
-                                    })
-                                    .await
-                                    .map_err(control_errno)?;
+                                    let same =
+                                        crate::cells::same_dir_checked(&entry.path, &check_dir)
+                                            .await
+                                            .map_err(control_errno)?;
                                     if !same {
                                         false
                                     } else if migration != 0
@@ -1997,10 +1980,7 @@ pub(super) async fn abort_on(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), 
         control_errno(Errno::EIO)
     })?;
     let has_marker = if !under_way && handed.is_empty() {
-        let looking = path.clone();
-        crate::cells::blocking(move || Ok(marker_at(&looking)?.is_some()))
-            .await
-            .map_err(control_errno)?
+        marker_at(&path).await.map_err(control_errno)?.is_some()
     } else {
         false
     };
@@ -2012,9 +1992,7 @@ pub(super) async fn abort_on(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), 
     if let_go_handed_over_at(daemon, &host, &path).await.map_err(control_errno)? {
         return Err(control_errno(Errno::EEXIST));
     }
-    let marking = path.clone();
-    let marker =
-        crate::cells::blocking(move || marker_at(&marking)).await.map_err(control_errno)?;
+    let marker = marker_at(&path).await.map_err(control_errno)?;
     let Some(marker) = marker else {
         // Held alone, no hand-over goes on: its hand-over failed before giving the cell up, if
         // it began, which leaves it not given up, a migration under way still.
@@ -2028,8 +2006,7 @@ pub(super) async fn abort_on(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), 
     if let Some(under_way) = under_way {
         under_way.stop().await;
     }
-    let sync_path = path.clone();
-    crate::cells::blocking(move || sync_marker(&sync_path)).await.map_err(control_errno)?;
+    sync_marker(&path).await.map_err(control_errno)?;
     bucket_cell::buggify::maybe_yield("migration::abort_cleanup").await;
     // Unheard, the target may yet accept: the cell given up still, asked again.
     if let Err(err) = outgoing.abort(daemon).await {
@@ -2096,48 +2073,80 @@ async fn let_go(
     };
     let (path, child) = (entry.path.clone(), entry.child);
     let local = Arc::clone(daemon.host.local());
-    crate::cells::blocking(move || {
-        // The cell, or its removal stopped part way: gone. Another cell put there since, its own.
-        // Its description there but unread fails it, asked again: taken for another's, the cell
-        // handed over would stay here, its entry forgotten (board 6908).
-        let not_found = |err: &anyhow::Error| {
-            err.chain().any(|cause| {
-                cause
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
-            })
+    let sync_parent = |path: &Path| {
+        let parent = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.to_owned(),
+            _ => PathBuf::from("."),
         };
-        let sync_parent = || -> Result<(), Errno> {
-            let parent = match path.parent() {
-                Some(parent) if !parent.as_os_str().is_empty() => parent,
-                _ => std::path::Path::new("."),
-            };
-            match host_fs::sync_dir(parent) {
+        let display = path.to_owned();
+        async move {
+            match host_fs::aio::sync_dir(&parent).await {
                 Ok(()) => Ok(()),
                 Err(io) if io.kind() == std::io::ErrorKind::NotFound => Ok(()),
                 Err(io) => {
-                    log::warn!("cladefsd: syncing parent of {}, handed over: {io}", path.display());
+                    log::warn!(
+                        "cladefsd: syncing parent of {}, handed over: {io}",
+                        display.display()
+                    );
                     Err(Errno::EIO)
                 }
             }
-        };
-        for attempt in 0..2 {
-            enum Action {
-                Leave,
-                GoneSyncParent,
-                RemoveCell,
-                TryRemoveEmptyDir,
-            }
-            let action = match local_cell::host_cell(&path) {
-                Ok(cell) if cell == child => Action::RemoveCell,
-                Ok(_) => Action::Leave,
+        }
+    };
+    for attempt in 0..2 {
+        enum Action {
+            Leave,
+            CheckNotFound,
+            RemoveCell,
+        }
+        let check_path = path.clone();
+        let action = crate::cells::blocking(move || {
+            // The cell, or its removal stopped part way: gone. Another cell put there since, its
+            // own. Its description there but unread fails it, asked again: taken for another's,
+            // the cell handed over would stay here, its entry forgotten (board 6908).
+            let not_found = |err: &anyhow::Error| {
+                err.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+                })
+            };
+            match local_cell::host_cell(&check_path) {
+                Ok(cell) if cell == child => Ok(Action::RemoveCell),
+                Ok(_) => Ok(Action::Leave),
                 // Its removal stopped part way: its own still.
                 Err(_)
-                    if local_cell::deleting_host(&path)
-                        .map_err(|err| crate::cells::stat_failed(&path, err))? =>
+                    if local_cell::deleting_host(&check_path)
+                        .map_err(|err| crate::cells::stat_failed(&check_path, err))? =>
                 {
-                    Action::RemoveCell
+                    Ok(Action::RemoveCell)
                 }
+                Err(err) if not_found(&err) => Ok(Action::CheckNotFound),
+                Err(err) => {
+                    log::warn!("cladefsd: {}, handed over: {err:#}", check_path.display());
+                    Err(Errno::EIO)
+                }
+            }
+        })
+        .await?;
+        match action {
+            Action::Leave => break,
+            Action::RemoveCell => {
+                let rm_local = Arc::clone(&local);
+                let rm_path = path.clone();
+                crate::cells::blocking(move || {
+                    local_cell::remove_cell_dir_on(&rm_local, &rm_path).map_err(|err| {
+                        log::warn!(
+                            "cladefsd: removing {}, handed over: {err:#}",
+                            rm_path.display()
+                        );
+                        Errno::EIO
+                    })
+                })
+                .await?;
+                break;
+            }
+            Action::CheckNotFound => {
                 // `remove_cell` unlinks `store.deleted` immediately before `remove_dir(cell_dir)`;
                 // if a disk fault failed `remove_dir`, an empty directory remains with neither
                 // `store` nor `store.deleted` (board 14556). If `path` is already gone (e.g., a
@@ -2146,50 +2155,42 @@ async fn let_go(
                 // `path` directly to `remove_empty_cell_dir_on` (exclusive `TombstonedDir` lock +
                 // parent-locked inode check + empty-only `rmdir`) with no racy pre-check
                 // `read_dir` (hotbed review 428 #2677, review 429 #2694/#2695).
-                Err(err) if not_found(&err) => {
-                    match host_fs::exists(&path)
-                        .map_err(|io| crate::cells::stat_failed(&path, io))?
-                    {
-                        false => Action::GoneSyncParent,
-                        true if attempt == 0 => Action::TryRemoveEmptyDir,
-                        true => Action::Leave,
-                    }
+                let present = host_fs::aio::exists(&path)
+                    .await
+                    .map_err(|io| crate::cells::stat_failed(&path, io))?;
+                if !present {
+                    sync_parent(&path).await?;
+                    break;
                 }
-                Err(err) => {
-                    log::warn!("cladefsd: {}, handed over: {err:#}", path.display());
-                    return Err(Errno::EIO);
+                if attempt > 0 {
+                    break;
                 }
-            };
-            match action {
-                Action::Leave => return Ok(()),
-                Action::GoneSyncParent => return sync_parent(),
-                Action::RemoveCell => {
-                    return local_cell::remove_cell_dir_on(&local, &path).map_err(|err| {
-                        log::warn!("cladefsd: removing {}, handed over: {err:#}", path.display());
-                        Errno::EIO
-                    });
-                }
-                Action::TryRemoveEmptyDir => {
-                    match local_cell::remove_empty_cell_dir_on(&local, &path).map_err(|err| {
+                let rm_local = Arc::clone(&local);
+                let rm_path = path.clone();
+                match crate::cells::blocking(move || {
+                    local_cell::remove_empty_cell_dir_on(&rm_local, &rm_path).map_err(|err| {
                         log::warn!(
                             "cladefsd: removing empty {}, handed over: {err:#}",
-                            path.display()
+                            rm_path.display()
                         );
                         Errno::EIO
-                    })? {
-                        local_cell::EmptyDirRemoval::Removed => return Ok(()),
-                        local_cell::EmptyDirRemoval::Gone => return sync_parent(),
-                        // Positively identified live `store` or non-empty directory: re-evaluate
-                        // once so we remove if it is `child`'s own cell/tombstone or leave a
-                        // replacement untouched (hotbed review 432 #2703).
-                        local_cell::EmptyDirRemoval::NotEmpty => {}
+                    })
+                })
+                .await?
+                {
+                    local_cell::EmptyDirRemoval::Removed => break,
+                    local_cell::EmptyDirRemoval::Gone => {
+                        sync_parent(&path).await?;
+                        break;
                     }
+                    // Positively identified live `store` or non-empty directory: re-evaluate
+                    // once so we remove if it is `child`'s own cell/tombstone or leave a
+                    // replacement untouched (hotbed review 432 #2703).
+                    local_cell::EmptyDirRemoval::NotEmpty => {}
                 }
             }
         }
-        Ok(())
-    })
-    .await?;
+    }
     if let Some(pool) = daemon.disk_pool() {
         pool.forget_cell(child);
     }
@@ -2275,13 +2276,8 @@ pub(super) async fn let_go_handed_over_on(
 /// whole. Its rounds stopped, it is the one sender ([`Outgoing`]).
 async fn finish(outgoing: &Outgoing, path: &Path) -> Result<(), Status> {
     // Its directories first, the empty ones among them: a directory's path ends with `/`.
-    let listing = path.to_owned();
-    let (listed_dirs, listed_files) = crate::run::off_the_runtime(move || {
-        Ok::<_, std::io::Error>((dirs(&listing)?, files(&listing)?))
-    })
-    .await
-    .map_err(|err| status("listing", err))?
-    .map_err(|err| status("listing", err))?;
+    let listed_dirs = dirs(path).await.map_err(|err| status("listing", err))?;
+    let listed_files = files(path).await.map_err(|err| status("listing", err))?;
     let dir_requests: Vec<MigrateFileRequest> = listed_dirs
         .into_iter()
         .map(|dir| MigrateFileRequest {
@@ -2299,14 +2295,10 @@ async fn finish(outgoing: &Outgoing, path: &Path) -> Result<(), Status> {
         match sent {
             Some((was, allocated)) if is_segment(&relative) && was == len => {
                 let full = path.join(&relative);
-                let label = relative.clone();
-                let (data, now) = crate::run::off_the_runtime(move || {
-                    let file = host_fs::File::open(&full)?;
-                    layout_of(&file, len)
-                })
-                .await
-                .map_err(|err| status(&label, err))?
-                .map_err(|err| status(&label, err))?;
+                let file =
+                    host_fs::aio::File::open(&full).await.map_err(|err| status(&relative, err))?;
+                let (data, now) =
+                    layout_of(&file, len).await.map_err(|err| status(&relative, err))?;
                 if now != allocated {
                     send_holes(outgoing, &relative, len, gaps(&data, len).chunks(HOLES_MOST))
                         .await?;
@@ -2324,12 +2316,12 @@ async fn finish(outgoing: &Outgoing, path: &Path) -> Result<(), Status> {
 
 /// Every file of the cell at `path`, given up, as its hand-over names them: its length, and the
 /// CRC of each but the finalized segments'.
-fn named(path: &Path) -> std::io::Result<Vec<FileDigest>> {
+async fn named(path: &Path) -> std::io::Result<Vec<FileDigest>> {
     let mut named = Vec::new();
-    for (relative, len) in files(path)? {
+    for (relative, len) in files(path).await? {
         let crc = match is_segment(&relative) {
             true => None,
-            false => Some(crc_of(&path.join(&relative))?),
+            false => Some(crc_of(&path.join(&relative)).await?),
         };
         named.push(FileDigest { path: relative, len, crc });
     }
@@ -2338,33 +2330,34 @@ fn named(path: &Path) -> std::io::Result<Vec<FileDigest>> {
 
 /// Removes the file at `path`, durably: gone already, its directory synced still, so that removing
 /// it again finishes a removal whose sync failed.
-fn remove_durably(path: &Path) -> std::io::Result<()> {
-    match host_fs::remove_file(path) {
+async fn remove_durably(path: &Path) -> std::io::Result<()> {
+    match host_fs::aio::remove_file(path).await {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         removed => removed?,
     }
-    host_fs::sync_dir(path.parent().unwrap_or(Path::new(".")))
+    host_fs::aio::sync_dir(path.parent().unwrap_or(Path::new("."))).await
 }
 
 /// Writes `bytes` to a file at `path`, whole, durably: staged beside it ([`staged`]), synced, then
 /// renamed over it, so that `path` holds them whole or as it was, whatever fails or crashes on the
 /// way (board 5721: a marker created and its write failing was left empty, read as none, still
 /// refusing the cell's openings). The staged file goes if a step fails.
-fn write_durably(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+async fn write_durably(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let staged = staged(path);
-    let written = (|| {
-        let file = host_fs::File::create(&staged)?;
-        file.write_all_at(bytes, 0)?;
-        file.sync_all()?;
-        host_fs::rename(&staged, path)
-    })();
+    let written = async {
+        let file = host_fs::aio::File::create(&staged).await?;
+        file.write_all_at(bytes, 0).await?;
+        file.sync_all().await?;
+        host_fs::aio::rename(&staged, path).await
+    }
+    .await;
     if let Err(err) = written {
         // Failing already: what is left of the staged file, gone if it can go; the error is the
         // caller's.
-        let _ = host_fs::remove_file(&staged);
+        let _ = host_fs::aio::remove_file(&staged).await;
         return Err(err);
     }
-    host_fs::File::open(path.parent().unwrap_or(Path::new(".")))?.sync_all()
+    host_fs::aio::sync_dir(path.parent().unwrap_or(Path::new("."))).await
 }
 
 /// Where [`write_durably`] stages what it writes at `path`: beside it, its name and `.new`.
@@ -2603,6 +2596,10 @@ pub(super) mod target {
             Ephemeral { unmade: bool, cell: Option<CellId> },
             Promoted,
         }
+        let has_outgoing_marker = super::marker_at(&entry.path)
+            .await
+            .map_err(|errno| status("checking outgoing hand-over marker", errno))?
+            .is_some();
         let kind = host_fs::blocking_async(move || -> Result<EphemeralKind, Status> {
             match local_cell::host_ephemeral(&path_for_check) {
                 Ok(true) => {
@@ -2610,10 +2607,7 @@ pub(super) mod target {
                     // even while `entry.migrating` is still `None`. Defer with `UNAVAILABLE` so
                     // the original source does not retire while onward ownership (and any staged
                     // `Head::promoting`) is unresolved (review 355 #2092, review 357 #2109).
-                    if super::marker_at(&path_for_check)
-                        .map_err(|errno| status("checking outgoing hand-over marker", errno))?
-                        .is_some()
-                    {
+                    if has_outgoing_marker {
                         return Err(Status::unavailable(format!(
                             "cell {child} has an unresolved outgoing hand-over marker"
                         )));
@@ -3089,13 +3083,13 @@ pub(super) mod target {
         }
         // Anything there, a link to nowhere among them, which the rename would replace.
         if token.is_none()
-            && host_fs::blocking_async(|| match host_fs::symlink_metadata(&path) {
-                Ok(_) => Ok(true),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
-                Err(err) => Err(err),
-            })
-            .await
-            .map_err(|err| status(format_args!("a stat of {}", path.display()), err))?
+            && match host_fs::aio::symlink_metadata(&path).await {
+                Ok(_) => true,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+                Err(err) => {
+                    return Err(status(format_args!("a stat of {}", path.display()), err));
+                }
+            }
         {
             return Err(Status::already_exists(format!("{} is there", path.display())));
         }
@@ -3110,9 +3104,7 @@ pub(super) mod target {
         if let Some((older_id, _older_path, older)) = superseded {
             forget(&daemon, older_id);
             daemon.migrations.note_incoming_superseded(child, older_id);
-            if let Err(err) =
-                host_fs::blocking_async(|| drop_staged(daemon.host.local(), &older)).await
-            {
+            if let Err(err) = drop_staged(daemon.host.local(), &older).await {
                 log::warn!("cladefsd: dropping {}, superseded: {err}", older.display());
             }
         }
@@ -3142,16 +3134,22 @@ pub(super) mod target {
         // reaping (board 8443).
         let staged = staging(&entry.path, migration);
         let already_prepared = prepared(&migration);
-        let staging = host_fs::blocking_async(|| {
+        let staging = async {
             if !already_prepared {
-                drop_staged(daemon.host.local(), &staged)?;
+                drop_staged(daemon.host.local(), &staged).await?;
             }
             // In the directory of migrated cells, there already: no directory above it made.
-            host_fs::create_dir(&staged).or_else(|err| match err.kind() {
-                std::io::ErrorKind::AlreadyExists if host_fs::is_dir(&staged)? => Ok(()),
-                _ => Err(err),
-            })
-        })
+            match host_fs::aio::create_dir(&staged).await {
+                Ok(()) => Ok(()),
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::AlreadyExists
+                        && host_fs::aio::is_dir(&staged).await? =>
+                {
+                    Ok(())
+                }
+                Err(err) => Err(err),
+            }
+        }
         .await;
         if let Err(err) = staging {
             refuse(&daemon, &host, &entry, Errno::EIO, &format!("staging failed: {err}")).await?;
@@ -3281,10 +3279,7 @@ pub(super) mod target {
                     forget(&daemon_bg, migration);
                     daemon_bg.migrations.note_incoming_superseded(child, migration);
                     let staged = staging(&entry_bg.path, migration);
-                    if let Err(err) =
-                        host_fs::blocking_async(|| drop_staged(daemon_bg.host.local(), &staged))
-                            .await
-                    {
+                    if let Err(err) = drop_staged(daemon_bg.host.local(), &staged).await {
                         log::warn!("cladefsd: dropping {}, superseded: {err}", staged.display());
                     }
                     true
@@ -3302,8 +3297,7 @@ pub(super) mod target {
                 // holding `_guard` (review 473 #2986, review 479 #3031).
                 let staged = staging(&entry_bg.path, migration);
                 // Discard scratch files after the operation. They are never published.
-                let _ =
-                    host_fs::blocking_async(|| drop_staged(daemon_bg.host.local(), &staged)).await;
+                let _ = drop_staged(daemon_bg.host.local(), &staged).await;
             }
         });
         match tokio::time::timeout(BUCKET_BOUND, rx).await {
@@ -3398,13 +3392,14 @@ pub(super) mod target {
         let migration = request.migration;
         heard(&daemon, migration);
         let staged = staging(&path, migration);
+        // Dropped, as the migration was given up as this request came: not made again.
+        let staged_there = host_fs::aio::is_dir(&staged)
+            .await
+            .map_err(|err| status(format_args!("a stat of {}", staged.display()), err))?;
+        if !staged_there {
+            return Err(Status::not_found(format!("migration {migration:x} given up")));
+        }
         let written = crate::run::off_the_runtime(move || {
-            // Dropped, as the migration was given up as this request came: not made again.
-            let staged_there = host_fs::is_dir(&staged)
-                .map_err(|err| status(format_args!("a stat of {}", staged.display()), err))?;
-            if !staged_there {
-                return Err(Status::not_found(format!("migration {migration:x} given up")));
-            }
             let dir =
                 staging_dir(&daemon, migration, &staged).map_err(|err| status("staging", err))?;
             write(&dir, request)
@@ -3679,48 +3674,45 @@ pub(super) mod target {
         // again finishes it (board 5721). A failure reading it says neither: answered so, asked
         // again later. Its files read whole for their CRCs off the runtime's workers, as all of
         // the hand-over's disk work is (board 5378).
-        let checked = {
-            let (entry, staged) = (entry.clone(), staged.clone());
-            off(move || {
-                let staged_there = host_fs::exists(&staged)
-                    .map_err(|err| status("a stat of the cell staged", err))?;
-                let moved_before = !staged_there
-                    && host_fs::exists(&entry.path)
-                        .map_err(|err| status("a stat of the cell taken", err))?;
-                let lacking = match entry.receiving() {
-                    Some((_, taken)) if taken != token => {
-                        Some(format!("it names token {token:x}, of another take of it"))
-                    }
-                    // Review 397 #2427, review 400 #2445, review 402 #2454: a pre-acceptance retry
-                    // after rename must verify both that every listed file matches its length/CRC
-                    // (`lacking`) AND that no file on disk was omitted from `files` (`extra_files`,
-                    // matching `!moved_before`'s `prune_extra_files`), before full keyed
-                    // verification below.
-                    _ if moved_before => match lacking(&entry.path, &files) {
-                        Some(lacking) => Some(lacking),
-                        None => extra_files(&entry.path, &files)
-                            .map_err(|err| status("checking moved files", err))?,
-                    },
-                    _ => match lacking(&staged, &files) {
-                        Some(lacking) => Some(lacking),
-                        // Remove any staged segments reaped on the source after an earlier round
-                        // (board 5376), plus any unlisted control files, BEFORE validating the
-                        // staged cell so a manifest omitting a required file (e.g.
-                        // `local-checkpoint` or a live segment) cannot pass validation and be
-                        // renamed into place gutted (board 8455, board 15294, review 273 #1511).
-                        // Transient prune I/O errors return a retryable error preserving staging
-                        // rather than refusing and discarding the transfer (review 273 #1516).
-                        None => {
-                            prune_extra_files(&staged, &files)
-                                .map_err(|err| status("pruning staged files", err))?;
-                            None
-                        }
-                    },
-                };
-                Ok((moved_before, lacking))
-            })
+        let staged_there = host_fs::aio::exists(&staged)
+            .await
+            .map_err(|err| status("a stat of the cell staged", err))?;
+        let moved_before = !staged_there
+            && host_fs::aio::exists(&entry.path)
+                .await
+                .map_err(|err| status("a stat of the cell taken", err))?;
+        let mut lacking = match entry.receiving() {
+            Some((_, taken)) if taken != token => {
+                Some(format!("it names token {token:x}, of another take of it"))
+            }
+            // Review 397 #2427, review 400 #2445, review 402 #2454: a pre-acceptance retry
+            // after rename must verify both that every listed file matches its length/CRC
+            // (`lacking`) AND that no file on disk was omitted from `files` (`extra_files`,
+            // matching `!moved_before`'s `prune_extra_files`), before full keyed
+            // verification below.
+            _ if moved_before => match lacking(&entry.path, &files).await {
+                Some(lacking) => Some(lacking),
+                None => extra_files(&entry.path, &files)
+                    .await
+                    .map_err(|err| status("checking moved files", err))?,
+            },
+            _ => match lacking(&staged, &files).await {
+                Some(lacking) => Some(lacking),
+                // Remove any staged segments reaped on the source after an earlier round
+                // (board 5376), plus any unlisted control files, BEFORE validating the
+                // staged cell so a manifest omitting a required file (e.g.
+                // `local-checkpoint` or a live segment) cannot pass validation and be
+                // renamed into place gutted (board 8455, board 15294, review 273 #1511).
+                // Transient prune I/O errors return a retryable error preserving staging
+                // rather than refusing and discarding the transfer (review 273 #1516).
+                None => {
+                    prune_extra_files(&staged, &files)
+                        .await
+                        .map_err(|err| status("pruning staged files", err))?;
+                    None
+                }
+            },
         };
-        let (moved_before, mut lacking) = checked.await?;
         if lacking.is_none() {
             let verify_path = if moved_before { &entry.path } else { &staged };
             lacking = ephemeral_host::verify_dir_on(&daemon.host, verify_path, &entry)
@@ -3744,14 +3736,15 @@ pub(super) mod target {
         // serving, while this build also refuses open/promote/delete/place without a non-migrating
         // journal entry (board 15089, review 323 #1893-#1895).
         daemon.migrations.staging.lock().unwrap().remove(&migration);
-        let moved = move || -> std::io::Result<()> {
+        async {
             if !moved_before {
-                sync_tree(&staged)?;
-                host_fs::rename(&staged, &into_for_move)?;
+                sync_tree(&staged).await?;
+                host_fs::aio::rename(&staged, &into_for_move).await?;
             }
-            host_fs::File::open(into_for_move.parent().unwrap_or(Path::new(".")))?.sync_all()
-        };
-        off(move || moved().map_err(|err| status("taking the cell", err))).await?;
+            host_fs::aio::sync_dir(into_for_move.parent().unwrap_or(Path::new("."))).await
+        }
+        .await
+        .map_err(|err| status("taking the cell", err))?;
         cladefs_core::faults::crashpoint!("migration::renamed");
         // Its reference written again before it is accepted (`targetRefersFirst`): a restart since
         // its prepare may have retired it, its entry's removal failing after (board 5721).
@@ -3849,40 +3842,40 @@ pub(super) mod target {
     /// Removes any files in `staged` not named in `files`: segments pre-copied in an earlier round
     /// and later reaped on the source before hand-over (board 5376), plus any unlisted control
     /// files (board 11530). Walks `staged` directly without skipping daemon marker names.
-    fn prune_extra_files(staged: &Path, files: &[FileDigest]) -> std::io::Result<()> {
+    async fn prune_extra_files(staged: &Path, files: &[FileDigest]) -> std::io::Result<()> {
         let keep: HashSet<&str> = files.iter().map(|digest| digest.path.as_str()).collect();
-        prune_dir(staged, "", &keep)
+        prune_dir(staged, &keep).await
     }
 
     /// Read-only counterpart of [`prune_extra_files`] for post-rename retries (`moved_before`,
     /// review 402 #2454): returns the first file present in `dir` that is not listed in `files`,
     /// ensuring an incomplete manifest omitting `local-checkpoint` or a live segment cannot skip
     /// source CRC comparison against the destination directory.
-    fn extra_files(dir: &Path, files: &[FileDigest]) -> std::io::Result<Option<String>> {
+    async fn extra_files(dir: &Path, files: &[FileDigest]) -> std::io::Result<Option<String>> {
         let keep: HashSet<&str> = files.iter().map(|digest| digest.path.as_str()).collect();
-        find_extra_in_dir(dir, "", &keep)
+        find_extra_in_dir(dir, &keep).await
     }
 
-    fn find_extra_in_dir(
-        dir: &Path,
-        prefix: &str,
+    async fn find_extra_in_dir(
+        root: &Path,
         keep: &HashSet<&str>,
     ) -> std::io::Result<Option<String>> {
-        for entry in host_fs::read_dir(dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            let relative =
-                if prefix.is_empty() { name.into_owned() } else { format!("{prefix}/{name}") };
-            if entry.file_type()?.is_dir() {
-                if let Some(extra) = find_extra_in_dir(&path, &relative, keep)? {
-                    return Ok(Some(extra));
+        let mut stack = vec![(root.to_owned(), String::new())];
+        while let Some((dir, prefix)) = stack.pop() {
+            let mut entries = host_fs::aio::read_dir(&dir).await?;
+            while let Some(entry) = entries.next_entry().await? {
+                let path = entry.path();
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                let relative =
+                    if prefix.is_empty() { name.into_owned() } else { format!("{prefix}/{name}") };
+                if entry.file_type().await?.is_dir() {
+                    stack.push((path, relative));
+                } else if !keep.contains(relative.as_str()) {
+                    return Ok(Some(format!(
+                        "destination holds {relative:?} which is omitted from the hand-over manifest"
+                    )));
                 }
-            } else if !keep.contains(relative.as_str()) {
-                return Ok(Some(format!(
-                    "destination holds {relative:?} which is omitted from the hand-over manifest"
-                )));
             }
         }
         Ok(None)
@@ -3942,32 +3935,24 @@ pub(super) mod target {
         .await
     }
 
-    fn prune_dir(dir: &Path, prefix: &str, keep: &HashSet<&str>) -> std::io::Result<()> {
-        for entry in host_fs::read_dir(dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            let relative =
-                if prefix.is_empty() { name.into_owned() } else { format!("{prefix}/{name}") };
-            if entry.file_type()?.is_dir() {
-                prune_dir(&path, &relative, keep)?;
-            } else if !keep.contains(relative.as_str()) {
-                host_fs::remove_file(&path)?;
+    async fn prune_dir(root: &Path, keep: &HashSet<&str>) -> std::io::Result<()> {
+        let mut stack = vec![(root.to_owned(), String::new())];
+        while let Some((dir, prefix)) = stack.pop() {
+            let mut entries = host_fs::aio::read_dir(&dir).await?;
+            while let Some(entry) = entries.next_entry().await? {
+                let path = entry.path();
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                let relative =
+                    if prefix.is_empty() { name.into_owned() } else { format!("{prefix}/{name}") };
+                if entry.file_type().await?.is_dir() {
+                    stack.push((path, relative));
+                } else if !keep.contains(relative.as_str()) {
+                    host_fs::aio::remove_file(&path).await?;
+                }
             }
         }
         Ok(())
-    }
-
-    /// Runs `work`, of the host's disk, off the runtime's workers ([`run::off_the_runtime`]): a
-    /// hand-over's reads and syncs held a bucket runtime's worker for as long as a cell's files
-    /// took to read whole and sync (board 5378).
-    ///
-    /// [`run::off_the_runtime`]: super::super::run::off_the_runtime
-    async fn off<T: Send + 'static>(
-        work: impl FnOnce() -> Result<T, Status> + Send + 'static,
-    ) -> Result<T, Status> {
-        crate::run::off_the_runtime(work).await.map_err(|err| status("its disk work", err))?
     }
 
     /// Gives the migration `request` names up, if this host holds it not yet.
@@ -4041,9 +4026,7 @@ pub(super) mod target {
             forget(daemon, migration);
             if retired.is_ok() {
                 let staged = staging(&entry.path, migration);
-                if let Err(err) =
-                    host_fs::blocking_async(|| drop_staged(daemon.host.local(), &staged)).await
-                {
+                if let Err(err) = drop_staged(daemon.host.local(), &staged).await {
                     log::warn!("cladefsd: dropping {}, refused: {err}", staged.display());
                 }
             }
@@ -4063,11 +4046,14 @@ pub(super) mod target {
     /// Removes the directory `staged`, if there, durably: no crash brings it back. cladefs: as a
     /// cell directory goes (`local_cell::remove_cell_dir`), so that what its files took of the
     /// disk, counted as they were staged, goes with them (board 8451).
-    fn drop_staged(local: &Arc<local_cell::Host>, staged: &Path) -> std::io::Result<()> {
-        if !host_fs::exists(staged)? {
+    async fn drop_staged(local: &Arc<local_cell::Host>, staged: &Path) -> std::io::Result<()> {
+        if !host_fs::aio::exists(staged).await? {
             return Ok(());
         }
-        local_cell::remove_cell_dir_on(local, staged).map_err(std::io::Error::other)
+        host_fs::blocking_async(|| {
+            local_cell::remove_cell_dir_on(local, staged).map_err(std::io::Error::other)
+        })
+        .await
     }
 
     /// Notes migration `migration` goes on, its source there still: `NOT_FOUND` if this host
@@ -4292,23 +4278,28 @@ pub(super) mod target {
 
     /// What `staged` lacks of `files`, each of its length, of its CRC if named: the first file it
     /// lacks so, if any. A cell has files: a hand-over naming none names no cell.
-    fn lacking(staged: &Path, files: &[FileDigest]) -> Option<String> {
+    async fn lacking(staged: &Path, files: &[FileDigest]) -> Option<String> {
         if files.is_empty() {
             return Some("the hand-over names no file".to_owned());
         }
-        files.iter().find_map(|FileDigest { path, len, crc }| {
+        for FileDigest { path, len, crc } in files {
             let Some(at) = within(staged, path) else {
                 return Some(format!("{path:?} leaves the cell"));
             };
-            let found = host_fs::metadata(&at).map(|metadata| metadata.len());
+            let found = host_fs::aio::metadata(&at).await.map(|metadata| metadata.len());
             // Unread: said below, with the error.
             if found.as_ref().ok() != Some(len) {
                 return Some(format!("{path}: {found:?} bytes, not {len}"));
             }
-            // Unread: no CRC, which differs from the one named, said below.
-            let found = crc.and_then(|_| crc_of(&at).ok());
-            (crc.is_some() && found != *crc).then(|| format!("{path}: CRC {found:?}, not {crc:?}"))
-        })
+            if let Some(expected) = crc {
+                // Unread: no CRC, which differs from the one named, said below.
+                let found = crc_of(&at).await.ok();
+                if found != Some(*expected) {
+                    return Some(format!("{path}: CRC {found:?}, not {crc:?}"));
+                }
+            }
+        }
+        None
     }
 
     /// cladefs: the path in `staged` a peer's `path` names, if it names one in it: of names, each
@@ -4321,16 +4312,25 @@ pub(super) mod target {
     }
 
     /// Syncs every file and directory under `dir`, and it.
-    fn sync_tree(dir: &Path) -> std::io::Result<()> {
-        for entry in host_fs::read_dir(dir)? {
-            let path = entry?.path();
-            if host_fs::is_dir(&path)? {
-                sync_tree(&path)?;
-            } else {
-                host_fs::File::open(&path)?.sync_all()?;
+    async fn sync_tree(root: &Path) -> std::io::Result<()> {
+        let mut stack = vec![root.to_owned()];
+        let mut dirs_post = Vec::new();
+        while let Some(dir) = stack.pop() {
+            dirs_post.push(dir.clone());
+            let mut entries = host_fs::aio::read_dir(&dir).await?;
+            while let Some(entry) = entries.next_entry().await? {
+                let path = entry.path();
+                if host_fs::aio::is_dir(&path).await? {
+                    stack.push(path);
+                } else {
+                    host_fs::aio::File::open(&path).await?.sync_all().await?;
+                }
             }
         }
-        host_fs::File::open(dir)?.sync_all()
+        for dir in dirs_post.into_iter().rev() {
+            host_fs::aio::sync_dir(&dir).await?;
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -4424,7 +4424,11 @@ pub(super) mod target {
             assert_eq!(std::fs::metadata(staged.join("small")).unwrap().len(), 1 << 20);
             disk.govern(u64::MAX, 0, false);
             drop(staging);
-            drop_staged(cladefs_core::Host::process().local(), &staged).unwrap();
+            futures::executor::block_on(drop_staged(
+                cladefs_core::Host::process().local(),
+                &staged,
+            ))
+            .unwrap();
             assert!(!staged.exists());
             assert_eq!(disk.cells.bytes(), before);
         }
@@ -5087,9 +5091,15 @@ pub(super) mod target {
             let dir = tempfile::tempdir().unwrap();
             std::fs::write(dir.path().join("kept"), b"x").unwrap();
             let digest = |path: &str, len| FileDigest { path: path.to_owned(), len, crc: None };
-            assert_eq!(lacking(dir.path(), &[digest("kept", 1)]), None);
             assert_eq!(
-                lacking(dir.path(), &[digest("kept", 1), digest("/dev/zero", 0)]),
+                futures::executor::block_on(lacking(dir.path(), &[digest("kept", 1)])),
+                None
+            );
+            assert_eq!(
+                futures::executor::block_on(lacking(
+                    dir.path(),
+                    &[digest("kept", 1), digest("/dev/zero", 0)]
+                )),
                 Some("\"/dev/zero\" leaves the cell".to_owned())
             );
         }
@@ -5116,11 +5126,15 @@ pub(super) mod target {
                 write(&staging, request).unwrap();
                 let path = dir.path().join(&name);
                 assert_eq!(std::fs::read(&path).unwrap(), data, "len {len}");
-                assert_eq!(crc_of(&path).unwrap(), extent_frame::crc(&data), "crc len {len}");
+                assert_eq!(
+                    futures::executor::block_on(crc_of(&path)).unwrap(),
+                    extent_frame::crc(&data),
+                    "crc len {len}"
+                );
             }
             // Refused when the filesystem cannot bypass the host OS page cache.
             fail::cfg("direct::bypass", "return").unwrap();
-            let err_crc = crc_of(&dir.path().join("f-13"));
+            let err_crc = futures::executor::block_on(crc_of(&dir.path().join("f-13")));
             let err_write = write(
                 &staging,
                 MigrateFileRequest {
@@ -5173,7 +5187,7 @@ pub(super) mod target {
                 FileDigest { path: "store".into(), len: 4, crc: None },
                 FileDigest { path: "segments/1/2".into(), len: 16, crc: None },
             ];
-            prune_extra_files(dir.path(), &keep).unwrap();
+            futures::executor::block_on(prune_extra_files(dir.path(), &keep)).unwrap();
             assert!(dir.path().join("store").exists());
             assert!(seg_dir.join("2").exists());
             assert!(!seg_dir.join("1").exists(), "stale pre-copied segment must be pruned");
@@ -5242,7 +5256,7 @@ pub(super) mod target {
                 ..prepare_of(migration, to)
             };
             let (incarnation, token) = runtime.block_on(prepare(daemon, req)).unwrap();
-            for subdir in dirs(src).unwrap() {
+            for subdir in runtime.block_on(dirs(src)).unwrap() {
                 let piece = MigrateFileRequest {
                     migration,
                     path: format!("{subdir}/"),
@@ -5253,7 +5267,7 @@ pub(super) mod target {
                 };
                 runtime.block_on(file(daemon, piece)).unwrap();
             }
-            let digests = named(src).unwrap();
+            let digests = runtime.block_on(named(src)).unwrap();
             for digest in &digests {
                 let bytes = std::fs::read(src.join(&digest.path)).unwrap();
                 let piece = MigrateFileRequest {
@@ -5336,7 +5350,7 @@ pub(super) mod target {
                 ..prepare_of(migration, to)
             };
             let (incarnation, token) = runtime.block_on(prepare(daemon, req)).unwrap();
-            for subdir in dirs(src).unwrap() {
+            for subdir in runtime.block_on(dirs(src)).unwrap() {
                 let piece = MigrateFileRequest {
                     migration,
                     path: format!("{subdir}/"),
@@ -5347,7 +5361,7 @@ pub(super) mod target {
                 };
                 runtime.block_on(file(daemon, piece)).unwrap();
             }
-            let digests = named(src).unwrap();
+            let digests = runtime.block_on(named(src)).unwrap();
             for digest in &digests {
                 let bytes = std::fs::read(src.join(&digest.path)).unwrap();
                 let piece = MigrateFileRequest {

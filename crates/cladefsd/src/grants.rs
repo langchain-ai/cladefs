@@ -23,6 +23,7 @@ use std::sync::{Arc, Condvar, Mutex};
 /// re-grants serialize cleanly and failed cleanup can be retried; board 15892, review 566 #3642,
 /// review 567 #3645/#3648).
 struct LockState {
+    // Tenant Unix socket lock file lives on the host outside the simulation.
     lock: Option<std::fs::File>,
     lock_dir: PathBuf,
     pin_path: PathBuf,
@@ -125,6 +126,7 @@ impl Grants {
         let (uid, gid) = owner(given);
         let mut canon = Vec::with_capacity(dirs.len());
         for dir in dirs {
+            // Tenant socket grant directory canonicalization runs outside the simulation.
             canon.push(dir.canonicalize().map_err(errno)?);
         }
         canon.sort();
@@ -315,11 +317,13 @@ fn owner((uid, gid): (Option<u32>, Option<u32>)) -> (u32, u32) {
 
 /// Gives the socket at `socket` to `uid` and `gid`, connectable by them alone.
 fn give(socket: &Path, uid: u32, gid: u32) -> Result<(), Errno> {
+    // Tenant Unix sockets live on the host outside the simulation.
     std::os::unix::fs::chown(socket, Some(uid), Some(gid)).map_err(errno)?;
     std::fs::set_permissions(socket, std::fs::Permissions::from_mode(MODE)).map_err(errno)
 }
 
 fn remove_file_if_present(path: &Path) -> std::io::Result<()> {
+    // Tenant Unix sockets and sidecars live on the host outside the simulation.
     match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -328,6 +332,7 @@ fn remove_file_if_present(path: &Path) -> std::io::Result<()> {
 }
 
 fn remove_dir_if_present(path: &Path) -> std::io::Result<()> {
+    // Tenant Unix socket lock directories live on the host outside the simulation.
     match std::fs::remove_dir(path) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),

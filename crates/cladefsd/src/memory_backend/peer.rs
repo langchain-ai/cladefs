@@ -22,6 +22,7 @@ pub(super) use macos::Peer;
 #[cfg(target_os = "linux")]
 mod linux {
     use super::getsockopt;
+    // VM memory backend opens Linux /proc/<pid>/mem and pagemap outside the simulation.
     use std::fs::{File, OpenOptions};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::fs::FileExt;

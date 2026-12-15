@@ -19,7 +19,7 @@ use crate::pages::{Cached, PageCache, WeakCached};
 use crate::sync::Mutex;
 use std::collections::HashMap;
 use std::io;
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 /// A directory, `D`, its extents' files through a page cache. See the module docs.
@@ -190,17 +190,20 @@ impl<D: Dir> Dir for CachedDir<D> {
     /// A file given to the host by its path, as the host's cache of objects takes one by renaming
     /// it (TASK-165.8), has its dirty pages written back first, and, taken, its pages dropped: the
     /// host reads and moves it around the cache.
-    fn give(&self, path: &str, to: &mut dyn FnMut(&Path) -> io::Result<bool>) -> io::Result<bool> {
-        let cached = self.cached(path);
-        if let Some(cached) = &cached {
+    fn prepare_give(&self, path: &str) -> io::Result<Option<PathBuf>> {
+        if let Some(cached) = self.cached(path) {
             cached.write_back_whole()?;
         }
-        let given = self.shared.dir.give(path, to)?;
-        if given && let Some(cached) = cached {
-            self.shared.files.lock().unwrap().remove(path);
+        self.shared.dir.prepare_give(path)
+    }
+
+    fn finish_give(&self, path: &str) {
+        if let Some(cached) =
+            self.shared.files.lock().unwrap().remove(path).and_then(|weak| weak.upgrade())
+        {
             cached.cancel();
         }
-        Ok(given)
+        self.shared.dir.finish_give(path);
     }
 
     fn concurrent(&self) -> bool {

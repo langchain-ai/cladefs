@@ -1382,11 +1382,10 @@ pub(crate) struct Cas {
     /// Becomes `true` once every recovered `.up` pack has been reconciled against `_cas/index/`
     /// manifests (immediately `true` when no `.up` files were recovered; board 16051).
     up_reconciled: tokio::sync::watch::Sender<bool>,
-    /// Serializes blocking pack unlinks across `evict_asked` and synchronous `evict_for_write`
-    /// calls on `runtime.off_workers` so concurrent puts observe completed unlinks and never
-    /// double-spend physical disk headroom (board 16099). Lock order: acquired ONLY on
-    /// `off_workers`, strictly outside `index`, `store.packs`, and `pack.named`.
-    unlink_lock: Mutex<()>,
+    /// Serializes async pack unlinks across `evict_asked`, `evict_for_write`, and discard paths
+    /// so concurrent puts observe completed unlinks and never double-spend physical disk headroom
+    /// (board 16099). Lock order: strictly outside `index`, `store.packs`, and `pack.named`.
+    unlink_lock: tokio::sync::Mutex<()>,
     evicting: Evicting,
     announcing: Announcing,
     /// The blobs read from elsewhere being kept on this host's disk as a cache: each once at a
@@ -1508,19 +1507,19 @@ pub(crate) async fn start_on(
     )
     .await
     .map_err(|err| failed(format!("reading bucket identity: {err}")))?;
-    let (cas, tasks) = host_fs::blocking_async(|| {
-        let disk = HostDisk::of_on(daemon.host.bucket_host(), &root)?;
-        Cas::open(
-            mesh,
-            settings,
-            bucket,
-            &origin_bucket,
-            legacy_origin.as_deref(),
-            &dir,
-            disk,
-            runtime,
-        )
-    })
+    let disk = host_fs::blocking_async(|| HostDisk::of_on(daemon.host.bucket_host(), &root))
+        .await
+        .map_err(|err| failed(format!("its packs in {}: {err}", dir.display())))?;
+    let (cas, tasks) = Cas::open(
+        mesh,
+        settings,
+        bucket,
+        &origin_bucket,
+        legacy_origin.as_deref(),
+        &dir,
+        disk,
+        runtime,
+    )
     .await
     .map_err(|err| failed(format!("its packs in {}: {err}", dir.display())))?;
     if daemon.cas.set(Arc::clone(&cas)).is_err() {
@@ -1555,7 +1554,7 @@ impl Cas {
     /// left open closed, those not yet in the bucket handed to be), its bucket `bucket`, its peers
     /// `mesh`'s, its tasks to run on `runtime` (and the [`Tasks`] its caller runs).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn open(
+    pub(crate) async fn open(
         mesh: Arc<dyn peer::Mesh>,
         settings: Settings,
         bucket: Arc<ObjectBucket>,
@@ -1583,10 +1582,11 @@ impl Cas {
             ACTIONS_BYTES,
             cache_fill_limit,
         )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn open_with_limits(
+    pub(crate) async fn open_with_limits(
         mesh: Arc<dyn peer::Mesh>,
         settings: Settings,
         bucket: Arc<ObjectBucket>,
@@ -1606,7 +1606,8 @@ impl Cas {
             origin_bucket,
             legacy_origin_bucket,
             &settings.prefix,
-        )?;
+        )
+        .await?;
         let (writer, writing) = store::Writer::with_limit(writer_queue_bytes);
         let index_entries = settings.index_entries;
         let memory_bytes = settings.memory_bytes;
@@ -1650,7 +1651,7 @@ impl Cas {
             indexed: tokio::sync::watch::channel(false).0,
             unverified_up: Mutex::new(unverified_up),
             up_reconciled: tokio::sync::watch::channel(reconciled_initially).0,
-            unlink_lock: Mutex::new(()),
+            unlink_lock: tokio::sync::Mutex::new(()),
             evicting: Evicting { asked: AtomicU64::new(u64::MAX), running: AtomicBool::new(false) },
             announcing: Announcing::default(),
             caching: Mutex::default(),
@@ -3224,7 +3225,7 @@ impl Cas {
     /// pack has a corrupt table or different entries (a replacement pack lives at `key`), discards
     /// the stale local `.up` pack without marking it verified so evicted-index lookups can never
     /// resurrect false remote coordinates (board 16051, review 595 #3765/#3768, review 612 #3860).
-    pub(crate) fn mark_up_manifested(&self, key: &str, remote_table: &format::Table) {
+    pub(crate) async fn mark_up_manifested(&self, key: &str, remote_table: &format::Table) {
         if *self.up_reconciled.borrow() {
             return;
         }
@@ -3241,11 +3242,11 @@ impl Cas {
                 );
                 let key_arc: Arc<str> = Arc::from(key);
                 self.replace_pack_entries_from_manifest(&key_arc, remote_table);
-                local_cell::upload::blocking(|| {
-                    let _unlink = self.unlink_lock.lock().unwrap();
-                    self.store.discard(&pack);
+                {
+                    let _unlink = self.unlink_lock.lock().await;
+                    self.store.discard(&pack).await;
                     self.forget_local(std::slice::from_ref(&pack));
-                });
+                }
             } else {
                 let allow_local = {
                     let retired_packs = self.retired_packs.lock().unwrap();
@@ -3260,7 +3261,7 @@ impl Cas {
                 // File is already named `.up`; `manifested` flips it out of `pending_manifest` into
                 // `evictable` without any filesystem rename, and only now do we index its local
                 // copy (review 622 #3924).
-                let _ = self.store.manifested(&pack);
+                let _ = self.store.manifested(&pack).await;
                 if allow_local {
                     self.learn_pack(&pack);
                 }
@@ -3288,7 +3289,7 @@ impl Cas {
     /// `retired_packs` when `retire_remote_key` is `true` (missing or corrupt remote object), so a
     /// valid replacement object at `key` stays discoverable (review 595 #3765/#3766/#3767, review
     /// 605 #3831).
-    pub(crate) fn retire_recovered_up(
+    pub(crate) async fn retire_recovered_up(
         &self,
         key: &Arc<str>,
         pack: &Arc<store::Pack>,
@@ -3305,11 +3306,9 @@ impl Cas {
         if retire_remote_key {
             self.retire_pack(key);
         }
-        local_cell::upload::blocking(|| {
-            let _unlink = self.unlink_lock.lock().unwrap();
-            self.store.discard(pack);
-            self.forget_local(std::slice::from_ref(pack));
-        });
+        let _unlink = self.unlink_lock.lock().await;
+        self.store.discard(pack).await;
+        self.forget_local(std::slice::from_ref(pack));
     }
 
     /// Commits one bounded reconciled batch of verified unmanifested legacy `.up` packs: removes
@@ -3370,10 +3369,10 @@ impl Cas {
         evictable.saturating_add(non_evictable) > self.write_disk_cap(enforce_zero, enforce_cas_cap)
     }
 
-    /// Blocking implementation of write-time physical eviction shared by async puts/cache fills,
+    /// Async implementation of write-time physical eviction shared by async puts/cache fills,
     /// pack-rollover trailer reservations (review 605 #3835), and repair repacks (review 605
     /// #3840).
-    pub(crate) fn evict_for_write_blocking(
+    pub(crate) async fn evict_for_write_locked(
         &self,
         enforce_zero: bool,
         enforce_cas_cap: bool,
@@ -3381,7 +3380,7 @@ impl Cas {
         if !self.needs_evict_for_write_with(enforce_zero, enforce_cas_cap) {
             return Ok(());
         }
-        let _unlink = self.unlink_lock.lock().unwrap();
+        let _unlink = self.unlink_lock.lock().await;
         let mut failed_unlinks = 0usize;
         loop {
             let cap = self.write_disk_cap(enforce_zero, enforce_cas_cap);
@@ -3390,7 +3389,7 @@ impl Cas {
                 break;
             }
             self.forget_local(&chosen);
-            failed_unlinks = self.store.remove(chosen);
+            failed_unlinks = self.store.remove(chosen).await;
             if failed_unlinks > 0 {
                 break;
             }
@@ -3408,34 +3407,21 @@ impl Cas {
         }
     }
 
-    /// Synchronously unlinks evictable cache/uploaded packs on the CAS runtime's blocking pool
-    /// until `evictable_bytes + non_evictable <= cap`, accounting for ALL concurrent admitted
-    /// writes and failing with `RESOURCE_EXHAUSTED` if required unlinks fail to free physical
-    /// headroom (review 578 #3718, board 16099 / review 582 #3730).
+    /// Unlinks evictable cache/uploaded packs until `evictable_bytes + non_evictable <= cap`,
+    /// accounting for ALL concurrent admitted writes and failing with `RESOURCE_EXHAUSTED` if
+    /// required unlinks fail to free physical headroom (review 578 #3718, board 16099 / review
+    /// 582 #3730).
     async fn evict_for_write(self: &Arc<Self>) -> Result<(), Status> {
         self.evict_for_write_with(true).await
     }
 
     async fn evict_for_write_with(self: &Arc<Self>, enforce_zero: bool) -> Result<(), Status> {
-        if !self.needs_evict_for_write_with(enforce_zero, true) {
-            return Ok(());
-        }
-        let cas = Arc::clone(self);
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-        self.runtime.off_workers(move || {
-            let outcome = cas.evict_for_write_blocking(enforce_zero, true);
-            // A closed channel means the receiver has gone.
-            let _ = done_tx.send(outcome);
-        });
-        match done_rx.await {
-            Ok(outcome) => outcome,
-            Err(_) => Err(Status::unavailable("CAS eviction worker stopped")),
-        }
+        self.evict_for_write_locked(enforce_zero, true).await
     }
 
-    /// Gives back packs until all take `most` of the disk at most, oldest first, off the runtime's
-    /// workers and with no lock held as their files are removed (review 501 finding 3146): one
-    /// eviction at a time, which leaves the least asked of it meanwhile.
+    /// Gives back packs until all take `most` of the disk at most, oldest first, with no lock held
+    /// as their files are removed (review 501 finding 3146): one eviction at a time, which leaves
+    /// the least asked of it meanwhile.
     fn evict_soon(&self, most: u64) {
         let most = most.min(self.store.disk().spare_for_cas());
         if self.store.bytes() <= most && self.store.cache_pinned() <= most {
@@ -3452,20 +3438,20 @@ impl Cas {
             return;
         }
         let Some(cas) = self.me.upgrade() else { return };
-        self.runtime.off_workers(move || cas.evict_asked());
+        self.runtime.spawn(async move { cas.evict_asked().await });
     }
 
     /// Gives back what was asked ([`Cas::evict_soon`]) until nothing more is.
-    fn evict_asked(&self) {
+    async fn evict_asked(&self) {
         loop {
             let most = self.evicting.asked.swap(u64::MAX, Ordering::SeqCst);
             if most != u64::MAX {
-                let _unlink = self.unlink_lock.lock().unwrap();
+                let _unlink = self.unlink_lock.lock().await;
                 let chosen = self.store.select(most);
                 // Out of the store, then forgotten: a place of one of them being noted meanwhile
                 // finds it gone, or is forgotten here ([`Cas::place`]).
                 self.forget_local(&chosen);
-                self.store.remove(chosen);
+                self.store.remove(chosen).await;
                 continue;
             }
             self.evicting.running.store(false, Ordering::SeqCst);
@@ -3570,7 +3556,7 @@ impl Cas {
         if local.stored.raw_len != digest.size {
             return None;
         }
-        match self.store.read(local.pack, &digest.sha, &local.stored) {
+        match self.store.read(local.pack, &digest.sha, &local.stored).await {
             Ok(Some(blob)) => {
                 let blob: Arc<[u8]> = blob.into();
                 bucket_cell::buggify::probe("cas_hit_disk");
@@ -3750,10 +3736,8 @@ impl Cas {
                     continue;
                 }
             }
-            let written = host_fs::blocking_async(|| {
-                self.store.pack_of(std::slice::from_ref(&record), reservation.total())
-            })
-            .await;
+            let written =
+                self.store.pack_of(std::slice::from_ref(&record), reservation.total()).await;
             match written {
                 Ok(pack) => {
                     // Commit the reservation. Its byte count is already accounted for.
@@ -4059,17 +4043,14 @@ impl Cas {
             return Err(refused);
         }
         let mut streaming_pack =
-            host_fs::blocking_async(|| self.store.begin_stream_pack(digest.size, reservation))
-                .await
-                .map_err(|err| {
-                    Status::unavailable(format!("keeping the blob on the host's disk: {err}"))
-                })?;
+            self.store.begin_stream_pack(digest.size, reservation).await.map_err(|err| {
+                Status::unavailable(format!("keeping the blob on the host's disk: {err}"))
+            })?;
         let mut written = first.data.len() as u64;
         if !first.data.is_empty()
-            && let Err(err) =
-                host_fs::blocking_async(|| streaming_pack.write_chunk(&first.data)).await
+            && let Err(err) = streaming_pack.write_chunk(&first.data).await
         {
-            host_fs::blocking_async(|| streaming_pack.abort()).await;
+            streaming_pack.abort().await;
             return Err(Status::unavailable(format!("keeping the blob on the host's disk: {err}")));
         }
         loop {
@@ -4077,19 +4058,17 @@ impl Cas {
                 Ok(Some(chunk)) => chunk,
                 Ok(None) => break,
                 Err(status) => {
-                    host_fs::blocking_async(|| streaming_pack.abort()).await;
+                    streaming_pack.abort().await;
                     return Err(status);
                 }
             };
             if let Err(status) = check_next(&next, written) {
-                host_fs::blocking_async(|| streaming_pack.abort()).await;
+                streaming_pack.abort().await;
                 return Err(status);
             }
             if !next.data.is_empty() {
-                if let Err(err) =
-                    host_fs::blocking_async(|| streaming_pack.write_chunk(&next.data)).await
-                {
-                    host_fs::blocking_async(|| streaming_pack.abort()).await;
+                if let Err(err) = streaming_pack.write_chunk(&next.data).await {
+                    streaming_pack.abort().await;
                     return Err(Status::unavailable(format!(
                         "keeping the blob on the host's disk: {err}"
                     )));
@@ -4097,7 +4076,7 @@ impl Cas {
                 written += next.data.len() as u64;
             }
         }
-        let pack = match host_fs::blocking_async(|| streaming_pack.finish(digest.sha)).await {
+        let pack = match streaming_pack.finish(digest.sha).await {
             Ok(pack) => pack,
             Err(store::StreamFinishError::Mismatch(msg)) => {
                 return Err(Status::invalid_argument(msg));
@@ -4269,10 +4248,7 @@ impl Cas {
                             ok = false;
                             break;
                         };
-                        let pack_ref = Arc::clone(&pack);
-                        let read =
-                            host_fs::blocking_async(move || pack_ref.read_slice(file_off, take))
-                                .await;
+                        let read = pack.read_slice(file_off, take).await;
                         let buf = match read {
                             Ok(buf) => buf,
                             Err(err) => {

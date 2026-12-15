@@ -109,10 +109,12 @@ const CLOSE_WAIT: std::time::Duration = std::time::Duration::MAX;
 /// names it.
 pub(super) fn cell_dir_key(path: &Path) -> PathBuf {
     local_cell::upload::blocking(|| {
+        // sync host_fs: synchronous table/grant key canonicalization called from lock guards and sync APIs.
         if let Ok(path) = host_fs::canonicalize(&path) {
             return path;
         }
         // A cell not yet made: where it will be.
+        // sync host_fs: synchronous table/grant key canonicalization called from lock guards and sync APIs.
         match (path.parent().map(host_fs::canonicalize), path.file_name()) {
             (Some(Ok(parent)), Some(name)) => parent.join(name),
             _ => path.to_owned(),
@@ -1521,7 +1523,7 @@ async fn opened_at(
         };
         // A stat that fails is no answer: nothing made over what may be there (board 14795).
         let there = match new {
-            Some(_) => host_fs::blocking_async(|| host_fs::exists(path))
+            Some(_) => host_fs::aio::exists(path)
                 .await
                 .map_err(|err| cladefs_core::Error::new(err).context("a stat of the cell"))?,
             None => true,
@@ -1889,14 +1891,9 @@ async fn made_cell(
             remove_unmade_bucket_cell(daemon, &path).await?;
         }
     }
-    let checked = path.clone();
-    blocking(move || {
-        if exists(&checked)? {
-            return Err(Errno::EEXIST);
-        }
-        Ok(())
-    })
-    .await?;
+    if exists(&path).await? {
+        return Err(Errno::EEXIST.into());
+    }
     if ephemeral {
         if cell.id != 0 || token.is_some() || upload_interval.is_some() {
             return Err(Errno::EINVAL.into());
@@ -1975,14 +1972,9 @@ pub(super) async fn take_disk_cell_open(
     arena: Arc<Arena>,
     shared_arena: Option<Arc<Arena>>,
 ) -> Result<CellId, CellError> {
-    let checked = final_path.to_owned();
-    blocking(move || {
-        if exists(&checked)? {
-            return Err(Errno::EEXIST);
-        }
-        Ok(())
-    })
-    .await?;
+    if exists(final_path).await? {
+        return Err(Errno::EEXIST.into());
+    }
     let open_cell = attached_detailed_for(daemon, final_path, Some(cell), None, async |keeping| {
         let interval = upload_interval.unwrap_or(keeping.interval);
         let keeping = local_cell::upload::Options { interval, fsync, force_drop_wal, ..keeping };
@@ -2038,8 +2030,9 @@ pub(super) async fn create_minted_with_fsync(
     fsync: bucket_cell::layout::Fsync,
 ) -> Result<CellId, CellError> {
     let _held = hold(daemon, &path).await?;
-    let checked = path.clone();
-    blocking(move || if exists(&checked)? { Err(Errno::EEXIST) } else { Ok(()) }).await?;
+    if exists(&path).await? {
+        return Err(Errno::EEXIST.into());
+    }
     let (made, closing) = attached_detailed(daemon, &path, async |keeping| {
         let interval = upload_interval.unwrap_or(keeping.interval);
         let keeping = local_cell::upload::Options { interval, fsync, ..keeping };
@@ -2086,14 +2079,9 @@ pub(super) async fn import_disk(
     }
     let _held = hold(daemon, &path).await?;
     remove_unmade_bucket_cell(daemon, &path).await?;
-    let checked = path.clone();
-    blocking(move || {
-        if exists(&checked)? {
-            return Err(Errno::EEXIST);
-        }
-        Ok(())
-    })
-    .await?;
+    if exists(&path).await? {
+        return Err(Errno::EEXIST.into());
+    }
     blocking(|| {
         fail::fail_point!("cladefsd::import");
         Ok(())
@@ -2127,14 +2115,9 @@ pub(super) async fn import_memory(
     }
     let _held = hold(daemon, &path).await?;
     remove_unmade_bucket_cell(daemon, &path).await?;
-    let checked = path.clone();
-    blocking(move || {
-        if exists(&checked)? {
-            return Err(Errno::EEXIST);
-        }
-        Ok(())
-    })
-    .await?;
+    if exists(&path).await? {
+        return Err(Errno::EEXIST.into());
+    }
     let keeping = keeping_for(daemon, &path)?;
     cladefs_core::caller::finish_to_end(cladefs_fs::import::import_memory_keeping_on(
         &daemon.host,
@@ -2167,14 +2150,7 @@ pub(super) async fn cleanup_staged_cell(daemon: &Arc<Daemon>, staged: &Path) {
         );
         return;
     }
-    let local = Arc::clone(daemon.host.local());
-    let staged = staged.to_owned();
-    // Discard scratch files after the operation. They are never published.
-    let _ = blocking(move || {
-        discard_staged(&local, &staged);
-        Ok(())
-    })
-    .await;
+    discard_staged(daemon.host.local(), staged).await;
 }
 
 /// Retires and removes any owned `.staging-*` directories left behind by a prior failed create or
@@ -2199,11 +2175,14 @@ pub(super) async fn reap_owned_staging(daemon: &Arc<Daemon>, pending: Vec<PathBu
 
 /// Removes a non-owned failed staging directory without erasing pending owned bucket retirement
 /// records (`store` + owned `UNMADE`; review 444 #2816).
-pub(super) fn discard_staged(local: &Arc<local_cell::Host>, staged: &Path) {
-    match host_fs::exists(staged) {
+pub(super) async fn discard_staged(local: &Arc<local_cell::Host>, staged: &Path) {
+    match host_fs::aio::exists(staged).await {
         Ok(false) => {}
         Ok(true) => {
-            if let Err(err) = local_cell::remove_unmade_local_only_on(local, staged) {
+            if let Err(err) =
+                host_fs::blocking_async(|| local_cell::remove_unmade_local_only_on(local, staged))
+                    .await
+            {
                 log::warn!("cladefsd: removing {}, staged: {err:#}", staged.display());
             }
         }
@@ -2213,15 +2192,15 @@ pub(super) fn discard_staged(local: &Arc<local_cell::Host>, staged: &Path) {
 
 /// Whether something is at `path` on the host's disk: a `stat` that fails, said, is `EIO`, never
 /// taken for nothing there (boards 14722, 14795).
-pub(super) fn exists(path: &Path) -> Result<bool, Errno> {
-    host_fs::exists(path).map_err(|err| stat_failed(path, err))
+pub(super) async fn exists(path: &Path) -> Result<bool, Errno> {
+    host_fs::aio::exists(path).await.map_err(|err| stat_failed(path, err))
 }
 
 /// Whether any directory entry exists at `path` (including a dangling symlink), checked via
 /// `lstat` (`symlink_metadata`) so broken symlinks at cell paths are not mistaken for absent
 /// directories (board 15682, hotbed review 264 #1448).
-pub(super) fn entry_exists(path: &Path) -> Result<bool, Errno> {
-    match host_fs::symlink_metadata(path) {
+pub(super) async fn entry_exists(path: &Path) -> Result<bool, Errno> {
+    match host_fs::aio::symlink_metadata(path).await {
         Ok(_) => Ok(true),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(err) => Err(stat_failed(path, err)),
@@ -2525,9 +2504,7 @@ pub(super) async fn fork_local_with_fsync(
     let source_capacity = reader.info()?.capacity;
     let (path, child) = new_managed_cell(daemon, disk, child_tenant).await?;
     let held = hold_to_fork(daemon, &path).await?;
-    let at = path.clone();
-    let fresh =
-        !blocking(move || host_fs::exists(&at).map_err(|err| stat_failed(&at, err))).await?;
+    let fresh = !exists(&path).await?;
     let forked = async {
         // What its child's guest will read, fetched as the fork is made, once its asking is found
         // sound (board 16958, review 1012).
@@ -2882,13 +2859,7 @@ async fn acquire_for_fork(
                         // `ENOENT` under `hold` while preserving disk I/O and corrupt-description
                         // errors from `open_here_detailed` (review 897 #5268, review 902 #5310).
                         let desc_path = from.join("store");
-                        let present =
-                            blocking(move || match host_fs::symlink_metadata(&desc_path) {
-                                Ok(_) => Ok(true),
-                                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
-                                Err(err) => Err(stat_failed(&desc_path, err)),
-                            })
-                            .await?;
+                        let present = entry_exists(&desc_path).await?;
                         if !present {
                             return Ok(Err(Errno::ENOENT.into()));
                         }
@@ -2950,9 +2921,7 @@ async fn fork_live_local_held(
         let (path, child) =
             new_managed_cell_in(held.open_cell.bucket(), disk, child_tenant).await?;
         let child_held = hold_to_fork(daemon, &path).await?;
-        let at = path.clone();
-        let fresh =
-            !blocking(move || host_fs::exists(&at).map_err(|err| stat_failed(&at, err))).await?;
+        let fresh = !exists(&path).await?;
         let opened = attached_detailed(daemon, &path, async |keeping| {
             let keeping = local_cell::upload::Options { fsync, ..keeping };
             let opening = Opening::keeping_on(
@@ -4131,96 +4100,86 @@ pub(crate) async fn resume_tombstoned_deletions(daemon: &Arc<Daemon>) -> anyhow:
     let Some(pool) = daemon.disk_pool().cloned() else {
         return Ok(());
     };
-    let pool_scan = Arc::clone(&pool);
-    let host_scan = daemon.host.clone();
-    let actions: Vec<BootTombstoneAction> = blocking(move || {
-        let mut found = Vec::new();
-        for disk in pool_scan.disks() {
-            let tenants = match host_fs::read_dir(&disk.cells_dir) {
+    let mut actions: Vec<BootTombstoneAction> = Vec::new();
+    for disk in pool.disks() {
+        let mut tenants = match host_fs::aio::read_dir(&disk.cells_dir).await {
+            Ok(rd) => rd,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                log::error!("cladefsd: boot scan reading {}: {err}", disk.cells_dir.display());
+                anyhow::bail!("scanning disks for tombstoned deletions failed: {}", Errno::EIO);
+            }
+        };
+        while let Some(tenant_entry) = tenants.next_entry().await.map_err(|err| {
+            log::error!("cladefsd: boot scan iterating {}: {err}", disk.cells_dir.display());
+            anyhow::anyhow!("scanning disks for tombstoned deletions failed: {}", Errno::EIO)
+        })? {
+            let tenant_name = tenant_entry.file_name();
+            if tenant_name == "cladefs-versions" {
+                continue;
+            }
+            let parsed_tenant = tenant_name.to_str().and_then(base32_id::parse_padded);
+            let tenant_dir = tenant_entry.path();
+            match host_fs::aio::symlink_metadata(&tenant_dir).await {
+                Ok(meta) if meta.is_dir() => {}
+                Ok(_) => continue,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    log::error!("cladefsd: boot scan stating {}: {err}", tenant_dir.display());
+                    anyhow::bail!("scanning disks for tombstoned deletions failed: {}", Errno::EIO);
+                }
+            }
+            let mut cells = match host_fs::aio::read_dir(&tenant_dir).await {
                 Ok(rd) => rd,
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(err) => {
-                    log::error!("cladefsd: boot scan reading {}: {err}", disk.cells_dir.display());
-                    return Err(Errno::EIO);
+                    log::error!("cladefsd: boot scan reading {}: {err}", tenant_dir.display());
+                    anyhow::bail!("scanning disks for tombstoned deletions failed: {}", Errno::EIO);
                 }
             };
-            for tenant_entry in tenants {
-                let tenant_entry = tenant_entry.map_err(|err| {
-                    log::error!(
-                        "cladefsd: boot scan iterating {}: {err}",
-                        disk.cells_dir.display()
-                    );
-                    Errno::EIO
-                })?;
-                let tenant_name = tenant_entry.file_name();
-                if tenant_name == "cladefs-versions" {
+            while let Some(cell_entry) = cells.next_entry().await.map_err(|err| {
+                log::error!("cladefsd: boot scan iterating {}: {err}", tenant_dir.display());
+                anyhow::anyhow!("scanning disks for tombstoned deletions failed: {}", Errno::EIO)
+            })? {
+                let cell_name = cell_entry.file_name();
+                if cell_name.to_str().is_some_and(|n| n.starts_with(".staging-")) {
                     continue;
                 }
-                let parsed_tenant = tenant_name.to_str().and_then(base32_id::parse_padded);
-                let tenant_dir = tenant_entry.path();
-                match host_fs::symlink_metadata(&tenant_dir) {
+                let parsed_cell = cell_name.to_str().and_then(base32_id::parse_padded);
+                let path = cell_entry.path();
+                match host_fs::aio::symlink_metadata(&path).await {
                     Ok(meta) if meta.is_dir() => {}
                     Ok(_) => continue,
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
                     Err(err) => {
-                        log::error!("cladefsd: boot scan stating {}: {err}", tenant_dir.display());
-                        return Err(Errno::EIO);
+                        log::error!("cladefsd: boot scan stating {}: {err}", path.display());
+                        anyhow::bail!(
+                            "scanning disks for tombstoned deletions failed: {}",
+                            Errno::EIO
+                        );
                     }
                 }
-                let cells = match host_fs::read_dir(&tenant_dir) {
-                    Ok(rd) => rd,
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(err) => {
-                        log::error!("cladefsd: boot scan reading {}: {err}", tenant_dir.display());
-                        return Err(Errno::EIO);
-                    }
-                };
-                for cell_entry in cells {
-                    let cell_entry = cell_entry.map_err(|err| {
-                        log::error!(
-                            "cladefsd: boot scan iterating {}: {err}",
-                            tenant_dir.display()
-                        );
-                        Errno::EIO
+                // Skip healthy live cell directories (and any crash-zeroed newly created
+                // `store` lacking both markers) before locking `LockedLiveDir` so a host crash
+                // mid-creation cannot abort daemon boot with `EIO` (board 16775).
+                let has_store = entry_exists(&path.join("store")).await.map_err(|errno| {
+                    anyhow::anyhow!("scanning disks for tombstoned deletions failed: {errno}")
+                })?;
+                let has_delete_intent = entry_exists(&path.join(local_cell::DELETE_BUCKET_INTENT))
+                    .await
+                    .map_err(|errno| {
+                        anyhow::anyhow!("scanning disks for tombstoned deletions failed: {errno}")
                     })?;
-                    let cell_name = cell_entry.file_name();
-                    if cell_name.to_str().is_some_and(|n| n.starts_with(".staging-")) {
-                        continue;
-                    }
-                    let parsed_cell = cell_name.to_str().and_then(base32_id::parse_padded);
-                    let path = cell_entry.path();
-                    match host_fs::symlink_metadata(&path) {
-                        Ok(meta) if meta.is_dir() => {}
-                        Ok(_) => continue,
-                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-                        Err(err) => {
-                            log::error!("cladefsd: boot scan stating {}: {err}", path.display());
-                            return Err(Errno::EIO);
-                        }
-                    }
-                    // Skip healthy live cell directories (and any crash-zeroed newly created
-                    // `store` lacking both markers) before locking `LockedLiveDir` so a host crash
-                    // mid-creation cannot abort daemon boot with `EIO` (board 16775).
-                    let has_entry = |name: &str| -> Result<bool, Errno> {
-                        let entry_path = path.join(name);
-                        match host_fs::symlink_metadata(&entry_path) {
-                            Ok(_) => Ok(true),
-                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
-                            Err(err) => {
-                                log::error!(
-                                    "cladefsd: boot scan stating {}: {err}",
-                                    entry_path.display()
-                                );
-                                Err(Errno::EIO)
-                            }
-                        }
-                    };
-                    let has_store = has_entry("store")?;
-                    let has_delete_intent = has_entry(local_cell::DELETE_BUCKET_INTENT)?;
-                    let has_deleted_desc = has_entry("store.deleted")?;
-                    if has_store && !has_delete_intent && !has_deleted_desc {
-                        continue;
-                    }
+                let has_deleted_desc =
+                    entry_exists(&path.join("store.deleted")).await.map_err(|errno| {
+                        anyhow::anyhow!("scanning disks for tombstoned deletions failed: {errno}")
+                    })?;
+                if has_store && !has_delete_intent && !has_deleted_desc {
+                    continue;
+                }
+                let pool_scan = Arc::clone(&pool);
+                let host_scan = daemon.host.clone();
+                let maybe_action = blocking(move || -> Result<Option<BootTombstoneAction>, Errno> {
                     // Case 1: live `store` exists alongside a stray `delete.bucket` -> durably
                     // clean `delete.bucket` left by an uncommitted pre-rename crash so a later
                     // `DropCell` crash can never activate it (review 862 finding 5052).
@@ -4234,7 +4193,7 @@ pub(crate) async fn resume_tombstoned_deletions(daemon: &Arc<Daemon>) -> anyhow:
                                 );
                                 Errno::EIO
                             })?;
-                            continue;
+                            return Ok(None);
                         }
                         Ok(None) => {}
                         Err(err) => {
@@ -4249,7 +4208,7 @@ pub(crate) async fn resume_tombstoned_deletions(daemon: &Arc<Daemon>) -> anyhow:
                     // under the descriptor lock (review 862 findings 5054, 5058).
                     let tomb = match local_cell::TombstonedDir::lock_on(host_scan.local(), &path) {
                         Ok(Some(tomb)) => tomb,
-                        Ok(None) => continue,
+                        Ok(None) => return Ok(None),
                         Err(err) => {
                             log::error!(
                                 "cladefsd: boot scan locking tombstoned dir {}: {err:#}",
@@ -4290,20 +4249,19 @@ pub(crate) async fn resume_tombstoned_deletions(daemon: &Arc<Daemon>) -> anyhow:
                                     Errno::EIO
                                 })?;
                                 let pinned = tomb.into_pinned();
-                                found.push(BootTombstoneAction::ResumeBucketDelete {
+                                return Ok(Some(BootTombstoneAction::ResumeBucketDelete {
                                     path,
                                     orig_inode,
                                     intent,
                                     pinned,
-                                });
-                            } else {
-                                log::error!(
-                                    "cladefsd: boot scan ignoring mismatched tombstone in {} \
-                                     (store.deleted cell={cell} token={token:?} \
-                                     bucket={bucket:?}, delete.bucket={intent:?})",
-                                    path.display()
-                                );
+                                }));
                             }
+                            log::error!(
+                                "cladefsd: boot scan ignoring mismatched tombstone in {} \
+                                 (store.deleted cell={cell} token={token:?} \
+                                 bucket={bucket:?}, delete.bucket={intent:?})",
+                                path.display()
+                            );
                         }
                         (local_cell::DeletedKind::None, Some(intent)) => {
                             tomb.sync_dir().map_err(|err| {
@@ -4314,12 +4272,12 @@ pub(crate) async fn resume_tombstoned_deletions(daemon: &Arc<Daemon>) -> anyhow:
                                 Errno::EIO
                             })?;
                             let pinned = tomb.into_pinned();
-                            found.push(BootTombstoneAction::CleanPostFinal {
+                            return Ok(Some(BootTombstoneAction::CleanPostFinal {
                                 path,
                                 orig_inode,
                                 cell: intent.cell,
                                 pinned,
-                            });
+                            }));
                         }
                         (local_cell::DeletedKind::None, None) => {
                             drop(tomb);
@@ -4354,13 +4312,18 @@ pub(crate) async fn resume_tombstoned_deletions(daemon: &Arc<Daemon>) -> anyhow:
                             );
                         }
                     }
+                    Ok(None)
+                })
+                .await
+                .map_err(|errno| {
+                    anyhow::anyhow!("scanning disks for tombstoned deletions failed: {errno}")
+                })?;
+                if let Some(action) = maybe_action {
+                    actions.push(action);
                 }
             }
         }
-        Ok(found)
-    })
-    .await
-    .map_err(|errno| anyhow::anyhow!("scanning disks for tombstoned deletions failed: {errno}"))?;
+    }
 
     for action in actions {
         match action {
@@ -4522,27 +4485,33 @@ async fn delete_alone(daemon: &Arc<Daemon>, path: PathBuf, delete_bucket: bool) 
         return DeleteResult { outcome: Err(errno.into()), local_removed: false };
     }
     let our_wal = daemon.wal_for_path(&path).map(|w| w.id());
-    let check = path.clone();
-    let wal_attached_check = match blocking(move || {
-        let promoting_blocks = if exists(&check.join(local_cell::PROMOTING_MARKER))? {
-            if exists(&check.join(local_cell::DESCRIPTION))? {
-                match local_cell::host_ephemeral(&check) {
-                    Ok(ephemeral) => !ephemeral,
+    let wal_attached_check = match async {
+        let promoting_blocks = if exists(&path.join(local_cell::PROMOTING_MARKER)).await? {
+            if exists(&path.join(local_cell::DESCRIPTION)).await? {
+                let check = path.clone();
+                blocking(move || match local_cell::host_ephemeral(&check) {
+                    Ok(ephemeral) => Ok(!ephemeral),
                     Err(err) => {
                         log::warn!("cladefsd: reading {} description: {err:#}", check.display());
-                        return Err(Errno::EIO);
+                        Err(Errno::EIO)
                     }
-                }
+                })
+                .await?
             } else {
                 // Once `delete_on` has passed `delete_unpromoted` and renamed `store` to
                 // `store.deleted`, a leftover `PROMOTING_MARKER` must not block retries from
                 // finishing removal (review 337 #2009).
-                !local_cell::deleting_host(&check).map_err(|err| stat_failed(&check, err))?
+                let check = path.clone();
+                blocking(move || {
+                    Ok(!local_cell::deleting_host(&check)
+                        .map_err(|err| stat_failed(&check, err))?)
+                })
+                .await?
             }
         } else {
             false
         };
-        let blocked = exists(&check.join(crate::migration::MARKER))? || promoting_blocks;
+        let blocked = exists(&path.join(crate::migration::MARKER)).await? || promoting_blocks;
         // `mark_wal_attached` + `sync_dir` always precedes `set_wal(Some)` and `clear_wal_attached`
         // is serialized under `LocalCell::opened` after `set_wal(None)`, so `WAL_ATTACHED` is both
         // necessary and sufficient to guard durable WAL commits without falsely blocking `DropCell`
@@ -4550,15 +4519,16 @@ async fn delete_alone(daemon: &Arc<Daemon>, path: PathBuf, delete_bucket: bool) 
         let wal_attached = if !blocked
             && !delete_bucket
             && bucket_cell::rules().wal_drop_refuses_attached
-            && exists(&check.join(local_cell::wal_volume::WAL_ATTACHED))?
+            && exists(&path.join(local_cell::wal_volume::WAL_ATTACHED)).await?
         {
+            let check = path.clone();
             // Reading `store` best-effort here: if unreadable, `Some(None)` fails closed below.
-            Some(local_cell::host_cell(&check).ok())
+            Some(blocking(move || Ok(local_cell::host_cell(&check).ok())).await?)
         } else {
             None
         };
-        Ok((blocked, wal_attached))
-    })
+        Ok::<_, Errno>((blocked, wal_attached))
+    }
     .await
     {
         Ok((true, _)) => {
@@ -4619,15 +4589,17 @@ async fn delete_alone(daemon: &Arc<Daemon>, path: PathBuf, delete_bucket: bool) 
         // kernel-pinned `(dev, ino)` (never a live replacement directory carrying `store`; review
         // 866 finding 5095, review 869 finding 5101).
         let check_path = path.clone();
-        let still_original_tombstone = match blocking(move || {
-            let inode = local_cell::host_dir_inode(&check_path)
-                .map_err(|err| stat_failed(&check_path, err))?;
+        let still_original_tombstone = match async {
+            let inode = blocking(move || {
+                local_cell::host_dir_inode(&check_path).map_err(|err| stat_failed(&check_path, err))
+            })
+            .await?;
             if inode != Some(pending.orig_inode) {
-                return Ok(false);
+                return Ok::<_, Errno>(false);
             }
-            let has_live_store = exists(&check_path.join(local_cell::DESCRIPTION))?;
+            let has_live_store = exists(&path.join(local_cell::DESCRIPTION)).await?;
             Ok(!has_live_store)
-        })
+        }
         .await
         {
             Ok(same) => same,
@@ -4718,7 +4690,7 @@ pub(super) async fn resize(
                             if let Some(held) = hold.take() {
                                 hold = Some(close_kept_for_caller(daemon, held).await?);
                             }
-                            if !host_fs::blocking_async(|| exists(&key)).await? {
+                            if !exists(&key).await? {
                                 return Err(Errno::ENOENT);
                             }
                             Arc::new(open_here(daemon, &key).await?)
@@ -4757,17 +4729,17 @@ pub(super) async fn resize(
 
 /// Whether `a` and `b` refer to the same directory, propagating non-`NotFound` stat errors
 /// (review 331 #1960, review 337 #2008).
-pub(crate) fn same_dir_checked(a: &Path, b: &Path) -> Result<bool, Errno> {
+pub(crate) async fn same_dir_checked(a: &Path, b: &Path) -> Result<bool, Errno> {
     if a == b {
         return Ok(true);
     }
     use host_fs::MetadataExt as _;
-    let ma = match host_fs::metadata(a) {
+    let ma = match host_fs::aio::metadata(a).await {
         Ok(m) => m,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(err) => return Err(stat_failed(a, err)),
     };
-    let mb = match host_fs::metadata(b) {
+    let mb = match host_fs::aio::metadata(b).await {
         Ok(m) => m,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(err) => return Err(stat_failed(b, err)),
@@ -4851,10 +4823,7 @@ async fn check_ephemeral_owned(
         Probe::DeletedEphemeral(cell) => {
             if let Ok(eph) = cladefs_core::ephemeral_host::host_on(host) {
                 match eph.entry(cell).await {
-                    Ok(Some(entry))
-                        if host_fs::blocking_async(|| same_dir_checked(&entry.path, path))
-                            .await? =>
-                    {
+                    Ok(Some(entry)) if same_dir_checked(&entry.path, path).await? => {
                         if entry.migrating.is_some() {
                             return Err(Errno::EBUSY);
                         }
@@ -4900,14 +4869,8 @@ async fn check_ephemeral_owned(
     };
     match cladefs_core::ephemeral_host::host_on(host) {
         Ok(eph) => match eph.entry(cell).await {
-            Ok(Some(entry))
-                if host_fs::blocking_async(|| same_dir_checked(&entry.path, path)).await? =>
-            {
-                if entry.migrating.is_some() {
-                    Err(Errno::EBUSY)
-                } else {
-                    Ok(true)
-                }
+            Ok(Some(entry)) if same_dir_checked(&entry.path, path).await? => {
+                if entry.migrating.is_some() { Err(Errno::EBUSY) } else { Ok(true) }
             }
             Ok(Some(_)) if unmade => Ok(true),
             Ok(Some(_)) => Err(Errno::EBUSY),
@@ -4955,15 +4918,17 @@ pub(super) async fn place(
     let promote_guard = crate::promote::guard_delete(daemon, &key)?;
     let _guards = (held, migration_guard, promote_guard);
     let host = daemon.host.clone();
+    if exists(&path.join(crate::migration::MARKER)).await?
+        || exists(&path.join(local_cell::PROMOTING_MARKER)).await?
+    {
+        return Err(Errno::EBUSY.into());
+    }
+    if !exists(&path).await? {
+        return Err(Errno::ENOENT.into());
+    }
     let place_path = path.clone();
     blocking(move || {
-        if exists(&place_path.join(crate::migration::MARKER))?
-            || exists(&place_path.join(local_cell::PROMOTING_MARKER))?
-        {
-            return Err(Errno::EBUSY);
-        }
-        if !exists(&place_path)?
-            || unmade_on(&host, &place_path)?
+        if unmade_on(&host, &place_path)?
             || local_cell::deleting_host(&place_path)
                 .map_err(|err| stat_failed(&place_path, err))?
         {
@@ -5250,15 +5215,11 @@ pub(super) async fn logical_capacity(daemon: &Arc<Daemon>, path: PathBuf) -> Res
         return finish_here(here, cap).await;
     }
     held.wait_closed_async(CLOSE_WAIT).await?;
-    let stat_path = path.clone();
-    if host_fs::blocking_async(move || {
-        Ok::<bool, Errno>(
-            !exists(&stat_path)?
-                || local_cell::deleting_host(&stat_path)
-                    .map_err(|err| stat_failed(&stat_path, err))?,
-        )
-    })
-    .await?
+    if !exists(&path).await?
+        || host_fs::blocking_async(|| {
+            local_cell::deleting_host(&path).map_err(|err| stat_failed(&path, err))
+        })
+        .await?
     {
         return Err(Errno::ENOENT);
     }
@@ -5298,15 +5259,11 @@ pub(super) async fn stat(daemon: &Arc<Daemon>, path: PathBuf) -> Result<CellStat
         return finish_here(here, state).await;
     }
     held.wait_closed_async(CLOSE_WAIT).await?;
-    let stat_path = path.clone();
-    if host_fs::blocking_async(move || {
-        Ok::<bool, Errno>(
-            !exists(&stat_path)?
-                || local_cell::deleting_host(&stat_path)
-                    .map_err(|err| stat_failed(&stat_path, err))?,
-        )
-    })
-    .await?
+    if !exists(&path).await?
+        || host_fs::blocking_async(|| {
+            local_cell::deleting_host(&path).map_err(|err| stat_failed(&path, err))
+        })
+        .await?
     {
         return Err(Errno::ENOENT);
     }
@@ -5471,14 +5428,10 @@ async fn drain_recovered_wal_cells(
             }
             // Re-check whether the cell still has un-uploaded local files before touching bucket
             // or taking a hold (a foreground VM open may already have opened and uploaded it).
-            let path_check = path.clone();
-            let still_has = blocking(move || {
-                local_cell::wal_volume::cell_has_unuploaded_local_files(&path_check)
-                    .map_err(|_| Errno::EIO)
-            })
-            .await
-            // Fail safe (`true`): if local re-check fails, proceed to bucket check rather than skipping.
-            .unwrap_or(true);
+            let still_has = local_cell::wal_volume::cell_has_unuploaded_local_files(&path)
+                .await
+                // Fail safe (`true`): if local re-check fails, proceed to bucket check rather than skipping.
+                .unwrap_or(true);
             if !still_has {
                 continue;
             }
@@ -5576,11 +5529,8 @@ async fn drain_recovered_wal_cells(
                                 && matches!(recheck.head(), Ok(Some(h)) if h.wal.is_none())
                             {
                                 let marker = path.join(local_cell::wal_volume::WAL_ATTACHED);
-                                host_fs::blocking_async(move || {
-                                    // Best-effort cleanup of proven-stale marker while holding path hold.
-                                    let _ = host_fs::remove_file(&marker);
-                                })
-                                .await;
+                                // Best-effort cleanup of proven-stale marker while holding path hold.
+                                let _ = host_fs::aio::remove_file(&marker).await;
                             }
                         }
                         drop(stale_hold);

@@ -21,8 +21,9 @@ use bucket_cell::Bucket;
 use bucket_cell::layout::{CellId, format_wal_uuid, new_wal_uuid_v7};
 use bucket_cell::writer::Writer;
 use event_listener::Event;
+use host_fs::aio;
 use std::future::Future;
-use std::io::{self, Read as _, Seek as _};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -116,9 +117,9 @@ impl std::fmt::Debug for WalVolume {
 
 /// Reads a regular (non-symlink) file bounded to `max_len` bytes before allocating, refusing
 /// symlinks, special files, and oversized files at the trust boundary.
-fn read_regular_bounded_sync(path: &Path, max_len: usize) -> Result<Vec<u8>, Error> {
+async fn read_regular_bounded(path: &Path, max_len: usize) -> Result<Vec<u8>, Error> {
     let meta =
-        host_fs::symlink_metadata(path).with_context(|| format!("stating {}", path.display()))?;
+        aio::symlink_metadata(path).await.with_context(|| format!("stating {}", path.display()))?;
     ensure!(!meta.file_type().is_symlink(), "refusing symlink {}", path.display());
     ensure!(meta.is_file(), "refusing non-regular file {}", path.display());
     ensure!(
@@ -127,10 +128,11 @@ fn read_regular_bounded_sync(path: &Path, max_len: usize) -> Result<Vec<u8>, Err
         path.display(),
         meta.len()
     );
-    let file = host_fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let mut file =
+        aio::File::open(path).await.with_context(|| format!("opening {}", path.display()))?;
     let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0).min(max_len));
-    file.take((max_len as u64).saturating_add(1))
-        .read_to_end(&mut bytes)
+    file.read_to_end_bounded(&mut bytes, (max_len as u64).saturating_add(1))
+        .await
         .with_context(|| format!("reading {}", path.display()))?;
     ensure!(
         bytes.len() <= max_len,
@@ -140,20 +142,12 @@ fn read_regular_bounded_sync(path: &Path, max_len: usize) -> Result<Vec<u8>, Err
     Ok(bytes)
 }
 
-async fn read_regular_bounded(path: &Path, max_len: usize) -> Result<Vec<u8>, Error> {
-    let owned = path.to_path_buf();
-    host_fs::blocking_async(move || read_regular_bounded_sync(&owned, max_len)).await
-}
-
-async fn acquire_exclusive_lock(
-    lock_path: &Path,
-    label: &Path,
-) -> Result<host_fs::aio::Flock, Error> {
-    if let Ok(meta) = host_fs::aio::symlink_metadata(lock_path).await {
+async fn acquire_exclusive_lock(lock_path: &Path, label: &Path) -> Result<aio::Flock, Error> {
+    if let Ok(meta) = aio::symlink_metadata(lock_path).await {
         ensure!(!meta.file_type().is_symlink(), "refusing symlink lock {}", lock_path.display());
         ensure!(meta.is_file(), "refusing non-regular lock {}", lock_path.display());
     }
-    let lock_file = host_fs::aio::OpenOptions::new()
+    let lock_file = aio::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
@@ -161,7 +155,7 @@ async fn acquire_exclusive_lock(
         .open(lock_path)
         .await
         .with_context(|| format!("opening {}", lock_path.display()))?;
-    host_fs::aio::Flock::try_lock(lock_file).await.map_err(|err| {
+    aio::Flock::try_lock(lock_file).await.map_err(|err| {
         if err.kind() == io::ErrorKind::WouldBlock {
             Error::new(io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -176,7 +170,7 @@ async fn acquire_exclusive_lock(
 /// Scans legacy `seg-*.wal` files in `legacy_dir` before upgrading `wal.sb` -> `volume.sb` so an
 /// upgrade never silently abandons acknowledged ring-only commits. Fails hard if any legacy
 /// segment matching `wal_id` still contains valid non-`Reset` commit frames or cannot be verified.
-fn ensure_legacy_ring_drained(
+async fn ensure_legacy_ring_drained(
     legacy_dir: &Path,
     wal_id: [u8; 16],
     expected_segment_bytes: u64,
@@ -186,7 +180,7 @@ fn ensure_legacy_ring_drained(
         SEGMENT_MAGIC, SegmentHeader, parse_segment_filename, scan_batch_frame_meta,
     };
 
-    let entries = match host_fs::read_dir(legacy_dir) {
+    let mut entries = match aio::read_dir(legacy_dir).await {
         Ok(e) => e,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(err) => {
@@ -196,13 +190,15 @@ fn ensure_legacy_ring_drained(
         }
     };
     let mut segments: Vec<(u64, PathBuf)> = Vec::new();
-    for entry in entries {
-        let entry = entry.with_context(|| format!("iterating {}", legacy_dir.display()))?;
+    while let Some(entry) =
+        entries.next_entry().await.with_context(|| format!("iterating {}", legacy_dir.display()))?
+    {
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else { continue };
         let Some(seq) = parse_segment_filename(name_str) else { continue };
         let path = entry.path();
-        let meta = host_fs::symlink_metadata(&path)
+        let meta = aio::symlink_metadata(&path)
+            .await
             .with_context(|| format!("stating legacy WAL segment {}", path.display()))?;
         ensure!(
             !meta.file_type().is_symlink() && meta.is_file(),
@@ -214,10 +210,12 @@ fn ensure_legacy_ring_drained(
     segments.sort_by_key(|(seq, _)| *seq);
 
     for (file_seq, path) in segments {
-        let mut file = host_fs::File::open(&path)
+        let file = aio::File::open(&path)
+            .await
             .with_context(|| format!("opening legacy WAL segment {}", path.display()))?;
         let file_len = file
             .metadata()
+            .await
             .with_context(|| format!("stating legacy WAL segment {}", path.display()))?
             .len();
         // Legacy PosixWal preallocates every published `seg-*.wal` to `superblock.segment_bytes`
@@ -230,7 +228,8 @@ fn ensure_legacy_ring_drained(
             path.display(),
         );
         let mut sec0 = [0u8; WAL_SECTOR];
-        file.read_exact(&mut sec0)
+        file.read_exact_at(&mut sec0, 0)
+            .await
             .with_context(|| format!("reading header of {}", path.display()))?;
         ensure!(
             sec0.get(0..8) == Some(&SEGMENT_MAGIC),
@@ -252,10 +251,8 @@ fn ensure_legacy_ring_drained(
         let mut offset = WAL_SECTOR as u64;
         let mut clean_tail_stop = false;
         while offset.saturating_add(BATCH_HEADER_LEN as u64) <= scan_end {
-            file.seek(io::SeekFrom::Start(offset))
-                .with_context(|| format!("seeking {} to {offset}", path.display()))?;
             let mut bh_bytes = [0u8; BATCH_HEADER_LEN];
-            file.read_exact(&mut bh_bytes).with_context(|| {
+            file.read_exact_at(&mut bh_bytes, offset).await.with_context(|| {
                 format!("reading batch header in {} at {offset}", path.display())
             })?;
             // Clean unused tail of a preallocated legacy segment must be all-zero through
@@ -264,12 +261,10 @@ fn ensure_legacy_ring_drained(
             if bh_bytes.iter().all(|&b| b == 0) {
                 let mut check_off = offset;
                 let mut buf = vec![0u8; 64 << 10];
-                file.seek(io::SeekFrom::Start(check_off))
-                    .with_context(|| format!("seeking {} to {check_off}", path.display()))?;
                 while check_off < scan_end {
                     let take = usize::try_from((scan_end - check_off).min(buf.len() as u64))
                         .context("legacy tail chunk length")?;
-                    file.read_exact(&mut buf[..take]).with_context(|| {
+                    file.read_exact_at(&mut buf[..take], check_off).await.with_context(|| {
                         format!("verifying zeroed tail in {} at {check_off}", path.display())
                     })?;
                     ensure!(
@@ -312,9 +307,7 @@ fn ensure_legacy_ring_drained(
                 path.display(),
             );
             let mut frame = vec![0u8; frame_bytes];
-            file.seek(io::SeekFrom::Start(offset))
-                .with_context(|| format!("seeking {} to {offset}", path.display()))?;
-            file.read_exact(&mut frame).with_context(|| {
+            file.read_exact_at(&mut frame, offset).await.with_context(|| {
                 format!("reading batch frame in {} at {offset}", path.display())
             })?;
             let (_, metas, consumed) = scan_batch_frame_meta(&frame).with_context(|| {
@@ -344,9 +337,7 @@ fn ensure_legacy_ring_drained(
         if !clean_tail_stop && offset < scan_end {
             let rem = usize::try_from(scan_end - offset).context("legacy segment tail length")?;
             let mut tail = vec![0u8; rem];
-            file.seek(io::SeekFrom::Start(offset))
-                .with_context(|| format!("seeking {} to {offset}", path.display()))?;
-            file.read_exact(&mut tail).with_context(|| {
+            file.read_exact_at(&mut tail, offset).await.with_context(|| {
                 format!("reading trailing bytes in {} at {offset}", path.display())
             })?;
             ensure!(
@@ -433,13 +424,7 @@ impl WalVolume {
                 .with_context(|| format!("reading legacy {}", legacy_sb.display()))?;
             let decoded = crate::posix_wal::format::Superblock::decode(&bytes)
                 .with_context(|| format!("decoding legacy {}", legacy_sb.display()))?;
-            let scan_dir = legacy_dir.clone();
-            let wal_id = decoded.wal_id;
-            let expected_seg_bytes = decoded.segment_bytes;
-            host_fs::blocking_async(move || {
-                ensure_legacy_ring_drained(&scan_dir, wal_id, expected_seg_bytes)
-            })
-            .await?;
+            ensure_legacy_ring_drained(&legacy_dir, decoded.wal_id, decoded.segment_bytes).await?;
             Some((legacy_dir, decoded.wal_id))
         } else {
             None
@@ -559,19 +544,18 @@ impl DiscoveredCell {
 /// Reports every bucket-backed writable cell together with its description version, bucket URL,
 /// and whether it currently holds un-uploaded local segments/logs or a `wal-attached` marker
 /// (boards 17308, 17310).
-pub fn discover_cells(cells_dir: &Path) -> Result<Vec<DiscoveredCell>, Error> {
+pub async fn discover_cells(cells_dir: &Path) -> Result<Vec<DiscoveredCell>, Error> {
     let mut out = Vec::new();
-    let entries = match host_fs::read_dir(cells_dir) {
+    let mut entries = match aio::read_dir(cells_dir).await {
         Ok(entries) => entries,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(out),
         Err(err) => {
             return Err(Error::new(err).context(format!("reading {}", cells_dir.display())));
         }
     };
-    for tenant_entry in entries {
-        let tenant_entry = tenant_entry?;
+    while let Some(tenant_entry) = entries.next_entry().await? {
         let tenant_path = tenant_entry.path();
-        let tenant_meta = match host_fs::symlink_metadata(&tenant_path) {
+        let tenant_meta = match aio::symlink_metadata(&tenant_path).await {
             Ok(meta) => meta,
             Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
             Err(err) => {
@@ -581,17 +565,16 @@ pub fn discover_cells(cells_dir: &Path) -> Result<Vec<DiscoveredCell>, Error> {
         if tenant_meta.file_type().is_symlink() || !tenant_meta.is_dir() {
             continue;
         }
-        let cell_entries = match host_fs::read_dir(&tenant_path) {
+        let mut cell_entries = match aio::read_dir(&tenant_path).await {
             Ok(e) => e,
             Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
             Err(err) => {
                 return Err(Error::new(err).context(format!("reading {}", tenant_path.display())));
             }
         };
-        for cell_entry in cell_entries {
-            let cell_entry = cell_entry?;
+        while let Some(cell_entry) = cell_entries.next_entry().await? {
             let cell_path = cell_entry.path();
-            let cell_meta = match host_fs::symlink_metadata(&cell_path) {
+            let cell_meta = match aio::symlink_metadata(&cell_path).await {
                 Ok(meta) => meta,
                 Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
                 Err(err) => {
@@ -602,16 +585,15 @@ pub fn discover_cells(cells_dir: &Path) -> Result<Vec<DiscoveredCell>, Error> {
                 continue;
             }
             // Skip unmade, deleted, or non-cell directories.
-            if host_fs::exists(&cell_path.join(crate::cell::UNMADE))?
-                || host_fs::exists(&cell_path.join("store.deleted"))?
+            if aio::exists(cell_path.join(crate::cell::UNMADE)).await?
+                || aio::exists(cell_path.join("store.deleted")).await?
             {
                 continue;
             }
             let desc_path = cell_path.join(DESCRIPTION);
-            let raw = match read_regular_bounded_sync(
-                &desc_path,
-                crate::MAX_DESCRIPTION_BYTES as usize,
-            ) {
+            let raw = match read_regular_bounded(&desc_path, crate::MAX_DESCRIPTION_BYTES as usize)
+                .await
+            {
                 Ok(raw) => raw,
                 Err(err)
                     if err
@@ -652,7 +634,7 @@ pub fn discover_cells(cells_dir: &Path) -> Result<Vec<DiscoveredCell>, Error> {
                 );
                 continue;
             }
-            let has_unuploaded = cell_has_unuploaded_local_files(&cell_path)?;
+            let has_unuploaded = cell_has_unuploaded_local_files(&cell_path).await?;
             out.push(DiscoveredCell {
                 cell: file.cell,
                 path: cell_path,
@@ -669,10 +651,13 @@ pub fn discover_cells(cells_dir: &Path) -> Result<Vec<DiscoveredCell>, Error> {
 /// its **owning bucket's** ratcheted storage version (`owning_storage`), returning `Ok(true)` if
 /// upgraded, `Ok(false)` if already at or above `format_for_storage(owning_storage)`, or an error
 /// on any read/parse/encode/rename failure.
-pub fn upgrade_cell_description(cell_path: &Path, owning_storage: u32) -> Result<bool, Error> {
+pub async fn upgrade_cell_description(
+    cell_path: &Path,
+    owning_storage: u32,
+) -> Result<bool, Error> {
     let target_format = format_for_storage(owning_storage);
     let desc_path = cell_path.join(DESCRIPTION);
-    let raw = read_regular_bounded_sync(&desc_path, crate::MAX_DESCRIPTION_BYTES as usize)?;
+    let raw = read_regular_bounded(&desc_path, crate::MAX_DESCRIPTION_BYTES as usize).await?;
     let text = String::from_utf8(raw)
         .with_context(|| format!("non-utf8 cell description at {}", desc_path.display()))?;
     let (current_version, file) = CellFile::parse_with_version(&text)
@@ -681,7 +666,7 @@ pub fn upgrade_cell_description(cell_path: &Path, owning_storage: u32) -> Result
         return Ok(false);
     }
     let new_text = file.text_for_storage(owning_storage)?;
-    rewrite_description_atomic(cell_path, &new_text)?;
+    rewrite_description_atomic(cell_path, &new_text).await?;
     Ok(true)
 }
 
@@ -694,8 +679,8 @@ pub const WAL_ATTACHED: &str = "wal-attached";
 /// Returns whether a cell directory contains any local segment/open-segment/log files awaiting
 /// bucket upload, or holds a `WAL_ATTACHED` marker indicating `<C>head.wal` may still name this
 /// volume (O(1) directory check — reads no payload data).
-pub fn cell_has_unuploaded_local_files(cell_dir: &Path) -> Result<bool, Error> {
-    match host_fs::symlink_metadata(&cell_dir.join(WAL_ATTACHED)) {
+pub async fn cell_has_unuploaded_local_files(cell_dir: &Path) -> Result<bool, Error> {
+    match aio::symlink_metadata(cell_dir.join(WAL_ATTACHED)).await {
         Ok(meta) => {
             ensure!(!meta.file_type().is_symlink(), "refusing symlink {WAL_ATTACHED}");
             return Ok(true);
@@ -705,50 +690,52 @@ pub fn cell_has_unuploaded_local_files(cell_dir: &Path) -> Result<bool, Error> {
     }
     for sub in [SEGMENTS, OPEN_SEGMENTS, LOGS] {
         let dir = cell_dir.join(sub);
-        if dir_has_any_file(&dir, 0)? {
+        if dir_has_any_file(&dir).await? {
             return Ok(true);
         }
     }
     Ok(false)
 }
 
-fn dir_has_any_file(root: &Path, depth: usize) -> Result<bool, Error> {
-    ensure!(
-        depth <= MAX_CELL_SUBDIR_DEPTH,
-        "cell directory nesting exceeded maximum depth ({MAX_CELL_SUBDIR_DEPTH}) at {}",
-        root.display()
-    );
-    let entries = match host_fs::read_dir(root) {
-        Ok(entries) => entries,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(err) => return Err(Error::new(err).context(format!("reading {}", root.display()))),
-    };
-    for entry in entries {
-        let entry = entry?;
-        let path = entry.path();
-        let meta = match host_fs::symlink_metadata(&path) {
-            Ok(meta) => meta,
+async fn dir_has_any_file(root: &Path) -> Result<bool, Error> {
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        ensure!(
+            depth <= MAX_CELL_SUBDIR_DEPTH,
+            "cell directory nesting exceeded maximum depth ({MAX_CELL_SUBDIR_DEPTH}) at {}",
+            dir.display()
+        );
+        let mut entries = match aio::read_dir(&dir).await {
+            Ok(entries) => entries,
             Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(Error::new(err).context(format!("stating {}", path.display()))),
+            Err(err) => return Err(Error::new(err).context(format!("reading {}", dir.display()))),
         };
-        ensure!(!meta.file_type().is_symlink(), "refusing symlink {}", path.display());
-        if meta.is_dir() {
-            if dir_has_any_file(&path, depth + 1)? {
+        while let Some(entry) = entries.next_entry().await? {
+            let path = entry.path();
+            let meta = match aio::symlink_metadata(&path).await {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return Err(Error::new(err).context(format!("stating {}", path.display())));
+                }
+            };
+            ensure!(!meta.file_type().is_symlink(), "refusing symlink {}", path.display());
+            if meta.is_dir() {
+                stack.push((path, depth + 1));
+            } else {
                 return Ok(true);
             }
-        } else {
-            return Ok(true);
         }
     }
     Ok(false)
 }
 
-fn rewrite_description_atomic(cell_dir: &Path, new_text: &str) -> Result<(), Error> {
+async fn rewrite_description_atomic(cell_dir: &Path, new_text: &str) -> Result<(), Error> {
     let tmp = cell_dir.join("store.upgrade.tmp");
     let dest = cell_dir.join(DESCRIPTION);
     // Remove any stale temp file (or symlink) first, then use `create_new(true)` (`O_EXCL`) so we
     // never follow a symlink when writing the replacement description (H7).
-    match host_fs::remove_file(&tmp) {
+    match aio::remove_file(&tmp).await {
         Ok(()) => {}
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => {
@@ -756,26 +743,29 @@ fn rewrite_description_atomic(cell_dir: &Path, new_text: &str) -> Result<(), Err
         }
     }
     {
-        use std::io::Write as _;
-        let mut f = host_fs::OpenOptions::new()
+        let mut f = aio::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&tmp)
+            .await
             .with_context(|| format!("creating {}", tmp.display()))?;
-        f.write_all(new_text.as_bytes()).with_context(|| format!("writing {}", tmp.display()))?;
-        f.sync_data().with_context(|| format!("syncing {}", tmp.display()))?;
+        f.write_all(new_text.as_bytes())
+            .await
+            .with_context(|| format!("writing {}", tmp.display()))?;
+        f.sync_data().await.with_context(|| format!("syncing {}", tmp.display()))?;
     }
-    host_fs::rename(&tmp, &dest)
+    aio::rename(&tmp, &dest)
+        .await
         .with_context(|| format!("renaming {} -> {}", tmp.display(), dest.display()))?;
-    host_fs::sync_dir(cell_dir).with_context(|| format!("syncing {}", cell_dir.display()))?;
+    aio::sync_dir(cell_dir).await.with_context(|| format!("syncing {}", cell_dir.display()))?;
     Ok(())
 }
 
 /// Counts `(cells_with_unuploaded, total_local_bytes)` across all cells under `cells_dir` for
 /// `DrainMode::Wal` shutdown logging (board 17273).
-pub fn unuploaded_volume_summary(cells_dir: &Path) -> (usize, u64) {
+pub async fn unuploaded_volume_summary(cells_dir: &Path) -> (usize, u64) {
     // Diagnostic-only shutdown summary: log nothing and return zero if the directory disappeared.
-    let Ok(cells) = discover_cells(cells_dir) else {
+    let Ok(cells) = discover_cells(cells_dir).await else {
         return (0, 0);
     };
     let mut count = 0usize;
@@ -783,31 +773,34 @@ pub fn unuploaded_volume_summary(cells_dir: &Path) -> (usize, u64) {
     for c in cells {
         if c.has_unuploaded {
             count += 1;
-            bytes = bytes.saturating_add(dir_tree_bytes(&c.path, 0));
+            bytes = bytes.saturating_add(dir_tree_bytes(&c.path).await);
         }
     }
     (count, bytes)
 }
 
-fn dir_tree_bytes(root: &Path, depth: usize) -> u64 {
-    if depth > MAX_CELL_SUBDIR_DEPTH {
-        return 0;
-    }
+async fn dir_tree_bytes(root: &Path) -> u64 {
     let mut sum = 0u64;
-    // Diagnostic-only byte count for shutdown logging; skip entries removed concurrently.
-    let Ok(entries) = host_fs::read_dir(root) else {
-        return 0;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if let Ok(meta) = host_fs::symlink_metadata(&path) {
-            if meta.file_type().is_symlink() {
-                continue;
-            }
-            if meta.is_dir() {
-                sum = sum.saturating_add(dir_tree_bytes(&path, depth + 1));
-            } else {
-                sum = sum.saturating_add(meta.len());
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > MAX_CELL_SUBDIR_DEPTH {
+            continue;
+        }
+        // Diagnostic-only byte count for shutdown logging; skip entries removed concurrently.
+        let Ok(mut entries) = aio::read_dir(&dir).await else {
+            continue;
+        };
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let path = entry.path();
+            if let Ok(meta) = aio::symlink_metadata(&path).await {
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+                if meta.is_dir() {
+                    stack.push((path, depth + 1));
+                } else {
+                    sum = sum.saturating_add(meta.len());
+                }
             }
         }
     }

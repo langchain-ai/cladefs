@@ -15,7 +15,7 @@ use crate::footprint::{FileLen, Footprint};
 use crate::pages::PageCache;
 use bucket_cell::host_disk::HostDisk;
 use std::io;
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 /// A directory, `D`, its changes counted. See the module docs.
@@ -180,12 +180,13 @@ impl<D: Dir> Dir for Metered<D> {
     }
 
     /// Taken, it goes from the cell, as a removal takes it.
-    fn give(&self, path: &str, to: &mut dyn FnMut(&Path) -> io::Result<bool>) -> io::Result<bool> {
-        let given = self.shared.dir.give(path, to)?;
-        if given {
-            self.shared.footprint.removed(path);
-        }
-        Ok(given)
+    fn prepare_give(&self, path: &str) -> io::Result<Option<PathBuf>> {
+        self.shared.dir.prepare_give(path)
+    }
+
+    fn finish_give(&self, path: &str) {
+        self.shared.dir.finish_give(path);
+        self.shared.footprint.removed(path);
     }
 
     fn concurrent(&self) -> bool {

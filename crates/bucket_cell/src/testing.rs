@@ -1090,6 +1090,14 @@ pub async fn uncollected(bucket: &impl Bucket) -> Vec<String> {
             continue;
         }
         needed.insert(head);
+        // cladefs: a take of the cell mid-way (doc-33, rule `states_trusted`): the collector
+        // deletes nothing under its prefix until a later take finishes or deletes it
+        // (`Pass::taking`).
+        if record.mid_take() && crate::rules().states_trusted {
+            let prefix = cell.prefix();
+            needed.extend(keys.iter().filter(|key| key.starts_with(&prefix)).cloned());
+            continue;
+        }
         let origin = record.origin();
         let Ok(recovered) = crate::recovery::recover(bucket, cell, origin).await else {
             continue;

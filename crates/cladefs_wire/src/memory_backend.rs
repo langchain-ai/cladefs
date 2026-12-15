@@ -20,10 +20,12 @@
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+// VM memory-backend wire descriptors operate on host memfds/sockets outside the simulation.
 use std::fs::File;
 use std::io::{Read, Write};
 use std::ops::Range;
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+// VM memory-backend wire descriptors operate on host memfds/sockets outside the simulation.
 use std::os::unix::fs::FileExt as _;
 use std::os::unix::net::UnixStream;
 

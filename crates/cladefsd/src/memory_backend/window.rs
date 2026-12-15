@@ -513,6 +513,7 @@ fn legacy_identity(pidfd: BorrowedFd<'_>) -> std::io::Result<ProcessIdentity> {
     if !pidfd_live(pidfd)? {
         return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
     }
+    // Reading procfs pidfd fdinfo runs outside the simulation.
     let fdinfo = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", pidfd.as_raw_fd()))?;
     let pid = parse_fdinfo_pid(&fdinfo)?;
     if pid <= 0 {
@@ -523,6 +524,7 @@ fn legacy_identity(pidfd: BorrowedFd<'_>) -> std::io::Result<ProcessIdentity> {
             "pidfd has non-positive Pid {pid} in fdinfo (outside this PID namespace)"
         )));
     }
+    // Reading procfs process stat runs outside the simulation.
     let stat = match std::fs::read(format!("/proc/{pid}/stat")) {
         Ok(stat) => stat,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {

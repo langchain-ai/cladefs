@@ -118,6 +118,7 @@ use crate::pages::page_size;
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+// Userfaultfd runs VMM guest memory handling outside the simulation.
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -577,10 +578,11 @@ fn refused(what: &str, offset: u64, thread: u32) {
 /// (TASK-44.12): this process's threads, then any. cladefs: "gone" only if /proc is there to say
 /// so: a jailed VMM has none, where every thread would read as gone (TASK-172).
 fn thread_name(thread: u32) -> String {
+    // Reading procfs thread diagnostics runs outside the simulation.
     if !std::path::Path::new("/proc/self").exists() {
         return "unnamed: no /proc".to_owned();
     }
-    // Unread: the thread gone, as the name says.
+    // Unread: the thread gone, as the name says; procfs access is outside the simulation.
     [format!("/proc/self/task/{thread}/comm"), format!("/proc/{thread}/comm")]
         .iter()
         .find_map(|path| std::fs::read_to_string(path).ok())
@@ -3896,6 +3898,7 @@ fn host_ids() -> (u32, u32) {
     // SAFETY: Neither has preconditions.
     let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
     let outside = |id, map| {
+        // Reading procfs user-namespace ID maps runs outside the simulation.
         let map = std::fs::read_to_string(map).unwrap_or_default();
         host_id(id, &map).unwrap_or(id)
     };

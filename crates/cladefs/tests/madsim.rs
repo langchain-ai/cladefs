@@ -2537,12 +2537,19 @@ async fn attrition_of(profile: Profile) -> Result<(), String> {
             }
         }
     }
+    struct ResetCrashCut;
+    impl Drop for ResetCrashCut {
+        fn drop(&mut self) {
+            host_fs::faults::set_crash_cut(host_fs::faults::CrashCut::NONE);
+        }
+    }
     let _reset_latency = if profile.disk_latency != host_fs::faults::Latency::NONE {
         host_fs::faults::set_latency(profile.disk_latency);
         ResetLatency(true)
     } else {
         ResetLatency(false)
     };
+    let _reset_crash_cut = ResetCrashCut;
     use madsim::rand::Rng as _;
     const ROUNDS: u64 = 5;
     const WRITES: u64 = 6;
@@ -2621,11 +2628,25 @@ async fn attrition_of(profile: Profile) -> Result<(), String> {
     let reachable: Vec<_> =
         nodes.iter().map(|node| node.id()).chain([manager.id()]).chain(cloud).collect();
     let mut inherited = Vec::new();
+    let mut crash_cut_armed = false;
     for round in 0..ROUNDS {
         restart(std::mem::take(&mut killed)).await;
         // The disks failing once the cell is made: its making is not what the profile tries.
         if disk && cell.is_some() {
             host_fs::faults::set(DISK_FAULTS);
+        }
+        // Board 17174: explore spontaneous mid-syscall local disk crash cuts (`write ->
+        // fdatasync -> rename -> sync_dir`) inside `host_fs::aio` on daemon hosts once the cell
+        // exists.
+        if !crash_cut_armed && cell.is_some() && bucket_cell::buggify!(0.25) {
+            crash_cut_armed = true;
+            host_fs::faults::set_crash_cut(host_fs::faults::CrashCut {
+                nodes: nodes.iter().map(|node| node.id()).collect(),
+                crash_odds: 0.005,
+                yield_odds: 0.05,
+                max_crashes: 3,
+                cooldown: Duration::from_secs(3),
+            });
         }
         // As the seed says: hosts cut off the network a while, a host's memory and disk limited,
         // the hosts told other peers.
@@ -2735,6 +2756,7 @@ async fn attrition_of(profile: Profile) -> Result<(), String> {
         }
     }
     let cell = cell.unwrap();
+    host_fs::faults::set_crash_cut(host_fs::faults::CrashCut::NONE);
     restart(killed).await;
     // Healed: the bucket, the disks and the network whole, every host's limits lifted and its
     // peers all, and the last host takes the cell.
@@ -2754,6 +2776,11 @@ async fn attrition_of(profile: Profile) -> Result<(), String> {
     }
     // Every host the families killed started again before the last take, none killed after it.
     restarts.settled().await;
+    for node in &nodes {
+        if handle.is_exit(node.id()) {
+            restart_host(node.id()).await;
+        }
+    }
     let healing = manager.spawn(async move {
         for host in 1..=3 {
             if profile.pressure {
@@ -4735,6 +4762,159 @@ async fn read_only_sqlite_buggify_storm() {
     let violations = bucket_cell::buggify::violations();
     bucket_cell::buggify::disable();
     assert!(violations.is_empty(), "BUGGIFY storm recorded protocol violations: {violations:?}");
+}
+
+/// Board 17174: torn mid-syscall local disk crashes injected directly inside `host_fs::aio`
+/// (`write -> fdatasync -> rename -> sync_dir`) across WAL volume writes, segment flushes,
+/// uploads, cell metadata updates, and part-cache operations recover cleanly without data loss
+/// both locally on the crashed host and on cross-host bucket takeover.
+#[madsim::test]
+async fn mid_syscall_aio_crash_cut_recovers_cleanly() {
+    struct ResetCrashCut;
+    impl Drop for ResetCrashCut {
+        fn drop(&mut self) {
+            host_fs::faults::set_crash_cut(host_fs::faults::CrashCut::NONE);
+        }
+    }
+    let _reset = ResetCrashCut;
+
+    let (bucket, faults) = world();
+    let (nodes, _roots) =
+        hosts_keeping(2, &bucket, Kept { wal: true, part_cache: true, ..Kept::NONE });
+    let _ended = Ended(nodes.iter().map(|node| node.id()).collect());
+    let handle = madsim::runtime::Handle::current();
+    let manager = manager();
+    let node = |host: usize| handle.get_node(nodes[host].id()).unwrap();
+
+    // Create the cell on host 1 and commit a baseline block before arming mid-syscall crashes.
+    let baseline = block_of(0, 1);
+    let cell = node(0)
+        .spawn({
+            let baseline = baseline.clone();
+            async move {
+                let guest = guest().await;
+                let cell = guest.open_new(0, 64 << 20).await.unwrap();
+                let ext = cladefs::ExtentId { cell, sequence: 1 };
+                guest.write(ext, 0, &baseline).await.unwrap();
+                guest.commit(cladefs::Commit::Uploaded).await.unwrap();
+                guest.close();
+                cell
+            }
+        })
+        .await
+        .unwrap();
+
+    let acked: Arc<std::sync::Mutex<Blocks>> = Arc::new(std::sync::Mutex::new(Blocks::new()));
+    acked.lock().unwrap().insert(1, baseline);
+
+    // Arm deterministic mid-syscall crash cuts on host 1 only.
+    host_fs::faults::set_crash_cut(host_fs::faults::CrashCut {
+        nodes: vec![nodes[0].id()],
+        crash_odds: 0.2,
+        yield_odds: 0.25,
+        max_crashes: 4,
+        cooldown: Duration::from_millis(200),
+    });
+
+    // Write and commit across multiple rounds on host 1, exercising both `Commit::Local` (local
+    // WAL volume durability) and `Commit::Uploaded` (segment upload + cell metadata), recovering
+    // host 1 after every torn mid-syscall kill.
+    for round in 1..=8u64 {
+        if handle.is_exit(nodes[0].id()) {
+            node_local::restart(nodes[0].id()).await;
+        }
+        // Wait until host 1's daemon control API is up after any crash-cut reboot.
+        let _ = manager.spawn(async move { connect(1).await }).await.unwrap();
+        let acked_round = Arc::clone(&acked);
+        let res = node(0)
+            .spawn(async move {
+                let guest = guest().await;
+                let opened = match guest.open_cell(cladefs::CellId { tenant: 0, id: cell }).await {
+                    Ok(opened) => opened,
+                    Err(_) => return,
+                };
+                assert_eq!(opened, cell);
+                for step in 1..=6u64 {
+                    let seq = (round - 1) * 6 + step + 1;
+                    let block = block_of(round, seq);
+                    let ext = cladefs::ExtentId { cell, sequence: seq };
+                    if guest.write(ext, 0, &block).await.is_err() {
+                        break;
+                    }
+                    // Alternate `Commit::Ordered` followed by `Commit::Uploaded` so mid-syscall
+                    // crash cuts land across both in-flight local writes and durable uploads.
+                    if step % 2 == 1 {
+                        if guest.commit(cladefs::Commit::Ordered).await.is_err() {
+                            break;
+                        }
+                    } else if guest.commit(cladefs::Commit::Uploaded).await.is_ok() {
+                        let prev_seq = seq - 1;
+                        let mut guard = acked_round.lock().unwrap();
+                        guard.insert(prev_seq, block_of(round, prev_seq));
+                        guard.insert(seq, block);
+                    } else {
+                        break;
+                    }
+                }
+                guest.close();
+            })
+            .await;
+        if let Err(killed) = res {
+            log::info!("mid-syscall crash cut killed host 1 in round {round}: {killed}");
+        }
+        madsim::time::sleep(Duration::from_millis(250)).await;
+    }
+
+    let hits = host_fs::faults::crash_cut_hits();
+    assert!(hits > 0, "expected at least one mid-syscall host_fs::aio crash cut to fire");
+
+    // Disarm faults, ensure host 1 is booted, and verify every locally or bucket-acknowledged
+    // block reads back intact on host 1 first.
+    host_fs::faults::set_crash_cut(host_fs::faults::CrashCut::NONE);
+    faults.set(bucket_cell::faults::Odds::NONE);
+    if handle.is_exit(nodes[0].id()) {
+        node_local::restart(nodes[0].id()).await;
+    }
+    let _ = manager.spawn(async move { connect(1).await }).await.unwrap();
+
+    let expected = acked.lock().unwrap().clone();
+    assert!(expected.len() >= 2, "expected committed blocks beyond baseline: {}", expected.len());
+    let local_lost = again_on(|| node(0), || lost_in(cell, cell, expected.clone(), Blocks::new()))
+        .await
+        .unwrap();
+    assert!(
+        local_lost.is_empty(),
+        "host 1 lost acknowledged blocks after {hits} mid-syscall crashes: {local_lost:?}"
+    );
+
+    // Sync host 1 to the bucket, then take over on host 2 from the bucket alone and verify every
+    // acknowledged block matches byte-for-byte.
+    manager
+        .spawn(async move {
+            calling(1, || async move {
+                connect(1).await.sync_cell(SyncCellRequest { tenant: 0, cell }).await
+            })
+            .await
+            .unwrap();
+            try_take(2, cell, token_of(1)).await.unwrap();
+        })
+        .await
+        .unwrap();
+    let remote_lost = again_on(|| node(1), || lost_in(cell, cell, expected.clone(), Blocks::new()))
+        .await
+        .unwrap();
+    assert!(
+        remote_lost.is_empty(),
+        "host 2 lost acknowledged blocks after takeover following {hits} mid-syscall crashes: \
+         {remote_lost:?}"
+    );
+
+    let violations = bucket_cell::buggify::violations();
+    bucket_cell::buggify::disable();
+    assert!(
+        violations.is_empty(),
+        "mid-syscall crash cut recorded protocol violations: {violations:?}"
+    );
 }
 
 // cladefs: the workload families ported from local_cell::sim, one module each (AGENTS.md, one

@@ -158,15 +158,6 @@ impl Runtime {
         #[cfg(madsim)]
         drop(tokio::spawn(future));
     }
-
-    /// Runs `work`, which blocks on the host's disk, off the runtime's workers, as long as it
-    /// takes.
-    pub(super) fn off_workers(&self, work: impl FnOnce() + Send + 'static) {
-        #[cfg(not(madsim))]
-        drop(self.handle.spawn_blocking(move || host_fs::may_block(work)));
-        #[cfg(madsim)]
-        drop(tokio::spawn(async move { host_fs::blocking_async(work).await }));
-    }
 }
 
 /// Runs `turn` now and every `period` after, until it says to stop (false), named `name`: on a
@@ -189,6 +180,36 @@ pub(super) fn every(
         let _ = (name, wait);
         drop(tokio::spawn(async move {
             while turn() {
+                tokio::time::sleep(period).await;
+            }
+        }));
+    }
+    Ok(())
+}
+
+/// Like [`every`], running an asynchronous turn function: on a dedicated supervised thread driven
+/// with `futures::executor::block_on` outside madsim, or directly awaited in a task on the
+/// simulation clock under madsim.
+pub(super) fn every_async<F>(
+    name: &'static str,
+    period: Duration,
+    wait: impl Fn(Duration) + Send + 'static,
+    mut turn: impl FnMut() -> F + Send + 'static,
+) -> std::io::Result<()>
+where
+    F: Future<Output = bool> + Send + 'static,
+{
+    #[cfg(not(madsim))]
+    thread(name, move || {
+        while futures::executor::block_on(turn()) {
+            wait(period);
+        }
+    })?;
+    #[cfg(madsim)]
+    {
+        let _ = (name, wait);
+        drop(tokio::spawn(async move {
+            while turn().await {
                 tokio::time::sleep(period).await;
             }
         }));
@@ -257,16 +278,15 @@ pub(super) async fn off_the_runtime<T: Send + 'static>(
     .await;
 }
 
-/// Runs `work`, which blocks on the host's disk, during a `Drop` cleanup: off the current Tokio
-/// runtime's workers if dropped inside one (outside madsim), or inline otherwise and under madsim
-/// (where the simulated disk is memory).
-pub(super) fn blocking_in_drop(work: impl FnOnce() + Send + 'static) {
+/// Runs async cleanup `future` during a `Drop`: spawns onto the active runtime (or runs inline via
+/// `futures::executor::block_on` outside a runtime on non-madsim).
+pub(super) fn async_in_drop(future: impl Future<Output = ()> + Send + 'static) {
     #[cfg(madsim)]
-    host_fs::may_block(work);
+    drop(tokio::spawn(future));
     #[cfg(not(madsim))]
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        drop(handle.spawn_blocking(move || host_fs::may_block(work)));
+        drop(handle.spawn(future));
     } else {
-        host_fs::may_block(work);
+        futures::executor::block_on(future);
     }
 }

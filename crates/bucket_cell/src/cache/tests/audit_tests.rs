@@ -8,7 +8,8 @@ use super::*;
 fn free_space_admission_reserves_space_for_unwritten_fills() {
     for pending_tail in [true, false] {
         let dir = tempfile::tempdir().unwrap();
-        let cache = Arc::new(Cache::open(dir.path(), 8 * PART).unwrap());
+        let cache =
+            Arc::new(futures::executor::block_on(Cache::open(dir.path(), 8 * PART)).unwrap());
         let object = Object::noise(KEY, PART, 1);
         if !pending_tail {
             object.keep_tail(&cache);
@@ -60,7 +61,7 @@ fn free_space_admission_reserves_space_for_unwritten_fills() {
 fn failed_cache_fills_release_their_admission() {
     for failing_tail in [true, false] {
         let dir = tempfile::tempdir().unwrap();
-        let cache = Cache::open(dir.path(), 8 * PART).unwrap();
+        let cache = futures::executor::block_on(Cache::open(dir.path(), 8 * PART)).unwrap();
         let object = Object::noise(KEY, PART, 1);
         if !failing_tail {
             object.keep_tail(&cache);
@@ -70,9 +71,9 @@ fn failed_cache_fills_release_their_admission() {
         let scenario = fail::FailScenario::setup();
         fail::cfg("direct::bypass", "return").unwrap();
         let result = if failing_tail {
-            cache.keep_tail(&object.key, &object.tail)
+            futures::executor::block_on(cache.keep_tail(&object.key, &object.tail))
         } else {
-            cache.keep_part(&object.key, 0, object.part(0))
+            futures::executor::block_on(cache.keep_part(&object.key, 0, object.part(0)))
         };
         scenario.teardown();
         result.expect_err("the admitted fill must reach the injected failure");

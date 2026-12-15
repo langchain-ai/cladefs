@@ -2892,6 +2892,7 @@ impl Transfer {
     fn make(
         shape: TransferShape,
         shm_prefix: Option<&str>,
+        // VM transfer memfds live outside the simulation.
     ) -> std::io::Result<(Self, std::fs::File)> {
         let len = shape.len();
         let file = fixed_shared_memory(len as u64, shm_prefix)?;
@@ -2945,6 +2946,7 @@ impl Transfer {
 /// (TASK-547). On macOS, which has no memfd nor seals, a POSIX shared memory object, unlinked as
 /// it is made: the kernel resizes one never again once it is sized, which the daemon checks
 /// (`server::seals`, board 13065, hotbed question 566).
+// VM shared-memory transfer memfd runs outside the simulation.
 #[cfg(target_os = "linux")]
 fn fixed_shared_memory(len: u64, _shm_prefix: Option<&str>) -> std::io::Result<std::fs::File> {
     // SAFETY: The name is a C string.
@@ -2957,7 +2959,7 @@ fn fixed_shared_memory(len: u64, _shm_prefix: Option<&str>) -> std::io::Result<s
     if fd < 0 {
         return Err(std::io::Error::last_os_error());
     }
-    // SAFETY: Just created, and owned here.
+    // SAFETY: Just created, and owned here; memfd handle lives outside the simulation.
     let fd = unsafe { <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) };
     let file = std::fs::File::from(fd);
     file.set_len(len)?;
@@ -3004,6 +3006,7 @@ fn macos_app_group_shm_prefix(socket: &Path) -> Option<String> {
 /// was there by it), then sized once and for all. When `shm_prefix` names a macOS App Group
 /// container (`<TeamID>.<group>`), prefixes the name with `<group>/` so App Sandboxed extensions
 /// satisfy macOS Seatbelt's `ipc-posix-shm` rule while staying within `PSHMNAMLEN` (31 bytes).
+// VM POSIX shared-memory transfer handle runs outside the simulation.
 #[cfg(not(target_os = "linux"))]
 fn fixed_shared_memory(len: u64, shm_prefix: Option<&str>) -> std::io::Result<std::fs::File> {
     use std::os::fd::FromRawFd;
@@ -3036,7 +3039,7 @@ fn fixed_shared_memory(len: u64, shm_prefix: Option<&str>) -> std::io::Result<st
             return Err(err);
         }
     };
-    // SAFETY: Just created, and owned here.
+    // SAFETY: Just created, and owned here; POSIX shm handle lives outside the simulation.
     let file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
     // SAFETY: Sets a flag of the descriptor this process just made.
     if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {

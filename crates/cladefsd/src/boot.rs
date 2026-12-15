@@ -189,16 +189,9 @@ pub(super) async fn boot_embedded_with_vars(
             pool.part_cache_dirs()
         };
         let cache_cap = config.disk.cache_cap.map_or(u64::MAX, |b| b.bytes());
-        host_fs::blocking_async(|| {
-            crate::storage::open_part_cache_with(
-                daemon,
-                &cache_dirs,
-                cache_cap,
-                separate_part_cache,
-            )
-        })
-        .await
-        .map_err(anyhow::Error::msg)?;
+        crate::storage::open_part_cache_with(daemon, &cache_dirs, cache_cap, separate_part_cache)
+            .await
+            .map_err(anyhow::Error::msg)?;
     }
 
     crate::reads::configure_on(daemon, config.telemetry.read_traces_dir.as_deref())
@@ -569,10 +562,9 @@ pub(super) async fn boot_embedded_with_vars(
             let Some(vol) = daemon.disk_wal(&disk.id).cloned() else { continue };
             let cells_dir = disk.cells_dir.clone();
             let disk_id = disk.id.clone();
-            let cells =
-                host_fs::blocking_async(move || local_cell::wal_volume::discover_cells(&cells_dir))
-                    .await
-                    .with_context(|| format!("discovering cells on disk {disk_id}"))?;
+            let cells = local_cell::wal_volume::discover_cells(&cells_dir)
+                .await
+                .with_context(|| format!("discovering cells on disk {disk_id}"))?;
             let mut upgraded = 0usize;
             for cell in &cells {
                 use bucket_cell::Bucket as _;
@@ -603,13 +595,10 @@ pub(super) async fn boot_embedded_with_vars(
                     }
                 };
                 if cell.needs_upgrade(owning_storage) {
-                    let upgrade_path = cell.path.clone();
-                    let did = host_fs::blocking_async(move || {
-                        local_cell::wal_volume::upgrade_cell_description(
-                            &upgrade_path,
-                            owning_storage,
-                        )
-                    })
+                    let did = local_cell::wal_volume::upgrade_cell_description(
+                        &cell.path,
+                        owning_storage,
+                    )
                     .await
                     .with_context(|| {
                         format!(

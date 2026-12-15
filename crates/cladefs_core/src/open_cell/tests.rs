@@ -316,9 +316,7 @@ async fn forks_of_a_version_fetch_their_prediction_ahead() {
 
     // The next, opened where the host keeps the parts it fetches, fetches the two ahead.
     crate::evidence::forget();
-    let cache =
-        host_fs::may_block(|| bucket_cell::cache::Cache::open(&dir.path().join("cache"), 1 << 30))
-            .unwrap();
+    let cache = bucket_cell::cache::Cache::open(&dir.path().join("cache"), 1 << 30).await.unwrap();
     let cache = Arc::new(cache);
     let mut opening = Opening::here(tenant).unwrap();
     opening.keeping.cache = Some(cache.clone());

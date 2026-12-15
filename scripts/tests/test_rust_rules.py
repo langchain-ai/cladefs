@@ -52,8 +52,7 @@ std::thread::spawn(f);
                             "silent-fallback", "process-wide-static", "unseeded-rand",
                             "madsim-tempfile"}
                 expected.add("off-host-fs")
-                if crate == "cladefs_core":
-                    expected.add("async-host-fs")
+                expected.add("async-host-fs")
                 if crate == "cladefsd":
                     expected.add("outside-the-seam")
                 # Exercise the real walker, also modeling the standalone gofer joining the graph.
@@ -208,9 +207,19 @@ class OffHostFs(unittest.TestCase):
             use std::os::unix::fs::FileExt as _;
             fn f(path: &Path) -> bool {
                 let _ = std::fs::read(path);
+                let _ = tokio::fs::read(path);
+                let _ = path.symlink_metadata();
+                let _ = path.read_link();
                 path.exists() && path.canonicalize().is_ok()
             }
-            """), [(1, "off-host-fs"), (3, "off-host-fs"), (4, "off-host-fs")])
+            """), [
+                (1, "off-host-fs"),
+                (3, "off-host-fs"),
+                (4, "off-host-fs"),
+                (5, "off-host-fs"),
+                (6, "off-host-fs"),
+                (7, "off-host-fs"),
+            ])
 
     def test_host_fs_and_one_saying_why_it_is_outside_the_simulation_pass(self):
         self.assertEqual(self.matches("""\
@@ -283,28 +292,36 @@ class OffHostFs(unittest.TestCase):
 
 
 class AsyncHostFs(unittest.TestCase):
-    """Modules migrated to `host_fs::aio` must not reintroduce synchronous `host_fs::*` calls."""
+    """Simulated crates must use `host_fs::aio` by default (deny-by-default ratchet)."""
 
     def matches(self, source, path="crates/cladefs_core/src/ephemeral_host.rs"):
         return [(match.line, match.rule)
                 for match in rules.async_host_fs(Path(path), textwrap.dedent(source))]
 
-    def test_sync_host_fs_calls_are_flagged_in_migrated_files(self):
-        self.assertEqual(self.matches("""\
+    def test_sync_host_fs_calls_are_flagged_in_migrated_and_new_files(self):
+        source = """\
             async fn f(p: &Path) {
                 let _ = host_fs::read(p);
                 let _ = host_fs::File::create(p);
                 let _ = host_fs::rename(p, p);
                 let _ = host_fs::blocking(|| 1);
+                let _ = host_fs::may_block(|| 1);
+                let _ = host_fs::sync_with(f, &[]);
             }
-            """), [
-                (2, "async-host-fs"),
-                (3, "async-host-fs"),
-                (4, "async-host-fs"),
-                (5, "async-host-fs"),
-            ])
+            """
+        expected = [
+            (2, "async-host-fs"),
+            (3, "async-host-fs"),
+            (4, "async-host-fs"),
+            (5, "async-host-fs"),
+            (6, "async-host-fs"),
+            (7, "async-host-fs"),
+        ]
+        self.assertEqual(self.matches(source), expected)
+        # Deny-by-default: any brand-new file in a simulated crate is also flagged.
+        self.assertEqual(self.matches(source, path="crates/cladefs_core/src/brand_new.rs"), expected)
 
-    def test_aio_blocking_async_justified_and_unmigrated_files_pass(self):
+    def test_aio_blocking_async_justified_legacy_and_non_simulated_files_pass(self):
         self.assertEqual(self.matches("""\
             use host_fs::aio;
             async fn f(p: &Path) {
@@ -319,11 +336,12 @@ class AsyncHostFs(unittest.TestCase):
                 fn t(p: &Path) { let _ = host_fs::read(p); }
             }
             """), [])
-        self.assertEqual(
-            self.matches("fn f(p: &Path) { let _ = host_fs::read(p); }\n",
-                         path="crates/cladefs_core/src/other.rs"),
-            [],
-        )
+        # Legacy files in SYNC_HOST_FS_LEGACY_FILES, host_fs itself, and non-simulated crates pass.
+        sync_code = "fn f(p: &Path) { let _ = host_fs::read(p); }\n"
+        self.assertEqual(self.matches(sync_code, path="crates/local_cell/src/host.rs"), [])
+        self.assertEqual(self.matches(sync_code, path="crates/host_fs/src/aio.rs"), [])
+        self.assertEqual(self.matches(sync_code, path="crates/cladefs_fuse/src/x.rs"), [])
+        self.assertEqual(self.matches(sync_code, path="crates/cladefsd/src/tests.rs"), [])
 
     def test_grouped_aliased_and_glob_host_fs_imports_are_flagged(self):
         self.assertEqual(self.matches("""\

@@ -113,6 +113,7 @@ pub fn floor_of(limit: u64, set: Option<&str>) -> Result<u64, String> {
 /// its cgroups (memory.max, its own and each ancestor's).
 #[cfg(target_os = "linux")]
 pub fn limit(total: u64) -> u64 {
+    // Reading Linux procfs/cgroup memory limits runs outside the simulation.
     let Ok(cgroups) = std::fs::read_to_string("/proc/self/cgroup") else { return total };
     let Some(path) = cgroups.lines().find_map(|line| line.strip_prefix("0::")) else {
         return total;
@@ -120,7 +121,7 @@ pub fn limit(total: u64) -> u64 {
     let mut dir = std::path::Path::new("/sys/fs/cgroup").join(path.trim_start_matches('/'));
     let mut limit = total;
     loop {
-        // Unread: a cgroup with no memory controller, which limits nothing.
+        // Unread: a cgroup with no memory controller, which limits nothing (outside the simulation).
         let max = std::fs::read_to_string(dir.join("memory.max")).ok();
         // max, unlimited, is no number: no limit here.
         if let Some(max) = max.and_then(|max| max.trim().parse::<u64>().ok()) {
@@ -239,7 +240,7 @@ pub(crate) fn disk_reclaim_pressured_on(daemon: &Daemon) -> bool {
             }
         }
         // Fail safe on `/proc/meminfo` read error: treat as pressured so reclaim still protects
-        // the host from OOM.
+        // the host from OOM (procfs runs outside the simulation).
         let pressured = std::fs::read_to_string("/proc/meminfo")
             .ok()
             .and_then(|raw| meminfo_of(&raw))
@@ -263,7 +264,7 @@ pub(crate) fn disk_reclaim_pressured_on(daemon: &Daemon) -> bool {
 #[cfg(all(target_os = "linux", not(madsim)))]
 pub(crate) fn pid_cgroup_pressured(pid: libc::pid_t) -> bool {
     // Missing/unreadable `/proc/<pid>/cgroup` (e.g. exiting peer or non-cgroup2 host): defer to
-    // host-level pressure check rather than stalling teardown.
+    // host-level pressure check rather than stalling teardown (procfs runs outside the simulation).
     let Ok(cgroups) = std::fs::read_to_string(format!("/proc/{pid}/cgroup")) else {
         return false;
     };
@@ -427,6 +428,7 @@ pub fn host_memory() -> std::io::Result<HostMemory> {
 /// The host's and daemon cgroup's memory and PSI pressure now (Linux).
 #[cfg(target_os = "linux")]
 pub fn memory_sample() -> std::io::Result<MemorySample> {
+    // Reading Linux /proc/meminfo and /proc/self/cgroup runs outside the simulation.
     let meminfo = std::fs::read_to_string("/proc/meminfo")?;
     let (total, host_available) = meminfo_of(&meminfo).ok_or_else(|| {
         std::io::Error::new(
@@ -436,6 +438,7 @@ pub fn memory_sample() -> std::io::Result<MemorySample> {
     })?;
     let host_swap_free = swap_free_of(&meminfo);
     let host_swap_total = swap_total_of(&meminfo);
+    // Reading Linux /proc/self/cgroup runs outside the simulation.
     let cgroups = std::fs::read_to_string("/proc/self/cgroup")?;
     let mut cgroup_available: Option<u64> = None;
     let mut cgroup_psi: Option<MemoryPressure> = None;
@@ -473,7 +476,7 @@ pub fn memory_sample() -> std::io::Result<MemorySample> {
 #[cfg(target_os = "linux")]
 pub(crate) fn read_psi(path: &std::path::Path) -> Option<MemoryPressure> {
     // Missing or unsupported PSI on kernels without CONFIG_PSI (or restricted cgroups): fall back
-    // to watermark-based governance rather than failing the governor tick.
+    // to watermark-based governance rather than failing the governor tick (outside the simulation).
     let text = std::fs::read_to_string(path).ok()?;
     psi_of(&text)
 }
@@ -807,6 +810,7 @@ fn cgroup_room(dir: &std::path::Path) -> std::io::Result<Option<u64>> {
 
 #[cfg(target_os = "linux")]
 fn cgroup_max_and_room(dir: &std::path::Path) -> std::io::Result<Option<(u64, u64)>> {
+    // Reading Linux cgroupfs memory limits runs outside the simulation.
     let read = |file: &str| match std::fs::read_to_string(dir.join(file)) {
         Ok(text) => Ok(Some(text)),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -931,6 +935,7 @@ pub fn governed_checks(
     let cachestat = cladefs_core::slabs::require_cachestat()
         .map(|()| "cachestat(2) works".to_owned())
         .map_err(|err| format!("{err} (Linux 6.5 or later)"));
+    // Host kernel sysfs/procfs checks run outside the simulation.
     let mglru = match std::fs::read_to_string("/sys/kernel/mm/lru_gen/enabled") {
         Err(err) => Err(format!(
             "reading /sys/kernel/mm/lru_gen/enabled: {err} (Linux MGLRU is required for unified \
@@ -941,6 +946,7 @@ pub fn governed_checks(
              --setup-host` or `echo y > /sys/kernel/mm/lru_gen/enabled`"
             .into()),
     };
+    // Host procfs swap check runs outside the simulation.
     let swap = std::fs::read_to_string("/proc/meminfo")
         .map_err(|err| format!("reading /proc/meminfo: {err}"))
         .and_then(|meminfo| match swap_total_of(&meminfo) {
@@ -952,6 +958,7 @@ pub fn governed_checks(
         });
     let reclaim = match vm_cgroup_delegated {
         true => Ok("VM cgroups delegated ([memory].vm_cgroup_delegated)".to_owned()),
+        // Host procfs capability check runs outside the simulation.
         false => std::fs::read_to_string("/proc/self/status")
             .map_err(|err| format!("reading /proc/self/status: {err}"))
             .and_then(|status| match has_cap_dac_override(&status) {
@@ -1027,7 +1034,8 @@ pub fn setup_host(floor: Option<u64>) -> Result<(), String> {
     impl Drop for ZramCleanup {
         fn drop(&mut self) {
             if let Some(dev_num) = self.0 {
-                // Best-effort removal of a newly hot-added zram device if setup fails partway.
+                // Best-effort removal of a newly hot-added zram device if setup fails partway
+                // (sysfs setup runs outside the simulation).
                 let _ =
                     std::fs::write("/sys/class/zram-control/hot_remove", format!("{dev_num}\n"));
             }
@@ -1036,25 +1044,30 @@ pub fn setup_host(floor: Option<u64>) -> Result<(), String> {
 
     cladefs_core::slabs::require_cachestat().map_err(|err| format!("setup-host: {err}"))?;
 
+    // Host sysfs MGLRU configuration runs outside the simulation.
     let lru_path = std::path::Path::new("/sys/kernel/mm/lru_gen/enabled");
     let lru_raw = std::fs::read_to_string(lru_path)
         .map_err(|err| format!("setup-host: reading {}: {err}", lru_path.display()))?;
     if !mglru_enabled_of(&lru_raw) {
+        // Host sysfs MGLRU configuration runs outside the simulation.
         std::fs::write(lru_path, "y\n").map_err(|err| {
             format!("setup-host: enabling MGLRU at {}: {err}", lru_path.display())
         })?;
         log::info!("cladefsd --setup-host: enabled MGLRU");
     }
 
+    // Host sysfs MGLRU TTL configuration runs outside the simulation.
     let ttl_path = std::path::Path::new("/sys/kernel/mm/lru_gen/min_ttl_ms");
     if let Ok(ttl_raw) = std::fs::read_to_string(ttl_path)
         && ttl_raw.trim() == "0"
     {
+        // Host sysfs MGLRU TTL configuration runs outside the simulation.
         std::fs::write(ttl_path, "1000\n")
             .map_err(|err| format!("setup-host: setting {} to 1000: {err}", ttl_path.display()))?;
         log::info!("cladefsd --setup-host: set lru_gen/min_ttl_ms=1000");
     }
 
+    // Host procfs meminfo read runs outside the simulation.
     let meminfo = std::fs::read_to_string("/proc/meminfo")
         .map_err(|err| format!("setup-host: reading /proc/meminfo: {err}"))?;
     let (total, _) = meminfo_of(&meminfo)
@@ -1068,6 +1081,7 @@ pub fn setup_host(floor: Option<u64>) -> Result<(), String> {
         return Ok(());
     }
 
+    // Host sysfs zram provisioning runs outside the simulation.
     let hot_add = std::path::Path::new("/sys/class/zram-control/hot_add");
     if !hot_add.exists() {
         let status = Command::new("modprobe")
@@ -1078,6 +1092,7 @@ pub fn setup_host(floor: Option<u64>) -> Result<(), String> {
             return Err(format!("setup-host: modprobe zram failed with {status}"));
         }
     }
+    // Host sysfs zram provisioning runs outside the simulation.
     let dev_num = std::fs::read_to_string(hot_add)
         .map_err(|err| format!("setup-host: allocating zram via {}: {err}", hot_add.display()))?;
     let dev_num: u32 = dev_num
@@ -1088,9 +1103,11 @@ pub fn setup_host(floor: Option<u64>) -> Result<(), String> {
     let sys_dev = std::path::PathBuf::from(format!("/sys/block/zram{dev_num}"));
     let dev_path = format!("/dev/zram{dev_num}");
 
+    // Host sysfs zram algorithm configuration runs outside the simulation.
     let comp_path = sys_dev.join("comp_algorithm");
     if let Err(err) = std::fs::write(&comp_path, "zstd\n") {
-        // Fallback to lz4 only if zstd isn't compiled into the host kernel's crypto/zram module.
+        // Fallback to lz4 only if zstd isn't compiled into the host kernel's crypto/zram module
+        // (outside the simulation).
         if err.raw_os_error() == Some(libc::EINVAL) {
             std::fs::write(&comp_path, "lz4\n")
                 .map_err(|e| format!("setup-host: setting {} to lz4: {e}", comp_path.display()))?;
@@ -1102,7 +1119,7 @@ pub fn setup_host(floor: Option<u64>) -> Result<(), String> {
     // Size logical zstd zram to `MemTotal` (zero physical RAM until swapped into; at ~4.5x
     // compression this holds hundreds to 1,000+ cold VM working sets in ~20% physical RAM),
     // reserving at least one extra slab above `required` so `mkswap`'s header never leaves
-    // `SwapTotal` one page short of `floor`.
+    // `SwapTotal` one page short of `floor` (host sysfs runs outside the simulation).
     let disksize = (total / SLAB * SLAB).max(required.saturating_add(SLAB));
     let size_path = sys_dev.join("disksize");
     std::fs::write(&size_path, format!("{disksize}\n")).map_err(|err| {
@@ -1653,13 +1670,15 @@ fn spawn_vm_reclaim(
 
 #[cfg(all(target_os = "linux", not(madsim)))]
 pub(crate) fn read_cgroup_u64(path: &std::path::Path) -> Option<u64> {
-    // Missing cgroup file (process exited or memory controller absent): skip this cgroup.
+    // Missing cgroup file (process exited or memory controller absent): skip this cgroup
+    // (cgroupfs runs outside the simulation).
     std::fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
 #[cfg(all(target_os = "linux", not(madsim)))]
 fn read_cgroup_limit(path: &std::path::Path) -> Option<Option<u64>> {
-    // Missing cgroup file (process exited or swap controller absent): skip this cgroup.
+    // Missing cgroup file (process exited or swap controller absent): skip this cgroup
+    // (cgroupfs runs outside the simulation).
     let raw = std::fs::read_to_string(path).ok()?;
     let trimmed = raw.trim();
     if trimmed == "max" {
@@ -1691,7 +1710,8 @@ pub(crate) fn effective_cgroup_swap_room(leaf: &std::path::Path) -> Option<u64> 
 #[cfg(all(target_os = "linux", not(madsim)))]
 fn write_memory_reclaim(path: &std::path::Path, cmd: &[u8]) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
-    // Open write-only without O_CREAT so a vanishing cgroup fails ENOENT cleanly.
+    // Open write-only without O_CREAT so a vanishing cgroup fails ENOENT cleanly (cgroupfs runs
+    // outside the simulation).
     let file = std::fs::OpenOptions::new().write(true).open(path)?;
     // Issue a single raw write(2) without std::io::Write's EINTR retry loop: Linux stops
     // memory.reclaim early on signal rather than expecting silent retries.
@@ -1730,7 +1750,8 @@ fn reclaim_connected_vms(
     if cgroups.is_empty() || pass_budget < VM_RECLAIM_STEP_MIN {
         return;
     }
-    // Unreadable own cgroup (unusual procfs): proceed with empty own path so we only skip root.
+    // Unreadable own cgroup (unusual procfs): proceed with empty own path so we only skip root
+    // (procfs runs outside the simulation).
     let own_cgroup = std::fs::read_to_string("/proc/self/cgroup")
         .ok()
         .and_then(|s| cgroup_v2_path_of(&s).map(str::to_owned));

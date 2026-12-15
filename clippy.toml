@@ -4,4 +4,27 @@
 # task may be what they wait for: each use says, in an allow, why it can't (TASK-44.20).
 disallowed-methods = [
     { path = "tokio::task::block_in_place", allow-invalid = true, reason = "hands the runtime's other tasks on, but not the other futures of its own task, which the blocked work may wait for: the import deadlock (TASK-98)" },
+    # `tokio::fs` bypasses `host_fs` completely and cannot be simulated in MadSim (board 17174).
+    { path = "tokio::fs::File::open", allow-invalid = true, reason = "bypasses host_fs and cannot be simulated in MadSim; use host_fs::aio instead" },
+    { path = "tokio::fs::File::create", allow-invalid = true, reason = "bypasses host_fs and cannot be simulated in MadSim; use host_fs::aio instead" },
+    { path = "tokio::fs::File::create_new", allow-invalid = true, reason = "bypasses host_fs and cannot be simulated in MadSim; use host_fs::aio instead" },
+    { path = "tokio::fs::OpenOptions::new", allow-invalid = true, reason = "bypasses host_fs and cannot be simulated in MadSim; use host_fs::aio instead" },
+    { path = "tokio::fs::read", allow-invalid = true, reason = "bypasses host_fs and cannot be simulated in MadSim; use host_fs::aio instead" },
+    { path = "tokio::fs::read_to_string", allow-invalid = true, reason = "bypasses host_fs and cannot be simulated in MadSim; use host_fs::aio instead" },
+    { path = "tokio::fs::write", allow-invalid = true, reason = "bypasses host_fs and cannot be simulated in MadSim; use host_fs::aio instead" },
+    { path = "tokio::fs::metadata", allow-invalid = true, reason = "bypasses host_fs and cannot be simulated in MadSim; use host_fs::aio instead" },
+    { path = "tokio::fs::symlink_metadata", allow-invalid = true, reason = "bypasses host_fs and cannot be simulated in MadSim; use host_fs::aio instead" },
+    { path = "tokio::fs::try_exists", allow-invalid = true, reason = "bypasses host_fs and cannot be simulated in MadSim; use host_fs::aio instead" },
+    { path = "tokio::fs::read_dir", allow-invalid = true, reason = "bypasses host_fs and cannot be simulated in MadSim; use host_fs::aio instead" },
+    { path = "tokio::fs::create_dir", allow-invalid = true, reason = "bypasses host_fs and cannot be simulated in MadSim; use host_fs::aio instead" },
+    { path = "tokio::fs::create_dir_all", allow-invalid = true, reason = "bypasses host_fs and cannot be simulated in MadSim; use host_fs::aio instead" },
+    { path = "tokio::fs::remove_file", allow-invalid = true, reason = "bypasses host_fs and cannot be simulated in MadSim; use host_fs::aio instead" },
+    { path = "tokio::fs::remove_dir", allow-invalid = true, reason = "bypasses host_fs and cannot be simulated in MadSim; use host_fs::aio instead" },
+    { path = "tokio::fs::remove_dir_all", allow-invalid = true, reason = "bypasses host_fs and cannot be simulated in MadSim; use host_fs::aio instead" },
+    { path = "tokio::fs::rename", allow-invalid = true, reason = "bypasses host_fs and cannot be simulated in MadSim; use host_fs::aio instead" },
+    { path = "tokio::fs::hard_link", allow-invalid = true, reason = "bypasses host_fs and cannot be simulated in MadSim; use host_fs::aio instead" },
+    { path = "tokio::fs::copy", allow-invalid = true, reason = "bypasses host_fs and cannot be simulated in MadSim; use host_fs::aio instead" },
+    { path = "tokio::fs::canonicalize", allow-invalid = true, reason = "bypasses host_fs and cannot be simulated in MadSim; use host_fs::aio instead" },
+    { path = "tokio::fs::read_link", allow-invalid = true, reason = "bypasses host_fs and cannot be simulated in MadSim; use host_fs::aio instead" },
+    { path = "tokio::fs::set_permissions", allow-invalid = true, reason = "bypasses host_fs and cannot be simulated in MadSim; use host_fs::aio instead" },
 ]

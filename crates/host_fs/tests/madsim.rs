@@ -803,3 +803,95 @@ fn aio_flock_mutual_exclusion_and_release_on_drop() {
     drop(runtime);
     host_fs::clear_thread_state();
 }
+
+/// Board 17174: `host_fs::faults::CrashCut` deterministically yields and kills allowlisted nodes
+/// between individual mutating `host_fs::aio` syscalls (`create -> write_all -> sync_all -> rename
+/// -> sync_dir`), leaving prior durable records intact after automatic reboot.
+#[test]
+fn crash_cut_kills_node_mid_aio_protocol_deterministically() {
+    use host_fs::aio;
+    use host_fs::faults::CrashCut;
+
+    fn run_once(seed: u64) -> (Vec<Vec<u8>>, usize, usize) {
+        let runtime = madsim::runtime::Runtime::with_seed_and_config(seed, Default::default());
+        let observed: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
+        let observed_bg = Arc::clone(&observed);
+        let result = runtime.block_on(async move {
+            let worker = node_local::build_node(
+                |b| b.name("worker").ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
+                move || {
+                    let observed = Arc::clone(&observed_bg);
+                    async move {
+                        node_local::starting();
+                        aio::create_dir_all_durably("/rec").await.unwrap();
+                        if aio::exists("/rec/state").await.unwrap() {
+                            let bytes = aio::read("/rec/state").await.unwrap();
+                            observed.lock().unwrap().push(bytes);
+                        } else {
+                            let mut f = aio::File::create("/rec/state.tmp").await.unwrap();
+                            f.write_all(b"v1-durable").await.unwrap();
+                            f.sync_all().await.unwrap();
+                            drop(f);
+                            aio::rename("/rec/state.tmp", "/rec/state").await.unwrap();
+                            aio::sync_dir("/rec").await.unwrap();
+                            observed.lock().unwrap().push(b"v1-durable".to_vec());
+                        }
+                        // Repeatedly run an atomic multi-syscall update; crash_cut may kill us
+                        // between create, write_all, sync_all, rename, and sync_dir.
+                        for round in 2u32..=6 {
+                            let payload = format!("v{round}-durable").into_bytes();
+                            let mut f = aio::File::create("/rec/state.tmp").await.unwrap();
+                            f.write_all(&payload).await.unwrap();
+                            f.sync_all().await.unwrap();
+                            drop(f);
+                            aio::rename("/rec/state.tmp", "/rec/state").await.unwrap();
+                            aio::sync_dir("/rec").await.unwrap();
+                            madsim::time::sleep(Duration::from_millis(50)).await;
+                        }
+                        std::future::pending::<()>().await;
+                    }
+                },
+            );
+            // Let v1 establish before arming mid-syscall crash cuts.
+            madsim::time::sleep(Duration::from_millis(10)).await;
+            host_fs::faults::set_crash_cut(CrashCut {
+                nodes: vec![worker.id()],
+                yield_odds: 0.5,
+                crash_odds: 0.35,
+                max_crashes: 2,
+                cooldown: Duration::from_millis(200),
+            });
+            madsim::time::sleep(Duration::from_secs(25)).await;
+            host_fs::faults::set_crash_cut(CrashCut::NONE);
+            let crashes = host_fs::faults::crash_cut_hits();
+            let yields = host_fs::faults::yield_cut_hits();
+            // Ensure node is back up and reads a whole valid record.
+            madsim::time::sleep(Duration::from_secs(12)).await;
+            let final_bytes = madsim::runtime::Handle::current()
+                .get_node(worker.id())
+                .unwrap()
+                .spawn(async move { aio::read("/rec/state").await.unwrap() })
+                .await
+                .unwrap();
+            let mut seen = observed.lock().unwrap().clone();
+            seen.push(final_bytes);
+            (seen, crashes, yields)
+        });
+        drop(runtime);
+        host_fs::clear_thread_state();
+        result
+    }
+
+    let first = run_once(1337);
+    let second = run_once(1337);
+    assert_eq!(first, second, "crash_cut must replay deterministically for the same seed");
+    assert!(first.1 > 0, "expected mid-syscall crash cuts to fire: {first:?}");
+    assert!(first.2 > 0, "expected mid-syscall yields to fire: {first:?}");
+    for record in &first.0 {
+        let s = std::str::from_utf8(record).expect("durable state must never be torn");
+        assert!(
+            s.starts_with('v') && s.ends_with("-durable"),
+            "unexpected torn record after mid-syscall crash: {s:?}"
+        );
+    }
+}

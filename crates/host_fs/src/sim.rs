@@ -237,6 +237,11 @@ pub fn clear_thread_state() {
         });
         STALLED_COUNT.store(stalled.len(), Ordering::Release);
     }
+    {
+        let mut cut = CRASH_CUT.lock().unwrap();
+        cut.retain(|((_, tid), _)| *tid != thread);
+        CRASH_CUT_COUNT.store(cut.iter().filter(|(_, s)| s.active).count(), Ordering::Release);
+    }
 }
 
 /// The generation a disk [`copy_disk`] gave a node is at until its first call: none a node is ever at,
@@ -515,7 +520,121 @@ pub mod faults {
         });
         super::STALLED_COUNT.store(stalled.len(), std::sync::atomic::Ordering::Release);
     }
+
+    /// Mid-syscall yield and crash-cut policy for `host_fs::aio` / [`crate::blocking_async`]
+    /// scopes under MadSim (board 17174).
+    ///
+    /// When active, [`crate::sim::run_blocking_async`] probabilistically yields between individual
+    /// `aio` syscalls and injects simulated node kills (`node_local::exit_and_restart()`) right
+    /// after mutating or sync syscalls (`write`, `sync_data`, `rename`, `sync_dir`, `create`,
+    /// `remove`, `set_len`, `punch_hole`) on the allowlisted `nodes`, exposing torn mid-protocol
+    /// local disk states to crash recovery. With [`CrashCut::NONE`], zero RNG draws or extra yields
+    /// occur.
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct CrashCut {
+        /// Simulated nodes eligible for mid-syscall kills (e.g. daemon host nodes; never runner
+        /// node 0 or bucket/storage server nodes).
+        pub nodes: Vec<madsim::task::NodeId>,
+        /// Probability in `[0.0, 1.0]` of yielding (`tokio::task::yield_now`) before each
+        /// `blocking_async` syscall on eligible nodes (or any node when `nodes` is empty and
+        /// `crash_odds == 0.0`).
+        pub yield_odds: f64,
+        /// Probability in `[0.0, 1.0]` of crashing the current node via
+        /// `node_local::exit_and_restart()` immediately after a mutating or sync syscall.
+        pub crash_odds: f64,
+        /// Maximum total mid-syscall crashes injected before disarming (prevents livelock).
+        pub max_crashes: usize,
+        /// Minimum simulated duration between consecutive mid-syscall crash cuts on the same node.
+        pub cooldown: std::time::Duration,
+    }
+
+    impl CrashCut {
+        /// Disabled: zero extra yields, zero mid-syscall kills, zero RNG draws.
+        pub const NONE: Self = Self {
+            nodes: Vec::new(),
+            yield_odds: 0.0,
+            crash_odds: 0.0,
+            max_crashes: 0,
+            cooldown: std::time::Duration::ZERO,
+        };
+    }
+
+    /// Configures mid-syscall yield and crash-cut injection for the current simulation.
+    ///
+    /// Passing [`CrashCut::NONE`] disarms active injection while preserving [`crash_cut_hits`] and
+    /// [`yield_cut_hits`] from the completed window so tests can assert hits after healing.
+    /// Passing a non-`NONE` configuration resets the counters for the new window.
+    pub fn set_crash_cut(cut: CrashCut) {
+        assert!(
+            (0.0..=1.0).contains(&cut.yield_odds),
+            "host_fs::faults::CrashCut.yield_odds out of range: {}",
+            cut.yield_odds
+        );
+        assert!(
+            (0.0..=1.0).contains(&cut.crash_odds),
+            "host_fs::faults::CrashCut.crash_odds out of range: {}",
+            cut.crash_odds
+        );
+        let simulation = super::current_sim();
+        let active = cut.yield_odds > 0.0
+            || (cut.crash_odds > 0.0 && cut.max_crashes > 0 && !cut.nodes.is_empty());
+        let mut all = super::CRASH_CUT.lock().unwrap();
+        all.retain(|(of, _)| super::sim_alive(*of));
+        if let Some((_, existing)) = all.iter_mut().find(|(of, _)| *of == simulation) {
+            if active {
+                *existing = super::CrashCutState::new(cut, true);
+            } else {
+                existing.active = false;
+                existing.config = CrashCut::NONE;
+            }
+        } else if active {
+            all.push((simulation, super::CrashCutState::new(cut, true)));
+        }
+        let count = all.iter().filter(|(_, s)| s.active).count();
+        super::CRASH_CUT_COUNT.store(count, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Number of mid-syscall node kills injected by [`set_crash_cut`] in the current simulation.
+    pub fn crash_cut_hits() -> usize {
+        let simulation = super::current_sim();
+        super::CRASH_CUT
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(of, _)| *of == simulation)
+            .map_or(0, |(_, s)| s.crashes)
+    }
+
+    /// Number of mid-syscall yields injected by [`set_crash_cut`] in the current simulation.
+    pub fn yield_cut_hits() -> usize {
+        let simulation = super::current_sim();
+        super::CRASH_CUT
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(of, _)| *of == simulation)
+            .map_or(0, |(_, s)| s.yields)
+    }
 }
+
+struct CrashCutState {
+    active: bool,
+    config: faults::CrashCut,
+    crashes: usize,
+    yields: usize,
+    last_crash_by_node: BTreeMap<madsim::task::NodeId, madsim::time::Instant>,
+}
+
+impl CrashCutState {
+    fn new(config: faults::CrashCut, active: bool) -> Self {
+        Self { active, config, crashes: 0, yields: 0, last_crash_by_node: BTreeMap::new() }
+    }
+}
+
+// Per-simulation mid-syscall yield and crash-cut configurations keyed by SimKey.
+static CRASH_CUT: Mutex<Vec<(SimKey, CrashCutState)>> = Mutex::new(Vec::new());
+// Fast-path count of active crash-cut configurations.
+static CRASH_CUT_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 // Per-simulation baseline disk latency profiles keyed by SimKey.
 static LATENCY: Mutex<Vec<(SimKey, faults::Latency)>> = Mutex::new(Vec::new());
@@ -540,6 +659,7 @@ enum OpKind {
     Write,
     Sync,
     Meta,
+    MutMeta,
 }
 
 #[derive(Default)]
@@ -548,6 +668,7 @@ struct ScopeActivity {
     writes: u64,
     syncs: u64,
     meta: u64,
+    mutating: bool,
     extra_delay: Duration,
     stalled: Vec<(u64, watch::Receiver<bool>)>,
 }
@@ -558,6 +679,7 @@ impl ScopeActivity {
         self.writes += other.writes;
         self.syncs += other.syncs;
         self.meta += other.meta;
+        self.mutating |= other.mutating;
         self.extra_delay = self.extra_delay.saturating_add(other.extra_delay);
         for (id, rx) in other.stalled {
             if !self.stalled.iter().any(|(existing, _)| *existing == id) {
@@ -615,6 +737,7 @@ fn sim_timing_active() -> bool {
     LATENCY_COUNT.load(Ordering::Acquire) != 0
         || SLOW_COUNT.load(Ordering::Acquire) != 0
         || STALLED_COUNT.load(Ordering::Acquire) != 0
+        || CRASH_CUT_COUNT.load(Ordering::Acquire) != 0
 }
 
 fn check_mount_faults(scope: &mut ScopeActivity, at: &[OsString]) {
@@ -652,7 +775,7 @@ fn bump_global_op(kind: OpKind) {
         OpKind::Read => OP_READS.fetch_add(1, Ordering::Relaxed),
         OpKind::Write => OP_WRITES.fetch_add(1, Ordering::Relaxed),
         OpKind::Sync => OP_SYNCS.fetch_add(1, Ordering::Relaxed),
-        OpKind::Meta => OP_META.fetch_add(1, Ordering::Relaxed),
+        OpKind::Meta | OpKind::MutMeta => OP_META.fetch_add(1, Ordering::Relaxed),
     };
 }
 
@@ -660,10 +783,32 @@ fn bump_global_op(kind: OpKind) {
 fn bump_scope_op(scope: &mut ScopeActivity, kind: OpKind) {
     match kind {
         OpKind::Read => scope.reads += 1,
-        OpKind::Write => scope.writes += 1,
-        OpKind::Sync => scope.syncs += 1,
+        OpKind::Write => {
+            scope.writes += 1;
+            scope.mutating = true;
+        }
+        OpKind::Sync => {
+            scope.syncs += 1;
+            scope.mutating = true;
+        }
         OpKind::Meta => scope.meta += 1,
+        OpKind::MutMeta => {
+            scope.meta += 1;
+            scope.mutating = true;
+        }
     }
+}
+
+#[inline]
+fn mark_scope_mutating() {
+    if !sim_timing_active() {
+        return;
+    }
+    ACTIVE_SCOPE.with(|slot| {
+        if let Some(scope) = slot.borrow_mut().as_mut() {
+            scope.mutating = true;
+        }
+    });
 }
 
 fn record_op_at(kind: OpKind, at: &[OsString]) {
@@ -754,11 +899,76 @@ fn compute_op_delay_us(count: u64, range: (u64, u64)) -> u64 {
     total
 }
 
+fn crash_cut_should_yield() -> bool {
+    use madsim::rand::Rng as _;
+    if CRASH_CUT_COUNT.load(Ordering::Acquire) == 0 || node_local::dying() {
+        return false;
+    }
+    let simulation = current_sim();
+    let node = madsim::plugin::node();
+    let mut all = CRASH_CUT.lock().unwrap();
+    let Some((_, state)) = all.iter_mut().find(|(of, s)| *of == simulation && s.active) else {
+        return false;
+    };
+    if state.config.yield_odds <= 0.0 {
+        return false;
+    }
+    if !state.config.nodes.is_empty() && !state.config.nodes.contains(&node) {
+        return false;
+    }
+    if madsim::rand::thread_rng().gen_bool(state.config.yield_odds) {
+        state.yields = state.yields.saturating_add(1);
+        true
+    } else {
+        false
+    }
+}
+
+fn crash_cut_should_kill(mutating: bool) -> bool {
+    use madsim::rand::Rng as _;
+    if !mutating || CRASH_CUT_COUNT.load(Ordering::Acquire) == 0 || node_local::dying() {
+        return false;
+    }
+    let simulation = current_sim();
+    let node = madsim::plugin::node();
+    let now = madsim::time::Instant::now();
+    let mut all = CRASH_CUT.lock().unwrap();
+    let Some((_, state)) = all.iter_mut().find(|(of, s)| *of == simulation && s.active) else {
+        return false;
+    };
+    if state.config.crash_odds <= 0.0
+        || state.crashes >= state.config.max_crashes
+        || !state.config.nodes.contains(&node)
+    {
+        return false;
+    }
+    if let Some(&last) = state.last_crash_by_node.get(&node)
+        && now.saturating_duration_since(last) < state.config.cooldown
+    {
+        return false;
+    }
+    if !madsim::rand::thread_rng().gen_bool(state.config.crash_odds) {
+        return false;
+    }
+    state.crashes = state.crashes.saturating_add(1);
+    state.last_crash_by_node.insert(node, now);
+    if state.crashes >= state.config.max_crashes && state.config.yield_odds <= 0.0 {
+        state.active = false;
+        let count = all.iter().filter(|(_, s)| s.active).count();
+        CRASH_CUT_COUNT.store(count, Ordering::Release);
+    }
+    true
+}
+
 /// Runs `work` under [`crate::may_block`], simulating pre-op queueing yield/delay, per-op disk
-/// latency, and per-mount slow/stalled disk behavior when configured in [`faults`].
+/// latency, per-mount slow/stalled disk behavior, and mid-syscall crash cuts when configured in
+/// [`faults`].
 pub(crate) async fn run_blocking_async<T>(work: impl FnOnce() -> T) -> T {
     if !sim_timing_active() || madsim::runtime::Handle::try_current().is_err() {
         return crate::may_block(work);
+    }
+    if crash_cut_should_yield() {
+        tokio::task::yield_now().await;
     }
     let latency = current_latency();
     if latency.pre_us.1 > 0 {
@@ -776,6 +986,18 @@ pub(crate) async fn run_blocking_async<T>(work: impl FnOnce() -> T) -> T {
         let activity = guard.finish();
         (out, activity)
     };
+
+    if crash_cut_should_kill(activity.mutating) {
+        log::info!(
+            "host_fs: mid-syscall crash cut on node {} (writes={} syncs={} meta={})",
+            madsim::plugin::node(),
+            activity.writes,
+            activity.syncs,
+            activity.meta
+        );
+        node_local::exit_and_restart();
+        std::future::pending::<()>().await;
+    }
 
     for (_, mut rx) in activity.stalled {
         while *rx.borrow_and_update() {
@@ -1032,6 +1254,7 @@ impl OpenOptions {
                 if self.truncate && !stat.dir && stat.len > 0 {
                     faulted(format_args!("truncating {}", path.display()), false)?;
                     fs.set_len(inode, 0)?;
+                    mark_scope_mutating();
                 }
                 inode
             }
@@ -1040,7 +1263,9 @@ impl OpenOptions {
             {
                 fs.parent(path)?;
                 faulted(format_args!("creating {}", path.display()), true)?;
-                fs.create(path)?
+                let inode = fs.create(path)?;
+                mark_scope_mutating();
+                inode
             }
             Err(err) => return Err(err),
         };
@@ -1113,7 +1338,7 @@ impl File {
     #[track_caller]
     pub fn set_len(&self, len: u64) -> io::Result<()> {
         assert_may_block("File::set_len");
-        record_op_at(OpKind::Meta, &self.at);
+        record_op_at(OpKind::MutMeta, &self.at);
         self.with(|fs| {
             let adds = len > fs.data(self.inode)?.len() as u64;
             faulted(format_args!("setting inode {}'s length to {len}", self.inode), adds)?;
@@ -1308,7 +1533,7 @@ pub fn symlink_metadata(path: impl AsRef<Path>) -> io::Result<Metadata> {
 pub fn create_dir(path: impl AsRef<Path>) -> io::Result<()> {
     assert_may_block("create_dir");
     let path = path.as_ref();
-    record_op_path(OpKind::Meta, path);
+    record_op_path(OpKind::MutMeta, path);
     dead_at(path)?;
     with(|fs| {
         faulted(format_args!("making the directory {}", path.display()), true)?;
@@ -1320,7 +1545,7 @@ pub fn create_dir(path: impl AsRef<Path>) -> io::Result<()> {
 pub fn create_dir_all(path: impl AsRef<Path>) -> io::Result<()> {
     assert_may_block("create_dir_all");
     let path = path.as_ref();
-    record_op_path(OpKind::Meta, path);
+    record_op_path(OpKind::MutMeta, path);
     dead_at(path)?;
     with(|fs| {
         let mut at = PathBuf::from("/");
@@ -1343,7 +1568,7 @@ pub fn create_dir_all(path: impl AsRef<Path>) -> io::Result<()> {
 pub fn remove_file(path: impl AsRef<Path>) -> io::Result<()> {
     assert_may_block("remove_file");
     let path = path.as_ref();
-    record_op_path(OpKind::Meta, path);
+    record_op_path(OpKind::MutMeta, path);
     dead_at(path)?;
     with(|fs| {
         faulted(format_args!("removing {}", path.display()), false)?;
@@ -1355,7 +1580,7 @@ pub fn remove_file(path: impl AsRef<Path>) -> io::Result<()> {
 pub fn remove_dir(path: impl AsRef<Path>) -> io::Result<()> {
     assert_may_block("remove_dir");
     let path = path.as_ref();
-    record_op_path(OpKind::Meta, path);
+    record_op_path(OpKind::MutMeta, path);
     dead_at(path)?;
     with(|fs| {
         faulted(format_args!("removing the directory {}", path.display()), false)?;
@@ -1367,7 +1592,7 @@ pub fn remove_dir(path: impl AsRef<Path>) -> io::Result<()> {
 pub fn remove_dir_all(path: impl AsRef<Path>) -> io::Result<()> {
     assert_may_block("remove_dir_all");
     let path = path.as_ref();
-    record_op_path(OpKind::Meta, path);
+    record_op_path(OpKind::MutMeta, path);
     dead_at(path)?;
     with(|fs| {
         faulted(format_args!("removing {} and all in it", path.display()), false)?;
@@ -1379,7 +1604,7 @@ pub fn remove_dir_all(path: impl AsRef<Path>) -> io::Result<()> {
 pub fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
     assert_may_block("rename");
     let (from, to) = (from.as_ref(), to.as_ref());
-    record_op_paths(OpKind::Meta, from, to);
+    record_op_paths(OpKind::MutMeta, from, to);
     dead_at(from)?;
     dead_at(to)?;
     with(|fs| {
@@ -1392,7 +1617,7 @@ pub fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
 pub fn hard_link(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
     assert_may_block("hard_link");
     let (from, to) = (from.as_ref(), to.as_ref());
-    record_op_paths(OpKind::Meta, from, to);
+    record_op_paths(OpKind::MutMeta, from, to);
     dead_at(from)?;
     dead_at(to)?;
     with(|fs| {

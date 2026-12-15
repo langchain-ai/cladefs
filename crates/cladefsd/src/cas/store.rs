@@ -27,6 +27,7 @@ use super::format::{self, MAX_ENTRIES, Record, Sha, Stored, Table};
 use super::{Cas, Settings};
 use bucket_cell::direct;
 use bucket_cell::host_disk::HostDisk;
+use host_fs::aio;
 use sha2::Digest as _;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
@@ -34,7 +35,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tonic::Status;
 
 /// Local cache-directory marker binding cached `.up`/`.cache` packs to their originating bucket
@@ -73,10 +74,9 @@ fn origin_marker(origin_bucket: &str, prefix: &str) -> (String, String) {
     (bucket_hash, content)
 }
 
-fn read_origin(dir: &Path) -> io::Result<Origin> {
-    use std::io::Read as _;
+async fn read_origin(dir: &Path) -> io::Result<Origin> {
     let path = dir.join(ORIGIN_FILE);
-    let file = match host_fs::OpenOptions::new().read(true).open(&path) {
+    let file = match aio::OpenOptions::new().read(true).open(&path).await {
         Ok(file) => file,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Origin::Missing),
         Err(err) => return Err(err),
@@ -84,7 +84,18 @@ fn read_origin(dir: &Path) -> io::Result<Origin> {
     // Bound reads to `MAX_ORIGIN_BYTES + 1` so an oversized/sparse `.origin` cannot exhaust
     // memory during startup (review 571 #3670).
     let mut raw_bytes = Vec::new();
-    file.take((MAX_ORIGIN_BYTES + 1) as u64).read_to_end(&mut raw_bytes)?;
+    let mut offset = 0u64;
+    let limit = MAX_ORIGIN_BYTES + 1;
+    let mut chunk = [0u8; 256];
+    while raw_bytes.len() < limit {
+        let take = (limit - raw_bytes.len()).min(chunk.len());
+        let n = file.read_at(&mut chunk[..take], offset).await?;
+        if n == 0 {
+            break;
+        }
+        raw_bytes.extend_from_slice(&chunk[..n]);
+        offset = offset.saturating_add(n as u64);
+    }
     if raw_bytes.len() > MAX_ORIGIN_BYTES {
         return Ok(Origin::Corrupt(format!(
             "{}: exceeds maximum .origin size ({MAX_ORIGIN_BYTES} bytes)",
@@ -120,17 +131,16 @@ fn read_origin(dir: &Path) -> io::Result<Origin> {
     }
 }
 
-fn write_origin(dir: &Path, content: &str) -> io::Result<()> {
+async fn write_origin(dir: &Path, content: &str) -> io::Result<()> {
     let tmp = dir.join(ORIGIN_TMP);
     let dst = dir.join(ORIGIN_FILE);
     {
-        use std::io::Write as _;
-        let mut file =
-            host_fs::OpenOptions::new().write(true).create(true).truncate(true).open(&tmp)?;
-        file.write_all(content.as_bytes())?;
-        file.sync_data()?;
+        let file =
+            aio::OpenOptions::new().write(true).create(true).truncate(true).open(&tmp).await?;
+        file.write_all_at(content.as_bytes(), 0).await?;
+        file.sync_data().await?;
     }
-    host_fs::rename(&tmp, &dst)?;
+    aio::rename(&tmp, &dst).await?;
     Ok(())
 }
 
@@ -141,8 +151,10 @@ pub(crate) fn write_origin_for_test(
     prefix: &str,
 ) -> io::Result<()> {
     let (_, content) = origin_marker(origin_bucket, prefix);
-    write_origin(dir, &content)?;
-    host_fs::sync_dir(dir)
+    futures::executor::block_on(async {
+        write_origin(dir, &content).await?;
+        aio::sync_dir(dir).await
+    })
 }
 
 /// A pack's ID: random, its key's in the bucket.
@@ -193,8 +205,10 @@ pub(crate) struct Pack {
     date: String,
     kind: Kind,
     dir: PathBuf,
-    /// What its file is called, changed as it is renamed or removed, under this lock alone.
+    /// What its file is called, changed as it is renamed or removed, under `fs_lock`.
     named: Mutex<Named>,
+    /// Serializes async `rename` and `unlink` operations on this pack file across `.await`.
+    fs_lock: AsyncMutex<()>,
     /// Whether it is in the bucket: so as its upload answers ([`Store::in_bucket`]).
     in_bucket: AtomicBool,
     /// Whether this process has verified the pack exists in the bucket (either uploaded in this
@@ -253,56 +267,59 @@ impl Pack {
     }
 
     /// Renames its file to `to`'s name, if not so already: its name's state changed only once it
-    /// is (review 501 finding 3169), under its lock, so that [`Pack::open`] meets one or the
+    /// is (review 501 finding 3169), under `fs_lock`, so that [`Pack::open`] meets one or the
     /// other. Its file removed, nothing (review 509 finding 3226): there is none to rename.
-    fn rename(&self, to: State) -> io::Result<()> {
-        let mut named = self.named.lock().unwrap();
-        if !named.removed && named.state != to {
-            host_fs::rename(self.dir.join(self.name(named.state)), self.dir.join(self.name(to)))?;
-            named.state = to;
+    async fn rename(&self, to: State) -> io::Result<()> {
+        let _fs = self.fs_lock.lock().await;
+        let current = *self.named.lock().unwrap();
+        if !current.removed && current.state != to {
+            aio::rename(self.dir.join(self.name(current.state)), self.dir.join(self.name(to)))
+                .await?;
+            self.named.lock().unwrap().state = to;
         }
         Ok(())
     }
 
-    /// Removes its file, under its name's lock, so that no renaming goes between its name read
-    /// and its removal (review 509 finding 3226): removed, it is so for good, renamed no more. A
-    /// file found gone is so.
-    fn unlink(&self) -> io::Result<()> {
-        let mut named = self.named.lock().unwrap();
-        if named.removed {
+    /// Removes its file, under `fs_lock`, so that no renaming goes between its name read and its
+    /// removal (review 509 finding 3226): removed, it is so for good, renamed no more. A file
+    /// found gone is so.
+    async fn unlink(&self) -> io::Result<()> {
+        let _fs = self.fs_lock.lock().await;
+        let current = *self.named.lock().unwrap();
+        if current.removed {
             return Ok(());
         }
-        let path = self.dir.join(self.name(named.state));
-        match host_fs::remove_file(&path) {
+        let path = self.dir.join(self.name(current.state));
+        match aio::remove_file(&path).await {
             Ok(()) => {}
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 log::warn!("cladefsd: CAS: removing {}: gone already", path.display());
             }
             Err(err) => return Err(err),
         }
-        named.removed = true;
+        self.named.lock().unwrap().removed = true;
         Ok(())
     }
 
     /// Its file, opened read-only bypassing the host's page cache, for streaming chunk reads and
     /// multipart uploads (board 15908).
-    pub(crate) fn open_read(&self) -> io::Result<host_fs::File> {
-        self.open(false)
+    pub(crate) async fn open_read(&self) -> io::Result<aio::File> {
+        self.open(false).await
     }
 
     /// Reads `len` bytes starting at `offset` from this pack file and closes the descriptor before
     /// returning so streaming readers never pin an unlinked inode across async sends (review 861
-    /// #5048). Must be called inside a blocking context (`local_cell::upload::blocking`).
-    pub(crate) fn read_slice(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
-        let file = self.open(false)?;
+    /// #5048).
+    pub(crate) async fn read_slice(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        let file = self.open(false).await?;
         let mut buf = vec![0u8; len];
-        direct::read_at(&file, &mut buf, offset)?;
+        direct::aio::read_at(&file, &mut buf, offset).await?;
         Ok(buf)
     }
 
     /// Its file, opened (to write too, if `write`), bypassing the host's page cache; renamed as it
     /// was opened, opened again by its new name. NOT_FOUND once removed.
-    fn open(&self, write: bool) -> io::Result<host_fs::File> {
+    async fn open(&self, write: bool) -> io::Result<aio::File> {
         let mut tries = 0;
         loop {
             let named = *self.named.lock().unwrap();
@@ -310,9 +327,9 @@ impl Pack {
                 return Err(io::Error::new(io::ErrorKind::NotFound, "removed"));
             }
             let path = self.dir.join(self.name(named.state));
-            match host_fs::OpenOptions::new().read(true).write(write).open(&path) {
+            match aio::OpenOptions::new().read(true).write(write).open(&path).await {
                 Ok(file) => {
-                    direct::bypass(&file, &path)?;
+                    direct::aio::bypass(&file, &path).await?;
                     return Ok(file);
                 }
                 Err(err) if err.kind() == io::ErrorKind::NotFound && tries < 3 => {
@@ -549,7 +566,7 @@ impl Store {
     /// - On prefix/origin mismatch with no unverified dirty packs, cached `.up`/`.cache`/`.copen`
     ///   files are unlinked and `sync_dir`'d BEFORE renaming the new `.origin` marker so a crash
     ///   cannot preserve the new `.origin` alongside a resurrected stale `.up`.
-    pub(crate) fn open(
+    pub(crate) async fn open(
         dir: &Path,
         disk: Arc<HostDisk>,
         most: u64,
@@ -557,11 +574,11 @@ impl Store {
         legacy_origin_bucket: Option<&str>,
         prefix: &str,
     ) -> io::Result<(Self, Vec<Arc<Pack>>)> {
-        host_fs::create_dir_all_durably(dir)?;
+        aio::create_dir_all_durably(dir).await?;
         let mut names: Vec<String> = Vec::new();
-        for entry in host_fs::read_dir(dir)? {
-            let entry = entry?;
-            if entry.file_type()?.is_file()
+        let mut entries = aio::read_dir(dir).await?;
+        while let Some(entry) = entries.next_entry().await? {
+            if entry.file_type().await?.is_file()
                 && let Ok(name) = entry.file_name().into_string()
             {
                 if name == ORIGIN_FILE || name == ORIGIN_TMP {
@@ -598,7 +615,7 @@ impl Store {
         let has_dirty = found.iter().any(|(name, _)| {
             parse_name(name).is_some_and(|(_, _, ext)| matches!(ext, "open" | "pack"))
         });
-        let (origin_matches, needs_marker_write) = match read_origin(dir)? {
+        let (origin_matches, needs_marker_write) = match read_origin(dir).await? {
             Origin::Corrupt(why) => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -650,10 +667,10 @@ impl Store {
                     "cladefsd: CAS: {}: dropping cached pack from previous bucket/prefix",
                     dir.join(&name).display()
                 );
-                host_fs::remove_file(dir.join(&name))?;
+                aio::remove_file(dir.join(&name)).await?;
                 continue;
             }
-            if let Some(pack) = store.recover(&name, date, id, ext)? {
+            if let Some(pack) = store.recover(&name, date, id, ext).await? {
                 kept.push(pack);
             }
         }
@@ -661,17 +678,17 @@ impl Store {
             // Unconditionally sync the directory BEFORE replacing `.origin` so stale-pack
             // removals from this startup OR an interrupted earlier startup are durable before the
             // new marker is renamed into place (review 570 #3654, review 571 #3667).
-            host_fs::sync_dir(dir)?;
+            aio::sync_dir(dir).await?;
         }
         if needs_marker_write {
-            write_origin(dir, &expected_marker)?;
+            write_origin(dir, &expected_marker).await?;
         }
-        host_fs::sync_dir(dir)?;
+        aio::sync_dir(dir).await?;
         Ok((store, kept))
     }
 
     /// The pack of the file `name` as the daemon starts, if it is kept.
-    fn recover(
+    async fn recover(
         &self,
         name: &str,
         date: &str,
@@ -686,7 +703,7 @@ impl Store {
             "cache" => (Kind::Cache, State::Sealed),
             // A cache's open pack, never synced: dropped.
             _ => {
-                host_fs::remove_file(&path)?;
+                aio::remove_file(&path).await?;
                 return Ok(None);
             }
         };
@@ -696,6 +713,7 @@ impl Store {
             kind,
             dir: self.dir.clone(),
             named: Mutex::new(Named { state, removed: false }),
+            fs_lock: AsyncMutex::new(()),
             in_bucket: AtomicBool::new(state == State::Uploaded),
             verified_in_bucket: AtomicBool::new(false),
             remote_verified: AtomicBool::new(false),
@@ -713,12 +731,12 @@ impl Store {
             pending_bytes: AtomicU64::new(0),
             unremoved: AtomicBool::new(false),
         };
-        let file = pack.open(true)?;
-        let size = file.metadata()?.len();
+        let file = pack.open(true).await?;
+        let size = file.metadata().await?.len();
         pack.size.store(size, Ordering::Relaxed);
         let table = match state {
             State::Open => None,
-            _ => match read_table(&file, size) {
+            _ => match read_table(&file, size).await {
                 Ok(table) => Some(table),
                 Err(err) if kind == Kind::Own && state == State::Sealed => {
                     if err.kind() != io::ErrorKind::InvalidData {
@@ -751,7 +769,7 @@ impl Store {
                 Err(err) => {
                     log::warn!("cladefsd: CAS: {}: {err}: dropped, a cache's", path.display());
                     drop(file);
-                    host_fs::remove_file(&path)?;
+                    aio::remove_file(&path).await?;
                     return Ok(None);
                 }
             },
@@ -764,12 +782,16 @@ impl Store {
             None => {
                 // Its records, up to the first torn one, read a record at a time: closed anew
                 // there.
-                let (entries, end) = format::scan_with(size, |at, len| {
-                    let len = len.min(usize::try_from(size.saturating_sub(at)).unwrap_or(len));
-                    let mut bytes = vec![0; len];
-                    direct::read_at(&file, &mut bytes, at)?;
-                    Ok::<_, io::Error>(bytes)
-                })?;
+                let (entries, end) = format::scan_with_async(size, |at, len| {
+                    let file = &file;
+                    async move {
+                        let len = len.min(usize::try_from(size.saturating_sub(at)).unwrap_or(len));
+                        let mut bytes = vec![0; len];
+                        direct::aio::read_at(file, &mut bytes, at).await?;
+                        Ok::<_, io::Error>(bytes)
+                    }
+                })
+                .await?;
                 if end < size {
                     bucket_cell::buggify::probe("cas_recover_torn_pack");
                 }
@@ -777,16 +799,16 @@ impl Store {
                     bucket_cell::buggify::probe("cas_recover_empty_pack");
                     log::info!("cladefsd: CAS: {}: no blobs: dropped", path.display());
                     drop(file);
-                    host_fs::remove_file(&path)?;
+                    aio::remove_file(&path).await?;
                     return Ok(None);
                 }
                 let table = Table { entries };
-                file.set_len(end)?;
+                file.set_len(end).await?;
                 let tail = table.encode(end);
-                direct::write_at(&file, &mut direct::Tail::default(), &tail, end)?;
-                file.sync_data()?;
+                direct::aio::write_at(&file, &mut direct::Tail::default(), &tail, end).await?;
+                file.sync_data().await?;
                 pack.size.store(end.saturating_add(tail.len() as u64), Ordering::Relaxed);
-                pack.rename(State::Sealed)?;
+                pack.rename(State::Sealed).await?;
                 bucket_cell::buggify::probe("cas_recover_open_pack");
                 log::info!(
                     "cladefsd: CAS: {}: closed, {} blobs, as a crash left it",
@@ -1044,7 +1066,7 @@ impl Store {
     /// A new pack of `kind`, open, empty, and its file, for its writer alone. Its name made
     /// durable at once if its blobs are given this host (review 501 finding 3147): its first
     /// blobs' puts answer once synced in it, and the file a crash leaves is found by its name.
-    fn make(&self, kind: Kind) -> io::Result<(Arc<Pack>, host_fs::File)> {
+    async fn make(&self, kind: Kind) -> io::Result<(Arc<Pack>, aio::File)> {
         let millis = bucket_cell::clock::Clock::Host.now();
         let pack = Arc::new(Pack {
             id: {
@@ -1055,6 +1077,7 @@ impl Store {
             kind,
             dir: self.dir.clone(),
             named: Mutex::new(Named { state: State::Open, removed: false }),
+            fs_lock: AsyncMutex::new(()),
             in_bucket: AtomicBool::new(false),
             verified_in_bucket: AtomicBool::new(false),
             remote_verified: AtomicBool::new(false),
@@ -1070,14 +1093,17 @@ impl Store {
         });
         let path = pack.path();
         let file =
-            host_fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path)?;
-        let made = direct::bypass(&file, &path).and_then(|()| match kind {
-            Kind::Own => host_fs::sync_dir(&self.dir),
-            Kind::Cache => Ok(()),
-        });
+            aio::OpenOptions::new().read(true).write(true).create_new(true).open(&path).await?;
+        let made = match direct::aio::bypass(&file, &path).await {
+            Ok(()) => match kind {
+                Kind::Own => aio::sync_dir(&self.dir).await,
+                Kind::Cache => Ok(()),
+            },
+            Err(err) => Err(err),
+        };
         if let Err(err) = made {
             drop(file);
-            if let Err(removing) = host_fs::remove_file(&path) {
+            if let Err(removing) = aio::remove_file(&path).await {
                 log::warn!("cladefsd: CAS: removing {}: {removing}", path.display());
             }
             return Err(err);
@@ -1097,23 +1123,23 @@ impl Store {
     /// Closes `pack`, whose records end at `end`, writing `file`: what a failed write left past
     /// them cut, its table appended, synced if its blobs are given this host, its file renamed so
     /// and that made durable. Tried again after a failure, it goes on from where it failed.
-    fn seal(
+    async fn seal(
         &self,
         pack: &Pack,
-        file: &host_fs::File,
+        file: &aio::File,
         tail: &mut direct::Tail,
         end: u64,
     ) -> io::Result<()> {
         if pack.state() == State::Open {
-            file.set_len(end)?;
+            file.set_len(end).await?;
             self.resized(pack, end);
             let table = pack.table().encode(end);
-            direct::write_at(file, tail, &table, end)?;
+            direct::aio::write_at(file, tail, &table, end).await?;
             if pack.kind == Kind::Own {
-                file.sync_data()?;
+                file.sync_data().await?;
             }
             self.resized(pack, end.saturating_add(table.len() as u64));
-            pack.rename(State::Sealed)?;
+            pack.rename(State::Sealed).await?;
             if pack.kind == Kind::Cache {
                 let mut packs = self.packs.lock().unwrap();
                 let pinned = pack.admitted.swap(0, Ordering::Relaxed);
@@ -1124,7 +1150,7 @@ impl Store {
             }
         }
         if pack.kind == Kind::Own {
-            host_fs::sync_dir(&self.dir)?;
+            aio::sync_dir(&self.dir).await?;
         }
         Ok(())
     }
@@ -1132,9 +1158,9 @@ impl Store {
     /// A pack of blobs given this host of `records`, `admitted` bytes of them: written, closed and
     /// synced, waiting to be uploaded. A large blob's, or the blobs of a pack that could not be
     /// uploaded as it was ([`super::upload`]).
-    pub(crate) fn pack_of(&self, records: &[Record], admitted: u64) -> io::Result<Arc<Pack>> {
-        let (pack, file) = self.make(Kind::Own)?;
-        let written = (|| {
+    pub(crate) async fn pack_of(&self, records: &[Record], admitted: u64) -> io::Result<Arc<Pack>> {
+        let (pack, file) = self.make(Kind::Own).await?;
+        let written: io::Result<()> = async {
             let mut bytes = Vec::new();
             let mut entries = Vec::with_capacity(records.len());
             for record in records {
@@ -1142,15 +1168,16 @@ impl Store {
                 bytes.extend_from_slice(&record.encode());
             }
             let mut tail = direct::Tail::default();
-            direct::write_at(&file, &mut tail, &bytes, 0)?;
+            direct::aio::write_at(&file, &mut tail, &bytes, 0).await?;
             *pack.entries.lock().unwrap() = entries;
             pack.admitted.store(admitted, Ordering::Relaxed);
             self.resized(&pack, bytes.len() as u64);
-            self.seal(&pack, &file, &mut tail, bytes.len() as u64)
-        })();
+            self.seal(&pack, &file, &mut tail, bytes.len() as u64).await
+        }
+        .await;
         if let Err(err) = written {
             drop(file);
-            self.drop_pack(&pack);
+            self.drop_pack(&pack).await;
             return Err(err);
         }
         pack.durable.store(true, Ordering::Release);
@@ -1169,18 +1196,18 @@ impl Store {
     /// memory (board 15908). Owns `reservation` until [`StreamingPack::finish`] commits it or
     /// [`StreamingPack::abort`] / `Drop` finishes unlinking the partial `.open` file (review 861
     /// #5038).
-    pub(crate) fn begin_stream_pack(
+    pub(crate) async fn begin_stream_pack(
         &self,
         expected_size: u64,
         reservation: DirtyReservation,
     ) -> io::Result<StreamingPack> {
         let admitted = reservation.total();
-        let (pack, file) = self.make(Kind::Own)?;
+        let (pack, file) = self.make(Kind::Own).await?;
         let mut tail = direct::Tail::default();
         let placeholder = [0u8; format::HEADER as usize];
-        if let Err(err) = direct::write_at(&file, &mut tail, &placeholder, 0) {
+        if let Err(err) = direct::aio::write_at(&file, &mut tail, &placeholder, 0).await {
             drop(file);
-            self.drop_pack(&pack);
+            self.drop_pack(&pack).await;
             return Err(err);
         }
         pack.admitted.store(admitted, Ordering::Relaxed);
@@ -1210,16 +1237,16 @@ impl Store {
     /// pack hits `Put::Taken` or `force_repack`; board 15908). Validates every entry's CRC32C and
     /// SHA-256 (or full unpack for compressed entries) during the copy so transient read corruption
     /// aborts replacement while `old` is still intact (review 865 #5080).
-    pub(crate) fn repack_streaming(
+    pub(crate) async fn repack_streaming(
         &self,
         old: &Pack,
         entries: &[(Sha, Stored)],
         admitted: u64,
     ) -> io::Result<Arc<Pack>> {
         use sha2::Digest as _;
-        let src = old.open(false)?;
-        let (pack, file) = self.make(Kind::Own)?;
-        let written = (|| {
+        let src = old.open(false).await?;
+        let (pack, file) = self.make(Kind::Own).await?;
+        let written: io::Result<()> = async {
             let mut tail = direct::Tail::default();
             let mut out_entries = Vec::with_capacity(entries.len());
             let mut out_at = 0u64;
@@ -1232,7 +1259,7 @@ impl Store {
                     stored.encoding,
                     stored.crc,
                 );
-                direct::write_at(&file, &mut tail, &header, out_at)?;
+                direct::aio::write_at(&file, &mut tail, &header, out_at).await?;
                 let data_start = out_at.saturating_add(format::HEADER);
                 match stored.encoding {
                     format::Encoding::Raw => {
@@ -1247,19 +1274,21 @@ impl Store {
                         let mut pos = 0u64;
                         while pos < stored.len {
                             let take = (stored.len - pos).min(format::STREAM_CHUNK as u64) as usize;
-                            direct::read_at(
+                            direct::aio::read_at(
                                 &src,
                                 &mut buf[..take],
                                 stored.offset.saturating_add(pos),
-                            )?;
+                            )
+                            .await?;
                             crc.update(&buf[..take]);
                             hasher.update(&buf[..take]);
-                            direct::write_at(
+                            direct::aio::write_at(
                                 &file,
                                 &mut tail,
                                 &buf[..take],
                                 data_start.saturating_add(pos),
-                            )?;
+                            )
+                            .await?;
                             pos = pos.saturating_add(take as u64);
                         }
                         let actual_crc = crc.finish();
@@ -1288,14 +1317,14 @@ impl Store {
                         }
                         let len = usize::try_from(stored.len).map_err(io::Error::other)?;
                         let mut raw = vec![0u8; len];
-                        direct::read_at(&src, &mut raw, stored.offset)?;
+                        direct::aio::read_at(&src, &mut raw, stored.offset).await?;
                         stored.unpack(&sha, &raw).map_err(|err| {
                             io::Error::new(
                                 io::ErrorKind::InvalidData,
                                 format!("repack {}: {err}", format::hex(&sha)),
                             )
                         })?;
-                        direct::write_at(&file, &mut tail, &raw, data_start)?;
+                        direct::aio::write_at(&file, &mut tail, &raw, data_start).await?;
                     }
                 }
                 out_entries.push((sha, Stored { offset: data_start, ..stored }));
@@ -1304,11 +1333,12 @@ impl Store {
             *pack.entries.lock().unwrap() = out_entries;
             pack.admitted.store(admitted, Ordering::Relaxed);
             self.resized(&pack, out_at);
-            self.seal(&pack, &file, &mut tail, out_at)
-        })();
+            self.seal(&pack, &file, &mut tail, out_at).await
+        }
+        .await;
         if let Err(err) = written {
             drop(file);
-            self.drop_uncommitted_pack(&pack);
+            self.drop_uncommitted_pack(&pack).await;
             return Err(err);
         }
         pack.durable.store(true, Ordering::Release);
@@ -1320,7 +1350,7 @@ impl Store {
     /// [`Store::remove`] so a failed `unlink` keeps the pack counted in `packs.bytes` and
     /// `packs.evictable_bytes` and queued on `packs.evictable` for retry rather than leaking
     /// untracked disk space (review 865 #5084).
-    pub(crate) fn drop_uncommitted_pack(&self, pack: &Arc<Pack>) {
+    pub(crate) async fn drop_uncommitted_pack(&self, pack: &Arc<Pack>) {
         {
             let mut packs = self.packs.lock().unwrap();
             if packs.by_id.remove(&pack.id).is_none() {
@@ -1334,21 +1364,22 @@ impl Store {
             packs.evictable_bytes = packs.evictable_bytes.saturating_add(pack.size());
             packs.sync_disk(&self.disk);
         }
-        self.remove(vec![Arc::clone(pack)]);
+        self.remove(vec![Arc::clone(pack)]).await;
     }
 
     /// Forgets `pack`, which failed as it was made or holds nothing, and removes its file.
-    fn drop_pack(&self, pack: &Pack) {
-        let mut packs = self.packs.lock().unwrap();
-        packs.by_id.remove(&pack.id);
-        packs.bytes = packs.bytes.saturating_sub(pack.size());
-        if pack.kind == Kind::Cache {
-            let pinned = pack.admitted.swap(0, Ordering::Relaxed);
-            packs.cache_pinned = packs.cache_pinned.saturating_sub(pinned);
+    async fn drop_pack(&self, pack: &Pack) {
+        {
+            let mut packs = self.packs.lock().unwrap();
+            packs.by_id.remove(&pack.id);
+            packs.bytes = packs.bytes.saturating_sub(pack.size());
+            if pack.kind == Kind::Cache {
+                let pinned = pack.admitted.swap(0, Ordering::Relaxed);
+                packs.cache_pinned = packs.cache_pinned.saturating_sub(pinned);
+            }
+            packs.sync_disk(&self.disk);
         }
-        packs.sync_disk(&self.disk);
-        drop(packs);
-        if let Err(err) = pack.unlink() {
+        if let Err(err) = pack.unlink().await {
             log::warn!("cladefsd: CAS: removing {}: {err}", pack.path().display());
         }
     }
@@ -1356,7 +1387,7 @@ impl Store {
     /// Forgets `pack`, of blobs given this host and never uploaded, as made again of its blobs
     /// that were whole, or as none: what it was admitted for given back, its file removed as
     /// one given back is ([`Store::remove`]).
-    pub(crate) fn discard(&self, pack: &Arc<Pack>) {
+    pub(crate) async fn discard(&self, pack: &Arc<Pack>) {
         {
             let mut packs = self.packs.lock().unwrap();
             if packs.by_id.remove(&pack.id).is_none() {
@@ -1377,7 +1408,7 @@ impl Store {
             }
             packs.sync_disk(&self.disk);
         }
-        self.remove(vec![Arc::clone(pack)]);
+        self.remove(vec![Arc::clone(pack)]).await;
     }
 
     /// `pack` is in the bucket (`PUT` succeeded): releases its raw `dirty` reservation and charges
@@ -1426,8 +1457,8 @@ impl Store {
 
     /// Renames an already-[`Store::mark_manifested`] pack file from `.pack` to `.up` on disk,
     /// recording it in `misnamed` for retry on failure.
-    pub(crate) fn rename_manifested(&self, pack: &Arc<Pack>) -> io::Result<()> {
-        pack.rename(State::Uploaded).inspect_err(|_| {
+    pub(crate) async fn rename_manifested(&self, pack: &Arc<Pack>) -> io::Result<()> {
+        pack.rename(State::Uploaded).await.inspect_err(|_| {
             self.packs.lock().unwrap().misnamed.push(Arc::clone(pack));
         })
     }
@@ -1437,9 +1468,9 @@ impl Store {
     /// evictable as a cache (oldest first, whatever becomes of renaming; review 501 finding 3169),
     /// and renames `.pack` -> `.up`. A renaming that fails is retried by [`Store::rename_uploaded`]
     /// (board 15987, review 562 #3604, review 563 #3619).
-    pub(crate) fn manifested(&self, pack: &Arc<Pack>) -> io::Result<()> {
+    pub(crate) async fn manifested(&self, pack: &Arc<Pack>) -> io::Result<()> {
         self.mark_manifested(pack);
-        self.rename_manifested(pack)
+        self.rename_manifested(pack).await
     }
 
     /// Marks the specific `(sha, stored)` coordinate in pack `id` as proven-corrupt for local
@@ -1538,14 +1569,14 @@ impl Store {
 
     /// Renames again the files of packs uploaded whose renaming failed: whether any is left. One
     /// given back meanwhile is renamed no more (review 509 finding 3226).
-    pub(crate) fn rename_uploaded(&self) -> bool {
+    pub(crate) async fn rename_uploaded(&self) -> bool {
         let misnamed = std::mem::take(&mut self.packs.lock().unwrap().misnamed);
         if misnamed.is_empty() {
             return false;
         }
         let mut left = Vec::new();
         for pack in misnamed {
-            if let Err(err) = pack.rename(State::Uploaded) {
+            if let Err(err) = pack.rename(State::Uploaded).await {
                 log::warn!("cladefsd: CAS: renaming {} uploaded: {err}", pack.path().display());
                 left.push(pack);
             }
@@ -1557,7 +1588,7 @@ impl Store {
 
     /// The stored bytes of blob `sha` in pack `id` at `stored`, unpacked and checked: none if the
     /// pack was given back.
-    pub(crate) fn read(
+    pub(crate) async fn read(
         &self,
         id: PackId,
         sha: &Sha,
@@ -1568,30 +1599,31 @@ impl Store {
         };
         let len =
             usize::try_from(stored.len).map_err(|err| Unread::Failed(io::Error::other(err)))?;
-        local_cell::upload::blocking(|| {
-            let file = match pack.open(false) {
-                Ok(file) => file,
-                // Given back since.
-                Err(err) if err.kind() == io::ErrorKind::NotFound && !self.holds(id) => {
-                    return Ok(None);
-                }
-                Err(err) => return Err(Unread::Failed(err)),
-            };
-            match direct::read_at_with(&file, stored.offset, len, |bytes| stored.unpack(sha, bytes))
-            {
-                Ok(Ok(blob)) => Ok(Some(blob)),
-                Ok(Err(corrupt)) => Err(Unread::Corrupt(corrupt.to_string())),
-                // Its file shorter than its table says: what it held is gone.
-                Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
-                    Err(Unread::Corrupt(err.to_string()))
-                }
-                Err(err) => Err(Unread::Failed(err)),
+        let file = match pack.open(false).await {
+            Ok(file) => file,
+            // Given back since.
+            Err(err) if err.kind() == io::ErrorKind::NotFound && !self.holds(id) => {
+                return Ok(None);
             }
+            Err(err) => return Err(Unread::Failed(err)),
+        };
+        match direct::aio::read_at_with(&file, stored.offset, len, |bytes| {
+            stored.unpack(sha, bytes)
         })
+        .await
+        {
+            Ok(Ok(blob)) => Ok(Some(blob)),
+            Ok(Err(corrupt)) => Err(Unread::Corrupt(corrupt.to_string())),
+            // Its file shorter than its table says: what it held is gone.
+            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
+                Err(Unread::Corrupt(err.to_string()))
+            }
+            Err(err) => Err(Unread::Failed(err)),
+        }
     }
 
     /// `pack`'s file's bytes, whole: what is uploaded.
-    pub(crate) fn bytes_of(&self, pack: &Pack) -> io::Result<Vec<u8>> {
+    pub(crate) async fn bytes_of(&self, pack: &Pack) -> io::Result<Vec<u8>> {
         let size = pack.size();
         if size > format::MAX_PACK {
             return Err(io::Error::new(
@@ -1600,7 +1632,7 @@ impl Store {
             ));
         }
         let mut bytes = vec![0; usize::try_from(size).map_err(io::Error::other)?];
-        direct::read_at(&pack.open(false)?, &mut bytes, 0)?;
+        direct::aio::read_at(&pack.open(false).await?, &mut bytes, 0).await?;
         Ok(bytes)
     }
 
@@ -1646,10 +1678,10 @@ impl Store {
     /// pack's name's alone, [`Pack::unlink`]): each counted no more once its file is gone; one
     /// whose removal failed put back, given back first, to be tried again as the next eviction
     /// goes. Returns the number of packs whose unlink failed.
-    pub(crate) fn remove(&self, chosen: Vec<Arc<Pack>>) -> usize {
+    pub(crate) async fn remove(&self, chosen: Vec<Arc<Pack>>) -> usize {
         let mut failed = 0usize;
         for pack in chosen {
-            match pack.unlink() {
+            match pack.unlink().await {
                 Ok(()) => {}
                 Err(err) => {
                     failed = failed.saturating_add(1);
@@ -1689,18 +1721,17 @@ fn parse_name(name: &str) -> Option<(&str, PackId, &str)> {
 }
 
 /// The table of the closed pack `file` of `size` bytes, from its suffix: checked.
-fn read_table(file: &host_fs::File, size: u64) -> io::Result<Table> {
-    let suffix = |len: u64| -> io::Result<Vec<u8>> {
-        let mut bytes = vec![0; usize::try_from(len).map_err(io::Error::other)?];
-        direct::read_at(file, &mut bytes, size.saturating_sub(len))?;
-        Ok(bytes)
-    };
+async fn read_table(file: &aio::File, size: u64) -> io::Result<Table> {
     let corrupt = |err: format::Corrupt| io::Error::new(io::ErrorKind::InvalidData, err);
     if size < format::TRAILER {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "shorter than a pack's trailer"));
     }
-    let len = Table::suffix_len(&suffix(format::TRAILER)?, size).map_err(corrupt)?;
-    Table::decode(&suffix(len)?, size).map_err(corrupt)
+    let mut trailer = vec![0; usize::try_from(format::TRAILER).map_err(io::Error::other)?];
+    direct::aio::read_at(file, &mut trailer, size.saturating_sub(format::TRAILER)).await?;
+    let len = Table::suffix_len(&trailer, size).map_err(corrupt)?;
+    let mut suffix = vec![0; usize::try_from(len).map_err(io::Error::other)?];
+    direct::aio::read_at(file, &mut suffix, size.saturating_sub(len)).await?;
+    Table::decode(&suffix, size).map_err(corrupt)
 }
 
 /// Converts a byte count into 1 KiB semaphore permits (minimum 1) so `u32` semaphore permits
@@ -1864,7 +1895,7 @@ impl Writer {
 /// A pack the writer appends to, and its file.
 struct Open {
     pack: Arc<Pack>,
-    file: host_fs::File,
+    file: aio::File,
     tail: direct::Tail,
     /// Where its records end.
     end: u64,
@@ -1943,14 +1974,14 @@ pub(crate) async fn write(cas: Arc<Cas>, Writing(mut asked): Writing) {
                         () = tokio::time::sleep_until(due.into()) => {
                             if packing.retry.is_some_and(|retry| retry <= Instant::now()) {
                                 // Said as it failed; tried again on the next.
-                                let _ = retry_unsealed(&cas, &mut packing);
+                                let _ = retry_unsealed(&cas, &mut packing).await;
                             }
                             let flush = cas.settings.flush;
                             if packing.own.as_ref().is_some_and(|open| {
                                 open.since.checked_add(flush).is_some_and(|due| due <= Instant::now())
                             }) {
                                 bucket_cell::buggify::probe("cas_pack_rolled_flush");
-                                seal(&cas, &mut packing, Kind::Own);
+                                seal(&cas, &mut packing, Kind::Own).await;
                             }
                             continue;
                         }
@@ -1960,7 +1991,7 @@ pub(crate) async fn write(cas: Arc<Cas>, Writing(mut asked): Writing) {
                 // Every writer gone, the CAS is: what is open is closed, and recovered as the
                 // daemon starts again if not.
                 let Some(command) = received else {
-                    seal(&cas, &mut packing, Kind::Own);
+                    seal(&cas, &mut packing, Kind::Own).await;
                     return;
                 };
                 command
@@ -1984,7 +2015,7 @@ pub(crate) async fn write(cas: Arc<Cas>, Writing(mut asked): Writing) {
                         Err(_) => break,
                     }
                 }
-                append_own(&cas, &mut packing, batch);
+                append_own(&cas, &mut packing, batch).await;
             }
             Command::Cache(record, mut reservation, answer) => {
                 // Revalidate managed-disk write policy, pressure, `disk_bytes`, and live
@@ -1993,21 +2024,21 @@ pub(crate) async fn write(cas: Arc<Cas>, Writing(mut asked): Writing) {
                 if !cas.store.cache_write_allowed() {
                     drop(reservation);
                     if packing.cache.is_some() && !cas.store.cache_write_allowed() {
-                        seal(&cas, &mut packing, Kind::Cache);
+                        seal(&cas, &mut packing, Kind::Cache).await;
                     }
                     drop(answer.send(Err(io::Error::new(
                         io::ErrorKind::WouldBlock,
                         "managed disk no longer accepts cache fills",
                     ))));
                 } else {
-                    let placed = append_cache(&cas, &mut packing, record, &mut reservation);
+                    let placed = append_cache(&cas, &mut packing, record, &mut reservation).await;
                     drop(answer.send(placed));
                 }
             }
             Command::Seal(answer) => {
-                let retried = retry_unsealed(&cas, &mut packing);
-                seal(&cas, &mut packing, Kind::Own);
-                seal(&cas, &mut packing, Kind::Cache);
+                let retried = retry_unsealed(&cas, &mut packing).await;
+                seal(&cas, &mut packing, Kind::Own).await;
+                seal(&cas, &mut packing, Kind::Cache).await;
                 let sealed = match packing.unsealed.first() {
                     None => Ok(()),
                     Some(unsealed) => retried.and(Err(io::Error::other(format!(
@@ -2019,7 +2050,7 @@ pub(crate) async fn write(cas: Arc<Cas>, Writing(mut asked): Writing) {
                 let _ = answer.send(sealed);
             }
             Command::ReclaimCache(done) => {
-                seal(&cas, &mut packing, Kind::Cache);
+                seal(&cas, &mut packing, Kind::Cache).await;
                 if let Some(done) = done {
                     // A closed channel means the receiver has gone.
                     let _ = done.send(());
@@ -2035,7 +2066,7 @@ pub(crate) async fn write(cas: Arc<Cas>, Writing(mut asked): Writing) {
 /// (review 501 finding 3172). Any failed append drops its [`DirtyReservation`]s automatically so
 /// canceled callers never leak disk admission (review 570 #3664).
 #[allow(clippy::type_complexity)]
-fn append_own(
+async fn append_own(
     cas: &Arc<Cas>,
     packing: &mut Packing,
     batch: Vec<(
@@ -2062,7 +2093,7 @@ fn append_own(
             answers.push((next.len(), answer));
             records.extend(next);
         }
-        let res = append_own_chunk(cas, packing, &records, &mut reservations);
+        let res = append_own_chunk(cas, packing, &records, &mut reservations).await;
         // Release writer-backlog memory permits and any uncommitted reservations immediately.
         drop(reservations);
         drop(permits);
@@ -2082,7 +2113,7 @@ fn append_own(
     }
 }
 
-fn append_own_chunk(
+async fn append_own_chunk(
     cas: &Arc<Cas>,
     packing: &mut Packing,
     records: &[Record],
@@ -2102,7 +2133,7 @@ fn append_own_chunk(
         ));
     }
     if Open::room(&packing.own) < records.len() {
-        seal(cas, packing, Kind::Own);
+        seal(cas, packing, Kind::Own).await;
     }
     // If all queued reservations assumed they would share the previous open pack, and a flush or
     // rollover sealed that pack before this chunk ran, reserve the new pack's single trailer
@@ -2113,46 +2144,43 @@ fn append_own_chunk(
         reservations.iter().fold(0u64, |acc, res| acc.saturating_add(res.trailer_bytes));
     if needs_trailer && queued_trailers < format::TRAILER {
         let extra = format::TRAILER.saturating_sub(queued_trailers);
-        let mut packs = store.packs.lock().unwrap();
-        let cas_reserved = packs.non_evictable().saturating_add(extra);
-        if cas_reserved > store.most {
-            bucket_cell::buggify::probe("cas_disk_admit_exhausted");
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "CAS disk allowance exceeded after pack rollover",
-            ));
-        }
-        packs.dirty = packs.dirty.saturating_add(extra);
-        packs.sync_disk(&store.disk);
-        std::sync::atomic::fence(Ordering::SeqCst);
-        if packs.non_evictable() > store.disk.spare_for_cas() {
-            packs.dirty = packs.dirty.saturating_sub(extra);
-            packs.sync_disk(&store.disk);
-            store.disk.wake_governor();
-            bucket_cell::buggify::probe("cas_disk_admit_exhausted");
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "CAS disk allowance exceeded after pack rollover",
-            ));
-        }
-        if let Some(first) = reservations.first_mut() {
-            first.trailer_bytes = first.trailer_bytes.saturating_add(extra);
-        }
-        // Release `store.packs` BEFORE invoking `evict_for_write_blocking`, which re-locks
-        // `store.packs` via `committed_parts()` and `select_for_committed()` (review 612 #3859).
-        drop(packs);
-        // Synchronously reclaim sealed evictable packs if the extra rollover trailer pushed
-        // `evictable_bytes + non_evictable` past the physical disk cap (review 605 #3835).
-        if let Err(status) =
-            local_cell::upload::blocking(|| cas.evict_for_write_blocking(true, true))
         {
+            let mut packs = store.packs.lock().unwrap();
+            let cas_reserved = packs.non_evictable().saturating_add(extra);
+            if cas_reserved > store.most {
+                bucket_cell::buggify::probe("cas_disk_admit_exhausted");
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "CAS disk allowance exceeded after pack rollover",
+                ));
+            }
+            packs.dirty = packs.dirty.saturating_add(extra);
+            packs.sync_disk(&store.disk);
+            std::sync::atomic::fence(Ordering::SeqCst);
+            if packs.non_evictable() > store.disk.spare_for_cas() {
+                packs.dirty = packs.dirty.saturating_sub(extra);
+                packs.sync_disk(&store.disk);
+                store.disk.wake_governor();
+                bucket_cell::buggify::probe("cas_disk_admit_exhausted");
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "CAS disk allowance exceeded after pack rollover",
+                ));
+            }
+            if let Some(first) = reservations.first_mut() {
+                first.trailer_bytes = first.trailer_bytes.saturating_add(extra);
+            }
+        }
+        // Reclaim sealed evictable packs if the extra rollover trailer pushed
+        // `evictable_bytes + non_evictable` past the physical disk cap (review 605 #3835).
+        if let Err(status) = cas.evict_for_write_locked(true, true).await {
             return Err(io::Error::new(io::ErrorKind::WouldBlock, status.message().to_owned()));
         }
     }
     let mut current = match packing.own.take() {
         Some(current) => current,
         None => {
-            let (pack, file) = local_cell::upload::blocking(|| store.make(Kind::Own))?;
+            let (pack, file) = store.make(Kind::Own).await?;
             Open {
                 pack,
                 file,
@@ -2173,18 +2201,19 @@ fn append_own_chunk(
         placed.push((record.sha, record.stored_at(at)));
         bytes.extend_from_slice(&record.encode());
     }
-    let written = local_cell::upload::blocking(|| {
-        direct::write_at(&current.file, &mut current.tail, &bytes, current.end)?;
-        current.file.sync_data()?;
-        Ok::<_, io::Error>(())
-    });
+    let written: io::Result<()> = async {
+        direct::aio::write_at(&current.file, &mut current.tail, &bytes, current.end).await?;
+        current.file.sync_data().await?;
+        Ok(())
+    }
+    .await;
     if let Err(err) = written {
         log::error!(
             "cladefsd: CAS: appending to {}: {err}: closing it at its last whole blob",
             current.pack.path().display()
         );
         packing.own = Some(current);
-        seal(cas, packing, Kind::Own);
+        seal(cas, packing, Kind::Own).await;
         return Err(err);
     }
     store.resized(&current.pack, current.end.saturating_add(bytes.len() as u64));
@@ -2232,25 +2261,25 @@ fn append_own_chunk(
     packing.own = Some(current);
     if full {
         bucket_cell::buggify::probe("cas_pack_rolled_size");
-        seal(cas, packing, Kind::Own);
+        seal(cas, packing, Kind::Own).await;
     }
     Ok(placed.into_iter().map(|(_, stored)| (id, stored)).collect())
 }
 
-fn append_cache(
+async fn append_cache(
     cas: &Arc<Cas>,
     packing: &mut Packing,
     record: Record,
     reservation: &mut CacheReservation,
 ) -> io::Result<(PackId, Stored)> {
     if Open::room(&packing.cache) < 1 {
-        seal(cas, packing, Kind::Cache);
+        seal(cas, packing, Kind::Cache).await;
     }
     let store = &cas.store;
     let mut current = match packing.cache.take() {
         Some(current) => current,
         None => {
-            let (pack, file) = local_cell::upload::blocking(|| store.make(Kind::Cache))?;
+            let (pack, file) = store.make(Kind::Cache).await?;
             Open {
                 pack,
                 file,
@@ -2267,17 +2296,15 @@ fn append_cache(
     let at = current.end;
     let stored = record.stored_at(at);
     let bytes = record.encode();
-    let written = local_cell::upload::blocking(|| {
-        direct::write_at(&current.file, &mut current.tail, &bytes, current.end)?;
-        Ok::<_, io::Error>(())
-    });
+    let written =
+        direct::aio::write_at(&current.file, &mut current.tail, &bytes, current.end).await;
     if let Err(err) = written {
         log::error!(
             "cladefsd: CAS: appending to {}: {err}: closing it at its last whole blob",
             current.pack.path().display()
         );
         packing.cache = Some(current);
-        seal(cas, packing, Kind::Cache);
+        seal(cas, packing, Kind::Cache).await;
         return Err(err);
     }
     store.resized(&current.pack, current.end.saturating_add(bytes.len() as u64));
@@ -2314,7 +2341,7 @@ fn append_cache(
     packing.cache = Some(current);
     if full {
         bucket_cell::buggify::probe("cas_pack_rolled_size");
-        seal(cas, packing, Kind::Cache);
+        seal(cas, packing, Kind::Cache).await;
     }
     Ok((id, stored))
 }
@@ -2323,7 +2350,7 @@ fn append_cache(
 /// are given this host. One of its own failing is kept, its blobs read from its file still, and
 /// tried again every [`RETRY`] and on each flush, which fails meanwhile (review 501 finding
 /// 3149); a cache's is dropped.
-fn seal(cas: &Arc<Cas>, packing: &mut Packing, kind: Kind) {
+async fn seal(cas: &Arc<Cas>, packing: &mut Packing, kind: Kind) {
     let Some(current) = packing.slot(kind).take() else { return };
     if kind == Kind::Own {
         let mut packs = cas.store.packs.lock().unwrap();
@@ -2331,7 +2358,7 @@ fn seal(cas: &Arc<Cas>, packing: &mut Packing, kind: Kind) {
         packs.open_own_entries = 0;
         packs.open_own_end = 0;
     }
-    if let Err((unsealed, err)) = close(cas, current) {
+    if let Err((unsealed, err)) = close(cas, current).await {
         log::error!(
             "cladefsd: CAS: closing {}: {err}: tried again every {RETRY:?}",
             unsealed.pack.path().display()
@@ -2343,10 +2370,10 @@ fn seal(cas: &Arc<Cas>, packing: &mut Packing, kind: Kind) {
 
 /// Closes again the packs that failed to close, each its file opened again for it: the first
 /// error of one that fails again.
-fn retry_unsealed(cas: &Arc<Cas>, packing: &mut Packing) -> io::Result<()> {
+async fn retry_unsealed(cas: &Arc<Cas>, packing: &mut Packing) -> io::Result<()> {
     let mut failed = None;
     for Unsealed { pack, end } in std::mem::take(&mut packing.unsealed) {
-        let reopened = local_cell::upload::blocking(|| pack.open(true));
+        let reopened = pack.open(true).await;
         let closed = match reopened {
             Ok(file) => {
                 let tail = direct::Tail::default();
@@ -2354,6 +2381,7 @@ fn retry_unsealed(cas: &Arc<Cas>, packing: &mut Packing) -> io::Result<()> {
                     cas,
                     Open { pack, file, tail, end, since: Instant::now(), trailer_claimed: true },
                 )
+                .await
             }
             Err(err) => Err((Unsealed { pack, end }, err)),
         };
@@ -2369,17 +2397,15 @@ fn retry_unsealed(cas: &Arc<Cas>, packing: &mut Packing) -> io::Result<()> {
 /// Closes `current`: dropped if it holds nothing, or a cache's that fails to close; sent to be
 /// uploaded once closed if its blobs are given this host. Given back, its file let go of, if one
 /// of those fails.
-fn close(cas: &Arc<Cas>, mut current: Open) -> Result<(), (Unsealed, io::Error)> {
+async fn close(cas: &Arc<Cas>, mut current: Open) -> Result<(), (Unsealed, io::Error)> {
     let store = &cas.store;
     if current.end == 0 && current.pack.entries.lock().unwrap().is_empty() {
         let Open { pack, file, .. } = current;
         drop(file);
-        local_cell::upload::blocking(|| store.drop_pack(&pack));
+        store.drop_pack(&pack).await;
         return Ok(());
     }
-    let sealed = local_cell::upload::blocking(|| {
-        store.seal(&current.pack, &current.file, &mut current.tail, current.end)
-    });
+    let sealed = store.seal(&current.pack, &current.file, &mut current.tail, current.end).await;
     match (sealed, current.pack.kind) {
         (Ok(()), Kind::Own) => {
             bucket_cell::buggify::probe("cas_pack_sealed_own");
@@ -2397,7 +2423,7 @@ fn close(cas: &Arc<Cas>, mut current: Open) -> Result<(), (Unsealed, io::Error)>
             );
             let Open { pack, file, .. } = current;
             drop(file);
-            local_cell::upload::blocking(|| store.drop_pack(&pack));
+            store.drop_pack(&pack).await;
             cas.forget_local(&[pack]);
             Ok(())
         }
@@ -2419,12 +2445,12 @@ pub(crate) enum StreamFinishError {
 
 /// Standalone `Kind::Own` pack written directly to disk chunk-by-chunk while streaming a large
 /// `PutBlob` RPC (board 15908). Owns its [`DirtyReservation`] and unlinks the partial `.open` file
-/// inside a blocking context before releasing accounting on [`StreamingPack::abort`] or `Drop`
-/// (review 861 #5038).
+/// asynchronously before releasing accounting on [`StreamingPack::abort`] or `Drop` (review 861
+/// #5038).
 pub(crate) struct StreamingPack {
     store: Store,
     pack: Arc<Pack>,
-    file: Option<host_fs::File>,
+    file: Option<aio::File>,
     tail: direct::Tail,
     offset: u64,
     written: u64,
@@ -2438,41 +2464,42 @@ pub(crate) struct StreamingPack {
 impl StreamingPack {
     /// Appends `chunk` to the pack file on disk (bypassing the host OS page cache) and updates the
     /// incremental SHA-256 and CRC32C hashers.
-    pub(crate) fn write_chunk(&mut self, chunk: &[u8]) -> io::Result<()> {
+    pub(crate) async fn write_chunk(&mut self, chunk: &[u8]) -> io::Result<()> {
         if chunk.is_empty() {
             return Ok(());
         }
         let file = self.file.as_ref().ok_or_else(|| io::Error::other("stream pack closed"))?;
         self.sha.update(chunk);
         self.crc.update(chunk);
-        direct::write_at(file, &mut self.tail, chunk, self.offset)?;
+        direct::aio::write_at(file, &mut self.tail, chunk, self.offset).await?;
         self.offset = self.offset.saturating_add(chunk.len() as u64);
         self.written = self.written.saturating_add(chunk.len() as u64);
         self.store.resized(&self.pack, self.offset);
         Ok(())
     }
 
-    /// Synchronously closes and unlinks the partial `.open` pack and releases its disk
-    /// reservation. Must be called inside a blocking context (`local_cell::upload::blocking`).
-    pub(crate) fn abort(mut self) {
-        self.abort_blocking();
+    /// Closes and unlinks the partial `.open` pack and releases its disk reservation.
+    pub(crate) async fn abort(mut self) {
+        self.abort_async().await;
     }
 
-    fn abort_blocking(&mut self) {
+    async fn abort_async(&mut self) {
         if !self.finished {
             self.finished = true;
             self.file.take();
-            self.store.drop_uncommitted_pack(&self.pack);
+            self.store.drop_uncommitted_pack(&self.pack).await;
             self.reservation.take();
         }
     }
 
     /// Verifies total length and SHA-256 against `(expected_size, expected_sha)`, writes the final
     /// 64-byte record header at offset 0, seals (table + trailer + `sync_data` + rename `.open ->
-    /// .pack` + `sync_dir`), marks the pack durable, and commits its [`DirtyReservation`]. Must be
-    /// called inside `local_cell::upload::blocking`.
-    pub(crate) fn finish(mut self, expected_sha: Sha) -> Result<Arc<Pack>, StreamFinishError> {
-        let result = (|| {
+    /// .pack` + `sync_dir`), marks the pack durable, and commits its [`DirtyReservation`].
+    pub(crate) async fn finish(
+        mut self,
+        expected_sha: Sha,
+    ) -> Result<Arc<Pack>, StreamFinishError> {
+        let result: Result<Arc<Pack>, StreamFinishError> = async {
             if self.written != self.expected_size {
                 return Err(StreamFinishError::Mismatch(format!(
                     "{}: {} bytes given, not {}",
@@ -2511,11 +2538,14 @@ impl StreamingPack {
             // Overwrite placeholder header at offset 0 (merges the first 4 KiB direct block
             // safely) and seal the pack at `self.offset`.
             self.tail.clear();
-            direct::write_at(file, &mut self.tail, &header, 0).map_err(StreamFinishError::Io)?;
+            direct::aio::write_at(file, &mut self.tail, &header, 0)
+                .await
+                .map_err(StreamFinishError::Io)?;
             *self.pack.entries.lock().unwrap() = vec![(expected_sha, stored)];
             self.tail.clear();
             self.store
                 .seal(&self.pack, file, &mut self.tail, self.offset)
+                .await
                 .map_err(StreamFinishError::Io)?;
             self.pack.durable.store(true, Ordering::Release);
             self.finished = true;
@@ -2525,9 +2555,10 @@ impl StreamingPack {
             }
             bucket_cell::buggify::probe("cas_pack_large_blob");
             Ok(Arc::clone(&self.pack))
-        })();
+        }
+        .await;
         if result.is_err() {
-            self.abort_blocking();
+            self.abort_async().await;
         }
         result
     }
@@ -2546,8 +2577,8 @@ impl Drop for StreamingPack {
             };
             let pack = Arc::clone(&self.pack);
             let reservation = self.reservation.take();
-            crate::run::blocking_in_drop(move || {
-                store.drop_uncommitted_pack(&pack);
+            crate::run::async_in_drop(async move {
+                store.drop_uncommitted_pack(&pack).await;
                 drop(reservation);
             });
         }

@@ -296,11 +296,34 @@ def scope_losses(removed, added, old_file, new_file):
                 and (line.path, line.text.strip()) not in replacements):
             yield line
     # A multiline tuple can lose a crate without changing its assignment or its loop.
-    # Include list literals in scripts that select inputs by name.
+    # Include list literals in scripts that select inputs by name; shrink-only exemption
+    # tuples (`OFF_HOST_FS_FILES`, `SYNC_HOST_FS_LEGACY_FILES`) weaken when entries are added.
+    exemption_tuples = ("OFF_HOST_FS_FILES", "SYNC_HOST_FS_LEGACY_FILES")
+
+    def enclosing_tuple(text, line_number):
+        if not text:
+            return None
+        lines = text.splitlines()
+        for idx in range(min(line_number - 1, len(lines) - 1), -1, -1):
+            stripped = lines[idx].strip()
+            if idx < line_number - 1 and stripped.startswith(")"):
+                return None
+            match = re.match(r"^([A-Z][A-Z0-9_]*)\s*=\s*\(", stripped)
+            if match:
+                return match.group(1)
+        return None
+
     for line in removed:
         if SCANNER.match(line.path) and re.match(r"""^\s*["'][\w./*-]+["']\s*,""", line.text):
+            if enclosing_tuple(old_file(line.path), line.number) in exemption_tuples:
+                continue
             if not any(a.path == line.path and a.text.strip() == line.text.strip() for a in added):
                 yield line
+    for line in added:
+        if SCANNER.match(line.path) and re.match(r"""^\s*["'][\w./*-]+["']\s*,""", line.text):
+            if enclosing_tuple(new_file(line.path), line.number) in exemption_tuples:
+                if not any(r.path == line.path and r.text.strip() == line.text.strip() for r in removed):
+                    yield line
     # Also catch edits to the selectors themselves, even if the inventory didn't change.
     # Arbitrary Python predicates cannot be compared exactly. Require a reason for a
     # potential narrowing, including swapping equally sized globs and adding exclusions.
@@ -310,6 +333,10 @@ def scope_losses(removed, added, old_file, new_file):
     ):
         kept = {(line.path, line.text.strip()) for line in after}
         for line in before:
+            if before is removed and SCANNER.match(line.path) \
+                    and re.match(r"""^\s*["'][\w./*-]+["']\s*,""", line.text) \
+                    and enclosing_tuple(old_file(line.path), line.number) in exemption_tuples:
+                continue
             if SCANNER.match(line.path) and not line.text.lstrip().startswith("#") and \
                     (line.path, line.text.strip()) not in kept and re.search(pattern, line.text, re.I):
                 yield line

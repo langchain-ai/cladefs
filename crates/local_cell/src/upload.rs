@@ -1167,7 +1167,7 @@ pub async fn inspect_cancellable_on<D: Dir>(
             ))
             .await?;
         cancel.check()?;
-        return Ok(blocking(|| claimed.inspect_remote(state, None))?);
+        return Ok(host_fs::blocking_async(|| claimed.inspect_remote(state, None)).await?);
     }
 
     for attempt in 0..MAX_INSPECT_RETRIES {
@@ -1183,7 +1183,10 @@ pub async fn inspect_cancellable_on<D: Dir>(
                 host.and_then(|host| host.takings.peek_unborn(cell, claimed.bucket()))
             {
                 cancel.check()?;
-                return blocking(|| inspect_unborn_plan(&claimed, &unborn, &options));
+                return host_fs::blocking_async(|| {
+                    inspect_unborn_plan(&claimed, &unborn, &options)
+                })
+                .await;
             }
             if before_unborn.is_some() && attempt + 1 < MAX_INSPECT_RETRIES {
                 continue;
@@ -1216,7 +1219,10 @@ pub async fn inspect_cancellable_on<D: Dir>(
                     true,
                 )?;
                 cancel.check()?;
-                return blocking(|| inspect_unborn_plan(&claimed, &unborn, &options));
+                return host_fs::blocking_async(|| {
+                    inspect_unborn_plan(&claimed, &unborn, &options)
+                })
+                .await;
             }
             if before_unborn.is_some() && attempt + 1 < MAX_INSPECT_RETRIES {
                 continue;
@@ -1290,9 +1296,10 @@ pub async fn inspect_cancellable_on<D: Dir>(
         let taken_cell = TakenCell::of(head_state, &recovered.state, chain);
         cancel.check()?;
         let ring = if has_deks { ring } else { ring.for_version(cell) };
-        return blocking(|| {
+        return host_fs::blocking_async(|| {
             claimed.inspect_local(recovered.state, &taken_cell, &ring, cold_uploaded)
-        });
+        })
+        .await;
     }
     Err(bucket_cell::Error::Stale.into())
 }
@@ -1308,7 +1315,7 @@ pub async fn open_ephemeral_cancellable<D: Dir>(
     cancel: Option<BoxFuture<'static, ()>>,
 ) -> Result<(Arc<LocalCell<D>>, RingHold, Option<Forked>), Failure> {
     let mut cancel = Cancel::new(cancel);
-    let checkpoint = blocking(|| recovering.local_checkpoint())?;
+    let checkpoint = host_fs::blocking_async(|| recovering.local_checkpoint()).await?;
     let (parent, cell) = (checkpoint.parent(), recovering.cell());
     let EphemeralKeys { owner, kek, deks, inherited } =
         crate::layout::read_versioned(checkpoint.keys())
@@ -1348,7 +1355,8 @@ pub async fn open_ephemeral_cancellable<D: Dir>(
     recovering.with_bucket_storage(storage);
     let holding = runtime.keys.ring.hold(ring.clone());
     let opening = crate::EphemeralOpening { parent: parent_state, keys: ring, cache, held };
-    let open_cell = blocking(|| recovering.open_ephemeral(cell_options, opening))?;
+    let open_cell =
+        host_fs::blocking_async(|| recovering.open_ephemeral(cell_options, opening)).await?;
     Ok((Arc::new(open_cell), holding, forked))
 }
 
@@ -1694,6 +1702,8 @@ pub fn without_block_in_place<T>(work: impl FnOnce() -> T) -> T {
 /// simulation's (`tokio::task::block_in_place` runs it so there). cladefs: the daemon's async
 /// paths' disk work too, a cell's making, opening and forking (TASK-685.3).
 pub fn blocking<T>(work: impl FnOnce() -> T) -> T {
+    // sync host_fs: shared synchronous blocking adapter for `Dir`/`Body` callers; async paths use
+    // `host_fs::blocking_async` / `host_fs::aio`.
     host_fs::blocking(work)
 }
 
@@ -4482,7 +4492,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             cancel.check()?;
             let opening =
                 Opening { state, layer, taken: None, cache, keys: keys.clone(), held: parts };
-            let open_cell = blocking(|| recovering.open(options, opening))?;
+            let open_cell = host_fs::blocking_async(|| recovering.open(options, opening)).await?;
             assert!(self.cell.set(Arc::new(open_cell)).is_ok(), "an uploader opens its cell once");
             self.hold_ring(&keys);
             let mut progress = self.progress();
@@ -4819,7 +4829,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             raiser,
         };
         let (unborn, begin) = self.plan_unborn(planned, making.boxed());
-        self.open_unborn(recovering, options, storage, &unborn, placement)?;
+        self.open_unborn(recovering, options, storage, &unborn, placement).await?;
         begin();
         Ok(Started::Making(unborn))
     }
@@ -5027,7 +5037,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             raiser,
         };
         let (unborn, begin) = self.plan_unborn(planned, making.boxed());
-        self.open_unborn(recovering, options, storage, &unborn, placement)?;
+        self.open_unborn(recovering, options, storage, &unborn, placement).await?;
         begin();
         Ok(Started::Making(unborn))
     }
@@ -5057,7 +5067,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 return Err(err.into());
             }
         };
-        if let Err(err) = self.open_unborn(recovering, options, storage, &unborn, placement) {
+        if let Err(err) = self.open_unborn(recovering, options, storage, &unborn, placement).await {
             host.takings.leave(unborn, false);
             return Err(err);
         }
@@ -5118,7 +5128,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     /// cladefs: opens the cell `recovering` recovered as `unborn`, made here, says it is, at the
     /// placement `placement`, its bucket's storage `storage`: on its state, with its keys, its head
     /// as planned, its commits since in its local log (board 16305). No request.
-    fn open_unborn(
+    async fn open_unborn(
         self: &Arc<Self>,
         mut recovering: Recovering<D>,
         options: crate::Options,
@@ -5143,7 +5153,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         if is_wal && self.explicit_wal_id().is_none() {
             return Err(Failure::WalUnavailable);
         }
-        let open_cell = blocking(|| recovering.open(options, opening))?;
+        let open_cell = host_fs::blocking_async(|| recovering.open(options, opening)).await?;
         // OnceLock: initialized once when the unborn cell opens.
         let _ = self
             .volume_head
@@ -5313,17 +5323,20 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 writer.cell(),
                 writer.prior_level()
             );
-            recovering = blocking(move || -> Result<Recovering<D>, anyhow::Error> {
-                recovering.drop_wal()?;
-                Ok(recovering)
-            })?;
+            recovering =
+                host_fs::blocking_async(move || -> Result<Recovering<D>, anyhow::Error> {
+                    recovering.drop_wal()?;
+                    Ok(recovering)
+                })
+                .await?;
         }
         let state = writer.state();
         let cold_acked = state.last_commit.map_or(0, epoch_of);
         let layer = writer.layer();
         let taken = Some(TakenCell::of(head_now, &state, writer.chain()));
         let opening = Opening { state, layer, taken, cache, keys: keys.clone(), held: parts };
-        let open_cell = Arc::new(blocking(|| recovering.open(options, opening))?);
+        let open_cell =
+            Arc::new(host_fs::blocking_async(|| recovering.open(options, opening)).await?);
         let local_epoch = open_cell
             .last_commit()
             .map_err(|err| Failure::Local(Arc::new(err.context("reading local commit"))))?;
@@ -5904,7 +5917,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                         )));
                     }
                     let stop_token = self.stop_token.get().cloned();
-                    let (own, size) = blocking(|| -> Result<_, Failure> {
+                    let (own, size) = host_fs::blocking_async(|| -> Result<_, Failure> {
                         let own = closed
                             .own
                             .iter()
@@ -5912,9 +5925,13 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                             .map(|(own, key)| {
                                 let reader = own.clone();
                                 let stop_token = stop_token.clone();
-                                let body = Body::new(own.size, move || {
-                                    let _running = hold_running_for_body(&stop_token)?;
-                                    blocking(|| reader.bytes())
+                                let body = Body::new_async(own.size, move || {
+                                    let reader = reader.clone();
+                                    let stop_token = stop_token.clone();
+                                    async move {
+                                        let _running = hold_running_for_body(&stop_token)?;
+                                        host_fs::blocking_async(|| reader.bytes()).await
+                                    }
                                 });
                                 Ok((key, body))
                             })
@@ -5922,23 +5939,28 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                         let size =
                             closed.file.size().map_err(|err| Failure::local(err, "a segment"))?;
                         Ok((own, size))
-                    })?;
+                    })
+                    .await?;
                     let (footer, data_len) = (closed.footer.clone(), closed.data_len);
                     data = data.saturating_add(data_len);
                     let need_seed = cross_device_cache || shifted.is_some() || closed.restamped;
                     let seed_cache = if need_seed { cache.clone() } else { None };
                     let closed = Arc::new(closed);
-                    let body = Body::new(size, move || {
-                        let _running = hold_running_for_body(&stop_token)?;
-                        blocking(|| {
-                            let bytes = closed.bytes()?;
+                    let body = Body::new_async(size, move || {
+                        let closed = Arc::clone(&closed);
+                        let seed_cache = seed_cache.clone();
+                        let seg_key = seg_key.clone();
+                        let stop_token = stop_token.clone();
+                        async move {
+                            let _running = hold_running_for_body(&stop_token)?;
+                            let bytes = host_fs::blocking_async(|| closed.bytes()).await?;
                             if let Some(cache) = &seed_cache
-                                && let Err(err) = cache.keep_framed_object(&seg_key, &bytes)
+                                && let Err(err) = cache.keep_framed_object(&seg_key, &bytes).await
                             {
                                 log::debug!("cladefs: seeding part-cache for {seg_key}: {err}");
                             }
                             Ok(bytes)
-                        })
+                        }
                     });
                     prepared.push((
                         Objects { footer, segment: body, own, data_len },
@@ -6049,95 +6071,108 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                         .saturating_add(footer_bytes.saturating_mul(4))
                         .saturating_add(part_working)
                         .saturating_add(64 << 10);
-                    Body::new(budget_len, move || {
-                        let _running = hold_running_for_body(&stop_token)?;
-                        blocking(|| {
-                            let ring_view = ring.of(cell_id.id);
-                            let mut seg_parts: Vec<Option<extent_frame::Parts>> =
-                                (0..files.len()).map(|_| None).collect();
-                            let mut last_part: Option<(usize, u64, Vec<u8>)> = None;
-                            let cap = usize::try_from(data_len).map_err(|_| {
-                                std::io::Error::new(
-                                    std::io::ErrorKind::InvalidInput,
-                                    "repacked segment exceeds usize",
-                                )
-                            })?;
-                            let mut payload = Vec::with_capacity(cap);
-                            for &(_, seg_idx, offset, len) in &chunk_plan {
-                                if seg_parts[seg_idx].is_none() {
-                                    let Some((parts, raw_footer)) =
-                                        crate::framed::read_frame(&*files[seg_idx], &ring_view)
-                                            .map_err(std::io::Error::other)?
-                                    else {
-                                        return Err(std::io::Error::new(
-                                            std::io::ErrorKind::InvalidData,
-                                            format!(
-                                                "segment {} framed tail unreadable during coalescing",
-                                                seg_nums[seg_idx]
-                                            ),
-                                        ));
-                                    };
-                                    let authenticated =
-                                        crate::segments::segment_footer(&raw_footer)
-                                            .map_err(std::io::Error::other)?;
-                                    // `Wal::rebase` (`Chain::try_close`) restamps `(epoch, segment)`
-                                    // and floors `contents.next_sequence` after crash recovery
-                                    // without rewriting immutable local framed files, while
-                                    // preserving `cell` and all other `contents` fields verbatim.
-                                    let expected = &expected_footers[seg_idx];
-                                    let matches_expected =
-                                        authenticated.as_ref().is_some_and(|f| {
-                                            f.cell == expected.cell
-                                                && f.contents.commits == expected.contents.commits
-                                                && f.contents.extents == expected.contents.extents
-                                                && f.contents.own == expected.contents.own
-                                                && f.contents.frees == expected.contents.frees
-                                                && f.contents.root == expected.contents.root
-                                                && f.contents.capacity == expected.contents.capacity
-                                                && f.contents.continued
-                                                    == expected.contents.continued
-                                                && f.contents.versions == expected.contents.versions
-                                                && f.contents.next_sequence
-                                                    <= expected.contents.next_sequence
-                                                && f.validate_runs_within(parts.frame.data_len)
-                                                    .is_ok()
-                                        });
-                                    if !matches_expected {
-                                        return Err(std::io::Error::new(
-                                            std::io::ErrorKind::InvalidData,
-                                            format!(
-                                                "segment {} authenticated footer mismatch during coalescing",
-                                                seg_nums[seg_idx]
-                                            ),
-                                        ));
+                    Body::new_async(budget_len, move || {
+                        let ring = Arc::clone(&ring);
+                        let files = Arc::clone(&files);
+                        let seg_nums = Arc::clone(&seg_nums);
+                        let expected_footers = Arc::clone(&expected_footers);
+                        let chunk_plan = chunk_plan.clone();
+                        let footer = footer.clone();
+                        let secret = Arc::clone(&secret);
+                        let seed_cache = seed_cache.clone();
+                        let seg_key = seg_key.clone();
+                        let stop_token = stop_token.clone();
+                        async move {
+                            let _running = hold_running_for_body(&stop_token)?;
+                            let encoded = host_fs::blocking_async(move || {
+                                let ring_view = ring.of(cell_id.id);
+                                let mut seg_parts: Vec<Option<extent_frame::Parts>> =
+                                    (0..files.len()).map(|_| None).collect();
+                                let mut last_part: Option<(usize, u64, Vec<u8>)> = None;
+                                let cap = usize::try_from(data_len).map_err(|_| {
+                                    std::io::Error::new(
+                                        std::io::ErrorKind::InvalidInput,
+                                        "repacked segment exceeds usize",
+                                    )
+                                })?;
+                                let mut payload = Vec::with_capacity(cap);
+                                for &(_, seg_idx, offset, len) in &chunk_plan {
+                                    if seg_parts[seg_idx].is_none() {
+                                        let Some((parts, raw_footer)) =
+                                            crate::framed::read_frame(&*files[seg_idx], &ring_view)
+                                                .map_err(std::io::Error::other)?
+                                        else {
+                                            return Err(std::io::Error::new(
+                                                std::io::ErrorKind::InvalidData,
+                                                format!(
+                                                    "segment {} framed tail unreadable during coalescing",
+                                                    seg_nums[seg_idx]
+                                                ),
+                                            ));
+                                        };
+                                        let authenticated =
+                                            crate::segments::segment_footer(&raw_footer)
+                                                .map_err(std::io::Error::other)?;
+                                        // `Wal::rebase` (`Chain::try_close`) restamps `(epoch, segment)`
+                                        // and floors `contents.next_sequence` after crash recovery
+                                        // without rewriting immutable local framed files, while
+                                        // preserving `cell` and all other `contents` fields verbatim.
+                                        let expected = &expected_footers[seg_idx];
+                                        let matches_expected =
+                                            authenticated.as_ref().is_some_and(|f| {
+                                                f.cell == expected.cell
+                                                    && f.contents.commits == expected.contents.commits
+                                                    && f.contents.extents == expected.contents.extents
+                                                    && f.contents.own == expected.contents.own
+                                                    && f.contents.frees == expected.contents.frees
+                                                    && f.contents.root == expected.contents.root
+                                                    && f.contents.capacity == expected.contents.capacity
+                                                    && f.contents.continued
+                                                        == expected.contents.continued
+                                                    && f.contents.versions == expected.contents.versions
+                                                    && f.contents.next_sequence
+                                                        <= expected.contents.next_sequence
+                                                    && f.validate_runs_within(parts.frame.data_len)
+                                                        .is_ok()
+                                            });
+                                        if !matches_expected {
+                                            return Err(std::io::Error::new(
+                                                std::io::ErrorKind::InvalidData,
+                                                format!(
+                                                    "segment {} authenticated footer mismatch during coalescing",
+                                                    seg_nums[seg_idx]
+                                                ),
+                                            ));
+                                        }
+                                        seg_parts[seg_idx] = Some(parts);
                                     }
-                                    seg_parts[seg_idx] = Some(parts);
+                                    let parts = seg_parts[seg_idx].as_ref().unwrap();
+                                    let bytes = crate::framed::read_closed_run(
+                                        &files[seg_idx],
+                                        parts,
+                                        offset,
+                                        len,
+                                        seg_idx,
+                                        &mut last_part,
+                                    )
+                                    .map_err(std::io::Error::other)?;
+                                    payload.extend_from_slice(&bytes);
                                 }
-                                let parts = seg_parts[seg_idx].as_ref().unwrap();
-                                let bytes = crate::framed::read_closed_run(
-                                    &files[seg_idx],
-                                    parts,
-                                    offset,
-                                    len,
-                                    seg_idx,
-                                    &mut last_part,
-                                )
-                                .map_err(std::io::Error::other)?;
-                                payload.extend_from_slice(&bytes);
-                            }
-                            drop(last_part);
-                            let encoded = bucket_cell::layout::Segment {
-                                data: payload,
-                                footer: footer.clone(),
-                            }
-                            .encode_as((&*secret, enc_key_id), format);
+                                drop(last_part);
+                                Ok(bucket_cell::layout::Segment {
+                                    data: payload,
+                                    footer: footer.clone(),
+                                }
+                                .encode_as((&*secret, enc_key_id), format))
+                            })
+                            .await?;
                             if let Some(cache) = &seed_cache
-                                && let Err(err) = cache.keep_framed_object(&seg_key, &encoded)
+                                && let Err(err) = cache.keep_framed_object(&seg_key, &encoded).await
                             {
                                 log::debug!("cladefs: seeding part-cache for {seg_key}: {err}");
                             }
                             Ok(encoded)
-                        })
+                        }
                     })
                 };
 
@@ -6240,9 +6275,13 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     .map(|((_, loc), reader)| {
                         let size = reader.size;
                         let stop_token = own_stop_token.clone();
-                        let body = Body::new(size, move || {
-                            let _running = hold_running_for_body(&stop_token)?;
-                            blocking(|| reader.bytes())
+                        let body = Body::new_async(size, move || {
+                            let reader = reader.clone();
+                            let stop_token = stop_token.clone();
+                            async move {
+                                let _running = hold_running_for_body(&stop_token)?;
+                                host_fs::blocking_async(|| reader.bytes()).await
+                            }
                         });
                         (loc.key.to_string(), body)
                     })

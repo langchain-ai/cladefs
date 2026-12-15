@@ -366,6 +366,7 @@ impl Faults {
     /// Reads its file, if it has one: a file gone, or empty, says no fault.
     fn read(&self) -> Result<(), String> {
         let Some(file) = &self.file else { return Ok(()) };
+        // Operator fault-control file lives on the host outside the simulation.
         let words = match std::fs::read_to_string(file) {
             Ok(words) => words,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),

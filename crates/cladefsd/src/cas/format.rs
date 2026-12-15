@@ -437,6 +437,72 @@ pub fn scan_with<E>(
     Ok((found, at))
 }
 
+/// Async counterpart of [`scan_with`], invoking `read` asynchronously per record/chunk so
+/// startup pack recovery yields across every `host_fs::aio` syscall.
+pub async fn scan_with_async<E, F>(
+    size: u64,
+    mut read: impl FnMut(u64, usize) -> F,
+) -> Result<(Vec<(Sha, Stored)>, u64), E>
+where
+    F: std::future::Future<Output = Result<Vec<u8>, E>>,
+{
+    let mut found = Vec::new();
+    let mut at = 0u64;
+    while (found.len() as u64) < MAX_ENTRIES {
+        let Some(header_end) = at.checked_add(HEADER).filter(|end| *end <= size) else { break };
+        let Some(header) = parse_header(&read(at, HEADER as usize).await?) else { break };
+        let closed = |end: u64| {
+            // Invalid input yields no usable record.
+            let entries = u64::try_from(found.len()).ok()?.checked_add(1)?;
+            end.checked_add(entries.checked_mul(ENTRY)?)?.checked_add(TRAILER)
+        };
+        let Some(end) = header_end
+            .checked_add(header.len)
+            .filter(|end| *end <= size && closed(*end).is_some_and(|closed| closed <= MAX_PACK))
+        else {
+            break;
+        };
+        let mut crc_hasher = extent_frame::Crc::new();
+        let mut pos = 0u64;
+        let mut complete = true;
+        while pos < header.len {
+            let Some(remaining) = header.len.checked_sub(pos) else {
+                complete = false;
+                break;
+            };
+            let take = usize::try_from(remaining.min(STREAM_CHUNK as u64)).unwrap_or(STREAM_CHUNK);
+            let Some(read_at) = header_end.checked_add(pos) else {
+                complete = false;
+                break;
+            };
+            let chunk = read(read_at, take).await?;
+            if chunk.len() != take {
+                complete = false;
+                break;
+            }
+            crc_hasher.update(&chunk);
+            let Some(next) = pos.checked_add(take as u64) else {
+                complete = false;
+                break;
+            };
+            pos = next;
+        }
+        if !complete || crc_hasher.finish() != header.crc {
+            break;
+        }
+        let stored = Stored {
+            offset: header_end,
+            len: header.len,
+            raw_len: header.raw_len,
+            encoding: header.encoding,
+            crc: header.crc,
+        };
+        found.push((header.sha, stored));
+        at = end;
+    }
+    Ok((found, at))
+}
+
 /// A record's header, as [`parse_header`] reads it.
 struct Header {
     sha: Sha,

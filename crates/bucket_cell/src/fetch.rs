@@ -2818,16 +2818,9 @@ impl<B: Bucket> Fetcher<B> {
         };
         // Ensure the matching tail is persisted on disk `PartCache` even if `tail_at` returned an
         // in-memory tail whose disk copy was evicted (review 372 #2218).
-        {
-            let cache = cache.clone();
-            let key_owned = key.to_owned();
-            let raw_tail = tail.raw.clone();
-            let kept_tail =
-                host_fs::blocking_async(move || cache.keep_tail(&key_owned, &raw_tail)).await;
-            if let Err(err) = kept_tail {
-                log::warn!("cladefs: keeping tail of {key} before range hydration: {err}");
-                return Ok(Hydrated::default());
-            }
+        if let Err(err) = cache.keep_tail(key, &tail.raw).await {
+            log::warn!("cladefs: keeping tail of {key} before range hydration: {err}");
+            return Ok(Hydrated::default());
         }
         let end = parts.end.min(tail.parts().frame.parts());
         if parts.start >= end {
@@ -2851,24 +2844,13 @@ impl<B: Bucket> Fetcher<B> {
                 // tail's `Stored` descriptor), write them straight to disk `PartCache` with zero
                 // bucket/peer GETs (review 372 #2218, review 492 #3096).
                 if let Some(stored_bytes) = self.shared.recent_stored(key, part, opened.stored) {
-                    let cache = cache.clone();
-                    let key_owned = key.to_owned();
                     let bytes_len = stored_bytes.len() as u64;
-                    let stored_meta = opened.stored;
-                    let raw_tail = tail.raw.clone();
                     // Best-effort hydration: cache write failures already log and count on the
                     // shard; skip incrementing hydrated totals on error.
-                    if host_fs::blocking_async(move || {
-                        cache.keep_part_verified(
-                            &key_owned,
-                            part,
-                            &stored_bytes,
-                            &stored_meta,
-                            &raw_tail,
-                        )
-                    })
-                    .await
-                    .is_ok_and(|kept| kept)
+                    if cache
+                        .keep_part_verified(key, part, &stored_bytes, &opened.stored, &tail.raw)
+                        .await
+                        .is_ok_and(|kept| kept)
                     {
                         total.parts += 1;
                         total.bytes += bytes_len;
@@ -3509,15 +3491,9 @@ impl<B: Bucket> Fetcher<B> {
         match land(flight).await? {
             FetchedPart::Data(Fetched::Stored { bytes, verified, .. }, source) => {
                 if !cache.holds(key, part) && verified == stored {
-                    let cache_bg = cache.clone();
-                    let key_owned = key.to_owned();
-                    let raw_tail = tail.raw.clone();
                     // Best-effort disk hydration from already-verified stored bytes; errors leave
                     // `cache.holds(key, part) == false` for accurate accounting.
-                    let _ = host_fs::blocking_async(move || {
-                        cache_bg.keep_part_verified(&key_owned, part, &bytes, &stored, &raw_tail)
-                    })
-                    .await;
+                    let _ = cache.keep_part_verified(key, part, &bytes, &stored, &tail.raw).await;
                 }
                 if new && cache.holds(key, part) {
                     total.parts += 1;
@@ -4329,25 +4305,23 @@ impl<B: Bucket> Fetching<B> {
         let tail_size = parsed_tail.size();
         self.memory.found_tail(Source::Bucket);
         self.memory.tails.lock().unwrap().insert_ready(key, Arc::new(parsed_tail), tail_size);
-        let key_owned = key.to_owned();
-        let (parts_kept, bytes_kept) = host_fs::blocking_async(|| {
-            if let Err(err) = cache.keep_tail(&key_owned, &raw_tail) {
-                log::warn!("cladefs: keeping hydrated tail of {key_owned} in the cache: {err}");
-                return (0u64, 0u64);
-            }
+        let (parts_kept, bytes_kept) = if let Err(err) = cache.keep_tail(key, &raw_tail).await {
+            log::warn!("cladefs: keeping hydrated tail of {key} in the cache: {err}");
+            (0u64, 0u64)
+        } else {
             let mut count = 0u64;
             let mut written_bytes = 0u64;
             for &(part, ref range) in &part_slices {
-                if cache.holds(&key_owned, part) {
+                if cache.holds(key, part) {
                     continue;
                 }
                 let slice = &bytes[range.start..range.end];
                 let stored = raw_tail.parts.stored.get(part as usize);
                 let kept = match stored {
                     Some(stored) => {
-                        cache.keep_part_verified(&key_owned, part, slice, stored, &raw_tail)
+                        cache.keep_part_verified(key, part, slice, stored, &raw_tail).await
                     }
-                    None => cache.keep_part_checked(&key_owned, part, slice),
+                    None => cache.keep_part_checked(key, part, slice).await,
                 };
                 match kept {
                     Ok(true) => {
@@ -4357,14 +4331,13 @@ impl<B: Bucket> Fetching<B> {
                     Ok(false) => {}
                     Err(err) => {
                         log::warn!(
-                            "cladefs: keeping hydrated part {part} of {key_owned} in the cache: {err}"
+                            "cladefs: keeping hydrated part {part} of {key} in the cache: {err}"
                         );
                     }
                 }
             }
             (count, written_bytes)
-        })
-        .await;
+        };
         log::debug!(
             "cladefs: whole-object hydration of {key} kept {parts_kept} of {} parts",
             part_slices.len()
@@ -4535,32 +4508,27 @@ impl<B: Bucket> Fetching<B> {
             };
             self.memory.record_bucket_get(BucketGetKind::Coalesced, fetched.len() as u64);
             let slices = validate_coalesced_run(key, start, &fetched, &claimed_run)?;
-            let key_owned = key.to_owned();
-            let (parts_kept, bytes_kept) = host_fs::blocking_async(|| {
-                let mut count = 0u64;
-                let mut bytes = 0u64;
-                for ((part, range), &(_, stored)) in slices.iter().zip(claimed_run.iter()) {
-                    let part = *part;
-                    if cache.holds(&key_owned, part) {
-                        continue;
+            let mut parts_kept = 0u64;
+            let mut bytes_kept = 0u64;
+            for ((part, range), &(_, stored)) in slices.iter().zip(claimed_run.iter()) {
+                let part = *part;
+                if cache.holds(key, part) {
+                    continue;
+                }
+                let slice = &fetched[range.start..range.end];
+                match cache.keep_part_verified(key, part, slice, &stored, tail).await {
+                    Ok(true) => {
+                        parts_kept += 1;
+                        bytes_kept += slice.len() as u64;
                     }
-                    let slice = &fetched[range.start..range.end];
-                    match cache.keep_part_verified(&key_owned, part, slice, &stored, tail) {
-                        Ok(true) => {
-                            count += 1;
-                            bytes += slice.len() as u64;
-                        }
-                        Ok(false) => {}
-                        Err(err) => {
-                            log::warn!(
-                                "cladefs: keeping coalesced part {part} of {key_owned} in the cache: {err}"
-                            );
-                        }
+                    Ok(false) => {}
+                    Err(err) => {
+                        log::warn!(
+                            "cladefs: keeping coalesced part {part} of {key} in the cache: {err}"
+                        );
                     }
                 }
-                (count, bytes)
-            })
-            .await;
+            }
             drop(fetched);
             drop(slot);
             for &(_, stored) in &claimed_run {
@@ -4628,13 +4596,6 @@ impl<B: Bucket> Fetching<B> {
         self.memory.recent.get_bucket_stored_entry(key, part, expected)
     }
 
-    /// What `io` does with the files of its cache, if it keeps one: behind the unified async disk
-    /// boundary ([`host_fs::blocking_async`]).
-    async fn cached<T>(&self, io: impl FnOnce(&Cache) -> T) -> Option<T> {
-        let cache = self.cache.as_deref()?;
-        Some(host_fs::blocking_async(|| io(cache)).await)
-    }
-
     /// The stored bytes of part `part` of the object at `key`, along with the `Stored` descriptor
     /// from the cache's tail whose CRC was verified ([`Cache::part_meta`]). Hardware disk I/O
     /// errors (`EIO`/`ENODEV`/`ENXIO`/`EROFS`/`ESTALE`) already recorded against shard health are
@@ -4646,10 +4607,10 @@ impl<B: Bucket> Fetching<B> {
         key: &str,
         part: u64,
     ) -> Result<Option<(extent_frame::Stored, Vec<u8>)>, Error> {
-        let Some(result) = self.cached(|cache| cache.part_meta(key, part)).await else {
+        let Some(cache) = self.cache.as_deref() else {
             return Ok(None);
         };
-        match result {
+        match cache.part_meta(key, part).await {
             Ok(found) => Ok(found),
             Err(err) if crate::cache::is_disk_io_error(&err) => {
                 log::warn!(
@@ -4673,10 +4634,10 @@ impl<B: Bucket> Fetching<B> {
         part: u64,
         f: impl FnMut(extent_frame::Stored, &mut [u8]) -> R,
     ) -> Result<Option<R>, Error> {
-        let Some(result) = self.cached(|cache| cache.with_part(key, part, f)).await else {
+        let Some(cache) = self.cache.as_deref() else {
             return Ok(None);
         };
-        match result {
+        match cache.with_part(key, part, f).await {
             Ok(found) => Ok(found),
             Err(err) if crate::cache::is_disk_io_error(&err) => {
                 log::warn!(
@@ -4843,7 +4804,9 @@ impl<B: Bucket> Fetching<B> {
     /// Evicts a corrupted or tag-invalid cached part from the local `PartCache` (review 473
     /// #2983).
     async fn forget_kept(&self, key: &str, part: u64) {
-        if let Some(Err(err)) = self.cached(|cache| cache.forget_part(key, part)).await {
+        if let Some(cache) = self.cache.as_deref()
+            && let Err(err) = cache.forget_part(key, part).await
+        {
             log::warn!("cladefs: evicting corrupt part {part} of {key} from the cache: {err}");
         }
     }
@@ -4859,8 +4822,8 @@ impl<B: Bucket> Fetching<B> {
         stored: &extent_frame::Stored,
         tail: &object::Tail,
     ) {
-        if let Some(Err(err)) =
-            self.cached(|cache| cache.keep_part_verified(key, part, bytes, stored, tail)).await
+        if let Some(cache) = self.cache.as_deref()
+            && let Err(err) = cache.keep_part_verified(key, part, bytes, stored, tail).await
         {
             log::warn!("cladefs: keeping part {part} of {key} in the cache: {err}");
         }
@@ -5005,10 +4968,10 @@ impl<B: Bucket> Fetching<B> {
     /// fall back to the bucket (board 15093, review 318 #1845); unexpected non-disk local errors
     /// fail hard (TASK-528).
     async fn kept_tail(&self, key: &str) -> Result<Option<object::Tail>, Error> {
-        let Some(result) = self.cached(|cache| cache.tail(key)).await else {
+        let Some(cache) = self.cache.as_deref() else {
             return Ok(None);
         };
-        match result {
+        match cache.tail(key).await {
             Ok(tail) => Ok(tail),
             Err(err) if crate::cache::is_disk_io_error(&err) => {
                 log::warn!(
@@ -5023,37 +4986,35 @@ impl<B: Bucket> Fetching<B> {
 
     /// Keeps `tail`, the tail of the object at `key`, as read, in the cache.
     async fn keep_tail(&self, key: &str, tail: &object::Tail) {
-        if let Some(Err(err)) = self.cached(|cache| cache.keep_tail(key, tail)).await {
+        if let Some(cache) = self.cache.as_deref()
+            && let Err(err) = cache.keep_tail(key, tail).await
+        {
             log::warn!("cladefs: keeping the tail of {key} in the cache: {err}");
         }
     }
 
-    /// Keeps `tail` and every CRC-verified part captured inside the suffix GET in `PartCache` in a
-    /// single blocking disk turn (board 16871).
+    /// Keeps `tail` and every CRC-verified part captured inside the suffix GET in `PartCache`
+    /// (board 16871).
     async fn keep_tail_with_parts(
         &self,
         key: &str,
         tail: &object::Tail,
         parts: &[(u64, extent_frame::Stored, Vec<u8>)],
     ) {
-        // `cached` returns `Option<()>` (`None` when no PartCache is configured); errors inside
-        // the closure are logged explicitly above.
-        let _ = self
-            .cached(|cache| {
-                if let Err(err) = cache.keep_tail(key, tail) {
-                    log::warn!("cladefs: keeping the tail of {key} in the cache: {err}");
-                    return;
-                }
-                for (part, stored, bytes) in parts {
-                    if let Err(err) = cache.keep_part_verified(key, *part, bytes, stored, tail) {
-                        log::warn!(
-                            "cladefs: keeping suffix-captured part {part} of {key} in the cache: \
-                             {err}"
-                        );
-                    }
-                }
-            })
-            .await;
+        let Some(cache) = self.cache.as_deref() else {
+            return;
+        };
+        if let Err(err) = cache.keep_tail(key, tail).await {
+            log::warn!("cladefs: keeping the tail of {key} in the cache: {err}");
+            return;
+        }
+        for (part, stored, bytes) in parts {
+            if let Err(err) = cache.keep_part_verified(key, *part, bytes, stored, tail).await {
+                log::warn!(
+                    "cladefs: keeping suffix-captured part {part} of {key} in the cache: {err}"
+                );
+            }
+        }
     }
 }
 
@@ -5266,7 +5227,7 @@ mod tests {
         let data = compressible_parts(6);
         let bucket = bucket(&data);
         let dir = tempfile::tempdir().unwrap();
-        let cache = Arc::new(Cache::open(dir.path(), 32 * PART).unwrap());
+        let cache = Arc::new(block_on(Cache::open(dir.path(), 32 * PART)).unwrap());
         let fetcher =
             Rc::new(Fetcher::new(bucket.clone(), limits(8), memory(), Some(cache.clone())));
         let mut reads = Reads::new();
@@ -5303,7 +5264,7 @@ mod tests {
         let other = crate::testing::paths().segment(test_cell(1), 98, 1);
         block_on(Direct(bucket.clone()).put(&other, whole(&data).into(), PutMode::Create)).unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let cache = Arc::new(Cache::open(dir.path(), 32 * PART).unwrap());
+        let cache = Arc::new(block_on(Cache::open(dir.path(), 32 * PART)).unwrap());
         // Four places: `Ahead` gets none while a `Demand` request is in flight.
         let fetcher =
             Rc::new(Fetcher::new(bucket.clone(), limits(4), memory(), Some(cache.clone())));

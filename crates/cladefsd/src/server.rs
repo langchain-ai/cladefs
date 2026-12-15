@@ -3957,14 +3957,7 @@ impl Connection {
                         let made = match made {
                             Ok(made) => made,
                             Err(err) => {
-                                let cleanup = staging.clone();
-                                let local = Arc::clone(daemon.host.local());
-                                // Best-effort cleanup of failed staging dir; primary error wins.
-                                let _ = cells::blocking(move || {
-                                    cells::discard_staged(&local, &cleanup);
-                                    Ok(())
-                                })
-                                .await;
+                                cells::discard_staged(daemon.host.local(), &staging).await;
                                 return Err(err.errno);
                             }
                         };
@@ -3980,14 +3973,7 @@ impl Connection {
                         {
                             Ok(final_path) => final_path,
                             Err(err) => {
-                                let cleanup = staging;
-                                let local = Arc::clone(daemon.host.local());
-                                // Best-effort cleanup of failed staging dir; primary error wins.
-                                let _ = cells::blocking(move || {
-                                    cells::discard_staged(&local, &cleanup);
-                                    Ok(())
-                                })
-                                .await;
+                                cells::discard_staged(daemon.host.local(), &staging).await;
                                 return Err(err);
                             }
                         };
@@ -4164,10 +4150,8 @@ impl Connection {
         // restore forked, holds the version's state, or is refused, as it is (TASK-194).
         let mut there = None;
         if let codec::Opening::ForkOf { tenant, cell, version, capacity } = *how
-            && host_fs::blocking_async(|| {
-                Ok::<_, Errno>(cells::exists(path)? && !cells::unmade_on(&daemon.host, path)?)
-            })
-            .await?
+            && cells::exists(path).await?
+            && !host_fs::blocking_async(|| cells::unmade_on(&daemon.host, path)).await?
         {
             let caller_tenant = named_cell.map(|c| c.tenant).or_else(|| self.tenant.granted());
             let open_cell = Arc::new(open_cell_at(daemon, path, None, arena).await?);
@@ -4285,10 +4269,8 @@ impl Connection {
                 open_cell
             }
             (None, &codec::Opening::LocalEphemeral { tenant, cell, committed, capacity: _ }) => {
-                let exists = host_fs::blocking_async(|| {
-                    Ok::<_, Errno>(cells::exists(path)? && !cells::unmade_on(&daemon.host, path)?)
-                })
-                .await?;
+                let exists = cells::exists(path).await?
+                    && !host_fs::blocking_async(|| cells::unmade_on(&daemon.host, path)).await?;
                 if !exists {
                     return Err(Errno::ENOENT);
                 }
@@ -4325,10 +4307,8 @@ impl Connection {
                 open_cell
             }
             (None, &codec::Opening::ExistingEphemeralMemory { tenant, cell, capacity: _ }) => {
-                let exists = host_fs::blocking_async(|| {
-                    Ok::<_, Errno>(cells::exists(path)? && !cells::unmade_on(&daemon.host, path)?)
-                })
-                .await?;
+                let exists = cells::exists(path).await?
+                    && !host_fs::blocking_async(|| cells::unmade_on(&daemon.host, path)).await?;
                 if !exists {
                     return Err(Errno::ENOENT);
                 }

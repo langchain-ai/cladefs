@@ -903,9 +903,15 @@ impl Daemon {
         Ok(())
     }
 
-    /// Opens a part-cache explicitly over `dirs` with aggregate `capacity` (for white-box tests).
+    /// Opens a part-cache explicitly over `dirs` with aggregate `capacity` (for white-box tests
+    /// outside the simulation).
+    #[cfg(not(madsim))]
     pub fn configure_part_cache(&self, dirs: &[PathBuf], capacity: u64) -> Result<(), String> {
-        crate::storage::open_part_cache_with(self, dirs, capacity, false).map(drop)
+        // Synchronous test helper outside the simulation (#[cfg(not(madsim))]).
+        futures::executor::block_on(crate::storage::open_part_cache_with(
+            self, dirs, capacity, false,
+        ))
+        .map(drop)
     }
 
     /// Configures the periodic stats file path for white-box unit tests.

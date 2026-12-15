@@ -1643,10 +1643,10 @@ impl<D: Dir> Recovering<D> {
         let mut leaving = Vec::new();
         for (footer, number) in landed {
             let segment = SegmentId { cell: cell.id, number };
-            leaving.push((segment_path(segment), None));
-            leaving.extend((footer.own(paths)).map(|(extent, _)| (extent_path(extent), None)));
+            leaving.push(segment_path(segment));
+            leaving.extend((footer.own(paths)).map(|(extent, _)| extent_path(extent)));
         }
-        leave(&*dir, cache.as_deref(), leaving);
+        remove_leaving(&*dir, leaving);
 
         // The cell: the bucket's state, the log's footers applied over it. cladefs: the bucket's
         // map of its extents its layer, shared, not copied, the log's its own over it (TASK-453).
@@ -2329,11 +2329,27 @@ fn own_footer(extent: ExtentId, host: Option<&Arc<crate::Host>>, storage: Option
     bucket_cell::layout::own_extent_footer_as(extent, bucket_layout_format(host, storage))
 }
 
+/// Removes local files that are already landed in the bucket without adopting them into the host's
+/// part cache (e.g. during crash recovery).
+fn remove_leaving<D: Dir>(dir: &D, paths: Vec<String>) {
+    for path in paths {
+        if let Err(err) = dir.remove(&path)
+            && !not_found(&err)
+        {
+            log::warn!("extent store: failed to remove {path}: {err}");
+        }
+    }
+}
+
 /// cladefs: the files at the paths of `leaving` leave a cell directory `dir`, the objects in the
 /// bucket at their keys, if given: into the host's cache, `cache`, if it takes them, the file
 /// renamed; or removed (TASK-165.8). What fails to leave is logged, and removed, the bucket
 /// holding it.
-fn leave<D: Dir>(dir: &D, cache: Option<&Cache>, leaving: Vec<(String, Option<String>)>) {
+async fn leave_async<D: Dir>(
+    dir: &D,
+    cache: Option<&Cache>,
+    leaving: Vec<(String, Option<String>)>,
+) {
     // Only attempt same-FS `rename(2)` adoption when a cache shard shares this directory's
     // filesystem (`has_disk`). When `part-cache` lives on separate NVMe storage (`cross_device`,
     // board 17308), uploaded segments are seeded from upload buffers and the EBS copy is unlinked.
@@ -2343,15 +2359,30 @@ fn leave<D: Dir>(dir: &D, cache: Option<&Cache>, leaving: Vec<(String, Option<St
     for (path, key) in leaving {
         let adopted = match (same_fs_cache, key) {
             (Some(cache), Some(key)) => {
-                dir.give(&path, &mut |from| cache.adopt(&key, from)).unwrap_or_else(|err| {
-                    log::warn!("extent store: {path} into the cache, as {key}: {err}");
-                    false
-                })
+                let prepared = host_fs::blocking_async(|| dir.prepare_give(&path)).await;
+                match prepared {
+                    Ok(Some(from)) => match cache.adopt(&key, &from).await {
+                        Ok(true) => {
+                            dir.finish_give(&path);
+                            true
+                        }
+                        Ok(false) => false,
+                        Err(err) => {
+                            log::warn!("extent store: {path} into the cache, as {key}: {err}");
+                            false
+                        }
+                    },
+                    Ok(None) => false,
+                    Err(err) => {
+                        log::warn!("extent store: {path} into the cache, as {key}: {err}");
+                        false
+                    }
+                }
             }
             _ => false,
         };
         if !adopted
-            && let Err(err) = dir.remove(&path)
+            && let Err(err) = host_fs::blocking_async(|| dir.remove(&path)).await
             && !not_found(&err)
         {
             log::warn!("extent store: failed to remove {path}: {err}");
@@ -2912,9 +2943,7 @@ impl<D: Dir> LocalCell<D> {
         };
         let flushed = match &mut flushing {
             Some(_) if !self.flush_pending() => Ok(()),
-            Some(flushing) => {
-                host_fs::blocking_async(|| self.flush_locked(flushing, &mut Flush::default())).await
-            }
+            Some(flushing) => self.flush_locked(flushing, &mut Flush::default()).await,
             // With the rule off, as if the commits a flush in flight took were durable.
             None if !self.durability.with(Mutex::lock).queued() => Ok(()),
             None => self.flush().await,
@@ -2980,9 +3009,7 @@ impl<D: Dir> LocalCell<D> {
             if flushed.is_ok()
                 && let Some(flushing) = &mut final_flushing
                 && self.flush_pending()
-                && let Err(error) =
-                    host_fs::blocking_async(|| self.flush_locked(flushing, &mut Flush::default()))
-                        .await
+                && let Err(error) = self.flush_locked(flushing, &mut Flush::default()).await
             {
                 self.lock().fail(&error);
                 if let Some(Due { commits, .. }) = self.durability.with(Mutex::lock).take() {
@@ -5987,7 +6014,7 @@ impl<D: Dir> LocalCell<D> {
         specs: &[&AckSpec],
         numbers: &[u64],
     ) -> Result<(), Error> {
-        crate::upload::blocking(|| {
+        let leaving = host_fs::blocking_async(|| {
             let mut start = self.start.with(Mutex::lock);
             let after = {
                 let state = self.state()?;
@@ -6090,9 +6117,10 @@ impl<D: Dir> LocalCell<D> {
                 let _ = self.dir.remove(crate::layout::LOCAL_PUNCH);
             }
             self.remove_raw(raw);
-            leave(&*self.dir, self.cache.as_deref(), leaving);
-            Ok::<_, Error>(())
-        })?;
+            Ok::<_, Error>(leaving)
+        })
+        .await?;
+        leave_async(&*self.dir, self.cache.as_deref(), leaving).await;
         self.let_logs_go(&mut *self.flushing.lock().await);
         Ok(())
     }
@@ -6103,7 +6131,7 @@ impl<D: Dir> LocalCell<D> {
         // cladefs: writes and syncs the WAL start once for the batch, removes raw files and logs,
         // and moves acknowledged segments to the part cache off the bucket runtime's workers
         // (board 10824).
-        crate::upload::blocking(|| {
+        let leaving = host_fs::blocking_async(|| {
             let mut start = self.start.with(Mutex::lock);
             let after = {
                 let state = self.state()?;
@@ -6182,9 +6210,10 @@ impl<D: Dir> LocalCell<D> {
                 let _ = self.dir.remove(crate::layout::LOCAL_PUNCH);
             }
             self.remove_raw(raw);
-            leave(&*self.dir, self.cache.as_deref(), leaving);
-            Ok::<_, Error>(())
-        })?;
+            Ok::<_, Error>(leaving)
+        })
+        .await?;
+        leave_async(&*self.dir, self.cache.as_deref(), leaving).await;
         // cladefs: the logs that went let go of at once, as no flush may follow (board 14305).
         self.let_logs_go(&mut *self.flushing.lock().await);
         Ok(())
@@ -6224,8 +6253,7 @@ impl<D: Dir> LocalCell<D> {
             let mut timed = Flush::default();
             timed.phases.took(flush::WAIT, asked);
             // Its syncs on the disk, holding the thread: handed its other tasks meanwhile.
-            let flushed =
-                host_fs::blocking_async(|| self.flush_locked(&mut logs, &mut timed)).await;
+            let flushed = self.flush_locked(&mut logs, &mut timed).await;
             drop(_turn);
             drop(logs);
             timed.phases.runnable_us = waits.us();
@@ -6249,83 +6277,98 @@ impl<D: Dir> LocalCell<D> {
 
     /// [`LocalCell::flush`], holding `flushing`, and so `logs`, those of the open segment and of
     /// the segments closed since that the last flush left; timing it in `timed`.
-    fn flush_locked(&self, logs: &mut Logs<D::File>, timed: &mut Flush) -> Result<(), Error> {
-        // A cell that failed or closed makes nothing more durable: once closed, its directory
-        // claim has been released and another opening may own the directory (review 245).
-        {
-            let mut state = self.state()?;
-            if state.standing.is_closed() || self.opened.with(Mutex::lock).is_none() {
-                return Ok(());
-            }
-            // Retry any framing or durable-sync work deferred on the caller-thread path.
-            let _ = self.kick_framing(&mut state);
-        }
-        // cladefs: its durability deferred, all of it made durable first, before anything of the
-        // flush: no commit is durable before its cell is (board 7420). Transient OS errors stay
-        // retryable without poisoning the cell (board 15015) and mark `durability` requeued so
-        // callers flush before ordering more epochs (review 250 #1344); other failures fail the
-        // cell.
-        if let Err(err) = self.dir.settle() {
-            let transient = is_transient_os_error(&err);
-            let error = Error::new(err).context("making the cell durable, its durability deferred");
-            if transient {
-                self.durability.with(Mutex::lock).mark_requeued();
-            } else {
-                self.lock().fail(&error);
-            }
-            return Err(error);
-        }
-        let batch = self.durability.with(Mutex::lock).take();
-        let durable = match batch {
-            None => {
-                let mut durability = self.durability.with(Mutex::lock);
-                durability.clear_requeued();
-                durability.local()
-            }
-            Some(Due { last, mut commits }) => {
-                let flushing = Flushing::of(self.dir.footprint(), &commits);
-                let records = match self.make_durable(logs, &mut commits, timed) {
-                    Ok(records) => records,
-                    Err(error) => {
-                        let error = error.context("committing the extent store");
-                        if is_transient_io(&error) {
-                            flushing.keep();
-                            self.durability.with(Mutex::lock).put_back(commits);
-                        } else {
-                            self.lock().fail(&error);
-                        }
-                        return Err(error);
-                    }
-                };
-                self.durability.with(Mutex::lock).finish(last, self.dir.host().map(Arc::as_ref));
-                drop(flushing);
-                drop(records);
-                // cladefs: the entries of the segments opened its syncs made durable: no making of
-                // them durable syncs them again (TASK-369).
-                let entries =
-                    commits.iter().flat_map(|pending| &pending.entries).copied().collect();
-                self.lock().segments.entries_synced(&entries);
-                // The files the commits let go of go, once they are durable; cladefs: those of the
-                // bucket's, into the host's cache (TASK-165.8).
-                let started = Instant::now();
-                let mut leaving = Vec::new();
-                for pending in commits {
-                    self.remove(pending.doomed);
-                    leaving.extend(pending.leaving);
+    async fn flush_locked(&self, logs: &mut Logs<D::File>, timed: &mut Flush) -> Result<(), Error> {
+        let Some((durable, leaving)) = host_fs::blocking_async(|| {
+            // A cell that failed or closed makes nothing more durable: once closed, its directory
+            // claim has been released and another opening may own the directory (review 245).
+            {
+                let mut state = self.state()?;
+                if state.standing.is_closed() || self.opened.with(Mutex::lock).is_none() {
+                    return Ok(None);
                 }
-                leave(&*self.dir, self.cache.as_deref(), leaving);
-                timed.phases.took(flush::GONE, started);
-                last
+                // Retry any framing or durable-sync work deferred on the caller-thread path.
+                let _ = self.kick_framing(&mut state);
             }
+            // cladefs: its durability deferred, all of it made durable first, before anything of the
+            // flush: no commit is durable before its cell is (board 7420). Transient OS errors stay
+            // retryable without poisoning the cell (board 15015) and mark `durability` requeued so
+            // callers flush before ordering more epochs (review 250 #1344); other failures fail the
+            // cell.
+            if let Err(err) = self.dir.settle() {
+                let transient = is_transient_os_error(&err);
+                let error =
+                    Error::new(err).context("making the cell durable, its durability deferred");
+                if transient {
+                    self.durability.with(Mutex::lock).mark_requeued();
+                } else {
+                    self.lock().fail(&error);
+                }
+                return Err(error);
+            }
+            let batch = self.durability.with(Mutex::lock).take();
+            let (durable, leaving) = match batch {
+                None => {
+                    let mut durability = self.durability.with(Mutex::lock);
+                    durability.clear_requeued();
+                    (durability.local(), None)
+                }
+                Some(Due { last, mut commits }) => {
+                    let flushing = Flushing::of(self.dir.footprint(), &commits);
+                    let records = match self.make_durable(logs, &mut commits, timed) {
+                        Ok(records) => records,
+                        Err(error) => {
+                            let error = error.context("committing the extent store");
+                            if is_transient_io(&error) {
+                                flushing.keep();
+                                self.durability.with(Mutex::lock).put_back(commits);
+                            } else {
+                                self.lock().fail(&error);
+                            }
+                            return Err(error);
+                        }
+                    };
+                    self.durability
+                        .with(Mutex::lock)
+                        .finish(last, self.dir.host().map(Arc::as_ref));
+                    drop(flushing);
+                    drop(records);
+                    // cladefs: the entries of the segments opened its syncs made durable: no making of
+                    // them durable syncs them again (TASK-369).
+                    let entries =
+                        commits.iter().flat_map(|pending| &pending.entries).copied().collect();
+                    self.lock().segments.entries_synced(&entries);
+                    // The files the commits let go of go, once they are durable; cladefs: those of the
+                    // bucket's, into the host's cache (TASK-165.8).
+                    let started = Instant::now();
+                    let mut leaving = Vec::new();
+                    for pending in commits {
+                        self.remove(pending.doomed);
+                        leaving.extend(pending.leaving);
+                    }
+                    (last, Some((started, leaving)))
+                }
+            };
+            Ok(Some((durable, leaving)))
+        })
+        .await?
+        else {
+            return Ok(());
         };
+        if let Some((started, leaving)) = leaving {
+            leave_async(&*self.dir, self.cache.as_deref(), leaving).await;
+            timed.phases.took(flush::GONE, started);
+        }
         // cladefs: and the raw files and logs of the segments framed, whose footers name commits
         // durable now (TASK-153.8).
-        let started = Instant::now();
-        let raw = self.state()?.segments.raw(durable);
-        self.remove_raw(raw);
-        self.let_logs_go(logs);
-        timed.phases.took(flush::RAW, started);
-        Ok(())
+        host_fs::blocking_async(|| {
+            let started = Instant::now();
+            let raw = self.state()?.segments.raw(durable);
+            self.remove_raw(raw);
+            self.let_logs_go(logs);
+            timed.phases.took(flush::RAW, started);
+            Ok(())
+        })
+        .await
     }
 
     /// cladefs: removes the raw files and logs of `raw`, segments framed, whose framed files, and

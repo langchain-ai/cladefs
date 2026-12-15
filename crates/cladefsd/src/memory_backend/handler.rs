@@ -25,6 +25,7 @@ use cladefs_core::pages::page_size;
 use cladefs_core::slabs::{ArenaId, PhysLocation};
 use cladefs_core::{CellVersion, Errno, ExtentId};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+// VM memory backend handles host memfds, sockets, and diff files outside the simulation.
 use std::fs::File;
 use std::net::Shutdown;
 use std::ops::Range;
@@ -32,6 +33,7 @@ use std::ops::Range;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::fd::{FromRawFd, OwnedFd};
+// VM memory backend handles host memfds, sockets, and diff files outside the simulation.
 use std::os::unix::fs::FileExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
@@ -11989,6 +11991,7 @@ pub(super) const DIFF_WINDOW: u64 = 16 << 20;
 /// only after the VM's handshake guest RAM layout matches `len` (hotbed review 259 finding 1411).
 #[derive(Debug)]
 pub struct DiffOverlay {
+    // External VM memory diff files are opened outside the simulation.
     files: Vec<std::fs::File>,
     len: u64,
 }
@@ -12003,6 +12006,7 @@ pub fn open_diff_files(
     embedded: &Arc<EmbeddedCell>,
     diff_files: &[std::path::PathBuf],
 ) -> Result<Option<DiffOverlay>, Errno> {
+    // External VM memory diff files are opened outside the simulation.
     use std::os::unix::fs::OpenOptionsExt as _;
     if diff_files.is_empty() {
         return Ok(None);
@@ -12029,7 +12033,7 @@ pub fn open_diff_files(
     let mut diff_len: Option<u64> = None;
     for path in diff_files {
         // `O_NONBLOCK` prevents blocking indefinitely if `path` is a FIFO (hotbed review 254
-        // finding 1377).
+        // finding 1377); external VM diff files are read outside the simulation.
         let file = std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NONBLOCK)
@@ -12211,6 +12215,7 @@ fn apply_diff_overlay(blocks: &BlockDevice, overlay: &DiffOverlay) -> Result<(),
 
 /// Checks that `file` still has its validated length `expected_len` so a concurrent or post-open
 /// page-aligned truncation is never misread as trailing sparse holes (review 265 finding 1466).
+// External VM diff files are read outside the simulation.
 fn check_diff_len(file: &std::fs::File, expected_len: u64) -> Result<(), Errno> {
     let len = file
         .metadata()
@@ -12224,6 +12229,7 @@ fn check_diff_len(file: &std::fs::File, expected_len: u64) -> Result<(), Errno> 
 }
 
 fn apply_diff_overlay_staged(blocks: &BlockDevice, overlay: &DiffOverlay) -> Result<(), Errno> {
+    // External VM diff files are read outside the simulation.
     use std::os::unix::fs::FileExt as _;
     let ps = page_size();
     let diff_len = overlay.len;
@@ -12285,6 +12291,7 @@ fn apply_diff_overlay_staged(blocks: &BlockDevice, overlay: &DiffOverlay) -> Res
     Ok(())
 }
 
+// External VM diff files are read outside the simulation.
 fn sparse_seek(file: &std::fs::File, at: u64, whence: libc::c_int) -> std::io::Result<u64> {
     let offset =
         libc::off_t::try_from(at).map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
@@ -12298,6 +12305,7 @@ fn sparse_seek(file: &std::fs::File, at: u64, whence: libc::c_int) -> std::io::R
 /// Allocated data ranges of `file` intersecting `[start, end)`, using `SEEK_DATA`/`SEEK_HOLE`
 /// without falling back to `start..end` on `EINVAL`/`EOPNOTSUPP`, and checking `expected_len`
 /// whenever `SEEK_DATA` returns `ENXIO` so page-aligned truncation is rejected.
+// External VM diff files are read outside the simulation.
 fn sparse_data_ranges_in(
     file: &std::fs::File,
     start: u64,
@@ -15703,6 +15711,7 @@ fn send_within<T: serde::Serialize + protocol::Message>(
 #[cfg(target_os = "linux")]
 fn validate_and_prepare_eventfd(fd: &File, label: &str) -> Result<(), String> {
     let raw = fd.as_raw_fd();
+    // Inspecting procfs eventfd target runs outside the simulation.
     let target = std::fs::read_link(format!("/proc/self/fd/{raw}"))
         .map_err(|err| format!("inspecting {label}: {err}"))?;
     if target.as_os_str() != "anon_inode:[eventfd]" {
@@ -17234,6 +17243,7 @@ pub(super) fn parse_vq_commit_req(
 
 /// Removes `socket`, a VM's memory socket, connected to, or given up on.
 fn remove_socket(socket: &std::path::Path) {
+    // VM Unix domain sockets live on the host outside the simulation.
     if let Err(err) = std::fs::remove_file(socket) {
         log::warn!("cladefsd: removing {}, a VM's memory socket: {err}", socket.display());
     }

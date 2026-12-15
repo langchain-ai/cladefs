@@ -285,9 +285,18 @@ struct EphemeralMeta {
 }
 
 async fn read_meta(daemon: &Arc<Daemon>, path: &Path) -> Result<EphemeralMeta, Status> {
+    if crate::cells::exists(&path.join(crate::migration::MARKER)).await.map_err(control_errno)? {
+        return Err(control_errno(Errno::EBUSY));
+    }
+    let promoting = crate::cells::exists(&path.join(local_cell::PROMOTING_MARKER))
+        .await
+        .map_err(control_errno)?;
+    let promoted = crate::cells::exists(&path.join(local_cell::PROMOTED_MARKER))
+        .await
+        .map_err(control_errno)?;
     let d = Arc::clone(daemon);
     let p = path.to_path_buf();
-    let meta = crate::cells::blocking(move || Ok(read_meta_local(&d, &p)))
+    let meta = crate::cells::blocking(move || Ok(read_meta_local(&d, &p, promoting, promoted)))
         .await
         .map_err(control_errno)??;
     if !meta.ephemeral {
@@ -308,11 +317,9 @@ async fn read_meta(daemon: &Arc<Daemon>, path: &Path) -> Result<EphemeralMeta, S
             })?;
             match entry {
                 Some(e)
-                    if host_fs::blocking_async(|| {
-                        crate::cells::same_dir_checked(&e.path, path)
-                    })
-                    .await
-                    .map_err(control_errno)? =>
+                    if crate::cells::same_dir_checked(&e.path, path)
+                        .await
+                        .map_err(control_errno)? =>
                 {
                     if e.migrating.is_some() {
                         return Err(control_errno(Errno::EBUSY));
@@ -333,20 +340,18 @@ async fn read_meta(daemon: &Arc<Daemon>, path: &Path) -> Result<EphemeralMeta, S
     Ok(meta)
 }
 
-fn read_meta_local(daemon: &Daemon, path: &Path) -> Result<EphemeralMeta, Status> {
+fn read_meta_local(
+    daemon: &Daemon,
+    path: &Path,
+    promoting: bool,
+    promoted: bool,
+) -> Result<EphemeralMeta, Status> {
     let local = daemon.host.local();
-    if crate::cells::exists(&path.join(crate::migration::MARKER)).map_err(control_errno)? {
-        return Err(control_errno(Errno::EBUSY));
-    }
     if local_cell::unmade_host_on(local, path)
         .map_err(|err| control_errno(crate::cells::stat_failed(path, err)))?
     {
         return Err(control_errno(Errno::ENOENT));
     }
-    let promoting =
-        crate::cells::exists(&path.join(local_cell::PROMOTING_MARKER)).map_err(control_errno)?;
-    let promoted =
-        crate::cells::exists(&path.join(local_cell::PROMOTED_MARKER)).map_err(control_errno)?;
     let ephemeral = local_cell::host_ephemeral(path).map_err(|_| control_errno(Errno::ENOENT))?;
     let cell = local_cell::host_cell(path).map_err(|_| control_errno(Errno::ENOENT))?;
     let kind = local_cell::host_kind(path)
@@ -1596,12 +1601,12 @@ async fn promote_live_memory_inner(
 /// than returning `None`) so [`hold_for_promote`] NEVER returns without holding
 /// `migration::target::taking(child)` (review 357 #2108, review 358 #2114).
 async fn read_cell_id(daemon: &Daemon, path: &Path) -> Result<CellId, Errno> {
+    if crate::cells::exists(&path.join(crate::migration::MARKER)).await? {
+        return Err(Errno::EBUSY);
+    }
     let peek = path.to_owned();
     let local = Arc::clone(daemon.host.local());
     crate::cells::blocking(move || {
-        if crate::cells::exists(&peek.join(crate::migration::MARKER))? {
-            return Err(Errno::EBUSY);
-        }
         if local_cell::unmade_host_on(&local, &peek)
             .map_err(|err| crate::cells::stat_failed(&peek, err))?
         {
@@ -1886,29 +1891,42 @@ pub async fn abort_on(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), Status>
     if let Some(promo) = active {
         stop_active(&promo).await;
     }
-    let reset_path = path.clone();
-    let local = Arc::clone(daemon.host.local());
-    let (_slot, ()) = blocking_guarded(slot, move || {
-        if had_active {
-            // Clear any persisted prepare token while keeping `promote-prepared` on disk so
-            // `DeleteCell` still cleans up the unpromoted Head, without leaking the aborted
-            // prepare's token into a later fresh promote (board 15005, review 236 finding 1224).
-            if crate::cells::exists(&reset_path.join(local_cell::PROMOTE_PREPARED_MARKER))? {
+    if had_active {
+        if crate::cells::exists(&path.join(local_cell::PROMOTE_PREPARED_MARKER))
+            .await
+            .map_err(control_errno)?
+        {
+            let reset_path = path.clone();
+            let local = Arc::clone(daemon.host.local());
+            let (_slot, ()) = blocking_guarded(slot, move || {
+                // Clear any persisted prepare token while keeping `promote-prepared` on disk so
+                // `DeleteCell` still cleans up the unpromoted Head, without leaking the aborted
+                // prepare's token into a later fresh promote (board 15005, review 236 finding 1224).
                 local_cell::mark_promote_prepared_on(&local, &reset_path, None).map_err(|err| {
                     log::warn!(
                         "cladefsd: clearing prepared token on {}: {err:#}",
                         reset_path.display()
                     );
                     Errno::EIO
-                })?;
-            }
-            return Ok(());
+                })
+            })
+            .await
+            .map_err(control_errno)?;
         }
-        if crate::cells::exists(&reset_path.join(local_cell::PROMOTING_MARKER))?
-            || crate::cells::exists(&reset_path.join(local_cell::PROMOTED_MARKER))?
-        {
-            return Err(Errno::EEXIST);
-        }
+        return Ok(());
+    }
+    if crate::cells::exists(&path.join(local_cell::PROMOTING_MARKER))
+        .await
+        .map_err(control_errno)?
+        || crate::cells::exists(&path.join(local_cell::PROMOTED_MARKER))
+            .await
+            .map_err(control_errno)?
+    {
+        return Err(control_errno(Errno::EEXIST));
+    }
+    let reset_path = path.clone();
+    let local = Arc::clone(daemon.host.local());
+    let (_slot, ()) = blocking_guarded(slot, move || {
         // After daemon restart (no in-memory `Active` entry), still allow aborting a persisted
         // prepare token so the next default-token promotion uses the host default (board 15048,
         // review 241 finding 1249).
