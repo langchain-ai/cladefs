@@ -1142,6 +1142,30 @@ class BazelAction(unittest.TestCase):
         self.assertTrue((bin_dir / "bazel").is_file())
         self.assertEqual(len(curl_log.read_text().splitlines()), 1)
 
+        # Hotbed CI starts Bazel from a later step. A limit applied only
+        # to the installer leaves LLVM free to use the whole VM (board 17873).
+        if hasattr(os, "sched_getaffinity"):
+            home = tmp / "home"
+            warm = home / "cache" / "bazel"
+            warm.mkdir(parents=True)
+            rc = home / ".bazelrc"
+            rc.write_text("build --remote_cache=http://worker\n")
+            env = dict(base_env, HOTBED_CI="true", HOTBED_MEMORY_BYTES=str(4 << 30),
+                       HOME=str(home), XDG_CACHE_HOME=str(warm.parent))
+            probe = b'#!/bin/bash\nnproc\nprintf "%s\\n" "$@"\n'
+            cached = cache_dir / "bin" / "bazelisk-v1.30.0-linux-amd64"
+            cached.write_bytes(probe)
+            env["CLADEFS_BAZELISK_SHA256"] = hashlib.sha256(probe).hexdigest()
+            subprocess.run(["bash", str(installer)], env=env, check=True)
+            args = ["build", "//:target", "--", "two words"]
+            output = subprocess.check_output([bin_dir / "bazel", *args], env=env, text=True)
+            self.assertEqual(output.splitlines(), ["1", *args])
+            flags = rc.read_text().splitlines()
+            self.assertIn("build --remote_cache=http://worker", flags)
+            self.assertIn("build --jobs=1", flags)
+            self.assertIn("startup --host_jvm_args=-Xmx2g", flags)
+            self.assertIn(f"startup --output_user_root={warm}", flags)
+
         # 3) Corrupted cached binary triggers a fresh verified download.
         cached = cache_dir / "bin" / "bazelisk-v1.30.0-linux-amd64"
         cached.write_bytes(b"corrupted")
