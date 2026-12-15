@@ -932,6 +932,23 @@ mod full_ops {
         bucket::delete_tracked(bucket, &index, ambiguous).await
     }
 
+    /// cladefs: deletes the reference of `child`, of the host of incarnation `incarnation`, to
+    /// `origin` alone, its index entry left (board 17528): what a writer withdraws whose PUT of the
+    /// reference went unanswered, or answered an error, which may come after it landed. Withdrawn
+    /// at once, it keeps no origin for one never admitted, which a pass that listed before it landed
+    /// may have deleted already, and which a pass finding it would take for lost under a live
+    /// keeper. Its index stays: the PUT may land after this DELETE yet, and the index is how its
+    /// incarnation's scan, or its retirement ([`decommission`]), finds that reference.
+    pub async fn withdraw_ephemeral_reference(
+        bucket: &impl Bucket,
+        origin: Origin,
+        incarnation: u64,
+        child: CellId,
+    ) -> Result<(), bucket::Refused> {
+        let reference = layout::ephemeral_reference(origin.parent, origin.at, incarnation, child);
+        bucket::delete(bucket, &reference).await
+    }
+
     /// cladefs: whether any host incarnation currently holds an ephemeral GC reference in `bucket`
     /// for `child` forked from `origin`, streaming bounded pages on cloud backends and single-pass
     /// streaming on file/memory backends while stopping at the first match (review 341 #2029,
@@ -1770,7 +1787,7 @@ pub use full_ops::{
     fork_claimed, fork_claimed_with_token, fork_ephemeral, fork_ephemeral_with, fork_version,
     fork_version_keyed, fork_version_keyed_with, has_ephemeral_reference, place_token,
     promote_ephemeral, raise_token, refer_ephemeral, referenced_at, transfer_promotion,
-    unrefer_ephemeral, unrefer_ephemeral_tracked,
+    unrefer_ephemeral, unrefer_ephemeral_tracked, withdraw_ephemeral_reference,
 };
 
 /// Gives up on `child`, a fork being made of a version that was deleted ([`Made::Forking`]), so
