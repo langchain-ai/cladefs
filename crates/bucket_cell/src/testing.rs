@@ -1200,7 +1200,10 @@ pub async fn uncollected(bucket: &impl Bucket) -> Vec<String> {
             Kind::Reference { .. } => !retirable.contains(key) && !unnamed.contains(key),
             Kind::Evidence { .. } => !doomed.contains(key.as_str()),
             Kind::Unknown => {
-                key == layout::EVENTS || key == layout::FORMATS || probing.contains(key.as_str())
+                key == layout::EVENTS
+                    || key == layout::FORMATS
+                    || key == layout::METADATA
+                    || probing.contains(key.as_str())
             }
             _ => false,
         };

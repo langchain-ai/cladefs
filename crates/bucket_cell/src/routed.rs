@@ -544,17 +544,12 @@ impl<B: Bucket> Bucket for RoutedBucket<B> {
                 member
             }
         };
-        match member.get(layout::FORMATS).await {
-            Ok(object) => {
-                let gates = formats::Gates::decode(&object.bytes)?;
+        match crate::gates::get_once(&*member).await? {
+            Some(gates) => {
                 gates.validate()?;
                 Ok(gates.storage)
             }
-            Err(Error::NotFound) => Ok(formats::gates::OLDEST_STORAGE),
-            Err(Error::Refused(refusal)) => {
-                Err(crate::bucket::Refused::of(layout::FORMATS, refusal).into())
-            }
-            Err(err) => Err(crate::Error::Read(format!("{}: {err}", layout::FORMATS))),
+            None => Ok(formats::gates::OLDEST_STORAGE),
         }
     }
 

@@ -1,0 +1,193 @@
+{
+  "schema_version": 2,
+  "id": "2026-12-15-ordered-tmpfs",
+  "recorded_at": "2026-12-15T12:39:13Z",
+  "kind": "e2e",
+  "title": "Ordered control RPCs during a shared disk stall on tmpfs on /dev/shm",
+  "tags": [
+    "ordered",
+    "fault-injection",
+    "control"
+  ],
+  "source": {
+    "commit": "129dc3451fcc67e0daab1f266d0d35420071a3f1",
+    "branch": "t3/fix-control-rpc-latency-budget",
+    "dirty": true,
+    "board_task": 16444,
+    "baseline_id": "2026-12-15-ordered-shared-disk"
+  },
+  "environment": {
+    "host": "ubu2",
+    "arch": "x86_64",
+    "os": "Linux",
+    "kernel": "6.18.62+",
+    "cpu_model": "AMD EPYC",
+    "cpus": 4,
+    "filesystem": "tmpfs on /dev/shm",
+    "isolated_bench": false,
+    "build_config": "Bazel fastbuild"
+  },
+  "command": "hotbed board download 952af6b2b51173277dcefdb896119098 | git apply - && bazel test //crates/cladefs:latency_budget_test --test_output=all --test_env=CLADEFS_ISOLATED_NOCAPTURE=1 --test_env=RAM_FIXTURE=1",
+  "cases": [
+    {
+      "suite": "ordered-control",
+      "name": "ForkCell",
+      "parameters": {
+        "shared_disk_stall_ms": 180
+      },
+      "metrics": [
+        {
+          "name": "latency",
+          "value": 21.8,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "spacing_waits",
+          "value": 0,
+          "unit": "count",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "ordered-control",
+      "name": "ResizeCell",
+      "parameters": {
+        "shared_disk_stall_ms": 180
+      },
+      "metrics": [
+        {
+          "name": "latency",
+          "value": 8.6,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "spacing_waits",
+          "value": 0,
+          "unit": "count",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "ordered-control",
+      "name": "PlaceCell",
+      "parameters": {
+        "shared_disk_stall_ms": 180
+      },
+      "metrics": [
+        {
+          "name": "latency",
+          "value": 3.7,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "spacing_waits",
+          "value": 0,
+          "unit": "count",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "ordered-control",
+      "name": "StatCell",
+      "parameters": {
+        "shared_disk_stall_ms": 180
+      },
+      "metrics": [
+        {
+          "name": "latency",
+          "value": 8.2,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "spacing_waits",
+          "value": 0,
+          "unit": "count",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "ordered-control",
+      "name": "CreateCell",
+      "parameters": {
+        "shared_disk_stall_ms": 180
+      },
+      "metrics": [
+        {
+          "name": "latency",
+          "value": 9.1,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "spacing_waits",
+          "value": 0,
+          "unit": "count",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "ordered-control",
+      "name": "ServeMemory",
+      "parameters": {
+        "shared_disk_stall_ms": 180
+      },
+      "metrics": [
+        {
+          "name": "latency",
+          "value": 10.4,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "spacing_waits",
+          "value": 0,
+          "unit": "count",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "ordered-control",
+      "name": "DeleteCell",
+      "parameters": {
+        "shared_disk_stall_ms": 180
+      },
+      "metrics": [
+        {
+          "name": "latency",
+          "value": 4.7,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "spacing_waits",
+          "value": 0,
+          "unit": "count",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "ordered-control",
+      "name": "boot",
+      "metrics": [
+        {
+          "name": "stalled_syncs",
+          "value": 0,
+          "unit": "count",
+          "direction": "lower_is_better"
+        }
+      ]
+    }
+  ],
+  "notes": "Hotbed inject-a-180-ms-l7s3, board 17662. One boot per fixture in the same VM. The sync stall under /tmp starts just before ForkCell. This probes exposure to a fault, not steady-state performance."
+}

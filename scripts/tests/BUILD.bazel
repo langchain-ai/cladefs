@@ -51,7 +51,10 @@ _PY_TESTS = glob(
     py_test(
         name = f[:-3],
         srcs = [f],
-        data = _COMMON_DATA + ([":madsim_libraries"] if f == "test_rust_rules.py" else []),
+        data = _COMMON_DATA + {
+            "test_rust_rules.py": [":madsim_libraries"],
+            "test_hotbed_freshen.py": ["//.hotbed:freshen_scripts"],
+        }.get(f, []),
         imports = ["."],
         main = f,
         tags = ["scripts"],

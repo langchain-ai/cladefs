@@ -398,12 +398,15 @@ impl GivenUpUnborn {
     }
 
     /// Consumes the handle and returns a future resolving once the background making finishes to
-    /// `(maker_token, planned_head)` for [`bucket_cell::lifecycle::delete_as_made`].
+    /// `(maker_token, planned_head)` for [`bucket_cell::lifecycle::delete_as_made`]. Tells the
+    /// making first that its cell is being deleted, its tombstone committed: a making waiting out
+    /// its parent's take mid-way gives up at once, which it may wait out for good (board 17464).
     pub fn into_making(
         self,
     ) -> futures::future::BoxFuture<'static, (u64, bucket_cell::layout::Head)> {
         use futures::FutureExt as _;
         let unborn = self.0;
+        unborn.deleting.send_replace(true);
         let making = unborn.making.clone();
         let ended = move |made: Result<bucket_cell::head::Held, crate::upload::Failure>| {
             let token = match made {

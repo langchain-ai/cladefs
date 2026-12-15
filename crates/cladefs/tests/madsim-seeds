@@ -45,3 +45,14 @@
 110     board 17030: wal::wal_commits_survive_attrition discarded `node_local::kill` returning false when a prior failed boot's `exit_and_restart` supervisor revived the node mid-drain, then panicked in `host_fs::lose`
 119     board 17030: reopen::reopened_daemons_compute_what_live_ones_hold timed out its 1 s shadow lazy-open settle wait while `ObjectBucket::put_opts` held `states::create` under `ZOMBIE_HOLD` (8 s)
 162     board 17030: reopen::reopened_daemons_compute_what_live_ones_hold timed out its 1 s shadow lazy-open settle wait on a reopened cell under `ZOMBIE_HOLD`
+631     board 17464: a local fork's protocol gave its child up on `Raced`, its parent mid-take past a trusted read's patience (the first-state BUGGIFY hold): a fork told made of a version still named lost (collectors_killed_midway_leave_no_forks_behind)
+656     board 17464: as seed 631's, another fork of the collector family's lost so
+202612140292 board 17463: wal::wal_block_device_overwrite_coalescing_and_snapshots hung: MakeVersion, local, waited for the writer's head lock to read its versions while a state's PUT held it, retried until the black-holed bucket answered
+202612140473 board 17463: the same
+202612140582 board 17463: the same
+202612141267 board 17463: the same
+202612141655 board 17463: wal::multi_disk_degraded_boot_disk0_offline_serves_disk1_wal gave the degraded host's drainer 20 s to clear head.wal, less than its two spaced head writes and two BUGGIFY zombie holds (6.8 s, 7.1 s) took
+202612131238 board 17463: the same
+15      board 17528: a version reader's reference PUT landed but answered an error; left for the 60 s index scan, it stood over an origin a pass deleted before it landed, every pass after refusing the cell (Lost, "which ephemeral child ... lives on")
+627     board 17528: the same, a reader of version at segment 5, refused at its PUT's answer, its reference standing through the last sweeps
+202612131721 board 17528: the same, in versions_dropped_alone_refuse_late_forks (nightly 2026-12-13)

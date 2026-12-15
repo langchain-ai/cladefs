@@ -29,6 +29,24 @@ filegroup(
     visibility = ["//visibility:public"],
 )
 
+# What RewindVM exploration's guests run (tools/rewind/build_rootfs.sh): the daemon and its tools,
+# and the harness's agents, drivers, audit and S3 server. Build with --config=rewind-x86_64.
+filegroup(
+    name = "rewind_bins",
+    srcs = [
+        "//crates/bucket_cell:cladefs-gc",
+        "//crates/cladefs:cladefs-chaos-client",
+        "//crates/cladefs:cladefs-cluster-audit",
+        "//crates/cladefs:cladefs-memory-driver",
+        "//crates/cladefs:cladefs-rewind-s3",
+        "//crates/cladefs:cladefsctl",
+        "//crates/cladefs:cladefsd",
+        "//crates/sqlite_cladefs:cladefs-rewind-driver",
+    ],
+    target_compatible_with = ["@platforms//os:linux"],
+    visibility = ["//visibility:public"],
+)
+
 # macOS arm64 release binaries bundle (ad-hoc signed with Hypervisor.framework entitlement).
 filegroup(
     name = "macos_release_bins",

@@ -3,7 +3,7 @@
 \* Use of this source code is governed by a BSD-style license that can be
 \* found in the LICENSE file.
 \*
-\* Board 17409. memory_backend/handler.rs, projected onto one page of a
+\* Board 17409. memory_backend/handler/reclaim.rs, projected onto one page of a
 \* reclaim victim. A sibling can make the node a candidate even when this
 \* PTE is absent. Values 1 and 2 distinguish a write from a later overwrite.
 \* Explore two flushes, one overlapping group at a time (disjoint work

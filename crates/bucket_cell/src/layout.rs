@@ -385,10 +385,15 @@ pub const BUCKETS: &str = "buckets";
 /// ([`crate::events`]): a single protobuf object polled via `If-None-Match` by extent daemons and
 /// read by the collector. No cell's, and no candidate of any pass.
 pub const EVENTS: &str = "events";
-/// cladefs: the bucket's monotonic storage-version upgrade ratchet ([`crate::gates`], doc-28):
-/// written at format time in each bucket (`identity::format`, `identity::add`) and advanced
-/// monotonically by `cladefsctl ratchet`. No cell's, and no candidate of any pass.
+/// cladefs: the bucket's monotonic storage-version upgrade ratchet as builds before [`METADATA`]
+/// kept it ([`crate::gates`], doc-28), and, once the bucket moved to [`METADATA`], what makes those
+/// builds refuse it (format gates v2, board 17383). No cell's, and no candidate of any pass.
 pub const FORMATS: &str = "formats";
+/// cladefs: the bucket's metadata ([`crate::metadata`], board 17383): its storage-version ratchet's
+/// gates and the storage versions it holds objects of, written at format time in each bucket
+/// (`identity::format`, `identity::add`) and advanced monotonically ([`crate::gates`]). No cell's,
+/// and no candidate of any pass.
+pub const METADATA: &str = "metadata.json";
 
 /// The epoch a key names: its writer's (rule `epoch_keys`); without the rule, none, every writer's
 /// objects of one number at one key, as a test shows it needed.

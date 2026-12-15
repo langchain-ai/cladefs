@@ -110,8 +110,50 @@ fn start_vm(test_setup: TestSetup) -> anyhow::Result<()> {
         .context("setrlimit RLIMIT_NOFILE")?;
 
     let test = get_test(&test_setup.test_case)?;
-    test.start_vm(test_setup.clone()).with_context(|| format!("testcase: {test_setup:?}"))?;
-    Ok(())
+    let host_error = test_setup.tmp_dir.join(HOST_ERROR);
+    let panicked = host_error.clone();
+    let panic_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        keep_host_error(&panicked, &format!("panicked: {info}"));
+        panic_hook(info);
+    }));
+    let started = test.start_vm(test_setup.clone());
+    if let Err(err) = &started {
+        keep_host_error(&host_error, &format!("{err:#}"));
+    }
+    started.with_context(|| format!("testcase: {test_setup:?}"))
+}
+
+/// cladefs: the file of a test's directory its host side's error is kept in, should it fail
+/// (`start-vm`'s error or panic), which its verdict says: its guests' output alone, empty as the host
+/// side stopped before they said anything, says nothing of why (board 17614).
+const HOST_ERROR: &str = "host-error.txt";
+
+/// cladefs: keeps `error` in `path` ([`HOST_ERROR`]) unless an error is kept there already: the
+/// first, as a panic's on a thread of the case's comes before the error it then returns.
+fn keep_host_error(path: &Path, error: &str) {
+    let kept = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .and_then(|mut file| std::io::Write::write_all(&mut file, error.as_bytes()));
+    match kept {
+        Ok(()) => {}
+        // The first error is kept already.
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+        // Its log has it still, as the host side wrote it on standard error.
+        Err(err) => eprintln!("WARNING: keeping the host side's error in {}: {err}", path.display()),
+    }
+}
+
+/// cladefs: what a test's verdict adds of its host side's exiting `exited`, unsuccessfully: its error
+/// as it kept it in `test_dir` ([`HOST_ERROR`]), or, with none kept, as a signal killed it, how it
+/// exited.
+fn host_side_failed(test_dir: &Path, exited: std::process::ExitStatus) -> String {
+    match fs::read_to_string(test_dir.join(HOST_ERROR)) {
+        Ok(err) if !err.trim().is_empty() => format!("the test's host side failed: {}", err.trim()),
+        _ => format!("the test's host side exited with {exited}; see its log"),
+    }
 }
 
 /// Kill background processes registered for cleanup via
@@ -395,11 +437,15 @@ fn run_single_test(
         Ok(outcome) => outcome,
         Err(_) => TestOutcome::Fail("test.check() panicked".to_string()),
     };
-    // cladefs: a test whose host side failed, its error in the log, or died, fails, though its
-    // guests said what they should: start_vm's errors went unseen, as did its process's aborting.
+    // cladefs: a test whose host side failed, or died, fails, though its guests said what they
+    // should: start_vm's errors went unseen, as did its process's aborting. One failing says why
+    // its host side did too, which its guests' output, cut short, doesn't (board 17614).
     let outcome = match outcome {
         TestOutcome::Pass if !exited.success() => {
-            TestOutcome::Fail(format!("the test's host side exited with {exited}; see its log"))
+            TestOutcome::Fail(host_side_failed(&test_dir, exited))
+        }
+        TestOutcome::Fail(reason) if !exited.success() => {
+            TestOutcome::Fail(format!("{reason}\n{}", host_side_failed(&test_dir, exited)))
         }
         outcome => outcome,
     };

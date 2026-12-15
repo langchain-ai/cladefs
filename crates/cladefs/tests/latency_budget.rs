@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 //! cladefs: board 16307: the control RPCs of a VM's boot, each within its latency budget
-//! (`common/budgets.rs`: 100 ms), at the Ordered and the Fast WAL levels, against a daemon whose
+//! (`common/budgets.rs`: 100 ms), at the Ordered level, against a daemon whose
 //! file bucket spaces its writes of one key a second apart, as GCS takes them
 //! (`CLADEFS_BUCKET_REWRITE_EVERY`, through the spacing GCS buckets use). No test paid GCS's
 //! spacing before, so none found a boot's RPCs waiting it out, 6.6 s of 8.4 s on GCS (board 16305).
@@ -45,17 +45,16 @@ fn a_boots_control_rpcs_meet_their_budgets_at_ordered() {
 
 /// A boot's RPCs at `level`, each timed and judged against its budget.
 fn boot_within_budgets(level: Level) {
-    let dir = tempfile::tempdir().unwrap();
-    let (world, bucket) = match std::env::var("CLADEFS_BUDGET_BUCKET") {
+    let (dir, world, bucket) = match std::env::var("CLADEFS_BUDGET_BUCKET") {
         Ok(given) if !given.is_empty() => {
-            // Of its own, the other level's run beside it.
             let at = format!("{}/{level:?}", given.trim_end_matches('/'));
-            (World::Real, at)
+            (tempfile::tempdir().unwrap(), World::Real, at)
         }
         _ => {
+            let dir = common::daemon::budget_dir();
             let bucket = dir.path().join("bucket");
             std::fs::create_dir(&bucket).unwrap();
-            (World::Daemon, format!("file://{}", bucket.display()))
+            (dir, World::Daemon, format!("file://{}", bucket.display()))
         }
     };
     // SAFETY: nextest runs each test in a process of its own, whose other threads don't read the

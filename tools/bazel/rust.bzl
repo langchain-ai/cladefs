@@ -76,7 +76,7 @@ _FUZZ_SANCOV_FLAGS = select({
 #   - GNU ld.bfd is single-threaded and takes >60s and 2-3 GiB private RSS on large Rust links
 #     (board 16820), OOM-killing constrained hosts.
 #   - mold does not support SECTIONS linker scripts, which --config=rewind-sancov requires
-#     (tools/rewind/rewind-cov.ld: `SECTIONS { ... } INSERT AFTER .data;`).
+#     (tools/bazel/rewind-cov.ld: `SECTIONS { ... } INSERT AFTER .data;`).
 #   - lld is fast, supports both glibc and static musl cross-links (x86_64 and aarch64), supports
 #     rewind-cov.ld and SHF_COMPRESSED zlib debug info (crates/cladefs/build/release_link.rs),
 #     and ships hermetically inside @rules_rust (works on Linux x86_64/aarch64, REAPI workers,
@@ -375,6 +375,10 @@ def cladefs_rust_fuzz_test(
     merged_args = list(args) if args else []
     if "--test-threads=1" not in merged_args:
         merged_args.append("--test-threads=1")
+    # libtest loses captured stderr when BoundedAlloc aborts. Let Bazel keep
+    # the diagnostic in test.log even when the test never returns.
+    if "--nocapture" not in merged_args:
+        merged_args.append("--nocapture")
     merged_rustc_flags = (rustc_flags + _FUZZ_CFG_FLAGS) if rustc_flags != None else _FUZZ_CFG_FLAGS
     cladefs_rust_test(
         name = name,

@@ -16,7 +16,13 @@
 //!   `fxfs 66`): retired guest Fxfs on-disk format version (removed per hotbed question 673),
 //!   preserved in the frozen `format-gates` v1 text wire format so existing buckets stay readable.
 //!
-//! Wire format ([`FORMAT`], frozen at v1):
+//! Since board 17383 a bucket keeps its gates in `metadata.json` (`bucket_cell::gates`), JSON whose
+//! readers keep what they don't know, and this object is no build's to read where that is: version
+//! 2 of it says the bucket moved, with the gates it had then, so that builds before the move
+//! (which read version 1 alone) refuse the bucket by name, and one whose move was cut short before
+//! its `metadata.json` was written is read from it.
+//!
+//! Wire format ([`FORMAT`], frozen; version 1 shown, version 2 the same under `cladefs format 2`):
 //! ```text
 //! cladefs format 1
 //! storage 1
@@ -33,7 +39,11 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Frozen format family of the bucket's `formats` ratchet object.
-pub const FORMAT: Format = Format::new("format gates", 1, 1);
+pub const FORMAT: Format = Format::new("format gates", 1, 2);
+
+/// The version of [`FORMAT`] that says its bucket moved to `metadata.json` (board 17383): the
+/// gates it had then, which builds before the move refuse by name.
+pub const MOVED: u32 = 2;
 
 /// First line prefix of the `formats` ratchet object.
 const HEADER: &str = "cladefs format ";
@@ -199,7 +209,8 @@ impl Gates {
         self.ratchet(Some(CURRENT_STORAGE), Some(CURRENT_REMOVED_FXFS))
     }
 
-    /// Encodes `self` into the canonical frozen `format-gates` v1 text format.
+    /// Encodes `self` as [`FORMAT`]'s current version: version 2, the object of a bucket moved to
+    /// `metadata.json` (board 17383), which builds before the move refuse by name.
     pub fn encode(&self) -> Vec<u8> {
         let mut out = String::new();
         let _ = writeln!(out, "{HEADER}{}", FORMAT.current);
@@ -209,8 +220,14 @@ impl Gates {
     }
 
     /// Decodes untrusted bytes from a bucket's `formats` object.
-    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub fn decode(bytes: &[u8]) -> Result<Self, GateError> {
+        Ok(Self::decode_versioned(bytes)?.0)
+    }
+
+    /// [`Gates::decode`], with the version of [`FORMAT`] the object says: 1, a build's before
+    /// `metadata.json`; 2, a bucket moved to it (board 17383).
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    pub fn decode_versioned(bytes: &[u8]) -> Result<(Self, u32), GateError> {
         if bytes.len() > MAX_BYTES {
             return Err(GateError::TooLarge { len: bytes.len() });
         }
@@ -223,7 +240,7 @@ impl Gates {
             .ok_or_else(|| GateError::Corrupt(format!("bad header {first:?}")))?;
         let header_version = parse_u32(raw_version)
             .ok_or_else(|| GateError::Corrupt(format!("bad header version {raw_version:?}")))?;
-        FORMAT.check(header_version)?;
+        let version = FORMAT.check(header_version)?;
 
         let mut storage: Option<u32> = None;
         let mut removed_fxfs: Option<u32> = None;
@@ -256,7 +273,7 @@ impl Gates {
         let storage = storage.ok_or_else(|| GateError::Corrupt("missing storage".to_owned()))?;
         let removed_fxfs =
             removed_fxfs.ok_or_else(|| GateError::Corrupt("missing fxfs".to_owned()))?;
-        Ok(Self { storage, removed_fxfs })
+        Ok((Self { storage, removed_fxfs }, version))
     }
 }
 
@@ -453,7 +470,7 @@ mod tests {
         for bad in [
             &[][..],
             b"wrong header\nstorage 1\nfxfs 66\n",
-            b"cladefs format 2\nstorage 1\nfxfs 66\n",
+            b"cladefs format 3\nstorage 1\nfxfs 66\n",
             b"cladefs format 0\nstorage 1\nfxfs 66\n",
             b"cladefs format 1\nstorage 0\nfxfs 66\n",
             b"cladefs format 1\nstorage 1\n",

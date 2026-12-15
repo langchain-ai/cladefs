@@ -41,7 +41,7 @@ cross-GCC) plus `build:linux --host_linkopt=-fuse-ld=lld` for Linux exec tools/p
 takes the system's `ld.lld`: `scripts/host-packages.txt` installs it on hotbed and the test hosts,
 and in CI `.github/actions/bazel` alone does, for every Bazel job (no job lists it; board 17457). GNU
 `ld.bfd` is single-threaded and OOMs constrained hosts (2–3 GiB RSS, >60 s per large link; board
-16820), while `mold` does not support the `SECTIONS` linker script (`tools/rewind/rewind-cov.ld`)
+16820), while `mold` does not support the `SECTIONS` linker script (`tools/bazel/rewind-cov.ld`)
 needed by `--config=rewind-sancov`; `lld` is fast, uniform across every Linux target, and bundled
 hermetically with `rustc`. macOS stays on Apple `ld`.
 
@@ -75,9 +75,15 @@ The user's rule (2026-11-23, updated 2026-11-26; doc-28, board 10033): every per
 bucket format family (bucket layout, bucket events, format gates, cell directories, cell records,
 ephemeral hosts, extent frames, block devices, local WAL, all KMS backends, and Firecracker
 snapshot extent state) is pinned by its golden corpus under `formats/<family>/`, while upgrade
-gating uses a single active monotonic ratchet number stored in each bucket's `formats` object
-(`storage` for the host binary release train; the retired `fxfs` field stays frozen at `66` for
-wire compatibility with `format-gates` v1).
+gating uses a single active monotonic ratchet number stored in each bucket's metadata
+(`metadata.json`, board 17383; `storage` for the host binary release train, the retired `fxfs`
+field frozen at `66`, and `storage_versions`, every version the bucket holds objects of).
+
+- **Formats take fields they don't know, and keep them.** The user's rule (2026-12-15, board
+  17515): a newer build adds a field to a stored object without bumping its family's version; an
+  older build reads past it, and keeps it as it found it when it rewrites or copies the object
+  (`bucket_cell::metadata`'s `#[serde(flatten)] unknown`). A new format is designed so; the old
+  ones move to it under board 17515's subtasks.
 
 - **Do not discourage new storage versions when they are the best design — just ask the user for
   confirmation.** If bumping a storage version is the cleanest way to solve a problem, recommend it
@@ -90,8 +96,8 @@ wire compatibility with `format-gates` v1).
   preserved and converted on read (e.g., `From<V27> for V28`). Nothing is rewritten in place to
   convert it.
 - **New versions are not written until ungated by the home bucket's ratchet.** Each bucket stores
-  its `formats` object (`formats::Gates`: active `storage` plus the retired `removed_fxfs` field,
-  serialized as `fxfs 66` for compatibility) at format time (`format-bucket` initializes `storage`
+  its gates in `metadata.json` (`formats::Gates`: active `storage` plus the retired `removed_fxfs`
+  field, serialized as `fxfs` 66) at format time (`format-bucket` initializes `storage`
   to this build's current version; `add-bucket` copies the root bucket's gates). Host writers
   consult `formats::Ratchet` (`ratchet.storage() >= N`) only where a format actually differs
   between `N-1` and `N`; existing per-format header numbers stay private to each format's decoder.
@@ -224,9 +230,11 @@ Every tool below runs through Bazel (never raw `cargo`):
   and `host_fs::crash` power-loss recovery.
 - **Proptest & hostile bounds:** Edge-heavy (`0`, `1`, `MAX`, `MAX+1`, corrupt) fuzzing of every
   trust boundary, plus `cladefs_core::heap::Bounded` memory-budget checks.
-- **RewindVM (`--config=rewind-sancov`):** Full-VM deterministic record/replay exploration; place
-  `buggify::maybe_yield`, `buggify::probe`, and `buggify_fault!` at async/branch seams (zero-cost
-  no-ops in normal builds).
+- **RewindVM (`--config=rewind-x86_64`, `rewind-sancov-x86_64`):** Full-VM deterministic
+  record/replay exploration; place `buggify::maybe_yield`, `buggify::probe`, and `buggify_fault!`
+  at async/branch seams (zero-cost no-ops in normal builds). `tools/rewind/run_kvm_explore.sh`
+  runs it on a KVM host (hotbed schedule `rewind-explore-nightly`); its guests run
+  `//:rewind_bins`, so a change that breaks a harness binary breaks CI's build.
 - **Guest / VMM end-to-end:** Firecracker KVM tests on Linux (`test (firecracker)`), HVF/libmachine
   guest tests on macOS, and extension tests (`//crates/sqlite_cladefs_ext:...`).
 - **Nightly hunters (`nightly.yml`, `hunt.yml`):** run on GitHub's runners and as hotbed's
@@ -275,7 +283,7 @@ line of its message: the bug's task, or why it is no weaker. CI's `test-weakenin
 without one (`scripts/test-weakening.py`; `git config core.hooksPath scripts/hooks` checks at
 commit).
 
-## Agents check agents: split roles, Sashiko reviews
+## Agents check agents: split roles and hotbed reviews
 
 Models make tests and code agree by weakening the tests, and approve their own work (doc-17). So:
 
@@ -284,28 +292,18 @@ Models make tests and code agree by weakening the tests, and approve their own w
   worktree's root before anything else, and `scripts/agent-role-guard.py` (a hook in
   `.claude/settings.json`) holds it to its side: an implementer can't touch tests, specs, mutants
   or known failures, nor take an assertion out of code; a test writer can't touch code.
-- **Use Sashiko (`--project cladefs`) instead of standard hotbed reviews.** Code reviews run
-  through the vendored Sashiko submodule (`vendor/sashiko`, built via `//vendor:sashiko_opt`) with
-  cladefs's customized multi-stage profile (`--project cladefs`, configured in
-  `tools/sashiko/Settings.toml`, defaulting to `agy-cli` / `gemini-4-neon`), rather than standard
-  `hotbed review request` / `start` / `findings` / `finish` flows:
-  - Run `scripts/sashiko-review.sh` (defaults to `--cheap` single-pass exploratory analysis on
-    `origin/main..HEAD` when commits are ahead of `origin/main`, else `HEAD`); pass `--full` for
-    the full multi-stage review on load-bearing pre-merge reviews, `--base origin/main`,
-    `--commit SHA`, `--agent` (concise JSON for agents), or `--resume` (backed by the compiled-in
-    `cache` feature and `ai.response_cache` in `tools/sashiko/Settings.toml`) to continue an
-    interrupted run without re-paying completed stages.
-  - **Do not amend or squash commits between review rounds.** Commit review fixes as separate
-    commits and review only the fix-up commit (`scripts/sashiko-review.sh --commit <fix_sha>` or
-    `scripts/sashiko-review.sh <prev_sha>..HEAD`) on follow-up rounds so earlier already-reviewed
-    commits are not re-analyzed from scratch.
+- **Use standard hotbed reviews.** Follow the `hotbed-reviews` skill. Before running a reviewer,
+  pin the exact change with `hotbed review request`. Use the configured reviewer and follow
+  `prs-with-hotbed-review` if it cannot complete the review.
+  - Record `hotbed review start <id>`, `findings`, then `finish` or `fail` for each pass. The caller
+    records these for network-isolated read-only reviewers. Accept or dismiss every finding as
+    you act on it and share `hotbed review link <id>` with the user.
+  - Keep fixes in separate commits between rounds. Review only the new commits, with at most
+    four rounds in total.
   - Load-bearing changes (`virtio_extent` and the `fs/dax.c` patches, the POSIX WAL and `BlockDevice`
     journal, the extent store's and bucket's commit paths, frozen formats/ratchets, unsafe code,
-    atomics) must pass a
-    full (`--full`) Sashiko `--project cladefs` review before landing; a finding counts once its
-    reproducer is written and red.
-  - Refresh or inspect CladeFS code notes with `bazel run //vendor:sashiko_opt -- --project cladefs notes plan`
-    and `notes build`.
+    atomics) must pass review before landing. A finding counts once its reproducer is written
+    and red.
 
 ## Every bug exposes a blind spot: close it, then look around it
 

@@ -328,44 +328,33 @@ impl Vm {
         let (ended_tx, ended) = watch::channel(None);
         let reading = shared.clone();
         tokio::spawn(async move {
-            let how = {
-                let read_fut = read_events(&mut from, started_tx, &reading, console);
-                tokio::pin!(read_fut);
-                loop {
-                    tokio::select! {
-                        biased;
-                        how = &mut read_fut => break how,
-                        Some(sig) = signal_rx.recv() => {
-                            if let Some(pid) = child_pid {
-                                // SAFETY: `child` is owned exclusively by this task and has not
-                                // been reaped yet, so the kernel cannot have recycled `pid`.
-                                unsafe { libc::kill(pid, sig) };
-                            }
-                        }
-                    }
+            // Keep accepting escalation through the entire teardown. After Ended a
+            // command may still hold the writer while blocked on the helper's
+            // full socket. Only killing the helper can unblock that write.
+            let lifecycle = async {
+                let how = read_events(&mut from, started_tx, &reading, console).await;
+                reading.to.lock().await.take();
+                reading.pending.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                // Unlink the PID-scoped listener before wait can recycle the PID.
+                if let Some(guard) = cladefs_guard
+                    && let Err(e) = guard.close().await
+                {
+                    log::error!("machined: closing per-VM cladefs socket for pid {pid}: {e}");
                 }
+                (how, child.wait().await)
             };
-            reading.to.lock().await.take();
-            reading.pending.lock().unwrap_or_else(|e| e.into_inner()).clear();
-            // Stop and unlink the PID-scoped cladefsd socket BEFORE reaping `child` so the kernel
-            // cannot recycle `pid` while the listener is still open (review 593 #3787).
-            if let Some(guard) = cladefs_guard
-                && let Err(e) = guard.close().await
-            {
-                log::error!("machined: closing per-VM cladefs socket for pid {pid}: {e}");
-            }
-            let status = {
-                let wait_fut = child.wait();
-                tokio::pin!(wait_fut);
-                loop {
-                    tokio::select! {
-                        biased;
-                        status = &mut wait_fut => break status,
-                        Some(sig) = signal_rx.recv() => {
-                            if let Some(pid) = child_pid {
-                                // SAFETY: `wait_fut` is polled first (`biased`) and has not reaped
-                                // `child` yet, so the kernel cannot have recycled `pid`.
-                                unsafe { libc::kill(pid, sig) };
+            tokio::pin!(lifecycle);
+            let (how, status) = loop {
+                tokio::select! {
+                    biased;
+                    result = &mut lifecycle => break result,
+                    Some(sig) = signal_rx.recv() => {
+                        if let Some(pid) = child_pid {
+                            // SAFETY: Only lifecycle can reap this child, and it
+                            // returns in the same poll as wait, before this arm.
+                            if unsafe { libc::kill(pid, sig) } != 0 {
+                                log::warn!("machined: signal {sig} to helper {pid}: {}",
+                                    std::io::Error::last_os_error());
                             }
                         }
                     }
@@ -713,6 +702,85 @@ async fn read_events(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The helper can report its end while a command is stuck writing to it.
+    /// Exercise the child owner through waitpid, including the gap after Ended.
+    #[tokio::test]
+    async fn stop_reaps_helper_that_ends_during_a_blocked_write() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let helper = dir.path().join("helper");
+        let mut started = Vec::new();
+        let mut ended = Vec::new();
+        wire::write(&mut started, &Event { kind: Some(event::Kind::Started(Box::default())) })
+            .await
+            .unwrap();
+        wire::write(
+            &mut ended,
+            &Event {
+                kind: Some(event::Kind::Ended(wire::Ended {
+                    how: How::Poweroff.into(),
+                    ..Default::default()
+                })),
+            },
+        )
+        .await
+        .unwrap();
+        // Read just the header of the next command, then leave its payload
+        // queued. The child has a finite lifetime even if escalation fails.
+        std::fs::write(
+            &helper,
+            format!(
+                r#"#!/usr/bin/python3
+import signal, socket, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+s = socket.socket(fileno=0)
+def read(n):
+    assert len(s.recv(n, socket.MSG_WAITALL)) == n
+read(4) # empty Start
+s.sendall(bytes({started:?}))
+read(4)
+s.sendall(bytes({ended:?}))
+time.sleep(10)
+"#
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (_cancel, rx) = watch::channel(false);
+        let (vm, _) = Vm::spawn_with_grace(
+            &helper,
+            wire::Start::default(),
+            PathBuf::new(),
+            std::io::sink(),
+            rx,
+            None,
+            Duration::from_millis(100),
+            Duration::from_millis(100),
+        )
+        .await
+        .unwrap();
+        let command = vm.command(command::Kind::Snapshot(wire::SnapshotCmd {
+            snapshot_path: "x".repeat(wire::MAX_FRAME / 2),
+            ..Default::default()
+        }));
+        tokio::pin!(command);
+        tokio::select! {
+            biased;
+            result = &mut command => panic!("command completed before stop: {result:?}"),
+            () = tokio::task::yield_now() => {}
+        }
+        vm.stop();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (result, how) = tokio::join!(command, vm.wait());
+            assert!(result.is_err());
+            // EOF after stop also produces Stopped. Only the event can report Poweroff.
+            assert!(matches!(how, Ended::Poweroff));
+        })
+        .await
+        .expect("a blocked command prevented helper reap");
+    }
 
     #[tokio::test]
     async fn stalled_helper_cannot_hold_the_command_or_prevent_escalation() {

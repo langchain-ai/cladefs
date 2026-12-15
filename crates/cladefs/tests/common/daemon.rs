@@ -14,6 +14,17 @@ use std::sync::Arc;
 use tonic::Code;
 use tonic::transport::Channel;
 
+/// Keep the spaced file bucket and the daemon's disk together on Linux tmpfs (board 16444).
+/// The first fork syncs both its reader incarnation and its bucket references. Bazel's
+/// exclusive tag cannot isolate either sync from other jobs on the CI disk.
+pub fn budget_dir() -> tempfile::TempDir {
+    #[cfg(target_os = "linux")]
+    let dir = tempfile::tempdir_in("/dev/shm");
+    #[cfg(not(target_os = "linux"))]
+    let dir = tempfile::tempdir();
+    dir.expect("create the control RPC budget test directory")
+}
+
 /// A daemon serving in `dir`: its VM socket's path, and a client of its control API, which
 /// `runtime` runs.
 pub struct Daemon {

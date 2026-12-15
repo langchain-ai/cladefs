@@ -500,6 +500,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             let snap_cut1 = dir.join("hop1-cut.state");
             let v2 = fc_a.persist_memory_for_migration(&snap_cut1)?;
             ensure!(v2.version != 0 && v2.version != v1.version, "cutover v2 mismatch: {v2:?}");
+            crate::dax_oracle::assert_handed_over(&socks[0], disk_cell, "hop1-cutover")?;
             fc_a.request("PATCH", "/cladefs/rootfs", &serde_json::json!({ "state": "Released" }))?;
 
             ctrls[0]
@@ -636,6 +637,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                 v4.version != 0 && v4.version != v3.version,
                 "hop 2 cutover v4 invalid: {v4:?}"
             );
+            crate::dax_oracle::assert_handed_over(&socks[1], disk_cell, "hop2-cutover")?;
             fc_b.request("PATCH", "/cladefs/rootfs", &serde_json::json!({ "state": "Released" }))?;
             ctrls[1]
                 .call(async |c| {
@@ -777,11 +779,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
         }
 
         fn start_vm(self: Box<Self>, test_setup: TestSetup) -> anyhow::Result<()> {
-            if let Err(err) = self.run(&test_setup) {
-                eprintln!("{err:#}");
-                std::process::exit(1);
-            }
-            std::process::exit(0);
+            self.run(&test_setup)
         }
 
         fn check(self: Box<Self>, stdout: Vec<u8>, _test_setup: TestSetup) -> TestOutcome {
@@ -981,11 +979,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
         }
 
         fn start_vm(self: Box<Self>, test_setup: TestSetup) -> anyhow::Result<()> {
-            if let Err(err) = self.run(&test_setup) {
-                eprintln!("{err:#}");
-                std::process::exit(1);
-            }
-            std::process::exit(0);
+            self.run(&test_setup)
         }
 
         fn check(self: Box<Self>, stdout: Vec<u8>, _test_setup: TestSetup) -> TestOutcome {

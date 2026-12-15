@@ -98,6 +98,9 @@ struct Kept {
     /// When true, places `part-cache` on a separate local NVMe mount (`<root>/nvme-part-cache`)
     /// via `[disk].part_cache_dirs` so cross-device seeding is exercised (board 17308).
     nvme_part_cache: bool,
+    /// `[bucket].ratchet`: whether booting ratchets the buckets to this build's latest (board
+    /// 17383).
+    ratchet: cladefs_core::config::RatchetPolicy,
 }
 
 impl Kept {
@@ -114,6 +117,7 @@ impl Kept {
         wal_detach_idle_secs: None,
         drain_mode: cladefs_core::config::DrainMode::Bucket,
         nvme_part_cache: false,
+        ratchet: cladefs_core::config::RatchetPolicy::Manual,
     };
 
     /// Host-shared POSIX WAL (`Fsync::Wal`, board 16717).
@@ -148,6 +152,12 @@ impl Kept {
     /// Overrides `[daemon].drain_mode` on booted hosts (board 17273).
     const fn with_drain_mode(mut self, mode: cladefs_core::config::DrainMode) -> Self {
         self.drain_mode = mode;
+        self
+    }
+
+    /// Overrides `[bucket].ratchet` on booted hosts (board 17383).
+    const fn with_ratchet(mut self, ratchet: cladefs_core::config::RatchetPolicy) -> Self {
+        self.ratchet = ratchet;
         self
     }
 
@@ -264,6 +274,7 @@ async fn boot_at(seat: Seat, root: &Path, home: Home, kept: Kept) {
     cfg.daemon.control_socket = Some(PathBuf::from(SocketAddr::new(ip, CONTROL).to_string()));
     cfg.daemon.tenants_dir = Some(root.join("tenants"));
     cfg.daemon.drain_mode = kept.drain_mode;
+    cfg.bucket.ratchet = kept.ratchet;
     cfg.memory.bytes = Some(ByteSize(256 << 20));
     if kept.extra_rw_disks > 0 {
         for idx in 0..=kept.extra_rw_disks {
@@ -382,10 +393,12 @@ async fn boot_at(seat: Seat, root: &Path, home: Home, kept: Kept) {
         std::future::pending::<()>().await;
     }
     // Every world's buckets are this build's, made empty or given their gates first: none is
-    // pre-ratchet, whose gates a daemon pins to the oldest, refusing disk cells. A daemon booting
-    // leaves its bucket's `formats` written, before anything else of its own, and loads what it
-    // says: one that left it unwritten made the bucket pass for pre-ratchet once its first objects
-    // landed, to the hosts booting after it and to the bucket's formatting (board 16149).
+    // pre-ratchet, whose gates a daemon pins to the oldest, refusing disk cells, but one a host
+    // booting under `[bucket] ratchet = "latest"` ratchets (board 17383). A daemon booting leaves
+    // its bucket's `formats` written, before anything else of its own, and loads what it says:
+    // one that left it unwritten made the bucket pass for pre-ratchet once its first objects
+    // landed, to the hosts booting after it and to the bucket's formatting (board 16149). Another
+    // host's ratchet may have advanced it since, never lowered it (board 17383).
     let gates = daemon.host().bucket_host().ratchet().snapshot();
     let home = daemon.home_bucket().expect("a booted daemon's home bucket");
     let written = bucket_cell::gates::get(&*home.own()).await;
@@ -414,10 +427,12 @@ fn check_booted_gates(
     raced: &[Ratcheted],
 ) {
     let Some(first) = raced.first() else {
-        assert_eq!(
-            written,
-            Ok(Some(gates)),
-            "host at {ip} booted on gates {gates:?}, its bucket's `formats` being {written:?}"
+        // Another host's boot under `[bucket] ratchet = "latest"` ratchets the bucket, or spreads
+        // its gates to it, unrecorded: the host booted on what the bucket said, or older gates
+        // it said before such a ratchet, never newer (board 17383).
+        assert!(
+            matches!(written, Ok(Some(written)) if written.merge_monotonic(gates) == written),
+            "host at {ip} booted on gates {gates:?}, its bucket's gates being {written:?}"
         );
         return;
     };
@@ -486,7 +501,7 @@ async fn ratchet_live(bucket: &Arc<RoutedBucket>, storage: u32) -> formats::Gate
         ratchets.retain(|(of, _)| of.strong_count() > 0);
         ratchets.push((Arc::downgrade(bucket), Ratcheted { from, to, landed: false }));
     }
-    let (gates, _) = bucket_cell::gates::ratchet(&**bucket, Some(storage), None).await.unwrap();
+    let gates = bucket_cell::gates::ratchet(&**bucket, Some(storage), None).await.unwrap().to;
     assert_eq!(gates, to, "a live ratchet raced another of {from:?}");
     for (of, ratchet) in live_ratchets().lock().unwrap().iter_mut() {
         if std::ptr::eq(of.as_ptr(), Arc::as_ptr(bucket)) {
@@ -495,6 +510,13 @@ async fn ratchet_live(bucket: &Arc<RoutedBucket>, storage: u32) -> formats::Gate
     }
     bucket_cell::Bucket::ratchet(&**bucket).advance(gates).unwrap();
     gates
+}
+
+/// A bucket's `formats` holding `gates` as builds before the move to `metadata.json` wrote it
+/// (format gates 1): what a bucket formatted or ratcheted by such a build holds (board 17383).
+fn formats_v1(gates: formats::Gates) -> Vec<u8> {
+    format!("cladefs format 1\nstorage {}\nfxfs {}\n", gates.storage, gates.removed_fxfs)
+        .into_bytes()
 }
 
 /// Per-simulated-node `Arc<Daemon>` registry for the test harness (replaces `cladefsd`'s old
@@ -1177,6 +1199,82 @@ async fn boot_within_budgets(level: budgets::Level) {
         timings.judge(&["ServeMemory"]);
     };
     manager().spawn(booting).await.unwrap();
+}
+
+/// cladefs (board 17463): a version made of an open cell, and its versions listed, local work,
+/// answer while the bucket is down, though a change of the cell's head waits it out meanwhile,
+/// retried the whole while under the writer's lock of its head: a version shared just before the
+/// bucket went down. A version made waited for that lock to read the versions its head named, and
+/// hung for as long as the bucket was down (`wal_block_device_overwrite_coalescing_and_snapshots`,
+/// behind a state's PUT, its bucket healed only once the version was made).
+#[madsim::test]
+async fn versions_answer_while_a_head_change_waits_out_the_bucket() {
+    use bucket_cell::faults::Odds;
+    use cladefs::cladefsd::control::proto::{ListVersionsRequest, ShareVersionRequest};
+    // Far more than local work takes, far less than the bucket is down for.
+    const LOCAL: Duration = Duration::from_secs(5);
+    let (bucket, faults) = world();
+    faults.set(Odds::NONE);
+    let (nodes, _roots) = hosts(1, &bucket);
+    let _ended = Ended(vec![nodes[0].id()]);
+    let mgr = manager();
+    let (ready_tx, ready_rx) = futures::channel::oneshot::channel::<(u64, u64)>();
+    let (go_tx, go_rx) = futures::channel::oneshot::channel::<()>();
+    let (made_tx, made_rx) = futures::channel::oneshot::channel();
+    // A guest holds the cell open throughout, as a VM does: a version of it made and uploaded, then,
+    // the bucket down, another made.
+    let _guest = nodes[0].spawn(async move {
+        let guest = guest().await;
+        let cell = guest.open_new(0, 64 << 20).await.unwrap();
+        guest.write(cladefs::ExtentId { cell, sequence: 1 }, 0, &block_of(17463, 1)).await.unwrap();
+        guest.commit(cladefs::Commit::Uploaded).await.unwrap();
+        let named = guest.make_version().await.unwrap();
+        guest.commit(cladefs::Commit::Uploaded).await.unwrap();
+        ready_tx.send((cell, named)).unwrap();
+        go_rx.await.unwrap();
+        guest.write(cladefs::ExtentId { cell, sequence: 2 }, 0, &block_of(17463, 2)).await.unwrap();
+        guest.commit(cladefs::Commit::Ordered).await.unwrap();
+        let made = madsim::time::timeout(LOCAL, guest.make_version()).await;
+        made_tx.send(made.map(Result::unwrap)).unwrap();
+        std::future::pending::<()>().await;
+    });
+    let (cell, named) = ready_rx.await.unwrap();
+
+    faults.set(Odds { fail_before: 1.0, ..Odds::NONE });
+    // The head changed to share the version named, which waits until the bucket heals.
+    let sharing = mgr.spawn(async move {
+        let sharing = ShareVersionRequest { tenant: 0, cell, version: named, shared: true };
+        connect(1).await.share_version(sharing).await
+    });
+    madsim::time::sleep(Duration::from_secs(1)).await;
+    go_tx.send(()).unwrap();
+    let made = made_rx.await.unwrap().expect("a version made while the bucket is down answers");
+    let listed = mgr
+        .spawn(async move {
+            let listing = ListVersionsRequest { tenant: 0, cell };
+            madsim::time::timeout(LOCAL, connect(1).await.list_versions(listing)).await
+        })
+        .await
+        .unwrap()
+        .expect("a cell's versions listed while the bucket is down answer")
+        .unwrap()
+        .into_inner()
+        .versions;
+    let ids: Vec<_> = listed.iter().map(|version| (version.id, version.uploaded)).collect();
+    assert_eq!(ids, [(named, true), (made, false)], "the versions listed: {listed:?}");
+
+    // Healed, the version shared, and the one made named.
+    faults.set(Odds::NONE);
+    sharing.await.unwrap().unwrap();
+    mgr.spawn(async move {
+        connect(1).await.sync_cell(SyncCellRequest { tenant: 0, cell }).await.unwrap();
+        let listing = ListVersionsRequest { tenant: 0, cell };
+        let listed = connect(1).await.list_versions(listing).await.unwrap().into_inner().versions;
+        let ids: Vec<_> = listed.iter().map(|v| (v.id, v.uploaded, v.shared)).collect();
+        assert_eq!(ids, [(named, true, true), (made, true, false)], "healed: {listed:?}");
+    })
+    .await
+    .unwrap();
 }
 
 /// TASK-685.6: a simulated guest of host 1's writes a block and commits it, uploaded; once it is
@@ -4215,7 +4313,9 @@ async fn read_only_sqlite_pins_gc_crash_and_fault_recovery() {
         }
     }
 
-    bucket_cell::buggify::disable();
+    // BUGGIFY on, as `world_of_objects` enables it (a `buggify::disable()` before it, here until
+    // board 17464, did nothing): the writer's checkpoints, holds and early uploads race the
+    // readers' pins and the collector's passes. The bucket's faults off, but where set below.
     let (bucket, faults, objects) = world_of_objects();
     faults.set(bucket_cell::faults::Odds::NONE);
     let (nodes, _roots) = hosts(3, &bucket);
@@ -4293,13 +4393,28 @@ async fn read_only_sqlite_pins_gc_crash_and_fault_recovery() {
         .await
         .unwrap();
 
-    // Head is completely untouched; two ReaderPins exist in the bucket.
+    // The readers wrote nothing of the head: its record is the same object, of the same taking.
+    // Its newest state, if any, is the writer's, which may have gone on since (board 17464): a
+    // cell made new opens with nothing to carry, writing no state until one is due, and with
+    // BUGGIFY on its uploader begins a checkpoint after any acknowledged segment, whose state
+    // lands after `SyncCell` returned. Two ReaderPins exist in the bucket.
     let head_after = bucket_cell::head::read(&gc_bucket, cell).await.unwrap();
     assert_eq!(head_before.version(), head_after.version());
-    assert!(bucket_cell::head::unchanged(
-        head_before.head().unwrap().as_ref(),
-        head_after.head().unwrap().as_ref()
-    ));
+    let (before, after) =
+        (head_before.head().unwrap().unwrap(), head_after.head().unwrap().unwrap());
+    let taking = |head: &bucket_cell::layout::Head| {
+        (head.epoch, head.holder, head.shredded, head.paths, head.origin_paths, head.legacy.clone())
+    };
+    assert!(taking(&before) == taking(&after), "the readers' opens changed the head's taking");
+    // None, or its writer's: of the epoch its taking claimed.
+    let writers =
+        |head: &bucket_cell::layout::Head| head.state.is_none_or(|(epoch, _)| epoch == head.epoch);
+    assert!(
+        writers(&before) && writers(&after) && after.state >= before.state,
+        "the head's newest state is its writer's, gone on at most: {:?}, then {:?}",
+        before.state,
+        after.state
+    );
     async fn list_pins(b: &AheadBucket, cell: cladefs::CellId) -> Vec<bucket_cell::bucket::Meta> {
         b.list(&cell.prefix())
             .await

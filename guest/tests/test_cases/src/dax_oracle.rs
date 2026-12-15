@@ -110,6 +110,22 @@ pub fn assert_clean_disk_dax(
     Ok(())
 }
 
+/// The barrier of a live migration's hand-over: the source VM paused, its `for_migration` snapshot
+/// taken, and its disk's cell not yet released. Every private page of `cell`'s window then matches
+/// what the cell committed, which is what the destination will serve. The window is the source
+/// VM's still, and held there (paused; releasing a pmem window's cell unmaps none of it), so it is
+/// sound to check, where a detach's is not (board 17613). Only where the oracle runs (Linux).
+pub fn assert_handed_over(
+    cladefsd: &Path,
+    cell: cladefs::CellId,
+    label: &str,
+) -> anyhow::Result<()> {
+    if !cfg!(target_os = "linux") {
+        return Ok(());
+    }
+    assert_clean_disk_dax(cladefsd, cell, label)
+}
+
 /// Binds a host-side vsock listener path `<uds>_<port>` for DAX oracle barriers.
 pub fn bind_oracle_listener(
     tag: &str,

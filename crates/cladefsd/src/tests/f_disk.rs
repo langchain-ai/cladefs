@@ -31,6 +31,9 @@ const SIZE: usize = SLOTS * SLOT;
 struct Window {
     base: usize,
     lazy: AtomicUsize,
+    /// How many times the daemon let go of the whole window (`Entry::None` over all of it), as
+    /// a detach ends: the sign one has.
+    released: AtomicUsize,
 }
 
 impl Drop for Window {
@@ -108,6 +111,8 @@ impl Window {
             if matches!(entry, Entry::Lazy { .. }) {
                 self.lazy.fetch_add(len, Ordering::Relaxed);
             }
+        } else if matches!(entry, Entry::None { .. }) && offset == 0 && len == SIZE {
+            self.released.fetch_add(1, Ordering::Release);
         }
     }
 
@@ -207,6 +212,7 @@ impl Disk {
         let window = Arc::new(Window {
             base: super::memory(SIZE / super::page_size() as usize).as_ptr() as usize,
             lazy: AtomicUsize::new(0),
+            released: AtomicUsize::new(0),
         });
         let mapper = window.clone();
         let stream = socket.try_clone().unwrap();
@@ -283,4 +289,41 @@ impl Disk {
         self.maps.join().unwrap();
         self.backend.join().unwrap().unwrap();
     }
+}
+
+/// Board 17613: a VM process that hangs up its disk's cell as it exits lets go of its window, which
+/// is then its own: its VMM unmaps or reuses it, unordered with the daemon's detach, and what it
+/// stored there but never committed is its own to lose. The detach judges none of it: nothing it
+/// logs calls the window's pages untracked mutations or a failed verification, as the KASAN
+/// nightly's "reading live DAX window: Bad address" did when a verify on detach raced an exiting
+/// VMM. Its stores uncommitted make any verify of them at the detach say so, every time, with no
+/// race to win.
+#[test]
+fn a_window_let_go_is_not_judged() {
+    let log = crate::logging::capture();
+    super::host();
+    let dir = tempfile::tempdir().unwrap();
+    let mut disk = Disk::new(dir.path(), 64 << 20);
+    disk.write(0, 1);
+    disk.ordered(0).unwrap();
+    // Stored, never committed: the guest's to lose as its VM goes.
+    disk.write(1, 2);
+    let released = disk.window.released.load(Ordering::Acquire);
+    disk.attached.close();
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while disk.window.released.load(Ordering::Acquire) == released {
+        assert!(std::time::Instant::now() < deadline, "the daemon never detached the disk");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let judged: Vec<String> = log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|line| line.contains("UNTRACKED DAX MUTATION") || line.contains("DAX VERIFY ERROR"))
+        .cloned()
+        .collect();
+    assert!(judged.is_empty(), "a window its VM let go of was judged: {judged:#?}");
+    disk.socket.shutdown(std::net::Shutdown::Both).unwrap();
+    disk.maps.join().unwrap();
+    disk.backend.join().unwrap().unwrap();
 }

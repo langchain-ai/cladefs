@@ -618,8 +618,9 @@ impl Default for Options {
             upload_closed: true,
             // Board 17329: do not stall `Fsync::Ordered` guest `fsync`s behind an arbitrary
             // commit-count or 1 GiB S3 backlog cap while the local disk has headroom; `within_lag`
-            // governs backpressure by `HostDisk::under_pressure()` (and still honors any explicit
-            // finite `max_lag` / `max_lag_bytes` override set by callers/tests).
+            // governs backpressure by the cell's share of a disk under pressure (board 17374,
+            // `Shared::pressed`), and still honors any explicit finite `max_lag` /
+            // `max_lag_bytes` override set by callers/tests.
             max_lag: u64::MAX,
             max_lag_bytes: u64::MAX,
             cache: None,
@@ -1947,14 +1948,23 @@ impl VersionSource {
 /// cladefs: what a commit stalled behind object storage waits for, said as it stalls: the bytes not
 /// uploaded, and of them those past the lag bound, which a stall over the bound waits on alone,
 /// the commits not uploaded and the oldest's age, which a slow upload shows (TASK-92.52).
-fn stalled(pending: u64, max: u64, commits: u64, oldest: Option<Duration>) -> String {
+fn stalled(
+    pending: u64,
+    max: u64,
+    pressed: bool,
+    commits: u64,
+    oldest: Option<Duration>,
+) -> String {
     let oldest = oldest.map_or("none seen yet".to_owned(), |age| {
         format!("the oldest seen {} ms ago", age.as_millis())
     });
+    let bound = match pressed {
+        true => "past its share of a disk under pressure".to_owned(),
+        false => format!("{} past the lag bound of {max}", pending.saturating_sub(max)),
+    };
     format!(
-        "cladefs: commits wait for object storage: {pending} bytes not uploaded, {} past the lag \
-         bound of {max}; {commits} commits not uploaded, {oldest}",
-        pending.saturating_sub(max)
+        "cladefs: commits wait for object storage: {pending} bytes not uploaded, {bound}; \
+         {commits} commits not uploaded, {oldest}"
     )
 }
 
@@ -2304,7 +2314,7 @@ impl<D: Dir> Uploader<D> {
             Ok(None) => return Err((Failure::msg("no writer: no versions"), scratch)),
             Err(err) => return Err((err, scratch)),
         };
-        let Some(named) = writer.versions().await.into_iter().find(|v| v.id == version) else {
+        let Some(named) = writer.versions().into_iter().find(|v| v.id == version) else {
             return Err((Failure::VersionDropped, scratch));
         };
         let origin = Origin { parent: cell, at: named.at, epoch: named.epoch };
@@ -2375,7 +2385,6 @@ impl<D: Dir> Uploader<D> {
             .ok_or_else(|| Failure::msg("no writer: no versions"))?;
         let named = writer
             .versions()
-            .await
             .into_iter()
             .find(|v| v.id == version)
             .ok_or(Failure::VersionDropped)?;
@@ -2473,12 +2482,13 @@ impl<D: Dir> Uploader<D> {
     /// cladefs: the cell's versions (doc-18, TASK-476): those its cell's head names, uploaded,
     /// as its writer last swapped it, oldest first; then those its commits cut that the head names
     /// not yet, local, each by its commit's number, which [`Remote::uploaded`] waits for. None of a
-    /// version's or a cell at a version, which has no writer.
-    pub async fn versions(&self) -> Versions {
+    /// version's or a cell at a version, which has no writer. Never waits: neither for the bucket
+    /// nor for a change of the head under way (board 17463).
+    pub fn versions(&self) -> Versions {
         loop {
             let before = self.shared.head_acknowledged();
             let uploaded = match self.shared.writer() {
-                Some(writer) => writer.versions().await,
+                Some(writer) => writer.versions(),
                 None => Vec::new(),
             };
             // Sample local cuts BEFORE the final watermark check so a concurrent reader cannot
@@ -2492,10 +2502,10 @@ impl<D: Dir> Uploader<D> {
         }
     }
 
-    /// cladefs: [`Uploader::versions`], unless its writer's head is busy this instant: what a test
-    /// reads without awaiting, its daemon's state taken at one instant (board 15001). Returns
-    /// `(versions, settled)` where `settled` is `false` while lazy open is still settling
-    /// (review 1031 #5659).
+    /// cladefs: [`Uploader::versions`], unless its writer's head is changing this instant or its
+    /// acknowledgements moved on while read: what a test reads without awaiting, its daemon's
+    /// state taken at one instant (board 15001). Returns `(versions, settled)` where `settled` is
+    /// `false` while lazy open is still settling (review 1031 #5659).
     #[cfg(madsim)]
     pub fn try_versions(&self) -> Option<(Versions, bool)> {
         let before = self.shared.head_acknowledged();
@@ -2706,8 +2716,7 @@ impl<D: Dir> Uploader<D> {
             .born_writer()
             .await?
             .ok_or_else(|| Failure::msg("no writer: no versions"))?;
-        let named: BTreeSet<u64> =
-            writer.versions().await.iter().map(|version| version.id).collect();
+        let named: BTreeSet<u64> = writer.versions().iter().map(|version| version.id).collect();
         let local = (self.cell().local_versions(self.shared.head_acknowledged()).into_iter())
             .filter(|(_, cut)| ids.contains(&cut.id))
             .map(|(commit, _)| commit)
@@ -2934,7 +2943,7 @@ impl<D: Dir, B: bucket_cell::Bucket> bucket_cell::host_disk::Urge for Shared<D, 
         self.wake.notify_one();
     }
 
-    fn relieved(&self) {
+    fn reweighed(&self) {
         self.changed.notify(usize::MAX);
     }
 }
@@ -3244,7 +3253,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             // A clock gone back: no age to say.
             let oldest = progress.seen.front().and_then(|(_, seen)| seen.elapsed().ok());
             let max = self.options.max_lag_bytes;
-            log::warn!("{}", stalled(pending, max, commits, oldest));
+            log::warn!("{}", stalled(pending, max, self.pressed(), commits, oldest));
         }
         drop(progress);
         self.wake.notify_one();
@@ -3284,13 +3293,11 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     ///
     /// Both `Fsync::Wal` (board 17272) and default `Fsync::Ordered` (board 17329, where
     /// `Options::default()` leaves `max_lag` and `max_lag_bytes` unbounded) govern upload-backlog
-    /// backpressure by actual local disk headroom (`HostDisk::under_pressure()`), stalling only
-    /// when the local disk is under pressure while un-uploaded local segments remain (or when a
-    /// non-WAL caller explicitly configures finite `max_lag` / `max_lag_bytes`).
+    /// backpressure by actual local disk headroom, stalling only while un-uploaded local segments
+    /// remain and the cell is past its fair share of a disk under pressure ([`Shared::pressed`]),
+    /// or when a non-WAL caller explicitly configures finite `max_lag` / `max_lag_bytes`.
     fn within_lag(&self, acknowledged: u64, epoch: u64) -> Result<bool, Failure> {
-        let pressured =
-            crate::dir::Dir::disk(self.cell().dir()).is_some_and(|disk| disk.under_pressure());
-        if pressured {
+        if self.pressed() {
             let local_last = self
                 .cell()
                 .last_commit()
@@ -3304,6 +3311,19 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         }
         let max_bytes = self.options.max_lag_bytes;
         Ok(acknowledged >= epoch && self.cell().wal_bytes()? <= max_bytes)
+    }
+
+    /// Whether its cell's disk is under pressure and the cell past its fair share of it
+    /// ([`crate::footprint::Footprint::over_share`], board 17374): what has its commits wait for
+    /// its uploads. One disk's pressure is every cell's on it, the noisy tenant's backlog that
+    /// caused it and its neighbours' alike; a tenant's share is its own, so that the tenant
+    /// filling the disk waits, and a tenant within its share commits on. A directory no footprint
+    /// counts has no share: its cell waits on its disk's pressure alone.
+    fn pressed(&self) -> bool {
+        let dir = self.cell().dir();
+        let Some(disk) = crate::dir::Dir::disk(dir) else { return false };
+        disk.under_pressure()
+            && crate::dir::Dir::footprint(dir).is_none_or(|footprint| footprint.over_share())
     }
 
     /// cladefs: what `waiting` finds in `progress`: done, or failed, or, if nothing yet, `None`
@@ -3816,7 +3836,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                         // in flight during a periodic checkpoint, or past a failed one; versions,
                         // named in the head, also those persisted across an unclean stop.
                         let uncheckpointed = acknowledged_segments.saturating_sub(checkpointed);
-                        let head = writer.head().await;
+                        let head = writer.head();
                         let checkpoint_at = head.checkpoint.map(|(at, _)| at);
                         let uncovered = |segment: u64| checkpoint_at.is_none_or(|at| segment > at);
                         let no_checkpoint_yet = checkpoint_at.is_none();
@@ -4827,6 +4847,8 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             published,
             confirmed_token,
             raiser,
+            // A cell of its own, made of no parent: nothing of its making waits on another's take.
+            deleting: tokio::sync::watch::channel(false).0,
         };
         let (unborn, begin) = self.plan_unborn(planned, making.boxed());
         self.open_unborn(recovering, options, storage, &unborn, placement).await?;
@@ -4910,6 +4932,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         let token = Arc::new(std::sync::atomic::AtomicU64::new(placement));
         let published = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let confirmed_token = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (deleting, deleted) = tokio::sync::watch::channel(false);
         let making = {
             let parent_hold = parent_hold.clone();
             let (bucket, head, token, published, confirmed_token) = (
@@ -4943,6 +4966,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     parents,
                     hint,
                     Some((&published, &token)),
+                    Some(deleted),
                 )
                 .await;
                 // Once `fork_claimed_with_token` returns (whether `Ok` or `Err`), the child no
@@ -5035,6 +5059,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             published,
             confirmed_token,
             raiser,
+            deleting,
         };
         let (unborn, begin) = self.plan_unborn(planned, making.boxed());
         self.open_unborn(recovering, options, storage, &unborn, placement).await?;
@@ -5302,7 +5327,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         // recovery so routed member cells respect their member bucket's ratchet (board 15225).
         recovering.with_bucket_storage(writer.storage());
 
-        let head_now = writer.head().await;
+        let head_now = writer.head();
         let head_level = head_now.level;
         let head_wal = writer.wal();
         let is_wal = self.options.fsync == bucket_cell::layout::Fsync::Wal

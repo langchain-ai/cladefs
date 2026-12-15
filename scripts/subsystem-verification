@@ -25,12 +25,15 @@ e2e //crates/cladefs:cli_refusals_test cladefs/tests/cli_refusals.rs malformed_a
   bin/cladefs-gc-fill.rs
 e2e //crates/bucket_cell:gc_explain_test bucket_cell/tests/gc_explain.rs cli_never_probes_or_publishes_partial_savings
   bin/cladefs-gc.rs
+hostile //crates/bucket_cell:bucket_cell_test bucket_cell/src/metadata.rs what_means_nothing_is_refused
+  metadata.rs
 
 crate cladefs production
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_hosts_and_one_takes_the_others_cell
   lib.rs
 e2e //crates/cladefs:cli_refusals_test cladefs/tests/cli_refusals.rs malformed_arguments_are_rejected_before_startup
-  bin/cladefs-gets.rs
+  bin/cladefs-chaos-client.rs bin/cladefs-cluster-audit.rs bin/cladefs-gets.rs
+  bin/cladefs-memory-driver.rs bin/cladefs-rewind-s3.rs
 e2e //crates/cladefs:cladefsctl_test cladefs/tests/cladefsctl.rs copies_are_dropped_through_the_daemon
   bin/cladefsctl.rs bin/cladefsd.rs
 
@@ -114,9 +117,15 @@ e2e //crates/cladefsd:cladefsd_test cladefsd/src/tests.rs named_reader_survives_
 e2e //crates/cladefsd:version_exports_test cladefsd/src/tests/guest_exports.rs tests::guest_exports::read_after_drop
   tests/guest_exports.rs
 hostile //crates/cladefsd:cladefsd_test cladefsd/src/tests/hostile.rs a_compromised_vm_process_harms_no_tenant_beside_it
-  memory_backend.rs memory_backend/handler.rs memory_backend/pagemap.rs
-  memory_backend/peer.rs memory_backend/uffd.rs memory_backend/window.rs server.rs
-  server/stream.rs
+  memory_backend.rs memory_backend/handler.rs memory_backend/handler/cold.rs
+  memory_backend/handler/commit_queue.rs memory_backend/handler/commit_worker.rs
+  memory_backend/handler/diff.rs memory_backend/handler/disk.rs memory_backend/handler/faults.rs
+  memory_backend/handler/flush.rs memory_backend/handler/live.rs
+  memory_backend/handler/lookahead.rs memory_backend/handler/persist.rs
+  memory_backend/handler/ranges.rs memory_backend/handler/reclaim.rs
+  memory_backend/handler/verify.rs memory_backend/handler/vq_decode.rs
+  memory_backend/handler/vq_worker.rs memory_backend/pagemap.rs memory_backend/peer.rs
+  memory_backend/uffd.rs memory_backend/window.rs server.rs server/stream.rs
 hostile //crates/cladefsd:cladefsd_test cladefsd/src/memory_backend/handler_tests.rs vq_commit_decoders_reject_hostile_chains_and_overflows
   memory_backend/handler_tests.rs
 hostile //crates/cladefsd:cladefsd_test cladefsd/src/memory_backend/handler_tests.rs remap_checks_every_run_in_queued_and_staged_batches
@@ -247,6 +256,8 @@ madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_
 crate sqlite_cladefs production
 e2e //crates/sqlite_cladefs:sqlite_test sqlite_cladefs/tests/sqlite.rs a_crash_leaves_the_transactions_committed
   daemon.rs database.rs extension.rs lib.rs locks.rs vfs.rs
+e2e //crates/cladefs:cli_refusals_test cladefs/tests/cli_refusals.rs malformed_arguments_are_rejected_before_startup
+  bin/cladefs-rewind-driver.rs
 
 crate sqlite_cladefs_ext production
 e2e //crates/sqlite_cladefs_ext:extension_test sqlite_cladefs_ext/tests/extension.rs a_programs_sqlite_opens_cells_of_the_running_daemon_through_the_extension

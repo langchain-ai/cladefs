@@ -19,9 +19,11 @@ repository root.
    - **Linux direct queue.** Firecracker's
      [extent adapter](../vendor/firecracker/src/vmm/src/devices/virtio/extent/device.rs)
      connects the optional `F_COMMIT_VQ` queue to the daemon. Start at `run_commit_vq_worker`
-     in [memory_backend/handler.rs](../crates/cladefsd/src/memory_backend/handler.rs).
-     `commit_disk_at` handles commits that need the main memory backend, including requests
-     from the stream. Look for `disk_commit_can_async` and `waits_for_wal` at the reply boundary.
+     in [memory_backend/handler/vq_worker.rs](../crates/cladefsd/src/memory_backend/handler/vq_worker.rs),
+     which decodes the guest's chains in
+     [vq_decode.rs](../crates/cladefsd/src/memory_backend/handler/vq_decode.rs).
+     `commit_disk_at` in [disk.rs](../crates/cladefsd/src/memory_backend/handler/disk.rs)
+     handles commits that need the main memory backend, including requests from the stream. Look for `disk_commit_can_async` and `waits_for_wal` at the reply boundary.
    - **Vsock stream.** [interpret.rs](../crates/cladefs_core/src/extent_requests/interpret.rs)
      decodes `COMMIT_DIRTY` and validates its flags and ranges. In
      [server/stream.rs](../crates/cladefsd/src/server/stream.rs), `commit_dirty` dispatches to
