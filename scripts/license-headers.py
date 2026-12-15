@@ -79,6 +79,7 @@ DUAL = (
     "guest/sim/",
     "crates/fxfs-sim-diff/shim/",
     "gpl/patches/",
+    "gpl/tests/",
     "gpl/cladefs_unkernel_dax/",
 )
 

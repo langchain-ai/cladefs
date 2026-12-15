@@ -119,7 +119,7 @@ PATTERNS = {
         rf"^(guest/|scripts/cocci|scripts/tests/test_cocci_guest\.py$|{CI_SELF})"
     ),
     "scripts": re.compile(
-        r"^(scripts/|crates/.*/mutants|vendor/firecracker\.lock$|"
+        r"^(scripts/|gpl/|crates/.*/mutants|vendor/firecracker\.lock$|"
         rf"tools/bazel/(run_py_with_rust\.sh|run_tla\.sh)$|{CI_SELF})"
     ),
     "firecracker_lock": re.compile(
