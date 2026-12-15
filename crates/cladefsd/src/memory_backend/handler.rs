@@ -2501,13 +2501,46 @@ impl PausedBackend {
     }
 }
 
-/// The live memory cell handles owned by [`Vm`]. Field declaration order is load-bearing:
-/// `blocks` (which holds `OpenCellDevice` -> `Arc<OpenCell>` + `Arc<EmbeddedCell>`) drops first,
-/// then `cell`, then `embedded` (which triggers `EmbeddedCell::drop` and releases `daemon.table`).
-struct MemoryHandle {
-    blocks: Arc<BlockDevice>,
-    cell: Arc<OpenCell>,
-    embedded: Arc<EmbeddedCell>,
+use memory_handle::MemoryHandle;
+
+mod memory_handle {
+    use super::{Arc, BlockDevice, EmbeddedCell, OpenCell, Peer};
+
+    /// The live memory cell handles owned by [`super::Vm`]. Field declaration order is
+    /// load-bearing: `blocks` (which holds `OpenCellDevice` -> `Arc<OpenCell>` +
+    /// `Arc<EmbeddedCell>`) drops first, then `cell`, then `embedded` (which triggers
+    /// `EmbeddedCell::drop` and releases `daemon.table`).
+    ///
+    /// Made only by [`MemoryHandle::served`] (its private field), so that no memory cell the
+    /// backend holds is left unbound from its VM process (board 17483).
+    pub(super) struct MemoryHandle {
+        pub(super) blocks: Arc<BlockDevice>,
+        pub(super) cell: Arc<OpenCell>,
+        pub(super) embedded: Arc<EmbeddedCell>,
+        _served: (),
+    }
+
+    impl MemoryHandle {
+        /// The handles of `embedded`, the memory cell its VM process `peer` is served from: which
+        /// is going once `peer` is gone ([`EmbeddedCell::serve_to`], board 17483), so that a
+        /// control call made as the VM process is killed waits for this backend to let the cell
+        /// go rather than being refused `EBUSY` before it has seen so.
+        pub(super) fn served(
+            blocks: Arc<BlockDevice>,
+            cell: Arc<OpenCell>,
+            embedded: Arc<EmbeddedCell>,
+            peer: &Peer,
+        ) -> Self {
+            embedded.serve_to(Arc::new(peer.clone()));
+            Self { blocks, cell, embedded, _served: () }
+        }
+    }
+}
+
+impl crate::embedded::ServedTo for Peer {
+    fn gone(&self) -> bool {
+        Peer::gone(self)
+    }
 }
 
 /// Kind of asynchronous cold UFFD work running off the `Vm::run` thread (board 15558, review 380).
@@ -2957,7 +2990,7 @@ impl Vm {
             tenant,
             _live_guard: None,
             swaps,
-            memory: Some(MemoryHandle { blocks, cell, embedded }),
+            memory: Some(MemoryHandle::served(blocks, cell, embedded, &peer)),
             writer: writer.clone(),
             filling,
             regions: regions.into_iter().map(Region::new).collect(),
@@ -7972,7 +8005,7 @@ impl Vm {
         let swap_hold = self.cell().hold_for_swap(&placed);
         // Drop `blocks` and `cell` first while keeping `embedded` alive so we hand its `CellTable`
         // `Hold` directly to `PromoteEphemeralCell` with zero ownership gap (review 541 #3502).
-        let MemoryHandle { blocks, cell, embedded } =
+        let MemoryHandle { blocks, cell, embedded, .. } =
             self.memory.take().expect("memory cell attached");
         drop(blocks);
         drop(cell);
@@ -7997,7 +8030,7 @@ impl Vm {
             // and keep the VM running without parking (review 541 #3503, review 550 #3556).
             let cell = embedded.open_cell().clone();
             let blocks = open_blocks(&embedded)?;
-            self.memory = Some(MemoryHandle { blocks, cell, embedded });
+            self.memory = Some(MemoryHandle::served(blocks, cell, embedded, &self.peer));
             drop(swap_hold);
             return Ok(());
         }
@@ -8022,7 +8055,7 @@ impl Vm {
                 return Err(err);
             }
         };
-        self.memory = Some(MemoryHandle { blocks, cell, embedded });
+        self.memory = Some(MemoryHandle::served(blocks, cell, embedded, &self.peer));
         let rebound = self.rebind_memory_extents(&placed);
         drop(swap_hold);
         // A closed channel means the receiver has gone.

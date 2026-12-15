@@ -3218,6 +3218,15 @@ impl Cache {
         self.shards.iter().map(Shard::bytes).sum()
     }
 
+    /// cladefs: the bytes it wrote to its disks since it opened, all shards' files together: each
+    /// object's tail and parts it keeps, whether a fetch read them or an upload seeded them
+    /// ([`Cache::keep_framed_object`]), in the blocks the disk takes of each write
+    /// ([`crate::direct::written`]). What the extent daemon's stats say of its cache, which
+    /// `scripts/budgets.py` allows its kernel to have written for it (board 17485).
+    pub fn written(&self) -> u64 {
+        self.shards.iter().map(|shard| shard.files.written.load(Ordering::Relaxed)).sum()
+    }
+
     /// cladefs: what each shard keeps that an opening of its directory finds again (board 15001):
     /// `None` for a shard that booted offline and has not initialized yet, else its objects' keys
     /// with the parts of each it keeps (`TAIL` among them) and each part's byte range in its file;
@@ -3385,6 +3394,8 @@ struct Files {
     /// acquire `Shard::kept`, `Files::parent_dirs`, `Files::disk`, or `Cache::marker_locks` while
     /// held.
     io_locks: Box<[AsyncRwLock<()>; FILE_IO_LOCK_STRIPES]>,
+    /// cladefs: the bytes it wrote to its files, as the disk takes them ([`Cache::written`]).
+    written: AtomicU64,
 }
 
 impl Files {
@@ -3396,6 +3407,7 @@ impl Files {
             dir,
             parent_dirs: AsyncMutex::new(()),
             io_locks: new_file_io_locks(),
+            written: AtomicU64::new(0),
         })
     }
 
@@ -3406,6 +3418,7 @@ impl Files {
             dir,
             parent_dirs: AsyncMutex::new(()),
             io_locks: new_file_io_locks(),
+            written: AtomicU64::new(0),
         }
     }
 
@@ -3594,6 +3607,7 @@ impl Files {
             let from = (piece.start - offset) as usize..(piece.end - offset) as usize;
             let mut tail = crate::direct::Tail::default();
             crate::direct::aio::write_at(&file, &mut tail, &bytes[from], piece.start).await?;
+            self.written.fetch_add(crate::direct::written(&piece), Ordering::Relaxed);
         }
         Ok(())
     }

@@ -23,6 +23,11 @@
 //! It is work a drain waits for, as a connection is (`drain`): its holder lets it go, closing its
 //! database, for the daemon to drain; and a daemon draining opens none (`EBUSY`).
 //!
+//! One a VM process is served from, its memory backend's (`crate::memory_backend`), is going once
+//! that process is gone ([`EmbeddedCell::serve_to`]), as a connection is once its VM process hangs
+//! up: what asks for its cell then waits for the backend to let it go, rather than being refused
+//! `EBUSY` for a writer whose VM process the daemon has yet to see gone (board 17483).
+//!
 //! Its ordered commits are made local in the background by [`crate::server::flush_behind`], as a
 //! connection's are, and stopped before its cell closes on drop.
 
@@ -300,6 +305,9 @@ pub struct EmbeddedCell {
     hold: Mutex<Option<Hold>>,
     /// Whether it is going, its cell to be let go to the next that asks: from its drop on.
     going: AtomicBool,
+    /// cladefs: the process it is served to, if it is ([`EmbeddedCell::serve_to`]): going too
+    /// once that is gone.
+    served_to: OnceLock<Arc<dyn ServedTo>>,
     /// Whether a writer of its disk image holds its size, refusing the control API's resizes
     /// (`EBUSY`): a FUSE disk file's (`Daemon::open_embedded_image`), whose image a resize would
     /// leave behind.
@@ -352,9 +360,31 @@ impl EmbeddedCell {
     }
 }
 
+/// cladefs: a process an embedded cell is served to: a VM process its memory backend serves it
+/// to (board 17483).
+pub(crate) trait ServedTo: Send + Sync {
+    /// Whether it is gone, though what serves it may not have seen so yet.
+    fn gone(&self) -> bool;
+}
+
+impl EmbeddedCell {
+    /// cladefs: serves it to `process`, once: it is going, its cell let go to the next that asks
+    /// as its server drops it, as soon as `process` is gone, as a connection is as soon as its VM
+    /// process hangs up (`server::Connection`'s `going`), not only once the daemon has seen so
+    /// and dropped it (board 17483). It serves one process: a later call, for the same, does
+    /// nothing.
+    #[cfg_attr(
+        not(all(any(target_os = "linux", target_os = "macos"), not(madsim))),
+        allow(dead_code, reason = "memory backends serve cells: Linux's and macOS's, unsimulated")
+    )]
+    pub(crate) fn serve_to(&self, process: Arc<dyn ServedTo>) {
+        self.served_to.get_or_init(|| process);
+    }
+}
+
 impl Writer for EmbeddedCell {
     fn going(&self) -> bool {
-        self.going.load(Ordering::Acquire)
+        self.going.load(Ordering::Acquire) || self.served_to.get().is_some_and(|to| to.gone())
     }
 }
 
@@ -644,6 +674,7 @@ pub(crate) async fn embed_with_hold(
         behind: Mutex::new(None),
         hold: Mutex::new(None),
         going: AtomicBool::new(false),
+        served_to: OnceLock::new(),
         capacity_held: false,
         doing: Some(doing),
     });
@@ -674,6 +705,7 @@ async fn embed(
         behind: Mutex::new(None),
         hold: Mutex::new(None),
         going: AtomicBool::new(false),
+        served_to: OnceLock::new(),
         capacity_held,
         doing: Some(doing),
     });
@@ -700,6 +732,7 @@ async fn embed_adopting(
         behind: Mutex::new(None),
         hold: Mutex::new(None),
         going: AtomicBool::new(false),
+        served_to: OnceLock::new(),
         capacity_held,
         doing: Some(doing),
     });

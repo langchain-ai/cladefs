@@ -1269,5 +1269,55 @@ fn named_reader_protects_an_adopted_fork_after_publication_fails() {
     }
 }
 
+/// Board 17483: what the control API asks of a cell held for a process it is served to, the
+/// memory cell a VM's memory backend serves, waits for its server to let it go once that process
+/// is gone, as for a connection whose VM process hung up, rather than being refused `EBUSY` for a
+/// writer whose VM process the daemon has yet to see gone: the nightly's live migrations deleted
+/// the source's memory cell right after killing its VM process, and were refused, on three nights.
+#[test]
+fn a_cell_served_to_a_process_gone_is_waited_for() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    struct Process(Arc<AtomicBool>);
+    impl crate::embedded::ServedTo for Process {
+        fn gone(&self) -> bool {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+    host();
+    let daemon = crate::Daemon::process();
+    let dir = tempfile::tempdir().unwrap();
+    let root = host_fs::canonicalize(dir.path()).unwrap();
+    let path = root.join("memory");
+    let (client, served) = connect(&path, 1 << 24);
+    drop(client);
+    served.join().unwrap();
+    let arena = default_tenant().unwrap().memory_arena().clone();
+    let embedded = control(crate::embedded::embed_at(daemon, &path, arena)).unwrap();
+    let gone = Arc::new(AtomicBool::new(false));
+    embedded.serve_to(Arc::new(Process(gone.clone())));
+    // Its process there: refused at once, as a VM process's live connection's cell is.
+    assert_eq!(control(crate::cells::delete(daemon, path.clone())), Err(Errno::EBUSY));
+    // Its process gone, its server yet to see so: waited for, ...
+    gone.store(true, Ordering::SeqCst);
+    let deleting = std::thread::spawn({
+        let path = path.clone();
+        move || control(crate::cells::delete(daemon, path))
+    });
+    let key = crate::cells::cell_dir_key(&path);
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    while !daemon.table.is_waited_for(&key) {
+        assert!(!deleting.is_finished(), "{:?}", deleting.join());
+        assert!(std::time::Instant::now() < until, "the delete never waited for the cell");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!deleting.is_finished(), "{:?}", deleting.join());
+    // ... and deleted once its server lets it go.
+    drop(embedded);
+    deleting.join().unwrap().unwrap();
+    assert!(!host_fs::exists(&path).unwrap());
+}
+
 #[cfg(all(target_os = "linux", not(madsim)))]
 mod guest_exports;

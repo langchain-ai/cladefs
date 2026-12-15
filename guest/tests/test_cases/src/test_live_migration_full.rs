@@ -459,7 +459,8 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                     token: 0,
                 })
                 .await
-            })?;
+            })
+            .context("hop1 promote_ephemeral_cell(mem_a)")?;
             ensure!(prom_mem_a.cell == mem_a.id, "promoted memory cell ID mismatch");
             ctrls[0].call(async |c| {
                 c.prepare_ephemeral_promotion(PrepareEphemeralPromotionRequest {
@@ -468,7 +469,8 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                     token: 0,
                 })
                 .await
-            })?;
+            })
+            .context("hop1 prepare_ephemeral_promotion(disk_cell)")?;
 
             // Pre-copy: pause -> PUT /snapshot/create(Full, for_migration: true) -> v1 -> resume
             // + SyncCell(mem_a) while VM continues mutating RAM & DAX disk!
@@ -480,9 +482,11 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             drop(reader_a);
             drop(stream_a);
             fc_a.request("PATCH", "/vm", &serde_json::json!({ "state": "Resumed" }))?;
-            ctrls[0].call(async |c| {
-                c.sync_cell(SyncCellRequest { tenant: mem_a.tenant, cell: mem_a.id }).await
-            })?;
+            ctrls[0]
+                .call(async |c| {
+                    c.sync_cell(SyncCellRequest { tenant: mem_a.tenant, cell: mem_a.id }).await
+                })
+                .context("hop1 pre-copy sync_cell(mem_a)")?;
 
             // Let guest dirty RAM and DAX files after pre-copy.
             let mut stream_a2 = fc_a.accept_within(&listen_a, Some(Duration::from_secs(120)))?;
@@ -571,17 +575,22 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             fc_b.request("PUT", "/snapshot/load", &load_b)?;
 
             // Clean up source node A and cut host-side gateway IP over to tap_b.
-            ctrls[0].call(async |c| {
-                c.drop_cell(DropCellRequest { tenant: disk_cell.tenant, cell: disk_cell.id }).await
-            })?;
+            ctrls[0]
+                .call(async |c| {
+                    c.drop_cell(DropCellRequest { tenant: disk_cell.tenant, cell: disk_cell.id })
+                        .await
+                })
+                .context("hop1 node-a drop_cell(disk_cell)")?;
             drop(reader_a2);
             drop(stream_a2);
             fc_a.kill()?;
             tap_a.deactivate()?;
             tap_b.activate(&host_cidr, GW_MAC)?;
-            ctrls[0].call(async |c| {
-                c.delete_cell(DeleteCellRequest { tenant: mem_a.tenant, cell: mem_a.id }).await
-            })?;
+            ctrls[0]
+                .call(async |c| {
+                    c.delete_cell(DeleteCellRequest { tenant: mem_a.tenant, cell: mem_a.id }).await
+                })
+                .context("hop1 node-a delete_cell(mem_a)")?;
 
             let mut stream_b = fc_b.accept_within(&listen_b, Some(Duration::from_secs(120)))?;
             writeln!(stream_b, "on-node-b")?;
@@ -596,7 +605,8 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                     token: 0,
                 })
                 .await
-            })?;
+            })
+            .context("hop2 promote_ephemeral_cell(mem_b)")?;
             ensure!(prom_mem_b.cell == mem_b.id, "hop 2 promoted memory cell ID mismatch");
 
             // Pre-copy 2
@@ -607,9 +617,11 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             drop(reader_b);
             drop(stream_b);
             fc_b.request("PATCH", "/vm", &serde_json::json!({ "state": "Resumed" }))?;
-            ctrls[1].call(async |c| {
-                c.sync_cell(SyncCellRequest { tenant: mem_b.tenant, cell: mem_b.id }).await
-            })?;
+            ctrls[1]
+                .call(async |c| {
+                    c.sync_cell(SyncCellRequest { tenant: mem_b.tenant, cell: mem_b.id }).await
+                })
+                .context("hop2 pre-copy sync_cell(mem_b)")?;
 
             let mut stream_b2 = fc_b.accept_within(&listen_b, Some(Duration::from_secs(120)))?;
             writeln!(stream_b2, "after-precopy-2")?;
@@ -625,12 +637,17 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                 "hop 2 cutover v4 invalid: {v4:?}"
             );
             fc_b.request("PATCH", "/cladefs/rootfs", &serde_json::json!({ "state": "Released" }))?;
-            ctrls[1].call(async |c| {
-                c.sync_cell(SyncCellRequest { tenant: disk_cell.tenant, cell: disk_cell.id }).await
-            })?;
-            ctrls[1].call(async |c| {
-                c.sync_cell(SyncCellRequest { tenant: mem_b.tenant, cell: mem_b.id }).await
-            })?;
+            ctrls[1]
+                .call(async |c| {
+                    c.sync_cell(SyncCellRequest { tenant: disk_cell.tenant, cell: disk_cell.id })
+                        .await
+                })
+                .context("hop2 sync_cell(disk_cell)")?;
+            ctrls[1]
+                .call(async |c| {
+                    c.sync_cell(SyncCellRequest { tenant: mem_b.tenant, cell: mem_b.id }).await
+                })
+                .context("hop2 sync_cell(mem_b)")?;
 
             // Target node C: take + place disk at token=3, fork mem_b@v4 ephemerally, ServeMemory,
             // PUT /snapshot/load -> resume!
@@ -688,17 +705,22 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             fc_c.request("PUT", "/snapshot/load", &load_c)?;
 
             // Clean up node B and cut host-side gateway IP over to tap_c.
-            ctrls[1].call(async |c| {
-                c.drop_cell(DropCellRequest { tenant: disk_cell.tenant, cell: disk_cell.id }).await
-            })?;
+            ctrls[1]
+                .call(async |c| {
+                    c.drop_cell(DropCellRequest { tenant: disk_cell.tenant, cell: disk_cell.id })
+                        .await
+                })
+                .context("hop2 node-b drop_cell(disk_cell)")?;
             drop(reader_b2);
             drop(stream_b2);
             fc_b.kill()?;
             tap_b.deactivate()?;
             tap_c.activate(&host_cidr, GW_MAC)?;
-            ctrls[1].call(async |c| {
-                c.delete_cell(DeleteCellRequest { tenant: mem_b.tenant, cell: mem_b.id }).await
-            })?;
+            ctrls[1]
+                .call(async |c| {
+                    c.delete_cell(DeleteCellRequest { tenant: mem_b.tenant, cell: mem_b.id }).await
+                })
+                .context("hop2 node-b delete_cell(mem_b)")?;
 
             let mut stream_c = fc_c.accept_within(&listen_c, Some(Duration::from_secs(120)))?;
             writeln!(stream_c, "on-node-c")?;
@@ -710,18 +732,22 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                     "host UDP echo server never received {probe:?} over migrated virtio-net"
                 );
             }
-            ctrls[2].call(async |c| {
-                c.delete_cell(DeleteCellRequest { tenant: mem_c.tenant, cell: mem_c.id }).await
-            })?;
+            ctrls[2]
+                .call(async |c| {
+                    c.delete_cell(DeleteCellRequest { tenant: mem_c.tenant, cell: mem_c.id }).await
+                })
+                .context("node-c delete_cell(mem_c)")?;
 
             // Confirm 0 versions were ever created on the handed-over disk cell.
-            let disk_versions = ctrls[2].call(async |c| {
-                c.list_versions(ListVersionsRequest {
-                    tenant: disk_cell.tenant,
-                    cell: disk_cell.id,
+            let disk_versions = ctrls[2]
+                .call(async |c| {
+                    c.list_versions(ListVersionsRequest {
+                        tenant: disk_cell.tenant,
+                        cell: disk_cell.id,
+                    })
+                    .await
                 })
-                .await
-            })?;
+                .context("node-c list_versions(disk_cell)")?;
             ensure!(
                 disk_versions.versions.is_empty(),
                 "migrated disk cell should have 0 versions: {:?}",
@@ -875,21 +901,25 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             hear(&mut BufReader::new(stream_src), "oversized-ready")?;
 
             // Live-promote memory cell, persist, sync, fork ephemerally on dst, load & resume.
-            ctrls[0].call(async |c| {
-                c.promote_ephemeral_cell(PromoteEphemeralCellRequest {
-                    tenant: mem_src.tenant,
-                    cell: mem_src.id,
-                    token: 0,
+            ctrls[0]
+                .call(async |c| {
+                    c.promote_ephemeral_cell(PromoteEphemeralCellRequest {
+                        tenant: mem_src.tenant,
+                        cell: mem_src.id,
+                        token: 0,
+                    })
+                    .await
                 })
-                .await
-            })?;
+                .context("src promote_ephemeral_cell(mem_src)")?;
             fc_src.request("PATCH", "/vm", &serde_json::json!({ "state": "Paused" }))?;
             let snap = dir.join("oversized.state");
             let v1 = fc_src.persist_memory_for_migration(&snap)?;
             ensure!(v1.version != 0 && !v1.ephemeral, "oversized persist invalid: {v1:?}");
-            ctrls[0].call(async |c| {
-                c.sync_cell(SyncCellRequest { tenant: mem_src.tenant, cell: mem_src.id }).await
-            })?;
+            ctrls[0]
+                .call(async |c| {
+                    c.sync_cell(SyncCellRequest { tenant: mem_src.tenant, cell: mem_src.id }).await
+                })
+                .context("src sync_cell(mem_src)")?;
 
             let uds_dst = uds("lmovr", "dst");
             let listen_dst = listen(&uds_dst, OVERSIZED_PORT)?;
@@ -917,18 +947,24 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             )?;
 
             fc_src.kill()?;
-            ctrls[0].call(async |c| {
-                c.delete_cell(DeleteCellRequest { tenant: mem_src.tenant, cell: mem_src.id }).await
-            })?;
+            ctrls[0]
+                .call(async |c| {
+                    c.delete_cell(DeleteCellRequest { tenant: mem_src.tenant, cell: mem_src.id })
+                        .await
+                })
+                .context("src delete_cell(mem_src) after its VM process was killed")?;
 
             let mut stream_dst =
                 fc_dst.accept_within(&listen_dst, Some(Duration::from_secs(120)))?;
             writeln!(stream_dst, "verify-oversized")?;
             hear(&mut BufReader::new(stream_dst), "done-oversized")?;
             fc_dst.kill()?;
-            ctrls[1].call(async |c| {
-                c.delete_cell(DeleteCellRequest { tenant: mem_dst.tenant, cell: mem_dst.id }).await
-            })?;
+            ctrls[1]
+                .call(async |c| {
+                    c.delete_cell(DeleteCellRequest { tenant: mem_dst.tenant, cell: mem_dst.id })
+                        .await
+                })
+                .context("dst delete_cell(mem_dst) after its VM process was killed")?;
 
             println!("OK live-migration-oversized-ram");
             Ok(())

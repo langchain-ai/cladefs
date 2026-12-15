@@ -190,6 +190,13 @@ fn blocks(range: &Range<u64>) -> Range<u64> {
     start..range.end.div_ceil(DIRECT_BLOCK) * DIRECT_BLOCK
 }
 
+/// cladefs: the bytes a write of `range` ([`write_at`], [`aio::write_at`]) has the disk take: the
+/// blocks around it, which an unaligned write merges what is there into (board 17485).
+pub fn written(range: &Range<u64>) -> u64 {
+    let around = blocks(range);
+    around.end - around.start
+}
+
 /// Reads all of `buf` at `offset` in `file`, zeros past its end.
 ///
 /// Every `file.read_at` call stays [`DIRECT_BLOCK`]-aligned for Linux `O_DIRECT` (board 16703):
