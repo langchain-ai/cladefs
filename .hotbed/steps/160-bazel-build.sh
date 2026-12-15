@@ -8,7 +8,23 @@ git submodule update --init vendor/firecracker vendor/tlx vendor/sashiko
 source .hotbed/build-resources.sh
 heap_gib=2
 if (( mem_bytes >= 32 * gib )); then heap_gib=4; fi
-jobs=$(build_jobs "$heap_gib")
+# -Xmx covers only the Java heap. Leave another 2 GiB for native JVM
+# memory, the guest kernel and filesystem cache. At 8 GiB this leaves
+# room for two concurrent Rust compiles or links (board 17822).
+jobs=$(build_jobs "$((heap_gib + 2))")
+# --jobs limits actions, but a single optimized rustc can use every
+# vCPU for LLVM and exhaust an 8 GiB VM (board 17822). Constrain this
+# step before starting the server so its descendants inherit the same
+# budget. Select from the allowed CPUs, which need not start at zero.
+if [[ $OSTYPE == linux* ]] && (( jobs < ncpu )); then
+  python3 - "$BASHPID" "$jobs" <<'PYTHON'
+import os
+import sys
+
+pid, jobs = map(int, sys.argv[1:])
+os.sched_setaffinity(pid, sorted(os.sched_getaffinity(pid))[:jobs])
+PYTHON
+fi
 echo "bazel-build: mem_bytes=$mem_bytes nproc=$ncpu --jobs=$jobs -Xmx${heap_gib}g"
 export CARGO_BAZEL_ISOLATED="${CARGO_BAZEL_ISOLATED:-false}"
 export CARGO_BAZEL_TIMEOUT="${CARGO_BAZEL_TIMEOUT:-1800}"

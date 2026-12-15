@@ -3,7 +3,7 @@
 # found in the LICENSE file.
 
 # The kernel and Bazel run in succession. Each gets the VM's CPUs (at most
-# 32) and one job per 2 GiB, after reserving Bazel's heap where applicable.
+# 32) and one job per 2 GiB, after the caller's memory reservation.
 gib=$((1024 * 1024 * 1024))
 mem_bytes=${HOTBED_MEMORY_BYTES:-}
 if [[ -z $mem_bytes ]]; then
