@@ -16,6 +16,8 @@ pub mod encrypted;
 mod crash_harness;
 mod test_dax_disk;
 use test_dax_disk::TestDaxDisk;
+mod test_dax_disk_fsx;
+use test_dax_disk_fsx::TestDaxDiskFsx;
 mod test_dax_disk_go_link;
 use test_dax_disk_go_link::TestDaxDiskGoLinkRepro;
 mod test_dax_disk_import;
@@ -232,6 +234,7 @@ pub fn test_cases() -> Vec<TestCase> {
         ),
         TestCase::new("dax-disk-lmdb-crash", &[Tag::Nightly], Box::new(TestDaxDiskLmdbCrash)),
         TestCase::new("dax-disk-rocksdb-crash", &[Tag::Nightly], Box::new(TestDaxDiskRocksdbCrash)),
+        TestCase::new("dax-disk-xfs-fsx-hostile", &[Tag::Nightly], Box::new(TestDaxDiskFsx)),
         TestCase::new(
             "pgbench-xfs-dax-disk",
             &[Tag::E2e, Tag::Nightly],

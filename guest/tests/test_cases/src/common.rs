@@ -668,11 +668,16 @@ fn spawn(
                 .map_err(|e| anyhow::anyhow!("CLADEFSD_FLOOR={floor:?}: {e}"))?,
         );
     }
-    if let Some(disk_private) = lookup_str("CLADEFSD_DISK_PRIVATE_BYTES") {
-        cfg.memory.disk_private_bytes =
-            Some(cladefs::config::ByteSize::parse(&disk_private).map_err(|e| {
-                anyhow::anyhow!("CLADEFSD_DISK_PRIVATE_BYTES={disk_private:?}: {e}")
-            })?);
+    if let Some((key, disk_private)) = lookup_str("CLADEFSD_DISK_PRIVATE_BYTES")
+        .map(|v| ("CLADEFSD_DISK_PRIVATE_BYTES", v))
+        .or_else(|| {
+            lookup_str("CLADEFS_DISK_PRIVATE_BYTES").map(|v| ("CLADEFS_DISK_PRIVATE_BYTES", v))
+        })
+    {
+        cfg.memory.disk_private_bytes = Some(
+            cladefs::config::ByteSize::parse(&disk_private)
+                .map_err(|e| anyhow::anyhow!("{key}={disk_private:?}: {e}"))?,
+        );
     }
 
     let mut command = std::process::Command::new(bin);

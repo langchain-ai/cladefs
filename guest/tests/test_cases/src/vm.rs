@@ -44,6 +44,14 @@ impl DiskCache {
     }
 }
 
+/// Optional cgroup v2 memory limits applied to a spawned Firecracker process on Linux.
+#[derive(Clone, Copy, Debug, Default)]
+struct CgroupMemory {
+    high: Option<u64>,
+    max: Option<u64>,
+    disable_swap: bool,
+}
+
 /// A VM, as it is configured, until it boots: Firecracker's configuration.
 pub struct Vm {
     config: serde_json::Value,
@@ -77,9 +85,8 @@ pub struct Vm {
     /// Boot directly from `/dev/vext0` (`F_DISK` XFS with `-o dax=always`) with zero virtio-blk
     /// drives.
     xfs_dax_root: bool,
-    /// Optional cgroup v2 `memory.max` cap (bytes, with swap disabled) for the Firecracker process
-    /// on Linux.
-    cgroup_memory_max: Option<u64>,
+    /// Optional cgroup v2 memory limits for the Firecracker process on Linux.
+    cgroup_memory: CgroupMemory,
 }
 
 /// The guest kernel's command line, before the guest's environment and the test's name: the console
@@ -151,7 +158,7 @@ impl Vm {
             memory_backend: None,
             initrd_root: false,
             xfs_dax_root: false,
-            cgroup_memory_max: None,
+            cgroup_memory: CgroupMemory::default(),
         };
         if let Some(cladefsd) = std::env::var_os("CLADEFSD") {
             vm.memory_backend(Path::new(&cladefsd));
@@ -174,7 +181,16 @@ impl Vm {
 
     /// Caps this VM's Firecracker cgroup to `bytes` of RAM (with swap disabled) on Linux.
     pub fn cgroup_memory_max(&mut self, bytes: u64) -> &mut Self {
-        self.cgroup_memory_max = Some(bytes);
+        self.cgroup_memory = CgroupMemory { high: None, max: Some(bytes), disable_swap: true };
+        self
+    }
+
+    /// Applies real cgroup v2 `memory.high` throttling and `memory.max` watermark pressure to
+    /// this VM's Firecracker cgroup on Linux without disabling host swap, driving both kernel
+    /// direct reclaim and `cladefsd`'s `pid_cgroup_pressured` background `F_DISK` reclaim.
+    pub fn cgroup_memory_pressure(&mut self, high: u64, max: u64) -> &mut Self {
+        self.cgroup_memory =
+            CgroupMemory { high: Some(high), max: Some(max), disable_swap: false };
         self
     }
 
@@ -509,7 +525,7 @@ impl Vm {
     pub fn enter(mut self, root: &Path, test_case: &str) -> anyhow::Result<()> {
         let dir = root.parent().context("the root has no parent")?.to_owned();
         let cpus = self.cpus.clone();
-        let memory_max = self.cgroup_memory_max;
+        let cgroup_memory = self.cgroup_memory;
         let (kill_on, kill_instead) = (self.kill_on.clone(), self.kill_instead);
         let stops_with = self.stops_with;
         let loops = std::mem::take(&mut self.loops);
@@ -521,7 +537,7 @@ impl Vm {
         args.extend(log_args(&dir.join("firecracker.log")));
         let console_path = dir.join("console.txt");
         let (mut child, jail_devices) =
-            spawn(&args, &console_path, &cpus, &written_by(&config), memory_max)?;
+            spawn(&args, &console_path, &cpus, &written_by(&config), cgroup_memory)?;
         let code = match kill_on {
             Some(line) => {
                 kill_on_line(&mut child, &console_path, &line, kill_instead)?.map_or(0, exit_code)
@@ -569,19 +585,19 @@ impl Vm {
     ) -> anyhow::Result<Firecracker> {
         let dir = root.parent().context("the root has no parent")?.to_owned();
         let cpus = self.cpus.clone();
-        let memory_max = self.cgroup_memory_max;
+        let cgroup_memory = self.cgroup_memory;
         let loops = std::mem::take(&mut self.loops);
         let memory = self.serve_memory(name)?;
         let config = self.prepare(root, test_case)?;
         let config_path = dir.join(format!("{name}.json"));
         std::fs::write(&config_path, serde_json::to_vec_pretty(&config)?)?;
-        let mut firecracker = Firecracker::spawn_with_memory_max(
+        let mut firecracker = Firecracker::spawn_with_cgroup_memory(
             &dir,
             name,
             api,
             Some(&config_path),
             &cpus,
-            memory_max,
+            cgroup_memory,
         )?;
         firecracker.loops = loops;
         firecracker.memory = memory;
@@ -922,6 +938,24 @@ impl Firecracker {
         cpus: &[usize],
         memory_max: Option<u64>,
     ) -> anyhow::Result<Self> {
+        Self::spawn_with_cgroup_memory(
+            dir,
+            name,
+            api,
+            config,
+            cpus,
+            CgroupMemory { high: None, max: memory_max, disable_swap: memory_max.is_some() },
+        )
+    }
+
+    fn spawn_with_cgroup_memory(
+        dir: &Path,
+        name: &str,
+        api: &Path,
+        config: Option<&Path>,
+        cpus: &[usize],
+        cgroup_memory: CgroupMemory,
+    ) -> anyhow::Result<Self> {
         let api_guard = ApiSocketGuard::acquire(api)?;
         clean_stale_api_socket(api)?;
         let mut args: Vec<std::ffi::OsString> = vec!["--api-sock".into(), api.into()];
@@ -934,7 +968,7 @@ impl Firecracker {
         }
         args.extend(log_args(&dir.join(format!("{name}.log"))));
         let console = Self::console_path(dir, name);
-        let (child, jail_devices) = spawn(&args, &console, cpus, &written, memory_max)?;
+        let (child, jail_devices) = spawn(&args, &console, cpus, &written, cgroup_memory)?;
         let mut this = Self {
             child,
             api: api.to_owned(),
@@ -1412,7 +1446,7 @@ fn spawn(
     console: &Path,
     cpus: &[usize],
     written: &[PathBuf],
-    memory_max: Option<u64>,
+    cgroup_memory: CgroupMemory,
 ) -> anyhow::Result<(std::process::Child, JailDevices)> {
     let firecracker =
         std::env::var_os("CLADEFS_FIRECRACKER").context("CLADEFS_FIRECRACKER not set")?;
@@ -1442,14 +1476,17 @@ fn spawn(
     // extent daemon's governor reclaims; never the daemon's (board 14529, board 14533).
     #[cfg(target_os = "linux")]
     {
-        let cg = crate::cgroups::Cgroup::new("vm", memory_max)?;
-        if memory_max.is_some() {
+        let cg = crate::cgroups::Cgroup::new("vm", cgroup_memory.max)?;
+        if let Some(high) = cgroup_memory.high {
+            cg.set_memory_high(high)?;
+        }
+        if cgroup_memory.disable_swap {
             cg.disable_swap()?;
         }
         cg.enter_on_exec(&mut command);
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = memory_max;
+    let _ = cgroup_memory;
     let child = command
         .spawn()
         .with_context(|| format!("executing {}", PathBuf::from(&firecracker).display()))?;
