@@ -18,6 +18,10 @@ while the bugs it found are worked on. A rule search's failure is held to the li
 (board 16476). Any other fails the run: another test's, another panic's, a hang, a crash. Each is
 said with the command that replays it.
 
+CLADEFS_MADSIM_BUILD_ONLY=DIR builds the binaries, copies them into DIR and runs nothing;
+CLADEFS_MADSIM_PREBUILT=DIR runs DIR's, building nothing: so that a night's shards, each a job,
+run one build's binaries rather than each building them again (Nightly, board 17468).
+
 Usage: scripts/madsim-seeds.py --first FIRST --count COUNT [OPTIONS]
 """
 
@@ -27,6 +31,7 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -187,6 +192,32 @@ def build_binaries(config):
             sys.exit(f"madsim: bazel cquery did not resolve executable for {label}")
         built.append((binary_name, path))
     return built
+
+
+def binary_file(binary_name):
+    """The file a prebuilt directory holds `binary_name`'s binary in (cladefs::madsim's in
+    cladefs_madsim_test)."""
+    return binary_name.replace("::", "_") + "_test"
+
+
+def copy_binaries(binaries, directory):
+    """Copies `binaries` (`[(binary_name, Path)]`) into `directory`, as `prebuilt` finds them."""
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    for binary_name, path in binaries:
+        shutil.copy2(path, directory / binary_file(binary_name))
+
+
+def prebuilt(directory):
+    """The binaries `copy_binaries` left in `directory`, `[(binary_name, Path)]`: every target's,
+    or the run ends saying which it lacks."""
+    found = []
+    for binary_name, _ in TARGETS:
+        path = Path(directory) / binary_file(binary_name)
+        if not os.access(path, os.X_OK):
+            sys.exit(f"madsim: {path}: no {binary_name} binary (CLADEFS_MADSIM_BUILD_ONLY makes them)")
+        found.append((binary_name, path.resolve()))
+    return found
 
 
 def list_tests(binaries):
@@ -355,6 +386,14 @@ def annotate(level, title, message):
         print(f"::{level} title={title}::{message}")
 
 
+def step_summary(lines):
+    """`lines` in the workflow's run's summary ($GITHUB_STEP_SUMMARY), GitHub's or hotbed's, where
+    what a night's soak found is read: its log alone said it before board 17468."""
+    if path := os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(path, "a", encoding="utf-8") as out:
+            out.write("### madsim\n```\n" + "\n".join(lines) + "\n```\n")
+
+
 def summary(seeds, found):
     """What the run found, a line each, and whether it passes: no failure but known ones."""
     new = [failure for failure in found if not failure.known]
@@ -438,7 +477,15 @@ def main(argv):
         ran_seeds = seeds
 
     config = options.config or default_bazel_config()
-    binaries = build_binaries(config)
+    build_only = os.environ.get("CLADEFS_MADSIM_BUILD_ONLY")
+    from_dir = os.environ.get("CLADEFS_MADSIM_PREBUILT")
+    if build_only and from_dir:
+        sys.exit("madsim: CLADEFS_MADSIM_BUILD_ONLY and CLADEFS_MADSIM_PREBUILT: one or the other")
+    if build_only:
+        copy_binaries(build_binaries(config), build_only)
+        print(f"madsim: built into {build_only}", file=sys.stderr)
+        return 0
+    binaries = prebuilt(from_dir) if from_dir else build_binaries(config)
     discovered = list_tests(binaries)
     by_selection = {
         SIMULATED: select_tests(discovered, SIMULATED),
@@ -494,6 +541,7 @@ def main(argv):
         return 128 + interrupted_sig[0]
     lines, passed = summary(ran_seeds, found)
     print("\n".join(lines), file=sys.stderr)
+    step_summary(lines)
     return 0 if passed else 1
 
 

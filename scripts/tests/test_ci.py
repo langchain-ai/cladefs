@@ -972,6 +972,10 @@ class BazelAction(unittest.TestCase):
                     continue
                 if re.search(r"^\s*(?:- )?uses: \./\.github/actions/bazel$", body, re.MULTILINE):
                     continue
+                # A madsim soak shard runs the binaries its run's madsim-build job built, and
+                # madsim-seeds.py's prebuilt mode builds nothing (board 17468).
+                if re.search(r'^\s*run: CLADEFS_MADSIM_PREBUILT="[^"]+" ', body, re.MULTILINE):
+                    continue
                 if any(RUNS_BAZEL.search(text) for text in [body, *named_files(body)]):
                     bypassing.append(f"{workflow.name}:{name}")
         self.assertEqual(bypassing, [])

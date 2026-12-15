@@ -229,6 +229,11 @@ Every tool below runs through Bazel (never raw `cargo`):
   no-ops in normal builds).
 - **Guest / VMM end-to-end:** Firecracker KVM tests on Linux (`test (firecracker)`), HVF/libmachine
   guest tests on macOS, and extension tests (`//crates/sqlite_cladefs_ext:...`).
+- **Nightly hunters (`nightly.yml`, `hunt.yml`):** run on GitHub's runners and as hotbed's
+  registered `nightly`/`hunt`, each at its scale (`scripts/hunt-scale.py`: madsim seeds, fuzz
+  seconds and corpus, soak, hostile cases, F_DISK seeds), seeds disjoint between the two. A new
+  hunter takes its size from the plan, not a constant; hotbed's schedule runs the copy registered,
+  so re-register a workflow after a change to it lands (hotbed board 17505).
 
 ## New subsystems ship with the verification stack
 
