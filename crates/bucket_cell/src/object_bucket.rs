@@ -4755,6 +4755,53 @@ pub(crate) mod tests {
         });
     }
 
+    /// cladefs: a bucket outlives the runtime of its first call (board 17608). What a backend opens
+    /// for its calls, a channel and its tasks or a pool of connections, its first call may open on
+    /// a runtime of that call's own, as `cladefs_core::host_cell`'s load of a bucket's format gates
+    /// makes it, on a thread of its own: once that runtime has ended, the bucket still answers
+    /// calls, on whichever runtime makes them. Each backend: S3 over HTTP, and GCS over gRPC,
+    /// regional and zonal.
+    #[cfg(not(madsim))]
+    #[test]
+    fn buckets_outlive_their_first_calls_runtime() {
+        use crate::gcs_server::{BUCKET, GcsServer, Layout};
+        let serving = runtime();
+        let (s3, gcs) = serving.block_on(async {
+            let gcs = GcsServer::start(&[(BUCKET, Layout::Regional), ("zonal", Layout::Zonal)]);
+            (S3Server::start(None), gcs)
+        });
+        let buckets = [
+            ("s3", s3.bucket("outlived")),
+            ("gcs regional", gcs.bucket(BUCKET, "outlived")),
+            ("gcs zonal", gcs.bucket("zonal", "outlived")),
+        ];
+        for (backend, bucket) in buckets {
+            std::thread::scope(|scope| {
+                let first = scope.spawn(|| {
+                    let once =
+                        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+                    once.block_on(crate::bucket::create(&*bucket, "first", b"first".to_vec()))
+                });
+                assert!(
+                    matches!(first.join().unwrap(), Ok(crate::bucket::Created::Created(_))),
+                    "{backend}"
+                );
+            });
+            // A bucket's helpers retry a failure until it answers: one that never can, of a
+            // channel whose tasks ended, fails the test by its bound, rather than hanging it.
+            let bound = std::time::Duration::from_secs(60);
+            let later = serving.block_on(async {
+                let calls = async {
+                    crate::bucket::create(&*bucket, "later", b"later".to_vec()).await.unwrap();
+                    crate::bucket::get(&*bucket, "first").await.unwrap().map(|object| object.bytes)
+                };
+                tokio::time::timeout(bound, calls).await
+            });
+            let read = later.unwrap_or_else(|_| panic!("{backend}: no answer once it ended"));
+            assert_eq!(read.as_deref(), Some(&b"first"[..]), "{backend}");
+        }
+    }
+
     /// Probes the bucket at `url`'s conditional writes, and runs cells' lifecycle there.
     fn over_a_real_bucket(url: &str) {
         let runtime = tokio::runtime::Runtime::new().unwrap();
