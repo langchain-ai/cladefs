@@ -41,6 +41,8 @@ defaults to `e2e`. The runner, agent and harness originated in libkrun
 | [dax-disk](../guest/tests/test_cases/src/test_dax_disk.rs) | ext4 on `/dev/vext0`, DAX writes and mmap, reset, journal replay, e2fsck and readback. |
 | `dax-disk-import-xfs`, `dax-disk-import-ext4` | Mount and check host-imported disk images. |
 | `dax-disk-resize`, `dax-disk-snapshot`, `dax-disk-live-migration` | Online growth, snapshot/restore and migration. |
+| `dax-disk-fio-powerloss-xfs`, `dax-disk-fio-powerloss-ext4` | `fio` `--verify=xxhash --verify_state_save=1` across `mmap`, `psync`, `io_uring`, `direct=0/1`, `fallocate=native`, 4 KiB–8 MiB, `SIGKILL`, cold restore, fsck and `--verify_only`. |
+| `dax-disk-lmdb-crash`, `dax-disk-rocksdb-crash` | Nightly real-world `MAP_SHARED` (LMDB) and `mmap`/`O_DIRECT`/compaction/unlink (RocksDB) multi-`SIGKILL` + cold-restore suites on XFS `dax=always`. |
 | `extent-guest-other-version` and the `extent-guest-bad-*` cases | Driver refusal of incompatible versions and malformed configuration. |
 | `pgbench-xfs-dax-disk` | PostgreSQL on XFS with DAX. |
 | `live-migration-ephemeral-multi-hop`, `live-migration-oversized-ram` | Additional migration cases in `nightly`. |
@@ -76,6 +78,22 @@ VMM and machined tests. It expects arm64 Linux guest artifacts in `target/arm64-
 (`Image`, `initramfs.cpio` and the XFS `rootfs.img` for machined). The script checks for skipped
 tests. With these artifacts in place, run `CLADEFS_TEST_PARTS=hvf scripts/test.sh`.
 The Mac disk uses [the HVF second stage](architecture.md#dax-on-macos).
+
+## Host Linux `kselftests/mm` smoke suite
+
+Before upgrading host kernels (`6.18.x` → `6.19` → `7.x`), validate the upstream Linux MM
+primitives `cladefsd` and Firecracker depend on (`UFFD_FEATURE_EVENT_REMAP`,
+`UFFD_FEATURE_WP_UNPOPULATED`, `PAGEMAP_SCAN`, `MADV_HUGEPAGE`, and atomic
+`mremap(MREMAP_FIXED)`) by running [scripts/test-host-mm.sh](../scripts/test-host-mm.sh) directly
+or via Bazel:
+
+```sh
+bazel test //scripts:host_mm_kselftests
+```
+
+This builds and runs `uffd-unit-tests` (`anon` and `shmem`), `uffd-stress`, `pagemap_ioctl`, and
+`mremap_test` from the kernel release pinned in
+[guest-kernel-release.sh](../scripts/lib/guest-kernel-release.sh).
 
 ## Linux FUSE disk files
 

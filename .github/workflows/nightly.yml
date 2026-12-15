@@ -34,6 +34,18 @@ jobs:
       - uses: ./.github/actions/bazel
       - run: scripts/check-hand-mutants.sh
 
+  # Host Linux kselftests/mm smoke suite gating the MM primitives cladefsd and Firecracker depend
+  # on (UFFD_FEATURE_EVENT_REMAP, WP_UNPOPULATED, PAGEMAP_SCAN, MADV_HUGEPAGE, atomic mremap).
+  host-mm-kselftests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Let the tests use userfaultfd
+        run: sudo setfacl -m "u:$USER:rw" /dev/userfaultfd
+      - name: Run host kselftests/mm smoke suite
+        run: scripts/test-host-mm.sh
+
   # board 8605: RustSec's advisories against every lock (scripts/audit.sh advisories, deny.toml,
   # which allows the known ones by ID, each with its reason and task): nightly, not on each push, so
   # that one published overnight fails no unrelated push and none lands unseen. What it found is
