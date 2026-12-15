@@ -35,6 +35,10 @@ upload_memory = "512MiB"
 # zstd_level = 1
 # Optional bucket Tokio worker thread count (1..=64; default scales with CPU count).
 # threads = 8
+# Storage-version ratchet: "manual" (default; advance with `cladefsctl ratchet`) or "latest"
+# (ratchet the home bucket and its registry's buckets to this build's latest at every boot; hosts
+# on older builds then refuse them, so rollback must stay on a build that reads the new version).
+# ratchet = "manual"
 
 # Optional per-bucket overrides (non-secret routing/options; secrets stay in CLADEFSD_BUCKET_<N>_*):
 # [buckets.2]

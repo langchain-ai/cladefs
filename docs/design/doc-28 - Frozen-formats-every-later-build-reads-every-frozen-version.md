@@ -156,6 +156,17 @@ storage 1
 fxfs 66
 ```
 
+**`metadata.json` (board 17383).** Since board 17383 a bucket keeps its gates in `metadata.json`
+(`bucket_cell::metadata`, frozen family `bucket metadata`): JSON holding `storage`, `fxfs`, and
+`storage_versions`, every storage version the bucket's gates have been at, recorded in the same
+write that moves the gates, so the bucket never holds objects of a version the list lacks (only
+added to for now; a later scan that rewrites old objects will take versions out). Its readers keep
+fields they don't know and write them back, so a field is added with no version bumped. The text
+`formats` refused unknown keys, so it could not grow: the first write of a bucket's gates by a build
+of board 17383 or later moves the bucket, writing `formats` as format gates v2 (the gates it had
+then, which every build before the move refuses by name), then `metadata.json`, read alone from then
+on. The move is one-way: hosts and collectors before it no longer open the bucket.
+
 - **`storage`** (`1..=CURRENT_STORAGE`): single linear monotonic version for the host binary release
   train (`cladefsd`, `cladefs-gc`, `cladefsctl`, VMM). Writers branch directly on
   `ratchet.storage() >= N` only where a format actually changes between `N-1` and `N`; existing

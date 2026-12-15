@@ -254,7 +254,10 @@ _Avoid_: replica, cache, sync
 Making a bucket never formatted the root of buckets of its own, number 1 (`cladefsctl format-bucket`, or its first allocator), writing its identity, registry, and initial format gates.
 
 **Format gate** / **Ratchet**:
-The monotonic `storage` number in a bucket's `formats` object (`formats::Gates`, `formats::Ratchet`, doc-28). Operators advance it with `cladefsctl ratchet` once the fleet supports the new writes. The retired `fxfs` field stays at 66 for compatibility.
+The monotonic `storage` number in a bucket's `metadata.json` (`formats::Gates`, `formats::Ratchet`, doc-28; its `formats` object before board 17383). Operators advance it with `cladefsctl ratchet` once the fleet supports the new writes. A host configured with `[bucket] ratchet = "latest"` advances it to its build's latest at every boot instead. The retired `fxfs` field stays at 66 for compatibility.
+
+**Bucket metadata** (`metadata.json`):
+A bucket's JSON root object (`bucket_cell::metadata`, board 17383): its format gates and `storage_versions`, every storage version it may hold objects of. Readers keep fields they don't know, so a field is added with no version bump.
 
 **Adding** (a bucket):
 Giving a bucket never formatted the next number, by a conditional write of the root bucket's registry, then copying the registry to every bucket (`cladefsctl add-bucket`).

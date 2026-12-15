@@ -75,9 +75,15 @@ The user's rule (2026-11-23, updated 2026-11-26; doc-28, board 10033): every per
 bucket format family (bucket layout, bucket events, format gates, cell directories, cell records,
 ephemeral hosts, extent frames, block devices, local WAL, all KMS backends, and Firecracker
 snapshot extent state) is pinned by its golden corpus under `formats/<family>/`, while upgrade
-gating uses a single active monotonic ratchet number stored in each bucket's `formats` object
-(`storage` for the host binary release train; the retired `fxfs` field stays frozen at `66` for
-wire compatibility with `format-gates` v1).
+gating uses a single active monotonic ratchet number stored in each bucket's metadata
+(`metadata.json`, board 17383; `storage` for the host binary release train, the retired `fxfs`
+field frozen at `66`, and `storage_versions`, every version the bucket holds objects of).
+
+- **Formats take fields they don't know, and keep them.** The user's rule (2026-12-15, board
+  17515): a newer build adds a field to a stored object without bumping its family's version; an
+  older build reads past it, and keeps it as it found it when it rewrites or copies the object
+  (`bucket_cell::metadata`'s `#[serde(flatten)] unknown`). A new format is designed so; the old
+  ones move to it under board 17515's subtasks.
 
 - **Do not discourage new storage versions when they are the best design — just ask the user for
   confirmation.** If bumping a storage version is the cleanest way to solve a problem, recommend it
@@ -90,8 +96,8 @@ wire compatibility with `format-gates` v1).
   preserved and converted on read (e.g., `From<V27> for V28`). Nothing is rewritten in place to
   convert it.
 - **New versions are not written until ungated by the home bucket's ratchet.** Each bucket stores
-  its `formats` object (`formats::Gates`: active `storage` plus the retired `removed_fxfs` field,
-  serialized as `fxfs 66` for compatibility) at format time (`format-bucket` initializes `storage`
+  its gates in `metadata.json` (`formats::Gates`: active `storage` plus the retired `removed_fxfs`
+  field, serialized as `fxfs` 66) at format time (`format-bucket` initializes `storage`
   to this build's current version; `add-bucket` copies the root bucket's gates). Host writers
   consult `formats::Ratchet` (`ratchet.storage() >= N`) only where a format actually differs
   between `N-1` and `N`; existing per-format header numbers stay private to each format's decoder.

@@ -92,6 +92,7 @@ cladefs_rust_library(
         "@crates//:prost",
         "@crates//:rustc-hash",
         "@crates//:serde",
+        "@crates//:serde_json",
         "@crates//:sha2",
         "@crates//:thiserror",
     ] + _WASM_GETRANDOM_DEPS,

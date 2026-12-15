@@ -2079,10 +2079,15 @@ mod cli {
                     print!("{}", buckets_lines(&registry));
                 }
                 Self::Formats { url } => {
-                    let gates = cladefs::bucket::bucket_formats(&url).map_err(printable);
-                    let gates = gates.with_context(|| format!("reading {url}'s format gates"))?;
-                    let gates = gates.with_context(|| format!("{url} records no format gates"))?;
-                    print!("{}", formats_lines(gates));
+                    let metadata = cladefs::bucket::bucket_formats(&url).map_err(printable);
+                    let metadata =
+                        metadata.with_context(|| format!("reading {url}'s format gates"))?;
+                    let metadata =
+                        metadata.with_context(|| format!("{url} records no format gates"))?;
+                    print!("{}", formats_lines(metadata.gates()));
+                    let versions: Vec<String> =
+                        metadata.storage_versions.iter().map(u32::to_string).collect();
+                    println!("storage_versions {}", versions.join(" "));
                 }
                 Self::Ratchet { url, storage, removed_fxfs } => {
                     let (storage, removed_fxfs) = match (storage, removed_fxfs) {

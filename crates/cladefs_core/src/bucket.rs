@@ -418,12 +418,12 @@ pub fn bucket_registry(url: &str) -> Result<Option<Registry>, crate::Error> {
     on_buckets(bucket_cell::identity::registry(&*bucket))
 }
 
-/// cladefs: the storage-version ratchet gates in the root of the bucket at `url`, if any
-/// (`cladefsctl formats`, doc-28).
+/// cladefs: the metadata of the bucket at `url`, its storage-version ratchet's gates and the
+/// storage versions it holds objects of, if any (`cladefsctl formats`, doc-28, board 17383).
 #[cfg(not(madsim))]
-pub fn bucket_formats(url: &str) -> Result<Option<formats::Gates>, crate::Error> {
+pub fn bucket_formats(url: &str) -> Result<Option<bucket_cell::gates::Metadata>, crate::Error> {
     let bucket = crate::host_cell::bucket(url).map_err(crate::Error::new)?;
-    on_buckets(bucket_cell::gates::get(&*bucket))
+    on_buckets(bucket_cell::gates::metadata(&*bucket))
 }
 
 /// cladefs: monotonically advances the storage-version ratchet gates in the bucket at `url`
@@ -436,27 +436,30 @@ pub fn ratchet_bucket(
     removed_fxfs: Option<u32>,
 ) -> Result<(formats::Gates, bool), crate::Error> {
     let bucket = crate::host_cell::bucket(url).map_err(crate::Error::new)?;
-    let (gates, changed) =
-        on_buckets(bucket_cell::gates::ratchet(&*bucket, storage, removed_fxfs))?;
+    let ratcheted = on_buckets(bucket_cell::gates::ratchet(&*bucket, storage, removed_fxfs))?;
+    let gates = ratcheted.to;
     // Advance this process's cached ratchet for `url` immediately too (review 288 finding 1653).
     bucket_cell::Bucket::ratchet(&*bucket).advance(gates).map_err(crate::Error::new)?;
-    let own = on_buckets(bucket_cell::identity::get(&*bucket))?;
     if let Some(registry) = on_buckets(bucket_cell::identity::registry(&*bucket))? {
-        for entry in &registry.buckets {
-            if own.is_some_and(|id| id.number == entry.number) {
-                continue;
+        let own = match on_buckets(bucket_cell::identity::get(&*bucket))? {
+            Some(identity) => identity.number,
+            // A formatting's registry, written before its identity (board 16149): the root alone.
+            None if bucket_cell::identity::formatting(&registry).is_some() => {
+                bucket_cell::identity::ROOT
             }
-            if let Some(member_url) = &entry.details.url
-                && member_url != url
-            {
-                let member = crate::host_cell::bucket_of(member_url, entry.number)
-                    .map_err(crate::Error::new)?;
-                on_buckets(bucket_cell::gates::spread_to(gates, entry, &*member))?;
-                bucket_cell::Bucket::ratchet(&*member).advance(gates).map_err(crate::Error::new)?;
+            None => {
+                return Err(crate::Error::new(anyhow::anyhow!(
+                    "{url} has a buckets registry of {} buckets but no identity object: finish \
+                     its `cladefsctl format-bucket` or `add-bucket` before ratcheting",
+                    registry.buckets.len()
+                )));
             }
+        };
+        for entry in bucket_cell::gates::members(&registry, own) {
+            on_buckets(bucket_cell::gates::spread_to_member(gates, &*bucket, entry))?;
         }
     }
-    Ok((gates, changed))
+    Ok((gates, ratcheted.wrote))
 }
 
 /// cladefs: the bucket numbered `number`, as this host reaches it from its own (`CLADEFSD_BUCKET`):
