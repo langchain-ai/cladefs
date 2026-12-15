@@ -225,6 +225,7 @@ cladefs_rust_fuzz_test(
 
 _INTEGRATION_TEST_DEPS = _TEST_BIN_DEPS + [
     "//crates/block_device",
+    "//crates/fault_injection",
     "//crates/host_fs",
     "//crates/node_local",
     "//crates/extent_device",
@@ -249,6 +250,7 @@ _INTEGRATION_TESTS = {
     # its own Ordered and Fast WAL cases' included (board 16444).
     "latency_budget": {"linux": True, "common": True, "bins": [], "data": [], "isolated": True, "compile_data": ["tests/budget-known"], "tags": ["exclusive"], "env": {"CLADEFS_ISOLATED_JOBS": "1"}},
     "memory_cell": {"linux": True, "common": False, "bins": [], "data": [], "isolated": True},
+    "fdisk_shadow_fuzz": {"linux": True, "common": False, "bins": [], "data": [], "isolated": True, "tags": ["slow"], "timeout": "long"},
     "migration": {"linux": True, "common": False, "bins": ["cladefsd"], "data": [":peer_tls_testdata"], "tags": ["slow"]},
     "fuse": {"linux": True, "common": True, "bins": [], "data": [], "tags": ["fuse"]},
     "fuse_cold_mount": {"linux": True, "common": True, "bins": ["cladefsctl", "cladefsd"], "data": [], "tags": ["fuse"], "timeout": "long"},

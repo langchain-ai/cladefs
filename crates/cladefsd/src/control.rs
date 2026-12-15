@@ -1079,6 +1079,20 @@ impl ServedMemory {
             let _ = handle.join();
         }
     }
+
+    /// Waits for the `ServeMemory` serving thread to finish and returns its outcome so integration
+    /// tests can assert clean shutdown with no backend errors or unexpected connection teardowns.
+    #[cfg(all(
+        any(test, feature = "testing"),
+        any(target_os = "linux", target_os = "macos"),
+        not(madsim)
+    ))]
+    pub fn join_result(&mut self) -> Result<(), String> {
+        match self.handle.take() {
+            Some(handle) => handle.join().map_err(|_| "ServeMemory thread panicked".to_owned())?,
+            None => Ok(()),
+        }
+    }
 }
 
 /// cladefs: serves the memory cell at `cell_dir`, `tenant`'s, as the memory of the VM process that
@@ -1090,8 +1104,25 @@ async fn serve_memory_handle(
     cell_dir: &Path,
     served: MemoryServed,
 ) -> Result<ServedMemory, Errno> {
-    let MemoryServed { socket, owner: (uid, gid), connect_deadline, persist_deadline, diff_files } =
-        served;
+    let mut limits = crate::memory_backend::Limits::default();
+    if let Some(&configured) = daemon.disk_private_bytes.get() {
+        limits.disk_private_bytes = configured;
+        limits.disk_private_reclaim_on_pressure = configured > 0;
+    }
+    limits.connect = served.connect_deadline.unwrap_or(limits.connect);
+    limits.persist = served.persist_deadline.unwrap_or(limits.persist);
+    serve_memory_handle_with_limits(daemon, tenant, cell_dir, served, limits).await
+}
+
+#[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+async fn serve_memory_handle_with_limits(
+    daemon: &Arc<Daemon>,
+    tenant: u64,
+    cell_dir: &Path,
+    served: MemoryServed,
+    limits: crate::memory_backend::Limits,
+) -> Result<ServedMemory, Errno> {
+    let MemoryServed { socket, owner: (uid, gid), diff_files, .. } = served;
     let owner = match tenant {
         cladefs_core::host_cell::DEFAULT_TENANT => crate::server::default_tenant_on(daemon)?,
         _ => memory::tenant_on(daemon, tenant).ok_or(Errno::EPERM)?,
@@ -1118,13 +1149,6 @@ async fn serve_memory_handle(
         log::warn!("cladefsd: listening for a VM's memory at {}: {err}", socket.display());
         err.raw_os_error().map_or(Errno::EIO, Errno::from_raw)
     })?;
-    let mut limits = crate::memory_backend::Limits::default();
-    if let Some(&configured) = daemon.disk_private_bytes.get() {
-        limits.disk_private_bytes = configured;
-        limits.disk_private_reclaim_on_pressure = configured > 0;
-    }
-    limits.connect = connect_deadline.unwrap_or(limits.connect);
-    limits.persist = persist_deadline.unwrap_or(limits.persist);
     // It serves until the VM process goes, and says how that went.
     let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let listening = crate::memory_backend::Listening { listener, socket };
@@ -1592,6 +1616,37 @@ impl Daemon {
             diff_files: Vec::new(),
         };
         serve_memory_handle(self, cell.tenant, &cell_dir, served).await
+    }
+
+    /// Like [`Daemon::serve_memory_cell`], with explicit [`crate::memory_backend::Limits`] so
+    /// integration tests can exercise specific `F_DISK` private-page reclaim budgets without
+    /// mutating process-wide environment variables.
+    #[cfg(all(
+        any(test, feature = "testing"),
+        any(target_os = "linux", target_os = "macos"),
+        not(madsim)
+    ))]
+    pub async fn serve_memory_cell_with_limits(
+        self: &Arc<Self>,
+        cell: cladefs_core::CellId,
+        socket: PathBuf,
+        uid: u32,
+        gid: u32,
+        limits: crate::memory_backend::Limits,
+    ) -> Result<ServedMemory, Errno> {
+        if cell.id == 0 {
+            return Err(Errno::EINVAL);
+        }
+        let pool = Arc::clone(self.disk_pool().ok_or(Errno::ENOTSUP)?);
+        let cell_dir = cells::blocking(move || pool.find_cell(cell)?.ok_or(Errno::ENOENT)).await?;
+        let served = MemoryServed {
+            socket,
+            owner: (Some(uid), Some(gid)),
+            connect_deadline: None,
+            persist_deadline: None,
+            diff_files: Vec::new(),
+        };
+        serve_memory_handle_with_limits(self, cell.tenant, &cell_dir, served, limits).await
     }
 
     /// Deletes the managed cell `cell` from this host (and its bucket if persistent).

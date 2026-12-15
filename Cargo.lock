@@ -978,6 +978,7 @@ dependencies = [
  "extent_frame",
  "extent_keys",
  "fail",
+ "fault_injection",
  "formats",
  "futures",
  "fuzz_engine",

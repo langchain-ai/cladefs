@@ -53,6 +53,7 @@ cladefs_core = { workspace = true, features = ["failpoints", "testing", "tests-k
 cladefs_fs = { workspace = true, features = ["failpoints", "testing", "tests-kms"] }
 cladefs_wire = { workspace = true, features = ["failpoints", "testing", "tests-kms"] }
 extent_keys = { workspace = true, features = ["testing"] }
+fault_injection.workspace = true
 fuzz_engine.workspace = true
 block_device.workspace = true
 host_fs.workspace = true

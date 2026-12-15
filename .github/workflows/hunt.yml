@@ -25,6 +25,10 @@ on:
         description: "deep SanCov+CmpLog and Go coverage-guided fuzzing"
         type: boolean
         default: true
+      fdisk:
+        description: "deep Linux F_DISK shadow-disk differential fuzzing"
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -199,4 +203,59 @@ jobs:
         if: always()
         with:
           name: fuzz-hunt
+          path: hunt
+
+  # Boards #17386, #17396: deep nightly Linux F_DISK shadow-disk differential fuzzer across
+  # aggressive reclaim budgets (0, 1 MiB, 4 MiB), >4 MiB staged commits, CommitVq, cold-restore,
+  # S3 FaultProxy latency/5xx windows, and seccomp disk stalls/ENOSPC.
+  fdisk-shadow-fuzz:
+    name: F_DISK shadow fuzz (${{ matrix.shard }} of 4)
+    if: github.event_name == 'schedule' || inputs.fdisk
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install lld for Bazel host links
+        uses: ./.github/actions/apt-install
+        with:
+          packages: lld
+      - name: Bazel
+        uses: ./.github/actions/bazel
+        with:
+          cache-key: hunt-fdisk-shadow
+      - name: Let the tests use userfaultfd, and give their files room
+        run: |
+          sudo setfacl -m "u:$USER:rw" /dev/userfaultfd
+          sudo mkdir -p /mnt/tmp
+          sudo chown "$USER" /mnt/tmp
+          echo TMPDIR=/mnt/tmp >> "$GITHUB_ENV"
+      - name: Run F_DISK shadow-disk fuzzer shard
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          seed=$(( $(date -u +%Y%m%d) * 10000 + GITHUB_RUN_NUMBER * 16 + SHARD + 1 ))
+          mkdir -p hunt
+          echo "# At $GITHUB_SHA: bazel test --test_timeout=1800 --test_env=CLADEFS_FDISK_FUZZ_SEED=$seed --test_env=CLADEFS_FDISK_FUZZ_SEEDS=4 --test_env=CLADEFS_FDISK_FUZZ_OPS=150 //crates/cladefs:fdisk_shadow_fuzz_test" > hunt/replay
+          status=0
+          bazel test --test_timeout=1800 --test_output=all --test_arg=--nocapture \
+            --test_env="CLADEFS_FDISK_FUZZ_SEED=$seed" \
+            --test_env="CLADEFS_FDISK_FUZZ_SEEDS=4" \
+            --test_env="CLADEFS_FDISK_FUZZ_OPS=150" \
+            //crates/cladefs:fdisk_shadow_fuzz_test > hunt/fdisk.log 2>&1 || status=$?
+          {
+            echo "### F_DISK shadow fuzz shard $SHARD (seed=$seed)"
+            echo '```'
+            grep -E 'PASSED|FAILED|ORACLE [123] VIOLATION|panicked' hunt/fdisk.log || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          tail -n 120 hunt/fdisk.log
+          exit "$status"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: fdisk-shadow-fuzz-${{ matrix.shard }}
           path: hunt
