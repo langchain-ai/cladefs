@@ -144,6 +144,9 @@ jobs:
         with:
           go-version: stable
           cache-dependency-path: go/go.sum
+      # Each suite logs to its own file (in the artifact), and the step ends with what
+      # scripts/fuzz-digest.py finds in them, in its log and its summary: the logs run to
+      # thousands of lines, and their tail showed only the madsim suite's (board 17465).
       - name: Run Bazel SanCov+CmpLog fuzz suites (30s per harness)
         run: |
           mkdir -p hunt/fuzz-artifacts
@@ -159,14 +162,16 @@ jobs:
             --test_env="CLADEFS_FUZZ_SECS=30" \
             --test_env="CLADEFS_FUZZ_SEED=$seed" \
             --test_env="CLADEFS_FUZZ_ARTIFACT_DIR=$PWD/hunt/fuzz-artifacts" \
-            //:madsim_fuzz_tests >> hunt/fuzz.log 2>&1 || status=$?
+            //:madsim_fuzz_tests > hunt/madsim-fuzz.log 2>&1 || status=$?
+          scripts/fuzz-digest.py hunt/fuzz.log hunt/madsim-fuzz.log > hunt/fuzz-digest.txt
           {
             echo "### Coverage-guided fuzzing (seed=$seed)"
             echo '```'
-            grep -E '^fuzz\[|FUZZ CRASH|PASSED|FAILED' hunt/fuzz.log || true
+            grep -hE '^fuzz\[' hunt/fuzz.log hunt/madsim-fuzz.log || true
+            cat hunt/fuzz-digest.txt
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-          cat hunt/fuzz.log | tail -n 120
+          cat hunt/fuzz-digest.txt
           exit "$status"
       - name: Run Go native coverage-guided fuzzers (15s each)
         run: |

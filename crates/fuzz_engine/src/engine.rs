@@ -416,7 +416,7 @@ where
     if let Some(dir) = &config.artifact_dir {
         save_artifact(dir, "crash", hash, &minimized);
     }
-    let msg = panic_message(&original_panic);
+    let msg = panic_message(original_panic);
     eprintln!(
         "\n=== FUZZ CRASH in `{}` ===\n\
          panic: {msg}\n\
@@ -491,13 +491,17 @@ where
     catch_unwind(AssertUnwindSafe(|| target(input))).is_err()
 }
 
-fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
-    if let Some(s) = payload.downcast_ref::<&str>() {
-        (*s).to_owned()
-    } else if let Some(s) = payload.downcast_ref::<String>() {
-        s.clone()
-    } else {
-        "non-string panic payload".to_owned()
+/// A panic's message. The payload is taken as the `Box` `catch_unwind`
+/// returns: a `&Box` would coerce to a `&dyn Any` of the box itself, which
+/// no message is.
+fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    match payload.downcast::<String>() {
+        Ok(s) => *s,
+        Err(payload) => match payload.downcast::<&str>() {
+            Ok(s) => (*s).to_owned(),
+            // A payload of another type (`panic_any`) has no message to say.
+            Err(_) => "non-string panic payload".to_owned(),
+        },
     }
 }
 
@@ -642,5 +646,24 @@ mod tests {
         };
         let shrunk = minimize_crash(&cfg, &mut target, &input);
         assert_eq!(shrunk, b"BOOM");
+    }
+
+    /// A crash's report carries its panic's message, a literal's or a
+    /// formatted one's (an `assert_eq!`'s), so that a log names the failure.
+    #[test]
+    fn crash_report_carries_the_panic_message() {
+        let cfg = FuzzConfig::new("message_test").heap_limit_bytes(0);
+        let mut target = |b: &[u8]| match b {
+            b"lit" => panic!("a literal"),
+            _ => assert_eq!(b.len(), 1),
+        };
+        for (input, expected) in [(&b"lit"[..], "a literal"), (b"fmt", "left: 3")] {
+            let original = catch_unwind(AssertUnwindSafe(|| target(input))).unwrap_err();
+            let report =
+                catch_unwind(AssertUnwindSafe(|| handle_crash(&cfg, &mut target, input, original)))
+                    .unwrap_err();
+            let report = panic_message(report);
+            assert!(report.contains(expected), "{report}");
+        }
     }
 }
