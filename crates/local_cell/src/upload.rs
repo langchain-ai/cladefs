@@ -2304,7 +2304,7 @@ impl<D: Dir> Uploader<D> {
             Ok(None) => return Err((Failure::msg("no writer: no versions"), scratch)),
             Err(err) => return Err((err, scratch)),
         };
-        let Some(named) = writer.versions().await.into_iter().find(|v| v.id == version) else {
+        let Some(named) = writer.versions().into_iter().find(|v| v.id == version) else {
             return Err((Failure::VersionDropped, scratch));
         };
         let origin = Origin { parent: cell, at: named.at, epoch: named.epoch };
@@ -2375,7 +2375,6 @@ impl<D: Dir> Uploader<D> {
             .ok_or_else(|| Failure::msg("no writer: no versions"))?;
         let named = writer
             .versions()
-            .await
             .into_iter()
             .find(|v| v.id == version)
             .ok_or(Failure::VersionDropped)?;
@@ -2473,12 +2472,13 @@ impl<D: Dir> Uploader<D> {
     /// cladefs: the cell's versions (doc-18, TASK-476): those its cell's head names, uploaded,
     /// as its writer last swapped it, oldest first; then those its commits cut that the head names
     /// not yet, local, each by its commit's number, which [`Remote::uploaded`] waits for. None of a
-    /// version's or a cell at a version, which has no writer.
-    pub async fn versions(&self) -> Versions {
+    /// version's or a cell at a version, which has no writer. Never waits: neither for the bucket
+    /// nor for a change of the head under way (board 17463).
+    pub fn versions(&self) -> Versions {
         loop {
             let before = self.shared.head_acknowledged();
             let uploaded = match self.shared.writer() {
-                Some(writer) => writer.versions().await,
+                Some(writer) => writer.versions(),
                 None => Vec::new(),
             };
             // Sample local cuts BEFORE the final watermark check so a concurrent reader cannot
@@ -2492,10 +2492,10 @@ impl<D: Dir> Uploader<D> {
         }
     }
 
-    /// cladefs: [`Uploader::versions`], unless its writer's head is busy this instant: what a test
-    /// reads without awaiting, its daemon's state taken at one instant (board 15001). Returns
-    /// `(versions, settled)` where `settled` is `false` while lazy open is still settling
-    /// (review 1031 #5659).
+    /// cladefs: [`Uploader::versions`], unless its writer's head is changing this instant or its
+    /// acknowledgements moved on while read: what a test reads without awaiting, its daemon's
+    /// state taken at one instant (board 15001). Returns `(versions, settled)` where `settled` is
+    /// `false` while lazy open is still settling (review 1031 #5659).
     #[cfg(madsim)]
     pub fn try_versions(&self) -> Option<(Versions, bool)> {
         let before = self.shared.head_acknowledged();
@@ -2706,8 +2706,7 @@ impl<D: Dir> Uploader<D> {
             .born_writer()
             .await?
             .ok_or_else(|| Failure::msg("no writer: no versions"))?;
-        let named: BTreeSet<u64> =
-            writer.versions().await.iter().map(|version| version.id).collect();
+        let named: BTreeSet<u64> = writer.versions().iter().map(|version| version.id).collect();
         let local = (self.cell().local_versions(self.shared.head_acknowledged()).into_iter())
             .filter(|(_, cut)| ids.contains(&cut.id))
             .map(|(commit, _)| commit)
@@ -3816,7 +3815,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                         // in flight during a periodic checkpoint, or past a failed one; versions,
                         // named in the head, also those persisted across an unclean stop.
                         let uncheckpointed = acknowledged_segments.saturating_sub(checkpointed);
-                        let head = writer.head().await;
+                        let head = writer.head();
                         let checkpoint_at = head.checkpoint.map(|(at, _)| at);
                         let uncovered = |segment: u64| checkpoint_at.is_none_or(|at| segment > at);
                         let no_checkpoint_yet = checkpoint_at.is_none();
@@ -5307,7 +5306,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         // recovery so routed member cells respect their member bucket's ratchet (board 15225).
         recovering.with_bucket_storage(writer.storage());
 
-        let head_now = writer.head().await;
+        let head_now = writer.head();
         let head_level = head_now.level;
         let head_wal = writer.wal();
         let is_wal = self.options.fsync == bucket_cell::layout::Fsync::Wal

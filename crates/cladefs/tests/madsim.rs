@@ -1179,6 +1179,82 @@ async fn boot_within_budgets(level: budgets::Level) {
     manager().spawn(booting).await.unwrap();
 }
 
+/// cladefs (board 17463): a version made of an open cell, and its versions listed, local work,
+/// answer while the bucket is down, though a change of the cell's head waits it out meanwhile,
+/// retried the whole while under the writer's lock of its head: a version shared just before the
+/// bucket went down. A version made waited for that lock to read the versions its head named, and
+/// hung for as long as the bucket was down (`wal_block_device_overwrite_coalescing_and_snapshots`,
+/// behind a state's PUT, its bucket healed only once the version was made).
+#[madsim::test]
+async fn versions_answer_while_a_head_change_waits_out_the_bucket() {
+    use bucket_cell::faults::Odds;
+    use cladefs::cladefsd::control::proto::{ListVersionsRequest, ShareVersionRequest};
+    // Far more than local work takes, far less than the bucket is down for.
+    const LOCAL: Duration = Duration::from_secs(5);
+    let (bucket, faults) = world();
+    faults.set(Odds::NONE);
+    let (nodes, _roots) = hosts(1, &bucket);
+    let _ended = Ended(vec![nodes[0].id()]);
+    let mgr = manager();
+    let (ready_tx, ready_rx) = futures::channel::oneshot::channel::<(u64, u64)>();
+    let (go_tx, go_rx) = futures::channel::oneshot::channel::<()>();
+    let (made_tx, made_rx) = futures::channel::oneshot::channel();
+    // A guest holds the cell open throughout, as a VM does: a version of it made and uploaded, then,
+    // the bucket down, another made.
+    let _guest = nodes[0].spawn(async move {
+        let guest = guest().await;
+        let cell = guest.open_new(0, 64 << 20).await.unwrap();
+        guest.write(cladefs::ExtentId { cell, sequence: 1 }, 0, &block_of(17463, 1)).await.unwrap();
+        guest.commit(cladefs::Commit::Uploaded).await.unwrap();
+        let named = guest.make_version().await.unwrap();
+        guest.commit(cladefs::Commit::Uploaded).await.unwrap();
+        ready_tx.send((cell, named)).unwrap();
+        go_rx.await.unwrap();
+        guest.write(cladefs::ExtentId { cell, sequence: 2 }, 0, &block_of(17463, 2)).await.unwrap();
+        guest.commit(cladefs::Commit::Ordered).await.unwrap();
+        let made = madsim::time::timeout(LOCAL, guest.make_version()).await;
+        made_tx.send(made.map(Result::unwrap)).unwrap();
+        std::future::pending::<()>().await;
+    });
+    let (cell, named) = ready_rx.await.unwrap();
+
+    faults.set(Odds { fail_before: 1.0, ..Odds::NONE });
+    // The head changed to share the version named, which waits until the bucket heals.
+    let sharing = mgr.spawn(async move {
+        let sharing = ShareVersionRequest { tenant: 0, cell, version: named, shared: true };
+        connect(1).await.share_version(sharing).await
+    });
+    madsim::time::sleep(Duration::from_secs(1)).await;
+    go_tx.send(()).unwrap();
+    let made = made_rx.await.unwrap().expect("a version made while the bucket is down answers");
+    let listed = mgr
+        .spawn(async move {
+            let listing = ListVersionsRequest { tenant: 0, cell };
+            madsim::time::timeout(LOCAL, connect(1).await.list_versions(listing)).await
+        })
+        .await
+        .unwrap()
+        .expect("a cell's versions listed while the bucket is down answer")
+        .unwrap()
+        .into_inner()
+        .versions;
+    let ids: Vec<_> = listed.iter().map(|version| (version.id, version.uploaded)).collect();
+    assert_eq!(ids, [(named, true), (made, false)], "the versions listed: {listed:?}");
+
+    // Healed, the version shared, and the one made named.
+    faults.set(Odds::NONE);
+    sharing.await.unwrap().unwrap();
+    mgr.spawn(async move {
+        connect(1).await.sync_cell(SyncCellRequest { tenant: 0, cell }).await.unwrap();
+        let listing = ListVersionsRequest { tenant: 0, cell };
+        let listed = connect(1).await.list_versions(listing).await.unwrap().into_inner().versions;
+        let ids: Vec<_> = listed.iter().map(|v| (v.id, v.uploaded, v.shared)).collect();
+        assert_eq!(ids, [(named, true, true), (made, true, false)], "healed: {listed:?}");
+    })
+    .await
+    .unwrap();
+}
+
 /// TASK-685.6: a simulated guest of host 1's writes a block and commits it, uploaded; once it is
 /// gone and host 2 has taken its cell, a guest of host 2's reads the block as written: through the
 /// daemons' own handling of a VM process's requests, its connection in memory.

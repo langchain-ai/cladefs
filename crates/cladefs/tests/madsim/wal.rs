@@ -66,6 +66,18 @@ async fn wait_for_wal_id(host: u8) -> String {
     panic!("host {host} never reported a non-empty wal_id in GetStats");
 }
 
+/// How long a host's background drainer may take, from its start, to clear a recovered cell's
+/// `head.wal` in a world whose bucket spaces writes of a key `spacing` apart ([`world_spaced`]),
+/// BUGGIFY on: its take and its detach write the cell's head, each after the spacing; those two
+/// and its first state may each be held once, up to [`bucket_cell::object_bucket::ZOMBIE_HOLD`],
+/// and its segment's create twice (a site for any write, one for segments'); a second's slack for
+/// retries' backoffs and the seeded bucket's moments out of reach (board 17463: a bound of 20 s
+/// with 5 s spacing failed on two holds of 6.8 s and 7.1 s, the drainer never stuck).
+fn drained_within(spacing: Duration) -> Duration {
+    const HOLDS: u32 = 5;
+    2 * spacing + HOLDS * bucket_cell::object_bucket::ZOMBIE_HOLD + Duration::from_secs(1)
+}
+
 /// Gives `bucket`, a world's empty one, its `formats` at storage `storage` before any host boots
 /// on it, as a formatting by an older build left it: its hosts boot gated there.
 async fn format_at_storage(bucket: &Arc<RoutedBucket>, storage: u32) {
@@ -2132,7 +2144,8 @@ async fn multi_disk_per_disk_wals_isolation_and_parallel_speedup() {
 #[madsim::test]
 async fn multi_disk_degraded_boot_disk0_offline_serves_disk1_wal() {
     let _latency = WalLatencyGuard::nvme();
-    let (bucket, faults, _) = world_spaced(Duration::from_secs(5));
+    let spacing = Duration::from_secs(5);
+    let (bucket, faults, _) = world_spaced(spacing);
     faults.set(bucket_cell::faults::Odds::NONE);
     let (nodes, roots) = hosts_keeping(1, &bucket, Kept::multi_disk(1));
     let _ended = crate::Ended(nodes.iter().map(|n| n.id()).collect());
@@ -2275,7 +2288,7 @@ async fn multi_disk_degraded_boot_disk0_offline_serves_disk1_wal() {
 
     // Verify the degraded host's background WAL drainer finishes draining `wal_cell` from
     // `<disk1>/wal`, and that BOTH `ordered_cell` and `wal_cell` recovered every committed byte.
-    wait_head_wal_cleared(&bucket, wal_cell, Duration::from_secs(20)).await.unwrap();
+    wait_head_wal_cleared(&bucket, wal_cell, drained_within(spacing)).await.unwrap();
     for attempt in 0..40 {
         match verify_blocks(node(), ordered_cell, BTreeMap::from([(2, b_ord.clone())])).await {
             Ok(()) => break,
