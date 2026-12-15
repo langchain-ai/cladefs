@@ -74,6 +74,43 @@ pub(super) fn serve_on(daemon: &Arc<Daemon>, listener: UnixListener) {
     serve_default_guarded(daemon, listener, stop, accepting);
 }
 
+/// Tracks connections accepted by one scoped VM socket listener so teardown can signal them to
+/// close and wait until every connection has dropped its [`Tenant`] and cells (board 17360).
+#[cfg(not(madsim))]
+pub(crate) struct ListenerConnections {
+    work: Arc<crate::drain::Work>,
+    closing: tokio::sync::watch::Sender<bool>,
+}
+
+#[cfg(not(madsim))]
+impl ListenerConnections {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            work: Arc::new(crate::drain::Work::new()),
+            closing: tokio::sync::watch::channel(false).0,
+        })
+    }
+
+    /// Signals every connection accepted on this listener to close and waits until all of them
+    /// have finished tearing down and dropped their [`Tenant`] references.
+    pub(crate) async fn close_and_drain(&self) {
+        self.closing.send_replace(true);
+        self.work.done().await;
+    }
+
+    fn track(&self) -> (crate::drain::Doing, tokio::sync::watch::Receiver<bool>) {
+        (self.work.track(), self.closing.subscribe())
+    }
+}
+
+/// Optional per-listener isolation and connection tracking passed to [`serve_as_guarded_with_lock`].
+#[derive(Default)]
+struct ListenerScope {
+    peer_pid: Option<u32>,
+    #[cfg(not(madsim))]
+    connections: Option<Arc<ListenerConnections>>,
+}
+
 /// Serves the default tenant's VM socket on `daemon` with a pre-created `stop` pipe and
 /// pre-acquired `accepting` drain guard (so `drain_daemon` tracks the listener from before
 /// `bind`; board 15191, review 362 #2130-#2131).
@@ -85,9 +122,15 @@ pub(super) fn serve_default_guarded(
 ) {
     let _serving = crate::Serving::begin(daemon);
     let serving = Arc::clone(daemon);
-    serve_as_guarded_with_lock(daemon, listener, None::<()>, stop, accepting, None, move || {
-        default_tenant_on(&serving)
-    });
+    serve_as_guarded_with_lock(
+        daemon,
+        listener,
+        None::<()>,
+        stop,
+        accepting,
+        ListenerScope::default(),
+        move || default_tenant_on(&serving),
+    );
 }
 
 /// Like [`serve_default_guarded`], retaining `bound._lock` until after `bound.listener` closes
@@ -108,7 +151,7 @@ pub(super) fn serve_default_owned(
         Some(bound._lock),
         stop,
         accepting,
-        None,
+        ListenerScope::default(),
         move || default_tenant_on(&serving),
     );
 }
@@ -138,7 +181,34 @@ pub(super) fn serve_tenant_guarded(
         None,
         stop,
         accepting,
-        peer_pid,
+        ListenerScope {
+            peer_pid,
+            #[cfg(not(madsim))]
+            connections: None,
+        },
+        move || Ok(tenant.clone()),
+    );
+}
+
+/// Like [`serve_tenant_guarded`], tracking every accepted connection in `connections` so scoped
+/// socket teardown can drain them cleanly (board 17360).
+#[cfg(not(madsim))]
+pub(super) fn serve_tenant_scoped(
+    daemon: &Arc<Daemon>,
+    listener: UnixListener,
+    tenant: Arc<Tenant>,
+    stop: Arc<StopAccepting>,
+    accepting: crate::drain::Doing,
+    peer_pid: Option<u32>,
+    connections: Arc<ListenerConnections>,
+) {
+    serve_as_guarded_with_lock::<()>(
+        daemon,
+        listener,
+        None,
+        stop,
+        accepting,
+        ListenerScope { peer_pid, connections: Some(connections) },
         move || Ok(tenant.clone()),
     );
 }
@@ -153,9 +223,15 @@ pub(super) fn serve_tenant_owned<L>(
     stop: Arc<StopAccepting>,
     accepting: crate::drain::Doing,
 ) {
-    serve_as_guarded_with_lock(daemon, listener, Some(lock), stop, accepting, None, move || {
-        Ok(tenant.clone())
-    });
+    serve_as_guarded_with_lock(
+        daemon,
+        listener,
+        Some(lock),
+        stop,
+        accepting,
+        ListenerScope::default(),
+        move || Ok(tenant.clone()),
+    );
 }
 
 /// Serves the VM processes of `tenant` that connect to `listener` on the process's default daemon
@@ -251,7 +327,7 @@ fn serve_as_guarded_with_lock<L>(
     lock: Option<L>,
     stop: Arc<StopAccepting>,
     accepting_work: crate::drain::Doing,
-    peer_pid: Option<u32>,
+    scope: ListenerScope,
     tenant: impl Fn() -> Result<Arc<Tenant>, Errno>,
 ) {
     // Keep drop order `_accepting` -> `listener` -> `_lock` -> `_accepting_work`: `_accepting`
@@ -282,7 +358,7 @@ fn serve_as_guarded_with_lock<L>(
         match listener.accept() {
             Ok((stream, _)) => {
                 failing = false;
-                if let Some(expected_pid) = peer_pid {
+                if let Some(expected_pid) = scope.peer_pid {
                     match stream_peer_pid(&stream) {
                         Ok(actual) if actual == expected_pid => {}
                         Ok(actual) => {
@@ -302,6 +378,17 @@ fn serve_as_guarded_with_lock<L>(
                     }
                 }
                 if let Ok(tenant) = tenant() {
+                    #[cfg(not(madsim))]
+                    {
+                        let scoped_conn = scope.connections.as_ref().map(|c| c.track());
+                        drop(start_connection_scoped(
+                            stream.into(),
+                            tenant,
+                            Connector::Socket,
+                            scoped_conn,
+                        ));
+                    }
+                    #[cfg(madsim)]
                     drop(start_connection(stream.into(), tenant, Connector::Socket));
                 }
             }
@@ -1216,6 +1303,21 @@ fn start_connection(
     tenant: Arc<Tenant>,
     connector: Connector,
 ) -> mpsc::Receiver<()> {
+    start_connection_scoped(
+        stream,
+        tenant,
+        connector,
+        #[cfg(not(madsim))]
+        None,
+    )
+}
+
+fn start_connection_scoped(
+    stream: crate::wire::Stream,
+    tenant: Arc<Tenant>,
+    connector: Connector,
+    #[cfg(not(madsim))] scoped: Option<(crate::drain::Doing, tokio::sync::watch::Receiver<bool>)>,
+) -> mpsc::Receiver<()> {
     let daemon = Arc::clone(&tenant.daemon);
     let (done, finished) = mpsc::channel();
     #[cfg_attr(madsim, allow(unused_mut))]
@@ -1240,12 +1342,23 @@ fn start_connection(
     };
     #[cfg(not(madsim))]
     let wire_opening = counted.wire_opening.take();
+    #[cfg(not(madsim))]
+    let (conn_doing, closing_rx) = match scoped {
+        Some((doing, rx)) => (Some(doing), Some(rx)),
+        None => (None, None),
+    };
     daemon.spawn(async move {
         #[cfg(not(madsim))]
-        run_connection(stream, tenant, connector, wire_opening).await;
+        let _conn_doing = conn_doing;
+        let _counted = counted;
+        let _connected = connected;
+        #[cfg(not(madsim))]
+        run_connection(stream, tenant, connector, wire_opening, closing_rx).await;
         #[cfg(madsim)]
         run_connection(stream, tenant, connector).await;
-        drop((connected, counted));
+        drop((_connected, _counted));
+        #[cfg(not(madsim))]
+        drop(_conn_doing);
         // Its waiter gone: nothing to tell.
         let _ = done.send(());
     });
@@ -1270,6 +1383,7 @@ async fn run_connection(
     tenant: Arc<Tenant>,
     connector: Connector,
     #[cfg(not(madsim))] wire_opening: Option<crate::embedded::WireOpeningGuard>,
+    #[cfg(not(madsim))] closing_rx: Option<tokio::sync::watch::Receiver<bool>>,
 ) {
     let daemon = Arc::clone(&tenant.daemon);
     let sender = match stream.try_clone().and_then(|clone| {
@@ -1299,6 +1413,7 @@ async fn run_connection(
         }
     };
     let (alive, gone_for_good) = tokio::sync::oneshot::channel::<std::convert::Infallible>();
+    let alive = Arc::new(alive);
     let connection = Arc::new_cyclic(|this| Connection {
         this: this.clone(),
         tenant,
@@ -1357,12 +1472,28 @@ async fn run_connection(
         report: stats::Report::new(&daemon, &peer.sender),
         page_ins: Arc::new(tokio::sync::Semaphore::new(PAGE_INS)),
         named: OnceLock::new(),
-        alive: Some(alive),
+        alive,
     });
     match AsyncReceiver::new(stream) {
         Ok(receiver) => {
             let (gone, mut went) = tokio::sync::oneshot::channel();
             daemon.spawn(receive(connection.clone(), receiver, gone));
+            #[cfg(not(madsim))]
+            let scoped_closing = async {
+                match closing_rx {
+                    Some(mut rx) => {
+                        // Only explicit `close_and_drain` (`true`) closes live connections;
+                        // dropping `VmSocketGuard` alone stops accepting new connections without
+                        // disconnecting established ones.
+                        if rx.wait_for(|c| *c).await.is_err() {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            #[cfg(madsim)]
+            let scoped_closing = std::future::pending::<()>();
             // cladefs: its process gone, so is it, whoever it left the socket's end to, as a child,
             // which would hold its cell open for good (TASK-79.101). And as the daemon drains,
             // its VM told so, as at the daemon's exit, and its cell closed as a connection going
@@ -1375,6 +1506,19 @@ async fn run_connection(
                         Ok(()) => peer.sender.shutdown(),
                         Err(err) => log::error!("cladefsd: waiting for a VM process to exit: {err}"),
                     }
+                    #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+                    connection.stop_guest_stream();
+                    connection.end_receiving();
+                    went.await
+                }
+                () = scoped_closing => {
+                    // `VmSocketGuard::close_and_drain` runs only after `Export::stop` and
+                    // `drop(export)` have already cleanly unmounted, flushed, and stopped the
+                    // export helper (or on failed startup). Shut down immediately without the
+                    // daemon-drain unmap handshake; `Peer::gone(connection.reaches_pages())`
+                    // below still waits for any mapped peer to exit before freeing memory.
+                    connection.closing.store(true, Ordering::Release);
+                    peer.sender.shutdown();
                     #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
                     connection.stop_guest_stream();
                     connection.end_receiving();
@@ -2351,10 +2495,11 @@ pub(super) struct Connection {
     /// cladefs: the trace of its guest's reads, from its cell's opening, if the daemon writes
     /// traces (`CLADEFSD_READ_TRACES`, TASK-702.1): written as it goes ([`finish_connection`]).
     reads: OnceLock<crate::reads::Trace>,
-    /// What says, as it drops, that the connection has: dropped after its cell, window and open
-    /// extents, and its hold of its cell's path (TASK-79.34), by its teardown ([`Connection`]'s
-    /// drop).
-    alive: Option<tokio::sync::oneshot::Sender<std::convert::Infallible>>,
+    /// What says, as it drops, that the connection has: dropped after its cell, window, open
+    /// extents, tenant (`pinned_version`), and hold of its cell's path (TASK-79.34, board 17360).
+    /// Must remain the last field of [`Connection`] so its struct-held clone drops strictly after
+    /// `self.tenant`, while [`Connection::drop`] moves a second clone into the async teardown task.
+    alive: Arc<tokio::sync::oneshot::Sender<std::convert::Infallible>>,
 }
 
 /// Where a connection is in its life ([`Connection::phase`]): one `OPEN` at a time, and one cell
@@ -2444,7 +2589,8 @@ impl Drop for Connection {
         let window = self.window.get_mut().get_mut().unwrap_or_else(PoisonError::into_inner).take();
         let phase = self.phase.get_mut().get_mut().unwrap_or_else(PoisonError::into_inner);
         let phase = std::mem::replace(phase, Phase::Unopened);
-        let alive = self.alive.take();
+        let alive = Arc::clone(&self.alive);
+        let tenant = Arc::clone(&self.tenant);
         // Its cell, opened under its hold, says as it closes, which the table waits for
         // (`cell_table::SaysClosed`, board 14748).
         let closing = open_cell.and_then(|open_cell| {
@@ -2462,6 +2608,7 @@ impl Drop for Connection {
             }
             drop(window);
             drop(phase);
+            drop(tenant);
             drop(alive);
         }));
     }
@@ -6047,7 +6194,7 @@ mod malformed_ack_tests {
             report: stats::Report::new(&daemon, &peer.sender),
             page_ins: Arc::new(tokio::sync::Semaphore::new(PAGE_INS)),
             named: OnceLock::new(),
-            alive: Some(alive),
+            alive: Arc::new(alive),
         });
 
         let (priv_tx, priv_rx) = tokio::sync::oneshot::channel();

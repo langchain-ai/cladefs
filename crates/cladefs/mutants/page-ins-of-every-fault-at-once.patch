@@ -11,5 +11,5 @@
 -        page_ins: Arc::new(tokio::sync::Semaphore::new(PAGE_INS)),
 +        page_ins: Arc::new(tokio::sync::Semaphore::new(tokio::sync::Semaphore::MAX_PERMITS)),
          named: OnceLock::new(),
-         alive: Some(alive),
+         alive,
      });

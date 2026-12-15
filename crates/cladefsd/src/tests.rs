@@ -903,7 +903,8 @@ fn named_reader_exports_share_one_cut_and_reject_new_opens() {
     use crate::export::{self, Backend, Counters, Export, Protocol, Spec};
     use std::sync::{Arc, Mutex, Weak};
     type Reader = cladefs_core::read_only::VersionReader;
-    struct BackendState(Mutex<Vec<Weak<Reader>>>);
+    #[derive(Default)]
+    struct BackendState(Mutex<Vec<Weak<Reader>>>, Mutex<Vec<cladefs_wire::CellClient>>);
     struct Server(
         Counters,
         Arc<block_device::BlockDevice>,
@@ -935,6 +936,13 @@ fn named_reader_exports_share_one_cut_and_reject_new_opens() {
                 block_device::Options { max_extent_blocks: 512 },
             )
             .unwrap();
+            // Keep a second client open past `export::stop` to verify scoped socket teardown
+            // disconnects and drains lingering connections before releasing the version reader.
+            let lingering = cladefs_wire::DaemonConnection::connect(&socket)
+                .unwrap()
+                .open_cell(spec.key.0)
+                .unwrap();
+            self.1.lock().unwrap().push(lingering);
             Ok(Box::new(Server(Counters::default(), blocks, socket, spec.key.0)))
         }
     }
@@ -982,7 +990,7 @@ fn named_reader_exports_share_one_cut_and_reject_new_opens() {
         host_fs::create_dir_all(shard).unwrap();
     }
     daemon.configure_part_cache(&shards, crate::storage::DEFAULT_PART_CACHE_BYTES).unwrap();
-    let backend = Arc::new(BackendState(Mutex::default()));
+    let backend = Arc::new(BackendState::default());
     daemon.exports.use_backend(backend.clone());
     let path = root.join("image");
     let (client, served) = connect(&path, 1 << 24);
@@ -1037,6 +1045,9 @@ fn named_reader_exports_share_one_cut_and_reject_new_opens() {
         }
         assert!(backend.0.lock().unwrap().iter().all(|r| r.upgrade().is_none()));
     });
+    for client in backend.1.lock().unwrap().iter() {
+        assert!(client.info().is_err());
+    }
 }
 
 #[test]

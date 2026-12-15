@@ -203,11 +203,20 @@ pub(super) fn thread(
     name: &'static str,
     work: impl FnOnce() + Send + 'static,
 ) -> std::io::Result<()> {
+    thread_joinable(name, work)?;
+    Ok(())
+}
+
+/// Like [`thread`], returning its [`std::thread::JoinHandle`] so scoped listeners (such as per-VM
+/// and per-export sockets) can wait for the supervised thread to exit on teardown.
+pub(super) fn thread_joinable(
+    name: &'static str,
+    work: impl FnOnce() + Send + 'static,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new().name(name.into()).spawn(move || {
         let _supervised = supervised(name);
         work()
-    })?;
-    Ok(())
+    })
 }
 
 /// cladefs: the calling thread doing the daemon's service `name`, a duty of the whole process's,

@@ -48,21 +48,69 @@ pub struct VmCellGrant {
 }
 
 /// Guard for a per-VM cell-scoped Unix socket listener started by
-/// [`Daemon::serve_vm_socket_for_cell`] or [`Daemon::serve_vm_socket_for_cells`]. Dropping stops
-/// accepting new connections and removes the socket path.
+/// [`Daemon::serve_vm_socket_for_cell`], [`Daemon::serve_vm_socket_for_cells`], or
+/// [`Daemon::serve_vm_socket_for_version`]. Dropping stops accepting new connections, unlinks the
+/// socket path, and joins the listener thread (drop off Tokio worker threads, e.g. via
+/// `spawn_blocking`).
 #[cfg(not(madsim))]
 pub struct VmSocketGuard {
     daemon: Arc<Daemon>,
     stop: Arc<server::StopAccepting>,
-    socket: PathBuf,
+    socket: Option<PathBuf>,
+    listener_thread: Option<std::thread::JoinHandle<()>>,
+    connections: Arc<server::ListenerConnections>,
+}
+
+#[cfg(not(madsim))]
+impl VmSocketGuard {
+    fn stop_and_unlink(
+        daemon: &Daemon,
+        stop: &Arc<server::StopAccepting>,
+        socket: Option<PathBuf>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    ) {
+        server::stop_listener(daemon, stop);
+        if let Some(socket) = socket {
+            // Real host Unix socket file cleanup, outside the simulation.
+            let _ = std::fs::remove_file(&socket);
+        }
+        if let Some(handle) = handle {
+            // Joining for teardown; a panicked supervised thread already aborted the daemon.
+            let _ = handle.join();
+        }
+    }
+
+    /// Stops accepting new connections, unlinks the socket, joins the listener thread (dropping
+    /// its [`server::Tenant`] and any pinned [`cladefs_core::read_only::VersionReader`]), and
+    /// signals and drains every connection previously accepted on this socket (board 17360).
+    pub(crate) async fn close_and_drain(self) {
+        server::stop_listener(&self.daemon, &self.stop);
+        let connections = Arc::clone(&self.connections);
+        // Move `self` into the blocking task so `VmSocketGuard::drop` unlinks the socket and joins
+        // the listener thread off Tokio workers; even if the blocking pool rejects the closure
+        // during runtime shutdown, dropping the closure still runs `Drop` so the listener is never
+        // detached or left accepting.
+        if let Err(err) = cells::blocking(move || {
+            drop(self);
+            Ok(())
+        })
+        .await
+        {
+            log::warn!("cladefsd: closing VM socket off-runtime failed ({err}); dropped inline");
+        }
+        // Once the listener thread has exited, no new connections can be accepted or tracked.
+        connections.close_and_drain().await;
+    }
 }
 
 #[cfg(not(madsim))]
 impl Drop for VmSocketGuard {
     fn drop(&mut self) {
-        server::stop_listener(&self.daemon, &self.stop);
-        // Real host Unix socket file cleanup, outside the simulation.
-        let _ = std::fs::remove_file(&self.socket);
+        let socket = self.socket.take();
+        let handle = self.listener_thread.take();
+        if socket.is_some() || handle.is_some() {
+            Self::stop_and_unlink(&self.daemon, &self.stop, socket, handle);
+        }
     }
 }
 
@@ -1060,16 +1108,29 @@ impl Daemon {
         })?;
         let serving = Arc::clone(self);
         let stopping = Arc::clone(&stop);
-        if let Err(err) = crate::run::thread("cladefsd vm cell", move || {
-            server::serve_tenant_guarded(&serving, listener, scoped, stopping, accepting, peer_pid);
+        let connections = server::ListenerConnections::new();
+        let tracked = Arc::clone(&connections);
+        let handle = match crate::run::thread_joinable("cladefsd vm cell", move || {
+            server::serve_tenant_scoped(
+                &serving, listener, scoped, stopping, accepting, peer_pid, tracked,
+            );
         }) {
-            // Real host Unix socket file cleanup on spawn failure, outside the simulation.
-            let _ = std::fs::remove_file(&socket);
-            return Err(err
-                .raw_os_error()
-                .map_or(cladefs_core::Errno::EIO, cladefs_core::Errno::from_raw));
-        }
-        Ok(VmSocketGuard { daemon: Arc::clone(self), stop, socket })
+            Ok(handle) => handle,
+            Err(err) => {
+                // Real host Unix socket file cleanup on spawn failure, outside the simulation.
+                let _ = std::fs::remove_file(&socket);
+                return Err(err
+                    .raw_os_error()
+                    .map_or(cladefs_core::Errno::EIO, cladefs_core::Errno::from_raw));
+            }
+        };
+        Ok(VmSocketGuard {
+            daemon: Arc::clone(self),
+            stop,
+            socket: Some(socket),
+            listener_thread: Some(handle),
+            connections,
+        })
     }
 
     /// Serves a per-export Unix socket at `socket` backed strictly read-only by a pinned immutable
@@ -1095,16 +1156,29 @@ impl Daemon {
         })?;
         let serving = Arc::clone(self);
         let stopping = Arc::clone(&stop);
-        if let Err(err) = crate::run::thread("cladefsd vm ver", move || {
-            server::serve_tenant_guarded(&serving, listener, scoped, stopping, accepting, None);
+        let connections = server::ListenerConnections::new();
+        let tracked = Arc::clone(&connections);
+        let handle = match crate::run::thread_joinable("cladefsd vm ver", move || {
+            server::serve_tenant_scoped(
+                &serving, listener, scoped, stopping, accepting, None, tracked,
+            );
         }) {
-            // Real host Unix socket file cleanup on spawn failure, outside the simulation.
-            let _ = std::fs::remove_file(&socket);
-            return Err(err
-                .raw_os_error()
-                .map_or(cladefs_core::Errno::EIO, cladefs_core::Errno::from_raw));
-        }
-        Ok(VmSocketGuard { daemon: Arc::clone(self), stop, socket })
+            Ok(handle) => handle,
+            Err(err) => {
+                // Real host Unix socket file cleanup on spawn failure, outside the simulation.
+                let _ = std::fs::remove_file(&socket);
+                return Err(err
+                    .raw_os_error()
+                    .map_or(cladefs_core::Errno::EIO, cladefs_core::Errno::from_raw));
+            }
+        };
+        Ok(VmSocketGuard {
+            daemon: Arc::clone(self),
+            stop,
+            socket: Some(socket),
+            listener_thread: Some(handle),
+            connections,
+        })
     }
 
     /// cladefs: the daemon's control API, its services (Cladefsd, health, its FUSE mount's

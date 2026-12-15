@@ -391,8 +391,8 @@ impl Daemon {
 
     /// Serves VM processes connecting to `socket` scoped exclusively to the single managed cell
     /// `cell` under its owning tenant (sharing that tenant's arena and DAX windows), mode `0600`
-    /// owned by `(uid, gid)`. Dropping the returned [`VmSocketGuard`] stops the listener and
-    /// unlinks `socket`.
+    /// owned by `(uid, gid)`. Dropping the returned [`VmSocketGuard`] stops the listener, unlinks
+    /// `socket`, and joins its thread (drop off Tokio worker threads).
     pub async fn serve_vm_cell(
         &self,
         cell: CellId,
@@ -415,7 +415,8 @@ impl Daemon {
     /// windows, and enforcing per-cell `read_only` with `EROFS`), mode `0600` owned by
     /// `(uid, gid)` when given or this process's user otherwise. When `peer_pid` is `Some(pid)`,
     /// only connections whose OS peer PID matches `pid` are accepted. Dropping the returned
-    /// [`VmSocketGuard`] stops the listener and unlinks `socket`.
+    /// [`VmSocketGuard`] stops the listener, unlinks `socket`, and joins its thread (drop off
+    /// Tokio worker threads).
     pub async fn serve_vm_cells(
         &self,
         cells: Vec<VmCellGrant>,
