@@ -102,6 +102,31 @@ async fn wait_head_wal_cleared(
     }
 }
 
+/// Waits until `cell`'s take is done, its taker's first state landed (doc-33): a fork of one of
+/// its versions refuses a parent mid-take, its trusted read telling neither that the version is
+/// named nor that it is gone (`Raced`), and BUGGIFY holds a lazy open's first state up to 30 s
+/// (board 17464), past the fork's patience. The refusal reaches the caller as EIO, which says
+/// nothing of trying again (board 17584): until it does, a caller can't tell it to wait.
+async fn wait_take_done(
+    bucket: &Arc<RoutedBucket>,
+    cell: u64,
+    within: Duration,
+) -> Result<(), String> {
+    let cell_id = bucket_cell::layout::CellId { tenant: 0, id: cell };
+    let deadline = madsim::time::Instant::now() + within;
+    loop {
+        if let Ok(Some(head)) = bucket_cell::head::get(&**bucket, cell_id).await
+            && !head.mid_take()
+        {
+            return Ok(());
+        }
+        if madsim::time::Instant::now() >= deadline {
+            return Err(format!("cell {cell}'s take was still mid-way after {within:?}"));
+        }
+        madsim::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 async fn open_cell_retrying(g: &cladefs::cladefsd::guest::Guest, cell: u64) -> bool {
     for _ in 0..20 {
         if g.open_cell(cladefs::CellId { tenant: 0, id: cell }).await.is_ok() {
@@ -4816,7 +4841,9 @@ async fn wal_v21_punched_ranges_across_version_cut_never_deadlock() {
         .await
         .unwrap();
 
-    // Verify the intermediate `MakeVersion` snapshot `ver` preserved inherited `keep1` cleanly.
+    // Verify the intermediate `MakeVersion` snapshot `ver` preserved inherited `keep1` cleanly,
+    // once the reboot's take of the cell is done: a fork refuses a parent mid-take.
+    wait_take_done(&bucket, cell, Duration::from_secs(60)).await.unwrap();
     let fork_got = node(1)
         .spawn(async move {
             let g = guest().await;

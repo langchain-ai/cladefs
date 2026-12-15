@@ -4215,7 +4215,9 @@ async fn read_only_sqlite_pins_gc_crash_and_fault_recovery() {
         }
     }
 
-    bucket_cell::buggify::disable();
+    // BUGGIFY on, as `world_of_objects` enables it (a `buggify::disable()` before it, here until
+    // board 17464, did nothing): the writer's checkpoints, holds and early uploads race the
+    // readers' pins and the collector's passes. The bucket's faults off, but where set below.
     let (bucket, faults, objects) = world_of_objects();
     faults.set(bucket_cell::faults::Odds::NONE);
     let (nodes, _roots) = hosts(3, &bucket);
@@ -4293,13 +4295,28 @@ async fn read_only_sqlite_pins_gc_crash_and_fault_recovery() {
         .await
         .unwrap();
 
-    // Head is completely untouched; two ReaderPins exist in the bucket.
+    // The readers wrote nothing of the head: its record is the same object, of the same taking.
+    // Its newest state, if any, is the writer's, which may have gone on since (board 17464): a
+    // cell made new opens with nothing to carry, writing no state until one is due, and with
+    // BUGGIFY on its uploader begins a checkpoint after any acknowledged segment, whose state
+    // lands after `SyncCell` returned. Two ReaderPins exist in the bucket.
     let head_after = bucket_cell::head::read(&gc_bucket, cell).await.unwrap();
     assert_eq!(head_before.version(), head_after.version());
-    assert!(bucket_cell::head::unchanged(
-        head_before.head().unwrap().as_ref(),
-        head_after.head().unwrap().as_ref()
-    ));
+    let (before, after) =
+        (head_before.head().unwrap().unwrap(), head_after.head().unwrap().unwrap());
+    let taking = |head: &bucket_cell::layout::Head| {
+        (head.epoch, head.holder, head.shredded, head.paths, head.origin_paths, head.legacy.clone())
+    };
+    assert!(taking(&before) == taking(&after), "the readers' opens changed the head's taking");
+    // None, or its writer's: of the epoch its taking claimed.
+    let writers =
+        |head: &bucket_cell::layout::Head| head.state.is_none_or(|(epoch, _)| epoch == head.epoch);
+    assert!(
+        writers(&before) && writers(&after) && after.state >= before.state,
+        "the head's newest state is its writer's, gone on at most: {:?}, then {:?}",
+        before.state,
+        after.state
+    );
     async fn list_pins(b: &AheadBucket, cell: cladefs::CellId) -> Vec<bucket_cell::bucket::Meta> {
         b.list(&cell.prefix())
             .await

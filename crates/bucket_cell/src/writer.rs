@@ -68,6 +68,13 @@ const OWN_AT_ONCE: usize = 32;
 /// stays short.
 const STATE_EVERY: u64 = 256;
 
+/// cladefs: the longest a lazy open's first state is held back by BUGGIFY ([`Writer::first_state`],
+/// board 17464): past the ~11 s a trusted read waits out a take mid-way ([`states::read_trusted`]'s
+/// pauses) more often than not, so that a reader of the cell meanwhile, a fork of its version being
+/// made among them, finds it mid-take for good ([`Error::Raced`]), as it finds a cell whose taker
+/// died between its claim and its first state until the next take.
+const FIRST_STATE_HOLD: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// cladefs: how a writer of a claim of a record of layout 39 with something to carry opens its
 /// taking (doc-33, Take steps 3-5; specs/bucket's `openLazy`). A first claim, which opened the cell
 /// at once, and a head of 38 open as they did.
@@ -644,6 +651,11 @@ impl<B: Bucket> Writer<B> {
         let (bucket, cell) = (self.bucket.clone(), self.cell);
         let put = async move {
             failpoint!("writer::first_state");
+            // cladefs: BUGGIFY (board 17464, doc-24): the first state long after the claim, as a
+            // paused process writes it, the cell mid-take meanwhile, past a trusted read's patience.
+            if crate::buggify!(0.1) {
+                crate::buggify::hold(FIRST_STATE_HOLD).await;
+            }
             states::create(&*bucket, cell, &state).await
         };
         let put =

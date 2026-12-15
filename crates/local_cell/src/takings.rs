@@ -79,6 +79,11 @@ pub(crate) struct Unborn {
     /// Background token raiser used when settlement or a subsequent `PlaceCell` observes a higher
     /// placement token than `held.head.token` (boards 16432, 16433).
     pub(crate) raiser: Option<Raiser>,
+    /// Set once its deleter committed its local tombstone and waits for its making
+    /// ([`crate::GivenUpUnborn::into_making`]): a making waiting out its parent's take mid-way
+    /// gives up then, its child deleted by its caller, rather than hold the deletion up for as
+    /// long as the take stays mid-way (board 17464).
+    pub(crate) deleting: tokio::sync::watch::Sender<bool>,
     /// Whether an opening that closed before its head was made left commits not uploaded.
     unuploaded: AtomicBool,
 }
@@ -97,6 +102,7 @@ pub(crate) struct Plan {
     pub(crate) published: Arc<AtomicBool>,
     pub(crate) confirmed_token: Arc<AtomicU64>,
     pub(crate) raiser: Option<Raiser>,
+    pub(crate) deleting: tokio::sync::watch::Sender<bool>,
 }
 
 impl Unborn {
@@ -114,6 +120,7 @@ impl Unborn {
             published,
             confirmed_token,
             raiser,
+            deleting,
         } = plan;
         let unuploaded = AtomicBool::new(false);
         Self {
@@ -130,6 +137,7 @@ impl Unborn {
             confirmed_token,
             making,
             raiser,
+            deleting,
             unuploaded,
         }
     }

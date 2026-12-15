@@ -1227,8 +1227,8 @@ mod full_ops {
         keys: Parents<'_>,
         checkpoint: CheckpointHint<'_>,
     ) -> Result<head::Held, Error> {
-        fork_claimed_with_token(bucket, (child, version, origin), head, keys, checkpoint, None)
-            .await
+        let forking = (child, version, origin);
+        fork_claimed_with_token(bucket, forking, head, keys, checkpoint, None, None).await
     }
 
     /// Like [`fork_claimed`], but right before publishing the live `Made::Clone` head (after any
@@ -1236,6 +1236,9 @@ mod full_ops {
     /// reads the latest requested placement token with `SeqCst` ordering so a `PlaceCell` arriving
     /// while the fork is still unpublished returns immediately without waiting out per-key
     /// spacing and is folded into the single publish write (review 862 finding 5060).
+    ///
+    /// cladefs: `deleted`, if given, says once its child's deletion is waiting for it (board
+    /// 17464): a protocol waiting out its parent's take mid-way stops then, [`Error::Deleted`].
     pub async fn fork_claimed_with_token(
         bucket: &impl Bucket,
         (child, version, origin): (CellId, u64, Origin),
@@ -1243,6 +1246,7 @@ mod full_ops {
         keys: Parents<'_>,
         checkpoint: CheckpointHint<'_>,
         live_token: Option<(&std::sync::atomic::AtomicBool, &std::sync::atomic::AtomicU64)>,
+        mut deleted: Option<tokio::sync::watch::Receiver<bool>>,
     ) -> Result<head::Held, Error> {
         // Being made, unless the rule `forks_pending` is off, as [`fork_version_keyed_with`] has it.
         let made_as_asked = !rules().forks_pending || head.forking() == Some(version);
@@ -1252,15 +1256,63 @@ mod full_ops {
             )));
         }
         let claim = (head.epoch, head.holder);
-        let forking = (child, version, origin, head);
-        let left =
-            fork_version_from(bucket, forking, None, keys, checkpoint, Start::Create, live_token)
-                .await?;
+        // Told made, its child is given up only for its version refused (dropped, its cell deleted
+        // or shredded, another tenant's not shared): never for a check its parent's take, mid-way,
+        // leaves undecided ([`Error::Raced`]), which ends once a take completes it (board 17464).
+        // Waited out as long as it lasts, as a bucket request is tried again until it answers, each
+        // try resuming the fork from what the last one made (the child's head, found its own and
+        // being made, is made from there; its reference created once). Unless its child is deleted
+        // meanwhile, by whoever it was made for: its deleter waits for the protocol before it ends
+        // the child's head, and nothing is lost that its caller wants kept.
+        let mut raced = 0u32;
+        let left = loop {
+            let forking = (child, version, origin, head.clone());
+            let start = Start::Create;
+            let trying =
+                fork_version_from(bucket, forking, None, keys, checkpoint, start, live_token);
+            match trying.await {
+                Err(Error::Raced) => {
+                    raced = raced.saturating_add(1);
+                    if raced.is_power_of_two() {
+                        log::warn!(
+                            "cladefs: forking version {version:x} to cell {child}: its parent \
+                             {}'s take is mid-way, waited out ({raced} tries)",
+                            origin.parent
+                        );
+                    }
+                    if deleting(&mut deleted, bucket.pause(raced)).await {
+                        return Err(Error::Deleted);
+                    }
+                }
+                left => break left?,
+            }
+        };
         let held = left.into_held()?.ok_or(Error::NoCell)?;
         match (held.head.epoch, held.head.holder) == claim {
             true => Ok(held),
             false => Err(Error::Fenced),
         }
+    }
+
+    /// cladefs: whether `deleted` says its child's deletion is waiting, as it is or once it says so
+    /// before `pause` ends ([`fork_claimed_with_token`]); never with none, nor once its sender is
+    /// gone, which says nothing.
+    async fn deleting(
+        deleted: &mut Option<tokio::sync::watch::Receiver<bool>>,
+        pause: impl std::future::Future<Output = ()>,
+    ) -> bool {
+        let Some(deleted) = deleted else {
+            pause.await;
+            return false;
+        };
+        let said = async {
+            if deleted.wait_for(|deleting| *deleting).await.is_err() {
+                // Its sender gone: no deletion will say so; the pause alone ends the wait.
+                std::future::pending::<()>().await;
+            }
+        };
+        let (said, pause) = (std::pin::pin!(said), std::pin::pin!(pause));
+        matches!(futures::future::select(said, pause).await, futures::future::Either::Left(_))
     }
 
     /// cladefs: the placement token of `held`, `cell`'s head as its writer's last write of it left
