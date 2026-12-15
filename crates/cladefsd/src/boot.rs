@@ -38,6 +38,13 @@ pub(super) async fn boot_embedded(
     boot_embedded_with_vars(daemon, config, Vec::new()).await
 }
 
+/// The longest a booting daemon waits for its BUGGIFY's late start: past the 1.5 s a migration's
+/// prepares to it take to give up (`migration::PREPARE_TRIES`). Every boot may wait it, a boot
+/// started again after a failed one too, so that a try of a host whose boot fails costs up to 15 s
+/// (madsim's 1 to 10 s restart, then this): four tries fit in the minute a madsim test gives a
+/// host's control API to answer (`STARTED_WITHIN`), against six without it.
+const LATE_BOOT_HOLD: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// As [`boot_embedded`], additionally supplying per-daemon `(NAME, VALUE)` credential/option
 /// overrides (for example from `--env-file`) without mutating the process environment.
 pub(super) async fn boot_embedded_with_vars(
@@ -45,6 +52,12 @@ pub(super) async fn boot_embedded_with_vars(
     mut config: cladefs_config::Config,
     extra_vars: Vec<(String, String)>,
 ) -> anyhow::Result<()> {
+    // cladefs: BUGGIFY (board 17462): the daemon booting late, as a slow supervisor, image pull or
+    // disk mount starts one host's process after its peers', so that a peer names it, and a
+    // manager asks of it, before it serves: a migration to it answered `ENOTCONN` meanwhile.
+    if bucket_cell::buggify!(0.5) {
+        bucket_cell::buggify::hold(LATE_BOOT_HOLD).await;
+    }
     // Allow an orchestrator (e.g. systemd drop-in or `--env-file`) to inject the placement
     // fencing token via `CLADEFSD_TOKEN` when `[daemon].token` is omitted from the static TOML file.
     if config.daemon.token.is_none() {
