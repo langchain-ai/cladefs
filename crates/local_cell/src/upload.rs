@@ -7068,7 +7068,9 @@ mod in_flight_window_tests {
 
     /// Board 17253: `InFlight` spawns each segment upload on the multi-thread runtime and
     /// `Writer::read_body_for_upload` offloads blocking reads, keeping many segment PUTs in flight
-    /// concurrently over real HTTP S3 connections instead of serializing behind one task.
+    /// concurrently over real HTTP S3 connections instead of serializing behind one task. Whether
+    /// they were is what the server saw in flight at once, not how long the wave took (board
+    /// 17546): a clock measures the host's load as much as the uploader.
     #[cfg(all(not(madsim), not(feature = "shuttle")))]
     #[test]
     fn uploader_keeps_many_segment_puts_in_flight_concurrently() {
@@ -7094,10 +7096,7 @@ mod in_flight_window_tests {
             };
             let runtime = Runtime {
                 handle: tokio::runtime::Handle::current(),
-                uploads: Budget::new(bucket_cell::fetch::Limits {
-                    requests: 32,
-                    bytes: 64 << 20,
-                }),
+                uploads: Budget::new(bucket_cell::fetch::Limits { requests: 32, bytes: 64 << 20 }),
                 keys: keys::testing::host(),
             };
             let options = Options {
@@ -7111,10 +7110,11 @@ mod in_flight_window_tests {
 
             // Write 12 incompressible 64 KiB segments (each cut with a version so pre-upload
             // coalescing keeps them as 12 distinct segment PUTs) while background uploads are
-            // paused, then add 100 ms per-PUT latency on the S3 server and flush all 12 in one
-            // concurrent wave.
+            // paused, then flush all 12 in one concurrent wave.
+            const SEGMENTS: usize = 12;
+            const { assert!(SEGMENTS <= IN_FLIGHT, "all of the wave's PUTs may go at once") };
             let mut target = 0;
-            for i in 1..=12u64 {
+            for i in 1..=SEGMENTS as u64 {
                 let mut data = vec![0u8; 64 << 10];
                 for (j, byte) in data.iter_mut().enumerate() {
                     let v = (i.wrapping_mul(0x9e37_79b9_7f4a_7c15))
@@ -7135,22 +7135,22 @@ mod in_flight_window_tests {
             cell.flush().await.unwrap();
             cell.wait_framed().await.unwrap();
 
-            // 100 ms per PUT: serial dispatch of 12 segments takes >= 1,200 ms; parallel dispatch
-            // completes all 12 segment PUTs in ~100-350 ms across >= 6 concurrent TCP connections.
-            server.set_prefix_latency("conc/", Duration::from_millis(100));
-            let started = std::time::Instant::now();
+            // Each segment's PUT waits for the others, so that all of them are in flight together
+            // however late the host's load has the last come in, and one after another never are.
+            server.gather_puts(SEGMENTS);
             uploader.uploaded(target).await.unwrap();
-            let elapsed = started.elapsed();
             drop(uploader);
 
+            // At least: a head's PUT may come in while the last of the wave are answered.
+            assert!(
+                server.most_puts_in_flight() >= SEGMENTS,
+                "the wave's {SEGMENTS} segment PUTs were not all in flight at once: at most {}",
+                server.most_puts_in_flight()
+            );
             assert!(
                 server.connections() >= 6,
                 "expected >= 6 concurrent HTTP connections for 12-segment wave, got {}",
                 server.connections()
-            );
-            assert!(
-                elapsed < Duration::from_millis(900),
-                "12 concurrent 100 ms segment PUTs took {elapsed:?} (expected parallel wave << 1.2 s)"
             );
         });
     }
