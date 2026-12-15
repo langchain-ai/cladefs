@@ -612,6 +612,21 @@ _Avoid_: window alone, which is a **DAX window**
 **Nightly**:
 In historical measurements, the test host's A/B of main against the night before. The current **nightly suite** selects guest cases tagged `nightly` in [the registry](guest/tests/test_cases/src/lib.rs).
 
+**Perf nightly**:
+The bench host's measurement of main's DAX paths each night, on CI's nightly build, compared with
+the night before's, a metric worse past its **gate** filed as a task ([profiles/NIGHTLY.md](profiles/NIGHTLY.md),
+`scripts/perf_nightly.py`, hotbed schedule `perf-nightly`). Its records are **nights** in R2, not
+the repository.
+_Avoid_: nightly alone
+
+**Gate**:
+How much worse than the night before a perf nightly metric may get before it is a regression:
+twice the spread its **noise records** showed, 3% at least.
+
+**Noise record**:
+One of several records of one build measured back to back, from whose spread **gates** are set.
+_Avoid_: round, which is an A/B's
+
 **Cells per host** (a cell a host holds):
 The number of concurrent VMs on forks of a base that a single host can sustain within its resource and latency budgets. For current density cases, see [measurements](docs/testing.md#measurements).
 
