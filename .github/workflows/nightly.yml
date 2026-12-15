@@ -168,6 +168,91 @@ jobs:
             /mnt/nightly/results/**/*.log
             /mnt/nightly/results/**/*.json
 
+  # The guest kernel that checks its memory accesses and undefined behaviour (KASAN, KFENCE,
+  # UBSAN, lockdep: scripts/build-guest-kernel.sh's CLADEFS_GUEST_KERNEL_KASAN), which the KASAN
+  # suites boot in place of guest-build's (board 17469): built once, for their parts.
+  guest-kasan-kernel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/guest-host
+      - uses: ./.github/actions/guest-kernel
+        id: kernel
+        with:
+          kind: kasan
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: guest-kasan-kernel
+          path: ${{ steps.kernel.outputs.vmlinux }}
+          retention-days: 3
+
+  # The nightly suite again, on the KASAN kernel, to catch the memory bugs of the fs/dax.c and
+  # virtio_extent patches, and of F_DISK's paths, that a release kernel runs past (board 17469):
+  # guest-build's artifacts, its kernel swapped for guest-kasan-kernel's. A report of any of its
+  # checks on a console fails its case (vm::complaints), and the job's summary names each
+  # (scripts/guest_results.py kernel-reports). Its cases' limits are four times a release
+  # kernel's (CLADEFS_GUEST_KERNEL_BUILD, common::guest_kernel_slowness); in four parts, as a
+  # release kernel's suite took half an hour of its parts' in all (ci-62f4a1ad).
+  guest-kasan:
+    name: guest-kasan (${{ matrix.part }}/${{ strategy.job-total }})
+    needs: [guest-build, guest-kasan-kernel]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
+    env:
+      SHARD: ${{ matrix.part }}/${{ strategy.job-total }}
+      WORK: /mnt/nightly
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/guest-host
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: guest-artifacts
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: guest-kasan-kernel
+          path: kasan
+      # As guest-suites unpacks them, but for the kernel.
+      - name: Unpack the artifacts, with the KASAN kernel
+        run: |
+          sudo mkdir -p "$WORK/tmp"
+          sudo chown -R "$USER" "$WORK"
+          chmod 1777 "$WORK/tmp"
+          tar -C "$WORK" -xf guest.tar
+          rm guest.tar
+          mv kasan/vmlinux "$WORK/vmlinux"
+          cat "$WORK/artifacts/artifacts.txt"
+      - name: The guest suites on the KASAN kernel, part ${{ env.SHARD }}
+        timeout-minutes: 300
+        run: |
+          vmstat -w -t 60 &
+          vmstat=$!
+          trap 'kill "$vmstat"' EXIT
+          sudo --preserve-env env "PATH=$PATH" "HOME=$HOME" "TMPDIR=$WORK/tmp" \
+            "CLADEFS_E2E_PREBUILT=$WORK/artifacts" "CLADEFS_GUEST_KERNEL=$WORK/vmlinux" \
+            CLADEFS_GUEST_KERNEL_BUILD=kasan \
+            CLADEFS_FIRECRACKER_JAIL=1 CLADEFS_FIRECRACKER_SECCOMP=real \
+            "CLADEFS_E2E_RESULTS=$WORK/results" \
+            scripts/test-e2e-rustfs.sh --tag nightly --shard "$SHARD"
+      - name: Give the results to the runner's user
+        if: always()
+        run: sudo chown -R "$USER" "$WORK"
+      - name: Name the kernels' reports in the summary
+        if: always()
+        run: scripts/guest_results.py kernel-reports "$WORK/results" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: guest-kasan-${{ matrix.part }}
+          path: |
+            /mnt/nightly/results/**/*.txt
+            /mnt/nightly/results/**/*.log
+            /mnt/nightly/results/**/*.json
+
   # The full-stack simulation's soak (doc-24, TASK-685.8): 2,000 seeds of each madsim profile,
   # from a base the night's date makes, so that each night's are new; a failing seed's replay
   # command is in the log (MADSIM_TEST_SEED=SEED), kept, once fixed, in

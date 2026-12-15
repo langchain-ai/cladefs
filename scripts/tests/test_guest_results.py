@@ -34,12 +34,19 @@ KNOBS = {
 }
 
 
-def outcome(case, repeat, outcome_, failed_checks=(), reason=None):
+# A VM's kernel's first report, as the runner records it (`runner test --outcome`).
+KASAN = {"console": "console.txt",
+         "title": "BUG: KASAN: slab-use-after-free in cladefs_dax_seal+0x1/0x2",
+         "report": "[ 5.1] BUG: KASAN: slab-use-after-free in cladefs_dax_seal+0x1/0x2\n"
+                   "[ 5.1] Read of size 8 at addr ffff888004a1e2c8 by task kworker/0:1/7\n"}
+
+
+def outcome(case, repeat, outcome_, failed_checks=(), reason=None, kernel_reports=()):
     """A repeat's outcome, as the runner writes it (`runner test --outcome`)."""
     return {"case": case, "repeat": repeat, "repeats": 3, "outcome": outcome_, "reason": reason,
-            "failed_checks": list(failed_checks), "took_secs": 1.5, "limit_secs": 15,
-            "commit": "abc123", "replay": f"CLADEFS_E2E_TEST={case} scripts/test-host.sh",
-            "knobs": KNOBS}
+            "failed_checks": list(failed_checks), "kernel_reports": list(kernel_reports),
+            "took_secs": 1.5, "limit_secs": 15, "commit": "abc123",
+            "replay": f"CLADEFS_E2E_TEST={case} scripts/test-host.sh", "knobs": KNOBS}
 
 
 class GuestResults(unittest.TestCase):
@@ -77,7 +84,8 @@ class GuestResults(unittest.TestCase):
                          ["unrun"] * 4)
         self.ended("fxfs-guest-dax", *(outcome("fxfs-guest-dax", k, "pass") for k in [1, 2, 3]))
         self.ended("fxfs-guest-checks-dax", outcome("fxfs-guest-checks-dax", 1, "pass"),
-                   outcome("fxfs-guest-checks-dax", 2, "fail", ["sparse", "acls"], "seed 7: …"))
+                   outcome("fxfs-guest-checks-dax", 2, "fail", ["sparse", "acls"], "seed 7: …",
+                           [KASAN]))
         self.ended("fxfs-guest-crash-dax", outcome("fxfs-guest-crash-dax", 1, "pass"))
         summary = guest_results.load(self.results)
         self.assertEqual((summary["status"], summary["failed"]), (None, ["fxfs-guest-checks-dax"]))
@@ -85,11 +93,12 @@ class GuestResults(unittest.TestCase):
             "case": "fxfs-guest-checks-dax", "outcome": "fail", "repeat": 2, "repeats_passed": 1,
             "failed_checks": ["sparse", "acls"], "reason": "seed 7: …",
             "replay": "CLADEFS_E2E_TEST=fxfs-guest-checks-dax scripts/test-host.sh",
-            "daemons": []})
+            "kernel_reports": [KASAN], "daemons": []})
         self.assertEqual(guest_results.report(summary), [
             "fxfs-guest-dax: passed 3 repeats",
             "fxfs-guest-checks-dax: failed in repeat 2 of 3, checks sparse, acls",
             "  replay: CLADEFS_E2E_TEST=fxfs-guest-checks-dax scripts/test-host.sh",
+            "  console.txt: BUG: KASAN: slab-use-after-free in cladefs_dax_seal+0x1/0x2",
             "fxfs-guest-crash-dax: stopped after repeat 1 of 3, which passed",
             "extent-guest: not run",
             "the run did not finish",
@@ -98,6 +107,34 @@ class GuestResults(unittest.TestCase):
         self.assertEqual(guest_results.load(self.results)["status"], 1)
         with mock.patch("sys.stdout"):
             self.assertEqual(guest_results.main(["report", str(self.results)]), 1)
+
+    def test_a_job_summary_names_each_kernel_report(self):
+        """Board 17469: a KASAN kernel's run names what its kernels reported, each the first
+        report of a VM's console in a case that failed, in its job's summary."""
+        guest_results.start(self.results, 1, ["dax-disk", "dax-disk-resize"])
+        self.ended("dax-disk", outcome("dax-disk", 1, "pass"))
+        self.assertEqual(guest_results.kernel_reports(guest_results.load(self.results)),
+                         ["### Kernel reports: 0", "", "No kernel complained."])
+        self.ended("dax-disk-resize",
+                   outcome("dax-disk-resize", 1, "fail", reason="a kernel complained",
+                           kernel_reports=[KASAN]))
+        # A runner's before titles names a report by its first line.
+        self.assertEqual(guest_results.title({"console": "console.txt", "report": "[ 1.0] a\nb\n"}),
+                         "[ 1.0] a")
+        self.assertEqual(guest_results.kernel_reports(guest_results.load(self.results)), [
+            "### Kernel reports: 1",
+            "",
+            "- dax-disk-resize, console.txt: "
+            "`BUG: KASAN: slab-use-after-free in cladefs_dax_seal+0x1/0x2`",
+            "",
+            "<details><summary>dax-disk-resize, console.txt</summary>",
+            "",
+            "```",
+            "[ 5.1] BUG: KASAN: slab-use-after-free in cladefs_dax_seal+0x1/0x2\n"
+            "[ 5.1] Read of size 8 at addr ffff888004a1e2c8 by task kworker/0:1/7",
+            "```",
+            "</details>",
+        ])
 
     def test_each_daemon_says_what_it_downloaded_against_what_it_read(self):
         """TASK-165.12: each extent daemon's last counts (its stats file, CLADEFSD_STATS, the
@@ -140,6 +177,7 @@ class GuestResults(unittest.TestCase):
         self.assertIsNone(guest_results.load(self.results))
         with mock.patch("sys.stdout"):
             self.assertEqual(guest_results.main(["report", str(self.results)]), 1)
+            self.assertEqual(guest_results.main(["kernel-reports", str(self.results)]), 1)
 
 
 if __name__ == "__main__":

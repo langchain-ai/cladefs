@@ -2,14 +2,20 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-# cladefs's x86-64 guest kernel, a release build (scripts/build-guest-kernel.sh), kept between runs
-# by what it's built from (scripts/guest-kernel-key.sh), on a runner the guest-host action set up.
-# Kept as soon as it's built, not as the job ends well: a run that fails, as one may on its checks,
-# would build it again, a quarter of an hour. Its 40 MB alone, not the cargo builds' 3-4 GB, a
-# dozen minutes to build: the repository's caches are at GitHub's 10 GB already, and one more of
-# them would have the others' evicted.
+# cladefs's x86-64 guest kernel of a kind, a release build by default, or the kasan one
+# (scripts/build-guest-kernel.sh's CLADEFS_GUEST_KERNEL_KASAN, which the nightly's KASAN suites
+# boot, board 17469), kept between runs by its kind and what it's built from
+# (scripts/guest-kernel-key.sh), on a runner the guest-host action set up. Kept as soon as it's
+# built, not as the job ends well: a run that fails, as one may on its checks, would build it
+# again, a quarter of an hour. Its 40 MB alone, not the cargo builds' 3-4 GB, a dozen minutes to
+# build: the repository's caches are at GitHub's 10 GB already, and one more of them would have the
+# others' evicted.
 name: Guest kernel
 description: The guest kernel, from the cache or built
+inputs:
+  kind:
+    description: The kernel's kind, release or kasan
+    default: release
 outputs:
   vmlinux:
     description: The kernel's path
@@ -18,10 +24,19 @@ outputs:
 runs:
   using: composite
   steps:
+    # A release kernel's key is its sources' alone, as it was before kinds.
     - name: The guest kernel's key
       id: kernel
       shell: bash
-      run: echo "key=$(scripts/guest-kernel-key.sh)" >> "$GITHUB_OUTPUT"
+      env:
+        KIND: ${{ inputs.kind }}
+      run: |
+        case $KIND in
+          release) key=$(scripts/guest-kernel-key.sh) ;;
+          kasan) key=kasan-$(scripts/guest-kernel-key.sh) ;;
+          *) echo "a guest kernel is release or kasan, not $KIND" >&2; exit 2 ;;
+        esac
+        echo "key=$key" >> "$GITHUB_OUTPUT"
     - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       id: kernel-cache
       with:
@@ -30,6 +45,8 @@ runs:
     - name: Build the guest kernel
       if: steps.kernel-cache.outputs.cache-hit != 'true'
       shell: bash
+      env:
+        CLADEFS_GUEST_KERNEL_KASAN: ${{ inputs.kind == 'kasan' && '1' || '' }}
       run: |
         CLADEFS_GUEST_KERNEL_WORK=~/guest-kernel-work scripts/build-guest-kernel.sh x86_64
         mkdir -p ~/guest-kernel

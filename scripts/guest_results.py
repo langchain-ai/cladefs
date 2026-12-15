@@ -12,10 +12,12 @@ A run's results directory (test-e2e.sh's CLADEFS_E2E_RESULTS) holds:
   variable it was given but those that say where it writes (WHERE), its repeats and its cases;
 - CASE/repeat-K.json: each repeat's outcome, as the runner writes it (`runner test --outcome`):
   pass, fail, timeout, skip or report, why, the checks failed, what it took of its limit, the commit, the
-  knobs, its own among them (CLADEFS_SEED), and the command that replays it;
+  knobs, its own among them (CLADEFS_SEED), the command that replays it, and the first report of
+  each of its VMs' kernels that complained (`kernel_reports`: its console, its title, the line
+  that names it, and the report);
 - summary.json: each case's outcome, its last repeat's (`unrun` before it starts, `running` between
-  repeats), the cases that failed, and the run's exit status once it ended (null before), rewritten
-  as each repeat ends; and what each extent daemon downloaded against what it read (`daemons`, a
+  repeats), with its kernels' reports, the cases that failed, and the run's exit status once it
+  ended (null before), rewritten as each repeat ends; and what each extent daemon downloaded against what it read (`daemons`, a
   case's; `daemon`, the run's), from its stats file (CLADEFSD_STATS: the run's
   cladefsd-stats.txt, a case's daemon's NAME-stats.txt in its directory).
 
@@ -23,6 +25,8 @@ A run's results directory (test-e2e.sh's CLADEFS_E2E_RESULTS) holds:
     guest_results.py ended RESULTS CASE             (after each repeat of a case)
     guest_results.py finish RESULTS STATUS          (as it exits)
     guest_results.py report RESULTS                 how each case went; exits 1 unless the run passed
+    guest_results.py kernel-reports RESULTS         its kernels' reports, in Markdown, for a job's
+                                                    summary (board 17469)
 """
 
 import json
@@ -132,6 +136,7 @@ def case_summary(results, case, repeats):
         "failed_checks": last["failed_checks"],
         "reason": last["reason"],
         "replay": last["replay"],
+        "kernel_reports": last.get("kernel_reports", []),
         "daemons": daemons_of(results / case),
     }
 
@@ -207,6 +212,8 @@ def report(summary):
             lines.append(f"{case}: {failed} in repeat {repeat} of {repeats}"
                          + (f", checks {', '.join(checks)}" if checks else ""))
             lines.append(f"  replay: {each['replay']}")
+            lines.extend(f"  {kernel['console']}: {title(kernel)}"
+                         for kernel in each.get("kernel_reports", []))
         elif outcome == "skip":
             lines.append(f"{case}: skipped: {each['reason']}")
         elif outcome == "running":
@@ -218,6 +225,28 @@ def report(summary):
         lines.append(f"the run's {said(summary['daemon'])}")
     status = summary["status"]
     lines.append("the run did not finish" if status is None else f"the run ended with {status}")
+    return lines
+
+
+def title(kernel):
+    """What names a kernel's report: its title, or, recorded by a runner before titles (board
+    17469), its report's first line."""
+    return kernel.get("title") or kernel["report"].partition("\n")[0]
+
+
+def kernel_reports(summary):
+    """The reports of `summary`'s cases' kernels, each the first of a VM's console in a case that
+    failed, in Markdown: a line each naming it, then the report, folded. What a KASAN kernel's run
+    says it found (board 17469)."""
+    reports = [(each["case"], kernel) for each in summary["cases"]
+               for kernel in each.get("kernel_reports", [])]
+    lines = [f"### Kernel reports: {len(reports)}", ""]
+    if not reports:
+        return lines + ["No kernel complained."]
+    lines += [f"- {case}, {kernel['console']}: `{title(kernel)}`" for case, kernel in reports]
+    for case, kernel in reports:
+        lines += ["", f"<details><summary>{case}, {kernel['console']}</summary>", "", "```",
+                  kernel["report"].rstrip("\n"), "```", "</details>"]
     return lines
 
 
@@ -236,6 +265,12 @@ def main(argv):
             return 1
         print("\n".join(report(summary)))
         return 0 if summary["status"] == 0 else 1
+    elif command == "kernel-reports" and len(args) == 1:
+        summary = load(args[0])
+        if summary is None:
+            print(f"{args[0]}: no summary: the guest tests never started")
+            return 1
+        print("\n".join(kernel_reports(summary)))
     else:
         sys.exit(__doc__)
     return 0
