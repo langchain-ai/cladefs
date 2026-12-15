@@ -14,6 +14,8 @@ pub mod canary;
 pub mod encrypted;
 
 mod crash_harness;
+mod test_cells_per_host;
+use test_cells_per_host::TestCellsPerHost;
 mod test_dax_disk;
 use test_dax_disk::TestDaxDisk;
 mod test_dax_dirty_tracking;
@@ -89,6 +91,11 @@ pub const LINUX_ONLY_LOOP: &str = "a loop device over an image, as production's 
 /// Linux TAP networking (`ip tuntap`) for Firecracker guest packet delivery verification across
 /// live migration hops (review 550 #3566).
 pub const LINUX_ONLY_TAP: &str = "Linux TAP networking (ip tuntap) for live migration verification";
+
+/// Linux `/proc` and cgroup v2 memory accounting, which `cells-per-host` needs to measure per-VM
+/// PSS/anonymous/shared pages, KVM `SecPageTables`, and governor room (board 5581).
+pub const LINUX_ONLY_HOST_MEASURES: &str =
+    "Linux /proc and cgroup memory accounting for host-wide density measurement";
 
 /// cladefs: declares [`Tag`], each tag's variant and name, its doc its help (`runner list --help`).
 macro_rules! tags {
@@ -210,6 +217,18 @@ pub fn test_cases() -> Vec<TestCase> {
             Box::new(TestDaxXfstests { fs: XfstestsFs::Ext4 }),
         ),
         TestCase::new("dax-disk-sparse", &[Tag::E2e, Tag::Nightly], Box::new(TestDaxDisk::Sparse)),
+        // How many VMs on XFS-DAX forks of one base a host holds (board 5581), each boot's cell work
+        // within its budget: scripts/gcs-budgets.sh runs the first against real GCS (board 16307).
+        TestCase::new(
+            "cells-per-host-dax",
+            &[Tag::Manual],
+            Box::new(TestCellsPerHost { zygote: false }),
+        ),
+        TestCase::new(
+            "cells-per-host-dax-zygote",
+            &[Tag::Manual],
+            Box::new(TestCellsPerHost { zygote: true }),
+        ),
         // Require x86 KVM with at least 44 guest physical address bits and 4 GiB guest RAM.
         TestCase::new("dax-disk-sparse-10t", &[Tag::Manual], Box::new(TestDaxDisk::LargeSparse)),
         TestCase::new("dax-disk-xfs-10t", &[Tag::Manual], Box::new(TestDaxDisk::LargeXfs)),
@@ -658,6 +677,8 @@ mod tests {
         assert_eq!(
             linux_only,
             [
+                ("cells-per-host-dax", LINUX_ONLY_HOST_MEASURES),
+                ("cells-per-host-dax-zygote", LINUX_ONLY_HOST_MEASURES),
                 ("pgbench-ext4-loop-writeback", looped),
                 ("pgbench-ext4-loop-unsafe", looped),
                 ("live-migration-ephemeral-multi-hop", LINUX_ONLY_TAP),
