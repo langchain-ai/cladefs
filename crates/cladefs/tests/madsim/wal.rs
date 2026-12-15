@@ -4264,6 +4264,73 @@ impl extent_device::Device for MadsimGuestDevice {
     }
 }
 
+#[path = "staging.rs"]
+mod staging;
+
+async fn create_wal_disk(mgr: &madsim::runtime::NodeHandle) -> u64 {
+    mgr.spawn(async move {
+        let mut c = connect(1).await;
+        let cell = c
+            .create_cell(CreateCellRequest {
+                tenant: 0,
+                cell: 0,
+                capacity: 64 << 20,
+                kind: CellKind::Disk as i32,
+                token: Some(1),
+                fsync: FsyncLevel::Wal as i32,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .cell;
+        c.sync_cell(SyncCellRequest { tenant: 0, cell }).await.unwrap();
+        cell
+    })
+    .await
+    .unwrap()
+}
+
+fn check_bytes(actual: &[u8], expected: &[u8], start: usize, view: &str) {
+    assert_eq!(actual.len(), expected.len());
+    if let Some(i) = actual.iter().zip(expected).position(|(a, b)| a != b) {
+        panic!("{view} at {:#x}: got {}, expected {}", start + i, actual[i], expected[i]);
+    }
+}
+
+async fn verify_bd(
+    target_node: madsim::runtime::NodeHandle,
+    target_cell: u64,
+    disk_bytes: u64,
+    want: Vec<u8>,
+    label: &'static str,
+) {
+    target_node
+        .spawn(async move {
+            let g = guest().await;
+            assert!(open_cell_retrying(&g, target_cell).await, "{label}: open failed");
+            let dev = MadsimGuestDevice::new(
+                g,
+                target_cell,
+                disk_bytes,
+                Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                true,
+            );
+            let bd = block_device::BlockDevice::open_read_only_async(
+                extent_device::DeviceHolder::new(dev),
+                block_device::Options::default(),
+            )
+            .await
+            .unwrap();
+            let mut got = vec![0u8; disk_bytes as usize];
+            let n = bd.read_async(0, &mut got).await.unwrap();
+            assert_eq!(n, want.len(), "{label}: short read");
+            check_bytes(&got, &want, 0, label);
+        })
+        .await
+        .unwrap();
+}
+
 /// Real `BlockDevice` end-to-end MadSim overwrite coalescing + `MakeVersion` snapshot + crash
 /// recovery test (board 17309): drives `block_device::BlockDevice` directly over MadSim `cladefsd`
 /// with a reference `Vec<u8>` disk image across hot full-extent overwrites (`journal_overlay`),
@@ -4289,28 +4356,7 @@ async fn wal_block_device_overwrite_coalescing_and_snapshots() {
 
     let _ = mgr.spawn(async move { wait_for_wal_id(1).await }).await.unwrap();
     let _ = mgr.spawn(async move { wait_for_wal_id(2).await }).await.unwrap();
-    let cell = mgr
-        .spawn(async move {
-            let mut c = connect(1).await;
-            let cell = c
-                .create_cell(CreateCellRequest {
-                    tenant: 0,
-                    cell: 0,
-                    capacity: 64 << 20,
-                    kind: CellKind::Disk as i32,
-                    token: Some(1),
-                    fsync: FsyncLevel::Wal as i32,
-                    ..Default::default()
-                })
-                .await
-                .unwrap()
-                .into_inner()
-                .cell;
-            c.sync_cell(SyncCellRequest { tenant: 0, cell }).await.unwrap();
-            cell
-        })
-        .await
-        .unwrap();
+    let cell = create_wal_disk(&mgr).await;
 
     let cell_id = bucket_cell::layout::CellId { tenant: 0, id: cell };
     let seg_bytes_in_bucket = |bucket: &Arc<RoutedBucket>| {
@@ -4454,39 +4500,6 @@ async fn wal_block_device_overwrite_coalescing_and_snapshots() {
     // Take the cell on clean Host 2 and verify exact byte-for-byte match of the final disk image
     // AND both v1 and v2 snapshots strictly from cold object storage!
     mgr.spawn(async move { take_wal_cell(2, cell, 20, false).await.unwrap() }).await.unwrap();
-
-    async fn verify_bd(
-        target_node: madsim::runtime::NodeHandle,
-        target_cell: u64,
-        disk_bytes: u64,
-        want: Vec<u8>,
-        label: &'static str,
-    ) {
-        target_node
-            .spawn(async move {
-                let g = guest().await;
-                assert!(open_cell_retrying(&g, target_cell).await, "{label}: open failed");
-                let dev = MadsimGuestDevice::new(
-                    g,
-                    target_cell,
-                    disk_bytes,
-                    Arc::new(std::sync::atomic::AtomicU64::new(0)),
-                    true,
-                );
-                let bd = block_device::BlockDevice::open_read_only_async(
-                    extent_device::DeviceHolder::new(dev),
-                    block_device::Options::default(),
-                )
-                .await
-                .unwrap();
-                let mut got = vec![0u8; disk_bytes as usize];
-                let n = bd.read_async(0, &mut got).await.unwrap();
-                assert_eq!(n, want.len(), "{label}: short read");
-                assert_eq!(got, want, "{label}: BlockDevice contents mismatch");
-            })
-            .await
-            .unwrap();
-    }
 
     verify_bd(node(1), cell, DISK_BYTES, expected_final, "final").await;
 

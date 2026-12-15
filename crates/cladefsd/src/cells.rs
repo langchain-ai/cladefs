@@ -1446,6 +1446,16 @@ pub(super) async fn managed_cell_dir(
     blocking(move || pool.find_cell(cell)?.ok_or(Errno::ENOENT)).await
 }
 
+#[cfg(madsim)]
+impl Daemon {
+    /// The simulated guest's live opening, for exercising the memory backend's listing
+    /// paths on the same extents its wire requests write. Drop before closing the guest.
+    pub async fn simulated_open_cell(&self, cell: CellId) -> Result<Arc<OpenCell>, Errno> {
+        let path = managed_cell_dir(self.disk_pool().ok_or(Errno::ENOENT)?, cell).await?;
+        open_by_connection(self, &path).ok_or(Errno::ENOENT)
+    }
+}
+
 /// The cell a connection has open at `path` on `daemon`, if one has, whose VM process isn't gone.
 fn open_by_connection(daemon: &Daemon, path: &Path) -> Option<Arc<OpenCell>> {
     let key = cell_dir_key(path);
