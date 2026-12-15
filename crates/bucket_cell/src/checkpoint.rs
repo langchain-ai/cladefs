@@ -431,6 +431,32 @@ mod tests {
         }
     }
 
+    const EXTENTS: u64 = 2_000_000;
+    const PER_OBJECT: u64 = 250;
+
+    // Board 17620: stream the sorted entries into the table encoder. Constructing a recovery
+    // map and formatting a key per extent can exhaust the timeout before the first lookup.
+    fn lookup_checkpoint() -> Vec<u8> {
+        let segments = 0..EXTENTS / PER_OBJECT;
+        let keys: Vec<_> = segments
+            .clone()
+            .map(|segment| crate::testing::paths().segment(test_cell(3), segment, 1))
+            .collect();
+        let entries = (0..EXTENTS).map(|sequence| {
+            let key = &keys[(sequence / PER_OBJECT) as usize];
+            (ExtentId::new(3, sequence), key.as_str(), sequence * 4096, 4096)
+        });
+        let lengths: Vec<_> = segments.map(|segment| (segment, 1, PER_OBJECT * 4096)).collect();
+        let format = layout::FORMAT.current;
+        table::encode(
+            entries,
+            layout::encode_versioned_as(&state(0), format),
+            &encode_appendix(&lengths),
+            encrypting(),
+            format,
+        )
+    }
+
     /// TASK-90: a host looking extents up in a checkpoint, through its fetcher, reads the
     /// checkpoint's tail, which holds its table, once, with one ranged read, and a second, of the
     /// tail whole, if it is longer than the first read, as that of 2,000,000 extents is; then, for
@@ -441,8 +467,12 @@ mod tests {
     fn lookups_read_one_block() {
         use crate::fetch::{Budget, Fetcher, Limits, Memory};
         use crate::object::TAIL;
-        let state = state_in(2_000_000, 250);
-        let bytes = encode(&state, encrypting());
+        let bytes = lookup_checkpoint();
+        let expected = |sequence| Location {
+            key: crate::testing::paths().segment(test_cell(3), sequence / PER_OBJECT, 1).into(),
+            offset: sequence * 4096,
+            len: 4096,
+        };
         let key = crate::testing::paths().checkpoint(test_cell(3), 7, 1);
         let bucket = Counting {
             bucket: Direct(SimBucket::new()),
@@ -478,19 +508,21 @@ mod tests {
             let opened = (2, TAIL + tail.end - tail.start);
             let first = ExtentId::new(3, 0);
             let (found, read) = lookup(first).await;
-            assert_eq!(found.as_ref().map(Option::as_ref), Ok(state.extents.get(&first)));
+            assert_eq!(found, Ok(Some(expected(first.sequence))));
             assert_eq!(read, (opened.0 + block(first).0, opened.1 + block(first).1));
             assert!(opened.1 < bytes.len() as u64 / 20, "opening read {opened:?}");
-            for sequence in [1, 1_000_000, 1_999_999] {
+            // A block spanning two parts must fetch both, and no neighbouring part.
+            let split = table.footer.blocks.iter().find(|b| block(b.first).0 == 2).unwrap();
+            for sequence in [1, split.first.sequence, EXTENTS / 2, EXTENTS - 1] {
                 let extent = ExtentId::new(3, sequence);
                 let (found, read) = lookup(extent).await;
-                assert_eq!(found.as_ref().map(Option::as_ref), Ok(state.extents.get(&extent)));
+                assert_eq!(found, Ok(Some(expected(sequence))));
                 assert_eq!(read, block(extent));
                 assert!(read.1 < extent_frame::PART / 2, "{read:?} read");
             }
             // Past the last extent, its block is read; before the first, none: IDs sort by
             // sequence number, then cell, as the table's entries do.
-            let past = ExtentId::new(3, 2_000_000);
+            let past = ExtentId::new(3, EXTENTS);
             assert_eq!(lookup(past).await, (Ok(None), block(past)));
             assert_eq!(lookup(ExtentId::new(2, 0)).await, (Ok(None), (0, 0)));
         });
