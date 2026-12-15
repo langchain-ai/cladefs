@@ -364,9 +364,15 @@ async fn boot_at(seat: Seat, root: &Path, home: Home, kept: Kept) {
     node_local::env::set_vars(env_vars);
     let daemon = cladefs::cladefsd::Daemon::new();
     set_daemon(daemon.clone());
-    if let Some(bucket) = shared {
-        daemon.use_bucket(bucket);
+    if let Some(bucket) = &shared {
+        daemon.use_bucket(bucket.clone());
     }
+    // The live ratchets of its bucket landed before it boots: those after, and one under way, it
+    // may boot on either side of (board 17461). A bucket's ratchets land in the order made, one at
+    // a time ([`ratchet_live`]), so those landed come first.
+    let ratchets_before = shared.as_ref().map_or(0, |bucket| {
+        live_ratchets_of(bucket).iter().take_while(|ratchet| ratchet.landed).count()
+    });
     if let Err(err) = daemon.boot_embedded(cfg).await {
         // As its supervisor starts a daemon whose boot failed again: kill immediately and let
         // `node_local::exit_and_restart` schedule a `node_local::restart` backoff (board 16201,
@@ -383,13 +389,112 @@ async fn boot_at(seat: Seat, root: &Path, home: Home, kept: Kept) {
     let gates = daemon.host().bucket_host().ratchet().snapshot();
     let home = daemon.home_bucket().expect("a booted daemon's home bucket");
     let written = bucket_cell::gates::get(&*home.own()).await;
-    assert_eq!(
-        written,
-        Ok(Some(gates)),
-        "host at {ip} booted on gates {gates:?}, its bucket's `formats` being {written:?}"
-    );
+    let raced = shared
+        .as_ref()
+        .map_or_else(Vec::new, |bucket| live_ratchets_of(bucket).split_off(ratchets_before));
+    check_booted_gates(ip, gates, written, &raced);
     // As cladefsd's main parks once it booted: a node whose init returns exits, its tasks with it.
     std::future::pending::<()>().await;
+}
+
+/// [`boot_at`]'s oracle: the host at `ip` booted on `gates`, its bucket's `formats` being
+/// `written` once it had, the bucket ratcheted live `raced` meanwhile ([`ratchet_live`]).
+///
+/// With no ratchet between its boot and the check, the host booted on what `formats` says, exactly
+/// (board 16149). An operator's ratchet may land at any moment of a host's boot, as `cladefsctl
+/// ratchet` does: the host then boots on `formats` as it read it, before the ratchet or after, and
+/// its events poller advances it after (board 17461). So both what it booted on and what the
+/// check reads are what `formats` held at some moment of the window, and the host is never ahead
+/// of its bucket: never older gates than its bucket held when it began to boot, as a host booting
+/// stale or pinned to the oldest would have.
+fn check_booted_gates(
+    ip: IpAddr,
+    gates: formats::Gates,
+    written: Result<Option<formats::Gates>, bucket_cell::Error>,
+    raced: &[Ratcheted],
+) {
+    let Some(first) = raced.first() else {
+        assert_eq!(
+            written,
+            Ok(Some(gates)),
+            "host at {ip} booted on gates {gates:?}, its bucket's `formats` being {written:?}"
+        );
+        return;
+    };
+    let held: Vec<formats::Gates> =
+        std::iter::once(first.from).chain(raced.iter().map(|ratchet| ratchet.to)).collect();
+    let held_as_it_booted = match &written {
+        Ok(Some(written)) => {
+            held.contains(&gates)
+                && held.contains(written)
+                && gates.storage <= written.storage
+                && gates.removed_fxfs <= written.removed_fxfs
+        }
+        _ => false,
+    };
+    assert!(
+        held_as_it_booted,
+        "host at {ip} booted on gates {gates:?}, its bucket's `formats` being {written:?}, \
+         ratcheted live {raced:?} meanwhile: not what `formats` held as it booted"
+    );
+}
+
+/// A live ratchet of a world's bucket ([`ratchet_live`]): its `formats` from and to, and whether
+/// `formats` says `to` yet.
+#[derive(Clone, Copy, Debug)]
+struct Ratcheted {
+    from: formats::Gates,
+    to: formats::Gates,
+    landed: bool,
+}
+
+/// The live ratchets of every world's shared bucket ([`ratchet_live`]), in the order made, each by
+/// its bucket, held weakly: a bucket's address is its own while an entry names it.
+fn live_ratchets() -> &'static std::sync::Mutex<Vec<(std::sync::Weak<RoutedBucket>, Ratcheted)>> {
+    static RATCHETS: std::sync::OnceLock<
+        std::sync::Mutex<Vec<(std::sync::Weak<RoutedBucket>, Ratcheted)>>,
+    > = std::sync::OnceLock::new();
+    RATCHETS.get_or_init(Default::default)
+}
+
+/// The live ratchets made of `bucket` so far, in order.
+fn live_ratchets_of(bucket: &Arc<RoutedBucket>) -> Vec<Ratcheted> {
+    live_ratchets()
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(of, _)| std::ptr::eq(of.as_ptr(), Arc::as_ptr(bucket)))
+        .map(|&(_, ratchet)| ratchet)
+        .collect()
+}
+
+/// Ratchets `bucket`'s `formats` to `storage` while its hosts run, as an operator's `cladefsctl
+/// ratchet` does (`bucket_cell::gates::ratchet`, then the process's own handle advanced): hosts
+/// learn it as they poll `formats`, and one booting meanwhile boots on either side of it, as
+/// [`check_booted_gates`] allows (board 17461). Recorded before `formats` changes, so that no
+/// check sees the change without it, and marked landed once it has, so that a host beginning to
+/// boot meanwhile takes it for racing its boot.
+async fn ratchet_live(bucket: &Arc<RoutedBucket>, storage: u32) -> formats::Gates {
+    let from = bucket_cell::gates::get(&**bucket)
+        .await
+        .unwrap()
+        .expect("a live ratchet's bucket has its `formats`");
+    let (to, changed) = from.ratchet(Some(storage), None).unwrap();
+    assert!(changed, "ratcheting {from:?} to storage {storage} changes nothing");
+    {
+        let mut ratchets = live_ratchets().lock().unwrap();
+        ratchets.retain(|(of, _)| of.strong_count() > 0);
+        ratchets.push((Arc::downgrade(bucket), Ratcheted { from, to, landed: false }));
+    }
+    let (gates, _) = bucket_cell::gates::ratchet(&**bucket, Some(storage), None).await.unwrap();
+    assert_eq!(gates, to, "a live ratchet raced another of {from:?}");
+    for (of, ratchet) in live_ratchets().lock().unwrap().iter_mut() {
+        if std::ptr::eq(of.as_ptr(), Arc::as_ptr(bucket)) {
+            ratchet.landed = true;
+        }
+    }
+    bucket_cell::Bucket::ratchet(&**bucket).advance(gates).unwrap();
+    gates
 }
 
 /// Per-simulated-node `Arc<Daemon>` registry for the test harness (replaces `cladefsd`'s old

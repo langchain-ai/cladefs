@@ -66,6 +66,22 @@ async fn wait_for_wal_id(host: u8) -> String {
     panic!("host {host} never reported a non-empty wal_id in GetStats");
 }
 
+/// Gives `bucket`, a world's empty one, its `formats` at storage `storage` before any host boots
+/// on it, as a formatting by an older build left it: its hosts boot gated there.
+async fn format_at_storage(bucket: &Arc<RoutedBucket>, storage: u32) {
+    let gates =
+        formats::gates::Gates { storage, removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS };
+    bucket_cell::Bucket::put(
+        &**bucket,
+        bucket_cell::layout::FORMATS,
+        gates.encode().into(),
+        bucket_cell::bucket::PutMode::Create,
+    )
+    .await
+    .unwrap();
+    bucket_cell::Bucket::ratchet(&**bucket).load(gates).unwrap();
+}
+
 async fn wait_head_wal_cleared(
     bucket: &Arc<RoutedBucket>,
     cell: u64,
@@ -2937,17 +2953,7 @@ async fn wal_storage_v8_rollback_keeps_v20_store_without_local_punch() {
     let _latency = WalLatencyGuard::nvme();
     let (bucket_v8, faults_v8) = world();
     faults_v8.set(bucket_cell::faults::Odds::NONE);
-    let gates_v8 =
-        formats::gates::Gates { storage: 8, removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS };
-    bucket_cell::Bucket::put(
-        &*bucket_v8,
-        bucket_cell::layout::FORMATS,
-        gates_v8.encode().into(),
-        bucket_cell::bucket::PutMode::Create,
-    )
-    .await
-    .unwrap();
-    bucket_cell::Bucket::ratchet(&*bucket_v8).load(gates_v8).unwrap();
+    format_at_storage(&bucket_v8, 8).await;
     let (nodes, roots) = hosts_keeping(1, &bucket_v8, Kept::wal());
     let _ended = crate::Ended(vec![nodes[0].id()]);
     let handle = madsim::runtime::Handle::current();
@@ -3566,17 +3572,7 @@ async fn wal_full_stack_chaos_attrition() {
     faults.set(bucket_cell::faults::Odds::NONE);
 
     // Start at storage = 8 (v20) to exercise live 8 -> 9 ratchet + on-startup auto-upgrade.
-    let gates_v8 =
-        formats::gates::Gates { storage: 8, removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS };
-    bucket_cell::Bucket::put(
-        &*bucket,
-        bucket_cell::layout::FORMATS,
-        gates_v8.encode().into(),
-        bucket_cell::bucket::PutMode::Create,
-    )
-    .await
-    .unwrap();
-    bucket_cell::Bucket::ratchet(&*bucket).load(gates_v8).unwrap();
+    format_at_storage(&bucket, 8).await;
 
     let kept =
         Kept::wal().with_drain_mode(cladefs_core::config::DrainMode::Wal).with_nvme_part_cache();
@@ -3638,23 +3634,12 @@ async fn wal_full_stack_chaos_attrition() {
     }
 
     for round in 0..4u64 {
-        // Live-ratchet the bucket 8 -> 9 before round 2!
+        // Live-ratchet the bucket 8 -> 9 before round 2, as an operator does while hosts run: the
+        // host round 1 started may still be booting (board 17461).
         faults.set(bucket_cell::faults::Odds::NONE);
         host_fs::faults::set(host_fs::faults::Odds::NONE);
         if round == 2 {
-            let gates_v9 = formats::gates::Gates {
-                storage: 9,
-                removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS,
-            };
-            bucket_cell::Bucket::put(
-                &*bucket,
-                bucket_cell::layout::FORMATS,
-                gates_v9.encode().into(),
-                bucket_cell::bucket::PutMode::Overwrite,
-            )
-            .await
-            .unwrap();
-            bucket_cell::Bucket::ratchet(&*bucket).load(gates_v9).unwrap();
+            crate::ratchet_live(&bucket, 9).await;
         }
 
         // Open guest and ensure `head.wal` is attached BEFORE black-holing the bucket so the
