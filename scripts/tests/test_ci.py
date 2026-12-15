@@ -87,7 +87,7 @@ class Ci(unittest.TestCase):
                 self.assertLessEqual({"clang", "libseccomp-dev"}, has, part)
 
     def test_pr_matrix_is_fast_and_path_filtered(self):
-        # Pure docs PRs spawn no Linux or macOS runners.
+        # Pure docs PRs spawn no Linux/macOS runners and skip all heavy top-level auxiliary jobs.
         for non_code_files in (
             ["docs/README.md"],
             ["AGENTS.md", "crates/cladefs/README.md"],
@@ -98,79 +98,125 @@ class Ci(unittest.TestCase):
             self.assertFalse(res["run_soak"])
             self.assertFalse(res["run_object_stores"])
             self.assertFalse(res["run_musl_release"])
+            self.assertFalse(res["run_firecracker_lock"])
+            self.assertFalse(res["run_deny"])
+            self.assertFalse(res["run_proto_compat"])
+            self.assertFalse(res["run_ops_examples"])
+            self.assertFalse(res["run_firecracker_series"])
 
-        # Bazel core or crate BUILD edits trigger Bazel CI jobs on PRs.
-        bazel_pr = CI_MATRIX.compute("pull_request", [".bazelrc"])
-        bazel_names = {e["name"] for e in bazel_pr["linux"]}
-        self.assertLessEqual(
-            {"unit (core)", "unit (daemon)", "unit (cladefs)", "clippy (core)", "clippy (extra)",
-             "madsim (1/2)", "madsim (2/2)", "shuttle", "guest", "go", "firecracker", "worker"},
-            bazel_names,
+        # Bazel core or unknown tools/bazel files trigger all Bazel CI jobs on PRs (fail-safe).
+        for core_file in (".bazelrc", "tools/bazel/rust.bzl", "tools/bazel/new_rule.bzl"):
+            bazel_pr = CI_MATRIX.compute("pull_request", [core_file])
+            bazel_names = {e["name"] for e in bazel_pr["linux"]}
+            self.assertLessEqual(
+                {"unit", "clippy", "fuzz", "madsim", "shuttle", "guest", "go",
+                 "firecracker", "worker"},
+                bazel_names,
+                core_file,
+            )
+            for entry in bazel_pr["linux"]:
+                if entry["parts"] != "scripts":
+                    self.assertTrue(entry["use_bazel"], entry["name"])
+                    self.assertNotIn("workspaces", entry, entry["name"])
+
+        # Subsystem-scoped tools/bazel/* files route only to their owning subsystem (PR #109).
+        pr109 = CI_MATRIX.compute("pull_request", [
+            "guest/linux/patches/0017-dax-flush.patch",
+            "scripts/build-guest-kernel.sh",
+            "tools/bazel/guest_kernel.bzl",
+            "guest/tests/test_cases/src/dax.rs",
+        ])
+        self.assertEqual(sorted(e["name"] for e in pr109["linux"]), ["guest", "scripts"])
+        self.assertFalse(pr109["run_firecracker_lock"])
+        self.assertFalse(pr109["run_deny"])
+        self.assertFalse(pr109["run_proto_compat"])
+        self.assertFalse(pr109["run_ops_examples"])
+        self.assertFalse(pr109["run_firecracker_series"])
+
+        self.assertEqual(
+            [e["name"] for e in CI_MATRIX.compute("pull_request", ["tools/bazel/wasm.bzl"])["linux"]],
+            ["worker"],
         )
-        for entry in bazel_pr["linux"]:
-            if entry["parts"] != "scripts":
-                self.assertTrue(entry["use_bazel"], entry["name"])
-                self.assertNotIn("workspaces", entry, entry["name"])
+        self.assertEqual(
+            [e["name"] for e in CI_MATRIX.compute("pull_request", ["tools/bazel/firecracker_seccomp_build.rs"])["linux"]],
+            ["firecracker"],
+        )
+        self.assertEqual(
+            [e["name"] for e in CI_MATRIX.compute("pull_request", ["tools/bazel/run_py_with_rust.sh"])["linux"]],
+            ["scripts"],
+        )
 
         crate_bazel_pr = CI_MATRIX.compute("pull_request", ["crates/unkernel_host/BUILD.bazel"])
-        self.assertIn("unit (core)", {e["name"] for e in crate_bazel_pr["linux"]})
+        self.assertIn("unit", {e["name"] for e in crate_bazel_pr["linux"]})
+        self.assertIn("madsim", {e["name"] for e in crate_bazel_pr["linux"]})
 
         # Mutant-only edits under crates/ run scripts alone (not heavy Rust/madsim jobs).
         mutant_pr = CI_MATRIX.compute("pull_request", ["crates/cladefs/mutants/foo.patch"])
         self.assertEqual([e["name"] for e in mutant_pr["linux"]], ["scripts"])
         self.assertEqual(mutant_pr["macos"], [])
 
-        # Typical Rust PR: package-sharded Bazel unit (FUSE skipped), 2-way Bazel clippy, 2-way
-        # Bazel madsim (20 fresh seeds, no searches), Bazel shuttle, fast scripts without
-        # coccinelle or redundant firecracker-lock; no macOS, soak, sim, musl, or object-stores.
+        # Typical Rust .rs-only PR: unified Bazel unit (FUSE skipped), unified Bazel clippy,
+        # unsharded Bazel madsim (20 fresh seeds, no searches), fuzz, shuttle, and submodule-free
+        # scripts without coccinelle or redundant firecracker-lock; no auxiliary lock/deny/proto/
+        # ops-examples/firecracker-series jobs, and no macOS, soak, sim, musl, or object-stores.
         rust_pr = CI_MATRIX.compute("pull_request", ["crates/local_cell/src/lib.rs"])
         linux_by_name = {e["name"]: e for e in rust_pr["linux"]}
-        self.assertIn("unit (core)", linux_by_name)
-        self.assertIn("unit (daemon)", linux_by_name)
-        self.assertIn("unit (cladefs)", linux_by_name)
-        self.assertEqual(linux_by_name["unit (core)"]["parts"], "unit")
-        self.assertEqual(linux_by_name["unit (daemon)"]["parts"], "unit")
-        self.assertEqual(linux_by_name["unit (cladefs)"]["parts"], "unit")
-        self.assertTrue(linux_by_name["unit (core)"]["use_bazel"])
-        self.assertTrue(linux_by_name["unit (daemon)"]["use_bazel"])
-        self.assertTrue(linux_by_name["unit (cladefs)"]["use_bazel"])
-        self.assertTrue(linux_by_name["unit (core)"]["skip_fuse"])
-        self.assertTrue(linux_by_name["unit (daemon)"]["skip_fuse"])
-        self.assertTrue(linux_by_name["unit (cladefs)"]["skip_fuse"])
-        self.assertIn("//crates/... -//crates/", linux_by_name["unit (core)"]["unit_targets"])
-        self.assertIn("//crates/cladefsd/...", linux_by_name["unit (daemon)"]["unit_targets"])
-        self.assertEqual(linux_by_name["unit (cladefs)"]["unit_targets"], "//crates/cladefs/...")
+        self.assertEqual(
+            sorted(linux_by_name),
+            ["clippy", "fuzz", "madsim", "scripts", "shuttle", "unit"],
+        )
+        self.assertEqual(linux_by_name["unit"]["parts"], "unit")
+        self.assertTrue(linux_by_name["unit"]["use_bazel"])
+        self.assertTrue(linux_by_name["unit"]["skip_fuse"])
+        self.assertEqual(linux_by_name["unit"]["unit_targets"], "//crates/...")
         self.assertNotIn("workspace (1/2)", linux_by_name)
         self.assertNotIn("workspace (2/2)", linux_by_name)
-        self.assertIn("clippy (core)", linux_by_name)
-        self.assertIn("clippy (extra)", linux_by_name)
-        self.assertIn("fuzz", linux_by_name)
+        self.assertEqual(linux_by_name["clippy"]["parts"], "clippy")
+        self.assertTrue(linux_by_name["clippy"]["use_bazel"])
+        self.assertEqual(linux_by_name["clippy"]["clippy_part"], "all")
         self.assertEqual(linux_by_name["fuzz"]["parts"], "fuzz")
         self.assertEqual(linux_by_name["fuzz"]["fuzz_secs"], "2")
         self.assertTrue(linux_by_name["fuzz"]["use_bazel"])
-        self.assertTrue(linux_by_name["clippy (core)"]["use_bazel"])
-        self.assertTrue(linux_by_name["clippy (extra)"]["use_bazel"])
-        self.assertEqual(linux_by_name["clippy (core)"]["clippy_part"], "core")
-        self.assertEqual(linux_by_name["clippy (extra)"]["clippy_part"], "extra")
-        self.assertIn("madsim (1/2)", linux_by_name)
-        self.assertIn("madsim (2/2)", linux_by_name)
-        self.assertEqual(linux_by_name["madsim (1/2)"]["madsim_seeds"], 20)
-        self.assertEqual(linux_by_name["madsim (1/2)"]["madsim_searches"], 0)
-        self.assertEqual(linux_by_name["madsim (1/2)"]["madsim_shard"], "1/2")
-        self.assertEqual(linux_by_name["madsim (2/2)"]["madsim_shard"], "2/2")
-        self.assertFalse(linux_by_name["madsim (1/2)"]["free_disk"])
-        self.assertIn("shuttle", linux_by_name)
+        self.assertEqual(linux_by_name["madsim"]["madsim_seeds"], 20)
+        self.assertEqual(linux_by_name["madsim"]["madsim_searches"], 0)
+        self.assertEqual(linux_by_name["madsim"]["madsim_shard"], "")
+        self.assertFalse(linux_by_name["madsim"]["free_disk"])
         self.assertTrue(linux_by_name["shuttle"]["use_bazel"])
         self.assertTrue(linux_by_name["scripts"]["skip_cocci"])
         self.assertTrue(linux_by_name["scripts"]["skip_firecracker_lock"])
-        self.assertTrue(linux_by_name["scripts"]["submodules"])
+        self.assertFalse(linux_by_name["scripts"]["submodules"])
         self.assertTrue(linux_by_name["scripts"]["use_bazel"])
         self.assertEqual(linux_by_name["scripts"]["packages"], "")
-        self.assertNotIn("sim", linux_by_name)
-        self.assertNotIn("guest", linux_by_name)
-        self.assertNotIn("go", linux_by_name)
-        self.assertNotIn("worker", linux_by_name)
         self.assertEqual(rust_pr["macos"], [])
+        self.assertFalse(rust_pr["run_firecracker_lock"])
+        self.assertFalse(rust_pr["run_deny"])
+        self.assertFalse(rust_pr["run_proto_compat"])
+        self.assertFalse(rust_pr["run_ops_examples"])
+        self.assertFalse(rust_pr["run_firecracker_series"])
+
+        # Auxiliary top-level jobs activate precisely when their inputs change on PRs.
+        cargo_pr = CI_MATRIX.compute("pull_request", ["crates/cladefs/Cargo.toml"])
+        self.assertTrue(cargo_pr["run_firecracker_lock"])
+        self.assertTrue(cargo_pr["run_deny"])
+        self.assertFalse(cargo_pr["run_proto_compat"])
+        self.assertFalse(cargo_pr["run_ops_examples"])
+
+        deny_pr = CI_MATRIX.compute("pull_request", ["deny.toml"])
+        self.assertTrue(deny_pr["run_deny"])
+        self.assertFalse(deny_pr["run_firecracker_lock"])
+
+        proto_pr = CI_MATRIX.compute("pull_request", ["crates/cladefs/proto/cladefsd.proto"])
+        self.assertTrue(proto_pr["run_proto_compat"])
+        self.assertFalse(proto_pr["run_ops_examples"])
+
+        alerts_pr = CI_MATRIX.compute("pull_request", ["docs/examples/cladefsd-alerts.yml"])
+        self.assertTrue(alerts_pr["run_ops_examples"])
+        self.assertEqual(alerts_pr["linux"], [])
+
+        fc_pr = CI_MATRIX.compute("pull_request", ["vendor/firecracker"])
+        self.assertTrue(fc_pr["run_firecracker_series"])
+        self.assertTrue(fc_pr["run_firecracker_lock"])
+        self.assertTrue(fc_pr["run_deny"])
 
         # Guest C PR installs coccinelle and runs guest, still no macOS.
         guest_pr = CI_MATRIX.compute("pull_request", ["guest/linux/drivers/virtio_extent/driver.c"])
@@ -181,16 +227,17 @@ class Ci(unittest.TestCase):
         self.assertFalse(guest_by_name["scripts"]["skip_cocci"])
         self.assertEqual(guest_pr["macos"], [])
 
-        # Full push to main runs full 2-way Bazel workspace (with FUSE unit tests), 2-way clippy,
-        # 200 madsim seeds + searches, sim, object-stores, soak, musl-release, and full macOS.
+        # Full push to main runs full 2-way Bazel workspace (with FUSE unit tests), unified clippy,
+        # 200 madsim seeds + searches, sim, object-stores, soak, musl-release, auxiliary checks,
+        # and full macOS; firecracker-series runs only when vendor/firecracker moved (or dispatch).
         main_push = CI_MATRIX.compute("push", [])
         main_by_name = {e["name"]: e for e in main_push["linux"]}
         self.assertIn("workspace (1/2)", main_by_name)
         self.assertIn("workspace (2/2)", main_by_name)
         self.assertTrue(main_by_name["workspace (1/2)"]["use_bazel"])
         self.assertFalse(main_by_name["workspace (1/2)"]["skip_fuse"])
-        self.assertIn("clippy (core)", main_by_name)
-        self.assertIn("clippy (extra)", main_by_name)
+        self.assertIn("clippy", main_by_name)
+        self.assertEqual(main_by_name["clippy"]["clippy_part"], "all")
         self.assertIn("fuzz", main_by_name)
         self.assertEqual(main_by_name["fuzz"]["fuzz_secs"], "5")
         self.assertIn("sim", main_by_name)
@@ -198,12 +245,20 @@ class Ci(unittest.TestCase):
         self.assertEqual(main_by_name["madsim"]["madsim_searches"], 1)
         self.assertEqual(main_by_name["madsim"]["madsim_shard"], "")
         self.assertTrue(main_by_name["firecracker"]["submodules"])
-        self.assertTrue(main_by_name["scripts"]["submodules"])
+        self.assertFalse(main_by_name["scripts"]["submodules"])
         self.assertTrue(main_by_name["firecracker"]["use_bazel"])
         self.assertFalse(main_by_name["workspace (1/2)"]["submodules"])
         self.assertTrue(main_push["run_soak"])
         self.assertTrue(main_push["run_object_stores"])
         self.assertTrue(main_push["run_musl_release"])
+        self.assertTrue(main_push["run_firecracker_lock"])
+        self.assertTrue(main_push["run_deny"])
+        self.assertTrue(main_push["run_proto_compat"])
+        self.assertTrue(main_push["run_ops_examples"])
+        self.assertFalse(main_push["run_firecracker_series"])
+        self.assertTrue(CI_MATRIX.compute("push", [], firecracker_moved=True)["run_firecracker_series"])
+        self.assertTrue(CI_MATRIX.compute("workflow_dispatch", [])["run_firecracker_series"])
+        self.assertFalse(CI_MATRIX.compute("workflow_dispatch", [])["run_proto_compat"])
 
     def test_pr_ci_drops_fuse3_and_optimizes_scripts_and_disk_cleanup(self):
         for pkg_set in packages().values():
@@ -535,16 +590,46 @@ class Ci(unittest.TestCase):
         self.assertIn("runs-on: macos-15", nightly_macos)
         self.assertIn("parts: [shuttle, madsim]", nightly_macos)
 
-    def test_firecracker_lock_gates_slow_jobs(self):
-        """Board 10216: a fast job checks vendor/firecracker.lock before slow Rust/Firecracker
-        builds spin up, so a stale lock fails in under a minute instead of mid-suite."""
+    def test_firecracker_lock_and_fast_checks_do_not_stall_unrelated_jobs(self):
+        """Board 10216 + CI latency fix: `changes` runs fast git-only checks (test-weakening,
+        format-freeze, firecracker-forward) in one checkout, while heavy auxiliary checks
+        (firecracker-lock, deny, formats, ops-examples, firecracker-series) are gated on `changes`
+        outputs and never serialize unrelated `test` jobs on the critical path."""
         text = CI.read_text()
+        changes = workflow_job(text, "changes")
+        self.assertIn('scripts/test-weakening.py "$BEFORE..$AFTER"', changes)
+        self.assertIn('scripts/format-freeze.py "$BEFORE..$AFTER"', changes)
+        self.assertIn('scripts/firecracker-forward.sh "$BEFORE" "$AFTER"', changes)
+
         gate = workflow_job(text, "firecracker-lock")
+        self.assertIn("needs: [changes]", gate)
+        self.assertIn("if: needs.changes.outputs.run_firecracker_lock == 'true'", gate)
         self.assertIn("submodules: true", gate)
         self.assertIn("scripts/firecracker-cargo.sh --check", gate)
         self.assertNotIn("apt-install", gate)
-        for slow in ["test", "macos", "object-stores", "soak", "musl-release"]:
-            self.assertRegex(workflow_job(text, slow), r"    needs: .*firecracker-lock", slow)
+
+        for gated, flag in [
+            ("deny", "run_deny"),
+            ("ops-examples", "run_ops_examples"),
+            ("formats", "run_proto_compat"),
+            ("firecracker-series", "run_firecracker_series"),
+        ]:
+            body = workflow_job(text, gated)
+            self.assertIn("needs: [changes]", body, gated)
+            self.assertIn(f"if: needs.changes.outputs.{flag} == 'true'", body, gated)
+
+        for downstream in ["test", "macos", "object-stores", "soak", "musl-release"]:
+            body = workflow_job(text, downstream)
+            self.assertIn("needs: [changes]", body, downstream)
+            self.assertNotRegex(body, r"    needs: .*firecracker-lock", downstream)
+
+        # Go module caching uses explicit actions/cache + setup-go cache: false so both GHA and
+        # Hotbed CI cache buf/Go modules without @actions/cache service warnings.
+        for go_job in ("formats", "test"):
+            body = workflow_job(text, go_job)
+            self.assertIn("cache: false", body, go_job)
+            self.assertIn("~/.cache/cladefs-go/mod", body, go_job)
+            self.assertNotIn("cache-dependency-path:", body, go_job)
 
 
 class Concurrency(unittest.TestCase):
@@ -727,6 +812,27 @@ class AptInstall(unittest.TestCase):
         self.assertIn("::warning::ports.ubuntu.com doesn't resolve", out)
         self.assertEqual(asked, "update -o APT::Update::Error-Mode=any\ninstall -y clang lld\n")
 
+    def test_skips_apt_get_when_all_requested_packages_are_already_installed(self):
+        directory = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, directory)
+        bin_ = directory / "bin"
+        bin_.mkdir()
+        (bin_ / "dpkg-query").write_text("#!/bin/bash\necho 'install ok installed'\n")
+        (bin_ / "dpkg-query").chmod(0o755)
+        (bin_ / "apt-get").write_text("#!/bin/bash\necho should-not-run >&2\nexit 99\n")
+        (bin_ / "apt-get").chmod(0o755)
+        done = subprocess.run(
+            ["/bin/bash", APT_INSTALL.parent / "apt-install.sh", "lld", "xfsprogs"],
+            env={
+                "PATH": f"{bin_}:/usr/bin:/bin",
+                "CLADEFS_APT_CHECK_INSTALLED": "1",
+                "CLADEFS_APT_MIRRORS": str(directory / "unused"),
+            },
+            capture_output=True, text=True,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("already installed", done.stdout)
+
 
 class BazelAction(unittest.TestCase):
     """Resilient Bazel fetches and bounded split caches (.github/actions/bazel, .bazelrc):
@@ -782,18 +888,21 @@ class BazelAction(unittest.TestCase):
         self.assertIn("if [[ $USE_DISK_CACHE == true ]]; then", action)
 
         # Separate repo groups prevent fast subset jobs from locking out musl/firecracker/go/guest,
-        # and on Linux only clippy-extra writes the shared workspace repo cache (other workspace
+        # and on Linux only clippy writes the shared workspace repo cache (other workspace
         # jobs restore read-only via actions/cache/restore so they never lock out madsim/shuttle).
         for group_case in ["go) repo_group=go", "guest) repo_group=guest",
                            "firecracker) repo_group=firecracker",
                            "musl-release-*|release-*) repo_group=musl",
                            "repo_group=workspace",
-                           "if [[ $RUNNER_OS == Linux && $CACHE_KEY != clippy-extra ]]; then",
+                           "if [[ $RUNNER_OS == Linux && $CACHE_KEY != clippy ]]; then",
+                           "if [[ $CACHE_KEY == scripts ]]; then",
                            "uses: actions/cache/restore@"]:
             self.assertIn(group_case, action)
 
         repo_key = re.search(r"key: (bazel-repo-v3-.+)", action).group(1)
         self.assertNotIn(".bazelrc", repo_key)
+        self.assertNotIn("tools/bazel/**", repo_key)
+        self.assertIn("tools/bazel/cargo_manifests.bzl", repo_key)
         self.assertIn("go/go.mod", repo_key)
         self.assertIn("vendor/firecracker.lock", repo_key)
 

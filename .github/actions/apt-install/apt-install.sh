@@ -8,6 +8,24 @@
 # runner's unless the tests name others (CLADEFS_APT_MIRRORS, CLADEFS_APT_SOURCES).
 set -euo pipefail
 
+# Skip mirror probing and `apt-get update` when every requested package is already installed
+# (common on warm Hotbed CI images). Test harnesses overriding CLADEFS_APT_MIRRORS/SOURCES
+# can opt in with CLADEFS_APT_CHECK_INSTALLED=1.
+if { [[ -z ${CLADEFS_APT_MIRRORS:-} && -z ${CLADEFS_APT_SOURCES:-} ]] || [[ ${CLADEFS_APT_CHECK_INSTALLED:-0} == 1 ]]; } \
+    && command -v dpkg-query > /dev/null 2>&1; then
+    missing=()
+    for pkg in "$@"; do
+        if ! dpkg-query -W -f='${Status}' "$pkg" 2> /dev/null | grep -q 'install ok installed'; then
+            missing+=("$pkg")
+        fi
+    done
+    if [[ ${#missing[@]} -eq 0 ]]; then
+        echo "All requested packages are already installed: $*"
+        exit 0
+    fi
+    set -- "${missing[@]}"
+fi
+
 mirrors=${CLADEFS_APT_MIRRORS:-/etc/apt/apt-mirrors.txt}
 sources=${CLADEFS_APT_SOURCES:-/etc/apt/sources.list.d/ubuntu.sources}
 

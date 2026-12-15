@@ -760,13 +760,39 @@ def simulated_crates():
         generated = (Path(os.environ["TEST_SRCDIR"]) / os.environ["TEST_WORKSPACE"]
                      / "scripts/tests/madsim_libraries")
         labels = generated.read_text()
+        crates = set(re.findall(r"^@{0,2}//crates/([^:/]+):", labels, re.MULTILINE))
     else:
-        labels = subprocess.check_output([
-            "bazel", "query", "--noimplicit_deps",
-            'filter("^//crates/", kind("rust_library|rust_proc_macro", '
-            'deps(//crates/cladefs:madsim_test)))',
-        ], cwd=ROOT, text=True)
-    crates = set(re.findall(r"^@{0,2}//crates/([^:/]+):", labels, re.MULTILINE))
+        import xml.etree.ElementTree as ET
+        # Query only //crates/... and //tools/bazel/... instead of deps(madsim_test) so Bazel
+        # does not load 680+ external crate packages on a cold CI server; walk the same transitive
+        # rule-input closure in Python.
+        xml = subprocess.check_output([
+            "bazel", "query", "--noimplicit_deps", "--output=xml",
+            "//crates/... + //tools/bazel/...",
+        ], cwd=ROOT)
+        document = ET.fromstring(xml)
+        rules = {
+            rule.attrib["name"]: (
+                rule.attrib["class"],
+                {child.attrib["name"] for child in rule.findall("rule-input")},
+            )
+            for rule in document.findall("rule")
+        }
+        seen, todo = set(), ["//crates/cladefs:madsim_test"]
+        while todo:
+            label = todo.pop()
+            if label in seen:
+                continue
+            seen.add(label)
+            if label in rules:
+                todo.extend(rules[label][1])
+        crates = set()
+        for label in seen:
+            entry = rules.get(label)
+            if entry and entry[0] in ("rust_library", "rust_proc_macro"):
+                match = re.match(r"^@{0,2}//crates/([^:/]+):", label)
+                if match:
+                    crates.add(match.group(1))
     if "cladefsd" not in crates:
         raise ValueError("madsim_test no longer links the daemon")
     return crates

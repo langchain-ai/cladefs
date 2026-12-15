@@ -59,28 +59,25 @@ if part clippy; then
         //crates/machine_net/...
         //crates/machined/...
     )
-    if [[ $clippy_part == all || $clippy_part == core ]]; then
+    shuttle_loom_targets=(
+        //crates/local_cell:local_cell_shuttle_lib_test
+        //crates/local_cell:shuttle_test
+        //crates/cladefs_core:cladefs_core_shuttle_test
+        //crates/cladefsd:cladefsd_shuttle_test
+        //crates/cladefs_core:cladefs_core_loom_test
+        //crates/virtio_extent:virtio_extent_loom_test
+    )
+    if [[ $clippy_part == all ]]; then
         (
             cd "$root"
             bazel build --keep_going --config=rustfmt //crates/...
-            # cladefs's own crates (board 8607): correctness + suspicious + disallowed_methods.
+            # cladefs's own crates plus shuttle/loom targets in one --config=clippy-cladefs build
+            # so Bazel reuses one Skyframe analysis pass and shared .rmeta artifacts (board 8607).
             bazel build --keep_going --config=clippy-cladefs -- \
                 //crates/... \
+                "${shuttle_loom_targets[@]}" \
                 -//crates/libmachine/... -//crates/libmachine-agent/... \
                 -//crates/libmachine-firecracker/... -//crates/machine_net/... -//crates/machined/...
-        )
-    fi
-    if [[ $clippy_part == all || $clippy_part == extra ]]; then
-        (
-            cd "$root"
-            # Shuttle and loom targets (their code only compiles under those features).
-            bazel build --keep_going --config=clippy-cladefs \
-                //crates/local_cell:local_cell_shuttle_lib_test \
-                //crates/local_cell:shuttle_test \
-                //crates/cladefs_core:cladefs_core_shuttle_test \
-                //crates/cladefsd:cladefsd_shuttle_test \
-                //crates/cladefs_core:cladefs_core_loom_test \
-                //crates/virtio_extent:virtio_extent_loom_test
             # libmachine's crates (doc-30) and machined's: all of clippy's default lints, including
             # the manual `*_unsigned` rust_test targets behind `hvf_entitlement` wrappers.
             bazel build --keep_going --config=clippy-strict "${libmachine_targets[@]}" \
@@ -88,6 +85,25 @@ if part clippy; then
                 //crates/libmachine-firecracker:libmachine_firecracker_test_unsigned \
                 //crates/machined:machined_unit_test_unsigned
             # The madsim build's (doc-24, board 5652): .rmeta-only clippy under --cfg=madsim.
+            bazel build --keep_going --config=madsim-clippy //:madsim_tests //:madsim_fuzz_tests
+        )
+    elif [[ $clippy_part == core ]]; then
+        (
+            cd "$root"
+            bazel build --keep_going --config=rustfmt //crates/...
+            bazel build --keep_going --config=clippy-cladefs -- \
+                //crates/... \
+                -//crates/libmachine/... -//crates/libmachine-agent/... \
+                -//crates/libmachine-firecracker/... -//crates/machine_net/... -//crates/machined/...
+        )
+    elif [[ $clippy_part == extra ]]; then
+        (
+            cd "$root"
+            bazel build --keep_going --config=clippy-cladefs "${shuttle_loom_targets[@]}"
+            bazel build --keep_going --config=clippy-strict "${libmachine_targets[@]}" \
+                //crates/libmachine:libmachine_test_unsigned \
+                //crates/libmachine-firecracker:libmachine_firecracker_test_unsigned \
+                //crates/machined:machined_unit_test_unsigned
             bazel build --keep_going --config=madsim-clippy //:madsim_tests //:madsim_fuzz_tests
         )
     fi

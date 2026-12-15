@@ -91,10 +91,12 @@ def check_schedules(document, targets):
 
 
 def graph(targets, schedules):
-    # query sees the union of select() branches, including Apple Silicon tests on Linux.
-    expression = 'filter("^//crates/", deps(set(' + " ".join(sorted(targets)) + ')))'
+    # Query //crates/... directly instead of deps(set(...)): closure() only follows //crates/
+    # edges, so avoiding deps() skips loading //gpl, //vendor, and 680+ external crate packages
+    # (saving ~6 min and ~2.7 GiB of repo fetches in test (scripts) and dropping submodules: true)
+    # while still seeing the union of select() branches, including Apple Silicon tests on Linux.
     xml = subprocess.check_output(["bazel", "query", "--noimplicit_deps", "--output=xml",
-                                   expression], cwd=ROOT)
+                                   "//crates/..."], cwd=ROOT)
     document = ET.fromstring(xml)
     check_schedules(document, schedules)
     return {rule.attrib["name"]: (rule.attrib["class"],
