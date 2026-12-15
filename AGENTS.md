@@ -41,7 +41,7 @@ cross-GCC) plus `build:linux --host_linkopt=-fuse-ld=lld` for Linux exec tools/p
 takes the system's `ld.lld`: `scripts/host-packages.txt` installs it on hotbed and the test hosts,
 and in CI `.github/actions/bazel` alone does, for every Bazel job (no job lists it; board 17457). GNU
 `ld.bfd` is single-threaded and OOMs constrained hosts (2–3 GiB RSS, >60 s per large link; board
-16820), while `mold` does not support the `SECTIONS` linker script (`tools/rewind/rewind-cov.ld`)
+16820), while `mold` does not support the `SECTIONS` linker script (`tools/bazel/rewind-cov.ld`)
 needed by `--config=rewind-sancov`; `lld` is fast, uniform across every Linux target, and bundled
 hermetically with `rustc`. macOS stays on Apple `ld`.
 
@@ -224,9 +224,11 @@ Every tool below runs through Bazel (never raw `cargo`):
   and `host_fs::crash` power-loss recovery.
 - **Proptest & hostile bounds:** Edge-heavy (`0`, `1`, `MAX`, `MAX+1`, corrupt) fuzzing of every
   trust boundary, plus `cladefs_core::heap::Bounded` memory-budget checks.
-- **RewindVM (`--config=rewind-sancov`):** Full-VM deterministic record/replay exploration; place
-  `buggify::maybe_yield`, `buggify::probe`, and `buggify_fault!` at async/branch seams (zero-cost
-  no-ops in normal builds).
+- **RewindVM (`--config=rewind-x86_64`, `rewind-sancov-x86_64`):** Full-VM deterministic
+  record/replay exploration; place `buggify::maybe_yield`, `buggify::probe`, and `buggify_fault!`
+  at async/branch seams (zero-cost no-ops in normal builds). `tools/rewind/run_kvm_explore.sh`
+  runs it on a KVM host (hotbed schedule `rewind-explore-nightly`); its guests run
+  `//:rewind_bins`, so a change that breaks a harness binary breaks CI's build.
 - **Guest / VMM end-to-end:** Firecracker KVM tests on Linux (`test (firecracker)`), HVF/libmachine
   guest tests on macOS, and extension tests (`//crates/sqlite_cladefs_ext:...`).
 - **Nightly hunters (`nightly.yml`, `hunt.yml`):** run on GitHub's runners and as hotbed's

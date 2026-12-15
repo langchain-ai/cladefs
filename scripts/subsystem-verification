@@ -30,7 +30,8 @@ crate cladefs production
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_hosts_and_one_takes_the_others_cell
   lib.rs
 e2e //crates/cladefs:cli_refusals_test cladefs/tests/cli_refusals.rs malformed_arguments_are_rejected_before_startup
-  bin/cladefs-gets.rs
+  bin/cladefs-chaos-client.rs bin/cladefs-cluster-audit.rs bin/cladefs-gets.rs
+  bin/cladefs-memory-driver.rs bin/cladefs-rewind-s3.rs
 e2e //crates/cladefs:cladefsctl_test cladefs/tests/cladefsctl.rs copies_are_dropped_through_the_daemon
   bin/cladefsctl.rs bin/cladefsd.rs
 
@@ -253,6 +254,8 @@ madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_
 crate sqlite_cladefs production
 e2e //crates/sqlite_cladefs:sqlite_test sqlite_cladefs/tests/sqlite.rs a_crash_leaves_the_transactions_committed
   daemon.rs database.rs extension.rs lib.rs locks.rs vfs.rs
+e2e //crates/cladefs:cli_refusals_test cladefs/tests/cli_refusals.rs malformed_arguments_are_rejected_before_startup
+  bin/cladefs-rewind-driver.rs
 
 crate sqlite_cladefs_ext production
 e2e //crates/sqlite_cladefs_ext:extension_test sqlite_cladefs_ext/tests/extension.rs a_programs_sqlite_opens_cells_of_the_running_daemon_through_the_extension

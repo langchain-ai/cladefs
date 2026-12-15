@@ -158,6 +158,25 @@ cladefs_rust_binary(
     deps = _PROD_BIN_DEPS,
 )
 
+# RewindVM exploration's harness (tools/rewind, //:rewind_bins): the chaos client and its agent, the
+# memory-cell driver, the bucket audit and the fast S3 server the explorer's guests run.
+[
+    cladefs_rust_binary(
+        name = name,
+        srcs = ["src/bin/%s.rs" % name],
+        aliases = _CLADEFS_ALIASES,
+        proc_macro_deps = _COMMON_PROC_MACRO_DEPS,
+        target_compatible_with = ["@platforms//os:linux"],
+        deps = _PROD_BIN_DEPS,
+    )
+    for name in [
+        "cladefs-chaos-client",
+        "cladefs-cluster-audit",
+        "cladefs-memory-driver",
+        "cladefs-rewind-s3",
+    ]
+]
+
 _TEST_BIN_DEPS = [":cladefs_for_test"] + _TEST_INTERNAL_DEPS + all_crate_deps(normal = True)
 
 cladefs_rust_binary(
@@ -289,7 +308,11 @@ _BIN_TARGETS = {
 
 # Invalid command lines must fail before opening a volume, socket or VM.
 _CLI_PROGRAMS = [
+    ":cladefs-chaos-client",
+    ":cladefs-cluster-audit",
     ":cladefs-gets",
+    ":cladefs-memory-driver",
+    ":cladefs-rewind-s3",
     "//crates/bucket_cell:cladefs-gc-fill",
     "//crates/cladefs_9p_guest:cladefs-9pd",
     "//crates/cladefs_fskit:cladefs-setup",
@@ -298,6 +321,7 @@ _CLI_PROGRAMS = [
     "//crates/cladefs_nfs_guest:cladefs-nfsd",
     "//crates/libmachine-agent:libmachine-agent",
     "//crates/machined:machined",
+    "//crates/sqlite_cladefs:cladefs-rewind-driver",
 ]
 
 cladefs_rust_test(

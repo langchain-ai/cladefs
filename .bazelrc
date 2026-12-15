@@ -57,7 +57,7 @@ build --@rules_rust//rust/settings:per_crate_rustc_flag=tools/bazel/@-Copt-level
 #   * GNU ld.bfd is single-threaded and takes >60s and 2-3 GiB private RSS on large Rust links
 #     (board 16820), OOM-killing constrained hosts.
 #   * mold does not support SECTIONS linker scripts, which --config=rewind-sancov requires
-#     (tools/rewind/rewind-cov.ld: `SECTIONS { ... } INSERT AFTER .data;`).
+#     (tools/bazel/rewind-cov.ld: `SECTIONS { ... } INSERT AFTER .data;`).
 #   * lld is fast, uniform across glibc/musl/rewind, supports rewind-cov.ld and SHF_COMPRESSED
 #     zlib debug sections, and ships hermetically with rustc.
 # - macOS builds stay on Apple ld (and macOS -> Linux musl cross-builds use rustc's bundled lld).
