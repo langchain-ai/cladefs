@@ -23,8 +23,9 @@
 # - Heavy/post-merge checks (full 2-way workspace, soak, musl-release, frozen sim, object-stores,
 #   full macos workspace/guest, full 200-seed madsim + rule searches) run on full runs: push to
 #   main, workflow_dispatch and nightly (`schedule`), which run every job here but `formats`'
-#   proto compat, a push's alone (it compares its commits); macos (madsim/shuttle) and
-#   2,000-seed madsim soak run in nightly.yml; 30m soak runs in hunt.yml.
+#   proto compat, a push's alone (it compares its commits); the soak also on PRs touching what it
+#   checks (`soak` in ci-matrix.py, board 17466); macos (madsim/shuttle) and 2,000-seed madsim
+#   soak run in nightly.yml; 30m soak runs in hunt.yml.
 name: CI
 
 # Nightly, every check a pull request's and a push's run, in full, on main as it is (the user,
@@ -332,7 +333,8 @@ jobs:
 
   # TASK-330.3: the extent daemon against a degraded bucket, five minutes of it, its VM processes
   # writing all the while (cladefsd::tests::soak). Runs on push to main, workflow_dispatch and
-  # nightly (Hunt runs it for 30 minutes every night; skipped on PRs).
+  # nightly, and on PRs touching what it checks (`soak` in scripts/ci-matrix.py, board 17466);
+  # Hunt runs it for 30 minutes every night.
   soak:
     needs: [changes]
     if: needs.changes.outputs.run_soak == 'true'

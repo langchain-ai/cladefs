@@ -73,9 +73,14 @@ const DISK_RATE_SHARE: u64 = 4;
 /// (four cells' framings, its fetches and its own).
 const UPLOAD_MEMORY: u64 = 1536 << 20;
 
-/// What the four extent writers write while the bucket fails: past every cell's lag bound (1 GiB
-/// of its write-ahead log, `local_cell::upload::Options::max_lag_bytes`), so that their commits
-/// stall there, and past the host's upload memory, so that its uploads hold all of it.
+/// Each cell's lag bound, the bytes of its write-ahead log not uploaded past which its commits
+/// wait (`local_cell::upload::Options::max_lag_bytes`): the soak's own, as board 17329 left the
+/// daemon's default unbounded, and the soak, passing nothing, then saw no commit wait (board 17466).
+const MAX_LAG_BYTES: u64 = 1 << 30;
+
+/// What the four extent writers write while the bucket fails: past every cell's lag bound
+/// ([`MAX_LAG_BYTES`]), so that their commits stall there, and past the host's upload memory, so
+/// that its uploads hold all of it.
 const WRITTEN_WHILE_FAILING: u64 = 6 << 30;
 
 /// Each extent a VM process writes: a MiB, which doesn't compress, as Fxfs's of a large file.
@@ -325,7 +330,7 @@ fn a_degraded_bucket_costs_the_daemon_nothing_it_does_not_bound() {
     }
     // Board 17329 removed the default cap. Exercise a finite lag limit even on a
     // host with plenty of free disk so every writer must encounter backpressure.
-    crate::Daemon::process().max_lag_bytes.set(1 << 30).unwrap();
+    crate::Daemon::process().max_lag_bytes.set(MAX_LAG_BYTES).unwrap();
     crate::Daemon::process().set_stats_file(stats.clone());
     cladefs_core::bucket::set_upload_memory(UPLOAD_MEMORY).unwrap();
 
@@ -370,7 +375,9 @@ fn a_degraded_bucket_costs_the_daemon_nothing_it_does_not_bound() {
     let (mut answered_again, mut caught_up) = (None, None);
     let (mut failed_before, mut writes_failed_before) = (0, 0);
     for (name, fraction, fault) in PHASES {
-        std::fs::write(&faults, fault.words()).unwrap();
+        std::fs::write(&faults, fault.words()).unwrap_or_else(|err| {
+            panic!("writing the bucket's faults {}: {err}", faults.display())
+        });
         let ends = Instant::now() + run.mul_f64(fraction);
         eprintln!("soak: at {:?}, the bucket {name}: {}", began.elapsed(), fault.words());
         if fault == PHASES[4].2 {
@@ -451,7 +458,16 @@ fn a_degraded_bucket_costs_the_daemon_nothing_it_does_not_bound() {
                 let cell = *wrote.cell.get().unwrap();
                 let status = (statuses.iter().find(|(id, _)| id.id == cell))
                     .unwrap_or_else(|| panic!("cell {cell}: no uploader: {statuses:?}"));
-                assert!(status.1.stalls > 0, "cell {cell}: no commit waited at the lag bound");
+                // Its pending bytes said beside the bound: past it, the bound wasn't in force
+                // (board 17466); within it, the writer fell behind its rate.
+                assert!(
+                    status.1.stalls > 0,
+                    "cell {cell}: no commit waited at the lag bound of {} MiB, {} MiB pending \
+                     upload: {:?}",
+                    MAX_LAG_BYTES >> 20,
+                    status.1.pending_bytes >> 20,
+                    status.1
+                );
             }
         }
     }

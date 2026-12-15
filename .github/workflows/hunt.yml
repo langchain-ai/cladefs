@@ -148,7 +148,12 @@ jobs:
             '^tests::soak::a_degraded_bucket_costs_the_daemon_nothing_it_does_not_bound$' \
             //crates/cladefsd:cladefsd_test_bin \
             > hunt/soak.log 2>&1 || status=$?
-          grep -E '^soak: |panicked|PASS|FAIL|bazel_run_filtered_tests:' hunt/soak.log | tee -a "$GITHUB_STEP_SUMMARY" || true
+          # The panic's message too, the line after its location, and the commit whose lines that
+          # location names: without them, board 17466's failure read as another line of main's.
+          {
+            echo "soak at $GITHUB_SHA"
+            sed -nE '/panicked at /{p;n;p;d;}; /^soak: |PASS|FAIL|bazel_run_filtered_tests:/p' hunt/soak.log
+          } | tee -a "$GITHUB_STEP_SUMMARY" || true
           exit "${status:-0}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
