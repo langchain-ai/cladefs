@@ -29,7 +29,7 @@ libc.workspace = true
 local_cell.workspace = true
 log.workspace = true
 serde.workspace = true
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 sha2.workspace = true
 extent_device.workspace = true
 tar = { version = "0.4.46", default-features = false }

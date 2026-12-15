@@ -62,7 +62,7 @@ rand = { workspace = true, optional = true }
 reqwest = { version = "0.13.5", default-features = false, features = ["stream"], optional = true }
 rustc-hash.workspace = true
 serde.workspace = true
-serde_json = { version = "1.0.154", optional = true }
+serde_json = { version = "1.0.157", optional = true }
 sha2.workspace = true
 extent_device = { path = "../extent_device", default-features = false }
 thiserror.workspace = true

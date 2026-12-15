@@ -384,8 +384,13 @@ firecracker_crate.from_cargo(
     ],
 )
 
-# Unify serde and serde_core between @firecracker_crates and @crates (both pinned to 1.0.229)
-# so Firecracker's ExtentState can embed virtio_extent::persist::State with a single serde crate.
+# Unify serde, serde_core and serde_derive between @firecracker_crates and @crates (pinned to
+# 1.0.230, which must move together), so Firecracker's ExtentState can embed
+# virtio_extent::persist::State with a single serde crate. If serde_derive were not unified, it
+# would come from vendor/firecracker/Cargo.lock at another version, and its generated code names
+# that version's private module (serde::__private229), which @crates' serde lacks. serde_json
+# comes from @crates too, so the Firecracker that ships has the serde_json that scripts/audit.sh
+# checks: the series' own lock is audited by nothing (board 17478).
 firecracker_crate.annotation(
     crate = "serde",
     override_target_lib = "@crates//:serde",
@@ -394,6 +399,16 @@ firecracker_crate.annotation(
 firecracker_crate.annotation(
     crate = "serde_core",
     override_target_lib = "@crates//:serde_core",
+    repositories = ["firecracker_crates"],
+)
+firecracker_crate.annotation(
+    crate = "serde_derive",
+    override_target_proc_macro = "@crates//:serde_derive",
+    repositories = ["firecracker_crates"],
+)
+firecracker_crate.annotation(
+    crate = "serde_json",
+    override_target_lib = "@crates//:serde_json",
     repositories = ["firecracker_crates"],
 )
 use_repo(firecracker_crate, "firecracker_crates")

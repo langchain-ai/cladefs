@@ -38,8 +38,8 @@ def _rewrite_member_manifest(text, crate_name):
         # to `madsim-tokio`, so its feature entry `"dep:tokio"` must follow.
         text = text.replace('"dep:tokio"', '"dep:madsim-tokio"')
     elif crate_name == "node_local":
-        # Materialize locked deps of fail, madsim, madsim-tokio, madsim-tonic, and serde_core
-        # in @crates so //tools/bazel:{fail,madsim,madsim_tokio,madsim_tonic}_lib and
+        # Materialize locked deps of fail, madsim, madsim-tokio, madsim-tonic, serde_core and
+        # serde_derive in @crates so //tools/bazel:{fail,madsim,madsim_tokio,madsim_tonic}_lib and
         # @firecracker_crates' serde unification can reference them without touching Cargo.toml.
         text = text + """
 [dev-dependencies]
@@ -62,8 +62,9 @@ rand08 = { package = "rand", version = "0.8.8" }
 rand_xoshiro = "0.6"
 real-tonic = { package = "tonic", version = "0.14.6", default-features = false, features = ["tls-aws-lc"] }
 rustversion = "1"
-serde = { version = "1.0.229", features = ["rc"] }
-serde_core = "=1.0.229"
+serde = { version = "1.0.230", features = ["rc"] }
+serde_core = "=1.0.230"
+serde_derive = "=1.0.230"
 spin = "0.9.8"
 tokio-util = { version = "0.7.20", features = ["codec"] }
 toml = "0.9"
@@ -108,6 +109,7 @@ _NODE_LOCAL_EXTRA_LOCK_DEPS = [
     ("rustversion", "1."),
     ("serde", "1.0."),
     ("serde_core", "1.0."),
+    ("serde_derive", "1.0."),
     ("spin", "0.9."),
     ("tokio-util", "0.7."),
     ("toml", "0.9."),
@@ -221,19 +223,17 @@ def _firecracker_manifests_repo_impl(rctx):
 
     if not fc_toml.exists:
         # Submodule not initialized (e.g. CI jobs with submodules: false): emit a valid local-only
-        # stub containing zero-dep path crates for `serde` and `serde_core` so MODULE.bazel's
-        # `crate.annotation(..., repositories = ["firecracker_crates"])` entries match without
-        # touching crates.io, letting @crates and other crate_universe repos evaluate cleanly.
-        rctx.file(
-            "stubs/serde/Cargo.toml",
-            '[package]\nname = "serde"\nversion = "0.0.0"\nedition = "2024"\n',
-        )
-        rctx.file("stubs/serde/src/lib.rs", "")
-        rctx.file(
-            "stubs/serde_core/Cargo.toml",
-            '[package]\nname = "serde_core"\nversion = "0.0.0"\nedition = "2024"\n',
-        )
-        rctx.file("stubs/serde_core/src/lib.rs", "")
+        # stub containing zero-dep path crates for each crate MODULE.bazel's
+        # `crate.annotation(..., repositories = ["firecracker_crates"])` entries name, so they
+        # match without touching crates.io, letting @crates and other crate_universe repos
+        # evaluate cleanly.
+        stubs = ["serde", "serde_core", "serde_derive", "serde_json"]
+        for stub in stubs:
+            rctx.file(
+                "stubs/{}/Cargo.toml".format(stub),
+                '[package]\nname = "{}"\nversion = "0.0.0"\nedition = "2024"\n'.format(stub),
+            )
+            rctx.file("stubs/{}/src/lib.rs".format(stub), "")
         rctx.file(
             "Cargo.toml",
             """[package]
@@ -242,9 +242,7 @@ version = "0.0.0"
 edition = "2024"
 
 [dependencies]
-serde = { path = "stubs/serde" }
-serde_core = { path = "stubs/serde_core" }
-""",
+""" + "".join(['{} = {{ path = "stubs/{}" }}\n'.format(stub, stub) for stub in stubs]),
         )
         rctx.file(
             "Cargo.lock",
@@ -254,18 +252,10 @@ serde_core = { path = "stubs/serde_core" }
 name = "firecracker-uninitialized"
 version = "0.0.0"
 dependencies = [
- "serde",
- "serde_core",
-]
-
-[[package]]
-name = "serde"
-version = "0.0.0"
-
-[[package]]
-name = "serde_core"
-version = "0.0.0"
-""",
+""" + "".join([' "{}",\n'.format(stub) for stub in stubs]) + "]\n" + "".join([
+                '\n[[package]]\nname = "{}"\nversion = "0.0.0"\n'.format(stub)
+                for stub in stubs
+            ]),
         )
         rctx.file("src/lib.rs", "")
         rctx.file(
