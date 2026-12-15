@@ -21,22 +21,31 @@
 #   guest/cocci changed), plus path-filtered `guest`/`go`/`firecracker`/`worker`. macOS is skipped
 #   on PRs.
 # - Heavy/post-merge checks (full 2-way workspace, soak, musl-release, frozen sim, object-stores,
-#   full macos workspace/guest, full 200-seed madsim + rule searches) run on push to main /
-#   workflow_dispatch; macos (madsim/shuttle) and 2,000-seed madsim soak run in nightly.yml; 30m
-#   soak runs in hunt.yml.
+#   full macos workspace/guest, full 200-seed madsim + rule searches) run on full runs: push to
+#   main, workflow_dispatch and nightly (`schedule`), which run every job here but `formats`'
+#   proto compat, a push's alone (it compares its commits); macos (madsim/shuttle) and
+#   2,000-seed madsim soak run in nightly.yml; 30m soak runs in hunt.yml.
 name: CI
 
+# Nightly, every check a pull request's and a push's run, in full, on main as it is (the user,
+# 2026-12-15): a quiet day pushes nothing, and what rots without a push (a runner image's sources,
+# a toolchain's download, a flaky test, fresh seeds) still shows within a day. Before Hunt (03:00)
+# and Nightly (06:00), whose runners it would otherwise queue behind.
 on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: '30 0 * * *'
   workflow_dispatch:
 
 # cladefs: on main, one run at a time going to its end so a stream of pushes never cancels slow
 # jobs before they finish (board 16231); on pull requests, cancel superseded pushes immediately so
-# obsolete commits don't burn runners and queue newer pushes behind them.
+# obsolete commits don't burn runners and queue newer pushes behind them. The nightly run has a
+# group of its own: in main's, a push queued behind it would replace it, as a group keeps one
+# pending run.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name == 'schedule' && 'nightly' || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # cladefs: the token reads the repository and nothing more (board 8603), as no job writes to it (firecracker-forward's gh
@@ -52,8 +61,8 @@ env:
 
 jobs:
   # Compute dynamic Linux/macOS test matrices and per-job gate flags from changed paths (PRs) or
-  # full coverage (push to main / workflow_dispatch), and run fast git-only checks (test-weakening,
-  # format-freeze, firecracker-forward) on the same fetch-depth: 0 checkout.
+  # full coverage (push to main / workflow_dispatch / nightly), and run fast git-only checks
+  # (test-weakening, format-freeze, firecracker-forward) on the same fetch-depth: 0 checkout.
   changes:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -97,8 +106,9 @@ jobs:
           echo "BEFORE=$BEFORE" >> "$GITHUB_ENV"
           echo "AFTER=$AFTER" >> "$GITHUB_ENV"
 
+          # A whole-tree run (workflow_dispatch, schedule) brings no commits to compare.
           fc_moved=()
-          if [[ $EVENT_NAME != workflow_dispatch &&
+          if [[ $EVENT_NAME =~ ^(push|pull_request)$ &&
                 $(git rev-parse "$BEFORE:vendor/firecracker") != $(git rev-parse "$AFTER:vendor/firecracker") ]]; then
             fc_moved=(--firecracker-moved)
           fi
@@ -115,12 +125,12 @@ jobs:
       # invariant dropped) says why in a 'Weakens-tests:' line (scripts/test-weakening.py,
       # TASK-444.9).
       - name: Commits that weaken checks say why
-        if: github.event_name != 'workflow_dispatch'
+        if: github.event_name == 'push' || github.event_name == 'pull_request'
         run: scripts/test-weakening.py "$BEFORE..$AFTER"
       # Frozen formats (doc-28): a corpus case changed or gone, or a family's oldest raised,
       # names the user's agreement in a 'Breaks-format:' line (scripts/format-freeze.py).
       - name: Commits that break frozen formats name the user's agreement
-        if: github.event_name != 'workflow_dispatch'
+        if: github.event_name == 'push' || github.event_name == 'pull_request'
         run: scripts/format-freeze.py "$BEFORE..$AFTER"
       # Refuses a vendor/firecracker that moves back or sideways (TASK-166).
       - name: vendor/firecracker is ahead of the base's
@@ -259,8 +269,8 @@ jobs:
           scripts/test.sh --no-fail-fast $EXTRA_ARGS
 
   # Skipped on pull_request to keep PR wall-clock low and avoid macOS runner queues.
-  # On push to main and workflow_dispatch, run full workspace and guest; macos (madsim) and
-  # macos (shuttle) run in nightly.yml.
+  # On full runs (push to main, workflow_dispatch, nightly), run full workspace and guest;
+  # macos (madsim) and macos (shuttle) run in nightly.yml.
   macos:
     name: macos (${{ matrix.name }})
     needs: [changes]
@@ -294,7 +304,8 @@ jobs:
         run: scripts/test.sh --no-fail-fast
 
   # The tests over real object stores (RustFS S3, Azurite Azure, local-kms, OpenBao Transit).
-  # Runs on push to main and workflow_dispatch (skipped on PRs to save ~13m and cache churn).
+  # Runs on full runs: push to main, workflow_dispatch, nightly (skipped on PRs to save ~13m and
+  # cache churn).
   object-stores:
     needs: [changes]
     if: needs.changes.outputs.run_object_stores == 'true'
@@ -320,8 +331,8 @@ jobs:
         run: scripts/test-openbao.sh
 
   # TASK-330.3: the extent daemon against a degraded bucket, five minutes of it, its VM processes
-  # writing all the while (cladefsd::tests::soak). Runs on push to main and workflow_dispatch
-  # (Hunt runs it for 30 minutes every night; skipped on PRs).
+  # writing all the while (cladefsd::tests::soak). Runs on push to main, workflow_dispatch and
+  # nightly (Hunt runs it for 30 minutes every night; skipped on PRs).
   soak:
     needs: [changes]
     if: needs.changes.outputs.run_soak == 'true'
@@ -350,7 +361,7 @@ jobs:
             //crates/cladefsd:cladefsd_test_bin
 
   # board 8605: the dependencies' licences, bans and sources, as deny.toml allows them, of every lock
-  # (scripts/audit.sh policy), gated on Cargo/lock/deny changes on PRs and always run on push to main.
+  # (scripts/audit.sh policy), gated on Cargo/lock/deny changes on PRs and always on full runs.
   # Advisories run in nightly.yml so one published overnight fails no unrelated push.
   deny:
     needs: [changes]
@@ -435,7 +446,7 @@ jobs:
   # their own (TASK-269): without its cladefs feature outside this checkout, with it as cladefs
   # builds it (scripts/firecracker-series-check.sh), the series linear on its upstream release;
   # gated by `changes` so a runner and submodule checkout spin up only when vendor/firecracker
-  # moved (or on workflow_dispatch).
+  # moved (or on workflow_dispatch and nightly).
   firecracker-series:
     needs: [changes]
     if: needs.changes.outputs.run_firecracker_series == 'true'
@@ -466,7 +477,8 @@ jobs:
   # (16 KiB pages) with zero glibc version coupling. Both targets cross-compile on ubuntu-24.04
   # (amd64) so CI never blocks on the single arm64 runner or maintains a separate arm64 Bazel
   # repo cache; the arm64 binary is smoke-tested under qemu-aarch64-static.
-  # Runs on push to main and workflow_dispatch (skipped on PRs to save ~21 runner-min/PR).
+  # Runs on full runs: push to main, workflow_dispatch, nightly (skipped on PRs to save ~21
+  # runner-min/PR).
   musl-release:
     name: musl release (${{ matrix.target }})
     needs: [changes]

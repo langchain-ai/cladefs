@@ -267,6 +267,27 @@ class Ci(unittest.TestCase):
         self.assertTrue(CI_MATRIX.compute("workflow_dispatch", [])["run_firecracker_series"])
         self.assertFalse(CI_MATRIX.compute("workflow_dispatch", [])["run_proto_compat"])
 
+    def test_every_check_runs_nightly_in_full(self):
+        """The user, 2026-12-15: every check a pull request's or a push's CI runs, nightly too, on
+        main as it is, so that what rots without a push shows within a day."""
+        text = CI.read_text()
+        on = re.search(r"^on:\n((?:  .*\n)+)", text, re.MULTILINE).group(1)
+        self.assertRegex(on, r"  schedule:\n    - cron: '[^']+'\n")
+        nightly = CI_MATRIX.compute("schedule", [])
+        self.assertEqual(nightly, CI_MATRIX.compute("workflow_dispatch", []))
+        push = CI_MATRIX.compute("push", [])
+        self.assertEqual(nightly["linux"], push["linux"])
+        self.assertEqual(nightly["macos"], push["macos"])
+        # Every gated job but proto compat, which checks a push's commits against the build before
+        # them, and a whole-tree run has none.
+        gated = {key: value for key, value in nightly.items() if key.startswith("run_")}
+        self.assertEqual({key for key, value in gated.items() if not value}, {"run_proto_compat"})
+        # The commit-range checks run where there are commits to check.
+        for step in ("Commits that weaken checks say why",
+                     "Commits that break frozen formats name the user's agreement"):
+            self.assertIn(f"- name: {step}\n        if: github.event_name == 'push' || "
+                          "github.event_name == 'pull_request'\n", text)
+
     def test_pr_ci_drops_fuse3_and_optimizes_scripts_and_disk_cleanup(self):
         for pkg_set in packages().values():
             self.assertNotIn("fuse3", pkg_set)
@@ -644,7 +665,9 @@ class Ci(unittest.TestCase):
 
 class Concurrency(unittest.TestCase):
     """On main, one run at a time goes to its end (board 16231); on pull requests, superseded
-    pushes cancel immediately so obsolete commits don't hold runners."""
+    pushes cancel immediately so obsolete commits don't hold runners. The nightly run has a group
+    of its own, as a push queued behind it in main's would replace it (a group keeps one pending
+    run)."""
 
     def test_a_run_goes_to_its_end_on_main_and_cancels_superseded_prs(self):
         text = CI.read_text()
@@ -652,7 +675,8 @@ class Concurrency(unittest.TestCase):
         body = re.search(r"^concurrency:\n(.*?)(?=^\S)", text, re.MULTILINE | re.DOTALL).group(1)
         entries = [line for line in body.splitlines()
                    if line.strip() and not line.lstrip().startswith("#")]
-        self.assertEqual(entries, ["  group: ci-${{ github.ref }}",
+        self.assertEqual(entries, ["  group: ci-${{ github.event_name == 'schedule' && 'nightly' "
+                                   "|| github.ref }}",
                                    "  cancel-in-progress: ${{ github.event_name == 'pull_request' }}"])
 
 
