@@ -9,7 +9,7 @@ case "$(uname -m)" in
   *) echo "unsupported arch: $(uname -m)" >&2; exit 1 ;;
 esac
 version=v1.30.0
-if [ ! -x "$HOTBED_BIN/bazelisk" ] || ! "$HOTBED_BIN/bazelisk" version >/dev/null 2>&1; then
+if [ ! -x "$HOTBED_BIN/bazelisk" ] || ! "$HOTBED_BIN/bazelisk" --version >/dev/null 2>&1; then
   tmp="$(mktemp -d)"
   trap 'rm -rf "$tmp"' EXIT
   curl -fsSL --retry 7 --retry-all-errors --retry-max-time 180 --connect-timeout 15 --max-time 120 \

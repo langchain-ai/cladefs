@@ -1,0 +1,12 @@
+# Copyright 2026 The cladefs Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+filegroup(
+    name = "freshen_scripts",
+    srcs = [
+        "build-resources.sh",
+        "steps/160-bazel-build.sh",
+    ],
+    visibility = ["//scripts/tests:__pkg__"],
+)
