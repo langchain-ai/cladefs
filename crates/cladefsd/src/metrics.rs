@@ -180,6 +180,11 @@
 //!   queue full) and whose export failed (`super::otel::batch`).
 //! - `cladefsd_stream_accept_retries_total`: guest stream listener accepts backed off and retried
 //!   on transient resource exhaustion (`EMFILE`/`ENFILE`/`ENOBUFS`/`ENOMEM`, board 14983).
+//! - Linux F_DISK exposes `cladefsd_disk_commit_queued_bytes`, `cladefsd_disk_commit_inflight_bytes`,
+//!   `cladefsd_disk_commit_lag_seconds`, and `cladefsd_disk_attached_commit_failures_total`
+//!   per VM, disk, cell and tenant. `cladefsd_disk_allotment_headroom_bytes` includes
+//!   reservations and is shared across disks on that allotment, so never sum it.
+//!   `cladefsd_disk_commit_failures_total` survives detach, by error class.
 //! - `cladefsd_disk_commits_total`, `cladefsd_disk_committed_bytes_total`,
 //!   `cladefsd_disk_wp_faults_total`, `cladefsd_disk_reclaimed_nodes_total`,
 //!   `cladefsd_disk_reclaimed_bytes_total`, `cladefsd_disk_commit_phase_seconds_total{phase}`,
@@ -1678,6 +1683,8 @@ fn render_subsystems(daemon: &Daemon, out: &mut String) {
         daemon.stream_accept_retries.load(Ordering::Relaxed),
     );
     render_disk(out);
+    #[cfg(all(target_os = "linux", not(madsim)))]
+    daemon.memory_backends.render_disk_metrics(out);
 }
 
 /// Appends live `F_DISK` commit and `BlockDevice::flush` phase counters to `out` (board 15485).

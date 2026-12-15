@@ -117,6 +117,10 @@ hostile //crates/cladefsd:cladefsd_test cladefsd/src/tests/hostile.rs a_compromi
   server/stream.rs
 hostile //crates/cladefsd:cladefsd_test cladefsd/src/memory_backend/handler_tests.rs vq_commit_decoders_reject_hostile_chains_and_overflows
   memory_backend/handler_tests.rs
+hostile //crates/cladefsd:cladefsd_test cladefsd/src/memory_backend/handler_tests.rs remap_checks_every_run_in_queued_and_staged_batches
+  memory_backend/invariants.rs
+transient //crates/cladefsd:cladefsd_test cladefsd/src/memory_backend/handler_tests.rs commit_scrape_separates_stalled_disks_and_keeps_failures_after_detach
+  memory_backend/disk_metrics.rs
 shuttle //crates/cladefsd:cladefsd_shuttle_test cladefsd/src/memory_backend/shuttle_tests.rs vq_fast_path_commit_races_revoke_pause_and_reclaim_protect
   memory_backend/shuttle_tests.rs
 shuttle //crates/cladefsd:cladefsd_shuttle_test cladefsd/src/cells.rs exclusive_operations_and_fork_openers_cannot_overlap
