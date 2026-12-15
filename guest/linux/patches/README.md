@@ -25,6 +25,7 @@ The apply order is duplicated in two places and checked against this table by
 | `0014-fs-rotate-inodes-whose-page-cache-could-not-be-dropped.patch` | `upstream` | mainline `8ee09f597763`, 6.18.64 `c61b2125a21e` (board 13582) | Rotates inodes whose page cache could not be dropped during `inode_lru_isolate` (rebased onto AL 6.18.62). Drop once AL 6.18 >= 6.18.64. |
 | `0015-fs-dont-lose-inodes-another-lru-walker-is-isolating.patch` | `upstream` | mainline `8dc4116041e2`, 6.18.64 `dd6dafb38185` (board 13582) | Skips inodes with `I_LRU_ISOLATING` during LRU walks instead of removing them from the LRU. Drop once AL 6.18 >= 6.18.64. |
 | `0016-dax-ops-flush-hook.patch` | `cladefs-generic` | F_DISK dirty tracking | Adds optional `dax_operations->flush` hook invoked by `dax_flush()` and `dax_copy_from_iter()`, and flushes copy-around/unshare destinations in `fs/dax.c`. |
+| `0017-dax-flush-dirty-entries-before-layout-break-delete.patch` | `cladefs-generic` | board 17386 | Flushes dirty DAX entries before `dax_delete_mapping_range()` in `dax_break_layout()` and `dax_break_layout_final()` so `fallocate`/`ftruncate`/eviction never drop `dax_flush()` dirty tracking for `MAP_SHARED` writes. |
 
 ## Maintaining this series
 

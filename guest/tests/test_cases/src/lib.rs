@@ -15,6 +15,8 @@ pub mod encrypted;
 
 mod test_dax_disk;
 use test_dax_disk::TestDaxDisk;
+mod test_dax_disk_go_link;
+use test_dax_disk_go_link::TestDaxDiskGoLinkRepro;
 mod test_dax_disk_import;
 use test_dax_disk_import::{DiskFsKind, TestDaxDiskImport};
 mod test_dax_disk_resize;
@@ -174,6 +176,7 @@ pub fn test_cases() -> Vec<TestCase> {
         // Require x86 KVM with at least 44 guest physical address bits and 4 GiB guest RAM.
         TestCase::new("dax-disk-sparse-10t", &[Tag::Manual], Box::new(TestDaxDisk::LargeSparse)),
         TestCase::new("dax-disk-xfs-10t", &[Tag::Manual], Box::new(TestDaxDisk::LargeXfs)),
+        TestCase::new("dax-disk-xfs-go-link-repro", &[Tag::E2e], Box::new(TestDaxDiskGoLinkRepro)),
         TestCase::new(
             "dax-disk-profile-16g",
             &[Tag::Manual],
