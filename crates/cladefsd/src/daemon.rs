@@ -198,6 +198,9 @@ pub struct Daemon {
     pub(super) upload_intervals: Mutex<std::collections::HashMap<PathBuf, std::time::Duration>>,
     /// Default upload interval for new cells (`[bucket].upload_interval_secs`).
     pub(super) default_upload_interval: OnceLock<std::time::Duration>,
+    /// Explicit uploader backpressure for the degraded-bucket soak (board 17411).
+    #[cfg(test)]
+    pub(super) max_lag_bytes: OnceLock<u64>,
     /// The daemon's bucket handle, initialized on first use or injected in tests.
     pub(super) bucket: OnceLock<Arc<RoutedBucket>>,
     /// The daemon's part cache, opened once from `CLADEFSD_PART_CACHE`.
@@ -360,6 +363,8 @@ const _: () = {
             table,
             upload_intervals,
             default_upload_interval,
+            #[cfg(test)]
+            max_lag_bytes,
             bucket,
             part_cache,
             wals,
@@ -434,6 +439,8 @@ const _: () = {
         assert_send_sync(table);
         assert_send_sync(upload_intervals);
         assert_send_sync(default_upload_interval);
+        #[cfg(test)]
+        assert_send_sync(max_lag_bytes);
         assert_send_sync(bucket);
         assert_send_sync(part_cache);
         assert_send_sync(wals);
@@ -520,6 +527,8 @@ impl Daemon {
             table: cells::Table::new(),
             upload_intervals: Mutex::new(std::collections::HashMap::new()),
             default_upload_interval: OnceLock::new(),
+            #[cfg(test)]
+            max_lag_bytes: OnceLock::new(),
             bucket: OnceLock::new(),
             part_cache: Mutex::new(None),
             wals: OnceLock::new(),

@@ -844,6 +844,9 @@ mod transient;
 mod stream;
 
 #[cfg(all(target_os = "linux", not(madsim)))]
+mod f_disk;
+
+#[cfg(all(target_os = "linux", not(madsim)))]
 mod surfaces;
 
 mod vsock;

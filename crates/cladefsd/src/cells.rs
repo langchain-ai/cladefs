@@ -1706,6 +1706,10 @@ async fn keeping_for_cell(
 ) -> Result<local_cell::upload::Options, Errno> {
     let mut opts = keeping_for(daemon, path)?;
     opts.volume = resolve_wal_for_cell(daemon, path, head_wal_hint);
+    #[cfg(test)]
+    if let Some(&limit) = daemon.max_lag_bytes.get() {
+        opts.max_lag_bytes = limit;
+    }
     Ok(opts)
 }
 
