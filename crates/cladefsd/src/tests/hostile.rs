@@ -2122,8 +2122,8 @@ fn a_compromised_vm_process_harms_no_tenant_beside_it() {
     let (fills_written, fills_refused) = (AtomicU64::new(0), AtomicU64::new(0));
     let strategy =
         (proptest::collection::vec(hostile(), 1..=3), proptest::collection::vec(alice_op(), 0..32));
-    TestRunner::new(config)
-        .run(&strategy, |(hostiles, ops)| {
+    let check_hostile_case =
+        |(hostiles, ops): (Vec<Hostile>, Vec<AliceOp>)| -> Result<(), TestCaseError> {
             let case = numbered.fetch_add(1, Ordering::Relaxed);
             let names = Arc::new(Names {
                 case,
@@ -2306,8 +2306,30 @@ fn a_compromised_vm_process_harms_no_tenant_beside_it() {
             prop_assert_eq!(bob.commit(None), Ok(()));
             prop_assert_eq!(PANICS.load(Ordering::Relaxed), 0);
             Ok(())
-        })
-        .unwrap();
+        };
+    TestRunner::new(config).run(&strategy, check_hostile_case).unwrap();
+    let random_served = served.load(Ordering::Relaxed);
+    assert!(random_served > 8 * u64::from(cases), "{random_served} requests served");
+
+    // Board 18644: every random writer may hang up or say something that lets the daemon
+    // disconnect it before its final commit. Run two more cases through the same checks,
+    // after the seeded cases so neither their numbering nor their request count changes.
+    // Fill past the disk limit and commit what fit, then restore and page in cold extents.
+    for (opens, acts) in [(Opens::Own, vec![Act::Fill { extents: 8 }]), (Opens::Restores, vec![])] {
+        let writer = Hostile {
+            opens,
+            window: (WINDOW_BYTES, true),
+            area: None,
+            acking: Acking::Honest,
+            acts,
+            waits: true,
+            flood: false,
+            last_words: LastWords::Nothing,
+        };
+        let before = commits.load(Ordering::Relaxed);
+        check_hostile_case((vec![writer], vec![AliceOp::Write { blocks: 1 }])).unwrap();
+        assert_eq!(commits.load(Ordering::Relaxed), before + 1, "{opens:?} did not commit");
+    }
     // What it says reaches past the checks: not every request is refused, restores among them,
     // and floods are let go.
     let (served, restored, floods, commits) =
@@ -2321,7 +2343,6 @@ fn a_compromised_vm_process_harms_no_tenant_beside_it() {
          with page-ins, their MAPs answered {page_ins:?}; {fills_written} MiB filled, \
          {fills_refused} refused at its disk's limit",
     );
-    assert!(served > 8 * u64::from(cases), "{served} requests served");
     assert!(restored > 0, "{restored} restores served");
     // And its cells open and commit: a VM process the daemon refused every opening of would pass
     // the rest, as one of another wire version did (TASK-141.3).
