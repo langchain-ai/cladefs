@@ -227,18 +227,25 @@ def main() -> None:
 
     stop_reader = threading.Event()
     reader_lock = threading.Lock()
+    reader_error = None
 
     def reader_loop() -> None:
+        nonlocal reader_error
         while not stop_reader.is_set():
             with reader_lock:
                 if stop_reader.is_set():
                     break
-                with env.begin(write=False) as rtxn:
-                    raw = rtxn.get(b"meta:tx_id")
-                    if raw is not None:
-                        cur_tx = int(raw.decode("ascii"))
-                        v = rtxn.get(f"k:small:{cur_tx % 256:04d}".encode())
-                        assert v is not None and len(v) == 512
+                try:
+                    with env.begin(write=False) as rtxn:
+                        raw = rtxn.get(b"meta:tx_id")
+                        if raw is not None:
+                            cur_tx = int(raw.decode("ascii"))
+                            v = rtxn.get(f"k:small:{cur_tx % 256:04d}".encode())
+                            if v != make_value(cur_tx, "small", 512):
+                                raise AssertionError(f"inconsistent reader snapshot at {cur_tx}")
+                except BaseException as error:
+                    reader_error = error
+                    return
             time.sleep(0.005)
 
     reader = threading.Thread(target=reader_loop, daemon=True)
@@ -263,7 +270,10 @@ def main() -> None:
                 wtxn.delete(f"k:eph:{tx - 24:06d}".encode())
         # `with env.begin(write=True)` committed with sync=True + metasync=True + writemap=True
         # (msync(MS_SYNC) on MAP_SHARED). Report durable commit to host.
-        print(f"COMMIT {tx}", flush=True)
+        with reader_lock:
+            if reader_error is not None:
+                raise RuntimeError("concurrent LMDB reader failed") from reader_error
+            print(f"COMMIT {tx}", flush=True)
 
 
 if __name__ == "__main__":

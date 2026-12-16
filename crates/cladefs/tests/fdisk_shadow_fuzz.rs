@@ -1239,7 +1239,7 @@ struct DurabilityLedger {
     /// newer epoch with an older snapshot.
     committed_epoch: Vec<u64>,
     /// Discards issued on the live window whose persistence is pending the next commit.
-    pending_discards: Vec<(Range<u64>, u64)>,
+    pending_discards: std::collections::BTreeMap<usize, u64>,
     /// Last acknowledged committed logical disk size.
     committed_size: u64,
 }
@@ -1279,7 +1279,7 @@ impl ShadowDisk {
         let ledger = Mutex::new(DurabilityLedger {
             committed: vec![0u8; WINDOW_LEN as usize],
             committed_epoch: vec![0u64; max_pages],
-            pending_discards: Vec::new(),
+            pending_discards: Default::default(),
             committed_size: initial_size,
         });
         Self {
@@ -1449,14 +1449,10 @@ impl ShadowDisk {
         // Commit acknowledged: update durability ledger and clear dirty flags for unchanged pages.
         let mut ledger = self.ledger.lock().unwrap();
         let pending_discards = std::mem::take(&mut ledger.pending_discards);
-        for (range, disc_epoch) in pending_discards {
-            let sp = (range.start / self.ps) as usize;
-            let ep = (range.end / self.ps) as usize;
-            for p in sp..ep {
-                if disc_epoch >= ledger.committed_epoch[p] {
-                    ledger.committed[p * ps_usize..(p + 1) * ps_usize].fill(0);
-                    ledger.committed_epoch[p] = disc_epoch;
-                }
+        for (p, disc_epoch) in pending_discards {
+            if disc_epoch >= ledger.committed_epoch[p] {
+                ledger.committed[p * ps_usize..(p + 1) * ps_usize].fill(0);
+                ledger.committed_epoch[p] = disc_epoch;
             }
         }
         for (p, epoch, bytes) in snap {
@@ -1518,13 +1514,14 @@ impl ShadowDisk {
         for guard in &mut guards {
             guard.fill(0);
         }
-        let mut max_epoch = 0u64;
+        // Each page has its own clock. Taking a range maximum would
+        // suppress later writes on its less frequently written pages.
+        let mut ledger = self.ledger.lock().unwrap();
         for p in pages {
             let ep = self.write_epoch[p].fetch_add(1, Ordering::Relaxed) + 1;
-            max_epoch = max_epoch.max(ep);
+            ledger.pending_discards.insert(p, ep);
             self.dirty_pages[p].store(false, Ordering::Release);
         }
-        self.ledger.lock().unwrap().pending_discards.push((at..at + len, max_epoch));
         Ok(())
     }
 
@@ -2070,11 +2067,18 @@ fn run_concurrent_phase(
 // Test 1a/1b/1c: Per-Budget Reclaim + Stage + Discard + Resize + Cold-Restore
 // ============================================================================
 
+#[derive(Clone, Copy)]
+enum FinalCommit {
+    Uploaded,
+    Ordered,
+    DirtyRuns,
+}
+
 fn run_reclaim_budget_and_cold_restore(
     test_name: &str,
     budget: u64,
     phase: usize,
-    ordered_then_sync: bool,
+    final_commit: FinalCommit,
 ) {
     let seed = env_u64("CLADEFS_FDISK_FUZZ_SEED", 0x5eed_f015_1738_6001);
     let num_seeds = env_u64("CLADEFS_FDISK_FUZZ_SEEDS", 1);
@@ -2142,7 +2146,41 @@ fn run_reclaim_budget_and_cold_restore(
     // Commit dirty state before cold-restore: test both `Durable` (`COMMIT_UPLOADED` without
     // `SyncCell`, proving `COMMIT_UPLOADED` itself persisted everything to S3) and `Ordered` +
     // `SyncCell` (proving `Ordered` commits flush cleanly to S3).
-    if ordered_then_sync {
+    if matches!(final_commit, FinalCommit::DirtyRuns) {
+        // Leave no opportunity for a full scan to repair a missed dirty run.
+        // First submit only still-dirty pages, never replaying earlier acks.
+        let mut rng = Rng::new(seed);
+        loop {
+            let runs = shadow.collect_dirty_runs(&mut rng, 1 << 20, false);
+            if runs.is_empty() {
+                break;
+            }
+            shadow
+                .commit_runs(&runs, |r| session.stream.lock().unwrap().commit_dirty(r))
+                .expect("final stream runs failed");
+        }
+        // Exercise different page clocks across one discard. The last
+        // write must survive on the VQ acknowledgement alone (board 17765).
+        let ps = shadow.ps;
+        let base = session.peer.pmem_base();
+        let (hot, cold) = if shadow.write_epoch[0].load(Ordering::Relaxed)
+            >= shadow.write_epoch[1].load(Ordering::Relaxed)
+        {
+            (0, ps)
+        } else {
+            (ps, 0)
+        };
+        shadow.write_live(base, hot, &[1]);
+        shadow.write_live(base, hot, &[2]);
+        shadow.discard(0, 2 * ps, |a, l| session.stream.lock().unwrap().discard(a, l)).unwrap();
+        shadow.write_live(base, cold, &[0xa5]);
+        let run = cold..cold + ps;
+        shadow
+            .commit_runs(std::slice::from_ref(&run), |r| {
+                session.vq.lock().unwrap().commit_dirty(r, 2)
+            })
+            .expect("final VQ run failed");
+    } else if matches!(final_commit, FinalCommit::Ordered) {
         shadow
             .commit_full(|| session.stream.lock().unwrap().commit_full(false))
             .expect("final Ordered full commit failed");
@@ -2158,7 +2196,7 @@ fn run_reclaim_budget_and_cold_restore(
         "expected real ToVmm::Map mremap/mmap activity (got {maps_count})"
     );
     session.detach_and_verify(&daemon, disk_cell);
-    if ordered_then_sync {
+    if !matches!(final_commit, FinalCommit::Uploaded) {
         daemon.sync_cell(disk_cell).expect("SyncCell after Ordered commit failed");
     }
 
@@ -2204,12 +2242,22 @@ fn run_reclaim_budget_and_cold_restore(
 }
 
 #[test]
+fn fdisk_shadow_fuzz_dirty_runs_and_cold_restore() {
+    run_reclaim_budget_and_cold_restore(
+        "fdisk_shadow_fuzz_dirty_runs_and_cold_restore",
+        1 << 20,
+        3,
+        FinalCommit::DirtyRuns,
+    );
+}
+
+#[test]
 fn fdisk_shadow_fuzz_reclaim_budget_0_and_cold_restore() {
     run_reclaim_budget_and_cold_restore(
         "fdisk_shadow_fuzz_reclaim_budget_0_and_cold_restore",
         0,
         0,
-        false,
+        FinalCommit::Uploaded,
     );
 }
 
@@ -2219,7 +2267,7 @@ fn fdisk_shadow_fuzz_reclaim_budget_1mib_and_cold_restore() {
         "fdisk_shadow_fuzz_reclaim_budget_1mib_and_cold_restore",
         1 << 20,
         1,
-        true,
+        FinalCommit::Ordered,
     );
 }
 
@@ -2229,7 +2277,7 @@ fn fdisk_shadow_fuzz_reclaim_budget_4mib_and_cold_restore() {
         "fdisk_shadow_fuzz_reclaim_budget_4mib_and_cold_restore",
         4 << 20,
         2,
-        false,
+        FinalCommit::Uploaded,
     );
 }
 

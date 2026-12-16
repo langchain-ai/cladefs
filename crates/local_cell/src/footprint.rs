@@ -184,10 +184,10 @@ impl Footprint {
 
     /// Whether its cell is past its fair share of its disk, as it is under pressure (board 17374):
     /// its tenant's share by weight of what the disk keeps its cells below pressure, its allowance
-    /// less its headroom and what no tenant's share holds, which the governor gives its allotment
+    /// less its pressure threshold and what no tenant's share holds, which the governor gives its allotment
     /// as the pressure begins ([`Allotment::lag_share`]). A cell past it has its commits wait for
     /// its uploads (`upload::Shared::pressed`), a tenant within it committing on beside it. The
-    /// shares summed are the line the pressure begins at, so that under pressure some tenant is
+    /// shares sum to the active threshold (including the recovery margin), so some tenant is
     /// always past its own, a lone one included. A cell in no allotment with a share, the default
     /// tenant's or one no live tenant holds, has none of its own: past it as soon as its disk is
     /// under pressure, as its writes are weighed against the disk's allowance alone.

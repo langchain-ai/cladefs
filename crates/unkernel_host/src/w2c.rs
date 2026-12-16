@@ -1219,6 +1219,7 @@ impl W2cProcessVm {
 
         let child = spawn_tied_to_process(cmd)
             .with_context(|| format!("spawning wasm2c helper {}", binary_path.display()))?;
+        let child = StartingChild(Some(child));
         let pid = i32::try_from(child.id()).context("helper PID overflows pid_t")?;
 
         let exit_monitor = ExitMonitor::new();
@@ -1262,7 +1263,7 @@ impl W2cProcessVm {
         let reaper_thread = thread::Builder::new()
             .name("cladefs-w2c-reaper".into())
             .spawn(move || {
-                reap_child(child, pid, ex_reaper, q_reaper);
+                reap_child(child.into_child(), pid, ex_reaper, q_reaper);
             })
             .context("spawning cladefs-w2c-reaper thread")?;
 
@@ -1426,6 +1427,33 @@ fn drain_output(rd: OwnedFd, sink: Option<ConsoleSink>) {
     }
 }
 
+/// Own the helper until the reaper actually starts. A failed thread spawn
+/// drops its closure, including this guard (board 17766).
+struct StartingChild(Option<Child>);
+
+impl StartingChild {
+    fn id(&self) -> u32 {
+        self.0.as_ref().expect("starting child").id()
+    }
+
+    fn into_child(mut self) -> Child {
+        self.0.take().expect("starting child")
+    }
+}
+
+impl Drop for StartingChild {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            if let Err(err) = child.kill() {
+                log::warn!("stopping helper {} after startup failure: {err}", child.id());
+            }
+            if let Err(err) = child.wait() {
+                log::error!("reaping helper {} after startup failure: {err}", child.id());
+            }
+        }
+    }
+}
+
 fn reap_child(
     mut child: Child,
     pid: libc::pid_t,
@@ -1518,6 +1546,18 @@ mod tests {
         let rc = send_nosigpipe(host.as_raw_fd(), b"ping");
         assert_eq!(rc, -1);
         assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EPIPE));
+    }
+
+    #[test]
+    fn failed_start_reaps_the_helper_even_when_the_reaper_never_runs() {
+        let child = StartingChild(Some(Command::new("/bin/sleep").arg("60").spawn().unwrap()));
+        let pid = i32::try_from(child.id()).unwrap();
+        let reaper = move || child.into_child();
+        drop(reaper);
+        // SAFETY: wait only for this child, without blocking or borrowing a status buffer.
+        let result = unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
+        assert_eq!(result, -1);
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ECHILD));
     }
 
     #[test]

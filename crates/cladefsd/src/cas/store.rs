@@ -273,9 +273,12 @@ impl Pack {
         let _fs = self.fs_lock.lock().await;
         let current = *self.named.lock().unwrap();
         if !current.removed && current.state != to {
-            aio::rename(self.dir.join(self.name(current.state)), self.dir.join(self.name(to)))
-                .await?;
-            self.named.lock().unwrap().state = to;
+            aio::rename_with(
+                self.dir.join(self.name(current.state)),
+                self.dir.join(self.name(to)),
+                || self.named.lock().unwrap().state = to,
+            )
+            .await?;
         }
         Ok(())
     }
@@ -333,6 +336,9 @@ impl Pack {
                     return Ok(file);
                 }
                 Err(err) if err.kind() == io::ErrorKind::NotFound && tries < 3 => {
+                    // A rename can have moved the file without publishing its
+                    // new name yet. Only a miss needs to wait (board 17767).
+                    let _fs = self.fs_lock.lock().await;
                     if self.path() == path {
                         return Err(err);
                     }
@@ -439,12 +445,65 @@ impl std::fmt::Display for Unread {
 }
 
 /// The packs on the host's disk, and what they take of it.
+#[derive(Clone)]
 pub(crate) struct Store {
     dir: PathBuf,
     disk: Arc<HostDisk>,
     /// `[cas].disk_bytes`.
     most: u64,
     packs: Arc<Mutex<Packs>>,
+}
+
+/// Eviction takes packs out of the index before unlinking them. Keep the
+/// current pack in this iterator across the await so cancellation restores
+/// it and every following pack, in their original order (board 17768).
+struct Removals<'a> {
+    store: &'a Store,
+    pending: std::vec::IntoIter<Arc<Pack>>,
+}
+
+impl Drop for Removals<'_> {
+    fn drop(&mut self) {
+        if self.pending.len() != 0 {
+            let mut packs = self.store.packs.lock().unwrap();
+            for pack in self.pending.by_ref().rev() {
+                packs.evictable.push_front(pack.id);
+                packs.by_id.insert(pack.id, pack);
+            }
+        }
+    }
+}
+
+/// A standalone pack and its admission stay together from creation until
+/// sealing. An interrupted put gives both back (board 17771).
+struct Uncommitted<'a> {
+    store: &'a Store,
+    pack: Arc<Pack>,
+    reservation: Option<DirtyReservation>,
+}
+
+impl Uncommitted<'_> {
+    async fn abort(mut self) {
+        // Removals owns retry once unlink can suspend. Disarm Drop first so
+        // cancellation cannot charge the restored pack a second time.
+        let reservation = self.reservation.take().expect("active reservation");
+        self.store.drop_uncommitted_pack(&self.pack).await;
+        drop(reservation);
+    }
+
+    fn commit(mut self) -> Arc<Pack> {
+        self.reservation.take().expect("active reservation").commit();
+        self.pack.durable.store(true, Ordering::Release);
+        Arc::clone(&self.pack)
+    }
+}
+
+impl Drop for Uncommitted<'_> {
+    fn drop(&mut self) {
+        if let Some(reservation) = self.reservation.take() {
+            self.store.remove_in_drop(&self.pack, reservation);
+        }
+    }
 }
 
 /// RAII reservation of dirty physical pack bytes (`records_bytes + trailer_bytes`) on [`Store`]:
@@ -1155,11 +1214,28 @@ impl Store {
         Ok(())
     }
 
-    /// A pack of blobs given this host of `records`, `admitted` bytes of them: written, closed and
+    fn remove_in_drop(&self, pack: &Arc<Pack>, reservation: DirtyReservation) {
+        let store = self.clone();
+        let pack = Arc::clone(pack);
+        crate::run::async_in_drop(async move {
+            store.drop_uncommitted_pack(&pack).await;
+            drop(reservation);
+        });
+    }
+
+    /// A pack of blobs given this host of `records`: written, closed and
     /// synced, waiting to be uploaded. A large blob's, or the blobs of a pack that could not be
     /// uploaded as it was ([`super::upload`]).
-    pub(crate) async fn pack_of(&self, records: &[Record], admitted: u64) -> io::Result<Arc<Pack>> {
+    pub(crate) async fn pack_of(
+        &self,
+        records: &[Record],
+        reservation: DirtyReservation,
+    ) -> io::Result<Arc<Pack>> {
+        let admitted = reservation.total();
         let (pack, file) = self.make(Kind::Own).await?;
+        let pending = Uncommitted { store: self, pack, reservation: Some(reservation) };
+        let pack = &pending.pack;
+        pack.admitted.store(admitted, Ordering::Relaxed);
         let written: io::Result<()> = async {
             let mut bytes = Vec::new();
             let mut entries = Vec::with_capacity(records.len());
@@ -1170,19 +1246,17 @@ impl Store {
             let mut tail = direct::Tail::default();
             direct::aio::write_at(&file, &mut tail, &bytes, 0).await?;
             *pack.entries.lock().unwrap() = entries;
-            pack.admitted.store(admitted, Ordering::Relaxed);
-            self.resized(&pack, bytes.len() as u64);
-            self.seal(&pack, &file, &mut tail, bytes.len() as u64).await
+            self.resized(pack, bytes.len() as u64);
+            self.seal(pack, &file, &mut tail, bytes.len() as u64).await
         }
         .await;
         if let Err(err) = written {
             drop(file);
-            self.drop_pack(&pack).await;
+            pending.abort().await;
             return Err(err);
         }
-        pack.durable.store(true, Ordering::Release);
         bucket_cell::buggify::probe("cas_pack_large_blob");
-        Ok(pack)
+        Ok(pending.commit())
     }
 
     /// Returns the live [`Pack`] handle for `id`, if still present in the store (for streaming
@@ -1203,22 +1277,17 @@ impl Store {
     ) -> io::Result<StreamingPack> {
         let admitted = reservation.total();
         let (pack, file) = self.make(Kind::Own).await?;
+        pack.admitted.store(admitted, Ordering::Relaxed);
         let mut tail = direct::Tail::default();
         let placeholder = [0u8; format::HEADER as usize];
         if let Err(err) = direct::aio::write_at(&file, &mut tail, &placeholder, 0).await {
             drop(file);
-            self.drop_pack(&pack).await;
+            self.drop_uncommitted_pack(&pack).await;
             return Err(err);
         }
-        pack.admitted.store(admitted, Ordering::Relaxed);
         self.resized(&pack, format::HEADER);
         Ok(StreamingPack {
-            store: Store {
-                dir: self.dir.clone(),
-                disk: Arc::clone(&self.disk),
-                most: self.most,
-                packs: Arc::clone(&self.packs),
-            },
+            store: self.clone(),
             pack,
             file: Some(file),
             tail,
@@ -1246,6 +1315,7 @@ impl Store {
         use sha2::Digest as _;
         let src = old.open(false).await?;
         let (pack, file) = self.make(Kind::Own).await?;
+        pack.admitted.store(admitted, Ordering::Relaxed);
         let written: io::Result<()> = async {
             let mut tail = direct::Tail::default();
             let mut out_entries = Vec::with_capacity(entries.len());
@@ -1331,7 +1401,6 @@ impl Store {
                 out_at = data_start.saturating_add(stored.len);
             }
             *pack.entries.lock().unwrap() = out_entries;
-            pack.admitted.store(admitted, Ordering::Relaxed);
             self.resized(&pack, out_at);
             self.seal(&pack, &file, &mut tail, out_at).await
         }
@@ -1357,6 +1426,13 @@ impl Store {
                 return;
             }
             pack.durable.store(false, Ordering::Release);
+            // A padded write may have landed before truncation failed.
+            // Until unlink succeeds, retain the admitted upper bound rounded
+            // up to a direct I/O block even if no write completed (review 1209).
+            let upper =
+                pack.admitted().checked_next_multiple_of(direct::DIRECT_BLOCK).unwrap_or(u64::MAX);
+            let was = pack.size.fetch_max(upper, Ordering::Relaxed);
+            packs.bytes = packs.bytes.saturating_add(upper.saturating_sub(was));
             if pack.kind == Kind::Cache {
                 let pinned = pack.admitted.swap(0, Ordering::Relaxed);
                 packs.cache_pinned = packs.cache_pinned.saturating_sub(pinned);
@@ -1680,8 +1756,11 @@ impl Store {
     /// goes. Returns the number of packs whose unlink failed.
     pub(crate) async fn remove(&self, chosen: Vec<Arc<Pack>>) -> usize {
         let mut failed = 0usize;
-        for pack in chosen {
-            match pack.unlink().await {
+        let mut removals = Removals { store: self, pending: chosen.into_iter() };
+        while let Some(next) = removals.pending.as_slice().first() {
+            let result = next.unlink().await;
+            let pack = removals.pending.next().expect("pack just unlinked");
+            match result {
                 Ok(()) => {}
                 Err(err) => {
                     failed = failed.saturating_add(1);
@@ -2569,18 +2648,134 @@ impl Drop for StreamingPack {
         if !self.finished {
             self.finished = true;
             self.file.take();
-            let store = Store {
-                dir: self.store.dir.clone(),
-                disk: Arc::clone(&self.store.disk),
-                most: self.store.most,
-                packs: Arc::clone(&self.store.packs),
-            };
-            let pack = Arc::clone(&self.pack);
-            let reservation = self.reservation.take();
-            crate::run::async_in_drop(async move {
-                store.drop_uncommitted_pack(&pack).await;
-                drop(reservation);
-            });
+            if let Some(reservation) = self.reservation.take() {
+                self.store.remove_in_drop(&self.pack, reservation);
+            }
         }
+    }
+}
+
+#[cfg(all(test, not(madsim)))]
+mod cancellation_tests {
+    use super::*;
+
+    async fn store(dir: &Path) -> Store {
+        let disk = HostDisk::in_memory(Default::default);
+        Store::open(dir, disk, 1 << 20, "memory://test", None, "test/").await.unwrap().0
+    }
+
+    #[tokio::test]
+    async fn open_during_rename_waits_for_name_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path()).await;
+        let (pack, file) = store.make(Kind::Own).await.unwrap();
+        drop(file);
+        let guard = pack.fs_lock.lock().await;
+        aio::rename(pack.path(), pack.dir.join(pack.name(State::Sealed))).await.unwrap();
+        let mut read = Box::pin(pack.open_read());
+        assert!(futures::poll!(&mut read).is_pending());
+        pack.named.lock().unwrap().state = State::Sealed;
+        drop(guard);
+        read.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_seal_keeps_admission_until_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path()).await;
+        let reservation = store.admit(4096).unwrap();
+        let (pack, file) = store.make(Kind::Own).await.unwrap();
+        let guard = pack.fs_lock.lock().await;
+        let pending =
+            Uncommitted { store: &store, pack: pack.clone(), reservation: Some(reservation) };
+        let mut sealing = Box::pin(async {
+            store.seal(&pending.pack, &file, &mut direct::Tail::default(), 0).await.unwrap();
+            pending.commit()
+        });
+        assert!(futures::poll!(&mut sealing).is_pending());
+        drop(sealing);
+        drop(file);
+        tokio::task::yield_now().await;
+        assert_eq!(store.dirty(), 4096);
+        drop(guard);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while store.dirty() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!store.holds(pack.id));
+        assert_eq!(store.bytes(), 0);
+        assert!(!pack.path().exists());
+    }
+
+    #[tokio::test]
+    async fn cancelled_write_error_cleanup_leaves_one_charge_until_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path()).await;
+        let reservation = store.admit(123).unwrap();
+        let (pack, file) = store.make(Kind::Own).await.unwrap();
+        pack.admitted.store(reservation.total(), Ordering::Relaxed);
+        drop(file);
+        let guard = pack.fs_lock.lock().await;
+        let pending =
+            Uncommitted { store: &store, pack: pack.clone(), reservation: Some(reservation) };
+        let mut abort = Box::pin(pending.abort());
+        assert!(futures::poll!(&mut abort).is_pending());
+        drop(abort);
+        assert_eq!(store.dirty(), 0);
+        assert_eq!(store.committed_parts(), (direct::DIRECT_BLOCK, 0));
+        drop(guard);
+        let retry = store.select_for_committed(0);
+        assert_eq!(retry.len(), 1);
+        assert_eq!(store.remove(retry).await, 0);
+        assert!(!pack.path().exists());
+        assert_eq!(store.committed_parts(), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn failed_unlink_keeps_a_partial_write_counted_and_retryable() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path()).await;
+        let reservation = store.admit(123).unwrap();
+        let (pack, file) = store.make(Kind::Own).await.unwrap();
+        pack.admitted.store(reservation.total(), Ordering::Relaxed);
+        file.set_len(direct::DIRECT_BLOCK).await.unwrap();
+        drop(file);
+        // Force unlink to fail even as root. Restore the partial file for retry.
+        let saved = dir.path().join("saved");
+        aio::rename(pack.path(), &saved).await.unwrap();
+        aio::create_dir(pack.path()).await.unwrap();
+        store.drop_uncommitted_pack(&pack).await;
+        drop(reservation);
+        assert_eq!(store.bytes(), direct::DIRECT_BLOCK);
+        aio::remove_dir(pack.path()).await.unwrap();
+        aio::rename(&saved, pack.path()).await.unwrap();
+        assert_eq!(store.remove(store.select_for_committed(0)).await, 0);
+        assert_eq!(store.bytes(), 0);
+        assert!(!pack.path().exists());
+    }
+
+    #[tokio::test]
+    async fn cancelled_removal_preserves_every_unfinished_pack_for_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path()).await;
+        for _ in 0..3 {
+            let (pack, file) = store.make(Kind::Cache).await.unwrap();
+            store.seal(&pack, &file, &mut direct::Tail::default(), 0).await.unwrap();
+        }
+        let chosen = store.select_for_committed(0);
+        assert_eq!(chosen.len(), 3);
+        let second = chosen[1].clone();
+        let guard = second.fs_lock.lock().await;
+        let mut remove = Box::pin(store.remove(chosen));
+        assert!(futures::poll!(&mut remove).is_pending());
+        drop(remove);
+        drop(guard);
+        let retry = store.select_for_committed(0);
+        assert_eq!(retry.len(), 2);
+        assert_eq!(store.remove(retry).await, 0);
+        assert_eq!(store.bytes(), 0);
     }
 }

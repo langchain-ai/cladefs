@@ -667,7 +667,10 @@ class Ci(unittest.TestCase):
         changes = workflow_job(text, "changes")
         self.assertIn('scripts/test-weakening.py "$BEFORE..$AFTER"', changes)
         self.assertIn('scripts/format-freeze.py "$BEFORE..$AFTER"', changes)
-        self.assertIn('scripts/firecracker-forward.sh "$BEFORE" "$AFTER"', changes)
+        self.assertIn('scripts/firecracker-forward.sh "$BEFORE" "$GITHUB_SHA"', changes)
+        self.assertIn('git rev-parse "$GITHUB_SHA:vendor/firecracker"', changes)
+        self.assertIn('AFTER=$PR_HEAD', changes)
+        self.assertIn('git diff --name-only "$BEFORE...$AFTER"', changes)
 
         gate = workflow_job(text, "firecracker-lock")
         self.assertIn("needs: [changes]", gate)

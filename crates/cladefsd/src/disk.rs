@@ -525,7 +525,12 @@ async fn govern_disks(
         let pressure = crate::governor::pressured(was, spare, headroom);
         // Shared before the pressure is published, so that no cell is weighed against shares
         // still to come: what `govern` wakes waits on them (board 17374).
-        share(daemon, disk, (allowance, headroom), pressure);
+        share(
+            daemon,
+            disk,
+            (allowance, crate::governor::pressure_threshold(was, headroom)),
+            pressure,
+        );
         disk.govern(allowance, headroom, pressure);
         // Trim evictable CAS packs on this disk when a lowered cap/allowance or part-cache usage
         // leaves total CAS bytes above `spare_for_cas()` (review 571 #3674).
@@ -698,7 +703,7 @@ pub fn line() -> String {
 /// cladefs: shares what `disk`'s allowance leaves the tenants by their allotments' weights while it
 /// is under pressure, each allotment on it refused past its share; none otherwise (TASK-539.10).
 /// What its cells in no allotment take, the default tenant's, comes off first. And so what it
-/// keeps them below pressure, `allowance` less `headroom`: past its share of that, an allotment's
+/// keeps them below pressure, including the recovery margin: past its share of that, an allotment's
 /// cells' commits wait for their uploads (board 17374).
 fn share(daemon: &Daemon, disk: &Arc<HostDisk>, (allowance, headroom): (u64, u64), pressure: bool) {
     let unshare = |allotment: &footprint::Allotment| {
@@ -747,5 +752,26 @@ fn share(daemon: &Daemon, disk: &Arc<HostDisk>, (allowance, headroom): (u64, u64
     let below_pressure = allowance.saturating_sub(headroom).saturating_sub(others);
     for (at, share) in crate::governor::shares(below_pressure, &weighted) {
         on_disk[at as usize].set_lag_share(Some(share));
+    }
+}
+
+#[cfg(all(test, not(madsim)))]
+#[tokio::test]
+async fn lag_share_tracks_pressure_through_partial_recovery() {
+    let daemon = Daemon::new();
+    let dir = tempfile::tempdir().unwrap();
+    let tenant = host_fs::blocking(|| Disk::new_on(&daemon, 1, dir.path())).unwrap();
+    let allotment = &tenant.allotments[0];
+    let disk = allotment.disk();
+    let config = DiskConfig { fixed: Some(100), headroom: Some(DiskHeadroom::Bytes(20)) };
+    let mut errors = std::collections::HashSet::new();
+    // Enter below 20 spare, recover through the band and leave at 25.
+    // With 22 spare there is still no room for a tenant backlog.
+    for (pinned, share) in [(78, None), (81, Some(0)), (78, Some(0)), (75, None)] {
+        disk.cas_pinned.set(pinned);
+        govern_disks(&daemon, std::slice::from_ref(disk), config, &mut errors).await;
+        assert!(errors.is_empty());
+        assert_eq!(disk.under_pressure(), share.is_some());
+        assert_eq!(allotment.lag_share(), share, "pinned {pinned}");
     }
 }

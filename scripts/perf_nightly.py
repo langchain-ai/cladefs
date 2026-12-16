@@ -762,10 +762,14 @@ def cmd_run(args):
         groups = [dict(g, cases=[c for c in g["cases"] if c in args.only]) for g in groups]
         groups = [g for g in groups if g["cases"]]
     bucket = Bucket(cfg["bucket"])
+    previous = bucket.latest("runs/")
+    if not args.noise and not args.dry_run:
+        previous, status = resume_report(cfg, bucket, previous)
+        if status:
+            return status
     progress("finding CI's nightly build of main", 1)
     github = GitHub(cfg["repo"])
     ci_run, commit, artifact_id = nightly_build(github, args.ci_run)
-    previous = bucket.latest("runs/")
     if not args.noise and previous and previous["source"]["commit"] == commit and not args.force:
         print(f"perf-nightly: main's nightly build is still {commit}, which {previous['id']} measured")
         return 0
@@ -835,7 +839,32 @@ def report_night(args, cfg, bucket, previous, records):
             print(f"perf-nightly: noise/{record['id']}.json")
         return 0
     record = records[0]
+    # The report links to this record even if publication fails afterwards.
+    bucket.put(f"candidates/{record['id']}.json", json.dumps(record, indent=2) + "\n")
+    return publish_night(cfg, bucket, previous, record)
+
+
+def resume_report(cfg, bucket, previous):
+    """Finish an interrupted report with its original board idempotency key."""
+    candidate = bucket.latest("candidates/")
+    if candidate is None or (previous and candidate["id"] <= previous["id"]):
+        return previous, 0
+    status = publish_night(cfg, bucket, previous, candidate)
+    return candidate, status
+
+
+def publish_night(cfg, bucket, previous, record):
+    # runs/ is the completion record used both for retries and as the next
+    # baseline. Publish it last so an interrupted report remains retryable.
+    status = compare_night(cfg, bucket, previous, record)
+    # A missing board client is the documented manual filing path. Its
+    # report is complete and returns UNFILED once. A failed filing raises
+    # before this point and is retried with the same candidate.
     bucket.put(f"runs/{record['id']}.json", json.dumps(record, indent=2) + "\n")
+    return status
+
+
+def compare_night(cfg, bucket, previous, record):
     progress("comparing with the night before", 97)
     if previous is None:
         print(f"perf-nightly: {record['id']} is the first night: nothing to compare with")
@@ -866,10 +895,10 @@ def load(path_or_id, bucket=None):
     if local.is_file():
         return json.loads(local.read_text())
     bucket = bucket or Bucket(config()["bucket"])
-    for prefix in ("runs/", "noise/"):
+    for prefix in ("runs/", "noise/", "candidates/"):
         if f"{prefix}{path_or_id}.json" in bucket.keys(f"{prefix}{path_or_id}"):
             return json.loads(bucket.get(f"{prefix}{path_or_id}.json"))
-    raise SystemExit(f"no record {path_or_id}: a file, profiles/runs, or the bucket's runs/ and noise/")
+    raise SystemExit(f"no record {path_or_id}: a file, profiles/runs, or the bucket's runs/, noise/ and candidates/")
 
 
 def cmd_record(args):

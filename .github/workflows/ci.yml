@@ -108,9 +108,11 @@ jobs:
           echo "AFTER=$AFTER" >> "$GITHUB_ENV"
 
           # A whole-tree run (workflow_dispatch, schedule) brings no commits to compare.
+          # Check the PR's merge result against its base. Its raw head can
+          # still name an older submodule inherited from the branch point.
           fc_moved=()
           if [[ $EVENT_NAME =~ ^(push|pull_request)$ &&
-                $(git rev-parse "$BEFORE:vendor/firecracker") != $(git rev-parse "$AFTER:vendor/firecracker") ]]; then
+                $(git rev-parse "$BEFORE:vendor/firecracker") != $(git rev-parse "$GITHUB_SHA:vendor/firecracker") ]]; then
             fc_moved=(--firecracker-moved)
           fi
 
@@ -137,7 +139,7 @@ jobs:
       - name: vendor/firecracker is ahead of the base's
         env:
           GH_TOKEN: ${{ github.token }}
-        run: scripts/firecracker-forward.sh "$BEFORE" "$AFTER"
+        run: scripts/firecracker-forward.sh "$BEFORE" "$GITHUB_SHA"
 
   # board 10216: fast check that vendor/firecracker.lock matches Cargo resolution whenever Cargo
   # manifests, locks, or vendor/firecracker change (runs in parallel with test so it never stalls

@@ -1429,9 +1429,7 @@ async fn repack(
             cas.evict_for_write_locked(false, false)
                 .await
                 .map_err(|status| std::io::Error::other(status.message().to_owned()))?;
-            let pack = cas.store.pack_of(records, reservation.total()).await?;
-            // Commit the reservation. Its byte count is already accounted for.
-            let _ = reservation.commit();
+            let pack = cas.store.pack_of(records, reservation).await?;
             cas.learn_pack(&pack);
             Some(pack)
         }

@@ -1937,10 +1937,13 @@ pub fn disk_allowance(held: u64, free: u64, in_flight: u64, headroom: u64) -> u6
 /// as the last look found it: entered under `headroom`, left only past it and a quarter more, so
 /// that a disk at its edge doesn't urge its uploaders on and off at every look.
 pub fn pressured(was: bool, spare: u64, headroom: u64) -> bool {
-    match was {
-        true => spare < headroom + headroom / 4,
-        false => spare < headroom,
-    }
+    spare < pressure_threshold(was, headroom)
+}
+
+/// Use the same threshold to apportion upload lag as to decide pressure
+/// so a disk recovering in the hysteresis band still throttles its writers.
+pub(super) fn pressure_threshold(was: bool, headroom: u64) -> u64 {
+    if was { headroom.saturating_add(headroom / 4) } else { headroom }
 }
 
 /// The size of physical memory for a governed daemon: all of the host's, in whole slabs. The

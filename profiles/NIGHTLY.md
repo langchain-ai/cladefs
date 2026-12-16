@@ -44,9 +44,14 @@ what says so.
 ## Where its records go, and why
 
 Every night's record goes to the R2 bucket `cladefs-perf-nightly`, not the repository:
-`runs/<id>.json` (the record), `compare/<id>.md` (`scripts/profiles.py compare` against the night
+`candidates/<id>.json` (the measurement, available immediately),
+`runs/<id>.json` (the completed baseline), `compare/<id>.md` (`scripts/profiles.py compare` against the night
 before), `regressions/<id>.md` (a regression's report), `noise/<id>.json` (the records gates were
 set from).
+
+A scheduled run resumes an interrupted report before taking a new measurement.
+It reuses the candidate ID so filing the same regression twice creates one task.
+Only a completed report advances the baseline.
 
 A commit a night would make main's history a log of measurements nobody reads, each a PR to
 review, since everything lands on main by PR; most nights say nothing new. A night matters when it
