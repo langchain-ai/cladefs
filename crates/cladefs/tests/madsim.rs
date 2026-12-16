@@ -3558,12 +3558,17 @@ where
 }
 
 /// What [`calling`] does, its answer the whole status, message and all: one saying an errno other
-/// than the bucket or a peer being out of reach (`ENOTCONN`, `EIO`).
+/// than the bucket or a peer being out of reach (`ENOTCONN`, `EIO`). It asks again for as long as
+/// the world may keep a host from answering, [`STARTED_WITHIN`] from the first such refusal: a call
+/// that needs a peer, as a hand-over or a migration needs its target, answers `ENOTCONN` while
+/// that peer's boots fail and madsim starts it again (board 17902: a hand-over's target whose boot
+/// failed on a disk fault outlasted the 20 s a hundred tries had given it).
 async fn answering<T, F>(host: u8, call: impl Fn() -> F) -> Result<T, tonic::Status>
 where
     F: std::future::Future<Output = Result<T, tonic::Status>>,
 {
-    for _ in 0..100 {
+    let mut refused_since = None;
+    loop {
         match call().await {
             Ok(done) => return Ok(done),
             Err(status) => match cladefs::cladefsd::control::errno(&status) {
@@ -3573,12 +3578,15 @@ where
                 }
                 errno => {
                     log::info!("host {host}: {errno:?} {}", status.message());
+                    let since = *refused_since.get_or_insert_with(madsim::time::Instant::now);
+                    if since.elapsed() >= STARTED_WITHIN {
+                        panic!("host {host} never answered within {STARTED_WITHIN:?}");
+                    }
                     madsim::time::sleep(Duration::from_millis(200)).await;
                 }
             },
         }
     }
-    panic!("host {host} never answered")
 }
 
 /// cladefs: migrates ephemeral cell `cell` of tenant 0 from host `source` to host `target`, as a
@@ -4260,6 +4268,9 @@ async fn ephemeral_attrition(disk: bool, aborts: bool) -> Result<(), String> {
                 host_fs::read_dir(cells).unwrap().next().transpose().unwrap().is_some()
             })
         };
+        // Its daemon booted first, which makes its journal's directory: a host whose boots all
+        // failed on disk faults until now, madsim starting it again, has none yet (board 17902).
+        manager.spawn(async move { drop(connect(each as u8 + 1).await) }).await.unwrap();
         if handle.get_node(nodes[each].id()).unwrap().spawn(listed).await.unwrap() {
             noted.push(each);
         }
