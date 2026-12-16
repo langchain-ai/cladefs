@@ -5031,6 +5031,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 if bucket_cell::buggify!(0.2) {
                     bucket_cell::buggify::hold(Duration::from_secs(2)).await;
                 }
+                // The same, for a native test: a ForkCell failing on a loaded host, its child
+                // still unborn as it is deleted (board 17917).
+                fail::fail_point!("upload::making_fork");
                 let planned_token = token.load(std::sync::atomic::Ordering::Acquire);
                 let head = Head { token: planned_token, ..head };
                 let parents = keys::Parents::Held(&sealing);
