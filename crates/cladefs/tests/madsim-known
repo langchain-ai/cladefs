@@ -9,5 +9,4 @@
 # with the bug's fix, as its seeds join madsim-seeds.
 #
 # BOARD TEST                                            PANIC
-17902    ephemeral_cells_survive_disk_faults             host 2 never answered
 18396    wal::wal_commits_survive_attrition              called `Result::unwrap\(\)` on an `Err` value: "cell \d+ head\.wal did not clear within
