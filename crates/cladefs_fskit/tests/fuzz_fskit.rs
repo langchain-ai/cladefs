@@ -22,8 +22,9 @@ use cladefs_lisafs_guest::wire::{
     MID_FLIST_XATTR, MID_FREMOVE_XATTR, MID_FSET_XATTR, MID_FSTAT, MID_FSTAT_FS, MID_FSYNC,
     MID_GETDENTS64, MID_INTERNAL_SHUTDOWN, MID_INTERNAL_SYNCFS, MID_LINK_AT, MID_MKDIR_AT,
     MID_MOUNT, MID_OPEN_AT, MID_OPEN_CREATE_AT, MID_PREAD, MID_PWRITE, MID_READ_LINK_AT,
-    MID_RENAME_AT, MID_SET_STAT, MID_SYMLINK_AT, MID_UNLINK_AT, MID_WALK, MID_WALK_STAT, Mid,
-    MountResp, SetStatReq, SetStatResp, SockHeader, StatFs, Statx, WALK_SUCCESS, Writer,
+    MID_RENAME_AT, MID_SET_STAT, MID_SYMLINK_AT, MID_UNLINK_AT, MID_WALK, MID_WALK_STAT,
+    MessageLimit, Mid, MountResp, SetStatReq, SetStatResp, SockHeader, StatFs, Statx, WALK_SUCCESS,
+    Writer,
 };
 use fuzz_engine::{FuzzConfig, InputCursor};
 
@@ -175,7 +176,7 @@ fn fuzz_lisafs_client_responses() {
     let mut w = Writer::with_capacity(256);
     MountResp {
         root: Inode { control_fd: 1, stat: Statx::default() },
-        max_message_size: 65536,
+        max_message_size: MessageLimit::new(65536).expect("64 KiB limit"),
         supported_ms: vec![MID_MOUNT, MID_FSTAT, MID_WALK],
     }
     .encode(&mut w)

@@ -14,15 +14,16 @@ use crate::flipcall::{
     Endpoint, FlipcallError, PACKET_HEADER_BYTES, PacketWindowAllocator, ShutdownHandle,
     new_fd_channel_pair,
 };
+use crate::message_limit::NegotiatedLimit;
 use cladefs_lisafs_guest::wire::{
-    CHANNEL_HEADER_LEN, ChannelHeader, ChannelResp, Cursor, DEFAULT_MAX_MESSAGE_SIZE, ErrorResp,
-    MAX_ALLOWED_MESSAGE_SIZE, MID_CHANNEL, MID_ERROR, MID_INTERNAL_FIEMAP, MID_INTERNAL_PREAD_SHM,
-    MID_INTERNAL_PWRITE_SHM, MID_INTERNAL_SHM_INIT, MID_INTERNAL_SHUTDOWN, MID_INTERNAL_SYNCFS,
-    MID_MOUNT, Mid, MountResp, SOCK_HEADER_LEN, SockHeader, Writer,
+    CHANNEL_HEADER_LEN, ChannelHeader, ChannelResp, Cursor, ErrorResp, MID_CHANNEL, MID_ERROR,
+    MID_INTERNAL_FIEMAP, MID_INTERNAL_PREAD_SHM, MID_INTERNAL_PWRITE_SHM, MID_INTERNAL_SHM_INIT,
+    MID_INTERNAL_SHUTDOWN, MID_INTERNAL_SYNCFS, MID_MOUNT, Mid, MountResp, SOCK_HEADER_LEN,
+    SockHeader, Writer,
 };
 use std::io;
 use std::os::fd::{AsRawFd as _, OwnedFd, RawFd};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 
@@ -108,7 +109,7 @@ struct ChannelManagerState {
 /// Shared state for creating and tearing down `flipcall` channels belonging to one LISAFS client.
 struct ChannelManager<C: RpcConnection> {
     conn: Arc<C>,
-    max_message_size: AtomicU32,
+    max_message_size: NegotiatedLimit,
     state: Mutex<ChannelManagerState>,
 }
 
@@ -116,7 +117,7 @@ impl<C: RpcConnection> ChannelManager<C> {
     fn new(conn: Arc<C>) -> io::Result<Self> {
         Ok(Self {
             conn,
-            max_message_size: AtomicU32::new(DEFAULT_MAX_MESSAGE_SIZE),
+            max_message_size: NegotiatedLimit::new(),
             state: Mutex::new(ChannelManagerState {
                 closed: false,
                 allocator: PacketWindowAllocator::new()?,
@@ -125,13 +126,8 @@ impl<C: RpcConnection> ChannelManager<C> {
         })
     }
 
-    fn set_max_message_size(&self, size: u32) {
-        let clamped = size.clamp(4096, MAX_ALLOWED_MESSAGE_SIZE);
-        self.max_message_size.store(clamped, Ordering::Release);
-    }
-
     fn max_message_size(&self) -> u32 {
-        self.max_message_size.load(Ordering::Acquire)
+        self.max_message_size.bytes()
     }
 
     /// Creates a new `flipcall` channel + `fdchannel` pair, spawns its worker thread, and returns
@@ -223,7 +219,7 @@ fn dispatch_rpc<C: RpcConnection>(
                     if !mount.supported_ms.contains(&MID_CHANNEL) {
                         mount.supported_ms.push(MID_CHANNEL);
                     }
-                    mgr.set_max_message_size(mount.max_message_size);
+                    mgr.max_message_size.set(mount.max_message_size);
                     let mut w = Writer::with_capacity(body.len().saturating_add(2));
                     match mount.encode(&mut w) {
                         Ok(()) => (MID_MOUNT, w.into_vec(), Vec::new()),
@@ -641,6 +637,7 @@ fn write_sock_msg(
 #[cfg(test)]
 mod bounds {
     use super::*;
+    use cladefs_lisafs_guest::wire::MAX_ALLOWED_MESSAGE_SIZE;
     use proptest::prelude::*;
     proptest! {
         #[test]

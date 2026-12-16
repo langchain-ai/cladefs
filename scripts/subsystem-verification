@@ -81,6 +81,8 @@ e2e //crates/cladefs:cli_refusals_test cladefs/tests/cli_refusals.rs malformed_a
 crate cladefs_gofer production
 e2e //crates/cladefs_gofer:gofer_vm_e2e_test cladefs_gofer/src/runtime.rs gofer_vm_grow_reclaim_cache_and_fsync_e2e
   external_dax.rs fiemap_cache.rs flipcall.rs lib.rs runtime.rs transport.rs
+hostile //crates/cladefs_gofer:cladefs_gofer_test cladefs_gofer/src/fiemap_cache.rs hostile_mount_limit_does_not_size_bypass_reads
+  message_limit.rs
 e2e //crates/cladefs:cli_refusals_test cladefs/tests/cli_refusals.rs malformed_arguments_are_rejected_before_startup
   main.rs
 

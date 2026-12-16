@@ -39,17 +39,18 @@
 //!   `MAX_CACHED_EXTENTS` cleanly fall back to guest `MID_PREAD`.
 
 use crate::external_dax::DaxHostReader;
+use crate::message_limit::NegotiatedLimit;
 use crate::transport::RpcChannel;
 use cladefs_lisafs_guest::wire::{
-    CreateCommon, Cursor, DEFAULT_MAX_MESSAGE_SIZE, FIEMAP_EXTENT_LAST, FIEMAP_EXTENT_MERGED,
-    FIEMAP_EXTENT_SHARED, FIEMAP_EXTENT_UNWRITTEN, Fdid, FiemapExtentWire, FiemapReq, FiemapResp,
-    Inode, MAX_BATCH_FDS, MAX_FIEMAP_EXTENTS, MID_CLOSE, MID_FALLOCATE, MID_INTERNAL_FIEMAP,
-    MID_LINK_AT, MID_MOUNT, MID_OPEN_AT, MID_OPEN_CREATE_AT, MID_PREAD, MID_PWRITE, MID_SET_STAT,
-    MID_WALK, Mid, MountResp, STATX_SIZE, SetStatReq, Writer,
+    CreateCommon, Cursor, FIEMAP_EXTENT_LAST, FIEMAP_EXTENT_MERGED, FIEMAP_EXTENT_SHARED,
+    FIEMAP_EXTENT_UNWRITTEN, Fdid, FiemapExtentWire, FiemapReq, FiemapResp, Inode, MAX_BATCH_FDS,
+    MAX_FIEMAP_EXTENTS, MID_CLOSE, MID_FALLOCATE, MID_INTERNAL_FIEMAP, MID_LINK_AT, MID_MOUNT,
+    MID_OPEN_AT, MID_OPEN_CREATE_AT, MID_PREAD, MID_PWRITE, MID_SET_STAT, MID_WALK, Mid, MountResp,
+    STATX_SIZE, SetStatReq, Writer,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
 /// Maximum extents cached for a single inode; more fragmented files fall back to guest `PRead`.
@@ -404,7 +405,7 @@ impl MountCowState {
 pub struct FiemapSessionState {
     reader: Arc<dyn DaxHostReader>,
     mount_cow: Arc<MountCowState>,
-    max_message_size: AtomicU32,
+    max_message_size: NegotiatedLimit,
     table: RwLock<FiemapTable>,
     total_extents: Arc<AtomicUsize>,
     pread_bypass_hits: AtomicU64,
@@ -426,7 +427,7 @@ impl FiemapSessionState {
         Arc::new(Self {
             reader,
             mount_cow,
-            max_message_size: AtomicU32::new(DEFAULT_MAX_MESSAGE_SIZE),
+            max_message_size: NegotiatedLimit::new(),
             table: RwLock::new(FiemapTable::default()),
             total_extents: Arc::new(AtomicUsize::new(0)),
             pread_bypass_hits: AtomicU64::new(0),
@@ -575,7 +576,7 @@ impl<C: RpcChannel> FiemapInterceptChannel<C> {
             self.session.pread_guest_fallbacks.fetch_add(1, Ordering::Relaxed);
             return self.inner.call(MID_PREAD, payload);
         };
-        let max_msg = u64::from(self.session.max_message_size.load(Ordering::Acquire));
+        let max_msg = u64::from(self.session.max_message_size.bytes());
         if offset > i64::MAX as u64 || 8u64.saturating_add(u64::from(count)) > max_msg {
             self.session.pread_guest_fallbacks.fetch_add(1, Ordering::Relaxed);
             return self.inner.call(MID_PREAD, payload);
@@ -846,7 +847,7 @@ impl<C: RpcChannel> FiemapInterceptChannel<C> {
         match req_mid {
             MID_MOUNT => {
                 if let Ok(mount) = MountResp::decode(&mut Cursor::new(resp_body)) {
-                    self.session.max_message_size.store(mount.max_message_size, Ordering::Release);
+                    self.session.max_message_size.set(mount.max_message_size);
                     self.session.record_inode_control(&mount.root);
                 }
             }
@@ -1099,7 +1100,9 @@ fn read_via_extents(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cladefs_lisafs_guest::wire::FiemapExtentWire;
+    use cladefs_lisafs_guest::wire::{
+        DEFAULT_MAX_MESSAGE_SIZE, FiemapExtentWire, MAX_ALLOWED_MESSAGE_SIZE, Statx,
+    };
 
     struct DummyReader;
     impl DaxHostReader for DummyReader {
@@ -1195,6 +1198,78 @@ mod tests {
         assert_eq!(ch.inner.fiemap_calls, 2);
         assert_eq!(ch.inner.pread_calls, 6);
         assert_eq!(&body[8..12], &[0x5a; 4]);
+    }
+
+    /// A guest whose mount reply claims a message limit LISAFS doesn't allow, over a 64 MiB file.
+    struct HostileLimitGuest {
+        pread_calls: usize,
+    }
+
+    impl RpcChannel for HostileLimitGuest {
+        fn call(&mut self, mid: Mid, _payload: &[u8]) -> io::Result<(Mid, Vec<u8>)> {
+            let mut w = Writer::new();
+            match mid {
+                MID_MOUNT => {
+                    Inode { control_fd: 1, stat: Statx::default() }.encode(&mut w);
+                    w.u32(u32::MAX);
+                    w.u16(0);
+                }
+                MID_INTERNAL_FIEMAP => FiemapResp {
+                    dev_major: 1,
+                    dev_minor: 0,
+                    ino: 42,
+                    file_size: 64 << 20,
+                    complete: true,
+                    extents: vec![FiemapExtentWire {
+                        logical: 0,
+                        physical: 0,
+                        length: 64 << 20,
+                        flags: FIEMAP_EXTENT_LAST,
+                    }],
+                }
+                .encode(&mut w)
+                .unwrap(),
+                MID_PREAD => {
+                    self.pread_calls += 1;
+                    w.u64(0);
+                }
+                _ => {}
+            }
+            Ok((mid, w.into_vec()))
+        }
+    }
+
+    /// Board 17731: a mount reply's limit of `u32::MAX` once became the bound of the bypass's
+    /// reads, which then allocated whatever a `PRead` asked for (~4 GiB). The reply is refused,
+    /// the session keeps the default limit, and a read past it goes to the guest.
+    #[test]
+    fn hostile_mount_limit_does_not_size_bypass_reads() {
+        let session = FiemapSessionState::new(Arc::new(DummyReader));
+        let key = InodeKey { dev_major: 1, dev_minor: 0, ino: 42 };
+        session.record_fd(7, key, FdKind::Open { readable: true }, true);
+        let mut ch =
+            FiemapInterceptChannel::new(HostileLimitGuest { pread_calls: 0 }, Arc::clone(&session));
+        ch.call(MID_MOUNT, &[]).unwrap();
+
+        let largest = DEFAULT_MAX_MESSAGE_SIZE - 8;
+        for (count, bypassed) in [
+            (largest, true),
+            (largest + 1, false),
+            (MAX_ALLOWED_MESSAGE_SIZE, false),
+            (u32::MAX, false),
+        ] {
+            let hits = session.stats().pread_bypass_hits;
+            let guest_reads = ch.inner.pread_calls;
+            let mut req = Writer::new();
+            req.u64(0);
+            req.u64(7);
+            req.u32(count);
+            req.u32(0);
+            let (mid, _) = ch.call(MID_PREAD, req.as_slice()).unwrap();
+            assert_eq!(mid, MID_PREAD);
+            assert_eq!(session.stats().pread_bypass_hits > hits, bypassed, "count {count}");
+            assert_eq!(ch.inner.pread_calls > guest_reads, !bypassed, "count {count}");
+        }
     }
 
     #[test]

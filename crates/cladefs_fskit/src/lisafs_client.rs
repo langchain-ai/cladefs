@@ -13,14 +13,14 @@
 
 use crate::errno::linux_errno_to_host;
 use cladefs_lisafs_guest::wire::{
-    CreateCommon, Cursor, DEFAULT_MAX_MESSAGE_SIZE, Dirent64, ErrorResp, Fdid, Inode,
-    MAX_ALLOWED_MESSAGE_SIZE, MID_CLOSE, MID_ERROR, MID_FALLOCATE, MID_FGET_XATTR, MID_FLIST_XATTR,
-    MID_FREMOVE_XATTR, MID_FSET_XATTR, MID_FSTAT, MID_FSTAT_FS, MID_FSYNC, MID_GETDENTS64,
-    MID_INTERNAL_PREAD_SHM, MID_INTERNAL_PWRITE_SHM, MID_INTERNAL_SHM_INIT, MID_INTERNAL_SHUTDOWN,
-    MID_INTERNAL_SYNCFS, MID_LINK_AT, MID_MKDIR_AT, MID_MOUNT, MID_OPEN_AT, MID_OPEN_CREATE_AT,
-    MID_PREAD, MID_PWRITE, MID_READ_LINK_AT, MID_RENAME_AT, MID_RENAME_AT2, MID_SET_STAT,
-    MID_SYMLINK_AT, MID_UNLINK_AT, MID_WALK, MID_WALK_STAT, Mid, MountResp, SOCK_HEADER_LEN,
-    SetStatReq, SetStatResp, ShmInitReq, ShmInitResp, ShmIoReq, SockHeader, StatFs, Statx,
+    CreateCommon, Cursor, DEFAULT_MAX_MESSAGE_SIZE, Dirent64, ErrorResp, Fdid, Inode, MID_CLOSE,
+    MID_ERROR, MID_FALLOCATE, MID_FGET_XATTR, MID_FLIST_XATTR, MID_FREMOVE_XATTR, MID_FSET_XATTR,
+    MID_FSTAT, MID_FSTAT_FS, MID_FSYNC, MID_GETDENTS64, MID_INTERNAL_PREAD_SHM,
+    MID_INTERNAL_PWRITE_SHM, MID_INTERNAL_SHM_INIT, MID_INTERNAL_SHUTDOWN, MID_INTERNAL_SYNCFS,
+    MID_LINK_AT, MID_MKDIR_AT, MID_MOUNT, MID_OPEN_AT, MID_OPEN_CREATE_AT, MID_PREAD, MID_PWRITE,
+    MID_READ_LINK_AT, MID_RENAME_AT, MID_RENAME_AT2, MID_SET_STAT, MID_SYMLINK_AT, MID_UNLINK_AT,
+    MID_WALK, MID_WALK_STAT, MessageLimit, Mid, MountResp, SOCK_HEADER_LEN, SetStatReq,
+    SetStatResp, ShmInitReq, ShmInitResp, ShmIoReq, SockHeader, StatFs, Statx,
     WALK_COMPONENT_DOES_NOT_EXIST, WALK_COMPONENT_SYMLINK, WALK_SUCCESS, Writer,
 };
 use std::io::{Read, Write};
@@ -51,7 +51,7 @@ pub struct WalkResult {
 /// allocations on the steady-state I/O path.
 pub struct LisafsClient<S> {
     stream: S,
-    max_message_size: u32,
+    max_message_size: MessageLimit,
     tx_buf: Vec<u8>,
     rx_buf: Vec<u8>,
     shm: Option<Arc<ShmSlotPool>>,
@@ -62,7 +62,7 @@ impl<S: Read + Write> LisafsClient<S> {
     pub fn new(stream: S) -> Self {
         Self {
             stream,
-            max_message_size: DEFAULT_MAX_MESSAGE_SIZE,
+            max_message_size: MessageLimit::DEFAULT,
             tx_buf: Vec::with_capacity(4096),
             rx_buf: Vec::with_capacity(4096),
             shm: None,
@@ -71,7 +71,7 @@ impl<S: Read + Write> LisafsClient<S> {
 
     /// Negotiated maximum message payload size.
     pub fn max_message_size(&self) -> u32 {
-        self.max_message_size
+        self.max_message_size.bytes()
     }
 
     /// Returns `true` when `kwshm` bulk-slot transport is active for large reads/writes.
@@ -115,8 +115,7 @@ impl<S: Read + Write> LisafsClient<S> {
         let mut resp_hdr_bytes = [0u8; SOCK_HEADER_LEN];
         self.stream.read_exact(&mut resp_hdr_bytes).map_err(|_| (libc::EIO, false))?;
         let resp_hdr = SockHeader::decode(&resp_hdr_bytes);
-        let limit =
-            self.max_message_size.max(DEFAULT_MAX_MESSAGE_SIZE).min(MAX_ALLOWED_MESSAGE_SIZE);
+        let limit = self.max_message_size.bytes().max(DEFAULT_MAX_MESSAGE_SIZE);
         if resp_hdr.payload_len > limit {
             return Err((libc::EIO, false));
         }
@@ -147,7 +146,7 @@ impl<S: Read + Write> LisafsClient<S> {
     /// protocol errors (`reply_seen = true`) from transport failures (`reply_seen = false`).
     fn rpc_checked(&mut self, mid: Mid, payload: &[u8]) -> Result<&[u8], (i32, bool)> {
         let payload_len = u32::try_from(payload.len()).map_err(|_| (libc::EINVAL, true))?;
-        if payload_len > self.max_message_size.max(DEFAULT_MAX_MESSAGE_SIZE) {
+        if payload_len > self.max_message_size.bytes().max(DEFAULT_MAX_MESSAGE_SIZE) {
             return Err((libc::EMSGSIZE, true));
         }
         let total = SOCK_HEADER_LEN.checked_add(payload.len()).ok_or((libc::EINVAL, true))?;
@@ -170,9 +169,7 @@ impl<S: Read + Write> LisafsClient<S> {
             let mut c = Cursor::new(resp_buf);
             MountResp::decode(&mut c).map_err(|_| libc::EIO)?
         };
-        if resp.max_message_size >= 4096 {
-            self.max_message_size = resp.max_message_size.min(MAX_ALLOWED_MESSAGE_SIZE);
-        }
+        self.max_message_size = resp.max_message_size;
         Ok(resp)
     }
 
@@ -295,8 +292,9 @@ impl<S: Read + Write> LisafsClient<S> {
         {
             return self.pread_shm(&pool, open_fd, offset, dst);
         }
-        let max_chunk =
-            usize::try_from(self.max_message_size.saturating_sub(64)).unwrap_or(4096).max(4096);
+        let max_chunk = usize::try_from(self.max_message_size.bytes().saturating_sub(64))
+            .unwrap_or(4096)
+            .max(4096);
         let mut total_read: usize = 0;
         while total_read < dst.len() {
             let rem = dst.len().checked_sub(total_read).ok_or(libc::EIO)?;
@@ -391,8 +389,9 @@ impl<S: Read + Write> LisafsClient<S> {
         {
             return self.pwrite_shm(&pool, open_fd, offset, src);
         }
-        let max_chunk =
-            usize::try_from(self.max_message_size.saturating_sub(64)).unwrap_or(4096).max(4096);
+        let max_chunk = usize::try_from(self.max_message_size.bytes().saturating_sub(64))
+            .unwrap_or(4096)
+            .max(4096);
         let mut total_written: usize = 0;
         while total_written < src.len() {
             let rem = src.len().checked_sub(total_written).ok_or(libc::EIO)?;

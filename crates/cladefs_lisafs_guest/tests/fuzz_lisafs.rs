@@ -13,7 +13,7 @@ use cladefs_lisafs_guest::wire::{
     MID_INTERNAL_PREAD_SHM, MID_INTERNAL_PWRITE_SHM, MID_INTERNAL_SHM_INIT, MID_INTERNAL_SHUTDOWN,
     MID_INTERNAL_SYNCFS, MID_LINK_AT, MID_MKDIR_AT, MID_MKNOD_AT, MID_MOUNT, MID_OPEN_AT,
     MID_OPEN_CREATE_AT, MID_PREAD, MID_PWRITE, MID_READ_LINK_AT, MID_RENAME_AT, MID_RENAME_AT2,
-    MID_SET_STAT, MID_SYMLINK_AT, MID_UNLINK_AT, MID_WALK, MID_WALK_STAT, MountResp,
+    MID_SET_STAT, MID_SYMLINK_AT, MID_UNLINK_AT, MID_WALK, MID_WALK_STAT, MessageLimit, MountResp,
     SOCK_HEADER_LEN, STATX_BASIC_STATS, STATX_MODE, STATX_SIZE, SetStatReq, SetStatResp,
     ShmInitReq, ShmInitResp, ShmIoReq, SockHeader, StatFs, Statx, StatxTimestamp, Writer,
 };
@@ -46,7 +46,7 @@ fn wire_seeds() -> Vec<Vec<u8>> {
     let sample_inode = Inode { control_fd: 1, stat: sample_statx };
     let mount = MountResp {
         root: sample_inode,
-        max_message_size: 1 << 20,
+        max_message_size: MessageLimit::DEFAULT,
         supported_ms: vec![MID_MOUNT, MID_WALK, MID_OPEN_AT, MID_PREAD, MID_PWRITE],
     };
     w.u8(0);
@@ -571,7 +571,7 @@ fn fuzz_lisafs_stateful_session() {
         ),
     ];
 
-    let max_msg = 16 * 1024u32;
+    let max_msg = MessageLimit::new(16 * 1024).expect("16 KiB limit");
     let mut dir = tempfile::tempdir().expect("tempdir");
     let mut export_rw = Arc::new(
         ExportRoot::open(
@@ -649,9 +649,10 @@ fn fuzz_lisafs_stateful_session() {
 
             let (resp_mid, resp_body) = session.dispatch(mid, payload);
             assert!(
-                resp_body.len() <= max_msg as usize,
-                "LISAFS response ({} bytes) exceeded max_message_size ({max_msg})",
-                resp_body.len()
+                resp_body.len() <= max_msg.bytes() as usize,
+                "LISAFS response ({} bytes) exceeded max_message_size ({})",
+                resp_body.len(),
+                max_msg.bytes()
             );
             if resp_mid == MID_ERROR {
                 let err = ErrorResp::decode(&mut Cursor::new(&resp_body))
