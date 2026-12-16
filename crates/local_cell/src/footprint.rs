@@ -321,6 +321,38 @@ impl Footprint {
         reserve.admitted_onto((self.unframed(), self.open(), unflushed), len, grows)
     }
 
+    /// Preview the same limits as admission without making a pledge. A concurrent writer
+    /// can still win the space, so the flush worker must handle a real refusal too. Pressure on
+    /// the disk counts only for a cell past its share of it, as it does for the lag bound
+    /// ([`Footprint::over_share`], board 17374): a tenant within its share keeps its margin, which
+    /// `full` checks, and isn't slowed for its neighbour's backlog.
+    pub fn headroom_tight(&self, incoming_bytes: u64, margin: u64) -> bool {
+        let need = self.admitted(incoming_bytes, incoming_bytes).saturating_add(margin);
+        self.disk.as_ref().is_some_and(|disk| disk.under_pressure() && self.over_share())
+            || self.full(self.allotment().as_deref(), need).is_some()
+    }
+
+    fn full(&self, allotment: Option<&Allotment>, extra: u64) -> Option<DiskFull> {
+        let over = |tally: &Tally, limit: &AtomicU64| {
+            tally.charged().saturating_add(extra) > limit.load(Ordering::Relaxed)
+        };
+        match allotment {
+            Some(allotment)
+                if over(&allotment.tally, &allotment.limit)
+                    || allotment.group().is_some_and(|group| {
+                        group.charged().saturating_add(extra) > group.limit.load(Ordering::Relaxed)
+                    }) =>
+            {
+                Some(DiskFull::Allotment)
+            }
+            Some(allotment) if over(&allotment.total.tally, &allotment.total.limit) => {
+                Some(DiskFull::Total)
+            }
+            Some(allotment) if over(&allotment.tally, &allotment.share) => Some(DiskFull::Share),
+            _ => self.disk.as_ref().and_then(|disk| disk_full(disk, extra)),
+        }
+    }
+
     /// Admits `bytes` more held for a grant, as [`Footprint::admit`] does a write (board 14982).
     /// Zero adds nothing and is never refused, so lowering a grant while full still returns room.
     pub(crate) fn admit_held(self: &Arc<Self>, bytes: u64) -> Result<Pledge, DiskFull> {
@@ -338,23 +370,7 @@ impl Footprint {
         // Pledged first, so that two admitted at once each count the other.
         let pledge = Pledge::new(self.clone(), bytes);
         let allotment = self.allotment();
-        let over =
-            |tally: &Tally, limit: &AtomicU64| tally.charged() > limit.load(Ordering::Relaxed);
-        let full = match &allotment {
-            Some(allotment)
-                if over(&allotment.tally, &allotment.limit)
-                    || allotment.group().is_some_and(|group| {
-                        group.charged() > group.limit.load(Ordering::Relaxed)
-                    }) =>
-            {
-                Some(DiskFull::Allotment)
-            }
-            Some(allotment) if over(&allotment.total.tally, &allotment.total.limit) => {
-                Some(DiskFull::Total)
-            }
-            Some(allotment) if over(&allotment.tally, &allotment.share) => Some(DiskFull::Share),
-            _ => self.disk.as_ref().and_then(|disk| disk_full(disk)),
-        };
+        let full = self.full(allotment.as_deref(), 0);
         let Some(full) = full else {
             if let Some(allotment) = &allotment {
                 allotment.full.store(false, Ordering::Relaxed);
@@ -1219,7 +1235,7 @@ pub enum DiskFull {
 /// Whether `disk` has no room for what is pledged on it: its cells' bytes, reserves and pledges,
 /// non-evictable CAS bytes, and its part cache past a band of it, which the governor evicts at
 /// once, past its allowance.
-fn disk_full(disk: &HostDisk) -> Option<DiskFull> {
+fn disk_full(disk: &HostDisk, extra: u64) -> Option<DiskFull> {
     if !disk.accepts_writes() {
         return Some(DiskFull::Disk);
     }
@@ -1233,7 +1249,8 @@ fn disk_full(disk: &HostDisk) -> Option<DiskFull> {
         disk.wake_governor();
     }
     let band = disk.headroom() / 4;
-    (committed.saturating_add(cache.saturating_sub(band)) > allowance).then_some(DiskFull::Disk)
+    (committed.saturating_add(cache.saturating_sub(band)).saturating_add(extra) > allowance)
+        .then_some(DiskFull::Disk)
 }
 
 /// A write admitted ([`Footprint::admit`]): what it holds of its cell's disk, allotment and every

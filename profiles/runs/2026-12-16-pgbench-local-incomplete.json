@@ -1,0 +1,130 @@
+{
+  "schema_version": 2,
+  "id": "2026-12-16-pgbench-local-incomplete",
+  "recorded_at": "2026-12-16T08:56:22Z",
+  "kind": "e2e",
+  "title": "Ordered to Local lag during pgbench on XFS DAX (incomplete)",
+  "tags": [
+    "pgbench",
+    "dax",
+    "firecracker",
+    "local"
+  ],
+  "source": {
+    "commit": "79bd26eeffd3b4fa216e4312a6045f2c695e890c",
+    "branch": "main",
+    "dirty": false,
+    "board_task": 18025,
+    "baseline_id": null
+  },
+  "environment": {
+    "host": "ubu1",
+    "arch": "x86_64",
+    "os": "Linux",
+    "kernel": "6.18.62+",
+    "cpu_model": "AMD EPYC",
+    "cpus": 8,
+    "filesystem": "RAM-backed XFS for cells and RustFS",
+    "isolated_bench": true,
+    "build_config": "Nightly guest-build ci-b7fb9e0e with bazel build --config=musl-x86_64 //crates/cladefs:cladefsd"
+  },
+  "command": "CLADEFS_E2E_PREBUILT=/work/pg/baseline CLADEFS_GUEST_KERNEL=/work/pg/vmlinux TMPDIR=$RAM/tmp CLADEFS_E2E_RESULTS=$RAM/pgtest-baseline CLADEFS_FIRECRACKER_JAIL=1 CLADEFS_FIRECRACKER_SECCOMP=real scripts/test-e2e-rustfs.sh pgbench-xfs-dax-disk",
+  "cases": [
+    {
+      "suite": "guest-bench",
+      "name": "pgbench-xfs-dax-disk",
+      "parameters": {
+        "scale": 50,
+        "runs": 5,
+        "seconds_per_run": 60
+      },
+      "metrics": [
+        {
+          "name": "local_lag_count",
+          "value": 14064,
+          "unit": "count",
+          "direction": "informational"
+        },
+        {
+          "name": "local_lag_within_50ms",
+          "value": 10618,
+          "unit": "count",
+          "direction": "informational"
+        },
+        {
+          "name": "within_50ms_pct",
+          "value": 75.4977,
+          "unit": "%",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "cpu_steal_median_pct",
+          "value": 2.0,
+          "unit": "%",
+          "direction": "lower_is_better",
+          "samples": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            2,
+            2,
+            22,
+            5,
+            2,
+            6,
+            3,
+            2,
+            0,
+            2,
+            0,
+            2,
+            15,
+            29,
+            14,
+            1,
+            3,
+            3,
+            2,
+            3,
+            1
+          ]
+        },
+        {
+          "name": "flush_count",
+          "value": 2456,
+          "unit": "count",
+          "direction": "informational"
+        },
+        {
+          "name": "flush_slow",
+          "value": 70,
+          "unit": "count",
+          "direction": "informational"
+        },
+        {
+          "name": "flush_sum_runnable_us",
+          "value": 1483034,
+          "unit": "us",
+          "direction": "informational"
+        },
+        {
+          "name": "flush_max_runnable_us",
+          "value": 250372,
+          "unit": "us",
+          "direction": "informational"
+        },
+        {
+          "name": "local_lag_max_us",
+          "value": 4640218,
+          "unit": "us",
+          "direction": "informational"
+        }
+      ]
+    }
+  ],
+  "notes": "Incomplete baseline only. Hotbed measure-matched-xt7z stalled after swap activity on 12 GiB loop XFS. Snapshot of daemon stats and 15 s vmstat samples before the stall. No final result or matched candidate. Exclude from performance comparisons."
+}

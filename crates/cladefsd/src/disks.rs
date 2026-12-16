@@ -324,6 +324,7 @@ impl DiskPool {
                 cache_cap: None,
                 dirty_budget: None,
                 placement: cladefs_core::config::PlacementSpec::ReadWrite,
+                durable: false,
                 wal_dir: None,
             })
             .collect();
@@ -420,13 +421,20 @@ impl DiskPool {
     /// 3. Among candidates, picks the disk with the most `spare` bytes (ties broken by config order).
     /// Returns `ENOSPC` if no disk is eligible or every eligible disk has zero spare space.
     pub(crate) fn pick_disk(&self) -> Result<Arc<ManagedDisk>, Errno> {
+        self.pick_matching(|_| true)
+    }
+
+    pub(crate) fn pick_matching(
+        &self,
+        eligible: impl Fn(&ManagedDisk) -> bool,
+    ) -> Result<Arc<ManagedDisk>, Errno> {
         if bucket_cell::buggify_fault!("disks::pick_disk_enospc", 0.05) {
             return Err(Errno::ENOSPC);
         }
         let mut best_healthy: Option<(u64, &Arc<ManagedDisk>)> = None;
         let mut best_pressured: Option<(u64, &Arc<ManagedDisk>)> = None;
         for disk in &self.disks {
-            if !disk.accepts_new_cells() {
+            if !disk.accepts_new_cells() || !eligible(disk) {
                 continue;
             }
             let spare = disk.spare();
@@ -442,21 +450,6 @@ impl DiskPool {
             }
         }
         best_healthy.or(best_pressured).map(|(_, d)| Arc::clone(d)).ok_or(Errno::ENOSPC)
-    }
-
-    /// Picks `preferred_id` if it is online, `ReadWrite` ([`ManagedDisk::accepts_new_cells`]),
-    /// and has spare bytes; otherwise falls back to [`Self::pick_disk`].
-    pub(crate) fn pick_disk_preferring(
-        &self,
-        preferred_id: Option<&str>,
-    ) -> Result<Arc<ManagedDisk>, Errno> {
-        if let Some(disk) = preferred_id
-            .and_then(|id| self.by_id(id))
-            .filter(|d| d.accepts_new_cells() && d.spare() > 0)
-        {
-            return Ok(disk);
-        }
-        self.pick_disk()
     }
 
     /// Canonical path where `cell` lives on `disk`: `<disk.cells_dir>/<TENANT_PADDED>/<CELL_PADDED>`.

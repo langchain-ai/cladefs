@@ -375,34 +375,35 @@ impl Vm {
                         )
                     });
                     let mut clean_ram_blocks: Option<Arc<BlockDevice>> = None;
-                    let abort_scan = |uffd: &mut Option<Uffd>, fault_addr: Option<u64>| {
-                        abort.store(true, Ordering::Release);
-                        if let Some(active) = uffd.take() {
-                            for region in &self.regions {
-                                let rbase = region.described.base_host_virt_addr;
-                                let rsize = region.described.size as u64;
-                                if active.unregister(rbase, rsize).is_err() {
-                                    for (&start, &(len, _)) in &region.layout.0 {
-                                        if len > 0 {
-                                            // Best-effort undo while preserving the original error.
-                                            let _ = active.unregister(rbase + start, len);
+                    let abort_scan =
+                        |uffd: &mut Option<Box<dyn Userfaultfd>>, fault_addr: Option<u64>| {
+                            abort.store(true, Ordering::Release);
+                            if let Some(active) = uffd.take() {
+                                for region in &self.regions {
+                                    let rbase = region.described.base_host_virt_addr;
+                                    let rsize = region.described.size as u64;
+                                    if active.unregister(rbase, rsize).is_err() {
+                                        for (&start, &(len, _)) in &region.layout.0 {
+                                            if len > 0 {
+                                                // Best-effort undo, keeping the original error.
+                                                let _ = active.unregister(rbase + start, len);
+                                            }
                                         }
                                     }
                                 }
+                                if let Some(addr) = fault_addr {
+                                    // Best-effort undo while preserving the original error.
+                                    let _ = active.unregister(addr, ps);
+                                }
+                                drop(active);
                             }
-                            if let Some(addr) = fault_addr {
-                                // Best-effort undo while preserving the original error.
-                                let _ = active.unregister(addr, ps);
+                            if !self.peer.is_self() {
+                                // The peer may already have exited.
+                                let _ = self.peer.kill();
                             }
-                            drop(active);
-                        }
-                        if !self.peer.is_self() {
-                            // The peer may already have exited.
-                            let _ = self.peer.kill();
-                        }
-                    };
+                        };
                     while !verifying.is_finished() {
-                        let Some(active_uffd) = uffd.as_ref() else { break };
+                        let Some(active_uffd) = uffd.as_deref() else { break };
                         let fault = match active_uffd.next(10, None) {
                             Ok(Next::Fault(fault)) => fault,
                             Ok(Next::Nothing | Next::Also) => continue,

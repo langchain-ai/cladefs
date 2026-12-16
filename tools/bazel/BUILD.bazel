@@ -19,6 +19,7 @@ rust_lld_link_dep(
 
 exports_files([
     "firecracker_seccomp_build.rs",
+    "guest_kernel.bzl",
     "rewind-cov.ld",
     "run_isolated_rust_test.py",
     "run_py_with_rust.sh",

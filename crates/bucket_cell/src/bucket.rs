@@ -276,6 +276,15 @@ impl ByteRange {
 
 /// A bucket of objects, or a prefix of one.
 pub trait Bucket: BucketSend + BucketSync + 'static {
+    /// A raw backend has no operator authority. Daemon buckets resolve declarations
+    /// through their root, even when the cell is in another member.
+    fn wal_lost(
+        &self,
+        _id: [u8; 16],
+    ) -> impl Future<Output = Result<bool, crate::Error>> + BucketSend {
+        std::future::ready(Ok(false))
+    }
+
     fn get(&self, key: &str) -> impl Future<Output = Result<Object, Error>> + BucketSend;
 
     /// cladefs: reads the object at `key` only if its version differs from `if_none_match`

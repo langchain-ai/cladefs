@@ -418,7 +418,19 @@ fn a_disk_failing_for_a_while_fails_eio_and_works_again() {
 
 impl Rig {
     fn disk(&self) -> (tempfile::TempDir, Disk) {
+        Self::disk_in(super::isolated_test_dir())
+    }
+
+    /// A disk whose directory's allotment is registered before its cell opens, so that the
+    /// cell's `HostDir` charges it (board 17452). Bind all three: the allotment outlives the cell.
+    fn allotted_disk(&self) -> (tempfile::TempDir, Arc<local_cell::footprint::Allotment>, Disk) {
         let dir = super::isolated_test_dir();
+        let allotment = local_cell::footprint::allotment(dir.path()).unwrap();
+        let (dir, disk) = Self::disk_in(dir);
+        (dir, allotment, disk)
+    }
+
+    fn disk_in(dir: tempfile::TempDir) -> (tempfile::TempDir, Disk) {
         let mut disk = Disk::new(dir.path(), 64 << 20);
         disk.write(0, 1);
         disk.uploaded().unwrap();
@@ -569,6 +581,174 @@ fn f_disk_uploads_again_once_its_bucket_is_reached_again() {
     })
     .expect("version disk open hung after the bucket recovered");
     for slot in 0..=BUCKET_WINDOWS.len() {
+        disk.check(slot, slot as u64 + 1);
+    }
+    disk.finish();
+}
+
+/// Waits until `cell`'s uploader reports `pred(status)` or panics after `within`.
+fn wait_upload_status(
+    cell: u64,
+    within: Duration,
+    pred: impl Fn(&local_cell::upload::UploadStatus) -> bool,
+) -> local_cell::upload::UploadStatus {
+    let deadline = Instant::now() + within;
+    loop {
+        if let Some((_, status)) = crate::cells::upload_statuses(crate::Daemon::process())
+            .into_iter()
+            .find(|(id, _)| id.id == cell)
+            && pred(&status)
+        {
+            return status;
+        }
+        assert!(Instant::now() < deadline, "cell {cell}: upload status predicate timed out");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Board 17452 / 17396 / 17329: when the host disk is under pressure while the bucket is failing
+/// and un-uploaded local segments exist, an F_DISK `Ordered` commit must stall at the lag bound
+/// until uploads free local disk space rather than acknowledging immediately or smashing into
+/// `ENOSPC` and silently rolling back.
+#[test]
+fn f_disk_ordered_waits_under_disk_pressure_while_bucket_fails() {
+    let bucket = Bucket::host();
+    let injector = Injector::install([&Rule::no_space()], fault_injection::seed());
+    injector.exempt();
+    let rig = Rig::start(injector);
+    let (_dir, allotment, mut disk) = rig.allotted_disk();
+    let host_disk = allotment.disk().clone();
+    let cell = disk.cell();
+
+    bucket.proxy.set_mode(Mode::BlackHole);
+    // Commit 4 slots (32 MiB) so un-uploaded local segments take enough space that freeing them
+    // via upload creates headroom for the next 8 MiB slot commit under a tight pressure share.
+    for slot in 1..5 {
+        disk.write(slot, slot as u64 + 1);
+    }
+    disk.ordered_slots(1..5).unwrap();
+    wait_upload_status(cell, ANSWERED_WITHIN, |s| s.pending_bytes > 0);
+
+    let tight_share = allotment.charged().saturating_add(4 << 20);
+    allotment.set_share(Some(tight_share));
+    host_disk.govern(host_disk.allowance(), host_disk.headroom(), true);
+
+    disk.write(5, 6);
+    let committing = std::thread::spawn(move || {
+        let res = disk.ordered(5);
+        (disk, res)
+    });
+    // Must stall while bucket is black-holed and local disk is under pressure.
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        !committing.is_finished(),
+        "F_DISK Ordered commit did not stall under host disk pressure while bucket failed"
+    );
+    let stalled = wait_upload_status(cell, Duration::from_secs(5), |s| s.stalls > 0);
+    assert!(stalled.stalls > 0, "expected upload lag stall counter to increment");
+
+    // Once the bucket recovers, uploads free slots 1..5 and slot 5 commits cleanly without ENOSPC.
+    bucket.proxy.set_mode(Mode::Serve);
+    let (mut disk, ordered) = super::within(UPLOADED_WITHIN, move || committing.join().unwrap())
+        .expect("F_DISK Ordered commit hung after bucket recovered");
+    allotment.set_share(None);
+    host_disk.govern(u64::MAX, 0, false);
+    assert_eq!(ordered, Ok(()), "F_DISK Ordered commit should succeed once uploads free space");
+
+    disk.uploaded().unwrap();
+    for slot in 0..=5 {
+        disk.check(slot, slot as u64 + 1);
+    }
+    let disk = disk.cold();
+    for slot in 0..=5 {
+        disk.check(slot, slot as u64 + 1);
+    }
+    disk.finish();
+}
+
+/// Board 17452: with a finite `max_lag_bytes` bound and a failing bucket, an F_DISK `Ordered`
+/// commit past the lag bound must stall until the bucket recovers rather than acknowledging in
+/// milliseconds through the per-VM async commit queue.
+#[test]
+fn f_disk_ordered_waits_at_max_lag_bytes() {
+    let bucket = Bucket::host();
+    crate::Daemon::process().max_lag_bytes.set(4 << 20).unwrap();
+    let injector = Injector::install([&Rule::no_space()], fault_injection::seed());
+    injector.exempt();
+    let rig = Rig::start(injector);
+    let (_dir, mut disk) = rig.disk();
+    let cell = disk.cell();
+
+    bucket.proxy.set_mode(Mode::BlackHole);
+    disk.write(1, 2);
+    disk.ordered(1).unwrap();
+    wait_upload_status(cell, ANSWERED_WITHIN, |s| s.pending_bytes >= (4 << 20));
+
+    disk.write(2, 3);
+    let committing = std::thread::spawn(move || {
+        let res = disk.ordered(2);
+        (disk, res)
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        !committing.is_finished(),
+        "F_DISK Ordered commit bypassed max_lag_bytes while bucket was black-holed"
+    );
+    let stalled = wait_upload_status(cell, Duration::from_secs(5), |s| s.stalls > 0);
+    assert!(stalled.stalls > 0, "expected upload lag stall counter to increment");
+
+    bucket.proxy.set_mode(Mode::Serve);
+    let (mut disk, ordered) = super::within(UPLOADED_WITHIN, move || committing.join().unwrap())
+        .expect("F_DISK Ordered commit hung after bucket recovered");
+    assert_eq!(ordered, Ok(()), "F_DISK Ordered commit should succeed once bucket recovers");
+
+    disk.uploaded().unwrap();
+    for slot in 0..=2 {
+        disk.check(slot, slot as u64 + 1);
+    }
+    let disk = disk.cold();
+    for slot in 0..=2 {
+        disk.check(slot, slot as u64 + 1);
+    }
+    disk.finish();
+}
+
+/// Board 17396: when local disk allotment genuinely has no room (even with zero pending upload),
+/// an F_DISK `Ordered` commit must fail synchronously with `ENOSPC` rather than acknowledging and
+/// silently rolling back, and must keep the disk healthy once space returns.
+#[test]
+fn f_disk_enospc_fails_synchronously_without_silent_rollback() {
+    let rule = Rule::no_space();
+    let rig = Rig::new(&[&rule], fault_injection::seed());
+    let (_dir, allotment, mut disk) = rig.allotted_disk();
+    disk.write(1, 2);
+    disk.ordered(1).unwrap();
+    disk.uploaded().unwrap();
+
+    let charged = allotment.charged();
+    assert!(charged > 0, "expected disk cell to charge its allotment");
+    // Cap strictly below a single 8 MiB slot so background trimming of already-uploaded segments
+    // cannot open enough room for slot 2.
+    allotment.set_limit(Some(1 << 20));
+
+    disk.write(2, 3);
+    let ordered = disk.ordered(2);
+    allotment.set_limit(None);
+    assert_eq!(
+        ordered,
+        Err(Failure::Errno(Errno::ENOSPC)),
+        "tight-allotment F_DISK Ordered commit must fail synchronously with ENOSPC"
+    );
+
+    // The same attachment stays alive and commits cleanly once space returns; prior commits stay
+    // intact both live and cold.
+    disk.ordered(2).expect("F_DISK attachment must recover after synchronous ENOSPC");
+    disk.uploaded().unwrap();
+    for slot in 0..=2 {
+        disk.check(slot, slot as u64 + 1);
+    }
+    let disk = disk.cold();
+    for slot in 0..=2 {
         disk.check(slot, slot as u64 + 1);
     }
     disk.finish();

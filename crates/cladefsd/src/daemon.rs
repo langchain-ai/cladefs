@@ -685,6 +685,9 @@ impl Daemon {
         if wals.len() == 1 && total_disks <= 1 {
             return Some(&wals[0].wal);
         }
+        if self.disk_pool().is_some_and(|pool| pool.disk_id_for_path(path).is_some()) {
+            return None;
+        }
         if !wals.is_empty() {
             log::warn!(
                 "cladefsd: cell path {} matched no managed disk's durable volume on {total_disks}-disk host",
@@ -692,11 +695,6 @@ impl Daemon {
             );
         }
         None
-    }
-
-    /// Looks up an opened durable volume on this daemon by its persistent RFC 9562 UUIDv7.
-    pub(super) fn wal_by_id(&self, id: [u8; 16]) -> Option<&ManagedWal> {
-        self.wals().iter().find(|entry| entry.wal.id() == id)
     }
 
     /// Installs all opened durable volumes and their directory descriptors for periodic `fstatvfs`

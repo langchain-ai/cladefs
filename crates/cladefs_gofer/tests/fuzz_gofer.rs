@@ -28,7 +28,10 @@ use cladefs_lisafs_guest::wire::{
 use fuzz_engine::{FuzzConfig, InputCursor};
 use std::collections::VecDeque;
 use std::io;
-use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+use std::io::Write as _;
+use std::net::Shutdown;
+use std::os::fd::{AsRawFd as _, OwnedFd};
+use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
@@ -536,21 +539,10 @@ impl RpcBackend for CheckingBackend {
     }
 }
 
-fn unix_stream_pair() -> io::Result<(OwnedFd, OwnedFd)> {
-    let mut fds = [-1i32; 2];
-    // SAFETY: `fds` is a valid 2-element array for `socketpair`.
-    if unsafe {
-        libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0, fds.as_mut_ptr())
-    } != 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: `socketpair` succeeded and returned two newly opened valid fds.
-    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
-}
-
 #[test]
 fn fuzz_gofer_transport_uds_connection() {
+    /// The longest stream of frames fuzzed, which the Sentry's side sends at once.
+    const MAX_LEN: usize = 2048;
     let valid_mount_resp = {
         let mut w = Writer::new();
         MountResp {
@@ -588,48 +580,44 @@ fn fuzz_gofer_transport_uds_connection() {
         pack_uds(&[(MID_MOUNT, &[]), (MID_CHANNEL, &[])]),
         SockHeader { payload_len: u32::MAX, mid: MID_MOUNT }.encode().to_vec(),
         vec![0, 1, 2],
+        // As many frames as `max_len` holds, each a header alone, each answered: more replies
+        // than the socket's buffer holds, which a peer has to read (board 17911).
+        pack_uds(&[(MID_MOUNT, &[][..]); MAX_LEN / SOCK_HEADER_LEN]),
     ];
 
     let backend = Arc::new(CheckingBackend { mount_reply: valid_mount_resp });
     let cfg = FuzzConfig::new("cladefs_gofer_transport_uds")
-        .max_len(2048)
+        .max_len(MAX_LEN)
         .heap_limit_bytes(64 * 1024 * 1024)
         .max_duration(Duration::from_secs(2))
         .seeds(seeds);
 
     let stats = fuzz_engine::run(cfg, |input| {
-        let (server_fd, client_fd) = unix_stream_pair().expect("socketpair");
-        // Write the entire fuzz byte stream into the kernel socket buffer (<= 2 KiB always fits
-        // without blocking) and half-close the write direction so `serve_connection` processes
-        // every frame and reaches clean EOF.
-        let mut sent = 0usize;
-        while sent < input.len() {
-            let chunk = &input[sent..];
-            // SAFETY: `client_fd` is valid and `chunk` is readable.
-            let n = unsafe {
-                libc::send(
-                    client_fd.as_raw_fd(),
-                    chunk.as_ptr().cast(),
-                    chunk.len(),
-                    libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
-                )
-            };
-            if n <= 0 {
-                break;
-            }
-            sent += n as usize;
-        }
-        // Close write side so server sees EOF after consuming the fuzz input, while keeping read
-        // side open briefly (or closed so server exits cleanly on EPIPE if output buffer fills).
-        // SAFETY: `client_fd` is a valid socket descriptor.
-        unsafe {
-            libc::shutdown(client_fd.as_raw_fd(), libc::SHUT_WR);
-        }
-
+        let (server, mut sending) = UnixStream::pair().expect("socketpair");
+        let reading = sending.try_clone().expect("the Sentry's reading side");
+        // The Sentry's side, as a peer is: it sends the input and closes its sending side, so that
+        // the server reads every frame and then its end, and meanwhile reads every reply until the
+        // server closes, each on a thread of its own, as neither may wait on the other: a peer
+        // that never read held the server for good once its replies filled the socket's buffer,
+        // as 256 header-only frames' replies do (board 17911), and one that read only once it
+        // had sent did too on a replayed input past the buffer (hotbed review 1269).
+        let input = input.to_vec();
+        let sender = std::thread::spawn(move || {
+            // A server that refuses a frame stops reading and closes: the rest of the input finds
+            // it gone (EPIPE), which a fuzzed stream may well end in.
+            let _sent = sending.write_all(&input).and_then(|()| sending.shutdown(Shutdown::Write));
+        });
+        let replies = std::thread::spawn(move || {
+            // What the server sent, read or not, is all there is once it closes (ECONNRESET).
+            let _read = io::copy(&mut &reading, &mut io::sink());
+        });
         let stop = Arc::new(AtomicBool::new(false));
         // Expected errors (truncated frame, EMSGSIZE, EPIPE) are normal for fuzzed wire bytes.
-        let _res = serve_connection(server_fd, Arc::clone(&backend), stop);
-        drop(client_fd);
+        let _res = serve_connection(OwnedFd::from(server), Arc::clone(&backend), stop);
+        // The server's end of the socket closed as it returned: the sender's writes fail, and the
+        // reader reads its end.
+        sender.join().expect("the Sentry's sending side");
+        replies.join().expect("the Sentry's reading side");
     });
 
     if fuzz_engine::sancov_active() {

@@ -230,7 +230,7 @@ pub(super) struct FlushDriverImpl<B, FF> {
 #[cfg(target_os = "linux")]
 impl<B, FF> FlushDriverImpl<B, FF>
 where
-    B: Send + 'static,
+    B: FlushTarget,
     FF: FnMut(&mut Vec<u8>, &[QueuedCommit<B>]) -> anyhow::Result<DiskStats> + Send + 'static,
 {
     pub(super) fn schedule(self: &Arc<Self>) {
@@ -296,7 +296,7 @@ where
 #[cfg(target_os = "linux")]
 impl<B, FF> FlushDriver for FlushDriverImpl<B, FF>
 where
-    B: Send + 'static,
+    B: FlushTarget,
     FF: FnMut(&mut Vec<u8>, &[QueuedCommit<B>]) -> anyhow::Result<DiskStats> + Send + 'static,
 {
     fn drive(self: Arc<Self>, coalesce_buf: &mut Vec<u8>) {
@@ -312,6 +312,7 @@ where
             s.worker_active = true;
         }
         let mut batch: Vec<QueuedCommit<B>> = Vec::new();
+        let mut batch_meta: Vec<(Instant, u64, bool)> = Vec::new();
         let mut next_delay: Option<Instant> = None;
         loop {
             let (disk_id, max_seq, had_urgent, batch_flushes, batch_aborts) = {
@@ -326,6 +327,7 @@ where
                         // rollback using the saved `blocks` handle (review 858 #5014).
                         let group = s.unflushed_group.remove(&target).expect("key existed");
                         batch.clear();
+                        batch_meta.clear();
                         batch.push(QueuedCommit {
                             disk_id: target,
                             blocks: group.blocks,
@@ -367,8 +369,10 @@ where
                         self.shared.condvar.notify_all();
                         break;
                     }
+                    // Lag is checked before guest admission. Always finish admitted batches,
+                    // including a staged prefix needed by the next page fault (board 17452).
                     let Some((target, mut batch_bytes, max_seq, had_urgent)) =
-                        s.pop_target_batch(&mut batch)
+                        s.pop_target_batch(&mut batch, &mut batch_meta)
                     else {
                         s.worker_active = false;
                         self.shared.condvar.notify_all();
@@ -465,7 +469,108 @@ where
             let flush_elapsed = flush_started.elapsed();
             match res {
                 Ok(res) => {
-                    let res = res.map_err(|err| self.shared.record_failure(disk_id, err));
+                    // Board 17396: if an already-acknowledged self-contained async batch hits a
+                    // transient `ENOSPC` while un-uploaded local segments exist (whose upload will
+                    // free local disk space), urge uploads and re-queue the batch instead of
+                    // dropping acknowledged commits and permanently killing the disk.
+                    if let Err(err) = res {
+                        let retry = {
+                            let mut s =
+                                self.shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+                            let can_retry = !batch_aborts
+                                && !s.closed
+                                && !s.failed_disks.contains(&disk_id)
+                                && !s.unflushed_group.contains_key(&disk_id)
+                                && batch.len() == batch_meta.len()
+                                && disk_commit_errno(&err) == Errno::ENOSPC
+                                && batch.first().is_some_and(|item| item.blocks.can_retry_enospc());
+                            if can_retry {
+                                batch[0].blocks.urge_upload();
+                                s.in_flight = None;
+                                s.in_flight_flushes = false;
+                                s.in_flight_bytes = 0;
+                                s.in_flight_ranges.clear();
+                                s.in_flight_discard_ops.clear();
+                                let mut re_queued = std::collections::VecDeque::with_capacity(
+                                    batch.len() + s.queue.len(),
+                                );
+                                for (item, (enqueued_at, seq, urgent)) in
+                                    batch.drain(..).zip(batch_meta.drain(..))
+                                {
+                                    s.queued_bytes =
+                                        s.queued_bytes.saturating_add(item.bytes.len());
+                                    if urgent {
+                                        s.urgent_queued = s.urgent_queued.saturating_add(1);
+                                    }
+                                    re_queued.push_back((item, enqueued_at, seq, urgent));
+                                }
+                                re_queued.append(&mut s.queue);
+                                s.queue = re_queued;
+                                s.recompute_cached_pending_discards(disk_id);
+                                let at = Instant::now() + DISK_ENOSPC_RETRY_DELAY;
+                                s.delayed_deadline = Some(at);
+                                next_delay = Some(at);
+                                s.worker_active = false;
+                                self.shared.condvar.notify_all();
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if retry {
+                            log::warn!(
+                                "cladefsd: disk {disk_id} hit transient ENOSPC with un-uploaded \
+                                 segments; urging uploads and retrying batch: {err:#}"
+                            );
+                            self.shared.ring_all();
+                            break;
+                        }
+                        let recorded = self.shared.record_failure(disk_id, err);
+                        let mut s =
+                            self.shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+                        s.in_flight = None;
+                        s.in_flight_flushes = false;
+                        s.in_flight_bytes = 0;
+                        s.in_flight_ranges.clear();
+                        s.in_flight_discard_ops.clear();
+                        let mut pool_cap = s.buf_pool_cap;
+                        for item in batch.drain(..) {
+                            recycle_buf_locked(&mut s.buf_pool, &mut pool_cap, item.bytes);
+                        }
+                        batch_meta.clear();
+                        s.buf_pool_cap = pool_cap;
+                        if s.buf_pool_cap > 0 {
+                            s.idle_shrink_at = Some(Instant::now() + self.idle_shrink_delay);
+                        }
+                        s.failed_disks.insert(disk_id);
+                        s.reject_new_enqueues.insert(disk_id);
+                        s.unflushed_group.remove(&disk_id);
+                        s.cached_pending_discards.remove(&disk_id);
+                        let entry = s.outcomes.entry(disk_id).or_default();
+                        if entry.error.is_none() {
+                            entry.error = Some(recorded);
+                        }
+                        let mut kept = std::collections::VecDeque::with_capacity(s.queue.len());
+                        let mut pool_cap = s.buf_pool_cap;
+                        while let Some((item, enqueued_at, seq, urgent)) = s.queue.pop_front() {
+                            if item.disk_id == disk_id {
+                                s.queued_bytes = s.queued_bytes.saturating_sub(item.bytes.len());
+                                if urgent {
+                                    s.urgent_queued = s.urgent_queued.saturating_sub(1);
+                                }
+                                recycle_buf_locked(&mut s.buf_pool, &mut pool_cap, item.bytes);
+                            } else {
+                                kept.push_back((item, enqueued_at, seq, urgent));
+                            }
+                        }
+                        s.buf_pool_cap = pool_cap;
+                        s.queue = kept;
+                        self.shared.condvar.notify_all();
+                        drop(s);
+                        self.shared.ring_all();
+                        continue;
+                    }
+                    let stats = res.expect("Err handled above");
                     let mut s = self.shared.state.lock().unwrap_or_else(PoisonError::into_inner);
                     s.in_flight = None;
                     s.in_flight_flushes = false;
@@ -479,7 +584,6 @@ where
                     // (review 864 #5070).
                     let need_staged_blocks = !batch_aborts
                         && !batch_flushes
-                        && res.is_ok()
                         && !s.failed_disks.contains(&disk_id)
                         && !s.unflushed_group.contains_key(&disk_id);
                     let mut staged_blocks: Option<B> = None;
@@ -490,82 +594,52 @@ where
                             staged_blocks = Some(item.blocks);
                         }
                     }
+                    batch_meta.clear();
                     s.buf_pool_cap = pool_cap;
                     if s.buf_pool_cap > 0 {
                         s.idle_shrink_at = Some(Instant::now() + self.idle_shrink_delay);
                     }
-                    match res {
-                        Ok(stats) => {
-                            if batch_aborts {
-                                s.unflushed_group.remove(&disk_id);
-                                s.recompute_cached_pending_discards(disk_id);
-                            } else if batch_flushes {
-                                s.outcomes.entry(disk_id).or_default().stats.add(&stats);
-                                s.unflushed_group.remove(&disk_id);
-                                let prev = s.flushed_seq.get(&disk_id).copied().unwrap_or(0);
-                                s.flushed_seq.insert(disk_id, prev.max(max_seq));
-                                if had_urgent {
-                                    let has_more =
-                                        s.queue.iter().any(|(c, _, _, _)| c.disk_id == disk_id);
-                                    s.urgent_batchers.entry(disk_id).or_default().observe(
-                                        batch_len,
-                                        has_more,
-                                        flush_elapsed,
-                                    );
-                                }
-                                s.recompute_cached_pending_discards(disk_id);
-                            } else if !s.failed_disks.contains(&disk_id) {
-                                s.outcomes.entry(disk_id).or_default().stats.add(&stats);
-                                let since = s.in_flight_since;
-                                let group = match s.unflushed_group.entry(disk_id) {
-                                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                                    std::collections::hash_map::Entry::Vacant(e) => {
-                                        e.insert(UnflushedGroup {
-                                            since,
-                                            blocks: staged_blocks
-                                                .take()
-                                                .expect("non-empty batch carried blocks"),
-                                            ranges: PendingRanges::default(),
-                                            discards: Vec::new(),
-                                        })
-                                    }
-                                };
-                                group.ranges.append(completed_ranges);
-                                for (discards, slices) in completed_discard_ops {
-                                    if !discards.is_empty() {
-                                        union_ranges_bulk(&mut group.discards, &discards);
-                                    }
-                                    if !group.discards.is_empty() && !slices.is_empty() {
-                                        subtract_ranges_bulk(&mut group.discards, &slices);
-                                    }
-                                }
-                            }
+                    if batch_aborts {
+                        s.unflushed_group.remove(&disk_id);
+                        s.recompute_cached_pending_discards(disk_id);
+                    } else if batch_flushes {
+                        s.outcomes.entry(disk_id).or_default().stats.add(&stats);
+                        s.unflushed_group.remove(&disk_id);
+                        let prev = s.flushed_seq.get(&disk_id).copied().unwrap_or(0);
+                        s.flushed_seq.insert(disk_id, prev.max(max_seq));
+                        if had_urgent {
+                            let has_more = s.queue.iter().any(|(c, _, _, _)| c.disk_id == disk_id);
+                            s.urgent_batchers.entry(disk_id).or_default().observe(
+                                batch_len,
+                                has_more,
+                                flush_elapsed,
+                            );
                         }
-                        Err(err) => {
-                            s.failed_disks.insert(disk_id);
-                            s.reject_new_enqueues.insert(disk_id);
-                            s.unflushed_group.remove(&disk_id);
-                            s.cached_pending_discards.remove(&disk_id);
-                            let entry = s.outcomes.entry(disk_id).or_default();
-                            if entry.error.is_none() {
-                                entry.error = Some(err);
+                        s.recompute_cached_pending_discards(disk_id);
+                    } else if !s.failed_disks.contains(&disk_id) {
+                        s.outcomes.entry(disk_id).or_default().stats.add(&stats);
+                        let since = s.in_flight_since;
+                        let group = match s.unflushed_group.entry(disk_id) {
+                            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                            std::collections::hash_map::Entry::Vacant(e) => {
+                                e.insert(UnflushedGroup {
+                                    since,
+                                    blocks: staged_blocks
+                                        .take()
+                                        .expect("non-empty batch carried blocks"),
+                                    ranges: PendingRanges::default(),
+                                    discards: Vec::new(),
+                                })
                             }
-                            let mut kept = std::collections::VecDeque::with_capacity(s.queue.len());
-                            let mut pool_cap = s.buf_pool_cap;
-                            while let Some((item, enqueued_at, seq, urgent)) = s.queue.pop_front() {
-                                if item.disk_id == disk_id {
-                                    s.queued_bytes =
-                                        s.queued_bytes.saturating_sub(item.bytes.len());
-                                    if urgent {
-                                        s.urgent_queued = s.urgent_queued.saturating_sub(1);
-                                    }
-                                    recycle_buf_locked(&mut s.buf_pool, &mut pool_cap, item.bytes);
-                                } else {
-                                    kept.push_back((item, enqueued_at, seq, urgent));
-                                }
+                        };
+                        group.ranges.append(completed_ranges);
+                        for (discards, slices) in completed_discard_ops {
+                            if !discards.is_empty() {
+                                union_ranges_bulk(&mut group.discards, &discards);
                             }
-                            s.buf_pool_cap = pool_cap;
-                            s.queue = kept;
+                            if !group.discards.is_empty() && !slices.is_empty() {
+                                subtract_ranges_bulk(&mut group.discards, &slices);
+                            }
                         }
                     }
                     drop(staged_blocks);
@@ -649,7 +723,7 @@ impl CommitWorker<CopyTask, CopyOutcome, CellBlocks> {
 }
 
 #[cfg(target_os = "linux")]
-impl<J: Send + 'static, O: Send + 'static, B: Send + 'static> CommitWorker<J, O, B> {
+impl<J: Send + 'static, O: Send + 'static, B: FlushTarget> CommitWorker<J, O, B> {
     pub(super) fn spawn_with_handlers<FC, FF>(run_copy: FC, run_flush: FF) -> Result<Self, String>
     where
         FC: FnMut(&mut Vec<u8>, J) -> (O, Vec<Range<u64>>) + Send + 'static,

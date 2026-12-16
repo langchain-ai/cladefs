@@ -54,9 +54,9 @@ impl Vm {
 
     /// Its userfaultfd, which a VM process filled lazily has.
     #[cfg(target_os = "linux")]
-    pub(super) fn uffd(&self) -> &Uffd {
+    pub(super) fn uffd(&self) -> &dyn Userfaultfd {
         match &self.filling {
-            Filling::Faults(uffd) => uffd,
+            Filling::Faults(uffd) => &**uffd,
             Filling::Eager => unreachable!("a userfaultfd's call for a VM process with none"),
         }
     }
@@ -329,7 +329,7 @@ impl Vm {
     pub(super) fn install(&self, index: usize, offset: u64, len: u64) -> Result<(), String> {
         match &self.filling {
             #[cfg(target_os = "linux")]
-            Filling::Faults(uffd) => self.install_with(uffd, index, offset, len, false),
+            Filling::Faults(uffd) => self.install_with(&**uffd, index, offset, len, false),
             // Already paged in before `send_map` by `page_in_pieces`.
             Filling::Eager => Ok(()),
         }
@@ -364,7 +364,7 @@ impl Vm {
     ) -> Result<(), String> {
         match &self.filling {
             #[cfg(target_os = "linux")]
-            Filling::Faults(uffd) => self.install_with_wp(uffd, index, offset, len, true, wp),
+            Filling::Faults(uffd) => self.install_with_wp(&**uffd, index, offset, len, true, wp),
             // Already paged in before `send_map` by `page_in_pieces`.
             Filling::Eager => Ok(()),
         }
@@ -394,7 +394,7 @@ impl Vm {
         let Filling::Faults(uffd) = &self.filling else {
             return Ok(None);
         };
-        self.install_inner(uffd, index, offset, len, true, true, wp, true)
+        self.install_inner(&**uffd, index, offset, len, true, true, wp, true)
     }
 
     /// Synchronously reads one authoritative backing page at `offset` from region `index`'s
@@ -466,7 +466,7 @@ impl Vm {
         let Filling::Faults(uffd) = &self.filling else {
             return Ok(None);
         };
-        self.install_inner(uffd, index, offset, len, false, true, false, false)
+        self.install_inner(&**uffd, index, offset, len, false, true, false, false)
     }
 
     /// [`Vm::install`] / [`Vm::install_dontwake`] through `uffd`: fast-paths already-present runs
@@ -476,7 +476,7 @@ impl Vm {
     #[cfg(target_os = "linux")]
     pub(super) fn install_with(
         &self,
-        uffd: &Uffd,
+        uffd: &dyn Userfaultfd,
         index: usize,
         offset: u64,
         len: u64,
@@ -488,7 +488,7 @@ impl Vm {
     #[cfg(target_os = "linux")]
     pub(super) fn install_with_wp(
         &self,
-        uffd: &Uffd,
+        uffd: &dyn Userfaultfd,
         index: usize,
         offset: u64,
         len: u64,
@@ -504,7 +504,7 @@ impl Vm {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn install_inner(
         &self,
-        uffd: &Uffd,
+        uffd: &dyn Userfaultfd,
         index: usize,
         offset: u64,
         len: u64,

@@ -6,14 +6,14 @@
 # Killer: cladefsd::tests::hostile::a_tenant_filling_its_disk_leaves_others_committing
 --- a/crates/local_cell/src/footprint.rs
 +++ b/crates/local_cell/src/footprint.rs
-@@ -252,11 +252,7 @@
-         let over =
-             |tally: &Tally, limit: &AtomicU64| tally.charged() > limit.load(Ordering::Relaxed);
-         let full = match &allotment {
+@@ -320,11 +320,7 @@
+             tally.charged().saturating_add(extra) > limit.load(Ordering::Relaxed)
+         };
+         match allotment {
 -            Some(allotment)
 -                if over(&allotment.tally, &allotment.limit)
 -                    || allotment.group().is_some_and(|group| {
--                        group.charged() > group.limit.load(Ordering::Relaxed)
+-                        group.charged().saturating_add(extra) > group.limit.load(Ordering::Relaxed)
 -                    }) =>
 +            Some(allotment) if over(&allotment.tally, &AtomicU64::new(u64::MAX)) =>
              {

@@ -480,9 +480,11 @@ pub struct DiskEntryConfig {
     /// Placement/write policy for this disk (`"read_write"`, `"drain"`, or `"read_only"`).
     #[serde(default)]
     pub placement: PlacementSpec,
-    /// Optional dedicated POSIX WAL directory for this disk (e.g. a separate NVMe partition or
-    /// per-disk PVC). When unset (and `[wal].dir` is unset), this disk's WAL opens at
-    /// `<path>/wal`. Mutually exclusive with `[wal].dir`.
+    /// This directory survives host loss and can be reattached with its cell data.
+    #[serde(default)]
+    pub durable: bool,
+    /// Legacy WAL location. Setting this also opts the disk into durable storage.
+    /// The cell data must live on the durable volume. Mutually exclusive with `[wal].dir`.
     #[serde(default)]
     pub wal_dir: Option<PathBuf>,
 }
@@ -905,18 +907,16 @@ impl FuseConfig {
 
 /// `[wal]` section: POSIX write-ahead log (`Fsync::Wal` and `Fsync::Ordered`, boards 16717, 16996).
 ///
-/// By default (`dir` unset), `cladefsd` opens one independent `PosixWal` per managed disk at
-/// `<disk.path>/wal` (or `[[disks]].wal_dir` when set), giving each JBOD disk its own writer,
-/// segment ring, and persistent RFC 9562 UUIDv7 (`wal_id`) with zero cross-disk SPOF. Set `dir`
-/// only when all managed disks should share a single dedicated WAL volume (e.g. a single
-/// Kubernetes StatefulSet PVC / EBS / Hyperdisk mount).
+/// A durable disk holds its cell directories and persistent UUIDv7 in the same
+/// volume. Without an explicit durability declaration, only Ordered is available.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WalConfig {
-    /// Optional single shared directory holding `wal.sb`, `wal.lock`, and segment files
-    /// (`seg-*.wal`) for all managed disks. Mutually exclusive with `[[disks]].wal_dir`. When
-    /// unset, each managed disk opens its own independent WAL at `<disk.path>/wal` (or
-    /// `[[disks]].wal_dir`).
+    /// Cluster-specific 32-byte authentication key for permanent WAL loss declarations.
+    #[serde(default)]
+    pub loss_key_file: Option<PathBuf>,
+    /// Shared durable volume containing all managed disks. Mutually exclusive
+    /// with `[[disks]].wal_dir`. All cell directories must reside on this volume.
     #[serde(default)]
     pub dir: Option<PathBuf>,
     /// Pre-extended segment file size (4 KiB multiple, `64 KiB..=1 GiB`; default `64 MiB`).

@@ -51,8 +51,8 @@ pub(crate) mod stream;
 /// part from object storage in 30 to 100 ms, pages in hundreds of MiB a second for it.
 pub(super) const PAGE_INS: usize = 64;
 
-/// cladefs: how long a commit only ordered (`COMMIT` without `COMMIT_UPLOADED`) waits at most to be
-/// made local: the host's lag, which doc-2's requirement 11 bounds.
+/// Target interval between the starts of background flushes. The Local lag
+/// measured for doc-12 includes the time it takes to sync each batch.
 pub(crate) const FLUSH_EVERY: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// Serves the VM processes that connect to `listener` on `daemon`, for as long as it listens
@@ -4821,20 +4821,27 @@ pub(crate) async fn flush_behind_with<W: FlushWait>(
     mut waiter: W,
 ) {
     let mut wait = FLUSH_EVERY;
+    let mut started = tokio::time::Instant::now();
     loop {
         // Idle, nothing to make local: asleep until a commit is ordered, with no timer, as a host
         // holds thousands of cells most of which commit now and then (board 16889). Listened for
         // before the look, so that none ordered after it is missed.
-        if wait == FLUSH_EVERY {
+        let remaining = if wait == FLUSH_EVERY {
             let ordered = open_cell.listen_ordered();
             if !open_cell.flush_pending() && !waiter.ordered(ordered, &mut stopped).await {
                 break;
             }
-        }
-        // Then a turn's wait, gathering the commits ordered meanwhile, as before.
-        if !waiter.wait(wait, &mut stopped).await {
+            // Charge the previous sync and any idle time to this turn. A fresh 50 ms
+            // wait on every wake makes even a lone commit miss the Local target (board 18025).
+            wait.saturating_sub(started.elapsed())
+        } else {
+            // Retry backoff starts when the failed flush returns.
+            wait
+        };
+        if !waiter.wait(remaining, &mut stopped).await {
             break;
         }
+        started = tokio::time::Instant::now();
         match flush_turn(&daemon, &open_cell).await {
             FlushOutcome::Ok => wait = FLUSH_EVERY,
             FlushOutcome::Transient => wait = (wait * 2).min(FLUSH_BACKOFF_MAX),
@@ -4843,7 +4850,7 @@ pub(crate) async fn flush_behind_with<W: FlushWait>(
     }
 }
 
-/// cladefs: makes `open_cell`'s commits durable within [`FLUSH_EVERY`] of being ordered, until
+/// cladefs: starts a flush of `open_cell`'s pending commits every [`FLUSH_EVERY`], until
 /// `stopped` says to stop: on the daemon's runtime, [`FLUSHES`] cells' flushes at once
 /// ([`FLUSH_TURNS`]), each holding its thread only for its syncs (board 2944). Looking at every
 /// turn, every cell open took a blocking thread at every turn, which hundreds of cells, their turns

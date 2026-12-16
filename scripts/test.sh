@@ -134,8 +134,17 @@ if part unit; then
         tag_filters+=",-fuse"
         unit_bazel_args+=(--test_env=CLADEFS_SKIP_FUSE=1)
     fi
-    (cd "$root" && bazel test --keep_going "--test_tag_filters=$tag_filters" \
-        ${unit_bazel_args[@]+"${unit_bazel_args[@]}"} -- "${unit_targets[@]}")
+    (
+        cd "$root"
+        selection=("--test_tag_filters=$tag_filters" -- "${unit_targets[@]}")
+        if [[ ${HOTBED_CI:-} == true ]]; then
+            # Keep rustc and linking out of the per-case deadline, including
+            # on cold workers. Build only the tests this job will run.
+            bazel build --keep_going --build_tests_only "${unit_bazel_args[@]}" "${selection[@]}"
+            unit_bazel_args+=(--config=hotbed-unit)
+        fi
+        bazel test --keep_going "${unit_bazel_args[@]}" "${selection[@]}"
+    )
 fi
 if part sim; then
     source "$root/scripts/lib/bazel-test.sh"

@@ -97,6 +97,7 @@ fn daemon_logging(
         cache_cap: None,
         dirty_budget: None,
         placement: cladefs::config::PlacementSpec::ReadWrite,
+        durable: false,
         wal_dir: None,
     });
     cfg.peers.address = Some(peers[0].clone());

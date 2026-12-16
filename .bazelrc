@@ -25,6 +25,10 @@ common --http_timeout_scaling=2.0
 common --repo_env=CARGO_BAZEL_ISOLATED=false
 common --repo_env=CARGO_BAZEL_TIMEOUT=1800
 
+# Each isolated Rust shard runs up to four cases at once. Bound the number
+# of simultaneous shards independently of the VM's compile budget (board 18455).
+test:hotbed-unit --local_test_jobs=4
+
 # Stamp git commit into STABLE_CLADEFS_BUILD_COMMIT when --stamp is enabled.
 build --workspace_status_command=scripts/bazel-status.sh
 

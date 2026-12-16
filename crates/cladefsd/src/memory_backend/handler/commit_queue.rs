@@ -1133,6 +1133,7 @@ impl Vm {
         let reply_bell = Arc::new(Bell::new().map_err(|err| format!("VQ reply bell: {err}"))?);
         let slow_reply_bell =
             Arc::new(Bell::new().map_err(|err| format!("VQ slow reply bell: {err}"))?);
+        let lag_bell = Arc::new(Bell::new().map_err(|err| format!("VQ lag bell: {err}"))?);
         let (ctrl_tx, ctrl_rx) = mpsc::channel();
         let bound_disk_id = initial_state.as_ref().map(|s| s.disk_id);
         let mut initial_reclaim_protected = self
@@ -1181,6 +1182,7 @@ impl Vm {
             ctrl_bell: ctrl_bell.clone(),
             reply_bell: reply_bell.clone(),
             slow_reply_bell,
+            lag_bell,
             vm_bell: self.bell.clone(),
             vq_slow_tx: self.vq_slow_tx.clone(),
             fast_path: fast_path.clone(),

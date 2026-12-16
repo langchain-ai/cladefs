@@ -163,10 +163,16 @@ pub struct State {
     ratchet: Arc<formats::Ratchet>,
     /// cladefs: shared per-host concurrency limiter across all routed buckets' mirror copies
     /// (board 15097, review 318 #1840).
+    loss_key: Arc<std::sync::OnceLock<extent_keys::Secret>>,
     mirror_limiter: bucket_cell::mirror::MirrorLimiter,
 }
 
 impl State {
+    /// All URLs opened by this host use the same operator configuration.
+    pub fn routed(&self, bucket: RoutedBucket) -> RoutedBucket {
+        bucket.with_mirror_limiter(self.mirror_limiter.clone()).with_loss_key(self.loss_key.clone())
+    }
+
     pub fn new(ratchet: Arc<formats::Ratchet>) -> Self {
         Self {
             buckets: Mutex::new(BucketsState::default()),
@@ -174,6 +180,7 @@ impl State {
             registered: std::sync::OnceLock::new(),
             versions_made: Mutex::new(BTreeMap::new()),
             ratchet,
+            loss_key: Default::default(),
             mirror_limiter: bucket_cell::mirror::MirrorLimiter::default(),
         }
     }
@@ -372,7 +379,7 @@ async fn bucket_loaded_in(
         }
         bucket = bucket.with_ratchet(state.ratchet.clone());
     }
-    let routed = Arc::new(bucket.routed(resolve).with_mirror_limiter(state.mirror_limiter.clone()));
+    let routed = Arc::new(state.routed(bucket.routed(resolve)));
     guard.buckets.insert(url.to_owned(), routed.clone());
     guard.gates_loaded.insert(url.to_owned());
     Ok(routed)
@@ -405,8 +412,7 @@ fn bucket_opened_in(
         if state.home_bucket().or_else(host_bucket_url).as_deref() == Some(url) {
             bucket = bucket.with_ratchet(state.ratchet.clone());
         }
-        let routed =
-            Arc::new(bucket.routed(resolve).with_mirror_limiter(state.mirror_limiter.clone()));
+        let routed = Arc::new(state.routed(bucket.routed(resolve)));
         let mut guard = state.buckets.lock().unwrap();
         Ok(guard.buckets.entry(url.to_owned()).or_insert(routed).clone())
     }
@@ -428,7 +434,7 @@ pub fn open_home_bucket_handle_on(
     let resolve = state.registered();
     let bucket =
         resolve.open_url(url).map_err(anyhow::Error::msg)?.with_ratchet(state.ratchet.clone());
-    Ok(Arc::new(bucket.routed(resolve).with_mirror_limiter(state.mirror_limiter.clone())))
+    Ok(Arc::new(state.routed(bucket.routed(resolve))))
 }
 
 /// cladefs: installs an already-validated home bucket handle `bucket` and its `gates` into
@@ -1290,7 +1296,26 @@ async fn learn_taken(
             .map(drop)
     };
     let read = bucket_cell::head::read_unless(bucket, cell, takeable);
-    let read = crate::caller::until_gone(read).await.ok_or(Failure::Cancelled)??;
+    let mut read = crate::caller::until_gone(read).await.ok_or(Failure::Cancelled)??;
+    if let Err(bucket_cell::Error::WalHeld { wal: held, .. }) = read.head() {
+        use bucket_cell::Bucket as _;
+        if crate::caller::until_gone(bucket.wal_lost(held)).await.ok_or(Failure::Cancelled)?? {
+            // A refusal has no joined state. Re-read, allowing only this UUID.
+            let retry = bucket_cell::head::read_unless(bucket, cell, |head| {
+                bucket_cell::head::check_takeable_for(
+                    cell,
+                    head,
+                    token,
+                    kind,
+                    false,
+                    wal,
+                    head.wal == Some(held),
+                )
+                .map(drop)
+            });
+            read = crate::caller::until_gone(retry).await.ok_or(Failure::Cancelled)??;
+        }
+    }
     Ok(read.head()?.is_some().then_some(read))
 }
 

@@ -418,6 +418,30 @@ pub fn bucket_registry(url: &str) -> Result<Option<Registry>, crate::Error> {
     on_buckets(bucket_cell::identity::registry(&*bucket))
 }
 
+/// Authorize abandoning the unuploaded tail of all cells naming this volume.
+#[cfg(not(madsim))]
+pub fn declare_wal_lost(
+    url: &str,
+    path: &std::path::Path,
+    id: [u8; 16],
+    reason: &str,
+) -> Result<(), crate::Error> {
+    let bucket = crate::host_cell::bucket(url).map_err(crate::Error::new)?;
+    let key = bucket_cell::wal_loss::load_key(path).map_err(crate::Error::new)?;
+    on_buckets(async {
+        let root = bucket.own();
+        if bucket_cell::identity::get(&*root)
+            .await?
+            .is_none_or(|identity| identity.number != bucket_cell::identity::ROOT)
+        {
+            return Err(bucket_cell::Error::Corrupt(
+                "declare-wal-lost requires the formatted root bucket URL".into(),
+            ));
+        }
+        bucket_cell::wal_loss::declare(&*root, &key, id, reason).await
+    })
+}
+
 /// cladefs: the metadata of the bucket at `url`, its storage-version ratchet's gates and the
 /// storage versions it holds objects of, if any (`cladefsctl formats`, doc-28, board 17383).
 #[cfg(not(madsim))]

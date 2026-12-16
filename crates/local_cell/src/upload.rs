@@ -460,7 +460,7 @@ pub enum Failure {
     Cancelled,
     /// A cell configured for `Fsync::Wal` was opened on a host without `[wal].dir` configured
     /// (board 16717).
-    #[error("cell requires POSIX WAL (Fsync::Wal) but [wal].dir is not configured on this host")]
+    #[error("cell requires a durable managed directory for Fsync::Wal")]
     WalUnavailable,
     /// This host's own: its files, a runtime, the uploader gone, as the error says.
     #[error("{0:#}")]
@@ -2203,6 +2203,20 @@ impl<D: Dir> Uploader<D> {
             },
             wal: self.wal_id(),
         })
+    }
+
+    /// Non-blocking check for whether the cell is currently within its upload lag bound and free
+    /// of local-disk-pressure backlog for `epoch` (returns `Err` immediately on terminal uploader
+    /// failure, `Ok(true)` if no wait is needed, `Ok(false)` if the caller should await
+    /// [`Uploader::lag`]). Does not increment the stall counter.
+    pub fn is_within_lag(&self, epoch: u64) -> Result<bool, Failure> {
+        let target = epoch.saturating_sub(self.shared.options.max_lag);
+        let progress = self.shared.progress();
+        match self.shared.reached(&progress, target, Awaited::Lag) {
+            Some(Ok(())) => Ok(true),
+            Some(Err(err)) => Err(err),
+            None => Ok(false),
+        }
     }
 
     /// cladefs: returns once the lag is within its bounds, as [`Uploader::lag`] does: a future,
@@ -4638,7 +4652,8 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 recovering.kind(),
                 false,
                 self.explicit_wal_id(),
-                self.options.force_drop_wal,
+                self.options.force_drop_wal
+                    || head::lost_attachment(&**bucket, &found, self.explicit_wal_id()).await?,
             )?;
             if let Some(required_wal) = self.options.require_wal
                 && found.wal != Some(required_wal)
@@ -5016,6 +5031,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 if bucket_cell::buggify!(0.2) {
                     bucket_cell::buggify::hold(Duration::from_secs(2)).await;
                 }
+                // The same, for a native test: a ForkCell failing on a loaded host, its child
+                // still unborn as it is deleted (board 17917).
+                fail::fail_point!("upload::making_fork");
                 let planned_token = token.load(std::sync::atomic::Ordering::Acquire);
                 let head = Head { token: planned_token, ..head };
                 let parents = keys::Parents::Held(&sealing);

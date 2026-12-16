@@ -38,6 +38,10 @@ esac
     "make": """\
 src=$2
 echo "$@" >> "$FAKE/make"
+if [[ ${@: -1} == olddefconfig && -n $DROP_OPTION ]]; then
+    sed "/^CONFIG_$DROP_OPTION=/d" "$src/.config" > "$src/resolved"
+    mv "$src/resolved" "$src/.config"
+fi
 if [[ ${@: -1} == vmlinux ]]; then
     : > "$src/vmlinux"
 fi
@@ -88,6 +92,15 @@ class GuestKernelBuild(unittest.TestCase):
             (0, f"{self.work / 'out' / 'x86_64' / 'vmlinux'}\n", ""),
         )
         self.assertTrue(self.built())
+
+    def test_refuses_a_kernel_that_loses_podman_networking(self):
+        # A base change can make olddefconfig discard an overlay option.
+        for option in ["NF_TABLES_INET", "NFT_MASQ", "NFT_FIB_INET"]:
+            with self.subTest(option=option):
+                status, _, errors = self.build(env={"DROP_OPTION": option})
+                self.assertNotEqual(status, 0)
+                self.assertIn(f"CONFIG_{option}=y", errors)
+                self.assertFalse(self.built())
 
     def test_the_kernel_is_built_with_the_commit_the_tree_is_of(self):
         self.build(env={"CLADEFS_BUILD_COMMIT": "0123abcd-dirty"})

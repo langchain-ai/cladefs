@@ -105,6 +105,7 @@ async fn boot_host(
         cache_cap: None,
         dirty_budget: None,
         placement: PlacementSpec::ReadWrite,
+        durable: true,
         wal_dir: None,
     });
     cfg.disk.part_cache = features.part_cache || features.peers;

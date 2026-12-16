@@ -20,6 +20,8 @@ mod test_dax_disk;
 use test_dax_disk::TestDaxDisk;
 mod test_dax_dirty_tracking;
 use test_dax_dirty_tracking::{DirtyTrackFs, TestDaxDirtyTracking};
+mod test_dax_disk_cow;
+use test_dax_disk_cow::TestDaxDiskCow;
 mod test_dax_disk_fsx;
 use test_dax_disk_fsx::TestDaxDiskFsx;
 mod test_dax_disk_go_link;
@@ -233,6 +235,7 @@ pub fn test_cases() -> Vec<TestCase> {
         TestCase::new("dax-disk-sparse-10t", &[Tag::Manual], Box::new(TestDaxDisk::LargeSparse)),
         TestCase::new("dax-disk-xfs-10t", &[Tag::Manual], Box::new(TestDaxDisk::LargeXfs)),
         TestCase::new("dax-disk-xfs-go-link-repro", &[Tag::E2e], Box::new(TestDaxDiskGoLinkRepro)),
+        TestCase::new("dax-disk-xfs-cow", &[Tag::E2e, Tag::Nightly], Box::new(TestDaxDiskCow)),
         TestCase::new(
             "dax-disk-profile-16g",
             &[Tag::Manual],

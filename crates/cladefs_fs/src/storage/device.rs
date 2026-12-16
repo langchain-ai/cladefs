@@ -29,6 +29,7 @@
 use super::collect::Collecting;
 use anyhow::{Context as _, Error, ensure};
 use async_trait::async_trait;
+use cladefs_core::open_cell::UploadLag;
 use cladefs_core::{Commit, Errno, OpenCell, VolatileSlice, VolatileSliceMut};
 use extent_device::buffer::{BufferFuture, BufferRef, MutableBufferRef, TransferBudget};
 use extent_device::{
@@ -41,6 +42,7 @@ const TRANSFER_BUDGET: usize = 32 << 20;
 
 /// An open cell, as a device. See the module docs.
 pub struct OpenCellDevice {
+    lag: UploadLag,
     cell: Arc<OpenCell>,
     /// The collector of the image's own bucket in this process, if it keeps its cell in one.
     collecting: Option<Arc<Collecting>>,
@@ -73,6 +75,12 @@ impl OpenCellDevice {
         Self::new_with_cache(cell, collecting, true)
     }
 
+    /// ServeMemory checks lag at the guest request boundary. Its admitted writes must
+    /// finish even if they cross the bound while holding the image lock.
+    pub fn for_guest_disk(cell: Arc<OpenCell>) -> Result<Self, Error> {
+        Ok(Self { lag: UploadLag::OnGuestAdmission, ..Self::new_cached(cell, None)? })
+    }
+
     fn new_with_cache(
         cell: Arc<OpenCell>,
         collecting: Option<Arc<Collecting>>,
@@ -82,7 +90,15 @@ impl OpenCellDevice {
         let capacity = cell.info().map_err(Error::new).context("the cell's capacity")?.capacity;
         let allocator = TransferBudget::new(block_size as usize, TRANSFER_BUDGET);
         let block_count = capacity / block_size as u64;
-        Ok(Self { cell, collecting, allocator, block_count, cached, holder: None })
+        Ok(Self {
+            cell,
+            collecting,
+            allocator,
+            block_count,
+            cached,
+            holder: None,
+            lag: UploadLag::OnCommit,
+        })
     }
 
     /// cladefs: `cell` as a device, which `holder` holds open and closes once let go: kept as long
@@ -112,8 +128,12 @@ impl OpenCellDevice {
         commit: Commit,
     ) -> Result<(), Error> {
         let (cell, root) = (self.cell.clone(), root.map(<[u8]>::to_vec));
+        let lag = self.lag;
         let committing = async move {
             match (commit, capacity) {
+                (Commit::Ordered, _) if lag == UploadLag::OnGuestAdmission => {
+                    cell.commit_admitted_disk(root.as_deref(), capacity).await
+                }
                 (Commit::Uploaded, None) => cell.commit(root.as_deref()).await,
                 (Commit::Ordered, None) => cell.commit_ordered(root.as_deref()).await,
                 (_, Some(cap)) => cell.commit_ordered_with_capacity(root.as_deref(), cap).await,
@@ -241,6 +261,7 @@ impl Device for OpenCellDevice {
                 write_opts.root,
                 write_opts.capacity,
                 on_durable.take(),
+                self.lag,
             );
             #[cfg(not(madsim))]
             let res = if tokio::runtime::Handle::try_current().is_ok() {

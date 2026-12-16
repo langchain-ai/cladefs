@@ -469,9 +469,22 @@ moving a snapshot, pause and capture the VM, then sync each persistent cell as d
 
 ### Durable volume (`WalVolume`) placement and recovery
 
-By default (`[wal].dir` unset), `cladefsd` opens **one independent durable volume (`WalVolume`) per
-healthy managed disk** at `<disk.path>` (`volume.sb` + `volume.lock`). Every managed disk stores
-un-uploaded `Fsync::Ordered` and `Fsync::Wal` commits directly inside `<disk.path>/cells/`,
+Declare a managed directory durable only if its contents survive host loss and can be
+reattached. Set `durable = true` on each such `[[disks]]` entry **before upgrading**
+hosts that already have WAL cells. An explicit legacy `wal_dir` also declares that disk
+durable, and a shared `[wal].dir` declares all disks on that volume durable. A directory
+without any of these settings accepts only Ordered cells, even if it contains an old
+`volume.sb`. WAL cells on it cannot reopen until the configuration is corrected. A disk with a
+legacy `wal/wal.sb` requires recovery on durable storage before it can serve even
+Ordered cells. Never remove the old ring to bypass that check.
+
+The caller still chooses the cell's level. New WAL cells and forks require a writable
+durable disk with spare space. Without a durable volume the daemon returns `ENOTSUP`.
+When the durable disks are full or draining it returns `ENOSPC`, even with spare scratch
+space. Ordered cells can use either kind. Cache directories never confer durability.
+
+By default each eligible disk has its own volume identity (`volume.sb` + `volume.lock`).
+Managed disks store unuploaded commits directly inside `<disk.path>/cells/`,
 eliminating the legacy host-shared POSIX WAL ring buffer, preserving per-disk JBOD fault isolation,
 and enabling pre-upload extent coalescing and v21 whole-part local hole-punching during object
 storage outages. Optional ephemeral NVMe read caches can be placed off the durable PVC/EBS volume
@@ -485,6 +498,7 @@ each durable EBS/PVC volume at `[[disks]].path`:
 ```toml
 [[disks]]
 id = "ebs0"
+durable = true
 path = "/var/lib/cladefsd/ebs0"   # durable EBS/PVC mount holding volume.sb, volume.lock, and cells/
 cap = "200GiB"                    # optional per-disk capacity cap enforced by the disk governor
 headroom = "16GiB"                # free-space headroom reserved by the disk governor
@@ -541,6 +555,31 @@ part_cache_dirs = ["/mnt/nvme0/part-cache"] # optional local NVMe part-cache off
   or the PVC reattaches to a replacement node, `cladefsd`'s startup scanner discovers un-uploaded
   cells in O(cells) under `<disk>/cells/`, resumes background coalesced uploads to cold storage,
   clears `<C>head.wal = None`, and lets foreground VM opens adopt any draining cell in place.
+#### Permanent loss of a WAL volume
+
+**Irreversible across all tenants.** Fence the old instance and prevent its volume,
+snapshots and clones from ever being mounted by a writer again. Confirm the UUID against
+the volume inventory. A declaration cannot stop a running writer. Upgrade every host
+before declaring loss. Older builds ignore declarations and must stay fenced.
+
+Provision a dedicated random 32-byte binary key per cluster. Set `[wal].loss_key_file`
+to its protected path on every daemon and on the operator machine. Keep this key for
+the lifetime of the declarations. Never reuse a KMS key. Restrict writes and deletes
+under `lost-wal-volumes/` to the recovery operator and exclude it from lifecycle expiry.
+
+```sh
+cladefsctl --config /etc/cladefs.toml declare-wal-lost "$ROOT_BUCKET_URL" "$WAL_UUID" "PVC destroyed"
+```
+
+The command creates one authenticated object at `lost-wal-volumes/<uuid>` in the
+formatted root bucket. Its first timestamp and optional reason (up to 512 bytes)
+survive retries. No cell scan is needed. A host refuses to start with a declared-lost
+WAL volume. When another host takes an affected cell, the daemon warns, clears
+the matching attachment in the conditional head write and recovers the uploaded
+state. All later local-only commits may be lost. Placement tokens, storage gates
+and WAL eligibility still apply. An unreadable or unauthenticated declaration
+never authorizes takeover. This does not change the storage ratchet.
+
 - **Disaster recovery (`--force-drop-wal`):** if a durable volume is permanently destroyed before
   its tail uploaded, check the reported WAL ID against `cladefsd_wal_info` and the volume
   inventory. Only after confirming the loss, take the cell on another host with a higher fencing

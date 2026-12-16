@@ -2056,20 +2056,7 @@ pub async fn taking_cancellable(
     taking: head::Taking,
     mut cancel: Option<BoxFuture<'static, ()>>,
 ) -> Result<Option<(head::Held, CellKeys)>, Error> {
-    async fn race<T>(
-        cancel: &mut Option<BoxFuture<'static, ()>>,
-        fut: impl std::future::Future<Output = T>,
-    ) -> Option<T> {
-        let Some(signal) = cancel.as_mut() else {
-            return Some(fut.await);
-        };
-        let mut fut = std::pin::pin!(fut);
-        match futures::future::select(signal.as_mut(), fut.as_mut()).await {
-            futures::future::Either::Left(((), _)) => None,
-            futures::future::Either::Right((value, _)) => Some(value),
-        }
-    }
-
+    use crate::head::race;
     loop {
         let basis = read.head()?.ok_or(Error::NoCell)?;
         let kek = match basis.keks.is_empty() {
@@ -2091,8 +2078,9 @@ pub async fn taking_cancellable(
             return Ok(None);
         }
         let taking = head::Taking { keys: given, ..taking.clone() };
-        match head::take(bucket, cell, read, &taking).await {
-            Ok(held) => {
+        match head::take_cancellable(bucket, cell, read, &taking, &mut cancel).await {
+            Ok(None) => return Ok(None),
+            Ok(Some(held)) => {
                 let keys = kept(kms, cell, &held.head, kek);
                 if let Some(secret) = held_kek {
                     keys.hold(secret);

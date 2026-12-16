@@ -43,8 +43,9 @@ fn noise(len: usize) -> Vec<u8> {
         .collect()
 }
 
-/// Writes a database on a new image, closes it, opens it again and checks it, its VFSs named after
-/// `name`: returns the files of the image holding the data of a row of [`noise`] in the clear.
+/// Writes a database on a new image, closes it, opens it again, checks it and closes it, its VFSs
+/// named after `name`: returns the files of the image holding the data of a row of [`noise`] in
+/// the clear.
 async fn survives_closing(name: &str) -> Vec<String> {
     // Under the build's temporary directory, where direct I/O works, as cladefs's image tests have.
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
@@ -52,16 +53,8 @@ async fn survives_closing(name: &str) -> Vec<String> {
     let marker = noise(4096);
     let (write, read) =
         (format!("cladefs-image-write-{name}"), format!("cladefs-image-read-{name}"));
-    {
-        let database = Database::open(
-            Storage::create_sqlite(&path, 256 << 20).await.unwrap().into_device(),
-            Options::default(),
-        )
-        .unwrap();
-        let registration = register(&write, database.clone()).unwrap();
-        let connection =
-            Connection::open_with_flags_and_vfs("app.db", OpenFlags::default(), write.as_str())
-                .unwrap();
+    let storage = Storage::create_sqlite(&path, 256 << 20).await.unwrap();
+    on_image(storage, &write, |connection| {
         connection.execute_batch("CREATE TABLE t (k INTEGER PRIMARY KEY, v BLOB)").unwrap();
         for round in 0..10i64 {
             let transaction = connection.unchecked_transaction().unwrap();
@@ -76,34 +69,40 @@ async fn survives_closing(name: &str) -> Vec<String> {
             transaction.commit().unwrap();
         }
         connection.execute("INSERT INTO t VALUES (?1, ?2)", params![1000, marker]).unwrap();
-        drop(connection);
-        drop(registration);
-        database.close().unwrap();
-    }
+    });
 
-    let database =
-        Database::open(Storage::open(&path).await.unwrap().into_device(), Options::default())
+    on_image(Storage::open(&path).await.unwrap(), &read, |connection| {
+        let check: String =
+            connection.query_row("PRAGMA integrity_check", [], |row| row.get(0)).unwrap();
+        assert_eq!(check, "ok");
+        let (count, sum): (i64, i64) = connection
+            .query_row(
+                "SELECT count(*), sum(unicode(substr(v, 1, 1))) FROM t WHERE k < 1000",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
             .unwrap();
-    let registration = register(&read, database.clone()).unwrap();
+        assert_eq!((count, sum), (300, 300 * 9));
+        let read_marker: Vec<u8> =
+            connection.query_row("SELECT v FROM t WHERE k = 1000", [], |row| row.get(0)).unwrap();
+        assert!(read_marker == marker, "the row of noise reads back otherwise");
+    });
+
+    cladefs::testing::files_holding(dir.path(), &[&marker[..64]])
+}
+
+/// Opens the database on the image `storage` as the VFS `vfs`, runs `work` on a connection to it,
+/// and closes it. Every handle on the database is dropped by the time it returns, its image's open
+/// cell with them, which closes it: its uploads done and the local files they made redundant let
+/// go, so that nothing works on under the image as [`cladefs::testing::files_holding`] reads it.
+/// `Database::close` alone waits for the uploads, not for that (board 17200).
+fn on_image(storage: Storage, vfs: &str, work: impl FnOnce(&Connection)) {
+    let database = Database::open(storage.into_device(), Options::default()).unwrap();
+    let registration = register(vfs, database.clone()).unwrap();
     let connection =
-        Connection::open_with_flags_and_vfs("app.db", OpenFlags::default(), read.as_str()).unwrap();
-    let check: String =
-        connection.query_row("PRAGMA integrity_check", [], |row| row.get(0)).unwrap();
-    assert_eq!(check, "ok");
-    let (count, sum): (i64, i64) = connection
-        .query_row(
-            "SELECT count(*), sum(unicode(substr(v, 1, 1))) FROM t WHERE k < 1000",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .unwrap();
-    assert_eq!((count, sum), (300, 300 * 9));
-    let read_marker: Vec<u8> =
-        connection.query_row("SELECT v FROM t WHERE k = 1000", [], |row| row.get(0)).unwrap();
-    assert!(read_marker == marker, "the row of noise reads back otherwise");
+        Connection::open_with_flags_and_vfs("app.db", OpenFlags::default(), vfs).unwrap();
+    work(&connection);
     drop(connection);
     drop(registration);
     database.close().unwrap();
-
-    cladefs::testing::files_holding(dir.path(), &[&marker[..64]])
 }
