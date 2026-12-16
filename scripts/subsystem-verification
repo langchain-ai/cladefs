@@ -233,6 +233,8 @@ madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_
   posix_wal/mod.rs raw.rs relocations.rs seals.rs segments.rs shared.rs sim/mod.rs sim/world.rs
   state.rs sync.rs takings.rs timings.rs untrusted.rs upload.rs upload/encrypted.rs
   upload/shuttle_tests.rs uploads.rs wal.rs wal_volume.rs written.rs
+madsim //crates/cladefs:madsim_test cladefs/tests/madsim/wal.rs wal_upgrade_checks_retained_commits_against_the_bucket
+  wal_volume/legacy.rs
 
 crate machine_net production
 fuzz //crates/machine_net:machine_net_test machine_net/src/fuzz.rs harness_survives_mutated_and_random_inputs

@@ -225,7 +225,8 @@ fn main() -> anyhow::Result<()> {
     // before the signals that drain it are blocked.
     let daemon = libcladefs::Daemon::new()?;
     let drain = cladefs::cladefsd::drain::bound_from(cfg.daemon.drain_secs);
-    drain_on_signals(signals, daemon.clone(), drain)
+    let stopping = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    drain_on_signals(signals, daemon.clone(), drain, stopping.clone())
         .context("handling SIGTERM, SIGINT and SIGHUP")?;
     // Start OTLP tracing if configured (TASK-258, TASK-707). Its exporter threads start after the
     // signals that drain it are blocked, as every thread but the drain's.
@@ -236,7 +237,16 @@ fn main() -> anyhow::Result<()> {
     }
     // cladefs: its boot run on the daemon's runtime, which raises the limit of open files first
     // (libcladefs).
-    futures::executor::block_on(daemon.boot(libcladefs::Config::from_config(cfg)))?;
+    let boot = futures::executor::block_on(daemon.boot(libcladefs::Config::from_config(cfg)));
+    // A signal can interrupt boot while it holds volume locks. Once one came, the signal thread
+    // owns the exit, whose status is its drain's: boot's error, an interruption or a refusal of
+    // its own, is only logged, never returned past a drain still releasing those locks.
+    match boot {
+        Err(error) if stopping.load(std::sync::atomic::Ordering::Acquire) => {
+            log::error!("cladefsd: boot ended while draining: {error:#}");
+        }
+        boot => boot?,
+    }
     // Serving stops only as the daemon drains, whose thread exits the process once it has
     // (`drain_on_signals`): not here, its cells still closing.
     loop {
@@ -403,7 +413,8 @@ fn doctor(args: &[String]) -> anyhow::Result<()> {
 }
 
 /// Drains `daemon` on SIGTERM, as an orchestrator stops it, within `bound`, and exits
-/// (`cladefs::cladefsd::drain`, TASK-141.4): 0 once it drained, 1 past its bound; cladefs: its last
+/// (`cladefs::cladefsd::drain`, TASK-141.4): 0 once it drained, 1 past its bound, a boot
+/// it interrupted or that failed meanwhile logged by `main` (board 17689); cladefs: its last
 /// spans exported within the bound too, as much as it leaves (board 8569). cladefs: on
 /// SIGINT and SIGHUP too, whose default action ended it at once, a crash for every cell (board
 /// 8567). They are blocked in every thread but one, made here first, which waits for them
@@ -413,6 +424,7 @@ fn drain_on_signals(
     signals: cladefs::signals::Signals,
     daemon: libcladefs::Daemon,
     bound: std::time::Duration,
+    stopping: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> std::io::Result<()> {
     cladefs::signals::spawn_taking_no_signals("cladefsd signal", move || {
         // cladefs: its panic, as its drain's, aborts the daemon, which could drain no more
@@ -431,6 +443,7 @@ fn drain_on_signals(
                 std::process::abort();
             }
         };
+        stopping.store(true, std::sync::atomic::Ordering::Release);
         let name = match signal {
             libc::SIGINT => "SIGINT",
             libc::SIGHUP => "SIGHUP",

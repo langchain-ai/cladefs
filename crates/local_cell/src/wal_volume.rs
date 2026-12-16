@@ -15,10 +15,14 @@
 //! - Discovers cells with un-uploaded durable commits in O(cells) by enumerating `<disk>/cells/`
 //!   instead of scanning a multi-GiB WAL ring.
 
+mod legacy;
+
 use crate::layout::{CellFile, DESCRIPTION, LOGS, OPEN_SEGMENTS, SEGMENTS, format_for_storage};
-use anyhow::{Context as _, Error, bail, ensure};
+use anyhow::{Context as _, Error, ensure};
 use bucket_cell::Bucket;
+use bucket_cell::keys::CachingKms;
 use bucket_cell::layout::{CellId, format_wal_uuid, new_wal_uuid_v7};
+use bucket_cell::routed::RoutedBucket;
 use bucket_cell::writer::Writer;
 use event_listener::Event;
 use host_fs::aio;
@@ -167,190 +171,6 @@ async fn acquire_exclusive_lock(lock_path: &Path, label: &Path) -> Result<aio::F
     })
 }
 
-/// Scans legacy `seg-*.wal` files in `legacy_dir` before upgrading `wal.sb` -> `volume.sb` so an
-/// upgrade never silently abandons acknowledged ring-only commits. Fails hard if any legacy
-/// segment matching `wal_id` still contains valid non-`Reset` commit frames or cannot be verified.
-async fn ensure_legacy_ring_drained(
-    legacy_dir: &Path,
-    wal_id: [u8; 16],
-    expected_segment_bytes: u64,
-) -> Result<(), Error> {
-    use crate::posix_wal::format::{
-        BATCH_HEADER_LEN, BatchHeader, ChunkKind, MAX_BATCH_FRAME_BYTES, SECTOR_SIZE as WAL_SECTOR,
-        SEGMENT_MAGIC, SegmentHeader, parse_segment_filename, scan_batch_frame_meta,
-    };
-
-    let mut entries = match aio::read_dir(legacy_dir).await {
-        Ok(e) => e,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => {
-            return Err(
-                Error::new(err).context(format!("reading legacy WAL {}", legacy_dir.display()))
-            );
-        }
-    };
-    let mut segments: Vec<(u64, PathBuf)> = Vec::new();
-    while let Some(entry) =
-        entries.next_entry().await.with_context(|| format!("iterating {}", legacy_dir.display()))?
-    {
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else { continue };
-        let Some(seq) = parse_segment_filename(name_str) else { continue };
-        let path = entry.path();
-        let meta = aio::symlink_metadata(&path)
-            .await
-            .with_context(|| format!("stating legacy WAL segment {}", path.display()))?;
-        ensure!(
-            !meta.file_type().is_symlink() && meta.is_file(),
-            "refusing non-regular legacy WAL segment {}",
-            path.display()
-        );
-        segments.push((seq, path));
-    }
-    segments.sort_by_key(|(seq, _)| *seq);
-
-    for (file_seq, path) in segments {
-        let file = aio::File::open(&path)
-            .await
-            .with_context(|| format!("opening legacy WAL segment {}", path.display()))?;
-        let file_len = file
-            .metadata()
-            .await
-            .with_context(|| format!("stating legacy WAL segment {}", path.display()))?
-            .len();
-        // Legacy PosixWal preallocates every published `seg-*.wal` to `superblock.segment_bytes`
-        // and syncs its sector-0 header before publishing: refuse zero-length, truncated, or
-        // mismatched-size files as unverifiable (C1).
-        ensure!(
-            file_len == expected_segment_bytes && file_len >= WAL_SECTOR as u64,
-            "legacy WAL segment {} has unexpected size {file_len} (expected \
-             {expected_segment_bytes}); refuse to abandon unverifiable legacy WAL state",
-            path.display(),
-        );
-        let mut sec0 = [0u8; WAL_SECTOR];
-        file.read_exact_at(&mut sec0, 0)
-            .await
-            .with_context(|| format!("reading header of {}", path.display()))?;
-        ensure!(
-            sec0.get(0..8) == Some(&SEGMENT_MAGIC),
-            "legacy WAL segment {} has unexpected or zeroed header magic; refuse to abandon \
-             unverifiable legacy WAL state",
-            path.display(),
-        );
-        let header = SegmentHeader::decode(&sec0)
-            .with_context(|| format!("decoding legacy WAL segment header {}", path.display()))?;
-        ensure!(
-            header.wal_id == wal_id
-                && header.segment_seq == file_seq
-                && header.segment_bytes == expected_segment_bytes,
-            "legacy WAL segment {} header mismatch (wal_id/seq/size); refuse to abandon \
-             unverifiable legacy WAL state",
-            path.display(),
-        );
-        let scan_end = expected_segment_bytes;
-        let mut offset = WAL_SECTOR as u64;
-        let mut clean_tail_stop = false;
-        while offset.saturating_add(BATCH_HEADER_LEN as u64) <= scan_end {
-            let mut bh_bytes = [0u8; BATCH_HEADER_LEN];
-            file.read_exact_at(&mut bh_bytes, offset).await.with_context(|| {
-                format!("reading batch header in {} at {offset}", path.display())
-            })?;
-            // Clean unused tail of a preallocated legacy segment must be all-zero through
-            // `scan_end`: verify the entire remainder rather than stopping at one zeroed header,
-            // so a zeroed sector followed by intact current-generation commits is refused (C1).
-            if bh_bytes.iter().all(|&b| b == 0) {
-                let mut check_off = offset;
-                let mut buf = vec![0u8; 64 << 10];
-                while check_off < scan_end {
-                    let take = usize::try_from((scan_end - check_off).min(buf.len() as u64))
-                        .context("legacy tail chunk length")?;
-                    file.read_exact_at(&mut buf[..take], check_off).await.with_context(|| {
-                        format!("verifying zeroed tail in {} at {check_off}", path.display())
-                    })?;
-                    ensure!(
-                        buf[..take].iter().all(|&b| b == 0),
-                        "legacy WAL segment {} has non-zero bytes past zeroed header at {offset} \
-                         (found near {check_off}); refuse to abandon unverifiable legacy WAL state",
-                        path.display(),
-                    );
-                    check_off = check_off.saturating_add(take as u64);
-                }
-                clean_tail_stop = true;
-                break;
-            }
-            let bh = BatchHeader::decode(&bh_bytes).with_context(|| {
-                format!(
-                    "malformed or unverifiable batch header in legacy WAL segment {} at {offset}; \
-                     refusing to abandon legacy WAL state",
-                    path.display(),
-                )
-            })?;
-            if bh.wal_id != wal_id || bh.segment_seq != file_seq {
-                // Stale recycled tail from an earlier generation: only accept if the magic/CRC
-                // decoded cleanly AND its segment_seq is strictly older than this segment;
-                // otherwise refuse unverifiable state.
-                ensure!(
-                    bh.wal_id == wal_id && bh.segment_seq < file_seq,
-                    "unexpected batch header generation in legacy WAL segment {} at {offset}",
-                    path.display(),
-                );
-                clean_tail_stop = true;
-                break;
-            }
-            let frame_bytes = bh.frame_bytes().with_context(|| {
-                format!("invalid legacy batch frame length in {} at {offset}", path.display())
-            })?;
-            ensure!(
-                frame_bytes <= MAX_BATCH_FRAME_BYTES
-                    && offset.saturating_add(frame_bytes as u64) <= scan_end,
-                "legacy batch frame in {} at {offset} exceeds segment bounds ({frame_bytes} bytes)",
-                path.display(),
-            );
-            let mut frame = vec![0u8; frame_bytes];
-            file.read_exact_at(&mut frame, offset).await.with_context(|| {
-                format!("reading batch frame in {} at {offset}", path.display())
-            })?;
-            let (_, metas, consumed) = scan_batch_frame_meta(&frame).with_context(|| {
-                format!(
-                    "corrupt or unverifiable batch frame in legacy WAL segment {} at {offset}; \
-                     refusing to abandon legacy WAL state",
-                    path.display(),
-                )
-            })?;
-            for meta in metas {
-                if meta.kind != ChunkKind::Reset {
-                    bail!(
-                        "legacy POSIX WAL at {} still contains un-drained commit frames \
-                         (segment {}, batch {}, cell {}); drain with the previous cladefsd \
-                         release (cladefsctl sync / DrainMode::Bucket) and clear legacy seg-*.wal \
-                         files before upgrading to durable cell_dir volumes",
-                        legacy_dir.display(),
-                        file_seq,
-                        bh.batch_seq,
-                        meta.cell,
-                    );
-                }
-            }
-            offset = offset.saturating_add(consumed as u64);
-        }
-        // Reject any truncated non-zero trailing bytes shorter than `BATCH_HEADER_LEN` (C1).
-        if !clean_tail_stop && offset < scan_end {
-            let rem = usize::try_from(scan_end - offset).context("legacy segment tail length")?;
-            let mut tail = vec![0u8; rem];
-            file.read_exact_at(&mut tail, offset).await.with_context(|| {
-                format!("reading trailing bytes in {} at {offset}", path.display())
-            })?;
-            ensure!(
-                tail.iter().all(|&b| b == 0),
-                "legacy WAL segment {} has truncated non-zero trailing bytes at {offset}; \
-                 refuse to abandon unverifiable legacy WAL state",
-                path.display(),
-            );
-        }
-    }
-    Ok(())
-}
-
 impl WalVolume {
     /// Opens or initializes a durable volume at `root`, acquiring the exclusive `volume.lock`
     /// `flock` (and `legacy_wal_dir/wal.lock` whenever a legacy `wal.sb` is present so older
@@ -364,6 +184,19 @@ impl WalVolume {
     pub async fn open(
         root: impl AsRef<Path>,
         legacy_wal_dir: Option<&Path>,
+    ) -> Result<Arc<Self>, Error> {
+        Self::open_with_bucket(root, legacy_wal_dir, || {
+            Err(anyhow::anyhow!("cannot verify un-drained commit frames without a bucket"))
+        })
+        .await
+    }
+
+    /// As [`Self::open`], with access to the daemon's bucket and KMS to verify commits retained
+    /// by a legacy writer after upload. Resolve them only if the ring has entries.
+    pub async fn open_with_bucket(
+        root: impl AsRef<Path>,
+        legacy_wal_dir: Option<&Path>,
+        bucket: impl FnOnce() -> Result<(Arc<RoutedBucket>, Arc<CachingKms>), Error>,
     ) -> Result<Arc<Self>, Error> {
         let root = root.as_ref().to_path_buf();
         host_fs::aio::create_dir_all_durably(&root)
@@ -414,65 +247,57 @@ impl WalVolume {
             }
         }
 
-        // Whenever a legacy `wal.sb` exists, ALWAYS verify that the legacy ring contains zero
-        // un-drained commit frames (even if `volume.sb` already exists from a prior upgrade, in
-        // case the node rolled back to an older storage-8 binary that wrote ring-only commits and
-        // then upgraded back; C1).
-        let legacy_wal_id = if let Some((legacy_dir, legacy_sb)) = legacy_sb_path {
-            let bytes = read_regular_bounded(&legacy_sb, SECTOR_SIZE)
-                .await
-                .with_context(|| format!("reading legacy {}", legacy_sb.display()))?;
-            let decoded = crate::posix_wal::format::Superblock::decode(&bytes)
-                .with_context(|| format!("decoding legacy {}", legacy_sb.display()))?;
-            ensure_legacy_ring_drained(&legacy_dir, decoded.wal_id, decoded.segment_bytes).await?;
-            Some((legacy_dir, decoded.wal_id))
-        } else {
-            None
-        };
-
         let sb_path = root.join(SUPERBLOCK_FILE);
-        let volume_id = match host_fs::aio::symlink_metadata(&sb_path).await {
+        let existing = match aio::symlink_metadata(&sb_path).await {
             Ok(_) => {
                 let bytes = read_regular_bounded(&sb_path, SECTOR_SIZE)
                     .await
                     .with_context(|| format!("reading {}", sb_path.display()))?;
-                let existing_id = VolumeSuperblock::decode(&bytes)
-                    .with_context(|| format!("decoding {}", sb_path.display()))?
-                    .volume_id;
-                if let Some((legacy_dir, legacy_id)) = legacy_wal_id {
-                    ensure!(
-                        existing_id == legacy_id,
-                        "durable volume {} at {} does not match legacy wal.sb {} at {}",
-                        format_wal_uuid(existing_id),
-                        sb_path.display(),
-                        format_wal_uuid(legacy_id),
-                        legacy_dir.display(),
-                    );
-                }
-                existing_id
+                Some(
+                    VolumeSuperblock::decode(&bytes)
+                        .with_context(|| format!("decoding {}", sb_path.display()))?
+                        .volume_id,
+                )
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                let volume_id = match legacy_wal_id {
-                    Some((legacy_dir, wal_id)) => {
-                        log::info!(
-                            "cladefs: upgraded drained legacy POSIX WAL volume {} at {} to durable \
-                             volume at {}",
-                            format_wal_uuid(wal_id),
-                            legacy_dir.display(),
-                            root.display(),
-                        );
-                        wal_id
-                    }
-                    None => new_wal_uuid_v7(),
-                };
-                let encoded = VolumeSuperblock { volume_id }.encode();
-                write_superblock_atomic(&root, &tmp_sb, &sb_path, &encoded).await?;
-                volume_id
-            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
             Err(err) => {
                 return Err(Error::new(err).context(format!("stating {}", sb_path.display())));
             }
         };
+
+        // Check again after rollback even if volume.sb exists. An older binary may have
+        // published new ring-only commits since the previous upgrade.
+        let volume_id = if let Some((legacy_dir, legacy_sb)) = legacy_sb_path {
+            let bytes = read_regular_bounded(&legacy_sb, SECTOR_SIZE).await?;
+            let decoded = crate::posix_wal::format::Superblock::decode(&bytes)
+                .with_context(|| format!("decoding legacy {}", legacy_sb.display()))?;
+            if let Some(id) = existing {
+                ensure!(
+                    id == decoded.wal_id,
+                    "durable volume {} at {} does not match legacy wal.sb {} at {}",
+                    format_wal_uuid(id),
+                    sb_path.display(),
+                    format_wal_uuid(decoded.wal_id),
+                    legacy_dir.display()
+                );
+            }
+            legacy::verify_and_retire(&legacy_dir, decoded, bucket).await?;
+            if existing.is_none() {
+                log::info!(
+                    "cladefs: upgraded drained legacy POSIX WAL volume {} at {} to durable volume at {}",
+                    format_wal_uuid(decoded.wal_id),
+                    legacy_dir.display(),
+                    root.display()
+                );
+            }
+            decoded.wal_id
+        } else {
+            existing.unwrap_or_else(new_wal_uuid_v7)
+        };
+        if existing.is_none() {
+            let encoded = VolumeSuperblock { volume_id }.encode();
+            write_superblock_atomic(&root, &tmp_sb, &sb_path, &encoded).await?;
+        }
 
         Ok(Arc::new(Self { root, volume_id, locks: Mutex::new(locks) }))
     }
@@ -1169,8 +994,9 @@ mod tests {
     #[tokio::test]
     async fn legacy_ring_with_undrained_commit_frame_is_refused_without_creating_volume_sb() {
         use crate::posix_wal::format::{
-            ChunkKind, EntryWire, PredecessorInfo, SEGMENT_MAGIC, SegmentHeader, Superblock,
-            encode_batch_frame, segment_filename,
+            BATCH_HEADER_LEN, BATCH_MAGIC, ChunkKind, ENTRY_HEADER_LEN, EntryWire, PredecessorInfo,
+            SEGMENT_MAGIC, SegmentHeader, Superblock, decode_batch_frame, encode_batch_frame,
+            segment_filename,
         };
         use extent_keys::{KeyId, Salt, TAG_LEN};
         use std::io::Write as _;
@@ -1205,7 +1031,7 @@ mod tests {
             tag: [0x22; TAG_LEN],
             ciphertext: vec![0x33; 64],
         };
-        let (frame, _) = encode_batch_frame(wal_id, 1, 1, &[entry]).unwrap();
+        let (frame, _) = encode_batch_frame(wal_id, 1, 1, std::slice::from_ref(&entry)).unwrap();
         let seg_path = legacy_dir.join(segment_filename(1));
         {
             let mut f = std::fs::File::create(&seg_path).unwrap();
@@ -1306,6 +1132,95 @@ mod tests {
             WalVolume::open(dir.path(), Some(&legacy_dir)).await.is_err(),
             "legacy segment with zeroed batch sector followed by intact commit frame must be refused"
         );
+
+        // In an intact stale batch, even an entry starting at a sector boundary
+        // with a tenant ID that spells the batch magic is ordinary payload.
+        std::fs::remove_file(seg_path).unwrap();
+        let path = legacy_dir.join(segment_filename(2));
+        let mut bytes = SegmentHeader { segment_seq: 2, ..seg_hdr }.encode().to_vec();
+        let mut large = entry.clone();
+        large.ciphertext.resize(SECTOR_SIZE - BATCH_HEADER_LEN - ENTRY_HEADER_LEN, 0x33);
+        let mut aligned = entry.clone();
+        aligned.cell.tenant = u64::from_le_bytes(BATCH_MAGIC);
+        bytes.extend(encode_batch_frame(wal_id, 1, 1, &[large, aligned]).unwrap().0);
+        assert_eq!(&bytes[2 * SECTOR_SIZE..2 * SECTOR_SIZE + 8], &BATCH_MAGIC);
+        bytes.resize(64 << 10, 0);
+        std::fs::write(&path, &bytes).unwrap();
+        WalVolume::open(dir.path(), Some(&legacy_dir)).await.unwrap().shutdown().await;
+
+        // Its salt can even match the CRC of the bytes before it (2^-32 for a random salt):
+        // not naming this WAL, it is still stale payload, not a header to refuse.
+        let crc = extent_frame::crc(&bytes[2 * SECTOR_SIZE..2 * SECTOR_SIZE + 60]);
+        bytes[2 * SECTOR_SIZE + 60..2 * SECTOR_SIZE + 64].copy_from_slice(&crc.to_le_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+        WalVolume::open(dir.path(), Some(&legacy_dir)).await.unwrap().shutdown().await;
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+        // Overwrite the second sector *inside* the stale batch. Trusting its length
+        // would skip the batch with the current segment sequence.
+        let current = encode_batch_frame(wal_id, 2, 3, &[entry.clone()]).unwrap().0;
+        bytes[2 * SECTOR_SIZE..3 * SECTOR_SIZE].copy_from_slice(&current);
+        std::fs::write(&path, &bytes).unwrap();
+        let err = WalVolume::open(dir.path(), Some(&legacy_dir)).await.unwrap_err();
+        assert!(format!("{err:#}").contains("recycled tail"), "{err:#}");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+        // A batch of the current generation right after an intact stale one: the end of
+        // the stale frame is a sector boundary like any other.
+        let mut bytes = SegmentHeader { segment_seq: 2, ..seg_hdr }.encode().to_vec();
+        bytes.extend(&frame);
+        let at = bytes.len();
+        bytes.extend(&current);
+        bytes.resize(64 << 10, 0);
+        std::fs::write(&path, &bytes).unwrap();
+        let err = WalVolume::open(dir.path(), Some(&legacy_dir)).await.unwrap_err();
+        assert!(format!("{err:#}").contains("recycled tail"), "{err:#}");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+        // The same batch with its header damaged, magic, WAL and sequences intact: the old
+        // release takes it for a torn tail and never replays it, so neither is it refused
+        // here (`verify_tail`). With no batch of this generation the ring stays in place.
+        bytes[at + 60] ^= 1;
+        std::fs::write(&path, &bytes).unwrap();
+        WalVolume::open(dir.path(), Some(&legacy_dir)).await.unwrap().shutdown().await;
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+        // The same batch written whole with a version this build does not know: a matching
+        // CRC tells it from stale bytes, so it is refused by name, not passed over (doc-28).
+        bytes[at + 60] ^= 1;
+        bytes[at + 8..at + 12].copy_from_slice(&u32::MAX.to_le_bytes());
+        let crc = extent_frame::crc(&bytes[at..at + 60]);
+        bytes[at + 60..at + 64].copy_from_slice(&crc.to_le_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+        let err = WalVolume::open(dir.path(), Some(&legacy_dir)).await.unwrap_err();
+        let refused = err.chain().find_map(|cause| match cause.downcast_ref() {
+            Some(crate::posix_wal::format::FormatError::UnsupportedVersion(refused)) => {
+                Some(*refused)
+            }
+            _ => None,
+        });
+        assert_eq!(
+            refused,
+            Some(formats::Refused { format: crate::posix_wal::format::FORMAT, found: u32::MAX }),
+            "{err:#}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+        // A batch of this generation nested in the ciphertext of an intact stale frame, at a
+        // sector boundary: the stale frame's CRCs hold, yet its length proves nothing.
+        let mut nest = entry.clone();
+        nest.ciphertext = vec![0x33; SECTOR_SIZE - BATCH_HEADER_LEN - ENTRY_HEADER_LEN];
+        nest.ciphertext.extend(&current);
+        let stale = encode_batch_frame(wal_id, 1, 1, &[nest]).unwrap().0;
+        decode_batch_frame(&stale).unwrap();
+        let mut bytes = SegmentHeader { segment_seq: 2, ..seg_hdr }.encode().to_vec();
+        bytes.extend(&stale);
+        assert_eq!(&bytes[2 * SECTOR_SIZE..3 * SECTOR_SIZE], &current[..]);
+        bytes.resize(64 << 10, 0);
+        std::fs::write(&path, &bytes).unwrap();
+        let err = WalVolume::open(dir.path(), Some(&legacy_dir)).await.unwrap_err();
+        assert!(format!("{err:#}").contains("recycled tail"), "{err:#}");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
     }
 
     #[test]

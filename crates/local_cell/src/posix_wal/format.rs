@@ -64,6 +64,10 @@ pub const MAX_BATCH_RECORDS: u32 = 16_384;
 
 /// Fixed byte size of [`BatchHeader`].
 pub const BATCH_HEADER_LEN: usize = 64;
+/// Where a batch header's CRC32C sits: it covers every byte before it.
+const BATCH_HEADER_CRC_AT: usize = 60;
+/// Where a batch header's WAL UUID sits, after its magic, version and flags.
+const BATCH_HEADER_WAL_ID: std::ops::Range<usize> = 16..32;
 
 /// Fixed byte size of [`EntryWire`] header before ciphertext.
 pub const ENTRY_HEADER_LEN: usize = 104;
@@ -446,6 +450,26 @@ impl BatchHeader {
         Ok((bytes / SECTOR_SIZE) as u64)
     }
 
+    /// Whether `bytes` begin with a batch header the WAL `wal_id` wrote whole, whatever its
+    /// other fields say: the magic, `wal_id`, and a CRC32C over the header that matches. Stale
+    /// payload can spell the magic (a tenant ID), and even match the CRC by chance (a random
+    /// salt, 2^-32), but not also name the WAL's UUIDv7 as well. So a header of the WAL that this
+    /// build cannot [`decode`](Self::decode) (an unknown version or flag) is told from stale
+    /// bytes and refused by name.
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    pub fn written_by(bytes: &[u8], wal_id: [u8; 16]) -> bool {
+        let (Some(covered), Some(stored), Some(id)) = (
+            bytes.get(..BATCH_HEADER_CRC_AT),
+            bytes.get(BATCH_HEADER_CRC_AT..BATCH_HEADER_LEN),
+            bytes.get(BATCH_HEADER_WAL_ID),
+        ) else {
+            return false;
+        };
+        bytes.starts_with(&BATCH_MAGIC)
+            && id == wal_id
+            && stored == extent_frame::crc(covered).to_le_bytes()
+    }
+
     /// Decodes and validates a 64-byte batch frame header (checking magic, version, flags,
     /// UUIDv7, record count, and header CRC32C).
     #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
@@ -495,7 +519,7 @@ impl BatchHeader {
         let header_crc =
             cur.u32().ok_or_else(|| FormatError::Corrupt("truncated header_crc".into()))?;
         let expected_crc = bytes
-            .get(0..60)
+            .get(..BATCH_HEADER_CRC_AT)
             .map(extent_frame::crc)
             .ok_or_else(|| FormatError::Corrupt("truncated batch header crc slice".into()))?;
         if header_crc != expected_crc {

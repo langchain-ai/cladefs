@@ -504,12 +504,31 @@ part_cache_dirs = ["/mnt/nvme0/part-cache"] # optional local NVMe part-cache off
 - **Persistent identity (`wal_id`) & legacy upgrade:** on first boot, `cladefsd` writes a
   persistent RFC 9562 UUIDv7 into `<disk>/volume.sb` and holds an exclusive `flock` on
   `<disk>/volume.lock` (plus `<disk>/wal/wal.lock` whenever a legacy `wal.sb` is present so older
-  binaries cannot open the volume concurrently). When upgrading from a legacy `<disk>/wal/wal.sb`,
-  `cladefsd` verifies that no un-drained commit frames remain in `<disk>/wal/seg-*.wal` (refusing
-  startup if any do, so operators drain with the previous release first), then inherits the exact
-  legacy UUIDv7 into `volume.sb`. Advertised via `ListDisks` (`DiskInfo.wal_id`, `cladefsctl
+  binaries cannot open the volume concurrently). The upgrade inherits the exact legacy UUIDv7
+  from `wal.sb`. Advertised via `ListDisks` (`DiskInfo.wal_id`, `cladefsctl
   disks`), `GetStatsResponse.wal_ids` / `wal_id` (`cladefsctl stats`), and
   `cladefsd_wal_info{disk="...",wal_id="..."} 1`.
+- **Upgrading a host that wrote a POSIX WAL.** A clean shutdown can leave uploaded commits in
+  the active segment. On startup, including after rollback, `cladefsd` checks the entire ring
+  under both locks. It authenticates each entry with the cell's keys and checks the commit
+  against the recovered bucket state. The bucket and KMS must be available for this check.
+  A cell lookup that takes over 30 seconds stops startup with the ring intact. A later
+  writer may have superseded an earlier Ordered branch, so retirement does not prove
+  every historical write was uploaded. If the bucket covers the commit sequences and
+  the cells have no WAL attachment, the daemon moves the
+  segments into a new `retired-<uuid>/` directory beside `wal.sb`, oldest first. This keeps
+  the original files on the same disk without copying them. They still occupy disk space.
+  An interrupted move leaves a suffix that the next startup checks again.
+- **If verification fails**, preserve the entire disk, including the cell directories, `wal.sb`
+  and all segments. Check bucket and KMS access first. This upgrade does not replay pending
+  commits. For a ring that still needs recovery, exclude other writers, snapshot the disk
+  and confirm the previous release supports the bucket's current storage version. Start that
+  release alone with all original mounts and its original configuration. Let its startup
+  recovery finish before shutdown. For each affected cell still owned here, use
+  `cladefsctl --socket "$CONTROL_SOCKET" sync TENANT/CELL` to wait for upload. This command
+  covers one cell and does not rotate the ring. Check the recovery logs for errors, then
+  stop cleanly and retry the upgrade. Never delete live segments or force-drop WAL ownership
+  to bypass verification.
 - **Migrating durable volume layout:** because active `FSYNC_LEVEL_WAL` cells record their owning
   volume's `wal_id` in `<C>head.wal`, changing a disk's volume identity while cells still reference
   the old volume will safely refuse takes with `WalHeld` until the old volume is mounted again to
