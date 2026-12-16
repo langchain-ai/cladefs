@@ -56,8 +56,9 @@ fn heap_limit_abort_names_its_input_through_capture() {
         Ok("seed") => abort_on_seed(b"boom"),
         Ok("empty") => abort_on_seed(b""),
         Ok("nested") => {
-            let _outer = fuzz_engine::HeapGuard::enter(1 << 20, b"outer");
-            drop(fuzz_engine::HeapGuard::enter(0, b"inner"));
+            let _outer =
+                (fuzz_engine::Running::enter(b"outer"), fuzz_engine::HeapGuard::enter(1 << 20));
+            drop((fuzz_engine::Running::enter(b"inner"), fuzz_engine::HeapGuard::enter(0)));
             std::hint::black_box(vec![0u8; 64 << 20]);
             unreachable!("past the outer guard's budget, which aborts");
         }
@@ -98,4 +99,60 @@ fn abort_on_seed(seed: &[u8]) -> ! {
         }
     });
     unreachable!("the seed allocates past its budget, which aborts");
+}
+
+/// Set in the child that [`a_hung_input_ends_the_run_naming_it`] runs, to the directory it saves
+/// its artifacts in.
+const HANG_CHILD: &str = "FUZZ_ENGINE_HANG_CHILD";
+
+/// An input that runs past its bound ends the process, which says so in the form of the engine's
+/// crash report, which `scripts/fuzz-digest.py` reads, with the way to replay it, under libtest's
+/// capture too and with the target holding stderr's lock, and saves it among the artifacts; the
+/// inputs before it ran (board 17911: a Gofer input that never returned ran into Bazel's timeout,
+/// and nothing named it).
+#[test]
+fn a_hung_input_ends_the_run_naming_it() {
+    if let Some(artifacts) = std::env::var_os(HANG_CHILD) {
+        let mut cfg = fuzz_engine::FuzzConfig::new("hang")
+            .max_len(16)
+            .input_timeout(Duration::from_millis(200))
+            .max_duration(Duration::from_secs(2))
+            .seeds([b"ok".to_vec(), b"hang".to_vec()]);
+        cfg.corpus_dir = None;
+        cfg.artifact_dir = Some(artifacts.into());
+        fuzz_engine::run(cfg, |input| {
+            if input == b"hang" {
+                // A hung target may hold what a report would take, stderr's lock among them.
+                let _stderr = std::io::stderr().lock();
+                loop {
+                    std::thread::park();
+                }
+            }
+        });
+        unreachable!("the second seed hangs, which ends the process");
+    }
+    let tmp = std::env::var_os("TEST_TMPDIR").map_or_else(std::env::temp_dir, Into::into);
+    let artifacts = tmp.join(format!("fuzz-engine-hang-{}", std::process::id()));
+    let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args(["--exact", "a_hung_input_ends_the_run_naming_it", "--test-threads=1"])
+        .env(HANG_CHILD, &artifacts)
+        .env_remove("CLADEFS_FUZZ_INPUT_SECS")
+        .env_remove("CLADEFS_FUZZ_REPLAY_HEX")
+        .env_remove("CLADEFS_FUZZ_REPLAY_FILE")
+        .output()
+        .expect("run the child");
+    let stderr = String::from_utf8_lossy(&child.stderr);
+    assert_eq!(child.status.code(), Some(101), "the child must exit as failed; stderr:\n{stderr}");
+    assert!(
+        stderr.contains("=== FUZZ CRASH in `hang` ===\npanic: hang: one input ran past its bound"),
+        "the report must be a crash's, a hang's; stderr:\n{stderr}"
+    );
+    // b"hang"
+    assert!(stderr.contains("CLADEFS_FUZZ_REPLAY_HEX=68616e67\n"), "stderr:\n{stderr}");
+    let saved: Vec<Vec<u8>> = std::fs::read_dir(&artifacts)
+        .expect("the artifacts")
+        .map(|entry| std::fs::read(entry.expect("an artifact").path()).expect("its bytes"))
+        .collect();
+    assert_eq!(saved, [b"hang".to_vec()], "the hung input alone is saved");
+    std::fs::remove_dir_all(&artifacts).expect("removing the artifacts");
 }
