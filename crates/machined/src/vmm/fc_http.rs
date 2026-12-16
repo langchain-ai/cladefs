@@ -38,22 +38,35 @@ pub(crate) async fn request<T: Serialize + ?Sized>(
     body: Option<&T>,
     timeout: Duration,
 ) -> Result<Option<Value>, Status> {
+    request_on(UnixStream::connect(socket), method, path, body, timeout).await
+}
+
+/// Consume one connection for one request. Startup can supply its already connected stream.
+pub(super) async fn request_on<T: Serialize + ?Sized>(
+    connect: impl Future<Output = io::Result<UnixStream>>,
+    method: &str,
+    path: &str,
+    body: Option<&T>,
+    timeout: Duration,
+) -> Result<Option<Value>, Status> {
     let raw_body = match body {
         Some(v) => serde_json::to_vec(v)
             .map_err(|e| Status::internal(format!("encoding Firecracker {method} {path}: {e}")))?,
         None => Vec::new(),
     };
-    let resp = tokio::time::timeout(timeout, send_raw(socket, method, path, &raw_body))
-        .await
-        .map_err(|_| {
-            Status::deadline_exceeded(format!(
-                "Firecracker {method} {path} timed out after {}s",
-                timeout.as_secs()
-            ))
-        })?
-        .map_err(|e| {
-            Status::failed_precondition(format!("Firecracker {method} {path} I/O error: {e}"))
-        })?;
+    let resp = tokio::time::timeout(timeout, async {
+        send_raw(connect.await?, method, path, &raw_body).await
+    })
+    .await
+    .map_err(|_| {
+        Status::deadline_exceeded(format!(
+            "Firecracker {method} {path} timed out after {}s",
+            timeout.as_secs()
+        ))
+    })?
+    .map_err(|e| {
+        Status::failed_precondition(format!("Firecracker {method} {path} I/O error: {e}"))
+    })?;
     if resp.status >= 300 {
         let msg = extract_fault_message(&resp.body);
         let code = match resp.status {
@@ -261,8 +274,12 @@ fn try_finish_response(raw: &[u8], eof: bool) -> io::Result<Option<Response>> {
     Ok(None)
 }
 
-async fn send_raw(socket: &Path, method: &str, path: &str, body: &[u8]) -> io::Result<Response> {
-    let mut stream = UnixStream::connect(socket).await?;
+async fn send_raw(
+    mut stream: UnixStream,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> io::Result<Response> {
     let mut req = Vec::with_capacity(body.len().saturating_add(256));
     req.extend_from_slice(
         format!(
