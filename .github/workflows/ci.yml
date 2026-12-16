@@ -14,7 +14,7 @@
 # - Heavy auxiliary jobs (`firecracker-lock`, `deny`, `formats` proto compat, `ops-examples`,
 #   `firecracker-series`) are path-gated via `changes` outputs and never block `test` on the
 #   critical path.
-# - Rust PRs run one warm Bazel `unit` job (`//crates/...`, FUSE excluded), one unified Bazel
+# - Rust PRs run a dedicated RPC latency job, one warm `unit` job (remaining tests, FUSE excluded), one unified Bazel
 #   `clippy` job (rustfmt + core + shuttle/loom + strict libmachine + madsim), one Bazel `madsim`
 #   job (regression seeds + 20 fresh + `cold_base`, no rule searches), `fuzz`, `shuttle`, and fast
 #   `scripts` (no submodules, no rustup, no redundant firecracker-lock, Coccinelle only when

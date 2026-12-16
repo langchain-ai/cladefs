@@ -41,7 +41,7 @@ fn within_budget<T>(what: &str, call: impl FnOnce() -> T) -> T {
 /// twice, and its opening a third time, each a second after the last.
 #[test]
 fn cells_are_made_within_their_budget_on_a_spaced_bucket() {
-    let dir = common::daemon::budget_dir();
+    let dir = common::daemon::isolated_test_dir();
     let faults = dir.path().join("faults");
     std::fs::write(&faults, "rewrite-every-ms=1000").unwrap();
     let bucket = dir.path().join("bucket");

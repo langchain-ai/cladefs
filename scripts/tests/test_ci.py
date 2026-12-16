@@ -194,12 +194,15 @@ class Ci(unittest.TestCase):
         linux_by_name = {e["name"]: e for e in rust_pr["linux"]}
         self.assertEqual(
             sorted(linux_by_name),
-            ["clippy", "fuzz", "madsim", "scripts", "shuttle", "unit"],
+            ["RPC latency", "clippy", "fuzz", "madsim", "scripts", "shuttle", "unit"],
         )
         self.assertEqual(linux_by_name["unit"]["parts"], "unit")
         self.assertTrue(linux_by_name["unit"]["use_bazel"])
         self.assertTrue(linux_by_name["unit"]["skip_fuse"])
-        self.assertEqual(linux_by_name["unit"]["unit_targets"], "//crates/...")
+        latency = "//crates/cladefs:latency_budget_test"
+        self.assertEqual(linux_by_name["unit"]["unit_targets"], f"//crates/... -{latency}")
+        self.assertEqual(linux_by_name["RPC latency"]["parts"], "unit")
+        self.assertEqual(linux_by_name["RPC latency"]["unit_targets"], latency)
         self.assertNotIn("workspace (1/2)", linux_by_name)
         self.assertNotIn("workspace (2/2)", linux_by_name)
         self.assertEqual(linux_by_name["clippy"]["parts"], "clippy")
@@ -267,6 +270,16 @@ class Ci(unittest.TestCase):
         self.assertIn("workspace (2/2)", main_by_name)
         self.assertTrue(main_by_name["workspace (1/2)"]["use_bazel"])
         self.assertFalse(main_by_name["workspace (1/2)"]["skip_fuse"])
+        # Check before grouping by name, which would hide duplicate jobs.
+        for matrix, part in [(rust_pr, "unit"), (main_push, "workspace")]:
+            self.assertEqual(
+                [e["name"] for e in matrix["linux"] if e[f"{part}_targets"] == latency],
+                ["RPC latency"],
+            )
+        self.assertIn("-//crates/cladefs/...", main_by_name["workspace (1/2)"]["workspace_targets"].split())
+        self.assertEqual(main_by_name["RPC latency"]["parts"], "workspace")
+        self.assertEqual(main_by_name["RPC latency"]["workspace_targets"], latency)
+        self.assertIn(f"-{latency}", main_by_name["workspace (2/2)"]["workspace_targets"].split())
         self.assertIn("clippy", main_by_name)
         self.assertEqual(main_by_name["clippy"]["clippy_part"], "all")
         self.assertIn("fuzz", main_by_name)

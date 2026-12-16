@@ -64,7 +64,7 @@ fn closed_then_crashed(mut daemon: (KillOnDrop, PathBuf), cell: CellId) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn cells_open_whole_in_another_process_once_their_vm_goes() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = common::daemon::isolated_test_dir();
     let mut daemon = Some(daemon(dir.path()));
     let cell =
         common::cell_of(&CellClient::connect_new(&daemon.as_ref().unwrap().1, 0, 1 << 28).unwrap());
@@ -101,7 +101,7 @@ async fn cells_open_whole_in_another_process_once_their_vm_goes() {
 /// check opening the cell before then, which recovered it as of the daemon's last flush.
 #[tokio::test(flavor = "multi_thread")]
 async fn ordered_commits_are_whole_in_another_process_once_their_vm_goes() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = common::daemon::isolated_test_dir();
     let mut daemon = Some(daemon(dir.path()));
     let cell =
         common::cell_of(&CellClient::connect_new(&daemon.as_ref().unwrap().1, 0, 1 << 28).unwrap());
