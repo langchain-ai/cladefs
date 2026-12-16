@@ -193,9 +193,11 @@ pub enum DrainMode {
     /// (default for ephemeral local NVMe hosts).
     #[default]
     Bucket,
-    /// Sync accepted commits to the durable POSIX WAL / local storage, stop uploaders cleanly
-    /// without waiting on object storage, preserve `Record::wal` in the bucket, release the WAL
-    /// lock, and exit within seconds (for hosts with reattachable EBS/PVC WAL volumes).
+    /// Sync accepted commits to the durable POSIX WAL / local storage, stop `Fsync::Wal` cells'
+    /// uploaders cleanly without waiting on object storage, preserve their `Record::wal` in the
+    /// bucket, release the WAL lock, and exit within seconds (for hosts with reattachable EBS/PVC
+    /// WAL volumes). `Fsync::Ordered` cells, which no `Record::wal` fences, upload first, as under
+    /// `Bucket` (board 17370).
     Wal,
 }
 

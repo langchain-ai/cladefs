@@ -10,6 +10,9 @@
 (*   RFC 9562 UUIDv7 + `volume.lock` flock, e.g. EBS/CSI PVCs or per-disk  *)
 (*   roots) holding `<disk>/cells/<TENANT>/<CELL>` directly. There is no   *)
 (*   separate host-shared POSIX WAL ring buffer.                           *)
+(* - Fsync::Ordered (the cell's `level`, chosen once): writer commits into *)
+(*   the cell directory and acknowledges with no CAS; a crash may lose     *)
+(*   what it acknowledged, a graceful drain never.                         *)
 (* - Fsync::Wal: writer commits directly into the cell directory on its    *)
 (*   bound `WalVolume`, fsyncs local segments, and CAS-sets            *)
 (*   `<C>head.wal = w` via the 4-state `VolumeHeadAttachment`              *)
@@ -44,6 +47,10 @@
 (*   <C>head.wal = 0 (pre-CAS crash or after force_drop_wal).              *)
 (* - fastShutdownPreservesHeadWal: DrainMode::Wal shutdown preserves       *)
 (*   <C>head.wal while un-uploaded commits remain on disk.                 *)
+(* - fastShutdownOnlyWal: DrainMode::Wal shutdown leaves without uploading *)
+(*   only an Fsync::Wal cell; an Fsync::Ordered cell, whose acknowledged   *)
+(*   commits no <C>head.wal fences, closes cleanly, uploading them first   *)
+(*   (board 17370).                                                        *)
 (* - coalesceCoversPunched: any coalesced cold upload when vol_punched >   *)
 (*   cold MUST cover through at least vol_punched so no acknowledged cold  *)
 (*   root references a locally punched extent.                             *)
@@ -66,6 +73,7 @@ AllRules == {
     "keepDirWhileAttached",
     "replayOnlyIfHeadMatches",
     "fastShutdownPreservesHeadWal",
+    "fastShutdownOnlyWal",
     "coalesceCoversPunched"
 }
 
@@ -99,13 +107,15 @@ VARIABLES
     fast_shutdown_recovered,\* BOOLEAN: reachability witness (recovered after DrainMode::Wal fast shutdown)
     adopted,                \* BOOLEAN: reachability witness (foreground VM adopted drainer-held cell in place)
     punched_coalesced,      \* BOOLEAN: reachability witness (local hole-punching + coalesced cold upload)
-    crashes                 \* 0..MaxCrashes
+    crashes,                \* 0..MaxCrashes
+    level,                  \* {"wal", "ordered"}: the cell's fsync level (Fsync::Wal / Fsync::Ordered)
+    ordered_drained         \* BOOLEAN: reachability witness (Fsync::Ordered cell drained with acked commits)
 
 vars == <<host_wals, head_owner, owner_wal, head_wal, drainer_active, cold,
           vol_dir, vol_commits, vol_punched, local_log, ctrl_state, in_flight,
           append_seq, local_synced, max_wal, acked, forced, resurrected, corrupted,
           reattached, multi_wal_served, fast_shutdown_done, fast_shutdown_recovered,
-          adopted, punched_coalesced, crashes>>
+          adopted, punched_coalesced, crashes, level, ordered_drained>>
 
 On(r) == r \in Rules
 
@@ -140,6 +150,8 @@ TypeOK ==
     /\ adopted \in BOOLEAN
     /\ punched_coalesced \in BOOLEAN
     /\ crashes \in 0..MaxCrashes
+    /\ level \in {"wal", "ordered"}
+    /\ ordered_drained \in BOOLEAN
 
 \* At most one host may hold volume.lock flock on any WalVolume at a time.
 WalExclusivity ==
@@ -173,6 +185,8 @@ Init ==
     /\ adopted = FALSE
     /\ punched_coalesced = FALSE
     /\ crashes = 0
+    /\ level \in {"wal", "ordered"}
+    /\ ordered_drained = FALSE
 
 \* ---- Multi-volume / EBS PVC detach & reattach across hosts ----
 
@@ -184,7 +198,7 @@ UnmountWal(h, w) ==
                    vol_dir, vol_commits, vol_punched, local_log, ctrl_state, in_flight,
                    append_seq, local_synced, max_wal, acked, forced, resurrected, corrupted,
                    reattached, multi_wal_served, fast_shutdown_done, fast_shutdown_recovered,
-                   adopted, punched_coalesced, crashes>>
+                   adopted, punched_coalesced, crashes, level, ordered_drained>>
 
 MountWal(h, w) ==
     /\ \A other \in Hosts : w \notin host_wals[other]
@@ -193,26 +207,29 @@ MountWal(h, w) ==
                    vol_dir, vol_commits, vol_punched, local_log, ctrl_state, in_flight,
                    append_seq, local_synced, max_wal, acked, forced, resurrected, corrupted,
                    reattached, multi_wal_served, fast_shutdown_done, fast_shutdown_recovered,
-                   adopted, punched_coalesced, crashes>>
+                   adopted, punched_coalesced, crashes, level, ordered_drained>>
 
 \* ---- Opening / taking the cell (foreground VM or background startup drainer) ----
 
 Take(h, w, as_drainer) ==
     /\ head_owner = 0
     /\ w \in host_wals[h]
-    /\ as_drainer => (vol_dir[w] /\ (head_wal = w \/ vol_commits[w] > cold))
+    \* The startup drainer takes only cells whose head names a volume: Fsync::Wal cells'.
+    /\ as_drainer => (level = "wal" /\ vol_dir[w] /\ (head_wal = w \/ vol_commits[w] > cold))
     /\ LET can_take ==
                IF On("refuseForeignWal")
                THEN (head_wal = 0 \/ head_wal = w)
                ELSE TRUE
+           \* An Fsync::Ordered cell's local commits, which no CAS precedes, replay as they are;
+           \* only an Fsync::Wal cell's are discarded with no head.wal naming them.
            should_replay ==
-               IF On("replayOnlyIfHeadMatches")
+               IF level = "wal" /\ On("replayOnlyIfHeadMatches")
                THEN (head_wal = w /\ vol_dir[w])
                ELSE (vol_dir[w] /\ vol_commits[w] > cold)
            replayed_max == IF should_replay THEN vol_commits[w] ELSE 0
            new_local == IF replayed_max > cold THEN replayed_max ELSE cold
            new_head_wal == IF On("preserveWalOnTake") THEN head_wal ELSE 0
-           stale_replayed == should_replay /\ head_wal = 0 /\ replayed_max > cold
+           stale_replayed == level = "wal" /\ should_replay /\ head_wal = 0 /\ replayed_max > cold
            new_vol_commits ==
                IF head_wal = 0 /\ ~should_replay THEN cold ELSE vol_commits[w]
            new_vol_punched ==
@@ -240,7 +257,8 @@ Take(h, w, as_drainer) ==
        /\ fast_shutdown_recovered' =
                (fast_shutdown_recovered \/ (fast_shutdown_done /\ head_wal = w /\ should_replay /\ acked > cold /\ new_local >= acked))
        /\ UNCHANGED <<host_wals, cold, acked, forced, corrupted, reattached,
-                      fast_shutdown_done, adopted, punched_coalesced, crashes>>
+                      fast_shutdown_done, adopted, punched_coalesced, crashes, level,
+                      ordered_drained>>
 
 \* Foreground VM adopts a drainer-opened cell (`keep_draining` + `AdoptableFor`) in place
 \* with zero `EBUSY` and without cutting short the running uploader.
@@ -253,7 +271,7 @@ AdoptDraining ==
                    vol_dir, vol_commits, vol_punched, local_log, ctrl_state, in_flight,
                    append_seq, local_synced, max_wal, acked, forced, resurrected, corrupted,
                    reattached, multi_wal_served, fast_shutdown_done, fast_shutdown_recovered,
-                   punched_coalesced, crashes>>
+                   punched_coalesced, crashes, level, ordered_drained>>
 
 \* Operator disaster-recovery takeover with `force_drop_wal = true`: clears foreign head_wal.
 ForceDropTake(h, w) ==
@@ -277,11 +295,12 @@ ForceDropTake(h, w) ==
     /\ forced' = TRUE
     /\ UNCHANGED <<host_wals, cold, acked, resurrected, corrupted, reattached,
                    multi_wal_served, fast_shutdown_done, fast_shutdown_recovered,
-                   adopted, punched_coalesced, crashes>>
+                   adopted, punched_coalesced, crashes, level, ordered_drained>>
 
 \* ---- Fsync::Wal write path (LocalCell::commit -> LocalCell::flush -> VolumeHeadAttachment::ensure_attached -> ack) ----
 
 BeginWalCommit ==
+    /\ level = "wal"
     /\ head_owner # 0
     /\ ~drainer_active
     /\ ~in_flight
@@ -296,7 +315,7 @@ BeginWalCommit ==
                       vol_dir, vol_commits, vol_punched, ctrl_state, max_wal, acked, forced,
                       resurrected, corrupted, reattached, multi_wal_served,
                       fast_shutdown_done, fast_shutdown_recovered, adopted,
-                      punched_coalesced, crashes>>
+                      punched_coalesced, crashes, level, ordered_drained>>
 
 SyncLocalCommit ==
     /\ head_owner # 0
@@ -311,7 +330,7 @@ SyncLocalCommit ==
                       vol_punched, local_log, ctrl_state, in_flight, append_seq, max_wal,
                       acked, forced, resurrected, corrupted, reattached, multi_wal_served,
                       fast_shutdown_done, fast_shutdown_recovered, adopted,
-                      punched_coalesced, crashes>>
+                      punched_coalesced, crashes, level, ordered_drained>>
 
 StartAttachCas ==
     /\ head_owner # 0
@@ -325,7 +344,7 @@ StartAttachCas ==
                    vol_dir, vol_commits, vol_punched, local_log, in_flight, append_seq,
                    local_synced, acked, forced, resurrected, corrupted, reattached,
                    multi_wal_served, fast_shutdown_done, fast_shutdown_recovered,
-                   adopted, punched_coalesced, crashes>>
+                   adopted, punched_coalesced, crashes, level, ordered_drained>>
 
 FinishAttachCas ==
     /\ head_owner # 0
@@ -336,7 +355,7 @@ FinishAttachCas ==
                    vol_dir, vol_commits, vol_punched, local_log, in_flight, append_seq,
                    local_synced, max_wal, acked, forced, resurrected, corrupted, reattached,
                    multi_wal_served, fast_shutdown_done, fast_shutdown_recovered,
-                   adopted, punched_coalesced, crashes>>
+                   adopted, punched_coalesced, crashes, level, ordered_drained>>
 
 AckWalCommit ==
     /\ head_owner # 0
@@ -354,7 +373,27 @@ AckWalCommit ==
                    vol_dir, vol_commits, vol_punched, local_log, ctrl_state, forced,
                    resurrected, corrupted, reattached, multi_wal_served,
                    fast_shutdown_done, fast_shutdown_recovered, adopted,
-                   punched_coalesced, crashes>>
+                   punched_coalesced, crashes, level, ordered_drained>>
+
+\* ---- Fsync::Ordered write path: synced into cell_dir and acknowledged, no <C>head.wal CAS ----
+
+OrderedCommit ==
+    /\ level = "ordered"
+    /\ head_owner # 0
+    /\ ~drainer_active
+    /\ local_log[head_owner] < MaxCommits
+    /\ LET next == local_log[head_owner] + 1
+           w == owner_wal
+       IN
+       /\ local_log' = [local_log EXCEPT ![head_owner] = next]
+       /\ vol_dir' = [vol_dir EXCEPT ![w] = TRUE]
+       /\ vol_commits' = [vol_commits EXCEPT ![w] = IF next > @ THEN next ELSE @]
+       /\ acked' = next
+       /\ UNCHANGED <<host_wals, head_owner, owner_wal, head_wal, drainer_active, cold,
+                      vol_punched, ctrl_state, in_flight, append_seq, local_synced, max_wal,
+                      forced, resurrected, corrupted, reattached, multi_wal_served,
+                      fast_shutdown_done, fast_shutdown_recovered, adopted,
+                      punched_coalesced, crashes, level, ordered_drained>>
 
 \* ---- Pre-upload local EBS hole-punching (`storage = 9`) and coalesced cold upload ----
 
@@ -371,7 +410,7 @@ PunchLocal ==
                       vol_dir, vol_commits, local_log, ctrl_state, in_flight, append_seq,
                       local_synced, max_wal, acked, forced, resurrected, corrupted, reattached,
                       multi_wal_served, fast_shutdown_done, fast_shutdown_recovered,
-                      adopted, punched_coalesced, crashes>>
+                      adopted, punched_coalesced, crashes, level, ordered_drained>>
 
 \* Cold uploader acknowledges a tumbling coalesced group ending at `end_seq`.
 \* When `vol_punched[w] > cold`, the group MUST extend through at least `vol_punched[w]` so
@@ -397,7 +436,7 @@ ColdAck(end_seq) ==
                       vol_dir, vol_commits, local_log, ctrl_state, in_flight, append_seq,
                       local_synced, max_wal, acked, forced, resurrected, reattached,
                       multi_wal_served, fast_shutdown_done, fast_shutdown_recovered,
-                      adopted, crashes>>
+                      adopted, crashes, level, ordered_drained>>
 
 StartDetachCas ==
     /\ head_owner # 0
@@ -410,7 +449,7 @@ StartDetachCas ==
                    vol_dir, vol_commits, vol_punched, local_log, in_flight, append_seq,
                    local_synced, max_wal, acked, forced, resurrected, corrupted, reattached,
                    multi_wal_served, fast_shutdown_done, fast_shutdown_recovered,
-                   adopted, punched_coalesced, crashes>>
+                   adopted, punched_coalesced, crashes, level, ordered_drained>>
 
 FinishDetachCas ==
     /\ head_owner # 0
@@ -422,7 +461,7 @@ FinishDetachCas ==
                    vol_dir, vol_commits, vol_punched, local_log, in_flight, append_seq,
                    local_synced, max_wal, acked, forced, resurrected, corrupted,
                    multi_wal_served, fast_shutdown_done, fast_shutdown_recovered,
-                   adopted, punched_coalesced, crashes>>
+                   adopted, punched_coalesced, crashes, level, ordered_drained>>
 
 \* Removing finished local segments / cell directory on owner_wal.
 CleanLocalFiles ==
@@ -446,7 +485,7 @@ CleanLocalFiles ==
                       local_log, ctrl_state, in_flight, append_seq, local_synced, max_wal,
                       acked, forced, resurrected, corrupted, reattached, multi_wal_served,
                       fast_shutdown_done, fast_shutdown_recovered, adopted,
-                      punched_coalesced, crashes>>
+                      punched_coalesced, crashes, level, ordered_drained>>
 
 \* ---- Shutdown modes (DrainMode::Wal fast SIGTERM vs DrainMode::Bucket clean close) & crash ----
 
@@ -455,6 +494,7 @@ CleanLocalFiles ==
 FastShutdown ==
     /\ head_owner # 0
     /\ ~in_flight
+    /\ On("fastShutdownOnlyWal") => level = "wal"
     /\ LET h == head_owner
            w == owner_wal
            next_head_wal ==
@@ -473,7 +513,7 @@ FastShutdown ==
        /\ UNCHANGED <<host_wals, cold, vol_dir, vol_commits, vol_punched, in_flight,
                       append_seq, local_synced, acked, forced, resurrected, corrupted,
                       reattached, multi_wal_served, fast_shutdown_recovered, adopted,
-                      punched_coalesced, crashes>>
+                      punched_coalesced, crashes, level, ordered_drained>>
 
 \* Full bucket drain (`[daemon].drain_mode = "bucket"`): waits until cold catches up and head_wal detaches.
 CleanClose ==
@@ -485,11 +525,12 @@ CleanClose ==
     /\ head_owner' = 0
     /\ owner_wal' = 0
     /\ drainer_active' = FALSE
+    /\ ordered_drained' = (ordered_drained \/ (level = "ordered" /\ acked > 0))
     /\ UNCHANGED <<host_wals, head_wal, cold, vol_dir, vol_commits, vol_punched,
                    local_log, ctrl_state, in_flight, append_seq, local_synced, max_wal,
                    acked, forced, resurrected, corrupted, reattached, multi_wal_served,
                    fast_shutdown_done, fast_shutdown_recovered, adopted,
-                   punched_coalesced, crashes>>
+                   punched_coalesced, crashes, level>>
 
 \* Hard host crash: wipes in-memory state; preserves WalVolume cell_dir + local-punch + head.wal.
 Crash ==
@@ -510,7 +551,7 @@ Crash ==
        /\ UNCHANGED <<host_wals, head_wal, cold, vol_dir, vol_commits, vol_punched,
                       acked, forced, resurrected, corrupted, reattached, multi_wal_served,
                       fast_shutdown_done, fast_shutdown_recovered, adopted,
-                      punched_coalesced>>
+                      punched_coalesced, level, ordered_drained>>
 
 Next ==
     \/ \E h \in Hosts, w \in Wals : UnmountWal(h, w)
@@ -523,6 +564,7 @@ Next ==
     \/ StartAttachCas
     \/ FinishAttachCas
     \/ AckWalCommit
+    \/ OrderedCommit
     \/ PunchLocal
     \/ \E s \in 1..MaxCommits : ColdAck(s)
     \/ StartDetachCas
@@ -538,9 +580,11 @@ Spec == Init /\ [][Next]_vars
 
 \* Every acknowledged Fsync::Wal commit (unless explicitly force-dropped by operator) is
 \* recoverable from cold storage + the cell_dir on <C>head.wal, and any active writer holds it.
+\* An acknowledged Fsync::Ordered commit, which a crash may lose, is never lost otherwise: its
+\* writer holds it, and once the cell is let go it is in cold storage or fenced as Fsync::Wal's.
 AckedNeverLost ==
-    ~forced =>
-        /\ (acked > cold =>
+    (~forced /\ (level = "wal" \/ crashes = 0)) =>
+        /\ ((acked > cold /\ (level = "wal" \/ head_owner = 0)) =>
                 /\ head_wal # 0
                 /\ vol_dir[head_wal]
                 /\ vol_commits[head_wal] >= acked)
@@ -560,7 +604,7 @@ NoPunchedCorruption == ~corrupted
 \* ---- Reachability Negations (used only by Reaches*.cfg, which expect violation) ----
 
 NoFullAttachDetachReclaim ==
-    ~(acked = MaxCommits /\ cold = MaxCommits /\ head_wal = 0 /\ ~vol_dir[1])
+    ~(level = "wal" /\ acked = MaxCommits /\ cold = MaxCommits /\ head_wal = 0 /\ ~vol_dir[1])
 
 NoReattachDrain == ~reattached
 
@@ -573,5 +617,7 @@ NoFastShutdownRecovery == ~fast_shutdown_recovered
 NoDrainerAdoption == ~adopted
 
 NoPunchAndCoalesce == ~punched_coalesced
+
+NoOrderedDrain == ~ordered_drained
 
 =============================================================================

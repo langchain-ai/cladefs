@@ -1657,15 +1657,26 @@ async fn run_connection(
         let _ = behind.await;
     }
     // cladefs: and in the bucket, as the daemon drains, the open segment's commits too, which a
-    // cell closed leaves for the next to open it to upload (TASK-141.4). In `DrainMode::Wal`
-    // (board 17273), skip waiting for S3 upload: local commits are already durable in `cell_dir`
-    // and will be drained on restart.
+    // cell closed leaves for the next to open it to upload (TASK-141.4). An `Fsync::Wal` cell in a
+    // `DrainMode::Wal` drain (board 17273) skips waiting for S3 upload: its local commits are
+    // durable in `cell_dir`, fenced by its head's `Record::wal`, and drained on restart; an
+    // `Fsync::Ordered` cell's are fenced by nothing and upload now (board 17370).
     if crate::drain::draining(&daemon)
-        && !daemon.host.local().wal_draining()
         && let (Some(_), Some(open_cell)) = (connection.hold(), connection.cell())
+        // An ephemeral cell keeps nothing in the bucket: no uploader, nothing to upload.
+        && !open_cell.is_ephemeral()
+        && !open_cell.wal_drains()
         && let Err(errno) = cells::uploaded(open_cell).await
     {
         log::error!("cladefsd: uploading a cell's last commits as the daemon drains: {errno}");
+        // Its commits left with nothing fencing them: a `DrainMode::Wal` drain fails (board
+        // 17370). (A `DrainMode::Bucket` drain's failing so is board 17395's.)
+        if daemon.host.local().wal_draining() {
+            daemon.host.local().record_wal_drain_failure(format!(
+                "uploading cell {}'s last commits as the daemon drains: {errno}",
+                open_cell.cell()
+            ));
+        }
     }
     finish_connection(connection).await;
     // Its cell goes, with its window and open extents, before another connection may open it:

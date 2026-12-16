@@ -585,11 +585,12 @@ fn keep_inner(
     held
 }
 
-/// Whether displacing `kept` should immediately cut its uploader short (true for cells parked by
-/// `drain_recovered_wal_cells`, except during `DrainMode::Bucket` daemon shutdown where bucket
-/// drain semantics still finish uploading before exit; board 17273).
-fn should_cut_kept(daemon: &Daemon, cut_on_displace: bool) -> bool {
-    cut_on_displace && (!crate::drain::draining(daemon) || daemon.host.local().wal_draining())
+/// Whether displacing `held`, kept open, should immediately cut its uploader short: true for cells
+/// parked by `drain_recovered_wal_cells`, except during a daemon drain, which finishes uploading
+/// before exit (`DrainMode::Bucket`), but for an `Fsync::Wal` cell in a `DrainMode::Wal` drain,
+/// whose head's `Record::wal` fences what it leaves not uploaded (boards 17273, 17370).
+fn should_cut_kept(daemon: &Daemon, held: &HeldCell, cut_on_displace: bool) -> bool {
+    cut_on_displace && (!crate::drain::draining(daemon) || held.open_cell.wal_drains())
 }
 
 /// cladefs: closes `kept`, if given, a cell kept open its holder took, and returns once it is
@@ -598,7 +599,7 @@ fn should_cut_kept(daemon: &Daemon, cut_on_displace: bool) -> bool {
 pub(super) async fn close_kept(daemon: &Daemon, kept: Option<Kept>) {
     let Some(Kept { held, closed, cut_on_displace, displaced, .. }) = kept else { return };
     drop(displaced);
-    if should_cut_kept(daemon, cut_on_displace)
+    if should_cut_kept(daemon, &held, cut_on_displace)
         && let Some(cut) = held.open_cell.cut_short()
     {
         cut();
@@ -627,7 +628,7 @@ async fn close_kept_for_caller(daemon: &Arc<Daemon>, hold: Hold) -> Result<Hold,
         return Ok(hold);
     };
     drop(displaced);
-    if should_cut_kept(daemon, cut_on_displace)
+    if should_cut_kept(daemon, &held, cut_on_displace)
         && let Some(cut) = held.open_cell.cut_short()
     {
         cut();
