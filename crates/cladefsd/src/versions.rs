@@ -120,14 +120,14 @@ impl Versions {
                 drop(daemon.spawn(async move {
                     let mut delay = SCAN_EVERY;
                     loop {
-                        // A release past the bound wakes it early (board 17528), no sooner than
-                        // SCAN_FLOOR after the last scan, and not while it backs off a failure:
-                        // its references left standing are this scan's.
+                        // Overflow wakes a scan after SCAN_FLOOR, never during backoff (board 17528).
+                        // Both arms start the same scan. Poll in fixed order so Tokio's random
+                        // choice cannot reorder MadSim timers on replay (board 17947).
                         let rested = tokio::time::sleep(Duration::from_secs(delay));
                         if delay == SCAN_EVERY {
-                            tokio::pin!(rested);
                             tokio::select! {
-                                () = &mut rested => {}
+                                biased;
+                                () = rested => {}
                                 () = async {
                                     tokio::time::sleep(SCAN_FLOOR).await;
                                     work.overflowed.notified().await;

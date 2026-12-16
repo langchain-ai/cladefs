@@ -1838,7 +1838,8 @@ const REACHED: &str = "cladefs-madsim-regions reached: ";
 /// one seed at least of [`REACHING`], as a case no seed takes to a mirror raced, a host crashed
 /// copying, a copy read with its cell's bucket out of reach, checks nothing of them and passes. A
 /// seed that fails fails it too. Each seed a process of its own, as the rules' searches' are
-/// ([`searched`]), and run once, as they are (`_needs_`, scripts/test.sh).
+/// ([`searched`]). Replay each seed: a timer registration order that differs between runs can
+/// change which mirror write takes its turn first, even when both runs finish (board 17947).
 #[test]
 fn mirrors_across_regions_needs_every_outcome_reached() {
     /// How many seeds it runs.
@@ -1849,14 +1850,15 @@ fn mirrors_across_regions_needs_every_outcome_reached() {
     let name = "regions::mirrors_across_regions_needs_every_outcome_reached";
     if let Ok(seed) = std::env::var(SEARCH_SEED) {
         let seed = seed.parse().expect("a seed is a number");
-        let runtime = madsim::runtime::Runtime::with_seed_and_config(seed, Default::default());
-        match runtime.block_on(mirrored(Plan::ALL)) {
-            Ok(reached) => {
-                let reached: Vec<String> =
-                    reached.iter().map(|(outcome, count)| format!("{outcome}={count}")).collect();
-                println!("{REACHED}{}", reached.join(";"));
-            }
-            Err(lost) => println!("{LOST}{lost}"),
+        let reached =
+            madsim::runtime::Runtime::check_determinism(seed, Default::default(), || async {
+                // The runtime discards the first return value. Report a loss on either run.
+                mirrored(Plan::ALL).await.inspect_err(|lost| println!("{LOST}{lost}"))
+            });
+        if let Ok(reached) = reached {
+            let reached: Vec<String> =
+                reached.iter().map(|(outcome, count)| format!("{outcome}={count}")).collect();
+            println!("{REACHED}{}", reached.join(";"));
         }
         return;
     }
