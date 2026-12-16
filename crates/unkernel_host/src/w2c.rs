@@ -1541,11 +1541,38 @@ mod tests {
 
     #[test]
     fn send_nosigpipe_returns_epipe_without_killing_host() {
+        // A concurrent fork (e.g. the sandbox test) can hold the peer past drop, even
+        // with CLOEXEC. Run alone so the close is final and only this child risks SIGPIPE.
+        const CHILD: &str = "CLADEFS_TEST_NOSIGPIPE_CHILD";
+        const SURVIVED: i32 = 42;
+        if std::env::var_os(CHILD).is_none() {
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", thread::current().name().unwrap()])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            // A filter matching zero tests would also exit successfully.
+            assert_eq!(status.code(), Some(SURVIVED), "SIGPIPE probe exited with {status}");
+            return;
+        }
+
+        // Rust normally ignores SIGPIPE, which would mask a missing MSG_NOSIGNAL or
+        // SO_NOSIGPIPE. A signal mask inherited across exec can also hide that bug.
+        // SAFETY: Only the isolated probe changes the disposition. Initialize the
+        // signal set before using it to unblock SIGPIPE on the sending thread.
+        unsafe {
+            assert_ne!(libc::signal(libc::SIGPIPE, libc::SIG_DFL), libc::SIG_ERR);
+            let mut set = std::mem::zeroed();
+            assert_eq!(libc::sigemptyset(&mut set), 0);
+            assert_eq!(libc::sigaddset(&mut set, libc::SIGPIPE), 0);
+            assert_eq!(libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut()), 0);
+        }
         let (host, peer) = create_vsock_socketpair().unwrap();
         drop(peer);
         let rc = send_nosigpipe(host.as_raw_fd(), b"ping");
         assert_eq!(rc, -1);
         assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EPIPE));
+        std::process::exit(SURVIVED);
     }
 
     #[test]
