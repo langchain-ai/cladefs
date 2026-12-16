@@ -91,6 +91,14 @@ class DigestTest(unittest.TestCase):
             "NO STATUS: //crates/virtio_extent:virtio_extent_fuzz_test",
         ])
 
+    def test_runner_errors_before_any_test_starts(self):
+        target = "//crates/cladefs:madsim_fuzz_test"
+        for error in ("error: Option 'nocapture' given more than once",
+                      "error: Unrecognized option: 'bad-option'"):
+            log = (f"==================== Test output for {target}:\n{error}\n"
+                   f"====================\n{target}   FAILED in 0.3s\n")
+            self.assertEqual(fuzz_digest.digest(log), [f"FAILED: {target}", f"  {error}"])
+
     def test_a_passing_run_says_nothing(self):
         self.assertEqual(fuzz_digest.digest(PASSED_OUTPUT + STATUSES.splitlines()[0]), [])
 

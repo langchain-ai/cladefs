@@ -63,7 +63,8 @@ def blocks(lines, start):
 
 def failures(lines):
     """What a failed target's output LINES say of why: its fuzz crashes (the fuzz engine says
-    each one's panic, sizes and replay command), or else its first few panics."""
+    each one's panic, sizes and replay command), its first few panics, or else the error the
+    runner stopped on before any test started."""
     out = []
     for head, body in blocks(lines, CRASH):
         out.append(f"crash in `{head.group(1)}`:")
@@ -77,6 +78,11 @@ def failures(lines):
             seen.append(key)
             out.append(f"panic in {head.group(1)} at {head.group(2)}:")
             out.extend(f"  {line}" for line in key[1])
+    if not out:
+        # libtest rejects invalid arguments before printing its test count.
+        first = next((line for line in lines if line.strip()), "")
+        if first.startswith("error:"):
+            out.append(first)
     return out
 
 
