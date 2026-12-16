@@ -23,6 +23,7 @@ cladefs_rust_library(
     name = "test_cases_host",
     srcs = _SRCS,
     crate_features = ["host"],
+    compile_data = glob(["src/**/*.c"]),
     crate_name = "test_cases",
     proc_macro_deps = [
         "//guest/tests/macros",

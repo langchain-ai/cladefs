@@ -1,0 +1,211 @@
+# SPDX-License-Identifier: GPL-2.0
+# Copyright 2026 The cladefs Authors.
+# Upstream: [PATCH v6 3/3], not yet public or merged.
+# Backported from c93c18bb0788 on v7.4-rc5; drop once the base kernel carries it.
+# cladefs: TASK-152 (reads of shared blocks undid each other's mappings); replaces 0010,
+# which v6 found unsafe without 0018 and 0019.
+fs/dax: do not replace existing shared DAX entry on read faults
+
+Commit c6f0b395b211 ("fsdax,xfs: set the shared flag when file extent is
+shared") replaced the write-only cow check in dax_insert_entry() with
+shared = iter->iomap.flags & IOMAP_F_SHARED so that
+dax_associate_entry() receives shared=true on read faults of shared
+extents as well as CoW write faults.
+
+However, unmap_mapping_pages() and XArray entry replacement were also
+switched from cow to shared. As a result, whenever a filesystem sets
+IOMAP_F_SHARED on DAX read faults (such as XFS on reflinked extents via
+xfs_read_iomap_begin()), every read fault on an already-populated entry
+zaps all mappings of this file for that range and replaces the XArray
+entry with an identical one.
+
+Two processes (or distinct VMAs) reading the same page of a reflinked
+DAX file then ping-pong: each read fault unmaps the other VMA's PTE,
+causing repeated page faults, XArray entry lock contention, and TLB
+shootdowns. Furthermore, a PTE read fault hitting an existing shared PMD
+entry unmaps and overwrites the PMD entry with a PTE-flagged entry.
+
+Keep shared for dax_associate_entry(), and restore cow = write && shared
+to gate unmap_mapping_pages(), entry replacement of existing real
+entries, and PAGECACHE_TAG_TOWRITE. First read faults on empty or zero
+entries still enter the insertion branch and pass shared=true to
+dax_associate_entry(), while subsequent read faults leave the existing
+PTE or PMD entry and other mappings intact when the cached entry covers
+the PFN returned by iomap.
+
+Add dax_entry_covers_pfn() so that if a cached entry disagrees with the
+PFN returned by iomap on a shared read fault (for example, if an earlier
+CoW write fault succeeded in dax_fault_iter() and advanced the iterator
+before xfs_reflink_end_cow() failed with -ENOSPC, leaving the CoW
+destination PFN cached while the data fork still maps the source block),
+the stale entry is still unmapped and replaced (downgrading first via
+dax_downgrade_pmd_entry() if a PTE read fault encounters a stale PMD)
+rather than incrementing the wrong folio's refcount and failing with
+VM_FAULT_SIGBUS. Read faults on non-shared extents are unchanged and
+still reuse whatever entry is cached.
+
+Note for stable backports: this patch depends on the two preceding
+patches ("fs/dax: downgrade PMD entry on PTE CoW write fault" and
+"fs/dax: revert CoW entry on fault failure"), because without them
+either a 4K CoW write into a PMD-mapped range or a failed CoW write
+fault can leave a stale entry in mapping->i_pages, causing subsequent
+shared reads to fail with SIGBUS once read faults stop overwriting
+existing entries. Do not backport this patch alone to <= 6.14 without
+adapted backports of the preceding patches.
+
+Fixes: c6f0b395b211 ("fsdax,xfs: set the shared flag when file extent is shared")
+Cc: <stable@vger.kernel.org> # see patch description, needs adjustments for <= 6.14
+Signed-off-by: Ramon Nogueira <ramon@echophase.com>
+
+diff --git a/fs/dax.c b/fs/dax.c
+--- a/fs/dax.c
++++ b/fs/dax.c
+@@ -641,9 +641,10 @@ void dax_unlock_mapping_entry(struct address_space *mapping, pgoff_t index,
+  *
+  * The exception to this downgrade path is for PMD entries that have
+  * real storage backing them.  We will leave these real PMD entries in
+- * the tree for non-CoW faults, and non-CoW PTE writes will simply dirty
+- * the entire PMD entry.  PTE CoW write faults downgrade real PMD entries
+- * via dax_downgrade_pmd_entry().
++ * the tree for non-CoW faults when they cover the faulting PFN, and
++ * non-CoW PTE writes will simply dirty the entire PMD entry.  PTE CoW
++ * write faults and shared PTE read faults hitting a stale PMD entry
++ * downgrade real PMD entries via dax_downgrade_pmd_entry().
+  *
+  * Note: Unlike filemap_fault() we don't honor FAULT_FLAG_RETRY flags. For
+  * persistent memory the benefit is doubtful. We can add that later if we can
+@@ -763,11 +764,11 @@ static bool dax_entry_has_hwpoison(void *entry)
+ 
+ /*
+  * Downgrade an existing locked real PMD entry to a locked order-0 DAX_EMPTY
+- * entry at xas->xa_index before inserting a PTE CoW entry, so xas_store()
+- * does not overwrite a multi-index PMD entry with an order-0 entry while
+- * leaving sibling slots and mapping->nrpages stale.  grab_mapping_entry(xas,
+- * mapping, 0) already downgrades zero and empty PMD entries, so *@entryp
+- * always refers to a real PFN.
++ * entry at xas->xa_index before inserting a PTE CoW or stale shared entry,
++ * so xas_store() does not overwrite a multi-index PMD entry with an order-0
++ * entry while leaving sibling slots and mapping->nrpages stale.
++ * grab_mapping_entry(xas, mapping, 0) already downgrades zero and empty PMD
++ * entries, so *@entryp always refers to a real PFN.
+  *
+  * Split the entry in place with xas_try_split() while keeping all split
+  * slots locked with the original DAX_PMD entry until the shift-0 leaf slot
+@@ -1231,12 +1232,30 @@ static bool dax_fault_is_synchronous(const struct iomap_iter *iter,
+ 		(iter->iomap.flags & IOMAP_F_DIRTY);
+ }
+ 
++/*
++ * Return true if a populated (non-zero, non-empty) DAX entry maps @pfn at
++ * @index, accounting for the subpage offset when @entry is a PMD entry.
++ */
++static bool dax_entry_covers_pfn(void *entry, pgoff_t index, unsigned long pfn)
++{
++	unsigned long entry_pfn;
++
++	if (dax_is_zero_entry(entry) || dax_is_empty_entry(entry))
++		return false;
++
++	entry_pfn = dax_to_pfn(entry);
++	if (dax_is_pmd_entry(entry))
++		return pfn == entry_pfn + (index & PG_PMD_COLOUR);
++	return pfn == entry_pfn;
++}
++
+ /*
+  * By this point grab_mapping_entry() (and dax_downgrade_pmd_entry() for PTE
+- * CoW faults) has ensured that we have a locked entry of the appropriate size
+- * so we don't have to worry about downgrading PMDs to PTEs.  If we happen to
+- * be trying to insert a PTE on a non-CoW fault and there is a PMD already in
+- * the tree, we will skip the insertion and just dirty the PMD as appropriate.
++ * CoW or stale shared faults) has ensured that we have a locked entry of the
++ * appropriate size so we don't have to worry about downgrading PMDs to PTEs.
++ * If we happen to be trying to insert a PTE on a non-CoW fault and there is
++ * a matching PMD already in the tree, we will skip the insertion and just
++ * dirty the PMD as appropriate.
+  */
+ static void *dax_insert_entry(struct xa_state *xas, struct vm_fault *vmf,
+ 		const struct iomap_iter *iter, void *entry, unsigned long pfn,
+@@ -1247,6 +1266,10 @@ static void *dax_insert_entry(struct xa_state *xas, struct vm_fault *vmf,
+ 	bool write = iter->flags & IOMAP_WRITE;
+ 	bool dirty = write && !dax_fault_is_synchronous(iter, vmf->vma);
+ 	bool shared = iter->iomap.flags & IOMAP_F_SHARED;
++	bool cow = write && shared;
++	bool stale = shared && !(flags & DAX_ZERO_PAGE) &&
++		!dax_is_zero_entry(entry) && !dax_is_empty_entry(entry) &&
++		!dax_entry_covers_pfn(entry, xas->xa_index, pfn);
+ 
+ 	if (old_dirty)
+ 		*old_dirty = false;
+@@ -1255,7 +1278,8 @@ static void *dax_insert_entry(struct xa_state *xas, struct vm_fault *vmf,
+ 		__mark_inode_dirty(mapping->host, I_DIRTY_PAGES);
+ 
+ 	if (!unmapped &&
+-	    (shared || (dax_is_zero_entry(entry) && !(flags & DAX_ZERO_PAGE)))) {
++	    (cow || stale ||
++	     (dax_is_zero_entry(entry) && !(flags & DAX_ZERO_PAGE)))) {
+ 		unsigned long index = xas->xa_index;
+ 		/* we are replacing a zero page with block mapping */
+ 		if (dax_is_pmd_entry(entry))
+@@ -1267,7 +1291,8 @@ static void *dax_insert_entry(struct xa_state *xas, struct vm_fault *vmf,
+ 
+ 	xas_reset(xas);
+ 	xas_lock_irq(xas);
+-	if (shared || dax_is_zero_entry(entry) || dax_is_empty_entry(entry)) {
++	if (cow || stale || dax_is_zero_entry(entry) ||
++	    dax_is_empty_entry(entry)) {
+ 		void *old;
+ 
+ 		dax_disassociate_entry(entry, mapping, false);
+@@ -1275,12 +1300,15 @@ static void *dax_insert_entry(struct xa_state *xas, struct vm_fault *vmf,
+ 					vmf->address, shared);
+ 
+ 		/*
+-		 * Only swap our new entry into the page cache if the current
+-		 * entry is a zero page or an empty entry.  If a normal PTE or
+-		 * PMD entry is already in the cache, we leave it alone.  This
+-		 * means that if we are trying to insert a PTE and the
+-		 * existing entry is a PMD, we will just leave the PMD in the
+-		 * tree and dirty it if necessary.
++		 * Only swap our new entry into the page cache on a CoW write
++		 * fault, when an existing shared entry disagrees with the PFN
++		 * returned by iomap (e.g. after a failed CoW remap), or if the
++		 * current entry is a zero page or an empty entry.  If a normal
++		 * matching PTE or PMD entry is already in the cache on a
++		 * non-CoW fault, we leave it alone.  This means that if we are
++		 * trying to insert a PTE and the existing entry is a PMD, we
++		 * will just leave the PMD in the tree and dirty it if
++		 * necessary.
+ 		 */
+ 		old = dax_lock_entry(xas, new_entry);
+ 		WARN_ON_ONCE(old != xa_mk_value(xa_to_value(entry) |
+@@ -1297,7 +1325,7 @@ static void *dax_insert_entry(struct xa_state *xas, struct vm_fault *vmf,
+ 	if (dirty)
+ 		xas_set_mark(xas, PAGECACHE_TAG_DIRTY);
+ 
+-	if (write && shared)
++	if (cow)
+ 		xas_set_mark(xas, PAGECACHE_TAG_TOWRITE);
+ 
+ 	xas_unlock_irq(xas);
+@@ -2077,6 +2105,7 @@ static vm_fault_t dax_fault_iter(struct vm_fault *vmf,
+ 	bool cow = write && (iomap->flags & IOMAP_F_SHARED);
+ 	unsigned long entry_flags = pmd ? DAX_PMD : 0;
+ 	bool unmapped = false;
++	bool stale_shared;
+ 	struct folio *folio;
+ 	vm_fault_t ret;
+ 	int err = 0;
+@@ -2105,7 +2134,11 @@ static vm_fault_t dax_fault_iter(struct vm_fault *vmf,
+ 	if (err)
+ 		return pmd ? VM_FAULT_FALLBACK : dax_fault_return(err);
+ 
+-	if (!pmd && cow && dax_is_pmd_entry(*entry)) {
++	stale_shared = (iomap->flags & IOMAP_F_SHARED) &&
++		!dax_is_zero_entry(*entry) && !dax_is_empty_entry(*entry) &&
++		!dax_entry_covers_pfn(*entry, xas->xa_index, pfn);
++
++	if (!pmd && (cow || stale_shared) && dax_is_pmd_entry(*entry)) {
+ 		err = dax_downgrade_pmd_entry(xas,
+ 					      vmf->vma->vm_file->f_mapping,
+ 					      iomap->dax_dev, entry);

@@ -49,12 +49,14 @@ tar -xf "$root/{kernel_tar}" -C "$src"
 # Apply cladefs's patch series and overlay guest/linux driver sources.
 for patch in \\
     0003-virtio-extent.patch \\
-    0010-dax-read-replaces-no-entry-naming-its-page.patch \\
     0011-dax-a-folio-put-for-good-keeps-no-share-count.patch \\
     0014-fs-rotate-inodes-whose-page-cache-could-not-be-dropped.patch \\
     0015-fs-dont-lose-inodes-another-lru-walker-is-isolating.patch \\
     0016-dax-ops-flush-hook.patch \\
-    0017-dax-flush-dirty-entries-before-layout-break-delete.patch; do
+    0017-dax-flush-dirty-entries-before-layout-break-delete.patch \\
+    0018-dax-downgrade-pmd-entry-on-pte-cow-write-fault.patch \\
+    0019-dax-revert-cow-entry-on-fault-failure.patch \\
+    0020-dax-do-not-replace-existing-shared-entry-on-read-faults.patch; do
     patch -d "$src" -p1 -s < "$root/guest/linux/patches/$patch"
 done
 
@@ -76,7 +78,8 @@ if [[ "{debug}" == "1" ]]; then
     "$src/scripts/config" --file "$src/.config" --enable DEBUG_KERNEL --enable PROVE_LOCKING \\
         --enable DEBUG_ATOMIC_SLEEP --enable DEBUG_LIST --enable KCSAN --enable DEBUG_FS \\
         --enable FAULT_INJECTION --enable FAILSLAB --enable FAIL_PAGE_ALLOC \\
-        --enable FAULT_INJECTION_DEBUG_FS --enable FAULT_INJECTION_STACKTRACE_FILTER
+        --enable FAULT_INJECTION_DEBUG_FS --enable FAULT_INJECTION_STACKTRACE_FILTER \\
+        --enable XFS_DEBUG
 fi
 if [[ "{kasan}" == "1" ]]; then
     "$src/scripts/config" --file "$src/.config" --enable DEBUG_KERNEL --enable KASAN \\

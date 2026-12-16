@@ -1,0 +1,299 @@
+# SPDX-License-Identifier: GPL-2.0
+# Copyright 2026 The cladefs Authors.
+# Upstream: [PATCH v6 2/3], not yet public or merged.
+# Backported from 9228e2cc5698 on v7.4-rc5; drop once the base kernel carries it.
+# 6.18: iomap_iter_advance() takes a u64 *length, so the PMD fault loop's
+# advance keeps its local length.
+fs/dax: revert CoW entry on fault failure
+
+In dax_fault_iter(), dax_insert_entry() installs the newly allocated CoW
+PFN into mapping->i_pages (associating its folio and marking it
+PAGECACHE_TAG_DIRTY / PAGECACHE_TAG_TOWRITE) before
+dax_iomap_copy_around(), dax_fault_synchronous_pfnp(), and
+vmf_insert_page_mkwrite() / vmf_insert_folio_pmd() run.
+
+If any of those steps fail on a PTE CoW write fault (for example
+dax_iomap_copy_around() returning -EIO, or vmf_insert_page_mkwrite() ->
+insert_page() -> get_locked_pte() returning NULL, yielding -ENOMEM /
+VM_FAULT_OOM), dax_iomap_pte_fault() skips iomap_iter_advance(), so on
+the next iomap_iter() call xfs_dax_write_iomap_end() sees written == 0
+and calls xfs_reflink_cancel_cow_range(), freeing the CoW block before
+dax_iomap_pte_fault() unlocks the stale CoW entry in mapping->i_pages.
+
+Similarly, in dax_iomap_pmd_fault(), advancing the iterator only checked
+ret != VM_FAULT_FALLBACK rather than !(ret & VM_FAULT_ERROR). When
+dax_iomap_copy_around() fails with -EIO (VM_FAULT_SIGBUS) or
+vmf_insert_folio_pmd() returns VM_FAULT_OOM, dax_iomap_pmd_fault() still
+called iomap_iter_advance(&iter, PMD_SIZE), causing
+xfs_dax_write_iomap_end() to commit an uncopied or failed CoW PMD extent.
+
+Leaving a freed CoW PFN in mapping->i_pages risks corrupting folio
+metadata if the filesystem reallocates the block to another file, and
+once shared read faults stop replacing existing entries (in the next
+patch), subsequent shared read faults on that offset fail persistently
+with VM_FAULT_SIGBUS because dax_fault_iter() increments the stale CoW
+folio's refcount while passing the data-fork page to
+vmf_insert_page_mkwrite().
+
+Add dax_revert_cow_entry() and call it from dax_fault_iter() whenever a
+CoW write fault returns VM_FAULT_ERROR after dax_insert_entry(). Sample
+whether the replaced real entry carried PAGECACHE_TAG_DIRTY or
+PAGECACHE_TAG_TOWRITE inside dax_insert_entry() under the i_pages lock
+it already holds (via an optional out-parameter, avoiding an extra lock
+acquisition and XArray walk). If the replaced entry was dirty (for
+example under cowextsize preallocation or always_cow), flush it with
+dax_flush() under dax_read_lock() before clearing dirty marks so
+unflushed stores on the original block (which remains the file's data
+after CoW cancellation) are not lost. Skip the flush if
+dax_iomap_copy_around() returned -EIO, which is treated as evidence of
+poison in the original block (a short copy_mc_to_kernel() or known bad
+blocks) whose direct-map alias x86 set_mce_nospec() may already have
+unmapped; if a page in the entry carries PageHWPoison (a best-effort
+check; memory_failure() marks the head page of a PMD entry rather than
+the failing subpage, so the whole entry is skipped); or if
+!dax_alive(dax_dev). Whenever the flush is skipped, record
+mapping_set_error(mapping, -EIO) so a subsequent fsync() cannot succeed
+silently. Other copy-around errors still flush the original block. Then
+under the i_pages lock, disassociate the CoW folio, replace the locked
+entry in place with a locked DAX_EMPTY entry of the same order
+(requiring no allocations), and clear PAGECACHE_TAG_DIRTY and
+PAGECACHE_TAG_TOWRITE, leaving mapping->nrpages balanced and letting the
+caller's dax_unlock_entry() unlock a clean empty entry.
+
+Because dax_revert_cow_entry() makes it more likely that an unlocked
+DAX_EMPTY entry sits in mapping->i_pages while another thread is in
+dax_finish_sync_fault(), also harden dax_insert_pfn_mkwrite() to reject
+DAX_EMPTY, DAX_ZERO_PAGE, and mismatched-PFN entries with
+VM_FAULT_NOPAGE rather than marking an empty entry dirty or mapping a
+disassociated PFN.
+
+Finally, tighten the advance check in dax_iomap_pmd_fault() to
+!(ret & VM_FAULT_ERROR) (which already includes VM_FAULT_FALLBACK),
+matching dax_iomap_pte_fault(), and change ret in dax_fault_iter() from
+int to vm_fault_t to match its return type and callers.
+
+Note for stable backports: this patch touches iomap_iter_advance()
+(introduced in v6.15) and needs adjustments for <= 6.14.
+
+Fixes: e5d6df73302c ("fsdax: replace mmap entry in case of CoW")
+Cc: <stable@vger.kernel.org> # see patch description, needs adjustments for <= 6.14
+Signed-off-by: Ramon Nogueira <ramon@echophase.com>
+
+diff --git a/fs/dax.c b/fs/dax.c
+--- a/fs/dax.c
++++ b/fs/dax.c
+@@ -1240,7 +1240,7 @@ static bool dax_fault_is_synchronous(const struct iomap_iter *iter,
+  */
+ static void *dax_insert_entry(struct xa_state *xas, struct vm_fault *vmf,
+ 		const struct iomap_iter *iter, void *entry, unsigned long pfn,
+-		unsigned long flags, bool unmapped)
++		unsigned long flags, bool unmapped, bool *old_dirty)
+ {
+ 	struct address_space *mapping = vmf->vma->vm_file->f_mapping;
+ 	void *new_entry = dax_make_entry(pfn, flags);
+@@ -1248,6 +1248,9 @@ static void *dax_insert_entry(struct xa_state *xas, struct vm_fault *vmf,
+ 	bool dirty = write && !dax_fault_is_synchronous(iter, vmf->vma);
+ 	bool shared = iter->iomap.flags & IOMAP_F_SHARED;
+ 
++	if (old_dirty)
++		*old_dirty = false;
++
+ 	if (dirty)
+ 		__mark_inode_dirty(mapping->host, I_DIRTY_PAGES);
+ 
+@@ -1282,6 +1285,10 @@ static void *dax_insert_entry(struct xa_state *xas, struct vm_fault *vmf,
+ 		old = dax_lock_entry(xas, new_entry);
+ 		WARN_ON_ONCE(old != xa_mk_value(xa_to_value(entry) |
+ 					DAX_LOCKED));
++		if (old_dirty && !dax_is_empty_entry(entry) &&
++		    !dax_is_zero_entry(entry))
++			*old_dirty = xas_get_mark(xas, PAGECACHE_TAG_DIRTY) ||
++				     xas_get_mark(xas, PAGECACHE_TAG_TOWRITE);
+ 		entry = new_entry;
+ 	} else {
+ 		xas_load(xas);	/* Walk the xa_state */
+@@ -1297,6 +1304,59 @@ static void *dax_insert_entry(struct xa_state *xas, struct vm_fault *vmf,
+ 	return entry;
+ }
+ 
++/*
++ * Roll back a newly inserted locked CoW entry to a locked DAX_EMPTY entry
++ * of the same order when the fault fails before advancing the iomap
++ * iterator.  Because the filesystem's iomap_end callback may cancel and
++ * free the CoW block when written == 0, leaving the CoW PFN in
++ * mapping->i_pages would expose a freed PFN to subsequent faults,
++ * writeback, or eviction.
++ *
++ * If @dirty_entry is non-NULL, it is the real pre-insert entry that carried
++ * PAGECACHE_TAG_DIRTY or PAGECACHE_TAG_TOWRITE; flush its cache lines before
++ * clearing dirty marks so unflushed stores on the original block (which
++ * remains the file's data after CoW cancellation) are not lost.  If the
++ * device is dead or the entry carries PageHWPoison, skip dax_flush() and
++ * record mapping_set_error(mapping, -EIO) instead.
++ *
++ * The caller holds the DAX entry lock on *@entryp and still holds the
++ * entry lock (now on the replacement DAX_EMPTY entry) on return, so it
++ * must still call dax_unlock_entry().
++ */
++static void dax_revert_cow_entry(struct xa_state *xas,
++				 struct address_space *mapping,
++				 struct dax_device *dax_dev, void **entryp,
++				 void *dirty_entry)
++{
++	void *entry = *entryp;
++	bool pmd = dax_is_pmd_entry(entry);
++	void *empty = dax_make_entry(0, DAX_EMPTY | (pmd ? DAX_PMD : 0));
++	void *old;
++	int id;
++
++	id = dax_read_lock();
++	if (dirty_entry) {
++		void *kaddr = page_address(pfn_to_page(dax_to_pfn(dirty_entry)));
++
++		if (dax_alive(dax_dev) && !dax_entry_has_hwpoison(dirty_entry))
++			dax_flush(dax_dev, kaddr,
++				  PAGE_SIZE << dax_entry_order(dirty_entry));
++		else
++			mapping_set_error(mapping, -EIO);
++	}
++	xas_reset(xas);
++	xas_lock_irq(xas);
++	dax_disassociate_entry(entry, mapping, false);
++	old = dax_lock_entry(xas, empty);
++	WARN_ON_ONCE(old != xa_mk_value(xa_to_value(entry) | DAX_LOCKED));
++	xas_clear_mark(xas, PAGECACHE_TAG_DIRTY);
++	xas_clear_mark(xas, PAGECACHE_TAG_TOWRITE);
++	xas_unlock_irq(xas);
++	dax_read_unlock(id);
++
++	*entryp = empty;
++}
++
+ static int dax_writeback_one(struct xa_state *xas, struct dax_device *dax_dev,
+ 		struct address_space *mapping, void *entry)
+ {
+@@ -1564,7 +1624,7 @@ static vm_fault_t dax_load_hole(struct xa_state *xas, struct vm_fault *vmf,
+ 	vm_fault_t ret;
+ 
+ 	*entry = dax_insert_entry(xas, vmf, iter, *entry, pfn, DAX_ZERO_PAGE,
+-				  false);
++				  false, NULL);
+ 
+ 	ret = vmf_insert_page_mkwrite(vmf, pfn_to_page(pfn), false);
+ 	trace_dax_load_hole(inode, vmf, ret);
+@@ -1588,7 +1648,7 @@ static vm_fault_t dax_pmd_load_hole(struct xa_state *xas, struct vm_fault *vmf,
+ 	}
+ 
+ 	*entry = dax_insert_entry(xas, vmf, iter, *entry, folio_pfn(zero_folio),
+-				  DAX_PMD | DAX_ZERO_PAGE, false);
++				  DAX_PMD | DAX_ZERO_PAGE, false, NULL);
+ 
+ 	ret = vmf_insert_folio_pmd(vmf, zero_folio, false);
+ 	if (ret == VM_FAULT_NOPAGE)
+@@ -2014,11 +2074,15 @@ static vm_fault_t dax_fault_iter(struct vm_fault *vmf,
+ 	size_t size = pmd ? PMD_SIZE : PAGE_SIZE;
+ 	loff_t pos = (loff_t)xas->xa_index << PAGE_SHIFT;
+ 	bool write = iter->flags & IOMAP_WRITE;
++	bool cow = write && (iomap->flags & IOMAP_F_SHARED);
+ 	unsigned long entry_flags = pmd ? DAX_PMD : 0;
+ 	bool unmapped = false;
+ 	struct folio *folio;
+-	int ret, err = 0;
++	vm_fault_t ret;
++	int err = 0;
+ 	unsigned long pfn;
++	bool old_dirty = false;
++	void *old_entry;
+ 	void *kaddr;
+ 
+ 	if (!pmd && vmf->cow_page)
+@@ -2041,8 +2105,7 @@ static vm_fault_t dax_fault_iter(struct vm_fault *vmf,
+ 	if (err)
+ 		return pmd ? VM_FAULT_FALLBACK : dax_fault_return(err);
+ 
+-	if (!pmd && write && (iomap->flags & IOMAP_F_SHARED) &&
+-	    dax_is_pmd_entry(*entry)) {
++	if (!pmd && cow && dax_is_pmd_entry(*entry)) {
+ 		err = dax_downgrade_pmd_entry(xas,
+ 					      vmf->vma->vm_file->f_mapping,
+ 					      iomap->dax_dev, entry);
+@@ -2051,18 +2114,36 @@ static vm_fault_t dax_fault_iter(struct vm_fault *vmf,
+ 		unmapped = true;
+ 	}
+ 
++	old_entry = *entry;
+ 	*entry = dax_insert_entry(xas, vmf, iter, *entry, pfn, entry_flags,
+-				  unmapped);
++				  unmapped, cow ? &old_dirty : NULL);
+ 
+-	if (write && iomap->flags & IOMAP_F_SHARED) {
++	if (cow) {
+ 		err = dax_iomap_copy_around(pos, size, size, srcmap, kaddr);
+-		if (err)
+-			return dax_fault_return(err);
++		if (err) {
++			/*
++			 * Treat -EIO as evidence that the original block holds
++			 * poison (a short copy_mc_to_kernel() or known bad
++			 * blocks): its direct-map alias may already be unmapped
++			 * even though no page of the old entry carries
++			 * PageHWPoison.  Do not flush it on rollback; record the
++			 * error instead.  Other errors still flush it.
++			 */
++			if (err == -EIO && old_dirty) {
++				mapping_set_error(vmf->vma->vm_file->f_mapping,
++						  -EIO);
++				old_dirty = false;
++			}
++			ret = dax_fault_return(err);
++			goto out;
++		}
+ 	}
+ 
+ 	folio = dax_to_folio(*entry);
+-	if (dax_fault_is_synchronous(iter, vmf->vma))
+-		return dax_fault_synchronous_pfnp(pfnp, pfn);
++	if (dax_fault_is_synchronous(iter, vmf->vma)) {
++		ret = dax_fault_synchronous_pfnp(pfnp, pfn);
++		goto out;
++	}
+ 
+ 	folio_ref_inc(folio);
+ 	if (pmd)
+@@ -2071,6 +2152,12 @@ static vm_fault_t dax_fault_iter(struct vm_fault *vmf,
+ 		ret = vmf_insert_page_mkwrite(vmf, pfn_to_page(pfn), write);
+ 	folio_put(folio);
+ 
++out:
++	if (cow && (ret & VM_FAULT_ERROR))
++		dax_revert_cow_entry(xas, vmf->vma->vm_file->f_mapping,
++				     iomap->dax_dev, entry,
++				     old_dirty ? old_entry : NULL);
++
+ 	return ret;
+ }
+ 
+@@ -2249,7 +2336,7 @@ static vm_fault_t dax_iomap_pmd_fault(struct vm_fault *vmf, unsigned long *pfnp,
+ 			continue; /* actually breaks out of the loop */
+ 
+ 		ret = dax_fault_iter(vmf, &iter, pfnp, &xas, &entry, true);
+-		if (ret != VM_FAULT_FALLBACK) {
++		if (!(ret & VM_FAULT_ERROR)) {
+ 			u64 length = PMD_SIZE;
+ 			iter.status = iomap_iter_advance(&iter, &length);
+ 		}
+@@ -2320,9 +2407,11 @@ static vm_fault_t dax_insert_pfn_mkwrite(struct vm_fault *vmf,
+ 
+ 	xas_lock_irq(&xas);
+ 	entry = get_next_unlocked_entry(&xas, order);
+-	/* Did we race with someone splitting entry or so? */
+-	if (!entry || dax_is_conflict(entry) ||
+-	    (order == 0 && !dax_is_pte_entry(entry))) {
++	/* Did we race with someone splitting, reverting, or replacing entry? */
++	if (!entry || dax_is_conflict(entry) || dax_is_empty_entry(entry) ||
++	    dax_is_zero_entry(entry) ||
++	    (order == 0 && !dax_is_pte_entry(entry)) ||
++	    dax_to_pfn(entry) != pfn) {
+ 		put_unlocked_entry(&xas, entry, WAKE_NEXT);
+ 		xas_unlock_irq(&xas);
+ 		trace_dax_insert_pfn_mkwrite_no_entry(mapping->host, vmf,
