@@ -433,13 +433,6 @@ pub trait Bucket: BucketSend + BucketSync + 'static {
         node_local::sim_random_u64().unwrap_or_else(rand::random)
     }
 
-    #[cfg(all(feature = "wasm-client", not(feature = "full")))]
-    fn random_u64(&self) -> u64 {
-        let mut buf = [0u8; 8];
-        extent_keys::random::fill(&mut buf);
-        u64::from_le_bytes(buf)
-    }
-
     /// cladefs: the numbers of every bucket an ephemeral cell's reference may live in, including
     /// any newly recorded in the root bucket's authoritative registry (board 9966, hotbed question
     /// 543). `None` for an unrouted bucket, whose caller reads its own root directly

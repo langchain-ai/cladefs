@@ -30,12 +30,10 @@ import re
 import shutil
 import subprocess
 import sys
-from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+from pylib.layout import EXCLUSION_LISTS as KNOWN_LISTS, rust_sources
+from pylib.repo import ROOT
 
-# The lists of open bugs' failures, a line each: the task, then the failure.
-KNOWN_LISTS = ["crates/cladefs/tests/budget-known"]
 NEXTEST = ".config/nextest.toml"
 # Where cladefs's Rust tests are: not vendor/, Firecracker's and the guest kernel's sources.
 RUST = ["crates", "guest/tests"]
@@ -204,9 +202,7 @@ def check(root, states):
     unchecked)."""
     problems, fns = [], set()
     for directory in RUST:
-        for path in sorted((root / directory).rglob("*.rs")):
-            if "target" in path.relative_to(root).parts:
-                continue
+        for path in rust_sources(root / directory, relative_to=root, exclude={"target"}):
             text = path.read_text(errors="replace")
             problems += bare_ignores(path.relative_to(root), text)
             fns.update(TEST_FN.findall(text))

@@ -47,7 +47,7 @@
 //! ([`a_tenant_filling_its_disk_leaves_others_committing`], TASK-94).
 //! `crates/cladefs/mutants.sh` puts back a bug of each kind it exists to find, and sees it fail.
 
-use super::{BLOCK, LastWords, control, host, memory, read, within, write};
+use super::{BLOCK, LastWords, Poll, control, eventually, host, memory, read, within, write};
 use crate::cells::table;
 use crate::client::CellClient;
 use crate::disk;
@@ -1976,11 +1976,7 @@ fn run_hostile(
                 break;
             }
         }
-        let mut hung_up =
-            libc::pollfd { fd: stream.as_raw_fd(), events: libc::POLLRDHUP, revents: 0 };
-        // SAFETY: Polls the stream, which this keeps open, for 30 s at most.
-        let ready = unsafe { libc::poll(&mut hung_up, 1, 30_000) };
-        let_go = ready == 1 && hung_up.revents & libc::POLLRDHUP != 0;
+        let_go = hung_up(&stream, Duration::from_secs(30));
     }
     let raw = |bytes: &[u8]| {
         let _ = std::io::Write::write_all(&mut &stream, bytes);
@@ -2036,18 +2032,8 @@ fn a_compromised_vm_process_harms_no_tenant_beside_it() {
     // Where the paths mallory names relative to the daemon's directory are, should a daemon take
     // them: not the crate's.
     std::env::set_current_dir(dir.path()).unwrap();
-    let tenant = |name: &str, id: u64| {
-        let cells = dir.path().join(name);
-        std::fs::create_dir(&cells).unwrap();
-        let tenant = Tenant::new(id, &cells).unwrap();
-        let socket = dir.path().join(format!("{name}.sock"));
-        let listener = UnixListener::bind(&socket).unwrap();
-        let served = tenant.clone();
-        std::thread::spawn(move || serve_tenant(listener, served));
-        (cells, socket, tenant)
-    };
-    let (vms, mallory_socket, mallory) = tenant("mallory", MALLORY);
-    let (alices, alice_socket, alice_tenant) = tenant("alice", ALICE);
+    let (vms, mallory_socket, mallory) = served_tenant(dir.path(), "mallory", MALLORY);
+    let (alices, alice_socket, alice_tenant) = served_tenant(dir.path(), "alice", ALICE);
     let bob_socket = dir.path().join("bob.sock");
     let listener = UnixListener::bind(&bob_socket).unwrap();
     std::thread::spawn(move || serve(listener));
@@ -2753,12 +2739,7 @@ async fn page_ins_in_flight_are_bounded() {
 fn served_tenant(dir: &std::path::Path, name: &str, id: u64) -> (PathBuf, PathBuf, Arc<Tenant>) {
     let cells = dir.join(name);
     std::fs::create_dir(&cells).unwrap();
-    let tenant = Tenant::new(id, &cells).unwrap();
-    let socket = dir.join(format!("{name}.sock"));
-    let listener = UnixListener::bind(&socket).unwrap();
-    let served = tenant.clone();
-    std::thread::spawn(move || serve_tenant(listener, served));
-    (cells, socket, tenant)
+    super::serve_tenant_in(dir, name, id)
 }
 
 /// TASK-548: a connection lost partway through a payload the daemon admitted, which made no request
@@ -2789,18 +2770,12 @@ fn connections_lost_mid_payload_hold_none_of_their_tenants_bytes_in_flight() {
         // Admitted, its bytes taken, before the connection goes: the payload's, not a reply the
         // daemon is sending meanwhile, counted until it is sent, as OPEN's header, 72 bytes
         // (board 6878).
-        let deadline = std::time::Instant::now() + WAIT;
-        while mallory.in_flight().held() != MAX_PAYLOAD && std::time::Instant::now() < deadline {
-            std::thread::park_timeout(Duration::from_millis(10));
-        }
+        eventually(WAIT, Poll::Park(10), || mallory.in_flight().held() == MAX_PAYLOAD);
         assert_eq!(mallory.in_flight().held(), MAX_PAYLOAD, "admitted");
         stream.shutdown(std::net::Shutdown::Both).unwrap();
         drop((sender, receiver, stream));
     }
-    let deadline = std::time::Instant::now() + WAIT;
-    while mallory.in_flight().held() > 0 && std::time::Instant::now() < deadline {
-        std::thread::park_timeout(Duration::from_millis(10));
-    }
+    eventually(WAIT, Poll::Park(10), || mallory.in_flight().held() == 0);
     assert_eq!(mallory.in_flight().held(), 0, "the lost connection's bytes in flight");
     let (sender, mut receiver, _stream, cell) =
         super::raw_connection(&socket, &cells.join("other"), 1 << 30);
@@ -3029,18 +3004,8 @@ fn a_tenants_in_flight_data_is_bounded() {
     let dir = tempfile::tempdir().unwrap();
     // Two tenants, each flooding: mallory's many connections, alice's one, their bytes in flight
     // their own.
-    let tenant = |name: &str, id: u64| {
-        let cells = dir.path().join(name);
-        std::fs::create_dir(&cells).unwrap();
-        let tenant = Tenant::new(id, &cells).unwrap();
-        let socket = dir.path().join(format!("{name}.sock"));
-        let listener = UnixListener::bind(&socket).unwrap();
-        let served = tenant.clone();
-        std::thread::spawn(move || serve_tenant(listener, served));
-        (cells, socket, tenant)
-    };
-    let (mdir, msocket, mallory) = tenant("mallory", MALLORY);
-    let (adir, asocket, alice) = tenant("alice", ALICE);
+    let (mdir, msocket, mallory) = served_tenant(dir.path(), "mallory", MALLORY);
+    let (adir, asocket, alice) = served_tenant(dir.path(), "alice", ALICE);
     crate::memory::set_in_flight(Some(MALLORY), Some(IN_FLIGHT)).unwrap();
     crate::memory::set_in_flight(Some(ALICE), Some(IN_FLIGHT)).unwrap();
 
@@ -3154,25 +3119,10 @@ fn a_tenants_in_flight_data_is_bounded() {
     assert_eq!(alice_read.payload, super::pattern(2, MIB as usize), "alice read other data");
 }
 
-/// Whether `ready` holds within `wait`, looked at every 10 ms.
-fn comes_true(wait: Duration, ready: impl Fn() -> bool) -> bool {
-    let deadline = std::time::Instant::now() + wait;
-    while !ready() {
-        if std::time::Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::park_timeout(Duration::from_millis(10));
-    }
-    true
-}
-
 /// Whether the daemon hung `stream` up within `wait`: let its VM process go, or ended its
 /// connection.
 fn hung_up(stream: &UnixStream, wait: Duration) -> bool {
-    let mut hung_up = libc::pollfd { fd: stream.as_raw_fd(), events: libc::POLLRDHUP, revents: 0 };
-    let wait = libc::c_int::try_from(wait.as_millis()).unwrap();
-    // SAFETY: Polls the stream, which the caller keeps open, for `wait` at most.
-    let ready = unsafe { libc::poll(&mut hung_up, 1, wait) };
+    let (ready, hung_up) = super::poll_hangup(stream, wait);
     ready == 1 && hung_up.revents & libc::POLLRDHUP != 0
 }
 
@@ -3206,7 +3156,8 @@ fn idle_connections_hold_none_of_their_tenants_bytes_in_flight() {
             stream
         })
         .collect();
-    let full = comes_true(WAIT, || mallory.in_flight().held() == IDLE * MAX_PAYLOAD);
+    let full =
+        eventually(WAIT, Poll::Park(10), || mallory.in_flight().held() == IDLE * MAX_PAYLOAD);
     assert!(full, "{} MiB admitted", mallory.in_flight().held() >> 20);
     // Another VM process of the tenant's: its OPEN's path waits for room, which comes back.
     let opening = (socket.clone(), cells.join("store"));
@@ -3225,7 +3176,10 @@ fn idle_connections_hold_none_of_their_tenants_bytes_in_flight() {
     for (n, stream) in idle.iter().enumerate() {
         assert!(hung_up(stream, ended), "idle connection {n} still open");
     }
-    assert!(comes_true(ended, || mallory.in_flight().held() == 0), "the idle connections' bytes");
+    assert!(
+        eventually(ended, Poll::Park(10), || mallory.in_flight().held() == 0),
+        "the idle connections' bytes"
+    );
     drop(idle);
 
     // Replies left unread, by connections that stay open.
@@ -3253,14 +3207,17 @@ fn idle_connections_hold_none_of_their_tenants_bytes_in_flight() {
             (sender, receiver, stream)
         })
         .collect();
-    let queued = comes_true(WAIT, || crate::server::most_queued() > 0);
+    let queued = eventually(WAIT, Poll::Park(10), || crate::server::most_queued() > 0);
     assert!(queued, "no reply queued");
     for (n, (sender, _, stream)) in unread.iter().enumerate() {
         assert!(hung_up(stream, ended), "connection {n} leaving its reply unread kept");
         let sent = sender.send(Header::new(INFO, 4), &[], &[]);
         assert!(sent.as_ref().is_err_and(super::shut), "sent once let go: {sent:?}");
     }
-    assert!(comes_true(ended, || mallory.in_flight().held() == 0), "the unread replies' bytes");
+    assert!(
+        eventually(ended, Poll::Park(10), || mallory.in_flight().held() == 0),
+        "the unread replies' bytes"
+    );
 }
 
 /// Board 8463: an acknowledgement of a stage operation past the last the daemon sent lets its VM
@@ -3304,7 +3261,10 @@ fn acknowledgements_of_operations_never_sent_let_their_vm_process_go() {
     assert!(!pages.is_empty() && !pages.iter().any(free), "freed while it may map them");
     // Silent, it is let go, and they are free.
     assert!(hung_up(&vm.stream, WAIT), "a VM process silent kept");
-    assert!(comes_true(WAIT, || pages.iter().all(free)), "its pages kept once it was let go");
+    assert!(
+        eventually(WAIT, Poll::Park(10), || pages.iter().all(free)),
+        "its pages kept once it was let go"
+    );
 }
 
 /// Board 17875: a tenant flooding its room for as long as a test looks at the room it leaves others.
@@ -3395,13 +3355,13 @@ fn paced_payloads_leave_other_tenants_room_and_expire() {
             stream
         })
         .collect();
-    assert!(comes_true(WAIT, || mallory.in_flight().held() >= 4 * MAX_PAYLOAD));
+    assert!(eventually(WAIT, Poll::Park(10), || mallory.in_flight().held() >= 4 * MAX_PAYLOAD));
     // Mallory floods on, past the paced wave's deadline, for as long as Alice's I/O takes; Alice
     // starts once Mallory holds her half of the governed total and wants more.
     let flood = Flood::start(&socket, 12);
     let room = 4 * MAX_PAYLOAD;
     assert!(
-        comes_true(WAIT, || flooding(&[&mallory], room)),
+        eventually(WAIT, Poll::Park(10), || flooding(&[&mallory], room)),
         "Mallory's flood never took her room"
     );
     let pacing = std::thread::spawn(move || {
@@ -3441,7 +3401,7 @@ fn paced_payloads_leave_other_tenants_room_and_expire() {
     drop(flood);
     assert!(mallory.in_flight().peak() <= 4 * MAX_PAYLOAD);
     assert_eq!(pacing.join().unwrap(), 0, "paced connections survived the deadline");
-    assert!(comes_true(WAIT, || total.held() == 0));
+    assert!(eventually(WAIT, Poll::Park(10), || total.held() == 0));
 }
 
 /// Board 17162: even when two tenants each try to fill their 50% cap of a governed total pool,
@@ -3463,7 +3423,7 @@ fn reserved_in_flight_share_protects_third_tenant_from_two_flooders() {
     // must leave free in `total`, and want more.
     let room = 8 * MAX_PAYLOAD - crate::memory::RESERVED_IN_FLIGHT;
     assert!(
-        comes_true(WAIT, || flooding(&[&mallory, &eve], room)),
+        eventually(WAIT, Poll::Park(10), || flooding(&[&mallory, &eve], room)),
         "the two floods never took their room"
     );
     assert!(
@@ -3489,7 +3449,7 @@ fn reserved_in_flight_share_protects_third_tenant_from_two_flooders() {
     );
 
     drop(floods);
-    assert!(comes_true(WAIT, || total.held() == 0));
+    assert!(eventually(WAIT, Poll::Park(10), || total.held() == 0));
 }
 
 /// Board 8465: what tenants hold of the daemon together is bounded, however many there are, and
@@ -3523,13 +3483,17 @@ fn tenants_together_are_bounded_and_leave_another_room() {
     let mut floods = Vec::new();
     for ((_, socket, tenant), share) in tenants.iter().zip(shares) {
         floods.extend((0..EACH).map(|_| UnixStream::connect(socket).unwrap()));
-        let served = comes_true(WAIT, || tenant.connections() == share);
+        let served = eventually(WAIT, Poll::Park(10), || tenant.connections() == share);
         assert!(served, "{} of {share} connections served", tenant.connections());
     }
     // Refused, the rest are closed.
     let refused = || floods.iter().filter(|stream| hung_up(stream, Duration::ZERO)).count();
     let expected = 3 * EACH - shares.iter().sum::<usize>();
-    assert!(comes_true(WAIT, || refused() == expected), "{} refused of {expected}", refused());
+    assert!(
+        eventually(WAIT, Poll::Park(10), || refused() == expected),
+        "{} refused of {expected}",
+        refused()
+    );
     // The fourth's VM process connects, within its share, opens its cell, and commits.
     let (cells, socket, _) = &tenants[3];
     let opening = (socket.clone(), cells.join("store"));
@@ -3549,7 +3513,11 @@ fn tenants_together_are_bounded_and_leave_another_room() {
         // Refused, its connection closed: nothing to send.
         let _ = std::io::Write::write_all(&mut &*stream, said.as_bytes());
     }
-    assert!(comes_true(WAIT, || total.held() == 2 * MAX_PAYLOAD), "{} held", total.held());
+    assert!(
+        eventually(WAIT, Poll::Park(10), || total.held() == 2 * MAX_PAYLOAD),
+        "{} held",
+        total.held()
+    );
     assert!(total.peak() <= 2 * MAX_PAYLOAD, "{} MiB held at once", total.peak() >> 20);
     for (n, (_, _, tenant)) in tenants[..3].iter().enumerate() {
         let peak = tenant.in_flight().peak();
@@ -3804,15 +3772,10 @@ fn a_cell_filling_every_open_file_kind_stays_within_cell_open_files() {
 /// `len` bytes of `seed`'s that don't compress, as a closed segment's framing would otherwise
 /// shrink them.
 fn noise(seed: u64, len: usize) -> Vec<u8> {
-    let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
-    (0..len)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state as u8
-        })
-        .collect()
+    // Preserve these tests' initial xorshift state. test_data XORs the seed with MIX.
+    const MIX: u64 = 0x9e37_79b9_7f4a_7c15;
+    let state = seed.wrapping_mul(MIX) | 1;
+    cladefs_core::test_data::noise(state ^ MIX, len)
 }
 
 /// TASK-94: a tenant's VM processes fill no more of the host's disk than its limit, however many
@@ -3837,18 +3800,8 @@ fn a_tenant_filling_its_disk_leaves_others_committing() {
     const ALICES: u64 = 32;
     host();
     let dir = tempfile::tempdir().unwrap();
-    let tenant = |name: &str, id: u64| {
-        let cells = dir.path().join(name);
-        std::fs::create_dir(&cells).unwrap();
-        let tenant = Tenant::new(id, &cells).unwrap();
-        let socket = dir.path().join(format!("{name}.sock"));
-        let listener = UnixListener::bind(&socket).unwrap();
-        let served = tenant.clone();
-        std::thread::spawn(move || serve_tenant(listener, served));
-        (cells, socket, tenant)
-    };
-    let (mdir, msocket, mallory) = tenant("mallory", MALLORY);
-    let (adir, asocket, _alice) = tenant("alice", ALICE);
+    let (mdir, msocket, mallory) = served_tenant(dir.path(), "mallory", MALLORY);
+    let (adir, asocket, _alice) = served_tenant(dir.path(), "alice", ALICE);
     let taken = disk::count(Some(MALLORY)).unwrap().bytes;
     let limit = taken + ROOM;
     disk::set_limit(Some(MALLORY), Some(limit)).unwrap();

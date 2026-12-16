@@ -18,6 +18,7 @@ py_library(
         "test_guest_tags.py",
     ],
     imports = ["."],
+    deps = ["//scripts:pylib"],
 )
 
 _COMMON_DATA = [

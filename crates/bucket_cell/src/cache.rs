@@ -1470,7 +1470,7 @@ impl Shard {
         &self,
         key: &str,
         part: u64,
-    ) -> io::Result<Option<(extent_frame::Stored, Vec<u8>)>> {
+    ) -> io::Result<Option<extent_frame::Checked<Vec<u8>>>> {
         let stored = {
             let mut kept = self.kept.lock().unwrap();
             let Some(object) = kept.objects.get(key) else { return Ok(None) };
@@ -1482,9 +1482,10 @@ impl Shard {
             stored
         };
         let Some(bytes) = self.read(key, stored.range()).await? else { return Ok(None) };
-        if stored.check(&bytes).is_ok() {
-            return Ok(Some((stored, bytes)));
-        }
+        let bytes = match stored.check_vec(bytes) {
+            Ok(checked) => return Ok(Some(checked)),
+            Err((_, bytes)) => bytes,
+        };
         // Zeros are where no part is, a hole its filesystem reads as data (APFS fills those near
         // a write): what an opening counts kept unread, not a part gone bad.
         match bytes.iter().all(|&byte| byte == 0) {
@@ -1496,14 +1497,14 @@ impl Shard {
     }
 
     /// Reads part `part` of `key` into a reused direct-I/O bounce buffer, verifies the CRC from
-    /// the cache's tail (forgetting the part if corrupt), and passes `(stored, bytes)` to `f` in
+    /// the cache's tail (forgetting the part if corrupt), and passes the checked bytes to `f` in
     /// place without allocating an intermediate `Vec<u8>` (board 2530 / TASK-567, review 492
     /// #3097).
     async fn with_part<R>(
         &self,
         key: &str,
         part: u64,
-        f: impl FnOnce(extent_frame::Stored, &mut [u8]) -> R,
+        f: impl FnOnce(extent_frame::CheckedMut<'_>) -> R,
     ) -> io::Result<Option<R>> {
         let stored = {
             let mut kept = self.kept.lock().unwrap();
@@ -1518,8 +1519,8 @@ impl Shard {
         let mut callback = Some(f);
         let outcome = self
             .read_with(key, stored.range(), |bytes| {
-                if stored.check(bytes).is_ok() {
-                    Ok((callback.take().unwrap())(stored, bytes))
+                if let Ok(checked) = stored.check_mut(bytes) {
+                    Ok((callback.take().unwrap())(checked))
                 } else {
                     Err(bytes.iter().all(|&byte| byte == 0))
                 }
@@ -2803,7 +2804,7 @@ impl Cache {
     /// The stored bytes of part `part` of the object at `key`, if it is kept, and they pass the CRC
     /// its tail, kept with it, gives: one that fails is dropped.
     pub async fn part(&self, key: &str, part: u64) -> io::Result<Option<Vec<u8>>> {
-        Ok(self.part_meta(key, part).await?.map(|(_, bytes)| bytes))
+        Ok(self.part_meta(key, part).await?.map(extent_frame::Checked::into_inner))
     }
 
     /// Like [`Cache::part`], also returning the `Stored` metadata from the cache's tail whose CRC
@@ -2813,7 +2814,7 @@ impl Cache {
         &self,
         key: &str,
         part: u64,
-    ) -> io::Result<Option<(extent_frame::Stored, Vec<u8>)>> {
+    ) -> io::Result<Option<extent_frame::Checked<Vec<u8>>>> {
         if self.shards.len() == 1 {
             let s = &self.shards[0];
             if !s.is_initialized() || s.health.is_offline() {
@@ -2848,13 +2849,13 @@ impl Cache {
     }
 
     /// Reads part `part` of `key` into a reused direct-I/O bounce buffer, verifies the CRC from
-    /// the cache's tail, and invokes `f(stored, bytes)` in place without allocating an
+    /// the cache's tail, and invokes `f` on the checked bytes in place without allocating an
     /// intermediate `Vec<u8>` (board 2530 / TASK-567, review 492 #3097).
     pub async fn with_part<R>(
         &self,
         key: &str,
         part: u64,
-        mut f: impl FnMut(extent_frame::Stored, &mut [u8]) -> R,
+        mut f: impl FnMut(extent_frame::CheckedMut<'_>) -> R,
     ) -> io::Result<Option<R>> {
         if self.shards.len() == 1 {
             let s = &self.shards[0];

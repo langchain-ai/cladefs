@@ -2,12 +2,12 @@
 # was every tenant's once (TASK-79.17).
 # Kind: another tenant's
 # Killer: cladefsd::tests::hostile::a_compromised_vm_process_harms_no_tenant_beside_it
---- a/crates/cladefsd/src/server.rs
-+++ b/crates/cladefsd/src/server.rs
-@@ -3735,7 +3735,7 @@ impl Connection {
+--- a/crates/cladefsd/src/server/open.rs
++++ b/crates/cladefsd/src/server/open.rs
+@@ -89,7 +89,7 @@ impl Connection {
      /// it says ([`Opened`]): its tenant's arena, and the default one, each read-only (TASK-43,
      /// doc-26); the default tenant's as any other's (TASK-79.17).
-     fn memories(&self) -> [std::os::fd::BorrowedFd<'_>; 2] {
+     pub(super) fn memories(&self) -> [std::os::fd::BorrowedFd<'_>; 2] {
 -        let memory = self.image_memory();
 +        let memory = &Box::leak(Box::new(default_tenant().unwrap())).memory;
          [memory.memory.as_fd(), memory.public.as_fd()]

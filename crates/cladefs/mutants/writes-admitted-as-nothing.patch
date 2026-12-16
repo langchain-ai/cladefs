@@ -4,9 +4,9 @@
 # TASK-539.8).
 # Kind: disk
 # Killer: cladefsd::tests::hostile::a_tenant_filling_its_disk_leaves_others_committing
---- a/crates/local_cell/src/cell.rs
-+++ b/crates/local_cell/src/cell.rs
-@@ -2694,7 +2694,7 @@
+--- a/crates/local_cell/src/cell/write.rs
++++ b/crates/local_cell/src/cell/write.rs
+@@ -187,7 +187,7 @@
                          from_grant = true;
                          Some(pledge)
                      }

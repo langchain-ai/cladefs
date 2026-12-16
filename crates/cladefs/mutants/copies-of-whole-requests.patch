@@ -5,7 +5,7 @@
 # Killer: cladefsd::tests::hostile::what_requests_hold_is_within_the_credit
 --- a/crates/cladefs_core/src/open_cell.rs
 +++ b/crates/cladefs_core/src/open_cell.rs
-@@ -640,7 +640,7 @@
+@@ -666,7 +666,7 @@
      /// (TASK-149.17): which a VM process names, so that a connection of the extent daemon's held
      /// a copy of each of its requests' whole lengths, as many as it serves at once, past what the
      /// protocol bounds of it.

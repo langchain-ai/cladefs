@@ -17,6 +17,7 @@
 use std::path::PathBuf;
 
 use crate::proto;
+use tonic::{Code, Status};
 
 #[cfg(target_os = "linux")]
 pub(crate) mod cgroup;
@@ -34,6 +35,35 @@ pub(crate) mod jail;
 mod kvm_mmu;
 #[cfg(target_os = "linux")]
 mod net_linux;
+
+/// Maps a `libcladefs::Errno` to the corresponding gRPC [`Status`] without conflating distinct
+/// failure causes (e.g. host memory pressure `ENOMEM` vs disk I/O `EIO`).
+fn errno_status(what: &str, err: libcladefs::Errno) -> Status {
+    let code = match err {
+        libcladefs::Errno::ENOMEM | libcladefs::Errno::ENOSPC => Code::ResourceExhausted,
+        libcladefs::Errno::EINVAL => Code::InvalidArgument,
+        libcladefs::Errno::ENOENT => Code::NotFound,
+        libcladefs::Errno::EPERM | libcladefs::Errno::EACCES => Code::PermissionDenied,
+        libcladefs::Errno::EBUSY | libcladefs::Errno::EEXIST => Code::FailedPrecondition,
+        libcladefs::Errno::ENOTSUP => Code::Unimplemented,
+        _ => Code::Internal,
+    };
+    Status::new(code, format!("{what}: {err:?}"))
+}
+
+/// The root is writable. Each extra disk retains its individual access mode.
+fn cell_grants(
+    root: libcladefs::CellId,
+    extras: impl ExactSizeIterator<Item = Result<(libcladefs::CellId, bool), Status>>,
+) -> Result<Vec<libcladefs::VmCellGrant>, Status> {
+    let mut grants = Vec::with_capacity(1 + extras.len());
+    grants.push(libcladefs::VmCellGrant { version: 0, cell: root, read_only: false });
+    for disk in extras {
+        let (cell, read_only) = disk?;
+        grants.push(libcladefs::VmCellGrant { version: 0, cell, read_only });
+    }
+    Ok(grants)
+}
 
 /// How a machine ended.
 #[derive(Debug, Clone, PartialEq, Eq)]

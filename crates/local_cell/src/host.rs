@@ -3483,7 +3483,6 @@ fn read_bounded_description_at(
     name: &std::ffi::CStr,
     display_dir: &Path,
 ) -> Result<Option<String>, Error> {
-    use std::io::Read as _;
     use std::os::fd::FromRawFd as _;
 
     // SAFETY: `dir_fd` is a valid open directory fd and `name` is NUL-terminated.
@@ -3507,31 +3506,13 @@ fn read_bounded_description_at(
     // SAFETY: `raw` is a freshly opened valid file descriptor.
     let file = unsafe { std::fs::File::from_raw_fd(raw) };
     let meta = file.metadata()?;
-    if !meta.is_file() {
-        anyhow::bail!("{}/{} is not a regular file", display_dir.display(), DELETED);
-    }
-    if meta.len() > crate::MAX_DESCRIPTION_BYTES {
-        anyhow::bail!(
-            "{}/{} exceeds {} byte description limit ({} bytes)",
-            display_dir.display(),
-            DELETED,
-            crate::MAX_DESCRIPTION_BYTES,
-            meta.len()
-        );
-    }
-    let mut bytes = Vec::with_capacity(meta.len() as usize);
-    file.take(crate::MAX_DESCRIPTION_BYTES.saturating_add(1)).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > crate::MAX_DESCRIPTION_BYTES {
-        anyhow::bail!(
-            "{}/{} grew past {} byte description limit",
-            display_dir.display(),
-            DELETED,
-            crate::MAX_DESCRIPTION_BYTES
-        );
-    }
-    let text = String::from_utf8(bytes)
-        .with_context(|| format!("decoding {}/{} as UTF-8", display_dir.display(), DELETED))?;
-    Ok(Some(text))
+    read_description(
+        file,
+        meta.is_file(),
+        meta.len(),
+        format_args!("{}/{}", display_dir.display(), DELETED),
+    )
+    .map(Some)
 }
 
 #[cfg(all(unix, not(madsim)))]
@@ -4043,33 +4024,38 @@ pub fn create_host_ephemeral(
 /// parsing (review 333 #1980).
 fn read_bounded_description(path: &Path) -> Result<String, Error> {
     use host_fs::OpenOptionsExt as _;
-    use std::io::Read as _;
     let file = host_fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
     let meta = file.metadata()?;
-    if !meta.is_file() {
-        anyhow::bail!("{} is not a regular file", path.display());
+    read_description(file, meta.is_file(), meta.len(), path.display())
+}
+
+fn read_description(
+    file: impl std::io::Read,
+    regular: bool,
+    len: u64,
+    path: impl std::fmt::Display,
+) -> Result<String, Error> {
+    use std::io::Read as _;
+    if !regular {
+        anyhow::bail!("{} is not a regular file", path);
     }
-    if meta.len() > crate::MAX_DESCRIPTION_BYTES {
+    if len > crate::MAX_DESCRIPTION_BYTES {
         anyhow::bail!(
             "{} exceeds {} byte description limit ({} bytes)",
-            path.display(),
+            path,
             crate::MAX_DESCRIPTION_BYTES,
-            meta.len()
+            len
         );
     }
-    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    let mut bytes = Vec::with_capacity(len as usize);
     file.take(crate::MAX_DESCRIPTION_BYTES.saturating_add(1)).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > crate::MAX_DESCRIPTION_BYTES {
-        anyhow::bail!(
-            "{} grew past {} byte description limit",
-            path.display(),
-            crate::MAX_DESCRIPTION_BYTES
-        );
+        anyhow::bail!("{} grew past {} byte description limit", path, crate::MAX_DESCRIPTION_BYTES);
     }
-    String::from_utf8(bytes).with_context(|| format!("decoding {} as UTF-8", path.display()))
+    String::from_utf8(bytes).with_context(|| format!("decoding {} as UTF-8", path))
 }
 
 /// The description of the cell whose directory is `cell_dir`.

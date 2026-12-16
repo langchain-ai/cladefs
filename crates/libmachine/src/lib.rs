@@ -59,6 +59,8 @@ mod memory_backend;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod net;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod served;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod snapshot;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod stop;
@@ -94,7 +96,9 @@ pub use machine::{
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use memory::{MemoryLayout, MemoryRegion, RegionKind};
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub use memory_backend::{MemoryBackend, PersistedMemory};
+pub use memory_backend::{FirecrackerMemory, MemoryBackend, PersistedMemory};
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub use served::{Interrupt, Served};
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use snapshot::{FORMAT_VERSION as SNAPSHOT_FORMAT_VERSION, Snapshot, SnapshotRam};
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

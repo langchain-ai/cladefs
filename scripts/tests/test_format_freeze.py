@@ -7,11 +7,10 @@ user agreed (doc-28, board 10036), and of scripts/hooks/commit-msg, which runs i
 staged: in a repository of their own, a commit before and one after."""
 
 import subprocess
-import tempfile
 import unittest
-from pathlib import Path
 
 from script import SCRIPTS
+from pylib.git_repo_case import GitRepoCase
 
 CHECKER = SCRIPTS / "format-freeze.py"
 HOOK = SCRIPTS / "hooks" / "commit-msg"
@@ -26,34 +25,15 @@ pub const FORMAT: Format = Format::new("ephemeral host", 2, 3); // not frozen ye
 """
 
 
-class FormatFreezeTest(unittest.TestCase):
+class FormatFreezeTest(GitRepoCase):
     def setUp(self):
-        scratch = tempfile.TemporaryDirectory()
-        self.addCleanup(scratch.cleanup)
-        self.repo = Path(scratch.name)
-        self.git("init", "-q", "-b", "main")
-        self.git("config", "user.name", "Test")
-        self.git("config", "user.email", "test@example.com")
+        super().setUp()
+        self.init_repo()
         self.write("crates/bucket_cell/src/layout.rs", LAYOUT)
         self.write("crates/cladefs/src/ephemeral_host.rs", HOST)
         self.write("formats/bucket-layout/28/head.bin", "\x1c\x00\x00\x00")
         self.write("formats/bucket-layout/28/head.txt", "HeadV28 { .. }")
         self.base = self.commit("base")
-
-    def git(self, *args):
-        return subprocess.run(["git", "-C", self.repo, *args], check=True, capture_output=True,
-                              text=True).stdout.strip()
-
-    def write(self, path, text):
-        file = self.repo / path
-        file.parent.mkdir(parents=True, exist_ok=True)
-        file.write_text(text)
-
-    def edit(self, path, old, new):
-        file = self.repo / path
-        text = file.read_text()
-        self.assertIn(old, text)
-        file.write_text(text.replace(old, new, 1))
 
     def commit(self, message):
         self.git("add", "-A")

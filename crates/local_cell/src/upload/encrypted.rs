@@ -10,7 +10,7 @@
 use super::*;
 use crate::dir::read_file;
 use crate::layout::SegmentId;
-use crate::{BucketData, Description, MemDir};
+use crate::{BucketData, Description, File, MemDir};
 use bucket_cell::cell;
 use bucket_cell::fetch::{Fetcher, Limits, Memory, Priority};
 use bucket_cell::layout::{self, CellId, Head, Location, TEST_CELL, test_cell};

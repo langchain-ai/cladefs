@@ -18,6 +18,7 @@ use tokio::net::unix::OwnedWriteHalf;
 use tokio::sync::{mpsc, oneshot, watch};
 use tonic::{Code, Status};
 
+use super::{cell_grants, errno_status};
 use crate::cladefs::CladefsBackend;
 use crate::helper::wire::{self, Command, Event, How, Reply, command, event};
 use crate::proto;
@@ -62,18 +63,19 @@ pub(crate) fn default_helper() -> std::io::Result<PathBuf> {
     Ok(std::env::current_exe()?.with_file_name("machined-vm"))
 }
 
-/// Maps a `libcladefs::Errno` to the corresponding gRPC [`Status`].
-fn errno_status(what: &str, err: libcladefs::Errno) -> Status {
-    let code = match err {
-        libcladefs::Errno::ENOMEM | libcladefs::Errno::ENOSPC => Code::ResourceExhausted,
-        libcladefs::Errno::EINVAL => Code::InvalidArgument,
-        libcladefs::Errno::ENOENT => Code::NotFound,
-        libcladefs::Errno::EPERM | libcladefs::Errno::EACCES => Code::PermissionDenied,
-        libcladefs::Errno::EBUSY | libcladefs::Errno::EEXIST => Code::FailedPrecondition,
-        libcladefs::Errno::ENOTSUP => Code::Unimplemented,
-        _ => Code::Internal,
-    };
-    Status::new(code, format!("{what}: {err:?}"))
+fn grants(
+    root: &proto::Cell,
+    disks: &[proto::ExtraDisk],
+) -> Result<Vec<libcladefs::VmCellGrant>, Status> {
+    cell_grants(
+        libcladefs::CellId { tenant: root.tenant, id: root.cell },
+        disks.iter().map(|disk| {
+            let cell = disk.cell.ok_or_else(|| {
+                Status::invalid_argument(format!("extra_disks {:?}: missing cell", disk.tag))
+            })?;
+            Ok((libcladefs::CellId { tenant: cell.tenant, id: cell.cell }, disk.read_only))
+        }),
+    )
 }
 
 fn per_vm_cladefs_socket(vsock_socket: &Path) -> PathBuf {
@@ -91,25 +93,7 @@ impl Vm {
     ) -> Result<Self, Status> {
         let cladefs_setup = match (&ctx.cladefs, &spec.root) {
             (Some(daemon), Some(root)) => {
-                let mut grants = Vec::with_capacity(1 + spec.extra_disks.len());
-                grants.push(libcladefs::VmCellGrant {
-                    version: 0,
-                    cell: libcladefs::CellId { tenant: root.tenant, id: root.cell },
-                    read_only: false,
-                });
-                for disk in &spec.extra_disks {
-                    let cell = disk.cell.ok_or_else(|| {
-                        Status::invalid_argument(format!(
-                            "extra_disks {:?}: missing cell",
-                            disk.tag
-                        ))
-                    })?;
-                    grants.push(libcladefs::VmCellGrant {
-                        version: 0,
-                        cell: libcladefs::CellId { tenant: cell.tenant, id: cell.cell },
-                        read_only: disk.read_only,
-                    });
-                }
+                let grants = grants(root, &spec.extra_disks)?;
                 Some((daemon.clone(), grants))
             }
             _ => None,
@@ -140,25 +124,7 @@ impl Vm {
         // snapshot's recorded read-only tags match `restore.extra_disks` before opening any cell.
         let cladefs_setup = match (&ctx.cladefs, &restore.root) {
             (Some(daemon), Some(root)) => {
-                let mut grants = Vec::with_capacity(1 + restore.extra_disks.len());
-                grants.push(libcladefs::VmCellGrant {
-                    version: 0,
-                    cell: libcladefs::CellId { tenant: root.tenant, id: root.cell },
-                    read_only: false,
-                });
-                for disk in &restore.extra_disks {
-                    let cell = disk.cell.ok_or_else(|| {
-                        Status::invalid_argument(format!(
-                            "extra_disks {:?}: missing cell",
-                            disk.tag
-                        ))
-                    })?;
-                    grants.push(libcladefs::VmCellGrant {
-                        version: 0,
-                        cell: libcladefs::CellId { tenant: cell.tenant, id: cell.cell },
-                        read_only: disk.read_only,
-                    });
-                }
+                let grants = grants(root, &restore.extra_disks)?;
                 Some((daemon.clone(), grants))
             }
             _ => None,

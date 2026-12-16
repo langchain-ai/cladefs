@@ -3602,6 +3602,14 @@ pub(crate) async fn lookup_evicted_with_budget(
     (found.into_iter().map(|(d, (r, _))| (d, r)).collect(), err)
 }
 
+fn acceptable(cas: &Cas, exclude: &HashSet<(Sha, Remote)>, sha: &Sha, remote: &Remote) -> bool {
+    !exclude.contains(&(*sha, remote.clone())) && !cas.is_retired(sha, remote)
+}
+
+fn remaining_until(deadline: Instant) -> Duration {
+    deadline.saturating_duration_since(Instant::now())
+}
+
 async fn lookup_evicted_inner(
     cas: &Cas,
     wanted: &HashSet<Digest>,
@@ -3626,10 +3634,6 @@ async fn lookup_evicted_inner(
         }
     };
 
-    let acceptable = |sha: &Sha, remote: &Remote| -> bool {
-        !exclude.contains(&(*sha, remote.clone())) && !cas.is_retired(sha, remote)
-    };
-
     // Re-check the in-memory index (ONLY live-verified coordinates so an unverified manifest
     // cannot bypass Phase 1 live verification; board 16446) and any live-verified
     // `capture_discovered` coordinates in `evicted_progress` after acquiring the gate.
@@ -3641,7 +3645,7 @@ async fn lookup_evicted_inner(
                 .filter(|entry| entry.remote_verified)
                 .and_then(|entry| entry.remote.clone())
                 .filter(|remote| remote.stored.raw_len == digest.size)
-                && acceptable(&digest.sha, &remote)
+                && acceptable(cas, exclude, &digest.sha, &remote)
             {
                 found.insert(digest, (remote, None));
             }
@@ -3660,7 +3664,7 @@ async fn lookup_evicted_inner(
     let mut stale_discovered: Vec<Digest> = Vec::new();
     for &digest in wanted {
         if let Some(remote) = progress_map.get(&digest).and_then(|p| p.discovered.as_ref()) {
-            if acceptable(&digest.sha, remote) {
+            if acceptable(cas, exclude, &digest.sha, remote) {
                 found.entry(digest).or_insert_with(|| (remote.clone(), None));
             } else {
                 // Retained or captured coordinate was retired/excluded since the prior attempt:
@@ -3772,27 +3776,182 @@ async fn lookup_evicted_inner(
         true => started_scan + budget.deadline / 2,
         false => scan_deadline,
     };
-    let remaining_until = |deadline: Instant| deadline.saturating_duration_since(Instant::now());
-    let mut phase1_pages = 0usize;
-    let mut phase2_pages = 0usize;
-    let mut manifests_read = 0usize;
-    let mut packs_read = 0usize;
-    let mut phase1_exhausted = false;
-    let mut phase2_exhausted = false;
-    let mut p1_io_err = false;
-    let mut p2_io_err = false;
-    let mut first_err: Option<String> = None;
-    let mut seen_packs: HashSet<Arc<str>> = HashSet::new();
+    let mut scan = EvictedScan {
+        cas,
+        wanted,
+        exclude,
+        budget,
+        found,
+        first_err: None,
+        seen_packs: HashSet::new(),
+        manifest_skipped: HashMap::new(),
+        packs_read: 0,
+        manifests_read: 0,
+    };
+    let manifests = scan.manifests(p1_start.as_ref(), p1_cohort_reg, phase1_deadline).await;
+    let packs = scan.packs(p2_start.as_ref(), p2_cohort_reg, scan_deadline, run_phase2).await;
+    let EvictedScan { mut found, mut first_err, manifests_read, packs_read, .. } = scan;
+
+    // Harvest any coordinates captured concurrently by `remote::learn` or `Cas::confirm_remote`
+    // while Phase 1/2 ran (review 566 #3639). Snapshot under leaf lock, validate outside.
+    let concurrent_hits: Vec<(Digest, Remote)> = {
+        let progress = cas.refresher.evicted_progress.lock().unwrap();
+        wanted
+            .iter()
+            .filter(|d| !found.contains_key(*d))
+            .filter_map(|&d| progress.peek(&d).and_then(|p| p.discovered.clone()).map(|r| (d, r)))
+            .collect()
+    };
+    for (digest, remote) in concurrent_hits {
+        if !found.contains_key(&digest) && acceptable(cas, exclude, &digest.sha, &remote) {
+            found.insert(digest, (remote, None));
+        }
+    }
+
+    // Persist monotonic continuation for any digest whose scan did not finish both phases.
+    // Advance ONLY digests whose prior cursor matches the exact selected `p1_start`/`p2_start`
+    // cursor (including `covered_key` and `page_token`), so independent listings across a mutable
+    // day can never skip keys by sharing an equal page number (review 566 #3637, #3640, review 568
+    // #3650). While the overall call will still return an error (`UNAVAILABLE`), retain BOTH
+    // partial `found` hits AND proved-absent `done_absent` entries in `evicted_progress` (still
+    // receiving `capture_discovered` on any concurrent upload) so multi-digest batches converge
+    // instead of losing partial hits or cycling between completed digests (review 567 #3644, board
+    // 16065 / review 569 #3653). Clear all resolved entries once the call succeeds (`!returning_err`).
+    let mut any_incomplete = false;
+    let mut done_absent: Vec<(Digest, PhaseProgress, PhaseProgress, u64)> = Vec::new();
+    let progress_empty = {
+        let mut progress = cas.refresher.evicted_progress.lock().unwrap();
+        for &digest in wanted {
+            if found.contains_key(&digest) {
+                continue;
+            }
+            let prev = progress_map.get(&digest);
+            let prev_m = prev.map_or(PhaseProgress::NotStarted, |p| p.manifests.clone());
+            let prev_p = prev.map_or(PhaseProgress::NotStarted, |p| p.packs.clone());
+            let reg_gen = prev.map_or(new_reg_gen, |p| p.registered_gen);
+            let next_m = match &p1_start {
+                Some(start)
+                    if prev_m == *start && manifests.used_gen.is_some_and(|g| reg_gen <= g) =>
+                {
+                    manifests.end.clone()
+                }
+                _ => prev_m,
+            };
+            let next_p = match &p2_start {
+                Some(start) if prev_p == *start && packs.used_gen.is_some_and(|g| reg_gen <= g) => {
+                    packs.end.clone()
+                }
+                _ => prev_p,
+            };
+            let done = next_m == PhaseProgress::Complete
+                && (budget.max_packs == 0 || next_p == PhaseProgress::Complete);
+            if done {
+                done_absent.push((digest, next_m, next_p, reg_gen));
+            } else {
+                any_incomplete = true;
+                let discovered = progress.peek(&digest).and_then(|p| p.discovered.clone());
+                progress.insert(
+                    digest,
+                    ScanProgress {
+                        manifests: next_m,
+                        packs: next_p,
+                        registered_gen: reg_gen,
+                        discovered,
+                    },
+                );
+            }
+        }
+        let returning_err = found.len() < wanted.len() && (any_incomplete || first_err.is_some());
+        if returning_err {
+            for (&digest, (remote, _)) in &found {
+                let reg_gen = progress_map.get(&digest).map_or(new_reg_gen, |p| p.registered_gen);
+                progress.insert(
+                    digest,
+                    ScanProgress {
+                        manifests: PhaseProgress::Complete,
+                        packs: PhaseProgress::Complete,
+                        registered_gen: reg_gen,
+                        discovered: Some(remote.clone()),
+                    },
+                );
+            }
+            for (digest, next_m, next_p, reg_gen) in done_absent {
+                let discovered = progress.peek(&digest).and_then(|p| p.discovered.clone());
+                progress.insert(
+                    digest,
+                    ScanProgress {
+                        manifests: next_m,
+                        packs: next_p,
+                        registered_gen: reg_gen,
+                        discovered,
+                    },
+                );
+            }
+        } else {
+            for digest in found.keys() {
+                progress.remove(digest);
+            }
+            for (digest, _, _, _) in done_absent {
+                progress.remove(&digest);
+            }
+        }
+        let empty = progress.is_empty();
+        cas.refresher.has_evicted_progress.store(!empty, Ordering::Release);
+        empty
+    };
+
+    // Only clear root enumeration cursors when NO other lookup has pending progress in
+    // `evicted_progress`, so one succeeding lookup cannot erase another lookup's partial root
+    // pagination cursor (review 570 #3658).
+    if progress_empty {
+        cas.refresher.root_enum.lock().unwrap().clear_cursors();
+    }
+
+    if !found.is_empty() {
+        bucket_cell::buggify::probe("cas_evicted_found");
+    }
+    if found.len() == wanted.len() {
+        return (found, None);
+    }
+
+    if any_incomplete {
+        first_err.get_or_insert_with(|| {
+            format!(
+                "evicted coordinate scan exceeded budget ({} pages, \
+                 {manifests_read} manifests, {packs_read} packs)",
+                manifests.pages + packs.pages
+            )
+        });
+    }
+
+    (found, first_err)
+}
+
+/// Shared budget and evidence across manifest and live pack scans.
+struct EvictedScan<'a> {
+    cas: &'a Cas,
+    wanted: &'a HashSet<Digest>,
+    exclude: &'a HashSet<(Sha, Remote)>,
+    budget: EvictedBudget,
+    found: HashMap<Digest, (Remote, Option<u64>)>,
+    first_err: Option<String>,
+    seen_packs: HashSet<Arc<str>>,
     // Packs skipped in Phase 1 solely because a manifest did not contain `wanted`: maps
     // `pack_key -> manifest_fp` so Phase 2 skips the pack ONLY if its current live listing object
     // version is already certified in `Refresher::certified_packs` with that exact fingerprint
     // (review 730 #4474).
-    let mut manifest_skipped: HashMap<Arc<str>, [u8; 32]> = HashMap::new();
-    // Fingerprints observed per pack across Phase 1 manifests (`None` = conflicting manifests
-    // seen for that pack, so leave it out of `seen_packs` for Phase 2 live suffix verification;
-    // review 705 #4381).
-    let mut manifest_fps: HashMap<Arc<str>, Option<[u8; 32]>> = HashMap::new();
+    manifest_skipped: HashMap<Arc<str>, [u8; 32]>,
+    packs_read: usize,
+    manifests_read: usize,
+}
 
+struct ScanPhase {
+    end: PhaseProgress,
+    used_gen: Option<u64>,
+    pages: usize,
+}
+
+impl EvictedScan<'_> {
     // Lists one delimited page under `prefix`, respecting total scan deadline and page budget.
     #[allow(clippy::too_many_arguments)]
     async fn list_page(
@@ -3864,7 +4023,7 @@ async fn lookup_evicted_inner(
             }
         };
         loop {
-            let Some(listing) = list_page(
+            let Some(listing) = Self::list_page(
                 cas,
                 root,
                 after.as_deref(),
@@ -3952,55 +4111,55 @@ async fn lookup_evicted_inner(
         }
     }
 
-    // Phase 1: stream manifests forward from `p1_start` (days descending, opaque page tokens
-    // forwarded verbatim to `list_delimited`, keys ascending across multi-batch pages with
-    // client-side `after_key` filtering so slow/truncated pages always resume using the exact
-    // opaque page token; board 16056 / review 565 #3635, review 566 #3640, review 567 #3643,
-    // review 568 #3650).
-    let mut p1_end = p1_start.clone().unwrap_or(PhaseProgress::Complete);
-    let mut p1_used_gen: Option<u64> = None;
-    if let Some(p1_from) = p1_start.as_ref() {
-        let (used_gen, manifest_days) = list_day_prefixes(
-            cas,
-            &cas.settings.manifests(),
-            false,
-            p1_cohort_reg,
-            budget,
-            phase1_deadline,
-            &mut phase1_pages,
-            &mut phase1_exhausted,
-            &mut p1_io_err,
-            &mut first_err,
-        )
-        .await;
-        p1_used_gen = used_gen;
+    /// Phase 1: stream manifests forward from `p1_start` (days descending, opaque page tokens
+    /// forwarded verbatim to `list_delimited`, keys ascending across multi-batch pages with
+    /// client-side `after_key` filtering so slow/truncated pages always resume using the exact
+    /// opaque page token; board 16056 / review 565 #3635, review 566 #3640, review 567 #3643,
+    /// review 568 #3650).
+    async fn manifests(
+        &mut self,
+        p1_start: Option<&PhaseProgress>,
+        p1_cohort_reg: u64,
+        phase1_deadline: Instant,
+    ) -> ScanPhase {
+        let (cas, wanted, exclude, budget) = (self.cas, self.wanted, self.exclude, self.budget);
+        let mut phase1_pages = 0usize;
+        let mut phase1_exhausted = false;
+        let mut p1_io_err = false;
+        // Fingerprints observed per pack across Phase 1 manifests (`None` = conflicting manifests
+        // seen for that pack, so leave it out of `seen_packs` for Phase 2 live suffix verification;
+        // review 705 #4381).
+        let mut manifest_fps: HashMap<Arc<str>, Option<[u8; 32]>> = HashMap::new();
+        let mut p1_end = p1_start.cloned().unwrap_or(PhaseProgress::Complete);
+        let mut p1_used_gen: Option<u64> = None;
+        if let Some(p1_from) = p1_start {
+            let (used_gen, manifest_days) = Self::list_day_prefixes(
+                cas,
+                &cas.settings.manifests(),
+                false,
+                p1_cohort_reg,
+                budget,
+                phase1_deadline,
+                &mut phase1_pages,
+                &mut phase1_exhausted,
+                &mut p1_io_err,
+                &mut self.first_err,
+            )
+            .await;
+            p1_used_gen = used_gen;
 
-        if !phase1_exhausted && !p1_io_err {
-            let segments = forward_segments(manifest_days, p1_from);
-            'manifest_days: for (
-                day_idx,
-                (day_prefix, mut covered_key, mut page_index, mut page_token, mut after_key),
-            ) in segments.into_iter().enumerate()
-            {
-                if found.len() == wanted.len() || phase1_exhausted || p1_io_err {
-                    break;
-                }
-                if day_idx > 0 {
-                    // Every earlier day in `segments` completed cleanly.
-                    p1_end = p1_end.max(PhaseProgress::At {
-                        day: day_prefix.clone(),
-                        covered_key: covered_key.clone(),
-                        page_index,
-                        page_token: page_token.clone(),
-                        after_key: after_key.clone(),
-                    });
-                }
-                loop {
-                    if found.len() == wanted.len() || phase1_exhausted || p1_io_err {
-                        break 'manifest_days;
+            if !phase1_exhausted && !p1_io_err {
+                let segments = Self::forward_segments(manifest_days, p1_from);
+                'manifest_days: for (
+                    day_idx,
+                    (day_prefix, mut covered_key, mut page_index, mut page_token, mut after_key),
+                ) in segments.into_iter().enumerate()
+                {
+                    if self.found.len() == wanted.len() || phase1_exhausted || p1_io_err {
+                        break;
                     }
-                    if manifests_read >= budget.max_manifests {
-                        phase1_exhausted = true;
+                    if day_idx > 0 {
+                        // Every earlier day in `segments` completed cleanly.
                         p1_end = p1_end.max(PhaseProgress::At {
                             day: day_prefix.clone(),
                             covered_key: covered_key.clone(),
@@ -4008,68 +4167,12 @@ async fn lookup_evicted_inner(
                             page_token: page_token.clone(),
                             after_key: after_key.clone(),
                         });
-                        break 'manifest_days;
                     }
-                    let Some(listing) = list_page(
-                        cas,
-                        &day_prefix,
-                        page_token.as_deref(),
-                        budget,
-                        phase1_deadline,
-                        &mut phase1_pages,
-                        &mut phase1_exhausted,
-                        &mut p1_io_err,
-                        &mut first_err,
-                    )
-                    .await
-                    else {
-                        if phase1_exhausted && !p1_io_err {
-                            p1_end = p1_end.max(PhaseProgress::At {
-                                day: day_prefix.clone(),
-                                covered_key: covered_key.clone(),
-                                page_index,
-                                page_token: page_token.clone(),
-                                after_key: after_key.clone(),
-                            });
-                        }
-                        break 'manifest_days;
-                    };
-                    let last_listed_key =
-                        listing.objects.iter().map(|m| m.key.as_str()).max().map(str::to_owned);
-                    let mut keys: Vec<String> = listing
-                        .objects
-                        .into_iter()
-                        .map(|meta| meta.key)
-                        .filter(|key| {
-                            key.ends_with(".idx")
-                                && after_key.as_deref().is_none_or(|skip| key.as_str() > skip)
-                        })
-                        .collect();
-                    keys.sort_unstable();
-                    let room = budget.max_manifests.saturating_sub(manifests_read);
-                    let truncated = keys.len() > room;
-                    let reversed_single_batch = if truncated {
-                        // Keep ascending order when truncating mid-page so continuation advances
-                        // strictly past the exact last key read with zero skipped manifests.
-                        keys.truncate(room);
-                        phase1_exhausted = true;
-                        false
-                    } else if keys.len() <= MANIFEST_READS_AT_ONCE {
-                        // Entire page fits in a single batch: check newest-first deterministically
-                        // (#3608, #3627).
-                        keys.reverse();
-                        true
-                    } else {
-                        // Multi-batch page: keep ascending order so every completed batch advances
-                        // continuation even if a later batch hits the scan deadline (#3640).
-                        false
-                    };
-                    for batch in keys.chunks(MANIFEST_READS_AT_ONCE) {
-                        if found.len() == wanted.len() {
+                    loop {
+                        if self.found.len() == wanted.len() || phase1_exhausted || p1_io_err {
                             break 'manifest_days;
                         }
-                        let left = remaining_until(phase1_deadline);
-                        if left.is_zero() {
+                        if self.manifests_read >= budget.max_manifests {
                             phase1_exhausted = true;
                             p1_end = p1_end.max(PhaseProgress::At {
                                 day: day_prefix.clone(),
@@ -4080,268 +4183,273 @@ async fn lookup_evicted_inner(
                             });
                             break 'manifest_days;
                         }
-                        manifests_read += batch.len();
-                        let mut reads = futures::stream::iter(batch.iter().cloned())
-                            .map(|key| async move {
-                                let res = read_bounded_within(
-                                    cas,
-                                    &key,
-                                    format::MAX_MANIFEST_BYTES,
-                                    remaining_until(phase1_deadline),
-                                )
-                                .await;
-                                (key, res)
-                            })
-                            .buffered(MANIFEST_READS_AT_ONCE);
-                        let mut batch_io_err = false;
-                        let mut batch_timed_out = false;
-                        let mut last_completed_key: Option<String> = None;
-                        let mut verified_packs = 0usize;
-                        let max_verify_packs = if budget.max_packs > 0 {
-                            budget.max_packs
-                        } else {
-                            budget.max_manifests.max(1)
-                        };
-                        while !batch_io_err && !batch_timed_out {
-                            let step_left = remaining_until(phase1_deadline);
-                            if step_left.is_zero() {
-                                batch_timed_out = true;
-                                phase1_exhausted = true;
-                                break;
+                        let Some(listing) = Self::list_page(
+                            cas,
+                            &day_prefix,
+                            page_token.as_deref(),
+                            budget,
+                            phase1_deadline,
+                            &mut phase1_pages,
+                            &mut phase1_exhausted,
+                            &mut p1_io_err,
+                            &mut self.first_err,
+                        )
+                        .await
+                        else {
+                            if phase1_exhausted && !p1_io_err {
+                                p1_end = p1_end.max(PhaseProgress::At {
+                                    day: day_prefix.clone(),
+                                    covered_key: covered_key.clone(),
+                                    page_index,
+                                    page_token: page_token.clone(),
+                                    after_key: after_key.clone(),
+                                });
                             }
-                            let (key, res) =
-                                match tokio::time::timeout(step_left, reads.next()).await {
-                                    Ok(Some(item)) => item,
-                                    Ok(None) => break,
-                                    // Mark the search incomplete on timeout so absence is not authoritative.
-                                    Err(_) => {
-                                        batch_timed_out = true;
-                                        phase1_exhausted = true;
-                                        break;
-                                    }
-                                };
-                            let mut manifest_completed = true;
-                            match res {
-                                Ok(Some(bytes)) => {
-                                    match format::decode_manifest(&bytes, &cas.settings.packs()) {
-                                        Ok(entries) => {
-                                            for Listed { key: pack_key, table } in entries {
-                                                // Verify manifest table against live `DigestIndex`
-                                                // fingerprint, conflict quarantine, and earlier
-                                                // manifests in this scan; on any conflict, strip
-                                                // stale hits and leave `pack_key` out of
-                                                // `seen_packs` so Phase 2 reads its live pack
-                                                // suffix directly (review 705 #4381).
-                                                let fp = table_fingerprint(&table);
-                                                let conflicts = cas
-                                                    .is_conflict_quarantined(&pack_key)
-                                                    || cas.pack_table_conflicts(
-                                                        &pack_key, fp, &table,
-                                                    );
-                                                let manifest_mismatch = if conflicts {
-                                                    true
-                                                } else if let Some(prev) =
-                                                    manifest_fps.get(&pack_key)
-                                                {
-                                                    *prev != Some(fp)
-                                                } else if manifest_fps.len() < budget.max_seen_packs
-                                                {
-                                                    manifest_fps
-                                                        .insert(Arc::clone(&pack_key), Some(fp));
-                                                    false
-                                                } else {
-                                                    // Fingerprint cache full: cannot prove no
-                                                    // earlier manifest disagreed for `pack_key`,
-                                                    // so refuse to trust this manifest and leave
-                                                    // `pack_key` out of `seen_packs` for Phase 2
-                                                    // live suffix verification (review 713).
-                                                    true
-                                                };
-                                                if manifest_mismatch {
-                                                    if manifest_fps.len() < budget.max_seen_packs
-                                                        || manifest_fps.contains_key(&pack_key)
+                            break 'manifest_days;
+                        };
+                        let last_listed_key =
+                            listing.objects.iter().map(|m| m.key.as_str()).max().map(str::to_owned);
+                        let mut keys: Vec<String> = listing
+                            .objects
+                            .into_iter()
+                            .map(|meta| meta.key)
+                            .filter(|key| {
+                                key.ends_with(".idx")
+                                    && after_key.as_deref().is_none_or(|skip| key.as_str() > skip)
+                            })
+                            .collect();
+                        keys.sort_unstable();
+                        let room = budget.max_manifests.saturating_sub(self.manifests_read);
+                        let truncated = keys.len() > room;
+                        let reversed_single_batch = if truncated {
+                            // Keep ascending order when truncating mid-page so continuation advances
+                            // strictly past the exact last key read with zero skipped manifests.
+                            keys.truncate(room);
+                            phase1_exhausted = true;
+                            false
+                        } else if keys.len() <= MANIFEST_READS_AT_ONCE {
+                            // Entire page fits in a single batch: check newest-first deterministically
+                            // (#3608, #3627).
+                            keys.reverse();
+                            true
+                        } else {
+                            // Multi-batch page: keep ascending order so every completed batch advances
+                            // continuation even if a later batch hits the scan deadline (#3640).
+                            false
+                        };
+                        for batch in keys.chunks(MANIFEST_READS_AT_ONCE) {
+                            if self.found.len() == wanted.len() {
+                                break 'manifest_days;
+                            }
+                            let left = remaining_until(phase1_deadline);
+                            if left.is_zero() {
+                                phase1_exhausted = true;
+                                p1_end = p1_end.max(PhaseProgress::At {
+                                    day: day_prefix.clone(),
+                                    covered_key: covered_key.clone(),
+                                    page_index,
+                                    page_token: page_token.clone(),
+                                    after_key: after_key.clone(),
+                                });
+                                break 'manifest_days;
+                            }
+                            self.manifests_read += batch.len();
+                            let mut reads = futures::stream::iter(batch.iter().cloned())
+                                .map(|key| async move {
+                                    let res = read_bounded_within(
+                                        cas,
+                                        &key,
+                                        format::MAX_MANIFEST_BYTES,
+                                        remaining_until(phase1_deadline),
+                                    )
+                                    .await;
+                                    (key, res)
+                                })
+                                .buffered(MANIFEST_READS_AT_ONCE);
+                            let mut batch_io_err = false;
+                            let mut batch_timed_out = false;
+                            let mut last_completed_key: Option<String> = None;
+                            let mut verified_packs = 0usize;
+                            let max_verify_packs = if budget.max_packs > 0 {
+                                budget.max_packs
+                            } else {
+                                budget.max_manifests.max(1)
+                            };
+                            while !batch_io_err && !batch_timed_out {
+                                let step_left = remaining_until(phase1_deadline);
+                                if step_left.is_zero() {
+                                    batch_timed_out = true;
+                                    phase1_exhausted = true;
+                                    break;
+                                }
+                                let (key, res) =
+                                    match tokio::time::timeout(step_left, reads.next()).await {
+                                        Ok(Some(item)) => item,
+                                        Ok(None) => break,
+                                        // Mark the search incomplete on timeout so absence is not authoritative.
+                                        Err(_) => {
+                                            batch_timed_out = true;
+                                            phase1_exhausted = true;
+                                            break;
+                                        }
+                                    };
+                                let mut manifest_completed = true;
+                                match res {
+                                    Ok(Some(bytes)) => {
+                                        match format::decode_manifest(&bytes, &cas.settings.packs())
+                                        {
+                                            Ok(entries) => {
+                                                for Listed { key: pack_key, table } in entries {
+                                                    // Verify manifest table against live `DigestIndex`
+                                                    // fingerprint, conflict quarantine, and earlier
+                                                    // manifests in this scan; on any conflict, strip
+                                                    // stale hits and leave `pack_key` out of
+                                                    // `self.seen_packs` so Phase 2 reads its live pack
+                                                    // suffix directly (review 705 #4381).
+                                                    let fp = table_fingerprint(&table);
+                                                    let conflicts = cas
+                                                        .is_conflict_quarantined(&pack_key)
+                                                        || cas.pack_table_conflicts(
+                                                            &pack_key, fp, &table,
+                                                        );
+                                                    let manifest_mismatch = if conflicts {
+                                                        true
+                                                    } else if let Some(prev) =
+                                                        manifest_fps.get(&pack_key)
                                                     {
-                                                        manifest_fps
-                                                            .insert(Arc::clone(&pack_key), None);
+                                                        *prev != Some(fp)
+                                                    } else if manifest_fps.len()
+                                                        < budget.max_seen_packs
+                                                    {
+                                                        manifest_fps.insert(
+                                                            Arc::clone(&pack_key),
+                                                            Some(fp),
+                                                        );
+                                                        false
+                                                    } else {
+                                                        // Fingerprint cache full: cannot prove no
+                                                        // earlier manifest disagreed for `pack_key`,
+                                                        // so refuse to trust this manifest and leave
+                                                        // `pack_key` out of `self.seen_packs` for Phase 2
+                                                        // live suffix verification (review 713).
+                                                        true
+                                                    };
+                                                    if manifest_mismatch {
+                                                        if manifest_fps.len()
+                                                            < budget.max_seen_packs
+                                                            || manifest_fps.contains_key(&pack_key)
+                                                        {
+                                                            manifest_fps.insert(
+                                                                Arc::clone(&pack_key),
+                                                                None,
+                                                            );
+                                                        }
+                                                        self.seen_packs.remove(&pack_key);
+                                                        self.manifest_skipped.remove(&pack_key);
+                                                        self.found.retain(|_, (remote, _)| {
+                                                            remote.key.as_ref() != pack_key.as_ref()
+                                                        });
+                                                        continue;
                                                     }
-                                                    seen_packs.remove(&pack_key);
-                                                    manifest_skipped.remove(&pack_key);
-                                                    found.retain(|_, (remote, _)| {
-                                                        remote.key.as_ref() != pack_key.as_ref()
-                                                    });
-                                                    continue;
-                                                }
-                                                let mut matches_wanted = false;
-                                                for &(sha, stored) in &table.entries {
-                                                    let digest =
-                                                        Digest { sha, size: stored.raw_len };
-                                                    cas.refresher.note_bucket_digest(digest);
-                                                    if !matches_wanted
-                                                        && wanted.contains(&digest)
-                                                        && !found.contains_key(&digest)
-                                                    {
-                                                        let remote = Remote {
-                                                            key: Arc::clone(&pack_key),
-                                                            stored,
-                                                        };
-                                                        if acceptable(&sha, &remote) {
-                                                            matches_wanted = true;
+                                                    let mut matches_wanted = false;
+                                                    for &(sha, stored) in &table.entries {
+                                                        let digest =
+                                                            Digest { sha, size: stored.raw_len };
+                                                        cas.refresher.note_bucket_digest(digest);
+                                                        if !matches_wanted
+                                                            && wanted.contains(&digest)
+                                                            && !self.found.contains_key(&digest)
+                                                        {
+                                                            let remote = Remote {
+                                                                key: Arc::clone(&pack_key),
+                                                                stored,
+                                                            };
+                                                            if acceptable(
+                                                                cas, exclude, &sha, &remote,
+                                                            ) {
+                                                                matches_wanted = true;
+                                                            }
                                                         }
                                                     }
-                                                }
-                                                if !matches_wanted {
-                                                    // Record the manifest fingerprint instead of
-                                                    // unconditionally adding to `seen_packs`: Phase
-                                                    // 2 skips `pack_key` only if its live listing
-                                                    // version is already certified at `fp` (review
-                                                    // 730 #4474), and never skips `RejectAll`
-                                                    // replacement packs (review 623 #3929).
-                                                    if manifest_skipped.len()
-                                                        < budget.max_seen_packs
-                                                        && !cas.is_replaced_reject_all(&pack_key)
-                                                    {
-                                                        manifest_skipped
-                                                            .insert(Arc::clone(&pack_key), fp);
-                                                    }
-                                                    continue;
-                                                }
-                                                // Verify any manifest candidate against the live
-                                                // bucket pack before trusting it in `found`, under
-                                                // Phase 1's time and pack budgets, so a resumed
-                                                // scan whose `manifest_fps` map started empty (or
-                                                // a lone stale manifest) can never publish a
-                                                // missing action output (board 16410, review 714
-                                                // #4420, review 719 #4434–#4436).
-                                                if verified_packs >= max_verify_packs
-                                                    || (budget.max_packs > 0
-                                                        && packs_read >= budget.max_packs)
-                                                {
-                                                    batch_timed_out = true;
-                                                    phase1_exhausted = true;
-                                                    manifest_completed = false;
-                                                    break;
-                                                }
-                                                let verify_left = remaining_until(phase1_deadline);
-                                                if verify_left.is_zero() {
-                                                    batch_timed_out = true;
-                                                    phase1_exhausted = true;
-                                                    manifest_completed = false;
-                                                    break;
-                                                }
-                                                verified_packs += 1;
-                                                if budget.max_packs > 0 {
-                                                    packs_read += 1;
-                                                }
-                                                let needs_reconcile = match tokio::time::timeout(
-                                                    verify_left,
-                                                    read_table_stable(cas, &pack_key),
-                                                )
-                                                .await
-                                                {
-                                                    Ok(Ok(StableTable::Present {
-                                                        table: live_table,
-                                                        ..
-                                                    })) if table_fingerprint(&live_table) == fp => {
-                                                        if seen_packs.len() < budget.max_seen_packs
+                                                    if !matches_wanted {
+                                                        // Record the manifest fingerprint instead of
+                                                        // unconditionally adding to `self.seen_packs`: Phase
+                                                        // 2 skips `pack_key` only if its live listing
+                                                        // version is already certified at `fp` (review
+                                                        // 730 #4474), and never skips `RejectAll`
+                                                        // replacement packs (review 623 #3929).
+                                                        if self.manifest_skipped.len()
+                                                            < budget.max_seen_packs
                                                             && !cas
                                                                 .is_replaced_reject_all(&pack_key)
                                                         {
-                                                            seen_packs
-                                                                .insert(Arc::clone(&pack_key));
+                                                            self.manifest_skipped
+                                                                .insert(Arc::clone(&pack_key), fp);
                                                         }
-                                                        for (sha, stored) in live_table.entries {
-                                                            let digest = Digest {
-                                                                sha,
-                                                                size: stored.raw_len,
-                                                            };
-                                                            if wanted.contains(&digest)
-                                                                && !found.contains_key(&digest)
+                                                        continue;
+                                                    }
+                                                    // Verify any manifest candidate against the live
+                                                    // bucket pack before trusting it in `self.found`, under
+                                                    // Phase 1's time and pack budgets, so a resumed
+                                                    // scan whose `manifest_fps` map started empty (or
+                                                    // a lone stale manifest) can never publish a
+                                                    // missing action output (board 16410, review 714
+                                                    // #4420, review 719 #4434–#4436).
+                                                    if verified_packs >= max_verify_packs
+                                                        || (budget.max_packs > 0
+                                                            && self.packs_read >= budget.max_packs)
+                                                    {
+                                                        batch_timed_out = true;
+                                                        phase1_exhausted = true;
+                                                        manifest_completed = false;
+                                                        break;
+                                                    }
+                                                    let verify_left =
+                                                        remaining_until(phase1_deadline);
+                                                    if verify_left.is_zero() {
+                                                        batch_timed_out = true;
+                                                        phase1_exhausted = true;
+                                                        manifest_completed = false;
+                                                        break;
+                                                    }
+                                                    verified_packs += 1;
+                                                    if budget.max_packs > 0 {
+                                                        self.packs_read += 1;
+                                                    }
+                                                    let needs_reconcile =
+                                                        match tokio::time::timeout(
+                                                            verify_left,
+                                                            read_table_stable(cas, &pack_key),
+                                                        )
+                                                        .await
+                                                        {
+                                                            Ok(Ok(StableTable::Present {
+                                                                table: live_table,
+                                                                ..
+                                                            })) if table_fingerprint(
+                                                                &live_table,
+                                                            ) == fp =>
                                                             {
-                                                                let remote = Remote {
-                                                                    key: Arc::clone(&pack_key),
-                                                                    stored,
-                                                                };
-                                                                if acceptable(&sha, &remote) {
-                                                                    found.insert(
-                                                                        digest,
-                                                                        (remote, None),
+                                                                if self.seen_packs.len()
+                                                                    < budget.max_seen_packs
+                                                                    && !cas.is_replaced_reject_all(
+                                                                        &pack_key,
+                                                                    )
+                                                                {
+                                                                    self.seen_packs.insert(
+                                                                        Arc::clone(&pack_key),
                                                                     );
                                                                 }
-                                                            }
-                                                        }
-                                                        false
-                                                    }
-                                                    Ok(Ok(
-                                                        StableTable::Present { .. }
-                                                        | StableTable::NotFound
-                                                        | StableTable::Corrupt { .. },
-                                                    )) => true,
-                                                    Ok(Err(err)) => {
-                                                        batch_io_err = true;
-                                                        p1_io_err = true;
-                                                        manifest_completed = false;
-                                                        first_err.get_or_insert(err);
-                                                        break;
-                                                    }
-                                                    // Mark the search incomplete on timeout so absence is not authoritative.
-                                                    Err(_) => {
-                                                        batch_timed_out = true;
-                                                        phase1_exhausted = true;
-                                                        manifest_completed = false;
-                                                        break;
-                                                    }
-                                                };
-                                                if needs_reconcile {
-                                                    if manifest_fps.len() < budget.max_seen_packs
-                                                        || manifest_fps.contains_key(&pack_key)
-                                                    {
-                                                        manifest_fps
-                                                            .insert(Arc::clone(&pack_key), None);
-                                                    }
-                                                    seen_packs.remove(&pack_key);
-                                                    manifest_skipped.remove(&pack_key);
-                                                    found.retain(|_, (remote, _)| {
-                                                        remote.key.as_ref() != pack_key.as_ref()
-                                                    });
-                                                    // Quarantine BEFORE re-reading so an older
-                                                    // read can never overwrite a newer
-                                                    // reconciliation, and preserve the installed
-                                                    // generation as live-suffix provenance (review
-                                                    // 719 #4434, #4435).
-                                                    let q_gen = cas.quarantine_pack(&pack_key);
-                                                    let reconcile_left =
-                                                        remaining_until(phase1_deadline);
-                                                    if reconcile_left.is_zero() {
-                                                        batch_timed_out = true;
-                                                        phase1_exhausted = true;
-                                                        manifest_completed = false;
-                                                        break;
-                                                    }
-                                                    match tokio::time::timeout(
-                                                        reconcile_left,
-                                                        read_table_stable(cas, &pack_key),
-                                                    )
-                                                    .await
-                                                    {
-                                                        Ok(Ok(StableTable::Present {
-                                                            table: actual,
-                                                            ..
-                                                        })) => {
-                                                            if let Some(installed_gen) = cas
-                                                                .replace_pack_entries_if_current_gen(
-                                                                    &pack_key, &actual, q_gen,
-                                                                )
-                                                            {
-                                                                for (sha, stored) in actual.entries
+                                                                for (sha, stored) in
+                                                                    live_table.entries
                                                                 {
                                                                     let digest = Digest {
                                                                         sha,
                                                                         size: stored.raw_len,
                                                                     };
-                                                                    cas.refresher
-                                                                        .note_bucket_digest(digest);
                                                                     if wanted.contains(&digest)
-                                                                        && !found
+                                                                        && !self
+                                                                            .found
                                                                             .contains_key(&digest)
                                                                     {
                                                                         let remote = Remote {
@@ -4350,183 +4458,277 @@ async fn lookup_evicted_inner(
                                                                             ),
                                                                             stored,
                                                                         };
-                                                                        if !exclude.contains(&(
-                                                                            sha,
-                                                                            remote.clone(),
-                                                                        )) && !cas
-                                                                            .is_retired_pack_direct(
-                                                                                &sha, &remote,
-                                                                            )
-                                                                        {
-                                                                            found.insert(
+                                                                        if acceptable(
+                                                                            cas, exclude, &sha,
+                                                                            &remote,
+                                                                        ) {
+                                                                            self.found.insert(
                                                                                 digest,
-                                                                                (
-                                                                                    remote,
-                                                                                    Some(
-                                                                                        installed_gen,
-                                                                                    ),
-                                                                                ),
+                                                                                (remote, None),
                                                                             );
                                                                         }
                                                                     }
                                                                 }
+                                                                false
                                                             }
-                                                        }
-                                                        Ok(Ok(StableTable::NotFound)) => {
-                                                            // A concurrent replacement wins. Never retry against newer metadata.
-                                                            let _ = cas.retire_pack_if_current(
-                                                                &pack_key, q_gen,
+                                                            Ok(Ok(
+                                                                StableTable::Present { .. }
+                                                                | StableTable::NotFound
+                                                                | StableTable::Corrupt { .. },
+                                                            )) => true,
+                                                            Ok(Err(err)) => {
+                                                                batch_io_err = true;
+                                                                p1_io_err = true;
+                                                                manifest_completed = false;
+                                                                self.first_err.get_or_insert(err);
+                                                                break;
+                                                            }
+                                                            // Mark the search incomplete on timeout so absence is not authoritative.
+                                                            Err(_) => {
+                                                                batch_timed_out = true;
+                                                                phase1_exhausted = true;
+                                                                manifest_completed = false;
+                                                                break;
+                                                            }
+                                                        };
+                                                    if needs_reconcile {
+                                                        if manifest_fps.len()
+                                                            < budget.max_seen_packs
+                                                            || manifest_fps.contains_key(&pack_key)
+                                                        {
+                                                            manifest_fps.insert(
+                                                                Arc::clone(&pack_key),
+                                                                None,
                                                             );
                                                         }
-                                                        Ok(Ok(StableTable::Corrupt {
-                                                            meta_hash,
-                                                            ..
-                                                        })) => {
-                                                            // A concurrent replacement wins. Never retry against newer metadata.
-                                                            let _ = cas
-                                                                .retire_corrupt_pack_if_current(
-                                                                    &pack_key, q_gen, meta_hash,
-                                                                );
-                                                        }
-                                                        Ok(Err(err)) => {
-                                                            batch_io_err = true;
-                                                            p1_io_err = true;
-                                                            manifest_completed = false;
-                                                            first_err.get_or_insert(err);
-                                                            break;
-                                                        }
-                                                        // Mark the search incomplete on timeout so absence is not authoritative.
-                                                        Err(_) => {
+                                                        self.seen_packs.remove(&pack_key);
+                                                        self.manifest_skipped.remove(&pack_key);
+                                                        self.found.retain(|_, (remote, _)| {
+                                                            remote.key.as_ref() != pack_key.as_ref()
+                                                        });
+                                                        // Quarantine BEFORE re-reading so an older
+                                                        // read can never overwrite a newer
+                                                        // reconciliation, and preserve the installed
+                                                        // generation as live-suffix provenance (review
+                                                        // 719 #4434, #4435).
+                                                        let q_gen = cas.quarantine_pack(&pack_key);
+                                                        let reconcile_left =
+                                                            remaining_until(phase1_deadline);
+                                                        if reconcile_left.is_zero() {
                                                             batch_timed_out = true;
                                                             phase1_exhausted = true;
                                                             manifest_completed = false;
                                                             break;
                                                         }
+                                                        match tokio::time::timeout(
+                                                            reconcile_left,
+                                                            read_table_stable(cas, &pack_key),
+                                                        )
+                                                        .await
+                                                        {
+                                                            Ok(Ok(StableTable::Present {
+                                                                table: actual,
+                                                                ..
+                                                            })) => {
+                                                                if let Some(installed_gen) = cas
+                                                                    .replace_pack_entries_if_current_gen(
+                                                                        &pack_key, &actual, q_gen,
+                                                                    )
+                                                                {
+                                                                    for (sha, stored) in actual.entries
+                                                                    {
+                                                                        let digest = Digest {
+                                                                            sha,
+                                                                            size: stored.raw_len,
+                                                                        };
+                                                                        cas.refresher
+                                                                            .note_bucket_digest(digest);
+                                                                        if wanted.contains(&digest)
+                                                                            && !self.found
+                                                                                .contains_key(&digest)
+                                                                        {
+                                                                            let remote = Remote {
+                                                                                key: Arc::clone(
+                                                                                    &pack_key,
+                                                                                ),
+                                                                                stored,
+                                                                            };
+                                                                            if !exclude.contains(&(
+                                                                                sha,
+                                                                                remote.clone(),
+                                                                            )) && !cas
+                                                                                .is_retired_pack_direct(
+                                                                                    &sha, &remote,
+                                                                                )
+                                                                            {
+                                                                                self.found.insert(
+                                                                                    digest,
+                                                                                    (
+                                                                                        remote,
+                                                                                        Some(
+                                                                                            installed_gen,
+                                                                                        ),
+                                                                                    ),
+                                                                                );
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                            Ok(Ok(StableTable::NotFound)) => {
+                                                                // A concurrent replacement wins. Never retry against newer metadata.
+                                                                let _ = cas.retire_pack_if_current(
+                                                                    &pack_key, q_gen,
+                                                                );
+                                                            }
+                                                            Ok(Ok(StableTable::Corrupt {
+                                                                meta_hash,
+                                                                ..
+                                                            })) => {
+                                                                // A concurrent replacement wins. Never retry against newer metadata.
+                                                                let _ = cas
+                                                                    .retire_corrupt_pack_if_current(
+                                                                        &pack_key, q_gen, meta_hash,
+                                                                    );
+                                                            }
+                                                            Ok(Err(err)) => {
+                                                                batch_io_err = true;
+                                                                p1_io_err = true;
+                                                                manifest_completed = false;
+                                                                self.first_err.get_or_insert(err);
+                                                                break;
+                                                            }
+                                                            // Mark the search incomplete on timeout so absence is not authoritative.
+                                                            Err(_) => {
+                                                                batch_timed_out = true;
+                                                                phase1_exhausted = true;
+                                                                manifest_completed = false;
+                                                                break;
+                                                            }
+                                                        }
                                                     }
                                                 }
                                             }
-                                        }
-                                        Err(err) => {
-                                            cas.counts.corrupt.fetch_add(1, Ordering::Relaxed);
-                                            log::error!("cladefsd: CAS: {key}: {err}: skipped");
+                                            Err(err) => {
+                                                cas.counts.corrupt.fetch_add(1, Ordering::Relaxed);
+                                                log::error!("cladefsd: CAS: {key}: {err}: skipped");
+                                            }
                                         }
                                     }
+                                    Ok(None) => {}
+                                    Err(Unread::Corrupt(err)) => {
+                                        cas.counts.corrupt.fetch_add(1, Ordering::Relaxed);
+                                        log::error!("cladefsd: CAS: {err}: skipped");
+                                    }
+                                    Err(Unread::TimedOut(_)) => {
+                                        batch_timed_out = true;
+                                        phase1_exhausted = true;
+                                        manifest_completed = false;
+                                    }
+                                    Err(Unread::Unavailable(err)) => {
+                                        batch_io_err = true;
+                                        p1_io_err = true;
+                                        manifest_completed = false;
+                                        self.first_err.get_or_insert(err);
+                                    }
                                 }
-                                Ok(None) => {}
-                                Err(Unread::Corrupt(err)) => {
-                                    cas.counts.corrupt.fetch_add(1, Ordering::Relaxed);
-                                    log::error!("cladefsd: CAS: {err}: skipped");
-                                }
-                                Err(Unread::TimedOut(_)) => {
-                                    batch_timed_out = true;
-                                    phase1_exhausted = true;
-                                    manifest_completed = false;
-                                }
-                                Err(Unread::Unavailable(err)) => {
-                                    batch_io_err = true;
-                                    p1_io_err = true;
-                                    manifest_completed = false;
-                                    first_err.get_or_insert(err);
+                                if manifest_completed && !batch_io_err && !batch_timed_out {
+                                    last_completed_key = Some(key);
                                 }
                             }
-                            if manifest_completed && !batch_io_err && !batch_timed_out {
-                                last_completed_key = Some(key);
+                            if !reversed_single_batch && let Some(done_key) = last_completed_key {
+                                after_key = Some(done_key);
+                                covered_key = covered_key.max(after_key.clone());
+                                p1_end = p1_end.max(PhaseProgress::At {
+                                    day: day_prefix.clone(),
+                                    covered_key: covered_key.clone(),
+                                    page_index,
+                                    page_token: page_token.clone(),
+                                    after_key: after_key.clone(),
+                                });
+                            }
+                            if batch_io_err || batch_timed_out {
+                                break 'manifest_days;
                             }
                         }
-                        if !reversed_single_batch && let Some(done_key) = last_completed_key {
-                            after_key = Some(done_key);
-                            covered_key = covered_key.max(after_key.clone());
-                            p1_end = p1_end.max(PhaseProgress::At {
-                                day: day_prefix.clone(),
-                                covered_key: covered_key.clone(),
-                                page_index,
-                                page_token: page_token.clone(),
-                                after_key: after_key.clone(),
-                            });
-                        }
-                        if batch_io_err || batch_timed_out {
+                        if self.found.len() == wanted.len() || truncated {
                             break 'manifest_days;
                         }
-                    }
-                    if found.len() == wanted.len() || truncated {
-                        break 'manifest_days;
-                    }
-                    covered_key = covered_key.max(last_listed_key);
-                    match listing.next {
-                        Some(next) => {
-                            page_index = page_index.saturating_add(1);
-                            page_token = Some(next);
-                            after_key = None;
-                            p1_end = p1_end.max(PhaseProgress::At {
-                                day: day_prefix.clone(),
-                                covered_key: covered_key.clone(),
-                                page_index,
-                                page_token: page_token.clone(),
-                                after_key: None,
-                            });
+                        covered_key = covered_key.max(last_listed_key);
+                        match listing.next {
+                            Some(next) => {
+                                page_index = page_index.saturating_add(1);
+                                page_token = Some(next);
+                                after_key = None;
+                                p1_end = p1_end.max(PhaseProgress::At {
+                                    day: day_prefix.clone(),
+                                    covered_key: covered_key.clone(),
+                                    page_index,
+                                    page_token: page_token.clone(),
+                                    after_key: None,
+                                });
+                            }
+                            None => break,
                         }
-                        None => break,
                     }
                 }
-            }
-            if !phase1_exhausted && !p1_io_err && found.len() < wanted.len() {
-                p1_end = PhaseProgress::Complete;
+                if !phase1_exhausted && !p1_io_err && self.found.len() < wanted.len() {
+                    p1_end = PhaseProgress::Complete;
+                }
             }
         }
+        ScanPhase { end: p1_end, used_gen: p1_used_gen, pages: phase1_pages }
     }
 
-    // Phase 2: stream pack suffix tables not seen in Phase 1, forward from `p2_start` with an
-    // independent page, time, and opaque-token continuation budget so slow pages and >256 unlisted
-    // packs always make forward progress across retries (board 16057 / review 565 #3636, review
-    // 566 #3640, review 567 #3643, review 568 #3650).
-    let mut p2_end = p2_start.clone().unwrap_or(PhaseProgress::Complete);
-    let mut p2_used_gen: Option<u64> = None;
-    if found.len() < wanted.len()
-        && run_phase2
-        && !remaining_until(scan_deadline).is_zero()
-        && let Some(p2_from) = p2_start.as_ref()
-    {
-        let packs_root = cas.settings.packs();
-        let (used_gen, pack_days) = list_day_prefixes(
-            cas,
-            &packs_root,
-            true,
-            p2_cohort_reg,
-            budget,
-            scan_deadline,
-            &mut phase2_pages,
-            &mut phase2_exhausted,
-            &mut p2_io_err,
-            &mut first_err,
-        )
-        .await;
-        p2_used_gen = used_gen;
+    /// Phase 2: stream pack suffix tables not seen in Phase 1, forward from `p2_start` with an
+    /// independent page, time, and opaque-token continuation budget so slow pages and >256 unlisted
+    /// packs always make forward progress across retries (board 16057 / review 565 #3636, review
+    /// 566 #3640, review 567 #3643, review 568 #3650).
+    async fn packs(
+        &mut self,
+        p2_start: Option<&PhaseProgress>,
+        p2_cohort_reg: u64,
+        scan_deadline: Instant,
+        run_phase2: bool,
+    ) -> ScanPhase {
+        let (cas, wanted, exclude, budget) = (self.cas, self.wanted, self.exclude, self.budget);
+        let mut phase2_pages = 0usize;
+        let mut phase2_exhausted = false;
+        let mut p2_io_err = false;
+        let mut p2_end = p2_start.cloned().unwrap_or(PhaseProgress::Complete);
+        let mut p2_used_gen: Option<u64> = None;
+        if self.found.len() < wanted.len()
+            && run_phase2
+            && !remaining_until(scan_deadline).is_zero()
+            && let Some(p2_from) = p2_start
+        {
+            let packs_root = cas.settings.packs();
+            let (used_gen, pack_days) = Self::list_day_prefixes(
+                cas,
+                &packs_root,
+                true,
+                p2_cohort_reg,
+                budget,
+                scan_deadline,
+                &mut phase2_pages,
+                &mut phase2_exhausted,
+                &mut p2_io_err,
+                &mut self.first_err,
+            )
+            .await;
+            p2_used_gen = used_gen;
 
-        if !phase2_exhausted && !p2_io_err {
-            let segments = forward_segments(pack_days, p2_from);
-            'pack_days: for (
-                day_idx,
-                (day_prefix, mut covered_key, mut page_index, mut page_token, mut after_key),
-            ) in segments.into_iter().enumerate()
-            {
-                if found.len() == wanted.len() || phase2_exhausted || p2_io_err {
-                    break;
-                }
-                if day_idx > 0 {
-                    p2_end = p2_end.max(PhaseProgress::At {
-                        day: day_prefix.clone(),
-                        covered_key: covered_key.clone(),
-                        page_index,
-                        page_token: page_token.clone(),
-                        after_key: after_key.clone(),
-                    });
-                }
-                loop {
-                    if found.len() == wanted.len() || phase2_exhausted || p2_io_err {
-                        break 'pack_days;
+            if !phase2_exhausted && !p2_io_err {
+                let segments = Self::forward_segments(pack_days, p2_from);
+                'pack_days: for (
+                    day_idx,
+                    (day_prefix, mut covered_key, mut page_index, mut page_token, mut after_key),
+                ) in segments.into_iter().enumerate()
+                {
+                    if self.found.len() == wanted.len() || phase2_exhausted || p2_io_err {
+                        break;
                     }
-                    if packs_read >= budget.max_packs {
-                        phase2_exhausted = true;
+                    if day_idx > 0 {
                         p2_end = p2_end.max(PhaseProgress::At {
                             day: day_prefix.clone(),
                             covered_key: covered_key.clone(),
@@ -4534,76 +4736,12 @@ async fn lookup_evicted_inner(
                             page_token: page_token.clone(),
                             after_key: after_key.clone(),
                         });
-                        break 'pack_days;
                     }
-                    let Some(listing) = list_page(
-                        cas,
-                        &day_prefix,
-                        page_token.as_deref(),
-                        budget,
-                        scan_deadline,
-                        &mut phase2_pages,
-                        &mut phase2_exhausted,
-                        &mut p2_io_err,
-                        &mut first_err,
-                    )
-                    .await
-                    else {
-                        if phase2_exhausted && !p2_io_err {
-                            p2_end = p2_end.max(PhaseProgress::At {
-                                day: day_prefix.clone(),
-                                covered_key: covered_key.clone(),
-                                page_index,
-                                page_token: page_token.clone(),
-                                after_key: after_key.clone(),
-                            });
-                        }
-                        break 'pack_days;
-                    };
-                    let last_listed_key =
-                        listing.objects.iter().map(|m| m.key.as_str()).max().map(str::to_owned);
-                    let mut unlisted: Vec<(Arc<str>, u64)> = listing
-                        .objects
-                        .into_iter()
-                        .filter(|meta| {
-                            format::is_pack_key(&meta.key, &packs_root)
-                                && after_key.as_deref().is_none_or(|skip| meta.key.as_str() > skip)
-                        })
-                        .filter(|meta| {
-                            if seen_packs.contains(meta.key.as_str()) {
-                                return false;
-                            }
-                            if let Some(&fp) = manifest_skipped.get(meta.key.as_str())
-                                && let Some(mh) = meta_version_hash(meta)
-                                && cas.refresher.is_pack_certified_at(meta.key.as_str(), fp, mh)
-                            {
-                                return false;
-                            }
-                            true
-                        })
-                        .map(|meta| (Arc::<str>::from(meta.key), meta.size))
-                        .collect();
-                    unlisted.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-                    let room = budget.max_packs.saturating_sub(packs_read);
-                    let truncated = unlisted.len() > room;
-                    let reversed_single_batch = if truncated {
-                        unlisted.truncate(room);
-                        phase2_exhausted = true;
-                        false
-                    } else if unlisted.len() <= READS_AT_ONCE {
-                        unlisted.reverse();
-                        true
-                    } else {
-                        // Multi-batch page: keep ascending order so every completed batch advances
-                        // continuation even if a later batch times out (#3640).
-                        false
-                    };
-                    for batch in unlisted.chunks(READS_AT_ONCE) {
-                        if found.len() == wanted.len() {
+                    loop {
+                        if self.found.len() == wanted.len() || phase2_exhausted || p2_io_err {
                             break 'pack_days;
                         }
-                        let left = remaining_until(scan_deadline);
-                        if left.is_zero() {
+                        if self.packs_read >= budget.max_packs {
                             phase2_exhausted = true;
                             p2_end = p2_end.max(PhaseProgress::At {
                                 day: day_prefix.clone(),
@@ -4614,221 +4752,174 @@ async fn lookup_evicted_inner(
                             });
                             break 'pack_days;
                         }
-                        packs_read += batch.len();
-                        let mut reads = futures::stream::iter(batch.iter().cloned())
-                            .map(|(key, size)| async move {
-                                let suffix_gen = cas.quarantine_gen();
-                                let table = read_table_within(cas, &key, size, left).await;
-                                (key, suffix_gen, table)
+                        let Some(listing) = Self::list_page(
+                            cas,
+                            &day_prefix,
+                            page_token.as_deref(),
+                            budget,
+                            scan_deadline,
+                            &mut phase2_pages,
+                            &mut phase2_exhausted,
+                            &mut p2_io_err,
+                            &mut self.first_err,
+                        )
+                        .await
+                        else {
+                            if phase2_exhausted && !p2_io_err {
+                                p2_end = p2_end.max(PhaseProgress::At {
+                                    day: day_prefix.clone(),
+                                    covered_key: covered_key.clone(),
+                                    page_index,
+                                    page_token: page_token.clone(),
+                                    after_key: after_key.clone(),
+                                });
+                            }
+                            break 'pack_days;
+                        };
+                        let last_listed_key =
+                            listing.objects.iter().map(|m| m.key.as_str()).max().map(str::to_owned);
+                        let mut unlisted: Vec<(Arc<str>, u64)> = listing
+                            .objects
+                            .into_iter()
+                            .filter(|meta| {
+                                format::is_pack_key(&meta.key, &packs_root)
+                                    && after_key
+                                        .as_deref()
+                                        .is_none_or(|skip| meta.key.as_str() > skip)
                             })
-                            .buffered(READS_AT_ONCE);
-                        let mut batch_io_err = false;
-                        let mut batch_timed_out = false;
-                        while let Some((key, suffix_gen, table)) = reads.next().await {
-                            match table {
-                                Ok(table) => {
-                                    for (sha, stored) in table.entries {
-                                        let digest = Digest { sha, size: stored.raw_len };
-                                        cas.refresher.note_bucket_digest(digest);
-                                        if wanted.contains(&digest) && !found.contains_key(&digest)
-                                        {
-                                            let remote = Remote { key: Arc::clone(&key), stored };
-                                            if !exclude.contains(&(sha, remote.clone()))
-                                                && !cas.is_retired_pack_direct(&sha, &remote)
+                            .filter(|meta| {
+                                if self.seen_packs.contains(meta.key.as_str()) {
+                                    return false;
+                                }
+                                if let Some(&fp) = self.manifest_skipped.get(meta.key.as_str())
+                                    && let Some(mh) = meta_version_hash(meta)
+                                    && cas.refresher.is_pack_certified_at(meta.key.as_str(), fp, mh)
+                                {
+                                    return false;
+                                }
+                                true
+                            })
+                            .map(|meta| (Arc::<str>::from(meta.key), meta.size))
+                            .collect();
+                        unlisted.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+                        let room = budget.max_packs.saturating_sub(self.packs_read);
+                        let truncated = unlisted.len() > room;
+                        let reversed_single_batch = if truncated {
+                            unlisted.truncate(room);
+                            phase2_exhausted = true;
+                            false
+                        } else if unlisted.len() <= READS_AT_ONCE {
+                            unlisted.reverse();
+                            true
+                        } else {
+                            // Multi-batch page: keep ascending order so every completed batch advances
+                            // continuation even if a later batch times out (#3640).
+                            false
+                        };
+                        for batch in unlisted.chunks(READS_AT_ONCE) {
+                            if self.found.len() == wanted.len() {
+                                break 'pack_days;
+                            }
+                            let left = remaining_until(scan_deadline);
+                            if left.is_zero() {
+                                phase2_exhausted = true;
+                                p2_end = p2_end.max(PhaseProgress::At {
+                                    day: day_prefix.clone(),
+                                    covered_key: covered_key.clone(),
+                                    page_index,
+                                    page_token: page_token.clone(),
+                                    after_key: after_key.clone(),
+                                });
+                                break 'pack_days;
+                            }
+                            self.packs_read += batch.len();
+                            let mut reads = futures::stream::iter(batch.iter().cloned())
+                                .map(|(key, size)| async move {
+                                    let suffix_gen = cas.quarantine_gen();
+                                    let table = read_table_within(cas, &key, size, left).await;
+                                    (key, suffix_gen, table)
+                                })
+                                .buffered(READS_AT_ONCE);
+                            let mut batch_io_err = false;
+                            let mut batch_timed_out = false;
+                            while let Some((key, suffix_gen, table)) = reads.next().await {
+                                match table {
+                                    Ok(table) => {
+                                        for (sha, stored) in table.entries {
+                                            let digest = Digest { sha, size: stored.raw_len };
+                                            cas.refresher.note_bucket_digest(digest);
+                                            if wanted.contains(&digest)
+                                                && !self.found.contains_key(&digest)
                                             {
-                                                found.insert(digest, (remote, Some(suffix_gen)));
+                                                let remote =
+                                                    Remote { key: Arc::clone(&key), stored };
+                                                if !exclude.contains(&(sha, remote.clone()))
+                                                    && !cas.is_retired_pack_direct(&sha, &remote)
+                                                {
+                                                    self.found
+                                                        .insert(digest, (remote, Some(suffix_gen)));
+                                                }
                                             }
                                         }
                                     }
-                                }
-                                Err(Unread::Corrupt(err)) => {
-                                    cas.counts.corrupt.fetch_add(1, Ordering::Relaxed);
-                                    log::error!("cladefsd: CAS: {err}: skipped");
-                                }
-                                Err(Unread::TimedOut(_)) => {
-                                    batch_timed_out = true;
-                                    phase2_exhausted = true;
-                                }
-                                Err(Unread::Unavailable(err)) => {
-                                    batch_io_err = true;
-                                    p2_io_err = true;
-                                    first_err.get_or_insert(err);
+                                    Err(Unread::Corrupt(err)) => {
+                                        cas.counts.corrupt.fetch_add(1, Ordering::Relaxed);
+                                        log::error!("cladefsd: CAS: {err}: skipped");
+                                    }
+                                    Err(Unread::TimedOut(_)) => {
+                                        batch_timed_out = true;
+                                        phase2_exhausted = true;
+                                    }
+                                    Err(Unread::Unavailable(err)) => {
+                                        batch_io_err = true;
+                                        p2_io_err = true;
+                                        self.first_err.get_or_insert(err);
+                                    }
                                 }
                             }
+                            if batch_io_err || batch_timed_out {
+                                break 'pack_days;
+                            }
+                            if !reversed_single_batch && let Some((last_key, _)) = batch.last() {
+                                after_key = Some(last_key.to_string());
+                                covered_key = covered_key.max(after_key.clone());
+                                p2_end = p2_end.max(PhaseProgress::At {
+                                    day: day_prefix.clone(),
+                                    covered_key: covered_key.clone(),
+                                    page_index,
+                                    page_token: page_token.clone(),
+                                    after_key: after_key.clone(),
+                                });
+                            }
                         }
-                        if batch_io_err || batch_timed_out {
+                        if self.found.len() == wanted.len() || truncated {
                             break 'pack_days;
                         }
-                        if !reversed_single_batch && let Some((last_key, _)) = batch.last() {
-                            after_key = Some(last_key.to_string());
-                            covered_key = covered_key.max(after_key.clone());
-                            p2_end = p2_end.max(PhaseProgress::At {
-                                day: day_prefix.clone(),
-                                covered_key: covered_key.clone(),
-                                page_index,
-                                page_token: page_token.clone(),
-                                after_key: after_key.clone(),
-                            });
+                        covered_key = covered_key.max(last_listed_key);
+                        match listing.next {
+                            Some(next) => {
+                                page_index = page_index.saturating_add(1);
+                                page_token = Some(next);
+                                after_key = None;
+                                p2_end = p2_end.max(PhaseProgress::At {
+                                    day: day_prefix.clone(),
+                                    covered_key: covered_key.clone(),
+                                    page_index,
+                                    page_token: page_token.clone(),
+                                    after_key: None,
+                                });
+                            }
+                            None => break,
                         }
                     }
-                    if found.len() == wanted.len() || truncated {
-                        break 'pack_days;
-                    }
-                    covered_key = covered_key.max(last_listed_key);
-                    match listing.next {
-                        Some(next) => {
-                            page_index = page_index.saturating_add(1);
-                            page_token = Some(next);
-                            after_key = None;
-                            p2_end = p2_end.max(PhaseProgress::At {
-                                day: day_prefix.clone(),
-                                covered_key: covered_key.clone(),
-                                page_index,
-                                page_token: page_token.clone(),
-                                after_key: None,
-                            });
-                        }
-                        None => break,
-                    }
+                }
+                if !phase2_exhausted && !p2_io_err && self.found.len() < wanted.len() {
+                    p2_end = PhaseProgress::Complete;
                 }
             }
-            if !phase2_exhausted && !p2_io_err && found.len() < wanted.len() {
-                p2_end = PhaseProgress::Complete;
-            }
         }
+        ScanPhase { end: p2_end, used_gen: p2_used_gen, pages: phase2_pages }
     }
-
-    // Harvest any coordinates captured concurrently by `remote::learn` or `Cas::confirm_remote`
-    // while Phase 1/2 ran (review 566 #3639). Snapshot under leaf lock, validate outside.
-    let concurrent_hits: Vec<(Digest, Remote)> = {
-        let progress = cas.refresher.evicted_progress.lock().unwrap();
-        wanted
-            .iter()
-            .filter(|d| !found.contains_key(*d))
-            .filter_map(|&d| progress.peek(&d).and_then(|p| p.discovered.clone()).map(|r| (d, r)))
-            .collect()
-    };
-    for (digest, remote) in concurrent_hits {
-        if !found.contains_key(&digest) && acceptable(&digest.sha, &remote) {
-            found.insert(digest, (remote, None));
-        }
-    }
-
-    // Persist monotonic continuation for any digest whose scan did not finish both phases.
-    // Advance ONLY digests whose prior cursor matches the exact selected `p1_start`/`p2_start`
-    // cursor (including `covered_key` and `page_token`), so independent listings across a mutable
-    // day can never skip keys by sharing an equal page number (review 566 #3637, #3640, review 568
-    // #3650). While the overall call will still return an error (`UNAVAILABLE`), retain BOTH
-    // partial `found` hits AND proved-absent `done_absent` entries in `evicted_progress` (still
-    // receiving `capture_discovered` on any concurrent upload) so multi-digest batches converge
-    // instead of losing partial hits or cycling between completed digests (review 567 #3644, board
-    // 16065 / review 569 #3653). Clear all resolved entries once the call succeeds (`!returning_err`).
-    let mut any_incomplete = false;
-    let mut done_absent: Vec<(Digest, PhaseProgress, PhaseProgress, u64)> = Vec::new();
-    let progress_empty = {
-        let mut progress = cas.refresher.evicted_progress.lock().unwrap();
-        for &digest in wanted {
-            if found.contains_key(&digest) {
-                continue;
-            }
-            let prev = progress_map.get(&digest);
-            let prev_m = prev.map_or(PhaseProgress::NotStarted, |p| p.manifests.clone());
-            let prev_p = prev.map_or(PhaseProgress::NotStarted, |p| p.packs.clone());
-            let reg_gen = prev.map_or(new_reg_gen, |p| p.registered_gen);
-            let next_m = match &p1_start {
-                Some(start) if prev_m == *start && p1_used_gen.is_some_and(|g| reg_gen <= g) => {
-                    p1_end.clone()
-                }
-                _ => prev_m,
-            };
-            let next_p = match &p2_start {
-                Some(start) if prev_p == *start && p2_used_gen.is_some_and(|g| reg_gen <= g) => {
-                    p2_end.clone()
-                }
-                _ => prev_p,
-            };
-            let done = next_m == PhaseProgress::Complete
-                && (budget.max_packs == 0 || next_p == PhaseProgress::Complete);
-            if done {
-                done_absent.push((digest, next_m, next_p, reg_gen));
-            } else {
-                any_incomplete = true;
-                let discovered = progress.peek(&digest).and_then(|p| p.discovered.clone());
-                progress.insert(
-                    digest,
-                    ScanProgress {
-                        manifests: next_m,
-                        packs: next_p,
-                        registered_gen: reg_gen,
-                        discovered,
-                    },
-                );
-            }
-        }
-        let returning_err = found.len() < wanted.len() && (any_incomplete || first_err.is_some());
-        if returning_err {
-            for (&digest, (remote, _)) in &found {
-                let reg_gen = progress_map.get(&digest).map_or(new_reg_gen, |p| p.registered_gen);
-                progress.insert(
-                    digest,
-                    ScanProgress {
-                        manifests: PhaseProgress::Complete,
-                        packs: PhaseProgress::Complete,
-                        registered_gen: reg_gen,
-                        discovered: Some(remote.clone()),
-                    },
-                );
-            }
-            for (digest, next_m, next_p, reg_gen) in done_absent {
-                let discovered = progress.peek(&digest).and_then(|p| p.discovered.clone());
-                progress.insert(
-                    digest,
-                    ScanProgress {
-                        manifests: next_m,
-                        packs: next_p,
-                        registered_gen: reg_gen,
-                        discovered,
-                    },
-                );
-            }
-        } else {
-            for digest in found.keys() {
-                progress.remove(digest);
-            }
-            for (digest, _, _, _) in done_absent {
-                progress.remove(&digest);
-            }
-        }
-        let empty = progress.is_empty();
-        cas.refresher.has_evicted_progress.store(!empty, Ordering::Release);
-        empty
-    };
-
-    // Only clear root enumeration cursors when NO other lookup has pending progress in
-    // `evicted_progress`, so one succeeding lookup cannot erase another lookup's partial root
-    // pagination cursor (review 570 #3658).
-    if progress_empty {
-        cas.refresher.root_enum.lock().unwrap().clear_cursors();
-    }
-
-    if !found.is_empty() {
-        bucket_cell::buggify::probe("cas_evicted_found");
-    }
-    if found.len() == wanted.len() {
-        return (found, None);
-    }
-
-    if any_incomplete {
-        first_err.get_or_insert_with(|| {
-            format!(
-                "evicted coordinate scan exceeded budget ({} pages, \
-                 {manifests_read} manifests, {packs_read} packs)",
-                phase1_pages + phase2_pages
-            )
-        });
-    }
-
-    (found, first_err)
 }
 
 /// Writes an index manifest of `listed`. Uses [`bucket_cell::ObjectBucket::put_once`] so transient

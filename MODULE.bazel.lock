@@ -375,7 +375,7 @@
           "FILE:@@+cargo_manifests+cladefs_cargo_manifests//Cargo.toml 3092e57f1c7820baa3b179c1c019ac18258f98805d58d457b0e594bcbb8ea41c",
           "FILE:@@+cargo_manifests+cladefs_cargo_manifests//crates/base32_id/Cargo.toml e6c877bf39d47a7ccf591aa9a30836d36545171b72161b5011f0775a31461606",
           "FILE:@@+cargo_manifests+cladefs_cargo_manifests//crates/block_device/Cargo.toml 146c7b13a358ad01fd60bf1bbd0b1c2405b16524f6d10f47813964d746356560",
-          "FILE:@@+cargo_manifests+cladefs_cargo_manifests//crates/bucket_cell/Cargo.toml c62102edf9ab5d7bac6fa2cb5709eddb9bf91e76b839f0c86cdcfafe88e105a6",
+          "FILE:@@+cargo_manifests+cladefs_cargo_manifests//crates/bucket_cell/Cargo.toml e33ff5b0f1a64a7677436cbdba24c99fa0cb0b4e4361e1e9fdc20fa76299cc40",
           "FILE:@@+cargo_manifests+cladefs_cargo_manifests//crates/cladefs/Cargo.toml 26669084e6224450db4ec6776c339cc956bad0979e0a3e5ec3740755ec399e2a",
           "FILE:@@+cargo_manifests+cladefs_cargo_manifests//crates/cladefs_9p_guest/Cargo.toml 5f1c2732e3aa60cd81e70e4bb402e377cfe8801f78830bf222a079daa51ee164",
           "FILE:@@+cargo_manifests+cladefs_cargo_manifests//crates/cladefs_gofer/Cargo.toml 88d7c865e6bf0781645c799edcf585b8d834fccd197bda9e44b3e70dd5cf37d0",

@@ -583,7 +583,7 @@ class ProcessWideStatic(unittest.TestCase):
         source = "static NEXT: AtomicU64 = AtomicU64::new(0);\n"
         self.assertEqual(self.matches(source), [(1, "process-wide-static")])
         self.assertEqual(self.matches(source, "/nowhere/crates/virtio_extent/src/x.rs"), [])
-        self.assertEqual(self.matches(source, "/nowhere/crates/cladefs/src/bin/cladefsctl.rs"), [])
+        self.assertEqual(self.matches(source, "/nowhere/crates/cladefs/src/bin/cladefsctl/main.rs"), [])
         self.assertEqual(self.matches(source, "/nowhere/crates/cladefs/src/cladefsd/tests.rs"), [])
         self.assertEqual(self.matches("""\
             #[cfg(feature = "shuttle")]

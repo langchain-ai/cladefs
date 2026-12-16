@@ -40,17 +40,13 @@ Usage: scripts/license-headers.py [--fix]
 """
 
 import argparse
-import importlib.util
 import re
 import subprocess
 import sys
-from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
-
-spec = importlib.util.spec_from_file_location("upstream", ROOT / "scripts" / "upstream-changes.py")
-upstream = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(upstream)
+from pylib import upstream
+from pylib.layout import MUTANT
+from pylib.repo import ROOT, git_at
 
 FUCHSIA = re.compile(r"Copyright \d{4} The Fuchsia Authors")
 CLADEFS = re.compile(r"Copyright \d{4} The cladefs Authors")
@@ -66,9 +62,7 @@ YEAR = re.compile(r"Copyright (\d{4}) The Fuchsia Authors")
 # The files with headers: code, and the guest kernel's build files.
 SUFFIXES = (".rs", ".go", ".c", ".h", ".sh", ".py", ".patch")
 BUILD_FILES = ("Makefile", "Kconfig")
-# Hand mutants' patches: changes to files whose headers cover them, their leading comments their
-# fields (the module's docs).
-MUTANT = re.compile(r"(^|/)(loom-)?mutants/[^/]+\.patch$")
+
 # Crates vendored as their upstream published them, under their own licenses.
 VENDORED = "vendor/"
 # Under the kernel's license as well as cladefs's: guest/linux's, gpl/patches's Linux kernel
@@ -85,9 +79,7 @@ DUAL = (
 
 
 def git(*args, cwd=ROOT):
-    return subprocess.run(
-        ["git", "-C", str(cwd), *args], check=True, capture_output=True, text=True
-    ).stdout
+    return git_at(cwd, *args).stdout
 
 
 def files():

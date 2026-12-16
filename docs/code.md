@@ -34,9 +34,12 @@ repository root.
    maps logical blocks to extents and commits a new root on flush.
    [OpenCellDevice](../crates/cladefs_fs/src/storage/device.rs) connects it to
    [OpenCell](../crates/cladefs_core/src/open_cell.rs). For WAL policy, follow
-   `commit_ordered` into [local_cell](../crates/local_cell/src), especially `upload.rs` and
-   `posix_wal/`. The separate upload barrier is `SyncCell` in
-   [cells.rs](../crates/cladefsd/src/cells.rs) (`sync`, `uploaded_and_detach`).
+   [`commit_ordered`](../crates/local_cell/src/cell/commit.rs) through
+   [flush](../crates/local_cell/src/cell/flush.rs) and the
+   [uploader](../crates/local_cell/src/upload.rs), including
+   [gathering closed segments](../crates/local_cell/src/upload/gather.rs).
+   The separate upload barrier is `SyncCell` in
+   [cells/wal.rs](../crates/cladefsd/src/cells/wal.rs) (`sync`, `uploaded_and_detach`).
 
 The guest runs Linux XFS or ext4. Its journal and filesystem root are part of the disk's
 contents. File metadata operations stay inside that filesystem. For a runnable example see

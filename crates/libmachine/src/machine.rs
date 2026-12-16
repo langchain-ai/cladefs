@@ -764,7 +764,7 @@ impl Machine {
 
     /// [`boot_linux`](Machine::boot_linux), onto `ram` if given
     /// ([`boot_linux_onto`](Machine::boot_linux_onto)).
-    fn boot_linux_with(
+    pub fn boot_linux_with(
         config: MachineConfig,
         boot: &LinuxBoot,
         ram: Option<Arc<crate::GuestRam>>,

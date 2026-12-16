@@ -6,11 +6,11 @@
 
 use super::{Arenas, CellHolding, ExtentInfo, OpenCell, Whose};
 use crate::cell_dir;
-use crate::dax::WindowChanges;
 use crate::error::{Errno, Error, Result};
-use crate::halt::{CellMutex, CellRwLock, Halt};
+use crate::halt::{CellRwLock, Halt};
 use crate::host_cell::{self, CellOf};
 use crate::pages::Arena;
+use crate::window_slot::WindowSlot;
 use bucket_cell::cell::Kind;
 use bucket_cell::layout::CellId;
 use bucket_cell::trace;
@@ -654,12 +654,11 @@ impl OpenCell {
             local,
             bucket,
             path: path.to_owned(),
-            dax: CellMutex::new("dax", None),
+            window: WindowSlot::open(),
             uploader,
             keys: None,
             opening: CellRwLock::new("opening", ()),
             versions_ops: CellRwLock::new("versions_ops", ()),
-            changes: CellMutex::new("changes", WindowChanges::default()),
             flush_turns: Default::default(),
             window_freed: Default::default(),
             halt,

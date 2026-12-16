@@ -38,12 +38,14 @@ Usage: scripts/test-weakening.py --staged [--message FILE]
        scripts/test-weakening.py RANGE
 """
 
-import argparse
 import re
-import subprocess
 import sys
 from collections import Counter
 from dataclasses import dataclass
+
+from pylib import commit_gate, repo
+from pylib.layout import KNOWN_LISTS, MUTANTS, SPEC_CONFIG, TEST_FILE
+from pylib.verification import MAP as VERIFICATION, registered
 
 TRAILER = re.compile(r"^Weakens-tests:\s*\S", re.MULTILINE)
 
@@ -91,12 +93,6 @@ LANGUAGES = {
         definition=re.compile(r"^func\s+(?P<name>\w+)")),
 }
 COUNT = re.compile(r"cases|seeds?\b|rounds|iterations|operations|\bops\b|PROPTEST_CASES|\s-s\s")
-TEST_FILE = re.compile(r"(^|/)tests?/|_tests?\.rs$|(^|/)tests\.rs$|(^|/)test_[^/]*\.py$")
-KNOWN_LISTS = {"scripts/pjdfstest-fuse-known", "guest/sim/known-failures",
-               "crates/fxfs-posix/known-panics", "crates/cladefs/tests/madsim-known",
-               "crates/cladefs/tests/budget-known"}
-MUTANTS = re.compile(r"^specs/[^/]+/mutations/|^guest/mutants/|^crates/[^/]+/(?:loom-)?mutants/")
-SPEC_CONFIG = re.compile(r"^specs/.*\.cfg$")
 CONFIG_SECTION = re.compile(r"^([A-Z_]+)\b")
 CHECKED = {"INVARIANT", "INVARIANTS", "PROPERTY", "PROPERTIES"}
 NUMBER = re.compile(r"\d+")
@@ -121,8 +117,7 @@ class Flag:
 
 
 def git(*args):
-    return subprocess.run(["git", "-c", "core.quotePath=false", *args], check=True,
-                          capture_output=True, text=True).stdout
+    return repo.git("-c", "core.quotePath=false", *args).stdout
 
 
 def parse(diff):
@@ -260,25 +255,7 @@ def ignoring_added_tests(added, removed, old_file):
     return found
 
 
-VERIFICATION = "scripts/subsystem-verification"
 SCANNER = re.compile(r"^scripts/(?:[^/]*(?:rules|lint|headers|scope)[^/]*|check-[^/]+|cocci-guest)\.(?:py|sh)$")
-
-
-def registered(text):
-    crate = None
-    case = ()
-    paths = set()
-    for line in (text or "").splitlines():
-        fields = line.split("#", 1)[0].split()
-        if not fields:
-            continue
-        if fields[0] == "crate":
-            crate, case = fields[1], ()
-        elif crate and line.startswith(" "):
-            paths.update((f"crates/{crate}/src/{name}", case) for name in fields)
-        else:
-            case = tuple(fields)
-    return paths
 
 
 def scope_losses(removed, added, old_file, new_file):
@@ -424,54 +401,35 @@ def flags(diff, old_file=lambda path: None, new_file=lambda path: None):
     return sorted(found, key=lambda flag: (flag.line.path, flag.line.number, flag.rule))
 
 
-def commits(revisions):
-    """Each commit of the range, oldest first: its sha, diff and message. Merges bring what their
-    parents' commits did, which those are checked for."""
-    shas = git("rev-list", "--no-merges", "--reverse", revisions).split()
-    for sha in shas:
-        diff = git("show", "--format=", "-U0", "-M", "--no-color", "--no-ext-diff", sha)
-        yield sha[:12], diff, git("log", "-1", "--format=%B", sha), old_files(f"{sha}^"), old_files(sha)
-
-
 def old_files(revision):
     """A file's text at revision, or None where it has none."""
     def read(path):
-        done = subprocess.run(["git", "show", f"{revision}:{path}"], capture_output=True, text=True)
+        done = repo.git("show", f"{revision}:{path}", check=False)
         return done.stdout if done.returncode == 0 else None
     return read
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("range", nargs="?", help="the commits to check, as git rev-list takes")
-    parser.add_argument("--staged", action="store_true", help="check what is staged")
-    parser.add_argument("--message", help="the commit message's file, with --staged")
-    args = parser.parse_args()
-    if args.staged == bool(args.range):
-        parser.error("give a range or --staged")
-    if args.staged:
-        message = open(args.message).read() if args.message else ""
-        diff = git("diff", "--cached", "-U0", "-M", "--no-color", "--no-ext-diff")
-        checked = [("staged", diff, message, old_files("HEAD"), old_files(""))]
-    else:
-        checked = commits(args.range)
+def staged():
+    diff = git("diff", "--cached", "-U0", "-M", "--no-color", "--no-ext-diff")
+    return flags(diff, old_files("HEAD"), old_files(""))
 
-    status = 0
-    for name, diff, message, old_file, new_file in checked:
-        found = flags(diff, old_file, new_file)
-        if not found:
-            continue
-        said = TRAILER.search(message)
-        print(f"{name}: weakens checks, " +
-              ("as its message says why:" if said else "and its message doesn't say why:"))
-        for flag in found:
-            print(f"  {flag}")
-        if not said:
-            print("  Say why in a 'Weakens-tests:' line of the message: the task of the bug it "
-                  "steps around, or why it is no weaker (AGENTS.md: never write a test around a "
-                  "bug).")
-            status = 1
-    return status
+
+def commits(revisions):
+    # Merges bring what their parents' commits did, which those are checked for.
+    for sha, _ in commit_gate.commits(git, revisions, merges=False):
+        diff = git("show", "--format=", "-U0", "-M", "--no-color", "--no-ext-diff", sha)
+        message = commit_gate.message(git, sha)
+        yield sha[:12], flags(diff, old_files(f"{sha}^"), old_files(sha)), message
+
+
+def main():
+    return commit_gate.run(
+        __doc__, staged, commits, TRAILER,
+        issue="weakens checks", accepted="as its message says why:",
+        refused="and its message doesn't say why:",
+        advice=("  Say why in a 'Weakens-tests:' line of the message: the task of the bug it "
+                "steps around, or why it is no weaker (AGENTS.md: never write a test around a "
+                "bug)."))
 
 
 if __name__ == "__main__":

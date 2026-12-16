@@ -28,12 +28,14 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+from pylib import mutant_rules
+from pylib.layout import GUEST_MUTANTS
+from pylib.repo import ROOT
+
 RULES = ROOT / "scripts/cocci"
-MUTANTS = ROOT / "guest/mutants"
+MUTANTS = ROOT / GUEST_MUTANTS
 UNRULED = RULES / "unruled"
 SAFE = RULES / "safe"
 GUEST_C = ["guest/linux/drivers/virtio_extent"]
@@ -113,61 +115,37 @@ def named_mutants(rule):
             for name in line.removeprefix("// Mutants:").split()]
 
 
-def unruled():
-    """scripts/cocci/unruled: each mutant no rule finds, and why."""
-    reasons = {}
-    for line in UNRULED.read_text().splitlines():
-        if line and not line.startswith("#"):
-            name, _, why = line.partition(": ")
-            reasons[name] = why
-    return reasons
+def with_mutant(rule, patch):
+    """What rule matches in a copy of the guest's C with the patch in, or why it can't run."""
+    def validate(touched):
+        outside = [path for path in touched if not any(path.startswith(f"{c}/") for c in GUEST_C)]
+        if outside:
+            return f"changes {', '.join(outside)}, outside the guest's C"
 
-
-def with_mutant(rule, mutant):
-    """What `rule` matches in a copy of the guest's C with `mutant` in, or why it can't run."""
-    patch = MUTANTS / f"{mutant}.patch"
-    touched = re.findall(r"^\+\+\+ b/(\S+)", patch.read_text(), re.MULTILINE)
-    outside = [path for path in touched if not any(path.startswith(f"{c}/") for c in GUEST_C)]
-    if outside:
-        return None, f"changes {', '.join(outside)}, outside the guest's C"
-    with tempfile.TemporaryDirectory() as copy:
+    def prepare(tree, touched):
         for source in GUEST_C:
-            shutil.copytree(ROOT / source, Path(copy) / source)
-        applied = subprocess.run(["patch", "-s", "-F0", "-p1", "-d", copy], input=patch.read_text(),
-                                 capture_output=True, text=True)
-        if applied.returncode != 0:
-            return None, f"doesn't apply: {applied.stdout}{applied.stderr}"
-        return "".join(matches(rule, Path(copy) / source) for source in GUEST_C), None
+            shutil.copytree(ROOT / source, tree / source)
+
+    def scan(rule, tree, touched):
+        return "".join(matches(rule, tree / source) for source in GUEST_C)
+
+    return mutant_rules.with_mutant(rule, patch, prepare, scan, validate=validate)
 
 
 def check_mutants():
-    """Each rule's mutants it matches, and each mutant a rule's or unruled: the failures."""
-    failures = []
-    reasons = unruled()
-    ruled = {}
-    for rule in sorted(RULES.glob("*.cocci")):
-        for mutant in named_mutants(rule):
-            ruled[mutant] = rule.name
-            if not (MUTANTS / f"{mutant}.patch").exists():
-                failures.append(f"{rule.name}: no mutant {mutant}")
-                continue
-            found, why_not = with_mutant(rule, mutant)
-            if why_not:
-                failures.append(f"{rule.name}: {mutant} {why_not}")
-            elif not found:
-                failures.append(f"{rule.name}: matches nothing with {mutant} in")
-    if MUTANTS.is_dir():
-        for patch in sorted(MUTANTS.glob("*.patch")):
-            if patch.stem not in ruled and patch.stem not in reasons:
-                failures.append(f"{patch.stem}: no rule names it, nor scripts/cocci/unruled")
-    for mutant, why in reasons.items():
-        if mutant in ruled:
-            failures.append(f"{mutant}: named by {ruled[mutant]}, and unruled too")
-        elif not (MUTANTS / f"{mutant}.patch").exists():
-            failures.append(f"scripts/cocci/unruled: no mutant {mutant}")
-        elif not why:
-            failures.append(f"scripts/cocci/unruled: {mutant} says no why")
-    return failures
+    def patch_for(mutant):
+        patch = MUTANTS / f"{mutant}.patch"
+        return patch if patch.exists() else None
+
+    def patches():
+        if MUTANTS.is_dir():
+            for patch in sorted(MUTANTS.glob("*.patch")):
+                yield patch.stem
+
+    reasons = mutant_rules.unruled(UNRULED)
+    rules = ((rule.name, rule, named_mutants(rule)) for rule in sorted(RULES.glob("*.cocci")))
+    return mutant_rules.check_mutants(rules, patches(), patch_for, with_mutant, reasons,
+                                      "scripts/cocci/unruled")
 
 
 def main():

@@ -24,6 +24,7 @@
 
 use crate::Daemon;
 use crate::control::saying;
+use crate::control::status as control_errno;
 use bucket_cell::Bucket as _;
 use bucket_cell::Writer;
 use bucket_cell::batch::{Commit, SegmentBuilder};
@@ -222,10 +223,6 @@ fn bucket_backed_refusal(rpc: &str) -> Status {
         Errno::ENOTSUP,
         format!("{rpc} serves ephemeral cells only; cell is already bucket-backed"),
     )
-}
-
-fn control_errno(errno: Errno) -> Status {
-    crate::control::status(errno)
 }
 
 fn failure_status(what: &str, err: Failure) -> Status {

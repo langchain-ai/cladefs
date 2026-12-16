@@ -193,7 +193,9 @@ pub const DEFAULT_ZSTD_LEVEL: i32 = 1;
 #[cfg(feature = "crypto")]
 const LEVEL: i32 = DEFAULT_ZSTD_LEVEL;
 
-// Per node: a NodeAtomicI32 holds a level for each simulated node (review 424).
+// Pooled PartPackers have no host argument and read the process setting before packing.
+// Each simulated node incarnation has its own setting (review 424). Two hosts in one
+// process still share the last configured level (board 17752).
 #[cfg(feature = "crypto")]
 static ZSTD_LEVEL: node_local::NodeAtomicI32 = node_local::NodeAtomicI32::new(LEVEL);
 
@@ -752,7 +754,7 @@ pub struct Stored {
 #[cfg(any(test, feature = "testing"))]
 static CRC_CHECKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Number of part CRC checks performed via [`Stored::check`] (and [`Part::open`]) in this process
+/// Number of part CRC checks performed via [`Stored::check`] in this process
 /// (board 2530 / TASK-567).
 #[cfg(any(test, feature = "testing"))]
 pub fn crc_checks() -> u64 {
@@ -769,16 +771,103 @@ impl Stored {
     pub fn slice<'a>(&self, bytes: &'a [u8]) -> Result<&'a [u8], Corrupt> {
         bytes.get(..self.len as usize).ok_or_else(|| corrupt("part, cut short"))
     }
+}
 
-    /// Checks `bytes`, its stored bytes and any after them, against its CRC.
-    pub fn check<'a>(&self, bytes: &'a [u8]) -> Result<&'a [u8], Corrupt> {
-        let bytes = self.slice(bytes)?;
-        #[cfg(any(test, feature = "testing"))]
-        CRC_CHECKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if crc(bytes) != self.crc {
-            return Err(corrupt("part, by its CRC"));
+pub use checked::{Checked, CheckedMut};
+
+mod checked {
+    //! Keep the witness fields private even from the code that opens a part.
+    use super::{Corrupt, Stored, corrupt, crc};
+    use std::sync::Arc;
+
+    impl Stored {
+        /// Checks `bytes`, its stored bytes and any after them, against its CRC.
+        pub fn check<'a>(&self, bytes: &'a [u8]) -> Result<Checked<&'a [u8]>, Corrupt> {
+            let bytes = self.slice(bytes)?;
+            #[cfg(any(test, feature = "testing"))]
+            super::CRC_CHECKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if crc(bytes) != self.crc {
+                return Err(corrupt("part, by its CRC"));
+            }
+            Ok(Checked { stored: *self, bytes })
         }
-        Ok(bytes)
+
+        /// Checks a buffer that the reader can open in place.
+        pub fn check_mut<'a>(&self, bytes: &'a mut [u8]) -> Result<CheckedMut<'a>, Corrupt> {
+            self.check(bytes)?;
+            Ok(Checked { stored: *self, bytes })
+        }
+
+        /// Keeps ownership across a fetch. On failure the part cache still needs to recognize holes.
+        pub fn check_vec(&self, bytes: Vec<u8>) -> Result<Checked<Vec<u8>>, (Corrupt, Vec<u8>)> {
+            match self.check(&bytes) {
+                Ok(_) => Ok(Checked { stored: *self, bytes }),
+                Err(err) => Err((err, bytes)),
+            }
+        }
+    }
+
+    /// A buffer whose prefix passed the CRC of `stored`. Only immutable views can share the proof.
+    /// Opening the bytes in place consumes it, even when opening fails.
+    #[derive(Clone, Debug)]
+    pub struct Checked<B> {
+        stored: Stored,
+        bytes: B,
+    }
+
+    pub type CheckedMut<'a> = Checked<&'a mut [u8]>;
+
+    impl<B: AsRef<[u8]>> std::ops::Deref for Checked<B> {
+        type Target = [u8];
+
+        fn deref(&self) -> &[u8] {
+            self.bytes.as_ref()
+        }
+    }
+
+    impl<B: AsRef<[u8]>> Checked<B> {
+        pub fn stored(&self) -> Stored {
+            self.stored
+        }
+
+        pub fn into_inner(self) -> B {
+            self.bytes
+        }
+
+        pub fn borrowed(&self) -> Checked<&[u8]> {
+            Checked { stored: self.stored, bytes: self.bytes.as_ref() }
+        }
+
+        /// A different tail must vouch for the bytes itself (review 492 #3096).
+        pub fn for_stored(mut self, expected: Stored) -> Result<Self, Corrupt> {
+            if self.stored != expected {
+                expected.check(self.bytes.as_ref())?;
+                self.stored = expected;
+            }
+            Ok(self)
+        }
+    }
+
+    impl Checked<&[u8]> {
+        pub fn copied(self) -> Checked<Vec<u8>> {
+            Checked { stored: self.stored, bytes: self.bytes.to_vec() }
+        }
+
+        pub fn shared(self) -> Checked<Arc<[u8]>> {
+            Checked { stored: self.stored, bytes: self.bytes.into() }
+        }
+    }
+
+    impl Checked<Vec<u8>> {
+        pub fn into_shared(self) -> Checked<Arc<[u8]>> {
+            Checked { stored: self.stored, bytes: self.bytes.into() }
+        }
+
+        /// The caller gets the allocation back without a proof after the mutable borrow.
+        pub fn with_mut<R>(mut self, f: impl FnOnce(CheckedMut<'_>) -> R) -> (Vec<u8>, R) {
+            let result = f(Checked { stored: self.stored, bytes: &mut self.bytes });
+            (self.bytes, result)
+        }
     }
 }
 
@@ -931,20 +1020,12 @@ impl Part {
         matches!(self.opening, Opening::Unchecked(_))
     }
 
-    /// Verifies `stored`'s CRC and cryptographic authentication tag (AEAD/GMAC/sectors) without
-    /// modifying `stored` (board 2622 / TASK-613, review 473 #2982). Returns `Err(Error::NoKey)`
-    /// whenever the reader does not hold the object's DEK (including keyless `Authenticated`
-    /// openings), or `Err(Error::Corrupt)` on CRC/tag mismatch.
-    pub fn verify_stored(&self, stored: &[u8]) -> Result<(), Error> {
-        self.stored.check(stored)?;
-        self.verify_stored_checked(stored)
-    }
-
-    /// Like [`Part::verify_stored`], assuming the caller already verified `stored` with
-    /// [`Stored::check`] (board 2530 / TASK-567).
-    pub fn verify_stored_checked(&self, stored: &[u8]) -> Result<(), Error> {
+    /// Verifies the cryptographic tag of CRC-checked bytes without modifying them
+    /// (board 2622 / TASK-613, review 473 #2982). Returns `Error::NoKey` even for keyless
+    /// authenticated openings, and `Error::Corrupt` on CRC or tag mismatch.
+    pub fn verify_stored(&self, stored: Checked<&[u8]>) -> Result<(), Error> {
         #[cfg_attr(not(any(feature = "crypto", feature = "pure-crypto")), allow(unused_variables))]
-        let checked = self.stored.slice(stored)?;
+        let checked = self.stored.slice(stored.for_stored(self.stored)?.into_inner())?;
         match &self.opening {
             Opening::Locked(key) | Opening::Unchecked(key) => Err(Error::NoKey(*key)),
             #[cfg(any(feature = "crypto", feature = "pure-crypto"))]
@@ -967,46 +1048,24 @@ impl Part {
         }
     }
 
-    /// Its packed bytes, from `stored`, its stored bytes and any after them: checked against its
-    /// CRC, and opened in place, if it is encrypted. Raw, they are its data; else compressed.
-    pub fn open<'a>(&self, stored: &'a mut [u8]) -> Result<&'a [u8], Error> {
-        self.stored.check(stored)?;
-        self.open_checked(stored)
-    }
-
-    /// Like [`Part::open`], assuming the caller already verified `stored` with [`Stored::check`]
-    /// (board 2530 / TASK-567).
-    pub fn open_checked<'a>(&self, stored: &'a mut [u8]) -> Result<&'a [u8], Error> {
+    /// Opens the CRC-checked bytes in place, returning just the packed part.
+    pub fn open<'a>(&self, stored: CheckedMut<'a>) -> Result<&'a [u8], Error> {
+        let stored = stored.for_stored(self.stored)?.into_inner();
         let stored =
             stored.get_mut(..self.stored.len as usize).ok_or_else(|| corrupt("part, cut short"))?;
         self.open_in_place(stored)?;
         Ok(stored)
     }
 
-    /// Unpacks it from `stored`, its stored bytes and any after them, opened in place if it is
-    /// encrypted ([`Part::open`]), into `out`, which is as long as it is.
-    pub fn unpack_into(&self, stored: &mut [u8], out: &mut [u8]) -> Result<(), Error> {
+    /// Opens the part in place and unpacks it into `out`, as long as the part.
+    pub fn unpack_into(&self, stored: CheckedMut<'_>, out: &mut [u8]) -> Result<(), Error> {
         let packed = self.open(stored)?;
         Ok(decode(self.stored.encoding, packed, out)?)
     }
 
-    /// Like [`Part::unpack_into`], assuming the caller already verified `stored` with
-    /// [`Stored::check`] (board 2530 / TASK-567).
-    pub fn unpack_into_checked(&self, stored: &mut [u8], out: &mut [u8]) -> Result<(), Error> {
-        let packed = self.open_checked(stored)?;
-        Ok(decode(self.stored.encoding, packed, out)?)
-    }
-
-    /// Unpacks it from `stored`, its stored bytes and any after them, checked against its CRC,
-    /// and opened, if encrypted, into `out`, which must be as long as the part (board 12313).
-    pub fn unpack_copy_into(&self, stored: &[u8], out: &mut [u8]) -> Result<(), Error> {
-        self.stored.check(stored)?;
-        self.unpack_copy_into_checked(stored, out)
-    }
-
-    /// Like [`Part::unpack_copy_into`], assuming the caller already verified `stored` with
-    /// [`Stored::check`] (board 2530 / TASK-567).
-    pub fn unpack_copy_into_checked(&self, stored: &[u8], out: &mut [u8]) -> Result<(), Error> {
+    /// Unpacks into `out` without modifying the stored bytes (board 12313).
+    pub fn unpack_copy_into(&self, stored: Checked<&[u8]>, out: &mut [u8]) -> Result<(), Error> {
+        let stored = stored.for_stored(self.stored)?.into_inner();
         debug_assert_eq!(out.len(), self.len() as usize);
         let checked = self.stored.slice(stored)?;
         match (&self.opening, self.stored.encoding) {
@@ -1038,7 +1097,7 @@ impl Part {
     /// and opened, if encrypted, in a copy of them.
     pub fn unpack(&self, stored: &[u8]) -> Result<Vec<u8>, Error> {
         let mut out = vec![0; self.len() as usize];
-        self.unpack_copy_into(stored, &mut out)?;
+        self.unpack_copy_into(self.stored.check(stored)?, &mut out)?;
         Ok(out)
     }
 }
@@ -2142,7 +2201,7 @@ mod tests {
             assert_eq!(part.unpack(stored).unwrap(), expected, "part {index}");
             // Opened in place, then unpacked.
             let (mut opened, mut out) = (stored.to_vec(), vec![0; part.len() as usize]);
-            part.unpack_into(&mut opened, &mut out).unwrap();
+            part.unpack_into(part.stored.check_mut(&mut opened).unwrap(), &mut out).unwrap();
             assert_eq!(out, expected, "part {index}, opened in place");
         }
         // Its table is found from a suffix holding it, checked against its MAC.
@@ -2186,10 +2245,17 @@ mod tests {
         for index in 0..2 {
             let part = locked.part(index).unwrap();
             let stored = &bytes[part.stored.offset as usize..];
-            assert_eq!(part.stored.check(stored).map(<[u8]>::len), Ok(part.stored.len as usize));
+            assert_eq!(
+                part.stored.check(stored).map(|checked| checked.len()),
+                Ok(part.stored.len as usize)
+            );
             assert_eq!(part.unpack(stored), Err(no_key.clone()), "part {index}");
             let mut opened = stored.to_vec();
-            assert_eq!(part.open(&mut opened), Err(no_key.clone()), "part {index}");
+            assert_eq!(
+                part.open(part.stored.check_mut(&mut opened).unwrap()),
+                Err(no_key.clone()),
+                "part {index}"
+            );
         }
         assert_eq!(restamp(&bytes, b"another", &NoKeys), Err(no_key));
 
@@ -2271,7 +2337,7 @@ mod tests {
         let by_tag = Error::Corrupt(Corrupt("an object's part, by its tag".into()));
         assert_eq!(matching.unpack(&changed), Err(by_tag.clone()));
         let mut opened = changed.clone();
-        assert_eq!(matching.open(&mut opened), Err(by_tag));
+        assert_eq!(matching.open(matching.stored.check_mut(&mut opened).unwrap()), Err(by_tag));
         let unchecked = Parts::of(&bytes, &NoKeys).unwrap().part(1).unwrap();
         let unchecked = Part { stored: matching.stored, ..unchecked };
         assert_eq!(
@@ -2394,7 +2460,11 @@ mod tests {
             let stored = &bytes[part.stored.offset as usize..];
             assert_eq!(part.unpack(stored).unwrap(), expected, "part {index}");
             let mut opened = stored[..part.stored.len as usize].to_vec();
-            assert_eq!(part.open(&mut opened).unwrap(), expected, "part {index}, opened in place");
+            assert_eq!(
+                part.open(part.stored.check_mut(&mut opened).unwrap()).unwrap(),
+                expected,
+                "part {index}, opened in place"
+            );
         }
         let read = parts.read(PART - 3..3 * PART + 5, |range| {
             Ok::<_, Error>(bytes[range.start as usize..range.end as usize].to_vec())
@@ -2450,7 +2520,10 @@ mod tests {
         let matching =
             Part { stored: Stored { crc: crc(&flipped), ..part.stored }, ..part.clone() };
         assert_eq!(matching.unpack(&flipped), Err(by_tag.clone()));
-        assert_eq!(matching.open(&mut flipped.clone()), Err(by_tag.clone()));
+        assert_eq!(
+            matching.open(matching.stored.check_mut(&mut flipped.clone()).unwrap()),
+            Err(by_tag.clone())
+        );
         let mut tampered = bytes.clone();
         tampered[part.stored.offset as usize + 1000] ^= 1;
         assert_eq!(super::data(&tampered, &keys), Err(by_crc));

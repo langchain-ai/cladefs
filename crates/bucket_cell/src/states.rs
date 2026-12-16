@@ -249,7 +249,7 @@ fn listed_then_gone(cell: CellId) -> Error {
 
 /// Creates `state`, `cell`'s, at its key: written once, one of its own landed though its answer
 /// was lost found its own ([`bucket::create`]); another's there, corrupt. The writer's alone
-/// ([`crate::Writer`], of `full`): the browser client writes no state (board 16378).
+/// ([`crate::Writer`], of `full`, board 16378).
 #[cfg(feature = "full")]
 pub(crate) async fn create(
     bucket: &impl Bucket,

@@ -24,33 +24,10 @@ The Fuchsia checkout is $FUCHSIA, by default ~/src/fuchsia; REVISION must be fet
 """
 
 import argparse
-import os
-import re
-import subprocess
 import sys
-import tomllib
-from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
-FUCHSIA = Path(os.environ.get("FUCHSIA", Path.home() / "src" / "fuchsia"))
-CITATION = re.compile(r"`((?:zircon|src|sdk|third_party|prebuilt)/[^`\s]+)`")
-
-
-def git(directory, *args, check=True):
-    return subprocess.run(
-        ["git", "-C", str(directory), *args], check=check, capture_output=True, text=True
-    )
-
-
-def recorded_commit():
-    with open(ROOT / "Cargo.toml", "rb") as manifest:
-        return (
-            tomllib.load(manifest)
-            .get("workspace", {})
-            .get("metadata", {})
-            .get("fuchsia", {})
-            .get("commit")
-        )
+from pylib.repo import ROOT, git_at as git
+from pylib.upstream import CITATION, FUCHSIA, recorded_commit
 
 
 def leading_comment(path, marker):

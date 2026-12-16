@@ -165,6 +165,30 @@ fn control<T>(call: impl std::future::Future<Output = T>) -> T {
     }
 }
 
+/// A parked thread can be woken early. Keep each test's original waiting primitive.
+enum Poll {
+    Sleep(u64),
+    #[cfg(target_os = "linux")]
+    Park(u64),
+}
+
+/// Check immediately, then after each pause, including the last one crossing the deadline.
+fn eventually(wait: std::time::Duration, poll: Poll, mut ready: impl FnMut() -> bool) -> bool {
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + wait;
+    while !ready() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        match poll {
+            Poll::Sleep(ms) => std::thread::sleep(Duration::from_millis(ms)),
+            #[cfg(target_os = "linux")]
+            Poll::Park(ms) => std::thread::park_timeout(Duration::from_millis(ms)),
+        }
+    }
+    true
+}
+
 /// What `work` returns, run on a thread of its own, unless it takes longer than `wait`: what a
 /// test that would otherwise hang for good waits for.
 fn within<T: Send + 'static>(
@@ -282,11 +306,10 @@ fn disconnected_failed_local_fork_retires_child() {
     let key = crate::cells::cell_dir_key(&child);
     let other_request = daemon.table.try_hold(&key).unwrap();
     drop(call);
-    let deadline = std::time::Instant::now() + wait;
-    while !daemon.table.is_waited_for(&key) {
-        assert!(std::time::Instant::now() < deadline, "rollback never waited for the child");
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
+    assert!(
+        eventually(wait, Poll::Sleep(1), || daemon.table.is_waited_for(&key)),
+        "rollback never waited for the child"
+    );
     drop(other_request);
     assert_eq!(finished.recv_timeout(wait).unwrap(), Err(Errno::ENOSPC));
     fail::remove("cladefsd::retiring_fork");
@@ -317,6 +340,18 @@ fn disconnected_failed_local_fork_retires_child() {
 fn ephemeral_forks_mounted_here_predict_from_earlier_forks_of_their_version() {
     use bucket_cell::evidence::UNIT;
     use extent_device::Device as _;
+    // Keep the last sample even if the recording window has just closed.
+    fn during_recording<T>(sample: impl Fn() -> T, ready: impl Fn(&T) -> bool) -> T {
+        let deadline = std::time::Instant::now() + cladefs_core::evidence::RECORDED_FOR;
+        loop {
+            let value = sample();
+            if ready(&value) || std::time::Instant::now() > deadline {
+                return value;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
     host();
     let daemon = crate::Daemon::process();
     let dir = tempfile::tempdir().unwrap();
@@ -377,14 +412,10 @@ fn ephemeral_forks_mounted_here_predict_from_earlier_forks_of_their_version() {
     let bucket = crate::cells::daemon_bucket().unwrap();
     let keys = forked.ring.of(of.cell().id);
     // Written within its window, its cell still open: never by its closing.
-    let deadline = std::time::Instant::now() + cladefs_core::evidence::RECORDED_FOR;
-    let recorded = loop {
-        let read = control(bucket_cell::evidence::read(&*bucket, of, &keys)).unwrap();
-        if !read.recordings.is_empty() || std::time::Instant::now() > deadline {
-            break read;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    };
+    let recorded = during_recording(
+        || control(bucket_cell::evidence::read(&*bucket, of, &keys)).unwrap(),
+        |read| !read.recordings.is_empty(),
+    );
     assert_eq!((units(&recorded), recorded.refused), (vec![(extent, 0), (extent, 1)], 0));
     assert!(one.open_cell().records_reads(), "written before its boot's window ended");
     // Nothing of its own cell's, as a FUSE disk file's cell records of a persistent cell: no
@@ -414,14 +445,10 @@ fn ephemeral_forks_mounted_here_predict_from_earlier_forks_of_their_version() {
         let read = (counted.predicted_read, counted.predicted_unread, counted.read_unpredicted);
         (counted.predicted_units, read)
     };
-    let deadline = std::time::Instant::now() + cladefs_core::evidence::RECORDED_FOR;
-    let counted = loop {
-        let counted = cladefs_core::stats::stats().since(&before);
-        if counted.predicted_read >= 2 || std::time::Instant::now() > deadline {
-            break counted;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    };
+    let counted = during_recording(
+        || cladefs_core::stats::stats().since(&before),
+        |counted| counted.predicted_read >= 2,
+    );
     assert_eq!(measured(&counted), (2, (2, 0, 0)));
     assert_eq!(counted.prefetch_page_ins, 0, "nothing read into memory for a device");
     assert!(two.open_cell().records_reads(), "counted before its boot's window ended");
@@ -498,10 +525,7 @@ fn assert_let_go(sender: &crate::wire::Sender, stream: &UnixStream, within: std:
     let _ = (sender, Header::new(INFO, u64::MAX));
 }
 
-/// Asserts the daemon at the other end of `stream` hangs up within `within`, though this end may
-/// not have read what it sent: `POLLRDHUP` on Linux; on macOS, which has none, the stream
-/// readable within `within`, then its kqueue's end of what the daemon sends (`wire::hung_up`).
-pub(super) fn assert_hung_up(stream: &UnixStream, within: std::time::Duration) {
+fn poll_hangup(stream: &UnixStream, within: std::time::Duration) -> (libc::c_int, libc::pollfd) {
     use std::os::fd::AsRawFd;
     #[cfg(target_os = "linux")]
     let events = libc::POLLRDHUP;
@@ -511,6 +535,14 @@ pub(super) fn assert_hung_up(stream: &UnixStream, within: std::time::Duration) {
     let within = libc::c_int::try_from(within.as_millis()).unwrap();
     // SAFETY: Polls the stream, which the caller keeps open, for `within` at most.
     let ready = unsafe { libc::poll(&mut hung_up, 1, within) };
+    (ready, hung_up)
+}
+
+/// Asserts the daemon at the other end of `stream` hangs up within `within`, though this end may
+/// not have read what it sent: `POLLRDHUP` on Linux; on macOS, which has none, the stream
+/// readable within `within`, then its kqueue's end of what the daemon sends (`wire::hung_up`).
+pub(super) fn assert_hung_up(stream: &UnixStream, within: std::time::Duration) {
+    let (ready, hung_up) = poll_hangup(stream, within);
     assert_eq!(ready, 1, "the daemon holds what the VM process leaves unread");
     #[cfg(target_os = "linux")]
     assert_ne!(hung_up.revents & libc::POLLRDHUP, 0, "{:#x}", hung_up.revents);
@@ -633,19 +665,34 @@ fn call(
     header: crate::wire::Header,
     payload: &[u8],
 ) -> crate::wire::Message {
+    let reply =
+        exchange(sender, receiver, header, payload, true, None, "the daemon let the VM process go");
+    assert_eq!(reply.header.id, header.id, "a reply out of order");
+    reply
+}
+
+/// Receive through the reply, optionally recording stage operations and acknowledging them.
+fn exchange(
+    sender: &crate::wire::Sender,
+    receiver: &mut crate::wire::Receiver,
+    header: crate::wire::Header,
+    payload: &[u8],
+    ack: bool,
+    mut staged: Option<&mut Vec<crate::wire::Header>>,
+    disconnected: &str,
+) -> crate::wire::Message {
     use crate::wire::*;
     sender.send(header, payload, &[]).unwrap();
     loop {
-        let message = receiver.receive(|| 0).unwrap().expect("the daemon let the VM process go");
-        match message.header.kind {
-            REPLY => {
-                assert_eq!(message.header.id, header.id, "a reply out of order");
-                return message;
-            }
-            _ if message.header.flags & STAGE_ACK != 0 => {
-                sender.send(Header::new(ACK, message.header.id), &[], &[]).unwrap();
-            }
-            _ => {}
+        let message = receiver.receive(|| 0).unwrap().expect(disconnected);
+        if message.header.kind == REPLY {
+            return message;
+        }
+        if ack && message.header.flags & STAGE_ACK != 0 {
+            sender.send(Header::new(ACK, message.header.id), &[], &[]).unwrap();
+        }
+        if let Some(headers) = &mut staged {
+            headers.push(message.header);
         }
     }
 }
@@ -692,24 +739,18 @@ impl HandVm {
         use crate::wire::*;
         let header = Header::new(kind, self.next).with_body(body).with_flags(flags);
         self.next += 1;
-        self.sender.send(header, payload, &[]).unwrap();
         let mut staged = Vec::new();
-        loop {
-            let message = self.receiver.receive(|| 0).unwrap().expect("the daemon let it go");
-            match message.header.kind {
-                REPLY => {
-                    assert_eq!(message.header.status, 0, "request {kind}");
-                    return (message, staged);
-                }
-                _ if message.header.flags & STAGE_ACK != 0 => {
-                    if ack {
-                        self.ack(message.header.id);
-                    }
-                    staged.push(message.header);
-                }
-                _ => staged.push(message.header),
-            }
-        }
+        let message = exchange(
+            &self.sender,
+            &mut self.receiver,
+            header,
+            payload,
+            ack,
+            Some(&mut staged),
+            "the daemon let it go",
+        );
+        assert_eq!(message.header.status, 0, "request {kind}");
+        (message, staged)
     }
 
     /// Acknowledges the stage operations up to `id`.
@@ -780,15 +821,26 @@ impl HandVm {
     }
 }
 
+/// Serve a tenant in an already created directory at its own socket.
+fn serve_tenant_in(
+    dir: &Path,
+    name: &str,
+    id: u64,
+) -> (std::path::PathBuf, std::path::PathBuf, std::sync::Arc<crate::server::Tenant>) {
+    let cells = dir.join(name);
+    let tenant = crate::server::Tenant::new(id, &cells).unwrap();
+    let socket = dir.join(format!("{name}.sock"));
+    let listener = UnixListener::bind(&socket).unwrap();
+    let served = tenant.clone();
+    std::thread::spawn(move || crate::server::serve_tenant(listener, served));
+    (cells, socket, tenant)
+}
+
 /// The socket of a daemon serving tenant `id`, whose cells are in `dir`'s directory `id`.
 fn serve_tenant_at(dir: &Path, id: u64) -> std::path::PathBuf {
-    let cells = dir.join(id.to_string());
-    std::fs::create_dir_all(&cells).unwrap();
-    let tenant = crate::server::Tenant::new(id, &cells).unwrap();
-    let socket = dir.join(format!("{id}.sock"));
-    let listener = UnixListener::bind(&socket).unwrap();
-    std::thread::spawn(move || crate::server::serve_tenant(listener, tenant));
-    socket
+    let name = id.to_string();
+    std::fs::create_dir_all(dir.join(&name)).unwrap();
+    serve_tenant_in(dir, &name, id).1
 }
 
 /// Board 6208 (doc-26, spec rule scopedWaits): a VM process of tenant 1's, frozen with an unmap
@@ -1412,14 +1464,10 @@ fn named_reader_protects_an_adopted_fork_after_publication_fails() {
         || control(bucket_cell::lifecycle::ephemeral_references(&*bucket, &members, inc)).unwrap();
     assert_eq!(refs().len(), 1);
     drop(adopted);
-    let until = std::time::Instant::now() + Duration::from_secs(10);
-    while !refs().is_empty() {
-        assert!(
-            std::time::Instant::now() < until,
-            "failed fork retained its parent after teardown"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    assert!(
+        eventually(Duration::from_secs(10), Poll::Sleep(10), || refs().is_empty()),
+        "failed fork retained its parent after teardown"
+    );
 }
 
 /// A local fork deleted while its protocol waits out its parent's take mid-way (board 17464) is

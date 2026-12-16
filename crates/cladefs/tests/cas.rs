@@ -11,6 +11,9 @@
 
 #![cfg(target_os = "linux")]
 
+mod common;
+use common::process::SpawnedDaemon;
+
 use cladefs::cladefsd::cas::proto::{
     BatchGetBlobsRequest, BatchPutBlobsRequest, Digest, FindMissingBlobsRequest, FlushRequest,
     GetBlobRequest, PutBlobRequest,
@@ -18,8 +21,7 @@ use cladefs::cladefsd::cas::proto::{
 use cladefs::testing::Cas;
 use sha2::Digest as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
-use std::time::{Duration, Instant};
+use std::process::Command;
 use tonic::Code;
 
 /// A pack's interval long enough that none closes by it during a test.
@@ -27,19 +29,10 @@ const NEVER: u64 = 3_600_000;
 
 /// A daemon of a host: its process, its configuration, its control and VM sockets.
 struct Daemon {
-    process: Option<Child>,
+    process: Option<SpawnedDaemon>,
     config: PathBuf,
     control: PathBuf,
     vms: PathBuf,
-}
-
-impl Drop for Daemon {
-    fn drop(&mut self) {
-        if let Some(mut process) = self.process.take() {
-            let _ = process.kill();
-            let _ = process.wait();
-        }
-    }
 }
 
 /// Loopback addresses no one listens at yet.
@@ -74,17 +67,7 @@ impl Daemon {
         cfg.daemon.token = Some(1);
         cfg.bucket.url = Some(format!("file://{}/", bucket.display()));
         cfg.disk.part_cache = true;
-        cfg.disks.push(cladefs::config::DiskEntryConfig {
-            id: Some("disk0".to_owned()),
-            path: disk,
-            cap: None,
-            headroom: None,
-            cache_cap: None,
-            dirty_budget: None,
-            placement: cladefs::config::PlacementSpec::ReadWrite,
-            durable: false,
-            wal_dir: None,
-        });
+        cfg.disks.push(common::process::disk0(disk));
         cfg.cas.enabled = true;
         cfg.cas.flush_ms = Some(flush_ms);
         cfg.cas.manifest_secs = Some(1);
@@ -112,12 +95,7 @@ impl Daemon {
         }
         let mut command = Command::new(env!("CARGO_BIN_EXE_cladefsd"));
         command.args(["--config", self.config.to_str().unwrap()]);
-        self.process = Some(command.spawn().unwrap());
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while std::os::unix::net::UnixStream::connect(&self.control).is_err() {
-            assert!(Instant::now() < deadline, "the daemon never served");
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        self.process = Some(SpawnedDaemon::start(&mut command, &self.control));
     }
 
     fn cas(&self) -> Cas {

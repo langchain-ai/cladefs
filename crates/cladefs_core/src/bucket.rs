@@ -29,7 +29,8 @@ use local_cell::upload::{Failure, Runtime, UPLOAD_BYTES};
 use std::sync::Arc;
 
 /// The fencing token of `host`'s placement: configured on `host` (from TOML `[daemon].token` or
-/// CLI `--token`), else `CLADEFSD_TOKEN`. Not 0, which would fence nothing (TASK-45).
+/// CLI `--token`), else [`host_token`] (including the process host outside madsim, board 17751).
+/// Not 0, which would fence nothing (TASK-45).
 pub fn host_token_on(host: &crate::Host) -> Result<u64, Failure> {
     if let Some(token) = host.configured_token() {
         return Ok(token);
@@ -37,15 +38,24 @@ pub fn host_token_on(host: &crate::Host) -> Result<u64, Failure> {
     host_token()
 }
 
-/// The fencing token of this host's placement, `CLADEFSD_TOKEN`, which the system's control
-/// plane gives it, and which the copies of open cells here that were never placed ([`place`]) take
-/// their cells with, as open cells restored or taken here are. Not 0, which would fence nothing:
-/// a host without one keeps no cell (TASK-45).
+/// The fencing token the control plane gives this placement. Outside madsim the process
+/// host's configured token takes precedence over `CLADEFSD_TOKEN`. Copies never placed
+/// ([`place`]) take their cells with this token, as do copies restored or taken here.
+/// A host without a nonzero token keeps no cell (TASK-45).
 pub fn host_token() -> Result<u64, Failure> {
     #[cfg(not(madsim))]
-    if let Some(token) = crate::Host::process().configured_token() {
+    if let Some(token) = process_token() {
         return Ok(token);
     }
+    env_token()
+}
+
+#[cfg(not(madsim))]
+pub(crate) fn process_token() -> Option<u64> {
+    crate::Host::process().configured_token()
+}
+
+fn env_token() -> Result<u64, Failure> {
     let missing = || {
         Failure::msg(
             "no placement token: set daemon.token in TOML, --token, or CLADEFSD_TOKEN (non-zero)",
@@ -74,23 +84,25 @@ pub struct Host {
 impl Host {
     /// The host configured on `host`, or why it names none.
     pub fn from_host(host: &crate::Host) -> Result<Self, String> {
-        let bucket = crate::host_cell::host_bucket_url_on(host).ok_or_else(|| {
-            "bucket.url names no bucket: a host of cladefs's multi-node system keeps its cells in \
-             one (tests and development: memory:///NAME)"
-                .to_owned()
-        })?;
-        let token = host_token_on(host).map_err(|err| err.to_string())?;
-        Ok(Self { bucket, token })
+        Self::resolve(crate::host_cell::host_bucket_url_on(host), || host_token_on(host))
     }
 
-    /// The host the environment names, or why it names none.
+    /// The host the environment names, with process host overrides outside madsim.
     pub fn from_env() -> Result<Self, String> {
-        let bucket = crate::host_cell::host_bucket_url().ok_or_else(|| {
+        Self::resolve(crate::host_cell::host_bucket_url(), host_token)
+    }
+
+    // Look up the token only once the home bucket is known.
+    fn resolve(
+        bucket: Option<String>,
+        token: impl FnOnce() -> Result<u64, Failure>,
+    ) -> Result<Self, String> {
+        let bucket = bucket.ok_or_else(|| {
             "bucket.url names no bucket: a host of cladefs's multi-node system keeps its cells in \
              one (tests and development: memory:///NAME)"
                 .to_owned()
         })?;
-        let token = host_token().map_err(|err| err.to_string())?;
+        let token = token().map_err(|err| err.to_string())?;
         Ok(Self { bucket, token })
     }
 }

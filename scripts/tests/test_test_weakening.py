@@ -8,11 +8,10 @@ repository of their own, a commit before and one after."""
 
 import os
 import subprocess
-import tempfile
 import unittest
-from pathlib import Path
 
 from script import SCRIPTS
+from pylib.git_repo_case import GitRepoCase
 
 CHECKER = SCRIPTS / "test-weakening.py"
 HOOK = SCRIPTS / "hooks" / "commit-msg"
@@ -46,35 +45,16 @@ CHECK_DEADLOCK FALSE
 """
 
 
-class TestWeakeningTest(unittest.TestCase):
+class TestWeakeningTest(GitRepoCase):
     def setUp(self):
-        scratch = tempfile.TemporaryDirectory()
-        self.addCleanup(scratch.cleanup)
-        self.repo = Path(scratch.name)
-        self.git("init", "-q", "-b", "main")
-        self.git("config", "user.name", "Test")
-        self.git("config", "user.email", "test@example.com")
+        super().setUp()
+        self.init_repo()
         self.write("crates/log/src/tests.rs", TESTS)
         self.write("specs/bucket/Bucket.cfg", CONFIG)
         self.write("specs/bucket/mutations/NoFences.cfg", CONFIG)
         self.write("guest/sim/known-failures", "# task, then failure\n")
         self.write("scripts/zloop.sh", 'seeds=3000\n')
         self.base = self.commit("base")
-
-    def git(self, *args):
-        return subprocess.run(["git", "-C", self.repo, *args], check=True, capture_output=True,
-                              text=True).stdout.strip()
-
-    def write(self, path, text):
-        file = self.repo / path
-        file.parent.mkdir(parents=True, exist_ok=True)
-        file.write_text(text)
-
-    def edit(self, path, old, new):
-        file = self.repo / path
-        text = file.read_text()
-        self.assertIn(old, text)
-        file.write_text(text.replace(old, new, 1))
 
     def commit(self, message):
         self.git("add", "-A")

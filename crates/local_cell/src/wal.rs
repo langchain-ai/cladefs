@@ -881,9 +881,7 @@ impl Recovered {
             let path = segment_path(segment);
             remove(dir, &path)?;
             let file = dir.create(&path, true)?;
-            let storage = bucket_storage
-                .or_else(|| dir.host().map(|h| h.bucket().ratchet().storage()))
-                .unwrap_or(formats::gates::CURRENT_STORAGE);
+            let storage = crate::layout::storage_for(|| dir.host(), bucket_storage);
             let encoded_footer = bucket_cell::layout::encode_segment_footer_as(
                 &footer,
                 bucket_cell::layout::format_for_storage(storage),

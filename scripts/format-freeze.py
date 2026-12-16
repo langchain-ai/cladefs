@@ -27,10 +27,10 @@ Usage: scripts/format-freeze.py --staged [--message FILE]
        scripts/format-freeze.py RANGE
 """
 
-import argparse
 import re
-import subprocess
 import sys
+
+from pylib import commit_gate, repo
 
 TRAILER = re.compile(r"^Breaks-format:\s*hotbed question \d+", re.MULTILINE)
 CORPUS = "formats/"
@@ -42,7 +42,7 @@ INDEX = None  # The index, as a tree: what is staged.
 
 
 def git(*args, ok=(0,)):
-    done = subprocess.run(["git", *args], capture_output=True, text=True)
+    done = repo.git(*args, check=False)
     if done.returncode not in ok:
         sys.exit(f"git {' '.join(args)}: {done.stderr.strip()}")
     return done.stdout
@@ -121,46 +121,24 @@ def flags(parents, after):
     return sorted(found)
 
 
+def staged():
+    merging = git("rev-parse", "-q", "--verify", "MERGE_HEAD", ok=(0, 1)).split()
+    return flags(["HEAD", *merging], INDEX)
+
+
 def commits(revisions):
-    """Each commit of the range, oldest first, merges among them: its name, what it breaks, and
-    its message."""
-    for line in git("rev-list", "--reverse", "--parents", revisions).splitlines():
-        sha, *parents = line.split()
-        if not parents:
-            continue
-        yield sha[:12], flags(parents, sha), git("log", "-1", "--format=%B", sha)
+    for sha, parents in commit_gate.commits(git, revisions, merges=True):
+        yield sha[:12], flags(parents, sha), commit_gate.message(git, sha)
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("range", nargs="?", help="the commits to check, as git rev-list takes")
-    parser.add_argument("--staged", action="store_true", help="check what is staged")
-    parser.add_argument("--message", help="the commit message's file, with --staged")
-    args = parser.parse_args()
-    if args.staged == bool(args.range):
-        parser.error("give a range or --staged")
-    if args.staged:
-        message = open(args.message).read() if args.message else ""
-        merging = git("rev-parse", "-q", "--verify", "MERGE_HEAD", ok=(0, 1)).split()
-        checked = [("staged", flags(["HEAD", *merging], INDEX), message)]
-    else:
-        checked = commits(args.range)
-
-    status = 0
-    for name, found, message in checked:
-        if not found:
-            continue
-        agreed = TRAILER.search(message)
-        print(f"{name}: breaks a frozen format, " +
-              ("as the user agreed:" if agreed else "and names no agreement of the user's:"))
-        for flag in found:
-            print(f"  {flag}")
-        if not agreed:
-            print("  A frozen format is read at every version from its oldest on (doc-28): add "
-                  "a new version and keep reading the old. Only the user agrees to a break: a "
-                  "'Breaks-format: hotbed question N' line naming where.")
-            status = 1
-    return status
+    return commit_gate.run(
+        __doc__, staged, commits, TRAILER,
+        issue="breaks a frozen format", accepted="as the user agreed:",
+        refused="and names no agreement of the user's:",
+        advice=("  A frozen format is read at every version from its oldest on (doc-28): add "
+                "a new version and keep reading the old. Only the user agrees to a break: a "
+                "'Breaks-format: hotbed question N' line naming where."))
 
 
 if __name__ == "__main__":

@@ -81,7 +81,7 @@ pub async fn tail(bucket: &impl Bucket, key: &str) -> Result<Option<Tail>, Error
 /// (board 16871).
 pub struct TailRead {
     pub tail: Tail,
-    pub parts: Vec<(u64, extent_frame::Stored, Vec<u8>)>,
+    pub parts: Vec<(u64, extent_frame::Checked<Vec<u8>>)>,
     pub gets: u64,
     pub wire_bytes: u64,
 }
@@ -164,8 +164,8 @@ pub async fn tail_with_parts(bucket: &impl Bucket, key: &str) -> Result<Option<T
             let Some(slice) = suffix.get(local_start..local_end) else {
                 continue;
             };
-            if stored.check(slice).is_ok() {
-                parts.push((idx as u64, *stored, slice.to_vec()));
+            if let Ok(checked) = stored.check(slice) {
+                parts.push((idx as u64, checked.copied()));
             }
         }
     }

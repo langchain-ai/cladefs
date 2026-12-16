@@ -144,7 +144,8 @@ cladefs_rust_binary(
 
 cladefs_rust_binary(
     name = "cladefsctl",
-    srcs = ["src/bin/cladefsctl.rs"],
+    srcs = glob(["src/bin/cladefsctl/*.rs"]),
+    crate_root = "src/bin/cladefsctl/main.rs",
     aliases = _CLADEFS_ALIASES,
     proc_macro_deps = _COMMON_PROC_MACRO_DEPS,
     deps = _PROD_BIN_DEPS,
@@ -190,7 +191,8 @@ cladefs_rust_binary(
 
 cladefs_rust_binary(
     name = "cladefsctl_for_test",
-    srcs = ["src/bin/cladefsctl.rs"],
+    srcs = glob(["src/bin/cladefsctl/*.rs"]),
+    crate_root = "src/bin/cladefsctl/main.rs",
     aliases = _CLADEFS_ALIASES,
     crate_features = ["failpoints", "testing", "tests-kms"],
     proc_macro_deps = _COMMON_PROC_MACRO_DEPS,
@@ -222,7 +224,7 @@ cladefs_rust_test(
 
 cladefs_rust_fuzz_test(
     name = "madsim_fuzz_test",
-    srcs = ["tests/madsim_fuzz.rs"],
+    srcs = ["tests/madsim_fuzz.rs", "tests/madsim/world.rs"],
     crate_root = "tests/madsim_fuzz.rs",
     aliases = _CLADEFS_ALIASES,
     data = [":peer_tls_testdata"],
@@ -253,8 +255,8 @@ _INTEGRATION_TEST_PROC_MACRO_DEPS = all_crate_deps(proc_macro = True, proc_macro
 _COMMON_TEST_SRCS = glob(["tests/common/**/*.rs"])
 
 _INTEGRATION_TESTS = {
-    "cas": {"linux": True, "common": False, "bins": ["cladefsd"], "data": [":peer_tls_testdata"], "isolated": True, "timeout": "long"},
-    "cells": {"linux": True, "common": False, "bins": ["cladefsctl", "cladefsd"], "data": [], "isolated": True},
+    "cas": {"linux": True, "common": True, "bins": ["cladefsd"], "data": [":peer_tls_testdata"], "isolated": True, "timeout": "long"},
+    "cells": {"linux": True, "common": True, "bins": ["cladefsctl", "cladefsd"], "data": [], "isolated": True},
     "cladefsctl": {"linux": False, "common": True, "bins": ["cladefsctl", "cladefsd"], "data": [], "isolated": True},
     # exclusive, one test at a time: its wall-clock budget test
     # (cells_are_made_within_their_budget_on_a_spaced_bucket) runs with nothing beside it, no other
@@ -270,7 +272,7 @@ _INTEGRATION_TESTS = {
     "latency_budget": {"linux": True, "common": True, "bins": [], "data": [], "isolated": True, "compile_data": ["tests/budget-known"], "tags": ["exclusive"], "env": {"CLADEFS_ISOLATED_JOBS": "1"}},
     "memory_cell": {"linux": True, "common": False, "bins": [], "data": [], "isolated": True},
     "fdisk_shadow_fuzz": {"linux": True, "common": False, "bins": [], "data": [], "isolated": True, "tags": ["slow"], "timeout": "long"},
-    "migration": {"linux": True, "common": False, "bins": ["cladefsd"], "data": [":peer_tls_testdata"], "tags": ["slow"]},
+    "migration": {"linux": True, "common": True, "bins": ["cladefsd"], "data": [":peer_tls_testdata"], "tags": ["slow"]},
     "fuse": {"linux": True, "common": True, "bins": [], "data": [], "tags": ["fuse"]},
     "fuse_cold_mount": {"linux": True, "common": True, "bins": ["cladefsctl", "cladefsd"], "data": [], "tags": ["fuse"], "timeout": "long"},
     "serve_9p": {"linux": True, "common": True, "bins": [], "data": []},

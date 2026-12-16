@@ -12,32 +12,28 @@
 
 #![cfg(madsim)]
 
+#[path = "madsim/world.rs"]
+pub mod world;
+use world::{Kept, SCHEDULED_EVERY, boot_fuzz, host_ip};
+
 use bucket_cell::faults::Odds;
-use bucket_cell::object_bucket::{ObjectBucket, RoutedBucket};
-use cladefs::cladefsd::Daemon;
+use bucket_cell::object_bucket::ObjectBucket;
 use cladefs::cladefsd::control::proto::{
     CellKind, CreateCellRequest, DropCellRequest, ForkCellRequest, MakeVersionRequest,
     StatCellRequest, SyncCellRequest, cladefsd_client::CladefsdClient,
 };
 use cladefs::{CellId, Commit, Errno, ExtentId};
 use fuzz_engine::{FuzzConfig, InputCursor};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 #[global_allocator]
 static ALLOCATOR: fuzz_engine::BoundedAlloc = fuzz_engine::BoundedAlloc;
 
-/// Control API port on each simulated host.
-const CONTROL_PORT: u16 = 7000;
-/// Peer service port on each simulated host.
-const PEERS_PORT: u16 = 7001;
 /// Simulated filesystem root holding per-host directories.
 const ROOTS: &str = "/fuzz-hosts";
-/// How often the seeded bucket scheduler releases one waiting request.
-const SCHEDULED_EVERY: Duration = Duration::from_micros(200);
 /// Block size used for extent payloads (4 KiB).
 const BLOCK_LEN: usize = 4096;
 /// Maximum number of simultaneously tracked cells per fuzz schedule.
@@ -45,21 +41,8 @@ const MAX_CELLS: usize = 3;
 /// Maximum wall-simulated time to wait for a host daemon to answer.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
-type DaemonRegistry = Arc<Mutex<HashMap<u8, Arc<Daemon>>>>;
+type DaemonRegistry = Arc<world::DaemonRegistry<u8>>;
 
-fn host_ip(host: u8) -> IpAddr {
-    IpAddr::V4(Ipv4Addr::new(10, 0, 0, host))
-}
-
-fn control_addr(host: u8) -> SocketAddr {
-    SocketAddr::new(host_ip(host), CONTROL_PORT)
-}
-
-fn master_key() -> String {
-    "ab".repeat(32)
-}
-
-/// Releases `host_fs::sim` tables owned by this thread once the `madsim::runtime::Runtime` drops.
 struct ThreadStateCleanup;
 
 impl Drop for ThreadStateCleanup {
@@ -68,91 +51,16 @@ impl Drop for ThreadStateCleanup {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-struct HostFeatures {
-    part_cache: bool,
-    peers: bool,
-}
-
-async fn boot_host(
-    host: u8,
-    root: PathBuf,
-    bucket: Arc<RoutedBucket>,
-    features: HostFeatures,
-    registry: DaemonRegistry,
-) {
-    use cladefs_core::config::{ByteSize, Config, DiskEntryConfig, PlacementSpec};
-
-    node_local::starting();
-    host_fs::may_block(|| {
-        while let Err(err) = host_fs::create_dir_all_durably(&root) {
-            log::debug!("madsim_fuzz: retrying create_dir_all_durably({}): {err}", root.display());
-        }
-    });
-
-    let ip = host_ip(host);
-    let mut cfg = Config::default();
-    cfg.daemon.vm_socket = Some(root.join("vms.sock"));
-    cfg.daemon.token = Some(u64::from(host));
-    cfg.daemon.control_socket = Some(PathBuf::from(SocketAddr::new(ip, CONTROL_PORT).to_string()));
-    cfg.daemon.tenants_dir = Some(root.join("tenants"));
-    cfg.memory.bytes = Some(ByteSize(64 << 20));
-    cfg.disks.push(DiskEntryConfig {
-        id: Some("disk-0".to_owned()),
-        path: root,
-        cap: None,
-        headroom: None,
-        cache_cap: None,
-        dirty_budget: None,
-        placement: PlacementSpec::ReadWrite,
-        durable: true,
-        wal_dir: None,
-    });
-    cfg.disk.part_cache = features.part_cache || features.peers;
-    if features.peers {
-        cfg.peers.address = Some(SocketAddr::new(ip, PEERS_PORT).to_string());
-        cfg.peers.peers = (1..=2u8)
-            .map(|peer_host| SocketAddr::new(host_ip(peer_host), PEERS_PORT).to_string())
-            .collect();
-        cfg.peers.tls_dir =
-            Some(PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/peer-tls")));
-    }
-    cfg.bucket.url = Some("memory:///cells".to_owned());
-
-    node_local::env::set_vars(vec![("CLADEFS_MASTER_KEY", master_key())]);
-    let daemon = Daemon::new();
-    registry.lock().unwrap().insert(host, daemon.clone());
-    daemon.use_bucket(bucket);
-
-    if let Err(err) = daemon.boot_embedded(cfg).await {
-        log::debug!("madsim_fuzz: host {host} boot failed, restarting: {err:#}");
-        node_local::exit_and_restart();
-        std::future::pending::<()>().await;
-    }
-
-    // Keep the simulated host alive until killed/restarted or runtime teardown.
-    std::future::pending::<()>().await;
-}
+const POLL: Duration = Duration::from_millis(25);
 
 async fn connect(host: u8) -> CladefsdClient<tonic::transport::Channel> {
-    const POLL: Duration = Duration::from_millis(25);
-    let attempts = (CONNECT_TIMEOUT.as_millis() / POLL.as_millis()).max(1);
-    let mut last_err = None;
-    for _ in 0..attempts {
-        match cladefs::cladefsd::control::connect(control_addr(host)).await {
-            Ok(client) => return client,
-            Err(err) => last_err = Some(err),
-        }
-        madsim::time::sleep(POLL).await;
-    }
-    panic!("madsim_fuzz: host {host}'s control API never answered: {last_err:?}");
+    world::connect_with(host, CONNECT_TIMEOUT, POLL, "madsim_fuzz: ").await
 }
 
 async fn connect_guest(host: u8, registry: &DaemonRegistry) -> cladefs::cladefsd::guest::Guest {
-    const POLL: Duration = Duration::from_millis(25);
     let attempts = (CONNECT_TIMEOUT.as_millis() / POLL.as_millis()).max(1);
     for _ in 0..attempts {
-        let daemon = registry.lock().unwrap().get(&host).cloned();
+        let daemon = registry.get(host);
         if let Some(daemon) = daemon.filter(|d| d.serving()) {
             return cladefs::cladefsd::guest::Guest::connect(&daemon)
                 .expect("in-memory guest connection to serving daemon");
@@ -160,13 +68,6 @@ async fn connect_guest(host: u8, registry: &DaemonRegistry) -> cladefs::cladefsd
         madsim::time::sleep(POLL).await;
     }
     panic!("madsim_fuzz: host {host}'s daemon never became serving");
-}
-
-async fn restart_host(host: u8, node: madsim::task::NodeId, registry: &DaemonRegistry) {
-    // Down still or started again meanwhile, `start` kills and replaces it next.
-    let _ = node_local::kill(node).await;
-    registry.lock().unwrap().remove(&host);
-    node_local::start(node);
 }
 
 fn is_loss_error(message: &str) -> bool {
@@ -370,8 +271,11 @@ fn run_madsim_schedule(input: &[u8]) {
     let enable_buggify = (config_byte & 0x01) != 0;
     let fault_level = (config_byte >> 1) & 0x03;
     let initial_faults_on = (config_byte & 0x08) != 0;
-    let features =
-        HostFeatures { part_cache: (config_byte & 0x10) != 0, peers: (config_byte & 0x20) != 0 };
+    let features = Kept {
+        part_cache: (config_byte & 0x10) != 0,
+        peers: ((config_byte & 0x20) != 0).then_some(2),
+        ..Kept::NONE
+    };
 
     let fault_odds = match fault_level {
         0 => Odds::NONE,
@@ -430,7 +334,7 @@ fn run_madsim_schedule(input: &[u8]) {
         let backend = bucket_cell::faults::SeededBackend(seeded);
         let bucket = Arc::new(ObjectBucket::new(Arc::new(backend), "").unrouted());
 
-        let registry: DaemonRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let registry = DaemonRegistry::default();
         let node_ids: Vec<madsim::task::NodeId> = (1..=2u8)
             .map(|host| {
                 let root = Path::new(ROOTS).join(format!("host{host}"));
@@ -439,7 +343,7 @@ fn run_madsim_schedule(input: &[u8]) {
                 node_local::build_node(
                     |b| b.name(format!("host{host}")).ip(host_ip(host)),
                     move || {
-                        boot_host(host, root.clone(), bucket.clone(), features, reg.clone())
+                        boot_fuzz(host, root.clone(), bucket.clone(), features, reg.clone())
                     },
                 )
                 .id()
@@ -788,7 +692,7 @@ fn run_madsim_schedule(input: &[u8]) {
                 7 => {
                     let host = (sel & 1) + 1;
                     let node_id = node_ids[usize::from(host - 1)];
-                    restart_host(host, node_id, &registry).await;
+                    world::restart_with(node_id, || registry.forget(host)).await;
 
                     // Reconcile models for cells that were owned by the crashed host.
                     let mut kept = Vec::with_capacity(cells.len());

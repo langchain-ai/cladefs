@@ -10,7 +10,7 @@
 use crate::Daemon;
 #[cfg(test)]
 use crate::server::key_in_dir;
-use crate::server::{StopAccepting, Tenant, serve_tenant_owned, stop_listener};
+use crate::server::{Listening, StopAccepting, Tenant, stop_listener};
 use cladefs_core::Errno;
 use std::collections::HashMap;
 use std::os::unix::fs::PermissionsExt;
@@ -33,7 +33,7 @@ struct LockState {
     pin_removed: bool,
 }
 
-/// Held inside `serve_tenant_owned` strictly after `listener` is closed and before `accepting`
+/// Held inside `Listening::serve_tenant` strictly after `listener` is closed and before `accepting`
 /// wakes `daemon.drain()`.
 struct AcceptThreadLock {
     socket: PathBuf,
@@ -179,7 +179,9 @@ impl Grants {
         // cladefs: outside the simulation: a tenant's VM socket (doc-24).
         crate::run::thread("cladefsd tenant", move || {
             state_for_thread.lock().unwrap().spawned = true;
-            serve_tenant_owned(&daemon, listener, thread_guard, serving, stopping, accepting_work)
+            Listening::new(&daemon, listener, stopping, accepting_work)
+                .with_lock(thread_guard)
+                .serve_tenant(serving)
         })
         .map_err(errno)?;
         let grant = Granted { tenant, socket: socket.clone(), stop, lock_state, listener_closed };

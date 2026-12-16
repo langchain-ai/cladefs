@@ -5,9 +5,11 @@
 """The scripts the tests in scripts/tests test, as they load them."""
 
 import importlib.util
+import sys
 from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(SCRIPTS))
 
 
 def load(name):

@@ -1548,7 +1548,12 @@ async fn verify_ephemeral_segments_under(
                     }
                     return Err(err.into());
                 }
-                if let Err(err) = part.open(&mut part_buf.bytes_mut()[..part_len]) {
+                if let Err(err) = part
+                    .stored
+                    .check_mut(&mut part_buf.bytes_mut()[..part_len])
+                    .map_err(extent_frame::Error::from)
+                    .and_then(|checked| part.open(checked))
+                {
                     return Ok(Some(format!(
                         "{}'s live segment {rel} part {part_idx} failed integrity check: {err}",
                         dir.display()
@@ -1853,17 +1858,28 @@ fn staged_path(path: &Path) -> Result<PathBuf, Error> {
 
 /// Writes `bytes` to `staged`, syncs it, renames it over `path`, and syncs the parent directory.
 async fn write_staged_durably(staged: &Path, path: &Path, bytes: &[u8]) -> Result<(), Error> {
-    let mut file = aio::File::create(staged)
-        .await
-        .with_context(|| format!("creating staged file {}", staged.display()))?;
-    file.write_all(bytes)
-        .await
-        .with_context(|| format!("writing staged file {}", staged.display()))?;
-    file.sync_all().await.with_context(|| format!("syncing staged file {}", staged.display()))?;
-    drop(file);
-    aio::rename(staged, path)
-        .await
-        .with_context(|| format!("renaming {} to {}", staged.display(), path.display()))?;
+    use aio::WriteStep;
+    aio::write_durably(
+        staged,
+        path,
+        bytes,
+        aio::Staging::Sequential,
+        || renamed_parent(path),
+        |step, err| {
+            let context = match step {
+                WriteStep::Create => format!("creating staged file {}", staged.display()),
+                WriteStep::Write => format!("writing staged file {}", staged.display()),
+                WriteStep::SyncFile => format!("syncing staged file {}", staged.display()),
+                WriteStep::Rename => format!("renaming {} to {}", staged.display(), path.display()),
+                WriteStep::SyncDir(dir) => format!("syncing directory {}", dir.display()),
+            };
+            Error::new(err).context(context)
+        },
+    )
+    .await
+}
+
+fn renamed_parent(path: &Path) -> Result<&Path, Error> {
     let Some(parent) = path.parent() else { bail!("{} has no directory", path.display()) };
     // An acceptance renamed into place, its directory not synced: a power cut may lose it, so a
     // migration's target writes it again before it notes the cell taken (board 10705).
@@ -1873,10 +1889,7 @@ async fn write_staged_durably(staged: &Path, path: &Path, bytes: &[u8]) -> Resul
     fail::fail_point!("ephemeral_host::accepted_renamed", parent.ends_with(ACCEPTED), |_| {
         Err(anyhow::anyhow!("syncing {}: failpoint accepted_renamed", parent.display()))
     });
-    aio::sync_dir(parent)
-        .await
-        .with_context(|| format!("syncing directory {}", parent.display()))?;
-    Ok(())
+    Ok(parent)
 }
 
 /// Writes `bytes` to a file at `path`, whole, durably, over any there.

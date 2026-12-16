@@ -4,9 +4,9 @@
 # another tenant's (TASK-150.4).
 # Kind: another tenant's
 # Killer: cladefsd::tests::hostile::a_compromised_vm_process_harms_no_tenant_beside_it
---- a/crates/cladefsd/src/server.rs
-+++ b/crates/cladefsd/src/server.rs
-@@ -3889,7 +3889,7 @@
+--- a/crates/cladefsd/src/server/open.rs
++++ b/crates/cladefsd/src/server/open.rs
+@@ -576,7 +576,7 @@
                      daemon,
                      forked,
                      capacity,

@@ -885,7 +885,7 @@ SegCommit(o) == IF o.commit # 0 THEN o.commit ELSE o.cont.commit
 \* after finds them stamped as before, which the next opening restamps by the same commits, its
 \* own chain, and Max2 with a later floor, to what this would have: so the WAL here holds them
 \* restamped. The WAL's segments replayed over the state must end every commit they go on with,
-\* or the cell refuses to open (cell.rs: "log ends inside a commit"), its local recovery having
+\* or the cell refuses to open (cell/opening.rs: "log ends inside a commit"), its local recovery having
 \* kept a commit begun.
 Opened(h, b, s) ==
     LET floor == IF R("epochSequences") THEN <<s.epoch, 0>> ELSE <<0, 0>>

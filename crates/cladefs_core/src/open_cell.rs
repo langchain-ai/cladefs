@@ -33,18 +33,17 @@ pub use opening::{ArenaChoice, InspectedCell, Opening};
 
 use crate::cache::{CachedExtent, CachedIn};
 use crate::cell_dir;
-use crate::dax::{
-    Dax, DaxMapping, DaxWindow, SecondStage, Source, WindowChangeKind, WindowChanges,
-};
+use crate::dax::{Dax, DaxMapping, DaxWindow, SecondStage, Source, WindowChangeKind};
 use crate::error::{Errno, Error, Result};
 use crate::faults::failpoint;
-use crate::halt::{CellMutex, CellRwLock, Halt};
+use crate::halt::{CellRwLock, Halt};
 use crate::host_cell;
 #[cfg(not(madsim))]
 use crate::host_cell::CellOf;
 use crate::memory::{VolatileSlice, VolatileSliceMut, gather, scatter};
 use crate::pages::ArenaId;
 use crate::stats::{self, Counter};
+use crate::window_slot::WindowSlot;
 use bucket_cell::cell::Kind;
 use bucket_cell::layout::CellId;
 use bucket_cell::trace;
@@ -241,7 +240,7 @@ pub struct OpenCell {
     bucket: Arc<bucket_cell::object_bucket::RoutedBucket>,
     /// cladefs: where it was opened: its directory, which keeps what it was forked from.
     path: std::path::PathBuf,
-    dax: CellMutex<Option<Dax>>,
+    window: WindowSlot,
     /// cladefs: the arenas of physical memory its extents' pages are of (TASK-43).
     arenas: Arenas,
     /// cladefs: the open cells it was forked from, nearest first, as of the forks
@@ -273,9 +272,6 @@ pub struct OpenCell {
     /// without forcing `drop_versions` to hold `opening.write` across bucket RPCs (board 15845).
     /// Always acquired before `opening`.
     versions_ops: CellRwLock<()>,
-    /// cladefs: the window's latest changes, which a refused fault's log tells of the page it was
-    /// on ([`OpenCell::refused`], TASK-44.12).
-    changes: CellMutex<WindowChanges>,
     /// cladefs: the turns its daemon has taken at making its commits local behind them
     /// ([`OpenCell::flush_turned`]): how a commit's lag is told in turns, which the daemon's
     /// load stretches, rather than in time (TASK-110).
@@ -1744,13 +1740,13 @@ impl OpenCell {
         // eviction could take (ENOMEM). Match by stable `ExtentId` so a concurrent public
         // promotion rebind can never hide the freed extent from `map_zeros_over_extent` (hotbed
         // review 408 #2496).
-        let mut dax = self.dax.lock(&self.halt)?;
+        let mut dax = self.window.dax.lock(&self.halt)?;
         let Some(dax) = dax.as_mut() else { return Ok(()) };
         let freed = dax.map_zeros_over_extent(extent);
         if !freed.is_empty() {
             self.window_freed.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
-        let mut changes = self.changes.lock(&self.halt)?;
+        let mut changes = self.window.changes.lock(&self.halt)?;
         for range in freed {
             changes.record(range.start, range.end - range.start, WindowChangeKind::Freed);
         }
@@ -1769,7 +1765,7 @@ impl OpenCell {
         &self,
         extents: &[ExtentId],
     ) -> Result<Vec<std::ops::Range<u64>>> {
-        let dax = self.dax.lock(&self.halt)?;
+        let dax = self.window.dax.lock(&self.halt)?;
         Ok(dax.as_ref().map_or_else(Vec::new, |dax| dax.mapped_ranges_of_extents(extents)))
     }
 
@@ -2232,7 +2228,7 @@ impl OpenCell {
         size: u64,
         second_stage: Option<Arc<dyn SecondStage>>,
     ) -> Result<DaxWindow, Error> {
-        self.install_dax(|| {
+        self.window.install_with(&self.halt, || {
             Ok(Dax::new_on(
                 &self.host,
                 self.arenas.own().ok_or(Errno::EACCES)?,
@@ -2257,7 +2253,7 @@ impl OpenCell {
         Ok(window)
     }
 
-    /// Validates and constructs a copying DAX window without installing it on `self.dax` yet, so
+    /// Validates and constructs a copying DAX window without installing it yet, so
     /// callers can finish fallible setup (such as macOS DAX disk attachment) before publishing
     /// and drop the [`PreparedDax`] cleanly on error for a retry (board 16002).
     pub fn prepare_copying_dax_window(
@@ -2266,42 +2262,15 @@ impl OpenCell {
         second_stage: Arc<dyn SecondStage>,
     ) -> Result<(PreparedDax, DaxWindow), Error> {
         let _admitted = self.admit(Changing::Contents)?;
-        let dax = self.dax.lock(&self.halt)?;
-        if dax.is_some() {
-            return Err(Errno::EEXIST.into());
-        }
-        drop(dax);
-        let (new, window) = Dax::copying_on(
-            &self.host,
-            self.arenas.own().ok_or(Errno::EACCES)?,
-            size,
-            second_stage,
-        )?;
-        Ok((PreparedDax(new), window))
+        self.window.prepare(&self.halt, || {
+            Dax::copying_on(&self.host, self.arenas.own().ok_or(Errno::EACCES)?, size, second_stage)
+        })
     }
 
     /// Installs a previously prepared copying DAX window from [`Self::prepare_copying_dax_window`].
     pub fn install_prepared_dax(&self, prepared: PreparedDax) -> Result<(), Error> {
         let _admitted = self.admit(Changing::Contents)?;
-        let mut dax = self.dax.lock(&self.halt)?;
-        if dax.is_some() {
-            return Err(Errno::EEXIST.into());
-        }
-        *dax = Some(prepared.0);
-        Ok(())
-    }
-
-    fn install_dax(
-        &self,
-        create: impl FnOnce() -> Result<(Dax, DaxWindow), Error>,
-    ) -> Result<DaxWindow, Error> {
-        let mut dax = self.dax.lock(&self.halt)?;
-        if dax.is_some() {
-            return Err(Errno::EEXIST.into());
-        }
-        let (new, window) = create()?;
-        *dax = Some(new);
-        Ok(window)
+        self.window.install(&self.halt, prepared)
     }
 
     /// Maps `len` bytes at `offset` in `extent` into the DAX window at `window_offset`, read-only,
@@ -2323,7 +2292,7 @@ impl OpenCell {
         stats::count_since(Counter::Maps, Counter::MapNs, start);
         let result = mapped.as_ref().map(|_| ()).map_err(|errno| *errno);
         let change = WindowChangeKind::Map { extent, offset, result };
-        self.changes.lock(&self.halt)?.record(window_offset, len, change);
+        self.window.changes.lock(&self.halt)?.record(window_offset, len, change);
         mapped
     }
 
@@ -2335,7 +2304,7 @@ impl OpenCell {
         window_offset: u64,
     ) -> Result<()> {
         let (cached, within) = self.mapped_of(extent, offset, len, window_offset).await?;
-        let mut dax = self.dax.lock(&self.halt)?;
+        let mut dax = self.window.dax.lock(&self.halt)?;
         let dax = dax.as_mut().ok_or(Errno::ENOSYS)?;
         // Held still, as of the window's lock, which a free takes after its cell lets the extent
         // go: one freed since it was looked up maps not (board 14723).
@@ -2379,7 +2348,7 @@ impl OpenCell {
         len: u64,
         window_offset: u64,
     ) -> Result<(Arc<CachedExtent>, u64)> {
-        self.dax_range_checked(window_offset, len)?;
+        self.window.check_range(&self.halt, window_offset, len)?;
         self.extent_for_list(extent, offset, len).await
     }
 
@@ -2564,9 +2533,11 @@ impl OpenCell {
                         Err(errno) => Err(errno),
                     }
                 }
-                MappingContents::Zeros => self.dax_range_checked(window_offset, len).map(|()| {
-                    pieces.push(DaxMapping { offset: window_offset, len, source: None });
-                }),
+                MappingContents::Zeros => {
+                    self.window.check_range(&self.halt, window_offset, len).map(|()| {
+                        pieces.push(DaxMapping { offset: window_offset, len, source: None });
+                    })
+                }
             };
             if let Err(errno) = mapped {
                 failed = Some((at, errno));
@@ -2578,7 +2549,7 @@ impl OpenCell {
             piece_extents.clear();
         }
         // Reconcile any piece promoted while later pieces in the batch were collected/warmed (or
-        // right before acquiring `self.dax`), warming promoted default-arena ranges outside the
+        // right before locking the DAX window), warming promoted default-arena ranges outside the
         // DAX lock so `MAP_MANY_WARM` never installs a cold public extent (hotbed review 410
         // #2517). Each piece can transition tenant -> default at most once, so this loop always
         // terminates in bounded steps.
@@ -2612,7 +2583,7 @@ impl OpenCell {
                 }
             }
             let post_warm: Option<Vec<(Arc<CachedExtent>, u64, u64)>> = {
-                let mut dax_guard = self.dax.lock(&self.halt)?;
+                let mut dax_guard = self.window.dax.lock(&self.halt)?;
                 let dax = dax_guard.as_mut().ok_or(Errno::ENOSYS)?;
                 // Each extent held still, as of the window's lock, as `MAP`'s is (board 14723):
                 // the first freed since it was looked up fails there, as its lookup would have.
@@ -2633,7 +2604,7 @@ impl OpenCell {
                 pieces.truncate(kept);
                 piece_extents.retain(|(idx, _, _, _, _)| *idx < kept);
                 // If `warm` is requested and any kept piece was promoted right before acquiring
-                // `self.dax`, release the lock and warm the promoted default-arena source before
+                // the DAX lock, release it and warm the promoted default-arena source before
                 // installing (hotbed review 410 #2517).
                 if warm
                     && piece_extents
@@ -2702,7 +2673,7 @@ impl OpenCell {
         // remain in the ring buffer (avoiding millions of wasted `Instant::now()` calls on a large
         // `MAP_MANY`).
         let tried = failed.map_or(mappings.len(), |(at, _)| at + 1);
-        let mut changes = self.changes.lock(&self.halt)?;
+        let mut changes = self.window.changes.lock(&self.halt)?;
         let record_from = if changes.has_refused() {
             0
         } else {
@@ -2736,35 +2707,23 @@ impl OpenCell {
         failed.map_or(Ok(()), |(_, errno)| Err(errno))
     }
 
-    /// Checks the DAX window's range for a mapping of `len` bytes at `window_offset`: `ENOSYS`
-    /// without a window.
-    fn dax_range_checked(&self, window_offset: u64, len: u64) -> Result<()> {
-        let dax = self.dax.lock(&self.halt)?;
-        dax.as_ref().ok_or(Errno::ENOSYS)?.check_range(window_offset, len)
-    }
-
     /// Maps zeros, read-only, at `len` bytes of the DAX window at `window_offset`, as a mapping a
     /// snapshot recorded did ([`MappingContents::Zeros`]).
     pub fn map_zeros_at(&self, window_offset: u64, len: u64) -> Result<()> {
-        let mut dax = self.dax.lock(&self.halt)?;
-        let dax = dax.as_mut().ok_or(Errno::ENOSYS)?;
-        dax.check_range(window_offset, len)?;
-        self.changes.lock(&self.halt)?.record(window_offset, len, WindowChangeKind::Zeros);
-        dax.map_zeros(window_offset, len);
-        Ok(())
+        self.window.map_zeros_at(&self.halt, window_offset, len)
     }
 
     /// Whether the cell's DAX window copies on write, as a writer's does (backlog doc-13): none,
     /// without a window.
     pub fn window_copies(&self) -> Result<bool> {
-        let dax = self.dax.lock(&self.halt)?;
+        let dax = self.window.dax.lock(&self.halt)?;
         Ok(dax.as_ref().is_some_and(Dax::copies))
     }
 
     /// The DAX window's length in bytes, if the cell has one: what a guest's `MAP`, `UNMAP` and
     /// `PRIVATE` sent over its stream keep within (`VIRTIO_EXTENT_F_STREAM_WINDOW`).
     pub fn window_len(&self) -> Result<Option<u64>> {
-        let dax = self.dax.lock(&self.halt)?;
+        let dax = self.window.dax.lock(&self.halt)?;
         Ok(dax.as_ref().map(Dax::size))
     }
 
@@ -2773,15 +2732,7 @@ impl OpenCell {
     /// window, none. cladefs: a VM process with private pages, which no mapping names the bytes
     /// of, asks for none, as it refuses its snapshot then (TASK-203, doc-26).
     pub fn window_mappings(&self) -> Result<Vec<WindowMapping>> {
-        let dax = self.dax.lock(&self.halt)?;
-        Ok(dax.as_ref().map_or_else(Vec::new, Dax::mappings))
-    }
-
-    /// cladefs: the DAX window's mappings, as [`OpenCell::window_mappings`] has them, its private
-    /// pages or not: what a log says of a page.
-    fn mapped(&self) -> Result<Vec<WindowMapping>> {
-        let dax = self.dax.lock(&self.halt)?;
-        Ok(dax.as_ref().map_or_else(Vec::new, Dax::mappings))
+        self.window.mappings(&self.halt)
     }
 
     /// cladefs: notes the page at `window_offset` refused `what` (a guest's access), and returns
@@ -2790,39 +2741,14 @@ impl OpenCell {
     /// the window covering the page is logged too, with what it did, which the refusal met
     /// (TASK-44.12).
     pub fn refused(&self, window_offset: u64, what: &str) -> String {
-        let mapped = self.describe_mapping(window_offset);
-        let Ok(mut changes) = self.changes.lock(&self.halt) else {
-            return format!("{mapped}; the open cell is halted");
-        };
-        let history = changes.of(window_offset);
-        changes.refuse(window_offset, what, mapped.clone());
-        format!("{mapped}; the page's latest MAPs and UNMAPs: {history:#?}")
-    }
-
-    /// cladefs: what the window maps at `window_offset`, and the extent's state here and in the
-    /// open cell, said for a log.
-    fn describe_mapping(&self, window_offset: u64) -> String {
-        let Ok(mappings) = self.mapped() else {
-            return "the open cell is halted".into();
-        };
-        let mapping = mappings.into_iter().find(|mapping| {
-            (mapping.window_offset..mapping.window_offset + mapping.len).contains(&window_offset)
-        });
-        let Some(mapping) = mapping else {
-            return "nothing mapped".into();
-        };
-        let MappingContents::Extent { extent, offset } = mapping.contents else {
-            return format!("zeros, {:#x} bytes from {:#x}", mapping.len, mapping.window_offset);
-        };
-        let stored = self.local.extent(extent).map(|stored| {
-            stored.map(|(len, open)| {
-                format!("{len:#x} bytes, {}", if open { "open" } else { "sealed" })
-            })
-        });
-        format!(
-            "{extent:?} from {offset:#x}, {:#x} bytes from {:#x}; in the cell: {stored:?}",
-            mapping.len, mapping.window_offset,
-        )
+        self.window.refused(&self.halt, window_offset, what, self.window_mappings(), |extent| {
+            let stored = self.local.extent(extent).map(|stored| {
+                stored.map(|(len, open)| {
+                    format!("{len:#x} bytes, {}", if open { "open" } else { "sealed" })
+                })
+            });
+            format!("in the cell: {stored:?}")
+        })
     }
 
     /// Forks the open cell as [`OpenCell::fork`] does, but only once nothing is open
@@ -3204,12 +3130,7 @@ impl OpenCell {
 
     /// Unmaps `len` bytes of the DAX window at `window_offset` (`UNMAP`).
     pub fn unmap(&self, window_offset: u64, len: u64) -> Result<()> {
-        let mut dax = self.dax.lock(&self.halt)?;
-        let dax = dax.as_mut().ok_or(Errno::ENOSYS)?;
-        dax.check_range(window_offset, len)?;
-        self.changes.lock(&self.halt)?.record(window_offset, len, WindowChangeKind::Unmap);
-        dax.unmap(window_offset, len);
-        Ok(())
+        self.window.unmap(&self.halt, window_offset, len)
     }
 
     /// The sealed `extent`, of `len` bytes, in the cache: read from this open cell if no other open

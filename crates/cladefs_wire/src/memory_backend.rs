@@ -245,6 +245,50 @@ impl Message for FromVmm {
     const MAX: usize = 1 << 20;
 }
 
+/// A successful memory persist, carried by [`ToVmm::Persisted`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PersistedMemory {
+    pub tenant: u64,
+    pub cell: u64,
+    pub version: u64,
+    pub ephemeral: bool,
+}
+
+/// Why a success payload cannot name a usable memory version.
+#[derive(Debug)]
+pub enum PersistedMemoryError {
+    MissingInteger(&'static str),
+    MissingEphemeral,
+    ZeroCell,
+    EphemeralVersion(u64),
+    MissingVersion,
+}
+
+impl PersistedMemory {
+    /// Decode the success fields after the caller handles its transport's error envelope.
+    pub fn from_reply(reply: &serde_json::Value) -> Result<Self, PersistedMemoryError> {
+        use PersistedMemoryError::*;
+        let integer = |field: &'static str| {
+            reply.get(field).and_then(serde_json::Value::as_u64).ok_or(MissingInteger(field))
+        };
+        let tenant = integer("tenant")?;
+        let cell = integer("cell")?;
+        let version = integer("version")?;
+        let ephemeral =
+            reply.get("ephemeral").and_then(serde_json::Value::as_bool).ok_or(MissingEphemeral)?;
+        if cell == 0 {
+            return Err(ZeroCell);
+        }
+        if ephemeral && version != 0 {
+            return Err(EphemeralVersion(version));
+        }
+        if !ephemeral && version == 0 {
+            return Err(MissingVersion);
+        }
+        Ok(Self { tenant, cell, version, ephemeral })
+    }
+}
+
 /// What the handler sends Firecracker.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]

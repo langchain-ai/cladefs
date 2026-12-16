@@ -65,6 +65,7 @@ pub mod test_data;
 pub mod testing;
 pub mod thread;
 pub mod wal_drainer;
+mod window_slot;
 
 pub use bucket_cell::layout::CellId;
 #[cfg(target_os = "linux")]

@@ -1248,12 +1248,7 @@ impl Control {
 
     /// Returns the daemon's managed [`super::disks::DiskPool`], or `ENOTSUP` if unconfigured.
     fn disk_pool(&self) -> Result<&Arc<crate::disks::DiskPool>, Status> {
-        self.daemon.disk_pool().ok_or_else(|| {
-            saying(
-                Errno::ENOTSUP,
-                "no managed disks configured (configure [[disks]] in TOML)".to_owned(),
-            )
-        })
+        disk_pool_of(&self.daemon)
     }
 
     /// Resolves `(tenant, cell)` to its canonical local cell directory across the managed disk
@@ -1264,10 +1259,7 @@ impl Control {
         cell: u64,
     ) -> Result<(cladefs_core::CellId, PathBuf), Status> {
         let id = cell_id(tenant, cell)?;
-        let pool = Arc::clone(self.disk_pool()?);
-        let path = cells::blocking(move || pool.find_cell(id)?.ok_or(Errno::ENOENT))
-            .await
-            .map_err(status)?;
+        let path = cells::managed_cell_dir(self.disk_pool()?, id).await.map_err(status)?;
         Ok((id, path))
     }
 
@@ -1279,23 +1271,8 @@ impl Control {
         response: R,
     ) -> Result<Response<R>, Status> {
         let (id, cell_dir) = self.resolve_cell(tenant, cell).await?;
-        let result = if drop_only {
-            cells::drop_here_result(&self.daemon, cell_dir).await
-        } else {
-            cells::delete_result(&self.daemon, cell_dir).await
-        };
-        if result.local_removed
-            && let Some(pool) = self.daemon.disk_pool()
-        {
-            pool.forget_cell(id);
-        }
-        let done = match result.outcome {
-            Ok(cladefs_core::host_cell::DeleteOutcome::Deleted) => Ok(response),
-            Ok(cladefs_core::host_cell::DeleteOutcome::LocalRemovedMissingMetadata) => {
-                Err(cells::CellError::from(Errno::ENOENT))
-            }
-            Err(err) => Err(err),
-        };
+        let done =
+            self.daemon.remove_resolved_cell(id, cell_dir, drop_only).await.map(|()| response);
         reply(done)
     }
 
@@ -1307,9 +1284,9 @@ impl Control {
         cell: u64,
     ) -> Result<(cladefs_core::CellId, PathBuf), Status> {
         let id = cell_id(tenant, cell)?;
-        let pool = Arc::clone(self.disk_pool()?);
+        let pool = self.disk_pool()?;
         let host = Arc::clone(&self.daemon.host);
-        let found = cells::blocking(move || pool.find_cell(id)).await.map_err(status)?;
+        let found = cells::find_managed_cell(pool, id).await.map_err(status)?;
         let path = if let Some(found) = found {
             found
         } else {
@@ -1556,8 +1533,8 @@ impl Daemon {
         if cell.id == 0 {
             return Err(Errno::EINVAL);
         }
-        let pool = Arc::clone(self.disk_pool().ok_or(Errno::ENOTSUP)?);
-        let cell_dir = cells::blocking(move || pool.find_cell(cell)?.ok_or(Errno::ENOENT)).await?;
+        let pool = self.disk_pool().ok_or(Errno::ENOTSUP)?;
+        let cell_dir = cells::managed_cell_dir(pool, cell).await?;
         cells::logical_capacity(self, cell_dir).await
     }
 
@@ -1616,8 +1593,8 @@ impl Daemon {
         if cell.id == 0 {
             return Err(Errno::EINVAL);
         }
-        let pool = Arc::clone(self.disk_pool().ok_or(Errno::ENOTSUP)?);
-        let cell_dir = cells::blocking(move || pool.find_cell(cell)?.ok_or(Errno::ENOENT)).await?;
+        let pool = self.disk_pool().ok_or(Errno::ENOTSUP)?;
+        let cell_dir = cells::managed_cell_dir(pool, cell).await?;
         let served = MemoryServed {
             socket,
             owner: (Some(uid), Some(gid)),
@@ -1647,8 +1624,8 @@ impl Daemon {
         if cell.id == 0 {
             return Err(Errno::EINVAL);
         }
-        let pool = Arc::clone(self.disk_pool().ok_or(Errno::ENOTSUP)?);
-        let cell_dir = cells::blocking(move || pool.find_cell(cell)?.ok_or(Errno::ENOENT)).await?;
+        let pool = self.disk_pool().ok_or(Errno::ENOTSUP)?;
+        let cell_dir = cells::managed_cell_dir(pool, cell).await?;
         let served = MemoryServed {
             socket,
             owner: (Some(uid), Some(gid)),
@@ -1667,20 +1644,33 @@ impl Daemon {
         if cell.id == 0 {
             return Err(Errno::EINVAL);
         }
-        let pool = Arc::clone(self.disk_pool().ok_or(Errno::ENOTSUP)?);
-        let pool_find = Arc::clone(&pool);
-        let cell_dir =
-            cells::blocking(move || pool_find.find_cell(cell)?.ok_or(Errno::ENOENT)).await?;
-        let result = cells::delete_result(self, cell_dir).await;
-        if result.local_removed {
-            pool.forget_cell(cell);
+        let pool = self.disk_pool().ok_or(Errno::ENOTSUP)?;
+        let cell_dir = cells::managed_cell_dir(pool, cell).await?;
+        self.remove_resolved_cell(cell, cell_dir, false).await.map_err(|err| err.errno)
+    }
+
+    async fn remove_resolved_cell(
+        self: &Arc<Self>,
+        id: cladefs_core::CellId,
+        cell_dir: PathBuf,
+        drop_only: bool,
+    ) -> Result<(), cells::CellError> {
+        let result = if drop_only {
+            cells::drop_here_result(self, cell_dir).await
+        } else {
+            cells::delete_result(self, cell_dir).await
+        };
+        if result.local_removed
+            && let Some(pool) = self.disk_pool()
+        {
+            pool.forget_cell(id);
         }
         match result.outcome {
             Ok(cladefs_core::host_cell::DeleteOutcome::Deleted) => Ok(()),
             Ok(cladefs_core::host_cell::DeleteOutcome::LocalRemovedMissingMetadata) => {
-                Err(Errno::ENOENT)
+                Err(cells::CellError::from(Errno::ENOENT))
             }
-            Err(err) => Err(err.errno),
+            Err(err) => Err(err),
         }
     }
 }
@@ -1759,9 +1749,7 @@ impl Cladefsd for Control {
             // or waiting for cold uploads (board 17273).
             self.daemon.yield_wal_drainer(target_id).await;
             let _reserved = pool.reserve_cell(target_id).map_err(status)?;
-            let pool_find = Arc::clone(&pool);
-            let existing =
-                cells::blocking(move || pool_find.find_cell(target_id)).await.map_err(status)?;
+            let existing = cells::find_managed_cell(&pool, target_id).await.map_err(status)?;
             if let Some(existing) = existing {
                 // Serialize unmade classification and cleanup with concurrent `DropCell` /
                 // `DeleteCell` on `existing`, and only remove explicitly marked unmade creations
@@ -2561,8 +2549,7 @@ impl Cladefsd for Control {
     ) -> Result<Response<ListVersionsResponse>, Status> {
         let ListVersionsRequest { tenant, cell } = request.into_inner();
         let id = cell_id(tenant, cell)?;
-        let pool = Arc::clone(self.disk_pool()?);
-        let found = cells::blocking(move || pool.find_cell(id)).await.map_err(status)?;
+        let found = cells::find_managed_cell(self.disk_pool()?, id).await.map_err(status)?;
         let versions = match found {
             Some(cell_dir) => cells::versions(&self.daemon, cell_dir).await.map_err(status)?,
             None => cells::bucket_versions(&self.daemon, id).await.map_err(cell_status)?,

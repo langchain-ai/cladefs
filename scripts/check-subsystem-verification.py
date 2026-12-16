@@ -11,50 +11,11 @@ not runtime line coverage (in particular for platform-specific branches).
 """
 
 import re
-import subprocess
 import sys
-import xml.etree.ElementTree as ET
-from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-MAP = "scripts/subsystem-verification"
-KINDS = {"madsim", "shuttle", "hostile", "transient", "fuzz", "e2e"}
-
-
-def registry(text):
-    roles, files, cases = {}, {}, {}
-    crate = case = None
-    for number, line in enumerate(text.splitlines(), 1):
-        words = line.split("#", 1)[0].split()
-        if not words:
-            continue
-        if words[0] == "crate":
-            _, crate, role = words
-            if crate in roles or role not in {"production", "harness", "examples"}:
-                raise ValueError(f"{MAP}:{number}: duplicate crate or unknown role")
-            roles[crate] = role
-            case = None
-        elif words[0] in KINDS and crate:
-            kind, target, source, name, *only = words
-            if not re.fullmatch(r"//crates/[\w-]+:[\w-]+", target):
-                raise ValueError(f"{MAP}:{number}: expected a single Bazel label")
-            # The OS a schedule alone is built on, which the Shuttle runner's check of a binary
-            # reads (tools/bazel/run_isolated_rust_test.py); no other kind's runner checks one.
-            if only and (kind != "shuttle" or only != ["linux"]):
-                raise ValueError(f"{MAP}:{number}: only a shuttle schedule names its OS, linux")
-            case = (kind, target, source, name)
-            cases[case] = number
-        elif case and line.startswith(" "):
-            for module in words:
-                path = f"{crate}/src/{module}"
-                if path in files:
-                    raise ValueError(f"{MAP}:{number}: duplicate {path}")
-                files[path] = case
-        else:
-            raise ValueError(f"{MAP}:{number}: expected a crate, test or module")
-    if not cases or set(cases) != set(files.values()):
-        raise ValueError(f"{MAP}: empty map or test without modules")
-    return roles, files
+from pylib import bazel_graph
+from pylib.repo import ROOT
+from pylib.verification import MAP, registry
 
 
 def inventory(root, roles, files):
@@ -99,27 +60,15 @@ def graph(targets, schedules):
     # edges, so avoiding deps() skips loading //gpl, //vendor, and 680+ external crate packages
     # (saving ~6 min and ~2.7 GiB of repo fetches in test (scripts) and dropping submodules: true)
     # while still seeing the union of select() branches, including Apple Silicon tests on Linux.
-    xml = subprocess.check_output(["bazel", "query", "--noimplicit_deps", "--output=xml",
-                                   "//crates/..."], cwd=ROOT)
-    document = ET.fromstring(xml)
+    document = bazel_graph.query(ROOT, "//crates/...")
     check_schedules(document, schedules)
-    return {rule.attrib["name"]: (rule.attrib["class"],
-            {child.attrib["name"] for child in rule.findall("rule-input")},
-            [arg.attrib["value"] for arg in rule.findall("list[@name='args']/string")])
-            for rule in document.findall("rule")}
+    return bazel_graph.rules(document, include_args=True)
 
 
 def closure(rules, target):
     if not rules.get(target, ("",))[0].endswith("_test"):
         raise ValueError(f"{target} is not a live test rule")
-    seen, todo = set(), [target]
-    while todo:
-        label = todo.pop()
-        if label not in seen:
-            seen.add(label)
-            if label in rules:
-                todo.extend(rules[label][1])
-    return seen
+    return bazel_graph.closure(rules, target)
 
 
 def verify(root, files, rules):

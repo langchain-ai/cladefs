@@ -24,7 +24,7 @@
 //! torn record, cut there, and closed: every blob whose put answered was synced, and is in it.
 
 use super::format::{self, MAX_ENTRIES, Record, Sha, Stored, Table};
-use super::{Cas, Settings};
+use super::{Cas, Settings, bytes_to_kib};
 use bucket_cell::direct;
 use bucket_cell::host_disk::HostDisk;
 use host_fs::aio;
@@ -134,14 +134,15 @@ async fn read_origin(dir: &Path) -> io::Result<Origin> {
 async fn write_origin(dir: &Path, content: &str) -> io::Result<()> {
     let tmp = dir.join(ORIGIN_TMP);
     let dst = dir.join(ORIGIN_FILE);
-    {
-        let file =
-            aio::OpenOptions::new().write(true).create(true).truncate(true).open(&tmp).await?;
-        file.write_all_at(content.as_bytes(), 0).await?;
-        file.sync_data().await?;
-    }
-    aio::rename(&tmp, &dst).await?;
-    Ok(())
+    aio::write_durably(
+        &tmp,
+        &dst,
+        content.as_bytes(),
+        aio::Staging::DataOnly,
+        || Ok(dir),
+        |_, err| err,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -151,10 +152,7 @@ pub(crate) fn write_origin_for_test(
     prefix: &str,
 ) -> io::Result<()> {
     let (_, content) = origin_marker(origin_bucket, prefix);
-    futures::executor::block_on(async {
-        write_origin(dir, &content).await?;
-        aio::sync_dir(dir).await
-    })
+    futures::executor::block_on(write_origin(dir, &content))
 }
 
 /// A pack's ID: random, its key's in the bucket.
@@ -741,8 +739,9 @@ impl Store {
         }
         if needs_marker_write {
             write_origin(dir, &expected_marker).await?;
+        } else {
+            aio::sync_dir(dir).await?;
         }
-        aio::sync_dir(dir).await?;
         Ok((store, kept))
     }
 
@@ -1811,12 +1810,6 @@ async fn read_table(file: &aio::File, size: u64) -> io::Result<Table> {
     let mut suffix = vec![0; usize::try_from(len).map_err(io::Error::other)?];
     direct::aio::read_at(file, &mut suffix, size.saturating_sub(len)).await?;
     Table::decode(&suffix, size).map_err(corrupt)
-}
-
-/// Converts a byte count into 1 KiB semaphore permits (minimum 1) so `u32` semaphore permits
-/// represent multi-gigabyte memory budgets cleanly without overflow.
-fn bytes_to_kib(bytes: u64) -> u32 {
-    u32::try_from(bytes.saturating_add(1023) / 1024).unwrap_or(u32::MAX).max(1)
 }
 
 /// What the writer task is asked.

@@ -68,10 +68,20 @@ pub const fn format_for_storage(storage: u32) -> u32 {
     }
 }
 
+/// A routed bucket's gate takes precedence. Look up the host only if needed.
+pub(crate) fn storage_for<'a>(
+    host: impl FnOnce() -> Option<&'a std::sync::Arc<crate::Host>>,
+    bucket_storage: Option<u32>,
+) -> u32 {
+    bucket_storage
+        .or_else(|| host().map(|h| h.bucket().ratchet().storage()))
+        .unwrap_or(formats::gates::CURRENT_STORAGE)
+}
+
 /// Returns the storage ratchet version governing `dir` (defaulting to `CURRENT_STORAGE` for
 /// unkept local-only test directories with no host bucket).
 pub(crate) fn storage_for_dir<D: Dir>(dir: &D) -> u32 {
-    dir.host().map_or(formats::gates::CURRENT_STORAGE, |h| h.bucket().ratchet().storage())
+    storage_for(|| dir.host(), None)
 }
 
 /// Returns the cell directory format version to write for `dir` based on its bucket's storage

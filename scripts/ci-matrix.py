@@ -151,7 +151,7 @@ PATTERNS = {
         r"^(crates/local_cell/src/(uploads?(\.rs$|/)|pages\.rs$)|"
         r"crates/bucket_cell/src/(faults|host_disk|object_bucket)\.rs$|"
         r"crates/cladefs_core/src/(bucket|open_cell)\.rs$|"
-        r"crates/cladefsd/src/(cells|daemon|governor|memory|process)\.rs$|"
+        r"crates/cladefsd/src/(cells/|(cells|daemon|governor|memory|process)\.rs$)|"
         rf"crates/cladefsd/src/tests(\.rs$|/(soak|f_disk)\.rs$)|{CI_SELF})"
     ),
     "firecracker_series": re.compile(

@@ -66,36 +66,15 @@
 use crate::Error;
 use crate::bucket::Bucket;
 use crate::head;
+pub use crate::key_records::{Dek, FIRST, InheritedDek, Kek};
 use crate::layout::{self, CellId, Head, Kind as Key};
 use crate::lifecycle::{self, Start, Step};
 use extent_frame::{KeyId, Keys};
 use extent_keys::{SALT_LEN, Salt, Secret, Wrapped, kms};
-use formats::TypeFingerprint;
 use futures::future::{BoxFuture, FutureExt as _, Shared};
-use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock, Weak};
-
-/// A generation of a cell's KEK, wrapped by its tenant's KEK in the KMS: what the cell's object
-/// keeps of it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
-pub struct Kek {
-    pub generation: u32,
-    pub wrapped: Wrapped,
-}
-
-/// A generation of a cell's DEK, wrapped by its cell's KEK of generation `kek`: what its record
-/// keeps of it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
-pub struct Dek {
-    pub generation: u32,
-    pub kek: u32,
-    pub wrapped: Wrapped,
-}
-
-/// The first generation of a key.
-pub const FIRST: u32 = 1;
 
 /// What HKDF derives the key a DEK is wrapped under with, before its place.
 const DEK_INFO: &[u8] = b"cladefs dek wrap";
@@ -131,15 +110,6 @@ pub fn unwrap_dek(kek: &Secret, cell: CellId, dek: &Dek) -> Result<Secret, Error
     (wrapping_key(kek, cell, dek.generation).unwrap(&dek.wrapped)).map_err(|err| {
         Error::Corrupt(format!("cell {cell}'s DEK of generation {}: {err}", dek.generation))
     })
-}
-
-/// A generation of the DEK of `cell`, an ancestor of another cell, as the record of a cell
-/// that inherits from it keeps it: wrapped by that record's own cell's KEK of generation
-/// `dek.kek` (TASK-411.4).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
-pub struct InheritedDek {
-    pub cell: CellId,
-    pub dek: Dek,
 }
 
 /// What HKDF derives the key an inherited DEK is wrapped under with, before its places.
@@ -357,40 +327,6 @@ impl Ring {
     pub fn cells(&self) -> BTreeSet<u64> {
         let state = self.state.read().unwrap();
         state.deks.keys().map(|id| id.cell).chain(state.encrypted.iter().copied()).collect()
-    }
-
-    /// Builds a [`Ring`] from explicitly unwrapped DEKs `(cell, generation, secret)`,
-    /// `encrypted` cell IDs, and optional `encrypting` key ID (used by `cladefs_wasm` when
-    /// unwrapping cell KEKs via a remote gateway KMS proxy; board 15939).
-    pub fn from_deks(
-        deks: Vec<(CellId, u32, Secret)>,
-        mut encrypted: BTreeSet<u64>,
-        encrypting: Option<KeyId>,
-    ) -> Arc<Self> {
-        let mut state = RingState { encrypting, ..RingState::default() };
-        for (cell, generation, secret) in deks {
-            encrypted.insert(cell.id);
-            state.insert(cell, generation, secret);
-        }
-        state.encrypted = encrypted;
-        Arc::new(Self { state: RwLock::new(Arc::new(state)), owner: None, kms: None })
-    }
-
-    /// Clones every unwrapped DEK held in this ring alongside its [`CellId`] and generation,
-    /// returning an empty list if the ring has been revoked (board 15939).
-    pub fn clone_deks(&self) -> Vec<(CellId, u32, Secret)> {
-        let state = self.state.read().unwrap();
-        if state.revocation != Revocation::Active {
-            return Vec::new();
-        }
-        state
-            .deks
-            .iter()
-            .filter_map(|(id, secret)| {
-                let cell = *state.places.get(&id.cell)?;
-                Some((cell, id.generation, Secret::from_bytes(secret.expose())))
-            })
-            .collect()
     }
 
     /// A writer's ring of `cell`, encrypting under `dek` as its DEK of the first generation, given

@@ -164,6 +164,8 @@ pub mod metrics;
 pub mod migration;
 mod mounted;
 pub mod otel;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod peer_cred;
 mod pool;
 pub mod process;
 pub mod promote;
