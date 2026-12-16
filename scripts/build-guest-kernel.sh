@@ -136,6 +136,7 @@ if [[ ${CLADEFS_GUEST_KERNEL_COVERAGE:-} == 1 ]]; then
     "$src/scripts/config" --file "$src/.config" --enable DEBUG_FS --enable GCOV_KERNEL
 fi
 make -C "$src" "${make_args[@]}" olddefconfig
+bash "$configs/check-podman.sh" "$src/.config"
 if [[ ${CLADEFS_GUEST_KERNEL_LOCK_STAT:-} == 1 ]]; then
     grep -q '^CONFIG_LOCK_STAT=y' "$src/.config" ||
         { echo "the lock_stat kernel has no CONFIG_LOCK_STAT" >&2; exit 1; }

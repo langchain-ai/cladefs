@@ -95,6 +95,7 @@ if [[ "{guestarch}" != "$(uname -m)" ]]; then
     make_args+=(CROSS_COMPILE="{guestarch}-linux-gnu-")
 fi
 make -C "$src" "${{make_args[@]}}" olddefconfig
+bash "$configs/check-podman.sh" "$src/.config"
 
 for opt in VIRTIO_EXTENT VIRTIO_PMEM XFS_FS SERIAL_8250_CONSOLE FTRACE BPF_EVENTS PANIC_ON_OOPS VIRTUALIZATION KVM; do
     grep -q "^CONFIG_${{opt}}=y" "$src/.config" || {{ echo "missing CONFIG_${{opt}}=y" >&2; exit 1; }}
