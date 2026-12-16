@@ -297,6 +297,7 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
                 for entry in daemon.wals() {
                     entry.wal.shutdown().await;
                 }
+                drop(std::mem::take(&mut *daemon.legacy_rings.lock().unwrap()));
                 // Every uploader stopped: an `Fsync::Ordered` cell's having uploaded what it
                 // committed, what is left not uploaded is `Fsync::Wal` cells', fenced by their
                 // heads' `Record::wal` (board 17370).

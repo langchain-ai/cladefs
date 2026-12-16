@@ -3659,6 +3659,21 @@ async fn wal_upgrade_checks_retained_commits_against_the_bucket() {
             ahead.extend(pending);
             let mut forged = entries.clone();
             forged.last_mut().unwrap().tag[0] ^= 1;
+            // Board 18528: a disk that isn't durable, its Ordered cells' commits in the ring
+            // too, is checked as a durable one is, and refused while the ring is ahead.
+            {
+                let scratch = disk.with_extension("scratch");
+                let ring = scratch.join("wal");
+                aio::create_dir_all_durably(&ring).await.unwrap();
+                aio::copy(legacy.join("wal.sb"), ring.join("wal.sb")).await.unwrap();
+                let (bytes, _) = image(1, PredecessorInfo::default(), &ahead);
+                write(&ring.join(segment_filename(1)), &bytes).await;
+                let daemon = cladefs::cladefsd::Daemon::new();
+                daemon.use_bucket(bucket.clone());
+                let err = daemon.boot_embedded(one_disk(&scratch, false)).await.unwrap_err();
+                assert!(format!("{err:#}").contains("exceeds uploaded"), "{err:#}");
+                assert_eq!(aio::read(ring.join(segment_filename(1))).await.unwrap(), bytes);
+            }
             for (records, reason) in
                 [(ahead, "exceeds uploaded"), (forged, "authentication failed")]
             {
@@ -3778,24 +3793,9 @@ async fn drain_during_legacy_open(
     bucket: &Arc<RoutedBucket>,
     faults: &bucket_cell::faults::Gate,
 ) {
-    use cladefs_core::config::{ByteSize, Config, DiskEntryConfig, PlacementSpec};
     let daemon = cladefs::cladefsd::Daemon::new();
     daemon.use_bucket(bucket.clone());
-    let mut cfg = Config::default();
-    cfg.daemon.token = Some(1);
-    cfg.memory.bytes = Some(ByteSize(256 << 20));
-    cfg.bucket.url = Some("memory:///cells".to_owned());
-    cfg.disks.push(DiskEntryConfig {
-        id: None,
-        path: disk.to_path_buf(),
-        cap: None,
-        headroom: None,
-        cache_cap: None,
-        dirty_budget: None,
-        placement: PlacementSpec::ReadWrite,
-        durable: true,
-        wal_dir: None,
-    });
+    let cfg = one_disk(disk, true);
     let try_lock = |name: &str| {
         host_fs::may_block(|| {
             host_fs::Flock::try_lock(host_fs::File::open(disk.join(name)).unwrap())
@@ -3823,6 +3823,27 @@ async fn drain_during_legacy_open(
     faults.set(bucket_cell::faults::Odds::NONE);
     let err = result.unwrap_err();
     assert!(format!("{err:#}").contains("draining during volume open"), "{err:#}");
+}
+
+/// An embedded daemon's configuration of the one disk at `disk`.
+fn one_disk(disk: &std::path::Path, durable: bool) -> cladefs_core::config::Config {
+    use cladefs_core::config::{ByteSize, Config, DiskEntryConfig, PlacementSpec};
+    let mut cfg = Config::default();
+    cfg.daemon.token = Some(1);
+    cfg.memory.bytes = Some(ByteSize(256 << 20));
+    cfg.bucket.url = Some("memory:///cells".to_owned());
+    cfg.disks.push(DiskEntryConfig {
+        id: None,
+        path: disk.to_path_buf(),
+        cap: None,
+        headroom: None,
+        cache_cap: None,
+        dirty_budget: None,
+        placement: PlacementSpec::ReadWrite,
+        durable,
+        wal_dir: None,
+    });
+    cfg
 }
 
 /// Boards 17308 & 17310: Automatic on-startup disk upgrade — a node booting with a legacy
@@ -3917,6 +3938,104 @@ async fn wal_startup_auto_upgrades_legacy_wal_sb_and_v20_store() {
     assert!(
         upgraded_desc.starts_with("cladefs cell directory 21\n"),
         "startup auto-upgrade must upgrade v20 store to v21 when bucket storage >= 9, got: {upgraded_desc}"
+    );
+}
+
+/// Board 18528: a disk that isn't durable, holding the ring of a build before the durable volume
+/// with nothing in it to upload, serves its Ordered cells, as a durable one would, and stays a
+/// disk without a volume.
+#[madsim::test]
+async fn scratch_disk_with_a_drained_legacy_wal_serves() {
+    use local_cell::posix_wal::format::{
+        FORMAT, PredecessorInfo, SECTOR_SIZE, SegmentHeader, Superblock, segment_filename,
+    };
+    let (bucket, faults) = world();
+    faults.set(bucket_cell::faults::Odds::NONE);
+    let root = std::path::PathBuf::from(test_path("wal", "scratch-legacy-host"));
+    let legacy = root.join("wal");
+    let id = bucket_cell::layout::new_wal_uuid_v7();
+    let size = 64 << 10;
+    let handle = madsim::runtime::Handle::current();
+    let (b, r, l) = (Arc::clone(&bucket), root.clone(), legacy.clone());
+    let node = handle
+        .create_node()
+        .name("host-1")
+        .ip(super::host_ip(1))
+        .init(move || {
+            let (b, r, l) = (Arc::clone(&b), r.clone(), l.clone());
+            async move {
+                host_fs::may_block(|| {
+                    host_fs::create_dir_all_durably(&l).unwrap();
+                    let mut segment = SegmentHeader {
+                        version: FORMAT.current,
+                        sector_size: SECTOR_SIZE as u32,
+                        wal_id: id,
+                        segment_seq: 4,
+                        segment_bytes: size,
+                        predecessor: PredecessorInfo::default(),
+                        flags: 0,
+                    }
+                    .encode()
+                    .to_vec();
+                    segment.resize(size as usize, 0);
+                    for (name, bytes) in [
+                        ("wal.sb".to_owned(), Superblock::new(id, size).unwrap().encode().to_vec()),
+                        (segment_filename(4), segment),
+                    ] {
+                        host_fs::write(l.join(name), bytes).unwrap();
+                    }
+                    host_fs::sync_dir(&l).unwrap();
+                });
+                super::boot(
+                    1,
+                    &r,
+                    super::Home::Shared(b),
+                    Kept { scratch_first: true, ..Kept::NONE },
+                )
+                .await;
+            }
+        })
+        .build();
+    let _ended = crate::Ended(vec![node.id()]);
+    manager()
+        .spawn(async {
+            connect(1)
+                .await
+                .create_cell(CreateCellRequest {
+                    capacity: 64 << 20,
+                    kind: CellKind::Disk as i32,
+                    token: Some(1),
+                    fsync: FsyncLevel::Ordered as i32,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+        })
+        .await
+        .unwrap();
+    let (left, volume, locked) = handle
+        .get_node(node.id())
+        .unwrap()
+        .spawn(async move {
+            host_fs::may_block(|| {
+                let lock = host_fs::File::open(legacy.join("wal.lock")).unwrap();
+                (
+                    ["wal.sb".to_owned(), segment_filename(4)]
+                        .map(|name| host_fs::exists(legacy.join(name)).unwrap()),
+                    host_fs::exists(root.join("volume.sb")).unwrap(),
+                    host_fs::Flock::try_lock(lock).map(drop).map_err(|err| err.kind()),
+                )
+            })
+        })
+        .await
+        .unwrap();
+    assert_eq!(left, [true, true], "a ring with no batch is left as it is");
+    assert!(!volume, "a disk that isn't durable never becomes a volume");
+    // An older build, whose `[wal].dir` could name this ring, must not write to it meanwhile.
+    assert_eq!(
+        locked,
+        Err(std::io::ErrorKind::WouldBlock),
+        "the daemon holds wal.lock while it runs"
     );
 }
 

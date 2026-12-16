@@ -210,6 +210,11 @@ pub struct Daemon {
     /// Opened POSIX write-ahead logs: either one per healthy managed disk (`<disk>/wal` or
     /// `[[disks]].wal_dir`, default) or a single shared volume (`[wal].dir`) (boards 16717, 16996).
     pub(super) wals: OnceLock<Arc<[ManagedWal]>>,
+    /// The legacy rings of disks that aren't durable, checked at boot, their `wal.lock`s held
+    /// until a drain lets go of the volumes' too, as a volume holds its own: an older build,
+    /// whose `[wal].dir` could name a ring outside its disks, can't write to them meanwhile
+    /// (board 18528).
+    pub(super) legacy_rings: Mutex<Vec<local_cell::wal_volume::LegacyRing>>,
     /// Configured `[wal].detach_idle_secs` (`None` = keep `Record::wal` attached while writable,
     /// board 17272).
     pub(super) wal_detach_idle: OnceLock<Option<std::time::Duration>>,
@@ -370,6 +375,7 @@ const _: () = {
             bucket,
             part_cache,
             wals,
+            legacy_rings,
             wal_detach_idle,
             drain_mode,
             wal_drainers,
@@ -446,6 +452,7 @@ const _: () = {
         assert_send_sync(bucket);
         assert_send_sync(part_cache);
         assert_send_sync(wals);
+        assert_send_sync(legacy_rings);
         assert_send_sync(wal_detach_idle);
         assert_send_sync(drain_mode);
         assert_send_sync(wal_drainers);
@@ -534,6 +541,7 @@ impl Daemon {
             bucket: OnceLock::new(),
             part_cache: Mutex::new(None),
             wals: OnceLock::new(),
+            legacy_rings: Mutex::new(Vec::new()),
             wal_detach_idle: OnceLock::new(),
             drain_mode: OnceLock::new(),
             wal_drainers: cladefs_core::wal_drainer::WalDrainerCoord::new(),
