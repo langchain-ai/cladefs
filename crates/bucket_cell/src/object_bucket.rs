@@ -5111,10 +5111,9 @@ pub(crate) mod tests {
             let payload = vec![0x7Cu8; S3_MULTIPART_THRESHOLD];
 
             // 400 RequestTimeout on UploadPart retries the part within the same multipart upload.
-            server.fail_next_upload_part(400, "RequestTimeout");
-            let created = crate::bucket::create(&*bucket, "segments/req-timeout", payload.clone())
-                .await
-                .unwrap();
+            let key = "segments/req-timeout";
+            server.fail_next_upload_part(bucket.path(key), 400, "RequestTimeout");
+            let created = crate::bucket::create(&*bucket, key, payload.clone()).await.unwrap();
             assert!(matches!(created, crate::bucket::Created::Created(_)));
             assert_eq!(server.requests().get("create-multipart").copied().unwrap_or(0), 1);
             assert_eq!(server.requests().get("put-part").copied().unwrap_or(0), 3);
@@ -5122,30 +5121,31 @@ pub(crate) mod tests {
 
             // 404 NoSuchUpload classifies as retryable Error::Unavailable (not Refusal::Request),
             // so outer `bucket::create` initiates a fresh multipart upload and succeeds.
-            server.fail_next_upload_part(404, "NoSuchUpload");
-            let single = bucket
-                .put(
-                    "segments/no-such-single",
-                    bytes::Bytes::from(payload.clone()),
-                    PutMode::Create,
-                )
-                .await;
+            let key = "segments/no-such-single";
+            server.fail_next_upload_part(bucket.path(key), 404, "NoSuchUpload");
+            let single =
+                bucket.put(key, bytes::Bytes::from(payload.clone()), PutMode::Create).await;
             assert_eq!(single, Err(Error::Unavailable));
             assert_eq!(server.active_multipart_uploads(), 0);
 
-            server.fail_next_upload_part(404, "NoSuchUpload");
-            let retried =
-                crate::bucket::create(&*bucket, "segments/no-such-retry", payload.clone())
-                    .await
-                    .unwrap();
+            let key = "segments/no-such-retry";
+            server.fail_next_upload_part(bucket.path(key), 404, "NoSuchUpload");
+            let retried = crate::bucket::create(&*bucket, key, payload.clone()).await.unwrap();
             assert!(matches!(retried, crate::bucket::Created::Created(_)));
             assert_eq!(server.active_multipart_uploads(), 0);
 
             // Permanent 400 InvalidArgument still refuses without retrying forever.
-            server.fail_next_upload_part(400, "InvalidArgument");
-            let refused = bucket
-                .put("segments/invalid-arg", bytes::Bytes::from(payload), PutMode::Create)
-                .await;
+            let key = "segments/invalid-arg";
+            server.fail_next_upload_part(bucket.path(key), 400, "InvalidArgument");
+            // Board 18499: force another key's parts to arrive while the refusal is armed,
+            // as a late sibling of a failed upload can. Both parts must pass untouched.
+            server.gather_puts(2);
+            bucket
+                .put("segments/unrelated", bytes::Bytes::from(payload.clone()), PutMode::Create)
+                .await
+                .unwrap();
+            assert!(server.most_puts_in_flight() >= 2);
+            let refused = bucket.put(key, bytes::Bytes::from(payload), PutMode::Create).await;
             assert_eq!(refused, Err(Error::Refused(Refusal::Request)));
             assert_eq!(server.active_multipart_uploads(), 0);
         });

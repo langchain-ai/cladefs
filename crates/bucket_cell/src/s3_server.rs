@@ -169,9 +169,9 @@ struct Objects {
     bytes: BTreeMap<&'static str, u64>,
     /// What it answers every request, if it is told to answer them all so (board 5861).
     answer: Option<StatusCode>,
-    /// Optional one-shot `(status, S3 XML error code)` injected on the next `UploadPart` request
-    /// (board 17253).
-    next_part_error: Option<(StatusCode, String)>,
+    /// One-shot UploadPart errors by full object key. A sibling of an aborted upload
+    /// can still reach the server after the next error is armed (board 18499).
+    part_errors: BTreeMap<String, (StatusCode, String)>,
     /// The bytes of objects its GETs served, each GET's object and range, whole or bounded (a
     /// suffix, an object's tail, left out), in order, if it is told to keep them (board 16968).
     reads: Option<Vec<(String, std::ops::Range<u64>)>>,
@@ -326,12 +326,12 @@ impl S3Server {
         objects.lock().unwrap().answer = answer;
     }
 
-    /// Injects a one-shot S3 XML error response `(status, <Error><Code>code</Code></Error>)` on
-    /// the next `UploadPart` request (board 17253).
-    pub fn fail_next_upload_part(&self, status: u16, code: &str) {
+    /// Fail the next UploadPart of this key (including the bucket client's prefix).
+    pub fn fail_next_upload_part(&self, key: object_store::path::Path, status: u16, code: &str) {
         let status = StatusCode::from_u16(status).unwrap();
         let objects = self.objects.as_ref().expect("a server of its own");
-        objects.lock().unwrap().next_part_error = Some((status, code.to_owned()));
+        let mut objects = objects.lock().unwrap();
+        assert!(objects.part_errors.insert(key.to_string(), (status, code.to_owned())).is_none());
     }
 
     /// Its bucket's objects, through cladefs's client, as a host reaches S3: for other crates'
@@ -593,18 +593,8 @@ async fn serve(
                 objects.count("put-part");
                 objects.count_bytes("put", body.len());
                 objects.count_bytes("put-part", body.len());
-                if let Some((code_status, xml_code)) = objects.next_part_error.take() {
-                    let xml = format!(
-                        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>{xml_code}</Code></Error>"
-                    );
-                    return Response::builder()
-                        .status(code_status)
-                        .body(Full::new(Bytes::from(xml)))
-                        .unwrap();
-                }
-                objects.versions += 1;
-                let e_tag = format!("\"p{}\"", objects.versions);
-                let Some(upload) = objects.uploads.get_mut(upload_id.as_ref()) else {
+                let Objects { uploads, part_errors, versions, .. } = &mut *objects;
+                let Some(upload) = uploads.get_mut(upload_id.as_ref()) else {
                     return Response::builder()
                         .status(StatusCode::NOT_FOUND)
                         .body(Full::new(Bytes::from_static(
@@ -615,6 +605,17 @@ async fn serve(
                 if upload.key != key {
                     return status(StatusCode::NOT_FOUND);
                 }
+                if let Some((code_status, xml_code)) = part_errors.remove(key) {
+                    let xml = format!(
+                        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>{xml_code}</Code></Error>"
+                    );
+                    return Response::builder()
+                        .status(code_status)
+                        .body(Full::new(Bytes::from(xml)))
+                        .unwrap();
+                }
+                *versions += 1;
+                let e_tag = format!("\"p{versions}\"");
                 upload.parts.insert(part_num, (body, e_tag.clone()));
                 return Response::builder().header("etag", e_tag).body(Full::default()).unwrap();
             }
