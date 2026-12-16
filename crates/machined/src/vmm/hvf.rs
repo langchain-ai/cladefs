@@ -93,6 +93,7 @@ impl Vm {
             (Some(daemon), Some(root)) => {
                 let mut grants = Vec::with_capacity(1 + spec.extra_disks.len());
                 grants.push(libcladefs::VmCellGrant {
+                    version: 0,
                     cell: libcladefs::CellId { tenant: root.tenant, id: root.cell },
                     read_only: false,
                 });
@@ -104,6 +105,7 @@ impl Vm {
                         ))
                     })?;
                     grants.push(libcladefs::VmCellGrant {
+                        version: 0,
                         cell: libcladefs::CellId { tenant: cell.tenant, id: cell.cell },
                         read_only: disk.read_only,
                     });
@@ -140,6 +142,7 @@ impl Vm {
             (Some(daemon), Some(root)) => {
                 let mut grants = Vec::with_capacity(1 + restore.extra_disks.len());
                 grants.push(libcladefs::VmCellGrant {
+                    version: 0,
                     cell: libcladefs::CellId { tenant: root.tenant, id: root.cell },
                     read_only: false,
                 });
@@ -151,6 +154,7 @@ impl Vm {
                         ))
                     })?;
                     grants.push(libcladefs::VmCellGrant {
+                        version: 0,
                         cell: libcladefs::CellId { tenant: cell.tenant, id: cell.cell },
                         read_only: disk.read_only,
                     });

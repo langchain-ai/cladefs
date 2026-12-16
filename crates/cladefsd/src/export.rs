@@ -591,7 +591,7 @@ async fn start_now(
         } else if daemon.disk_pool().is_some() {
             daemon
                 .serve_vm_socket_for_cells(
-                    vec![crate::VmCellGrant { cell: key.0, read_only }],
+                    vec![crate::VmCellGrant { version: 0, cell: key.0, read_only }],
                     sock.clone(),
                     None,
                     None,

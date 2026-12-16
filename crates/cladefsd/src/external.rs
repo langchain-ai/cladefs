@@ -233,8 +233,10 @@ impl ExternalDaemon {
             .into_iter()
             .map(|g| ProtoVmCellGrant {
                 tenant: g.cell.tenant,
-                cell: g.cell.id,
+                cell: if g.version == 0 { g.cell.id } else { 0 },
                 read_only: g.read_only,
+                version: g.version,
+                version_cell: if g.version == 0 { 0 } else { g.cell.id },
             })
             .collect();
         let (req_tx, req_rx) = mpsc::channel(1);

@@ -99,6 +99,8 @@ pub const VIRTIO_EXTENT_F_DISK: u32 = 16;
 /// extent daemon over KVM `ioeventfd` + `irqfd` (bypassing `vsock` and the VMM on the hot path).
 /// Offered only with [`VIRTIO_EXTENT_F_DISK`].
 pub const VIRTIO_EXTENT_F_COMMIT_VQ: u32 = 17;
+/// The disk is an immutable version. Register a read-only block device.
+pub const VIRTIO_EXTENT_F_READ_ONLY: u32 = 18;
 
 /// Size (number of descriptors) of the direct `F_DISK` commit virtqueue (`F_COMMIT_VQ`).
 /// Fits 1 header + up to 16 4 KiB pages of `DirtyRun`s (64 KiB max) + 1 response = 18 descriptors.

@@ -706,7 +706,7 @@ struct vext_disk *vext_disk_add(struct virtio_extent *vext, struct device *dev)
 	if (err)
 		goto free_bitmaps;
 	vd->size = size;
-	vd->read_only = vext_tag_is_ro(config->tag);
+	vd->read_only = config->read_only || vext_tag_is_ro(config->tag);
 	/*
 	 * Reserve vext0 for "root" whenever a "root"-tagged disk is bound so secondary disks never
 	 * race ahead of rootfs; preserve vext0 for single-disk guests whose tag is not "root".

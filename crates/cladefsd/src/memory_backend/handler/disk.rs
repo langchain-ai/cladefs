@@ -412,7 +412,7 @@ impl Vm {
         let index = self.window_of(device).ok_or(Errno::ENOENT)?;
         match &mut self.regions[index].kind {
             RegionKind::Disk(disk) => {
-                if !Arc::ptr_eq(disk.blocks.cell(), cell) {
+                if !disk.blocks.cell().live_cell().is_some_and(|c| Arc::ptr_eq(c, cell)) {
                     return Err(Errno::EBUSY);
                 }
                 Ok((index, disk))
@@ -438,7 +438,7 @@ impl Vm {
     pub(super) fn attach_disk(
         &mut self,
         device: &str,
-        cell: &Arc<OpenCell>,
+        cell: &ImageSource,
         read_only: bool,
     ) -> Result<Result<u64, Errno>, String> {
         bucket_cell::buggify::probe("fdisk_attach");
@@ -451,13 +451,11 @@ impl Vm {
         let region = &self.regions[index];
         match &region.kind {
             RegionKind::Disk(disk) => {
-                return Ok(
-                    if Arc::ptr_eq(disk.blocks.cell(), cell) && disk.read_only == read_only {
-                        Ok(disk.size)
-                    } else {
-                        Err(Errno::EBUSY)
-                    },
-                );
+                return Ok(if disk.blocks.cell().same(cell) && disk.read_only == read_only {
+                    Ok(disk.size)
+                } else {
+                    Err(Errno::EBUSY)
+                });
             }
             RegionKind::Unattached => {}
             RegionKind::GuestRam { .. } => return Ok(Err(Errno::EINVAL)),
@@ -470,8 +468,16 @@ impl Vm {
             unit: ps,
             max_cached_nodes: Some(DISK_CELL_MAX_CACHED_NODES),
         };
-        let opened = cladefs_fs::OpenCellDevice::new_cached(cell.clone(), None)
-            .and_then(|device| crate::disk_image::open(cell, device, how));
+        let opened = match cell {
+            ImageSource::Live(live) => {
+                cladefs_fs::OpenCellDevice::new_cached(live.as_arc().clone(), None)
+                    .and_then(|device| crate::disk_image::open(live.as_arc(), device, how))
+            }
+            ImageSource::Version { reader, .. } if read_only => {
+                crate::disk_image::open_version(reader.clone(), how.max_cached_nodes)
+            }
+            ImageSource::Version { .. } => return Ok(Err(Errno::EROFS)),
+        };
         let (blocks, size) = match opened {
             Ok((blocks, size)) if how.fits(size) => (blocks, size),
             Ok((_, size)) => {
@@ -491,7 +497,15 @@ impl Vm {
         #[cfg(target_os = "linux")]
         self.ensure_committer()?;
         let available = self.budget.windows.saturating_sub(self.mappings(true));
-        let entries = initial_entries_for(&blocks, 0, size, available.max(1))?;
+        let entries = match initial_entries_for(&blocks, 0, size, available.max(1)) {
+            Ok(entries) => entries,
+            Err(err) => {
+                return Ok(Err(crate::disk_image::errno_of(
+                    &err,
+                    format_args!("cell {}", cell.cell()),
+                )));
+            }
+        };
         let lazy_ranges: Vec<Range<u64>> = entries
             .iter()
             .filter_map(|e| match *e {
@@ -510,7 +524,7 @@ impl Vm {
         let monitor = Arc::new(disk_metrics::Monitor {
             vm: self._live_guard.as_ref().expect("registered before attach").id,
             cell: cell.cell(),
-            footprint: cell.disk_footprint(),
+            footprint: cell.live_cell().map(|c| c.disk_footprint()).unwrap_or_default(),
             counters: self.tenant.daemon().memory_backends.diagnostics.counters.clone(),
             failures: Default::default(),
         });
@@ -529,7 +543,7 @@ impl Vm {
             monitor,
             #[cfg(target_os = "linux")]
             id: disk_id,
-            blocks: CellBlocks::new(blocks, AsyncCell::new(cell.clone(), self.runtime.clone())),
+            blocks: CellBlocks::new(blocks, cell.clone()),
             nodes: HashMap::new(),
             lazy_ranges,
             size,
@@ -1728,14 +1742,18 @@ impl Vm {
     pub(super) fn detach_disk(
         &mut self,
         device: &str,
-        cell: &Arc<OpenCell>,
+        cell: &ImageSource,
     ) -> Result<Result<(), Errno>, String> {
         bucket_cell::buggify::probe("fdisk_detach");
-        let index = match self.disk_mut(device, cell) {
-            Ok((index, _)) => index,
-            Err(Errno::ENOENT | Errno::EINVAL) => return Ok(Ok(())),
-            Err(errno) => return Ok(Err(errno)),
+        let Some(index) = self.window_of(device) else {
+            return Ok(Ok(()));
         };
+        let Some(disk) = self.regions[index].disk() else {
+            return Ok(Ok(()));
+        };
+        if !disk.blocks.cell().same(cell) {
+            return Ok(Err(Errno::EBUSY));
+        }
         // Fence: revoke any direct commit virtqueue on this region, drain in-flight cold faults,
         // stop and join all lookahead tasks (so no upgraded `Arc<BlockDevice>` or `Arc<OpenCell>`
         // survives past detach; review 380 finding 2299), and drain queued async `Ordered` commits

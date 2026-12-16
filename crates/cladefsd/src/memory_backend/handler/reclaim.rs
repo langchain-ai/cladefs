@@ -1361,7 +1361,8 @@ impl Vm {
                 !d.failed
                     && d.private_budget_pages > 0
                     && d.reclaim_state.is_none()
-                    && (d.commit_gen > 0
+                    && (d.read_only
+                        || d.commit_gen > 0
                         || d.vq_fast_commit_gen.load(Ordering::Acquire) > d.empty_scan_vq_gen)
                     && d.rss_scan_due()
             }) {
@@ -1537,7 +1538,7 @@ impl Vm {
         let Some(disk) = self.regions[active.index].disk() else {
             return false;
         };
-        if !Arc::ptr_eq(disk.blocks.cell(), &req.cell) {
+        if !disk.blocks.cell().same(&req.cell) {
             return false;
         }
         match &req.change {
@@ -1699,14 +1700,14 @@ impl Vm {
                     slow.reply(Err(err));
                 }
                 DeferredReclaimOp::Window(req) => {
-                    release_cell_async(&self.runtime, req.cell);
+                    drop(req.cell);
                     // A closed channel means the receiver has gone.
                     let _ = req.answer.send(Err(Errno::EIO));
                 }
             }
         }
         while let Some(req) = self.pending_windows.pop_front() {
-            release_cell_async(&self.runtime, req.cell);
+            drop(req.cell);
             // A closed channel means the receiver has gone.
             let _ = req.answer.send(Err(Errno::EIO));
         }
@@ -2005,12 +2006,26 @@ impl Vm {
                     }
                 }
             };
-            let (priv_runs, next_offset) = self.scan_materialized_private_step(
+            let (priv_runs, next_offset) = match self.scan_materialized_private_step(
                 index,
                 scan.cursor_offset,
                 scan.disk_size,
                 MAX_RECLAIM_SCAN_BYTES_PER_TURN,
-            )?;
+            ) {
+                Ok(step) => step,
+                Err(err) => {
+                    // Only measured residency so far. Retry on the next periodic scan.
+                    log::warn!("cladefsd: deferring disk private page scan: {err}");
+                    if let Some(disk) = self.regions[index].disk_mut() {
+                        disk.last_rss_scan = Some(Instant::now());
+                        disk.reclaim_backlog = false;
+                        disk.committed_bytes_since_rss_scan = 0;
+                        disk.vq_fast_bytes_since_rss_scan.swap(0, Ordering::AcqRel);
+                    }
+                    self.next_reclaim_region = (index + 1) % self.regions.len().max(1);
+                    return Ok(false);
+                }
+            };
             {
                 let Some(disk) = self.regions[index].disk() else {
                     return Ok(false);

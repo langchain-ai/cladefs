@@ -159,7 +159,7 @@ pub(super) async fn prepare_node_listing(
         .runs_async_pinned(range.start, range.end - range.start)
         .await
         .map_err(|err| format!("{err:#}"))?;
-    let lease = PinnedLease::new(lease, image.async_cell().clone());
+    let lease = PinnedLease::new(lease, image.cell().clone());
     let cell = image.cell();
     let mut listing = Listing::default();
     for (raw_run, raw_contents) in runs {
@@ -212,7 +212,9 @@ pub(super) async fn prepare_node_listing(
                     let fd = match listing.arenas.get(&placement.at.arena) {
                         Some(fd) => *fd,
                         None => {
-                            let Some(memory) = tenant.arena_memory(placement.at.arena) else {
+                            let Some(memory) =
+                                cell.tenant(&tenant).arena_memory(placement.at.arena)
+                            else {
                                 log::error!(
                                     "cladefsd: {extent:?} placed in another tenant's arena"
                                 );
@@ -300,7 +302,7 @@ pub(super) async fn read_image_bytes_async(
         .runs_async_pinned(range.start, range.end - range.start)
         .await
         .map_err(|err| format!("reading image runs at {:#x}: {err:#}", range.start))?;
-    let _lease = PinnedLease::new(lease, image.async_cell().clone());
+    let _lease = PinnedLease::new(lease, image.cell().clone());
     let cell = image.cell();
     for (raw_run, raw_contents) in runs {
         for (run, contents) in overlay_discards(raw_run, raw_contents, &pending_discards) {
@@ -540,7 +542,7 @@ impl Vm {
         else {
             return Ok(None);
         };
-        let lease = PinnedLease::new(lease, image.async_cell().clone());
+        let lease = PinnedLease::new(lease, image.cell().clone());
         let mut listing = Listing::default();
         for (raw_run, raw_contents) in runs {
             for (run, contents) in overlay_discards(raw_run, raw_contents, &pending_discards) {
@@ -596,7 +598,8 @@ impl Vm {
                         let fd = match listing.arenas.get(&placement.at.arena) {
                             Some(fd) => *fd,
                             None => {
-                                let Some(memory) = self.tenant.arena_memory(placement.at.arena)
+                                let Some(memory) =
+                                    cell.tenant(&self.tenant).arena_memory(placement.at.arena)
                                 else {
                                     log::error!(
                                         "cladefsd: {extent:?} placed in another tenant's arena"
@@ -1146,7 +1149,11 @@ impl Vm {
             cancelled: Arc::clone(&self.cold_cancelled),
             sent: false,
         };
+        // A cancelled cold fault can own the last version pin. Keep drain
+        // waiting through cancellation, including a future never polled.
+        let cleanup = self.tenant.daemon().cleanup_work.track();
         let handle = self.runtime.spawn(async move {
+            let _cleanup = cleanup;
             let result = task_fn().await;
             guard.send(result);
         });

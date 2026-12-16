@@ -18,7 +18,7 @@ use crate::Daemon;
 use crate::quota::QuotaRegistry;
 use crate::server::{Parking, Tenant};
 use cladefs_core::Errno;
-use cladefs_core::slabs::SLAB;
+use cladefs_core::slabs::{ArenaBudget, SLAB};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -50,6 +50,8 @@ impl State {
         Self {
             registry: Mutex::new(Registry {
                 quotas: QuotaRegistry::new(DEFAULT_WEIGHT),
+                versions: Vec::new(),
+                budgets: HashMap::new(),
                 in_flight: None,
                 total: None,
             }),
@@ -70,6 +72,10 @@ pub const DEFAULT_WEIGHT: u64 = 1;
 struct Registry {
     /// Live tenants, their byte limits, and their weights (`super::quota`, board 11703).
     quotas: QuotaRegistry<Tenant>,
+    // One per recovered reader, never per attachment. These are memory
+    // accounts only and must never participate in tenant grant lookup.
+    versions: Vec<(u64, cladefs_core::pages::ArenaId, std::sync::Weak<cladefs_core::pages::Arena>)>,
+    budgets: HashMap<u64, Arc<ArenaBudget>>,
     /// cladefs: the tenants' bytes in flight ([`InFlight`]), by ID, as their limits are.
     in_flight: Option<HashMap<u64, u64>>,
     /// cladefs: the limit on every tenant's memory together the control API set, if it did, which
@@ -80,6 +86,14 @@ struct Registry {
 impl Registry {
     fn alive(&self) -> impl Iterator<Item = Arc<Tenant>> + '_ {
         self.quotas.alive()
+    }
+
+    fn arenas(&self) -> impl Iterator<Item = (u64, cladefs_core::pages::ArenaId)> + '_ {
+        self.alive().map(|tenant| (tenant.id(), tenant.arena())).chain(
+            self.versions
+                .iter()
+                .filter_map(|(id, key, arena)| (arena.strong_count() != 0).then_some((*id, *key))),
+        )
     }
 
     fn limit(&self, tenant: u64) -> Option<u64> {
@@ -123,11 +137,20 @@ pub(super) fn tenant_on(daemon: &Daemon, id: u64) -> Option<Arc<Tenant>> {
     registry.alive().find(|tenant| tenant.id() == id)
 }
 
+pub(super) fn register_version(daemon: &Daemon, id: u64, arena: &Arc<cladefs_core::pages::Arena>) {
+    let mut registry = daemon.memory.registry.lock().unwrap();
+    if let Some(budget) = registry.budgets.get(&id) {
+        daemon.host.slabs().set_arena_budget(arena.id(), Some(budget.clone()));
+    }
+    registry.versions.retain(|(_, _, arena)| arena.strong_count() != 0);
+    registry.versions.push((id, arena.id(), Arc::downgrade(arena)));
+}
+
 /// Counts `tenant`, new, among those alive on `daemon`, limited as its ID is.
 pub(super) fn register_on(daemon: &Daemon, tenant: &Arc<Tenant>) {
     let mut registry = daemon.memory.registry.lock().unwrap();
-    if let Some(bytes) = registry.limit(tenant.id()) {
-        daemon.host.slabs().set_arena_cap(tenant.arena(), Some(bytes));
+    if let Some(budget) = registry.budgets.get(&tenant.id()) {
+        daemon.host.slabs().set_arena_budget(tenant.arena(), Some(budget.clone()));
     }
     let budget = registry.in_flight.as_ref().and_then(|set| set.get(&tenant.id()).copied());
     tenant.in_flight().set_budget(budget);
@@ -153,8 +176,14 @@ pub(super) fn set_limit_on(
     crate::grants::check_tenant(id)?;
     let mut registry = daemon.memory.registry.lock().unwrap();
     registry.quotas.set_limit(id, bytes);
-    for tenant in registry.alive().filter(|tenant| tenant.id() == id) {
-        daemon.host.slabs().set_arena_cap(tenant.arena(), bytes);
+    let budget = bytes.map(ArenaBudget::new);
+    if let Some(budget) = &budget {
+        registry.budgets.insert(id, budget.clone());
+    } else {
+        registry.budgets.remove(&id);
+    }
+    for (_, arena) in registry.arenas().filter(|(owner, _)| *owner == id) {
+        daemon.host.slabs().set_arena_budget(arena, budget.clone());
     }
     Ok(())
 }
@@ -278,7 +307,7 @@ fn trim_derived_caches(daemon: &Daemon, allowance: u64) {
 
 fn weighted_tenants(daemon: &Daemon) -> Vec<(u64, u64)> {
     let registry = daemon.memory.registry.lock().unwrap();
-    let mut ids: Vec<u64> = registry.alive().map(|tenant| tenant.id()).collect();
+    let mut ids: Vec<u64> = registry.arenas().map(|(id, _)| id).collect();
     ids.sort();
     ids.dedup();
     ids.into_iter().map(|id| (id, registry.weight(id))).collect()
@@ -592,9 +621,13 @@ fn shrink_scoped_by_sync(
         slabs.release_spares(None);
         return Ok(slabs.arenas_bytes());
     };
-    let arenas: Vec<_> = (daemon.memory.registry.lock().unwrap().alive())
-        .filter(|tenant| tenant.id() == id)
-        .map(|tenant| tenant.arena())
+    let arenas: Vec<_> = daemon
+        .memory
+        .registry
+        .lock()
+        .unwrap()
+        .arenas()
+        .filter_map(|(owner, arena)| (owner == id).then_some(arena))
         .collect();
     if arenas.is_empty() {
         return Err(Errno::ENOENT);
@@ -822,9 +855,9 @@ impl WaitBudget {
 fn held_by(daemon: &Daemon, id: u64) -> u64 {
     let registry = daemon.memory.registry.lock().unwrap();
     registry
-        .alive()
-        .filter(|tenant| tenant.id() == id)
-        .map(|tenant| daemon.host.slabs().arena_bytes(tenant.arena()))
+        .arenas()
+        .filter(|(owner, _)| *owner == id)
+        .map(|(_, arena)| daemon.host.slabs().arena_bytes(arena))
         .sum()
 }
 
@@ -881,9 +914,13 @@ async fn shrink_scoped_by(
         }
         return Ok(slabs.arenas_bytes());
     };
-    let arenas: Vec<_> = (daemon.memory.registry.lock().unwrap().alive())
-        .filter(|tenant| tenant.id() == id)
-        .map(|tenant| tenant.arena())
+    let arenas: Vec<_> = daemon
+        .memory
+        .registry
+        .lock()
+        .unwrap()
+        .arenas()
+        .filter_map(|(owner, arena)| (owner == id).then_some(arena))
         .collect();
     if arenas.is_empty() {
         return Err(Errno::ENOENT);
@@ -958,13 +995,13 @@ pub struct TenantMemory {
 pub(super) fn tenants_on(daemon: &Daemon) -> Vec<TenantMemory> {
     let registry = daemon.memory.registry.lock().unwrap();
     let mut memory: HashMap<u64, TenantMemory> = HashMap::new();
-    for tenant in registry.alive() {
-        let entry = memory.entry(tenant.id()).or_insert_with(|| TenantMemory {
-            tenant: tenant.id(),
+    for (tenant, arena) in registry.arenas() {
+        let entry = memory.entry(tenant).or_insert_with(|| TenantMemory {
+            tenant,
             bytes: 0,
-            limit: registry.limit(tenant.id()),
+            limit: registry.limit(tenant),
         });
-        entry.bytes += daemon.host.slabs().arena_bytes(tenant.arena());
+        entry.bytes += daemon.host.slabs().arena_bytes(arena);
     }
     let mut memory: Vec<_> = memory.into_values().collect();
     memory.sort_by_key(|memory| memory.tenant);

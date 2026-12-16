@@ -984,9 +984,13 @@ impl Vm {
         // (root + extra_disks, with per-cell read_only enforcement) and own it `0600` by
         // `(vm_uid, vm_gid)` inside the VM's jail.
         let mut grants = Vec::with_capacity(1 + resolved_extras.len());
-        grants.push(libcladefs::VmCellGrant { cell: root_cell, read_only: false });
+        grants.push(libcladefs::VmCellGrant { version: 0, cell: root_cell, read_only: false });
         for (disk, _, _) in &resolved_extras {
-            grants.push(libcladefs::VmCellGrant { cell: disk.cell, read_only: disk.read_only });
+            grants.push(libcladefs::VmCellGrant {
+                version: 0,
+                cell: disk.cell,
+                read_only: disk.read_only,
+            });
         }
         let vm_cladefs_guard = match or_cancelled(
             &mut ctx.cancel,
@@ -1580,9 +1584,13 @@ impl Vm {
         // Scope the restored VM's cladefsd socket exclusively to its authorized cells (root +
         // extra_disks, preserving read_only enforcement from snapshot metadata).
         let mut grants = Vec::with_capacity(1 + resolved_extras.len());
-        grants.push(libcladefs::VmCellGrant { cell: root_cell, read_only: false });
+        grants.push(libcladefs::VmCellGrant { version: 0, cell: root_cell, read_only: false });
         for disk in &resolved_extras {
-            grants.push(libcladefs::VmCellGrant { cell: disk.cell, read_only: disk.read_only });
+            grants.push(libcladefs::VmCellGrant {
+                version: 0,
+                cell: disk.cell,
+                read_only: disk.read_only,
+            });
         }
         let vm_cladefs_guard = match or_cancelled(
             &mut ctx.cancel,

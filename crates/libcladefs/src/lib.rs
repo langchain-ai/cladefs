@@ -401,7 +401,7 @@ impl Daemon {
         gid: u32,
     ) -> std::result::Result<VmSocketGuard, Errno> {
         self.serve_vm_cells(
-            vec![VmCellGrant { cell, read_only: false }],
+            vec![VmCellGrant { version: 0, cell, read_only: false }],
             socket,
             Some(uid),
             Some(gid),

@@ -506,12 +506,7 @@ impl VersionReader {
         self.check_live()
     }
 
-    pub async fn extent_for_list(
-        &self,
-        extent: ExtentId,
-        offset: u64,
-        len: u64,
-    ) -> Result<(Arc<CachedExtent>, u64)> {
+    fn list_range(&self, extent: ExtentId, offset: u64, len: u64) -> Result<(u64, u64)> {
         self.check_live()?;
         let extent_len = self.extent_len(extent).ok_or(Errno::ENOENT)?;
         let unit = crate::dax::map_unit();
@@ -519,9 +514,37 @@ impl VersionReader {
         if !offset.is_multiple_of(unit) {
             return Err(Errno::EINVAL);
         }
+        Ok((extent_len, end.min(extent_len.next_multiple_of(unit)).saturating_sub(offset)))
+    }
+
+    /// Resolve a resident version extent without scheduling a cold fault.
+    pub fn try_extent_for_list_hot(
+        &self,
+        extent: ExtentId,
+        offset: u64,
+        len: u64,
+    ) -> Result<Option<(Arc<CachedExtent>, u64)>> {
+        let (_, within) = self.list_range(extent, offset, len)?;
+        let cached = self.host.cache().try_cached_holder(
+            &crate::cache::ExtentHolder::Snapshot(self.snapshot.clone()),
+            CachedIn::Arena(self.arena_id()),
+            Some(&self.fetcher),
+            extent,
+        );
+        self.check_live()?;
+        Ok(cached.map(|cached| (cached, within)))
+    }
+
+    pub async fn extent_for_list(
+        &self,
+        extent: ExtentId,
+        offset: u64,
+        len: u64,
+    ) -> Result<(Arc<CachedExtent>, u64)> {
+        let (extent_len, within) = self.list_range(extent, offset, len)?;
         let cached = self.cached(extent, extent_len).await?;
         self.check_live()?;
-        Ok((cached, end.min(extent_len.next_multiple_of(unit)).saturating_sub(offset)))
+        Ok((cached, within))
     }
 
     pub(crate) fn extents(&self) -> impl ExactSizeIterator<Item = (ExtentId, u64)> + '_ {
@@ -585,6 +608,8 @@ impl VersionReader {
     }
 
     pub fn retire(&self) {
+        // Every open view shares the snapshot but has its own DAX halt state.
+        self.snapshot.halt_pin_lost();
         self.halt.halt(|| "version reader incarnation decommissioned".to_owned());
     }
 

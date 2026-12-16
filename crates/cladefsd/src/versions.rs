@@ -101,7 +101,12 @@ impl Versions {
             .get_or_try_init(|| async {
                 let bucket = daemon_bucket_on(daemon)?;
                 let (dir, primary) = reader_dir(daemon);
-                let readers = Readers::open(dir, &bucket, primary).await.map_err(failed)?;
+                let readers = Readers::open(dir, &bucket, primary).await.map_err(|err| {
+                    error_of(
+                        format_args!("opening version reader journal"),
+                        cladefs_core::Error::new(err),
+                    )
+                })?;
                 log::info!(
                     "cladefsd: reader incarnation {}",
                     cladefs_core::ephemeral_host::said(readers.incarnation)
@@ -264,6 +269,25 @@ impl Versions {
         key: Key,
         tenant: Option<u64>,
     ) -> Result<Arc<VersionReader>, CellError> {
+        self.open_inner(daemon, key, tenant, true).await
+    }
+
+    /// VM requests name uploaded versions only. A miss cannot force a writer to sync.
+    pub(super) async fn open_uploaded(
+        &self,
+        daemon: &Arc<Daemon>,
+        key: Key,
+    ) -> Result<Arc<VersionReader>, CellError> {
+        self.open_inner(daemon, key, None, false).await
+    }
+
+    async fn open_inner(
+        &self,
+        daemon: &Arc<Daemon>,
+        key: Key,
+        tenant: Option<u64>,
+        sync_local: bool,
+    ) -> Result<Arc<VersionReader>, CellError> {
         let (cell, version) = key;
         let slot = self.slot(key)?;
         let mut weak = slot.lock().await;
@@ -273,7 +297,8 @@ impl Versions {
         // A revoked ring cannot be revived. Once the KMS has recovered,
         // a fresh publication can recover keys without disturbing old readers.
         let existing = weak.upgrade().filter(|reader| !reader.is_halted());
-        let (head, origin) = admitted(daemon, key, tenant, existing.is_none()).await?;
+        let (head, origin) =
+            admitted(daemon, key, tenant, sync_local && existing.is_none()).await?;
         if let Some(reader) = existing {
             if reader.origin() != origin || Some(reader.kind()) != head.kind {
                 return Err(Errno::ESTALE.into());
@@ -314,6 +339,9 @@ impl Versions {
         .map_err(|err| error_of(format_args!("reading version {version:x} of {cell}"), err))?;
         if self.retired.load(Ordering::SeqCst) {
             return Err(Errno::ESTALE.into());
+        }
+        if let Some(arena) = reader.arena() {
+            crate::memory::register_version(daemon, cell.tenant, arena);
         }
         let reader = Arc::new(reader);
         *weak = Arc::downgrade(&reader);

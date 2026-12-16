@@ -120,6 +120,8 @@ pub enum Opening {
     /// [`OPEN_READ_ONLY`], board 16957): requires no placement or fencing token, writes nothing to
     /// the cell's head, and refuses non-SQLite cells (`EINVAL`).
     ReadOnlySqlite,
+    /// An uploaded disk version, strictly read-only.
+    DiskVersion(u64),
     /// To write, created with this many bytes of capacity if it doesn't exist ([`OPEN_CREATE`]),
     /// a new cell of this kind ([`OPEN_SQLITE`], TASK-364).
     Create(u64, Kind),
@@ -336,6 +338,14 @@ impl<'a> Request<'a> {
                     Opening::ExistingSqlite => {
                         (OPEN_SQLITE, OpenBody { version: VERSION, ..Default::default() })
                     }
+                    Opening::DiskVersion(cell_version) => (
+                        OPEN_DISK | OPEN_READ_ONLY,
+                        OpenBody {
+                            version: VERSION,
+                            cell_version: *cell_version,
+                            ..Default::default()
+                        },
+                    ),
                     Opening::ReadOnlySqlite => (
                         OPEN_SQLITE | OPEN_READ_ONLY,
                         OpenBody { version: VERSION, ..Default::default() },
@@ -559,6 +569,10 @@ impl<'a> Request<'a> {
                     OPEN_SQLITE => {
                         unused(&[capacity, cell, cell_version, tenant])?;
                         Opening::ExistingSqlite
+                    }
+                    flags if flags == OPEN_DISK | OPEN_READ_ONLY && cell_version != 0 => {
+                        unused(&[capacity, cell, tenant])?;
+                        Opening::DiskVersion(cell_version)
                     }
                     flags if flags == OPEN_SQLITE | OPEN_READ_ONLY => {
                         unused(&[capacity, cell, cell_version, tenant])?;
@@ -1847,6 +1861,7 @@ mod tests {
             open(Opening::Existing),
             open(Opening::ExistingSqlite),
             open(Opening::ReadOnlySqlite),
+            open(Opening::DiskVersion(a.max(1))),
             open(Opening::Create(a, Kind::RemovedFxfs)),
             open(Opening::Create(a, Kind::Sqlite)),
             open(Opening::Create(a, Kind::Memory)),
@@ -2154,7 +2169,7 @@ mod tests {
         refused(OPEN, OPEN_CREATE | OPEN_FORK, b"store\0abc");
         // cladefs: a follower's `OPEN_READ_ONLY`, gone (board 8237).
         refused(OPEN, 1 << 2, b"store\0abc");
-        // `OPEN_READ_ONLY` is valid only with `OPEN_SQLITE` alone (board 16957).
+        // A disk read-only open also requires a nonzero named version.
         refused(OPEN, OPEN_READ_ONLY, b"store\0abc");
         refused(OPEN, OPEN_CREATE | OPEN_SQLITE | OPEN_READ_ONLY, b"store\0abc");
         refused(OPEN, OPEN_DISK | OPEN_READ_ONLY, b"store\0abc");

@@ -454,12 +454,15 @@ impl Vm {
         let Some(disk) = self.regions[index].disk() else {
             return;
         };
+        let Some(live) = disk.blocks.cell().live_cell() else {
+            return;
+        };
         if !disk.lookahead_tracker.enter_aux_task() {
             return;
         }
         let read = LookaheadRead::new(disk, 0..disk.size);
         let blocks = Arc::downgrade(disk.blocks.blocks());
-        let cell = Arc::downgrade(disk.blocks.cell());
+        let cell = Arc::downgrade(live);
         let tracker = Arc::clone(&disk.lookahead_tracker);
         let cancel = Arc::clone(&disk.lookahead_cancel);
         let runtime = self.runtime.clone();
@@ -572,6 +575,9 @@ impl Vm {
         let Some(disk) = self.regions[index].disk_mut() else {
             return;
         };
+        let Some(live) = disk.blocks.cell().live_cell() else {
+            return;
+        };
         let max_nodes = disk.size.div_ceil(node_bytes);
         let nodes = disk.lookahead.plan_fault_range(first_node, last_node, max_nodes);
         if nodes.is_empty() {
@@ -635,7 +641,7 @@ impl Vm {
                 }
             };
         let blocks = Arc::downgrade(disk.blocks.blocks());
-        let cell = Arc::downgrade(disk.blocks.cell());
+        let cell = Arc::downgrade(live);
         let tracker = Arc::clone(&disk.lookahead_tracker);
         let cancel = Arc::clone(&disk.lookahead_cancel);
         let runtime = self.runtime.clone();

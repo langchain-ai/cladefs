@@ -862,17 +862,27 @@ impl Connection {
         #[cfg(not(target_os = "macos"))]
         let _ = dax_window_size;
         let reply = answer.reply_header();
-        let prepared = self.serving().and_then(|open_cell| {
-            if let Some(kind) = open_cell.kind()
-                && disk
-                && kind != bucket_cell::cell::Kind::Disk
-            {
-                log::warn!(
-                    "cladefsd: refusing F_DISK guest stream for cell {} of kind {}",
-                    open_cell.cell(),
-                    kind.name()
-                );
-                return Err(Errno::EINVAL);
+        let prepared = (|| {
+            if let Some(owner) = self.disk_version.get() {
+                if !disk || window.is_none() {
+                    return Err(Errno::EINVAL);
+                }
+                if let Some(errno) = owner.pinned_version().ok_or(Errno::EBADF)?.halted() {
+                    return Err(errno);
+                }
+            } else {
+                let open_cell = self.serving()?;
+                if let Some(kind) = open_cell.kind()
+                    && disk
+                    && kind != bucket_cell::cell::Kind::Disk
+                {
+                    log::warn!(
+                        "cladefsd: refusing F_DISK guest stream for cell {} of kind {}",
+                        open_cell.cell(),
+                        kind.name()
+                    );
+                    return Err(Errno::EINVAL);
+                }
             }
             let listener = Arc::new(check_listener(listener)?);
             #[cfg(target_os = "linux")]
@@ -904,7 +914,7 @@ impl Connection {
             }
             state.stream = GuestStream::Starting { disk, has_stream_window: window.is_some() };
             Ok((listener, stop_rx, stop_tx))
-        });
+        })();
 
         /// Outcome of fallible `F_DISK` setup before publishing `GuestStream::Listening` (review
         /// 554 #3574): size atomics and `CAPACITY` notices are deferred until publication succeeds.
@@ -1953,15 +1963,20 @@ impl Drop for StreamAnswer {
 /// each its cell's call, as the connection's socket's requests of the same are.
 impl Backend for Connection {
     fn cell(&self) -> u64 {
-        Connection::cell(self).map_or(0, |open_cell| open_cell.cell().id)
+        self.read_only_cell
+            .get()
+            .map(|view| view.cell().id)
+            .or_else(|| Connection::cell(self).map(|open_cell| open_cell.cell().id))
+            .unwrap_or(0)
     }
 
     /// A pmem window's guest's stream serves its window's requests, which copies on write: its
     /// `PRIVATE`s and `MAP_ZEROS` (board 14804); a cell's own window's (`F_STREAM_WINDOW`), as that
     /// window does (hotbed review 225). Another's serves none, its VMM's device does.
     fn copies_on_write(&self) -> bool {
-        self.stream_window.get().is_some()
-            || self.serving().is_ok_and(|open_cell| open_cell.window_copies().unwrap_or(false))
+        self.disk_version.get().is_none()
+            && (self.stream_window.get().is_some()
+                || self.serving().is_ok_and(|open_cell| open_cell.window_copies().unwrap_or(false)))
     }
 
     async fn read(
@@ -2094,7 +2109,10 @@ impl Backend for Connection {
 
     /// A disk's capacity is its current logical size (board 14870), `<= window_len`.
     async fn info(&self) -> Result<ExtentInfo, Errno> {
-        let info = self.serving()?.info()?;
+        let info = match self.disk_version.get() {
+            Some(owner) => owner.pinned_version().ok_or(Errno::EBADF)?.info()?,
+            None => self.serving()?.info()?,
+        };
         if self.is_disk() {
             return Ok(ExtentInfo {
                 capacity: self.stream_disk_size.load(Ordering::Acquire),
@@ -2114,8 +2132,11 @@ impl Connection {
     /// publishes atomically (board 15314).
     #[cfg(target_os = "linux")]
     async fn attach_disk_on(&self, device: &str) -> Result<u64, Errno> {
-        let open_cell = self.serving()?.clone();
         let (window, _) = self.window_for(device)?;
+        if let Some(owner) = self.disk_version.get() {
+            return window.attach_version(device, owner.clone()).await;
+        }
+        let open_cell = self.serving()?.clone();
         window.disk_with_mode(device, open_cell, self.is_read_only()).await.inspect_err(|errno| {
             log::error!("cladefsd: extent device {device}'s window as its cell's disk: {errno:?}");
         })
@@ -2231,13 +2252,17 @@ impl Connection {
 
     #[cfg(target_os = "linux")]
     async fn detach_disk_on(&self, device: &str) {
-        let Some(open_cell) = self.cell() else {
-            return;
-        };
         let Ok((window, _)) = self.window_for(device) else {
             return;
         };
-        if let Err(errno) = window.detach_disk(device, open_cell.clone()).await
+        let detached = if let Some(owner) = self.disk_version.get() {
+            window.detach_version(device, owner.clone()).await
+        } else if let Some(open_cell) = self.cell() {
+            window.detach_disk(device, open_cell.clone()).await
+        } else {
+            return;
+        };
+        if let Err(errno) = detached
             && errno != Errno::EIO
             && errno != Errno::ENOENT
         {

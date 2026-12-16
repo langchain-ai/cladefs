@@ -35,7 +35,7 @@ use test_dax_disk_resize::TestDaxDiskResize;
 mod test_dax_disk_rocksdb_crash;
 use test_dax_disk_rocksdb_crash::TestDaxDiskRocksdbCrash;
 mod test_dax_disk_snapshot;
-use test_dax_disk_snapshot::{TestDaxDiskLiveMigration, TestDaxDiskSnapshot};
+use test_dax_disk_snapshot::{TestDaxDiskLiveMigration, TestDaxDiskSnapshot, TestDaxDiskVersion};
 mod test_fio_powerloss;
 use test_fio_powerloss::TestFioPowerloss;
 mod test_live_migration_full;
@@ -259,6 +259,7 @@ pub fn test_cases() -> Vec<TestCase> {
             Box::new(TestDaxDiskImport { fs: DiskFsKind::Ext4 }),
         ),
         TestCase::new("dax-disk-resize", &[Tag::E2e, Tag::Nightly], Box::new(TestDaxDiskResize)),
+        TestCase::new("dax-disk-version", &[Tag::E2e, Tag::Nightly], Box::new(TestDaxDiskVersion)),
         TestCase::new(
             "dax-disk-snapshot",
             &[Tag::E2e, Tag::Nightly],
@@ -679,6 +680,7 @@ mod tests {
             [
                 ("cells-per-host-dax", LINUX_ONLY_HOST_MEASURES),
                 ("cells-per-host-dax-zygote", LINUX_ONLY_HOST_MEASURES),
+                ("dax-disk-version", "Firecracker KVM read-only pmem slots"),
                 ("pgbench-ext4-loop-writeback", looped),
                 ("pgbench-ext4-loop-unsafe", looped),
                 ("live-migration-ephemeral-multi-hop", LINUX_ONLY_TAP),

@@ -152,14 +152,27 @@ struct Attachment {
 impl Attachment {
     fn open(path: &Path) -> Self {
         let (client, served) = super::connect(path, SIZE as u64);
+        Self::stream(path, client, served).unwrap()
+    }
+
+    fn stream(
+        path: &Path,
+        client: CellClient,
+        served: JoinHandle<()>,
+    ) -> Result<Self, cladefs_core::Error> {
         let port = path.with_extension("vsock");
         let listener = UnixListener::bind(&port).unwrap();
-        client
-            .guest_stream(false, false, TOKEN, Some(DEVICE), true, false, listener.as_fd())
-            .unwrap();
+        if let Err(err) =
+            client.guest_stream(false, false, TOKEN, Some(DEVICE), true, false, listener.as_fd())
+        {
+            std::fs::remove_file(port).unwrap();
+            drop(client);
+            served.join().unwrap();
+            return Err(err.into());
+        }
         let guest = guest_at_within(&port, Duration::from_secs(65)).unwrap();
         std::fs::remove_file(port).unwrap();
-        Self { guest, client, served }
+        Ok(Self { guest, client, served })
     }
 
     fn close(self) {
@@ -280,6 +293,46 @@ impl Disk {
         let before = self.window.lazy.load(Ordering::Relaxed);
         self.attached = Attachment::open(&self.path);
         assert!(self.reclaimed() > before, "no populated image to fault back in");
+        self
+    }
+
+    /// Reuse the same VM memory backend across a cold version open. The caller
+    /// can interrupt bucket access after the writer has published and detached.
+    pub fn into_version(mut self, outage: impl FnOnce() -> JoinHandle<()>) -> Self {
+        let daemon = crate::Daemon::process();
+        let cell = cladefs_core::CellId { tenant: 0, id: self.attached.client.cell() };
+        let version = daemon.block_on(async {
+            let version =
+                crate::cells::make_version(daemon, self.path.clone(), None).await.unwrap();
+            crate::cells::sync(daemon, self.path.clone()).await.unwrap();
+            version
+        });
+        self.attached.close();
+        let attempt = || {
+            let (stream, server) = UnixStream::pair().unwrap();
+            let served = std::thread::spawn(move || {
+                crate::server::serve_connection(server, super::default_tenant().unwrap())
+            });
+            let opened = CellClient::over(
+                stream,
+                Path::new(&cell.to_string()),
+                crate::client::Opening::DiskVersion(version),
+            );
+            match opened {
+                Ok(client) => Attachment::stream(&self.path, client, served),
+                Err(err) => {
+                    served.join().unwrap();
+                    Err(err)
+                }
+            }
+        };
+        let recovery = outage();
+        let opened = attempt();
+        recovery.join().unwrap();
+        self.attached = opened.unwrap_or_else(|err| {
+            eprintln!("version open during bucket outage failed: {err}");
+            attempt().unwrap()
+        });
         self
     }
 

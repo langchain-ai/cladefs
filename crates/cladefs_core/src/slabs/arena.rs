@@ -149,6 +149,7 @@ pub(super) struct ArenaState {
     pub leaked: u64,
     /// The most pages it may populate, if capped.
     pub cap: Option<u64>,
+    pub budget: Option<std::sync::Arc<super::ArenaBudget>>,
     pub relief: Relief,
     /// The pages of its runs freed and quarantined, which come back to it once every VM process
     /// they were staged to has made the changes taking them away: relief exhausts it not while any
@@ -196,6 +197,7 @@ impl ArenaState {
             punching: 0,
             leaked: 0,
             cap: None,
+            budget: None,
             relief: Relief::default(),
             quarantined: 0,
             wedged: 0,
@@ -205,8 +207,53 @@ impl ArenaState {
     }
 
     /// Whether `need` pages more keep it within its own cap, as it stands.
-    fn within_cap(&self, need: u64) -> bool {
-        self.cap.is_none_or(|cap| self.populated + need <= cap)
+    pub(super) fn within_cap(&self, need: u64) -> bool {
+        self.within_after_punch(need, 0)
+    }
+
+    fn within_after_punch(&self, need: u64, punching: u64) -> bool {
+        self.cap.is_none_or(|cap| self.populated - punching + need <= cap)
+            && self
+                .budget
+                .as_ref()
+                .is_none_or(|budget| *budget.used.lock().unwrap() - punching + need <= budget.limit)
+    }
+
+    pub(super) fn set_budget(&mut self, budget: Option<std::sync::Arc<super::ArenaBudget>>) {
+        if let Some(old) = self.budget.take() {
+            *old.used.lock().unwrap() -= self.populated;
+        }
+        if let Some(new) = &budget {
+            *new.used.lock().unwrap() += self.populated;
+        }
+        self.budget = budget;
+    }
+
+    fn reserve_pages(
+        &mut self,
+        need: u64,
+        reserve: impl FnOnce(u64) -> bool,
+    ) -> Result<(), Refused> {
+        // A peer may have filled the budget since the speculative refusal check.
+        let mut charge = self.budget.as_ref().map(|b| (b.used.lock().unwrap(), b.limit));
+        if charge.as_ref().is_some_and(|(used, limit)| **used + need > *limit) {
+            return Err(Refused::Starved(Starved::Arena));
+        }
+        if need > 0 && !reserve(need) {
+            return Err(Refused::Starved(Starved::Total));
+        }
+        if let Some((used, _)) = &mut charge {
+            **used += need;
+        }
+        self.populated += need;
+        Ok(())
+    }
+
+    fn release_pages(&mut self, pages: u64) {
+        if let Some(budget) = &self.budget {
+            *budget.used.lock().unwrap() -= pages;
+        }
+        self.populated -= pages;
     }
 
     /// Why `need` pages more are refused by its own cap, if they are: it waits for runs being
@@ -215,8 +262,7 @@ impl ArenaState {
         if self.within_cap(need) {
             return None;
         }
-        let after = self.populated - self.punching + need;
-        let punches_make_room = self.cap.is_some_and(|cap| after <= cap);
+        let punches_make_room = self.punching != 0 && self.within_after_punch(need, self.punching);
         Some(match wait_for_punches && punches_make_room {
             true => Refused::Punching,
             false => Refused::Starved(Starved::Arena),
@@ -256,10 +302,7 @@ impl ArenaState {
             return Err(refused);
         }
         let need = self.need(pages);
-        if need > 0 && !reserve(need) {
-            return Err(Refused::Starved(Starved::Total));
-        }
-        self.populated += need;
+        self.reserve_pages(need, reserve)?;
         Ok(self.take_run(pages, true))
     }
 
@@ -291,10 +334,7 @@ impl ArenaState {
         if let Some(refused) = self.refused_by_cap(need, wait_for_punches) {
             return Err(refused);
         }
-        if !reserve(need) {
-            return Err(Refused::Starved(Starved::Total));
-        }
-        self.populated += need;
+        self.reserve_pages(need, reserve)?;
         Ok(())
     }
 
@@ -307,7 +347,7 @@ impl ArenaState {
             self.leaked += pages;
             return 0;
         }
-        self.populated -= pages;
+        self.release_pages(pages);
         pages
     }
 
@@ -370,10 +410,10 @@ impl ArenaState {
             self.relief.exhausted = false;
             self.relief.backoff.clear();
         }
+        let room = run.pages == self.pps && self.within_cap(0);
         let slot = &mut self.slots[run.slab as usize];
         if run.pages == self.pps {
             assert!(matches!(slot, Slot::Whole), "slab {} freed, not whole", run.slab);
-            let room = self.cap.is_none_or(|cap| self.populated <= cap);
             if populated && keep && !self.retired && room && self.spares.len() < SPARE_SLABS {
                 *slot = Slot::Spare;
                 self.spares.push(run.slab);
@@ -440,7 +480,7 @@ impl ArenaState {
             }
             *slot = Slot::Free;
             self.free.insert(run.slab);
-            self.populated -= counted;
+            self.release_pages(counted);
             return counted;
         }
         let Slot::Small(small) = slot else { panic!("slab {} punched, not small", run.slab) };
@@ -456,7 +496,7 @@ impl ArenaState {
         } else {
             self.smalls.insert((small.largest, run.slab));
         }
-        self.populated -= counted;
+        self.release_pages(counted);
         counted
     }
 
@@ -474,4 +514,35 @@ impl ArenaState {
     pub(super) fn spares(&self) -> usize {
         self.spares.len()
     }
+}
+
+impl Drop for ArenaState {
+    fn drop(&mut self) {
+        self.set_budget(None);
+    }
+}
+
+#[test]
+fn tenant_budget_covers_live_and_placed_pages() {
+    let budget = super::ArenaBudget::new(4 * super::page_size());
+    let mut live = ArenaState::new(4);
+    let mut reader = ArenaState::new(4);
+    live.take(2, false, |_| true).unwrap();
+    live.set_budget(Some(budget.clone()));
+    reader.set_budget(Some(budget));
+    let placed = reader.place(2).unwrap().run;
+    assert!(matches!(
+        reader.populate(placed, false, |_| false),
+        Err(Refused::Starved(Starved::Total))
+    ));
+    reader.populate(placed, false, |_| true).unwrap();
+    assert!(matches!(live.take(1, false, |_| true), Err(Refused::Starved(Starved::Arena))));
+    reader.depopulated(placed, true);
+    live.take(2, false, |_| true).unwrap();
+    assert!(matches!(
+        reader.populate(placed, false, |_| true),
+        Err(Refused::Starved(Starved::Arena))
+    ));
+    drop(live);
+    reader.populate(placed, false, |_| true).unwrap();
 }

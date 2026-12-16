@@ -127,6 +127,15 @@ impl Guest {
         self.open(Path::new(&cell.to_string()), 0).await
     }
 
+    /// Open an uploaded version through the VM wire without placing its cell.
+    pub async fn open_disk_version(
+        &self,
+        cell: cladefs_core::CellId,
+        version: u64,
+    ) -> Result<u64, Errno> {
+        self.opening(Path::new(&cell.to_string()), Opening::DiskVersion(version)).await
+    }
+
     /// Opens an existing managed SQLite cell `cell` for writing (`Opening::ExistingSqlite`).
     pub async fn open_sqlite_cell(&self, cell: cladefs_core::CellId) -> Result<u64, Errno> {
         self.opening(Path::new(&cell.to_string()), Opening::ExistingSqlite).await

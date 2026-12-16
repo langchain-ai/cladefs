@@ -106,6 +106,7 @@
  * WRITE, FREE, ROOT, MAP and PRIVATE are refused. Offered with F_PMEM_WINDOW (board 14870).
  */
 #define VIRTIO_EXTENT_F_DISK 16
+#define VIRTIO_EXTENT_F_READ_ONLY 18
 /*
  * cladefs: queue 0 is a direct F_DISK COMMIT_DIRTY split virtqueue handled directly by the extent
  * daemon over KVM ioeventfd + irqfd, bypassing vsock on ordered disk flushes. Offered with F_DISK.
@@ -348,6 +349,7 @@ struct vext_id {
 
 /* The device's configuration, in the CPU's byte order. */
 struct vext_config {
+	bool read_only;
 	char tag[37];
 	u32 block_size;
 	u32 map_alignment;
