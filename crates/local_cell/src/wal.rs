@@ -1678,12 +1678,6 @@ impl Queue {
         taken
     }
 
-    /// Whether any untaken closed segment contains commits past `durable` and therefore needs a
-    /// local flush before it can be handed to the uploader.
-    pub fn has_unflushed(&self, durable: u64) -> bool {
-        self.segments.iter().any(|queued| !queued.taken && queued.last_commit > durable)
-    }
-
     /// Marks segments in `numbers` untaken again when taking or gathering them fails transiently
     /// before they are handed to the bucket writer (board 15015, review 245).
     pub fn untake(&mut self, numbers: &[u64]) {

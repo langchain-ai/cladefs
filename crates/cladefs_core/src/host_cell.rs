@@ -80,13 +80,6 @@ pub async fn new_cell_at_on(host: &crate::Host, url: &str, tenant: u64) -> Resul
     new_cell(&*bucket_loaded_on(host, url).await?, tenant).await
 }
 
-/// A new cell of `tenant`'s, of the bucket at `url`, as [`new_cell`] gives it: for a cell whose
-/// object is made before its cell ([`CellOf::Named`]), as the FUSE mount's are. It blocks.
-#[cfg(all(target_os = "linux", not(madsim)))]
-pub async fn new_cell_at(url: &str, tenant: u64) -> Result<CellId, Failure> {
-    new_cell_at_on(crate::Host::process(), url, tenant).await
-}
-
 /// A cell of a new cell of the default tenant's, of a random ID no allocator gave: for tests
 /// that write a cell's objects themselves, as no cell does, or name a fork's child
 /// (`OpenCell::fork_to`).
@@ -118,7 +111,7 @@ pub enum CellOf {
     /// reads, if a version.
     Taken(CellId),
     /// The cell of an ID given, made unless the bucket has it: a new one, its ID the bucket's
-    /// already ([`new_cell_at`]), as the FUSE mount's are, or one a test chose, no allocator's, for
+    /// already ([`new_cell_at_on`]), as the FUSE mount's are, or one a test chose, no allocator's, for
     /// tests that write extents of a cell they name, or take it again.
     Named(CellId),
     /// cladefs: a new cell, its ID its bucket's allocator gave it just now ([`new_cell`]), so that
@@ -632,14 +625,6 @@ pub fn evict_decoded_on(host: &crate::Host, target: u64) -> u64 {
     evicted
 }
 
-/// cladefs: what the decoded states of the cells this process's buckets keep, or its cells hold
-/// as the maps of the extents they share, hold: each once, however many cells share it
-/// (`bucket_cell::recovery::Decoded::held`, TASK-453).
-#[cfg(all(test, not(madsim)))]
-pub fn decoded_held() -> bucket_cell::recovery::Held {
-    decoded_held_on(crate::Host::process())
-}
-
 /// Makes `bucket` `host`'s of `url`, before any cell naming it opens. For the host's configured
 /// home bucket, leaves `gates_loaded` unset until daemon boot (`load_format_gates`) or an async
 /// loader probes/syncs its `formats` ratchet (review 290 finding 1673).
@@ -894,15 +879,6 @@ pub async fn bucket_at_loaded_on(
         Some(url) => Ok(Some(bucket_loaded_on(host, &url).await?)),
         None => Ok(None),
     }
-}
-
-/// The bucket the cell directory at `path` names, if its description is there: as deleting it, or
-/// what of it a deletion that stopped left, goes by. A cell of another format is refused
-/// (`local_cell::Format`), and a description there but unread, or not whole: taken for none, its
-/// cell would be deleted in no bucket, or the daemon's, and left in its own (board 6908).
-#[cfg(all(any(test, feature = "testing"), not(madsim)))]
-pub fn bucket_at(path: &Path) -> anyhow::Result<Option<Arc<RoutedBucket>>> {
-    bucket_at_on(crate::Host::process(), path)
 }
 
 /// The options cells are opened with: their extents hold at most what the guest's device says
@@ -1548,11 +1524,6 @@ fn recovering_path(recovering: &Recovering<HostDir>) -> String {
 /// that fails, its error, neither (board 14795).
 pub fn unmade_on(host: &crate::Host, path: &Path) -> std::io::Result<bool> {
     local_cell::unmade_host_on(host.local(), path)
-}
-
-#[cfg(all(any(test, feature = "testing"), not(madsim)))]
-pub fn unmade(path: &Path) -> bool {
-    unmade_on(crate::Host::process(), path).expect("a stat of a cell directory")
 }
 
 /// Removes what a making that failed left at `path` on `host` (for non-bucket-owned temporary or

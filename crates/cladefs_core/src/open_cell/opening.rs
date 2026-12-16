@@ -993,14 +993,4 @@ impl OpenCell {
     ) -> Result<Option<Arc<bucket_cell::object_bucket::RoutedBucket>>, Error> {
         host_cell::bucket_at_on(host, path.as_ref()).map_err(Error::new)
     }
-
-    /// cladefs: the bucket the description of the cell directory at `path` names, which its cell is
-    /// kept in, if its description is there: what deleting it deletes its cell in. An open cell of
-    /// another format is refused (`local_cell::Format`).
-    #[cfg(not(madsim))]
-    pub fn bucket_at(
-        path: impl AsRef<Path>,
-    ) -> Result<Option<Arc<bucket_cell::object_bucket::RoutedBucket>>, Error> {
-        Self::bucket_at_on(crate::Host::process(), path)
-    }
 }

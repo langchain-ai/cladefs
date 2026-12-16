@@ -10,9 +10,8 @@ libarchive-dev
 # mkfs.xfs, for the guest tests' own kernel XFS, which they make as root (script_run's Loop): a
 # jailed run's are root's (scripts/lib/test-linux-host.sh).
 xfsprogs
-# clang's libraries build Firecracker's bindings; guest/sim and aarch64 Linux Rust builds
-# (.cargo/config.toml) link with lld (-fuse-ld=lld); guest/sim builds with ASan and UBSan, whose
-# headers and runtimes libclang-rt-dev holds.
+# Clang builds Firecracker's bindings. Linux builds link with lld, and libclang-rt-dev
+# provides sanitizer headers and runtimes.
 clang libclang-dev llvm lld libclang-rt-dev
 # The guest's static binaries.
 musl-tools

@@ -198,13 +198,6 @@ pub fn uploaders_on(host: &crate::Host) -> tokio::sync::watch::Receiver<usize> {
     host.uploaders.subscribe()
 }
 
-/// How many cells' uploaders run on the process's default host outside `madsim`
-/// ([`uploaders_on`]).
-#[cfg(not(madsim))]
-pub fn uploaders() -> tokio::sync::watch::Receiver<usize> {
-    uploaders_on(crate::Host::process())
-}
-
 /// Runs `future` to its end on the calling thread in the context of `host`'s bucket runtime
 /// ([`bucket_runtime_on`]).
 #[allow(clippy::disallowed_methods, reason = "an outermost entry's wait, as above")]
@@ -255,11 +248,9 @@ pub fn wait_on<F: std::future::Future>(future: F) -> F::Output {
     wait_on_host(crate::Host::process(), future)
 }
 
-/// Built bucket runtime together with its test-only parked-worker counter.
+/// Owns the bucket runtime so it can shut down outside an async worker.
 struct BuiltRuntime {
     runtime: Option<tokio::runtime::Runtime>,
-    #[cfg(all(not(madsim), any(test, feature = "testing")))]
-    parked_workers: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl BuiltRuntime {
@@ -342,58 +333,16 @@ fn built_bucket_runtime_on(host: &crate::Host) -> Result<&BuiltRuntime, Failure>
         building
             .max_blocking_threads(crate::host::FLUSH_TURNS.max(threads.saturating_mul(2)))
             .on_thread_start(crate::shared::prepare_thread);
-        #[cfg(all(not(madsim), any(test, feature = "testing")))]
-        let parked_workers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        #[cfg(all(not(madsim), any(test, feature = "testing")))]
-        {
-            let park = Arc::clone(&parked_workers);
-            let unpark = Arc::clone(&parked_workers);
-            building
-                .on_thread_park(move || {
-                    park.fetch_add(1, std::sync::atomic::Ordering::Release);
-                })
-                .on_thread_unpark(move || {
-                    unpark.fetch_sub(1, std::sync::atomic::Ordering::Acquire);
-                });
-        }
         let runtime = building
             .enable_all()
             .build()
             .map_err(|err| Failure::local(err, "the bucket runtime"))?;
-        Ok(BuiltRuntime {
-            runtime: Some(runtime),
-            #[cfg(all(not(madsim), any(test, feature = "testing")))]
-            parked_workers,
-        })
+        Ok(BuiltRuntime { runtime: Some(runtime) })
     })
 }
 
 pub fn bucket_runtime_on(host: &crate::Host) -> Result<&tokio::runtime::Runtime, Failure> {
     Ok(built_bucket_runtime_on(host)?.runtime())
-}
-
-/// Waits until every task on the process's bucket runtime has completed AND every worker thread
-/// has exited `run_task()` and entered `on_thread_park`, giving a release-acquire happens-before
-/// guarantee that finished Tokio `RawTask` frames have been deallocated before heap sampling
-/// (board 7078, review 499 #3129).
-#[cfg(all(not(madsim), any(test, feature = "testing")))]
-pub fn drain_bucket_runtime_idle(timeout: std::time::Duration) -> bool {
-    let host = crate::Host::process();
-    let Ok(built) = built_bucket_runtime_on(host) else {
-        return true;
-    };
-    let workers = built.runtime().metrics().num_workers();
-    let deadline = std::time::Instant::now() + timeout;
-    while std::time::Instant::now() < deadline {
-        if built.runtime().metrics().num_alive_tasks() == 0
-            && built.parked_workers.load(std::sync::atomic::Ordering::Acquire) == workers
-            && built.runtime().metrics().num_alive_tasks() == 0
-        {
-            return true;
-        }
-        std::thread::yield_now();
-    }
-    false
 }
 
 /// cladefs: the process's default host's bucket runtime outside `madsim` ([`bucket_runtime_on`]).
@@ -563,7 +512,7 @@ pub struct Options {
     pub ack_coalesce: Duration,
     /// cladefs: how long the commits in a segment the guest is filling wait past the interval for
     /// its next commit, which seals what it writes in it in place, before the interval closes it
-    /// anyway (`LocalCell::close_now_unless_filling`, TASK-92.41): a commit waiting for its upload
+    /// anyway (`LocalCell::start_close_for_upload`, TASK-92.41): a commit waiting for its upload
     /// closes it at once. 30 s: eight VMs writing 768 MiB each on one disk with their bucket took
     /// 10 s and more each, the interval closing the segments they filled at 10 s, their commits
     /// copying out a segment's worth each.
@@ -1048,24 +997,6 @@ pub async fn create_standalone_ephemeral(
     Ok((checkpoint, ring, holding))
 }
 
-/// cladefs: opens the ephemeral cell `recovering` recovered (doc-25, TASK-698.3), with
-/// `cell_options`: its keys, as its local checkpoint keeps them, unwrapped through the host's KMS
-/// as its fork's head would give them; for a forked ephemeral cell, its parent's state at its
-/// version recovered from `bucket`, its parent's, under them; for a standalone (parentless)
-/// ephemeral cell, zero bucket I/O and an empty lower layer. No uploader: nothing of it goes to a
-/// bucket. Its parent's extents are read through `cache`, the host's, if it has one. Its keys are
-/// held among the host's while what it returns with the cell is, so that the host's fetchers read
-/// what it inherits, and forgetting its tenant or cell drops them (TASK-698.7).
-pub async fn open_ephemeral<D: Dir>(
-    recovering: Recovering<D>,
-    cell_options: crate::Options,
-    bucket: Arc<RoutedBucket>,
-    runtime: &Runtime,
-    (cache, held): (Option<Arc<Cache>>, Option<Arc<HeldParts>>),
-) -> Result<(Arc<LocalCell<D>>, RingHold, Option<Forked>), Failure> {
-    open_ephemeral_cancellable(recovering, cell_options, bucket, runtime, (cache, held), None).await
-}
-
 /// Read-only durability metadata observed on a closed bucket-backed cell without starting a live
 /// uploader or taking the bucket head (board 16190, review 719 #4430).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1305,7 +1236,15 @@ pub async fn inspect_cancellable_on<D: Dir>(
     Err(bucket_cell::Error::Stale.into())
 }
 
-/// Like [`open_ephemeral`], stopping pre-open KMS/bucket waits with [`Failure::Cancelled`] if
+/// cladefs: opens the ephemeral cell `recovering` recovered (doc-25, TASK-698.3), with
+/// `cell_options`: its keys, as its local checkpoint keeps them, unwrapped through the host's KMS
+/// as its fork's head would give them; for a forked ephemeral cell, its parent's state at its
+/// version recovered from `bucket`, its parent's, under them; for a standalone (parentless)
+/// ephemeral cell, zero bucket I/O and an empty lower layer. No uploader: nothing of it goes to a
+/// bucket. Its parent's extents are read through `cache`, the host's, if it has one. Its keys are
+/// held among the host's while what it returns with the cell is, so that the host's fetchers read
+/// what it inherits, and forgetting its tenant or cell drops them (TASK-698.7).
+/// Stops pre-open KMS/bucket waits with [`Failure::Cancelled`] if
 /// `cancel` resolves before opening the local cell (board 14867).
 pub async fn open_ephemeral_cancellable<D: Dir>(
     recovering: Recovering<D>,
@@ -1692,21 +1631,8 @@ pub type Clock = Arc<dyn Fn(Duration) -> BoxFuture<'static, ()> + Send + Sync>;
 /// which polls it as a seed says (TASK-680).
 pub(crate) type Spawn = Arc<dyn Fn(BoxFuture<'static, ()>) + Send + Sync>;
 
-/// Runs `work` with `tokio::task::block_in_place` disabled in [`blocking`] on the current OS
-/// thread (used when entering a multi-thread `Handle` from a non-multi-thread thread, board 11691).
-pub fn without_block_in_place<T>(work: impl FnOnce() -> T) -> T {
-    host_fs::without_block_in_place(work)
-}
-
-/// Runs `work`, which blocks on the cell's disk, on the uploaders' runtime: on its thread, which
-/// hands its other tasks to another meanwhile; or as it is, on a thread no runtime runs, as the
-/// simulation's (`tokio::task::block_in_place` runs it so there). cladefs: the daemon's async
-/// paths' disk work too, a cell's making, opening and forking (TASK-685.3).
-pub fn blocking<T>(work: impl FnOnce() -> T) -> T {
-    // sync host_fs: shared synchronous blocking adapter for `Dir`/`Body` callers; async paths use
-    // `host_fs::blocking_async` / `host_fs::aio`.
-    host_fs::blocking(work)
-}
+// sync host_fs: synchronous Dir and Body callers use this adapter to yield the runtime worker.
+pub use host_fs::blocking;
 
 /// cladefs: a version of its cell a cell is at, and the segment its cell's head names
 /// it at (TASK-476): its forks fork the version, which its cell's head must name still.

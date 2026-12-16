@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::ops::Range;
-use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::fd::{AsRawFd, RawFd};
 // VM memory-backend wire descriptors operate on host memfds/sockets outside the simulation.
 use std::os::unix::fs::FileExt as _;
 use std::os::unix::net::UnixStream;
@@ -364,8 +364,7 @@ impl std::fmt::Display for FrameError {
     }
 }
 
-/// Sends `message` as a frame, with `fds` attached.
-pub fn send<M: Message>(stream: &UnixStream, message: &M, fds: &[RawFd]) -> Result<(), FrameError> {
+fn encode_frame<M: Message>(message: &M) -> Result<Vec<u8>, FrameError> {
     let body = serde_json::to_vec(message).map_err(FrameError::Message)?;
     if body.len() > M::MAX {
         return Err(FrameError::Size(body.len()));
@@ -374,7 +373,27 @@ pub fn send<M: Message>(stream: &UnixStream, message: &M, fds: &[RawFd]) -> Resu
     let mut frame = Vec::with_capacity(4 + body.len());
     frame.extend_from_slice(&header.to_le_bytes());
     frame.extend_from_slice(&body);
-    let sent = send_with_fds(stream, &frame, fds, 0).map_err(FrameError::Io)?;
+    Ok(frame)
+}
+
+fn read_frame<M: Message, E>(
+    header: [u8; 4],
+    read_all: impl FnOnce(&mut [u8]) -> Result<(), E>,
+    error: impl Fn(FrameError) -> E,
+) -> Result<M, E> {
+    let len = u32::from_le_bytes(header) as usize;
+    if len > M::MAX {
+        return Err(error(FrameError::Size(len)));
+    }
+    let mut body = vec![0u8; len];
+    read_all(&mut body)?;
+    serde_json::from_slice(&body).map_err(|err| error(FrameError::Message(err)))
+}
+
+/// Sends `message` as a frame, with `fds` attached.
+pub fn send<M: Message>(stream: &UnixStream, message: &M, fds: &[RawFd]) -> Result<(), FrameError> {
+    let frame = encode_frame(message)?;
+    let sent = crate::scm::send_memory(stream, &frame, fds, 0).map_err(FrameError::Io)?;
     // The descriptors went with the first bytes: the rest go as a stream's do.
     (&*stream).write_all(&frame[sent..]).map_err(FrameError::Io)
 }
@@ -390,17 +409,10 @@ pub fn send_nonblocking<M: Message>(
     fds: &[RawFd],
     mut on_step: impl FnMut(bool) -> Result<(), String>,
 ) -> Result<(), String> {
-    let body = serde_json::to_vec(message).map_err(|e| FrameError::Message(e).to_string())?;
-    if body.len() > M::MAX {
-        return Err(FrameError::Size(body.len()).to_string());
-    }
-    let header = body.len() as u32;
-    let mut frame = Vec::with_capacity(4 + body.len());
-    frame.extend_from_slice(&header.to_le_bytes());
-    frame.extend_from_slice(&body);
+    let frame = encode_frame(message).map_err(|err| err.to_string())?;
     let mut sent = loop {
         on_step(false)?;
-        match send_with_fds(stream, &frame, fds, libc::MSG_DONTWAIT) {
+        match crate::scm::send_memory(stream, &frame, fds, libc::MSG_DONTWAIT) {
             Ok(0) => return Err(FrameError::Gone.to_string()),
             Ok(n) => break n,
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -410,7 +422,7 @@ pub fn send_nonblocking<M: Message>(
     };
     while sent < frame.len() {
         on_step(false)?;
-        match send_with_fds(stream, &frame[sent..], &[], libc::MSG_DONTWAIT) {
+        match crate::scm::send_memory(stream, &frame[sent..], &[], libc::MSG_DONTWAIT) {
             Ok(0) => return Err(FrameError::Gone.to_string()),
             Ok(n) => sent += n,
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -424,18 +436,12 @@ pub fn send_nonblocking<M: Message>(
 /// Receives a frame: its message, and the descriptors attached to it.
 pub fn recv<M: Message>(stream: &UnixStream) -> Result<(M, Vec<File>), FrameError> {
     let mut header = [0u8; 4];
-    let (read, fds) = recv_with_fds(stream, &mut header, 0).map_err(FrameError::Io)?;
+    let (read, fds) = crate::scm::recv_memory(stream, &mut header, 0).map_err(FrameError::Io)?;
     if read == 0 {
         return Err(FrameError::Gone);
     }
     (&*stream).read_exact(&mut header[read..]).map_err(eof_gone)?;
-    let len = u32::from_le_bytes(header) as usize;
-    if len > M::MAX {
-        return Err(FrameError::Size(len));
-    }
-    let mut body = vec![0u8; len];
-    (&*stream).read_exact(&mut body).map_err(eof_gone)?;
-    let message = serde_json::from_slice(&body).map_err(FrameError::Message)?;
+    let message = read_frame(header, |body| (&*stream).read_exact(body).map_err(eof_gone), |e| e)?;
     Ok((message, fds))
 }
 
@@ -450,7 +456,7 @@ pub fn recv_nonblocking<M: Message>(
     let mut header = [0u8; 4];
     let (mut got, fds) = loop {
         on_step(false)?;
-        match recv_with_fds(stream, &mut header, libc::MSG_DONTWAIT) {
+        match crate::scm::recv_memory(stream, &mut header, libc::MSG_DONTWAIT) {
             Ok((0, _)) => return Err(FrameError::Gone.to_string()),
             Ok(res) => break res,
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -495,13 +501,7 @@ pub fn recv_nonblocking<M: Message>(
         got = header.len();
     }
     debug_assert_eq!(got, 4);
-    let len = u32::from_le_bytes(header) as usize;
-    if len > M::MAX {
-        return Err(FrameError::Size(len).to_string());
-    }
-    let mut body = vec![0u8; len];
-    read_all(&mut body)?;
-    let message = serde_json::from_slice(&body).map_err(|e| FrameError::Message(e).to_string())?;
+    let message = read_frame(header, read_all, |err| err.to_string())?;
     Ok((message, fds))
 }
 
@@ -512,117 +512,11 @@ fn eof_gone(err: std::io::Error) -> FrameError {
     }
 }
 
-/// `sendmsg` of `bytes` with `fds` attached: how many bytes went.
-fn send_with_fds(
-    stream: &UnixStream,
-    bytes: &[u8],
-    fds: &[RawFd],
-    extra_flags: libc::c_int,
-) -> std::io::Result<usize> {
-    assert!(fds.len() <= MAX_FDS, "{} descriptors in a frame", fds.len());
-    let mut iov =
-        libc::iovec { iov_base: bytes.as_ptr() as *mut libc::c_void, iov_len: bytes.len() };
-    // SAFETY: The size of the control message for the descriptors, computed by the C macro.
-    let space = unsafe { libc::CMSG_SPACE(std::mem::size_of_val(fds) as u32) } as usize;
-    let mut control = vec![0u8; space];
-    // SAFETY: A zeroed msghdr, filled in below with buffers that outlive the call.
-    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-    msg.msg_iov = &mut iov;
-    msg.msg_iovlen = 1;
-    if !fds.is_empty() {
-        msg.msg_control = control.as_mut_ptr().cast();
-        msg.msg_controllen = space as _;
-        // SAFETY: The control buffer holds one message of the descriptors' size, as computed.
-        unsafe {
-            let cmsg = libc::CMSG_FIRSTHDR(&msg);
-            (*cmsg).cmsg_level = libc::SOL_SOCKET;
-            (*cmsg).cmsg_type = libc::SCM_RIGHTS;
-            (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of_val(fds) as u32) as _;
-            std::ptr::copy_nonoverlapping(fds.as_ptr(), libc::CMSG_DATA(cmsg).cast(), fds.len());
-        }
-    }
-    // macOS has no MSG_NOSIGNAL: the socket's own option keeps a peer gone from raising SIGPIPE.
-    #[cfg(target_os = "macos")]
-    let flags = {
-        let on: libc::c_int = 1;
-        // SAFETY: Sets an option of the stream's socket from `on`, which outlives the call.
-        let set = unsafe {
-            libc::setsockopt(
-                stream.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_NOSIGPIPE,
-                (&raw const on).cast(),
-                size_of::<libc::c_int>() as libc::socklen_t,
-            )
-        };
-        if set < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        extra_flags
-    };
-    #[cfg(not(target_os = "macos"))]
-    let flags = libc::MSG_NOSIGNAL | extra_flags;
-    // SAFETY: Sends the message built above on the stream's socket.
-    let sent = unsafe { libc::sendmsg(stream.as_raw_fd(), &msg, flags) };
-    if sent < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(sent as usize)
-}
-
 /// Non-blocking `recvmsg(..., MSG_DONTWAIT)` into `buf`, returning bytes read and any attached
 /// `SCM_RIGHTS` descriptors for async `AsyncFd` readers.
 pub fn try_recv_with_fds(
     stream: &UnixStream,
     buf: &mut [u8],
 ) -> std::io::Result<(usize, Vec<File>)> {
-    recv_with_fds(stream, buf, libc::MSG_DONTWAIT)
-}
-
-/// `recvmsg` into `buf`: how many bytes came, and the descriptors attached, each this process's.
-fn recv_with_fds(
-    stream: &UnixStream,
-    buf: &mut [u8],
-    extra_flags: libc::c_int,
-) -> std::io::Result<(usize, Vec<File>)> {
-    let mut iov = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
-    // SAFETY: The size of a control message of MAX_FDS descriptors, computed by the C macro.
-    let space = unsafe { libc::CMSG_SPACE((MAX_FDS * size_of::<RawFd>()) as u32) } as usize;
-    let mut control = vec![0u8; space];
-    // SAFETY: A zeroed msghdr, filled in below with buffers that outlive the call.
-    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-    msg.msg_iov = &mut iov;
-    msg.msg_iovlen = 1;
-    msg.msg_control = control.as_mut_ptr().cast();
-    msg.msg_controllen = space as _;
-    // macOS has no MSG_CMSG_CLOEXEC: each descriptor is made to close on exec as it comes.
-    #[cfg(target_os = "macos")]
-    let flags = extra_flags;
-    #[cfg(not(target_os = "macos"))]
-    let flags = libc::MSG_CMSG_CLOEXEC | extra_flags;
-    // SAFETY: Receives into the buffers above; descriptors close on exec (below, on macOS).
-    let read = unsafe { libc::recvmsg(stream.as_raw_fd(), &mut msg, flags) };
-    if read < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let mut fds = Vec::new();
-    // SAFETY: Walks the control messages the kernel wrote, within their lengths.
-    unsafe {
-        let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
-        while !cmsg.is_null() {
-            if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
-                let data = libc::CMSG_DATA(cmsg).cast::<RawFd>();
-                let header = libc::CMSG_LEN(0) as usize;
-                let count = ((*cmsg).cmsg_len as usize - header) / size_of::<RawFd>();
-                for at in 0..count {
-                    let fd = data.add(at).read_unaligned();
-                    #[cfg(target_os = "macos")]
-                    libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-                    fds.push(File::from_raw_fd(fd));
-                }
-            }
-            cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
-        }
-    }
-    Ok((read as usize, fds))
+    crate::scm::recv_memory(stream, buf, libc::MSG_DONTWAIT)
 }

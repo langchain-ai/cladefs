@@ -5,8 +5,32 @@
 //! Pack discovery, retirement and reconciliation.
 
 use super::*;
+use std::sync::MutexGuard;
+
+/// All six catalog locks, declared in release order. Rust drops fields from first to last,
+/// so the index stays locked until every other guard has been released.
+struct CatalogGuards<'a> {
+    quarantined: MutexGuard<'a, ConflictQuarantine>,
+    pending: MutexGuard<'a, HashSet<Arc<str>>>,
+    replaced: MutexGuard<'a, ReplacedPacks>,
+    retired_packs: MutexGuard<'a, RetiredPacks>,
+    retired: MutexGuard<'a, Bounded<(Sha, Remote), RetireReason>>,
+    index: MutexGuard<'a, DigestIndex>,
+}
 
 impl Cas {
+    /// Only for operations that need the entire catalog for the same interval. Paths taking
+    /// a subset follow this order too, before uploads.progress and pending_alternate_lookup.
+    fn lock_catalog(&self) -> CatalogGuards<'_> {
+        let index = self.index.lock().unwrap();
+        let retired = self.retired.lock().unwrap();
+        let retired_packs = self.retired_packs.lock().unwrap();
+        let replaced = self.replaced_packs.lock().unwrap();
+        let pending = self.pending_reconcile_packs.lock().unwrap();
+        let quarantined = self.conflict_quarantined_packs.lock().unwrap();
+        CatalogGuards { index, retired, retired_packs, replaced, pending, quarantined }
+    }
+
     /// Whether the bounded in-memory digest index has evicted at least one entry (boards 15954,
     /// 15979). When false, incremental `Refresher` scans cover the entire bucket index.
     pub(super) fn index_has_evictions(&self) -> bool {
@@ -162,20 +186,17 @@ impl Cas {
     ) -> LearnOutcome {
         const LEARN_BATCH: usize = 512;
         if table.entries.is_empty() {
-            let index = self.index.lock().unwrap();
-            let _retired = self.retired.lock().unwrap();
-            let retired_packs = self.retired_packs.lock().unwrap();
-            let replaced_packs = self.replaced_packs.lock().unwrap();
-            let pending_reconcile = self.pending_reconcile_packs.lock().unwrap();
-            let quarantined = self.conflict_quarantined_packs.lock().unwrap();
+            let catalog = self.lock_catalog();
+            let CatalogGuards { index, retired_packs, replaced, pending, quarantined, .. } =
+                &catalog;
             if quarantined.keys.contains_key(pack_key.as_ref()) {
                 return LearnOutcome::Conflict;
             }
-            if retired_packs.peek(pack_key).is_some() || pending_reconcile.contains(pack_key) {
+            if retired_packs.peek(pack_key).is_some() || pending.contains(pack_key) {
                 return LearnOutcome::Applied;
             }
-            if replaced_packs.differs_from_exact(pack_key.as_ref(), &table)
-                || replaced_packs.is_reject_all(pack_key.as_ref())
+            if replaced.differs_from_exact(pack_key.as_ref(), &table)
+                || replaced.is_reject_all(pack_key.as_ref())
                 || index.pack_table_conflicts_locked(pack_key.as_ref(), fp, &table)
                 || self.uploads.has_waiting_mismatch(pack_key.as_ref(), &table.entries)
             {
@@ -188,22 +209,19 @@ impl Cas {
         let mut start_pack_gen: Option<u64> = None;
         for chunk in table.entries.chunks(LEARN_BATCH) {
             {
-                let mut index = self.index.lock().unwrap();
-                let retired = self.retired.lock().unwrap();
-                let retired_packs = self.retired_packs.lock().unwrap();
-                let replaced_packs = self.replaced_packs.lock().unwrap();
-                let pending_reconcile = self.pending_reconcile_packs.lock().unwrap();
-                let quarantined = self.conflict_quarantined_packs.lock().unwrap();
+                let mut catalog = self.lock_catalog();
+                let CatalogGuards { index, retired, retired_packs, replaced, pending, quarantined } =
+                    &mut catalog;
                 if quarantined.keys.contains_key(pack_key.as_ref()) {
                     return LearnOutcome::Conflict;
                 }
-                if retired_packs.peek(pack_key).is_some() || pending_reconcile.contains(pack_key) {
+                if retired_packs.peek(pack_key).is_some() || pending.contains(pack_key) {
                     return LearnOutcome::Applied;
                 }
                 match start_pack_gen {
                     None => {
-                        if replaced_packs.differs_from_exact(pack_key.as_ref(), &table)
-                            || replaced_packs.is_reject_all(pack_key.as_ref())
+                        if replaced.differs_from_exact(pack_key.as_ref(), &table)
+                            || replaced.is_reject_all(pack_key.as_ref())
                             || index.pack_table_conflicts_locked(pack_key.as_ref(), fp, &table)
                             || self.uploads.has_waiting_mismatch(pack_key.as_ref(), &table.entries)
                         {
@@ -222,14 +240,14 @@ impl Cas {
                 for &(sha, stored) in chunk {
                     let remote = Remote { key: Arc::clone(pack_key), stored };
                     if retired.peek(&(sha, remote.clone())).is_some()
-                        || replaced_packs.rejects(sha, &remote)
+                        || replaced.rejects(sha, &remote)
                     {
                         continue;
                     }
                     let mut accepted = false;
                     index.update(sha, |entry| {
                         if entry.is_retired_coord(&remote)
-                            || !entry.sized(remote.stored.raw_len, &retired_packs)
+                            || !entry.sized(remote.stored.raw_len, retired_packs)
                         {
                             return;
                         }
@@ -300,12 +318,9 @@ impl Cas {
     ) -> bool {
         let mut discovered: Vec<(Digest, Remote)> = Vec::new();
         let reject_all = {
-            let mut index = self.index.lock().unwrap();
-            let mut retired = self.retired.lock().unwrap();
-            let mut retired_packs = self.retired_packs.lock().unwrap();
-            let mut replaced = self.replaced_packs.lock().unwrap();
-            let mut pending = self.pending_reconcile_packs.lock().unwrap();
-            let mut quarantined = self.conflict_quarantined_packs.lock().unwrap();
+            let mut catalog = self.lock_catalog();
+            let CatalogGuards { index, retired, retired_packs, replaced, pending, quarantined } =
+                &mut catalog;
             if quarantined.keys.contains_key(pack_key.as_ref())
                 || quarantined.pack_gen(pack_key.as_ref()) > seen_gen
             {
@@ -326,27 +341,17 @@ impl Cas {
                         pack_key,
                         table,
                         true,
-                        &mut index,
-                        &mut retired,
-                        &mut retired_packs,
-                        &mut replaced,
-                        &mut pending,
-                        &mut quarantined,
+                        &mut catalog,
                         &mut discovered,
                         &mut stripped,
                     )
                     .0;
                 self.mark_pending_alternate_lookup(stripped);
-                drop((quarantined, pending, replaced, retired_packs, retired, index));
+                drop(catalog);
                 !exact
             } else if replaced_reject_all {
                 pending.remove(pack_key.as_ref());
-                Self::clear_replaced_retirements_locked(
-                    pack_key,
-                    &table.entries,
-                    &mut index,
-                    &mut retired,
-                );
+                Self::clear_replaced_retirements_locked(pack_key, &table.entries, index, retired);
                 // Advance this pack's fence epoch so delayed 404/corrupt GETs from before this
                 // live reconciliation cannot retire the restored pack (review 678 #4261).
                 quarantined.bump_pack(pack_key);
@@ -365,7 +370,7 @@ impl Cas {
                     let mut accepted = false;
                     index.update(sha, |entry| {
                         if entry.is_retired_corrupt(&remote)
-                            || !entry.sized(stored.raw_len, &retired_packs)
+                            || !entry.sized(stored.raw_len, retired_packs)
                         {
                             return;
                         }
@@ -707,12 +712,8 @@ impl Cas {
         let mut discovered: Vec<(Digest, Remote)> = Vec::new();
         let mut stripped: Vec<Digest> = Vec::new();
         let (installed_exact, installed_gen) = {
-            let mut index = self.index.lock().unwrap();
-            let mut retired = self.retired.lock().unwrap();
-            let mut retired_packs = self.retired_packs.lock().unwrap();
-            let mut replaced = self.replaced_packs.lock().unwrap();
-            let mut pending = self.pending_reconcile_packs.lock().unwrap();
-            let mut quarantined = self.conflict_quarantined_packs.lock().unwrap();
+            let mut catalog = self.lock_catalog();
+            let CatalogGuards { retired_packs, pending, quarantined, .. } = &mut catalog;
             if live_pack_verified {
                 if quarantined.pack_gen(pack_key.as_ref()) > seen_gen
                     || quarantined
@@ -737,12 +738,7 @@ impl Cas {
                 pack_key,
                 replacement,
                 live_pack_verified,
-                &mut index,
-                &mut retired,
-                &mut retired_packs,
-                &mut replaced,
-                &mut pending,
-                &mut quarantined,
+                &mut catalog,
                 &mut discovered,
                 &mut stripped,
             );
@@ -767,21 +763,17 @@ impl Cas {
         Some(installed_gen)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn apply_replacement_locked(
+    fn apply_replacement_locked(
         &self,
         pack_key: &Arc<str>,
         replacement: &format::Table,
         live_pack_verified: bool,
-        index: &mut DigestIndex,
-        retired: &mut Bounded<(Sha, Remote), RetireReason>,
-        retired_packs: &mut RetiredPacks,
-        replaced: &mut ReplacedPacks,
-        pending: &mut HashSet<Arc<str>>,
-        quarantined: &mut ConflictQuarantine,
+        catalog: &mut CatalogGuards<'_>,
         discovered: &mut Vec<(Digest, Remote)>,
         stripped: &mut Vec<Digest>,
     ) -> (bool, u64) {
+        let CatalogGuards { index, retired, retired_packs, replaced, pending, quarantined } =
+            catalog;
         let installed_exact = replaced.insert(Arc::clone(pack_key), replacement);
         if live_pack_verified {
             retired_packs.remove(pack_key);
@@ -1047,20 +1039,11 @@ impl Cas {
         manifested: bool,
     ) -> ConfirmUpload {
         let confirmed_gen = {
-            let mut index = self.index.lock().unwrap();
-            let mut retired = self.retired.lock().unwrap();
-            let mut retired_packs = self.retired_packs.lock().unwrap();
-            let replaced = self.replaced_packs.lock().unwrap();
-            let pending_reconcile = self.pending_reconcile_packs.lock().unwrap();
-            let mut quarantined = self.conflict_quarantined_packs.lock().unwrap();
-            let status = Self::upload_fence_status(
-                &replaced,
-                &pending_reconcile,
-                &quarantined,
-                pack_key,
-                entries,
-                fence,
-            );
+            let mut catalog = self.lock_catalog();
+            let CatalogGuards { index, retired, retired_packs, replaced, pending, quarantined } =
+                &mut catalog;
+            let status =
+                Self::upload_fence_status(replaced, pending, quarantined, pack_key, entries, fence);
             if !matches!(status, ConfirmUpload::Confirmed(_)) {
                 return status;
             }
@@ -1236,17 +1219,14 @@ impl Cas {
     ) -> ConfirmOutcome {
         let digest = Digest { sha, size: remote.stored.raw_len };
         let outcome = {
-            let mut index = self.index.lock().unwrap();
-            let mut retired = self.retired.lock().unwrap();
-            let retired_packs = self.retired_packs.lock().unwrap();
-            let replaced = self.replaced_packs.lock().unwrap();
-            let pending_reconcile = self.pending_reconcile_packs.lock().unwrap();
-            let mut quarantined = self.conflict_quarantined_packs.lock().unwrap();
+            let mut catalog = self.lock_catalog();
+            let CatalogGuards { index, retired, retired_packs, replaced, pending, quarantined } =
+                &mut catalog;
             if quarantined.keys.contains_key(remote.key.as_ref())
                 || quarantined.pack_gen(remote.key.as_ref()) > seen_gen
                 || quarantined.coord_gen(sha, &remote) > seen_gen
                 || retired_packs.peek(&remote.key).is_some()
-                || pending_reconcile.contains(&remote.key)
+                || pending.contains(&remote.key)
             {
                 ConfirmOutcome { confirmed: false, verified_direct: false }
             } else if replaced.rejects(sha, &remote) {
@@ -1306,12 +1286,9 @@ impl Cas {
     ) -> bool {
         bucket_cell::buggify::probe("cas_retire_pack");
         {
-            let mut index = self.index.lock().unwrap();
-            let mut retired = self.retired.lock().unwrap();
-            let mut retired_packs = self.retired_packs.lock().unwrap();
-            let mut replaced_packs = self.replaced_packs.lock().unwrap();
-            let mut pending = self.pending_reconcile_packs.lock().unwrap();
-            let mut quarantined = self.conflict_quarantined_packs.lock().unwrap();
+            let mut catalog = self.lock_catalog();
+            let CatalogGuards { index, retired, retired_packs, replaced, pending, quarantined } =
+                &mut catalog;
             if quarantined.keys.contains_key(pack_key.as_ref())
                 || quarantined.pack_gen(pack_key.as_ref()) > seen_gen
             {
@@ -1347,7 +1324,7 @@ impl Cas {
                 retired.insert((*sha, remote.clone()), RetireReason::Replaced);
             }
             retired_packs.insert(Arc::clone(pack_key), RetiredPack::NOT_FOUND);
-            replaced_packs.remove(pack_key);
+            replaced.remove(pack_key);
             pending.remove(pack_key.as_ref());
             quarantined.bump_pack(pack_key);
             self.uploads.retire_pack(pack_key);

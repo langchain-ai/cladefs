@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::backend::{self, Platform};
+use crate::backend;
 use crate::devices::bus::Bus;
 use crate::devices::serial::{self, IrqLine};
 use crate::error::{Error, Result};
@@ -47,8 +47,7 @@ pub struct MachineConfig {
     /// RAM ([`Machine::memory_layout`]).
     pub mem_size: usize,
     /// How many vCPUs, from 1 to [`MAX_VCPUS`](MachineConfig::MAX_VCPUS).
-    /// Each runs on a host thread of its own. A bare machine
-    /// ([`Machine::new`]) has exactly one.
+    /// Each runs on a host thread of its own.
     pub vcpus: u32,
     /// The guest's network (board machines): a virtio-net card whose other end is a userspace
     /// network stack in this process, its connections made from the host where the policy allows
@@ -131,8 +130,7 @@ pub struct LinuxBoot {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ExitReason {
-    /// The guest executed `hlt` (bare machines only: on a board machine `hlt`
-    /// waits for an interrupt).
+    /// A halt exit. On the arm64 board the vCPU waits in the hypervisor.
     Halt,
     /// The guest powered the machine off (PSCI SYSTEM_OFF).
     Poweroff,
@@ -146,12 +144,11 @@ pub enum ExitReason {
     TimedOut,
     /// The guest triple-faulted.
     Shutdown,
-    /// The guest accessed an I/O port that has no device (bare machines only).
+    /// The guest accessed an I/O port that has no device.
     ///
     /// For reads, calling [`Machine::run`] again resumes the guest with zeroes.
     UnhandledIo { port: u16, size: u8, write: bool },
-    /// The guest accessed a physical address that is neither RAM nor a device
-    /// (bare machines only).
+    /// The guest accessed a physical address that is neither RAM nor a device.
     UnhandledMmio { addr: u64, size: u8, write: bool },
     /// The hypervisor could not run the vCPU (bad CPU state).
     FailEntry { reason: u64 },
@@ -163,9 +160,7 @@ pub enum ExitReason {
 
 /// A virtual machine.
 ///
-/// Two kinds: [`Machine::new`] makes a bare machine (one vCPU, no interrupt
-/// controller, only a UART, every other access reported to the caller) for
-/// instruction-level tests; [`Machine::boot_linux`] makes the arm64 board with
+/// [`Machine::boot_linux`] makes the arm64 board with
 /// [`MachineConfig::vcpus`] vCPUs that boots a Linux kernel and behaves like
 /// hardware (unclaimed addresses read as all ones).
 ///
@@ -178,7 +173,6 @@ pub struct Machine {
     devices: Quiescence,
     /// The hypervisor VM and what runs it.
     live: Live,
-    platform: Platform,
     mem_size: usize,
     cpu_fingerprint: String,
     vcpu_count: u32,
@@ -360,17 +354,6 @@ impl MachineVcpu {
             }
         }
     }
-}
-
-/// Refuses nested virtualization to a bare machine.
-fn no_nested(config: &MachineConfig, what: &str) -> Result<()> {
-    if config.nested_virtualization {
-        return Err(Error::InvalidConfig(format!(
-            "{what} has no nested virtualization, which board machines alone get; \
-             nested_virtualization must be false"
-        )));
-    }
-    Ok(())
 }
 
 fn check_mem_size(mem_size: usize) -> Result<()> {
@@ -661,61 +644,29 @@ enum SnapshotAfter<'a, T> {
 }
 
 impl Machine {
-    /// Creates a bare VM with zeroed RAM and one vCPU. `config.vcpus` must be 1: a bare machine
-    /// has no interrupt controller to start a second vCPU with.
-    pub fn new(config: MachineConfig) -> Result<Self> {
-        check_mem_size(config.mem_size)?;
-        no_nested(&config, "a bare machine")?;
-        if config.network.is_some() {
-            return Err(Error::InvalidConfig(
-                "a bare machine has no network card; network must be None".into(),
-            ));
-        }
-        if !config.extent_stores.is_empty() {
-            return Err(Error::InvalidConfig(
-                "a bare machine has no PCI bus; extent_stores must be empty".into(),
-            ));
-        }
-        if config.vcpus != 1 {
-            return Err(Error::InvalidConfig(format!(
-                "a bare machine has exactly one vCPU, got vcpus = {}",
-                config.vcpus
-            )));
-        }
-        let (vm, vcpus) =
-            backend::Vm::new(config.mem_size, Platform::Bare, 1, backend::Ram::Anonymous)?;
-        let output = serial::output(config.serial_capture_limit);
-        let bus = Bus::bare(serial::new(IrqLine::None, output.clone()));
-        let stop = Arc::<StopShared>::default();
-        Self::assemble(vm, vcpus, bus, Platform::Bare, config.mem_size, stop, output)
-    }
-
     /// The machine from its parts, with its vCPU threads started, stopped through `stop`.
     fn assemble(
         vm: backend::Vm,
         vcpus: Vec<backend::Vcpu>,
         bus: Bus,
-        platform: Platform,
         mem_size: usize,
         stop: Arc<StopShared>,
         serial: serial::SharedOutput,
     ) -> Result<Self> {
         let exits: Vec<Arc<ExitCounters>> = vcpus.iter().map(|_| Arc::default()).collect();
         let live = Live::spawn(vm, vcpus, bus, &stop, &exits)?;
-        Ok(Self::from_live(live, platform, mem_size, stop, exits, serial))
+        Ok(Self::from_live(live, mem_size, stop, exits, serial))
     }
 
     /// The machine around `live`.
     fn from_live(
         live: Live,
-        platform: Platform,
         mem_size: usize,
         stop: Arc<StopShared>,
         exits: Vec<Arc<ExitCounters>>,
         serial: serial::SharedOutput,
     ) -> Self {
         Self {
-            platform,
             mem_size,
             devices: Quiescence::Active,
             cpu_fingerprint: live.vm.cpu_fingerprint().to_owned(),
@@ -783,7 +734,6 @@ impl Machine {
         };
         let (vm, mut vcpus) = backend::Vm::with_el2(
             config.mem_size,
-            Platform::Board,
             config.vcpus,
             ram,
             config.nested_virtualization,
@@ -841,10 +791,9 @@ impl Machine {
         }
         let pci = Arc::new(crate::devices::Pci::new(devices, vm.guest_memory(), &vm, bars)?);
         let output = serial::output(config.serial_capture_limit);
-        let uart = IrqLine::Spi(vm.shared().clone(), layout::UART_SPI);
+        let uart = IrqLine(vm.shared().clone(), layout::UART_SPI);
         let bus = Bus::board(serial::new(uart, output.clone()), pci.clone());
-        let mut machine =
-            Self::assemble(vm, vcpus, bus, Platform::Board, config.mem_size, stop, output)?;
+        let mut machine = Self::assemble(vm, vcpus, bus, config.mem_size, stop, output)?;
         machine.live.pci = Some(pci);
         machine.balloon = balloon;
         machine.network = network;
@@ -859,7 +808,7 @@ impl Machine {
         Ok(machine)
     }
 
-    /// [`snapshot`](Machine::snapshot), as `options` say: its RAM in a file of its own, for a
+    /// Saves the stopped machine as `options` specify, including separate RAM files for
     /// live migration, with the caller's data. The arm64 board, its balloon, disks (their files
     /// are the host's: a restore opens them again) and extent store devices with it, not one with
     /// a network or nested virtualization.
@@ -912,29 +861,7 @@ impl Machine {
         )
     }
 
-    /// [`snapshot_with`](Machine::snapshot_with), and `ram`, given the guest's RAM's host memory
-    /// and size while holding `GuestRam`'s read lock (no `Backing::None` holes permitted and no
-    /// concurrent remaps until `ram` returns; review 367 #2165). Follows the same anchored staging
-    /// and publication rules as [`snapshot_quiesced`](Machine::snapshot_quiesced): single-file
-    /// modes atomically replace `path` after `ram` succeeds; `SnapshotRam::File` refuses aliased
-    /// or pre-existing targets and publishes exclusively via `linkat` with rollback. Callers that
-    /// remap RAM or wait for a memory backend persist should use
-    /// [`snapshot_quiesced`](Machine::snapshot_quiesced) instead.
-    pub fn snapshot_with_ram<T>(
-        &mut self,
-        path: impl AsRef<std::path::Path>,
-        options: &SnapshotOptions<'_>,
-        ram: impl FnOnce(std::ptr::NonNull<u8>, usize) -> std::result::Result<T, String>,
-    ) -> Result<T> {
-        self.snapshot_with_locked_ram(
-            path,
-            options,
-            || (),
-            |locked, ()| ram(locked.host(), locked.size()),
-        )
-    }
-
-    /// Like [`snapshot_with_ram`](Machine::snapshot_with_ram), passing a [`LockedRam`](crate::LockedRam)
+    /// Like [`Self::snapshot_quiesced`], passing a [`LockedRam`](crate::LockedRam)
     /// proof token so callers can inspect private page runs and raw RAM bytes under the exact same
     /// RAM lock that staged any `SnapshotRam::File` RAM image without recursively re-acquiring
     /// `GuestRam`'s lock (review 370 #2191/#2192). `before_lock` runs after devices are quiesced
@@ -1016,11 +943,6 @@ impl Machine {
         options: &SnapshotOptions<'_>,
         after: SnapshotAfter<'_, T>,
     ) -> Result<T> {
-        if self.platform != Platform::Board {
-            return Err(Error::Snapshot(
-                "only board machines (Machine::boot_linux) can be snapshotted".into(),
-            ));
-        }
         if self.nested {
             return Err(Error::Snapshot(
                 "a machine with nested virtualization is not snapshotted yet: its EL2 state is \
@@ -1206,20 +1128,6 @@ impl Machine {
         taken
     }
 
-    /// Writes the machine's state to a snapshot file at `path`, between
-    /// runs (the `&mut` guarantees no [`Run`] is in progress: every vCPU is
-    /// stopped). [`Snapshot::open`](crate::Snapshot::open) then reads it,
-    /// and [`Machine::restore`] makes machines from it. The machine itself
-    /// is not changed and can run on. See [`snapshot_with`](Machine::snapshot_with)
-    /// for what it takes.
-    ///
-    /// Commands the guest agent runs at the time keep running in every
-    /// clone, orphaned (no clone's client knows them); take snapshots of an
-    /// idle guest.
-    pub fn snapshot(&mut self, path: impl AsRef<std::path::Path>) -> Result<()> {
-        self.snapshot_with(path, &SnapshotOptions::default())
-    }
-
     /// Has the machine's extent store devices let go of their cells, between runs: a live
     /// migration's hand-over of them to another host (cladefs's `HandOverCell`), the VM process
     /// and the guest's memory kept. Its devices serve the guest nothing until
@@ -1288,45 +1196,7 @@ impl Machine {
     /// before the snapshot are reset, and the guest agent reseeds the guest's RNG with host
     /// entropy before running anything ([`agent`](crate::agent)); the guest's virtual counter
     /// goes on from where it was, so no time passes for it while it was in the file.
-    pub fn restore(snapshot: &crate::Snapshot, config: MachineConfig) -> Result<Self> {
-        Self::restore_with(snapshot, config, None, false)
-    }
-
-    /// Like [`Machine::restore`], parking the virtio device thread BEFORE restoring queues so a
-    /// machine restored suspended (`resume: false`) never mutates guest RAM or runs device workers
-    /// until resumed (review 550 #3560).
-    pub fn restore_paused(snapshot: &crate::Snapshot, config: MachineConfig) -> Result<Self> {
-        Self::restore_with(snapshot, config, None, true)
-    }
-
-    /// [`restore`](Machine::restore), its RAM `ram`, which holds the snapshot's RAM already and
-    /// which its caller keeps as the machine runs (a memory cell's window, cladefs's
-    /// `MemoryCell::window_in_ram`), rather than a mapping of the snapshot's: of the snapshot's
-    /// RAM's size. A snapshot whose RAM its caller kept ([`SnapshotRam::Kept`]) is opened
-    /// without it ([`Snapshot::open_without_ram`]).
-    ///
-    /// [`SnapshotRam::Kept`]: crate::SnapshotRam::Kept
-    /// [`Snapshot::open_without_ram`]: crate::Snapshot::open_without_ram
-    pub fn restore_onto(
-        snapshot: &crate::Snapshot,
-        config: MachineConfig,
-        ram: Arc<crate::GuestRam>,
-    ) -> Result<Self> {
-        Self::restore_with(snapshot, config, Some(ram), false)
-    }
-
-    /// Like [`Machine::restore_onto`], parking the virtio device thread BEFORE restoring queues so
-    /// a machine restored suspended (`resume: false`) never mutates guest RAM or runs device
-    /// workers until resumed (review 550 #3560).
-    pub fn restore_onto_paused(
-        snapshot: &crate::Snapshot,
-        config: MachineConfig,
-        ram: Arc<crate::GuestRam>,
-    ) -> Result<Self> {
-        Self::restore_with(snapshot, config, Some(ram), true)
-    }
-
-    /// [`restore`](Machine::restore), onto `ram` if given ([`restore_onto`](Machine::restore_onto)).
+    /// If supplied, `ram` already holds the snapshot's RAM and stays with the machine.
     /// When `start_paused`, park devices before restoring any queue.
     pub fn restore_with(
         snapshot: &crate::Snapshot,
@@ -1354,7 +1224,7 @@ impl Machine {
                 backend::Ram::Snapshot { file: snapshot.file()?, offsets: snapshot.ram_offsets() }
             }
         };
-        let (vm, vcpus) = backend::Vm::new(config.mem_size, Platform::Board, config.vcpus, ram)?;
+        let (vm, vcpus) = backend::Vm::new(config.mem_size, config.vcpus, ram)?;
         snapshot.check_cpu(vm.cpu_fingerprint())?;
         let mut d = snapshot.state();
         let vm_state = backend::VmState::decode(&mut d)?;
@@ -1393,7 +1263,7 @@ impl Machine {
         }
         let pci = Arc::new(crate::devices::Pci::new(devices, vm.guest_memory(), &vm, bars)?);
         let output = serial::output(config.serial_capture_limit);
-        let uart = IrqLine::Spi(vm.shared().clone(), layout::UART_SPI);
+        let uart = IrqLine(vm.shared().clone(), layout::UART_SPI);
         let serial = serial::restore(&mut d, uart, output.clone())?;
         let bus = Bus::board(serial, pci.clone());
         bus.rtc().restore(&mut d)?;
@@ -1431,8 +1301,7 @@ impl Machine {
         d.end()?;
         live.resend_interrupts();
 
-        let mut machine =
-            Self::from_live(live, Platform::Board, config.mem_size, stop, exits, output);
+        let mut machine = Self::from_live(live, config.mem_size, stop, exits, output);
         if start_paused {
             machine.devices = Quiescence::Paused;
         }
@@ -1472,35 +1341,6 @@ impl Machine {
         self.live.vm.memory_layout()
     }
 
-    /// Runs `f` with the guest RAM's host pointer and size while holding `GuestRam`'s read lock
-    /// (refusing if any `Backing::None` hole is mapped), so callers cannot dereference revoked
-    /// pages across a concurrent remap (review 367 #2165).
-    pub fn with_ram_host<T>(&self, f: impl FnOnce(std::ptr::NonNull<u8>, usize) -> T) -> Result<T> {
-        self.live.vm.guest_memory().with_raw_host(f)
-    }
-
-    /// Copies `bytes` into guest RAM at guest physical address `addr`.
-    pub fn load(&mut self, addr: u64, bytes: &[u8]) -> Result<()> {
-        self.live.vm.write_memory(addr, bytes)
-    }
-
-    /// Reads `len` bytes of guest RAM starting at guest physical address
-    /// `addr`.
-    pub fn read_memory(&self, addr: u64, len: usize) -> Result<Vec<u8>> {
-        let mut buf = vec![0; len];
-        self.live.vm.read_memory(addr, &mut buf)?;
-        Ok(buf)
-    }
-
-    /// Points vCPU 0 at `addr`, at EL1 with its MMU off and interrupts masked, as a kernel's
-    /// entry is.
-    pub fn set_entry(&mut self, addr: u64) -> Result<()> {
-        let cpu = crate::arch::aarch64::boot::BootCpu { pc: addr, x: [0; 4] };
-        // On its own thread, which created it.
-        let job = Box::new(move |v: &mut MachineVcpu| v.vcpu.set_boot_cpu(&cpu));
-        self.live.vcpus.on(0, job)
-    }
-
     fn output(&self) -> std::sync::MutexGuard<'_, serial::Output> {
         self.serial.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -1509,11 +1349,6 @@ impl Machine {
     /// port, at most [`MachineConfig::serial_capture_limit`] of them.
     pub fn serial_output(&self) -> Vec<u8> {
         self.output().recent().to_vec()
-    }
-
-    /// Takes and clears the captured serial output.
-    pub fn take_serial_output(&mut self) -> Vec<u8> {
-        self.output().take()
     }
 
     /// Also copies the guest's serial output to `console` as it is written
@@ -1566,8 +1401,7 @@ impl Machine {
     }
 
     /// Runs every vCPU until the guest powers off, resets, triple-faults,
-    /// or (on a bare machine) halts or makes an access no device handles, or
-    /// a [`StopHandle`] stops it. Whichever vCPU ends the run, every vCPU
+    /// or a [`StopHandle`] stops it. Whichever vCPU ends the run, every vCPU
     /// stops before `run` returns, and the machine keeps its state: `run`
     /// again resumes them all. An error on any vCPU ends the run the same
     /// way and is returned. Blocks the calling thread while the guest runs.
@@ -1608,7 +1442,7 @@ impl Machine {
 
     /// Parks the virtio device thread while the machine is suspended so host network/vsock
     /// wakeups cannot complete RX descriptors or mutate guest RAM until [`Machine::resume_devices`]
-    /// or [`Machine::start_run`] (review 541 #3507). Idempotent.
+    /// or [`Machine::run`] (review 541 #3507). Idempotent.
     pub fn pause_devices(&mut self) {
         if self.is_paused() {
             return;
@@ -1630,15 +1464,7 @@ impl Machine {
         Ok(())
     }
 
-    /// Starts a run like [`run`](Machine::run) (or, with a `timeout`,
-    /// [`run_for`](Machine::run_for)) and returns without waiting for it:
-    /// the vCPUs run while the caller does something else, and
-    /// [`Run::wait_for`] waits for the outcome in steps without disturbing
-    /// them, e.g. to handle signals or other events between waits.
-    ///
-    /// The timeout is enforced while someone waits on the run; a run left
-    /// unwaited past its timeout ends at the next wait.
-    pub fn start_run(&mut self, timeout: Option<Duration>) -> Run<'_> {
+    fn start_run(&mut self, timeout: Option<Duration>) -> Run<'_> {
         if let Err(err) = self.resume_devices() {
             return Run { machine: self, ready: Some(Err(err)) };
         }
@@ -1654,65 +1480,19 @@ impl Machine {
 /// to stop, so once the `Run` is gone the machine is between runs, whatever
 /// happened.
 #[must_use = "dropping a Run stops it"]
-pub struct Run<'m> {
+struct Run<'m> {
     machine: &'m mut Machine,
     /// The outcome of a run that ended before any vCPU entered the guest.
     ready: Option<Result<ExitReason>>,
 }
 
-/// What [`Run::wait_for`] found.
-#[must_use]
-pub enum Waited<'m> {
-    /// The run ended, with every vCPU stopped: what
-    /// [`Machine::run`] would have returned.
-    Ended(Result<ExitReason>),
-    /// The run goes on, its vCPUs undisturbed.
-    Running(Run<'m>),
-}
-
-impl std::fmt::Debug for Waited<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Ended(outcome) => f.debug_tuple("Ended").field(outcome).finish(),
-            Self::Running(_) => f.write_str("Running"),
-        }
-    }
-}
-
-impl<'m> Run<'m> {
-    /// Waits up to `timeout` for the run to end.
-    pub fn wait_for(mut self, timeout: Duration) -> Waited<'m> {
-        if let Some(outcome) = self.ready.take() {
-            return Waited::Ended(self.ended(outcome));
-        }
-        match self.machine.live.vcpus.wait(Some(Instant::now() + timeout)) {
-            Some(outcome) => Waited::Ended(self.ended(outcome)),
-            None => Waited::Running(self),
-        }
-    }
-
+impl Run<'_> {
     /// Waits for the run to end.
-    pub fn wait(mut self) -> Result<ExitReason> {
+    fn wait(mut self) -> Result<ExitReason> {
         match self.ready.take() {
             Some(outcome) => self.ended(outcome),
             None => self.finish(),
         }
-    }
-
-    /// Ends the run now and returns its outcome: [`ExitReason::Stopped`],
-    /// unless it had already ended another way. Unlike a [`StopHandle`]'s
-    /// request, it leaves nothing behind for the next run.
-    pub fn stop(mut self) -> Result<ExitReason> {
-        if let Some(outcome) = self.ready.take() {
-            return self.ended(outcome);
-        }
-        self.machine.live.vcpus.stop();
-        self.finish()
-    }
-
-    /// The machine's exit counts so far ([`Machine::exit_counts`]).
-    pub fn exit_counts(&self) -> ExitCounts {
-        self.machine.exit_counts()
     }
 
     fn finish(&mut self) -> Result<ExitReason> {
@@ -1722,7 +1502,7 @@ impl<'m> Run<'m> {
     }
 
     /// Every outcome of a run passes through here, however the run ended
-    /// (waited, stopped, dropped; `run` and `run_for` are a `Run` too), so
+    /// (waited or dropped; `run` and `run_for` are a `Run` too), so
     /// what follows a run's end (the vsock's "guest stopped") cannot be
     /// skipped by one way of ending it.
     fn ended(&self, outcome: Result<ExitReason>) -> Result<ExitReason> {
@@ -1758,7 +1538,7 @@ const _: () = {
 impl std::fmt::Debug for Machine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Machine")
-            .field("platform", &self.platform)
+            .field("platform", &format_args!("Board"))
             .field("mem_size", &self.mem_size)
             .field("vcpus", &self.vcpu_count)
             .field("serial_bytes", &self.output().len())

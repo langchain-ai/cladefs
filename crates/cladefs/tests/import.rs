@@ -167,7 +167,7 @@ fn cladefsctl_and_daemon_import_disk_cells() {
         .unwrap();
     let disk_client = cladefs::DaemonConnection::connect(&daemon.vms)
         .unwrap()
-        .open_disk(forked_id.to_string(), 32 << 20)
+        .open(forked_id.to_string(), 32 << 20)
         .unwrap();
     assert_eq!(
         disk_client.info().unwrap().capacity,
@@ -182,7 +182,7 @@ fn cladefsctl_and_daemon_import_disk_cells() {
     let created_disk: cladefs::CellId = disk_out.trim().parse().unwrap();
     let disk_client = cladefs::DaemonConnection::connect(&daemon.vms)
         .unwrap()
-        .open_disk(created_disk.to_string(), 16 << 20)
+        .open(created_disk.to_string(), 16 << 20)
         .unwrap();
     assert_eq!(disk_client.info().unwrap().capacity, 16 << 20);
     drop(disk_client);

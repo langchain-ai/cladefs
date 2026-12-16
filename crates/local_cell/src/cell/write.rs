@@ -70,7 +70,7 @@ impl<D: Dir> LocalCell<D> {
     /// cladefs: begins a write as [`LocalCell::begin_write`] does, or, while a commit, a closing
     /// between commits, or an overlapping in-flight `Packing::Own` write holds writes back,
     /// returns `None` at once: what `begin_write` awaits the end of
-    /// ([`LocalCell::wait_until_writes_resume`]), holding no thread, as the writes in progress
+    /// (`wait_until_write_ready`), holding no thread, as the writes in progress
     /// that the commit waits for may need the thread to end (board 820, 2944; review 353 #2076).
     pub fn try_begin_write(
         &self,
@@ -92,12 +92,6 @@ impl<D: Dir> LocalCell<D> {
             return Ok(None);
         }
         self.begin_write_locked(state, extent, offset, len).map(Some)
-    }
-
-    /// cladefs: awaits, holding no thread, the time no commit, nor closing between commits, holds
-    /// writes back ([`LocalCell::try_begin_write`]).
-    pub async fn wait_until_writes_resume(&self) {
-        drop(self.lock_when(|state| !(state.gate.is_held())).await);
     }
 
     /// Awaits until neither the write gate nor an overlapping in-flight `Packing::Own` write on

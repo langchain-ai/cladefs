@@ -11,7 +11,7 @@
 //! its opening's, whatever else asks. Its [`UNMADE`](crate::cell::UNMADE) file stays, so that a
 //! crash, of the host or of the process, leaves a directory every reader deletes whole (TASK-196),
 //! its restore made anew by the next; in this process, once its maker says it is whole
-//! ([`made_host`](crate::made_host)), it is a cell like any other. Its settling, by the cell's
+//! ([`made_host_on`](crate::made_host_on)), it is a cell like any other. Its settling, by the cell's
 //! first flush, before anything of the flush is synced, and by its close, makes all of it durable
 //! at once: every file and directory under it, and its parent's entry for it; then its `UNMADE`
 //! file goes, durably, and its syncs are its own again. No commit is acknowledged before its cell
@@ -100,13 +100,7 @@ pub fn defer_durability_on(host: &Arc<crate::Host>, path: &Path) -> Deferring {
     Deferring { deferral, opened: false }
 }
 
-/// [`defer_durability_on`] on the process's default host outside `madsim`.
-#[cfg(not(madsim))]
-pub fn defer_durability(path: &Path) -> Deferring {
-    defer_durability_on(crate::Host::process(), path)
-}
-
-/// A cell's deferred durability, as its maker holds it ([`defer_durability`]).
+/// A cell's deferred durability, as its maker holds it ([`defer_durability_on`]).
 pub struct Deferring {
     deferral: Arc<Deferral>,
     /// Whether the cell was opened, which settles it from then on.

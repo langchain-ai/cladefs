@@ -1046,7 +1046,7 @@ mod linux_main {
                     let target = CellId { tenant, id: 0 }.to_string();
                     conn.open_disk_ephemeral(Path::new(&target), capacity)
                 } else {
-                    conn.create_disk_cell(tenant, capacity)
+                    conn.create_cell(tenant, capacity)
                 }
             })
             .await;

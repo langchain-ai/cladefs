@@ -227,26 +227,6 @@ pub(crate) fn fork_version<'a>(
     })
 }
 
-/// cladefs: forks the version `version` of `cell` on `daemon` to a new cell at `to`, through the
-/// bucket, as ForkCell did before forks were made on their hosts ([`fork_local`], board 16305).
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) async fn fork_of_version(
-    daemon: &Arc<Daemon>,
-    cell: CellId,
-    version: u64,
-    to: PathBuf,
-    tenant: Option<u64>,
-) -> Result<CellId, CellError> {
-    let _child = hold_to_fork(daemon, &to).await?;
-    fork_version_detailed(daemon, (cell, version), 0, (&to, tenant, None)).await?;
-    host_fs::blocking_async(|| local_cell::host_cell(&to)).await.map_err(|err| {
-        error_of(
-            format_args!("reading forked cell {}", to.display()),
-            cladefs_core::Error::new(err),
-        )
-    })
-}
-
 /// A local fork opens the protected cut while its own bucket protocol runs.
 #[cfg(test)]
 pub(crate) async fn fork_local(
@@ -565,43 +545,9 @@ pub(super) fn cell_at_fault(errno: Errno) -> bool {
     !matches!(errno, Errno::EEXIST | Errno::EACCES | Errno::EINVAL | Errno::ECONNABORTED)
 }
 
-/// Forks the cell at `from` to a new cell at `to` on `daemon`, and returns its cell.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) async fn fork(
-    daemon: &Arc<Daemon>,
-    from: PathBuf,
-    to: PathBuf,
-    tenant: Option<u64>,
-) -> Result<CellId, CellError> {
-    fork_from_cell(daemon, &from, &to, tenant).await
-}
-
-/// cladefs: forks the cell at `from` to `to` on `daemon` as [`fork`] does.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(super) async fn fork_from_cell(
-    daemon: &Arc<Daemon>,
-    from: &Path,
-    to: &Path,
-    tenant: Option<u64>,
-) -> Result<CellId, CellError> {
-    let _child = hold_to_fork(daemon, to).await?;
-    let key = cell_dir_key(from);
-    // A new cell of `tenant`'s, or of the cell's tenant's (TASK-364).
-    let from_cell =
-        host_fs::blocking_async(|| local_cell::host_cell(from)).await.map_err(|_| Errno::ENOENT)?;
-    let tenant = tenant.unwrap_or(from_cell.tenant);
-    let was_kept = kept(daemon, &key).is_some();
-    match fork_held(daemon, from, to, tenant, &key).await {
-        Err(err) if was_kept && cell_at_fault(err.errno) => {
-            fork_held(daemon, from, to, tenant, &key).await
-        }
-        forked => forked,
-    }
-}
-
 /// cladefs: acquires the source cell at `from` (whose canonical key is `key`) for a live fork,
-/// preferring a kept handle, then an active VM writer or open instance, else opening and keeping
-/// it (shared by [`fork_held`] and [`fork_live_local_held`]).
+/// preferring a kept handle, then an active VM writer or open instance. Otherwise opens and
+/// keeps the cell.
 pub(super) async fn acquire_for_fork(
     daemon: &Arc<Daemon>,
     from: &Path,
@@ -753,47 +699,6 @@ pub(super) async fn fork_live_local_held(
     // `Here::drop` delegates any last-owner close (marking closing synchronously and retaining the
     // path `Hold` and `cleanup_work` until close finishes) to `release_held_behind`.
     drop(forking.here);
-    if forked.as_ref().is_err_and(|err| cell_at_fault(err.errno)) {
-        let_go_failed(daemon, key, weak).await;
-    }
-    forked
-}
-
-/// cladefs: forks the cell at `from` on `daemon`, whose key is `key`, to `to`.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(super) async fn fork_held(
-    daemon: &Arc<Daemon>,
-    from: &Path,
-    to: &Path,
-    tenant: u64,
-    key: &Path,
-) -> Result<CellId, CellError> {
-    let forking = acquire_for_fork(daemon, from, key).await?;
-    let (held, live) = (forking.here.held().clone(), forking.live);
-    let weak = Arc::downgrade(&held);
-    let to = to.to_owned();
-    let forked = async {
-        cladefs_core::caller::until_gone(uploaded(&held)).await.ok_or(Errno::ECONNABORTED)??;
-        fail::fail_point!("cladefsd::fork_uploaded", |_| Err(Errno::EIO.into()));
-        if bucket_cell::buggify_fault!("cells::fork_uploaded_err", 0.10) {
-            return Err(Errno::EIO.into());
-        }
-        let forked = match live {
-            true => held.open_cell.fork_quiescent(&to, tenant).await,
-            false => held.open_cell.fork(&to, tenant).await,
-        };
-        let cell =
-            forked.map_err(|err| error_of(format_args!("forking to {}", to.display()), err))?;
-        // cladefs: the fork made, its reply lost: its caller takes it to have failed.
-        fail::fail_point!("cladefsd::forked", |_| Err(Errno::EIO.into()));
-        Ok::<_, CellError>(cell)
-    }
-    .await;
-    // `forking.here` still holds a clone of `Arc<HeldCell>`, so dropping `held` never closes it;
-    // `finish_here` then awaits close while connected or hands last-reference graceful close to a
-    // tracked daemon task if the caller disconnected (board 14867, hotbed review 264 #1446).
-    drop(held);
-    let forked = finish_here_detailed(forking.here, forked).await;
     if forked.as_ref().is_err_and(|err| cell_at_fault(err.errno)) {
         let_go_failed(daemon, key, weak).await;
     }

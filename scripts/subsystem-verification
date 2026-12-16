@@ -14,12 +14,22 @@ madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_
 crate bucket_cell production
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_hosts_and_one_takes_the_others_cell
   any_bucket.rs batch.rs bucket.rs bucket_kms.rs
-  buggify.rs cache.rs cache/tests/audit_tests.rs cell.rs checkpoint.rs client.rs clock.rs
+  buggify.rs cache.rs
+  cache/files.rs cache/health.rs cache/index.rs cache/shard.rs
+  cache/tests/audit_tests.rs cell.rs checkpoint.rs client.rs clock.rs
   clouds.rs collector.rs collector/explain.rs direct.rs epochs.rs events.rs evidence.rs
-  fault_proxy.rs faults.rs fetch.rs fetch/tests/audit_tests.rs gates.rs gc_metrics.rs gcs/mod.rs
+  fault_proxy.rs faults.rs fetch.rs
+  fetch/budget.rs fetch/chunks.rs fetch/parts.rs fetch/tails.rs fetch/validate.rs
+  fetch/tests/audit_tests.rs gates.rs gc_metrics.rs gcs/mod.rs
   gcs/read.rs gcs/write.rs gcs_server.rs golden.rs head.rs heap.rs host.rs host_disk.rs
-  identity.rs key_records.rs keys.rs layout.rs lib.rs lifecycle.rs local.rs lru.rs mirror.rs object.rs
-  object_bucket.rs objectid.rs passed.rs peer.rs reader_pin.rs record.rs recovery.rs routed.rs
+  identity.rs key_records.rs keys.rs layout.rs
+  layout/keys.rs layout/v31.rs layout/v32.rs layout/v33.rs layout/v35.rs layout/v36.rs layout/v37.rs
+  layout/v38.rs layout/v39.rs layout/v39_first.rs
+  lib.rs lifecycle.rs local.rs lru.rs mirror.rs object.rs
+  object_bucket.rs
+  object_bucket/errors.rs object_bucket/options.rs object_bucket/probe.rs
+  object_bucket/s3_multipart.rs object_bucket/stats.rs
+  objectid.rs passed.rs peer.rs reader_pin.rs record.rs recovery.rs routed.rs
   s3_server.rs states.rs sweep.rs testing.rs trace.rs waits.rs wal.rs writer.rs
 e2e //crates/cladefs:cli_refusals_test cladefs/tests/cli_refusals.rs malformed_arguments_are_rejected_before_startup
   bin/cladefs-gc-fill.rs
@@ -54,11 +64,14 @@ madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_
 
 crate cladefs_core production
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_hosts_and_one_takes_the_others_cell
-  bucket.rs bucket/lifecycle.rs bucket/peers.rs bucket/write_budgets.rs cache.rs caller.rs
+  bucket.rs bucket/lifecycle.rs bucket/peers.rs bucket/write_budgets.rs cache.rs
+  cache/contents.rs cache/holders.rs cache/index.rs cache/memory.rs
+  caller.rs
   cell_dir.rs cell_table.rs collect.rs ephemeral_host.rs errno.rs error.rs evidence.rs
   extent_requests/backend.rs extent_requests/buffers.rs extent_requests/guest.rs
   extent_requests/interpret.rs extent_requests/mod.rs extent_requests/protocol.rs faults.rs
   halt.rs heap.rs hearing.rs host.rs host_cell.rs hydrate.rs lib.rs memory.rs open_cell.rs
+  open_cell/forks.rs open_cell/versions.rs open_cell/window.rs
   open_cell/opening.rs open_cell/tests.rs pages.rs protocol.rs read_only.rs request.rs
   shuttle_testing.rs signals.rs slabs.rs slabs/arena.rs slabs/object.rs slabs/quarantine.rs
   slabs/relief.rs slabs/shuttle_tests.rs slabs/sync.rs stacks.rs stats.rs sync.rs
@@ -107,8 +120,8 @@ madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_
 
 crate cladefs_wire production
 hostile //crates/cladefs_wire:cladefs_wire_test cladefs_wire/src/codec.rs requests_malformed_otherwise_are_refused
-  client.rs codec.rs device.rs in_flight.rs lib.rs memory_backend.rs memory_cell.rs wire.rs
-  wire/memory.rs
+  client.rs client/connection.rs client/daemon_connection.rs client/stage.rs client/transfer.rs
+  codec.rs device.rs lib.rs memory_backend.rs memory_cell.rs scm.rs wire.rs
 
 crate cladefsd production
 e2e //crates/cladefs:cas_test cladefs/tests/cas.rs blobs_are_read_from_peers_before_the_bucket_has_them
@@ -137,7 +150,7 @@ hostile //crates/cladefsd:cladefsd_test cladefsd/src/tests/hostile.rs a_compromi
   memory_backend/uffd.rs memory_backend/window.rs peer_cred.rs server.rs server/stream.rs
   server/connection.rs server/flush.rs server/listen.rs server/open.rs
   server/stream/disk_linux.rs server/stream/disk_macos.rs server/tenant.rs server/transfer.rs
-  server/vm_process.rs
+  server/vm_process.rs in_flight.rs wire.rs wire/memory.rs
 hostile //crates/cladefsd:cladefsd_test cladefsd/src/memory_backend/handler_tests.rs vq_commit_decoders_reject_hostile_chains_and_overflows
   memory_backend/handler_tests.rs
 hostile //crates/cladefsd:cladefsd_test cladefsd/src/memory_backend/handler_tests.rs remap_checks_every_run_in_queued_and_staged_batches

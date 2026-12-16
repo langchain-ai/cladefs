@@ -201,8 +201,8 @@ host_tree() {
 # assertions and overflow checks). It builds in the work directory WORK (default
 # $work/guest-kernel-KIND), its log host_kernel_log (default RESULTS/guest-kernel.log), and
 # refuses to inside a measurement (measurement.sh), and versions host_kernel_image at the
-# kernel and host_kernel_work at where it was built. The kernel's Rust builds on guest/rust's own
-# toolchain, not the host's. On an x86-64 host alone: the guests' kernel is x86-64's (a driver
+# kernel and host_kernel_work at where it was built.
+# On an x86-64 host alone: the guests' kernel is x86-64's (a driver
 # whose run boots guests refuses another host first, scripts/lib/host.sh's host_need_arch).
 #
 # With CLADEFS_TEST_HOST_KERNELS naming a cache of kernels, as a hotbed workspace's runs do, whose

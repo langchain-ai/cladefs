@@ -118,10 +118,10 @@ struct Progress {
 }
 
 /// RAII guard preventing promotion from racing with cell deletion (`DeleteCell` / `DropCell`).
-pub(super) struct DeleteGuard {
-    daemon: Arc<Daemon>,
-    path: PathBuf,
-}
+pub(super) type DeleteGuard = crate::cells::PathSlot<Deleting>;
+
+/// Only this module can construct a reservation for this registry.
+pub(super) struct Deleting(());
 
 pub(super) fn guard_delete(daemon: &Arc<Daemon>, path: &Path) -> Result<DeleteGuard, Errno> {
     let mut entries = daemon.promotions.entries.lock().unwrap();
@@ -129,14 +129,14 @@ pub(super) fn guard_delete(daemon: &Arc<Daemon>, path: &Path) -> Result<DeleteGu
         return Err(Errno::EBUSY);
     }
     entries.insert(path.to_owned(), Entry::Deleting);
-    Ok(DeleteGuard { daemon: Arc::clone(daemon), path: path.to_owned() })
+    Ok(DeleteGuard::new(daemon, path, Deleting(())))
 }
 
-impl Drop for DeleteGuard {
-    fn drop(&mut self) {
-        let mut entries = self.daemon.promotions.entries.lock().unwrap();
-        if let Some(Entry::Deleting) = entries.get(&self.path) {
-            entries.remove(&self.path);
+impl crate::cells::DeleteReservation for Deleting {
+    fn release_delete(&self, daemon: &Daemon, path: &Path) {
+        let mut entries = daemon.promotions.entries.lock().unwrap();
+        if let Some(Entry::Deleting) = entries.get(path) {
+            entries.remove(path);
         }
     }
 }

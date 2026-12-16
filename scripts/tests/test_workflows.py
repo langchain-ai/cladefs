@@ -6,7 +6,7 @@
 action of .github uses is pinned by its full commit, its release named beside it, as a tag or
 branch can move under it and run with the workflows' caches and artifacts; every workflow's token
 reads the repository and nothing more unless a job says why; and Rust is the version
-rust-toolchain.toml pins, CI's and the test hosts' alike, the one nightly guest/rust's dated one:
+rust-toolchain.toml pins, CI's and the test hosts' alike, with nightly versions pinned by date:
 `dtolnay/rust-toolchain@stable` had new rustc and clippy releases change CI under it (board 2292,
 TASK-274)."""
 

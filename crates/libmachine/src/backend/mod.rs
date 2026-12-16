@@ -14,17 +14,6 @@ pub(crate) mod hvf;
 pub use hvf::ram::{Backing, GuestRam, LockedRam};
 pub(crate) use hvf::{Conduit, GuestMem, Ram, Vcpu, VcpuState, Vm, VmState, el2_supported, kick};
 
-/// Which machine the backend builds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Platform {
-    /// No interrupt controller and no devices: for instruction-level tests.
-    /// HLT exits to the VMM.
-    Bare,
-    /// The board Linux boots on, with its interrupt controller and devices: an arm64 board (the
-    /// framework's GICv3 and timers).
-    Board,
-}
-
 /// One vCPU exit, before the device layer has looked at it.
 pub(crate) enum Exit<'a> {
     /// MMIO write outside RAM.

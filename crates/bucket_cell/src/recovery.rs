@@ -473,10 +473,6 @@ impl Places for Layered {
 /// How often recovery starts again before it gives up on a cell as lost.
 const RESTARTS: usize = 64;
 
-/// The ring of a recovery holding no key.
-// Immutable once made: the same for every simulated host of the process.
-static KEYLESS: std::sync::LazyLock<Arc<Ring>> = std::sync::LazyLock::new(Ring::keyless);
-
 /// How many segments' footers recovery reads at once, at most: their keys are known, the head
 /// naming them, so that a recovery reads none it needs not.
 const AT_ONCE: usize = 32;
@@ -758,7 +754,7 @@ type Flight<'a> = Shared<BucketFuture<'a, Result<Option<Arc<State>>, Error>>>;
 impl<'a, B: Bucket> Checkpoints<'a, B> {
     /// Reads checkpoints from `bucket`, keeping the last `keep` read.
     pub(crate) fn new(bucket: &'a B, keep: usize) -> Self {
-        let keys = &**KEYLESS;
+        let keys = Ring::keyless_ref();
         Self { bucket, keep, read: Mutex::default(), listed: None, served: Mutex::default(), keys }
     }
 

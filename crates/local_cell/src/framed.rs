@@ -692,27 +692,6 @@ impl Default for Unpacked {
 /// A part unpacked: its file's opening, and its number.
 type Key = (u64, u64);
 
-/// cladefs: the process's default host's parts unpacked lately outside `madsim` ([`Unpacked`]),
-/// sharing `bucket_cell::fetch`'s unified `PartMemory` off Shuttle (board 6026). Under Shuttle,
-/// an execution's: each run of a schedule starts with nothing unpacked, as its replay does, and
-/// runs at once evict none of each other's parts (TASK-675).
-#[cfg(not(madsim))]
-pub fn unpacked() -> &'static Unpacked {
-    #[cfg(not(feature = "shuttle"))]
-    {
-        crate::Host::process().unpacked()
-    }
-    #[cfg(feature = "shuttle")]
-    {
-        shuttle::lazy_static! {
-            static ref UNPACKED: Arc<Unpacked> = Arc::new(Unpacked {
-                parts: PartMemory::new(bucket_cell::fetch::RECENT),
-            });
-        }
-        &UNPACKED
-    }
-}
-
 /// cladefs: `Arc<Unpacked>` for a cell directory: its host's, or, for `MemDir` / Shuttle, an
 /// isolated or Shuttle-execution-scoped cache.
 pub(crate) fn unpacked_for(host: Option<&Arc<crate::Host>>) -> Arc<Unpacked> {

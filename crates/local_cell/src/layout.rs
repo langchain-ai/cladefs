@@ -106,12 +106,7 @@ pub struct Format {
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 fn version_of(found: &str) -> Result<u32, Format> {
     let refused = || Format { found: found.to_owned() };
-    let version = found.strip_prefix(DESCRIPTION_HEADER).ok_or_else(refused)?;
-    // Digits alone: `u32::from_str` would take a sign too.
-    if version.is_empty() || !version.bytes().all(|digit| digit.is_ascii_digit()) {
-        return Err(refused());
-    }
-    let version = version.parse().map_err(|_| refused())?;
+    let version = formats::header_version(found, DESCRIPTION_HEADER).ok_or_else(refused)?;
     FORMAT.check(version).map_err(|_| refused())
 }
 

@@ -109,16 +109,6 @@ impl<'a> InputCursor<'a> {
         }
     }
 
-    /// Consumes an integer in `min..=max`.
-    #[inline]
-    pub fn u64_range(&mut self, min: u64, max: u64) -> u64 {
-        if min >= max {
-            return min;
-        }
-        let span = max.wrapping_sub(min);
-        if span == u64::MAX { self.u64() } else { min.wrapping_add(self.u64() % (span + 1)) }
-    }
-
     /// Consumes up to `max_len` bytes, prefixed by a compact length drawn from the cursor.
     #[inline]
     pub fn bytes(&mut self, max_len: usize) -> &'a [u8] {

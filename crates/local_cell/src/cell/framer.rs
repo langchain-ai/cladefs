@@ -384,7 +384,7 @@ impl<D: Dir> Framer<D> {
                     state.framing.mark_frame_requeued(&error);
                     state.framing.queue.push_front(Job::Frame(unframed));
                     // Drop speculative look-ahead jobs queued behind the deferred frame so
-                    // `wait_looked_ahead` never stalls behind a deferred `Job::Frame`
+                    // idle waiters need no progress from the deferred `Job::Frame`
                     // (review 255 #1390).
                     state.framing.queue.retain(|job| matches!(job, Job::Frame(_)));
                     deferred = Some(error);
@@ -732,41 +732,10 @@ impl<D: Dir> LocalCell<D> {
         }
     }
 
-    /// cladefs: waits, holding no lock, until no look ahead at a part written whole is queued or
-    /// reading it ([`LocalCell::see_ahead`]): the framer reads each, as its segment fills, beside
-    /// what wrote it and after, whatever comes next (TASK-400). What measures the directory's I/O
-    /// across an operation, as a test does, counts the operation's alone then, for none is queued
-    /// but by writes (TASK-423). Packing a part looked at ahead, on the threads packing ahead,
-    /// reads no file, and may run on.
-    pub async fn wait_looked_ahead(&self) {
-        loop {
-            let wait = crate::upload::blocking(|| {
-                let mut state = self.lock();
-                // Any deferred framing error remains queued for the next commit/flush; look-ahead
-                // cleanup below handles `Job::See` entries behind a deferred frame.
-                let _ = self.kick_framing(&mut state);
-                if !state.framing.looks_ahead() {
-                    return None;
-                }
-                if !state.framing.running && !state.framing.looking {
-                    // Drop any speculative look-ahead jobs stuck behind a deferred frame
-                    // (review 255 #1390).
-                    state.framing.queue.retain(|job| matches!(job, Job::Frame(_)));
-                    return None;
-                }
-                Some(self.idle.listen())
-            });
-            match wait {
-                None => return,
-                Some(ready) => ready.await,
-            }
-        }
-    }
-
     /// cladefs: waits, holding no lock, until the cell does nothing to its directory off its
     /// callers' threads: no segment is being framed, nor made durable, its framed file renamed its
     /// own (`segments::make_durable`); and no look ahead is queued or reading
-    /// ([`LocalCell::wait_looked_ahead`]). What reads the directory beside the cell, as a test
+    /// (`LocalCell::see_ahead`). What reads the directory beside the cell, as a test
     /// does, finds then every file it lists still there under the name listed, as after
     /// [`LocalCell::close`], until its callers, or its uploader, do something more (TASK-463).
     /// Fails if the cell failed.

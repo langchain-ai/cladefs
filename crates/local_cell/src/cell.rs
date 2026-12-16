@@ -438,22 +438,7 @@ struct Pending<F> {
 /// userspace `PageCache` (`crate::pages`), which leaves pages dirty on write-back failure instead
 /// of discarding them like the Linux page cache.
 pub(crate) fn is_transient_os_error(err: &io::Error) -> bool {
-    if err.kind() == io::ErrorKind::StorageFull {
-        return true;
-    }
-    matches!(
-        err.raw_os_error(),
-        Some(
-            libc::ENOSPC
-                | libc::EDQUOT
-                | libc::EMFILE
-                | libc::ENFILE
-                | libc::ENOMEM
-                | libc::ENOBUFS
-                | libc::EAGAIN
-                | libc::EIO
-        )
-    )
+    err.kind() == io::ErrorKind::StorageFull || host_fs::transient_errno(err, true)
 }
 
 /// cladefs: whether any `io::Error` in `error`'s chain is a transient host resource or I/O
@@ -626,7 +611,7 @@ impl<D: Dir> Drop for Write<'_, D> {
     }
 }
 
-/// Phase at which [`LocalCell::write_and_commit_ordered`] failed so callers can distinguish
+/// Phase at which [`LocalCell::write_and_commit_ordered_deferred`] failed so callers can distinguish
 /// write-side errors (such as [`SealedExtent`]) from commit-side errors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WriteCommitPhase {
@@ -648,7 +633,7 @@ impl<F: File> WriteBehind<F> {
     }
 }
 
-/// Outcome of [`LocalCell::write_and_commit_ordered`].
+/// Outcome of [`LocalCell::write_and_commit_ordered_deferred`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WriteCommitResult {
     /// Epoch of the commit just ordered.
@@ -1235,18 +1220,6 @@ impl<D: Dir> LocalCell<D> {
         Ok(self.state()?.extents.get(&extent).map(place_of))
     }
 
-    /// The extents the cell holds, with their lengths and where they are, in order.
-    pub fn places(&self) -> Result<Vec<(ExtentId, u64, Place)>, Error> {
-        let state = self.state()?;
-        let mut extents: Vec<_> = state
-            .extents
-            .iter()
-            .map(|(extent, entry)| (extent, entry.len(), place_of(entry)))
-            .collect();
-        extents.sort_by_key(|(extent, ..)| *extent);
-        Ok(extents)
-    }
-
     /// Returns the unique bucket segment object keys referenced by this cell's inherited
     /// (non-own-cell) in-memory extents, paired with the sum of uncompressed extent bytes each key
     /// holds, ordered by each key's earliest [`ExtentId`] (board 15562, review 372 #2225).
@@ -1293,7 +1266,7 @@ impl<D: Dir> LocalCell<D> {
     }
 
     /// cladefs: the URL of the bucket its cell is kept in, as its description names it: every
-    /// cell in a host's directory names one ([`crate::create_host`]); none, one of memory's
+    /// cell in a host's directory names one ([`crate::create_host_on`]); none, one of memory's
     /// (TASK-165.6).
     pub fn bucket(&self) -> Option<&str> {
         self.bucket.as_deref()
@@ -1489,7 +1462,7 @@ impl<D: Dir> LocalCell<D> {
     /// cladefs: says the cell is closing, as [`LocalCell::close`] does first, or what closes it
     /// before it, its uploader's last uploads (TASK-644): an opening of the cell in this process
     /// meanwhile waits for it, rather than fail as at a second opening (TASK-648), as does what
-    /// waits for its close ([`crate::closed`]).
+    /// waits for its close ([`crate::closed_on`]).
     pub fn closing(&self) {
         self.stop_framing_retries();
         if let Some((claim, _)) = self.opened.with(Mutex::lock).as_ref() {

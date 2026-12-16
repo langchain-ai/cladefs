@@ -207,8 +207,6 @@ struct Crash {
     awkward: Option<(u64, u64)>,
     /// cladefs: whether the recovered device keeps atomic-commit semantics (board 7537).
     atomic_commits: bool,
-    /// cladefs: shared PRE_BARRIER counter across original and recovered devices (board 7537).
-    pre_barriers: Arc<AtomicU64>,
     /// cladefs: active storage format ratchet version at the moment of the crash (review 452
     /// #2890).
     storage_version: u32,
@@ -223,7 +221,6 @@ impl Crash {
         let mut device =
             FakeDevice::with_inner(inner, self.capacity, self.block_size).with_cell(self.cell);
         device.atomic_commits = self.atomic_commits;
-        device.pre_barriers = self.pre_barriers;
         device.set_storage_version(self.storage_version);
         let device = match self.awkward {
             Some((seed, floor)) => device.recovered_awkward(seed, floor),
@@ -376,7 +373,6 @@ impl CrashesInner {
             cell: device.cell,
             awkward,
             atomic_commits: device.atomic_commits,
-            pre_barriers: device.pre_barriers.clone(),
             storage_version: device.storage_version.load(Ordering::Acquire),
         });
     }
@@ -607,17 +603,12 @@ pub struct FakeDevice {
     /// coupled with `Device::atomic_commits()` and all-or-nothing crash discard so the contract
     /// and the crash model can never drift apart.
     atomic_commits: bool,
-    /// cladefs: number of `WriteFlags::PRE_BARRIER` writes issued to this device (board 7537).
-    pre_barriers: Arc<AtomicU64>,
     /// cladefs: its host's grants, if it holds one before it writes (`FakeDevice::with_grants`).
     grants: Option<Arc<Grants>>,
     /// cladefs: simulated host storage format ratchet version (`Device::storage_version`),
     /// defaulting to `u32::MAX` (latest supported by build) so tests exercise current formats
     /// unless pinned to an older storage version via `with_storage_version` / `set_storage_version`.
     storage_version: Arc<AtomicU32>,
-    /// cladefs: whether `Device::supports_exact_orphan_scan` / `live_extents_since` are enabled
-    /// (review 541 #3504).
-    exact_orphan_scan: bool,
 }
 
 /// cladefs: a fake host's grants (doc-4's `F_GRANT`, board 14982): the most it grants, which its
@@ -661,18 +652,9 @@ impl FakeDevice {
             awkward: None,
             known_open: OpenExtents::default(),
             atomic_commits: false,
-            pre_barriers: Arc::default(),
             grants: None,
             storage_version: Arc::new(AtomicU32::new(u32::MAX)),
-            exact_orphan_scan: false,
         }
-    }
-
-    /// cladefs: enables `Device::supports_exact_orphan_scan` / `live_extents_since` on this fake
-    /// device (review 541 #3504).
-    pub fn with_exact_orphan_scan(mut self) -> Self {
-        self.exact_orphan_scan = true;
-        self
     }
 
     /// cladefs: pins the simulated storage format ratchet version returned by
@@ -680,12 +662,6 @@ impl FakeDevice {
     pub fn with_storage_version(self, version: u32) -> Self {
         self.storage_version.store(version, Ordering::Release);
         self
-    }
-
-    /// cladefs: returns a shared handle to update the simulated storage format ratchet version
-    /// dynamically (e.g. to simulate a live ratchet upgrade from `N` to `N + 1`).
-    pub fn storage_version_handle(&self) -> Arc<AtomicU32> {
-        self.storage_version.clone()
     }
 
     /// cladefs: updates the simulated storage format ratchet version.
@@ -705,11 +681,6 @@ impl FakeDevice {
     pub fn with_atomic_commits(mut self) -> Self {
         self.atomic_commits = true;
         self
-    }
-
-    /// cladefs: shared counter of `WriteFlags::PRE_BARRIER` writes issued to this device.
-    pub fn pre_barrier_counter(&self) -> Arc<AtomicU64> {
-        self.pre_barriers.clone()
     }
 
     /// cladefs: makes the device, new, as awkward as a store (`Awkward`), as `seed` says.
@@ -742,13 +713,6 @@ impl FakeDevice {
     /// Makes `cell` the cell of the device's extents.
     pub fn with_cell(mut self, cell: u64) -> Self {
         self.cell = cell;
-        self
-    }
-
-    /// cladefs: makes `floor` the device's sequence floor (`Device::sequence_floor`), as it is when
-    /// the test sets it.
-    pub fn with_sequence_floor(mut self, floor: Arc<AtomicU64>) -> Self {
-        self.sequence_floor = floor;
         self
     }
 
@@ -802,7 +766,6 @@ impl FakeDevice {
         }
         let mut copy = Self::with_inner(inner, self.capacity, self.block_size()).with_cell(cell);
         copy.atomic_commits = self.atomic_commits;
-        copy.pre_barriers = self.pre_barriers.clone();
         copy.storage_version =
             Arc::new(AtomicU32::new(self.storage_version.load(Ordering::Acquire)));
         copy
@@ -841,32 +804,6 @@ impl FakeDevice {
             inner.extents.iter().map(|(&id, data)| (id, data.clone())).collect();
         extents.sort_by_key(|(id, _)| *id);
         (extents, inner.root.clone())
-    }
-
-    /// cladefs: builds a calm device of `cell` holding the exact `extents` and `root` captured by
-    /// [`FakeDevice::extents_snapshot`] (doc-28, board 10050).
-    pub fn from_extents(
-        cell: u64,
-        capacity: u64,
-        block_size: u32,
-        extents: Vec<(ExtentId, Vec<u8>)>,
-        root: Vec<u8>,
-    ) -> Self {
-        let stored = extents.iter().map(|(_, data)| data.len() as u64).sum();
-        let next_sequence = extents
-            .iter()
-            .filter(|(id, _)| id.cell == cell)
-            .map(|(id, _)| id.sequence.saturating_add(1))
-            .max()
-            .unwrap_or(0);
-        let inner = Inner {
-            extents: extents.into_iter().collect(),
-            stored,
-            next_sequence,
-            root,
-            ..Default::default()
-        };
-        Self::with_inner(inner, capacity, block_size).with_cell(cell)
     }
 
     /// What a free checks before it frees anything.
@@ -998,7 +935,6 @@ impl Device for FakeDevice {
         let mut inner = self.inner.lock();
 
         if write_opts.flags.contains(WriteFlags::PRE_BARRIER) {
-            self.pre_barriers.fetch_add(1, Ordering::Relaxed);
             self.barrier(&mut inner);
         }
 
@@ -1071,25 +1007,9 @@ impl Device for FakeDevice {
         Ok(self.sequence_floor.load(Ordering::Relaxed))
     }
 
-    fn supports_exact_orphan_scan(&self) -> bool {
-        self.exact_orphan_scan
-    }
-
-    async fn live_extents_since(&self, since: u64) -> Result<Option<Vec<ExtentId>>, Error> {
+    async fn live_extents_since(&self, _since: u64) -> Result<Option<Vec<ExtentId>>, Error> {
         ensure!(!self.closed.load(Ordering::Relaxed));
-        if !self.exact_orphan_scan {
-            return Ok(None);
-        }
-        let cell = self.cell;
-        let inner = self.inner.lock();
-        Ok(Some(
-            inner
-                .extents
-                .keys()
-                .copied()
-                .filter(|e| e.cell == cell && e.sequence >= since)
-                .collect(),
-        ))
+        Ok(None)
     }
 
     async fn free(&self, extent: ExtentId) -> Result<(), Error> {

@@ -270,56 +270,6 @@ impl SimBucket {
         }
     }
 
-    /// Runs `future`, as [`SimBucket::served`] does, but completing in each round every request
-    /// waiting: what it gives, and what each round asked, sorted.
-    pub fn served_in_rounds<T>(&self, future: impl Future<Output = T>) -> (T, Vec<Vec<String>>) {
-        let mut future = std::pin::pin!(future);
-        let mut context = Context::from_waker(futures::task::noop_waker_ref());
-        let mut rounds = Vec::new();
-        loop {
-            if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
-                return (output, rounds);
-            }
-            assert!(self.waiting() > 0, "waiting for no request");
-            let mut round: Vec<_> = (0..self.waiting()).map(|index| self.describe(index)).collect();
-            round.sort();
-            while self.waiting() > 0 {
-                self.complete(0, Fault::None);
-            }
-            rounds.push(round);
-        }
-    }
-
-    /// Runs `future`, as [`SimBucket::served`] does, until the `nth` request (from 1) whose
-    /// description is `request` waits: then its maker dies, as a host does, that request and every
-    /// other waiting failing without taking effect, and `future` is dropped. What was asked before,
-    /// in order; and whether it got there, `future` not ending first.
-    pub fn died_before<T>(
-        &self,
-        future: impl Future<Output = T>,
-        (request, nth): (&str, usize),
-    ) -> (Vec<String>, bool) {
-        let mut future = std::pin::pin!(future);
-        let mut context = Context::from_waker(futures::task::noop_waker_ref());
-        let (mut asked, mut seen) = (Vec::new(), 0);
-        loop {
-            if future.as_mut().poll(&mut context).is_ready() {
-                return (asked, false);
-            }
-            assert!(self.waiting() > 0, "waiting for no request");
-            if seen + 1 == nth && (0..self.waiting()).any(|index| self.describe(index) == request) {
-                while self.waiting() > 0 {
-                    self.complete(0, Fault::Before);
-                }
-                return (asked, true);
-            }
-            let next = self.describe(0);
-            seen += usize::from(next == request);
-            asked.push(next);
-            self.complete(0, Fault::None);
-        }
-    }
-
     /// The first waiting request whose description holds `text`.
     pub fn position(&self, text: &str) -> Option<usize> {
         (0..self.waiting()).find(|&index| self.describe(index).contains(text))
@@ -327,12 +277,6 @@ impl SimBucket {
 
     pub fn advance(&self, ticks: u64) {
         self.inner.lock().unwrap().clock += ticks;
-    }
-
-    /// cladefs: steps its clock back `ticks`, as NTP steps a host's (board 8469).
-    pub fn step_back(&self, ticks: u64) {
-        let mut inner = self.inner.lock().unwrap();
-        inner.clock = inner.clock.checked_sub(ticks).expect("a clock stepped back past its start");
     }
 
     /// The keys of every object, of every region's bucket, as its bucket has it, in order.
@@ -1462,34 +1406,6 @@ fn cell_of_key(key: &str) -> Option<CellId> {
         }
         _ => None,
     }
-}
-
-/// cladefs: [`fork_version`], the child's head given its keys, as a host's fork gives them
-/// ([`crate::keys::inheriting`], TASK-411.4): its KEK, its DEK and those it inherits, so that its
-/// ring reads no head of its parent's (TASK-633.5), which may be in a bucket out of reach.
-pub async fn fork_version_given(
-    bucket: &impl Bucket,
-    child: CellId,
-    id: u64,
-    origin: layout::Origin,
-    owner: u64,
-) -> Result<(), crate::Error> {
-    let kms = crate::keys::testing::host_kms();
-    let source = ring_of(bucket, origin.parent).await?;
-    let forked = layout::Child { cell: child, owner };
-    let mut inheriting = crate::keys::inheriting(&kms, &source, forked).await?;
-    let parents = crate::keys::Parents::Kms(&kms, None);
-    let lifecycle = crate::lifecycle::fork_version_keyed(
-        bucket,
-        child,
-        id,
-        origin,
-        (owner, Some(&mut inheriting)),
-        parents,
-    );
-    lifecycle.await?;
-    inheriting.made();
-    Ok(())
 }
 
 /// cladefs: the ring a reader of `cell` holds, as a host opening it reads it: its head,

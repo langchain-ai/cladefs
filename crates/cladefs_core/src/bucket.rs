@@ -812,13 +812,6 @@ pub fn bucket_kms_on(host: &crate::Host) -> Option<Arc<BucketKms<ObjectBucket>>>
     host_keys_on(host).as_ref().ok().and_then(|keys| keys.bucket.clone())
 }
 
-/// cladefs: the host's bucket KMS, if [`kms`] is that (TASK-411.27): what shreds a tenant here
-/// ([`shred_tenant`]).
-#[cfg(not(madsim))]
-pub fn bucket_kms() -> Option<Arc<BucketKms<ObjectBucket>>> {
-    bucket_kms_on(crate::Host::process())
-}
-
 /// cladefs: `host`'s KMS ([`kms_on`]), chosen once: or why it has none.
 fn host_keys_on(host: &crate::Host) -> &Result<HostKeys, String> {
     host.bucket_state().kms.get_or_init(|| build_host_keys_on(host, None))
@@ -1988,19 +1981,12 @@ pub fn ask_peers_on(
         .map_err(|_| "the host's peers are set already".to_owned())
 }
 
-/// cladefs: has the fetchers of `bucket`, the host's, made from now on ask `peers`, the hosts
-/// sharing it, for the parts they own before it (TASK-406.2): before any open cell opens. Once.
-#[cfg(not(madsim))]
-pub fn ask_peers(bucket: Arc<RoutedBucket>, peers: Arc<peers::Peers>) -> Result<(), String> {
-    ask_peers_on(crate::Host::process(), bucket, peers)
-}
-
 /// cladefs: the hosts sharing `host`'s bucket, if it asks them for parts ([`ask_peers_on`]).
 pub fn peers_on(host: &crate::Host) -> Option<Arc<peers::Peers>> {
     host.bucket_state().peers.get().map(|(_, peers)| peers.clone())
 }
 
-/// cladefs: the hosts sharing the host's bucket, if it asks them for parts ([`ask_peers`]).
+/// cladefs: the hosts sharing the host's bucket, if it asks them for parts ([`ask_peers_on`]).
 #[cfg(not(madsim))]
 pub fn peers() -> Option<Arc<peers::Peers>> {
     peers_on(crate::Host::process())
@@ -2024,15 +2010,7 @@ pub fn serving_peers_on(
     })
 }
 
-/// cladefs: what serves the hosts sharing `bucket`, the host's, the parts they ask it for, as
-/// stored (TASK-406.2): a fetcher of it, keeping what it fetches in `cache`, the host's, as its
-/// open cells' fetchers do, with them, under the host's budget, and asking no peer.
-#[cfg(not(madsim))]
-pub fn serving_peers(bucket: Arc<RoutedBucket>, cache: Arc<Cache>) -> Result<Serving, Failure> {
-    serving_peers_on(crate::Host::process(), bucket, cache)
-}
-
-/// cladefs: what serves the host's peers the parts they ask for ([`serving_peers`]).
+/// cladefs: what serves the host's peers the parts they ask for ([`serving_peers_on`]).
 #[derive(Clone)]
 pub struct Serving {
     runtime: tokio::runtime::Handle,

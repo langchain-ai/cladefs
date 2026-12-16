@@ -1498,7 +1498,7 @@ mod shuttle_tests {
         Ok(cell)
     }
 
-    /// Forks the cell, as the daemon does (`cladefsd::cells::fork`): through its writer, or the
+    /// Forks as `cladefsd::cells::acquire_for_fork` does, through its writer, or the
     /// cell others have open, live; or the cell kept, or else the cell opened, kept open as a kept
     /// cell, which it holds while it forks it, as a restore's fork does, its hold let go.
     fn fork(table: &Table, counts: &Arc<Counts>) -> Result<(), Errno> {

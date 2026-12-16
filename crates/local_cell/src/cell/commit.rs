@@ -40,29 +40,8 @@ impl<D: Dir> LocalCell<D> {
     /// Writes `slices` at offset 0 of `extent` and immediately orders a commit setting `root`
     /// (and optional `capacity`), holding `committing` and the write gate across both steps so no
     /// concurrent writer can interleave on `extent`.
-    ///
-    /// When `extent` was not already open before this call (`exact_plaintext == true`), the bytes
-    /// sealed into `extent` for `epoch` are guaranteed to match `slices` byte-for-byte, letting
-    /// the caller feed `slices` directly into the host-shared POSIX WAL without reading and
-    /// decrypting `extent` back from `LocalCell`.
-    pub async fn write_and_commit_ordered(
-        &self,
-        extent: ExtentId,
-        slices: &[&[u8]],
-        root: Option<&[u8]>,
-        capacity: Option<u64>,
-    ) -> Result<WriteCommitResult, (WriteCommitPhase, Error)> {
-        let (res, behind) =
-            self.write_and_commit_ordered_deferred(extent, slices, root, capacity).await?;
-        if let Some(behind) = behind {
-            behind.run().await;
-        }
-        Ok(res)
-    }
-
-    /// Like [`LocalCell::write_and_commit_ordered`], but returns any page-cache [`WriteBehind`]
-    /// work so callers (such as `OpenCell`) can finish WAL sync and wake the guest before waiting
-    /// on raw-segment write-back.
+    /// Returns any [`WriteBehind`] work so the caller can wake the guest before waiting for
+    /// raw-segment write-back.
     pub async fn write_and_commit_ordered_deferred(
         &self,
         extent: ExtentId,
@@ -1270,42 +1249,7 @@ impl<D: Dir> LocalCell<D> {
     /// names are durable, as a commit's closing's does: so that opening the cell reads no segment
     /// whose raw file is gone (TASK-92.16). Returns whether it closed.
     pub async fn close_now(&self) -> Result<bool, Error> {
-        self.close_now_unless(false).await
-    }
-
-    /// cladefs: closes as [`LocalCell::close_now`] does, unless the guest is filling the segment it
-    /// would close (`Segments::filling`): its next commit seals in place what is one run in it,
-    /// where closed now that commit copies all it wrote since out of it (TASK-92.41). What an
-    /// uploader's interval does; a commit waiting for its upload closes it whatever it holds.
-    /// Returns whether it closed.
-    pub async fn close_now_unless_filling(&self) -> Result<bool, Error> {
-        self.close_now_unless(true).await
-    }
-
-    /// cladefs: closes as [`LocalCell::close_now`] does, `unless_filling` as
-    /// [`LocalCell::close_now_unless_filling`] does, for the uploader: until its framing wrote its
-    /// framed file, which it uploads, not until the framing made it durable, which its raw file
-    /// and log stand for meanwhile, until the commits its footer names are (TASK-384). A durable
-    /// commit waited, one after another, for the segment's framed file synced, the directory of
-    /// framed files after it, each a commit of the host's journal, before its upload began.
-    /// Returns whether it closed.
-    pub async fn close_for_upload(&self, unless_filling: bool) -> Result<bool, Error> {
-        let closed = self.close_between_commits(unless_filling).await?;
-        let Some(number) = closed else { return Ok(false) };
-        self.wait_for_writings([number]).await.context("closing the open segment")?;
-        Ok(true)
-    }
-
-    /// Starts closing the open segment between commits for the uploader without waiting for
-    /// background framing to finish, so the uploader can keep polling in-flight uploads and
-    /// acknowledgements while framing retries transient disk errors (review 250 #1343).
-    pub(crate) async fn start_close_for_upload(&self, unless_filling: bool) -> Result<bool, Error> {
-        Ok(self.close_between_commits(unless_filling).await?.is_some())
-    }
-
-    /// cladefs: [`LocalCell::close_now`], unless `filling` and the guest is filling the segment.
-    async fn close_now_unless(&self, filling: bool) -> Result<bool, Error> {
-        let Some(number) = self.close_between_commits(filling).await? else { return Ok(false) };
+        let Some(number) = self.close_between_commits(false).await? else { return Ok(false) };
         loop {
             enum Step<W> {
                 Done(Option<String>),
@@ -1332,6 +1276,13 @@ impl<D: Dir> LocalCell<D> {
                 Step::Wait(ready) => ready.await,
             }
         }
+    }
+
+    /// Starts closing the open segment between commits for the uploader without waiting for
+    /// background framing to finish, so the uploader can keep polling in-flight uploads and
+    /// acknowledgements while framing retries transient disk errors (review 250 #1343).
+    pub(crate) async fn start_close_for_upload(&self, unless_filling: bool) -> Result<bool, Error> {
+        Ok(self.close_between_commits(unless_filling).await?.is_some())
     }
 
     /// cladefs: closes the open segment, between commits, as [`LocalCell::close_now`] does, framing

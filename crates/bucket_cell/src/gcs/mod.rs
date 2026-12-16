@@ -60,6 +60,17 @@ pub(crate) const ENDPOINT: &str = "https://storage.googleapis.com";
 /// What its errors name as their store.
 const STORE: &str = "GCS";
 
+/// How many times a redirected read or write is made again.
+const REDIRECTS: usize = 3;
+
+fn crc32c(bytes: &[u8]) -> u32 {
+    crc_fast::checksum(crc_fast::CrcAlgorithm::Crc32Iscsi, bytes) as u32
+}
+
+fn stalled(stall: std::time::Duration) -> object_store::Error {
+    object_store::Error::Generic { store: STORE, source: Box::new(crate::client::Stalled(stall)) }
+}
+
 /// The option that says whether a bucket is zonal, in place of asking Cloud Storage
 /// (`GetBucket`, which a credential of objects alone may not be allowed): `true` or `false`.
 pub(crate) const ZONAL_OPTION: &str = "google_zonal";
@@ -370,12 +381,7 @@ impl Gcs {
     /// which moves no message for that long has stalled, and fails, as a request of
     /// `object_store`'s whose bytes stop moving does ([`crate::client`]).
     async fn moving<T>(&self, call: impl Future<Output = T>) -> object_store::Result<T> {
-        tokio::time::timeout(self.inner.stall, call).await.map_err(|_| {
-            object_store::Error::Generic {
-                store: STORE,
-                source: Box::new(crate::client::Stalled(self.inner.stall)),
-            }
-        })
+        tokio::time::timeout(self.inner.stall, call).await.map_err(|_| stalled(self.inner.stall))
     }
 
     /// Hears an answer's date, if it has one, as the bucket's clock ([`Served`], board 8467).
@@ -558,10 +564,12 @@ fn generation_of(version: Option<&str>) -> Option<i64> {
     version.map(|version| version.trim_matches('"')).and_then(|version| version.parse().ok())
 }
 
-/// The error detail of type `T`, named `name` (`google.storage.v2.BidiWriteObjectRedirectedError`
-/// and its kin), that `status` carries, if it carries one: a redirect's.
-fn detail<T: prost::Message + Default>(status: &tonic::Status, name: &str) -> Option<T> {
+/// An aborted call's redirect, if its details contain the requested message.
+fn redirected<T: prost::Message + Default>(status: &tonic::Status, name: &str) -> Option<T> {
     use prost::Message as _;
+    if status.code() != tonic::Code::Aborted {
+        return None;
+    }
     // None: details no `google.rpc.Status` holds carry no detail, as a status of none says.
     let details = gcs_proto::google::rpc::Status::decode(status.details()).ok()?;
     let suffix = format!("/{name}");

@@ -228,33 +228,35 @@ impl<B: Bucket> RoutedBucket<B> {
         self.numbered(number).await.map(drop)
     }
 
-    async fn numbered_answered(&self, number: u16, key: &str) -> Result<Arc<B>, Refused> {
+    /// Retry transport failures and an identity still being written by identity::add.
+    async fn resolve_member(&self, number: u16) -> Result<Arc<B>, crate::Error> {
         let mut failures = 0u32;
         loop {
             match self.numbered(number).await {
                 Ok(member) => return Ok(member),
-                Err(crate::Error::Refused(refusal)) => return Err(refusal),
-                Err(crate::Error::NoBucket(missing)) => {
-                    log::error!(
-                        "bucket: reaching bucket {missing}, for {key}: no bucket {missing} is recorded"
-                    );
-                    return Err(Refused::of(key, Refusal::NoBucket(missing)));
-                }
-                // Out of reach while reading identity or the registry, or a newly added bucket
-                // whose `identity` object has not yet been written by concurrent `identity::add`:
-                // asked again, as every request of a bucket is (review 483 #3050).
                 Err(err) if is_transient_route_error(&err) => {
                     failures = failures.saturating_add(1);
-                    self.pause(failures).await;
+                    self.home.pause(failures).await;
                 }
-                // cladefs: mismatched, corrupt, wrong-format or malformed-URL buckets fail for
-                // good, never retried forever (board 10446, hotbed review 94).
-                Err(err) => {
-                    log::error!("bucket: reaching bucket {number}, for {key}: {err}");
-                    return Err(Refused::of(key, Refusal::Unreadable));
-                }
+                Err(err) => return Err(err),
             }
         }
+    }
+
+    async fn numbered_answered(&self, number: u16, key: &str) -> Result<Arc<B>, Refused> {
+        self.resolve_member(number).await.map_err(|err| match err {
+            crate::Error::Refused(refusal) => refusal,
+            crate::Error::NoBucket(missing) => {
+                log::error!(
+                    "bucket: reaching bucket {missing}, for {key}: no bucket {missing} is recorded"
+                );
+                Refused::of(key, Refusal::NoBucket(missing))
+            }
+            err => {
+                log::error!("bucket: reaching bucket {number}, for {key}: {err}");
+                Refused::of(key, Refusal::Unreadable)
+            }
+        })
     }
 
     /// Whether this bucket holds a mirror of any version of `cell`, a cell of another bucket. Its
@@ -538,17 +540,7 @@ impl<B: Bucket> Bucket for RoutedBucket<B> {
         }
         // Retry only transient transport failures while resolving the member bucket; fail fast on
         // permanent errors such as `Error::NoBucket`, corrupt identity, or refusal (board 15199).
-        let mut failures = 0u32;
-        let member = loop {
-            match self.numbered(number).await {
-                Ok(member) => break member,
-                Err(err) if is_transient_route_error(&err) => {
-                    failures = failures.saturating_add(1);
-                    self.home.pause(failures).await;
-                }
-                Err(err) => return Err(err),
-            }
-        };
+        let member = self.resolve_member(number).await?;
         match crate::gates::get(&*member).await? {
             Some(gates) => {
                 member.ratchet().advance(gates)?;

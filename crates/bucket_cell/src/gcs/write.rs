@@ -9,7 +9,9 @@
 //! A write a frontend redirects (`ABORTED`, with a `BidiWriteObjectRedirectedError`) is made
 //! again with the routing token it names, a few times at most.
 
-use super::{Gcs, Layout, MAX_WRITE_CHUNK, STORE, failed, generation_of, v2};
+use super::{
+    Gcs, Layout, MAX_WRITE_CHUNK, REDIRECTS, STORE, crc32c, failed, generation_of, stalled, v2,
+};
 use bytes::Bytes;
 use futures::StreamExt as _;
 use object_store::path::Path;
@@ -17,9 +19,6 @@ use object_store::{PutMode, PutPayload};
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-
-/// How many times a write a frontend redirects is made again.
-const REDIRECTS: usize = 3;
 
 /// A write's precondition, as Cloud Storage takes it: on the object's generation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,11 +84,6 @@ impl Mode {
     }
 }
 
-/// The CRC32C of `bytes`, as Cloud Storage checks what it is sent.
-fn crc32c(bytes: &[u8]) -> u32 {
-    crc_fast::checksum(crc_fast::CrcAlgorithm::Crc32Iscsi, bytes) as u32
-}
-
 /// `bytes` as the data messages of a write from `offset`, each of [`MAX_WRITE_CHUNK`] bytes at
 /// most, each checksummed: one message of no data for none.
 fn chunks(offset: i64, payload: &[Bytes]) -> Vec<(i64, v2::ChecksummedData)> {
@@ -149,10 +143,7 @@ async fn watched<T>(
     loop {
         let still = progress.still();
         if still >= stall {
-            return Err(object_store::Error::Generic {
-                store: STORE,
-                source: Box::new(crate::client::Stalled(stall)),
-            });
+            return Err(stalled(stall));
         }
         tokio::select! {
             answered = &mut call => return Ok(answered),
@@ -163,10 +154,7 @@ async fn watched<T>(
 
 /// The redirect of a write `status` says, if it is one.
 fn redirected(status: &tonic::Status) -> Option<v2::BidiWriteObjectRedirectedError> {
-    if status.code() != tonic::Code::Aborted {
-        return None;
-    }
-    super::detail(status, "google.storage.v2.BidiWriteObjectRedirectedError")
+    super::redirected(status, "google.storage.v2.BidiWriteObjectRedirectedError")
 }
 
 /// What a write stream answers once its messages are sent: the object, once a message says it,

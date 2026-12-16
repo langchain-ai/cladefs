@@ -919,20 +919,16 @@ pub struct WalConfig {
     /// with `[[disks]].wal_dir`. All cell directories must reside on this volume.
     #[serde(default)]
     pub dir: Option<PathBuf>,
-    /// Pre-extended segment file size (4 KiB multiple, `64 KiB..=1 GiB`; default `64 MiB`).
+    /// Retired segment size. Validation rejects this setting.
     #[serde(default)]
     pub segment_bytes: Option<ByteSize>,
-    /// Number of recycled/pre-allocated spare segments to keep ready (default 2, max 64).
+    /// Retired spare segment count. Validation rejects this setting.
     #[serde(default)]
     pub preallocate_segments: Option<usize>,
-    /// Optional soft cap on total bytes retained in the host-shared POSIX WAL before new WAL
-    /// commits pause and proactively nudge pinning cells' cold uploads to flush (`>= segment_bytes`;
-    /// unset = auto-sized from the WAL filesystem's capacity minus `reserve_bytes`).
+    /// Retired WAL size limit. Use `[[disks]].cap` and `[[disks]].headroom`.
     #[serde(default)]
     pub max_bytes: Option<ByteSize>,
-    /// Filesystem free-space headroom reserved when auto-sizing WAL `max_bytes` from the WAL
-    /// mount's capacity (default `min(16 GiB, 10% of WAL volume)` on dedicated WAL volumes, board
-    /// 17272).
+    /// Retired WAL reserve. Use `[[disks]].headroom`.
     #[serde(default)]
     pub reserve_bytes: Option<ByteSize>,
     /// Optional idle grace window in seconds after cold uploads catch up before detaching
@@ -944,17 +940,6 @@ pub struct WalConfig {
 }
 
 impl WalConfig {
-    /// Default WAL segment size (64 MiB).
-    pub const DEFAULT_SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
-    /// Minimum allowed WAL segment size (64 KiB).
-    pub const MIN_SEGMENT_BYTES: u64 = 64 * 1024;
-    /// Maximum allowed WAL segment size (1 GiB).
-    pub const MAX_SEGMENT_BYTES: u64 = 1024 * 1024 * 1024;
-    /// Required WAL segment alignment (4 KiB sector).
-    pub const SECTOR_BYTES: u64 = 4096;
-    /// Maximum recycled/pre-allocated spare segments kept ready.
-    pub const MAX_PREALLOCATE_SEGMENTS: usize = 64;
-
     /// Validates `[wal]` settings.
     pub fn validate(&self) -> Result<(), String> {
         if let Some(dir) = &self.dir

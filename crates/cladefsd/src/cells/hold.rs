@@ -6,6 +6,33 @@
 
 use super::*;
 
+/// A registry's proof that it reserved a cell path for deletion.
+pub(crate) trait DeleteReservation {
+    /// Remove only the deletion marker, leaving any successor in place.
+    fn release_delete(&self, daemon: &Daemon, path: &Path);
+}
+
+/// Owns one registry's reservation across awaits and transfers to blocking work.
+/// The registry type selects the cleanup without keeping its mutex locked.
+pub(crate) struct PathSlot<R: DeleteReservation> {
+    daemon: Arc<Daemon>,
+    path: PathBuf,
+    reservation: R,
+}
+
+impl<R: DeleteReservation> PathSlot<R> {
+    /// Call under the registry lock immediately after inserting its deletion marker.
+    pub(crate) fn new(daemon: &Arc<Daemon>, path: &Path, reservation: R) -> Self {
+        Self { daemon: Arc::clone(daemon), path: path.to_owned(), reservation }
+    }
+}
+
+impl<R: DeleteReservation> Drop for PathSlot<R> {
+    fn drop(&mut self) {
+        self.reservation.release_delete(&self.daemon, &self.path);
+    }
+}
+
 /// Holds the cell at `path` for `daemon`, which no connection opens meanwhile.
 pub(crate) async fn hold(daemon: &Arc<Daemon>, path: &Path) -> Result<Hold, Errno> {
     hold_within(daemon, path, CLOSING_WAIT).await

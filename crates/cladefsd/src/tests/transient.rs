@@ -144,13 +144,6 @@ impl Rig {
         Ok(())
     }
 
-    /// A stream of its guest's, connected anew as its driver connects once its stream is lost,
-    /// its token sent, and served: its `INFO` answered.
-    #[allow(dead_code)]
-    fn guest(&self) -> Result<UnixStream, Failure> {
-        guest_at(&self.port)
-    }
-
     /// A stream of the other VM process's guest, connected anew and served.
     fn idle_guest(&mut self) -> Result<(), Failure> {
         guest_at(&self.idle.1).map(drop)

@@ -503,18 +503,6 @@ impl<D: Dir> LocalCell<D> {
         self.durability.with(Mutex::lock).local()
     }
 
-    /// Whether a previous local flush failed transiently and requeued commits for retry.
-    pub fn flush_requeued(&self) -> bool {
-        self.durability.with(Mutex::lock).requeued()
-    }
-
-    /// Whether any untaken closed WAL segment holds commits past the local durable watermark and
-    /// needs a local flush before it can be uploaded to object storage.
-    pub fn has_unflushed_closed_wal(&self) -> bool {
-        let durable = self.uploadable();
-        self.lock().wal.has_unflushed(durable)
-    }
-
     /// Makes a cell directory whose durability was deferred (board 7420) durable on disk before
     /// acknowledging any commit or sync at rest, matching [`LocalCell::flush`] without syncing
     /// raw segment logs. Fast-paths to zero locks/I/O once settled or on non-deferred cells.

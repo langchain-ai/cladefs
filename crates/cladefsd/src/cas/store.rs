@@ -145,16 +145,6 @@ async fn write_origin(dir: &Path, content: &str) -> io::Result<()> {
     .await
 }
 
-#[cfg(test)]
-pub(crate) fn write_origin_for_test(
-    dir: &Path,
-    origin_bucket: &str,
-    prefix: &str,
-) -> io::Result<()> {
-    let (_, content) = origin_marker(origin_bucket, prefix);
-    futures::executor::block_on(write_origin(dir, &content))
-}
-
 /// A pack's ID: random, its key's in the bucket.
 pub(crate) type PackId = u128;
 

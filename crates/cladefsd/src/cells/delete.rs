@@ -408,7 +408,7 @@ pub(crate) struct DeleteResult {
 
 /// Deletes the cell at `path` on `daemon`, or the fork whose handle it is, and its branch in its
 /// bucket ([`OpenCell::delete`], [`bucket_of`]): `EBUSY` while a connection has it open.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) async fn delete(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), Errno> {
     match delete_result(daemon, path).await.outcome.map_err(|err| err.errno)? {
         cladefs_core::host_cell::DeleteOutcome::Deleted => Ok(()),
@@ -416,7 +416,7 @@ pub(crate) async fn delete(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), Er
     }
 }
 
-/// Like [`delete`], returning [`DeleteResult`] so callers can clear managed disk-pool indices
+/// Deletes the cell and its branch in the bucket. Callers clear managed disk-pool indices
 /// whenever the local directory was actually removed, including when a trailing parent sync
 /// failed after `rmdir` (hotbed review 405 #2474, review 406 #2483). Bucket resolution runs AFTER
 /// `hold_alone` / locking the cell directory so concurrent path replacement cannot target the
@@ -448,7 +448,7 @@ pub(crate) async fn drop_here(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(),
     drop_here_result(daemon, path).await.outcome.map(|_| ()).map_err(|err| err.errno)
 }
 
-/// Like [`drop_here`], returning [`DeleteResult`] so callers can clear managed disk-pool indices
+/// Deletes only the local cell, leaving its branch in the bucket. Callers clear disk-pool indices
 /// whenever the local directory was actually removed, including when a trailing parent sync
 /// failed after `rmdir` (hotbed review 406 #2483).
 pub(crate) async fn drop_here_result(daemon: &Arc<Daemon>, path: PathBuf) -> DeleteResult {

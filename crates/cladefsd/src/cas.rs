@@ -712,16 +712,6 @@ pub(crate) async fn resolve_bucket_origins(
     })
 }
 
-/// Builds the durable bucket provenance string hashed into `.origin` (board 15950).
-#[cfg(test)]
-pub(crate) async fn resolve_bucket_origin(
-    bucket: &ObjectBucket,
-    url: &str,
-    endpoint: &str,
-) -> Result<String, bucket_cell::Error> {
-    resolve_bucket_origins(bucket, url, endpoint, endpoint).await.map(|(cur, _)| cur)
-}
-
 /// Starts `daemon`'s CAS as `config` says, if `[cas]` enables it: its packs on the managed disk
 /// it names (or the first) recovered (a pack a crash left open closed, every pack not yet in the
 /// bucket queued for it), its writer and uploader started, and what the bucket holds of it read

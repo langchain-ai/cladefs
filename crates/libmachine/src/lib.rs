@@ -7,14 +7,10 @@
 //! It runs on arm64 macOS, with Hypervisor.framework (Apple Silicon, macOS 15 and later: board
 //! 13063). Elsewhere the crate is empty: Firecracker is cladefs's VMM on Linux.
 //!
-//! Two kinds of machine:
-//! - [`Machine::boot_linux`] builds the arm64 board (the framework's GICv3 and timers, PSCI, a
-//!   16550 console, a PCI bus of virtio devices) and boots an arm64 `Image`. [`Machine::run`]
-//!   returns when the guest powers off or resets. [`MachineConfig::vcpus`] sets how many vCPUs
-//!   it has, each on a host thread of its own.
-//! - [`Machine::new`] builds a bare machine whose single vCPU starts at EL1 at an address you
-//!   choose, for instruction-level tests; every access no device handles is reported to the
-//!   caller.
+//! [`Machine::boot_linux`] builds the arm64 board (the framework's GICv3 and timers, PSCI, a
+//! 16550 console, a PCI bus of virtio devices) and boots an arm64 `Image`. [`Machine::run`]
+//! returns when the guest powers off or resets. [`MachineConfig::vcpus`] sets how many vCPUs
+//! it has, each on a host thread of its own.
 //!
 //! Every board machine has a virtio-vsock device whose host end is in this process
 //! ([`Machine::vsock`]), and [`agent`] talks to libmachine's guest agent over it: commands with
@@ -25,8 +21,8 @@
 //! host only where the caller's [`net::EgressPolicy`] allows.
 //!
 //! A stopped board machine can be snapshotted to a file ([`Machine::snapshot_with`]) and any
-//! number of machines restored from it ([`Snapshot`], [`Machine::restore`]), each with its RAM a
-//! copy-on-write mapping of the file, or of memory its caller keeps ([`Machine::restore_onto`]).
+//! number of machines restored from it ([`Snapshot`], [`Machine::restore_with`]), each with RAM
+//! mapped copy-on-write from the file or supplied by its caller.
 //!
 //! A machine may have cladefs's extent store devices ([`extent`]): its guest's disks (`/dev/vextN`)
 //! on cells of cladefs's extent daemon, embedded in the process, which every machine of the process
@@ -90,9 +86,7 @@ pub use exits::ExitCounts;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use extent::{CellId, ExtentCache, ExtentCell, ExtentDaemon, ExtentDaemonConfig, ExtentStore};
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub use machine::{
-    ExitReason, LinuxBoot, Machine, MachineConfig, QuiescedRam, Run, SnapshotOptions, Waited,
-};
+pub use machine::{ExitReason, LinuxBoot, Machine, MachineConfig, QuiescedRam, SnapshotOptions};
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use memory::{MemoryLayout, MemoryRegion, RegionKind};
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

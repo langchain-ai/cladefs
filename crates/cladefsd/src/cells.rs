@@ -73,12 +73,6 @@ pub(super) trait CellWriter: cell_table::Writer {
     fn connection(self: Arc<Self>) -> Option<Arc<crate::server::Connection>>;
 }
 
-/// cladefs: the VM process's connection writing the cell `key` names, if one does (tests).
-#[cfg(test)]
-pub(super) fn connection_writing(key: &Path) -> Option<Arc<crate::server::Connection>> {
-    table().writer(key).and_then(CellWriter::connection)
-}
-
 /// Holds the cell `key` names on `daemon` for `connection` to write it, once a connection whose VM
 /// process is gone lets it go, waiting at most [`CLOSING_WAIT`] (`EBUSY`), holding no thread
 /// meanwhile: `EBUSY` while a connection not going writes it. cladefs: the cell kept open of it

@@ -217,8 +217,7 @@ if part shuttle; then
     )
 fi
 # The scripts' own tests, and that each hand mutant's patch or edits apply as they are: one that
-# stopped applying would test nothing (guest/sim's need a kernel tree, so are CI's guest-sim job's,
-# but for those of its model of Fxfs, which crates/fxfs-sim-diff runs).
+# stopped applying would test nothing.
 if part scripts; then
     "$root/scripts/check-subsystem-verification.py"
     "$root/scripts/rust-rules.py"

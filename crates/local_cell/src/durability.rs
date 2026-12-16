@@ -95,13 +95,6 @@ pub fn durability_lags_on(host: &crate::Host) -> Lags {
     *host.durability_lags.lock().unwrap()
 }
 
-/// cladefs: how long the process's default host's cells' commits waited to be made durable outside
-/// `madsim` ([`Lags`]).
-#[cfg(not(madsim))]
-pub fn durability_lags() -> Lags {
-    durability_lags_on(crate::Host::process())
-}
-
 /// The commits due to be made durable, which a flush takes, oldest first, and the epoch of the
 /// last.
 pub(crate) struct Due<T> {

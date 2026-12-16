@@ -675,10 +675,10 @@ impl Drop for Reserved {
 /// Holds a cell's canonical path in `daemon.migrations.outgoing` while `DeleteCell` or `DropCell`
 /// removes it (board 5376): refuses deletion with `EBUSY` if any migration of the cell is
 /// preparing, moving, or handing over, and blocks any new `MigrateCell` until deletion finishes.
-pub(super) struct DeleteGuard {
-    daemon: Arc<Daemon>,
-    path: PathBuf,
-}
+pub(super) type DeleteGuard = crate::cells::PathSlot<Deleting>;
+
+/// Only this module can construct a reservation for this registry.
+pub(super) struct Deleting(());
 
 pub(super) fn guard_delete(daemon: &Arc<Daemon>, path: &Path) -> Result<DeleteGuard, Errno> {
     let mut outgoing = daemon.migrations.outgoing.lock().unwrap();
@@ -686,14 +686,14 @@ pub(super) fn guard_delete(daemon: &Arc<Daemon>, path: &Path) -> Result<DeleteGu
         return Err(Errno::EBUSY);
     }
     outgoing.insert(path.to_owned(), Underway::Deleting);
-    Ok(DeleteGuard { daemon: Arc::clone(daemon), path: path.to_owned() })
+    Ok(DeleteGuard::new(daemon, path, Deleting(())))
 }
 
-impl Drop for DeleteGuard {
-    fn drop(&mut self) {
-        let mut outgoing = self.daemon.migrations.outgoing.lock().unwrap();
-        if let Some(Underway::Deleting) = outgoing.get(&self.path) {
-            outgoing.remove(&self.path);
+impl crate::cells::DeleteReservation for Deleting {
+    fn release_delete(&self, daemon: &Daemon, path: &Path) {
+        let mut outgoing = daemon.migrations.outgoing.lock().unwrap();
+        if let Some(Underway::Deleting) = outgoing.get(path) {
+            outgoing.remove(path);
         }
     }
 }

@@ -432,17 +432,6 @@ pub fn create_host_on(
     create_host_with_on(host, path, description, bucket, kind, |_| Ok(()))
 }
 
-/// [`create_host_on`] on the process's default host outside `madsim`.
-#[cfg(not(madsim))]
-pub fn create_host(
-    path: &Path,
-    description: Description,
-    bucket: &str,
-    kind: Kind,
-) -> Result<(), Error> {
-    create_host_on(Host::process(), path, description, bucket, kind)
-}
-
 /// cladefs: makes a new cell at `path` on `host` as [`create_host_on`] does, `extra` writing what
 /// else its directory holds into its making first, made durable with its description at once
 /// ([`Making`](crate::Making), board 7420).
@@ -539,18 +528,6 @@ pub fn create_host_at_version_on(
     )
 }
 
-/// [`create_host_at_version_on`] on the process's default host outside `madsim`.
-#[cfg(not(madsim))]
-pub fn create_host_at_version(
-    path: &Path,
-    description: Description,
-    bucket: &str,
-    kind: Kind,
-    version: u64,
-) -> Result<(), Error> {
-    create_host_at_version_on(Host::process(), path, description, bucket, kind, version)
-}
-
 /// cladefs: the cell at `path` on `host` is whole, as its maker made it ([`LocalCell::made`],
 /// TASK-196): the file saying it is not goes, durably, its maker having let it go.
 pub fn made_host_on(host: &Arc<Host>, path: &Path) -> Result<(), Error> {
@@ -583,12 +560,6 @@ pub fn made_host_on(host: &Arc<Host>, path: &Path) -> Result<(), Error> {
         }
     }
     Ok(())
-}
-
-/// [`made_host_on`] on the process's default host outside `madsim`.
-#[cfg(not(madsim))]
-pub fn made_host(path: &Path) -> Result<(), Error> {
-    made_host_on(Host::process(), path)
 }
 
 /// Marker payload written into `UNMADE` for newly minted untaken bucket roots or forks
@@ -668,11 +639,6 @@ pub fn mark_unmade_owned_head_on(
     file.set_len(payload.len() as u64)?;
     file.sync_all()?;
     host_fs::sync_dir(path)
-}
-
-/// Convenience helper marking `path`'s `UNMADE` file as [`bucket_cell::lifecycle::UnmadeHead::Untaken`].
-pub fn mark_unmade_owned_on(path: &Path) -> std::io::Result<()> {
-    mark_unmade_owned_head_on(path, bucket_cell::lifecycle::UnmadeHead::Untaken)
 }
 
 /// Inspects `path`'s `UNMADE` marker file safely (`O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, regular
@@ -945,12 +911,6 @@ pub fn left_unmade_on(host: &Host, path: &Path) {
     left_unmade_with_ownership_on(host, path, None);
 }
 
-/// [`left_unmade_on`] on the process's default host outside `madsim`.
-#[cfg(not(madsim))]
-pub fn left_unmade(path: &Path) {
-    left_unmade_on(Host::process(), path);
-}
-
 /// cladefs: whether `path` is a directory a cell's making left unmade on `host` (TASK-79.84,
 /// TASK-196, board 10506). A `stat` that fails says neither: its error, which a caller removing
 /// what is unmade must not take for "unmade", a whole cell's description unread (board 14795).
@@ -994,12 +954,6 @@ pub fn unmade_marked_host_on(host: &Host, path: &Path) -> std::io::Result<bool> 
         return Ok(true);
     }
     left_unmade
-}
-
-/// [`unmade_host_on`] on the process's default host outside `madsim`.
-#[cfg(not(madsim))]
-pub fn unmade_host(path: &Path) -> std::io::Result<bool> {
-    unmade_host_on(Host::process(), path)
 }
 
 /// cladefs: places the cell at `path` on `host` (TASK-39.7, TASK-681): a cell made here whose
@@ -1489,14 +1443,8 @@ pub fn promote_host_dir_on(
         .with_context(|| format!("converting promoted cell directory {}", path.display()))
 }
 
-/// [`place_host_on`] on the process's default host outside `madsim`.
-#[cfg(not(madsim))]
-pub fn place_host(path: &Path, token: u64, force: bool) -> Result<(), Error> {
-    place_host_on(Host::process(), path, token, force)
-}
-
 /// cladefs: places the cell in `dir` at the placement whose fencing token is `token`, its takings
-/// forced if `force`, as [`place_host`] places a host's cell: its description rewritten, durably.
+/// forced if `force`, as [`place_host_on`] places a host's cell: its description rewritten, durably.
 pub fn place<D: Dir>(dir: &D, token: u64, force: bool) -> Result<(), Error> {
     place_meta(dir, token, force).map(|_| ())
 }
@@ -1538,7 +1486,7 @@ pub fn place_open_cell(
 }
 
 /// cladefs: the fencing token of the placement of the cell at `path`, if it was placed
-/// ([`place_host`]).
+/// ([`place_host_on`]).
 pub fn host_token(path: &Path) -> Result<Option<u64>, Error> {
     Ok(cell_file(path)?.token)
 }
@@ -1776,15 +1724,6 @@ async fn delete_host_inner(
     #[cfg(all(unix, not(madsim)))]
     drop(fd);
     Ok(true)
-}
-
-/// [`delete_host_on`] on the process's default host outside `madsim`.
-#[cfg(not(madsim))]
-pub async fn delete_host(
-    path: &Path,
-    before: impl AsyncFnOnce(CellId) -> Result<(), Error>,
-) -> Result<(), Error> {
-    delete_host_on(Host::process(), path, before).await
 }
 
 /// The name a cell's description goes by as its directory goes ([`remove_cell_dir_on`]): its
@@ -2277,13 +2216,7 @@ pub fn remove_empty_cell_dir_on(
     locked.remove_if_empty(host)
 }
 
-/// [`remove_cell_dir_on`] on the process's default host outside `madsim`.
-#[cfg(not(madsim))]
-pub fn remove_cell_dir(cell_dir: &Path) -> Result<(), Error> {
-    remove_cell_dir_on(Host::process(), cell_dir)
-}
-
-/// cladefs: whether the directory at `path` is a cell's going ([`remove_cell_dir`]): its
+/// cladefs: whether the directory at `path` is a cell's going ([`remove_cell_dir_on`]): its
 /// description renamed, the rest going, a removal stopped part way among them, which removing it
 /// again finishes (board 5730).
 pub fn deleting_host(path: &Path) -> std::io::Result<bool> {
@@ -3711,7 +3644,7 @@ fn entry_exists(path: &Path) -> std::io::Result<bool> {
     }
 }
 
-/// Removes the directory of the cell at `cell_dir`, as [`remove_cell_dir`] says.
+/// Removes the directory of the cell at `cell_dir`, as [`remove_cell_dir_on`] says.
 fn remove_cell(cell_dir: &Path) -> Result<(), Error> {
     let name = DELETED;
     let deleted = cell_dir.join(name);
@@ -3868,7 +3801,7 @@ fn parent(path: &Path) -> &Path {
 }
 
 /// The changes a deletion makes to the host's file system as it removes a cell directory
-/// ([`remove_cell_dir`]): std's, each a step, which a test records, and stops after a number of, as
+/// ([`remove_cell_dir_on`]): std's, each a step, which a test records, and stops after a number of, as
 /// a crash would stop them (TASK-79.77).
 mod removals {
     use std::io;
@@ -3968,12 +3901,6 @@ pub fn host_local_checkpoint_on(
     crate::LocalCheckpoint::read(&HostDir::new_on(host, path)?).map(Some)
 }
 
-/// [`host_local_checkpoint_on`] on the process's default host outside `madsim`.
-#[cfg(not(madsim))]
-pub fn host_local_checkpoint(path: &Path) -> Result<Option<crate::LocalCheckpoint>, Error> {
-    host_local_checkpoint_on(Host::process(), path)
-}
-
 /// cladefs: makes a new ephemeral cell at `path` on `host` (doc-25, TASK-698.3).
 pub fn create_host_ephemeral_on(
     host: &Arc<Host>,
@@ -3990,29 +3917,6 @@ pub fn create_host_ephemeral_on(
         description,
         Some(bucket),
         Some(kind),
-        checkpoint,
-        encrypting,
-        extra,
-    )
-}
-
-/// [`create_host_ephemeral_on`] on the process's default host outside `madsim`.
-#[cfg(not(madsim))]
-pub fn create_host_ephemeral(
-    path: &Path,
-    description: Description,
-    bucket: &str,
-    kind: Kind,
-    checkpoint: &crate::LocalCheckpoint,
-    encrypting: (&extent_frame::Secret, extent_frame::KeyId),
-    extra: impl FnOnce(&mut crate::Making<'_, HostDir>) -> Result<(), Error>,
-) -> Result<(), Error> {
-    create_host_ephemeral_on(
-        Host::process(),
-        path,
-        description,
-        bucket,
-        kind,
         checkpoint,
         encrypting,
         extra,

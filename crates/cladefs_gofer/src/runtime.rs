@@ -874,7 +874,7 @@ mod tests {
         grown_size: u64,
     ) -> CellId {
         let seed_conn = DaemonConnection::connect(vm_sock).unwrap();
-        let seed_client = Arc::new(seed_conn.create_disk_cell(0, grown_size * 2).unwrap());
+        let seed_client = Arc::new(seed_conn.create_cell(0, grown_size * 2).unwrap());
         let cell_id = CellId { tenant: seed_client.tenant(), id: seed_client.cell() };
         {
             let dev = DaemonDevice::new(Arc::clone(&seed_client)).unwrap();

@@ -369,7 +369,6 @@ impl DaxWindow {
     /// cladefs: the sealed extent mapped at `offset`, and the offset in it of the logical block
     /// `offset` is in, if one is mapped there: what a trace of the guest's reads names a fault by
     /// (TASK-702.1).
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn extent_at(&self, offset: u64) -> Option<(ExtentId, u64)> {
         let unit = self.0.unit;
         let state = self.0.state.with(Mutex::lock);
@@ -389,7 +388,6 @@ impl DaxWindow {
 
     /// cladefs: its gauges, which follow its mappings as they change, and fall to nothing as it
     /// goes: one window's of what [`live`] counts of them all (TASK-111.5).
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn gauges(&self) -> Arc<Gauges> {
         self.0.state.with(Mutex::lock).gauges.clone()
     }
@@ -547,7 +545,6 @@ impl Gauges {
     }
 
     /// The window's mappings, as of now.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn live(&self) -> Live {
         Live {
             mappings: self.mappings.load(Ordering::Relaxed),
@@ -563,7 +560,6 @@ static WINDOWS: std::sync::Mutex<Vec<std::sync::Weak<Gauges>>> = std::sync::Mute
 
 /// Windows' mappings, as of now: the process's, all windows' ([`live`]), or one window's
 /// ([`Gauges::live`]).
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Live {
     /// Their mapped ranges.
@@ -577,7 +573,6 @@ pub struct Live {
 }
 
 /// The process's windows' mappings, as of now: every window's gauges, added up.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn live() -> Live {
     let mut windows = WINDOWS.lock().unwrap();
     windows.retain(|gauges| gauges.strong_count() > 0);

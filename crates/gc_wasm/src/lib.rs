@@ -13,7 +13,7 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 use base32_id::Short;
-use bucket_cell::gc_metrics::{Merge as _, SweepReport};
+use bucket_cell::gc_metrics::SweepReport;
 use bucket_cell::layout::{self, CellId};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -53,8 +53,7 @@ pub struct CollectResult {
     /// (`"swept"`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub left: Option<&'static str>,
-    /// Per-cell GC metrics snapshot (formats, histograms, per-tenant accounting), mergeable
-    /// across fan-out workers with [`merge_reports`].
+    /// Per-cell GC metrics snapshot (formats, histograms, per-tenant accounting).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metrics: Option<SweepReport>,
 }
@@ -147,18 +146,6 @@ pub fn parse_holder(text: &str) -> Result<u64, String> {
 pub fn is_foreign_bucket(own_number: Option<u16>, cell: CellId) -> bool {
     let Some(own) = own_number else { return false };
     layout::routed_to(&cell.prefix()).is_some_and(|of| of != own)
-}
-
-/// Folds a JSON array of per-cell or partial [`SweepReport`] values into a single merged JSON
-/// [`SweepReport`] (for fan-out/fan-in Cloudflare Workers sweeps).
-pub fn merge_reports(reports_json: &str) -> Result<String, String> {
-    let parts: Vec<SweepReport> = serde_json::from_str(reports_json)
-        .map_err(|err| format!("invalid reports JSON array: {err}"))?;
-    let mut merged = SweepReport::default();
-    for part in parts {
-        merged.merge(part);
-    }
-    serde_json::to_string(&merged).map_err(|err| format!("serializing merged report: {err}"))
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -537,13 +524,6 @@ mod wasm_api {
             Err(err) => return Err(err_to_js(err)),
         };
         to_json(&result)
-    }
-
-    /// Merges a JSON array of [`SweepReport`] objects (from fan-out `collectCell` calls) into a
-    /// single aggregated JSON [`SweepReport`].
-    #[wasm_bindgen(js_name = "mergeMetrics")]
-    pub fn merge_metrics(reports_json: &str) -> Result<String, JsValue> {
-        merge_reports(reports_json).map_err(err_to_js)
     }
 
     /// Runs a read-only dry-run GC pass over one cell, returning JSON [`DryRunResult`].

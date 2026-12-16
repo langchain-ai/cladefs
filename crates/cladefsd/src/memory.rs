@@ -1163,7 +1163,7 @@ pub fn set_in_flight(tenant: Option<u64>, bytes: Option<u64>) -> Result<(), Errn
     set_in_flight_on(Daemon::process(), tenant, bytes)
 }
 
-pub use cladefs_wire::in_flight::{DefaultBudget, InFlight};
+pub use crate::in_flight::{DefaultBudget, InFlight};
 
 /// cladefs: how many bytes in flight each live tenant reserves within `total_in_flight` before
 /// other tenants can borrow above their own reserved shares (mirrors `RESERVED_CONNECTIONS`,

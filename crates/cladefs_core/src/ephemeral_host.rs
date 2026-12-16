@@ -1791,12 +1791,9 @@ async fn read_bounded<T: DeserializeOwned>(
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 fn parse_header_version(found: &[u8]) -> Result<u32, Error> {
     let version = std::str::from_utf8(found)
-        // Only numeric staging names participate in this scan.
+        // Invalid UTF-8 and malformed digits both mean a malformed header.
         .ok()
-        .and_then(|line| line.strip_prefix(HEADER))
-        .filter(|digits| !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()))
-        // Only numeric staging names participate in this scan.
-        .and_then(|digits| digits.parse::<u32>().ok());
+        .and_then(|line| formats::header_version(line, HEADER));
     let Some(version) = version else {
         let found = String::from_utf8_lossy(found).chars().take(64).collect();
         return Err(Error::new(Format { found }));

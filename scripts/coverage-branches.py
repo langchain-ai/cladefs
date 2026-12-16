@@ -50,7 +50,8 @@ PROTOCOL = {
         "cladefsd/src/migration/target.rs",
         "cladefs_core/src/host_cell.rs",
         "cladefs_core/src/open_cell.rs",
-        "cladefs_core/src/open_cell/opening.rs",
+        *(f"cladefs_core/src/open_cell/{part}.rs" for part in (
+            "forks", "opening", "versions", "window")),
     },
 }
 
