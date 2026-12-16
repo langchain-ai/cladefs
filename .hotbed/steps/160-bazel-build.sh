@@ -16,10 +16,10 @@ export CARGO_BAZEL_TIMEOUT="${CARGO_BAZEL_TIMEOUT:-1800}"
 bazel_cmd=(bazel --local_startup_timeout_secs=300 "--host_jvm_args=-Xmx${heap_gib}g")
 trap '"${bazel_cmd[@]}" shutdown' EXIT
 
-# Gazelle runs the Go compiler during repository setup, outside --jobs.
-# Finish that cold bootstrap before the Rust repositories compete for I/O
-# (board 17781). Analyze only the client since daemon_test builds cladefsd.
-"${bazel_cmd[@]}" build --jobs="$jobs" --nobuild //go/cladefsd/v1:cladefsdv1
+# Fetch one go_repository to build Gazelle's tools before Rust repositories
+# compete for I/O outside --jobs (board 17781). Fetch by repo so protobuf
+# toolchains and the client graph wait for the grouped build (board 17981).
+"${bazel_cmd[@]}" fetch --jobs="$jobs" --repo=@org_golang_google_grpc
 "${bazel_cmd[@]}" build --jobs="$jobs" \
   //vendor:sashiko_opt \
   //:release_bins \
