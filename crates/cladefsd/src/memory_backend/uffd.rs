@@ -3,10 +3,15 @@
 // found in the LICENSE file.
 
 //! The userfaultfd a VM process hands its memory backend: the faults it reads, and the pages it
-//! installs, each by an ioctl on the descriptor (`include/uapi/linux/userfaultfd.h`).
+//! installs, protects and wakes (`include/uapi/linux/userfaultfd.h`).
+//!
+//! The memory backend reaches it through [`Userfaultfd`] alone, so that a simulated VM's can stand
+//! in for a VM process's (board 17735). [`Kernel`] is the kernel's: each call an ioctl on the
+//! descriptor the VM process handed over.
 
 // VM userfaultfd descriptor runs outside the simulation.
 use std::fs::File;
+use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -28,7 +33,8 @@ const UFFDIO_CONTINUE: u64 = ioc(IOC_READ_WRITE, 0x07, size_of::<Continue>());
 /// `UFFDIO_REGISTER_MODE_WP`.
 const UFFDIO_REGISTER_MODE_WP: u64 = 1 << 1;
 /// `UFFDIO_COPY_MODE_DONTWAKE`: install the copy without waking parked fault waiters (caller wakes
-/// explicitly via [`Uffd::wake`] only after final health checks succeed; review 398 finding 2431).
+/// explicitly via [`Userfaultfd::wake`] only after final health checks succeed; review 398 finding
+/// 2431).
 const UFFDIO_COPY_MODE_DONTWAKE: u64 = 1 << 0;
 /// `UFFDIO_COPY_MODE_WP`: the page installed write-protected.
 const UFFDIO_COPY_MODE_WP: u64 = 1 << 1;
@@ -111,8 +117,78 @@ pub(super) enum Next {
     Nothing,
 }
 
-/// A VM process's userfaultfd, handed over.
-pub(super) struct Uffd {
+/// How a page is installed ([`Userfaultfd::copy_with`], [`Userfaultfd::continue_with`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Install {
+    /// Write-protected, so that a store to it faults (`UFFDIO_*_MODE_WP`): in a range registered
+    /// so, a disk's, whose writes the kernel tracks (board 14870).
+    pub protected: bool,
+    /// Waking what waits on it, which retries its access; when not, the caller wakes it with
+    /// [`Userfaultfd::wake`] once its final checks pass (`UFFDIO_*_MODE_DONTWAKE`, review 398
+    /// finding 2431).
+    pub wake: bool,
+}
+
+/// A VM's userfaultfd: the faults on its guest memory the backend reads, and the pages it installs,
+/// protects and wakes, as `include/uapi/linux/userfaultfd.h` says.
+pub(super) trait Userfaultfd: Send + Sync {
+    /// The next page fault, waiting up to `timeout_ms` for one, or for `also` to be readable, if
+    /// given. Other events (such as `UFFD_EVENT_REMAP`) are passed over as [`Next::Nothing`].
+    fn next(&self, timeout_ms: i32, also: Option<BorrowedFd<'_>>) -> io::Result<Next>;
+
+    /// Installs a private copy of `bytes` at `start` (`UFFDIO_COPY`): `EEXIST` of a page there
+    /// already.
+    fn copy_with(&self, start: u64, bytes: &[u8], install: Install) -> io::Result<()>;
+
+    /// Installs the file's pages at `start`, `len` bytes, read-only in a private mapping, a store
+    /// copying them in the kernel (`UFFDIO_CONTINUE`): `EEXIST` of a page there already.
+    fn continue_with(&self, start: u64, len: u64, install: Install) -> io::Result<()>;
+
+    /// Sets (`protected`) or clears write-protection on the `len` bytes at `start`, waking what
+    /// waited on a write-protect fault when clearing (board 14870).
+    fn writeprotect(&self, start: u64, len: u64, protected: bool) -> io::Result<()>;
+
+    /// Registers `[start, start + len)` in the VM's address space for write-protection faults
+    /// (`UFFDIO_REGISTER_MODE_WP`): used a while to freeze an unregistered `Entry::Zeros` range
+    /// for cold-node reclaim or an over-budget discard's collapse.
+    fn register_wp(&self, start: u64, len: u64) -> io::Result<()>;
+
+    /// Unregisters `[start, start + len)`, so that skipped `Entry::Zeros` ranges regain full THP
+    /// eligibility.
+    fn unregister(&self, start: u64, len: u64) -> io::Result<()>;
+
+    /// Wakes what faulted on the `len` bytes at `start`, which retries its access.
+    fn wake(&self, start: u64, len: u64) -> io::Result<()>;
+
+    /// Installs a private copy of `bytes` at `start`, waking what waits on it; write-protected if
+    /// `protected`, in a range registered so: a disk's, whose writes the kernel tracks (board
+    /// 14870), where an unprotected copy would be taken for one the guest wrote.
+    fn copy(&self, start: u64, bytes: &[u8], protected: bool) -> io::Result<()> {
+        self.copy_with(start, bytes, Install { protected, wake: true })
+    }
+
+    /// [`Userfaultfd::copy`], waking nothing: what waits stays parked until the caller calls
+    /// [`Userfaultfd::wake`] after its final health checks (review 398 finding 2431).
+    fn copy_dontwake(&self, start: u64, bytes: &[u8], protected: bool) -> io::Result<()> {
+        self.copy_with(start, bytes, Install { protected, wake: false })
+    }
+
+    /// Installs the file's pages at `start`, `len` bytes, waking what waits on them;
+    /// write-protected if `protected`, so a disk's first store faults and marks the page dirty
+    /// (board 14870).
+    fn continue_(&self, start: u64, len: u64, protected: bool) -> io::Result<()> {
+        self.continue_with(start, len, Install { protected, wake: true })
+    }
+
+    /// [`Userfaultfd::continue_`], waking nothing: what waits stays parked until the caller calls
+    /// [`Userfaultfd::wake`] after its final health checks (review 398 finding 2431).
+    fn continue_dontwake(&self, start: u64, len: u64, protected: bool) -> io::Result<()> {
+        self.continue_with(start, len, Install { protected, wake: false })
+    }
+}
+
+/// A VM process's userfaultfd, handed over: the kernel's.
+pub(super) struct Kernel {
     file: File,
     /// Whether `preadv2(..., RWF_NOWAIT)` is supported on this userfaultfd (Linux 6.10+, where
     /// `userfaultfd` implements `->read_iter` and sets `FMODE_NOWAIT`). Cleared once `EOPNOTSUPP`
@@ -121,32 +197,69 @@ pub(super) struct Uffd {
     rwf_nowait: AtomicBool,
 }
 
-impl Uffd {
+impl Kernel {
     /// `file`, checked to be a userfaultfd: its anonymous inode's.
-    pub fn new(file: File) -> std::io::Result<Self> {
+    pub fn new(file: File) -> io::Result<Self> {
         let fd = format!("/proc/self/fd/{}", file.as_raw_fd());
         // Inspecting procfs fd target for userfaultfd validation runs outside the simulation.
         let is = std::fs::read_link(fd)?;
         if is.as_os_str() != "anon_inode:[userfaultfd]" {
-            return Err(std::io::Error::other(format!(
-                "{} in place of a userfaultfd",
-                is.display()
-            )));
+            return Err(io::Error::other(format!("{} in place of a userfaultfd", is.display())));
         }
         Ok(Self { file, rwf_nowait: AtomicBool::new(true) })
     }
 
-    /// The next page fault, waiting up to `timeout_ms` for one, or for `also` to be readable,
-    /// if given. Non-pagefault events (such as `UFFD_EVENT_REMAP`) are drained and reported as
-    /// [`Next::Nothing`].
-    ///
+    /// Reads one `uffd_msg` without blocking: prefers `preadv2(..., RWF_NOWAIT)` on Linux 6.10+,
+    /// falling back on `EOPNOTSUPP` to `read(2)` after verifying `O_NONBLOCK` is still set.
+    fn read_msg(&self, msg: &mut Msg) -> io::Result<usize> {
+        let fd = self.file.as_raw_fd();
+        if self.rwf_nowait.load(Ordering::Relaxed) {
+            let mut iov =
+                libc::iovec { iov_base: (msg as *mut Msg).cast(), iov_len: size_of::<Msg>() };
+            // SAFETY: Reads one message, plain data, as large as the kernel writes one, at once.
+            let read = unsafe { libc::preadv2(fd, &mut iov, 1, -1, libc::RWF_NOWAIT) };
+            if read >= 0 {
+                return Ok(read as usize);
+            }
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::EOPNOTSUPP) {
+                return Err(err);
+            }
+            self.rwf_nowait.store(false, Ordering::Relaxed);
+        }
+        // SAFETY: Reads the open file description's status flags.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if flags & libc::O_NONBLOCK == 0 {
+            return Err(io::Error::other("the userfaultfd was made blocking"));
+        }
+        // SAFETY: Reads one message, plain data, as large as the kernel writes one, at once.
+        let read = unsafe { libc::read(fd, (msg as *mut Msg).cast(), size_of::<Msg>()) };
+        if read < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(read as usize)
+    }
+
+    fn ioctl(&self, request: u64, arg: *mut libc::c_void) -> io::Result<()> {
+        // SAFETY: An ioctl of the userfaultfd's, with the argument its request takes.
+        if unsafe { libc::ioctl(self.file.as_raw_fd(), request as _, arg) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+impl Userfaultfd for Kernel {
     /// The descriptor's file is the VM process's too, which may make it blocking: a poll of it
     /// fails then, at once, which ends the VM. On Linux 6.10+, `preadv2(..., RWF_NOWAIT)` reads
     /// without waiting regardless of `O_NONBLOCK` so no read waits for ever even if the VM process
     /// clears `O_NONBLOCK` after `poll`; on older kernels where `RWF_NOWAIT` returns `EOPNOTSUPP`,
     /// it falls back to `read(2)` after re-checking `O_NONBLOCK` via `fcntl(F_GETFL)` (board
     /// 15444).
-    pub fn next(&self, timeout_ms: i32, also: Option<BorrowedFd<'_>>) -> std::io::Result<Next> {
+    fn next(&self, timeout_ms: i32, also: Option<BorrowedFd<'_>>) -> io::Result<Next> {
         let pollfd = |fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
         let mut polls =
             [pollfd(self.file.as_raw_fd()), pollfd(also.map_or(-1, |fd| fd.as_raw_fd()))];
@@ -154,16 +267,16 @@ impl Uffd {
         match unsafe { libc::poll(polls.as_mut_ptr(), 2, timeout_ms) } {
             0 => return Ok(Next::Nothing),
             polled if polled < 0 => {
-                let err = std::io::Error::last_os_error();
+                let err = io::Error::last_os_error();
                 return match err.kind() {
-                    std::io::ErrorKind::Interrupted => Ok(Next::Nothing),
+                    io::ErrorKind::Interrupted => Ok(Next::Nothing),
                     _ => Err(err),
                 };
             }
             _ => {}
         }
         if polls[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-            return Err(std::io::Error::other("the userfaultfd polls as an error: made blocking"));
+            return Err(io::Error::other("the userfaultfd polls as an error: made blocking"));
         }
         if polls[0].revents & libc::POLLIN == 0 {
             return Ok(if polls[1].revents != 0 { Next::Also } else { Next::Nothing });
@@ -173,10 +286,7 @@ impl Uffd {
             Ok(read) => read,
             // Woken before it was read, read by the VM process, or interrupted by a signal.
             Err(err)
-                if matches!(
-                    err.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-                ) =>
+                if matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) =>
             {
                 return Ok(Next::Nothing);
             }
@@ -190,125 +300,12 @@ impl Uffd {
         Ok(Next::Fault(Fault { address: msg.address, wp, minor }))
     }
 
-    /// Reads one `uffd_msg` without blocking: prefers `preadv2(..., RWF_NOWAIT)` on Linux 6.10+,
-    /// falling back on `EOPNOTSUPP` to `read(2)` after verifying `O_NONBLOCK` is still set.
-    fn read_msg(&self, msg: &mut Msg) -> std::io::Result<usize> {
-        let fd = self.file.as_raw_fd();
-        if self.rwf_nowait.load(Ordering::Relaxed) {
-            let mut iov =
-                libc::iovec { iov_base: (msg as *mut Msg).cast(), iov_len: size_of::<Msg>() };
-            // SAFETY: Reads one message, plain data, as large as the kernel writes one, at once.
-            let read = unsafe { libc::preadv2(fd, &mut iov, 1, -1, libc::RWF_NOWAIT) };
-            if read >= 0 {
-                return Ok(read as usize);
-            }
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() != Some(libc::EOPNOTSUPP) {
-                return Err(err);
-            }
-            self.rwf_nowait.store(false, Ordering::Relaxed);
-        }
-        // SAFETY: Reads the open file description's status flags.
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-        if flags < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        if flags & libc::O_NONBLOCK == 0 {
-            return Err(std::io::Error::other("the userfaultfd was made blocking"));
-        }
-        // SAFETY: Reads one message, plain data, as large as the kernel writes one, at once.
-        let read = unsafe { libc::read(fd, (msg as *mut Msg).cast(), size_of::<Msg>()) };
-        if read < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        Ok(read as usize)
-    }
-
-    /// Installs the file's pages at `start`, `len` bytes, read-only in a private mapping (a store
-    /// copies them in the kernel), waking what waits on them: `EEXIST` of a page there already.
-    /// Write-protected if `protected`, so a disk's first store faults and marks the page dirty
-    /// (board 14870).
-    pub fn continue_(&self, start: u64, len: u64, protected: bool) -> std::io::Result<()> {
-        self.continue_inner(start, len, protected, false)
-    }
-
-    /// Like [`Uffd::continue_`], but sets `UFFDIO_CONTINUE_MODE_DONTWAKE` so waiting threads stay
-    /// parked until the caller explicitly invokes [`Uffd::wake`] after final health validation
-    /// (review 398 finding 2431).
-    pub fn continue_dontwake(&self, start: u64, len: u64, protected: bool) -> std::io::Result<()> {
-        self.continue_inner(start, len, protected, true)
-    }
-
-    fn continue_inner(
-        &self,
-        start: u64,
-        len: u64,
-        protected: bool,
-        dontwake: bool,
-    ) -> std::io::Result<()> {
+    fn copy_with(&self, start: u64, bytes: &[u8], install: Install) -> io::Result<()> {
         let mut mode = 0;
-        if dontwake {
-            mode |= UFFDIO_CONTINUE_MODE_DONTWAKE;
-        }
-        if protected {
-            mode |= UFFDIO_CONTINUE_MODE_WP;
-        }
-        let mut arg = Continue { range: Range { start, len }, mode, mapped: 0 };
-        self.ioctl(UFFDIO_CONTINUE, (&mut arg as *mut Continue).cast())
-    }
-
-    /// Registers `[start, start + len)` in the VM's address space for `UFFDIO_REGISTER_MODE_WP`
-    /// (used temporarily when freezing an unregistered `Entry::Zeros` range for cold-node reclaim
-    /// or over-budget discard collapse).
-    pub fn register_wp(&self, start: u64, len: u64) -> std::io::Result<()> {
-        let mut arg =
-            Register { range: Range { start, len }, mode: UFFDIO_REGISTER_MODE_WP, ioctls: 0 };
-        self.ioctl(UFFDIO_REGISTER, (&mut arg as *mut Register).cast())
-    }
-
-    /// Unregisters `[start, start + len)` from userfaultfd so skipped `Entry::Zeros` ranges
-    /// regain full THP eligibility.
-    pub fn unregister(&self, start: u64, len: u64) -> std::io::Result<()> {
-        let mut arg = Range { start, len };
-        self.ioctl(UFFDIO_UNREGISTER, (&mut arg as *mut Range).cast())
-    }
-
-    /// Sets (`protected`) or clears write-protection on the `len` bytes at `start`, waking what
-    /// waited on a write-protect fault when clearing (board 14870).
-    pub fn writeprotect(&self, start: u64, len: u64, protected: bool) -> std::io::Result<()> {
-        let mut arg = WriteProtect {
-            range: Range { start, len },
-            mode: if protected { UFFDIO_WRITEPROTECT_MODE_WP } else { 0 },
-        };
-        self.ioctl(UFFDIO_WRITEPROTECT, (&mut arg as *mut WriteProtect).cast())
-    }
-
-    /// Installs a private copy of `bytes` at `start`, waking what waits on it; write-protected if
-    /// `protected`, in a range registered so: a disk's, whose writes the kernel tracks (board
-    /// 14870), where an unprotected copy would be taken for one the guest wrote.
-    pub fn copy(&self, start: u64, bytes: &[u8], protected: bool) -> std::io::Result<()> {
-        self.copy_inner(start, bytes, protected, false)
-    }
-
-    /// Like [`Uffd::copy`], but sets `UFFDIO_COPY_MODE_DONTWAKE` so parked readers remain blocked
-    /// until the caller explicitly calls [`Uffd::wake`] after final health validation (review 398
-    /// finding 2431).
-    pub fn copy_dontwake(&self, start: u64, bytes: &[u8], protected: bool) -> std::io::Result<()> {
-        self.copy_inner(start, bytes, protected, true)
-    }
-
-    fn copy_inner(
-        &self,
-        start: u64,
-        bytes: &[u8],
-        protected: bool,
-        dontwake: bool,
-    ) -> std::io::Result<()> {
-        let mut mode = 0;
-        if dontwake {
+        if !install.wake {
             mode |= UFFDIO_COPY_MODE_DONTWAKE;
         }
-        if protected {
+        if install.protected {
             mode |= UFFDIO_COPY_MODE_WP;
         }
         let mut arg =
@@ -316,17 +313,39 @@ impl Uffd {
         self.ioctl(UFFDIO_COPY, (&mut arg as *mut Copy).cast())
     }
 
-    /// Wakes what faulted on the `len` bytes at `start`, which retries its access.
-    pub fn wake(&self, start: u64, len: u64) -> std::io::Result<()> {
-        let mut arg = Range { start, len };
-        self.ioctl(UFFDIO_WAKE, (&mut arg as *mut Range).cast())
+    fn continue_with(&self, start: u64, len: u64, install: Install) -> io::Result<()> {
+        let mut mode = 0;
+        if !install.wake {
+            mode |= UFFDIO_CONTINUE_MODE_DONTWAKE;
+        }
+        if install.protected {
+            mode |= UFFDIO_CONTINUE_MODE_WP;
+        }
+        let mut arg = Continue { range: Range { start, len }, mode, mapped: 0 };
+        self.ioctl(UFFDIO_CONTINUE, (&mut arg as *mut Continue).cast())
     }
 
-    fn ioctl(&self, request: u64, arg: *mut libc::c_void) -> std::io::Result<()> {
-        // SAFETY: An ioctl of the userfaultfd's, with the argument its request takes.
-        if unsafe { libc::ioctl(self.file.as_raw_fd(), request as _, arg) } < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        Ok(())
+    fn writeprotect(&self, start: u64, len: u64, protected: bool) -> io::Result<()> {
+        let mut arg = WriteProtect {
+            range: Range { start, len },
+            mode: if protected { UFFDIO_WRITEPROTECT_MODE_WP } else { 0 },
+        };
+        self.ioctl(UFFDIO_WRITEPROTECT, (&mut arg as *mut WriteProtect).cast())
+    }
+
+    fn register_wp(&self, start: u64, len: u64) -> io::Result<()> {
+        let mut arg =
+            Register { range: Range { start, len }, mode: UFFDIO_REGISTER_MODE_WP, ioctls: 0 };
+        self.ioctl(UFFDIO_REGISTER, (&mut arg as *mut Register).cast())
+    }
+
+    fn unregister(&self, start: u64, len: u64) -> io::Result<()> {
+        let mut arg = Range { start, len };
+        self.ioctl(UFFDIO_UNREGISTER, (&mut arg as *mut Range).cast())
+    }
+
+    fn wake(&self, start: u64, len: u64) -> io::Result<()> {
+        let mut arg = Range { start, len };
+        self.ioctl(UFFDIO_WAKE, (&mut arg as *mut Range).cast())
     }
 }

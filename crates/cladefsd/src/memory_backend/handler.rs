@@ -17,7 +17,7 @@ mod disk_metrics;
 mod invariants;
 use super::protocol::{self, Entry, FromVmm, GuestRegion, PrivatePages, ToVmm};
 #[cfg(target_os = "linux")]
-use super::uffd::{Fault, Next, Uffd};
+use super::uffd::{self, Fault, Next, Userfaultfd};
 use super::window;
 use crate::embedded::EmbeddedCell;
 use crate::server::Tenant;
@@ -947,7 +947,7 @@ enum Filling {
     /// Through its userfaultfd, Firecracker's on Linux: listed lazy, its faults served here, its
     /// private pages read here at a persist.
     #[cfg(target_os = "linux")]
-    Faults(Uffd),
+    Faults(Box<dyn Userfaultfd>),
     /// A VM process with no userfaultfd (libmachine-firecracker's, on macOS): every region listed
     /// resolved before it may start, so that nothing faults; its private pages read by it, and
     /// sent with its persist.
@@ -1210,10 +1210,10 @@ impl Vm {
         let filling = match fds.len() {
             0 => Filling::Eager,
             #[cfg(target_os = "linux")]
-            1 => Filling::Faults(
-                Uffd::new(fds.into_iter().next().expect("one descriptor"))
+            1 => Filling::Faults(Box::new(
+                uffd::Kernel::new(fds.into_iter().next().expect("one descriptor"))
                     .map_err(|err| format!("its userfaultfd: {err}"))?,
-            ),
+            )),
             n => return Err(format!("{n} descriptors with the handshake")),
         };
         if matches!(filling, Filling::Eager) && regions.iter().any(|r| r.pmem_id.is_some()) {
