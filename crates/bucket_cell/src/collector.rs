@@ -130,7 +130,8 @@ pub struct Holding {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Report {
-    /// The objects of the cell it deleted.
+    /// The objects of the cell it deleted. Retirement marks in a mirror are the
+    /// collector's own bookkeeping, excluded whether it keeps the copy or removes it.
     pub deleted: usize,
     /// cladefs: the references of the cell's deleted children it retired, under their parents'
     /// cells (TASK-395.4), once, whether there or not, as it can't tell without listing other
@@ -654,8 +655,7 @@ impl Collector {
         if !whole {
             if prune_marks && !marks.is_empty() {
                 bucket::delete_all(own, &marks.into_iter().collect::<Vec<_>>()).await?;
-                report.deleted += mark_metas.len();
-                report.deleted_bytes += mark_metas.iter().map(|meta| meta.size).sum::<u64>();
+                // As for whole copies, charge and observe the marks but omit them from Report.
                 self.observe_copy(own, cell, &listed, false, &mark_metas);
             } else {
                 self.observe_copy(own, cell, &listed, false, &[]);
