@@ -424,7 +424,7 @@ impl Vm {
     #[cfg(target_os = "linux")]
     pub(super) fn ensure_committer(&mut self) -> Result<(), String> {
         if self.committer.is_none() {
-            let worker = CommitWorker::spawn(&self.peer)?;
+            let worker = CommitWorker::spawn(&self.guest)?;
             // A replacement worker inherits every still-attached disk's counters.
             worker.flush.state.lock().unwrap_or_else(PoisonError::into_inner).monitors.extend(
                 self.regions.iter().filter_map(Region::disk).map(|d| (d.id, d.monitor.clone())),
@@ -842,12 +842,12 @@ impl Vm {
                 let elapsed = if total_claimed > LARGE_DIRTY_CLAIM_BYTES {
                     let t0 = Instant::now();
                     let pagemap =
-                        self.peer.pagemap().map_err(|err| format!("its pagemap: {err}"))?;
+                        self.guest.private_pages().map_err(|err| format!("its pagemap: {err}"))?;
                     let mut filtered: Vec<Range<u64>> = Vec::new();
                     for r in runs.drain(..) {
-                        let found =
-                            pagemap::private_runs(&pagemap, base + r.start, base + r.end)
-                                .map_err(|err| format!("filtering claimed dirty runs: {err}"))?;
+                        let found = pagemap
+                            .runs(base + r.start, base + r.end)
+                            .map_err(|err| format!("filtering claimed dirty runs: {err}"))?;
                         for pr in found {
                             let s = pr.start - base;
                             let e = pr.end - base;
@@ -1605,7 +1605,7 @@ impl Vm {
                 .writeprotect(base + r.start, r.end - r.start, true)
                 .map_err(|err| format!("protecting collapse {:#x}: {err}", base + r.start))?;
         }
-        let pagemap = self.peer.pagemap().map_err(|err| format!("its pagemap: {err}"))?;
+        let pagemap = self.guest.private_pages().map_err(|err| format!("its pagemap: {err}"))?;
 
         struct DirtyNode {
             node: u64,
@@ -1643,7 +1643,8 @@ impl Vm {
                 .copied()
                 .filter(|p| !discard.contains(p))
                 .collect();
-            let priv_runs = pagemap::private_runs(&pagemap, base + start, base + end)
+            let priv_runs = pagemap
+                .runs(base + start, base + end)
                 .map_err(|err| format!("scanning collapse node {node}: {err}"))?;
             for pr in priv_runs {
                 for addr in (pr.start..pr.end).step_by(ps as usize) {
@@ -1673,7 +1674,7 @@ impl Vm {
             for &page in &surviving_dirty {
                 let within = (page - start) as usize;
                 let addr = base + page;
-                self.peer
+                self.guest
                     .read(addr, &mut bytes[within..within + ps as usize])
                     .map_err(|err| format!("reading its memory at {addr:#x}: {err}"))?;
             }
@@ -1992,10 +1993,11 @@ impl Vm {
             return Ok((Vec::new(), cursor.min(disk_size)));
         }
         let base = self.regions[index].described.base_host_virt_addr;
-        let pagemap = self.peer.pagemap().map_err(|err| format!("its pagemap: {err}"))?;
+        let pagemap = self.guest.private_pages().map_err(|err| format!("its pagemap: {err}"))?;
         let mut out: Vec<Range<u64>> = Vec::new();
         for span in spans {
-            let found = pagemap::private_runs(&pagemap, base + span.start, base + span.end)
+            let found = pagemap
+                .runs(base + span.start, base + span.end)
                 .map_err(|err| format!("scanning disk private pages: {err}"))?;
             for r in found {
                 let start = r.start - base;

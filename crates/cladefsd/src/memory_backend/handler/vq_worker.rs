@@ -88,6 +88,8 @@ pub(super) fn signal_eventfd_nonblocking(fd: RawFd) -> Result<(), String> {
 pub(super) struct CommitVqWorkerConfig {
     pub(super) region_index: usize,
     pub(super) peer: Peer,
+    /// The VM's guest memory, where its rings and requests are.
+    pub(super) guest: Arc<dyn GuestMemory>,
     pub(super) ram_spans: Vec<RamSpan>,
     pub(super) kick_fd: File,
     pub(super) call_fd: File,
@@ -144,9 +146,10 @@ pub(super) fn poll_pending_vq_completion<B>(
 }
 
 /// Dedicated per-queue worker thread for direct `F_DISK` `COMMIT_DIRTY` virtqueues
-/// (`F_COMMIT_VQ`). Runs completely off the `Vm` UFFD thread so peer memory accesses can never
-/// deadlock the fault handler, uses mm-pinned `/proc/<pid>/mem` (`Peer::write_mem`) so writes can
-/// never target a recycled PID, and enforces explicit acquire/release ring ordering.
+/// (`F_COMMIT_VQ`). Runs completely off the `Vm` UFFD thread so guest memory accesses can never
+/// deadlock the fault handler, writes through [`GuestMemory::write`] (a VM process's mm-pinned
+/// `/proc/<pid>/mem`) so writes can never target a recycled PID, and enforces explicit
+/// acquire/release ring ordering.
 #[cfg(target_os = "linux")]
 pub(super) fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
     const LARGE_DIRTY_CLAIM_BYTES: u64 = 4 << 20;
@@ -246,12 +249,12 @@ pub(super) fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                     record_page(end_page, dirty_resp_pages, dirty_all, last_resp_page);
                 }
             }
-            cfg.peer
-                .write_mem(resp_hva, &status.to_le_bytes())
+            cfg.guest
+                .write(resp_hva, &status.to_le_bytes())
                 .map_err(|err| peer_io_err(&cfg.peer, "writing commit queue response", err))?;
         }
-        cfg.peer
-            .write_mem(used_elem_hva, &elem_bytes)
+        cfg.guest
+            .write(used_elem_hva, &elem_bytes)
             .map_err(|err| peer_io_err(&cfg.peer, "writing commit queue used elem", err))?;
         if cfg.stop_flag.load(Ordering::Acquire) {
             return Err(VqDetachError::Broken(
@@ -260,8 +263,8 @@ pub(super) fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
         }
         std::sync::atomic::fence(Ordering::Release);
         cfg.next_used = cfg.next_used.wrapping_add(1);
-        cfg.peer
-            .write_mem(cfg.used_hva + 2, &cfg.next_used.to_le_bytes())
+        cfg.guest
+            .write(cfg.used_hva + 2, &cfg.next_used.to_le_bytes())
             .map_err(|err| peer_io_err(&cfg.peer, "writing commit queue used.idx", err))?;
         Ok(())
     };
@@ -554,7 +557,7 @@ pub(super) fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
             // `Entry::Lazy` UFFD pages on snapshot restore and verifies `pidfd`), then Acquire
             // fence before reading `avail.ring` and `desc_table` in one vectored read.
             let mut avail_idx_bytes = [0u8; 2];
-            cfg.peer
+            cfg.guest
                 .read(cfg.avail_hva + 2, &mut avail_idx_bytes)
                 .map_err(|err| peer_io_err(&cfg.peer, "reading commit queue avail.idx", err))?;
             std::sync::atomic::fence(Ordering::Acquire);
@@ -572,7 +575,7 @@ pub(super) fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                 )));
             }
 
-            cfg.peer
+            cfg.guest
                 .read_vectored(
                     &[(cfg.avail_hva + 4, avail_ring_len), (cfg.desc_hva, desc_len)],
                     &mut ring_and_desc_buf,
@@ -618,7 +621,7 @@ pub(super) fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                         } else {
                             let resp_info = resp_hva.map(|hva| (chain.resp_gpa, hva));
                             req_buf.resize(chain.out_total, 0);
-                            cfg.peer.read_vectored(&out_hvas, &mut req_buf).map_err(|err| {
+                            cfg.guest.read_vectored(&out_hvas, &mut req_buf).map_err(|err| {
                                 peer_io_err(&cfg.peer, "reading commit queue payload", err)
                             })?;
 
@@ -798,7 +801,7 @@ pub(super) fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                                         sync_flush,
                                     } => {
                                         let snap = read_runs_snapshot(
-                                            &cfg.peer,
+                                            &*cfg.guest,
                                             region_base,
                                             &norm_runs,
                                             buf,

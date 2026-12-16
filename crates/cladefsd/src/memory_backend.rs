@@ -29,6 +29,8 @@
 //! reading its faults and serving them, and its persists; one reading its socket. The VM process
 //! going ends them, and its placements.
 
+#[cfg(target_os = "linux")]
+mod guest_memory;
 mod handler;
 #[cfg(target_os = "linux")]
 mod pagemap;

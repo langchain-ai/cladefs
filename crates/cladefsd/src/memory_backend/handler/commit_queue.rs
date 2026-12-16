@@ -1059,7 +1059,7 @@ impl Vm {
         if self.vq_broken.load(Ordering::Acquire) {
             return Err("memory backend commit virtqueue is broken".into());
         }
-        if !self.peer.has_mem() {
+        if !self.guest.writable() {
             return Err("peer /proc/<pid>/mem unavailable for direct commit virtqueue".into());
         }
         if size == 0 || !size.is_power_of_two() || size > MAX_VQ_SIZE {
@@ -1128,7 +1128,7 @@ impl Vm {
         self.ensure_committer()?;
         let initial_state = self.build_vq_disk_state(region_index)?;
 
-        let peer = self.peer.try_clone().map_err(|err| format!("cloning peer for VQ: {err}"))?;
+        let (peer, guest) = (self.peer.clone(), self.guest.clone());
         let ctrl_bell = Arc::new(Bell::new().map_err(|err| format!("VQ ctrl bell: {err}"))?);
         let reply_bell = Arc::new(Bell::new().map_err(|err| format!("VQ reply bell: {err}"))?);
         let slow_reply_bell =
@@ -1167,6 +1167,7 @@ impl Vm {
         let worker_cfg = CommitVqWorkerConfig {
             region_index,
             peer,
+            guest,
             ram_spans,
             kick_fd,
             call_fd,

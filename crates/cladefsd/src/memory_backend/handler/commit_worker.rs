@@ -630,16 +630,16 @@ pub(super) struct CommitWorker<J = CopyTask, O = CopyOutcome, B = CellBlocks> {
 
 #[cfg(target_os = "linux")]
 impl CommitWorker<CopyTask, CopyOutcome, CellBlocks> {
-    pub(super) fn spawn(peer: &Peer) -> Result<Self, String> {
-        let peer = peer.try_clone().map_err(|err| format!("its VM process: {err}"))?;
+    pub(super) fn spawn(guest: &Arc<dyn GuestMemory>) -> Result<Self, String> {
+        let guest = guest.clone();
         Self::spawn_with_handlers(
             move |scratch, task| match task {
                 CopyTask::Snapshot { base, runs, buf } => {
-                    let res = read_runs_snapshot(&peer, base, &runs, buf);
+                    let res = read_runs_snapshot(&*guest, base, &runs, buf);
                     (CopyOutcome::Snapshot(res), runs)
                 }
                 CopyTask::SyncCommit { blocks, base, runs, discards, wp_ns } => {
-                    let res = commit_runs(&peer, scratch, &blocks, base, &runs, &discards, wp_ns);
+                    let res = commit_runs(&*guest, scratch, &blocks, base, &runs, &discards, wp_ns);
                     (CopyOutcome::Sync(res), runs)
                 }
             },

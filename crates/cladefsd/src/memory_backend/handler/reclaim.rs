@@ -596,13 +596,13 @@ impl ReclaimWorker {
 
     #[allow(
         clippy::too_many_arguments,
-        reason = "passes already-validated pool, permit, peer, blocks, base, candidates, discards, and bell"
+        reason = "passes already-validated pool, permit, guest, blocks, base, candidates, discards, and bell"
     )]
     pub(super) fn submit_with_bell(
         &mut self,
         pool: &Arc<DiskReclaimPool>,
         permit: DiskReclaimPermit,
-        peer: Peer,
+        guest: Arc<dyn GuestMemory>,
         blocks: CellBlocks,
         base: u64,
         chosen: Vec<(u64, u64, u64, u64)>,
@@ -633,7 +633,7 @@ impl ReclaimWorker {
             let _permit = permit;
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
                 verify_reclaim_candidates(
-                    &peer,
+                    &*guest,
                     &blocks,
                     base,
                     chosen,
@@ -643,8 +643,8 @@ impl ReclaimWorker {
                 )
             }));
             // Release `_permit` before signalling `done_tx`/`notify_bell` so the woken VM sees the
-            // freed pool slot immediately, while `peer` and `blocks` were moved into `catch_unwind`
-            // and are already dropped before `_guard` signals `in_flight == 0`.
+            // freed pool slot immediately, while `guest` and `blocks` were moved into
+            // `catch_unwind` and are already dropped before `_guard` signals `in_flight == 0`.
             drop(_permit);
             if let Ok(outcome) = res {
                 // A closed channel means the receiver has gone.
@@ -658,13 +658,13 @@ impl ReclaimWorker {
 
     #[allow(
         clippy::too_many_arguments,
-        reason = "passes already-validated pool, permit, peer, blocks, base, candidates, and discards"
+        reason = "passes already-validated pool, permit, guest, blocks, base, candidates, and discards"
     )]
     pub(super) fn submit(
         &mut self,
         pool: &Arc<DiskReclaimPool>,
         permit: DiskReclaimPermit,
-        peer: Peer,
+        guest: Arc<dyn GuestMemory>,
         blocks: CellBlocks,
         base: u64,
         chosen: Vec<(u64, u64, u64, u64)>,
@@ -675,7 +675,7 @@ impl ReclaimWorker {
         let done_rx = self.submit_with_bell(
             pool,
             permit,
-            peer,
+            guest,
             blocks,
             base,
             chosen,
@@ -685,8 +685,9 @@ impl ReclaimWorker {
         Ok((bell, done_rx))
     }
 
-    /// Waits for any in-flight verification worker to drop its `Peer`/`CellBlocks` references and
-    /// finish (used on dead-peer `detach_disk` teardown so no `Arc<OpenCell>` outlives detach).
+    /// Waits for any in-flight verification worker to drop its `GuestMemory`/`CellBlocks`
+    /// references and finish (used on dead-peer `detach_disk` teardown so no `Arc<OpenCell>`
+    /// outlives detach).
     pub(super) fn wait_idle(&self) {
         let mut count = self.in_flight.0.lock().unwrap_or_else(PoisonError::into_inner);
         while *count > 0 {
@@ -783,7 +784,7 @@ pub(super) fn finish_reclaim_pass(disk: &mut Disk, pass: ReclaimPass, ps: u64) {
 /// `(slices, buf, read_ns)` for asynchronous coalesced flushing (board 15487).
 #[cfg(target_os = "linux")]
 pub(super) fn read_runs_snapshot(
-    peer: &Peer,
+    guest: &dyn GuestMemory,
     base: u64,
     runs: &[Range<u64>],
     mut buf: Vec<u8>,
@@ -806,7 +807,8 @@ pub(super) fn read_runs_snapshot(
         off += len;
         if remote_len == MAX_IOV {
             let t = Instant::now();
-            peer.read_vectored(&remote[..remote_len], &mut buf[batch_start..off])
+            guest
+                .read_vectored(&remote[..remote_len], &mut buf[batch_start..off])
                 .map_err(|err| format!("reading its memory ({remote_len} runs): {err}"))?;
             read_ns += t.elapsed().as_nanos() as u64;
             remote_len = 0;
@@ -815,7 +817,8 @@ pub(super) fn read_runs_snapshot(
     }
     if remote_len > 0 {
         let t = Instant::now();
-        peer.read_vectored(&remote[..remote_len], &mut buf[batch_start..off])
+        guest
+            .read_vectored(&remote[..remote_len], &mut buf[batch_start..off])
             .map_err(|err| format!("reading its memory ({remote_len} runs): {err}"))?;
         read_ns += t.elapsed().as_nanos() as u64;
     }
@@ -823,14 +826,14 @@ pub(super) fn read_runs_snapshot(
 }
 
 /// Verifies candidate victim nodes for `F_DISK` private-page reclaim on [`DiskReclaimPool`]:
-/// scans private runs via `pagemap::private_runs`, reads live pages via `process_vm_readv` and
-/// committed pages via `BlockDevice::read_no_fill` in coalesced chunks up to
-/// [`RECLAIM_VERIFY_CHUNK`] (2 MiB, matching `block_device`'s `TRANSFER_PIECE` extent-coalescing
-/// unit) across contiguous nodes, and compares against the committed image accounting for
-/// `pending_discards` (board 15781, board 16619).
+/// scans private runs via [`GuestMemory::private_pages`], reads live pages via
+/// [`GuestMemory::read`] and committed pages via `BlockDevice::read_no_fill` in coalesced chunks
+/// up to [`RECLAIM_VERIFY_CHUNK`] (2 MiB, matching `block_device`'s `TRANSFER_PIECE`
+/// extent-coalescing unit) across contiguous nodes, and compares against the committed image
+/// accounting for `pending_discards` (board 15781, board 16619).
 #[cfg(target_os = "linux")]
 pub(super) fn verify_reclaim_candidates(
-    peer: &Peer,
+    guest: &dyn GuestMemory,
     blocks: &CellBlocks,
     base: u64,
     chosen: Vec<(u64, u64, u64, u64)>,
@@ -838,7 +841,7 @@ pub(super) fn verify_reclaim_candidates(
     live_buf: &mut Vec<u8>,
     committed_buf: &mut Vec<u8>,
 ) -> Result<ReclaimVerified, String> {
-    let pagemap = peer.pagemap().map_err(|err| format!("its pagemap: {err}"))?;
+    let pagemap = guest.private_pages().map_err(|err| format!("its pagemap: {err}"))?;
     let mut clean = Vec::with_capacity(chosen.len());
     let mut modified = Vec::new();
     let mut node_modified = Vec::new();
@@ -856,10 +859,9 @@ pub(super) fn verify_reclaim_candidates(
         let span_end = span[span.len() - 1].2;
         let span_va_start = base + span_start;
         let span_va_end = base + span_end;
-        let priv_runs =
-            pagemap::private_runs(&pagemap, span_va_start, span_va_end).map_err(|err| {
-                format!("scanning reclaim span {span_start:#x}..{span_end:#x}: {err}")
-            })?;
+        let priv_runs = pagemap.runs(span_va_start, span_va_end).map_err(|err| {
+            format!("scanning reclaim span {span_start:#x}..{span_end:#x}: {err}")
+        })?;
         node_modified.clear();
         node_modified.resize(span.len(), false);
         let mut node_idx = 0usize;
@@ -888,7 +890,8 @@ pub(super) fn verify_reclaim_candidates(
                 if committed_buf.len() < len {
                     committed_buf.resize(len, 0);
                 }
-                peer.read(chunk_va, &mut live_buf[..len])
+                guest
+                    .read(chunk_va, &mut live_buf[..len])
                     .map_err(|err| format!("reading reclaim {chunk_va:#x}: {err}"))?;
                 let off = chunk_va - base;
                 let read = blocks
@@ -946,11 +949,11 @@ impl Vm {
         chosen: Vec<(u64, u64, u64, u64)>,
         pending_discards: Vec<Range<u64>>,
     ) -> Result<Option<Result<ReclaimVerified, String>>, String> {
-        let peer = self.peer.clone();
+        let guest = self.guest.clone();
         let (bell, done_rx) = self.reclaim_worker.submit(
             pool,
             permit,
-            peer,
+            guest,
             blocks,
             base,
             chosen,
@@ -1111,12 +1114,13 @@ impl Vm {
         let scan_gen = disk.lru_gen;
         let pending_discards = self.effective_pending_discards(index).to_vec();
         let base = self.regions[index].described.base_host_virt_addr;
-        // Freeze candidate victim nodes with UFFD-WP before verifying via `pagemap` + `peer.read`
-        // (on `DiskReclaimPool`, off the `Vm::run` UFFD thread and isolated from `DiskCopyPool`;
-        // board 15781, board 16619) that every present/swapped anonymous page matches the
-        // committed `BlockDevice` image. Any uncommitted `pwrite` or un-msynced `mmap(MAP_SHARED)`
-        // write causes the node to be skipped and unprotected, while any post-WP write stalls in
-        // UFFD until `mremap(Entry::Lazy)` + `uffd.wake` retries it on the new lazy VMA.
+        // Freeze candidate victim nodes with UFFD-WP before verifying via
+        // `GuestMemory::private_pages` + `GuestMemory::read` (on `DiskReclaimPool`, off the
+        // `Vm::run` UFFD thread and isolated from `DiskCopyPool`; board 15781, board 16619) that
+        // every present/swapped anonymous page matches the committed `BlockDevice` image. Any
+        // uncommitted `pwrite` or un-msynced `mmap(MAP_SHARED)` write causes the node to be skipped
+        // and unprotected, while any post-WP write stalls in UFFD until `mremap(Entry::Lazy)` +
+        // `uffd.wake` retries it on the new lazy VMA.
         let mut protect_ranges: Vec<Range<u64>> = Vec::new();
         for &(_, start, end, _) in &chosen {
             match protect_ranges.last_mut() {
@@ -2379,11 +2383,11 @@ impl Vm {
             armed += 1;
         }
         self.reclaim_wp = Some(ReclaimWpState { base, protect_ranges, deferred_wp: Vec::new() });
-        let peer = self.peer.clone();
+        let guest = self.guest.clone();
         let done_rx = self.reclaim_worker.submit_with_bell(
             &pool,
             permit,
-            peer,
+            guest,
             blocks,
             base,
             chosen,

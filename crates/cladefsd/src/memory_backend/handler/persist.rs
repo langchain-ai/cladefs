@@ -41,17 +41,19 @@ pub(super) struct Kept {
     pub(super) nodes: BTreeSet<(usize, u64)>,
 }
 
-/// Writes the private pages of `peer`, the VM process whose memory `regions` are, into its memory
-/// cell's image, `blocks`, an all-zero one as a hole, uncommitted. What it wrote.
+/// Writes the private pages of `guest`, the memory of `peer`, the VM process whose memory `regions`
+/// are, into its memory cell's image, `blocks`, an all-zero one as a hole, uncommitted. What it
+/// wrote.
 #[cfg(target_os = "linux")]
 pub(super) fn keep_private_pages(
     peer: &Peer,
+    guest: &dyn GuestMemory,
     regions: &[Region],
     blocks: &BlockDevice,
     abort: &AtomicBool,
 ) -> Result<Kept, String> {
     let ps = page_size();
-    let pagemap = peer.pagemap().map_err(|err| format!("its pagemap: {err}"))?;
+    let pagemap = guest.private_pages().map_err(|err| format!("its pagemap: {err}"))?;
     let mut kept = Kept { nodes: BTreeSet::new() };
     let mut buf = vec![0u8; PERSIST_CHUNK];
     // Stage every `DIFF_WINDOW` (16 MiB) of guest pages written so `BlockDevice`'s uncommitted
@@ -68,7 +70,8 @@ pub(super) fn keep_private_pages(
         }
         let described = &region.described;
         let base = described.base_host_virt_addr;
-        let runs = pagemap::private_runs(&pagemap, base, base + described.size as u64)
+        let runs = pagemap
+            .runs(base, base + described.size as u64)
             .map_err(|err| format!("scanning its pagemap: {err}"))?;
         // A pagemap of a process gone scans as empty.
         peer.check().map_err(|err| format!("scanning its pagemap: {err}"))?;
@@ -79,7 +82,7 @@ pub(super) fn keep_private_pages(
                     return Err("persist scan aborted".into());
                 }
                 let bytes = &mut buf[..(run.end - at).min(PERSIST_CHUNK as u64) as usize];
-                (peer.read(at, bytes))
+                (guest.read(at, bytes))
                     .map_err(|err| format!("reading its memory at {at:#x}: {err}"))?;
                 if abort.load(Ordering::Acquire) {
                     return Err("persist scan aborted".into());
@@ -429,9 +432,10 @@ impl Vm {
         let mut disk_dirty: Vec<(usize, u64, u64)> = Vec::new();
         let abort = AtomicBool::new(false);
         let result = std::thread::scope(|scope| {
-            let (peer, regions, blocks) = (&self.peer, &self.regions[..], &**self.blocks());
-            let abort_ref = &abort;
-            let keeping = scope.spawn(move || keep_private_pages(peer, regions, blocks, abort_ref));
+            let (peer, guest, regions) = (&self.peer, &*self.guest, &self.regions[..]);
+            let (blocks, abort_ref) = (&**self.blocks(), &abort);
+            let keeping =
+                scope.spawn(move || keep_private_pages(peer, guest, regions, blocks, abort_ref));
             let mut faulted: Result<(), String> = Ok(());
             let mut fatal: Option<String> = None;
             let mut clean_ram_blocks: Option<Arc<BlockDevice>> = None;
