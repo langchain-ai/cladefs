@@ -500,7 +500,7 @@ fn remap_refuses_partial_overlap_across_queue_flush_and_staged_prefix() {
     assert!(shared.check_map(&m, 1, &overlap).is_err());
     {
         let mut s = shared.state.lock().unwrap();
-        s.pop_target_batch(&mut Vec::new()).unwrap();
+        s.pop_target_batch(&mut Vec::new(), &mut Vec::new()).unwrap();
         s.in_flight = Some(1);
         // The next commit goes backwards in the batch. Neither sorted
         // run may hide a pending write in the other.
@@ -613,7 +613,9 @@ fn commit_failure_preserves_errno_and_allows_reopening_an_uncertain_root() {
     let guest = ProcessMemory::of(&Peer::of(&socket).unwrap()).unwrap();
     blocks.write(0, &[3; 4096]).unwrap();
     fail.store(true, Ordering::Relaxed);
-    let error = commit_runs(&guest, &mut vec![], &blocks, 0, &[], &[], 0).err().unwrap();
+    let (error, rollback_ok) =
+        commit_runs(&guest, &mut vec![], &blocks, 0, &[], &[], 0).err().unwrap();
+    assert!(!rollback_ok);
     let metrics = disk_metrics::Diagnostics::default();
     let message = monitor(&metrics).failed(1, error);
     let mut text = String::new();

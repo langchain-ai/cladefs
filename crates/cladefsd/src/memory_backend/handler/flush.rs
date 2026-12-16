@@ -23,6 +23,18 @@ pub(super) const MAX_QUEUED_DISK_COMMIT_BYTES: usize = 32 << 20;
 #[cfg(target_os = "linux")]
 pub(super) const MAX_QUEUED_DISK_COMMITS: usize = 256;
 
+/// Local disk / allotment headroom safety margin required before acknowledging an `F_DISK`
+/// `Ordered` commit asynchronously (board 17396, board 17452). Below this margin (or under host
+/// disk pressure), `Ordered` commits flush synchronously so any `ENOSPC` is returned directly to
+/// the guest rather than silently rolling back previously acknowledged commits.
+#[cfg(target_os = "linux")]
+pub(super) const DISK_COMMIT_HEADROOM_MARGIN: u64 = (2 * MAX_QUEUED_DISK_COMMIT_BYTES) as u64;
+
+/// Backoff before retrying an already-acknowledged async `F_DISK` flush batch after a transient
+/// `ENOSPC` while un-uploaded local WAL segments are draining to object storage.
+#[cfg(target_os = "linux")]
+pub(super) const DISK_ENOSPC_RETRY_DELAY: Duration = Duration::from_millis(50);
+
 /// Maximum time the async flush worker lingers from the oldest queued `Ordered` commit to coalesce
 /// consecutive guest fsyncs into one `BlockDevice::flush()` before flushing anyway (board 15519;
 /// stays well inside `doc-12`'s 50 ms `local_lag` budget and is bypassed immediately on any
@@ -88,7 +100,75 @@ pub(super) enum CopyTask {
 #[cfg(target_os = "linux")]
 pub(super) enum CopyOutcome {
     Snapshot(Result<(Vec<(u64, usize)>, Vec<u8>, u64), String>),
-    Sync(anyhow::Result<DiskStats>),
+    /// Synchronous `commit_runs` result; on error, the boolean reports whether
+    /// `BlockDevice::abort_staged()` cleanly restored the last committed root.
+    Sync(Result<DiskStats, (anyhow::Error, bool)>),
+}
+
+/// Extracts the most specific POSIX errno from an `F_DISK` commit error chain so `ENOSPC` stays
+/// `ENOSPC` rather than collapsing to `EIO` (board 17396).
+#[cfg(target_os = "linux")]
+pub(super) fn disk_commit_errno(err: &anyhow::Error) -> Errno {
+    for cause in err.chain() {
+        if let Some(&errno) = cause.downcast_ref::<Errno>() {
+            return errno;
+        }
+        if cause.downcast_ref::<local_cell::footprint::DiskFull>().is_some() {
+            return Errno::ENOSPC;
+        }
+        if let Some(io_err) = cause.downcast_ref::<std::io::Error>()
+            && let Some(raw) = io_err.raw_os_error()
+        {
+            if raw == libc::ENOSPC {
+                return Errno::ENOSPC;
+            }
+            if raw == libc::EIO {
+                return Errno::EIO;
+            }
+        }
+    }
+    Errno::EIO
+}
+
+/// Retry a refused batch only while uploads can release space for it.
+#[cfg(target_os = "linux")]
+pub(super) trait FlushTarget: Send + Sync + 'static {
+    fn can_retry_enospc(&self) -> bool {
+        false
+    }
+    fn urge_upload(&self) {}
+}
+
+#[cfg(target_os = "linux")]
+impl FlushTarget for () {}
+
+#[cfg(target_os = "linux")]
+impl FlushTarget for CellBlocks {
+    fn can_retry_enospc(&self) -> bool {
+        // Retry only when the block device and live cell are healthy and un-uploaded local
+        // segments exist whose upload can free local disk space. A version has no uploads.
+        !self.is_failed()
+            && self.cell().live_cell().is_some_and(|cell| {
+                cell.halted().is_none()
+                    && matches!(
+                        (cell.committed(), cell.upload_status()),
+                        (Ok(last), Ok(Some(status)))
+                            if status.pending_bytes > 0 && status.uploaded < last
+                    )
+                    && cell.is_within_lag().is_ok()
+            })
+    }
+
+    fn urge_upload(&self) {
+        if let Some(disk) = self
+            .cell()
+            .live_cell()
+            .and_then(|cell| cell.disk_footprint().upgrade())
+            .and_then(|fp| fp.disk().cloned())
+        {
+            disk.urge();
+        }
+    }
 }
 
 /// One guest `Ordered` commit (or one bounded chunk of a large `Ordered` commit) whose dirty pages
@@ -753,19 +833,22 @@ impl<B> FlushState<B> {
     pub(super) fn pop_target_batch(
         &mut self,
         batch: &mut Vec<QueuedCommit<B>>,
+        batch_meta: &mut Vec<(Instant, u64, bool)>,
     ) -> Option<(u64, usize, u64, bool)> {
         let (front, since, _, _) = self.queue.front()?;
         self.in_flight_since = *since;
         let target = front.disk_id;
         if front.abort_staged {
-            let (item, _, seq, urgent) = self.queue.pop_front().expect("checked front");
+            let (item, enqueued_at, seq, urgent) = self.queue.pop_front().expect("checked front");
             let len = item.bytes.len();
             self.queued_bytes = self.queued_bytes.saturating_sub(len);
             if urgent {
                 self.urgent_queued = self.urgent_queued.saturating_sub(1);
             }
             batch.clear();
+            batch_meta.clear();
             batch.push(item);
+            batch_meta.push((enqueued_at, seq, urgent));
             return Some((target, len, seq, urgent));
         }
         let abort_pos = self
@@ -784,6 +867,7 @@ impl<B> FlushState<B> {
             .map(|(i, _)| i);
         let take_limit = last_flush_pos.map_or(scan_end, |p| p + 1);
         batch.clear();
+        batch_meta.clear();
         let mut batch_bytes = 0usize;
         let mut max_seq = 0u64;
         let mut had_urgent = false;
@@ -802,6 +886,7 @@ impl<B> FlushState<B> {
                 batch_bytes = batch_bytes.saturating_add(len);
                 max_seq = max_seq.max(seq);
                 batch.push(item);
+                batch_meta.push((enqueued_at, seq, urgent));
             } else {
                 kept.push_back((item, enqueued_at, seq, urgent));
             }
@@ -1039,10 +1124,10 @@ pub(super) fn flush_queued_batch_with(
     let t_flush = Instant::now();
     match on_durable {
         Some(cb) => {
-            blocks.flush_with_post_commit(cb).context("committing its image")?;
+            blocks.flush_with_post_commit(cb).context("committing its image").map_err(rollback)?;
         }
         None => {
-            blocks.flush().context("committing its image")?;
+            blocks.flush().context("committing its image").map_err(rollback)?;
         }
     }
     let flush_ns = t_flush.elapsed().as_nanos() as u64;
@@ -1052,9 +1137,30 @@ pub(super) fn flush_queued_batch_with(
 }
 
 /// Reads `runs` from `guest` at `base`, writes them into `blocks` (all-zero pages as holes), and
-/// commits `blocks`, reusing `buf` across commits.
+/// commits `blocks`, reusing `buf` across commits. On error, calls `BlockDevice::abort_staged()`
+/// and returns `(err, rollback_ok)` so callers know whether the last committed root was cleanly
+/// restored.
 #[cfg(target_os = "linux")]
 pub(super) fn commit_runs(
+    guest: &dyn GuestMemory,
+    buf: &mut Vec<u8>,
+    blocks: &BlockDevice,
+    base: u64,
+    runs: &[Range<u64>],
+    discards: &[Range<u64>],
+    wp_ns: u64,
+) -> Result<DiskStats, (anyhow::Error, bool)> {
+    match commit_runs_inner(guest, buf, blocks, base, runs, discards, wp_ns) {
+        Ok(stats) => Ok(stats),
+        Err(err) => {
+            let rollback_ok = blocks.abort_staged().is_ok();
+            Err((err, rollback_ok))
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn commit_runs_inner(
     guest: &dyn GuestMemory,
     buf: &mut Vec<u8>,
     blocks: &BlockDevice,

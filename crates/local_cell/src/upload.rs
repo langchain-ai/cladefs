@@ -2205,6 +2205,20 @@ impl<D: Dir> Uploader<D> {
         })
     }
 
+    /// Non-blocking check for whether the cell is currently within its upload lag bound and free
+    /// of local-disk-pressure backlog for `epoch` (returns `Err` immediately on terminal uploader
+    /// failure, `Ok(true)` if no wait is needed, `Ok(false)` if the caller should await
+    /// [`Uploader::lag`]). Does not increment the stall counter.
+    pub fn is_within_lag(&self, epoch: u64) -> Result<bool, Failure> {
+        let target = epoch.saturating_sub(self.shared.options.max_lag);
+        let progress = self.shared.progress();
+        match self.shared.reached(&progress, target, Awaited::Lag) {
+            Some(Ok(())) => Ok(true),
+            Some(Err(err)) => Err(err),
+            None => Ok(false),
+        }
+    }
+
     /// cladefs: returns once the lag is within its bounds, as [`Uploader::lag`] does: a future,
     /// which holds no thread while it waits (TASK-685.3).
     pub fn lag(

@@ -693,6 +693,29 @@ impl ImageSource {
         self.live_cell().is_some_and(|c| c.waits_for_wal())
     }
 
+    /// The live cell's handle, which releases it on its runtime; a version has none.
+    #[cfg(target_os = "linux")]
+    fn live_handle(&self) -> Option<&AsyncCell> {
+        match self {
+            Self::Live(c) => Some(c),
+            Self::Version { .. } => None,
+        }
+    }
+
+    /// Whether this image's commits are within its upload lag (board 17452). A version takes no
+    /// commits, so it has no uploads to fall behind.
+    #[cfg(target_os = "linux")]
+    fn is_within_lag(&self) -> Result<bool, Errno> {
+        self.live_cell().map_or(Ok(true), |c| c.is_within_lag())
+    }
+
+    /// Whether the host disk's headroom is tight for a commit of `incoming_bytes` plus `margin`
+    /// (board 17452). A version writes nothing to the host disk.
+    #[cfg(target_os = "linux")]
+    fn disk_headroom_tight(&self, incoming_bytes: u64, margin: u64) -> bool {
+        self.live_cell().is_some_and(|c| c.disk_headroom_tight(incoming_bytes, margin))
+    }
+
     fn records_reads(&self) -> bool {
         self.live_cell().is_some_and(|c| c.records_reads())
     }

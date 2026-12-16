@@ -103,6 +103,7 @@ pub(super) struct CommitVqWorkerConfig {
     pub(super) ctrl_bell: Arc<Bell>,
     pub(super) reply_bell: Arc<Bell>,
     pub(super) slow_reply_bell: Arc<Bell>,
+    pub(super) lag_bell: Arc<Bell>,
     pub(super) vm_bell: Arc<Bell>,
     pub(super) vq_slow_tx: mpsc::Sender<VqSlowCommit>,
     pub(super) fast_path: Arc<Mutex<VqDiskFastPath>>,
@@ -115,17 +116,21 @@ pub(super) struct CommitVqWorkerConfig {
 /// via [`CommitWorker`] before `FlushWorker` runs `blocks.flush()` (including commits carrying
 /// `pending_discards` or larger than `MAX_ASYNC_DISK_COMMIT_BYTES`, which stream in bounded 4 MiB
 /// chunks with atomic single-flush grouping; board 16673). Must be `false` whenever
-/// `waits_for_durable` is true so the guest never receives an ack before durability, and `false`
-/// for `sync` (`COMMIT_UPLOADED`), quiesce/snapshot (`!is_guest_runs`), or eager reclaim
-/// (`budget == 0`).
+/// `waits_for_durable` is true so the guest never receives an ack before durability, `false` when
+/// local disk/allotment headroom is tight or the cell is past its upload lag bound (board 17396,
+/// board 17452) so `ENOSPC` is returned synchronously rather than silently rolling back
+/// acknowledged commits, and `false` for `sync` (`COMMIT_UPLOADED`), quiesce/snapshot
+/// (`!is_guest_runs`), or eager reclaim (`budget == 0`).
 #[cfg(target_os = "linux")]
 pub(super) fn disk_commit_can_async(
     is_guest_runs: bool,
     sync: bool,
     waits_for_durable: bool,
     budget: u64,
+    headroom_tight: bool,
+    within_lag: bool,
 ) -> bool {
-    is_guest_runs && !sync && !waits_for_durable && budget > 0
+    is_guest_runs && !sync && !waits_for_durable && budget > 0 && !headroom_tight && within_lag
 }
 
 /// Evaluates whether a deferred `CommitVqWorker` completion for `(disk_id, target_seq)` is ready
@@ -191,6 +196,20 @@ pub(super) fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
         std::collections::VecDeque::new();
     let mut pending_slow: Option<PendingVqSlowCompletion> = None;
     let mut cached_vq_bell: Option<(usize, Arc<Bell>)> = None;
+    struct AbortOnDrop(Option<tokio::task::AbortHandle>);
+    impl AbortOnDrop {
+        fn clear(&mut self) {
+            if let Some(handle) = self.0.take() {
+                handle.abort();
+            }
+        }
+    }
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.clear();
+        }
+    }
+    let mut lag_wait_abort = AbortOnDrop(None);
 
     let peer_io_err = |peer: &Peer, context: &str, err: std::io::Error| -> VqDetachError {
         if err.raw_os_error() == Some(libc::ESRCH) || peer.has_exited() {
@@ -535,6 +554,7 @@ pub(super) fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
         };
 
     let mut drain_ring = |cfg: &mut CommitVqWorkerConfig,
+                          mut admission: Option<&mut AbortOnDrop>,
                           broken_err: &mut Option<VqDetachError>,
                           dirty_resp_pages: &mut BTreeSet<u64>,
                           dirty_all: &mut bool,
@@ -593,6 +613,39 @@ pub(super) fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
 
             let mut completed_any = false;
             for _ in 0..pending {
+                // Control drains finish the ring, even during a bucket outage. Normal
+                // processing leaves the next descriptor available until lag clears.
+                if let Some(lag_wait_abort) = admission.as_deref_mut() {
+                    let lag_cell = {
+                        let fp = cfg.fast_path.lock().unwrap_or_else(PoisonError::into_inner);
+                        if !fp.fence.is_revoked()
+                            && !fp.paused
+                            && !fp.barrier_parked
+                            && let Some(active) = fp.active.as_ref()
+                            && let Some(live) = active.blocks.cell().live_handle()
+                            && matches!(live.is_within_lag(), Ok(false))
+                        {
+                            Some((live.clone(), live.runtime.clone()))
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((cell, runtime)) = lag_cell {
+                        if lag_wait_abort.0.is_none() {
+                            let bell = cfg.lag_bell.clone();
+                            bell.answer();
+                            let handle = runtime.spawn(async move {
+                                // Ring `lag_bell` whether lag cleared or the uploader failed so the
+                                // worker wakes and surfaces any terminal error promptly.
+                                let _ = cell.within_lag().await;
+                                bell.ring();
+                            });
+                            lag_wait_abort.0 = Some(handle.abort_handle());
+                        }
+                        break;
+                    }
+                    lag_wait_abort.clear();
+                }
                 let ring_slot = usize::from(cfg.next_avail % cfg.size);
                 let head_off = ring_slot * 2;
                 let head =
@@ -714,9 +767,19 @@ pub(super) fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                                                 .iter()
                                                 .map(|r| r.end - r.start)
                                                 .fold(0u64, u64::saturating_add);
+                                            let tight_headroom = blocks.cell().disk_headroom_tight(
+                                                total_bytes,
+                                                DISK_COMMIT_HEADROOM_MARGIN,
+                                            );
+                                            let within_lag = match blocks.cell().is_within_lag() {
+                                                Ok(within) => within,
+                                                Err(errno) => return VqStep::Immediate(Err(errno)),
+                                            };
                                             if total_bytes == 0 {
                                                 Plan::Done { disk_id, flush, sync_flush }
                                             } else if !overlaps_reclaim
+                                                && !tight_headroom
+                                                && within_lag
                                                 && total_bytes <= MAX_ASYNC_DISK_COMMIT_BYTES as u64
                                                 && total_bytes <= LARGE_DIRTY_CLAIM_BYTES
                                             {
@@ -1169,6 +1232,7 @@ pub(super) fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                     cfg.reply_bell.ring();
                 }
                 VqWorkerCtrl::Drain { reply } => {
+                    lag_wait_abort.clear();
                     need_drain_ring = false;
                     let res = (|| -> Result<(), VqDetachError> {
                         loop {
@@ -1183,6 +1247,7 @@ pub(super) fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                             )?;
                             drain_ring(
                                 &mut cfg,
+                                None,
                                 &mut broken_err,
                                 &mut dirty_resp_pages,
                                 &mut dirty_all,
@@ -1210,6 +1275,7 @@ pub(super) fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                     cfg.reply_bell.ring();
                 }
                 VqWorkerCtrl::Sync { reply } => {
+                    lag_wait_abort.clear();
                     need_drain_ring = false;
                     let res = (|| -> Result<(), VqDetachError> {
                         loop {
@@ -1224,6 +1290,7 @@ pub(super) fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                             )?;
                             drain_ring(
                                 &mut cfg,
+                                None,
                                 &mut broken_err,
                                 &mut dirty_resp_pages,
                                 &mut dirty_all,
@@ -1259,6 +1326,7 @@ pub(super) fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                     cfg.reply_bell.ring();
                 }
                 VqWorkerCtrl::Detach { reply } => {
+                    lag_wait_abort.clear();
                     need_drain_ring = false;
                     let res = if matches!(broken_err, Some(VqDetachError::PeerExited))
                         || cfg.peer.has_exited()
@@ -1278,6 +1346,7 @@ pub(super) fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                                 )?;
                                 drain_ring(
                                     &mut cfg,
+                                    None,
                                     &mut broken_err,
                                     &mut dirty_resp_pages,
                                     &mut dirty_all,
@@ -1327,6 +1396,7 @@ pub(super) fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
             need_drain_ring = false;
             if let Err(VqDetachError::Broken(err)) = drain_ring(
                 &mut cfg,
+                Some(&mut lag_wait_abort),
                 &mut broken_err,
                 &mut dirty_resp_pages,
                 &mut dirty_all,
@@ -1372,7 +1442,8 @@ pub(super) fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
         };
         let mut polls = [
             libc::pollfd {
-                fd: if broken_err.is_none() && pending_slow.is_none() {
+                fd: if broken_err.is_none() && pending_slow.is_none() && lag_wait_abort.0.is_none()
+                {
                     cfg.kick_fd.as_raw_fd()
                 } else {
                     -1
@@ -1399,9 +1470,18 @@ pub(super) fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                 events: libc::POLLIN,
                 revents: 0,
             },
+            libc::pollfd {
+                fd: if broken_err.is_none() && lag_wait_abort.0.is_some() {
+                    cfg.lag_bell.fd().as_raw_fd()
+                } else {
+                    -1
+                },
+                events: libc::POLLIN,
+                revents: 0,
+            },
         ];
         // SAFETY: Polls owned live descriptors (`kick_fd`, `ctrl_bell`, optional `flush.bell`,
-        // optional `slow_reply_bell`; negative fds are ignored by POSIX `poll`).
+        // `slow_reply_bell`, `lag_bell`; negative fds are ignored by POSIX `poll`).
         let rc = unsafe { libc::poll(polls.as_mut_ptr(), polls.len() as libc::nfds_t, 100) };
         if rc < 0 {
             let err = std::io::Error::last_os_error();
@@ -1424,6 +1504,11 @@ pub(super) fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
         }
         if polls[3].fd >= 0 && (polls[3].revents & libc::POLLIN) != 0 {
             cfg.slow_reply_bell.answer();
+        }
+        if polls[4].fd >= 0 && (polls[4].revents & libc::POLLIN) != 0 {
+            cfg.lag_bell.answer();
+            lag_wait_abort.clear();
+            need_drain_ring = true;
         }
         if broken_err.is_none()
             && pending_slow.is_none()

@@ -2071,6 +2071,9 @@ impl Backend for Connection {
             if root.is_some() {
                 return Err(Errno::EINVAL);
             }
+            if commit == Commit::Ordered && !open_cell.is_within_lag()? {
+                open_cell.within_lag().await?;
+            }
             self.disk_commit(open_cell.clone()).await?;
             if commit == Commit::Uploaded {
                 open_cell.commit(None).await?;
@@ -2096,6 +2099,12 @@ impl Backend for Connection {
             return Err(Errno::EINVAL);
         }
         let sync = commit == Commit::Uploaded;
+        // Board 17452 / 17396: apply upload-lag and local-disk-pressure backpressure on this async
+        // stream task before snapshotting or acknowledging an `Ordered` commit (never blocking
+        // `Vm::run`'s UFFD loop or pinning a shared `DiskFlushPool` thread).
+        if !sync && !open_cell.is_within_lag()? {
+            open_cell.within_lag().await?;
+        }
         self.disk_commit_dirty(open_cell.clone(), runs.to_vec(), sync).await?;
         if sync {
             open_cell.commit(None).await?;

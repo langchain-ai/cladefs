@@ -470,7 +470,7 @@ impl Vm {
         };
         let opened = match cell {
             ImageSource::Live(live) => {
-                cladefs_fs::OpenCellDevice::new_cached(live.as_arc().clone(), None)
+                cladefs_fs::OpenCellDevice::for_guest_disk(live.as_arc().clone())
                     .and_then(|device| crate::disk_image::open(live.as_arc(), device, how))
             }
             ImageSource::Version { reader, .. } if read_only => {
@@ -888,7 +888,26 @@ impl Vm {
             }
         };
         let total_bytes: u64 = runs.iter().map(|r| r.end - r.start).fold(0u64, u64::saturating_add);
-        let can_async = disk_commit_can_async(is_guest_runs, sync, waits_for_durable, budget);
+        let within_lag = match blocks.cell().is_within_lag() {
+            Ok(within) => within,
+            Err(errno) => {
+                self.commit_runs_buf = runs;
+                if let Some(disk) = self.regions[index].disk_mut() {
+                    disk.dirty.extend(dirty);
+                }
+                return Ok(Err(errno));
+            }
+        };
+        let headroom_tight =
+            blocks.cell().disk_headroom_tight(total_bytes, DISK_COMMIT_HEADROOM_MARGIN);
+        let can_async = disk_commit_can_async(
+            is_guest_runs,
+            sync,
+            waits_for_durable,
+            budget,
+            headroom_tight,
+            within_lag,
+        );
         if can_async {
             if runs.is_empty() && pending_discards.is_empty() {
                 self.commit_runs_buf = runs;
@@ -1082,7 +1101,7 @@ impl Vm {
             return Ok(Err(Errno::EIO));
         }
         let done = self.run_copy_task(CopyTask::SyncCommit {
-            blocks,
+            blocks: blocks.clone(),
             base,
             runs,
             discards: pending_discards,
@@ -1093,7 +1112,7 @@ impl Vm {
             Some((_, _)) => {
                 unreachable!("sync commit task returned unexpected outcome")
             }
-            None => (Err(anyhow::anyhow!("disk commit task panicked")), Vec::new()),
+            None => (Err((anyhow::anyhow!("disk commit task panicked"), false)), Vec::new()),
         };
         self.commit_runs_buf = returned_runs;
         let Some(disk) = self.regions[index].disk_mut() else {
@@ -1111,10 +1130,21 @@ impl Vm {
                 // reply path on `Vm::run` (board 16619).
                 disk.private_budget_pages == 0
             }
-            Err(err) => {
+            Err((err, rollback_ok)) => {
+                let errno = disk_commit_errno(&err);
+                let recoverable =
+                    rollback_ok && !blocks.is_failed() && blocks.cell().halted().is_none();
                 disk.monitor.failed(disk.id, err);
-                disk.failed = true;
-                return Ok(Err(Errno::EIO));
+                if recoverable {
+                    // Board 17396: this synchronous commit was never acknowledged and
+                    // `BlockDevice::abort_staged` cleanly restored the last committed root.
+                    // Restore WP-tracked dirty pages (and keep `pending_discards`) and return the
+                    // exact errno (`ENOSPC` stays `ENOSPC`) without permanently killing the disk.
+                    disk.dirty.extend(dirty);
+                } else {
+                    disk.failed = true;
+                }
+                return Ok(Err(errno));
             }
         };
         if eager_reclaim {
