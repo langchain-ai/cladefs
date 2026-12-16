@@ -352,10 +352,29 @@ jobs:
           cache-key: soak
       - name: Give the soak's files room
         run: |
-          sudo mkdir -p /mnt/tmp
-          sudo chown "$USER" /mnt/tmp
-          echo TMPDIR=/mnt/tmp >> "$GITHUB_ENV"
-          df -h /mnt
+          # Hotbed's /mnt is the workspace F_DISK. Its syncs can stall every
+          # writer even with a healthy bucket (boards 17830, 17832).
+          if [[ ${HOTBED_CI:-} == true ]]; then
+            scratch=/dev/shm
+            df -hT "$scratch"
+            if [[ $(stat -f -c %T "$scratch") != tmpfs ]]; then
+              echo "soak: host lacks RAM-backed scratch at $scratch" >&2
+              exit 1
+            fi
+            # Five writers at 6 GiB / 4 / 0.4 each put 18.75 GiB in the
+            # file bucket alone. Local cells and pending uploads also need room.
+            available=$(df -B1 --output=avail "$scratch" | tail -1)
+            if (( available < 24 * 1024 * 1024 * 1024 )); then
+              echo "soak: host needs at least 24 GiB free on $scratch" >&2
+              exit 1
+            fi
+          else
+            scratch=/mnt/tmp
+            sudo mkdir -p "$scratch"
+            sudo chown "$USER" "$scratch"
+            df -h "$scratch"
+          fi
+          echo "TMPDIR=$scratch" >> "$GITHUB_ENV"
       # Optimized with debug checks kept (board 7056).
       - name: The daemon against a degraded bucket, five minutes
         run: |
