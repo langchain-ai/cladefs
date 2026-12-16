@@ -16,11 +16,11 @@ if [[ -r /sys/fs/cgroup/memory.max ]]; then
 fi
 ncpu=$(nproc)
 build_jobs() {
-  local reserved_gib=$1 jobs
+  local reserved_gib=$1 max_jobs=${2:-32} jobs
   jobs=$(( (mem_bytes / gib - reserved_gib) / 2 ))
   if (( jobs < 1 )); then jobs=1; fi
   if (( jobs > ncpu )); then jobs=$ncpu; fi
-  if (( jobs > 32 )); then jobs=32; fi
+  if (( jobs > max_jobs )); then jobs=$max_jobs; fi
   echo "$jobs"
 }
 
@@ -31,7 +31,7 @@ bazel_resources() {
   # -Xmx covers only the Java heap. Leave another 2 GiB for native JVM
   # memory, the guest kernel and filesystem cache. At 8 GiB this leaves
   # room for two concurrent Rust compiles or links (board 17822).
-  jobs=$(build_jobs "$((heap_gib + 2))")
+  jobs=$(build_jobs "$((heap_gib + 2))" "${1:-}")
   # --jobs limits actions, but a single optimized rustc can use every
   # vCPU for LLVM and exhaust an 8 GiB VM (board 17822). Constrain this
   # shell before starting the server so its descendants inherit the same

@@ -1189,22 +1189,30 @@ class BazelAction(unittest.TestCase):
             warm = home / "cache" / "bazel"
             warm.mkdir(parents=True)
             rc = home / ".bazelrc"
-            rc.write_text("build --remote_cache=http://worker\n")
-            env = dict(base_env, HOTBED_CI="true", HOTBED_MEMORY_BYTES=str(4 << 30),
-                       HOME=str(home), XDG_CACHE_HOME=str(warm.parent))
-            probe = b'#!/bin/bash\nnproc\nprintf "%s\\n" "$@"\n'
+            env = dict(base_env, HOTBED_CI="true", HOME=str(home), XDG_CACHE_HOME=str(warm.parent))
+            probe = (b"#!/usr/bin/env python3\nimport os, sys\n"
+                     b"print(len(os.sched_getaffinity(0)))\n"
+                     b"print(*sys.argv[1:], sep='\\n')\n")
             cached = cache_dir / "bin" / "bazelisk-v1.30.0-linux-amd64"
             cached.write_bytes(probe)
             env["CLADEFS_BAZELISK_SHA256"] = hashlib.sha256(probe).hexdigest()
-            subprocess.run(["bash", str(installer)], env=env, check=True)
+            # Model the guest independently of the test runner's cgroup. The
+            # launcher itself still runs with the real allowed CPU set.
+            install = 'read() { limit=max; }; nproc() { echo 32; }; source "$0"'
             args = ["build", "//:target", "--", "two words"]
-            output = subprocess.check_output([bin_dir / "bazel", *args], env=env, text=True)
-            self.assertEqual(output.splitlines(), ["1", *args])
-            flags = rc.read_text().splitlines()
-            self.assertIn("build --remote_cache=http://worker", flags)
-            self.assertIn("build --jobs=1", flags)
-            self.assertIn("startup --host_jvm_args=-Xmx2g", flags)
-            self.assertIn(f"startup --output_user_root={warm}", flags)
+            for memory, jobs, heap in [(4 << 30, 1, 2), (8 << 30, 2, 2), (179890552832, 2, 4)]:
+                with self.subTest(memory=memory):
+                    rc.write_text("build --remote_cache=http://worker\n")
+                    env["HOTBED_MEMORY_BYTES"] = str(memory)
+                    subprocess.run(["bash", "-c", install, str(installer)], env=env, check=True)
+                    output = subprocess.check_output([bin_dir / "bazel", *args], env=env, text=True)
+                    cpus = min(jobs, len(os.sched_getaffinity(0)))
+                    self.assertEqual(output.splitlines(), [str(cpus), *args])
+                    flags = rc.read_text().splitlines()
+                    self.assertIn("build --remote_cache=http://worker", flags)
+                    self.assertIn(f"build --jobs={jobs}", flags)
+                    self.assertIn(f"startup --host_jvm_args=-Xmx{heap}g", flags)
+                    self.assertIn(f"startup --output_user_root={warm}", flags)
 
         # 3) Corrupted cached binary triggers a fresh verified download.
         cached = cache_dir / "bin" / "bazelisk-v1.30.0-linux-amd64"

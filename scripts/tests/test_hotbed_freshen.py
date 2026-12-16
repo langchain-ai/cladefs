@@ -41,6 +41,7 @@ class Freshen(unittest.TestCase):
                 ((8 << 30) - 1, 1, "none", 0),
                 (8 << 30, 2, "none", 0),
                 (8_661_237_760, 2, "none", 0),
+                (24 << 30, 10, "none", 0),  # Setup keeps its own budget outside CI.
                 (4 << 30, 1, grpc, 42),
                 (4 << 30, 1, "--config=madsim", 42),
                 (4 << 30, 1, "shutdown", 42),

@@ -65,7 +65,10 @@ fi
 # output tree even on retries without the worker action cache (board 17873).
 if [[ ${HOTBED_CI:-} == true && $OSTYPE == linux* ]]; then
   source "$(dirname "$0")/../../../.hotbed/build-resources.sh"
-  bazel_resources
+  # CI guests can each see the whole worker (board 18592). At 15 builds
+  # on 48 cores and 167.5 GiB, each share is 3.2 cores and 11.2 GiB.
+  # After 4 GiB heap and 2 GiB overhead, two 2 GiB actions fit.
+  bazel_resources 2
   {
     echo "startup --host_jvm_args=-Xmx${heap_gib}g"
     echo "build --jobs=$jobs"
