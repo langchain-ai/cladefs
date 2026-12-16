@@ -45,7 +45,7 @@
 //! 7. **The children of B referring in A listed**, after the marker (`mirrorListsAfterMark`), and
 //!    their references written in B; then, the head read again in A naming the version still
 //!    (`mirrorRereadsBeforeRetiring`), retired in A.
-//! 8. Its own pin unconditionally deleted.
+//! 8. Once step 7 succeeds, delete this run's pin. On error leave it for the collector.
 //!
 //! Each run's pin and hold keys are write-once and disjoint per run (board 11699, `releasesOwn`):
 //! letting go deletes its own hold (first) and pin with plain unconditional `DELETE`
@@ -534,12 +534,11 @@ async fn mirror_with(
             return Err(error);
         }
     };
-    // Its pin let go whatever the listing came to: the marker, and the references written here,
-    // stand, and a mirror begun again lists them again.
-    let referred = refer_here(bucket, own, number, parent, at).await;
+    // Once marked, opens skip this mirror. Keep its pin on any move error so the
+    // collector resumes it when stale, just as after a crash (board 17986).
+    let (referred, retired) = refer_here(bucket, own, number, parent, at).await?;
     failpoint!("mirror::referred");
     pin.release(own).await?;
-    let (referred, retired) = referred?;
     Ok(Mirrored::Done { copied, referred, retired })
 }
 
@@ -751,8 +750,8 @@ async fn refer_here(
         bucket::create(own, &meta.key, encoded).await?;
         moved.push(meta.key);
     }
-    // A crash with the references written here, still standing there (a test's).
-    fail::fail_point!("mirror::moved");
+    // A crash or error with the references written here, still standing there.
+    failpoint!("mirror::moved");
     if moved.is_empty() {
         return Ok((0, 0));
     }

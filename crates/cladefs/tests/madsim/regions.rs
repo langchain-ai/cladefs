@@ -1924,13 +1924,54 @@ async fn cut_large_version(round: u64, count: u64) -> Option<(u64, u64, Blocks)>
     Some((cell, version, blocks))
 }
 
-/// Board 17164. Deleting all parents hides growth on a long-lived base. Drain the
-/// collectors after each child and compare the entire remaining copy by key.
-#[madsim::test]
-async fn mirrored_base_returns_to_its_original_size() {
+/// Board 17986. A failed move must be resumable even though the marker makes
+/// every later open skip the mirror. Isolate the process-wide return failpoint.
+#[test]
+fn collector_resumes_failed_reference_move() {
+    if std::env::var_os(SEARCH_SEED).is_none() {
+        let name = test_path(module_path!(), "collector_resumes_failed_reference_move");
+        let said = searched(&std::env::current_exe().unwrap(), &name, 1, Duration::from_secs(120))
+            .expect("reference move timed out");
+        assert!(said.contains("reference move recovered"), "{said}");
+        return;
+    }
+    let runtime = madsim::runtime::Runtime::with_seed_and_config(1, Default::default());
+    runtime.block_on(async {
+        let (world, manager, cell, version) = mirrored_base().await;
+        let collectors = [collector_of(1), collector_of(2)];
+        fail::cfg("mirror::moved", "return").unwrap();
+        let child = manager
+            .spawn(fork_on((3, world.nodes[2].id()), world.seen_each(), cell, version))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let child = CellId { tenant: 0, id: child };
+        let origin = world.head(child).await.unwrap().origin().unwrap();
+        let key = layout::reference(origin.parent, origin.at, child);
+        let refers = async |region| {
+            bucket_cell::bucket::head(&*world.region(region).seen, &key).await.unwrap().is_some()
+        };
+        madsim::time::timeout(Duration::from_secs(120), async {
+            while !refers(2).await {
+                madsim::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("mirror never copied the reference");
+        assert!(world.marked(2, origin).await && refers(1).await);
+        madsim::time::sleep(Duration::from_millis(bucket_cell::mirror::PIN_STALE + 1)).await;
+        fail::remove("mirror::moved");
+        sweep_until_quiet(&collectors).await.unwrap();
+        assert_eq!((refers(1).await, refers(2).await), (false, true));
+        assert!(!world.pinned(2, origin).await);
+    });
+    println!("reference move recovered");
+}
+
+async fn mirrored_base() -> (Regions, NodeHandle, u64, u64) {
     let world = Regions::boot(vec![Kms::trusting(); 2], Odds::NONE).await;
     let manager = manager();
-    let collectors = [collector_of(1), collector_of(2)];
     let (cell, version, _) = on(world.node(1), cut_version(None, 1, 2)).await.flatten().unwrap();
     manager
         .spawn(async move {
@@ -1938,6 +1979,15 @@ async fn mirrored_base_returns_to_its_original_size() {
         })
         .await
         .unwrap();
+    (world, manager, cell, version)
+}
+
+/// Board 17164. Deleting all parents hides growth on a long-lived base. Drain the
+/// collectors after each child and compare the entire remaining copy by key.
+#[madsim::test]
+async fn mirrored_base_returns_to_its_original_size() {
+    let (world, manager, cell, version) = mirrored_base().await;
+    let collectors = [collector_of(1), collector_of(2)];
     let mut baseline = None;
     for _ in 0..4 {
         let child = manager
