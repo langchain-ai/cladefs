@@ -7,7 +7,8 @@
 //! `prepare_rootfs` builds a podman image from a Containerfile string, creates a container,
 //! and pipes `podman export` directly into `tar -x` to populate the destination directory.
 //! The image tag is derived from the hash of the Containerfile content (`cladefs-test-<hash>`),
-//! so podman's layer cache makes rebuilds fast when the Containerfile hasn't changed.
+//! and the sequential runners of one test-e2e.sh run share the resulting image ID. Each case
+//! still gets a fresh container and filesystem.
 //! cladefs: or Docker's, where podman doesn't run, as on macOS ([`engine`]).
 //!
 //! cladefs: and the files its build takes from the host ([`Download`]), each fetched once into the
@@ -208,25 +209,35 @@ fn case_sensitive(_dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Builds a podman image from `image`, creates a container, and extracts
-/// its filesystem directly into `dest` (no intermediate tarball).
-///
-/// Returns an error if no container engine runs ([`engine`]) or the build/export fails.
-pub fn prepare_rootfs(image: &Image, dest: &Path) -> anyhow::Result<()> {
-    let engine = engine()?;
-    let engine = engine.as_str();
-
+/// test-e2e.sh starts a new process for each case and repeat. Reuse only successful builds
+/// from this run, by immutable ID, so another run retagging the image cannot change our root.
+fn image_id(engine: &str, image: &Image, run: Option<&Path>) -> anyhow::Result<String> {
     let tag = image_tag(image)?;
-    let containerfile = image.containerfile;
+    let saved = run.map(|dir| dir.join(&tag));
+    if let Some(path) = &saved {
+        match fs::read_to_string(path) {
+            Ok(id) => return Ok(id),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err).with_context(|| path.display().to_string()),
+        }
+    }
+    let id = build_image(engine, image, &tag)?;
+    if let Some(path) = saved {
+        fs::write(&path, &id).with_context(|| path.display().to_string())?;
+    }
+    Ok(id)
+}
+
+/// Build in a fresh context containing only the declared inputs.
+fn build_image(engine: &str, image: &Image, tag: &str) -> anyhow::Result<String> {
     // cladefs: the build's context, its downloads alone, from the host's cache, rather than this
     // process's directory, whatever it held.
     let context = tempfile::Builder::new()
         .prefix("cladefs-rootfs-context")
         .tempdir()
         .context("the build's context")?;
-    let cache = cache_dir()?;
     for download in image.downloads {
-        let cached = download.fetched(&cache)?;
+        let cached = download.fetched(&cache_dir()?)?;
         fs::copy(&cached, context.path().join(download.name))
             .with_context(|| format!("{}", cached.display()))?;
     }
@@ -235,10 +246,45 @@ pub fn prepare_rootfs(image: &Image, dest: &Path) -> anyhow::Result<()> {
             .with_context(|| format!("writing {} into the build's context", file.name))?;
     }
 
-    // Build image (podman layer cache makes this fast when unchanged)
+    // Keep the engine's output outside the build context, including on a retry.
+    let ids = tempfile::tempdir()?;
+    let mut delays = [2, 4].into_iter();
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let iid = ids.path().join(attempt.to_string());
+        let output = build_once(engine, tag, context.path(), image.containerfile, &iid)?;
+        if output.status.success() {
+            let id = fs::read_to_string(&iid).context("reading built image ID")?;
+            anyhow::ensure!(!id.trim().is_empty(), "{engine} returned an empty image ID");
+            return Ok(id.trim().to_owned());
+        }
+        // A missing Alpine index also produces "no such package". Retry only when apk
+        // itself reported a temporary fetch error (Nightly, board 18026).
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let temporary = stderr
+            .lines()
+            .any(|line| line.contains("WARNING: fetching ") && line.contains("temporary error"));
+        let Some(delay) = delays.next().filter(|_| temporary) else {
+            bail!("{engine} build failed on attempt {attempt}: {stderr}");
+        };
+        eprintln!("{engine} build attempt {attempt} failed, retrying: {stderr}");
+        std::thread::sleep(std::time::Duration::from_secs(delay));
+    }
+}
+
+fn build_once(
+    engine: &str,
+    tag: &str,
+    context: &Path,
+    containerfile: &str,
+    iid: &Path,
+) -> anyhow::Result<std::process::Output> {
     let mut build = Command::new(engine)
-        .args(["build", "-t", &tag, "-f", "-"])
-        .arg(context.path())
+        .args(["build", "-t", tag, "--iidfile"])
+        .arg(iid)
+        .args(["-f", "-"])
+        .arg(context)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -252,15 +298,23 @@ pub fn prepare_rootfs(image: &Image, dest: &Path) -> anyhow::Result<()> {
         .write_all(containerfile.as_bytes())
         .with_context(|| format!("writing containerfile to {engine} stdin"))?;
 
-    let output = build.wait_with_output().with_context(|| format!("waiting for {engine} build"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        bail!("{engine} build failed: {stderr}");
-    }
+    build.wait_with_output().with_context(|| format!("waiting for {engine} build"))
+}
+
+/// Builds a podman image from `image`, creates a container, and extracts
+/// its filesystem directly into `dest` (no intermediate tarball).
+///
+/// Returns an error if no container engine runs ([`engine`]) or the build/export fails.
+pub fn prepare_rootfs(image: &Image, dest: &Path) -> anyhow::Result<()> {
+    let engine = engine()?;
+    let engine = engine.as_str();
+
+    let run = std::env::var_os("CLADEFS_ROOTFS_IMAGES");
+    let id = image_id(engine, image, run.as_deref().map(Path::new))?;
 
     // Create a container from the image
     let create_out = Command::new(engine)
-        .args(["create", &tag])
+        .args(["create", &id])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
@@ -321,6 +375,55 @@ pub fn prepare_rootfs(image: &Image, dest: &Path) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Exercise the engine boundary without depending on the CDN or a container daemon.
+    #[test]
+    fn alpine_build_retries_only_temporary_fetches_and_reuses_only_successes() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let engine = dir.path().join("engine");
+        fs::write(
+            &engine,
+            r#"#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+cat > input
+echo build >> calls
+if [ -f permanent ]; then
+    echo 'no such package' >&2
+    exit 1
+fi
+if [ ! -f warm ] || [ -f outage ]; then
+    touch warm
+    echo 'WARNING: fetching https://dl-cdn.alpinelinux.org/alpine/v3.22/main: temporary error (try again later)' >&2
+    exit 6
+fi
+while [ "$1" != --iidfile ]; do shift; done
+echo "id-$(wc -l < calls)" > "$2"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&engine, fs::Permissions::from_mode(0o755)).unwrap();
+        let image = Image::new("FROM alpine:3.22\nRUN apk add --no-cache fio\n");
+        let provision = |image: &Image| image_id(engine.to_str().unwrap(), image, Some(dir.path()));
+        let first = provision(&image).unwrap();
+        assert_eq!(provision(&image).unwrap(), first);
+        assert_eq!(fs::read_to_string(dir.path().join("input")).unwrap(), image.containerfile);
+        assert_eq!(fs::read_to_string(dir.path().join("calls")).unwrap(), "build\nbuild\n");
+
+        let other = Image { files: &[ContextFile { name: "input", contents: "v2" }], ..image };
+        fs::write(dir.path().join("permanent"), "").unwrap();
+        assert!(provision(&other).unwrap_err().to_string().contains("no such package"));
+        let builds = || fs::read_to_string(dir.path().join("calls")).unwrap().lines().count();
+        assert_eq!(builds(), 3);
+        fs::remove_file(dir.path().join("permanent")).unwrap();
+        fs::write(dir.path().join("outage"), "").unwrap();
+        assert!(provision(&other).unwrap_err().to_string().contains("temporary error"));
+        assert_eq!(builds(), 6);
+        fs::remove_file(dir.path().join("outage")).unwrap();
+        assert_ne!(provision(&other).unwrap(), first);
+        assert_eq!(builds(), 7);
+    }
 
     /// A download of `bytes`' hash from `sources`, for a test's life (the process's).
     fn lua(bytes: &[u8], sources: &[&str]) -> Download {
