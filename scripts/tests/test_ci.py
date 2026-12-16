@@ -395,6 +395,30 @@ class Ci(unittest.TestCase):
                     self.assertNotEqual(done.returncode, 0)
                     self.assertIn("missing Shuttle schedules", done.stderr)
 
+    def test_hotbed_unit_builds_the_selected_tests_before_running_them(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bazel = Path(tmp) / "bazel"
+            bazel.write_text('#!/bin/bash\necho "$@" >> "$CALLS"\n')
+            bazel.chmod(0o755)
+            calls = Path(tmp) / "calls"
+            targets = "//crates/... -//crates/cladefs:latency_budget_test"
+            env = dict(os.environ, PATH=f"{tmp}:{os.environ['PATH']}", CALLS=str(calls),
+                       CLADEFS_TEST_PARTS="unit", CLADEFS_UNIT_TARGETS=targets,
+                       CLADEFS_SKIP_FUSE="1")
+            for hotbed in ("false", "true"):
+                calls.write_text("")
+                subprocess.run(["bash", str(TEST_SH)], env=dict(env, HOTBED_CI=hotbed), check=True)
+                commands = [line.split() for line in calls.read_text().splitlines()]
+                expected = ["build", "test"] if hotbed == "true" else ["test"]
+                self.assertEqual([cmd[0] for cmd in commands], expected)
+                for cmd in commands:
+                    self.assertEqual(cmd[cmd.index("--") + 1:], targets.split())
+                    self.assertIn("--test_tag_filters=-madsim,-shuttle,-loom,-sim,-slow,-hvf,-fuse", cmd)
+                if hotbed == "true":
+                    self.assertIn("--build_tests_only", commands[0])
+                    self.assertIn("--config=hotbed-unit", commands[1])
+                self.assertIn("--test_env=CLADEFS_UNIT_PROFILE=1", commands[-1])
+
     def test_unit_profile_filter_timeout_and_args_check(self):
         """Linux Bazel `unit` applies .config/nextest.toml's [profile.unit] filter and slow-timeout,
         and rejects unrecognized extra args instead of silently ignoring them."""
