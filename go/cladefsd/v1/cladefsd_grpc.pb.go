@@ -111,6 +111,7 @@ const (
 	Cladefsd_ShareVersion_FullMethodName              = "/cladefs.cladefsd.v1.Cladefsd/ShareVersion"
 	Cladefsd_SyncCell_FullMethodName                  = "/cladefs.cladefsd.v1.Cladefsd/SyncCell"
 	Cladefsd_StatCell_FullMethodName                  = "/cladefs.cladefsd.v1.Cladefsd/StatCell"
+	Cladefsd_GetCellDiskUsage_FullMethodName          = "/cladefs.cladefsd.v1.Cladefsd/GetCellDiskUsage"
 	Cladefsd_ListCells_FullMethodName                 = "/cladefs.cladefsd.v1.Cladefsd/ListCells"
 	Cladefsd_GetCounters_FullMethodName               = "/cladefs.cladefsd.v1.Cladefsd/GetCounters"
 	Cladefsd_GetStats_FullMethodName                  = "/cladefs.cladefsd.v1.Cladefsd/GetStats"
@@ -242,6 +243,9 @@ type CladefsdClient interface {
 	// many extents it holds; of one none has, the daemon opens it to say, as a VM's would, taking its
 	// branch's head, and closes it again: time, and memory till then, as its extents (TASK-454).
 	StatCell(ctx context.Context, in *StatCellRequest, opts ...grpc.CallOption) (*StatCellResponse, error)
+	// Reports the local disk governor's charge without opening the cell, recovering its
+	// log or contacting the bucket. A directory not yet counted is inventoried once.
+	GetCellDiskUsage(ctx context.Context, in *GetCellDiskUsageRequest, opts ...grpc.CallOption) (*GetCellDiskUsageResponse, error)
 	// Lists the cells the daemon serves: those VM processes write, and those it has open for its own
 	// work, with what StatCell says of each (TASK-50.5).
 	ListCells(ctx context.Context, in *ListCellsRequest, opts ...grpc.CallOption) (*ListCellsResponse, error)
@@ -672,6 +676,16 @@ func (c *cladefsdClient) StatCell(ctx context.Context, in *StatCellRequest, opts
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(StatCellResponse)
 	err := c.cc.Invoke(ctx, Cladefsd_StatCell_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *cladefsdClient) GetCellDiskUsage(ctx context.Context, in *GetCellDiskUsageRequest, opts ...grpc.CallOption) (*GetCellDiskUsageResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetCellDiskUsageResponse)
+	err := c.cc.Invoke(ctx, Cladefsd_GetCellDiskUsage_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -1170,6 +1184,9 @@ type CladefsdServer interface {
 	// many extents it holds; of one none has, the daemon opens it to say, as a VM's would, taking its
 	// branch's head, and closes it again: time, and memory till then, as its extents (TASK-454).
 	StatCell(context.Context, *StatCellRequest) (*StatCellResponse, error)
+	// Reports the local disk governor's charge without opening the cell, recovering its
+	// log or contacting the bucket. A directory not yet counted is inventoried once.
+	GetCellDiskUsage(context.Context, *GetCellDiskUsageRequest) (*GetCellDiskUsageResponse, error)
 	// Lists the cells the daemon serves: those VM processes write, and those it has open for its own
 	// work, with what StatCell says of each (TASK-50.5).
 	ListCells(context.Context, *ListCellsRequest) (*ListCellsResponse, error)
@@ -1486,6 +1503,9 @@ func (UnimplementedCladefsdServer) SyncCell(context.Context, *SyncCellRequest) (
 }
 func (UnimplementedCladefsdServer) StatCell(context.Context, *StatCellRequest) (*StatCellResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method StatCell not implemented")
+}
+func (UnimplementedCladefsdServer) GetCellDiskUsage(context.Context, *GetCellDiskUsageRequest) (*GetCellDiskUsageResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetCellDiskUsage not implemented")
 }
 func (UnimplementedCladefsdServer) ListCells(context.Context, *ListCellsRequest) (*ListCellsResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ListCells not implemented")
@@ -1930,6 +1950,24 @@ func _Cladefsd_StatCell_Handler(srv interface{}, ctx context.Context, dec func(i
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(CladefsdServer).StatCell(ctx, req.(*StatCellRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Cladefsd_GetCellDiskUsage_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetCellDiskUsageRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CladefsdServer).GetCellDiskUsage(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Cladefsd_GetCellDiskUsage_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CladefsdServer).GetCellDiskUsage(ctx, req.(*GetCellDiskUsageRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -2717,6 +2755,10 @@ var Cladefsd_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "StatCell",
 			Handler:    _Cladefsd_StatCell_Handler,
+		},
+		{
+			MethodName: "GetCellDiskUsage",
+			Handler:    _Cladefsd_GetCellDiskUsage_Handler,
 		},
 		{
 			MethodName: "ListCells",

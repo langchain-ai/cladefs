@@ -165,6 +165,9 @@ service Cladefsd {
   // many extents it holds; of one none has, the daemon opens it to say, as a VM's would, taking its
   // branch's head, and closes it again: time, and memory till then, as its extents (TASK-454).
   rpc StatCell(StatCellRequest) returns (StatCellResponse);
+  // Reports the local disk governor's charge without opening the cell, recovering its
+  // log or contacting the bucket. A directory not yet counted is inventoried once.
+  rpc GetCellDiskUsage(GetCellDiskUsageRequest) returns (GetCellDiskUsageResponse);
   // Lists the cells the daemon serves: those VM processes write, and those it has open for its own
   // work, with what StatCell says of each (TASK-50.5).
   rpc ListCells(ListCellsRequest) returns (ListCellsResponse);
@@ -1885,4 +1888,18 @@ message VerifyDiskDaxResponse {
   uint64 mismatched_bytes = 4;
   // Bounded sample (up to 16) of mismatched pages with exact disk offsets and byte diffs.
   repeated DaxMismatchSample samples = 5;
+}
+
+// Identifies a cell on this host.
+message GetCellDiskUsageRequest {
+  // The cell's tenant.
+  uint64 tenant = 1;
+  // The cell's ID.
+  uint64 cell = 2;
+}
+
+// The local disk governor's accounting at the time of the call.
+message GetCellDiskUsageResponse {
+  // Bytes charged against the disk allowance, including current reserves.
+  uint64 charged_bytes = 1;
 }
