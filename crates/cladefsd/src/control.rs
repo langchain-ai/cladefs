@@ -2618,6 +2618,57 @@ impl Cladefsd for Control {
         reply(cells::stat(&self.daemon, cell_dir).await.map(stat_response))
     }
 
+    async fn get_cell_disk_usage(
+        &self,
+        request: Request<GetCellDiskUsageRequest>,
+    ) -> Result<Response<GetCellDiskUsageResponse>, Status> {
+        let GetCellDiskUsageRequest { tenant, cell } = request.into_inner();
+        let (id, path) = self.resolve_cell(tenant, cell).await?;
+        let daemon = Arc::clone(&self.daemon);
+        reply(
+            cells::blocking(move || {
+                let host = daemon.host.local();
+                let failed = |err: std::io::Error| {
+                    if err.kind() == std::io::ErrorKind::NotFound {
+                        Errno::ENOENT
+                    } else {
+                        cells::stat_failed(&path, err)
+                    }
+                };
+                // sync host_fs: cells::blocking runs this check and the synchronous
+                // footprint lookup together off the async worker.
+                if !host_fs::symlink_metadata(&path).map_err(failed)?.file_type().is_dir()
+                    || local_cell::deleting_host(&path).map_err(failed)?
+                    || local_cell::unmade_host_on(host, &path).map_err(failed)?
+                {
+                    return Err(Errno::ENOENT);
+                }
+                let actual = local_cell::host_cell(&path).map_err(|err| {
+                    log::warn!("cladefsd: reading cell {id} for disk usage: {err:#}");
+                    Errno::EIO
+                })?;
+                if actual != id {
+                    return Err(Errno::EIO);
+                }
+                let charged_bytes = local_cell::footprint::charged_on(host, &path, |key| {
+                    daemon
+                        .table
+                        .try_hold(key)
+                        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::WouldBlock))
+                })
+                .map_err(|err| {
+                    if err.kind() == std::io::ErrorKind::WouldBlock {
+                        Errno::EBUSY
+                    } else {
+                        failed(err)
+                    }
+                })?;
+                Ok(GetCellDiskUsageResponse { charged_bytes })
+            })
+            .await,
+        )
+    }
+
     async fn list_cells(
         &self,
         _request: Request<ListCellsRequest>,

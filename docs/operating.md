@@ -475,8 +475,9 @@ hosts that already have WAL cells. An explicit legacy `wal_dir` also declares th
 durable, and a shared `[wal].dir` declares all disks on that volume durable. A directory
 without any of these settings accepts only Ordered cells, even if it contains an old
 `volume.sb`. WAL cells on it cannot reopen until the configuration is corrected. A disk with a
-legacy `wal/wal.sb` requires recovery on durable storage before it can serve even
-Ordered cells. Never remove the old ring to bypass that check.
+legacy `wal/wal.sb`, durable or not, serves only once the ring passes the upgrade check
+described below. A disk that isn't durable still accepts only Ordered cells afterwards. Never
+remove the old ring to bypass that check.
 
 The caller still chooses the cell's level. New WAL cells and forks require a writable
 durable disk with spare space. Without a durable volume the daemon returns `ENOTSUP`.

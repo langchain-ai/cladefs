@@ -258,7 +258,8 @@ fn scratch_disks_cannot_bypass_directory_or_legacy_wal_checks() {
     std::fs::create_dir_all(disk.join("wal")).unwrap();
     std::fs::write(disk.join("wal/wal.sb"), b"legacy").unwrap();
     let message = boot_refusal(dir.path(), &config, &master);
-    assert!(message.contains("legacy WAL") && message.contains("durable = true"), "{message}");
+    // Board 18528: a scratch disk checks its legacy ring as a durable one does.
+    assert!(message.contains("legacy WAL") && message.contains("decoding legacy"), "{message}");
 }
 
 fn boot_refusal(dir: &Path, config: &Path, master: &str) -> String {

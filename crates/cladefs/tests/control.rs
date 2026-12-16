@@ -431,7 +431,15 @@ fn list_versions_from_bucket_without_local_copy_and_fork_ephemeral() {
         .unwrap()
         .into_inner();
     let forked_id = CellId { tenant: forked.tenant, id: forked.cell };
+    let usage = |daemon: &mut Daemon| {
+        let request = GetCellDiskUsageRequest { tenant: forked_id.tenant, cell: forked_id.id };
+        daemon
+            .runtime
+            .block_on(daemon.client.get_cell_disk_usage(request))
+            .map(|response| response.into_inner().charged_bytes)
+    };
     let vm_b = host_b.open(forked_id);
+    assert_eq!(usage(&mut host_b).unwrap(), host_b.stat(forked_id).unwrap().disk_charged_bytes);
     assert_eq!(vm_b.root().unwrap(), b"v2");
     let mut buf1 = vec![0u8; payload_v1.len()];
     vm_b.read(
@@ -446,7 +454,57 @@ fn list_versions_from_bucket_without_local_copy_and_fork_ephemeral() {
     assert_eq!(buf2, payload_v2);
     drop(vm_b);
     host_b.wait_closed(forked_id);
+    // A closed workspace keeps its charge. Even a directory inventory would walk all
+    // its segments, and StatCell would also reopen the cell (board 18086).
+    fail::cfg("footprint::inventory", "return").unwrap();
+    fail::cfg("footprint::attach", "return").unwrap();
+    let closed = usage(&mut host_b).unwrap();
+    assert!(closed > 0);
+    assert_eq!(usage(&mut host_b).unwrap(), closed);
+    fail::remove("footprint::inventory");
+
+    // Replace the directory between sampling its inode and looking up the charge. A
+    // stale charge must not escape, even when the old inode is still in the ledger.
+    let path = host_b.cell_path(forked_id);
+    let moved = dir.path().join("moved");
+    let replace_at = |point: &'static str| {
+        let (source, target) = (path.clone(), moved.clone());
+        fail::cfg_callback(point, move || {
+            std::fs::rename(&source, &target).unwrap();
+            std::fs::create_dir(&source).unwrap();
+        })
+        .unwrap();
+    };
+    let restore = || {
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(&moved, &path).unwrap();
+    };
+    replace_at("footprint::sampled");
+    assert_eq!(usage(&mut host_b).unwrap_err().code(), Code::NotFound);
+    restore();
+
+    // Reject a replacement before inventory, and a swap at inventory before publishing
+    // any counts. Restoring the original must leave it eligible for a fresh inventory.
+    let cold = local_cell::Host::new();
+    let cold_usage = || local_cell::footprint::charged_on(&cold, &path, |_| Ok(()));
+    fail::cfg("footprint::inventory", "return").unwrap();
+    assert_eq!(cold_usage().unwrap_err().kind(), std::io::ErrorKind::NotFound);
+    fail::remove("footprint::inventory");
+    fail::remove("footprint::sampled");
+    restore();
+    replace_at("footprint::inventory");
+    assert_eq!(cold_usage().unwrap_err().kind(), std::io::ErrorKind::NotFound);
+    fail::remove("footprint::inventory");
+    restore();
+    // Even the first inventory must leave the cell closed.
+    let charge = cold_usage().unwrap();
+    fail::remove("footprint::attach");
+    assert!(charge > 0);
+    fail::cfg("footprint::inventory", "return").unwrap();
+    assert_eq!(cold_usage().unwrap(), charge);
+    fail::remove("footprint::inventory");
     host_b.delete(forked_id).unwrap();
+    assert_eq!(usage(&mut host_b).unwrap_err().code(), Code::NotFound);
 
     // A cell with no branch in the bucket stays NOT_FOUND (ENOENT).
     let missing = CellId { tenant: 1, id: 0xdead_beef };

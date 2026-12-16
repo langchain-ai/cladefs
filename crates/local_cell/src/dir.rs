@@ -348,7 +348,7 @@ impl HostDir {
         dir: DiskDir,
         cache: Arc<crate::pages::PageCache>,
     ) -> io::Result<Self> {
-        let footprint = crate::footprint::of_host_on(host, &dir.path, dir.id, &dir.disk)?;
+        let footprint = dir.footprint_on(host)?;
         Self::over(crate::CachedDir::over(dir, cache), footprint)
     }
 
@@ -386,6 +386,19 @@ pub struct DiskDir {
 }
 
 impl DiskDir {
+    /// The identity pinned by the open directory handle.
+    pub(crate) fn identity(&self) -> DirId {
+        self.id
+    }
+
+    /// Register this handle in the host's ledger without attaching a page cache.
+    pub(crate) fn footprint_on(
+        &self,
+        host: &crate::Host,
+    ) -> io::Result<Arc<crate::footprint::Footprint>> {
+        crate::footprint::of_host_on(host, &self.path, self.id, &self.disk)
+    }
+
     /// The directory at `path` on `host`, which exists.
     pub fn new_on(host: &Arc<crate::Host>, path: &Path) -> io::Result<Self> {
         use host_fs::MetadataExt as _;

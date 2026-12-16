@@ -171,6 +171,46 @@ async fn acquire_exclusive_lock(lock_path: &Path, label: &Path) -> Result<aio::F
     })
 }
 
+/// The ring a `PosixWal` build left in a disk's `wal/` (`wal.sb` and its segments), with
+/// `wal.lock` held so that an older binary can't write to it meanwhile.
+pub struct LegacyRing {
+    dir: PathBuf,
+    superblock: crate::posix_wal::format::Superblock,
+    lock: aio::Flock,
+}
+
+impl LegacyRing {
+    /// Locks the ring in `dir`, if a `wal.sb` there says it has one.
+    pub async fn lock(dir: &Path) -> Result<Option<Self>, Error> {
+        let sb = dir.join(crate::posix_wal::format::SUPERBLOCK_FILE);
+        match aio::symlink_metadata(&sb).await {
+            Ok(meta) => ensure!(
+                !meta.file_type().is_symlink() && meta.is_file(),
+                "refusing non-regular legacy superblock {}",
+                sb.display()
+            ),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(Error::new(err).context(format!("stating {}", sb.display()))),
+        }
+        let lock = acquire_exclusive_lock(&dir.join(LEGACY_LOCK_FILE), dir).await?;
+        let bytes = read_regular_bounded(&sb, SECTOR_SIZE).await?;
+        let superblock = crate::posix_wal::format::Superblock::decode(&bytes)
+            .with_context(|| format!("decoding legacy {}", sb.display()))?;
+        Ok(Some(Self { dir: dir.to_path_buf(), superblock, lock }))
+    }
+
+    /// Checks that the bucket holds every commit the ring does, then moves its segments into a
+    /// `retired-<uuid>/` beside `wal.sb`. A rollback can leave commits there, Ordered cells'
+    /// too, so no disk is served around this check. `bucket` is called only if the ring holds
+    /// a batch.
+    pub async fn verify_and_retire(
+        &self,
+        bucket: impl FnOnce() -> Result<(Arc<RoutedBucket>, Arc<CachingKms>), Error>,
+    ) -> Result<(), Error> {
+        legacy::verify_and_retire(&self.dir, self.superblock, bucket).await
+    }
+}
+
 impl WalVolume {
     /// Opens or initializes a durable volume at `root`, acquiring the exclusive `volume.lock`
     /// `flock` (and `legacy_wal_dir/wal.lock` whenever a legacy `wal.sb` is present so older
@@ -210,30 +250,8 @@ impl WalVolume {
         // Whenever a legacy `wal.sb` exists in `legacy_wal_dir`, hold `legacy_wal_dir/wal.lock`
         // for the entire lifetime of `WalVolume` so a mixed-version older binary cannot acquire
         // `wal.lock` and claim the same `wal_id` concurrently.
-        let legacy_sb_path = match legacy_wal_dir {
-            Some(legacy_dir) => {
-                let candidate = legacy_dir.join(crate::posix_wal::format::SUPERBLOCK_FILE);
-                match host_fs::aio::symlink_metadata(&candidate).await {
-                    Ok(meta) => {
-                        ensure!(
-                            !meta.file_type().is_symlink() && meta.is_file(),
-                            "refusing non-regular legacy superblock {}",
-                            candidate.display()
-                        );
-                        let legacy_lock_path = legacy_dir.join(LEGACY_LOCK_FILE);
-                        let legacy_lock =
-                            acquire_exclusive_lock(&legacy_lock_path, legacy_dir).await?;
-                        locks.push(Arc::new(legacy_lock));
-                        Some((legacy_dir.to_path_buf(), candidate))
-                    }
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => None,
-                    Err(err) => {
-                        return Err(
-                            Error::new(err).context(format!("stating {}", candidate.display()))
-                        );
-                    }
-                }
-            }
+        let legacy = match legacy_wal_dir {
+            Some(dir) => LegacyRing::lock(dir).await?,
             None => None,
         };
 
@@ -267,30 +285,29 @@ impl WalVolume {
 
         // Check again after rollback even if volume.sb exists. An older binary may have
         // published new ring-only commits since the previous upgrade.
-        let volume_id = if let Some((legacy_dir, legacy_sb)) = legacy_sb_path {
-            let bytes = read_regular_bounded(&legacy_sb, SECTOR_SIZE).await?;
-            let decoded = crate::posix_wal::format::Superblock::decode(&bytes)
-                .with_context(|| format!("decoding legacy {}", legacy_sb.display()))?;
+        let volume_id = if let Some(legacy) = legacy {
+            let wal_id = legacy.superblock.wal_id;
             if let Some(id) = existing {
                 ensure!(
-                    id == decoded.wal_id,
+                    id == wal_id,
                     "durable volume {} at {} does not match legacy wal.sb {} at {}",
                     format_wal_uuid(id),
                     sb_path.display(),
-                    format_wal_uuid(decoded.wal_id),
-                    legacy_dir.display()
+                    format_wal_uuid(wal_id),
+                    legacy.dir.display()
                 );
             }
-            legacy::verify_and_retire(&legacy_dir, decoded, bucket).await?;
+            legacy.verify_and_retire(bucket).await?;
             if existing.is_none() {
                 log::info!(
                     "cladefs: upgraded drained legacy POSIX WAL volume {} at {} to durable volume at {}",
-                    format_wal_uuid(decoded.wal_id),
-                    legacy_dir.display(),
+                    format_wal_uuid(wal_id),
+                    legacy.dir.display(),
                     root.display()
                 );
             }
-            decoded.wal_id
+            locks.push(Arc::new(legacy.lock));
+            wal_id
         } else {
             existing.unwrap_or_else(new_wal_uuid_v7)
         };

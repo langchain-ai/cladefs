@@ -43,17 +43,41 @@ async fn open_volume(
     root: &std::path::Path,
     legacy: &std::path::Path,
 ) -> anyhow::Result<Arc<local_cell::wal_volume::WalVolume>> {
-    let legacy_bucket = || -> anyhow::Result<_> {
+    tokio::select! {
+        biased;
+        _ = crate::drain::started(daemon) => anyhow::bail!("draining during volume open"),
+        opened = local_cell::wal_volume::WalVolume::open_with_bucket(root, Some(legacy), legacy_bucket(daemon)) => opened,
+    }
+}
+
+/// Retires the legacy ring a disk that isn't durable may hold, once the bucket holds every
+/// commit in it, as [`open_volume`] does a durable disk's, without making the disk a volume
+/// (board 18528). The daemon keeps the ring, and so its `wal.lock`, in `Daemon::legacy_rings`.
+async fn retire_legacy(daemon: &Arc<Daemon>, legacy: &std::path::Path) -> anyhow::Result<()> {
+    let Some(ring) = local_cell::wal_volume::LegacyRing::lock(legacy).await? else {
+        return Ok(());
+    };
+    tokio::select! {
+        biased;
+        _ = crate::drain::started(daemon) => anyhow::bail!("draining during legacy WAL check"),
+        retired = ring.verify_and_retire(legacy_bucket(daemon)) => retired?,
+    }
+    daemon.legacy_rings.lock().unwrap().push(ring);
+    Ok(())
+}
+
+fn legacy_bucket(
+    daemon: &Arc<Daemon>,
+) -> impl FnOnce() -> anyhow::Result<(
+    Arc<bucket_cell::routed::RoutedBucket>,
+    Arc<bucket_cell::keys::CachingKms>,
+)> + '_ {
+    move || {
         let bucket = crate::storage::daemon_bucket_on(daemon)
             .map_err(|err| anyhow::anyhow!("opening home bucket for legacy WAL: {err}"))?;
         let kms = cladefs_core::bucket::kms_on(&daemon.host)
             .map_err(|err| anyhow::anyhow!("opening KMS for legacy WAL: {err}"))?;
         Ok((bucket, kms))
-    };
-    tokio::select! {
-        biased;
-        _ = crate::drain::started(daemon) => anyhow::bail!("draining during volume open"),
-        opened = local_cell::wal_volume::WalVolume::open_with_bucket(root, Some(legacy), legacy_bucket) => opened,
     }
 }
 
@@ -453,17 +477,13 @@ pub(super) async fn boot_embedded_with_vars(
                 );
             }
             if !eligible {
-                // A rollback can leave Ordered commits in the legacy ring even
-                // without an attachment. Never serve around the legacy verifier.
-                let legacy = legacy_wal_dir.join("wal.sb");
-                match host_fs::aio::symlink_metadata(&legacy).await {
-                    Ok(_) => anyhow::bail!(
-                        "legacy WAL at {} requires durable = true for recovery before serving this disk",
-                        legacy.display()
-                    ),
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(err) => return Err(err.into()),
-                }
+                retire_legacy(daemon, &legacy_wal_dir).await.with_context(|| {
+                    format!(
+                        "checking legacy WAL of disk {} at {}",
+                        disk.id,
+                        legacy_wal_dir.display()
+                    )
+                })?;
                 continue;
             }
             let volume =
