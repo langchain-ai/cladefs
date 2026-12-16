@@ -114,11 +114,16 @@ fn boot_within_budgets(level: Level) {
     });
     timings.time("DeleteCell", || daemon.delete(fork).unwrap());
 
-    // What the RPCs waited for the bucket, each's own (board 16307): every head write asks the
-    // spacing whether it may go, the memory cell's making's among them; none may wait it out.
     let after = daemon.inner.metrics();
-    let made = Timings::charged(&after, "CreateCell") - Timings::charged(&before, "CreateCell");
-    assert!(made > 0.0, "the memory cell's making was charged no wait");
     timings.spaced_between(&before, &after);
     timings.judge(&[]);
+
+    // A new memory cell's head write may outlive CreateCell (board 17894). Only waits
+    // while the RPC is in flight count. Taking the existing base at a higher token
+    // must write its head before answering, so check attribution there, outside the boot.
+    daemon.drop_cell(base).unwrap();
+    let before_take = Timings::charged(&daemon.inner.metrics(), "CreateCell");
+    assert_eq!(daemon.create(base, Some(TOKEN)).unwrap(), base);
+    let after_take = Timings::charged(&daemon.inner.metrics(), "CreateCell");
+    assert!(after_take > before_take, "CreateCell was charged no wait for taking the base");
 }
