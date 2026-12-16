@@ -91,6 +91,8 @@ part_cache = true
 # and automatically places cells on the healthiest ReadWrite disk with the most spare space.
 [[disks]]
 id = "nvme0-os"
+# Set true only for a durable, reattachable directory eligible for WAL cells.
+durable = false
 path = "/mnt/fxdax-scratch/cladefsd"
 cap = "500GiB"
 headroom = "10%"
@@ -147,12 +149,10 @@ lease_secs = 600
 # mode = "0600"        # volume.img's permission bits (default "0644")
 # allow_other = true   # every user reaches the mount, held to uid/gid/mode by the kernel
 
-# Host-shared POSIX write-ahead log for FSYNC_LEVEL_WAL cells (storage ratchet v7; board 16717).
-# Mount on local NVMe or an attached zonal/replicated block volume (EBS, Hyperdisk, StatefulSet PVC).
+# WAL cells store their data in the durable managed directory. An explicit
+# shared dir must contain every managed disk on the same durable filesystem.
 # [wal]
-# dir = "/var/lib/cladefsd/wal"
-# segment_bytes = "64MiB"      # 4 KiB multiple in 64KiB..=1GiB (default 64MiB)
-# preallocate_segments = 2     # recycled/pre-extended spare segments kept ready (default 2, max 64)
-# max_bytes = "4GiB"           # optional soft byte budget before WAL commits reserve/wait and nudge cold uploads (unset = auto-sized from WAL filesystem minus reserve_bytes)
-# reserve_bytes = "16GiB"      # filesystem free-space headroom reserved when auto-sizing max_bytes (default min(16GiB, 10% of WAL volume))
+# dir = "/mnt/pvc"
+# Cluster-specific binary key for permanent volume loss declarations (32 bytes).
+# loss_key_file = "/etc/cladefs/wal-loss.key"
 # detach_idle_secs = 2         # optional idle grace window before clearing head.wal on caught-up open Fsync::Wal cells (unset = keep attached while writable)

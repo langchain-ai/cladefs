@@ -460,7 +460,7 @@ pub enum Failure {
     Cancelled,
     /// A cell configured for `Fsync::Wal` was opened on a host without `[wal].dir` configured
     /// (board 16717).
-    #[error("cell requires POSIX WAL (Fsync::Wal) but [wal].dir is not configured on this host")]
+    #[error("cell requires a durable managed directory for Fsync::Wal")]
     WalUnavailable,
     /// This host's own: its files, a runtime, the uploader gone, as the error says.
     #[error("{0:#}")]
@@ -4638,7 +4638,8 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 recovering.kind(),
                 false,
                 self.explicit_wal_id(),
-                self.options.force_drop_wal,
+                self.options.force_drop_wal
+                    || head::lost_attachment(&**bucket, &found, self.explicit_wal_id()).await?,
             )?;
             if let Some(required_wal) = self.options.require_wal
                 && found.wal != Some(required_wal)

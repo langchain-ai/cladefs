@@ -1018,17 +1018,94 @@ async fn wal_cold_catchup_detaches_while_open_under_gcs_spacing() {
     verify_blocks(node(1), cell, expected).await.unwrap();
 }
 
+#[madsim::test]
+async fn wal_requires_an_explicitly_durable_directory() {
+    let (bucket, faults) = world();
+    faults.set(bucket_cell::faults::Odds::NONE);
+    let (nodes, _roots) = hosts_keeping(1, &bucket, Kept { scratch_first: true, ..Kept::NONE });
+    let _ended = crate::Ended(nodes.iter().map(|node| node.id()).collect());
+    manager()
+        .spawn(async move {
+            let mut client = connect(1).await;
+            let request = CreateCellRequest {
+                capacity: 64 << 20,
+                kind: CellKind::Disk as i32,
+                token: Some(1),
+                fsync: FsyncLevel::Wal as i32,
+                ..Default::default()
+            };
+            let err = client.create_cell(request.clone()).await.unwrap_err();
+            assert_eq!(cladefs::cladefsd::control::errno(&err), Some(cladefs::Errno::ENOTSUP));
+            client
+                .create_cell(CreateCellRequest { fsync: FsyncLevel::Ordered as i32, ..request })
+                .await
+                .unwrap();
+        })
+        .await
+        .unwrap();
+}
+
+#[madsim::test]
+async fn wal_placement_excludes_scratch_even_when_it_is_the_only_writable_disk() {
+    let (bucket, faults) = world();
+    faults.set(bucket_cell::faults::Odds::NONE);
+    let kept = Kept { scratch_first: true, ..Kept::multi_disk(1) };
+    let (nodes, _roots) = hosts_keeping(1, &bucket, kept);
+    let _ended = crate::Ended(nodes.iter().map(|node| node.id()).collect());
+    manager()
+        .spawn(async move {
+            wait_for_wal_id(1).await;
+            let mut c = connect(1).await;
+            let disks = c.list_disks(ListDisksRequest {}).await.unwrap().into_inner().disks;
+            assert!(disks.iter().any(|d| d.id == "disk-0" && d.wal_id.is_empty()));
+            assert!(disks.iter().any(|d| d.id == "disk-1" && !d.wal_id.is_empty()));
+            let request = CreateCellRequest {
+                capacity: 64 << 20,
+                kind: CellKind::Disk as i32,
+                token: Some(1),
+                fsync: FsyncLevel::Wal as i32,
+                ..Default::default()
+            };
+            c.create_cell(request.clone()).await.unwrap();
+            c.set_disk_governance(SetDiskGovernanceRequest {
+                id: "disk-1".into(),
+                placement: Some(DiskPlacementMode::DiskPlacementDrain as i32),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                c.create_cell(request.clone()).await.unwrap_err().code(),
+                tonic::Code::ResourceExhausted
+            );
+            c.create_cell(CreateCellRequest { fsync: FsyncLevel::Ordered as i32, ..request })
+                .await
+                .unwrap();
+        })
+        .await
+        .unwrap();
+}
+
 /// Board 16717: Disaster-recovery `--force-drop-wal` after permanent WAL volume loss clears
 /// `<C>head.wal = None` and recovers all cold-uploaded state cleanly.
 #[madsim::test]
 async fn wal_force_drop_recovers_after_permanent_volume_loss() {
+    recover_lost_volume(false).await;
+}
+
+#[madsim::test]
+async fn wal_declaration_allows_normal_take_after_permanent_volume_loss() {
+    recover_lost_volume(true).await;
+}
+
+async fn recover_lost_volume(global: bool) {
     let _latency = WalLatencyGuard::nvme();
     const HEAD_SPACE: Duration = Duration::from_secs(5);
     const BUCKET_OUTAGE: bucket_cell::faults::Odds =
         bucket_cell::faults::Odds { fail_before: 1.0, ..bucket_cell::faults::Odds::NONE };
     let (bucket, faults, _store) = world_spaced(HEAD_SPACE);
     faults.set(bucket_cell::faults::Odds::NONE);
-    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::wal());
+    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept { loss_key: global, ..Kept::wal() });
     let handle = madsim::runtime::Handle::current();
     let node = |host: usize| handle.get_node(nodes[host].id()).unwrap();
     let mgr = manager();
@@ -1097,12 +1174,28 @@ async fn wal_force_drop_recovers_after_permanent_volume_loss() {
 
     // Normal foreign take is refused with WalHeld; force_drop_wal succeeds and clears head.wal.
     let wal1_copy = wal1.clone();
+    let loss_bucket = bucket.clone();
     mgr.spawn(async move {
         let err = take_wal_cell(2, cell, 2, false).await.unwrap_err();
         assert_eq!(err.code(), tonic::Code::FailedPrecondition);
         assert!(err.message().contains(&wal1_copy));
 
-        take_wal_cell(2, cell, 2, true).await.unwrap();
+        if global {
+            let id = bucket_cell::layout::parse_wal_uuid(&wal1_copy).unwrap();
+            let key = extent_keys::Secret::from_bytes(&[12; 32]);
+            let root = loss_bucket.own();
+            let other = bucket_cell::layout::new_wal_uuid_v7();
+            bucket_cell::wal_loss::declare(&*root, &key, other, "different volume").await.unwrap();
+            let err = take_wal_cell(2, cell, 2, false).await.unwrap_err();
+            assert!(err.message().contains(&wal1_copy));
+            bucket_cell::wal_loss::declare(&*root, &key, id, "permanent loss").await.unwrap();
+            bucket_cell::wal_loss::declare(&*root, &key, id, "retry").await.unwrap();
+            assert!(
+                bucket_cell::Bucket::wal_lost(&*loss_bucket, id).await.is_err(),
+                "shared test bucket must not inherit a daemon key"
+            );
+        }
+        take_wal_cell(2, cell, 2, !global).await.unwrap();
         let stat = connect(2)
             .await
             .stat_cell(StatCellRequest { tenant: 0, cell })
@@ -2450,12 +2543,8 @@ async fn multi_disk_pvc_wal_reattach_drains_and_places_on_owning_disk() {
     faults.set(bucket_cell::faults::Odds::NONE);
     node_local::start(nodes[1].id());
 
-    // Wait for Host 2 to boot with pvc1's persistent UUIDv7 on disk-1. Set disk-1 to Drain before
-    // taking c2 so we verify BOTH:
-    // - `stage_for_cell` respects `DiskPlacement::Drain` (`accepts_new_cells()`, review 1046) and
-    //   places c2's local cell directory on `disk-0` instead of `disk-1`, AND
-    // - `resolve_wal_for_cell` still routes c2 to `disk-1`'s reattached `pvc1` (`W_1`) via
-    //   `<C2>head.wal` / `has_recovered` across opens and post-boot commits in the same daemon!
+    // Drain prevents new placements on disk-1. The existing cell must still
+    // recover from its original directory on that reattached volume.
     let w1_expected = w1.clone();
     mgr.spawn(async move {
         for _ in 0..100 {
@@ -3702,6 +3791,7 @@ async fn drain_during_legacy_open(
         cache_cap: None,
         dirty_budget: None,
         placement: PlacementSpec::ReadWrite,
+        durable: true,
         wal_dir: None,
     });
     let try_lock = |name: &str| {

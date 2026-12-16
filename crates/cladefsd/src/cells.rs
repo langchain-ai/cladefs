@@ -1617,22 +1617,13 @@ async fn attached_detailed<T>(
     path: &Path,
     open: impl AsyncFnOnce(local_cell::upload::Options) -> Result<T, cladefs_core::Error>,
 ) -> Result<T, CellError> {
-    attached_detailed_for(daemon, path, None, None, open).await
-}
-
-/// Like [`attached_detailed`], accepting an explicit `cell` identity and already-read
-/// `<C>head.wal` hint so WAL routing honors `<C>head.wal`
-/// without an extra bucket read and works even when `path` is a `.staging-*` directory.
-async fn attached_detailed_for<T>(
-    daemon: &Arc<Daemon>,
-    path: &Path,
-    cell: Option<CellId>,
-    head_wal_hint: Option<[u8; 16]>,
-    open: impl AsyncFnOnce(local_cell::upload::Options) -> Result<T, cladefs_core::Error>,
-) -> Result<T, CellError> {
     // The daemon's own first, which the cells naming it share (`host_cell::bucket`).
-    let bucket = daemon_bucket_on(daemon)?;
-    let mut keeping = keeping_for_cell(daemon, &bucket, path, cell, head_wal_hint).await?;
+    daemon_bucket_on(daemon)?;
+    let mut keeping = keeping_for(daemon, path)?;
+    #[cfg(test)]
+    if let Some(&limit) = daemon.max_lag_bytes.get() {
+        keeping.max_lag_bytes = limit;
+    }
     if let Some(interval) = daemon
         .upload_intervals
         .lock()
@@ -1655,28 +1646,6 @@ async fn attached<T>(
     attached_detailed(daemon, path, open).await.map_err(|err| err.errno)
 }
 
-/// Routes a cell directory `path` to its managed disk's WAL volume (or the single shared
-/// `[wal].dir` volume when configured; boards 16996, 17308). When an explicit `<C>head.wal` hint
-/// matches a mounted volume on this host, routes to that volume.
-fn resolve_wal_for_cell(
-    daemon: &Daemon,
-    path: &Path,
-    head_wal_hint: Option<[u8; 16]>,
-) -> Option<Arc<local_cell::wal_volume::WalVolume>> {
-    let wals = daemon.wals();
-    if wals.is_empty() {
-        return None;
-    }
-    if wals.len() == 1 && wals[0].disk_id.is_none() {
-        return Some(Arc::clone(&wals[0].wal));
-    }
-    let path_wal = daemon.wal_for_path(path).cloned();
-    if let Some(wal_id) = head_wal_hint {
-        return daemon.wal_by_id(wal_id).map(|entry| Arc::clone(&entry.wal)).or(path_wal);
-    }
-    path_wal
-}
-
 /// How `daemon`'s cell at `path` keeps itself in its bucket for a brand-new import/staging path.
 fn keeping_for(daemon: &Daemon, path: &Path) -> Result<local_cell::upload::Options, Errno> {
     let token = daemon_token_on(daemon)?;
@@ -1694,24 +1663,6 @@ fn keeping_for(daemon: &Daemon, path: &Path) -> Result<local_cell::upload::Optio
         wal_detach_idle: daemon.wal_detach_idle(),
         ..Default::default()
     })
-}
-
-/// How `daemon`'s cell at `path` keeps itself in its bucket, routing `volume` via
-/// [`resolve_wal_for_cell`].
-async fn keeping_for_cell(
-    daemon: &Daemon,
-    _bucket: &bucket_cell::object_bucket::RoutedBucket,
-    path: &Path,
-    _cell: Option<CellId>,
-    head_wal_hint: Option<[u8; 16]>,
-) -> Result<local_cell::upload::Options, Errno> {
-    let mut opts = keeping_for(daemon, path)?;
-    opts.volume = resolve_wal_for_cell(daemon, path, head_wal_hint);
-    #[cfg(test)]
-    if let Some(&limit) = daemon.max_lag_bytes.get() {
-        opts.max_lag_bytes = limit;
-    }
-    Ok(opts)
 }
 
 /// Like [`open_here`], preserving detailed [`CellError`] reasons for control API status messages
@@ -1938,8 +1889,7 @@ async fn made_cell(
     // disk until `commit_staged` publishes the canonical directory (review 446 #2820).
     let staged_new = cell.id == 0
         && path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(".staging-"));
-    let target_cell = (cell.id != 0).then_some(cell);
-    let made = attached_detailed_for(daemon, &path, target_cell, None, async |keeping| {
+    let made = attached_detailed(daemon, &path, async |keeping| {
         let interval = upload_interval.unwrap_or(keeping.interval);
         let keeping = local_cell::upload::Options { interval, fsync, force_drop_wal, ..keeping };
         if staged_new {
@@ -1990,7 +1940,7 @@ pub(super) async fn take_disk_cell_open(
     if exists(final_path).await? {
         return Err(Errno::EEXIST.into());
     }
-    let open_cell = attached_detailed_for(daemon, final_path, Some(cell), None, async |keeping| {
+    let open_cell = attached_detailed(daemon, final_path, async |keeping| {
         let interval = upload_interval.unwrap_or(keeping.interval);
         let keeping = local_cell::upload::Options { interval, fsync, force_drop_wal, ..keeping };
         let opening = Opening::keeping_on(
@@ -5628,9 +5578,14 @@ async fn drain_recovered_wal_cells(
             });
             let opened = cladefs_core::caller::with_cancel(
                 cancel_rx,
-                attached_detailed_for(daemon, &path, Some(cell_id), require_wal, async |keeping| {
+                attached_detailed(daemon, &path, async |keeping| {
+                    // A recovery hint cannot supply a different directory's backing volume.
+                    if keeping.volume.as_ref().map(|v| v.id()) != Some(volume.id()) {
+                        return Err(cladefs_core::Error::new(anyhow::anyhow!(
+                            "WAL volume does not own the recovery directory"
+                        )));
+                    }
                     let keeping = local_cell::upload::Options {
-                        volume: Some(Arc::clone(volume)),
                         require_wal,
                         wal_detach_idle: Some(std::time::Duration::ZERO),
                         ..keeping
