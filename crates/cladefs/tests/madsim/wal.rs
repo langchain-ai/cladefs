@@ -3846,6 +3846,15 @@ fn one_disk(disk: &std::path::Path, durable: bool) -> cladefs_core::config::Conf
     cfg
 }
 
+/// Boot advances the node generation, so the simulated disk crashes between setup and
+/// startup. Sync each file's contents before the caller syncs its directory (board 18569).
+fn write_before_boot(path: std::path::PathBuf, bytes: &[u8]) {
+    use host_fs::FileExt as _;
+    let file = host_fs::File::create(path).unwrap();
+    file.write_all_at(bytes, 0).unwrap();
+    file.sync_all().unwrap();
+}
+
 /// Boards 17308 & 17310: Automatic on-startup disk upgrade — a node booting with a legacy
 /// `<disk>/wal/wal.sb` superblock and a v20 `store` description automatically creates
 /// `<disk>/volume.sb` inheriting the exact legacy 16-byte UUIDv7 and upgrades `store` to v21.
@@ -3879,13 +3888,10 @@ async fn wal_startup_auto_upgrades_legacy_wal_sb_and_v20_store() {
             let d = disk_setup.clone();
             async move {
                 host_fs::may_block(|| {
-                    use host_fs::FileExt as _;
                     let legacy_wal = d.join("wal");
                     host_fs::create_dir_all_durably(&legacy_wal).unwrap();
                     let sb = local_cell::posix_wal::Superblock::new(legacy_uuid, 64 << 10).unwrap();
-                    let sb_file = host_fs::File::create(legacy_wal.join("wal.sb")).unwrap();
-                    sb_file.write_all_at(&sb.encode(), 0).unwrap();
-                    sb_file.sync_all().unwrap();
+                    write_before_boot(legacy_wal.join("wal.sb"), &sb.encode());
                     host_fs::sync_dir(&legacy_wal).unwrap();
 
                     let cdir = d
@@ -3899,9 +3905,7 @@ async fn wal_startup_auto_upgrades_legacy_wal_sb_and_v20_store() {
                         base32_id::Short(cell_id.id),
                         64u64 << 20,
                     );
-                    let store_file = host_fs::File::create(cdir.join("store")).unwrap();
-                    store_file.write_all_at(v20.as_bytes(), 0).unwrap();
-                    store_file.sync_all().unwrap();
+                    write_before_boot(cdir.join("store"), v20.as_bytes());
                     host_fs::sync_dir(&cdir).unwrap();
                 });
                 super::boot(1, &r, super::Home::Shared(b), Kept::wal()).await;
@@ -3982,7 +3986,7 @@ async fn scratch_disk_with_a_drained_legacy_wal_serves() {
                         ("wal.sb".to_owned(), Superblock::new(id, size).unwrap().encode().to_vec()),
                         (segment_filename(4), segment),
                     ] {
-                        host_fs::write(l.join(name), bytes).unwrap();
+                        write_before_boot(l.join(name), &bytes);
                     }
                     host_fs::sync_dir(&l).unwrap();
                 });
