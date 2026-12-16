@@ -6,7 +6,10 @@
 target that failed among thousands of lines, with its crashes' replay commands, and nothing of
 the panics of targets that passed."""
 
+import subprocess
+import tempfile
 import unittest
+from pathlib import Path
 
 import script
 
@@ -71,6 +74,27 @@ STATUSES = """\
 
 
 class DigestTest(unittest.TestCase):
+    def test_hunt_summary_keeps_statistics_with_or_without_libtest_prefix(self):
+        # Run the workflow's summary block on a short --nocapture log (board 17994).
+        workflow = (script.SCRIPTS.parent / ".github/workflows/hunt.yml").read_text()
+        start = workflow.index('echo "### Coverage-guided fuzzing')
+        end = workflow.index('} >> "$GITHUB_STEP_SUMMARY"', start)
+        checkpoint = "fuzz[bucket_cell_checkpoint]: mode=sancov+cmplog execs=123"
+        wire = "fuzz[wire]: mode=sancov execs=456"
+        with tempfile.TemporaryDirectory() as tmp:
+            hunt = Path(tmp) / "hunt"
+            hunt.mkdir()
+            (Path(tmp) / "fuzz-corpus").mkdir()
+            (hunt / "fuzz.log").write_text(
+                f"running 2 tests\ntest fuzz_checkpoint ... {checkpoint}\nok\n"
+                f"fuzz[wire]: replaying 8 bytes from CLADEFS_FUZZ_REPLAY_*\n{wire}\nok\n")
+            (hunt / "fuzz-digest.txt").write_text("nothing failed\n")
+            summary = subprocess.run(["bash", "-ec", workflow[start:end]], cwd=tmp,
+                                     check=True, capture_output=True, text=True).stdout
+        self.assertEqual([line for line in summary.splitlines() if "fuzz[" in line], [
+            checkpoint, wire,
+        ])
+
     def test_names_failed_targets_and_their_crashes(self):
         log = "[2,036 / 2,060] Testing...\n" + PASSED_OUTPUT + CRASH_OUTPUT + PANIC_OUTPUT + STATUSES
         self.assertEqual(fuzz_digest.digest(log), [

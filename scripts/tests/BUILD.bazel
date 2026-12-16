@@ -52,6 +52,7 @@ _PY_TESTS = glob(
         name = f[:-3],
         srcs = [f],
         data = _COMMON_DATA + {
+            "test_fuzz_digest.py": ["//:.github/workflows/hunt.yml"],
             "test_rust_rules.py": [":madsim_libraries"],
             "test_hotbed_freshen.py": ["//.hotbed:freshen_scripts"],
         }.get(f, []),

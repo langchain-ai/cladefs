@@ -229,7 +229,8 @@ jobs:
           {
             echo "### Coverage-guided fuzzing, //:$SUITE (seed=$SEED, ${secs}s a harness, $targets targets on $cpus CPUs)"
             echo '```'
-            grep -E '^fuzz\[' hunt/fuzz.log || true
+            # With --nocapture, libtest can start the line with "test NAME ... " (board 17994).
+            sed -nE 's/^.*(fuzz\[[^]]+\]: mode=.*)$/\1/p' hunt/fuzz.log
             cat hunt/fuzz-digest.txt
             echo "corpus: $restored inputs restored, $(find fuzz-corpus -type f | wc -l) after"
             echo '```'
