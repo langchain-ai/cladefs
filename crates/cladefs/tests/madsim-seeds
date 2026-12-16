@@ -56,3 +56,12 @@
 15      board 17528: a version reader's reference PUT landed but answered an error; left for the 60 s index scan, it stood over an origin a pass deleted before it landed, every pass after refusing the cell (Lost, "which ephemeral child ... lives on")
 627     board 17528: the same, a reader of version at segment 5, refused at its PUT's answer, its reference standing through the last sweeps
 202612131721 board 17528: the same, in versions_dropped_alone_refuse_late_forks (nightly 2026-12-13)
+20261216200849 board 17985: ENOSPC creating the first open segment of a fork told made during a swarm
+20261216201089 board 17913: BUGGIFY held a cold segment and its publication past the Bucket drain deadline
+20261216201449 board 18033: the second snapshot fork raced the new host's lazy take after WAL recovery
+20261216202109 board 18035: a failed boot cancelled an ephemeral writer waiting for the daemon
+20261216208992 board 18035: an interrupted removal of an unaccepted cell blocked its next migration back
+20261216206471 board 18053: a partial description in migration staging prevented every subsequent boot
+20261216214289 board 18032: late SQLite readers missed the entire writer loop
+20261216205511 board 18034: the last host was still backing off when the ratchet check expired
+20261216208452 board 18044: a quiet collector left an unanswered reader index awaiting its daemon scan

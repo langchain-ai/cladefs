@@ -154,6 +154,29 @@ pub fn staging(path: &Path, migration: u64) -> PathBuf {
     path.with_file_name(format!(".{name}.migrating-{migration:x}"))
 }
 
+/// Recognize only the canonical spelling emitted by staging, including the
+/// migration ID. The caller checks the target name against its placement rules.
+pub fn staged_target(name: &str) -> Option<&str> {
+    let (target, id) = name.strip_prefix('.')?.rsplit_once(".migrating-")?;
+    // An invalid ID means this name is not migration staging. Leave it untouched.
+    let migration = u64::from_str_radix(id, 16).ok()?;
+    if target.is_empty() || target.starts_with('.') || target.contains('/') {
+        return None;
+    }
+    (staging(Path::new(target), migration) == Path::new(name)).then_some(target)
+}
+
+/// A migration retry found the cell directory gone. Its last rmdir may have
+/// succeeded without a durable parent sync, so finish that before forgetting
+/// the journal entry. A missing parent has no directory entry to sync.
+pub async fn sync_removed_parent(path: &Path) -> std::io::Result<()> {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    match aio::sync_dir(parent).await {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
 /// Opens the host's ephemeral cells' directory at `dir` on `host_ctx`, made if it is not there
 /// with a new incarnation, as `host_ctx`'s from now on.
 pub async fn open_on(host_ctx: &crate::Host, dir: &Path) -> Result<Arc<Host>, Error> {
@@ -522,6 +545,20 @@ impl Host {
         Ok(entries)
     }
 
+    /// Snapshot the staging paths still owned after boot reconciliation, before
+    /// accepting any new migration. A failed forget may have unlinked the note
+    /// without syncing the directory. Make that absence durable before reaping
+    /// anything a crash could otherwise restore a Receiving note for (board 18093).
+    pub async fn receiving_staging(&self) -> Result<std::collections::BTreeSet<PathBuf>, Error> {
+        aio::sync_dir(self.dir.join(CELLS)).await?;
+        Ok(self
+            .entries()
+            .await?
+            .into_iter()
+            .filter_map(|entry| entry.receiving().map(|(id, _)| staging(&entry.path, id)))
+            .collect())
+    }
+
     /// Writes `bytes` to a file at `path`, whole, durably, over any there, using a unique sibling
     /// temp name registered in `self.staging` so concurrent writers for the same tenant (or live
     /// `entries()`/`accepted_cells()` scans) never collide on or unlink each other's temp file
@@ -794,16 +831,53 @@ impl Host {
     /// its cell's: taken into place already, its acceptance not (boards 5721, 5728). Its source,
     /// letting the cell go only once it is accepted, holds it still; left, a retry took it after
     /// its reference was retired, and it kept the path from every later migration to it. Its
-    /// removal no more held at its first step.
+    /// removal may have stopped after renaming the description (board 18035).
     pub async fn drop_moved(&self, entry: &Entry) -> Result<(), Error> {
-        if self.holds(entry).await? {
+        if !aio::exists(&entry.path).await? {
+            sync_removed_parent(&entry.path).await?;
+            return Ok(());
+        }
+        if held_at(&self.local, entry).await? {
             log::warn!(
                 "cladefsd: {}: a migration's cell, never accepted, removed",
                 entry.path.display()
             );
             let path = entry.path.clone();
             let local = self.local.clone();
-            host_fs::blocking_async(move || local_cell::remove_cell_dir_on(&local, &path)).await?;
+            return host_fs::blocking_async(move || local_cell::remove_cell_dir_on(&local, &path))
+                .await;
+        }
+        // A retry cannot use holds alone: store.deleted makes the directory look
+        // unmade. Keep the journal until cleanup finishes. Never remove a live
+        // replacement, a different cell's tombstone, or a pending bucket deletion.
+        if aio::exists(entry.path.join(local_cell::DESCRIPTION)).await? {
+            return Ok(());
+        }
+        let outcome = host_fs::blocking_async(|| {
+            use local_cell::{DeletedKind, EmptyDirRemoval, ExpectedTombstone, TombstonedDir};
+            let Some(dir) = TombstonedDir::lock_on(&self.local, &entry.path)? else {
+                return Ok(EmptyDirRemoval::Gone);
+            };
+            match dir.deleted_kind()? {
+                DeletedKind::Ephemeral(cell, Some(bucket))
+                    if cell == entry.child
+                        && bucket == entry.bucket
+                        && dir.delete_bucket_intent()?.is_none() =>
+                {
+                    dir.remove(&self.local, ExpectedTombstone::Any)?;
+                    Ok(EmptyDirRemoval::Removed)
+                }
+                DeletedKind::None => {
+                    // The last unlink succeeded but rmdir failed. Recheck under lock.
+                    drop(dir);
+                    local_cell::remove_empty_cell_dir_on(&self.local, &entry.path)
+                }
+                _ => Ok(EmptyDirRemoval::NotEmpty),
+            }
+        })
+        .await?;
+        if matches!(outcome, local_cell::EmptyDirRemoval::Gone) {
+            sync_removed_parent(&entry.path).await?;
         }
         Ok(())
     }
@@ -1587,6 +1661,10 @@ async fn held(local: &Arc<local_cell::Host>, entry: &Entry) -> Result<bool, Erro
     if !aio::exists(&entry.path).await? {
         return Ok(false);
     }
+    held_at(local, entry).await
+}
+
+async fn held_at(local: &Arc<local_cell::Host>, entry: &Entry) -> Result<bool, Error> {
     host_fs::blocking_async(|| {
         if local_cell::unmade_host_on(local, &entry.path)? {
             return Ok(false);

@@ -4046,6 +4046,35 @@ enum BootTombstoneAction {
     },
 }
 
+/// A transfer can outlive its journal entry if refusal or supersession was
+/// interrupted. Reuse the boot walk, before any peers can prepare a migration.
+/// Read the reconciled journal only if there is staging to recover (board 18093).
+#[derive(Default)]
+struct BootStaging {
+    receiving: Option<BTreeSet<PathBuf>>,
+}
+
+impl BootStaging {
+    async fn reap(&mut self, daemon: &Daemon, path: &Path) -> anyhow::Result<()> {
+        let journal = match cladefs_core::ephemeral_host::host_on(&daemon.host) {
+            Ok(host) => host,
+            // Without a configured journal we cannot tell what is still in use.
+            Err(Errno::ENOTSUP) => return Ok(()),
+            Err(err) => anyhow::bail!("opening migration journal: {err}"),
+        };
+        let receiving = match &mut self.receiving {
+            Some(paths) => paths,
+            empty @ None => empty.insert(journal.receiving_staging().await?),
+        };
+        if !receiving.contains(path) {
+            host_fs::blocking_async(|| local_cell::remove_dir_all_on(daemon.host.local(), path))
+                .await?;
+            cladefs_core::ephemeral_host::sync_removed_parent(path).await?;
+        }
+        Ok(())
+    }
+}
+
 /// Scans managed disks on daemon boot for tombstoned bucket-backed cell deletions and leftover
 /// crash states (board 16430, review 859 findings 5020–5031, review 862 findings 5052, 5054, 5058):
 /// - Live `store` + stray `delete.bucket` (pre-rename crash): durably unlinks `delete.bucket` so a
@@ -4062,6 +4091,7 @@ pub(crate) async fn resume_tombstoned_deletions(daemon: &Arc<Daemon>) -> anyhow:
     let Some(pool) = daemon.disk_pool().cloned() else {
         return Ok(());
     };
+    let mut staging = BootStaging::default();
     let mut actions: Vec<BootTombstoneAction> = Vec::new();
     for disk in pool.disks() {
         let mut tenants = match host_fs::aio::read_dir(&disk.cells_dir).await {
@@ -4090,6 +4120,15 @@ pub(crate) async fn resume_tombstoned_deletions(daemon: &Arc<Daemon>) -> anyhow:
                     log::error!("cladefsd: boot scan stating {}: {err}", tenant_dir.display());
                     anyhow::bail!("scanning disks for tombstoned deletions failed: {}", Errno::EIO);
                 }
+            }
+            // Explicit migration targets live directly under the disk's cells root.
+            if tenant_name
+                .to_str()
+                .and_then(cladefs_core::ephemeral_host::staged_target)
+                .is_some_and(crate::migration::target::valid_target_name)
+            {
+                staging.reap(daemon, &tenant_dir).await?;
+                continue;
             }
             let mut cells = match host_fs::aio::read_dir(&tenant_dir).await {
                 Ok(rd) => rd,
@@ -4120,6 +4159,17 @@ pub(crate) async fn resume_tombstoned_deletions(daemon: &Arc<Daemon>) -> anyhow:
                             Errno::EIO
                         );
                     }
+                }
+                // Partial migration descriptions are not tombstones (board 18053).
+                // Only managed names in a canonical tenant directory are ours.
+                if let Some(target) =
+                    cell_name.to_str().and_then(cladefs_core::ephemeral_host::staged_target)
+                    && base32_id::parse_padded(target).is_some()
+                {
+                    if parsed_tenant.is_some() {
+                        staging.reap(daemon, &path).await?;
+                    }
+                    continue;
                 }
                 // Skip healthy live cell directories (and any crash-zeroed newly created
                 // `store` lacking both markers) before locking `LockedLiveDir` so a host crash

@@ -3036,7 +3036,9 @@ async fn wal_bucket_drain_mode_waits_for_cold_upload() {
     let drain_res = node()
         .spawn(async move {
             let daemon = crate::daemon_on(madsim::plugin::node()).expect("host 1 daemon");
-            daemon.drain(Duration::from_secs(15)).await
+            // Board 17913: even without faults or rewrite spacing the cold segment
+            // can be held twice, then its checkpoint, state and detach once each.
+            daemon.drain(drained_within(Duration::ZERO)).await
         })
         .await
         .unwrap();
@@ -5112,7 +5114,9 @@ async fn wal_block_device_overwrite_coalescing_and_snapshots() {
 
     verify_bd(node(1), cell, DISK_BYTES, expected_final, "final").await;
 
-    // Fork v1 and v2 on Host 2 and verify both snapshots byte-for-byte!
+    // Reading the final bytes does not imply Host 2's lazy take has published its
+    // first state. Both forks need a trusted view of the parent (board 18033).
+    wait_take_done(&bucket, cell, Duration::from_secs(60)).await.unwrap();
     let (fork_v1, fork_v2) = node(1)
         .spawn(async move {
             let g1 = guest().await;

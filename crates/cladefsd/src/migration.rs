@@ -2073,25 +2073,11 @@ async fn let_go(
     };
     let (path, child) = (entry.path.clone(), entry.child);
     let local = Arc::clone(daemon.host.local());
-    let sync_parent = |path: &Path| {
-        let parent = match path.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => parent.to_owned(),
-            _ => PathBuf::from("."),
-        };
-        let display = path.to_owned();
-        async move {
-            match host_fs::aio::sync_dir(&parent).await {
-                Ok(()) => Ok(()),
-                Err(io) if io.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(io) => {
-                    log::warn!(
-                        "cladefsd: syncing parent of {}, handed over: {io}",
-                        display.display()
-                    );
-                    Err(Errno::EIO)
-                }
-            }
-        }
+    let sync_parent = || async {
+        ephemeral_host::sync_removed_parent(&path).await.map_err(|io| {
+            log::warn!("cladefsd: syncing parent of {}, handed over: {io}", path.display());
+            Errno::EIO
+        })
     };
     for attempt in 0..2 {
         enum Action {
@@ -2159,7 +2145,7 @@ async fn let_go(
                     .await
                     .map_err(|io| crate::cells::stat_failed(&path, io))?;
                 if !present {
-                    sync_parent(&path).await?;
+                    sync_parent().await?;
                     break;
                 }
                 if attempt > 0 {
@@ -2180,7 +2166,7 @@ async fn let_go(
                 {
                     local_cell::EmptyDirRemoval::Removed => break,
                     local_cell::EmptyDirRemoval::Gone => {
-                        sync_parent(&path).await?;
+                        sync_parent().await?;
                         break;
                     }
                     // Positively identified live `store` or non-empty directory: re-evaluate
@@ -2759,11 +2745,14 @@ pub(super) mod target {
     /// or `root` itself, names none, which every use of `to` checks here, never by itself.
     fn cell_path(root: &Path, to: &str) -> Option<PathBuf> {
         let name = to.strip_prefix(root.to_str()?)?.strip_prefix('/')?;
-        let normal = !name.is_empty()
+        valid_target_name(name).then(|| root.join(name))
+    }
+
+    pub(crate) fn valid_target_name(name: &str) -> bool {
+        !name.is_empty()
             && !name.starts_with('.')
             && !name.contains(['/', '\0'])
-            && name.len() <= NAME_MOST;
-        normal.then(|| root.join(name))
+            && name.len() <= NAME_MOST
     }
 
     /// Checks `to` against any of the configured `CLADEFSD_EPHEMERAL_CELLS` JBOD roots.

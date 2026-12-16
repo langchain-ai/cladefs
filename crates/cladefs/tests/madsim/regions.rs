@@ -574,6 +574,29 @@ impl Regions {
         listed.into_iter().map(|meta| meta.key).filter(of_mirror).collect()
     }
 
+    /// This world has no durable ephemeral children. Once the forks finish,
+    /// the live daemons must retire every reader index, including one left to
+    /// guard against a late PUT. The collectors do not own that work (board 18044).
+    async fn finish_readers(&self) -> Result<(), String> {
+        let own = Own(self.seen());
+        let members = self.regions.iter().map(|region| region.number).collect();
+        // One maximum scanner backoff (900 s) and a normal scan interval (60 s).
+        let deadline = madsim::time::Instant::now() + Duration::from_secs(960);
+        loop {
+            let mut pending = bucket_cell::lifecycle::ephemeral_hosts(&own, &members)
+                .await
+                .map_err(|err| err.to_string())?;
+            pending.retain(|_, host| host.references != 0);
+            if pending.is_empty() {
+                return Ok(());
+            }
+            if madsim::time::Instant::now() >= deadline {
+                return Err(format!("reader indexes still present before fencing: {pending:?}"));
+            }
+            madsim::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+
     /// What every region's bucket keeps that it should not, its collectors done, and what it keeps
     /// short (`bucket_cell::testing`'s checks, the other simulator's): of its own cells', and of
     /// its copies of other regions', their markers never without their holds, nor their copies
@@ -1601,6 +1624,7 @@ async fn mirrored(plan: Plan) -> Result<Reached, String> {
     }
     // The mirrors that marked them done: their children's references moved.
     madsim::time::sleep(Duration::from_secs(30)).await;
+    world.finish_readers().await?;
     sweep_until_quiet(&collectors).await?;
     let left = world.uncollected().await;
     if !left.is_empty() {
@@ -1924,6 +1948,48 @@ async fn cut_large_version(round: u64, count: u64) -> Option<(u64, u64, Blocks)>
     Some((cell, version, blocks))
 }
 
+/// Board 18044. The collector can finish before the daemon's first scan of
+/// an unanswered publication. Isolate the process-wide failpoint as below.
+#[test]
+fn reader_indexes_retire_before_host_fencing() {
+    if std::env::var_os(SEARCH_SEED).is_none() {
+        let name = test_path(module_path!(), "reader_indexes_retire_before_host_fencing");
+        let said = searched(&std::env::current_exe().unwrap(), &name, 1, Duration::from_secs(120))
+            .expect("reader retirement timed out");
+        assert!(said.contains("reader indexes retired"), "{said}");
+        return;
+    }
+    let runtime = madsim::runtime::Runtime::with_seed_and_config(1, Default::default());
+    runtime.block_on(async {
+        let (world, _manager, cell, version) = mirrored_base().await;
+        let parent = CellId { tenant: 0, id: cell };
+        fail::cfg("versions::answer_lost", "1*return").unwrap();
+        world
+            .node(1)
+            .spawn(async move {
+                let daemon = current_daemon().unwrap();
+                drop(daemon.open_version_reader(parent, version).await.unwrap());
+            })
+            .await
+            .unwrap();
+        fail::remove("versions::answer_lost");
+        let bucket = &*world.region(1).seen;
+        let members = BTreeSet::from([1]);
+        let inventory = || bucket_cell::lifecycle::ephemeral_hosts(bucket, &members);
+        let (inc, _) = inventory()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|(_, host)| host.references > 0)
+            .expect("no reader index was published");
+        world.finish_readers().await.unwrap();
+        let retired = inventory().await.unwrap()[&inc];
+        assert!(retired.decommissioned && retired.references == 0);
+        assert!(bucket_cell::lifecycle::referenced_at(bucket, parent).await.unwrap().is_empty());
+    });
+    println!("reader indexes retired");
+}
+
 /// Board 17986. A failed move must be resumable even though the marker makes
 /// every later open skip the mirror. Isolate the process-wide return failpoint.
 #[test]
@@ -2226,6 +2292,12 @@ async fn hosts_ratcheting_to_the_latest_spread_it_to_every_bucket() {
         let refused = bucket_cell::Bucket::get(&**seen, layout::FORMATS).await.unwrap();
         let (_, version) = Gates::decode_versioned(&refused.bytes).unwrap();
         assert_eq!(version, formats::gates::MOVED, "builds before the move read its `formats`");
+    }
+    // Both buckets have advanced under faults. Heal before bounding how long *every*
+    // host takes to catch up: a member's retry backs off to 60 s, and a continuing
+    // outage can refuse any number of those retries (board 18034).
+    for region in &world.regions {
+        region.mend(Odds::NONE);
     }
     // What region 1's hosts write: gated as their own bucket is, and as region 2's is.
     madsim::time::timeout(Duration::from_secs(120), async {
