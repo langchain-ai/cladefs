@@ -54,6 +54,13 @@ class Workflows(unittest.TestCase):
                     self.assertRegex(text, r"\n    needs: (plan|\[.*\bplan\b.*\])\n",
                                      f"{workflow.name}: {key}")
 
+    def test_hunt_leaves_libtest_options_to_the_fuzz_targets(self):
+        """Bazel appends --test_arg to the macro's args. Repeating either option
+        stops libtest before corpus replay in both suites (board 17957)."""
+        hunt = (ROOT / ".github/workflows/hunt.yml").read_text()
+        fuzz = dict(jobs(hunt))["fuzz"]
+        self.assertNotRegex(fuzz, r"""--test_arg(?:=|\s+)["']?--(?:nocapture|test-threads)\b""")
+
     def test_the_plan_is_made_once_a_run_by_the_script(self):
         for workflow in WORKFLOWS:
             plan = dict(jobs(workflow.read_text()))["plan"]
