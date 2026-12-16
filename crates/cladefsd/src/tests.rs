@@ -45,6 +45,71 @@ fn connect(path: &Path, capacity: u64) -> (CellClient, JoinHandle<()>) {
     (CellClient::over(stream, path, Opening::Create(capacity, Kind::Disk)).unwrap(), served)
 }
 
+/// A commit can arrive partway through a turn or after many idle turns. Drive the
+/// real flusher with a paused clock so scheduler load cannot obscure a second full
+/// batching delay after wakeup (board 18025).
+#[tokio::test(start_paused = true)]
+async fn idle_time_and_slow_turns_count_toward_the_next_local_flush() {
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::sync::oneshot;
+
+    struct Arrivals {
+        cell: Arc<OpenCell>,
+        idle_ms: std::vec::IntoIter<u64>,
+        waits: Vec<Duration>,
+    }
+
+    impl crate::server::FlushWait for &mut Arrivals {
+        async fn ordered(
+            &mut self,
+            ordered: event_listener::EventListener,
+            _: &mut oneshot::Receiver<()>,
+        ) -> bool {
+            let Some(idle) = self.idle_ms.next() else { return false };
+            tokio::time::advance(Duration::from_millis(idle)).await;
+            self.cell.commit_ordered(Some(&idle.to_le_bytes())).await.unwrap();
+            ordered.await;
+            true
+        }
+
+        async fn wait(&mut self, duration: Duration, _: &mut oneshot::Receiver<()>) -> bool {
+            self.waits.push(duration);
+            tokio::time::advance(duration).await;
+            if self.waits.len() == 2 {
+                // The second flush spends 30 ms waiting for its turn. Release the
+                // permits only once the flusher yields at the semaphore.
+                let permits = crate::Daemon::process()
+                    .flush_turns
+                    .try_acquire_many(crate::server::FLUSHES as u32)
+                    .unwrap();
+                tokio::spawn(async move {
+                    tokio::time::advance(Duration::from_millis(30)).await;
+                    drop(permits);
+                });
+            }
+            true
+        }
+    }
+
+    host();
+    let dir = tempfile::tempdir().unwrap();
+    let cell = Arc::new(OpenCell::create(dir.path().join("cell"), 1 << 30).await.unwrap());
+    let mut arrivals =
+        Arrivals { cell: cell.clone(), idle_ms: vec![35, 500, 5].into_iter(), waits: Vec::new() };
+    let (_stop, stopped) = oneshot::channel();
+    crate::server::flush_behind_with(
+        crate::Daemon::process().clone(),
+        cell.clone(),
+        stopped,
+        &mut arrivals,
+    )
+    .await;
+    assert!(!cell.flush_pending());
+    assert_eq!(cell.flush_turns(), 3);
+    assert_eq!(arrivals.waits, [15, 0, 15].map(Duration::from_millis));
+}
+
 /// `len` bytes of `byte` plus their offset modulo 251.
 fn pattern(byte: u8, len: usize) -> Vec<u8> {
     (0..len).map(|i| byte ^ (i % 251) as u8).collect()

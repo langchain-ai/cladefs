@@ -1,0 +1,79 @@
+{
+  "schema_version": 2,
+  "id": "2026-12-16-pgbench-local-nightly",
+  "recorded_at": "2026-12-16T07:21:43Z",
+  "kind": "e2e",
+  "title": "Ordered to Local lag during pgbench on XFS DAX (nightly)",
+  "tags": [
+    "pgbench",
+    "dax",
+    "firecracker",
+    "local"
+  ],
+  "source": {
+    "commit": "79bd26eeffd3b4fa216e4312a6045f2c695e890c",
+    "branch": "main",
+    "dirty": false,
+    "board_task": 18025,
+    "baseline_id": null
+  },
+  "environment": {
+    "host": "vultr-ord-b92f",
+    "arch": "x86_64",
+    "os": "Linux",
+    "kernel": "not reported",
+    "cpu_model": "AMD EPYC 7443P",
+    "cpus": 32,
+    "filesystem": "XFS on F_DISK, RustFS on the workspace disk",
+    "isolated_bench": false,
+    "build_config": "Nightly guest-build ci-b7fb9e0e, release musl"
+  },
+  "command": "scripts/test-e2e-rustfs.sh --tag nightly --shard 2/8",
+  "cases": [
+    {
+      "suite": "guest-bench",
+      "name": "pgbench-xfs-dax-disk",
+      "parameters": {
+        "scale": 50,
+        "runs": 5,
+        "seconds_per_run": 60
+      },
+      "metrics": [
+        {
+          "name": "local_lag_count",
+          "value": 27958,
+          "unit": "count",
+          "direction": "informational"
+        },
+        {
+          "name": "local_lag_within_50ms",
+          "value": 13857,
+          "unit": "count",
+          "direction": "informational"
+        },
+        {
+          "name": "within_50ms_pct",
+          "value": 49.5636,
+          "unit": "%",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "cpu_steal_median_pct",
+          "value": 14,
+          "unit": "%",
+          "direction": "lower_is_better",
+          "samples": [
+            9,
+            14,
+            14,
+            16,
+            13,
+            14,
+            14
+          ]
+        }
+      ]
+    }
+  ],
+  "notes": "Nightly ci-b7fb9e0e, ci-nightly-lfqn. CPU count inferred from the 48-thread worker and Hotbed\u2019s 32-vCPU default cap. vmstat every 60 s."
+}
