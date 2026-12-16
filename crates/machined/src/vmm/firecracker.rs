@@ -1949,7 +1949,10 @@ impl Vm {
     /// Stops Firecracker (SIGTERM, then SIGKILL after [`STOP_GRACE`]): [`wait`](Self::wait) says
     /// when the process and all per-VM resources are gone.
     pub(crate) fn stop(&self) {
-        self.stop_requested.store(true, Ordering::Release);
+        // Interrupt, lifecycle turn, drain and drop can all request the same stop.
+        if self.stop_requested.swap(true, Ordering::AcqRel) {
+            return;
+        }
         let child_slot = self.child.clone();
         tokio::spawn(async move {
             {
@@ -1984,11 +1987,33 @@ impl Vm {
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
-            let mut guard = child_slot.lock().await;
-            if let Some(c) = guard.as_mut() {
-                // Reap on teardown. The child may already be gone.
-                let _ = c.kill();
+            loop {
+                let mut guard = child_slot.lock().await;
+                let Some(child) = guard.as_mut() else { return };
+                match child.kill() {
+                    Ok(()) => break,
+                    Err(err) => log::warn!("machined: killing Firecracker {}: {err}", child.id()),
+                }
+                // The single escalation owns retries on transient signal errors.
+                drop(guard);
+                tokio::time::sleep(STOP_GRACE).await;
             }
+            tokio::time::sleep(STOP_GRACE).await;
+            // Pin the task directory under the same lock as try_wait, then
+            // release it before reading anything that could stall in procfs.
+            let tasks = {
+                let guard = child_slot.lock().await;
+                let Some(child) = guard.as_ref() else { return };
+                let pid = child.id();
+                log::warn!("machined: Firecracker {pid} still unreaped after SIGKILL");
+                (pid, std::fs::File::open(format!("/proc/{pid}/task")))
+            };
+            tokio::task::spawn_blocking(move || {
+                let (pid, tasks) = tasks;
+                if let Err(err) = tasks.and_then(|dir| log_pending_threads(pid, &dir)) {
+                    log::warn!("machined: inspecting Firecracker {pid} threads: {err}");
+                }
+            });
         });
     }
 
@@ -2224,6 +2249,26 @@ impl Vm {
         let how = ended.wait_for(Option::is_some).await.ok().and_then(|h| h.clone());
         how.unwrap_or_else(|| Ended::Failed("firecracker waiter ended unexpectedly".into()))
     }
+}
+
+/// A zombie leader can still have a sibling in the kernel. Read only
+/// scheduling diagnostics, never maps or syscall arguments. No observation
+/// here substitutes for reaping the child.
+fn log_pending_threads(pid: u32, tasks: &std::fs::File) -> std::io::Result<()> {
+    let root = format!("/proc/self/fd/{}", tasks.as_raw_fd());
+    for task in std::fs::read_dir(root)?.take(64) {
+        let task = task?;
+        let tid = task.file_name();
+        let read = |name| std::fs::read_to_string(task.path().join(name));
+        let state = read("stat")
+            .map(|stat| stat.rsplit_once(") ").and_then(|(_, tail)| tail.chars().next()));
+        let name = read("comm");
+        let wchan = read("wchan");
+        log::warn!(
+            "machined: Firecracker {pid} tid={tid:?} name={name:?} state={state:?} wchan={wchan:?}"
+        );
+    }
+    Ok(())
 }
 
 impl Drop for Vm {

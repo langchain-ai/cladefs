@@ -62,12 +62,20 @@ fn exit_of(ended: Ended) -> proto::Exit {
     }
 }
 
+#[cfg(target_os = "linux")]
+type ForcedDelete =
+    futures::future::Shared<futures::future::BoxFuture<'static, Result<(), Status>>>;
+
 /// One machine.
 pub(crate) struct Entry {
     name: String,
     spec: proto::MachineSpec,
     /// Held by each lifecycle call, so that they take turns.
     lifecycle: tokio::sync::Mutex<()>,
+    /// A forced delete outlives its RPC. Retries join it even while Linux is
+    /// still waiting for the last Firecracker thread (board 18399).
+    #[cfg(target_os = "linux")]
+    pub(crate) forced_delete: std::sync::OnceLock<ForcedDelete>,
     running: Mutex<Option<Arc<Running>>>,
     /// Installed while [`Machines::boot`] is running `Vm::start` so `DeleteMachine { force: true }`
     /// can interrupt a stuck `STARTING` helper before it publishes `running` (review 550 #3563).
@@ -397,6 +405,8 @@ impl Machines {
             name: name.to_owned(),
             spec,
             lifecycle: tokio::sync::Mutex::new(()),
+            #[cfg(target_os = "linux")]
+            forced_delete: Default::default(),
             running: Mutex::new(None),
             starting_cancel: Mutex::new(None),
             status: watch::channel(Current::new(MachineState::Created, None)).0,
@@ -502,7 +512,14 @@ impl Machines {
             if entries.closed {
                 return Err(Status::unavailable("machined is shutting down"));
             }
-            *lock(&entry.starting_cancel) = Some(cancel_tx);
+            let mut starting = lock(&entry.starting_cancel);
+            // A forced delete publishes intent before interrupt takes this
+            // lock. Either it sees our sender, or we see it and never boot.
+            #[cfg(target_os = "linux")]
+            if entry.forced_delete.get().is_some() {
+                return Err(Status::cancelled("machine is being deleted"));
+            }
+            *starting = Some(cancel_tx);
         }
         let _clear_starting = ClearStarting(&entry.starting_cancel);
 
@@ -724,6 +741,8 @@ impl Machines {
             name: req.name.clone(),
             spec,
             lifecycle: tokio::sync::Mutex::new(()),
+            #[cfg(target_os = "linux")]
+            forced_delete: Default::default(),
             running: Mutex::new(Some(running.clone())),
             starting_cancel: Mutex::new(None),
             status: watch::channel(Current::new(initial_state, None)).0,
@@ -800,6 +819,55 @@ impl Machines {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn forced_delete_retries_share_teardown_after_rpc_cancellation() {
+        use crate::proto::machined_server::Machined;
+        use crate::service::Service;
+        let dir = tempfile::tempdir().unwrap();
+        let machines = Arc::new(
+            Machines::new(
+                dir.path(),
+                &std::env::current_exe().unwrap(),
+                &dir.path().join("state"),
+                CladefsBackend::Embedded(libcladefs::Daemon::new().unwrap()),
+                None,
+                true,
+                None,
+            )
+            .unwrap(),
+        );
+        let service = Service::new(machines.clone());
+        let entry = machines.insert("stuck", proto::MachineSpec::default()).unwrap();
+        let turn = entry.turn().await.unwrap();
+        let (cancel, mut started) = watch::channel(false);
+        *lock(&entry.starting_cancel) = Some(cancel);
+        let delete = || {
+            service.delete_machine(tonic::Request::new(proto::DeleteMachineRequest {
+                name: "stuck".into(),
+                force: true,
+            }))
+        };
+        let mut first = delete();
+        assert!(futures::poll!(&mut first).is_pending());
+        started.changed().await.unwrap();
+        drop(first);
+        let mut retry = delete();
+        assert!(futures::poll!(&mut retry).is_pending());
+        tokio::task::yield_now().await;
+        assert!(!*entry.deleted.borrow());
+        assert!(!started.has_changed().unwrap(), "retry interrupted the same VM again");
+        // A start already queued ahead of the delete can reach registration
+        // after the interrupt. It must never enter VM startup.
+        lock(&entry.starting_cancel).take();
+        assert_eq!(machines.boot(&entry).await.unwrap_err().code(), tonic::Code::Cancelled);
+        assert_eq!(entry.status.borrow().state, MachineState::Created);
+        drop(turn);
+        retry.await.unwrap();
+        assert!(*entry.deleted.borrow());
+        assert!(machines.get("stuck").is_err());
+    }
 
     /// Hold two lifecycle turns as a stuck boot and a restore would. A drain
     /// must signal both before either returns, then wait for both cleanups.
