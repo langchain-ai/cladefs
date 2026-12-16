@@ -173,6 +173,19 @@ pub struct HostSlabs {
     pending_governor: std::sync::Mutex<Option<relief::GovernorTick>>,
 }
 
+/// A tenant's page limit across its live arena and all its version readers.
+/// Always lock an arena before its budget. Never acquire a second arena under either.
+pub struct ArenaBudget {
+    limit: u64,
+    used: std::sync::Mutex<u64>,
+}
+
+impl ArenaBudget {
+    pub fn new(bytes: u64) -> Arc<Self> {
+        Arc::new(Self { limit: bytes / page_size(), used: std::sync::Mutex::new(0) })
+    }
+}
+
 impl HostSlabs {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
@@ -1833,6 +1846,14 @@ impl HostSlabs {
         caps_changed(node);
     }
 
+    pub fn set_arena_budget(&self, arena: ArenaId, budget: Option<Arc<ArenaBudget>>) {
+        let node = self.node();
+        if let Some(arena) = node.arena(arena) {
+            arena.state.lock().unwrap().set_budget(budget);
+        }
+        caps_changed(node);
+    }
+
     pub fn set_total_cap(&self, bytes: Option<u64>) {
         let node = self.node();
         node.total_cap
@@ -1916,7 +1937,7 @@ impl HostSlabs {
     pub fn room_may_come(&self, arena: ArenaId) -> bool {
         self.node().arena(arena).is_some_and(|arena| {
             let state = arena.state.lock().unwrap();
-            !state.retired && state.cap.is_none_or(|cap| state.populated < cap)
+            !state.retired && state.within_cap(1)
         })
     }
 

@@ -12,20 +12,20 @@
 //! `cladefs-gofer` share one `FDID` table over parallel `AF_VSOCK` streams).
 
 use crate::wire::{
-    self, CreateCommon, Cursor, DEFAULT_MAX_MESSAGE_SIZE, Dirent64, ErrorResp, FIEMAP_EXTENT_LAST,
-    Fdid, FiemapExtentWire, FiemapReq, FiemapResp, INVALID_FDID, Inode, MAX_ALLOWED_MESSAGE_SIZE,
-    MAX_BATCH_FDS, MAX_FIEMAP_EXTENTS, MAX_SHM_SLOT_SIZE, MAX_SHM_SLOTS, MAX_SHM_TOTAL_BYTES,
-    MAX_WALK_COMPONENTS, MID_CLOSE, MID_ERROR, MID_FALLOCATE, MID_FGET_XATTR, MID_FLIST_XATTR,
-    MID_FLUSH, MID_FREMOVE_XATTR, MID_FSET_XATTR, MID_FSTAT, MID_FSTAT_FS, MID_FSYNC,
-    MID_GETDENTS64, MID_INTERNAL_FIEMAP, MID_INTERNAL_PREAD_SHM, MID_INTERNAL_PWRITE_SHM,
-    MID_INTERNAL_SHM_INIT, MID_INTERNAL_SHUTDOWN, MID_INTERNAL_SYNCFS, MID_LINK_AT, MID_MKDIR_AT,
-    MID_MKNOD_AT, MID_MOUNT, MID_OPEN_AT, MID_OPEN_CREATE_AT, MID_PREAD, MID_PWRITE,
-    MID_READ_LINK_AT, MID_RENAME_AT, MID_RENAME_AT2, MID_SET_STAT, MID_SYMLINK_AT, MID_UNLINK_AT,
-    MID_WALK, MID_WALK_STAT, Mid, MountResp, NO_GID, NO_UID, SET_STAT_SUPPORTED_MASK,
-    SOCK_HEADER_LEN, STATX_ATIME, STATX_BASIC_STATS, STATX_GID, STATX_MODE, STATX_MTIME,
-    STATX_SIZE, STATX_UID, SetStatReq, SetStatResp, ShmInitReq, ShmInitResp, ShmIoReq, SockHeader,
-    StatFs, Statx, StatxTimestamp, UTIME_OMIT, WALK_COMPONENT_DOES_NOT_EXIST,
-    WALK_COMPONENT_SYMLINK, WALK_SUCCESS, Writer, is_safe_name,
+    self, CreateCommon, Cursor, Dirent64, ErrorResp, FIEMAP_EXTENT_LAST, Fdid, FiemapExtentWire,
+    FiemapReq, FiemapResp, INVALID_FDID, Inode, MAX_BATCH_FDS, MAX_FIEMAP_EXTENTS,
+    MAX_SHM_SLOT_SIZE, MAX_SHM_SLOTS, MAX_SHM_TOTAL_BYTES, MAX_WALK_COMPONENTS, MID_CLOSE,
+    MID_ERROR, MID_FALLOCATE, MID_FGET_XATTR, MID_FLIST_XATTR, MID_FLUSH, MID_FREMOVE_XATTR,
+    MID_FSET_XATTR, MID_FSTAT, MID_FSTAT_FS, MID_FSYNC, MID_GETDENTS64, MID_INTERNAL_FIEMAP,
+    MID_INTERNAL_PREAD_SHM, MID_INTERNAL_PWRITE_SHM, MID_INTERNAL_SHM_INIT, MID_INTERNAL_SHUTDOWN,
+    MID_INTERNAL_SYNCFS, MID_LINK_AT, MID_MKDIR_AT, MID_MKNOD_AT, MID_MOUNT, MID_OPEN_AT,
+    MID_OPEN_CREATE_AT, MID_PREAD, MID_PWRITE, MID_READ_LINK_AT, MID_RENAME_AT, MID_RENAME_AT2,
+    MID_SET_STAT, MID_SYMLINK_AT, MID_UNLINK_AT, MID_WALK, MID_WALK_STAT, MessageLimit, Mid,
+    MountResp, NO_GID, NO_UID, SET_STAT_SUPPORTED_MASK, SOCK_HEADER_LEN, STATX_ATIME,
+    STATX_BASIC_STATS, STATX_GID, STATX_MODE, STATX_MTIME, STATX_SIZE, STATX_UID, SetStatReq,
+    SetStatResp, ShmInitReq, ShmInitResp, ShmIoReq, SockHeader, StatFs, Statx, StatxTimestamp,
+    UTIME_OMIT, WALK_COMPONENT_DOES_NOT_EXIST, WALK_COMPONENT_SYMLINK, WALK_SUCCESS, Writer,
+    is_safe_name,
 };
 use std::collections::HashMap;
 use std::ffi::CString;
@@ -121,7 +121,7 @@ pub const SUPPORTED_GUEST_MIDS: &[Mid] = &[
 #[derive(Clone, Debug)]
 pub struct Config {
     pub read_only: bool,
-    pub max_message_size: u32,
+    pub max_message_size: MessageLimit,
     /// When `true`, all accepted connections share one `Session` (`FDID` table) so multiple
     /// concurrent `AF_VSOCK` streams from `cladefs-gofer`'s `flipcall` channels operate on the
     /// same mounted LISAFS connection.
@@ -136,7 +136,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             read_only: false,
-            max_message_size: DEFAULT_MAX_MESSAGE_SIZE,
+            max_message_size: MessageLimit::DEFAULT,
             shared_session: false,
             allow_internal_shutdown: false,
         }
@@ -340,10 +340,7 @@ pub struct ExportRoot {
 
 impl ExportRoot {
     /// Opens `root` as a directory fd (`O_RDONLY | O_DIRECTORY | O_CLOEXEC`).
-    pub fn open(root: &Path, mut config: Config) -> std::io::Result<Self> {
-        if config.max_message_size == 0 || config.max_message_size > MAX_ALLOWED_MESSAGE_SIZE {
-            config.max_message_size = DEFAULT_MAX_MESSAGE_SIZE;
-        }
+    pub fn open(root: &Path, config: Config) -> std::io::Result<Self> {
         let cpath = CString::new(root.as_os_str().as_bytes())
             .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
         // SAFETY: `cpath` is a valid NUL-terminated path.
@@ -605,7 +602,7 @@ impl Session {
         };
         match result {
             Ok(resp) => {
-                if resp.len() > self.export.config.max_message_size as usize {
+                if resp.len() > self.export.config.max_message_size.bytes() as usize {
                     encode_error(libc::EIO)
                 } else {
                     (mid, resp)
@@ -778,7 +775,7 @@ impl Session {
         let max_resp = 3usize
             .checked_add(components.len().checked_mul(wire::INODE_WIRE_SIZE).ok_or(libc::EIO)?)
             .ok_or(libc::EIO)?;
-        if max_resp > self.export.config.max_message_size as usize {
+        if max_resp > self.export.config.max_message_size.bytes() as usize {
             return Err(libc::EIO);
         }
 
@@ -862,7 +859,7 @@ impl Session {
         let max_resp = 2usize
             .checked_add(components.len().checked_mul(wire::STATX_WIRE_SIZE).ok_or(libc::EIO)?)
             .ok_or(libc::EIO)?;
-        if max_resp > self.export.config.max_message_size as usize {
+        if max_resp > self.export.config.max_message_size.bytes() as usize {
             return Err(libc::EIO);
         }
 
@@ -1140,7 +1137,7 @@ impl Session {
         if offset > i64::MAX as u64 {
             return Err(libc::EINVAL);
         }
-        let max_len = u64::from(self.export.config.max_message_size);
+        let max_len = u64::from(self.export.config.max_message_size.bytes());
         if 8u64.saturating_add(u64::from(count)) > max_len {
             return Err(libc::ENOBUFS);
         }
@@ -1894,7 +1891,7 @@ impl Session {
         }
 
         let seek0 = raw_count < 0;
-        let max_msg = self.export.config.max_message_size as usize;
+        let max_msg = self.export.config.max_message_size.bytes() as usize;
         // Cap kernel read budget to fit well inside one LISAFS response message.
         let count = (raw_count.unsigned_abs() as usize).min(max_msg / 2);
 
@@ -1969,7 +1966,7 @@ impl Session {
         let cname = CString::new(name).map_err(|_| libc::EINVAL)?;
         let proc_path = proc_fd_cpath(cfd.fd.as_raw_fd());
         let max_cap = MAX_XATTR_VALUE_BYTES
-            .min((self.export.config.max_message_size as usize).saturating_sub(2));
+            .min((self.export.config.max_message_size.bytes() as usize).saturating_sub(2));
         if buf_size == 0 {
             // Upstream gVisor sends `buf_size == 0` when probing an xattr's size and derives the
             // size from the returned value bytes (`pkg/lisafs/client_file.go:GetXattr`). Retrieve
@@ -2086,7 +2083,7 @@ impl Session {
 
         let proc_path = proc_fd_cpath(cfd.fd.as_raw_fd());
         let max_cap = MAX_XATTR_LIST_BYTES
-            .min((self.export.config.max_message_size as usize).saturating_sub(2));
+            .min((self.export.config.max_message_size.bytes() as usize).saturating_sub(2));
         let buf = if req_size == 0 {
             // Upstream gVisor sends `size == 0` when probing `listxattr` buffer length and derives
             // the size from the returned xattr names. Retrieve the full bounded list.
@@ -2477,7 +2474,7 @@ fn serve_stream_fd(
     shutdown_hook: Option<&Arc<ShutdownHook>>,
 ) -> std::io::Result<()> {
     let raw_fd = stream.as_raw_fd();
-    let max_msg = session.export.config.max_message_size as usize;
+    let max_msg = session.export.config.max_message_size.bytes() as usize;
     let mut reader = StreamReader::new(raw_fd);
     let mut hdr_buf = [0u8; SOCK_HEADER_LEN];
     let mut payload_buf = Vec::new();

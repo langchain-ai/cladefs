@@ -717,6 +717,7 @@ mod external_tests {
         );
         let too_many: Vec<_> = (1..=65u64)
             .map(|id| libcladefs::VmCellGrant {
+                version: 0,
                 cell: libcladefs::CellId { tenant: 0, id },
                 read_only: false,
             })
@@ -732,6 +733,7 @@ mod external_tests {
             ext_client
                 .serve_vm_cells(
                     vec![libcladefs::VmCellGrant {
+                        version: 0,
                         cell: libcladefs::CellId { tenant: 0, id: 0 },
                         read_only: false,
                     }],
@@ -748,8 +750,9 @@ mod external_tests {
             ext_client
                 .serve_vm_cells(
                     vec![
-                        libcladefs::VmCellGrant { cell: rw_cell, read_only: false },
+                        libcladefs::VmCellGrant { version: 0, cell: rw_cell, read_only: false },
                         libcladefs::VmCellGrant {
+                            version: 0,
                             cell: libcladefs::CellId { tenant: 7, id: ro_cell.id },
                             read_only: true,
                         },
@@ -767,8 +770,8 @@ mod external_tests {
             ext_client
                 .serve_vm_cells(
                     vec![
-                        libcladefs::VmCellGrant { cell: rw_cell, read_only: false },
-                        libcladefs::VmCellGrant { cell: rw_cell, read_only: true },
+                        libcladefs::VmCellGrant { version: 0, cell: rw_cell, read_only: false },
+                        libcladefs::VmCellGrant { version: 0, cell: rw_cell, read_only: true },
                     ],
                     vm_sock_dir.join("dup.sock"),
                     None,
@@ -782,7 +785,7 @@ mod external_tests {
         assert_eq!(
             ext_client
                 .serve_vm_cells(
-                    vec![libcladefs::VmCellGrant { cell: rw_cell, read_only: false }],
+                    vec![libcladefs::VmCellGrant { version: 0, cell: rw_cell, read_only: false }],
                     Path::new("relative.sock"),
                     None,
                     None,
@@ -795,7 +798,7 @@ mod external_tests {
         assert_eq!(
             ext_client
                 .serve_vm_cells(
-                    vec![libcladefs::VmCellGrant { cell: rw_cell, read_only: false }],
+                    vec![libcladefs::VmCellGrant { version: 0, cell: rw_cell, read_only: false }],
                     vm_sock_dir.join("../escape.sock"),
                     None,
                     None,
@@ -808,7 +811,7 @@ mod external_tests {
         assert_eq!(
             ext_client
                 .serve_vm_cells(
-                    vec![libcladefs::VmCellGrant { cell: rw_cell, read_only: false }],
+                    vec![libcladefs::VmCellGrant { version: 0, cell: rw_cell, read_only: false }],
                     vm_sock_dir.join("pid0.sock"),
                     None,
                     None,
@@ -822,6 +825,7 @@ mod external_tests {
             ext_client
                 .serve_vm_cells(
                     vec![libcladefs::VmCellGrant {
+                        version: 0,
                         cell: libcladefs::CellId { tenant: 0, id: 0xdead_beef },
                         read_only: false,
                     }],
@@ -835,13 +839,34 @@ mod external_tests {
             Some(libcladefs::Errno::ENOENT)
         );
 
+        let version_cell = libcladefs::CellId { tenant: 0, id: 0xdead_beef };
+        assert_eq!(
+            ext_client
+                .serve_vm_cells(
+                    vec![libcladefs::VmCellGrant {
+                        version: 7,
+                        cell: version_cell,
+                        read_only: false
+                    }],
+                    vm_sock_dir.join("writable-version.sock"),
+                    None,
+                    None,
+                    Some(my_pid),
+                )
+                .await
+                .err(),
+            Some(libcladefs::Errno::EINVAL)
+        );
+
         // Bind a real per-VM cell-scoped socket with matching peer_pid.
         let vm_sock = vm_sock_dir.join("vm1.c");
         let guard = ext_client
             .serve_vm_cells(
                 vec![
-                    libcladefs::VmCellGrant { cell: rw_cell, read_only: false },
-                    libcladefs::VmCellGrant { cell: ro_cell, read_only: true },
+                    libcladefs::VmCellGrant { version: 0, cell: rw_cell, read_only: false },
+                    libcladefs::VmCellGrant { version: 0, cell: ro_cell, read_only: true },
+                    // No placement on this host. Serving the socket must not open a live cell.
+                    libcladefs::VmCellGrant { version: 7, cell: version_cell, read_only: true },
                 ],
                 &vm_sock,
                 None,
@@ -857,7 +882,7 @@ mod external_tests {
         assert_eq!(
             ext_client
                 .serve_vm_cells(
-                    vec![libcladefs::VmCellGrant { cell: rw_cell, read_only: false }],
+                    vec![libcladefs::VmCellGrant { version: 0, cell: rw_cell, read_only: false }],
                     &vm_sock,
                     None,
                     None,
@@ -875,6 +900,16 @@ mod external_tests {
             let conn = libcladefs::DaemonConnection::connect(&sock_for_io).unwrap();
             let err = conn.open_cell(denied_cell).err().expect("unauthorized cell must fail");
             assert_eq!(err.errno(), Some(libcladefs::Errno::EACCES), "unexpected error: {err:#}");
+
+            for version in [0, 6, 8, u64::MAX] {
+                let conn = libcladefs::DaemonConnection::connect(&sock_for_io).unwrap();
+                let opened = if version == 0 {
+                    conn.open_cell(version_cell)
+                } else {
+                    conn.open_disk_version(version_cell.to_string(), version)
+                };
+                assert_eq!(opened.err().unwrap().errno(), Some(libcladefs::Errno::EACCES));
+            }
 
             // RW cell opens writable and commits cleanly.
             let rw = libcladefs::DaemonConnection::connect(&sock_for_io)
@@ -905,7 +940,7 @@ mod external_tests {
         let wrong_pid_sock = vm_sock_dir.join("vm2.c");
         let wrong_guard = ext_client
             .serve_vm_cells(
-                vec![libcladefs::VmCellGrant { cell: rw_cell, read_only: false }],
+                vec![libcladefs::VmCellGrant { version: 0, cell: rw_cell, read_only: false }],
                 &wrong_pid_sock,
                 None,
                 None,
@@ -938,7 +973,7 @@ mod external_tests {
         let drain_sock = vm_sock_dir.join("vm3.c");
         let drain_guard = ext_client
             .serve_vm_cells(
-                vec![libcladefs::VmCellGrant { cell: rw_cell, read_only: false }],
+                vec![libcladefs::VmCellGrant { version: 0, cell: rw_cell, read_only: false }],
                 &drain_sock,
                 None,
                 None,

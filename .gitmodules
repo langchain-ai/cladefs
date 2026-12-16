@@ -1,7 +1,7 @@
 [submodule "vendor/firecracker"]
 	path = vendor/firecracker
 	url = https://github.com/semistrict/firecracker.git
-	branch = cladefs-v1.18.0-r9-large-disks
+	branch = cladefs-v1.18.0-r9-version-disks
 [submodule "vendor/tlx"]
 	path = vendor/tlx
 	url = https://github.com/semistrict/tlx.git

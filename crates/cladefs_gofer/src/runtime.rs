@@ -12,20 +12,21 @@ use crate::external_dax::{
     DEFAULT_DAX_PRIVATE_MIB, DaxHostReader, DaxRuntimeStats, SubprocessDaxReader,
 };
 use crate::fiemap_cache::{FiemapInterceptChannel, FiemapSessionState, FiemapStats, MountCowState};
+use crate::message_limit::NegotiatedLimit;
 use crate::transport::{RpcBackend, RpcChannel, RpcConnection};
 use anyhow::{Context, Result, bail};
 use cladefs_core::CellId;
 use cladefs_lisafs_guest::DEFAULT_VSOCK_PORT;
 use cladefs_lisafs_guest::wire::{
-    Cursor, DEFAULT_MAX_MESSAGE_SIZE, ErrorResp, MAX_ALLOWED_MESSAGE_SIZE, MID_ERROR,
-    MID_INTERNAL_PREAD_SHM, MID_INTERNAL_PWRITE_SHM, MID_INTERNAL_SHUTDOWN, MID_MOUNT, MID_PREAD,
-    MID_PWRITE, Mid, MountResp, SOCK_HEADER_LEN, ShmIoReq, SockHeader, Writer,
+    Cursor, ErrorResp, MAX_ALLOWED_MESSAGE_SIZE, MID_ERROR, MID_INTERNAL_PREAD_SHM,
+    MID_INTERNAL_PWRITE_SHM, MID_INTERNAL_SHUTDOWN, MID_MOUNT, MID_PREAD, MID_PWRITE, Mid,
+    MountResp, SOCK_HEADER_LEN, ShmIoReq, SockHeader, Writer,
 };
 use std::io::{self, Read as _, Write as _};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use unkernel_host::{
@@ -271,7 +272,7 @@ pub struct VsockRpcConnection {
     active_client: Arc<AtomicBool>,
     fiemap: Option<Arc<FiemapSessionState>>,
     shm_pool: Option<Arc<ShmSlotPool>>,
-    max_message_size: Arc<AtomicU32>,
+    max_message_size: Arc<NegotiatedLimit>,
 }
 
 impl Drop for VsockRpcConnection {
@@ -284,7 +285,7 @@ struct RawVsockRpcChannel {
     stream: VsockStream,
     tx_buf: Vec<u8>,
     shm: Option<Arc<ShmSlotPool>>,
-    max_message_size: Arc<AtomicU32>,
+    max_message_size: Arc<NegotiatedLimit>,
 }
 
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
@@ -383,7 +384,7 @@ where
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 fn try_pread_shm_with<B, F>(
     pool: &ShmSlotPool<B>,
-    negotiated_max_message_size: u32,
+    max_msg: u32,
     payload: &[u8],
     mut call_raw: F,
 ) -> Option<io::Result<(Mid, Vec<u8>)>>
@@ -401,7 +402,6 @@ where
     if c.remaining() != 0 || count < GOFER_SHM_MIN_TRANSFER {
         return None;
     }
-    let max_msg = negotiated_max_message_size.min(MAX_ALLOWED_MESSAGE_SIZE);
     let Some(wire_resp_len) = u64::from(count_u32).checked_add(8) else {
         return None;
     };
@@ -531,7 +531,7 @@ impl RpcChannel for RawVsockRpcChannel {
                     }
                 }
                 MID_PREAD => {
-                    let max_msg = self.max_message_size.load(Ordering::Acquire);
+                    let max_msg = self.max_message_size.bytes();
                     if let Some(res) =
                         try_pread_shm_with(&pool, max_msg, payload, |m, p| self.call_raw(m, p))
                     {
@@ -545,10 +545,8 @@ impl RpcChannel for RawVsockRpcChannel {
         if mid == MID_MOUNT
             && res.0 == MID_MOUNT
             && let Ok(mount) = MountResp::decode(&mut Cursor::new(&res.1))
-            && mount.max_message_size >= 4096
         {
-            self.max_message_size
-                .store(mount.max_message_size.min(MAX_ALLOWED_MESSAGE_SIZE), Ordering::Release);
+            self.max_message_size.set(mount.max_message_size);
         }
         Ok(res)
     }
@@ -586,7 +584,7 @@ impl RpcBackend for VsockRpcBackend {
             active_client: Arc::clone(&self.active_client),
             fiemap,
             shm_pool: self.shm_pool.clone(),
-            max_message_size: Arc::new(AtomicU32::new(DEFAULT_MAX_MESSAGE_SIZE)),
+            max_message_size: Arc::new(NegotiatedLimit::new()),
         })
     }
 }

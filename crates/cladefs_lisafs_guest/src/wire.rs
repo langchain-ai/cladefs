@@ -187,6 +187,7 @@ pub enum WireError {
     Truncated,
     Overflow,
     TooLarge,
+    OutOfRange,
     InvalidUtf8,
 }
 
@@ -196,8 +197,46 @@ impl std::fmt::Display for WireError {
             Self::Truncated => write!(f, "truncated LISAFS message"),
             Self::Overflow => write!(f, "integer overflow decoding LISAFS message"),
             Self::TooLarge => write!(f, "LISAFS field exceeds protocol limit"),
+            Self::OutOfRange => write!(f, "LISAFS field outside its protocol range"),
             Self::InvalidUtf8 => write!(f, "non-UTF-8 string in LISAFS message"),
         }
+    }
+}
+
+/// The smallest message-size limit a LISAFS peer may negotiate: one page.
+pub const MIN_MESSAGE_SIZE: u32 = 4096;
+
+/// A LISAFS message-size limit in bytes, always within
+/// `MIN_MESSAGE_SIZE..=MAX_ALLOWED_MESSAGE_SIZE`.
+///
+/// A mount reply's limit is the peer's word, and its holders size buffers and bound reads by it,
+/// so it is checked once, as the reply is decoded (board 17731: a FIEMAP bypass that took the raw
+/// `u32` allocated what a hostile reply's `u32::MAX` let a `PRead` ask for, ~4 GiB).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct MessageLimit(u32);
+
+impl MessageLimit {
+    /// The limit a session holds before its mount reply says otherwise.
+    pub const DEFAULT: Self = Self(DEFAULT_MAX_MESSAGE_SIZE);
+
+    /// The limit of `bytes`, or `None` outside `MIN_MESSAGE_SIZE..=MAX_ALLOWED_MESSAGE_SIZE`.
+    pub const fn new(bytes: u32) -> Option<Self> {
+        if bytes >= MIN_MESSAGE_SIZE && bytes <= MAX_ALLOWED_MESSAGE_SIZE {
+            Some(Self(bytes))
+        } else {
+            None
+        }
+    }
+
+    /// The limit in bytes.
+    pub const fn bytes(self) -> u32 {
+        self.0
+    }
+}
+
+impl Default for MessageLimit {
+    fn default() -> Self {
+        Self::DEFAULT
     }
 }
 
@@ -585,14 +624,14 @@ impl Inode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MountResp {
     pub root: Inode,
-    pub max_message_size: u32,
+    pub max_message_size: MessageLimit,
     pub supported_ms: Vec<Mid>,
 }
 
 impl MountResp {
     pub fn encode(&self, w: &mut Writer) -> Result<(), WireError> {
         self.root.encode(w);
-        w.u32(self.max_message_size);
+        w.u32(self.max_message_size.bytes());
         let n = u16::try_from(self.supported_ms.len()).map_err(|_| WireError::TooLarge)?;
         w.u16(n);
         for &m in &self.supported_ms {
@@ -603,7 +642,7 @@ impl MountResp {
 
     pub fn decode(c: &mut Cursor<'_>) -> Result<Self, WireError> {
         let root = Inode::decode(c)?;
-        let max_message_size = c.u32()?;
+        let max_message_size = MessageLimit::new(c.u32()?).ok_or(WireError::OutOfRange)?;
         let count = usize::from(c.u16()?);
         let need = count.checked_mul(2).ok_or(WireError::Overflow)?;
         if need > c.remaining() {
@@ -1006,4 +1045,40 @@ impl Dirent64 {
 /// empty names, `.`, `..`, `/`, and embedded NUL bytes.
 pub fn is_safe_name(name: &[u8]) -> bool {
     !name.is_empty() && name != b"." && name != b".." && !name.contains(&b'/') && !name.contains(&0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A mount reply decodes only with a limit inside `MIN_MESSAGE_SIZE..=MAX_ALLOWED_MESSAGE_SIZE`:
+    /// its edges and their neighbours, and `u32::MAX` (board 17731's hostile reply).
+    #[test]
+    fn mount_reply_limit_is_checked_as_it_is_decoded() {
+        let edges = [
+            0,
+            1,
+            MIN_MESSAGE_SIZE - 1,
+            MIN_MESSAGE_SIZE,
+            MIN_MESSAGE_SIZE + 1,
+            DEFAULT_MAX_MESSAGE_SIZE,
+            MAX_ALLOWED_MESSAGE_SIZE - 1,
+            MAX_ALLOWED_MESSAGE_SIZE,
+            MAX_ALLOWED_MESSAGE_SIZE + 1,
+            u32::MAX,
+        ];
+        for raw in edges {
+            let mut w = Writer::new();
+            Inode { control_fd: 1, stat: Statx::default() }.encode(&mut w);
+            w.u32(raw);
+            w.u16(0);
+            let got = MountResp::decode(&mut Cursor::new(w.as_slice())).map(|m| m.max_message_size);
+            let expected = if (MIN_MESSAGE_SIZE..=MAX_ALLOWED_MESSAGE_SIZE).contains(&raw) {
+                Ok(MessageLimit::new(raw).expect("in range"))
+            } else {
+                Err(WireError::OutOfRange)
+            };
+            assert_eq!(got, expected, "limit {raw}");
+        }
+    }
 }

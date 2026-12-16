@@ -70,6 +70,11 @@ fn codec_seeds() -> Vec<Vec<u8>> {
             build: "dev",
         }),
         encode_request_seed(&Request::Open {
+            path: PathBuf::from("0/1"),
+            opening: Opening::DiskVersion(u64::MAX),
+            build: "dev",
+        }),
+        encode_request_seed(&Request::Open {
             path: PathBuf::from("cell-c"),
             opening: Opening::ReadOnlySqlite,
             build: "dev",

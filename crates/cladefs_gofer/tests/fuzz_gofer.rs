@@ -21,8 +21,9 @@ use cladefs_lisafs_guest::wire::{
     FiemapExtentWire, FiemapResp, Inode, MAX_ALLOWED_MESSAGE_SIZE, MID_CHANNEL, MID_CLOSE,
     MID_ERROR, MID_FALLOCATE, MID_INTERNAL_FIEMAP, MID_INTERNAL_PREAD_SHM, MID_INTERNAL_PWRITE_SHM,
     MID_INTERNAL_SHM_INIT, MID_INTERNAL_SHUTDOWN, MID_INTERNAL_SYNCFS, MID_LINK_AT, MID_MOUNT,
-    MID_OPEN_AT, MID_OPEN_CREATE_AT, MID_PREAD, MID_PWRITE, MID_SET_STAT, MID_WALK, Mid, MountResp,
-    SOCK_HEADER_LEN, STATX_BASIC_STATS, STATX_SIZE, SetStatReq, SockHeader, Statx, Writer,
+    MID_OPEN_AT, MID_OPEN_CREATE_AT, MID_PREAD, MID_PWRITE, MID_SET_STAT, MID_WALK, MessageLimit,
+    Mid, MountResp, SOCK_HEADER_LEN, STATX_BASIC_STATS, STATX_SIZE, SetStatReq, SockHeader, Statx,
+    Writer,
 };
 use fuzz_engine::{FuzzConfig, InputCursor};
 use std::collections::VecDeque;
@@ -230,7 +231,7 @@ fn fuzz_gofer_fiemap_cache_interception() {
                     ..Statx::default()
                 },
             },
-            max_message_size: 16 * 1024,
+            max_message_size: MessageLimit::new(16 * 1024).expect("16 KiB limit"),
             supported_ms: vec![MID_MOUNT, MID_PREAD, MID_PWRITE],
         }
         .encode(&mut w)
@@ -557,7 +558,7 @@ fn fuzz_gofer_transport_uds_connection() {
                 control_fd: 1,
                 stat: Statx { mask: STATX_BASIC_STATS, mode: 0o040755, ino: 1, ..Statx::default() },
             },
-            max_message_size: 16 * 1024,
+            max_message_size: MessageLimit::new(16 * 1024).expect("16 KiB limit"),
             supported_ms: vec![MID_MOUNT, MID_PREAD],
         }
         .encode(&mut w)

@@ -428,7 +428,7 @@ impl CellClient {
     /// first non-DAX read or write (board 11707, hotbed question 575).
     fn open(client: Arc<Client>, cell_dir: &Path, opening: Opening) -> Result<Self, Error> {
         let shape = TransferShape::of(&opening);
-        let read_only = matches!(opening, Opening::ReadOnlySqlite);
+        let read_only = matches!(opening, Opening::ReadOnlySqlite | Opening::DiskVersion(_));
         let open =
             Request::Open { path: cell_dir.to_owned(), opening, build: cladefs_core::BUILD_COMMIT };
         let reply = client.request_blocking(&open).map_err(|errno| match errno {
@@ -1801,6 +1801,15 @@ impl DaemonConnection {
     /// one.
     pub fn open_disk(self, cell_dir: impl AsRef<Path>, capacity: u64) -> Result<CellClient, Error> {
         self.opening(cell_dir.as_ref(), Opening::Create(capacity, Kind::Disk))
+    }
+
+    /// Attach an immutable uploaded disk version without opening the live cell.
+    pub fn open_disk_version(
+        self,
+        cell: impl AsRef<Path>,
+        version: u64,
+    ) -> Result<CellClient, Error> {
+        self.opening(cell.as_ref(), Opening::DiskVersion(version))
     }
 
     /// cladefs: creates (or reopens) a standalone host-local ephemeral block-device disk cell

@@ -38,6 +38,25 @@ pub(super) async fn boot_embedded(
     boot_embedded_with_vars(daemon, config, Vec::new()).await
 }
 
+async fn open_volume(
+    daemon: &Arc<Daemon>,
+    root: &std::path::Path,
+    legacy: &std::path::Path,
+) -> anyhow::Result<Arc<local_cell::wal_volume::WalVolume>> {
+    let legacy_bucket = || -> anyhow::Result<_> {
+        let bucket = crate::storage::daemon_bucket_on(daemon)
+            .map_err(|err| anyhow::anyhow!("opening home bucket for legacy WAL: {err}"))?;
+        let kms = cladefs_core::bucket::kms_on(&daemon.host)
+            .map_err(|err| anyhow::anyhow!("opening KMS for legacy WAL: {err}"))?;
+        Ok((bucket, kms))
+    };
+    tokio::select! {
+        biased;
+        _ = crate::drain::started(daemon) => anyhow::bail!("draining during volume open"),
+        opened = local_cell::wal_volume::WalVolume::open_with_bucket(root, Some(legacy), legacy_bucket) => opened,
+    }
+}
+
 /// The longest a booting daemon waits for its BUGGIFY's late start: past the 1.5 s a migration's
 /// prepares to it take to give up (`migration::PREPARE_TRIES`). Every boot may wait it, a boot
 /// started again after a failed one too, so that a try of a host whose boot fails costs up to 15 s
@@ -232,6 +251,9 @@ pub(super) async fn boot_embedded_with_vars(
     // OnceLock: boot_embedded initializes drain_mode once for this Daemon instance (board 17273).
     let _ = daemon.drain_mode.set(config.daemon.drain_mode);
 
+    // Drain must wait for every unregistered volume lock to be released or handed
+    // to set_wals, including the locks from earlier disks in a multi-disk open.
+    let opening = daemon.accepting_work.begin(daemon).context("draining before volume open")?;
     let opened_wals: Vec<(
         Option<String>,
         Option<std::path::PathBuf>,
@@ -285,12 +307,9 @@ pub(super) async fn boot_embedded_with_vars(
             Ok(canonical_dir)
         })
         .await?;
-        let volume =
-            local_cell::wal_volume::WalVolume::open(&canonical_dir, Some(canonical_dir.as_path()))
-                .await
-                .with_context(|| {
-                    format!("opening durable volume at {}", canonical_dir.display())
-                })?;
+        let volume = open_volume(daemon, &canonical_dir, &canonical_dir)
+            .await
+            .with_context(|| format!("opening durable volume at {}", canonical_dir.display()))?;
         log::info!(
             "cladefsd: opened shared durable volume {} at {}",
             bucket_cell::layout::format_wal_uuid(volume.id()),
@@ -424,18 +443,14 @@ pub(super) async fn boot_embedded_with_vars(
                     canonical_root.display()
                 );
             }
-            let volume = local_cell::wal_volume::WalVolume::open(
-                &canonical_root,
-                Some(legacy_wal_dir.as_path()),
-            )
-            .await
-            .with_context(|| {
-                format!(
-                    "opening durable volume for disk {} at {}",
-                    disk.id,
-                    canonical_root.display()
-                )
-            })?;
+            let volume =
+                open_volume(daemon, &canonical_root, &legacy_wal_dir).await.with_context(|| {
+                    format!(
+                        "opening durable volume for disk {} at {}",
+                        disk.id,
+                        canonical_root.display()
+                    )
+                })?;
             log::info!(
                 "cladefsd: opened durable volume {} for disk {} at {}",
                 bucket_cell::layout::format_wal_uuid(volume.id()),
@@ -455,6 +470,8 @@ pub(super) async fn boot_embedded_with_vars(
         let daemon = Arc::clone(daemon);
         host_fs::blocking_async(move || daemon.set_wals(opened_wals)).await;
     }
+    drop(opening);
+    anyhow::ensure!(!crate::drain::draining(daemon), "draining after volume open");
     if config.daemon.drain_mode == cladefs_config::DrainMode::Wal && !daemon.has_wal() {
         anyhow::bail!("[daemon].drain_mode = \"wal\" requires at least one open durable volume");
     }

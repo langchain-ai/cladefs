@@ -23,6 +23,7 @@ fn main() {
         Config, ExportRoot, RECOMMENDED_NOFILE_LIMIT, bind_vsock, raise_nofile_limit,
         serve_listener_with_shutdown,
     };
+    use cladefs_lisafs_guest::wire::MessageLimit;
     use std::net::TcpListener;
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixListener;
@@ -195,9 +196,9 @@ fn main() {
 
     let allow_internal_shutdown = init_mount.is_some();
     let max_message_size = if matches!(init_mount, Some(InitMount::Auto(_))) {
-        2 << 20
+        MessageLimit::new(2 << 20).expect("2 MiB is within LISAFS's message limits")
     } else {
-        cladefs_lisafs_guest::wire::DEFAULT_MAX_MESSAGE_SIZE
+        MessageLimit::DEFAULT
     };
     let export = match ExportRoot::open(
         &root_path,

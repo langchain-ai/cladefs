@@ -1428,6 +1428,21 @@ impl ExtentCache {
         fetcher: Option<Arc<crate::bucket::HostFetcher>>,
         extent: ExtentId,
     ) -> Option<Arc<CachedExtent>> {
+        self.try_cached_holder(
+            &ExtentHolder::Local(local.clone()),
+            cached_in,
+            fetcher.as_ref(),
+            extent,
+        )
+    }
+
+    pub(crate) fn try_cached_holder(
+        &self,
+        holder: &ExtentHolder,
+        cached_in: CachedIn,
+        fetcher: Option<&Arc<crate::bucket::HostFetcher>>,
+        extent: ExtentId,
+    ) -> Option<Arc<CachedExtent>> {
         let mut extents = self.extents.with(Mutex::lock);
         if matches!(cached_in, CachedIn::Public(_)) && extents.has_tenant_copies(extent) {
             // Even if a default-arena entry already exists from an arena-less private fork,
@@ -1438,7 +1453,7 @@ impl ExtentCache {
         let key = held_key(&extents, cached_in.arena(), extent);
         let cached = extents.get_mut(&key)?;
         cached.extent.used();
-        cached.holders.add(&ExtentHolder::Local(Arc::clone(local)), fetcher.as_ref());
+        cached.holders.add(holder, fetcher);
         Some(cached.extent.clone())
     }
 

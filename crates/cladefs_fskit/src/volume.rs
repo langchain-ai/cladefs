@@ -1791,7 +1791,7 @@ mod sync_tests {
         Cursor, ErrorResp, Inode, MID_CLOSE, MID_ERROR, MID_FGET_XATTR, MID_FLIST_XATTR,
         MID_FREMOVE_XATTR, MID_FSET_XATTR, MID_FSTAT, MID_FSTAT_FS, MID_FSYNC, MID_INTERNAL_SYNCFS,
         MID_LINK_AT, MID_MKDIR_AT, MID_MOUNT, MID_OPEN_AT, MID_OPEN_CREATE_AT, MID_PWRITE,
-        MID_RENAME_AT, MID_SET_STAT, MID_SYMLINK_AT, MID_UNLINK_AT, Mid, MountResp,
+        MID_RENAME_AT, MID_SET_STAT, MID_SYMLINK_AT, MID_UNLINK_AT, MessageLimit, Mid, MountResp,
         SOCK_HEADER_LEN, SetStatResp, SockHeader, StatFs, Statx, Writer,
     };
     use std::collections::BTreeMap;
@@ -1845,7 +1845,7 @@ mod sync_tests {
                         fd_stats.insert(1, root_stat);
                         MountResp {
                             root: Inode { control_fd: 1, stat: root_stat },
-                            max_message_size: 1024 * 1024,
+                            max_message_size: MessageLimit::DEFAULT,
                             supported_ms: vec![],
                         }
                         .encode(&mut w)

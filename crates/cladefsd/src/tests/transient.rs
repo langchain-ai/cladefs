@@ -554,6 +554,22 @@ fn f_disk_uploads_again_once_its_bucket_is_reached_again() {
     for slot in 0..=BUCKET_WINDOWS.len() {
         disk.check(slot, slot as u64 + 1);
     }
+    let proxy = Arc::new(bucket.proxy);
+    let _keep_proxy = proxy.clone();
+    let disk = super::within(UPLOADED_WITHIN, move || {
+        disk.into_version(|| {
+            proxy.set_mode(Mode::Reset);
+            let recovery = proxy.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(3));
+                recovery.set_mode(Mode::Serve);
+            })
+        })
+    })
+    .expect("version disk open hung after the bucket recovered");
+    for slot in 0..=BUCKET_WINDOWS.len() {
+        disk.check(slot, slot as u64 + 1);
+    }
     disk.finish();
 }
 

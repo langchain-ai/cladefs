@@ -663,7 +663,8 @@ const _: () = {
 /// Version 40: [`OPEN_SQLITE`] | [`OPEN_READ_ONLY`] opens a SQLite cell strictly read-only at its
 /// latest uploaded bucket state without placing it or taking a fencing token
 /// (`codec::Opening::ReadOnlySqlite`, board 16957).
-pub const VERSION: u64 = 40;
+/// Version 41: OPEN_DISK | OPEN_READ_ONLY names an uploaded version in cell_version.
+pub const VERSION: u64 = 41;
 
 /// cladefs: a flag of any request, which says the guest request it is a call for, the guest's
 /// number of it (`crate::request`, TASK-260): little-endian, not 0, in the first
@@ -883,7 +884,7 @@ pub const OPEN_EPHEMERAL: u32 = 1 << 5;
 pub const OPEN_DISK: u32 = 1 << 6;
 /// cladefs: with [`OPEN_SQLITE`], opens the named SQLite cell (`TENANT/CELL`) strictly read-only
 /// at its latest uploaded bucket state, taking no placement/fencing token and writing nothing to
-/// the cell's head (board 16957).
+/// the cell's head (board 16957). With [`OPEN_DISK`], selects a nonzero uploaded cell_version.
 pub const OPEN_READ_ONLY: u32 = 1 << 7;
 /// cladefs: [`OpenedBody::flags`] bit indicating the opened cell is host-local ephemeral.
 pub const OPENED_EPHEMERAL: u32 = 1 << 0;

@@ -384,6 +384,14 @@ impl Device {
         let Some(stream) = config.stream.clone() else {
             return Err(Error::StreamRequired(config.id.clone()));
         };
+        let version =
+            config.disk_version().map_err(|e| Error::InvalidConfig(config.id.clone(), e))?;
+        if version.is_some() && !matches!(making, Making::Boot) {
+            return Err(Error::InvalidConfig(
+                config.id.clone(),
+                crate::config::ConfigError::InvalidDiskVersion,
+            ));
+        }
         let pmem_window = vm.pmem_window();
         check_pmem_window(&config, pmem_window)?;
         let mut config_space = ConfigSpace::new_zeroed();
@@ -426,9 +434,10 @@ impl Device {
         let cell = daemon
             .map(|daemon| hear_lost(daemon, &config.id, &on_lost))
             .and_then(|daemon| match &making {
-                Making::Boot if config.disk => {
-                    daemon.open_disk(&config.path_on_host, config.capacity)
-                }
+                Making::Boot if config.disk => match version {
+                    Some((cell, id)) => daemon.open_disk_version(cell, id),
+                    None => daemon.open_disk(&config.path_on_host, config.capacity),
+                },
                 Making::Boot => daemon.open(&config.path_on_host, config.capacity),
                 Making::Restore { snapshot, .. } => match snapshot.target {
                     cladefs::CellSnapshot::Version(version) if version.version == 0 => {
@@ -687,6 +696,9 @@ impl Device {
         if self.cell.is_none() {
             return Err(SnapshotError::Released(id));
         }
+        if self.cell().is_read_only() {
+            return Err(SnapshotError::Version(id, cladefs::Errno::EROFS));
+        }
         // cladefs: a disk's window is its cell's block device (`F_DISK`). Guests do not freeze it
         // with `VIRTIO_EXTENT_T_FREEZE`; on a paused VM the extent daemon commits dirty disk pages
         // and pending discards into the block device before making a version or checking
@@ -804,6 +816,9 @@ impl Device {
             return Ok(());
         }
         let id = self.config.id.clone();
+        if self.cell().is_read_only() {
+            return Err(ReleaseError::Mappings(id, cladefs::Errno::EROFS));
+        }
         if self.config.disk {
             let (_, frozen) =
                 self.cell().window_mappings_quiescent_with_frozen().map_err(|errno| {

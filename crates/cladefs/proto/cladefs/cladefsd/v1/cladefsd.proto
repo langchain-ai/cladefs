@@ -1813,10 +1813,18 @@ message AbortEphemeralPromotionResponse {}
 message VmCellGrant {
   // The cell's tenant (0 for the default tenant).
   uint64 tenant = 1;
-  // The managed cell ID (must be non-zero).
+  // Live cell ID. Leave zero when granting a version so older servers refuse it.
   uint64 cell = 2;
   // When true, cladefsd opens the cell read-only and refuses all guest mutations with EROFS.
   bool read_only = 3;
+  // Nonzero grants only this uploaded disk version. Requires read_only. In Firecracker
+  // set disk=true and path_on_host="TENANT/CELL@VERSION" (decimal version), with a
+  // matching backend pmem device. The VM holds the shared reader until disconnect.
+  // Zero grants the live cell, whose bytes can change even with read_only set.
+  uint64 version = 4;
+  // Source cell ID for a version grant. Both version_cell and version must
+  // be nonzero, with cell zero. For a live grant leave both zero.
+  uint64 version_cell = 5;
 }
 
 // Initial request for ServeVmCells. Sent once on the request stream; keeping the request stream
