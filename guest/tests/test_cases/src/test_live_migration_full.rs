@@ -67,7 +67,8 @@ mod host {
         PlaceCellRequest, PrepareEphemeralPromotionRequest, PromoteEphemeralCellRequest,
         SyncCellRequest,
     };
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufRead, BufReader, ErrorKind, Write};
+    use std::net::{SocketAddr, UdpSocket};
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
     use std::time::Duration;
@@ -220,7 +221,15 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
 
     impl UdpEchoServer {
         fn start() -> anyhow::Result<Self> {
-            let sock = std::net::UdpSocket::bind("0.0.0.0:0").context("binding host UDP echo")?;
+            Self::start_with(UdpSocket::recv_from)
+        }
+
+        fn start_with(
+            mut receive: impl FnMut(&UdpSocket, &mut [u8]) -> std::io::Result<(usize, SocketAddr)>
+            + Send
+            + 'static,
+        ) -> anyhow::Result<Self> {
+            let sock = UdpSocket::bind("0.0.0.0:0").context("binding host UDP echo")?;
             sock.set_read_timeout(Some(Duration::from_millis(100)))?;
             let port = sock.local_addr()?.port();
             let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -232,19 +241,27 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             let thread = std::thread::spawn(move || {
                 let mut buf = [0u8; 512];
                 while !thread_stop.load(std::sync::atomic::Ordering::Acquire) {
-                    match sock.recv_from(&mut buf) {
+                    match receive(&sock, &mut buf) {
                         Ok((n, peer)) => {
                             let msg = String::from_utf8_lossy(&buf[..n]).into_owned();
                             thread_seen.lock().unwrap().insert(msg.clone());
                             let reply = format!("echo:{msg}");
-                            let _ = sock.send_to(reply.as_bytes(), peer);
+                            if let Err(e) = sock.send_to(reply.as_bytes(), peer) {
+                                // The guest retransmits until its deadline.
+                                eprintln!("host UDP echo to {peer} failed: {e}");
+                            }
                         }
-                        Err(e)
-                            if matches!(
-                                e.kind(),
-                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                            ) => {}
-                        Err(_) => break,
+                        // A signal can interrupt a timed receive at cutover (board 18045).
+                        // Keep the same port alive for the next VM.
+                        Err(e) => match e.kind() {
+                            ErrorKind::Interrupted
+                            | ErrorKind::WouldBlock
+                            | ErrorKind::TimedOut => continue,
+                            _ => {
+                                eprintln!("host UDP echo receive failed: {e}");
+                                break;
+                            }
+                        },
                     }
                 }
             });
@@ -1004,6 +1021,30 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn udp_echo_survives_an_interrupted_receive_between_hops() -> anyhow::Result<()> {
+            let mut interrupt = false;
+            let echo = UdpEchoServer::start_with(move |sock, buf| {
+                if std::mem::take(&mut interrupt) {
+                    return Err(ErrorKind::Interrupted.into());
+                }
+                let packet = sock.recv_from(buf)?;
+                interrupt = true;
+                Ok(packet)
+            })?;
+            for probe in ["ping-hop0", "ping-hop1", "ping-hop2"] {
+                let guest = UdpSocket::bind("127.0.0.1:0")?;
+                guest.set_read_timeout(Some(Duration::from_secs(2)))?;
+                guest.connect(("127.0.0.1", echo.port))?;
+                guest.send(probe.as_bytes())?;
+                let mut reply = [0; 64];
+                let n = guest.recv(&mut reply).with_context(|| format!("waiting for {probe}"))?;
+                assert_eq!(&reply[..n], format!("echo:{probe}").as_bytes());
+                assert!(echo.saw(probe));
+            }
+            Ok(())
+        }
 
         #[test]
         fn oversized_ram_mib_exceeds_small_hosts_and_caps_huge_hosts() {
