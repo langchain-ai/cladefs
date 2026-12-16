@@ -10,6 +10,8 @@ import copy
 import json
 import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 from pathlib import Path
 
 from script import load
@@ -174,6 +176,54 @@ class Regressions(unittest.TestCase):
 
     def found(self, before, after):
         return {r["metric"] for r in perf_nightly.regressions(*self.pair(before, after), self.GATES)}
+
+    def test_interrupted_reporting_preserves_the_previous_baseline(self):
+        before, after = self.pair((100, 1000, 0, 1, 1), (200, 1000, 0, 1, 1))
+        after["source"]["commit"] = "b" * 40
+        args = SimpleNamespace(dry_run=False, noise=False)
+        before["id"], after["id"] = "01-before", "02-after"
+        for failure in ("compare/", "regressions/", "filing", "runs/"):
+            with self.subTest(failure=failure), patch.object(perf_nightly, "file_task") as file_task:
+                objects = {}
+                def put(key, body):
+                    if key.startswith(failure):
+                        raise OSError("interrupted upload")
+                    objects[key] = body
+
+                bucket = Mock(put=put)
+                def run():
+                    return perf_nightly.report_night(args, {"gates": self.GATES}, bucket, before, [after])
+
+                if failure == "filing":
+                    file_task.side_effect = OSError("board unavailable")
+                with self.assertRaises(OSError):
+                    run()
+                file_task.side_effect = None
+                self.assertNotIn("runs/02-after.json", objects)
+                bucket.put = objects.__setitem__
+                bucket.get = objects.__getitem__
+                bucket.keys = lambda prefix: sorted(k for k in objects if k.startswith(prefix))
+                bucket.latest = lambda prefix: perf_nightly.Bucket.latest(bucket, prefix)
+                self.assertEqual(perf_nightly.load("02-after", bucket), after)
+                file_task.return_value = True
+                self.assertEqual(perf_nightly.resume_report({"gates": self.GATES}, bucket, before), (after, 0))
+                self.assertEqual(json.loads(objects["runs/02-after.json"]), after)
+                file_task.assert_called_with(objects["regressions/02-after.md"], "02-after")
+                self.assertEqual({call.args[1] for call in file_task.call_args_list}, {"02-after"})
+                file_task.reset_mock()
+                self.assertEqual(perf_nightly.resume_report({"gates": self.GATES}, bucket, after), (after, 0))
+                file_task.assert_not_called()
+
+    def test_manual_report_is_fetchable_and_does_not_block_future_nights(self):
+        before, after = self.pair((100, 1000, 0, 1, 1), (200, 1000, 0, 1, 1))
+        args = SimpleNamespace(dry_run=False, noise=False)
+        objects = {}
+        bucket = Mock(put=objects.__setitem__)
+        with patch.object(perf_nightly, "file_task", return_value=False):
+            status = perf_nightly.report_night(args, {"gates": self.GATES}, bucket, before, [after])
+        self.assertEqual(status, perf_nightly.UNFILED)
+        self.assertIn("regressions/after.md", objects)
+        self.assertEqual(json.loads(objects["runs/after.json"]), after)
 
     def test_worse_past_the_gate_in_either_direction(self):
         self.assertEqual(self.found((100, 1000, 0, 1, 1), (110, 950, 0, 1, 1)), set())  # at the gates

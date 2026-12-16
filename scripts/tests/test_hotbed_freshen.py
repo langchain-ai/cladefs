@@ -33,7 +33,7 @@ class Freshen(unittest.TestCase):
                 }
                 source .hotbed/steps/160-bazel-build.sh
             """
-            client = "//go/cladefsd/v1:cladefsdv1"
+            grpc = "--repo=@org_golang_google_grpc"
             # Cover the one-job floor, the second job threshold and ubu2's
             # actual budget (board 17822), including cleanup after failure.
             cases = [
@@ -41,7 +41,7 @@ class Freshen(unittest.TestCase):
                 ((8 << 30) - 1, 1, "none", 0),
                 (8 << 30, 2, "none", 0),
                 (8_661_237_760, 2, "none", 0),
-                (4 << 30, 1, client, 42),
+                (4 << 30, 1, grpc, 42),
                 (4 << 30, 1, "--config=madsim", 42),
                 (4 << 30, 1, "shutdown", 42),
             ]
@@ -66,7 +66,7 @@ class Freshen(unittest.TestCase):
                         self.assertEqual(args[:len(startup)], startup)
                         self.assertIn(f"--jobs={jobs}", args)
                     expected = [
-                        ["build", "--nobuild", client],
+                        ["fetch", grpc],
                         ["build", "//vendor:sashiko_opt", "//:release_bins", "//crates/...",
                          "//go/...", "//guest/tests/...", "//scripts/tests:all"],
                         ["test", "//specs:placed_parts_tla_test"],
@@ -74,7 +74,7 @@ class Freshen(unittest.TestCase):
                         ["build", "--config=sim", "//crates/local_cell:shuttle_test",
                          "//crates/local_cell:local_cell_sim_test"],
                     ]
-                    if fail_on == client:
+                    if fail_on == grpc:
                         expected = expected[:1]
                     elif fail_on == "--config=madsim":
                         expected.pop()

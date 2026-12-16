@@ -23,7 +23,7 @@ On `pull_request`, PR feedback stays fast and avoids runner queue starvation acr
 - `musl-release`, `test (sim)` (frozen legacy simulator), and `object-stores` are skipped on PRs
   and run on `push: main` / nightly. `soak` runs on PRs only when they touch what it checks (the
   `soak` path group, board 17466), and always on `push: main` (`hunt.yml` runs it 30m/night).
-- Rust PRs run one warm Bazel `unit` job (`//crates/...`, FUSE excluded), one unified Bazel
+- Rust PRs run a dedicated RPC latency job, one warm Bazel `unit` job (remaining tests, FUSE excluded), one unified Bazel
   `clippy` job (`.rmeta`-only rustfmt + core + shuttle/loom + strict libmachine + madsim), one
   Bazel `madsim` job (all regression seeds + 20 fresh + `cold_base`, no rule searches), `fuzz`,
   `shuttle`, and fast `scripts` (no submodules, no rustup, no redundant firecracker-lock,
@@ -58,8 +58,11 @@ UNIT_CORE_TARGETS = "//crates/... " + " ".join(
 )
 UNIT_DAEMON_TARGETS = " ".join(f"//crates/{c}/..." for c in DAEMON_UNIT_CRATES)
 UNIT_CLADEFS_TARGETS = " ".join(f"//crates/{c}/..." for c in CLADEFS_UNIT_CRATES)
+# Board 17858: Bazel's exclusive tag serializes test actions but leaves the
+# measurement in the same VM after the whole suite and its disk traffic.
+LATENCY_TARGET = "//crates/cladefs:latency_budget_test"
 WORKSPACE_SHARD_1_TARGETS = UNIT_CORE_TARGETS
-WORKSPACE_SHARD_2_TARGETS = f"{UNIT_DAEMON_TARGETS} {UNIT_CLADEFS_TARGETS}"
+WORKSPACE_SHARD_2_TARGETS = f"{UNIT_DAEMON_TARGETS} {UNIT_CLADEFS_TARGETS} -{LATENCY_TARGET}"
 
 # Files under crates/ that do not affect Bazel or Cargo builds (docs and hand-mutants only;
 # BUILD.bazel and *.bzl DO affect Bazel CI jobs).
@@ -228,8 +231,17 @@ def compute(event, files, *, firecracker_moved=False):
                 cache_key="unit",
                 free_disk=True,
                 skip_fuse=True,
-                unit_targets="//crates/...",
+                unit_targets=f"//crates/... -{LATENCY_TARGET}",
             ))
+        linux.append(linux_entry(
+            "RPC latency",
+            "workspace" if full else "unit",
+            packages=TEST_RUNTIME_PACKAGES,
+            workspace_targets=LATENCY_TARGET if full else "",
+            unit_targets="" if full else LATENCY_TARGET,
+            skip_fuse=not full,
+            cache_key="latency",
+        ))
         linux.append(linux_entry(
             "clippy",
             "clippy",

@@ -366,8 +366,23 @@ pub async fn remove_dir_all(path: impl AsRef<Path>) -> io::Result<()> {
 
 /// Atomically renames `from` to `to`.
 pub async fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
+    rename_with(from, to, || {}).await
+}
+
+/// Publishes a successful rename before a simulated post-syscall delay
+/// can suspend the caller. The callback must only update in-memory state.
+pub async fn rename_with(
+    from: impl AsRef<Path>,
+    to: impl AsRef<Path>,
+    publish: impl FnOnce(),
+) -> io::Result<()> {
     let (from, to) = (from.as_ref(), to.as_ref());
-    crate::blocking_async(|| crate::rename(from, to)).await
+    crate::blocking_async(|| {
+        crate::rename(from, to)?;
+        publish();
+        Ok(())
+    })
+    .await
 }
 
 /// Creates a hard link `dst` pointing to `src`.

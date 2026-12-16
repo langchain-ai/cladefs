@@ -14,6 +14,16 @@ use std::path::Path;
 use std::ptr::NonNull;
 use std::thread::JoinHandle;
 
+/// Keep the host's real file operations, but isolate staging and recovery from
+/// unrelated stalls on the CI workspace disk (board 17858).
+pub(crate) fn isolated_test_dir() -> tempfile::TempDir {
+    #[cfg(target_os = "linux")]
+    let dir = tempfile::tempdir_in("/dev/shm");
+    #[cfg(not(target_os = "linux"))]
+    let dir = tempfile::tempdir();
+    dir.expect("create the isolated daemon directory")
+}
+
 const BLOCK: usize = OpenCell::BLOCK_SIZE as usize;
 
 /// Makes this process a host of the multi-node system, as the daemon's must be: its cells

@@ -133,6 +133,8 @@ impl Host {
 struct PassProgress {
     started: u64,
     completed: u64,
+    deleted: u64,
+    cut: bool,
     stopped: bool,
 }
 
@@ -142,11 +144,12 @@ struct Wake {
     stop: bool,
 }
 
-/// The host's bucket, as its collector reaches it: its first so many requests go, and none after,
+/// The host's bucket, as its collector reaches it: once armed, so many requests go, and none after,
 /// which never complete, as a dead host's do not. A failing request would be no cut: a pass
 /// retries what fails for ever.
 struct Cut {
     bucket: Arc<RoutedBucket>,
+    after_deletion: bool,
     left: AtomicU64,
     progress: tokio::sync::watch::Sender<PassProgress>,
 }
@@ -154,12 +157,8 @@ struct Cut {
 impl Cut {
     /// Whether the next request goes.
     fn goes(&self) -> bool {
-        self.left.try_update(SeqCst, SeqCst, |left| left.checked_sub(1)).is_ok()
-    }
-
-    /// Whether it cut a request.
-    fn cut(&self) -> bool {
-        self.left.load(SeqCst) == 0
+        (self.after_deletion && self.progress.borrow().deleted == 0)
+            || self.left.try_update(SeqCst, SeqCst, |left| left.checked_sub(1)).is_ok()
     }
 
     /// `request`, if it goes; one never completing, if not.
@@ -169,7 +168,10 @@ impl Cut {
     ) -> impl Future<Output = T> + Send {
         let goes = self.goes();
         if !goes {
-            self.progress.send_modify(|p| p.stopped = true);
+            self.progress.send_modify(|p| {
+                p.cut = true;
+                p.stopped = true;
+            });
         }
         async move {
             if !goes {
@@ -241,8 +243,6 @@ impl bucket_cell::Bucket for Cut {
 /// collector's, for as long as the host lives: until the pass going is cut, or the host crashes,
 /// which aborts them ([`Passes::abort`]).
 struct Passes {
-    /// What the passes done deleted.
-    done: Arc<AtomicU64>,
     wake: Arc<(std::sync::Mutex<Wake>, std::sync::Condvar)>,
     progress: tokio::sync::watch::Receiver<PassProgress>,
     abort: futures::future::AbortHandle,
@@ -273,8 +273,6 @@ impl PassWaiter {
 impl Passes {
     fn start(cut: Arc<Cut>, interval: Duration) -> Self {
         let (abort, registration) = futures::future::AbortHandle::new_pair();
-        let done = Arc::<AtomicU64>::default();
-        let doing = done.clone();
         let wake = Arc::new((std::sync::Mutex::new(Wake::default()), std::sync::Condvar::new()));
         let waiting = wake.clone();
         let progress_tx = cut.progress.clone();
@@ -300,8 +298,10 @@ impl Passes {
                             return Err(format!("pass {holder}: {err}"));
                         }
                     };
-                    doing.fetch_add(report.deleted as u64, SeqCst);
-                    progress_tx.send_modify(|p| p.completed += 1);
+                    progress_tx.send_modify(|p| {
+                        p.deleted += report.deleted as u64;
+                        p.completed += 1;
+                    });
                     let (lock, cvar) = &*waiting;
                     let guard = lock.lock().unwrap();
                     if !guard.stop && guard.seq == seen {
@@ -312,7 +312,7 @@ impl Passes {
             };
             futures::executor::block_on(futures::future::Abortable::new(passes, registration))
         });
-        Self { done, wake, progress, abort, thread }
+        Self { wake, progress, abort, thread }
     }
 
     fn waiter(&self) -> PassWaiter {
@@ -320,8 +320,8 @@ impl Passes {
     }
 
     /// The host dies with its collector: what its pass going did so far stays in the bucket.
-    /// Returns how many objects the passes done deleted; or how a pass failed.
-    fn abort(self) -> Result<u64, String> {
+    /// Returns the final progress, or how a pass failed.
+    fn abort(self) -> Result<PassProgress, String> {
         {
             let (lock, cvar) = &*self.wake;
             let mut guard = lock.lock().unwrap();
@@ -333,7 +333,7 @@ impl Passes {
         if let Ok(failed) = self.thread.join().unwrap() {
             failed?;
         }
-        Ok(self.done.load(SeqCst))
+        Ok(*self.progress.borrow())
     }
 }
 
@@ -376,15 +376,21 @@ async fn crashed(
     // The commits opening it made, the cell's capacity set, hold nothing.
     let first = cell.last_commit().unwrap() as usize;
     let mut epochs = vec![Model::default(); first + 1];
-    // cladefs: a pass's read of its cell's head, a GET, one more.
-    let most = 401;
+    // Board 17863: under load, periodic passes can spend the entire request budget
+    // before the second checkpoint. Exercise both ends of the crash window. Cut one
+    // third of plain rounds in the opening requests and arm the rest after a pass
+    // deletes something. Torn rounds keep the unrestricted cut from the start.
+    let requests = rng.random_range(0..401u64);
+    let after_deletion = !torn && !round.is_multiple_of(3);
+    let left = if torn || after_deletion { requests } else { requests % 4 };
     let (progress_tx, _) = tokio::sync::watch::channel(PassProgress::default());
     let cut = Arc::new(Cut {
         bucket: host.bucket(),
-        left: rng.random_range(0..most).into(),
+        after_deletion,
+        left: left.into(),
         progress: progress_tx,
     });
-    let passes = Passes::start(cut.clone(), interval);
+    let passes = Passes::start(cut, interval);
     let waiter = passes.waiter();
     dir.fail_after(Some(rng.random_range(0..600)));
     // At two random steps early in the workload: a burst whose commit spans segments, waited for
@@ -471,13 +477,21 @@ async fn crashed(
         true => dir.crash_corrupting(round),
         false => dir.crash(round),
     };
-    let collected = passes.abort().unwrap_or_else(|err| panic!("round {round}: {err}"));
+    let progress = passes.abort().unwrap_or_else(|err| panic!("round {round}: {err}"));
     host.crash();
     // The host is gone: its uploader, which stops at the cell's failure, or uploads what it
     // has left where none sees it, and its cell.
     drop(uploader);
     drop(cell);
-    Crashed { dir, epochs, durable, acknowledged, first, cut: cut.cut(), collected }
+    Crashed {
+        dir,
+        epochs,
+        durable,
+        acknowledged,
+        first,
+        cut: progress.cut,
+        collected: progress.deleted,
+    }
 }
 
 /// Opens the cell `crashed` left on `host`, as holder `holder`, and checks it holds a prefix of

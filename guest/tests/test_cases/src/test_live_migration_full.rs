@@ -29,7 +29,7 @@
 //!    - Cold-boots a VM with `initrd_path`, ephemeral `ServeMemory` (`Mappings`), `T2A` on x86_64,
 //!      and virtual `mem_size_mib` (`12..=32 GiB`) strictly exceeding both the host's physical RAM
 //!      on `<=28 GiB` hosts (`ubu2`, GitHub runners, `ubu1`) and the combined per-side cgroup RAM
-//!      cap (`4 GiB` VMM with swap disabled + `3 GiB` daemon = `7 GiB`) on larger hosts,
+//!      cap (no-swap VMM plus daemon, including KASAN shadow) on larger hosts,
 //!      live-promotes memory, migrates via `PUT /snapshot/create(Full, for_migration: true)` ->
 //!      `ForkCell(v, ephemeral=true)` -> `ServeMemory` -> `PUT /snapshot/load`, and verifies all
 //!      resident guest memory survives intact.
@@ -67,7 +67,8 @@ mod host {
         PlaceCellRequest, PrepareEphemeralPromotionRequest, PromoteEphemeralCellRequest,
         SyncCellRequest,
     };
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufRead, BufReader, ErrorKind, Write};
+    use std::net::{SocketAddr, UdpSocket};
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
     use std::time::Duration;
@@ -220,7 +221,15 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
 
     impl UdpEchoServer {
         fn start() -> anyhow::Result<Self> {
-            let sock = std::net::UdpSocket::bind("0.0.0.0:0").context("binding host UDP echo")?;
+            Self::start_with(UdpSocket::recv_from)
+        }
+
+        fn start_with(
+            mut receive: impl FnMut(&UdpSocket, &mut [u8]) -> std::io::Result<(usize, SocketAddr)>
+            + Send
+            + 'static,
+        ) -> anyhow::Result<Self> {
+            let sock = UdpSocket::bind("0.0.0.0:0").context("binding host UDP echo")?;
             sock.set_read_timeout(Some(Duration::from_millis(100)))?;
             let port = sock.local_addr()?.port();
             let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -232,19 +241,27 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             let thread = std::thread::spawn(move || {
                 let mut buf = [0u8; 512];
                 while !thread_stop.load(std::sync::atomic::Ordering::Acquire) {
-                    match sock.recv_from(&mut buf) {
+                    match receive(&sock, &mut buf) {
                         Ok((n, peer)) => {
                             let msg = String::from_utf8_lossy(&buf[..n]).into_owned();
                             thread_seen.lock().unwrap().insert(msg.clone());
                             let reply = format!("echo:{msg}");
-                            let _ = sock.send_to(reply.as_bytes(), peer);
+                            if let Err(e) = sock.send_to(reply.as_bytes(), peer) {
+                                // The guest retransmits until its deadline.
+                                eprintln!("host UDP echo to {peer} failed: {e}");
+                            }
                         }
-                        Err(e)
-                            if matches!(
-                                e.kind(),
-                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                            ) => {}
-                        Err(_) => break,
+                        // A signal can interrupt a timed receive at cutover (board 18045).
+                        // Keep the same port alive for the next VM.
+                        Err(e) => match e.kind() {
+                            ErrorKind::Interrupted
+                            | ErrorKind::WouldBlock
+                            | ErrorKind::TimedOut => continue,
+                            _ => {
+                                eprintln!("host UDP echo receive failed: {e}");
+                                break;
+                            }
+                        },
                     }
                 }
             });
@@ -795,13 +812,15 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
 
     /// Simulated host RAM limit for each `cladefsd` daemon in `live-migration-oversized-ram`.
     const OVERSIZED_DAEMON_HOST_MEMORY: u64 = 3 << 30;
-    /// Cgroup RAM cap (with swap disabled) for each Firecracker VMM process in
-    /// `live-migration-oversized-ram`, so even on hosts with >=32 GiB physical RAM the combined
-    /// destination VMM (`4 GiB`) + daemon (`3 GiB`) budget (`7 GiB`) is strictly smaller than the
-    /// `12..=32 GiB` guest virtual RAM (review 880 #5127).
-    const OVERSIZED_VMM_CGROUP_MAX: u64 = 4 << 30;
-    /// Minimum virtual guest RAM (`12 GiB`), strictly exceeding `OVERSIZED_DAEMON_HOST_MEMORY +
-    /// OVERSIZED_VMM_CGROUP_MAX` (`7 GiB`) even on tiny hosts.
+    /// Generic KASAN populates one shadow byte per eight bytes of guest RAM during boot.
+    /// At 32 GiB the shadow alone consumes the entire 4 GiB no-swap VMM budget (board 18051).
+    /// Charge it to both VMMs while keeping the same budget for everything else.
+    fn oversized_vmm_max(guest_mib: u32, kasan: bool) -> u64 {
+        let shadow = if kasan { u64::from(guest_mib) * MIB / 8 } else { 0 };
+        (4 << 30) + shadow
+    }
+
+    /// Even at 12 GiB, the guest exceeds the combined VMM and daemon caps (8.5 GiB with KASAN).
     const MIN_OVERSIZED_MIB: u64 = 12 * 1024;
     /// Maximum virtual guest RAM (`32 GiB`): strictly exceeds physical host RAM on 8–28 GiB
     /// hosts/runners (`ubu2`, GitHub `ubuntu-24.04`, `ubu1`) while avoiding >4 GiB of Linux
@@ -811,7 +830,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
 
     fn oversized_ram_mib_for(physical_mib: u64, cgroup_enforced: bool) -> anyhow::Result<u32> {
         let rounded = ((physical_mib + 4096).div_ceil(1024)) * 1024;
-        // Only cap at 32 GiB when the OS cgroup limits (4 GiB VMM no-swap + 3 GiB daemon) are
+        // Only cap at 32 GiB when the OS cgroup limits (VMM and daemon) are
         // actively enforced; on platforms without cgroups (e.g. macOS), keep virtual RAM strictly
         // larger than host physical RAM so the oversized condition is always exercised
         // (review 884 #5197).
@@ -831,10 +850,16 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             let physical_mib = crate::common::host_memory()? / MIB;
             let cgroup_enforced = cfg!(target_os = "linux");
             let oversized_mib = oversized_ram_mib_for(physical_mib, cgroup_enforced)?;
+            let kasan = std::env::var("CLADEFS_GUEST_KERNEL_BUILD").as_deref() == Ok("kasan");
+            let vmm_max = oversized_vmm_max(oversized_mib, kasan);
             if cgroup_enforced {
+                ensure!(
+                    u64::from(oversized_mib) * MIB > vmm_max + OVERSIZED_DAEMON_HOST_MEMORY,
+                    "guest RAM must exceed the combined VMM and daemon memory limits"
+                );
                 eprintln!(
                     "live-migration-oversized-ram: host physical={physical_mib} MiB, guest virtual={oversized_mib} MiB, vmm_cgroup={} MiB, daemon_host={} MiB",
-                    OVERSIZED_VMM_CGROUP_MAX / MIB,
+                    vmm_max / MIB,
                     OVERSIZED_DAEMON_HOST_MEMORY / MIB,
                 );
             } else {
@@ -881,7 +906,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             let listen_src = listen(&uds_src, OVERSIZED_PORT)?;
             let mut vm_src = Vm::new(2, oversized_mib)?;
             vm_src.memory_backend_ephemeral(&socks[0]);
-            vm_src.cgroup_memory_max(OVERSIZED_VMM_CGROUP_MAX);
+            vm_src.cgroup_memory_max(vmm_max);
             vm_src.guest_kernel()?;
             vm_src.initrd_root();
             if host_is_amd() {
@@ -929,7 +954,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                 &Vm::api_socket("lmovr-dst"),
                 None,
                 &[],
-                Some(OVERSIZED_VMM_CGROUP_MAX),
+                Some(vmm_max),
             )?;
             fc_dst.memory = Some(mem_dst);
             fc_dst.request(
@@ -998,9 +1023,41 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
         use super::*;
 
         #[test]
+        fn udp_echo_survives_an_interrupted_receive_between_hops() -> anyhow::Result<()> {
+            let mut interrupt = false;
+            let echo = UdpEchoServer::start_with(move |sock, buf| {
+                if std::mem::take(&mut interrupt) {
+                    return Err(ErrorKind::Interrupted.into());
+                }
+                let packet = sock.recv_from(buf)?;
+                interrupt = true;
+                Ok(packet)
+            })?;
+            for probe in ["ping-hop0", "ping-hop1", "ping-hop2"] {
+                let guest = UdpSocket::bind("127.0.0.1:0")?;
+                guest.set_read_timeout(Some(Duration::from_secs(2)))?;
+                guest.connect(("127.0.0.1", echo.port))?;
+                guest.send(probe.as_bytes())?;
+                let mut reply = [0; 64];
+                let n = guest.recv(&mut reply).with_context(|| format!("waiting for {probe}"))?;
+                assert_eq!(&reply[..n], format!("echo:{probe}").as_bytes());
+                assert!(echo.saw(probe));
+            }
+            Ok(())
+        }
+
+        #[test]
         fn oversized_ram_mib_exceeds_small_hosts_and_caps_huge_hosts() {
-            let combined_cgroup_mib =
-                (OVERSIZED_DAEMON_HOST_MEMORY + OVERSIZED_VMM_CGROUP_MAX) / MIB;
+            // Every size Linux can choose must leave the ordinary VMM budget after KASAN
+            // populates its shadow, yet still force migration beyond each side's physical budget.
+            for gib in 4..=32 {
+                let guest = oversized_ram_mib_for(gib * 1024, true).unwrap();
+                let bytes = u64::from(guest) * MIB;
+                assert_eq!(oversized_vmm_max(guest, false), 4 << 30);
+                let limit = oversized_vmm_max(guest, true);
+                assert_eq!(limit - bytes / 8, 4 << 30);
+                assert!(bytes > limit + OVERSIZED_DAEMON_HOST_MEMORY);
+            }
             // Linux (cgroup-enforced): tiny host -> floored at 12 GiB (> 7 GiB combined cgroup).
             assert_eq!(oversized_ram_mib_for(4 * 1024, true).unwrap(), 12 * 1024);
             // 8 GiB host (e.g. ubu2) -> 12 GiB.
@@ -1011,9 +1068,11 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             assert_eq!(oversized_ram_mib_for(27 * 1024, true).unwrap(), 31 * 1024);
             assert_eq!(oversized_ram_mib_for(28 * 1024, true).unwrap(), 32 * 1024);
             // 253 GiB Linux host (vultr-ams-b0c0) -> capped at 32 GiB (> 7 GiB combined cgroup).
-            let huge = u64::from(oversized_ram_mib_for(253_224, true).unwrap());
+            let huge = oversized_ram_mib_for(253_224, true).unwrap();
             assert_eq!(huge, 32 * 1024);
-            assert!(huge > combined_cgroup_mib);
+            assert!(
+                u64::from(huge) * MIB > oversized_vmm_max(huge, false) + OVERSIZED_DAEMON_HOST_MEMORY
+            );
             // Non-Linux (e.g. 64 GiB macOS host, no OS cgroup cap) -> uncapped (68 GiB > 64 GiB).
             assert_eq!(oversized_ram_mib_for(64 * 1024, false).unwrap(), 68 * 1024);
         }

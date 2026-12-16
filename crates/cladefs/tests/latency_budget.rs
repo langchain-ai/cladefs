@@ -51,7 +51,7 @@ fn boot_within_budgets(level: Level) {
             (tempfile::tempdir().unwrap(), World::Real, at)
         }
         _ => {
-            let dir = common::daemon::budget_dir();
+            let dir = common::daemon::isolated_test_dir();
             let bucket = dir.path().join("bucket");
             std::fs::create_dir(&bucket).unwrap();
             (dir, World::Daemon, format!("file://{}", bucket.display()))

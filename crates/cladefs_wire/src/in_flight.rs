@@ -35,6 +35,12 @@ pub struct InFlight {
     governed: AtomicU64,
     /// The most it held, which the tests measure.
     peak: AtomicU64,
+    /// How many takes found no room at once and waited for it, which the tests measure: a
+    /// tenant another leaves room never waits (board 17162), however slow its host.
+    waited: AtomicU64,
+    /// How many takes wait for room now, which the tests measure: a tenant whose requests are each
+    /// held or waiting holds all it may (board 17875).
+    waiting: AtomicU64,
     /// What says it held less, or its budget grew.
     less: event_listener::Event,
     /// cladefs: its budget unless set.
@@ -58,6 +64,8 @@ impl InFlight {
             budget: AtomicU64::new(0),
             governed: AtomicU64::new(u64::MAX),
             peak: AtomicU64::new(0),
+            waited: AtomicU64::new(0),
+            waiting: AtomicU64::new(0),
             less: event_listener::Event::new(),
             default,
             within: None,
@@ -75,6 +83,8 @@ impl InFlight {
             budget: AtomicU64::new(0),
             governed: AtomicU64::new(u64::MAX),
             peak: AtomicU64::new(0),
+            waited: AtomicU64::new(0),
+            waiting: AtomicU64::new(0),
             less: event_listener::Event::new(),
             default,
             within: Some(Arc::clone(parent)),
@@ -103,6 +113,24 @@ impl InFlight {
     /// The most it held.
     pub fn peak(&self) -> u64 {
         self.peak.load(Ordering::Relaxed)
+    }
+
+    /// How many of its takes waited for room.
+    pub fn waited(&self) -> u64 {
+        self.waited.load(Ordering::Relaxed)
+    }
+
+    /// How many of its takes wait for room now: until they hold it, or are given up on.
+    pub fn waiting(&self) -> u64 {
+        self.waiting.load(Ordering::Relaxed)
+    }
+
+    /// Counts a take that found no room at once, waiting until the guard returned is dropped: when
+    /// it holds its bytes, or its future is (a connection ending while it waits).
+    fn wait(&self) -> Waiting<'_> {
+        self.waited.fetch_add(1, Ordering::Relaxed);
+        self.waiting.fetch_add(1, Ordering::Relaxed);
+        Waiting(&self.waiting)
     }
 
     /// Its budget: its own, or its default; no more than the governor allows, and for a member of
@@ -214,6 +242,10 @@ impl InFlight {
     /// reserved share.
     pub async fn take(&self, bytes: u64) {
         let Some(within) = &self.within else {
+            if self.try_take_root(bytes) {
+                return;
+            }
+            let _waiting = self.wait();
             loop {
                 if self.try_take_root(bytes) {
                     return;
@@ -225,6 +257,10 @@ impl InFlight {
                 less.await;
             }
         };
+        if self.try_take_within(within, bytes) {
+            return;
+        }
+        let _waiting = self.wait();
         loop {
             if self.try_take_within(within, bytes) {
                 return;
@@ -244,6 +280,15 @@ impl Drop for InFlight {
         if let Some(within) = &self.within {
             within.changed();
         }
+    }
+}
+
+/// A take waiting for room: [`InFlight::waiting`] counts it until it is dropped.
+struct Waiting<'a>(&'a AtomicU64);
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 

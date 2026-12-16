@@ -30,6 +30,7 @@ occurrence-told-by-a-store-and-a-load: a read-modify-write replaced by a store a
 answers-clear-asks-relaxed: equivalent (its Fate): mixed-orderings would ask its Relaxed for a reason, which docs/memory-ordering.md gives
 asks-read-relaxed: equivalent (its Fate): mixed-orderings would ask its Relaxed for a reason, which docs/memory-ordering.md gives
 copies-kept-for-ever: a condition forced true (whether a copy of another bucket's cell is kept): which copies a collector keeps is the mirrors' protocol (specs/buckets)
+copy-marks-reported: only the before and after contents of each region tell which objects count toward a copy’s deletion report (board 17642)
 dead-childs-copy-references-kept: a retiring taken out whole (a dead child's references in a mirror's bucket)
 holds-kept-with-copies-gone: a deletion taken out whole (the mirrors' holds of a copy deleted)
 mirrors-keep-their-pins: a release replaced by a drop: which pins a done mirror lets go is the protocol's (mirrorPins)

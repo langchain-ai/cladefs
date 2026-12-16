@@ -22,8 +22,9 @@ token = 1
 drain_secs = 60
 # Graceful drain mode on SIGTERM/SIGINT/SIGHUP:
 #   "bucket" (default) — wait for all open cells to finish uploading to object storage
-#   "wal"              — sync accepted commits to durable POSIX WAL, stop uploaders without waiting
-#                        on object storage, preserve Record::wal, release wal.lock, and exit fast
+#   "wal"              — sync accepted commits to durable POSIX WAL, stop Fsync::Wal cells'
+#                        uploaders without waiting on object storage, preserve Record::wal, release
+#                        wal.lock, and exit fast; Fsync::Ordered cells still upload first
 # drain_mode = "bucket"
 # Optional pager Tokio worker thread count (1..=32; default scales with CPU count).
 # pager_threads = 6

@@ -129,9 +129,13 @@ fn daemon_logging(
         command.args(["--config", config_path.to_str().unwrap()]).stderr(log).spawn().unwrap();
     let process = KillOnDrop(process);
     let deadline = Instant::now() + Duration::from_secs(30);
-    while std::os::unix::net::UnixStream::connect(&vms).is_err() {
-        assert!(Instant::now() < deadline, "the daemon never served");
-        std::thread::sleep(Duration::from_millis(20));
+    // The daemon binds the VM socket first. A queued VM connection says nothing
+    // about whether control is listening yet, especially on restart (board 17864).
+    for socket in [&vms, &control] {
+        while let Err(error) = std::os::unix::net::UnixStream::connect(socket) {
+            assert!(Instant::now() < deadline, "connecting to {}: {error}", socket.display());
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
     let control = Control::connect(&control).unwrap();
     Daemon { process, vms, control, ephemeral }

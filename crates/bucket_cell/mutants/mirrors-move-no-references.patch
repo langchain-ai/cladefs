@@ -4,12 +4,12 @@
 # Killer: sim::versions_mirrored_across_regions
 --- a/crates/bucket_cell/src/mirror.rs
 +++ b/crates/bucket_cell/src/mirror.rs
-@@ -342,7 +342,7 @@ pub async fn mirror(
+@@ -536,7 +536,7 @@
      };
-     // Its pin let go whatever the listing came to: the marker, and the references written here,
-     // stand, and a mirror begun again lists them again.
--    let referred = refer_here(bucket, own, number, parent, at).await;
-+    let referred: Result<(usize, usize), Error> = Ok((0, 0));
+     // Once marked, opens skip this mirror. Keep its pin on any move error so the
+     // collector resumes it when stale, just as after a crash (board 17986).
+-    let (referred, retired) = refer_here(bucket, own, number, parent, at).await?;
++    let (referred, retired) = (0, 0);
      failpoint!("mirror::referred");
      pin.release(own).await?;
-     let (referred, retired) = referred?;
+     Ok(Mirrored::Done { copied, referred, retired })

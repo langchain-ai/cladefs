@@ -2011,6 +2011,9 @@ struct Progress {
     cut: bool,
     /// The writer's taking of the cell's head, once it took it.
     taking: Option<Taking>,
+    /// The epoch of the cell's last commit the bucket held as its writer took it: uploaded, though
+    /// `head_acknowledged` comes to say so only once a lazy open's first state is counted.
+    in_bucket: u64,
     /// The cell's latest commits not uploaded, as the uploader saw them, and when it did: the
     /// first is when the oldest commit waiting was seen first (TASK-50.5).
     seen: VecDeque<(u64, SystemTime)>,
@@ -2061,6 +2064,11 @@ pub struct UploadStatus {
 }
 
 impl Progress {
+    /// The epoch the cell's commits are in the bucket through, as far as its uploader knows.
+    fn uploaded_through(&self) -> u64 {
+        self.head_acknowledged.max(self.in_bucket)
+    }
+
     /// Notes the cell's commits through `epoch` acknowledged in the bucket head, clearing their
     /// unuploaded age entries so `upload_oldest_pending_seconds` reflects only commits not yet
     /// acknowledged in the bucket (board 16616, board 16774).
@@ -2852,6 +2860,13 @@ impl<D: Dir> Uploader<D> {
         self.shared.waits_for_wal()
     }
 
+    /// Whether its host's `DrainMode::Wal` shutdown stops it without uploading
+    /// ([`Shared::wal_drains`], boards 17273, 17370): an `Fsync::Wal` cell's, never an
+    /// `Fsync::Ordered` cell's.
+    pub fn wal_drains(&self) -> bool {
+        self.shared.wal_drains()
+    }
+
     /// Returns the durable volume UUIDv7 currently recorded on this cell's bucket head, if any.
     pub fn wal_id(&self) -> Option<[u8; 16]> {
         self.shared
@@ -3186,6 +3201,38 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     /// (`Fsync::Wal`) instead of cold object storage upload.
     pub(crate) fn waits_for_wal(&self) -> bool {
         self.wal_active.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Whether its host's `DrainMode::Wal` shutdown stops this uploader at once, leaving what it
+    /// hasn't uploaded in its cell directory on the durable volume (board 17273): only a cell
+    /// whose commits wait for that volume ([`Shared::waits_for_wal`]) and are fenced
+    /// ([`Shared::wal_fenced`]), its head's `Record::wal` fencing another host's taking and its
+    /// restart here uploading them. An `Fsync::Ordered` cell's commits nothing fences, nor those
+    /// an `Fsync::Wal` cell committed with its head detached (a version's, a capacity's): it
+    /// uploads them first, as every cell does in a `DrainMode::Bucket` drain, or the drain fails
+    /// (board 17370). Never asked holding its progress, which it locks.
+    pub(crate) fn wal_drains(&self) -> bool {
+        self.waits_for_wal()
+            && self.host.as_ref().is_some_and(|host| host.wal_draining())
+            && self.wal_fenced()
+    }
+
+    /// Whether what its cell committed and didn't upload is fenced: its head names its durable
+    /// volume (`Record::wal`, as last attached, not attaching, detaching or unknown), or there is
+    /// nothing of it ([`Shared::all_uploaded`]). Never asked holding its progress.
+    fn wal_fenced(&self) -> bool {
+        let attached = self.volume_head.get().is_some_and(|head| head.attached_wal().is_some());
+        attached || self.all_uploaded()
+    }
+
+    /// Whether every commit its cell made is in the bucket, as far as it knows: none if its cell
+    /// isn't open, or its last commit can't be read. Never asked holding its progress, which it
+    /// locks.
+    fn all_uploaded(&self) -> bool {
+        self.cell.get().is_some_and(|cell| {
+            let uploaded = self.progress().uploaded_through();
+            cell.last_commit().is_ok_and(|last| last <= uploaded)
+        })
     }
 
     /// Durable volume UUIDv7 advertised to bucket `head::take` / `check_takeable_for` when a
@@ -3716,7 +3763,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             if failed {
                 return;
             }
-            let wal_drain = self.host.as_ref().is_some_and(|h| h.wal_draining());
+            let wal_drain = self.wal_drains();
             // cladefs: stopping relocates nothing more, which keeps a drain short (doc-27): what a
             // round under way committed, the write-ahead log keeps. Also stop unbounded local
             // framing retries so graceful shutdown cannot stall behind a full disk.
@@ -3724,9 +3771,10 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 self.abort_round();
                 self.cell().stop_framing_retries();
             }
-            // Cut short (TASK-216) or `DrainMode::Wal` shutdown (board 17273): stop immediately
-            // without waiting on object storage or detaching `Record::wal`, leaving un-uploaded
-            // commits durable directly in `cell_dir` on EBS/PVC for the next opening.
+            // Cut short (TASK-216) or an `Fsync::Wal` cell's `DrainMode::Wal` shutdown (board
+            // 17273, board 17370): stop immediately without waiting on object storage or
+            // detaching `Record::wal`, leaving un-uploaded commits durable directly in `cell_dir`
+            // on EBS/PVC for the next opening.
             if stop && (cut || wal_drain) {
                 drop(wal_detach_work);
                 if wal_drain && !cut && self.cell().flush_pending() {
@@ -4026,7 +4074,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 || (!stop && self.cell().local_punch_enabled())
                 || ((waiting_for_framing || (self.options.upload_closed && !more))
                     && gather_retry_wait.is_none());
-            let mut wal_drain_wait = wal_drain_rx.as_mut().filter(|rx| !*rx.borrow()).map(|rx| {
+            // Armed whatever the drain says now: `changed` is ready at once for a drain begun
+            // since it was last seen (as this turn gathered, say), and never again after.
+            let mut wal_drain_wait = wal_drain_rx.as_mut().map(|rx| {
                 Box::pin(async move {
                     // Sender lives as long as `local_cell::Host`; closed means host is gone.
                     let _ = rx.changed().await;
@@ -4441,9 +4491,24 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         } else {
             bucket_cell::buggify::probe("upload_fail_other");
         }
-        progress.failed = Some(err);
+        progress.failed = Some(err.clone());
         drop(progress);
         self.clear_pending_drops();
+        // An uploader failing in a `DrainMode::Wal` drain, stopping or not (a connection's going
+        // uploads before its cell closes), that leaves commits not uploaded and nothing fencing
+        // them ([`Shared::wal_drains`]: an `Fsync::Ordered` cell's, an unfenced `Fsync::Wal`
+        // cell's) fails the drain, which would otherwise find its uploaders gone and say it is
+        // clean (board 17370).
+        if let Some(host) = &self.host
+            && host.wal_draining()
+            && !self.wal_drains()
+            && !self.all_uploaded()
+        {
+            host.record_wal_drain_failure(format!(
+                "cell {}'s uploader stopped with commits not uploaded: {err}",
+                writer.cell()
+            ));
+        }
     }
 
     /// Opens the cell `recovering` recovered, as the bucket holds its cell (see the module's
@@ -5479,10 +5544,12 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         self.unborn.store(false, std::sync::atomic::Ordering::Release);
         // madsim supplies the virtual clock through clock_gettime and gettimeofday.
         let taking = Taking { token, epoch: writer.epoch(), taken: SystemTime::now() };
+        let recovered = writer.state().last_commit;
         let mut progress = self.progress();
         (progress.next_sequence, progress.taking) = (writer.chain().next_sequence(), Some(taking));
+        progress.in_bucket = recovered.map_or(0, epoch_of);
         drop(progress);
-        self.counted(writer, writer.state().last_commit);
+        self.counted(writer, recovered);
     }
 
     /// cladefs: `writer`'s lazy open's first state counted ([`Writer::settle`]), unless the
@@ -5510,16 +5577,18 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     }
 
     /// Writes `writer`'s clean-shutdown checkpoint, unless the uploader is cut short
-    /// ([`Uploader::cut_short`]) or enters `DrainMode::Wal` shutdown first (`Err(())` then), so a
-    /// slow checkpoint PUT never stalls a foreground VM waiting to reopen the cell or a fast WAL
-    /// shutdown.
+    /// ([`Uploader::cut_short`]) or its cell enters `DrainMode::Wal` shutdown first
+    /// ([`Shared::wal_drains`]; `Err(())` then), so a slow checkpoint PUT never stalls a
+    /// foreground VM waiting to reopen the cell or a fast WAL shutdown.
     async fn checkpoint_unless_cut(&self, writer: &Writer<B>) -> Result<(), ()> {
         let mut checkpointing = std::pin::pin!(writer.checkpoint());
         let mut wal_drain_rx = self.host.as_ref().map(|h| h.wal_drain_rx());
         loop {
             let mut woken = std::pin::pin!(self.wake.notified());
             woken.as_mut().enable();
-            if self.progress().cut || self.host.as_ref().is_some_and(|h| h.wal_draining()) {
+            // Its progress let go before `wal_drains`, which locks it.
+            let cut = self.progress().cut;
+            if cut || self.wal_drains() {
                 return Err(());
             }
             let drain_changed = async {

@@ -217,7 +217,7 @@ jobs:
           read -r secs test_timeout <<< "$sizes"
           echo "fuzz seed: $SEED; corpus: $restored inputs; $targets targets on $cpus CPUs: ${secs}s a harness"
           status=0
-          bazel test --keep_going --config="$CONFIG" --test_output=all --test_arg=--nocapture \
+          bazel test --keep_going --config="$CONFIG" --test_output=all \
             --nocache_test_results --test_timeout="$test_timeout" \
             --sandbox_writable_path="$PWD/hunt" --sandbox_writable_path="$PWD/fuzz-corpus" \
             --test_env="CLADEFS_FUZZ_SECS=$secs" \
@@ -229,7 +229,8 @@ jobs:
           {
             echo "### Coverage-guided fuzzing, //:$SUITE (seed=$SEED, ${secs}s a harness, $targets targets on $cpus CPUs)"
             echo '```'
-            grep -E '^fuzz\[' hunt/fuzz.log || true
+            # With --nocapture, libtest can start the line with "test NAME ... " (board 17994).
+            sed -nE 's/^.*(fuzz\[[^]]+\]: mode=.*)$/\1/p' hunt/fuzz.log
             cat hunt/fuzz-digest.txt
             echo "corpus: $restored inputs restored, $(find fuzz-corpus -type f | wc -l) after"
             echo '```'

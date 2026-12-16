@@ -610,10 +610,10 @@ fn commit_failure_preserves_errno_and_allows_reopening_an_uncertain_root() {
 
     // The synchronous disk path must preserve the error across the copy worker.
     let (socket, _peer) = UnixStream::pair().unwrap();
-    let peer = Peer::of(&socket).unwrap();
+    let guest = ProcessMemory::of(&Peer::of(&socket).unwrap()).unwrap();
     blocks.write(0, &[3; 4096]).unwrap();
     fail.store(true, Ordering::Relaxed);
-    let error = commit_runs(&peer, &mut vec![], &blocks, 0, &[], &[], 0).err().unwrap();
+    let error = commit_runs(&guest, &mut vec![], &blocks, 0, &[], &[], 0).err().unwrap();
     let metrics = disk_metrics::Diagnostics::default();
     let message = monitor(&metrics).failed(1, error);
     let mut text = String::new();

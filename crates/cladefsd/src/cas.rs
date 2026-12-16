@@ -3736,12 +3736,9 @@ impl Cas {
                     continue;
                 }
             }
-            let written =
-                self.store.pack_of(std::slice::from_ref(&record), reservation.total()).await;
+            let written = self.store.pack_of(std::slice::from_ref(&record), reservation).await;
             match written {
                 Ok(pack) => {
-                    // Commit the reservation. Its byte count is already accounted for.
-                    let _ = reservation.commit();
                     self.learn_pack(&pack);
                     self.uploads.sealed(pack);
                     self.counts.puts.fetch_add(1, Ordering::Relaxed);
@@ -3750,7 +3747,6 @@ impl Cas {
                     told.push((digest.sha, peer::location(&digest, None, inline)));
                 }
                 Err(err) => {
-                    drop(reservation);
                     log::error!("cladefsd: CAS: keeping {}: {err}", format::hex(&digest.sha));
                     answers[at] = Err(Status::unavailable(format!(
                         "keeping the blob on the host's disk: {err}"

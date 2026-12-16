@@ -417,18 +417,19 @@ fn a_disk_failing_for_a_while_fails_eio_and_works_again() {
 }
 
 impl Rig {
-    fn disk(&self) -> Disk {
-        let mut disk = Disk::new(self.dir.path(), 64 << 20);
+    fn disk(&self) -> (tempfile::TempDir, Disk) {
+        let dir = super::isolated_test_dir();
+        let mut disk = Disk::new(dir.path(), 64 << 20);
         disk.write(0, 1);
         disk.uploaded().unwrap();
-        disk
+        (dir, disk)
     }
 
     /// Board 17396. Keep the VM and its attachment alive across the fault. Distinct
     /// slots ensure a later successful write cannot repair an earlier lost one.
     fn disk_window(rule: Rule, error: Option<Errno>) {
         let rig = Self::new(&[&rule], fault_injection::seed());
-        let mut disk = rig.disk();
+        let (_dir, mut disk) = rig.disk();
         // Five slots exceed the 32 MiB queue. The worker has to stage a prefix
         // before it can take the last chunk, even when it coalesces aggressively.
         for slot in 1..7 {
@@ -512,7 +513,7 @@ fn f_disk_uploads_again_once_its_bucket_is_reached_again() {
     let injector = Injector::install([&Rule::no_space()], fault_injection::seed());
     injector.exempt();
     let rig = Rig::start(injector);
-    let mut disk = rig.disk();
+    let (_dir, mut disk) = rig.disk();
     for (round, (mode, lasts)) in BUCKET_WINDOWS.into_iter().enumerate() {
         let slot = round + 1;
         eprintln!("round {round}: the F_DISK's bucket {mode:?} for {lasts:?}");

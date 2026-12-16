@@ -1239,7 +1239,7 @@ struct DurabilityLedger {
     /// newer epoch with an older snapshot.
     committed_epoch: Vec<u64>,
     /// Discards issued on the live window whose persistence is pending the next commit.
-    pending_discards: Vec<(Range<u64>, u64)>,
+    pending_discards: std::collections::BTreeMap<usize, u64>,
     /// Last acknowledged committed logical disk size.
     committed_size: u64,
 }
@@ -1279,7 +1279,7 @@ impl ShadowDisk {
         let ledger = Mutex::new(DurabilityLedger {
             committed: vec![0u8; WINDOW_LEN as usize],
             committed_epoch: vec![0u64; max_pages],
-            pending_discards: Vec::new(),
+            pending_discards: Default::default(),
             committed_size: initial_size,
         });
         Self {
@@ -1449,14 +1449,10 @@ impl ShadowDisk {
         // Commit acknowledged: update durability ledger and clear dirty flags for unchanged pages.
         let mut ledger = self.ledger.lock().unwrap();
         let pending_discards = std::mem::take(&mut ledger.pending_discards);
-        for (range, disc_epoch) in pending_discards {
-            let sp = (range.start / self.ps) as usize;
-            let ep = (range.end / self.ps) as usize;
-            for p in sp..ep {
-                if disc_epoch >= ledger.committed_epoch[p] {
-                    ledger.committed[p * ps_usize..(p + 1) * ps_usize].fill(0);
-                    ledger.committed_epoch[p] = disc_epoch;
-                }
+        for (p, disc_epoch) in pending_discards {
+            if disc_epoch >= ledger.committed_epoch[p] {
+                ledger.committed[p * ps_usize..(p + 1) * ps_usize].fill(0);
+                ledger.committed_epoch[p] = disc_epoch;
             }
         }
         for (p, epoch, bytes) in snap {
@@ -1518,13 +1514,14 @@ impl ShadowDisk {
         for guard in &mut guards {
             guard.fill(0);
         }
-        let mut max_epoch = 0u64;
+        // Each page has its own clock. Taking a range maximum would
+        // suppress later writes on its less frequently written pages.
+        let mut ledger = self.ledger.lock().unwrap();
         for p in pages {
             let ep = self.write_epoch[p].fetch_add(1, Ordering::Relaxed) + 1;
-            max_epoch = max_epoch.max(ep);
+            ledger.pending_discards.insert(p, ep);
             self.dirty_pages[p].store(false, Ordering::Release);
         }
-        self.ledger.lock().unwrap().pending_discards.push((at..at + len, max_epoch));
         Ok(())
     }
 
@@ -2070,102 +2067,165 @@ fn run_concurrent_phase(
 // Test 1a/1b/1c: Per-Budget Reclaim + Stage + Discard + Resize + Cold-Restore
 // ============================================================================
 
+#[derive(Clone, Copy)]
+enum FinalCommit {
+    Uploaded,
+    Ordered,
+    DirtyRuns,
+}
+
 fn run_reclaim_budget_and_cold_restore(
     test_name: &str,
     budget: u64,
     phase: usize,
-    ordered_then_sync: bool,
+    final_commit: FinalCommit,
 ) {
+    let seed = env_u64("CLADEFS_FDISK_FUZZ_SEED", 0x5eed_f015_1738_6001);
+    let num_seeds = env_u64("CLADEFS_FDISK_FUZZ_SEEDS", 1);
+    assert!(num_seeds > 0, "expected at least one F_DISK seed");
+    if num_seeds > 1 {
+        // The listeners own their daemons for the life of the process, and the in-memory
+        // bucket keeps every seed's objects (board 17958). Run one cold-restore pair at a
+        // time in a fresh process. Draining before restore could hide a missing upload.
+        let binary = std::env::current_exe().unwrap();
+        for s in 0..num_seeds {
+            let case = seed.wrapping_add(s.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            let output = std::process::Command::new(&binary)
+                .args(["--exact", test_name, "--nocapture"])
+                .env("CLADEFS_FDISK_FUZZ_SEED", case.to_string())
+                .env("CLADEFS_FDISK_FUZZ_SEEDS", "1")
+                .output()
+                .unwrap();
+            let log = String::from_utf8_lossy(&output.stderr);
+            // libtest exits successfully even if --exact matched no tests.
+            let passed = format!("{test_name} PASSED (budget={budget}, seed={case:#x})");
+            assert!(
+                output.status.success() && log.contains(&passed),
+                "{test_name} seed={case:#x} ended with {}\n{}\n{log}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+            );
+            eprint!("{log}");
+        }
+        return;
+    }
+
     cladefs::userfaultfd_accessible().expect("/dev/userfaultfd must be accessible on Linux");
     let _bucket = BucketEnv::start();
-    let base_seed = env_u64("CLADEFS_FDISK_FUZZ_SEED", 0x5eed_f015_1738_6001);
-    let num_seeds = env_u64("CLADEFS_FDISK_FUZZ_SEEDS", 1);
     let ops_per_worker = env_u64("CLADEFS_FDISK_FUZZ_OPS", 45) as usize;
     let workers = env_u64("CLADEFS_FDISK_FUZZ_WORKERS", 4).clamp(2, 8) as usize;
 
     let root = tempfile::tempdir().unwrap();
     let stats = Arc::new(FuzzStats::default());
-    let mut take_token = 1u64;
 
-    for s in 0..num_seeds {
-        let seed = base_seed.wrapping_add(s.wrapping_mul(0x9e37_79b9_7f4a_7c15));
-        let shadow = Arc::new(ShadowDisk::new(INITIAL_DISK_SIZE));
+    let shadow = Arc::new(ShadowDisk::new(INITIAL_DISK_SIZE));
 
-        let daemon = TestDaemon::start_cold(root.path(), &format!("d-s{s}-p{phase}-0"));
-        let disk_cell =
-            daemon.create_cell(0, INITIAL_DISK_SIZE, CellKind::Disk, Some(take_token));
-        take_token += 1;
+    let daemon = TestDaemon::start_cold(root.path(), &format!("d-p{phase}-0"));
+    let disk_cell =
+        daemon.create_cell(0, INITIAL_DISK_SIZE, CellKind::Disk, Some(1));
 
-        let session_dir = root.path().join(format!("sess-s{s}-p{phase}"));
-        std::fs::create_dir_all(&session_dir).unwrap();
-        let session = AttachedSession::attach(&daemon, disk_cell, budget, &session_dir, None);
-        assert_eq!(session.attached_size, INITIAL_DISK_SIZE);
+    let session_dir = root.path().join(format!("sess-p{phase}"));
+    std::fs::create_dir_all(&session_dir).unwrap();
+    let session = AttachedSession::attach(&daemon, disk_cell, budget, &session_dir, None);
+    assert_eq!(session.attached_size, INITIAL_DISK_SIZE);
 
-        run_concurrent_phase(
-            seed,
-            phase,
-            ops_per_worker,
-            workers,
-            &shadow,
-            &session,
-            &daemon,
-            disk_cell,
-            &stats,
-            None,
-            true,
-        );
+    run_concurrent_phase(
+        seed,
+        phase,
+        ops_per_worker,
+        workers,
+        &shadow,
+        &session,
+        &daemon,
+        disk_cell,
+        &stats,
+        None,
+        true,
+    );
 
-        // Commit dirty state before cold-restore: test both `Durable` (`COMMIT_UPLOADED` without
-        // `SyncCell`, proving `COMMIT_UPLOADED` itself persisted everything to S3) and `Ordered` +
-        // `SyncCell` (proving `Ordered` commits flush cleanly to S3).
-        if ordered_then_sync {
+    // Commit dirty state before cold-restore: test both `Durable` (`COMMIT_UPLOADED` without
+    // `SyncCell`, proving `COMMIT_UPLOADED` itself persisted everything to S3) and `Ordered` +
+    // `SyncCell` (proving `Ordered` commits flush cleanly to S3).
+    if matches!(final_commit, FinalCommit::DirtyRuns) {
+        // Leave no opportunity for a full scan to repair a missed dirty run.
+        // First submit only still-dirty pages, never replaying earlier acks.
+        let mut rng = Rng::new(seed);
+        loop {
+            let runs = shadow.collect_dirty_runs(&mut rng, 1 << 20, false);
+            if runs.is_empty() {
+                break;
+            }
             shadow
-                .commit_full(|| session.stream.lock().unwrap().commit_full(false))
-                .expect("final Ordered full commit failed");
+                .commit_runs(&runs, |r| session.stream.lock().unwrap().commit_dirty(r))
+                .expect("final stream runs failed");
+        }
+        // Exercise different page clocks across one discard. The last
+        // write must survive on the VQ acknowledgement alone (board 17765).
+        let ps = shadow.ps;
+        let base = session.peer.pmem_base();
+        let (hot, cold) = if shadow.write_epoch[0].load(Ordering::Relaxed)
+            >= shadow.write_epoch[1].load(Ordering::Relaxed)
+        {
+            (0, ps)
         } else {
-            shadow
-                .commit_full(|| session.stream.lock().unwrap().commit_full(true))
-                .expect("final Durable full commit failed");
-        }
-
-        let maps_count = session.peer.maps_applied.load(Ordering::Relaxed);
-        assert!(
-            maps_count > 0,
-            "expected real ToVmm::Map mremap/mmap activity (got {maps_count})"
-        );
-        session.detach_and_verify(&daemon, disk_cell);
-        if ordered_then_sync {
-            daemon.sync_cell(disk_cell).expect("SyncCell after Ordered commit failed");
-        }
-
-        // Cold-restore onto a brand-new daemon (empty local disk + empty ExtentCache) and verify
-        // every committed byte survived.
-        drop(daemon);
-        let cold = TestDaemon::start_cold(root.path(), &format!("d-s{s}-p{phase}-cold"));
-        let taken = cold.create_cell(
-            disk_cell.id,
-            shadow.size(),
-            CellKind::Disk,
-            Some(take_token),
-        );
-        take_token += 1;
-        assert_eq!(taken, disk_cell);
-
-        let final_dir = root.path().join(format!("sess-s{s}-p{phase}-cold"));
-        std::fs::create_dir_all(&final_dir).unwrap();
-        let final_session = AttachedSession::attach(&cold, disk_cell, budget, &final_dir, None);
-        shadow.verify_cold_restored(
-            final_session.peer.pmem_base(),
-            final_session.attached_size,
-            &format!("seed={seed:#x} phase={phase} budget={budget} cold-restore"),
-        );
-        final_session.detach_and_verify(&cold, disk_cell);
-        drop(cold);
+            (ps, 0)
+        };
+        shadow.write_live(base, hot, &[1]);
+        shadow.write_live(base, hot, &[2]);
+        shadow.discard(0, 2 * ps, |a, l| session.stream.lock().unwrap().discard(a, l)).unwrap();
+        shadow.write_live(base, cold, &[0xa5]);
+        let run = cold..cold + ps;
+        shadow
+            .commit_runs(std::slice::from_ref(&run), |r| {
+                session.vq.lock().unwrap().commit_dirty(r, 2)
+            })
+            .expect("final VQ run failed");
+    } else if matches!(final_commit, FinalCommit::Ordered) {
+        shadow
+            .commit_full(|| session.stream.lock().unwrap().commit_full(false))
+            .expect("final Ordered full commit failed");
+    } else {
+        shadow
+            .commit_full(|| session.stream.lock().unwrap().commit_full(true))
+            .expect("final Durable full commit failed");
     }
+
+    let maps_count = session.peer.maps_applied.load(Ordering::Relaxed);
+    assert!(
+        maps_count > 0,
+        "expected real ToVmm::Map mremap/mmap activity (got {maps_count})"
+    );
+    session.detach_and_verify(&daemon, disk_cell);
+    if !matches!(final_commit, FinalCommit::Uploaded) {
+        daemon.sync_cell(disk_cell).expect("SyncCell after Ordered commit failed");
+    }
+
+    // Cold-restore onto a brand-new daemon (empty local disk + empty ExtentCache) and verify
+    // every committed byte survived.
+    drop(daemon);
+    let cold = TestDaemon::start_cold(root.path(), &format!("d-p{phase}-cold"));
+    let taken = cold.create_cell(
+        disk_cell.id,
+        shadow.size(),
+        CellKind::Disk,
+        Some(2),
+    );
+    assert_eq!(taken, disk_cell);
+
+    let final_dir = root.path().join(format!("sess-p{phase}-cold"));
+    std::fs::create_dir_all(&final_dir).unwrap();
+    let final_session = AttachedSession::attach(&cold, disk_cell, budget, &final_dir, None);
+    shadow.verify_cold_restored(
+        final_session.peer.pmem_base(),
+        final_session.attached_size,
+        &format!("seed={seed:#x} phase={phase} budget={budget} cold-restore"),
+    );
+    final_session.detach_and_verify(&cold, disk_cell);
+    drop(cold);
 
     assert_eq!(open_maps_refused(), 0, "ORACLE 2 VIOLATION: open_maps_refused > 0");
     eprintln!(
-        "{test_name} PASSED (budget={budget}, seeds={num_seeds}, base_seed={base_seed:#x}): \
+        "{test_name} PASSED (budget={budget}, seed={seed:#x}): \
          writes={} reads={} lookahead={} vq_small={} vq_large={} stream_ord={} stream_dur={} \
          full_scan={} discards={} resizes={}",
         stats.writes.load(Ordering::Relaxed),
@@ -2182,12 +2242,22 @@ fn run_reclaim_budget_and_cold_restore(
 }
 
 #[test]
+fn fdisk_shadow_fuzz_dirty_runs_and_cold_restore() {
+    run_reclaim_budget_and_cold_restore(
+        "fdisk_shadow_fuzz_dirty_runs_and_cold_restore",
+        1 << 20,
+        3,
+        FinalCommit::DirtyRuns,
+    );
+}
+
+#[test]
 fn fdisk_shadow_fuzz_reclaim_budget_0_and_cold_restore() {
     run_reclaim_budget_and_cold_restore(
         "fdisk_shadow_fuzz_reclaim_budget_0_and_cold_restore",
         0,
         0,
-        false,
+        FinalCommit::Uploaded,
     );
 }
 
@@ -2197,7 +2267,7 @@ fn fdisk_shadow_fuzz_reclaim_budget_1mib_and_cold_restore() {
         "fdisk_shadow_fuzz_reclaim_budget_1mib_and_cold_restore",
         1 << 20,
         1,
-        true,
+        FinalCommit::Ordered,
     );
 }
 
@@ -2207,7 +2277,7 @@ fn fdisk_shadow_fuzz_reclaim_budget_4mib_and_cold_restore() {
         "fdisk_shadow_fuzz_reclaim_budget_4mib_and_cold_restore",
         4 << 20,
         2,
-        false,
+        FinalCommit::Uploaded,
     );
 }
 

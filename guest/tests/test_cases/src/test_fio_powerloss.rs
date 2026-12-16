@@ -347,12 +347,11 @@ iodepth=4
     }
 
     fn sync_dir_and_files(dir: &str) {
-        if let Ok(entries) = fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                if let Ok(file) = fs::File::open(entry.path()) {
-                    let _ = file.sync_all();
-                }
-            }
+        for entry in fs::read_dir(dir).expect("list fio files") {
+            let path = entry.expect("read fio directory entry").path();
+            fs::File::open(&path)
+                .and_then(|file| file.sync_all())
+                .unwrap_or_else(|err| panic!("sync {}: {err}", path.display()));
         }
         fs::File::open(dir).expect("open dir to fsync").sync_all().expect("fsync dir");
     }
@@ -423,11 +422,14 @@ iodepth=4
             std::thread::sleep(Duration::from_millis(100));
         }
         if child.try_wait().expect("poll fio").is_none() {
-            // SAFETY: SIGTERM to the fio child process we spawned.
-            unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+            // fio handles SIGTERM by finishing its jobs and saving verification
+            // state. It must still report success, including end_fsync.
+            // SAFETY: the child is ours and has not been reaped.
+            let rc = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+            assert_eq!(rc, 0, "stopping fio: {}", std::io::Error::last_os_error());
         }
         let status = child.wait().expect("wait fio");
-        eprintln!("fio write phase stopped with status {status}");
+        assert!(status.success(), "fio write failed: {status}");
 
         // Ensure directory entries for newly created fio files are durable before SIGKILL.
         sync_dir_and_files(FIO_DIR);

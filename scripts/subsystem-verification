@@ -119,7 +119,8 @@ e2e //crates/cladefsd:cladefsd_test cladefsd/src/tests.rs named_reader_survives_
 e2e //crates/cladefsd:version_exports_test cladefsd/src/tests/guest_exports.rs tests::guest_exports::read_after_drop
   tests/guest_exports.rs
 hostile //crates/cladefsd:cladefsd_test cladefsd/src/tests/hostile.rs a_compromised_vm_process_harms_no_tenant_beside_it
-  memory_backend.rs memory_backend/handler.rs memory_backend/handler/cold.rs
+  memory_backend.rs memory_backend/guest_memory.rs memory_backend/handler.rs
+  memory_backend/handler/cold.rs
   memory_backend/handler/commit_queue.rs memory_backend/handler/commit_worker.rs
   memory_backend/handler/diff.rs memory_backend/handler/disk.rs memory_backend/handler/faults.rs
   memory_backend/handler/flush.rs memory_backend/handler/live.rs

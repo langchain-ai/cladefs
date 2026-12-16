@@ -155,6 +155,17 @@ async fn take_wal_cell(
     token: u64,
     force_drop_wal: bool,
 ) -> Result<(), tonic::Status> {
+    take_cell(host, cell, token, FsyncLevel::Wal, force_drop_wal).await
+}
+
+/// Takes `cell` on `host` with the fencing token `token`, at the fsync level `fsync`.
+async fn take_cell(
+    host: u8,
+    cell: u64,
+    token: u64,
+    fsync: FsyncLevel,
+    force_drop_wal: bool,
+) -> Result<(), tonic::Status> {
     let mut client = connect(host).await;
     let req = CreateCellRequest {
         tenant: 0,
@@ -162,7 +173,7 @@ async fn take_wal_cell(
         capacity: 64 << 20,
         kind: CellKind::Disk as i32,
         token: Some(token),
-        fsync: FsyncLevel::Wal as i32,
+        fsync: fsync as i32,
         force_drop_wal,
         ..CreateCellRequest::default()
     };
@@ -2709,6 +2720,174 @@ async fn wal_fast_shutdown_during_outage_and_immediate_foreground_adoption() {
         .await
         .unwrap();
     let _ = roots;
+}
+
+/// Board 17370: a `DrainMode::Wal` drain stops an `Fsync::Wal` cell's uploader at once, its head's
+/// `Record::wal` fencing what it leaves not uploaded, but has an `Fsync::Ordered` cell, whose head
+/// nothing fences, upload what it acknowledged before the drain is done. The bucket out as the
+/// drain begins and back during it: the drain succeeds, the `Fsync::Wal` cell's head keeps
+/// `Record::wal`, and another host taking the `Fsync::Ordered` cell reads every commit it
+/// acknowledged.
+#[madsim::test]
+async fn wal_drain_uploads_ordered_cells_before_it_is_done() {
+    wal_drain_of_mixed_cells(true).await;
+}
+
+/// Board 17370: as [`wal_drain_uploads_ordered_cells_before_it_is_done`], the bucket staying
+/// out: the drain fails, rather than report clean an `Fsync::Ordered` cell's acknowledged commits
+/// left on its host with nothing fencing them, and the `Fsync::Wal` cell is left at once all the
+/// same, its head keeping `Record::wal`.
+#[madsim::test]
+async fn wal_drain_fails_while_ordered_cells_cannot_upload() {
+    wal_drain_of_mixed_cells(false).await;
+}
+
+/// Creates a cell on `host` at the fsync level `fsync`, returning its ID.
+async fn create_cell_at(host: u8, fsync: FsyncLevel) -> u64 {
+    let req = CreateCellRequest {
+        tenant: 0,
+        cell: 0,
+        capacity: 64 << 20,
+        kind: CellKind::Disk as i32,
+        token: Some(1),
+        fsync: fsync as i32,
+        ..Default::default()
+    };
+    connect(host).await.create_cell(req).await.unwrap().into_inner().cell
+}
+
+/// Host 1 serves an `Fsync::Wal` cell and an `Fsync::Ordered` one, each committing during a bucket
+/// outage, and drains in `DrainMode::Wal` with the `Fsync::Ordered` cell's guest still connected;
+/// the bucket comes back during the drain if `heals`.
+async fn wal_drain_of_mixed_cells(heals: bool) {
+    use bucket_cell::faults::Odds;
+    let _latency = WalLatencyGuard::nvme();
+    let (bucket, faults) = world();
+    faults.set(Odds::NONE);
+    let kept = Kept::wal().with_drain_mode(cladefs_core::config::DrainMode::Wal);
+    let (nodes, _roots) = hosts_keeping(2, &bucket, kept);
+    let _ended = crate::Ended(nodes.iter().map(|node| node.id()).collect());
+    let handle = madsim::runtime::Handle::current();
+    let node = |at: usize| handle.get_node(nodes[at].id()).unwrap();
+    let mgr = manager();
+    let volume = mgr.spawn(async move { wait_for_wal_id(1).await }).await.unwrap();
+    let (wal_cell, ordered_cell) = mgr
+        .spawn(async move {
+            (create_cell_at(1, FsyncLevel::Wal).await, create_cell_at(1, FsyncLevel::Ordered).await)
+        })
+        .await
+        .unwrap();
+
+    // Each cell's first commits uploaded, the `Fsync::Wal` cell's head attached; then, the bucket
+    // out, each commits one more, acknowledged and not uploaded.
+    let wal_first = wal_block(91, 1, 4096);
+    let (wal_last, ordered_first, ordered_last) =
+        (wal_block(92, 0, 8192), wal_block(93, 1, 4096), wal_block(94, 2, 8192));
+    let (wal_seeded, wal_seeded_rx) = futures::channel::oneshot::channel::<()>();
+    let (ordered_seeded, ordered_seeded_rx) = futures::channel::oneshot::channel::<()>();
+    let (wal_out, wal_out_rx) = futures::channel::oneshot::channel::<()>();
+    let (ordered_out, ordered_out_rx) = futures::channel::oneshot::channel::<()>();
+    let (wal_done, wal_done_rx) = futures::channel::oneshot::channel::<()>();
+    let (ordered_done, ordered_done_rx) = futures::channel::oneshot::channel::<()>();
+    let wal_bucket = Arc::clone(&bucket);
+    let wal_writer = node(0).spawn({
+        let (first, last) = (wal_first.clone(), wal_last.clone());
+        async move {
+            let g = guest().await;
+            g.open_cell(cladefs::CellId { tenant: 0, id: wal_cell }).await.unwrap();
+            let seq =
+                ensure_head_wal_attached(&g, &wal_bucket, wal_cell, 91, 1, Some(&first)).await;
+            wal_seeded.send(()).unwrap();
+            wal_out_rx.await.unwrap();
+            g.write(cladefs::ExtentId { cell: wal_cell, sequence: seq }, 0, &last).await.unwrap();
+            g.commit(cladefs::Commit::Ordered).await.unwrap();
+            g.close();
+            wal_done.send(()).unwrap();
+        }
+    });
+    // The `Fsync::Ordered` cell's guest stays connected into the drain, which closes it: its
+    // connection's going, as the daemon drains, uploads its cell's last commits first.
+    let _ordered_guest = node(0).spawn({
+        let (first, last) = (ordered_first.clone(), ordered_last.clone());
+        async move {
+            let g = guest().await;
+            g.open_cell(cladefs::CellId { tenant: 0, id: ordered_cell }).await.unwrap();
+            g.write(cladefs::ExtentId { cell: ordered_cell, sequence: 1 }, 0, &first)
+                .await
+                .unwrap();
+            g.commit(cladefs::Commit::Uploaded).await.unwrap();
+            ordered_seeded.send(()).unwrap();
+            ordered_out_rx.await.unwrap();
+            g.write(cladefs::ExtentId { cell: ordered_cell, sequence: 2 }, 0, &last).await.unwrap();
+            g.commit(cladefs::Commit::Ordered).await.unwrap();
+            ordered_done.send(()).unwrap();
+            std::future::pending::<()>().await;
+        }
+    });
+    wal_seeded_rx.await.unwrap();
+    ordered_seeded_rx.await.unwrap();
+    faults.set(Odds { fail_before: 1.0, ..Odds::NONE });
+    wal_out.send(()).unwrap();
+    ordered_out.send(()).unwrap();
+    wal_done_rx.await.unwrap();
+    ordered_done_rx.await.unwrap();
+    wal_writer.await.unwrap();
+
+    let drain = node(0).spawn(async move {
+        let daemon = crate::daemon_on(madsim::plugin::node()).expect("host 1 daemon");
+        daemon.drain(Duration::from_secs(if heals { 30 } else { 5 })).await
+    });
+    madsim::time::sleep(Duration::from_secs(2)).await;
+    if heals {
+        faults.set(Odds::NONE);
+    }
+    let drained = drain.await.unwrap();
+    assert_eq!(
+        drained.is_ok(),
+        heals,
+        "a DrainMode::Wal drain is clean exactly when its Fsync::Ordered cell uploaded: {drained:?}"
+    );
+    kill_down(nodes[0].id()).await;
+    faults.set(Odds::NONE);
+
+    let head_of = |cell| {
+        let bucket = Arc::clone(&bucket);
+        async move {
+            let cell = bucket_cell::layout::CellId { tenant: 0, id: cell };
+            bucket_cell::head::get(&*bucket, cell).await.unwrap().unwrap()
+        }
+    };
+    assert!(
+        head_of(wal_cell).await.wal.is_some(),
+        "the Fsync::Wal cell's head keeps Record::wal over what its drain left not uploaded"
+    );
+    let expected = BTreeMap::from([(1, ordered_first), (2, ordered_last)]);
+    if !heals {
+        // The first drain timed out. Restart with the same directories before another host
+        // takes the cell. Check replay locally, then prove the retry reached the bucket by
+        // taking the cell on a host with no local copy.
+        node_local::start(nodes[0].id());
+        assert_eq!(mgr.spawn(async move { wait_for_wal_id(1).await }).await.unwrap(), volume);
+        verify_blocks(node(0), ordered_cell, expected.clone()).await.unwrap();
+        node(0)
+            .spawn(async move {
+                let daemon = crate::daemon_on(madsim::plugin::node()).expect("restarted daemon");
+                daemon.drain(Duration::from_secs(30)).await
+            })
+            .await
+            .unwrap()
+            .expect("drain after recovery must finish uploading");
+        kill_down(nodes[0].id()).await;
+    }
+    assert!(head_of(ordered_cell).await.wal.is_none(), "nothing fences an Fsync::Ordered cell");
+    mgr.spawn(async move {
+        wait_for_wal_id(2).await;
+        take_cell(2, ordered_cell, 10, FsyncLevel::Ordered, false).await
+    })
+    .await
+    .unwrap()
+    .expect("host 2 takes the Fsync::Ordered cell");
+    verify_blocks(node(1), ordered_cell, expected).await.unwrap();
 }
 
 /// Board 17273: Default `[daemon].drain_mode = "bucket"` waits for cold uploads and clears

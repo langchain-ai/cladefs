@@ -154,7 +154,11 @@ runs:
         echo "BAZELISK_HOME=$HOME/.cache/bazelisk" >> "$GITHUB_ENV"
         mkdir -p "$HOME/.cache/cladefs-bazel/repo"
         python3 "$GITHUB_ACTION_PATH/prune-disk-cache.py" --repo-cache "$HOME/.cache/cladefs-bazel/repo"
+        # A stale manifest makes every clean job splice again. Cargo metadata
+        # downloads its own crates even on a Bazel repository cache hit (board 18004).
+        # Regenerate locally with `bazel query @crates//:all` for workspace changes.
         cat >> "$HOME/.bazelrc" <<EOF
+        common --lockfile_mode=error
         common --repository_cache=$HOME/.cache/cladefs-bazel/repo
         common --repo_contents_cache=
         EOF

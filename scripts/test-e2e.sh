@@ -662,6 +662,10 @@ export CLADEFSD_ROOTS="$disk_dir"
 # cladefs: the daemon's binary, for cases that start daemons of their own.
 export CLADEFSD_BIN="$cladefsd_bin"
 
+# Share built image IDs across these sequential runners, removed with the sockets on exit.
+export CLADEFS_ROOTFS_IMAGES="$sockets/images"
+mkdir -m 700 "$CLADEFS_ROOTFS_IMAGES"
+
 status=0
 for test in "${tests[@]}"; do
     for (( repeat = 1; repeat <= repeats; repeat++ )); do
