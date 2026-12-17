@@ -411,6 +411,15 @@ firecracker_crate.annotation(
     override_target_lib = "@crates//:serde_json",
     repositories = ["firecracker_crates"],
 )
+# On amd64, clang targeting arm64 musl cannot find <asm/types.h> through
+# the host's multiarch search path. Scope the cross UAPI to this bindgen target.
+firecracker_crate.annotation(
+    crate = "userfaultfd-sys",
+    build_script_env = {
+        "BINDGEN_EXTRA_CLANG_ARGS_aarch64_unknown_linux_musl": "-I/usr/aarch64-linux-gnu/include",
+    },
+    repositories = ["firecracker_crates"],
+)
 use_repo(firecracker_crate, "firecracker_crates")
 
 # tlx TLA+ model checker crate universe (resolved from vendor/tlx/Cargo.lock without touching the submodule).

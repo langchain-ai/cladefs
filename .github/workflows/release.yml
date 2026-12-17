@@ -51,7 +51,7 @@ jobs:
           - goarch: arm64
             musl: aarch64-unknown-linux-musl
             bazel_config: musl-aarch64
-            extra_packages: qemu-user-static
+            extra_packages: qemu-user-static linux-libc-dev-arm64-cross
             elf_machine: AArch64
             smoke_runner: qemu-aarch64-static
     steps:
@@ -67,36 +67,9 @@ jobs:
         with:
           cache-key: release-${{ matrix.musl }}
       - name: Build static musl cladefsd, cladefsctl, machined, and firecracker
-        run: |
-          set -euo pipefail
-          source scripts/lib/musl.sh
-          mkdir -p release-out
-          cfg="${{ matrix.bazel_config }}"
-          bazel build --config="$cfg" //:release_bins //:vmm_bins
-          cladefsd_bin="$(bazel cquery --config="$cfg" --output=files //crates/cladefs:cladefsd 2>/dev/null | head -n 1)"
-          cladefsctl_bin="$(bazel cquery --config="$cfg" --output=files //crates/cladefs:cladefsctl 2>/dev/null | head -n 1)"
-          machined_bin="$(bazel cquery --config="$cfg" --output=files //crates/machined:machined 2>/dev/null | head -n 1)"
-          fc_bin="$(bazel cquery --config="$cfg" --output=files //vendor:firecracker 2>/dev/null | head -n 1)"
-          musl_verify_static --require-debug-line "$cladefsd_bin" "$cladefsctl_bin" "$machined_bin"
-          musl_verify_static "$fc_bin"
-          for bin in "$cladefsd_bin" "$cladefsctl_bin" "$machined_bin" "$fc_bin"; do
-            readelf -h "$bin" | grep "Machine:.*${{ matrix.elf_machine }}" > /dev/null || {
-              echo "unexpected ELF machine for $bin (expected ${{ matrix.elf_machine }})" >&2
-              readelf -h "$bin" >&2
-              exit 1
-            }
-          done
-          if [[ -n "${{ matrix.smoke_runner }}" ]]; then
-            "${{ matrix.smoke_runner }}" "$cladefsctl_bin" --version
-            "${{ matrix.smoke_runner }}" "$fc_bin" --version
-          else
-            "$cladefsctl_bin" --version
-            "$fc_bin" --version
-          fi
-          cp "$cladefsd_bin" "release-out/cladefsd-linux-${{ matrix.goarch }}"
-          cp "$cladefsctl_bin" "release-out/cladefsctl-linux-${{ matrix.goarch }}"
-          cp "$machined_bin" "release-out/machined-linux-${{ matrix.goarch }}"
-          cp "$fc_bin" "release-out/firecracker-linux-${{ matrix.goarch }}"
+        run: >-
+          bash scripts/release-musl.sh "${{ matrix.bazel_config }}"
+          "${{ matrix.elf_machine }}" "${{ matrix.smoke_runner }}" "${{ matrix.goarch }}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-binaries-${{ matrix.goarch }}

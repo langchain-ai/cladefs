@@ -501,12 +501,12 @@ jobs:
       - name: scripts/firecracker-series-check.sh
         run: scripts/firecracker-series-check.sh
 
-  # Static Linux musl release binaries (cladefsd, cladefsctl, cladefs-gc, machined) for both
+  # Static Linux musl release binaries (cladefsd, cladefsctl, cladefs-gc, machined, Firecracker) for both
   # x86-64 and arm64, built hermetically via Bazel (`--config=musl-*` + `toolchains_musl` + LLD)
   # with mimalloc so one binary per architecture runs across Ubuntu, Debian, and Fedora Asahi
   # (16 KiB pages) with zero glibc version coupling. Both targets cross-compile on ubuntu-24.04
   # (amd64) so CI never blocks on the single arm64 runner or maintains a separate arm64 Bazel
-  # repo cache; the arm64 binary is smoke-tested under qemu-aarch64-static.
+  # repo cache; arm64 cladefsctl and Firecracker are smoke-tested under qemu-aarch64-static.
   # Runs on full runs: push to main, workflow_dispatch, nightly (skipped on PRs to save ~21
   # runner-min/PR).
   musl-release:
@@ -526,7 +526,7 @@ jobs:
             smoke_runner: ""
           - target: aarch64-unknown-linux-musl
             bazel_config: musl-aarch64
-            packages: qemu-user-static
+            packages: qemu-user-static linux-libc-dev-arm64-cross
             elf_machine: AArch64
             smoke_runner: qemu-aarch64-static
     steps:
@@ -534,34 +534,14 @@ jobs:
         with:
           submodules: true
       - name: Install build and verification tools
-        if: matrix.packages != ''
         uses: ./.github/actions/apt-install
         with:
-          packages: ${{ matrix.packages }}
+          packages: clang libclang-dev binutils libseccomp-dev ${{ matrix.packages }}
       - name: Bazel
         uses: ./.github/actions/bazel
         with:
           cache-key: musl-release-${{ matrix.target }}
       - name: Build and verify static musl binaries
-        run: |
-          source scripts/lib/musl.sh
-          bazel build --config="${{ matrix.bazel_config }}" //:release_bins
-          bins=()
-          for target in //crates/cladefs:cladefsd //crates/cladefs:cladefsctl //crates/bucket_cell:cladefs-gc //crates/machined:machined; do
-            bin="$(bazel cquery --config="${{ matrix.bazel_config }}" --output=files "$target" 2>/dev/null | head -n 1)"
-            [[ -x $bin ]] || { echo "missing binary for $target ($bin)" >&2; exit 1; }
-            bins+=("$bin")
-          done
-          musl_verify_static --require-debug-line "${bins[@]}"
-          for bin in "${bins[@]}"; do
-            readelf -h "$bin" | grep "Machine:.*${{ matrix.elf_machine }}" > /dev/null || {
-              echo "unexpected ELF machine for $bin (expected ${{ matrix.elf_machine }})" >&2
-              readelf -h "$bin" >&2
-              exit 1
-            }
-          done
-          if [[ -n "${{ matrix.smoke_runner }}" ]]; then
-            "${{ matrix.smoke_runner }}" "${bins[1]}" --version
-          else
-            "${bins[1]}" --version
-          fi
+        run: >-
+          bash scripts/release-musl.sh "${{ matrix.bazel_config }}"
+          "${{ matrix.elf_machine }}" "${{ matrix.smoke_runner }}"
