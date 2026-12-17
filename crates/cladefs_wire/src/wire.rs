@@ -1045,6 +1045,8 @@ pub fn hung_up(fd: BorrowedFd<'_>) -> bool {
 /// this end has not read yet.
 #[cfg(all(target_os = "macos", not(madsim)))]
 pub fn hung_up(fd: BorrowedFd<'_>) -> bool {
+    use std::os::fd::FromRawFd as _;
+
     // SAFETY: Makes a kqueue, owned below.
     let queue = unsafe { libc::kqueue() };
     if queue < 0 {
