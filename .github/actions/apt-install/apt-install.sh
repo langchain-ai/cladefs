@@ -20,6 +20,14 @@ lib.clang_createIndex
 lib.clang_parseTranslationUnit2'
 }
 
+# The guest rules use spatch without OCaml scripts. On Noble, following
+# recommendations pulls in the OCaml compiler and development libraries.
+# Decide before filtering installed packages so mixed requests keep apt's defaults.
+install_args=(-y)
+if [[ $# == 1 && $1 == coccinelle ]]; then
+    install_args+=(--no-install-recommends)
+fi
+
 # Skip mirror probing and `apt-get update` when every requested package is already installed
 # (common on warm Hotbed CI images). Test harnesses overriding CLADEFS_APT_MIRRORS/SOURCES
 # can opt in with CLADEFS_APT_CHECK_INSTALLED=1.
@@ -105,4 +113,4 @@ fi
 ubuntu=(-o "Dir::Etc::SourceList=$sources" -o Dir::Etc::SourceParts=- -o APT::Get::List-Cleanup=0)
 # An index no mirror serves fails the update, not an install from indices stale or absent after it.
 sudo apt-get "${ubuntu[@]}" update -o APT::Update::Error-Mode=any
-sudo apt-get "${ubuntu[@]}" install -y "$@"
+sudo apt-get "${ubuntu[@]}" install "${install_args[@]}" "$@"

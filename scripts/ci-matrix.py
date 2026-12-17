@@ -28,7 +28,7 @@ On `pull_request`, PR feedback stays fast and avoids runner queue starvation acr
   `clippy` job (`.rmeta`-only rustfmt + core + shuttle/loom + strict libmachine + madsim), one
   Bazel `madsim` job (all regression seeds + 20 fresh + `cold_base`, no rule searches), `fuzz`,
   `shuttle`, and fast `scripts` (only unkernel, no rustup, no redundant firecracker-lock,
-  Coccinelle only when guest/cocci changed). Keeping each suite on a single warm Bazel server
+  Coccinelle on guest, rule or installer changes). Keeping each suite on a single warm Bazel server
   avoids duplicating 5-7m of workspace compilation and cache churn across tiny shards while
   preserving 100% of test coverage.
 - Top-level auxiliary jobs (`firecracker-lock`, `deny`, `formats` proto compat, `ops-examples`,
@@ -113,7 +113,7 @@ PATTERNS = {
         rf"Cargo\.lock$|{BAZEL_CORE}|scripts/test\.sh$|{CI_SELF})"
     ),
     "cocci": re.compile(
-        rf"^(guest/|scripts/cocci|scripts/tests/test_cocci_guest\.py$|{CI_SELF})"
+        rf"^(guest/|\.github/actions/apt-install/|scripts/cocci|scripts/tests/test_cocci_guest\.py$|{CI_SELF})"
     ),
     "scripts": re.compile(
         r"^(scripts/|gpl/|crates/.*/mutants|vendor/firecracker\.lock$|"

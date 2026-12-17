@@ -889,6 +889,29 @@ class AptInstall(unittest.TestCase):
         ]))
         self.assertEqual(asked, ASKED_UPDATE + ASKED_INSTALL)
 
+    def test_guest_checks_install_only_spatch_dependencies(self):
+        for path in ("guest/linux/driver.c", ".github/actions/apt-install/apt-install.sh"):
+            with self.subTest(path=path):
+                matrix = CI_MATRIX.compute("pull_request", [path])
+                scripts = next(job for job in matrix["linux"] if job["name"] == "scripts")
+                self.assertFalse(scripts["skip_cocci"])
+                status, _, _, asked = self.install(UBUNTU_COM, packages=scripts["packages"].split())
+                self.assertEqual(status, 0)
+                self.assertEqual(asked, ASKED_UPDATE +
+                                 f"{UBUNTU_ONLY} install -y --no-install-recommends coccinelle\n")
+
+        status, _, _, asked = self.install(UBUNTU_COM, packages=("coccinelle", "clang"))
+        self.assertEqual(status, 0)
+        self.assertEqual(asked, ASKED_UPDATE + f"{UBUNTU_ONLY} install -y coccinelle clang\n")
+
+        # A warm image can reduce a mixed request to just Coccinelle.
+        status, _, _, asked = self.install(
+            UBUNTU_COM, packages=("coccinelle", "clang"),
+            tools={"dpkg-query": '[[ $3 == clang ]] && echo "install ok installed"'},
+            env={"CLADEFS_APT_CHECK_INSTALLED": "1"})
+        self.assertEqual(status, 0)
+        self.assertEqual(asked, ASKED_UPDATE + f"{UBUNTU_ONLY} install -y coccinelle\n")
+
     def test_names_that_dont_resolve_are_dropped_so_apt_waits_on_none(self):
         """2026-11-11: no ubuntu.com name resolved on GitHub's runners for hours."""
         status, out, mirrors, asked = self.install(FALLBACKS)
