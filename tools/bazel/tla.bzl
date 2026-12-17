@@ -73,6 +73,7 @@ def tla_spec_test(
         args = spec_args,
         data = srcs + [
             "//scripts:check-tla.sh",
+            "//scripts:tla-budget.py",
             "//scripts:lib/user-cache.sh",
             "//vendor:tlx_opt",
         ],
@@ -81,6 +82,7 @@ def tla_spec_test(
         },
         env_inherit = [
             "HOME",
+            "HOTBED_MEMORY_BYTES",
             "XDG_CACHE_HOME",
             "PATH",
             "TLX",
