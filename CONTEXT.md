@@ -321,6 +321,10 @@ A `Kind::Disk` cell (live writable or read-only, or an immutable read-only versi
 **NFS export**:
 A `Kind::Disk` cell (live writable or read-only, or an immutable read-only version via a temporary ephemeral fork) the daemon exposes remotely over NFSv4 (`ServeNfs` / `StopNfs` / `ListNfsExports`, board 16074) through a sandboxed `cladefs-unkernel-dax` helper process, as a 9P export is, running Linux `knfsd` (`cladefs-nfsd`) and sharing the daemon's DAX page cache, mounted by remote Linux hosts (`mount -t nfs4`) or macOS hosts (`mount_nfs -o vers=4`).
 
+**Fused guest**:
+An `unkernel` helper's guest built the rekernel way: the Linux `arch/wasm` kernel in its unikernel mode (`CONFIG_KW_UNIKERNEL`) and the guest programs it runs (`cladefs-lisafsd`, `cladefs-9pd`, `cladefs-nfsd`), compiled to wasm64 against unkernel's musl and linked into one module, which `wasm2c` compiles ahead of time with ThinLTO and PGO. A guest program's system call is a call into the kernel, and no Arm code runs (board 18844; AGENTS.md bans the `kwemu` guests it replaces).
+_Avoid_: unikernel alone (unkernel's word, which also names its Node runner), kwemu guest (what it replaces)
+
 **Shared version**:
 A version other tenants' cells may fork.
 _Avoid_: public (public is a base's)

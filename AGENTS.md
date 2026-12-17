@@ -393,6 +393,36 @@ or ad-hoc markdown tables.
 - **Validate before committing:** `python3 scripts/profiles.py validate` and
   `bazel test //scripts/tests:test_profiles` enforce schema conformance and cross-run links in CI.
 
+## unkernel guests: pure Wasm64, fused with the kernel, never kwemu
+
+The user's rule (2026-12-17, board 18844): no guest program of cladefs's runs under unkernel's
+aarch64 emulator, `kwemu`, neither its interpreter nor its JIT. Every unkernel helper
+(`cladefs-unkernel-dax`, `unkernel-fs-hardened`) runs a **fused guest** (`CONTEXT.md`), built the
+way semistrict/rekernel builds its unikernels:
+
+1. the program is compiled to `wasm64-unknown-linux-musl` against `gpl/unkernel`'s wasm64 musl
+   (`unikernel/`);
+2. it is linked into the Linux `arch/wasm` kernel in its unikernel mode (`CONFIG_KW_UNIKERNEL`),
+   so a system call is a call to `kw_uk_syscall`;
+3. `wasm2c` compiles the fused module ahead of time, with ThinLTO and PGO.
+
+An emulator costs every operation a tenant makes an Arm interpreter's work: cladefs builds
+kwemu without its JIT (`unkernel_kwemu`'s `jit = False`), so every instruction is interpreted,
+and turning the JIT on would generate code at run time inside the process meant to hold a
+compromised guest.
+
+- **No new aarch64 guest.** Don't build a guest program with `--config=musl-aarch64`, put an ELF
+  into a helper's initramfs, or enable kwemu in a kernel config. A guest that needs a program
+  gets it built for wasm64 and fused in.
+- **No tool binaries in a guest.** Guests serve XFS alone (the Mac FSKit's ext4, exFAT and NTFS
+  go, board 18850). An XFS is made by stamping a template on the host and growing it in the guest
+  (`XFS_IOC_FSGROWFSDATA`), as rekernel does, never by `mkfs.xfs`.
+- **Today's users are the migration's.** Until board 18844's subtasks land, `cladefs-lisafsd`,
+  `cladefs-9pd` and `cladefs-nfsd` still run under kwemu (`validate_aarch64_elf` in
+  `cladefs_gofer::runtime` and `cladefs_fskit::volume` checks for them). A change may keep them
+  working, but adds no new use of kwemu. Board 18852 removes kwemu and adds a check that refuses
+  its return.
+
 ## libmachine: the library VMM for the Mac beside Firecracker
 
 `crates/libmachine` (with `libmachine-agent`, `libmachine-firecracker` and `machined`) is a VMM

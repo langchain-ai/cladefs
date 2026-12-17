@@ -26,7 +26,7 @@ All guest initrds (`cladefs-9pd`, `cladefs-nfsd`, `cladefs-lisafsd`) are synthes
 
 ## Submodule Checkout
 
-Initialize both submodules at the commits pinned by cladefs. The helpers use unkernel’s ARM64 interpreter and WABT’s DAX-enabled `wasm2c` runtime.
+Initialize both submodules at the commits pinned by cladefs. The helpers use WABT’s DAX-enabled `wasm2c` runtime. Their guest programs still run on unkernel’s ARM64 interpreter (`kwemu`) until board 18844 fuses them into the kernel as Wasm64; AGENTS.md bans any new use of it.
 
 ```sh
 git submodule update --init gpl/unkernel gpl/wabt
