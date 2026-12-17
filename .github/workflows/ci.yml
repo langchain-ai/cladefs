@@ -209,6 +209,8 @@ jobs:
       - name: Install the build's tools
         if: matrix.packages != ''
         uses: ./.github/actions/apt-install
+        env:
+          CLADEFS_LIBCLANG_FOR_BINDGEN: ${{ matrix.parts == 'firecracker' }}
         with:
           packages: ${{ matrix.packages }}
       # The workspace/unit ext4 disk imports stream a tar into `mke2fs -d -`, which e2fsprogs reads
@@ -485,6 +487,8 @@ jobs:
           submodules: true
       - name: Install the build's tools
         uses: ./.github/actions/apt-install
+        env:
+          CLADEFS_LIBCLANG_FOR_BINDGEN: 'true'
         with:
           packages: clang libclang-dev libseccomp-dev
       # The series' history, down to the upstream release it is on (vendor/firecracker.base, by

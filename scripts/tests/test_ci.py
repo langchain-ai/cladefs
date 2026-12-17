@@ -822,8 +822,9 @@ class AptInstall(unittest.TestCase):
                                  "actions/guest-host/action.yml", "workflows/ci.yml",
                                  "workflows/nightly.yml", "workflows/release.yml"])
 
-    def install(self, resolves, sources=None, update_status=0):
-        """Runs apt-install.sh for clang and lld on the image's mirror list, with the names in
+    def install(self, resolves, sources=None, update_status=0, *,
+                packages=("clang", "lld"), tools=None, env=None):
+        """Runs apt-install.sh for the given packages on the image's mirror list, with the names in
         `resolves` alone resolving, `sources` for ubuntu.sources, and apt-get's update ending with
         `update_status`: its status and output, the mirror list it leaves, and what apt-get was
         asked, a line a call."""
@@ -836,6 +837,7 @@ class AptInstall(unittest.TestCase):
         ubuntu_sources.write_text(sources or f"Types: deb\nURIs: mirror+file:{mirrors}\n")
         (directory / "resolves").write_text("".join(f"{name}\n" for name in resolves))
         for name, script in {
+            **(tools or {}),
             "sudo": '"$@"\n',
             "getent": 'grep -qx "$2" "$FAKE/resolves"\n',
             "apt-get": 'echo "$*" >> "$FAKE/apt-get"\n'
@@ -844,9 +846,9 @@ class AptInstall(unittest.TestCase):
             (bin_ / name).write_text("#!/bin/bash\n" + script)
             (bin_ / name).chmod(0o755)
         done = subprocess.run(
-            ["/bin/bash", APT_INSTALL.parent / "apt-install.sh", "clang", "lld"],
+            ["/bin/bash", APT_INSTALL.parent / "apt-install.sh", *packages],
             env={"PATH": f"{bin_}:/usr/bin:/bin", "FAKE": str(directory), "UPDATE": str(update_status),
-                 "CLADEFS_APT_MIRRORS": str(mirrors), "CLADEFS_APT_SOURCES": str(ubuntu_sources)},
+                 "CLADEFS_APT_MIRRORS": str(mirrors), "CLADEFS_APT_SOURCES": str(ubuntu_sources), **(env or {})},
             capture_output=True, text=True)
         asked = directory / "apt-get"
         return (done.returncode, done.stdout, mirrors.read_text(),
@@ -911,6 +913,30 @@ class AptInstall(unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertIn("::warning::ports.ubuntu.com doesn't resolve", out)
         self.assertEqual(asked, ASKED_UPDATE + ASKED_INSTALL)
+
+    def test_only_hotbed_bindgen_can_use_a_working_runtime_without_headers(self):
+        for hotbed, bindgen, clang, library, missing in [
+            ("true", "true", 0, 0, ""),
+            ("true", "true", 1, 0, "libclang-dev"),
+            ("true", "true", 0, 1, "libclang-dev"),
+            ("true", "false", 0, 0, "libclang-dev"),
+            ("false", "true", 0, 0, "libclang-dev"),
+            ("true", "true", 0, 0, "libseccomp-dev"),
+        ]:
+            with self.subTest(hotbed=hotbed, bindgen=bindgen, clang=clang,
+                              library=library, missing=missing):
+                status, _, _, asked = self.install(
+                    UBUNTU_COM, packages=("clang", "libclang-dev", "libseccomp-dev"),
+                    tools={
+                        "dpkg-query": '[[ $3 != libclang-dev && $3 != "$MISSING" ]] && echo "install ok installed"',
+                        "clang": f"exit {clang}",
+                        "python3": f"exit {library}",
+                    },
+                    env={"CLADEFS_APT_CHECK_INSTALLED": "1", "HOTBED_CI": hotbed,
+                         "CLADEFS_LIBCLANG_FOR_BINDGEN": bindgen, "MISSING": missing})
+                self.assertEqual(status, 0)
+                self.assertEqual(asked, ASKED_UPDATE + f"{UBUNTU_ONLY} install -y {missing}\n"
+                                 if missing else "")
 
     def test_skips_apt_get_when_all_requested_packages_are_already_installed(self):
         directory = Path(tempfile.mkdtemp())
