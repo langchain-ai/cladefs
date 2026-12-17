@@ -1379,6 +1379,23 @@ class BazelAction(unittest.TestCase):
         self.assertFalse(second.exists())
         self.assertFalse(tree.exists())
 
+        # Bazel records execution timestamps in ActionResult.execution_metadata.
+        # With room for one result, prefer more work saved per byte, even over
+        # a smaller file or a slower but disproportionately large link.
+        def timed_action(byte, size, seconds):
+            blob = write("cas", byte * size, 30)
+            start = field(7, bytes([8, 10]))
+            end = field(8, bytes([8, 10 + seconds]))
+            return write("ac", field(2, output(blob)) + field(9, start + end), 30), blob
+
+        cheap = timed_action(b"a", 3000, 1)
+        compile_action = timed_action(b"b", 4000, 20)
+        link_action = timed_action(b"c", 6000, 22)
+        target = sum(p.stat().st_size for p in link_action)
+        prune(target + 1)
+        self.assertTrue(all(p.exists() for p in compile_action))
+        self.assertFalse(any(p.exists() for p in cheap + link_action))
+
     def test_prune_repo_cache_removes_contents_dir_and_evicts_oldest_entries_whole(self):
         tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, tmp)

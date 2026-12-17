@@ -41,8 +41,8 @@ def metadata(path: Path):
     return path.read_bytes()
 
 
-def messages(data: bytes, *numbers: int):
-    """Length-delimited fields of a REAPI protobuf. Skip scalars and unknown fields."""
+def messages(data: bytes, *numbers: int, scalars=False):
+    """Selected length-delimited fields, or varints for Timestamp components."""
     pos = 0
 
     def varint():
@@ -64,7 +64,9 @@ def messages(data: bytes, *numbers: int):
         if not number:
             raise ValueError("invalid tag")
         if wire == 0:
-            varint()
+            value = varint()
+            if scalars and number in numbers:
+                yield number, value
             continue
         if wire == 2:
             size = varint()
@@ -75,14 +77,27 @@ def messages(data: bytes, *numbers: int):
         end = pos + size
         if end > len(data):
             raise ValueError("truncated field")
-        if wire == 2 and number in numbers:
+        if wire == 2 and not scalars and number in numbers:
             yield number, data[pos:end]
         pos = end
 
 
-def required_blobs(action: Path, cas: dict[str, Path]) -> set[Path]:
+def execution_ms(data: bytes) -> int:
+    """Bazel UploadManifest records wall time in ExecutedActionMetadata fields 7 and 8."""
+    def timestamp(raw):
+        parts = dict(messages(raw, 1, 2, scalars=True))
+        return parts.get(1, 0) * 1000 + parts.get(2, 0) // 1_000_000
+
+    times = dict(messages(data, 7, 8))
+    if 7 not in times or 8 not in times:
+        return 0
+    return max(0, timestamp(times[8]) - timestamp(times[7]))
+
+
+def action_details(action: Path, cas: dict[str, Path]) -> tuple[set[Path], int]:
     """Resolve ActionResult outputs, stdout and stderr against the indexed CAS."""
     blobs = set()
+    elapsed = 0
 
     def resolve(digest):
         hashes = [value for _, value in messages(digest, 1)]
@@ -100,7 +115,7 @@ def required_blobs(action: Path, cas: dict[str, Path]) -> set[Path]:
         for _, digest in messages(output, 2):
             resolve(digest)
 
-    for field, output in messages(metadata(action), 2, 3, 6, 8):
+    for field, output in messages(metadata(action), 2, 3, 6, 8, 9):
         if field == 2:
             output_file(output)
         elif field == 3:
@@ -115,13 +130,15 @@ def required_blobs(action: Path, cas: dict[str, Path]) -> set[Path]:
             for _, directory in messages(metadata(tree), 1, 2):
                 for _, node in messages(directory, 1):
                     output_file(node)
+        elif field == 9:
+            elapsed = execution_ms(output)
         else:
             resolve(output)
-    return blobs
+    return blobs, elapsed
 
 
 def select_actions(entries, budget):
-    """Pack small dependency actions before late, large links. Charge shared blobs once."""
+    """Prefer saved execution time per byte. Charge shared blobs once."""
     sizes = {path: size for _, _, size, path in entries}
     cas = {path.name: path for _, rel, _, path in entries if rel.startswith("cas/")}
     candidates = []
@@ -133,13 +150,15 @@ def select_actions(entries, budget):
         if not rel.startswith("ac/"):
             continue
         try:
-            blobs = required_blobs(path, cas)
+            blobs, elapsed = action_details(path, cas)
         except (KeyError, ValueError):
             # Missing CAS entry or unreadable metadata cannot give a cache hit.
             incomplete += 1
             continue
         cost = size + sum(sizes[p] for p in blobs)
-        candidates.append((mtime < recent, cost, -mtime, path, blobs))
+        # Allow 100 ms per hit for avoiding process setup, so cheap or
+        # untimed actions still compete and ties favor smaller results.
+        candidates.append((mtime < recent, cost / (elapsed + 100), -mtime, path, blobs))
 
     keep = set()
     count = 0
