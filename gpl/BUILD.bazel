@@ -10,6 +10,7 @@ load("@rules_cc//cc:cc_import.bzl", "cc_import")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
 load("@rules_rust//rust:defs.bzl", "rust_binary")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//tools/bazel:rust.bzl", "LINUX_LLD_LINK_DEPS")
 load(
     "//tools/bazel:unkernel_kernel.bzl",
@@ -23,14 +24,12 @@ load(
 
 package(default_visibility = ["//visibility:public"])
 
-# Note: `gpl/rekernel` has nested submodules (`unkernel`, `wabt`). Use `allow_empty = True` on
-# globs so `bazel query` (e.g. `scripts/check-subsystem-verification.py` in CI jobs without
-# recursive submodule checkout) loads `//gpl` cleanly; building any manual target still fails hard
-# on missing `rekernel/unkernel/include/kw_emu.h` or empty inputs if submodules are uninitialized.
+# Keep //gpl queryable in jobs that skip the unkernel and wabt submodules.
+# The manual builds still require their headers, patches and source files.
 filegroup(
     name = "unkernel_llvm_patches",
     srcs = glob(
-        ["rekernel/unkernel/kernel/patches/llvm/*.patch"],
+        ["unkernel/kernel/patches/llvm/*.patch"],
         allow_empty = True,
     ),
 )
@@ -39,8 +38,8 @@ filegroup(
     name = "unkernel_linux_patches",
     srcs = glob(
         [
-            "rekernel/unkernel/kernel/patches/linux/series",
-            "rekernel/unkernel/kernel/patches/linux/*.patch",
+            "unkernel/kernel/patches/linux/series",
+            "unkernel/kernel/patches/linux/*.patch",
         ],
         allow_empty = True,
     ),
@@ -57,7 +56,7 @@ filegroup(
 filegroup(
     name = "unkernel_fake_llvm",
     srcs = glob(
-        ["rekernel/unkernel/kernel/tools/fake-llvm/*"],
+        ["unkernel/kernel/tools/fake-llvm/*"],
         allow_empty = True,
     ),
 )
@@ -66,18 +65,18 @@ filegroup(
     name = "unkernel_kwemu_srcs",
     srcs = glob(
         [
-            "rekernel/unkernel/build.zig",
-            "rekernel/unkernel/build.zig.zon",
-            "rekernel/unkernel/include/**",
-            "rekernel/unkernel/src/**",
-            "rekernel/unkernel/test/guest/**",
+            "unkernel/build.zig",
+            "unkernel/build.zig.zon",
+            "unkernel/include/**",
+            "unkernel/src/**",
+            "unkernel/test/guest/**",
         ],
         allow_empty = True,
         exclude = [
-            "rekernel/unkernel/vendor/**",
-            "rekernel/unkernel/zig-out/**",
-            "rekernel/unkernel/.zig-cache/**",
-            "rekernel/unkernel/node_modules/**",
+            "unkernel/vendor/**",
+            "unkernel/zig-out/**",
+            "unkernel/.zig-cache/**",
+            "unkernel/node_modules/**",
         ],
     ),
 )
@@ -86,13 +85,13 @@ filegroup(
     name = "unkernel_wabt_srcs",
     srcs = glob(
         [
-            "rekernel/wabt/CMakeLists.txt",
-            "rekernel/wabt/include/**",
-            "rekernel/wabt/scripts/**",
-            "rekernel/wabt/src/**",
-            "rekernel/wabt/wasm2c/**",
-            "rekernel/wabt/third_party/picosha2/**",
-            "rekernel/wabt/third_party/simde/**",
+            "wabt/CMakeLists.txt",
+            "wabt/include/**",
+            "wabt/scripts/**",
+            "wabt/src/**",
+            "wabt/wasm2c/**",
+            "wabt/third_party/picosha2/**",
+            "wabt/third_party/simde/**",
         ],
         allow_empty = True,
         exclude = [
@@ -108,14 +107,21 @@ filegroup(
     name = "unkernel_w2c_runtime_srcs",
     srcs = glob(
         [
-            "rekernel/unkernel/unikernel/include/**",
-            "rekernel/unkernel/unikernel/tools/wasm2c-host.c",
-            "rekernel/wabt/wasm2c/**",
-            "rekernel/wabt/third_party/simde/simde/**",
+            "unkernel/unikernel/include/**",
+            "unkernel/unikernel/tools/wasm2c-host.c",
+            "wabt/wasm2c/**",
+            "wabt/third_party/simde/simde/**",
         ],
         allow_empty = True,
         exclude = ["**/.git"],
     ),
+)
+
+sh_test(
+    name = "bundle_source_test",
+    size = "small",
+    srcs = ["tests/bundle_source_test.sh"],
+    data = ["bundle-source.sh"],
 )
 
 cc_test(
@@ -123,10 +129,10 @@ cc_test(
     size = "small",
     srcs = [
         "tests/fd_disk_test.c",
-        "rekernel/unkernel/unikernel/include/unkernel_fd_disk.h",
-        "rekernel/unkernel/unikernel/include/unkernel_w2c.h",
+        "unkernel/unikernel/include/unkernel_fd_disk.h",
+        "unkernel/unikernel/include/unkernel_w2c.h",
     ],
-    # CI invokes this explicitly after initializing the nested submodule.
+    # CI invokes this explicitly after initializing gpl/unkernel.
     tags = ["manual"],
 )
 
@@ -161,7 +167,7 @@ unkernel_dax_kernel(
     ],
     extra_patches = [":cladefs_unkernel_patches"],
     fake_llvm = [":unkernel_fake_llvm"],
-    kw_emu_h = "rekernel/unkernel/include/kw_emu.h",
+    kw_emu_h = "unkernel/include/kw_emu.h",
     kwemu = ":unkernel_kwemu",
     linux_patches = [":unkernel_linux_patches"],
     out_name = "vmlinux-dax",
@@ -176,7 +182,7 @@ unkernel_dax_kernel(
     defconfigs = ["kw_fs_hardened_defconfig"],
     extra_patches = [":cladefs_unkernel_patches"],
     fake_llvm = [":unkernel_fake_llvm"],
-    kw_emu_h = "rekernel/unkernel/include/kw_emu.h",
+    kw_emu_h = "unkernel/include/kw_emu.h",
     kwemu = ":unkernel_kwemu",
     linux_patches = [":unkernel_linux_patches"],
     out_name = "vmlinux-fs-hardened",

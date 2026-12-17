@@ -188,8 +188,8 @@ class Ci(unittest.TestCase):
         self.assertEqual(mutant_pr["macos"], [])
 
         # Typical Rust .rs-only PR: unified Bazel unit (FUSE skipped), unified Bazel clippy,
-        # unsharded Bazel madsim (20 fresh seeds, no searches), fuzz, shuttle, and submodule-free
-        # scripts without coccinelle or redundant firecracker-lock; no auxiliary lock/deny/proto/
+        # unsharded Bazel madsim (20 fresh seeds, no searches), fuzz, shuttle, and scripts
+        # with only unkernel, no coccinelle or redundant firecracker-lock; no auxiliary lock/deny/proto/
         # ops-examples/firecracker-series jobs, and no macOS, soak, sim, musl, or object-stores.
         rust_pr = CI_MATRIX.compute("pull_request", ["crates/local_cell/src/lib.rs"])
         linux_by_name = {e["name"]: e for e in rust_pr["linux"]}

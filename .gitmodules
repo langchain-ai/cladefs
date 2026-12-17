@@ -6,11 +6,13 @@
 	path = vendor/tlx
 	url = https://github.com/semistrict/tlx.git
 	branch = main
-[submodule "gpl/rekernel"]
-	path = gpl/rekernel
-	url = https://github.com/semistrict/rekernel.git
-	branch = main
 [submodule "vendor/sashiko"]
 	path = vendor/sashiko
 	url = https://github.com/semistrict/sashiko.git
 	branch = main
+[submodule "gpl/unkernel"]
+	path = gpl/unkernel
+	url = https://github.com/semistrict/unkernel.git
+[submodule "gpl/wabt"]
+	path = gpl/wabt
+	url = https://github.com/semistrict/wabt.git

@@ -7,9 +7,9 @@
 Splits the build into three independently cached Bazel actions:
 1. `unkernel_wasm_ld`: builds patched LLVM 22.1.8 `wasm-ld` (`lld`) from `@unkernel_llvm_src` using
    pinned `@unkernel_llvm_toolchain`, `@unkernel_cmake`, and `@unkernel_ninja`.
-2. `unkernel_kwemu`: builds `libkwemu.a` (`-Dkwemu-jit=true`) using pinned `@unkernel_zig`.
+2. `unkernel_kwemu`: builds `libkwemu.a` (`-Dkwemu-jit=false`) using pinned `@unkernel_zig`.
 3. `unkernel_dax_kernel`: builds the Wasm64 `vmlinux` (`kw_defconfig` + `kw_dax.config`) from
-   pinned `@unkernel_linux`, `gpl/rekernel/unkernel/kernel/patches/linux/`, and `gpl/patches/`.
+   pinned `@unkernel_linux`, `gpl/unkernel/kernel/patches/linux/`, and `gpl/patches/`.
 
 Standard Linux kbuild host utilities (`make`, `gcc`, `patch`, `flex`, `bison`, `bc`, `perl`,
 `awk`, `tar`) are still taken from the host environment and verified up front before compiling.
@@ -165,10 +165,10 @@ trap 'rm -rf "$work"' EXIT
 
 src="$work/unkernel"
 mkdir -p "$src"
-cp -R "$root/gpl/rekernel/unkernel/build.zig" "$root/gpl/rekernel/unkernel/build.zig.zon" \\
-    "$root/gpl/rekernel/unkernel/include" "$root/gpl/rekernel/unkernel/src" "$src/"
+cp -R "$root/gpl/unkernel/build.zig" "$root/gpl/unkernel/build.zig.zon" \\
+    "$root/gpl/unkernel/include" "$root/gpl/unkernel/src" "$src/"
 mkdir -p "$src/test"
-cp -R "$root/gpl/rekernel/unkernel/test/guest" "$src/test/"
+cp -R "$root/gpl/unkernel/test/guest" "$src/test/"
 
 export ZIG_GLOBAL_CACHE_DIR="$work/zig-global"
 export ZIG_LOCAL_CACHE_DIR="$work/zig-local"
@@ -241,8 +241,8 @@ tar -xf "$root/{kernel_tar}" -C "$src"
 # Apply unkernel's Linux patch series in exact series order.
 while IFS= read -r p; do
     [[ -z "$p" || "$p" == "#"* ]] && continue
-    patch -d "$src" -p1 -s < "$root/gpl/rekernel/unkernel/kernel/patches/linux/$p"
-done < "$root/gpl/rekernel/unkernel/kernel/patches/linux/series"
+    patch -d "$src" -p1 -s < "$root/gpl/unkernel/kernel/patches/linux/$p"
+done < "$root/gpl/unkernel/kernel/patches/linux/series"
 
 # Apply cladefs overlay patches (e.g. kwdax atomic commit coalescing, board 17008).
 # Validate unified diff hunk line counts first: GNU patch stops reading a patch file without
@@ -299,7 +299,7 @@ for t in clang llvm-ar llvm-nm llvm-objcopy llvm-objdump llvm-ranlib llvm-readel
 done
 ln -sf "$root/{wasm_ld}" "$real_llvm/wasm-ld"
 
-cp -RL "$root/gpl/rekernel/unkernel/kernel/tools/fake-llvm/." "$fake_llvm/"
+cp -RL "$root/gpl/unkernel/kernel/tools/fake-llvm/." "$fake_llvm/"
 chmod 755 "$fake_llvm"/*
 
 # Raise wasm64 max linear memory from upstream's 16 GiB (1 << 34) to 1 TiB (1 << 40), matching
@@ -536,7 +536,7 @@ export LD_LIBRARY_PATH="$tc/lib:${{LD_LIBRARY_PATH:-}}"
 export PATH="$tc/bin:$(dirname "$cmake_bin"):$(dirname "$ninja_bin"):$PATH"
 jobs="${{CLADEFS_UNKERNEL_JOBS:-$(nproc)}}"
 
-cp -RL "$root/gpl/rekernel/wabt" "$work/wabt"
+cp -RL "$root/gpl/wabt" "$work/wabt"
 chmod -R u+w "$work/wabt"
 
 "$cmake_bin" -G Ninja -S "$work/wabt" -B "$work/bld" \\
@@ -632,10 +632,10 @@ const char uk_embedded_cmdline[] = "console=hvc0 quiet";
 const size_t uk_embedded_mem_mib = {mem_mib}ULL;
 EOF
 
-rt_dir="$root/gpl/rekernel/wabt/wasm2c"
-inc_dir="$root/gpl/rekernel/unkernel/unikernel/include"
-simde_dir="$root/gpl/rekernel/wabt/third_party/simde"
-cp "$root/gpl/rekernel/unkernel/unikernel/tools/wasm2c-host.c" "$work/wasm2c-host.c"
+rt_dir="$root/gpl/wabt/wasm2c"
+inc_dir="$root/gpl/unkernel/unikernel/include"
+simde_dir="$root/gpl/wabt/third_party/simde"
+cp "$root/gpl/unkernel/unikernel/tools/wasm2c-host.c" "$work/wasm2c-host.c"
 # Expose full DAX linear-memory pages via `memory.size` (so Linux `arch/wasm` sets
 # `wasm_linear_end = dax_total_bytes` for `kwdax` windows at >= 4 GiB) while keeping
 # `mem.size = ram_bytes` so RAM accesses stay on the fast path and DAX accesses fault through
@@ -785,10 +785,10 @@ const char uk_embedded_cmdline[] = "console=hvc0 quiet";
 const size_t uk_embedded_mem_mib = 128ULL;
 EOF
 
-rt_dir="$root/gpl/rekernel/wabt/wasm2c"
-inc_dir="$root/gpl/rekernel/unkernel/unikernel/include"
-simde_dir="$root/gpl/rekernel/wabt/third_party/simde"
-cp "$root/gpl/rekernel/unkernel/unikernel/tools/wasm2c-host.c" "$work/wasm2c-host.c"
+rt_dir="$root/gpl/wabt/wasm2c"
+inc_dir="$root/gpl/unkernel/unikernel/include"
+simde_dir="$root/gpl/wabt/third_party/simde"
+cp "$root/gpl/unkernel/unikernel/tools/wasm2c-host.c" "$work/wasm2c-host.c"
 # Expose full DAX linear-memory pages via `memory.size` (so Linux `arch/wasm` sets
 # `wasm_linear_end = dax_total_bytes` for `kwdax` windows at >= 4 GiB) while keeping
 # `mem.size = ram_bytes` so RAM accesses stay on the fast path and DAX accesses fault through

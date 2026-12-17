@@ -4,7 +4,7 @@
 
 """Bzlmod repository extension for building unkernel's Wasm64 DAX kernel with pinned toolchains (board 17009).
 
-Pins match `gpl/rekernel/unkernel/kernel/build.sh` and `gpl/rekernel/unkernel/build.zig.zon`:
+Pins match `gpl/unkernel/kernel/build.sh` and `gpl/unkernel/build.zig.zon`:
 - `@unkernel_linux//:kernel.tar`: Linux 7.3.8 base commit (`5c986616994475d0e5f56f22dfddd2fadcd2c07b`)
 - `@unkernel_llvm_src//:llvm.tar`: sparse `llvmorg-22.1.8` sources for patched `wasm-ld`
 - `@unkernel_llvm_toolchain//:all`: prebuilt LLVM 22.1.8 Linux toolchain (`clang`, `clang++`, `ld.lld`, `llvm-*`)
@@ -15,7 +15,7 @@ Pins match `gpl/rekernel/unkernel/kernel/build.sh` and `gpl/rekernel/unkernel/bu
 All repositories are fetched lazily only when a manual `//gpl:unkernel*` target is built.
 """
 
-# Pinned to gpl/rekernel/unkernel/kernel/build.sh.
+# Pinned to gpl/unkernel/kernel/build.sh.
 _LINUX_REPO = "https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git"
 _LINUX_BASE = "5c986616994475d0e5f56f22dfddd2fadcd2c07b"
 

@@ -26,7 +26,7 @@ On `pull_request`, PR feedback stays fast and avoids runner queue starvation acr
 - Rust PRs run a dedicated RPC latency job, one warm Bazel `unit` job (remaining tests, FUSE excluded), one unified Bazel
   `clippy` job (`.rmeta`-only rustfmt + core + shuttle/loom + strict libmachine + madsim), one
   Bazel `madsim` job (all regression seeds + 20 fresh + `cold_base`, no rule searches), `fuzz`,
-  `shuttle`, and fast `scripts` (no submodules, no rustup, no redundant firecracker-lock,
+  `shuttle`, and fast `scripts` (only unkernel, no rustup, no redundant firecracker-lock,
   Coccinelle only when guest/cocci changed). Keeping each suite on a single warm Bazel server
   avoids duplicating 5-7m of workspace compilation and cache churn across tiny shards while
   preserving 100% of test coverage.

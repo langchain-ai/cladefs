@@ -9,7 +9,7 @@
 # hosting alongside distributed binaries.
 #
 # Reads the exact pinned Linux commit directly from
-# `gpl/rekernel/unkernel/kernel/build.sh` so the bundle can never drift from
+# `gpl/unkernel/kernel/build.sh` so the bundle can never drift from
 # the sources that built the binaries.
 #
 # Usage:
@@ -22,44 +22,55 @@ if [[ $# -ne 1 ]]; then
 fi
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-REKERNEL_DIR="$SCRIPT_DIR/rekernel"
-UNKERNEL_DIR="$REKERNEL_DIR/unkernel"
-WABT_DIR="$REKERNEL_DIR/wabt"
+ROOT="$SCRIPT_DIR/.."
+UNKERNEL_DIR="$SCRIPT_DIR/unkernel"
+WABT_DIR="$SCRIPT_DIR/wabt"
 OUT_DIR="$1"
 
 if [[ ! -f "$UNKERNEL_DIR/kernel/build.sh" || ! -f "$WABT_DIR/CMakeLists.txt" ]]; then
-    echo "error: gpl/rekernel submodule is not initialized (run: git submodule update --init --recursive gpl/rekernel)" >&2
+    echo "error: missing helper sources (run: git submodule update --init gpl/unkernel gpl/wabt)" >&2
     exit 1
 fi
 
-LINUX_REPO=$(sed -n 's/^LINUX_REPO="\${LINUX_REPO:-\([^}]*\)}"$/\1/p' "$UNKERNEL_DIR/kernel/build.sh" | head -n 1)
-LINUX_BASE=$(sed -n 's/^LINUX_BASE=\([0-9a-f]\{40\}\)$/\1/p' "$UNKERNEL_DIR/kernel/build.sh" | head -n 1)
+# git archive skips submodule contents. Pair the build rules and Rust
+# sources with the exact trees they name, even if a checkout is stale.
+CLADEFS_COMMIT=$(git -C "$ROOT" rev-parse HEAD)
+UNKERNEL_COMMIT=$(git -C "$ROOT" rev-parse "$CLADEFS_COMMIT:gpl/unkernel")
+WABT_COMMIT=$(git -C "$ROOT" rev-parse "$CLADEFS_COMMIT:gpl/wabt")
+if [[ $(git -C "$UNKERNEL_DIR" rev-parse HEAD) != "$UNKERNEL_COMMIT" ||
+      $(git -C "$WABT_DIR" rev-parse HEAD) != "$WABT_COMMIT" ]]; then
+    echo "error: update helper sources with git submodule update --init gpl/unkernel gpl/wabt" >&2
+    exit 1
+fi
+
+BUILD_SCRIPT=$(git -C "$UNKERNEL_DIR" show "$UNKERNEL_COMMIT:kernel/build.sh")
+LINUX_REPO=$(sed -n 's/^LINUX_REPO="\${LINUX_REPO:-\([^}]*\)}"$/\1/p' <<< "$BUILD_SCRIPT")
+LINUX_BASE=$(sed -n 's/^LINUX_BASE=\([0-9a-f]\{40\}\)$/\1/p' <<< "$BUILD_SCRIPT")
 if [[ -z "$LINUX_REPO" || -z "$LINUX_BASE" ]]; then
-    echo "error: failed to parse LINUX_REPO/LINUX_BASE from gpl/rekernel/unkernel/kernel/build.sh" >&2
+    echo "error: failed to parse LINUX_REPO/LINUX_BASE from gpl/unkernel/kernel/build.sh" >&2
     exit 1
 fi
 
 mkdir -p "$OUT_DIR"
 OUT_DIR=$(cd "$OUT_DIR" && pwd)
-
-echo "==> Copying gpl/README.md, gpl/LICENSE, gpl/patches, and gpl/cladefs_unkernel_dax"
-cp "$SCRIPT_DIR/README.md" "$OUT_DIR/README.md"
-cp "$SCRIPT_DIR/LICENSE" "$OUT_DIR/LICENSE"
-if [[ -d "$SCRIPT_DIR/patches" ]]; then
-    tar -czf "$OUT_DIR/cladefs-unkernel-patches.tar.gz" -C "$SCRIPT_DIR" patches
-fi
-if [[ -d "$SCRIPT_DIR/cladefs_unkernel_dax" ]]; then
-    tar -czf "$OUT_DIR/cladefs-unkernel-dax-src.tar.gz" -C "$SCRIPT_DIR" cladefs_unkernel_dax
+# An older bundle can contain archives that are no longer in the manifest.
+shopt -s nullglob dotglob
+entries=("$OUT_DIR"/*)
+if (( ${#entries[@]} )); then
+    echo "error: choose an empty output directory for the source bundle" >&2
+    exit 1
 fi
 
-echo "==> Archiving gpl/rekernel source (commit $(git -C "$REKERNEL_DIR" rev-parse HEAD))"
-git -C "$REKERNEL_DIR" archive --format=tar.gz --prefix=rekernel/ HEAD -o "$OUT_DIR/rekernel-src.tar.gz"
+echo "==> Archiving cladefs ($CLADEFS_COMMIT) and the two helper dependencies"
+git -C "$ROOT" archive --format=tar.gz --prefix=cladefs/ "$CLADEFS_COMMIT" -o "$OUT_DIR/cladefs-src.tar.gz"
+git -C "$UNKERNEL_DIR" archive --format=tar.gz --prefix=unkernel/ "$UNKERNEL_COMMIT" -o "$OUT_DIR/unkernel-src.tar.gz"
+git -C "$WABT_DIR" archive --format=tar.gz --prefix=wabt/ "$WABT_COMMIT" -o "$OUT_DIR/wabt-src.tar.gz"
 
-echo "==> Archiving gpl/rekernel/unkernel source (commit $(git -C "$UNKERNEL_DIR" rev-parse HEAD))"
-git -C "$UNKERNEL_DIR" archive --format=tar.gz --prefix=unkernel/ HEAD -o "$OUT_DIR/unkernel-src.tar.gz"
-
-echo "==> Archiving gpl/rekernel/wabt source (commit $(git -C "$WABT_DIR" rev-parse HEAD))"
-git -C "$WABT_DIR" archive --format=tar.gz --prefix=wabt/ HEAD -o "$OUT_DIR/wabt-src.tar.gz"
+# Keep the standalone overlay and helper archives for existing consumers.
+git -C "$ROOT" show "$CLADEFS_COMMIT:gpl/README.md" > "$OUT_DIR/README.md"
+git -C "$ROOT" show "$CLADEFS_COMMIT:gpl/LICENSE" > "$OUT_DIR/LICENSE"
+git -C "$ROOT" archive -o "$OUT_DIR/cladefs-unkernel-patches.tar.gz" "$CLADEFS_COMMIT:gpl" patches
+git -C "$ROOT" archive -o "$OUT_DIR/cladefs-unkernel-dax-src.tar.gz" "$CLADEFS_COMMIT:gpl" cladefs_unkernel_dax
 
 echo "==> Fetching upstream Linux source at $LINUX_BASE ($LINUX_REPO)"
 LINUX_TMP=$(mktemp -d)
@@ -75,9 +86,9 @@ echo "==> Writing MANIFEST.txt"
     cd "$OUT_DIR"
     {
         echo "# GPL-2.0 Corresponding Source Manifest"
-        echo "rekernel_commit=$(git -C "$REKERNEL_DIR" rev-parse HEAD)"
-        echo "unkernel_commit=$(git -C "$UNKERNEL_DIR" rev-parse HEAD)"
-        echo "wabt_commit=$(git -C "$WABT_DIR" rev-parse HEAD)"
+        echo "cladefs_commit=$CLADEFS_COMMIT"
+        echo "unkernel_commit=$UNKERNEL_COMMIT"
+        echo "wabt_commit=$WABT_COMMIT"
         echo "linux_repo=$LINUX_REPO"
         echo "linux_commit=$LINUX_BASE"
         echo ""
@@ -85,17 +96,13 @@ echo "==> Writing MANIFEST.txt"
         ARCHIVES=(
             README.md
             LICENSE
-            rekernel-src.tar.gz
+            cladefs-src.tar.gz
+            cladefs-unkernel-patches.tar.gz
+            cladefs-unkernel-dax-src.tar.gz
             unkernel-src.tar.gz
             wabt-src.tar.gz
             "linux-${LINUX_BASE:0:12}.tar.gz"
         )
-        if [[ -f cladefs-unkernel-patches.tar.gz ]]; then
-            ARCHIVES+=(cladefs-unkernel-patches.tar.gz)
-        fi
-        if [[ -f cladefs-unkernel-dax-src.tar.gz ]]; then
-            ARCHIVES+=(cladefs-unkernel-dax-src.tar.gz)
-        fi
         if command -v sha256sum >/dev/null 2>&1; then
             sha256sum "${ARCHIVES[@]}"
         else

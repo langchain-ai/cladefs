@@ -1,6 +1,6 @@
 # GPL-2.0 Guest Kernel & Subprocess Corresponding Source
 
-This directory is the single home in this repository for the **GNU General Public License v2 (GPL-2.0)** source and build rules used to produce the standalone `rekernel` / `unkernel` AOT `wasm2c` subprocess binaries (`cladefs-unkernel-dax` and `unkernel-fs-hardened`) spawned by `cladefsd` (`Serve9p`, `ServeNfs`), `cladefs-gofer`, and `cladefs_fskit`.
+This directory is the single home in this repository for the **GNU General Public License v2 (GPL-2.0)** source and build rules used to produce the standalone `unkernel` AOT `wasm2c` subprocess binaries (`cladefs-unkernel-dax` and `unkernel-fs-hardened`) spawned by `cladefsd` (`Serve9p`, `ServeNfs`), `cladefs-gofer`, and `cladefs_fskit`.
 
 > **License boundary:** Nothing under `gpl/` is compiled or linked into `cladefsd`, `cladefs-gofer`, `libcladefs_fskit.dylib`, or any other BSD-3-Clause host binary. All host Rust crates (`crates/cladefsd`, `crates/cladefs_gofer`, `crates/cladefs_fskit`, `crates/unkernel_host`, `crates/cladefs_9p_guest`, `crates/cladefs_nfs_guest`, `crates/cladefs_lisafs_guest`, etc.) are licensed under the root **BSD-3-Clause** [LICENSE](../LICENSE). The GPL-2.0 AOT `wasm2c` kernels run strictly as standalone subprocesses communicating with host processes over `AF_UNIX` (`--vm-socket`, `--vsock-fd`, `--blk-fd`, `--dax-read-fd`) with zero Node.js and zero V8.
 
@@ -14,9 +14,9 @@ Whenever `cladefs-unkernel-dax` or `unkernel-fs-hardened` is distributed to thir
 
 | Artifact | Component | License | Source Location / Upstream Pin |
 | --- | --- | --- | --- |
-| `cladefs-unkernel-dax` & `unkernel-fs-hardened` | **Linux 7.3.8** kernel base | GPL-2.0 | Upstream commit `5c986616994475d0e5f56f22dfddd2fadcd2c07b` on `https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git` (pinned in `gpl/rekernel/unkernel/kernel/build.sh` as `LINUX_BASE`) |
-| `cladefs-unkernel-dax` & `unkernel-fs-hardened` | **rekernel / unkernel** `arch/wasm`, `kwemu`, `kwdax`, `kwblk`, `kwvsock`, XFS-DAX, `knfsd`, & `wasm2c-host.c` + cladefs overlay patches | GPL-2.0-or-later | `gpl/rekernel/`, `gpl/rekernel/unkernel/`, `gpl/patches/`, `gpl/cladefs_unkernel_dax/` |
-| `cladefs-unkernel-dax` & `unkernel-fs-hardened` | **wabt (`wasm2c` runtime with `WASM_RT_DAX`)** | Apache-2.0 | `gpl/rekernel/wabt/` |
+| `cladefs-unkernel-dax` & `unkernel-fs-hardened` | **Linux 7.3.8** kernel base | GPL-2.0 | Upstream commit `5c986616994475d0e5f56f22dfddd2fadcd2c07b` on `https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git` (pinned in `gpl/unkernel/kernel/build.sh` as `LINUX_BASE`) |
+| `cladefs-unkernel-dax` & `unkernel-fs-hardened` | **unkernel** `arch/wasm`, `kwemu`, `kwdax`, `kwblk`, `kwvsock`, XFS-DAX, `knfsd`, & `wasm2c-host.c` + cladefs overlay patches | GPL-2.0-or-later | `gpl/unkernel/`, `gpl/patches/`, `gpl/cladefs_unkernel_dax/` |
+| `cladefs-unkernel-dax` & `unkernel-fs-hardened` | **wabt (`wasm2c` runtime with `WASM_RT_DAX`)** | Apache-2.0 | `gpl/wabt/` |
 
 All guest initrds (`cladefs-9pd`, `cladefs-nfsd`, `cladefs-lisafsd`) are synthesized in-memory as minimal single-binary PID-1 `newc` CPIO archives—no `base.cpio` or BusyBox image is required.
 
@@ -26,15 +26,17 @@ All guest initrds (`cladefs-9pd`, `cladefs-nfsd`, `cladefs-lisafsd`) are synthes
 
 ## Submodule Checkout
 
-Initialize or update the unified `gpl/rekernel` submodule (which contains `unkernel` and `wabt` recursively):
+Initialize both submodules at the commits pinned by cladefs. The helpers use unkernel’s ARM64 interpreter and WABT’s DAX-enabled `wasm2c` runtime.
 
 ```sh
-git submodule update --init --recursive gpl/rekernel
+git submodule update --init gpl/unkernel gpl/wabt
 ```
 
 ---
 
 ## Rebuilding from Source
+
+The file barrier test needs only `gpl/unkernel`. Run `bazel test //gpl:fd_disk_test` on Linux or macOS to check interrupted barriers, writeback failures and the host’s sync syscall.
 
 From the repository root on Linux (canonical pinned, Bazel-cached targets — downloads and caches pinned Linux 7.3.8, LLVM 22.1.8, Zig 0.16.0, CMake 3.31.6, Ninja 1.12.1, and patched `wasm-ld` inside Bazel's cache; zero Node.js and zero V8):
 
@@ -73,10 +75,26 @@ On Linux with XFS tools installed, the following test imports a file into XFS, b
 
 ## Bundling Complete Corresponding Source for Distribution
 
-To materialize a single self-contained GPL-2.0 Corresponding Source directory (including the exact pinned upstream Linux 7.3.8 source tree, `gpl/rekernel`, `gpl/rekernel/unkernel`, `gpl/rekernel/wabt`, `gpl/patches`, `gpl/cladefs_unkernel_dax`, `LICENSE`, and a SHA-256 `MANIFEST.txt`):
+Run the bundler from the cladefs commit used for the binaries, with both submodules at
+their pinned commits. Choose a new or empty directory so archives from earlier releases
+cannot get mixed into the bundle.
 
 ```sh
 ./gpl/bundle-source.sh ./dist/gpl-corresponding-source
 ```
 
-Ship or host the resulting archive alongside any distributed `cladefs-unkernel-dax` / `unkernel-fs-hardened` binaries to satisfy GPL-2.0 Section 3 source obligations.
+Ship or host the bundle alongside the distributed helper binaries. It contains the
+cladefs source tree (including Bazel rules, Rust crates and
+overlay patches), both helper dependencies, the pinned Linux source, the license and
+a SHA-256 manifest. The patches and DAX helper source also ship as separate archives.
+
+To restore the source layout from inside the bundle directory, run
+
+```sh
+tar -xzf cladefs-src.tar.gz
+tar -xzf unkernel-src.tar.gz -C cladefs/gpl
+tar -xzf wabt-src.tar.gz -C cladefs/gpl
+```
+
+Run the Bazel commands above from `cladefs/` on Linux. Bazel still fetches its pinned
+toolchains and external sources.

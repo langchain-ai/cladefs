@@ -17,7 +17,7 @@
 # - Rust PRs run a dedicated RPC latency job, one warm `unit` job (remaining tests, FUSE excluded), one unified Bazel
 #   `clippy` job (rustfmt + core + shuttle/loom + strict libmachine + madsim), one Bazel `madsim`
 #   job (regression seeds + 20 fresh + `cold_base`, no rule searches), `fuzz`, `shuttle`, and fast
-#   `scripts` (no submodules, no rustup, no redundant firecracker-lock, Coccinelle only when
+#   `scripts` (only unkernel, no rustup, no redundant firecracker-lock, Coccinelle only when
 #   guest/cocci changed), plus path-filtered `guest`/`go`/`firecracker`/`worker`. macOS is skipped
 #   on PRs.
 # - Heavy/post-merge checks (full 2-way workspace, soak, musl-release, frozen sim, object-stores,
@@ -223,12 +223,11 @@ jobs:
         uses: ./.github/actions/bazel
         with:
           cache-key: ${{ matrix.cache_key }}
-      - name: Test wasm2c file barriers
+      - name: Test wasm2c file barriers and source bundle
         if: matrix.parts == 'scripts'
         run: |
-          git submodule update --init --depth 1 gpl/rekernel
-          git -C gpl/rekernel submodule update --init --depth 1 unkernel
-          bazel test //gpl:fd_disk_test
+          git submodule update --init --depth 1 gpl/unkernel
+          bazel test //gpl:fd_disk_test //gpl:bundle_source_test
       # Go's latest: go/generate.sh's buf may want a newer Go than go.mod, which `go run` would
       # fetch. Cache Go modules explicitly via actions/cache (works on both GHA and Hotbed CI).
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -297,8 +296,7 @@ jobs:
       - name: Test wasm2c file barriers on macOS
         if: matrix.parts == 'workspace'
         run: |
-          git submodule update --init --depth 1 gpl/rekernel
-          git -C gpl/rekernel submodule update --init --depth 1 unkernel
+          git submodule update --init --depth 1 gpl/unkernel
           bazel test //gpl:fd_disk_test
       # cladefs: the files a daemon may keep open, as a host's (board 13850): macOS lets a process
       # keep 10,240 (kern.maxfilesperproc), which serves 38 VM processes' connections, fewer than
