@@ -12,6 +12,62 @@ SETUP = Path(__file__).absolute().parents[2] / ".hotbed"
 
 
 class Freshen(unittest.TestCase):
+    @unittest.skipUnless(hasattr(os, "sched_getaffinity"), "Linux Hotbed launcher")
+    def test_workspace_launcher(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Exercise the actual cgroup read even on runners without cgroup v2.
+            setup = root / ".hotbed"
+            setup.mkdir()
+            (setup / "steps").symlink_to(SETUP / "steps")
+            limit = root / "memory.max"
+            resources = (SETUP / "build-resources.sh").read_text()
+            (setup / "build-resources.sh").write_text(
+                resources.replace("/sys/fs/cgroup/memory.max", str(limit))
+            )
+            env = dict(os.environ, HOTBED_BIN=tmp, XDG_CACHE_HOME=f"{tmp}/cache", HOTBED_CI="false")
+            fake = root / "bazelisk"
+            fake.write_text("""#!/bin/bash
+nproc
+for arg do
+    case $arg in
+        --bazelrc=*) cat "${arg#*=}" ;;
+        *) echo "$arg" ;;
+    esac
+done
+""")
+            fake.chmod(0o755)
+            subprocess.run(["bash", ".hotbed/steps/150-bazelisk.sh"], cwd=root, env=env, check=True)
+
+            def launch(*args, memory=24, cgroup="max", **extra):
+                limit.write_text(f"{cgroup}\n")
+                return subprocess.check_output(
+                    [root / "bazel", *args], cwd="/", text=True,
+                    env=dict(env, HOTBED_MEMORY_BYTES=str(memory << 30)) | extra,
+                ).splitlines()
+
+            cpus = int(launch("--version")[0])
+            for memory, ceiling in [(6, 1), (24, 2), (128, 2)]:
+                jobs = min(cpus, ceiling)
+                args = ["--batch", "test", "//:target", "--", "--jobs=8"]
+                lines = launch(*args, memory=memory)
+                self.assertEqual(int(lines[0]), jobs)
+                self.assertIn(f"build --jobs={jobs}", lines)
+                self.assertIn("startup --host_jvm_args=-Xmx2g", lines)
+                self.assertIn(f"--output_user_root={tmp}/cache/bazel", lines)
+                self.assertEqual(lines[-len(args):], args)
+
+            self.assertIn("build --jobs=1", launch("build", cgroup=6 << 30))
+            for override in [["--jobs=5"], ["--jobs", "5"], ["-j", "5"]]:
+                args = ["--output_base=/tmp/custom", "--host_jvm_args=-Xmx3g", "build", *override]
+                lines = launch(*args)
+                self.assertEqual(int(lines[0]), cpus)
+                self.assertEqual(lines[-len(args):], args)
+                self.assertFalse(any("--output_user_root" in line for line in lines))
+            for bypass in [dict(HOTBED_CI="true"), dict(CLADEFS_BAZEL_RESOURCES_SET="1")]:
+                self.assertEqual(launch("build", **bypass),
+                                 [str(cpus), f"--output_user_root={tmp}/cache/bazel", "build"])
+
     def test_freshen_reuses_one_server_and_stops_on_failure(self):
         # Exercise the actual step without a nested Bazel server. A failed
         # configuration must survive cleanup and prevent subsequent builds.

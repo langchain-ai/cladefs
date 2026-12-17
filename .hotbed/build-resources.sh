@@ -24,10 +24,11 @@ build_jobs() {
   echo "$jobs"
 }
 
-# Called before launching Bazel in setup and installing its CI launcher.
+# A shared workspace may see the entire worker. Keep its heap at 2 GiB.
+# Setup and CI retain their existing heap thresholds.
 bazel_resources() {
   heap_gib=2
-  if (( mem_bytes >= 32 * gib )); then heap_gib=4; fi
+  if [[ ${2:-} != workspace ]] && (( mem_bytes >= 32 * gib )); then heap_gib=4; fi
   # -Xmx covers only the Java heap. Leave another 2 GiB for native JVM
   # memory, the guest kernel and filesystem cache. At 8 GiB this leaves
   # room for two concurrent Rust compiles or links (board 17822).
@@ -45,5 +46,7 @@ pid, jobs = map(int, sys.argv[1:])
 os.sched_setaffinity(pid, sorted(os.sched_getaffinity(pid))[:jobs])
 PYTHON
   fi
+  # Setup already owns the budget, including for its final shutdown.
+  export CLADEFS_BAZEL_RESOURCES_SET=1
   echo "bazel-build: mem_bytes=$mem_bytes nproc=$ncpu --jobs=$jobs -Xmx${heap_gib}g"
 }
