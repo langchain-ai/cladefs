@@ -349,6 +349,12 @@ impl Drop for RemoveFileOnDrop {
 
 impl Vm {
     pub(crate) async fn snapshot(&self, cmd: SnapshotCmd) -> Result<SnapshotReply, Status> {
+        // Firecracker does not save KVM_GET_NESTED_STATE. Even a paused vCPU may be in L2.
+        if self.kvm.nested() {
+            return Err(Status::failed_precondition(
+                "Firecracker cannot snapshot a guest with nested virtualization enabled",
+            ));
+        }
         if !cmd.memory_path.is_empty() {
             return Err(Status::unimplemented(
                 "Linux Firecracker VMs with backend-served pmem DAX require a ServeMemory \

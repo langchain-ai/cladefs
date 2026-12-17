@@ -98,7 +98,9 @@ impl Vm {
             return cleanup.fail(err).await;
         }
 
-        let host_cpu_res = if cpu_template::is_template_snapshot(
+        let host_cpu_res = if kvm_mmu::Exposure::snapshot_nested(meta.kvm) {
+            HostCpu::probe_nested()
+        } else if cpu_template::is_template_snapshot(
             &meta.cpu_fingerprint,
             meta.cpu_template.as_deref(),
         ) {
@@ -284,7 +286,7 @@ impl Vm {
                     .extra_disks
                     .iter()
                     .map(|d| d.dax_window_bytes)
-                    .sum::<u64>()
+                    .fold(0_u64, u64::saturating_add)
                     .saturating_add(restored_cfg.root_dax_window_bytes),
             )?;
 
@@ -309,7 +311,7 @@ impl Vm {
                 labels: Default::default(),
                 root_dax_window_bytes: restored_cfg.root_dax_window_bytes,
                 balloon: restored_cfg.balloon,
-                nested_virtualization: false,
+                nested_virtualization: restored_kvm.nested(),
                 memory_backend_socket: restore.memory_backend_socket,
                 cpu_template: restored_cpu_template.clone().unwrap_or_default(),
                 extra_disks: restored_cfg.extra_disks,

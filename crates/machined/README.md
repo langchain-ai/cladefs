@@ -33,8 +33,8 @@ CladeFS high-density stack out of the box:
   `memory_backend_socket` or an automatically managed host-local ephemeral `Kind::Memory` cell.
   The guest's RAM must hold what its `virtio_extent` driver pins for the windows at probe (about
   35 MiB a TiB) twice over (board 17376); a host whose KVM has no TDP MMU (`kvm.tdp_mmu`,
-  `kvm_intel.ept`, `kvm_amd.npt`) takes at most 512 GiB of windows a VM, as does a restore of a
-  snapshot whose guest sees VMX or SVM (booted before machined hid them); the snapshot sidecar
+  `kvm_intel.ept`, `kvm_amd.npt`) takes at most 512 GiB of windows a VM, as does any guest
+  that can see VMX or SVM, including on restore. The snapshot sidecar
   records the windows so a restore checks them before Firecracker loads it (board 17371).
 - **Virtio-balloon (`balloon: true`):** configures `free_page_reporting: true`, `deflate_on_oom:
   true`, `stats_polling_interval_s: 0` (zero idle polling wakeups).
@@ -47,6 +47,10 @@ CladeFS high-density stack out of the box:
   `ResumeMachine`, `SnapshotMachine` (persisting guest RAM directly into a `ServeMemory` memory
   cell or split flat file), `ReleaseMachineCells` / `ReopenMachineCells` (`PATCH /cladefs/root`),
   and `RestoreMachine`.
+- **Nested KVM (Linux x86_64)** requires `nested_virtualization: true`, an empty `cpu_template`,
+  and host KVM support. Root and extra DAX windows together may total at most 512 GiB,
+  including windows inferred from cell capacities. Firecracker cannot save nested vCPU
+  state, so machined refuses snapshots of these guests. Restores retain the recorded exposure.
 - **Portable CPU templates (`MachineSpec.cpu_template`):** optional portable baselines (`"auto"`,
   `"x86-64-v3"`, `"x86-64-v2"`, `"armv8.0"`, plus Firecracker static templates `T2A`/`T2CL`/
   `T2S`/`T2`/`C3`/`V1N1`) applied via Firecracker `PUT /cpu-config` (or `PUT /machine-config`
@@ -93,7 +97,7 @@ machined --images /var/lib/machined/images --state /var/lib/machined/state \
   before resuming any vCPU.
 - **Portable CPU templates (`MachineSpec.cpu_template`, Linux Firecracker):** leave empty (`""`)
   for raw host-passthrough (strict `vendor_id:cpu_family:model:stepping` match on restore; on
-  x86_64 a `PUT /cpu-config` clears only VMX and SVM, as a nested guest would make KVM allocate
+  x86_64 by default a `PUT /cpu-config` clears only VMX and SVM, as a nested guest would make KVM allocate
   ~10 bytes of host memory a page of every DAX window outside every budget, board 17371), or set
   `"auto"` (`"x86-64-v3"` on x86_64, `"armv8.0"` on aarch64), `"x86-64-v3"`, `"x86-64-v2"`,
   `"armv8.0"`, or a Firecracker static template (`"T2A"`, `"T2CL"`, `"T2S"`, `"T2"`, `"C3"`,

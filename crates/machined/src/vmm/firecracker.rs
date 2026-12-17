@@ -183,12 +183,15 @@ impl Vm {
             return Err(Status::cancelled("machine startup cancelled"));
         }
         let plan = checks::plan(&ctx.images, &spec)?;
-        let host_cpu = if plan.cpu_template == CpuTemplate::None {
+        let host_cpu = if spec.nested_virtualization {
+            HostCpu::probe_nested()?
+        } else if plan.cpu_template == CpuTemplate::None {
             HostCpu::probe_cpuinfo_only()?
         } else {
             HostCpu::probe_with_kvm()?
         };
-        let resolved_cpu = host_cpu.resolve_and_check(plan.cpu_template)?;
+        let resolved_cpu =
+            host_cpu.resolve_and_check(plan.cpu_template, spec.nested_virtualization)?;
         let cpu_fingerprint = resolved_cpu.fingerprint;
         let cpu_template_name = resolved_cpu.template_name;
         let fc_cpu_config = resolved_cpu.fc_config;
@@ -284,7 +287,8 @@ impl Vm {
             memory_bytes,
             std::iter::once(dax_bytes).chain(resolved_extras.iter().map(|&(_, _, win)| win)),
         )?;
-        kvm_mmu::host().check_windows(total_dax_bytes)?;
+        let kvm = kvm_mmu::Exposure::boot(total_dax_bytes, spec.nested_virtualization)?;
+        kvm_mmu::host().check(kvm)?;
 
         let has_network = plan.network.is_some();
         let mut cleanup = VmCleanup::create(&ctx, has_network)?;
@@ -598,7 +602,7 @@ impl Vm {
             cpu_fingerprint,
             cpu_template_name,
             root_cell,
-            kvm_mmu::Exposure { dax_window_bytes: total_dax_bytes, nesting_hidden: true },
+            kvm,
             attached_extras,
             has_network,
             caller_memory_backend,

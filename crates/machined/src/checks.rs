@@ -988,15 +988,24 @@ mod platform {
         )?;
         vsock_ports(&spec.vsock_listen_ports)?;
         labels(&spec.labels)?;
-        if spec.nested_virtualization {
-            return Err(Status::failed_precondition(
-                "nested_virtualization: Firecracker does not expose nested virtualization to Linux \
-                 KVM guests",
-            ));
-        }
         let memory_backend_socket =
             optional_host_path("memory_backend_socket", &spec.memory_backend_socket)?;
         let cpu_template = crate::vmm::cpu_template::CpuTemplate::parse(&spec.cpu_template)?;
+        if spec.nested_virtualization {
+            if !cfg!(target_arch = "x86_64")
+                || cpu_template != crate::vmm::cpu_template::CpuTemplate::None
+            {
+                return Err(Status::failed_precondition(
+                    "nested_virtualization requires Linux x86_64 with an empty cpu_template",
+                ));
+            }
+            // Unspecified windows are at least one alignment unit. Start checks actual sizes.
+            let minimum = std::iter::once(root_dax_window_bytes)
+                .chain(extra_disks.iter().map(|d| d.dax_window_bytes))
+                .map(|window| window.unwrap_or(DAX_ALIGN))
+                .fold(0_u64, u64::saturating_add);
+            crate::vmm::kvm_mmu::Exposure::boot(minimum, true)?;
+        }
         // Validate architecture compatibility up front on CreateMachine so wrong-arch templates
         // fail immediately rather than waiting until StartMachine.
         cpu_template.resolve_for_arch(std::env::consts::ARCH)?;
@@ -1110,6 +1119,18 @@ mod platform {
         let code = |spec: &proto::MachineSpec| plan(images.path(), spec).err().map(|e| e.code());
         let refused = Some(tonic::Code::InvalidArgument);
         const TIB: u64 = 1 << 40;
+        let mut nested = spec(0, 256 << 30, 256 << 30);
+        nested.nested_virtualization = true;
+        assert_eq!(code(&nested), None);
+        nested.cpu_template = "auto".into();
+        assert_eq!(code(&nested), Some(tonic::Code::FailedPrecondition));
+        nested.cpu_template.clear();
+        nested.root_dax_window_bytes += DAX_ALIGN;
+        assert_eq!(code(&nested), Some(tonic::Code::FailedPrecondition));
+        nested.root_dax_window_bytes = 0;
+        assert_eq!(code(&nested), None);
+        nested.extra_disks[0].dax_window_bytes = 512 << 30;
+        assert_eq!(code(&nested), Some(tonic::Code::FailedPrecondition));
         // The default 256 MiB guest: one window or two adding up to too much, the largest one.
         assert_eq!(code(&spec(0, 10 * TIB, 0)), refused);
         assert_eq!(code(&spec(0, 0, 10 * TIB)), refused);
