@@ -987,6 +987,10 @@ mod external_tests {
             .await
             .unwrap();
 
+        // Drain waits for embedded cells before closing control connections. Hold an
+        // otherwise unused cell so teardown cannot overtake Health/Watch delivery.
+        // The per-VM listener alone is stopped by drain and offers no such barrier.
+        let held_cell = ext_daemon.open_embedded(denied_cell).await.unwrap();
         let draining_daemon = Arc::clone(&ext_daemon);
         let drain_task = tokio::spawn(async move {
             let d = Arc::clone(&draining_daemon);
@@ -996,7 +1000,8 @@ mod external_tests {
         let reason = tokio::time::timeout(Duration::from_secs(5), server.daemon_lost())
             .await
             .expect("machined must detect external cladefsd drain via Health/Watch");
-        assert!(reason.contains("NotServing") || reason.contains("closed"), "reason: {reason}");
+        assert_eq!(reason, "external cladefsd health changed to NotServing");
+        drop(held_cell);
 
         // machined's health flips to NOT_SERVING immediately.
         let resp = mhealth
