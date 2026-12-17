@@ -94,14 +94,15 @@ if [[ "{coverage}" == "1" ]]; then
     "$src/scripts/config" --file "$src/.config" --enable DEBUG_FS --enable GCOV_KERNEL
 fi
 
-make_args=(ARCH="{arch}")
+# Use the same linker for Kconfig probes and the build, including cross builds.
+make_args=(LD=ld.lld ARCH="{arch}")
 if [[ "{guestarch}" != "$(uname -m)" ]]; then
     make_args+=(CROSS_COMPILE="{guestarch}-linux-gnu-")
 fi
 make -C "$src" "${{make_args[@]}}" olddefconfig
 bash "$configs/check-podman.sh" "$src/.config"
 
-for opt in VIRTIO_EXTENT VIRTIO_PMEM XFS_FS SERIAL_8250_CONSOLE FTRACE BPF_EVENTS PANIC_ON_OOPS VIRTUALIZATION KVM; do
+for opt in LD_IS_LLD DEBUG_INFO_BTF VIRTIO_EXTENT VIRTIO_PMEM XFS_FS SERIAL_8250_CONSOLE FTRACE BPF_EVENTS PANIC_ON_OOPS VIRTUALIZATION KVM; do
     grep -q "^CONFIG_${{opt}}=y" "$src/.config" || {{ echo "missing CONFIG_${{opt}}=y" >&2; exit 1; }}
 done
 grep -q '^CONFIG_PANIC_TIMEOUT=-1' "$src/.config"

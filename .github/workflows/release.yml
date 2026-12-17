@@ -101,7 +101,7 @@ jobs:
       - name: Install guest kernel build tools
         uses: ./.github/actions/apt-install
         with:
-          packages: flex bison bc cpio libelf-dev libssl-dev dwarves binutils
+          packages: flex bison bc cpio libelf-dev libssl-dev dwarves lld binutils
       - name: Rust, as rust-toolchain.toml pins it
         run: rustup toolchain install
       - name: Build guest kernel

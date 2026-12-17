@@ -39,7 +39,8 @@ case "$arch" in
         ;;
     *) echo "Unsupported architecture: $arch" >&2; exit 2 ;;
 esac
-make_args=(ARCH="$arch")
+# Use the same linker for Kconfig probes and the build, including cross builds.
+make_args=(LD=ld.lld ARCH="$arch")
 strip_bin=strip
 if [[ $guestarch != $(uname -m) ]]; then
     make_args+=(CROSS_COMPILE="$guestarch-linux-gnu-")

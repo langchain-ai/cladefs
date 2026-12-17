@@ -92,6 +92,10 @@ class GuestKernelBuild(unittest.TestCase):
             (0, f"{self.work / 'out' / 'x86_64' / 'vmlinux'}\n", ""),
         )
         self.assertTrue(self.built())
+        calls = (self.directory / "fake" / "make").read_text().splitlines()
+        self.assertEqual([call.split()[-1] for call in calls], ["olddefconfig", "vmlinux"])
+        for call in calls:
+            self.assertIn("LD=ld.lld", call.split())
 
     def test_refuses_a_kernel_that_loses_podman_networking(self):
         # A base change can make olddefconfig discard an overlay option.
