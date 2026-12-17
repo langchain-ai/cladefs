@@ -592,6 +592,11 @@ impl Bucket for SimBucket {
         Some(Box::pin(async move { Ok(crate::bucket::get(&*root, layout::EVENTS).await?) }))
     }
 
+    /// A test's: no host's stop reaches it.
+    fn stopping(&self) -> impl Future<Output = ()> + Send {
+        std::future::pending()
+    }
+
     fn ratchet(&self) -> &formats::Ratchet {
         &self.ratchet
     }
@@ -741,6 +746,10 @@ impl Bucket for Direct {
 
     fn random_u64(&self) -> u64 {
         self.0.random_u64()
+    }
+
+    fn stopping(&self) -> impl Future<Output = ()> + Send {
+        self.0.stopping()
     }
 
     fn ratchet(&self) -> &formats::Ratchet {

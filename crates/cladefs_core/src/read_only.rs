@@ -46,6 +46,16 @@ type Monotonic = std::time::Instant;
 /// Maximum open retry attempts when the cell head advances or is mid-take during open.
 const MAX_OPEN_RETRIES: usize = 8;
 
+/// Waits before the open's retry after `attempt` found its cell's take mid-way, as a trusted read
+/// does ([`bucket_cell::states::wait_out_take`]): `ESTALE`, the open's answer once its retries are
+/// spent, at once if its host stops first (board 18482).
+async fn retry_after_take(bucket: &impl bucket_cell::Bucket, attempt: usize) -> Result<(), Error> {
+    match bucket_cell::states::wait_out_take(bucket, attempt as u32 + 1).await {
+        Ok(()) => Ok(()),
+        Err(_stopped) => Err(Errno::ESTALE.into()),
+    }
+}
+
 /// Retry interval when a background pin refresh hits a transient bucket error.
 const TRANSIENT_REFRESH_RETRY: Duration = Duration::from_secs(5);
 
@@ -715,7 +725,7 @@ impl ReadOnlyCell {
                 Ok(read) => read,
                 Err(bucket_cell::Error::Raced) => {
                     if attempt + 1 < MAX_OPEN_RETRIES {
-                        bucket.pause(attempt as u32 + 1).await;
+                        retry_after_take(&*bucket, attempt).await?;
                     }
                     continue;
                 }
@@ -735,7 +745,7 @@ impl ReadOnlyCell {
             }
             if found.mid_take() {
                 if attempt + 1 < MAX_OPEN_RETRIES {
-                    bucket.pause(attempt as u32 + 1).await;
+                    retry_after_take(&*bucket, attempt).await?;
                 }
                 continue;
             }
@@ -796,7 +806,7 @@ impl ReadOnlyCell {
                         // Preserve the open error. An unreleased pin expires with its lease.
                         let _ = pin.release(&*bucket).await;
                         if attempt + 1 < MAX_OPEN_RETRIES {
-                            bucket.pause(attempt as u32 + 1).await;
+                            retry_after_take(&*bucket, attempt).await?;
                         }
                         continue;
                     }

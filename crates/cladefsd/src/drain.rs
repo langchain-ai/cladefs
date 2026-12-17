@@ -15,7 +15,8 @@
 //! 2. The daemon drains: its mounted disks' reads fail (`super::mounted`, board 15893), so that
 //!    nothing they wait for holds an unmount in flight; its VM sockets take no more connections,
 //!    the daemon's own and every tenant's, their listeners shut down; the control API refuses
-//!    calls (`UNAVAILABLE`); its FUSE disk files' images are committed and let go of, their
+//!    calls (`UNAVAILABLE`); its buckets hear it stops, so that a wait on another host's take
+//!    gives up (`bucket_cell::Bucket::stopping`, board 18482); its FUSE disk files' images are committed and let go of, their
 //!    requests failing from then on, their mount detached, lazily if something has it open
 //!    (`crate::fuse`, board 16153); and every VM process's connection is closed, its VM told its daemon went, as at any daemon's
 //!    exit (`CladefsdLost`), its requests received served, its commits made durable and uploaded,
@@ -196,6 +197,11 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
         daemon.host.local().set_wal_drain(true);
     }
     daemon.draining.send_replace(true);
+    // cladefs: its buckets told it stops, so that what waits through them on another host's
+    // progress, as a fork's read of a parent another host is taking (whose taker may have crashed,
+    // its take never to end), gives up now with the answer its waits give once spent, rather than
+    // holding the calls and connections waited for below for their length (board 18482).
+    cladefs_core::host_cell::stop_buckets_on(&daemon.host);
     daemon.wal_drainers.cancel_all();
     // cladefs: before waiting for anything, as what a mounted disk's reads wait for may hold an
     // unmount in flight (hotbed review 516 #3307).

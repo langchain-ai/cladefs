@@ -408,6 +408,14 @@ pub trait Bucket: BucketSend + BucketSync + 'static {
         std::future::ready(())
     }
 
+    /// cladefs: completes once the host this bucket serves stops, as its daemon drains (board
+    /// 18482): a wait on another host's progress, which nothing this host does ends (a take
+    /// mid-way, [`crate::states::wait_out_take`]), gives up then with the answer it gives once its
+    /// waits are spent, rather than holding the drain for their length. Never, of a bucket no
+    /// host's stop reaches. No default, as a wrapper that did not pass its bucket's on would keep
+    /// its waits from it unseen.
+    fn stopping(&self) -> impl Future<Output = ()> + BucketSend;
+
     /// cladefs: the checkpoints' states the recoveries reading through it decoded, which they
     /// share, if it keeps them: a host's bucket does, so that the forks of a base it opens decode
     /// the checkpoint they start from once (TASK-92.55).

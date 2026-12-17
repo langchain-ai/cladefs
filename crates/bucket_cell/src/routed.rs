@@ -56,6 +56,37 @@ pub struct RoutedBucket<B: Bucket = ObjectBucket> {
     route: Option<Route<B>>,
     mirrored: Mutex<BTreeMap<layout::CellId, (bool, Instant)>>,
     mirrors: crate::mirror::Mirrors,
+    /// cladefs: its host's stop ([`Bucket::stopping`], board 18482).
+    stopping: Stopping,
+}
+
+/// cladefs: a host's stop, which every bucket it keeps hears ([`Bucket::stopping`], board 18482):
+/// told once, for good, as its daemon drains. Of a bucket given none, never told.
+#[derive(Clone)]
+pub struct Stopping(Arc<tokio::sync::watch::Sender<bool>>);
+
+impl Default for Stopping {
+    fn default() -> Self {
+        Self(Arc::new(tokio::sync::watch::channel(false).0))
+    }
+}
+
+impl Stopping {
+    /// Tells every bucket holding it that its host stops.
+    pub fn stop(&self) {
+        self.0.send_replace(true);
+    }
+
+    /// Completes once its host stops ([`Self::stop`]): at once if it has.
+    pub fn stopped(&self) -> impl Future<Output = ()> + Send + 'static {
+        let mut told = self.0.subscribe();
+        async move {
+            // Its sender gone, every holder of it gone with it: never told, not told it stopped.
+            if told.wait_for(|stopped| *stopped).await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
 }
 
 impl<B: Bucket> RoutedBucket<B> {
@@ -67,6 +98,7 @@ impl<B: Bucket> RoutedBucket<B> {
             route: Some(Route { resolve, home: Mutex::default(), members: Mutex::default() }),
             mirrored: Mutex::default(),
             mirrors: crate::mirror::Mirrors::default(),
+            stopping: Stopping::default(),
         }
     }
 
@@ -78,6 +110,7 @@ impl<B: Bucket> RoutedBucket<B> {
             route: None,
             mirrored: Mutex::default(),
             mirrors: crate::mirror::Mirrors::default(),
+            stopping: Stopping::default(),
         }
     }
 
@@ -107,6 +140,12 @@ impl<B: Bucket> RoutedBucket<B> {
         self.loss_key
             .set(key)
             .map_err(|_| crate::Error::Corrupt("WAL loss key already installed".into()))
+    }
+
+    /// cladefs: hears `stopping`, its host's stop ([`Bucket::stopping`], board 18482).
+    pub fn with_stopping(mut self, stopping: Stopping) -> Self {
+        self.stopping = stopping;
+        self
     }
 
     /// Its own unrouted home bucket: shared directly with zero shadow clone (board 6023).
@@ -749,6 +788,14 @@ impl<B: Bucket> Bucket for RoutedBucket<B> {
 
     fn pause(&self, failures: u32) -> impl Future<Output = ()> + Send {
         self.home.pause(failures)
+    }
+
+    /// Its host's stop, or its home bucket's.
+    fn stopping(&self) -> impl Future<Output = ()> + Send {
+        let (host, home) = (self.stopping.stopped(), self.home.stopping());
+        async move {
+            futures::future::select(std::pin::pin!(host), std::pin::pin!(home)).await;
+        }
     }
 }
 

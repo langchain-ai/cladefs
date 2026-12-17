@@ -1817,6 +1817,11 @@ impl Bucket for ObjectBucket {
         tokio::time::sleep(backoff(failures))
     }
 
+    /// No host's stop reaches it: its host's bucket wraps it ([`crate::routed::Stopping`]).
+    fn stopping(&self) -> impl Future<Output = ()> + Send {
+        std::future::pending()
+    }
+
     fn ratchet(&self) -> &formats::Ratchet {
         &self.ratchet
     }

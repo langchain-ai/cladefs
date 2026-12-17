@@ -158,12 +158,18 @@ pub struct State {
     /// (board 15097, review 318 #1840).
     loss_key: Arc<std::sync::OnceLock<extent_keys::Secret>>,
     mirror_limiter: bucket_cell::mirror::MirrorLimiter,
+    /// cladefs: the host's stop, which every bucket it keeps hears (board 18482).
+    stopping: bucket_cell::routed::Stopping,
 }
 
 impl State {
-    /// All URLs opened by this host use the same operator configuration.
+    /// All URLs opened by this host use the same operator configuration, and hear the host's
+    /// stop (board 18482).
     pub fn routed(&self, bucket: RoutedBucket) -> RoutedBucket {
-        bucket.with_mirror_limiter(self.mirror_limiter.clone()).with_loss_key(self.loss_key.clone())
+        bucket
+            .with_mirror_limiter(self.mirror_limiter.clone())
+            .with_loss_key(self.loss_key.clone())
+            .with_stopping(self.stopping.clone())
     }
 
     pub fn new(ratchet: Arc<formats::Ratchet>) -> Self {
@@ -175,6 +181,7 @@ impl State {
             ratchet,
             loss_key: Default::default(),
             mirror_limiter: bucket_cell::mirror::MirrorLimiter::default(),
+            stopping: bucket_cell::routed::Stopping::default(),
         }
     }
 
@@ -196,6 +203,14 @@ impl State {
             .get_or_init(|| Arc::new(bucket_cell::object_bucket::Registered::from_env()))
             .clone()
     }
+}
+
+/// cladefs: tells every bucket `host` keeps, and every one it opens from now on, that `host` stops,
+/// as its daemon drains (board 18482): what waits on another host's progress through them, as a
+/// fork's read of a parent another host is taking, gives up from then on, rather than holding the
+/// drain ([`bucket_cell::Bucket::stopping`]).
+pub fn stop_buckets_on(host: &crate::Host) {
+    host.host_cells().stopping.stop();
 }
 
 /// The bucket at `url` in `state`.

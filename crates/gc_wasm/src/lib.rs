@@ -412,6 +412,11 @@ mod wasm_api {
             }
         }
 
+        /// A collector in a browser or Worker serves no host that stops.
+        async fn stopping(&self) {
+            std::future::pending::<()>().await;
+        }
+
         fn ratchet(&self) -> &bucket_cell::gates::Ratchet {
             &self.ratchet
         }

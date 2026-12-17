@@ -1556,6 +1556,132 @@ fn deleted_local_fork_ends_while_its_parent_stays_mid_take() {
     }
 }
 
+/// Board 18482 (nightly `nightly-rewindvm-bjq4`, recording `6fb1e0d806ca5103`): an ephemeral
+/// `ForkCell` whose parent another host leaves mid-take once the fork's reference landed waits that
+/// take out (`states::trusted_waiting`, ~11 s) and holds the drain, which waits for the control
+/// API's calls, that long: the nightly's host-b, its peer's taker crashed, missed the cluster
+/// audit's 3 s to exit on SIGTERM. Draining, the daemon's buckets hear it stops: the wait gives up
+/// with the refusal its waits give once spent, the fork refused, the drain done within that bound.
+#[test]
+fn drain_ends_a_forks_wait_for_its_parents_take_mid_way() {
+    use crate::cells;
+    use crate::control::proto::ForkCellRequest;
+    use std::sync::{Mutex, mpsc};
+    use std::time::{Duration, Instant};
+    /// What the RewindVM cluster audit gives a daemon to exit on SIGTERM
+    /// (`cladefs-cluster-audit`'s `--check-drain-ms`, `DEFAULT_CLUSTER_DRAIN_MS`).
+    const AUDITED: Duration = Duration::from_secs(3);
+    host();
+    let daemon = crate::Daemon::process();
+    let dir = tempfile::tempdir().unwrap();
+    let root = host_fs::canonicalize(dir.path()).unwrap();
+    let path = root.join("base");
+    let (client, served) = connect(&path, 1 << 24);
+    let cell = cladefs_core::CellId { tenant: 0, id: client.cell() };
+    write(&client, ExtentId { cell: cell.id, sequence: 1 }, 0, &pattern(86, BLOCK)).unwrap();
+    client.commit(None).unwrap();
+    drop(client);
+    served.join().unwrap();
+    let version = control(cells::make_version(daemon, path.clone(), None)).unwrap();
+    control(cells::sync(daemon, path)).unwrap();
+    daemon.configure_disks(&[root.join("disk")]).unwrap();
+    control(cladefs_core::ephemeral_host::open_on(&daemon.host, &root.join("ephemeral"))).unwrap();
+    let bucket = crate::storage::daemon_bucket_on(daemon).unwrap();
+    let socket = root.join("control.sock");
+    let tenants = root.join("tenants");
+    std::fs::create_dir(&tenants).unwrap();
+    let listener = UnixListener::bind(&socket).unwrap();
+    let serving = std::sync::Arc::clone(daemon);
+    std::thread::spawn(move || {
+        // Ends with the drain, which shuts its listener.
+        let _ = crate::control::serve_control_on(&serving, listener, tenants);
+    });
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let mut caller = runtime.block_on(async {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Ok(caller) = crate::control::connect(&socket).await {
+                return caller;
+            }
+            assert!(Instant::now() < deadline, "the control socket never answered");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    let (reached, waiting) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    let released = Mutex::new(released);
+    // Held, the fork's reference landed, until the parent is mid-take: as on the nightly's host-b,
+    // where the peer's take began after the fork read its version, and the peer crashed in it.
+    fail::cfg_callback("ephemeral::referred", move || {
+        let _ = reached.send(());
+        // Held until released, or until the test fails and drops its sender: never a deadline of
+        // its own, which a slow host would turn into a panic inside the fork.
+        tokio::task::block_in_place(|| {
+            let _ = released.lock().unwrap().recv();
+        });
+    })
+    .unwrap();
+    let forking = runtime.spawn(async move {
+        caller
+            .fork_cell(ForkCellRequest {
+                version,
+                tenant: cell.tenant,
+                cell: cell.id,
+                persistent: Some(false),
+                ..Default::default()
+            })
+            .await
+    });
+    // Reached, or the fork answered first, which the test says.
+    let until = Instant::now() + Duration::from_secs(30);
+    while waiting.recv_timeout(Duration::from_millis(50)).is_err() {
+        if forking.is_finished() {
+            panic!(
+                "the fork answered before its reference landed: {:?}",
+                runtime.block_on(forking)
+            );
+        }
+        assert!(Instant::now() < until, "the fork never reached its reference's landing");
+    }
+    // The parent claimed by a taker that dies before its first state: mid-take for good.
+    let found = control(bucket_cell::head::read(&*bucket, cell)).unwrap();
+    let token = found.head().unwrap().unwrap().token;
+    let taking = bucket_cell::head::Taking {
+        holder: 0x1848_2dead,
+        token,
+        kind: None,
+        keys: None,
+        for_promotion: false,
+        without_states: false,
+        wal: None,
+        force_drop_wal: false,
+        require_wal: None,
+        level: None,
+        ordered_recovery_epochs: Vec::new(),
+        require_ordered_lineage: false,
+    };
+    control(bucket_cell::head::take(&*bucket, cell, found, &taking)).unwrap();
+    let parent = control(bucket_cell::head::get(&*bucket, cell)).unwrap().unwrap();
+    assert!(parent.mid_take(), "the parent is left mid-take");
+    fail::remove("ephemeral::referred");
+    release.send(()).unwrap();
+    assert_eq!(daemon.calls_work.count(), 1, "the fork's call is in flight as the drain begins");
+    let began = Instant::now();
+    let drained = daemon.block_on(crate::drain::drain_daemon(daemon, Duration::from_secs(60)));
+    let took = began.elapsed();
+    assert_eq!(drained, Ok(()), "the drain left work behind");
+    assert!(
+        took < AUDITED,
+        "the drain took {took:?}, waiting out a take mid-way that no work of this host's ends"
+    );
+    // Refused, its parent never read trusted: answered so, or its answer lost to the control
+    // server's shutdown. Never a fork made of a parent whose take it could not wait out.
+    let answered = runtime.block_on(forking).expect("the fork's caller ended");
+    if let Ok(made) = answered {
+        panic!("a fork was made of a parent mid-take: {:?}", made.into_inner());
+    }
+}
+
 /// Board 17483: what the control API asks of a cell held for a process it is served to, the
 /// memory cell a VM's memory backend serves, waits for its server to let it go once that process
 /// is gone, as for a connection whose VM process hung up, rather than being refused `EBUSY` for a

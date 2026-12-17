@@ -426,6 +426,10 @@ mod tests {
             self.bucket.now()
         }
 
+        fn stopping(&self) -> impl Future<Output = ()> + Send {
+            self.bucket.stopping()
+        }
+
         fn ratchet(&self) -> &formats::Ratchet {
             self.bucket.ratchet()
         }

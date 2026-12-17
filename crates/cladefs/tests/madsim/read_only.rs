@@ -60,6 +60,10 @@ impl bucket_cell::Bucket for AheadBucket {
     fn now(&self) -> u64 {
         self.inner.now().saturating_add(self.ahead_ms.load(Ordering::Relaxed))
     }
+    fn stopping(&self) -> impl std::future::Future<Output = ()> + Send {
+        self.inner.stopping()
+    }
+
     fn ratchet(&self) -> &formats::Ratchet {
         self.inner.ratchet()
     }

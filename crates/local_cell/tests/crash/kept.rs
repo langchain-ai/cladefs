@@ -232,6 +232,10 @@ impl bucket_cell::Bucket for Cut {
         self.bucket.pause(failures)
     }
 
+    fn stopping(&self) -> impl Future<Output = ()> + Send {
+        self.bucket.stopping()
+    }
+
     fn ratchet(&self) -> &bucket_cell::gates::Ratchet {
         self.bucket.ratchet()
     }
