@@ -225,17 +225,58 @@ pub async fn boot_at(seat: Seat, root: &Path, home: Home, kept: Kept) {
     boot_daemon(seat, root, home, kept, None).await;
 }
 
-/// The fuzzer owns its registry for one input and issues no extra bucket requests
-/// after boot. A gate check here would change the seed's fault schedule.
-pub async fn boot_fuzz(
-    host: u8,
-    root: PathBuf,
-    bucket: Arc<RoutedBucket>,
-    kept: Kept,
-    registry: Arc<DaemonRegistry<u8>>,
-) {
-    boot_daemon(Seat::host(host, kept), &root, Home::Shared(bucket), kept, Some((host, &registry)))
-        .await;
+/// The seed runner and byte-tape fuzzer share the topology and boot path.
+/// Each fuzz input has its own daemon registry and skips post-boot gate
+/// reads, which would otherwise change its schedule of bucket faults.
+#[derive(Clone)]
+pub enum World {
+    Seeded,
+    Fuzz(Arc<DaemonRegistry<u8>>),
+}
+
+impl World {
+    pub fn hosts(
+        &self,
+        count: u8,
+        bucket: &Arc<RoutedBucket>,
+        kept: Kept,
+    ) -> (Vec<madsim::runtime::NodeHandle>, Vec<PathBuf>) {
+        let base = match self {
+            Self::Seeded => ROOTS,
+            Self::Fuzz(_) => "/fuzz-hosts",
+        };
+        let roots: Vec<_> =
+            (1..=count).map(|host| Path::new(base).join(format!("host{host}"))).collect();
+        let nodes = (1..=count)
+            .zip(&roots)
+            .map(|(host, root)| {
+                let (root, bucket, world) = (root.clone(), bucket.clone(), self.clone());
+                node_local::build_node(
+                    |b| b.name(format!("host{host}")).ip(host_ip(host)),
+                    move || {
+                        let (root, home, world) =
+                            (root.clone(), Home::Shared(bucket.clone()), world.clone());
+                        async move {
+                            let fuzz = match &world {
+                                Self::Seeded => None,
+                                Self::Fuzz(registry) => Some((host, registry.as_ref())),
+                            };
+                            boot_daemon(Seat::host(host, kept), &root, home, kept, fuzz).await
+                        }
+                    },
+                )
+            })
+            .collect();
+        (nodes, roots)
+    }
+
+    pub fn manager(&self) -> madsim::runtime::NodeHandle {
+        let name = match self {
+            Self::Seeded => "vm manager",
+            Self::Fuzz(_) => "fuzz-manager",
+        };
+        madsim::runtime::Handle::current().create_node().name(name).ip(host_ip(100)).build()
+    }
 }
 
 async fn boot_daemon(

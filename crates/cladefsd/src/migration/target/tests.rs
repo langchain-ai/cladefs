@@ -289,6 +289,38 @@ fn prepares_naming_what_this_host_is_not_are_refused_first() {
     assert_eq!(listed(outside.path()), vec!["alias".to_owned()], "nothing made");
 }
 
+/// The inverse of an immediate retry after a refusal. If the timer
+/// wins, the worker still owns staging and the next Prepare must wait.
+#[test]
+fn timed_out_retirement_fences_the_child_through_detached_cleanup() {
+    let daemon = Daemon::new();
+    let dir = tempfile::tempdir().unwrap();
+    let (_host, root) = target_host(&daemon, dir.path());
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let cell = root.join("vm");
+    let child = CellId { tenant: 1, id: 7 };
+    runtime.block_on(prepare(&daemon, prepare_of(1, &cell))).unwrap();
+    let blocked = daemon.migrations.before_retire_reply.try_lock().unwrap();
+    let error = runtime.block_on(async {
+        // Only the caller's clock advances. The daemon runs the
+        // DELETE and staging cleanup on its own runtime.
+        tokio::time::pause();
+        let result = give_up(daemon.clone(), 1).await;
+        tokio::time::resume();
+        result.unwrap_err()
+    });
+    assert_eq!(error.code(), tonic::Code::Unavailable);
+    assert!(error.message().contains("timed out"), "{error}");
+    let retry = runtime.block_on(prepare(&daemon, prepare_of(2, &cell)));
+    assert_eq!(retry.unwrap_err().code(), tonic::Code::Unavailable);
+    assert!(staging(&cell, 1).is_dir());
+    drop(blocked);
+    until("retirement did not finish", || !daemon.migrations.is_retiring(child));
+    assert!(!staging(&cell, 1).exists());
+    runtime.block_on(prepare(&daemon, prepare_of(2, &cell))).unwrap();
+    runtime.block_on(abort(&daemon, MigrateAbortRequest { migration: 2 })).unwrap();
+}
+
 /// Board 8455: a hand-over naming every file it staged whole is refused if the cell they
 /// make does not open as the cell prepared: a cell directory of another build's format,
 /// its description's first line another, which its first opening would refuse (`ENOTSUP`)
@@ -313,6 +345,9 @@ fn hand_overs_of_cells_that_do_not_open_are_refused() {
         local_cell::FORMAT.current,
         "x".repeat(64 << 10)
     );
+    // Let the next Prepare run while the worker that sent the first
+    // refusal is still alive. Its reply must already release the child.
+    let _pause = daemon.migrations.after_retire_reply.try_lock().unwrap();
     for (migration, bytes) in [(0x21, other), (0x23, long.into_bytes())] {
         let len = bytes.len() as u64;
         let cell = root.join("vm");

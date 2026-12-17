@@ -497,6 +497,11 @@ pub(super) struct State {
     /// #2965). Blocks any replacement migration from reusing the reference key or touching the
     /// child's journal entry until the in-flight bucket DELETE finishes.
     retiring_children: Mutex<HashSet<CellId>>,
+    /// Force either side of the retirement reply to run first (boards 15836, 17891).
+    #[cfg(test)]
+    before_retire_reply: tokio::sync::Mutex<()>,
+    #[cfg(test)]
+    after_retire_reply: tokio::sync::Mutex<()>,
     /// `(child, origin.parent, origin.at, bucket)` bucket reference keys (matching
     /// `layout::ephemeral_reference`, which omits `origin.epoch`) for which an earlier `retire`
     /// failed ambiguously or was interrupted by daemon drain, so this daemon refuses to reuse that
@@ -520,6 +525,10 @@ impl State {
             incoming_gen,
             verified_accepted: Mutex::new(HashSet::new()),
             retiring_children: Mutex::new(HashSet::new()),
+            #[cfg(test)]
+            before_retire_reply: tokio::sync::Mutex::new(()),
+            #[cfg(test)]
+            after_retire_reply: tokio::sync::Mutex::new(()),
             tainted_refs: Mutex::new(HashSet::new()),
         }
     }

@@ -130,22 +130,7 @@ fn hosts_keeping(
     bucket: &Arc<RoutedBucket>,
     kept: Kept,
 ) -> (Vec<madsim::runtime::NodeHandle>, Vec<PathBuf>) {
-    let roots: Vec<PathBuf> =
-        (1..=count).map(|host| Path::new(ROOTS).join(format!("host{host}"))).collect();
-    let nodes = (1..=count)
-        .zip(&roots)
-        .map(|(host, root)| {
-            let (root, bucket) = (root.clone(), bucket.clone());
-            node_local::build_node(
-                |b| b.name(format!("host{host}")).ip(control(host).ip()),
-                move || {
-                    let (root, home) = (root.clone(), Home::Shared(bucket.clone()));
-                    async move { boot(host, &root, home, kept).await }
-                },
-            )
-        })
-        .collect();
-    (nodes, roots)
+    World::Seeded.hosts(count, bucket, kept)
 }
 
 /// A guest of this host's daemon, once it serves.
@@ -161,8 +146,7 @@ async fn guest() -> cladefs::cladefsd::guest::Guest {
 
 /// The VM manager's node, which calls the hosts' control APIs.
 fn manager() -> madsim::runtime::NodeHandle {
-    let handle = madsim::runtime::Handle::current();
-    handle.create_node().name("vm manager").ip("10.0.0.100".parse().unwrap()).build()
+    World::Seeded.manager()
 }
 
 #[madsim::test]

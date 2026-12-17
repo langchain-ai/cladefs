@@ -14,10 +14,9 @@
 
 #[path = "madsim/world.rs"]
 pub mod world;
-use world::{Kept, SCHEDULED_EVERY, boot_fuzz, host_ip};
+use world::{Kept, World, seeded_bucket};
 
 use bucket_cell::faults::Odds;
-use bucket_cell::object_bucket::ObjectBucket;
 use cladefs::cladefsd::control::proto::{
     CellKind, CreateCellRequest, DropCellRequest, ForkCellRequest, MakeVersionRequest,
     StatCellRequest, SyncCellRequest, cladefsd_client::CladefsdClient,
@@ -26,15 +25,12 @@ use cladefs::{CellId, Commit, Errno, ExtentId};
 use fuzz_engine::{FuzzConfig, InputCursor, StateTrace};
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::Hash;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 #[global_allocator]
 static ALLOCATOR: fuzz_engine::BoundedAlloc = fuzz_engine::BoundedAlloc;
 
-/// Simulated filesystem root holding per-host directories.
-const ROOTS: &str = "/fuzz-hosts";
 /// Block size used for extent payloads (4 KiB).
 const BLOCK_LEN: usize = 4096;
 /// Maximum number of simultaneously tracked cells per fuzz schedule.
@@ -496,37 +492,12 @@ fn run_madsim_schedule(input: &[u8], states: &mut StateTrace) {
 
         let objects = Arc::new(object_store::memory::InMemory::new());
         let initial_odds = if initial_faults_on { fault_odds } else { Odds::NONE };
-        let seeded = Arc::new(bucket_cell::faults::Seeded::new(
-            objects,
-            madsim::rand::random(),
-            initial_odds,
-        ));
-        madsim::task::spawn(seeded.clone().schedule(SCHEDULED_EVERY));
-        let gate = seeded.gate();
-        let backend = bucket_cell::faults::SeededBackend(seeded);
-        let bucket = Arc::new(ObjectBucket::new(Arc::new(backend), "").unrouted());
-
+        let (bucket, gate) = seeded_bucket(objects, initial_odds, Duration::ZERO);
         let registry = DaemonRegistry::default();
-        let node_ids: Vec<madsim::task::NodeId> = (1..=2u8)
-            .map(|host| {
-                let root = Path::new(ROOTS).join(format!("host{host}"));
-                let bucket = bucket.clone();
-                let reg = registry.clone();
-                node_local::build_node(
-                    |b| b.name(format!("host{host}")).ip(host_ip(host)),
-                    move || {
-                        boot_fuzz(host, root.clone(), bucket.clone(), features, reg.clone())
-                    },
-                )
-                .id()
-            })
-            .collect();
-
-        let manager = madsim::runtime::Handle::current()
-            .create_node()
-            .name("fuzz-manager")
-            .ip("10.0.0.100".parse().unwrap())
-            .build();
+        let world = World::Fuzz(registry.clone());
+        let (nodes, _) = world.hosts(2, &bucket, features);
+        let node_ids: Vec<_> = nodes.into_iter().map(|node| node.id()).collect();
+        let manager = world.manager();
 
         let mut cells: Vec<CellModel> = Vec::new();
         let mut next_token: u64 = 10;
