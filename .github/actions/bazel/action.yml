@@ -5,7 +5,7 @@
 # Installs pinned Bazelisk v1.30.0 (verified by SHA-256) and, on Linux, the lld .bazelrc's exec
 # links use, and configures persistent Bazel repository + disk caches via ~/.bazelrc for CI jobs.
 #
-# Cache layout (v3 repo / v2 disk):
+# Cache layout (v3 repo / v3 disk):
 # - Repository + Bazelisk cache (`bazel-repo-v3-*`, falling back to `v2`) is shared per
 #   (OS, arch, repo-group) and excludes `.bazelrc` from its key so flag tweaks stay warm.
 #   `BAZELISK_HOME` is pinned to `~/.cache/bazelisk` (seeded from `$XDG_CACHE_HOME/bazelisk`
@@ -19,7 +19,7 @@
 #   read-only so faster subsets (`unit`, `scripts`) cannot lock out madsim/shuttle crates.
 #   `--repo_contents_cache=` disables Bazel 9's multi-GiB unpacked `contents/` directory so only
 #   compact compressed archives are cached.
-# - Disk cache (`bazel-disk-v2-*`) is scoped strictly to `inputs.cache-key` (no cross-job fallback
+# - Disk cache (`bazel-disk-v3-*`) is scoped strictly to `inputs.cache-key` (no cross-job fallback
 #   that would restore 3 GiB of musl outputs into a glibc madsim job and snowball cache size), and
 #   is skipped automatically when a worker-level `--remote_cache` is already active (Hotbed CI) or
 #   for `scripts` (which runs `bazel query` only and builds no actions).
@@ -71,7 +71,7 @@ runs:
         fi
         echo "query-only=$query_only" >> "$GITHUB_OUTPUT"
         # When Hotbed CI (or a runner) already configured a worker-level --remote_cache, or for
-        # query-only jobs, skip per-job bazel-disk-v2 tarball restore/save.
+        # query-only jobs, skip per-job bazel-disk-v3 tarball restore/save.
         use_disk_cache=true
         if [[ $query_only == true ]]; then
           use_disk_cache=false
@@ -83,6 +83,9 @@ runs:
           fi
         done
         echo "use-disk-cache=$use_disk_cache" >> "$GITHUB_OUTPUT"
+        # An exact hit suppresses the post-job save. Refresh once per UTC day
+        # per configuration, keeping archive churn independent of push rate.
+        echo "disk-day=$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
     - name: Restore and save Bazel repository and Bazelisk cache
       if: steps.cache-meta.outputs.save-repo == 'true'
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -116,9 +119,10 @@ runs:
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ~/.cache/cladefs-bazel/disk
-        key: bazel-disk-v2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache-key }}-${{ hashFiles('.bazelversion', '.bazelrc', 'MODULE.bazel', 'MODULE.bazel.lock', 'Cargo.lock', 'tools/bazel/**') }}
+        key: bazel-disk-v3-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache-key }}-${{ hashFiles('.bazelversion', '.bazelrc', 'MODULE.bazel', 'MODULE.bazel.lock', 'Cargo.lock', 'tools/bazel/**') }}-${{ steps.cache-meta.outputs.disk-day }}
         restore-keys: |
-          bazel-disk-v2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache-key }}-
+          bazel-disk-v3-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache-key }}-${{ hashFiles('.bazelversion', '.bazelrc', 'MODULE.bazel', 'MODULE.bazel.lock', 'Cargo.lock', 'tools/bazel/**') }}-
+          bazel-disk-v3-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache-key }}-
     # .bazelrc links every Linux exec-platform binary (rules_rust's process_wrapper, proc-macros,
     # build scripts, host tools) with `--host_linkopt=-fuse-ld=lld`, which finds the system's
     # ld.lld: only target links take the hermetic one (//tools/bazel:rust_lld). This action is
