@@ -179,6 +179,12 @@ transient //crates/cladefsd:cladefsd_test cladefsd/src/tests/transient.rs cells_
   testing_control.rs tests.rs tests/f_disk.rs tests/hostile.rs tests/soak.rs tests/stream.rs
   tests/surfaces.rs tests/transient.rs zpages/mod.rs zpages/pprof.rs
 
+crate confine production
+hostile //crates/confine:confine_test confine/src/role/tests.rs the_gofer_is_refused_every_escape_but_its_listener_and_helper
+  fds.rs filter.rs lib.rs role.rs role/tests.rs trap.rs
+e2e //crates/confine:confine_test confine/src/spawn/tests.rs a_child_is_given_only_what_its_parent_hands_it
+  spawn.rs spawn/tests.rs
+
 crate extent_device production
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_hosts_and_one_takes_the_others_cell
   buffer.rs extent.rs fake_device.rs lib.rs
@@ -305,8 +311,6 @@ e2e //crates/sqlite_cladefs_ext:extension_test sqlite_cladefs_ext/tests/extensio
 crate unkernel_host production
 hostile //crates/unkernel_host:unkernel_host_test unkernel_host/src/w2c.rs framed_packet_reader_rejects_hostile_lengths_and_handles_fragmentation
   block.rs cpio.rs dax.rs dax/dirty.rs lib.rs shm.rs vsock.rs w2c.rs w2c_lib.rs wasi.rs
-hostile //crates/unkernel_host:unkernel_host_test unkernel_host/src/sandbox.rs helper_filter_refuses_escapes_and_allows_the_guests_host
-  sandbox.rs
 
 crate virtio_extent production
 hostile //crates/virtio_extent:virtio_extent_test virtio_extent/src/persist.rs versions_outside_the_range_and_malformed_bytes_are_refused

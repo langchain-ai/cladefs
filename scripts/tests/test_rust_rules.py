@@ -39,6 +39,7 @@ Semaphore::MAX_PERMITS;
 std::fs::read(path)?;
 host_fs::read(path)?;
 std::thread::spawn(f);
+Command::new("mke2fs").spawn();
 """
         seen = set()
         for crate in ("cladefsd", "cladefs_core", "cladefs_wire", "unkernel_host", "cladefs_gofer"):
@@ -50,7 +51,7 @@ std::thread::spawn(f);
                     self.assertIn(crate, simulated)
                 expected = {"mixed-orderings", "bytes-copied", "unbounded-semaphore",
                             "silent-fallback", "process-wide-static", "unseeded-rand",
-                            "madsim-tempfile"}
+                            "madsim-tempfile", "unconfined-spawn"}
                 expected.add("off-host-fs")
                 expected.add("async-host-fs")
                 if crate == "cladefsd":
@@ -634,6 +635,41 @@ class Patterns(unittest.TestCase):
             // Semaphore::MAX_PERMITS is no bound.
             let page_ins = Semaphore::new(Semaphore::MAX_PERMITS);
             """), [(2, "unbounded-semaphore")])
+
+
+class UnconfinedSpawn(unittest.TestCase):
+    """unconfined-spawn: a child of the daemon's, the gofer's or a helper's host's, started with
+    `Command` alone (board 17799)."""
+
+    SPAWN = """\
+        fn import(mke2fs: &Path) {
+            let child = Command::new(mke2fs).spawn();
+            let probe = std::process::Command::new("mkfs.xfs").output();
+        }
+        """
+
+    def spawns(self, path, source=SPAWN):
+        with mock.patch.object(rules, "simulated_crates", return_value={"cladefs_fs", "confine"}):
+            return [m.line for m in rules.unconfined_spawn(Path(path), textwrap.dedent(source))]
+
+    def test_a_childs_command_in_the_daemons_gofers_or_helpers_crates_is_flagged(self):
+        for path in ["crates/cladefs_fs/src/import/disk.rs", "crates/cladefs_gofer/src/main.rs",
+                     "crates/unkernel_host/src/w2c.rs"]:
+            self.assertEqual(self.spawns(path), [2, 3], path)
+
+    def test_confine_tests_binaries_and_other_crates_pass(self):
+        for path in ["crates/confine/src/spawn.rs", "crates/cladefs_fs/tests/import.rs",
+                     "crates/cladefs_fs/src/tests.rs", "crates/cladefs/src/bin/cladefsctl.rs",
+                     "crates/machined/src/vmm/firecracker.rs"]:
+            self.assertEqual(self.spawns(path), [], path)
+        self.assertEqual(self.spawns("crates/cladefs_fs/src/x.rs", """\
+            fn f() {}
+
+            #[cfg(test)]
+            mod tests {
+                fn child() { Command::new("/bin/true").status(); }
+            }
+            """), [])
 
 
 class Mutants(unittest.TestCase):

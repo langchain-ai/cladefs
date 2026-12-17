@@ -24,6 +24,7 @@ cladefs_config.workspace = true
 cladefs_core.workspace = true
 cladefs_fs.workspace = true
 cladefs_proto.workspace = true
+confine.workspace = true
 cladefs_wire.workspace = true
 event-listener.workspace = true
 extent_frame.workspace = true

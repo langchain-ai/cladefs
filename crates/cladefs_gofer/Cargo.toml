@@ -20,6 +20,7 @@ block_device.workspace = true
 cladefs_core.workspace = true
 cladefs_lisafs_guest.workspace = true
 cladefs_wire.workspace = true
+confine.workspace = true
 libc.workspace = true
 log.workspace = true
 extent_device.workspace = true

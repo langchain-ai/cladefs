@@ -26,6 +26,7 @@ cladefs_rust_library(
         exclude = ["src/tests.rs"],
     ),
     deps = [
+        "//crates/confine",
         "@crates//:anyhow",
         "@crates//:libc",
         "@crates//:log",
@@ -46,6 +47,7 @@ rust_library(
     edition = "2024",
     tags = ["manual"],
     deps = [
+        "//crates/confine",
         "@crates//:anyhow",
         "@crates//:libc",
         "@crates//:log",
@@ -59,6 +61,7 @@ rust_test(
     edition = "2024",
     link_deps = LINUX_LLD_LINK_DEPS,
     deps = [
+        "//crates/confine",
         "@crates//:anyhow",
         "@crates//:libc",
         "@crates//:log",
@@ -83,6 +86,7 @@ rust_test(
     target_compatible_with = ["@platforms//os:linux"],
     deps = [
         ":unkernel_host",
+        "//crates/confine",
         "@crates//:libc",
     ],
 )
@@ -92,6 +96,7 @@ cladefs_rust_fuzz_test(
     srcs = ["tests/fuzz_unkernel_host.rs"],
     deps = [
         ":unkernel_host",
+        "//crates/confine",
         "@crates//:anyhow",
         "@crates//:libc",
     ],

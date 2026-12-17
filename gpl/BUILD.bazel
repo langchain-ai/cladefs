@@ -265,6 +265,7 @@ rust_binary(
     deps = [
         "//crates/cladefs_core",
         "//crates/cladefs_gofer:cladefs_gofer_w2c_lib",
+        "//crates/confine",
         "//crates/unkernel_host:unkernel_host_w2c_lib",
         "@crates//:anyhow",
         "@crates//:libc",

@@ -1187,7 +1187,8 @@ impl DiskImporter {
 
     #[cfg(all(target_os = "linux", not(madsim)))]
     fn materialize_ext4(&mut self, image_path: &Path) -> anyhow::Result<()> {
-        use std::process::{Command, Stdio};
+        use confine::spawn::Spawn;
+        use std::process::Stdio;
 
         let mke2fs = mke2fs::checked(Some(self.scratch.path()))?;
         bucket_cell::buggify::probe("import_ext4_start");
@@ -1270,14 +1271,18 @@ impl DiskImporter {
         img.set_len(self.disk_size).with_context(|| format!("sizing {}", image_path.display()))?;
         drop(img);
 
-        let mut child = Command::new(&mke2fs)
+        // A tar of the tenant's files: none of the daemon's environment or descriptors (board
+        // 17799). This thread waits for it.
+        let mut spawn = Spawn::new(&mke2fs);
+        spawn
+            .command()
             .args(mke2fs::ARGS)
             .arg(image_path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .with_context(|| format!("spawning {}", mke2fs.display()))?;
+            .stderr(Stdio::piped());
+        let mut child =
+            spawn.spawn_waited_here().with_context(|| format!("spawning {}", mke2fs.display()))?;
 
         let mut stdin = child.stdin.take().expect("piped stdin");
         let mut stdout_pipe = child.stdout.take().expect("piped stdout");
@@ -1330,13 +1335,10 @@ impl DiskImporter {
             cmd_file.flush().context("flushing debugfs script")?;
             drop(cmd_file);
 
-            let output = Command::new(&debugfs)
-                .arg("-w")
-                .arg("-f")
-                .arg(&cmd_path)
-                .arg(image_path)
-                .output()
-                .with_context(|| format!("running {}", debugfs.display()))?;
+            let mut spawn = Spawn::new(&debugfs);
+            spawn.command().arg("-w").arg("-f").arg(&cmd_path).arg(image_path);
+            let output =
+                spawn.output().with_context(|| format!("running {}", debugfs.display()))?;
             let err_text = String::from_utf8_lossy(&output.stderr);
             let unexpected_err: Vec<&str> = err_text
                 .lines()
@@ -1589,8 +1591,8 @@ impl DiskImporter {
     /// the unprivileged protofile path.
     #[cfg(all(target_os = "linux", not(madsim)))]
     fn try_materialize_xfs_mounted(&self, image_path: &Path) -> anyhow::Result<MountedXfsOutcome> {
+        use confine::spawn::Spawn;
         use std::ffi::CString;
-        use std::process::Command;
 
         let mkfs_xfs = find_tool("mkfs.xfs")?;
         let mnt_path = self.scratch.path().join("xfs-mnt");
@@ -1662,13 +1664,14 @@ impl DiskImporter {
                         .with_context(|| format!("sizing {}", image_path.display()))?;
                     drop(img);
 
-                    let mut cmd = Command::new(&mkfs_xfs);
-                    cmd.args(["-q", "-b", "size=4096"]);
+                    // In this thread's mount namespace, which it waits for it in.
+                    let mut spawn = Spawn::new(&mkfs_xfs);
+                    spawn.command().args(["-q", "-b", "size=4096"]);
                     if let Some(m_opt) = xfs_mkfs_m_flag(&mkfs_xfs) {
-                        cmd.args(["-m", m_opt]);
+                        spawn.command().args(["-m", m_opt]);
                     }
-                    let output = cmd
-                        .arg(image_path)
+                    spawn.command().arg(image_path);
+                    let output = spawn
                         .output()
                         .with_context(|| format!("running {}", mkfs_xfs.display()))?;
                     if !output.status.success() {
@@ -1950,7 +1953,7 @@ impl DiskImporter {
 
     #[cfg(all(target_os = "linux", not(madsim)))]
     fn materialize_xfs_proto(&mut self, image_path: &Path) -> anyhow::Result<()> {
-        use std::process::Command;
+        use confine::spawn::Spawn;
 
         let mkfs_xfs = find_tool("mkfs.xfs")?;
         bucket_cell::buggify::probe("import_xfs_proto");
@@ -2087,17 +2090,14 @@ impl DiskImporter {
         img.set_len(self.disk_size).with_context(|| format!("sizing {}", image_path.display()))?;
         drop(img);
 
-        let mut cmd = Command::new(&mkfs_xfs);
-        cmd.args(["-q", "-b", "size=4096"]);
+        // A protofile of the tenant's names: none of the daemon's environment (board 17799).
+        let mut spawn = Spawn::new(&mkfs_xfs);
+        spawn.command().args(["-q", "-b", "size=4096"]);
         if let Some(m_opt) = xfs_mkfs_m_flag(&mkfs_xfs) {
-            cmd.args(["-m", m_opt]);
+            spawn.command().args(["-m", m_opt]);
         }
-        let output = cmd
-            .arg("-p")
-            .arg(&proto_path)
-            .arg(image_path)
-            .output()
-            .with_context(|| format!("running {}", mkfs_xfs.display()))?;
+        spawn.command().arg("-p").arg(&proto_path).arg(image_path);
+        let output = spawn.output().with_context(|| format!("running {}", mkfs_xfs.display()))?;
         if !output.status.success() {
             let err_text = String::from_utf8_lossy(&output.stderr);
             if is_enospc_message(&err_text) {
@@ -3041,18 +3041,20 @@ fn run_xfs_db_script(
     cmds_file: File,
     extra_env: &[(&str, &str)],
 ) -> anyhow::Result<()> {
-    use std::process::{Command, Stdio};
-    let mut cmd = Command::new(xfs_db);
-    cmd.arg("-x")
+    use std::process::Stdio;
+    let mut spawn = confine::spawn::Spawn::new(xfs_db);
+    spawn
+        .command()
+        .arg("-x")
         .arg(image_path)
         .env("TERM", "dumb")
         .stdin(Stdio::from(cmds_file))
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
     for &(k, v) in extra_env {
-        cmd.env(k, v);
+        spawn.command().env(k, v);
     }
-    let output = cmd.output().with_context(|| format!("running {}", xfs_db.display()))?;
+    let output = spawn.output().with_context(|| format!("running {}", xfs_db.display()))?;
     let err_text = String::from_utf8_lossy(&output.stderr);
     let unexpected = unexpected_xfs_db_stderr(&err_text);
     if !output.status.success() || !unexpected.is_empty() {
@@ -3083,12 +3085,13 @@ fn xfs_mkfs_m_flag(mkfs_xfs: &Path) -> Option<&'static str> {
     {
         return cached;
     }
-    let supported =
-        std::process::Command::new(mkfs_xfs).args(["-m", "metadir=0"]).output().is_ok_and(|out| {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            !stderr.contains("unknown option")
-                && (stderr.contains("metadir=0|1") || stderr.contains("No device name specified"))
-        });
+    let mut probe = confine::spawn::Spawn::new(mkfs_xfs);
+    probe.command().args(["-m", "metadir=0"]);
+    let supported = probe.output().is_ok_and(|out| {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        !stderr.contains("unknown option")
+            && (stderr.contains("metadir=0|1") || stderr.contains("No device name specified"))
+    });
     let flag = supported.then_some("metadir=0");
     cache
         .lock()

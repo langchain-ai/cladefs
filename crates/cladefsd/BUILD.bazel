@@ -31,6 +31,7 @@ _BASE_DEPS = [
     "//crates/block_device",
     "//crates/cladefs_config",
     "//crates/cladefs_proto",
+    "//crates/confine",
     "//crates/formats",
     "//crates/host_fs",
     "//crates/node_local",

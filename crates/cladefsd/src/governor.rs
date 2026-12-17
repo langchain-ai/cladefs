@@ -1030,7 +1030,7 @@ pub fn require_host_support(floor: u64, vm_cgroup_delegated: bool) -> Result<(),
 /// governed floor.
 #[cfg(all(target_os = "linux", not(madsim)))]
 pub fn setup_host(floor: Option<u64>) -> Result<(), String> {
-    use std::process::Command;
+    use confine::spawn::Spawn;
 
     struct ZramCleanup(Option<u32>);
     impl Drop for ZramCleanup {
@@ -1086,10 +1086,10 @@ pub fn setup_host(floor: Option<u64>) -> Result<(), String> {
     // Host sysfs zram provisioning runs outside the simulation.
     let hot_add = std::path::Path::new("/sys/class/zram-control/hot_add");
     if !hot_add.exists() {
-        let status = Command::new("modprobe")
-            .arg("zram")
-            .status()
-            .map_err(|err| format!("setup-host: running modprobe zram: {err}"))?;
+        let mut modprobe = Spawn::new("modprobe");
+        modprobe.command().arg("zram");
+        let status =
+            modprobe.status().map_err(|err| format!("setup-host: running modprobe zram: {err}"))?;
         if !status.success() {
             return Err(format!("setup-host: modprobe zram failed with {status}"));
         }
@@ -1128,16 +1128,17 @@ pub fn setup_host(floor: Option<u64>) -> Result<(), String> {
         format!("setup-host: setting {} to {disksize}: {err}", size_path.display())
     })?;
 
-    let mkswap = Command::new("mkswap")
-        .arg(&dev_path)
-        .status()
-        .map_err(|err| format!("setup-host: running mkswap {dev_path}: {err}"))?;
+    let mut mkswap = Spawn::new("mkswap");
+    mkswap.command().arg(&dev_path);
+    let mkswap =
+        mkswap.status().map_err(|err| format!("setup-host: running mkswap {dev_path}: {err}"))?;
     if !mkswap.success() {
         return Err(format!("setup-host: mkswap {dev_path} failed with {mkswap}"));
     }
 
-    let swapon = Command::new("swapon")
-        .args(["-p", "100", &dev_path])
+    let mut swapon = Spawn::new("swapon");
+    swapon.command().args(["-p", "100", &dev_path]);
+    let swapon = swapon
         .status()
         .map_err(|err| format!("setup-host: running swapon -p 100 {dev_path}: {err}"))?;
     if !swapon.success() {

@@ -19,6 +19,7 @@ bitflags.workspace = true
 block_device.workspace = true
 bucket_cell.workspace = true
 cladefs_core.workspace = true
+confine.workspace = true
 event-listener.workspace = true
 extent_frame.workspace = true
 fail = "0.5.1"

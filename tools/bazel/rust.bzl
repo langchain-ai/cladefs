@@ -20,6 +20,9 @@ load("//tools/bazel:macos_sign.bzl", "macos_entitled_binary")
 CLADEFS_TEST_ENV = {
     "CLADEFSD_HEADROOM": "0",
     "CLADEFSD_PEER_TLS": "crates/cladefs/tests/peer-tls",
+    # A call a confined process's allowlist refuses kills it in a test, rather than failing with
+    # EPERM: every test running one checks its allowlist (crates/confine, board 17799).
+    "CLADEFS_CONFINE_STRICT": "1",
 }
 
 # Maps @crates//:madsim-tokio to the `tokio` crate name for crates that use workspace tokio

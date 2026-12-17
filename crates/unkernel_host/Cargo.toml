@@ -14,6 +14,7 @@ w2c_lib = []
 
 [dependencies]
 anyhow = { workspace = true }
+confine = { workspace = true }
 libc = { workspace = true }
 log = { workspace = true }
 thiserror = { workspace = true }

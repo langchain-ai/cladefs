@@ -842,6 +842,38 @@ def process_wide_static(path, text):
                     "(board 7583, board 10962)")
 
 
+# A child process started by hand: std's `Command`, which hands the child the parent's whole
+# environment and every descriptor it left open across `exec`.
+UNCONFINED_SPAWN = re.compile(r"\bCommand::new\(")
+# The processes a tenant's input reaches beside the daemon's crates (the madsim world's): the
+# gofer and the helpers' host.
+CONFINED_PROCESS_CRATES = {"cladefs_gofer", "unkernel_host"}
+# The servers that run inside a guest, whose children (its `mkfs`) are the guest's.
+GUEST_CRATES = {"cladefs_lisafs_guest", "cladefs_9p_guest", "cladefs_nfs_guest"}
+
+
+def unconfined_spawn(path, text):
+    """A child process started other than through `confine::spawn::Spawn` in the crates the
+    daemon, the gofer and the helpers are built of (board 17799): `Command` alone hands the child
+    the parent's environment (the daemon's bucket and KMS credentials) and every descriptor open
+    across `exec`, and leaves it running when the parent dies, as the daemon's import tools
+    (`mke2fs` reading a tar of a tenant's files) were given its credentials. `confine` itself,
+    command-line binaries, tests and their harnesses aside."""
+    posix = path.as_posix()
+    crate = re.search(r"crates/([^/]+)/src/", posix)
+    if crate is None or crate.group(1) in GUEST_CRATES | {"confine"} or "/tests/" in posix \
+            or "/src/bin/" in posix or posix.endswith(("/tests.rs", "_tests.rs", "/testing.rs")) \
+            or built_only_in(path, TESTS_AND_HARNESSES) \
+            or crate.group(1) not in simulated_crates() | CONFINED_PROCESS_CRATES:
+        return
+    for number, line in outside_tests(text.splitlines(), TESTS_AND_HARNESSES):
+        if UNCONFINED_SPAWN.search(line.split("//", 1)[0]):
+            yield Match(path, number, "unconfined-spawn",
+                        "a child given this process's environment (its credentials) and open "
+                        "descriptors, outliving it: spawn it with confine::spawn::Spawn "
+                        "(board 17799)")
+
+
 UNSEEDED_RAND = re.compile(r"(?<!madsim::)\brand::(?:random|thread_rng|rng)\b|\bSystemTime::now\b")
 UNSEEDED_RAND_OK = ("outside the simulation", "shuttle", "not(madsim)", "virtual clock")
 
@@ -921,6 +953,7 @@ RULES = [
     (process_wide_static, []),
     (unseeded_rand, []),
     (madsim_tempfile, []),
+    (unconfined_spawn, []),
     (mixed_orderings, [
         "occurrence-happens-relaxed", "occurrence-listens-relaxed", "answers-release-no-capacity",
         "capacities-read-relaxed",
