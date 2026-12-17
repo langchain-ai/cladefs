@@ -120,7 +120,11 @@ fn uploads_line(daemon: &Daemon) -> String {
 /// cladefs: what each of `daemon`'s holders of memory holds now, in bytes, as a line of
 /// `NAME=BYTES` after `memory:` (`crate::memory::Held`, board 17698).
 fn memory_line(daemon: &Daemon) -> String {
-    format!("memory: {}", crate::memory::Held::on(daemon))
+    let mut line = format!("memory: {}", crate::memory::Held::on(daemon));
+    if let Some(peak) = crate::governor::sustained_on(daemon) {
+        write!(line, "\nsustained: {peak}").unwrap();
+    }
+    line
 }
 
 /// cladefs: what `daemon`'s part cache keeps, in bytes, and the most it may (TASK-406.1); and the

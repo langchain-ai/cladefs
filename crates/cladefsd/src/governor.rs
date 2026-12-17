@@ -154,6 +154,7 @@ struct VmReclaimBackoff {
 pub(super) struct State {
     /// cladefs: the budget of a daemon given its memory, which governs it ([`start_fixed_on`]).
     fixed: std::sync::OnceLock<FixedBudget>,
+    sustained: std::sync::Mutex<Sustained>,
     full: AtomicBool,
     pressured: AtomicBool,
     thrashing: AtomicBool,
@@ -1648,6 +1649,56 @@ impl FixedBudget {
     }
 }
 
+/// Highest cache total held for three consecutive fixed-budget passes. A stats poll
+/// can miss a trim entirely or see one between-pass spike for several reads (board 18868).
+#[derive(Default)]
+struct Sustained {
+    previous: [Option<memory::Held>; 2],
+    peak: Option<memory::Held>,
+}
+
+impl Sustained {
+    fn record(&mut self, now: memory::Held) {
+        if let [Some(a), Some(b)] = self.previous {
+            let least = [a, b, now].into_iter().min_by_key(memory::Held::caches).unwrap();
+            if self.peak.is_none_or(|peak| least.caches() > peak.caches()) {
+                self.peak = Some(least);
+            }
+        }
+        self.previous = [self.previous[1], Some(now)];
+    }
+}
+
+fn record_fixed_pass(daemon: &Daemon) {
+    if daemon.stats_file.get().is_some_and(Option::is_some) {
+        let now = memory::Held::on(daemon);
+        daemon.governor.sustained.lock().unwrap().record(now);
+    }
+}
+
+pub(super) fn sustained_on(daemon: &Daemon) -> Option<memory::Held> {
+    daemon.governor.sustained.lock().unwrap().peak
+}
+
+#[test]
+fn sustained_cache_peak_requires_three_consecutive_passes() {
+    let mut window = Sustained::default();
+    for (slabs, expected) in [
+        (77, None),
+        (79, None),
+        (64, Some(64)),
+        (81, Some(64)),
+        (78, Some(64)),
+        (80, Some(78)),
+        (82, Some(78)),
+        (81, Some(80)),
+        (0, Some(80)),
+    ] {
+        window.record(memory::Held { slabs, ..Default::default() });
+        assert_eq!(window.peak.map(|held| held.caches()), expected);
+    }
+}
+
 /// cladefs: governs `daemon`'s memory within `budget` now and every [`INTERVAL`] after, as
 /// [`start_on`] does a governed daemon's, but for its allowance, the budget's caches' share
 /// whatever the host's memory: a supervised service on the daemon's runtime under madsim, else
@@ -1663,6 +1714,7 @@ pub(super) fn start_fixed_on(daemon: &Arc<Daemon>, budget: FixedBudget) -> Resul
         if daemon.host.slabs().attach_governor(INTERVAL, move |service_relief| {
             let Some(daemon) = weak.upgrade() else { return };
             memory::govern_with_sync_on(&daemon, allowance, mode, service_relief);
+            record_fixed_pass(&daemon);
         }) {
             return Ok(());
         }
@@ -1671,6 +1723,7 @@ pub(super) fn start_fixed_on(daemon: &Arc<Daemon>, budget: FixedBudget) -> Resul
     crate::run::service(daemon, "memory governor", move || async move {
         loop {
             memory::govern_with_on(&governing, allowance, mode).await;
+            record_fixed_pass(&governing);
             tokio::time::sleep(INTERVAL).await;
         }
     })

@@ -11,7 +11,7 @@
 //! going by defaults of their own (256 MiB, 512 MiB) that no budget of its scaled; one daemon serves
 //! every tenant of its host, so that a restart past its memory is a crash loop of every tenant's.
 //!
-//! The daemon's own word of what each holder holds (its stats file's `memory:` and `uploads:`
+//! The daemon's own word of what each holder holds (its stats file's `sustained:` and `uploads:`
 //! lines) is held to its bounds; the kernel's of what the process holds (`RssAnon` and
 //! `RssShmem`) is said beside.
 
@@ -144,21 +144,12 @@ struct Peaks {
     resident: u64,
     /// Its holders', each the most it held, by their names in its `memory:` line.
     holders: HashMap<String, u64>,
-    /// What every cache held together past a look of the governor's, at most: the least they held
-    /// over [`SUSTAINED`], the most of that. Between its looks, every [`INTERVAL`], what one cache
-    /// takes another still holds what the last look left it, until the next trims it.
+    /// Highest total sustained across three completed governor passes and its holder breakdown.
     caches: u64,
-    /// The `memory:` line of the window's least, where its caches held [`Peaks::caches`].
     caches_line: String,
     /// What its uploads held at most, as their own high-water mark says (`uploads: max-held=`).
     uploads: u64,
 }
-
-/// How often the governor looks (`cladefsd::governor::INTERVAL`).
-const INTERVAL: Duration = cladefs::cladefsd::governor::INTERVAL;
-
-/// How long the caches hold what they do for it to count: three of the governor's looks.
-const SUSTAINED: Duration = INTERVAL.saturating_mul(3);
 
 /// The holders of the `memory:` line that are caches the governor holds within its allowance.
 const CACHES: [&str; 9] = [
@@ -172,6 +163,73 @@ const CACHES: [&str; 9] = [
     "versions",
     "cas",
 ];
+
+impl Peaks {
+    fn finish(&mut self, mut read: impl FnMut() -> String) {
+        // Stats are atomically replaced by a single writer. The first change
+        // may have been sampled before stop, the second must be newer. Even
+        // idle daemons publish process stats as their CPU time advances.
+        let mut previous = read();
+        for _ in 0..2 {
+            loop {
+                let next = read();
+                if !next.is_empty() && next != previous {
+                    previous = next;
+                    break;
+                }
+            }
+        }
+        self.observe(&previous);
+    }
+
+    fn observe(&mut self, lines: &str) {
+        if let Some(held) = field(lines, "uploads:", "max-held") {
+            self.uploads = self.uploads.max(held);
+        }
+        // The stats file can outlive several governor passes. Only the governor knows
+        // which peaks survived trimming. Keep instantaneous maxima for diagnostics.
+        for line in lines.lines() {
+            if let Some(held) = line.strip_prefix("memory: ") {
+                for (name, bytes) in holders(held) {
+                    let peak = self.holders.entry(name.to_owned()).or_default();
+                    *peak = (*peak).max(bytes);
+                }
+            } else if let Some(held) = line.strip_prefix("sustained: ") {
+                let held_bytes = holders(held);
+                self.caches = CACHES.iter().map(|name| held_bytes[name]).sum();
+                self.caches_line = held.to_owned();
+            }
+        }
+    }
+}
+
+fn holders(line: &str) -> HashMap<&str, u64> {
+    line.split_whitespace()
+        .map(|field| field.split_once('=').unwrap())
+        .map(|(name, bytes)| (name, bytes.parse().unwrap()))
+        .collect()
+}
+
+#[test]
+fn rereading_one_spike_does_not_make_it_sustained() {
+    let budget = FixedBudget::of(MEMORY, None);
+    let mut peaks = Peaks::default();
+    let spike = "slabs=58720256 pages=0 pages-dirty=0 held-parts=0 framing-in-use=0 \
+                 framing-kept=0 recent=22106112 tails=0 decoded-kept=0 versions=0 cas=0";
+    let trimmed = spike.replace("recent=22106112", "recent=0");
+    let lines = format!("memory: {spike}\nsustained: {trimmed}");
+    for _ in 0..6 {
+        peaks.observe(&lines);
+    }
+    assert!(past("writing", &peaks, &budget).is_empty());
+    // At shutdown a poll already underway can still publish a safe reading.
+    let pending = format!("{lines}\nuploads: max-held=1");
+    let last = format!("memory: {trimmed}\nsustained: {spike}");
+    let mut reads = [&lines, &lines, &pending, &pending, &last].into_iter();
+    peaks.finish(|| reads.next().unwrap().clone());
+    assert_eq!(peaks.caches_line, spike);
+    assert_eq!(past("writing", &peaks, &budget).len(), 1);
+}
 
 /// Watches `pid` until stopped: what the kernel says it holds, every few milliseconds, and its
 /// stats file's `memory:` line, as often as it rewrites it.
@@ -187,7 +245,6 @@ impl Watch {
         let thread = std::thread::spawn(move || {
             let mut peaks = Peaks::default();
             let mut read = Instant::now();
-            let mut window: std::collections::VecDeque<(Instant, u64, String)> = Default::default();
             while !stopping.load(Ordering::Relaxed) {
                 let status = std::fs::read_to_string(format!("/proc/{pid}/status"));
                 let Ok(status) = status else { break };
@@ -196,37 +253,24 @@ impl Watch {
                 if read.elapsed() >= Duration::from_millis(50) {
                     read = Instant::now();
                     let lines = std::fs::read_to_string(&stats).unwrap_or_default();
-                    if let Some(held) = field(&lines, "uploads:", "max-held") {
-                        peaks.uploads = peaks.uploads.max(held);
-                    }
-                    if let Some(line) = lines.lines().find_map(|l| l.strip_prefix("memory: ")) {
-                        let holders: HashMap<&str, u64> = line
-                            .split_whitespace()
-                            .filter_map(|field| field.split_once('='))
-                            .map(|(name, bytes)| (name, bytes.parse().unwrap()))
-                            .collect();
-                        for (name, bytes) in &holders {
-                            let peak = peaks.holders.entry((*name).to_owned()).or_default();
-                            *peak = (*peak).max(*bytes);
-                        }
-                        let caches: u64 = CACHES.iter().map(|name| holders[name]).sum();
-                        window.push_back((read, caches, line.to_owned()));
-                        while window.front().is_some_and(|(at, ..)| read - *at > SUSTAINED) {
-                            window.pop_front();
-                        }
-                        let first = window.front().map_or(read, |(at, ..)| *at);
-                        if read - first >= SUSTAINED.saturating_sub(INTERVAL) {
-                            let least = window.iter().min_by_key(|(_, caches, _)| *caches);
-                            if let Some((_, caches, line)) = least
-                                && *caches > peaks.caches
-                            {
-                                (peaks.caches, peaks.caches_line) = (*caches, line.clone());
-                            }
-                        }
-                    }
+                    peaks.observe(&lines);
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
+            let deadline = Instant::now() + Duration::from_secs(10);
+            peaks.finish(|| {
+                assert!(
+                    Instant::now() < deadline,
+                    "no fresh governor stats in {}",
+                    stats.display()
+                );
+                std::thread::sleep(Duration::from_millis(50));
+                match std::fs::read_to_string(&stats) {
+                    Ok(lines) => lines,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+                    Err(err) => panic!("reading {}: {err}", stats.display()),
+                }
+            });
             peaks
         });
         Self { stop, thread: Some(thread) }
@@ -276,6 +320,9 @@ fn past(phase: &str, peaks: &Peaks, budget: &FixedBudget) -> Vec<String> {
         peaks.holders,
     );
     let mut past = Vec::new();
+    if peaks.caches_line.is_empty() {
+        past.push(format!("{phase}: missing sustained cache stats"));
+    }
     if peaks.caches > budget.caches + budget.dirty {
         past.push(format!(
             "{phase}: the caches held {} MiB, past their {} MiB and {} MiB dirty: {}",
@@ -350,8 +397,9 @@ fn a_daemon_given_its_memory_keeps_to_it_writing_and_starting_again() {
         }
     }
     drop(clients);
+    let writing = watch.stop();
     drop(daemon);
-    let mut over = past("writing", &watch.stop(), &budget);
+    let mut over = past("writing", &writing, &budget);
 
     // Started again with the bucket answering, slowly, as the RewindVM's does: the boot scan's
     // cells opened, their logs replayed and their segments uploaded, while their VMs open them
@@ -375,7 +423,8 @@ fn a_daemon_given_its_memory_keeps_to_it_writing_and_starting_again() {
         }
     });
     drop(reopened);
+    let restarting = watch.stop();
     drop(daemon);
-    over.extend(past("starting again", &watch.stop(), &budget));
+    over.extend(past("starting again", &restarting, &budget));
     assert!(over.is_empty(), "past the daemon's budget:\n{}", over.join("\n"));
 }

@@ -233,6 +233,7 @@ pub fn held_parts() -> &'static Arc<local_cell::HeldParts> {
 /// which the governor holds within its allowance ([`Held::caches`]), and its work, which each holds
 /// within a bound of its own. One list, which the governor counts and the stats line says
 /// (`super::telemetry`), so that no holder is one's and not the other's.
+#[derive(Clone, Copy, Default)]
 pub(super) struct Held {
     /// The extent cache's arenas.
     pub slabs: u64,
