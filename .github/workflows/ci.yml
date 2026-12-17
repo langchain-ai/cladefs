@@ -343,9 +343,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
-      # /dev/shm defaults to half of guest-visible RAM. Leave room for
-      # kernel reservations above the 24 GiB scratch check (board 17832).
-      HOTBED_VM_MEMORY: 56G
+      # The build finishes before the writers start. Even at the tmpfs
+      # limit, leave 10 GiB for the daemon, Bazel and kernel (board 18787).
+      HOTBED_VM_MEMORY: 36G
       CLADEFS_SOAK_SECS: 300
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -353,12 +353,15 @@ jobs:
         uses: ./.github/actions/bazel
         with:
           cache-key: soak
-      - name: Give the soak's files room
+      - name: The daemon against a degraded bucket, five minutes
         run: |
           # Hotbed's /mnt is the workspace F_DISK. Its syncs can stall every
           # writer even with a healthy bucket (boards 17830, 17832).
           if [[ ${HOTBED_CI:-} == true ]]; then
-            scratch=/dev/shm
+            # Size scratch independently of /dev/shm's half-RAM default.
+            scratch=$(mktemp -d /tmp/soak.XXXXXXXX)
+            sudo mount -t tmpfs -o "size=26G,mode=0700,uid=$(id -u)" tmpfs "$scratch"
+            trap 'sudo umount "$scratch" && rmdir "$scratch"' EXIT
             df -hT "$scratch"
             if [[ $(stat -f -c %T "$scratch") != tmpfs ]]; then
               echo "soak: host lacks RAM-backed scratch at $scratch" >&2
@@ -377,10 +380,8 @@ jobs:
             sudo chown "$USER" "$scratch"
             df -h "$scratch"
           fi
-          echo "TMPDIR=$scratch" >> "$GITHUB_ENV"
-      # Optimized with debug checks kept (board 7056).
-      - name: The daemon against a degraded bucket, five minutes
-        run: |
+          export TMPDIR="$scratch"
+          # Optimized with debug checks kept (board 7056).
           source scripts/lib/bazel-test.sh
           bazel_run_filtered_tests --config=sim --ignored-only --nocapture \
             '^tests::soak::a_degraded_bucket_costs_the_daemon_nothing_it_does_not_bound$' \
