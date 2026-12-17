@@ -1951,33 +1951,3 @@ pub async fn abort_on(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), Status>
     .map_err(control_errno)?;
     Ok(())
 }
-
-/// Test helper: waits until an active pre-copy promotion on `path` has uploaded at least `count`
-/// extents, so pre-copy tests verify the reuse/delta/final_frees path deterministically instead of
-/// sleeping (review 231 finding 1170).
-#[cfg(test)]
-pub(crate) async fn wait_precopied(daemon: &Daemon, path: &Path, count: usize) -> usize {
-    let key = crate::cells::cell_dir_key(path);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        let active = {
-            let entries = daemon.promotions.entries.lock().unwrap();
-            match entries.get(&key) {
-                Some(Entry::Active(active)) => Some(Arc::clone(active)),
-                _ => None,
-            }
-        };
-        if let Some(active) = active {
-            let uploaded = active.uploaded.lock().await.len();
-            if uploaded >= count {
-                return uploaded;
-            }
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "pre-copy on {} did not upload {count} extents within 5s",
-            path.display()
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-}

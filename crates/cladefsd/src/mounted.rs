@@ -90,16 +90,6 @@ pub(crate) struct ReadData {
     _reservation: Option<InFlightGuard>,
 }
 
-impl ReadData {
-    /// Constructs a `ReadData` carrying a real `InFlightGuard` reservation for tests.
-    #[cfg(test)]
-    pub(crate) async fn reserved(budget: Arc<crate::memory::InFlight>, bytes: Vec<u8>) -> Self {
-        let len = bytes.len() as u64;
-        let reservation = InFlightGuard::take(budget, len).await;
-        Self { bytes, _reservation: Some(reservation) }
-    }
-}
-
 impl std::ops::Deref for ReadData {
     type Target = [u8];
 
@@ -257,10 +247,7 @@ struct Stopping {
 
 impl Starting {
     /// Has `stop` called when the start is cancelled: at once, if it was.
-    #[cfg_attr(
-        not(any(test, all(target_os = "linux", not(madsim)))),
-        allow(dead_code, reason = "no device starts outside Linux, nor in the simulation")
-    )]
+    #[cfg(all(target_os = "linux", not(madsim)))]
     pub(crate) fn on_cancel(&self, stop: Box<dyn Fn() + Send>) {
         let mut stopping = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if stopping.cancelled {
@@ -378,12 +365,6 @@ impl State {
 
     fn backend(&self) -> Arc<dyn Backend> {
         Arc::clone(&self.backend.lock().unwrap_or_else(PoisonError::into_inner))
-    }
-
-    /// Serves mounted disks with `backend`, a test's, from now on.
-    #[cfg(all(test, not(madsim)))]
-    fn use_backend(&self, backend: Arc<dyn Backend>) {
-        *self.backend.lock().unwrap_or_else(PoisonError::into_inner) = backend;
     }
 }
 

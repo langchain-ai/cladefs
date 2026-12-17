@@ -350,24 +350,7 @@ impl Record {
     }
 }
 
-/// The records of a pack's bytes as written on the host's disk, from its start: each whole one,
-/// its SHA-256 and where its stored bytes are, up to the first that isn't (torn by a crash, or
-/// zeros past what was written), and where that one began: where the next record goes. Bytes read
-/// back from the host's disk, checked: [`scan_with`] of bytes in memory, as tests hold a pack.
-#[cfg(test)]
-pub(crate) fn scan(bytes: &[u8]) -> (Vec<(Sha, Stored)>, u64) {
-    let read = |at: u64, len: usize| -> Result<Vec<u8>, std::convert::Infallible> {
-        let start = usize::try_from(at).unwrap_or(usize::MAX);
-        let end = start.saturating_add(len).min(bytes.len());
-        Ok(bytes.get(start..end).unwrap_or_default().to_vec())
-    };
-    match scan_with(bytes.len() as u64, read) {
-        Ok(scanned) => scanned,
-        Err(never) => match never {},
-    }
-}
-
-/// [`scan`] of a pack of `size` bytes read through `read` (the `len` bytes at an offset, fewer
+/// Scan the intact prefix of a pack of `size` bytes read through `read` (the `len` bytes at an offset, fewer
 /// past its end), a record at a time: what it holds at once is a record's, [`MAX_BLOB`] at most,
 /// whatever the file's length (review 501 finding 3156); and [`MAX_ENTRIES`] records at most, as
 /// many as its table may name; and as many as leave room for their table within the largest pack,

@@ -174,74 +174,8 @@ impl<T> Drop for AsyncMutexGuard<'_, T> {
 #[cfg(not(feature = "shuttle"))]
 pub(crate) use std::thread;
 
-/// Shuttle's threads, refused as a host short of them refuses std's, if a test has it refuse them
-/// (`refuse_threads`): `spawn` panics, and `Builder`'s returns the refusal, so that the pool starts
-/// its threads as on the host, and the Shuttle tests of such a host find any thread started by
-/// `spawn` (TASK-79.80). `Scope::spawn` is Shuttle's, never refused: only tests start scoped
-/// threads.
 #[cfg(feature = "shuttle")]
-pub(crate) mod thread {
-    pub(crate) use shuttle::thread::*;
-
-    /// Starts a thread running `f`, as Shuttle's `spawn` does; or panics, as std's does, if the
-    /// host refuses it. The cell starts none so, as one refused would panic through whatever
-    /// locks its caller holds: this stands for std's, so that the Shuttle tests of a host refusing
-    /// threads find any thread started so on the paths they take.
-    #[expect(dead_code, reason = "the cell starts no thread by `spawn`")]
-    #[track_caller]
-    pub(crate) fn spawn<F, T>(f: F) -> JoinHandle<T>
-    where
-        F: FnOnce() -> T + Send + 'static,
-        T: Send + 'static,
-    {
-        Builder::new().spawn(f).expect("failed to spawn thread")
-    }
-
-    /// Starts threads as std's `Builder` does, returning the host's refusal of one.
-    pub(crate) struct Builder;
-
-    impl Builder {
-        pub(crate) fn new() -> Self {
-            Self
-        }
-
-        /// Names the thread, as std's does: Shuttle's threads have none.
-        pub(crate) fn name(self, _name: String) -> Self {
-            self
-        }
-
-        /// Starts a thread running `f`, as Shuttle's `spawn` does, or returns the host's refusal.
-        #[track_caller]
-        pub(crate) fn spawn<F, T>(self, f: F) -> std::io::Result<JoinHandle<T>>
-        where
-            F: FnOnce() -> T + Send + 'static,
-            T: Send + 'static,
-        {
-            super::refused()?;
-            Ok(shuttle::thread::spawn(f))
-        }
-    }
-}
-
-/// The host's refusal of a thread, `EAGAIN`, if a test has it refuse them (`refuse_threads`).
-#[cfg(feature = "shuttle")]
-fn refused() -> std::io::Result<()> {
-    match REFUSING.load(std::sync::atomic::Ordering::Relaxed) {
-        true => Err(std::io::Error::from_raw_os_error(libc::EAGAIN)),
-        false => Ok(()),
-    }
-}
-
-/// Whether the host refuses the threads [`thread`] would start.
-#[cfg(feature = "shuttle")]
-static REFUSING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Has the host refuse the threads [`thread`] would start, or start them again: for the Shuttle
-/// tests of a host short of threads.
-#[cfg(all(feature = "shuttle", test))]
-pub(crate) fn refuse_threads(refusing: bool) {
-    REFUSING.store(refusing, std::sync::atomic::Ordering::Relaxed);
-}
+pub(crate) use shuttle::thread;
 
 /// The rules the cell's concurrency relies on, each of which its Shuttle tests show to be needed
 /// by turning it off.

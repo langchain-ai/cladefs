@@ -128,12 +128,6 @@ impl Disk {
         Ok(disk)
     }
 
-    #[cfg(not(madsim))]
-    #[cfg(test)]
-    pub(super) fn new(tenant: u64, dir: &Path) -> std::io::Result<Arc<Self>> {
-        Self::new_on(Daemon::process(), tenant, dir)
-    }
-
     /// What it takes, in bytes: what its cells' files take across all its directories, counted as
     /// they write.
     pub fn used(&self) -> u64 {

@@ -491,26 +491,6 @@ impl<F: File> Syncs<F> {
         let most = if dir.concurrent() { AT_ONCE } else { 1 };
         at_once(&dirs, most, |path| dir.sync_dir(path).with_context(|| format!("syncing {path}")))
     }
-
-    /// The files it syncs, in order: those whose pages leave the host's page cache, and those whose
-    /// stay.
-    #[cfg(test)]
-    pub fn files(&self) -> (&[Arc<F>], &[Arc<F>]) {
-        (&self.files, &self.cached)
-    }
-
-    /// Count of `(non_cached, cached)` file sync targets, including path-backed targets
-    /// (board 12887).
-    #[cfg(test)]
-    pub fn counts(&self) -> (usize, usize) {
-        (self.files.len() + self.paths.len(), self.cached.len() + self.cached_paths.len())
-    }
-
-    /// The directories it syncs.
-    #[cfg(test)]
-    pub fn dirs(&self) -> &BTreeSet<String> {
-        &self.dirs
-    }
 }
 
 /// cladefs: `sync`s each of `items`, `most` at a time, on as many threads, the caller's one of

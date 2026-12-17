@@ -371,13 +371,6 @@ pub fn governed() -> Governed {
     governed_on(Daemon::process())
 }
 
-/// cladefs: says the host is full, or not, on `daemon`, as the governor would: for tests of what
-/// refuses then.
-#[cfg(test)]
-pub(crate) fn set_full_on(daemon: &Daemon, full: bool) {
-    daemon.governor.full.store(full, Ordering::Relaxed);
-}
-
 /// The host's memory, as the daemon may use it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HostMemory {
@@ -666,7 +659,7 @@ pub fn cgroup_v2_path_of(proc_cgroup: &str) -> Option<&str> {
 /// mapping `0::/` to `/sys/fs/cgroup` so containers inside a private cgroup namespace with a
 /// finite root `memory.max` are inspected (review 461 #2934), while rejecting traversal (`..`) or
 /// malformed empty segments.
-#[cfg(any(test, all(target_os = "linux", not(madsim))))]
+#[cfg(all(target_os = "linux", not(madsim)))]
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 fn cgroup_v2_dir_of(proc_cgroup: &str) -> Option<std::path::PathBuf> {
     let path = proc_cgroup.lines().find_map(|line| line.strip_prefix("0::"))?.trim();

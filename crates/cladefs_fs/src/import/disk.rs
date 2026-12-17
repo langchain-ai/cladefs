@@ -3019,7 +3019,7 @@ fn find_tool(name: &str) -> anyhow::Result<PathBuf> {
 
 /// Filters non-fatal `libedit`/`libtinfo` termcap fallback notices from `xfs_db` stderr while
 /// preserving every genuine `xfs_db` error line (board 15658).
-#[cfg(any(all(target_os = "linux", not(madsim)), test))]
+#[cfg(all(target_os = "linux", not(madsim)))]
 fn unexpected_xfs_db_stderr(err_text: &str) -> Vec<&str> {
     err_text
         .lines()

@@ -15,7 +15,8 @@ Coccinelle, guest, go, firecracker, worker), full macOS suite (workspace + guest
 soak, and musl-release run in full.
 
 On `pull_request`, PR feedback stays fast and avoids runner queue starvation across all PR checks:
-- `macos` is skipped on PRs (full macOS workspace + guest run on full runs,
+- `macos` is skipped on PRs by default. With --macos-compile, Rust PRs compile only
+  (full macOS workspace + guest run on full runs,
   and `macos (shuttle)` / `macos (madsim)` run in `nightly.yml`).
 - FUSE is dropped from PR CI (`fuse3` is not installed and FUSE tests are excluded from PR `unit`
   runs; `cladefsd` pure-Rust FUSE unit tests still run in `workspace` on `push: main`, and root
@@ -198,7 +199,7 @@ def linux_entry(name, parts, **overrides):
 WHOLE_TREE_EVENTS = ("workflow_dispatch", "schedule")
 
 
-def compute(event, files, *, firecracker_moved=False):
+def compute(event, files, *, firecracker_moved=False, macos_compile=False):
     full = event != "pull_request"
 
     def want(key):
@@ -325,6 +326,12 @@ def compute(event, files, *, firecracker_moved=False):
             "parts": "guest",
             "cache_key": "macos-guest",
         })
+    elif macos_compile and want("rust"):
+        macos.append({
+            "name": "compile",
+            "parts": "macos-compile",
+            "cache_key": "macos-compile",
+        })
 
     run_proto_compat = (
         event == "push"
@@ -359,13 +366,18 @@ def main(argv=None):
         action="store_true",
         help="vendor/firecracker submodule pointer changed between base and head",
     )
+    parser.add_argument(
+        "--macos-compile", action="store_true",
+        help="include one compile-only macOS job on Rust PRs (pending cost approval)",
+    )
     args = parser.parse_args(argv)
 
     files = []
     if args.event == "pull_request":
         files = [line.strip() for line in sys.stdin if line.strip()]
 
-    result = compute(args.event, files, firecracker_moved=args.firecracker_moved)
+    result = compute(args.event, files, firecracker_moved=args.firecracker_moved,
+                     macos_compile=args.macos_compile)
     outputs = {
         "linux": json.dumps(result["linux"], separators=(",", ":")),
         "has_linux": "true" if result["linux"] else "false",

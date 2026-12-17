@@ -731,7 +731,9 @@ mod tests {
         // That a try lost its answer, so that the test cannot pass on two tries that never failed.
         let lost = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counted = lost.clone();
-        let count = move || drop(counted.fetch_add(1, Ordering::SeqCst));
+        let count = move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        };
         fail::cfg_callback("versions::answer_lost_seen", count).unwrap();
         daemon.block_on(async {
             let bucket = daemon_bucket_on(daemon).unwrap();

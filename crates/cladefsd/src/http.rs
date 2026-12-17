@@ -335,10 +335,6 @@ impl Drop for Slot {
 pub(super) struct Client<'a>(Option<&'a TcpStream>);
 
 impl Client<'_> {
-    /// A client that never hangs up: a test's, asking a page itself.
-    #[cfg(test)]
-    pub const NONE: Client<'static> = Client(None);
-
     /// Whether it hung up: its connection ended, or reset. Asked without waiting: what it sent
     /// past its request, which means nothing here, read and dropped, so that the end behind it is
     /// seen (a byte left there, peeked, hid it for good). A client that shuts down its

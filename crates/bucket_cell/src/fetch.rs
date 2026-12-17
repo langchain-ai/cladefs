@@ -2163,8 +2163,7 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         rt.block_on(async {
             let _held = budget.hold(Priority::Demand, 1 << 20).await;
-            let waiter = budget.hold(Priority::Demand, 1 << 20);
-            tokio::pin!(waiter);
+            let mut waiter = Box::pin(budget.hold(Priority::Demand, 1 << 20));
             // Poll once so the waiter registers in the queue with `entered_at`.
             assert!(futures::poll!(waiter.as_mut()).is_pending());
             std::thread::sleep(Duration::from_millis(5));

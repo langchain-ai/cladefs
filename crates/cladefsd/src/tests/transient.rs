@@ -788,7 +788,7 @@ fn vm_processes_are_told_enospc_while_the_disk_is_full() {
 /// serves the guest once the fault window ends, and still stops cleanly when the connection ends.
 #[test]
 fn streams_are_accepted_again_once_accept4_succeeds() {
-    let mut accepts = Rule::descriptors()
+    let accepts = Rule::descriptors()
         .threads(the_daemons())
         .only(|(call, _)| [libc::SYS_accept, libc::SYS_accept4].contains(&call.nr));
     let mut rig = Rig::new(&[&accepts], fault_injection::seed());
@@ -817,7 +817,7 @@ fn streams_are_accepted_again_once_accept4_succeeds() {
 /// as the daemon tries an accept again (TASK-79.35).
 #[test]
 fn vm_processes_are_served_once_descriptors_free() {
-    let mut accepts = Rule::descriptors()
+    let accepts = Rule::descriptors()
         .threads(the_daemons())
         .only(|(call, _)| [libc::SYS_accept, libc::SYS_accept4].contains(&call.nr));
     let mut rig = Rig::new(&[&accepts], fault_injection::seed());

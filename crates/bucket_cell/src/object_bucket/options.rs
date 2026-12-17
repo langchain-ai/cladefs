@@ -335,13 +335,6 @@ impl Registered {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn from_os_vars(
-        vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
-    ) -> Self {
-        Self { vars: filter_os_bucket_options(vars).into(), test_stores: Arc::default() }
-    }
-
     /// Opens the bucket at `url` using the host's unnumbered options in this shared snapshot.
     pub fn open_url(&self, url: &str) -> Result<ObjectBucket, String> {
         let options = resolve_option_values(

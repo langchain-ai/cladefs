@@ -272,7 +272,8 @@ jobs:
           # shellcheck disable=SC2086 # EXTRA_ARGS holds optional passthrough flags
           scripts/test.sh --no-fail-fast $EXTRA_ARGS
 
-  # Skipped on pull_request to keep PR wall-clock low and avoid macOS runner queues.
+  # Pending cost approval (board 17473), leave --macos-compile off the PR
+  # matrix command. When enabled, reuse this job on GitHub (excluded on Hotbed).
   # On full runs (push to main, workflow_dispatch, nightly), run full workspace and guest;
   # macos (madsim) and macos (shuttle) run in nightly.yml.
   macos:
@@ -302,6 +303,7 @@ jobs:
       # keep 10,240 (kern.maxfilesperproc), which serves 38 VM processes' connections, fewer than
       # the control API's tests open at once; each daemon raises its own limit to it.
       - name: The open files a process may keep, as a host's
+        if: matrix.parts != 'macos-compile'
         run: sudo sysctl -w kern.maxfiles=1048576 kern.maxfilesperproc=524288
       - name: scripts/test.sh
         run: scripts/test.sh --no-fail-fast

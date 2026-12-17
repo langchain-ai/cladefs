@@ -142,15 +142,6 @@ impl Runtime {
         }
     }
 
-    /// The runtime this is called on: a test's.
-    #[cfg(test)]
-    pub(super) fn current() -> Self {
-        Self {
-            #[cfg(not(madsim))]
-            handle: tokio::runtime::Handle::current(),
-        }
-    }
-
     /// Runs `future` as long as it takes.
     pub(super) fn spawn(&self, future: impl Future<Output = ()> + Send + 'static) {
         #[cfg(not(madsim))]

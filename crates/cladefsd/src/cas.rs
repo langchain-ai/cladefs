@@ -949,11 +949,6 @@ impl Cas {
         })
     }
 
-    #[cfg(test)]
-    pub(crate) fn peer_gen(&self) -> u64 {
-        self.mesh.members_with_gen().map_or(0, |(_, _, peer_gen)| peer_gen)
-    }
-
     /// Prunes circuit breaker state for peers removed by `SetPeers` / `SetScopedPeers` at ring
     /// generation `peer_gen`.
     pub(crate) fn prune_peers(&self, active: &[String], peer_gen: u64) {

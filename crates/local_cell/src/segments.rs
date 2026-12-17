@@ -1779,7 +1779,7 @@ impl Recount {
 }
 
 /// cladefs: a segment just closed, whose data is yet to be framed, with `footer`
-/// ([`Unframed::frame`]): off the commit that closed it, on a thread of its own, whose framing
+/// ([`Unframed::frame_as`]): off the commit that closed it, on a thread of its own, whose framing
 /// ends itself (TASK-153.8).
 pub(crate) struct Unframed<F> {
     number: SegmentId,
@@ -1816,15 +1816,6 @@ impl<F: File> Unframed<F> {
     /// extents stored on their own its footer names are durable first, so that a framed file a
     /// crash leaves whole names none torn (TASK-165.9). `ahead`, what looks ahead at its parts
     /// took, by part, as it filled ([`Segments::take_seen`], TASK-400).
-    #[cfg(test)]
-    pub fn frame<D: Dir<File = F>>(
-        &self,
-        dir: &D,
-        ahead: Vec<Option<Looked>>,
-    ) -> Result<Arc<Framed<F>>, Error> {
-        self.frame_as(dir, ahead, bucket_cell::layout::FORMAT.current)
-    }
-
     pub fn frame_as<D: Dir<File = F>>(
         &self,
         dir: &D,

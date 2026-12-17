@@ -9,7 +9,7 @@ use super::*;
 /// cladefs: what a cell's segments are framed with, behind what closed them
 /// ([`LocalCell::frame_behind`]): its directory, its state, which each framing ends itself in, and
 /// what is notified as one does. A framer frames the segments closed, one after another, in the
-/// order they closed, each written as it goes (`Unframed::frame`), and hands it to be made durable;
+/// order they closed, each written as it goes (`Unframed::frame_as`), and hands it to be made durable;
 /// another thread makes those framed meanwhile durable together (`segments::make_durable`), and
 /// ends their framings: so that no framing waits for another's syncs, which on a disk VMs share
 /// took seconds each (TASK-310). Each on a thread of its own, started as there is work for it, and
@@ -504,7 +504,7 @@ impl<D: Dir> LocalCell<D> {
 
     /// cladefs: frames `closed`, segments just closed, which `state` holds, off what closed them:
     /// a commit, a write finding no room, a closing between commits or a fork's commit, alike. Its
-    /// framing writes it ([`Unframed::frame`]) and makes it durable, with the segments framed
+    /// framing writes it ([`Unframed::frame_as`]) and makes it durable, with the segments framed
     /// meanwhile (`segments::make_durable`, TASK-310), then ends itself, holding the state: the
     /// segment read from its framed file from now on, its raw file going once the commits its
     /// footer names are durable ([`Segments::framed`]); or the cell failed. Whatever comes next,

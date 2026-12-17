@@ -48,7 +48,6 @@
 //! `crates/cladefs/mutants.sh` puts back a bug of each kind it exists to find, and sees it fail.
 
 use super::{BLOCK, LastWords, Poll, control, eventually, host, memory, read, within, write};
-use crate::cells::table;
 use crate::client::CellClient;
 use crate::disk;
 use crate::server::{QUEUED_CREDIT, Tenant, connections, serve, serve_tenant};
@@ -2328,7 +2327,7 @@ fn a_compromised_vm_process_harms_no_tenant_beside_it() {
                     _ => 0,
                 };
             }
-            prop_assert_eq!(table().writers(), connected);
+            prop_assert_eq!(crate::Daemon::process().table.writers(), connected);
             let prefix = format!("{case}-");
             let mut named: Vec<_> = std::fs::read_dir(&vms)
                 .unwrap()

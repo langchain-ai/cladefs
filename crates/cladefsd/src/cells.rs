@@ -152,18 +152,12 @@ impl Backoff {
     }
 }
 
-/// Convenience wrappers for non-madsim unit tests operating on `Daemon::process()`.
-#[cfg(all(test, not(madsim)))]
-pub(super) fn table() -> &'static Table {
-    &Daemon::process().table
-}
-
 #[cfg(all(any(test, feature = "testing"), not(madsim)))]
 pub fn daemon_bucket() -> Result<Arc<bucket_cell::object_bucket::RoutedBucket>, Errno> {
     daemon_bucket_on(Daemon::process())
 }
 
-#[cfg(all(test, not(madsim)))]
+#[cfg(all(test, target_os = "linux", not(madsim)))]
 pub(super) fn use_bucket(bucket: impl Into<Arc<bucket_cell::object_bucket::RoutedBucket>>) {
     crate::storage::use_bucket_on(Daemon::process(), bucket);
 }

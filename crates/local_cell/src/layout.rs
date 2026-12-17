@@ -10,8 +10,6 @@ use base32_id::Padded;
 use bucket_cell::cell::Kind;
 use extent_device::ExtentId;
 use extent_frame::segment::CellId;
-#[cfg(test)]
-use extent_frame::segment::Contents;
 use extent_frame::segment::Location;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -696,21 +694,8 @@ pub(crate) fn read_versioned_with<R>(
     decode(version, record)
 }
 
-/// `record`, as a log holds it: its header, then its payload.
-#[cfg(test)]
-pub(crate) fn encode<R: Serialize>(record: &R) -> Vec<u8> {
-    encode_salted(record, 0)
-}
-
-/// cladefs: `record`, encoded as [`encode`] does, its hash salted with `salt`: what reads it with
-/// another salt finds torn, as a log reused finds what it held before (TASK-301).
-#[cfg(test)]
-pub(crate) fn encode_salted<R: Serialize>(record: &R, salt: u64) -> Vec<u8> {
-    frame_salted(&bincode::serialize(record).expect("records serialize"), salt)
-}
-
 /// cladefs: `payload`, a record's, as a log holds it, its hash salted with `salt`: its header, then
-/// it ([`encode_salted`]).
+/// it.
 pub(crate) fn frame_salted(payload: &[u8], salt: u64) -> Vec<u8> {
     let len = u32::try_from(payload.len()).expect("a record is under 4 GiB");
     let mut bytes = Vec::with_capacity(HEADER + payload.len());
@@ -720,17 +705,8 @@ pub(crate) fn frame_salted(payload: &[u8], salt: u64) -> Vec<u8> {
     bytes
 }
 
-/// The records at the start of `bytes` that are whole and intact, and how many bytes they take.
-#[cfg(test)]
-pub(crate) fn decode<R: serde::de::DeserializeOwned>(bytes: &[u8]) -> (Vec<R>, usize) {
-    use bincode::Options as _;
-    let options = bincode::DefaultOptions::new().with_fixint_encoding().reject_trailing_bytes();
-    // Not whole: the records before it are, as a log a crash cut short holds.
-    decode_with(bytes, 0, |_, payload| options.deserialize(payload).ok())
-}
-
 /// cladefs: the records at the start of `bytes` that are whole and intact, their hashes salted with
-/// `salt` ([`encode_salted`]), each payload's as `parse` reads it, given where in `bytes` its
+/// `salt` ([`frame_salted`]), each payload's as `parse` reads it, given where in `bytes` its
 /// record starts, and how many bytes they take.
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub(crate) fn decode_with<R>(

@@ -54,8 +54,6 @@
 
 use crate::dir::{Dir, File, not_found, read_file};
 use crate::framed::{read_frame, read_whole};
-#[cfg(test)]
-use crate::layout::versioned;
 use crate::layout::{
     FORMAT, FRAMING, LOGS, OPEN_SEGMENTS, SEGMENTS, SegmentId, cell_dir, decode_with, extent_path,
     format_for_dir, frame_salted, list_numbers, log_path, open_segment_path, read_versioned,
@@ -666,13 +664,6 @@ impl<F: File> SegmentLog<F> {
         Self { file, end: LOG_RECORDS, salt, encryption, format }
     }
 
-    /// A segment's log tagged with [`FORMAT`]'s current version (tests only: production callers
-    /// must use [`SegmentLog::new_with_format`]).
-    #[cfg(test)]
-    pub fn new(file: Arc<F>, salt: u64, encryption: Arc<RawEncryption>) -> Self {
-        Self::new_with_format(file, salt, encryption, FORMAT.current)
-    }
-
     /// The current byte offset where the next record will be appended.
     pub fn end(&self) -> u64 {
         self.end
@@ -684,7 +675,7 @@ impl<F: File> SegmentLog<F> {
         self.end = end;
     }
 
-    /// Appends `records` after those before, encoded, salted ([`crate::layout::encode_salted`]),
+    /// Appends `records` after those before, encoded, salted ([`crate::layout::frame_salted`]),
     /// and syncs them. cladefs: keeping the log's pages in the host's page cache, as the open
     /// segment's raw file keeps its (TASK-301): a log is appended to and synced again and again,
     /// and its next record's append would read its last page back from the disk first. cladefs:

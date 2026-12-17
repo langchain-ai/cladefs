@@ -1080,24 +1080,6 @@ fn admitting(
     })
 }
 
-/// cladefs: serves `server` to the connections `incoming` accepts (`super::run::accepting`): until
-/// `daemon` drains (board 5380) or accepting fails for good, whose error it returns.
-#[cfg(all(test, not(madsim)))]
-async fn serve_on<IO>(
-    incoming: impl futures::Stream<Item = std::io::Result<IO>> + Unpin + Send + 'static,
-    server: Server,
-) -> std::io::Result<()>
-where
-    IO: tokio::io::AsyncRead
-        + tokio::io::AsyncWrite
-        + tonic::transport::server::Connected
-        + Unpin
-        + Send
-        + 'static,
-{
-    serve_on_with(incoming, server, None).await
-}
-
 /// Tracks the last monotonic timestamp at which any peer transport connection made forward read
 /// or write progress so graceful drain never cuts off an active HTTP/2 response flush mid-body
 /// while still bounding stalled/partitioned peers (board 15860, board 15981).

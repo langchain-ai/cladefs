@@ -662,6 +662,28 @@ class Ci(unittest.TestCase):
         self.assertIn("Guest\n# kernels and VMs boot on GitHub's runners too, as they have KVM",
                       CI.read_text())
 
+    def test_opt_in_macos_compile_follows_rust_pr_paths_only(self):
+        for files, expected in [
+            (["crates/cladefs_wire/src/wire.rs"], True),
+            (["crates/cladefsd/src/tests/soak.rs", "crates/cladefsd/BUILD.bazel"], True),
+            (["crates/cladefsd/src/memory_backend/shuttle_tests.rs"], True),
+            (["Cargo.lock"], True),
+            (["tools/bazel/rust.bzl"], True),
+            (["crates/local_cell/README.md", "crates/local_cell/mutants.sh"], False),
+            (["guest/linux/config", "go/go.mod"], False),
+        ]:
+            with self.subTest(files=files):
+                default = CI_MATRIX.compute("pull_request", files)
+                enabled = CI_MATRIX.compute("pull_request", files, macos_compile=True)
+                self.assertEqual(enabled.pop("macos"), [
+                    {"name": "compile", "parts": "macos-compile", "cache_key": "macos-compile"}
+                ] if expected else [])
+                self.assertEqual(default.pop("macos"), [])
+                self.assertEqual(enabled, default)
+        for event in ("push", "schedule", "workflow_dispatch"):
+            self.assertEqual(CI_MATRIX.compute(event, [], macos_compile=True),
+                             CI_MATRIX.compute(event, []))
+
     def test_macos_runs_what_compiles_for_macos(self):
         """TASK-149.20.2: macOS is skipped on pull_request, runs full Bazel workspace + guest on
         push to main and workflow_dispatch, and madsim + shuttle nightly in nightly.yml."""

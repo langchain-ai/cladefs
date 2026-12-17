@@ -939,20 +939,6 @@ impl Daemon {
         let _ = self.stats_file.set(Some(path));
     }
 
-    /// Configures allowed cell root directories for white-box unit tests.
-    #[cfg(test)]
-    pub(crate) fn set_roots(&self, roots: &[PathBuf]) -> Result<(), String> {
-        let mut resolved = Vec::with_capacity(roots.len());
-        for root in roots {
-            resolved.push(
-                host_fs::canonicalize(root)
-                    .map_err(|err| format!("resolving root {}: {err}", root.display()))?,
-            );
-        }
-        let _ = self.roots.set(Ok(Some(resolved.into())));
-        Ok(())
-    }
-
     /// Boots this daemon from a validated TOML [`cladefs_config::Config`] (hotbed question 547).
     pub async fn boot_with_config(
         self: &Arc<Self>,

@@ -1006,18 +1006,6 @@ impl Connection {
         answer.send(faulted, reply, Vec::new(), Vec::new());
     }
 
-    /// How many of its requests it received and has not answered.
-    #[cfg(test)]
-    pub(super) fn unanswered(&self) -> usize {
-        self.requests.with(Mutex::lock).in_flight()
-    }
-
-    /// How many bytes it has queued for its VM process, which its socket has not taken.
-    #[cfg(test)]
-    pub(super) fn queued(&self) -> u64 {
-        self.peer.sender.queued()
-    }
-
     /// Sets its cell's capacity to `capacity` bytes (the control API's `ResizeCell`): grows it,
     /// and tells the guest; or asks the guest to shrink, and shrinks it if the guest does, holding
     /// no thread while it waits for the guest's answer (TASK-43.6). The cell's I/O runs on a
@@ -1062,11 +1050,6 @@ impl Connection {
         })
     }
 }
-
-/// TASK-707: what a request's future holds, which every request served is moved into, and onto the
-/// heap with (`serve_future`), however little it waits.
-
-/// TASK-43.4: which paths name cells in a directory.
 
 /// board 15746: stopping or shutting down a VM socket's listener must exit `accepting` /
 /// `Listening::serve` immediately rather than spinning `poll -> accept4 -> WouldBlock`.

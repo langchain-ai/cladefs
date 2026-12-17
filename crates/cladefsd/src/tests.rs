@@ -191,6 +191,7 @@ fn eventually(wait: std::time::Duration, poll: Poll, mut ready: impl FnMut() -> 
 
 /// What `work` returns, run on a thread of its own, unless it takes longer than `wait`: what a
 /// test that would otherwise hang for good waits for.
+#[cfg(target_os = "linux")]
 fn within<T: Send + 'static>(
     wait: std::time::Duration,
     work: impl FnOnce() -> T + Send + 'static,
@@ -498,6 +499,7 @@ fn raw_opening(
 /// last is sent: what it leaves unread passes what a connection may hold while the test still
 /// sends (TASK-240). A send failing so ends them; whether the daemon let it go is the test's to
 /// check, with [`assert_let_go`].
+#[cfg(target_os = "linux")]
 fn send_until_let_go(
     sender: &crate::wire::Sender,
     requests: impl IntoIterator<Item = crate::wire::Header>,
@@ -512,6 +514,7 @@ fn send_until_let_go(
 }
 
 /// Whether `error`, a send's, says the daemon shut the connection.
+#[cfg(target_os = "linux")]
 fn shut(error: &std::io::Error) -> bool {
     use std::io::ErrorKind::{BrokenPipe, ConnectionReset};
     matches!(error.kind(), BrokenPipe | ConnectionReset)
@@ -521,6 +524,7 @@ fn shut(error: &std::io::Error) -> bool {
 /// `within` what the caller's case allows for what it has the daemon do first: it hangs up, and
 /// shuts the connection, so that what the VM process sends then fails, as a send of
 /// [`send_until_let_go`]'s may (TASK-240).
+#[cfg(target_os = "linux")]
 fn assert_let_go(sender: &crate::wire::Sender, stream: &UnixStream, within: std::time::Duration) {
     use crate::wire::{Header, INFO};
     assert_hung_up(stream, within);
@@ -537,6 +541,7 @@ fn assert_let_go(sender: &crate::wire::Sender, stream: &UnixStream, within: std:
     let _ = (sender, Header::new(INFO, u64::MAX));
 }
 
+#[cfg(target_os = "linux")]
 fn poll_hangup(stream: &UnixStream, within: std::time::Duration) -> (libc::c_int, libc::pollfd) {
     use std::os::fd::AsRawFd;
     #[cfg(target_os = "linux")]
@@ -553,6 +558,7 @@ fn poll_hangup(stream: &UnixStream, within: std::time::Duration) -> (libc::c_int
 /// Asserts the daemon at the other end of `stream` hangs up within `within`, though this end may
 /// not have read what it sent: `POLLRDHUP` on Linux; on macOS, which has none, the stream
 /// readable within `within`, then its kqueue's end of what the daemon sends (`wire::hung_up`).
+#[cfg(target_os = "linux")]
 pub(super) fn assert_hung_up(stream: &UnixStream, within: std::time::Duration) {
     let (ready, hung_up) = poll_hangup(stream, within);
     assert_eq!(ready, 1, "the daemon holds what the VM process leaves unread");
@@ -568,6 +574,7 @@ pub(super) fn assert_hung_up(stream: &UnixStream, within: std::time::Duration) {
 
 /// A memory bucket whose reads wait while they are held ([`GatedReads::hold`]): what
 /// makes a page-in's fetch from object storage wait as long as a test needs.
+#[cfg(target_os = "linux")]
 #[derive(Debug)]
 struct GatedReads {
     memory: object_store::memory::InMemory,
@@ -576,12 +583,14 @@ struct GatedReads {
     waiting: std::sync::atomic::AtomicUsize,
 }
 
+#[cfg(target_os = "linux")]
 impl std::fmt::Display for GatedReads {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "gated reads")
     }
 }
 
+#[cfg(target_os = "linux")]
 impl GatedReads {
     fn new() -> Self {
         Self {
@@ -601,6 +610,7 @@ impl GatedReads {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[async_trait::async_trait]
 impl object_store::ObjectStore for GatedReads {
     async fn put_opts(
@@ -671,6 +681,7 @@ impl object_store::ObjectStore for GatedReads {
 
 /// Sends `header` and `payload`, a request, through `sender`, and returns its reply, which
 /// `receiver` receives, the stage operations before it acknowledged, as a VM process makes them.
+#[cfg(target_os = "linux")]
 fn call(
     sender: &crate::wire::Sender,
     receiver: &mut crate::wire::Receiver,
@@ -1445,6 +1456,10 @@ fn named_reader_protects_an_adopted_fork_after_publication_fails() {
     let released = Mutex::new(released);
     fail::cfg_callback("version::record", move || {
         reached.send(()).unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the synchronous failpoint waits for the independent test thread"
+        )]
         tokio::task::block_in_place(|| {
             released.lock().unwrap().recv_timeout(Duration::from_secs(15)).unwrap()
         });
@@ -1514,6 +1529,10 @@ fn deleted_local_fork_ends_while_its_parent_stays_mid_take() {
         let _ = reached.send(());
         // Held until released, or until the test fails and drops its sender: never a deadline of
         // its own, which a slow host would turn into a panic inside the fork's making.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the synchronous failpoint waits for the independent test thread"
+        )]
         tokio::task::block_in_place(|| {
             let _ = released.lock().unwrap().recv();
         });
