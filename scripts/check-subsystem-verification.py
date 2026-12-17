@@ -10,6 +10,7 @@ A named case guards against a test target left empty by a trim. This checks wiri
 not runtime line coverage (in particular for platform-specific branches).
 """
 
+import argparse
 import re
 import sys
 
@@ -97,9 +98,15 @@ def verify(root, files, rules):
             raise ValueError(f"{module} is outside {target}'s dependency closure")
 
 
-def main():
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--inventory-only", action="store_true",
+                        help="check the registry and workspace sources without querying Bazel")
+    args = parser.parse_args(argv)
     roles, files = registry((ROOT / MAP).read_text())
     inventory(ROOT, roles, files)
+    if args.inventory_only:
+        return
     rules = graph({case[1] for case in files.values()},
                   {case[1] for case in files.values() if case[0] == "shuttle"})
     verify(ROOT, files, rules)
