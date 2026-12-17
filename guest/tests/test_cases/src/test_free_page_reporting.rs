@@ -16,8 +16,11 @@
 //! 2. The guest writes order 9 and frees nothing more: Firecracker must discard half of what it
 //!    freed at least, as the patch starts a pass when the order goes down, where before only a
 //!    free of a block of the new order would.
-//! 3. Once the reports settle, the guest writes order 11 again, touches and frees as much again,
-//!    and waits: Firecracker must have discarded nothing more.
+//! 3. The guest writes order 11 again and waits past a pass, which may have been under way or
+//!    queued as it wrote; then it touches and frees as much again, and waits: Firecracker must
+//!    have discarded nothing more. Not "once the reports settle": a live guest at order 9 never
+//!    stops reporting, as what it frees in the background (2-4 MiB every 2 s in the nightly of
+//!    2026-12-17) makes a block free again now and then.
 
 use macros::{guest, host};
 
@@ -46,10 +49,8 @@ mod host {
     use std::path::Path;
     use std::time::{Duration, Instant};
 
-    /// How long the host waits for the reports to come, or to stop coming.
+    /// How long the host waits for the reports to come.
     const WITHIN: Duration = Duration::from_secs(20);
-    /// How long the reports must not change to have settled: past the kernel's 2 s between passes.
-    const SETTLED: Duration = Duration::from_secs(4);
 
     /// What Firecracker has discarded of the guest's reports: its reports' ranges, and bytes.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -137,22 +138,16 @@ mod host {
                 std::thread::sleep(Duration::from_millis(200));
                 last = reported(&firecracker, &metrics)?;
             }
-            let (mut since, deadline) = (Instant::now(), Instant::now() + WITHIN);
-            while since.elapsed() < SETTLED {
-                ensure!(Instant::now() < deadline, "the guest's reports never settled: {last:?}");
-                std::thread::sleep(Duration::from_millis(500));
-                let now = reported(&firecracker, &metrics)?;
-                if now != last {
-                    (last, since) = (now, Instant::now());
-                }
-            }
 
             writeln!(to_guest, "pause")?;
-            hear(&mut guest, "freed")?;
+            hear(&mut guest, "paused")?;
             let repaused = reported(&firecracker, &metrics)?;
+            writeln!(to_guest, "free")?;
+            hear(&mut guest, "freed")?;
+            let after = reported(&firecracker, &metrics)?;
             ensure!(
-                repaused == last,
-                "the guest reported {repaused:?}, paused again, after {last:?}"
+                after == repaused,
+                "the guest reported {after:?}, paused again, after {repaused:?}"
             );
 
             writeln!(to_guest, "done")?;
@@ -226,9 +221,14 @@ mod guest {
             writeln!(host, "reporting").unwrap();
             hear("pause");
             set_order(PAUSED);
+            // A pass under way as the order went up ends, and one queued finds nothing to report.
+            std::thread::sleep(REPORTED);
+            writeln!(host, "paused").unwrap();
+            hear("free");
             touch_and_free();
             writeln!(host, "freed").unwrap();
             hear("done");
+            println!("OK");
         }
     }
 }
