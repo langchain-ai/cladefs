@@ -1,0 +1,106 @@
+{
+  "schema_version": 2,
+  "id": "2026-12-16-madsim-state-on",
+  "recorded_at": "2026-12-16T10:32:58Z",
+  "kind": "simulation",
+  "title": "madsim protocol state feedback on without SanCov",
+  "tags": [
+    "madsim",
+    "state-feedback"
+  ],
+  "source": {
+    "commit": "3ae3356470d80d5ed5a12b8a25b5ad392ef04340",
+    "branch": "t3/madsim-state-novelty-1",
+    "dirty": false,
+    "pr": 185,
+    "board_task": 18362,
+    "baseline_id": "2026-12-16-madsim-state-off"
+  },
+  "environment": {
+    "host": "vultr-ord-b92f",
+    "arch": "x86_64",
+    "os": "Linux",
+    "kernel": "host 7.0.0-44-generic",
+    "cpu_model": "AMD EPYC 7443P",
+    "cpus": 48,
+    "filesystem": "Hotbed VM workspace (filesystem unrecorded)",
+    "isolated_bench": false,
+    "build_config": "bazel --config=madsim"
+  },
+  "command": "bazel test --config=madsim //crates/cladefs:madsim_fuzz_test --test_output=all --nocache_test_results --test_env=CLADEFS_FUZZ_STATE=1 --test_env=CLADEFS_FUZZ_ITERS=120 --test_env=CLADEFS_FUZZ_SECS=900 --test_timeout=1200",
+  "cases": [
+    {
+      "suite": "madsim",
+      "name": "madsim_two_host",
+      "parameters": {
+        "state_feedback": true,
+        "sancov": false,
+        "seed": "default",
+        "mode": "smoke"
+      },
+      "metrics": [
+        {
+          "name": "executions",
+          "value": 120,
+          "unit": "count",
+          "direction": "informational"
+        },
+        {
+          "name": "seed_inputs",
+          "value": 4,
+          "unit": "count",
+          "direction": "informational"
+        },
+        {
+          "name": "corpus_size",
+          "value": 64,
+          "unit": "count",
+          "direction": "informational"
+        },
+        {
+          "name": "distinct_states",
+          "value": 254,
+          "unit": "count",
+          "direction": "informational"
+        },
+        {
+          "name": "state_finds",
+          "value": 60,
+          "unit": "count",
+          "direction": "informational"
+        },
+        {
+          "name": "edges",
+          "value": 0,
+          "unit": "count",
+          "direction": "informational"
+        },
+        {
+          "name": "features",
+          "value": 0,
+          "unit": "count",
+          "direction": "informational"
+        },
+        {
+          "name": "cmplog_hits",
+          "value": 0,
+          "unit": "count",
+          "direction": "informational"
+        },
+        {
+          "name": "throughput",
+          "value": 79,
+          "unit": "ops/s",
+          "direction": "informational"
+        },
+        {
+          "name": "elapsed",
+          "value": 1.52,
+          "unit": "s",
+          "direction": "informational"
+        }
+      ]
+    }
+  ],
+  "notes": "Hotbed command lz63nmn43t ran both cases in one VM, off first. Hardware and kernel describe the host. Both records use the command completion time. One seed and a shared worker limit conclusions about reach and speed. The baseline had no edge feedback."
+}

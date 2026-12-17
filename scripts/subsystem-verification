@@ -211,6 +211,8 @@ fuzz //crates/fuzz_engine:fuzz_engine_sancov_test fuzz_engine/tests/sancov_integ
   alloc.rs cursor.rs engine.rs lib.rs mutator.rs sancov.rs
 fuzz //crates/fuzz_engine:fuzz_engine_sancov_test fuzz_engine/tests/sancov_integration.rs a_hung_input_ends_the_run_naming_it
   running.rs
+fuzz //crates/fuzz_engine:fuzz_engine_test fuzz_engine/src/engine.rs state_novelty_alone_opens_a_lock_byte_by_byte
+  state.rs
 
 crate gc_wasm production
 hostile //crates/gc_wasm:gc_wasm_test gc_wasm/src/lib.rs malformed_collection_arguments_cannot_select_a_partial_tenant_set

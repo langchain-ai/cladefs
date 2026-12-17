@@ -9,7 +9,8 @@
 //! crate stays uninstrumented and implements the SanCov C ABI hooks, AFL-style hit-count
 //! bucketing, CmpLog input-to-state (I2S) solving, havoc/splice mutation, per-input heap
 //! budgeting ([`BoundedAlloc`]), a per-input time bound ([`FuzzConfig::input_timeout`]), and
-//! automatic crash minimization.
+//! automatic crash minimization. A target can also report protocol states and transitions
+//! through [`run_stateful`] and [`StateTrace`].
 //!
 //! Without `--config=fuzz` (ordinary `bazel test`), the same harnesses replay every seed corpus
 //! file and run a short deterministic mutation smoke pass so every fuzz target stays green and
@@ -21,9 +22,11 @@ pub mod engine;
 pub mod mutator;
 pub mod running;
 pub mod sancov;
+pub mod state;
 
 pub use alloc::{BoundedAlloc, HeapGuard};
 pub use cursor::InputCursor;
-pub use engine::{FuzzConfig, FuzzStats, run, run_with_fixup};
+pub use engine::{FuzzConfig, FuzzStats, run, run_stateful, run_with_fixup};
 pub use running::Running;
 pub use sancov::sancov_active;
+pub use state::StateTrace;

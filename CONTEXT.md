@@ -641,6 +641,13 @@ The number of concurrent VMs on forks of a base that a single host can sustain w
 **Hunt**:
 The nightly CI workflow hunting bugs with seeds and faults the push CI doesn't reach.
 
+**State tuple**:
+An abstract state a fuzz target reports it reached (an operation, its outcome, a cell's abstract
+state before and after, the failures in force), whose novelty keeps an input in the fuzzer's
+corpus as a new edge does, and whose rarity steers which input is mutated next
+(`fuzz_engine::state`, board 18362).
+_Avoid_: phase (a segment's life)
+
 **Mutant**:
 A deliberate change that a test must catch. A **hand mutant** is a patch paired with named tests that must fail when it is applied.
 
