@@ -13,6 +13,8 @@
 # (identity, bucket registry including KMS / master_key_id pin, and format
 # ratchet) live in the bucket itself (set at `format-bucket` / `add-bucket`).
 
+# --- Daemon -------------------------------------------------------------------
+
 [daemon]
 vm_socket = "/run/cladefsd/vm.sock"
 control_socket = "/run/cladefsd/control.sock"
@@ -22,12 +24,14 @@ token = 1
 drain_secs = 60
 # Graceful drain mode on SIGTERM/SIGINT/SIGHUP:
 #   "bucket" (default) — wait for all open cells to finish uploading to object storage
-#   "wal"              — sync accepted commits to durable POSIX WAL, stop Fsync::Wal cells'
-#                        uploaders without waiting on object storage, preserve Record::wal, release
-#                        wal.lock, and exit fast; Fsync::Ordered cells still upload first
+#   "wal"              — sync accepted commits to durable volumes, stop Fsync::Wal cells'
+#                        uploaders without waiting on object storage, preserve Record::wal,
+#                        release volume.lock, and exit fast; Fsync::Ordered cells still upload first
 # drain_mode = "bucket"
 # Optional pager Tokio worker thread count (1..=32; default scales with CPU count).
 # pager_threads = 6
+
+# --- Object storage & keys ----------------------------------------------------
 
 [bucket]
 url = "s3://my-cladefs-bucket/prod"
@@ -59,6 +63,8 @@ url = "aws-kms://us-east-1?key=alias/cladefs-tenant-{tenant}"
 # allowed_aws_accounts = ["123456789012"]
 # allow_local = false
 
+# --- Host resources (memory & disks) ------------------------------------------
+
 [memory]
 # Omit `bytes` to govern dynamically from free host/cgroup memory (recommended on VM hosts;
 # requires Linux 6.5+ cachestat(2), MGLRU, SwapTotal >= floor, writable /sys/fs/cgroup, and
@@ -86,12 +92,18 @@ part_cache = true
 # Optional separate ephemeral NVMe directories for the object part-cache (keeps object-store
 # cache off EBS/PVC volumes while `[[disks]]` hosts durable `cells/` + `volume.sb`; board 17308).
 # part_cache_dirs = ["/mnt/nvme0/part-cache"]
+# Optional shared durable volume root containing all managed `[[disks]]` on the same filesystem
+# under one `volume.sb` / `volume.lock` identity (default: each `durable = true` disk has its own).
+# shared_volume_dir = "/mnt/pvc"
+# Optional idle grace window in seconds before detaching `head.wal` on caught-up open `Fsync::Wal`
+# cells (unset = keep attached while writable).
+# detach_idle_secs = 2
 
 # Managed JBOD disks. cladefsd owns cells/ and part-cache/ inside each path
 # and automatically places cells on the healthiest ReadWrite disk with the most spare space.
 [[disks]]
 id = "nvme0-os"
-# Set true only for a durable, reattachable directory eligible for WAL cells.
+# Set true only for a durable, reattachable directory eligible for Fsync::Wal cells.
 durable = false
 path = "/mnt/fxdax-scratch/cladefsd"
 cap = "500GiB"
@@ -106,6 +118,8 @@ path = "/mnt/fxdax-scratch-nvme1/cladefsd"
 cap = "1.5TiB"
 headroom = "5%"
 placement = "read_write"
+
+# --- Cluster & observability --------------------------------------------------
 
 [peers]
 address = "10.0.0.1:9185"
@@ -127,6 +141,40 @@ log_format = "json"
 # stats_file = "/var/log/cladefsd/stats.txt"
 # read_traces_dir = "/var/log/cladefsd/read-traces"
 
+# --- Optional daemon services -------------------------------------------------
+
+# Every disk cell of the daemon's disks as MOUNTPOINT/TENANT/CELL/volume.img (Linux; board 16153).
+# [fuse]
+# mountpoint = "/run/cladefs/disks"
+# fsync = "local"      # or "uploaded", for a host whose disk doesn't outlive it
+# uid = 1000           # every node's owner (default: the daemon's); gid likewise
+# mode = "0600"        # volume.img's permission bits (default "0644")
+# allow_other = true   # every user reaches the mount, held to uid/gid/mode by the kernel
+
+# Remote 9P2000.L cell exports through sandboxed unkernel workers (board 16073).
+# [serve_9p]
+# enabled = true
+# listen = "127.0.0.1:0"
+# tls_dir = "/etc/cladefs/export-tls"
+# max_connections = 64
+
+# Remote NFSv4 (knfsd) cell exports through sandboxed unkernel workers (board 16074).
+# [serve_nfs]
+# enabled = true
+# listen = "127.0.0.1:0"
+# tls_dir = "/etc/cladefs/export-tls"
+# threads = 4
+# max_connections = 64
+
+# Content-addressed blob store and action cache (cladefs.cas.v1; board 15894).
+# [cas]
+# enabled = true
+# prefix = "_cas/"
+# disk_bytes = "16GiB"
+# memory_bytes = "256MiB"
+
+# --- CLI & garbage collector --------------------------------------------------
+
 [ctl]
 timeout_secs = 60
 
@@ -140,19 +188,3 @@ lease_secs = 600
 # max_delete_bytes = "500GiB"
 # max_requests_per_second = 500.0
 # max_refused_passes = 3
-
-# Every disk cell of the daemon's disks as MOUNTPOINT/TENANT/CELL/volume.img (Linux; board 16153).
-# [fuse]
-# mountpoint = "/run/cladefs/disks"
-# fsync = "local"      # or "uploaded", for a host whose disk doesn't outlive it
-# uid = 1000           # every node's owner (default: the daemon's); gid likewise
-# mode = "0600"        # volume.img's permission bits (default "0644")
-# allow_other = true   # every user reaches the mount, held to uid/gid/mode by the kernel
-
-# WAL cells store their data in the durable managed directory. An explicit
-# shared dir must contain every managed disk on the same durable filesystem.
-# [wal]
-# dir = "/mnt/pvc"
-# Cluster-specific binary key for permanent volume loss declarations (32 bytes).
-# loss_key_file = "/etc/cladefs/wal-loss.key"
-# detach_idle_secs = 2         # optional idle grace window before clearing head.wal on caught-up open Fsync::Wal cells (unset = keep attached while writable)

@@ -1140,9 +1140,7 @@ mod tests {
         let root = Arc::new(ObjectBucket::new(Arc::new(store), ""));
         let bucket = crate::object_bucket::RoutedBucket::unrouted(root.clone());
         let id = layout::new_wal_uuid_v7();
-        let key = extent_keys::Secret::from_bytes(&[42; 32]);
-        crate::wal_loss::declare(&*root, &key, id, "lost").await.unwrap();
-        bucket.set_loss_key(key).unwrap();
+        crate::wal_loss::declare(&*root, id, "lost").await.unwrap();
         let cell = layout::test_cell(101);
         lifecycle::create(&bucket, cell, 1).await.unwrap();
         let mut taking = Taking {

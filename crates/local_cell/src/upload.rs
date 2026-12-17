@@ -407,8 +407,8 @@ pub enum Failure {
     /// The caller gave up before the cell finished opening (board 14867).
     #[error("the caller gave up")]
     Cancelled,
-    /// A cell configured for `Fsync::Wal` was opened on a host without `[wal].dir` configured
-    /// (board 16717).
+    /// A cell configured for `Fsync::Wal` was opened on a host without a durable managed volume
+    /// configured (board 16717).
     #[error("cell requires a durable managed directory for Fsync::Wal")]
     WalUnavailable,
     /// This host's own: its files, a runtime, the uploader gone, as the error says.

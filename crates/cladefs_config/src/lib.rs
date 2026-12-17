@@ -160,15 +160,9 @@ pub struct Config {
     /// Metrics, z-pages, tracing, stats file, and logging settings.
     #[serde(default)]
     pub telemetry: TelemetryConfig,
-    /// `cladefsctl` client defaults.
+    /// Every disk cell of the daemon's disks as a file of a FUSE mount (`volume.img`, board 16153).
     #[serde(default)]
-    pub ctl: CtlConfig,
-    /// `cladefs-gc` garbage collector settings.
-    #[serde(default)]
-    pub gc: GcConfig,
-    /// The daemon's content-addressed blob store and action cache (`cladefs.cas.v1`, board 15894).
-    #[serde(default)]
-    pub cas: CasConfig,
+    pub fuse: FuseConfig,
     /// Remote 9P2000.L cell exports (`Serve9p`, board 16073), served through `unkernel` workers.
     #[serde(default)]
     pub serve_9p: Serve9pConfig,
@@ -176,12 +170,15 @@ pub struct Config {
     /// workers.
     #[serde(default)]
     pub serve_nfs: ServeNfsConfig,
-    /// Every disk cell of the daemon's disks as a file of a FUSE mount (`volume.img`, board 16153).
+    /// The daemon's content-addressed blob store and action cache (`cladefs.cas.v1`, board 15894).
     #[serde(default)]
-    pub fuse: FuseConfig,
-    /// Host-shared POSIX write-ahead log (`Fsync::Wal`, board 16717).
+    pub cas: CasConfig,
+    /// `cladefsctl` client defaults.
     #[serde(default)]
-    pub wal: WalConfig,
+    pub ctl: CtlConfig,
+    /// `cladefs-gc` garbage collector settings.
+    #[serde(default)]
+    pub gc: GcConfig,
 }
 
 /// What `SIGTERM`/`SIGINT`/`SIGHUP` graceful drain waits for before exiting (`[daemon].drain_mode`,
@@ -193,11 +190,11 @@ pub enum DrainMode {
     /// (default for ephemeral local NVMe hosts).
     #[default]
     Bucket,
-    /// Sync accepted commits to the durable POSIX WAL / local storage, stop `Fsync::Wal` cells'
-    /// uploaders cleanly without waiting on object storage, preserve their `Record::wal` in the
-    /// bucket, release the WAL lock, and exit within seconds (for hosts with reattachable EBS/PVC
-    /// WAL volumes). `Fsync::Ordered` cells, which no `Record::wal` fences, upload first, as under
-    /// `Bucket` (board 17370).
+    /// Sync accepted commits to durable managed volumes, stop `Fsync::Wal` cells' uploaders
+    /// cleanly without waiting on object storage, preserve their `Record::wal` attachment in the
+    /// bucket, release `volume.lock`, and exit within seconds (for hosts with reattachable
+    /// EBS/PVC volumes). `Fsync::Ordered` cells, which no `Record::wal` fences, upload first, as
+    /// under `Bucket` (board 17370).
     Wal,
 }
 
@@ -406,7 +403,8 @@ pub struct MemoryConfig {
     pub disk_private_bytes: Option<ByteSize>,
 }
 
-/// `[disk]` section: global disk defaults shared across `[[disks]]`.
+/// `[disk]` section: host-wide disk defaults, cache placement, ephemeral journal, and durable
+/// volume settings shared across `[[disks]]`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DiskDefaultsConfig {
@@ -434,6 +432,17 @@ pub struct DiskDefaultsConfig {
     /// data stored on EBS).
     #[serde(default)]
     pub part_cache_dirs: Vec<PathBuf>,
+    /// Optional shared durable volume root containing all managed `[[disks]]` on the same
+    /// filesystem under one `volume.sb` / `volume.lock` identity. When unset (default), each
+    /// `[[disks]]` entry with `durable = true` carries its own independent volume identity.
+    #[serde(default)]
+    pub shared_volume_dir: Option<PathBuf>,
+    /// Optional idle grace window in seconds after cold uploads catch up before detaching
+    /// `<C>head.wal = None` on an open `Fsync::Wal` cell. Unset (default, board 17272) keeps
+    /// `Record::wal` attached while writable so writes after an idle gap never stall on a bucket
+    /// CAS round trip (still detaching on clean close, `SyncCell`, or disk budget pressure).
+    #[serde(default)]
+    pub detach_idle_secs: Option<u64>,
 }
 
 impl Default for DiskDefaultsConfig {
@@ -446,6 +455,8 @@ impl Default for DiskDefaultsConfig {
             ephemeral_journal: None,
             part_cache: true,
             part_cache_dirs: Vec::new(),
+            shared_volume_dir: None,
+            detach_idle_secs: None,
         }
     }
 }
@@ -483,10 +494,6 @@ pub struct DiskEntryConfig {
     /// This directory survives host loss and can be reattached with its cell data.
     #[serde(default)]
     pub durable: bool,
-    /// Legacy WAL location. Setting this also opts the disk into durable storage.
-    /// The cell data must live on the durable volume. Mutually exclusive with `[wal].dir`.
-    #[serde(default)]
-    pub wal_dir: Option<PathBuf>,
 }
 
 /// `[peers]` section: peer-to-peer part sharing and live migration.
@@ -905,81 +912,6 @@ impl FuseConfig {
     }
 }
 
-/// `[wal]` section: POSIX write-ahead log (`Fsync::Wal` and `Fsync::Ordered`, boards 16717, 16996).
-///
-/// A durable disk holds its cell directories and persistent UUIDv7 in the same
-/// volume. Without an explicit durability declaration, only Ordered is available.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WalConfig {
-    /// Cluster-specific 32-byte authentication key for permanent WAL loss declarations.
-    #[serde(default)]
-    pub loss_key_file: Option<PathBuf>,
-    /// Shared durable volume containing all managed disks. Mutually exclusive
-    /// with `[[disks]].wal_dir`. All cell directories must reside on this volume.
-    #[serde(default)]
-    pub dir: Option<PathBuf>,
-    /// Retired segment size. Validation rejects this setting.
-    #[serde(default)]
-    pub segment_bytes: Option<ByteSize>,
-    /// Retired spare segment count. Validation rejects this setting.
-    #[serde(default)]
-    pub preallocate_segments: Option<usize>,
-    /// Retired WAL size limit. Use `[[disks]].cap` and `[[disks]].headroom`.
-    #[serde(default)]
-    pub max_bytes: Option<ByteSize>,
-    /// Retired WAL reserve. Use `[[disks]].headroom`.
-    #[serde(default)]
-    pub reserve_bytes: Option<ByteSize>,
-    /// Optional idle grace window in seconds after cold uploads catch up before detaching
-    /// `<C>head.wal = None` on an open `Fsync::Wal` cell. Unset (default, board 17272) keeps
-    /// `Record::wal` attached while writable so writes after an idle gap never stall on a bucket
-    /// CAS round trip (still detaching on clean close, `SyncCell`, or WAL budget pressure).
-    #[serde(default)]
-    pub detach_idle_secs: Option<u64>,
-}
-
-impl WalConfig {
-    /// Validates `[wal]` settings.
-    pub fn validate(&self) -> Result<(), String> {
-        if let Some(dir) = &self.dir
-            && dir.as_os_str().is_empty()
-        {
-            return Err("wal.dir must not be empty when set".to_owned());
-        }
-        // Retired host-shared POSIX WAL ring controls (boards 17271, 17308): reject explicitly
-        // rather than silently accepting knobs that no longer have live enforcement.
-        if self.segment_bytes.is_some() {
-            return Err(
-                "wal.segment_bytes was retired with the POSIX WAL ring; durable cell_dir volumes \
-                 use per-cell segments governed by [[disks]].cap and headroom"
-                    .to_owned(),
-            );
-        }
-        if self.preallocate_segments.is_some() {
-            return Err(
-                "wal.preallocate_segments was retired with the POSIX WAL ring; remove it from [wal]"
-                    .to_owned(),
-            );
-        }
-        if self.max_bytes.is_some() {
-            return Err(
-                "wal.max_bytes was retired with the POSIX WAL ring; govern durable volume space \
-                 via [[disks]].cap and [[disks]].headroom"
-                    .to_owned(),
-            );
-        }
-        if self.reserve_bytes.is_some() {
-            return Err(
-                "wal.reserve_bytes was retired with the POSIX WAL ring; govern durable volume \
-                 headroom via [[disks]].headroom"
-                    .to_owned(),
-            );
-        }
-        Ok(())
-    }
-}
-
 /// `[serve_nfs]` section: remote NFSv4 (`knfsd`) cell exports (`ServeNfs`, board 16074).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1304,9 +1236,13 @@ impl Config {
         {
             return Err("disk.dirty_budget must be positive".to_owned());
         }
+        if let Some(dir) = &self.disk.shared_volume_dir
+            && dir.as_os_str().is_empty()
+        {
+            return Err("disk.shared_volume_dir must not be empty when set".to_owned());
+        }
         let mut seen_ids = HashSet::new();
         let mut seen_paths = HashSet::new();
-        let mut seen_wal_dirs = HashSet::new();
         for (i, disk) in self.disks.iter().enumerate() {
             if disk.path.as_os_str().is_empty() {
                 return Err(format!("disks[{i}].path must not be empty"));
@@ -1320,19 +1256,6 @@ impl Config {
             }
             if !seen_paths.insert(disk.path.clone()) {
                 return Err(format!("duplicate disk path {}", disk.path.display()));
-            }
-            if let Some(wal_dir) = &disk.wal_dir {
-                if wal_dir.as_os_str().is_empty() {
-                    return Err(format!("disks[{i}] ({id}): wal_dir must not be empty when set"));
-                }
-                if self.wal.dir.is_some() {
-                    return Err(format!(
-                        "disks[{i}] ({id}): wal_dir cannot be combined with [wal].dir"
-                    ));
-                }
-                if !seen_wal_dirs.insert(wal_dir.clone()) {
-                    return Err(format!("duplicate disk wal_dir {}", wal_dir.display()));
-                }
             }
             if let Some(cap) = disk.cap
                 && cap.bytes() == 0
@@ -1385,7 +1308,6 @@ impl Config {
         self.serve_9p.validate()?;
         self.serve_nfs.validate()?;
         self.fuse.validate()?;
-        self.wal.validate()?;
         self.validate_bucket_overrides()?;
         Ok(())
     }
@@ -1509,80 +1431,49 @@ mod tests {
     use super::*;
 
     #[test]
-    fn multi_wal_config_validation() {
-        // Per-disk wal_dir parses and validates cleanly when [wal].dir is unset.
+    fn durable_disk_config_validation() {
         let ok = Config::from_toml_str(
             r#"
             [daemon]
             token = 1
             [bucket]
             url = "memory:///test"
-            [[disks]]
-            id = "nvme0"
-            path = "/mnt/nvme0"
-            wal_dir = "/mnt/nvme0/wal"
-            [[disks]]
-            id = "nvme1"
-            path = "/mnt/nvme1"
-            wal_dir = "/mnt/nvme1/wal"
-            [wal]
+            [disk]
+            shared_volume_dir = "/mnt/pvc"
             detach_idle_secs = 5
+            [[disks]]
+            id = "ebs0"
+            path = "/mnt/pvc/disk0"
+            durable = true
+            [[disks]]
+            id = "ebs1"
+            path = "/mnt/pvc/disk1"
+            durable = true
             "#,
         )
-        .expect("valid per-disk wal_dir config");
-        assert_eq!(ok.disks[0].wal_dir.as_deref(), Some(Path::new("/mnt/nvme0/wal")));
-        assert_eq!(ok.disks[1].wal_dir.as_deref(), Some(Path::new("/mnt/nvme1/wal")));
-        assert_eq!(ok.wal.detach_idle_secs, Some(5));
+        .expect("valid durable disk config");
+        assert_eq!(ok.disk.shared_volume_dir.as_deref(), Some(Path::new("/mnt/pvc")));
+        assert_eq!(ok.disk.detach_idle_secs, Some(5));
+        assert!(ok.disks[0].durable);
+        assert!(ok.disks[1].durable);
 
-        // Retired POSIX WAL ring controls are refused explicitly so operators are never misled.
-        for (field, val) in [
-            ("segment_bytes", "\"64MiB\""),
-            ("preallocate_segments", "2"),
-            ("max_bytes", "\"1GiB\""),
-            ("reserve_bytes", "\"16GiB\""),
+        // Empty shared_volume_dir is refused.
+        let empty = Config::from_toml_str("[disk]\nshared_volume_dir = \"\"\n").unwrap_err();
+        assert!(empty.contains("shared_volume_dir must not be empty"), "{empty}");
+
+        // Removed [wal] section and legacy [[disks]].wal_dir fail early at parse time.
+        for legacy in [
+            "[wal]\ndir = \"/mnt/pvc\"\n",
+            "[wal]\nloss_key_file = \"/etc/cladefs/wal-loss.key\"\n",
+            "[wal]\ndetach_idle_secs = 5\n",
+            "[wal]\nsegment_bytes = \"64MiB\"\n",
+            "[wal]\npreallocate_segments = 2\n",
+            "[wal]\nmax_bytes = \"1GiB\"\n",
+            "[wal]\nreserve_bytes = \"16GiB\"\n",
+            "[[disks]]\npath = \"/mnt/nvme0\"\nwal_dir = \"/mnt/nvme0/wal\"\n",
         ] {
-            let err = Config::from_toml_str(&format!("[wal]\n{field} = {val}\n")).unwrap_err();
-            assert!(err.contains("retired"), "expected retired error for {field}, got: {err}");
+            let err = Config::from_toml_str(legacy).unwrap_err();
+            assert!(err.contains("unknown field"), "expected unknown field for {legacy:?}: {err}");
         }
-
-        // Empty per-disk wal_dir is refused.
-        let empty = Config::from_toml_str(
-            r#"
-            [[disks]]
-            path = "/mnt/nvme0"
-            wal_dir = ""
-            "#,
-        )
-        .unwrap_err();
-        assert!(empty.contains("wal_dir must not be empty"), "{empty}");
-
-        // Combining [wal].dir with [[disks]].wal_dir is refused.
-        let both = Config::from_toml_str(
-            r#"
-            [[disks]]
-            path = "/mnt/nvme0"
-            wal_dir = "/mnt/wal0"
-            [wal]
-            dir = "/mnt/shared-wal"
-            "#,
-        )
-        .unwrap_err();
-        assert!(both.contains("cannot be combined with [wal].dir"), "{both}");
-
-        // Duplicate per-disk wal_dir across two disks is refused.
-        let dup = Config::from_toml_str(
-            r#"
-            [[disks]]
-            id = "nvme0"
-            path = "/mnt/nvme0"
-            wal_dir = "/mnt/wal0"
-            [[disks]]
-            id = "nvme1"
-            path = "/mnt/nvme1"
-            wal_dir = "/mnt/wal0"
-            "#,
-        )
-        .unwrap_err();
-        assert!(dup.contains("duplicate disk wal_dir"), "{dup}");
     }
 }

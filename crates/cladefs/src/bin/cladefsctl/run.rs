@@ -709,12 +709,7 @@ impl Command {
                 print!("{}", buckets_lines(&registry));
             }
             Self::DeclareWalLost { url, id, reason } => {
-                let path = _cfg
-                    .wal
-                    .loss_key_file
-                    .as_deref()
-                    .context("declare-wal-lost requires [wal].loss_key_file")?;
-                cladefs::bucket::declare_wal_lost(&url, path, id, &reason).map_err(printable)?;
+                cladefs::bucket::declare_wal_lost(&url, id, &reason).map_err(printable)?;
                 eprintln!(
                     "WARNING: WAL volume {} permanently declared lost. All cells referencing it may lose unuploaded commits.",
                     bucket_cell::layout::format_wal_uuid(id)

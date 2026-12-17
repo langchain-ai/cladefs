@@ -325,7 +325,6 @@ impl DiskPool {
                 dirty_budget: None,
                 placement: cladefs_core::config::PlacementSpec::ReadWrite,
                 durable: false,
-                wal_dir: None,
             })
             .collect();
         Self::open(host, &entries, &DiskDefaultsConfig::default(), false)

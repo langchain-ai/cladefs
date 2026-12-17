@@ -432,14 +432,8 @@ pub fn bucket_registry(url: &str) -> Result<Option<Registry>, crate::Error> {
 
 /// Authorize abandoning the unuploaded tail of all cells naming this volume.
 #[cfg(not(madsim))]
-pub fn declare_wal_lost(
-    url: &str,
-    path: &std::path::Path,
-    id: [u8; 16],
-    reason: &str,
-) -> Result<(), crate::Error> {
+pub fn declare_wal_lost(url: &str, id: [u8; 16], reason: &str) -> Result<(), crate::Error> {
     let bucket = crate::host_cell::bucket(url).map_err(crate::Error::new)?;
-    let key = bucket_cell::wal_loss::load_key(path).map_err(crate::Error::new)?;
     on_buckets(async {
         let root = bucket.own();
         if bucket_cell::identity::get(&*root)
@@ -450,7 +444,7 @@ pub fn declare_wal_lost(
                 "declare-wal-lost requires the formatted root bucket URL".into(),
             ));
         }
-        bucket_cell::wal_loss::declare(&*root, &key, id, reason).await
+        bucket_cell::wal_loss::declare(&*root, id, reason).await
     })
 }
 

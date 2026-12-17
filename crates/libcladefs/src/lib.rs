@@ -135,7 +135,6 @@ impl Config {
             dirty_budget: None,
             placement: Default::default(),
             durable: false,
-            wal_dir: None,
         });
         Self::from_config(config)
     }

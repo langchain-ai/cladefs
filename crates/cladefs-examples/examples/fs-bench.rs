@@ -727,7 +727,6 @@ async fn bench_cas_store() {
         dirty_budget: None,
         placement: PlacementSpec::ReadWrite,
         durable: false,
-        wal_dir: None,
     });
     cfg.cas.enabled = true;
     cfg.cas.flush_ms = Some(3_600_000);

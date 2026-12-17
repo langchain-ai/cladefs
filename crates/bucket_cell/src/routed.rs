@@ -51,7 +51,6 @@ struct Route<B: Bucket> {
 /// A bucket wrapper routing requests for other buckets' cells to their resolved member buckets
 /// while serving local keys and mirrors directly from `home` (board 6023).
 pub struct RoutedBucket<B: Bucket = ObjectBucket> {
-    loss_key: Arc<std::sync::OnceLock<extent_keys::Secret>>,
     home: Arc<B>,
     route: Option<Route<B>>,
     mirrored: Mutex<BTreeMap<layout::CellId, (bool, Instant)>>,
@@ -93,7 +92,6 @@ impl<B: Bucket> RoutedBucket<B> {
     /// Routes requests for other buckets' cells via `resolve`, keeping `home`'s own unrouted.
     pub fn new(home: Arc<B>, resolve: Arc<dyn Resolve<B>>) -> Self {
         Self {
-            loss_key: Default::default(),
             home,
             route: Some(Route { resolve, home: Mutex::default(), members: Mutex::default() }),
             mirrored: Mutex::default(),
@@ -105,7 +103,6 @@ impl<B: Bucket> RoutedBucket<B> {
     /// Wraps a single bucket with routing disabled.
     pub fn unrouted(home: Arc<B>) -> Self {
         Self {
-            loss_key: Default::default(),
             home,
             route: None,
             mirrored: Mutex::default(),
@@ -121,25 +118,12 @@ impl<B: Bucket> RoutedBucket<B> {
         self
     }
 
-    /// Share recovery authority only among handles opened by one host.
-    pub fn with_loss_key(mut self, key: Arc<std::sync::OnceLock<extent_keys::Secret>>) -> Self {
-        self.loss_key = key;
-        self
-    }
-
     /// Share object storage across simulated hosts, keeping daemon state local.
     pub fn for_host(&self) -> Self {
         match &self.route {
             Some(route) => Self::new(self.own(), route.resolve.clone()),
             None => Self::unrouted(self.own()),
         }
-    }
-
-    /// Install the cluster's loss key at boot, before serving any cells.
-    pub fn set_loss_key(&self, key: extent_keys::Secret) -> Result<(), crate::Error> {
-        self.loss_key
-            .set(key)
-            .map_err(|_| crate::Error::Corrupt("WAL loss key already installed".into()))
     }
 
     /// cladefs: hears `stopping`, its host's stop ([`Bucket::stopping`], board 18482).
@@ -532,7 +516,7 @@ impl<B: Bucket> Bucket for RoutedBucket<B> {
         } else {
             self.own()
         };
-        crate::wal_loss::declared(&*root, self.loss_key.get(), id).await
+        crate::wal_loss::declared(&*root, id).await
     }
 
     fn decoded(&self) -> Option<&crate::recovery::Decoded> {

@@ -302,10 +302,12 @@ pub enum Error {
         layout::format_wal_uuid(*.wal)
     )]
     WalHeld { cell: layout::CellId, wal: [u8; 16] },
-    /// cladefs: the cell requires a host-shared POSIX WAL (`Fsync::Wal`) but the taking host has
-    /// no POSIX WAL configured (board 16717, review 899 #5292). Refused before taking the head so
+    /// cladefs: the cell requires a durable managed volume (`Fsync::Wal`) but the taking host has
+    /// none configured (board 16717, review 899 #5292). Refused before taking the head so
     /// a non-WAL host never fences an active writer or clears `Record::wal`.
-    #[error("cell {cell} requires a configured host POSIX WAL ([wal].dir)")]
+    #[error(
+        "cell {cell} requires a durable volume ([[disks]].durable = true or [disk].shared_volume_dir)"
+    )]
     WalUnavailable { cell: layout::CellId },
     /// cladefs: the cell is of another kind, this one: a cell has one (doc-20).
     #[error("the cell is of kind {0}")]

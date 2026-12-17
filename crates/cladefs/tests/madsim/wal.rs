@@ -1056,7 +1056,7 @@ async fn recover_lost_volume(global: bool) {
         bucket_cell::faults::Odds { fail_before: 1.0, ..bucket_cell::faults::Odds::NONE };
     let (bucket, faults, _store) = world_spaced(HEAD_SPACE);
     faults.set(bucket_cell::faults::Odds::NONE);
-    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept { loss_key: global, ..Kept::wal() });
+    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::wal());
     let handle = madsim::runtime::Handle::current();
     let node = |host: usize| handle.get_node(nodes[host].id()).unwrap();
     let mgr = manager();
@@ -1133,17 +1133,16 @@ async fn recover_lost_volume(global: bool) {
 
         if global {
             let id = bucket_cell::layout::parse_wal_uuid(&wal1_copy).unwrap();
-            let key = extent_keys::Secret::from_bytes(&[12; 32]);
             let root = loss_bucket.own();
             let other = bucket_cell::layout::new_wal_uuid_v7();
-            bucket_cell::wal_loss::declare(&*root, &key, other, "different volume").await.unwrap();
+            bucket_cell::wal_loss::declare(&*root, other, "different volume").await.unwrap();
             let err = take_wal_cell(2, cell, 2, false).await.unwrap_err();
             assert!(err.message().contains(&wal1_copy));
-            bucket_cell::wal_loss::declare(&*root, &key, id, "permanent loss").await.unwrap();
-            bucket_cell::wal_loss::declare(&*root, &key, id, "retry").await.unwrap();
+            bucket_cell::wal_loss::declare(&*root, id, "permanent loss").await.unwrap();
+            bucket_cell::wal_loss::declare(&*root, id, "retry").await.unwrap();
             assert!(
-                bucket_cell::Bucket::wal_lost(&*loss_bucket, id).await.is_err(),
-                "shared test bucket must not inherit a daemon key"
+                bucket_cell::Bucket::wal_lost(&*loss_bucket, id).await.unwrap(),
+                "declared volume must report lost"
             );
         }
         take_wal_cell(2, cell, 2, !global).await.unwrap();
@@ -3792,7 +3791,6 @@ fn one_disk(disk: &std::path::Path, durable: bool) -> cladefs_core::config::Conf
         dirty_budget: None,
         placement: PlacementSpec::ReadWrite,
         durable,
-        wal_dir: None,
     });
     cfg
 }

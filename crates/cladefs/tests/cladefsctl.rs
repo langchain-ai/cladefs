@@ -181,11 +181,8 @@ fn declaring_loss_prevents_reuse_of_the_old_volume() {
     std::fs::create_dir(&disk).unwrap();
     std::fs::create_dir(&root).unwrap();
     let url = format!("file://{}/", root.display());
-    let key = dir.path().join("loss.key");
-    std::fs::write(&key, [42; 32]).unwrap();
     let (mut cfg, _) = build_daemon_config(dir.path(), &disk, &[]);
     cfg.disks[0].durable = true;
-    cfg.wal.loss_key_file = Some(key);
     cfg.bucket.url = Some(url.clone());
     let config = common::write_config(&dir.path().join("cladefs.toml"), &cfg);
     let master = "ab".repeat(32);
@@ -198,8 +195,6 @@ fn declaring_loss_prevents_reuse_of_the_old_volume() {
         id
     });
     ctl.run(&[
-        Path::new("--config"),
-        &config,
         Path::new("declare-wal-lost"),
         Path::new(&url),
         Path::new(&id),
@@ -228,6 +223,34 @@ fn scratch_disks_cannot_bypass_directory_or_legacy_wal_checks() {
     std::fs::write(disk.join("wal/wal.sb"), b"legacy").unwrap();
     let message = boot_refusal(dir.path(), &config, &master);
     // Board 18528: a scratch disk checks its legacy ring as a durable one does.
+    assert!(message.contains("legacy WAL") && message.contains("decoding legacy"), "{message}");
+
+    // Ambiguous legacy rings (both <disk>/wal.sb and <disk>/wal/wal.sb) are refused.
+    std::fs::write(disk.join("wal.sb"), b"legacy").unwrap();
+    let message = boot_refusal(dir.path(), &config, &master);
+    assert!(message.contains("ambiguous legacy WAL layout"), "{message}");
+
+    // Disk-root legacy ring (<disk>/wal.sb alone) is also detected and verified on boot.
+    std::fs::remove_dir_all(disk.join("wal")).unwrap();
+    let message = boot_refusal(dir.path(), &config, &master);
+    assert!(message.contains("legacy WAL") && message.contains("decoding legacy"), "{message}");
+
+    // Shared durable volume mode also checks member disks' legacy rings and rejects redirected
+    // `cells` symlinks that would otherwise hide them.
+    let shared = dir.path().join("shared");
+    let member = shared.join("disk0");
+    let redirected = shared.join("data/cells");
+    std::fs::create_dir_all(member.join("wal")).unwrap();
+    std::fs::create_dir_all(&redirected).unwrap();
+    std::fs::write(member.join("wal/wal.sb"), b"legacy").unwrap();
+    let (mut shared_cfg, _) = build_daemon_config(dir.path(), &member, &[]);
+    shared_cfg.disk.shared_volume_dir = Some(shared);
+    let shared_config = common::write_config(&dir.path().join("shared.toml"), &shared_cfg);
+    std::os::unix::fs::symlink(&redirected, member.join("cells")).unwrap();
+    let message = boot_refusal(dir.path(), &shared_config, &master);
+    assert!(message.contains("cells directory"), "{message}");
+    std::fs::remove_file(member.join("cells")).unwrap();
+    let message = boot_refusal(dir.path(), &shared_config, &master);
     assert!(message.contains("legacy WAL") && message.contains("decoding legacy"), "{message}");
 }
 
