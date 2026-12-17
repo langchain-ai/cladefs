@@ -539,7 +539,9 @@ const _: () = {
 /// latest uploaded bucket state without placing it or taking a fencing token
 /// (`codec::Opening::ReadOnlySqlite`, board 16957).
 /// Version 41: OPEN_DISK | OPEN_READ_ONLY names an uploaded version in cell_version.
-pub const VERSION: u64 = 41;
+/// Version 42: OPEN_DISK alone requests an existing disk for reading. OPENED_SNAPSHOT
+/// tells the client to use non-copying windows for a pinned reader.
+pub const VERSION: u64 = 42;
 
 /// cladefs: a flag of any request, which says the guest request it is a call for, the guest's
 /// number of it (`crate::request`, TASK-260): little-endian, not 0, in the first
@@ -763,6 +765,8 @@ pub const OPEN_DISK: u32 = 1 << 6;
 pub const OPEN_READ_ONLY: u32 = 1 << 7;
 /// cladefs: [`OpenedBody::flags`] bit indicating the opened cell is host-local ephemeral.
 pub const OPENED_EPHEMERAL: u32 = 1 << 0;
+/// The daemon serves a pinned snapshot with non-copying windows.
+pub const OPENED_SNAPSHOT: u32 = 1 << 1;
 /// cladefs: [`ForkedBody::flags`] bit indicating a host-local quiesced ephemeral snapshot
 /// (`committed` holds the latest commit number and `version` is 0).
 pub const FORKED_EPHEMERAL: u32 = 1 << 0;

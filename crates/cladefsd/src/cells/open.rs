@@ -330,7 +330,7 @@ pub(super) async fn inspect_closed(
     daemon: &Arc<Daemon>,
     path: &Path,
     hold: Hold,
-) -> Result<cladefs_core::InspectedCell, Errno> {
+) -> Result<Option<cladefs_core::InspectedCell>, Errno> {
     let daemon_bg = Arc::clone(daemon);
     let path_bg = path.to_owned();
     let cleanup = daemon.cleanup_work.track();
@@ -345,7 +345,7 @@ pub(super) async fn inspect_closed(
                 cladefs_core::ArenaChoice::BypassCache,
             )
             .guest(false);
-            opening.inspect(&path_bg).await
+            opening.inspect_for_read(&path_bg).await
         })
         .await
         .map_err(|err| err.errno)

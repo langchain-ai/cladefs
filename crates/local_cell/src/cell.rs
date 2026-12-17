@@ -885,6 +885,7 @@ pub struct InspectedMetadata {
     pub cell: CellId,
     pub kind: Option<Kind>,
     pub info: Info,
+    pub versions: crate::upload::Versions,
     pub root: Vec<u8>,
     pub committed: u64,
     pub durability: Option<crate::upload::InspectedDurability>,

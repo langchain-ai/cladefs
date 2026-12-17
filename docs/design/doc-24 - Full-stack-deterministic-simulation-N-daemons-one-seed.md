@@ -496,8 +496,8 @@ check of its own, the "restarts from the disks alone" above: `crates/cladefs/tes
   (`cladefsd::held`), read without awaiting, so that madsim runs nothing between the three.
 - **The shadow**: a daemon booted on the copies, at an address of its own, with the host's token,
   its own peer, its bucket fault-free, its disk's calls never failing: a daemon started afresh on
-  the host's durable state, sharing nothing with the live world, which runs on. The cells the live
-  daemon's VM processes have open open again on it, as they reconnect.
+  the host's durable state, sharing nothing with the live world, which runs on. Fresh simulated
+  guests open the same cells on the shadow. The live VMs stay connected to their original daemon.
 - **What is compared**: the open cells' kind and capacity; and, of a cell whose last commit was
   told done at rest with nothing written since, its extents and their lengths, its own and inherited
   bytes, its last commit's number, and its versions' IDs, uploaded or local. Each part cache disk's

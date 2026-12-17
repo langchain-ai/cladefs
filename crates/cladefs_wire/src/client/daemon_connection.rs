@@ -78,6 +78,11 @@ impl DaemonConnection {
         self.opening(cell_dir.as_ref(), Opening::Create(capacity, Kind::Disk))
     }
 
+    /// Read an existing managed disk without taking it when the bucket holds its commits.
+    pub fn open_disk_read_only(self, cell: cladefs_core::CellId) -> Result<CellClient, Error> {
+        self.opening(Path::new(&cell.to_string()), Opening::ReadOnlyDisk)
+    }
+
     /// Attach an immutable uploaded disk version without opening the live cell.
     pub fn open_disk_version(
         self,

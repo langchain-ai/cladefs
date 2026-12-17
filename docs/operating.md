@@ -236,9 +236,9 @@ Both `cladefsd` and any host process loading `libsqlite_cladefs_ext.so` need rea
 
 ## Running under systemd
 
-`cladefsd` expects a supervisor: a panic under a lock shared beyond one cell aborts the daemon, and
-its VMs' cells open anew once it restarts. [`docs/examples/cladefsd.service`](examples/cladefsd.service)
-is the reference unit. What it configures and why:
+`cladefsd` expects a supervisor because a panic under a lock shared beyond one cell aborts the
+daemon. When systemd restarts `cladefsd`, the VM manager must start new VMs to reopen their
+cells. The [reference unit](examples/cladefsd.service) configures the following settings.
 
 - **`Restart=always`, `RestartSec=2`:** a restart (crash or clean exit) disconnects every VM on the
   host, causing them to exit 158 (`CladefsdLost`) or 160 (`MemoryBackendLost`).
@@ -1316,9 +1316,13 @@ cut. Detailed recovery reads more checkpoint data than a normal dry run.
 
 ### Why a drain
 
-`cladefsd` owns its VMs' shared physical memory, open cells, and connections, and hands none of it
-across processes. When `cladefsd` exits, every connected VM exits with `158` (`CladefsdLost`) or
-`160` (`MemoryBackendLost`). Always empty a host before stopping its daemon.
+**Each VM must stay connected to the same `cladefsd` process it started with.** That process
+owns the VM's shared memory, open cells and connections. The VM cannot reconnect after a
+restart, even if the new process uses the same binary and socket path.
+
+Migrate or stop every VM before restarting or upgrading `cladefsd`. If the daemon exits
+unexpectedly, connected Firecracker processes exit with `158` (`CladefsdLost`) or `160`
+(`MemoryBackendLost`). Start new VM processes from their cells or snapshots after recovery.
 
 ### Frozen formats and storage-version ratchets
 
@@ -1380,7 +1384,7 @@ Every persistent on-disk and bucket format family is **frozen** under `formats/<
 
 | Format | Versions (this build) | Compatibility & refusal behavior |
 |---|---|---|
-| VM process ↔ daemon wire (`cladefs_wire::VERSION`) | `41` (unfrozen, exact) | Must match: `cladefsd`, Firecracker, and `libsqlite_cladefs_ext.so` upgrade together. Mismatch refuses `OPEN` (`EPROTONOSUPPORT`). |
+| VM process ↔ daemon wire (`cladefs_wire::VERSION`) | `42` (unfrozen, exact) | Upgrade `cladefsd`, Firecracker, and `libsqlite_cladefs_ext.so` together. A version mismatch fails `OPEN` with `EPROTONOSUPPORT`. |
 | Virtio device protocol (`VIRTIO_EXTENT_VERSION`) | `10` (unfrozen, exact) | Guest `virtio_extent` driver and Firecracker must match, and restored snapshots must match the VMM's protocol version. |
 | Bucket layout (`bucket_cell::layout::FORMAT`) | Frozen `31..=41` | Reads 31–41; writes version gated by `storage` ratchet (`35`–`41`). Refuses `< 31` or `> 41` with `ENOTSUP`. |
 | Format gates (`formats::gates::FORMAT`) | Frozen `1..=2` | Bucket `formats` object: v1 held the gates before `metadata.json`; v2 marks a bucket moved to it, refused by builds before the move. |

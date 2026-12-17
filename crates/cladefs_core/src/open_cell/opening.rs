@@ -4,7 +4,7 @@
 
 //! Opening, creating, taking, placing, and deleting [`OpenCell`]s through [`Opening`].
 
-use super::{Arenas, CellHolding, ExtentInfo, OpenCell, Whose};
+use super::{Arenas, CellHolding, ExtentInfo, OpenCell, VersionInfo, Whose};
 use crate::cell_dir;
 use crate::error::{Errno, Error, Result};
 use crate::halt::{CellRwLock, Halt};
@@ -73,6 +73,7 @@ pub struct InspectedCell {
     pub info: ExtentInfo,
     pub holding: CellHolding,
     pub root: Vec<u8>,
+    pub versions: Vec<VersionInfo>,
     pub public: bool,
     pub committed: u64,
     pub durable: Option<local_cell::upload::InspectedDurability>,
@@ -137,6 +138,14 @@ impl Opening {
     /// head, mutating local disk, fencing an active writer/Fast WAL, or returning an [`OpenCell`]
     /// (board 16190, review 724 #4453–#4461).
     pub async fn inspect(self, path: impl AsRef<Path>) -> Result<InspectedCell, Error> {
+        self.inspect_for_read(path).await?.ok_or_else(|| Errno::ESTALE.into())
+    }
+
+    /// As [`Self::inspect`], returning None for a take that needs recovery.
+    pub async fn inspect_for_read(
+        self,
+        path: impl AsRef<Path>,
+    ) -> Result<Option<InspectedCell>, Error> {
         let path = path.as_ref();
         let span = trace::Span::start("store.inspect");
         span.set_with(trace::STORE, || path.display().to_string());
@@ -153,10 +162,14 @@ impl Opening {
                 return Err(Errno::EBUSY.into());
             }
             if ephemeral {
-                return self.inspect_opened(path, &span).await;
+                return self.inspect_opened(path, &span).await.map(Some);
             }
             let keeping = self.keeping.clone();
-            let meta = host_cell::inspect_on(&self.host, path, keeping).await?;
+            let Some((meta, _)) =
+                host_cell::inspect_with_bucket_on(&self.host, path, keeping).await?
+            else {
+                return Ok(None);
+            };
             if crate::bucket::is_forgotten_on(&self.host, meta.cell) {
                 return Err(Errno::EACCES.into());
             }
@@ -182,6 +195,7 @@ impl Opening {
                     },
                 },
                 root: meta.root,
+                versions: VersionInfo::list(meta.versions),
                 public,
                 committed: meta.committed,
                 durable: meta.durability,
@@ -191,7 +205,7 @@ impl Opening {
                 granted: meta.granted,
             };
             span.set_cell(cell.cell);
-            Ok(cell)
+            Ok(Some(cell))
         };
         span.run_async(inspected).await
     }
@@ -208,12 +222,14 @@ impl Opening {
                 info: open_cell.info()?,
                 holding: open_cell.holding()?,
                 root: open_cell.root()?,
+                versions: open_cell.versions(),
                 public: open_cell.is_public(),
                 committed: open_cell.committed()?,
                 // An unborn cell's commits in its log, uploaded once its head is made: what its
                 // uploader has left (review 737 #4486).
                 durable: open_cell.upload_status()?.map(|upload| {
                     local_cell::upload::InspectedDurability {
+                        published: upload.taking.is_some(),
                         uploaded: upload.uploaded,
                         pending_bytes: upload.pending_bytes,
                         fsync: upload.fsync,

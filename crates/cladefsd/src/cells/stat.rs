@@ -298,38 +298,17 @@ pub(super) fn logical_capacity_of(open_cell: &OpenCell) -> Result<u64, Errno> {
 /// `Kind::Disk` cells, the persisted `BlockDevice` image size rather than the CoW-padded
 /// `OpenCell` quota (board 15947).
 pub(crate) async fn logical_capacity(daemon: &Arc<Daemon>, path: PathBuf) -> Result<u64, Errno> {
-    if let Some(open_cell) = open_by_connection(daemon, &path) {
-        return inspect(daemon, open_cell, logical_capacity_of);
-    }
-    if let Some(kept) = kept(daemon, &cell_dir_key(&path)) {
-        let cap = logical_capacity_of(&kept.open_cell);
-        release_held(kept).await;
-        return cap;
-    }
-    let held = match daemon.table.writer_or_hold_async(&cell_dir_key(&path), CLOSE_WAIT).await? {
-        cladefs_core::cell_table::Holding::Writer(writer) => {
-            let open_cell = writer.cell().cloned().ok_or(Errno::EBUSY)?;
-            return inspect(daemon, open_cell, logical_capacity_of);
-        }
-        cladefs_core::cell_table::Holding::Held(hold) => {
-            close_kept_for_caller(daemon, hold).await?
-        }
-    };
-    if let Some(open_cell) = held.instance() {
-        let here = Here::of(daemon, open_cell, Some(held));
-        let cap = logical_capacity_of(&here.held().open_cell);
-        return finish_here(here, cap).await;
-    }
-    held.wait_closed_async(CLOSE_WAIT).await?;
-    if !exists(&path).await?
-        || host_fs::blocking_async(|| {
-            local_cell::deleting_host(&path).map_err(|err| stat_failed(&path, err))
-        })
-        .await?
-    {
-        return Err(Errno::ENOENT);
-    }
-    let inspected = inspect_closed(daemon, &path, held).await?;
+    read_metadata(
+        daemon,
+        &path,
+        |cell, _| logical_capacity_of(cell),
+        |meta| inspected_capacity(&meta),
+    )
+    .await?
+    .ok_or(Errno::ESTALE)
+}
+
+fn inspected_capacity(inspected: &cladefs_core::InspectedCell) -> Result<u64, Errno> {
     if matches!(inspected.kind, None | Some(Kind::Disk)) {
         let disk_size = block_device::root_image_size(&inspected.root).map_err(|err| {
             log::error!("cladefsd: decoding disk cell {}'s root size: {err:#}", inspected.cell);
@@ -342,15 +321,27 @@ pub(crate) async fn logical_capacity(daemon: &Arc<Daemon>, path: PathBuf) -> Res
     Ok(inspected.info.capacity)
 }
 
-/// What the cell at `path` on `daemon` is, and holds.
-pub(crate) async fn stat(daemon: &Arc<Daemon>, path: PathBuf) -> Result<CellState, Errno> {
-    if let Some(open_cell) = open_by_connection(daemon, &path) {
-        return inspect(daemon, open_cell, |cell| state_of(daemon, cell, &path, true));
+/// Metadata reads borrow an existing writer or inspect the closed directory without
+/// taking the cell. The boolean distinguishes a live connection from a lingering instance.
+/// None means the closed cell needs a writer to finish a take.
+pub(super) async fn read_metadata<T>(
+    daemon: &Arc<Daemon>,
+    path: &Path,
+    read: impl FnOnce(&OpenCell, bool) -> Result<T, Errno>,
+    closed: impl FnOnce(cladefs_core::InspectedCell) -> Result<T, Errno>,
+) -> Result<Option<T>, Errno> {
+    if let Some(open_cell) = open_by_connection(daemon, path) {
+        return inspect(daemon, open_cell, |cell| read(cell, true)).map(Some);
     }
-    let held = match daemon.table.writer_or_hold_async(&cell_dir_key(&path), CLOSE_WAIT).await? {
+    if let Some(kept) = kept(daemon, &cell_dir_key(path)) {
+        let result = read(&kept.open_cell, false);
+        release_held(kept).await;
+        return result.map(Some);
+    }
+    let held = match daemon.table.writer_or_hold_async(&cell_dir_key(path), CLOSE_WAIT).await? {
         cladefs_core::cell_table::Holding::Writer(writer) => {
             let open_cell = writer.cell().cloned().ok_or(Errno::EBUSY)?;
-            return inspect(daemon, open_cell, |cell| state_of(daemon, cell, &path, true));
+            return inspect(daemon, open_cell, |cell| read(cell, true)).map(Some);
         }
         cladefs_core::cell_table::Holding::Held(hold) => {
             close_kept_for_caller(daemon, hold).await?
@@ -361,48 +352,99 @@ pub(crate) async fn stat(daemon: &Arc<Daemon>, path: PathBuf) -> Result<CellStat
     // `OpenCell` synchronously (board 15620, board 2730, board 2922).
     if let Some(open_cell) = held.instance() {
         let here = Here::of(daemon, open_cell, Some(held));
-        let state = state_of(daemon, &here.held().open_cell, &path, false);
-        return finish_here(here, state).await;
+        let state = read(&here.held().open_cell, false);
+        return finish_here(here, state).await.map(Some);
     }
     held.wait_closed_async(CLOSE_WAIT).await?;
-    if !exists(&path).await?
+    if !exists(path).await?
         || host_fs::blocking_async(|| {
-            local_cell::deleting_host(&path).map_err(|err| stat_failed(&path, err))
+            local_cell::deleting_host(path).map_err(|err| stat_failed(path, err))
         })
         .await?
     {
         return Err(Errno::ENOENT);
     }
-    let inspected = inspect_closed(daemon, &path, held).await?;
-    let logical_capacity = if matches!(inspected.kind, None | Some(Kind::Disk)) {
-        let disk_size = block_device::root_image_size(&inspected.root).map_err(|err| {
-            log::error!("cladefsd: decoding disk cell {}'s root size: {err:#}", inspected.cell);
-            Errno::EIO
-        })?;
-        disk_size.filter(|&size| size > 0).unwrap_or(inspected.info.capacity)
-    } else {
-        inspected.info.capacity
-    };
-    let placement =
-        (!inspected.ephemeral).then(|| placement_token_on(daemon, &path)).transpose()?;
-    Ok(CellState {
-        cell: inspected.cell,
-        info: inspected.info,
-        holding: inspected.holding,
-        public: inspected.public,
-        open: false,
-        committed: inspected.committed,
-        upload: None,
-        durable: inspected.durable,
-        ephemeral: inspected.ephemeral,
-        placement,
-        disk: Charged {
-            bytes: inspected.disk_bytes,
-            charged: inspected.disk_charged,
-            granted: inspected.granted,
+    inspect_closed(daemon, path, held).await?.map(closed).transpose()
+}
+
+/// A pinned bucket view is sufficient only if it includes all local commits.
+/// A local-only cell or a WAL awaiting upload still needs the local data path.
+pub(crate) async fn snapshot_kind(
+    daemon: &Arc<Daemon>,
+    path: &Path,
+    cell: CellId,
+) -> Result<Option<Kind>, Errno> {
+    let kind = read_metadata(
+        daemon,
+        path,
+        |open, _| {
+            if open.cell() != cell {
+                return Err(Errno::EINVAL);
+            }
+            let committed = open.committed()?;
+            let current = open.upload_status()?.is_some_and(|s| {
+                s.pending_bytes == 0
+                    && s.wal.is_none()
+                    && s.taking.is_some()
+                    && s.uploaded >= committed
+            });
+            Ok((current && !open.is_ephemeral()).then(|| open.kind().unwrap_or(Kind::Disk)))
         },
-        logical_capacity,
-    })
+        |meta| {
+            if meta.cell != cell {
+                return Err(Errno::EINVAL);
+            }
+            let current = meta.durable.is_some_and(|s| s.current_in_bucket(meta.committed));
+            Ok((current && !meta.ephemeral).then(|| meta.kind.unwrap_or(Kind::Disk)))
+        },
+    )
+    .await?
+    .flatten();
+    if kind.is_none() {
+        return Ok(None);
+    }
+    let bucket = daemon_bucket_on(daemon)?;
+    if !cladefs_core::ReadOnlyCell::supported(&bucket, cell)
+        .await
+        .map_err(|err| errno_of(format_args!("checking reader pins for {cell}"), err))?
+    {
+        return Ok(None);
+    }
+    Ok(kind)
+}
+
+/// What the cell at `path` on `daemon` is, and holds.
+pub(crate) async fn stat(daemon: &Arc<Daemon>, path: PathBuf) -> Result<CellState, Errno> {
+    read_metadata(
+        daemon,
+        &path,
+        |cell, open| state_of(daemon, cell, &path, open),
+        |inspected| {
+            let logical_capacity = inspected_capacity(&inspected)?;
+            let placement =
+                (!inspected.ephemeral).then(|| placement_token_on(daemon, &path)).transpose()?;
+            Ok(CellState {
+                cell: inspected.cell,
+                info: inspected.info,
+                holding: inspected.holding,
+                public: inspected.public,
+                open: false,
+                committed: inspected.committed,
+                upload: None,
+                durable: inspected.durable,
+                ephemeral: inspected.ephemeral,
+                placement,
+                disk: Charged {
+                    bytes: inspected.disk_bytes,
+                    charged: inspected.disk_charged,
+                    granted: inspected.granted,
+                },
+                logical_capacity,
+            })
+        },
+    )
+    .await?
+    .ok_or(Errno::ESTALE)
 }
 
 /// How many cells connections have open on `daemon`, to write (`metrics`).

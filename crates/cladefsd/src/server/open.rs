@@ -136,6 +136,7 @@ impl Connection {
                     arena,
                     max_map_count,
                     ephemeral: *ephemeral,
+                    snapshot: self.read_only_cell.get().is_some(),
                     capacity: *capacity,
                 };
                 reply.set_body(&opened.to_body());
@@ -221,7 +222,7 @@ impl Connection {
         }
         let opening = self.opening()?;
         if let Some(pinned) = self.tenant.policy.pinned_version.as_ref() {
-            if !matches!(how, codec::Opening::Existing) {
+            if !matches!(how, codec::Opening::Existing | codec::Opening::ReadOnlyDisk) {
                 return Err(Errno::EROFS);
             }
             let cell = self.named(path)?.cell;
@@ -273,8 +274,35 @@ impl Connection {
             let _ = self.report.said_build(build);
             return Ok((cell, false, capacity));
         }
-        if matches!(how, codec::Opening::ReadOnlySqlite) {
+        let disk_read = matches!(how, codec::Opening::ReadOnlyDisk);
+        let snapshot = if matches!(how, codec::Opening::ReadOnlySqlite) {
+            Some((self.named(path)?.cell, bucket_cell::cell::Kind::Sqlite))
+        } else if let Some(pool) = self.daemon().disk_pool()
+            && (disk_read
+                || matches!(how, codec::Opening::Existing | codec::Opening::ExistingSqlite)
+                    && self.named(path)?.read_only)
+        {
             let cell = self.named(path)?.cell;
+            if cell.id == 0 {
+                return Err(Errno::EINVAL);
+            }
+            let kind = match cells::managed_cell_dir(pool, cell).await {
+                Ok(dir) => Box::pin(cells::snapshot_kind(self.daemon(), &dir, cell)).await?,
+                Err(Errno::ENOENT) if disk_read => Some(bucket_cell::cell::Kind::Disk),
+                Err(err) => return Err(err),
+            };
+            if let Some(kind) = kind
+                && ((disk_read && kind != bucket_cell::cell::Kind::Disk)
+                    || (matches!(how, codec::Opening::ExistingSqlite)
+                        && kind != bucket_cell::cell::Kind::Sqlite))
+            {
+                return Err(Errno::EINVAL);
+            }
+            kind.map(|kind| (cell, kind))
+        } else {
+            None
+        };
+        if let Some((cell, kind)) = snapshot {
             if cell.id == 0 {
                 return Err(Errno::EINVAL);
             }
@@ -283,14 +311,12 @@ impl Connection {
                 Arc::clone(&self.daemon().host),
                 bucket,
                 cell,
-                bucket_cell::cell::Kind::Sqlite,
+                kind,
                 Some(self.arena().clone()),
                 crate::storage::opened_cache(self.daemon()),
             ))
             .await
-            .map_err(|err| {
-                cells::errno_of(format_args!("opening SQLite cell {cell} read-only"), err)
-            })?;
+            .map_err(|err| cells::errno_of(format_args!("opening cell {cell} read-only"), err))?;
             let capacity = match ro.info() {
                 Ok(info) => info.capacity,
                 Err(errno) => {
@@ -308,6 +334,7 @@ impl Connection {
             self.daemon().disk_pool()
         {
             let AuthorizedCell { cell: req_cell, read_only, .. } = self.named(path)?;
+            let read_only = read_only || disk_read;
             if read_only && matches!(how, codec::Opening::CreateEphemeral(_, _)) {
                 return Err(Errno::EROFS);
             }
@@ -346,6 +373,7 @@ impl Connection {
                     codec::Opening::Existing
                     | codec::Opening::ExistingSqlite
                     | codec::Opening::ReadOnlySqlite
+                    | codec::Opening::ReadOnlyDisk
                     | codec::Opening::DiskVersion(_)
                     | codec::Opening::LocalEphemeral { .. }
                     | codec::Opening::ExistingEphemeralMemory { .. } => {
@@ -419,6 +447,9 @@ impl Connection {
                 }
             }
         } else {
+            if disk_read {
+                return Err(Errno::EINVAL);
+            }
             self.tenant.reaches(path)?;
             if let codec::Opening::ForkOf { tenant, cell, version, .. } = how {
                 // Authorize cross-tenant restores BEFORE removing any unfinished destination or
@@ -747,8 +778,15 @@ impl Connection {
                 }
                 open_cell
             }
-            (None, codec::Opening::Existing) => {
-                Arc::new(open_cell_at(daemon, path, None, arena).await?)
+            (None, codec::Opening::Existing | codec::Opening::ReadOnlyDisk) => {
+                let opened = Arc::new(open_cell_at(daemon, path, None, arena).await?);
+                if matches!(how, codec::Opening::ReadOnlyDisk)
+                    && opened.kind().is_some_and(|kind| kind != bucket_cell::cell::Kind::Disk)
+                {
+                    cladefs_core::open_cell::release(opened).await;
+                    return Err(Errno::EINVAL);
+                }
+                opened
             }
             (None, codec::Opening::ReadOnlySqlite | codec::Opening::DiskVersion(_)) => {
                 return Err(Errno::EINVAL);

@@ -49,6 +49,22 @@ pub struct VersionInfo {
     pub shared: bool,
 }
 
+impl VersionInfo {
+    pub(super) fn list(versions: local_cell::upload::Versions) -> Vec<Self> {
+        let uploaded = (versions.uploaded.into_iter()).map(|version| VersionInfo {
+            id: version.id,
+            uploaded: true,
+            shared: version.shared,
+        });
+        let local = (versions.local.into_iter()).map(|(_, made)| VersionInfo {
+            id: made.id,
+            uploaded: false,
+            shared: false,
+        });
+        uploaded.chain(local).collect()
+    }
+}
+
 impl OpenCell {
     /// cladefs: makes a version of the cell (doc-18, doc-20): a name for its state as of its
     /// last commit, once nothing is open, as [`OpenCell::fork_quiescent`] checks. One local
@@ -163,18 +179,13 @@ impl OpenCell {
     /// for the bucket (board 17463).
     pub fn versions(&self) -> Vec<VersionInfo> {
         let Some(uploader) = self.uploader.as_ref() else { return Vec::new() };
-        let versions = uploader.versions();
-        let uploaded = (versions.uploaded.into_iter()).map(|version| VersionInfo {
-            id: version.id,
-            uploaded: true,
-            shared: version.shared,
-        });
-        let local = (versions.local.into_iter()).map(|(_, made)| VersionInfo {
-            id: made.id,
-            uploaded: false,
-            shared: false,
-        });
-        uploaded.chain(local).collect()
+        VersionInfo::list(uploader.versions())
+    }
+
+    /// Versions after recovery of an unfinished take has confirmed its first state.
+    pub async fn recovered_versions(&self) -> Result<Vec<VersionInfo>, Errno> {
+        let Some(uploader) = self.uploader.as_ref() else { return Ok(Vec::new()) };
+        Ok(VersionInfo::list(uploader.recovered_versions().await.map_err(upload_errno)?))
     }
 
     /// cladefs: the IDs of the versions [`OpenCell::versions`] says, uploaded or not, unless its

@@ -174,6 +174,7 @@ fn codec_seeds() -> Vec<Vec<u8>> {
         arena: ArenaId(0),
         max_map_count: Some(65536),
         ephemeral: false,
+        snapshot: false,
         capacity: 1 << 24,
     };
     let mut opened_hdr = Header::new(wire::REPLY, 1).with_body(&opened.to_body());

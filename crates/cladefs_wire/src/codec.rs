@@ -120,6 +120,8 @@ pub enum Opening {
     /// [`OPEN_READ_ONLY`], board 16957): requires no placement or fencing token, writes nothing to
     /// the cell's head, and refuses non-SQLite cells (`EINVAL`).
     ReadOnlySqlite,
+    /// An existing disk for reading, including any locally committed data.
+    ReadOnlyDisk,
     /// An uploaded disk version, strictly read-only.
     DiskVersion(u64),
     /// To write, created with this many bytes of capacity if it doesn't exist ([`OPEN_CREATE`]),
@@ -337,6 +339,9 @@ impl<'a> Request<'a> {
                     Opening::Existing => (0, OpenBody { version: VERSION, ..Default::default() }),
                     Opening::ExistingSqlite => {
                         (OPEN_SQLITE, OpenBody { version: VERSION, ..Default::default() })
+                    }
+                    Opening::ReadOnlyDisk => {
+                        (OPEN_DISK, OpenBody { version: VERSION, ..Default::default() })
                     }
                     Opening::DiskVersion(cell_version) => (
                         OPEN_DISK | OPEN_READ_ONLY,
@@ -569,6 +574,10 @@ impl<'a> Request<'a> {
                     OPEN_SQLITE => {
                         unused(&[capacity, cell, cell_version, tenant])?;
                         Opening::ExistingSqlite
+                    }
+                    OPEN_DISK => {
+                        unused(&[capacity, cell, cell_version, tenant])?;
+                        Opening::ReadOnlyDisk
                     }
                     flags if flags == OPEN_DISK | OPEN_READ_ONLY && cell_version != 0 => {
                         unused(&[capacity, cell, tenant])?;
@@ -1583,6 +1592,8 @@ pub struct Opened {
     pub max_map_count: Option<u64>,
     /// Whether the opened cell is a host-local ephemeral cell (doc-25).
     pub ephemeral: bool,
+    /// Whether this is a pinned, non-copying reader.
+    pub snapshot: bool,
     /// The cell's capacity in bytes (board 11697).
     pub capacity: u64,
 }
@@ -1595,7 +1606,13 @@ impl Opened {
             tenant: self.tenant,
             max_map_count: self.max_map_count.unwrap_or(0),
             arena: self.arena.0,
-            flags: if self.ephemeral { OPENED_EPHEMERAL } else { 0 },
+            flags: if self.ephemeral {
+                OPENED_EPHEMERAL
+            } else if self.snapshot {
+                OPENED_SNAPSHOT
+            } else {
+                0
+            },
             version: VERSION,
         }
     }
@@ -1614,7 +1631,7 @@ impl Opened {
             return Err(Errno::EPROTONOSUPPORT);
         }
         let body: OpenedBody = header.decode_body()?;
-        if body.flags & !OPENED_EPHEMERAL != 0 {
+        if !matches!(body.flags, 0 | OPENED_EPHEMERAL | OPENED_SNAPSHOT) {
             return Err(Errno::EINVAL);
         }
         let capacity: &[u8; 8] = payload.try_into().map_err(|_| Errno::EINVAL)?;
@@ -1626,6 +1643,7 @@ impl Opened {
             arena: ArenaId(body.arena),
             max_map_count,
             ephemeral: body.flags & OPENED_EPHEMERAL != 0,
+            snapshot: body.flags & OPENED_SNAPSHOT != 0,
             capacity,
         })
     }
@@ -1861,6 +1879,7 @@ mod tests {
             open(Opening::Existing),
             open(Opening::ExistingSqlite),
             open(Opening::ReadOnlySqlite),
+            open(Opening::ReadOnlyDisk),
             open(Opening::DiskVersion(a.max(1))),
             open(Opening::Create(a, Kind::RemovedFxfs)),
             open(Opening::Create(a, Kind::Sqlite)),
@@ -2117,8 +2136,8 @@ mod tests {
     fn requests_with_flags_their_kinds_dont_know_are_refused() {
         let known = |kind: u32| -> u32 {
             match kind {
-                // `OPEN_SQLITE` alone, an existing SQLite cell's opening (board 16904).
-                OPEN => 0b10_1111,
+                // Single flags valid on an otherwise empty OPEN body.
+                OPEN => OPEN_CREATE | OPEN_FORK | OPEN_SQLITE | OPEN_EPHEMERAL | OPEN_DISK,
                 READ => 0b1,
                 WRITE => 0b11_1111,
                 COMMIT => 0b111,
@@ -2169,7 +2188,7 @@ mod tests {
         refused(OPEN, OPEN_CREATE | OPEN_FORK, b"store\0abc");
         // cladefs: a follower's `OPEN_READ_ONLY`, gone (board 8237).
         refused(OPEN, 1 << 2, b"store\0abc");
-        // A disk read-only open also requires a nonzero named version.
+        // OPEN_DISK alone reads the current disk. Adding OPEN_READ_ONLY selects a named version.
         refused(OPEN, OPEN_READ_ONLY, b"store\0abc");
         refused(OPEN, OPEN_CREATE | OPEN_SQLITE | OPEN_READ_ONLY, b"store\0abc");
         refused(OPEN, OPEN_DISK | OPEN_READ_ONLY, b"store\0abc");
@@ -2465,13 +2484,14 @@ mod tests {
             mappings_of in proptest::collection::vec((any::<[u64; 5]>(), any::<bool>()), 0..16),
         ) {
             let max_map_count = (c != 0).then_some(c);
-            for ephemeral in [false, true] {
+            for (ephemeral, snapshot) in [(false, false), (true, false), (false, true)] {
                 let opened = Opened {
                     cell: a,
                     tenant: b,
                     arena: ArenaId(arena),
                     max_map_count,
                     ephemeral,
+                    snapshot,
                     capacity: d,
                 };
                 let header = Header::new(REPLY, 1).with_body(&opened.to_body());
@@ -2523,13 +2543,18 @@ mod tests {
             tenant: 2,
             max_map_count: 0,
             arena: 1,
-            flags: 1 << 1,
+            flags: 1 << 2,
             version: VERSION,
         };
         let cap = 4096u64.to_le_bytes();
         assert_eq!(
             Opened::decode(&Header::new(REPLY, 1).with_body(&bad_opened), &cap).err(),
             Some(Errno::EINVAL)
+        );
+        bad_opened.flags = OPENED_EPHEMERAL | OPENED_SNAPSHOT;
+        assert_eq!(
+            Opened::decode(&Header::new(REPLY, 1).with_body(&bad_opened), &cap),
+            Err(Errno::EINVAL)
         );
         bad_opened.flags = OPENED_EPHEMERAL;
         assert!(Opened::decode(&Header::new(REPLY, 1).with_body(&bad_opened), &cap).is_ok());
@@ -2641,6 +2666,7 @@ mod tests {
             arena: ArenaId::DEFAULT,
             max_map_count: None,
             ephemeral: false,
+            snapshot: false,
             capacity: 4096,
         };
         assert_eq!(version(&Header::new(REPLY, 1).with_body(&opened.to_body())), VERSION);

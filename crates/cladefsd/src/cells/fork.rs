@@ -705,7 +705,7 @@ pub(super) async fn fork_live_local_held(
     forked
 }
 
-/// Like [`with_cell`], preserving detailed [`CellError`] reasons for control API calls (board
+/// Runs a mutation on a live or newly opened writer, preserving detailed [`CellError`] reasons for control API calls (board
 /// 14314). Waits for a going connection's close upload/checkpoint via [`CLOSE_WAIT`] (aborting
 /// promptly on caller disconnect via `until_gone`, board 16427) and uses any live non-going writer
 /// directly.
@@ -745,19 +745,6 @@ pub(super) async fn with_cell_detailed<T>(
     finish_here_detailed(here, done).await
 }
 
-/// cladefs: awaits `work` with the cell at `path` on `daemon`.
-pub(super) async fn with_cell<T>(
-    daemon: &Arc<Daemon>,
-    path: &Path,
-    work: impl AsyncFnOnce(&OpenCell) -> Result<T, Errno>,
-) -> Result<T, Errno> {
-    with_cell_detailed(daemon, path, async |open_cell| {
-        work(open_cell).await.map_err(CellError::from)
-    })
-    .await
-    .map_err(|err| err.errno)
-}
-
 /// cladefs: makes a version of the cell at `path` on `daemon` ([`OpenCell::make_version`]).
 pub(crate) async fn make_version(
     daemon: &Arc<Daemon>,
@@ -776,7 +763,19 @@ pub(crate) async fn versions(
     daemon: &Arc<Daemon>,
     path: PathBuf,
 ) -> Result<Vec<cladefs_core::VersionInfo>, Errno> {
-    with_cell(daemon, &path, async |open_cell| Ok(open_cell.versions())).await
+    if let Some(versions) =
+        read_metadata(daemon, &path, |cell, _| Ok(cell.versions()), |meta| Ok(meta.versions))
+            .await?
+    {
+        return Ok(versions);
+    }
+    // PlaceCell fenced a foreign holder without opening its epoch. Only a writer can
+    // recover that epoch and determine which version cuts survived.
+    with_cell_detailed(daemon, &path, async |cell| {
+        cell.recovered_versions().await.map_err(CellError::from)
+    })
+    .await
+    .map_err(|err| err.errno)
 }
 
 /// cladefs: the uploaded versions of `cell` read directly from its head in `daemon`'s bucket when

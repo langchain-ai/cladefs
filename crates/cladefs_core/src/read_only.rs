@@ -485,36 +485,6 @@ impl VersionReader {
         })
     }
 
-    pub async fn read_uncached(
-        &self,
-        extent: ExtentId,
-        offset: u64,
-        data: &mut [u8],
-    ) -> Result<()> {
-        self.check_live()?;
-        let location = self.snapshot.state.extents.get(&extent).ok_or(Errno::ENOENT)?;
-        let len = data.len() as u64;
-        if offset.checked_add(len).is_none_or(|end| end > MAX_EXTENT) {
-            return Err(Errno::EINVAL);
-        }
-        stats::add(Counter::Reads, 1);
-        stats::add(Counter::ReadBytes, len);
-        stats::add(Counter::ReadStoredBytes, len);
-        let count = location.len.saturating_sub(offset).min(len);
-        if count > 0 {
-            let read = self
-                .fetcher
-                .read_chunks(extent, location.clone(), offset, count)
-                .await
-                .map_err(|err| crate::bucket::errno(&err).unwrap_or(Errno::EIO))?;
-            if read.copy_into(&mut data[..count as usize]) != count as usize {
-                return Err(Errno::EIO);
-            }
-        }
-        data[count as usize..].fill(0);
-        self.check_live()
-    }
-
     fn list_range(&self, extent: ExtentId, offset: u64, len: u64) -> Result<(u64, u64)> {
         self.check_live()?;
         let extent_len = self.extent_len(extent).ok_or(Errno::ENOENT)?;
@@ -695,6 +665,12 @@ pub struct ReadOnlyCell {
 }
 
 impl ReadOnlyCell {
+    /// A local opener can serve older buckets only through the directory.
+    pub async fn supported(bucket: &RoutedBucket, cell: CellId) -> Result<bool, Error> {
+        Ok(bucket.storage_for(cell).await.map_err(bucket_err)?
+            >= bucket_cell::layout::STORAGE_READER_PINS)
+    }
+
     /// Opens `cell` in `bucket` strictly read-only at its latest uploaded state without placing it,
     /// creating a local directory, or modifying its head.
     ///
@@ -714,8 +690,7 @@ impl ReadOnlyCell {
         if crate::bucket::is_forgotten_on(&host, cell) {
             return Err(Errno::EACCES.into());
         }
-        let storage = bucket.storage_for(cell).await.map_err(bucket_err)?;
-        if storage < bucket_cell::layout::STORAGE_READER_PINS {
+        if !Self::supported(&bucket, cell).await? {
             return Err(Errno::ENOTSUP.into());
         }
         let runtime = crate::bucket::runtime_on(&host).map_err(failure_err)?;
@@ -740,7 +715,10 @@ impl ReadOnlyCell {
             if found.shredded {
                 return Err(Errno::EACCES.into());
             }
-            if found.kind != Some(expected_kind) {
+            // Legacy disk images predate the kind field. SQLite still requires a typed cell.
+            if found.kind != Some(expected_kind)
+                && !(found.kind.is_none() && expected_kind == Kind::Disk)
+            {
                 return Err(Errno::EINVAL.into());
             }
             if found.mid_take() {
@@ -1013,6 +991,36 @@ impl ReadOnlyCell {
                 len,
             )
             .await
+    }
+
+    pub async fn read_uncached(
+        &self,
+        extent: ExtentId,
+        offset: u64,
+        data: &mut [u8],
+    ) -> Result<()> {
+        self.check_live()?;
+        let location = self.snapshot.state.extents.get(&extent).ok_or(Errno::ENOENT)?;
+        let len = data.len() as u64;
+        if offset.checked_add(len).is_none_or(|end| end > MAX_EXTENT) {
+            return Err(Errno::EINVAL);
+        }
+        stats::add(Counter::Reads, 1);
+        stats::add(Counter::ReadBytes, len);
+        stats::add(Counter::ReadStoredBytes, len);
+        let count = location.len.saturating_sub(offset).min(len);
+        if count > 0 {
+            let read = self
+                .fetcher
+                .read_chunks(extent, location.clone(), offset, count)
+                .await
+                .map_err(|err| crate::bucket::errno(&err).unwrap_or(Errno::EIO))?;
+            if read.copy_into(&mut data[..count as usize]) != count as usize {
+                return Err(Errno::EIO);
+            }
+        }
+        data[count as usize..].fill(0);
+        self.check_live()
     }
 
     pub async fn read(
