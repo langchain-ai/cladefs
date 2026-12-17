@@ -93,7 +93,6 @@ impl Setup {
             // It outlives the daemon's kill, its cells' write-ahead logs with it, which the boot
             // scan finds again.
             durable: true,
-            wal_dir: None,
         });
         let config = dir.path().join("cladefs.toml");
         std::fs::write(&config, cfg.to_toml_string().unwrap()).unwrap();
