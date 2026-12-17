@@ -95,24 +95,23 @@ fn gcs_world(layout: bucket_cell::gcs_server::Layout) -> GcsWorld {
 }
 
 /// cladefs: cuts `host` off the simulated GCS's node, `cloud`, a while, both ways, as the seed
-/// says: its buckets out of reach to it alone (doc-34). The heal mends it if aborted first.
+/// says: its buckets out of reach to it alone (doc-34), through the run's `cuts`. The heal mends it
+/// if aborted first.
 fn cut_from(
     host: madsim::task::NodeId,
     cloud: madsim::task::NodeId,
     cut: Arc<std::sync::atomic::AtomicBool>,
+    cuts: Cuts,
 ) -> madsim::task::JoinHandle<()> {
     use madsim::rand::Rng as _;
     madsim::task::spawn(async move {
         let after = Duration::from_millis(madsim::rand::thread_rng().gen_range(0..2000));
         madsim::time::sleep(after).await;
         cut.store(true, std::sync::atomic::Ordering::Relaxed);
-        let sim = madsim::net::NetSim::current();
-        sim.clog_link(host, cloud);
-        sim.clog_link(cloud, host);
+        let held = cuts.both_ways(host, cloud);
         let mended = Duration::from_millis(madsim::rand::thread_rng().gen_range(100..5000));
         madsim::time::sleep(mended).await;
-        sim.unclog_link(host, cloud);
-        sim.unclog_link(cloud, host);
+        drop(held);
     })
 }
 
@@ -1943,19 +1942,22 @@ fn shuffled<T>(mut items: Vec<T>) -> Vec<T> {
     items
 }
 
-/// Cuts `nodes` off the network a while as `net` says, as the seed says: the task that mends it,
-/// which the heal aborts, if any.
-fn partition(net: Net, nodes: &[madsim::task::NodeId]) -> Option<madsim::task::JoinHandle<()>> {
+/// Cuts `nodes` off the network a while as `net` says, as the seed says, through the run's `cuts`:
+/// the task that mends it, which the heal aborts, if any.
+fn partition(
+    net: Net,
+    nodes: &[madsim::task::NodeId],
+    cuts: &Cuts,
+) -> Option<madsim::task::JoinHandle<()>> {
     use madsim::rand::Rng as _;
-    let sim = madsim::net::NetSim::current();
     let mut rng = madsim::rand::thread_rng();
     let cut = nodes[rng.gen_range(0..nodes.len())];
     let mended = Duration::from_millis(rng.gen_range(0..4000));
-    match net {
+    let held = match net {
         Net::Whole => return None,
-        Net::Cut => sim.clog_node(cut),
-        Net::OneWay if rng.gen_bool(0.5) => sim.clog_node_in(cut),
-        Net::OneWay => sim.clog_node_out(cut),
+        Net::Cut => cuts.node(cut),
+        Net::OneWay if rng.gen_bool(0.5) => cuts.node_in(cut),
+        Net::OneWay => cuts.node_out(cut),
         Net::Shifting => {
             let links: Vec<_> = (nodes.iter())
                 .flat_map(|&from| nodes.iter().map(move |&to| (from, to)))
@@ -1963,23 +1965,25 @@ fn partition(net: Net, nodes: &[madsim::task::NodeId]) -> Option<madsim::task::J
                 .collect();
             let mut links = shuffled(links);
             links.truncate(rng.gen_range(1..=links.len() / 2));
+            let cuts = cuts.clone();
             return Some(madsim::task::spawn(async move {
                 let step = || Duration::from_millis(madsim::rand::thread_rng().gen_range(0..500));
+                let mut held = Vec::with_capacity(links.len());
                 for &(from, to) in &links {
                     madsim::time::sleep(step()).await;
-                    sim.clog_link(from, to);
+                    held.push(cuts.link(from, to));
                 }
                 madsim::time::sleep(mended).await;
-                for (from, to) in shuffled(links) {
+                for link in shuffled(held) {
                     madsim::time::sleep(step()).await;
-                    sim.unclog_link(from, to);
+                    drop(link);
                 }
             }));
         }
-    }
+    };
     Some(madsim::task::spawn(async move {
         madsim::time::sleep(mended).await;
-        sim.unclog_node(cut);
+        drop(held);
     }))
 }
 
@@ -2149,6 +2153,8 @@ async fn attrition_of(profile: Profile) -> Result<(), String> {
     let cloud = gcs.as_ref().map(|world| world.node);
     // cladefs: whether a host was cut off it at all, which alone excuses no write told uploaded.
     let cut_off = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // What the run's windows cut of the network, each counted, so that none mends another's.
+    let cuts = Cuts::default();
     let reachable: Vec<_> =
         nodes.iter().map(|node| node.id()).chain([manager.id()]).chain(cloud).collect();
     let mut inherited = Vec::new();
@@ -2179,14 +2185,14 @@ async fn attrition_of(profile: Profile) -> Result<(), String> {
                 Net::Shifting => &reachable[..],
                 _ => &reachable[..nodes.len()],
             };
-            meanwhile.extend(partition(net, hosts));
+            meanwhile.extend(partition(net, hosts, &cuts));
         }
         // cladefs: a host cut off the simulated GCS a while: its buckets out of reach to it alone.
         if let Some(cloud) = cloud
             && madsim::rand::thread_rng().gen_bool(0.5)
         {
             let host = nodes[madsim::rand::thread_rng().gen_range(0..nodes.len())].id();
-            meanwhile.push(cut_from(host, cloud, cut_off.clone()));
+            meanwhile.push(cut_from(host, cloud, cut_off.clone(), cuts.clone()));
         }
         if profile.pressure && madsim::rand::thread_rng().gen_bool(0.5) {
             meanwhile.push(press(&manager, madsim::rand::thread_rng().gen_range(1..=3)));
@@ -2225,6 +2231,7 @@ async fn attrition_of(profile: Profile) -> Result<(), String> {
                 host,
                 told: &told,
                 restarts: &restarts,
+                cuts: &cuts,
             };
             meanwhile.extend(workloads::during(&at));
         }
@@ -2291,13 +2298,8 @@ async fn attrition_of(profile: Profile) -> Result<(), String> {
     host_fs::faults::set(host_fs::faults::Odds::NONE);
     sim.update_config(|config| *config = madsim::net::Config::default());
     // Every node and every link mended: a shifting partition aborted midway leaves links cut,
-    // which a node's mending leaves as they are.
-    for &node in &reachable {
-        sim.unclog_node(node);
-        for &other in &reachable {
-            sim.unclog_link(node, other);
-        }
-    }
+    // which a node's mending leaves as they are, and its holds end with the heal.
+    cuts.mend_all(&reachable);
     // Every host the families killed started again before the last take, none killed after it.
     restarts.settled().await;
     for node in &nodes {

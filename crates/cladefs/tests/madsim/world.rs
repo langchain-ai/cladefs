@@ -725,6 +725,130 @@ pub fn wal_dir(root: &Path) -> PathBuf {
     root.with_file_name(format!("{name}-wal"))
 }
 
+/// cladefs: a run's cuts of the simulated network, each counted by the fault windows that hold it.
+/// madsim keeps one set of clogged links and nodes, not who clogged them, so two windows cutting
+/// one link had the first to end mend it for the other: a shifting partition's mending let the VM
+/// manager's take land on a host a stale placement's episode had cut off from it, and the ask
+/// meant for the earlier placement deleted the latest (board 18667). Every window cuts through its
+/// run's `Cuts`, and what it cut is mended as its [`Cut`] drops, unless another window holds it.
+#[derive(Clone, Default)]
+pub struct Cuts(Arc<Mutex<Held>>);
+
+/// What a run's windows hold, and the heal's count, which ends every hold made before it.
+#[derive(Default)]
+struct Held {
+    clogs: std::collections::BTreeMap<Clog, usize>,
+    heals: u64,
+}
+
+/// One cut of madsim's network: a link, one way, or what comes into or goes out of a node.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum Clog {
+    Link(madsim::task::NodeId, madsim::task::NodeId),
+    In(madsim::task::NodeId),
+    Out(madsim::task::NodeId),
+}
+
+impl Clog {
+    fn set(self, sim: &madsim::net::NetSim, clogged: bool) {
+        match (self, clogged) {
+            (Clog::Link(from, to), true) => sim.clog_link(from, to),
+            (Clog::Link(from, to), false) => sim.unclog_link(from, to),
+            (Clog::In(node), true) => sim.clog_node_in(node),
+            (Clog::In(node), false) => sim.unclog_node_in(node),
+            (Clog::Out(node), true) => sim.clog_node_out(node),
+            (Clog::Out(node), false) => sim.unclog_node_out(node),
+        }
+    }
+}
+
+/// A fault window's hold on its cuts ([`Cuts`]): each mended as it drops, unless another holds it,
+/// or a heal since mended them all.
+#[must_use = "a cut is mended as its hold drops"]
+pub struct Cut {
+    cuts: Cuts,
+    /// The network it cut, which it mends: its own, not the runtime current as it drops, which may
+    /// be none by then (review 1383).
+    sim: Arc<madsim::net::NetSim>,
+    clogs: Vec<Clog>,
+    heals: u64,
+}
+
+impl Cuts {
+    /// The link from `from` to `to` cut, one way.
+    pub fn link(&self, from: madsim::task::NodeId, to: madsim::task::NodeId) -> Cut {
+        self.cut(vec![Clog::Link(from, to)])
+    }
+
+    /// The links between `a` and `b` cut, both ways.
+    pub fn both_ways(&self, a: madsim::task::NodeId, b: madsim::task::NodeId) -> Cut {
+        self.cut(vec![Clog::Link(a, b), Clog::Link(b, a)])
+    }
+
+    /// Everything coming into `node` cut.
+    pub fn node_in(&self, node: madsim::task::NodeId) -> Cut {
+        self.cut(vec![Clog::In(node)])
+    }
+
+    /// Everything going out of `node` cut.
+    pub fn node_out(&self, node: madsim::task::NodeId) -> Cut {
+        self.cut(vec![Clog::Out(node)])
+    }
+
+    /// `node` cut off, both ways.
+    pub fn node(&self, node: madsim::task::NodeId) -> Cut {
+        self.cut(vec![Clog::In(node), Clog::Out(node)])
+    }
+
+    fn cut(&self, clogs: Vec<Clog>) -> Cut {
+        let sim = madsim::net::NetSim::current();
+        let mut held = self.0.lock().unwrap();
+        for &clog in &clogs {
+            let holds = held.clogs.entry(clog).or_insert(0);
+            if *holds == 0 {
+                clog.set(&sim, true);
+            }
+            *holds += 1;
+        }
+        Cut { cuts: self.clone(), sim, clogs, heals: held.heals }
+    }
+
+    /// The heal's: every cut of `nodes`' network mended, whoever holds it, and every hold made
+    /// before it ended, so that a window aborted at the heal mends nothing after it as it drops.
+    pub fn mend_all(&self, nodes: &[madsim::task::NodeId]) {
+        let sim = madsim::net::NetSim::current();
+        let mut held = self.0.lock().unwrap();
+        held.clogs.clear();
+        held.heals += 1;
+        for &node in nodes {
+            sim.unclog_node(node);
+            for &other in nodes {
+                sim.unclog_link(node, other);
+            }
+        }
+    }
+}
+
+impl Drop for Cut {
+    fn drop(&mut self) {
+        let mut held = self.cuts.0.lock().unwrap();
+        if held.heals != self.heals {
+            return;
+        }
+        for clog in std::mem::take(&mut self.clogs) {
+            let std::collections::btree_map::Entry::Occupied(mut holds) = held.clogs.entry(clog)
+            else {
+                unreachable!("a cut held is counted: {clog:?}");
+            };
+            *holds.get_mut() -= 1;
+            if *holds.get() == 0 {
+                holds.remove();
+                clog.set(&self.sim, false);
+            }
+        }
+    }
+}
+
 /// How often the bucket lets a waiting request go ([`bucket_cell::faults::Seeded::schedule`]).
 pub const SCHEDULED_EVERY: Duration = Duration::from_micros(200);
 
@@ -783,4 +907,39 @@ pub fn seeded_bucket(
     let backend = bucket_cell::faults::SeededBackend(seeded.clone());
     let bucket = ObjectBucket::new(Arc::new(backend), "").rewriting_every(every);
     (Arc::new(bucket.unrouted()), seeded.gate())
+}
+
+/// Board 18667: [`Cuts`] are counted: of two windows cutting one link, the first to end mends it
+/// not, the last does; and a heal mends every cut, a hold from before it mending nothing after.
+#[madsim::test]
+async fn cuts_held_by_two_windows_mend_as_the_last_ends() {
+    let handle = madsim::runtime::Handle::current();
+    let from = handle.create_node().name("from").ip("10.9.0.1".parse().unwrap()).build();
+    let to = handle.create_node().name("to").ip("10.9.0.2".parse().unwrap()).build();
+    let at: SocketAddr = "10.9.0.2:7".parse().unwrap();
+    to.spawn(async move {
+        let listener = madsim::net::TcpListener::bind(at).await.unwrap();
+        loop {
+            drop(listener.accept().await.unwrap());
+        }
+    });
+    madsim::time::sleep(Duration::from_millis(10)).await;
+    let reaches = || from.spawn(async move { madsim::net::TcpStream::connect(at).await.is_ok() });
+    let cuts = Cuts::default();
+    assert!(reaches().await.unwrap(), "the link whole at first");
+    let first = cuts.link(from.id(), to.id());
+    let second = cuts.link(from.id(), to.id());
+    assert!(!reaches().await.unwrap(), "the link cut");
+    drop(first);
+    assert!(!reaches().await.unwrap(), "the first window's end mended the second's cut");
+    drop(second);
+    assert!(reaches().await.unwrap(), "the last window's end left the link cut");
+    let before = cuts.link(from.id(), to.id());
+    cuts.mend_all(&[from.id(), to.id()]);
+    assert!(reaches().await.unwrap(), "the heal left the link cut");
+    let after = cuts.link(from.id(), to.id());
+    drop(before);
+    assert!(!reaches().await.unwrap(), "a hold from before the heal mended a cut made after it");
+    drop(after);
+    assert!(reaches().await.unwrap(), "the hold made after the heal left the link cut");
 }
