@@ -1945,6 +1945,15 @@ enum Waiting {
     For(Awaited, u64),
 }
 
+/// How much work a closing uploader may leave to its successor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloseRequest {
+    /// The next writer can replay the local log.
+    Reopen,
+    /// Deletion can be cancelled. Finish uploading commits even if nobody reopens.
+    Delete,
+}
+
 #[derive(Default)]
 struct Progress {
     /// The last epoch whose acknowledgement the cell recorded on its disk, its write-ahead log let
@@ -1966,6 +1975,7 @@ struct Progress {
     /// Whether, stopping, it stops at once: uploading nothing more, its uploads in flight given up
     /// on, no checkpoint written ([`Uploader::cut_short`]).
     cut: bool,
+    skip_close_checkpoint: bool,
     /// The writer's taking of the cell's head, once it took it.
     taking: Option<Taking>,
     /// The epoch of the cell's last commit the bucket held as its writer took it: uploaded, though
@@ -2876,10 +2886,20 @@ impl<D: Dir> Uploader<D> {
     /// checkpoint. Its uploader gone, it does nothing. Stopping as dropping it does otherwise, it
     /// uploads all its cell made durable first, which takes as long as the bucket takes.
     pub fn cut_short(&self) -> impl Fn() + Send + Sync + 'static {
+        let hurry = self.hurry_close();
+        move || hurry(CloseRequest::Reopen)
+    }
+
+    /// Deletion needs no final checkpoint, but may still fail or lose its caller.
+    /// Only a reopening writer may interrupt the upload of durable commits.
+    pub fn hurry_close(&self) -> impl Fn(CloseRequest) + Send + Sync + 'static {
         let shared = Arc::downgrade(&self.shared);
-        move || {
+        move |request| {
             let Some(shared) = shared.upgrade() else { return };
-            shared.progress().cut = true;
+            match request {
+                CloseRequest::Reopen => shared.progress().cut = true,
+                CloseRequest::Delete => shared.progress().skip_close_checkpoint = true,
+            }
             shared.wake.notify_one();
         }
     }
@@ -5612,9 +5632,16 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             let mut woken = std::pin::pin!(self.wake.notified());
             woken.as_mut().enable();
             // Its progress let go before `wal_drains`, which locks it.
-            let cut = self.progress().cut;
+            let (cut, skip) = {
+                let progress = self.progress();
+                (progress.cut, progress.skip_close_checkpoint)
+            };
             if cut || self.wal_drains() {
                 return Err(());
+            }
+            if skip {
+                // Continue clean shutdown, including detaching the durable volume.
+                return Ok(());
             }
             let drain_changed = async {
                 match wal_drain_rx.as_mut() {

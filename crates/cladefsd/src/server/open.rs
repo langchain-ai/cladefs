@@ -559,8 +559,8 @@ impl Connection {
         let ephemeral = open_cell.is_ephemeral();
         // cladefs: should its VM process go, and a writer wait for its cell to close, the cell's
         // uploader stops at once rather than upload what it holds first (TASK-216).
-        if let Some(cut_short) = open_cell.cut_short() {
-            hold.when_wanted(cut_short);
+        if let Some(hurry) = open_cell.hurry_close() {
+            hold.when_wanted(hurry);
         }
         self.read_only.store(read_only, Ordering::Release);
         opening.opened(&resolved, open_cell, hold);

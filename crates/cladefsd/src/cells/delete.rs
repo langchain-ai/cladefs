@@ -1559,6 +1559,18 @@ pub(crate) async fn resume_tombstoned_deletions(daemon: &Arc<Daemon>) -> anyhow:
     Ok(())
 }
 
+async fn hold_for_removal(
+    daemon: &Arc<Daemon>,
+    path: &Path,
+    delete_bucket: bool,
+) -> Result<AloneHold, Errno> {
+    if !delete_bucket {
+        return hold_alone_within(daemon, path, CLOSE_WAIT).await;
+    }
+    let hold = daemon.table.hold_for_delete(&cell_dir_key(path), CLOSE_WAIT).await?;
+    close_kept_for_caller(daemon, hold).await?.alone(CLOSE_WAIT).await
+}
+
 /// Deletes the cell at `path` on `daemon`, and its branch in its bucket when `delete_bucket` is
 /// `true`.
 pub(super) async fn delete_alone(
@@ -1584,7 +1596,7 @@ pub(super) async fn delete_alone(
             },
             None => None,
         };
-        let held = match hold_alone_within(daemon, &path, CLOSE_WAIT).await {
+        let held = match hold_for_removal(daemon, &path, delete_bucket).await {
             Ok(held) => held,
             Err(errno) => return DeleteResult { outcome: Err(errno.into()), local_removed: false },
         };

@@ -678,6 +678,11 @@ impl OpenCell {
         self.halt.errno()
     }
 
+    /// Request a shorter close while preserving the work the next holder needs.
+    pub fn hurry_close(&self) -> Option<crate::cell_table::HurryClose> {
+        Some(Arc::new(self.uploader.as_ref()?.hurry_close()))
+    }
+
     /// cladefs: what has its uploader, once it stops, stop at once, uploading nothing more, which
     /// its write-ahead log keeps for its next opening (TASK-216): what cladefsd has a writer that
     /// waits for its going connection's open cell to close call. None for an open cell with no
