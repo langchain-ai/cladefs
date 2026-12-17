@@ -28,6 +28,7 @@
 #include <linux/module.h>
 #include <linux/moduleparam.h>
 #include <linux/rwsem.h>
+#include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/virtio.h>
@@ -452,6 +453,13 @@ static int vext_disk_rw_locked(struct vext_disk *vd, struct bio *bio, bool mark_
 	bio_for_each_segment(bvec, bio, iter) {
 		err = vext_disk_copy(vd, &bvec, (u64)iter.bi_sector << SECTOR_SHIFT, write,
 				     mark_dirty);
+		/*
+		 * A window fault can wait on the host without scheduling in
+		 * the guest. Give even a stream of single-page bios a chance
+		 * to yield on PREEMPT_NONE (board 18551). The DAX read lock
+		 * is gone, but copying still excludes flush and discard.
+		 */
+		cond_resched();
 		if (err)
 			break;
 	}

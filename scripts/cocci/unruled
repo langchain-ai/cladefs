@@ -1,2 +1,1 @@
 # Each mutant of guest/mutants that no rule of scripts/cocci finds, and why.
-# (guest/mutants was removed with guest Fxfs; hotbed question 673.)

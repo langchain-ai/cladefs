@@ -1,0 +1,10 @@
+--- a/guest/linux/drivers/virtio_extent/disk.c
++++ b/guest/linux/drivers/virtio_extent/disk.c
+@@ -459,7 +459,6 @@
+ 		 * to yield on PREEMPT_NONE (board 18551). The DAX read lock
+ 		 * is gone, but copying still excludes flush and discard.
+ 		 */
+-		cond_resched();
+ 		if (err)
+ 			break;
+ 	}

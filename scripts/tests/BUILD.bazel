@@ -53,6 +53,7 @@ _PY_TESTS = glob(
         name = f[:-3],
         srcs = [f],
         data = _COMMON_DATA + {
+            "test_cocci_guest.py": ["//guest/linux:all_sources", "//guest/mutants:patches"],
             "test_build_guest_kernel.py": [
                 "//guest/linux:all_sources",
                 "//tools/bazel:guest_kernel.bzl",
