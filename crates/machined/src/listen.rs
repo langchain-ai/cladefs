@@ -282,6 +282,11 @@ pub async fn start(config: Config) -> io::Result<Server> {
             (CladefsBackend::Embedded(daemon.clone()), Some(daemon), None)
         }
         CladefsMode::External(cladefs_socket) => {
+            // Its VMs' vsock relays and sockets take descriptors, as many as they may
+            // (`vmm::vsock_bridge::MOST_RELAYED` a VM): the most there may be, as an embedded
+            // daemon's boot raises them to (board 17535).
+            libcladefs::raise_open_files_limit()
+                .map_err(|e| io::Error::other(format!("raising the limit of open files: {e}")))?;
             let (ext, watch) =
                 libcladefs::ExternalDaemon::connect(&cladefs_socket, EXTERNAL_CONNECT_TIMEOUT)
                     .await

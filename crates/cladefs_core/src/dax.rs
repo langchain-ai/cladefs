@@ -420,6 +420,32 @@ struct Mapping {
     source_offset: u64,
 }
 
+/// A range of a window's bytes that holds some: all a window's state takes of what it maps, and
+/// of what it forgets, so that a range of none, which a mapping in its place would take for one
+/// (`WindowState::forget` overlaps nothing at its start; board 17753), changes nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Span {
+    start: u64,
+    end: u64,
+}
+
+impl Span {
+    /// The `len` bytes at `start`, if there are any, and they end within a u64.
+    fn of(start: u64, len: u64) -> Option<Self> {
+        let end = start.checked_add(len)?;
+        (len > 0).then_some(Self { start, end })
+    }
+
+    /// `start..end`, if it holds a byte.
+    fn between(start: u64, end: u64) -> Option<Self> {
+        (start < end).then_some(Self { start, end })
+    }
+
+    fn len(self) -> u64 {
+        self.end - self.start
+    }
+}
+
 /// A contiguous run of host pages staged in the window (`offset..offset + len`), backed by
 /// contiguous physical pages in one arena (`phys_offset..phys_offset + len`), or a single composed
 /// host page (`composed == true`, `len == page_size()`). Replaces per-page PTE entries (board
@@ -813,17 +839,20 @@ impl WindowState {
             .collect()
     }
 
-    fn insert(&mut self, start: u64, mapping: Mapping) {
-        let identity = source_identity(&mapping.source);
+    /// Maps `span` to `source`'s bytes from `source_offset`, where [`WindowState::forget`] left
+    /// nothing mapped.
+    fn insert(&mut self, span: Span, source: Arc<dyn Source>, source_offset: u64) {
+        let Span { start, end } = span;
+        let identity = source_identity(&source);
         let starts = self.by_source.entry(identity).or_default();
         let first = starts.is_empty();
         starts.insert(start);
-        if first && let Origin::Extent(extent) = mapping.source.origin() {
+        if first && let Origin::Extent(extent) = source.origin() {
             self.by_extent.entry(extent).or_default().insert(identity);
         }
         self.gauges.mappings.fetch_add(1, Ordering::Relaxed);
-        self.gauges.mapped_bytes.fetch_add(mapping.end - start, Ordering::Relaxed);
-        let previous = self.mappings.insert(start, mapping);
+        self.gauges.mapped_bytes.fetch_add(span.len(), Ordering::Relaxed);
+        let previous = self.mappings.insert(start, Mapping { end, source, source_offset });
         debug_assert!(previous.is_none(), "a mapping over another at {start:#x}");
     }
 
@@ -848,20 +877,19 @@ impl WindowState {
         mapping
     }
 
-    /// Forgets the mappings of `start..end`, keeping what of them is around it, and returns the
+    /// Forgets the mappings of `span`, keeping what of them is around it, and returns the
     /// sources of those it forgot.
-    fn forget(&mut self, start: u64, end: u64) -> Vec<Arc<dyn Source>> {
+    fn forget(&mut self, span: Span) -> Vec<Arc<dyn Source>> {
+        let Span { start, end } = span;
         let mut forgotten = Vec::new();
         for mapping_start in self.overlapping(start, end) {
             let mapping = self.remove(mapping_start);
-            if mapping_start < start {
-                let before = Mapping { end: start, source: mapping.source.clone(), ..mapping };
-                self.insert(mapping_start, before);
+            if let Some(before) = Span::between(mapping_start, start) {
+                self.insert(before, mapping.source.clone(), mapping.source_offset);
             }
-            if mapping.end > end {
+            if let Some(after) = Span::between(end, mapping.end) {
                 let source_offset = mapping.source_offset + (end - mapping_start);
-                let after = Mapping { source_offset, source: mapping.source.clone(), ..mapping };
-                self.insert(end, after);
+                self.insert(after, mapping.source.clone(), source_offset);
             }
             forgotten.push(mapping.source);
         }
@@ -1558,9 +1586,9 @@ impl Window {
         pending_composed: &mut BTreeMap<u64, Vec<ComposeSlice>>,
     ) -> Vec<PartSlab> {
         let ps = page_size();
-        let end = offset + len;
-        let (dropped, forgotten) = self.place(state, offset, source, source_offset, len, private);
-        let (h_start, h_end) = (offset - offset % ps, end.next_multiple_of(ps));
+        let Some(span) = Span::of(offset, len) else { return Vec::new() };
+        let (dropped, forgotten) = self.place(state, span, source, source_offset, private);
+        let (h_start, h_end) = (offset - offset % ps, span.end.next_multiple_of(ps));
         if let Some(stage) = self.stage() {
             stage.window_mapped(offset, len);
         }
@@ -1590,18 +1618,19 @@ impl Window {
             let mut anew: Vec<Range<u64>> = Vec::new();
             let mut dropped = Vec::new();
             for Piece { offset, source, source_offset, len } in pieces {
+                let Some(span) = Span::of(offset, len) else { continue };
                 let (removed, forgotten) =
-                    self.place(&mut state, offset, source, source_offset, len, private);
+                    self.place(&mut state, span, source, source_offset, private);
                 dropped.extend(removed);
                 self.unmapped(&state, forgotten);
                 match mapped_runs.last_mut() {
                     Some(run) if offset >= run.start && offset <= run.end => {
-                        run.end = run.end.max(offset + len);
+                        run.end = run.end.max(span.end);
                     }
-                    _ => mapped_runs.push(offset..offset + len),
+                    _ => mapped_runs.push(offset..span.end),
                 }
                 let h_start = offset - offset % ps;
-                let h_end = (offset + len).next_multiple_of(ps);
+                let h_end = span.end.next_multiple_of(ps);
                 match anew.last_mut() {
                     Some(run) if h_start >= run.start && h_start <= run.end => {
                         run.end = run.end.max(h_end);
@@ -1631,27 +1660,25 @@ impl Window {
         self.install_eager_composed(pending_composed);
     }
 
-    /// cladefs: puts the mapping of `len` bytes of `source` from `source_offset` at `offset` in
-    /// the window's map, in place of what was mapped there and the pages it had there, the private
+    /// cladefs: puts the mapping of `span` to `source`'s bytes from `source_offset` in the
+    /// window's map, in place of what was mapped there and the pages it had there, the private
     /// pages among them going or staying as `private` says; and returns the composed slabs removed
     /// and the sources of the mappings it replaced, to tell of ([`Window::unmapped`]). The stage
     /// is told of nothing it maps anew, nor are its pages mapped, which is for its caller to do.
     fn place(
         self: &Arc<Self>,
         state: &mut WindowState,
-        offset: u64,
+        span: Span,
         source: &Arc<dyn Source>,
         source_offset: u64,
-        len: u64,
         private: Private,
     ) -> (Vec<PartSlab>, Vec<Arc<dyn Source>>) {
-        let end = offset + len;
         // Whether the window mapped it before, whatever of it this replaces: the guest's MAP of
         // an extent over its own range tells it nothing (TASK-602).
         let first = !state.by_source.contains_key(&source_identity(source));
-        let dropped = self.unmap_ptes(state, offset, end, private, false);
-        let forgotten = state.forget(offset, end);
-        state.insert(offset, Mapping { end, source: source.clone(), source_offset });
+        let dropped = self.unmap_ptes(state, span.start, span.end, private, false);
+        let forgotten = state.forget(span);
+        state.insert(span, source.clone(), source_offset);
         if first {
             source.mapped(self);
         }
@@ -1806,9 +1833,9 @@ impl Window {
         len: u64,
         private: Private,
     ) -> Vec<PartSlab> {
-        let end = offset + len;
-        let dropped = self.unmap_ptes(state, offset, end, private, true);
-        let forgotten = state.forget(offset, end);
+        let Some(span) = Span::of(offset, len) else { return Vec::new() };
+        let dropped = self.unmap_ptes(state, span.start, span.end, private, true);
+        let forgotten = state.forget(span);
         state.fence.bump();
         self.unmapped(state, forgotten);
         dropped

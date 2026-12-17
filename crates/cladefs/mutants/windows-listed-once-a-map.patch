@@ -27,16 +27,16 @@
          let flipped = self.mapped.swap(mapped, Ordering::Relaxed) != mapped;
 --- a/crates/cladefs_core/src/dax.rs
 +++ b/crates/cladefs_core/src/dax.rs
-@@ -1633,11 +1633,9 @@
+@@ -1678,11 +1678,9 @@ impl Window {
+         source_offset: u64,
          private: Private,
      ) -> (Vec<PartSlab>, Vec<Arc<dyn Source>>) {
-         let end = offset + len;
 -        // Whether the window mapped it before, whatever of it this replaces: the guest's MAP of
 -        // an extent over its own range tells it nothing (TASK-602).
 -        let first = !state.by_source.contains_key(&source_identity(source));
-         let dropped = self.unmap_ptes(state, offset, end, private, false);
-         let forgotten = state.forget(offset, end);
+         let dropped = self.unmap_ptes(state, span.start, span.end, private, false);
+         let forgotten = state.forget(span);
 +        let first = !state.by_source.contains_key(&source_identity(source));
-         state.insert(offset, Mapping { end, source: source.clone(), source_offset });
+         state.insert(span, source.clone(), source_offset);
          if first {
              source.mapped(self);

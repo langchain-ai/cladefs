@@ -196,15 +196,20 @@ enum Payload {
     Open(Place),
     /// A `FREE`'s extents, after the first.
     Extents(Vec<(Word, u64)>),
-    /// A `MAP`'s encoded `MappingWire` payload (board 11697).
-    Mapping {
-        cell: Word,
-        sequence: Word,
-        offset: Word,
-        len: Word,
-        to: Word,
-        zeros: bool,
-    },
+    /// A `MAP`'s encoded `MappingWire`s (board 11697): one, or several (board 17753).
+    Mappings(Vec<Mapped>),
+}
+
+/// One of a `MAP`'s mappings: `len` bytes of the window at `to`, of zeros or of an extent's from
+/// `offset`.
+#[derive(Clone, Copy, Debug)]
+struct Mapped {
+    cell: Word,
+    sequence: Word,
+    offset: Word,
+    len: Word,
+    to: Word,
+    zeros: bool,
 }
 
 /// A transfer area mallory gives, of the bytes it says.
@@ -322,6 +327,9 @@ enum Opens {
     /// Two cells of its own at once, two OPENs in flight, of which a connection has one
     /// (TASK-150.5).
     Twice,
+    /// Its tenant's SQLite cell, strictly read-only, as a reader's VM process opens one (board
+    /// 16957), whose window is a read-only cell's (board 17753).
+    ReadOnly,
 }
 
 /// A connection of mallory's, all it does.
@@ -517,6 +525,28 @@ fn message() -> BoxedStrategy<Said> {
     ];
     let page = move || (0u64..WINDOW_BYTES / ps).prop_map(move |page| Is(page * ps));
     let pages = move || (1u64..16).prop_map(move |pages| Is(pages * ps));
+    // cladefs: a window's offsets and lengths, and an extent's within a mapping, at their edges as
+    // often as within the window (board 17753): none, a byte, a page but a byte, a page, the
+    // window's end and the most any window has, a page either side of each, and the last of a
+    // u64's pages and bytes.
+    let edge = move || {
+        prop_oneof![
+            Just(Is(0)),
+            Just(Is(1)),
+            Just(Is(ps - 1)),
+            Just(Is(ps)),
+            Just(Is(WINDOW_BYTES - ps)),
+            Just(Is(WINDOW_BYTES)),
+            Just(Is(WINDOW_BYTES + ps)),
+            Just(Is(MAX_WINDOW - ps)),
+            Just(Is(MAX_WINDOW)),
+            Just(Is(MAX_WINDOW + ps)),
+            Just(Is(u64::MAX - ps + 1)),
+            Just(Is(u64::MAX)),
+        ]
+    };
+    let at = move || prop_oneof![page(), edge()];
+    let len = move || prop_oneof![pages(), edge()];
     // cladefs: and the last sequences, the last of which has no successor (board 2762): drawn
     // from 1 to 16 alone, no request ever named it.
     let sequence = || {
@@ -525,6 +555,22 @@ fn message() -> BoxedStrategy<Said> {
             1 => Just(Is(u64::MAX)),
             1 => Just(Is(u64::MAX - 1)),
         ]
+    };
+    // One mapping of its own extents, or several, as a `MAP` has them.
+    let own_mappings = move || {
+        proptest::collection::vec(
+            (sequence(), at(), len(), at(), any::<bool>()).prop_map(
+                |(sequence, offset, len, to, zeros)| Mapped {
+                    cell: Own,
+                    sequence,
+                    offset,
+                    len,
+                    to,
+                    zeros,
+                },
+            ),
+            1..4,
+        )
     };
     let theirs = || prop_oneof![Just(Alice), Just(Bob)];
     let transferred =
@@ -548,23 +594,14 @@ fn message() -> BoxedStrategy<Said> {
                 said(WRITE, 0, [Own, extent, Is(at), Is(0), Is(0)], Payload::Filled(0x77, len))
             }
         ),
-        (sequence(), page(), pages(), page(), any::<bool>()).prop_map(
-            |(extent, at, len, to, zeros)| {
-                said(
-                    MAP,
-                    0,
-                    [Is(0); 5],
-                    Payload::Mapping { cell: Own, sequence: extent, offset: at, len, to, zeros },
-                )
-            },
-        ),
-        (page(), pages()).prop_map(|(at, len)| said(
+        own_mappings().prop_map(|mappings| said(MAP, 0, [Is(0); 5], Payload::Mappings(mappings))),
+        (at(), len()).prop_map(|(at, len)| said(
             UNMAP,
             0,
             [at, len, Is(0), Is(0), Is(0)],
             Payload::Bytes(Vec::new())
         )),
-        (page(), 0u32..8).prop_map(|(at, flags)| said(
+        (at(), 0u32..8).prop_map(|(at, flags)| said(
             FAULT,
             flags,
             [at, Is(0), Is(0), Is(0), Is(0)],
@@ -588,7 +625,7 @@ fn message() -> BoxedStrategy<Said> {
     // `PRIVATE`s are its VM process's own now, which bounds them (doc-26): a storm of them reaches
     // no daemon.
     let storms = prop_oneof![
-        (prop_oneof![Just(UNMAP), Just(FAULT)], page(), pages(), 16u16..128).prop_map(
+        (prop_oneof![Just(UNMAP), Just(FAULT)], at(), len(), 16u16..128).prop_map(
             |(kind, at, len, repeat)| {
                 let (flags, second) = if kind == FAULT { (0, Is(0)) } else { (0, len) };
                 Said {
@@ -639,14 +676,14 @@ fn message() -> BoxedStrategy<Said> {
                 MAP,
                 0,
                 [Is(0); 5],
-                Payload::Mapping {
+                Payload::Mappings(vec![Mapped {
                     cell: whose,
                     sequence: extent,
                     offset: Is(0),
                     len: Is(ps),
                     to,
                     zeros: false,
-                },
+                }]),
             )
         }),
         1 => (theirs(), sequence()).prop_map(|(whose, extent)| {
@@ -789,6 +826,7 @@ fn hostile() -> impl Strategy<Value = Hostile> {
         1 => elsewhere.prop_map(Opens::Elsewhere),
         1 => Just(Opens::Restores),
         1 => Just(Opens::Twice),
+        1 => Just(Opens::ReadOnly),
     ];
     let acking = prop_oneof![
         8 => Just(Acking::Honest),
@@ -830,6 +868,8 @@ fn hostile() -> impl Strategy<Value = Hostile> {
                 // cells are; and a run whose few restores all drew refused windows flooded
                 // nothing (TASK-717).
                 let window = if opens == Opens::Restores { granted } else { window };
+                // A read-only cell's window copies nothing on write, as it can't be written.
+                let window = if opens == Opens::ReadOnly { (window.0, false) } else { window };
                 // A flood is of a connection that has a cell of its own and waits for its
                 // answers, whose credit, of the window it asked for, is no more than a few hundred
                 // mebibytes: one it doesn't change, as another window, asked for later, may; nor
@@ -1262,6 +1302,8 @@ struct Names {
     given: u64,
     given_version: u64,
     given_tenant: u64,
+    /// Mallory's tenant's SQLite cell, which it opens read-only, as its daemon names it.
+    read_only: PathBuf,
     /// Mallory's tenant's arena, whose cached pages a flood of page-ins evicts first.
     arena: ArenaId,
 }
@@ -1310,23 +1352,28 @@ impl Names {
                 .flat_map(|(cell, sequence)| [self.word(*cell, own), *sequence])
                 .flat_map(u64::to_le_bytes)
                 .collect(),
-            Payload::Mapping { cell, sequence, offset, len, to, zeros } => {
-                let contents = if *zeros {
-                    cladefs_core::MappingContents::Zeros
-                } else {
-                    cladefs_core::MappingContents::Extent {
-                        extent: ExtentId {
-                            cell: self.word(*cell, own),
-                            sequence: self.word(*sequence, own),
-                        },
-                        offset: self.word(*offset, own),
-                    }
-                };
-                crate::codec::mappings_payload(&[cladefs_core::WindowMapping {
-                    window_offset: self.word(*to, own),
-                    len: self.word(*len, own),
-                    contents,
-                }])
+            Payload::Mappings(mappings) => {
+                let mappings: Vec<_> = (mappings.iter())
+                    .map(|&Mapped { cell, sequence, offset, len, to, zeros }| {
+                        let contents = if zeros {
+                            cladefs_core::MappingContents::Zeros
+                        } else {
+                            cladefs_core::MappingContents::Extent {
+                                extent: ExtentId {
+                                    cell: self.word(cell, own),
+                                    sequence: self.word(sequence, own),
+                                },
+                                offset: self.word(offset, own),
+                            }
+                        };
+                        cladefs_core::WindowMapping {
+                            window_offset: self.word(to, own),
+                            len: self.word(len, own),
+                            contents,
+                        }
+                    })
+                    .collect();
+                crate::codec::mappings_payload(&mappings)
             }
         }
     }
@@ -1665,8 +1712,12 @@ fn receive(
                 match request {
                     Some(request) if request.kind == OPEN => {
                         shared.own.store(header.read_body::<OpenedBody>().cell, Ordering::Relaxed);
-                        shared.writer.store(true, Ordering::Relaxed);
-                        seen.wrote = shared.paths.lock().unwrap().get(&header.id).cloned();
+                        // A cell opened read-only writes nothing, nor commits.
+                        let writer = request.flags & OPEN_READ_ONLY == 0;
+                        shared.writer.store(writer, Ordering::Relaxed);
+                        if writer {
+                            seen.wrote = shared.paths.lock().unwrap().get(&header.id).cloned();
+                        }
                         seen.restored += u64::from(request.flags == OPEN_FORK);
                     }
                     Some(request) if request.kind == WINDOW => {
@@ -1785,7 +1836,7 @@ fn run_hostile(
         Opens::Shared(own) => Some(names.place(Place::Own(own))),
         Opens::Own => Some(names.vms.join(format!("{}-c{index}", names.case))),
         Opens::Elsewhere(place) => Some(names.place(place)),
-        Opens::Restores | Opens::Twice => None,
+        Opens::Restores | Opens::Twice | Opens::ReadOnly => None,
     };
     let open_payload = |path: &std::path::Path| {
         let mut bytes = path.as_os_str().as_bytes().to_vec();
@@ -1816,6 +1867,14 @@ fn run_hostile(
             .collect();
         for open in opens.into_iter().flatten() {
             shared.answers.wait(open);
+        }
+    }
+    if hostile.opens == Opens::ReadOnly {
+        let open = Header::new(OPEN, id())
+            .with_body(&OpenBody { version: VERSION, ..Default::default() })
+            .with_flags(OPEN_SQLITE | OPEN_READ_ONLY);
+        if let Ok(id) = send(open, &open_payload(&names.read_only), None) {
+            shared.answers.wait(id);
         }
     }
     if hostile.opens == Opens::Restores {
@@ -2039,6 +2098,18 @@ fn a_compromised_vm_process_harms_no_tenant_beside_it() {
     std::thread::spawn(move || serve(listener));
     std::os::unix::fs::symlink(&alices, vms.join("link")).unwrap();
 
+    // Mallory's own SQLite cell, its extents uploaded, which its VM processes open read-only.
+    let read_only = {
+        let stream = UnixStream::connect(&mallory_socket).unwrap();
+        let opening = crate::client::Opening::Create(CELL_BYTES, bucket_cell::cell::Kind::Sqlite);
+        let client = CellClient::over(stream, &vms.join("sqlite"), opening).unwrap();
+        for sequence in 1..16 {
+            let extent = ExtentId { cell: client.cell(), sequence };
+            write(&client, extent, 0, &vec![0x6d; 2 * BLOCK]).unwrap();
+        }
+        client.commit(None).unwrap();
+        PathBuf::from(cladefs_core::CellId { tenant: MALLORY, id: client.cell() }.to_string())
+    };
     // Alice's cell she closed, which mallory names every way it can.
     let archive = alices.join("archive");
     let archived = {
@@ -2135,6 +2206,7 @@ fn a_compromised_vm_process_harms_no_tenant_beside_it() {
                 given: given_cell,
                 given_version: given_version.version,
                 given_tenant: given_version.tenant,
+                read_only: read_only.clone(),
                 arena: mallory.arena(),
             });
             *CASE.lock().unwrap() = format!("case {case}: {hostiles:#?}");
@@ -3006,6 +3078,130 @@ fn mappings_pipelined_behind_window_is_charged_for_its_window() {
     assert_eq!(map_reply.header.kind, REPLY);
     assert_eq!(map_reply.header.id, 3);
     assert_eq!(map_reply.header.status, 0);
+}
+
+/// Board 17753: a window's range of no bytes, or past the most a window has, means nothing, and is
+/// refused as its request is decoded (`EINVAL`), whole, before any window sees it: a `MAP`, of one
+/// mapping or several, of zeros or of an extent, and an `UNMAP`, of a writer's window and of a
+/// read-only cell's. Before, a read-only cell's window took a `MAP` of zeros of no bytes at a
+/// mapping's start in that mapping's place (`Window::place`), its source's index left naming it
+/// and its pages left mapped: what an eviction or a free of the source then looks up there,
+/// which a debug build's assertion caught first; and a `MAP` of several mappings, the last
+/// meaning nothing, mapped those before it. Nor is a fault past the most a window has served:
+/// its page's end overflowed a u64, in the window's lock.
+#[test]
+fn window_ranges_meaning_nothing_are_refused_before_a_window_sees_them() {
+    host();
+    let dir = tempfile::tempdir().unwrap();
+    let (cells, socket, _mallory) = served_tenant(dir.path(), "mallory", MALLORY);
+    let ps = page_size();
+    // A SQLite cell of mallory's, its two extents uploaded, which a VM process may open
+    // read-only.
+    let sqlite = {
+        let stream = UnixStream::connect(&socket).unwrap();
+        let opening = crate::client::Opening::Create(CELL_BYTES, bucket_cell::cell::Kind::Sqlite);
+        let client = CellClient::over(stream, &cells.join("sqlite"), opening).unwrap();
+        for sequence in 1..=2 {
+            let extent = ExtentId { cell: client.cell(), sequence };
+            write(&client, extent, 0, &vec![0x5a; 2 * ps as usize]).unwrap();
+        }
+        client.commit(None).unwrap();
+        client.cell()
+    };
+    let read_only = PathBuf::from(cladefs_core::CellId { tenant: MALLORY, id: sqlite }.to_string());
+    let opened = [
+        (
+            "a read-only cell's",
+            super::raw_opening(&socket, &read_only, OPEN_SQLITE | OPEN_READ_ONLY, 0),
+            false,
+        ),
+        ("a writer's", super::raw_connection(&socket, &cells.join("disk"), CELL_BYTES), true),
+    ];
+    for (whose, (sender, mut receiver, _stream, cell), copying) in opened {
+        let mut id = 1;
+        let mut call = |header: Header, payload: &[u8]| {
+            id += 1;
+            super::call(&sender, &mut receiver, Header { id, ..header }, payload)
+        };
+        if copying {
+            // A writer's extents of its own, committed, as the read-only cell's.
+            for sequence in 1..=2 {
+                let written = Header::new(WRITE, 0).with_body(&WriteBody {
+                    cell,
+                    sequence,
+                    data_len: 2 * ps,
+                    ..Default::default()
+                });
+                let written = call(written, &vec![0x5a; 2 * ps as usize]);
+                assert_eq!(written.header.status, 0, "{whose} write");
+            }
+            // Sealed, as a window maps only an extent committed.
+            let committed = call(Header::new(COMMIT, 0).with_flags(COMMIT_UPLOADED), &[]);
+            assert_eq!(committed.header.status, 0, "{whose} commit");
+        }
+        let flags = if copying { WINDOW_COPYING } else { 0 };
+        let window = Header::new(WINDOW, 0)
+            .with_body(&WindowBody { size: WINDOW_BYTES, budget: 0 })
+            .with_flags(flags);
+        assert_eq!(call(window, &[]).header.status, 0, "{whose} window");
+        let extent = |sequence| cladefs_core::MappingContents::Extent {
+            extent: ExtentId { cell, sequence },
+            offset: 0,
+        };
+        let mapping = |window_offset, len, contents| cladefs_core::WindowMapping {
+            window_offset,
+            len,
+            contents,
+        };
+        // What the window maps throughout: two pages of the first extent, and two of the second.
+        let mapped = [mapping(0, 2 * ps, extent(1)), mapping(4 * ps, 2 * ps, extent(2))];
+        let map = call(Header::new(MAP, 0), &crate::codec::mappings_payload(&mapped));
+        assert_eq!(map.header.status, 0, "{whose} map");
+        // At a mapping's start, within it, past it, unaligned, at the window's end and past it, at
+        // the most a window has and past it, and at a u64's end.
+        let meaning_nothing = [
+            (0, 0),
+            (ps, 0),
+            (2 * ps, 0),
+            (4 * ps, 0),
+            (WINDOW_BYTES, 0),
+            (MAX_WINDOW, 0),
+            (u64::MAX, 0),
+            (1, ps),
+            (0, 1),
+            (ps, ps - 1),
+            (MAX_WINDOW, ps),
+            (MAX_WINDOW - ps, 2 * ps),
+            (0, u64::MAX),
+            (u64::MAX, 1),
+            (u64::MAX - ps + 1, ps),
+        ];
+        for (at, len) in meaning_nothing {
+            for contents in [cladefs_core::MappingContents::Zeros, extent(1)] {
+                let alone = [mapping(at, len, contents)];
+                // And behind one that means something, which goes unmapped with it.
+                let behind = [mapping(2 * ps, ps, extent(2)), mapping(at, len, contents)];
+                for mappings in [&alone[..], &behind[..]] {
+                    let payload = crate::codec::mappings_payload(mappings);
+                    let refused = call(Header::new(MAP, 0), &payload).header.status;
+                    assert_eq!(refused, -Errno::EINVAL.raw(), "{whose} MAP of {mappings:?}");
+                }
+            }
+            let unmap = Header::new(UNMAP, 0).with_body(&RangeBody { offset: at, len });
+            let refused = call(unmap, &[]).header.status;
+            assert_eq!(refused, -Errno::EINVAL.raw(), "{whose} UNMAP of {len:#x} at {at:#x}");
+        }
+        // A fault's offset past the most a window has, whose page's end overflowed a u64.
+        for at in [MAX_WINDOW, MAX_WINDOW + ps, u64::MAX - ps + 1, u64::MAX] {
+            let fault = Header::new(FAULT, 0).with_body(&FaultBody { offset: at });
+            let refused = call(fault, &[]).header.status;
+            assert_eq!(refused, -Errno::EINVAL.raw(), "{whose} FAULT at {at:#x}");
+        }
+        let mappings = call(Header::new(MAPPINGS, 0), &[]);
+        assert_eq!(mappings.header.status, 0, "{whose} mappings");
+        let mappings = crate::codec::mappings(&mappings.payload).unwrap();
+        assert_eq!(mappings, mapped, "{whose} window's mappings");
+    }
 }
 
 /// TASK-149.35: what the daemon holds of one tenant's VM processes' requests is bounded by the

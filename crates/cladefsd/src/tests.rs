@@ -465,6 +465,18 @@ fn raw_connection(
     capacity: u64,
 ) -> (crate::wire::Sender, crate::wire::Receiver, UnixStream, u64) {
     use crate::wire::*;
+    raw_opening(socket, path, OPEN_CREATE | OPEN_DISK, capacity)
+}
+
+/// A VM process's connection made by hand, as [`raw_connection`] makes it, its cell at `path`
+/// opened as `flags` say, with `capacity` bytes if they create it.
+fn raw_opening(
+    socket: &Path,
+    path: &Path,
+    flags: u32,
+    capacity: u64,
+) -> (crate::wire::Sender, crate::wire::Receiver, UnixStream, u64) {
+    use crate::wire::*;
     let stream = UnixStream::connect(socket).unwrap();
     let (sender, mut receiver) = (
         Sender::new(stream.try_clone().unwrap()).unwrap(),
@@ -472,7 +484,7 @@ fn raw_connection(
     );
     let open = Header::new(OPEN, 1)
         .with_body(&OpenBody { capacity, version: VERSION, ..Default::default() })
-        .with_flags(OPEN_CREATE | OPEN_DISK);
+        .with_flags(flags);
     let mut payload = std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()).to_vec();
     payload.push(0);
     payload.extend_from_slice(cladefs_core::BUILD_COMMIT.as_bytes());

@@ -279,6 +279,8 @@ e2e //crates/machined:machined_unit_test machined/src/listen.rs external_start_f
   vmm/fc_http.rs vmm/firecracker.rs vmm/firecracker/fc_process.rs vmm/firecracker/fc_resources.rs
   vmm/firecracker/fc_restore.rs vmm/firecracker/fc_snapshot.rs vmm/hvf.rs vmm/jail.rs vmm/kvm_mmu.rs vmm/mod.rs
   vmm/net_linux.rs vsock.rs
+hostile //crates/machined:machined_unit_test machined/src/vmm/vsock_bridge.rs a_guest_holds_no_more_relays_than_its_budget
+  vmm/vsock_bridge.rs
 e2e //crates/cladefs:cli_refusals_test cladefs/tests/cli_refusals.rs malformed_arguments_are_rejected_before_startup
   main.rs
 e2e //crates/cladefs:helper_disconnect_test cladefs/tests/helper_disconnect.rs disconnected_controller_cannot_start_a_vm

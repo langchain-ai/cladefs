@@ -2144,9 +2144,8 @@ impl Connection {
                 faulted_end = offset.saturating_add(unit).min(end);
             }
             let faulted_len = faulted_end.saturating_sub(at);
-            if faulted_len > 0
-                && cladefs_core::protocol::check_window_range(at, faulted_len).is_ok()
-            {
+            // Of some bytes, which its VM process decodes as it does a request's.
+            if cladefs_core::protocol::check_window_range(at, faulted_len).is_ok() {
                 let (header, payload) = Told::Prefault { offset: at, len: faulted_len }.encode();
                 if let Err(err) = peer.sender.send(header, payload, &[]) {
                     log::debug!("cladefsd: telling a VM process to prefault its window: {err}");

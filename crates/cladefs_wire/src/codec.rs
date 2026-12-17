@@ -24,7 +24,7 @@ use bucket_cell::cell::Kind;
 use cladefs_core::pages::{ArenaId, PhysLocation};
 use cladefs_core::protocol::{
     check_extent_id, check_mapping, check_range_ends, check_root_len, check_stats_text,
-    check_window_range, decode_commit_flags, decode_write_barriers,
+    check_window_offset, check_window_range, decode_commit_flags, decode_write_barriers,
 };
 use cladefs_core::{
     Commit, Errno, ExtentId, ExtentInfo, MappingContents, WindowMapping, WriteBarriers,
@@ -758,6 +758,7 @@ impl<'a> Request<'a> {
             FAULT => {
                 nothing()?;
                 let body: FaultBody = header.decode_body()?;
+                check_window_offset(body.offset)?;
                 Request::Fault(Fault { offset: body.offset, probe: has(FAULT_PROBE) })
             }
             FORK if has(FORK_QUIESCENT) && has(FORK_DROP) => return Err(Errno::EINVAL),
@@ -1764,6 +1765,7 @@ pub fn mappings(payload: &[u8]) -> Result<Vec<WindowMapping>, Errno> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cladefs_core::protocol::WINDOW_UNIT;
     use proptest::prelude::*;
     use std::os::fd::OwnedFd;
 
@@ -1926,8 +1928,8 @@ mod tests {
             Request::LiveSince { since: a, limit: MAX_LIVE_SINCE },
             Request::Window { size: a % (MAX_WINDOW + 1), copying: fields.copying, budget: c },
             Request::Window { size: MAX_WINDOW, copying: true, budget: d },
-            Request::Fault(Fault { offset: a, probe: false }),
-            Request::Fault(Fault { offset: a, probe: true }),
+            Request::Fault(Fault { offset: a % MAX_WINDOW, probe: false }),
+            Request::Fault(Fault { offset: a % MAX_WINDOW, probe: true }),
             Request::Version { require_frozen: false },
             Request::Version { require_frozen: true },
             Request::DropVersion { version: a },
@@ -1979,15 +1981,19 @@ mod tests {
         offset.min(u64::MAX - len)
     }
 
+    /// A window range that means something ([`check_window_range`]) of any two words: some whole
+    /// [`WINDOW_UNIT`]s, within [`MAX_WINDOW`].
     fn windowed(offset: u64, len: u64) -> (u64, u64) {
-        let len = len % (MAX_WINDOW + 1);
-        (offset % (MAX_WINDOW - len + 1), len)
+        let units = MAX_WINDOW / WINDOW_UNIT;
+        let len = len % units + 1;
+        ((offset % (units - len + 1)) * WINDOW_UNIT, len * WINDOW_UNIT)
     }
 
     /// cladefs board 2762, 2776: a request's values that mean nothing are refused, `EINVAL`, where
     /// they are decoded: an extent's sequence the last, of a request's own extent, a `FREE_MANY`'s
     /// further one or a mapping's; a range whose end is past a u64's; a window's range past
-    /// [`MAX_WINDOW`]. The same requests a step inside, decoded.
+    /// [`MAX_WINDOW`], and (board 17753) of no bytes or not of whole [`WINDOW_UNIT`]s. The same
+    /// requests a step inside, decoded.
     #[test]
     fn values_meaning_nothing_are_refused() {
         let decoded = |header: Header, payload: Vec<u8>| {
@@ -2051,12 +2057,22 @@ mod tests {
             }),
             vec![],
         );
-        check(
-            Header::new(UNMAP, 1).with_body(&RangeBody { offset: 0, len: 4096 }),
-            Header::new(UNMAP, 1).with_body(&RangeBody { offset: MAX_WINDOW, len: 1 }),
-            Header::new(UNMAP, 1).with_body(&RangeBody { offset: MAX_WINDOW - 1, len: 1 }),
-            vec![],
-        );
+        let unit = WINDOW_UNIT;
+        let unmap = |offset, len| Header::new(UNMAP, 1).with_body(&RangeBody { offset, len });
+        for (past, inside) in [
+            ((MAX_WINDOW, unit), (MAX_WINDOW - unit, unit)),
+            ((0, 0), (0, unit)),
+            ((MAX_WINDOW - unit, 0), (MAX_WINDOW - unit, unit)),
+            ((1, unit), (unit, unit)),
+            ((0, unit - 1), (0, unit)),
+            ((0, unit + 1), (0, 2 * unit)),
+            ((last - unit + 1, unit), (MAX_WINDOW - 2 * unit, 2 * unit)),
+        ] {
+            check(unmap(0, unit), unmap(past.0, past.1), unmap(inside.0, inside.1), vec![]);
+        }
+        let fault = |offset| Header::new(FAULT, 1).with_body(&FaultBody { offset });
+        check(fault(0), fault(MAX_WINDOW), fault(MAX_WINDOW - 1), vec![]);
+        assert_eq!(decoded(fault(last), vec![]), refused);
         let ids = |sequence: u64| {
             ExtentIdWire { cell: 1u64.into(), sequence: sequence.into() }.as_bytes().to_vec()
         };
@@ -2077,15 +2093,21 @@ mod tests {
         };
         for (bad, why) in [
             (mapping(0, last, 0, 1), "its length"),
-            (mapping(0, 1, 0, last), "its sequence"),
-            (mapping(0, 1, last, 1), "its extent offset"),
-            (mapping(MAX_WINDOW - 1, 2, 0, 1), "its window end"),
+            (mapping(0, WINDOW_UNIT, 0, last), "its sequence"),
+            (mapping(0, WINDOW_UNIT, last, 1), "its extent offset"),
+            (mapping(MAX_WINDOW - WINDOW_UNIT, 2 * WINDOW_UNIT, 0, 1), "its window end"),
+            (mapping(0, 0, 0, 1), "its length, none"),
+            (mapping(WINDOW_UNIT, 0, 0, 1), "its length, none, within the window"),
+            (mapping(1, WINDOW_UNIT, 0, 1), "its window offset, of no unit"),
+            (mapping(0, 1, 0, 1), "its length, of no unit"),
         ] {
             assert_eq!(mappings(&bad).err(), refused, "{why}");
             assert_eq!(decoded(Header::new(MAP, 1), bad), refused, "{why}");
         }
-        assert_eq!(decoded(Header::new(MAP, 1), mapping(0, 1, last - 1, 1)), None);
-        assert_eq!(decoded(Header::new(MAP, 1), mapping(MAX_WINDOW - 1, 1, 0, 1)), None);
+        let ending_last = last - WINDOW_UNIT;
+        assert_eq!(decoded(Header::new(MAP, 1), mapping(0, WINDOW_UNIT, ending_last, 1)), None);
+        let last_unit = mapping(MAX_WINDOW - WINDOW_UNIT, WINDOW_UNIT, 0, 1);
+        assert_eq!(decoded(Header::new(MAP, 1), last_unit), None);
         // As many as a payload holds, each the largest a window holds: their sum within a u64.
         let many = mapping(0, MAX_WINDOW, 0, 1).repeat((MAX_PAYLOAD / MAPPING_BYTES) as usize);
         let sum: u64 = mappings(&many).unwrap().iter().map(|mapping| mapping.len).sum();

@@ -79,28 +79,12 @@ impl WindowSlot {
         Ok(result)
     }
 
+    /// Refuses (`EINVAL`) what the window's own check refuses ([`Dax::check_range`]), whoever
+    /// owns it: no range of no bytes, which a read-only cell's copy of the check once took
+    /// (board 17753).
     pub(crate) fn check_range(&self, halt: &Halt, offset: u64, len: u64) -> Result<()> {
-        match self.owner {
-            Owner::Open => {
-                let dax = self.dax.lock(halt)?;
-                dax.as_ref().ok_or(Errno::ENOSYS)?.check_range(offset, len)
-            }
-            Owner::ReadOnly => {
-                // Read-only cells check alignment before looking for a window and allow
-                // an empty range (board 17753).
-                let unit = crate::dax::map_unit();
-                let end = offset.checked_add(len).ok_or(Errno::EINVAL)?;
-                if !offset.is_multiple_of(unit) || !len.is_multiple_of(unit) {
-                    return Err(Errno::EINVAL);
-                }
-                let dax = self.dax.lock(halt)?;
-                let size = dax.as_ref().ok_or(Errno::ENOSYS)?.size();
-                if end > size {
-                    return Err(Errno::EINVAL);
-                }
-                Ok(())
-            }
-        }
+        let dax = self.dax.lock(halt)?;
+        dax.as_ref().ok_or(Errno::ENOSYS)?.check_range(offset, len)
     }
 
     pub(crate) fn map_zeros_at(&self, halt: &Halt, offset: u64, len: u64) -> Result<()> {
