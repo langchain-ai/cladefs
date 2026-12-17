@@ -95,7 +95,7 @@ PATTERNS = {
     ),
     "madsim": re.compile(
         r"^(crates/(node_local|host_fs|bucket_cell|local_cell|cladefs_core|cladefs_fs|"
-        r"cladefs_wire|cladefsd|cladefs|libcladefs|extent_frame|extent_keys|formats|"
+        r"cladefs_wire|cladefsd|cladefs|libcladefs|sqlite_cladefs|extent_frame|extent_keys|formats|"
         r"formats_macros|base32_id|extent_device|block_device|cladefs_config|cladefs_proto|"
         rf"gcs_proto|fault_injection|unkernel_host)/|scripts/madsim-seeds\.py$|{BAZEL_CORE}|{RUST_CORE}|{CI_SELF})"
     ),

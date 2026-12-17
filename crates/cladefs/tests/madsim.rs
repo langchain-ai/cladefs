@@ -24,6 +24,8 @@ mod bench;
 mod budgets;
 #[path = "madsim/cold_base.rs"]
 mod cold_base;
+#[path = "madsim/device.rs"]
+mod device;
 #[path = "madsim/read_only.rs"]
 mod read_only;
 #[path = "madsim/regions.rs"]
@@ -32,6 +34,8 @@ mod regions;
 mod reopen;
 #[path = "madsim/world.rs"]
 pub mod sim_world;
+#[path = "madsim/sqlite.rs"]
+mod sqlite;
 #[path = "madsim/wal.rs"]
 mod wal;
 

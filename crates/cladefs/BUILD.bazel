@@ -219,6 +219,8 @@ cladefs_rust_test(
         "//crates/extent_device",
         "//crates/host_fs",
         "//crates/node_local",
+        "//crates/sqlite_cladefs:sqlite_cladefs_madsim",
+        "@crates//:rusqlite",
     ] + all_crate_deps(normal_dev = True),
 )
 

@@ -177,6 +177,7 @@ fn say_on_stderr() {
         }
         fn flush(&self) {}
     }
+    // The process has one stderr logger for the extension, outside the simulation.
     static STDERR: Stderr = Stderr;
     if log::set_logger(&STDERR).is_ok() {
         log::set_max_level(log::LevelFilter::Warn);
