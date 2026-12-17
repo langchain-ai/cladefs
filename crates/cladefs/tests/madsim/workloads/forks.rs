@@ -1198,6 +1198,33 @@ async fn generation_reads(
     gone(base, "a block it freed", freed_by_base, freed)
 }
 
+/// The incarnations the hosts running hold, each host's version readers' and its ephemeral
+/// cells': the references an operator retiring the hosts lost for good leaves alone.
+async fn live_incarnations(healed: &Healed<'_>) -> Result<std::collections::BTreeSet<u64>, String> {
+    use cladefs::cladefsd::control::proto::GetStatsRequest;
+    let handle = madsim::runtime::Handle::current();
+    let mut live = std::collections::BTreeSet::new();
+    for (index, node) in healed.nodes.iter().enumerate() {
+        let host = index as u8 + 1;
+        let running = handle.get_node(node.id()).unwrap();
+        let reading =
+            async { crate::current_daemon().and_then(|daemon| daemon.reader_incarnation()) };
+        live.extend(running.spawn(reading).await.unwrap());
+        let stating = healed.manager.spawn(async move {
+            let asking = GetStatsRequest { leave_out_vms: true, ..GetStatsRequest::default() };
+            crate::calling(
+                host,
+                || async move { crate::connect(host).await.get_stats(asking).await },
+            )
+            .await
+        });
+        let stats =
+            stating.await.unwrap().map_err(|errno| format!("host {host}'s stats: {errno:?}"))?;
+        live.extend(Some(stats.into_inner().incarnation).filter(|&incarnation| incarnation != 0));
+    }
+    Ok(live)
+}
+
 /// What this family checks of the buckets whole again, beyond the forks' reads, when its profile asks
 /// for more than the writers' own versions ([`Mix`]):
 ///
@@ -1239,6 +1266,15 @@ async fn settled(healed: &Healed<'_>, forks: &Forks) -> Result<(), String> {
         }
     }
     if healed.profile.collector {
+        // Hosts lost with their disks, as hosts replaced are, retired as an operator does: their
+        // readers' references, which no start of theirs can retire any more, are left standing
+        // over origins a pass may have collected before they landed (board 18857).
+        if healed.profile.lose {
+            let live = live_incarnations(healed).await?;
+            let bucket = healed.bucket.clone();
+            let retiring = async move { crate::retire_readers_but(&bucket, &live).await };
+            node.spawn(retiring).await.unwrap()?;
+        }
         let bucket = healed.bucket.clone();
         let sweeping = async move { bucket_cell::testing::collect_until_quiet(&*bucket).await };
         node.spawn(sweeping).await.unwrap().map(drop).map_err(|error| {

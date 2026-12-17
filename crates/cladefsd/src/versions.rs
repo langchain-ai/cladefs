@@ -679,6 +679,15 @@ impl Drop for Reference {
     }
 }
 
+impl Daemon {
+    /// The incarnation its version readers' references name, once it read a version: what an
+    /// operator decommissions of a host lost for good with its disk (`DecommissionHost`), which no
+    /// start of the host can retire any more, its journal gone with the disk ([`Readers`]).
+    pub fn reader_incarnation(&self) -> Option<u64> {
+        self.versions.incarnation()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
