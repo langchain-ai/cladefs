@@ -1106,7 +1106,7 @@ mod full_ops {
         keys: Parents<'_>,
         checkpoint: CheckpointHint<'_>,
         live_token: Option<(&std::sync::atomic::AtomicBool, &std::sync::atomic::AtomicU64)>,
-        mut deleted: Option<tokio::sync::watch::Receiver<bool>>,
+        deleted: Option<tokio::sync::watch::Receiver<bool>>,
     ) -> Result<head::Held, Error> {
         // Being made, unless the rule `forks_pending` is off, as [`fork_version_keyed_with`] has it.
         let made_as_asked = !rules().forks_pending || head.forking() == Some(version);
@@ -1115,6 +1115,64 @@ mod full_ops {
                 "cell {child}: a local fork's head is created being made, claimed"
             )));
         }
+        let forking = (child, version, origin);
+        let waiting = (deleted, None);
+        claimed(bucket, forking, (head, None), keys, checkpoint, live_token, waiting).await
+    }
+
+    /// cladefs: how many times an opening resuming a fork ([`resume_claimed`]) tries its protocol
+    /// while its parent's take is mid-way before it says so ([`Error::Raced`]), each try's trusted
+    /// read of the parent waiting a while of its own: an opening is its caller's to try again,
+    /// never held up for as long as a parent whose taker died before its first state stays so,
+    /// which only its next take ends (hotbed review 1302).
+    const RESUMING_RACED: u32 = 3;
+
+    /// cladefs: a local fork's protocol ([`fork_claimed`]) resumed by an opening of its child,
+    /// which found its head being made ([`Made::Forking`]) as `read` holds it, claimed by a maker
+    /// whose memory is gone with its process (board 17659): a crash, or a drain that timed out on
+    /// its making. Everything the protocol goes on from is the head's (its origin, version, owner,
+    /// claim and keys) and the version's, which the parent's head names, its keys `keys`' (the
+    /// host's KMS: the maker's ring went with it), so that its child's opening finishes it as its
+    /// maker would have, from what the last try made, and takes the cell after, its local log on
+    /// top: the claim it keeps through the make is the dead maker's, which the opening's take then
+    /// takes over. Refused as the protocol refuses: its version dropped, its cell deleted or
+    /// shredded, or another tenant's not shared, which the caller gives the child up for
+    /// ([`give_up_fork`]); and [`Error::Raced`] after [`RESUMING_RACED`] tries, its parent's take
+    /// mid-way, which is the opening's to try again.
+    pub async fn resume_claimed(
+        bucket: &impl Bucket,
+        child: CellId,
+        read: Read,
+        keys: Parents<'_>,
+    ) -> Result<head::Held, Error> {
+        let head = read.head()?.ok_or(Error::NoCell)?;
+        let Made::Forking { origin, version } = head.made else {
+            return Err(Error::Corrupt(format!("cell {child}: resumed, its head not being made")));
+        };
+        if head.deleted() || head.epoch == 0 {
+            return Err(Error::Corrupt(format!(
+                "cell {child}: resumed, its head not a local fork's, claimed and live"
+            )));
+        }
+        let (forking, checkpoint) = ((child, version, origin), CheckpointHint::Ensure);
+        let waiting = (None, Some(RESUMING_RACED));
+        claimed(bucket, forking, (head, Some(read)), keys, checkpoint, None, waiting).await
+    }
+
+    /// cladefs: [`fork_claimed_with_token`]'s protocol of `head`, the child's head as its maker
+    /// planned it, claimed, from `found`, a read of it, if one was made ([`resume_claimed`]), the
+    /// child's head created otherwise: tried again while its parent's take is mid-way, up to
+    /// `patience` tries if given, unless `deleted` says its child's deletion waits for it, and the
+    /// head it leaves checked to be of that claim still.
+    async fn claimed(
+        bucket: &impl Bucket,
+        (child, version, origin): (CellId, u64, Origin),
+        (head, mut found): (Head, Option<Read>),
+        keys: Parents<'_>,
+        checkpoint: CheckpointHint<'_>,
+        live_token: Option<(&std::sync::atomic::AtomicBool, &std::sync::atomic::AtomicU64)>,
+        (mut deleted, patience): (Option<tokio::sync::watch::Receiver<bool>>, Option<u32>),
+    ) -> Result<head::Held, Error> {
         let claim = (head.epoch, head.holder);
         // Told made, its child is given up only for its version refused (dropped, its cell deleted
         // or shredded, another tenant's not shared): never for a check its parent's take, mid-way,
@@ -1127,12 +1185,17 @@ mod full_ops {
         let mut raced = 0u32;
         let left = loop {
             let forking = (child, version, origin, head.clone());
-            let start = Start::Create;
+            // The read found, first; then, as each try after, a create, which finds the head there,
+            // its own, as the last try left it.
+            let start = found.take().map_or(Start::Create, Start::Found);
             let trying =
                 fork_version_from(bucket, forking, None, keys, checkpoint, start, live_token);
             match trying.await {
                 Err(Error::Raced) => {
                     raced = raced.saturating_add(1);
+                    if patience.is_some_and(|most| raced >= most) {
+                        return Err(Error::Raced);
+                    }
                     if raced.is_power_of_two() {
                         log::warn!(
                             "cladefs: forking version {version:x} to cell {child}: its parent \
@@ -1389,6 +1452,14 @@ mod full_ops {
         let mut left = left;
         if making {
             failpoint!("version::recorded");
+            // cladefs: BUGGIFY (board 17659): the rest of the fork long after its child's head
+            // landed being made, as its parent's take mid-way holds a local fork's (board 17464),
+            // so that its host's death, or a drain that times out on it, lands with its child's
+            // head being made: the child's next opening, on its host's next daemon, finishes it.
+            #[cfg(feature = "full")]
+            if crate::buggify!(0.3) {
+                crate::buggify::hold(FORK_HOLD).await;
+            }
             if refers && !refers_first {
                 referred = Some(refer(bucket, origin, child, owner).await?);
                 failpoint!("version::referred");
@@ -1629,8 +1700,8 @@ pub use full_ops::{
     decommission, delete_unpromoted, ephemeral_buckets, ephemeral_hosts, ephemeral_references,
     fork_claimed, fork_claimed_with_token, fork_ephemeral, fork_ephemeral_with, fork_version,
     fork_version_keyed, fork_version_keyed_with, has_ephemeral_reference, place_token,
-    promote_ephemeral, raise_token, refer_ephemeral, referenced_at, transfer_promotion,
-    unrefer_ephemeral, unrefer_ephemeral_tracked, withdraw_ephemeral_reference,
+    promote_ephemeral, raise_token, refer_ephemeral, referenced_at, resume_claimed,
+    transfer_promotion, unrefer_ephemeral, unrefer_ephemeral_tracked, withdraw_ephemeral_reference,
 };
 
 /// Gives up on `child`, a fork being made of a version that was deleted ([`Made::Forking`]), so

@@ -67,3 +67,5 @@
 20261216208452 board 18044: a quiet collector left an unanswered reader index awaiting its daemon scan
 20261216001303 board 17902: a hand-over's target whose boots kept failing on disk faults outlasted the 20 s the test's answering gave a call: host 2's hand-over to host 3 refused ENOTCONN while host 3's boots failed
 20261216001179 board 17902: the journal oracle listed a host whose only boot had failed, before it had made its journal's directory
+10      board 17659: a local fork's host started again with its making held after the child's head landed (BUGGIFY): the child, told made, its head being made and its version named, refused by every opening (ENOENT), stranded (versions_cut_dropped_and_forked_keep_what_they_hold)
+22      board 17659: the same, in versions_forked_among_frees_keep_what_they_hold

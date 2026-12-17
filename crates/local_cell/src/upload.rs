@@ -4666,9 +4666,12 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         // Run conditional-write probing concurrently with read-only head validation and
         // checkpoint/segment recovery so `defer_warm` daemons hide the probe RTTs completely
         // behind `take`'s read path while still guaranteeing `probed` completes before any
-        // conditional write (`head::take`).
+        // conditional write (`head::take`, and a local fork's making resumed).
+        let probed = probe.take().unwrap_or_else(|| futures::future::ok(()).boxed()).shared();
+        let probed_first = probed.clone();
         let read_and_recover = async {
-            let read = first_read(&**bucket, cell, initial_head).await?;
+            let resuming = (placement, holder, kms, probed_first.clone());
+            let read = resumed_read(&**bucket, cell, initial_head, resuming).await?;
             // A cell with no head is none: its maker makes it before its cell first opens.
             let Some(found) = read.head()? else {
                 return Err(Failure::from(bucket_cell::Error::NoCell));
@@ -4758,14 +4761,8 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             };
             Ok((read, before, _pre_ring))
         };
-        let probe_fut = async {
-            if let Some(p) = probe.take() {
-                p.await?;
-            }
-            Ok::<(), Failure>(())
-        };
         let ((read, before, _pre_ring), ()) =
-            cancel.run(futures::future::try_join(read_and_recover, probe_fut)).await?;
+            cancel.run(futures::future::try_join(read_and_recover, probed)).await?;
         // cladefs: its head taken by this placement, in one conditional write that gives the cell
         // what it lacks (TASK-515): a new cell's KEK from the host's pool, wrapped by its tenant's
         // ahead (every cell is encrypted, TASK-411.28), its DEK, and the kind of the cell, unless
@@ -6074,10 +6071,10 @@ async fn unchanged_since<B: bucket_cell::Bucket>(
     Ok(again.is_some_and(|again| Some(&again.meta.version) == read.version()))
 }
 
-/// What an opening of the cell of `cell` reads first (TASK-165.11, board 6020): its head, which
-/// the taking goes on from and its recovery starts from. A fork of a version whose restore never
-/// finished (still `Forking`, not deleted) is refused as no cell ([`bucket_cell::Error::NoCell`]):
-/// its caller retries with a fresh child ID instead of resuming in place.
+/// What a read-only opening of the cell of `cell` reads first (TASK-165.11, board 6020): its head,
+/// which its recovery starts from. A fork whose making never finished (still `Forking`, not
+/// deleted) is refused as no cell ([`bucket_cell::Error::NoCell`]), as nothing read-only finishes
+/// it: a writer's opening does ([`resumed_read`]).
 async fn first_read<B: bucket_cell::Bucket>(
     bucket: &B,
     cell: CellId,
@@ -6091,6 +6088,93 @@ async fn first_read<B: bucket_cell::Bucket>(
         return Err(bucket_cell::Error::NoCell.into());
     }
     Ok(read)
+}
+
+/// cladefs: the head of `cell`, a writer's opening's, as `initial_head` holds it or a read now
+/// finds it, with a local fork's making finished first if its host's last daemon left it under
+/// way (board 17659): its child's head being made ([`Made::Forking`](bucket_cell::record::Made)),
+/// claimed by a maker gone with its process (a crash, or a drain that timed out on the making),
+/// which no [`crate::takings::Unborn`] of this daemon's is the making of, as none is: an opening
+/// of a cell left unborn here adopts it before this ([`Shared::start`]). Its directory holds its
+/// commits, synced before its head was created, and its head everything its protocol goes on
+/// from: finished from there ([`lifecycle::resume_claimed`]), once its bucket's conditional
+/// writes are probed (`probed`), under the keys `kms` gives, so that the opening takes the cell
+/// made, its log on top, as it takes any its last opening here left made.
+///
+/// Only by the opening of the making's own placement, whose token the head carries: its host's,
+/// as no other placement has its token. A maker folds a later placement on its host into the
+/// head's publication ([`crate::takings::Takings::place_sync_step`], review 862 finding 5060), so
+/// the head says nothing of it: an opening of another placement, an earlier one's straggler among
+/// them, finishing the fork would publish it under a placement fenced since (hotbed review 1302).
+/// Of a later placement than the head's, the fork is left being made (refused as no cell); of an
+/// earlier, refused stale. A head being made unclaimed (epoch 0) is a restore's of the bucket's
+/// path, whose making its caller runs to the end, refused as no cell as before.
+///
+/// One whose version its protocol finds refused (dropped, its parent gone or shredded, another
+/// tenant's not shared) is given up as its maker would have ([`lifecycle::give_up_fork`], as
+/// `holder` of the placement `placement`), and refused deleted, unless another made it meanwhile:
+/// nothing of it stays being made for good, its head and reference kept for none.
+async fn resumed_read<B: bucket_cell::Bucket>(
+    bucket: &B,
+    cell: CellId,
+    initial_head: Option<head::Read>,
+    (placement, holder, kms, probed): (
+        u64,
+        u64,
+        &Arc<keys::CachingKms>,
+        impl std::future::Future<Output = Result<(), Failure>>,
+    ),
+) -> Result<head::Read, Failure> {
+    let read = match initial_head {
+        Some(read) => read,
+        None => head::read(bucket, cell).await?,
+    };
+    let Some(found) = read.head()? else { return Ok(read) };
+    let (Some(version), Some(origin)) = (found.forking(), found.origin()) else { return Ok(read) };
+    if found.deleted() || found.epoch == 0 {
+        return Ok(read);
+    }
+    let tokens = bucket_cell::rules().tokens;
+    if tokens && found.token > placement {
+        return Err(bucket_cell::Error::Stale.into());
+    }
+    if tokens && found.token != placement {
+        return Ok(read);
+    }
+    probed.await?;
+    log::info!("cladefs: cell {cell}: its fork of version {version:x} left being made, resumed");
+    let keys = keys::Parents::Kms(kms, None);
+    let refused = match lifecycle::resume_claimed(bucket, cell, read, keys).await {
+        // Read again, as an opening reads it first: what the protocol's last write left is no
+        // trusted read (doc-33, "Trusting a state"), which the take goes on from.
+        Ok(_) => return Ok(head::read(bucket, cell).await?),
+        // Refused for its version, for good.
+        Err(
+            refused @ (bucket_cell::Error::Deleted
+            | bucket_cell::Error::NoCell
+            | bucket_cell::Error::NotShared(_)),
+        ) => refused,
+        // A KMS's refusal is for good only of a parent shredded, as its head says (the protocol's
+        // `keys::shredded`); any other, its KMS out of reach, is the opening's to try again.
+        Err(refused @ bucket_cell::Error::Kms(_)) => {
+            let parent = head::get(bucket, origin.parent).await?;
+            if !parent.is_some_and(|parent| parent.shredded) {
+                return Err(refused.into());
+            }
+            refused
+        }
+        Err(err) => return Err(err.into()),
+    };
+    // Given up, as its maker gives a child up whose protocol failed: only while it is being made
+    // of that version still.
+    log::warn!("cladefs: cell {cell}: its fork of version {version:x} resumed: {refused}");
+    let giving_up = (holder, placement);
+    match lifecycle::give_up_fork(bucket, cell, found.owner, version, giving_up).await? {
+        true => Err(bucket_cell::Error::Deleted.into()),
+        // Made since by another (an opening of its own placement elsewhere, or its maker): as it
+        // now stands, which the take goes on from.
+        false => Ok(head::read(bucket, cell).await?),
+    }
 }
 
 /// cladefs: how an uploader's cell opened ([`Shared::start`], board 16305).
