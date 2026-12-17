@@ -56,7 +56,8 @@ for patch in \\
     0017-dax-flush-dirty-entries-before-layout-break-delete.patch \\
     0018-dax-downgrade-pmd-entry-on-pte-cow-write-fault.patch \\
     0019-dax-revert-cow-entry-on-fault-failure.patch \\
-    0020-dax-do-not-replace-existing-shared-entry-on-read-faults.patch; do
+    0020-dax-do-not-replace-existing-shared-entry-on-read-faults.patch \\
+    0021-mm-page-reporting-let-nr-page-orders-pause-reporting.patch; do
     patch -d "$src" -p1 -s < "$root/guest/linux/patches/$patch"
 done
 

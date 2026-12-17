@@ -70,6 +70,10 @@ mod test_ext4_loop_persists;
 #[cfg(any(feature = "host", target_os = "linux"))]
 use test_ext4_loop_persists::TestExt4LoopPersists;
 
+// cladefs: free page reporting paused until the host lets it report (board 18689).
+mod test_free_page_reporting;
+use test_free_page_reporting::TestFreePageReporting;
+
 pub enum TestOutcome {
     Pass,
     Fail(String),
@@ -409,6 +413,11 @@ pub fn test_cases() -> Vec<TestCase> {
         ),
         #[cfg(any(feature = "host", target_os = "linux"))]
         TestCase::new("ext4-loop-persists", &[Tag::Nightly], Box::new(TestExt4LoopPersists)),
+        TestCase::new(
+            "free-page-reporting-paused",
+            &[Tag::E2e, Tag::Nightly],
+            Box::new(TestFreePageReporting),
+        ),
     ]
 }
 
@@ -688,6 +697,7 @@ mod tests {
                 ("pgbench-ext4-loop-unsafe", looped),
                 ("live-migration-ephemeral-multi-hop", LINUX_ONLY_TAP),
                 ("ext4-loop-persists", looped),
+                ("free-page-reporting-paused", "Firecracker's balloon metrics"),
             ]
         );
     }

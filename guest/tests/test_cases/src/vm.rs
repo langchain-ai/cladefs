@@ -434,6 +434,12 @@ impl Vm {
         });
     }
 
+    /// Has Firecracker write its metrics to `path`, a line each time a `FlushMetrics` action asks
+    /// and every minute, each line what changed since the line before.
+    pub fn metrics(&mut self, path: &Path) {
+        self.config["metrics"] = serde_json::json!({ "metrics_path": path });
+    }
+
     /// Has the root filesystem's disk read-only: as VMs restored from one snapshot share it.
     pub fn read_only_root(&mut self) {
         self.read_only_root = true;

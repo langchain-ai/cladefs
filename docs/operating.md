@@ -1114,7 +1114,22 @@ When `[cas].enabled = true`, `cladefsd` serves `cladefs.cas.v1` under its own bu
   until reclaimed, including clean private pages retained across flushes.
   Size each VM's cgroup for guest RAM + private pages together, leave `memory.swap.max` non-zero
   (e.g. `max`) so `cladefsd`'s memory governor can proactively swap cold anonymous RAM into zram
-  under pressure, and enable Firecracker's virtio-balloon `free_page_reporting`.
+  under pressure.
+- **Free page reporting: not always on.** With Firecracker's virtio-balloon
+  `free_page_reporting`, the guest reports the memory it frees about 2 s later and Firecracker
+  discards it, so the guest's next touch of each page faults on the host (about 22 µs, against
+  about 2 µs for a fault the guest takes alone). A guest that frees and reuses memory, such as
+  one running builds, pays that on every reuse: one deployment measured 38–40 s, against 4–7 s
+  with reporting off, to touch 6 GiB on a 16 GiB guest. It is untested in cladefs (no
+  measurement in `profiles/`, board 18689), and a DAX guest keeps file data out of its page cache,
+  so what it could give back is mostly memory its workload allocates and frees. Leave reporting
+  off, or keep it paused while the VM works: cladefs's guest kernel (its patch 0021) pauses it
+  when booted with `page_reporting.page_reporting_order=11`, and writing `9` to
+  `/sys/module/page_reporting/parameters/page_reporting_order` in the guest when the VM goes
+  idle reports its free 2 MiB blocks at once (`11` again before work resumes). A kernel without
+  the patch refuses `11` and keeps reporting on. machined's `balloon` still turns reporting on
+  for good. Never use `free_page_hinting`: a hinting round can lose a guest's write (Firecracker's
+  `docs/ballooning.md`).
 - **Linux disk windows.** The memory backend uses `[memory].disk_private_bytes` for reclaim.
   The extent device's `dax_private_max_bytes` field does not set this target.
 - **Apple Silicon disk windows.** libmachine uses the extent device's own `dax_window_size`
