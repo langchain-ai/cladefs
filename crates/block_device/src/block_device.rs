@@ -771,6 +771,23 @@ impl BlockDevice {
         block_on(self.close_finish_async(&mut inner))
     }
 
+    /// Async variant of [`BlockDevice::close`]. Refuses mapped devices because
+    /// synchronous [`Window::map`] callbacks cannot run inside an async executor (review 514 #3282).
+    #[cfg(madsim)]
+    pub async fn close_async(&self) -> Result<(), Error> {
+        ensure!(
+            self.window.is_none(),
+            "async block_device operations do not support synchronous mapped windows"
+        );
+        if self.read_only {
+            return Ok(());
+        }
+        let mut inner = self.lock_async().await?;
+        self.close_preflight(&inner)?;
+        self.close_free_staged_async(&mut inner).await?;
+        self.close_finish_async(&mut inner).await
+    }
+
     fn close_preflight(&self, inner: &Inner) -> Result<(), Error> {
         // Refuse closing while fetched pointers or unlocked `runs_async` snapshots remain live so
         // we never free extents or close the device behind active readers (review 306 finding 1785,
@@ -1706,6 +1723,14 @@ impl BlockDevice {
         ensure!(!self.read_only, "block device is read-only");
         let mut inner = self.lock()?;
         block_on(inner.pages.resize(&**self.device, size))
+    }
+
+    /// Async variant of [`BlockDevice::resize`].
+    #[cfg(madsim)]
+    pub async fn resize_async(&self, size: u64) -> Result<(), Error> {
+        ensure!(!self.read_only, "block device is read-only");
+        let mut inner = self.lock_async().await?;
+        inner.pages.resize(&**self.device, size).await
     }
 
     /// The contents' bytes, as written.

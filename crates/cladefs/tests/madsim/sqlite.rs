@@ -6,6 +6,7 @@
 
 use super::device::MadsimGuestDevice;
 use super::{CreateCellRequest, Ended, connect, guest, hosts, manager, restart_host, world};
+use block_device::BlockDevice;
 use cladefs::cladefsd::control::proto::CellKind;
 use cladefs::cladefsd::guest::Guest;
 use cladefs::{CellId, Commit};
@@ -48,14 +49,24 @@ fn check(db: &Connection) -> rusqlite::Result<()> {
 async fn read_snapshot(cell: CellId) {
     let g = Arc::new(guest().await);
     g.open_sqlite_cell_read_only(cell).await.unwrap();
-    run(device(&g, cell, true), Options::default(), |db| {
+    let bytes = run(device(&g, cell, true), Options::default(), |db| {
         check(db)?;
         let error = db.execute("DELETE FROM items", []).unwrap_err();
         assert_eq!(error.sqlite_error_code(), Some(rusqlite::ErrorCode::ReadOnly));
-        Ok(())
+        db.query_row(
+            "SELECT page_count * page_size FROM pragma_page_count, pragma_page_size",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
     })
     .await
     .unwrap();
+    // SQLite can ignore trailing pages. Check the uploaded length independently of its header.
+    let blocks = BlockDevice::open_read_only_async(device(&g, cell, true), Options::default())
+        .await
+        .unwrap();
+    assert_eq!(blocks.size().unwrap(), u64::try_from(bytes).unwrap());
+    drop(blocks);
     Arc::into_inner(g).unwrap().close();
 }
 
@@ -63,6 +74,8 @@ async fn write(cell: CellId) {
     let g = Arc::new(guest().await);
     g.open_sqlite_cell(cell).await.unwrap();
     run(device(&g, cell, false), Options::default(), |db| {
+        // Force xTruncate on the main database through the coroutine before reopening it.
+        db.execute_batch("PRAGMA auto_vacuum = FULL;")?;
         db.execute_batch("BEGIN; CREATE TABLE items(id INTEGER PRIMARY KEY, value, payload);")?;
         for id in 1..=32 {
             db.execute(
@@ -71,6 +84,11 @@ async fn write(cell: CellId) {
             )?;
         }
         db.execute_batch("COMMIT; BEGIN; DELETE FROM items; ROLLBACK;")?;
+        db.execute_batch("CREATE TABLE scratch AS SELECT * FROM items;")?;
+        let pages = || db.query_row("PRAGMA page_count", [], |row| row.get::<_, i64>(0));
+        let before = pages()?;
+        db.execute_batch("DROP TABLE scratch;")?;
+        assert!(pages()? < before);
         check(db)
     })
     .await
