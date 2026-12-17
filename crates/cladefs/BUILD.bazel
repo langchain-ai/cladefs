@@ -260,6 +260,8 @@ _INTEGRATION_TESTS = {
     "cas": {"linux": True, "common": True, "bins": ["cladefsd"], "data": [":peer_tls_testdata"], "isolated": True, "timeout": "long"},
     "cells": {"linux": True, "common": True, "bins": ["cladefsctl", "cladefsd"], "data": [], "isolated": True},
     "cladefsctl": {"linux": False, "common": True, "bins": ["cladefsctl", "cladefsd"], "data": [], "isolated": True},
+    # board 17698: a cold restart's anonymous memory against `[memory] bytes`, sampled from /proc.
+    "cold_restart_memory": {"linux": True, "common": False, "bins": ["cladefsd"], "data": [], "timeout": "long"},
     # exclusive, one test at a time: its wall-clock budget test
     # (cells_are_made_within_their_budget_on_a_spaced_bucket) runs with nothing beside it, no other
     # target nor another of its own tests (the isolated runner's 4 workers otherwise; board 16444).

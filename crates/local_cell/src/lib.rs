@@ -231,7 +231,8 @@ pub use framed::{
     Aligned, Located, MAX_FRAMED_BYTES, Packed, Unpacked, read_object, read_whole, unpacks,
 };
 pub use framing::{
-    buffers_bytes as framing_buffers_bytes, evict_buffers_to as evict_framing_buffers_to,
+    buffers_bytes as framing_buffers_bytes, buffers_in_use_bytes as framing_buffers_in_use_bytes,
+    evict_buffers_to as evict_framing_buffers_to,
 };
 #[cfg(not(madsim))]
 pub use host::create_host_with;

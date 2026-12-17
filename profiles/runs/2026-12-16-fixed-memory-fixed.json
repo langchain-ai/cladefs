@@ -1,0 +1,95 @@
+{
+  "schema_version": 2,
+  "id": "2026-12-16-fixed-memory-fixed",
+  "recorded_at": "2026-12-16T12:45:00Z",
+  "kind": "e2e",
+  "title": "A daemon given 64 MiB, 4 cells writing and reading back under a refusing bucket, killed and started again: governed by its fixed budget",
+  "tags": [
+    "memory",
+    "governor",
+    "fixed-budget",
+    "cold-restart"
+  ],
+  "source": {
+    "commit": "44baabbb0121b60f67a055d6fa6056e733fd5cf8",
+    "branch": "t3/cold-restart-memory-budget",
+    "dirty": true,
+    "board_task": 17698,
+    "baseline_id": "2026-12-16-fixed-memory-bug-back"
+  },
+  "environment": {
+    "host": "vultr-ord-b92f",
+    "arch": "x86_64",
+    "os": "Linux",
+    "kernel": "hotbed workspace VM",
+    "cpu_model": "AMD EPYC",
+    "cpus": 48,
+    "filesystem": "hotbed workspace /tmp (ext4 on /dev/vext0)",
+    "isolated_bench": false,
+    "build_config": "Bazel fastbuild"
+  },
+  "command": "bash .hb-r2-17698.sh (hotbed command board-17698-vmep): bazel test //crates/cladefs:cold_restart_memory_test --test_output=streamed --test_arg=--nocapture --cache_test_results=no",
+  "cases": [
+    {
+      "suite": "cold-restart-memory",
+      "name": "writing",
+      "parameters": {
+        "memory_mib": 64,
+        "cells": 4,
+        "per_cell_mib": 40,
+        "bucket": "refuses writes, then latency-ms=100"
+      },
+      "metrics": [
+        {
+          "name": "resident_peak",
+          "value": 167,
+          "unit": "MiB",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "caches_peak",
+          "value": 69,
+          "unit": "MiB",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "uploads_peak",
+          "value": 32,
+          "unit": "MiB",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "cold-restart-memory",
+      "name": "starting-again",
+      "parameters": {
+        "memory_mib": 64,
+        "cells": 4,
+        "per_cell_mib": 40,
+        "bucket": "refuses writes, then latency-ms=100"
+      },
+      "metrics": [
+        {
+          "name": "resident_peak",
+          "value": 105,
+          "unit": "MiB",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "caches_peak",
+          "value": 0,
+          "unit": "MiB",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "uploads_peak",
+          "value": 40,
+          "unit": "MiB",
+          "direction": "lower_is_better"
+        }
+      ]
+    }
+  ],
+  "notes": "Peaks: resident is RssAnon+RssShmem sampled every 5 ms from /proc; caches (slabs, pages, held parts, framing pool, recent, tails, decoded, versions, CAS) from the daemon's stats `memory:` line every 50 ms; uploads from its `uploads: max-held`. All three sides ran in one hotbed command on one node. FixedBudget: caches 64 MiB, uploads 64 MiB, dirty 12 MiB."
+}

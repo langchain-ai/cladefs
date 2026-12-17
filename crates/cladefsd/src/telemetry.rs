@@ -65,6 +65,7 @@ pub(super) fn watch_stats(daemon: Weak<Daemon>, bucket: Weak<RoutedBucket>) {
                     crate::peers::line_on(&daemon).unwrap_or_else(|| "peers: none".to_owned()),
                     crate::cas::on(&daemon)
                         .map_or_else(|| "cas: none".to_owned(), |cas| cas.line()),
+                    memory_line(&daemon),
                     crate::process::line_on(&daemon),
                 ];
                 // cladefs: the process's line, its CPU time changing each poll, every
@@ -114,6 +115,12 @@ fn buckets_line(bucket: &RoutedBucket) -> String {
 fn uploads_line(daemon: &Daemon) -> String {
     let memory = cladefs_core::bucket::upload_memory_on(&daemon.host);
     format!("uploads: held={} max-held={} budget={}", memory.held, memory.max_held, memory.budget)
+}
+
+/// cladefs: what each of `daemon`'s holders of memory holds now, in bytes, as a line of
+/// `NAME=BYTES` after `memory:` (`crate::memory::Held`, board 17698).
+fn memory_line(daemon: &Daemon) -> String {
+    format!("memory: {}", crate::memory::Held::on(daemon))
 }
 
 /// cladefs: what `daemon`'s part cache keeps, in bytes, and the most it may (TASK-406.1); and the

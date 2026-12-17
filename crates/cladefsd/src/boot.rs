@@ -215,12 +215,27 @@ pub(super) async fn boot_embedded_with_vars(
         // Once initialized, keep the first registration.
         let _ = daemon.disk_private_bytes.set(disk_private.bytes());
     }
-    let (memory, governed) = if let Some(memory) = config.memory.bytes {
+    // cladefs: a daemon given its memory governed within it as within a constant allowance, its
+    // work's bounds scaled to it ([`crate::governor::FixedBudget`], board 17698).
+    let fixed = config.memory.bytes.map(|memory| {
+        crate::governor::FixedBudget::of(
+            memory.bytes(),
+            config.bucket.upload_memory.map(cladefs_config::ByteSize::bytes),
+        )
+    });
+    let (memory, governed) = if let Some(budget) = fixed {
         cladefs_core::pages::configure_on(
             &daemon.host,
-            cladefs_core::pages::Config::with_memory(memory.bytes()),
+            cladefs_core::pages::Config::with_memory(budget.caches),
         )?;
-        (memory.bytes(), false)
+        daemon.host.local().configure_pages(budget.pages());
+        log::info!(
+            "cladefsd: memory fixed: {} MiB of caches, uploads within {} MiB, {} MiB dirty",
+            budget.caches >> 20,
+            budget.uploads >> 20,
+            budget.dirty >> 20,
+        );
+        (budget.caches, false)
     } else {
         anyhow::ensure!(!cfg!(madsim), "a simulated host is given its memory");
         let memory = crate::governor::memory_bytes().map_err(anyhow::Error::msg)?;
@@ -233,6 +248,8 @@ pub(super) async fn boot_embedded_with_vars(
     if let Some(upload_mem) = config.bucket.upload_memory {
         cladefs_core::bucket::set_upload_memory_on(&daemon.host, upload_mem.bytes())
             .map_err(anyhow::Error::msg)?;
+    } else if let Some(budget) = fixed {
+        cladefs_core::bucket::set_default_upload_memory_on(&daemon.host, budget.uploads);
     } else {
         // Clamp physical host RAM to cgroup v2 `memory.max` when governed so non-evictable upload
         // buffers stay proportional to the container/slice limit (board 17253).
@@ -592,9 +609,14 @@ pub(super) async fn boot_embedded_with_vars(
         anyhow::bail!("[daemon].drain_mode = \"wal\" requires at least one open durable volume");
     }
 
-    if governed {
-        let gov_cfg = crate::governor::MemoryGovernorConfig::from_toml(&config.memory);
-        crate::governor::start_on(daemon, gov_cfg).map_err(anyhow::Error::msg)?;
+    match fixed {
+        Some(budget) => {
+            crate::governor::start_fixed_on(daemon, budget).map_err(anyhow::Error::msg)?;
+        }
+        None => {
+            let gov_cfg = crate::governor::MemoryGovernorConfig::from_toml(&config.memory);
+            crate::governor::start_on(daemon, gov_cfg).map_err(anyhow::Error::msg)?;
+        }
     }
 
     // Record this host's peer site before preparing peers, CAS, or events (even on standalone

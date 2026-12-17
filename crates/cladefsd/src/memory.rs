@@ -105,16 +105,23 @@ impl Registry {
     }
 
     /// Limits every tenant's memory together to the least of the control API's limit and the
-    /// governor's allowance.
-    fn apply_total(&self, host: &cladefs_core::Host, governed: u64) {
+    /// governor's allowance, which is the host's memory if `hosts`.
+    fn apply_total(&self, host: &cladefs_core::Host, governed: u64, hosts: bool) {
         let cap = self.total.unwrap_or(u64::MAX).min(governed);
         host.slabs().set_total_cap((cap != u64::MAX).then_some(cap));
-        // cladefs: whose the cap is: the governor's, the host's memory, which page-ins finding no
-        // page wait out, or the control API's, which they fail past (board 5662).
+        // cladefs: whose the cap is: the governor's of the host's memory, which page-ins finding no
+        // page wait out, as the host's memory comes back; or the control API's, or a fixed
+        // budget's, which never grows, which they fail past (board 5662, board 17698).
         host.cache().set_total_is_the_hosts(
-            governed != u64::MAX && governed <= self.total.unwrap_or(u64::MAX),
+            hosts && governed != u64::MAX && governed <= self.total.unwrap_or(u64::MAX),
         );
     }
+}
+
+/// cladefs: whether `daemon`'s governor allows its memory the host's, which comes back, rather than
+/// a fixed budget's, which never grows (`crate::governor::FixedBudget`, board 17698).
+fn hosts_memory(daemon: &Daemon) -> bool {
+    crate::governor::fixed_on(daemon).is_none()
 }
 
 /// The tenant of the ID `id` on `daemon`, whose cells are in `dirs` (canonical, sorted), alive,
@@ -170,7 +177,8 @@ pub(super) fn set_limit_on(
     let Some(id) = tenant else {
         let mut registry = daemon.memory.registry.lock().unwrap();
         registry.total = bytes;
-        registry.apply_total(&daemon.host, daemon.memory.governed.load(Ordering::Relaxed));
+        let governed = daemon.memory.governed.load(Ordering::Relaxed);
+        registry.apply_total(&daemon.host, governed, hosts_memory(daemon));
         return Ok(());
     };
     crate::grants::check_tenant(id)?;
@@ -221,17 +229,100 @@ pub fn held_parts() -> &'static Arc<local_cell::HeldParts> {
     &Daemon::process().memory.held_parts
 }
 
-/// cladefs: the memory `daemon`'s governor governs ([`govern_on`]), in bytes.
+/// cladefs: what each of a daemon's holders of memory holds now, in bytes (board 17698): its caches,
+/// which the governor holds within its allowance ([`Held::caches`]), and its work, which each holds
+/// within a bound of its own. One list, which the governor counts and the stats line says
+/// (`super::telemetry`), so that no holder is one's and not the other's.
+pub(super) struct Held {
+    /// The extent cache's arenas.
+    pub slabs: u64,
+    /// The cells' page cache's pages, and of them those dirty.
+    pub pages: u64,
+    pub pages_dirty: u64,
+    /// The parts held for framings ([`held_parts_on`]).
+    pub held_parts: u64,
+    /// The framings' buffers, those of framings under way and those kept for the next.
+    pub framing_in_use: u64,
+    pub framing_kept: u64,
+    /// The fetchers' recent parts and objects' tails.
+    pub recent: u64,
+    pub tails: u64,
+    /// The decoded maps kept, the versions' and the CAS's memory.
+    pub decoded_kept: u64,
+    pub versions: u64,
+    pub cas: u64,
+    /// The uploads' objects, the tenants' bytes in flight and the cells' maps of their extents.
+    pub uploads: u64,
+    pub in_flight: u64,
+    pub extents: u64,
+}
+
+impl Held {
+    /// What `daemon`'s holders hold now.
+    pub(super) fn on(daemon: &Daemon) -> Self {
+        let pages = daemon.host.local().pages().usage();
+        let fetch = cladefs_core::bucket::memory_on(&daemon.host);
+        Self {
+            slabs: daemon.host.slabs().arenas_bytes(),
+            pages: pages.held,
+            pages_dirty: pages.dirty,
+            held_parts: held_parts_on(daemon).bytes(),
+            framing_in_use: local_cell::framing_buffers_in_use_bytes(),
+            framing_kept: local_cell::framing_buffers_bytes(),
+            recent: fetch.recent_bytes(),
+            tails: fetch.tails_bytes(),
+            decoded_kept: cladefs_core::host_cell::decoded_kept_bytes_on(&daemon.host),
+            versions: daemon.versions.bytes(daemon),
+            cas: crate::cas::on(daemon).map_or(0, |cas| cas.memory_bytes()),
+            uploads: cladefs_core::bucket::upload_memory_on(&daemon.host).held,
+            in_flight: in_flight_held_on(daemon),
+            extents: crate::process::extents_held_on(daemon),
+        }
+    }
+
+    /// What its caches hold: what the governor governs, trimming each to what it allows
+    /// ([`trim_derived_caches`]).
+    pub(super) fn caches(&self) -> u64 {
+        self.slabs
+            + self.pages
+            + self.held_parts
+            + self.framing_kept
+            + self.recent
+            + self.tails
+            + self.decoded_kept
+            + self.versions
+            + self.cas
+    }
+}
+
+impl std::fmt::Display for Held {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "slabs={} pages={} pages-dirty={} held-parts={} framing-in-use={} framing-kept={} \
+             recent={} tails={} decoded-kept={} versions={} cas={} uploads={} in-flight={} \
+             extents={}",
+            self.slabs,
+            self.pages,
+            self.pages_dirty,
+            self.held_parts,
+            self.framing_in_use,
+            self.framing_kept,
+            self.recent,
+            self.tails,
+            self.decoded_kept,
+            self.versions,
+            self.cas,
+            self.uploads,
+            self.in_flight,
+            self.extents,
+        )
+    }
+}
+
+/// cladefs: the memory `daemon`'s governor governs ([`govern_on`]), in bytes: its caches'.
 pub(super) fn governed_bytes_on(daemon: &Daemon) -> u64 {
-    let fetch_mem = cladefs_core::bucket::memory_on(&daemon.host);
-    daemon.host.slabs().arenas_bytes()
-        + held_parts_on(daemon).bytes()
-        + fetch_mem.recent_bytes()
-        + fetch_mem.tails_bytes()
-        + daemon.host.local().pages().bytes()
-        + local_cell::framing_buffers_bytes()
-        + cladefs_core::host_cell::decoded_kept_bytes_on(&daemon.host)
-        + daemon.versions.bytes(daemon)
+    Held::on(daemon).caches()
 }
 
 /// cladefs: the memory the process's default daemon's governor governs.
@@ -367,7 +458,7 @@ fn record_idle_scan(
 fn apply_governed_cap(daemon: &Daemon, effective_cap: u64) {
     let registry = daemon.memory.registry.lock().unwrap();
     daemon.memory.governed.store(effective_cap, Ordering::Relaxed);
-    registry.apply_total(&daemon.host, effective_cap);
+    registry.apply_total(&daemon.host, effective_cap, hosts_memory(daemon));
 }
 
 /// cladefs: `daemon`'s governor's look at the host's memory under `mode`: always trims derived
@@ -418,7 +509,7 @@ pub(super) async fn govern_with_on(
 
     if matches!(mode, ReclaimMode::None) || daemon.host.slabs().arenas_bytes() <= allowance {
         let registry = daemon.memory.registry.lock().unwrap();
-        registry.apply_total(&daemon.host, allowance);
+        registry.apply_total(&daemon.host, allowance, hosts_memory(daemon));
         return;
     }
 
@@ -502,7 +593,7 @@ fn govern_with_sync_on_wait(
 
     if matches!(mode, ReclaimMode::None) || daemon.host.slabs().arenas_bytes() <= allowance {
         let registry = daemon.memory.registry.lock().unwrap();
-        registry.apply_total(&daemon.host, allowance);
+        registry.apply_total(&daemon.host, allowance, hosts_memory(daemon));
         return;
     }
 

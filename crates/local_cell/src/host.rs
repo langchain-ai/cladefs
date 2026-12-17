@@ -347,6 +347,20 @@ impl Host {
         self.bucket_threads.store(threads.clamp(1, 64), std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Bounds this host's page cache as `options` say (a daemon given its memory, board 17698):
+    /// made with them if it isn't yet, bounded anew if it is, as a host a daemon boots on again
+    /// has it ([`crate::pages::PageCache::bound`]).
+    pub fn configure_pages(&self, options: crate::pages::Options) {
+        let mut made = false;
+        let pages = self.pages.get_or_init(|| {
+            made = true;
+            crate::pages::PageCache::new(options)
+        });
+        if !made {
+            pages.bound(options);
+        }
+    }
+
     /// This host's shared cell page cache, created on first use.
     pub fn pages(&self) -> &Arc<crate::pages::PageCache> {
         self.pages.get_or_init(|| crate::pages::PageCache::new(crate::pages::Options::default()))

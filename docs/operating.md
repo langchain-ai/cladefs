@@ -308,8 +308,15 @@ Omit `[memory].bytes` in `cladefs.toml` to run the unified memory governor:
 
 ### Fixed mode and runtime tenant controls
 
-Setting `[memory].bytes` fixes the extent cache size ungoverned (useful for tests or dedicated
-sizing). In either mode:
+Setting `[memory].bytes` fixes the daemon's caches' memory (useful for tests or dedicated sizing):
+the governor holds the extent cache, the cells' page cache and every other cache it trims within
+it, as within an allowance that never changes, and its tenants' bytes in flight within a quarter of
+it (a 64 MiB payload at least). Past it, a page-in fails (`ENOMEM`) once nothing can be evicted, as
+past a control API limit: a fixed budget never grows, so nothing would come to wait for. The bounds
+of its work that a governed daemon takes from the host's memory are scaled to it
+(`cladefsd::governor::FixedBudget`, board 17698): its uploads to `[bucket].upload_memory`, by
+default `[memory].bytes` itself (64 MiB at least, 512 MiB at most), and its cells' dirty pages to a
+fifth of it (8 MiB at least). In either mode:
 
 - `SetMemoryLimit` / `SetMemoryWeight` bound and weight each tenant's arena and the total cache at
   runtime. Past a tenant's limit, the daemon evicts that tenant's least-recently-used clean pages;
@@ -318,8 +325,9 @@ sizing). In either mode:
 - `ShrinkMemory` evicts pages down to a target immediately.
 - Under cgroup v2, arena `memfd`s are shmem charged to the cgroup of the process that first faults
   each page — `cladefsd`. Give `cladefsd` its own cgroup whose `memory.max` accommodates the extent
-  cache plus its heap (`[bucket].upload_memory`, default 512 MiB, plus open-cell metadata and
-  connection buffers), and limit individual tenants through the control API rather than cgroups.
+  cache plus its heap (`cladefsd_process_anon_budget_bytes`: its uploads' memory, framings,
+  fetches, open-cell metadata and connection buffers), and limit individual tenants through the
+  control API rather than cgroups.
 
 ## The host's disk and JBOD pool
 

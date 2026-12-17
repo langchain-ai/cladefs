@@ -173,7 +173,9 @@ One the daemon killed that has not exited `KILLED_EXITING` after, as in uninterr
 
 **Governor**:
 What bounds the daemon's one memory budget, which every cache of its holds under; and, the disk
-governor, what bounds each host disk's: the open cells first, the part cache what they leave.
+governor, what bounds each host disk's: the open cells first, the part cache what they leave. A
+daemon given its memory (`[memory].bytes`) is governed as within an allowance that never changes,
+its work's bounds (uploads, dirty pages) scaled to it: its fixed budget (`FixedBudget`).
 
 **Host disk**:
 A filesystem the daemon keeps cell directories or the part cache on, one however many of its directories are
