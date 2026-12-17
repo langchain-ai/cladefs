@@ -10,7 +10,7 @@ test via Bazel (`./.github/actions/bazel` with `lld` on Linux and Apple ld on ma
 `deny`, `firecracker-lock`, and `firecracker-series` stay outside Bazel.
 
 On full runs, `push` (main), `workflow_dispatch` and `schedule` (nightly), every Linux part (full
-2-way workspace, unified clippy, sim, 200-seed madsim + rule searches, shuttle, scripts with
+workspace, unified clippy, sim, 200-seed madsim + rule searches, shuttle, scripts with
 Coccinelle, guest, go, firecracker, worker), full macOS suite (workspace + guest), object-stores,
 soak, and musl-release run in full.
 
@@ -50,20 +50,11 @@ import sys
 # lld every Bazel job's exec links take, which ./.github/actions/bazel installs (board 17457).
 TEST_RUNTIME_PACKAGES = "elfutils sqlite3"
 
-# Bazel package groups that disjointly partition `//crates/...` for full 2-way `workspace` runs
-# on full runs (`push: main`, `workflow_dispatch`, `schedule`).
-DAEMON_UNIT_CRATES = ("cladefsd", "libcladefs", "sqlite_cladefs", "sqlite_cladefs_ext", "virtio_extent")
-CLADEFS_UNIT_CRATES = ("cladefs",)
-UNIT_CORE_TARGETS = "//crates/... " + " ".join(
-    f"-//crates/{c}/..." for c in (*CLADEFS_UNIT_CRATES, *DAEMON_UNIT_CRATES)
-)
-UNIT_DAEMON_TARGETS = " ".join(f"//crates/{c}/..." for c in DAEMON_UNIT_CRATES)
-UNIT_CLADEFS_TARGETS = " ".join(f"//crates/{c}/..." for c in CLADEFS_UNIT_CRATES)
 # Board 17858: Bazel's exclusive tag serializes test actions but leaves the
 # measurement in the same VM after the whole suite and its disk traffic.
 LATENCY_TARGET = "//crates/cladefs:latency_budget_test"
-WORKSPACE_SHARD_1_TARGETS = UNIT_CORE_TARGETS
-WORKSPACE_SHARD_2_TARGETS = f"{UNIT_DAEMON_TARGETS} {UNIT_CLADEFS_TARGETS} -{LATENCY_TARGET}"
+# One Bazel invocation shares dependency builds and saves one workspace archive.
+SUITE_TARGETS = f"//crates/... -{LATENCY_TARGET}"
 
 # Files under crates/ that do not affect Bazel or Cargo builds (docs and hand-mutants only;
 # BUILD.bazel and *.bzl DO affect Bazel CI jobs).
@@ -209,19 +200,10 @@ def compute(event, files, *, firecracker_moved=False, macos_compile=False):
     if want("rust"):
         if full:
             linux.append(linux_entry(
-                "workspace (1/2)",
+                "workspace",
                 "workspace",
                 packages=TEST_RUNTIME_PACKAGES,
-                workspace_targets=WORKSPACE_SHARD_1_TARGETS,
-                cache_key="workspace",
-                free_disk=True,
-            ))
-            linux.append(linux_entry(
-                "workspace (2/2)",
-                "workspace",
-                packages=TEST_RUNTIME_PACKAGES,
-                workspace_targets=WORKSPACE_SHARD_2_TARGETS,
-                cache_key="workspace",
+                workspace_targets=SUITE_TARGETS,
                 free_disk=True,
             ))
         else:
@@ -232,7 +214,7 @@ def compute(event, files, *, firecracker_moved=False, macos_compile=False):
                 cache_key="unit",
                 free_disk=True,
                 skip_fuse=True,
-                unit_targets=f"//crates/... -{LATENCY_TARGET}",
+                unit_targets=SUITE_TARGETS,
             ))
         linux.append(linux_entry(
             "RPC latency",

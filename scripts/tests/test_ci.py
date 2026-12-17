@@ -204,8 +204,7 @@ class Ci(unittest.TestCase):
         self.assertEqual(linux_by_name["unit"]["unit_targets"], f"//crates/... -{latency}")
         self.assertEqual(linux_by_name["RPC latency"]["parts"], "unit")
         self.assertEqual(linux_by_name["RPC latency"]["unit_targets"], latency)
-        self.assertNotIn("workspace (1/2)", linux_by_name)
-        self.assertNotIn("workspace (2/2)", linux_by_name)
+        self.assertNotIn("workspace", [e["parts"] for e in rust_pr["linux"]])
         self.assertEqual(linux_by_name["clippy"]["parts"], "clippy")
         self.assertTrue(linux_by_name["clippy"]["use_bazel"])
         self.assertEqual(linux_by_name["clippy"]["clippy_part"], "all")
@@ -262,25 +261,26 @@ class Ci(unittest.TestCase):
         self.assertFalse(guest_by_name["scripts"]["skip_cocci"])
         self.assertEqual(guest_pr["macos"], [])
 
-        # Full push to main runs full 2-way Bazel workspace (with FUSE unit tests), unified clippy,
+        # Full push to main runs full Bazel workspace (with FUSE unit tests), unified clippy,
         # 200 madsim seeds + searches, sim, object-stores, soak, musl-release, auxiliary checks,
         # and full macOS; firecracker-series runs only when vendor/firecracker moved (or dispatch).
         main_push = CI_MATRIX.compute("push", [])
         main_by_name = {e["name"]: e for e in main_push["linux"]}
-        self.assertIn("workspace (1/2)", main_by_name)
-        self.assertIn("workspace (2/2)", main_by_name)
-        self.assertTrue(main_by_name["workspace (1/2)"]["use_bazel"])
-        self.assertFalse(main_by_name["workspace (1/2)"]["skip_fuse"])
+        self.assertEqual(
+            [(e["name"], e["workspace_targets"], e["cache_key"]) for e in main_push["linux"]
+             if e["parts"] == "workspace" or e["cache_key"] == "workspace"],
+            [("workspace", f"//crates/... -{latency}", "workspace"), ("RPC latency", latency, "latency")],
+        )
+        self.assertTrue(main_by_name["workspace"]["use_bazel"])
+        self.assertFalse(main_by_name["workspace"]["skip_fuse"])
         # Check before grouping by name, which would hide duplicate jobs.
         for matrix, part in [(rust_pr, "unit"), (main_push, "workspace")]:
             self.assertEqual(
                 [e["name"] for e in matrix["linux"] if e[f"{part}_targets"] == latency],
                 ["RPC latency"],
             )
-        self.assertIn("-//crates/cladefs/...", main_by_name["workspace (1/2)"]["workspace_targets"].split())
         self.assertEqual(main_by_name["RPC latency"]["parts"], "workspace")
         self.assertEqual(main_by_name["RPC latency"]["workspace_targets"], latency)
-        self.assertIn(f"-{latency}", main_by_name["workspace (2/2)"]["workspace_targets"].split())
         self.assertIn("clippy", main_by_name)
         self.assertEqual(main_by_name["clippy"]["clippy_part"], "all")
         self.assertIn("fuzz", main_by_name)
@@ -292,7 +292,7 @@ class Ci(unittest.TestCase):
         self.assertTrue(main_by_name["firecracker"]["submodules"])
         self.assertFalse(main_by_name["scripts"]["submodules"])
         self.assertTrue(main_by_name["firecracker"]["use_bazel"])
-        self.assertFalse(main_by_name["workspace (1/2)"]["submodules"])
+        self.assertFalse(main_by_name["workspace"]["submodules"])
         self.assertTrue(main_push["run_soak"])
         self.assertTrue(main_push["run_object_stores"])
         self.assertTrue(main_push["run_musl_release"])

@@ -20,7 +20,7 @@
 #   `scripts` (only unkernel, no rustup, no redundant firecracker-lock, Coccinelle only when
 #   guest/cocci changed), plus path-filtered `guest`/`go`/`firecracker`/`worker`. macOS is skipped
 #   on PRs.
-# - Heavy/post-merge checks (full 2-way workspace, soak, musl-release, frozen sim, object-stores,
+# - Heavy/post-merge checks (full workspace, soak, musl-release, frozen sim, object-stores,
 #   full macos workspace/guest, full 200-seed madsim + rule searches) run on full runs: push to
 #   main, workflow_dispatch and nightly (`schedule`), which run every job here but `formats`'
 #   proto compat, a push's alone (it compares its commits); the soak also on PRs touching what it
