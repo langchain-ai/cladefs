@@ -187,29 +187,23 @@ struct Heir {
 
 /// What a fork step knows of a fork told made, as a fork is made on its host and told made before
 /// its protocol (its head made, its reference, its version read again) runs in the background
-/// (doc-33 "Cells made off the bucket path", board 16305): lost with its host if the host dies
-/// before that is done, as the Ordered level allows; given up if its version goes first. A SyncCell
-/// of it that succeeds waits for its protocol, after which it is as any cell told made, and opens
-/// (board 16380).
+/// (doc-33 "Cells made off the bucket path", board 16305): lost with its host's disk if the disk is
+/// lost before that is done, as the Ordered level allows; never with its host's daemon alone,
+/// killed or drained, whose next boot resumes its making from its directory (board 18522); given
+/// up if its version goes first. A SyncCell of it that succeeds waits for its protocol, after which
+/// it is as any cell told made, and opens (board 16380).
 struct Settling {
     /// Whether a SyncCell of it, asked of its host once it was told made, succeeded.
     synced: bool,
-    /// The daemon of its host that made it: none known if its host started again as it was
-    /// forked (its call tried again across the boot); another there since is a host started again.
-    daemon: Option<std::sync::Weak<cladefs::cladefsd::Daemon>>,
+    /// How many times its host's disk was lost as it was asked for ([`host_fs::losses`]).
+    losses: u64,
 }
 
 impl Settling {
-    /// What a fork step knows of `child`, forked on the host of `node`, whose daemon was `before`
-    /// as the fork was asked for: synced, on host `host` (1-based), if it can be.
-    async fn of(
-        (host, node): (u8, madsim::task::NodeId),
-        before: std::sync::Weak<cladefs::cladefsd::Daemon>,
-        child: u64,
-    ) -> Self {
-        let after = crate::daemon_now(node);
-        let daemon = before.ptr_eq(&after).then_some(after);
-        Self { synced: synced(host, child).await, daemon }
+    /// What a fork step knows of `child`, forked on host `host` (1-based), whose disk was lost
+    /// `losses` times as the fork was asked for ([`host_fs::losses`]): synced, if it can be.
+    async fn of(host: u8, losses: u64, child: u64) -> Self {
+        Self { synced: synced(host, child).await, losses }
     }
 
     /// Why the fork `child` on host `host` (0-based) of `version` of `cell`, told made, which did not
@@ -217,9 +211,10 @@ impl Settling {
     /// its head is made and live (its protocol done: it opens, whatever its host went through); if
     /// `cell`'s head names `version` no more (given up, its version gone first: its head ended, or
     /// being made still, its giving up not landed, or none); if its host was started again since it
-    /// was forked before its protocol created its head (lost with its host), but never once its head
-    /// is there being made, its version named, which an opening on its host finishes (board 17659).
-    /// Otherwise, why not.
+    /// was forked on a disk of its own anew (lost with its host's disk before its protocol was
+    /// done). Never otherwise: a host started again on its disk resumes the making it kept (board
+    /// 18522), and an opening there finishes a fork whose head is there being made, its version
+    /// named (board 17659). Otherwise, why not.
     async fn excused(
         &self,
         (healed, node): (&Healed<'_>, &madsim::runtime::NodeHandle),
@@ -232,8 +227,9 @@ impl Settling {
             return Err(format!("{fork} and synced, did not open: {errno:?}"));
         }
         let node_id = healed.nodes[host].id();
-        let restarted =
-            self.daemon.as_ref().is_none_or(|then| crate::started_again_since(node_id, then));
+        // Its host's disk lost since it was told made: a host started again on its own disk
+        // resumes its making (board 18522), and is excused nothing.
+        let disk_lost = host_fs::losses(node_id) > self.losses;
         let bucket = healed.bucket.clone();
         let heads = node.spawn(async move {
             let id = |id| bucket_cell::layout::CellId { tenant: 0, id };
@@ -255,20 +251,17 @@ impl Settling {
             // Given up, its version gone: with its head ended, or before its head was created
             // (the version found gone before the child's head was).
             _ if !named => Ok(format!("{fork}, given up, its version gone: {errno:?}")),
-            // Being made still, its version named: its making's whole plan is its head, its
-            // commits in its directory, which its host keeps across a start; an opening there
-            // finishes it, whatever ended its maker (board 17659). Stranded otherwise, for good: no
-            // pass gives up a fork whose version is named.
+            // Lost with its host's disk: its directory, which keeps its making and its commits,
+            // gone with it, as the Ordered level allows.
+            _ if disk_lost => Ok(format!("{fork}, lost with its host's disk: {errno:?}")),
+            // Being made still, its version named: its making kept in its directory, its head
+            // there, which its host keeps across a start; its next boot resumes it, and an opening
+            // there finishes it, whatever ended its maker (boards 17659, 18522). Stranded
+            // otherwise, for good: no pass gives up a fork whose version is named.
             Some(head) if !head.deleted() && head.epoch != 0 => Err(format!(
                 "{fork}, its head being made, its version named, did not open ({errno:?}): \
-                 stranded{}",
-                if restarted { ", its host started again" } else { "" }
+                 stranded"
             )),
-            // Its host started again before its making created its head: what the making goes on
-            // from (its origin, version, keys and claim) was its maker's memory alone, the child
-            // lost with its host, as the Ordered level allows (doc-33 "Cells made off the bucket
-            // path"), nothing of it in the bucket. Or its making gave it up as its host went.
-            _ if restarted => Ok(format!("{fork}, lost with its host, started again: {errno:?}")),
             Some(_) => Err(format!(
                 "{fork}, did not open ({errno:?}), given up though its version is named"
             )),
@@ -594,13 +587,12 @@ impl Plan {
         version: u64,
         held: &Blocks,
     ) -> Result<u64, Option<Errno>> {
-        let daemon = crate::daemon_now(self.nodes[target]);
+        let losses = host_fs::losses(self.nodes[target]);
         let made = fork(target as u8 + 1, cell, version).await;
         match &made {
             &Ok(child) => {
                 let held = held.clone();
-                let at = (target as u8 + 1, self.nodes[target]);
-                let settling = Settling::of(at, daemon, child).await;
+                let settling = Settling::of(target as u8 + 1, losses, child).await;
                 let fork = Made { host: target, child, cell, version, held, settling };
                 self.forks.made.lock().unwrap().push(fork);
             }
@@ -844,9 +836,9 @@ impl Plan {
         // first decides whether it is given up ([`Settling`]).
         let nodes = &self.nodes;
         let forking = |host: usize| async move {
-            let daemon = crate::daemon_now(nodes[host]);
+            let losses = host_fs::losses(nodes[host]);
             let child = fork(host as u8 + 1, base, version).await?;
-            let settling = Settling::of((host as u8 + 1, nodes[host]), daemon, child).await;
+            let settling = Settling::of(host as u8 + 1, losses, child).await;
             Ok::<_, Option<Errno>>((child, settling))
         };
         let (one_forked, other_forked, deleted) =

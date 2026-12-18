@@ -2844,6 +2844,7 @@ dependencies = [
  "rand 0.10.3",
  "rapidhash",
  "serde",
+ "serde_json",
  "shuttle",
  "tempfile",
  "thiserror",

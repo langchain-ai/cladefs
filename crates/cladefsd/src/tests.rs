@@ -1587,6 +1587,145 @@ fn deleted_local_fork_ends_while_its_parent_stays_mid_take() {
     }
 }
 
+/// Board 18522: a local fork told made whose making waits out its parent's take mid-way, its
+/// taker dead before its first state, holds a drain no longer than the audit's 3 s, and is not lost
+/// with it: its making stops as the daemon's buckets do, left to the next boot, which resumes it
+/// from the making record its cell's directory keeps. Before, the drain waited its whole bound for
+/// the making, then exited failing (`pending_makings`), the fork, told made, lost.
+#[test]
+fn drain_leaves_a_local_forks_making_to_the_next_boot() {
+    use crate::cells;
+    use std::sync::{Mutex, mpsc};
+    use std::time::{Duration, Instant};
+    /// What the RewindVM cluster audit gives a daemon to exit on SIGTERM.
+    const AUDITED: Duration = Duration::from_secs(3);
+    host();
+    let daemon = crate::Daemon::process();
+    let dir = tempfile::tempdir().unwrap();
+    let root = host_fs::canonicalize(dir.path()).unwrap();
+    let path = root.join("base");
+    let (client, served) = connect(&path, 1 << 24);
+    let cell = cladefs_core::CellId { tenant: 0, id: client.cell() };
+    write(&client, ExtentId { cell: cell.id, sequence: 1 }, 0, &pattern(87, BLOCK)).unwrap();
+    client.commit(None).unwrap();
+    drop(client);
+    served.join().unwrap();
+    let version = control(cells::make_version(daemon, path.clone(), None)).unwrap();
+    control(cells::sync(daemon, path.clone())).unwrap();
+    daemon.configure_disks(&[root.join("disk")]).unwrap();
+    let bucket = crate::storage::daemon_bucket_on(daemon).unwrap();
+    let (reached, waiting) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    let released = Mutex::new(released);
+    fail::cfg_callback("version::record", move || {
+        let _ = reached.send(());
+        // Held until released, or until the test fails and drops its sender.
+        tokio::task::block_in_place(|| {
+            let _ = released.lock().unwrap().recv();
+        });
+    })
+    .unwrap();
+    let disk = daemon.disk_pool().unwrap().pick_disk().unwrap();
+    let (child, child_path) =
+        control(cells::fork_local(daemon, (cell, version, None), (&disk, 0), (None, 0))).unwrap();
+    waiting.recv_timeout(Duration::from_secs(10)).unwrap();
+    // Told made: its making kept in its directory, durably, before ForkCell answered.
+    let making = child_path.join(local_cell::making_record::MAKING);
+    let record = local_cell::making_record::MakingRecord::decode(&std::fs::read(&making).unwrap())
+        .expect("the fork's making record");
+    assert_eq!(record.cell, child);
+    assert_eq!(record.fork.as_ref().map(|fork| fork.version), Some(version));
+    // The parent claimed by a taker that dies before its first state: mid-take for good.
+    let found = control(bucket_cell::head::read(&*bucket, cell)).unwrap();
+    let token = found.head().unwrap().unwrap().token;
+    let taking = bucket_cell::head::Taking {
+        holder: 0x1852_2dead,
+        token,
+        kind: None,
+        keys: None,
+        for_promotion: false,
+        without_states: false,
+        wal: None,
+        force_drop_wal: false,
+        require_wal: None,
+        level: None,
+        ordered_recovery_epochs: Vec::new(),
+        require_ordered_lineage: false,
+    };
+    control(bucket_cell::head::take(&*bucket, cell, found, &taking)).unwrap();
+    assert!(control(bucket_cell::head::get(&*bucket, cell)).unwrap().unwrap().mid_take());
+    fail::remove("version::record");
+    release.send(()).unwrap();
+    // Its head made, being made: its protocol waits the parent's take out from here.
+    let head_of = || control(bucket_cell::head::get(&*bucket, child)).unwrap();
+    let until = Instant::now() + Duration::from_secs(60);
+    while !head_of().is_some_and(|head| !head.deleted() && head.forking().is_some()) {
+        assert!(Instant::now() < until, "the fork's head was never made, being made");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(daemon.host.local().pending_makings(), 1, "the fork's making waits as it drains");
+    let began = Instant::now();
+    let drained = daemon.block_on(crate::drain::drain_daemon(daemon, Duration::from_secs(60)));
+    let took = began.elapsed();
+    assert_eq!(drained, Ok(()), "the drain left work behind");
+    assert!(took < AUDITED, "the drain took {took:?}, waiting out a take mid-way");
+    // Left to the next boot: its record kept, its head being made still, given up by none.
+    assert!(making.exists(), "the drain removed the making it left to the next boot");
+    assert!(
+        head_of().is_some_and(|head| !head.deleted() && head.forking().is_some()),
+        "a fork told made, its making left to the next boot, was given up: {:?}",
+        head_of()
+    );
+}
+
+/// Board 18522: a local fork whose making can't be kept in its directory (its making record's
+/// write failing) is never told made: ForkCell fails, and no cell directory of it is left, made,
+/// for a boot to find with no making to resume.
+#[test]
+fn a_local_fork_whose_making_is_not_kept_is_not_made() {
+    use crate::cells;
+    host();
+    let daemon = crate::Daemon::process();
+    let dir = tempfile::tempdir().unwrap();
+    let root = host_fs::canonicalize(dir.path()).unwrap();
+    let path = root.join("base");
+    let (client, served) = connect(&path, 1 << 24);
+    let cell = cladefs_core::CellId { tenant: 0, id: client.cell() };
+    write(&client, ExtentId { cell: cell.id, sequence: 1 }, 0, &pattern(88, BLOCK)).unwrap();
+    client.commit(None).unwrap();
+    drop(client);
+    served.join().unwrap();
+    let version = control(cells::make_version(daemon, path.clone(), None)).unwrap();
+    control(cells::sync(daemon, path)).unwrap();
+    let disks = root.join("disk");
+    daemon.configure_disks(std::slice::from_ref(&disks)).unwrap();
+    fail::cfg("making_record::write", "return").unwrap();
+    let disk = daemon.disk_pool().unwrap().pick_disk().unwrap();
+    let forked = control(cells::fork_local(daemon, (cell, version, None), (&disk, 0), (None, 0)));
+    fail::remove("making_record::write");
+    assert!(forked.is_err(), "a fork whose making was not kept was told made: {forked:?}");
+    let made: Vec<_> = walkdir(&disks)
+        .into_iter()
+        .filter(|found| found.file_name().is_some_and(|name| name == "store"))
+        .collect();
+    assert!(made.is_empty(), "a fork never told made left cells behind: {made:?}");
+}
+
+/// Every file under `dir`, at any depth.
+fn walkdir(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    // None made yet: no directory, and nothing under it.
+    let Ok(entries) = std::fs::read_dir(dir) else { return found };
+    for entry in entries.map(Result::unwrap) {
+        let path = entry.path();
+        match path.is_dir() {
+            true => found.extend(walkdir(&path)),
+            false => found.push(path),
+        }
+    }
+    found
+}
+
 /// Board 18482 (nightly `nightly-rewindvm-bjq4`, recording `6fb1e0d806ca5103`): an ephemeral
 /// `ForkCell` whose parent another host leaves mid-take once the fork's reference landed waits that
 /// take out (`states::trusted_waiting`, ~11 s) and holds the drain, which waits for the control

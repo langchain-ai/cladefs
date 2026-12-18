@@ -1540,6 +1540,23 @@ async fn opened_with_head_and_holder_on(
     })
 }
 
+/// cladefs: resumes the making of the cell at `path` on `host`, made here, if its directory keeps
+/// one ([`local_cell::making_record`], board 18522), its host's daemon having stopped before it
+/// ended: what a daemon's boot does of each cell directory holding a making record. Whether it kept
+/// one.
+pub async fn resume_making_on(host: &crate::Host, path: &Path) -> Result<bool, Failure> {
+    let recovering = host_fs::blocking_async(|| -> Result<_, Failure> {
+        Ok(LocalCell::recover(host_dir_on(host, path)?)?)
+    })
+    .await?;
+    let url = recovering.bucket().map(str::to_owned);
+    let url = url.ok_or_else(|| Failure::msg(format!("{} names no bucket", path.display())))?;
+    let bucket =
+        bucket_loaded_on(host, &url).await.with_context(|| format!("opening the bucket {url}"))?;
+    let runtime = crate::bucket::runtime_on(host)?;
+    upload::resume_making_on(recovering, bucket, &runtime).await
+}
+
 /// The path of the directory `recovering` is of, for what fails of it.
 fn recovering_path(recovering: &Recovering<HostDir>) -> String {
     format!("cell {}'s cell directory", recovering.cell())

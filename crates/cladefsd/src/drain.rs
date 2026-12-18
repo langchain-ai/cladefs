@@ -107,7 +107,8 @@ pub struct Left {
     pub fuse: usize,
     /// Cells whose uploaders have not stopped: open, or closing, uploading still.
     pub uploaders: usize,
-    /// Unborn cells whose background bucket head creation has not settled (High #13).
+    /// Unborn cells whose background bucket head creation has not settled (High #13): resumed by
+    /// the next boot, their making records kept in their cells' directories (board 18522).
     pub pending_makings: usize,
     /// Whether a final local durability barrier (`flush`/`close`) failed during `DrainMode::Wal`
     /// shutdown (High #12).
@@ -235,14 +236,17 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
             // cladefs: before the versions kept open, which mounted disks pin (board 15893).
             let undetached = crate::mounted::unmount_all(daemon).await;
             crate::cells::close_all_kept(daemon).await;
-            // cladefs: the cells made here, their heads made in the background (board 16305): a
-            // cell told made at the Ordered level is lost with its host alone, not a drain. Before
-            // the cleanup work: a making settling with its cell's commits left not uploaded queues
-            // their upload there, counted before its making is (hotbed review 701 #4347).
-            // Even in `DrainMode::Wal` (board 17273), unborn cells whose bucket head has never
-            // landed live only in memory, so we must NOT silently abandon them and report clean
-            // success (High #13): await `makings_settled` (0ms when no unborn cells exist) within
-            // the drain timeout and surface any remaining pending makings in `Left`.
+            // cladefs: the cells made here, their heads made in the background (board 16305),
+            // waited for so that they are born, and their commits uploaded, before the daemon
+            // exits: most take a bucket write or two. Before the cleanup work: a making settling
+            // with its cell's commits left not uploaded queues their upload there, counted before
+            // its making is (hotbed review 701 #4347). Each is kept in its cell's directory
+            // (`local_cell::making_record`, board 18522), which the next boot resumes: one that
+            // waits on another host's take of its parent mid-way stops at once, its buckets told
+            // the host stops above, its making left to that boot (neither pending nor failed);
+            // one still under way past the bound is said in `Left`, resumed all the same. Even in
+            // `DrainMode::Wal` (board 17273), waited for, within the drain timeout, and any still
+            // pending said in `Left` (High #13).
             if wal_drain {
                 if daemon.host.local().pending_makings() > 0 {
                     let wait = Duration::from_secs(2).min(within.saturating_sub(began.elapsed()));

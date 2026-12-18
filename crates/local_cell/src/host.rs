@@ -284,8 +284,9 @@ impl Host {
     }
 
     /// cladefs: returns once no cell made here has its head's making under way, as a daemon
-    /// draining waits for (board 16305): a cell told made at the Ordered level is lost only with
-    /// its host.
+    /// draining waits for (board 16305), so that its cells are born, and their commits uploaded,
+    /// before it exits. One waiting on another host's take stops as the host's buckets do, its
+    /// making kept in its cell's directory for the next boot to resume (board 18522).
     pub async fn makings_settled(&self) {
         self.takings.settled().await;
     }

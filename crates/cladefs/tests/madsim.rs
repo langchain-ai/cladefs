@@ -193,7 +193,8 @@ async fn two_daemons_boot_as_hosts_and_one_takes_the_others_cell() {
 /// any moment, before its head lands, as it uploads or after, the collector passing over the
 /// bucket meanwhile: the bucket holds nothing of the cell, or its head with whatever else, never
 /// its segments without it; and a cell whose head landed another host takes, its recovery finding
-/// nothing lost. A cell its host lost before its head is lost (Ordered allows it).
+/// nothing lost. A cell whose host was killed before its head landed is made by that host's next
+/// boot, its making kept on its disk (board 18522), then taken as any.
 #[madsim::test]
 async fn cells_made_on_their_hosts_reach_the_bucket_head_first() {
     use madsim::rand::Rng as _;
@@ -270,7 +271,17 @@ async fn cells_made_on_their_hosts_reach_the_bucket_head_first() {
                 headless.is_empty(),
                 "round {round}: cell {cell}'s objects {headless:?} are in the bucket, its head not"
             );
-            continue;
+            // Board 18522: told made before its head landed, its making kept on its host's disk,
+            // which that host's next boot resumes: its head lands, no bucket's fault lasting. No seed
+            // reaches this yet, its BUGGIFY hold never outlasting the kill's wait (board 18842).
+            let until = madsim::time::Instant::now() + Duration::from_secs(60);
+            while bucket_cell::head::get(&*bucket, id).await.unwrap().is_none() {
+                assert!(
+                    madsim::time::Instant::now() < until,
+                    "round {round}: cell {cell}, told made, never made by its host's next boot"
+                );
+                madsim::time::sleep(Duration::from_millis(100)).await;
+            }
         }
         let taken = manager.spawn(try_take(2, cell, round + 2)).await.unwrap();
         if let Err(lost) = taken {
@@ -416,6 +427,174 @@ async fn forks_made_on_their_hosts_reach_the_bucket_made_first() {
         }
     }
     passes.abort();
+}
+
+/// Board 18522: a local fork told made, its making waiting out its parent's take mid-way (its taker
+/// dead before its first state), is left by its host's drain to the next boot, not lost with it: the
+/// drain ends within the cluster audit's 3 s, its making kept in its cell's directory; the host
+/// started again on its disk resumes it, which ends once another host's take of the parent does,
+/// and the child, opened there, reads what it inherited and what its guest committed before the
+/// drain. Placed again after its head's create (board 18426), it is made at the later placement:
+/// without the making record, its next opening, of a placement its head does not carry, would not
+/// finish it, and it would stay being made for good.
+#[madsim::test]
+async fn a_local_forks_making_left_by_a_drain_is_made_by_the_next_boot() {
+    use cladefs::cladefsd::control::proto::{
+        CellKind, MakeVersionRequest, PlaceCellRequest, StatCellRequest, SyncCellRequest,
+    };
+    /// What the RewindVM cluster audit gives a daemon to exit on SIGTERM.
+    const AUDITED: Duration = Duration::from_secs(3);
+    // A bucket that fails nothing, BUGGIFY off: the audit's bound is a healthy bucket's and
+    // network's, as RewindVM's holds are 50 ms at most (`ZOMBIE_HOLD`), while the drain waits for
+    // its own writes, which an outage, or BUGGIFY's holds of up to 8 s, slow (the parent's close
+    // checkpoint: seed 22); and this test's calls are one interleaving of its own, none of which
+    // may be lost to a fault. A making killed mid-way under faults and BUGGIFY, the next boot
+    // resuming it, is `cells_made_on_their_hosts_reach_the_bucket_head_first`'s.
+    let (bucket, faults) = world();
+    faults.set(bucket_cell::faults::Odds::NONE);
+    bucket_cell::buggify::disable();
+    let (nodes, _roots) = hosts(2, &bucket);
+    // Host 1 stopped as its fork's protocol begins, after ForkCell's trusted read of the parent,
+    // which no parent mid-take passes, as a paused process stops: the parent is taken meanwhile.
+    // The failpoints are the process's, and madsim numbers every simulation's nodes alike: this
+    // simulation's host 1 alone, by its thread.
+    let stopped: Arc<std::sync::atomic::AtomicBool> = Arc::default();
+    let (simulation, host1) = (std::thread::current().id(), nodes[0].id());
+    let at = stopped.clone();
+    fail::cfg_callback("version::record", move || {
+        let node = madsim::plugin::node();
+        if std::thread::current().id() != simulation || node != host1 {
+            return;
+        }
+        if !at.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            node_local::pause(node);
+        }
+    })
+    .unwrap();
+    let (made, making) = futures::channel::oneshot::channel();
+    let writing = nodes[0].spawn(async move {
+        let mut daemon = connect(1).await;
+        let base = CreateCellRequest {
+            capacity: 64 << 20,
+            kind: CellKind::Disk.into(),
+            ..CreateCellRequest::default()
+        };
+        let base = daemon.create_cell(base).await.unwrap().into_inner().cell;
+        let writer = guest().await;
+        writer.open_cell(cladefs::CellId { tenant: 0, id: base }).await.unwrap();
+        let extent = cladefs::ExtentId { cell: base, sequence: 1 };
+        writer.write(extent, 0, &block_of(0, 0)).await.unwrap();
+        writer.commit(cladefs::Commit::Uploaded).await.unwrap();
+        let versioning = MakeVersionRequest { tenant: 0, cell: base, keep_last: 0 };
+        let version = daemon.make_version(versioning).await.unwrap().into_inner().version;
+        daemon.sync_cell(SyncCellRequest { tenant: 0, cell: base }).await.unwrap();
+        made.send((base, version)).unwrap();
+        // Told made, its making waiting the parent's take out.
+        let forking = ForkCellRequest { tenant: 0, cell: base, version, ..Default::default() };
+        let child = daemon.fork_cell(forking).await.unwrap().into_inner().cell;
+        let forked = guest().await;
+        forked.open_cell(cladefs::CellId { tenant: 0, id: child }).await.unwrap();
+        let own = cladefs::ExtentId { cell: child, sequence: 1 };
+        forked.write(own, 0, &block_of(1, 1)).await.unwrap();
+        forked.commit(cladefs::Commit::Ordered).await.unwrap();
+        // Closed, its commits made durable on its host's disk, as a guest's close has them.
+        forked.close();
+        child
+    });
+    let (base, version) = making.await.unwrap();
+    while !stopped.load(std::sync::atomic::Ordering::SeqCst) {
+        madsim::time::sleep(Duration::from_millis(10)).await;
+    }
+    // The parent claimed by a taker that dies before its first state: mid-take for good, until
+    // another host's take completes it.
+    let id = |id| bucket_cell::layout::CellId { tenant: 0, id };
+    let found = bucket_cell::head::read(&*bucket, id(base)).await.unwrap();
+    let token = found.head().unwrap().unwrap().token;
+    let taking = bucket_cell::head::Taking {
+        holder: 0x1852_2dead,
+        token,
+        kind: None,
+        keys: None,
+        for_promotion: false,
+        without_states: false,
+        wal: None,
+        force_drop_wal: false,
+        require_wal: None,
+        level: None,
+        ordered_recovery_epochs: Vec::new(),
+        require_ordered_lineage: false,
+    };
+    bucket_cell::head::take(&*bucket, id(base), found, &taking).await.unwrap();
+    fail::remove("version::record");
+    node_local::resume(host1);
+    let child = writing.await.unwrap();
+    let head_of = |cell| {
+        let bucket = bucket.clone();
+        async move { bucket_cell::head::get(&*bucket, id(cell)).await.unwrap() }
+    };
+    // Its head created being made, at the placement it was made at, its protocol waiting out the
+    // parent's take from there.
+    let until = madsim::time::Instant::now() + Duration::from_secs(60);
+    let created = loop {
+        match head_of(child).await {
+            Some(head) => break head,
+            None => assert!(madsim::time::Instant::now() < until, "the fork's head never created"),
+        }
+        madsim::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert!(created.forking().is_some(), "the fork was made of a parent mid-take: {created:?}");
+    // Board 18426: placed again on its host as its making runs, after its head's create: the later
+    // placement folded into the making's publish, in no head yet, its host's description alone
+    // saying it. The next boot's making publishes at it, the placement no opening fences.
+    let placed = nodes[0].spawn(async move {
+        let mut daemon = connect(1).await;
+        let stat = StatCellRequest { tenant: 0, cell: child };
+        let token = daemon.stat_cell(stat).await.unwrap().into_inner().placement_token + 1;
+        daemon.place_cell(PlaceCellRequest { tenant: 0, cell: child, token }).await.unwrap();
+        token
+    });
+    let placed = placed.await.unwrap();
+    assert!(created.token < placed, "placed again at {placed}, its head at {}", created.token);
+    // SIGTERM: drained within the audit's bound, cleanly, its making left to the next boot.
+    let drained = nodes[0].spawn(async {
+        let daemon = current_daemon().filter(|d| d.serving()).expect("host 1 serves");
+        let began = madsim::time::Instant::now();
+        let drained = daemon.drain(Duration::from_secs(60)).await;
+        (drained, began.elapsed())
+    });
+    let (drained, took) = drained.await.unwrap();
+    assert_eq!(drained, Ok(()), "host 1's drain left work behind");
+    assert!(took < AUDITED, "host 1's drain took {took:?}, waiting out a take mid-way");
+    let losses = host_fs::losses(nodes[0].id());
+    restart_host(nodes[0].id()).await;
+    // The parent's take completed by another host: the resumed making goes on.
+    if let Err(lost) = manager().spawn(try_take(2, base, token + 1)).await.unwrap() {
+        panic!("taking the base {base} onto host 2: {lost}");
+    }
+    // Host 1 as started again: the handle of its run before spawns into none.
+    let restarted = madsim::runtime::Handle::current().get_node(host1).unwrap();
+    let read = restarted.spawn(async move {
+        let reader = guest().await;
+        reader.open_cell(cladefs::CellId { tenant: 0, id: child }).await?;
+        let inherited = reader.read(cladefs::ExtentId { cell: base, sequence: 1 }, 0, 4096).await?;
+        let own = reader.read(cladefs::ExtentId { cell: child, sequence: 1 }, 0, 4096).await?;
+        Ok::<_, cladefs::Errno>((inherited, own))
+    });
+    match read.await.unwrap() {
+        Ok((inherited, own)) => {
+            assert_eq!(inherited, block_of(0, 0), "the fork {child} of version {version}");
+            let committed = "the fork's own block, committed before the drain";
+            assert_eq!(own, block_of(1, 1), "{child}: {committed}");
+        }
+        Err(errno) => panic!(
+            "the fork {child} of version {version}, told made, its making left to the next boot \
+             by a drain, did not open: {errno}"
+        ),
+    }
+    assert_eq!(host_fs::losses(nodes[0].id()), losses, "host 1 started again on its own disk");
+    let made = head_of(child).await.expect("the fork's head");
+    assert!(!made.deleted() && made.forking().is_none(), "the fork {child}: {made:?}");
+    assert_eq!(made.token, placed, "the fork {child} made at its later placement: {made:?}");
 }
 
 /// cladefs: board 16307: the control RPCs of a VM's boot, each within its budget
@@ -1782,7 +1961,7 @@ async fn base_round(
         log::info!("round {round}: a base not made");
         return Ok(None);
     };
-    let before = daemon_now(target_node);
+    let losses = host_fs::losses(target_node);
     let forked = manager.spawn(async move {
         let syncing = || async move {
             connect(source).await.sync_cell(SyncCellRequest { tenant: 0, cell }).await
@@ -1815,13 +1994,12 @@ async fn base_round(
     });
     let child = match forked.await {
         Ok(Ok(Ok(child))) => child,
-        // Lost with its host, started again since it was told made (`ENOENT`): as a fork never
-        // made. Its base not deleted yet, nothing gives it up: any other refusal, or a loss with
-        // its host living, is a finding (hotbed review 710 #4411, review 712 #4414).
-        Ok(Ok(Err((child, cladefs::Errno::ENOENT))))
-            if started_again_since(target_node, &before) =>
-        {
-            log::info!("round {round}: base {cell}'s fork {child}, told made, lost with its host");
+        // Lost with its host's disk since it was told made (`ENOENT`): as a fork never made. Its
+        // base not deleted yet, nothing gives it up: any other refusal, or a loss with its host's
+        // disk kept, its daemon started again on it or not, is a finding (hotbed review 710 #4411,
+        // review 712 #4414; board 18522: a boot resumes the making).
+        Ok(Ok(Err((child, cladefs::Errno::ENOENT)))) if host_fs::losses(target_node) > losses => {
+            log::info!("round {round}: base {cell}'s fork {child}, told made, lost with its disk");
             return Ok(None);
         }
         Ok(Ok(Err((child, errno)))) => {

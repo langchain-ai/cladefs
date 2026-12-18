@@ -163,6 +163,8 @@ shuttle //crates/cladefsd:cladefsd_shuttle_test cladefsd/src/cells.rs exclusive_
   cells.rs
   cells/capacity.rs cells/delete.rs cells/fork.rs cells/hold.rs cells/open.rs cells/stat.rs
   cells/wal.rs
+madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs a_local_forks_making_left_by_a_drain_is_made_by_the_next_boot
+  cells/making.rs
 shuttle //crates/cladefsd:cladefsd_shuttle_test cladefsd/src/export.rs a_waiting_export_cannot_reuse_a_slot_removed_during_stop
   export.rs
 shuttle //crates/cladefsd:cladefsd_shuttle_test cladefsd/src/drain.rs drain_waits_for_admitted_calls_and_their_cleanup
@@ -273,6 +275,8 @@ madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_
   upload/shuttle_tests.rs uploads.rs wal.rs wal_volume.rs written.rs
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim/wal.rs wal_upgrade_checks_retained_commits_against_the_bucket
   wal_volume/legacy.rs
+hostile //crates/local_cell:local_cell_test local_cell/src/making_record.rs what_no_making_planned_is_refused
+  making_record.rs
 
 crate machine_net production
 fuzz //crates/machine_net:machine_net_test machine_net/src/fuzz.rs harness_survives_mutated_and_random_inputs

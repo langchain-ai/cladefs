@@ -1123,6 +1123,9 @@ mod full_ops {
     ///
     /// cladefs: `deleted`, if given, says once its child's deletion is waiting for it (board
     /// 17464): a protocol waiting out its parent's take mid-way stops then, [`Error::Deleted`].
+    /// Once its bucket's host stops ([`Bucket::stopping`], board 18482), it stops waiting it out,
+    /// [`Error::Raced`]: the only `Raced` it returns, which leaves the fork as far as it went, for
+    /// its maker to resume (board 18522).
     pub async fn fork_claimed_with_token(
         bucket: &impl Bucket,
         (child, version, origin): (CellId, u64, Origin),
@@ -1232,7 +1235,11 @@ mod full_ops {
                             origin.parent
                         );
                     }
-                    if deleting(&mut deleted, bucket.pause(raced)).await {
+                    // cladefs: its host stopping, it gives up the wait with `Raced`, the answer a
+                    // wait on another's take gives then (board 18482): its maker leaves the fork
+                    // to the next boot of its host, which resumes it (board 18522).
+                    let waited = crate::states::wait_out_take(bucket, raced);
+                    if deleting(&mut deleted, waited).await? {
                         return Err(Error::Deleted);
                     }
                 }
@@ -1248,14 +1255,14 @@ mod full_ops {
 
     /// cladefs: whether `deleted` says its child's deletion is waiting, as it is or once it says so
     /// before `pause` ends ([`fork_claimed_with_token`]); never with none, nor once its sender is
-    /// gone, which says nothing.
+    /// gone, which says nothing. `pause`'s error, if it ends first with one.
     async fn deleting(
         deleted: &mut Option<tokio::sync::watch::Receiver<bool>>,
-        pause: impl std::future::Future<Output = ()>,
-    ) -> bool {
+        pause: impl std::future::Future<Output = Result<(), Error>>,
+    ) -> Result<bool, Error> {
         let Some(deleted) = deleted else {
-            pause.await;
-            return false;
+            pause.await?;
+            return Ok(false);
         };
         let said = async {
             if deleted.wait_for(|deleting| *deleting).await.is_err() {
@@ -1264,7 +1271,10 @@ mod full_ops {
             }
         };
         let (said, pause) = (std::pin::pin!(said), std::pin::pin!(pause));
-        matches!(futures::future::select(said, pause).await, futures::future::Either::Left(_))
+        match futures::future::select(said, pause).await {
+            futures::future::Either::Left(_) => Ok(true),
+            futures::future::Either::Right((paused, _)) => paused.map(|()| false),
+        }
     }
 
     /// cladefs: the placement token of `held`, `cell`'s head as its writer's last write of it left

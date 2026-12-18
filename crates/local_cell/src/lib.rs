@@ -177,6 +177,9 @@ mod kept;
 pub mod wal_volume;
 pub use deferral::{Deferring, defer_durability_on};
 mod making;
+// cladefs: an unborn cell's making record, which its next boot resumes its making from (board
+// 18522).
+pub mod making_record;
 pub use making::Making;
 mod layout;
 #[cfg(any(test, feature = "testing"))]

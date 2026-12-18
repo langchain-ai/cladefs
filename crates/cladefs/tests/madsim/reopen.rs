@@ -49,8 +49,10 @@
 //! Left out, as what legitimately differs: what a fresh daemon starts empty and fills as it works
 //! (the extent cache and its placements, kept cells, footprints of closed cells, connections,
 //! quotas, weights, upload intervals and other settings the control API gives, which their callers
-//! give again after a restart), its runtime state (disk health, governors, timers), and anything of
-//! a cell not decided.
+//! give again after a restart), its runtime state (disk health, governors, timers), anything of
+//! a cell not decided, and what the part cache holds of a cell whose making the fresh daemon resumed
+//! as it booted (its making record on the disk copied, board 18522): made there before its check,
+//! as here perhaps not yet, its commits uploaded through the cache, its uploads' progress.
 //!
 //! Once the workload ends, the faults heal, every open cell commits uploaded, and a last check
 //! runs.
@@ -1257,7 +1259,7 @@ async fn compared_on(
         }
     }
     found.extend(compare_cells(held, &reopened, decided));
-    found.extend(compare_caches(held, &booted));
+    found.extend(compare_caches(held, &booted, &resumed_makings(before)));
     found.extend(compare_keks(shadow, &daemon, held).await);
     found.extend(thrown_away(held, before, &after_boot, &after, root));
     drop(opened);
@@ -1354,9 +1356,26 @@ fn shares_fs_blocks(kept: &BTreeMap<u64, Range<u64>>, part: &Range<u64>) -> bool
         .all(|block| kept.values().any(|other| fs_blocks(other).contains(&block)))
 }
 
+/// cladefs: the bucket prefixes of the cells whose makings a fresh daemon resumes as it boots on
+/// the disk `before` (board 18522): each cell directory there keeping a making record.
+fn resumed_makings(before: &BTreeMap<PathBuf, host_fs::mem::Stat>) -> BTreeSet<String> {
+    let name = |path: Option<&Path>| path?.file_name()?.to_str().map(str::to_owned);
+    before
+        .keys()
+        .filter(|path| path.file_name() == Some(local_cell::making_record::MAKING.as_ref()))
+        .filter_map(|path| {
+            let cell = path.parent();
+            let (tenant, cell) = (name(cell.and_then(Path::parent))?, name(cell)?);
+            Some(format!("tenants/{tenant}/cells/{cell}/"))
+        })
+        .collect()
+}
+
 /// What differs of the part caches (the module's docs): the live one's, and the shadow's as its
-/// boot found it.
-fn compare_caches(live: &Held, booted: &Held) -> Vec<String> {
+/// boot found it. Left out, the objects of the cells whose makings its boot resumed (`resumed`,
+/// their bucket prefixes): made there, perhaps, as here not yet, and their commits uploaded
+/// through its cache, their uploads' progress (board 18522).
+fn compare_caches(live: &Held, booted: &Held, resumed: &BTreeSet<String>) -> Vec<String> {
     let (here, there) = match (&live.part_cache, &booted.part_cache) {
         (None, None) => return Vec::new(),
         (Some(here), Some(there)) => (here, there),
@@ -1367,6 +1386,11 @@ fn compare_caches(live: &Held, booted: &Held) -> Vec<String> {
     };
     let mut found = Vec::new();
     let mut shared_block_bytes = 0u64;
+    // The bytes of the objects left out, here and there.
+    let (mut resumed_here, mut resumed_there) = (0u64, 0u64);
+    let bytes = |parts: Option<&BTreeMap<u64, Range<u64>>>| -> u64 {
+        parts.into_iter().flatten().map(|(_, range)| range.end - range.start).sum()
+    };
     for (disk, (on_disk, there)) in here.shards.iter().zip(&there.shards).enumerate() {
         let Some(on_disk) = on_disk else { continue };
         let Some(there) = there else {
@@ -1378,6 +1402,11 @@ fn compare_caches(live: &Held, booted: &Held) -> Vec<String> {
         let keys: BTreeSet<&String> = on_disk.keys().chain(there.keys()).collect();
         for key in keys {
             let (kept, fresh) = (on_disk.get(key), there.get(key));
+            if resumed.iter().any(|prefix| key.starts_with(prefix.as_str())) {
+                resumed_here += bytes(kept);
+                resumed_there += bytes(fresh);
+                continue;
+            }
             let (kept_parts, fresh_parts): (Option<BTreeSet<u64>>, Option<BTreeSet<u64>>) =
                 match (kept, fresh) {
                     (Some(kept), Some(fresh)) => {
@@ -1424,7 +1453,8 @@ fn compare_caches(live: &Held, booted: &Held) -> Vec<String> {
         }
     }
     if let (Some(here), Some(there)) = (here.bytes, there.bytes)
-        && here + shared_block_bytes != there
+        && here.saturating_sub(resumed_here) + shared_block_bytes
+            != there.saturating_sub(resumed_there)
     {
         found.push(format!("the part cache holds {here} bytes here, {there} on a fresh daemon"));
     }

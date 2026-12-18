@@ -660,6 +660,10 @@ pub(super) async fn boot_embedded_with_vars(
     // tombstone survived a daemon crash before `FINAL` landed in the bucket (board 16430).
     crate::cells::resume_tombstoned_deletions(daemon).await?;
 
+    // cladefs: the makings of cells made here, their heads not made as the daemon's last run
+    // ended, drained, killed or crashed: resumed before it serves (board 18522).
+    crate::cells::resume_makings(daemon).await;
+
     // Prepare the control tenants directory and bind HTTP, VM, and control listeners BEFORE
     // mounting FUSE or spawning any accept loop (review 884 #5194/#5195):
     // - If tenants dir creation or HTTP bind fails, nothing is published or mounted.

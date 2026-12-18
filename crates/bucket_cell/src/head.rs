@@ -973,21 +973,7 @@ pub(crate) async fn birth(
     head: Head,
 ) -> Result<Held, Unwritten> {
     let storage = bucket.storage_for(cell).await.map_err(Unwritten::FormatGated)?;
-    let mut head = as_made(Head { swaps: 0, ..head }, storage);
-    let bytes = match as_record(&head, None, storage) {
-        true => {
-            let (format, bytes) =
-                born_record_for_storage(&head, storage).map_err(Unwritten::FormatGated)?;
-            head.format = format;
-            bytes
-        }
-        false => {
-            let (format, bytes) =
-                head.encode_for_storage(storage).map_err(Unwritten::FormatGated)?;
-            head.format = format;
-            bytes
-        }
-    };
+    let (head, bytes) = born(head, storage).map_err(Unwritten::FormatGated)?;
     match bucket::create(bucket, &layout::head(cell), bytes).await? {
         Created::Created(version) => Ok(Held {
             head,
@@ -999,6 +985,18 @@ pub(crate) async fn birth(
         }),
         Created::Exists(_) => Err(Unwritten::Changed),
     }
+}
+
+/// cladefs: `head` as its making at `storage` creates it ([`birth`]), and the bytes it creates: a
+/// record of 39+ ([`born_record_for_storage`]), or a head of 38 or older whole, its swaps none yet.
+fn born(head: Head, storage: u32) -> Result<(Head, Vec<u8>), Error> {
+    let mut head = as_made(Head { swaps: 0, ..head }, storage);
+    let (format, bytes) = match as_record(&head, None, storage) {
+        true => born_record_for_storage(&head, storage)?,
+        false => head.encode_for_storage(storage)?,
+    };
+    head.format = format;
+    Ok((head, bytes))
 }
 
 /// cladefs: `head` as a making at `storage` creates it, and its maker's writer keys its objects
@@ -1020,6 +1018,26 @@ pub fn as_made(head: Head, storage: u32) -> Head {
 pub fn born_record_for_storage(head: &Head, storage: u32) -> Result<(u32, Vec<u8>), Error> {
     Record::of(&Head { swaps: 0, paths: layout::Paths::NEW, ..head.clone() })
         .encode_for_storage(storage)
+}
+
+/// cladefs: `head`, a cell's head as its making plans it, encoded as its making creates it at
+/// `storage` ([`born_record_for_storage`]): what the making record of a cell made on its host keeps
+/// of it, for the next boot there to resume its making (board 18522). Read by [`planned_decode`].
+pub fn planned_encode(head: &Head, storage: u32) -> Result<Vec<u8>, Error> {
+    born(head.clone(), storage).map(|(_, bytes)| bytes)
+}
+
+/// cladefs: the planned head of `cell` that `bytes` encode, as [`planned_encode`] encoded it: as
+/// a read of the record alone joins it ([`read_record`]), with no state, its progress none.
+/// Refused as the bucket's object would be: a host's own record, but read back from its disk.
+pub fn planned_decode(cell: CellId, bytes: &[u8]) -> Result<Head, Error> {
+    match crate::states::format_of(bytes).is_some_and(|format| format >= 39) {
+        false => Head::decode(cell, bytes),
+        true => match Head::joined(cell, Record::decode(cell, bytes)?, None)? {
+            Joined::Head(head) => Ok(head),
+            Joined::Behind => Err(Error::Corrupt(format!("{cell}: a record behind none"))),
+        },
+    }
 }
 
 /// Changes `cell`'s head as `step` says of what is there, starting from `start`, until it writes
