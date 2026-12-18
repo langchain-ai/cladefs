@@ -55,8 +55,6 @@
 //! cladefsctl kms reload
 //! cladefsctl decommission-host [--none-ok] INCARNATION
 //! cladefsctl ephemeral-hosts
-//! cladefsctl mount-disk TENANT/CELL VERSION
-//! cladefsctl unmount-disk [--force] TENANT/CELL VERSION
 //! cladefsctl serve-9p [--ro] [--listen ADDR] TENANT/CELL [VERSION]
 //! cladefsctl stop-9p [--force] TENANT/CELL [VERSION]
 //! cladefsctl list-9p [--json]
@@ -65,7 +63,6 @@
 //! cladefsctl stop-nfs [--force] TENANT/CELL [VERSION]
 //! cladefsctl list-nfs [--json]
 //! cladefsctl mount-nfs [--ro] [--vers 4|4.0|4.1|4.2] [--tls-dir DIR] [--server-name NAME] ADDR MOUNTPOINT
-//! cladefsctl mounted-disks
 //!
 //! # Without the daemon: bucket administration.
 //! cladefsctl shred-cell TENANT/CELL       # with CLADEFSD_BUCKET, as with --bucket

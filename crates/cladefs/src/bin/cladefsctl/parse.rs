@@ -209,8 +209,6 @@ fn usage() -> anyhow::Error {
      cladefsctl forget-tenant-keys TENANT | cladefsctl shred-tenant [--bucket URL] TENANT | \
      cladefsctl kms reload | \
      cladefsctl decommission-host [--none-ok] INCARNATION | cladefsctl ephemeral-hosts | \
-     cladefsctl mount-disk TENANT/CELL VERSION | \
-     cladefsctl unmount-disk [--force] TENANT/CELL VERSION | cladefsctl mounted-disks | \
      cladefsctl serve-9p [--ro] [--listen ADDR] TENANT/CELL [VERSION] | \
      cladefsctl stop-9p [--force] TENANT/CELL [VERSION] | cladefsctl list-9p [--json] | \
      cladefsctl mount-9p [--ro] [--tls-dir DIR] [--server-name NAME] ADDR MOUNTPOINT | \
@@ -464,20 +462,6 @@ pub(super) enum Command {
     },
     /// cladefs: the incarnations of hosts with ephemeral cells' references (board 8521).
     EphemeralHosts,
-    /// cladefs: a version of a disk cell mounted on the host as a read-only block device
-    /// (board 15893).
-    MountDisk {
-        target: cladefs::CellId,
-        version: u64,
-    },
-    /// cladefs: a mounted disk detached, even while open if `force` (board 15893).
-    UnmountDisk {
-        target: cladefs::CellId,
-        version: u64,
-        force: bool,
-    },
-    /// cladefs: the mounted disks (board 15893).
-    MountedDisks,
     /// A disk cell or version exported over 9P2000.L or NFSv4 (boards 16073, 16074).
     Serve {
         protocol: Protocol,
@@ -861,16 +845,6 @@ impl Command {
                 Self::DecommissionHost { incarnation: incarnation(given)?, none_ok: true }
             }
             ["ephemeral-hosts"] => Self::EphemeralHosts,
-            ["mount-disk", cell, id] => {
-                Self::MountDisk { target: target(cell)?, version: version(id)? }
-            }
-            ["unmount-disk", cell, id] => {
-                Self::UnmountDisk { target: target(cell)?, version: version(id)?, force: false }
-            }
-            ["unmount-disk", "--force", cell, id] => {
-                Self::UnmountDisk { target: target(cell)?, version: version(id)?, force: true }
-            }
-            ["mounted-disks"] => Self::MountedDisks,
             ["serve-9p", ref rest @ ..] => parse_serve(Protocol::NineP, rest)?,
             ["stop-9p", ref rest @ ..] => parse_stop(Protocol::NineP, rest)?,
             ["list-9p", ref rest @ ..] => parse_list(Protocol::NineP, rest)?,

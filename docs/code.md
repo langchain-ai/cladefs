@@ -84,8 +84,7 @@ contents. File metadata operations stay inside that filesystem. For a runnable e
 | [sqlite_cladefs](../crates/sqlite_cladefs), [sqlite_cladefs_ext](../crates/sqlite_cladefs_ext) | SQLite on a block device and the loadable SQLite extension. |
 
 For **Linux host access**, start at [fuse.rs](../crates/cladefsd/src/fuse.rs). It exposes a
-live disk cell as `volume.img` with a `cell.json` sidecar. [mounted.rs](../crates/cladefsd/src/mounted.rs)
-and [ublk.rs](../crates/cladefsd/src/ublk.rs) serve read-only versions as block devices.
+live disk cell as `volume.img` with a `cell.json` sidecar.
 [export.rs](../crates/cladefsd/src/export.rs) handles 9P and NFS exports.
 
 ## Source history

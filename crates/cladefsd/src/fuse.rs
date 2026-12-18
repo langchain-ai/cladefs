@@ -12,8 +12,8 @@
 //! ```
 //!
 //! `TENANT` and `CELL` are IDs in base 32 (`base32_id::Short`), as the VM socket's `"TENANT/CELL"`
-//! names them. It is for a host with FUSE and no kernel block devices (no ublk, nbd), such as a
-//! container: its consumer loop-mounts `volume.img` and mounts the filesystem on it, as a VM's
+//! names them. It is for a host with FUSE and no kernel block devices (such as a container): its
+//! consumer loop-mounts `volume.img` and mounts the filesystem on it, as a VM's
 //! guest mounts the same cell's `/dev/vext0`. `[fuse].mountpoint` mounts it (`Daemon::mount_fuse`);
 //! Linux alone serves it (`kernel`, `fuser`), and a daemon asked to mount it elsewhere refuses to
 //! start. It replaces the retired Fxfs mount (`CLADEFSD_MOUNT`, its Mount service): one mount, no
@@ -21,8 +21,8 @@
 //!
 //! - **What it lists.** The root lists the tenants with a directory on the daemon's disks; a
 //!   tenant's directory, its disk cells there, by their descriptions' kind (`local_cell::host_kind`):
-//!   neither its cells of other kinds, nor versions, which no one writes (`crate::mounted` serves
-//!   those read-only). A cell kept on another host's disks isn't here: a host shows what it holds.
+//!   neither its cells of other kinds, nor versions, which no one writes. A cell kept on another
+//!   host's disks isn't here: a host shows what it holds.
 //! - **Opening loads the cell.** `open(2)` of a cell's `volume.img` opens the cell in the daemon's
 //!   process as its writer (an embedded cell, `crate::embedded`), as a VM process's connection
 //!   opens it, and its image with it ([`crate::disk_image`]): `EBUSY` while a VM process, another

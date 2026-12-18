@@ -547,43 +547,6 @@ impl Command {
                 );
                 print!("{}", ephemeral_hosts_lines(&listed.hosts));
             }
-            Self::MountDisk { target: cell, version } => {
-                let request = MountDiskRequest { tenant: cell.tenant, cell: cell.id, version };
-                let mounted = call!(
-                    format!("mounting version {version:x} of cell {cell}"),
-                    mount_disk,
-                    request
-                );
-                println!("{} {}", mounted.device, mounted.size);
-            }
-            Self::UnmountDisk { target: cell, version, force } => {
-                let request =
-                    UnmountDiskRequest { tenant: cell.tenant, cell: cell.id, version, force };
-                call!(
-                    format!("unmounting version {version:x} of cell {cell}"),
-                    unmount_disk,
-                    request
-                );
-            }
-            Self::MountedDisks => {
-                let listed = call!(
-                    "listing the mounted disks",
-                    list_mounted_disks,
-                    ListMountedDisksRequest {}
-                );
-                for disk in listed.disks {
-                    let cell = cladefs::CellId { tenant: disk.tenant, id: disk.cell };
-                    println!(
-                        "{cell} {:x} {} {} reads={} bytes_read={} errors={}",
-                        disk.version,
-                        disk.device,
-                        disk.size,
-                        disk.reads,
-                        disk.bytes_read,
-                        disk.errors
-                    );
-                }
-            }
             Self::Serve { protocol, target: cell, version, read_only, listen_addr } => {
                 macro_rules! serve {
                     ($label:literal, $method:ident, $request:ident) => {{
@@ -804,9 +767,6 @@ impl Command {
             Self::KmsReload => "reloading the KMS is",
             Self::DecommissionHost { .. } | Self::EphemeralHosts => {
                 "decommissioning hosts, and listing them, are"
-            }
-            Self::MountDisk { .. } | Self::UnmountDisk { .. } | Self::MountedDisks => {
-                "mounted disks are"
             }
             Self::Serve { protocol, .. }
             | Self::Stop { protocol, .. }

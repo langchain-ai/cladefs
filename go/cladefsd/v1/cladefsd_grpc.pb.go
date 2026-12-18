@@ -141,9 +141,6 @@ const (
 	Cladefsd_PrepareEphemeralPromotion_FullMethodName = "/cladefs.cladefsd.v1.Cladefsd/PrepareEphemeralPromotion"
 	Cladefsd_PromoteEphemeralCell_FullMethodName      = "/cladefs.cladefsd.v1.Cladefsd/PromoteEphemeralCell"
 	Cladefsd_AbortEphemeralPromotion_FullMethodName   = "/cladefs.cladefsd.v1.Cladefsd/AbortEphemeralPromotion"
-	Cladefsd_MountDisk_FullMethodName                 = "/cladefs.cladefsd.v1.Cladefsd/MountDisk"
-	Cladefsd_UnmountDisk_FullMethodName               = "/cladefs.cladefsd.v1.Cladefsd/UnmountDisk"
-	Cladefsd_ListMountedDisks_FullMethodName          = "/cladefs.cladefsd.v1.Cladefsd/ListMountedDisks"
 	Cladefsd_Serve9P_FullMethodName                   = "/cladefs.cladefsd.v1.Cladefsd/Serve9p"
 	Cladefsd_Stop9P_FullMethodName                    = "/cladefs.cladefsd.v1.Cladefsd/Stop9p"
 	Cladefsd_List9PExports_FullMethodName             = "/cladefs.cladefsd.v1.Cladefsd/List9pExports"
@@ -432,26 +429,6 @@ type CladefsdClient interface {
 	// Cancels an in-progress PrepareEphemeralPromotion while the ephemeral cell continues running
 	// ephemerally (board 14975). Refuses with EEXIST if PromoteEphemeralCell has already cut over.
 	AbortEphemeralPromotion(ctx context.Context, in *AbortEphemeralPromotionRequest, opts ...grpc.CallOption) (*AbortEphemeralPromotionResponse, error)
-	// Mounts a version of a Kind::Disk cell on this host as a read-only kernel block device (board
-	// 15893): `/dev/ublkbN`, served by the daemon through Linux's ublk, which the caller mounts read
-	// only where it wants (EROFS, XFS with `-o ro,norecovery`, ext4 with `-o ro,noload`). Its reads
-	// are the version's, fetched as they are first read, through the host's part cache and its
-	// peers, as a fork's are. Returns once the device is there. Mounting a version mounted already
-	// returns its device again. A cell that is not Kind::Disk, or whose image was never written,
-	// INVALID_ARGUMENT (EINVAL); a version its cell's head doesn't name, NOT_FOUND (ENOENT);
-	// ENOTSUP outside Linux, or where the host has no ublk (`/dev/ublk-control`). The daemon's
-	// drain detaches every mounted disk, as UnmountDisk's `force` does. Mounted disks are not kept
-	// across restarts of the daemon: the caller mounts again.
-	MountDisk(ctx context.Context, in *MountDiskRequest, opts ...grpc.CallOption) (*MountDiskResponse, error)
-	// Detaches a mounted disk (MountDisk): its block device goes, and the version is let go of.
-	// FAILED_PRECONDITION (EBUSY) while something claims the block device (a filesystem mounted on
-	// it, or anything else that opened it exclusively), unless `force`; what merely has it open is
-	// not asked. Either way, the I/O of whatever has it open fails from then on, and nothing waits
-	// for it to be closed. NOT_FOUND (ENOENT) if the version isn't mounted; INVALID_ARGUMENT (EINVAL)
-	// for version 0. A detach that fails returns its error, the disk mounted still, to try again.
-	UnmountDisk(ctx context.Context, in *UnmountDiskRequest, opts ...grpc.CallOption) (*UnmountDiskResponse, error)
-	// Lists the mounted disks (MountDisk), and what each has served.
-	ListMountedDisks(ctx context.Context, in *ListMountedDisksRequest, opts ...grpc.CallOption) (*ListMountedDisksResponse, error)
 	// Exports a Kind::Disk cell (live writable or read-only when version == 0; immutable read-only
 	// version when version != 0) remotely over 9P2000.L through a sandboxed unkernel worker sharing
 	// this daemon's DAX page cache (board 16073). Returns the bound TCP address (plain TCP by
@@ -982,36 +959,6 @@ func (c *cladefsdClient) AbortEphemeralPromotion(ctx context.Context, in *AbortE
 	return out, nil
 }
 
-func (c *cladefsdClient) MountDisk(ctx context.Context, in *MountDiskRequest, opts ...grpc.CallOption) (*MountDiskResponse, error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(MountDiskResponse)
-	err := c.cc.Invoke(ctx, Cladefsd_MountDisk_FullMethodName, in, out, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-func (c *cladefsdClient) UnmountDisk(ctx context.Context, in *UnmountDiskRequest, opts ...grpc.CallOption) (*UnmountDiskResponse, error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(UnmountDiskResponse)
-	err := c.cc.Invoke(ctx, Cladefsd_UnmountDisk_FullMethodName, in, out, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-func (c *cladefsdClient) ListMountedDisks(ctx context.Context, in *ListMountedDisksRequest, opts ...grpc.CallOption) (*ListMountedDisksResponse, error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(ListMountedDisksResponse)
-	err := c.cc.Invoke(ctx, Cladefsd_ListMountedDisks_FullMethodName, in, out, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
 func (c *cladefsdClient) Serve9P(ctx context.Context, in *Serve9PRequest, opts ...grpc.CallOption) (*Serve9PResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(Serve9PResponse)
@@ -1373,26 +1320,6 @@ type CladefsdServer interface {
 	// Cancels an in-progress PrepareEphemeralPromotion while the ephemeral cell continues running
 	// ephemerally (board 14975). Refuses with EEXIST if PromoteEphemeralCell has already cut over.
 	AbortEphemeralPromotion(context.Context, *AbortEphemeralPromotionRequest) (*AbortEphemeralPromotionResponse, error)
-	// Mounts a version of a Kind::Disk cell on this host as a read-only kernel block device (board
-	// 15893): `/dev/ublkbN`, served by the daemon through Linux's ublk, which the caller mounts read
-	// only where it wants (EROFS, XFS with `-o ro,norecovery`, ext4 with `-o ro,noload`). Its reads
-	// are the version's, fetched as they are first read, through the host's part cache and its
-	// peers, as a fork's are. Returns once the device is there. Mounting a version mounted already
-	// returns its device again. A cell that is not Kind::Disk, or whose image was never written,
-	// INVALID_ARGUMENT (EINVAL); a version its cell's head doesn't name, NOT_FOUND (ENOENT);
-	// ENOTSUP outside Linux, or where the host has no ublk (`/dev/ublk-control`). The daemon's
-	// drain detaches every mounted disk, as UnmountDisk's `force` does. Mounted disks are not kept
-	// across restarts of the daemon: the caller mounts again.
-	MountDisk(context.Context, *MountDiskRequest) (*MountDiskResponse, error)
-	// Detaches a mounted disk (MountDisk): its block device goes, and the version is let go of.
-	// FAILED_PRECONDITION (EBUSY) while something claims the block device (a filesystem mounted on
-	// it, or anything else that opened it exclusively), unless `force`; what merely has it open is
-	// not asked. Either way, the I/O of whatever has it open fails from then on, and nothing waits
-	// for it to be closed. NOT_FOUND (ENOENT) if the version isn't mounted; INVALID_ARGUMENT (EINVAL)
-	// for version 0. A detach that fails returns its error, the disk mounted still, to try again.
-	UnmountDisk(context.Context, *UnmountDiskRequest) (*UnmountDiskResponse, error)
-	// Lists the mounted disks (MountDisk), and what each has served.
-	ListMountedDisks(context.Context, *ListMountedDisksRequest) (*ListMountedDisksResponse, error)
 	// Exports a Kind::Disk cell (live writable or read-only when version == 0; immutable read-only
 	// version when version != 0) remotely over 9P2000.L through a sandboxed unkernel worker sharing
 	// this daemon's DAX page cache (board 16073). Returns the bound TCP address (plain TCP by
@@ -1593,15 +1520,6 @@ func (UnimplementedCladefsdServer) PromoteEphemeralCell(context.Context, *Promot
 }
 func (UnimplementedCladefsdServer) AbortEphemeralPromotion(context.Context, *AbortEphemeralPromotionRequest) (*AbortEphemeralPromotionResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method AbortEphemeralPromotion not implemented")
-}
-func (UnimplementedCladefsdServer) MountDisk(context.Context, *MountDiskRequest) (*MountDiskResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "method MountDisk not implemented")
-}
-func (UnimplementedCladefsdServer) UnmountDisk(context.Context, *UnmountDiskRequest) (*UnmountDiskResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "method UnmountDisk not implemented")
-}
-func (UnimplementedCladefsdServer) ListMountedDisks(context.Context, *ListMountedDisksRequest) (*ListMountedDisksResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "method ListMountedDisks not implemented")
 }
 func (UnimplementedCladefsdServer) Serve9P(context.Context, *Serve9PRequest) (*Serve9PResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Serve9P not implemented")
@@ -2494,60 +2412,6 @@ func _Cladefsd_AbortEphemeralPromotion_Handler(srv interface{}, ctx context.Cont
 	return interceptor(ctx, in, info, handler)
 }
 
-func _Cladefsd_MountDisk_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(MountDiskRequest)
-	if err := dec(in); err != nil {
-		return nil, err
-	}
-	if interceptor == nil {
-		return srv.(CladefsdServer).MountDisk(ctx, in)
-	}
-	info := &grpc.UnaryServerInfo{
-		Server:     srv,
-		FullMethod: Cladefsd_MountDisk_FullMethodName,
-	}
-	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(CladefsdServer).MountDisk(ctx, req.(*MountDiskRequest))
-	}
-	return interceptor(ctx, in, info, handler)
-}
-
-func _Cladefsd_UnmountDisk_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(UnmountDiskRequest)
-	if err := dec(in); err != nil {
-		return nil, err
-	}
-	if interceptor == nil {
-		return srv.(CladefsdServer).UnmountDisk(ctx, in)
-	}
-	info := &grpc.UnaryServerInfo{
-		Server:     srv,
-		FullMethod: Cladefsd_UnmountDisk_FullMethodName,
-	}
-	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(CladefsdServer).UnmountDisk(ctx, req.(*UnmountDiskRequest))
-	}
-	return interceptor(ctx, in, info, handler)
-}
-
-func _Cladefsd_ListMountedDisks_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(ListMountedDisksRequest)
-	if err := dec(in); err != nil {
-		return nil, err
-	}
-	if interceptor == nil {
-		return srv.(CladefsdServer).ListMountedDisks(ctx, in)
-	}
-	info := &grpc.UnaryServerInfo{
-		Server:     srv,
-		FullMethod: Cladefsd_ListMountedDisks_FullMethodName,
-	}
-	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(CladefsdServer).ListMountedDisks(ctx, req.(*ListMountedDisksRequest))
-	}
-	return interceptor(ctx, in, info, handler)
-}
-
 func _Cladefsd_Serve9P_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(Serve9PRequest)
 	if err := dec(in); err != nil {
@@ -2875,18 +2739,6 @@ var Cladefsd_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "AbortEphemeralPromotion",
 			Handler:    _Cladefsd_AbortEphemeralPromotion_Handler,
-		},
-		{
-			MethodName: "MountDisk",
-			Handler:    _Cladefsd_MountDisk_Handler,
-		},
-		{
-			MethodName: "UnmountDisk",
-			Handler:    _Cladefsd_UnmountDisk_Handler,
-		},
-		{
-			MethodName: "ListMountedDisks",
-			Handler:    _Cladefsd_ListMountedDisks_Handler,
 		},
 		{
 			MethodName: "Serve9p",

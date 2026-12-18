@@ -307,10 +307,6 @@ _Avoid_: plugin, driver (the program's SQLite binding's), embedded (the daemon i
 A disjoint, expiring per-reader GC pin (`<C>refs/<at>/reader-pins/<run>`, `Kind::ReaderPin`, storage ratchet v8 / bucket layout v41, board 16957) written by a read-only open of a cell's uploaded bucket state (`ReadOnlyCell`). Refreshed periodically by the reader daemon (~every 3m20s against a 10-minute bucket-clock TTL, `reader_pin::PIN_STALE`) and deleted on close; keeps the snapshot's state at `at` (and a deleted cell's head) alive across `cladefs-gc` sweeps without modifying the cell's head, and is reaped automatically by `cladefs-gc` after 10 minutes if a reader host crashes.
 _Avoid_: lease (a collector lease), mirror pin (a cross-bucket mirror's pin under `refs/<at>/pins/`)
 
-**Mounted disk**:
-A version of a `Kind::Disk` cell the daemon serves on its host as a read-only kernel block device (`/dev/ublkbN`, through Linux's ublk; MountDisk, board 15893), for the host to mount the filesystem on it read-only where it wants: a build worker's toolchain images, say. Its reads are the version's, fetched as they are first read.
-_Avoid_: FUSE disk file (the live image), host mount alone (that is the filesystem the host mounts on it)
-
 **FUSE disk file**:
 On Linux, a `Kind::Disk` cell shown as a regular file on the daemon's FUSE mount, `MOUNTPOINT/TENANT/CELL/volume.img` (`[fuse].mountpoint`, `cladefsd::fuse`, board 16153): its disk image, read and written as the cell's head, beside `cell.json`, what the cell is. Opening it opens the cell in the daemon's process as its writer; its last file let go of closes it. A consumer can loop-mount the file. The old Fxfs file-tree mount is retired.
 _Avoid_: FUSE mount alone, volume (Fxfs's), disk image alone (the cell's contents, whatever serves them)

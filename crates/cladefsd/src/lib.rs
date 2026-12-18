@@ -162,7 +162,6 @@ pub mod logging;
 pub mod memory;
 pub mod metrics;
 pub mod migration;
-mod mounted;
 pub mod otel;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod peer_cred;
@@ -178,8 +177,6 @@ mod storage;
 mod telemetry;
 #[cfg(all(any(test, feature = "testing"), not(madsim)))]
 pub mod testing_control;
-#[cfg(all(target_os = "linux", not(madsim)))]
-mod ublk;
 pub mod wire;
 pub mod zpages;
 

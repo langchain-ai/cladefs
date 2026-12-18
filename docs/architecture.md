@@ -114,8 +114,7 @@ See [why a host upgrade requires a drain](operating.md#why-a-drain).
   256 cells). See [host prerequisites](operating.md#host-prerequisites-and-cladefsd---doctor).
 - **Host access.** Linux can expose the live image through a [FUSE disk file](operating.md#host-and-remote-storage-interfaces)
   at `MOUNTPOINT/TENANT/CELL/volume.img` beside `cell.json`. Its open takes the cell's writer
-  slot, excluding a VM writer. Alternatively, `MountDisk` serves a read-only version through
-  ublk. The former Fxfs file-tree mount is retired.
+  slot, excluding a VM writer. The former Fxfs file-tree mount is retired.
 
 ## Ephemeral cells
 

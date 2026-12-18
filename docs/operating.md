@@ -1029,7 +1029,7 @@ Mount service are retired. The Linux FUSE disk files below remain available.
 
 ### 1. Disk cells as files (FUSE, `[fuse]`)
 
-On Linux hosts without kernel block devices (e.g. containers without ublk/nbd), set
+On Linux hosts (including containers without kernel block devices), set
 `[fuse].mountpoint` in `cladefs.toml` to expose every local `CELL_KIND_DISK` cell as:
 
 ```text
@@ -1048,14 +1048,7 @@ On Linux hosts without kernel block devices (e.g. containers without ublk/nbd), 
   and `allow_other` (requires `user_allow_other` in `/etc/fuse.conf` if non-root, and dropping
   `NoNewPrivileges` in systemd).
 
-### 2. Mounted read-only disks (`MountDisk` / Linux ublk)
-
-Expose an immutable version of a `CELL_KIND_DISK` cell as a read-only host kernel block device
-(`/dev/ublkbN`) via `MountDisk` / `UnmountDisk` / `ListMountedDisks` (`cladefsctl mount-disk`,
-`unmount-disk`, `mounted-disks`) for host read-only mounts (e.g. build-worker toolchain images).
-Reads fetch lazily from the bucket and part cache.
-
-### 3. Remote 9P2000.L and NFSv4 exports (`[serve_9p]`, `[serve_nfs]`)
+### 2. Remote 9P2000.L and NFSv4 exports (`[serve_9p]`, `[serve_nfs]`)
 
 Expose a `CELL_KIND_DISK` cell (live writable, live read-only, or an immutable version)
 over 9P2000.L (`Serve9p` / `Stop9p` / `List9pExports`) or NFSv4
@@ -1271,7 +1264,7 @@ emit a single JSON object; otherwise `name value` lines.
 | Host & tenant inspection/limits | `stats [--json] [--wait S] [--leave-out histograms\|guests\|vms]...`, `cells [--json]`, `counters [--json]`, `disks [--json]`, `set-disk ID [--cap ...] [--cache-cap ...] [--headroom ...] [--dirty-budget ...] [--placement read_write\|drain\|read_only]`, `memory-limit [--tenant T] BYTES\|none`, `memory-weight T WEIGHT`, `in-flight [--tenant T] BYTES\|default`, `shrink-memory [--tenant T] TARGET`, `disk-limit [--tenant T] BYTES\|none`, `disk-weight T WEIGHT`, `tenant-disk [--tenant T] [--json]` |
 | Tenants, peers & KMS | `grant T [UID [GID]]`, `revoke T`, `set-peers [--bucket URL] [ADDR...]`, `kms reload`, `shred-cell [--bucket URL] T/C`, `forget-tenant-keys T`, `shred-tenant [--bucket URL] T` |
 | Ephemeral cells | `migrate-ephemeral T/C PEER`, `hand-over-ephemeral T/C`, `wait-ephemeral-hand-over [--migration ID] T/C`, `abort-ephemeral-migration T/C`, `prepare-promote-ephemeral [--token N] T/C`, `promote-ephemeral [--token N] T/C`, `abort-promote-ephemeral T/C`, `ephemeral-hosts`, `decommission-host [--none-ok] INCARNATION` |
-| Mounts & exports | `mount-disk T/C VER`, `unmount-disk [--force] T/C VER`, `mounted-disks`, `serve-9p [--ro] [--listen ADDR] T/C [VER]`, `stop-9p [--force] T/C [VER]`, `list-9p [--json]`, `mount-9p ...`, `serve-nfs [--ro] [--listen ADDR] T/C [VER]`, `stop-nfs [--force] T/C [VER]`, `list-nfs [--json]`, `mount-nfs ...` |
+| Mounts & exports | `serve-9p [--ro] [--listen ADDR] T/C [VER]`, `stop-9p [--force] T/C [VER]`, `list-9p [--json]`, `mount-9p ...`, `serve-nfs [--ro] [--listen ADDR] T/C [VER]`, `stop-nfs [--force] T/C [VER]`, `list-nfs [--json]`, `mount-nfs ...` |
 | Bucket admin (no daemon required) | `format-bucket URL [DETAILS]`, `add-bucket ROOT URL [DETAILS]`, `buckets URL`, `formats URL`, `ratchet URL [--storage N]` |
 
 ## Explaining collection
@@ -1438,7 +1431,7 @@ matching `insecure_disable_mtls` on all hosts):
 3. **Stop `cladefsd` with `SIGTERM`:** the daemon executes its clean drain (`crates/cladefsd/src/drain.rs`)
    within `[daemon].drain_secs` (default 60 s):
    - health service reports `NOT_SERVING` (bounded to 1 s);
-   - VM sockets, control API (`UNAVAILABLE`), mounted disks, remote exports (`Serve9p`/`ServeNfs`),
+   - VM sockets, control API (`UNAVAILABLE`), remote exports (`Serve9p`/`ServeNfs`),
      and FUSE disk files stop accepting new work and flush/close;
    - any remaining VM connections are closed (VMs exit 158/160), in-flight requests and control
      calls finish, and open fork versions close.

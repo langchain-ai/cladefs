@@ -12,8 +12,7 @@
 //!
 //! 1. The health service says NOT_SERVING ([`super::stop_serving`]), within [`REPORTING`]: past
 //!    it, its reporter gone, the drain goes on, and fails (board 8503).
-//! 2. The daemon drains: its mounted disks' reads fail (`super::mounted`, board 15893), so that
-//!    nothing they wait for holds an unmount in flight; its VM sockets take no more connections,
+//! 2. The daemon drains: its VM sockets take no more connections,
 //!    the daemon's own and every tenant's, their listeners shut down; the control API refuses
 //!    calls (`UNAVAILABLE`); its buckets hear it stops, so that a wait on another host's take
 //!    gives up (`bucket_cell::Bucket::stopping`, board 18482); its FUSE disk files' images are committed and let go of, their
@@ -23,8 +22,7 @@
 //!    the open segment's too, which a cell closed leaves for the next to open it, and its cell
 //!    closed, as a connection whose VM process goes closes it.
 //! 3. It waits for the connections to be gone and the control API's calls in flight to be done
-//!    ([`Work`]); detaches its mounted disks (`super::mounted`, board 15893), letting go of those
-//!    whose detach fails but for a moment; closes the versions it keeps open for forks; and waits
+//!    ([`Work`]); closes the versions it keeps open for forks; and waits
 //!    for every cell's uploader
 //!    to have uploaded what its cell made durable, and stopped, as each does as its cell closes
 //!    ([`crate::bucket::uploaders`]).
@@ -95,11 +93,6 @@ pub struct Left {
     pub peers: usize,
     /// Detached cell teardown, version-directory discard, or closed-cell sync tasks still running.
     pub cleanup: usize,
-    /// cladefs: disks mounted still, or being mounted or unmounted (board 15893).
-    pub mounted: usize,
-    /// cladefs: mounted disks let go of undetached, their detach failing, their kernel's devices
-    /// left (hotbed review 507 #3204).
-    pub undetached: usize,
     /// cladefs: remote filesystem exports (`Serve9p`, board 16073) still active or failed to stop.
     pub exports: usize,
     /// cladefs: FUSE disk files whose images failed to commit as the drain closed them, or were
@@ -125,8 +118,6 @@ impl std::fmt::Display for Left {
             calls,
             peers,
             cleanup,
-            mounted,
-            undetached,
             exports,
             fuse,
             uploaders,
@@ -152,12 +143,6 @@ impl std::fmt::Display for Left {
         }
         if *cleanup > 0 {
             write!(f, ", and {cleanup} detached cell cleanups")?;
-        }
-        if *mounted > 0 {
-            write!(f, ", and {mounted} mounted disks")?;
-        }
-        if *undetached > 0 {
-            write!(f, ", and {undetached} mounted disks let go of undetached")?;
         }
         if *exports > 0 {
             write!(f, ", and {exports} remote exports")?;
@@ -197,9 +182,6 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
     // holding the calls and connections waited for below for their length (board 18482).
     cladefs_core::host_cell::stop_buckets_on(&daemon.host);
     daemon.wal_drainers.cancel_all();
-    // cladefs: before waiting for anything, as what a mounted disk's reads wait for may hold an
-    // unmount in flight (hotbed review 516 #3307).
-    crate::mounted::stop_reads(daemon);
     // cladefs: stop remote exports before disconnecting established VM storage connections so
     // `unkernel` workers flush and commit their XFS disks cleanly over their cell-scoped VM
     // sockets (board 16073, review 575 #3683).
@@ -233,8 +215,6 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
             daemon.peers_work.done().await;
             daemon.peer_transport.done().await;
             crate::promote::stop_all(daemon).await;
-            // cladefs: before the versions kept open, which mounted disks pin (board 15893).
-            let undetached = crate::mounted::unmount_all(daemon).await;
             crate::cells::close_all_kept(daemon).await;
             // cladefs: the cells made here, their heads made in the background (board 16305),
             // waited for so that they are born, and their commits uploaded, before the daemon
@@ -309,7 +289,7 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
             // once all control RPCs and uploaders have drained (board 16769).
             daemon.control_shutdown.send_replace(true);
             daemon.control_listener_work.done().await;
-            (uploaded, undetached, pending_makings, wal_drain_failed)
+            (uploaded, pending_makings, wal_drain_failed)
         })
         .await
     };
@@ -321,7 +301,7 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
     let pending_makings = daemon.host.local().pending_makings();
     let wal_drain_failed = daemon.host.local().wal_drain_failure().is_some();
     match drained {
-        Ok((true, 0, 0, false))
+        Ok((true, 0, false))
             if !health
                 && !makings_timed_out
                 && exports_left == 0
@@ -345,8 +325,6 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
                 active => active,
             },
             cleanup: daemon.cleanup_work.count(),
-            mounted: crate::mounted::count(daemon),
-            undetached: drained.as_ref().map_or(0, |(_, undetached, _, _)| *undetached),
             exports: exports_left,
             fuse: fuse_failed,
             uploaders: *cladefs_core::bucket::uploaders_on(&daemon.host).borrow(),

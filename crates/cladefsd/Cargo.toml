@@ -65,7 +65,6 @@ mimalloc = { workspace = true, features = ["extended"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 fuser = "0.19.0"
-io-uring = "0.7.17"
 
 [dev-dependencies]
 bucket_cell = { workspace = true, features = ["testing"] }

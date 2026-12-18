@@ -189,7 +189,6 @@ impl Versions {
                 }
             }
             crate::export::stop_versions(&host).await;
-            crate::mounted::unmount_all(&host).await;
         }));
     }
 
@@ -310,7 +309,7 @@ impl Versions {
             return Ok(reader);
         }
         // Bound concurrent ring construction and replay scratch independently
-        // of the number of mounted versions or callers joining a hit.
+        // of the number of open versions or callers joining a hit.
         let _permit = self
             .recovering
             .get_or_init(|| tokio::sync::Semaphore::new(16))

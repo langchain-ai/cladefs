@@ -332,7 +332,7 @@ OFF_HOST_FS = re.compile(
 )
 # The files whose reading or writing of the host's file system is outside the simulation as a
 # whole (doc-24): the image an import reads, a file bucket, CLI binaries, and test-only modules.
-# Daemon/core modules (VM sockets, procfs, cgroups, userfaultfd, memory backend, ublk) justify
+# Daemon/core modules (VM sockets, procfs, cgroups, userfaultfd, memory backend) justify
 # each individual use with an `outside the simulation` comment instead of whole-file exemptions.
 OFF_HOST_FS_FILES = (
     "/import.rs", "/import/", "/bucket_cell/src/local.rs", "/src/bin/", "/testing.rs",

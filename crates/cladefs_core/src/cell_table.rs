@@ -998,7 +998,7 @@ impl<C: ?Sized, S, P> Hold<C, S, P> {
 
     /// cladefs: takes the cell kept open at its key, if one is and `take` says to of it, to close
     /// it: `take` asked under the table's lock, so that nothing changes what it looked at before it
-    /// is taken (a mounted disk's pin of it, hotbed review 500 #3138).
+    /// is taken (hotbed review 500 #3138).
     pub fn take_kept_if(&self, take: impl FnOnce(&mut P) -> bool) -> Option<P> {
         let mut inner = self.table.inner.lock().unwrap();
         let Some(Entry::Daemon(open)) = inner.entries.get_mut(&self.key) else { return None };
