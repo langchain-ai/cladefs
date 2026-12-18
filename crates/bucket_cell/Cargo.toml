@@ -93,6 +93,7 @@ extent_keys = { workspace = true, features = ["testing"] }
 madsim = "=0.2.34"
 node_local.workspace = true
 fuzz_engine.workspace = true
+proptest.workspace = true
 
 [lints]
 workspace = true

@@ -561,4 +561,122 @@ mod tests {
             ))
         }
     }
+
+    mod proptests {
+        use super::*;
+        use crate::KEY_LEN;
+        use proptest::prelude::*;
+
+        fn edge_u64() -> impl Strategy<Value = u64> {
+            prop_oneof![
+                1 => Just(0u64),
+                1 => Just(1u64),
+                1 => Just(u64::MAX - 1),
+                1 => Just(u64::MAX),
+                4 => any::<u64>(),
+            ]
+        }
+
+        proptest! {
+            /// Bucket-KMS `KekObject` sealing/resealing and DEK wrapping roundtrip across
+            /// edge-weighted tenant/bucket IDs and reject wrong tenant, wrong bucket, wrong KEK,
+            /// missing master key, and any single-bit tamper in header or ciphertext.
+            #[test]
+            fn bucket_kms_envelope_roundtrip_and_tamper_rejection(
+                tenant in edge_u64(),
+                raw_other_tenant in edge_u64(),
+                bucket in edge_u64(),
+                raw_other_bucket in edge_u64(),
+                master1 in any::<[u8; KEY_LEN]>(),
+                mut master2 in any::<[u8; KEY_LEN]>(),
+                kek_id in any::<[u8; KEK_ID_LEN]>(),
+                kek_bytes in any::<[u8; KEY_LEN]>(),
+                dek_bytes in any::<[u8; KEY_LEN]>(),
+                obj_flip in 0usize..KEK_OBJECT_LEN,
+                wrap_flip in 0usize..WRAPPED_LEN,
+                flip_bit in 0u8..8,
+            ) {
+                let other_tenant =
+                    if raw_other_tenant == tenant { tenant ^ 1 } else { raw_other_tenant };
+                let other_bucket =
+                    if raw_other_bucket == bucket { bucket ^ 1 } else { raw_other_bucket };
+                if master1 == master2 {
+                    master2[0] ^= 1;
+                }
+
+                let mk1 = MasterKey::new(Secret::from_bytes(&master1));
+                let keys_old = MasterKeys::new(vec![Secret::from_bytes(&master1)]).unwrap();
+                let keys_rotated = MasterKeys::new(vec![
+                    Secret::from_bytes(&master2),
+                    Secret::from_bytes(&master1),
+                ])
+                .unwrap();
+                let keys_new_only = MasterKeys::new(vec![Secret::from_bytes(&master2)]).unwrap();
+
+                let kek = TenantKek::of(KekId(kek_id), Secret::from_bytes(&kek_bytes));
+                let sealed = KekObject::seal(&mk1, tenant, &kek);
+                prop_assert_eq!(sealed.len(), KEK_OBJECT_LEN);
+
+                let decoded = KekObject::decode(tenant, &sealed).unwrap();
+                let opened = decoded.open(&keys_old).unwrap();
+                prop_assert_eq!(opened.id, kek.id);
+                prop_assert_eq!(opened.key.expose(), &kek_bytes);
+
+                // Wrong tenant rejected on decode; missing master key rejected on open.
+                let wrong_tenant_res = KekObject::decode(other_tenant, &sealed);
+                prop_assert!(
+                    matches!(wrong_tenant_res, Err(Error::Unauthentic { tenant: t, .. }) if t == other_tenant),
+                    "expected Unauthentic for other_tenant, got {:?}",
+                    wrong_tenant_res
+                );
+                let missing_mk_res = decoded.open(&keys_new_only);
+                prop_assert!(
+                    matches!(missing_mk_res, Err(Error::UnknownMasterKey { tenant: t, .. }) if t == tenant),
+                    "expected UnknownMasterKey, got {:?}",
+                    missing_mk_res
+                );
+
+                // Resealing under rotated master keys yields a KEK object readable by new key alone.
+                let resealed = decoded.resealed(&keys_rotated).unwrap().unwrap();
+                let opened_new = KekObject::decode(tenant, &resealed)
+                    .unwrap()
+                    .open(&keys_new_only)
+                    .unwrap();
+                prop_assert_eq!(opened_new.id, kek.id);
+                prop_assert_eq!(opened_new.key.expose(), &kek_bytes);
+
+                // Flipping any single bit anywhere in a KEK object causes decode or open to fail.
+                let mut tampered_obj = sealed;
+                tampered_obj[obj_flip] ^= 1u8 << flip_bit;
+                let tampered_res = KekObject::decode(tenant, &tampered_obj)
+                    .and_then(|obj| obj.open(&keys_old));
+                prop_assert!(tampered_res.is_err());
+
+                // DEK wrapping under the tenant KEK.
+                let dek = Secret::from_bytes(&dek_bytes);
+                let wrapped = wrap(tenant, bucket, &kek, &dek);
+                prop_assert_eq!(wrapped.0.len(), WRAPPED_LEN);
+                prop_assert_eq!(kek_of(&wrapped), Ok((tenant, bucket, kek.id)));
+                let unwrapped = unwrap(tenant, bucket, &kek, &wrapped).unwrap();
+                prop_assert_eq!(unwrapped.expose(), &dek_bytes);
+
+                // Wrong tenant, wrong bucket, wrong KEK key, or wrong KEK ID all fail.
+                prop_assert!(unwrap(other_tenant, bucket, &kek, &wrapped).is_err());
+                prop_assert!(unwrap(tenant, other_bucket, &kek, &wrapped).is_err());
+                let mut wrong_kek_bytes = kek_bytes;
+                wrong_kek_bytes[0] ^= 1;
+                let wrong_key = TenantKek::of(kek.id, Secret::from_bytes(&wrong_kek_bytes));
+                prop_assert!(unwrap(tenant, bucket, &wrong_key, &wrapped).is_err());
+                let mut wrong_id_bytes = kek_id;
+                wrong_id_bytes[0] ^= 1;
+                let wrong_id = TenantKek::of(KekId(wrong_id_bytes), Secret::from_bytes(&kek_bytes));
+                prop_assert!(unwrap(tenant, bucket, &wrong_id, &wrapped).is_err());
+
+                // Flipping any single bit in the wrapped DEK fails.
+                let mut tampered_wrap = wrapped;
+                tampered_wrap.0[wrap_flip] ^= 1u8 << flip_bit;
+                prop_assert!(unwrap(tenant, bucket, &kek, &tampered_wrap).is_err());
+            }
+        }
+    }
 }
