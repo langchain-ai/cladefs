@@ -681,7 +681,7 @@ only), `allowed_gcp_projects`, `allowed_aws_accounts`, and `allow_local` (defaul
 
 ## Peer networking and sites
 
-Hosts sharing a bucket can serve cached parts to one another (`GetPart`), run CAS peer RPCs, and
+Hosts sharing a bucket can serve cached parts to one another (`GetPart`) and
 live-migrate ephemeral cells over `[peers]`:
 
 - **`[peers].address`:** this host's `HOST:PORT` bind/advertised address. Omit on standalone hosts
@@ -1103,14 +1103,6 @@ intra-build wire is unfrozen and mismatches fail with `EPROTONOSUPPORT`):
   refreshed every ~3m20s, deleted on close). If refresh cannot be confirmed within the 9-minute
   safety deadline or the pin is reaped, the daemon halts that open (`ESTALE`); close and reopen.
 
-### 5. Content-addressed blob store and action cache (`[cas]`)
-
-When `[cas].enabled = true`, `cladefsd` serves `cladefs.cas.v1` under its own bucket prefix
-(`[cas].prefix`, default `"_cas/"`, disjoint from cells, keys, and GC), governed by `[cas].disk`,
-`disk_bytes` (default 16 GiB), `memory_bytes` (default 256 MiB), `pack_bytes` (default 16 MiB),
-`flush_ms` (default 2000 ms), `large_blob_bytes` (default 2 MiB), `push_below_bytes` (default
-64 KiB), `index_entries` (default 1,048,576), and `manifest_secs` (default 30 s).
-
 ## Limits and sizing
 
 - **Forks of a live cell:** forking a cell without a `version` commits on that cell, so only its
@@ -1206,7 +1198,7 @@ Key metric families present from boot:
 | Family | What |
 |---|---|
 | `cladefsd_grpc_server_calls_total`, `_errors_total`, `_duration_seconds` | Control (`cladefs.cladefsd.v1.Cladefsd`) and peer (`cladefs.peer.v1.Peer`) gRPC calls, errors (including drain `UNAVAILABLE`), and full-lifecycle durations by `service` and `method`. |
-| `cladefsd_grpc_client_calls_total`, `_errors_total`, `_duration_seconds` | Outbound peer gRPC calls (parts, migrations, CAS). |
+| `cladefsd_grpc_client_calls_total`, `_errors_total`, `_duration_seconds` | Outbound peer gRPC calls (parts, migrations). |
 | `cladefsd_bucket_rewritable_wait_seconds` | Time spent waiting for per-object rewrite spacing (e.g. GCS's ~1/s per-object limit or `CLADEFS_BUCKET_REWRITE_EVERY`), labelled by `service` and `method` (`none` for background tasks). |
 | `cladefsd_migrations{state}`, `cladefsd_migrations_total{outcome}`, `cladefsd_migration_rounds_total`, `cladefsd_migration_sent_bytes_total`, `cladefsd_migration_taken_bytes_total`, `cladefsd_migrations_taken_given_up_total` | In-flight ephemeral migrations (`preparing`, `moving`, `taking`), outcomes (`prepared`, `aborted`, `accepted`, `refused`, `given_up`), rounds, bytes transferred, and timed-out/aborted incoming migrations (`[peers].migration_idle_secs`). |
 | `cladefsd_page_cache_bytes`, `_dirty_bytes`, `_writeback_bytes`, `_stuck_bytes`, `_limit_bytes`, `_dirty_limit_bytes`, `_flush_stalls_total`, `_flush_stalled_seconds_total`, `_flusher_died` | Cell page cache residency, dirty/writeback/stuck bytes, limits, writer stalls, and flusher health. |
@@ -1432,6 +1424,15 @@ matching `insecure_disable_mtls` on all hosts):
 - Ephemeral live migration checks format compatibility automatically; if a migration is refused due
   to an incompatible format, either migrate ephemeral cells to a host of the same build or
   promote/stop them before draining.
+- **Removed `[cas]` configuration and leftover `_cas/` objects:** the daemon's content-addressed
+  blob store and action cache (`cladefs.cas.v1`) has been removed. Because `cladefsd` rejects
+  unknown configuration sections at startup, remove any `[cas]` section from host TOML configs
+  before upgrading (otherwise `cladefsd` fails at boot with `unknown field \`cas\``). Existing
+  objects written under `_cas/` (or a custom configured prefix) are left untouched by `cladefsd`
+  and `cladefs-gc` (the collector only visits `tenants/` and ephemeral host prefixes). To reclaim
+  bucket storage once no host uses that prefix, delete it directly with your object-storage CLI or
+  a bucket lifecycle expiration rule (e.g. `aws s3 rm --recursive s3://<bucket>/_cas/`,
+  `gcloud storage rm --recursive gs://<bucket>/_cas/`, or `rclone purge`).
 
 ### Step-by-step host upgrade
 
@@ -1444,7 +1445,7 @@ matching `insecure_disable_mtls` on all hosts):
    - VM sockets, control API (`UNAVAILABLE`), mounted disks, remote exports (`Serve9p`/`ServeNfs`),
      and FUSE disk files stop accepting new work and flush/close;
    - any remaining VM connections are closed (VMs exit 158/160), in-flight requests and control
-     calls finish, open fork versions close, and CAS flushes.
+     calls finish, and open fork versions close.
    - under the default `[daemon].drain_mode = "bucket"` (ephemeral local NVMe hosts), every cell's
      uploader finishes uploading local commits to object storage, checkpoints if due, clears
      `Record::wal = None`, and stops.

@@ -466,9 +466,7 @@ async fn govern_disks(
         let headroom_spec = disk.policy_headroom().or(config.headroom);
         let fs_headroom = crate::governor::disk_headroom(sample.size, headroom_spec);
         // What it counts that its filesystem doesn't hold yet: this disk's cells' pages dirty in
-        // the cell page cache (board 5995) and the part cache's fills in flight. Unwritten CAS
-        // reservations live in `cas_pinned` (not `disk.held()`), so they are NOT subtracted here
-        // to avoid double-deducting them from `allowance` (review 571 #3675).
+        // the cell page cache (board 5995) and the part cache's fills in flight.
         let in_flight = disk.dirty.get().saturating_add(disk.cache_writing.get());
         let fs_allowance =
             crate::governor::disk_allowance(disk.held(), sample.free, in_flight, fs_headroom);
@@ -485,29 +483,17 @@ async fn govern_disks(
         let effective_size = disk.effective_capacity(sample.size);
         let cap_headroom = crate::governor::disk_headroom(effective_size, headroom_spec);
         let headroom = fs_headroom.min(cap_headroom);
-        // Reserve non-evictable CAS space out of the shared disk allowance for pressure, and
-        // subtract full live CAS usage (`max(cas, cas_pinned)`) when sizing the part cache so
-        // evictable CAS packs + part cache never exceed the shared disk cap (board 15951, review
-        // 570 #3661, review 571 #3674).
         let wal_used = disk.wal.get();
-        let spare = allowance
-            .saturating_sub(disk.cells.charged())
-            .saturating_sub(disk.cas_pinned.get())
-            .saturating_sub(wal_used);
-        let cas_used = disk.cas.get().max(disk.cas_pinned.get());
-        let part_cache_spare = allowance
-            .saturating_sub(disk.cells.charged())
-            .saturating_sub(cas_used)
-            .saturating_sub(wal_used);
-        // Derived first: each part cache shard on this disk keeps what the cells and CAS leave
-        // (capped by any per-disk `cache_cap`), down a band below it once it must give back, so
-        // that it doesn't evict at every look.
+        let spare = allowance.saturating_sub(disk.cells.charged()).saturating_sub(wal_used);
+        // Derived first: each part cache shard on this disk keeps what the cells leave (capped by
+        // any per-disk `cache_cap`), down a band below it once it must give back, so that it
+        // doesn't evict at every look.
         if let Some(cache) = &cache
             && let Some(held) = cache.bytes_on(disk)
         {
-            let limit = match held > part_cache_spare {
-                true => part_cache_spare.saturating_sub(headroom / 4),
-                false => part_cache_spare,
+            let limit = match held > spare {
+                true => spare.saturating_sub(headroom / 4),
+                false => spare,
             };
             if let Err(err) = cache.set_limit_on(disk, limit, sample.size).await {
                 log::warn!(
@@ -526,14 +512,6 @@ async fn govern_disks(
             pressure,
         );
         disk.govern(allowance, headroom, pressure);
-        // Trim evictable CAS packs on this disk when a lowered cap/allowance or part-cache usage
-        // leaves total CAS bytes above `spare_for_cas()` (review 571 #3674).
-        if let Some(cas) = daemon.cas.get()
-            && cas.uses_disk(disk)
-            && disk.cas.get() > disk.spare_for_cas()
-        {
-            cas.trim_disk();
-        }
         // Urged as it begins: each urging closes the cells' open segments, however little they
         // hold.
         if pressure && !was {
@@ -732,12 +710,7 @@ fn share(daemon: &Daemon, disk: &Arc<HostDisk>, (allowance, headroom): (u64, u64
         }
     }
     let allotted: u64 = on_disk.iter().map(|allotment| allotment.charged()).sum();
-    let others = disk
-        .cells
-        .charged()
-        .saturating_sub(allotted)
-        .saturating_add(disk.cas_pinned.get())
-        .saturating_add(disk.wal.get());
+    let others = disk.cells.charged().saturating_sub(allotted).saturating_add(disk.wal.get());
     let weighted: Vec<_> =
         on_disk.iter().enumerate().map(|(at, allotment)| (at as u64, allotment.weight())).collect();
     for (at, share) in crate::governor::shares(allowance.saturating_sub(others), &weighted) {
@@ -761,11 +734,17 @@ async fn lag_share_tracks_pressure_through_partial_recovery() {
     let mut errors = std::collections::HashSet::new();
     // Enter below 20 spare, recover through the band and leave at 25.
     // With 22 spare there is still no room for a tenant backlog.
-    for (pinned, share) in [(78, None), (81, Some(0)), (78, Some(0)), (75, None)] {
-        disk.cas_pinned.set(pinned);
+    // What takes the disk here is no allotment's: writes pledged on the disk itself, as the
+    // default tenant's cells' are, which `share` takes off first. Not its WAL bytes, which each
+    // look counts anew from the WAL volumes on it (`refresh_host_disk_wal_bytes`).
+    let mut pledged = 0;
+    for (used, share) in [(78, None), (81, Some(0)), (78, Some(0)), (75, None)] {
+        disk.cells.pledge(pledged, false);
+        disk.cells.pledge(used, true);
+        pledged = used;
         govern_disks(&daemon, std::slice::from_ref(disk), config, &mut errors).await;
         assert!(errors.is_empty());
         assert_eq!(disk.under_pressure(), share.is_some());
-        assert_eq!(allotment.lag_share(), share, "pinned {pinned}");
+        assert_eq!(allotment.lag_share(), share, "used {used}");
     }
 }

@@ -767,11 +767,9 @@ impl Shard {
                 kept.take(len);
                 // Publish `disk.cache` before re-checking both per-shard capacity AND aggregate
                 // `disk.cache` across sibling shards sharing the same `HostDisk` (Dekker exclusion
-                // with concurrent CAS and sibling-shard fills; review 571 #3674, review 578 #3721).
+                // with concurrent sibling-shard fills; review 578 #3721).
                 std::sync::atomic::fence(Ordering::SeqCst);
-                if kept.bytes > self.capacity()
-                    || kept.disk.cache.get() > kept.disk.spare_for_part_cache()
-                {
+                if kept.bytes > self.capacity() || kept.disk.cache.get() > kept.disk.spare() {
                     kept.give(len);
                     fits = false;
                 }
@@ -887,9 +885,7 @@ impl Shard {
             if fits {
                 kept.take(len);
                 std::sync::atomic::fence(Ordering::SeqCst);
-                if kept.bytes > self.capacity()
-                    || kept.disk.cache.get() > kept.disk.spare_for_part_cache()
-                {
+                if kept.bytes > self.capacity() || kept.disk.cache.get() > kept.disk.spare() {
                     kept.give(len);
                     fits = false;
                 }
@@ -977,9 +973,7 @@ impl Shard {
             if fits {
                 kept.take(len);
                 std::sync::atomic::fence(Ordering::SeqCst);
-                if kept.bytes > self.capacity()
-                    || kept.disk.cache.get() > kept.disk.spare_for_part_cache()
-                {
+                if kept.bytes > self.capacity() || kept.disk.cache.get() > kept.disk.spare() {
                     kept.give(len);
                     fits = false;
                 }
@@ -1072,7 +1066,7 @@ impl Shard {
             Some(cap) => base.min(cap),
             None => base,
         };
-        capped.min(self.files.disk().spare_for_part_cache())
+        capped.min(self.files.disk().spare())
     }
 
     pub(super) fn allows_fills(&self) -> bool {

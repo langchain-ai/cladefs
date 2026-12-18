@@ -314,7 +314,7 @@ pub async fn start(config: Config) -> io::Result<Server> {
     let service = Service::new(machines.clone());
     let (routes, external_health) = match &embedded_daemon {
         Some(daemon) => {
-            // Embedded mode: cladefs's daemon's control API (Cladefsd, Cas, and its health
+            // Embedded mode: cladefs's daemon's control API (Cladefsd and its health
             // service) alongside machined's own on each endpoint.
             let routes = daemon
                 .control_service()

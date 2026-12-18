@@ -1602,7 +1602,7 @@ async fn govern_every(daemon: Arc<Daemon>, headroom: u64, floor: u64) {
 /// question 733): its caches', what a governed daemon's governor allows it, constant here, the
 /// extent cache and every cache the governor trims within its allowance
 /// ([`super::memory::govern_with_on`]: the cells' page cache, the parts held for framings, the
-/// recent parts and tails, the framings' spare buffers, the CAS's, the decoded maps kept), and its
+/// recent parts and tails, the framings' spare buffers, the decoded maps kept), and its
 /// tenants' bytes in flight within a quarter of it; and the bounds of its work that went by a
 /// governed host's defaults, scaled to it: its uploads' memory and its cells' dirty pages. The
 /// rest of its work keeps its own bounds, as a governed daemon's headroom takes them

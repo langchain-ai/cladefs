@@ -285,7 +285,6 @@ jobs:
               "./cladefsd/v1:^FuzzWithErrnoInterceptor$" \
               "./cladefsd/v1:^FuzzLocalErrnoMapping$" \
               "./cladefsd/v1:^FuzzCladefsdProtoWire$" \
-              "./cas/v1:^FuzzCasProtoWire$" \
               "./machined/v1:^FuzzMachinedProtoWire$"; do
               pkg="${pair%%:*}"
               fn="${pair#*:}"

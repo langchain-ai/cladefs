@@ -166,13 +166,6 @@ log_format = "json"
 # threads = 4
 # max_connections = 64
 
-# Content-addressed blob store and action cache (cladefs.cas.v1; board 15894).
-# [cas]
-# enabled = true
-# prefix = "_cas/"
-# disk_bytes = "16GiB"
-# memory_bytes = "256MiB"
-
 # --- CLI & garbage collector --------------------------------------------------
 
 [ctl]

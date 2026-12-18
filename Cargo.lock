@@ -995,16 +995,13 @@ dependencies = [
  "object_store",
  "opentelemetry_sdk",
  "proptest",
- "prost 0.14.4",
  "rand 0.10.3",
  "rusqlite",
  "rustls",
  "serde_json",
- "sha2 0.11.0",
  "sqlite_cladefs",
  "tar",
  "tempfile",
- "tokio-stream",
  "tonic-health",
  "url",
 ]
@@ -1281,7 +1278,6 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
- "sha2 0.11.0",
  "shuttle",
  "tempfile",
  "tokio-stream",
@@ -1290,7 +1286,6 @@ dependencies = [
  "unkernel_host",
  "url",
  "zerocopy",
- "zstd",
 ]
 
 [[package]]

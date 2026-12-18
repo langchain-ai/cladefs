@@ -40,7 +40,7 @@ _PORTABLE_EXAMPLES = [
     "cell-bench",
 ]
 
-# Native OS filesystem benchmark (measures real `host_fs`, `O_DIRECT`, and native `cladefsd` CAS).
+# Native OS filesystem benchmark (measures real `host_fs`, `O_DIRECT`, and storage subsystems).
 cladefs_rust_binary(
     name = "fs-bench",
     srcs = [

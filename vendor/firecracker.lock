@@ -1226,14 +1226,12 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
- "sha2 0.11.1",
  "tokio-stream",
  "tonic-health",
  "tower",
  "unkernel_host",
  "url",
  "zerocopy",
- "zstd",
 ]
 
 [[package]]

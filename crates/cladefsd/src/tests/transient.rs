@@ -1311,36 +1311,6 @@ impl Rig {
                 Err(status) if status.code() == tonic::Code::NotFound => Ok(()),
                 other => Err(Failure::Other(format!("missing peer part: {other:?}"))),
             },
-            Surface::Cas => {
-                use crate::cas::proto::*;
-                let cas = crate::testing_control::Cas::connect(&services.control)?;
-                let data = pattern(round as u8, BLOCK);
-                let digest =
-                    Digest { sha256: crate::cas::sha256(&data).to_vec(), size: data.len() as u64 };
-                let blob =
-                    PutBlobRequest { digest: Some(digest.clone()), data: data.clone(), offset: 0 };
-                let failed = |err: tonic::Status| Failure::Other(err.to_string());
-                let put = cas
-                    .call(async |c| {
-                        c.batch_put_blobs(BatchPutBlobsRequest { blobs: vec![blob] }).await
-                    })
-                    .map_err(failed)?;
-                let [status] = put.statuses.as_slice() else {
-                    panic!("one put must have one status")
-                };
-                if status.code != 0 {
-                    return Err(Failure::Other(format!("put: {status:?}")));
-                }
-                let get = BatchGetBlobsRequest { digests: vec![digest], ..Default::default() };
-                let reply = cas.call(async |c| c.batch_get_blobs(get).await).map_err(failed)?;
-                let [blob] = reply.blobs.as_slice() else { panic!("one get must have one result") };
-                let status = blob.status.as_ref().expect("missing blob status");
-                if status.code != 0 {
-                    return Err(Failure::Other(format!("get: {status:?}")));
-                }
-                assert_eq!(blob.data, data);
-                Ok(())
-            }
         }
     }
 }
@@ -1425,10 +1395,10 @@ fn managed_surfaces_recover_after_fault_windows() {
                     assert_eq!(expected, Some(Errno::EMFILE));
                     assert!(message.contains("accepting: Too many open files"), "{message}");
                 }
-                // Peer and CAS responses carry gRPC statuses instead of a host errno.
+                // Peer responses carry gRPC statuses instead of a host errno.
                 Err(Failure::Other(message)) => {
                     assert!(
-                        expected.is_some() && matches!(surface, Surface::Peer | Surface::Cas),
+                        expected.is_some() && matches!(surface, Surface::Peer),
                         "window {index}, {surface:?}: {message}"
                     );
                 }

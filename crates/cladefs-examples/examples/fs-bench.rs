@@ -8,7 +8,7 @@
 //! Measures throughput (`ops/s`), per-request wall latency (`mean`, `p50`, `p99`), CPU time
 //! (`getrusage`), and process-wide heap allocations (`allocs/op`, `bytes/op`, `peak KiB`) across
 //! both raw `host_fs` operations (buffered and `O_DIRECT`) and previously unbenchmarked
-//! `host_fs`-heavy subsystems (`part-cache`, `ephemeral-host`, `cas-store`, plus `local-cell` with
+//! `host_fs`-heavy subsystems (`part-cache`, `ephemeral-host`, plus `local-cell` with
 //! allocation accounting).
 //!
 //! Usage:
@@ -16,7 +16,7 @@
 //! fs-bench [CASE...]
 //! ```
 //!
-//! Cases: `raw-io`, `raw-meta`, `part-cache`, `ephemeral-host`, `local-cell`, `cas-store`
+//! Cases: `raw-io`, `raw-meta`, `part-cache`, `ephemeral-host`, `local-cell`
 //! (default: all). `CLADEFS_BENCH_DIR` overrides the directory used for benchmark files.
 
 pub mod bench;
@@ -692,175 +692,6 @@ async fn bench_local_cell() {
     cell.close().await.unwrap();
 }
 
-/// In-process `cladefsd` CAS (`cas::store`, 29 `host_fs` sites): BatchPutBlobs + Flush + BatchGetBlobs.
-#[cfg(all(target_os = "linux", not(madsim)))]
-async fn bench_cas_store() {
-    use cladefs::cladefsd::Daemon;
-    use cladefs::cladefsd::cas::proto::{
-        BatchGetBlobsRequest, BatchPutBlobsRequest, Digest, FlushRequest, PutBlobRequest,
-    };
-    use cladefs::config::{Config, DiskEntryConfig, PlacementSpec};
-    use cladefs::testing::Cas;
-
-    let dir = bench_dir();
-    let disk = dir.path().join("disk0");
-    let key_path = dir.path().join("master.key");
-    local_cell::upload::blocking(|| {
-        host_fs::create_dir_all(&disk)?;
-        host_fs::write(&key_path, [0x42u8; 32])
-    })
-    .unwrap();
-    let control = dir.path().join("control.sock");
-
-    let mut cfg = Config::default();
-    cfg.daemon.control_socket = Some(control.clone());
-    cfg.daemon.token = Some(1);
-    cfg.bucket.url = Some("memory:///cas-bench".to_owned());
-    cfg.kms.master_key_file = Some(key_path);
-    cfg.memory.bytes = Some(cladefs::config::ByteSize(512 << 20));
-    cfg.disks.push(DiskEntryConfig {
-        id: Some("disk0".to_owned()),
-        path: disk,
-        cap: None,
-        headroom: None,
-        cache_cap: None,
-        dirty_budget: None,
-        placement: PlacementSpec::ReadWrite,
-        durable: false,
-    });
-    cfg.cas.enabled = true;
-    cfg.cas.flush_ms = Some(3_600_000);
-    cfg.cas.manifest_secs = Some(60);
-
-    let daemon = Daemon::with_host(cladefs::Host::new());
-    daemon.boot_embedded(cfg).await.unwrap();
-
-    // Connect from a blocking thread because `testing::Cas` owns a current-thread runtime.
-    let cas = tokio::task::spawn_blocking(move || Cas::connect(&control).unwrap()).await.unwrap();
-    let cas = Arc::new(cas);
-
-    for &(label, blob_size, batches, batch_len) in
-        &[("4k", 4096usize, 50usize, 16usize), ("64k", 65536, 30, 8)]
-    {
-        let all_batches: Vec<Vec<(Digest, Vec<u8>)>> = (0..batches)
-            .map(|b| {
-                (0..batch_len)
-                    .map(|j| {
-                        let data = pattern(((b * batch_len + j + 1) * blob_size) as u64, blob_size);
-                        let sha = cladefs::cladefsd::cas::sha256(&data).to_vec();
-                        (Digest { sha256: sha, size: data.len() as u64 }, data)
-                    })
-                    .collect()
-            })
-            .collect();
-
-        // BatchPutBlobs (pre-build requests outside the allocation snapshot)
-        let put_name = format!("cas-store/put-{label}x{batch_len}");
-        let put_reqs: Vec<BatchPutBlobsRequest> = all_batches
-            .iter()
-            .map(|batch| BatchPutBlobsRequest {
-                blobs: batch
-                    .iter()
-                    .map(|(d, data)| PutBlobRequest {
-                        digest: Some(d.clone()),
-                        data: data.clone(),
-                        offset: 0,
-                    })
-                    .collect(),
-            })
-            .collect();
-        let c = Arc::clone(&cas);
-        let (wall, mut lats, cpu_us, alloc) = tokio::task::spawn_blocking(move || {
-            let mut lats = Vec::with_capacity(batches);
-            let snap = heap::Snapshot::start();
-            let cpu0 = cpu_micros();
-            let t0 = Instant::now();
-            for req in put_reqs {
-                let s = Instant::now();
-                let resp = c.call(async |client| client.batch_put_blobs(req).await).unwrap();
-                let elapsed = s.elapsed();
-                assert_eq!(resp.statuses.len(), batch_len, "cas-store put status count mismatch");
-                for st in &resp.statuses {
-                    assert_eq!(
-                        st.code, 0,
-                        "cas-store put failed: code={} msg={}",
-                        st.code, st.message
-                    );
-                }
-                lats.push(elapsed);
-            }
-            (t0.elapsed(), lats, cpu_micros() - cpu0, snap.elapsed())
-        })
-        .await
-        .unwrap();
-        Table::Fs.report(&put_name, batches, wall, &mut lats, cpu_us, alloc);
-
-        // Flush packs to disk + bucket
-        let c = Arc::clone(&cas);
-        tokio::task::spawn_blocking(move || {
-            c.call(async |client| client.flush(FlushRequest {}).await).unwrap();
-        })
-        .await
-        .unwrap();
-
-        // BatchGetBlobs (pre-build requests and expected digests outside the snapshot)
-        let get_name = format!("cas-store/get-{label}x{batch_len}");
-        let get_reqs: Vec<(BatchGetBlobsRequest, Vec<Digest>)> = all_batches
-            .iter()
-            .map(|batch| {
-                let digests: Vec<Digest> = batch.iter().map(|(d, _)| d.clone()).collect();
-                (
-                    BatchGetBlobsRequest { digests: digests.clone(), hint_peer: String::new() },
-                    digests,
-                )
-            })
-            .collect();
-        let c = Arc::clone(&cas);
-        let (wall, mut lats, cpu_us, alloc) = tokio::task::spawn_blocking(move || {
-            let mut lats = Vec::with_capacity(batches);
-            let snap = heap::Snapshot::start();
-            let cpu0 = cpu_micros();
-            let t0 = Instant::now();
-            for (req, expected) in get_reqs {
-                let s = Instant::now();
-                let resp = c.call(async |client| client.batch_get_blobs(req).await).unwrap();
-                let elapsed = s.elapsed();
-                assert_eq!(resp.blobs.len(), expected.len(), "cas-store get blob count mismatch");
-                for (blob, want) in resp.blobs.iter().zip(&expected) {
-                    let st = blob.status.as_ref().expect("cas-store get missing BlobStatus");
-                    assert_eq!(
-                        st.code, 0,
-                        "cas-store get failed: code={} msg={}",
-                        st.code, st.message
-                    );
-                    assert_eq!(st.digest.as_ref(), Some(want), "cas-store get digest mismatch");
-                    assert_eq!(
-                        blob.data.len() as u64,
-                        want.size,
-                        "cas-store get payload length mismatch"
-                    );
-                }
-                lats.push(elapsed);
-            }
-            (t0.elapsed(), lats, cpu_micros() - cpu0, snap.elapsed())
-        })
-        .await
-        .unwrap();
-        Table::Fs.report(&get_name, batches, wall, &mut lats, cpu_us, alloc);
-    }
-
-    daemon.stop_serving().await;
-    tokio::task::spawn_blocking(move || {
-        drop(cas);
-        drop(daemon);
-    })
-    .await
-    .unwrap();
-}
-
-#[cfg(not(all(target_os = "linux", not(madsim))))]
-async fn bench_cas_store() {}
-
 fn main() {
     let selected: Vec<String> = std::env::args().skip(1).collect();
     let run_case = |name: &str| selected.is_empty() || selected.iter().any(|s| s == name);
@@ -882,9 +713,6 @@ fn main() {
         }
         if run_case("local-cell") {
             bench_local_cell().await;
-        }
-        if run_case("cas-store") {
-            bench_cas_store().await;
         }
     });
 }

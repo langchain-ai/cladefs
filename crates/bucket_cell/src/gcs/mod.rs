@@ -53,8 +53,7 @@ use tonic::metadata::{AsciiMetadataValue, MetadataMap};
 use tonic::transport::{Channel, Endpoint};
 use v2::storage_client::StorageClient;
 
-/// Where Cloud Storage's gRPC API is, which `object_store`'s JSON client called its base URL: the
-/// same host, which a bucket's `.origin` names (board 16098).
+/// Where Cloud Storage's gRPC API is, which `object_store`'s JSON client called its base URL.
 pub(crate) const ENDPOINT: &str = "https://storage.googleapis.com";
 
 /// What its errors name as their store.
@@ -494,23 +493,6 @@ impl Gcs {
             }
         })
         .boxed()
-    }
-    /// Streams `size` bytes from `file` to `path` with atomic create-if-absent (`Mode::Create`)
-    /// and pre-finalize `expected_sha256` verification (board 15908, review 861 #5034/#5035/#5037).
-    pub(crate) async fn put_file_create(
-        &self,
-        path: &Path,
-        file: Arc<host_fs::File>,
-        size: u64,
-        expected_sha256: [u8; 32],
-    ) -> object_store::Result<PutResult> {
-        let object = write::put_file_create(self, path, file, size, expected_sha256).await?;
-        let generation = Some(object.generation.to_string());
-        Ok(PutResult {
-            e_tag: generation.clone(),
-            version: generation,
-            extensions: Default::default(),
-        })
     }
 }
 

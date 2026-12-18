@@ -117,7 +117,6 @@ daemon_surfaces! {
     pub mod control => [Control],
     mod grants => [Granted],
     pub mod peers => [Peer],
-    pub mod cas => [Cas],
 }
 
 mod boot;

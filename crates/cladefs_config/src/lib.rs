@@ -170,9 +170,6 @@ pub struct Config {
     /// workers.
     #[serde(default)]
     pub serve_nfs: ServeNfsConfig,
-    /// The daemon's content-addressed blob store and action cache (`cladefs.cas.v1`, board 15894).
-    #[serde(default)]
-    pub cas: CasConfig,
     /// `cladefsctl` client defaults.
     #[serde(default)]
     pub ctl: CtlConfig,
@@ -505,7 +502,7 @@ pub struct PeersConfig {
     #[serde(default)]
     pub address: Option<String>,
     /// Optional locality / datacenter / private-network site identifier (e.g. `"home-lan"`,
-    /// `"vultr-cdg"`). Direct mTLS TCP peering (`GetPart`, CAS peer RPCs, live migration) is
+    /// `"vultr-cdg"`). Direct mTLS TCP peering (`GetPart`, live migration) is
     /// strictly intra-site; hosts in different sites sharing a bucket exchange data through the
     /// bucket alone. Omit for the default unscoped site.
     #[serde(default)]
@@ -624,134 +621,6 @@ pub struct GcConfig {
     /// Maximum consecutive refused passes before aborting sweep.
     #[serde(default)]
     pub max_refused_passes: Option<usize>,
-}
-
-/// `[cas]` section: the daemon's content-addressed blob store and action cache (`cladefs.cas.v1`,
-/// board 15894), kept under its own prefix of the home bucket, apart from every cell's.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CasConfig {
-    /// Whether the daemon serves `cladefs.cas.v1` (and its peers' CAS calls).
-    #[serde(default)]
-    pub enabled: bool,
-    /// The prefix of the home bucket its objects go under (default [`CasConfig::DEFAULT_PREFIX`]):
-    /// ending with `/`, of letters, digits, `_`, `-`, `.` and `/` alone, and none of cladefs's
-    /// cells' (`tenants/`), nor the bucket's own records'.
-    #[serde(default)]
-    pub prefix: Option<String>,
-    /// The managed disk (`[[disks]]` ID) its packs are kept on: the first one if unset.
-    #[serde(default)]
-    pub disk: Option<String>,
-    /// The most its packs take of that disk (default 16 GiB): those in the bucket already are given
-    /// back past it, and puts refused while those not yet uploaded fill it.
-    #[serde(default)]
-    pub disk_bytes: Option<ByteSize>,
-    /// The most memory its recent blobs take (default 256 MiB), within the daemon's governed
-    /// memory.
-    #[serde(default)]
-    pub memory_bytes: Option<ByteSize>,
-    /// A pack is closed and uploaded once its blobs take this much (default 16 MiB; 1 MiB to 256
-    /// MiB).
-    #[serde(default)]
-    pub pack_bytes: Option<ByteSize>,
-    /// A pack is closed and uploaded at most this long after its first blob (default 2000 ms; a
-    /// day at most).
-    #[serde(default)]
-    pub flush_ms: Option<u64>,
-    /// Blobs of this many bytes or more are packs of their own, uploaded at once (default 2 MiB).
-    #[serde(default)]
-    pub large_blob_bytes: Option<ByteSize>,
-    /// Blobs below this many bytes are given to their owner with their location (default 64 KiB;
-    /// 0 for none).
-    #[serde(default)]
-    pub push_below_bytes: Option<ByteSize>,
-    /// The most blobs whose locations the daemon keeps in memory (default 1048576).
-    #[serde(default)]
-    pub index_entries: Option<u64>,
-    /// How often the daemon writes the index manifest of the packs it uploaded since its last
-    /// (default 30 s; a day at most).
-    #[serde(default)]
-    pub manifest_secs: Option<u64>,
-}
-
-impl CasConfig {
-    /// The prefix of the home bucket the CAS's objects go under unless `prefix` says another.
-    pub const DEFAULT_PREFIX: &'static str = "_cas/";
-
-    /// The longest prefix it takes: its packs' keys, `<prefix>packs/<yyyymmdd>/<32 hex>.pack`,
-    /// within the 512 bytes the CAS's formats name a key in (cladefsd's `cas::format::MAX_KEY`,
-    /// which asserts it; review 501 finding 3173).
-    pub const MAX_PREFIX: usize = 460;
-
-    /// The longest `flush_ms` and `manifest_secs` it takes: a day. Another host reads the
-    /// manifests of today and yesterday alone as it keeps up; and a deadline this far off is one
-    /// a clock holds (review 501 finding 3179).
-    pub const MAX_FLUSH_MS: u64 = 86_400_000;
-    pub const MAX_MANIFEST_SECS: u64 = 86_400;
-
-    /// The prefix its objects go under.
-    pub fn prefix(&self) -> &str {
-        self.prefix.as_deref().unwrap_or(Self::DEFAULT_PREFIX)
-    }
-
-    /// Validates a CAS key prefix against the full config grammar (also reused when decoding
-    /// persisted `.origin` markers; review 578 #3720).
-    pub fn validate_prefix(prefix: &str) -> Result<(), String> {
-        let allowed = |byte: u8| byte.is_ascii_alphanumeric() || b"_-./".contains(&byte);
-        if prefix.len() < 2
-            || prefix.len() > Self::MAX_PREFIX
-            || !prefix.ends_with('/')
-            || prefix.starts_with('/')
-            || !prefix.bytes().all(allowed)
-            || prefix.split('/').any(|part| part == "." || part == "..")
-            || prefix.contains("//")
-        {
-            return Err(format!(
-                "cas.prefix {prefix:?}: a relative key prefix ending with `/`, of letters, digits, \
-                 `_`, `-`, `.` and `/` alone, of {} bytes at most",
-                Self::MAX_PREFIX
-            ));
-        }
-        // What cladefs keeps at the bucket's root (`bucket_cell::layout`): its tenants' cells, its
-        // buckets' record, its events, its gates (`formats`, `metadata.json`), its identity, its object IDs' blocks, and its
-        // ephemeral cells' references.
-        let first = prefix.split('/').next().unwrap_or_default();
-        let ours =
-            ["tenants", "buckets", "events", "formats", "metadata.json", "identity", "objectid"];
-        if ours.contains(&first) || first.starts_with("ephemeral") {
-            return Err(format!("cas.prefix {prefix:?}: cladefs's own objects are under {first}/"));
-        }
-        Ok(())
-    }
-
-    /// Checks what it says, if enabled.
-    fn validate(&self) -> Result<(), String> {
-        if !self.enabled {
-            return Ok(());
-        }
-        Self::validate_prefix(self.prefix())?;
-        let bytes = |name: &str, value: Option<ByteSize>, (least, most): (u64, u64)| match value {
-            Some(value) if !(least..=most).contains(&value.bytes()) => {
-                Err(format!("cas.{name} must be {least} to {most} bytes, got {}", value.bytes()))
-            }
-            _ => Ok(()),
-        };
-        bytes("disk_bytes", self.disk_bytes, (64 << 20, u64::MAX))?;
-        bytes("memory_bytes", self.memory_bytes, (0, u64::MAX))?;
-        bytes("pack_bytes", self.pack_bytes, (1 << 20, 256 << 20))?;
-        bytes("large_blob_bytes", self.large_blob_bytes, (64 << 10, 48 << 20))?;
-        bytes("push_below_bytes", self.push_below_bytes, (0, 1 << 20))?;
-        if self.flush_ms.is_some_and(|ms| !(1..=Self::MAX_FLUSH_MS).contains(&ms)) {
-            return Err(format!("cas.flush_ms must be 1 to {}", Self::MAX_FLUSH_MS));
-        }
-        if self.manifest_secs.is_some_and(|secs| !(1..=Self::MAX_MANIFEST_SECS).contains(&secs)) {
-            return Err(format!("cas.manifest_secs must be 1 to {}", Self::MAX_MANIFEST_SECS));
-        }
-        if self.index_entries.is_some_and(|entries| entries < 1024) {
-            return Err("cas.index_entries must be 1024 or more".to_owned());
-        }
-        Ok(())
-    }
 }
 
 /// Shared `unkernel` Wasm/Linux runtime paths used by in-process remote filesystem exports
@@ -1304,7 +1173,6 @@ impl Config {
                 "gc.max_requests_per_second must be finite and positive, got {rps:?}"
             ));
         }
-        self.cas.validate()?;
         self.serve_9p.validate()?;
         self.serve_nfs.validate()?;
         self.fuse.validate()?;
@@ -1471,9 +1339,12 @@ mod tests {
             "[wal]\nmax_bytes = \"1GiB\"\n",
             "[wal]\nreserve_bytes = \"16GiB\"\n",
             "[[disks]]\npath = \"/mnt/nvme0\"\nwal_dir = \"/mnt/nvme0/wal\"\n",
+            "[cas]\nenabled = true\n",
         ] {
             let err = Config::from_toml_str(legacy).unwrap_err();
             assert!(err.contains("unknown field"), "expected unknown field for {legacy:?}: {err}");
         }
+        let cas_err = Config::from_toml_str("[cas]\nenabled = true\n").unwrap_err();
+        assert!(cas_err.contains("unknown field `cas`"), "{cas_err}");
     }
 }

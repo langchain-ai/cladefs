@@ -82,13 +82,7 @@ pub struct ObjectBucket {
     /// cladefs: whether it lists as S3 Express One Zone's and GCS Rapid's directory buckets do
     /// (doc-33, Keys; [`ObjectBucket::as_directory`]): tests' alone.
     directory: bool,
-    /// Effective resolved cloud destination bound into CAS `.origin` markers (board 16098).
-    origin_endpoint: String,
-    /// Pre-board-16098 legacy endpoint string used solely to recognize and upgrade existing
-    /// `.origin` markers on formatted buckets whose `(number, id)` identity matches (review 595
-    /// #3761).
-    legacy_origin_endpoint: String,
-    /// Backend-specific streaming create-if-absent handler ([`Self::put_file_create`], board 15908).
+    /// Backend-specific S3 multipart create handler for large objects (board 17253).
     file_create: FileCreate,
 }
 
@@ -104,8 +98,7 @@ pub use probe::*;
 pub use s3_multipart::*;
 pub use stats::*;
 
-/// How a bucket performs streaming atomic create-if-absent uploads ([`ObjectBucket::put_file_create`],
-/// board 15908).
+/// Backend-specific create-if-absent handler for large S3 multipart uploads (board 17253).
 #[derive(Clone, Debug)]
 pub(crate) enum FileCreate {
     /// S3/R2/S3 Express via native multipart upload with `If-None-Match: *` on completion.
@@ -118,14 +111,8 @@ pub(crate) enum FileCreate {
         multipart: S3MultipartConfig,
         faults: Option<Arc<crate::faults::Faults>>,
     },
-    /// Local file bucket, staged and atomically hard-linked under the directory flock.
-    Local(crate::local::Local),
-    /// In-memory / test store in this process.
-    InProcess,
-    /// Cloud Storage over gRPC (`BidiWriteObject` + `MoveObject` create-if-absent).
-    Gcs { gcs: Arc<crate::gcs::Gcs>, faults: Option<Arc<crate::faults::Faults>> },
-    /// Azure / generic `ObjectStore` via multipart staging + `CopyMode::Create`.
-    Staged,
+    /// Standard `ObjectStore::put_opts` create path.
+    Standard,
 }
 /// cladefs: how long after GCS takes a write of an object it takes another: about one a second,
 /// refusing more with `429 Too Many Requests` ("The rate of change requests to the object ...
@@ -348,21 +335,8 @@ impl ObjectBucket {
             clock: Clock::Host,
             ratchet: Arc::new(default_ratchet()),
             directory: false,
-            origin_endpoint: String::new(),
-            legacy_origin_endpoint: String::new(),
-            file_create: FileCreate::InProcess,
+            file_create: FileCreate::Standard,
         }
-    }
-
-    /// Effective resolved cloud destination bound into CAS `.origin` markers (board 16098).
-    pub fn origin_endpoint(&self) -> &str {
-        &self.origin_endpoint
-    }
-
-    /// Pre-board-16098 legacy endpoint string for safe formatted-bucket `.origin` upgrades
-    /// (review 595 #3761).
-    pub fn legacy_origin_endpoint(&self) -> &str {
-        &self.legacy_origin_endpoint
     }
 
     /// Attaches a shared host [`formats::Ratchet`] to this bucket (doc-28).
@@ -373,19 +347,10 @@ impl ObjectBucket {
     /// cladefs: the bucket `reached` reaches ([`reach`]), spacing its writes of a key as its
     /// backend needs.
     pub(crate) fn reached(reached: Reached) -> Self {
-        let Reached {
-            objects,
-            no_retry,
-            pages,
-            prefix,
-            rewrite_every,
-            clock,
-            origin_endpoint,
-            legacy_origin_endpoint,
-            file_create,
-        } = reached;
+        let Reached { objects, no_retry, pages, prefix, rewrite_every, clock, file_create } =
+            reached;
         let bucket = Self::paged(objects, pages, &prefix).rewriting_every(rewrite_every);
-        Self { no_retry, clock, origin_endpoint, legacy_origin_endpoint, file_create, ..bucket }
+        Self { no_retry, clock, file_create, ..bucket }
     }
 
     /// cladefs: the same bucket, each write of a key at least `every` after the last of it was
@@ -951,9 +916,8 @@ impl ObjectBucket {
     }
 
     /// Like [`Bucket::put`], but executes at most a single HTTP request with zero `object_store`
-    /// SDK retries so callers that must revalidate payload contents before retrying (such as CAS
-    /// action publication against concurrent pack retirement; review 556 #3582) retain retry
-    /// ownership.
+    /// SDK retries so callers that must not silently replay a create after observing its outcome
+    /// (such as `RoutedBucket::create_reader_reference`) retain retry ownership.
     pub async fn put_once(
         &self,
         key: &str,
@@ -962,115 +926,6 @@ impl ObjectBucket {
     ) -> Result<Version, Error> {
         let backend = self.no_retry.as_ref().unwrap_or(&self.backend).clone();
         self.object_put_on(backend, key, bytes, mode, false).await
-    }
-
-    /// Streams `size` bytes from `file` (bypassing the host OS page cache via `direct::read_at`)
-    /// into `key` with atomic create-if-absent semantics across every supported backend (`Local`,
-    /// `Gcs`, S3/R2/S3 Express, `InMemory`, and Azure/generic `ObjectStore`) while verifying
-    /// `expected_sha256` before finalizing so multi-hundred-MiB / GiB CAS packs are never buffered
-    /// whole in memory, never overwrite an existing key, and never publish bytes that flipped on
-    /// disk between verification and upload (board 15908, review 861 #5034/#5035/#5037/#5051).
-    pub async fn put_file_create(
-        &self,
-        key: &str,
-        file: Arc<host_fs::File>,
-        size: u64,
-        expected_sha256: [u8; 32],
-    ) -> Result<Version, PutFileError> {
-        let path = self.path(key);
-        let upload_kind = Upload::of(key);
-        let mut slot = self.rewrites.acquire(&path).await;
-        let _turn = self.counts.turns[Request::Create as usize].turn().await;
-        let timed = self.counts.request(Request::Create, Some(&path));
-        if let Some(slot) = slot.as_mut() {
-            slot.arm();
-        }
-        let res = match &self.file_create {
-            FileCreate::Local(local) => {
-                local.put_file_create(&path, file, size, expected_sha256, self.random_u64()).await
-            }
-            FileCreate::Gcs { gcs, faults } => {
-                let admit = match faults {
-                    Some(faults) => crate::faults::admit(faults, crate::faults::Op::Write, size)
-                        .await
-                        .map(|_| ()),
-                    None => Ok(()),
-                };
-                match admit {
-                    Ok(()) => gcs.put_file_create(&path, file, size, expected_sha256).await,
-                    Err(err) => Err(err),
-                }
-            }
-            FileCreate::HttpS3 {
-                s3,
-                client,
-                region,
-                s3_express,
-                skip_signature,
-                multipart,
-                faults,
-            } => {
-                let admit = match faults {
-                    Some(faults) => crate::faults::admit(faults, crate::faults::Op::Write, size)
-                        .await
-                        .map(|_| ()),
-                    None => Ok(()),
-                };
-                match admit {
-                    Ok(()) => {
-                        s3_multipart_create(
-                            s3,
-                            client,
-                            region,
-                            *s3_express,
-                            *skip_signature,
-                            multipart,
-                            &path,
-                            file,
-                            size,
-                            expected_sha256,
-                        )
-                        .await
-                    }
-                    Err(err) => Err(err),
-                }
-            }
-            FileCreate::InProcess => {
-                in_process_put_file_create(
-                    self.backend.as_ref(),
-                    &path,
-                    file,
-                    size,
-                    expected_sha256,
-                )
-                .await
-            }
-            FileCreate::Staged => {
-                staged_multipart_create(
-                    self.backend.clone(),
-                    &path,
-                    file,
-                    size,
-                    expected_sha256,
-                    self.random_u64(),
-                )
-                .await
-            }
-        };
-        if let Some(slot) = slot {
-            slot.wrote();
-        }
-        if let Err(object_store::Error::Generic { source, .. }) = &res
-            && let Some(mismatch) = source.downcast_ref::<IntegrityMismatch>()
-        {
-            let msg = mismatch.0.clone();
-            // Record failure metrics/timing before returning the unwrapped integrity error.
-            let _ = timed.answered(res, |_| 0);
-            return Err(PutFileError::Integrity(msg));
-        }
-        let result = timed.answered(res, |_| size as usize).map_err(PutFileError::Bucket)?;
-        self.counts.uploaded[upload_kind as usize].fetch_add(size, Ordering::Relaxed);
-        Ok(Version { e_tag: result.e_tag, version: result.version })
     }
 
     fn object_put(
@@ -1218,118 +1073,8 @@ impl ObjectBucket {
     }
 }
 
-/// Sentinel error wrapped inside `object_store::Error::Generic` when bytes read from a local pack
-/// file during streaming upload fail to match the pre-verified SHA-256 digest (review 861 #5037).
-#[derive(Debug)]
-pub(crate) struct IntegrityMismatch(pub(crate) String);
-
-impl std::fmt::Display for IntegrityMismatch {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for IntegrityMismatch {}
-
-/// Error returned by [`ObjectBucket::put_file_create`].
-#[derive(Debug)]
-pub enum PutFileError {
-    /// Bucket-level error (including `Error::AlreadyExists` when create-if-absent collided).
-    Bucket(Error),
-    /// The local file's contents changed or failed SHA-256 verification before upload completion
-    /// (review 861 #5037): callers must re-check/repair the local file rather than confirming it.
-    Integrity(String),
-}
-
-async fn read_file_slice(
-    file: &Arc<host_fs::File>,
-    offset: u64,
-    take: usize,
-) -> object_store::Result<Vec<u8>> {
-    let file_ref = Arc::clone(file);
-    #[cfg(madsim)]
-    let read_res: Result<std::io::Result<Vec<u8>>, std::io::Error> = Ok(host_fs::may_block(|| {
-        let mut buf = vec![0u8; take];
-        crate::direct::read_at(&file_ref, &mut buf, offset)?;
-        Ok(buf)
-    }));
-    #[cfg(not(madsim))]
-    let read_res = tokio::task::spawn_blocking(move || {
-        host_fs::may_block(|| {
-            let mut buf = vec![0u8; take];
-            crate::direct::read_at(&file_ref, &mut buf, offset)?;
-            Ok::<_, std::io::Error>(buf)
-        })
-    })
-    .await;
-    match read_res {
-        Ok(Ok(buf)) => Ok(buf),
-        Ok(Err(err)) => {
-            Err(object_store::Error::Generic { store: "ObjectBucket", source: Box::new(err) })
-        }
-        Err(err) => {
-            Err(object_store::Error::Generic { store: "ObjectBucket", source: Box::new(err) })
-        }
-    }
-}
-
-async fn in_process_put_file_create(
-    backend: &dyn ObjectStore,
-    path: &Path,
-    file: Arc<host_fs::File>,
-    size: u64,
-    expected_sha256: [u8; 32],
-) -> object_store::Result<object_store::PutResult> {
-    use object_store::ObjectStoreExt as _;
-    use sha2::Digest as _;
-    const CHUNK: usize = 1 << 20;
-    // Check existence before reserving the whole-object buffer so retries on an already-present key
-    // in `memory://` buckets do not allocate another full copy only to collide on create (review
-    // 865 #5086).
-    match backend.head(path).await {
-        Ok(_) => {
-            return Err(object_store::Error::AlreadyExists {
-                path: path.to_string(),
-                source: "object already exists".into(),
-            });
-        }
-        Err(object_store::Error::NotFound { .. }) => {}
-        Err(err) => return Err(err),
-    }
-    let cap = usize::try_from(size).map_err(|_| object_store::Error::Generic {
-        store: "ObjectBucket",
-        source: format!("{path}: object size {size} exceeds memory").into(),
-    })?;
-    let mut out = Vec::with_capacity(cap);
-    let mut hasher = sha2::Sha256::new();
-    let mut offset = 0u64;
-    while offset < size {
-        let take = (size - offset).min(CHUNK as u64) as usize;
-        let buf = read_file_slice(&file, offset, take).await?;
-        hasher.update(&buf);
-        out.extend_from_slice(&buf);
-        offset = offset.saturating_add(take as u64);
-    }
-    let actual: [u8; 32] = hasher.finalize().into();
-    if actual != expected_sha256 {
-        return Err(object_store::Error::Generic {
-            store: "ObjectBucket",
-            source: Box::new(IntegrityMismatch(format!(
-                "pack content changed on disk before upload of {path}"
-            ))),
-        });
-    }
-    backend
-        .put_opts(
-            path,
-            PutPayload::from(bytes::Bytes::from(out)),
-            PutOptions { mode: object_store::PutMode::Create, ..PutOptions::default() },
-        )
-        .await
-}
-
 /// Runs a cleanup future on a detached task so cancellation of the caller mid-cleanup cannot
-/// interrupt an in-flight multipart abort or staged-object delete (review 905 #5321).
+/// interrupt an in-flight multipart abort (review 905 #5321).
 async fn run_cleanup_uncancellable(fut: impl Future<Output = ()> + Send + 'static) {
     match tokio::spawn(fut).await {
         Ok(()) => {}
@@ -1340,353 +1085,6 @@ async fn run_cleanup_uncancellable(fut: impl Future<Output = ()> + Send + 'stati
         // Only reachable if the runtime itself is shutting down.
         Err(_) => {}
     }
-}
-
-async fn abort_multipart(mut mp: Box<dyn object_store::MultipartUpload>) {
-    if let Err(err) = mp.abort().await {
-        log::debug!("cladefs: aborting staged multipart upload: {err}");
-    }
-}
-
-async fn delete_staged(backend: &Arc<dyn ObjectStore>, path: &Path) {
-    use object_store::ObjectStoreExt as _;
-    if let Err(err) = backend.delete(path).await
-        && !matches!(err, object_store::Error::NotFound { .. })
-    {
-        log::debug!("cladefs: deleting staged upload {path}: {err}");
-    }
-}
-
-struct MultipartAbortGuard(Option<Box<dyn object_store::MultipartUpload>>);
-
-impl MultipartAbortGuard {
-    async fn abort_now(&mut self) {
-        if let Some(mp) = self.0.take() {
-            run_cleanup_uncancellable(abort_multipart(mp)).await;
-        }
-    }
-}
-
-impl Drop for MultipartAbortGuard {
-    fn drop(&mut self) {
-        if let Some(mp) = self.0.take()
-            && let Ok(handle) = tokio::runtime::Handle::try_current()
-        {
-            handle.spawn(abort_multipart(mp));
-        }
-    }
-}
-
-/// Ensures a committed staging blob is deleted on error or task cancellation once `complete()` is
-/// entered, and never deleted before an in-flight destination copy settles (review 865 #5072/#5083).
-struct StagedDeleteGuard {
-    backend: Arc<dyn ObjectStore>,
-    path: Option<Path>,
-}
-
-impl StagedDeleteGuard {
-    async fn delete_now(&mut self) {
-        if let Some(path) = self.path.take() {
-            let backend = Arc::clone(&self.backend);
-            run_cleanup_uncancellable(async move {
-                delete_staged(&backend, &path).await;
-            })
-            .await;
-        }
-    }
-}
-
-impl Drop for StagedDeleteGuard {
-    fn drop(&mut self) {
-        if let Some(path) = self.path.take()
-            && let Ok(handle) = tokio::runtime::Handle::try_current()
-        {
-            let backend = Arc::clone(&self.backend);
-            handle.spawn(async move {
-                delete_staged(&backend, &path).await;
-            });
-        }
-    }
-}
-
-/// Streams `file` via `put_multipart_opts` into a unique staging key, verifies `expected_sha256`
-/// before `complete()`, aborts on any failure (including completion failure or cancellation),
-/// atomically publishes via `copy_opts(..., CopyMode::Create)`, awaits any Azure async copy
-/// completion (`x-ms-copy-status`), verifies the destination metadata, and only then deletes the
-/// staging key (review 861 #5034/#5037/#5051, review 865 #5072/#5073/#5083).
-async fn staged_multipart_create(
-    backend: Arc<dyn ObjectStore>,
-    path: &Path,
-    file: Arc<host_fs::File>,
-    size: u64,
-    expected_sha256: [u8; 32],
-    nonce: u64,
-) -> object_store::Result<object_store::PutResult> {
-    use object_store::ObjectStoreExt as _;
-    use sha2::Digest as _;
-    const PART_BYTES: usize = 8 << 20;
-    const COPY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(600);
-    let staged = Path::from(format!(".cladefs-staging/{nonce:016x}"));
-    let mp =
-        backend.put_multipart_opts(&staged, object_store::PutMultipartOptions::default()).await?;
-    let mut guard = MultipartAbortGuard(Some(mp));
-    let mut hasher = sha2::Sha256::new();
-    let mut offset = 0u64;
-    while offset < size {
-        let take = (size - offset).min(PART_BYTES as u64) as usize;
-        let buf = match read_file_slice(&file, offset, take).await {
-            Ok(buf) => buf,
-            Err(err) => {
-                guard.abort_now().await;
-                return Err(err);
-            }
-        };
-        hasher.update(&buf);
-        if let Err(err) =
-            guard.0.as_mut().unwrap().put_part(PutPayload::from(bytes::Bytes::from(buf))).await
-        {
-            guard.abort_now().await;
-            return Err(err);
-        }
-        offset = offset.saturating_add(take as u64);
-    }
-    let actual: [u8; 32] = hasher.finalize().into();
-    if actual != expected_sha256 {
-        guard.abort_now().await;
-        return Err(object_store::Error::Generic {
-            store: "ObjectBucket",
-            source: Box::new(IntegrityMismatch(format!(
-                "pack content changed on disk before upload of {path}"
-            ))),
-        });
-    }
-    // Arm the staging-object deletion guard BEFORE awaiting `complete()` so cancellation after the
-    // server commits the staging block list never strands the full-size staging blob (#5083). Keep
-    // `mp` inside `guard` across `complete().await` so cancellation while `complete()` is pending
-    // still triggers `MultipartAbortGuard::drop` to abort an incomplete multipart upload (board
-    // 16790).
-    let mut staged_guard =
-        StagedDeleteGuard { backend: Arc::clone(&backend), path: Some(staged.clone()) };
-    if let Err(err) = guard.0.as_mut().unwrap().complete().await {
-        guard.abort_now().await;
-        staged_guard.delete_now().await;
-        return Err(err);
-    }
-    guard.0 = None;
-    let copy_status = Arc::new(std::sync::Mutex::new(None));
-    let copied = crate::client::tracking_copy_status(
-        Arc::clone(&copy_status),
-        backend.copy_opts(
-            &staged,
-            path,
-            object_store::CopyOptions {
-                mode: object_store::CopyMode::Create,
-                ..Default::default()
-            },
-        ),
-    )
-    .await;
-    if let Err(err) = copied {
-        staged_guard.delete_now().await;
-        // Azure Copy Blob returns HTTP 412 (`Precondition`) when `If-None-Match: *` collides with
-        // an existing destination blob: normalize to `AlreadyExists` so CAS compares/repacks
-        // instead of retrying forever (#5073).
-        return Err(match err {
-            object_store::Error::Precondition { source, .. } => {
-                object_store::Error::AlreadyExists { path: path.to_string(), source }
-            }
-            other => other,
-        });
-    }
-    // Await completion of any asynchronous Azure Copy Blob (`x-ms-copy-status: pending`) while
-    // keeping `&staged` alive, and obtain the destination object's own metadata/version (#5072).
-    let started = tokio::time::Instant::now();
-    let mut backoff = std::time::Duration::from_millis(50);
-    let mut dest_meta: Option<ObjectMeta> = None;
-    loop {
-        let state = copy_status.lock().unwrap().clone();
-        match state.as_deref() {
-            None | Some("success") => break,
-            Some("pending") => {
-                if started.elapsed() >= COPY_DEADLINE {
-                    staged_guard.delete_now().await;
-                    return Err(object_store::Error::Generic {
-                        store: "ObjectBucket",
-                        source: format!("{path}: async copy still pending after {COPY_DEADLINE:?}")
-                            .into(),
-                    });
-                }
-                tokio::time::sleep(backoff).await;
-                backoff = (backoff * 2).min(std::time::Duration::from_millis(500));
-                *copy_status.lock().unwrap() = None;
-                let polled = crate::client::tracking_copy_status(
-                    Arc::clone(&copy_status),
-                    backend.head(path),
-                )
-                .await;
-                match polled {
-                    Ok(meta) => dest_meta = Some(meta),
-                    Err(err) => {
-                        staged_guard.delete_now().await;
-                        return Err(err);
-                    }
-                }
-            }
-            Some(other) => {
-                staged_guard.delete_now().await;
-                return Err(object_store::Error::Generic {
-                    store: "ObjectBucket",
-                    source: format!("{path}: async copy ended with x-ms-copy-status={other}")
-                        .into(),
-                });
-            }
-        }
-    }
-    let dest_meta = match dest_meta {
-        Some(meta) => meta,
-        None => match backend.head(path).await {
-            Ok(meta) => meta,
-            Err(err) => {
-                staged_guard.delete_now().await;
-                return Err(err);
-            }
-        },
-    };
-    if dest_meta.size != size {
-        staged_guard.delete_now().await;
-        return Err(object_store::Error::Generic {
-            store: "ObjectBucket",
-            source: format!(
-                "{path}: destination size {} after copy != expected {size}",
-                dest_meta.size
-            )
-            .into(),
-        });
-    }
-    staged_guard.delete_now().await;
-    Ok(object_store::PutResult {
-        e_tag: dest_meta.e_tag,
-        version: dest_meta.version,
-        extensions: Default::default(),
-    })
-}
-
-/// Streams `size` bytes from `file` to S3/R2/S3 Express via native multipart upload in 8 MiB parts,
-/// verifying `expected_sha256` before `CompleteMultipartUpload`, preserving configured S3
-/// encryption/requester-pays headers, working without credentials when `skip_signature` is set,
-/// enforcing atomic create-if-absent via `If-None-Match: *` on `CompleteMultipartUpload`, requiring
-/// a complete parsed `<CompleteMultipartUploadResult>` with `<ETag>`, and aborting unfinished
-/// uploads on any error or cancellation (board 15908, review 861 #5034/#5037/#5051, review 865
-/// #5071/#5074/#5075).
-#[allow(clippy::too_many_arguments)]
-async fn s3_multipart_create(
-    s3: &Arc<object_store::aws::AmazonS3>,
-    client: &reqwest::Client,
-    region: &str,
-    s3_express: bool,
-    skip_signature: bool,
-    multipart: &S3MultipartConfig,
-    path: &Path,
-    file: Arc<host_fs::File>,
-    size: u64,
-    expected_sha256: [u8; 32],
-) -> object_store::Result<object_store::PutResult> {
-    use sha2::Digest as _;
-
-    if multipart.ssec_configured {
-        return Err(object_store::Error::NotSupported {
-            source: "streaming S3 multipart create does not support SSE-C customer keys".into(),
-        });
-    }
-
-    let base = s3_object_url(&multipart.bucket_endpoint, path)?;
-    let (upload_id, mut guard) = s3_initiate_multipart(
-        s3,
-        client,
-        region,
-        s3_express,
-        skip_signature,
-        multipart,
-        path,
-        &base,
-    )
-    .await?;
-
-    // 2. UploadPart (`PUT /{key}?partNumber={n}&uploadId={id}`) in 8 MiB slices while hashing.
-    let mut hasher = sha2::Sha256::new();
-    let mut parts: Vec<(u32, String)> = Vec::new();
-    let mut offset = 0u64;
-    let mut part_number = 1u32;
-    loop {
-        let take = (size - offset).min(S3_MULTIPART_PART_BYTES as u64) as usize;
-        let buf = if take == 0 {
-            Vec::new()
-        } else {
-            match read_file_slice(&file, offset, take).await {
-                Ok(buf) => buf,
-                Err(err) => {
-                    guard.abort_now().await;
-                    return Err(err);
-                }
-            }
-        };
-        hasher.update(&buf);
-        let etag = match s3_upload_part_once(
-            s3,
-            client,
-            region,
-            s3_express,
-            skip_signature,
-            multipart,
-            path,
-            &base,
-            &upload_id,
-            part_number,
-            bytes::Bytes::from(buf),
-        )
-        .await
-        {
-            Ok(etag) => etag,
-            Err((err, _)) => {
-                guard.abort_now().await;
-                return Err(err);
-            }
-        };
-        parts.push((part_number, etag));
-        offset = offset.saturating_add(take as u64);
-        part_number = part_number.saturating_add(1);
-        if offset >= size {
-            break;
-        }
-    }
-
-    // 3. Verify whole-pack SHA-256 BEFORE calling CompleteMultipartUpload.
-    let actual: [u8; 32] = hasher.finalize().into();
-    if actual != expected_sha256 {
-        guard.abort_now().await;
-        return Err(object_store::Error::Generic {
-            store: "cladefs",
-            source: Box::new(IntegrityMismatch(format!(
-                "pack content changed on disk before upload of {path}"
-            ))),
-        });
-    }
-
-    // 4. CompleteMultipartUpload (`POST /{key}?uploadId={id}`) with `If-None-Match: *`.
-    s3_complete_multipart(
-        s3,
-        client,
-        region,
-        s3_express,
-        skip_signature,
-        multipart,
-        path,
-        &base,
-        &upload_id,
-        &parts,
-        &mut guard,
-    )
-    .await
 }
 
 /// cladefs: the longest a write is held by [`zombie_hold`]: what a simulation's bound on work

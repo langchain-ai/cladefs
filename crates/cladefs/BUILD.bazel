@@ -257,7 +257,6 @@ _INTEGRATION_TEST_PROC_MACRO_DEPS = all_crate_deps(proc_macro = True, proc_macro
 _COMMON_TEST_SRCS = glob(["tests/common/**/*.rs"])
 
 _INTEGRATION_TESTS = {
-    "cas": {"linux": True, "common": True, "bins": ["cladefsd"], "data": [":peer_tls_testdata"], "isolated": True, "timeout": "long"},
     "cells": {"linux": True, "common": True, "bins": ["cladefsctl", "cladefsd"], "data": [], "isolated": True},
     "cladefsctl": {"linux": False, "common": True, "bins": ["cladefsctl", "cladefsd"], "data": [], "isolated": True},
     # board 17698: a cold restart's anonymous memory against `[memory] bytes`, sampled from /proc.

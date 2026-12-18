@@ -619,7 +619,7 @@ pub(super) async fn boot_embedded_with_vars(
         }
     }
 
-    // Record this host's peer site before preparing peers, CAS, or events (even on standalone
+    // Record this host's peer site before preparing peers or events (even on standalone
     // hosts with no `[peers].address` listener).
     let site = config.peers.site.clone().unwrap_or_default();
     // OnceLock: boot_embedded initializes peer_site once for this Daemon instance.
@@ -641,10 +641,6 @@ pub(super) async fn boot_embedded_with_vars(
         }
         None => None,
     };
-
-    // cladefs: the CAS (board 15894), after peers are prepared, whose region and addresses its
-    // calls of peers name, and before the control API serves its calls.
-    crate::cas::start_on(daemon, &config).await.map_err(anyhow::Error::msg)?;
 
     // Ensure home bucket probing and object-ID allocation finished before advertising readiness or
     // serving the first control / VM RPC, propagating permanent probe/allocator failures (board

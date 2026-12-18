@@ -314,9 +314,9 @@ if part go; then
     unformatted=$(gofmt -l "$root/go")
     [[ -z $unformatted ]] || { echo "not gofmt'd: $unformatted" >&2; exit 1; }
     if [[ $(uname) == Linux ]]; then
-        (cd "$root" && bazel test --keep_going //go/cladefsd/v1:cladefsdv1_test //go/cladefsd/v1:cladefsdv1_fuzz_test //go/cladefsd/v1:daemon_test //go/cas/v1:casv1_fuzz_test //go/machined/v1:machinedv1_fuzz_test)
+        (cd "$root" && bazel test --keep_going //go/cladefsd/v1:cladefsdv1_test //go/cladefsd/v1:cladefsdv1_fuzz_test //go/cladefsd/v1:daemon_test //go/machined/v1:machinedv1_fuzz_test)
     else
-        (cd "$root" && bazel test --keep_going //go/cladefsd/v1:cladefsdv1_test //go/cladefsd/v1:cladefsdv1_fuzz_test //go/cas/v1:casv1_fuzz_test //go/machined/v1:machinedv1_fuzz_test)
+        (cd "$root" && bazel test --keep_going //go/cladefsd/v1:cladefsdv1_test //go/cladefsd/v1:cladefsdv1_fuzz_test //go/machined/v1:machinedv1_fuzz_test)
     fi
 fi
 # The guest tests' own tests, the host's half and the guest's: built and tested via Bazel on Linux

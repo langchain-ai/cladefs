@@ -124,10 +124,6 @@ hostile //crates/cladefs_wire:cladefs_wire_test cladefs_wire/src/codec.rs reques
   codec.rs device.rs lib.rs memory_backend.rs memory_cell.rs scm.rs wire.rs
 
 crate cladefsd production
-e2e //crates/cladefs:cas_test cladefs/tests/cas.rs blobs_are_read_from_peers_before_the_bucket_has_them
-  cas.rs cas/format.rs cas/peer.rs cas/remote.rs cas/service.rs cas/store.rs cas/upload.rs
-  cas/actions.rs cas/catalog.rs cas/circuits.rs cas/eviction.rs cas/find_missing.rs cas/get.rs
-  cas/index.rs cas/locate.rs cas/put.rs
 e2e //crates/cladefs:migration_test cladefs/tests/migration.rs ephemeral_cells_migrate_live_between_hosts
   migration.rs
   migration/target.rs migration/target/tests.rs

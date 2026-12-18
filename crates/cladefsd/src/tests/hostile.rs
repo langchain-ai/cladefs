@@ -4288,14 +4288,6 @@ fn managed_surfaces_isolate_tenants() {
             Surface::Peer => {
                 assert_eq!(s.peer_part(u32::MAX).unwrap_err().code(), tonic::Code::InvalidArgument);
             }
-            Surface::Cas => {
-                for len in [0, 1, 31, 33] {
-                    assert_eq!(
-                        s.cas(vec![1; len]).unwrap_err().code(),
-                        tonic::Code::InvalidArgument
-                    );
-                }
-            }
         }
         s.honest(10 * (index as u64 + 1)).unwrap();
     }

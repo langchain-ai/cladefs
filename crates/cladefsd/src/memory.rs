@@ -248,10 +248,9 @@ pub(super) struct Held {
     /// The fetchers' recent parts and objects' tails.
     pub recent: u64,
     pub tails: u64,
-    /// The decoded maps kept, the versions' and the CAS's memory.
+    /// The decoded maps kept and the versions' memory.
     pub decoded_kept: u64,
     pub versions: u64,
-    pub cas: u64,
     /// The uploads' objects, the tenants' bytes in flight and the cells' maps of their extents.
     pub uploads: u64,
     pub in_flight: u64,
@@ -274,7 +273,6 @@ impl Held {
             tails: fetch.tails_bytes(),
             decoded_kept: cladefs_core::host_cell::decoded_kept_bytes_on(&daemon.host),
             versions: daemon.versions.bytes(daemon),
-            cas: crate::cas::on(daemon).map_or(0, |cas| cas.memory_bytes()),
             uploads: cladefs_core::bucket::upload_memory_on(&daemon.host).held,
             in_flight: in_flight_held_on(daemon),
             extents: crate::process::extents_held_on(daemon),
@@ -292,7 +290,6 @@ impl Held {
             + self.tails
             + self.decoded_kept
             + self.versions
-            + self.cas
     }
 }
 
@@ -301,7 +298,7 @@ impl std::fmt::Display for Held {
         write!(
             f,
             "slabs={} pages={} pages-dirty={} held-parts={} framing-in-use={} framing-kept={} \
-             recent={} tails={} decoded-kept={} versions={} cas={} uploads={} in-flight={} \
+             recent={} tails={} decoded-kept={} versions={} uploads={} in-flight={} \
              extents={}",
             self.slabs,
             self.pages,
@@ -313,7 +310,6 @@ impl std::fmt::Display for Held {
             self.tails,
             self.decoded_kept,
             self.versions,
-            self.cas,
             self.uploads,
             self.in_flight,
             self.extents,
@@ -373,14 +369,6 @@ fn trim_derived_caches(daemon: &Daemon, allowance: u64) {
         fetch_mem.evict_tails_to(room);
     }
     let room = room.saturating_sub(fetch_mem.tails_bytes());
-    // cladefs: the CAS's blobs and action results in memory (board 15894).
-    let room = match crate::cas::on(daemon) {
-        Some(cas) => {
-            cas.trim_memory(room);
-            room.saturating_sub(cas.memory_bytes())
-        }
-        None => room,
-    };
     let pages = daemon.host.local().pages();
     // Sized to what it may hold, as Linux's page cache to the memory free (TASK-433.8, board 6001).
     pages.size_to(room);
@@ -1000,10 +988,6 @@ async fn shrink_scoped_by(
         .await;
         // Then the spare slabs, which its evictions' frees may have kept.
         slabs.release_spares(None);
-        // Also trim the CAS's derived in-memory caches when shrinking the whole daemon.
-        if let Some(cas) = crate::cas::on(daemon) {
-            cas.trim_memory(target.saturating_sub(slabs.arenas_bytes()));
-        }
         return Ok(slabs.arenas_bytes());
     };
     let arenas: Vec<_> = daemon

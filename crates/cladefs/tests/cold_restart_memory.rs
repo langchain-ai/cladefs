@@ -152,17 +152,8 @@ struct Peaks {
 }
 
 /// The holders of the `memory:` line that are caches the governor holds within its allowance.
-const CACHES: [&str; 9] = [
-    "slabs",
-    "pages",
-    "held-parts",
-    "framing-kept",
-    "recent",
-    "tails",
-    "decoded-kept",
-    "versions",
-    "cas",
-];
+const CACHES: [&str; 8] =
+    ["slabs", "pages", "held-parts", "framing-kept", "recent", "tails", "decoded-kept", "versions"];
 
 impl Peaks {
     fn finish(&mut self, mut read: impl FnMut() -> String) {
