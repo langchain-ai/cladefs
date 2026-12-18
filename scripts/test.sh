@@ -44,6 +44,38 @@ if [[ ${listed[*]} != scripts ]]; then
     measurement_refuses "scripts/test.sh's parts ${listed[*]}"
 fi
 
+# Compile the macOS cfg arms without running tests (boards 17473, 18660).
+# The isolated and HVF wrappers in tools/bazel/rust.bzl hide manual Rust
+# targets from //crates/... and the Clippy aspect doesn't check the wrappers.
+if part macos-compile; then
+    (
+        cd "$root"
+        if [[ $(uname -sm) != "Darwin arm64" ]]; then
+            echo "macos-compile requires an Apple Silicon Mac" >&2
+            exit 1
+        fi
+        # A plain query also finds Linux-only tests. Asking for them by
+        # label makes Bazel reject the entire build on macOS (review 1366).
+        wrapped=$(bazel cquery 'filter("(_bin|_unsigned)$", kind("rust_(test|binary) rule", //crates/...))' \
+            --output=starlark \
+            --starlark:expr='"" if "IncompatiblePlatformProvider" in providers(target) else "//%s:%s" % (target.label.package, target.label.name)' |
+            grep -v '^$')
+        # Don't let a changed wrapper convention silently drop the daemon's
+        # ordinary or Shuttle tests, which both broke on macOS (board 17459).
+        for daemon_test in cladefsd_test_bin cladefsd_shuttle_test_bin; do
+            if ! grep -Fxq "//crates/cladefsd:$daemon_test" <<< "$wrapped"; then
+                echo "macos-compile: missing $daemon_test" >&2
+                exit 1
+            fi
+        done
+        targets=()
+        while IFS= read -r target; do
+            targets+=("$target")
+        done <<< "$wrapped"
+        bazel build --keep_going --config=clippy-cladefs //crates/... "${targets[@]}"
+    )
+fi
+
 # Clippy's rules the code keeps (clippy.toml) and rustfmt's (rustfmt.toml), run via Bazel's
 # .rmeta-only clippy/rustfmt aspects (board 16820).
 if part clippy; then
@@ -217,8 +249,7 @@ if part shuttle; then
     )
 fi
 # The scripts' own tests, and that each hand mutant's patch or edits apply as they are: one that
-# stopped applying would test nothing (guest/sim's need a kernel tree, so are CI's guest-sim job's,
-# but for those of its model of Fxfs, which crates/fxfs-sim-diff runs).
+# stopped applying would test nothing.
 if part scripts; then
     "$root/scripts/check-subsystem-verification.py"
     "$root/scripts/rust-rules.py"
@@ -283,9 +314,9 @@ if part go; then
     unformatted=$(gofmt -l "$root/go")
     [[ -z $unformatted ]] || { echo "not gofmt'd: $unformatted" >&2; exit 1; }
     if [[ $(uname) == Linux ]]; then
-        (cd "$root" && bazel test --keep_going //go/cladefsd/v1:cladefsdv1_test //go/cladefsd/v1:cladefsdv1_fuzz_test //go/cladefsd/v1:daemon_test //go/cas/v1:casv1_fuzz_test //go/machined/v1:machinedv1_fuzz_test)
+        (cd "$root" && bazel test --keep_going //go/cladefsd/v1:cladefsdv1_test //go/cladefsd/v1:cladefsdv1_fuzz_test //go/cladefsd/v1:daemon_test //go/machined/v1:machinedv1_fuzz_test)
     else
-        (cd "$root" && bazel test --keep_going //go/cladefsd/v1:cladefsdv1_test //go/cladefsd/v1:cladefsdv1_fuzz_test //go/cas/v1:casv1_fuzz_test //go/machined/v1:machinedv1_fuzz_test)
+        (cd "$root" && bazel test --keep_going //go/cladefsd/v1:cladefsdv1_test //go/cladefsd/v1:cladefsdv1_fuzz_test //go/machined/v1:machinedv1_fuzz_test)
     fi
 fi
 # The guest tests' own tests, the host's half and the guest's: built and tested via Bazel on Linux

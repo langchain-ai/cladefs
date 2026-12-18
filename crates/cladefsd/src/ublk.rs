@@ -129,12 +129,6 @@ fn owner_flags(owner: OwnerId) -> u64 {
     (OWNER_TAG << OWNER_TAG_SHIFT) | ino_bits | u64::from(owner.token & TOKEN_MASK)
 }
 
-/// Legacy PID-only flags (`"CLAD"`), kept for backward-compatible sweep tests.
-#[cfg(test)]
-fn legacy_owner_flags(pid: u32) -> u64 {
-    (LEGACY_OWNER_TAG << 32) | u64::from(pid)
-}
-
 /// The daemon identity stamped into `flags`, if a cladefs daemon added the device.
 fn owner_of(flags: u64) -> Option<Owner> {
     if (flags >> OWNER_TAG_SHIFT) == OWNER_TAG {

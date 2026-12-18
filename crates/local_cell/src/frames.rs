@@ -377,12 +377,6 @@ impl Frames {
         }
     }
 
-    /// Its slabs, allocated.
-    #[cfg(test)]
-    fn slabs(&self) -> usize {
-        self.lock().slabs.len()
-    }
-
     fn lock(&self) -> std::sync::MutexGuard<'_, Slabs> {
         self.slabs.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }

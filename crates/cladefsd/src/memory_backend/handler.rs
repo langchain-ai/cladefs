@@ -52,9 +52,9 @@ use std::sync::Condvar;
 #[cfg(target_os = "linux")]
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver};
 #[cfg(target_os = "linux")]
-use std::sync::mpsc::TryRecvError;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::io::Interest;
@@ -872,10 +872,14 @@ impl Region {
 /// dropped in time; on macOS, where `kill(2)` cannot guard against PID reuse, shuts down the
 /// backend socket so the persist unblocks and the VMM exits on backend loss (review 242 finding
 /// 1262).
-struct Deadline(#[allow(dead_code, reason = "dropped, it lets the watch go")] mpsc::Sender<()>);
+struct Deadline {
+    /// Dropping this sender disarms the watch, including before its first poll.
+    _armed: tokio::sync::oneshot::Sender<()>,
+}
 
 impl Deadline {
     fn arm(
+        runtime: &tokio::runtime::Handle,
         #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] peer: &Peer,
         writer: &Arc<Mutex<UnixStream>>,
         deadline: Duration,
@@ -883,20 +887,41 @@ impl Deadline {
         #[cfg(target_os = "linux")]
         let peer = peer.clone();
         let socket = writer.lock().unwrap().try_clone()?;
-        let (armed, watch) = mpsc::channel::<()>();
-        // cladefs: outside the simulation: a VM's memory, served on threads of its own (doc-24).
-        std::thread::Builder::new().name("cladefsd persist deadline".into()).spawn(move || {
-            if watch.recv_timeout(deadline) == Err(RecvTimeoutError::Timeout) {
-                log::error!("cladefsd: a VM's persist passed its deadline, {deadline:?}: ended");
-                #[cfg(target_os = "linux")]
-                if let Err(err) = peer.kill() {
-                    log::error!("cladefsd: killing a VM process past its persist: {err}");
-                }
-                // The peer may already have disconnected during teardown.
-                let _ = socket.shutdown(Shutdown::Both);
+        Self::watch(runtime, deadline, move || {
+            log::error!("cladefsd: a VM's persist passed its deadline, {deadline:?}: ended");
+            #[cfg(target_os = "linux")]
+            if let Err(err) = peer.kill() {
+                log::error!("cladefsd: killing a VM process past its persist: {err}");
             }
+            // The peer may already have disconnected during teardown.
+            let _ = socket.shutdown(Shutdown::Both);
+        })
+    }
+
+    fn watch(
+        runtime: &tokio::runtime::Handle,
+        deadline: Duration,
+        expire: impl FnOnce() + Send + 'static,
+    ) -> std::io::Result<Self> {
+        // Measure from the persist request, even if the runtime first polls
+        // the watch after the deadline. Cancellation wins if both are ready.
+        let at = tokio::time::Instant::now().checked_add(deadline).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "persist deadline out of range")
         })?;
-        Ok(Self(armed))
+        let (armed, mut disarmed) = tokio::sync::oneshot::channel();
+        runtime.spawn(async move {
+            // Persist runs on another thread. It can drop the guard between
+            // timeout_at polling the receiver and polling its elapsed timer.
+            if tokio::time::timeout_at(at, &mut disarmed).await.is_err()
+                && matches!(
+                    disarmed.try_recv(),
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                )
+            {
+                expire();
+            }
+        });
+        Ok(Self { _armed: armed })
     }
 }
 

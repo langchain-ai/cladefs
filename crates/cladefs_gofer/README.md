@@ -4,7 +4,7 @@ Per-sandbox gVisor LISAFS/flipcall gofer attaching a CladeFS XFS cell to an unmo
 
 ## Architecture
 
-1. **Tenant boundary & GPL-2.0 isolation (same as Firecracker):** `cladefs-gofer` runs as a BSD-3-Clause per-sandbox host process and spawns the standalone GPL-2.0 AOT `wasm2c` helper (`//gpl:cladefs-unkernel-dax`, built from `gpl/rekernel` with zero Node.js and zero V8). Inside `cladefs-unkernel-dax`, `ExternalDaxDisk` connects to `cladefsd`'s existing tenant VM socket (`cladefs_wire::CellClient` + `CustomStage`) and maps sealed tenant slab arenas zero-copy into `wasm2c`'s 1 TiB `WASM_RT_DAX` linear memory up to `cladefs_core::protocol::MAX_WINDOW` (512 GiB; board 17016).
+1. **Tenant boundary & GPL-2.0 isolation (same as Firecracker):** `cladefs-gofer` runs as a BSD-3-Clause per-sandbox host process and spawns the standalone GPL-2.0 AOT `wasm2c` helper (`//gpl:cladefs-unkernel-dax`, built from `gpl/unkernel` and `gpl/wabt` with zero Node.js and zero V8). Inside `cladefs-unkernel-dax`, `ExternalDaxDisk` connects to `cladefsd`'s existing tenant VM socket (`cladefs_wire::CellClient` + `CustomStage`) and maps sealed tenant slab arenas zero-copy into `wasm2c`'s 1 TiB `WASM_RT_DAX` linear memory up to `cladefs_core::protocol::MAX_WINDOW` (512 GiB; board 17016).
 2. **Self-contained minimal PID 1 `unkernel` guest:** `cladefs-gofer` synthesizes an in-memory `newc` CPIO initramfs containing only `/init` (`cladefs-lisafsd` static `musl-aarch64` binary), passes it via an anonymous memfd to `cladefs-unkernel-dax`, boots `unkernel` directly into `cladefs-lisafsd --init-xfs /dev/kwdax0`, mounts XFS `dax=always`, automatically grows the XFS to `/dev/kwdax0`'s capacity when mounted RW (matching Firecracker guests' `xfs_growfs` on `/dev/vext0`; board 17006), and serves LISAFS over `AF_VSOCK`. No `base.cpio`, BusyBox, Node.js, or V8 runtime is required.
 3. **Host-side `FIEMAP` direct-read bypass:** `cladefs-gofer` caches verified `STATX_ATTR_DAX` physical extent maps (`FS_IOC_FIEMAP`) per inode (globally bounded to 131,072 extents / ~4 MiB) and satisfies regular-file `PRead`s directly from the helper's zero-copy DAX mapping (`--dax-read-fd`) without touching the guest kernel, while XFS inside `unkernel` remains the single source of truth for metadata, writes, and `fsync`.
 4. **Single-commit atomic `fsync`:** `ExternalDaxDisk` advertises `DAX_F_ATOMIC_COMMIT` so `kwdax` coalesces XFS's `REQ_PREFLUSH | REQ_FUA` iclog writes into one atomic `cladefsd` commit per `fsync` (board 17008).
@@ -18,7 +18,8 @@ bazel build --config=musl-aarch64 //crates/cladefs_lisafs_guest:cladefs-lisafsd
 # 2. BSD-3-Clause host gofer binary (zero V8 / zero Node.js)
 bazel build --config=release //crates/cladefs_gofer:cladefs-gofer
 
-# 3. Standalone GPL-2.0 AOT wasm2c DAX helper (built from gpl/rekernel)
+# 3. Standalone GPL-2.0 AOT wasm2c DAX helper
+git submodule update --init gpl/unkernel gpl/wabt
 bazel build //gpl:cladefs-unkernel-dax
 
 # 4. End-to-end VM test (fails hard if cladefs-unkernel-dax, cladefs-lisafsd, or mkfs.xfs is missing)
@@ -38,18 +39,34 @@ cladefs-gofer \
   --listen /run/sandbox/cladefs-data.sock
 ```
 
+It confines itself once its endpoint is open and its helper is running (see "Confinement" below).
+
 Attach the socket to unmodified `runsc` (`--platform=systrap --directfs=false`) by passing the connected client end of `/run/sandbox/cladefs-data.sock` in `sandbox.Args.IOFiles` alongside `lisafs:none` in `GoferMountConfs` (matching `runsc`'s standard gofer mount convention).
 
 Set `CLADEFS_GOFER_STATS=1` to log cold-boot stage timings (`vm_init_ms`, `guest_ready_ms`) and `FIEMAP` bypass counters on exit.
 
-## Shared `--wasm-cache` concurrency (board 17010)
+## Confinement (board 17799)
 
-Multiple concurrent `cladefs-gofer` processes — including per-sandbox gofers running in separate Linux PID namespaces — can safely share a single `--wasm-cache PATH` file:
+The gofer parses what a tenant controls: LISAFS from its client (the sandbox's Sentry), LISAFS from `cladefs-lisafsd` in a guest that a crafted XFS can take over, and `FIEMAP` extent maps that drive its DAX reads. So it confines itself, as its helper does, and a compromised gofer reaches neither another tenant's sandbox nor the host:
 
-- **Atomic publish:** writes go to a uniquely named sibling temp file created with OS random entropy (`getrandom(2)`) and `O_CREAT | O_EXCL` (`create_new(true)`, mode `0o644`), flushed via `sync_all()`, and atomically moved into place with POSIX `rename()`.
-- **Tolerant readers:** concurrent readers see either the previous complete inode or the newly renamed complete inode (never a partial write). Every load validates the `CLDWASM1` header (`wire_sha256`, `wire_len`, `v8_version`) and the SHA-256 digest of the serialized native-code payload; any missing, truncated, corrupt, or mismatched cache file cleanly falls back to fresh V8 compilation.
-- **Early background population:** the first cold gofer serializes the compiled module right after guest readiness and hashes/writes/fsyncs it on a background thread so subsequent sandboxes hit the cache immediately without stalling first-request latency on sandbox #1.
-- **Trust boundary:** the cache contains executable V8 native machine code; the SHA-256 detects corruption, not malicious overwrites. Do **not** share a writable cache directory across mutually untrusted gofers. On multi-tenant hosts, pre-warm the cache file once from a trusted host process in a root-owned directory (`0644`) and mount it read-only (`ro`) into per-sandbox gofers, or isolate cache paths per trust domain.
+1. **First, before it opens anything**, it closes every descriptor it was handed except `--io-fd`.
+2. **Once its endpoint is open** (`--listen` bound, or `--io-fd` taken) **and its helper is spawned**, before the guest mounts the tenant's disk and speaks, every thread of it is held for good to a seccomp allowlist (`confine::Role::Gofer`, `crates/confine`), with `PR_SET_NO_NEW_PRIVS` set. The allowlist covers I/O on what it holds, sealed shared memory, its own threads, `accept` on its listener alone, signalling its helper through the pidfd it opened when it spawned it (never by pid, which a recycled pid would aim at another process), and reaping its own children. Everything else fails with `EPERM`:
+   - opening or `stat`ing a path, `connect`, `bind`
+   - any socket except an `AF_UNIX` stream or sequenced-packet pair (a datagram socket sends to whatever socket an address names)
+   - `execve`, a process or a namespace
+   - `ptrace` and `process_vm_readv`
+   - signals to another process, `F_SETOWN`, `io_uring`, and any `ioctl` except asking a descriptor's terminal mode or size and making it non-blocking
+
+   A call of another architecture kills it. A refused call is reported once on its standard error (`confine: refused system call N`): a call the allowlist misses on a rare path then fails there, not the whole sandbox, and is seen. Tests run it strict (`CLADEFS_CONFINE_STRICT=1`), so that such a call kills it.
+3. **Its helper**, `cladefs-unkernel-dax`, is spawned with an environment of diagnostics alone, no descriptor except those its flags name, and no new privileges. It is killed when the gofer dies, and confines itself (`confine::Role::DaxHelper`) before its guest boots.
+
+If confinement fails, the gofer stops its helper and exits 1. It never serves unconfined. Confinement needs no privilege: no capability, no user namespace. It works as the jailer's unprivileged user, so a host need not hand the gofer pre-made namespaces or descriptors. It only needs a Linux kernel with seccomp filters and `close_range` with `CLOSE_RANGE_CLOEXEC` (5.11 or later).
+
+`--unconfined` skips the seccomp step for a test or a debugging session alone, and says so loudly on every start. `--root DIR` serves a host directory from the gofer itself, which it can't confine to that directory, so it needs `--unconfined`: it is for tests of gVisor interop, never for a tenant.
+
+`--io-fd` must be a connected stream socket: the gofer refuses any other.
+
+What a launcher still owes it: an environment without credentials. The gofer can't scrub what it was started with from its own memory. It hands its helper none of it.
 
 ## Memory bounds and cgroup `memory.max` (board 17007)
 

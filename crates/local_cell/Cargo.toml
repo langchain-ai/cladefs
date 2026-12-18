@@ -25,6 +25,8 @@ log.workspace = true
 rand.workspace = true
 rapidhash.workspace = true
 serde.workspace = true
+# cladefs: the making record (`making_record`, board 18522): JSON, keeping fields it doesn't know.
+serde_json = "1.0.157"
 shuttle = { workspace = true, optional = true }
 extent_device.workspace = true
 thiserror.workspace = true

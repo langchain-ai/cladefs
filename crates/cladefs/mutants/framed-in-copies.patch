@@ -9,9 +9,9 @@
 # times their guests' bytes, past 1.5, and frame for up to 2.3 s, past a second (TASK-330.1).
 # Kind: writes
 # Killer: scripts/sandboxes.sh short
---- a/crates/local_cell/src/cell.rs
-+++ b/crates/local_cell/src/cell.rs
-@@ -2995,10 +2995,6 @@ impl<D: Dir> LocalCell<D> {
+--- a/crates/local_cell/src/cell/commit.rs
++++ b/crates/local_cell/src/cell/commit.rs
+@@ -1081,10 +1081,6 @@ impl<D: Dir> LocalCell<D> {
              let packed = packer.push_with(buf, |first, parts, key| {
                  crate::framing::pack_parts(first, parts, key, concurrent)
              });
@@ -24,7 +24,7 @@
                  // Its raw parts before are no parts of a cell at a version's, encrypted with
 --- a/crates/local_cell/src/segments.rs
 +++ b/crates/local_cell/src/segments.rs
-@@ -1902,6 +1902,7 @@ fn frame_segment<D: Dir>(
+@@ -2201,6 +2201,7 @@ fn frame_segment<D: Dir>(
      // cladefs: in a copy, its parts encrypted with AES-GCM (TASK-411.2, TASK-411.3).
      let mut packer = extent_frame::Packer::new(encrypting);
      let in_place_maybe = quiet && len > 0 && len.is_multiple_of(SECTOR);

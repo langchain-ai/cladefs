@@ -22,13 +22,10 @@ pub(super) use macos::Peer;
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::getsockopt;
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use crate::peer_cred;
+    use std::os::fd::{AsRawFd, OwnedFd};
     use std::os::unix::net::UnixStream;
     use std::sync::Arc;
-
-    /// `SO_PEERPIDFD` (`include/uapi/asm-generic/socket.h`).
-    const SO_PEERPIDFD: libc::c_int = 77;
 
     /// A VM process, connected.
     #[derive(Clone)]
@@ -40,13 +37,9 @@ mod linux {
     impl Peer {
         /// The process that connected `stream`.
         pub fn of(stream: &UnixStream) -> std::io::Result<Self> {
-            let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
-            getsockopt(stream, libc::SOL_SOCKET, libc::SO_PEERCRED, &mut cred)?;
-            let mut pidfd: libc::c_int = -1;
-            getsockopt(stream, libc::SOL_SOCKET, SO_PEERPIDFD, &mut pidfd)?;
-            // SAFETY: The descriptor the kernel just made, this process's alone.
-            let pidfd = Arc::new(unsafe { OwnedFd::from_raw_fd(pidfd) });
-            let peer = Self { pid: cred.pid, pidfd };
+            let pid = peer_cred::pid(stream, peer_cred::Length::Exact)?;
+            let pidfd = Arc::new(peer_cred::pidfd(stream, peer_cred::Length::Exact)?);
+            let peer = Self { pid, pidfd };
             peer.check()?;
             Ok(peer)
         }
@@ -143,15 +136,11 @@ mod linux {
 
 #[cfg(target_os = "macos")]
 mod macos {
-    use super::getsockopt;
+    use crate::peer_cred;
     use std::os::fd::{AsFd as _, AsRawFd as _, FromRawFd as _, OwnedFd};
     use std::os::unix::net::UnixStream;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
-
-    /// `SOL_LOCAL` and `LOCAL_PEERTOKEN` (`sys/un.h`).
-    const SOL_LOCAL: libc::c_int = 0;
-    const LOCAL_PEERTOKEN: libc::c_int = 6;
 
     /// A VM process, connected: its PID and PID version sampled atomically from its socket's
     /// `audit_token_t` (`LOCAL_PEERTOKEN`), plus an `EVFILT_PROC | NOTE_EXIT` kqueue for
@@ -202,8 +191,7 @@ mod macos {
         /// The process that connected `stream`, via `LOCAL_PEERTOKEN` (`audit_token_t`:
         /// `val[5]` = pid, `val[7]` = pidversion).
         pub fn of(stream: &UnixStream) -> std::io::Result<Self> {
-            let mut token = [0u32; 8];
-            getsockopt(stream, SOL_LOCAL, LOCAL_PEERTOKEN, &mut token)?;
+            let token = peer_cred::token(stream)?;
             let pid = token[5] as libc::pid_t;
             let pidversion = token[7] as libc::c_int;
             if pid as u32 == std::process::id() {
@@ -304,25 +292,4 @@ mod macos {
             Err(std::io::ErrorKind::Unsupported.into())
         }
     }
-}
-
-fn getsockopt<T>(
-    stream: &std::os::unix::net::UnixStream,
-    level: libc::c_int,
-    option: libc::c_int,
-    value: &mut T,
-) -> std::io::Result<()> {
-    use std::os::fd::AsRawFd as _;
-    let mut len = size_of::<T>() as libc::socklen_t;
-    // SAFETY: Fills `value`, as large as `len` says, from the socket's option.
-    let got = unsafe {
-        libc::getsockopt(stream.as_raw_fd(), level, option, (value as *mut T).cast(), &mut len)
-    };
-    if got < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    if len as usize != size_of::<T>() {
-        return Err(std::io::Error::other(format!("socket option {option}: {len} bytes")));
-    }
-    Ok(())
 }

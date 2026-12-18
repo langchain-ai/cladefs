@@ -2,22 +2,23 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Board 17372: `cladefs-unkernel-dax`, spawned as the daemon spawns it (`W2cProcessVm::boot_dax`),
-//! runs confined: seccomp on and `PR_SET_NO_NEW_PRIVS` set before its guest boots, with none of
-//! its parent's environment but diagnostics, and killed when its parent dies, but not when the
-//! thread that spawned it does.
+//! Boards 17372, 17799: `cladefs-unkernel-dax`, spawned as the daemon spawns it
+//! (`W2cProcessVm::boot_dax`), runs confined: seccomp on and `PR_SET_NO_NEW_PRIVS` set before its
+//! guest boots, with none of its parent's environment but diagnostics, and killed when its parent
+//! dies, but not when the thread that spawned it does. Its guest boots, waits and stops under the
+//! filter strict (`CLADEFS_CONFINE_STRICT`): a call the allowlist misses would kill it.
 //!
 //! Needs the helper, which `//crates/unkernel_host:dax_helper_confinement_test` builds and names
 //! in `CLADEFS_UNKERNEL_DAX`; Linux only.
 
 #![cfg(target_os = "linux")]
 
+use confine::spawn::CHILD_ENV;
 use std::io::{BufRead as _, BufReader};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use unkernel_host::w2c::HELPER_ENV;
 use unkernel_host::{CpioBuilder, W2cDaxProcessConfig, W2cProcessVm};
 
 /// A credential of the daemon's, as `cladefsd`'s environment holds its bucket's.
@@ -81,6 +82,7 @@ fn the_helper_runs_confined_with_none_of_the_daemons_environment() {
     unsafe {
         std::env::set_var(SECRET.0, SECRET.1);
         std::env::set_var("RUST_BACKTRACE", "1");
+        std::env::set_var(confine::STRICT_ENV, "1");
     }
     let console = Arc::new(Mutex::new(Vec::new()));
     let vm = boot(Arc::clone(&console));
@@ -110,8 +112,15 @@ fn the_helper_runs_confined_with_none_of_the_daemons_environment() {
         .collect();
     assert!(!environ.windows(SECRET.1.len()).any(|w| w == SECRET.1.as_bytes()), "{names:?}");
     assert!(names.iter().any(|n| n == "RUST_BACKTRACE"), "{names:?}");
-    assert!(names.iter().all(|n| HELPER_ENV.contains(&n.as_str())), "{names:?}");
-    vm.stop().unwrap();
+    assert!(names.iter().all(|n| CHILD_ENV.contains(&n.as_str())), "{names:?}");
+    assert!(names.iter().any(|n| n == confine::STRICT_ENV), "{names:?}");
+    let exit = vm.stop().unwrap();
+    let console = String::from_utf8_lossy(&console.lock().unwrap()).into_owned();
+    assert!(!console.contains(confine::REFUSAL_MARKER), "{console}");
+    assert!(
+        exit.as_ref().is_none_or(|e| e.code != 128 + libc::SIGSYS as u32),
+        "{exit:?}: {console}"
+    );
 }
 
 /// The helper outlives the thread that spawned it (`PR_SET_PDEATHSIG` fires on the forking

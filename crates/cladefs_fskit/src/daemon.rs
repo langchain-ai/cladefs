@@ -192,7 +192,6 @@ fn apply_macos_layout(
         dirty_budget: None,
         placement: Default::default(),
         durable: false,
-        wal_dir: None,
     }];
     cfg.validate_for_daemon().map_err(anyhow::Error::msg)?;
     Ok(())
@@ -552,7 +551,6 @@ impl EmbeddedDaemon {
         capacity_bytes: u64,
         kernel_path: &Path,
         lisafsd_path: &Path,
-        wasm_cache_path: Option<&Path>,
     ) -> Result<cladefs_core::CellId> {
         let min_bytes = fs.min_bytes();
         let label = fs.label();
@@ -629,7 +627,6 @@ impl EmbeddedDaemon {
                     kernel_path.to_path_buf(),
                     lisafsd_path.to_path_buf(),
                 );
-                mount_cfg.wasm_cache_path = wasm_cache_path.map(Path::to_path_buf);
                 mount_cfg.read_only = false;
                 mount_cfg.grow_fs = true;
                 let vol = crate::volume::MountedVolume::mount_in_process(
@@ -745,7 +742,6 @@ impl EmbeddedDaemon {
         _capacity_bytes: u64,
         _kernel_path: &Path,
         _lisafsd_path: &Path,
-        _wasm_cache_path: Option<&Path>,
     ) -> Result<cladefs_core::CellId> {
         anyhow::bail!("in-process macOS daemon is unavailable under madsim")
     }

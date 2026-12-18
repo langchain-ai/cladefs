@@ -116,8 +116,9 @@ impl Vm {
     /// a VM restored from the version maps its windows from; then each range of them mapped anew
     /// from the image, shared again, as its windows' budget allows.
     pub(super) fn persist(&mut self, asked: PersistAsked) -> Result<(), String> {
-        let _deadline = Deadline::arm(&self.peer, &self.writer, self.persist_deadline)
-            .map_err(|err| format!("a persist's deadline: {err}"))?;
+        let _deadline =
+            Deadline::arm(&self.runtime, &self.peer, &self.writer, self.persist_deadline)
+                .map_err(|err| format!("a persist's deadline: {err}"))?;
         // Pause attached direct commit queues, drain any in-flight cold faults, and drain queued
         // async `Ordered` disk commits before persist-time faults or `keep_private` scan memory or
         // read disk `BlockDevice`s.

@@ -1,0 +1,217 @@
+{
+  "schema_version": 2,
+  "id": "2026-12-17-hvf-read-baseline",
+  "recorded_at": "2026-12-17T03:07:00Z",
+  "kind": "microbench",
+  "title": "HVF disk mapping with 6f738b4e74",
+  "tags": [
+    "hvf",
+    "dax",
+    "read"
+  ],
+  "source": {
+    "commit": "13128334c1c787cb6222598800bcaf5da81d5857",
+    "branch": "t3/verify-hvf-mac-performance-fix",
+    "dirty": true,
+    "board_task": 18692
+  },
+  "environment": {
+    "host": "ramons-macbook-pro",
+    "arch": "aarch64",
+    "os": "macOS",
+    "kernel": "Darwin 27.2.0",
+    "cpu_model": "Apple M5 Pro",
+    "cpus": 15,
+    "filesystem": "APFS",
+    "isolated_bench": false,
+    "build_config": "Bazel default test binary with hypervisor entitlement"
+  },
+  "command": "sh -c 'set -eu\nsrc=crates/cladefs_core/src/dax/hvf.rs\nbuild=crates/cladefs_core/BUILD.bazel\nd=$(mktemp -d)\ncp \"$src\" \"$d/orig\"\ncp \"$build\" \"$d/build\"\ntrap '\"'\"'cp \"$d/orig\" \"$src\"; cp \"$d/build\" \"$build\"; rm -r \"$d\"'\"'\"' EXIT\nsed -i '\"'\"''\"'\"' '\"'\"'/name = \"cladefs_core_test\",/a\\\n    hvf_entitlement = True,\n'\"'\"' \"$build\"\ngit show 6f738b4e74102ae9dc9d8491b33eea101354f3af:\"$src\" > \"$src\"\ncat >> \"$src\" <<'\"'\"'RS'\"'\"'\n#[cfg(test)]\nmod isolated_probe {\n use super::*;\n use std::os::unix::fs::FileExt;\n #[link(name=\"Hypervisor\",kind=\"framework\")]\n unsafe extern \"C\" {\n fn hv_vm_config_create()->*const u8;\n fn hv_vm_config_set_ipa_size(c:*const u8,b:u32)->u32;\n fn hv_vm_config_set_ipa_granule(c:*const u8,b:u32)->u32;\n fn os_release(c:*const u8);\n fn hv_vm_create(c:*const u8)->u32;\n fn hv_vm_destroy()->u32;\n fn hv_vm_map(p:*const u8,a:u64,n:usize,f:u64)->u32;\n fn hv_vm_unmap(a:u64,n:usize)->u32;\n }\n struct Vm;\n impl GuestMemory for Vm {\n unsafe fn map(&self,a:u64,p:NonNull<u8>,n:u64,w:bool)->std::io::Result<()> {\n assert!(!w);\n assert_eq!(unsafe{hv_vm_map(p.as_ptr(),a,n as usize,5)},0);\n assert_eq!(unsafe{p.as_ptr().read_volatile()},(a/4096) as u8 ^ 71);\n Ok(())\n }\n fn unmap(&self,a:u64,n:u64)->std::io::Result<()> {\n assert_eq!(unsafe{hv_vm_unmap(a,n as usize)},0); Ok(())\n }\n }\n #[test]\n fn real_hvf_read_probe(){\n unsafe {\n let c=hv_vm_config_create();\n assert!(!c.is_null());\n assert_eq!(hv_vm_config_set_ipa_size(c,40),0);\n assert_eq!(hv_vm_config_set_ipa_granule(c,0),0);\n assert_eq!(hv_vm_create(c),0);\n os_release(c);\n }\n let size=64u64<<20;\n for late in [false,true] {\n let f=tempfile::NamedTempFile::new().unwrap();\n f.as_file().set_len(size).unwrap();\n let stage=HvfSecondStage::new(size,vec![(ArenaId::DEFAULT,std::fs::File::open(f.path()).unwrap().into())],Arc::new(Vm)).unwrap();\n let fill=|a| f.as_file().write_all_at(&[(a/4096u64) as u8 ^ 71;4096],a).unwrap();\n if !late {for a in (0..size).step_by(4096){fill(a)}}\n let mut ns=0u128;\n for a in (0..size).step_by(4096){\n if late {fill(a)}\n let t=std::time::Instant::now();\n stage.try_map(a,PhysLocation{arena:ArenaId::DEFAULT,offset:a},4096).unwrap();\n ns+=t.elapsed().as_nanos();\n if (a+4096)%(16<<20)==0 {\n let state=stage.state.lock().unwrap();\n let runs=state.units.values().map(|u|match u {Unit::Named{_run,..}=>Arc::as_ptr(_run),_=>panic!()}).collect::<std::collections::HashSet<_>>();\n eprintln!(\"probe late={late} bytes={} ns={ns} runs={}\",a+4096,runs.len()); ns=0;\n }\n }\n drop(stage);\n }\n assert_eq!(unsafe{hv_vm_destroy()},0);\n }\n}\nRS\nnice -n 15 bazel run //crates/cladefs_core:cladefs_core_test_bin -- real_hvf_read_probe --nocapture\n'",
+  "cases": [
+    {
+      "suite": "hvf-try-map",
+      "name": "prefilled/0-16MiB",
+      "parameters": {
+        "unit_bytes": 4096,
+        "requests": 4096,
+        "live_mib": 16
+      },
+      "metrics": [
+        {
+          "name": "map_time",
+          "value": 64723020,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "live_host_runs",
+          "value": 4096,
+          "unit": "count",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "hvf-try-map",
+      "name": "prefilled/16-32MiB",
+      "parameters": {
+        "unit_bytes": 4096,
+        "requests": 4096,
+        "live_mib": 32
+      },
+      "metrics": [
+        {
+          "name": "map_time",
+          "value": 64564141,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "live_host_runs",
+          "value": 8192,
+          "unit": "count",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "hvf-try-map",
+      "name": "prefilled/32-48MiB",
+      "parameters": {
+        "unit_bytes": 4096,
+        "requests": 4096,
+        "live_mib": 48
+      },
+      "metrics": [
+        {
+          "name": "map_time",
+          "value": 65045310,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "live_host_runs",
+          "value": 12288,
+          "unit": "count",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "hvf-try-map",
+      "name": "prefilled/48-64MiB",
+      "parameters": {
+        "unit_bytes": 4096,
+        "requests": 4096,
+        "live_mib": 64
+      },
+      "metrics": [
+        {
+          "name": "map_time",
+          "value": 64990840,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "live_host_runs",
+          "value": 16384,
+          "unit": "count",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "hvf-try-map",
+      "name": "interleaved/0-16MiB",
+      "parameters": {
+        "unit_bytes": 4096,
+        "requests": 4096,
+        "live_mib": 16
+      },
+      "metrics": [
+        {
+          "name": "map_time",
+          "value": 214139032,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "live_host_runs",
+          "value": 4096,
+          "unit": "count",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "hvf-try-map",
+      "name": "interleaved/16-32MiB",
+      "parameters": {
+        "unit_bytes": 4096,
+        "requests": 4096,
+        "live_mib": 32
+      },
+      "metrics": [
+        {
+          "name": "map_time",
+          "value": 587917216,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "live_host_runs",
+          "value": 8192,
+          "unit": "count",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "hvf-try-map",
+      "name": "interleaved/32-48MiB",
+      "parameters": {
+        "unit_bytes": 4096,
+        "requests": 4096,
+        "live_mib": 48
+      },
+      "metrics": [
+        {
+          "name": "map_time",
+          "value": 962828029,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "live_host_runs",
+          "value": 12288,
+          "unit": "count",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "hvf-try-map",
+      "name": "interleaved/48-64MiB",
+      "parameters": {
+        "unit_bytes": 4096,
+        "requests": 4096,
+        "live_mib": 64
+      },
+      "metrics": [
+        {
+          "name": "map_time",
+          "value": 1340553793,
+          "unit": "ns",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "live_host_runs",
+          "value": 16384,
+          "unit": "count",
+          "direction": "lower_is_better"
+        }
+      ]
+    }
+  ],
+  "notes": "Hotbed hvf-read-probe-xccc, merged first. Replay in a disposable Mac checkout of source.commit. Only hvf.rs varies (6f738b4e74102ae9dc9d8491b33eea101354f3af) plus identical temporary instrumentation. Each interval sums try_map wall time including hv_vm_map and a first-byte host check, excluding arena writes and counting. Counts are cumulative distinct live HostRun objects. No guest execution, daemon, or Bazel workload. Single pass on a shared host."
+}

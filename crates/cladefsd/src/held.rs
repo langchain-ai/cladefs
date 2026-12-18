@@ -139,4 +139,21 @@ impl Daemon {
         let head = bucket_cell::head::get(&*bucket, cell).await.map_err(|err| err.to_string())?;
         Ok(head.is_some_and(|head| head.deleted()))
     }
+
+    /// cladefs: whether `cell`'s head in the daemon's bucket is a local fork's being made, live
+    /// (not ended, `Made::Forking`, claimed by its maker: epoch past 0, as a restore's of the
+    /// bucket's path is not) at the placement `token`: what `madsim::reopen` refuses to excuse a
+    /// fresh daemon's `ENOENT` for, as an opening there of that placement finishes its making
+    /// (board 17659).
+    pub async fn head_being_made(
+        self: &Arc<Self>,
+        cell: CellId,
+        token: u64,
+    ) -> Result<bool, String> {
+        let bucket = crate::storage::daemon_bucket_on(self).map_err(|errno| errno.to_string())?;
+        let head = bucket_cell::head::get(&*bucket, cell).await.map_err(|err| err.to_string())?;
+        Ok(head.is_some_and(|head| {
+            !head.deleted() && head.forking().is_some() && head.epoch != 0 && head.token == token
+        }))
+    }
 }

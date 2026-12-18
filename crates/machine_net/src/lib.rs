@@ -37,7 +37,7 @@ use std::net::{Ipv4Addr, Shutdown, TcpStream};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use socket2::SockRef;
+use socket2::{Domain, SockRef, Socket, Type};
 
 pub use decide::{ConnectionRequest, Decider};
 pub use error::{Error, Result};
@@ -51,6 +51,20 @@ pub use stack::{
     GATEWAY_MAC, GUEST_MAC, HostNet, HostStream, LookupError, MAX_CONNECTIONS, MAX_FRAME, Options,
     Ready, Stack, TCP_BUFFER,
 };
+
+/// Open a nonblocking host connection. Each VMM registers it with its own poller.
+pub fn connect(to: std::net::SocketAddrV4) -> io::Result<TcpStream> {
+    let socket = Socket::new(Domain::IPV4, Type::STREAM, None)?;
+    socket.set_nonblocking(true)?;
+    // The guest's own stack decides how to batch its writes.
+    socket.set_tcp_nodelay(true)?;
+    match socket.connect(&to.into()) {
+        Ok(()) => {}
+        Err(e) if e.raw_os_error() == Some(libc::EINPROGRESS) => {}
+        Err(e) => return Err(e),
+    }
+    Ok(TcpStream::from(socket))
+}
 
 /// The guest's address.
 pub const GUEST_ADDR: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);

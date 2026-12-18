@@ -85,28 +85,6 @@ impl Pool {
         #[cfg(not(madsim))]
         self.threads.run(job)
     }
-
-    /// cladefs: runs `work` on a thread of the pool, as [`Pool::run`] runs a job, and returns what it
-    /// returns, once it has, holding no thread while it waits: none if it panicked or could not
-    /// start. The tests' way to see what a job did (board 744, 2406).
-    #[cfg(test)]
-    pub(super) async fn call<T: Send + 'static>(
-        &self,
-        work: impl FnOnce() -> T + Send + 'static,
-    ) -> Option<T> {
-        let (done, returned) = tokio::sync::oneshot::channel();
-        self.run(Box::new(move || {
-            // Unheard if its caller gave up on it.
-            let _ = done.send(work());
-        }));
-        returned.await.ok()
-    }
-
-    /// How many threads it runs now.
-    #[cfg(test)]
-    pub(super) fn threads(&self) -> usize {
-        self.threads.state.lock().unwrap().threads
-    }
 }
 
 #[cfg(not(madsim))]

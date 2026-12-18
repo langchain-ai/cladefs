@@ -571,23 +571,6 @@ impl<B: Bucket> Writer<B> {
         Self::open_under(bucket, cell, (holder, token), &kms).await
     }
 
-    /// Takes an unpromoted ephemeral-promotion head (`end == 0`, `token == u64::MAX`) under the
-    /// tests' KMS (board 14975, review 231 finding 1171).
-    #[cfg(any(test, feature = "testing"))]
-    pub async fn open_for_promotion(
-        bucket: Arc<B>,
-        cell: CellId,
-        holder: u64,
-    ) -> Result<Self, Error> {
-        let kms = crate::keys::testing::host_kms();
-        let read = head::read(&*bucket, cell).await?;
-        let taking =
-            head::Taking { holder, token: 0, for_promotion: true, ..head::Taking::default() };
-        let (held, keys) = crate::keys::taking(&*bucket, &kms, cell, read, taking).await?;
-        let ring = crate::keys::ring(&*bucket, &keys, cell, &held.head, true).await?;
-        Self::holding(bucket, cell, held, None, ring, Open::Eager).await
-    }
-
     /// The writer of `cell`, whose head its taking took, `held`, holding `keys`, its cell's ring
     /// (TASK-411.3): its state recovered from the head it took, anew, or on from `before`, a
     /// recovery of it made before the taking ([`recovery::recover_on`]), which reads only what came
@@ -924,13 +907,6 @@ impl<B: Bucket> Writer<B> {
         Some(snapshot.into_state())
     }
 
-    /// Number of version snapshots currently cached in this writer (for tests verifying rolling
-    /// retention pruning and bounded memory; review 826 #4876/#4877).
-    #[cfg(any(test, feature = "testing"))]
-    pub fn version_state_count(&self) -> usize {
-        self.inner().version_states.len()
-    }
-
     /// The tag of the cell's last commit, as of the last segment acknowledged.
     pub fn last_commit(&self) -> Option<u64> {
         self.inner().state.last_commit
@@ -1195,6 +1171,7 @@ impl<B: Bucket> Writer<B> {
             }
         });
         // cladefs: in a simulation, one at a time, as a host short of connections would (doc-24).
+        // Keep this site's original line so existing seeds still select it (board 17903).
         let at_once = if crate::buggify!(0.5) { 1 } else { OWN_AT_ONCE };
         if let Err(error) = creates.buffer_unordered(at_once).try_collect::<()>().await {
             return Err(self.stop(error));
@@ -2433,18 +2410,7 @@ pub fn newborn(cell: CellId, epoch: u64) -> (State, Chain) {
 fn transient_local_resource(err: &std::io::Error) -> bool {
     use std::io::ErrorKind::{Interrupted, OutOfMemory, QuotaExceeded, StorageFull, WouldBlock};
     matches!(err.kind(), StorageFull | QuotaExceeded | Interrupted | WouldBlock | OutOfMemory)
-        || matches!(
-            err.raw_os_error(),
-            Some(
-                libc::ENOSPC
-                    | libc::EDQUOT
-                    | libc::EMFILE
-                    | libc::ENFILE
-                    | libc::ENOMEM
-                    | libc::ENOBUFS
-                    | libc::EAGAIN
-            )
-        )
+        || host_fs::transient_errno(err, false)
 }
 
 /// Whether `err` is a local host `EIO` (retried up to `Writer::MAX_BODY_EIO_RETRIES`, board 15186).

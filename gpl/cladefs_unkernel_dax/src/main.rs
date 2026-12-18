@@ -20,14 +20,15 @@
 //!   [--initrd-fd FD]
 //!   [--vsock-fd FD]
 //!   [--dax-read-fd FD]
-//!   [--no-sandbox]
+//!   [--unconfined]
 //!
-//! Its parent (`W2cProcessVm::boot_dax`) scrubs its environment and has it killed when the parent
-//! dies (board 17372). It connects to its VM socket itself, so that the daemon's peer is this
-//! process, whose slab mappings it waits out. Once its socket and descriptors are open and its
-//! signal handling is set, and before the guest boots, it confines every thread of itself with
-//! `unkernel_host::sandbox` (seccomp; `PR_SET_NO_NEW_PRIVS`), failing hard if it can't;
-//! `--no-sandbox` is for debugging only.
+//! Its parent (`W2cProcessVm::boot_dax`) spawns it confined to what it hands it
+//! (`confine::spawn::Spawn`: no environment but diagnostics, no descriptor but those its flags
+//! name, death with the parent; boards 17372, 17799). It connects to its VM socket itself, so
+//! that the daemon's peer is this process, whose slab mappings it waits out. Once its socket and
+//! descriptors are open and its signal handling is set, and before the guest boots, it confines
+//! every thread of itself (`confine::Role::DaxHelper`: seccomp, `PR_SET_NO_NEW_PRIVS`), failing
+//! hard if it can't. `--unconfined` is for a test or a debugging session alone, and says so.
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
@@ -131,7 +132,7 @@ fn main() {
                     let v = args.next().context("missing value for --disk-fd")?;
                     disk_fd = Some(v.parse().with_context(|| format!("invalid --disk-fd {v:?}"))?);
                 }
-                "--no-sandbox" => {
+                "--unconfined" => {
                     sandbox = false;
                 }
                 "--read-only" | "--ro" => {
@@ -246,10 +247,15 @@ fn main() {
         };
 
         // Every file is open and every handler set: from here the guest's host touches only what
-        // it holds (`unkernel_host::sandbox`), on every thread, the IPC thread above included.
+        // it holds (`confine::Role::DaxHelper`), on every thread, the IPC thread above included.
         if sandbox {
-            unkernel_host::sandbox::confine_dax_helper()
+            confine::confine(confine::Role::DaxHelper)
                 .context("confining cladefs-unkernel-dax with seccomp")?;
+        } else {
+            eprintln!(
+                "cladefs-unkernel-dax: WARNING: running unconfined (--unconfined), for a test or \
+                 debugging alone: a guest that takes this process over reaches all its user can"
+            );
         }
 
         let mut cfg = W2cLibConfig::new();

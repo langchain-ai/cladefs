@@ -699,4 +699,187 @@ mod tests {
         }
         assert_eq!(footer.block(ExtentId::new(10, 0)), None);
     }
+
+    mod proptests {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn edge_u64() -> impl Strategy<Value = u64> {
+            prop_oneof![
+                1 => Just(0u64),
+                1 => Just(1u64),
+                1 => Just(u64::MAX - 1),
+                1 => Just(u64::MAX),
+                4 => any::<u64>(),
+            ]
+        }
+
+        fn edge_extent_id() -> impl Strategy<Value = ExtentId> {
+            (edge_u64(), edge_u64()).prop_map(|(cell, sequence)| ExtentId::new(cell, sequence))
+        }
+
+        fn object_key() -> impl Strategy<Value = String> {
+            prop_oneof![
+                1 => Just(String::new()),
+                3 => (0u32..8, 0u32..16).prop_map(|(c, s)| format!("tenants/0001/cells/{c:04}/segments/{s:06}")),
+                2 => prop_oneof![
+                    Just("é1".to_owned()),
+                    Just("é2".to_owned()),
+                    Just("e".to_owned()),
+                    Just("ée".to_owned()),
+                    Just("日本語/鍵".to_owned()),
+                    Just("日本語/鍵2".to_owned()),
+                    Just("🎉/seg".to_owned()),
+                ],
+                1 => (1usize..=MAX_KEY).prop_map(|n| "k".repeat(n)),
+                2 => "[a-zA-Z0-9/_.-]{0,64}",
+            ]
+        }
+
+        fn entry_strategy() -> impl Strategy<Value = Entry> {
+            (edge_extent_id(), object_key(), edge_u64(), edge_u64())
+                .prop_map(|(id, key, offset, len)| Entry { id, key: Arc::from(key), offset, len })
+        }
+
+        proptest! {
+            /// Checkpoint table roundtrip (`table::encode` <-> `decode_with_key`), `NoKeys`
+            /// readability, `TableFooter::block` + `entries` + `visit_block` point-lookup
+            /// agreement, and single-bit tamper rejection across payload, footer, part table, and
+            /// trailer.
+            #[test]
+            fn table_roundtrip_lookup_and_tamper_oracle(
+                dek_bytes in any::<[u8; extent_keys::KEY_LEN]>(),
+                cell_id in edge_u64(),
+                generation in any::<u32>(),
+                mut entries in proptest::collection::vec(entry_strategy(), 0..=64),
+                rest in proptest::collection::vec(any::<u8>(), 0..=128),
+                appendix in proptest::collection::vec(any::<u8>(), 0..=256),
+                flip_idx in any::<proptest::sample::Index>(),
+                flip_bit in 0u8..8,
+            ) {
+                entries.sort_by_key(|e| e.id);
+                entries.dedup_by_key(|e| e.id);
+
+                let key_id = KeyId { cell: cell_id, generation };
+                let dek = Secret::from_bytes(&dek_bytes);
+                let rows = entries.iter().map(|e| (e.id, &*e.key, e.offset, e.len));
+                let bytes = encode(rows, rest.clone(), &appendix, (&dek, key_id), TEST_FORMAT.current);
+
+                let keys = std::collections::HashMap::from([(key_id, Secret::from_bytes(&dek_bytes))]);
+                let (decoded, auth_key) = decode_with_key(&bytes, &Holding(&keys), TEST_FORMAT).unwrap();
+                prop_assert_eq!(auth_key, key_id);
+                prop_assert_eq!(&decoded.entries, &entries);
+                prop_assert_eq!(&decoded.footer.rest, &rest);
+                prop_assert_eq!(&decoded.appendix, &appendix);
+
+                // `NoKeys` reads Authenticated tables identically; `Holding` with empty map refuses.
+                prop_assert_eq!(decode(&bytes, &crate::NoKeys, TEST_FORMAT), Ok(decoded.clone()));
+                let empty = std::collections::HashMap::new();
+                prop_assert_eq!(
+                    decode(&bytes, &Holding(&empty), TEST_FORMAT),
+                    Err(Error::NoKey(key_id))
+                );
+
+                // Point lookup via `TableFooter::block` + `entries` and `visit_block`.
+                let raw_data = crate::data(&bytes, &Holding(&keys)).unwrap();
+                for entry in &entries {
+                    let block = decoded.footer.block(entry.id).unwrap();
+                    let slice = &raw_data[block.offset as usize..(block.offset as usize + block.len as usize)];
+                    let found = decoded.footer.entries(slice, block).unwrap();
+                    prop_assert!(found.contains(entry));
+                    let mut visited = Vec::new();
+                    decoded.footer.visit_block(slice, block, |id, kidx| visited.push((id, kidx))).unwrap();
+                    prop_assert_eq!(visited.len(), found.len());
+                    for ((vid, vkidx), f) in visited.iter().zip(&found) {
+                        prop_assert_eq!(*vid, f.id);
+                        prop_assert_eq!(&decoded.footer.keys[*vkidx], &f.key);
+                    }
+                }
+
+                // Single-bit tamper rejection across every non-empty region.
+                let parts = crate::Parts::of(&bytes, &Holding(&keys)).unwrap();
+                let frame = parts.frame;
+                let bit = 1u8 << flip_bit;
+
+                if let Some(stored) = parts.stored.first() {
+                    let r = stored.range();
+                    let pos = r.start as usize + flip_idx.index((r.end - r.start) as usize);
+                    let mut mutated = bytes.clone();
+                    mutated[pos] ^= bit;
+                    prop_assert!(decode(&mutated, &Holding(&keys), TEST_FORMAT).is_err());
+                }
+                let fr = frame.footer();
+                if fr.start < fr.end {
+                    let pos = fr.start as usize + flip_idx.index((fr.end - fr.start) as usize);
+                    let mut mutated = bytes.clone();
+                    mutated[pos] ^= bit;
+                    prop_assert!(decode(&mutated, &Holding(&keys), TEST_FORMAT).is_err());
+                }
+                let tr = frame.table();
+                if tr.start < tr.end {
+                    let pos = tr.start as usize + flip_idx.index((tr.end - tr.start) as usize);
+                    let mut mutated = bytes.clone();
+                    mutated[pos] ^= bit;
+                    prop_assert!(decode(&mutated, &Holding(&keys), TEST_FORMAT).is_err());
+                }
+                let trailer_start = bytes.len() - crate::TRAILER as usize;
+                let pos = trailer_start + flip_idx.index(crate::TRAILER as usize);
+                let mut mutated = bytes;
+                mutated[pos] ^= bit;
+                prop_assert!(decode(&mutated, &Holding(&keys), TEST_FORMAT).is_err());
+            }
+
+            /// Multi-block tables (> 1,820 entries across arbitrary branches) locate every boundary
+            /// and sampled entry via `TableFooter::block` binary search and return `None` below
+            /// the smallest `ExtentId`.
+            #[test]
+            fn table_multiblock_binary_search_oracle(
+                branch_count in 1usize..=4,
+                extra_entries in 1usize..=1900,
+                seq_base in 1u64..1000,
+                stride in 1u64..17,
+                probe_idx in any::<proptest::sample::Index>(),
+            ) {
+                let total = (TABLE_BLOCK / ENTRY) + extra_entries;
+                let mut entries = Vec::with_capacity(total);
+                for i in 0..total {
+                    let cell = (i % branch_count) as u64 + 1;
+                    let sequence = seq_base + (i / branch_count) as u64 * stride;
+                    entries.push(Entry {
+                        id: ExtentId::new(cell, sequence),
+                        key: Arc::from(format!("cell-{cell}/seg-{}", i / 64)),
+                        offset: (i as u64) * 4096,
+                        len: 4096,
+                    });
+                }
+                entries.sort_by_key(|e| e.id);
+                let bytes = encoded(&entries);
+                let footer =
+                    TableFooter::decode(crate::footer(&bytes, &crate::NoKeys).unwrap(), TEST_FORMAT)
+                        .unwrap();
+                prop_assert!(footer.blocks.len() >= 2);
+                let data = crate::data(&bytes, &crate::NoKeys).unwrap();
+
+                let per_block = TABLE_BLOCK / ENTRY;
+                let sample_indices = [
+                    0,
+                    per_block - 1,
+                    per_block,
+                    total - 1,
+                    probe_idx.index(total),
+                ];
+                for idx in sample_indices {
+                    let target = &entries[idx];
+                    let block = footer.block(target.id).unwrap();
+                    let slice = &data[block.offset as usize..(block.offset as usize + block.len as usize)];
+                    let found = footer.entries(slice, block).unwrap();
+                    prop_assert!(found.contains(target));
+                }
+
+                // Strictly smaller ExtentId than entries[0] maps to None.
+                let below = ExtentId::new(0, seq_base - 1);
+                prop_assert_eq!(footer.block(below), None);
+            }
+        }
+    }
 }

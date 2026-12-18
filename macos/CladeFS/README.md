@@ -1,8 +1,8 @@
 # CladeFS for macOS (Standalone FSKit + Hardened AOT `wasm2c` Unkernel)
 
 Standalone macOS `.app` bundling an FSKit `UnaryFileSystemExtension` (`CladeFSExtension.appex`)
-that mounts Linux disk images (`ext4`, `xfs`) and `cladefs` `Kind::Disk` cells via `rekernel` /
-`unkernel` (`wasm2c` AOT) + `cladefs-lisafsd` (PID 1) with zero V8 and zero Node.js.
+that mounts Linux disk images (`ext4`, `xfs`) and `cladefs` `Kind::Disk` cells via `unkernel`
+(AOT-compiled with WABT’s `wasm2c`) and `cladefs-lisafsd` (PID 1) with zero V8 and zero Node.js.
 
 ## Architecture
 

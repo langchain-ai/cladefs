@@ -1627,4 +1627,1250 @@ mod tests {
         assert!(!stats.cow_unproven_overflow);
         assert!(mount_cow.inner.read().unwrap().unproven_mutated.is_empty());
     }
+
+    mod proptests {
+        use super::*;
+        use cladefs_lisafs_guest::wire::{
+            ErrorResp, FIEMAP_EXTENT_DELALLOC, FIEMAP_EXTENT_UNKNOWN, MID_ERROR, MID_RENAME_AT,
+            MID_UNLINK_AT, MessageLimit, STATX_BASIC_STATS, STATX_MODE,
+            WALK_COMPONENT_DOES_NOT_EXIST, WALK_SUCCESS,
+        };
+        use proptest::prelude::*;
+        use std::collections::BTreeMap;
+
+        const BLOCK: u64 = 64;
+        const MAX_FILE_BYTES: u64 = 12 * BLOCK;
+        const POISON_UNWRITTEN: u8 = 0xDE;
+        const NAMES: [&str; 5] = ["pre_unshared", "pre_shared", "pre_sibling", "f_a", "f_b"];
+
+        #[derive(Clone, Debug)]
+        struct SimBlock {
+            phys: u64,
+            unwritten: bool,
+        }
+
+        #[derive(Clone, Debug)]
+        struct SimFile {
+            ino: u64,
+            size: u64,
+            blocks: BTreeMap<u64, SimBlock>,
+            cow_fork_active: bool,
+            /// Logical ground-truth bytes for this inode.
+            truth: Vec<u8>,
+        }
+
+        #[derive(Clone, Debug)]
+        struct SimFd {
+            ino: u64,
+            is_open: bool,
+            readable: bool,
+            writable: bool,
+        }
+
+        /// Simulated XFS-on-DAX backend for [`FiemapInterceptChannel`].
+        ///
+        /// Relocated (CoW / speculative CoW fork) and deallocated (punch-hole / truncate) blocks
+        /// intentionally leave stale bytes at their old physical offsets on `disk`, and unwritten
+        /// extents store `POISON_UNWRITTEN` on `disk`, so any stale extent-cache hit or missing
+        /// invalidation immediately surfaces as a byte mismatch against `truth`.
+        struct SimXfs {
+            disk: Arc<std::sync::Mutex<Vec<u8>>>,
+            next_ino: u64,
+            next_fd: Fdid,
+            files: HashMap<u64, SimFile>,
+            dir: HashMap<String, u64>,
+            fds: HashMap<Fdid, SimFd>,
+            max_msg: u32,
+        }
+
+        impl SimXfs {
+            fn new(max_msg: u32) -> (Self, Arc<std::sync::Mutex<Vec<u8>>>) {
+                let disk = Arc::new(std::sync::Mutex::new(Vec::new()));
+                let mut xfs = Self {
+                    disk: Arc::clone(&disk),
+                    next_ino: 100,
+                    next_fd: 10,
+                    files: HashMap::new(),
+                    dir: HashMap::new(),
+                    fds: HashMap::new(),
+                    max_msg,
+                };
+                // Root dir FD = 1.
+                xfs.fds
+                    .insert(1, SimFd { ino: 1, is_open: false, readable: false, writable: false });
+
+                // Pre-existing unshared file with allocated block 0, hole at block 1, unwritten
+                // block 2 (poisoned on disk), and allocated block 3 (size = 3.5 blocks).
+                let p0 = xfs.alloc_phys(0x11);
+                let p2 = xfs.alloc_phys(POISON_UNWRITTEN);
+                let p3 = xfs.alloc_phys(0x00);
+                // Populate only the in-EOF half of tail block 3 (bytes past EOF remain zero, as on XFS).
+                xfs.disk.lock().unwrap()[p3 as usize..p3 as usize + (BLOCK / 2) as usize]
+                    .fill(0x33);
+                let mut b_unshared = BTreeMap::new();
+                b_unshared.insert(0, SimBlock { phys: p0, unwritten: false });
+                b_unshared.insert(2, SimBlock { phys: p2, unwritten: true });
+                b_unshared.insert(3, SimBlock { phys: p3, unwritten: false });
+                let mut truth_unshared = vec![0u8; (3 * BLOCK + BLOCK / 2) as usize];
+                truth_unshared[0..BLOCK as usize].fill(0x11);
+                truth_unshared[(3 * BLOCK) as usize..].fill(0x33);
+                let ino0 = xfs.alloc_ino();
+                xfs.files.insert(
+                    ino0,
+                    SimFile {
+                        ino: ino0,
+                        size: truth_unshared.len() as u64,
+                        blocks: b_unshared,
+                        cow_fork_active: false,
+                        truth: truth_unshared,
+                    },
+                );
+                xfs.dir.insert(NAMES[0].to_owned(), ino0);
+
+                // Pre-existing reflink-shared file: blocks 0 & 2 shared, block 1 adjacent unshared.
+                let s0 = xfs.alloc_phys(0x44);
+                let s1 = xfs.alloc_phys(0x55);
+                let s2 = xfs.alloc_phys(0x66);
+                let mut b_shared = BTreeMap::new();
+                b_shared.insert(0, SimBlock { phys: s0, unwritten: false });
+                b_shared.insert(1, SimBlock { phys: s1, unwritten: false });
+                b_shared.insert(2, SimBlock { phys: s2, unwritten: false });
+                let mut truth_shared = vec![0u8; (3 * BLOCK) as usize];
+                truth_shared[0..BLOCK as usize].fill(0x44);
+                truth_shared[BLOCK as usize..(2 * BLOCK) as usize].fill(0x55);
+                truth_shared[(2 * BLOCK) as usize..(3 * BLOCK) as usize].fill(0x66);
+                let ino1 = xfs.alloc_ino();
+                xfs.files.insert(
+                    ino1,
+                    SimFile {
+                        ino: ino1,
+                        size: truth_shared.len() as u64,
+                        blocks: b_shared,
+                        cow_fork_active: false,
+                        truth: truth_shared,
+                    },
+                );
+                xfs.dir.insert(NAMES[1].to_owned(), ino1);
+
+                // Reflink sibling sharing blocks s0 & s2. Once all directory links and open FDs to
+                // `ino2` are gone, `is_phys_shared` naturally drops to false while keeping
+                // `ino1.cow_fork_active` intact (matching Linux XFS behavior).
+                let ino2 = xfs.alloc_ino();
+                let mut b_sib = BTreeMap::new();
+                b_sib.insert(0, SimBlock { phys: s0, unwritten: false });
+                b_sib.insert(2, SimBlock { phys: s2, unwritten: false });
+                let mut truth_sib = vec![0u8; (3 * BLOCK) as usize];
+                truth_sib[0..BLOCK as usize].fill(0x44);
+                truth_sib[(2 * BLOCK) as usize..(3 * BLOCK) as usize].fill(0x66);
+                xfs.files.insert(
+                    ino2,
+                    SimFile {
+                        ino: ino2,
+                        size: truth_sib.len() as u64,
+                        blocks: b_sib,
+                        cow_fork_active: false,
+                        truth: truth_sib,
+                    },
+                );
+                xfs.dir.insert(NAMES[2].to_owned(), ino2);
+
+                (xfs, disk)
+            }
+
+            fn alloc_ino(&mut self) -> u64 {
+                let ino = self.next_ino;
+                self.next_ino += 1;
+                ino
+            }
+
+            fn alloc_fd(&mut self) -> Fdid {
+                let fd = self.next_fd;
+                self.next_fd += 1;
+                fd
+            }
+
+            fn alloc_phys(&mut self, fill: u8) -> u64 {
+                let mut disk = self.disk.lock().unwrap();
+                let phys = disk.len() as u64;
+                let new_len = disk.len() + BLOCK as usize;
+                disk.resize(new_len, fill);
+                phys
+            }
+
+            fn copy_to_fresh_phys(&mut self, old_phys: u64) -> u64 {
+                let mut disk = self.disk.lock().unwrap();
+                let new_phys = disk.len() as u64;
+                let copy = disk[old_phys as usize..old_phys as usize + BLOCK as usize].to_vec();
+                disk.extend_from_slice(&copy);
+                new_phys
+            }
+
+            fn make_inode(&self, control_fd: Fdid, ino: u64, size: u64) -> Inode {
+                Inode {
+                    control_fd,
+                    stat: Statx {
+                        mask: STATX_BASIC_STATS,
+                        mode: (libc::S_IFREG as u16) | 0o644,
+                        ino,
+                        size,
+                        dev_major: 1,
+                        dev_minor: 0,
+                        ..Statx::default()
+                    },
+                }
+            }
+
+            fn err_reply(errno: i32) -> (Mid, Vec<u8>) {
+                let mut w = Writer::with_capacity(4);
+                ErrorResp { errno: errno as u32 }.encode(&mut w);
+                (MID_ERROR, w.into_vec())
+            }
+
+            fn is_phys_shared(&self, phys: u64) -> bool {
+                // Derive sharing from all currently live inodes (directory entries and open FDs)
+                // so unlinking or renaming over a sibling with an open descriptor or extra hard
+                // link keeps its physical blocks marked shared until every reference drops.
+                let mut live_inos: std::collections::BTreeSet<u64> =
+                    self.dir.values().copied().collect();
+                for fd in self.fds.values() {
+                    live_inos.insert(fd.ino);
+                }
+                let mut owners = 0usize;
+                for ino in live_inos {
+                    if let Some(f) = self.files.get(&ino)
+                        && f.blocks.values().any(|b| b.phys == phys)
+                    {
+                        owners += 1;
+                        if owners > 1 {
+                            return true;
+                        }
+                    }
+                }
+                false
+            }
+
+            fn truncate_file(&mut self, ino: u64, new_size: u64) {
+                let clamped = new_size.min(MAX_FILE_BYTES);
+                let Some(file) = self.files.get(&ino) else {
+                    return;
+                };
+                let old_size = file.size;
+                let mut old_partial: Option<(u64, u64, bool)> = None;
+                if clamped < old_size && !clamped.is_multiple_of(BLOCK) {
+                    let partial_blk = clamped / BLOCK;
+                    if let Some(sb) = file.blocks.get(&partial_blk) {
+                        let shared = self.is_phys_shared(sb.phys);
+                        old_partial = Some((partial_blk, sb.phys, shared || file.cow_fork_active));
+                    }
+                }
+                let relocated_phys = old_partial.and_then(|(_, phys, cow)| {
+                    if cow { Some(self.copy_to_fresh_phys(phys)) } else { None }
+                });
+                let file = self.files.get_mut(&ino).unwrap();
+                if clamped < old_size {
+                    let keep_blocks = clamped.div_ceil(BLOCK);
+                    // Deallocated blocks intentionally remain untouched with stale bytes on `disk`.
+                    file.blocks.retain(|&blk, _| blk < keep_blocks);
+                    if let Some((partial_blk, _orig_phys, cow)) = old_partial
+                        && let Some(sb) = file.blocks.get_mut(&partial_blk)
+                    {
+                        if cow {
+                            file.cow_fork_active = true;
+                            sb.phys = relocated_phys.unwrap();
+                        }
+                        if !sb.unwritten {
+                            let tail_start = (clamped % BLOCK) as usize;
+                            let mut disk = self.disk.lock().unwrap();
+                            disk[sb.phys as usize + tail_start..sb.phys as usize + BLOCK as usize]
+                                .fill(0);
+                        }
+                    }
+                }
+                file.size = clamped;
+                file.truth.resize(clamped as usize, 0);
+            }
+
+            fn write_file(&mut self, ino: u64, offset: u64, data: &[u8]) -> u64 {
+                if data.is_empty() || offset >= MAX_FILE_BYTES {
+                    return 0;
+                }
+                let write_len = (data.len() as u64).min(MAX_FILE_BYTES - offset);
+                let data = &data[..write_len as usize];
+                let end = offset + write_len;
+
+                let first_blk = offset / BLOCK;
+                let last_blk = (end - 1) / BLOCK;
+                for blk in first_blk..=last_blk {
+                    let blk_start = blk * BLOCK;
+                    let seg_start = offset.max(blk_start);
+                    let seg_end = end.min(blk_start + BLOCK);
+                    let in_blk_start = (seg_start - blk_start) as usize;
+                    let in_blk_end = (seg_end - blk_start) as usize;
+                    let src_start = (seg_start - offset) as usize;
+                    let src_end = (seg_end - offset) as usize;
+
+                    let existing = self
+                        .files
+                        .get(&ino)
+                        .and_then(|f| f.blocks.get(&blk).map(|b| (b.clone(), f.cow_fork_active)));
+                    let target_phys = match existing {
+                        None => {
+                            let p = self.alloc_phys(0);
+                            self.files
+                                .get_mut(&ino)
+                                .unwrap()
+                                .blocks
+                                .insert(blk, SimBlock { phys: p, unwritten: false });
+                            p
+                        }
+                        Some((sb, _)) if sb.unwritten => {
+                            // Converting unwritten -> written: allocate fresh zeroed block so stale
+                            // poison bytes remain at old phys.
+                            let shared = self.is_phys_shared(sb.phys);
+                            let p = self.alloc_phys(0);
+                            let file = self.files.get_mut(&ino).unwrap();
+                            if shared {
+                                file.cow_fork_active = true;
+                            }
+                            file.blocks.insert(blk, SimBlock { phys: p, unwritten: false });
+                            p
+                        }
+                        Some((sb, cow_active)) if self.is_phys_shared(sb.phys) || cow_active => {
+                            // CoW or speculative CoW fork relocation: old phys keeps stale bytes!
+                            let p = self.copy_to_fresh_phys(sb.phys);
+                            let file = self.files.get_mut(&ino).unwrap();
+                            file.cow_fork_active = true;
+                            file.blocks.insert(blk, SimBlock { phys: p, unwritten: false });
+                            p
+                        }
+                        Some((sb, _)) => sb.phys,
+                    };
+                    let mut disk = self.disk.lock().unwrap();
+                    disk[target_phys as usize + in_blk_start..target_phys as usize + in_blk_end]
+                        .copy_from_slice(&data[src_start..src_end]);
+                }
+
+                let file = self.files.get_mut(&ino).unwrap();
+                if end > file.size {
+                    file.size = end;
+                    file.truth.resize(end as usize, 0);
+                }
+                file.truth[offset as usize..end as usize].copy_from_slice(data);
+                write_len
+            }
+
+            fn fallocate_file(&mut self, ino: u64, mode: i32, offset: u64, len: u64) {
+                if len == 0 || offset >= MAX_FILE_BYTES {
+                    return;
+                }
+                let end = offset.saturating_add(len).min(MAX_FILE_BYTES);
+                let first_blk = offset / BLOCK;
+                let last_blk = (end - 1) / BLOCK;
+                let punch = (mode & libc::FALLOC_FL_PUNCH_HOLE) != 0;
+                let zero_range = (mode & libc::FALLOC_FL_ZERO_RANGE) != 0;
+                let keep_size = (mode & libc::FALLOC_FL_KEEP_SIZE) != 0;
+
+                if punch || zero_range {
+                    for blk in first_blk..=last_blk {
+                        let blk_start = blk * BLOCK;
+                        let blk_end = blk_start + BLOCK;
+                        let seg_start = offset.max(blk_start);
+                        let seg_end = end.min(blk_end);
+                        let full_block = seg_start == blk_start && seg_end == blk_end;
+                        if full_block {
+                            if punch {
+                                // Drop block mapping, leaving stale non-zero bytes on `disk`.
+                                self.files.get_mut(&ino).unwrap().blocks.remove(&blk);
+                            } else {
+                                // ZERO_RANGE replaces full block with a fresh unwritten block
+                                // poisoned with `POISON_UNWRITTEN`.
+                                let p = self.alloc_phys(POISON_UNWRITTEN);
+                                self.files
+                                    .get_mut(&ino)
+                                    .unwrap()
+                                    .blocks
+                                    .insert(blk, SimBlock { phys: p, unwritten: true });
+                            }
+                        } else {
+                            let existing = self.files.get(&ino).and_then(|f| {
+                                f.blocks.get(&blk).map(|b| (b.clone(), f.cow_fork_active))
+                            });
+                            if let Some((sb, cow_active)) = existing
+                                && !sb.unwritten
+                            {
+                                let target_phys = if self.is_phys_shared(sb.phys) || cow_active {
+                                    let p = self.copy_to_fresh_phys(sb.phys);
+                                    let file = self.files.get_mut(&ino).unwrap();
+                                    file.cow_fork_active = true;
+                                    file.blocks.insert(blk, SimBlock { phys: p, unwritten: false });
+                                    p
+                                } else {
+                                    sb.phys
+                                };
+                                let in_start = (seg_start - blk_start) as usize;
+                                let in_end = (seg_end - blk_start) as usize;
+                                let mut disk = self.disk.lock().unwrap();
+                                disk[target_phys as usize + in_start
+                                    ..target_phys as usize + in_end]
+                                    .fill(0);
+                            }
+                        }
+                    }
+                    let file = self.files.get_mut(&ino).unwrap();
+                    if zero_range && !keep_size && end > file.size {
+                        file.size = end;
+                        file.truth.resize(end as usize, 0);
+                    }
+                    let zero_end = (end as usize).min(file.truth.len());
+                    if (offset as usize) < zero_end {
+                        file.truth[offset as usize..zero_end].fill(0);
+                    }
+                } else {
+                    // Allocate unwritten extents for any holes in the range.
+                    for blk in first_blk..=last_blk {
+                        let has = self.files.get(&ino).is_some_and(|f| f.blocks.contains_key(&blk));
+                        if !has {
+                            let p = self.alloc_phys(POISON_UNWRITTEN);
+                            self.files
+                                .get_mut(&ino)
+                                .unwrap()
+                                .blocks
+                                .insert(blk, SimBlock { phys: p, unwritten: true });
+                        }
+                    }
+                    if !keep_size {
+                        let file = self.files.get_mut(&ino).unwrap();
+                        if end > file.size {
+                            file.size = end;
+                            file.truth.resize(end as usize, 0);
+                        }
+                    }
+                }
+            }
+        }
+
+        impl RpcChannel for SimXfs {
+            fn call(&mut self, mid: Mid, payload: &[u8]) -> io::Result<(Mid, Vec<u8>)> {
+                match mid {
+                    MID_MOUNT => {
+                        let mut w = Writer::new();
+                        MountResp {
+                            root: Inode {
+                                control_fd: 1,
+                                stat: Statx {
+                                    mask: STATX_BASIC_STATS,
+                                    mode: (libc::S_IFDIR as u16) | 0o755,
+                                    ino: 1,
+                                    dev_major: 1,
+                                    dev_minor: 0,
+                                    ..Statx::default()
+                                },
+                            },
+                            max_message_size: MessageLimit::new(self.max_msg).unwrap(),
+                            supported_ms: vec![MID_MOUNT, MID_PREAD, MID_PWRITE],
+                        }
+                        .encode(&mut w)
+                        .unwrap();
+                        Ok((MID_MOUNT, w.into_vec()))
+                    }
+                    MID_WALK => {
+                        let mut c = Cursor::new(payload);
+                        let _dir_fd = c.u64().unwrap();
+                        let name = std::str::from_utf8(c.sized_bytes().unwrap()).unwrap();
+                        let mut w = Writer::new();
+                        if let Some(&ino) = self.dir.get(name) {
+                            let size = self.files[&ino].size;
+                            let ctrl = self.alloc_fd();
+                            self.fds.insert(
+                                ctrl,
+                                SimFd { ino, is_open: false, readable: false, writable: false },
+                            );
+                            w.u8(WALK_SUCCESS);
+                            w.u16(1);
+                            self.make_inode(ctrl, ino, size).encode(&mut w);
+                        } else {
+                            w.u8(WALK_COMPONENT_DOES_NOT_EXIST);
+                            w.u16(0);
+                        }
+                        Ok((MID_WALK, w.into_vec()))
+                    }
+                    MID_OPEN_CREATE_AT => {
+                        let mut c = Cursor::new(payload);
+                        let _common = CreateCommon::decode(&mut c).unwrap();
+                        let flags = c.u32().unwrap();
+                        let name =
+                            std::str::from_utf8(c.sized_bytes().unwrap()).unwrap().to_owned();
+                        if self.dir.contains_key(&name) {
+                            return Ok(Self::err_reply(libc::EEXIST));
+                        }
+                        let ino = self.alloc_ino();
+                        self.files.insert(
+                            ino,
+                            SimFile {
+                                ino,
+                                size: 0,
+                                blocks: BTreeMap::new(),
+                                cow_fork_active: false,
+                                truth: Vec::new(),
+                            },
+                        );
+                        self.dir.insert(name, ino);
+                        let ctrl = self.alloc_fd();
+                        let open = self.alloc_fd();
+                        let acc = (flags as i32) & libc::O_ACCMODE;
+                        let readable = acc == libc::O_RDONLY || acc == libc::O_RDWR;
+                        let writable = acc == libc::O_WRONLY || acc == libc::O_RDWR;
+                        self.fds.insert(
+                            ctrl,
+                            SimFd { ino, is_open: false, readable: false, writable: false },
+                        );
+                        self.fds.insert(open, SimFd { ino, is_open: true, readable, writable });
+                        let mut w = Writer::new();
+                        self.make_inode(ctrl, ino, 0).encode(&mut w);
+                        w.u64(open);
+                        Ok((MID_OPEN_CREATE_AT, w.into_vec()))
+                    }
+                    MID_OPEN_AT => {
+                        let mut c = Cursor::new(payload);
+                        let ctrl_fd = c.u64().unwrap();
+                        let flags = c.u32().unwrap();
+                        let Some(ctrl) = self.fds.get(&ctrl_fd).cloned() else {
+                            return Ok(Self::err_reply(libc::EBADF));
+                        };
+                        if (flags as i32 & libc::O_TRUNC) != 0 {
+                            self.truncate_file(ctrl.ino, 0);
+                        }
+                        let acc = (flags as i32) & libc::O_ACCMODE;
+                        let readable = acc == libc::O_RDONLY || acc == libc::O_RDWR;
+                        let writable = acc == libc::O_WRONLY || acc == libc::O_RDWR;
+                        let open = self.alloc_fd();
+                        self.fds.insert(
+                            open,
+                            SimFd { ino: ctrl.ino, is_open: true, readable, writable },
+                        );
+                        let mut w = Writer::with_capacity(8);
+                        w.u64(open);
+                        Ok((MID_OPEN_AT, w.into_vec()))
+                    }
+                    MID_LINK_AT => {
+                        let mut c = Cursor::new(payload);
+                        let src_ctrl_fd = c.u64().unwrap();
+                        let new_name =
+                            std::str::from_utf8(c.sized_bytes().unwrap()).unwrap().to_owned();
+                        let Some(src) = self.fds.get(&src_ctrl_fd).cloned() else {
+                            return Ok(Self::err_reply(libc::EBADF));
+                        };
+                        if self.dir.contains_key(&new_name) {
+                            return Ok(Self::err_reply(libc::EEXIST));
+                        }
+                        self.dir.insert(new_name, src.ino);
+                        let ctrl = self.alloc_fd();
+                        let size = self.files[&src.ino].size;
+                        self.fds.insert(
+                            ctrl,
+                            SimFd {
+                                ino: src.ino,
+                                is_open: false,
+                                readable: false,
+                                writable: false,
+                            },
+                        );
+                        let mut w = Writer::new();
+                        self.make_inode(ctrl, src.ino, size).encode(&mut w);
+                        Ok((MID_LINK_AT, w.into_vec()))
+                    }
+                    MID_INTERNAL_FIEMAP => {
+                        let req = FiemapReq::decode(&mut Cursor::new(payload)).unwrap();
+                        let Some(fd_info) = self.fds.get(&req.fd) else {
+                            return Ok(Self::err_reply(libc::EBADF));
+                        };
+                        let file = &self.files[&fd_info.ino];
+                        // Return at most 2 extents per page to force multi-page pagination.
+                        let page_limit = (req.max_extents as usize).min(2);
+                        let mut all: Vec<FiemapExtentWire> = file
+                            .blocks
+                            .iter()
+                            .filter_map(|(&blk, sb)| {
+                                let logical = blk * BLOCK;
+                                if logical + BLOCK <= req.start {
+                                    return None;
+                                }
+                                let mut flags = 0u32;
+                                if sb.unwritten {
+                                    flags |= FIEMAP_EXTENT_UNWRITTEN;
+                                }
+                                if self.is_phys_shared(sb.phys) {
+                                    flags |= FIEMAP_EXTENT_SHARED;
+                                }
+                                Some(FiemapExtentWire {
+                                    logical,
+                                    physical: sb.phys,
+                                    length: BLOCK,
+                                    flags,
+                                })
+                            })
+                            .collect();
+                        let complete = all.len() <= page_limit;
+                        if !complete {
+                            all.truncate(page_limit);
+                        } else if let Some(last) = all.last_mut() {
+                            last.flags |= FIEMAP_EXTENT_LAST;
+                        }
+                        let resp = FiemapResp {
+                            dev_major: 1,
+                            dev_minor: 0,
+                            ino: file.ino,
+                            file_size: file.size,
+                            complete,
+                            extents: all,
+                        };
+                        let mut w = Writer::new();
+                        resp.encode(&mut w).unwrap();
+                        Ok((MID_INTERNAL_FIEMAP, w.into_vec()))
+                    }
+                    MID_PREAD => {
+                        let mut c = Cursor::new(payload);
+                        let offset = c.u64().unwrap();
+                        let fd = c.u64().unwrap();
+                        let count = c.u32().unwrap();
+                        let Some(fd_info) = self.fds.get(&fd) else {
+                            return Ok(Self::err_reply(libc::EBADF));
+                        };
+                        if !fd_info.is_open || !fd_info.readable {
+                            return Ok(Self::err_reply(libc::EBADF));
+                        }
+                        let file = &self.files[&fd_info.ino];
+                        let cap = self.max_msg.saturating_sub(8);
+                        let want = count.min(cap) as u64;
+                        let bytes = if offset >= file.size || want == 0 {
+                            &[][..]
+                        } else {
+                            let end = offset.saturating_add(want).min(file.size) as usize;
+                            &file.truth[offset as usize..end]
+                        };
+                        let mut w = Writer::with_capacity(8 + bytes.len());
+                        w.u64(bytes.len() as u64);
+                        w.bytes(bytes);
+                        Ok((MID_PREAD, w.into_vec()))
+                    }
+                    MID_PWRITE => {
+                        let mut c = Cursor::new(payload);
+                        let offset = c.u64().unwrap();
+                        let fd = c.u64().unwrap();
+                        let count = c.u32().unwrap() as usize;
+                        let data = c.take(count).unwrap().to_vec();
+                        let Some(fd_info) = self.fds.get(&fd).cloned() else {
+                            return Ok(Self::err_reply(libc::EBADF));
+                        };
+                        if !fd_info.is_open || !fd_info.writable {
+                            return Ok(Self::err_reply(libc::EBADF));
+                        }
+                        let written = self.write_file(fd_info.ino, offset, &data);
+                        let mut w = Writer::with_capacity(8);
+                        w.u64(written);
+                        Ok((MID_PWRITE, w.into_vec()))
+                    }
+                    MID_SET_STAT => {
+                        let req = SetStatReq::decode(&mut Cursor::new(payload)).unwrap();
+                        let Some(fd_info) = self.fds.get(&req.fd).cloned() else {
+                            return Ok(Self::err_reply(libc::EBADF));
+                        };
+                        if req.mask & STATX_SIZE != 0 {
+                            self.truncate_file(fd_info.ino, req.size);
+                        }
+                        Ok((MID_SET_STAT, vec![0u8; 8]))
+                    }
+                    MID_FALLOCATE => {
+                        let mut c = Cursor::new(payload);
+                        let fd = c.u64().unwrap();
+                        let mode = c.i32().unwrap();
+                        let offset = c.u64().unwrap();
+                        let len = c.u64().unwrap();
+                        let Some(fd_info) = self.fds.get(&fd).cloned() else {
+                            return Ok(Self::err_reply(libc::EBADF));
+                        };
+                        if !fd_info.is_open || !fd_info.writable {
+                            return Ok(Self::err_reply(libc::EBADF));
+                        }
+                        self.fallocate_file(fd_info.ino, mode, offset, len);
+                        Ok((MID_FALLOCATE, Vec::new()))
+                    }
+                    MID_UNLINK_AT => {
+                        let mut c = Cursor::new(payload);
+                        let name =
+                            std::str::from_utf8(c.sized_bytes().unwrap()).unwrap().to_owned();
+                        if self.dir.remove(&name).is_none() {
+                            return Ok(Self::err_reply(libc::ENOENT));
+                        }
+                        Ok((MID_UNLINK_AT, Vec::new()))
+                    }
+                    MID_RENAME_AT => {
+                        let mut c = Cursor::new(payload);
+                        let from =
+                            std::str::from_utf8(c.sized_bytes().unwrap()).unwrap().to_owned();
+                        let to = std::str::from_utf8(c.sized_bytes().unwrap()).unwrap().to_owned();
+                        let Some(&src_ino) = self.dir.get(&from) else {
+                            return Ok(Self::err_reply(libc::ENOENT));
+                        };
+                        // POSIX rename(2): if `from` and `to` refer to the same inode, do nothing.
+                        if self.dir.get(&to) != Some(&src_ino) {
+                            self.dir.remove(&from);
+                            self.dir.insert(to, src_ino);
+                        }
+                        Ok((MID_RENAME_AT, Vec::new()))
+                    }
+                    MID_CLOSE => {
+                        let fds = Cursor::new(payload).fd_array(MAX_BATCH_FDS).unwrap();
+                        for fd in fds {
+                            self.fds.remove(&fd);
+                        }
+                        Ok((MID_CLOSE, Vec::new()))
+                    }
+                    other => Ok((other, Vec::new())),
+                }
+            }
+        }
+
+        #[derive(Clone, Debug)]
+        enum FsOp {
+            OpenCreate { name_idx: usize, flags_kind: u8 },
+            WalkAndOpen { name_idx: usize, flags_kind: u8 },
+            HardLink { ctrl_idx: usize, to_name_idx: usize },
+            PRead { fd_idx: usize, offset: u64, count: u32 },
+            PWrite { fd_idx: usize, offset: u64, len: usize, fill: u8 },
+            SetStatSize { fd_idx: usize, new_size: u64, size_mask: bool },
+            Fallocate { fd_idx: usize, mode_kind: u8, offset: u64, len: u64 },
+            Unlink { name_idx: usize },
+            Rename { from_idx: usize, to_idx: usize },
+            CloseFd { fd_idx: usize },
+            ReconnectSession,
+        }
+
+        fn edge_offset() -> impl Strategy<Value = u64> {
+            prop_oneof![
+                4 => prop_oneof![
+                    Just(0u64),
+                    Just(1u64),
+                    Just(BLOCK - 1),
+                    Just(BLOCK),
+                    Just(BLOCK + 1),
+                    Just(2 * BLOCK),
+                    Just(3 * BLOCK - 1),
+                    Just(3 * BLOCK),
+                    Just(3 * BLOCK + BLOCK / 2),
+                    Just(MAX_FILE_BYTES - 1),
+                    Just(MAX_FILE_BYTES),
+                ],
+                6 => 0u64..=(MAX_FILE_BYTES + BLOCK),
+            ]
+        }
+
+        fn edge_read_count() -> impl Strategy<Value = u32> {
+            prop_oneof![
+                4 => prop_oneof![
+                    Just(0u32),
+                    Just(1u32),
+                    Just((BLOCK - 1) as u32),
+                    Just(BLOCK as u32),
+                    Just((BLOCK + 1) as u32),
+                    Just((4 * BLOCK) as u32),
+                    Just(4096u32),
+                ],
+                6 => 0u32..=(MAX_FILE_BYTES as u32 + BLOCK as u32),
+            ]
+        }
+
+        fn fs_ops() -> impl Strategy<Value = Vec<FsOp>> {
+            let op = prop_oneof![
+                3 => (0usize..NAMES.len(), 0u8..3)
+                    .prop_map(|(name_idx, flags_kind)| FsOp::OpenCreate { name_idx, flags_kind }),
+                4 => (0usize..NAMES.len(), 0u8..4)
+                    .prop_map(|(name_idx, flags_kind)| FsOp::WalkAndOpen { name_idx, flags_kind }),
+                1 => (any::<usize>(), 0usize..NAMES.len())
+                    .prop_map(|(ctrl_idx, to_name_idx)| FsOp::HardLink { ctrl_idx, to_name_idx }),
+                8 => (any::<usize>(), edge_offset(), edge_read_count())
+                    .prop_map(|(fd_idx, offset, count)| FsOp::PRead { fd_idx, offset, count }),
+                7 => (any::<usize>(), edge_offset(), 0usize..=(3 * BLOCK as usize), 1u8..=250)
+                    .prop_map(|(fd_idx, offset, len, fill)| FsOp::PWrite {
+                        fd_idx,
+                        offset,
+                        len,
+                        fill,
+                    }),
+                4 => (any::<usize>(), edge_offset(), prop::bool::weighted(0.8))
+                    .prop_map(|(fd_idx, new_size, size_mask)| FsOp::SetStatSize {
+                        fd_idx,
+                        new_size,
+                        size_mask,
+                    }),
+                4 => (any::<usize>(), 0u8..4, edge_offset(), 0u64..=(4 * BLOCK))
+                    .prop_map(|(fd_idx, mode_kind, offset, len)| FsOp::Fallocate {
+                        fd_idx,
+                        mode_kind,
+                        offset,
+                        len,
+                    }),
+                2 => (0usize..NAMES.len()).prop_map(|name_idx| FsOp::Unlink { name_idx }),
+                2 => (0usize..NAMES.len(), 0usize..NAMES.len())
+                    .prop_map(|(from_idx, to_idx)| FsOp::Rename { from_idx, to_idx }),
+                2 => any::<usize>().prop_map(|fd_idx| FsOp::CloseFd { fd_idx }),
+                1 => Just(FsOp::ReconnectSession),
+            ];
+            prop::collection::vec(op, 1..=48)
+        }
+
+        fn flags_for(kind: u8) -> u32 {
+            match kind {
+                0 => libc::O_RDONLY as u32,
+                1 => libc::O_RDWR as u32,
+                2 => libc::O_WRONLY as u32,
+                _ => (libc::O_RDWR | libc::O_TRUNC) as u32,
+            }
+        }
+
+        fn verify_pread(
+            ch: &mut FiemapInterceptChannel<SimXfs>,
+            fd: Fdid,
+            offset: u64,
+            count: u32,
+            max_msg: u32,
+        ) -> Result<(), TestCaseError> {
+            let req = CowMockChannel::pread_req(fd, offset, count);
+            let (mid, body) = ch.call(MID_PREAD, &req).unwrap();
+            let fd_info = ch.inner.fds.get(&fd).cloned();
+            match fd_info {
+                Some(info) if info.is_open && info.readable => {
+                    prop_assert_eq!(mid, MID_PREAD, "readable open fd {} must succeed", fd);
+                    let mut c = Cursor::new(&body);
+                    let num_read = c.u64().unwrap() as usize;
+                    prop_assert_eq!(num_read, c.remaining());
+                    let got = &body[8..];
+                    let truth = &ch.inner.files[&info.ino].truth;
+                    let cap = max_msg.saturating_sub(8) as u64;
+                    let want = u64::from(count).min(cap);
+                    let expected = if offset >= truth.len() as u64 || want == 0 {
+                        &[][..]
+                    } else {
+                        let end = offset.saturating_add(want).min(truth.len() as u64) as usize;
+                        &truth[offset as usize..end]
+                    };
+                    prop_assert_eq!(
+                        got,
+                        expected,
+                        "STALE/CORRUPT PREAD on fd={} ino={} offset={} count={}",
+                        fd,
+                        info.ino,
+                        offset,
+                        count,
+                    );
+                }
+                _ => {
+                    prop_assert_eq!(mid, MID_ERROR, "non-readable/closed fd {} must fail", fd);
+                }
+            }
+            Ok(())
+        }
+
+        proptest! {
+            #[test]
+            fn fiemap_intercept_never_returns_stale_bytes_across_mutations_and_cow(
+                ops in fs_ops(),
+                cow_cap in prop_oneof![Just(0usize), Just(2usize), Just(4usize), Just(64usize)],
+            ) {
+                let max_msg = 4096u32;
+                let (xfs, disk) = SimXfs::new(max_msg);
+                let mount_cow = MountCowState::with_cap(cow_cap);
+                let mut session = FiemapSessionState::with_mount_cow(
+                    Arc::new(MemDiskReader(Arc::clone(&disk))),
+                    Arc::clone(&mount_cow),
+                );
+                let mut ch = FiemapInterceptChannel::new(xfs, Arc::clone(&session));
+                ch.call(MID_MOUNT, &[]).unwrap();
+
+                let mut ctrl_fds: Vec<Fdid> = Vec::new();
+                let mut open_fds: Vec<Fdid> = Vec::new();
+
+                // Open the two pre-existing files initially so early ops have live FDs.
+                for name in [NAMES[0], NAMES[1]] {
+                    let mut w = Writer::new();
+                    w.u64(1);
+                    w.sized_bytes(name.as_bytes()).unwrap();
+                    let (mid, body) = ch.call(MID_WALK, w.as_slice()).unwrap();
+                    prop_assert_eq!(mid, MID_WALK);
+                    let mut c = Cursor::new(&body);
+                    prop_assert_eq!(c.u8().unwrap(), WALK_SUCCESS);
+                    prop_assert_eq!(c.u16().unwrap(), 1);
+                    let inode = Inode::decode(&mut c).unwrap();
+                    ctrl_fds.push(inode.control_fd);
+                    let mut ow = Writer::new();
+                    ow.u64(inode.control_fd);
+                    ow.u32(libc::O_RDWR as u32);
+                    ow.u32(0);
+                    let (omid, obody) = ch.call(MID_OPEN_AT, ow.as_slice()).unwrap();
+                    prop_assert_eq!(omid, MID_OPEN_AT);
+                    open_fds.push(Cursor::new(&obody).u64().unwrap());
+                }
+
+                for op in ops {
+                    match op {
+                        FsOp::OpenCreate { name_idx, flags_kind } => {
+                            let name = NAMES[name_idx];
+                            let mut w = Writer::new();
+                            CreateCommon { dir_fd: 1, uid: 0, gid: 0, mode: 0o644 }.encode(&mut w);
+                            w.u32(flags_for(flags_kind));
+                            w.sized_bytes(name.as_bytes()).unwrap();
+                            let (mid, body) = ch.call(MID_OPEN_CREATE_AT, w.as_slice()).unwrap();
+                            if mid == MID_OPEN_CREATE_AT {
+                                let mut c = Cursor::new(&body);
+                                let inode = Inode::decode(&mut c).unwrap();
+                                let open_fd = c.u64().unwrap();
+                                ctrl_fds.push(inode.control_fd);
+                                open_fds.push(open_fd);
+                            }
+                        }
+                        FsOp::WalkAndOpen { name_idx, flags_kind } => {
+                            let name = NAMES[name_idx];
+                            let mut w = Writer::new();
+                            w.u64(1);
+                            w.sized_bytes(name.as_bytes()).unwrap();
+                            let (mid, body) = ch.call(MID_WALK, w.as_slice()).unwrap();
+                            if mid == MID_WALK {
+                                let mut c = Cursor::new(&body);
+                                if c.u8().unwrap() == WALK_SUCCESS && c.u16().unwrap() == 1 {
+                                    let inode = Inode::decode(&mut c).unwrap();
+                                    ctrl_fds.push(inode.control_fd);
+                                    let mut ow = Writer::new();
+                                    ow.u64(inode.control_fd);
+                                    ow.u32(flags_for(flags_kind));
+                                    ow.u32(0);
+                                    let (omid, obody) = ch.call(MID_OPEN_AT, ow.as_slice()).unwrap();
+                                    if omid == MID_OPEN_AT {
+                                        open_fds.push(Cursor::new(&obody).u64().unwrap());
+                                    }
+                                }
+                            }
+                        }
+                        FsOp::HardLink { ctrl_idx, to_name_idx } => {
+                            if !ctrl_fds.is_empty() {
+                                let src_ctrl = ctrl_fds[ctrl_idx % ctrl_fds.len()];
+                                let mut w = Writer::new();
+                                w.u64(src_ctrl);
+                                w.sized_bytes(NAMES[to_name_idx].as_bytes()).unwrap();
+                                let (mid, body) = ch.call(MID_LINK_AT, w.as_slice()).unwrap();
+                                if mid == MID_LINK_AT {
+                                    let inode = Inode::decode(&mut Cursor::new(&body)).unwrap();
+                                    ctrl_fds.push(inode.control_fd);
+                                }
+                            }
+                        }
+                        FsOp::PRead { fd_idx, offset, count } => {
+                            if !open_fds.is_empty() {
+                                let fd = open_fds[fd_idx % open_fds.len()];
+                                verify_pread(&mut ch, fd, offset, count, max_msg)?;
+                            }
+                        }
+                        FsOp::PWrite { fd_idx, offset, len, fill } => {
+                            if !open_fds.is_empty() {
+                                let fd = open_fds[fd_idx % open_fds.len()];
+                                let data: Vec<u8> = (0..len)
+                                    .map(|i| fill.wrapping_add((i % 29) as u8))
+                                    .collect();
+                                let req = CowMockChannel::pwrite_req(fd, offset, &data);
+                                ch.call(MID_PWRITE, &req).unwrap();
+                            }
+                        }
+                        FsOp::SetStatSize { fd_idx, new_size, size_mask } => {
+                            let all_len = ctrl_fds.len() + open_fds.len();
+                            if all_len > 0 {
+                                let pick = fd_idx % all_len;
+                                let fd = if pick < ctrl_fds.len() {
+                                    ctrl_fds[pick]
+                                } else {
+                                    open_fds[pick - ctrl_fds.len()]
+                                };
+                                let mut w = Writer::new();
+                                SetStatReq {
+                                    fd,
+                                    mask: if size_mask { STATX_SIZE } else { STATX_MODE },
+                                    mode: 0o644,
+                                    uid: 0,
+                                    gid: 0,
+                                    size: new_size,
+                                    atime_sec: 0,
+                                    atime_nsec: 0,
+                                    mtime_sec: 0,
+                                    mtime_nsec: 0,
+                                }
+                                .encode(&mut w);
+                                ch.call(MID_SET_STAT, w.as_slice()).unwrap();
+                            }
+                        }
+                        FsOp::Fallocate { fd_idx, mode_kind, offset, len } => {
+                            if !open_fds.is_empty() {
+                                let fd = open_fds[fd_idx % open_fds.len()];
+                                let mode = match mode_kind {
+                                    0 => 0,
+                                    1 => libc::FALLOC_FL_KEEP_SIZE,
+                                    2 => libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                                    _ => libc::FALLOC_FL_ZERO_RANGE,
+                                };
+                                let mut w = Writer::with_capacity(28);
+                                w.u64(fd);
+                                w.i32(mode);
+                                w.u64(offset);
+                                w.u64(len);
+                                ch.call(MID_FALLOCATE, w.as_slice()).unwrap();
+                            }
+                        }
+                        FsOp::Unlink { name_idx } => {
+                            let mut w = Writer::new();
+                            w.sized_bytes(NAMES[name_idx].as_bytes()).unwrap();
+                            ch.call(MID_UNLINK_AT, w.as_slice()).unwrap();
+                        }
+                        FsOp::Rename { from_idx, to_idx } => {
+                            let mut w = Writer::new();
+                            w.sized_bytes(NAMES[from_idx].as_bytes()).unwrap();
+                            w.sized_bytes(NAMES[to_idx].as_bytes()).unwrap();
+                            ch.call(MID_RENAME_AT, w.as_slice()).unwrap();
+                        }
+                        FsOp::CloseFd { fd_idx } => {
+                            if !open_fds.is_empty() {
+                                let fd = open_fds.swap_remove(fd_idx % open_fds.len());
+                                let mut w = Writer::new();
+                                w.fd_array(&[fd]).unwrap();
+                                ch.call(MID_CLOSE, w.as_slice()).unwrap();
+                            }
+                        }
+                        FsOp::ReconnectSession => {
+                            // Close old session FDs and reconnect with a fresh FiemapSessionState
+                            // sharing the same mount-lifetime `MountCowState`.
+                            let to_close: Vec<Fdid> =
+                                ctrl_fds.drain(..).chain(open_fds.drain(..)).collect();
+                            if !to_close.is_empty() {
+                                let mut w = Writer::new();
+                                w.fd_array(&to_close).unwrap();
+                                ch.call(MID_CLOSE, w.as_slice()).unwrap();
+                            }
+                            prop_assert_eq!(
+                                session.total_extents.load(Ordering::Acquire),
+                                0,
+                                "extent budget must return to 0 after closing all FDs",
+                            );
+                            let inner = ch.inner;
+                            session = FiemapSessionState::with_mount_cow(
+                                Arc::new(MemDiskReader(Arc::clone(&disk))),
+                                Arc::clone(&mount_cow),
+                            );
+                            ch = FiemapInterceptChannel::new(inner, Arc::clone(&session));
+                            ch.call(MID_MOUNT, &[]).unwrap();
+                        }
+                    }
+                }
+
+                // Final full-file verification across every surviving open FD.
+                for &fd in &open_fds {
+                    verify_pread(&mut ch, fd, 0, max_msg - 8, max_msg)?;
+                }
+
+                // Closing every remaining FD must release all cached extent budget cleanly.
+                let remaining: Vec<Fdid> = ctrl_fds.drain(..).chain(open_fds.drain(..)).collect();
+                if !remaining.is_empty() {
+                    let mut w = Writer::new();
+                    w.fd_array(&remaining).unwrap();
+                    ch.call(MID_CLOSE, w.as_slice()).unwrap();
+                }
+                prop_assert_eq!(session.total_extents.load(Ordering::Acquire), 0);
+            }
+
+            #[test]
+            fn extent_map_inplace_and_read_via_extents_match_byte_oracle(
+                file_size in 0u64..=256,
+                raw_segments in prop::collection::vec(
+                    (0u64..=256, 0u64..=64, any::<bool>(), any::<bool>()),
+                    0..=12,
+                ),
+                queries in prop::collection::vec(
+                    (
+                        prop_oneof![
+                            Just(0u64),
+                            Just(1u64),
+                            Just(u64::MAX - 1),
+                            Just(u64::MAX),
+                            0u64..=270,
+                        ],
+                        prop_oneof![
+                            Just(0u64),
+                            Just(1u64),
+                            Just(u64::MAX),
+                            0u64..=270,
+                        ],
+                    ),
+                    1..=16,
+                ),
+            ) {
+                // Build a valid sorted, non-overlapping ExtentMap and backing disk with distinct
+                // non-zero bytes for every physical offset (so any misread of a hole or unwritten
+                // extent immediately differs from 0).
+                let mut cursor = 0u64;
+                let mut phys = 0u64;
+                let mut extents = Vec::new();
+                let mut model_bytes = vec![0u8; file_size as usize];
+                let mut model_inplace = vec![false; file_size as usize];
+
+                for (gap, len, unwritten, shared) in raw_segments {
+                    let logical = cursor.saturating_add(gap % 24);
+                    if len == 0 || logical >= 256 {
+                        continue;
+                    }
+                    let clamped_len = len.min(256 - logical);
+                    extents.push(CachedExtent {
+                        logical,
+                        physical: phys,
+                        length: clamped_len,
+                        unwritten,
+                        shared,
+                    });
+                    for off in 0..clamped_len {
+                        let log_idx = (logical + off) as usize;
+                        if log_idx < file_size as usize {
+                            if !unwritten {
+                                model_bytes[log_idx] = (((phys + off) % 251) + 1) as u8;
+                            }
+                            if !unwritten && !shared {
+                                model_inplace[log_idx] = true;
+                            }
+                        }
+                    }
+                    cursor = logical + clamped_len;
+                    phys += clamped_len;
+                }
+
+                struct PatternDisk;
+                impl DaxHostReader for PatternDisk {
+                    fn read_disk_bytes(&self, disk_off: u64, out: &mut [u8]) -> io::Result<()> {
+                        for (i, b) in out.iter_mut().enumerate() {
+                            *b = (((disk_off + i as u64) % 251) + 1) as u8;
+                        }
+                        Ok(())
+                    }
+                }
+
+                let map = ExtentMap { file_size, extents };
+                for (offset, len) in queries {
+                    let expected_inplace = match offset.checked_add(len) {
+                        Some(end) if end <= file_size => {
+                            model_inplace[offset as usize..end as usize].iter().all(|&ok| ok)
+                        }
+                        _ => false,
+                    };
+                    prop_assert_eq!(
+                        map.is_inplace_mapped(offset, len),
+                        expected_inplace,
+                        "is_inplace_mapped({}, {}) mismatch on file_size={}",
+                        offset,
+                        len,
+                        file_size,
+                    );
+
+                    let count = len.min(u64::from(u32::MAX)) as u32;
+                    let out = read_via_extents(&map, offset, count, &PatternDisk).unwrap().unwrap();
+                    let mut c = Cursor::new(&out);
+                    let got_len = c.u64().unwrap() as usize;
+                    prop_assert_eq!(got_len, c.remaining());
+                    let expected_slice = if count == 0 || offset >= file_size {
+                        &[][..]
+                    } else {
+                        let end = offset.saturating_add(u64::from(count)).min(file_size) as usize;
+                        &model_bytes[offset as usize..end]
+                    };
+                    prop_assert_eq!(&out[8..], expected_slice);
+                }
+            }
+
+            #[test]
+            fn append_validated_extents_rejects_disallowed_flags_overlaps_and_overflows(
+                logical in prop_oneof![Just(0u64), Just(u64::MAX - 1), Just(u64::MAX), 0u64..=4096],
+                physical in prop_oneof![Just(0u64), Just(u64::MAX - 1), Just(u64::MAX), 0u64..=4096],
+                length in prop_oneof![Just(0u64), Just(1u64), Just(2u64), Just(4096u64), Just(u64::MAX)],
+                flags in prop_oneof![
+                    Just(0u32),
+                    Just(ALLOWED_FIEMAP_FLAGS),
+                    Just(FIEMAP_EXTENT_DELALLOC),
+                    Just(FIEMAP_EXTENT_UNKNOWN),
+                    any::<u32>(),
+                ],
+                prev_end in 0u64..=4096,
+            ) {
+                let mut out = if prev_end > 0 {
+                    vec![CachedExtent {
+                        logical: 0,
+                        physical: 0,
+                        length: prev_end,
+                        unwritten: false,
+                        shared: false,
+                    }]
+                } else {
+                    Vec::new()
+                };
+                let raw = [FiemapExtentWire { logical, physical, length, flags }];
+                let ok = append_validated_extents(&mut out, &raw);
+                let expected_ok = if length == 0 {
+                    true
+                } else {
+                    (flags & !ALLOWED_FIEMAP_FLAGS) == 0
+                        && logical.checked_add(length).is_some()
+                        && physical.checked_add(length).is_some()
+                        && logical >= prev_end
+                };
+                prop_assert_eq!(ok, expected_ok);
+            }
+
+            #[test]
+            fn mount_cow_state_never_promotes_mutated_or_overflowed_unproven_inodes(
+                cap in 0usize..=4,
+                ops in prop::collection::vec((0u8..4, 1u64..=8), 1..=48),
+            ) {
+                let state = MountCowState::with_cap(cap);
+                // Track inodes that have EVER been mutated while not proven_unshared.
+                let mut tainted: HashSet<u64> = HashSet::new();
+                for (kind, ino) in ops {
+                    let key = InodeKey { dev_major: 1, dev_minor: 0, ino };
+                    match kind {
+                        0 => {
+                            // Fresh O_CREAT | O_EXCL inode (or recreated inode number).
+                            state.mark_freshly_created(key);
+                            tainted.remove(&ino);
+                        }
+                        1 => {
+                            // Complete FIEMAP with zero shared extents.
+                            let promoted = state.observe_complete_fiemap(key, false);
+                            if tainted.contains(&ino) {
+                                prop_assert!(
+                                    !promoted,
+                                    "tainted unproven inode {ino} must never be promoted",
+                                );
+                            }
+                        }
+                        2 => {
+                            // Complete FIEMAP with a shared extent.
+                            let promoted = state.observe_complete_fiemap(key, true);
+                            prop_assert!(!promoted);
+                            prop_assert!(!state.is_proven_unshared(key));
+                        }
+                        _ => {
+                            // Mutation on inode.
+                            let safe = state.record_mutation_and_check_inplace_safe(key);
+                            if !safe {
+                                tainted.insert(ino);
+                            }
+                        }
+                    }
+                    // `proven_unshared` cardinality must never exceed `cap`.
+                    let inner = state.inner.read().unwrap();
+                    prop_assert!(inner.proven_unshared.len() <= cap);
+                    prop_assert!(inner.unproven_mutated.len() <= cap);
+                }
+            }
+        }
+    }
 }

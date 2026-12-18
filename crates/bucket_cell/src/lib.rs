@@ -119,266 +119,18 @@ use getrandom as _;
 pub use host::Host;
 
 pub mod identity;
+mod key_records;
 #[cfg(feature = "full")]
 pub mod keys;
-#[cfg(all(feature = "wasm-client", not(feature = "full")))]
-pub mod keys {
-    //! Pure-Rust key wrapping and [`Ring`] implementation for `wasm-client` builds without OS
-    //! KMS/tokio dependencies (board 15939). Wire format and key derivation match `crate::keys`
-    //! identically.
-    use crate::Error;
-    use crate::layout::CellId;
-    use extent_frame::{KeyId, Keys, Secret};
-    use extent_keys::{SALT_LEN, Salt, Wrapped};
-    use formats::TypeFingerprint;
-    use serde::{Deserialize, Serialize};
-    use std::collections::{BTreeSet, HashMap};
-    use std::sync::{Arc, RwLock};
-
-    pub const FIRST: u32 = 1;
-    const DEK_INFO: &[u8] = b"cladefs dek wrap";
-    const INHERITED_INFO: &[u8] = b"cladefs inherited dek wrap";
-
-    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
-    pub struct Kek {
-        pub generation: u32,
-        pub wrapped: Wrapped,
-    }
-
-    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
-    pub struct Dek {
-        pub generation: u32,
-        pub kek: u32,
-        pub wrapped: Wrapped,
-    }
-
-    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
-    pub struct InheritedDek {
-        pub cell: CellId,
-        pub dek: Dek,
-    }
-
-    fn wrapping_key(kek: &Secret, cell: CellId, generation: u32) -> Secret {
-        let place = [
-            &cell.tenant.to_le_bytes()[..],
-            &cell.id.to_le_bytes(),
-            &cell.id.to_le_bytes(),
-            &generation.to_le_bytes(),
-        ]
-        .concat();
-        kek.derive(&Salt([0; SALT_LEN]), &[DEK_INFO, &place])
-    }
-
-    pub fn wrap_dek(
-        (kek, kek_generation): (&Secret, u32),
-        cell: CellId,
-        generation: u32,
-        dek: &Secret,
-    ) -> Dek {
-        let wrapped = wrapping_key(kek, cell, generation).wrap(dek);
-        Dek { generation, kek: kek_generation, wrapped }
-    }
-
-    pub fn unwrap_dek(kek: &Secret, cell: CellId, dek: &Dek) -> Result<Secret, Error> {
-        wrapping_key(kek, cell, dek.generation).unwrap(&dek.wrapped).map_err(|err| {
-            Error::Corrupt(format!("cell {cell}'s DEK of generation {}: {err}", dek.generation))
-        })
-    }
-
-    fn inherited_key(kek: &Secret, holder: CellId, of: CellId, generation: u32) -> Secret {
-        let place = |cell: CellId| {
-            [cell.tenant.to_le_bytes(), cell.id.to_le_bytes(), cell.id.to_le_bytes()].concat()
-        };
-        let places = [place(holder), place(of), generation.to_le_bytes().to_vec()].concat();
-        kek.derive(&Salt([0; SALT_LEN]), &[INHERITED_INFO, &places])
-    }
-
-    pub fn wrap_inherited(
-        (kek, kek_generation): (&Secret, u32),
-        holder: CellId,
-        of: CellId,
-        generation: u32,
-        dek: &Secret,
-    ) -> InheritedDek {
-        let wrapped = inherited_key(kek, holder, of, generation).wrap(dek);
-        InheritedDek { cell: of, dek: Dek { generation, kek: kek_generation, wrapped } }
-    }
-
-    pub fn unwrap_inherited(
-        kek: &Secret,
-        holder: CellId,
-        inherited: &InheritedDek,
-    ) -> Result<Secret, Error> {
-        let InheritedDek { cell, dek } = inherited;
-        inherited_key(kek, holder, *cell, dek.generation).unwrap(&dek.wrapped).map_err(|err| {
-            Error::Corrupt(format!(
-                "cell {holder}'s DEK of cell {cell}, generation {}: {err}",
-                dek.generation
-            ))
-        })
-    }
-
-    #[derive(Debug, Default)]
-    struct RingState {
-        deks: HashMap<KeyId, Arc<Secret>>,
-        places: HashMap<u64, CellId>,
-        encrypted: BTreeSet<u64>,
-        encrypting: Option<KeyId>,
-        revoked: bool,
-    }
-
-    #[derive(Debug, Default)]
-    pub struct Ring {
-        state: RwLock<Arc<RingState>>,
-    }
-
-    pub struct RingView {
-        state: Arc<RingState>,
-        cell: u64,
-    }
-
-    impl Keys for RingView {
-        fn dek(&self, id: KeyId) -> Option<&Secret> {
-            if self.state.revoked || id.cell != self.cell {
-                return None;
-            }
-            self.state.deks.get(&id).map(Arc::as_ref)
-        }
-
-        fn encrypted(&self) -> bool {
-            // Fail closed like native `keys::RingView::encrypted`: any keyed ring refuses
-            // unauthenticated frames even when an ancestor cell ID is missing from `encrypted`
-            // (review 514 #3274).
-            !self.state.deks.is_empty() || !self.state.encrypted.is_empty()
-        }
-    }
-
-    impl Ring {
-        pub fn keyless() -> Arc<Self> {
-            Arc::new(Self::default())
-        }
-
-        pub fn from_deks(
-            deks: Vec<(CellId, u32, Secret)>,
-            mut encrypted: BTreeSet<u64>,
-            encrypting: Option<KeyId>,
-        ) -> Arc<Self> {
-            let mut state = RingState { encrypting, ..RingState::default() };
-            for (cell, generation, secret) in deks {
-                encrypted.insert(cell.id);
-                state.places.insert(cell.id, cell);
-                state.deks.insert(KeyId { cell: cell.id, generation }, Arc::new(secret));
-            }
-            state.encrypted = encrypted;
-            Arc::new(Self { state: RwLock::new(Arc::new(state)) })
-        }
-
-        pub fn clone_deks(&self) -> Vec<(CellId, u32, Secret)> {
-            let state = self.state.read().unwrap();
-            if state.revoked {
-                return Vec::new();
-            }
-            state
-                .deks
-                .iter()
-                .filter_map(|(id, secret)| {
-                    let cell = *state.places.get(&id.cell)?;
-                    Some((cell, id.generation, Secret::from_bytes(secret.expose())))
-                })
-                .collect()
-        }
-
-        pub fn is_empty(&self) -> bool {
-            let state = self.state.read().unwrap();
-            state.deks.is_empty() && state.encrypted.is_empty()
-        }
-
-        pub fn is_revoked(&self) -> bool {
-            self.state.read().unwrap().revoked
-        }
-
-        pub fn revoke(&self) {
-            let mut state = self.state.write().unwrap();
-            let encrypted = state.encrypted.clone();
-            let places = state.places.clone();
-            *state =
-                Arc::new(RingState { encrypted, places, revoked: true, ..RingState::default() });
-        }
-
-        pub fn of(&self, cell: u64) -> RingView {
-            RingView { state: self.state.read().unwrap().clone(), cell }
-        }
-
-        pub fn try_encrypting(&self) -> Result<(Arc<Secret>, KeyId), Error> {
-            let state = self.state.read().unwrap();
-            if state.revoked {
-                return Err(Error::Kms("key ring revoked".to_owned()));
-            }
-            let id = state
-                .encrypting
-                .ok_or_else(|| Error::Kms("a reader's ring encrypts nothing".to_owned()))?;
-            let dek = state
-                .deks
-                .get(&id)
-                .cloned()
-                .ok_or_else(|| Error::Kms("key ring revoked".to_owned()))?;
-            Ok((dek, id))
-        }
-
-        pub fn encrypting(&self) -> (Arc<Secret>, KeyId) {
-            self.try_encrypting().expect("a writer's ring holds the key it encrypts under")
-        }
-
-        pub fn encrypting_as(&self, cell: u64) -> Option<(Arc<Secret>, KeyId)> {
-            let state = self.state.read().unwrap();
-            if state.revoked {
-                return None;
-            }
-            let generation =
-                state.deks.keys().filter(|id| id.cell == cell).map(|id| id.generation).max()?;
-            let id = KeyId { cell, generation };
-            Some((state.deks.get(&id)?.clone(), id))
-        }
-
-        pub fn encrypts(&self) -> bool {
-            self.state.read().unwrap().encrypting.is_some()
-        }
-    }
-
-    pub fn shredded(cell: CellId) -> Error {
-        Error::Kms(format!("cell {cell} was shredded"))
-    }
-}
-#[cfg(not(any(feature = "full", feature = "wasm-client")))]
+#[cfg(not(feature = "full"))]
 pub mod keys {
     //! Minimal keyless types used by `Head`, `head`, and `recovery` in pure-Rust `keyless-gc`
     //! builds without `aws-lc` or KMS backends.
     use crate::Error;
+    pub use crate::key_records::{Dek, FIRST, InheritedDek, Kek};
     use crate::layout::CellId;
     use extent_frame::{KeyId, Keys, Secret};
-    use extent_keys::Wrapped;
-    use formats::TypeFingerprint;
-    use serde::{Deserialize, Serialize};
     use std::sync::Arc;
-
-    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
-    pub struct Kek {
-        pub generation: u32,
-        pub wrapped: Wrapped,
-    }
-
-    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
-    pub struct Dek {
-        pub generation: u32,
-        pub kek: u32,
-        pub wrapped: Wrapped,
-    }
-
-    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
-    pub struct InheritedDek {
-        pub cell: CellId,
-        pub dek: Dek,
-    }
 
     #[derive(Debug, Default)]
     pub struct Ring;
@@ -394,6 +146,10 @@ pub mod keys {
     impl Ring {
         pub fn keyless() -> Arc<Self> {
             Arc::new(Self)
+        }
+
+        pub(crate) fn keyless_ref() -> &'static Self {
+            &Self
         }
 
         pub fn is_empty(&self) -> bool {
@@ -419,6 +175,8 @@ pub mod lifecycle;
 pub mod local;
 #[cfg(feature = "full")]
 pub mod lru;
+#[cfg(feature = "full")]
+pub mod migrate;
 #[cfg(feature = "full")]
 pub mod mirror;
 #[cfg(not(feature = "full"))]
@@ -546,10 +304,12 @@ pub enum Error {
         layout::format_wal_uuid(*.wal)
     )]
     WalHeld { cell: layout::CellId, wal: [u8; 16] },
-    /// cladefs: the cell requires a host-shared POSIX WAL (`Fsync::Wal`) but the taking host has
-    /// no POSIX WAL configured (board 16717, review 899 #5292). Refused before taking the head so
+    /// cladefs: the cell requires a durable managed volume (`Fsync::Wal`) but the taking host has
+    /// none configured (board 16717, review 899 #5292). Refused before taking the head so
     /// a non-WAL host never fences an active writer or clears `Record::wal`.
-    #[error("cell {cell} requires a configured host POSIX WAL ([wal].dir)")]
+    #[error(
+        "cell {cell} requires a durable volume ([[disks]].durable = true or [disk].shared_volume_dir)"
+    )]
     WalUnavailable { cell: layout::CellId },
     /// cladefs: the cell is of another kind, this one: a cell has one (doc-20).
     #[error("the cell is of kind {0}")]
@@ -665,92 +425,111 @@ impl From<extent_frame::Error> for Error {
     }
 }
 
-/// The rules doc-7's protocol relies on, each of which the simulation shows to be needed by
-/// turning it off, and specs/bucket's TLA+ by its mutation removing it (doc-7, Testing).
-#[derive(Clone, Copy, Debug)]
-pub struct Rules {
+macro_rules! rules {
+    ($($(#[$doc:meta])* $name:ident,)*) => {
+        /// The rules doc-7's protocol relies on. The simulation turns each off by name,
+        /// and the corresponding TLA+ mutation removes it (doc-7, Testing).
+        #[derive(Clone, Copy, Debug)]
+        pub struct Rules {
+            $($(#[$doc])* pub $name: bool,)*
+        }
+
+        impl Rules {
+            pub const ALL: Self = Self { $($name: true,)* };
+
+            /// Turn off a named rule for a simulation search or debugging run (board 14493).
+            #[cfg(any(test, feature = "testing"))]
+            pub fn turn_off(&mut self, name: &str) -> bool {
+                match name {
+                    $(stringify!($name) => self.$name = false,)*
+                    _ => return false,
+                }
+                true
+            }
+        }
+    };
+}
+
+rules! {
     /// A writer acknowledges what it uploaded only by swapping the cell's head to name it, with
     /// the condition that the head is its own taking still ([`head::swap`]): written whatever is
     /// there, a writer taken over writes the head over its successor's, whose acknowledged commits
     /// it then names not (TASK-407).
     /// TLA+: `specs/bucket/mutations/NoHeadSwap.cfg`.
-    pub head_swap: bool,
+    head_swap,
     /// A segment's and a checkpoint's key names its writer's epoch ([`layout::segment`],
     /// [`layout::checkpoint`]): without it, two writers' segments of one number land at one key,
     /// the later over the earlier, which a head may name (TASK-407).
     /// TLA+: `specs/bucket/mutations/NoEpochKeys.cfg`.
-    pub epoch_keys: bool,
+    epoch_keys,
     /// The collector keeps, of a live cell's objects its head does not name, those of the head's
     /// epoch it may yet name: segments and extents of their own at or past its end, checkpoints
     /// newer than its own; it deletes the rest, of epochs no swap of whose can succeed (TASK-407).
     /// TLA+: `specs/bucket/mutations/NoCollectorEpochs.cfg`.
-    pub collector_epochs: bool,
+    collector_epochs,
     /// A writer mints extents from its epoch's range of sequence numbers, having checked, after
     /// recovering the cell, that the head is still its taking.
     /// TLA+: `specs/bucket/mutations/NoEpochSequences.cfg`.
-    pub epoch_sequences: bool,
-    /// A fork's child gets its record once the segment holding the fork is acknowledged.
-    /// TLA+: `specs/bucket/mutations/NoRecordsAfterAck.cfg`.
-    #[cfg_attr(not(test), allow(dead_code))]
+    epoch_sequences,
     /// The collector lists objects before it reads what cells need.
     /// TLA+: `specs/bucket/mutations/NoCandidatesFirst.cfg`.
-    pub candidates_first: bool,
+    candidates_first,
     /// A writer takes a cell's head only with a fencing token as high as the head's.
     /// TLA+: `specs/bucket/mutations/NoTokens.cfg`.
-    pub tokens: bool,
+    tokens,
     /// A cell is deleted only with a fencing token as high as its head's (TASK-45.1).
     /// TLA+: `specs/bucket/mutations/NoDeleteTokens.cfg`.
-    pub delete_tokens: bool,
+    delete_tokens,
     /// A fork of a version reads its cell's head after it creates its own record: a version
     /// dropped before that fails it, its pass of the collector not having seen the child.
     /// TLA+: `specs/bucket/mutations/NoForksCheckVersions.cfg`.
-    pub forks_check_versions: bool,
+    forks_check_versions,
     /// A fork of a version's record says it is being made until that read found the version named,
     /// so that what never was made holds up no pass of the collector, whatever it names.
     /// TLA+: `specs/bucket/mutations/NoForksPending.cfg`.
-    pub forks_pending: bool,
+    forks_pending,
     /// The collector gives up on the forks being made of versions dropped.
     /// TLA+: `specs/bucket/mutations/NoCollectorAbandons.cfg`.
-    pub collector_abandons: bool,
+    collector_abandons,
     /// A host's write-ahead log is put after the cell's end only if the cell's last commit is
     /// one of the log's or the one it started from: otherwise another writer's commits came after
     /// what the log holds, and it diverged (doc-14, Opening a cell).
     /// TLA+: `specs/bucket/mutations/NoWalFollows.cfg`.
-    pub wal_follows: bool,
+    wal_follows,
     /// cladefs: a fork of a cell to a child in another cell, a writable fork or a version's clone,
     /// has a reference under the parent's cell ([`layout::reference`]), for which that cell's
     /// passes keep the parent's state at the origin: a pass lists nothing of the child's cell, and,
     /// the parent deleted, would delete what the child inherits (TASK-395.3). TLA+:
     /// `specs/bucket/mutations/NoReferences.cfg`.
-    pub references: bool,
+    references,
     /// A version's clone writes its reference before it reads its cell's head (and after its own
     /// record, [`Rules::clones_record_first`]), whatever its cell, its origin's own too
     /// ([`lifecycle::fork_version`]): one that read the version named then wrote it before the
     /// version's drop, which a pass reading the version dropped read after.
     /// TLA+: `specs/bucket/mutations/NoForksReferFirst.cfg`.
-    pub clones_refer_first: bool,
+    clones_refer_first,
     /// A reference is retired, by a pass over its child's cell, only once that cell holds no live
     /// cell and no reference of its own: the child's forks inherit what it inherited, kept by its
     /// reference (TASK-395.4).
     /// TLA+: `specs/bucket/mutations/NoReferencesHeld.cfg`.
-    pub references_held: bool,
+    references_held,
     /// A pass lists its cell's references after it read the states, as it lists the records
     /// again, not with its candidates: listed then, it misses a clone's of a version a checkpoint
     /// of the version's cell dropped since (TASK-395.4).
     /// TLA+: `specs/bucket/mutations/NoReferencesRelisted.cfg`.
-    pub references_relisted: bool,
+    references_relisted,
     /// A pass keeps, of the parent's state at a referenced origin, what recovering it reads,
     /// not only the objects holding its extents: a child with no checkpoint of its own recovers
     /// through it (TASK-395.4).
     /// TLA+: `specs/bucket/mutations/NoForkPointsKept.cfg`.
-    pub origins_kept: bool,
+    origins_kept,
     /// A version's clone creates its record, saying it is being made, before its reference
     /// ([`lifecycle::fork_version`]): a reference then always has a record naming its origin, by
     /// which its child's cell's pass retires it, the clone's host dying or not; and a clone refused
     /// by a record there writes none. The other way round, a host dying between the two leaves a
     /// reference no record names, which no pass retires (TASK-395.10). TLA+:
     /// `specs/bucket/mutations/NoForksRecordFirst.cfg`.
-    pub clones_record_first: bool,
+    clones_record_first,
     /// A reference retired, or taken back, is marked first ([`layout::retired`]), the mark kept for
     /// good under the parent's cell, and a pass over that cell deletes the references it lists
     /// marked: a writer whose read of the child's record came before, finding none, writes it
@@ -758,205 +537,113 @@ pub struct Rules {
     /// child's cell's passes, skipping that cell, dead and unchanged, never retire again
     /// (TASK-395.14). Its write changes the parent's cell's listing, whose next pass finds it.
     /// TLA+: `specs/bucket/mutations/NoRetirementsMarked.cfg`.
-    pub retirements_marked: bool,
+    retirements_marked,
     /// cladefs: a pass keeps, for each version a live cell's head names, the cell's whole state
     /// at it and what recovering it reads, as for an origin (doc-18, TASK-476). Without it, as a
     /// test shows it needed, a checkpoint since covers the version's segments, which the pass
     /// deletes, and the version recovers not.
     /// TLA+: `specs/bucket/mutations/NoVersionsKept.cfg`.
-    pub versions_kept: bool,
+    versions_kept,
     /// cladefs: a takeover's swap of a cell's head names the versions it named
     /// ([`head::take_from`]), as it names its segments. Without it, as a test shows it needed, they
     /// are gone though no writer dropped them.
     /// TLA+: `specs/bucket/mutations/NoVersionsCarried.cfg`.
-    pub versions_carried: bool,
+    versions_carried,
     /// cladefs: a writer's head names a version only with the segment cutting it, as its
     /// acknowledgement names that segment ([`writer::Writer::acknowledge`]). Without it, as a test
     /// shows it needed, an acknowledgement names every version taken, those of segments it doesn't
     /// name among them, at a segment the head does not hold.
     /// TLA+: `specs/bucket/mutations/NoVersionsAcked.cfg`.
-    pub versions_acked: bool,
+    versions_acked,
     /// cladefs: the segments an acknowledgement names are fixed before its GET of the record is
     /// sent ([`writer::Writer::acknowledge`], doc-33): without it, a segment landing between the
     /// GET and its answer, after a take froze the cell, is told uploaded, and lost.
     /// TLA+: `specs/bucket/mutations/NoPrefixBeforeGet.cfg`.
-    pub prefix_before_get: bool,
+    prefix_before_get,
     /// cladefs: a reader acting on a cell's states (a fork authorising a child, a pass deleting)
     /// does so only with no take mid-way, the record's epoch the newest state's
     /// ([`layout::Head::trusted`], [`states::trusted`], doc-33): without it, a late state of the
     /// epoch taken over (a share never counted) is acted on, newer than what its taker carries.
     /// TLA+: `specs/bucket/mutations/NoStatesTrusted.cfg`.
-    pub states_trusted: bool,
+    states_trusted,
     /// cladefs: a trusted read reads the record again after the states, and starts again if it
     /// changed ([`states::trusted`], doc-33): without it, a take landing between the record and the
     /// states, then a late state of the epoch taken over, is read as the cell's. A pass that read
     /// a cell's head of 38 gives up on it if the head it recovers from, read again, is a record of
     /// 39 (`recovery::recover_keys`, review 909 #5328): the conversion is such a take.
     /// TLA+: `specs/bucket/mutations/NoCollectorReread.cfg`.
-    pub collector_reread: bool,
+    collector_reread,
     /// cladefs: a trusted read's second read of the record is sent once the listing that placed
     /// the newest state returned, beside that state's read ([`states::trusted`], doc-33, board
     /// 16633): without it, the record read again before the listing, a take landing between the
     /// two, then a late state of the epoch taken over, is read as the cell's.
     /// TLA+: `specs/bucket/mutations/NoRereadAfterListing.cfg`.
-    pub reread_after_listing: bool,
+    reread_after_listing,
     /// cladefs: a take's walk of the epoch it goes on from stops at its first segment missing
     /// ([`states::freeze`], doc-33): a segment past a gap was never acknowledged, its GET needing
     /// the gap's segment returned first. Without it, the take counts what lies past the gap.
     /// TLA+: `specs/bucket/mutations/NoContiguousPrefix.cfg`.
-    pub contiguous_prefix: bool,
+    contiguous_prefix,
     /// cladefs: a state names the versions dropped whose cutting segments its `end` does not cover
     /// ([`layout::EpochState::dropped`], doc-33): without it, a taker counting those segments past
     /// `end` brings a version dropped, and told so, back from their footers.
     /// TLA+: `specs/bucket/mutations/NoDroppedNamed.cfg`.
-    pub dropped_named: bool,
+    dropped_named,
     /// cladefs: a trusted reader takes a live cell's progress to its newest state's end, never
     /// through segments landed past it ([`states::trusted`], doc-33): one landed there, not
     /// acknowledged, relocating an extent, would otherwise make a pass delete what the writer's
     /// state still reads.
     /// TLA+: `specs/bucket/mutations/NoCollectorToStateEnd.cfg`.
-    pub collector_to_state_end: bool,
+    collector_to_state_end,
     /// cladefs: a cell made off the bucket path uploads nothing before its record is made
     /// (doc-33, Cells made off the bucket path; board 16305): without it, a host lost before the
     /// record leaves objects no record names, which a pass deletes from under a later maker.
     /// Nothing makes a cell off the bucket path yet: board 16305's local makes read it.
     /// TLA+: `specs/bucket/mutations/NoRecordBeforeUpload.cfg`.
-    pub record_before_upload: bool,
+    record_before_upload,
     /// cladefs: nothing of a cell's is cleaned up while a take of it is mid-way, the record's epoch
     /// past the newest state's (doc-33, `statesTrusted` for cold GC): a superseded taker's state,
     /// landed, may be the newest then, naming extents it copied, which the live take never adopts.
     /// The collector's pass, which `states_trusted` stops whole mid-take, keeps the cell's extents
     /// of their own by this rule alone where that one is off.
-    pub trusted_cleanup: bool,
+    trusted_cleanup,
     /// cladefs: a writer that opened lazily acknowledges nothing before its first state counts:
     /// its first acknowledgement's GET is sent only once that state's PUT returned, and counts it
     /// with the prefix ([`writer::Open::Lazy`], doc-33 Take step 5): without it, a lazy writer
     /// acknowledges with no state of its epoch, and a taker after it goes on from the epoch before,
     /// past the end this one froze and built on.
     /// TLA+: `specs/bucket/mutations/NoStateBeforeAck.cfg`.
-    pub state_before_ack: bool,
+    state_before_ack,
     /// cladefs: only a taker whose host's WAL holds nothing of the cell opens lazily; one holding
     /// some (it wrote the cell before) opens eagerly, as its open acknowledges and trims that WAL's
     /// prefix the cell holds (doc-33 Take step 5): without it, a late state of the epoch before is
     /// the newest, and a taker going on from it lacks those commits, told uploaded.
     /// TLA+: `specs/bucket/mutations/NoWalAcksAfterState.cfg`.
-    pub wal_acks_after_state: bool,
+    wal_acks_after_state,
     /// cladefs (board 16717): `head::take` refuses takeover from a host not holding `<C>head.wal`
     /// unless `force_drop_wal` is set.
     /// TLA+: `specs/wal/mutations/NoRefuseForeignWal.cfg`.
-    pub wal_refuse_foreign: bool,
+    wal_refuse_foreign,
     /// cladefs (board 16717): same-WAL `head::take` preserves `<C>head.wal` until replayed commits
     /// are acknowledged in cold storage.
     /// TLA+: `specs/wal/mutations/NoPreserveWalOnTake.cfg`.
-    pub wal_preserve_on_take: bool,
+    wal_preserve_on_take,
     /// cladefs (board 16717): `Fsync::Wal` CAS-attaches `<C>head.wal = Some(wal_id)` before
     /// acknowledging the commit to the guest.
     /// TLA+: `specs/wal/mutations/NoCasBeforeAck.cfg`.
-    pub wal_cas_before_ack: bool,
+    wal_cas_before_ack,
     /// cladefs (board 16717): `VolumeHeadAttachment::detach_if_caught_up` never clears `<C>head.wal`
     /// while an `Fsync::Wal` commit barrier is in flight.
     /// TLA+: `specs/wal/mutations/NoDetachWaitsInFlight.cfg`.
-    pub wal_detach_waits_in_flight: bool,
+    wal_detach_waits_in_flight,
     /// cladefs (board 17310): pre-upload coalescing never uploads a segment with punched dead runs
     /// (`local-punch`) without covering its freeing commit `punched_through_commit`.
     /// TLA+: `specs/wal/mutations/NoCoalesceCoversPunched.cfg`.
-    pub wal_coalesce_covers_punched: bool,
+    wal_coalesce_covers_punched,
     /// cladefs (board 17308): `DropCell` refuses to remove a local cell directory while
     /// `wal-attached` indicates un-uploaded durable WAL commits on this volume.
     /// TLA+: `specs/wal/mutations/NoKeepDirWhileAttached.cfg`.
-    pub wal_drop_refuses_attached: bool,
-}
-
-impl Rules {
-    pub const ALL: Self = Self {
-        head_swap: true,
-        epoch_keys: true,
-        collector_epochs: true,
-        epoch_sequences: true,
-        candidates_first: true,
-        tokens: true,
-        delete_tokens: true,
-        forks_check_versions: true,
-        forks_pending: true,
-        collector_abandons: true,
-        wal_follows: true,
-        references: true,
-        clones_refer_first: true,
-        references_held: true,
-        references_relisted: true,
-        origins_kept: true,
-        clones_record_first: true,
-        retirements_marked: true,
-        versions_kept: true,
-        versions_carried: true,
-        versions_acked: true,
-        prefix_before_get: true,
-        states_trusted: true,
-        collector_reread: true,
-        reread_after_listing: true,
-        contiguous_prefix: true,
-        dropped_named: true,
-        collector_to_state_end: true,
-        record_before_upload: true,
-        trusted_cleanup: true,
-        state_before_ack: true,
-        wal_acks_after_state: true,
-        wal_refuse_foreign: true,
-        wal_preserve_on_take: true,
-        wal_cas_before_ack: true,
-        wal_detach_waits_in_flight: true,
-        wal_coalesce_covers_punched: true,
-        wal_drop_refuses_attached: true,
-    };
-
-    /// cladefs: turns off the rule named `name`, as its field is named: whether there is one. What a
-    /// simulation's search or debugging run turns off, named in its environment (board 14493).
-    #[cfg(any(test, feature = "testing"))]
-    pub fn turn_off(&mut self, name: &str) -> bool {
-        let rules = self;
-        match name {
-            "head_swap" => rules.head_swap = false,
-            "epoch_keys" => rules.epoch_keys = false,
-            "collector_epochs" => rules.collector_epochs = false,
-            "epoch_sequences" => rules.epoch_sequences = false,
-            "candidates_first" => rules.candidates_first = false,
-            "tokens" => rules.tokens = false,
-            "delete_tokens" => rules.delete_tokens = false,
-            "forks_check_versions" => rules.forks_check_versions = false,
-            "forks_pending" => rules.forks_pending = false,
-            "collector_abandons" => rules.collector_abandons = false,
-            "wal_follows" => rules.wal_follows = false,
-            "references" => rules.references = false,
-            "clones_refer_first" => rules.clones_refer_first = false,
-            "references_held" => rules.references_held = false,
-            "references_relisted" => rules.references_relisted = false,
-            "origins_kept" => rules.origins_kept = false,
-            "clones_record_first" => rules.clones_record_first = false,
-            "retirements_marked" => rules.retirements_marked = false,
-            "versions_kept" => rules.versions_kept = false,
-            "versions_carried" => rules.versions_carried = false,
-            "versions_acked" => rules.versions_acked = false,
-            "prefix_before_get" => rules.prefix_before_get = false,
-            "states_trusted" => rules.states_trusted = false,
-            "collector_reread" => rules.collector_reread = false,
-            "reread_after_listing" => rules.reread_after_listing = false,
-            "contiguous_prefix" => rules.contiguous_prefix = false,
-            "dropped_named" => rules.dropped_named = false,
-            "collector_to_state_end" => rules.collector_to_state_end = false,
-            "record_before_upload" => rules.record_before_upload = false,
-            "trusted_cleanup" => rules.trusted_cleanup = false,
-            "state_before_ack" => rules.state_before_ack = false,
-            "wal_acks_after_state" => rules.wal_acks_after_state = false,
-            "wal_refuse_foreign" => rules.wal_refuse_foreign = false,
-            "wal_preserve_on_take" => rules.wal_preserve_on_take = false,
-            "wal_cas_before_ack" => rules.wal_cas_before_ack = false,
-            "wal_detach_waits_in_flight" => rules.wal_detach_waits_in_flight = false,
-            "wal_coalesce_covers_punched" => rules.wal_coalesce_covers_punched = false,
-            "wal_drop_refuses_attached" => rules.wal_drop_refuses_attached = false,
-            _ => return false,
-        }
-        true
-    }
+    wal_drop_refuses_attached,
 }
 
 /// The rules the protocol keeps: all of them (cladefs: public, as `local_cell` keeps one too).

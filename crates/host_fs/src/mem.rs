@@ -171,14 +171,14 @@ impl FileData {
     }
 
     /// As a crash leaves it, of `data`: its holes as of its last sync, those still within `data`
-    /// and zeros there, what a write since the sync, kept, filled no more (board 5452); and the
-    /// whole blocks past its end as of its last sync that hold zeros, as an extension since leaves
-    /// them (board 15001).
+    /// and zeros through EOF there, what a write since the sync, kept, filled no more (board 5452);
+    /// and the whole blocks past its end as of its last sync that hold zeros, as an extension since
+    /// leaves them (board 15001).
     fn crashed(&self, data: Vec<u8>) -> Self {
         let zeros = |block: u64| {
             let start = (block * HOLE) as usize;
-            data.get(start..start + HOLE as usize)
-                .is_some_and(|bytes| bytes.iter().all(|&b| b == 0))
+            let end = (start + HOLE as usize).min(data.len());
+            start < end && data[start..end].iter().all(|&b| b == 0)
         };
         let extended = (self.durable.len() as u64).div_ceil(HOLE)..(data.len() as u64 / HOLE);
         let holes: BTreeSet<u64> =

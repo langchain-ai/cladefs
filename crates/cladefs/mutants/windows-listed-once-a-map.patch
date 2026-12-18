@@ -5,7 +5,7 @@
 # Killer: open_cell::tests::maps_over_an_extents_own_range_put_its_window_on_it_once
 --- a/crates/cladefs_core/src/cache.rs
 +++ b/crates/cladefs_core/src/cache.rs
-@@ -3907,7 +3907,8 @@
+@@ -2936,7 +2936,8 @@
      /// registerOnce, TASK-602).
      fn mapped(&self, window: &Arc<Window>) {
          let mut table = self.parts.with(Mutex::lock);
@@ -15,7 +15,7 @@
          // Relaxed: `present` changes under the table's lock, held here.
          if !self.mapped.swap(true, Ordering::Relaxed)
              && self.present.load(Ordering::Relaxed) > 0
-@@ -3919,7 +3920,8 @@
+@@ -2948,7 +2949,8 @@
  
      fn unmapped(&self, window: &Window) {
          let mut table = self.parts.with(Mutex::lock);
@@ -27,16 +27,16 @@
          let flipped = self.mapped.swap(mapped, Ordering::Relaxed) != mapped;
 --- a/crates/cladefs_core/src/dax.rs
 +++ b/crates/cladefs_core/src/dax.rs
-@@ -1633,11 +1633,9 @@
+@@ -1678,11 +1678,9 @@ impl Window {
+         source_offset: u64,
          private: Private,
      ) -> (Vec<PartSlab>, Vec<Arc<dyn Source>>) {
-         let end = offset + len;
 -        // Whether the window mapped it before, whatever of it this replaces: the guest's MAP of
 -        // an extent over its own range tells it nothing (TASK-602).
 -        let first = !state.by_source.contains_key(&source_identity(source));
-         let dropped = self.unmap_ptes(state, offset, end, private, false);
-         let forgotten = state.forget(offset, end);
+         let dropped = self.unmap_ptes(state, span.start, span.end, private, false);
+         let forgotten = state.forget(span);
 +        let first = !state.by_source.contains_key(&source_identity(source));
-         state.insert(offset, Mapping { end, source: source.clone(), source_offset });
+         state.insert(span, source.clone(), source_offset);
          if first {
              source.mapped(self);

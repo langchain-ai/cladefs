@@ -9,36 +9,26 @@ GitHub's compare as the test says."""
 
 import os
 import subprocess
-import tempfile
 import unittest
-from pathlib import Path
 
 from script import SCRIPTS
+from pylib.git_repo_case import GitRepoCase
 
 SCRIPT = SCRIPTS / "firecracker-forward.sh"
 OLD, NEW, REWRITTEN = "a" * 40, "b" * 40, "c" * 40
 
 
-def git(repo, *args):
-    return subprocess.run(["git", "-C", repo, *args], check=True, capture_output=True,
-                          text=True).stdout.strip()
-
-
-class FirecrackerForwardTest(unittest.TestCase):
+class FirecrackerForwardTest(GitRepoCase):
     def setUp(self):
-        scratch = tempfile.TemporaryDirectory()
-        self.addCleanup(scratch.cleanup)
-        self.dir = Path(scratch.name)
-        self.repo = self.dir / "repo"
+        super().setUp()
+        self.repo = self.directory / "repo"
         self.repo.mkdir()
-        git(self.repo, "init", "-q", "-b", "main")
-        git(self.repo, "config", "user.name", "Test")
-        git(self.repo, "config", "user.email", "test@example.com")
+        self.init_repo()
         # gh: the compare's status from $ANSWERS' line `BASE...HEAD STATUS` for its commits, else
         # $COMPARE; each call's words in calls.
-        bin_ = self.dir / "bin"
+        bin_ = self.directory / "bin"
         bin_.mkdir()
-        self.answers = self.dir / "answers"
+        self.answers = self.directory / "answers"
         self.answers.write_text("")
         (bin_ / "gh").write_text(
             '#!/bin/bash\necho "$@" >> "$CALLS"\n'
@@ -46,19 +36,19 @@ class FirecrackerForwardTest(unittest.TestCase):
             'if line=$(grep "^$key " "$ANSWERS"); then echo "${line#* }"; else echo "$COMPARE"; fi\n')
         (bin_ / "gh").chmod(0o755)
         self.env = {**os.environ, "PATH": f"{bin_}:{os.environ['PATH']}",
-                    "CALLS": str(self.dir / "calls"), "ANSWERS": str(self.answers)}
+                    "CALLS": str(self.directory / "calls"), "ANSWERS": str(self.answers)}
 
     def commit(self, firecracker, rewrites=None):
         """A commit whose vendor/firecracker is the fork's commit `firecracker`, and whose
         vendor/firecracker.rewrites is `rewrites`, if given."""
-        git(self.repo, "update-index", "--add", "--cacheinfo",
-            f"160000,{firecracker},vendor/firecracker")
+        self.git("update-index", "--add", "--cacheinfo",
+                 f"160000,{firecracker},vendor/firecracker")
         if rewrites is not None:
             (self.repo / "vendor").mkdir(exist_ok=True)
             (self.repo / "vendor/firecracker.rewrites").write_text(rewrites)
-            git(self.repo, "add", "vendor/firecracker.rewrites")
-        git(self.repo, "commit", "-q", "-m", firecracker[:4])
-        return git(self.repo, "rev-parse", "HEAD")
+            self.git("add", "vendor/firecracker.rewrites")
+        self.git("commit", "-q", "-m", firecracker[:4])
+        return self.git("rev-parse", "HEAD")
 
     def check(self, old, new, compare):
         done = subprocess.run([SCRIPT, old, new], cwd=self.repo, capture_output=True, text=True,
@@ -66,7 +56,7 @@ class FirecrackerForwardTest(unittest.TestCase):
         return done.returncode, done.stderr
 
     def calls(self):
-        path = self.dir / "calls"
+        path = self.directory / "calls"
         return path.read_text().splitlines() if path.exists() else []
 
     def test_a_move_forward_passes(self):
@@ -121,7 +111,7 @@ class FirecrackerForwardTest(unittest.TestCase):
 
     def test_no_move_asks_nothing(self):
         old = self.commit(OLD)
-        git(self.repo, "commit", "-q", "--allow-empty", "-m", "same")
+        self.git("commit", "-q", "--allow-empty", "-m", "same")
         self.assertEqual(self.check(old, "HEAD", "behind"), (0, ""))
         self.assertEqual(self.calls(), [])
 

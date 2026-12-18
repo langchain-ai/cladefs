@@ -36,7 +36,9 @@ import subprocess
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+from pylib.repo import ROOT
+from pylib.stats import fields
+
 # The variables that say where a run writes, or where its kernel is, not how it runs: not knobs.
 # CLADEFS_GUEST_KERNEL is one only where CLADEFS_GUEST_KERNEL_BUILD says how to build it, as
 # scripts/lib/test-linux-host.sh does.
@@ -97,11 +99,7 @@ def daemon_bytes(path):
     read, as its last counts say (`object-store:`'s `down`, `daemon:`'s `fetched-bytes`, page-ins of
     the bucket's data through its part cache, and `page-in-bytes`, of its cell's): None if it
     says none (TASK-165.12)."""
-    last = {}
-    for line in path.read_text(errors="replace").splitlines():
-        kind, _, counts = line.partition(": ")
-        if kind in ("object-store", "daemon"):
-            last[kind] = dict(word.split("=", 1) for word in counts.split() if "=" in word)
+    last = fields(path, kinds=("object-store", "daemon"))
     try:
         return {"daemon": path.name.removesuffix("-stats.txt"),
                 "downloaded": int(last["object-store"]["down"]),

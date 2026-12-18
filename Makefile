@@ -9,7 +9,7 @@
 # Each source file carries the license header its origin needs: Fuchsia's copyright, and any
 # other its Fuchsia sources carry, on what was copied or adapted from Fuchsia, cladefs's on its own
 # code, under the license of what it comes from (scripts/license-headers.py). Reads the Fuchsia
-# checkout ($FUCHSIA, by default ~/src/fuchsia), as scripts/upstream-changes.py does.
+# checkout ($FUCHSIA, by default ~/src/fuchsia).
 check-license-headers:
 	scripts/license-headers.py
 

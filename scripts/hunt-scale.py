@@ -79,6 +79,7 @@ SCALES = {
         "fuzz": {"secs": 30, "budget": 1_800, "timeout": 90},
         "go_fuzz": {"secs": 15, "timeout": 30},
         "fdisk": {"shards": 4, "seeds": 4, "ops": 150, "timeout": 90},
+        "proptest": {"cases": 4_096, "timeout": 60},
     },
     # hotbed's nodes: see the module's docs.
     "hotbed": {
@@ -89,6 +90,7 @@ SCALES = {
         "fuzz": {"secs": 3_600, "budget": 14_400, "timeout": MOST_MINUTES},
         "go_fuzz": {"secs": 1_800, "timeout": 180},
         "fdisk": {"shards": 8, "seeds": 16, "ops": 150, "timeout": 180},
+        "proptest": {"cases": 16_384, "timeout": 120},
     },
     # A few minutes of each, its shards more than one: the workflows' plumbing tried.
     "smoke": {
@@ -99,6 +101,7 @@ SCALES = {
         "fuzz": {"secs": 20, "budget": 600, "timeout": 90},
         "go_fuzz": {"secs": 5, "timeout": 30},
         "fdisk": {"shards": 2, "seeds": 1, "ops": 30, "timeout": 60},
+        "proptest": {"cases": 32, "timeout": 30},
     },
 }
 
@@ -119,7 +122,9 @@ def plan(name, night):
     scale = SCALES[name]
     seed = int(night.strftime("%Y%m%d")) * SEEDS_PER_NIGHT + scale["offset"]
     madsim, hostile, soak = scale["madsim"], scale["hostile"], scale["soak"]
-    fuzz, go_fuzz, fdisk = scale["fuzz"], scale["go_fuzz"], scale["fdisk"]
+    fuzz, go_fuzz, fdisk, proptest = (
+        scale["fuzz"], scale["go_fuzz"], scale["fdisk"], scale["proptest"]
+    )
     planned = {
         "name": name,
         "seed": seed,
@@ -151,6 +156,11 @@ def plan(name, night):
             "test_timeout": fdisk["seeds"] * fdisk["ops"] * FDISK_SECS_PER_OP,
             "timeout": fdisk["timeout"],
         },
+        "proptest": {
+            "cases": proptest["cases"],
+            "seed": seed,
+            "timeout": proptest["timeout"],
+        },
     }
     for hunter, values in planned.items():
         if isinstance(values, dict) and not 0 < values["timeout"] <= MOST_MINUTES:
@@ -176,7 +186,9 @@ def fuzz_run(secs, budget, targets, cpus):
 
 def table(planned):
     """The scale, as Markdown, for the run's summary."""
-    madsim, hostile, fuzz, fdisk = (planned[key] for key in ("madsim", "hostile", "fuzz", "fdisk"))
+    madsim, hostile, fuzz, fdisk, proptest = (
+        planned[key] for key in ("madsim", "hostile", "fuzz", "fdisk", "proptest")
+    )
     rows = [
         ("madsim", f"{madsim['count']:,} seeds from {madsim['first']}, "
                    f"{len(madsim['shards'])} shards"),
@@ -186,6 +198,7 @@ def table(planned):
         ("Go fuzz", f"{planned['go_fuzz']['secs']:,} s a fuzzer"),
         ("F_DISK shadow fuzz", f"{fdisk['seeds']} seeds of {fdisk['ops']} ops x "
                                f"{len(fdisk['shards'])} shards"),
+        ("proptest", f"{proptest['cases']:,} cases a test, from seed {proptest['seed']}"),
     ]
     lines = [f"### Hunters' scale: {planned['name']}", "", "| hunter | runs |", "| --- | --- |"]
     lines += [f"| {hunter} | {runs} |" for hunter, runs in rows]

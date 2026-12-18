@@ -747,10 +747,8 @@ mod tests {
         ) else {
             return;
         };
-        let cache_dir = tempfile::tempdir().expect("tempdir");
-        let cache_path = cache_dir.path().join("unkernel.v8cache");
-        let mut cfg = MountConfig::new(PathBuf::from(kernel), PathBuf::from(lisafsd));
-        cfg.wasm_cache_path = Some(cache_path.clone());
+        let scratch = tempfile::tempdir().expect("tempdir");
+        let cfg = MountConfig::new(PathBuf::from(kernel), PathBuf::from(lisafsd));
 
         // Boot 1 (RW): exercise mkdir, create, write, read, xattrs, symlink, hardlink, readdir,
         // rename, unlink, sync, and clean unmount.
@@ -838,7 +836,7 @@ mod tests {
 
         // Untrusted corrupt/garbage disk image must fail cleanly without hanging or leaking.
         {
-            let corrupt_path = cache_dir.path().join("corrupt.img");
+            let corrupt_path = scratch.path().join("corrupt.img");
             std::fs::write(&corrupt_path, vec![0xDEu8; 64 * 1024]).expect("write corrupt img");
             let backing = open_target(&ResourceTarget::File(corrupt_path), true).unwrap();
             let mut ro_cfg = cfg.clone();

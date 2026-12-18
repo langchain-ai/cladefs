@@ -18,9 +18,10 @@ import re
 import sys
 from pathlib import Path
 
+from pylib.repo import ROOT
+
 CURRENT_SCHEMA_VERSION = 2
 
-ROOT = Path(__file__).resolve().parent.parent
 PROFILES_DIR = ROOT / "profiles"
 
 VALID_KINDS = {"benchmark", "microbench", "profile", "e2e", "simulation"}

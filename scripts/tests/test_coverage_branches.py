@@ -14,6 +14,8 @@ from pathlib import Path
 
 import script
 
+report = script.load("coverage-branches")
+
 
 class CoverageReport(unittest.TestCase):
     def setUp(self):
@@ -53,19 +55,14 @@ class CoverageReport(unittest.TestCase):
         self.assertEqual(missing.stdout, "")
 
     def test_only_full_stack_requires_the_daemon_and_core(self):
-        storage = self.export("local", [
-            "local_cell/src/upload.rs", "local_cell/src/cell.rs", "local_cell/src/cell/ephemeral.rs",
-            "bucket_cell/src/writer.rs", "bucket_cell/src/head.rs",
-        ])
+        storage = self.export("local", sorted(report.STORAGE))
         local = self.run_report(storage, "--simulation", "local")
         self.assertEqual(local.returncode, 0, local.stderr)
         self.assertIn("local_cell/src/cell/ephemeral.rs", local.stdout)
 
-        full = self.export("full", [
-            "cladefsd/src/cells.rs", "cladefsd/src/server.rs", "cladefsd/src/peers.rs",
-            "cladefsd/src/migration.rs", "cladefs_core/src/open_cell.rs",
-            "cladefs_core/src/open_cell/opening.rs", "other_cladefs_core/src/host_cell.rs",
-        ])
+        # Every path the full stack requires but host_cell.rs, which only another crate's matches.
+        daemon = report.PROTOCOL["madsim"] - report.STORAGE - {"cladefs_core/src/host_cell.rs"}
+        full = self.export("full", [*sorted(daemon), "other_cladefs_core/src/host_cell.rs"])
         missing = self.run_report(storage, full, "--simulation", "madsim")
         self.assertNotEqual(missing.returncode, 0)
         self.assertIn("cladefs_core/src/host_cell.rs", missing.stderr)

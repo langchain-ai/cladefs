@@ -17,7 +17,7 @@
 
 use super::f_disk::Disk;
 use super::stream::{Failure, RESPONSE, TOKEN, ask, bytes, guest_at_within, io};
-use super::{BLOCK, host, pattern, read, write};
+use super::{BLOCK, Poll, eventually, host, pattern, read, write};
 use crate::client::CellClient;
 use bucket_cell::fault_proxy::{FaultProxy, Mode};
 use cladefs_core::extent_requests::protocol as doc4;
@@ -144,13 +144,6 @@ impl Rig {
         Ok(())
     }
 
-    /// A stream of its guest's, connected anew as its driver connects once its stream is lost,
-    /// its token sent, and served: its `INFO` answered.
-    #[allow(dead_code)]
-    fn guest(&self) -> Result<UnixStream, Failure> {
-        guest_at(&self.port)
-    }
-
     /// A stream of the other VM process's guest, connected anew and served.
     fn idle_guest(&mut self) -> Result<(), Failure> {
         guest_at(&self.idle.1).map(drop)
@@ -244,16 +237,12 @@ fn until(
     injector: &Injector,
     done: impl Fn() -> bool,
 ) {
-    let deadline = Instant::now() + HEALED_WITHIN;
-    while !done() {
-        assert!(
-            Instant::now() < deadline,
-            "{what}: not within {HEALED_WITHIN:?} (failed {:?}, asked {:?})",
-            window.failed(),
-            injector.asked()
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    assert!(
+        eventually(HEALED_WITHIN, Poll::Sleep(10), done),
+        "{what}: not within {HEALED_WITHIN:?} (failed {:?}, asked {:?})",
+        window.failed(),
+        injector.asked()
+    );
 }
 
 /// Runs `work` on a thread of the test's, exempt, as a VM process's or a guest's: what it
@@ -799,7 +788,7 @@ fn vm_processes_are_told_enospc_while_the_disk_is_full() {
 /// serves the guest once the fault window ends, and still stops cleanly when the connection ends.
 #[test]
 fn streams_are_accepted_again_once_accept4_succeeds() {
-    let mut accepts = Rule::descriptors()
+    let accepts = Rule::descriptors()
         .threads(the_daemons())
         .only(|(call, _)| [libc::SYS_accept, libc::SYS_accept4].contains(&call.nr));
     let mut rig = Rig::new(&[&accepts], fault_injection::seed());
@@ -828,7 +817,7 @@ fn streams_are_accepted_again_once_accept4_succeeds() {
 /// as the daemon tries an accept again (TASK-79.35).
 #[test]
 fn vm_processes_are_served_once_descriptors_free() {
-    let mut accepts = Rule::descriptors()
+    let accepts = Rule::descriptors()
         .threads(the_daemons())
         .only(|(call, _)| [libc::SYS_accept, libc::SYS_accept4].contains(&call.nr));
     let mut rig = Rig::new(&[&accepts], fault_injection::seed());
@@ -1077,6 +1066,20 @@ fn a_bucket_by_name_is_reached_while_the_daemons_blocking_threads_are_held() {
     bucket_reached_while_the_daemons_blocking_threads_are_held(Bucket::host_by_name);
 }
 
+/// Wait for the daemon's control socket without blocking the runtime.
+async fn connect_control(
+    control_sock: &std::path::Path,
+) -> crate::control::proto::cladefsd_client::CladefsdClient<tonic::transport::Channel> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(c) = crate::control::connect(control_sock).await {
+            return c;
+        }
+        assert!(Instant::now() < deadline, "control socket never ready");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// Board 14867: when object storage stalls and `TakeCell` (`CreateCell(cell != 0, capacity = 0)`)
 /// clients time out and disconnect, the detached server-side control calls cancel at their
 /// pre-mutation waits (`caller::until_gone`) instead of piling up in `calls_work` and wedging
@@ -1101,16 +1104,7 @@ fn abandoned_take_cell_on_stalled_bucket_cancels_and_drains() {
     });
 
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-    let mut client = runtime.block_on(async {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            if let Ok(c) = crate::control::connect(&control_sock).await {
-                return c;
-            }
-            assert!(Instant::now() < deadline, "control socket never ready");
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    });
+    let mut client = runtime.block_on(connect_control(&control_sock));
 
     // Create a cell, drop it locally, then stall the S3 proxy so TakeCell waits on object storage.
     let created = runtime
@@ -1142,12 +1136,9 @@ fn abandoned_take_cell_on_stalled_bucket_cancels_and_drains() {
             ..Default::default()
         };
         let call = runtime.spawn(async move { rpc_client.create_cell(req).await });
-        let dispatched = Instant::now() + Duration::from_secs(5);
-        while (daemon.calls_work.count() != 1 || bucket.proxy.counts().requests <= before_requests)
-            && Instant::now() < dispatched
-        {
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        eventually(Duration::from_secs(5), Poll::Sleep(10), || {
+            daemon.calls_work.count() == 1 && bucket.proxy.counts().requests > before_requests
+        });
         assert_eq!(
             daemon.calls_work.count(),
             1,
@@ -1160,10 +1151,7 @@ fn abandoned_take_cell_on_stalled_bucket_cancels_and_drains() {
         call.abort();
         // Aborted JoinHandle returns `Err(JoinError::is_cancelled)`; ignore the expected abort.
         let _ = runtime.block_on(call);
-        let cleared = Instant::now() + Duration::from_secs(5);
-        while daemon.calls_work.count() > 0 && Instant::now() < cleared {
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        eventually(Duration::from_secs(5), Poll::Sleep(20), || daemon.calls_work.count() == 0);
         assert_eq!(
             daemon.calls_work.count(),
             0,
@@ -1204,16 +1192,7 @@ fn abandoned_closed_sync_cell_while_path_held_still_runs_and_drains() {
     });
 
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-    let mut client = runtime.block_on(async {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            if let Ok(c) = crate::control::connect(&control_sock).await {
-                return c;
-            }
-            assert!(Instant::now() < deadline, "control socket never ready");
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    });
+    let mut client = runtime.block_on(connect_control(&control_sock));
 
     let created = runtime
         .block_on(client.create_cell(CreateCellRequest {
@@ -1253,12 +1232,9 @@ fn abandoned_closed_sync_cell_while_path_held_still_runs_and_drains() {
     let call = runtime.spawn(async move {
         rpc_client.sync_cell(SyncCellRequest { tenant: created.tenant, cell: created.cell }).await
     });
-    let active = Instant::now() + Duration::from_secs(5);
-    while (daemon.calls_work.count() != 1 || daemon.cleanup_work.count() != 1)
-        && Instant::now() < active
-    {
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    eventually(Duration::from_secs(5), Poll::Sleep(10), || {
+        daemon.calls_work.count() == 1 && daemon.cleanup_work.count() == 1
+    });
     assert_eq!(daemon.calls_work.count(), 1, "SyncCell RPC must be active");
     assert_eq!(daemon.cleanup_work.count(), 1, "SyncCell must register cleanup_work before hold");
 
@@ -1266,10 +1242,7 @@ fn abandoned_closed_sync_cell_while_path_held_still_runs_and_drains() {
     call.abort();
     // Aborted JoinHandle returns `Err(JoinError::is_cancelled)`; ignore the expected abort.
     let _ = runtime.block_on(call);
-    let rpc_freed = Instant::now() + Duration::from_secs(5);
-    while daemon.calls_work.count() > 0 && Instant::now() < rpc_freed {
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    eventually(Duration::from_secs(5), Poll::Sleep(10), || daemon.calls_work.count() == 0);
     assert_eq!(daemon.calls_work.count(), 0, "abandoned SyncCell must free calls_work immediately");
     assert_eq!(
         daemon.cleanup_work.count(),
@@ -1289,10 +1262,7 @@ fn abandoned_closed_sync_cell_while_path_held_still_runs_and_drains() {
         window.failed().total() > 0
     });
     drop(window.end());
-    let finished = Instant::now() + HEALED_WITHIN;
-    while daemon.cleanup_work.count() > 0 && Instant::now() < finished {
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    eventually(HEALED_WITHIN, Poll::Sleep(10), || daemon.cleanup_work.count() == 0);
     assert_eq!(daemon.cleanup_work.count(), 0, "detached SyncCell must complete once hold drops");
     let epoch_after = daemon
         .block_on(bucket_cell::head::get(&*objects, cell_id))
@@ -1341,36 +1311,6 @@ impl Rig {
                 Err(status) if status.code() == tonic::Code::NotFound => Ok(()),
                 other => Err(Failure::Other(format!("missing peer part: {other:?}"))),
             },
-            Surface::Cas => {
-                use crate::cas::proto::*;
-                let cas = crate::testing_control::Cas::connect(&services.control)?;
-                let data = pattern(round as u8, BLOCK);
-                let digest =
-                    Digest { sha256: crate::cas::sha256(&data).to_vec(), size: data.len() as u64 };
-                let blob =
-                    PutBlobRequest { digest: Some(digest.clone()), data: data.clone(), offset: 0 };
-                let failed = |err: tonic::Status| Failure::Other(err.to_string());
-                let put = cas
-                    .call(async |c| {
-                        c.batch_put_blobs(BatchPutBlobsRequest { blobs: vec![blob] }).await
-                    })
-                    .map_err(failed)?;
-                let [status] = put.statuses.as_slice() else {
-                    panic!("one put must have one status")
-                };
-                if status.code != 0 {
-                    return Err(Failure::Other(format!("put: {status:?}")));
-                }
-                let get = BatchGetBlobsRequest { digests: vec![digest], ..Default::default() };
-                let reply = cas.call(async |c| c.batch_get_blobs(get).await).map_err(failed)?;
-                let [blob] = reply.blobs.as_slice() else { panic!("one get must have one result") };
-                let status = blob.status.as_ref().expect("missing blob status");
-                if status.code != 0 {
-                    return Err(Failure::Other(format!("get: {status:?}")));
-                }
-                assert_eq!(blob.data, data);
-                Ok(())
-            }
         }
     }
 }
@@ -1433,11 +1373,11 @@ fn managed_surfaces_recover_after_fault_windows() {
             std::thread::sleep(Duration::from_millis(150));
             window.end();
         } else {
-            let deadline = Instant::now() + HEALED_WITHIN;
-            while bucket.proxy.counts().requests == before {
-                assert!(Instant::now() < deadline, "no bucket request during outage");
-                std::thread::sleep(Duration::from_millis(10));
-            }
+            assert!(
+                eventually(HEALED_WITHIN, Poll::Sleep(10), || bucket.proxy.counts().requests
+                    != before),
+                "no bucket request during outage"
+            );
             bucket.proxy.set_mode(Mode::Serve);
         }
         let results = super::within(ANSWERED_WITHIN, move || {
@@ -1455,10 +1395,10 @@ fn managed_surfaces_recover_after_fault_windows() {
                     assert_eq!(expected, Some(Errno::EMFILE));
                     assert!(message.contains("accepting: Too many open files"), "{message}");
                 }
-                // Peer and CAS responses carry gRPC statuses instead of a host errno.
+                // Peer responses carry gRPC statuses instead of a host errno.
                 Err(Failure::Other(message)) => {
                     assert!(
-                        expected.is_some() && matches!(surface, Surface::Peer | Surface::Cas),
+                        expected.is_some() && matches!(surface, Surface::Peer),
                         "window {index}, {surface:?}: {message}"
                     );
                 }

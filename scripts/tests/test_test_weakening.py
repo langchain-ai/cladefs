@@ -8,11 +8,10 @@ repository of their own, a commit before and one after."""
 
 import os
 import subprocess
-import tempfile
 import unittest
-from pathlib import Path
 
 from script import SCRIPTS
+from pylib.git_repo_case import GitRepoCase
 
 CHECKER = SCRIPTS / "test-weakening.py"
 HOOK = SCRIPTS / "hooks" / "commit-msg"
@@ -46,35 +45,16 @@ CHECK_DEADLOCK FALSE
 """
 
 
-class TestWeakeningTest(unittest.TestCase):
+class TestWeakeningTest(GitRepoCase):
     def setUp(self):
-        scratch = tempfile.TemporaryDirectory()
-        self.addCleanup(scratch.cleanup)
-        self.repo = Path(scratch.name)
-        self.git("init", "-q", "-b", "main")
-        self.git("config", "user.name", "Test")
-        self.git("config", "user.email", "test@example.com")
+        super().setUp()
+        self.init_repo()
         self.write("crates/log/src/tests.rs", TESTS)
         self.write("specs/bucket/Bucket.cfg", CONFIG)
         self.write("specs/bucket/mutations/NoFences.cfg", CONFIG)
         self.write("guest/sim/known-failures", "# task, then failure\n")
         self.write("scripts/zloop.sh", 'seeds=3000\n')
         self.base = self.commit("base")
-
-    def git(self, *args):
-        return subprocess.run(["git", "-C", self.repo, *args], check=True, capture_output=True,
-                              text=True).stdout.strip()
-
-    def write(self, path, text):
-        file = self.repo / path
-        file.parent.mkdir(parents=True, exist_ok=True)
-        file.write_text(text)
-
-    def edit(self, path, old, new):
-        file = self.repo / path
-        text = file.read_text()
-        self.assertIn(old, text)
-        file.write_text(text.replace(old, new, 1))
 
     def commit(self, message):
         self.git("add", "-A")
@@ -310,6 +290,57 @@ class TestWeakeningTest(unittest.TestCase):
         status, said = self.check()
         self.assertEqual(status, 1, said)
         self.assertIn(f"{first[:12]}: weakens checks", said)
+
+    def squash(self, message, base=None, head="HEAD"):
+        """The checker over what `head` brings since it left `base` (the base commit, by
+        default), as the one commit a squash merge lands with `message`: its status and what it
+        said."""
+        file = self.repo / ".git" / "SQUASH_MESSAGE"
+        file.write_text(message)
+        revisions = f"{base or self.base}...{head}"
+        ran = subprocess.run([CHECKER, "--squash", revisions, "--message", file], cwd=self.repo,
+                             capture_output=True, text=True)
+        return ran.returncode, ran.stdout + ran.stderr
+
+    def test_a_squash_says_why_in_its_own_message_not_its_commits(self):
+        """Board 19010: a pull request's commit said why, its description didn't, and its squash
+        landed on main saying nothing."""
+        self.edit("crates/log/src/tests.rs", "    assert!(log.is_empty());\n", "")
+        self.commit("truncates: no check\n\nWeakens-tests: TASK-12, truncate keeps its head")
+        self.assertEqual(self.check()[0], 0)
+        status, said = self.squash("Truncate keeps its head (#1)\n\n## Summary\n")
+        self.assertEqual(status, 1, said)
+        self.assertIn("squash: weakens checks, and its message doesn't say why", said)
+        self.assertIn("crates/log/src/tests.rs:", said)
+        status, said = self.squash("Truncate keeps its head (#1)\n\nWeakens-tests: TASK-12\n")
+        self.assertEqual(status, 0, said)
+        self.assertIn("squash: weakens checks, as its message says why:", said)
+
+    def test_a_squash_is_checked_as_the_one_change_it_lands(self):
+        self.edit("crates/log/src/tests.rs", "    assert!(log.is_empty());\n", "")
+        self.commit("truncates: no check")
+        self.edit("crates/log/src/tests.rs", "fn truncates() {\n",
+                  "fn truncates() {\n    assert!(Log::new().is_empty());\n")
+        self.commit("a check back, elsewhere")
+        self.assertEqual(self.squash("Truncate's check moved (#1)\n"), (0, ""))
+
+    def test_a_squash_brings_only_its_change_since_it_left_its_base(self):
+        """What its base gained since, a check of main's, is no part of it: the request takes
+        nothing away by not having it."""
+        self.git("switch", "-q", "-c", "request")
+        self.edit("scripts/zloop.sh", "seeds=3000\n", "seeds=4000\n")
+        self.commit("more seeds")
+        self.git("switch", "-q", "main")
+        self.edit("crates/log/src/tests.rs", "fn truncates() {\n",
+                  "fn truncates() {\n    assert!(Log::new().is_empty());\n")
+        main = self.commit("truncates: a check more")
+        self.assertEqual(self.squash("More seeds (#1)\n", base=main, head="request"), (0, ""))
+
+    def test_a_squash_needs_its_message(self):
+        ran = subprocess.run([CHECKER, "--squash", f"{self.base}...HEAD"], cwd=self.repo,
+                             capture_output=True, text=True)
+        self.assertEqual(ran.returncode, 2, ran.stderr)
+        self.assertIn("--squash needs --message", ran.stderr)
 
     def test_the_hook_refuses_a_staged_weakening_and_takes_a_reason(self):
         self.git("config", "core.hooksPath", str(HOOK.parent))

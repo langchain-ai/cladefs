@@ -17,10 +17,10 @@
 use super::{MIN_EXT4_BYTES, ScratchDir, find_tool};
 use anyhow::{Context as _, bail};
 use cladefs_core::error::Errno;
+use confine::spawn::Spawn;
 use std::fmt;
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 /// The oldest e2fsprogs whose `mke2fs -d` reads a tar archive (its release notes: "Mke2fs -d
 /// can now support an input tar file if the libarchive library is available").
@@ -65,11 +65,9 @@ pub(super) fn checked(scratch_parent: Option<&Path>) -> anyhow::Result<PathBuf> 
 /// Whether `mke2fs` is e2fsprogs [`MIN_E2FSPROGS`] or later and builds an image from an empty tar
 /// on its standard input, as [`ARGS`] has it.
 fn check(mke2fs: &Path, scratch_parent: Option<&Path>) -> anyhow::Result<()> {
-    let out = Command::new(mke2fs)
-        .arg("-V")
-        .stdin(Stdio::null())
-        .output()
-        .with_context(|| format!("running {} -V", mke2fs.display()))?;
+    let mut version = Spawn::new(mke2fs);
+    version.command().arg("-V");
+    let out = version.output().with_context(|| format!("running {} -V", mke2fs.display()))?;
     // `mke2fs -V` says its version on standard error.
     let banner =
         [String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&out.stdout)].concat();
@@ -95,12 +93,9 @@ fn check(mke2fs: &Path, scratch_parent: Option<&Path>) -> anyhow::Result<()> {
         .and_then(|file| file.set_len(MIN_EXT4_BYTES))
         .with_context(|| format!("creating {}", image.display()))?;
     // An empty standard input is an empty archive to libarchive.
-    let out = Command::new(mke2fs)
-        .args(ARGS)
-        .arg(&image)
-        .stdin(Stdio::null())
-        .output()
-        .with_context(|| format!("running {}", mke2fs.display()))?;
+    let mut probe = Spawn::new(mke2fs);
+    probe.command().args(ARGS).arg(&image);
+    let out = probe.output().with_context(|| format!("running {}", mke2fs.display()))?;
     if out.status.success() {
         return Ok(());
     }

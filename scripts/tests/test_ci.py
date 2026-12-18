@@ -7,6 +7,7 @@ what only another's does. Every part fetching Coccinelle and its OCaml, three qu
 downloads, a slow mirror took 40 minutes of the workspace part's 90, which its tests then outran
 (run 42089880804, TASK-172)."""
 
+import hashlib
 import os
 import re
 import shutil
@@ -187,8 +188,8 @@ class Ci(unittest.TestCase):
         self.assertEqual(mutant_pr["macos"], [])
 
         # Typical Rust .rs-only PR: unified Bazel unit (FUSE skipped), unified Bazel clippy,
-        # unsharded Bazel madsim (20 fresh seeds, no searches), fuzz, shuttle, and submodule-free
-        # scripts without coccinelle or redundant firecracker-lock; no auxiliary lock/deny/proto/
+        # unsharded Bazel madsim (20 fresh seeds, no searches), fuzz, shuttle, and scripts
+        # with only unkernel, no coccinelle or redundant firecracker-lock; no auxiliary lock/deny/proto/
         # ops-examples/firecracker-series jobs, and no macOS, soak, sim, musl, or object-stores.
         rust_pr = CI_MATRIX.compute("pull_request", ["crates/local_cell/src/lib.rs"])
         linux_by_name = {e["name"]: e for e in rust_pr["linux"]}
@@ -203,8 +204,7 @@ class Ci(unittest.TestCase):
         self.assertEqual(linux_by_name["unit"]["unit_targets"], f"//crates/... -{latency}")
         self.assertEqual(linux_by_name["RPC latency"]["parts"], "unit")
         self.assertEqual(linux_by_name["RPC latency"]["unit_targets"], latency)
-        self.assertNotIn("workspace (1/2)", linux_by_name)
-        self.assertNotIn("workspace (2/2)", linux_by_name)
+        self.assertNotIn("workspace", [e["parts"] for e in rust_pr["linux"]])
         self.assertEqual(linux_by_name["clippy"]["parts"], "clippy")
         self.assertTrue(linux_by_name["clippy"]["use_bazel"])
         self.assertEqual(linux_by_name["clippy"]["clippy_part"], "all")
@@ -261,25 +261,26 @@ class Ci(unittest.TestCase):
         self.assertFalse(guest_by_name["scripts"]["skip_cocci"])
         self.assertEqual(guest_pr["macos"], [])
 
-        # Full push to main runs full 2-way Bazel workspace (with FUSE unit tests), unified clippy,
+        # Full push to main runs full Bazel workspace (with FUSE unit tests), unified clippy,
         # 200 madsim seeds + searches, sim, object-stores, soak, musl-release, auxiliary checks,
         # and full macOS; firecracker-series runs only when vendor/firecracker moved (or dispatch).
         main_push = CI_MATRIX.compute("push", [])
         main_by_name = {e["name"]: e for e in main_push["linux"]}
-        self.assertIn("workspace (1/2)", main_by_name)
-        self.assertIn("workspace (2/2)", main_by_name)
-        self.assertTrue(main_by_name["workspace (1/2)"]["use_bazel"])
-        self.assertFalse(main_by_name["workspace (1/2)"]["skip_fuse"])
+        self.assertEqual(
+            [(e["name"], e["workspace_targets"], e["cache_key"]) for e in main_push["linux"]
+             if e["parts"] == "workspace" or e["cache_key"] == "workspace"],
+            [("workspace", f"//crates/... -{latency}", "workspace"), ("RPC latency", latency, "latency")],
+        )
+        self.assertTrue(main_by_name["workspace"]["use_bazel"])
+        self.assertFalse(main_by_name["workspace"]["skip_fuse"])
         # Check before grouping by name, which would hide duplicate jobs.
         for matrix, part in [(rust_pr, "unit"), (main_push, "workspace")]:
             self.assertEqual(
                 [e["name"] for e in matrix["linux"] if e[f"{part}_targets"] == latency],
                 ["RPC latency"],
             )
-        self.assertIn("-//crates/cladefs/...", main_by_name["workspace (1/2)"]["workspace_targets"].split())
         self.assertEqual(main_by_name["RPC latency"]["parts"], "workspace")
         self.assertEqual(main_by_name["RPC latency"]["workspace_targets"], latency)
-        self.assertIn(f"-{latency}", main_by_name["workspace (2/2)"]["workspace_targets"].split())
         self.assertIn("clippy", main_by_name)
         self.assertEqual(main_by_name["clippy"]["clippy_part"], "all")
         self.assertIn("fuzz", main_by_name)
@@ -291,7 +292,7 @@ class Ci(unittest.TestCase):
         self.assertTrue(main_by_name["firecracker"]["submodules"])
         self.assertFalse(main_by_name["scripts"]["submodules"])
         self.assertTrue(main_by_name["firecracker"]["use_bazel"])
-        self.assertFalse(main_by_name["workspace (1/2)"]["submodules"])
+        self.assertFalse(main_by_name["workspace"]["submodules"])
         self.assertTrue(main_push["run_soak"])
         self.assertTrue(main_push["run_object_stores"])
         self.assertTrue(main_push["run_musl_release"])
@@ -334,7 +335,7 @@ class Ci(unittest.TestCase):
         self.assertNotIn("Swatinem/rust-cache", test_job)
         self.assertIn("if: matrix.use_bazel\n        uses: ./.github/actions/bazel", test_job)
         self.assertNotIn("tool: cargo-nextest", test_job)
-        self.assertIn("if (( avail_gb >= 50 )); then", test_job)
+        self.assertIn("if (( avail_gb >= 50 )); then", workflow_job(CI.read_text(), "test-heavy"))
 
     def test_unit_skip_fuse_filters_fuse_tests_in_bazel(self):
         """CLADEFS_SKIP_FUSE=1 skips both Bazel `fuse`-tagged targets and `fuse::*` unit tests
@@ -422,8 +423,7 @@ class Ci(unittest.TestCase):
     def test_unit_profile_filter_timeout_and_args_check(self):
         """Linux Bazel `unit` applies .config/nextest.toml's [profile.unit] filter and slow-timeout,
         and rejects unrecognized extra args instead of silently ignoring them."""
-        script = TEST_SH.read_text()
-        body = re.search(r"^if part unit; then\n(.*?)^fi$", script,
+        body = re.search(r"^if part unit; then\n(.*?)^fi$", TEST_SH.read_text(),
                          re.MULTILINE | re.DOTALL).group(1)
         self.assertIn("-slow", body)
         self.assertIn("--test_env=CLADEFS_UNIT_PROFILE=1", body)
@@ -433,7 +433,7 @@ class Ci(unittest.TestCase):
         runner = ROOT / "tools" / "bazel" / "run_isolated_rust_test.py"
         nextest_toml = ROOT / ".config" / "nextest.toml"
 
-        # 1) Filter real [profile.unit] entries for package(cladefs_core) and binary_id(cladefs::cas).
+        # 1) Filter real [profile.unit] entries for package(cladefs_core) and binary_id(cladefs::cells).
         ran_log = tmp / "ran_core.txt"
         fake_core = tmp / "fake_core"
         fake_core.write_text(
@@ -462,32 +462,32 @@ class Ci(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(ran_log.read_text().splitlines(), ["open_cell::tests::fast_unit"])
 
-        ran_cas = tmp / "ran_cas.txt"
-        fake_cas = tmp / "fake_cas"
-        fake_cas.write_text(
+        ran_cells = tmp / "ran_cells.txt"
+        fake_cells = tmp / "fake_cells"
+        fake_cells.write_text(
             "#!/usr/bin/env bash\n"
             "if [[ $1 == --list ]]; then\n"
-            "  printf 'large_blob_past_48mib_streams_peer_first_and_from_bucket: test\\n"
-            "small_blob: test\\n'\n"
+            "  printf 'forks_and_takes_cells: test\\n"
+            "fast_cell_test: test\\n'\n"
             "  exit 0\n"
             "fi\n"
             'printf "%s\\n" "${!#}" >> "$RAN_LOG"\n'
         )
-        fake_cas.chmod(0o755)
+        fake_cells.chmod(0o755)
         done = subprocess.run(
-            ["python3", str(runner), str(fake_cas)],
+            ["python3", str(runner), str(fake_cells)],
             env={
                 "PATH": os.environ["PATH"],
                 "CLADEFS_UNIT_PROFILE": "1",
                 "CLADEFS_TEST_PACKAGE": "cladefs",
-                "CLADEFS_TEST_BINARY": "cas",
+                "CLADEFS_TEST_BINARY": "cells",
                 "CLADEFS_NEXTEST_TOML": str(nextest_toml),
-                "RAN_LOG": str(ran_cas),
+                "RAN_LOG": str(ran_cells),
             },
             capture_output=True, text=True,
         )
         self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual(ran_cas.read_text().splitlines(), ["small_blob"])
+        self.assertEqual(ran_cells.read_text().splitlines(), ["fast_cell_test"])
 
         # 2) Enforce per-test slow-timeout and kill the test's whole process group.
         short_toml = tmp / "nextest.toml"
@@ -504,7 +504,8 @@ class Ci(unittest.TestCase):
             "  printf 'hangs: test\\n'\n"
             "  exit 0\n"
             "fi\n"
-            'sleep 30 &\n'
+            # A surviving child must not hold the runner's capture pipes open.
+            'sleep 30 >/dev/null 2>&1 &\n'
             'echo $! > "$CHILD_PID_FILE"\n'
             'wait\n'
         )
@@ -519,14 +520,12 @@ class Ci(unittest.TestCase):
                 "CLADEFS_NEXTEST_TOML": str(short_toml),
                 "CHILD_PID_FILE": str(child_pid_file),
             },
-            capture_output=True, text=True,
+            # Fail before sleep can exit naturally even if the runner misses its deadline.
+            capture_output=True, text=True, timeout=10,
         )
         self.assertNotEqual(done.returncode, 0)
         self.assertIn("TIMEOUT", done.stderr)
-        if child_pid_file.is_file():
-            child_pid = int(child_pid_file.read_text().strip())
-            with self.assertRaises(ProcessLookupError):
-                os.kill(child_pid, 0)
+        script.wait_for_exit(int(child_pid_file.read_text()))
 
         # 3) bazel_check_test_args accepts --no-fail-fast and rejects unknown filters.
         helper = ROOT / "scripts" / "lib" / "bazel-test.sh"
@@ -661,6 +660,28 @@ class Ci(unittest.TestCase):
         self.assertIn("Guest\n# kernels and VMs boot on GitHub's runners too, as they have KVM",
                       CI.read_text())
 
+    def test_opt_in_macos_compile_follows_rust_pr_paths_only(self):
+        for files, expected in [
+            (["crates/cladefs_wire/src/wire.rs"], True),
+            (["crates/cladefsd/src/tests/soak.rs", "crates/cladefsd/BUILD.bazel"], True),
+            (["crates/cladefsd/src/memory_backend/shuttle_tests.rs"], True),
+            (["Cargo.lock"], True),
+            (["tools/bazel/rust.bzl"], True),
+            (["crates/local_cell/README.md", "crates/local_cell/mutants.sh"], False),
+            (["guest/linux/config", "go/go.mod"], False),
+        ]:
+            with self.subTest(files=files):
+                default = CI_MATRIX.compute("pull_request", files)
+                enabled = CI_MATRIX.compute("pull_request", files, macos_compile=True)
+                self.assertEqual(enabled.pop("macos"), [
+                    {"name": "compile", "parts": "macos-compile", "cache_key": "macos-compile"}
+                ] if expected else [])
+                self.assertEqual(default.pop("macos"), [])
+                self.assertEqual(enabled, default)
+        for event in ("push", "schedule", "workflow_dispatch"):
+            self.assertEqual(CI_MATRIX.compute(event, [], macos_compile=True),
+                             CI_MATRIX.compute(event, []))
+
     def test_macos_runs_what_compiles_for_macos(self):
         """TASK-149.20.2: macOS is skipped on pull_request, runs full Bazel workspace + guest on
         push to main and workflow_dispatch, and madsim + shuttle nightly in nightly.yml."""
@@ -683,12 +704,14 @@ class Ci(unittest.TestCase):
         self.assertIn("parts: [shuttle, madsim]", nightly_macos)
 
     def test_firecracker_lock_and_fast_checks_do_not_stall_unrelated_jobs(self):
-        """Board 10216 + CI latency fix: `changes` runs fast git-only checks (test-weakening,
+        """Board 10216 + CI latency fix: `changes` runs fast checks (source inventory, test-weakening,
         format-freeze, firecracker-forward) in one checkout, while heavy auxiliary checks
         (firecracker-lock, deny, formats, ops-examples, firecracker-series) are gated on `changes`
         outputs and never serialize unrelated `test` jobs on the critical path."""
         text = CI.read_text()
         changes = workflow_job(text, "changes")
+        self.assertIn("run: scripts/check-subsystem-verification.py --inventory-only", changes)
+        self.assertRegex(TEST_SH.read_text(), r'(?m)^ +"\$root/scripts/check-subsystem-verification.py"$')
         self.assertIn('scripts/test-weakening.py "$BEFORE..$AFTER"', changes)
         self.assertIn('scripts/format-freeze.py "$BEFORE..$AFTER"', changes)
         self.assertIn('scripts/firecracker-forward.sh "$BEFORE" "$GITHUB_SHA"', changes)
@@ -821,8 +844,9 @@ class AptInstall(unittest.TestCase):
                                  "actions/guest-host/action.yml", "workflows/ci.yml",
                                  "workflows/nightly.yml", "workflows/release.yml"])
 
-    def install(self, resolves, sources=None, update_status=0):
-        """Runs apt-install.sh for clang and lld on the image's mirror list, with the names in
+    def install(self, resolves, sources=None, update_status=0, *,
+                packages=("clang", "lld"), tools=None, env=None):
+        """Runs apt-install.sh for the given packages on the image's mirror list, with the names in
         `resolves` alone resolving, `sources` for ubuntu.sources, and apt-get's update ending with
         `update_status`: its status and output, the mirror list it leaves, and what apt-get was
         asked, a line a call."""
@@ -835,6 +859,7 @@ class AptInstall(unittest.TestCase):
         ubuntu_sources.write_text(sources or f"Types: deb\nURIs: mirror+file:{mirrors}\n")
         (directory / "resolves").write_text("".join(f"{name}\n" for name in resolves))
         for name, script in {
+            **(tools or {}),
             "sudo": '"$@"\n',
             "getent": 'grep -qx "$2" "$FAKE/resolves"\n',
             "apt-get": 'echo "$*" >> "$FAKE/apt-get"\n'
@@ -843,9 +868,9 @@ class AptInstall(unittest.TestCase):
             (bin_ / name).write_text("#!/bin/bash\n" + script)
             (bin_ / name).chmod(0o755)
         done = subprocess.run(
-            ["/bin/bash", APT_INSTALL.parent / "apt-install.sh", "clang", "lld"],
+            ["/bin/bash", APT_INSTALL.parent / "apt-install.sh", *packages],
             env={"PATH": f"{bin_}:/usr/bin:/bin", "FAKE": str(directory), "UPDATE": str(update_status),
-                 "CLADEFS_APT_MIRRORS": str(mirrors), "CLADEFS_APT_SOURCES": str(ubuntu_sources)},
+                 "CLADEFS_APT_MIRRORS": str(mirrors), "CLADEFS_APT_SOURCES": str(ubuntu_sources), **(env or {})},
             capture_output=True, text=True)
         asked = directory / "apt-get"
         return (done.returncode, done.stdout, mirrors.read_text(),
@@ -863,6 +888,29 @@ class AptInstall(unittest.TestCase):
             "https://mirrors.mit.edu/ubuntu/\tpriority:11",
         ]))
         self.assertEqual(asked, ASKED_UPDATE + ASKED_INSTALL)
+
+    def test_guest_checks_install_only_spatch_dependencies(self):
+        for path in ("guest/linux/driver.c", ".github/actions/apt-install/apt-install.sh"):
+            with self.subTest(path=path):
+                matrix = CI_MATRIX.compute("pull_request", [path])
+                scripts = next(job for job in matrix["linux"] if job["name"] == "scripts")
+                self.assertFalse(scripts["skip_cocci"])
+                status, _, _, asked = self.install(UBUNTU_COM, packages=scripts["packages"].split())
+                self.assertEqual(status, 0)
+                self.assertEqual(asked, ASKED_UPDATE +
+                                 f"{UBUNTU_ONLY} install -y --no-install-recommends coccinelle\n")
+
+        status, _, _, asked = self.install(UBUNTU_COM, packages=("coccinelle", "clang"))
+        self.assertEqual(status, 0)
+        self.assertEqual(asked, ASKED_UPDATE + f"{UBUNTU_ONLY} install -y coccinelle clang\n")
+
+        # A warm image can reduce a mixed request to just Coccinelle.
+        status, _, _, asked = self.install(
+            UBUNTU_COM, packages=("coccinelle", "clang"),
+            tools={"dpkg-query": '[[ $3 == clang ]] && echo "install ok installed"'},
+            env={"CLADEFS_APT_CHECK_INSTALLED": "1"})
+        self.assertEqual(status, 0)
+        self.assertEqual(asked, ASKED_UPDATE + f"{UBUNTU_ONLY} install -y coccinelle\n")
 
     def test_names_that_dont_resolve_are_dropped_so_apt_waits_on_none(self):
         """2026-11-11: no ubuntu.com name resolved on GitHub's runners for hours."""
@@ -910,6 +958,30 @@ class AptInstall(unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertIn("::warning::ports.ubuntu.com doesn't resolve", out)
         self.assertEqual(asked, ASKED_UPDATE + ASKED_INSTALL)
+
+    def test_only_hotbed_bindgen_can_use_a_working_runtime_without_headers(self):
+        for hotbed, bindgen, clang, library, missing in [
+            ("true", "true", 0, 0, ""),
+            ("true", "true", 1, 0, "libclang-dev"),
+            ("true", "true", 0, 1, "libclang-dev"),
+            ("true", "false", 0, 0, "libclang-dev"),
+            ("false", "true", 0, 0, "libclang-dev"),
+            ("true", "true", 0, 0, "libseccomp-dev"),
+        ]:
+            with self.subTest(hotbed=hotbed, bindgen=bindgen, clang=clang,
+                              library=library, missing=missing):
+                status, _, _, asked = self.install(
+                    UBUNTU_COM, packages=("clang", "libclang-dev", "libseccomp-dev"),
+                    tools={
+                        "dpkg-query": '[[ $3 != libclang-dev && $3 != "$MISSING" ]] && echo "install ok installed"',
+                        "clang": f"exit {clang}",
+                        "python3": f"exit {library}",
+                    },
+                    env={"CLADEFS_APT_CHECK_INSTALLED": "1", "HOTBED_CI": hotbed,
+                         "CLADEFS_LIBCLANG_FOR_BINDGEN": bindgen, "MISSING": missing})
+                self.assertEqual(status, 0)
+                self.assertEqual(asked, ASKED_UPDATE + f"{UBUNTU_ONLY} install -y {missing}\n"
+                                 if missing else "")
 
     def test_skips_apt_get_when_all_requested_packages_are_already_installed(self):
         directory = Path(tempfile.mkdtemp())
@@ -1001,7 +1073,7 @@ class BazelAction(unittest.TestCase):
     def test_every_linux_bazel_job_links_with_the_actions_lld_alone(self):
         """.bazelrc's Linux exec links (rules_rust's process_wrapper, proc-macros, build scripts)
         take the system's lld, `--host_linkopt=-fuse-ld=lld`: the action every Bazel job runs
-        installs it on Linux, and no job does on its own, so none can forget it. Nightly's
+        installs it on Linux. Standalone guest kernel builds also need lld. Nightly's
         hand-mutants did, and failed every night at its first link (board 17457)."""
         self.assertIn("build:linux --host_linkopt=-fuse-ld=lld", (ROOT / ".bazelrc").read_text())
         action = (ROOT / ".github" / "actions" / "bazel" / "action.yml").read_text()
@@ -1017,7 +1089,18 @@ class BazelAction(unittest.TestCase):
         self.assertLess(step.start(), action.index("install-bazelisk.sh"))
         # Query-only is `scripts`, the job that runs `bazel query` alone, and no other.
         self.assertIn('if [[ $CACHE_KEY == scripts ]]; then\n          query_only=true', action)
-        listed = [(path, words) for path, words in package_lists() if "lld" in words]
+        kernel_tools = []
+        listed = []
+        for path, words in package_lists():
+            if "dwarves" in words:
+                self.assertIn("lld", words, path)
+                kernel_tools.append(path)
+            elif "lld" in words:
+                listed.append((path, words))
+        self.assertEqual(kernel_tools, [
+            ".github/actions/guest-host/action.yml",
+            ".github/workflows/release.yml",
+        ])
         self.assertEqual(listed, [(".github/actions/bazel/action.yml", ["lld"])])
         for event in ("push", "pull_request"):
             for entry in CI_MATRIX.compute(event, ["crates/cladefs/src/lib.rs"])["linux"]:
@@ -1050,7 +1133,7 @@ class BazelAction(unittest.TestCase):
     def test_bazel_action_splits_repo_and_disk_caches_and_reuses_bazelisk(self):
         action = (ROOT / ".github" / "actions" / "bazel" / "action.yml").read_text()
         repo_pos = action.index("bazel-repo-v3-")
-        disk_pos = action.index("bazel-disk-v2-")
+        disk_pos = action.index("bazel-disk-v3-")
         post_prune_pos = action.index("uses: ./.github/actions/bazel-prune")
         install_pos = action.index("install-bazelisk.sh")
         prune_pos = action.index("prune-disk-cache.py")
@@ -1065,7 +1148,7 @@ class BazelAction(unittest.TestCase):
         # Pin BAZELISK_HOME to ~/.cache/bazelisk so Bazelisk matches actions/cache even when
         # XDG_CACHE_HOME points elsewhere (Hotbed CI) or on macOS (~/Library/Caches).
         self.assertIn('echo "BAZELISK_HOME=$HOME/.cache/bazelisk" >> "$GITHUB_ENV"', action)
-        # Skip redundant per-job bazel-disk-v2 tarball restore/save when a worker-level
+        # Skip redundant per-job bazel-disk-v3 tarball restore/save when a worker-level
         # --remote_cache is already configured (Hotbed CI).
         self.assertIn("if: steps.cache-meta.outputs.use-disk-cache == 'true'", action)
         self.assertIn("if [[ $USE_DISK_CACHE == true ]]; then", action)
@@ -1090,16 +1173,18 @@ class BazelAction(unittest.TestCase):
         self.assertIn("vendor/firecracker.lock", repo_key)
 
         disk_block = re.search(
-            r"key: (bazel-disk-v2-.+?)\n\s+restore-keys:\s*\|\n((?:\s+bazel-disk-v2-.+\n)+)",
+            r"key: (bazel-disk-v3-.+?)\n\s+restore-keys:\s*\|\n((?:\s+bazel-disk-v3-.+\n)+)",
             action,
         )
         self.assertIsNotNone(disk_block)
         disk_restore_keys = [line.strip() for line in disk_block.group(2).splitlines() if line.strip()]
         # Never fall back across unrelated jobs (which restored 3 GiB musl caches into madsim).
-        self.assertEqual(
-            disk_restore_keys,
-            ["bazel-disk-v2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache-key }}-"],
-        )
+        job = "bazel-disk-v3-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache-key }}-"
+        config = job + "${{ hashFiles('.bazelversion', '.bazelrc', 'MODULE.bazel', " \
+            "'MODULE.bazel.lock', 'Cargo.lock', 'tools/bazel/**') }}-"
+        self.assertEqual(disk_restore_keys, [config, job])
+        self.assertEqual(disk_block.group(1), config + "${{ steps.cache-meta.outputs.disk-day }}")
+        self.assertIn('echo "disk-day=$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"', action)
 
         # Post-job pruner action runs on node24 with post-if: success() and matches pruner defaults.
         prune_action = (ROOT / ".github" / "actions" / "bazel-prune" / "action.yml").read_text()
@@ -1189,22 +1274,30 @@ class BazelAction(unittest.TestCase):
             warm = home / "cache" / "bazel"
             warm.mkdir(parents=True)
             rc = home / ".bazelrc"
-            rc.write_text("build --remote_cache=http://worker\n")
-            env = dict(base_env, HOTBED_CI="true", HOTBED_MEMORY_BYTES=str(4 << 30),
-                       HOME=str(home), XDG_CACHE_HOME=str(warm.parent))
-            probe = b'#!/bin/bash\nnproc\nprintf "%s\\n" "$@"\n'
+            env = dict(base_env, HOTBED_CI="true", HOME=str(home), XDG_CACHE_HOME=str(warm.parent))
+            probe = (b"#!/usr/bin/env python3\nimport os, sys\n"
+                     b"print(len(os.sched_getaffinity(0)))\n"
+                     b"print(*sys.argv[1:], sep='\\n')\n")
             cached = cache_dir / "bin" / "bazelisk-v1.30.0-linux-amd64"
             cached.write_bytes(probe)
             env["CLADEFS_BAZELISK_SHA256"] = hashlib.sha256(probe).hexdigest()
-            subprocess.run(["bash", str(installer)], env=env, check=True)
+            # Model the guest independently of the test runner's cgroup. The
+            # launcher itself still runs with the real allowed CPU set.
+            install = 'read() { limit=max; }; nproc() { echo 32; }; source "$0"'
             args = ["build", "//:target", "--", "two words"]
-            output = subprocess.check_output([bin_dir / "bazel", *args], env=env, text=True)
-            self.assertEqual(output.splitlines(), ["1", *args])
-            flags = rc.read_text().splitlines()
-            self.assertIn("build --remote_cache=http://worker", flags)
-            self.assertIn("build --jobs=1", flags)
-            self.assertIn("startup --host_jvm_args=-Xmx2g", flags)
-            self.assertIn(f"startup --output_user_root={warm}", flags)
+            for memory, jobs, heap in [(4 << 30, 1, 2), (8 << 30, 2, 2), (179890552832, 2, 4)]:
+                with self.subTest(memory=memory):
+                    rc.write_text("build --remote_cache=http://worker\n")
+                    env["HOTBED_MEMORY_BYTES"] = str(memory)
+                    subprocess.run(["bash", "-c", install, str(installer)], env=env, check=True)
+                    output = subprocess.check_output([bin_dir / "bazel", *args], env=env, text=True)
+                    cpus = min(jobs, len(os.sched_getaffinity(0)))
+                    self.assertEqual(output.splitlines(), [str(cpus), *args])
+                    flags = rc.read_text().splitlines()
+                    self.assertIn("build --remote_cache=http://worker", flags)
+                    self.assertIn(f"build --jobs={jobs}", flags)
+                    self.assertIn(f"startup --host_jvm_args=-Xmx{heap}g", flags)
+                    self.assertIn(f"startup --output_user_root={warm}", flags)
 
         # 3) Corrupted cached binary triggers a fresh verified download.
         cached = cache_dir / "bin" / "bazelisk-v1.30.0-linux-amd64"
@@ -1223,57 +1316,83 @@ class BazelAction(unittest.TestCase):
         self.assertNotEqual(done.returncode, 0)
         self.assertFalse((bin_dir / "bazel").exists())
 
-    def test_prune_disk_cache_evicts_oldest_entries_and_skips_tmp_and_gc(self):
-        tmp = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, tmp)
-        pruner = ROOT / ".github" / "actions" / "bazel" / "prune-disk-cache.py"
+    def test_prune_disk_cache_keeps_complete_actions_with_shared_and_tree_outputs(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root)
+        pruner = ROOT / ".github/actions/bazel/prune-disk-cache.py"
 
-        def write_entry(rel, size, mtime):
-            p = tmp / rel
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_bytes(b"x" * size)
-            os.utime(p, (mtime, mtime))
-            return p
+        def write(kind, data, time):
+            key = hashlib.sha256(data).hexdigest()
+            path = root / kind / key[:2] / key
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+            os.utime(path, (time, time))
+            return path
 
-        # Equal mtime=100: `ac/a` must be evicted before `cas/b` (matching Bazel's GC tie-break).
-        ac_old = write_entry("ac/00/a", 40, 100)
-        cas_old = write_entry("cas/00/b", 40, 100)
-        cas_mid = write_entry("cas/00/c", 40, 200)
-        cas_new = write_entry("cas/00/d", 40, 300)
-        tmp_keep = write_entry("tmp/inflight", 500, 1)
-        gc_keep = write_entry("gc/state", 500, 1)
+        def field(number, data):
+            size = len(data)
+            length = bytes([size]) if size < 128 else bytes([128 | (size % 128), size >> 7])
+            return bytes([number * 8 + 2]) + length + data
 
-        # Under cap (160 <= 200; tmp/ and gc/ excluded): nothing deleted.
-        done = subprocess.run(
-            ["python3", str(pruner), str(tmp), "--max-bytes", "200", "--target-bytes", "100"],
-            capture_output=True, text=True,
-        )
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertTrue(all(p.exists() for p in (ac_old, cas_old, cas_mid, cas_new, tmp_keep, gc_keep)))
+        def digest(path):
+            return field(1, path.name.encode())
 
-        # Over cap (160 > 120, target 80): evict ac_old (40) then cas_old (40) -> 80 remaining.
-        done = subprocess.run(
-            ["python3", str(pruner), str(tmp), "--max-bytes", "120", "--target-bytes", "80"],
-            capture_output=True, text=True,
-        )
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertFalse(ac_old.exists())
-        self.assertFalse(cas_old.exists())
-        self.assertTrue(cas_mid.exists())
-        self.assertTrue(cas_new.exists())
-        self.assertTrue(tmp_keep.exists())
-        self.assertTrue(gc_keep.exists())
+        def output(path):
+            return field(2, digest(path))
 
-        # Equal-mtime tie-break check when only one entry needs eviction (120 > 100, target 80).
-        ac_tie = write_entry("ac/00/tie", 40, 200)
-        done = subprocess.run(
-            ["python3", str(pruner), str(tmp), "--max-bytes", "100", "--target-bytes", "80"],
-            capture_output=True, text=True,
-        )
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertFalse(ac_tie.exists())
-        self.assertTrue(cas_mid.exists())
-        self.assertTrue(cas_new.exists())
+        # REAPI ActionResults. Empty stdout has no blob. Two small actions
+        # share an old blob, one via a Tree child, the other as a file.
+        shared = write("cas", b"s" * 1024, 1)
+        tree = write("cas", field(2, field(1, output(shared))), 2)
+        stderr = write("cas", b"warning", 3)
+        empty = field(1, hashlib.sha256(b"").hexdigest().encode())
+        first = write("ac", field(2, output(shared)) + field(6, empty), 4)
+        second = write("ac", field(3, field(3, digest(tree))) + field(8, digest(stderr)), 5)
+        keep = [shared, tree, stderr, first, second]
+        target = sum(p.stat().st_size for p in keep)
+        large = write("cas", b"L" * (target + 1), 6)
+        link = write("ac", field(2, output(large)), 7)
+        missing = write("cas", b"missing", 8)
+        broken = write("ac", field(2, output(shared)) + field(8, digest(missing)), 9)
+        missing.unlink()
+        discard = [large, link, broken, write("cas", b"orphan", 10), write("ac", b"\\x12\\xff", 11)]
+        excluded = [write(kind, b"x" * 5000, 1) for kind in ("tmp", "gc")]
+
+        def prune(limit):
+            subprocess.run(["python3", str(pruner), str(root), "--max-bytes", str(limit),
+                            "--target-bytes", str(target)], check=True)
+
+        prune(sum(p.stat().st_size for p in keep + discard))
+        self.assertTrue(all(p.exists() for p in keep + discard + excluded))
+        prune(target + 1)
+        self.assertTrue(all(p.exists() for p in keep + excluded))
+        self.assertFalse(any(p.exists() for p in discard))
+        # At equal cost, the more recently used result wins.
+        other = write("ac", field(2, output(shared)) + field(8, empty), 20)
+        target = other.stat().st_size + shared.stat().st_size
+        prune(target + 1)
+        self.assertFalse(first.exists())
+        self.assertTrue(other.exists())
+        self.assertTrue(shared.exists())
+        self.assertFalse(second.exists())
+        self.assertFalse(tree.exists())
+
+        # Bazel records execution timestamps in ActionResult.execution_metadata.
+        # With room for one result, prefer more work saved per byte, even over
+        # a smaller file or a slower but disproportionately large link.
+        def timed_action(byte, size, seconds):
+            blob = write("cas", byte * size, 30)
+            start = field(7, bytes([8, 10]))
+            end = field(8, bytes([8, 10 + seconds]))
+            return write("ac", field(2, output(blob)) + field(9, start + end), 30), blob
+
+        cheap = timed_action(b"a", 3000, 1)
+        compile_action = timed_action(b"b", 4000, 20)
+        link_action = timed_action(b"c", 6000, 22)
+        target = sum(p.stat().st_size for p in link_action)
+        prune(target + 1)
+        self.assertTrue(all(p.exists() for p in compile_action))
+        self.assertFalse(any(p.exists() for p in cheap + link_action))
 
     def test_prune_repo_cache_removes_contents_dir_and_evicts_oldest_entries_whole(self):
         tmp = Path(tempfile.mkdtemp())
@@ -1318,7 +1437,11 @@ class BazelAction(unittest.TestCase):
         if shutil.which("node"):
             disk = tmp / "disk"
             d_old = disk / "cas" / "old"
-            d_new = disk / "cas" / "new"
+            key = hashlib.sha256(b"d" * 60).hexdigest()
+            d_new = disk / "cas" / key
+            action = disk / "ac" / "result"
+            action.parent.mkdir(parents=True)
+            action.write_bytes(b"\x12\x44\x12\x42\x0a\x40" + key.encode())
             d_old.parent.mkdir(parents=True)
             d_old.write_bytes(b"d" * 60)
             d_new.write_bytes(b"d" * 60)
@@ -1330,8 +1453,8 @@ class BazelAction(unittest.TestCase):
                 env={
                     "PATH": os.environ["PATH"],
                     "INPUT_DISK_CACHE": str(disk),
-                    "INPUT_DISK_MAX_BYTES": "100",
-                    "INPUT_DISK_TARGET_BYTES": "60",
+                    "INPUT_DISK_MAX_BYTES": "150",
+                    "INPUT_DISK_TARGET_BYTES": "130",
                     "INPUT_REPO_CACHE": str(tmp),
                     "INPUT_REPO_MAX_BYTES": "80",
                     "INPUT_REPO_TARGET_BYTES": "50",
@@ -1341,5 +1464,6 @@ class BazelAction(unittest.TestCase):
             self.assertEqual(done.returncode, 0, done.stderr)
             self.assertFalse(d_old.exists())
             self.assertTrue(d_new.exists())
+            self.assertTrue(action.exists())
             self.assertFalse(mid_entry.exists())
             self.assertTrue(new_entry.exists())

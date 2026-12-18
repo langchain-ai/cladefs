@@ -19,7 +19,7 @@
 
 use crate::signals::{Signals, spawn_taking_no_signals};
 use std::io::{Read, Write};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, Output, Stdio};
 use std::time::{Duration, Instant};
 
 /// cladefs: how long eu-stack has to read the stacks, past which it is killed (board 8567): a
@@ -88,12 +88,15 @@ fn threads(stacks: &str) -> (&str, Vec<&str>) {
 fn stacks() -> std::io::Result<Output> {
     let pid = std::process::id();
     // The child waits until it may trace this process, then is eu-stack, as the same process.
-    let mut child = Command::new("sh")
+    let mut spawn = confine::spawn::Spawn::new("sh");
+    spawn
+        .command()
         .args(["-c", &format!("read -r ready && exec eu-stack -p {pid}")])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+        .stderr(Stdio::piped());
+    // This thread waits for it (`output_within`).
+    let mut child = spawn.spawn_waited_here()?;
     // SAFETY: A plain prctl call naming this process's tracer.
     let named = unsafe { libc::prctl(libc::PR_SET_PTRACER, child.id() as libc::c_ulong, 0, 0, 0) };
     if named != 0 {

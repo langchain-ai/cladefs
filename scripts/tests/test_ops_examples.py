@@ -55,7 +55,7 @@ class Examples(unittest.TestCase):
         grants = (DAEMON / "lib.rs").read_text()
         self.assertIn("std::os::unix::fs::chown(&bound, uid, gid)?;", grants)
         self.assertIn("std::fs::hard_link(&bound, socket)?;", grants)
-        self.assertIn("process.signal(0)", (DAEMON / "server.rs").read_text())
+        self.assertIn("process.signal(0)", (DAEMON / "server" / "vm_process.rs").read_text())
         self.assertIn('dir.join("memory.reclaim")', (DAEMON / "governor.rs").read_text())
 
     def test_the_docs_open_files_are_the_daemons(self):

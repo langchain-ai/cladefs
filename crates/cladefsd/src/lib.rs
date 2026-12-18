@@ -117,7 +117,6 @@ daemon_surfaces! {
     pub mod control => [Control],
     mod grants => [Granted],
     pub mod peers => [Peer],
-    pub mod cas => [Cas],
 }
 
 mod boot;
@@ -158,12 +157,15 @@ pub mod guest;
 #[cfg(madsim)]
 pub mod held;
 mod http;
+mod in_flight;
 pub mod logging;
 pub mod memory;
 pub mod metrics;
 pub mod migration;
 mod mounted;
 pub mod otel;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod peer_cred;
 mod pool;
 pub mod process;
 pub mod promote;
@@ -174,11 +176,11 @@ mod run;
 mod stats;
 mod storage;
 mod telemetry;
-#[cfg(all(target_os = "linux", not(madsim)))]
-mod ublk;
-pub use cladefs_wire::wire;
 #[cfg(all(any(test, feature = "testing"), not(madsim)))]
 pub mod testing_control;
+#[cfg(all(target_os = "linux", not(madsim)))]
+mod ublk;
+pub mod wire;
 pub mod zpages;
 
 use std::os::unix::net::UnixListener;

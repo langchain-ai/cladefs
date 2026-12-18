@@ -295,9 +295,9 @@ type MachineSpec struct {
 	// Gives the guest a virtio-balloon: its free memory reported and given back to the host as it
 	// frees it (free page reporting).
 	Balloon bool `protobuf:"varint,9,opt,name=balloon,proto3" json:"balloon,omitempty"`
-	// Gives the guest the CPU's virtualization extensions, EL2 (nested virtualization): its kernel
-	// boots at EL2 and, built with KVM, has /dev/kvm, to run VMs of its own. Refused with
-	// FAILED_PRECONDITION on a host without it (Apple M3 and later, macOS 15 and later).
+	// Expose virtualization extensions for guest KVM. Linux requires x86_64, an empty
+	// cpu_template and at most 512 GiB of combined DAX windows. Host KVM must allow nesting.
+	// macOS requires EL2 support (Apple M3 and later, macOS 15 and later).
 	NestedVirtualization bool `protobuf:"varint,10,opt,name=nested_virtualization,json=nestedVirtualization,proto3" json:"nested_virtualization,omitempty"`
 	// Optional Unix socket path of cladefsd's ServeMemory (`Mappings`) memory backend serving this
 	// machine's guest RAM. Empty uses anonymous host RAM.
@@ -307,7 +307,7 @@ type MachineSpec struct {
 	//
 	// Supported values on Linux Firecracker:
 	// - "": host passthrough (default; snapshots require identical host family/model/stepping),
-	//   but for x86_64's VMX and SVM: Linux guests get no nested virtualization.
+	//   x86_64 hides VMX and SVM unless nested_virtualization is true.
 	// - "auto": selects the recommended portable baseline for the host architecture ("x86-64-v3" on
 	//   x86_64; "armv8.0" on aarch64).
 	// - "x86-64-v3": portable x86-64-v3 custom CPU template (`PUT /cpu-config`) compatible across

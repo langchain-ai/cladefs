@@ -70,11 +70,20 @@ impl CladefsBackend {
         }
     }
 
-    #[cfg(target_os = "linux")]
-    pub(crate) async fn cell_capacity(&self, cell: libcladefs::CellId) -> Result<u64, Errno> {
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) async fn cell_capacity(
+        &self,
+        cell: libcladefs::CellId,
+        disk: &str,
+    ) -> Result<u64, tonic::Status> {
         match self {
-            Self::Embedded(daemon) => daemon.cell_capacity(cell).await,
-            Self::External(daemon) => daemon.cell_capacity(cell).await,
+            Self::Embedded(daemon) => daemon.cell_capacity(cell).await.map_err(|err| {
+                crate::vmm::errno_status(&format!("inspecting {disk} cell {cell} (embedded)"), err)
+            }),
+            Self::External(daemon) => daemon
+                .inspect_capacity(cell)
+                .await
+                .map_err(|err| inspection_status(disk, cell, err)),
         }
     }
 
@@ -116,4 +125,45 @@ impl CladefsBackend {
             Self::External(daemon) => daemon.delete_cell(cell).await,
         }
     }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn inspection_status(
+    disk: &str,
+    cell: libcladefs::CellId,
+    err: libcladefs::ControlError,
+) -> tonic::Status {
+    let what = format!("inspecting {disk} cell {cell} (external StatCell {:?})", err.code);
+    match err.errno {
+        Some(errno) => crate::vmm::errno_status(&what, errno),
+        None => tonic::Status::new(err.code, format!("{what}: no daemon errno")),
+    }
+}
+
+#[test]
+fn inspection_distinguishes_daemon_io_from_rpc_failures() {
+    use tonic::{Code, Status};
+    let cell = libcladefs::CellId { tenant: 0, id: 42 };
+    for code in
+        [Code::Internal, Code::Unknown, Code::DataLoss, Code::Unavailable, Code::DeadlineExceeded]
+    {
+        let mut rpc = Status::with_details(code, "/private/host/path", b"secret".as_slice().into());
+        rpc.metadata_mut().insert("private", "secret".parse().unwrap());
+        let status = inspection_status("root", cell, rpc.into());
+        assert_eq!(status.code(), code);
+        assert_eq!(
+            status.message(),
+            format!("inspecting root cell {cell} (external StatCell {code:?}): no daemon errno")
+        );
+        assert!(status.details().is_empty());
+        assert!(status.metadata().is_empty());
+    }
+    let mut rpc = Status::internal("/private/host/path");
+    rpc.metadata_mut().insert("cladefs-errno", Errno::EIO.raw().into());
+    let status = inspection_status("extra disk", cell, rpc.into());
+    assert_eq!(status.code(), Code::Internal);
+    assert_eq!(
+        status.message(),
+        format!("inspecting extra disk cell {cell} (external StatCell Internal): Errno(EIO)")
+    );
 }

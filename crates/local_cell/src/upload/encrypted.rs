@@ -8,9 +8,7 @@
 //! under the keys of the cells it serves.
 
 use super::*;
-use crate::dir::read_file;
-use crate::layout::SegmentId;
-use crate::{BucketData, Description, MemDir};
+use crate::{BucketData, Description, File, MemDir};
 use bucket_cell::cell;
 use bucket_cell::fetch::{Fetcher, Limits, Memory, Priority};
 use bucket_cell::layout::{self, CellId, Head, Location, TEST_CELL, test_cell};
@@ -112,6 +110,40 @@ impl<K: Kms> World<K> {
     /// `cell`'s head, if it has one.
     async fn head_of(&self, cell: CellId) -> Option<Head> {
         bucket_cell::head::get(&*self.bucket, cell).await.unwrap()
+    }
+}
+
+/// A deletion may disappear before acquiring the writer hold. Even without a
+/// checkpoint, another host must be able to recover every commit from the bucket.
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelled_deletion_preserves_close_upload() {
+    let world = World::new();
+    for (cell, deleting) in [(test_cell(7), false), (test_cell(8), true)] {
+        let options = Options {
+            interval: Duration::from_secs(3600),
+            upload_closed: false,
+            checkpoint_every: 100,
+            checkpoint_min_on_close: 1,
+            ..Options::default()
+        };
+        let (open_cell, uploader) =
+            open_with(&world, &world.host(5), &made(cell), options).await.unwrap();
+        let extent = ExtentId::new(cell.id, 1);
+        let data = noise(1, 4096);
+        open_cell.write(extent, 0, &data).await.unwrap();
+        open_cell.commit(None).await.unwrap();
+        if deleting {
+            uploader.hurry_close()(CloseRequest::Delete);
+        }
+        uploader.close().await;
+        drop(open_cell);
+        let head = world.head(cell).await;
+        // Recovery walks past the last published state (doc-33). Its end alone
+        // cannot tell us whether the last segment made it to the bucket.
+        assert_eq!(head.checkpoint.is_some(), !deleting);
+        let next = world.host(6);
+        let (reopened, _remote) = open_on(&world, &next, &made(cell)).await.unwrap();
+        assert_eq!(read(&world, &next, &reopened, extent, data.len()).await, Ok(data));
     }
 }
 

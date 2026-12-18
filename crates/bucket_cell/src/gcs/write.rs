@@ -9,7 +9,9 @@
 //! A write a frontend redirects (`ABORTED`, with a `BidiWriteObjectRedirectedError`) is made
 //! again with the routing token it names, a few times at most.
 
-use super::{Gcs, Layout, MAX_WRITE_CHUNK, STORE, failed, generation_of, v2};
+use super::{
+    Gcs, Layout, MAX_WRITE_CHUNK, REDIRECTS, STORE, crc32c, failed, generation_of, stalled, v2,
+};
 use bytes::Bytes;
 use futures::StreamExt as _;
 use object_store::path::Path;
@@ -17,9 +19,6 @@ use object_store::{PutMode, PutPayload};
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-
-/// How many times a write a frontend redirects is made again.
-const REDIRECTS: usize = 3;
 
 /// A write's precondition, as Cloud Storage takes it: on the object's generation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,11 +84,6 @@ impl Mode {
     }
 }
 
-/// The CRC32C of `bytes`, as Cloud Storage checks what it is sent.
-fn crc32c(bytes: &[u8]) -> u32 {
-    crc_fast::checksum(crc_fast::CrcAlgorithm::Crc32Iscsi, bytes) as u32
-}
-
 /// `bytes` as the data messages of a write from `offset`, each of [`MAX_WRITE_CHUNK`] bytes at
 /// most, each checksummed: one message of no data for none.
 fn chunks(offset: i64, payload: &[Bytes]) -> Vec<(i64, v2::ChecksummedData)> {
@@ -149,10 +143,7 @@ async fn watched<T>(
     loop {
         let still = progress.still();
         if still >= stall {
-            return Err(object_store::Error::Generic {
-                store: STORE,
-                source: Box::new(crate::client::Stalled(stall)),
-            });
+            return Err(stalled(stall));
         }
         tokio::select! {
             answered = &mut call => return Ok(answered),
@@ -163,10 +154,7 @@ async fn watched<T>(
 
 /// The redirect of a write `status` says, if it is one.
 fn redirected(status: &tonic::Status) -> Option<v2::BidiWriteObjectRedirectedError> {
-    if status.code() != tonic::Code::Aborted {
-        return None;
-    }
-    super::detail(status, "google.storage.v2.BidiWriteObjectRedirectedError")
+    super::redirected(status, "google.storage.v2.BidiWriteObjectRedirectedError")
 }
 
 /// What a write stream answers once its messages are sent: the object, once a message says it,
@@ -321,268 +309,6 @@ pub(super) async fn put(
         store: STORE,
         source: format!("{path}: redirected {REDIRECTS} times").into(),
     })
-}
-
-/// Streams `size` bytes from `file` to `path` with atomic create-if-absent (`Mode::Create`) in
-/// bounded `MAX_WRITE_CHUNK` (2 MiB) slices over `BidiWriteObject`, verifying `expected_sha256`
-/// before finalizing so large CAS packs never buffer whole in memory and corrupt reads never land
-/// in GCS (board 15908, review 861 #5034/#5035/#5037).
-pub(super) async fn put_file_create(
-    gcs: &Gcs,
-    path: &Path,
-    file: std::sync::Arc<host_fs::File>,
-    size: u64,
-    expected_sha256: [u8; 32],
-) -> object_store::Result<v2::Object> {
-    let zonal = gcs.layout().await? == Layout::Zonal;
-    let mut routing_token = None::<String>;
-    for _ in 0..=REDIRECTS {
-        if !zonal {
-            match written_file(
-                gcs,
-                path,
-                std::sync::Arc::clone(&file),
-                size,
-                expected_sha256,
-                Mode::Create,
-                false,
-                routing_token.as_deref(),
-            )
-            .await
-            {
-                Ok(object) => return Ok(object),
-                Err(Attempt::Redirected(token)) => routing_token = Some(token),
-                Err(Attempt::Failed(error)) => return Err(error),
-            }
-            continue;
-        }
-        let nonce = staging_nonce();
-        let staged = Path::from(format!("{STAGING}/{nonce:016x}"));
-        let object = match written_file(
-            gcs,
-            &staged,
-            std::sync::Arc::clone(&file),
-            size,
-            expected_sha256,
-            Mode::Create,
-            true,
-            routing_token.as_deref(),
-        )
-        .await
-        {
-            Ok(object) => object,
-            Err(Attempt::Redirected(token)) => {
-                abandon(gcs, &staged).await;
-                routing_token = Some(token);
-                continue;
-            }
-            Err(Attempt::Failed(
-                object_store::Error::AlreadyExists { source, .. }
-                | object_store::Error::Precondition { source, .. },
-            )) => {
-                // Create collision means another upload owns `staged`: never delete it (review 865
-                // #5087); return a retryable error so the next attempt picks a fresh nonce.
-                return Err(object_store::Error::Generic {
-                    store: STORE,
-                    source: format!("staging {staged}: {source}").into(),
-                });
-            }
-            Err(Attempt::Failed(error)) => {
-                abandon(gcs, &staged).await;
-                return Err(error);
-            }
-        };
-        let moved = moved(gcs, &staged, object.generation, path, Mode::Create).await;
-        if moved.is_err() {
-            if let Err(error) =
-                gcs.delete_one_with_gen(staged.clone(), Some(object.generation)).await
-            {
-                log::debug!("cladefs: deleting staged {staged}@{}: {error}", object.generation);
-            }
-        }
-        return moved;
-    }
-    Err(object_store::Error::Generic {
-        store: STORE,
-        source: format!("{path}: redirected {REDIRECTS} times").into(),
-    })
-}
-
-async fn written_file(
-    gcs: &Gcs,
-    path: &Path,
-    file: std::sync::Arc<host_fs::File>,
-    size: u64,
-    expected_sha256: [u8; 32],
-    mode: Mode,
-    appendable: bool,
-    routing_token: Option<&str>,
-) -> Result<v2::Object, Attempt> {
-    use sha2::Digest as _;
-    let size_i64 = i64::try_from(size).map_err(|_| {
-        Attempt::Failed(object_store::Error::Generic {
-            store: STORE,
-            source: format!("{path}: object size {size} exceeds i64").into(),
-        })
-    })?;
-    let spec = v2::WriteObjectSpec {
-        resource: Some(v2::Object {
-            name: path.as_ref().to_owned(),
-            bucket: gcs.inner.bucket.clone(),
-            ..Default::default()
-        }),
-        if_generation_match: mode.generation_match(),
-        object_size: (!appendable).then_some(size_i64),
-        appendable: appendable.then_some(true),
-        ..Default::default()
-    };
-    let (tx, rx) = tokio::sync::mpsc::channel::<v2::BidiWriteObjectRequest>(2);
-    let producer_err = std::sync::Arc::new(std::sync::Mutex::new(None::<object_store::Error>));
-    let producer_err_task = std::sync::Arc::clone(&producer_err);
-    let path_str = path.to_string();
-    let producer = tokio::spawn(async move {
-        let mut crc = crc_fast::Digest::new(crc_fast::CrcAlgorithm::Crc32Iscsi);
-        let mut sha = sha2::Sha256::new();
-        if size == 0 {
-            let actual: [u8; 32] = sha.finalize().into();
-            if actual != expected_sha256 {
-                *producer_err_task.lock().unwrap() = Some(object_store::Error::Generic {
-                    store: STORE,
-                    source: Box::new(crate::object_bucket::IntegrityMismatch(format!(
-                        "pack content changed on disk before upload of {path_str}"
-                    ))),
-                });
-                return;
-            }
-            let whole = crc.finalize() as u32;
-            // Receiver dropped: `stream_requests` already ended with its own error.
-            let _ = tx
-                .send(v2::BidiWriteObjectRequest {
-                    first_message: Some(
-                        v2::bidi_write_object_request::FirstMessage::WriteObjectSpec(spec),
-                    ),
-                    write_offset: 0,
-                    data: Some(v2::bidi_write_object_request::Data::ChecksummedData(
-                        v2::ChecksummedData { content: Bytes::new(), crc32c: Some(crc32c(&[])) },
-                    )),
-                    object_checksums: Some(v2::ObjectChecksums {
-                        crc32c: Some(whole),
-                        ..Default::default()
-                    }),
-                    finish_write: true,
-                    flush: appendable,
-                    ..Default::default()
-                })
-                .await;
-            return;
-        }
-        let mut offset = 0u64;
-        let mut first = Some(spec);
-        while offset < size {
-            let take = (size - offset).min(MAX_WRITE_CHUNK as u64) as usize;
-            let file_ref = std::sync::Arc::clone(&file);
-            let read_off = offset;
-            #[cfg(madsim)]
-            let read_res: Result<std::io::Result<Vec<u8>>, std::io::Error> =
-                Ok(host_fs::may_block(|| {
-                    let mut buf = vec![0u8; take];
-                    crate::direct::read_at(&file_ref, &mut buf, read_off)?;
-                    Ok(buf)
-                }));
-            #[cfg(not(madsim))]
-            let read_res = tokio::task::spawn_blocking(move || {
-                host_fs::may_block(|| {
-                    let mut buf = vec![0u8; take];
-                    crate::direct::read_at(&file_ref, &mut buf, read_off)?;
-                    Ok::<_, std::io::Error>(buf)
-                })
-            })
-            .await;
-            let buf = match read_res {
-                Ok(Ok(buf)) => buf,
-                Ok(Err(err)) => {
-                    *producer_err_task.lock().unwrap() =
-                        Some(object_store::Error::Generic { store: STORE, source: Box::new(err) });
-                    return;
-                }
-                Err(err) => {
-                    *producer_err_task.lock().unwrap() =
-                        Some(object_store::Error::Generic { store: STORE, source: Box::new(err) });
-                    return;
-                }
-            };
-            crc.update(&buf);
-            sha.update(&buf);
-            let is_last = offset + (take as u64) == size;
-            let object_checksums = if is_last {
-                let actual: [u8; 32] = sha.clone().finalize().into();
-                if actual != expected_sha256 {
-                    *producer_err_task.lock().unwrap() = Some(object_store::Error::Generic {
-                        store: STORE,
-                        source: Box::new(crate::object_bucket::IntegrityMismatch(format!(
-                            "pack content changed on disk before upload of {path_str}"
-                        ))),
-                    });
-                    return;
-                }
-                Some(v2::ObjectChecksums {
-                    crc32c: Some(crc.clone().finalize() as u32),
-                    ..Default::default()
-                })
-            } else {
-                None
-            };
-            let chunk_crc = crc32c(&buf);
-            let msg = v2::BidiWriteObjectRequest {
-                first_message: first
-                    .take()
-                    .map(v2::bidi_write_object_request::FirstMessage::WriteObjectSpec),
-                write_offset: offset as i64,
-                data: Some(v2::bidi_write_object_request::Data::ChecksummedData(
-                    v2::ChecksummedData { content: Bytes::from(buf), crc32c: Some(chunk_crc) },
-                )),
-                object_checksums,
-                finish_write: is_last,
-                flush: appendable && is_last,
-                ..Default::default()
-            };
-            if tx.send(msg).await.is_err() {
-                return;
-            }
-            offset += take as u64;
-        }
-    });
-    let messages =
-        futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|msg| (msg, rx)) });
-    let done = |written: &Written| matches!(written, Written::Object(object) if object.finalize_time.is_some() || !appendable);
-    let result = stream_requests(gcs, messages, appendable, routing_token, done).await;
-    producer.abort();
-    match producer.await {
-        Ok(()) => {}
-        #[cfg(not(madsim))]
-        Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
-        #[cfg(madsim)]
-        Err(err) if err.is_panic() => panic!("GCS file upload producer panicked: {err}"),
-        // Expected cancellation from `producer.abort()` above.
-        Err(_) => {}
-    }
-    if let Some(err) = producer_err.lock().unwrap().take() {
-        return Err(Attempt::Failed(err));
-    }
-    match result {
-        Ok(Written::Object(object)) => Ok(object),
-        Ok(Written::Persisted) => Err(Attempt::Failed(object_store::Error::Generic {
-            store: STORE,
-            source: format!("{path}: a write finished unanswered by its object").into(),
-        })),
-        Err(Failure::Status(status)) => {
-            match redirected(&status).and_then(|redirect| redirect.routing_token) {
-                Some(token) => Err(Attempt::Redirected(token)),
-                None => Err(Attempt::Failed(mode.failed(status, path))),
-            }
-        }
-        Err(Failure::Store(error)) => Err(Attempt::Failed(error)),
-    }
 }
 
 /// Draws a staging object nonce: madsim's seeded RNG inside the simulation, process RNG outside.

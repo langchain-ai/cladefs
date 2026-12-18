@@ -122,44 +122,6 @@ fn for_good(err: &std::io::Error) -> bool {
     )
 }
 
-/// cladefs: where a part of the daemon runs the tasks it starts as it goes, and the work of theirs
-/// that blocks on the host's disk: on the daemon's runtime and its blocking threads (outside madsim),
-/// or as tasks of the simulated node's, the disk's work inline (the CAS's, board 15894).
-#[derive(Clone)]
-pub(super) struct Runtime {
-    #[cfg(not(madsim))]
-    handle: tokio::runtime::Handle,
-}
-
-impl Runtime {
-    /// `daemon`'s.
-    pub(super) fn of(daemon: &Daemon) -> Self {
-        #[cfg(madsim)]
-        let _ = daemon;
-        Self {
-            #[cfg(not(madsim))]
-            handle: daemon.runtime().handle().clone(),
-        }
-    }
-
-    /// The runtime this is called on: a test's.
-    #[cfg(test)]
-    pub(super) fn current() -> Self {
-        Self {
-            #[cfg(not(madsim))]
-            handle: tokio::runtime::Handle::current(),
-        }
-    }
-
-    /// Runs `future` as long as it takes.
-    pub(super) fn spawn(&self, future: impl Future<Output = ()> + Send + 'static) {
-        #[cfg(not(madsim))]
-        drop(self.handle.spawn(future));
-        #[cfg(madsim)]
-        drop(tokio::spawn(future));
-    }
-}
-
 /// Runs `turn` now and every `period` after, until it says to stop (false), named `name`: on a
 /// thread of its own ([`thread`]), which `wait` has wait `period` between turns (a sleep, or a wait something
 /// may end early); under madsim, a task that sleeps `period` on the simulation's clock.
@@ -276,17 +238,4 @@ pub(super) async fn off_the_runtime<T: Send + 'static>(
             .map_err(|_| "it panicked".to_owned())
     })
     .await;
-}
-
-/// Runs async cleanup `future` during a `Drop`: spawns onto the active runtime (or runs inline via
-/// `futures::executor::block_on` outside a runtime on non-madsim).
-pub(super) fn async_in_drop(future: impl Future<Output = ()> + Send + 'static) {
-    #[cfg(madsim)]
-    drop(tokio::spawn(future));
-    #[cfg(not(madsim))]
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        drop(handle.spawn(future));
-    } else {
-        futures::executor::block_on(future);
-    }
 }

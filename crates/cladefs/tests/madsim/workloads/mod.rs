@@ -57,6 +57,8 @@ pub(crate) struct Round<'a> {
     pub told: &'a Arc<Told>,
     /// Where its steps' kills and starts again run, which the heal waits for.
     pub restarts: &'a Arc<Restarts>,
+    /// The run's cuts of the network, through which its steps cut it ([`crate::Cuts`]).
+    pub cuts: &'a crate::Cuts,
 }
 
 /// The attrition healed, its last host (1) having taken the cell, as its families see it.

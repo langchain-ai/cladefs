@@ -6,7 +6,7 @@
 # Killer: bucket::tests::forks_to_a_cell_the_bucket_has_fail_with_eexist
 --- a/crates/bucket_cell/src/lifecycle.rs
 +++ b/crates/bucket_cell/src/lifecycle.rs
-@@ -827,11 +827,6 @@
+@@ -1294,11 +1294,6 @@
                  left_keks.clone_from(&head.keks);
                  Ok(Step::Write(head.clone(), true))
              }

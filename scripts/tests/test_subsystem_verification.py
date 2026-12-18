@@ -8,6 +8,7 @@ import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from unittest.mock import patch
 
 import script
 
@@ -27,8 +28,10 @@ class Verification(unittest.TestCase):
         (self.crate / "Cargo.toml").touch()
         (self.crate / "src/lib.rs").touch()
         (self.root / "MODULE.bazel").write_text('_MEMBER_MANIFESTS = [\n"//crates/server:Cargo.toml",\n]')
-        self.roles, self.files = check.registry(
-            f"crate server production\nhostile {TARGET} {CASE} rejects\n  lib.rs\n")
+        registry = f"crate server production\nhostile {TARGET} {CASE} rejects\n  lib.rs\n"
+        (self.root / check.MAP).parent.mkdir()
+        (self.root / check.MAP).write_text(registry)
+        _, self.files = check.registry(registry)
         self.rules = {
             TARGET: ("py_test", {"//crates/server:runner"}, []),
             "//crates/server:runner": ("rust_test", {"//crates/server:tests/hostile.rs",
@@ -38,15 +41,23 @@ class Verification(unittest.TestCase):
         self.source.write_text("#[tokio::test]\nasync fn rejects() {}")
 
     def test_new_file_and_unclassified_split_are_rejected(self):
-        check.inventory(self.root, self.roles, self.files)
-        (self.crate / "src/new.rs").touch()
-        with self.assertRaisesRegex(ValueError, "new.rs"):
-            check.inventory(self.root, self.roles, self.files)
-        split = self.crate.parent / "split"
-        split.mkdir()
-        (split / "Cargo.toml").touch()
-        with self.assertRaisesRegex(ValueError, "split"):
-            check.inventory(self.root, self.roles, self.files)
+        with patch.object(check, "ROOT", self.root), patch.object(check, "graph") as graph:
+            check.main(["--inventory-only"])
+            (self.crate / "src/new.rs").touch()
+            with self.assertRaisesRegex(ValueError, "new.rs"):
+                check.main(["--inventory-only"])
+            split = self.crate.parent / "split"
+            split.mkdir()
+            (split / "Cargo.toml").touch()
+            with self.assertRaisesRegex(ValueError, "split"):
+                check.main(["--inventory-only"])
+            graph.assert_not_called()
+
+    def test_default_checks_the_graph(self):
+        self.rules[TARGET][1].clear()
+        with patch.object(check, "ROOT", self.root), patch.object(check, "graph", return_value=self.rules):
+            with self.assertRaisesRegex(ValueError, "is not built by"):
+                check.main([])
 
     def test_only_a_shuttle_schedule_names_the_os_it_alone_is_built_on(self):
         shuttle = "//crates/server:server_shuttle_test"

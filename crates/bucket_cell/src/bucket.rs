@@ -408,6 +408,14 @@ pub trait Bucket: BucketSend + BucketSync + 'static {
         std::future::ready(())
     }
 
+    /// cladefs: completes once the host this bucket serves stops, as its daemon drains (board
+    /// 18482): a wait on another host's progress, which nothing this host does ends (a take
+    /// mid-way, [`crate::states::wait_out_take`]), gives up then with the answer it gives once its
+    /// waits are spent, rather than holding the drain for their length. Never, of a bucket no
+    /// host's stop reaches. No default, as a wrapper that did not pass its bucket's on would keep
+    /// its waits from it unseen.
+    fn stopping(&self) -> impl Future<Output = ()> + BucketSend;
+
     /// cladefs: the checkpoints' states the recoveries reading through it decoded, which they
     /// share, if it keeps them: a host's bucket does, so that the forks of a base it opens decode
     /// the checkpoint they start from once (TASK-92.55).
@@ -431,13 +439,6 @@ pub trait Bucket: BucketSend + BucketSync + 'static {
         // match (board 16322); outside the simulation fall back to process RNG (`SimBucket`
         // overrides this with its own deterministic PRNG).
         node_local::sim_random_u64().unwrap_or_else(rand::random)
-    }
-
-    #[cfg(all(feature = "wasm-client", not(feature = "full")))]
-    fn random_u64(&self) -> u64 {
-        let mut buf = [0u8; 8];
-        extent_keys::random::fill(&mut buf);
-        u64::from_le_bytes(buf)
     }
 
     /// cladefs: the numbers of every bucket an ephemeral cell's reference may live in, including

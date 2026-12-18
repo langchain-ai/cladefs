@@ -1,0 +1,61 @@
+{
+  "schema_version": 2,
+  "id": "2026-12-16-ci-soak-56g",
+  "recorded_at": "2026-12-16T21:36:23Z",
+  "kind": "e2e",
+  "title": "CI soak with default shared memory",
+  "tags": [
+    "ci",
+    "soak"
+  ],
+  "source": {
+    "commit": "1e5956a83cc5fe0a4fcf52522a0dd2088e02cc24",
+    "branch": "ci-fe939266",
+    "pr": 210,
+    "dirty": false,
+    "board_task": 17832
+  },
+  "environment": {
+    "host": "vultr-ord-b92f",
+    "arch": "x86_64",
+    "os": "Linux",
+    "kernel": "Hotbed guest (version unrecorded)",
+    "cpu_model": "unrecorded",
+    "cpus": 48,
+    "filesystem": "tmpfs",
+    "isolated_bench": false,
+    "build_config": "bazel --config=sim"
+  },
+  "command": "hotbed ci log ci-fe939266 --job-id ci-fe939266/soak",
+  "cases": [
+    {
+      "suite": "cladefsd",
+      "name": "soak",
+      "parameters": {
+        "writers": 5,
+        "seconds": 300
+      },
+      "metrics": [
+        {
+          "name": "guest_request",
+          "value": 56,
+          "unit": "GiB",
+          "direction": "informational"
+        },
+        {
+          "name": "daemon_peak_anon",
+          "value": 2094075904,
+          "unit": "B",
+          "direction": "informational"
+        },
+        {
+          "name": "daemon_peak_shmem",
+          "value": 67108864,
+          "unit": "B",
+          "direction": "informational"
+        }
+      ]
+    }
+  ],
+  "notes": "CPU count describes the worker. Archived PR job, only daemon counters available. The build predates the two-action CI cap."
+}

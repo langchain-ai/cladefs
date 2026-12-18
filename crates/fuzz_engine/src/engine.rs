@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 use crate::alloc::HeapGuard;
 use crate::mutator::{Dictionary, Rng, generate_i2s_candidates, mutate};
 use crate::running::{Running, Watchdog};
-use crate::sancov::{CmpLogGuard, CoverageMap, sancov_active};
+use crate::sancov::{CmpEntry, CmpLogGuard, CoverageMap, sancov_active};
+use crate::state::{StateMap, StateTrace};
 
 /// Configuration for a coverage-guided fuzzing run.
 #[derive(Clone, Debug)]
@@ -44,6 +45,12 @@ pub struct FuzzConfig {
     pub artifact_dir: Option<PathBuf>,
     /// Optional static dictionary tokens (magic bytes, protocol tags, etc.).
     pub dictionary: Vec<Vec<u8>>,
+    /// Whether the state tuples a [`run_stateful`] target observes guide the run. `false` still
+    /// counts them, for [`FuzzStats::state_features`], but neither keeps an input for one nor
+    /// schedules by them: the edges-only baseline their effect is measured against.
+    pub state_feedback: bool,
+    /// The most distinct state tuples the run tracks ([`crate::state`]); past it, none is novel.
+    pub max_state_features: usize,
 }
 
 impl FuzzConfig {
@@ -58,6 +65,8 @@ impl FuzzConfig {
     ///   a directory of its own there, named for it ([`corpus_name`]), so that one directory kept
     ///   from night to night serves every harness of every target (Hunt, board 17468)
     /// - `CLADEFS_FUZZ_ARTIFACT_DIR`: optional directory for saving minimized crash artifacts
+    /// - `CLADEFS_FUZZ_STATE`: `0` turns state-novelty feedback off
+    ///   ([`FuzzConfig::state_feedback`])
     pub fn new(name: impl Into<String>) -> Self {
         let name = name.into();
         let active = sancov_active();
@@ -91,6 +100,8 @@ impl FuzzConfig {
             corpus_dir,
             artifact_dir,
             dictionary: Vec::new(),
+            state_feedback: env_u64("CLADEFS_FUZZ_STATE") != Some(0),
+            max_state_features: 1 << 16,
         }
     }
 
@@ -166,6 +177,10 @@ pub struct FuzzStats {
     pub covered_edges: usize,
     pub covered_features: usize,
     pub cmplog_solved: u64,
+    /// Distinct state tuples the run's executions reached ([`crate::state`]), guided or not.
+    pub state_features: usize,
+    /// Mutated inputs the corpus kept for a new state tuple alone, no new edge or feature with it.
+    pub state_finds: u64,
     pub elapsed: Duration,
     pub sancov: bool,
 }
@@ -178,11 +193,11 @@ impl FuzzStats {
 }
 
 /// Runs coverage-guided fuzzing on `target` with `config`.
-pub fn run<F>(config: FuzzConfig, target: F) -> FuzzStats
+pub fn run<F>(config: FuzzConfig, mut target: F) -> FuzzStats
 where
     F: FnMut(&[u8]),
 {
-    run_with_fixup(config, target, |_, _| {})
+    drive(config, |input, _| target(input), |_, _| {})
 }
 
 /// Runs coverage-guided fuzzing on `target` with a post-mutation `fixup` callback.
@@ -190,9 +205,93 @@ where
 /// `fixup(buf, rng)` is called after mutation (typically ~50% of the time inside the fixup itself)
 /// so checksummed/CRC-guarded formats can repair their checksums after structural byte mutations
 /// while still exercising corrupted checksums on the remaining iterations.
-pub fn run_with_fixup<F, M>(config: FuzzConfig, mut target: F, mut fixup: M) -> FuzzStats
+pub fn run_with_fixup<F, M>(config: FuzzConfig, mut target: F, fixup: M) -> FuzzStats
 where
     F: FnMut(&[u8]),
+    M: FnMut(&mut Vec<u8>, &mut Rng),
+{
+    drive(config, |input, _| target(input), fixup)
+}
+
+/// Runs fuzzing guided by the abstract states `target` reports beside its edges: each execution
+/// observes into the [`StateTrace`] it is given the state tuples it reached, and an input reaching
+/// one no earlier input did is kept, as one reaching a new edge is ([`crate::state`]). Without
+/// SanCov, the state tuples alone guide the run.
+pub fn run_stateful<F>(config: FuzzConfig, target: F) -> FuzzStats
+where
+    F: FnMut(&[u8], &mut StateTrace),
+{
+    drive(config, target, |_, _| {})
+}
+
+/// One input the corpus keeps, with the state tuples its execution reached (sorted).
+struct Entry {
+    input: Vec<u8>,
+    states: Vec<u64>,
+}
+
+/// What one execution reached that no execution before it did.
+struct Found {
+    edges: usize,
+    features: usize,
+    states: usize,
+    /// The execution's distinct state tuples, new or not.
+    state_set: Vec<u64>,
+}
+
+impl Found {
+    /// Whether the execution reached anything new that guides the run.
+    fn anything(&self, guided: bool) -> bool {
+        self.edges > 0 || self.features > 0 || (guided && self.states > 0)
+    }
+}
+
+/// The run's feedback: SanCov's edges, and the state tuples its target reports.
+struct Feedback {
+    coverage: CoverageMap,
+    states: StateMap,
+    /// [`FuzzConfig::state_feedback`]: whether new state tuples guide the run.
+    guided: bool,
+    trace: StateTrace,
+}
+
+impl Feedback {
+    fn new(config: &FuzzConfig) -> Self {
+        Self {
+            coverage: CoverageMap::new(),
+            states: StateMap::new(config.max_state_features),
+            guided: config.state_feedback,
+            trace: StateTrace::default(),
+        }
+    }
+
+    /// Runs `target` on `input`, with CmpLog recording when `cmplog`, and reads what it reached.
+    fn exec<F>(
+        &mut self,
+        config: &FuzzConfig,
+        target: &mut F,
+        input: &[u8],
+        cmplog: bool,
+    ) -> (Found, Vec<CmpEntry>)
+    where
+        F: FnMut(&[u8], &mut StateTrace),
+    {
+        let cmp_guard = cmplog.then(CmpLogGuard::start);
+        let result = run_one(config, target, input, &mut self.trace);
+        let cmps = cmp_guard.map(CmpLogGuard::finish).unwrap_or_default();
+        if let Err(payload) = result {
+            self.coverage.clear_live_counters();
+            handle_crash(config, target, input, payload);
+        }
+        let (edges, features) = self.coverage.harvest();
+        let (states, state_set) = self.states.harvest(&mut self.trace);
+        (Found { edges, features, states, state_set }, cmps)
+    }
+}
+
+fn drive<F, M>(config: FuzzConfig, mut target: F, fixup: M) -> FuzzStats
+where
+    F: FnMut(&[u8], &mut StateTrace),
     M: FnMut(&mut Vec<u8>, &mut Rng),
 {
     // Every input's run bounded, a replayed one's too.
@@ -206,9 +305,11 @@ where
             config.name,
             replay.len()
         );
-        if let Err(panic) = run_one(&config, &mut target, &replay) {
+        let mut trace = StateTrace::default();
+        if let Err(panic) = run_one(&config, &mut target, &replay, &mut trace) {
             std::panic::resume_unwind(panic);
         }
+        let (state_features, _) = StateMap::new(config.max_state_features).harvest(&mut trace);
         return FuzzStats {
             executions: 1,
             seeds_loaded: 1,
@@ -217,11 +318,22 @@ where
             covered_edges: 0,
             covered_features: 0,
             cmplog_solved: 0,
+            state_features,
+            state_finds: 0,
             elapsed: Duration::ZERO,
             sancov: sancov_active(),
         };
     }
 
+    explore(config, target, fixup)
+}
+
+/// The fuzzing loop proper, past [`drive`]'s replay of one input named by the environment.
+fn explore<F, M>(config: FuzzConfig, mut target: F, mut fixup: M) -> FuzzStats
+where
+    F: FnMut(&[u8], &mut StateTrace),
+    M: FnMut(&mut Vec<u8>, &mut Rng),
+{
     // A corpus that can't be kept fails the run here, not each save after it unseen (as a Bazel
     // sandbox's read-only file system would have it): the next night would start from nothing.
     if let Some(dir) = &config.corpus_dir
@@ -232,8 +344,8 @@ where
 
     let started = Instant::now();
     let mut rng = Rng::new(config.seed ^ fnv64(config.name.as_bytes()));
-    let mut coverage = CoverageMap::new();
-    let active = coverage.total_edges() > 0;
+    let mut feedback = Feedback::new(&config);
+    let active = feedback.coverage.total_edges() > 0;
     let mut dict = Dictionary::new(1024);
     for tok in &config.dictionary {
         dict.push(tok.clone());
@@ -252,11 +364,12 @@ where
     }
     let seeds_loaded = initial_seeds.len();
 
-    let mut corpus: Vec<Vec<u8>> = Vec::new();
+    let mut corpus: Vec<Entry> = Vec::new();
     let mut seen_hashes: HashSet<u64> = HashSet::new();
     let mut i2s_queue: Vec<Vec<u8>> = Vec::new();
     let mut executions = 0u64;
     let mut cmplog_solved = 0u64;
+    let mut state_finds = 0u64;
 
     // Seed phase: replay every seed, measure initial coverage, and trace CmpLog on each seed.
     for mut seed in initial_seeds {
@@ -267,16 +380,15 @@ where
         if !seen_hashes.insert(hash) {
             continue;
         }
-        let (new_edges, new_features, cmps) =
-            exec_traced(&config, &mut coverage, &mut target, &seed);
+        let (found, cmps) = feedback.exec(&config, &mut target, &seed, true);
         executions += 1;
         if active {
             dict.absorb_cmplog(&cmps);
             let cands = generate_i2s_candidates(&seed, &cmps, 32);
             i2s_queue.extend(cands);
         }
-        if !active || new_edges > 0 || new_features > 0 || corpus.is_empty() {
-            corpus.push(seed);
+        if !active || found.anything(feedback.guided) || corpus.is_empty() {
+            corpus.push(Entry { input: seed, states: found.state_set });
         }
     }
 
@@ -298,12 +410,12 @@ where
             candidate = cand;
             true
         } else {
-            // Favor newer and smaller corpus entries slightly via biased index selection.
-            let base_idx = select_corpus_index(&corpus, &mut rng);
+            let rarity = feedback.guided.then_some(&feedback.states);
+            let base_idx = select_corpus_index(&corpus, rarity, &mut rng);
             candidate.clear();
-            candidate.extend_from_slice(&corpus[base_idx]);
+            candidate.extend_from_slice(&corpus[base_idx].input);
             let other = if corpus.len() > 1 {
-                Some(corpus[rng.below(corpus.len())].as_slice())
+                Some(corpus[rng.below(corpus.len())].input.as_slice())
             } else {
                 None
             };
@@ -312,35 +424,41 @@ where
             false
         };
 
-        let (new_edges, new_features) = exec_fast(&config, &mut coverage, &mut target, &candidate);
+        let (found, _) = feedback.exec(&config, &mut target, &candidate, false);
         executions += 1;
 
-        if active && (new_edges > 0 || new_features > 0) {
+        if found.anything(feedback.guided) {
             if from_i2s {
                 cmplog_solved += 1;
             }
             last_new_at = executions;
             let hash = fnv64(&candidate);
             if seen_hashes.insert(hash) {
+                if found.edges == 0 && found.features == 0 {
+                    state_finds += 1;
+                }
                 let saved = candidate.clone();
-                // Run one CmpLog trace on this newly interesting input to unlock deeper branches.
-                let (_, _, cmps) = exec_traced(&config, &mut coverage, &mut target, &saved);
-                executions += 1;
-                dict.absorb_cmplog(&cmps);
-                let cands = generate_i2s_candidates(&saved, &cmps, 48);
-                i2s_queue.extend(cands);
+                if active {
+                    // Run one CmpLog trace on this newly interesting input to unlock deeper
+                    // branches (without SanCov, there are no comparisons to trace).
+                    let (_, cmps) = feedback.exec(&config, &mut target, &saved, true);
+                    executions += 1;
+                    dict.absorb_cmplog(&cmps);
+                    let cands = generate_i2s_candidates(&saved, &cmps, 48);
+                    i2s_queue.extend(cands);
+                }
 
                 if let Some(corpus_dir) = &config.corpus_dir {
                     report_unsaved(save_artifact(corpus_dir, "corpus", hash, &saved));
                 }
-                corpus.push(saved);
+                corpus.push(Entry { input: saved, states: found.state_set });
             }
         } else if active && i2s_queue.is_empty() && executions - last_new_at >= 256 {
             // Periodically re-trace a random corpus item with CmpLog if exploration stalls.
             last_new_at = executions;
             let idx = rng.below(corpus.len());
-            let sample = corpus[idx].clone();
-            let (_, _, cmps) = exec_traced(&config, &mut coverage, &mut target, &sample);
+            let sample = corpus[idx].input.clone();
+            let (_, cmps) = feedback.exec(&config, &mut target, &sample, true);
             executions += 1;
             dict.absorb_cmplog(&cmps);
             let cands = generate_i2s_candidates(&sample, &cmps, 24);
@@ -352,16 +470,18 @@ where
         executions,
         seeds_loaded,
         corpus_size: corpus.len(),
-        total_edges: coverage.total_edges(),
-        covered_edges: coverage.covered_edges(),
-        covered_features: coverage.covered_features(),
+        total_edges: feedback.coverage.total_edges(),
+        covered_edges: feedback.coverage.covered_edges(),
+        covered_features: feedback.coverage.covered_features(),
         cmplog_solved,
+        state_features: feedback.states.len(),
+        state_finds,
         elapsed: started.elapsed(),
         sancov: active,
     };
 
     eprintln!(
-        "fuzz[{}]: mode={} execs={} ({:.0}/s) seeds={} corpus={} edges={}/{} features={} cmplog_hits={} elapsed={:.2}s",
+        "fuzz[{}]: mode={} execs={} ({:.0}/s) seeds={} corpus={} edges={}/{} features={} cmplog_hits={} states={} state_finds={} elapsed={:.2}s",
         config.name,
         if stats.sancov { "sancov+cmplog" } else { "smoke" },
         stats.executions,
@@ -372,17 +492,28 @@ where
         stats.total_edges,
         stats.covered_features,
         stats.cmplog_solved,
+        stats.state_features,
+        stats.state_finds,
         stats.elapsed.as_secs_f64(),
     );
 
     stats
 }
 
-fn select_corpus_index(corpus: &[Vec<u8>], rng: &mut Rng) -> usize {
+/// The corpus entry the next mutation starts from: a quarter of the time, when the target reports
+/// states, the one holding the rarest state tuple (the fewest executions reached it), so the run
+/// works outward from the combinations it has seen least; otherwise half from the newer half
+/// (recency bias) and half uniformly.
+fn select_corpus_index(corpus: &[Entry], states: Option<&StateMap>, rng: &mut Rng) -> usize {
     if corpus.len() <= 1 {
         return 0;
     }
-    // 50% recent half (recency bias), 50% uniform across full corpus.
+    if let Some(states) = states.filter(|s| s.len() > 0)
+        && rng.below(4) == 0
+        && let Some(idx) = rarest_entry(corpus, states, rng)
+    {
+        return idx;
+    }
     if rng.bool() {
         let recent_start = corpus.len() / 2;
         recent_start + rng.below(corpus.len() - recent_start)
@@ -391,51 +522,43 @@ fn select_corpus_index(corpus: &[Vec<u8>], rng: &mut Rng) -> usize {
     }
 }
 
-fn exec_fast<F>(
-    config: &FuzzConfig,
-    coverage: &mut CoverageMap,
-    target: &mut F,
-    input: &[u8],
-) -> (usize, usize)
-where
-    F: FnMut(&[u8]),
-{
-    if let Err(payload) = run_one(config, target, input) {
-        coverage.clear_live_counters();
-        handle_crash(config, target, input, payload);
+/// The entry whose rarest state tuple is rarest of all, ties broken uniformly at random.
+fn rarest_entry(corpus: &[Entry], states: &StateMap, rng: &mut Rng) -> Option<usize> {
+    let mut best: Option<(u32, usize)> = None;
+    let mut ties = 0usize;
+    for (idx, entry) in corpus.iter().enumerate() {
+        let Some(rarity) = states.rarity(&entry.states) else { continue };
+        match best {
+            Some((least, _)) if rarity > least => {}
+            Some((least, _)) if rarity == least => {
+                ties += 1;
+                if rng.below(ties + 1) == 0 {
+                    best = Some((rarity, idx));
+                }
+            }
+            _ => {
+                best = Some((rarity, idx));
+                ties = 0;
+            }
+        }
     }
-    coverage.harvest()
+    best.map(|(_, idx)| idx)
 }
 
 /// Runs `target` on `input` once, under the input's heap budget, and catches its panic: entered as
 /// [`Running`] for the watchdog's bound, and for a report that ends the process to name the input.
-fn run_one<F>(config: &FuzzConfig, target: &mut F, input: &[u8]) -> std::thread::Result<()>
+fn run_one<F>(
+    config: &FuzzConfig,
+    target: &mut F,
+    input: &[u8],
+    trace: &mut StateTrace,
+) -> std::thread::Result<()>
 where
-    F: FnMut(&[u8]),
+    F: FnMut(&[u8], &mut StateTrace),
 {
     let _running = Running::enter(input);
     let _heap = HeapGuard::enter(config.heap_limit_bytes);
-    catch_unwind(AssertUnwindSafe(|| target(input)))
-}
-
-fn exec_traced<F>(
-    config: &FuzzConfig,
-    coverage: &mut CoverageMap,
-    target: &mut F,
-    input: &[u8],
-) -> (usize, usize, Vec<crate::sancov::CmpEntry>)
-where
-    F: FnMut(&[u8]),
-{
-    let cmp_guard = CmpLogGuard::start();
-    let result = run_one(config, target, input);
-    let cmps = cmp_guard.finish();
-    if let Err(payload) = result {
-        coverage.clear_live_counters();
-        handle_crash(config, target, input, payload);
-    }
-    let (new_edges, new_features) = coverage.harvest();
-    (new_edges, new_features, cmps)
+    catch_unwind(AssertUnwindSafe(|| target(input, trace)))
 }
 
 fn handle_crash<F>(
@@ -445,7 +568,7 @@ fn handle_crash<F>(
     original_panic: Box<dyn std::any::Any + Send>,
 ) -> !
 where
-    F: FnMut(&[u8]),
+    F: FnMut(&[u8], &mut StateTrace),
 {
     let minimized = minimize_crash(config, target, failing);
     let hash = fnv64(&minimized);
@@ -484,7 +607,7 @@ fn replay_env(hex: &str) -> String {
 
 fn minimize_crash<F>(config: &FuzzConfig, target: &mut F, failing: &[u8]) -> Vec<u8>
 where
-    F: FnMut(&[u8]),
+    F: FnMut(&[u8], &mut StateTrace),
 {
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut best = failing.to_vec();
@@ -533,9 +656,9 @@ where
 
 fn panics<F>(config: &FuzzConfig, target: &mut F, input: &[u8]) -> bool
 where
-    F: FnMut(&[u8]),
+    F: FnMut(&[u8], &mut StateTrace),
 {
-    run_one(config, target, input).is_err()
+    run_one(config, target, input, &mut StateTrace::default()).is_err()
 }
 
 /// A panic's message. The payload is taken as the `Box` `catch_unwind`
@@ -704,7 +827,7 @@ mod tests {
     fn crash_minimizer_shrinks_reproducer() {
         let cfg = FuzzConfig::new("min_test").heap_limit_bytes(0);
         let input = b"prefix-noise-BOOM-suffix-noise".to_vec();
-        let mut target = |b: &[u8]| {
+        let mut target = |b: &[u8], _: &mut StateTrace| {
             if b.windows(4).any(|w| w == b"BOOM") {
                 panic!("found boom");
             }
@@ -713,17 +836,57 @@ mod tests {
         assert_eq!(shrunk, b"BOOM");
     }
 
+    /// State novelty alone guides a run: with no edge feedback to tell a near miss from a far one
+    /// (no SanCov), a lock that opens a byte at a time is opened when each byte's opening is a
+    /// state the target reports, and is not, in the same budget, when the states go unread. The
+    /// inputs that opened each byte are what the corpus kept and worked from.
+    #[test]
+    fn state_novelty_alone_opens_a_lock_byte_by_byte() {
+        const KEY: [u8; 4] = [0x7f, 0x80, 0x10, 0xff];
+        let open = |state_feedback: bool| {
+            let mut cfg = FuzzConfig::new("state_lock")
+                .max_len(KEY.len())
+                .heap_limit_bytes(0)
+                .max_duration(Duration::from_secs(600))
+                .max_iters(Some(50_000))
+                .seed_bytes(vec![0u8; KEY.len()]);
+            cfg.corpus_dir = None;
+            cfg.state_feedback = state_feedback;
+            let mut opened = false;
+            // The loop itself: `run_stateful` would replay a `CLADEFS_FUZZ_REPLAY_*` input instead.
+            let target = |input: &[u8], trace: &mut StateTrace| {
+                let depth = input.iter().zip(&KEY).take_while(|(a, b)| a == b).count();
+                trace.observe(("depth", depth));
+                opened |= depth == KEY.len();
+            };
+            let stats = explore(cfg, target, |_, _| {});
+            (opened, stats)
+        };
+
+        let (opened, stats) = open(true);
+        assert!(opened, "state feedback should open the lock: {stats:?}");
+        assert!(stats.state_finds > 0, "the corpus should keep inputs for new states: {stats:?}");
+        if !sancov_active() {
+            // Under SanCov, the comparisons' edges and CmpLog open it either way.
+            let (opened, stats) = open(false);
+            assert!(!opened, "without state feedback the lock should hold: {stats:?}");
+            assert_eq!(stats.state_finds, 0, "{stats:?}");
+        }
+    }
+
     /// A crash's report carries its panic's message, a literal's or a
     /// formatted one's (an `assert_eq!`'s), so that a log names the failure.
     #[test]
     fn crash_report_carries_the_panic_message() {
         let cfg = FuzzConfig::new("message_test").heap_limit_bytes(0);
-        let mut target = |b: &[u8]| match b {
+        let mut target = |b: &[u8], _: &mut StateTrace| match b {
             b"lit" => panic!("a literal"),
             _ => assert_eq!(b.len(), 1),
         };
         for (input, expected) in [(&b"lit"[..], "a literal"), (b"fmt", "left: 3")] {
-            let original = catch_unwind(AssertUnwindSafe(|| target(input))).unwrap_err();
+            let original =
+                catch_unwind(AssertUnwindSafe(|| target(input, &mut StateTrace::default())))
+                    .unwrap_err();
             let report =
                 catch_unwind(AssertUnwindSafe(|| handle_crash(&cfg, &mut target, input, original)))
                     .unwrap_err();

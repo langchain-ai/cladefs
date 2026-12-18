@@ -34,6 +34,7 @@ testing = []
 
 [dev-dependencies]
 fuzz_engine.workspace = true
+proptest.workspace = true
 
 [lints]
 workspace = true

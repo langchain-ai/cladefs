@@ -754,6 +754,10 @@ impl<B: Bucket> Bucket for Counted<B> {
         self.bucket.decoded()
     }
 
+    fn stopping(&self) -> impl Future<Output = ()> + Send {
+        self.bucket.stopping()
+    }
+
     fn ratchet(&self) -> &formats::Ratchet {
         self.bucket.ratchet()
     }

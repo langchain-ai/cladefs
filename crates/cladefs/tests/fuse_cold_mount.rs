@@ -17,16 +17,17 @@
 #![cfg(all(target_os = "linux", not(madsim)))]
 
 mod common;
+use common::process::SpawnedDaemon;
 
 use bucket_cell::bucket::{Bucket as _, PutMode};
 use bucket_cell::fault_proxy::FaultProxy;
 use bucket_cell::s3_server::{BUCKET, S3Server};
-use cladefs::config::{Config, DiskEntryConfig, FuseSync, PlacementSpec};
+use cladefs::config::{Config, FuseSync};
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// 32 GiB disk image, matching `browsish` (`34359738368` bytes, height-4 radix tree, 64 MiB XFS log).
@@ -247,7 +248,7 @@ impl Default for Options {
 
 /// Running `cladefsd` child process with graceful SIGTERM shutdown and kill-on-drop fallback.
 struct RunningDaemon {
-    child: Option<Child>,
+    child: SpawnedDaemon,
     control: PathBuf,
     fuse_mount: PathBuf,
 }
@@ -299,17 +300,7 @@ impl RunningDaemon {
             cfg.telemetry.log_level =
                 Some("info,bucket_cell::object_bucket=debug,bucket_cell::fetch=debug".to_owned());
         }
-        cfg.disks.push(DiskEntryConfig {
-            id: None,
-            path: disk_dir,
-            cap: None,
-            headroom: None,
-            cache_cap: None,
-            dirty_budget: None,
-            placement: PlacementSpec::ReadWrite,
-            durable: false,
-            wal_dir: None,
-        });
+        cfg.disks.push(common::process::disk_entry(disk_dir));
 
         let config_path = common::write_config(&host_dir.join("cladefs.toml"), &cfg);
         let started = Instant::now();
@@ -363,7 +354,7 @@ impl RunningDaemon {
             std::thread::sleep(Duration::from_millis(5));
         }
         let elapsed = started.elapsed();
-        (Self { child: Some(child), control, fuse_mount }, elapsed)
+        (Self { child: SpawnedDaemon::new(child), control, fuse_mount }, elapsed)
     }
 
     fn cladefsctl(&self, args: &[&str]) -> String {
@@ -408,8 +399,7 @@ impl RunningDaemon {
                         std::thread::sleep(Duration::from_millis(10));
                     }
                     None => {
-                        let _ = child.kill();
-                        let _ = child.wait();
+                        common::process::kill_and_wait(&mut child);
                         break;
                     }
                 }
@@ -422,8 +412,7 @@ impl Drop for RunningDaemon {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
             // Best-effort cleanup on test panic.
-            let _ = child.kill();
-            let _ = child.wait();
+            common::process::kill_and_wait(&mut child);
             let _ = Command::new("umount").arg("-l").arg(&self.fuse_mount).status();
         }
     }

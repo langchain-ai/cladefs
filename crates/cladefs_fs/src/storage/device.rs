@@ -30,6 +30,7 @@ use super::collect::Collecting;
 use anyhow::{Context as _, Error, ensure};
 use async_trait::async_trait;
 use cladefs_core::open_cell::UploadLag;
+use cladefs_core::read_only::{ReadOnlyCell, VersionReader};
 use cladefs_core::{Commit, Errno, OpenCell, VolatileSlice, VolatileSliceMut};
 use extent_device::buffer::{BufferFuture, BufferRef, MutableBufferRef, TransferBudget};
 use extent_device::{
@@ -391,20 +392,40 @@ impl Device for OpenCellDevice {
     }
 }
 
+enum Reader {
+    Version(Arc<VersionReader>),
+    Snapshot(Box<ReadOnlyCell>),
+}
+
+impl std::ops::Deref for Reader {
+    type Target = ReadOnlyCell;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Version(reader) => reader,
+            Self::Snapshot(reader) => reader,
+        }
+    }
+}
+
 /// A block image can outlive the request opening it. Keep the protected
 /// reader until the last device and asynchronous block request are gone.
 pub struct VersionDevice {
-    reader: Arc<cladefs_core::read_only::VersionReader>,
+    reader: Reader,
     allocator: TransferBudget,
     blocks: u64,
     cached: bool,
 }
 
 impl VersionDevice {
-    pub fn new(
-        reader: Arc<cladefs_core::read_only::VersionReader>,
-        cached: bool,
-    ) -> Result<Self, Error> {
+    pub fn new(reader: Arc<VersionReader>, cached: bool) -> Result<Self, Error> {
+        Self::with_reader(Reader::Version(reader), cached)
+    }
+
+    pub(super) fn snapshot(reader: ReadOnlyCell) -> Result<Self, Error> {
+        Self::with_reader(Reader::Snapshot(Box::new(reader)), false)
+    }
+
+    fn with_reader(reader: Reader, cached: bool) -> Result<Self, Error> {
         let unit = OpenCell::BLOCK_SIZE;
         let blocks = reader.info()?.capacity / u64::from(unit);
         Ok(Self {

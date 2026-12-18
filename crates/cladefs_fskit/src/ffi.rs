@@ -27,7 +27,6 @@ pub struct CladefsVolume {
 pub struct CladefsMountConfig {
     pub kernel_path: *const c_char,
     pub lisafsd_path: *const c_char,
-    pub wasm_cache_path: *const c_char,
     pub memory_mib: u64,
     pub read_only: bool,
 }
@@ -155,11 +154,6 @@ unsafe fn parse_mount_config(cfg: *const CladefsMountConfig) -> anyhow::Result<M
     let lisafsd = unsafe { cstr_to_str(c.lisafsd_path) }
         .ok_or_else(|| anyhow::anyhow!("missing lisafsd_path"))?;
     let mut out = MountConfig::new(PathBuf::from(kernel), PathBuf::from(lisafsd));
-    if let Some(cache) = unsafe { cstr_to_str(c.wasm_cache_path) }
-        && !cache.is_empty()
-    {
-        out.wasm_cache_path = Some(PathBuf::from(cache));
-    }
     if c.memory_mib > 0 {
         out.memory_mib = c.memory_mib;
     }
@@ -1153,7 +1147,6 @@ unsafe fn daemon_create_formatted_cell(
     capacity_bytes: u64,
     kernel_path: *const c_char,
     lisafsd_path: *const c_char,
-    wasm_cache_path: *const c_char,
     cell_id_buf: *mut c_char,
     cell_id_cap: usize,
     err_buf: *mut c_char,
@@ -1168,9 +1161,6 @@ unsafe fn daemon_create_formatted_cell(
             .ok_or_else(|| anyhow::anyhow!("missing kernel_path"))?;
         let lisafsd = unsafe { cstr_to_str(lisafsd_path) }
             .ok_or_else(|| anyhow::anyhow!("missing lisafsd_path"))?;
-        let cache = unsafe { cstr_to_str(wasm_cache_path) }
-            .filter(|s| !s.is_empty())
-            .map(std::path::Path::new);
         // SAFETY: Checked non-null; caller guarantees valid daemon handle for the call duration.
         unsafe { &*daemon }.inner.create_formatted_cell(
             fs,
@@ -1178,7 +1168,6 @@ unsafe fn daemon_create_formatted_cell(
             capacity_bytes,
             std::path::Path::new(kernel),
             std::path::Path::new(lisafsd),
-            cache,
         )
     })) {
         Ok(Ok(cell_id)) => {
@@ -1204,7 +1193,6 @@ pub unsafe extern "C" fn cladefs_daemon_create_xfs_cell(
     capacity_bytes: u64,
     kernel_path: *const c_char,
     lisafsd_path: *const c_char,
-    wasm_cache_path: *const c_char,
     cell_id_buf: *mut c_char,
     cell_id_cap: usize,
     err_buf: *mut c_char,
@@ -1219,7 +1207,6 @@ pub unsafe extern "C" fn cladefs_daemon_create_xfs_cell(
             capacity_bytes,
             kernel_path,
             lisafsd_path,
-            wasm_cache_path,
             cell_id_buf,
             cell_id_cap,
             err_buf,
@@ -1235,7 +1222,6 @@ pub unsafe extern "C" fn cladefs_daemon_create_ext4_cell(
     capacity_bytes: u64,
     kernel_path: *const c_char,
     lisafsd_path: *const c_char,
-    wasm_cache_path: *const c_char,
     cell_id_buf: *mut c_char,
     cell_id_cap: usize,
     err_buf: *mut c_char,
@@ -1250,7 +1236,6 @@ pub unsafe extern "C" fn cladefs_daemon_create_ext4_cell(
             capacity_bytes,
             kernel_path,
             lisafsd_path,
-            wasm_cache_path,
             cell_id_buf,
             cell_id_cap,
             err_buf,

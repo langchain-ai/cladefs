@@ -573,7 +573,8 @@ impl<F> Packed<F> {
         let bytes = match self.stored().encoding {
             Encoding::Raw => {
                 // A raw part's stored bytes are as long as it is (`Frame::stored_in`).
-                self.part.open(stored.as_mut_slice()).map_err(unread)?;
+                let checked = self.stored().check_mut(stored.as_mut_slice())?;
+                self.part.open(checked).map_err(unread)?;
                 let part = stored.within(0, len as usize);
                 let held = part.held();
                 PartBytes::from_owned(Arc::new(part), held)
@@ -582,7 +583,8 @@ impl<F> Packed<F> {
                 let mut out = unpacked
                     .take_spare_buf(len as usize)
                     .unwrap_or_else(|| vec![0; len as usize].into_boxed_slice());
-                self.part.unpack_into(stored.as_mut_slice(), &mut out).map_err(unread)?;
+                let checked = self.stored().check_mut(stored.as_mut_slice())?;
+                self.part.unpack_into(checked, &mut out).map_err(unread)?;
                 UNPACKS.fetch_add(1, Ordering::Relaxed);
                 PartBytes::from_box(out)
             }
@@ -637,12 +639,14 @@ pub(crate) fn read_closed_run<F: File>(
             let part_len = usize::try_from(opened.len()).context("part len")?;
             let decoded = match opened.stored.encoding {
                 Encoding::Raw => {
-                    opened.open(stored.as_mut_slice()).map_err(unread)?;
+                    let checked = opened.stored.check_mut(stored.as_mut_slice())?;
+                    opened.open(checked).map_err(unread)?;
                     stored.as_slice()[..part_len].to_vec()
                 }
                 Encoding::Zstd => {
                     let mut buf = vec![0u8; part_len];
-                    opened.unpack_into(stored.as_mut_slice(), &mut buf).map_err(unread)?;
+                    let checked = opened.stored.check_mut(stored.as_mut_slice())?;
+                    opened.unpack_into(checked, &mut buf).map_err(unread)?;
                     buf
                 }
             };
@@ -687,27 +691,6 @@ impl Default for Unpacked {
 
 /// A part unpacked: its file's opening, and its number.
 type Key = (u64, u64);
-
-/// cladefs: the process's default host's parts unpacked lately outside `madsim` ([`Unpacked`]),
-/// sharing `bucket_cell::fetch`'s unified `PartMemory` off Shuttle (board 6026). Under Shuttle,
-/// an execution's: each run of a schedule starts with nothing unpacked, as its replay does, and
-/// runs at once evict none of each other's parts (TASK-675).
-#[cfg(not(madsim))]
-pub fn unpacked() -> &'static Unpacked {
-    #[cfg(not(feature = "shuttle"))]
-    {
-        crate::Host::process().unpacked()
-    }
-    #[cfg(feature = "shuttle")]
-    {
-        shuttle::lazy_static! {
-            static ref UNPACKED: Arc<Unpacked> = Arc::new(Unpacked {
-                parts: PartMemory::new(bucket_cell::fetch::RECENT),
-            });
-        }
-        &UNPACKED
-    }
-}
 
 /// cladefs: `Arc<Unpacked>` for a cell directory: its host's, or, for `MemDir` / Shuttle, an
 /// isolated or Shuttle-execution-scoped cache.

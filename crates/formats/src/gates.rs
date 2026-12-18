@@ -238,7 +238,7 @@ impl Gates {
         let raw_version = first
             .strip_prefix(HEADER)
             .ok_or_else(|| GateError::Corrupt(format!("bad header {first:?}")))?;
-        let header_version = parse_u32(raw_version)
+        let header_version = crate::parse_u32(raw_version)
             .ok_or_else(|| GateError::Corrupt(format!("bad header version {raw_version:?}")))?;
         let version = FORMAT.check(header_version)?;
 
@@ -251,7 +251,7 @@ impl Gates {
             let (key, raw_val) = line
                 .split_once(' ')
                 .ok_or_else(|| GateError::Corrupt(format!("bad entry {line:?}")))?;
-            let value = parse_u32(raw_val)
+            let value = crate::parse_u32(raw_val)
                 .filter(|&v| v > 0)
                 .ok_or_else(|| GateError::Corrupt(format!("bad version for {key}: {raw_val:?}")))?;
             match key {
@@ -360,21 +360,8 @@ impl Ratchet {
 }
 
 fn incompatible(knob: &'static str, gated: u32, oldest: u32, current: u32) -> GateError {
-    let supported = if oldest == current {
-        format!("version {current} alone")
-    } else {
-        format!("versions {oldest} to {current}")
-    };
+    let supported = crate::Versions(oldest, current).to_string();
     GateError::IncompatibleGate { knob, gated, supported }
-}
-
-#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-fn parse_u32(text: &str) -> Option<u32> {
-    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    // None rejects an invalid or out-of-range field.
-    text.parse().ok()
 }
 
 #[cfg(test)]

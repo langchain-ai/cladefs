@@ -50,7 +50,7 @@ What isn't frozen keeps the old rule: refused unless it is this build's.
 | Class | Formats | Frozen? |
 |---|---|---|
 | Only copy, in the bucket | cell heads, collector leases, the bucket's identity and registry, references, retired marks, mirrors, pins, holds, the ephemeral index and tombstones (keys), checkpoints, segment and moves footers, marks, objectid blocks, read evidence; extent frames; KMS objects and wrapped keys of every backend; the key grammar | Yes |
-| Only copy, on a host's disk | cell directories (`store`, segment logs, `wal`, local checkpoints, ephemeral keys, migration markers, attached bases and ancestry); local POSIX WAL (`local-wal`); ephemeral host directories; block devices' roots and nodes | Yes |
+| Only copy, on a host's disk | cell directories (`store`, segment logs, `wal`, local checkpoints, ephemeral keys, migration markers, attached bases and ancestry); an unborn cell's making record (`making`, `unborn making`, JSON keeping fields it doesn't know, board 18522); local POSIX WAL (`local-wal`); ephemeral host directories; block devices' roots and nodes | Yes |
 | Only copy, inside a cell | block devices (Fxfs was retired; `Kind::RemovedFxfs` is decode-only in cell metadata) | Yes |
 | Long-lived files | Firecracker snapshots' extent device state (zygotes outlive builds) | Yes |
 | Wire across builds | the peer service (a rolling upgrade's hosts), the control and mount APIs (a VM manager upgraded apart), the virtio device (a guest restored onto a newer VMM) | Grows only, checked (`buf breaking` in CI, `go/compat.sh`; versioned state) |

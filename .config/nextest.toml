@@ -23,7 +23,6 @@ not (
     | binary_id(local_cell::crash)
     | binary_id(cladefs::fdisk_shadow_fuzz)
     | binary_id(cladefs::migration)
-    | (binary_id(cladefs::cas) & test(=large_blob_past_48mib_streams_peer_first_and_from_bucket))
     | (package(bucket_cell) & (
         test(=object_bucket::tests::gcs_buckets_conform)))
     | (package(cladefs_core) & (

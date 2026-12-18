@@ -1086,7 +1086,8 @@ impl ExternalDaxDisk {
         let conn = DaemonConnection::connect(vm_socket)
             .with_context(|| format!("connecting to cladefsd VM socket {}", vm_socket.display()))?;
         let client = Arc::new(
-            conn.open_cell(cell).with_context(|| format!("opening cell {cell} on cladefsd"))?,
+            if read_only { conn.open_disk_read_only(cell) } else { conn.open_cell(cell) }
+                .with_context(|| format!("opening cell {cell} on cladefsd"))?,
         );
         Self::from_client(client, read_only, host_ps)
     }
@@ -1126,13 +1127,13 @@ impl ExternalDaxDisk {
             "cell DAX window ({window_len} bytes at {DAX_DEFAULT_BASE:#x}) exceeds unkernel 1 TiB linear-memory ceiling ({DAX_MAX_LINEAR_BYTES:#x})"
         );
         Ok(Self {
+            copying_window: !client.is_read_only(),
             client: Some(client),
             blocks: Some(blocks),
             disk_size,
             window_len,
             phys_base: DAX_DEFAULT_BASE,
             read_only,
-            copying_window: true,
             host_ps,
             max_private_bytes: DEFAULT_DAX_PRIVATE_MIB * 1024 * 1024,
             reclaim_backoff_until: None,
@@ -1145,7 +1146,7 @@ impl ExternalDaxDisk {
     /// Configures whether the backing `cladefsd` VM socket opened an immutable `ReadOnlyCell`
     /// (such as a pinned version export), which requires `copying = false` on `Request::Window`.
     pub fn set_read_only_cell(&mut self, read_only_cell: bool) {
-        self.copying_window = !read_only_cell;
+        self.copying_window &= !read_only_cell;
     }
 
     /// Sets the cap (in bytes) on anonymous/private DAX pages retained in this process before
@@ -1667,7 +1668,7 @@ mod tests {
         let disk_size = num_hps * host_ps;
         let vm_sock = crate::test_vm_socket();
         let conn = DaemonConnection::connect(vm_sock).unwrap();
-        let client = Arc::new(conn.create_disk_cell(0, disk_size * 2).unwrap());
+        let client = Arc::new(conn.create_cell(0, disk_size * 2).unwrap());
         let dev = DaemonDevice::new(Arc::clone(&client)).unwrap();
         let blocks = Arc::new(
             BlockDevice::open(
@@ -1816,7 +1817,7 @@ mod tests {
         let disk_size = num_hps * host_ps;
         let vm_sock = crate::test_vm_socket();
         let conn = DaemonConnection::connect(vm_sock).unwrap();
-        let client = Arc::new(conn.create_disk_cell(0, disk_size * 2).unwrap());
+        let client = Arc::new(conn.create_cell(0, disk_size * 2).unwrap());
         let dev = DaemonDevice::new(Arc::clone(&client)).unwrap();
         let blocks = Arc::new(
             BlockDevice::open(
@@ -1950,7 +1951,7 @@ mod scenarios {
 #[cfg(test)]
 fn scenario_disk() -> ExternalDaxDisk {
     let conn = DaemonConnection::connect(crate::test_vm_socket()).unwrap();
-    let client = Arc::new(conn.create_disk_cell(0, scenarios::SIZE * 2).unwrap());
+    let client = Arc::new(conn.create_cell(0, scenarios::SIZE * 2).unwrap());
     let dev = DaemonDevice::new(Arc::clone(&client)).unwrap();
     let blocks = BlockDevice::open(
         DeviceHolder::new(dev),

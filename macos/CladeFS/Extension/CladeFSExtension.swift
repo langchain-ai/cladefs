@@ -54,7 +54,7 @@ private func blockDropCallback(ctx: UnsafeMutableRawPointer?) {
 /// Checks bundled `unkernel-fs-hardened` (AOT wasm2c helper), optional `unkernel.wasm` (legacy
 /// V8 fallback for non-ext4/XFS images), and `cladefs-lisafsd` inside the containing `.app` or
 /// `.appex`.
-private func locateBundledArtifacts() -> (w2c: String?, wasm: String?, lisafsd: String, cache: String)? {
+private func locateBundledArtifacts() -> (w2c: String?, wasm: String?, lisafsd: String)? {
     let candidates: [Bundle] = [
         Bundle.main,
         // Extension lives at `CladeFS.app/Contents/Extensions/CladeFSExtension.appex`
@@ -78,10 +78,7 @@ private func locateBundledArtifacts() -> (w2c: String?, wasm: String?, lisafsd: 
     guard (w2cPath != nil || wasmPath != nil), let lisafsd = lisafsdPath else {
         return nil
     }
-    let cacheDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
-        ?? FileManager.default.temporaryDirectory
-    let cachePath = cacheDir.appendingPathComponent("unkernel.wasm.v8cache").path
-    return (w2cPath, wasmPath, lisafsd, cachePath)
+    return (w2cPath, wasmPath, lisafsd)
 }
 
 /// Checks whether a local disk image starts with ext4 (`0xEF53 @ 0x438`) or XFS (`"XFSB" @ 0x0`)
@@ -280,93 +277,90 @@ func mountCladeFSResource(
 
     try selectedKernel.withCString { kPtr in
         try artifacts.lisafsd.withCString { lPtr in
-            try artifacts.cache.withCString { cPtr in
-                var cfg = CladefsMountConfig(
-                    kernel_path: kPtr,
-                    lisafsd_path: lPtr,
-                    wasm_cache_path: cPtr,
-                    memory_mib: 256,
-                    read_only: readOnly
-                )
+            var cfg = CladefsMountConfig(
+                kernel_path: kPtr,
+                lisafsd_path: lPtr,
+                memory_mib: 256,
+                read_only: readOnly
+            )
 
-                if let pathRes = resource as? FSPathURLResource {
-                    let url = pathRes.url
-                    if url.startAccessingSecurityScopedResource() {
-                        outScopedURL = url
-                    }
-                    cfg.read_only = readOnly || !pathRes.isWritable
-                    var targetStr = url.path
-                    if let cellSpec = cellOpt, !cellSpec.isEmpty {
-                        let segCount = cellSpec.split(separator: "/").count
-                        if segCount == 2 {
-                            // Persistent RW/RO cell served by the local cladefsd service:
-                            // `-o cell=<tenant>/<cell>[,grpc=<sock>][,ro]`
-                            var u = "cladefs://cell/\(cellSpec)"
-                            if let g = grpcOpt, !g.isEmpty {
-                                let encG = g.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? g
-                                u += "?grpc=\(encG)"
-                            }
-                            targetStr = u
-                            cfg.read_only = readOnly
-                        } else {
-                            let encCfg = url.path.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? url.path
-                            var u = "cladefs://version/\(cellSpec)?config=\(encCfg)"
-                            if let b = bucketOpt, !b.isEmpty {
-                                let encB = b.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? b
-                                u += "&bucket=\(encB)"
-                            }
-                            if let g = grpcOpt, !g.isEmpty {
-                                let encG = g.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? g
-                                u += "&grpc=\(encG)"
-                            }
-                            targetStr = u
-                            cfg.read_only = true
+            if let pathRes = resource as? FSPathURLResource {
+                let url = pathRes.url
+                if url.startAccessingSecurityScopedResource() {
+                    outScopedURL = url
+                }
+                cfg.read_only = readOnly || !pathRes.isWritable
+                var targetStr = url.path
+                if let cellSpec = cellOpt, !cellSpec.isEmpty {
+                    let segCount = cellSpec.split(separator: "/").count
+                    if segCount == 2 {
+                        // Persistent RW/RO cell served by the local cladefsd service:
+                        // `-o cell=<tenant>/<cell>[,grpc=<sock>][,ro]`
+                        var u = "cladefs://cell/\(cellSpec)"
+                        if let g = grpcOpt, !g.isEmpty {
+                            let encG = g.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? g
+                            u += "?grpc=\(encG)"
                         }
-                    }
-                    if targetStr == url.path {
-                        handle = try GuestTools.withMountGuest(image: url, guest: artifacts.lisafsd) { path in
-                            path.withCString { guest in
-                                var local = cfg
-                                local.lisafsd_path = guest
-                                return cladefs_fskit_mount_target(targetStr, &local, &errBuf, errBuf.count)
-                            }
-                        }
+                        targetStr = u
+                        cfg.read_only = readOnly
                     } else {
-                        handle = cladefs_fskit_mount_target(targetStr, &cfg, &errBuf, errBuf.count)
-                    }
-                } else if let urlRes = resource as? FSGenericURLResource {
-                    let urlStr = urlRes.url.absoluteString
-                    handle = urlStr.withCString { targetPtr in
-                        cladefs_fskit_mount_target(targetPtr, &cfg, &errBuf, errBuf.count)
-                    }
-                } else if let blockRes = resource as? FSBlockDeviceResource {
-                    logger.notice("activate block bsd=\(blockRes.bsdName, privacy: .public) blockSize=\(blockRes.blockSize) blockCount=\(blockRes.blockCount) isWritable=\(blockRes.isWritable) readOnlyOpt=\(readOnly)")
-                    if !readOnly && blockRes.isWritable {
-                        // FSKit's `FSBlockDeviceResource` exposes no drive-cache flush barrier
-                        // (`metadataFlush` only covers `delayedMetadataWrite`). Refuse read-write
-                        // block-device mounts rather than silently dropping guest `fsync` barriers.
-                        let msg = "Read-write FSBlockDeviceResource mounts are unsupported (FSKit lacks a drive flush barrier); mount read-only with -o ro"
-                        _ = msg.withCString { src in
-                            strlcpy(&errBuf, src, errBuf.count)
+                        let encCfg = url.path.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? url.path
+                        var u = "cladefs://version/\(cellSpec)?config=\(encCfg)"
+                        if let b = bucketOpt, !b.isEmpty {
+                            let encB = b.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? b
+                            u += "&bucket=\(encB)"
                         }
-                        errCode = ENOTSUP
-                        handle = nil
-                    } else {
-                        let bridge = BlockResourceBridge(resource: blockRes)
-                        let ctx = Unmanaged.passRetained(bridge).toOpaque()
-                        let diskSize = blockRes.blockCount * blockRes.blockSize
-                        var callbacks = CladefsBlockCallbacks(
-                            ctx: ctx,
-                            disk_size: diskSize,
-                            read_only: true,
-                            read_fn: blockReadCallback,
-                            write_fn: nil,
-                            flush_fn: nil,
-                            drop_fn: blockDropCallback
-                        )
+                        if let g = grpcOpt, !g.isEmpty {
+                            let encG = g.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? g
+                            u += "&grpc=\(encG)"
+                        }
+                        targetStr = u
                         cfg.read_only = true
-                        handle = cladefs_fskit_mount_block(&callbacks, &cfg, &errBuf, errBuf.count)
                     }
+                }
+                if targetStr == url.path {
+                    handle = try GuestTools.withMountGuest(image: url, guest: artifacts.lisafsd) { path in
+                        path.withCString { guest in
+                            var local = cfg
+                            local.lisafsd_path = guest
+                            return cladefs_fskit_mount_target(targetStr, &local, &errBuf, errBuf.count)
+                        }
+                    }
+                } else {
+                    handle = cladefs_fskit_mount_target(targetStr, &cfg, &errBuf, errBuf.count)
+                }
+            } else if let urlRes = resource as? FSGenericURLResource {
+                let urlStr = urlRes.url.absoluteString
+                handle = urlStr.withCString { targetPtr in
+                    cladefs_fskit_mount_target(targetPtr, &cfg, &errBuf, errBuf.count)
+                }
+            } else if let blockRes = resource as? FSBlockDeviceResource {
+                logger.notice("activate block bsd=\(blockRes.bsdName, privacy: .public) blockSize=\(blockRes.blockSize) blockCount=\(blockRes.blockCount) isWritable=\(blockRes.isWritable) readOnlyOpt=\(readOnly)")
+                if !readOnly && blockRes.isWritable {
+                    // FSKit's `FSBlockDeviceResource` exposes no drive-cache flush barrier
+                    // (`metadataFlush` only covers `delayedMetadataWrite`). Refuse read-write
+                    // block-device mounts rather than silently dropping guest `fsync` barriers.
+                    let msg = "Read-write FSBlockDeviceResource mounts are unsupported (FSKit lacks a drive flush barrier); mount read-only with -o ro"
+                    _ = msg.withCString { src in
+                        strlcpy(&errBuf, src, errBuf.count)
+                    }
+                    errCode = ENOTSUP
+                    handle = nil
+                } else {
+                    let bridge = BlockResourceBridge(resource: blockRes)
+                    let ctx = Unmanaged.passRetained(bridge).toOpaque()
+                    let diskSize = blockRes.blockCount * blockRes.blockSize
+                    var callbacks = CladefsBlockCallbacks(
+                        ctx: ctx,
+                        disk_size: diskSize,
+                        read_only: true,
+                        read_fn: blockReadCallback,
+                        write_fn: nil,
+                        flush_fn: nil,
+                        drop_fn: blockDropCallback
+                    )
+                    cfg.read_only = true
+                    handle = cladefs_fskit_mount_block(&callbacks, &cfg, &errBuf, errBuf.count)
                 }
             }
         }

@@ -1,0 +1,96 @@
+{
+  "schema_version": 2,
+  "id": "2026-12-16-fixed-memory-bug-back",
+  "recorded_at": "2026-12-16T12:45:00Z",
+  "kind": "e2e",
+  "title": "A daemon given 64 MiB, 4 cells writing and reading back under a refusing bucket, killed and started again: fixed budget's governing taken out of boot (governor, page cache options, scaled upload default)",
+  "tags": [
+    "memory",
+    "governor",
+    "fixed-budget",
+    "cold-restart",
+    "baseline"
+  ],
+  "source": {
+    "commit": "44baabbb0121b60f67a055d6fa6056e733fd5cf8",
+    "branch": "t3/cold-restart-memory-budget",
+    "dirty": true,
+    "board_task": 17698,
+    "baseline_id": null
+  },
+  "environment": {
+    "host": "vultr-ord-b92f",
+    "arch": "x86_64",
+    "os": "Linux",
+    "kernel": "hotbed workspace VM",
+    "cpu_model": "AMD EPYC",
+    "cpus": 48,
+    "filesystem": "hotbed workspace /tmp (ext4 on /dev/vext0)",
+    "isolated_bench": false,
+    "build_config": "Bazel fastbuild"
+  },
+  "command": "bash .hb-r2-17698.sh (hotbed command board-17698-vmep): bazel test //crates/cladefs:cold_restart_memory_test --test_output=streamed --test_arg=--nocapture --cache_test_results=no",
+  "cases": [
+    {
+      "suite": "cold-restart-memory",
+      "name": "writing",
+      "parameters": {
+        "memory_mib": 64,
+        "cells": 4,
+        "per_cell_mib": 40,
+        "bucket": "refuses writes, then latency-ms=100"
+      },
+      "metrics": [
+        {
+          "name": "resident_peak",
+          "value": 433,
+          "unit": "MiB",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "caches_peak",
+          "value": 290,
+          "unit": "MiB",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "uploads_peak",
+          "value": 160,
+          "unit": "MiB",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "cold-restart-memory",
+      "name": "starting-again",
+      "parameters": {
+        "memory_mib": 64,
+        "cells": 4,
+        "per_cell_mib": 40,
+        "bucket": "refuses writes, then latency-ms=100"
+      },
+      "metrics": [
+        {
+          "name": "resident_peak",
+          "value": 325,
+          "unit": "MiB",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "caches_peak",
+          "value": 0,
+          "unit": "MiB",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "uploads_peak",
+          "value": 160,
+          "unit": "MiB",
+          "direction": "lower_is_better"
+        }
+      ]
+    }
+  ],
+  "notes": "Peaks: resident is RssAnon+RssShmem sampled every 5 ms from /proc; caches (slabs, pages, held parts, framing pool, recent, tails, decoded, versions, CAS) from the daemon's stats `memory:` line every 50 ms; uploads from its `uploads: max-held`. All three sides ran in one hotbed command on one node. Before the fix a fixed [memory].bytes ran no governor: the page cache kept its 256 MiB default `most`, the extent cache (filled by the read-back) and the recent parts their own 64 MiB each, and upload memory defaulted to 512 MiB, so every cell's segment upload was held at once under the refusing bucket and again as the 4 cells reopened together after the restart."
+}

@@ -29,8 +29,10 @@ from pathlib import Path
 # and core. Require their own paths even when another crate has a similar name.
 STORAGE = {
     "local_cell/src/upload.rs",
+    "local_cell/src/upload/gather.rs",
     "local_cell/src/cell.rs",
-    "local_cell/src/cell/ephemeral.rs",
+    *(f"local_cell/src/cell/{part}.rs" for part in (
+        "commit", "ephemeral", "flush", "framer", "handoff", "opening", "punch", "write")),
     "bucket_cell/src/writer.rs",
     "bucket_cell/src/head.rs",
 }
@@ -38,12 +40,18 @@ PROTOCOL = {
     "local": STORAGE,
     "madsim": STORAGE | {
         "cladefsd/src/cells.rs",
+        *(f"cladefsd/src/cells/{part}.rs" for part in (
+            "capacity", "delete", "fork", "hold", "open", "stat", "wal")),
         "cladefsd/src/server.rs",
+        *(f"cladefsd/src/server/{part}.rs" for part in (
+            "connection", "flush", "listen", "open", "tenant", "transfer", "vm_process")),
         "cladefsd/src/peers.rs",
         "cladefsd/src/migration.rs",
+        "cladefsd/src/migration/target.rs",
         "cladefs_core/src/host_cell.rs",
         "cladefs_core/src/open_cell.rs",
-        "cladefs_core/src/open_cell/opening.rs",
+        *(f"cladefs_core/src/open_cell/{part}.rs" for part in (
+            "forks", "opening", "versions", "window")),
     },
 }
 

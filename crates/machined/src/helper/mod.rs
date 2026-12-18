@@ -16,12 +16,11 @@
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, mpsc as std_mpsc};
-use std::time::Duration;
+use std::sync::{Arc, mpsc as std_mpsc};
 
 use libmachine::{
-    ExitReason, ExtentDaemon, Machine, MemoryBackend, Snapshot, SnapshotOptions, SnapshotRam,
-    StopHandle,
+    ExitReason, ExtentDaemon, Interrupt, Machine, MemoryBackend, Served, Snapshot, SnapshotOptions,
+    SnapshotRam,
 };
 use tokio::net::unix::OwnedWriteHalf;
 use tokio::sync::{mpsc, oneshot};
@@ -155,22 +154,6 @@ impl Write for Console {
     }
 }
 
-/// Shared interrupt handle so the memory backend reader thread can stop `Machine::run()`.
-#[derive(Clone, Default)]
-struct Interrupt(Arc<Mutex<Option<StopHandle>>>);
-
-impl Interrupt {
-    fn set(&self, stop: StopHandle) {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(stop);
-    }
-
-    fn interrupt(&self) {
-        if let Some(stop) = &*self.0.lock().unwrap_or_else(|e| e.into_inner()) {
-            stop.stop();
-        }
-    }
-}
-
 struct Built {
     machine: Machine,
     vsock_server: vsock::Server,
@@ -298,11 +281,9 @@ fn make(
         .map_err(|e| Status::failed_precondition(format!("connecting memory backend: {e}")))?;
         Some(b)
     };
-    let mut machine = match &backend {
-        Some(b) => Machine::boot_linux_onto(plan.config, &plan.boot, b.ram().clone()),
-        None => Machine::boot_linux(plan.config, &plan.boot),
-    }
-    .map_err(errors::status)?;
+    let ram = backend.as_ref().map(|b| b.ram().clone());
+    let mut machine =
+        Machine::boot_linux_with(plan.config, &plan.boot, ram).map_err(errors::status)?;
     machine.set_console(Console(events));
     let cpu_fingerprint = machine.cpu_fingerprint().to_owned();
     let vsock =
@@ -431,37 +412,16 @@ fn run_thread(
     events: mpsc::Sender<Event>,
 ) -> event::Kind {
     let how = loop {
-        if backend.as_ref().is_some_and(MemoryBackend::is_lost) {
-            break ended(How::Failed, "the memory backend went");
-        }
-        if !machine.is_paused() {
-            match machine.run() {
-                Ok(ExitReason::Stopped) => {}
+        let cmd = match Served::next(&mut machine, backend.as_ref(), &cmd_rx) {
+            Served::Command(cmd) => cmd,
+            Served::Disconnected { .. } => break ended(How::Stopped, ""),
+            Served::BackendLost => break ended(How::Failed, "the memory backend went"),
+            Served::Exit(exit) => match exit {
                 Ok(ExitReason::Poweroff) => break ended(How::Poweroff, ""),
                 Ok(ExitReason::Reset) => break ended(How::Reset, ""),
                 Ok(ExitReason::Shutdown) => break ended(How::Shutdown, ""),
                 Ok(other) => break ended(How::Failed, format!("{other:?}")),
                 Err(e) => break ended(How::Failed, e.to_string()),
-            }
-            if backend.as_ref().is_some_and(MemoryBackend::is_lost) {
-                break ended(How::Failed, "the memory backend went");
-            }
-        }
-        let cmd = match machine.is_paused() {
-            true if backend.is_some() => match cmd_rx.recv_timeout(Duration::from_millis(100)) {
-                Ok(cmd) => cmd,
-                Err(std_mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(std_mpsc::RecvTimeoutError::Disconnected) => break ended(How::Stopped, ""),
-            },
-            true => match cmd_rx.recv() {
-                Ok(cmd) => cmd,
-                // The command sender has disconnected.
-                Err(_) => break ended(How::Stopped, ""),
-            },
-            false => match cmd_rx.try_recv() {
-                Ok(cmd) => cmd,
-                Err(std_mpsc::TryRecvError::Empty) => continue,
-                Err(std_mpsc::TryRecvError::Disconnected) => break ended(How::Stopped, ""),
             },
         };
         let Some(kind) = cmd.kind else {
@@ -565,9 +525,7 @@ fn take_snapshot(
             None => Ok(None),
         })
         .map_err(errors::status)?;
-    if let Some(vsock) = machine.vsock() {
-        vsock.reset_connections();
-    }
+    machine.reset_vsock_connections();
     let (memory_tenant, memory_cell, memory_version, memory_ephemeral) = match persisted {
         Some(p) => (p.tenant, p.cell, p.version, p.ephemeral),
         None => (0, 0, 0, false),

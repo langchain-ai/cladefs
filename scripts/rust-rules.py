@@ -21,21 +21,21 @@ why no rule finds its kind.
 
 import os
 import re
-import subprocess
 import sys
-import tempfile
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+from pylib import bazel_graph, mutant_rules
+from pylib.layout import PATCHES, rust_files
+from pylib.repo import ROOT
+
 UNRULED = ROOT / "scripts/rust-rules/unruled"
 
 
 def mutant_patches():
     """Every mutant of the crates, by name."""
-    patterns = ("crates/*/mutants/*.patch", "crates/*/loom-mutants/*.patch")
-    return {patch.stem: patch for pattern in patterns for patch in sorted(ROOT.glob(pattern))}
+    return {patch.stem: patch for pattern in PATCHES for patch in sorted(ROOT.glob(pattern))}
 
 
 @dataclass
@@ -762,30 +762,12 @@ def simulated_crates():
         labels = generated.read_text()
         crates = set(re.findall(r"^@{0,2}//crates/([^:/]+):", labels, re.MULTILINE))
     else:
-        import xml.etree.ElementTree as ET
         # Query only //crates/... and //tools/bazel/... instead of deps(madsim_test) so Bazel
         # does not load 680+ external crate packages on a cold CI server; walk the same transitive
         # rule-input closure in Python.
-        xml = subprocess.check_output([
-            "bazel", "query", "--noimplicit_deps", "--output=xml",
-            "//crates/... + //tools/bazel/...",
-        ], cwd=ROOT)
-        document = ET.fromstring(xml)
-        rules = {
-            rule.attrib["name"]: (
-                rule.attrib["class"],
-                {child.attrib["name"] for child in rule.findall("rule-input")},
-            )
-            for rule in document.findall("rule")
-        }
-        seen, todo = set(), ["//crates/cladefs:madsim_test"]
-        while todo:
-            label = todo.pop()
-            if label in seen:
-                continue
-            seen.add(label)
-            if label in rules:
-                todo.extend(rules[label][1])
+        document = bazel_graph.query(ROOT, "//crates/... + //tools/bazel/...")
+        rules = bazel_graph.rules(document)
+        seen = bazel_graph.closure(rules, "//crates/cladefs:madsim_test")
         crates = set()
         for label in seen:
             entry = rules.get(label)
@@ -858,6 +840,38 @@ def process_wide_static(path, text):
                     f"`{declared.group(1)}` is one for every host the simulation runs: keep "
                     "per-host state on a Host/Daemon instead, or say why it is the process's "
                     "(board 7583, board 10962)")
+
+
+# A child process started by hand: std's `Command`, which hands the child the parent's whole
+# environment and every descriptor it left open across `exec`.
+UNCONFINED_SPAWN = re.compile(r"\bCommand::new\(")
+# The processes a tenant's input reaches beside the daemon's crates (the madsim world's): the
+# gofer and the helpers' host.
+CONFINED_PROCESS_CRATES = {"cladefs_gofer", "unkernel_host"}
+# The servers that run inside a guest, whose children (its `mkfs`) are the guest's.
+GUEST_CRATES = {"cladefs_lisafs_guest", "cladefs_9p_guest", "cladefs_nfs_guest"}
+
+
+def unconfined_spawn(path, text):
+    """A child process started other than through `confine::spawn::Spawn` in the crates the
+    daemon, the gofer and the helpers are built of (board 17799): `Command` alone hands the child
+    the parent's environment (the daemon's bucket and KMS credentials) and every descriptor open
+    across `exec`, and leaves it running when the parent dies, as the daemon's import tools
+    (`mke2fs` reading a tar of a tenant's files) were given its credentials. `confine` itself,
+    command-line binaries, tests and their harnesses aside."""
+    posix = path.as_posix()
+    crate = re.search(r"crates/([^/]+)/src/", posix)
+    if crate is None or crate.group(1) in GUEST_CRATES | {"confine"} or "/tests/" in posix \
+            or "/src/bin/" in posix or posix.endswith(("/tests.rs", "_tests.rs", "/testing.rs")) \
+            or built_only_in(path, TESTS_AND_HARNESSES) \
+            or crate.group(1) not in simulated_crates() | CONFINED_PROCESS_CRATES:
+        return
+    for number, line in outside_tests(text.splitlines(), TESTS_AND_HARNESSES):
+        if UNCONFINED_SPAWN.search(line.split("//", 1)[0]):
+            yield Match(path, number, "unconfined-spawn",
+                        "a child given this process's environment (its credentials) and open "
+                        "descriptors, outliving it: spawn it with confine::spawn::Spawn "
+                        "(board 17799)")
 
 
 UNSEEDED_RAND = re.compile(r"(?<!madsim::)\brand::(?:random|thread_rng|rng)\b|\bSystemTime::now\b")
@@ -939,6 +953,7 @@ RULES = [
     (process_wide_static, []),
     (unseeded_rand, []),
     (madsim_tempfile, []),
+    (unconfined_spawn, []),
     (mixed_orderings, [
         "occurrence-happens-relaxed", "occurrence-listens-relaxed", "answers-release-no-capacity",
         "capacities-read-relaxed",
@@ -956,15 +971,6 @@ RULES = [
 ]
 
 
-def rust_files(path):
-    """The Rust files of `path`, a file or a directory, targets' and vendored code aside."""
-    path = Path(path)
-    if path.is_file():
-        return [path]
-    return sorted(file for file in path.rglob("*.rs")
-                  if not {"target", "vendor", "node_modules"} & set(file.relative_to(path).parts))
-
-
 def check(paths):
     """Every rule's matches in `paths`."""
     return [match for path in paths for file in rust_files(path)
@@ -972,59 +978,26 @@ def check(paths):
             for rule, _ in RULES for match in rule(file, text)]
 
 
-def unruled():
-    """scripts/rust-rules/unruled: each mutant no rule finds, and why."""
-    reasons = {}
-    for line in UNRULED.read_text().splitlines():
-        if line and not line.startswith("#"):
-            name, _, why = line.partition(": ")
-            reasons[name] = why
-    return reasons
-
-
 def with_mutant(rule, patch):
-    """What `rule` matches in a copy of the files `patch` changes, the patch in, or why it can't."""
-    touched = re.findall(r"^\+\+\+ b/(\S+)", patch.read_text(), re.MULTILINE)
-    with tempfile.TemporaryDirectory() as copy:
+    """What rule matches in a copy of the files patch changes, or why it can't."""
+    def prepare(tree, touched):
         for path in touched:
-            (Path(copy) / path).parent.mkdir(parents=True, exist_ok=True)
-            (Path(copy) / path).write_bytes((ROOT / path).read_bytes())
-        applied = subprocess.run(["patch", "-s", "-F0", "-p1", "-d", copy], input=patch.read_text(),
-                                 capture_output=True, text=True)
-        if applied.returncode != 0:
-            return None, f"doesn't apply: {applied.stdout}{applied.stderr}"
-        files = [Path(copy) / path for path in touched if path.endswith(".rs")]
-        return [match for file in files for match in rule(file, file.read_text())], None
+            (tree / path).parent.mkdir(parents=True, exist_ok=True)
+            (tree / path).write_bytes((ROOT / path).read_bytes())
+
+    def matches(rule, tree, touched):
+        files = [tree / path for path in touched if path.endswith(".rs")]
+        return [match for file in files for match in rule(file, file.read_text())]
+
+    return mutant_rules.with_mutant(rule, patch, prepare, matches)
 
 
 def check_mutants():
-    """Each rule's mutants it matches, and each mutant a rule's or unruled: the failures."""
-    failures = []
     patches = mutant_patches()
-    reasons = unruled()
-    ruled = {}
-    for rule, mutants in RULES:
-        for mutant in mutants:
-            ruled[mutant] = rule.__name__
-            if mutant not in patches:
-                failures.append(f"{rule.__name__}: no mutant {mutant}")
-                continue
-            found, why_not = with_mutant(rule, patches[mutant])
-            if why_not:
-                failures.append(f"{rule.__name__}: {mutant} {why_not}")
-            elif not found:
-                failures.append(f"{rule.__name__}: matches nothing with {mutant} in")
-    for mutant in patches:
-        if mutant not in ruled and mutant not in reasons:
-            failures.append(f"{mutant}: no rule names it, nor scripts/rust-rules/unruled")
-    for mutant, why in reasons.items():
-        if mutant in ruled:
-            failures.append(f"{mutant}: named by {ruled[mutant]}, and unruled too")
-        elif mutant not in patches:
-            failures.append(f"scripts/rust-rules/unruled: no mutant {mutant}")
-        elif not why:
-            failures.append(f"scripts/rust-rules/unruled: {mutant} says no why")
-    return failures
+    reasons = mutant_rules.unruled(UNRULED)
+    rules = ((rule.__name__, rule, mutants) for rule, mutants in RULES)
+    return mutant_rules.check_mutants(rules, patches, patches.get, with_mutant, reasons,
+                                      "scripts/rust-rules/unruled")
 
 
 def main():

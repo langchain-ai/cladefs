@@ -10,17 +10,17 @@
 //! directly over RustCrypto's `aes` backend.
 
 use crate::{Salt, Secret};
-#[cfg(not(feature = "crypto"))]
+#[cfg(any(not(feature = "crypto"), test))]
 use aes::Aes256;
-#[cfg(not(feature = "crypto"))]
+#[cfg(any(not(feature = "crypto"), test))]
 use aes::cipher::BlockCipherDecrypt as _;
-#[cfg(not(feature = "crypto"))]
+#[cfg(any(not(feature = "crypto"), test))]
 use aes::cipher::array::ArraySize;
-#[cfg(not(feature = "crypto"))]
+#[cfg(any(not(feature = "crypto"), test))]
 use aes::cipher::inout::InOut;
-#[cfg(not(feature = "crypto"))]
+#[cfg(any(not(feature = "crypto"), test))]
 use aes::cipher::typenum::consts::U16;
-#[cfg(not(feature = "crypto"))]
+#[cfg(any(not(feature = "crypto"), test))]
 use aes::cipher::{
     Array, BlockCipherDecBackend, BlockCipherDecClosure, BlockCipherEncBackend,
     BlockCipherEncClosure, BlockCipherEncrypt as _, BlockSizeUser, KeyInit as _,
@@ -33,12 +33,12 @@ use zeroize::Zeroizing;
 pub const SECTOR: usize = 4096;
 
 /// The bytes of an AES block, which a data unit's length is a multiple of.
-#[cfg(not(feature = "crypto"))]
+#[cfg(any(not(feature = "crypto"), test))]
 const BLOCK: usize = 16;
 
 /// Multiplies `tweak` by the primitive element α in GF(2^128) with polynomial x^128 + x^7 + x^2 + x + 1
 /// (IEEE 1619-2007, Section 5.1).
-#[cfg(not(feature = "crypto"))]
+#[cfg(any(not(feature = "crypto"), test))]
 #[inline]
 fn gf128_mul_alpha(tweak: u128) -> u128 {
     (tweak << 1) ^ (((tweak as i128) >> 127) as u128 & 0x87)
@@ -48,7 +48,7 @@ fn gf128_mul_alpha(tweak: u128) -> u128 {
 ///
 /// Processing `N` (`B::ParBlocksSize`) blocks per round keeps AES-NI / VAES-512 pipelines full
 /// instead of serializing on single-block latency (TASK-512).
-#[cfg(not(feature = "crypto"))]
+#[cfg(any(not(feature = "crypto"), test))]
 fn xts_in_place<N: ArraySize>(
     blocks: &mut [[u8; BLOCK]],
     tweak: &mut u128,
@@ -81,18 +81,18 @@ fn xts_in_place<N: ArraySize>(
     }
 }
 
-#[cfg(not(feature = "crypto"))]
+#[cfg(any(not(feature = "crypto"), test))]
 struct XtsInPlace<'a> {
     tweak: u128,
     blocks: &'a mut [[u8; BLOCK]],
 }
 
-#[cfg(not(feature = "crypto"))]
+#[cfg(any(not(feature = "crypto"), test))]
 impl BlockSizeUser for XtsInPlace<'_> {
     type BlockSize = U16;
 }
 
-#[cfg(not(feature = "crypto"))]
+#[cfg(any(not(feature = "crypto"), test))]
 impl BlockCipherEncClosure for XtsInPlace<'_> {
     fn call<B: BlockCipherEncBackend<BlockSize = Self::BlockSize>>(self, backend: &B) {
         let Self { mut tweak, blocks } = self;
@@ -105,7 +105,7 @@ impl BlockCipherEncClosure for XtsInPlace<'_> {
     }
 }
 
-#[cfg(not(feature = "crypto"))]
+#[cfg(any(not(feature = "crypto"), test))]
 impl BlockCipherDecClosure for XtsInPlace<'_> {
     fn call<B: BlockCipherDecBackend<BlockSize = Self::BlockSize>>(self, backend: &B) {
         let Self { mut tweak, blocks } = self;
@@ -268,5 +268,218 @@ impl Xts {
 impl std::fmt::Debug for Xts {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Xts(..)")
+    }
+}
+
+#[cfg(all(test, feature = "crypto"))]
+mod proptests {
+    use super::*;
+    use crate::{KEY_LEN, SALT_LEN};
+    use proptest::prelude::*;
+
+    /// Pure-Rust AES-256-XTS mirror of the `not(feature = "crypto")` backend so native tests
+    /// differentially verify `aws-lc-sys` against `aes` + `xts_in_place` byte for byte.
+    struct PureXts {
+        data: Aes256,
+        tweak: Aes256,
+    }
+
+    impl PureXts {
+        fn new(data: &Secret, tweak: &Secret) -> Self {
+            Self {
+                data: Aes256::new(data.expose().into()),
+                tweak: Aes256::new(tweak.expose().into()),
+            }
+        }
+
+        fn derive(key: &Secret, salt: &Salt, info: &[u8]) -> Self {
+            let data = crate::pure_crypto::hkdf_sha256(&salt.0, key.expose(), &[info, b"data"]);
+            let tweak = crate::pure_crypto::hkdf_sha256(&salt.0, key.expose(), &[info, b"tweak"]);
+            Self::new(&Secret::from_bytes(&data), &Secret::from_bytes(&tweak))
+        }
+
+        fn sectors(&self, first: u64, sectors: &mut [u8], encrypt: bool) {
+            for (at, sector) in sectors.as_chunks_mut::<SECTOR>().0.iter_mut().enumerate() {
+                let (blocks, _) = sector.as_chunks_mut::<BLOCK>();
+                let mut tweak_bytes = Array((u128::from(first) + at as u128).to_le_bytes());
+                self.tweak.encrypt_block(&mut tweak_bytes);
+                let processor = XtsInPlace { tweak: u128::from_le_bytes(tweak_bytes.0), blocks };
+                match encrypt {
+                    true => self.data.encrypt_with_backend(processor),
+                    false => self.data.decrypt_with_backend(processor),
+                }
+            }
+        }
+    }
+
+    fn edge_sector() -> impl Strategy<Value = u64> {
+        prop_oneof![
+            1 => Just(0u64),
+            1 => Just(1u64),
+            1 => Just(2u64),
+            2 => (u64::MAX - 32)..=u64::MAX,
+            4 => any::<u64>(),
+        ]
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum SectorFill {
+        Zero,
+        Byte(u8),
+        Prng(u64),
+    }
+
+    fn sector_fill() -> impl Strategy<Value = SectorFill> {
+        prop_oneof![
+            1 => Just(SectorFill::Zero),
+            2 => any::<u8>().prop_map(SectorFill::Byte),
+            4 => any::<u64>().prop_map(SectorFill::Prng),
+        ]
+    }
+
+    fn materialize_sectors(fills: &[SectorFill]) -> Vec<u8> {
+        let mut out = vec![0u8; fills.len() * SECTOR];
+        for (idx, &fill) in fills.iter().enumerate() {
+            let dst = &mut out[idx * SECTOR..(idx + 1) * SECTOR];
+            match fill {
+                SectorFill::Zero => {}
+                SectorFill::Byte(b) => dst.fill(b),
+                SectorFill::Prng(seed) => {
+                    let mut state = seed | 1;
+                    for chunk in dst.chunks_exact_mut(8) {
+                        state ^= state << 13;
+                        state ^= state >> 7;
+                        state ^= state << 17;
+                        chunk.copy_from_slice(&state.to_le_bytes());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    proptest! {
+        /// Multi-sector AES-256-XTS roundtrips across edge-weighted sector numbers (including
+        /// `u64::MAX` wrap into 128-bit tweak space), matches the pure-Rust `aes` backend byte for
+        /// byte, and decrypts any individual sector independently.
+        #[test]
+        fn xts_roundtrip_and_differential_equivalence(
+            key in any::<[u8; KEY_LEN]>(),
+            salt in any::<[u8; SALT_LEN]>(),
+            info in proptest::collection::vec(any::<u8>(), 0..=48),
+            first in edge_sector(),
+            fills in proptest::collection::vec(sector_fill(), 1..=16),
+        ) {
+            let secret = Secret::from_bytes(&key);
+            let salt = Salt(salt);
+            let native = Xts::derive(&secret, &salt, &info);
+            let pure = PureXts::derive(&secret, &salt, &info);
+
+            let plain = materialize_sectors(&fills);
+            let mut ct_native = plain.clone();
+            let mut ct_pure = plain.clone();
+            native.encrypt(first, &mut ct_native);
+            pure.sectors(first, &mut ct_pure, true);
+            prop_assert_eq!(&ct_native, &ct_pure);
+
+            let mut dec_native = ct_native.clone();
+            let mut dec_pure = ct_pure.clone();
+            native.decrypt(first, &mut dec_native);
+            pure.sectors(first, &mut dec_pure, false);
+            prop_assert_eq!(&dec_native, &plain);
+            prop_assert_eq!(&dec_pure, &plain);
+
+            // Single-sector random-access decryption matches the multi-sector run.
+            for idx in 0..fills.len() {
+                if let Some(sector_no) = first.checked_add(idx as u64) {
+                    let mut one = ct_native[idx * SECTOR..(idx + 1) * SECTOR].to_vec();
+                    native.decrypt(sector_no, &mut one);
+                    prop_assert_eq!(&one[..], &plain[idx * SECTOR..(idx + 1) * SECTOR]);
+                }
+            }
+        }
+
+        /// Sector-tweak independence: identical plaintext encrypted at two distinct sector
+        /// numbers, or in two consecutive sectors of one call, produces distinct ciphertext.
+        #[test]
+        fn xts_sector_tweak_independence(
+            key in any::<[u8; KEY_LEN]>(),
+            salt in any::<[u8; SALT_LEN]>(),
+            fill in sector_fill(),
+            s1 in edge_sector(),
+            raw_s2 in edge_sector(),
+        ) {
+            let s2 = if raw_s2 == s1 { s1.wrapping_add(1) } else { raw_s2 };
+            let xts = Xts::derive(&Secret::from_bytes(&key), &Salt(salt), b"tweak-indep");
+            let plain = materialize_sectors(&[fill]);
+            let mut ct1 = plain.clone();
+            let mut ct2 = plain.clone();
+            xts.encrypt(s1, &mut ct1);
+            xts.encrypt(s2, &mut ct2);
+            prop_assert_ne!(&ct1, &ct2);
+
+            let mut two = materialize_sectors(&[fill, fill]);
+            xts.encrypt(s1, &mut two);
+            prop_assert_ne!(&two[..SECTOR], &two[SECTOR..]);
+        }
+
+        /// Flipping any single bit in ciphertext, data key, tweak key, or sector tweak changes
+        /// the decrypted plaintext; a ciphertext bit flip affects only its own sector.
+        #[test]
+        fn xts_bit_flip_sensitivity(
+            data_key in any::<[u8; KEY_LEN]>(),
+            mut tweak_key in any::<[u8; KEY_LEN]>(),
+            first in edge_sector(),
+            fills in proptest::collection::vec(sector_fill(), 1..=4),
+            ct_byte in any::<proptest::sample::Index>(),
+            bit in 0u8..8,
+            key_byte in 0usize..KEY_LEN,
+            flip_tweak_key in any::<bool>(),
+            tweak_delta in 1u64..=u64::MAX,
+        ) {
+            if data_key == tweak_key {
+                tweak_key[0] ^= 1;
+            }
+            let xts = Xts::new(&Secret::from_bytes(&data_key), &Secret::from_bytes(&tweak_key));
+            let plain = materialize_sectors(&fills);
+            let mut ct = plain.clone();
+            xts.encrypt(first, &mut ct);
+
+            // 1. Ciphertext bit flip changes its sector's plaintext and leaves other sectors intact.
+            let pos = ct_byte.index(ct.len());
+            let mut tampered_ct = ct.clone();
+            tampered_ct[pos] ^= 1u8 << bit;
+            xts.decrypt(first, &mut tampered_ct);
+            let flipped_sector = pos / SECTOR;
+            let sector_range = flipped_sector * SECTOR..(flipped_sector + 1) * SECTOR;
+            prop_assert_ne!(&tampered_ct[sector_range.clone()], &plain[sector_range]);
+            for idx in 0..fills.len() {
+                if idx != flipped_sector {
+                    let r = idx * SECTOR..(idx + 1) * SECTOR;
+                    prop_assert_eq!(&tampered_ct[r.clone()], &plain[r]);
+                }
+            }
+
+            // 2. Key bit flip (data or tweak half) changes decrypted plaintext.
+            let mut alt_data = data_key;
+            let mut alt_tweak = tweak_key;
+            if flip_tweak_key {
+                alt_tweak[key_byte] ^= 1u8 << bit;
+            } else {
+                alt_data[key_byte] ^= 1u8 << bit;
+            }
+            if alt_data != alt_tweak {
+                let wrong_key = Xts::new(&Secret::from_bytes(&alt_data), &Secret::from_bytes(&alt_tweak));
+                let mut dec = ct.clone();
+                wrong_key.decrypt(first, &mut dec);
+                prop_assert_ne!(&dec, &plain);
+            }
+
+            // 3. Different sector tweak changes decrypted plaintext (`tweak_delta >= 1`).
+            let other_first = first.wrapping_add(tweak_delta);
+            let mut dec = ct;
+            xts.decrypt(other_first, &mut dec);
+            prop_assert_ne!(&dec, &plain);
+        }
     }
 }

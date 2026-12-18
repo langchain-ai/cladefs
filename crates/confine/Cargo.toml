@@ -1,0 +1,14 @@
+# cladefs's own: how a host process that parses a tenant's input confines itself, and how one
+# spawns another confined to what it is handed (board 17799).
+[package]
+name = "confine"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+libc.workspace = true
+
+[lints]
+workspace = true

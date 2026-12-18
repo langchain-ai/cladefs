@@ -50,7 +50,8 @@ pub use sim::{
 #[cfg(madsim)]
 pub use sim::{
     FileExt, MetadataExt, OpCounts, OpenOptionsExt, Volume, attach_volume, clear_thread_state,
-    copy_disk, detach_crashed_volume, faults, lose, op_counts, sim_uuid_v7_source, walk_disk,
+    copy_disk, detach_crashed_volume, faults, lose, losses, op_counts, sim_uuid_v7_source,
+    walk_disk,
 };
 
 mod flock;
@@ -58,6 +59,24 @@ pub use flock::Flock;
 
 use std::io;
 use std::path::Path;
+
+/// Transient resource failures reported by the host. Only callers retaining dirty data
+/// across a failed write-back can also retry EIO.
+pub fn transient_errno(err: &io::Error, retry_eio: bool) -> bool {
+    (retry_eio && err.raw_os_error() == Some(libc::EIO))
+        || matches!(
+            err.raw_os_error(),
+            Some(
+                libc::ENOSPC
+                    | libc::EDQUOT
+                    | libc::EMFILE
+                    | libc::ENFILE
+                    | libc::ENOMEM
+                    | libc::ENOBUFS
+                    | libc::EAGAIN
+            )
+        )
+}
 
 /// Whether something is at `path`, as `std::fs::exists` says of the host's file system: `false`
 /// only for nothing there (`NotFound`), and a `stat` that fails otherwise (`EIO`, `EACCES`,

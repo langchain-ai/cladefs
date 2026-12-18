@@ -118,6 +118,14 @@ ensure_tlx() {
 
 tlx=$(ensure_tlx)
 
+# One search at a time per test, including the whole/part coverage checks.
+# Spill under pressure rather than stopping when the fingerprint table fills.
+maxmem=$(python3 "$root/scripts/tla-budget.py")
+echo "TLX search budget: $maxmem MiB per process, automatic disk spill"
+check_model() {
+    "$tlx" check -maxmem "$maxmem" -spill auto -workers auto -noGenerateSpecTE "$@"
+}
+
 # Every model's configuration, as specs/SPEC/[mutations/]NAME.cfg.
 configs=()
 for cfg in "$specs"/*/*.cfg "$specs"/*/mutations/*.cfg; do
@@ -212,7 +220,7 @@ reached() {
         hosts=$(sed -n 's/^    Hosts = {\(.*\)}$/\1/p' "$cfg" | tr -d ' ')
         [[ -n $hosts ]] || { echo "$cfg's symmetry is of no Hosts" >&2; exit 2; }
     fi
-    "$tlx" check -tlc -workers auto -noGenerateSpecTE \
+    check_model -tlc \
         -metadir "$work/$name.states" -dump "$work/$name" -config "$cfg" "$3" \
         > "$work/$name.log" 2>&1 ||
         { echo "tlx failed on $name:"; sed -n '/^Error:/,$p' "$work/$name.log"; return 1; }
@@ -327,7 +335,7 @@ for (( r = 0; r < ${#run_cfg[@]}; r++ )); do
     start=$SECONDS
     # tlx exits nonzero when it finds a violation, whose trace it prints rather than writing it
     # beside the spec (-noGenerateSpecTE).
-    "$tlx" check -workers auto -noGenerateSpecTE \
+    check_model \
         -metadir "$work/${key//\//-}.states" -config "$cfg" "${tla[0]}" > "$log" 2>&1 &&
         found=0 || found=$?
     took=$((SECONDS - start))

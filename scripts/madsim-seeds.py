@@ -37,7 +37,8 @@ import subprocess
 import sys
 import threading
 
-ROOT = Path(__file__).resolve().parent.parent
+from pylib.repo import ROOT
+
 REGRESSIONS = ROOT / "crates" / "cladefs" / "tests" / "madsim-seeds"
 KNOWN = ROOT / "crates" / "cladefs" / "tests" / "madsim-known"
 

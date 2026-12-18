@@ -50,10 +50,17 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 pub use cladefs_core::{CellId, CellVersion, Errno, Error, Result};
+#[cfg(unix)]
+pub use cladefs_wire::memory_backend::{PersistedMemory, PersistedMemoryError};
 pub use cladefs_wire::{CellClient, DaemonConnection};
 pub use cladefsd::control::unix_channel;
 pub use cladefsd::embedded::{EmbeddedCell, Kind};
-pub use cladefsd::external::{ExternalDaemon, ExternalHealthWatch, ExternalVmSocketGuard};
+pub use cladefsd::external::{
+    ControlError, ExternalDaemon, ExternalHealthWatch, ExternalVmSocketGuard,
+};
+/// Raises the process's limit of open files to the most it may, as [`Daemon::boot`] does: for a
+/// process serving VMs beside an external daemon, whose relays and sockets take descriptors too.
+pub use cladefsd::raise_open_files_limit;
 /// The gRPC health service crate, for embedders and external-daemon clients serving health.
 pub use cladefsd::tonic_health;
 pub use cladefsd::{ServedMemory, VmCellGrant, VmSocketGuard};
@@ -130,7 +137,6 @@ impl Config {
             dirty_budget: None,
             placement: Default::default(),
             durable: false,
-            wal_dir: None,
         });
         Self::from_config(config)
     }

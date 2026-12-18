@@ -30,7 +30,7 @@ use object_store::memory::InMemory;
 use rand::rngs::StdRng;
 use rand::{RngExt as _, SeedableRng as _};
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
@@ -232,6 +232,10 @@ impl bucket_cell::Bucket for Cut {
         self.bucket.pause(failures)
     }
 
+    fn stopping(&self) -> impl Future<Output = ()> + Send {
+        self.bucket.stopping()
+    }
+
     fn ratchet(&self) -> &bucket_cell::gates::Ratchet {
         self.bucket.ratchet()
     }
@@ -403,7 +407,7 @@ async fn crashed(
     let seen_checkpoint = Arc::new(std::sync::Mutex::new(None::<(u64, u64)>));
     let bucket_for_ack = host.bucket();
     let (durable, _) = {
-        let acknowledge = |epoch, burst_segments: std::ops::RangeInclusive<u64>| {
+        let acknowledge = |epoch, burst_segments: BTreeSet<u64>| {
             let uploaded = uploader.uploaded(epoch);
             let uploader = Arc::clone(&uploader);
             let waiter = waiter.clone();
@@ -422,7 +426,7 @@ async fn crashed(
                 // Check unconditionally that this scheduled burst itself spanned at least
                 // `CHECKPOINT_EVERY` segments before inspecting `head.checkpoint`, so an earlier
                 // unrelated burst's checkpoint cannot mask an undersized burst (review 364 #2145).
-                let burst_count = burst_segments.end().saturating_sub(*burst_segments.start()) + 1;
+                let burst_count = burst_segments.len() as u64;
                 assert!(
                     burst_count >= CHECKPOINT_EVERY,
                     "round {round}: scheduled burst spanned only {burst_count} segments \

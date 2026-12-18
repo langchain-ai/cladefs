@@ -236,9 +236,9 @@ Both `cladefsd` and any host process loading `libsqlite_cladefs_ext.so` need rea
 
 ## Running under systemd
 
-`cladefsd` expects a supervisor: a panic under a lock shared beyond one cell aborts the daemon, and
-its VMs' cells open anew once it restarts. [`docs/examples/cladefsd.service`](examples/cladefsd.service)
-is the reference unit. What it configures and why:
+`cladefsd` expects a supervisor because a panic under a lock shared beyond one cell aborts the
+daemon. When systemd restarts `cladefsd`, the VM manager must start new VMs to reopen their
+cells. The [reference unit](examples/cladefsd.service) configures the following settings.
 
 - **`Restart=always`, `RestartSec=2`:** a restart (crash or clean exit) disconnects every VM on the
   host, causing them to exit 158 (`CladefsdLost`) or 160 (`MemoryBackendLost`).
@@ -308,8 +308,15 @@ Omit `[memory].bytes` in `cladefs.toml` to run the unified memory governor:
 
 ### Fixed mode and runtime tenant controls
 
-Setting `[memory].bytes` fixes the extent cache size ungoverned (useful for tests or dedicated
-sizing). In either mode:
+Setting `[memory].bytes` fixes the daemon's caches' memory (useful for tests or dedicated sizing):
+the governor holds the extent cache, the cells' page cache and every other cache it trims within
+it, as within an allowance that never changes, and its tenants' bytes in flight within a quarter of
+it (a 64 MiB payload at least). Past it, a page-in fails (`ENOMEM`) once nothing can be evicted, as
+past a control API limit: a fixed budget never grows, so nothing would come to wait for. The bounds
+of its work that a governed daemon takes from the host's memory are scaled to it
+(`cladefsd::governor::FixedBudget`, board 17698): its uploads to `[bucket].upload_memory`, by
+default `[memory].bytes` itself (64 MiB at least, 512 MiB at most), and its cells' dirty pages to a
+fifth of it (8 MiB at least). In either mode:
 
 - `SetMemoryLimit` / `SetMemoryWeight` bound and weight each tenant's arena and the total cache at
   runtime. Past a tenant's limit, the daemon evicts that tenant's least-recently-used clean pages;
@@ -318,8 +325,9 @@ sizing). In either mode:
 - `ShrinkMemory` evicts pages down to a target immediately.
 - Under cgroup v2, arena `memfd`s are shmem charged to the cgroup of the process that first faults
   each page — `cladefsd`. Give `cladefsd` its own cgroup whose `memory.max` accommodates the extent
-  cache plus its heap (`[bucket].upload_memory`, default 512 MiB, plus open-cell metadata and
-  connection buffers), and limit individual tenants through the control API rather than cgroups.
+  cache plus its heap (`cladefsd_process_anon_budget_bytes`: its uploads' memory, framings,
+  fetches, open-cell metadata and connection buffers), and limit individual tenants through the
+  control API rather than cgroups.
 
 ## The host's disk and JBOD pool
 
@@ -471,13 +479,12 @@ moving a snapshot, pause and capture the VM, then sync each persistent cell as d
 
 Declare a managed directory durable only if its contents survive host loss and can be
 reattached. Set `durable = true` on each such `[[disks]]` entry **before upgrading**
-hosts that already have WAL cells. An explicit legacy `wal_dir` also declares that disk
-durable, and a shared `[wal].dir` declares all disks on that volume durable. A directory
-without any of these settings accepts only Ordered cells, even if it contains an old
-`volume.sb`. WAL cells on it cannot reopen until the configuration is corrected. A disk with a
-legacy `wal/wal.sb`, durable or not, serves only once the ring passes the upgrade check
-described below. A disk that isn't durable still accepts only Ordered cells afterwards. Never
-remove the old ring to bypass that check.
+hosts that already have WAL cells, or set `[disk].shared_volume_dir` to share one durable
+volume across all managed disks on that filesystem. A directory without either setting accepts
+only Ordered cells, even if it contains an old `volume.sb`. WAL cells on it cannot reopen until
+the configuration is corrected. A disk with a legacy `wal/wal.sb`, durable or not, serves only
+once the ring passes the upgrade check described below. A disk that isn't durable still accepts
+only Ordered cells afterwards. Never remove the old ring to bypass that check.
 
 The caller still chooses the cell's level. New WAL cells and forks require a writable
 durable disk with spare space. Without a durable volume the daemon returns `ENOTSUP`.
@@ -506,16 +513,17 @@ headroom = "16GiB"                # free-space headroom reserved by the disk gov
 
 [disk]
 part_cache_dirs = ["/mnt/nvme0/part-cache"] # optional local NVMe part-cache off the durable EBS/PVC
-
-[wal]
 # detach_idle_secs = 2            # optional idle detach grace window (unset: keep head.wal attached while open and writable)
 ```
 
-- **Retired ring controls:** `wal.segment_bytes`, `wal.preallocate_segments`, `wal.max_bytes`, and
-  `wal.reserve_bytes` were retired with the POSIX WAL ring and are explicitly rejected at config
-  validation time; govern durable volume space via `[[disks]].cap` and `[[disks]].headroom`.
-  Separate `[wal].dir` or `[[disks]].wal_dir` mounts outside `[[disks]].path` are also rejected at
-  startup because durable payloads live directly in each disk's `cells/` directory.
+- **Removed legacy `[wal]` config:** the `[wal]` section (`dir`, `loss_key_file`,
+  `detach_idle_secs`, and the retired POSIX WAL ring controls `segment_bytes`,
+  `preallocate_segments`, `max_bytes`, `reserve_bytes`) and `[[disks]].wal_dir` were removed and
+  fail immediately at startup; govern durable volume space via `[[disks]].cap` and
+  `[[disks]].headroom`, and configure shared durable roots or idle detach under `[disk]`
+  (`shared_volume_dir`, `detach_idle_secs`). Separate `[disk].shared_volume_dir` mounts outside
+  `[[disks]].path` are rejected at startup because durable payloads live directly in each disk's
+  `cells/` directory.
 - **Persistent identity (`wal_id`) & legacy upgrade:** on first boot, `cladefsd` writes a
   persistent RFC 9562 UUIDv7 into `<disk>/volume.sb` and holds an exclusive `flock` on
   `<disk>/volume.lock` (plus `<disk>/wal/wal.lock` whenever a legacy `wal.sb` is present so older
@@ -561,24 +569,21 @@ part_cache_dirs = ["/mnt/nvme0/part-cache"] # optional local NVMe part-cache off
 **Irreversible across all tenants.** Fence the old instance and prevent its volume,
 snapshots and clones from ever being mounted by a writer again. Confirm the UUID against
 the volume inventory. A declaration cannot stop a running writer. Upgrade every host
-before declaring loss. Older builds ignore declarations and must stay fenced.
-
-Provision a dedicated random 32-byte binary key per cluster. Set `[wal].loss_key_file`
-to its protected path on every daemon and on the operator machine. Keep this key for
-the lifetime of the declarations. Never reuse a KMS key. Restrict writes and deletes
-under `lost-wal-volumes/` to the recovery operator and exclude it from lifecycle expiry.
+before declaring loss: older builds either ignore declarations or cannot decode v2 JSON
+declarations and must stay fenced. Restrict writes and deletes under `lost-wal-volumes/`
+to the recovery operator via bucket IAM and exclude it from lifecycle expiry.
 
 ```sh
-cladefsctl --config /etc/cladefs.toml declare-wal-lost "$ROOT_BUCKET_URL" "$WAL_UUID" "PVC destroyed"
+cladefsctl declare-wal-lost "$ROOT_BUCKET_URL" "$WAL_UUID" "PVC destroyed"
 ```
 
-The command creates one authenticated object at `lost-wal-volumes/<uuid>` in the
+The command creates one immutable JSON object at `lost-wal-volumes/<uuid>` in the
 formatted root bucket. Its first timestamp and optional reason (up to 512 bytes)
 survive retries. No cell scan is needed. A host refuses to start with a declared-lost
 WAL volume. When another host takes an affected cell, the daemon warns, clears
 the matching attachment in the conditional head write and recovers the uploaded
 state. All later local-only commits may be lost. Placement tokens, storage gates
-and WAL eligibility still apply. An unreadable or unauthenticated declaration
+and WAL eligibility still apply. An unreadable or malformed declaration
 never authorizes takeover. This does not change the storage ratchet.
 
 - **Disaster recovery (`--force-drop-wal`):** if a durable volume is permanently destroyed before
@@ -676,7 +681,7 @@ only), `allowed_gcp_projects`, `allowed_aws_accounts`, and `allow_local` (defaul
 
 ## Peer networking and sites
 
-Hosts sharing a bucket can serve cached parts to one another (`GetPart`), run CAS peer RPCs, and
+Hosts sharing a bucket can serve cached parts to one another (`GetPart`) and
 live-migrate ephemeral cells over `[peers]`:
 
 - **`[peers].address`:** this host's `HOST:PORT` bind/advertised address. Omit on standalone hosts
@@ -1098,14 +1103,6 @@ intra-build wire is unfrozen and mismatches fail with `EPROTONOSUPPORT`):
   refreshed every ~3m20s, deleted on close). If refresh cannot be confirmed within the 9-minute
   safety deadline or the pin is reaped, the daemon halts that open (`ESTALE`); close and reopen.
 
-### 5. Content-addressed blob store and action cache (`[cas]`)
-
-When `[cas].enabled = true`, `cladefsd` serves `cladefs.cas.v1` under its own bucket prefix
-(`[cas].prefix`, default `"_cas/"`, disjoint from cells, keys, and GC), governed by `[cas].disk`,
-`disk_bytes` (default 16 GiB), `memory_bytes` (default 256 MiB), `pack_bytes` (default 16 MiB),
-`flush_ms` (default 2000 ms), `large_blob_bytes` (default 2 MiB), `push_below_bytes` (default
-64 KiB), `index_entries` (default 1,048,576), and `manifest_secs` (default 30 s).
-
 ## Limits and sizing
 
 - **Forks of a live cell:** forking a cell without a `version` commits on that cell, so only its
@@ -1114,7 +1111,22 @@ When `[cas].enabled = true`, `cladefsd` serves `cladefs.cas.v1` under its own bu
   until reclaimed, including clean private pages retained across flushes.
   Size each VM's cgroup for guest RAM + private pages together, leave `memory.swap.max` non-zero
   (e.g. `max`) so `cladefsd`'s memory governor can proactively swap cold anonymous RAM into zram
-  under pressure, and enable Firecracker's virtio-balloon `free_page_reporting`.
+  under pressure.
+- **Free page reporting: not always on.** With Firecracker's virtio-balloon
+  `free_page_reporting`, the guest reports the memory it frees about 2 s later and Firecracker
+  discards it, so the guest's next touch of each page faults on the host (about 22 µs, against
+  about 2 µs for a fault the guest takes alone). A guest that frees and reuses memory, such as
+  one running builds, pays that on every reuse: one deployment measured 38–40 s, against 4–7 s
+  with reporting off, to touch 6 GiB on a 16 GiB guest. It is untested in cladefs (no
+  measurement in `profiles/`, board 18689), and a DAX guest keeps file data out of its page cache,
+  so what it could give back is mostly memory its workload allocates and frees. Leave reporting
+  off, or keep it paused while the VM works: cladefs's guest kernel (its patch 0021) pauses it
+  when booted with `page_reporting.page_reporting_order=11`, and writing `9` to
+  `/sys/module/page_reporting/parameters/page_reporting_order` in the guest when the VM goes
+  idle reports its free 2 MiB blocks at once (`11` again before work resumes). A kernel without
+  the patch refuses `11` and keeps reporting on. machined's `balloon` still turns reporting on
+  for good. Never use `free_page_hinting`: a hinting round can lose a guest's write (Firecracker's
+  `docs/ballooning.md`).
 - **Linux disk windows.** The memory backend uses `[memory].disk_private_bytes` for reclaim.
   The extent device's `dax_private_max_bytes` field does not set this target.
 - **Apple Silicon disk windows.** libmachine uses the extent device's own `dax_window_size`
@@ -1186,7 +1198,7 @@ Key metric families present from boot:
 | Family | What |
 |---|---|
 | `cladefsd_grpc_server_calls_total`, `_errors_total`, `_duration_seconds` | Control (`cladefs.cladefsd.v1.Cladefsd`) and peer (`cladefs.peer.v1.Peer`) gRPC calls, errors (including drain `UNAVAILABLE`), and full-lifecycle durations by `service` and `method`. |
-| `cladefsd_grpc_client_calls_total`, `_errors_total`, `_duration_seconds` | Outbound peer gRPC calls (parts, migrations, CAS). |
+| `cladefsd_grpc_client_calls_total`, `_errors_total`, `_duration_seconds` | Outbound peer gRPC calls (parts, migrations). |
 | `cladefsd_bucket_rewritable_wait_seconds` | Time spent waiting for per-object rewrite spacing (e.g. GCS's ~1/s per-object limit or `CLADEFS_BUCKET_REWRITE_EVERY`), labelled by `service` and `method` (`none` for background tasks). |
 | `cladefsd_migrations{state}`, `cladefsd_migrations_total{outcome}`, `cladefsd_migration_rounds_total`, `cladefsd_migration_sent_bytes_total`, `cladefsd_migration_taken_bytes_total`, `cladefsd_migrations_taken_given_up_total` | In-flight ephemeral migrations (`preparing`, `moving`, `taking`), outcomes (`prepared`, `aborted`, `accepted`, `refused`, `given_up`), rounds, bytes transferred, and timed-out/aborted incoming migrations (`[peers].migration_idle_secs`). |
 | `cladefsd_page_cache_bytes`, `_dirty_bytes`, `_writeback_bytes`, `_stuck_bytes`, `_limit_bytes`, `_dirty_limit_bytes`, `_flush_stalls_total`, `_flush_stalled_seconds_total`, `_flusher_died` | Cell page cache residency, dirty/writeback/stuck bytes, limits, writer stalls, and flusher health. |
@@ -1316,9 +1328,13 @@ cut. Detailed recovery reads more checkpoint data than a normal dry run.
 
 ### Why a drain
 
-`cladefsd` owns its VMs' shared physical memory, open cells, and connections, and hands none of it
-across processes. When `cladefsd` exits, every connected VM exits with `158` (`CladefsdLost`) or
-`160` (`MemoryBackendLost`). Always empty a host before stopping its daemon.
+**Each VM must stay connected to the same `cladefsd` process it started with.** That process
+owns the VM's shared memory, open cells and connections. The VM cannot reconnect after a
+restart, even if the new process uses the same binary and socket path.
+
+Migrate or stop every VM before restarting or upgrading `cladefsd`. If the daemon exits
+unexpectedly, connected Firecracker processes exit with `158` (`CladefsdLost`) or `160`
+(`MemoryBackendLost`). Start new VM processes from their cells or snapshots after recovery.
 
 ### Frozen formats and storage-version ratchets
 
@@ -1380,7 +1396,7 @@ Every persistent on-disk and bucket format family is **frozen** under `formats/<
 
 | Format | Versions (this build) | Compatibility & refusal behavior |
 |---|---|---|
-| VM process ↔ daemon wire (`cladefs_wire::VERSION`) | `41` (unfrozen, exact) | Must match: `cladefsd`, Firecracker, and `libsqlite_cladefs_ext.so` upgrade together. Mismatch refuses `OPEN` (`EPROTONOSUPPORT`). |
+| VM process ↔ daemon wire (`cladefs_wire::VERSION`) | `42` (unfrozen, exact) | Upgrade `cladefsd`, Firecracker, and `libsqlite_cladefs_ext.so` together. A version mismatch fails `OPEN` with `EPROTONOSUPPORT`. |
 | Virtio device protocol (`VIRTIO_EXTENT_VERSION`) | `10` (unfrozen, exact) | Guest `virtio_extent` driver and Firecracker must match, and restored snapshots must match the VMM's protocol version. |
 | Bucket layout (`bucket_cell::layout::FORMAT`) | Frozen `31..=41` | Reads 31–41; writes version gated by `storage` ratchet (`35`–`41`). Refuses `< 31` or `> 41` with `ENOTSUP`. |
 | Format gates (`formats::gates::FORMAT`) | Frozen `1..=2` | Bucket `formats` object: v1 held the gates before `metadata.json`; v2 marks a bucket moved to it, refused by builds before the move. |
@@ -1408,6 +1424,15 @@ matching `insecure_disable_mtls` on all hosts):
 - Ephemeral live migration checks format compatibility automatically; if a migration is refused due
   to an incompatible format, either migrate ephemeral cells to a host of the same build or
   promote/stop them before draining.
+- **Removed `[cas]` configuration and leftover `_cas/` objects:** the daemon's content-addressed
+  blob store and action cache (`cladefs.cas.v1`) has been removed. Because `cladefsd` rejects
+  unknown configuration sections at startup, remove any `[cas]` section from host TOML configs
+  before upgrading (otherwise `cladefsd` fails at boot with `unknown field \`cas\``). Existing
+  objects written under `_cas/` (or a custom configured prefix) are left untouched by `cladefsd`
+  and `cladefs-gc` (the collector only visits `tenants/` and ephemeral host prefixes). To reclaim
+  bucket storage once no host uses that prefix, delete it directly with your object-storage CLI or
+  a bucket lifecycle expiration rule (e.g. `aws s3 rm --recursive s3://<bucket>/_cas/`,
+  `gcloud storage rm --recursive gs://<bucket>/_cas/`, or `rclone purge`).
 
 ### Step-by-step host upgrade
 
@@ -1420,7 +1445,7 @@ matching `insecure_disable_mtls` on all hosts):
    - VM sockets, control API (`UNAVAILABLE`), mounted disks, remote exports (`Serve9p`/`ServeNfs`),
      and FUSE disk files stop accepting new work and flush/close;
    - any remaining VM connections are closed (VMs exit 158/160), in-flight requests and control
-     calls finish, open fork versions close, and CAS flushes.
+     calls finish, and open fork versions close.
    - under the default `[daemon].drain_mode = "bucket"` (ephemeral local NVMe hosts), every cell's
      uploader finishes uploading local commits to object storage, checkpoints if due, clears
      `Record::wal = None`, and stops.

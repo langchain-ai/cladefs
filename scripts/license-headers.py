@@ -5,15 +5,13 @@
 """Checks that each of the repo's source files carries the license header its origin needs.
 
 - Code copied or adapted from Fuchsia keeps The Fuchsia Authors' copyright: a file that has it, or
-  that cites a Fuchsia source in its leading comment, as scripts/upstream-changes.py finds them.
+  that cites a Fuchsia source in its leading comment, as matched by pylib.upstream.CITATION.
 - cladefs's own code, and its adaptations, carry The cladefs Authors' copyright.
 - Either is under the license of the nearest LICENSE file above it: BSD-3-Clause at the root, as
   Fuchsia is, or MIT under a crate's own LICENSE that says so. The header says which, in Fuchsia's
   words.
 - guest/linux, built into the guest's Linux kernel, is GPL-2.0 OR BSD-3-Clause, and its patches to
-  the kernel GPL-2.0, as the kernel is: an SPDX line, then cladefs's copyright. So is guest/sim, which
-  links with the kernel's sources to run guest/linux's, and crates/fxfs-sim-diff's shim of
-  guest/sim's kernel, which builds guest/sim's model of Fxfs.
+  the kernel GPL-2.0, as the kernel is: an SPDX line, then cladefs's copyright.
 - The parts of Rust's std imported into the guest's std (scripts/import-guest-std.py) keep Rust's
   copyright and its MIT OR Apache-2.0 license.
 - libkrun's test framework, which the guest tests' harness (guest/tests) came from, keeps
@@ -40,17 +38,13 @@ Usage: scripts/license-headers.py [--fix]
 """
 
 import argparse
-import importlib.util
 import re
 import subprocess
 import sys
-from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
-
-spec = importlib.util.spec_from_file_location("upstream", ROOT / "scripts" / "upstream-changes.py")
-upstream = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(upstream)
+from pylib import upstream
+from pylib.layout import MUTANT
+from pylib.repo import ROOT, git_at
 
 FUCHSIA = re.compile(r"Copyright \d{4} The Fuchsia Authors")
 CLADEFS = re.compile(r"Copyright \d{4} The cladefs Authors")
@@ -66,9 +60,7 @@ YEAR = re.compile(r"Copyright (\d{4}) The Fuchsia Authors")
 # The files with headers: code, and the guest kernel's build files.
 SUFFIXES = (".rs", ".go", ".c", ".h", ".sh", ".py", ".patch")
 BUILD_FILES = ("Makefile", "Kconfig")
-# Hand mutants' patches: changes to files whose headers cover them, their leading comments their
-# fields (the module's docs).
-MUTANT = re.compile(r"(^|/)(loom-)?mutants/[^/]+\.patch$")
+
 # Crates vendored as their upstream published them, under their own licenses.
 VENDORED = "vendor/"
 # Under the kernel's license as well as cladefs's: guest/linux's, gpl/patches's Linux kernel
@@ -85,9 +77,7 @@ DUAL = (
 
 
 def git(*args, cwd=ROOT):
-    return subprocess.run(
-        ["git", "-C", str(cwd), *args], check=True, capture_output=True, text=True
-    ).stdout
+    return git_at(cwd, *args).stdout
 
 
 def files():

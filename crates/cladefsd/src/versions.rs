@@ -679,6 +679,15 @@ impl Drop for Reference {
     }
 }
 
+impl Daemon {
+    /// The incarnation its version readers' references name, once it read a version: what an
+    /// operator decommissions of a host lost for good with its disk (`DecommissionHost`), which no
+    /// start of the host can retire any more, its journal gone with the disk ([`Readers`]).
+    pub fn reader_incarnation(&self) -> Option<u64> {
+        self.versions.incarnation()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -731,7 +740,9 @@ mod tests {
         // That a try lost its answer, so that the test cannot pass on two tries that never failed.
         let lost = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counted = lost.clone();
-        let count = move || drop(counted.fetch_add(1, Ordering::SeqCst));
+        let count = move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        };
         fail::cfg_callback("versions::answer_lost_seen", count).unwrap();
         daemon.block_on(async {
             let bucket = daemon_bucket_on(daemon).unwrap();

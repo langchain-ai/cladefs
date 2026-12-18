@@ -1,0 +1,91 @@
+{
+  "schema_version": 2,
+  "id": "2026-12-17-ci-soak-36g",
+  "recorded_at": "2026-12-17T08:21:20Z",
+  "kind": "e2e",
+  "title": "CI soak with dedicated tmpfs",
+  "tags": [
+    "ci",
+    "soak"
+  ],
+  "source": {
+    "commit": "8a574d8a4aa9cc9f47d48eabed222f60217afc39",
+    "branch": "t3/ci-soak-capacity-cost",
+    "dirty": false,
+    "board_task": 18787,
+    "baseline_id": "2026-12-16-ci-soak-56g"
+  },
+  "environment": {
+    "host": "vultr-ord-b92f",
+    "arch": "x86_64",
+    "os": "Linux",
+    "kernel": "Hotbed guest (version unrecorded)",
+    "cpu_model": "unrecorded",
+    "cpus": 48,
+    "filesystem": "tmpfs",
+    "isolated_bench": false,
+    "build_config": "bazel --config=sim"
+  },
+  "command": "hotbed run --runtime vm --vm-mem 36G --mem 36G --wait 60m -- bash -c 'set -eo pipefail\nexport TMPDIR=$(mktemp -d /tmp/soak.XXXXXXXX)\nsudo mount -t tmpfs -o size=26G,mode=0700,uid=$(id -u) tmpfs \"$TMPDIR\"\ntrap '\"'\"'sudo umount \"$TMPDIR\"; rmdir \"$TMPDIR\"'\"'\"' EXIT\ndf -hT \"$TMPDIR\"\nexport CLADEFS_SOAK_SECS=300\nsource scripts/lib/bazel-test.sh\n(\nwhile true; do\n  awk '\"'\"'/^MemTotal:/{t=$2}/^MemAvailable:/{a=$2}/^AnonPages:/{print t,a,$2}'\"'\"' /proc/meminfo | tr '\"'\"'\\n'\"'\"' '\"'\"' '\"'\"'\n  df -k --output=used \"$TMPDIR\"|tail -1\n  sleep 0.5\ndone\n) >/tmp/soak.samples &\npid=$!\ntrap '\"'\"'kill \"$pid\"; sudo umount \"$TMPDIR\"; rmdir \"$TMPDIR\"'\"'\"' EXIT\nbazel_run_filtered_tests --config=sim --ignored-only --nocapture '\"'\"'^tests::soak::a_degraded_bucket_costs_the_daemon_nothing_it_does_not_bound$'\"'\"' //crates/cladefsd:cladefsd_test_bin\nawk '\"'\"'NF==4{if($4>s)s=$4;if($3>p)p=$3;if($1-$2>u)u=$1-$2;if($4<100000 && $1-$2>b)b=$1-$2}END{print \"KiB total, scratch, anon, used, used before scratch grew\", $1,s,p,u,b}'\"'\"' /tmp/soak.samples\n'",
+  "cases": [
+    {
+      "suite": "cladefsd",
+      "name": "soak",
+      "parameters": {
+        "writers": 5,
+        "seconds": 300
+      },
+      "metrics": [
+        {
+          "name": "guest_request",
+          "value": 36,
+          "unit": "GiB",
+          "direction": "informational"
+        },
+        {
+          "name": "daemon_peak_anon",
+          "value": 2096664576,
+          "unit": "B",
+          "direction": "informational"
+        },
+        {
+          "name": "daemon_peak_shmem",
+          "value": 67108864,
+          "unit": "B",
+          "direction": "informational"
+        },
+        {
+          "name": "guest_total",
+          "value": 36954540,
+          "unit": "KiB",
+          "direction": "informational"
+        },
+        {
+          "name": "scratch_peak",
+          "value": 17467148,
+          "unit": "KiB",
+          "direction": "informational"
+        },
+        {
+          "name": "guest_anon_peak",
+          "value": 6656172,
+          "unit": "KiB",
+          "direction": "informational"
+        },
+        {
+          "name": "guest_used_peak",
+          "value": 21610096,
+          "unit": "KiB",
+          "direction": "informational"
+        },
+        {
+          "name": "guest_used_before_scratch_growth",
+          "value": 8264320,
+          "unit": "KiB",
+          "direction": "informational"
+        }
+      ]
+    }
+  ],
+  "notes": "CPU count describes the worker. Hotbed measure-soak-4fo2, manual build in a warm workspace. Sampled every half second. Used is MemTotal minus MemAvailable. Samples below 100000 KiB scratch approximate build demand and may include teardown. Compare capacity only, not speed."
+}

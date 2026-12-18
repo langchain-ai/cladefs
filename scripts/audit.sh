@@ -12,7 +12,7 @@
 #                                 audit job), so that one published overnight fails no unrelated
 #                                 push, and none lands unseen
 #
-# The locks: Cargo.lock, the workspace's; guest/rust/Cargo.lock, the guest kernel's Rust's;
+# The locks: Cargo.lock, the workspace's;
 # guest/tests/Cargo.lock, the guest tests' and their agent's; and vendor/firecracker.lock,
 # Firecracker's as cladefs builds it (scripts/firecracker-cargo.sh). Each read --locked, by its
 # workspace's own toolchain, every lock's findings said before it fails.

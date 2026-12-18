@@ -18,6 +18,7 @@ py_library(
         "test_guest_tags.py",
     ],
     imports = ["."],
+    deps = ["//scripts:pylib"],
 )
 
 _COMMON_DATA = [
@@ -52,11 +53,13 @@ _PY_TESTS = glob(
         name = f[:-3],
         srcs = [f],
         data = _COMMON_DATA + {
+            "test_cocci_guest.py": ["//guest/linux:all_sources", "//guest/mutants:patches"],
             "test_build_guest_kernel.py": [
                 "//guest/linux:all_sources",
                 "//tools/bazel:guest_kernel.bzl",
             ],
             "test_fuzz_digest.py": ["//:.github/workflows/hunt.yml"],
+            "test_ci_memory.py": ["//:.github/workflows/ci.yml", "test_ci.py"],
             "test_rust_rules.py": [":madsim_libraries"],
             "test_hotbed_freshen.py": ["//.hotbed:freshen_scripts"],
         }.get(f, []),

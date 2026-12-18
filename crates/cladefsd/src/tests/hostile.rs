@@ -47,8 +47,7 @@
 //! ([`a_tenant_filling_its_disk_leaves_others_committing`], TASK-94).
 //! `crates/cladefs/mutants.sh` puts back a bug of each kind it exists to find, and sees it fail.
 
-use super::{BLOCK, LastWords, control, host, memory, read, within, write};
-use crate::cells::table;
+use super::{BLOCK, LastWords, Poll, control, eventually, host, memory, read, within, write};
 use crate::client::CellClient;
 use crate::disk;
 use crate::server::{QUEUED_CREDIT, Tenant, connections, serve, serve_tenant};
@@ -196,15 +195,20 @@ enum Payload {
     Open(Place),
     /// A `FREE`'s extents, after the first.
     Extents(Vec<(Word, u64)>),
-    /// A `MAP`'s encoded `MappingWire` payload (board 11697).
-    Mapping {
-        cell: Word,
-        sequence: Word,
-        offset: Word,
-        len: Word,
-        to: Word,
-        zeros: bool,
-    },
+    /// A `MAP`'s encoded `MappingWire`s (board 11697): one, or several (board 17753).
+    Mappings(Vec<Mapped>),
+}
+
+/// One of a `MAP`'s mappings: `len` bytes of the window at `to`, of zeros or of an extent's from
+/// `offset`.
+#[derive(Clone, Copy, Debug)]
+struct Mapped {
+    cell: Word,
+    sequence: Word,
+    offset: Word,
+    len: Word,
+    to: Word,
+    zeros: bool,
 }
 
 /// A transfer area mallory gives, of the bytes it says.
@@ -322,6 +326,9 @@ enum Opens {
     /// Two cells of its own at once, two OPENs in flight, of which a connection has one
     /// (TASK-150.5).
     Twice,
+    /// Its tenant's SQLite cell, strictly read-only, as a reader's VM process opens one (board
+    /// 16957), whose window is a read-only cell's (board 17753).
+    ReadOnly,
 }
 
 /// A connection of mallory's, all it does.
@@ -517,6 +524,28 @@ fn message() -> BoxedStrategy<Said> {
     ];
     let page = move || (0u64..WINDOW_BYTES / ps).prop_map(move |page| Is(page * ps));
     let pages = move || (1u64..16).prop_map(move |pages| Is(pages * ps));
+    // cladefs: a window's offsets and lengths, and an extent's within a mapping, at their edges as
+    // often as within the window (board 17753): none, a byte, a page but a byte, a page, the
+    // window's end and the most any window has, a page either side of each, and the last of a
+    // u64's pages and bytes.
+    let edge = move || {
+        prop_oneof![
+            Just(Is(0)),
+            Just(Is(1)),
+            Just(Is(ps - 1)),
+            Just(Is(ps)),
+            Just(Is(WINDOW_BYTES - ps)),
+            Just(Is(WINDOW_BYTES)),
+            Just(Is(WINDOW_BYTES + ps)),
+            Just(Is(MAX_WINDOW - ps)),
+            Just(Is(MAX_WINDOW)),
+            Just(Is(MAX_WINDOW + ps)),
+            Just(Is(u64::MAX - ps + 1)),
+            Just(Is(u64::MAX)),
+        ]
+    };
+    let at = move || prop_oneof![page(), edge()];
+    let len = move || prop_oneof![pages(), edge()];
     // cladefs: and the last sequences, the last of which has no successor (board 2762): drawn
     // from 1 to 16 alone, no request ever named it.
     let sequence = || {
@@ -525,6 +554,22 @@ fn message() -> BoxedStrategy<Said> {
             1 => Just(Is(u64::MAX)),
             1 => Just(Is(u64::MAX - 1)),
         ]
+    };
+    // One mapping of its own extents, or several, as a `MAP` has them.
+    let own_mappings = move || {
+        proptest::collection::vec(
+            (sequence(), at(), len(), at(), any::<bool>()).prop_map(
+                |(sequence, offset, len, to, zeros)| Mapped {
+                    cell: Own,
+                    sequence,
+                    offset,
+                    len,
+                    to,
+                    zeros,
+                },
+            ),
+            1..4,
+        )
     };
     let theirs = || prop_oneof![Just(Alice), Just(Bob)];
     let transferred =
@@ -548,23 +593,14 @@ fn message() -> BoxedStrategy<Said> {
                 said(WRITE, 0, [Own, extent, Is(at), Is(0), Is(0)], Payload::Filled(0x77, len))
             }
         ),
-        (sequence(), page(), pages(), page(), any::<bool>()).prop_map(
-            |(extent, at, len, to, zeros)| {
-                said(
-                    MAP,
-                    0,
-                    [Is(0); 5],
-                    Payload::Mapping { cell: Own, sequence: extent, offset: at, len, to, zeros },
-                )
-            },
-        ),
-        (page(), pages()).prop_map(|(at, len)| said(
+        own_mappings().prop_map(|mappings| said(MAP, 0, [Is(0); 5], Payload::Mappings(mappings))),
+        (at(), len()).prop_map(|(at, len)| said(
             UNMAP,
             0,
             [at, len, Is(0), Is(0), Is(0)],
             Payload::Bytes(Vec::new())
         )),
-        (page(), 0u32..8).prop_map(|(at, flags)| said(
+        (at(), 0u32..8).prop_map(|(at, flags)| said(
             FAULT,
             flags,
             [at, Is(0), Is(0), Is(0), Is(0)],
@@ -588,7 +624,7 @@ fn message() -> BoxedStrategy<Said> {
     // `PRIVATE`s are its VM process's own now, which bounds them (doc-26): a storm of them reaches
     // no daemon.
     let storms = prop_oneof![
-        (prop_oneof![Just(UNMAP), Just(FAULT)], page(), pages(), 16u16..128).prop_map(
+        (prop_oneof![Just(UNMAP), Just(FAULT)], at(), len(), 16u16..128).prop_map(
             |(kind, at, len, repeat)| {
                 let (flags, second) = if kind == FAULT { (0, Is(0)) } else { (0, len) };
                 Said {
@@ -639,14 +675,14 @@ fn message() -> BoxedStrategy<Said> {
                 MAP,
                 0,
                 [Is(0); 5],
-                Payload::Mapping {
+                Payload::Mappings(vec![Mapped {
                     cell: whose,
                     sequence: extent,
                     offset: Is(0),
                     len: Is(ps),
                     to,
                     zeros: false,
-                },
+                }]),
             )
         }),
         1 => (theirs(), sequence()).prop_map(|(whose, extent)| {
@@ -789,6 +825,7 @@ fn hostile() -> impl Strategy<Value = Hostile> {
         1 => elsewhere.prop_map(Opens::Elsewhere),
         1 => Just(Opens::Restores),
         1 => Just(Opens::Twice),
+        1 => Just(Opens::ReadOnly),
     ];
     let acking = prop_oneof![
         8 => Just(Acking::Honest),
@@ -830,6 +867,8 @@ fn hostile() -> impl Strategy<Value = Hostile> {
                 // cells are; and a run whose few restores all drew refused windows flooded
                 // nothing (TASK-717).
                 let window = if opens == Opens::Restores { granted } else { window };
+                // A read-only cell's window copies nothing on write, as it can't be written.
+                let window = if opens == Opens::ReadOnly { (window.0, false) } else { window };
                 // A flood is of a connection that has a cell of its own and waits for its
                 // answers, whose credit, of the window it asked for, is no more than a few hundred
                 // mebibytes: one it doesn't change, as another window, asked for later, may; nor
@@ -1262,6 +1301,8 @@ struct Names {
     given: u64,
     given_version: u64,
     given_tenant: u64,
+    /// Mallory's tenant's SQLite cell, which it opens read-only, as its daemon names it.
+    read_only: PathBuf,
     /// Mallory's tenant's arena, whose cached pages a flood of page-ins evicts first.
     arena: ArenaId,
 }
@@ -1310,23 +1351,28 @@ impl Names {
                 .flat_map(|(cell, sequence)| [self.word(*cell, own), *sequence])
                 .flat_map(u64::to_le_bytes)
                 .collect(),
-            Payload::Mapping { cell, sequence, offset, len, to, zeros } => {
-                let contents = if *zeros {
-                    cladefs_core::MappingContents::Zeros
-                } else {
-                    cladefs_core::MappingContents::Extent {
-                        extent: ExtentId {
-                            cell: self.word(*cell, own),
-                            sequence: self.word(*sequence, own),
-                        },
-                        offset: self.word(*offset, own),
-                    }
-                };
-                crate::codec::mappings_payload(&[cladefs_core::WindowMapping {
-                    window_offset: self.word(*to, own),
-                    len: self.word(*len, own),
-                    contents,
-                }])
+            Payload::Mappings(mappings) => {
+                let mappings: Vec<_> = (mappings.iter())
+                    .map(|&Mapped { cell, sequence, offset, len, to, zeros }| {
+                        let contents = if zeros {
+                            cladefs_core::MappingContents::Zeros
+                        } else {
+                            cladefs_core::MappingContents::Extent {
+                                extent: ExtentId {
+                                    cell: self.word(cell, own),
+                                    sequence: self.word(sequence, own),
+                                },
+                                offset: self.word(offset, own),
+                            }
+                        };
+                        cladefs_core::WindowMapping {
+                            window_offset: self.word(to, own),
+                            len: self.word(len, own),
+                            contents,
+                        }
+                    })
+                    .collect();
+                crate::codec::mappings_payload(&mappings)
             }
         }
     }
@@ -1665,8 +1711,12 @@ fn receive(
                 match request {
                     Some(request) if request.kind == OPEN => {
                         shared.own.store(header.read_body::<OpenedBody>().cell, Ordering::Relaxed);
-                        shared.writer.store(true, Ordering::Relaxed);
-                        seen.wrote = shared.paths.lock().unwrap().get(&header.id).cloned();
+                        // A cell opened read-only writes nothing, nor commits.
+                        let writer = request.flags & OPEN_READ_ONLY == 0;
+                        shared.writer.store(writer, Ordering::Relaxed);
+                        if writer {
+                            seen.wrote = shared.paths.lock().unwrap().get(&header.id).cloned();
+                        }
                         seen.restored += u64::from(request.flags == OPEN_FORK);
                     }
                     Some(request) if request.kind == WINDOW => {
@@ -1785,7 +1835,7 @@ fn run_hostile(
         Opens::Shared(own) => Some(names.place(Place::Own(own))),
         Opens::Own => Some(names.vms.join(format!("{}-c{index}", names.case))),
         Opens::Elsewhere(place) => Some(names.place(place)),
-        Opens::Restores | Opens::Twice => None,
+        Opens::Restores | Opens::Twice | Opens::ReadOnly => None,
     };
     let open_payload = |path: &std::path::Path| {
         let mut bytes = path.as_os_str().as_bytes().to_vec();
@@ -1816,6 +1866,14 @@ fn run_hostile(
             .collect();
         for open in opens.into_iter().flatten() {
             shared.answers.wait(open);
+        }
+    }
+    if hostile.opens == Opens::ReadOnly {
+        let open = Header::new(OPEN, id())
+            .with_body(&OpenBody { version: VERSION, ..Default::default() })
+            .with_flags(OPEN_SQLITE | OPEN_READ_ONLY);
+        if let Ok(id) = send(open, &open_payload(&names.read_only), None) {
+            shared.answers.wait(id);
         }
     }
     if hostile.opens == Opens::Restores {
@@ -1976,11 +2034,7 @@ fn run_hostile(
                 break;
             }
         }
-        let mut hung_up =
-            libc::pollfd { fd: stream.as_raw_fd(), events: libc::POLLRDHUP, revents: 0 };
-        // SAFETY: Polls the stream, which this keeps open, for 30 s at most.
-        let ready = unsafe { libc::poll(&mut hung_up, 1, 30_000) };
-        let_go = ready == 1 && hung_up.revents & libc::POLLRDHUP != 0;
+        let_go = hung_up(&stream, Duration::from_secs(30));
     }
     let raw = |bytes: &[u8]| {
         let _ = std::io::Write::write_all(&mut &stream, bytes);
@@ -2036,23 +2090,25 @@ fn a_compromised_vm_process_harms_no_tenant_beside_it() {
     // Where the paths mallory names relative to the daemon's directory are, should a daemon take
     // them: not the crate's.
     std::env::set_current_dir(dir.path()).unwrap();
-    let tenant = |name: &str, id: u64| {
-        let cells = dir.path().join(name);
-        std::fs::create_dir(&cells).unwrap();
-        let tenant = Tenant::new(id, &cells).unwrap();
-        let socket = dir.path().join(format!("{name}.sock"));
-        let listener = UnixListener::bind(&socket).unwrap();
-        let served = tenant.clone();
-        std::thread::spawn(move || serve_tenant(listener, served));
-        (cells, socket, tenant)
-    };
-    let (vms, mallory_socket, mallory) = tenant("mallory", MALLORY);
-    let (alices, alice_socket, alice_tenant) = tenant("alice", ALICE);
+    let (vms, mallory_socket, mallory) = served_tenant(dir.path(), "mallory", MALLORY);
+    let (alices, alice_socket, alice_tenant) = served_tenant(dir.path(), "alice", ALICE);
     let bob_socket = dir.path().join("bob.sock");
     let listener = UnixListener::bind(&bob_socket).unwrap();
     std::thread::spawn(move || serve(listener));
     std::os::unix::fs::symlink(&alices, vms.join("link")).unwrap();
 
+    // Mallory's own SQLite cell, its extents uploaded, which its VM processes open read-only.
+    let read_only = {
+        let stream = UnixStream::connect(&mallory_socket).unwrap();
+        let opening = crate::client::Opening::Create(CELL_BYTES, bucket_cell::cell::Kind::Sqlite);
+        let client = CellClient::over(stream, &vms.join("sqlite"), opening).unwrap();
+        for sequence in 1..16 {
+            let extent = ExtentId { cell: client.cell(), sequence };
+            write(&client, extent, 0, &vec![0x6d; 2 * BLOCK]).unwrap();
+        }
+        client.commit(None).unwrap();
+        PathBuf::from(cladefs_core::CellId { tenant: MALLORY, id: client.cell() }.to_string())
+    };
     // Alice's cell she closed, which mallory names every way it can.
     let archive = alices.join("archive");
     let archived = {
@@ -2136,8 +2192,8 @@ fn a_compromised_vm_process_harms_no_tenant_beside_it() {
     let (fills_written, fills_refused) = (AtomicU64::new(0), AtomicU64::new(0));
     let strategy =
         (proptest::collection::vec(hostile(), 1..=3), proptest::collection::vec(alice_op(), 0..32));
-    TestRunner::new(config)
-        .run(&strategy, |(hostiles, ops)| {
+    let check_hostile_case =
+        |(hostiles, ops): (Vec<Hostile>, Vec<AliceOp>)| -> Result<(), TestCaseError> {
             let case = numbered.fetch_add(1, Ordering::Relaxed);
             let names = Arc::new(Names {
                 case,
@@ -2149,6 +2205,7 @@ fn a_compromised_vm_process_harms_no_tenant_beside_it() {
                 given: given_cell,
                 given_version: given_version.version,
                 given_tenant: given_version.tenant,
+                read_only: read_only.clone(),
                 arena: mallory.arena(),
             });
             *CASE.lock().unwrap() = format!("case {case}: {hostiles:#?}");
@@ -2270,7 +2327,7 @@ fn a_compromised_vm_process_harms_no_tenant_beside_it() {
                     _ => 0,
                 };
             }
-            prop_assert_eq!(table().writers(), connected);
+            prop_assert_eq!(crate::Daemon::process().table.writers(), connected);
             let prefix = format!("{case}-");
             let mut named: Vec<_> = std::fs::read_dir(&vms)
                 .unwrap()
@@ -2320,8 +2377,30 @@ fn a_compromised_vm_process_harms_no_tenant_beside_it() {
             prop_assert_eq!(bob.commit(None), Ok(()));
             prop_assert_eq!(PANICS.load(Ordering::Relaxed), 0);
             Ok(())
-        })
-        .unwrap();
+        };
+    TestRunner::new(config).run(&strategy, check_hostile_case).unwrap();
+    let random_served = served.load(Ordering::Relaxed);
+    assert!(random_served > 8 * u64::from(cases), "{random_served} requests served");
+
+    // Board 18644: every random writer may hang up or say something that lets the daemon
+    // disconnect it before its final commit. Run two more cases through the same checks,
+    // after the seeded cases so neither their numbering nor their request count changes.
+    // Fill past the disk limit and commit what fit, then restore and page in cold extents.
+    for (opens, acts) in [(Opens::Own, vec![Act::Fill { extents: 8 }]), (Opens::Restores, vec![])] {
+        let writer = Hostile {
+            opens,
+            window: (WINDOW_BYTES, true),
+            area: None,
+            acking: Acking::Honest,
+            acts,
+            waits: true,
+            flood: false,
+            last_words: LastWords::Nothing,
+        };
+        let before = commits.load(Ordering::Relaxed);
+        check_hostile_case((vec![writer], vec![AliceOp::Write { blocks: 1 }])).unwrap();
+        assert_eq!(commits.load(Ordering::Relaxed), before + 1, "{opens:?} did not commit");
+    }
     // What it says reaches past the checks: not every request is refused, restores among them,
     // and floods are let go.
     let (served, restored, floods, commits) =
@@ -2335,7 +2414,6 @@ fn a_compromised_vm_process_harms_no_tenant_beside_it() {
          with page-ins, their MAPs answered {page_ins:?}; {fills_written} MiB filled, \
          {fills_refused} refused at its disk's limit",
     );
-    assert!(served > 8 * u64::from(cases), "{served} requests served");
     assert!(restored > 0, "{restored} restores served");
     // And its cells open and commit: a VM process the daemon refused every opening of would pass
     // the rest, as one of another wire version did (TASK-141.3).
@@ -2753,12 +2831,7 @@ async fn page_ins_in_flight_are_bounded() {
 fn served_tenant(dir: &std::path::Path, name: &str, id: u64) -> (PathBuf, PathBuf, Arc<Tenant>) {
     let cells = dir.join(name);
     std::fs::create_dir(&cells).unwrap();
-    let tenant = Tenant::new(id, &cells).unwrap();
-    let socket = dir.join(format!("{name}.sock"));
-    let listener = UnixListener::bind(&socket).unwrap();
-    let served = tenant.clone();
-    std::thread::spawn(move || serve_tenant(listener, served));
-    (cells, socket, tenant)
+    super::serve_tenant_in(dir, name, id)
 }
 
 /// TASK-548: a connection lost partway through a payload the daemon admitted, which made no request
@@ -2789,18 +2862,12 @@ fn connections_lost_mid_payload_hold_none_of_their_tenants_bytes_in_flight() {
         // Admitted, its bytes taken, before the connection goes: the payload's, not a reply the
         // daemon is sending meanwhile, counted until it is sent, as OPEN's header, 72 bytes
         // (board 6878).
-        let deadline = std::time::Instant::now() + WAIT;
-        while mallory.in_flight().held() != MAX_PAYLOAD && std::time::Instant::now() < deadline {
-            std::thread::park_timeout(Duration::from_millis(10));
-        }
+        eventually(WAIT, Poll::Park(10), || mallory.in_flight().held() == MAX_PAYLOAD);
         assert_eq!(mallory.in_flight().held(), MAX_PAYLOAD, "admitted");
         stream.shutdown(std::net::Shutdown::Both).unwrap();
         drop((sender, receiver, stream));
     }
-    let deadline = std::time::Instant::now() + WAIT;
-    while mallory.in_flight().held() > 0 && std::time::Instant::now() < deadline {
-        std::thread::park_timeout(Duration::from_millis(10));
-    }
+    eventually(WAIT, Poll::Park(10), || mallory.in_flight().held() == 0);
     assert_eq!(mallory.in_flight().held(), 0, "the lost connection's bytes in flight");
     let (sender, mut receiver, _stream, cell) =
         super::raw_connection(&socket, &cells.join("other"), 1 << 30);
@@ -3012,6 +3079,130 @@ fn mappings_pipelined_behind_window_is_charged_for_its_window() {
     assert_eq!(map_reply.header.status, 0);
 }
 
+/// Board 17753: a window's range of no bytes, or past the most a window has, means nothing, and is
+/// refused as its request is decoded (`EINVAL`), whole, before any window sees it: a `MAP`, of one
+/// mapping or several, of zeros or of an extent, and an `UNMAP`, of a writer's window and of a
+/// read-only cell's. Before, a read-only cell's window took a `MAP` of zeros of no bytes at a
+/// mapping's start in that mapping's place (`Window::place`), its source's index left naming it
+/// and its pages left mapped: what an eviction or a free of the source then looks up there,
+/// which a debug build's assertion caught first; and a `MAP` of several mappings, the last
+/// meaning nothing, mapped those before it. Nor is a fault past the most a window has served:
+/// its page's end overflowed a u64, in the window's lock.
+#[test]
+fn window_ranges_meaning_nothing_are_refused_before_a_window_sees_them() {
+    host();
+    let dir = tempfile::tempdir().unwrap();
+    let (cells, socket, _mallory) = served_tenant(dir.path(), "mallory", MALLORY);
+    let ps = page_size();
+    // A SQLite cell of mallory's, its two extents uploaded, which a VM process may open
+    // read-only.
+    let sqlite = {
+        let stream = UnixStream::connect(&socket).unwrap();
+        let opening = crate::client::Opening::Create(CELL_BYTES, bucket_cell::cell::Kind::Sqlite);
+        let client = CellClient::over(stream, &cells.join("sqlite"), opening).unwrap();
+        for sequence in 1..=2 {
+            let extent = ExtentId { cell: client.cell(), sequence };
+            write(&client, extent, 0, &vec![0x5a; 2 * ps as usize]).unwrap();
+        }
+        client.commit(None).unwrap();
+        client.cell()
+    };
+    let read_only = PathBuf::from(cladefs_core::CellId { tenant: MALLORY, id: sqlite }.to_string());
+    let opened = [
+        (
+            "a read-only cell's",
+            super::raw_opening(&socket, &read_only, OPEN_SQLITE | OPEN_READ_ONLY, 0),
+            false,
+        ),
+        ("a writer's", super::raw_connection(&socket, &cells.join("disk"), CELL_BYTES), true),
+    ];
+    for (whose, (sender, mut receiver, _stream, cell), copying) in opened {
+        let mut id = 1;
+        let mut call = |header: Header, payload: &[u8]| {
+            id += 1;
+            super::call(&sender, &mut receiver, Header { id, ..header }, payload)
+        };
+        if copying {
+            // A writer's extents of its own, committed, as the read-only cell's.
+            for sequence in 1..=2 {
+                let written = Header::new(WRITE, 0).with_body(&WriteBody {
+                    cell,
+                    sequence,
+                    data_len: 2 * ps,
+                    ..Default::default()
+                });
+                let written = call(written, &vec![0x5a; 2 * ps as usize]);
+                assert_eq!(written.header.status, 0, "{whose} write");
+            }
+            // Sealed, as a window maps only an extent committed.
+            let committed = call(Header::new(COMMIT, 0).with_flags(COMMIT_UPLOADED), &[]);
+            assert_eq!(committed.header.status, 0, "{whose} commit");
+        }
+        let flags = if copying { WINDOW_COPYING } else { 0 };
+        let window = Header::new(WINDOW, 0)
+            .with_body(&WindowBody { size: WINDOW_BYTES, budget: 0 })
+            .with_flags(flags);
+        assert_eq!(call(window, &[]).header.status, 0, "{whose} window");
+        let extent = |sequence| cladefs_core::MappingContents::Extent {
+            extent: ExtentId { cell, sequence },
+            offset: 0,
+        };
+        let mapping = |window_offset, len, contents| cladefs_core::WindowMapping {
+            window_offset,
+            len,
+            contents,
+        };
+        // What the window maps throughout: two pages of the first extent, and two of the second.
+        let mapped = [mapping(0, 2 * ps, extent(1)), mapping(4 * ps, 2 * ps, extent(2))];
+        let map = call(Header::new(MAP, 0), &crate::codec::mappings_payload(&mapped));
+        assert_eq!(map.header.status, 0, "{whose} map");
+        // At a mapping's start, within it, past it, unaligned, at the window's end and past it, at
+        // the most a window has and past it, and at a u64's end.
+        let meaning_nothing = [
+            (0, 0),
+            (ps, 0),
+            (2 * ps, 0),
+            (4 * ps, 0),
+            (WINDOW_BYTES, 0),
+            (MAX_WINDOW, 0),
+            (u64::MAX, 0),
+            (1, ps),
+            (0, 1),
+            (ps, ps - 1),
+            (MAX_WINDOW, ps),
+            (MAX_WINDOW - ps, 2 * ps),
+            (0, u64::MAX),
+            (u64::MAX, 1),
+            (u64::MAX - ps + 1, ps),
+        ];
+        for (at, len) in meaning_nothing {
+            for contents in [cladefs_core::MappingContents::Zeros, extent(1)] {
+                let alone = [mapping(at, len, contents)];
+                // And behind one that means something, which goes unmapped with it.
+                let behind = [mapping(2 * ps, ps, extent(2)), mapping(at, len, contents)];
+                for mappings in [&alone[..], &behind[..]] {
+                    let payload = crate::codec::mappings_payload(mappings);
+                    let refused = call(Header::new(MAP, 0), &payload).header.status;
+                    assert_eq!(refused, -Errno::EINVAL.raw(), "{whose} MAP of {mappings:?}");
+                }
+            }
+            let unmap = Header::new(UNMAP, 0).with_body(&RangeBody { offset: at, len });
+            let refused = call(unmap, &[]).header.status;
+            assert_eq!(refused, -Errno::EINVAL.raw(), "{whose} UNMAP of {len:#x} at {at:#x}");
+        }
+        // A fault's offset past the most a window has, whose page's end overflowed a u64.
+        for at in [MAX_WINDOW, MAX_WINDOW + ps, u64::MAX - ps + 1, u64::MAX] {
+            let fault = Header::new(FAULT, 0).with_body(&FaultBody { offset: at });
+            let refused = call(fault, &[]).header.status;
+            assert_eq!(refused, -Errno::EINVAL.raw(), "{whose} FAULT at {at:#x}");
+        }
+        let mappings = call(Header::new(MAPPINGS, 0), &[]);
+        assert_eq!(mappings.header.status, 0, "{whose} mappings");
+        let mappings = crate::codec::mappings(&mappings.payload).unwrap();
+        assert_eq!(mappings, mapped, "{whose} window's mappings");
+    }
+}
+
 /// TASK-149.35: what the daemon holds of one tenant's VM processes' requests is bounded by the
 /// bytes in flight its connections share, not by how many connections it has: each connection has
 /// a credit of its own (272 MiB without a window), and a tenant as many as 1,024, so one tenant,
@@ -3029,18 +3220,8 @@ fn a_tenants_in_flight_data_is_bounded() {
     let dir = tempfile::tempdir().unwrap();
     // Two tenants, each flooding: mallory's many connections, alice's one, their bytes in flight
     // their own.
-    let tenant = |name: &str, id: u64| {
-        let cells = dir.path().join(name);
-        std::fs::create_dir(&cells).unwrap();
-        let tenant = Tenant::new(id, &cells).unwrap();
-        let socket = dir.path().join(format!("{name}.sock"));
-        let listener = UnixListener::bind(&socket).unwrap();
-        let served = tenant.clone();
-        std::thread::spawn(move || serve_tenant(listener, served));
-        (cells, socket, tenant)
-    };
-    let (mdir, msocket, mallory) = tenant("mallory", MALLORY);
-    let (adir, asocket, alice) = tenant("alice", ALICE);
+    let (mdir, msocket, mallory) = served_tenant(dir.path(), "mallory", MALLORY);
+    let (adir, asocket, alice) = served_tenant(dir.path(), "alice", ALICE);
     crate::memory::set_in_flight(Some(MALLORY), Some(IN_FLIGHT)).unwrap();
     crate::memory::set_in_flight(Some(ALICE), Some(IN_FLIGHT)).unwrap();
 
@@ -3154,25 +3335,10 @@ fn a_tenants_in_flight_data_is_bounded() {
     assert_eq!(alice_read.payload, super::pattern(2, MIB as usize), "alice read other data");
 }
 
-/// Whether `ready` holds within `wait`, looked at every 10 ms.
-fn comes_true(wait: Duration, ready: impl Fn() -> bool) -> bool {
-    let deadline = std::time::Instant::now() + wait;
-    while !ready() {
-        if std::time::Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::park_timeout(Duration::from_millis(10));
-    }
-    true
-}
-
 /// Whether the daemon hung `stream` up within `wait`: let its VM process go, or ended its
 /// connection.
 fn hung_up(stream: &UnixStream, wait: Duration) -> bool {
-    let mut hung_up = libc::pollfd { fd: stream.as_raw_fd(), events: libc::POLLRDHUP, revents: 0 };
-    let wait = libc::c_int::try_from(wait.as_millis()).unwrap();
-    // SAFETY: Polls the stream, which the caller keeps open, for `wait` at most.
-    let ready = unsafe { libc::poll(&mut hung_up, 1, wait) };
+    let (ready, hung_up) = super::poll_hangup(stream, wait);
     ready == 1 && hung_up.revents & libc::POLLRDHUP != 0
 }
 
@@ -3206,7 +3372,8 @@ fn idle_connections_hold_none_of_their_tenants_bytes_in_flight() {
             stream
         })
         .collect();
-    let full = comes_true(WAIT, || mallory.in_flight().held() == IDLE * MAX_PAYLOAD);
+    let full =
+        eventually(WAIT, Poll::Park(10), || mallory.in_flight().held() == IDLE * MAX_PAYLOAD);
     assert!(full, "{} MiB admitted", mallory.in_flight().held() >> 20);
     // Another VM process of the tenant's: its OPEN's path waits for room, which comes back.
     let opening = (socket.clone(), cells.join("store"));
@@ -3225,7 +3392,10 @@ fn idle_connections_hold_none_of_their_tenants_bytes_in_flight() {
     for (n, stream) in idle.iter().enumerate() {
         assert!(hung_up(stream, ended), "idle connection {n} still open");
     }
-    assert!(comes_true(ended, || mallory.in_flight().held() == 0), "the idle connections' bytes");
+    assert!(
+        eventually(ended, Poll::Park(10), || mallory.in_flight().held() == 0),
+        "the idle connections' bytes"
+    );
     drop(idle);
 
     // Replies left unread, by connections that stay open.
@@ -3253,14 +3423,17 @@ fn idle_connections_hold_none_of_their_tenants_bytes_in_flight() {
             (sender, receiver, stream)
         })
         .collect();
-    let queued = comes_true(WAIT, || crate::server::most_queued() > 0);
+    let queued = eventually(WAIT, Poll::Park(10), || crate::server::most_queued() > 0);
     assert!(queued, "no reply queued");
     for (n, (sender, _, stream)) in unread.iter().enumerate() {
         assert!(hung_up(stream, ended), "connection {n} leaving its reply unread kept");
         let sent = sender.send(Header::new(INFO, 4), &[], &[]);
         assert!(sent.as_ref().is_err_and(super::shut), "sent once let go: {sent:?}");
     }
-    assert!(comes_true(ended, || mallory.in_flight().held() == 0), "the unread replies' bytes");
+    assert!(
+        eventually(ended, Poll::Park(10), || mallory.in_flight().held() == 0),
+        "the unread replies' bytes"
+    );
 }
 
 /// Board 8463: an acknowledgement of a stage operation past the last the daemon sent lets its VM
@@ -3304,7 +3477,10 @@ fn acknowledgements_of_operations_never_sent_let_their_vm_process_go() {
     assert!(!pages.is_empty() && !pages.iter().any(free), "freed while it may map them");
     // Silent, it is let go, and they are free.
     assert!(hung_up(&vm.stream, WAIT), "a VM process silent kept");
-    assert!(comes_true(WAIT, || pages.iter().all(free)), "its pages kept once it was let go");
+    assert!(
+        eventually(WAIT, Poll::Park(10), || pages.iter().all(free)),
+        "its pages kept once it was let go"
+    );
 }
 
 /// Board 17875: a tenant flooding its room for as long as a test looks at the room it leaves others.
@@ -3395,13 +3571,13 @@ fn paced_payloads_leave_other_tenants_room_and_expire() {
             stream
         })
         .collect();
-    assert!(comes_true(WAIT, || mallory.in_flight().held() >= 4 * MAX_PAYLOAD));
+    assert!(eventually(WAIT, Poll::Park(10), || mallory.in_flight().held() >= 4 * MAX_PAYLOAD));
     // Mallory floods on, past the paced wave's deadline, for as long as Alice's I/O takes; Alice
     // starts once Mallory holds her half of the governed total and wants more.
     let flood = Flood::start(&socket, 12);
     let room = 4 * MAX_PAYLOAD;
     assert!(
-        comes_true(WAIT, || flooding(&[&mallory], room)),
+        eventually(WAIT, Poll::Park(10), || flooding(&[&mallory], room)),
         "Mallory's flood never took her room"
     );
     let pacing = std::thread::spawn(move || {
@@ -3441,7 +3617,7 @@ fn paced_payloads_leave_other_tenants_room_and_expire() {
     drop(flood);
     assert!(mallory.in_flight().peak() <= 4 * MAX_PAYLOAD);
     assert_eq!(pacing.join().unwrap(), 0, "paced connections survived the deadline");
-    assert!(comes_true(WAIT, || total.held() == 0));
+    assert!(eventually(WAIT, Poll::Park(10), || total.held() == 0));
 }
 
 /// Board 17162: even when two tenants each try to fill their 50% cap of a governed total pool,
@@ -3463,7 +3639,7 @@ fn reserved_in_flight_share_protects_third_tenant_from_two_flooders() {
     // must leave free in `total`, and want more.
     let room = 8 * MAX_PAYLOAD - crate::memory::RESERVED_IN_FLIGHT;
     assert!(
-        comes_true(WAIT, || flooding(&[&mallory, &eve], room)),
+        eventually(WAIT, Poll::Park(10), || flooding(&[&mallory, &eve], room)),
         "the two floods never took their room"
     );
     assert!(
@@ -3489,7 +3665,7 @@ fn reserved_in_flight_share_protects_third_tenant_from_two_flooders() {
     );
 
     drop(floods);
-    assert!(comes_true(WAIT, || total.held() == 0));
+    assert!(eventually(WAIT, Poll::Park(10), || total.held() == 0));
 }
 
 /// Board 8465: what tenants hold of the daemon together is bounded, however many there are, and
@@ -3523,13 +3699,17 @@ fn tenants_together_are_bounded_and_leave_another_room() {
     let mut floods = Vec::new();
     for ((_, socket, tenant), share) in tenants.iter().zip(shares) {
         floods.extend((0..EACH).map(|_| UnixStream::connect(socket).unwrap()));
-        let served = comes_true(WAIT, || tenant.connections() == share);
+        let served = eventually(WAIT, Poll::Park(10), || tenant.connections() == share);
         assert!(served, "{} of {share} connections served", tenant.connections());
     }
     // Refused, the rest are closed.
     let refused = || floods.iter().filter(|stream| hung_up(stream, Duration::ZERO)).count();
     let expected = 3 * EACH - shares.iter().sum::<usize>();
-    assert!(comes_true(WAIT, || refused() == expected), "{} refused of {expected}", refused());
+    assert!(
+        eventually(WAIT, Poll::Park(10), || refused() == expected),
+        "{} refused of {expected}",
+        refused()
+    );
     // The fourth's VM process connects, within its share, opens its cell, and commits.
     let (cells, socket, _) = &tenants[3];
     let opening = (socket.clone(), cells.join("store"));
@@ -3549,7 +3729,11 @@ fn tenants_together_are_bounded_and_leave_another_room() {
         // Refused, its connection closed: nothing to send.
         let _ = std::io::Write::write_all(&mut &*stream, said.as_bytes());
     }
-    assert!(comes_true(WAIT, || total.held() == 2 * MAX_PAYLOAD), "{} held", total.held());
+    assert!(
+        eventually(WAIT, Poll::Park(10), || total.held() == 2 * MAX_PAYLOAD),
+        "{} held",
+        total.held()
+    );
     assert!(total.peak() <= 2 * MAX_PAYLOAD, "{} MiB held at once", total.peak() >> 20);
     for (n, (_, _, tenant)) in tenants[..3].iter().enumerate() {
         let peak = tenant.in_flight().peak();
@@ -3804,15 +3988,10 @@ fn a_cell_filling_every_open_file_kind_stays_within_cell_open_files() {
 /// `len` bytes of `seed`'s that don't compress, as a closed segment's framing would otherwise
 /// shrink them.
 fn noise(seed: u64, len: usize) -> Vec<u8> {
-    let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
-    (0..len)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state as u8
-        })
-        .collect()
+    // Preserve these tests' initial xorshift state. test_data XORs the seed with MIX.
+    const MIX: u64 = 0x9e37_79b9_7f4a_7c15;
+    let state = seed.wrapping_mul(MIX) | 1;
+    cladefs_core::test_data::noise(state ^ MIX, len)
 }
 
 /// TASK-94: a tenant's VM processes fill no more of the host's disk than its limit, however many
@@ -3837,18 +4016,8 @@ fn a_tenant_filling_its_disk_leaves_others_committing() {
     const ALICES: u64 = 32;
     host();
     let dir = tempfile::tempdir().unwrap();
-    let tenant = |name: &str, id: u64| {
-        let cells = dir.path().join(name);
-        std::fs::create_dir(&cells).unwrap();
-        let tenant = Tenant::new(id, &cells).unwrap();
-        let socket = dir.path().join(format!("{name}.sock"));
-        let listener = UnixListener::bind(&socket).unwrap();
-        let served = tenant.clone();
-        std::thread::spawn(move || serve_tenant(listener, served));
-        (cells, socket, tenant)
-    };
-    let (mdir, msocket, mallory) = tenant("mallory", MALLORY);
-    let (adir, asocket, _alice) = tenant("alice", ALICE);
+    let (mdir, msocket, mallory) = served_tenant(dir.path(), "mallory", MALLORY);
+    let (adir, asocket, _alice) = served_tenant(dir.path(), "alice", ALICE);
     let taken = disk::count(Some(MALLORY)).unwrap().bytes;
     let limit = taken + ROOM;
     disk::set_limit(Some(MALLORY), Some(limit)).unwrap();
@@ -4118,14 +4287,6 @@ fn managed_surfaces_isolate_tenants() {
             }
             Surface::Peer => {
                 assert_eq!(s.peer_part(u32::MAX).unwrap_err().code(), tonic::Code::InvalidArgument);
-            }
-            Surface::Cas => {
-                for len in [0, 1, 31, 33] {
-                    assert_eq!(
-                        s.cas(vec![1; len]).unwrap_err().code(),
-                        tonic::Code::InvalidArgument
-                    );
-                }
             }
         }
         s.honest(10 * (index as u64 + 1)).unwrap();

@@ -32,6 +32,10 @@ pub const MAX_MANY_DATA: usize = 64 << 10;
 /// The most bytes a VM process's DAX window has (TASK-150.3).
 pub const MAX_WINDOW: u64 = 512 << 30;
 
+/// What every range of a window is whole multiples of: a block, the least any window maps
+/// (`dax::map_unit`).
+pub const WINDOW_UNIT: u64 = OpenCell::BLOCK_SIZE as u64;
+
 // Shared doc-4 wire flags: the daemon's wire uses virtio's exact bit positions for every flag
 // both protocols share (TASK-474).
 
@@ -87,17 +91,33 @@ pub fn check_range_within(offset: u64, len: u64, alignment: u64, most: u64) -> R
     }
 }
 
-/// Refuses (`EINVAL`) a window range `[offset, offset + len)` that overflows `u64` or ends past
-/// [`MAX_WINDOW`] (board 2776).
+/// Refuses (`EINVAL`) a range `[offset, offset + len)` of a window of `window` bytes that means
+/// nothing to it: of no bytes, which a window's state would take for one where a mapping starts
+/// (board 17753); not of whole `unit`s; overflowing `u64` or ending past the window (board 2776).
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-pub fn check_window_range(offset: u64, len: u64) -> Result<(), Errno> {
-    match offset.checked_add(len) {
-        Some(end) if end <= MAX_WINDOW => Ok(()),
-        _ => Err(Errno::EINVAL),
+pub fn check_window_range_of(offset: u64, len: u64, unit: u64, window: u64) -> Result<(), Errno> {
+    if len == 0 {
+        return Err(Errno::EINVAL);
     }
+    check_range_within(offset, len, unit, window)
 }
 
-/// Validates a [`WindowMapping`]'s window range (within [`MAX_WINDOW`]), extent ID (not the last
+/// Refuses (`EINVAL`) a window range that means nothing to any window, as
+/// [`check_window_range_of`] does one of whole [`WINDOW_UNIT`]s within [`MAX_WINDOW`]: what the
+/// extent daemon's wire decodes, before a VM process's window is known.
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+pub fn check_window_range(offset: u64, len: u64) -> Result<(), Errno> {
+    check_window_range_of(offset, len, WINDOW_UNIT, MAX_WINDOW)
+}
+
+/// Refuses (`EINVAL`) a byte of a window, `offset`, past the most a window has ([`MAX_WINDOW`]):
+/// where a fault is, which a window's page past it would overflow (board 17753).
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+pub fn check_window_offset(offset: u64) -> Result<(), Errno> {
+    (offset < MAX_WINDOW).then_some(()).ok_or(Errno::EINVAL)
+}
+
+/// Validates a [`WindowMapping`]'s window range ([`check_window_range`]), extent ID (not the last
 /// sequence), and extent byte range (within `u64`).
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub fn check_mapping(mapping: WindowMapping) -> Result<WindowMapping, Errno> {

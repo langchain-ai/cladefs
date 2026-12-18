@@ -96,6 +96,11 @@ writes. See [durability and WAL recovery](operating.md#posix-wal).
 per process. On macOS a process can host several VMs, and machined can embed the daemon or
 connect to an external one. An embedded daemon shares the process's trust boundary.
 
+**A VM must use the exact extent daemon instance it started with for its entire lifetime.**
+Its memory mappings and open cells belong to that instance. If the daemon exits, the VM
+exits too. Even a replacement running the same build cannot take over a running VM.
+See [why a host upgrade requires a drain](operating.md#why-a-drain).
+
 - **Control plane.** The VM manager uses the [gRPC API](../crates/cladefs/proto/cladefs/cladefsd/v1/cladefsd.proto)
   on `[daemon].control_socket`. It grants tenants, creates and places cells and manages versions.
   The daemon places cells under `[[disks]]`. Clients identify cells by tenant and cell ID.

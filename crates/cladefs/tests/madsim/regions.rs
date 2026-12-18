@@ -306,6 +306,10 @@ impl bucket_cell::Bucket for Own {
         self.0[0].now()
     }
 
+    fn stopping(&self) -> impl std::future::Future<Output = ()> + Send {
+        self.0[0].stopping()
+    }
+
     fn ratchet(&self) -> &bucket_cell::gates::Ratchet {
         self.0[0].ratchet()
     }
