@@ -18,6 +18,7 @@ rust_lld_link_dep(
 )
 
 exports_files([
+    "cargo_manifests.bzl",
     "firecracker_seccomp_build.rs",
     "guest_kernel.bzl",
     "rewind-cov.ld",

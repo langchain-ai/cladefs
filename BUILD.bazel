@@ -10,6 +10,8 @@ exports_files([
     ".github/workflows/hunt.yml",
     "Cargo.toml",
     "Cargo.lock",
+    "MODULE.bazel",
+    "MODULE.bazel.lock",
     "clippy.toml",
     "rustfmt.toml",
     "deny.toml",

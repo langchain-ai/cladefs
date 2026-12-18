@@ -2,7 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("@crates//:defs.bzl", "all_crate_deps")
+load("@cladefs_crate_deps//:defs.bzl", "all_crate_deps")
 load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
 load("//tools/bazel:rust.bzl", "cladefs_rust_library")
 

@@ -229,16 +229,12 @@ crate.render_config(
 crate.from_cargo(
     name = "crates",
     cargo_lockfile = "@cladefs_cargo_manifests//:Cargo.lock",
-    # Every member's manifest, not the root's alone: the extension watches what it is given,
-    # and Bazel keeps its result (MODULE.bazel.lock) until one changes, so a dependency a member
-    # gained that Cargo.lock already held (cladefs_fs's `fail`, from dev to normal) was never
-    # spliced in, its crate built without it.
-    manifests = ["@cladefs_cargo_manifests//:Cargo.toml"] + [
-        "@cladefs_cargo_manifests//:crates/{}/Cargo.toml".format(
-            member.removeprefix("//crates/").removesuffix(":Cargo.toml"),
-        )
-        for member in _MEMBER_MANIFESTS
-    ],
+    # Single canonical manifest synthesized by @cladefs_cargo_manifests from root + all
+    # _MEMBER_MANIFESTS. Because cargo_manifests is reproducible (unrecorded in
+    # MODULE.bazel.lock), crate_universe only hashes the canonical third-party manifest and
+    # filtered lockfile: internal workspace edits or reusing already-present crates leave
+    # MODULE.bazel.lock untouched, while new external crates or features still invalidate it.
+    manifests = ["@cladefs_cargo_manifests//:Cargo.toml"],
     # Never overwrite @cladefs_cargo_manifests//:Cargo.lock in place: mutating a file inside a
     # generated external repo causes Bazel to record the post-overwrite hash in MODULE.bazel.lock
     # and then immediately re-fetch @cladefs_cargo_manifests on the next invocation, invalidating
@@ -362,6 +358,17 @@ crate.from_specs(
 )
 
 use_repo(crate, "crates", "guest_tests_crates", "wasm_bindgen_crates")
+
+# Reproducible per-member `all_crate_deps` / `aliases` macros (@cladefs_crate_deps//:defs.bzl),
+# generated from @cladefs_cargo_manifests//:members.json and @crates//:crates.bzl without
+# recording per-member dependency tables in MODULE.bazel.lock.
+cargo_member_deps = use_extension("//tools/bazel:cargo_manifests.bzl", "cargo_member_deps")
+cargo_member_deps.workspace(
+    name = "cladefs_crate_deps",
+    crates_bzl = "@crates//:crates.bzl",
+    members_json = "@cladefs_cargo_manifests//:members.json",
+)
+use_repo(cargo_member_deps, "cladefs_crate_deps")
 
 # Isolate submodule-backed crate universes so CI jobs and worktrees that do not check out
 # optional vendor submodules (or edit only root Cargo.toml/Cargo.lock) still hit the committed
