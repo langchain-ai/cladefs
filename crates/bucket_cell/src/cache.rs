@@ -86,6 +86,9 @@ pub struct Cache {
     /// a fresh adoption's marker before superseded peer copies are dropped (review 354 #2082).
     /// Lock order: `marker_locks[stripe]` -> `Shard::kept` -> `Shard::pending_forgets`.
     marker_locks: Box<[AsyncMutex<()>; MARKER_LOCK_STRIPES]>,
+    /// cladefs: what it kept as it opened ([`Cache::opened_holdings`]).
+    #[cfg(madsim)]
+    opened: Holdings,
 }
 
 /// Deferred and in-flight unlinks for a [`Shard`].
@@ -308,8 +311,14 @@ impl Cache {
                 })
                 .collect();
         let budgets = apportion(budget, &weights);
-        let cache =
-            Self { shards, total_budget: budget, cross_device, marker_locks: new_marker_locks() };
+        let cache = Self {
+            shards,
+            total_budget: budget,
+            cross_device,
+            marker_locks: new_marker_locks(),
+            #[cfg(madsim)]
+            opened: Holdings::default(),
+        };
         cache.drop_superseded_found().await?;
         // If any shard booted offline, its `superseding/` directory could not be scanned at
         // startup; drop pre-boot cached objects on the online shards rather than risk serving
@@ -326,6 +335,8 @@ impl Cache {
                 shard.budget.store(shard_budget, Ordering::Relaxed);
             }
         }
+        #[cfg(madsim)]
+        let cache = Self { opened: cache.holdings(), ..cache };
         Ok(cache)
     }
 
@@ -1286,13 +1297,23 @@ impl Cache {
         let bytes = (!busy).then(|| self.bytes());
         Holdings { shards, bytes }
     }
+
+    /// cladefs: what it kept as it opened ([`Cache::holdings`]): what it found on its disks, those
+    /// failing their checks or superseded removed, then evicted as far as its budget needs, before
+    /// it read, fetched or adopted anything. What a fresh daemon's cache finds of what an earlier
+    /// one left, whatever the daemon's boot then keeps in it (an upload it goes on with adopting
+    /// segments the bucket already holds, evicting others).
+    #[cfg(madsim)]
+    pub fn opened_holdings(&self) -> &Holdings {
+        &self.opened
+    }
 }
 
 /// cladefs: what a cache keeps ([`Cache::holdings`]): of each shard, in order, `None` while booted
 /// offline and uninitialized, else the parts of each object kept with their byte ranges, by its
 /// key; and the bytes they hold, if no shard is uninitialized or busy.
 #[cfg(madsim)]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Holdings {
     pub shards: Vec<Option<BTreeMap<String, BTreeMap<u64, Range<u64>>>>>,
     pub bytes: Option<u64>,
