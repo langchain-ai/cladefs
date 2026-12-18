@@ -494,7 +494,7 @@ enum CommitPayload<'a> {
 }
 
 /// Block-device format version to write on `device` according to its bucket's storage ratchet.
-/// Devices that do not expose a bucket ratchet fall back conservatively to `OLDEST_STORAGE` (v2).
+/// Devices that do not expose a bucket ratchet fall back to `OLDEST_STORAGE`.
 fn format_version(device: &dyn Device) -> u32 {
     let storage = device.storage_version().unwrap_or(formats::gates::OLDEST_STORAGE);
     format::format_for_storage(storage)

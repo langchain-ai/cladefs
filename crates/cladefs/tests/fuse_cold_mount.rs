@@ -713,47 +713,6 @@ fn print_header(rtt_ms: u64) {
 
 #[test]
 #[ignore = "root's: mounts FUSE and XFS on a loop device under 100 ms S3 RTT (board 16870)"]
-fn cold_xfs_mount_repro_storage_v5() {
-    let rtt_ms = env_u64("CLADEFS_BENCH_RTT_MS", DEFAULT_RTT_MS);
-    let custom_commits =
-        std::env::var("CLADEFS_BENCH_COMMITS").ok().and_then(|v| v.parse::<usize>().ok());
-    let commit_counts: Vec<usize> = match custom_commits {
-        Some(n) => vec![n],
-        None => vec![35, 70],
-    };
-
-    let mut results = Vec::new();
-    for commits in commit_counts {
-        let (cold, warm, stats) = run_scenario(Scenario {
-            storage_version: bucket_cell::layout::STORAGE_SHARED_FAST_WAL,
-            commits,
-            rtt_ms,
-        });
-        println!(
-            "Setup segments (storage=5, {commits} commits): {} total, {} <= 64 KiB, {} <= 256 KiB, median {} B, total {} KiB",
-            stats.total_segments,
-            stats.under_64k,
-            stats.under_256k,
-            stats.median_bytes,
-            stats.total_bytes >> 10
-        );
-        results.push((cold, warm));
-    }
-
-    print_header(rtt_ms);
-    for (cold, warm) in &results {
-        cold.print_row();
-        warm.print_row();
-    }
-    println!();
-    for (cold, warm) in &results {
-        cold.print_details();
-        warm.print_details();
-    }
-}
-
-#[test]
-#[ignore = "root's: mounts FUSE and XFS on a loop device under 100 ms S3 RTT (board 16870)"]
 fn cold_xfs_mount_repro_current_storage() {
     let rtt_ms = env_u64("CLADEFS_BENCH_RTT_MS", DEFAULT_RTT_MS);
     let commits = env_u64("CLADEFS_BENCH_COMMITS", 35) as usize;

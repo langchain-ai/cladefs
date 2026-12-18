@@ -286,8 +286,8 @@ fn scrambled(key: &str) -> u64 {
 
 /// cladefs: the ratchet a bucket made here holds until given its host's
 /// ([`ObjectBucket::with_ratchet`]): this build's current; in this crate's own tests, the storage
-/// version `CLADEFS_TEST_STORAGE` names, if set, so that they run over the layouts before it too
-/// (layout 38's cells beside 39's, doc-33, board 16342).
+/// version `CLADEFS_TEST_STORAGE` names, if set, so that they run over older supported layouts too
+/// (doc-33, board 16342).
 pub(crate) fn default_ratchet() -> formats::Ratchet {
     #[cfg(test)]
     if let Some(storage) = std::env::var_os("CLADEFS_TEST_STORAGE") {

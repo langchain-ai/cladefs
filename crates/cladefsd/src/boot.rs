@@ -1213,9 +1213,10 @@ async fn settle_home_gates(
 }
 
 /// `[bucket] ratchet = "latest"` (board 17383): ratchets the home bucket `home`'s gates to this
-/// build's latest. A pre-ratchet bucket's are written, a bucket not in `metadata.json` moved there;
-/// gates another host's boot or `cladefsctl ratchet` moves meanwhile are ratcheted from what they
-/// wrote (CAS), never lowered. Returns them.
+/// build's latest. An empty bucket's gates are written, a supported `formats`-only bucket moved to
+/// `metadata.json`; gates another host's boot or `cladefsctl ratchet` moves meanwhile are ratcheted
+/// from what they wrote (CAS), never lowered. Refuses pre-ratchet or storage < 6 buckets. Returns
+/// them.
 async fn ratchet_to_latest(
     home: &bucket_cell::object_bucket::ObjectBucket,
 ) -> anyhow::Result<formats::Gates> {

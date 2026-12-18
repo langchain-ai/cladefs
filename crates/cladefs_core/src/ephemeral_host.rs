@@ -1428,7 +1428,7 @@ async fn verify_ephemeral_segments_under(
         };
         let footer = match extent_frame::segment::Footer::decode(
             footer_bytes,
-            bucket_cell::layout::FORMAT,
+            bucket_cell::layout::DATA_FOOTER_FORMAT,
         ) {
             Ok(footer) => footer,
             Err(err) => {

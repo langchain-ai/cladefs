@@ -66,50 +66,6 @@ pub(super) fn formats_lines(gates: formats::Gates) -> String {
     )
 }
 
-/// cladefs: what `migrate-to-states` prints of its migration summary.
-pub(super) fn migrate_lines(report: &bucket_cell::migrate::Report) -> String {
-    format!(
-        "dry_run {}\n\
-         storage_from {}\n\
-         storage_to {}\n\
-         target_format {}\n\
-         identity_migrated {}\n\
-         buckets_migrated {}\n\
-         objectid_migrated {}\n\
-         objectid_already_39 {}\n\
-         cells_scanned {}\n\
-         heads_live_migrated {}\n\
-         heads_unclaimed_migrated {}\n\
-         heads_deleted_migrated {}\n\
-         heads_already_39 {}\n\
-         states_written {}\n\
-         collector_leases_migrated {}\n\
-         references_migrated {}\n\
-         retired_migrated {}\n\
-         mirrors_migrated {}\n\
-         metadata_already_39 {}\n",
-        u8::from(report.dry_run),
-        report.storage_from,
-        report.storage_to,
-        report.target_format,
-        u8::from(report.identity_migrated),
-        u8::from(report.buckets_migrated),
-        report.objectid_migrated,
-        report.objectid_already_39,
-        report.cells_scanned,
-        report.heads_live_migrated,
-        report.heads_unclaimed_migrated,
-        report.heads_deleted_migrated,
-        report.heads_already_39,
-        report.states_written,
-        report.collector_leases_migrated,
-        report.references_migrated,
-        report.retired_migrated,
-        report.mirrors_migrated,
-        report.metadata_already_39,
-    )
-}
-
 /// cladefs: what `buckets` prints of `registry`: `version VERSION`, then each bucket, a line each,
 /// its number and the details recorded, `name=value` (TASK-633.9).
 pub(super) fn buckets_lines(registry: &bucket_cell::identity::Registry) -> String {

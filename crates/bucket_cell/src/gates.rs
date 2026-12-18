@@ -143,8 +143,8 @@ async fn found(bucket: &impl Bucket) -> Result<Found, Error> {
     Ok(stored(bucket).await?.map_or(Found::PreRatchet, Found::Stored))
 }
 
-fn pre_ratchet_gates() -> Gates {
-    Gates { storage: OLDEST_STORAGE, removed_fxfs: formats::gates::OLDEST_REMOVED_FXFS }
+pub(crate) fn pre_ratchet_error() -> Error {
+    Error::Gates(formats::gates::incompatible_storage(1))
 }
 
 /// `bucket`'s gates, or `Ok(None)` if it has none.
@@ -161,8 +161,8 @@ pub async fn metadata(bucket: &impl Bucket) -> Result<Option<Metadata>, Error> {
 /// What [`update`] found of a bucket's gates, and left.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ratcheted {
-    /// The gates the bucket's hosts were held to: its own, the oldest for a pre-ratchet bucket,
-    /// those it was to be formatted at for an empty one.
+    /// The gates the bucket's hosts were held to: its own gates, or those it was to be formatted
+    /// at for an empty bucket.
     pub from: Gates,
     /// Its gates now.
     pub to: Gates,
@@ -186,7 +186,7 @@ async fn update(
         let found = found(bucket).await?;
         let from = match &found {
             Found::Stored(stored) => stored.gates(),
-            Found::PreRatchet => pre_ratchet_gates(),
+            Found::PreRatchet => return Err(pre_ratchet_error()),
             Found::Empty => empty,
         };
         from.validate()?;
@@ -215,13 +215,11 @@ async fn update(
                 // Its history unknown: every version up to its gates'.
                 (OLDEST_STORAGE..=from.storage).collect()
             }
-            // Its hosts' writes, of the oldest; or none.
-            Found::PreRatchet | Found::Empty => {
-                match bucket::create(bucket, layout::FORMATS, from.encode()).await? {
-                    Created::Created(_) => BTreeSet::from([from.storage]),
-                    Created::Exists(_) => continue,
-                }
-            }
+            Found::Empty => match bucket::create(bucket, layout::FORMATS, from.encode()).await? {
+                Created::Created(_) => BTreeSet::from([from.storage]),
+                Created::Exists(_) => continue,
+            },
+            Found::PreRatchet => unreachable!("returned above"),
         };
         let metadata = Metadata::new(from, held).moved_to(to).encode();
         match bucket::create(bucket, layout::METADATA, metadata).await? {
@@ -232,9 +230,8 @@ async fn update(
 }
 
 /// Ensures `bucket` has its gates, writing [`Gates::current()`] in a brand-new empty bucket and
-/// the oldest in a pre-ratchet one, which leaves it gated as its hosts write (board 15127, review
-/// 243 finding 1267), and moving it to [`layout::METADATA`] if it isn't there. Validates and
-/// returns them.
+/// moving a supported `formats`-only bucket to [`layout::METADATA`]. Refuses pre-ratchet buckets
+/// and buckets gated outside this build's supported range (`OLDEST_STORAGE..=CURRENT_STORAGE`).
 pub async fn ensure_formatted(bucket: &impl Bucket) -> Result<Gates, Error> {
     let initial = Gates::current();
     // cladefs: in this crate's own tests, the storage version `CLADEFS_TEST_STORAGE` names, as its
@@ -306,11 +303,9 @@ pub async fn spread_to_member<B: Bucket>(
 /// Loads `bucket`'s gates and installs them into `ratchet`, writing nothing, for a tool that
 /// reads a bucket without formatting it (the collector, a standalone shred).
 ///
-/// - If it has gates: validates them against this build (failing hard if either knob was
-///   ratcheted past what this build supports) and loads them into `ratchet`.
-/// - If it has none and holds objects (pre-ratchet): pins `ratchet` to
-///   `OLDEST_STORAGE`/`OLDEST_REMOVED_FXFS` so pre-ratchet buckets stay compatible with older
-///   builds until an operator explicitly ratchets forward (board 15048, review 241 finding 1246).
+/// - If it has gates: validates them against this build (failing hard if either knob is outside
+///   this build's supported range) and loads them into `ratchet`.
+/// - If it has none and holds objects (pre-ratchet): fails hard with [`GateError::IncompatibleGate`].
 /// - If it has none and is completely empty: leaves `ratchet` at `Gates::current()`.
 pub async fn load_for_host(
     bucket: &impl Bucket,
@@ -322,10 +317,7 @@ pub async fn load_for_host(
             ratchet.load(gates)?;
             Ok(Some(gates))
         }
-        Found::PreRatchet => {
-            ratchet.load(pre_ratchet_gates())?;
-            Ok(None)
-        }
+        Found::PreRatchet => Err(pre_ratchet_error()),
         Found::Empty => Ok(None),
     }
 }
@@ -333,8 +325,7 @@ pub async fn load_for_host(
 /// Formats a daemon's home `bucket`'s gates at its boot, as [`ensure_formatted`] does, before the
 /// daemon writes anything else to it, and installs them into `ratchet`. A daemon booting on an
 /// empty bucket that left it unformatted would make it non-empty with its first object of any
-/// other kind, and every host booting after it, and every formatting, would take it for
-/// pre-ratchet, refusing disk cells for good (board 16149).
+/// other kind, and every host booting after it would refuse the bucket as pre-ratchet (board 16149).
 pub async fn format_for_host(bucket: &impl Bucket, ratchet: &Ratchet) -> Result<Gates, Error> {
     let gates = ensure_formatted(bucket).await?;
     ratchet.load(gates)?;
@@ -345,17 +336,14 @@ pub async fn format_for_host(bucket: &impl Bucket, ratchet: &Ratchet) -> Result<
 /// its own (board 17383, review 1153): installed into `ratchet`, writing nothing but an empty
 /// bucket's, formatted before anything else lands in it (board 16149). Returns whether they are
 /// in its metadata already; if not, [`format_for_host`] moves them there once the boot has checked
-/// the bucket.
+/// the bucket. Refuses pre-ratchet buckets and buckets outside this build's supported storage range.
 pub async fn load_or_format_empty(bucket: &impl Bucket, ratchet: &Ratchet) -> Result<bool, Error> {
     match found(bucket).await? {
         Found::Stored(stored) => {
             ratchet.load(stored.gates())?;
             Ok(matches!(stored, Stored::Metadata(..)))
         }
-        Found::PreRatchet => {
-            ratchet.load(pre_ratchet_gates())?;
-            Ok(false)
-        }
+        Found::PreRatchet => Err(pre_ratchet_error()),
         Found::Empty => {
             format_for_host(bucket, ratchet).await?;
             Ok(true)
@@ -365,22 +353,21 @@ pub async fn load_or_format_empty(bucket: &impl Bucket, ratchet: &Ratchet) -> Re
 
 /// Single-shot version of [`load_for_host`] for reaching another bucket in a multi-bucket
 /// registry (`Registered::reach`, board 15151): asks once (never retrying an unreachable bucket
-/// forever, board 5528), rejects future-ratcheted buckets with `Error::Gates`, and pins
-/// pre-ratchet member buckets (already verified to hold `identity`) to `OLDEST_STORAGE`.
+/// forever, board 5528), and fails hard on unsupported or missing (pre-ratchet) gates.
 #[cfg(feature = "full")]
 pub(crate) async fn load_once_for_host(
     bucket: &impl Bucket,
     ratchet: &Ratchet,
-) -> Result<Option<Gates>, Error> {
-    let gates = get_once(bucket).await?;
-    ratchet.load(gates.unwrap_or_else(pre_ratchet_gates))?;
+) -> Result<Gates, Error> {
+    let gates = get_once(bucket).await?.ok_or_else(pre_ratchet_error)?;
+    ratchet.load(gates)?;
     Ok(gates)
 }
 
 /// Single-shot version of [`load_for_host`] for URL-opened buckets (`host_cell::bucket_on`,
 /// board 15226): asks once without retrying forever on unreachable URLs, fails hard on
-/// future-ratcheted or corrupt gates, pins non-empty pre-ratchet buckets to
-/// `OLDEST_STORAGE`/`OLDEST_REMOVED_FXFS`, and leaves brand-new empty buckets at `Gates::current()`.
+/// unsupported, corrupt, or non-empty pre-ratchet buckets, and leaves brand-new empty buckets at
+/// `Gates::current()`.
 #[cfg(feature = "full")]
 pub async fn load_once_or_empty(
     bucket: &impl Bucket,
@@ -398,9 +385,9 @@ pub async fn load_once_or_empty(
                 if !listed.objects.is_empty() || !listed.prefixes.is_empty() {
                     // A formatting's, perhaps, landed since the gates were read, as `found` reads
                     // them again (board 16149).
-                    let gates = get_once(bucket).await?;
-                    ratchet.load(gates.unwrap_or_else(pre_ratchet_gates))?;
-                    return Ok(gates);
+                    let gates = get_once(bucket).await?.ok_or_else(pre_ratchet_error)?;
+                    ratchet.load(gates)?;
+                    return Ok(Some(gates));
                 }
                 match listed.next {
                     Some(next) => after = Some(next),
@@ -533,7 +520,7 @@ mod tests {
     /// on its gates move in its metadata alone, keeping what a newer build added there.
     #[test]
     fn buckets_move_to_metadata_with_every_storage_version_they_hold() {
-        use formats::gates::{CURRENT_REMOVED_FXFS, CURRENT_STORAGE, OLDEST_STORAGE};
+        use formats::gates::{CURRENT_REMOVED_FXFS, CURRENT_STORAGE};
         block_on(async {
             let at = |storage| Gates { storage, removed_fxfs: CURRENT_REMOVED_FXFS };
             let v1 = |gates: Gates| {
@@ -543,36 +530,115 @@ mod tests {
                 )
             };
 
-            // Gated in `formats` v1: its history unknown, every version up to its gates'.
+            // Gated in `formats` v1: its history unknown, every supported version up to its gates'.
             let gated = memory();
-            bucket::create(&gated, layout::FORMATS, v1(at(3)).into_bytes()).await.unwrap();
-            assert_eq!(get(&gated).await.unwrap(), Some(at(3)));
-            assert_eq!(ensure_formatted(&gated).await.unwrap(), at(3));
+            bucket::create(&gated, layout::FORMATS, v1(at(7)).into_bytes()).await.unwrap();
+            assert_eq!(get(&gated).await.unwrap(), Some(at(7)));
+            assert_eq!(ensure_formatted(&gated).await.unwrap(), at(7));
             let (metadata, version) = held(&gated).await;
             assert_eq!(version, MOVED);
-            assert_eq!(metadata.gates(), at(3));
-            assert_eq!(metadata.storage_versions, BTreeSet::from([1, 2, 3]));
+            assert_eq!(metadata.gates(), at(7));
+            assert_eq!(metadata.storage_versions, BTreeSet::from([6, 7]));
             // Ratcheted: in its metadata alone, `formats` left as the move left it.
             let ratcheted = ratchet(&gated, Some(CURRENT_STORAGE), None).await.unwrap();
             assert_eq!(
                 (ratcheted.from, ratcheted.to, ratcheted.wrote),
-                (at(3), at(CURRENT_STORAGE), true)
+                (at(7), at(CURRENT_STORAGE), true)
             );
             let (metadata, _) = held(&gated).await;
-            assert_eq!(metadata.storage_versions, BTreeSet::from([1, 2, 3, CURRENT_STORAGE]));
+            assert_eq!(metadata.storage_versions, BTreeSet::from([6, 7, CURRENT_STORAGE]));
             let formats = bucket::get(&gated, layout::FORMATS).await.unwrap().unwrap();
-            assert_eq!(Gates::decode(&formats.bytes).unwrap(), at(3));
+            assert_eq!(Gates::decode(&formats.bytes).unwrap(), at(7));
             assert_eq!(get(&gated).await.unwrap(), Some(at(CURRENT_STORAGE)));
 
-            // Pre-ratchet: its hosts' writes, of the oldest.
+            // Pre-ratchet (non-empty without gates) and storage < 6 are refused without writing.
             let pre_ratchet = memory();
             bucket::create(&pre_ratchet, "some-object", b"x".to_vec()).await.unwrap();
-            assert_eq!(ensure_formatted(&pre_ratchet).await.unwrap(), Gates::oldest());
-            let (metadata, version) = held(&pre_ratchet).await;
-            assert_eq!(
-                (metadata.storage_versions, version),
-                (BTreeSet::from([OLDEST_STORAGE]), MOVED)
-            );
+            let probe = Ratchet::current();
+            for res in [
+                ensure_formatted(&pre_ratchet).await.map(drop),
+                load_for_host(&pre_ratchet, &probe).await.map(drop),
+                load_or_format_empty(&pre_ratchet, &probe).await.map(drop),
+                load_once_for_host(&pre_ratchet, &probe).await.map(drop),
+                load_once_or_empty(&pre_ratchet, &probe).await.map(drop),
+                ratchet(&pre_ratchet, Some(CURRENT_STORAGE), None).await.map(drop),
+            ] {
+                assert!(
+                    matches!(
+                        res,
+                        Err(Error::Gates(formats::GateError::IncompatibleGate {
+                            knob: "storage",
+                            gated: 1,
+                            ..
+                        }))
+                    ),
+                    "pre-ratchet bucket must be refused, got {res:?}"
+                );
+            }
+            assert!(bucket::get(&pre_ratchet, layout::FORMATS).await.unwrap().is_none());
+            assert!(bucket::get(&pre_ratchet, layout::METADATA).await.unwrap().is_none());
+
+            let old_bucket = memory();
+            bucket::create(
+                &old_bucket,
+                layout::METADATA,
+                Metadata::new(at(5), BTreeSet::from([5])).encode(),
+            )
+            .await
+            .unwrap();
+            for res in [
+                ensure_formatted(&old_bucket).await.map(drop),
+                load_for_host(&old_bucket, &probe).await.map(drop),
+                load_or_format_empty(&old_bucket, &probe).await.map(drop),
+                load_once_for_host(&old_bucket, &probe).await.map(drop),
+                load_once_or_empty(&old_bucket, &probe).await.map(drop),
+                ratchet(&old_bucket, Some(CURRENT_STORAGE), None).await.map(drop),
+            ] {
+                assert!(
+                    matches!(
+                        res,
+                        Err(Error::Gates(formats::GateError::IncompatibleGate {
+                            knob: "storage",
+                            gated: 5,
+                            ..
+                        }))
+                    ),
+                    "storage-5 bucket must be refused, got {res:?}"
+                );
+            }
+            // identity::format and identity::add also refuse pre-ratchet and storage-5 buckets.
+            assert!(matches!(
+                identity::format(&pre_ratchet, &identity::Details::default()).await,
+                Err(Error::Gates(formats::GateError::IncompatibleGate {
+                    knob: "storage",
+                    gated: 1,
+                    ..
+                }))
+            ));
+            assert!(matches!(
+                identity::format(&old_bucket, &identity::Details::default()).await,
+                Err(Error::Gates(formats::GateError::IncompatibleGate {
+                    knob: "storage",
+                    gated: 5,
+                    ..
+                }))
+            ));
+            let good_root = memory();
+            identity::format(&good_root, &identity::Details::default()).await.unwrap();
+            assert!(matches!(
+                identity::add(
+                    &good_root,
+                    &identity::Details::default(),
+                    &old_bucket,
+                    identity::Details { url: Some("memory:///old".into()), ..Default::default() },
+                )
+                .await,
+                Err(Error::Gates(formats::GateError::IncompatibleGate {
+                    knob: "storage",
+                    gated: 5,
+                    ..
+                }))
+            ));
 
             // Empty: what it is formatted at alone.
             let empty = memory();
@@ -586,24 +652,24 @@ mod tests {
             // A move cut short, `formats` v2 written and its metadata not: read from `formats`,
             // finished as one of `formats` v1 is.
             let cut_short = memory();
-            bucket::create(&cut_short, layout::FORMATS, at(2).encode()).await.unwrap();
-            assert_eq!(get(&cut_short).await.unwrap(), Some(at(2)));
-            spread(at(4), &cut_short).await.unwrap();
+            bucket::create(&cut_short, layout::FORMATS, at(6).encode()).await.unwrap();
+            assert_eq!(get(&cut_short).await.unwrap(), Some(at(6)));
+            spread(at(8), &cut_short).await.unwrap();
             let (metadata, version) = held(&cut_short).await;
-            assert_eq!(metadata.gates(), at(4));
-            assert_eq!((metadata.storage_versions, version), (BTreeSet::from([1, 2, 4]), MOVED));
+            assert_eq!(metadata.gates(), at(8));
+            assert_eq!((metadata.storage_versions, version), (BTreeSet::from([6, 8]), MOVED));
 
             // A newer build's field, kept through a ratchet; a ratchet past this build refused,
             // writing nothing.
             let newer = memory();
-            let mut metadata = Metadata::new(at(1), BTreeSet::new());
+            let mut metadata = Metadata::new(at(6), BTreeSet::new());
             metadata.unknown.insert("scanned".into(), serde_json::json!({"through": 1}));
             bucket::create(&newer, layout::METADATA, metadata.encode()).await.unwrap();
-            ratchet(&newer, Some(2), None).await.unwrap();
+            ratchet(&newer, Some(7), None).await.unwrap();
             let object = bucket::get(&newer, layout::METADATA).await.unwrap().unwrap();
             let moved = Metadata::decode(&object.bytes).unwrap();
             assert_eq!(moved.unknown, metadata.unknown);
-            assert_eq!(moved.storage_versions, BTreeSet::from([1, 2]));
+            assert_eq!(moved.storage_versions, BTreeSet::from([6, 7]));
             let future = Metadata::new(at(CURRENT_STORAGE + 1), BTreeSet::new());
             let ahead = memory();
             bucket::create(&ahead, layout::METADATA, future.encode()).await.unwrap();

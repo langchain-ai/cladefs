@@ -366,9 +366,9 @@ impl Registered {
                 .map_err(|err| crate::Error::Read(format!("bucket {number} at {url}: {err}")))?,
         };
         crate::identity::verified(entry, crate::identity::get_once(&bucket).await?)?;
-        // Load and validate the member bucket's storage format gate (board 15151): rejects
-        // future-ratcheted member buckets with `Error::Gates` and pins storage-1 / pre-ratchet
-        // member buckets so `member.ratchet()` never silently defaults to v36.
+        // Load and validate the member bucket's storage format gate (board 15151): refuses
+        // out-of-range or pre-ratchet member buckets with `Error::Gates` and pins the member's
+        // ratchet to what the bucket authorizes.
         crate::gates::load_once_for_host(&bucket, bucket.ratchet()).await?;
         Ok(bucket)
     }

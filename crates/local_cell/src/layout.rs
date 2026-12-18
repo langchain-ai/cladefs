@@ -47,22 +47,16 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 /// file recording dead extents punched via `FALLOC_FL_PUNCH_HOLE` prior to coalesced upload.
 pub const FORMAT: formats::Format = formats::Format::new("cell directory", 18, 21);
 
-/// Cell directory format written when a bucket's `storage` ratchet is below `STORAGE_DISK_KIND`
-/// (v1 or v2, doc-28), keeping local directories readable across rolling upgrades and rollbacks.
-pub const FORMAT_STORAGE_V2: u32 = 19;
-
-/// Cell directory format written when a bucket's `storage` ratchet is at least `STORAGE_DISK_KIND`
-/// (v3) and below `STORAGE_LOCAL_PUNCH_TAIL` (v9, doc-28).
-pub const FORMAT_STORAGE_V3: u32 = 20;
+/// Cell directory format written when a bucket's `storage` ratchet is below
+/// `STORAGE_LOCAL_PUNCH_TAIL` (v9, doc-28).
+pub const FORMAT_STORAGE_V6: u32 = 20;
 
 /// Returns the cell directory format version to write for a bucket gated at `storage` (doc-28).
 pub const fn format_for_storage(storage: u32) -> u32 {
     if storage >= bucket_cell::layout::STORAGE_LOCAL_PUNCH_TAIL {
         FORMAT.current
-    } else if storage >= bucket_cell::layout::STORAGE_DISK_KIND {
-        FORMAT_STORAGE_V3
     } else {
-        FORMAT_STORAGE_V2
+        FORMAT_STORAGE_V6
     }
 }
 
@@ -245,17 +239,9 @@ impl CellFile {
         ))
     }
 
-    /// Formats `self` for a bucket gated at `storage` (doc-28): writes v20 when `storage >= 3`,
-    /// or v19 when `storage < 3` (refusing `Kind::Disk` with `bucket_cell::Error::FormatGated`).
+    /// Formats `self` for a bucket gated at `storage` (doc-28): writes v21 when `storage >= 9`,
+    /// or v20 otherwise.
     pub(crate) fn text_for_storage(&self, storage: u32) -> Result<String, Error> {
-        if storage < bucket_cell::layout::STORAGE_DISK_KIND && self.kind == Some(Kind::Disk) {
-            return Err(bucket_cell::Error::FormatGated {
-                family: "storage",
-                needed: bucket_cell::layout::STORAGE_DISK_KIND,
-                gated: storage,
-            }
-            .into());
-        }
         Ok(self.text_as(format_for_storage(storage)))
     }
 

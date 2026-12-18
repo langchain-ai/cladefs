@@ -1421,26 +1421,6 @@ async fn commit_staged(
     detached.await.unwrap_or_else(|unfinished| Err(Status::unavailable(unfinished.to_string())))
 }
 
-/// Fails fast with a clear `FAILED_PRECONDITION` (`ENOTSUP`) message and warning log when the
-/// bucket's storage format gate is below `STORAGE_DISK_KIND` (3), pointing the operator at
-/// `cladefsctl ratchet <URL>`.
-fn check_disk_storage_gate(daemon: &Daemon, what: &str) -> Result<(), Status> {
-    let gated = daemon.host.bucket_host().ratchet().storage();
-    let needed = bucket_cell::layout::STORAGE_DISK_KIND;
-    if gated < needed {
-        let url = cladefs_core::host_cell::host_bucket_url_on(&daemon.host)
-            .filter(|u| !u.contains('@') && !u.contains('?'))
-            .unwrap_or_else(|| "URL".to_owned());
-        let message = format!(
-            "bucket storage format gate is {gated}, disk cells require storage version {needed}; \
-             run `cladefsctl ratchet {url}` to raise it"
-        );
-        log::warn!("cladefsd: {what}: {message}");
-        return Err(saying(Errno::ENOTSUP, message));
-    }
-    Ok(())
-}
-
 /// Imports an OCI image layout, tar archive, or host directory into a new managed `F_DISK`
 /// `block_device::BlockDevice` cell formatted as ext4 or XFS.
 async fn import_disk(
@@ -1454,7 +1434,6 @@ async fn import_disk(
     if options.ephemeral && options.make_version {
         return Err(status(Errno::EINVAL));
     }
-    check_disk_storage_gate(daemon, "importing disk cell")?;
     room_for_a_cell(daemon)?;
     let (disk, staging) = stage_for(daemon, tenant).await?;
     let (made, version) = match cells::import_disk(
@@ -1711,10 +1690,7 @@ impl Cladefsd for Control {
             Ok(CellKind::Fxfs) => Kind::Disk,
             Ok(CellKind::Sqlite) => Kind::Sqlite,
             Ok(CellKind::Memory) => Kind::Memory,
-            Ok(CellKind::Disk) => {
-                check_disk_storage_gate(&self.daemon, "creating disk cell")?;
-                Kind::Disk
-            }
+            Ok(CellKind::Disk) => Kind::Disk,
             Err(_) => return Err(status(Errno::EINVAL)),
         };
         let pool = Arc::clone(self.disk_pool()?);

@@ -86,8 +86,8 @@ pub(crate) fn encode_appendix_as(numbered: &[(u64, u64, u64)], format: u32) -> V
     bytes
 }
 
-/// Decodes a checkpoint's versioned appendix, checking its version against [`layout::FORMAT`] and
-/// refusing trailing bytes (doc-28, board 10038).
+/// Decodes a checkpoint's versioned appendix, checking its version against
+/// [`layout::DATA_FOOTER_FORMAT`] and refusing trailing bytes (doc-28, board 10038).
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub(crate) fn decode_appendix(bytes: &[u8]) -> Result<Vec<(u64, u64, u64)>, Error> {
     let (version, rest) = layout::check_version(bytes)?;
@@ -96,7 +96,7 @@ pub(crate) fn decode_appendix(bytes: &[u8]) -> Result<Vec<(u64, u64, u64)>, Erro
             .with_limit(rest.len() as u64)
             .deserialize(rest)
             .map_err(|err| Error::Corrupt(err.to_string())),
-        _ => unreachable!("FORMAT.check enforces oldest..=current"),
+        _ => unreachable!("DATA_FOOTER_FORMAT.check enforces oldest..=current"),
     }
 }
 
@@ -150,7 +150,7 @@ pub(crate) fn decode_under_with_key(
     paths: layout::Paths,
 ) -> Result<(State, extent_frame::KeyId), Error> {
     let (table::Decoded { footer, entries, appendix }, auth_key) =
-        table::decode_with_key(bytes, keys, layout::FORMAT)?;
+        table::decode_with_key(bytes, keys, layout::DATA_FOOTER_FORMAT)?;
     let mut state: State = decode_state(&footer.rest)?;
     if state.through == Some(u64::MAX) {
         return Err(Error::Corrupt(format!(
@@ -202,7 +202,7 @@ impl Table {
     /// at decode (board 15303).
     #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub(crate) fn decode(footer: &[u8]) -> Result<Self, Error> {
-        let footer = TableFooter::decode(footer, layout::FORMAT)?;
+        let footer = TableFooter::decode(footer, layout::DATA_FOOTER_FORMAT)?;
         let state: State = decode_state(&footer.rest)?;
         if state.through == Some(u64::MAX) {
             return Err(Error::Corrupt(format!(

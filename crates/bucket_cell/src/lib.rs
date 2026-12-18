@@ -176,8 +176,6 @@ pub mod local;
 #[cfg(feature = "full")]
 pub mod lru;
 #[cfg(feature = "full")]
-pub mod migrate;
-#[cfg(feature = "full")]
 pub mod mirror;
 #[cfg(not(feature = "full"))]
 pub mod mirror {

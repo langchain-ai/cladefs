@@ -1,5 +1,0 @@
-Identity {
-    format: 31,
-    number: 3,
-    id: 16045690984503050243,
-}

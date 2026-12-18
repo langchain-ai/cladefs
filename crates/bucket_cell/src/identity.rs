@@ -147,7 +147,7 @@ fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, Error> {
     let format: u32 = layout::decode(bytes.get(..4).unwrap_or(bytes))?;
     let format = layout::FORMAT.check(format).map_err(|_| Error::BucketFormat(format))?;
     match format {
-        31.. => layout::decode(bytes),
+        39.. => layout::decode(bytes),
         _ => unreachable!("FORMAT.check enforces oldest..=current"),
     }
 }
@@ -498,6 +498,9 @@ pub async fn add_with<E: From<Error>>(
         return Err(Error::Formatted(ROOT).into());
     }
     let new_gates = crate::gates::get(new).await?;
+    if let Some(ours) = new_gates {
+        ours.validate().map_err(Error::from)?;
+    }
     let (entry, registry) = loop {
         let (registry, version) = registry_versioned(root)
             .await?
@@ -588,15 +591,14 @@ pub async fn record_master_key(
         Some(ours) if ours.number != ROOT => return Err(Error::NotRoot(ours.number)),
         _ => {}
     }
-    // Read the root bucket's own `formats` gate rather than trusting an uninitialized handle's
-    // build-current default (board 15048, review 241 finding 1245); pre-ratchet roots stay at
-    // `OLDEST_STORAGE`.
+    // Read the root bucket's own gates rather than trusting an uninitialized handle's
+    // build-current default (board 15048, review 241 finding 1245); refuse pre-ratchet roots.
     let storage = match crate::gates::get(root).await? {
         Some(gates) => {
             gates.validate()?;
             gates.storage
         }
-        None => formats::gates::OLDEST_STORAGE,
+        None => return Err(crate::gates::pre_ratchet_error()),
     };
     let write_format = layout::format_for_storage(storage);
     loop {
@@ -635,8 +637,8 @@ pub fn verified(entry: &Entry, found: Option<Identity>) -> Result<Identity, Erro
 }
 
 /// Copies `registry` to `bucket`'s root, unless it holds one as new or newer: no copy goes back.
-/// Encodes using `bucket`'s own `formats` gate so a member bucket still lagging at storage 1 after
-/// an interrupted cluster ratchet never receives a v36 registry (board 15127, review 243 #1270).
+/// Encodes using `bucket`'s own gates so a member bucket lagging after an interrupted cluster
+/// ratchet stays readable by hosts at its gated version (board 15127, review 243 #1270).
 #[cfg(feature = "full")]
 pub async fn spread(registry: &Registry, bucket: &impl Bucket) -> Result<(), Error> {
     let dest_storage = match crate::gates::get(bucket).await? {
@@ -644,7 +646,7 @@ pub async fn spread(registry: &Registry, bucket: &impl Bucket) -> Result<(), Err
             gates.validate()?;
             gates.storage
         }
-        None => formats::gates::OLDEST_STORAGE,
+        None => return Err(crate::gates::pre_ratchet_error()),
     };
     let mut encoded = registry.clone();
     encoded.format = layout::format_for_storage(dest_storage);

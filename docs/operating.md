@@ -1344,9 +1344,10 @@ Every persistent on-disk and bucket format family is **frozen** under `formats/<
   family's frozen `oldest` through `current` (`oldest..=current`), converting on read without
   in-place rewrites.
 - **New versions wait for the ratchet:** each bucket stores a monotonic ratchet in its
-  `metadata.json` (`storage` version `1..=9`, the frozen retired `fxfs` 66, and
+  `metadata.json` (`storage` version `6..=9`, the frozen retired `fxfs` 66, and
   `storage_versions`: every storage version the bucket may hold objects of, shown by
-  `cladefsctl formats`). During a rolling upgrade,
+  `cladefsctl formats`). Buckets gated below `storage` 6 or lacking gates while non-empty are
+  refused hard. During a rolling upgrade,
   upgraded daemons read all older versions while continuing to write the bucket's current gated
   `storage` version so old and new hosts interoperate and rollbacks remain safe.
 - **Ratcheting forward:** once **all** hosts and `cladefs-gc` run the new build and you no longer
@@ -1370,7 +1371,7 @@ Every persistent on-disk and bucket format family is **frozen** under `formats/<
   ratchet = "latest"   # default "manual": only `cladefsctl ratchet` advances the gates
   ```
   Each `cladefsd` then ratchets its home bucket to its build's latest `storage` at boot, before it
-  writes anything (a pre-ratchet bucket included), and logs the old and new `storage` when it
+  writes anything, and logs the old and new `storage` when it
   does. It then spreads the gates to every other bucket of its registry, each checked to be the
   bucket recorded, as `cladefsctl ratchet` does, in the background: a member out of reach delays
   no boot and is retried until reached. Concurrent boots and `cladefsctl ratchet` race safely
@@ -1382,12 +1383,7 @@ Every persistent on-disk and bucket format family is **frozen** under `formats/<
 
 | `storage` | Bucket layout | Features ungated |
 |---|---|---|
-| 1 | 35 | Baseline frozen storage profile |
-| 2 | 36 | `Head::promoting` (ephemeral cell promotion) |
-| 3 | 37 (+ cell dir v20) | `CELL_KIND_DISK` (`VIRTIO_EXTENT_F_DISK` / `/dev/vextN`) |
-| 4 | 37 (+ block device v3) | Root-indexed block-device delta journal for small flushes |
-| 5 | 38 | Host-shared multi-cell fast WAL (legacy, decode-only) |
-| 6 | 39 | Taking record + per-epoch states (`<C>e/<E>/state/<n>`), GET-acknowledged commits |
+| 6 | 39 | Baseline supported profile: taking record + per-epoch states (`<C>e/<E>/state/<n>`), GET-acknowledged commits |
 | 7 | 40 (+ local wal v1) | `FSYNC_LEVEL_WAL` (`[wal]` host-shared POSIX WAL, `Record::wal`) |
 | 8 | 41 | `Kind::ReaderPin` expiring GC pins for placement-free read-only opens |
 | 9 | 41 (+ cell dir v21) | In-place `Encryption::Sectors` local segments, authenticated local punch-tail journals |
@@ -1398,11 +1394,11 @@ Every persistent on-disk and bucket format family is **frozen** under `formats/<
 |---|---|---|
 | VM process ↔ daemon wire (`cladefs_wire::VERSION`) | `42` (unfrozen, exact) | Upgrade `cladefsd`, Firecracker, and `libsqlite_cladefs_ext.so` together. A version mismatch fails `OPEN` with `EPROTONOSUPPORT`. |
 | Virtio device protocol (`VIRTIO_EXTENT_VERSION`) | `10` (unfrozen, exact) | Guest `virtio_extent` driver and Firecracker must match, and restored snapshots must match the VMM's protocol version. |
-| Bucket layout (`bucket_cell::layout::FORMAT`) | Frozen `31..=41` | Reads 31–41; writes version gated by `storage` ratchet (`35`–`41`). Refuses `< 31` or `> 41` with `ENOTSUP`. |
+| Bucket layout (`bucket_cell::layout::FORMAT`) | Frozen `39..=41` | Reads 39–41; writes version gated by `storage` ratchet (`39`–`41`, `storage` `6..=9`). Refuses `< 39` or `> 41` with `ENOTSUP`. |
 | Format gates (`formats::gates::FORMAT`) | Frozen `1..=2` | Bucket `formats` object: v1 held the gates before `metadata.json`; v2 marks a bucket moved to it, refused by builds before the move. |
 | Bucket metadata (`bucket_cell::metadata::FORMAT`) | Frozen `1..=1` | `metadata.json`: gates and `storage_versions`. Unknown fields are read past and kept; a field is added with no version bump. |
 | Bucket events (`bucket_cell::events::FORMAT`) | Frozen `1..=1` | Global control-plane bucket events. |
-| Cell directories (`local_cell::layout::FORMAT`) | Frozen `18..=20` | `store`, WAL slots, segment logs, local checkpoints (`18`–`20`; v20 adds `Kind::Disk`). Refused with `ENOTSUP` outside range. |
+| Cell directories (`local_cell::layout::FORMAT`) | Frozen `18..=21` | `store`, WAL slots, segment logs, local checkpoints (`18`–`21`). Refused with `ENOTSUP` outside range. |
 | Cell records (`cladefs_core::cell_dir::FORMAT`) | Frozen `1..=1` | `ancestry` and migration markers in cell directories. |
 | Local POSIX WAL (`local_cell::posix_wal::FORMAT`) | Frozen `1..=1` | Per-disk or shared WAL superblock and segments. Cell use requires `storage >= 7`. |
 | Extent frames (`extent_frame::FORMAT`) | Frozen `3..=3` | Framed object trailers (`cladefs3`). |

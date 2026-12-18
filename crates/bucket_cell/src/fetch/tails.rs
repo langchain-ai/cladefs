@@ -33,7 +33,7 @@ impl Tail {
         let (extents, table) = match layout::kind(key) {
             // cladefs: and those of the commit it goes on with, sealed in it too (TASK-92.41).
             Kind::Segment { .. } => {
-                let decoded = Footer::decode(footer, layout::FORMAT)?;
+                let decoded = Footer::decode(footer, layout::DATA_FOOTER_FORMAT)?;
                 decoded
                     .validate_runs_within(parts.frame.data_len)
                     .map_err(|err| Error::Corrupt(format!("{key}: {err}")))?;

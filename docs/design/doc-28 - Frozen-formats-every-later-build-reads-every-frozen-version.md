@@ -152,7 +152,7 @@ frozen family, `format-gates` v1, under `formats/format-gates/1/`), alongside th
 
 ```text
 cladefs format 1
-storage 1
+storage 6
 fxfs 66
 ```
 
@@ -167,11 +167,12 @@ of board 17383 or later moves the bucket, writing `formats` as format gates v2 (
 then, which every build before the move refuses by name), then `metadata.json`, read alone from then
 on. The move is one-way: hosts and collectors before it no longer open the bucket.
 
-- **`storage`** (`1..=CURRENT_STORAGE`): single linear monotonic version for the host binary release
-  train (`cladefsd`, `cladefs-gc`, `cladefsctl`, VMM). Writers branch directly on
-  `ratchet.storage() >= N` only where a format actually changes between `N-1` and `N`; existing
-  per-format header numbers stay private to each format's decoder (`storage = 1` was the initial
-  baseline; bump by 1 whenever a host storage format change ships).
+- **`storage`** (`OLDEST_STORAGE..=CURRENT_STORAGE`, currently `6..=CURRENT_STORAGE`; bucket layout's
+  `oldest` was raised to 39 / `storage` 6 by hotbed question 738): single linear monotonic version
+  for the host binary release train (`cladefsd`, `cladefs-gc`, `cladefsctl`, VMM). Writers branch
+  directly on `ratchet.storage() >= N` only where a format actually changes between `N-1` and `N`;
+  existing per-format header numbers stay private to each format's decoder (bump by 1 whenever a
+  host storage format change ships).
 - **`fxfs` (`removed_fxfs`, frozen at `66`)**: retired guest Fxfs format version (hotbed question
   673), preserved in the `format-gates` v1 wire format so existing buckets stay readable. Guest
   filesystems now run Linux XFS or ext4 on `/dev/vextN` (`VIRTIO_EXTENT_F_DISK`), so `fxfs` is

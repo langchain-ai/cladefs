@@ -757,15 +757,11 @@ impl Bucket for Direct {
     }
 }
 
-/// cladefs: the keys of the epochs of a cell made in a bucket at the tests' storage gate
-/// ([`crate::object_bucket::default_ratchet`]): every epoch's under its own path from 6 on, a cell
-/// made of 39; format 38's flat below (doc-33, Keys). Tests of a cell their writer or head names
-/// key it by that's paths instead ([`crate::Writer::paths`], [`layout::Head::paths`]).
+/// cladefs: the keys of the epochs of a cell: every epoch's under its own path (doc-33, Keys).
+/// Tests of a cell their writer or head names key it by that's paths instead
+/// ([`crate::Writer::paths`], [`layout::Head::paths`]).
 pub fn paths() -> layout::Paths {
-    match crate::object_bucket::default_ratchet().storage() >= layout::STORAGE_EPOCH_STATES {
-        true => layout::Paths::NEW,
-        false => layout::Paths::FLAT,
-    }
+    layout::Paths::NEW
 }
 
 /// cladefs: the objects of every state of `cell`'s, of every epoch's path, sorted by their epochs
@@ -800,8 +796,7 @@ pub async fn objects(bucket: &impl Bucket, cell: CellId, name: &str) -> Vec<crat
     })
 }
 
-/// cladefs: a ratchet at `storage`, for a bucket gated there (doc-28): one before the ratchet to
-/// layout 39 (storage 5), whose heads are swapped, for tests of what 38 does.
+/// cladefs: a ratchet at `storage`, for a bucket gated at a supported version (`OLDEST_STORAGE..=CURRENT_STORAGE`, doc-28).
 pub fn ratchet_at(storage: u32) -> Arc<formats::Ratchet> {
     let gates =
         formats::gates::Gates { storage, removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS };

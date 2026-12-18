@@ -583,7 +583,7 @@ and check phase (`World::run`'s quiesce).
    - CI fails a probe not marked rare that too few seeds hit, the threshold set for our seed counts.
 5. **Faults aimed at the protocol's state**:
    - a writer cut off from its members but not from the bucket in mid-commit;
-   - a kill between the head swap and its acknowledgement;
+   - a kill between the state write and its GET acknowledgement;
    - one member clogged during a retake.
 6. **The full stack's heal phase**: faults stop, then the run must reach Uploaded, its replicas
    converged, within a bound, and the leak check after. Kills beyond f hosts are downgraded or

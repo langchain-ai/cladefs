@@ -128,10 +128,11 @@ pub(crate) struct Footer {
 impl Footer {
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self, Error> {
         let format: u32 = layout::decode(bytes.get(..4).unwrap_or(bytes))?;
-        let format = layout::FORMAT.check(format).map_err(|_| Error::EvidenceFormat(format))?;
+        let format =
+            layout::DATA_FOOTER_FORMAT.check(format).map_err(|_| Error::EvidenceFormat(format))?;
         match format {
             31.. => layout::decode(bytes),
-            _ => unreachable!("FORMAT.check enforces oldest..=current"),
+            _ => unreachable!("DATA_FOOTER_FORMAT.check enforces oldest..=current"),
         }
     }
 }

@@ -12,7 +12,7 @@ fuzz_target!(|input: &[u8]| {
     let Some((&which, bytes)) = input.split_first() else { return };
     let cell = CellId { tenant: 1, id: 2 << 48 | 5 };
     let _ = match which % 7 {
-        0 => layout::Head::decode(cell, bytes).map(drop),
+        0 => layout::Record::decode(cell, bytes).map(drop),
         1 => layout::Reference::decode(bytes).map(drop),
         2 => layout::Mirror::decode(bytes).map(drop),
         3 => layout::Retired::decode(bytes).map(drop),

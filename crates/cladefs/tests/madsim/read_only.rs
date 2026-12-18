@@ -123,7 +123,7 @@ async fn read_only_deleted_before_state() {
     let own = ObjectBucket::new(objects, "");
     bucket_cell::lifecycle::delete(&own, cell, 11, 11).await.unwrap();
     let head = bucket_cell::head::get(&own, cell).await.unwrap().unwrap();
-    assert!(head.deleted() && head.of_states());
+    assert!(head.deleted());
     let listed = own.list(&cell.prefix()).await.unwrap();
     let at = listed
         .iter()

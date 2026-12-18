@@ -1815,13 +1815,13 @@ async fn read_origin<B: Bucket>(
 
 /// cladefs: the key of the checkpoint of `origin`'s version, and what `read` finds there (doc-33,
 /// Keys; hotbed question 694): at the keys `paths`, those its child's record says its parent's
-/// epochs have; none known (a child of 38, its parent's bucket maybe gated apart), at format 38's
-/// flat key, then at the version's epoch's own path. Read with no read of the parent's bucket, so
-/// that a child of a version mirrored here opens with nothing of it. Finding nothing, its parent's
-/// record read again, whose `paths_from` an offline move of the version's epoch may have lowered
-/// since the fork (board 16396), and the key it gives read, if not tried yet. A parent of no
-/// record leaves the first key: nothing else names one. A miss at the first of two keys tried,
-/// its version mirrored here, is read on from its parent's bucket (board 16424).
+/// epochs have; if none known, tries the flat key then the version's epoch's own path. Read with no
+/// read of the parent's bucket, so that a child of a version mirrored here opens with nothing of
+/// it. Finding nothing, its parent's record is read again, whose `paths_from` an offline move of
+/// the version's epoch may have lowered since the fork (board 16396), and the key it gives is read,
+/// if not tried yet. A parent of no record leaves the first key: nothing else names one. A miss at
+/// the first of two keys tried, its version mirrored here, is read on from its parent's bucket
+/// (board 16424).
 async fn at_origin<T, Read, Found>(
     bucket: &impl Bucket,
     origin: Origin,
@@ -2148,14 +2148,11 @@ impl RecoveredKeys {
         self.head.as_ref().and_then(|head| head.checkpoint)
     }
 
-    /// The epoch whose segments past its end the cell may yet name: its head's; cladefs: of a
-    /// record of 39, the one opened, its newest state's (doc-33, the spec's `CollectView`), the
-    /// record's own but where a take is mid-way, which a pass acts on only by a rule turned off.
+    /// The epoch whose segments past its end the cell may yet name: the one opened, its newest
+    /// state's (doc-33, the spec's `CollectView`), the record's own except where a take is
+    /// mid-way, which a pass acts on only by a rule turned off.
     pub fn epoch(&self) -> u64 {
-        self.head.as_ref().map_or(0, |head| match head.of_states() {
-            true => head.opened_epoch().unwrap_or(head.epoch),
-            false => head.epoch,
-        })
+        self.head.as_ref().map_or(0, |head| head.opened_epoch().unwrap_or(head.epoch))
     }
 }
 
@@ -2490,46 +2487,23 @@ async fn checkpoint_live_keys(
 }
 
 /// cladefs: keys-only recovery of `cell`, forked from `origin`, as the collector needs it
-/// ([`RecoveredKeys`]): as [`recover_layers`] recovers it, from its head, starting again where it
-/// finds what its head names gone and its head changed; reading its base checkpoint's tail alone,
-/// and its parts, a ranged read each, only if a segment since frees or seals again an extent it
-/// names ([`checkpoint_live_keys`]).
-///
-/// cladefs: of a record of 39, from `view` alone, the head the pass read trusted (doc-33, the
-/// spec's `CollectView`): to its newest state's end, as the pass decided to act on it. Something
-/// it names gone, and the cell's head changed since, the pass gives up on the cell
-/// ([`crate::Left::Reread`]) rather than read it anew, untrusted.
-///
-/// cladefs: of a record of 38 or older, read anew from its head, as before; but a head read anew
-/// that is a record of 39 now, the cell converted by a take since the pass read it, the pass gives
-/// up on the cell too ([`crate::Left::Reread`]): read so, untrusted, it is the record joined with
-/// whatever state is newest, a take's late fenced state as well, whose versions a pass must not
-/// go by (the mid-take check ran on the record of 38; rule `collector_reread`, review 909 #5328).
+/// Recovers the live object keys of `cell` from `view`, the head the collector pass read trusted
+/// (doc-33, the spec's `CollectView`): to its newest state's end, reading its base checkpoint's
+/// tail alone and its parts (a ranged read each) only if a segment since frees or seals again an
+/// extent it names ([`checkpoint_live_keys`]). If something it names is gone and the cell's head
+/// changed since, returns [`crate::Left::Reread`] so the pass gives up on the cell rather than
+/// reading it anew untrusted.
 pub(crate) async fn recover_keys<B: Bucket>(
     checkpoints: &Checkpoints<'_, B>,
     cell: CellId,
     origin: Option<Origin>,
-    view: Option<&Head>,
+    view: &Head,
 ) -> Result<RecoveredKeys, Error> {
-    if let Some(view) = view {
-        return match attempt_keys(checkpoints, cell, origin, Some(view.clone())).await {
-            Ok(recovered) => Ok(recovered),
-            Err(Attempt::Restart) => Err(Error::Left(crate::Left::Reread)),
-            Err(Attempt::Failed(error)) => Err(error),
-        };
+    match attempt_keys(checkpoints, cell, origin, Some(view.clone())).await {
+        Ok(recovered) => Ok(recovered),
+        Err(Attempt::Restart) => Err(Error::Left(crate::Left::Reread)),
+        Err(Attempt::Failed(error)) => Err(error),
     }
-    for _ in 0..RESTARTS {
-        let head = head::get(checkpoints.bucket, cell).await?;
-        if crate::rules().collector_reread && head.as_ref().is_some_and(Head::of_states) {
-            return Err(Error::Left(crate::Left::Reread));
-        }
-        match attempt_keys(checkpoints, cell, origin, head).await {
-            Ok(recovered) => return Ok(recovered),
-            Err(Attempt::Restart) => {}
-            Err(Attempt::Failed(error)) => return Err(error),
-        }
-    }
-    Err(Error::Lost(format!("cell {cell}: what its recovery starts from keeps going")))
 }
 
 /// [`recover_keys`]'s attempt from `head`, as [`attempt`] is [`recover_layers`]'s: its base the

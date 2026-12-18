@@ -94,7 +94,8 @@ field frozen at `66`, and `storage_versions`, every version the bucket holds obj
   `Format::check`) and refuse any other by name. Never make backwards-incompatible changes: stored
   data from every frozen version must remain readable indefinitely, with old types and decoders
   preserved and converted on read (e.g., `From<V27> for V28`). Nothing is rewritten in place to
-  convert it.
+  convert it. (Exception: `bucket layout`'s `oldest` was raised from 31 to 39 — `storage` 6 — by
+  hotbed question 738.)
 - **New versions are not written until ungated by the home bucket's ratchet.** Each bucket stores
   its gates in `metadata.json` (`formats::Gates`: active `storage` plus the retired `removed_fxfs`
   field, serialized as `fxfs` 66) at format time (`format-bucket` initializes `storage`
@@ -115,8 +116,8 @@ field frozen at `66`, and `storage_versions`, every version the bucket holds obj
   default implementation (wrappers must explicitly delegate or load the bucket's gate), and
   production encoders must take an explicit format/storage version rather than defaulting to
   `FORMAT.current` (default-to-current helpers stay `#[cfg(any(test, feature = "testing"))]`). Every
-  format bump must test: (a) mixed-version / storage-`N` rollback readability across all writers
-  (including pre-ratchet buckets lacking `formats`), (b) in-flight crash recovery across an upgrade
+  format bump must test: (a) mixed-version / storage-`N` rollback readability across all writers,
+  (b) in-flight crash recovery across an upgrade
   from `N` to `N+1`, and (c) `decode` rejecting illegal combinations of newly added fields. Any new
   TLA+ rule/guard must ship with both a reachability config (`Reaches*.cfg`) and a failing mutation
   (`No*.cfg`).

@@ -308,13 +308,6 @@ impl Default for Collector {
     }
 }
 
-/// cladefs: what a pass over a cell keeps as it reads it, and drops with it.
-#[derive(Default)]
-struct Remembered {
-    /// The heads read, each with the version it was read at, by key.
-    heads: BTreeMap<String, (String, Head)>,
-}
-
 impl Collector {
     pub fn new() -> Self {
         Self::default()
@@ -921,16 +914,7 @@ impl Collector {
                 }
             }
         };
-        let mut remembered = Remembered::default();
-        let survey = remembered.survey(
-            bucket,
-            cell,
-            taken.epoch,
-            Writes::Some,
-            listed,
-            false,
-            &self.shredded,
-        );
+        let survey = survey(bucket, cell, taken.epoch, Writes::Some, listed, false, &self.shredded);
         let Some(pass) = survey.await? else {
             return Ok((Report::default(), None));
         };
@@ -1190,20 +1174,12 @@ impl Collector {
             None => 0,
         };
         let listed = first_listing(bucket, cell).await?;
-        let mut remembered = Remembered::default();
         let shredded_cell =
             cell.tenant != layout::DEFAULT_TENANT && self.shredded.contains(&cell.tenant);
         #[cfg(feature = "full")]
         let listing = listed.as_ref().map(|first| first.digest);
-        let surveyed = remembered.survey(
-            bucket,
-            cell,
-            epoch,
-            Writes::None,
-            listed,
-            shredded_cell,
-            &self.shredded,
-        );
+        let surveyed =
+            survey(bucket, cell, epoch, Writes::None, listed, shredded_cell, &self.shredded);
         Ok(Some(DrySurvey {
             epoch,
             #[cfg(feature = "full")]
@@ -1286,215 +1262,178 @@ enum PassEnd {
     Failed,
 }
 
-impl Remembered {
-    /// What a pass over `cell` of the cell's collector lease's `epoch` finds: every object of the
-    /// cell `listed` before it read anything else ([`first_listing`]), and what the live cells
-    /// and the origins referred to need of them; none if a later pass took the lease from it as
-    /// it found what a live cell needs lost (TASK-180). It writes what giving up on forks needs,
-    /// if `writes` says so.
-    async fn survey(
-        &mut self,
-        bucket: &impl Bucket,
-        cell: CellId,
-        epoch: u64,
-        writes: Writes,
-        listed: Option<Listed>,
-        shredded_cell: bool,
-        shredded: &BTreeSet<u64>,
-    ) -> Result<Option<Pass>, Error> {
-        let early = listed.is_some();
-        // Without the rule that they are listed after the states, with the candidates, and never
-        // again, as a test shows it needed.
-        let listed_first = match rules().references_relisted {
-            true => None,
-            false => Some(referenced(bucket, cell).await?),
-        };
-        // What the listing of the cell holds serves the first listing of the records, and of each
-        // cell's checkpoints, that the pass makes (TASK-395.16).
-        let objects = listed.as_ref().map(|listed| &listed.objects);
-        let checkpoints = Checkpoints::new(bucket, 0).listed(objects);
-        let mut record = self.record(bucket, cell, objects).await?;
-        if shredded_cell
-            && let Some(head) = &mut record
-            && !head.deleted()
-        {
-            head.epoch = Head::FINAL;
-            head.token = u64::MAX;
-            head.versions.clear();
-            head.wal = None;
+/// What a pass over `cell` of the cell's collector lease's `epoch` finds: every object of the
+/// cell `listed` before it read anything else ([`first_listing`]), and what the live cells
+/// and the origins referred to need of them; none if a later pass took the lease from it as
+/// it found what a live cell needs lost (TASK-180). It writes what giving up on forks needs,
+/// if `writes` says so.
+async fn survey(
+    bucket: &impl Bucket,
+    cell: CellId,
+    epoch: u64,
+    writes: Writes,
+    listed: Option<Listed>,
+    shredded_cell: bool,
+    shredded: &BTreeSet<u64>,
+) -> Result<Option<Pass>, Error> {
+    let early = listed.is_some();
+    // Without the rule that they are listed after the states, with the candidates, and never
+    // again, as a test shows it needed.
+    let listed_first = match rules().references_relisted {
+        true => None,
+        false => Some(referenced(bucket, cell).await?),
+    };
+    // What the listing of the cell holds serves the first listing of the records, and of each
+    // cell's checkpoints, that the pass makes (TASK-395.16).
+    let objects = listed.as_ref().map(|listed| &listed.objects);
+    let checkpoints = Checkpoints::new(bucket, 0).listed(objects);
+    let mut record = read_pass_record(bucket, cell, objects).await?;
+    if shredded_cell
+        && let Some(head) = &mut record
+        && !head.deleted()
+    {
+        head.epoch = Head::FINAL;
+        head.token = u64::MAX;
+        head.versions.clear();
+        head.wal = None;
+    }
+    let mut live = Live::default();
+    let mut reapable_reader_pins = BTreeSet::new();
+    let mut saw_new_ref = false;
+    let read = read_pass(bucket, &checkpoints, cell, &mut record, &mut live, writes, shredded);
+    let read = match read.await {
+        // cladefs: a take mid-way: no origin read, the cell left whole ([`Pass::taking`]).
+        Ok(()) if live.mid_take && rules().states_trusted => Ok(BTreeSet::new()),
+        Ok(()) => {
+            let raw_referenced = match listed_first {
+                Some(listed) => listed,
+                None => referenced(bucket, cell).await?,
+            };
+            let (referenced, reapable, new_ref) =
+                active_referenced(bucket, cell, objects, raw_referenced).await?;
+            reapable_reader_pins = reapable;
+            saw_new_ref = new_ref;
+            if keep_flat_history(record.as_ref(), &referenced) {
+                Ok(referenced)
+            } else {
+                keep_origins(
+                    bucket,
+                    (&checkpoints, record.as_ref()),
+                    &mut live,
+                    &referenced,
+                    KeptBy::Referred,
+                    shredded,
+                )
+                .await
+                .map(|()| referenced)
+            }
         }
-        let mut live = Live::default();
-        let mut reapable_reader_pins = BTreeSet::new();
-        let mut saw_new_ref = false;
-        let read = self.read(bucket, &checkpoints, cell, &mut record, &mut live, writes, shredded);
-        let read = match read.await {
-            // cladefs: a take mid-way: no origin read, the cell left whole ([`Pass::taking`]).
-            Ok(()) if live.mid_take && rules().states_trusted => Ok(BTreeSet::new()),
-            Ok(()) => {
-                let raw_referenced = match listed_first {
-                    Some(listed) => listed,
-                    None => referenced(bucket, cell).await?,
-                };
-                let (referenced, reapable, new_ref) =
-                    active_referenced(bucket, cell, objects, raw_referenced).await?;
-                reapable_reader_pins = reapable;
-                saw_new_ref = new_ref;
-                if keep_flat_history(record.as_ref(), &referenced) {
-                    Ok(referenced)
-                } else {
-                    let view = record.as_ref().filter(|record| record.of_states());
-                    keep_origins(
-                        bucket,
-                        (&checkpoints, view),
-                        &mut live,
-                        &referenced,
-                        KeptBy::Referred,
-                        shredded,
-                    )
-                    .await
-                    .map(|()| referenced)
-                }
-            }
-            Err(error) => Err(error),
-        };
-        let referenced = match read {
-            Ok(referenced) => referenced,
-            // Fenced, it read what the pass that fenced it, deleting since, may have found no live
-            // cell needs: a version deleted, read live before, and its fork being made, read after
-            // (TASK-180). It stops, as it would before deleting.
-            Err(Error::Lost(_)) if fenced(bucket, cell, epoch).await? => {
-                return Ok(None);
-            }
-            Err(error) => return Err(error),
-        };
-        drop(checkpoints);
-        // What a pass listing the cell as it did decides as it did, unless it went by more than the
-        // cell: a version of another cell's record, a version's cell's head read for a clone being
-        // made, or a host decommissioned tombstone for an unpromoted ephemeral-promotion head
-        // (board 15005, review 236 findings 1218-1219).
-        let forking_elsewhere = record.as_ref().is_some_and(|record| {
-            !record.deleted()
-                && (forked_from(record).is_some_and(|from| from != cell)
-                    || record.promoting.is_some())
+        Err(error) => Err(error),
+    };
+    let referenced = match read {
+        Ok(referenced) => referenced,
+        // Fenced, it read what the pass that fenced it, deleting since, may have found no live
+        // cell needs: a version deleted, read live before, and its fork being made, read after
+        // (TASK-180). It stops, as it would before deleting.
+        Err(Error::Lost(_)) if fenced(bucket, cell, epoch).await? => {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    drop(checkpoints);
+    // What a pass listing the cell as it did decides as it did, unless it went by more than the
+    // cell: a version of another cell's record, a version's cell's head read for a clone being
+    // made, or a host decommissioned tombstone for an unpromoted ephemeral-promotion head
+    // (board 15005, review 236 findings 1218-1219).
+    let forking_elsewhere = record.as_ref().is_some_and(|record| {
+        !record.deleted()
+            && (forked_from(record).is_some_and(|from| from != cell) || record.promoting.is_some())
+    });
+    // If `referenced()` relisted an origin absent from `first_listing`, `listed.digest`
+    // reflects the pre-reference state; recording it would let a later unmarked removal of
+    // that reference match `Looked::Unchanged` and leak the kept objects (board 16736).
+    let new_reference = saw_new_ref
+        || listed.as_ref().is_some_and(|listed| {
+            referenced.iter().any(|origin| !listed.referenced_origins.contains(origin))
         });
-        // If `referenced()` relisted an origin absent from `first_listing`, `listed.digest`
-        // reflects the pre-reference state; recording it would let a later unmarked removal of
-        // that reference match `Looked::Unchanged` and leak the kept objects (board 16736).
-        let new_reference = saw_new_ref
-            || listed.as_ref().is_some_and(|listed| {
-                referenced.iter().any(|origin| !listed.referenced_origins.contains(origin))
-            });
-        let settled = early && !live.unsettled && !forking_elsewhere && !new_reference;
-        let listed = match listed {
-            Some(listed) => listed,
-            None => passed::list(bucket, cell).await?,
-        };
-        let Listed { objects, digest, usage, stale, references, referenced_origins: _ } = listed;
-        let recording = Recording { digest: settled.then_some(digest), usage, stale, references };
-        let found = (objects, record, live, referenced, recording, reapable_reader_pins);
-        Ok(Some(Pass::new(cell, found)))
-    }
+    let settled = early && !live.unsettled && !forking_elsewhere && !new_reference;
+    let listed = match listed {
+        Some(listed) => listed,
+        None => passed::list(bucket, cell).await?,
+    };
+    let Listed { objects, digest, usage, stale, references, referenced_origins: _ } = listed;
+    let recording = Recording { digest: settled.then_some(digest), usage, stale, references };
+    let found = (objects, record, live, referenced, recording, reapable_reader_pins);
+    Ok(Some(Pass::new(cell, found)))
+}
 
-    /// Reads the state of `cell`, its head `record`, live, into `live`, and those of its versions.
-    /// A pass fenced as it found what a live cell needs lost stops, where its caller sees it.
-    #[allow(clippy::too_many_arguments)]
-    async fn read(
-        &mut self,
-        bucket: &impl Bucket,
-        checkpoints: &Checkpoints<'_, impl Bucket>,
-        cell: CellId,
-        record: &mut Option<Head>,
-        live: &mut Live,
-        writes: Writes,
-        shredded: &BTreeSet<u64>,
-    ) -> Result<(), Error> {
-        // A pass holding its cell's lease, as only one that writes does: no dry run (hotbed review
-        // 777).
-        if matches!(writes, Writes::Some)
-            && record.as_ref().is_some_and(|head| {
-                !head.deleted() && matches!(head.made, crate::record::Made::Forking { .. })
-            })
-        {
-            FORKING_PASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-        if rules().collector_abandons {
-            abandon(bucket, cell, record, writes).await?;
-        }
-        // cladefs: a take mid-way (doc-33, rule `states_trusted`): nothing of the cell read further
-        // nor deleted ([`Pass::taking`]), its states trusted by none. Record transitions run
-        // before: a staged promotion given up on is a terminal cell's. Without the rule, the pass
-        // goes on by the newest state, keeping the cell's extents of their own alone, by rule
-        // `trusted_cleanup`.
-        if record.as_ref().is_some_and(Head::mid_take) {
-            live.mid_take = true;
-            if rules().states_trusted {
-                return Ok(());
-            }
-        }
-        failpoint!("collector::recovering_live");
-        let origins =
-            recover_live(bucket, checkpoints, cell, record.as_ref(), live, writes).await?;
-        let view = record.as_ref().filter(|record| record.of_states());
-        keep_origins(bucket, (checkpoints, view), live, &origins, KeptBy::Version, shredded).await
+/// Reads the state of `cell`, its head `record`, live, into `live`, and those of its versions.
+/// A pass fenced as it found what a live cell needs lost stops, where its caller sees it.
+#[allow(clippy::too_many_arguments)]
+async fn read_pass(
+    bucket: &impl Bucket,
+    checkpoints: &Checkpoints<'_, impl Bucket>,
+    cell: CellId,
+    record: &mut Option<Head>,
+    live: &mut Live,
+    writes: Writes,
+    shredded: &BTreeSet<u64>,
+) -> Result<(), Error> {
+    // A pass holding its cell's lease, as only one that writes does: no dry run (hotbed review
+    // 777).
+    if matches!(writes, Writes::Some)
+        && record.as_ref().is_some_and(|head| {
+            !head.deleted() && matches!(head.made, crate::record::Made::Forking { .. })
+        })
+    {
+        FORKING_PASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
+    if rules().collector_abandons {
+        abandon(bucket, cell, record, writes).await?;
+    }
+    // cladefs: a take mid-way (doc-33, rule `states_trusted`): nothing of the cell read further
+    // nor deleted ([`Pass::taking`]), its states trusted by none. Record transitions run
+    // before: a staged promotion given up on is a terminal cell's. Without the rule, the pass
+    // goes on by the newest state, keeping the cell's extents of their own alone, by rule
+    // `trusted_cleanup`.
+    if record.as_ref().is_some_and(Head::mid_take) {
+        live.mid_take = true;
+        if rules().states_trusted {
+            return Ok(());
+        }
+    }
+    failpoint!("collector::recovering_live");
+    let origins = recover_live(bucket, checkpoints, cell, record.as_ref(), live, writes).await?;
+    keep_origins(bucket, (checkpoints, record.as_ref()), live, &origins, KeptBy::Version, shredded)
+        .await
+}
 
-    /// `cell`'s record, if it has one, read: as the pass's listing of the whole cell, `listed`,
-    /// has it, if it has one, taken before it read anything (TASK-395.16), a read less where it
-    /// lists the version read before; or read now.
-    async fn record(
-        &mut self,
-        bucket: &impl Bucket,
-        cell: CellId,
-        listed: Option<&BTreeMap<String, Meta>>,
-    ) -> Result<Option<Head>, Error> {
-        // cladefs: its head, as listed, read unless it is the version read before.
-        let read = match listed {
-            Some(objects) => {
-                let key = layout::head(cell);
-                match objects.get(&key) {
-                    None => None,
-                    Some(meta) => {
-                        let known = self.heads.get(&key);
-                        let read = read_record(bucket, known, cell, meta).await?;
-                        match read {
-                            Some((Some(version), head)) => {
-                                self.heads.insert(key, (version, head.clone()));
-                                Some(head)
-                            }
-                            Some((None, head)) => {
-                                self.heads.remove(&key);
-                                Some(head)
-                            }
-                            None => None,
-                        }
-                    }
-                }
-            }
-            None => match bucket::get(bucket, &layout::head(cell)).await? {
-                None => None,
-                Some(object) if crate::states::format_of(&object.bytes) >= Some(39) => {
-                    Some(trusted_record(bucket, cell, object).await?)
-                }
-                Some(object) => Some(Head::decode(cell, &object.bytes)?),
-            },
-        };
-        Ok(read)
+/// `cell`'s taking record, if it has one, read trusted ([`trusted_record`]): skipping the GET
+/// when the cell's early listing already showed no head object.
+async fn read_pass_record(
+    bucket: &impl Bucket,
+    cell: CellId,
+    listed: Option<&BTreeMap<String, Meta>>,
+) -> Result<Option<Head>, Error> {
+    let key = layout::head(cell);
+    if let Some(objects) = listed
+        && !objects.contains_key(&key)
+    {
+        return Ok(None);
+    }
+    match bucket::get(bucket, &key).await? {
+        None => Ok(None),
+        Some(object) => Ok(Some(trusted_record(bucket, cell, object).await?)),
     }
 }
 
 /// cladefs: whether a pass over `cell` has anything to go by, checked before it takes the cell's
-/// lease, which would be the cell's one object otherwise: the format of the cell's object, a GET,
-/// which a pass of another format refuses ([`Error::Format`]) before writing anything. A cell with
-/// none, its cells made without one, its first record's format; and, holding no record, whether
-/// it holds anything (a reference, what a dead cell left).
+/// lease, which would be the cell's one object otherwise: the format of the cell's taking record,
+/// a GET, which a pass of another format refuses ([`Error::Format`]) before writing anything.
+/// Holding no record, whether it holds anything (a reference, what a dead cell left).
 async fn passable(bucket: &impl Bucket, cell: CellId) -> Result<bool, Error> {
-    // cladefs: its head, which a cell has from its making on, until its removal: a GET.
     if let Some(object) = bucket::get(bucket, &layout::head(cell)).await? {
-        // cladefs: a taking record of 39 (doc-33), or a head of an older format.
-        match crate::states::format_of(&object.bytes) >= Some(39) {
-            true => drop(crate::layout::Record::decode(cell, &object.bytes)?),
-            false => drop(Head::decode(cell, &object.bytes)?),
-        }
+        drop(crate::layout::Record::decode(cell, &object.bytes)?);
         return Ok(true);
     }
     let listing = bucket::list_delimited(bucket, &cell.prefix()).await?;
@@ -1628,7 +1567,7 @@ impl Collector {
             live: head.map(|h| !h.deleted()),
             versions: head.map(|h| h.versions.len() as u64),
             is_fork: head.map(|h| h.origin().is_some()),
-            replicated: head.map(|h| h.replication.is_some()),
+            replicated: head.map(|_| false),
             references: pass.recording.references as u64,
             kept: &kept,
             deleted: &deleted,
@@ -1717,7 +1656,7 @@ async fn abandon(
 ) -> Result<(), Error> {
     let Some(head) = record.as_ref().filter(|head| !head.deleted()) else { return Ok(()) };
     if let Some(incarnation) = head.promoting {
-        // Defense-in-depth alongside `Head::decode`: never abandon a non-empty head (board 15048,
+        // Defense-in-depth alongside `Record::decode`: never abandon a non-empty head (board 15048,
         // review 241 finding 1258), and skip decommission lookup for standalone `incarnation == 0`
         // (review 241 finding 1247).
         if head.end != 0 || incarnation == 0 {
@@ -1796,35 +1735,11 @@ fn forked_from(record: &Head) -> Option<CellId> {
     Some(record.origin()?.parent)
 }
 
-/// The record of `cell` at the key of `meta`, which a listing gave, if there is one, and the
-/// version read: as `known` has it, if it read it at the version listed; or read now, unless it is
-/// of another format ([`Error::Format`]), which stops the pass: what that cell needs, it can't
-/// read. cladefs: a record of 39 is read trusted ([`trusted_record`]), and never kept: its states
-/// change with no write of it.
-async fn read_record(
-    bucket: &impl Bucket,
-    known: Option<&(String, Head)>,
-    cell: CellId,
-    meta: &Meta,
-) -> Result<Option<(Option<String>, Head)>, Error> {
-    if let Some(listed) = &meta.version.e_tag
-        && let Some((version, record)) = known
-        && version == listed
-    {
-        return Ok(Some((Some(version.clone()), record.clone())));
-    }
-    let Some(object) = bucket::get(bucket, &meta.key).await? else { return Ok(None) };
-    if crate::states::format_of(&object.bytes).is_some_and(|format| format >= 39) {
-        return Ok(Some((None, trusted_record(bucket, cell, object).await?)));
-    }
-    Ok(Some((object.meta.version.e_tag, Head::decode(cell, &object.bytes)?)))
-}
-
-/// cladefs: `cell`'s head as a pass acts on it, its record of 39 read as `object` (doc-33,
+/// cladefs: `cell`'s head as a pass acts on it, its taking record read as `object` (doc-33,
 /// Collector; the spec's `GcStart` and `GcRecover`): its newest state, then the record read again,
-/// a live GET, never one of [`Remembered`]'s, the pass giving up on the cell if it changed
-/// ([`Left::Reread`], rule `collector_reread`): a take landing between, then a late state of the
-/// writer taken over, would read as the cell's. Its progress the newest state's, to its end (rule
+/// a live GET, the pass giving up on the cell if it changed ([`Left::Reread`], rule
+/// `collector_reread`): a take landing between, then a late state of the writer taken over, would
+/// read as the cell's. Its progress is the newest state's, to its end (rule
 /// `collector_to_state_end`).
 async fn trusted_record(
     bucket: &impl Bucket,
@@ -1836,12 +1751,11 @@ async fn trusted_record(
     read.await?.ok_or(Error::Left(Left::Reread))
 }
 
-/// cladefs: whether `head` is a terminal cell's, as a pass treats it (doc-33, Collector): deleted;
-/// or, of a record of 39, shredded, its writers fenced and no epoch opening after, so that nothing
-/// of it is live but what references' origins read. A shredded head of 38 is recovered as live,
-/// as before.
+/// cladefs: whether `head` is a terminal cell's, as a pass treats it (doc-33, Collector): deleted
+/// or shredded, its writers fenced and no epoch opening after, so that nothing of it is live
+/// except what references' origins read.
 fn terminal(head: &Head) -> bool {
-    head.deleted() || (head.of_states() && head.shredded)
+    head.deleted() || head.shredded
 }
 
 /// cladefs: whether `child`'s cell holds any reference of its own under [`layout::references`]
@@ -2080,8 +1994,7 @@ async fn active_referenced(
 fn keep_flat_history(record: Option<&Head>, referenced: &BTreeSet<(CellId, u64)>) -> bool {
     !referenced.is_empty()
         && record.is_some_and(|head| {
-            head.of_states()
-                && head.deleted()
+            head.deleted()
                 && head.paths.from == Head::FINAL - 2
                 && head.opened.is_none()
                 && head.legacy.is_none()
@@ -2275,11 +2188,9 @@ async fn recover_live(
 ) -> Result<BTreeSet<(CellId, u64)>, Error> {
     let mut origins = BTreeSet::new();
     let Some(record) = record.filter(|record| !terminal(record)) else { return Ok(origins) };
-    // Recovered from its head, read after the listing: what its writer may name ([`behind`]), and
-    // what it may yet name ([`Ended::ahead`]). cladefs: of a record of 39, from the head the pass
-    // read trusted, to its newest state's end (doc-33, `collectorToStateEnd`).
-    let view = record.of_states().then_some(record);
-    let recovered = match recovery::recover_keys(checkpoints, cell, record.origin(), view).await {
+    // Recovered from the head the pass read trusted, to its newest state's end (doc-33,
+    // `collectorToStateEnd`).
+    let recovered = match recovery::recover_keys(checkpoints, cell, record.origin(), record).await {
         Ok(recovered) => recovered,
         // cladefs: or, of a record of 39, what its view names gone and its head changed since: as
         // lost, if its record says nothing was ([`crate::Left::Reread`] else).
@@ -2371,8 +2282,7 @@ struct Live {
     /// lost; a origin found lost, its children's records read (TASK-395.6).
     unsettled: bool,
     /// cladefs: whether the cell's take is mid-way, which a pass goes over only without rule
-    /// `states_trusted` ([`Remembered::read`]): its extents of their own then stay, by rule
-    /// `trusted_cleanup`.
+    /// `states_trusted`: its extents of their own then stay, by rule `trusted_cleanup`.
     mid_take: bool,
 }
 

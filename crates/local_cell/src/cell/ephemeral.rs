@@ -341,7 +341,7 @@ impl LocalCheckpoint {
     #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     fn decode(bytes: &[u8], keys: &dyn extent_frame::Keys) -> Result<Self, Error> {
         let extent_frame::table::Decoded { footer, entries, .. } =
-            extent_frame::table::decode(bytes, keys, bucket_cell::layout::FORMAT)
+            extent_frame::table::decode(bytes, keys, bucket_cell::layout::DATA_FOOTER_FORMAT)
                 .context("decoding an ephemeral cell's local checkpoint")?;
         let Rest {
             parent,
@@ -512,7 +512,7 @@ fn ephemeral_next_sequence(
 }
 
 /// The key of the runs of segment `number` of `cell`, an ephemeral cell's (see the module's docs):
-/// of epoch 0, at format 38's flat keys, as no bucket keys it ([`PATHS`]).
+/// of epoch 0, using flat keys, as no bucket keys it ([`PATHS`]).
 pub(crate) fn key(cell: CellId, number: u64) -> String {
     bucket_cell::layout::flat::segment(cell, number, 0)
 }

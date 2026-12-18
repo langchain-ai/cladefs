@@ -2216,17 +2216,16 @@ async fn recorded_kms_urls_reach_what_the_host_trusts_alone() {
     assert_eq!(fork(4, versions[0]).await.unwrap(), refused, "host 4 allows none");
 }
 
-/// Board 17383: `[bucket] ratchet = "latest"`, and buckets moved to `metadata.json`. Region 1's
-/// bucket pre-ratchet, as a build from before the ratchet left it, with no `formats`; region 2's
-/// gated at the oldest storage version in `formats` v1, as a build before `metadata.json` left it.
-/// Region 1's hosts boot under `ratchet = "latest"` at once, region 2's under the default, an
-/// operator ratchets each bucket meanwhile to a version between (`cladefsctl ratchet`), and every
-/// bucket's requests fail as the seed says. Region 1's hosts ratchet their own bucket to this
-/// build's latest as they boot, each from what the other and the operator wrote (CAS), and spread
-/// it to region 2's, whose own hosts never ratchet it: every bucket ends at the latest, never
-/// lowered on the way, and region 1's hosts write the latest, to their own bucket and region 2's.
-/// Each bucket moved to `metadata.json`, its `formats` left as builds before the move refuse, and
-/// its storage versions every one its gates were seen at.
+/// Board 17383: `[bucket] ratchet = "latest"`, and buckets moved to `metadata.json`. Both regions'
+/// buckets are gated at the oldest supported storage version in `formats` v1, as a build before
+/// `metadata.json` left them. Region 1's hosts boot under `ratchet = "latest"` at once, region 2's
+/// under the default, an operator ratchets each bucket meanwhile to a version between (`cladefsctl
+/// ratchet`), and every bucket's requests fail as the seed says. Region 1's hosts ratchet their
+/// own bucket to this build's latest as they boot, each from what the other and the operator wrote
+/// (CAS), and spread it to region 2's, whose own hosts never ratchet it: every bucket ends at the
+/// latest, never lowered on the way, and region 1's hosts write the latest, to their own bucket
+/// and region 2's. Each bucket moves to `metadata.json`, its `formats` left as builds before the
+/// move refuse, and its storage versions every one its gates were seen at.
 #[madsim::test]
 async fn hosts_ratcheting_to_the_latest_spread_it_to_every_bucket() {
     use bucket_cell::gates;
@@ -2236,7 +2235,7 @@ async fn hosts_ratcheting_to_the_latest_spread_it_to_every_bucket() {
     let older = |region| {
         Some(match region {
             1 => Older {
-                gates: None,
+                gates: Some(Gates::oldest()),
                 kept: Kept::NONE.with_ratchet(RatchetPolicy::Latest),
                 foreign_kms: false,
             },
@@ -2262,8 +2261,7 @@ async fn hosts_ratcheting_to_the_latest_spread_it_to_every_bucket() {
     let operator = madsim::task::spawn(futures::future::join_all(operator));
     let latest = Gates::current();
     let mut last = [Gates::oldest(); 2];
-    // Each bucket's hosts wrote at the oldest before any ratchet: region 1's pre-ratchet, region
-    // 2's gated there.
+    // Both regions start gated at OLDEST_STORAGE before any ratchet.
     let mut seen_at = [(); 2].map(|()| std::collections::BTreeSet::from([OLDEST_STORAGE]));
     madsim::time::timeout(Duration::from_secs(120), async {
         loop {

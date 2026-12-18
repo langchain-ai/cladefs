@@ -569,7 +569,7 @@ impl<B: Bucket> Bucket for RoutedBucket<B> {
                 member.ratchet().advance(gates)?;
                 Ok(gates.storage)
             }
-            None => Ok(formats::gates::OLDEST_STORAGE),
+            None => Err(crate::gates::pre_ratchet_error()),
         }
     }
 
@@ -605,7 +605,7 @@ impl<B: Bucket> Bucket for RoutedBucket<B> {
                 gates.validate()?;
                 Ok(gates.storage)
             }
-            None => Ok(formats::gates::OLDEST_STORAGE),
+            None => Err(crate::gates::pre_ratchet_error()),
         }
     }
 

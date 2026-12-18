@@ -2465,7 +2465,7 @@ mod tests {
     /// (`table.closed`), hurrying it (`wanted`, a cut short); but `Open::Closing` is taken for
     /// closed once its `Weak`'s strong count is 0 (`is_closed`, `live`), which `open_cell::release`
     /// makes so (`Arc::into_inner`) before `close().await` even begins, uploads, checkpoint and
-    /// head swap still to come: a writer is given the cell at once, nothing hurried, and opens it
+    /// acknowledgement still to come: a writer is given the cell at once, nothing hurried, and opens it
     /// beside the close in flight (and `hold_mounted`, `place`'s `hold_alone` likewise).
     #[test]
     fn writers_wait_for_a_close_in_flight_past_its_last_arc() {

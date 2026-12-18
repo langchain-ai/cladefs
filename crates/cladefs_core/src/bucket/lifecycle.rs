@@ -456,6 +456,11 @@ impl Made {
         let dir = tempfile::tempdir().unwrap();
         // The host the base is made on, and its version: another's than the one measured.
         let elsewhere = gated(objects, storage);
+        let bucket_gates = formats::Gates {
+            storage: storage.unwrap_or(formats::gates::CURRENT_STORAGE),
+            removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS,
+        };
+        bucket_cell::gates::spread(bucket_gates, &*elsewhere.own()).await.unwrap();
         let capacity = (8 * extents * BLOCK as u64).max(1 << 30);
         let made = dir.path().join("made");
         // Test harness scratch directories outside the simulation.
@@ -717,36 +722,12 @@ async fn bucket_lifecycle_by_phase() {
 /// evidence read once for both, 1 in 1.
 ///
 /// cladefs: since board 15702 (commit 63580aa47a) `recover_version_with_head` tries direct
-/// checkpoint GET without a LIST and `finish_fork` reuses the already-confirmed `AtVersion`
-/// checkpoint without re-probing, tightening cold copy-open to 2 in 2 and cold/warm fork to 4 in 4
-/// (board 15940).
-///
-/// cladefs: of layout 38 (storage 5), whose heads hold their progress. Board 16480's trusted read
-/// of a version opened (doc-33, Trusting a state) is the cold copy-open's read of the base's head,
-/// one GET of a 38 head, read once (board 16428).
-#[tokio::test(flavor = "multi_thread")]
-async fn restores_ask_the_bucket_what_the_protocol_needs() {
-    let costs = restore_costs(bucket_cell::layout::STORAGE_SHARED_FAST_WAL).await;
-    assert_eq!(
-        costs,
-        [
-            ("cold copy-open", (2, 2)),
-            ("cold fork", (4, 4)),
-            ("cold fork-open", (3, 3)),
-            ("warm fork", (4, 4)),
-            ("warm fork-open", (2, 2)),
-        ]
-    );
-}
-
-/// [`restores_ask_the_bucket_what_the_protocol_needs`] of layout 39 (storage 6), as doc-33 costs
-/// it (Readers, Costs; board 16633): a version's trusted read is the base's record read and its
-/// epochs' paths listed at once (`<C>e/`, by delimiter, board 16604), its epoch's states listed,
-/// then the newest state read and the record read again at once: 5 requests in 3 round trips,
-/// where 38's head was one GET. So the cold copy-open reads that, then the checkpoint the state
-/// names, 6 in 4 (6 in 5 before board 16633, the record read again after the state's GET), and a
-/// fork 8 in 6 (8 in 7). A fork's first open, its record never claimed, has no state to look for:
-/// one CAS ("a warm fork's open stays at today's two round trips").
+/// Restore protocol request and round-trip costs at layout 39+ (doc-33, board 16633): a version's
+/// trusted read is the base's record read and its epochs' paths listed at once (`<C>e/`, by
+/// delimiter, board 16604), its epoch's states listed, then the newest state read and the record
+/// read again at once (5 requests in 3 round trips). Cold copy-open reads that plus the checkpoint
+/// the state names (6 in 4), and a fork 8 in 6. A fork's first open, its record never claimed, has
+/// no state to look for: one CAS ("a warm fork's open stays at today's two round trips").
 #[tokio::test(flavor = "multi_thread")]
 async fn restores_of_layout_39_ask_the_bucket_what_doc_33_costs() {
     let costs = restore_costs(bucket_cell::layout::STORAGE_EPOCH_STATES).await;
@@ -793,9 +774,9 @@ async fn restore_costs(storage: u32) -> Vec<(&'static str, (u64, usize))> {
 /// (bytes downloaded stay constant regardless of base extent count) and takes at most 2 serial
 /// bucket round trips (down from 9), while taking a version snapshot (`make_version`) performs 0
 /// synchronous bucket round trips and downloads/re-uploads none of its own state (down from 18
-/// serial RTTs and double checkpoint upload). cladefs: of layout 38 (storage 5) and 39 (storage
-/// 6) alike: a deletion is a CAS of the cell's record, which a read of the record alone decides,
-/// no state read (doc-33, Cells made off the bucket path: "DeleteCell is one CAS").
+/// serial RTTs and double checkpoint upload). cladefs: a deletion is a CAS of the cell's taking
+/// record, which a read of the record alone decides, no state read (doc-33, Cells made off the
+/// bucket path: "DeleteCell is one CAS").
 #[tokio::test(flavor = "multi_thread")]
 async fn delete_and_snapshot_ask_the_bucket_what_the_protocol_needs() {
     let measure = async |extents: u64, storage: u32| {
@@ -872,21 +853,19 @@ async fn delete_and_snapshot_ask_the_bucket_what_the_protocol_needs() {
         (del_asked.down, del_unw_asked.down)
     };
 
-    use bucket_cell::layout::{STORAGE_EPOCH_STATES, STORAGE_SHARED_FAST_WAL};
-    for storage in [STORAGE_SHARED_FAST_WAL, STORAGE_EPOCH_STATES] {
-        let (written_small, unwritten_small) = measure(64, storage).await;
-        let (written_large, unwritten_large) = measure(512, storage).await;
-        assert_eq!(
-            written_small, written_large,
-            "TASK-451: written-fork delete download bytes must not grow with base extent count \
-             (storage {storage}: 64={written_small}, 512={written_large})"
-        );
-        assert_eq!(
-            unwritten_small, unwritten_large,
-            "TASK-451: unwritten-fork delete download bytes must not grow with base extent count \
-             (storage {storage}: 64={unwritten_small}, 512={unwritten_large})"
-        );
-    }
+    let storage = bucket_cell::layout::STORAGE_EPOCH_STATES;
+    let (written_small, unwritten_small) = measure(64, storage).await;
+    let (written_large, unwritten_large) = measure(512, storage).await;
+    assert_eq!(
+        written_small, written_large,
+        "TASK-451: written-fork delete download bytes must not grow with base extent count \
+         (storage {storage}: 64={written_small}, 512={written_large})"
+    );
+    assert_eq!(
+        unwritten_small, unwritten_large,
+        "TASK-451: unwritten-fork delete download bytes must not grow with base extent count \
+         (storage {storage}: 64={unwritten_small}, 512={unwritten_large})"
+    );
 }
 
 /// TASK-449's review: a host's fork remembers the clone's cell as it held it, which the clone's

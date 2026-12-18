@@ -372,7 +372,7 @@ _Avoid_: working set, boot profile (TASK-38's per-host file, which it replaces)
 What a version's next fork will read, as its tenant's newest recordings say: every unit any of them read, the earliest read first. A host fetches it into its part cache as the fork opens, behind the guest's reads, then reads it from there into the extent cache, as the guest's page-ins would (board 6225); but for a host-mounted image (an embedded cell, a FUSE disk file's), whose device reads around the extent cache, its opening says so, and the host fetches it into the part cache alone (board 16958). The host counts how well each boot was predicted as it goes, every second (TASK-702.3, board 16958). One read of no recordings is not kept: the next fork reads it again (board 5337).
 
 **Head**:
-A cell's one record that changes: what made it, its keys, who writes it, the commit it ends at, and its versions, one object swapped in place, conditional on the version its writer last saw (doc-27). Taking it is taking the cell. From bucket layout 39 (storage 6, doc-33) the object is the cell's **taking record** alone, and "head" in code (`layout::Head`) is a reader's view of it: the record joined with its newest **state**. From bucket layout 40 (storage 7, board 16717) the record also carries `wal` (`Option<[u8; 16]>`), the RFC 9562 UUIDv7 of the **WAL volume** holding un-uploaded `Fsync::Wal` commits.
+A reader's view of a cell (`layout::Head`): its **taking record** joined with its newest **state** — what made the cell, its keys, who writes it, the commit it ends at, its checkpoint, and its versions (doc-33). Taking the record is taking the cell. From bucket layout 40 (storage 7, board 16717) the record also carries `wal` (`Option<[u8; 16]>`), the RFC 9562 UUIDv7 of the **WAL volume** holding un-uploaded `Fsync::Wal` commits.
 
 **WAL loss declaration**:
 An immutable root bucket object at `lost-wal-volumes/<uuid>` authorizing
@@ -384,23 +384,23 @@ A managed disk explicitly configured as durable (`local_cell::wal_volume::WalVol
 _Avoid_: Fast WAL (removed object-storage WAL, board 16674), POSIX WAL (retired live ring buffer), durable volume, local log (a cell directory's per-cell commit log)
 
 **Taking record**:
-A cell's head object from bucket layout 39 on (`layout::Record`, doc-33): what made it, its keys, its epoch, holder and token, and the epoch its first claim opened; updated conditionally on the version last seen, including when attaching or detaching a WAL volume.
-_Avoid_: head (for the object alone, from 39 on), lease
+A cell's one mutable head object (`<C>head`, `layout::Record`, doc-33): what made it, its keys, its epoch, holder and token, and the epoch its first claim opened; updated conditionally on the version last seen only on a take (the claim), deletion, or attaching/detaching a WAL volume.
+_Avoid_: head (for the object alone), lease
 
 **State** (of an epoch):
 What a writer acknowledged, as of one moment: its end, the runs of the epochs closed before it, its checkpoint, versions and versions dropped (`layout::EpochState`, `<C>e/<epoch>/state/<n>`, doc-33); written once, one at a time, by its epoch's writer alone, and counted once a GET of the taking record after it finds that writer's taking. A reader acts on states only when the record's epoch is the newest state's (**trusted**).
 _Avoid_: snapshot, checkpoint (recovery's)
 
 **Epoch path**:
-`<C>e/<E>/`, where a cell's objects of an epoch at or past its taking record's **paths from** live: its segments, checkpoints, extents stored on their own, and states (`layout::Paths`, doc-33 Keys), so that a bucket of such cells lists only by prefixes ending in `/`, as directory buckets (S3 Express One Zone, GCS Rapid) do. An epoch before it keeps format 38's flat keys (`layout::flat`). **Paths from** is 1 for a cell made of 39, and the epoch of the take that converted a cell of 38; a child's record names its origin's (**origin paths**), so that its recovery reads nothing of its parent's but the version's checkpoint.
+`<C>e/<E>/`, where a cell's objects of an epoch at or past its taking record's **paths from** live: its segments, checkpoints, extents stored on their own, and states (`layout::Paths`, doc-33 Keys), so that a bucket of such cells lists only by prefixes ending in `/`, as directory buckets (S3 Express One Zone, GCS Rapid) do. Any epoch before **paths from** uses flat keys (`layout::flat`). **Paths from** is 1 for every newly created cell; a child's record names its origin's (**origin paths**), so that its recovery reads nothing of its parent's but the version's checkpoint.
 _Avoid_: directory (for an epoch path), folder
 
 **Writer**:
-The one holder of a cell's head, which alone commits to it and makes and drops its versions.
+The one holder of a cell's taking record, which alone commits to it and makes and drops its versions.
 _Avoid_: owner, leader, primary
 
 **Take**:
-To become a cell's writer by swapping its head to the next epoch; that swap is the writer's **taking**. From layout 39 (doc-33), the swap is the **claim**; the take then freezes where the epoch it goes on from ends, recovers, writes its first state and reads the record (the open), acknowledging nothing before.
+To become a cell's writer by swapping its taking record to the next epoch (the **claim**, doc-33); the take then freezes where the epoch it goes on from ends, recovers, writes its first state and reads the taking record (the open), acknowledging nothing before. That claim is the writer's **taking**.
 _Avoid_: lease, acquire
 
 **Unborn cell**:
@@ -455,7 +455,7 @@ A 1 MiB unit of an object, compressed, encrypted and fetched on its own.
 Putting a write-ahead log's segment into the bucket.
 
 **Acknowledged**:
-Of a segment: named by the head's swap, so the bucket has it and it may leave the cell directory. From layout 39 (doc-33): counted by a GET of the taking record, sent after the segment and every one before it returned, finding the writer's taking still.
+Of a segment: counted by a GET of the taking record, sent after the segment and every one before it returned, finding the writer's taking still, so the bucket has it and it may leave the cell directory (doc-33).
 _Avoid_: acknowledged for a VM process's taking in window changes (say **confirmed**)
 
 **Lag bound**:
@@ -467,7 +467,7 @@ ephemeral cell's is a **local checkpoint**, in its directory.
 _Avoid_: checkpoint for Fxfs's (say **journal checkpoint**)
 
 **Relocation**:
-A writer's commit copying live extents of its own cell's sparse segments into its open segment, which the head names as any: compaction, done by writers alone (doc-27; `local_cell::relocations`).
+A writer's commit copying live extents of its own cell's sparse segments into its open segment, acknowledged like any other commit: compaction, done by writers alone (doc-27; `local_cell::relocations`).
 _Avoid_: moves (the collector's, which relocations replace), cleaning
 
 **Collector**:

@@ -5,17 +5,16 @@
 //! cladefs: a cell's per-epoch states, and the reads that count and trust them (doc-33, board
 //! 16319; the spec is specs/bucket's Bucket.tla).
 //!
-//! From bucket layout 39 on ([`layout::STORAGE_EPOCH_STATES`]), a cell's head object is its taking
-//! record ([`Record`]), which no commit writes. What its writer acknowledged is in its states
-//! ([`EpochState`], [`layout::state`]), each a create of a key of its own epoch's, written once,
-//! never conditional on another object. A writer's write, a segment or a state, **counts only
-//! once a GET of the record, sent after the write returned, finds the record that writer's
-//! taking still** ([`count`]): its epoch and holder, not deleted, not shredded. A take is a
-//! conditional write of the record to the next epoch ([`crate::head::take`]), so that a writer
-//! taken over counts nothing after; the taker then freezes where the epoch it goes on from ends
-//! ([`freeze`]): that epoch's newest state, then its segments walked past the state's end to the
-//! first missing. What that writer wrote before the claim all returned before it, and the walk
-//! finds it; anything after was never counted.
+//! A cell's head object is its taking record ([`Record`]), which no commit writes. What its writer
+//! acknowledged is in its states ([`EpochState`], [`layout::state`]), each a create of a key of
+//! its own epoch's, written once, never conditional on another object. A writer's write, a segment
+//! or a state, **counts only once a GET of the record, sent after the write returned, finds the
+//! record that writer's taking still** ([`count`]): its epoch and holder, not deleted, not
+//! shredded. A take is a conditional write of the record to the next epoch ([`crate::head::take`]),
+//! so that a writer taken over counts nothing after; the taker then freezes where the epoch it goes
+//! on from ends ([`freeze`]): that epoch's newest state, then its segments walked past the state's
+//! end to the first missing. What that writer wrote before the claim all returned before it, and
+//! the walk finds it; anything after was never counted.
 //!
 //! Readers take the epoch opened last from the newest state, read after the record: a state of an
 //! epoch past the record's is a take landed between the two, never corruption ([`Joined::Behind`]),
@@ -40,12 +39,6 @@ const MID_TAKE_WAITS: u32 = 8;
 /// How many times a read of the newest state lists the states again, its newest gone between the
 /// listing and the read (deleted with its cell, or by a pass once a newer one stood).
 const RELISTS: u32 = 3;
-
-/// The format a head object's first bytes say it is of, if they say one.
-pub(crate) fn format_of(bytes: &[u8]) -> Option<u32> {
-    let format = bytes.first_chunk::<4>()?;
-    Some(u32::from_le_bytes(*format))
-}
 
 /// What [`newest`] found of a cell's states, read under the record it was given.
 #[derive(Debug)]
@@ -256,7 +249,7 @@ pub(crate) async fn create(
     cell: CellId,
     state: &EpochState,
 ) -> Result<(), Error> {
-    let storage = bucket.storage_for(cell).await?.max(layout::STORAGE_EPOCH_STATES);
+    let storage = bucket.storage_for(cell).await?;
     let (_, bytes) = state.encode_for_storage(storage)?;
     let key = layout::state(cell, state.epoch, state.n);
     match bucket::create(bucket, &key, bytes).await? {
@@ -301,9 +294,9 @@ pub async fn count(bucket: &impl Bucket, cell: CellId, taking: (u64, u64)) -> Re
 /// none if it has none. Three round trips in a row (board 16633): the record; the states of its
 /// epoch, listed as soon as it is read ([`read_first`]); then the newest state and the record again
 /// at once ([`newest_trusting`]). The cell's epochs' paths, which need nothing, are listed from
-/// the start, beside the first two ([`epochs_beside`]). A head of format 38 or older is one
-/// object, read once. What it returns may still be untrusted, a take mid-way ([`Head::trusted`]):
-/// a reader acts on its states only if it is trusted; [`trusted_waiting`] waits for one that is.
+/// the start, beside the first two. What it returns may still be untrusted, a take mid-way
+/// ([`Head::trusted`]): a reader acts on its states only if it is trusted; [`trusted_waiting`]
+/// waits for one that is.
 ///
 /// Its progress reaches the newest state's end, never segments landed past it (rule
 /// `collector_to_state_end`): those may be uploaded and not yet acknowledged, relocating what the
@@ -312,8 +305,8 @@ pub async fn trusted(bucket: &impl Bucket, cell: CellId) -> Result<Option<Head>,
     Ok(trusted_found(bucket, cell).await?.map(|(_, head)| head))
 }
 
-/// [`trusted`], with the version of the head object it read: of a record of 39, read twice,
-/// unchanged across the listing of its states.
+/// [`trusted`], with the version of the head object it read, read twice unchanged across the
+/// listing of its states.
 async fn trusted_found(
     bucket: &impl Bucket,
     cell: CellId,
@@ -321,17 +314,11 @@ async fn trusted_found(
     let mut changed = 0;
     loop {
         let (epochs, first) =
-            futures::future::join(epochs_beside(bucket, cell), read_first(bucket, cell)).await;
-        let (version, record, of_record) = match first? {
-            First::None => return Ok(None),
-            First::Head(version, head) => return Ok(Some((version, head))),
-            First::Record(version, record, of_record) => (version, record, of_record),
+            futures::future::join(crate::epochs::of(bucket, cell), read_first(bucket, cell)).await;
+        let Some((version, record, of_record)) = first? else {
+            return Ok(None);
         };
-        let epochs = match epochs {
-            Some(epochs) => epochs?,
-            // A record of 39 through a bucket below the gate (routed to a member past it).
-            None => crate::epochs::of(bucket, cell).await?,
-        };
+        let epochs = epochs?;
         match trusted_from(bucket, cell, (&version, record), epochs, of_record).await? {
             Some(head) => return Ok(Some((version, head))),
             None => {
@@ -342,56 +329,21 @@ async fn trusted_found(
     }
 }
 
-/// `cell`'s head object as a trusted read reads it first ([`read_first`]).
-enum First {
-    /// None: the cell has no head.
-    None,
-    /// A head of 38 or older, whole, and its object's version.
-    Head(bucket::Version, Head),
-    /// A record of 39, its object's version, and its epoch's states, listed once it was read.
-    Record(bucket::Version, Record, OfRecord),
-}
-
-/// `cell`'s head object read for a trusted read ([`trusted`]), and, a record of 39, the states of
-/// its epoch listed as soon as it is read ([`record_states`]).
-async fn read_first(bucket: &impl Bucket, cell: CellId) -> Result<First, Error> {
-    // Over a bucket of memory, the epochs listed beside it already ([`epochs_beside`]).
+/// `cell`'s taking record read for a trusted read ([`trusted`]), and the states of its epoch
+/// listed as soon as it is read ([`record_states`]).
+async fn read_first(
+    bucket: &impl Bucket,
+    cell: CellId,
+) -> Result<Option<(bucket::Version, Record, OfRecord)>, Error> {
+    // Over a bucket of memory, the epochs listed beside it already.
     failpoint!("states::record_get");
     let Some(object) = bucket::get(bucket, &layout::head(cell)).await? else {
-        return Ok(First::None);
+        return Ok(None);
     };
-    if format_of(&object.bytes).is_none_or(|format| format < 39) {
-        return Ok(First::Head(object.meta.version, Head::decode(cell, &object.bytes)?));
-    }
     let record = Record::decode(cell, &object.bytes)?;
     failpoint!("states::record_read");
     let of_record = record_states(bucket, cell, (&object.meta.version, &record)).await?;
-    Ok(First::Record(object.meta.version, record, of_record))
-}
-
-/// `cell`'s epochs with a path ([`crate::epochs::of`]), listed from the start of a trusted read,
-/// beside the record's read and its epoch's states' listing ([`trusted_found`]), if the bucket is
-/// ratcheted to layout 39, where its head may be a record of 39; else none, a head of 38, all a
-/// bucket below the gate holds, asking for no listing it has no use for.
-///
-/// Listed before the record is read or after, it finds the same: while the record read again is
-/// unchanged, no claim came between, and a state of an epoch past the record's E stands only after
-/// one (the record's epochs only grow), or is corrupt, there before both; and a state of an epoch
-/// below E is a writer's that E's claim took over before the record was read, landing whenever its
-/// PUT lands, so that one landing between the listing and the record's read is one landing after
-/// any listing. The epochs' listing is what finds a state past E (a take landed, or corruption,
-/// board 16361) and, E holding none, the newest of an epoch below it (a take mid-way). But the
-/// state E's claim counted may be its epoch's first object, landed after the listing and before
-/// the record's read: [`place_among`] lists the epochs again where that one alone would name what
-/// the cell holds (review 908).
-async fn epochs_beside(
-    bucket: &impl Bucket,
-    cell: CellId,
-) -> Option<Result<Vec<u64>, bucket::Refused>> {
-    match bucket.ratchet().storage() >= layout::STORAGE_EPOCH_STATES {
-        true => Some(crate::epochs::of(bucket, cell).await),
-        false => None,
-    }
+    Ok(Some((object.meta.version, record, of_record)))
 }
 
 /// What a trusted read's listing of the states of its record's epoch found ([`record_states`]).
@@ -622,11 +574,10 @@ pub async fn view_to(
     }
 }
 
-/// `head`, read before, as a reader of its segment `at` finds it ([`view_to`]): walked only if it
-/// is a record of 39 and `at` is past its newest state's end. Also walks a deleted record of 39+
-/// via [`Head::opened_epoch`] so pinned historical origins (such as a live `ReaderPin` acquired
-/// over `acknowledge_by_get` segments before deletion) remain resolvable without reopening the
-/// cell to writers (board 17158).
+/// `head`, read before, as a reader of its segment `at` finds it ([`view_to`]): walked only if
+/// `at` is past its newest state's end. Also walks a deleted record via [`Head::opened_epoch`] so
+/// pinned historical origins (such as a live `ReaderPin` acquired over `acknowledge_by_get`
+/// segments before deletion) remain resolvable without reopening the cell to writers (board 17158).
 pub(crate) async fn walked_to(
     bucket: &impl Bucket,
     cell: CellId,
@@ -634,19 +585,17 @@ pub(crate) async fn walked_to(
     at: u64,
     keys: &Ring,
 ) -> Result<Head, Error> {
-    match head.of_states() && at >= head.end {
+    match at >= head.end {
         true => Ok(walked_reading(bucket, cell, head, keys, true).await?.0),
         false => Ok(head),
     }
 }
 
-/// `head`, of a record of 39, with the segments of its opened epoch past its newest state's end
-/// named too: walked in order to the first one missing (rule `contiguous_prefix`), cut back to the
-/// last ending a commit (a commit begun is never acknowledged), with the versions their footers
-/// cut, but those the state says were dropped. None walked past the progress of a 38 head a claim
-/// converted ([`Record::legacy`]), whose end is the 38 head's exactly (38's commits count only
-/// once a head names them), nor past a deleted cell's. `keys`, the cell's ring, checks each
-/// footer's MAC, if it holds any.
+/// `head`, with the segments of its opened epoch past its newest state's end named too: walked in
+/// order to the first one missing (rule `contiguous_prefix`), cut back to the last ending a commit
+/// (a commit begun is never acknowledged), with the versions their footers cut, but those the
+/// state says were dropped. None walked past [`Record::legacy`] (whose end is frozen), nor past a
+/// deleted cell's. `keys`, the cell's ring, checks each footer's MAC, if it holds any.
 pub async fn walked(
     bucket: &impl Bucket,
     cell: CellId,
@@ -657,7 +606,7 @@ pub async fn walked(
 }
 
 /// [`walked`], with the footers it read. When `walk_deleted` is `true` (used by [`walked_to`] /
-/// [`view_to`] for pinned historical origins), walks a deleted record of 39+ via its immutable
+/// [`view_to`] for pinned historical origins), walks a deleted record via its immutable
 /// [`Head::opened_epoch`] without repopulating `versions`.
 async fn walked_reading(
     bucket: &impl Bucket,
@@ -666,10 +615,7 @@ async fn walked_reading(
     keys: &Ring,
     walk_deleted: bool,
 ) -> Result<(Head, Footers), Error> {
-    if !head.of_states()
-        || (head.deleted() && !walk_deleted)
-        || (head.state.is_none() && head.legacy.is_some())
-    {
+    if (head.deleted() && !walk_deleted) || (head.state.is_none() && head.legacy.is_some()) {
         return Ok((head, Footers::new()));
     }
     let Some(from) = head.opened_epoch() else { return Ok((head, Footers::new())) };

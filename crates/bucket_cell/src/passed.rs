@@ -448,6 +448,7 @@ mod tests {
         let other = s3(&behind, "other", &Client::DEFAULT);
         let details = crate::identity::Details::default();
         serving.block_on(crate::identity::format(&*home, &details)).unwrap();
+        serving.block_on(crate::gates::ensure_formatted(&*other)).unwrap();
         let routed = RoutedBucket::new(home, Arc::new(Other(other.clone())));
         let cell = layout::test_cell(2 << 48 | 1);
         serving.block_on(lifecycle::create(&*other, cell, 0)).unwrap();

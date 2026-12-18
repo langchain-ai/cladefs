@@ -807,7 +807,7 @@ impl ReadOnlyCell {
                         && !now.shredded
                         && bucket_cell::head::unchanged(Some(&found), Some(now))
                 });
-                let version_same = !found.of_states() || read.version() == after.version();
+                let version_same = read.version() == after.version();
                 let lease = PinLease::new(acquired_at);
                 if !(head_same && version_same) || lease.is_expired_at(Monotonic::now()) {
                     bucket_cell::buggify::probe("read_only_open_retried");
@@ -1540,5 +1540,29 @@ mod tests {
         );
         let after = gc.collect(&*bucket, 3).await.unwrap();
         assert!(after.deleted > 0, "GC must reclaim origin segments after pin release");
+    }
+
+    #[tokio::test]
+    async fn read_only_open_refuses_pre_39_cell_head() {
+        let (host, bucket, _kms) = setup_bucket_and_host().await;
+
+        let cell = CellId { tenant: 0, id: (1 << 48) | 999 };
+        let mut old_head = bucket_cell::layout::Record::of(&bucket_cell::layout::Head::of(
+            bucket_cell::record::Made::Own,
+            7,
+        ))
+        .encode();
+        old_head[..4].copy_from_slice(&38u32.to_le_bytes());
+        bucket_cell::bucket::create(&*bucket, &layout::head(cell), old_head).await.unwrap();
+
+        let err = match ReadOnlyCell::open(host, bucket, cell, Kind::Sqlite, None, None).await {
+            Ok(_) => panic!("format-38 head must be refused"),
+            Err(err) => err,
+        };
+        assert_eq!(
+            err.errno(),
+            Some(Errno::ENOTSUP),
+            "format-38 head must be refused with ENOTSUP: {err:?}"
+        );
     }
 }

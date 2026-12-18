@@ -278,66 +278,84 @@ fn boot_refusal(dir: &Path, config: &Path, master: &str) -> String {
     std::fs::read_to_string(log).unwrap()
 }
 
-/// End-to-end CLI check of `cladefsctl migrate-to-states` (`--dry-run`, real migration, idempotent
-/// re-run, and refusal of `--storage < 6`) on a seeded storage-3 file bucket.
+/// Hotbed question 738: buckets gated below storage 6 (including pre-ratchet non-empty buckets)
+/// are refused up front by both `cladefsctl` and `cladefsd`, and `ratchet` cannot lower below 6.
 #[test]
-fn migrate_to_states_cli_dry_run_and_migrate() {
+fn refuses_buckets_below_storage_6_and_pre_ratchet() {
     let dir = tempfile::tempdir().unwrap();
-    let bucket_dir = dir.path().join("bucket");
-    std::fs::create_dir_all(&bucket_dir).unwrap();
-    // Seed a storage-3 bucket with format-31 identity and a format-37 pre-39 cell head.
+    let master = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let ctl = Cladefsctl { daemon: None, env: vec![("CLADEFS_MASTER_KEY", master.to_owned())] };
+
+    // 1. Storage-5 bucket (`metadata.json` with storage: 5).
+    let old_dir = dir.path().join("bucket-s5");
+    std::fs::create_dir_all(&old_dir).unwrap();
     std::fs::write(
-        bucket_dir.join("metadata.json"),
-        r#"{"format":1,"storage":3,"fxfs":66,"storage_versions":[1,2,3]}"#,
+        old_dir.join("metadata.json"),
+        r#"{"format":1,"storage":5,"fxfs":66,"storage_versions":[5]}"#,
     )
     .unwrap();
-    let id = bucket_cell::identity::Identity { format: 31, number: 1, id: 0xfeed };
-    std::fs::write(bucket_dir.join("identity"), bucket_cell::layout::encode(&id)).unwrap();
-    let cell = bucket_cell::layout::CellId { tenant: 0, id: (1 << 48) | 5 };
-    let head_path = bucket_dir.join(bucket_cell::layout::head(cell));
-    std::fs::create_dir_all(head_path.parent().unwrap()).unwrap();
-    let mut head = bucket_cell::layout::Head::of(bucket_cell::record::Made::Own, 1);
-    head.epoch = 2;
-    head.holder = 7;
-    head.token = 1;
-    let (_, head_bytes) = head.encode_for_storage(3).unwrap();
-    std::fs::write(&head_path, head_bytes).unwrap();
+    let old_url = format!("file://{}", old_dir.display());
+    for args in [
+        vec!["format-bucket", &old_url],
+        vec!["formats", &old_url],
+        vec!["ratchet", &old_url],
+        vec!["buckets", &old_url],
+    ] {
+        let p_args: Vec<&Path> = args.iter().map(Path::new).collect();
+        let err =
+            ctl.run(&p_args).expect_err(&format!("cladefsctl {args:?} must refuse storage 5"));
+        assert!(
+            err.contains("storage is gated at version 5"),
+            "cladefsctl {args:?}: unexpected error: {err}"
+        );
+    }
 
-    let url = format!("file://{}", bucket_dir.display());
-    let ctl = Cladefsctl { daemon: None, env: Vec::new() };
+    // `cladefsd` refuses to boot against the storage-5 bucket.
+    let disk_s5 = dir.path().join("disk-s5");
+    std::fs::create_dir_all(&disk_s5).unwrap();
+    let (cfg_s5, _) = build_daemon_config(dir.path(), &disk_s5, &[("CLADEFSD_BUCKET", &old_url)]);
+    let cfg_s5_path = common::write_config(&dir.path().join("s5.toml"), &cfg_s5);
+    let msg = boot_refusal(dir.path(), &cfg_s5_path, master);
+    assert!(msg.contains("storage is gated at version 5"), "{msg}");
 
-    // Refuses --storage 5.
+    // 2. Pre-ratchet non-empty bucket (missing `metadata.json` and `formats`).
+    let pre_dir = dir.path().join("bucket-pre");
+    std::fs::create_dir_all(&pre_dir).unwrap();
+    std::fs::write(pre_dir.join("some-object"), b"x").unwrap();
+    let pre_url = format!("file://{}", pre_dir.display());
+    for args in [
+        vec!["format-bucket", &pre_url],
+        vec!["formats", &pre_url],
+        vec!["ratchet", &pre_url],
+        vec!["buckets", &pre_url],
+    ] {
+        let p_args: Vec<&Path> = args.iter().map(Path::new).collect();
+        let err =
+            ctl.run(&p_args).expect_err(&format!("cladefsctl {args:?} must refuse pre-ratchet"));
+        assert!(
+            err.contains("storage is gated at version 1"),
+            "cladefsctl {args:?}: unexpected error: {err}"
+        );
+    }
+
+    let disk_pre = dir.path().join("disk-pre");
+    std::fs::create_dir_all(&disk_pre).unwrap();
+    let (cfg_pre, _) = build_daemon_config(dir.path(), &disk_pre, &[("CLADEFSD_BUCKET", &pre_url)]);
+    let cfg_pre_path = common::write_config(&dir.path().join("pre.toml"), &cfg_pre);
+    let msg = boot_refusal(dir.path(), &cfg_pre_path, master);
+    assert!(msg.contains("storage is gated at version 1"), "{msg}");
+
+    // 3. Formatted bucket cannot be ratcheted below 6, and `add-bucket` refuses adding a storage-5 bucket.
+    let root_dir = dir.path().join("bucket-root");
+    std::fs::create_dir_all(&root_dir).unwrap();
+    let root_url = format!("file://{}", root_dir.display());
+    ctl.run(&[Path::new("format-bucket"), Path::new(&root_url)]).unwrap();
     let err = ctl
-        .run(&[
-            Path::new("migrate-to-states"),
-            Path::new(&url),
-            Path::new("--storage"),
-            Path::new("5"),
-            Path::new("--dry-run"),
-        ])
-        .expect_err("migrate-to-states --storage 5 must be refused");
-    assert!(err.contains("storage") && err.contains("6"), "{err}");
-
-    // Dry run reports planned changes without mutating anything.
-    let dry = ctl
-        .run(&[Path::new("migrate-to-states"), Path::new(&url), Path::new("--dry-run")])
-        .unwrap();
-    assert!(dry.contains("dry_run 1"), "{dry}");
-    assert!(dry.contains("storage_from 3"), "{dry}");
-    assert!(dry.contains("identity_migrated 1"), "{dry}");
-    assert!(dry.contains("heads_live_migrated 1"), "{dry}");
-    assert!(dry.contains("states_written 1"), "{dry}");
-
-    // Real run migrates identity, head + state/0, and ratchets metadata.json.
-    let out = ctl.run(&[Path::new("migrate-to-states"), Path::new(&url)]).unwrap();
-    assert!(out.contains("dry_run 0"), "{out}");
-    assert!(out.contains("identity_migrated 1"), "{out}");
-    assert!(out.contains("heads_live_migrated 1"), "{out}");
-    assert!(out.contains("states_written 1"), "{out}");
-
-    // Re-running is a clean no-op.
-    let again = ctl.run(&[Path::new("migrate-to-states"), Path::new(&url)]).unwrap();
-    assert!(again.contains("identity_migrated 0"), "{again}");
-    assert!(again.contains("heads_live_migrated 0"), "{again}");
-    assert!(again.contains("heads_already_39 1"), "{again}");
+        .run(&[Path::new("ratchet"), Path::new(&root_url), Path::new("--storage"), Path::new("5")])
+        .expect_err("ratchet --storage 5 must be refused");
+    assert!(err.contains("cannot ratchet storage backward"), "{err}");
+    let err = ctl
+        .run(&[Path::new("add-bucket"), Path::new(&root_url), Path::new(&old_url)])
+        .expect_err("add-bucket must refuse storage-5 member");
+    assert!(err.contains("storage is gated at version 5"), "{err}");
 }

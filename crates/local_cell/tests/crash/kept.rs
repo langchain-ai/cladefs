@@ -74,8 +74,8 @@ impl Host {
     /// not, but its writes landed so far. Its cells and uploaders, which go on until dropped,
     /// write to what it reached before; what opens on it from now on reaches a copy of that, as
     /// it is at one instant ([`InMemory::fork`], under its lock). Copied key by key, the uploader
-    /// going on, a segment put after the listing and the head swapped before it was read left a
-    /// copy whose head named a segment it lacked (TASK-432).
+    /// going on, a segment put after the listing and a state written before it was read left a
+    /// copy whose state named a segment it lacked (TASK-432).
     fn crash(&self) {
         let copy = Arc::new(self.memory.borrow().fork());
         *self.bucket.borrow_mut() = Arc::new(ObjectBucket::new(copy.clone(), "").unrouted());

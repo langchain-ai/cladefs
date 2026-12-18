@@ -24,14 +24,13 @@ pub enum Kind {
     Sqlite,
     /// A VM's memory: a `block_device` whose contents are its image (TASK-456).
     Memory,
-    /// A block-device disk image (`VIRTIO_EXTENT_F_DISK` / `/dev/vextN`, e.g. ext4 or XFS),
-    /// ungated at `storage` v3 (`bucket layout` v37, `cell directory` v20).
+    /// A block-device disk image (`VIRTIO_EXTENT_F_DISK` / `/dev/vextN`, e.g. ext4 or XFS).
     Disk,
 }
 
-// Discriminant 0 was frozen in `formats/bucket-layout/37/fingerprint` under its pre-removal Rust
+// Discriminant 0 was frozen in `formats/bucket-layout/39/fingerprint` under its pre-removal Rust
 // variant name `Fxfs`. Bincode encodes enum variants by discriminant index (0..=3), so renaming
-// `Kind::Fxfs` to `Kind::RemovedFxfs` is wire-identical while keeping the frozen v37 fingerprint
+// `Kind::Fxfs` to `Kind::RemovedFxfs` is wire-identical while keeping the frozen fingerprint
 // string unchanged (doc-28).
 impl TypeFingerprint for Kind {
     fn fingerprint() -> String {
@@ -55,36 +54,6 @@ impl Kind {
         [Self::RemovedFxfs, Self::Sqlite, Self::Memory, Self::Disk]
             .into_iter()
             .find(|kind| kind.name() == name)
-    }
-}
-
-/// Frozen `Kind` enum as serialized in `bucket layout` v31..=v36 heads (before `Kind::Disk` was
-/// added at `storage` v3 / v37, doc-28). Kept with its exact 3-variant definition so frozen
-/// `TypeFingerprint`s stay identical and v31..=v36 decoders reject `Kind::Disk` discriminants.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
-pub(crate) enum KindV1 {
-    /// Frozen v31..=v36 discriminant 0; decodes into [`Kind::RemovedFxfs`].
-    Fxfs,
-    Sqlite,
-    Memory,
-}
-
-impl KindV1 {
-    pub(crate) fn into_current(self) -> Kind {
-        match self {
-            Self::Fxfs => Kind::RemovedFxfs,
-            Self::Sqlite => Kind::Sqlite,
-            Self::Memory => Kind::Memory,
-        }
-    }
-
-    pub(crate) fn try_from_current(kind: Kind) -> Option<Self> {
-        match kind {
-            Kind::RemovedFxfs => Some(Self::Fxfs),
-            Kind::Sqlite => Some(Self::Sqlite),
-            Kind::Memory => Some(Self::Memory),
-            Kind::Disk => None,
-        }
     }
 }
 
@@ -211,11 +180,9 @@ mod tests {
     }
 
     #[test]
-    fn removed_fxfs_preserves_wire_name_and_v1_discriminant() {
+    fn removed_fxfs_preserves_wire_name_and_discriminant() {
         assert_eq!(Kind::RemovedFxfs.name(), "fxfs");
         assert_eq!(Kind::named("fxfs"), Some(Kind::RemovedFxfs));
-        assert_eq!(KindV1::Fxfs.into_current(), Kind::RemovedFxfs);
-        assert_eq!(KindV1::try_from_current(Kind::RemovedFxfs), Some(KindV1::Fxfs));
-        assert_eq!(layout::encode(&Kind::RemovedFxfs), layout::encode(&KindV1::Fxfs));
+        assert_eq!(layout::encode(&Kind::RemovedFxfs), 0u32.to_le_bytes());
     }
 }

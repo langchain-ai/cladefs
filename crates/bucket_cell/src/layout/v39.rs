@@ -4,7 +4,7 @@
 
 //! Frozen bucket layout 39 types and conversions.
 
-use super::{ActiveWal, Configuration, Version};
+use super::{ActiveWal, Version};
 use formats::TypeFingerprint;
 use serde::{Deserialize, Serialize};
 
@@ -32,34 +32,6 @@ impl Fsync {
             super::Fsync::FastWal => Some(Self::FastWal),
             super::Fsync::Wal => None,
         }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
-pub(crate) struct Wish {
-    pub(crate) f: u8,
-    pub(crate) fsync: Fsync,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
-pub(crate) struct Replication {
-    pub(crate) wish: Wish,
-    pub(crate) configuration: Option<Configuration>,
-}
-
-impl Replication {
-    pub(crate) fn into_current(self) -> super::Replication {
-        super::Replication {
-            wish: super::Wish { f: self.wish.f, fsync: self.wish.fsync.into_current() },
-            configuration: self.configuration,
-        }
-    }
-
-    pub(crate) fn try_from_current(r: &super::Replication) -> Option<Self> {
-        Some(Self {
-            wish: Wish { f: r.wish.f, fsync: Fsync::try_from_current(r.wish.fsync)? },
-            configuration: r.configuration.clone(),
-        })
     }
 }
 

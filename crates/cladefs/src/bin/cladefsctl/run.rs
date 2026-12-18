@@ -8,8 +8,8 @@ use super::exports::{mount_9p, mount_nfs};
 use super::parse::{Command, HeadroomArg, Protocol};
 use super::render::{
     Stat, buckets_lines, counters_json, disk_json, ephemeral_hosts_lines, forgotten_lines,
-    formats_lines, migrate_lines, print_exports, print_value, print_versions, reloaded_lines,
-    stat_json, stats_json,
+    formats_lines, print_exports, print_value, print_versions, reloaded_lines, stat_json,
+    stats_json,
 };
 use anyhow::{Context as _, bail};
 use std::path::Path;
@@ -653,8 +653,7 @@ impl Command {
             | Self::Buckets { .. }
             | Self::DeclareWalLost { .. }
             | Self::Formats { .. }
-            | Self::Ratchet { .. }
-            | Self::MigrateToStates { .. } => unreachable!("served above"),
+            | Self::Ratchet { .. } => unreachable!("served above"),
         }
         Ok(())
     }
@@ -669,7 +668,6 @@ impl Command {
                 | Self::DeclareWalLost { .. }
                 | Self::Formats { .. }
                 | Self::Ratchet { .. }
-                | Self::MigrateToStates { .. }
                 | Self::ShredTenant { bucket: Some(_), .. }
                 | Self::ShredCell { bucket: Some(_), .. }
                 | Self::SetPeers { bucket: Some(_), .. }
@@ -740,12 +738,6 @@ impl Command {
                     .with_context(|| format!("ratcheting {url}'s format gates"))?;
                 print!("{}", formats_lines(gates));
                 println!("changed {}", u8::from(changed));
-            }
-            Self::MigrateToStates { url, options } => {
-                let report = cladefs::bucket::migrate_bucket_to_states(&url, options)
-                    .map_err(printable)
-                    .with_context(|| format!("migrating {url} to layout 39+"))?;
-                print!("{}", migrate_lines(&report));
             }
             Self::ShredTenant { bucket: Some(url), tenant } => {
                 let destroyed =
@@ -863,8 +855,7 @@ impl Command {
             | Self::Buckets { .. }
             | Self::DeclareWalLost { .. }
             | Self::Formats { .. }
-            | Self::Ratchet { .. }
-            | Self::MigrateToStates { .. } => unreachable!("handled above"),
+            | Self::Ratchet { .. } => unreachable!("handled above"),
         };
         bail!("{what} the extent daemon's: pass --socket PATH or --config PATH");
     }

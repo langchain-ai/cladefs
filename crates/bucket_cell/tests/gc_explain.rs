@@ -398,3 +398,54 @@ fn cli_never_probes_or_publishes_partial_savings() {
         failed("refuses");
     });
 }
+
+#[test]
+fn cli_refuses_pre_39_and_pre_ratchet_buckets_across_commands() {
+    use bucket_cell::s3_server::{BUCKET, S3Server};
+    use std::process::Command;
+
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        let server = S3Server::start(None);
+        let run = |prefix: &str, args: &[&str]| {
+            Command::new(env!("CARGO_BIN_EXE_cladefs-gc"))
+                .env_clear()
+                .envs(server.options().into_iter().map(|(k, v)| (k.to_ascii_uppercase(), v)))
+                .arg(format!("s3://{BUCKET}/{prefix}"))
+                .args(args)
+                .output()
+                .unwrap()
+        };
+
+        // Storage-5 bucket (`metadata.json` with storage 5).
+        let old = server.bucket("old-storage-5");
+        let meta = br#"{"format":1,"storage":5,"fxfs":66,"storage_versions":[5]}"#;
+        old.put(layout::METADATA, meta.to_vec().into(), bucket_cell::bucket::PutMode::Create)
+            .await
+            .unwrap();
+        for args in [&[][..], &["--cells"], &["--usage"], &["--dry-run"], &["--explain", "0/1"]] {
+            let out = run("old-storage-5", args);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "args {args:?} must fail on storage 5");
+            assert!(
+                stderr.contains("storage is gated at version 5"),
+                "args {args:?}: unexpected stderr: {stderr}"
+            );
+        }
+
+        // Pre-ratchet non-empty bucket (no `metadata.json` or `formats`).
+        let pre = server.bucket("pre-ratchet");
+        pre.put("some-object", b"x".to_vec().into(), bucket_cell::bucket::PutMode::Create)
+            .await
+            .unwrap();
+        for args in [&[][..], &["--cells"], &["--usage"], &["--dry-run"]] {
+            let out = run("pre-ratchet", args);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "args {args:?} must fail on pre-ratchet bucket");
+            assert!(
+                stderr.contains("storage is gated at version 1"),
+                "args {args:?}: unexpected stderr: {stderr}"
+            );
+        }
+    });
+}

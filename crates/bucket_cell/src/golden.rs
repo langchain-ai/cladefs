@@ -13,9 +13,9 @@ use crate::evidence::{self, Unit};
 use crate::identity::{self, Details, Entry, Identity, Registry};
 use crate::keys::{Dek, InheritedDek, Kek};
 use crate::layout::{
-    self, ActiveWal, CellId, Configuration, Contents, Continued, EpochState, FORMAT, FastWal,
-    Footer, Fsync, Head, Keys as _, Kind, Location, Member, Mirror, NewVersion, Origin, Paths,
-    Record, Reference, Replication, Retired, Version, Wish,
+    self, ActiveWal, CellId, Contents, Continued, EpochState, FORMAT, FastWal, Footer, Fsync, Head,
+    Keys as _, Kind, Location, Mirror, NewVersion, Origin, Paths, Record, Reference, Retired,
+    Version,
 };
 use crate::objectid::BlockTaker;
 use crate::passed::{CollectorLease, Passed, Sum, Usage};
@@ -42,101 +42,6 @@ fn every_frozen_version_is_read() {
     formats::golden::check::<BucketLayout>(env!("CARGO_MANIFEST_DIR"));
 }
 
-/// Checks format 31 heads decode into format 32 heads, preserving `Ordered` and `Replicated` and
-/// mapping the removed `v31::Fsync::Local` to `Fsync::Ordered` (doc-28).
-#[test]
-fn v31_heads_convert_to_current_and_map_local_to_ordered() {
-    let cases = formats::golden::cases(FORMAT, env!("CARGO_MANIFEST_DIR"), 31);
-    for (name, bytes) in cases {
-        match name.as_str() {
-            "head-root" => {
-                assert_eq!(Head::decode(CELL, &bytes).unwrap(), Head { format: 31, ..head_root() });
-            }
-            "head-forking" => {
-                assert_eq!(
-                    Head::decode(CELL, &bytes).unwrap(),
-                    Head { format: 31, ..head_forking() }
-                );
-            }
-            "head-clone" => {
-                assert_eq!(
-                    Head::decode(CELL, &bytes).unwrap(),
-                    Head { format: 31, ..head_clone() }
-                );
-            }
-            _ => {}
-        }
-    }
-
-    for (v31_fsync, expected) in [
-        (layout::v31::Fsync::Ordered, Fsync::Ordered),
-        (layout::v31::Fsync::Local, Fsync::Ordered),
-        (layout::v31::Fsync::Replicated, Fsync::Replicated),
-    ] {
-        let old = layout::v31::Head {
-            format: 31,
-            owner: 0x42,
-            replication: Some(layout::v31::Replication {
-                wish: layout::v31::Wish { f: 1, fsync: v31_fsync },
-                configuration: None,
-            }),
-            ..layout::v31::Head::default()
-        };
-        let bytes = layout::encode(&old);
-        let decoded = Head::decode(CELL, &bytes).unwrap();
-        assert_eq!(decoded.format, 31);
-        assert_eq!(
-            decoded.replication,
-            Some(Replication { wish: Wish { f: 1, fsync: expected }, configuration: None })
-        );
-        assert_eq!(decoded.fast_wal, None);
-    }
-}
-
-/// Checks format 32, 33, and 34 heads decode into format 35+ heads with `fast_wal: None` while
-/// preserving their on-disk `format` version (doc-28, doc-29, board 15048).
-#[test]
-fn v32_through_v34_heads_convert_to_current_with_no_fast_wal() {
-    for version in [32, 33, 34] {
-        let cases = formats::golden::cases(FORMAT, env!("CARGO_MANIFEST_DIR"), version);
-        for (name, bytes) in cases {
-            match name.as_str() {
-                "head-root" => {
-                    assert_eq!(
-                        Head::decode(CELL, &bytes).unwrap(),
-                        Head { format: version, ..head_root() }
-                    );
-                }
-                "head-forking" => {
-                    assert_eq!(
-                        Head::decode(CELL, &bytes).unwrap(),
-                        Head { format: version, ..head_forking() }
-                    );
-                }
-                "head-clone" => {
-                    assert_eq!(
-                        Head::decode(CELL, &bytes).unwrap(),
-                        Head { format: version, ..head_clone() }
-                    );
-                }
-                _ => {}
-            }
-        }
-    }
-}
-
-/// Checks v31..=v33 mirror markers (which stored only `format`) decode as v34 `MirrorState::Marked`
-/// (board 9498).
-#[test]
-fn v31_v32_v33_mirrors_decode_as_marked() {
-    for old_format in [31, 32, 33] {
-        let bytes = layout::encode(&layout::v33::Mirror { format: old_format });
-        let decoded = Mirror::decode(&bytes).unwrap();
-        assert_eq!(decoded, Mirror::NOW);
-        assert!(decoded.is_marked());
-    }
-}
-
 /// Checks every versioned bucket object kind refuses versions outside [`FORMAT`] and trailing bytes
 /// (doc-28, board 10038).
 #[test]
@@ -152,8 +57,18 @@ fn every_object_kind_refuses_other_versions_and_trailing_bytes() {
             BucketLayout::read_as(name, &trailing, None).is_err(),
             "{name}: trailing byte was accepted"
         );
-        // Older and newer versions refused before decoding the rest.
-        for wrong in [FORMAT.oldest - 1, FORMAT.current + 1] {
+        // Older and newer versions refused before decoding the rest. Unchanged immutable framed
+        // data footers stay readable from `DATA_FOOTER_FORMAT.oldest` (31) so metadata-only
+        // migrations need no data copy; all metadata objects require `FORMAT.oldest` (39).
+        let oldest = match name {
+            "segment-footer"
+            | "checkpoint-footer"
+            | "checkpoint-appendix"
+            | "own-extent-footer"
+            | "evidence-footer" => crate::layout::DATA_FOOTER_FORMAT.oldest,
+            _ => FORMAT.oldest,
+        };
+        for wrong in [oldest - 1, FORMAT.current + 1] {
             let mut changed = bytes.clone();
             changed[..4].copy_from_slice(&wrong.to_le_bytes());
             let err = BucketLayout::read_as(name, &changed, None)
@@ -189,18 +104,6 @@ fn head_root() -> Head {
         runs: vec![(0, 1), (3, 4)],
         checkpoint: Some((3, 4)),
         versions: vec![Version { id: 0xab, at: 3, epoch: 4, shared: true }],
-        replication: Some(Replication {
-            wish: Wish { f: 1, fsync: Fsync::Replicated },
-            configuration: Some(Configuration {
-                number: 2,
-                epoch: 4,
-                f: 1,
-                members: vec![
-                    Member { address: "10.0.0.1:9000".into(), incarnation: 101 },
-                    Member { address: "10.0.0.2:9000".into(), incarnation: 202 },
-                ],
-            }),
-        }),
         fast_wal: None,
         promoting: None,
         ..Head::default()
@@ -268,67 +171,6 @@ fn head_clone() -> Head {
     }
 }
 
-/// Checks format 36 heads convert to format 37 heads cleanly, rejects v31..=v36 heads carrying a
-/// `Kind::Disk` wire discriminant, and enforces `Head::encode_for_storage` gating for `storage`
-/// versions 1, 2, and 3 (doc-28).
-#[test]
-fn v36_heads_convert_and_disk_kind_is_gated_until_storage_v3() {
-    let cases = formats::golden::cases(FORMAT, env!("CARGO_MANIFEST_DIR"), 36);
-    for (name, bytes) in cases {
-        if matches!(
-            name.as_str(),
-            "head-root" | "head-forking" | "head-clone" | "head-fast-wal" | "head-promoting"
-        ) {
-            let decoded = Head::decode(CELL, &bytes).unwrap();
-            assert_eq!(decoded.format, 36, "{name}");
-        }
-    }
-
-    // Tampering a v37 `Kind::Disk` head's leading format down to v36 (or v35) must be rejected by
-    // `Head::decode` because `KindV1` has only 3 variants (`Fxfs`, `Sqlite`, `Memory`).
-    let disk_head = head_disk();
-    for older in [35u32, 36u32] {
-        let mut forged = layout::encode(&layout::v38::Head::try_of(&disk_head).unwrap());
-        forged[..4].copy_from_slice(&older.to_le_bytes());
-        assert!(
-            matches!(Head::decode(CELL, &forged), Err(crate::Error::Corrupt(_))),
-            "v{older} head carrying Kind::Disk discriminant must be rejected"
-        );
-    }
-
-    // `encode_for_storage`: storage=1 writes v35, storage=2 writes v36, both refuse `Kind::Disk`
-    // with `FormatGated { needed: 3 }`; storage=3 writes v37 with `Kind::Disk`.
-    let fxfs_head = head_root();
-    let (fmt1, bytes1) = fxfs_head.encode_for_storage(1).unwrap();
-    assert_eq!(fmt1, layout::FORMAT_STORAGE_V1);
-    assert_eq!(Head::decode(CELL, &bytes1).unwrap().format, layout::FORMAT_STORAGE_V1);
-
-    let (fmt2, bytes2) = fxfs_head.encode_for_storage(2).unwrap();
-    assert_eq!(fmt2, layout::FORMAT_STORAGE_V2);
-    assert_eq!(Head::decode(CELL, &bytes2).unwrap().format, layout::FORMAT_STORAGE_V2);
-
-    for gated in [1u32, 2u32] {
-        assert!(
-            matches!(
-                disk_head.encode_for_storage(gated),
-                Err(crate::Error::FormatGated {
-                    family: "storage",
-                    needed: layout::STORAGE_DISK_KIND,
-                    gated: g,
-                }) if g == gated
-            ),
-            "storage={gated} must refuse Kind::Disk"
-        );
-    }
-
-    let (fmt3, bytes3) = disk_head.encode_for_storage(layout::STORAGE_DISK_KIND).unwrap();
-    assert_eq!(fmt3, layout::FORMAT_STORAGE_V3);
-    assert_eq!(
-        Head::decode(CELL, &bytes3).unwrap(),
-        Head { format: layout::FORMAT_STORAGE_V3, ..disk_head }
-    );
-}
-
 fn head_shared_fast_wal() -> Head {
     Head {
         format: FORMAT.current,
@@ -358,7 +200,7 @@ fn head_shared_fast_wal() -> Head {
     }
 }
 
-/// A state of 39 naming a stream of `fast wal` v3 (doc-33, board 16189): its key K wrapped under
+/// A state naming a stream of `fast wal` v3 (doc-33, board 16189): its key K wrapped under
 /// the cell's DEK.
 fn head_keyed_shared_fast_wal() -> Head {
     let mut head = head_shared_fast_wal();
@@ -369,62 +211,23 @@ fn head_keyed_shared_fast_wal() -> Head {
     head
 }
 
-/// A stream of `fast wal` v3 names a key, which only 39 holds: 38's writers refuse it rather than
-/// drop it (doc-33, board 16189).
+/// Checks `EpochState::decode` round-trips keyed shared WAL streams and rejects illegal
+/// `SharedWal` coordinates and pre-layout-39 storage gates.
 #[test]
-fn a_keyed_stream_is_gated_until_storage_v6() {
+fn epoch_state_validates_shared_wal_and_storage_gates() {
     let keyed = head_keyed_shared_fast_wal();
-    assert!(layout::v38::Head::try_of(&keyed).is_none());
-    assert!(matches!(
-        keyed.encode_for_storage(layout::STORAGE_SHARED_FAST_WAL),
-        Err(crate::Error::FormatGated { needed: layout::STORAGE_EPOCH_STATES, .. })
-    ));
     let state = EpochState::of(&keyed, 4, 1);
     let decoded = EpochState::decode(CELL, 4, 1, &state.encode()).unwrap();
     assert_eq!(decoded.fast_wal, keyed.fast_wal);
-}
-
-/// Checks format 37 heads convert cleanly into format 38 heads (`shared: None`), enforces
-/// `Head::encode_for_storage` gating for `ActiveWal::shared` until `storage` v5, and rejects
-/// illegal `SharedWal` coordinate combinations at decode.
-#[test]
-fn v37_heads_convert_and_shared_fast_wal_is_gated_until_storage_v5() {
-    let cases = formats::golden::cases(FORMAT, env!("CARGO_MANIFEST_DIR"), 37);
-    for (name, bytes) in cases {
-        if name.starts_with("head-") {
-            let decoded = Head::decode(CELL, &bytes).unwrap();
-            assert_eq!(decoded.format, 37, "{name}");
-            if let Some(active) = decoded.fast_wal.and_then(|fw| fw.active) {
-                assert_eq!(active.shared, None, "{name}");
-            }
-        }
+    for gated in 1u32..layout::STORAGE_EPOCH_STATES {
+        assert!(matches!(
+            state.encode_for_storage(gated),
+            Err(crate::Error::FormatGated { needed: layout::STORAGE_EPOCH_STATES, .. })
+        ));
     }
-
-    let shared_head = head_shared_fast_wal();
-    // Tampering a v38 shared-WAL head's format version down to v37 must fail decode.
-    let mut forged = layout::encode(&layout::v38::Head::try_of(&shared_head).unwrap());
-    forged[..4].copy_from_slice(&37u32.to_le_bytes());
-    assert!(matches!(Head::decode(CELL, &forged), Err(crate::Error::Corrupt(_))));
-
-    // storage 1..=4 refuse `ActiveWal::shared`; storage=5 writes v38 cleanly.
-    for gated in 1u32..layout::STORAGE_SHARED_FAST_WAL {
-        assert!(
-            matches!(
-                shared_head.encode_for_storage(gated),
-                Err(crate::Error::FormatGated {
-                    family: "storage",
-                    needed: layout::STORAGE_SHARED_FAST_WAL,
-                    gated: g,
-                }) if g == gated
-            ),
-            "storage={gated} must refuse ActiveWal::shared"
-        );
-    }
-    let (fmt5, bytes5) = shared_head.encode_for_storage(layout::STORAGE_SHARED_FAST_WAL).unwrap();
-    assert_eq!(fmt5, layout::FORMAT_STORAGE_V5);
-    assert_eq!(Head::decode(CELL, &bytes5).unwrap(), Head { format: 38, ..shared_head.clone() });
 
     // Illegal SharedWal coordinates must be rejected at decode.
+    let shared_head = head_shared_fast_wal();
     for bad in [
         layout::SharedWal { host_incarnation: 0, stream_epoch: 1, start_seg: 0, key: None },
         layout::SharedWal { host_incarnation: 1, stream_epoch: 0, start_seg: 0, key: None },
@@ -432,9 +235,9 @@ fn v37_heads_convert_and_shared_fast_wal_is_gated_until_storage_v5() {
     ] {
         let mut h = shared_head.clone();
         h.fast_wal.as_mut().unwrap().active.as_mut().unwrap().shared = Some(bad);
-        let raw = layout::encode(&layout::v38::Head::try_of(&h).unwrap());
+        let raw = EpochState::of(&h, 4, 1).encode();
         assert!(
-            matches!(Head::decode(CELL, &raw), Err(crate::Error::Corrupt(_))),
+            matches!(EpochState::decode(CELL, 4, 1, &raw), Err(crate::Error::Corrupt(_))),
             "illegal shared WAL {bad:?} must be refused"
         );
     }
@@ -793,117 +596,6 @@ impl formats::golden::Family for BucketLayout {
 
     fn written(version: u32, case: &str, bytes: &[u8]) -> Result<String, String> {
         match version {
-            31 => match case {
-                "head-root" | "head-forking" | "head-clone" => {
-                    let head: layout::v31::Head =
-                        layout::decode(bytes).map_err(|err| err.to_string())?;
-                    if head.format != 31 {
-                        return Err(format!("expected format 31 head, got {}", head.format));
-                    }
-                    Ok(format!("{head:#?}"))
-                }
-                "mirror" => {
-                    let mirror: layout::v33::Mirror =
-                        layout::decode(bytes).map_err(|err| err.to_string())?;
-                    if mirror.format != 31 {
-                        return Err(format!("expected format 31 mirror, got {}", mirror.format));
-                    }
-                    Ok(format!("{mirror:#?}"))
-                }
-                _ => Self::read_as(case, bytes, Some(31)),
-            },
-            32 | 33 => match case {
-                "head-root" | "head-forking" | "head-clone" => {
-                    let head: layout::v32::Head =
-                        layout::decode(bytes).map_err(|err| err.to_string())?;
-                    if head.format != version {
-                        return Err(format!("expected format {version} head, got {}", head.format));
-                    }
-                    Ok(format!("{head:#?}"))
-                }
-                "mirror" => {
-                    let mirror: layout::v33::Mirror =
-                        layout::decode(bytes).map_err(|err| err.to_string())?;
-                    if mirror.format != version {
-                        return Err(format!(
-                            "expected format {version} mirror, got {}",
-                            mirror.format
-                        ));
-                    }
-                    Ok(format!("{mirror:#?}"))
-                }
-                _ => Self::read_as(case, bytes, Some(version)),
-            },
-            34 => match case {
-                "head-root" | "head-forking" | "head-clone" => {
-                    let head: layout::v32::Head =
-                        layout::decode(bytes).map_err(|err| err.to_string())?;
-                    if head.format != 34 {
-                        return Err(format!("expected format 34 head, got {}", head.format));
-                    }
-                    Ok(format!("{head:#?}"))
-                }
-                _ => Self::read_as(case, bytes, Some(34)),
-            },
-            35 => match case {
-                "head-root" | "head-forking" | "head-clone" | "head-fast-wal" => {
-                    let head: layout::v35::Head =
-                        layout::decode(bytes).map_err(|err| err.to_string())?;
-                    if head.format != 35 {
-                        return Err(format!("expected format 35 head, got {}", head.format));
-                    }
-                    Ok(format!("{head:#?}"))
-                }
-                _ => Self::read_as(case, bytes, Some(35)),
-            },
-            36 => match case {
-                "head-root" | "head-forking" | "head-clone" | "head-fast-wal"
-                | "head-promoting" => {
-                    let head: layout::v36::Head =
-                        layout::decode(bytes).map_err(|err| err.to_string())?;
-                    if head.format != 36 {
-                        return Err(format!("expected format 36 head, got {}", head.format));
-                    }
-                    Ok(format!("{head:#?}"))
-                }
-                _ => Self::read_as(case, bytes, Some(36)),
-            },
-            37 => match case {
-                "head-root" | "head-forking" | "head-clone" | "head-fast-wal"
-                | "head-promoting" | "head-disk" => {
-                    let head: layout::v37::Head =
-                        layout::decode(bytes).map_err(|err| err.to_string())?;
-                    if head.format != 37 {
-                        return Err(format!("expected format 37 head, got {}", head.format));
-                    }
-                    // `formats/bucket-layout/37/head-*.txt` was frozen when discriminant 0's Rust
-                    // variant was named `Kind::Fxfs` (before renaming it to `Kind::RemovedFxfs`;
-                    // bincode encodes discriminant 0 identically). Normalize only the `kind` field's
-                    // rendered variant name when checking the immutable v37 `.txt` snapshots.
-                    Ok(format!("{head:#?}").replace(
-                        "    kind: Some(\n        RemovedFxfs,\n    ),\n",
-                        "    kind: Some(\n        Fxfs,\n    ),\n",
-                    ))
-                }
-                _ => Self::read_as(case, bytes, Some(37)),
-            },
-            38 => match case {
-                "head-root"
-                | "head-forking"
-                | "head-clone"
-                | "head-fast-wal"
-                | "head-shared-fast-wal"
-                | "head-promoting"
-                | "head-disk" => {
-                    let head: layout::v38::Head =
-                        layout::decode(bytes).map_err(|err| err.to_string())?;
-                    if head.format != 38 {
-                        return Err(format!("expected format 38 head, got {}", head.format));
-                    }
-                    Ok(format!("{head:#?}"))
-                }
-                _ => Self::read_as(case, bytes, Some(38)),
-            },
             39 => match case {
                 "head-root" | "head-forking" | "head-clone" | "head-promoting" | "head-disk"
                 | "head-legacy" | "head-made" => {
@@ -939,19 +631,12 @@ impl formats::golden::Family for BucketLayout {
 
     fn fingerprint(version: u32) -> Option<String> {
         let head = match version {
-            31 => layout::v31::Head::fingerprint(),
-            32..=34 => layout::v32::Head::fingerprint(),
-            35 => layout::v35::Head::fingerprint(),
-            36 => layout::v36::Head::fingerprint(),
-            37 => layout::v37::Head::fingerprint(),
-            38 => layout::v38::Head::fingerprint(),
             39 => layout::v39::Record::fingerprint(),
             40 | 41 => Record::fingerprint(),
             _ => return None,
         };
         let mirror = match version {
-            31..=33 => layout::v33::Mirror::fingerprint(),
-            34..=41 => Mirror::fingerprint(),
+            39..=41 => Mirror::fingerprint(),
             _ => return None,
         };
         let states = match version {
@@ -1000,10 +685,9 @@ impl BucketLayout {
             | "head-made"
             | "head-wal"
             | "head-wal-attached"
-            | "head-wal-clear" => match crate::states::format_of(bytes) {
-                Some(39..) => fmt(Record::decode(CELL, bytes).map(|record| format!("{record:#?}"))),
-                _ => fmt(Head::decode(CELL, bytes).map(|head| format!("{head:#?}"))),
-            },
+            | "head-wal-clear" => {
+                fmt(Record::decode(CELL, bytes).map(|record| format!("{record:#?}")))
+            }
             "state-root"
             | "state-first"
             | "state-fast-wal"

@@ -404,7 +404,7 @@ impl Bucket {
     }
 }
 
-/// cladefs: the keys the fixture's cell has, its head a default's, of format 38 (doc-33, Keys).
+/// cladefs: flat keys for the fixture's cell (doc-33, Keys).
 const PATHS: bucket_cell::layout::Paths = bucket_cell::layout::Paths::FLAT;
 
 /// cladefs: the key in the bucket of the object `closed`, a segment closed, is: its writer's.

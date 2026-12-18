@@ -1056,22 +1056,6 @@ pub async fn create_unmade_with_kind_staged_on(
             bucket.map_or_else(|| bucket_for_on(host, path), |bucket| Ok(bucket.to_owned()))?;
         let bucket = bucket_loaded_on(host, &url).await?;
         created_bucket = Some(Arc::clone(&bucket));
-        let check_disk_gate = |kind: cell::Kind| -> Result<(), Failure> {
-            if kind == cell::Kind::Disk {
-                let storage = bucket.ratchet().storage();
-                if storage < bucket_cell::layout::STORAGE_DISK_KIND {
-                    return Err(Failure::Bucket(bucket_cell::Error::FormatGated {
-                        family: "storage",
-                        needed: bucket_cell::layout::STORAGE_DISK_KIND,
-                        gated: storage,
-                    }));
-                }
-            }
-            Ok(())
-        };
-        if let Some(kind) = expected_kind {
-            check_disk_gate(kind)?;
-        }
         // cladefs: a new cell's head is made by its first opening, in its final form, taken
         // (`upload::First::Root`, board 16305): no request of the bucket's before the cell opens
         // but its ID's, which the host's allocator block gives.
@@ -1079,7 +1063,6 @@ pub async fn create_unmade_with_kind_staged_on(
         let (cell, kind, initial_head, owned_bucket_child) = match of {
             CellOf::New(tenant) => {
                 let kind = expected_kind.unwrap_or(cell::Kind::Disk);
-                check_disk_gate(kind)?;
                 let cell = new_cell(&bucket, tenant).await?;
                 root = Some(upload::First::Root {
                     owner: node_local::sim_random_u64().unwrap_or_else(rand::random),
@@ -1088,7 +1071,6 @@ pub async fn create_unmade_with_kind_staged_on(
             }
             CellOf::Minted(cell) => {
                 let kind = expected_kind.unwrap_or(cell::Kind::Disk);
-                check_disk_gate(kind)?;
                 root = Some(upload::First::Root {
                     owner: node_local::sim_random_u64().unwrap_or_else(rand::random),
                 });
@@ -1096,7 +1078,6 @@ pub async fn create_unmade_with_kind_staged_on(
             }
             CellOf::Named(cell) => {
                 let kind = expected_kind.unwrap_or(cell::Kind::Disk);
-                check_disk_gate(kind)?;
                 let wal_id = keeping.volume.as_ref().map(|v| v.id());
                 match learn_taken(
                     &bucket,
@@ -1140,7 +1121,6 @@ pub async fn create_unmade_with_kind_staged_on(
                         };
                         let kind = expected_kind
                             .unwrap_or_else(|| head.kind.unwrap_or(cell::Kind::RemovedFxfs));
-                        check_disk_gate(kind)?;
                         created_dir_inode = create_dir().await?;
                         created_dir = true;
                         (cell, kind, Some(read), false)
@@ -2178,16 +2158,6 @@ pub async fn create_ephemeral_unmade_on(
     let url = bucket_for_on(host, path)?;
     let bucket =
         bucket_loaded_on(host, &url).await.with_context(|| format!("opening the bucket {url}"))?;
-    if kind == cell::Kind::Disk {
-        let storage = bucket.ratchet().storage();
-        if storage < bucket_cell::layout::STORAGE_DISK_KIND {
-            return Err(Failure::Bucket(bucket_cell::Error::FormatGated {
-                family: "storage",
-                needed: bucket_cell::layout::STORAGE_DISK_KIND,
-                gated: storage,
-            }));
-        }
-    }
     let cell = new_cell(&bucket, tenant).await?;
     let storage = bucket_cell::Bucket::storage_for(&*bucket, cell).await?;
     let _ephemeral_guard = crate::halt::begin_ephemeral_on(host, cell);

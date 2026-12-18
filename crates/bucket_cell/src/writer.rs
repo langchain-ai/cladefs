@@ -319,9 +319,6 @@ pub struct Writer<B: Bucket> {
     recovered_freed: Option<u64>,
     /// Active storage gate version for `cell`'s owning bucket (board 15200).
     storage: std::sync::atomic::AtomicU32,
-    /// cladefs: whether its taking is a record of layout 39 (doc-33): it acknowledges by GETs of
-    /// the record, and names its progress in states.
-    states: bool,
     /// cladefs: its taking's holder, which a GET counting its writes must find the record's.
     holder: u64,
     /// cladefs: the keys of its cell's epochs (doc-33, Keys), its own's among them.
@@ -642,7 +639,7 @@ impl<B: Bucket> Writer<B> {
         let taken = TakenCell::of(held.head.clone(), &state, chain);
         let storage = bucket.storage_for(cell).await?;
         let checkpoint = held.head.checkpoint.map(|(segment, _)| segment);
-        let (states, holder, paths) = (held.head.of_states(), held.head.holder, held.head.paths);
+        let (holder, paths) = (held.head.holder, held.head.paths);
         let next_state = held.head.state.filter(|&(of, _)| of == epoch).map_or(0, |(_, n)| n + 1);
         let inherited_dropped: BTreeSet<u64> = held.head.dropped.iter().copied().collect();
         let dropped = inherited_dropped.clone();
@@ -682,7 +679,6 @@ impl<B: Bucket> Writer<B> {
             layer,
             recovered_freed,
             storage: std::sync::atomic::AtomicU32::new(storage),
-            states,
             holder,
             paths,
             first: None,
@@ -804,11 +800,6 @@ impl<B: Bucket> Writer<B> {
     /// bounded only by how many at once it is asked for.
     pub fn uploading_within(self, budget: Arc<Budget>) -> Self {
         Self { budget, ..self }
-    }
-
-    /// cladefs: whether it is a writer of format 39, its progress in states (doc-33).
-    pub fn of_states(&self) -> bool {
-        self.states
     }
 
     /// The upload memory budget shared by this writer and its fast WAL path (doc-29).
@@ -988,13 +979,6 @@ impl<B: Bucket> Writer<B> {
                     self.cell,
                     layout::format_wal_uuid(uuid)
                 )));
-            }
-            if !self.states {
-                return Err(Error::FormatGated {
-                    family: "storage",
-                    needed: layout::STORAGE_WAL,
-                    gated: self.storage(),
-                });
             }
             let mut storage = self.storage();
             if storage < layout::STORAGE_WAL {
@@ -1357,14 +1341,13 @@ impl<B: Bucket> Writer<B> {
         self.put_object(key, bytes).await
     }
 
-    /// cladefs: the head as it last swapped it, or took it. Of layout 39, as its newest state
-    /// counted names it, with the segments it acknowledged since. Never waits for a change of it
-    /// under way ([`HeldLock::last`]).
+    /// cladefs: the head as its newest counted state names it, with the segments acknowledged
+    /// since. Never waits for a change of it under way ([`HeldLock::last`]).
     pub fn head(&self) -> layout::Head {
         let head = self.held.last().head.clone();
-        match (self.states, self.inner().state.through) {
-            (true, Some(through)) => head.holding(self.epoch, through.saturating_add(1)),
-            _ => head,
+        match self.inner().state.through {
+            Some(through) => head.holding(self.epoch, through.saturating_add(1)),
+            None => head,
         }
     }
 
@@ -1391,95 +1374,20 @@ impl<B: Bucket> Writer<B> {
         Some(held.clone())
     }
 
-    /// Acknowledges the segments uploaded with every one before them, by swapping the cell's head
-    /// to name them, with the condition that it is the one this writer last wrote ([`head`], doc-7,
-    /// The head; TASK-407): a writer taken over, or a deleted cell's, fails, and stops. Returns the
-    /// last segment acknowledged. cladefs: to the last that goes on with no commit, a commit
-    /// spanning segments acknowledged with the segment it ends in, not part of it
-    /// (`extent_frame::segment::Continued`, TASK-92.41): what a cell lets go of, once acknowledged,
-    /// the bucket has whole, and a head names no commit begun. cladefs: the swap names the versions
-    /// cut at the ends of the segments it names too ([`layout::Head::naming`], doc-18, TASK-476): a
-    /// version is uploaded once it does. cladefs: one swap names all that is uploaded until the
-    /// bucket's backend takes the head's next write ([`Bucket::rewritable`]): a cell's head is
-    /// swapped no faster than the backend takes it, GCS about once a second, however many segments
-    /// upload meanwhile (TASK-690). cladefs: and the checkpoint this writer landed since the head
-    /// last named one, which costs it no swap of its own (doc-27 step 4, [`Writer::checkpoint`]).
+    /// Acknowledges the segments uploaded with every one before them by verifying with a GET of
+    /// the taking record that this writer still holds the cell ([`states::count`], doc-33): a
+    /// writer taken over, or a deleted cell's, fails and stops. Returns the last segment
+    /// acknowledged, cut back to the last ending a commit (`extent_frame::segment::Continued`,
+    /// TASK-92.41). Versions cut at the ends of acknowledged segments are published in a new
+    /// [`layout::EpochState`] counted by a GET.
     pub async fn acknowledge(&self) -> Result<Option<u64>, Error> {
-        if self.states {
-            return self.acknowledge_by_get().await;
-        }
-        if self.naming()?.is_none() {
-            return Ok(self.inner().state.through);
-        }
-        failpoint!("writer::acknowledge");
-        // Waited for before the head is held, which its other changes and readers wait for: its
-        // store's turn for a write of the head (TASK-690).
-        self.bucket.rewritable(&layout::head(self.cell)).await;
-        let (through, pruned_ids) = {
-            let mut held = self.held.lock().await;
-            let Some(Naming { through, cuts }) = self.naming()? else {
-                return Ok(self.inner().state.through);
-            };
-            if held.head.end <= through {
-                // cladefs: those not dropped, as of now, holding the head: a drop that took it
-                // first, between, found no version of these to unname (TASK-569).
-                let named: Vec<_> = {
-                    let inner = self.inner();
-                    let kept = cuts.iter().filter(|(_, cut)| !inner.dropped.contains(&cut.id));
-                    kept.map(|(seq, cut)| (*seq, cut)).collect()
-                };
-                let next_end = through.checked_add(1).ok_or_else(|| {
-                    self.stop(Error::Corrupt(format!(
-                        "{}: segment end overflow at {through}",
-                        self.cell
-                    )))
-                })?;
-                let mut next = held.head.clone().holding(self.epoch, next_end).naming(named);
-                if let Some(landed) = self.landed(&held.head) {
-                    next.checkpoint = Some((landed, self.epoch));
-                }
-                match head::swap(&*self.bucket, self.cell, &held, next).await {
-                    Ok(swapped) => *held = swapped,
-                    Err(error) => return Err(self.stop(error)),
-                }
-            }
-            // Only check snapshot survival when this acknowledgment actually cut versions (and
-            // only over the bounded cached/cut candidates rather than rebuilding a full set of all
-            // retained head versions on every data-only swap; review 834 #4920).
-            let pruned_ids: Option<Vec<u64>> = if cuts.is_empty() {
-                None
-            } else {
-                let mut candidates: Vec<u64> = {
-                    let inner = self.inner();
-                    inner.version_states.keys().copied().collect()
-                };
-                candidates.extend(cuts.iter().map(|(_, cut)| cut.id));
-                candidates.retain(|&id| held.head.version(id).is_none());
-                (!candidates.is_empty()).then_some(candidates)
-            };
-            (through, pruned_ids)
-        };
-        self.retire(through)?;
-        if let Some(pruned_ids) = pruned_ids {
-            let mut inner = self.inner();
-            for id in &pruned_ids {
-                inner.version_states.remove(id);
-            }
-            inner.version_state_order.retain(|id| !pruned_ids.contains(id));
-        }
-        failpoint!("writer::acknowledged");
-        Ok(self.inner().state.through)
+        self.acknowledge_by_get().await
     }
 
     /// cladefs: lets go of the segments to `through`, acknowledged, applying them to its state;
     /// none once it stopped, its error then: an acknowledgement's GET answered after another of
     /// its GETs found it taken over applies nothing (specs/bucket's `AckApplyWith`, `Ready`;
     /// review 738).
-    fn retire(&self, through: u64) -> Result<(), Error> {
-        let mut inner = self.inner();
-        self.retire_locked(&mut inner, through)
-    }
-
     fn retire_locked(&self, inner: &mut Inner, through: u64) -> Result<(), Error> {
         if let Some(error) = &inner.stopped {
             return Err(error.clone());
@@ -1632,8 +1540,8 @@ impl<B: Bucket> Writer<B> {
             self.retire_locked(&mut inner, through)?;
             let enforce = rules().versions_acked;
             let fresh = cuts.into_iter().filter(|(at, _)| before.is_none_or(|done| *at > done));
-            // Without `versions_acked` (board 17030), retain cuts past `through` so layout-39
-            // state writes exercise the same premature-version bug class as v38 head swaps.
+            // Without `versions_acked` (board 17030), retain cuts past `through` so state writes
+            // exercise the premature-version bug class.
             let fresh: Vec<_> = fresh.filter(|(at, _)| !enforce || *at <= through).collect();
             inner.cuts.extend(fresh);
             // Periodic `STATE_EVERY` state writes run asynchronously off the acknowledgement
@@ -1716,22 +1624,18 @@ impl<B: Bucket> Writer<B> {
             || (!inner.in_flight_state && inner.uncounted_pub.is_some()))
     }
 
-    /// Whether at least [`STATE_EVERY`] layout-39 segments have been acknowledged by GET since
-    /// the last counted state (board 16672), so the caller can publish a periodic state off the
-    /// commit acknowledgement reply path via [`Writer::write_periodic_state`].
+    /// Whether at least [`STATE_EVERY`] segments have been acknowledged by GET since the last
+    /// counted state (board 16672), so the caller can publish a periodic state off the commit
+    /// acknowledgement reply path via [`Writer::write_periodic_state`].
     pub fn periodic_state_due(&self) -> bool {
-        self.states && self.inner().since_state >= STATE_EVERY
+        self.inner().since_state >= STATE_EVERY
     }
 
-    /// Writes a periodic layout-39 state naming all segments acknowledged so far (board 16672),
-    /// serialized one at a time under `self.held` just like any other [`Writer::write_state`]
-    /// call. Rechecks `since_state >= STATE_EVERY` under `self.held` so a concurrent checkpoint or
-    /// version state that already reset `since_state` skips a redundant PUT + GET (review 918
-    /// #5368). No-op outside layout 39 or when nothing new needs naming.
+    /// Writes a periodic state naming all segments acknowledged so far (board 16672), serialized
+    /// one at a time under `self.held` just like any other [`Writer::write_state`] call. Rechecks
+    /// `since_state >= STATE_EVERY` under `self.held` so a concurrent checkpoint or version state
+    /// that already reset `since_state` skips a redundant PUT + GET (review 918 #5368).
     pub async fn write_periodic_state(&self) -> Result<(), Error> {
-        if !self.states {
-            return Ok(());
-        }
         self.write_state_if(false, true, |head| head).await
     }
 
@@ -2042,78 +1946,13 @@ impl<B: Bucket> Writer<B> {
             }
         }
         failpoint!("writer::acknowledge");
-        if self.states {
-            return self.cut_over(through, state, final_token).await;
-        }
-        self.bucket.rewritable(&layout::head(self.cell)).await;
-        {
-            let mut held = self.held.lock().await;
-            let Some(Naming { through: now_through, cuts }) = self.naming()? else {
-                if held.head.token == final_token && held.head.promoting.is_none() {
-                    return Ok(self.inner().state.through);
-                }
-                return Err(self.stop(Error::Corrupt(format!(
-                    "{}: pending segments disappeared before promote cutover at {through} (head \
-                     token {}, promoting {:?})",
-                    self.cell, held.head.token, held.head.promoting
-                ))));
-            };
-            if now_through != through {
-                return Err(self.stop(Error::Corrupt(format!(
-                    "pending segments moved during promote checkpoint ({through} -> {now_through})"
-                ))));
-            }
-            if held.head.end <= through {
-                let named: Vec<_> = {
-                    let inner = self.inner();
-                    let kept = cuts.iter().filter(|(_, cut)| !inner.dropped.contains(&cut.id));
-                    kept.map(|(seq, cut)| (*seq, cut)).collect()
-                };
-                let next_end = through.checked_add(1).ok_or_else(|| {
-                    self.stop(Error::Corrupt(format!(
-                        "{}: segment end overflow at {through}",
-                        self.cell
-                    )))
-                })?;
-                let mut next = held.head.clone().holding(self.epoch, next_end).naming(named);
-                next.checkpoint = Some((through, self.epoch));
-                next.token = final_token;
-                next.promoting = None;
-                match head::swap(&*self.bucket, self.cell, &held, next).await {
-                    Ok(swapped) => *held = swapped,
-                    Err(error) => return Err(self.stop(error)),
-                }
-            } else if held.head.token != final_token || held.head.promoting.is_some() {
-                return Err(self.stop(Error::Corrupt(format!(
-                    "{}: promote cutover skipped: head end {} already past segment {through} \
-                     while token={} promoting={:?}",
-                    self.cell, held.head.end, held.head.token, held.head.promoting
-                ))));
-            }
-        }
-        {
-            let mut inner = self.inner();
-            let inner = &mut *inner;
-            while let Some(entry) = inner.pending.first_entry() {
-                if *entry.key() > through {
-                    break;
-                }
-                entry.remove();
-            }
-            inner.state = state;
-            inner.cached_spent = None;
-            inner.cached_root = None;
-            inner.checkpoint = inner.checkpoint.max(Some(through));
-        }
-        failpoint!("writer::acknowledged");
-        Ok(self.inner().state.through)
+        self.cut_over(through, state, final_token).await
     }
 
-    /// cladefs: [`Writer::acknowledge_with_checkpoint`]'s cutover of a writer of layout 39
-    /// (doc-33, Promotion): the segments to `through` and the checkpoint there, landed, counted by
-    /// a GET, named by a state, then the record's cutover, a CAS of it publishing `final_token`
-    /// and clearing `promoting`. `state`, the cell's as of `through`, with what the promotion
-    /// spent.
+    /// cladefs: [`Writer::acknowledge_with_checkpoint`]'s cutover (doc-33, Promotion): the
+    /// segments to `through` and the checkpoint there, landed, counted by a GET, named by a state,
+    /// then the record's cutover, a CAS of it publishing `final_token` and clearing `promoting`.
+    /// `state`, the cell's as of `through`, with what the promotion spent.
     async fn cut_over(
         &self,
         through: u64,
@@ -2167,7 +2006,7 @@ impl<B: Bucket> Writer<B> {
         };
         let through = *created[end].0;
         // Without the rule, as a test shows it needed: every version taken, those of segments
-        // this swap doesn't name among them.
+        // this acknowledgement doesn't name among them.
         let cut = |(&seq, pending): (&u64, &Pending)| {
             let cuts = pending.footer.contents.versions.iter();
             cuts.map(move |cut| (seq, *cut)).collect::<Vec<_>>()
@@ -2177,13 +2016,6 @@ impl<B: Bucket> Writer<B> {
             false => inner.pending.iter().flat_map(cut).collect(),
         };
         Ok(Some(Naming { through, cuts }))
-    }
-
-    /// cladefs: the checkpoint this writer landed that `head` names not, its newest, if any: one
-    /// past the head's, its own (doc-27 step 4).
-    fn landed(&self, head: &layout::Head) -> Option<u64> {
-        let newest = self.inner().checkpoint?;
-        head.checkpoint.is_none_or(|(at, _)| at < newest).then_some(newest)
     }
 
     /// cladefs: the cell's versions, as its head names them, as this writer last swapped it
@@ -2259,8 +2091,8 @@ impl<B: Bucket> Writer<B> {
         self.change_versions(|head| head.sharing(id, shared)).await
     }
 
-    /// cladefs: the cell's head swapped to what `change` makes of it, its versions alone changed,
-    /// unless it makes it the same.
+    /// cladefs: writes a new [`layout::EpochState`] with what `change` makes of the cell's
+    /// versions, counted by a GET of the taking record (doc-33), unless it changes nothing.
     async fn change_versions(
         &self,
         change: impl FnOnce(layout::Head) -> layout::Head,
@@ -2268,42 +2100,22 @@ impl<B: Bucket> Writer<B> {
         if let Some(error) = &self.inner().stopped {
             return Err(error.clone());
         }
-        if self.states {
-            // cladefs: a state, counted by its GET (doc-33).
-            return self.write_state(false, change).await;
-        }
-        let mut held = self.held.lock().await;
-        let next = change(held.head.clone());
-        if next == held.head {
-            return Ok(());
-        }
-        match head::swap(&*self.bucket, self.cell, &held, next).await {
-            Ok(swapped) => *held = swapped,
-            Err(error) => return Err(self.stop(error)),
-        }
-        prune_version_states(&mut self.inner(), &held.head);
-        Ok(())
+        self.write_state(false, change).await
     }
 
-    /// Writes a checkpoint as of the last segment acknowledged, the cell's newest, for the head to
-    /// name (TASK-407). cladefs: named by the next acknowledgement, in its swap, while segments are
-    /// yet to be acknowledged; by a swap of its own only with none, as an idle cell's or a
-    /// closing one's (doc-27 step 4). The collector keeps a checkpoint of the head's epoch it may
-    /// yet name ([`crate::Rules::collector_epochs`]), so that naming it late loses nothing.
-    /// cladefs: in a span of its own, `upload.checkpoint`, its bucket's requests children of it
-    /// (`crate::trace`, TASK-258).
-    /// cladefs: writes the writer's next state now, naming all it acknowledged (layout 39, doc-33),
-    /// as it does lazily every [`STATE_EVERY`] segments, unless it would name nothing new: so that a test's collector, which goes by
-    /// a cell's newest state alone, finds them named, as a head of 38 named each one acknowledged.
-    /// A writer of 38 swaps its head as it acknowledges: nothing to do.
+    /// cladefs: writes the writer's next state now, naming all it acknowledged (doc-33), as it
+    /// does lazily every [`STATE_EVERY`] segments, unless it would name nothing new: so that a
+    /// test's collector, which goes by a cell's newest state alone, finds them named.
     #[cfg(any(test, feature = "testing"))]
     pub async fn state_now(&self) -> Result<(), Error> {
-        match self.states {
-            true => self.write_state(false, |head| head).await,
-            false => Ok(()),
-        }
+        self.write_state(false, |head| head).await
     }
 
+    /// Writes a checkpoint as of the last segment acknowledged, the cell's newest, and names it in
+    /// a new [`layout::EpochState`] counted by a GET of the taking record (doc-33). The collector
+    /// keeps a checkpoint of the head's epoch it may yet name ([`crate::Rules::collector_epochs`]),
+    /// so that naming it late loses nothing. Runs in a span of its own, `upload.checkpoint`
+    /// (`crate::trace`, TASK-258).
     pub async fn checkpoint(&self) -> Result<Option<u64>, Error> {
         let span = trace::Span::start("upload.checkpoint");
         span.set_cell(self.cell);
@@ -2340,33 +2152,11 @@ impl<B: Bucket> Writer<B> {
         let (checkpoint, kept) =
             crate::checkpoint::encode_kept_as(&state, self.keys.try_encrypting()?, format);
         self.put_object(&key, checkpoint).await?;
-        if self.states {
-            // cladefs: named by a state of its own, counted by its GET (doc-33).
-            {
-                let mut inner = self.inner();
-                inner.checkpoint = inner.checkpoint.max(Some(segment));
-            }
-            self.write_state(false, |head| head).await?;
-        } else {
-            // Landed, and decided under the head, which acknowledgements hold as they swap it: a
-            // segment taken that the head names not yet has an acknowledgement to come, which names
-            // it; with none, this swap does. Those the head names, an acknowledgement lets go of
-            // after it lets go of the head.
-            let mut held = self.held.lock().await;
-            let idle = {
-                let mut inner = self.inner();
-                inner.checkpoint = inner.checkpoint.max(Some(segment));
-                inner.pending.range(held.head.end..).next().is_none()
-            };
-            if idle && let Some(landed) = self.landed(&held.head) {
-                let next =
-                    layout::Head { checkpoint: Some((landed, self.epoch)), ..held.head.clone() };
-                match head::swap(&*self.bucket, self.cell, &held, next).await {
-                    Ok(swapped) => *held = swapped,
-                    Err(error) => return Err(self.stop(error)),
-                }
-            }
+        {
+            let mut inner = self.inner();
+            inner.checkpoint = inner.checkpoint.max(Some(segment));
         }
+        self.write_state(false, |head| head).await?;
         failpoint!("writer::checkpointed");
         let mut inner = self.inner();
         // cladefs: and lets go of those of segments it named none in as of it, which it names

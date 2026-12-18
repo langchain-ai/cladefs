@@ -738,8 +738,8 @@ async fn refer_here(
         }
         let Some(object) = bucket::get(bucket, &meta.key).await? else { continue };
         let reference = layout::Reference::decode(&object.bytes)?;
-        // Re-encode the reference under `own`'s storage ratchet so a storage-1 home bucket never
-        // receives v36 bytes copied verbatim from a storage-2 parent bucket (board 15205).
+        // Re-encode the reference under `own`'s storage ratchet so a lower-gated home bucket never
+        // receives bytes from a higher-gated parent bucket (board 15205).
         let encoded = layout::encode(&Reference::of_format(reference.owner, own_format));
         bucket::create(own, &meta.key, encoded).await?;
         moved.push(meta.key);

@@ -87,6 +87,7 @@ mod alloc {
             Self { format, taker }
         }
 
+        #[cfg(test)]
         pub(crate) fn decode(bytes: &[u8]) -> Result<Self, Error> {
             let format: u32 = layout::decode(bytes.get(..4).unwrap_or(bytes))?;
             let format = layout::FORMAT.check(format).map_err(|_| Error::BucketFormat(format))?;
@@ -247,7 +248,7 @@ mod alloc {
 
 #[cfg(feature = "full")]
 pub use alloc::Allocator;
-#[cfg(feature = "full")]
+#[cfg(all(test, feature = "full"))]
 pub(crate) use alloc::BlockTaker;
 
 #[cfg(all(test, feature = "full"))]
@@ -317,6 +318,7 @@ mod tests {
     fn a_bucket_of_another_format_gives_no_id() {
         futures::executor::block_on(async {
             let bucket = memory();
+            crate::gates::ensure_formatted(&bucket).await.unwrap();
             let other = identity::Identity { format: layout::FORMAT.oldest - 1, number: 3, id: 1 };
             bucket::create(&bucket, layout::IDENTITY, layout::encode(&other)).await.unwrap();
             let refused = Allocator::new().next(&bucket).await;

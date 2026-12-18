@@ -107,8 +107,8 @@ impl OpenCell {
     /// cladefs: `Ok` if a version, keeping the newest `keep_last` if given, leaves the cell within
     /// the most versions its head names (`layout::MAX_VERSIONS`, doc-18): a window of them does,
     /// dropping the oldest; or fewer named, and made here, than the most. `EMLINK` otherwise, as
-    /// a version made would be named, past it, by every acknowledgement after, whose head swaps
-    /// write them all (TASK-570). Checked where versions are made, not named: a version made is
+    /// a version made would be named, past it, by every state published after, whose writes
+    /// serialize them all (TASK-570). Checked where versions are made, not named: a version made is
     /// told made, and named once uploaded, whatever.
     pub(super) async fn within_versions(&self, keep_last: Option<u32>) -> Result<(), Error> {
         let most = bucket_cell::layout::MAX_VERSIONS;

@@ -57,7 +57,7 @@ VARIABLES
     llog,       \* commits committed locally on the ephemeral cell
     told,       \* commits told Local to the guest
     head,       \* bucket Head state of the promoted cell
-    head_inc,   \* Head.promoting incarnation (0 when None; v36, board 15005)
+    head_inc,   \* Record.promoting incarnation (0 when None; board 15005)
     hlog,       \* commits acknowledged in the bucket Head
     gphase,     \* collector pass over parent: "idle", "read", "listed"
     gnamed,     \* parent head named version when pass read it

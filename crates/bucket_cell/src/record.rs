@@ -98,44 +98,149 @@ mod tests {
     use super::*;
     use crate::layout::{FORMAT, test_cell};
 
-    /// A head says its format first: one of another format, newer or older, is refused, naming
-    /// it, whatever follows, which this format doesn't read (TASK-141.2, TASK-165.3).
+    /// A taking record says its format first: one of another format, newer or older, is refused,
+    /// naming it, whatever follows, which this format doesn't read (TASK-141.2, TASK-165.3).
     #[test]
     fn heads_of_other_formats_are_refused() {
-        let head = Head { format: 38, ..Head::of(Made::Own, 7) };
-        let bytes = crate::layout::encode_head(&head);
-        assert_eq!(&bytes[..4], &38u32.to_le_bytes());
-        assert_eq!(Head::decode(test_cell(3), &bytes), Ok(head.clone()));
-        // A record of 39+ alone is no head: refused by its format, read only with its states.
-        let record = crate::layout::Record::of(&head).encode();
-        assert_eq!(
-            Head::decode(test_cell(3), &record),
-            Err(Error::Format { cell: test_cell(3), format: FORMAT.current })
-        );
+        let head = Head::of(Made::Own, 7);
+        let record = crate::layout::Record::of(&head);
+        let bytes = record.encode();
+        assert_eq!(&bytes[..4], &FORMAT.current.to_le_bytes());
+        assert_eq!(crate::layout::Record::decode(test_cell(3), &bytes), Ok(record));
         let mut trailing = bytes.clone();
         trailing.push(0);
-        assert!(matches!(Head::decode(test_cell(3), &trailing), Err(Error::Corrupt(_))));
+        assert!(matches!(
+            crate::layout::Record::decode(test_cell(3), &trailing),
+            Err(Error::Corrupt(_))
+        ));
         let mut newer = (FORMAT.current + 1).to_le_bytes().to_vec();
         newer.extend_from_slice(b"what a later format holds");
         assert_eq!(
-            Head::decode(test_cell(3), &newer),
+            crate::layout::Record::decode(test_cell(3), &newer),
             Err(Error::Format { cell: test_cell(3), format: FORMAT.current + 1 })
         );
-        // Versions before 31 are refused: 31 is where the bucket layout froze (doc-28, board
-        // 10038), with every object saying its version and bucket numbers in keys in base 32.
-        assert_eq!(FORMAT.oldest, 31);
+        // Versions before 39 are refused (hotbed question 738).
+        assert_eq!(FORMAT.oldest, 39);
         assert_eq!(FORMAT.current, 41);
-        for format in [
-            1u32, 2, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26,
-            27, 28, 29, 30,
-        ] {
+        for format in 1u32..FORMAT.oldest {
             let mut older = bytes.clone();
             older[..4].copy_from_slice(&format.to_le_bytes());
             assert_eq!(
-                Head::decode(test_cell(3), &older),
+                crate::layout::Record::decode(test_cell(3), &older),
                 Err(Error::Format { cell: test_cell(3), format })
             );
         }
-        assert!(matches!(Head::decode(test_cell(3), &bytes[..3]), Err(Error::Corrupt(_))));
+        assert!(matches!(
+            crate::layout::Record::decode(test_cell(3), &bytes[..3]),
+            Err(Error::Corrupt(_))
+        ));
+    }
+
+    #[test]
+    fn pre_39_head_is_refused_by_all_readers_and_collector() {
+        use crate::object_bucket::ObjectBucket;
+        use futures::executor::block_on;
+        use std::sync::Arc;
+
+        block_on(async {
+            let bucket = ObjectBucket::new(Arc::new(object_store::memory::InMemory::new()), "");
+            crate::gates::ensure_formatted(&bucket).await.unwrap();
+            let cell = test_cell(38);
+            let mut old_head = crate::layout::Record::of(&Head::of(Made::Own, 7)).encode();
+            old_head[..4].copy_from_slice(&38u32.to_le_bytes());
+            crate::bucket::create(&bucket, &crate::layout::head(cell), old_head).await.unwrap();
+
+            let expected = Error::Format { cell, format: 38 };
+            assert_eq!(crate::head::get(&bucket, cell).await, Err(expected.clone()));
+            assert_eq!(
+                crate::head::read(&bucket, cell).await.unwrap().head(),
+                Err(expected.clone())
+            );
+            assert_eq!(crate::head::paths(&bucket, cell).await, Err(expected.clone()));
+            assert_eq!(crate::states::trusted(&bucket, cell).await, Err(expected.clone()));
+            assert_eq!(crate::states::read_trusted(&bucket, cell).await.unwrap_err(), expected);
+            assert_eq!(
+                crate::lifecycle::delete(&bucket, cell, 1, 1).await,
+                Err(Error::Format { cell, format: 38 })
+            );
+            assert_eq!(
+                crate::collector::Collector::new().collect_cell(&bucket, cell, 1).await,
+                Err(Error::Format { cell, format: 38 })
+            );
+        });
+    }
+
+    /// Unchanged immutable framed-object footers and checkpoint appendices written under layouts
+    /// 31–38 stay readable after a metadata-only migration to layout 39+ (no data copy), while
+    /// versions outside `31..=41` are still refused.
+    #[test]
+    fn immutable_data_footers_stay_readable_from_31_through_current() {
+        let cell = test_cell(5);
+        let seg = crate::layout::Footer {
+            cell,
+            segment: 1,
+            epoch: 2,
+            contents: crate::layout::Contents::default(),
+        };
+        let ext = extent_device::ExtentId::new(cell.id, 9);
+        let cp_state = crate::recovery::State::new(cell);
+        for version in 31u32..=FORMAT.current {
+            assert_eq!(
+                crate::layout::decode_segment_footer(&crate::layout::encode_segment_footer_as(
+                    &seg, version,
+                )),
+                Ok(seg.clone())
+            );
+            assert_eq!(
+                crate::layout::decode_own_extent_footer(&crate::layout::own_extent_footer_as(
+                    ext, version,
+                )),
+                Ok(ext)
+            );
+            assert_eq!(
+                crate::checkpoint::decode_appendix(&crate::checkpoint::encode_appendix_as(
+                    &[(0, 1, 4096)],
+                    version,
+                )),
+                Ok(vec![(0, 1, 4096)])
+            );
+            let (cp_bytes, _) = crate::checkpoint::encode_kept_as(
+                &cp_state,
+                crate::testing::encrypting(cell),
+                version,
+            );
+            assert_eq!(
+                crate::checkpoint::decode(&cp_bytes, crate::testing::paths()),
+                Ok(cp_state.clone())
+            );
+            let footer = extent_frame::footer(&cp_bytes, &extent_frame::NoKeys).unwrap();
+            assert!(crate::checkpoint::Table::decode(footer).is_ok());
+        }
+        for bad in [30u32, FORMAT.current + 1] {
+            assert!(
+                crate::layout::decode_segment_footer(&crate::layout::encode_segment_footer_as(
+                    &seg, bad
+                ),)
+                .is_err()
+            );
+            assert_eq!(
+                crate::layout::decode_own_extent_footer(&crate::layout::own_extent_footer_as(
+                    ext, bad,
+                )),
+                Err(Error::BucketFormat(bad))
+            );
+            assert_eq!(
+                crate::checkpoint::decode_appendix(&crate::checkpoint::encode_appendix_as(
+                    &[(0, 1, 4096)],
+                    bad,
+                )),
+                Err(Error::BucketFormat(bad))
+            );
+            let (cp_bytes, _) =
+                crate::checkpoint::encode_kept_as(&cp_state, crate::testing::encrypting(cell), bad);
+            assert!(crate::checkpoint::decode(&cp_bytes, crate::testing::paths()).is_err());
+            let footer = extent_frame::footer(&cp_bytes, &extent_frame::NoKeys).unwrap();
+            assert!(crate::checkpoint::Table::decode(footer).is_err());
+        }
     }
 }

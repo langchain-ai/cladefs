@@ -476,20 +476,19 @@ pub fn extent_key(cell: CellId, epoch: u64, segment: u64, extent: ExtentId) -> S
 }
 
 /// cladefs: which keys each epoch of a cell's objects has (doc-33, Keys; the user, 2026-12-06): an
-/// epoch before `from` format 38's flat keys (`<C>segments/<E>.<seg>`, [`extent_key`], ...), one at
-/// or past it every object under one path of its own, `<C>e/<E>/` ([`Paths::epoch`]), so that a
+/// epoch before `from` uses flat keys (`<C>segments/<E>.<seg>`, [`extent_key`], ...), one at or
+/// past it every object under one path of its own, `<C>e/<E>/` ([`Paths::epoch`]), so that a
 /// bucket of cells with nothing below `from` lists only by prefixes ending in `/`, as S3 Express
-/// One Zone's and GCS Rapid's directory buckets do. A cell's record names `from`: 1 for a cell made
-/// of format 39, its conversion's epoch for a cell of 38 converted by a take; a cell of 38 has
-/// every epoch's flat ([`Paths::FLAT`]). A key is a function of (cell, epoch, `from`): one
-/// comparison.
+/// One Zone's and GCS Rapid's directory buckets do. A cell's taking record names `from` (1 for
+/// every newly created cell); ephemeral local-only cells use flat keys ([`Paths::FLAT`]). A key is
+/// a function of (cell, epoch, `from`): one comparison.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Paths {
     /// The first epoch whose objects are under `<C>e/<E>/`.
     pub from: u64,
 }
 
-/// A cell of format 38's, as a head of 38 decodes: [`Paths::FLAT`].
+/// Default flat keys ([`Paths::FLAT`]).
 impl Default for Paths {
     fn default() -> Self {
         Self::FLAT
@@ -497,9 +496,9 @@ impl Default for Paths {
 }
 
 impl Paths {
-    /// A cell of format 38's: every epoch's keys flat.
+    /// Every epoch's keys flat (local ephemeral cells and legacy flat-prefix epochs).
     pub const FLAT: Self = Self { from: u64::MAX };
-    /// A cell made of format 39's: every epoch's under its own path.
+    /// Every epoch's objects under its own `<C>e/<E>/` path.
     pub const NEW: Self = Self { from: 1 };
 
     /// Whether `epoch`'s objects are under `<C>e/<E>/`.

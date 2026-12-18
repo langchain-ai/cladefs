@@ -417,7 +417,7 @@ fn ephemeral_incarnation(daemon: &Daemon, origin: Option<Origin>) -> Result<u64,
     }
 }
 
-/// Checks that `cell`'s owning bucket storage format ratchet supports v36 `Head::promoting`
+/// Checks that `cell`'s owning bucket storage format ratchet is at least `STORAGE_EPOCH_STATES`
 /// BEFORE writing any local prepare markers or tokens (board 15048, review 241 finding 1248,
 /// board 15200).
 async fn check_storage_gate(
@@ -426,12 +426,12 @@ async fn check_storage_gate(
     context: &str,
 ) -> Result<(), Status> {
     let storage = bucket.storage_for(cell).await.map_err(|err| bucket_err_status(context, err))?;
-    if storage < bucket_cell::layout::STORAGE_PROMOTING_HEAD {
+    if storage < bucket_cell::layout::STORAGE_EPOCH_STATES {
         return Err(bucket_err_status(
             context,
             bucket_cell::Error::FormatGated {
                 family: "storage",
-                needed: bucket_cell::layout::STORAGE_PROMOTING_HEAD,
+                needed: bucket_cell::layout::STORAGE_EPOCH_STATES,
                 gated: storage,
             },
         ));

@@ -98,8 +98,7 @@ pub(crate) fn current_formats() -> proto::Formats {
 }
 
 /// cladefs: the format versions advertised for `host`, honoring its loaded bucket storage ratchet
-/// so a storage-1 sender advertises `bucket_layout = 35` to v35 peers (board 15048, review 241
-/// finding 1242).
+/// (board 15048, review 241 finding 1242).
 pub(crate) fn formats_for_host(host: &cladefs_core::Host) -> proto::Formats {
     formats_for_ratchet(host.bucket_host().ratchet())
 }

@@ -26,7 +26,7 @@ pub async fn of(bucket: &impl Bucket, cell: CellId) -> Result<Vec<u64>, Refused>
     Ok(epochs)
 }
 
-/// The objects of `cell`'s checkpoints, of both layouts its `paths` give its epochs: format 38's
+/// The objects of `cell`'s checkpoints, across the key layouts its `paths` give its epochs:
 /// flat `checkpoints/` for epochs before [`Paths::from`], and each later epoch's `ckpt/`; sorted by
 /// their epochs, then their segments.
 ///
