@@ -69,3 +69,4 @@
 20261216001179 board 17902: the journal oracle listed a host whose only boot had failed, before it had made its journal's directory
 10      board 17659: a local fork's host started again with its making held after the child's head landed (BUGGIFY): the child, told made, its head being made and its version named, refused by every opening (ENOENT), stranded (versions_cut_dropped_and_forked_keep_what_they_hold)
 22      board 17659: the same, in versions_forked_among_frees_keep_what_they_hold
+27      board 19026: a fresh daemon resumed a cell's making, its commits not uploaded, and uploaded them holding the cell: the VM's opening of it refused EBUSY (reopen::reopened_daemons_compute_what_live_ones_hold)

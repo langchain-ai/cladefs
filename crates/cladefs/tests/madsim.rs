@@ -283,6 +283,30 @@ async fn cells_made_on_their_hosts_reach_the_bucket_head_first() {
                 madsim::time::sleep(Duration::from_millis(100)).await;
             }
         }
+        // Board 19026: its VM opens it again on its host, restarted. The daemon's own upload of
+        // the commits its last run left (its making resumed, or its head made after its last
+        // opening closed) is parked, which the opening adopts or displaces: never `EBUSY`, for
+        // however long that upload takes. Few seeds here leave that upload under way as the VM
+        // opens: the reopen workload's seed 27 does (madsim-seeds), and board 19056 makes one that
+        // reaches it every time.
+        let host = handle.get_node(nodes[0].id()).unwrap();
+        let reopened = host.spawn(async move {
+            let guest = guest().await;
+            let until = madsim::time::Instant::now() + Duration::from_secs(60);
+            loop {
+                match guest.open_cell(cladefs::CellId { tenant: 0, id: cell }).await {
+                    Ok(_) => return Ok(()),
+                    Err(cladefs::Errno::EBUSY) => return Err("EBUSY".to_owned()),
+                    Err(errno) if madsim::time::Instant::now() >= until => {
+                        return Err(format!("{errno:?} for 60 s"));
+                    }
+                    Err(_) => madsim::time::sleep(Duration::from_millis(100)).await,
+                }
+            }
+        });
+        if let Err(why) = reopened.await.unwrap() {
+            panic!("round {round}: cell {cell}, opened again on its host restarted: {why}");
+        }
         let taken = manager.spawn(try_take(2, cell, round + 2)).await.unwrap();
         if let Err(lost) = taken {
             panic!("round {round}: cell {cell}, its head made: {lost}");

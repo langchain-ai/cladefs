@@ -345,8 +345,11 @@ pub(crate) struct Kept {
     /// opener or `DrainMode::Wal` shutdown cuts its background uploader short immediately instead
     /// of waiting for cold object storage (board 17273).
     pub(super) cut_on_displace: bool,
-    /// Dropped/signaled when this `Kept` is removed from `daemon.table` (adopted or displaced) so
-    /// a waiting background WAL drainer wakes immediately.
+    /// Told when this `Kept` is removed from `daemon.table`, so that a background upload parked so
+    /// ([`super::wal::upload_parked`]) wakes at once: sent `()` when a foreground opening adopts it
+    /// in place, its uploads going on in the adopter's; dropped unsent when it is displaced or
+    /// closed, its uploads perhaps cut short, which its uploader must then see to again
+    /// (board 19026).
     pub(super) displaced: Option<futures::channel::oneshot::Sender<()>>,
 }
 
@@ -373,9 +376,12 @@ impl Kept {
         match Arc::try_unwrap(self.held) {
             Ok(HeldCell { open_cell, _then }) => {
                 // Nobody awaits `self.closed`: this `Kept` was already removed from `daemon.table`
-                // and handed exclusively to us. Dropping `self.displaced` wakes any waiting
-                // background WAL drainer immediately.
-                drop(self.displaced);
+                // and handed exclusively to us. Telling `self.displaced` it is adopted wakes any
+                // waiting background upload at once.
+                if let Some(adopted) = self.displaced {
+                    // An upload no longer waiting for it is told nothing, as it needs nothing.
+                    let _ = adopted.send(());
+                }
                 drop(_then);
                 drop(self.closed);
                 Ok(open_cell)
