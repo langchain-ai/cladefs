@@ -904,4 +904,279 @@ mod tests {
                 if len == encoded.len() && max == encoded.len() as u64 - 1
         ));
     }
+
+    mod proptests {
+        use proptest::prelude::*;
+
+        use super::*;
+        use crate::protocol::DAX_WINDOW_ALIGNMENT;
+
+        fn edge_u64() -> BoxedStrategy<u64> {
+            prop_oneof![
+                Just(0u64),
+                Just(1),
+                Just(4096),
+                Just(DAX_WINDOW_ALIGNMENT - 1),
+                Just(DAX_WINDOW_ALIGNMENT),
+                Just(DAX_WINDOW_ALIGNMENT + 1),
+                Just(MAX_STATE_BYTES - 1),
+                Just(MAX_STATE_BYTES),
+                Just(MAX_STATE_BYTES + 1),
+                Just(u64::MAX - 1),
+                Just(u64::MAX),
+                any::<u64>(),
+            ]
+            .boxed()
+        }
+
+        fn arb_mapping() -> BoxedStrategy<MappingState> {
+            let contents = prop_oneof![
+                (edge_u64(), edge_u64(), edge_u64()).prop_map(|(cell, sequence, offset)| {
+                    MappingContentsState::Extent { cell, sequence, offset }
+                }),
+                Just(MappingContentsState::Zeros),
+            ];
+            (edge_u64(), edge_u64(), contents)
+                .prop_map(|(window_offset, len, contents)| MappingState {
+                    window_offset,
+                    len,
+                    contents,
+                })
+                .boxed()
+        }
+
+        fn arb_config_state() -> BoxedStrategy<ConfigState> {
+            let text = "[a-zA-Z0-9_./@-]{0,40}";
+            let cache_type = prop_oneof![Just(CacheType::Unsafe), Just(CacheType::Writeback)];
+            let stream = prop::option::of(
+                (any::<u32>(), text)
+                    .prop_map(|(port, listener)| crate::config::StreamConfig { port, listener }),
+            );
+            (
+                text,
+                text,
+                text,
+                edge_u64(),
+                prop::option::of(edge_u64()),
+                prop::option::of(edge_u64()),
+                text,
+                cache_type,
+                stream,
+                any::<bool>(),
+            )
+                .prop_map(
+                    |(
+                        id,
+                        tag,
+                        path_on_host,
+                        capacity,
+                        dax_window_size,
+                        dax_private_max_bytes,
+                        cladefsd_socket,
+                        cache_type,
+                        stream,
+                        disk,
+                    )| ConfigState {
+                        id,
+                        tag,
+                        path_on_host,
+                        capacity,
+                        dax_window_size,
+                        dax_private_max_bytes,
+                        cladefsd_socket,
+                        cache_type,
+                        stream,
+                        disk,
+                    },
+                )
+                .boxed()
+        }
+
+        fn arb_target() -> BoxedStrategy<cladefs::CellSnapshot> {
+            prop_oneof![
+                (edge_u64(), edge_u64(), edge_u64()).prop_map(|(tenant, cell, version)| {
+                    cladefs::CellSnapshot::Version(cladefs::CellVersion { tenant, cell, version })
+                }),
+                (edge_u64(), edge_u64(), edge_u64()).prop_map(|(tenant, cell, committed)| {
+                    cladefs::CellSnapshot::LocalEphemeral { tenant, cell, committed }
+                }),
+            ]
+            .boxed()
+        }
+
+        fn arb_state() -> BoxedStrategy<State> {
+            (
+                arb_config_state(),
+                prop::option::of(edge_u64()),
+                arb_target(),
+                prop::collection::vec(arb_mapping(), 0..24),
+                any::<bool>(),
+            )
+                .prop_map(|(config, window_addr, target, mappings, frozen)| State {
+                    config,
+                    window_addr,
+                    target,
+                    mappings,
+                    frozen,
+                })
+                .boxed()
+        }
+
+        /// Expected persisted form of `state`: `stream` and `disk` are not carried in the frozen
+        /// V2/V3 wire format and always decode as `None` and `false`.
+        fn persisted_projection(mut state: State) -> State {
+            state.config.stream = None;
+            state.config.disk = false;
+            state
+        }
+
+        proptest! {
+            #[test]
+            fn state_encode_decode_roundtrip_and_bounded_preflight(
+                state in arb_state(),
+                extra_bound in prop_oneof![Just(0u64), Just(1), Just(64), Just(MAX_STATE_BYTES)],
+            ) {
+                let encoded = state.encode();
+                let expected = persisted_projection(state.clone());
+
+                // Direct decode and serde bincode deserialize agree on every field.
+                let decoded = State::decode(&encoded).expect("valid state decodes");
+                prop_assert_eq!(&decoded, &expected);
+                let serde_encoded = bincode_options().serialize(&state).expect("serde encode");
+                prop_assert_eq!(&serde_encoded, &encoded);
+                let serde_decoded: State =
+                    bincode_options().deserialize(&encoded).expect("serde decode");
+                prop_assert_eq!(&serde_decoded, &expected);
+
+                // Borrowed serializer matches owned StateV3 serialization byte-for-byte.
+                let owned_encoded = bincode_options()
+                    .serialize(&(FORMAT.current, StateV3::from(&state)))
+                    .expect("owned v3 encode");
+                prop_assert_eq!(&owned_encoded, &encoded);
+
+                // encode_bounded exact boundary: len succeeds, len - 1 fails with TooLarge.
+                let len = encoded.len() as u64;
+                prop_assert_eq!(&state.encode_bounded(len).unwrap(), &encoded);
+                prop_assert_eq!(
+                    &state.encode_bounded(len.saturating_add(extra_bound)).unwrap(),
+                    &encoded
+                );
+                let too_large = matches!(
+                    state.encode_bounded(len - 1),
+                    Err(DecodeError::TooLarge { len: got, max })
+                        if got == encoded.len() && max == len - 1
+                );
+                prop_assert!(too_large);
+            }
+
+            #[test]
+            fn v2_state_always_decodes_to_matching_version_target(
+                config in arb_config_state(),
+                window_addr in prop::option::of(edge_u64()),
+                (tenant, cell, version) in (edge_u64(), edge_u64(), edge_u64()),
+                mappings in prop::collection::vec(arb_mapping(), 0..16),
+                frozen in any::<bool>(),
+            ) {
+                let v2 = StateV2 {
+                    config: ConfigStateV2 {
+                        id: config.id.clone(),
+                        tag: config.tag.clone(),
+                        path_on_host: config.path_on_host.clone(),
+                        capacity: config.capacity,
+                        dax_window_size: config.dax_window_size,
+                        dax_private_max_bytes: config.dax_private_max_bytes,
+                        cladefsd_socket: config.cladefsd_socket.clone(),
+                        cache_type: match config.cache_type {
+                            CacheType::Unsafe => CacheTypeV2::Unsafe,
+                            CacheType::Writeback => CacheTypeV2::Writeback,
+                        },
+                    },
+                    window_addr,
+                    version: CellVersionV2 { tenant, cell, version },
+                    mappings: mappings
+                        .iter()
+                        .map(|m| MappingStateV2 {
+                            window_offset: m.window_offset,
+                            len: m.len,
+                            contents: match m.contents {
+                                MappingContentsState::Extent { cell, sequence, offset } => {
+                                    MappingContentsStateV2::Extent { cell, sequence, offset }
+                                }
+                                MappingContentsState::Zeros => MappingContentsStateV2::Zeros,
+                            },
+                        })
+                        .collect(),
+                    frozen,
+                };
+                let expected = persisted_projection(State {
+                    config,
+                    window_addr,
+                    target: cladefs::CellSnapshot::Version(cladefs::CellVersion {
+                        tenant,
+                        cell,
+                        version,
+                    }),
+                    mappings,
+                    frozen,
+                });
+
+                let encoded = bincode_options().serialize(&(2u32, &v2)).expect("v2 encode");
+                prop_assert_eq!(State::decode(&encoded).unwrap(), expected.clone());
+                let serde_decoded: State =
+                    bincode_options().deserialize(&encoded).expect("v2 serde decode");
+                prop_assert_eq!(serde_decoded, expected);
+            }
+
+            #[test]
+            fn unknown_versions_truncations_trailing_bytes_and_bitflips(
+                state in arb_state(),
+                bad_version in prop_oneof![
+                    Just(0u32),
+                    Just(1),
+                    Just(FORMAT.oldest - 1),
+                    Just(FORMAT.current + 1),
+                    Just(u32::MAX),
+                    (FORMAT.current + 1)..=u32::MAX,
+                ],
+                raw_payload in prop::collection::vec(any::<u8>(), 0..64),
+                trunc_ratio in 0.0f64..1.0,
+                trailing in prop::collection::vec(any::<u8>(), 1..=16),
+                flip_pos in any::<proptest::sample::Index>(),
+                flip_bit in 0u8..8,
+            ) {
+                // Unsupported version is always refused by FORMAT.check before reading payload.
+                let mut bad_ver_bytes = bad_version.to_le_bytes().to_vec();
+                bad_ver_bytes.extend_from_slice(&raw_payload);
+                prop_assert!(matches!(State::decode(&bad_ver_bytes), Err(DecodeError::Version(_))));
+
+                let encoded = state.encode();
+
+                // Any proper prefix is rejected: Truncated for < 4 bytes, Decode for >= 4 bytes.
+                let cut = ((encoded.len() as f64) * trunc_ratio).floor() as usize;
+                let cut = cut.min(encoded.len() - 1);
+                let truncated = State::decode(&encoded[..cut]);
+                if cut < 4 {
+                    prop_assert!(matches!(truncated, Err(DecodeError::Truncated)));
+                } else {
+                    prop_assert!(matches!(truncated, Err(DecodeError::Decode(_))));
+                }
+
+                // Trailing bytes after a valid payload are always refused.
+                let mut with_trailing = encoded.clone();
+                with_trailing.extend_from_slice(&trailing);
+                prop_assert!(matches!(State::decode(&with_trailing), Err(DecodeError::Decode(_))));
+
+                // Single-bit flip anywhere in the encoded buffer must never panic; if a flipped
+                // buffer happens to remain a valid state (e.g. a flipped integer/string bit), its
+                // decode -> re-encode -> decode roundtrip must be exact.
+                let mut flipped = encoded;
+                let idx = flip_pos.index(flipped.len());
+                flipped[idx] ^= 1u8 << flip_bit;
+                if let Ok(decoded) = State::decode(&flipped) {
+                    let reencoded = decoded.encode();
+                    prop_assert_eq!(State::decode(&reencoded).unwrap(), decoded);
+                }
+            }
+        }
+    }
 }

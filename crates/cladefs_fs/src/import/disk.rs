@@ -3269,3 +3269,6 @@ fn write_tar_member_header(
     out.write_all(header.as_bytes())?;
     Ok(())
 }
+
+#[cfg(test)]
+mod proptests;
