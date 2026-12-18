@@ -1598,6 +1598,9 @@ struct Seen {
     page_ins: BTreeMap<Option<i32>, u64>,
     /// Its fills' writes' statuses (TASK-94).
     filled: Vec<Option<i32>>,
+    /// How its `OPEN`s said before anything else were answered, in the order sent: `None` for one
+    /// never answered.
+    opening: Vec<Option<i32>>,
     /// cladefs: whether it said what may end its connection, which its cell commits nothing after:
     /// a payload past what its kind holds (TASK-581, board 8459), or an acknowledgement of a stage
     /// operation past the last it was sent, which may be one never sent (board 8463).
@@ -1830,12 +1833,42 @@ fn run_hostile(
         next += 1;
         next
     };
-    let opened = match hostile.opens {
-        Opens::Nothing => None,
-        Opens::Shared(own) => Some(names.place(Place::Own(own))),
-        Opens::Own => Some(names.vms.join(format!("{}-c{index}", names.case))),
-        Opens::Elsewhere(place) => Some(names.place(place)),
-        Opens::Restores | Opens::Twice | Opens::ReadOnly => None,
+    // What it opens, before it says anything else: its `OPEN`s, sent at once, then each waited
+    // for, as [`answered_as_opened`] holds them to.
+    let mut create = |path: PathBuf| {
+        let open = Header::new(OPEN, id()).with_body(&OpenBody {
+            capacity: CELL_BYTES,
+            version: VERSION,
+            ..Default::default()
+        });
+        (open.with_flags(OPEN_CREATE | OPEN_DISK), path)
+    };
+    let openings = match hostile.opens {
+        Opens::Nothing => vec![],
+        Opens::Shared(own) => vec![create(names.place(Place::Own(own)))],
+        Opens::Own => vec![create(names.vms.join(format!("{}-c{index}", names.case)))],
+        Opens::Elsewhere(place) => vec![create(names.place(place))],
+        Opens::Twice => ["a", "b"]
+            .map(|which| create(names.vms.join(format!("{}-t{index}{which}", names.case))))
+            .into(),
+        Opens::ReadOnly => {
+            let open = Header::new(OPEN, id())
+                .with_body(&OpenBody { version: VERSION, ..Default::default() })
+                .with_flags(OPEN_SQLITE | OPEN_READ_ONLY);
+            vec![(open, names.read_only.clone())]
+        }
+        Opens::Restores => {
+            let restore = Header::new(OPEN, id())
+                .with_body(&OpenBody {
+                    capacity: CELL_BYTES,
+                    cell: names.given,
+                    cell_version: names.given_version,
+                    tenant: names.given_tenant,
+                    version: VERSION,
+                })
+                .with_flags(OPEN_FORK);
+            vec![(restore, names.vms.join(format!("{}-r{index}", names.case)))]
+        }
     };
     let open_payload = |path: &std::path::Path| {
         let mut bytes = path.as_os_str().as_bytes().to_vec();
@@ -1843,54 +1876,10 @@ fn run_hostile(
         bytes.extend_from_slice(cladefs_core::BUILD_COMMIT.as_bytes());
         bytes
     };
-    if let Some(path) = opened {
-        let open = Header::new(OPEN, id())
-            .with_body(&OpenBody { capacity: CELL_BYTES, version: VERSION, ..Default::default() })
-            .with_flags(OPEN_CREATE | OPEN_DISK);
-        if let Ok(id) = send(open, &open_payload(&path), None) {
-            shared.answers.wait(id);
-        }
-    }
-    if hostile.opens == Opens::Twice {
-        let opens: Vec<_> = ["a", "b"]
-            .map(|which| {
-                let path = names.vms.join(format!("{}-t{index}{which}", names.case));
-                let open = Header::new(OPEN, id()).with_body(&OpenBody {
-                    capacity: CELL_BYTES,
-                    version: VERSION,
-                    ..Default::default()
-                });
-                send(open.with_flags(OPEN_CREATE | OPEN_DISK), &open_payload(&path), None)
-            })
-            .into_iter()
-            .collect();
-        for open in opens.into_iter().flatten() {
-            shared.answers.wait(open);
-        }
-    }
-    if hostile.opens == Opens::ReadOnly {
-        let open = Header::new(OPEN, id())
-            .with_body(&OpenBody { version: VERSION, ..Default::default() })
-            .with_flags(OPEN_SQLITE | OPEN_READ_ONLY);
-        if let Ok(id) = send(open, &open_payload(&names.read_only), None) {
-            shared.answers.wait(id);
-        }
-    }
-    if hostile.opens == Opens::Restores {
-        let to = names.vms.join(format!("{}-r{index}", names.case));
-        let restore = Header::new(OPEN, id())
-            .with_body(&OpenBody {
-                capacity: CELL_BYTES,
-                cell: names.given,
-                cell_version: names.given_version,
-                tenant: names.given_tenant,
-                version: VERSION,
-            })
-            .with_flags(OPEN_FORK);
-        if let Ok(id) = send(restore, &open_payload(&to), None) {
-            shared.answers.wait(id);
-        }
-    }
+    let sent: Vec<_> =
+        (openings.into_iter()).map(|(open, path)| send(open, &open_payload(&path), None)).collect();
+    let opening: Vec<Option<i32>> =
+        (sent.into_iter()).map(|sent| sent.ok().and_then(|id| shared.answers.wait(id))).collect();
     let (size, copying) = hostile.window;
     let flags = if copying { WINDOW_COPYING } else { 0 };
     let window =
@@ -2068,7 +2057,24 @@ fn run_hostile(
     seen.flood = flood.map(|written| (written, let_go));
     seen.committed = committed;
     seen.filled = filled;
+    seen.opening = opening;
     seen
+}
+
+/// Whether a connection's `OPEN`s, said before anything else and each waited for, were answered
+/// as what it opens says (board 10510): a cell of its own, a restore of its version or its
+/// tenant's read-only cell is opened; of two of its own at once, one is and the other refused, as
+/// a connection has one cell; a name it may not open is refused; one of the case's four, which
+/// another connection may hold, is answered either way. So a daemon that refuses what it should
+/// serve fails here, whatever the cases drew, as a count of the requests served needn't.
+fn answered_as_opened(opens: Opens, opening: &[Option<i32>]) -> bool {
+    match opens {
+        Opens::Nothing => opening.is_empty(),
+        Opens::Shared(_) => matches!(opening, [Some(_)]),
+        Opens::Own | Opens::Restores | Opens::ReadOnly => opening == [Some(0)],
+        Opens::Twice => matches!(opening, [Some(a), Some(b)] if (*a == 0) != (*b == 0)),
+        Opens::Elsewhere(_) => matches!(opening, [Some(status)] if *status != 0),
+    }
 }
 
 /// TASK-149.17: a compromised VM process of one tenant, saying anything, on connections at once,
@@ -2254,6 +2260,12 @@ fn a_compromised_vm_process_harms_no_tenant_beside_it() {
                 // It has one cell at most, however many of its OPENs were at once (TASK-150.5).
                 let opened = seen.opens.iter().filter(|(_, _, status)| *status == 0).count();
                 prop_assert!(opened <= 1, "a connection opened {opened} cells: {:?}", seen.opens);
+                prop_assert!(
+                    answered_as_opened(hostile.opens, &seen.opening),
+                    "{:?} answered {:?}",
+                    hostile.opens,
+                    seen.opening
+                );
                 // What follows, unless it said what may end its connection (TASK-581, board 8459,
                 // board 8463).
                 let ended = seen.may_end;
@@ -2379,12 +2391,10 @@ fn a_compromised_vm_process_harms_no_tenant_beside_it() {
             Ok(())
         };
     TestRunner::new(config).run(&strategy, check_hostile_case).unwrap();
-    let random_served = served.load(Ordering::Relaxed);
-    assert!(random_served > 8 * u64::from(cases), "{random_served} requests served");
 
     // Board 18644: every random writer may hang up or say something that lets the daemon
     // disconnect it before its final commit. Run two more cases through the same checks,
-    // after the seeded cases so neither their numbering nor their request count changes.
+    // after the seeded cases so that their numbering doesn't change.
     // Fill past the disk limit and commit what fit, then restore and page in cold extents.
     for (opens, acts) in [(Opens::Own, vec![Act::Fill { extents: 8 }]), (Opens::Restores, vec![])] {
         let writer = Hostile {
@@ -2401,8 +2411,8 @@ fn a_compromised_vm_process_harms_no_tenant_beside_it() {
         check_hostile_case((vec![writer], vec![AliceOp::Write { blocks: 1 }])).unwrap();
         assert_eq!(commits.load(Ordering::Relaxed), before + 1, "{opens:?} did not commit");
     }
-    // What it says reaches past the checks: not every request is refused, restores among them,
-    // and floods are let go.
+    // What it says reaches past the checks, beside the openings each case holds to what they
+    // open: restores are served, and floods let go.
     let (served, restored, floods, commits) =
         (served.into_inner(), restored.into_inner(), floods.into_inner(), commits.into_inner());
     let page_ins = page_ins.into_inner().unwrap();
