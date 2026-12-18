@@ -79,22 +79,6 @@ fn drained_within(spacing: Duration) -> Duration {
     2 * spacing + HOLDS * bucket_cell::object_bucket::ZOMBIE_HOLD + Duration::from_secs(1)
 }
 
-/// Gives `bucket`, a world's empty one, its `formats` at storage `storage` before any host boots
-/// on it, as a formatting by an older build left it: its hosts boot gated there.
-async fn format_at_storage(bucket: &Arc<RoutedBucket>, storage: u32) {
-    let gates =
-        formats::gates::Gates { storage, removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS };
-    bucket_cell::Bucket::put(
-        &**bucket,
-        bucket_cell::layout::FORMATS,
-        crate::formats_v1(gates).into(),
-        bucket_cell::bucket::PutMode::Create,
-    )
-    .await
-    .unwrap();
-    bucket_cell::Bucket::ratchet(&**bucket).load(gates).unwrap();
-}
-
 async fn wait_head_wal_cleared(
     bucket: &Arc<RoutedBucket>,
     cell: u64,
@@ -3211,7 +3195,7 @@ async fn wal_storage_v8_rollback_keeps_v20_store_without_local_punch() {
     let _latency = WalLatencyGuard::nvme();
     let (bucket_v8, faults_v8) = world();
     faults_v8.set(bucket_cell::faults::Odds::NONE);
-    format_at_storage(&bucket_v8, 8).await;
+    super::format_at_storage(&bucket_v8, 8).await;
     let (nodes, roots) = hosts_keeping(1, &bucket_v8, Kept::wal());
     let _ended = crate::Ended(vec![nodes[0].id()]);
     let handle = madsim::runtime::Handle::current();
@@ -3472,7 +3456,7 @@ async fn wal_upgrade_checks_retained_commits_against_the_bucket() {
     let _latency = WalLatencyGuard::nvme();
     let (bucket, faults) = world();
     faults.set(bucket_cell::faults::Odds::NONE);
-    format_at_storage(&bucket, 8).await;
+    super::format_at_storage(&bucket, 8).await;
     let (nodes, roots) = hosts_keeping(1, &bucket, Kept::wal());
     let _ended = crate::Ended(vec![nodes[0].id()]);
     let handle = madsim::runtime::Handle::current();
@@ -4270,7 +4254,7 @@ async fn wal_full_stack_chaos_attrition() {
     faults.set(bucket_cell::faults::Odds::NONE);
 
     // Start at storage = 8 (v20) to exercise live 8 -> 9 ratchet + on-startup auto-upgrade.
-    format_at_storage(&bucket, 8).await;
+    super::format_at_storage(&bucket, 8).await;
 
     let kept =
         Kept::wal().with_drain_mode(cladefs_core::config::DrainMode::Wal).with_nvme_part_cache();

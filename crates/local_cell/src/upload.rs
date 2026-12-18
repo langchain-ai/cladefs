@@ -1310,15 +1310,14 @@ pub async fn open_ephemeral_cancellable<D: Dir>(
     // board 2704).
     let cell_keys = CellKeys::fresh(cell, &head, runtime.keys.kms.clone());
     let ring = cancel.run(keys::ring(&*bucket, &cell_keys, cell, &head, true)).await?;
-    let (parent_state, forked) = match (parent, origin) {
-        (Some(parent), Some(origin)) => {
+    let (parent_state, forked) = match origin {
+        Some(origin) => {
             let recovering_parent =
-                bucket_cell::recovery::recover_version(&*bucket, parent.cell, parent.at, &ring);
-            let recovered = cancel.run(recovering_parent).await?;
-            let state = recovered.layer.unwrap_or_else(|| Arc::new(recovered.state));
+                bucket_cell::recovery::recover_ephemeral_origin(&*bucket, cell, origin, &ring);
+            let state = cancel.run(recovering_parent).await?;
             (Some(state), Some(Forked { origin, ring: ring.clone() }))
         }
-        _ => (None, None),
+        None => (None, None),
     };
     cancel.check()?;
     let storage = bucket_cell::Bucket::storage_for(&*bucket, cell).await?;

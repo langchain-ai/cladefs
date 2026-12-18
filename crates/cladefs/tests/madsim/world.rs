@@ -540,6 +540,22 @@ fn live_ratchets_of(bucket: &Arc<RoutedBucket>) -> Vec<Ratcheted> {
         .collect()
 }
 
+/// Gives `bucket`, a world's empty one, its `formats` at storage `storage` before any host boots
+/// on it, as a formatting by an older build left it: its hosts boot gated there.
+pub async fn format_at_storage(bucket: &Arc<RoutedBucket>, storage: u32) {
+    let gates =
+        formats::gates::Gates { storage, removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS };
+    bucket_cell::Bucket::put(
+        &**bucket,
+        bucket_cell::layout::FORMATS,
+        formats_v1(gates).into(),
+        bucket_cell::bucket::PutMode::Create,
+    )
+    .await
+    .unwrap();
+    bucket_cell::Bucket::ratchet(&**bucket).load(gates).unwrap();
+}
+
 /// Ratchets `bucket`'s `formats` to `storage` while its hosts run, as an operator's `cladefsctl
 /// ratchet` does (`bucket_cell::gates::ratchet`, then the process's own handle advanced): hosts
 /// learn it as they poll `formats`, and one booting meanwhile boots on either side of it, as
