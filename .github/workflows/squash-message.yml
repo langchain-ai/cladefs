@@ -1,0 +1,53 @@
+# Copyright 2026 The cladefs Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+# What a pull request lands on main is one squash commit: its whole change, with its title and
+# description for message (the repository merges by squash alone, its message the request's
+# body). The commit gates (scripts/test-weakening.py, scripts/format-freeze.py) check each commit
+# of the request in ci.yml, and main's push again; this checks the squash itself, so that a
+# `Weakens-tests:` or `Breaks-format:` line a commit carried but the description dropped fails here,
+# where it can be fixed, not on main after the fact (board 19010). It runs again when the
+# description is edited, which reruns nothing else.
+name: Squash message
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: squash-message-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  says-why:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      # The request's merge commit (refs/pull/N/merge, what a pull_request run checks out): the
+      # tree its squash lands, main's changes since it branched included, over main as it is. The
+      # change from the request's fork point to its head alone would miss what the two make
+      # together: a family main has frozen since, whose oldest the request raises.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+      # The title and description through the environment, never into the script's text: a
+      # request's description is anyone's.
+      - name: The squash commit says why it weakens checks or breaks a frozen format
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+          BODY: ${{ github.event.pull_request.body }}
+        run: |
+          set -euo pipefail
+          message="$RUNNER_TEMP/squash-message"
+          printf '%s\n\n%s\n' "$TITLE" "$BODY" > "$message"
+          status=0
+          scripts/test-weakening.py --squash HEAD^1...HEAD --message "$message" || status=1
+          scripts/format-freeze.py --squash HEAD^1...HEAD --message "$message" || status=1
+          if (( status )); then
+            echo "::error::Put the line in the pull request's description: its squash commit's message is the description, not its commits'."
+          fi
+          exit $status

@@ -20,10 +20,13 @@ version's), and raise a family's current version. It may not:
 Only a `Breaks-format: hotbed question N` line in the commit's message lets one through: the
 question in which the user agreed to that break.
 
-scripts/hooks/commit-msg runs it on what is staged; CI on what each push or pull request brings.
-Exits 1, saying each, if a commit breaks a frozen format and its message names no agreement.
+scripts/hooks/commit-msg runs it on what is staged; CI on what each push or pull request brings,
+and on what a pull request's squash lands, its whole change with its title and description for
+message, which is what main gets (board 19010). Exits 1, saying each, if a commit breaks a frozen
+format and its message names no agreement.
 
 Usage: scripts/format-freeze.py --staged [--message FILE]
+       scripts/format-freeze.py --squash BASE...HEAD --message FILE
        scripts/format-freeze.py RANGE
 """
 
@@ -131,9 +134,13 @@ def commits(revisions):
         yield sha[:12], flags(parents, sha), commit_gate.message(git, sha)
 
 
+def squashed(base, head):
+    return flags([commit_gate.fork_point(git, base, head)], head)
+
+
 def main():
     return commit_gate.run(
-        __doc__, staged, commits, TRAILER,
+        __doc__, staged, commits, squashed, TRAILER,
         issue="breaks a frozen format", accepted="as the user agreed:",
         refused="and names no agreement of the user's:",
         advice=("  A frozen format is read at every version from its oldest on (doc-28): add "

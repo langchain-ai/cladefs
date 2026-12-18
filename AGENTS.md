@@ -281,7 +281,9 @@ A commit that weakens a check (an assertion gone, a test ignored or removed, a b
 count of cases or seeds lowered, an invariant or mutant dropped) says why in a `Weakens-tests:`
 line of its message: the bug's task, or why it is no weaker. CI's `test-weakening` job fails a push
 without one (`scripts/test-weakening.py`; `git config core.hooksPath scripts/hooks` checks at
-commit).
+commit). A pull request's squash lands with its description for message, not its commits': the line
+goes in the description too, which CI's `Squash message` workflow checks (so does a
+`Breaks-format:` line).
 
 ## Agents check agents: split roles and hotbed reviews
 

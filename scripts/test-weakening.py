@@ -31,10 +31,13 @@ stronger ones more (ImpossibleBench, doc-17). So a commit that does any of these
 Moved lines aren't flagged: a line removed and added back, anywhere in the commit, is a move.
 
 scripts/hooks/commit-msg runs it on what is staged (`git config core.hooksPath scripts/hooks`);
-CI on what each push or pull request brings (TASK-444.9). Exits 1, saying each, if a commit
-weakens a check and its message doesn't say why; what a message does say why for, it lists.
+CI on what each push or pull request brings (TASK-444.9), and on what a pull request's squash
+lands, its whole change with its title and description for message, which is what main gets
+(board 19010). Exits 1, saying each, if a commit weakens a check and its message doesn't say why;
+what a message does say why for, it lists.
 
 Usage: scripts/test-weakening.py --staged [--message FILE]
+       scripts/test-weakening.py --squash BASE...HEAD --message FILE
        scripts/test-weakening.py RANGE
 """
 
@@ -422,9 +425,15 @@ def commits(revisions):
         yield sha[:12], flags(diff, old_files(f"{sha}^"), old_files(sha)), message
 
 
+def squashed(base, head):
+    fork = commit_gate.fork_point(git, base, head)
+    diff = git("diff", "-U0", "-M", "--no-color", "--no-ext-diff", fork, head)
+    return flags(diff, old_files(fork), old_files(head))
+
+
 def main():
     return commit_gate.run(
-        __doc__, staged, commits, TRAILER,
+        __doc__, staged, commits, squashed, TRAILER,
         issue="weakens checks", accepted="as its message says why:",
         refused="and its message doesn't say why:",
         advice=("  Say why in a 'Weakens-tests:' line of the message: the task of the bug it "

@@ -22,18 +22,38 @@ def message(git, sha):
     return git("log", "-1", "--format=%B", sha)
 
 
-def run(doc, staged, history, trailer, *, issue, accepted, refused, advice):
+def fork_point(git, base, head):
+    """Where `head` left `base`: what a pull request's squash lands its whole change on."""
+    return git("merge-base", base, head).strip()
+
+
+def run(doc, staged, history, squashed, trailer, *, issue, accepted, refused, advice):
+    """`squashed(base, head)` is what `head`'s change since it left `base` does as one commit: a
+    pull request's squash merge, the only merge main takes, whose message is the request's title
+    and description, not its commits' (board 19010)."""
     parser = argparse.ArgumentParser(description=doc.split("\n\n")[0])
     parser.add_argument("range", nargs="?", help="the commits to check, as git rev-list takes")
     parser.add_argument("--staged", action="store_true", help="check what is staged")
-    parser.add_argument("--message", help="the commit message's file, with --staged")
+    parser.add_argument("--squash", metavar="BASE...HEAD",
+                        help="check HEAD's change since it left BASE as one commit, as a squash "
+                             "merge lands it, its message --message's")
+    parser.add_argument("--message", help="the commit message's file, with --staged or --squash")
     args = parser.parse_args()
-    if args.staged == bool(args.range):
-        parser.error("give a range or --staged")
-    if args.staged:
+    if sum((args.staged, bool(args.range), bool(args.squash))) != 1:
+        parser.error("give a range, --squash or --staged")
+    if args.squash:
+        base, dots, head = args.squash.partition("...")
+        if not (base and dots and head):
+            parser.error("--squash takes BASE...HEAD")
+        if not args.message:
+            parser.error("--squash needs --message: the squash commit's")
+        checked = [("squash", squashed(base, head), open(args.message).read())]
+    elif args.staged:
         message = open(args.message).read() if args.message else ""
         checked = [("staged", staged(), message)]
     else:
+        if args.message:
+            parser.error("a range's commits have their own messages")
         checked = history(args.range)
 
     status = 0

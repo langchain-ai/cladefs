@@ -109,6 +109,49 @@ class FormatFreezeTest(GitRepoCase):
         self.assertEqual(status, 0, said)
         self.assertIn("as the user agreed:", said)
 
+    def test_a_squash_names_the_agreement_in_its_own_message_not_its_commits(self):
+        """Board 19010: what a pull request lands on main is its squash, whose message is its
+        description: a commit's agreement the description dropped lands as none."""
+        self.write("formats/bucket-layout/28/head.txt", "HeadV28 { slots: 3 }")
+        self.commit("head reads otherwise\n\nBreaks-format: hotbed question 512")
+        file = self.repo / ".git" / "SQUASH_MESSAGE"
+
+        def squash(message):
+            file.write_text(message)
+            ran = subprocess.run([CHECKER, "--squash", f"{self.base}...HEAD", "--message", file],
+                                 cwd=self.repo, capture_output=True, text=True)
+            return ran.returncode, ran.stdout
+
+        status, said = squash("Head reads otherwise (#1)\n")
+        self.assertEqual(status, 1, said)
+        self.assertIn("squash: breaks a frozen format, and names no agreement", said)
+        status, said = squash("Head reads otherwise (#1)\n\nBreaks-format: hotbed question 512\n")
+        self.assertEqual(status, 0, said)
+        self.assertIn("squash: breaks a frozen format, as the user agreed:", said)
+
+    def test_a_squash_over_its_merge_commit_sees_what_main_froze_since(self):
+        """Its squash lands on main as it is now: a family main froze since the request left it,
+        whose oldest the request raises, is a break the request's change alone doesn't show."""
+        self.git("switch", "-q", "-c", "request")
+        self.edit("crates/cladefs/src/ephemeral_host.rs", "2, 3)", "3, 3)")
+        self.commit("ephemeral host 3 alone")
+        self.git("switch", "-q", "main")
+        self.write("formats/ephemeral-host/2/host.bin", "\x02")
+        self.commit("ephemeral host frozen")
+        self.git("merge", "-q", "--no-ff", "--no-verify", "-m", "pull request's merge", "request")
+        file = self.repo / ".git" / "SQUASH_MESSAGE"
+        file.write_text("Ephemeral host 3 alone (#1)\n")
+
+        def squash(revisions):
+            ran = subprocess.run([CHECKER, "--squash", revisions, "--message", file],
+                                 cwd=self.repo, capture_output=True, text=True)
+            return ran.returncode, ran.stdout
+
+        self.assertEqual(squash("main^1...request"), (0, ""))
+        status, said = squash("HEAD^1...HEAD")
+        self.assertEqual(status, 1, said)
+        self.assertIn("  ephemeral host: oldest-raised (2 to 3)\n", said)
+
     def hook(self, message):
         """The commit-msg hook over what is staged: its status and what it said."""
         file = self.repo / ".git" / "MESSAGE"
