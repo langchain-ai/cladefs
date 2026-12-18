@@ -197,9 +197,7 @@ impl Vm {
         let fc_cpu_config = resolved_cpu.fc_config;
         let root_cell = plan.root;
         let cell_cap =
-            or_cancelled(&mut ctx.cancel, ctx.cladefs.cell_capacity(root_cell))
-                .await?
-                .map_err(|e| errno_status(&format!("inspecting root cell {root_cell}"), e))?;
+            or_cancelled(&mut ctx.cancel, ctx.cladefs.cell_capacity(root_cell, "root")).await??;
         let dax_bytes = match plan.root_dax_window_bytes {
             Some(explicit) => {
                 if explicit < cell_cap {
@@ -230,14 +228,11 @@ impl Vm {
         let mut resolved_extras: Vec<(AttachedExtraDisk, u64, u64)> =
             Vec::with_capacity(plan.extra_disks.len());
         for (idx, extra) in plan.extra_disks.iter().enumerate() {
-            let cap = or_cancelled(&mut ctx.cancel, ctx.cladefs.cell_capacity(extra.cell))
-                .await?
-                .map_err(|e| {
-                errno_status(
-                    &format!("inspecting extra disk {:?} cell {}", extra.tag, extra.cell),
-                    e,
-                )
-            })?;
+            let cap = or_cancelled(
+                &mut ctx.cancel,
+                ctx.cladefs.cell_capacity(extra.cell, &format!("extra disk {:?}", extra.tag)),
+            )
+            .await??;
             let win = match extra.dax_window_bytes {
                 Some(explicit) => {
                     if explicit < cap {

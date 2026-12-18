@@ -264,11 +264,15 @@ impl ExternalDaemon {
 
     /// Returns the logical capacity (in bytes) of the existing managed cell `cell`.
     pub async fn cell_capacity(&self, cell: CellId) -> Result<u64, Errno> {
+        self.inspect_capacity(cell).await.map_err(|err| err.into_errno())
+    }
+
+    /// Like [Self::cell_capacity], retaining the RPC code and whether the daemon supplied errno.
+    pub async fn inspect_capacity(&self, cell: CellId) -> Result<u64, ControlError> {
         let mut client = control::client(self.channel.clone());
         let resp = client
             .stat_cell(StatCellRequest { tenant: cell.tenant, cell: cell.id })
-            .await
-            .map_err(status_errno)?
+            .await?
             .into_inner();
         Ok(if resp.logical_capacity > 0 { resp.logical_capacity } else { resp.capacity })
     }
@@ -337,20 +341,39 @@ impl ExternalDaemon {
     }
 }
 
-fn status_errno(status: tonic::Status) -> Errno {
-    if let Some(err) = control::errno(&status) {
-        return err;
+/// Only the control RPC classification may cross into machine startup diagnostics.
+/// The status message, details and other metadata may contain host-private information.
+#[derive(Debug)]
+pub struct ControlError {
+    /// Original gRPC code.
+    pub code: Code,
+    /// Present only when the daemon supplied a numeric errno.
+    pub errno: Option<Errno>,
+}
+
+impl From<tonic::Status> for ControlError {
+    fn from(status: tonic::Status) -> Self {
+        Self { code: status.code(), errno: control::errno(&status) }
     }
-    match status.code() {
-        Code::InvalidArgument => Errno::EINVAL,
-        Code::NotFound => Errno::ENOENT,
-        Code::AlreadyExists => Errno::EEXIST,
-        Code::PermissionDenied => Errno::EPERM,
-        Code::ResourceExhausted => Errno::ENOSPC,
-        Code::FailedPrecondition => Errno::EBUSY,
-        Code::Unimplemented => Errno::ENOTSUP,
-        Code::Unavailable | Code::Cancelled => Errno::ECONNABORTED,
-        Code::DeadlineExceeded => Errno::ETIMEDOUT,
-        _ => Errno::EIO,
+}
+
+fn status_errno(status: tonic::Status) -> Errno {
+    ControlError::from(status).into_errno()
+}
+
+impl ControlError {
+    fn into_errno(self) -> Errno {
+        self.errno.unwrap_or(match self.code {
+            Code::InvalidArgument => Errno::EINVAL,
+            Code::NotFound => Errno::ENOENT,
+            Code::AlreadyExists => Errno::EEXIST,
+            Code::PermissionDenied => Errno::EPERM,
+            Code::ResourceExhausted => Errno::ENOSPC,
+            Code::FailedPrecondition => Errno::EBUSY,
+            Code::Unimplemented => Errno::ENOTSUP,
+            Code::Unavailable | Code::Cancelled => Errno::ECONNABORTED,
+            Code::DeadlineExceeded => Errno::ETIMEDOUT,
+            _ => Errno::EIO,
+        })
     }
 }

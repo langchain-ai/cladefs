@@ -971,6 +971,18 @@ mod external_tests {
         // Verify StatCell logical_capacity and ExternalDaemon::cell_capacity.
         let cap = ext_client.cell_capacity(rw_cell).await.unwrap();
         assert_eq!(cap, 8 << 20);
+        let invalid = libcladefs::CellId { id: 0, ..rw_cell };
+        let failure = CladefsBackend::External(ext_client.clone())
+            .cell_capacity(invalid, "root")
+            .await
+            .unwrap_err();
+        assert_eq!(failure.code(), tonic::Code::InvalidArgument);
+        assert_eq!(
+            failure.message(),
+            format!(
+                "inspecting root cell {invalid} (external StatCell InvalidArgument): Errno(EINVAL)"
+            )
+        );
 
         // Drain coordination: open one more per-VM socket, start draining external cladefsd, and
         // verify machined observes daemon_lost, flips Health to NOT_SERVING, shuts down cleanly,

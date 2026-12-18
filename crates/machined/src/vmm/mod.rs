@@ -40,7 +40,7 @@ mod vsock_bridge;
 
 /// Maps a `libcladefs::Errno` to the corresponding gRPC [`Status`] without conflating distinct
 /// failure causes (e.g. host memory pressure `ENOMEM` vs disk I/O `EIO`).
-fn errno_status(what: &str, err: libcladefs::Errno) -> Status {
+pub(crate) fn errno_status(what: &str, err: libcladefs::Errno) -> Status {
     let code = match err {
         libcladefs::Errno::ENOMEM | libcladefs::Errno::ENOSPC => Code::ResourceExhausted,
         libcladefs::Errno::EINVAL => Code::InvalidArgument,
