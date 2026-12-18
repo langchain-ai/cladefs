@@ -9,6 +9,8 @@
 //! per-sandbox host `cladefs-gofer` process.
 
 #[cfg(target_os = "linux")]
+pub mod reflink_stress;
+#[cfg(target_os = "linux")]
 pub mod server;
 pub mod wire;
 

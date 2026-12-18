@@ -105,6 +105,8 @@ e2e //crates/cladefs:cli_refusals_test cladefs/tests/cli_refusals.rs malformed_a
 crate cladefs_lisafs_guest production
 e2e //crates/cladefs_gofer:gofer_vm_e2e_test cladefs_gofer/src/runtime.rs gofer_vm_grow_reclaim_cache_and_fsync_e2e
   lib.rs server.rs wire.rs
+e2e //crates/cladefs_gofer:gofer_vm_e2e_test cladefs_gofer/src/runtime.rs gofer_vm_reflink_stress_e2e
+  reflink_stress.rs
 e2e //crates/cladefs:cli_refusals_test cladefs/tests/cli_refusals.rs malformed_arguments_are_rejected_before_startup
   main.rs tools.rs
 

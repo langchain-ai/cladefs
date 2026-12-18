@@ -1247,6 +1247,22 @@ impl Firecracker {
             .with_context(|| format!("removing API socket {}", self.api.display()))?;
         Ok(std::mem::take(&mut self.console))
     }
+
+    /// Kills Firecracker with `SIGKILL` and verifies it was actually terminated by `SIGKILL`
+    /// rather than having exited or panicked earlier on its own.
+    pub fn kill_expect_sigkill(mut self) -> anyhow::Result<PathBuf> {
+        use std::os::unix::process::ExitStatusExt as _;
+
+        self.child.kill()?;
+        let status = self.child.wait()?;
+        anyhow::ensure!(
+            status.signal() == Some(nix::sys::signal::Signal::SIGKILL as i32),
+            "expected Firecracker SIGKILL termination, got {status:?}"
+        );
+        self.remove_owned_api_socket()
+            .with_context(|| format!("removing API socket {}", self.api.display()))?;
+        Ok(std::mem::take(&mut self.console))
+    }
 }
 
 impl Drop for Firecracker {

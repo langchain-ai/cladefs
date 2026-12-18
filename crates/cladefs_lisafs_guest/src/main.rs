@@ -53,11 +53,26 @@ fn main() {
         Auto(PathBuf),
     }
 
+    enum ReflinkSelftestMode {
+        FullRun,
+        FullVerify,
+        FsxRun,
+        FsxVerify,
+    }
+
+    struct ReflinkSelftest {
+        mode: ReflinkSelftestMode,
+        subdir: String,
+        seed: u64,
+        ops: usize,
+    }
+
     let mut root: Option<PathBuf> = None;
     let mut init_mount: Option<InitMount> = None;
     let mut grow_xfs: Option<PathBuf> = None;
     let mut auto_grow = false;
     let mut init_ficlones: Vec<(String, String)> = Vec::new();
+    let mut reflink_selftests: Vec<ReflinkSelftest> = Vec::new();
     let mut listen: Option<Listen> = None;
     let mut read_only = false;
     let mut owner = None;
@@ -113,6 +128,40 @@ fn main() {
                 }
                 init_ficlones.push((src.to_owned(), dst.to_owned()));
             }
+            "--selftest-reflink"
+            | "--selftest-reflink-verify"
+            | "--selftest-reflink-fsx-only"
+            | "--selftest-reflink-fsx-verify" => {
+                let mode = match arg.as_str() {
+                    "--selftest-reflink" => ReflinkSelftestMode::FullRun,
+                    "--selftest-reflink-verify" => ReflinkSelftestMode::FullVerify,
+                    "--selftest-reflink-fsx-only" => ReflinkSelftestMode::FsxRun,
+                    _ => ReflinkSelftestMode::FsxVerify,
+                };
+                let spec = args.next().unwrap_or_else(|| usage("missing selftest SUBDIR:SEED:OPS"));
+                let mut parts = spec.split(':');
+                let subdir = parts.next().unwrap_or("");
+                let seed_str = parts.next().unwrap_or("");
+                let ops_str = parts.next().unwrap_or("");
+                if parts.next().is_some() || !is_plain_filename(subdir) {
+                    usage("invalid selftest SUBDIR:SEED:OPS");
+                }
+                let seed = seed_str
+                    .strip_prefix("0x")
+                    .map(|hex| u64::from_str_radix(hex, 16))
+                    .unwrap_or_else(|| seed_str.parse::<u64>())
+                    // Usage terminates on malformed selftest seed.
+                    .unwrap_or_else(|_| usage("invalid selftest seed"));
+                // Usage terminates on malformed selftest ops.
+                let ops =
+                    ops_str.parse::<usize>().unwrap_or_else(|_| usage("invalid selftest ops"));
+                reflink_selftests.push(ReflinkSelftest {
+                    mode,
+                    subdir: subdir.to_owned(),
+                    seed,
+                    ops,
+                });
+            }
             "--vsock" => {
                 let port: u32 = args
                     .next()
@@ -152,6 +201,13 @@ fn main() {
     if !init_ficlones.is_empty() && (!matches!(init_mount, Some(InitMount::Xfs(_))) || read_only) {
         usage("--ficlone requires writable --init-xfs");
     }
+    for st in &reflink_selftests {
+        let is_write =
+            matches!(st.mode, ReflinkSelftestMode::FullRun | ReflinkSelftestMode::FsxRun);
+        if !matches!(init_mount, Some(InitMount::Xfs(_))) || (is_write && read_only) {
+            usage("--selftest-reflink* requires --init-xfs (writable for write modes)");
+        }
+    }
 
     let driver = match &init_mount {
         Some(InitMount::Xfs(dev) | InitMount::Auto(dev)) => {
@@ -170,6 +226,67 @@ fn main() {
             for (src_name, dst_name) in &init_ficlones {
                 if let Err(err) = ficlone_in_root(&root_path, src_name, dst_name) {
                     eprintln!("cladefs-lisafsd: ficlone {src_name} -> {dst_name}: {err}");
+                    std::process::exit(1);
+                }
+            }
+            for st in &reflink_selftests {
+                let target_dir = root_path.join(&st.subdir);
+                let cfg = cladefs_lisafs_guest::reflink_stress::ReflinkStressConfig::unkernel(
+                    st.seed, st.ops,
+                );
+                let res = match st.mode {
+                    ReflinkSelftestMode::FullRun => {
+                        cladefs_lisafs_guest::reflink_stress::run_full_suite(&target_dir, &cfg)
+                            .map(|report| {
+                                eprintln!(
+                                    "cladefs-lisafsd: selftest-reflink ok subdir={} report={report:?}",
+                                    st.subdir
+                                );
+                            })
+                    }
+                    ReflinkSelftestMode::FullVerify => {
+                        cladefs_lisafs_guest::reflink_stress::verify_full_suite(
+                            &target_dir,
+                            &cfg,
+                            &[(st.seed, st.ops)],
+                        )
+                        .map(|()| {
+                            eprintln!(
+                                "cladefs-lisafsd: selftest-reflink-verify ok subdir={}",
+                                st.subdir
+                            );
+                        })
+                    }
+                    ReflinkSelftestMode::FsxRun => {
+                        let mut model =
+                            cladefs_lisafs_guest::reflink_stress::ReflinkFsxModel::new(cfg);
+                        let mut report =
+                            cladefs_lisafs_guest::reflink_stress::ReflinkStressReport::default();
+                        model
+                            .run_round(&target_dir, st.seed, st.ops, true, &mut report)
+                            .map(|()| {
+                                eprintln!(
+                                    "cladefs-lisafsd: selftest-reflink-fsx ok subdir={} report={report:?}",
+                                    st.subdir
+                                );
+                            })
+                    }
+                    ReflinkSelftestMode::FsxVerify => {
+                        let model =
+                            cladefs_lisafs_guest::reflink_stress::ReflinkFsxModel::replay_rounds(
+                                cfg,
+                                &[(st.seed, st.ops)],
+                            );
+                        model.verify_on_disk(&target_dir).map(|()| {
+                            eprintln!(
+                                "cladefs-lisafsd: selftest-reflink-fsx-verify ok subdir={}",
+                                st.subdir
+                            );
+                        })
+                    }
+                };
+                if let Err(err) = res {
+                    eprintln!("cladefs-lisafsd: selftest-reflink failed ({}): {err}", st.subdir);
                     std::process::exit(1);
                 }
             }
