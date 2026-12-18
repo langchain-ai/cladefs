@@ -36,6 +36,10 @@ on:
         description: "deep Linux F_DISK shadow-disk differential fuzzing"
         type: boolean
         default: true
+      proptest:
+        description: "deep workspace proptest suite at high case counts"
+        type: boolean
+        default: true
       scale:
         description: "the hunters' scale (scripts/hunt-scale.py): github, hotbed or smoke; where it runs if empty"
         type: string
@@ -371,4 +375,42 @@ jobs:
         if: always()
         with:
           name: fdisk-shadow-fuzz-${{ matrix.shard }}
+          path: hunt
+
+  # Deep nightly property testing: discovers every `proptest!` test across `crates/` and runs them
+  # at the plan's case count (4,096 on GitHub's runners, 16,384 on hotbed's) with the night's
+  # rotating seed.
+  proptest:
+    name: workspace proptests
+    needs: plan
+    if: github.event_name == 'schedule' || inputs.proptest
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ fromJson(needs.plan.outputs.scale).proptest.timeout }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Bazel
+        uses: ./.github/actions/bazel
+        with:
+          cache-key: hunt-proptest
+      - name: Run discovered proptests at the plan's cases
+        env:
+          CASES: ${{ fromJson(needs.plan.outputs.scale).proptest.cases }}
+          SEED: ${{ fromJson(needs.plan.outputs.scale).proptest.seed }}
+        run: |
+          mkdir -p hunt
+          status=0
+          scripts/run-proptests.py --cases "$CASES" --seed "$SEED" --replay hunt/replay \
+            > hunt/proptest.log 2>&1 || status=$?
+          {
+            echo "### Workspace proptests (cases=$CASES, seed=$SEED)"
+            echo '```'
+            grep -E '^(PASS|FAIL|run-proptests:)' hunt/proptest.log || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat hunt/proptest.log
+          exit "$status"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: proptest-hunt
           path: hunt
