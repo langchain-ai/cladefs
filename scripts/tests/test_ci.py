@@ -423,8 +423,7 @@ class Ci(unittest.TestCase):
     def test_unit_profile_filter_timeout_and_args_check(self):
         """Linux Bazel `unit` applies .config/nextest.toml's [profile.unit] filter and slow-timeout,
         and rejects unrecognized extra args instead of silently ignoring them."""
-        script = TEST_SH.read_text()
-        body = re.search(r"^if part unit; then\n(.*?)^fi$", script,
+        body = re.search(r"^if part unit; then\n(.*?)^fi$", TEST_SH.read_text(),
                          re.MULTILINE | re.DOTALL).group(1)
         self.assertIn("-slow", body)
         self.assertIn("--test_env=CLADEFS_UNIT_PROFILE=1", body)
@@ -505,7 +504,8 @@ class Ci(unittest.TestCase):
             "  printf 'hangs: test\\n'\n"
             "  exit 0\n"
             "fi\n"
-            'sleep 30 &\n'
+            # A surviving child must not hold the runner's capture pipes open.
+            'sleep 30 >/dev/null 2>&1 &\n'
             'echo $! > "$CHILD_PID_FILE"\n'
             'wait\n'
         )
@@ -520,14 +520,12 @@ class Ci(unittest.TestCase):
                 "CLADEFS_NEXTEST_TOML": str(short_toml),
                 "CHILD_PID_FILE": str(child_pid_file),
             },
-            capture_output=True, text=True,
+            # Fail before sleep can exit naturally even if the runner misses its deadline.
+            capture_output=True, text=True, timeout=10,
         )
         self.assertNotEqual(done.returncode, 0)
         self.assertIn("TIMEOUT", done.stderr)
-        if child_pid_file.is_file():
-            child_pid = int(child_pid_file.read_text().strip())
-            with self.assertRaises(ProcessLookupError):
-                os.kill(child_pid, 0)
+        script.wait_for_exit(int(child_pid_file.read_text()))
 
         # 3) bazel_check_test_args accepts --no-fail-fast and rejects unknown filters.
         helper = ROOT / "scripts" / "lib" / "bazel-test.sh"
