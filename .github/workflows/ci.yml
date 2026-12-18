@@ -69,6 +69,8 @@ jobs:
     outputs:
       linux: ${{ steps.matrix.outputs.linux }}
       has_linux: ${{ steps.matrix.outputs.has_linux }}
+      linux_heavy: ${{ steps.matrix.outputs.linux_heavy }}
+      has_linux_heavy: ${{ steps.matrix.outputs.has_linux_heavy }}
       macos: ${{ steps.matrix.outputs.macos }}
       has_macos: ${{ steps.matrix.outputs.has_macos }}
       run_object_stores: ${{ steps.matrix.outputs.run_object_stores }}
@@ -172,14 +174,10 @@ jobs:
         include: ${{ fromJson(needs.changes.outputs.linux) }}
     env:
       CLADEFS_TEST_PARTS: ${{ matrix.parts }}
-      CLADEFS_CLIPPY_PART: ${{ matrix.clippy_part }}
       CLADEFS_UNIT_TARGETS: ${{ matrix.unit_targets }}
       CLADEFS_WORKSPACE_TARGETS: ${{ matrix.workspace_targets }}
       CLADEFS_SKIP_FUSE: ${{ matrix.skip_fuse && '1' || '0' }}
       CLADEFS_GUEST_SUDO: ${{ matrix.parts == 'guest' && '1' || '0' }}
-      CLADEFS_MADSIM_SEEDS: ${{ matrix.madsim_seeds }}
-      CLADEFS_MADSIM_SEARCHES: ${{ matrix.madsim_searches }}
-      CLADEFS_MADSIM_SHARD: ${{ matrix.madsim_shard }}
       CLADEFS_FUZZ_SECS: ${{ matrix.fuzz_secs }}
       CLADEFS_SKIP_COCCI: ${{ matrix.skip_cocci && '1' || '0' }}
       CLADEFS_SKIP_FIRECRACKER_LOCK: ${{ matrix.skip_firecracker_lock && '1' || '0' }}
@@ -188,26 +186,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: ${{ matrix.submodules }}
-      # The root disk's room, which older runner images took as much as 102 of 145 GB of: the
-      # workspace's build and tests then left 4.7 GB, under the daemon's disk headroom (4 GiB at
-      # least, a twentieth of the disk), its allowance 0, and every test of a daemon refused
-      # ENOSPC (run 45303360819; board 10713). Only delete unused toolchains when <50 GiB is free.
-      - name: Free the root disk of what no part uses
-        if: matrix.free_disk
-        run: |
-          df -h /
-          avail_gb=$(df -BG --output=avail / | tail -n 1 | tr -dc '0-9')
-          if (( avail_gb >= 50 )); then
-            echo "Root disk already has ${avail_gb} GiB free; skipping cleanup."
-            exit 0
-          fi
-          for dir in /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
-            /opt/hostedtoolcache/CodeQL; do
-            if [[ -e $dir ]]; then sudo rm -r -- "$dir"; fi
-            avail_gb=$(df -BG --output=avail / | tail -n 1 | tr -dc '0-9')
-            if (( avail_gb >= 50 )); then break; fi
-          done
-          df -h /
       - name: Install the build's tools
         if: matrix.packages != ''
         uses: ./.github/actions/apt-install
@@ -253,26 +231,74 @@ jobs:
           mkdir -p "$HOME/.cache/cladefs-go/mod" "$HOME/.cache/cladefs-go/build"
           echo "GOMODCACHE=$HOME/.cache/cladefs-go/mod" >> "$GITHUB_ENV"
           echo "GOCACHE=$HOME/.cache/cladefs-go/build" >> "$GITHUB_ENV"
-      # DAX's tests take faults through /dev/userfaultfd, root's alone on the runner, as a test
-      # host gives it to the kvm group (docs/operating-a-host.md).
-      - name: Let the tests use userfaultfd
-        if: matrix.parts == 'workspace' || matrix.parts == 'unit' || matrix.parts == 'firecracker'
-        run: sudo setfacl -m "u:$USER:rw" /dev/userfaultfd
-      # The tests' stores on the root disk, which has room: in /tmp, three cladefsd tests ran out of
-      # it (ENOSPC).
-      - name: Give the tests' files room
-        if: matrix.parts != 'scripts' && matrix.parts != 'clippy'
-        run: |
-          sudo mkdir -p /mnt/tmp
-          sudo chown "$USER" /mnt/tmp
-          echo TMPDIR=/mnt/tmp >> "$GITHUB_ENV"
-          df -h /tmp /mnt
       - name: scripts/test.sh
         env:
           EXTRA_ARGS: ${{ matrix.extra_args }}
+        run: scripts/ci-linux-test.sh
+
+  test-heavy:
+    name: test (${{ matrix.name }})
+    needs: [changes]
+    if: needs.changes.outputs.has_linux_heavy == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.changes.outputs.linux_heavy) }}
+    env:
+      # ubu1 saw 6.5–6.7 GiB resident plus swap per build. Budget 2 GiB
+      # heap, 2 GiB overhead and two 2 GiB actions (build-resources.sh).
+      HOTBED_VM_MEMORY: 8G
+      CLADEFS_TEST_PARTS: ${{ matrix.parts }}
+      CLADEFS_CLIPPY_PART: ${{ matrix.clippy_part }}
+      CLADEFS_UNIT_TARGETS: ${{ matrix.unit_targets }}
+      CLADEFS_WORKSPACE_TARGETS: ${{ matrix.workspace_targets }}
+      CLADEFS_SKIP_FUSE: ${{ matrix.skip_fuse && '1' || '0' }}
+      CLADEFS_MADSIM_SEEDS: ${{ matrix.madsim_seeds }}
+      CLADEFS_MADSIM_SEARCHES: ${{ matrix.madsim_searches }}
+      CLADEFS_MADSIM_SHARD: ${{ matrix.madsim_shard }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The root disk's room, which older runner images took as much as 102 of 145 GB of: the
+      # workspace's build and tests then left 4.7 GB, under the daemon's disk headroom (4 GiB at
+      # least, a twentieth of the disk), its allowance 0, and every test of a daemon refused
+      # ENOSPC (run 45303360819; board 10713). Only delete unused toolchains when <50 GiB is free.
+      - name: Free the root disk of what no part uses
+        if: matrix.free_disk
         run: |
-          # shellcheck disable=SC2086 # EXTRA_ARGS holds optional passthrough flags
-          scripts/test.sh --no-fail-fast $EXTRA_ARGS
+          df -h /
+          avail_gb=$(df -BG --output=avail / | tail -n 1 | tr -dc '0-9')
+          if (( avail_gb >= 50 )); then
+            echo "Root disk already has ${avail_gb} GiB free; skipping cleanup."
+            exit 0
+          fi
+          for dir in /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL; do
+            if [[ -e $dir ]]; then sudo rm -r -- "$dir"; fi
+            avail_gb=$(df -BG --output=avail / | tail -n 1 | tr -dc '0-9')
+            if (( avail_gb >= 50 )); then break; fi
+          done
+          df -h /
+      - name: Install the build's tools
+        if: matrix.packages != ''
+        uses: ./.github/actions/apt-install
+        with:
+          packages: ${{ matrix.packages }}
+      # The workspace/unit ext4 disk imports stream a tar into `mke2fs -d -`, which e2fsprogs reads
+      # from 1.47.1 on: the runner's is 1.47.0, on which they all failed (board 16112).
+      - name: e2fsprogs, new enough for disk imports
+        if: matrix.parts == 'workspace' || matrix.parts == 'unit'
+        uses: ./.github/actions/e2fsprogs
+      - name: Bazel
+        if: matrix.use_bazel
+        uses: ./.github/actions/bazel
+        with:
+          cache-key: ${{ matrix.cache_key }}
+      - name: scripts/test.sh
+        env:
+          EXTRA_ARGS: ${{ matrix.extra_args }}
+        run: scripts/ci-linux-test.sh
 
   # Pending cost approval (board 17473), leave --macos-compile off the PR
   # matrix command. When enabled, reuse this job on GitHub (excluded on Hotbed).

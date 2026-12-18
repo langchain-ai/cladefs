@@ -73,7 +73,7 @@ BAZEL_SCOPED_TOOLS = (
 
 # Path patterns that trigger each subsystem on pull_request.
 # Always include .github/workflows/ci.yml and scripts/ci-matrix.py so CI changes self-test.
-CI_SELF = r"(\.github/workflows/ci\.yml$|scripts/ci-matrix\.py$)"
+CI_SELF = r"(\.github/workflows/ci\.yml$|scripts/ci-matrix\.py$|scripts/ci-linux-test\.sh$)"
 RUST_CORE = r"(Cargo\.(toml|lock)$|\.cargo/|rust-toolchain\.toml$|\.config/nextest\.toml$|scripts/(test\.sh|lib/bazel-test\.sh)$)"
 BAZEL_CORE = (
     rf"(\.bazelrc$|\.bazelversion$|MODULE\.bazel(\.lock)?$|^BUILD\.bazel$|"
@@ -360,9 +360,19 @@ def main(argv=None):
 
     result = compute(args.event, files, firecracker_moved=args.firecracker_moved,
                      macos_compile=args.macos_compile)
+    # Hotbed reads literal job env before expanding a matrix. RPC latency
+    # shares unit/workspace's parts but builds only one target.
+    linux, heavy = [], []
+    for entry in result["linux"]:
+        if entry["name"] in {"unit", "workspace", "clippy", "madsim"}:
+            heavy.append(entry)
+        else:
+            linux.append(entry)
     outputs = {
-        "linux": json.dumps(result["linux"], separators=(",", ":")),
-        "has_linux": "true" if result["linux"] else "false",
+        "linux": json.dumps(linux, separators=(",", ":")),
+        "has_linux": "true" if linux else "false",
+        "linux_heavy": json.dumps(heavy, separators=(",", ":")),
+        "has_linux_heavy": "true" if heavy else "false",
         "macos": json.dumps(result["macos"], separators=(",", ":")),
         "has_macos": "true" if result["macos"] else "false",
         "run_object_stores": "true" if result["run_object_stores"] else "false",

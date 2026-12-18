@@ -335,7 +335,7 @@ class Ci(unittest.TestCase):
         self.assertNotIn("Swatinem/rust-cache", test_job)
         self.assertIn("if: matrix.use_bazel\n        uses: ./.github/actions/bazel", test_job)
         self.assertNotIn("tool: cargo-nextest", test_job)
-        self.assertIn("if (( avail_gb >= 50 )); then", test_job)
+        self.assertIn("if (( avail_gb >= 50 )); then", workflow_job(CI.read_text(), "test-heavy"))
 
     def test_unit_skip_fuse_filters_fuse_tests_in_bazel(self):
         """CLADEFS_SKIP_FUSE=1 skips both Bazel `fuse`-tagged targets and `fuse::*` unit tests
