@@ -219,7 +219,8 @@ fn usage() -> anyhow::Error {
      cladefsctl mount-nfs [--ro] [--vers 4|4.0|4.1|4.2] [--tls-dir DIR] [--server-name NAME] ADDR MOUNTPOINT | \
      cladefsctl format-bucket URL [DETAILS] | cladefsctl add-bucket ROOT URL [DETAILS] | \
      cladefsctl buckets URL | cladefsctl formats URL | \
-     cladefsctl declare-wal-lost ROOT UUID [REASON] | cladefsctl ratchet URL [--storage N] [--fxfs N] | cladefsctl --version; \
+     cladefsctl declare-wal-lost ROOT UUID [REASON] | cladefsctl ratchet URL [--storage N] [--fxfs N] | \
+     cladefsctl migrate-to-states URL [--storage N] [--dry-run] [--concurrency N] | cladefsctl --version; \
      without CLADEFSD_GRPC, bucket administration alone; \
      global flags: [--config PATH] [--timeout SECONDS]"
     )
@@ -537,6 +538,12 @@ pub(super) enum Command {
         url: String,
         storage: Option<u32>,
         removed_fxfs: Option<u32>,
+    },
+    /// cladefs: metadata-only whole-bucket migration from layouts 31–38 to 39+ (hotbed question
+    /// 738).
+    MigrateToStates {
+        url: String,
+        options: bucket_cell::migrate::Options,
     },
 }
 
@@ -901,9 +908,40 @@ impl Command {
                 let (storage, removed_fxfs) = parse_ratchet(rest)?;
                 Self::Ratchet { url: url.to_owned(), storage, removed_fxfs }
             }
+            ["migrate-to-states", url, ref rest @ ..] => {
+                let options = parse_migrate_to_states(rest)?;
+                Self::MigrateToStates { url: url.to_owned(), options }
+            }
             _ => bail!(usage()),
         })
     }
+}
+
+/// Parses `[--storage N] [--dry-run] [--concurrency N]` for `migrate-to-states`.
+fn parse_migrate_to_states(args: &[&str]) -> anyhow::Result<bucket_cell::migrate::Options> {
+    let mut options = bucket_cell::migrate::Options::default();
+    let mut iter = args.iter();
+    while let Some(&flag) = iter.next() {
+        match flag {
+            "--dry-run" => options.dry_run = true,
+            "--storage" => {
+                let val = iter.next().with_context(|| "--storage takes a version number")?;
+                options.target_storage =
+                    val.parse::<u32>().with_context(|| format!("--storage: {val:?}"))?;
+            }
+            "--concurrency" => {
+                let val = iter.next().with_context(|| "--concurrency takes a positive integer")?;
+                let parsed =
+                    val.parse::<usize>().with_context(|| format!("--concurrency: {val:?}"))?;
+                if parsed == 0 {
+                    bail!("--concurrency must be >= 1");
+                }
+                options.concurrency = parsed;
+            }
+            _ => bail!(usage()),
+        }
+    }
+    Ok(options)
 }
 
 /// cladefs: the details `args` say of a bucket, `--region`, `--endpoint`, `--kms` and

@@ -54,7 +54,7 @@ pub(super) const MADE: &str = "made";
 /// ([`shared_wal`], `storage` v5).
 pub(super) const HOSTS: &str = "hosts/";
 /// cladefs: the prefix of the blocks of object IDs taken ([`objectid_block`]).
-pub(super) const OBJECTIDS: &str = "objectid/";
+pub(crate) const OBJECTIDS: &str = "objectid/";
 /// cladefs: the bucket's identity object: its format and its number, written once by its formatting
 /// ([`crate::identity`], TASK-633.9). No cell's, and no candidate of any pass.
 pub const IDENTITY: &str = "identity";
@@ -572,6 +572,11 @@ pub(super) fn child_name(child: CellId) -> String {
 /// deletes. Nothing else would look at it again.
 pub fn retired(parent: CellId, at: u64, child: CellId) -> String {
     format!("{}{RETIRED}{}/{}", parent.prefix(), Padded(at), child_name(child))
+}
+
+/// cladefs: the prefix of every retired-reference mark under `parent`'s cell (`<C>retired/`).
+pub fn retired_prefix(parent: CellId) -> String {
+    format!("{}{RETIRED}", parent.prefix())
 }
 
 /// cladefs: the mark of the reference at `key` ([`retired`]), if it is a reference's key.

@@ -492,6 +492,20 @@ pub fn ratchet_bucket(
     Ok((gates, ratcheted.wrote))
 }
 
+/// cladefs: metadata-only whole-bucket migration from pre-39 bucket layouts (`31..=38`, `storage`
+/// 1–5) to layout `39+` (`storage >= 6`), ratcheting `metadata.json` and converting unencrypted
+/// metadata and cell heads in place without copying segment/checkpoint/own-extent data
+/// (`cladefsctl migrate-to-states`, hotbed question 738).
+#[cfg(not(madsim))]
+pub fn migrate_bucket_to_states(
+    url: &str,
+    options: bucket_cell::migrate::Options,
+) -> Result<bucket_cell::migrate::Report, crate::Error> {
+    let bucket = crate::host_cell::bucket(url).map_err(crate::Error::new)?;
+    let own = bucket.own();
+    on_buckets(bucket_cell::migrate::migrate_bucket(&*own, options))
+}
+
 /// cladefs: the bucket numbered `number`, as this host reaches it from its own (`CLADEFSD_BUCKET`):
 /// by the registry of buckets in its root, or the root bucket's, opened with its own options and
 /// checked to be the one recorded (TASK-633.3). `ENOENT` if no registry records it, `ESTALE` if the

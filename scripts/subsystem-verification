@@ -39,6 +39,8 @@ hostile //crates/bucket_cell:bucket_cell_test bucket_cell/src/metadata.rs what_m
   metadata.rs
 hostile //crates/bucket_cell:bucket_cell_test bucket_cell/src/wal_loss.rs only_an_intact_declaration_for_this_volume_authorizes_loss
   wal_loss.rs
+e2e //crates/cladefs:cladefsctl_test cladefs/tests/cladefsctl.rs migrate_to_states_cli_dry_run_and_migrate
+  migrate.rs
 
 crate cladefs production
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_hosts_and_one_takes_the_others_cell
