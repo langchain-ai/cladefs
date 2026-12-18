@@ -8,9 +8,7 @@
 //! on. Grants live as long as the daemon: after a restart, the VM manager grants again.
 
 use crate::Daemon;
-#[cfg(test)]
-use crate::server::key_in_dir;
-use crate::server::{StopAccepting, Tenant, serve_tenant_owned, stop_listener};
+use crate::server::{Listening, StopAccepting, Tenant, stop_listener};
 use cladefs_core::Errno;
 use std::collections::HashMap;
 use std::os::unix::fs::PermissionsExt;
@@ -33,7 +31,7 @@ struct LockState {
     pin_removed: bool,
 }
 
-/// Held inside `serve_tenant_owned` strictly after `listener` is closed and before `accepting`
+/// Held inside `Listening::serve_tenant` strictly after `listener` is closed and before `accepting`
 /// wakes `daemon.drain()`.
 struct AcceptThreadLock {
     socket: PathBuf,
@@ -92,21 +90,6 @@ impl Grants {
     /// No tenants yet, whose sockets go in the directory `sockets`.
     pub fn new(daemon: Arc<Daemon>, sockets: PathBuf) -> Self {
         Self { daemon, sockets, granted: Mutex::new(HashMap::new()) }
-    }
-
-    /// Grants the tenant of the ID `id` in the bucket (TASK-364), not the default tenant's
-    /// (`EINVAL`), whose cells are in `dir`, its socket, given to the uid and gid `given` names,
-    /// the daemon's own for each it does not ([`owner`]), and returns its path: a new tenant's,
-    /// which a thread of its own serves; or, granted already, its socket, given again, to them
-    /// alone (`EEXIST` with another directory).
-    #[cfg(test)]
-    pub fn grant(
-        &self,
-        id: u64,
-        dir: &Path,
-        given: (Option<u32>, Option<u32>),
-    ) -> Result<PathBuf, Errno> {
-        self.grant_many(id, &[dir.to_path_buf()], given)
     }
 
     /// Grants the tenant of the ID `id` in the bucket across one or more JBOD directories `dirs`.
@@ -179,47 +162,14 @@ impl Grants {
         // cladefs: outside the simulation: a tenant's VM socket (doc-24).
         crate::run::thread("cladefsd tenant", move || {
             state_for_thread.lock().unwrap().spawned = true;
-            serve_tenant_owned(&daemon, listener, thread_guard, serving, stopping, accepting_work)
+            Listening::new(&daemon, listener, stopping, accepting_work)
+                .with_lock(thread_guard)
+                .serve_tenant(serving)
         })
         .map_err(errno)?;
         let grant = Granted { tenant, socket: socket.clone(), stop, lock_state, listener_closed };
         granted.insert(id, grant);
         Ok(socket)
-    }
-
-    /// The ID in the bucket of the granted tenant whose directory the cell at `path` is in, if
-    /// any (TASK-364).
-    #[cfg(test)]
-    pub fn tenant_at(&self, path: &Path) -> Option<u64> {
-        let key = crate::cells::cell_dir_key(path);
-        let granted = self.granted.lock().unwrap();
-        let mut grants = granted.values().map(|grant| &grant.tenant);
-        grants
-            .find(|tenant| {
-                tenant.dirs().is_some_and(|dirs| dirs.iter().any(|dir| key_in_dir(&key, dir)))
-            })
-            .map(|t| t.id())
-    }
-
-    /// Whether the cells at `one` and `other` are of one tenant, or of none: their paths in one
-    /// tenant's directory (or JBOD directories), as VM processes name them.
-    #[cfg(test)]
-    pub fn same_tenant(&self, one: &Path, other: &Path) -> bool {
-        let one = crate::cells::cell_dir_key(one);
-        let other = crate::cells::cell_dir_key(other);
-        let granted = self.granted.lock().unwrap();
-        let tenant_of = |path: &Path| {
-            granted
-                .values()
-                .find(|grant| {
-                    grant
-                        .tenant
-                        .dirs()
-                        .is_some_and(|dirs| dirs.iter().any(|dir| key_in_dir(path, dir)))
-                })
-                .map(|grant| grant.tenant.id())
-        };
-        tenant_of(&one) == tenant_of(&other)
     }
 
     /// Revokes the grant of the tenant of the ID `id` (`ENOENT` if it has none): stops accepting,

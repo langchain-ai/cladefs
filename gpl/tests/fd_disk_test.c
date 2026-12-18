@@ -10,7 +10,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#include "gpl/rekernel/unkernel/unikernel/include/unkernel_w2c.h"
+#include "gpl/unkernel/unikernel/include/unkernel_w2c.h"
 
 #define KW_EIO 5
 #define KW_EROFS 30
@@ -33,7 +33,7 @@ static int counted_fcntl(int fd, int cmd, ...) {
 #define fcntl counted_fcntl
 #endif
 #define fsync(fd) (interrupt_first(&syncs) ? -1 : fsync(fd))
-#include "gpl/rekernel/unkernel/unikernel/include/unkernel_fd_disk.h"
+#include "gpl/unkernel/unikernel/include/unkernel_fd_disk.h"
 #undef fsync
 #undef fcntl
 

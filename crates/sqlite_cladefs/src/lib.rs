@@ -23,12 +23,14 @@
 // Every unsafe block says why it is sound, other threads included (TASK-444.4).
 #![deny(clippy::undocumented_unsafe_blocks)]
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(madsim)))]
 pub mod daemon;
 mod database;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(madsim)))]
 pub mod extension;
 mod locks;
+#[cfg(madsim)]
+pub mod simulation;
 mod vfs;
 
 pub use block_device::{Contents, Failed, Options, Run, Window};

@@ -560,7 +560,6 @@ fn spawn(
             dirty_budget: None,
             placement: cladefs::config::PlacementSpec::ReadWrite,
             durable: false,
-            wal_dir: None,
         })
         .collect();
 

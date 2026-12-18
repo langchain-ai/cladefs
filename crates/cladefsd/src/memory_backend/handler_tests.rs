@@ -848,3 +848,25 @@ fn diff_disk_chunk_reports_exact_offsets_byte_samples_and_caps_samples() {
     assert_eq!(&s1.committed_sample[..2], &[0x5a, 0x5a]);
     assert_eq!(format_hex_bytes(&s1.live_sample[..2]), "dead");
 }
+
+/// Hold the runtime off until two deadlines have passed. The VM that
+/// finished while the watch was waiting to run must be left alone.
+#[tokio::test(start_paused = true)]
+async fn persist_deadline_counts_queue_time_and_spares_a_finished_vm() {
+    let runtime = tokio::runtime::Handle::current();
+    let limit = Duration::from_secs(60);
+    let (done, mut events) = async_mpsc::unbounded_channel();
+    let watch = |vm| {
+        let done = done.clone();
+        Deadline::watch(&runtime, limit, move || done.send(vm).unwrap()).unwrap()
+    };
+    let finished = watch(1);
+    let _stalled = watch(2);
+    drop(finished);
+    drop(done);
+    tokio::time::advance(limit + Duration::from_secs(1)).await;
+    let before = tokio::time::Instant::now();
+    assert_eq!(events.recv().await, Some(2));
+    assert_eq!(events.recv().await, None);
+    assert_eq!(tokio::time::Instant::now(), before);
+}

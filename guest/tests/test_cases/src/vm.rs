@@ -434,6 +434,12 @@ impl Vm {
         });
     }
 
+    /// Has Firecracker write its metrics to `path`, a line each time a `FlushMetrics` action asks
+    /// and every minute, each line what changed since the line before.
+    pub fn metrics(&mut self, path: &Path) {
+        self.config["metrics"] = serde_json::json!({ "metrics_path": path });
+    }
+
     /// Has the root filesystem's disk read-only: as VMs restored from one snapshot share it.
     pub fn read_only_root(&mut self) {
         self.read_only_root = true;
@@ -1237,6 +1243,22 @@ impl Firecracker {
     pub fn kill(mut self) -> anyhow::Result<PathBuf> {
         self.child.kill()?;
         self.child.wait()?;
+        self.remove_owned_api_socket()
+            .with_context(|| format!("removing API socket {}", self.api.display()))?;
+        Ok(std::mem::take(&mut self.console))
+    }
+
+    /// Kills Firecracker with `SIGKILL` and verifies it was actually terminated by `SIGKILL`
+    /// rather than having exited or panicked earlier on its own.
+    pub fn kill_expect_sigkill(mut self) -> anyhow::Result<PathBuf> {
+        use std::os::unix::process::ExitStatusExt as _;
+
+        self.child.kill()?;
+        let status = self.child.wait()?;
+        anyhow::ensure!(
+            status.signal() == Some(nix::sys::signal::Signal::SIGKILL as i32),
+            "expected Firecracker SIGKILL termination, got {status:?}"
+        );
         self.remove_owned_api_socket()
             .with_context(|| format!("removing API socket {}", self.api.display()))?;
         Ok(std::mem::take(&mut self.console))

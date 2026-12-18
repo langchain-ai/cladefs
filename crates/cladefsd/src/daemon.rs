@@ -118,12 +118,13 @@ impl Drop for VmSocketGuard {
 
 /// One opened durable EBS/PVC volume managed by [`Daemon`] (boards 16717, 16996, 17308): either
 /// bound to a single managed disk (`disk_id = Some(...)`, `cells_dir = Some(...)`) or shared
-/// across all managed disks when `[wal].dir` is explicitly configured (`disk_id = None`,
-/// `cells_dir = None`).
+/// across all managed disks when `[disk].shared_volume_dir` is explicitly configured
+/// (`disk_id = None`, `cells_dir = None`).
 pub(super) struct ManagedWal {
-    /// Owning managed disk ID (`[[disks]].id`), or `None` for a shared `[wal].dir` volume.
+    /// Owning managed disk ID (`[[disks]].id`), or `None` for a shared `[disk].shared_volume_dir`.
     pub(super) disk_id: Option<String>,
-    /// Canonical `<disk>/cells` prefix routed to this volume, or `None` for a shared `[wal].dir`.
+    /// Canonical `<disk>/cells` prefix routed to this volume, or `None` for a shared
+    /// `[disk].shared_volume_dir`.
     pub(super) cells_dir: Option<PathBuf>,
     /// The opened [`local_cell::wal_volume::WalVolume`] instance (`volume.sb` +
     /// `volume.lock`).
@@ -207,15 +208,15 @@ pub struct Daemon {
     pub(super) bucket: OnceLock<Arc<RoutedBucket>>,
     /// The daemon's part cache, opened once from `CLADEFSD_PART_CACHE`.
     pub(super) part_cache: Mutex<Option<Option<Arc<Cache>>>>,
-    /// Opened POSIX write-ahead logs: either one per healthy managed disk (`<disk>/wal` or
-    /// `[[disks]].wal_dir`, default) or a single shared volume (`[wal].dir`) (boards 16717, 16996).
+    /// Opened durable volumes: either one per healthy durable disk (`[[disks]].durable = true`,
+    /// default) or a single shared volume (`[disk].shared_volume_dir`) (boards 16717, 16996).
     pub(super) wals: OnceLock<Arc<[ManagedWal]>>,
     /// The legacy rings of disks that aren't durable, checked at boot, their `wal.lock`s held
     /// until a drain lets go of the volumes' too, as a volume holds its own: an older build,
     /// whose `[wal].dir` could name a ring outside its disks, can't write to them meanwhile
     /// (board 18528).
     pub(super) legacy_rings: Mutex<Vec<local_cell::wal_volume::LegacyRing>>,
-    /// Configured `[wal].detach_idle_secs` (`None` = keep `Record::wal` attached while writable,
+    /// Configured `[disk].detach_idle_secs` (`None` = keep `Record::wal` attached while writable,
     /// board 17272).
     pub(super) wal_detach_idle: OnceLock<Option<std::time::Duration>>,
     /// Configured `[daemon].drain_mode` (`Bucket` default, or `Wal` for fast WAL-preserving
@@ -284,14 +285,8 @@ pub struct Daemon {
     pub(super) peers_update: tokio::sync::Mutex<()>,
     /// What this daemon's peers asked it, and it served them (`peers::PartsServed`).
     pub(super) peers_served: peers::PartsServed,
-    /// cladefs: its bucket's URL and its region, as it serves its peers and asks them
-    /// (`peers::prepare_on`): what its CAS's calls of peers say of it (board 15894).
-    pub(super) peer_region: OnceLock<(String, Option<cladefs_core::bucket::peers::Region>)>,
     /// cladefs: this host's peer site (`[peers].site`), empty for the default unscoped site.
     pub(super) peer_site: OnceLock<String>,
-    /// cladefs: its content-addressed blob store and action cache, if `[cas]` enables it
-    /// (`crate::cas`, board 15894).
-    pub(super) cas: OnceLock<Arc<crate::cas::Cas>>,
     /// Idle timeout for incoming ephemeral cell migrations (`[peers].migration_idle_secs`).
     pub(super) migration_idle: OnceLock<std::time::Duration>,
     /// Outgoing and incoming ephemeral cell migration state.
@@ -404,9 +399,7 @@ const _: () = {
             peers_generation,
             peers_update,
             peers_served,
-            peer_region,
             peer_site,
-            cas,
             migration_idle,
             migrations,
             promotions,
@@ -481,9 +474,7 @@ const _: () = {
         assert_send_sync(peers_generation);
         assert_send_sync(peers_update);
         assert_send_sync(peers_served);
-        assert_send_sync(peer_region);
         assert_send_sync(peer_site);
-        assert_send_sync(cas);
         assert_send_sync(migration_idle);
         assert_send_sync(migrations);
         assert_send_sync(promotions);
@@ -570,9 +561,7 @@ impl Daemon {
             peers_generation: Mutex::new(peers::PeerGeneration::default()),
             peers_update: tokio::sync::Mutex::new(()),
             peers_served: peers::PartsServed::default(),
-            peer_region: OnceLock::new(),
             peer_site: OnceLock::new(),
-            cas: OnceLock::new(),
             migration_idle: OnceLock::new(),
             migrations: migration::State::new(),
             promotions: promote::State::new(),
@@ -613,13 +602,13 @@ impl Daemon {
         &self.host
     }
 
-    /// All opened POSIX WALs on this daemon (one per healthy managed disk by default, or one
-    /// shared volume when `[wal].dir` is configured; boards 16717, 16996).
+    /// All opened durable volumes on this daemon (one per healthy durable disk by default, or one
+    /// shared volume when `[disk].shared_volume_dir` is configured; boards 16717, 16996).
     pub(super) fn wals(&self) -> &[ManagedWal] {
         self.wals.get().map_or(&[], |wals| &wals[..])
     }
 
-    /// Configured idle detach window for open `Fsync::Wal` cells (`[wal].detach_idle_secs`;
+    /// Configured idle detach window for open `Fsync::Wal` cells (`[disk].detach_idle_secs`;
     /// `None` keeps `Record::wal` attached while writable, board 17272).
     pub(super) fn wal_detach_idle(&self) -> Option<std::time::Duration> {
         self.wal_detach_idle.get().copied().flatten()
@@ -647,7 +636,8 @@ impl Daemon {
         self.wals().first().map(|entry| &entry.wal)
     }
 
-    /// The durable volume bound to managed disk `disk_id` (or the single shared `[wal].dir`).
+    /// The durable volume bound to managed disk `disk_id` (or the single shared
+    /// `[disk].shared_volume_dir`).
     pub fn disk_wal(&self, disk_id: &str) -> Option<&Arc<local_cell::wal_volume::WalVolume>> {
         self.wal_for_disk(disk_id).map(|entry| &entry.wal)
     }
@@ -663,7 +653,7 @@ impl Daemon {
     }
 
     /// Returns the durable volume bound to managed disk `disk_id` (or the single shared
-    /// `[wal].dir` volume when configured).
+    /// `[disk].shared_volume_dir` volume when configured).
     pub(super) fn wal_for_disk(&self, disk_id: &str) -> Option<&ManagedWal> {
         let wals = self.wals();
         wals.iter()
@@ -672,7 +662,7 @@ impl Daemon {
     }
 
     /// Routes a cell directory `path` to its managed disk's durable volume (or the single shared
-    /// `[wal].dir` volume when configured). On single-disk hosts (`disks + degraded <= 1`), falls
+    /// `[disk].shared_volume_dir` volume when configured). On single-disk hosts (`disks + degraded <= 1`), falls
     /// back to the sole open volume for non-pool test paths; on multi-disk hosts, never routes an
     /// unmatched path to another disk's volume regardless of whether sibling disks degraded at boot.
     pub(super) fn wal_for_path(
@@ -937,20 +927,6 @@ impl Daemon {
         let _ = self.stats_file.set(Some(path));
     }
 
-    /// Configures allowed cell root directories for white-box unit tests.
-    #[cfg(test)]
-    pub(crate) fn set_roots(&self, roots: &[PathBuf]) -> Result<(), String> {
-        let mut resolved = Vec::with_capacity(roots.len());
-        for root in roots {
-            resolved.push(
-                host_fs::canonicalize(root)
-                    .map_err(|err| format!("resolving root {}: {err}", root.display()))?,
-            );
-        }
-        let _ = self.roots.set(Ok(Some(resolved.into())));
-        Ok(())
-    }
-
     /// Boots this daemon from a validated TOML [`cladefs_config::Config`] (hotbed question 547).
     pub async fn boot_with_config(
         self: &Arc<Self>,
@@ -1049,7 +1025,9 @@ impl Daemon {
     ) -> anyhow::Result<()> {
         let serving = Arc::clone(self);
         crate::run::thread("cladefsd vms", move || {
-            server::serve_default_owned(&serving, bound, stop, accepting);
+            server::Listening::new(&serving, bound.listener, stop, accepting)
+                .with_lock(bound._lock)
+                .serve_default();
         })?;
         Ok(())
     }
@@ -1142,9 +1120,9 @@ impl Daemon {
         let connections = server::ListenerConnections::new();
         let tracked = Arc::clone(&connections);
         let handle = match crate::run::thread_joinable("cladefsd vm cell", move || {
-            server::serve_tenant_scoped(
-                &serving, listener, scoped, stopping, accepting, peer_pid, tracked,
-            );
+            server::Listening::new(&serving, listener, stopping, accepting)
+                .scoped(peer_pid, tracked)
+                .serve_tenant(scoped);
         }) {
             Ok(handle) => handle,
             Err(err) => {
@@ -1190,9 +1168,9 @@ impl Daemon {
         let connections = server::ListenerConnections::new();
         let tracked = Arc::clone(&connections);
         let handle = match crate::run::thread_joinable("cladefsd vm ver", move || {
-            server::serve_tenant_scoped(
-                &serving, listener, scoped, stopping, accepting, None, tracked,
-            );
+            server::Listening::new(&serving, listener, stopping, accepting)
+                .scoped(None, tracked)
+                .serve_tenant(scoped);
         }) {
             Ok(handle) => handle,
             Err(err) => {
@@ -1251,7 +1229,7 @@ impl Daemon {
         let listener = listener;
         match server::StopAccepting::once_made_on(self) {
             Ok(Some(stop)) => {
-                server::serve_tenant_guarded(self, listener, tenant, stop, accepting, None)
+                server::Listening::new(self, listener, stop, accepting).serve_tenant(tenant)
             }
             Ok(None) => {}
             Err(err) => log::error!("cladefsd: serving a tenant's VM socket: {err}: serving none"),

@@ -34,7 +34,6 @@ use machine_net::{
     ConnectionRequest, Decider, GUEST_MAC, HostNet, LookupError, MAX_FRAME, NetworkConfig, Options,
     Ready, Shared, Stack, StackInstant,
 };
-use socket2::{Domain, Socket, Type};
 use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 use tokio::sync::{mpsc, watch};
@@ -172,15 +171,7 @@ impl HostNet for TokioHostNet {
     type Stream = TcpStream;
 
     fn connect(&mut self, id: u64, to: SocketAddrV4) -> io::Result<TcpStream> {
-        let socket = Socket::new(Domain::IPV4, Type::STREAM, None)?;
-        socket.set_nonblocking(true)?;
-        socket.set_tcp_nodelay(true)?;
-        match socket.connect(&to.into()) {
-            Ok(()) => {}
-            Err(e) if e.raw_os_error() == Some(libc::EINPROGRESS) => {}
-            Err(e) => return Err(e),
-        }
-        let stream = TcpStream::from(socket);
+        let stream = machine_net::connect(to)?;
         let events = libc::EPOLLIN | libc::EPOLLOUT | libc::EPOLLET | libc::EPOLLRDHUP;
         epoll_add(self.epoll_raw, stream.as_raw_fd(), events, CONN_BASE + id)?;
         Ok(stream)

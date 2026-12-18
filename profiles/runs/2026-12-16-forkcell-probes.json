@@ -1,0 +1,215 @@
+{
+  "schema_version": 2,
+  "id": "2026-12-16-forkcell-probes",
+  "recorded_at": "2026-12-16T21:32:22Z",
+  "kind": "profile",
+  "title": "ForkCell during eight instrumented boots on the same worker",
+  "tags": [
+    "forkcell",
+    "hotbed",
+    "latency"
+  ],
+  "source": {
+    "commit": "6ae3235d9db4b1eb5f4bb982ffa512eaed02328a",
+    "branch": "t3/board-18488-forkcell-latency",
+    "dirty": true,
+    "board_task": 18488,
+    "baseline_id": "2026-12-16-forkcell-ci"
+  },
+  "environment": {
+    "host": "vultr-ord-b92f",
+    "arch": "x86_64",
+    "os": "linux",
+    "kernel": "6.18.62+",
+    "cpu_model": "AMD EPYC",
+    "cpus": 32,
+    "filesystem": "tmpfs",
+    "isolated_bench": false,
+    "build_config": "bazel fastbuild"
+  },
+  "command": "hotbed run --mem 12G -- bash -c 'nproc; cat /proc/pressure/{cpu,io}; bazel test //crates/cladefs:latency_budget_test --test_env=CLADEFS_ISOLATED_NOCAPTURE=1 --test_output=all --runs_per_test=8 --local_test_jobs=1; rc=$?; cat /proc/pressure/{cpu,io}; exit $rc'\nhotbed profile --node vultr-ord-b92f --from 1797456700000 --to 1797456739999 --format json --limit 10",
+  "cases": [
+    {
+      "suite": "latency-budget",
+      "name": "ForkCell",
+      "parameters": {
+        "level": "ordered",
+        "budget_ms": 100
+      },
+      "metrics": [
+        {
+          "name": "wall",
+          "value": 8438.5,
+          "unit": "us",
+          "direction": "informational",
+          "samples": [
+            8371,
+            7113,
+            8392,
+            8547,
+            8119,
+            9542,
+            9061,
+            8485
+          ]
+        },
+        {
+          "name": "process_cpu",
+          "value": 11243.5,
+          "unit": "us",
+          "direction": "informational",
+          "samples": [
+            11333,
+            9850,
+            11133,
+            11421,
+            10365,
+            13041,
+            12105,
+            11154
+          ]
+        },
+        {
+          "name": "block_bytes",
+          "value": 0.0,
+          "unit": "B",
+          "direction": "informational",
+          "samples": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "name": "longest_1ms_sleep",
+          "value": 1078.0,
+          "unit": "us",
+          "direction": "informational",
+          "samples": [
+            1076,
+            1076,
+            1076,
+            1109,
+            1082,
+            1080,
+            1080,
+            1070
+          ]
+        },
+        {
+          "name": "version_open_and_validate",
+          "value": 4200.0,
+          "unit": "us",
+          "direction": "informational",
+          "samples": [
+            4393,
+            3514,
+            4413,
+            3513,
+            4007,
+            4415,
+            4855,
+            3960
+          ]
+        },
+        {
+          "name": "child_setup",
+          "value": 244.0,
+          "unit": "us",
+          "direction": "informational",
+          "samples": [
+            244,
+            284,
+            174,
+            388,
+            244,
+            332,
+            182,
+            222
+          ]
+        },
+        {
+          "name": "child_open",
+          "value": 2612.5,
+          "unit": "us",
+          "direction": "informational",
+          "samples": [
+            2316,
+            2193,
+            2363,
+            3067,
+            2523,
+            3005,
+            2702,
+            2712
+          ]
+        },
+        {
+          "name": "finish_and_dispatch_close",
+          "value": 160.0,
+          "unit": "us",
+          "direction": "informational",
+          "samples": [
+            213,
+            136,
+            147,
+            163,
+            151,
+            229,
+            157,
+            210
+          ]
+        },
+        {
+          "name": "outside_local_fork",
+          "value": 1250.0,
+          "unit": "us",
+          "direction": "informational",
+          "samples": [
+            1205,
+            986,
+            1295,
+            1416,
+            1194,
+            1561,
+            1165,
+            1381
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "hotbed",
+      "name": "host-cpu",
+      "parameters": {
+        "host_cpus": 48,
+        "hz": 20,
+        "interval_ms": 5000
+      },
+      "metrics": [
+        {
+          "name": "samples_per_interval",
+          "value": 1676.0,
+          "unit": "count",
+          "direction": "informational",
+          "samples": [
+            1411,
+            1514,
+            1448,
+            1704,
+            1648,
+            1855,
+            1829,
+            2023
+          ]
+        }
+      ]
+    }
+  ],
+  "notes": "Apply 18488.patch from https://hotbed.semistrict.com/board/18625 before running. Command board-18488-y4mr. CPU count describes the guest. Process CPU and block bytes include all threads. The sentinel sleep can straddle the RPC. Phase times come from cumulative timestamps in fork_local_with_fsync. Outside includes transport and probe overhead. Different revisions and instrumentation preclude a speedup claim. Host samples cover the surrounding window across all VMs. They cannot measure time this RPC waited to run. Values are medians."
+}

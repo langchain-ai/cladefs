@@ -11,14 +11,11 @@
 //! - [`W2cLibVm`] (`feature = "w2c_lib"`): C FFI binding to `libunkernel_w2c.a` /
 //!   `libunkernel_dax_w2c.a` used inside standalone GPL-2.0 helper binaries.
 //! - [`dax`]: zero-copy `memory64` `kwdax` abstractions and dirty-page tracking.
-//! - [`sandbox`] (Linux): the seccomp allowlist `cladefs-unkernel-dax` confines its guest with.
 //! - [`vsock`]: host-side `AF_VSOCK` stream multiplexer (`VsockHost`, `VsockStream`).
 
 pub mod block;
 pub mod cpio;
 pub mod dax;
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
-pub mod sandbox;
 pub mod shm;
 pub mod vsock;
 pub mod w2c;

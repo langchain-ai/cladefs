@@ -18,16 +18,12 @@ static ALLOCATOR: heap::Bounded = heap::Bounded;
 
 pub mod bucket;
 pub mod cache;
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub mod caller;
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub mod cell_dir;
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub mod cell_table;
 pub mod collect;
 pub use cladefs_config as config;
 pub mod dax;
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub mod ephemeral_host;
 pub mod errno;
 pub mod error;
@@ -37,7 +33,6 @@ pub mod faults;
 pub mod halt;
 #[cfg(any(test, feature = "testing"))]
 pub mod heap;
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub mod hearing;
 pub mod host;
 pub mod host_cell;
@@ -47,7 +42,6 @@ pub mod open_cell;
 pub mod pages;
 pub mod protocol;
 pub mod read_only;
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub mod request;
 #[cfg(all(test, feature = "shuttle"))]
 mod shuttle_testing;
@@ -65,6 +59,7 @@ pub mod test_data;
 pub mod testing;
 pub mod thread;
 pub mod wal_drainer;
+mod window_slot;
 
 pub use bucket_cell::layout::CellId;
 #[cfg(target_os = "linux")]

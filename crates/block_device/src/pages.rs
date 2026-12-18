@@ -306,7 +306,129 @@ struct Tree {
     max_nodes: usize,
 }
 
+/// Geometry copied into each concurrent read so the tree can cache completed nodes.
+#[derive(Clone, Copy)]
+struct NodeLevel {
+    level: u32,
+    children: u64,
+    fanout: u64,
+    block_size: usize,
+}
+
+impl NodeLevel {
+    fn child_count(self, index: u64) -> usize {
+        (self.children - index * self.fanout).min(self.fanout) as usize
+    }
+
+    fn decode(self, index: u64, block: Box<[u8]>) -> Result<Node, Error> {
+        Tree::decode(block, (self.level, index), self.child_count(index))
+    }
+
+    async fn read(
+        self,
+        device: &dyn Device,
+        index: u64,
+        at: Ref,
+        no_fill: bool,
+    ) -> Result<Node, Error> {
+        let mut block = vec![0; self.block_size].into_boxed_slice();
+        if no_fill {
+            read_block_no_fill(device, at.extent, at.block, &mut block).await?;
+        } else {
+            read_block(device, at.extent, at.block, &mut block).await?;
+        }
+        self.decode(index, block)
+    }
+
+    // Warming accepts the callback's block length (board 17928).
+    async fn warm<F, Fut>(
+        self,
+        index: u64,
+        at: Ref,
+        read_node: &mut F,
+    ) -> Result<Option<Node>, Error>
+    where
+        F: FnMut(ExtentId, u64, usize) -> Fut,
+        Fut: std::future::Future<Output = Result<Option<Box<[u8]>>, Error>>,
+    {
+        let offset = u64::from(at.block) * self.block_size as u64;
+        read_node(at.extent, offset, self.block_size)
+            .await?
+            .map(|block| self.decode(index, block))
+            .transpose()
+    }
+
+    fn empty(self, index: u64) -> Node {
+        Node::empty(self.block_size, self.level, index, format::FORMAT.oldest, &mut Vec::new())
+    }
+}
+
 impl Tree {
+    fn level(&self, level: u32) -> NodeLevel {
+        NodeLevel {
+            level,
+            children: self.counts[level as usize - 1],
+            fanout: self.fanout,
+            block_size: self.block_size,
+        }
+    }
+
+    fn decode(mut block: Box<[u8]>, (level, index): Place, count: usize) -> Result<Node, Error> {
+        let live = format::validate_node_block(&mut block, level, index, count)?;
+        Ok(Node { block, live })
+    }
+
+    fn detached(&self, nodes: HashMap<Place, (u64, Node)>, max_nodes: usize) -> Self {
+        Self {
+            block_size: self.block_size,
+            fanout: self.fanout,
+            top: self.top,
+            counts: self.counts.clone(),
+            nodes,
+            node_pool: Vec::new(),
+            tick: 0,
+            max_nodes,
+        }
+    }
+
+    /// Leaf indices spanning a nonempty range of chunks.
+    fn leaves(&self, chunks: &Range<u64>) -> Range<u64> {
+        chunks.start / self.fanout..(chunks.end - 1) / self.fanout + 1
+    }
+
+    fn wanted(
+        &mut self,
+        places: impl IntoIterator<Item = Place>,
+        now: u64,
+    ) -> Option<BTreeSet<Place>> {
+        let mut wanted: Option<BTreeSet<Place>> = None;
+        for place in places {
+            let mut place = place;
+            while place.0 >= 1 && self.has(place) {
+                if let Some((used, _)) = self.nodes.get_mut(&place) {
+                    if *used == now {
+                        break;
+                    }
+                    *used = now;
+                    place = self.parent(place);
+                    continue;
+                }
+                if !wanted.get_or_insert_with(BTreeSet::new).insert(place) {
+                    break;
+                }
+                place = self.parent(place);
+            }
+        }
+        wanted
+    }
+
+    fn reads(&self, wanted: &BTreeSet<Place>, level: u32) -> Vec<(u64, Option<Ref>)> {
+        wanted
+            .range((level, 0)..=(level, u64::MAX))
+            .map(|&(_, index)| (index, self.at((level, index))))
+            .collect()
+    }
+
     fn recycle(&mut self, node: Node) {
         if self.node_pool.len() < self.max_nodes.min(MAX_NODE_POOL) {
             self.node_pool.push(node.block);
@@ -416,32 +538,12 @@ impl Tree {
         mut should_continue: impl FnMut() -> bool,
     ) -> Result<Option<usize>, Error> {
         let now = self.next_tick();
-        let mut wanted: Option<BTreeSet<Place>> = None;
-        for place in places {
-            let mut place = place;
-            while place.0 >= 1 && self.has(place) {
-                if let Some((used, _)) = self.nodes.get_mut(&place) {
-                    if *used == now {
-                        break;
-                    }
-                    *used = now;
-                    place = self.parent(place);
-                    continue;
-                }
-                if !wanted.get_or_insert_with(BTreeSet::new).insert(place) {
-                    break;
-                }
-                place = self.parent(place);
-            }
-        }
-        let Some(wanted) = wanted else {
+        let Some(wanted) = self.wanted(places, now) else {
             return Ok(Some(0));
         };
         let mut blocks_read = 0usize;
         for level in (1..=self.height()).rev() {
-            let reads: Vec<(u64, Option<Ref>)> = (wanted.range((level, 0)..=(level, u64::MAX)))
-                .map(|&(_, index)| (index, self.at((level, index))))
-                .collect();
+            let reads = self.reads(&wanted, level);
             if reads.is_empty() {
                 continue;
             }
@@ -450,24 +552,14 @@ impl Tree {
             }
             let level_reads = reads.iter().filter(|(_, at)| at.is_some()).count();
             blocks_read = blocks_read.saturating_add(level_reads);
-            let (block_size, fanout) = (self.block_size, self.fanout);
-            let children = self.counts[level as usize - 1];
+            let geometry = self.level(level);
             let mut read = futures::stream::iter(reads)
                 .map(|(index, at)| async move {
-                    let mut block = vec![0; block_size].into_boxed_slice();
-                    let live = if let Some(at) = at {
-                        if no_fill {
-                            read_block_no_fill(device, at.extent, at.block, &mut block).await?;
-                        } else {
-                            read_block(device, at.extent, at.block, &mut block).await?;
-                        }
-                        let count = (children - index * fanout).min(fanout) as usize;
-                        format::validate_node_block(&mut block, level, index, count)?
-                    } else {
-                        format::init_node_block_as(&mut block, level, index, format::FORMAT.oldest);
-                        0
+                    let node = match at {
+                        Some(at) => geometry.read(device, index, at, no_fill).await?,
+                        None => geometry.empty(index),
                     };
-                    Ok::<_, Error>((index, Node { block, live }))
+                    Ok::<_, Error>((index, node))
                 })
                 .buffered(READS_IN_FLIGHT);
             while let Some(read) = read.next().await {
@@ -493,40 +585,20 @@ impl Tree {
         Fut: std::future::Future<Output = Result<Option<Box<[u8]>>, Error>>,
     {
         let now = self.next_tick();
-        let mut wanted: Option<BTreeSet<Place>> = None;
-        for place in places {
-            let mut place = place;
-            while place.0 >= 1 && self.has(place) {
-                if let Some((used, _)) = self.nodes.get_mut(&place) {
-                    if *used == now {
-                        break;
-                    }
-                    *used = now;
-                    place = self.parent(place);
-                    continue;
-                }
-                if !wanted.get_or_insert_with(BTreeSet::new).insert(place) {
-                    break;
-                }
-                place = self.parent(place);
-            }
-        }
-        let Some(wanted) = wanted else {
+        let Some(wanted) = self.wanted(places, now) else {
             return Ok(true);
         };
-        let (block_size, fanout) = (self.block_size, self.fanout);
+        let block_size = self.block_size;
         for level in (1..=self.height()).rev() {
-            let reads: Vec<(u64, Option<Ref>)> = (wanted.range((level, 0)..=(level, u64::MAX)))
-                .map(|&(_, index)| (index, self.at((level, index))))
-                .collect();
+            let reads = self.reads(&wanted, level);
             if reads.is_empty() {
                 continue;
             }
-            let children = self.counts[level as usize - 1];
+            let geometry = self.level(level);
             for (index, at) in reads {
-                let (block, live) = if let Some(at) = at {
+                let node = if let Some(at) = at {
                     let offset = (at.block as u64) * (block_size as u64);
-                    let Some(mut block) = read_node(at.extent, offset, block_size).await? else {
+                    let Some(block) = read_node(at.extent, offset, block_size).await? else {
                         return Ok(false);
                     };
                     if block.len() != block_size {
@@ -535,17 +607,11 @@ impl Tree {
                             block.len()
                         );
                     }
-                    let count = (children - index * fanout).min(fanout) as usize;
-                    let live = format::validate_node_block(&mut block, level, index, count)?;
-                    (block, live)
+                    geometry.decode(index, block)?
                 } else {
-                    let mut block = vec![0; block_size].into_boxed_slice();
-                    format::init_node_block_as(&mut block, level, index, format::FORMAT.oldest);
-                    (block, 0)
+                    geometry.empty(index)
                 };
-                if let Some((_, old)) =
-                    self.nodes.insert((level, index), (now, Node { block, live }))
-                {
+                if let Some((_, old)) = self.nodes.insert((level, index), (now, node)) {
                     self.recycle(old);
                 }
             }
@@ -681,19 +747,7 @@ pub(crate) struct Pages {
     plan_owners: Vec<Owner>,
     /// Reusable planning scratch containers (board 15419).
     scratch: PlanScratch,
-    /// Committed delta-journal entries (oldest to newest), mirroring `Root::journal` (v3+).
-    journal: Vec<JournalEntry>,
-    /// Per-entry count of blocks still live (not shadowed by a newer journal entry).
-    journal_live: Vec<u32>,
-    /// Total blocks across all entries in `journal`.
-    journal_blocks: u32,
-    /// Serialized byte length of the `journal` section (`format::journal_section_bytes(&journal)`).
-    journal_bytes: usize,
-    /// Immutable overlay mapping `chunk_idx -> Ref` (newest journal entry wins), `Arc`-shared with
-    /// unlocked [`TreeSnapshot`]s.
-    journal_overlay: Arc<BTreeMap<u64, Ref>>,
-    /// Index in `journal` that currently owns each chunk in `journal_overlay`.
-    journal_owner: HashMap<u64, usize>,
+    journal: JournalIndex,
     /// Cached raw chunk bytes for live journaled chunks (bounded by `MAX_JOURNAL_TOTAL_BLOCKS`)
     /// so partially shadowed journal extents fold into the radix tree with zero device reads.
     journal_cache: HashMap<u64, Box<[u8]>>,
@@ -707,32 +761,116 @@ pub(crate) struct Pages {
     unverified_journal: BTreeSet<ExtentId>,
 }
 
-/// Builds the in-memory delta-journal overlay, owner map, per-entry live counts, and total block
-/// count from an ordered list of committed [`JournalEntry`]s (oldest to newest).
-fn build_journal_index(
-    journal: &[JournalEntry],
-) -> (BTreeMap<u64, Ref>, HashMap<u64, usize>, Vec<u32>, u32) {
-    let mut overlay = BTreeMap::new();
-    let mut owner = HashMap::new();
-    let mut live = vec![0u32; journal.len()];
-    let mut total_blocks = 0u32;
-    for (idx, entry) in journal.iter().enumerate() {
-        let blocks = entry.total_blocks();
-        total_blocks += blocks;
+/// Whether every chunk in `chunks` is covered by the delta-journal overlay (requiring no
+/// radix-tree lookup).
+fn journal_covers(overlay: &BTreeMap<u64, Ref>, chunks: &Range<u64>) -> bool {
+    !overlay.is_empty()
+        && chunks.end.saturating_sub(chunks.start) <= overlay.len() as u64
+        && (chunks.start..chunks.end).all(|c| overlay.contains_key(&c))
+}
+
+struct JournalIndex {
+    /// Committed delta-journal entries (oldest to newest), mirroring `Root::journal` (v3+).
+    entries: Vec<JournalEntry>,
+    /// Per-entry count of blocks still live (not shadowed by a newer journal entry).
+    live: Vec<u32>,
+    /// Total blocks across all entries in `journal`.
+    blocks: u32,
+    /// Serialized byte length of the `journal` section (`format::journal_section_bytes(&journal)`).
+    bytes: usize,
+    /// Immutable overlay mapping `chunk_idx -> Ref` (newest journal entry wins), `Arc`-shared with
+    /// unlocked [`TreeSnapshot`]s.
+    overlay: Arc<BTreeMap<u64, Ref>>,
+    /// Index in `entries` that currently owns each chunk in `overlay`.
+    owner: HashMap<u64, usize>,
+}
+
+impl JournalIndex {
+    fn new(journal: &[JournalEntry]) -> Self {
+        let mut index = Self {
+            entries: journal.to_vec(),
+            live: vec![0; journal.len()],
+            blocks: 0,
+            bytes: format::journal_section_bytes(journal),
+            overlay: Arc::new(BTreeMap::new()),
+            owner: HashMap::new(),
+        };
+        for (idx, entry) in journal.iter().enumerate() {
+            let blocks = entry.total_blocks();
+            index.blocks += blocks;
+            index.record(idx, entry, blocks);
+        }
+        index
+    }
+
+    fn record(&mut self, idx: usize, entry: &JournalEntry, blocks: u32) {
+        let overlay = Arc::make_mut(&mut self.overlay);
         let mut block_off = 0u32;
         for run in &entry.runs {
             for i in 0..u32::from(run.blocks) {
                 let chunk = run.chunk_start + u64::from(i);
-                if let Some(prev_idx) = owner.insert(chunk, idx) {
-                    live[prev_idx] -= 1;
+                if let Some(prev_idx) = self.owner.insert(chunk, idx)
+                    && prev_idx != usize::MAX
+                {
+                    self.live[prev_idx] -= 1;
                 }
-                live[idx] += 1;
+                self.live[idx] += 1;
                 overlay.insert(chunk, Ref { extent: entry.extent, block: block_off, blocks });
                 block_off += 1;
             }
         }
     }
-    (overlay, owner, live, total_blocks)
+
+    fn append(&mut self, entry: JournalEntry, cancelled_mask: u64) {
+        let blocks = entry.total_blocks();
+        let entry_bytes = entry.encoded_bytes();
+        if cancelled_mask != 0 {
+            // Compact in place. Cancelled owners are overwritten by this entry.
+            let mut remap = [usize::MAX; MAX_JOURNAL_ENTRIES];
+            let mut new_blocks = 0u32;
+            let mut new_bytes = 4usize;
+            let mut write_i = 0usize;
+            let old_len = self.entries.len();
+            for old_i in 0..old_len {
+                if (cancelled_mask & (1u64 << old_i)) == 0 {
+                    remap[old_i] = write_i;
+                    if write_i != old_i {
+                        self.entries.swap(write_i, old_i);
+                        self.live[write_i] = self.live[old_i];
+                    }
+                    new_blocks += self.entries[write_i].total_blocks();
+                    new_bytes += self.entries[write_i].encoded_bytes();
+                    write_i += 1;
+                }
+            }
+            self.entries.truncate(write_i);
+            self.live.truncate(write_i);
+            for owner_idx in self.owner.values_mut() {
+                *owner_idx = remap[*owner_idx];
+            }
+
+            self.blocks = new_blocks;
+            self.bytes = new_bytes;
+        }
+        let idx = self.entries.len();
+        self.blocks += blocks;
+        self.bytes += entry_bytes;
+        self.live.push(0);
+        self.record(idx, &entry, blocks);
+        self.entries.push(entry);
+        if cancelled_mask != 0 {
+            debug_assert!(self.owner.values().all(|&i| i < self.entries.len()));
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.live.clear();
+        self.blocks = 0;
+        self.bytes = 4;
+        self.owner.clear();
+        self.overlay = Arc::new(BTreeMap::new());
+    }
 }
 
 /// Overlays sorted, coalesced `populated` ranges as `true` onto `base` coarse ranges and coalesces
@@ -931,6 +1069,146 @@ fn merged(mut ranges: Vec<Range<u64>>) -> Vec<Range<u64>> {
     out
 }
 
+enum RewrittenEntry {
+    JournalCache,
+    Recent,
+    Owned(Box<[u8]>),
+}
+
+struct JournalFold {
+    promoted_extents: HashMap<ExtentId, u32>,
+    promoted_owners: Vec<(ExtentId, Box<[Owner]>)>,
+    promoted_chunks: Vec<(u64, Ref)>,
+    rewritten: BTreeMap<u64, RewrittenEntry>,
+}
+
+struct PlanShape {
+    counts: Vec<u64>,
+    old_counts: Vec<u64>,
+    height: u32,
+    old_height: u32,
+}
+
+impl PlanShape {
+    fn contains(&self, (level, index): Place) -> bool {
+        level <= self.height && index < self.counts.get(level as usize).copied().unwrap_or(0)
+    }
+
+    fn contained(&self, (level, index): Place) -> bool {
+        level <= self.old_height && index < self.old_counts[level as usize]
+    }
+}
+
+struct Classified {
+    dead: Vec<ExtentId>,
+    sparse: Vec<(ExtentId, u32)>,
+    overflow_sparse: Vec<(ExtentId, u32)>,
+    live_updates: Vec<(ExtentId, u32)>,
+}
+
+struct Layout {
+    extents: Vec<(ExtentId, u32)>,
+    data: Vec<u8>,
+    owners: Vec<Owner>,
+    changed_ranges: Vec<Range<u64>>,
+    max_blocks: usize,
+}
+
+struct Rebuilt {
+    nodes: Vec<(Place, Option<Node>)>,
+    top: Option<Ref>,
+}
+
+const SURVIVOR_LOOKUP_BATCH: usize = 512;
+
+/// Check owner records against the committed tree in bounded batches, keeping
+/// nodes needed for the rebuild cached across lookups.
+struct SurvivorScan<'a> {
+    left: &'a [Place],
+    holes: &'a [Range<u64>],
+    touched: &'a [(ExtentId, u32, u32)],
+    live_rem: &'a mut [u32],
+    rebuilt: BTreeSet<Place>,
+    survivors: Vec<(ExtentId, u32)>,
+    places: Vec<Place>,
+}
+
+impl SurvivorScan<'_> {
+    fn consider(&mut self, extent: ExtentId, block: u32, owner: &Owner) {
+        let place = (owner.level(), owner.index());
+        if self.left.binary_search(&place).is_err()
+            && !(place.0 == 0 && holes_contain(self.holes, place.1))
+        {
+            self.survivors.push((extent, block));
+            self.places.push(place);
+        }
+    }
+
+    fn full(&self) -> bool {
+        self.places.len() >= SURVIVOR_LOOKUP_BATCH
+    }
+
+    async fn flush(&mut self, device: &dyn Device, tree: &mut Tree) -> Result<(), Error> {
+        if self.places.is_empty() {
+            return Ok(());
+        }
+        let found = tree.lookup_keeping(device, &self.places, &self.rebuilt).await?;
+        for ((extent, block), at) in self.survivors.iter().zip(found) {
+            if at.is_some_and(|at| at.extent == *extent && at.block == *block)
+                && let Ok(idx) = self.touched.binary_search_by_key(extent, |&(e, _, _)| e)
+            {
+                self.live_rem[idx] += 1;
+            }
+        }
+        self.survivors.clear();
+        self.places.clear();
+        Ok(())
+    }
+}
+
+async fn read_rewrites(
+    device: &dyn Device,
+    block_size: usize,
+    reads: Vec<(ExtentId, u32, u64)>,
+    rewritten: &mut BTreeMap<u64, RewrittenEntry>,
+) -> Result<(), Error> {
+    let max_run = (TRANSFER_PIECE / block_size).max(1);
+    let mut runs: Vec<(ExtentId, u32, Vec<u64>)> = Vec::new();
+    for (extent, block, index) in reads {
+        match runs.last_mut() {
+            Some((e, start, indices))
+                if *e == extent
+                    && *start + indices.len() as u32 == block
+                    && indices.len() < max_run =>
+            {
+                indices.push(index);
+            }
+            _ => runs.push((extent, block, vec![index])),
+        }
+    }
+    let mut fetches = futures::stream::iter(runs)
+        .map(|(extent, start, indices)| async move {
+            let bytes = read_bytes(
+                device,
+                extent,
+                u64::from(start) * block_size as u64,
+                indices.len() * block_size,
+            )
+            .await?;
+            Ok::<_, Error>((indices, bytes))
+        })
+        .buffered(READS_IN_FLIGHT);
+    while let Some(fetched) = fetches.next().await {
+        let (indices, bytes) = fetched?;
+        for (i, index) in indices.into_iter().enumerate() {
+            let chunk = bytes[i * block_size..(i + 1) * block_size].to_vec().into_boxed_slice();
+            rewritten.insert(index, RewrittenEntry::Owned(chunk));
+        }
+    }
+
+    Ok(())
+}
+
 impl Pages {
     /// Contents of no bytes, never committed.
     pub fn new(block_size: usize) -> Self {
@@ -985,7 +1263,7 @@ impl Pages {
                 );
             }
         }
-        let (overlay, journal_owner, journal_live, journal_blocks) = build_journal_index(journal);
+        let journal_index = JournalIndex::new(journal);
         let cut = counts[0];
         let tree = Tree {
             block_size,
@@ -1017,12 +1295,7 @@ impl Pages {
             plan_data: Vec::new(),
             plan_owners: Vec::new(),
             scratch: PlanScratch::default(),
-            journal: journal.to_vec(),
-            journal_live,
-            journal_blocks,
-            journal_bytes: format::journal_section_bytes(journal),
-            journal_overlay: Arc::new(overlay),
-            journal_owner,
+            journal: journal_index,
             journal_cache: HashMap::new(),
             journal_owned: std::collections::HashSet::new(),
             unverified_journal: if root.top.is_some() {
@@ -1089,8 +1362,8 @@ impl Pages {
         ) -> Result<Vec<Option<Ref>>, Error> {
             let mut block = vec![0u8; bs];
             read_block(device, at.extent, at.block, &mut block).await?;
-            format::validate_node_block(&mut block, level, index, count)?;
-            Ok((0..count).map(|slot| format::read_ref_slot(&block, slot)).collect())
+            let node = Tree::decode(block.into_boxed_slice(), (level, index), count)?;
+            Ok((0..count).map(|slot| node.get(slot)).collect())
         }
 
         let child_count = |counts: &[u64], level: u32, index: u64| -> usize {
@@ -1103,7 +1376,7 @@ impl Pages {
             !overlay.is_empty() && overlay.range(start..end).next().is_some()
         };
         let subtree_has_journal = |level: u32, index: u64| -> bool {
-            if source.journal_overlay.is_empty() && self.journal_overlay.is_empty() {
+            if source.journal.overlay.is_empty() && self.journal.overlay.is_empty() {
                 return false;
             }
             let Some(span) = fanout.checked_pow(level) else {
@@ -1113,8 +1386,8 @@ impl Pages {
                 return true;
             };
             let end = start.saturating_add(span);
-            has_journal(&source.journal_overlay, start, end)
-                || has_journal(&self.journal_overlay, start, end)
+            has_journal(&source.journal.overlay, start, end)
+                || has_journal(&self.journal.overlay, start, end)
         };
 
         let mut stack: Vec<(u32, u64, Option<Ref>, Option<Ref>)> = Vec::new();
@@ -1138,9 +1411,9 @@ impl Pages {
         }
         // Any delta-journal entry in `self` past `source`'s tree span must also be verified all-zero
         // (an untouched pure grow clears the journal; a subsequent guest write may populate it).
-        if !self.journal_overlay.is_empty() {
+        if !self.journal.overlay.is_empty() {
             let src_span = fanout.checked_pow(src_height).unwrap_or(u64::MAX);
-            for (&chunk, &r) in self.journal_overlay.range(src_span..) {
+            for (&chunk, &r) in self.journal.overlay.range(src_span..) {
                 stack.push((0, chunk, None, Some(r)));
             }
         }
@@ -1150,10 +1423,10 @@ impl Pages {
         let mut dst_buf = vec![0u8; bs];
         while let Some((level, index, mut src_ref, mut dst_ref)) = stack.pop() {
             if level == 0 {
-                if let Some(&j) = source.journal_overlay.get(&index) {
+                if let Some(&j) = source.journal.overlay.get(&index) {
                     src_ref = Some(j);
                 }
-                if let Some(&j) = self.journal_overlay.get(&index) {
+                if let Some(&j) = self.journal.overlay.get(&index) {
                     dst_ref = Some(j);
                 }
                 if src_ref.is_none() && dst_ref.is_none() {
@@ -1286,11 +1559,11 @@ impl Pages {
 
     /// The committed delta-journal entries as the last commit left them.
     pub fn journal(&self) -> Vec<JournalEntry> {
-        self.journal.clone()
+        self.journal.entries.clone()
     }
 
     pub(crate) fn journal_entries(&self) -> &[JournalEntry] {
-        &self.journal
+        &self.journal.entries
     }
 
     pub(crate) fn committed_root(&self) -> &TreeRoot {
@@ -1340,16 +1613,7 @@ impl Pages {
         if self.unverified_journal.is_empty() || self.tree.top.is_none() {
             return Ok(());
         }
-        let mut tree = Tree {
-            block_size: self.tree.block_size,
-            fanout: self.tree.fanout,
-            top: self.tree.top,
-            counts: self.tree.counts.clone(),
-            nodes: HashMap::new(),
-            node_pool: Vec::new(),
-            tick: 0,
-            max_nodes: self.tree.max_nodes,
-        };
+        let mut tree = self.tree.detached(HashMap::new(), self.tree.max_nodes);
         let mut aliased = None;
         tree.visit(device, 0..u64::MAX, |_, at| {
             if aliased.is_none() && self.unverified_journal.contains(&at.extent) {
@@ -1368,18 +1632,9 @@ impl Pages {
     /// The extents the contents hold as of the last commit: every one its tree names, read whole,
     /// none of it kept.
     pub async fn extents(&self, device: &dyn Device) -> Result<BTreeSet<ExtentId>, Error> {
-        let mut tree = Tree {
-            block_size: self.tree.block_size,
-            fanout: self.tree.fanout,
-            top: self.tree.top,
-            counts: self.tree.counts.clone(),
-            nodes: HashMap::new(),
-            node_pool: Vec::new(),
-            tick: 0,
-            max_nodes: self.tree.max_nodes,
-        };
+        let mut tree = self.tree.detached(HashMap::new(), self.tree.max_nodes);
         let mut extents = BTreeSet::new();
-        for entry in &self.journal {
+        for entry in &self.journal.entries {
             extents.insert(entry.extent);
         }
         tree.visit(device, 0..u64::MAX, |_, at| {
@@ -1395,18 +1650,10 @@ impl Pages {
         if index >= self.cut {
             return None;
         }
-        if let Some(&at) = self.journal_overlay.get(&index) {
+        if let Some(&at) = self.journal.overlay.get(&index) {
             return Some(at);
         }
         self.tree.at((0, index))
-    }
-
-    /// Whether every chunk in `chunks` is covered by the delta-journal overlay (requiring no
-    /// radix-tree lookup).
-    fn journal_covers(&self, chunks: &Range<u64>) -> bool {
-        !self.journal_overlay.is_empty()
-            && chunks.end.saturating_sub(chunks.start) <= self.journal_overlay.len() as u64
-            && (chunks.start..chunks.end).all(|c| self.journal_overlay.contains_key(&c))
     }
 
     /// Reads the nodes naming `chunks`, those of the last commit's the contents still have.
@@ -1421,11 +1668,10 @@ impl Pages {
         no_fill: bool,
     ) -> Result<(), Error> {
         let chunks = chunks.start..chunks.end.min(self.cut);
-        if chunks.is_empty() || self.journal_covers(&chunks) {
+        if chunks.is_empty() || journal_covers(&self.journal.overlay, &chunks) {
             return Ok(());
         }
-        let fanout = self.tree.fanout;
-        let nodes = chunks.start / fanout..(chunks.end - 1) / fanout + 1;
+        let nodes = self.tree.leaves(&chunks);
         if no_fill {
             self.tree.load_no_fill(device, nodes.map(|index| (1, index))).await
         } else {
@@ -1602,12 +1848,11 @@ impl Pages {
     ) -> Result<Extents, Error> {
         let committed = self.tree.counts[0];
         let known = chunks.start.min(committed)..chunks.end.min(committed);
-        let fanout = self.tree.fanout;
-        if !known.is_empty() && !self.journal_covers(&known) {
-            let nodes = known.start / fanout..(known.end - 1) / fanout + 1;
+        if !known.is_empty() && !journal_covers(&self.journal.overlay, &known) {
+            let nodes = self.tree.leaves(&known);
             self.tree.load(device, nodes.map(|index| (1, index))).await?;
         }
-        let runs = runs_from_tree(&self.tree, &self.journal_overlay, chunks);
+        let runs = runs_from_tree(&self.tree, &self.journal.overlay, chunks);
         self.tree.trim();
         Ok(runs)
     }
@@ -1618,9 +1863,8 @@ impl Pages {
     pub(crate) fn try_runs_cached(&mut self, chunks: Range<u64>) -> Option<Extents> {
         let committed = self.tree.counts[0];
         let known = chunks.start.min(committed)..chunks.end.min(committed);
-        let fanout = self.tree.fanout;
-        if !known.is_empty() && !self.journal_covers(&known) {
-            let nodes = known.start / fanout..(known.end - 1) / fanout + 1;
+        if !known.is_empty() && !journal_covers(&self.journal.overlay, &known) {
+            let nodes = self.tree.leaves(&known);
             let now = self.tree.next_tick();
             for index in nodes {
                 let mut place = (1, index);
@@ -1634,7 +1878,7 @@ impl Pages {
                 }
             }
         }
-        Some(runs_from_tree(&self.tree, &self.journal_overlay, chunks))
+        Some(runs_from_tree(&self.tree, &self.journal.overlay, chunks))
     }
 
     /// Snapshots the committed tree root plus any already-cached nodes along the paths to `chunks`
@@ -1643,12 +1887,11 @@ impl Pages {
     pub(crate) fn snapshot_tree_for(&self, chunks: Range<u64>, epoch: u64) -> TreeSnapshot {
         let committed = self.tree.counts[0];
         let known = chunks.start.min(committed)..chunks.end.min(committed);
-        let fanout = self.tree.fanout;
         let mut nodes = HashMap::new();
         let mut preloaded = BTreeSet::new();
         let mut pool = Vec::new();
         if !known.is_empty() {
-            let leaves = known.start / fanout..(known.end - 1) / fanout + 1;
+            let leaves = self.tree.leaves(&known);
             for index in leaves {
                 let mut place = (1, index);
                 while place.0 >= 1 && self.tree.has(place) {
@@ -1663,17 +1906,8 @@ impl Pages {
             }
         }
         TreeSnapshot {
-            tree: Tree {
-                block_size: self.tree.block_size,
-                fanout: self.tree.fanout,
-                top: self.tree.top,
-                counts: self.tree.counts.clone(),
-                nodes,
-                node_pool: Vec::new(),
-                tick: 0,
-                max_nodes: usize::MAX,
-            },
-            journal: Arc::clone(&self.journal_overlay),
+            tree: self.tree.detached(nodes, usize::MAX),
+            journal: Arc::clone(&self.journal.overlay),
             preloaded,
             epoch,
         }
@@ -1693,17 +1927,8 @@ impl Pages {
             }
         }
         TreeSnapshot {
-            tree: Tree {
-                block_size: self.tree.block_size,
-                fanout: self.tree.fanout,
-                top: self.tree.top,
-                counts: self.tree.counts.clone(),
-                nodes,
-                node_pool: Vec::new(),
-                tick: 0,
-                max_nodes: usize::MAX,
-            },
-            journal: Arc::clone(&self.journal_overlay),
+            tree: self.tree.detached(nodes, usize::MAX),
+            journal: Arc::clone(&self.journal.overlay),
             preloaded,
             epoch,
         }
@@ -1744,12 +1969,12 @@ impl Pages {
             return Ok(vec![(chunks, true)]);
         }
         let committed = self.tree.counts[0];
-        let journal_ranges: Vec<Range<u64>> = if self.journal_overlay.is_empty() {
+        let journal_ranges: Vec<Range<u64>> = if self.journal.overlay.is_empty() {
             Vec::new()
         } else {
             let mut jr: Vec<Range<u64>> = Vec::new();
             let bound = chunks.start.min(committed)..chunks.end.min(committed);
-            for (&idx, _) in self.journal_overlay.range(bound) {
+            for (&idx, _) in self.journal.overlay.range(bound) {
                 match jr.last_mut() {
                     Some(last) if last.end == idx => last.end += 1,
                     _ => jr.push(idx..idx + 1),
@@ -1855,7 +2080,7 @@ impl Pages {
                 out.copy_from_slice(&chunk[within..within + dst_len]);
             } else if let Some(chunk) = self.journal_cache.get(&index) {
                 out.copy_from_slice(&chunk[within..within + dst_len]);
-            } else if index >= committed && !self.journal_overlay.contains_key(&index) {
+            } else if index >= committed && !self.journal.overlay.contains_key(&index) {
                 out.fill(0);
             } else {
                 unresolved.push(UnresolvedChunk {
@@ -2036,7 +2261,7 @@ impl Pages {
             // Also include any chunks held only in the delta journal (which may be holes in the
             // underlying radix tree) so discarding them clears them on read and triggers a
             // checkpoint on flush.
-            for (&index, _) in self.journal_overlay.range(held) {
+            for (&index, _) in self.journal.overlay.range(held) {
                 discarded.push(index..index + 1);
             }
         }
@@ -2208,9 +2433,9 @@ impl Pages {
                 }
                 _ => runs.push(JournalRun { chunk_start: chunk, blocks: 1 }),
             }
-            if let Some(&old_idx) = self.journal_owner.get(&chunk) {
+            if let Some(&old_idx) = self.journal.owner.get(&chunk) {
                 decrements[old_idx] += 1;
-                if decrements[old_idx] == self.journal_live[old_idx] {
+                if decrements[old_idx] == self.journal.live[old_idx] {
                     any_cancelled = true;
                 }
             }
@@ -2221,9 +2446,9 @@ impl Pages {
         let candidate_entry_bytes =
             JournalEntry::HEADER_BYTES + runs.len() * JournalEntry::RUN_BYTES;
         let (cancelled_mask, dead) = if !any_cancelled {
-            let next_blocks = self.journal_blocks + n as u32;
-            let next_bytes = self.journal_bytes + candidate_entry_bytes;
-            if self.journal.len() + 1 > MAX_JOURNAL_ENTRIES
+            let next_blocks = self.journal.blocks + n as u32;
+            let next_bytes = self.journal.bytes + candidate_entry_bytes;
+            if self.journal.entries.len() + 1 > MAX_JOURNAL_ENTRIES
                 || next_blocks > MAX_JOURNAL_TOTAL_BLOCKS
                 || next_bytes > MAX_JOURNAL_BYTES
             {
@@ -2236,9 +2461,9 @@ impl Pages {
             let mut dead = Vec::new();
             let mut next_blocks: u32 = n as u32;
             let mut next_bytes: usize = 4 + candidate_entry_bytes;
-            for (idx, entry) in self.journal.iter().enumerate() {
+            for (idx, entry) in self.journal.entries.iter().enumerate() {
                 let dec = decrements[idx];
-                if self.journal_live[idx] == dec {
+                if self.journal.live[idx] == dec {
                     // Never retire an unverified decoded journal extent without checking
                     // disjointness in `Pages::plan` (review 453 #2897).
                     if self.unverified_journal.contains(&entry.extent) {
@@ -2348,82 +2573,12 @@ impl Pages {
         if has_owners {
             self.journal_owned.insert(extent);
         }
-        let blocks = entry.total_blocks();
-        let entry_bytes = entry.encoded_bytes();
-        if cancelled_mask != 0 {
-            // Incrementally compact `self.journal` and `self.journal_live` in place and remap
-            // `self.journal_owner` without cloning remaining `JournalEntry`s or rebuilding
-            // `self.journal_overlay`.
-            let mut remap = [usize::MAX; MAX_JOURNAL_ENTRIES];
-            let mut new_blocks = 0u32;
-            let mut new_bytes = 4usize;
-            let mut write_i = 0usize;
-            let old_len = self.journal.len();
-            for old_i in 0..old_len {
-                if (cancelled_mask & (1u64 << old_i)) == 0 {
-                    remap[old_i] = write_i;
-                    if write_i != old_i {
-                        self.journal.swap(write_i, old_i);
-                        self.journal_live[write_i] = self.journal_live[old_i];
-                    }
-                    new_blocks += self.journal[write_i].total_blocks();
-                    new_bytes += self.journal[write_i].encoded_bytes();
-                    write_i += 1;
-                }
-            }
-            self.journal.truncate(write_i);
-            self.journal_live.truncate(write_i);
-            for owner_idx in self.journal_owner.values_mut() {
-                *owner_idx = remap[*owner_idx];
-            }
-            let idx = self.journal.len();
-            self.journal_live.push(0);
-            new_blocks += blocks;
-            new_bytes += entry_bytes;
-            let overlay = Arc::make_mut(&mut self.journal_overlay);
-            let mut block_off = 0u32;
-            for run in &entry.runs {
-                for i in 0..u32::from(run.blocks) {
-                    let chunk = run.chunk_start + u64::from(i);
-                    if let Some(prev_idx) = self.journal_owner.insert(chunk, idx)
-                        && prev_idx != usize::MAX
-                    {
-                        self.journal_live[prev_idx] -= 1;
-                    }
-                    self.journal_live[idx] += 1;
-                    overlay.insert(chunk, Ref { extent: entry.extent, block: block_off, blocks });
-                    block_off += 1;
-                }
-            }
-            self.journal.push(entry);
-            self.journal_blocks = new_blocks;
-            self.journal_bytes = new_bytes;
-            debug_assert!(self.journal_owner.values().all(|&i| i < self.journal.len()));
-        } else {
-            let idx = self.journal.len();
-            self.journal_blocks += blocks;
-            self.journal_bytes += entry_bytes;
-            self.journal_live.push(0);
-            let overlay = Arc::make_mut(&mut self.journal_overlay);
-            let mut block_off = 0u32;
-            for run in &entry.runs {
-                for i in 0..u32::from(run.blocks) {
-                    let chunk = run.chunk_start + u64::from(i);
-                    if let Some(prev_idx) = self.journal_owner.insert(chunk, idx) {
-                        self.journal_live[prev_idx] -= 1;
-                    }
-                    self.journal_live[idx] += 1;
-                    overlay.insert(chunk, Ref { extent: entry.extent, block: block_off, blocks });
-                    block_off += 1;
-                }
-            }
-            self.journal.push(entry);
-        }
+        self.journal.append(entry, cancelled_mask);
 
         let bs = self.tree.block_size;
         let dirty = std::mem::take(&mut self.dirty);
         if !self.journal_cache.is_empty() && !dead.is_empty() {
-            self.journal_cache.retain(|k, _| self.journal_overlay.contains_key(k));
+            self.journal_cache.retain(|k, _| self.journal.overlay.contains_key(k));
         }
         if has_owners {
             // Self-owned delta-journal extents are promoted zero-copy into the radix tree at
@@ -2494,64 +2649,106 @@ impl Pages {
         let old_counts = self.tree.counts.clone();
         let (old_n, old_height) = (old_counts[0], self.tree.height());
         assert!(self.cut <= old_n.min(n), "cut at {} of {old_n} and {n}", self.cut);
-        let in_new = |(level, index): Place| {
-            level <= height && index < counts.get(level as usize).copied().unwrap_or(0)
-        };
+        let shape = PlanShape { counts, old_counts, height, old_height };
+        let JournalFold { promoted_extents, promoted_owners, promoted_chunks, mut rewritten } =
+            self.fold_journal(device).await?;
+        let journal_rewritten_chunks = rewritten.len() as u64;
+        let sparse_t0 = crate::Timer::start();
+        let forced = self.compact_sparse(device, &shape, &promoted_chunks, &mut rewritten).await?;
+        let sparse_chunks = (rewritten.len() as u64).saturating_sub(journal_rewritten_chunks);
+        let plan_sparse_ns = sparse_t0.elapsed_ns();
+        let mut scratch = std::mem::take(&mut self.scratch);
 
+        let rewritten_chunks = self.written_chunks(&mut scratch, rewritten);
+        self.collect_changes(device, &shape, &mut scratch, &promoted_chunks, forced).await?;
+        self.scan_liveness(device, &shape, &mut scratch).await?;
+        let Classified { dead, sparse, overflow_sparse, live_updates } =
+            self.classify(device, &scratch, &promoted_extents).await?;
+        let mut layout = self.layout(
+            &mut scratch,
+            &mut mint,
+            max_blocks,
+            height,
+            promoted_chunks,
+            &rewritten_chunks,
+        )?;
+        let Rebuilt { nodes, top } =
+            self.rebuild(&shape, &mut scratch, &mut mint, &mut layout, format_version)?;
+        let Layout { data, owners, extents, changed_ranges, .. } = layout;
+        let counts = shape.counts;
+        scratch.clear_and_trim();
+        self.scratch = scratch;
+
+        Ok(Plan {
+            data,
+            owners,
+            extents,
+            changed: changed_ranges,
+            nodes,
+            counts,
+            root: TreeRoot { size: self.size, height, top, sparse },
+            overflow_sparse,
+            dead,
+            live_updates,
+            promoted_owners,
+            plan_sparse_ns,
+            sparse_chunks,
+            format_version,
+        })
+    }
+
+    async fn fold_journal(&self, device: &dyn Device) -> Result<JournalFold, Error> {
+        let block_size = self.block_size();
         // Promote self-owned delta-journal extents (`journal_owned`, carrying valid owners
         // trailers and still >= 1/sparse_denom live) directly into the radix tree without
         // rewriting their data blocks; fold any remaining (older unowned or sparse) journal chunks
         // into `rewritten` before sparse compaction so newer journal bytes take precedence over
         // stale blocks in sparse radix-tree extents.
-        enum RewrittenEntry {
-            JournalCache,
-            Recent,
-            Owned(Box<[u8]>),
-        }
         let mut promoted_extents: HashMap<ExtentId, u32> = HashMap::new();
         let mut promoted_owners: Vec<(ExtentId, Box<[Owner]>)> = Vec::new();
         let mut promoted_chunks: Vec<(u64, Ref)> = Vec::new();
         let mut rewritten: BTreeMap<u64, RewrittenEntry> = BTreeMap::new();
-        if !self.journal.is_empty() {
+        if !self.journal.entries.is_empty() {
             if !self.journal_owned.is_empty() {
+                let mut promote = |entry: &JournalEntry, live: u32| {
+                    if self.journal_owned.contains(&entry.extent)
+                        && !self.unverified_journal.contains(&entry.extent)
+                    {
+                        if live > 0
+                            && (live as u64) * self.sparse_denom
+                                >= u64::from(entry.total_blocks()) + 1
+                        {
+                            promoted_extents.insert(entry.extent, live);
+                            let mut ext_owners = Vec::with_capacity(entry.total_blocks() as usize);
+                            for run in &entry.runs {
+                                for i in 0..u64::from(run.blocks) {
+                                    ext_owners.push(Owner::new(0, run.chunk_start + i));
+                                }
+                            }
+                            promoted_owners.push((entry.extent, ext_owners.into_boxed_slice()));
+                        }
+                    }
+                };
                 if self.cut == self.tree.counts[0] && self.holes.is_empty() {
-                    // Common case: start from exact `self.journal_live` and subtract chunks
-                    // overwritten by `self.dirty` without scanning `journal_overlay` or
+                    // Common case: start from exact `self.journal.live` and subtract chunks
+                    // overwritten by `self.dirty` without scanning `self.journal.overlay` or
                     // allocating a `HashMap`.
                     let mut live_by_idx = [0u32; MAX_JOURNAL_ENTRIES];
-                    for (i, &l) in self.journal_live.iter().enumerate() {
+                    for (i, &l) in self.journal.live.iter().enumerate() {
                         live_by_idx[i] = l;
                     }
                     for &chunk in self.dirty.keys() {
-                        if let Some(&idx) = self.journal_owner.get(&chunk) {
+                        if let Some(&idx) = self.journal.owner.get(&chunk) {
                             live_by_idx[idx] -= 1;
                         }
                     }
-                    for (idx, entry) in self.journal.iter().enumerate() {
-                        if self.journal_owned.contains(&entry.extent)
-                            && !self.unverified_journal.contains(&entry.extent)
-                        {
-                            let live = live_by_idx[idx];
-                            if live > 0
-                                && (live as u64) * self.sparse_denom
-                                    >= u64::from(entry.total_blocks()) + 1
-                            {
-                                promoted_extents.insert(entry.extent, live);
-                                let mut ext_owners =
-                                    Vec::with_capacity(entry.total_blocks() as usize);
-                                for run in &entry.runs {
-                                    for i in 0..u64::from(run.blocks) {
-                                        ext_owners.push(Owner::new(0, run.chunk_start + i));
-                                    }
-                                }
-                                promoted_owners.push((entry.extent, ext_owners.into_boxed_slice()));
-                            }
-                        }
+                    for (idx, entry) in self.journal.entries.iter().enumerate() {
+                        promote(entry, live_by_idx[idx]);
                     }
                 } else {
                     let mut live_per_ext: HashMap<ExtentId, u32> =
-                        HashMap::with_capacity(self.journal.len());
-                    for (&index, &at) in self.journal_overlay.iter() {
+                        HashMap::with_capacity(self.journal.entries.len());
+                    for (&index, &at) in self.journal.overlay.iter() {
                         if index >= self.cut
                             || self.dirty.contains_key(&index)
                             || self.discarded(index)
@@ -2562,31 +2759,13 @@ impl Pages {
                             *live_per_ext.entry(at.extent).or_insert(0) += 1;
                         }
                     }
-                    for entry in &self.journal {
-                        if self.journal_owned.contains(&entry.extent)
-                            && !self.unverified_journal.contains(&entry.extent)
-                        {
-                            let live = live_per_ext.get(&entry.extent).copied().unwrap_or(0);
-                            if live > 0
-                                && (live as u64) * self.sparse_denom
-                                    >= u64::from(entry.total_blocks()) + 1
-                            {
-                                promoted_extents.insert(entry.extent, live);
-                                let mut ext_owners =
-                                    Vec::with_capacity(entry.total_blocks() as usize);
-                                for run in &entry.runs {
-                                    for i in 0..u64::from(run.blocks) {
-                                        ext_owners.push(Owner::new(0, run.chunk_start + i));
-                                    }
-                                }
-                                promoted_owners.push((entry.extent, ext_owners.into_boxed_slice()));
-                            }
-                        }
+                    for entry in &self.journal.entries {
+                        promote(entry, live_per_ext.get(&entry.extent).copied().unwrap_or(0));
                     }
                 }
             }
             let mut journal_reads: Vec<(ExtentId, u32, u64)> = Vec::new();
-            for (&index, &at) in self.journal_overlay.iter() {
+            for (&index, &at) in self.journal.overlay.iter() {
                 if index >= self.cut || self.dirty.contains_key(&index) || self.discarded(index) {
                     continue;
                 }
@@ -2613,49 +2792,24 @@ impl Pages {
             }
             if !journal_reads.is_empty() {
                 journal_reads.sort_unstable_by_key(|&(extent, block, _)| (extent, block));
-                let max_run = (TRANSFER_PIECE / block_size).max(1);
-                let mut runs: Vec<(ExtentId, u32, Vec<u64>)> = Vec::new();
-                for (extent, block, index) in journal_reads {
-                    match runs.last_mut() {
-                        Some((e, start, indices))
-                            if *e == extent
-                                && *start + indices.len() as u32 == block
-                                && indices.len() < max_run =>
-                        {
-                            indices.push(index);
-                        }
-                        _ => runs.push((extent, block, vec![index])),
-                    }
-                }
-                let mut fetches = futures::stream::iter(runs)
-                    .map(|(extent, start, indices)| async move {
-                        let bytes = read_bytes(
-                            device,
-                            extent,
-                            u64::from(start) * block_size as u64,
-                            indices.len() * block_size,
-                        )
-                        .await?;
-                        Ok::<_, Error>((indices, bytes))
-                    })
-                    .buffered(READS_IN_FLIGHT);
-                while let Some(fetched) = fetches.next().await {
-                    let (indices, bytes) = fetched?;
-                    for (i, index) in indices.into_iter().enumerate() {
-                        let chunk =
-                            bytes[i * block_size..(i + 1) * block_size].to_vec().into_boxed_slice();
-                        rewritten.insert(index, RewrittenEntry::Owned(chunk));
-                    }
-                }
+                read_rewrites(device, block_size, journal_reads, &mut rewritten).await?;
             }
         }
-        let journal_rewritten_chunks = rewritten.len() as u64;
+        Ok(JournalFold { promoted_extents, promoted_owners, promoted_chunks, rewritten })
+    }
 
+    async fn compact_sparse(
+        &mut self,
+        device: &dyn Device,
+        shape: &PlanShape,
+        promoted_chunks: &[(u64, Ref)],
+        rewritten: &mut BTreeMap<u64, RewrittenEntry>,
+    ) -> Result<BTreeSet<Place>, Error> {
+        let block_size = self.block_size();
         // The chunks to write: those written, those folded from the delta journal, and the live
         // ones of the extents left sparse, whose live nodes are written again too; and those
         // discarded, holes. The written ones borrowed, not copied: a commit's data is copied once,
         // into the plan (TASK-583).
-        let sparse_t0 = crate::Timer::start();
         let mut forced = BTreeSet::new();
         if !self.committed.sparse.is_empty() || !self.pending_sparse.is_empty() {
             let mut sparse_extents: Vec<(ExtentId, u32)> =
@@ -2707,60 +2861,29 @@ impl Pages {
                             sparse_reads.push((extent, block, index));
                         }
                     }
-                } else if in_new((level, index)) {
+                } else if shape.contains((level, index)) {
                     forced.insert((level, index));
                 }
             }
             if !sparse_reads.is_empty() {
-                // Coalesce contiguous live blocks within each sparse extent and read concurrently.
-                let max_run = (TRANSFER_PIECE / block_size).max(1);
-                let mut runs: Vec<(ExtentId, u32, Vec<u64>)> = Vec::new();
-                for (extent, block, index) in sparse_reads {
-                    match runs.last_mut() {
-                        Some((e, start, indices))
-                            if *e == extent
-                                && *start + indices.len() as u32 == block
-                                && indices.len() < max_run =>
-                        {
-                            indices.push(index);
-                        }
-                        _ => runs.push((extent, block, vec![index])),
-                    }
-                }
-                let mut fetches = futures::stream::iter(runs)
-                    .map(|(extent, start, indices)| async move {
-                        let bytes = read_bytes(
-                            device,
-                            extent,
-                            u64::from(start) * block_size as u64,
-                            indices.len() * block_size,
-                        )
-                        .await?;
-                        Ok::<_, Error>((indices, bytes))
-                    })
-                    .buffered(READS_IN_FLIGHT);
-                while let Some(fetched) = fetches.next().await {
-                    let (indices, bytes) = fetched?;
-                    for (i, index) in indices.into_iter().enumerate() {
-                        let chunk =
-                            bytes[i * block_size..(i + 1) * block_size].to_vec().into_boxed_slice();
-                        rewritten.insert(index, RewrittenEntry::Owned(chunk));
-                    }
-                }
+                read_rewrites(device, block_size, sparse_reads, rewritten).await?;
             }
         }
-        let sparse_chunks = (rewritten.len() as u64).saturating_sub(journal_rewritten_chunks);
-        let plan_sparse_ns = sparse_t0.elapsed_ns();
-        let mut scratch = std::mem::take(&mut self.scratch);
+        Ok(forced)
+    }
+
+    fn written_chunks(
+        &self,
+        scratch: &mut PlanScratch,
+        rewritten: BTreeMap<u64, RewrittenEntry>,
+    ) -> Vec<Box<[u8]>> {
         scratch.written.clear();
         scratch.written.reserve(self.dirty.len() + rewritten.len());
         for (&index, &off) in &self.dirty {
             scratch.written.push((index, ChunkSource::Dirty(off)));
         }
         let mut rewritten_chunks: Vec<Box<[u8]>> = Vec::new();
-        let mut needs_sort = false;
         if !rewritten.is_empty() {
-            needs_sort = true;
             for (index, entry) in rewritten {
                 let src = match entry {
                     RewrittenEntry::JournalCache => ChunkSource::JournalCache,
@@ -2773,10 +2896,22 @@ impl Pages {
                 };
                 scratch.written.push((index, src));
             }
-        }
-        if needs_sort {
             scratch.written.sort_unstable_by_key(|&(index, _)| index);
         }
+        rewritten_chunks
+    }
+
+    async fn collect_changes(
+        &mut self,
+        device: &dyn Device,
+        shape: &PlanShape,
+        scratch: &mut PlanScratch,
+        promoted_chunks: &[(u64, Ref)],
+        forced: BTreeSet<Place>,
+    ) -> Result<(), Error> {
+        let fanout = self.tree.fanout;
+        let (n, old_n) = (shape.counts[0], shape.old_counts[0]);
+        let (height, old_height) = (shape.height, shape.old_height);
 
         // The nodes to write: above each chunk written, above each punched hole range in O(tree
         // nodes) without expanding holes per page (board 2564 / TASK-584 AC2), along the end's
@@ -2785,13 +2920,12 @@ impl Pages {
         // indices so large discards never materialize duplicate ancestor paths (review 299).
         scratch.rebuilt.clear();
         scratch.level_cur.clear();
-        for &(index, _) in &scratch.written {
-            let parent = index / fanout;
-            if scratch.level_cur.last().copied() != Some(parent) {
-                scratch.level_cur.push(parent);
-            }
-        }
-        for &(index, _) in &promoted_chunks {
+        for index in scratch
+            .written
+            .iter()
+            .map(|&(index, _)| index)
+            .chain(promoted_chunks.iter().map(|&(index, _)| index))
+        {
             let parent = index / fanout;
             if scratch.level_cur.last().copied() != Some(parent) {
                 scratch.level_cur.push(parent);
@@ -2799,9 +2933,7 @@ impl Pages {
         }
         for range in &self.holes {
             debug_assert!(!range.is_empty() && range.end <= self.cut);
-            let first_leaf = range.start / fanout;
-            let last_leaf = (range.end - 1) / fanout;
-            scratch.level_cur.extend(first_leaf..=last_leaf);
+            scratch.level_cur.extend(self.tree.leaves(range));
         }
         if n > 0 && (n != old_n || height != old_height || self.cut < old_n) {
             scratch.level_cur.push((n - 1) / fanout);
@@ -2810,7 +2942,7 @@ impl Pages {
         if self.cut < old_n {
             self.tree
                 .visit(device, self.cut..u64::MAX, |place @ (level, index), _| {
-                    if !in_new(place) || level == 0 {
+                    if !shape.contains(place) || level == 0 {
                         scratch.left.push(place);
                     }
                     if level == 0 && index < n {
@@ -2857,14 +2989,22 @@ impl Pages {
         }
         scratch.parents.extend(scratch.rebuilt.iter().copied());
         self.tree.load(device, scratch.parents.iter().copied()).await?;
+        Ok(())
+    }
+
+    async fn scan_liveness(
+        &mut self,
+        device: &dyn Device,
+        shape: &PlanShape,
+        scratch: &mut PlanScratch,
+    ) -> Result<(), Error> {
+        let (block_size, fanout) = (self.block_size(), self.tree.fanout);
 
         // The extents it leaves blocks of, and how many of their blocks live on after it: when an
         // extent's exact live count is tracked in `self.live_counts`, subtract the blocks released
         // in O(1); otherwise fall back to scanning its owners in the tree once and cache the result
         // on `apply`. Coalesce per-extent directly in `touched_map` so large hole punches stay
         // O(distinct extents) rather than O(punched chunks).
-        let old_has =
-            |(level, index): Place| level <= old_height && index < old_counts[level as usize];
         scratch.touched_map.clear();
         for &place in &scratch.left {
             if let Some(at) = self.tree.at(place) {
@@ -2876,10 +3016,8 @@ impl Pages {
             }
         }
         for range in &self.holes {
-            let first_leaf = range.start / fanout;
-            let last_leaf = (range.end - 1) / fanout;
-            for leaf in first_leaf..=last_leaf {
-                if !old_has((1, leaf)) {
+            for leaf in self.tree.leaves(range) {
+                if !shape.contained((1, leaf)) {
                     continue;
                 }
                 let Some((_, node)) = self.tree.nodes.get(&(1, leaf)) else {
@@ -2933,33 +3071,16 @@ impl Pages {
             // extent's owners simultaneously (board 2564, review 498 #3124, review 499 #3128).
             const OWNER_READ_BLOCKS: u64 = 4096;
             const OWNER_STREAM_BLOCKS: usize = 2048;
-            const SURVIVOR_LOOKUP_BATCH: usize = 512;
-            let rebuilt_set: BTreeSet<Place> = scratch.rebuilt.iter().copied().collect();
-            let mut cursor = 0usize;
-            let mut survivors: Vec<(ExtentId, u32, Place)> =
-                Vec::with_capacity(SURVIVOR_LOOKUP_BATCH);
-            let mut places: Vec<Place> = Vec::with_capacity(SURVIVOR_LOOKUP_BATCH);
-            let flush_survivors = async |tree: &mut Tree,
-                                         survivors: &mut Vec<(ExtentId, u32, Place)>,
-                                         places: &mut Vec<Place>,
-                                         touched: &[(ExtentId, u32, u32)],
-                                         live_rem: &mut [u32]|
-                   -> Result<(), Error> {
-                if places.is_empty() {
-                    return Ok(());
-                }
-                let found = tree.lookup_keeping(device, places, &rebuilt_set).await?;
-                for ((extent, block, _), at) in survivors.iter().zip(found) {
-                    if at.is_some_and(|at| at.extent == *extent && at.block == *block)
-                        && let Ok(idx) = touched.binary_search_by_key(extent, |&(e, _, _)| e)
-                    {
-                        live_rem[idx] += 1;
-                    }
-                }
-                survivors.clear();
-                places.clear();
-                Ok(())
+            let mut scan = SurvivorScan {
+                left: &scratch.left,
+                holes: &self.holes,
+                touched: &scratch.touched,
+                live_rem: &mut scratch.live_rem,
+                rebuilt: scratch.rebuilt.iter().copied().collect(),
+                survivors: Vec::with_capacity(SURVIVOR_LOOKUP_BATCH),
+                places: Vec::with_capacity(SURVIVOR_LOOKUP_BATCH),
             };
+            let mut cursor = 0usize;
             while cursor < scratch.uncached.len() {
                 let (first_extent, first_blocks) = scratch.uncached[cursor];
                 if u64::from(first_blocks) > OWNER_READ_BLOCKS {
@@ -2975,22 +3096,9 @@ impl Pages {
                             let owners = &self.owners.get(&first_extent)[offset..end];
                             for (i, owner) in owners.iter().enumerate() {
                                 let block = (offset + i) as u32;
-                                let place = (owner.level(), owner.index());
-                                if scratch.left.binary_search(&place).is_err()
-                                    && !(place.0 == 0 && self.discarded(place.1))
-                                {
-                                    survivors.push((first_extent, block, place));
-                                    places.push(place);
-                                }
+                                scan.consider(first_extent, block, owner);
                             }
-                            flush_survivors(
-                                &mut self.tree,
-                                &mut survivors,
-                                &mut places,
-                                &scratch.touched,
-                                &mut scratch.live_rem,
-                            )
-                            .await?;
+                            scan.flush(device, &mut self.tree).await?;
                             offset = end;
                         }
                     } else {
@@ -3037,24 +3145,11 @@ impl Pages {
                                 slice = &slice[take..];
                                 if carry_len == format::OWNER_BYTES {
                                     let owner = Owner::from_le_bytes(carry);
-                                    let place = (owner.level(), owner.index());
-                                    if scratch.left.binary_search(&place).is_err()
-                                        && !(place.0 == 0 && self.discarded(place.1))
-                                    {
-                                        survivors.push((first_extent, block_idx, place));
-                                        places.push(place);
-                                    }
+                                    scan.consider(first_extent, block_idx, &owner);
                                     block_idx += 1;
                                     carry_len = 0;
-                                    if places.len() >= SURVIVOR_LOOKUP_BATCH {
-                                        flush_survivors(
-                                            &mut self.tree,
-                                            &mut survivors,
-                                            &mut places,
-                                            &scratch.touched,
-                                            &mut scratch.live_rem,
-                                        )
-                                        .await?;
+                                    if scan.full() {
+                                        scan.flush(device, &mut self.tree).await?;
                                     }
                                 }
                             }
@@ -3062,38 +3157,18 @@ impl Pages {
                                 let (head, rest) = slice.split_at(format::OWNER_BYTES);
                                 let raw: [u8; format::OWNER_BYTES] = head.try_into().unwrap();
                                 let owner = Owner::from_le_bytes(raw);
-                                let place = (owner.level(), owner.index());
-                                if scratch.left.binary_search(&place).is_err()
-                                    && !(place.0 == 0 && self.discarded(place.1))
-                                {
-                                    survivors.push((first_extent, block_idx, place));
-                                    places.push(place);
-                                }
+                                scan.consider(first_extent, block_idx, &owner);
                                 block_idx += 1;
                                 slice = rest;
-                                if places.len() >= SURVIVOR_LOOKUP_BATCH {
-                                    flush_survivors(
-                                        &mut self.tree,
-                                        &mut survivors,
-                                        &mut places,
-                                        &scratch.touched,
-                                        &mut scratch.live_rem,
-                                    )
-                                    .await?;
+                                if scan.full() {
+                                    scan.flush(device, &mut self.tree).await?;
                                 }
                             }
                             if block_idx < first_blocks && !slice.is_empty() {
                                 carry[..slice.len()].copy_from_slice(slice);
                                 carry_len = slice.len();
                             }
-                            flush_survivors(
-                                &mut self.tree,
-                                &mut survivors,
-                                &mut places,
-                                &scratch.touched,
-                                &mut scratch.live_rem,
-                            )
-                            .await?;
+                            scan.flush(device, &mut self.tree).await?;
                             byte_off += read_len;
                         }
                         ensure!(
@@ -3124,8 +3199,6 @@ impl Pages {
                 } else {
                     read_all_owners(device, missing, block_size).await?
                 };
-                survivors.clear();
-                places.clear();
                 for &(extent, _) in batch {
                     let owners_len = fetched
                         .get(&extent)
@@ -3139,35 +3212,15 @@ impl Pages {
                             .unwrap_or_else(|| self.owners.get(&extent));
                         for (i, owner) in owners[offset..end].iter().enumerate() {
                             let block = (offset + i) as u32;
-                            let place = (owner.level(), owner.index());
-                            if scratch.left.binary_search(&place).is_err()
-                                && !(place.0 == 0 && self.discarded(place.1))
-                            {
-                                survivors.push((extent, block, place));
-                                places.push(place);
-                            }
+                            scan.consider(extent, block, owner);
                         }
-                        if places.len() >= SURVIVOR_LOOKUP_BATCH {
-                            flush_survivors(
-                                &mut self.tree,
-                                &mut survivors,
-                                &mut places,
-                                &scratch.touched,
-                                &mut scratch.live_rem,
-                            )
-                            .await?;
+                        if scan.full() {
+                            scan.flush(device, &mut self.tree).await?;
                         }
                         offset = end;
                     }
                 }
-                flush_survivors(
-                    &mut self.tree,
-                    &mut survivors,
-                    &mut places,
-                    &scratch.touched,
-                    &mut scratch.live_rem,
-                )
-                .await?;
+                scan.flush(device, &mut self.tree).await?;
                 // Cache owners only for extents that still have live blocks so dead extents'
                 // trailers drop at the end of each batch instead of accumulating in `self.owners`.
                 let mut inserted = false;
@@ -3175,7 +3228,7 @@ impl Pages {
                     let still_live = scratch
                         .touched
                         .binary_search_by_key(&extent, |&(e, _, _)| e)
-                        .is_ok_and(|idx| scratch.live_rem[idx] > 0);
+                        .is_ok_and(|idx| scan.live_rem[idx] > 0);
                     if still_live {
                         self.owners.insert_untrimmed(extent, owners.into_boxed_slice());
                         inserted = true;
@@ -3186,6 +3239,15 @@ impl Pages {
                 }
             }
         }
+        Ok(())
+    }
+
+    async fn classify(
+        &self,
+        device: &dyn Device,
+        scratch: &PlanScratch,
+        promoted_extents: &HashMap<ExtentId, u32>,
+    ) -> Result<Classified, Error> {
         let mut dead = Vec::new();
         let mut sparse = Vec::new();
         let mut live_updates = Vec::with_capacity(scratch.touched.len());
@@ -3206,9 +3268,9 @@ impl Pages {
         // Every retired delta-journal extent is unreferenced once this checkpoint root commits —
         // verify decoded journal extents are strictly disjoint from the entire committed radix
         // tree before marking them dead (review 453 #2897, review 458 #2918).
-        if !self.journal.is_empty() {
+        if !self.journal.entries.is_empty() {
             self.verify_unverified_journal_disjoint(device).await?;
-            for entry in &self.journal {
+            for entry in &self.journal.entries {
                 if let Some(&live) = promoted_extents.get(&entry.extent) {
                     live_updates.push((entry.extent, live));
                     continue;
@@ -3239,6 +3301,19 @@ impl Pages {
                 dead.push(entry.extent);
             }
         }
+        Ok(Classified { dead, sparse, overflow_sparse, live_updates })
+    }
+
+    fn layout(
+        &mut self,
+        scratch: &mut PlanScratch,
+        mint: &mut impl FnMut() -> Result<ExtentId, Error>,
+        max_blocks: u32,
+        height: u32,
+        promoted_chunks: Vec<(u64, Ref)>,
+        rewritten_chunks: &[Box<[u8]>],
+    ) -> Result<Layout, Error> {
+        let (block_size, fanout) = (self.block_size(), self.tree.fanout);
 
         // Where each block goes: level-0 data chunks in their own extents, and level>=1 radix-tree
         // nodes in separate extents, each of at most `max_blocks` followed by its owners. Tree
@@ -3295,6 +3370,23 @@ impl Pages {
             changed_ranges.extend(self.holes.iter().cloned());
             changed_ranges = merged(changed_ranges);
         }
+        Ok(Layout { extents, data, owners, changed_ranges, max_blocks })
+    }
+
+    fn rebuild(
+        &mut self,
+        shape: &PlanShape,
+        scratch: &mut PlanScratch,
+        mint: &mut impl FnMut() -> Result<ExtentId, Error>,
+        layout: &mut Layout,
+        format_version: u32,
+    ) -> Result<Rebuilt, Error> {
+        let (block_size, fanout) = (self.block_size(), self.tree.fanout);
+        let (height, old_height) = (shape.height, shape.old_height);
+        let counts = &shape.counts;
+        let max_blocks = layout.max_blocks;
+        let Layout { data, owners, extents, .. } = layout;
+        let chunk_extents = extents.len();
 
         // Rebuild affected tree nodes bottom-up in a single pass: copy each cached encoded 4 KiB
         // node into a pooled buffer and patch only changed slots in place via monotonic cursors,
@@ -3340,7 +3432,9 @@ impl Pages {
                 }
             }
             let mut node = match tree_nodes.get(&(level, index)) {
-                Some((_, existing)) if old_has((level, index)) => existing.clone_pooled(node_pool),
+                Some((_, existing)) if shape.contained((level, index)) => {
+                    existing.clone_pooled(node_pool)
+                }
                 _ => Node::empty(block_size, level, index, format_version, node_pool),
             };
             if child_count < fanout as usize {
@@ -3454,25 +3548,7 @@ impl Pages {
                 Err(_) => self.tree.at((height, 0)), // Not rebuilt: the tree's own top.
             },
         };
-        scratch.clear_and_trim();
-        self.scratch = scratch;
-
-        Ok(Plan {
-            data,
-            owners,
-            extents,
-            changed: changed_ranges,
-            nodes,
-            counts,
-            root: TreeRoot { size: self.size, height, top, sparse },
-            overflow_sparse,
-            dead,
-            live_updates,
-            promoted_owners,
-            plan_sparse_ns,
-            sparse_chunks,
-            format_version,
-        })
+        Ok(Rebuilt { nodes, top })
     }
 
     /// Makes `plan`, written and committed, the last commit: what it changed of what the
@@ -3549,15 +3625,10 @@ impl Pages {
         self.committed = root;
         self.pending_sparse = overflow_sparse;
         self.cut = n;
-        if !self.journal.is_empty() {
+        if !self.journal.entries.is_empty() {
             self.journal.clear();
-            self.journal_live.clear();
-            self.journal_blocks = 0;
-            self.journal_bytes = 4;
-            self.journal_owner.clear();
             self.journal_cache.clear();
             self.journal_owned.clear();
-            self.journal_overlay = Arc::new(BTreeMap::new());
             self.unverified_journal.clear();
         }
         let dirty = std::mem::take(&mut self.dirty);
@@ -3849,10 +3920,20 @@ impl LoadedNodes {
 }
 
 impl TreeSnapshot {
-    fn journal_covers(&self, chunks: &Range<u64>) -> bool {
-        !self.journal.is_empty()
-            && chunks.end.saturating_sub(chunks.start) <= self.journal.len() as u64
-            && (chunks.start..chunks.end).all(|c| self.journal.contains_key(&c))
+    fn into_loaded(self) -> LoadedNodes {
+        let preloaded = self.preloaded;
+        let nodes = self
+            .tree
+            .nodes
+            .into_iter()
+            .filter(|(place, _)| !preloaded.contains(place))
+            .map(|(place, (_, node))| (place, node))
+            .collect();
+        LoadedNodes { epoch: self.epoch, nodes }
+    }
+
+    fn empty_loaded(&self) -> LoadedNodes {
+        LoadedNodes { epoch: self.epoch, nodes: HashMap::new() }
     }
 
     pub(crate) async fn runs_checked(
@@ -3873,9 +3954,8 @@ impl TreeSnapshot {
     ) -> Result<Option<(Extents, LoadedNodes, usize)>, Error> {
         let committed = self.tree.counts[0];
         let known = chunks.start.min(committed)..chunks.end.min(committed);
-        let fanout = self.tree.fanout;
-        let blocks_read = if !known.is_empty() && !self.journal_covers(&known) {
-            let nodes = known.start / fanout..(known.end - 1) / fanout + 1;
+        let blocks_read = if !known.is_empty() && !journal_covers(&self.journal, &known) {
+            let nodes = self.tree.leaves(&known);
             let Some(read) = self
                 .tree
                 .load_checked_with(device, nodes.map(|index| (1, index)), no_fill, should_continue)
@@ -3888,15 +3968,7 @@ impl TreeSnapshot {
             0
         };
         let runs = runs_from_tree(&self.tree, &self.journal, chunks);
-        let preloaded = self.preloaded;
-        let nodes = self
-            .tree
-            .nodes
-            .into_iter()
-            .filter(|(place, _)| !preloaded.contains(place))
-            .map(|(place, (_, node))| (place, node))
-            .collect();
-        Ok(Some((runs, LoadedNodes { epoch: self.epoch, nodes }, blocks_read)))
+        Ok(Some((runs, self.into_loaded(), blocks_read)))
     }
 
     pub(crate) async fn runs_with<F, Fut>(
@@ -3910,23 +3982,14 @@ impl TreeSnapshot {
     {
         let committed = self.tree.counts[0];
         let known = chunks.start.min(committed)..chunks.end.min(committed);
-        let fanout = self.tree.fanout;
-        if !known.is_empty() && !self.journal_covers(&known) {
-            let nodes = known.start / fanout..(known.end - 1) / fanout + 1;
+        if !known.is_empty() && !journal_covers(&self.journal, &known) {
+            let nodes = self.tree.leaves(&known);
             if !self.tree.load_with(nodes.map(|index| (1, index)), read_node).await? {
                 return Ok(None);
             }
         }
         let runs = runs_from_tree(&self.tree, &self.journal, chunks);
-        let preloaded = self.preloaded;
-        let nodes = self
-            .tree
-            .nodes
-            .into_iter()
-            .filter(|(place, _)| !preloaded.contains(place))
-            .map(|(place, (_, node))| (place, node))
-            .collect();
-        Ok(Some((runs, LoadedNodes { epoch: self.epoch, nodes })))
+        Ok(Some((runs, self.into_loaded())))
     }
 
     /// Walks non-hole committed radix-tree nodes top-down, delegating each missing node block to
@@ -3945,24 +4008,20 @@ impl TreeSnapshot {
     {
         let h = self.tree.height();
         let Some(top_ref) = self.tree.top else {
-            return Ok((LoadedNodes { epoch: self.epoch, nodes: HashMap::new() }, 0));
+            return Ok((self.empty_loaded(), 0));
         };
         if max_leaves == 0 || h == 0 || !should_continue() {
-            return Ok((LoadedNodes { epoch: self.epoch, nodes: HashMap::new() }, 0));
+            return Ok((self.empty_loaded(), 0));
         }
-        let block_size = self.tree.block_size;
         let fanout = self.tree.fanout;
         let mut loaded_count = 0usize;
 
         let top_place = (h, 0);
         if !self.tree.nodes.contains_key(&top_place) {
-            let offset = u64::from(top_ref.block) * block_size as u64;
-            let Some(mut block) = read_node(top_ref.extent, offset, block_size).await? else {
-                return Ok((LoadedNodes { epoch: self.epoch, nodes: HashMap::new() }, 0));
+            let Some(node) = self.tree.level(h).warm(0, top_ref, &mut read_node).await? else {
+                return Ok((self.empty_loaded(), 0));
             };
-            let count = self.tree.counts[h as usize - 1].min(fanout) as usize;
-            let live = format::validate_node_block(&mut block, h, 0, count)?;
-            self.tree.nodes.insert(top_place, (0, Node { block, live }));
+            self.tree.nodes.insert(top_place, (0, node));
             loaded_count += 1;
         }
 
@@ -3972,14 +4031,13 @@ impl TreeSnapshot {
             if stopped || parent_indices.is_empty() {
                 break;
             }
-            let level_count = self.tree.counts[level as usize];
-            let child_count = self.tree.counts[level as usize - 1];
+            let geometry = self.tree.level(level);
             let mut next_refs: Vec<(u64, Ref)> = Vec::new();
             'parents: for &p_idx in &parent_indices {
                 let Some((_, parent_node)) = self.tree.nodes.get(&(level + 1, p_idx)) else {
                     continue;
                 };
-                let slots = (level_count - p_idx * fanout).min(fanout) as usize;
+                let slots = self.tree.level(level + 1).child_count(p_idx);
                 for slot in 0..slots {
                     if let Some(child_ref) = parent_node.get(slot) {
                         let c_idx = p_idx * fanout + slot as u64;
@@ -4001,27 +4059,16 @@ impl TreeSnapshot {
                     parent_indices.push(c_idx);
                     continue;
                 }
-                let offset = u64::from(child_ref.block) * block_size as u64;
-                let Some(mut block) = read_node(child_ref.extent, offset, block_size).await? else {
+                let Some(node) = geometry.warm(c_idx, child_ref, &mut read_node).await? else {
                     continue;
                 };
-                let count = (child_count - c_idx * fanout).min(fanout) as usize;
-                let live = format::validate_node_block(&mut block, level, c_idx, count)?;
-                self.tree.nodes.insert(place, (0, Node { block, live }));
+                self.tree.nodes.insert(place, (0, node));
                 loaded_count += 1;
                 parent_indices.push(c_idx);
             }
         }
 
-        let preloaded = self.preloaded;
-        let nodes = self
-            .tree
-            .nodes
-            .into_iter()
-            .filter(|(place, _)| !preloaded.contains(place))
-            .map(|(place, (_, node))| (place, node))
-            .collect();
-        Ok((LoadedNodes { epoch: self.epoch, nodes }, loaded_count))
+        Ok((self.into_loaded(), loaded_count))
     }
 
     /// Walks non-hole committed radix-tree nodes top-down from `device`, fetching each BFS level's
@@ -4035,22 +4082,18 @@ impl TreeSnapshot {
     ) -> Result<(LoadedNodes, usize), Error> {
         let h = self.tree.height();
         let Some(top_ref) = self.tree.top else {
-            return Ok((LoadedNodes { epoch: self.epoch, nodes: HashMap::new() }, 0));
+            return Ok((self.empty_loaded(), 0));
         };
         if max_leaves == 0 || h == 0 || !should_continue() {
-            return Ok((LoadedNodes { epoch: self.epoch, nodes: HashMap::new() }, 0));
+            return Ok((self.empty_loaded(), 0));
         }
-        let block_size = self.tree.block_size;
         let fanout = self.tree.fanout;
         let mut loaded_count = 0usize;
 
         let top_place = (h, 0);
         if !self.tree.nodes.contains_key(&top_place) {
-            let mut block = vec![0u8; block_size].into_boxed_slice();
-            read_block(device, top_ref.extent, top_ref.block, &mut block).await?;
-            let count = self.tree.counts[h as usize - 1].min(fanout) as usize;
-            let live = format::validate_node_block(&mut block, h, 0, count)?;
-            self.tree.nodes.insert(top_place, (0, Node { block, live }));
+            let node = self.tree.level(h).read(device, 0, top_ref, false).await?;
+            self.tree.nodes.insert(top_place, (0, node));
             loaded_count += 1;
         }
 
@@ -4059,15 +4102,14 @@ impl TreeSnapshot {
             if !should_continue() || parent_indices.is_empty() {
                 break;
             }
-            let level_count = self.tree.counts[level as usize];
-            let child_count = self.tree.counts[level as usize - 1];
+            let geometry = self.tree.level(level);
             let mut missing: Vec<(u64, Ref)> = Vec::new();
             let mut next_parents: Vec<u64> = Vec::new();
             'parents: for &p_idx in &parent_indices {
                 let Some((_, parent_node)) = self.tree.nodes.get(&(level + 1, p_idx)) else {
                     continue;
                 };
-                let slots = (level_count - p_idx * fanout).min(fanout) as usize;
+                let slots = self.tree.level(level + 1).child_count(p_idx);
                 for slot in 0..slots {
                     if let Some(child_ref) = parent_node.get(slot) {
                         let c_idx = p_idx * fanout + slot as u64;
@@ -4086,11 +4128,10 @@ impl TreeSnapshot {
             if !missing.is_empty() {
                 let mut stream = futures::stream::iter(missing)
                     .map(|(c_idx, child_ref)| async move {
-                        let mut block = vec![0u8; block_size].into_boxed_slice();
-                        read_block(device, child_ref.extent, child_ref.block, &mut block).await?;
-                        let count = (child_count - c_idx * fanout).min(fanout) as usize;
-                        let live = format::validate_node_block(&mut block, level, c_idx, count)?;
-                        Ok::<_, Error>((c_idx, Node { block, live }))
+                        Ok::<_, Error>((
+                            c_idx,
+                            geometry.read(device, c_idx, child_ref, false).await?,
+                        ))
                     })
                     .buffered(READS_IN_FLIGHT);
                 while let Some(res) = stream.next().await {
@@ -4106,15 +4147,7 @@ impl TreeSnapshot {
             parent_indices = next_parents;
         }
 
-        let preloaded = self.preloaded;
-        let nodes = self
-            .tree
-            .nodes
-            .into_iter()
-            .filter(|(place, _)| !preloaded.contains(place))
-            .map(|(place, (_, node))| (place, node))
-            .collect();
-        Ok((LoadedNodes { epoch: self.epoch, nodes }, loaded_count))
+        Ok((self.into_loaded(), loaded_count))
     }
 
     /// Resolves logical block ranges (`chunk_ranges`, in boot order) to their current backing
@@ -4133,19 +4166,17 @@ impl TreeSnapshot {
         let fanout = self.tree.fanout;
 
         if committed == 0 || chunk_ranges.is_empty() || !should_continue() {
-            return Ok((Vec::new(), LoadedNodes { epoch: self.epoch, nodes: HashMap::new() }));
+            return Ok((Vec::new(), self.empty_loaded()));
         }
 
         // Collect the distinct leaf nodes needed for the requested ranges (bounded by `max_leaves`).
         let mut needed_leaves = BTreeSet::new();
         for range in chunk_ranges {
             let known = range.start.min(committed)..range.end.min(committed);
-            if known.is_empty() || self.journal_covers(&known) {
+            if known.is_empty() || journal_covers(&self.journal, &known) {
                 continue;
             }
-            let first_leaf = known.start / fanout;
-            let last_leaf = (known.end - 1) / fanout;
-            for leaf in first_leaf..=last_leaf {
+            for leaf in self.tree.leaves(&known) {
                 if needed_leaves.len() >= max_leaves {
                     break;
                 }
@@ -4163,11 +4194,8 @@ impl TreeSnapshot {
         {
             let top_place = (h, 0);
             if !self.tree.nodes.contains_key(&top_place) {
-                let mut block = vec![0u8; self.tree.block_size].into_boxed_slice();
-                read_block(device, top_ref.extent, top_ref.block, &mut block).await?;
-                let count = self.tree.counts[h as usize - 1].min(fanout) as usize;
-                let live = format::validate_node_block(&mut block, h, 0, count)?;
-                self.tree.nodes.insert(top_place, (0, Node { block, live }));
+                let node = self.tree.level(h).read(device, 0, top_ref, false).await?;
+                self.tree.nodes.insert(top_place, (0, node));
             }
 
             // Build per-level target node sets from leaves up to level `h - 1`.
@@ -4185,7 +4213,7 @@ impl TreeSnapshot {
                 if !should_continue() {
                     break;
                 }
-                let child_count = self.tree.counts[level as usize - 1];
+                let geometry = self.tree.level(level);
                 let mut missing: Vec<(u64, Ref)> = Vec::new();
                 for &c_idx in &per_level[level as usize] {
                     let place = (level, c_idx);
@@ -4201,16 +4229,12 @@ impl TreeSnapshot {
                     }
                 }
                 if !missing.is_empty() {
-                    let bs = self.tree.block_size;
                     let mut stream = futures::stream::iter(missing)
                         .map(|(c_idx, child_ref)| async move {
-                            let mut block = vec![0u8; bs].into_boxed_slice();
-                            read_block(device, child_ref.extent, child_ref.block, &mut block)
-                                .await?;
-                            let count = (child_count - c_idx * fanout).min(fanout) as usize;
-                            let live =
-                                format::validate_node_block(&mut block, level, c_idx, count)?;
-                            Ok::<_, Error>((c_idx, Node { block, live }))
+                            Ok::<_, Error>((
+                                c_idx,
+                                geometry.read(device, c_idx, child_ref, false).await?,
+                            ))
                         })
                         .buffered(READS_IN_FLIGHT);
                     while let Some(res) = stream.next().await {
@@ -4257,15 +4281,7 @@ impl TreeSnapshot {
             }
         }
 
-        let preloaded = self.preloaded;
-        let nodes = self
-            .tree
-            .nodes
-            .into_iter()
-            .filter(|(place, _)| !preloaded.contains(place))
-            .map(|(place, (_, node))| (place, node))
-            .collect();
-        Ok((resolved, LoadedNodes { epoch: self.epoch, nodes }))
+        Ok((resolved, self.into_loaded()))
     }
 }
 

@@ -634,7 +634,7 @@ impl Extents {
     }
 
     /// cladefs: whether it shares its bucket's layer with `other`'s: one map, not two alike.
-    #[cfg(any(test, feature = "testing"))]
+    #[cfg(feature = "testing")]
     pub fn shares_bucket_with(&self, other: &Self) -> bool {
         self.bucket.ptr_eq(&other.bucket)
     }

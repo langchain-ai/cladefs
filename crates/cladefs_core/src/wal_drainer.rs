@@ -32,7 +32,6 @@ struct State {
 }
 
 struct ActiveAttempt {
-    generation: u64,
     cancelled: Mutex<AttemptCancel>,
     cancel_event: Event,
     done_event: Event,
@@ -46,13 +45,7 @@ struct AttemptCancel {
 /// Per-daemon coordinator for background POSIX WAL recovery draining (board 17273).
 #[derive(Clone, Default)]
 pub struct WalDrainerCoord {
-    inner: Arc<CoordInner>,
-}
-
-#[derive(Default)]
-struct CoordInner {
-    next_gen: Mutex<u64>,
-    state: Mutex<State>,
+    state: Arc<Mutex<State>>,
 }
 
 impl WalDrainerCoord {
@@ -66,23 +59,17 @@ impl WalDrainerCoord {
     /// Returns `None` if `cancel_all` has already been called (daemon draining) or another
     /// drainer attempt is already active for `cell`.
     pub fn begin(&self, cell: CellId) -> Option<DrainGuard> {
-        let generation = {
-            let mut next = self.inner.next_gen.lock().unwrap();
-            *next = next.wrapping_add(1);
-            *next
-        };
-        let mut state = self.inner.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         if state.draining || state.active.contains_key(&cell) {
             return None;
         }
         let attempt = Arc::new(ActiveAttempt {
-            generation,
             cancelled: Mutex::new(AttemptCancel { cancelled: false, cut_short: None }),
             cancel_event: Event::new(),
             done_event: Event::new(),
         });
         state.active.insert(cell, Arc::clone(&attempt));
-        Some(DrainGuard { inner: Arc::clone(&self.inner), cell, attempt })
+        Some(DrainGuard { state: Arc::clone(&self.state), cell, attempt })
     }
 
     /// Cancels any active background drainer attempt for `cell`, invokes its `cut_short` callback
@@ -92,7 +79,7 @@ impl WalDrainerCoord {
     pub async fn yield_for_foreground(&self, cell: CellId) {
         loop {
             let Some(attempt) = ({
-                let state = self.inner.state.lock().unwrap();
+                let state = self.state.lock().unwrap();
                 state.active.get(&cell).cloned()
             }) else {
                 return;
@@ -101,7 +88,7 @@ impl WalDrainerCoord {
             // Re-check map membership AFTER registering `done_listener` so we cannot miss a
             // concurrent `DrainGuard::drop` notification.
             let still_same = {
-                let state = self.inner.state.lock().unwrap();
+                let state = self.state.lock().unwrap();
                 state.active.get(&cell).is_some_and(|cur| Arc::ptr_eq(cur, &attempt))
             };
             if !still_same {
@@ -124,7 +111,7 @@ impl WalDrainerCoord {
     /// and preventing any new attempts from starting.
     pub fn cancel_all(&self) {
         let attempts: Vec<Arc<ActiveAttempt>> = {
-            let mut state = self.inner.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap();
             state.draining = true;
             state.active.values().cloned().collect()
         };
@@ -143,7 +130,7 @@ impl WalDrainerCoord {
 
     /// Returns whether `cell` currently has an active background drainer attempt.
     pub fn is_active(&self, cell: CellId) -> bool {
-        self.inner.state.lock().unwrap().active.contains_key(&cell)
+        self.state.lock().unwrap().active.contains_key(&cell)
     }
 }
 
@@ -152,7 +139,7 @@ impl WalDrainerCoord {
 /// Dropping this guard removes the attempt from [`WalDrainerCoord`] and wakes every foreground
 /// opener awaiting [`WalDrainerCoord::yield_for_foreground`].
 pub struct DrainGuard {
-    inner: Arc<CoordInner>,
+    state: Arc<Mutex<State>>,
     cell: CellId,
     attempt: Arc<ActiveAttempt>,
 }
@@ -199,12 +186,8 @@ impl DrainGuard {
 impl Drop for DrainGuard {
     fn drop(&mut self) {
         {
-            let mut state = self.inner.state.lock().unwrap();
-            if state
-                .active
-                .get(&self.cell)
-                .is_some_and(|cur| cur.generation == self.attempt.generation)
-            {
+            let mut state = self.state.lock().unwrap();
+            if state.active.get(&self.cell).is_some_and(|cur| Arc::ptr_eq(cur, &self.attempt)) {
                 state.active.remove(&self.cell);
             }
         }

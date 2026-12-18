@@ -203,13 +203,35 @@ impl Run<'_> {
         result.map(drop)
     }
 
-    /// cladefs: a burst, [`BURST`] new extents, then the commit that spans the segments they
-    /// filled.
-    async fn burst(&mut self, rng: &mut StdRng) -> anyhow::Result<()> {
+    /// Write a burst, leaving its extents open until the next commit.
+    async fn write_burst(&mut self, rng: &mut StdRng) -> anyhow::Result<()> {
         for _ in 0..BURST {
             self.write_new(random_blocks(rng, BURST_BLOCKS)).await?;
         }
+        Ok(())
+    }
+
+    async fn burst(&mut self, rng: &mut StdRng) -> anyhow::Result<()> {
+        self.write_burst(rng).await?;
         self.commit(rng).await
+    }
+
+    async fn scheduled_burst(&mut self, rng: &mut StdRng) -> anyhow::Result<(u64, BTreeSet<u64>)> {
+        let first = self.open.len();
+        self.write_burst(rng).await?;
+        // Checkpoint cadence counts local WAL segments. Once we commit, the uploader can
+        // replace several of these runs with locations in a single bucket object before
+        // we even return from commit (board 17474). Each fresh extent is one small write.
+        let mut segments = BTreeSet::new();
+        for &extent in &self.open[first..] {
+            let place = self.cell.place(extent)?;
+            let Some(local_cell::Place::Run { number, .. }) = place else {
+                panic!("expected a local run for burst extent {extent:?}, got {place:?}");
+            };
+            segments.insert(number);
+        }
+        self.commit(rng).await?;
+        Ok((self.cell.last_commit()?, segments))
     }
 }
 
@@ -229,14 +251,11 @@ pub async fn workload(
 }
 
 /// cladefs: what a workload waits for at chosen steps: at each step in `.0`, a burst whose commit
-/// spans segments, then `.1` of that commit's epoch and the inclusive local segment range the
+/// spans segments, then `.1` of that commit's epoch and the distinct local segments the
 /// burst's extents landed in, which waits for it uploaded and acknowledged.
 pub type Uploading<'a> = (
     &'a [usize],
-    &'a dyn Fn(
-        u64,
-        std::ops::RangeInclusive<u64>,
-    ) -> futures::future::BoxFuture<'static, anyhow::Result<()>>,
+    &'a dyn Fn(u64, BTreeSet<u64>) -> futures::future::BoxFuture<'static, anyhow::Result<()>>,
 );
 
 /// cladefs: runs a random workload as [`workload`] does, but at the step `uploading` names, if the
@@ -292,37 +311,7 @@ async fn run(
             continue;
         }
         if let Some((_, wait)) = uploading.filter(|(steps, _)| steps.contains(&step)) {
-            let seq_before = run.next_sequence;
-            let burst = run.burst(rng).await;
-            let burst_info = burst.and_then(|()| {
-                let epoch = cell.last_commit()?;
-                let cell_id = cell.description().cell.id;
-                let mut bounds: Option<(u64, u64)> = None;
-                for seq in seq_before..run.next_sequence {
-                    let seg = match cell.place(ExtentId::new(cell_id, seq))? {
-                        Some(local_cell::Place::Run { number, .. }) => Some(number),
-                        Some(local_cell::Place::Bucket(loc)) => {
-                            match bucket_cell::layout::kind(&loc.key) {
-                                bucket_cell::layout::Kind::Segment { segment, .. }
-                                | bucket_cell::layout::Kind::Extent { segment, .. } => {
-                                    Some(segment)
-                                }
-                                _ => None,
-                            }
-                        }
-                        _ => None,
-                    };
-                    if let Some(seg) = seg {
-                        bounds = Some(match bounds {
-                            Some((lo, hi)) => (lo.min(seg), hi.max(seg)),
-                            None => (seg, seg),
-                        });
-                    }
-                }
-                let (lo, hi) = bounds.expect("burst extents sealed into segments");
-                Ok((epoch, lo..=hi))
-            });
-            let waited = match burst_info {
+            let waited = match run.scheduled_burst(rng).await {
                 Ok((epoch, segments)) => wait(epoch, segments).await,
                 Err(err) => Err(err),
             };

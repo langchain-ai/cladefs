@@ -23,6 +23,7 @@ import unittest
 from pathlib import Path
 
 from script import SCRIPTS
+from pylib.git_repo_case import GitRepoCase
 
 STAMP = SCRIPTS.parent / "crates" / "cladefs_core" / "build" / "stamp.rs"
 FILES = {
@@ -43,7 +44,7 @@ STEERING = ["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS", "CA
             "CLADEFS_BUILD_COMMIT", "CARGO_BUILD_TARGET"]
 
 
-class Stamp(unittest.TestCase):
+class Stamp(GitRepoCase):
     def setUp(self):
         self.directory = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.directory)
@@ -69,10 +70,6 @@ class Stamp(unittest.TestCase):
             if ".git" not in path.relative_to(self.repo).parts:
                 os.utime(path, (past, past))
         self.git("update-index", "--refresh", "-q")
-
-    def git(self, *args):
-        return subprocess.run(["git", "-C", str(self.repo), *args], check=True,
-                              capture_output=True, text=True).stdout.strip()
 
     def cargo(self, *args, env=None):
         return subprocess.run(["cargo", *args], cwd=self.repo, env={**self.env, **(env or {})},

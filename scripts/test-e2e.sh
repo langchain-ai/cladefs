@@ -114,7 +114,27 @@ fi
 # Mac a case-sensitive volume (scripts/lib/e2e-macos.sh).
 os=$(uname -s)
 case "$os/$(uname -m)" in
-    Linux/*) results_in=${TMPDIR:-/tmp} guest_arch=$(uname -m) ;;
+    Linux/*)
+        # A build host need not boot guests. For a run, check the same read/write
+        # access Firecracker needs before building even the guest kernel.
+        if [[ -z $build_only ]]; then
+            python3 - <<'PY'
+import fcntl
+import sys
+
+try:
+    with open("/dev/kvm", "r+b", buffering=0) as kvm:
+        version = fcntl.ioctl(kvm, 0xAE00)  # KVM_GET_API_VERSION (linux/kvm.h)
+        if version != 12:
+            raise OSError(f"expected KVM API 12, got {version}")
+except OSError as error:
+    print(f"Linux guest tests require KVM. Use a host with read/write access to /dev/kvm ({error}).",
+          file=sys.stderr)
+    sys.exit(2)
+PY
+        fi
+        results_in=${TMPDIR:-/tmp} guest_arch=$(uname -m)
+        ;;
     Darwin/arm64)
         source "$(dirname "${BASH_SOURCE[0]}")/lib/containers.sh"
         source "$(dirname "${BASH_SOURCE[0]}")/lib/e2e-macos.sh"

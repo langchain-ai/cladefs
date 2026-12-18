@@ -9,21 +9,13 @@ use vm_superio::Trigger;
 use vm_superio::serial::NoEvents;
 
 /// Where the UART's interrupt goes.
-pub(crate) enum IrqLine {
-    /// Nowhere: the bare platform has no interrupt controller.
-    None,
-    /// An SPI of the VM's GIC, raised as an edge.
-    Spi(std::sync::Arc<crate::backend::hvf::Shared>, u32),
-}
+pub(crate) struct IrqLine(pub(crate) std::sync::Arc<crate::backend::hvf::Shared>, pub(crate) u32);
 
 impl Trigger for IrqLine {
     type E = std::io::Error;
 
     fn trigger(&self) -> std::io::Result<()> {
-        match self {
-            IrqLine::None => Ok(()),
-            IrqLine::Spi(vm, intid) => crate::backend::hvf::raise_spi(vm, *intid),
-        }
+        crate::backend::hvf::raise_spi(&self.0, self.1)
     }
 }
 
@@ -50,14 +42,6 @@ impl Output {
     pub(crate) fn recent(&self) -> &[u8] {
         let skip = self.collected.len().saturating_sub(self.limit);
         &self.collected[skip..]
-    }
-
-    /// Takes the most recent output, leaving nothing.
-    pub(crate) fn take(&mut self) -> Vec<u8> {
-        let mut out = std::mem::take(&mut self.collected);
-        let skip = out.len().saturating_sub(self.limit);
-        out.drain(..skip);
-        out
     }
 
     pub(crate) fn len(&self) -> usize {

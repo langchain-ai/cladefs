@@ -25,7 +25,7 @@
 //! Firecracker snapshot's memory file is: the guest's RAM regions one after
 //! the other from its start, pages of zeroes left as holes. Or its caller
 //! keeps it ([`SnapshotRam::Kept`]), as a memory cell's version: the file
-//! holds none, and a restore is given it (`Machine::restore_onto`).
+//! holds none, and a restore is given it (`Machine::restore_with`).
 //!
 //! Version 3 added the devices and the caller's data to what the machine is,
 //! the RAM file of its own, and Hypervisor.framework's state. Version 4 left
@@ -993,7 +993,7 @@ fn as_words(bytes: &[u8]) -> (&[u8], &[u64], &[u8]) {
 }
 
 /// A snapshot file, opened and checked; restore machines from it with
-/// [`Machine::restore`](crate::Machine::restore), as many as wanted, from
+/// [`Machine::restore_with`](crate::Machine::restore_with), as many as wanted, from
 /// any thread. Opening reads and checks its state once; each restore maps
 /// its RAM.
 pub struct Snapshot {
@@ -1055,7 +1055,7 @@ impl Snapshot {
 
     /// Opens the snapshot at `path` without its RAM, which its caller keeps ([`SnapshotRam::Kept`])
     /// or has from its RAM file another way, and checks it as [`open`](Self::open) does: machines
-    /// are restored from it onto RAM given them (`Machine::restore_onto`).
+    /// are restored from it onto RAM given them (`Machine::restore_with`).
     pub fn open_without_ram(path: impl AsRef<Path>) -> Result<Self> {
         Self::open_parts(path.as_ref(), RamPart::Without)
     }

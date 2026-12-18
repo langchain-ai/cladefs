@@ -39,7 +39,8 @@ case "$arch" in
         ;;
     *) echo "Unsupported architecture: $arch" >&2; exit 2 ;;
 esac
-make_args=(ARCH="$arch")
+# Use the same linker for Kconfig probes and the build, including cross builds.
+make_args=(LD=ld.lld ARCH="$arch")
 strip_bin=strip
 if [[ $guestarch != $(uname -m) ]]; then
     make_args+=(CROSS_COMPILE="$guestarch-linux-gnu-")
@@ -95,6 +96,7 @@ commit 0017-dax-flush-dirty-entries-before-layout-break-delete.patch
 commit 0018-dax-downgrade-pmd-entry-on-pte-cow-write-fault.patch
 commit 0019-dax-revert-cow-entry-on-fault-failure.patch
 commit 0020-dax-do-not-replace-existing-shared-entry-on-read-faults.patch
+commit 0021-mm-page-reporting-let-nr-page-orders-pause-reporting.patch
 rm -f "$index"
 kgit reset -q --hard "$series"
 rm -f "$out"/patches/*.patch

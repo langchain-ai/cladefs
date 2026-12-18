@@ -13,12 +13,12 @@
 //! unrefreshed past [`PIN_STALE`] (e.g. after a reader host crashes), the collector stops keeping
 //! `at` on its behalf and deletes the stale pin.
 
-#[cfg(any(feature = "full", feature = "wasm-client"))]
+#[cfg(feature = "full")]
 use crate::Error;
-#[cfg(any(feature = "full", feature = "wasm-client"))]
+#[cfg(feature = "full")]
 use crate::bucket::{self, Created, Refused, Updated, Version};
 use crate::bucket::{Bucket, Meta};
-#[cfg(any(feature = "full", feature = "wasm-client"))]
+#[cfg(feature = "full")]
 use crate::layout::{self, CellId, Reference};
 use std::time::Duration;
 
@@ -52,7 +52,7 @@ pub fn stale(bucket: &impl Bucket, meta: &Meta) -> bool {
 }
 
 /// An active expiring GC pin held by one read-only open of a cell at segment `at`.
-#[cfg(any(feature = "full", feature = "wasm-client"))]
+#[cfg(feature = "full")]
 #[derive(Clone, Debug)]
 pub struct ReaderPin {
     cell: CellId,
@@ -62,7 +62,7 @@ pub struct ReaderPin {
     version: Version,
 }
 
-#[cfg(any(feature = "full", feature = "wasm-client"))]
+#[cfg(feature = "full")]
 impl ReaderPin {
     /// Creates a disjoint expiring GC pin keeping `cell`'s state at `at` alive in `bucket`.
     ///

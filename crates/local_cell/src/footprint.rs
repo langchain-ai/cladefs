@@ -29,11 +29,11 @@
 //! it before; the last lets its names go but keeps its totals, so that a cell closed stays
 //! counted, and one changed while closed, by another process, is counted anew at its next
 //! opening. A cell of the host's has one footprint however many times it is opened, by its
-//! directory's device and inode ([`of_host`]); its removal ([`crate::remove_cell_dir`]) forgets
+//! directory's device and inode ([`of_host`]); its removal ([`crate::remove_cell_dir_on`]) forgets
 //! it. A directory in memory has one of its own.
 //!
 //! **Allotments.** A directory a tenant is granted is an [`Allotment`]: the footprints of the cells
-//! in it summed, with the tenant's limit, and every allotment's together ([`total`]) with every
+//! in it summed, with the tenant's limit, and every allotment's together ([`total_on`]) with every
 //! tenant's limit (TASK-539.5). A cell's footprint is its allotment's whose directory holds it,
 //! the nearest; one in no allotment's is no tenant's, counted on its disk alone. An allotment made
 //! counts the cells in its directory not counted yet, closed, by one listing of each.
@@ -1288,18 +1288,16 @@ pub enum DiskFull {
 }
 
 /// Whether `disk` has no room for what is pledged on it: its cells' bytes, reserves and pledges,
-/// non-evictable CAS bytes, and its part cache past a band of it, which the governor evicts at
-/// once, past its allowance.
+/// and its part cache past a band of it, which the governor evicts at once, past its allowance.
 fn disk_full(disk: &HostDisk, extra: u64) -> Option<DiskFull> {
     if !disk.accepts_writes() {
         return Some(DiskFull::Disk);
     }
-    // Order `Pledge::new`'s `cells.pledged` store before reading `cas_pinned` / `cache` so
-    // concurrent cell and CAS admissions cannot both observe stale counters (review 571 #3673).
+    // Order `Pledge::new`'s `cells.pledged` store before reading `cache` so concurrent cell and
+    // part-cache admissions cannot both observe stale counters.
     std::sync::atomic::fence(Ordering::SeqCst);
     let (allowance, cache) = (disk.effective_allowance(), disk.cache.get());
-    let committed =
-        disk.cells.charged().saturating_add(disk.cas_pinned.get()).saturating_add(disk.wal.get());
+    let committed = disk.cells.charged().saturating_add(disk.wal.get());
     if committed.saturating_add(cache) > allowance {
         disk.wake_governor();
     }
@@ -1380,33 +1378,14 @@ pub fn allotments_on(host: &crate::Host) -> Vec<Arc<Allotment>> {
     live
 }
 
-/// Every allotment made on the process's default host outside `madsim`.
-#[cfg(not(madsim))]
-pub fn allotments() -> Vec<Arc<Allotment>> {
-    allotments_on(crate::Host::process())
-}
-
 /// What every allotment's cells' files on `host` take together.
 pub fn total_on(host: &crate::Host) -> &Tally {
     &host.footprints.total.tally
 }
 
-/// What every allotment's cells' files on the process's default host take together outside
-/// `madsim`.
-#[cfg(not(madsim))]
-pub fn total() -> &'static Tally {
-    total_on(crate::Host::process())
-}
-
 /// Every tenant's limit on `host`, if set.
 pub fn total_limit_on(host: &crate::Host) -> Option<u64> {
     Some(host.footprints.total.limit.load(Ordering::Relaxed)).filter(|limit| *limit != NONE)
-}
-
-/// Every tenant's limit on the process's default host outside `madsim`.
-#[cfg(not(madsim))]
-pub fn total_limit() -> Option<u64> {
-    total_limit_on(crate::Host::process())
 }
 
 /// Limits every allotment on `host` together to `bytes`, or lifts the limit, without.

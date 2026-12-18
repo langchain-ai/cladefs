@@ -7,7 +7,7 @@ load("//tools/bazel:rust.bzl", "cladefs_rust_binary", "cladefs_rust_fuzz_test", 
 
 package(default_visibility = ["//visibility:public"])
 
-exports_files(["Cargo.toml"])
+exports_files(["Cargo.toml", "src/reflink_stress.rs"])
 
 filegroup(
     name = "crate_files",

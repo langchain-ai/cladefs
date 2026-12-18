@@ -8,6 +8,26 @@
 # runner's unless the tests name others (CLADEFS_APT_MIRRORS, CLADEFS_APT_SOURCES).
 set -euo pipefail
 
+# Firecracker's userfaultfd-sys runs bindgen, which loads the C API at runtime.
+# Hotbed's Ubuntu 24.04 preset ships this clang-sys search path with libclang1-18.
+# Keep the dev package for other consumers and for any unverified installation.
+bindgen_ready() {
+    [[ ${HOTBED_CI:-} == true && ${CLADEFS_LIBCLANG_FOR_BINDGEN:-} == true ]] || return 1
+    clang -fsyntax-only -x c -include linux/userfaultfd.h /dev/null || return 1
+    python3 -c 'import ctypes
+lib = ctypes.CDLL("/usr/lib/llvm-18/lib/libclang.so.1")
+lib.clang_createIndex
+lib.clang_parseTranslationUnit2'
+}
+
+# The guest rules use spatch without OCaml scripts. On Noble, following
+# recommendations pulls in the OCaml compiler and development libraries.
+# Decide before filtering installed packages so mixed requests keep apt's defaults.
+install_args=(-y)
+if [[ $# == 1 && $1 == coccinelle ]]; then
+    install_args+=(--no-install-recommends)
+fi
+
 # Skip mirror probing and `apt-get update` when every requested package is already installed
 # (common on warm Hotbed CI images). Test harnesses overriding CLADEFS_APT_MIRRORS/SOURCES
 # can opt in with CLADEFS_APT_CHECK_INSTALLED=1.
@@ -16,11 +36,15 @@ if { [[ -z ${CLADEFS_APT_MIRRORS:-} && -z ${CLADEFS_APT_SOURCES:-} ]] || [[ ${CL
     missing=()
     for pkg in "$@"; do
         if ! dpkg-query -W -f='${Status}' "$pkg" 2> /dev/null | grep -q 'install ok installed'; then
+            if [[ $pkg == libclang-dev ]] && bindgen_ready; then
+                echo "Using the installed libclang runtime for bindgen"
+                continue
+            fi
             missing+=("$pkg")
         fi
     done
     if [[ ${#missing[@]} -eq 0 ]]; then
-        echo "All requested packages are already installed: $*"
+        echo "All required tools are already installed"
         exit 0
     fi
     set -- "${missing[@]}"
@@ -89,4 +113,4 @@ fi
 ubuntu=(-o "Dir::Etc::SourceList=$sources" -o Dir::Etc::SourceParts=- -o APT::Get::List-Cleanup=0)
 # An index no mirror serves fails the update, not an install from indices stale or absent after it.
 sudo apt-get "${ubuntu[@]}" update -o APT::Update::Error-Mode=any
-sudo apt-get "${ubuntu[@]}" install -y "$@"
+sudo apt-get "${ubuntu[@]}" install "${install_args[@]}" "$@"

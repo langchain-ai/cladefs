@@ -40,3 +40,6 @@ base32_id.workspace = true
 bucket_cell.workspace = true
 cladefs = { path = "../cladefs" }
 libc.workspace = true
+
+[target.'cfg(madsim)'.dependencies]
+corosensei = "0.3.4"

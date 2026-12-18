@@ -282,6 +282,11 @@ pub async fn start(config: Config) -> io::Result<Server> {
             (CladefsBackend::Embedded(daemon.clone()), Some(daemon), None)
         }
         CladefsMode::External(cladefs_socket) => {
+            // Its VMs' vsock relays and sockets take descriptors, as many as they may
+            // (`vmm::vsock_bridge::MOST_RELAYED` a VM): the most there may be, as an embedded
+            // daemon's boot raises them to (board 17535).
+            libcladefs::raise_open_files_limit()
+                .map_err(|e| io::Error::other(format!("raising the limit of open files: {e}")))?;
             let (ext, watch) =
                 libcladefs::ExternalDaemon::connect(&cladefs_socket, EXTERNAL_CONNECT_TIMEOUT)
                     .await
@@ -309,7 +314,7 @@ pub async fn start(config: Config) -> io::Result<Server> {
     let service = Service::new(machines.clone());
     let (routes, external_health) = match &embedded_daemon {
         Some(daemon) => {
-            // Embedded mode: cladefs's daemon's control API (Cladefsd, Cas, and its health
+            // Embedded mode: cladefs's daemon's control API (Cladefsd and its health
             // service) alongside machined's own on each endpoint.
             let routes = daemon
                 .control_service()
@@ -966,6 +971,18 @@ mod external_tests {
         // Verify StatCell logical_capacity and ExternalDaemon::cell_capacity.
         let cap = ext_client.cell_capacity(rw_cell).await.unwrap();
         assert_eq!(cap, 8 << 20);
+        let invalid = libcladefs::CellId { id: 0, ..rw_cell };
+        let failure = CladefsBackend::External(ext_client.clone())
+            .cell_capacity(invalid, "root")
+            .await
+            .unwrap_err();
+        assert_eq!(failure.code(), tonic::Code::InvalidArgument);
+        assert_eq!(
+            failure.message(),
+            format!(
+                "inspecting root cell {invalid} (external StatCell InvalidArgument): Errno(EINVAL)"
+            )
+        );
 
         // Drain coordination: open one more per-VM socket, start draining external cladefsd, and
         // verify machined observes daemon_lost, flips Health to NOT_SERVING, shuts down cleanly,
@@ -982,6 +999,10 @@ mod external_tests {
             .await
             .unwrap();
 
+        // Drain waits for embedded cells before closing control connections. Hold an
+        // otherwise unused cell so teardown cannot overtake Health/Watch delivery.
+        // The per-VM listener alone is stopped by drain and offers no such barrier.
+        let held_cell = ext_daemon.open_embedded(denied_cell).await.unwrap();
         let draining_daemon = Arc::clone(&ext_daemon);
         let drain_task = tokio::spawn(async move {
             let d = Arc::clone(&draining_daemon);
@@ -991,7 +1012,8 @@ mod external_tests {
         let reason = tokio::time::timeout(Duration::from_secs(5), server.daemon_lost())
             .await
             .expect("machined must detect external cladefsd drain via Health/Watch");
-        assert!(reason.contains("NotServing") || reason.contains("closed"), "reason: {reason}");
+        assert_eq!(reason, "external cladefsd health changed to NotServing");
+        drop(held_cell);
 
         // machined's health flips to NOT_SERVING immediately.
         let resp = mhealth

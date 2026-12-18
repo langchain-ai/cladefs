@@ -234,4 +234,152 @@ mod tests {
             Metadata::decode,
         );
     }
+
+    mod proptests {
+        use super::*;
+        use proptest::prelude::*;
+
+        const KNOWN_KEYS: [&str; 4] = ["format", "storage", "fxfs", "storage_versions"];
+
+        fn edge_u32_nonzero() -> impl Strategy<Value = u32> {
+            prop_oneof![
+                1 => Just(1u32),
+                1 => Just(OLDEST_STORAGE),
+                1 => Just(CURRENT_STORAGE),
+                1 => Just(CURRENT_REMOVED_FXFS),
+                1 => Just(u32::MAX - 1),
+                1 => Just(u32::MAX),
+                4 => 1u32..=u32::MAX,
+            ]
+        }
+
+        fn json_string() -> impl Strategy<Value = String> {
+            prop_oneof![
+                1 => Just(String::new()),
+                2 => prop_oneof![
+                    Just("quote\"and\\slash".to_owned()),
+                    Just("line\nbreak\r\ttab".to_owned()),
+                    Just("ctrl\u{0000}\u{001f}".to_owned()),
+                    Just("unicode-é-日本語-🎉".to_owned()),
+                    Just("format_extra".to_owned()),
+                    Just("_storage".to_owned()),
+                ],
+                3 => "[a-zA-Z0-9_./:-]{0,24}",
+                2 => proptest::collection::vec(any::<char>(), 0..=16)
+                    .prop_map(|cs| cs.into_iter().collect()),
+            ]
+        }
+
+        fn json_value() -> impl Strategy<Value = serde_json::Value> {
+            let leaf = prop_oneof![
+                1 => Just(serde_json::Value::Null),
+                2 => any::<bool>().prop_map(serde_json::Value::Bool),
+                2 => prop_oneof![
+                    1 => Just(i64::MIN),
+                    1 => Just(-1i64),
+                    1 => Just(0i64),
+                    1 => Just(1i64),
+                    1 => Just(i64::MAX),
+                    3 => any::<i64>(),
+                ]
+                .prop_map(|n| serde_json::Value::Number(n.into())),
+                2 => prop_oneof![
+                    1 => Just(0u64),
+                    1 => Just(1u64),
+                    1 => Just(u64::MAX),
+                    3 => any::<u64>(),
+                ]
+                .prop_map(|n| serde_json::Value::Number(n.into())),
+                3 => json_string().prop_map(serde_json::Value::String),
+            ];
+            leaf.prop_recursive(3, 32, 4, |inner| {
+                prop_oneof![
+                    proptest::collection::vec(inner.clone(), 0..=4)
+                        .prop_map(serde_json::Value::Array),
+                    proptest::collection::btree_map(json_string(), inner, 0..=4)
+                        .prop_map(|m| serde_json::Value::Object(m.into_iter().collect())),
+                ]
+            })
+        }
+
+        fn unknown_map() -> impl Strategy<Value = serde_json::Map<String, serde_json::Value>> {
+            let key = json_string().prop_map(|k| {
+                if KNOWN_KEYS.contains(&k.as_str()) { format!("unknown_{k}") } else { k }
+            });
+            proptest::collection::btree_map(key, json_value(), 0..=8)
+                .prop_map(|m| m.into_iter().collect())
+        }
+
+        proptest! {
+            /// Arbitrary nested unknown JSON fields survive `encode -> decode -> mutate known
+            /// fields -> encode -> decode` verbatim while known field mutations take effect.
+            #[test]
+            fn unknown_fields_survive_decode_mutate_reencode(
+                storage in edge_u32_nonzero(),
+                fxfs in edge_u32_nonzero(),
+                extra_versions in proptest::collection::btree_set(edge_u32_nonzero(), 0..=8),
+                new_storage in edge_u32_nonzero(),
+                new_fxfs in edge_u32_nonzero(),
+                unknown in unknown_map(),
+            ) {
+                let mut storage_versions = extra_versions;
+                storage_versions.insert(storage);
+                let meta = Metadata {
+                    format: FORMAT.current,
+                    storage,
+                    fxfs,
+                    storage_versions: storage_versions.clone(),
+                    unknown: unknown.clone(),
+                };
+                let encoded = meta.encode();
+                prop_assert!(encoded.len() <= MAX_BYTES);
+
+                let decoded = Metadata::decode(&encoded).unwrap();
+                prop_assert_eq!(&decoded, &meta);
+
+                let new_gates = Gates { storage: new_storage, removed_fxfs: new_fxfs };
+                let moved = decoded.moved_to(new_gates);
+                let reencoded = moved.encode();
+                prop_assert!(reencoded.len() <= MAX_BYTES);
+
+                let roundtripped = Metadata::decode(&reencoded).unwrap();
+                prop_assert_eq!(&roundtripped.unknown, &unknown);
+                prop_assert_eq!(roundtripped.gates(), new_gates);
+                prop_assert_eq!(roundtripped.format, FORMAT.current);
+                let mut expected_versions = storage_versions;
+                expected_versions.insert(new_storage);
+                prop_assert_eq!(roundtripped.storage_versions, expected_versions);
+            }
+
+            /// Invalid known metadata combinations (bad format version, zero storage/fxfs, zero
+            /// in `storage_versions`, or active `storage` missing from `storage_versions`) are
+            /// always refused even when arbitrary unknown fields are present.
+            #[test]
+            fn invalid_metadata_refused_with_unknown_fields(
+                storage in edge_u32_nonzero(),
+                fxfs in edge_u32_nonzero(),
+                bad_format in prop_oneof![Just(0u32), 2u32..=u32::MAX],
+                kind in 0u8..5,
+                unknown in unknown_map(),
+            ) {
+                let mut obj = unknown;
+                let (fmt, st, fx, versions): (u32, u32, u32, Vec<u32>) = match kind {
+                    0 => (bad_format, storage, fxfs, vec![storage]),
+                    1 => (FORMAT.current, 0, fxfs, vec![0]),
+                    2 => (FORMAT.current, storage, 0, vec![storage]),
+                    3 => (FORMAT.current, storage, fxfs, vec![0, storage]),
+                    _ => {
+                        let other = if storage == 1 { 2 } else { 1 };
+                        (FORMAT.current, storage, fxfs, vec![other])
+                    }
+                };
+                obj.insert("format".to_owned(), serde_json::json!(fmt));
+                obj.insert("storage".to_owned(), serde_json::json!(st));
+                obj.insert("fxfs".to_owned(), serde_json::json!(fx));
+                obj.insert("storage_versions".to_owned(), serde_json::json!(versions));
+                let bytes = serde_json::to_vec(&serde_json::Value::Object(obj)).unwrap();
+                prop_assert!(Metadata::decode(&bytes).is_err());
+            }
+        }
+    }
 }

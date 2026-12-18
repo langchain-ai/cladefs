@@ -434,11 +434,10 @@ impl Device {
         let cell = daemon
             .map(|daemon| hear_lost(daemon, &config.id, &on_lost))
             .and_then(|daemon| match &making {
-                Making::Boot if config.disk => match version {
-                    Some((cell, id)) => daemon.open_disk_version(cell, id),
-                    None => daemon.open_disk(&config.path_on_host, config.capacity),
+                Making::Boot => match version {
+                    Some((cell, id)) if config.disk => daemon.open_disk_version(cell, id),
+                    _ => daemon.open(&config.path_on_host, config.capacity),
                 },
-                Making::Boot => daemon.open(&config.path_on_host, config.capacity),
                 Making::Restore { snapshot, .. } => match snapshot.target {
                     cladefs::CellSnapshot::Version(version) if version.version == 0 => {
                         let target = if config

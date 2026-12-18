@@ -81,18 +81,6 @@ pub fn over(cell: Arc<CellClient>, window: u64, options: Options) -> Result<Arc<
     }
 }
 
-/// Opens the existing SQLite cell `cell` strictly read-only at its latest uploaded bucket state on
-/// the daemon listening at `socket` (board 16957): requires no placement or fencing token and
-/// writes nothing to the cell's head.
-pub fn open_cell_read_only(
-    socket: &Path,
-    cell: CellId,
-    options: Options,
-) -> Result<Arc<Database>, Error> {
-    let (_, database) = open_cell(socket, cell, true, options)?;
-    Ok(database)
-}
-
 /// The database on the existing SQLite cell `cell` that the daemon listening at `socket` serves,
 /// mapped as [`open`] maps it, into a window as large as the cell's capacity; and its opening, told
 /// if the daemon goes. A cell of another kind is refused (`EINVAL`). When `read_only`, opens the

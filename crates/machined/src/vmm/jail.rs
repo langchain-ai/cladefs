@@ -16,10 +16,12 @@
 //!   lives on a `nodev` mount) containing only `/dev/kvm`, `/dev/userfaultfd` (when present on the
 //!   host), `/dev/urandom`, `/dev/null`, and `/dev/net/tun` (only when networking is enabled),
 //!   each owned `0600` by the VM's UID/GID.
-//! - **Privilege drop & hardening**: `CLOSE_RANGE_CLOEXEC` for all fds >= 3, `env_clear`,
-//!   `setgroups(0, NULL)`, `setresgid`/`setresuid`, `PR_SET_DUMPABLE(0)`, `PR_SET_NO_NEW_PRIVS`,
-//!   and `PR_SET_PDEATHSIG(SIGKILL)` set *after* the UID drop so `machined` death still kills
-//!   every Firecracker process immediately.
+//! - **Privilege drop & hardening**: `CLOSE_RANGE_CLOEXEC` for all fds >= 3 and
+//!   `PR_SET_NO_NEW_PRIVS` (`confine::spawn`, shared with every other confined child), `env_clear`,
+//!   `setgroups(0, NULL)`, `setresgid`/`setresuid`, no core dumps (`RLIMIT_CORE` 0, with
+//!   `PR_SET_DUMPABLE` back to 1 so that the death signal survives `exec`), and
+//!   `PR_SET_PDEATHSIG(SIGKILL)` set *after* the UID drop so `machined` death still kills every
+//!   Firecracker process immediately.
 //! - **Static & dynamic VMM binaries**: statically linked musl `firecracker` mounts zero host
 //!   libraries; dynamically linked binaries (e.g. dev/Bazel glibc builds) bind-mount only their
 //!   exact resolved ELF `PT_INTERP` + `DT_NEEDED` shared libraries read-only (`MS_RDONLY |
@@ -71,9 +73,6 @@ const DEV_URANDOM_MAJOR: u32 = 1;
 const DEV_URANDOM_MINOR: u32 = 9;
 const DEV_NULL_MAJOR: u32 = 1;
 const DEV_NULL_MINOR: u32 = 3;
-
-/// `CLOSE_RANGE_CLOEXEC` (`include/uapi/linux/close_range.h`, Linux >= 5.11).
-const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
 
 /// Allocates a distinct non-root `(uid, gid)` pair for every live Firecracker VM, never colliding
 /// with root (`0`), `machined`'s own UID/GID, or any concurrent sibling VM.
@@ -837,18 +836,7 @@ impl JailSpawnPlan {
 
             // Mark every fd >= 3 as CLOEXEC so zero inherited fds leak into Firecracker while
             // keeping Rust's internal CLOEXEC spawn error pipe intact until execve succeeds.
-            let cr = libc::syscall(
-                libc::SYS_close_range,
-                3 as libc::c_uint,
-                libc::c_uint::MAX,
-                CLOSE_RANGE_CLOEXEC,
-            );
-            if cr < 0 {
-                let err = io::Error::last_os_error();
-                if err.raw_os_error() != Some(libc::ENOSYS) {
-                    return Err(err);
-                }
-            }
+            confine::spawn::cloexec_from(3)?;
 
             // Drop all supplementary groups and transition permanently to the VM's unique UID/GID.
             if libc::setgroups(0, null()) < 0 {
@@ -866,9 +854,7 @@ impl JailSpawnPlan {
             if libc::setrlimit(libc::RLIMIT_CORE, &raw const zero_core) < 0 {
                 return Err(io::Error::last_os_error());
             }
-            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 {
-                return Err(io::Error::last_os_error());
-            }
+            confine::spawn::no_new_privs()?;
 
             // Restore `SUID_DUMP_USER` on the pre-exec `mm` before setting `PR_SET_PDEATHSIG`:
             // `setresuid` drops `dumpable` to 0, and Linux `begin_new_exec()` clears

@@ -175,6 +175,25 @@ pub fn lose(node: madsim::task::NodeId) {
     );
     let host = (current_sim(), Some(node));
     DISKS.lock().unwrap().retain(|(of, _, _)| *of != host);
+    let mut lost = LOST.lock().unwrap();
+    lost.retain(|((sim, _), _)| sim_alive(*sim));
+    match lost.iter_mut().find(|(of, _)| *of == host) {
+        Some((_, times)) => *times += 1,
+        None => lost.push((host, 1)),
+    }
+}
+
+/// How many times each simulated node's disk was lost ([`lose`]), by node: the simulation's whole,
+/// as [`DISKS`] is, each node's its own entry.
+static LOST: Mutex<Vec<(Host, u64)>> = Mutex::new(Vec::new());
+
+/// cladefs: how many times simulated `node`'s disk was lost ([`lose`]): an oracle's way to tell a
+/// host started again on its disk from one replaced (board 18522), what was made durable on it
+/// kept by the one, lost by the other.
+pub fn losses(node: madsim::task::NodeId) -> u64 {
+    let host = (current_sim(), Some(node));
+    let lost = LOST.lock().unwrap();
+    lost.iter().find(|(of, _)| *of == host).map_or(0, |(_, times)| *times)
 }
 
 /// cladefs: gives simulated node `to`, a node not yet started, a copy of node `from`'s disk as a

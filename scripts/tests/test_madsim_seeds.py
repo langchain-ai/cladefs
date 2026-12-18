@@ -16,7 +16,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from script import load
+from script import load, wait_for_exit
 
 seeds = load("madsim-seeds")
 
@@ -462,8 +462,6 @@ class RunTest(unittest.TestCase):
             self.assertEqual(timeout_secs, seeds.TEST_TIMEOUT_SECS)
 
     def test_timeout_kills_test_process_group_including_grandchildren(self):
-        import time
-
         pid_file = self.dir / "grandchild.pid"
         sleeper = self.dir / "spawn_and_hang.sh"
         sleeper.write_text(
@@ -483,18 +481,7 @@ class RunTest(unittest.TestCase):
         )
         self.assertEqual(len(failed), 1)
         self.assertIn("timed out", failed[0].message)
-        grandchild_pid = int(pid_file.read_text().strip())
-        # Give the kernel a brief window to reap the killed process group member.
-        deadline = time.monotonic() + 2.0
-        alive = True
-        while time.monotonic() < deadline:
-            try:
-                os.kill(grandchild_pid, 0)
-            except ProcessLookupError:
-                alive = False
-                break
-            time.sleep(0.05)
-        self.assertFalse(alive, f"grandchild pid {grandchild_pid} survived timeout")
+        wait_for_exit(int(pid_file.read_text()))
 
     def test_bazel_build_failure_ends_the_run(self):
         (self.dir / "build_rc").write_text("1")

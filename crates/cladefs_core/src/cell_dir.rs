@@ -48,12 +48,7 @@ fn header() -> String {
 /// The version `line`, a record's first, says, if this build reads it.
 fn version_of(line: &str) -> std::result::Result<u32, String> {
     let refused = || format!("{line:?}, of no version of {FORMAT:?}");
-    let version = line.strip_prefix(HEADER).ok_or_else(refused)?;
-    // Digits alone: `u32::from_str` would take a sign too.
-    if version.is_empty() || !version.bytes().all(|digit| digit.is_ascii_digit()) {
-        return Err(refused());
-    }
-    let version = version.parse().map_err(|_| refused())?;
+    let version = formats::header_version(line, HEADER).ok_or_else(refused)?;
     FORMAT.check(version).map_err(|_| refused())
 }
 

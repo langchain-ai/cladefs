@@ -225,6 +225,7 @@ fn tenants_encrypted_under_the_bucket_kms_and_shredded_through_the_control_api()
     daemon.sync(ours).unwrap();
     daemon.sync(theirs).unwrap();
     for (seed, id) in (1..).zip([ours, theirs]) {
+        let plaintext = pattern(seed);
         let mut paths = vec![daemon.cell_path(id)];
         while let Some(at) = paths.pop() {
             if at.is_dir() {
@@ -232,7 +233,7 @@ fn tenants_encrypted_under_the_bucket_kms_and_shredded_through_the_control_api()
                 continue;
             }
             let bytes = std::fs::read(&at).unwrap();
-            let held = bytes.windows(64).any(|window| window == &pattern(seed)[..64]);
+            let held = bytes.windows(64).any(|window| window == &plaintext[..64]);
             assert!(!held, "{} holds what its VM wrote", at.display());
         }
     }
@@ -388,13 +389,67 @@ fn list_versions_from_bucket_without_local_copy_and_fork_ephemeral() {
     host_a.sync(cell).unwrap();
     host_a.share(cell, v2.version, true).unwrap();
 
+    // Start cold with the closed directory. Raising the token on the original
+    // host alone can keep its cached taking, masking a writer open by ListVersions.
+    let home = host_a
+        .runtime
+        .block_on(cladefs_core::host_cell::bucket_at_loaded_on(
+            host_a.inner.host(),
+            &host_a.cell_path(cell),
+        ))
+        .unwrap()
+        .unwrap();
+    let restart = dir.path().join("restart");
+    let moved = common::cell_dir(&restart.join("disk0"), cell);
+    std::fs::create_dir_all(moved.parent().unwrap()).unwrap();
+    std::fs::rename(host_a.cell_path(cell), &moved).unwrap();
+    let mut host_a = Daemon::cold(&restart);
+    let epoch = |host: &Daemon| {
+        host.runtime
+            .block_on(bucket_cell::head::read(&*home, cell))
+            .unwrap()
+            .head()
+            .unwrap()
+            .unwrap()
+            .epoch
+    };
+    let before = epoch(&host_a);
+    let local = host_a.list_versions(cell).unwrap();
+    assert_eq!(epoch(&host_a), before, "listing a closed cell took its head");
+    let read_disk = |host: &Daemon| {
+        let reader = cladefs::DaemonConnection::connect(&host.vms)
+            .unwrap()
+            .open_disk_read_only(cell)
+            .unwrap();
+        assert!(reader.is_read_only());
+        assert_eq!(reader.root().unwrap(), b"v2");
+        assert_eq!(reader.commit_ordered(None), Err(Errno::EROFS));
+        reader
+    };
+    let local_reader = read_disk(&host_a);
+    let standalone = host_a
+        .runtime
+        .block_on(cladefs::Storage::read_disk_on(host_a.inner.host(), &host_a.cell_path(cell)))
+        .unwrap();
+    assert!(standalone.is_read_only());
+    assert_eq!(host_a.runtime.block_on(standalone.root()).unwrap(), b"v2");
+    let after = epoch(&host_a);
+    assert_eq!(after, before);
+
+    // A higher placement on the cold host fences the old epoch. Listing must
+    // still work when it needs to recover that unfinished take.
+    host_a.place(cell, 11).unwrap();
+    assert_eq!(host_a.list_versions(cell).unwrap(), local);
+
     // Keep an active writer open on host A while host B lists versions to prove host B takes no
     // placement and fences no writer.
     let vm_a_live = host_a.open(cell);
+    let remote_reader = read_disk(&host_b);
 
     // Host B has never held `cell`, yet `ListVersions` answers both uploaded versions oldest-first
     // with accurate `uploaded` and `shared` flags.
     let listed = host_b.list_versions(cell).unwrap();
+    assert_eq!(local, listed);
     assert_eq!(
         listed,
         vec![
@@ -415,6 +470,15 @@ fn list_versions_from_bucket_without_local_copy_and_fork_ephemeral() {
     drop(vm_a_live);
     host_a.wait_closed(cell);
     host_a.sync(cell).unwrap();
+
+    assert_eq!(host_a.runtime.block_on(standalone.root()).unwrap(), b"v2");
+    drop(standalone);
+    for reader in [local_reader, remote_reader] {
+        assert_eq!(reader.root().unwrap(), b"v2");
+        let mut bytes = vec![0; payload_v2.len()];
+        reader.read(extent2, 0, &mut [cladefs::VolatileSliceMut::from(&mut bytes[..])]).unwrap();
+        assert_eq!(bytes, payload_v2);
+    }
 
     // Host B forks the newest listed version into an ephemeral cell (`persistent=false`) and reads
     // host A's data.

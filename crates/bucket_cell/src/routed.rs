@@ -51,33 +51,63 @@ struct Route<B: Bucket> {
 /// A bucket wrapper routing requests for other buckets' cells to their resolved member buckets
 /// while serving local keys and mirrors directly from `home` (board 6023).
 pub struct RoutedBucket<B: Bucket = ObjectBucket> {
-    loss_key: Arc<std::sync::OnceLock<extent_keys::Secret>>,
     home: Arc<B>,
     route: Option<Route<B>>,
     mirrored: Mutex<BTreeMap<layout::CellId, (bool, Instant)>>,
     mirrors: crate::mirror::Mirrors,
+    /// cladefs: its host's stop ([`Bucket::stopping`], board 18482).
+    stopping: Stopping,
+}
+
+/// cladefs: a host's stop, which every bucket it keeps hears ([`Bucket::stopping`], board 18482):
+/// told once, for good, as its daemon drains. Of a bucket given none, never told.
+#[derive(Clone)]
+pub struct Stopping(Arc<tokio::sync::watch::Sender<bool>>);
+
+impl Default for Stopping {
+    fn default() -> Self {
+        Self(Arc::new(tokio::sync::watch::channel(false).0))
+    }
+}
+
+impl Stopping {
+    /// Tells every bucket holding it that its host stops.
+    pub fn stop(&self) {
+        self.0.send_replace(true);
+    }
+
+    /// Completes once its host stops ([`Self::stop`]): at once if it has.
+    pub fn stopped(&self) -> impl Future<Output = ()> + Send + 'static {
+        let mut told = self.0.subscribe();
+        async move {
+            // Its sender gone, every holder of it gone with it: never told, not told it stopped.
+            if told.wait_for(|stopped| *stopped).await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
 }
 
 impl<B: Bucket> RoutedBucket<B> {
     /// Routes requests for other buckets' cells via `resolve`, keeping `home`'s own unrouted.
     pub fn new(home: Arc<B>, resolve: Arc<dyn Resolve<B>>) -> Self {
         Self {
-            loss_key: Default::default(),
             home,
             route: Some(Route { resolve, home: Mutex::default(), members: Mutex::default() }),
             mirrored: Mutex::default(),
             mirrors: crate::mirror::Mirrors::default(),
+            stopping: Stopping::default(),
         }
     }
 
     /// Wraps a single bucket with routing disabled.
     pub fn unrouted(home: Arc<B>) -> Self {
         Self {
-            loss_key: Default::default(),
             home,
             route: None,
             mirrored: Mutex::default(),
             mirrors: crate::mirror::Mirrors::default(),
+            stopping: Stopping::default(),
         }
     }
 
@@ -85,12 +115,6 @@ impl<B: Bucket> RoutedBucket<B> {
     /// (board 15097, review 318 #1840).
     pub fn with_mirror_limiter(mut self, limiter: crate::mirror::MirrorLimiter) -> Self {
         self.mirrors = crate::mirror::Mirrors::with_limiter(limiter);
-        self
-    }
-
-    /// Share recovery authority only among handles opened by one host.
-    pub fn with_loss_key(mut self, key: Arc<std::sync::OnceLock<extent_keys::Secret>>) -> Self {
-        self.loss_key = key;
         self
     }
 
@@ -102,11 +126,10 @@ impl<B: Bucket> RoutedBucket<B> {
         }
     }
 
-    /// Install the cluster's loss key at boot, before serving any cells.
-    pub fn set_loss_key(&self, key: extent_keys::Secret) -> Result<(), crate::Error> {
-        self.loss_key
-            .set(key)
-            .map_err(|_| crate::Error::Corrupt("WAL loss key already installed".into()))
+    /// cladefs: hears `stopping`, its host's stop ([`Bucket::stopping`], board 18482).
+    pub fn with_stopping(mut self, stopping: Stopping) -> Self {
+        self.stopping = stopping;
+        self
     }
 
     /// Its own unrouted home bucket: shared directly with zero shadow clone (board 6023).
@@ -228,33 +251,35 @@ impl<B: Bucket> RoutedBucket<B> {
         self.numbered(number).await.map(drop)
     }
 
-    async fn numbered_answered(&self, number: u16, key: &str) -> Result<Arc<B>, Refused> {
+    /// Retry transport failures and an identity still being written by identity::add.
+    async fn resolve_member(&self, number: u16) -> Result<Arc<B>, crate::Error> {
         let mut failures = 0u32;
         loop {
             match self.numbered(number).await {
                 Ok(member) => return Ok(member),
-                Err(crate::Error::Refused(refusal)) => return Err(refusal),
-                Err(crate::Error::NoBucket(missing)) => {
-                    log::error!(
-                        "bucket: reaching bucket {missing}, for {key}: no bucket {missing} is recorded"
-                    );
-                    return Err(Refused::of(key, Refusal::NoBucket(missing)));
-                }
-                // Out of reach while reading identity or the registry, or a newly added bucket
-                // whose `identity` object has not yet been written by concurrent `identity::add`:
-                // asked again, as every request of a bucket is (review 483 #3050).
                 Err(err) if is_transient_route_error(&err) => {
                     failures = failures.saturating_add(1);
-                    self.pause(failures).await;
+                    self.home.pause(failures).await;
                 }
-                // cladefs: mismatched, corrupt, wrong-format or malformed-URL buckets fail for
-                // good, never retried forever (board 10446, hotbed review 94).
-                Err(err) => {
-                    log::error!("bucket: reaching bucket {number}, for {key}: {err}");
-                    return Err(Refused::of(key, Refusal::Unreadable));
-                }
+                Err(err) => return Err(err),
             }
         }
+    }
+
+    async fn numbered_answered(&self, number: u16, key: &str) -> Result<Arc<B>, Refused> {
+        self.resolve_member(number).await.map_err(|err| match err {
+            crate::Error::Refused(refusal) => refusal,
+            crate::Error::NoBucket(missing) => {
+                log::error!(
+                    "bucket: reaching bucket {missing}, for {key}: no bucket {missing} is recorded"
+                );
+                Refused::of(key, Refusal::NoBucket(missing))
+            }
+            err => {
+                log::error!("bucket: reaching bucket {number}, for {key}: {err}");
+                Refused::of(key, Refusal::Unreadable)
+            }
+        })
     }
 
     /// Whether this bucket holds a mirror of any version of `cell`, a cell of another bucket. Its
@@ -491,7 +516,7 @@ impl<B: Bucket> Bucket for RoutedBucket<B> {
         } else {
             self.own()
         };
-        crate::wal_loss::declared(&*root, self.loss_key.get(), id).await
+        crate::wal_loss::declared(&*root, id).await
     }
 
     fn decoded(&self) -> Option<&crate::recovery::Decoded> {
@@ -538,17 +563,7 @@ impl<B: Bucket> Bucket for RoutedBucket<B> {
         }
         // Retry only transient transport failures while resolving the member bucket; fail fast on
         // permanent errors such as `Error::NoBucket`, corrupt identity, or refusal (board 15199).
-        let mut failures = 0u32;
-        let member = loop {
-            match self.numbered(number).await {
-                Ok(member) => break member,
-                Err(err) if is_transient_route_error(&err) => {
-                    failures = failures.saturating_add(1);
-                    self.home.pause(failures).await;
-                }
-                Err(err) => return Err(err),
-            }
-        };
+        let member = self.resolve_member(number).await?;
         match crate::gates::get(&*member).await? {
             Some(gates) => {
                 member.ratchet().advance(gates)?;
@@ -757,6 +772,14 @@ impl<B: Bucket> Bucket for RoutedBucket<B> {
 
     fn pause(&self, failures: u32) -> impl Future<Output = ()> + Send {
         self.home.pause(failures)
+    }
+
+    /// Its host's stop, or its home bucket's.
+    fn stopping(&self) -> impl Future<Output = ()> + Send {
+        let (host, home) = (self.stopping.stopped(), self.home.stopping());
+        async move {
+            futures::future::select(std::pin::pin!(host), std::pin::pin!(home)).await;
+        }
     }
 }
 

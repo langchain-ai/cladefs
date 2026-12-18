@@ -94,7 +94,8 @@ class Scales(unittest.TestCase):
                 planned = SCALE.plan(name, night)
                 used = [planned["madsim"]["first"] + planned["madsim"]["count"],
                         planned["hostile"]["seed"] + len(planned["hostile"]["shards"]) + 1,
-                        planned["fdisk"]["seed"] + len(planned["fdisk"]["shards"]) + 1]
+                        planned["fdisk"]["seed"] + len(planned["fdisk"]["shards"]) + 1,
+                        planned["proptest"]["seed"] + 1]
                 ranges.append((planned["seed"], max(used), f"{name} {night}"))
         ranges.sort()
         for (_, end, name), (start, _, other) in zip(ranges, ranges[1:]):
@@ -159,6 +160,8 @@ class Scales(unittest.TestCase):
             self.assertEqual(key, "scale")
             self.assertEqual(json.loads(value), SCALE.plan("hotbed", NIGHT))
             self.assertIn("| madsim | 20,000 seeds from 20261215200000, 20 shards |",
+                          summary.read_text())
+            self.assertIn("| proptest | 16,384 cases a test, from seed 20261215200000 |",
                           summary.read_text())
 
 

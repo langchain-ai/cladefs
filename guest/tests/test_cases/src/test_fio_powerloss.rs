@@ -333,6 +333,25 @@ iodepth=4
         stop
     }
 
+    /// What `report`, fio's JSON output, says each of its reports' jobs failed with: 0 if none
+    /// did. Its jobs report as one (`group_reporting`), with the first error any of them had.
+    fn fio_errors(report: &str) -> Vec<i64> {
+        // fio may say something before the JSON or after it (a warning, the signal it stopped
+        // on, as it came before or after the report): the report is the first JSON value.
+        let json = &report[report.find('{').expect("fio's report holds JSON")..];
+        let report: serde_json::Value = serde_json::Deserializer::from_str(json)
+            .into_iter()
+            .next()
+            .expect("fio's report holds JSON")
+            .expect("fio's report parses");
+        report["jobs"]
+            .as_array()
+            .expect("fio's report lists its jobs")
+            .iter()
+            .map(|job| job["error"].as_i64().expect("a job's report says its error"))
+            .collect()
+    }
+
     fn connect_host() -> fs::File {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
@@ -397,10 +416,13 @@ iodepth=4
         };
         let laid_out_at: Vec<_> = job_files.iter().map(|path| modified(path)).collect();
 
+        // Its report as JSON, which says each job's error: its exit can't, below.
+        let report = "/tmp/fio-write.json";
         let mut child = Command::new("fio")
+            .arg("--output-format=json")
+            .arg(format!("--output={report}"))
             .arg(&job_path)
             .current_dir(STATE_DIR)
-            .stdout(Stdio::from(std::io::stderr()))
             .spawn()
             .expect("spawn fio write");
 
@@ -421,15 +443,31 @@ iodepth=4
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        if child.try_wait().expect("poll fio").is_none() {
-            // fio handles SIGTERM by finishing its jobs and saving verification
-            // state. It must still report success, including end_fsync.
+        let stopped = child.try_wait().expect("poll fio").is_none();
+        if stopped {
+            // fio handles SIGTERM by finishing its jobs, end_fsync included, and saving their
+            // verification state.
             // SAFETY: the child is ours and has not been reaped.
             let rc = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
             assert_eq!(rc, 0, "stopping fio: {}", std::io::Error::last_os_error());
         }
+        // fio exits 128 once a signal stopped it (backend.c's `sig_int`), or 0 if it was done
+        // first: its exit says a run stopped by the SIGTERM went cleanly no further, as the signal
+        // sets 128 over the count of the jobs failed before it (review 1342 #6163). Each job's
+        // error is in the report.
         let status = child.wait().expect("wait fio");
-        assert!(status.success(), "fio write failed: {status}");
+        let said = fs::read_to_string(report).expect("read fio's report");
+        eprintln!("{said}");
+        let clean: &[i32] = if stopped { &[0, 128] } else { &[0] };
+        assert!(
+            status.code().is_some_and(|code| clean.contains(&code)),
+            "fio write failed: {status}"
+        );
+        let errors = fio_errors(&said);
+        assert!(
+            !errors.is_empty() && errors.iter().all(|&error| error == 0),
+            "fio write's jobs failed, errors {errors:?}: {status}"
+        );
 
         // Ensure directory entries for newly created fio files are durable before SIGKILL.
         sync_dir_and_files(FIO_DIR);

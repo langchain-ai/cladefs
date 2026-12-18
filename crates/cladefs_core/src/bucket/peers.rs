@@ -250,49 +250,6 @@ impl Peers {
             .collect()
     }
 
-    /// The hosts sharing the bucket that have not been marked foreign (another region or site),
-    /// this one's address first.
-    pub fn active_addresses(&self) -> Vec<String> {
-        self.active_snapshot().0
-    }
-
-    /// Active (non-foreign) peer addresses (this host first) paired with the ring's current
-    /// generation token for stale-RPC-safe foreign marking.
-    pub fn active_snapshot(&self) -> (Vec<String>, u64) {
-        let ring = self.others.read().unwrap();
-        let addresses = std::iter::once(self.me.clone())
-            .chain(
-                ring.members
-                    .iter()
-                    .filter(|member| !member.health.is_foreign())
-                    .map(|member| member.health.address.clone()),
-            )
-            .collect();
-        (addresses, ring.generation)
-    }
-
-    /// Marks the peer at `address` as foreign (another cloud region or peer site) so neither
-    /// part fetches nor CAS calls ask it again until `set` replaces the peer list.
-    pub fn mark_foreign(&self, address: &str, why: &str) {
-        let ring = self.others.read().unwrap();
-        if let Some(member) = ring.members.iter().find(|member| member.health.address == address) {
-            member.health.foreign(why);
-        }
-    }
-
-    /// Marks `address` foreign only if the peer ring is still at `generation`, preventing a late
-    /// failure from an older membership from poisoning a replacement member at the same address
-    /// (review 517 finding 3318).
-    pub fn mark_foreign_if(&self, generation: u64, address: &str, why: &str) {
-        let ring = self.others.read().unwrap();
-        if ring.generation != generation {
-            return;
-        }
-        if let Some(member) = ring.members.iter().find(|member| member.health.address == address) {
-            member.health.foreign(why);
-        }
-    }
-
     /// What its asking did, since its start.
     pub fn counts(&self) -> Counts {
         let count = |counter: &AtomicU64| counter.load(Ordering::Relaxed);

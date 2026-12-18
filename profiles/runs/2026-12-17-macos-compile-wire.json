@@ -1,0 +1,52 @@
+{
+  "schema_version": 2,
+  "id": "2026-12-17-macos-compile-wire",
+  "recorded_at": "2026-12-17T02:47:26Z",
+  "kind": "benchmark",
+  "title": "Apple Silicon macOS compile check after one wire source edit",
+  "tags": [
+    "macos",
+    "ci",
+    "bazel"
+  ],
+  "source": {
+    "commit": "db4d62919c7b96aa0280a22a199b8cab3a6baf83",
+    "branch": "t3/macos-compile-check",
+    "dirty": true,
+    "pr": 221,
+    "board_task": 17473,
+    "baseline_id": "2026-12-17-macos-compile-wide"
+  },
+  "environment": {
+    "host": "ramons-macbook-pro",
+    "arch": "arm64",
+    "os": "macOS",
+    "kernel": "Darwin 27.2.0",
+    "cpu_model": "Apple M5 Pro",
+    "cpus": 15,
+    "filesystem": "APFS",
+    "isolated_bench": false,
+    "build_config": "Bazel 9.3.3 --config=clippy-cladefs"
+  },
+  "command": "echo '// warm PR edit' >> crates/cladefs_wire/src/wire.rs\ntime env CLADEFS_TEST_PARTS=macos-compile scripts/test.sh --no-fail-fast",
+  "cases": [
+    {
+      "suite": "ci",
+      "name": "macos-compile",
+      "parameters": {
+        "scope": "wire",
+        "targets": 253,
+        "warm": true
+      },
+      "metrics": [
+        {
+          "name": "wall_time",
+          "value": 137.544,
+          "unit": "s",
+          "direction": "lower_is_better"
+        }
+      ]
+    }
+  ],
+  "notes": "Hotbed host run measure-native-obst. Both samples used the same warm local Bazel server with no reachable remote cache. The wide run followed a change to the build commit stamp, invalidating cladefs_core and dependents. The wire run followed that build immediately. Excludes runner queue, checkout, setup and cache transfers. Different invalidation scopes, not an optimization speedup."
+}

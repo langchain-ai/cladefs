@@ -10,12 +10,13 @@ test via Bazel (`./.github/actions/bazel` with `lld` on Linux and Apple ld on ma
 `deny`, `firecracker-lock`, and `firecracker-series` stay outside Bazel.
 
 On full runs, `push` (main), `workflow_dispatch` and `schedule` (nightly), every Linux part (full
-2-way workspace, unified clippy, sim, 200-seed madsim + rule searches, shuttle, scripts with
+workspace, unified clippy, sim, 200-seed madsim + rule searches, shuttle, scripts with
 Coccinelle, guest, go, firecracker, worker), full macOS suite (workspace + guest), object-stores,
 soak, and musl-release run in full.
 
 On `pull_request`, PR feedback stays fast and avoids runner queue starvation across all PR checks:
-- `macos` is skipped on PRs (full macOS workspace + guest run on full runs,
+- `macos` is skipped on PRs by default. With --macos-compile, Rust PRs compile only
+  (full macOS workspace + guest run on full runs,
   and `macos (shuttle)` / `macos (madsim)` run in `nightly.yml`).
 - FUSE is dropped from PR CI (`fuse3` is not installed and FUSE tests are excluded from PR `unit`
   runs; `cladefsd` pure-Rust FUSE unit tests still run in `workspace` on `push: main`, and root
@@ -26,8 +27,8 @@ On `pull_request`, PR feedback stays fast and avoids runner queue starvation acr
 - Rust PRs run a dedicated RPC latency job, one warm Bazel `unit` job (remaining tests, FUSE excluded), one unified Bazel
   `clippy` job (`.rmeta`-only rustfmt + core + shuttle/loom + strict libmachine + madsim), one
   Bazel `madsim` job (all regression seeds + 20 fresh + `cold_base`, no rule searches), `fuzz`,
-  `shuttle`, and fast `scripts` (no submodules, no rustup, no redundant firecracker-lock,
-  Coccinelle only when guest/cocci changed). Keeping each suite on a single warm Bazel server
+  `shuttle`, and fast `scripts` (only unkernel, no rustup, no redundant firecracker-lock,
+  Coccinelle on guest, rule or installer changes). Keeping each suite on a single warm Bazel server
   avoids duplicating 5-7m of workspace compilation and cache churn across tiny shards while
   preserving 100% of test coverage.
 - Top-level auxiliary jobs (`firecracker-lock`, `deny`, `formats` proto compat, `ops-examples`,
@@ -49,20 +50,11 @@ import sys
 # lld every Bazel job's exec links take, which ./.github/actions/bazel installs (board 17457).
 TEST_RUNTIME_PACKAGES = "elfutils sqlite3"
 
-# Bazel package groups that disjointly partition `//crates/...` for full 2-way `workspace` runs
-# on full runs (`push: main`, `workflow_dispatch`, `schedule`).
-DAEMON_UNIT_CRATES = ("cladefsd", "libcladefs", "sqlite_cladefs", "sqlite_cladefs_ext", "virtio_extent")
-CLADEFS_UNIT_CRATES = ("cladefs",)
-UNIT_CORE_TARGETS = "//crates/... " + " ".join(
-    f"-//crates/{c}/..." for c in (*CLADEFS_UNIT_CRATES, *DAEMON_UNIT_CRATES)
-)
-UNIT_DAEMON_TARGETS = " ".join(f"//crates/{c}/..." for c in DAEMON_UNIT_CRATES)
-UNIT_CLADEFS_TARGETS = " ".join(f"//crates/{c}/..." for c in CLADEFS_UNIT_CRATES)
 # Board 17858: Bazel's exclusive tag serializes test actions but leaves the
 # measurement in the same VM after the whole suite and its disk traffic.
 LATENCY_TARGET = "//crates/cladefs:latency_budget_test"
-WORKSPACE_SHARD_1_TARGETS = UNIT_CORE_TARGETS
-WORKSPACE_SHARD_2_TARGETS = f"{UNIT_DAEMON_TARGETS} {UNIT_CLADEFS_TARGETS} -{LATENCY_TARGET}"
+# One Bazel invocation shares dependency builds and saves one workspace archive.
+SUITE_TARGETS = f"//crates/... -{LATENCY_TARGET}"
 
 # Files under crates/ that do not affect Bazel or Cargo builds (docs and hand-mutants only;
 # BUILD.bazel and *.bzl DO affect Bazel CI jobs).
@@ -81,7 +73,7 @@ BAZEL_SCOPED_TOOLS = (
 
 # Path patterns that trigger each subsystem on pull_request.
 # Always include .github/workflows/ci.yml and scripts/ci-matrix.py so CI changes self-test.
-CI_SELF = r"(\.github/workflows/ci\.yml$|scripts/ci-matrix\.py$)"
+CI_SELF = r"(\.github/workflows/ci\.yml$|scripts/ci-matrix\.py$|scripts/ci-linux-test\.sh$)"
 RUST_CORE = r"(Cargo\.(toml|lock)$|\.cargo/|rust-toolchain\.toml$|\.config/nextest\.toml$|scripts/(test\.sh|lib/bazel-test\.sh)$)"
 BAZEL_CORE = (
     rf"(\.bazelrc$|\.bazelversion$|MODULE\.bazel(\.lock)?$|^BUILD\.bazel$|"
@@ -95,7 +87,7 @@ PATTERNS = {
     ),
     "madsim": re.compile(
         r"^(crates/(node_local|host_fs|bucket_cell|local_cell|cladefs_core|cladefs_fs|"
-        r"cladefs_wire|cladefsd|cladefs|libcladefs|extent_frame|extent_keys|formats|"
+        r"cladefs_wire|cladefsd|cladefs|libcladefs|sqlite_cladefs|extent_frame|extent_keys|formats|"
         r"formats_macros|base32_id|extent_device|block_device|cladefs_config|cladefs_proto|"
         rf"gcs_proto|fault_injection|unkernel_host)/|scripts/madsim-seeds\.py$|{BAZEL_CORE}|{RUST_CORE}|{CI_SELF})"
     ),
@@ -121,7 +113,7 @@ PATTERNS = {
         rf"Cargo\.lock$|{BAZEL_CORE}|scripts/test\.sh$|{CI_SELF})"
     ),
     "cocci": re.compile(
-        rf"^(guest/|scripts/cocci|scripts/tests/test_cocci_guest\.py$|{CI_SELF})"
+        rf"^(guest/|\.github/actions/apt-install/|scripts/cocci|scripts/tests/test_cocci_guest\.py$|{CI_SELF})"
     ),
     "scripts": re.compile(
         r"^(scripts/|gpl/|crates/.*/mutants|vendor/firecracker\.lock$|"
@@ -151,7 +143,7 @@ PATTERNS = {
         r"^(crates/local_cell/src/(uploads?(\.rs$|/)|pages\.rs$)|"
         r"crates/bucket_cell/src/(faults|host_disk|object_bucket)\.rs$|"
         r"crates/cladefs_core/src/(bucket|open_cell)\.rs$|"
-        r"crates/cladefsd/src/(cells|daemon|governor|memory|process)\.rs$|"
+        r"crates/cladefsd/src/(cells/|(cells|daemon|governor|memory|process)\.rs$)|"
         rf"crates/cladefsd/src/tests(\.rs$|/(soak|f_disk)\.rs$)|{CI_SELF})"
     ),
     "firecracker_series": re.compile(
@@ -198,7 +190,7 @@ def linux_entry(name, parts, **overrides):
 WHOLE_TREE_EVENTS = ("workflow_dispatch", "schedule")
 
 
-def compute(event, files, *, firecracker_moved=False):
+def compute(event, files, *, firecracker_moved=False, macos_compile=False):
     full = event != "pull_request"
 
     def want(key):
@@ -208,19 +200,10 @@ def compute(event, files, *, firecracker_moved=False):
     if want("rust"):
         if full:
             linux.append(linux_entry(
-                "workspace (1/2)",
+                "workspace",
                 "workspace",
                 packages=TEST_RUNTIME_PACKAGES,
-                workspace_targets=WORKSPACE_SHARD_1_TARGETS,
-                cache_key="workspace",
-                free_disk=True,
-            ))
-            linux.append(linux_entry(
-                "workspace (2/2)",
-                "workspace",
-                packages=TEST_RUNTIME_PACKAGES,
-                workspace_targets=WORKSPACE_SHARD_2_TARGETS,
-                cache_key="workspace",
+                workspace_targets=SUITE_TARGETS,
                 free_disk=True,
             ))
         else:
@@ -231,7 +214,7 @@ def compute(event, files, *, firecracker_moved=False):
                 cache_key="unit",
                 free_disk=True,
                 skip_fuse=True,
-                unit_targets=f"//crates/... -{LATENCY_TARGET}",
+                unit_targets=SUITE_TARGETS,
             ))
         linux.append(linux_entry(
             "RPC latency",
@@ -325,6 +308,12 @@ def compute(event, files, *, firecracker_moved=False):
             "parts": "guest",
             "cache_key": "macos-guest",
         })
+    elif macos_compile and want("rust"):
+        macos.append({
+            "name": "compile",
+            "parts": "macos-compile",
+            "cache_key": "macos-compile",
+        })
 
     run_proto_compat = (
         event == "push"
@@ -359,16 +348,31 @@ def main(argv=None):
         action="store_true",
         help="vendor/firecracker submodule pointer changed between base and head",
     )
+    parser.add_argument(
+        "--macos-compile", action="store_true",
+        help="include one compile-only macOS job on Rust PRs (pending cost approval)",
+    )
     args = parser.parse_args(argv)
 
     files = []
     if args.event == "pull_request":
         files = [line.strip() for line in sys.stdin if line.strip()]
 
-    result = compute(args.event, files, firecracker_moved=args.firecracker_moved)
+    result = compute(args.event, files, firecracker_moved=args.firecracker_moved,
+                     macos_compile=args.macos_compile)
+    # Hotbed reads literal job env before expanding a matrix. RPC latency
+    # shares unit/workspace's parts but builds only one target.
+    linux, heavy = [], []
+    for entry in result["linux"]:
+        if entry["name"] in {"unit", "workspace", "clippy", "madsim"}:
+            heavy.append(entry)
+        else:
+            linux.append(entry)
     outputs = {
-        "linux": json.dumps(result["linux"], separators=(",", ":")),
-        "has_linux": "true" if result["linux"] else "false",
+        "linux": json.dumps(linux, separators=(",", ":")),
+        "has_linux": "true" if linux else "false",
+        "linux_heavy": json.dumps(heavy, separators=(",", ":")),
+        "has_linux_heavy": "true" if heavy else "false",
         "macos": json.dumps(result["macos"], separators=(",", ":")),
         "has_macos": "true" if result["macos"] else "false",
         "run_object_stores": "true" if result["run_object_stores"] else "false",

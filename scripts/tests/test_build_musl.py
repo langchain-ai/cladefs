@@ -159,6 +159,16 @@ fi
         self.assertNotEqual(done.returncode, 0)
         self.assertIn(".debug_line", done.stderr)
 
+    def check_release_build(self, job):
+        self.assertIn("linux-libc-dev-arm64-cross", job)
+        self.assertIn("bash scripts/release-musl.sh", job)
+        script = (SCRIPTS / "release-musl.sh").read_text()
+        self.assertIn("//:release_bins //:vmm_bins", script)
+        self.assertIn("musl_verify_static --require-debug-line", script)
+        self.assertIn("readelf -h", script)
+        self.assertIn("//vendor:firecracker", script)
+        self.assertIn('"$fc_bin" --version', script)
+
     def test_ci_builds_both_musl_targets(self):
         text = CI.read_text()
         match = re.search(r"^  musl-release:\n(.*?)(?=^  \S|\Z)", text, re.MULTILINE | re.DOTALL)
@@ -170,11 +180,9 @@ fi
         self.assertIn("aarch64-unknown-linux-musl", job)
         self.assertIn("musl-x86_64", job)
         self.assertIn("musl-aarch64", job)
-        self.assertIn("//:release_bins", job)
-        self.assertIn("musl_verify_static --require-debug-line", job)
         self.assertIn("qemu-user-static", job)
         self.assertIn("qemu-aarch64-static", job)
-        self.assertIn("readelf -h", job)
+        self.check_release_build(job)
 
     def test_release_binaries_cross_build_both_musl_targets_on_amd64(self):
         text = RELEASE.read_text()
@@ -187,7 +195,7 @@ fi
         self.assertIn("musl-aarch64", job)
         self.assertIn("qemu-user-static", job)
         self.assertIn("qemu-aarch64-static", job)
-        self.assertIn("readelf -h", job)
+        self.check_release_build(job)
 
 
 if __name__ == "__main__":

@@ -249,10 +249,10 @@ impl Bounds {
         crate::protocol::check_range_within(offset, len, self.map_alignment, u64::MAX)
     }
 
-    /// A `MAP`'s, `UNMAP`'s or `PRIVATE`'s `len` bytes of the window at `window_offset`: multiples
-    /// of `map_alignment`, ending within the window.
+    /// A `MAP`'s, `UNMAP`'s, `PRIVATE`'s or dirty run's `len` bytes of the window at
+    /// `window_offset`: some, multiples of `map_alignment`, ending within the window.
     pub fn window(&self, window_offset: u64, len: u64) -> Result<(), crate::Errno> {
-        crate::protocol::check_range_within(window_offset, len, self.map_alignment, self.window)
+        crate::protocol::check_window_range_of(window_offset, len, self.map_alignment, self.window)
     }
 }
 

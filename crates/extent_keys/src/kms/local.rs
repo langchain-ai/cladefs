@@ -702,4 +702,97 @@ mod tests {
             Self::decode(case, bytes).map(drop)
         }
     }
+
+    mod proptests {
+        use super::*;
+        use proptest::prelude::*;
+
+        /// `LocalKms` wrap/unwrap roundtrips across edge-weighted tenant IDs and pre-rotated
+        /// versions, rejects cross-tenant unwrapping, and rejects any single-bit tamper,
+        /// truncation, or extension across the entire wrapped envelope without issuing per-case
+        /// filesystem syncs (so nightly `PROPTEST_CASES=16384` runs in milliseconds).
+        #[test]
+        fn local_kms_wrap_unwrap_binding_and_tamper_rejection() {
+            const TENANTS: [u64; 6] = [0, 1, 2, 1 << 40, u64::MAX - 1, u64::MAX];
+            let (_dir, kms) = kms();
+            let mut active_versions = [1u32; 6];
+            let mut prior_wrapped: Vec<(u64, u32, [u8; KEY_LEN], Wrapped)> = Vec::new();
+            for (idx, &tenant) in TENANTS.iter().enumerate() {
+                kms.create(tenant).unwrap();
+                let rotations = (idx % 3) as u32;
+                for step in 0..rotations {
+                    let seed = [((idx * 17 + step as usize) & 0xff) as u8; KEY_LEN];
+                    let w = kms.wrap_now(tenant, &Secret::from_bytes(&seed)).unwrap();
+                    prior_wrapped.push((tenant, 1 + step, seed, w));
+                    active_versions[idx] = kms.rotate(tenant).unwrap();
+                }
+            }
+            // Every key wrapped before a rotation remains readable under its original KEK version.
+            for (tenant, ver, seed, wrapped) in &prior_wrapped {
+                assert_eq!(
+                    LocalKms::kek_of(wrapped),
+                    Ok(KekVersion { tenant: *tenant, version: *ver })
+                );
+                assert_eq!(kms.unwrap_now(*tenant, wrapped).unwrap().expose(), seed);
+            }
+
+            proptest!(|(
+                tenant_idx in 0usize..TENANTS.len(),
+                other_offset in 1usize..TENANTS.len(),
+                dek_bytes in any::<[u8; KEY_LEN]>(),
+                flip_pos in 0usize..LOCAL_WRAPPED_LEN,
+                flip_bit in 0u8..8,
+                truncate_to in 0usize..LOCAL_WRAPPED_LEN,
+            )| {
+                let tenant = TENANTS[tenant_idx];
+                let expected_ver = active_versions[tenant_idx];
+                let other_tenant = TENANTS[(tenant_idx + other_offset) % TENANTS.len()];
+
+                let dek = Secret::from_bytes(&dek_bytes);
+                let wrapped = kms.wrap_now(tenant, &dek).unwrap();
+                prop_assert_eq!(wrapped.0.len(), LOCAL_WRAPPED_LEN);
+                prop_assert_eq!(
+                    LocalKms::kek_of(&wrapped),
+                    Ok(KekVersion { tenant, version: expected_ver })
+                );
+                let unwrapped = kms.unwrap_now(tenant, &wrapped).unwrap();
+                prop_assert_eq!(unwrapped.expose(), &dek_bytes);
+
+                // Wrong tenant is always rejected.
+                let wrong_tenant_res = kms.unwrap_now(other_tenant, &wrapped);
+                prop_assert!(
+                    matches!(wrong_tenant_res, Err(Error::Unauthentic { tenant: t, .. }) if t == other_tenant),
+                    "expected Unauthentic for other_tenant, got {:?}",
+                    wrong_tenant_res
+                );
+
+                // Flipping any single bit anywhere in header or ciphertext is rejected.
+                let mut tampered = wrapped.clone();
+                tampered.0[flip_pos] ^= 1u8 << flip_bit;
+                let tampered_res = kms.unwrap_now(tenant, &tampered);
+                prop_assert!(
+                    matches!(tampered_res, Err(Error::Unauthentic { tenant: t, .. }) if t == tenant),
+                    "expected Unauthentic for tampered envelope, got {:?}",
+                    tampered_res
+                );
+
+                // Truncated and extended envelopes are rejected.
+                let short = Wrapped(wrapped.0[..truncate_to].to_vec());
+                let short_res = kms.unwrap_now(tenant, &short);
+                prop_assert!(
+                    matches!(short_res, Err(Error::Unauthentic { tenant: t, .. }) if t == tenant),
+                    "expected Unauthentic for truncated envelope, got {:?}",
+                    short_res
+                );
+                let mut long = wrapped.0;
+                long.push(0);
+                let long_res = kms.unwrap_now(tenant, &Wrapped(long));
+                prop_assert!(
+                    matches!(long_res, Err(Error::Unauthentic { tenant: t, .. }) if t == tenant),
+                    "expected Unauthentic for extended envelope, got {:?}",
+                    long_res
+                );
+            });
+        }
+    }
 }

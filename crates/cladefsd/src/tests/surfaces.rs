@@ -43,9 +43,6 @@ impl Services {
         let parts = root.join("parts");
         std::fs::create_dir(&parts).unwrap();
         daemon.configure_part_cache(&[parts], crate::storage::DEFAULT_PART_CACHE_BYTES).unwrap();
-        let mut config = cladefs_config::Config::default();
-        config.cas.enabled = true;
-        daemon.block_on(crate::cas::start_on(daemon, &config)).unwrap();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let peer = listener.local_addr().unwrap().to_string();
         daemon
@@ -227,14 +224,6 @@ impl Services {
             };
             client.get_part(request).await.map(drop)
         })
-    }
-
-    pub fn cas(&self, sha256: Vec<u8>) -> Result<Vec<crate::cas::proto::Digest>, tonic::Status> {
-        use crate::cas::proto::{Digest, FindMissingBlobsRequest};
-        let cas = crate::testing_control::Cas::connect(&self.control)
-            .map_err(|e| tonic::Status::unavailable(e.to_string()))?;
-        let req = FindMissingBlobsRequest { digests: vec![Digest { sha256, size: 1 }] };
-        cas.call(async |c| c.find_missing_blobs(req).await).map(|response| response.missing)
     }
 }
 

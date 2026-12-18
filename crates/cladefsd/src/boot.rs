@@ -38,6 +38,72 @@ pub(super) async fn boot_embedded(
     boot_embedded_with_vars(daemon, config, Vec::new()).await
 }
 
+/// Inspects a canonical disk or shared-volume root for a legacy POSIX WAL ring (`<root>/wal.sb`
+/// or `<root>/wal/wal.sb`), refusing symlinks, cross-device mounts, or ambiguous layouts where
+/// both locations hold a `wal.sb`.
+fn resolve_legacy_wal_dir(
+    label: &str,
+    canonical_root: &std::path::Path,
+    root_dev: u64,
+) -> anyhow::Result<std::path::PathBuf> {
+    let wal_candidate: std::path::PathBuf = canonical_root.join("wal").components().collect();
+    let (canonical_wal, wal_dev) = match host_fs::symlink_metadata(&wal_candidate) {
+        Ok(meta) => {
+            anyhow::ensure!(
+                !meta.file_type().is_symlink(),
+                "{label}: legacy WAL directory ({}) cannot be a symlink (H2)",
+                wal_candidate.display(),
+            );
+            let cw = host_fs::canonicalize(&wal_candidate).with_context(|| {
+                format!("canonicalizing legacy WAL dir for {label} ({})", wal_candidate.display())
+            })?;
+            let dev = {
+                use host_fs::MetadataExt as _;
+                host_fs::metadata(&cw).with_context(|| format!("stating {}", cw.display()))?.dev()
+            };
+            (cw, Some(dev))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (wal_candidate, None),
+        Err(err) => {
+            return Err(
+                anyhow::Error::new(err).context(format!("stating {}", wal_candidate.display()))
+            );
+        }
+    };
+    anyhow::ensure!(
+        canonical_wal == canonical_root.join("wal") && wal_dev.is_none_or(|d| d == root_dev),
+        "{label}: legacy WAL directory ({}) cannot be on a different filesystem than disk root ({})",
+        canonical_wal.display(),
+        canonical_root.display(),
+    );
+
+    let has_sb = |dir: &std::path::Path| -> anyhow::Result<bool> {
+        let sb = dir.join("wal.sb");
+        match host_fs::symlink_metadata(&sb) {
+            Ok(meta) => {
+                anyhow::ensure!(
+                    !meta.file_type().is_symlink(),
+                    "{label}: legacy WAL superblock ({}) cannot be a symlink (H2)",
+                    sb.display(),
+                );
+                Ok(true)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(anyhow::Error::new(err).context(format!("stating {}", sb.display()))),
+        }
+    };
+
+    let root_has_sb = has_sb(canonical_root)?;
+    let subdir_has_sb = wal_dev.is_some() && has_sb(&canonical_wal)?;
+    anyhow::ensure!(
+        !(root_has_sb && subdir_has_sb),
+        "{label}: ambiguous legacy WAL layout — found both {} and {}",
+        canonical_root.join("wal.sb").display(),
+        canonical_wal.join("wal.sb").display(),
+    );
+    if root_has_sb { Ok(canonical_root.to_path_buf()) } else { Ok(canonical_wal) }
+}
+
 async fn open_volume(
     daemon: &Arc<Daemon>,
     root: &std::path::Path,
@@ -149,12 +215,27 @@ pub(super) async fn boot_embedded_with_vars(
         // Once initialized, keep the first registration.
         let _ = daemon.disk_private_bytes.set(disk_private.bytes());
     }
-    let (memory, governed) = if let Some(memory) = config.memory.bytes {
+    // cladefs: a daemon given its memory governed within it as within a constant allowance, its
+    // work's bounds scaled to it ([`crate::governor::FixedBudget`], board 17698).
+    let fixed = config.memory.bytes.map(|memory| {
+        crate::governor::FixedBudget::of(
+            memory.bytes(),
+            config.bucket.upload_memory.map(cladefs_config::ByteSize::bytes),
+        )
+    });
+    let (memory, governed) = if let Some(budget) = fixed {
         cladefs_core::pages::configure_on(
             &daemon.host,
-            cladefs_core::pages::Config::with_memory(memory.bytes()),
+            cladefs_core::pages::Config::with_memory(budget.caches),
         )?;
-        (memory.bytes(), false)
+        daemon.host.local().configure_pages(budget.pages());
+        log::info!(
+            "cladefsd: memory fixed: {} MiB of caches, uploads within {} MiB, {} MiB dirty",
+            budget.caches >> 20,
+            budget.uploads >> 20,
+            budget.dirty >> 20,
+        );
+        (budget.caches, false)
     } else {
         anyhow::ensure!(!cfg!(madsim), "a simulated host is given its memory");
         let memory = crate::governor::memory_bytes().map_err(anyhow::Error::msg)?;
@@ -167,6 +248,8 @@ pub(super) async fn boot_embedded_with_vars(
     if let Some(upload_mem) = config.bucket.upload_memory {
         cladefs_core::bucket::set_upload_memory_on(&daemon.host, upload_mem.bytes())
             .map_err(anyhow::Error::msg)?;
+    } else if let Some(budget) = fixed {
+        cladefs_core::bucket::set_default_upload_memory_on(&daemon.host, budget.uploads);
     } else {
         // Clamp physical host RAM to cgroup v2 `memory.max` when governed so non-evictable upload
         // buffers stay proportional to the container/slice limit (board 17253).
@@ -182,12 +265,6 @@ pub(super) async fn boot_embedded_with_vars(
     // or serving any cell so a host never writes a newer format than the bucket's gate or wraps
     // keys under a different KMS than the bucket recorded at format/add time.
     let home = load_home_bucket_metadata(daemon).await?;
-    if let Some(path) = config.wal.loss_key_file.clone() {
-        let key = host_fs::blocking_async(move || bucket_cell::wal_loss::load_key(&path))
-            .await
-            .context("reading [wal].loss_key_file")?;
-        home.bucket.set_loss_key(key)?;
-    }
     cladefs_core::bucket::initialize_kms_on(&daemon.host, home.entry.as_ref())
         .map_err(anyhow::Error::msg)?;
     // Its bucket KMS told the identity boot verified, so that the first key it unwraps, a fork's,
@@ -275,9 +352,9 @@ pub(super) async fn boot_embedded_with_vars(
 
     crate::versions::Versions::recover_on_boot(daemon);
 
-    // Record configured `[wal].detach_idle_secs` (`None` = keep `Record::wal` attached while
+    // Record configured `[disk].detach_idle_secs` (`None` = keep `Record::wal` attached while
     // writable, board 17272).
-    let _ = daemon.wal_detach_idle.set(config.wal.detach_idle_secs.map(Duration::from_secs));
+    let _ = daemon.wal_detach_idle.set(config.disk.detach_idle_secs.map(Duration::from_secs));
     // OnceLock: boot_embedded initializes drain_mode once for this Daemon instance (board 17273).
     let _ = daemon.drain_mode.set(config.daemon.drain_mode);
 
@@ -289,55 +366,102 @@ pub(super) async fn boot_embedded_with_vars(
         Option<std::path::PathBuf>,
         std::path::PathBuf,
         Arc<local_cell::wal_volume::WalVolume>,
-    )> = if let Some(dir) = &config.wal.dir {
+    )> = if let Some(dir) = &config.disk.shared_volume_dir {
         let dir_check = dir.clone();
         let disk_checks: Vec<(String, std::path::PathBuf)> =
             pool.disks().iter().map(|d| (d.id.clone(), d.cells_dir.clone())).collect();
-        let canonical_dir = host_fs::blocking_async(move || -> anyhow::Result<_> {
-            host_fs::create_dir_all(&dir_check).with_context(|| {
-                format!("creating shared durable volume dir {}", dir_check.display())
-            })?;
-            let canonical_dir = host_fs::canonicalize(&dir_check).with_context(|| {
-                format!("canonicalizing shared durable volume dir {}", dir_check.display())
-            })?;
-            let wal_dev = {
-                use host_fs::MetadataExt as _;
-                host_fs::metadata(&canonical_dir)
-                    .with_context(|| format!("stating {}", canonical_dir.display()))?
-                    .dev()
-            };
-            // Reject incompatible legacy placement where `[wal].dir` points to a different
-            // mount/filesystem than the managed disks' `cells/` directories (checking BOTH path
-            // ancestry AND filesystem `st_dev` so nested ephemeral mounts beneath `cells/` are
-            // rejected hard; board 17308, H2).
-            for (disk_id, cells_dir) in disk_checks {
-                host_fs::create_dir_all(&cells_dir).with_context(|| {
-                    format!("creating cells dir for disk {disk_id} ({})", cells_dir.display())
+        let (canonical_dir, shared_legacy, member_legacies) =
+            host_fs::blocking_async(move || -> anyhow::Result<_> {
+                host_fs::create_dir_all(&dir_check).with_context(|| {
+                    format!("creating shared durable volume dir {}", dir_check.display())
                 })?;
-                let canonical_cells = host_fs::canonicalize(&cells_dir).with_context(|| {
-                    format!("canonicalizing cells dir for disk {disk_id} ({})", cells_dir.display())
+                let canonical_dir = host_fs::canonicalize(&dir_check).with_context(|| {
+                    format!("canonicalizing shared durable volume dir {}", dir_check.display())
                 })?;
-                let cells_dev = {
+                let wal_dev = {
                     use host_fs::MetadataExt as _;
-                    host_fs::metadata(&canonical_cells)
-                        .with_context(|| format!("stating {}", canonical_cells.display()))?
+                    host_fs::metadata(&canonical_dir)
+                        .with_context(|| format!("stating {}", canonical_dir.display()))?
                         .dev()
                 };
-                anyhow::ensure!(
-                    canonical_cells.starts_with(&canonical_dir) && cells_dev == wal_dev,
-                    "[wal].dir ({}, dev={wal_dev}) must be on the same filesystem and contain \
-                     managed disk {disk_id} cells directory ({}, dev={cells_dev}): durable \
-                     cell_dir volumes store un-uploaded WAL payloads directly in each disk's \
-                     cells/ directory; mount the durable volume at [[disks]].path (and optional \
-                     local NVMe part-cache via [disk].part_cache_dirs)",
-                    canonical_dir.display(),
-                    canonical_cells.display(),
-                );
-            }
-            Ok(canonical_dir)
-        })
-        .await?;
-        let volume = open_volume(daemon, &canonical_dir, &canonical_dir)
+                let shared_legacy =
+                    resolve_legacy_wal_dir("shared durable volume", &canonical_dir, wal_dev)?;
+                let mut seen_legacies = std::collections::HashSet::from([shared_legacy.clone()]);
+                let mut member_legacies = Vec::new();
+                // Reject incompatible placement where `[disk].shared_volume_dir` points to a
+                // different mount/filesystem than the managed disks' `cells/` directories
+                // (checking BOTH path ancestry AND filesystem `st_dev` so nested ephemeral mounts
+                // beneath `cells/` are rejected hard; board 17308, H2).
+                for (disk_id, cells_dir) in disk_checks {
+                    let disk_root = cells_dir.parent().ok_or_else(|| {
+                        anyhow::anyhow!("managed disk {disk_id} has no root directory")
+                    })?;
+                    host_fs::create_dir_all(disk_root).with_context(|| {
+                        format!("creating root dir for disk {disk_id} ({})", disk_root.display())
+                    })?;
+                    host_fs::create_dir_all(&cells_dir).with_context(|| {
+                        format!("creating cells dir for disk {disk_id} ({})", cells_dir.display())
+                    })?;
+                    let canonical_disk_root =
+                        host_fs::canonicalize(disk_root).with_context(|| {
+                            format!(
+                                "canonicalizing root dir for disk {disk_id} ({})",
+                                disk_root.display()
+                            )
+                        })?;
+                    let canonical_cells = host_fs::canonicalize(&cells_dir).with_context(|| {
+                        format!(
+                            "canonicalizing cells dir for disk {disk_id} ({})",
+                            cells_dir.display()
+                        )
+                    })?;
+                    let (disk_root_dev, cells_dev) = {
+                        use host_fs::MetadataExt as _;
+                        (
+                            host_fs::metadata(&canonical_disk_root)
+                                .with_context(|| format!("stating {}", canonical_disk_root.display()))?
+                                .dev(),
+                            host_fs::metadata(&canonical_cells)
+                                .with_context(|| format!("stating {}", canonical_cells.display()))?
+                                .dev(),
+                        )
+                    };
+                    anyhow::ensure!(
+                        canonical_cells.starts_with(&canonical_disk_root)
+                            && cells_dev == disk_root_dev,
+                        "disk {disk_id}: cells directory ({}, dev={cells_dev}) must reside on the \
+                         same filesystem inside disk root ({}, dev={disk_root_dev}) (H2)",
+                        canonical_cells.display(),
+                        canonical_disk_root.display(),
+                    );
+                    anyhow::ensure!(
+                        canonical_cells.starts_with(&canonical_dir) && cells_dev == wal_dev,
+                        "[disk].shared_volume_dir ({}, dev={wal_dev}) must be on the same filesystem \
+                         and contain managed disk {disk_id} cells directory ({}, dev={cells_dev}): \
+                         durable cell_dir volumes store un-uploaded WAL payloads directly in each \
+                         disk's cells/ directory; mount the durable volume at [[disks]].path (and \
+                         optional local NVMe part-cache via [disk].part_cache_dirs)",
+                        canonical_dir.display(),
+                        canonical_cells.display(),
+                    );
+                    let member_legacy = resolve_legacy_wal_dir(
+                        &format!("disk {disk_id}"),
+                        &canonical_disk_root,
+                        disk_root_dev,
+                    )?;
+                    if seen_legacies.insert(member_legacy.clone()) {
+                        member_legacies.push((disk_id, member_legacy));
+                    }
+                }
+                Ok((canonical_dir, shared_legacy, member_legacies))
+            })
+            .await?;
+        for (disk_id, legacy_dir) in &member_legacies {
+            retire_legacy(daemon, legacy_dir).await.with_context(|| {
+                format!("checking legacy WAL of disk {disk_id} at {}", legacy_dir.display())
+            })?;
+        }
+        let volume = open_volume(daemon, &canonical_dir, &shared_legacy)
             .await
             .with_context(|| format!("opening durable volume at {}", canonical_dir.display()))?;
         log::info!(
@@ -348,24 +472,18 @@ pub(super) async fn boot_embedded_with_vars(
         vec![(None, None, canonical_dir, volume)]
     } else {
         // Default per-disk durable volume architecture (boards 16996, 17308): open one
-        // `WalVolume` (`volume.sb` + `volume.lock`) at the root of each healthy managed disk,
-        // automatically upgrading any legacy `<disk>/wal/wal.sb` on startup by inheriting its
-        // exact RFC 9562 UUIDv7 once the legacy ring is drained.
-        let custom_wal_dirs: std::collections::HashMap<String, std::path::PathBuf> = config
-            .disks
-            .iter()
-            .enumerate()
-            .filter_map(|(i, entry)| {
-                entry.wal_dir.as_ref().map(|dir| (entry.effective_id(i), dir.clone()))
-            })
-            .collect();
+        // `WalVolume` (`volume.sb` + `volume.lock`) at the root of each healthy durable disk,
+        // automatically upgrading any legacy `<disk>/wal/wal.sb` (or `<disk>/wal.sb`) on startup
+        // by inheriting its exact RFC 9562 UUIDv7 once the legacy ring is drained.
         let mut seen_roots: std::collections::HashMap<std::path::PathBuf, String> =
             std::collections::HashMap::new();
         let mut opened = Vec::with_capacity(pool.disks().len());
         for disk in pool.disks() {
-            let eligible = config.disks.iter().enumerate().any(|(i, entry)| {
-                (entry.durable || entry.wal_dir.is_some()) && entry.effective_id(i) == disk.id
-            });
+            let eligible = config
+                .disks
+                .iter()
+                .enumerate()
+                .any(|(i, entry)| entry.durable && entry.effective_id(i) == disk.id);
             let disk_root = disk
                 .cells_dir
                 .parent()
@@ -373,7 +491,6 @@ pub(super) async fn boot_embedded_with_vars(
             let root_check = disk_root.to_path_buf();
             let cells_check = disk.cells_dir.clone();
             let disk_id_check = disk.id.clone();
-            let custom_wal_check = custom_wal_dirs.get(&disk.id).cloned();
             let (canonical_root, legacy_wal_dir) =
                 host_fs::blocking_async(move || -> anyhow::Result<_> {
                     host_fs::create_dir_all(&root_check).with_context(|| {
@@ -419,53 +536,11 @@ pub(super) async fn boot_embedded_with_vars(
                         canonical_cells.display(),
                         canonical_root.display(),
                     );
-                    // Normalize away trailing slashes / `.` so `symlink_metadata` inspects the
-                    // final path component itself rather than traversing a dangling symlink (H2).
-                    let wal_candidate: std::path::PathBuf = custom_wal_check
-                        .unwrap_or_else(|| canonical_root.join("wal"))
-                        .components()
-                        .collect();
-                    let (canonical_wal, wal_dev) = match host_fs::symlink_metadata(&wal_candidate) {
-                        Ok(meta) => {
-                            anyhow::ensure!(
-                                !meta.file_type().is_symlink(),
-                                "disk {disk_id_check}: WAL directory ({}) cannot be a symlink (H2)",
-                                wal_candidate.display(),
-                            );
-                            let cw = host_fs::canonicalize(&wal_candidate).with_context(|| {
-                                format!(
-                                    "canonicalizing wal_dir for disk {disk_id_check} ({})",
-                                    wal_candidate.display()
-                                )
-                            })?;
-                            let dev = {
-                                use host_fs::MetadataExt as _;
-                                host_fs::metadata(&cw)
-                                    .with_context(|| format!("stating {}", cw.display()))?
-                                    .dev()
-                            };
-                            (cw, Some(dev))
-                        }
-                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                            (wal_candidate, None)
-                        }
-                        Err(err) => {
-                            return Err(anyhow::Error::new(err)
-                                .context(format!("stating {}", wal_candidate.display())));
-                        }
-                    };
-                    anyhow::ensure!(
-                        (canonical_wal == canonical_root
-                            || canonical_wal == canonical_root.join("wal"))
-                            && wal_dev.is_none_or(|d| d == root_dev),
-                        "disk {disk_id_check}: WAL directory ({}) cannot be separate \
-                         from or on a different filesystem than disk root ({}): durable \
-                         cell_dir volumes store un-uploaded WAL payloads directly in each \
-                         disk's cells/ directory; mount the durable volume at [[disks]].path",
-                        canonical_wal.display(),
-                        canonical_root.display(),
-                    );
-                    let legacy_wal_dir = canonical_wal;
+                    let legacy_wal_dir = resolve_legacy_wal_dir(
+                        &format!("disk {disk_id_check}"),
+                        &canonical_root,
+                        root_dev,
+                    )?;
                     Ok((canonical_root, legacy_wal_dir))
                 })
                 .await?;
@@ -534,12 +609,17 @@ pub(super) async fn boot_embedded_with_vars(
         anyhow::bail!("[daemon].drain_mode = \"wal\" requires at least one open durable volume");
     }
 
-    if governed {
-        let gov_cfg = crate::governor::MemoryGovernorConfig::from_toml(&config.memory);
-        crate::governor::start_on(daemon, gov_cfg).map_err(anyhow::Error::msg)?;
+    match fixed {
+        Some(budget) => {
+            crate::governor::start_fixed_on(daemon, budget).map_err(anyhow::Error::msg)?;
+        }
+        None => {
+            let gov_cfg = crate::governor::MemoryGovernorConfig::from_toml(&config.memory);
+            crate::governor::start_on(daemon, gov_cfg).map_err(anyhow::Error::msg)?;
+        }
     }
 
-    // Record this host's peer site before preparing peers, CAS, or events (even on standalone
+    // Record this host's peer site before preparing peers or events (even on standalone
     // hosts with no `[peers].address` listener).
     let site = config.peers.site.clone().unwrap_or_default();
     // OnceLock: boot_embedded initializes peer_site once for this Daemon instance.
@@ -562,10 +642,6 @@ pub(super) async fn boot_embedded_with_vars(
         None => None,
     };
 
-    // cladefs: the CAS (board 15894), after peers are prepared, whose region and addresses its
-    // calls of peers name, and before the control API serves its calls.
-    crate::cas::start_on(daemon, &config).await.map_err(anyhow::Error::msg)?;
-
     // Ensure home bucket probing and object-ID allocation finished before advertising readiness or
     // serving the first control / VM RPC, propagating permanent probe/allocator failures (board
     // 16544, review 826 #4880). When `bucket.defer_warm = true` (for ephemeral containers), detach
@@ -583,6 +659,10 @@ pub(super) async fn boot_embedded_with_vars(
     // Resume any bucket-backed cell deletions whose durable `delete.bucket` + `store.deleted`
     // tombstone survived a daemon crash before `FINAL` landed in the bucket (board 16430).
     crate::cells::resume_tombstoned_deletions(daemon).await?;
+
+    // cladefs: the makings of cells made here, their heads not made as the daemon's last run
+    // ended, drained, killed or crashed: resumed before it serves (board 18522).
+    crate::cells::resume_makings(daemon).await;
 
     // Prepare the control tenants directory and bind HTTP, VM, and control listeners BEFORE
     // mounting FUSE or spawning any accept loop (review 884 #5194/#5195):

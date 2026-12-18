@@ -8,12 +8,11 @@
 //! memslot (`rmap` and `write_count`, ~10 bytes a 4 KiB page), allocated with `__vcalloc` for
 //! all of a VM's memslots at once: neither cladefsd's governor nor the VM's cgroup (no
 //! `memory.max`) bounds it, and a 10 TiB window costs ~26 GiB of it. With the TDP MMU, a VM
-//! has no shadow MMU until its guest runs a nested guest, which machined hides from it
+//! has no shadow MMU until its guest runs a nested guest, which machined hides by default
 //! (`cpu_template::no_nested_x86_template`). Without the TDP MMU (`kvm.tdp_mmu` off, or
 //! two-dimensional paging off, which it needs), KVM allocates them as each memslot is
 //! registered. Either way, a VM past [`EAGER_RMAP_WINDOWS`] of windows is refused where KVM could
-//! allocate them: on such a host, and for a guest that sees VMX or SVM (a snapshot of a machine
-//! booted before machined hid them).
+//! allocate them: on such a host, and for a guest that sees VMX or SVM.
 
 use serde::{Deserialize, Serialize};
 use tonic::Status;
@@ -28,9 +27,36 @@ const EAGER_RMAP_WINDOWS: u64 = 512 << 30;
 pub(crate) struct Exposure {
     /// All of the VM's DAX windows, in bytes.
     pub(crate) dax_window_bytes: u64,
-    /// Whether its guest sees no VMX or SVM: so for every machine machined boots, not for one
-    /// restored from a snapshot of a machine booted before board 17371.
+    /// False for explicit nesting and for snapshots predating the VMX/SVM mask.
     pub(crate) nesting_hidden: bool,
+}
+
+impl Exposure {
+    pub(crate) fn boot(dax_window_bytes: u64, nested: bool) -> Result<Self, Status> {
+        let exposure = Self { dax_window_bytes, nesting_hidden: !nested };
+        exposure.check_nesting()?;
+        Ok(exposure)
+    }
+
+    /// Before the sidecar recorded exposure, x86 guests could see VMX or SVM.
+    pub(crate) fn snapshot_nested(recorded: Option<Self>) -> bool {
+        past_any_bound() && recorded.is_none_or(|exposure| !exposure.nesting_hidden)
+    }
+
+    pub(crate) fn nested(self) -> bool {
+        Self::snapshot_nested(Some(self))
+    }
+
+    fn check_nesting(self) -> Result<(), Status> {
+        if self.nested() && self.dax_window_bytes > EAGER_RMAP_WINDOWS {
+            return Err(Status::failed_precondition(format!(
+                "{} bytes of DAX windows exceed the {EAGER_RMAP_WINDOWS} byte limit for nested \
+                 virtualization: KVM may allocate ~10 bytes of host memory per page",
+                self.dax_window_bytes
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// A host's KVM, its module parameters read by `param(module, name)` (`None`: the module or the
@@ -45,11 +71,6 @@ pub(crate) fn host() -> Kvm<Param> {
 }
 
 impl<P: Fn(&str, &str) -> std::io::Result<Option<String>>> Kvm<P> {
-    /// Refuses `windows` bytes of DAX windows for a VM booted with no VMX or SVM.
-    pub(crate) fn check_windows(&self, windows: u64) -> Result<(), Status> {
-        self.check(Exposure { dax_window_bytes: windows, nesting_hidden: true })
-    }
-
     /// Refuses a snapshot to restore whose sidecar records `recorded` (`None`: a sidecar from
     /// before board 17371), before Firecracker loads it.
     pub(crate) fn check_snapshot(&self, recorded: Option<Exposure>) -> Result<(), Status> {
@@ -92,19 +113,12 @@ impl<P: Fn(&str, &str) -> std::io::Result<Option<String>>> Kvm<P> {
         Ok(exposure)
     }
 
-    fn check(&self, exposure: Exposure) -> Result<(), Status> {
+    pub(crate) fn check(&self, exposure: Exposure) -> Result<(), Status> {
         let windows = exposure.dax_window_bytes;
         if !past_any_bound() || windows <= EAGER_RMAP_WINDOWS {
             return Ok(());
         }
-        if !exposure.nesting_hidden {
-            return Err(Status::failed_precondition(format!(
-                "{windows} bytes of DAX windows in a snapshot of a machine booted before board \
-                 17371, whose guest sees VMX or SVM: a nested guest of its would make KVM \
-                 allocate ~10 bytes of host kernel memory for each of their pages, outside every \
-                 budget; at most {EAGER_RMAP_WINDOWS} bytes, or boot the machine anew"
-            )));
-        }
+        exposure.check_nesting()?;
         if self.eager_rmaps()? {
             return Err(Status::failed_precondition(format!(
                 "{windows} bytes of DAX windows: this host's KVM has no TDP MMU (kvm.tdp_mmu, \
@@ -211,8 +225,17 @@ mod tests {
         let large = [EAGER_RMAP_WINDOWS + 1, 10 << 40, u64::MAX];
         let exposure = |w, nesting_hidden| Some(Exposure { dax_window_bytes: w, nesting_hidden });
         for w in small {
+            let nested = Exposure::boot(w, true).unwrap();
+            for recorded in [None, exposure(w, false), exposure(w, true)] {
+                assert_eq!(
+                    Exposure::snapshot_nested(recorded),
+                    lazy.check_loaded(recorded, w).unwrap().nested()
+                );
+            }
+            assert_eq!(Some(nested), exposure(w, false));
             for host in [&eager, &lazy] {
-                assert_eq!(code(host.check_windows(w)), None, "{w}");
+                assert_eq!(host.check_loaded(Some(nested), w).unwrap(), nested);
+                assert_eq!(code(host.check(Exposure::boot(w, false).unwrap())), None, "{w}");
                 assert_eq!(code(host.check_snapshot(exposure(w, false))), None, "{w}");
                 assert_eq!(
                     host.check_loaded(None, w).unwrap(),
@@ -222,9 +245,10 @@ mod tests {
             }
         }
         for w in large {
-            // Booted here: only a host without the TDP MMU refuses.
-            assert_eq!(code(eager.check_windows(w)), refused, "{w}");
-            assert_eq!(code(lazy.check_windows(w)), None, "{w}");
+            assert_eq!(code(Exposure::boot(w, true).map(drop)), refused, "{w}");
+            // With nesting hidden: only a host without the TDP MMU refuses.
+            assert_eq!(code(eager.check(Exposure::boot(w, false).unwrap())), refused, "{w}");
+            assert_eq!(code(lazy.check(Exposure::boot(w, false).unwrap())), None, "{w}");
             assert_eq!(code(eager.check_snapshot(exposure(w, true))), refused, "{w}");
             assert_eq!(code(lazy.check_snapshot(exposure(w, true))), None, "{w}");
             assert_eq!(

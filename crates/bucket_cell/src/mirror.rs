@@ -230,12 +230,6 @@ impl Pin {
         layout::encode(&Reference::of_format(self.run, format))
     }
 
-    /// The bytes of this mirror run's hold in `own`'s format (for tests).
-    #[cfg(test)]
-    fn hold(&self) -> Vec<u8> {
-        self.bytes.clone()
-    }
-
     /// Writes it again, if [`PIN_REFRESH`] passed since it was last written, by its host's clock,
     /// or `now`: false if it was reaped as stale or overwritten.
     async fn refresh(&mut self, own: &impl Bucket, now: bool) -> Result<bool, Refused> {

@@ -44,17 +44,9 @@ import json
 import sys
 from pathlib import Path
 
+from pylib.stats import fields
+
 PAGE = 4096
-
-
-def fields(path):
-    """The last stats `path` keeps, by line: `KIND: NAME=COUNT ...` as {KIND: {NAME: COUNT}}."""
-    kept = {}
-    for line in path.read_text(errors="replace").splitlines():
-        kind, _, counts = line.partition(": ")
-        kept[kind] = {name: int(count) for name, _, count in
-                      (word.partition("=") for word in counts.split()) if count.isdigit()}
-    return kept
 
 
 def log_of(stats):

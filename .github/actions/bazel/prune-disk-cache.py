@@ -5,10 +5,8 @@
 """Bounds Bazel --disk_cache and --repository_cache directories so per-job GitHub Actions caches
 fit within the repository's 10 GiB cache quota without evicting sibling jobs or shared caches.
 
-- Disk cache mode (default): matches Bazel 9's DiskCacheGarbageCollector order, skipping top-level
-  `tmp` and `gc` directories and evicting oldest regular files by (mtime_ns, relative_path) — so
-  `ac/` entries sort before `cas/` entries of equal timestamp — down to `--target-bytes` whenever
-  total size exceeds `--max-bytes`.
+- Disk cache mode (default): above the high watermark, keep whole action results and
+  their output blobs up to the target, excluding Bazel's tmp and gc directories.
 - Repository cache mode (`--repo-cache`): removes any stray `contents/` directory (unpacked repo
   contents cache disabled in CI via `--repo_contents_cache=`) and evicts whole
   `content_addressable/<algo>/<hash>/` entry directories by their `file` mtime (which Bazel's
@@ -21,6 +19,7 @@ strictly bounded with zero race against Bazel's idle GC.
 """
 
 import argparse
+import hashlib
 import os
 import shutil
 import stat
@@ -31,6 +30,149 @@ DEFAULT_DISK_MAX_BYTES = 896 * 1024 * 1024    # 896 MiB uncompressed (~300-380 M
 DEFAULT_DISK_TARGET_BYTES = 768 * 1024 * 1024  # 768 MiB uncompressed (~250-330 MiB compressed)
 DEFAULT_REPO_MAX_BYTES = 640 * 1024 * 1024    # 640 MiB compressed archives
 DEFAULT_REPO_TARGET_BYTES = 512 * 1024 * 1024  # 512 MiB compressed archives
+
+
+def metadata(path: Path):
+    # Only ActionResults and Tree messages are read. Bound a malformed reference
+    # to a large binary and leave unusually large trees out of the archive.
+    limit = 16 * 1024 * 1024
+    if path.stat().st_size > limit:
+        raise ValueError("oversized cache metadata")
+    return path.read_bytes()
+
+
+def messages(data: bytes, *numbers: int, scalars=False):
+    """Selected length-delimited fields, or varints for Timestamp components."""
+    pos = 0
+
+    def varint():
+        nonlocal pos
+        value = 0
+        for shift in range(0, 70, 7):
+            if pos >= len(data):
+                break
+            byte = data[pos]
+            pos += 1
+            value |= (byte & 127) << shift
+            if byte < 128:
+                return value
+        raise ValueError("invalid varint")
+
+    while pos < len(data):
+        tag = varint()
+        number, wire = divmod(tag, 8)
+        if not number:
+            raise ValueError("invalid tag")
+        if wire == 0:
+            value = varint()
+            if scalars and number in numbers:
+                yield number, value
+            continue
+        if wire == 2:
+            size = varint()
+        elif wire in (1, 5):
+            size = 8 if wire == 1 else 4
+        else:
+            raise ValueError("unsupported wire type")
+        end = pos + size
+        if end > len(data):
+            raise ValueError("truncated field")
+        if wire == 2 and not scalars and number in numbers:
+            yield number, data[pos:end]
+        pos = end
+
+
+def execution_ms(data: bytes) -> int:
+    """Bazel UploadManifest records wall time in ExecutedActionMetadata fields 7 and 8."""
+    def timestamp(raw):
+        parts = dict(messages(raw, 1, 2, scalars=True))
+        return parts.get(1, 0) * 1000 + parts.get(2, 0) // 1_000_000
+
+    times = dict(messages(data, 7, 8))
+    if 7 not in times or 8 not in times:
+        return 0
+    return max(0, timestamp(times[8]) - timestamp(times[7]))
+
+
+def action_details(action: Path, cas: dict[str, Path]) -> tuple[set[Path], int]:
+    """Resolve ActionResult outputs, stdout and stderr against the indexed CAS."""
+    blobs = set()
+    elapsed = 0
+
+    def resolve(digest):
+        hashes = [value for _, value in messages(digest, 1)]
+        if len(hashes) != 1:
+            raise ValueError("missing or duplicate hash")
+        key = hashes[0].decode("ascii")
+        # Bazel omits empty blobs, including the usual stdout and stderr.
+        if key == hashlib.sha256(b"").hexdigest():
+            return None
+        path = cas[key]
+        blobs.add(path)
+        return path
+
+    def output_file(output):
+        for _, digest in messages(output, 2):
+            resolve(digest)
+
+    for field, output in messages(metadata(action), 2, 3, 6, 8, 9):
+        if field == 2:
+            output_file(output)
+        elif field == 3:
+            # OutputDirectory.tree_digest points to a Tree. Its root and children
+            # are inline Directories, only their FileNodes need separate blobs.
+            trees = [d for _, d in messages(output, 3)]
+            if len(trees) != 1:
+                raise ValueError("expected a Tree")
+            tree = resolve(trees[0])
+            if tree is None:
+                continue
+            for _, directory in messages(metadata(tree), 1, 2):
+                for _, node in messages(directory, 1):
+                    output_file(node)
+        elif field == 9:
+            elapsed = execution_ms(output)
+        else:
+            resolve(output)
+    return blobs, elapsed
+
+
+def select_actions(entries, budget):
+    """Prefer saved execution time per byte. Charge shared blobs once."""
+    sizes = {path: size for _, _, size, path in entries}
+    cas = {path.name: path for _, rel, _, path in entries if rel.startswith("cas/")}
+    candidates = []
+    incomplete = 0
+    # Bazel touches AC hits. Give this build priority over stale small outputs
+    # from earlier daily snapshots so obsolete dependencies cannot accumulate.
+    recent = max(mtime for mtime, _, _, _ in entries) - 12 * 3600 * 10**9
+    for mtime, rel, size, path in entries:
+        if not rel.startswith("ac/"):
+            continue
+        try:
+            blobs, elapsed = action_details(path, cas)
+        except (KeyError, ValueError):
+            # Missing CAS entry or unreadable metadata cannot give a cache hit.
+            incomplete += 1
+            continue
+        cost = size + sum(sizes[p] for p in blobs)
+        # Allow 100 ms per hit for avoiding process setup, so cheap or
+        # untimed actions still compete and ties favor smaller results.
+        candidates.append((mtime < recent, cost / (elapsed + 100), -mtime, path, blobs))
+
+    keep = set()
+    count = 0
+    for _, _, _, path, blobs in sorted(candidates):
+        extra = blobs - keep
+        cost = sizes[path] + sum(sizes[p] for p in extra)
+        if cost <= budget:
+            budget -= cost
+            keep.add(path)
+            keep.update(extra)
+            count += 1
+    print(f"Bazel disk cache: kept {count} of {len(candidates)} complete actions, "
+          f"discarded {incomplete} incomplete actions")
+    return keep
 
 
 def prune_disk_cache(root: Path, max_bytes: int, target_bytes: int) -> tuple[int, int, int]:
@@ -66,12 +208,12 @@ def prune_disk_cache(root: Path, max_bytes: int, target_bytes: int) -> tuple[int
     if total <= max_bytes:
         return (total, 0, total)
 
-    entries.sort(key=lambda item: (item[0], item[1]))
+    keep = select_actions(entries, target_bytes)
     deleted = 0
     remaining = total
     for _, _, size, path in entries:
-        if remaining <= target_bytes:
-            break
+        if path in keep:
+            continue
         try:
             path.unlink()
             remaining -= size

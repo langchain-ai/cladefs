@@ -1,0 +1,76 @@
+{
+  "schema_version": 2,
+  "id": "2026-12-16-forkcell-ci",
+  "recorded_at": "2026-12-16T21:03:22Z",
+  "kind": "profile",
+  "title": "ForkCell during the RPC budget miss on Hotbed",
+  "tags": [
+    "forkcell",
+    "hotbed",
+    "latency"
+  ],
+  "source": {
+    "commit": "6b6a6f86de2188a9fdac6a61baee3125d7b21280",
+    "branch": "refs/pull/211/merge",
+    "dirty": false,
+    "board_task": 18488,
+    "baseline_id": null
+  },
+  "environment": {
+    "host": "vultr-ord-b92f",
+    "arch": "x86_64",
+    "os": "linux",
+    "kernel": "unknown",
+    "cpu_model": "unknown",
+    "cpus": 48,
+    "filesystem": "tmpfs",
+    "isolated_bench": false,
+    "build_config": "bazel fastbuild"
+  },
+  "command": "hotbed output ci-ci-test-rpc-d6ru --from 217 --to 236\nhotbed profile --node vultr-ord-b92f --from 1797454985000 --to 1797455004999 --format json --limit 10",
+  "cases": [
+    {
+      "suite": "latency-budget",
+      "name": "ForkCell",
+      "parameters": {
+        "level": "ordered",
+        "budget_ms": 100
+      },
+      "metrics": [
+        {
+          "name": "wall",
+          "value": 208127.075,
+          "unit": "us",
+          "direction": "informational",
+          "samples": [
+            208127.075
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "hotbed",
+      "name": "host-cpu",
+      "parameters": {
+        "host_cpus": 48,
+        "hz": 20,
+        "interval_ms": 5000
+      },
+      "metrics": [
+        {
+          "name": "samples_per_interval",
+          "value": 4772.0,
+          "unit": "count",
+          "direction": "informational",
+          "samples": [
+            4765,
+            4793,
+            4779,
+            4748
+          ]
+        }
+      ]
+    }
+  ],
+  "notes": "CI run ci-9cd89b9b/test-1. CPU count describes the physical worker. Guest count unknown. No per-call CPU or I/O attribution. Host samples cover the surrounding window across all VMs. They cannot measure time this RPC waited to run. Values are medians."
+}

@@ -4,7 +4,7 @@
 # found in the LICENSE file.
 #
 # Builds the standalone CladeFS.app macOS FSKit bundle (zero V8, zero Node.js):
-#   1. Stages or builds `unkernel-fs-hardened` (hardened AOT `wasm2c` Linux ext4/XFS kernel).
+#   1. Stages `unkernel-fs-hardened` (hardened AOT `wasm2c` Linux ext4/XFS kernel).
 #   2. Builds `libcladefs_fskit.dylib` and `cladefs-setup` via Bazel.
 #   3. Cross-builds `cladefs-lisafsd` (static musl aarch64) via Bazel (`--config=musl-aarch64`).
 #   4. Builds & signs `CladeFS.app` (embedding `CladeFSExtension.appex`) with `xcodebuild`.
@@ -30,7 +30,7 @@ if [[ -s "$UNKERNEL_W2C_BIN" ]]; then
     fi
 else
     echo "error: unkernel-fs-hardened not found at $UNKERNEL_W2C_BIN" >&2
-    echo "       Pass UNKERNEL_W2C_BIN=/path/to/unkernel-fs-hardened (built from gpl/rekernel with zero Node.js)" >&2
+    echo "       Pass UNKERNEL_W2C_BIN=/path/to/unkernel-fs-hardened (built for macOS from gpl/unkernel and gpl/wabt)" >&2
     exit 1
 fi
 

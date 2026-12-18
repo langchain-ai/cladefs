@@ -52,8 +52,7 @@ pub struct Held {
     /// cladefs: whether this claim of a record of 39 has yet to be opened by its writer
     /// (doc-33, Take): false once open, for a head of 38, a first claim (which opens at once),
     /// and a promotion's claim (whose first state is its cutover's). The writer's alone
-    /// ([`crate::Writer::holding`], of `full`): the browser client claims no record of 39
-    /// (board 16378).
+    /// ([`crate::Writer::holding`], of `full`, board 16378).
     #[cfg(feature = "full")]
     pub(crate) opens_later: bool,
     /// cladefs (review 1068 #5759): when [`take`] replaced an `Fsync::Ordered` head matching one
@@ -339,9 +338,9 @@ pub struct Taking {
     /// this `false` and are refused with [`Error::Stale`] until cutover atomically swaps `end > 0`
     /// and sets the real placement token.
     pub for_promotion: bool,
-    /// cladefs: true for a taker that writes no states (the browser client, without `full`): a
-    /// claim of a record of 39 is refused it, [`Error::Format`], on every attempt, its CAS retries
-    /// included, before anything is written (board 16378, review 706).
+    /// True for a taker that writes no states. Every attempt to claim a record of 39,
+    /// including each CAS retry, returns [`Error::Format`] before writing anything
+    /// (board 16378, review 706).
     pub without_states: bool,
     /// cladefs (format 40, board 16717): RFC 9562 UUIDv7 of this host's POSIX WAL volume, if any.
     /// When the cell's head names `wal = Some(W)`, only a taker presenting `wal == Some(W)` (or
@@ -974,21 +973,7 @@ pub(crate) async fn birth(
     head: Head,
 ) -> Result<Held, Unwritten> {
     let storage = bucket.storage_for(cell).await.map_err(Unwritten::FormatGated)?;
-    let mut head = as_made(Head { swaps: 0, ..head }, storage);
-    let bytes = match as_record(&head, None, storage) {
-        true => {
-            let (format, bytes) =
-                born_record_for_storage(&head, storage).map_err(Unwritten::FormatGated)?;
-            head.format = format;
-            bytes
-        }
-        false => {
-            let (format, bytes) =
-                head.encode_for_storage(storage).map_err(Unwritten::FormatGated)?;
-            head.format = format;
-            bytes
-        }
-    };
+    let (head, bytes) = born(head, storage).map_err(Unwritten::FormatGated)?;
     match bucket::create(bucket, &layout::head(cell), bytes).await? {
         Created::Created(version) => Ok(Held {
             head,
@@ -1000,6 +985,18 @@ pub(crate) async fn birth(
         }),
         Created::Exists(_) => Err(Unwritten::Changed),
     }
+}
+
+/// cladefs: `head` as its making at `storage` creates it ([`birth`]), and the bytes it creates: a
+/// record of 39+ ([`born_record_for_storage`]), or a head of 38 or older whole, its swaps none yet.
+fn born(head: Head, storage: u32) -> Result<(Head, Vec<u8>), Error> {
+    let mut head = as_made(Head { swaps: 0, ..head }, storage);
+    let (format, bytes) = match as_record(&head, None, storage) {
+        true => born_record_for_storage(&head, storage)?,
+        false => head.encode_for_storage(storage)?,
+    };
+    head.format = format;
+    Ok((head, bytes))
 }
 
 /// cladefs: `head` as a making at `storage` creates it, and its maker's writer keys its objects
@@ -1021,6 +1018,26 @@ pub fn as_made(head: Head, storage: u32) -> Head {
 pub fn born_record_for_storage(head: &Head, storage: u32) -> Result<(u32, Vec<u8>), Error> {
     Record::of(&Head { swaps: 0, paths: layout::Paths::NEW, ..head.clone() })
         .encode_for_storage(storage)
+}
+
+/// cladefs: `head`, a cell's head as its making plans it, encoded as its making creates it at
+/// `storage` ([`born_record_for_storage`]): what the making record of a cell made on its host keeps
+/// of it, for the next boot there to resume its making (board 18522). Read by [`planned_decode`].
+pub fn planned_encode(head: &Head, storage: u32) -> Result<Vec<u8>, Error> {
+    born(head.clone(), storage).map(|(_, bytes)| bytes)
+}
+
+/// cladefs: the planned head of `cell` that `bytes` encode, as [`planned_encode`] encoded it: as
+/// a read of the record alone joins it ([`read_record`]), with no state, its progress none.
+/// Refused as the bucket's object would be: a host's own record, but read back from its disk.
+pub fn planned_decode(cell: CellId, bytes: &[u8]) -> Result<Head, Error> {
+    match crate::states::format_of(bytes).is_some_and(|format| format >= 39) {
+        false => Head::decode(cell, bytes),
+        true => match Head::joined(cell, Record::decode(cell, bytes)?, None)? {
+            Joined::Head(head) => Ok(head),
+            Joined::Behind => Err(Error::Corrupt(format!("{cell}: a record behind none"))),
+        },
+    }
 }
 
 /// Changes `cell`'s head as `step` says of what is there, starting from `start`, until it writes
@@ -1141,9 +1158,7 @@ mod tests {
         let root = Arc::new(ObjectBucket::new(Arc::new(store), ""));
         let bucket = crate::object_bucket::RoutedBucket::unrouted(root.clone());
         let id = layout::new_wal_uuid_v7();
-        let key = extent_keys::Secret::from_bytes(&[42; 32]);
-        crate::wal_loss::declare(&*root, &key, id, "lost").await.unwrap();
-        bucket.set_loss_key(key).unwrap();
+        crate::wal_loss::declare(&*root, id, "lost").await.unwrap();
         let cell = layout::test_cell(101);
         lifecycle::create(&bucket, cell, 1).await.unwrap();
         let mut taking = Taking {

@@ -938,6 +938,7 @@ dependencies = [
  "base32_id",
  "bucket_cell",
  "cladefs_config",
+ "confine",
  "event-listener",
  "extent_device",
  "extent_frame",
@@ -974,6 +975,7 @@ dependencies = [
  "block_device",
  "bucket_cell",
  "cladefs_core",
+ "confine",
  "event-listener",
  "extent_device",
  "extent_frame",
@@ -1041,6 +1043,7 @@ dependencies = [
  "cladefs_fs",
  "cladefs_proto",
  "cladefs_wire",
+ "confine",
  "event-listener",
  "extent_device",
  "extent_frame",
@@ -1071,14 +1074,12 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
- "sha2 0.11.0",
  "tokio-stream",
  "tonic-health",
  "tower",
  "unkernel_host",
  "url",
  "zerocopy",
- "zstd",
 ]
 
 [[package]]
@@ -1159,6 +1160,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4ca0197aee26d1ae37445ee532fefce43251d24cc7c166799f4d46817f1d3973"
 dependencies = [
  "crossbeam-utils",
+]
+
+[[package]]
+name = "confine"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]
@@ -2386,6 +2394,7 @@ dependencies = [
  "rand 0.10.3",
  "rapidhash",
  "serde",
+ "serde_json",
  "thiserror",
 ]
 
@@ -4534,6 +4543,7 @@ name = "unkernel_host"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "confine",
  "libc",
  "log",
  "thiserror",

@@ -32,6 +32,8 @@ mod test_dax_disk_import;
 use test_dax_disk_import::{DiskFsKind, TestDaxDiskImport};
 mod test_dax_disk_lmdb_crash;
 use test_dax_disk_lmdb_crash::TestDaxDiskLmdbCrash;
+mod test_dax_disk_reflink;
+use test_dax_disk_reflink::TestDaxDiskReflink;
 mod test_dax_disk_resize;
 use test_dax_disk_resize::TestDaxDiskResize;
 mod test_dax_disk_rocksdb_crash;
@@ -69,6 +71,10 @@ mod guest_dax;
 mod test_ext4_loop_persists;
 #[cfg(any(feature = "host", target_os = "linux"))]
 use test_ext4_loop_persists::TestExt4LoopPersists;
+
+// cladefs: free page reporting paused until the host lets it report (board 18689).
+mod test_free_page_reporting;
+use test_free_page_reporting::TestFreePageReporting;
 
 pub enum TestOutcome {
     Pass,
@@ -236,6 +242,11 @@ pub fn test_cases() -> Vec<TestCase> {
         TestCase::new("dax-disk-xfs-10t", &[Tag::Manual], Box::new(TestDaxDisk::LargeXfs)),
         TestCase::new("dax-disk-xfs-go-link-repro", &[Tag::E2e], Box::new(TestDaxDiskGoLinkRepro)),
         TestCase::new("dax-disk-xfs-cow", &[Tag::E2e, Tag::Nightly], Box::new(TestDaxDiskCow)),
+        TestCase::new(
+            "dax-disk-xfs-reflink",
+            &[Tag::E2e, Tag::Nightly],
+            Box::new(TestDaxDiskReflink),
+        ),
         TestCase::new(
             "dax-disk-profile-16g",
             &[Tag::Manual],
@@ -409,6 +420,11 @@ pub fn test_cases() -> Vec<TestCase> {
         ),
         #[cfg(any(feature = "host", target_os = "linux"))]
         TestCase::new("ext4-loop-persists", &[Tag::Nightly], Box::new(TestExt4LoopPersists)),
+        TestCase::new(
+            "free-page-reporting-paused",
+            &[Tag::E2e, Tag::Nightly],
+            Box::new(TestFreePageReporting),
+        ),
     ]
 }
 
@@ -688,6 +704,7 @@ mod tests {
                 ("pgbench-ext4-loop-unsafe", looped),
                 ("live-migration-ephemeral-multi-hop", LINUX_ONLY_TAP),
                 ("ext4-loop-persists", looped),
+                ("free-page-reporting-paused", "Firecracker's balloon metrics"),
             ]
         );
     }

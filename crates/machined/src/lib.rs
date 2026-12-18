@@ -25,6 +25,10 @@
     not(madsim),
     any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))
 ))]
+// The service's `start_machine` future nests the shared launch sequence's async steps
+// (`vmm::firecracker`'s `launch`, `fail`, `finish`) past the default depth of 128 that its layout
+// is computed to, as cladefsd's and libcladefs's do (board 17561).
+#![recursion_limit = "256"]
 
 /// The API's messages and service, generated from its .proto.
 pub mod proto {

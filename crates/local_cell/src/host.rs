@@ -284,8 +284,9 @@ impl Host {
     }
 
     /// cladefs: returns once no cell made here has its head's making under way, as a daemon
-    /// draining waits for (board 16305): a cell told made at the Ordered level is lost only with
-    /// its host.
+    /// draining waits for (board 16305), so that its cells are born, and their commits uploaded,
+    /// before it exits. One waiting on another host's take stops as the host's buckets do, its
+    /// making kept in its cell's directory for the next boot to resume (board 18522).
     pub async fn makings_settled(&self) {
         self.takings.settled().await;
     }
@@ -345,6 +346,20 @@ impl Host {
     /// `[bucket].threads`, clamped to `1..=64`). Must be called before the bucket runtime starts.
     pub fn set_bucket_threads(&self, threads: usize) {
         self.bucket_threads.store(threads.clamp(1, 64), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Bounds this host's page cache as `options` say (a daemon given its memory, board 17698):
+    /// made with them if it isn't yet, bounded anew if it is, as a host a daemon boots on again
+    /// has it ([`crate::pages::PageCache::bound`]).
+    pub fn configure_pages(&self, options: crate::pages::Options) {
+        let mut made = false;
+        let pages = self.pages.get_or_init(|| {
+            made = true;
+            crate::pages::PageCache::new(options)
+        });
+        if !made {
+            pages.bound(options);
+        }
     }
 
     /// This host's shared cell page cache, created on first use.
@@ -430,17 +445,6 @@ pub fn create_host_on(
     kind: Kind,
 ) -> Result<(), Error> {
     create_host_with_on(host, path, description, bucket, kind, |_| Ok(()))
-}
-
-/// [`create_host_on`] on the process's default host outside `madsim`.
-#[cfg(not(madsim))]
-pub fn create_host(
-    path: &Path,
-    description: Description,
-    bucket: &str,
-    kind: Kind,
-) -> Result<(), Error> {
-    create_host_on(Host::process(), path, description, bucket, kind)
 }
 
 /// cladefs: makes a new cell at `path` on `host` as [`create_host_on`] does, `extra` writing what
@@ -539,18 +543,6 @@ pub fn create_host_at_version_on(
     )
 }
 
-/// [`create_host_at_version_on`] on the process's default host outside `madsim`.
-#[cfg(not(madsim))]
-pub fn create_host_at_version(
-    path: &Path,
-    description: Description,
-    bucket: &str,
-    kind: Kind,
-    version: u64,
-) -> Result<(), Error> {
-    create_host_at_version_on(Host::process(), path, description, bucket, kind, version)
-}
-
 /// cladefs: the cell at `path` on `host` is whole, as its maker made it ([`LocalCell::made`],
 /// TASK-196): the file saying it is not goes, durably, its maker having let it go.
 pub fn made_host_on(host: &Arc<Host>, path: &Path) -> Result<(), Error> {
@@ -583,12 +575,6 @@ pub fn made_host_on(host: &Arc<Host>, path: &Path) -> Result<(), Error> {
         }
     }
     Ok(())
-}
-
-/// [`made_host_on`] on the process's default host outside `madsim`.
-#[cfg(not(madsim))]
-pub fn made_host(path: &Path) -> Result<(), Error> {
-    made_host_on(Host::process(), path)
 }
 
 /// Marker payload written into `UNMADE` for newly minted untaken bucket roots or forks
@@ -668,11 +654,6 @@ pub fn mark_unmade_owned_head_on(
     file.set_len(payload.len() as u64)?;
     file.sync_all()?;
     host_fs::sync_dir(path)
-}
-
-/// Convenience helper marking `path`'s `UNMADE` file as [`bucket_cell::lifecycle::UnmadeHead::Untaken`].
-pub fn mark_unmade_owned_on(path: &Path) -> std::io::Result<()> {
-    mark_unmade_owned_head_on(path, bucket_cell::lifecycle::UnmadeHead::Untaken)
 }
 
 /// Inspects `path`'s `UNMADE` marker file safely (`O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, regular
@@ -945,12 +926,6 @@ pub fn left_unmade_on(host: &Host, path: &Path) {
     left_unmade_with_ownership_on(host, path, None);
 }
 
-/// [`left_unmade_on`] on the process's default host outside `madsim`.
-#[cfg(not(madsim))]
-pub fn left_unmade(path: &Path) {
-    left_unmade_on(Host::process(), path);
-}
-
 /// cladefs: whether `path` is a directory a cell's making left unmade on `host` (TASK-79.84,
 /// TASK-196, board 10506). A `stat` that fails says neither: its error, which a caller removing
 /// what is unmade must not take for "unmade", a whole cell's description unread (board 14795).
@@ -994,12 +969,6 @@ pub fn unmade_marked_host_on(host: &Host, path: &Path) -> std::io::Result<bool> 
         return Ok(true);
     }
     left_unmade
-}
-
-/// [`unmade_host_on`] on the process's default host outside `madsim`.
-#[cfg(not(madsim))]
-pub fn unmade_host(path: &Path) -> std::io::Result<bool> {
-    unmade_host_on(Host::process(), path)
 }
 
 /// cladefs: places the cell at `path` on `host` (TASK-39.7, TASK-681): a cell made here whose
@@ -1489,14 +1458,8 @@ pub fn promote_host_dir_on(
         .with_context(|| format!("converting promoted cell directory {}", path.display()))
 }
 
-/// [`place_host_on`] on the process's default host outside `madsim`.
-#[cfg(not(madsim))]
-pub fn place_host(path: &Path, token: u64, force: bool) -> Result<(), Error> {
-    place_host_on(Host::process(), path, token, force)
-}
-
 /// cladefs: places the cell in `dir` at the placement whose fencing token is `token`, its takings
-/// forced if `force`, as [`place_host`] places a host's cell: its description rewritten, durably.
+/// forced if `force`, as [`place_host_on`] places a host's cell: its description rewritten, durably.
 pub fn place<D: Dir>(dir: &D, token: u64, force: bool) -> Result<(), Error> {
     place_meta(dir, token, force).map(|_| ())
 }
@@ -1538,7 +1501,7 @@ pub fn place_open_cell(
 }
 
 /// cladefs: the fencing token of the placement of the cell at `path`, if it was placed
-/// ([`place_host`]).
+/// ([`place_host_on`]).
 pub fn host_token(path: &Path) -> Result<Option<u64>, Error> {
     Ok(cell_file(path)?.token)
 }
@@ -1776,15 +1739,6 @@ async fn delete_host_inner(
     #[cfg(all(unix, not(madsim)))]
     drop(fd);
     Ok(true)
-}
-
-/// [`delete_host_on`] on the process's default host outside `madsim`.
-#[cfg(not(madsim))]
-pub async fn delete_host(
-    path: &Path,
-    before: impl AsyncFnOnce(CellId) -> Result<(), Error>,
-) -> Result<(), Error> {
-    delete_host_on(Host::process(), path, before).await
 }
 
 /// The name a cell's description goes by as its directory goes ([`remove_cell_dir_on`]): its
@@ -2277,13 +2231,7 @@ pub fn remove_empty_cell_dir_on(
     locked.remove_if_empty(host)
 }
 
-/// [`remove_cell_dir_on`] on the process's default host outside `madsim`.
-#[cfg(not(madsim))]
-pub fn remove_cell_dir(cell_dir: &Path) -> Result<(), Error> {
-    remove_cell_dir_on(Host::process(), cell_dir)
-}
-
-/// cladefs: whether the directory at `path` is a cell's going ([`remove_cell_dir`]): its
+/// cladefs: whether the directory at `path` is a cell's going ([`remove_cell_dir_on`]): its
 /// description renamed, the rest going, a removal stopped part way among them, which removing it
 /// again finishes (board 5730).
 pub fn deleting_host(path: &Path) -> std::io::Result<bool> {
@@ -3483,7 +3431,6 @@ fn read_bounded_description_at(
     name: &std::ffi::CStr,
     display_dir: &Path,
 ) -> Result<Option<String>, Error> {
-    use std::io::Read as _;
     use std::os::fd::FromRawFd as _;
 
     // SAFETY: `dir_fd` is a valid open directory fd and `name` is NUL-terminated.
@@ -3507,31 +3454,13 @@ fn read_bounded_description_at(
     // SAFETY: `raw` is a freshly opened valid file descriptor.
     let file = unsafe { std::fs::File::from_raw_fd(raw) };
     let meta = file.metadata()?;
-    if !meta.is_file() {
-        anyhow::bail!("{}/{} is not a regular file", display_dir.display(), DELETED);
-    }
-    if meta.len() > crate::MAX_DESCRIPTION_BYTES {
-        anyhow::bail!(
-            "{}/{} exceeds {} byte description limit ({} bytes)",
-            display_dir.display(),
-            DELETED,
-            crate::MAX_DESCRIPTION_BYTES,
-            meta.len()
-        );
-    }
-    let mut bytes = Vec::with_capacity(meta.len() as usize);
-    file.take(crate::MAX_DESCRIPTION_BYTES.saturating_add(1)).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > crate::MAX_DESCRIPTION_BYTES {
-        anyhow::bail!(
-            "{}/{} grew past {} byte description limit",
-            display_dir.display(),
-            DELETED,
-            crate::MAX_DESCRIPTION_BYTES
-        );
-    }
-    let text = String::from_utf8(bytes)
-        .with_context(|| format!("decoding {}/{} as UTF-8", display_dir.display(), DELETED))?;
-    Ok(Some(text))
+    read_description(
+        file,
+        meta.is_file(),
+        meta.len(),
+        format_args!("{}/{}", display_dir.display(), DELETED),
+    )
+    .map(Some)
 }
 
 #[cfg(all(unix, not(madsim)))]
@@ -3730,7 +3659,7 @@ fn entry_exists(path: &Path) -> std::io::Result<bool> {
     }
 }
 
-/// Removes the directory of the cell at `cell_dir`, as [`remove_cell_dir`] says.
+/// Removes the directory of the cell at `cell_dir`, as [`remove_cell_dir_on`] says.
 fn remove_cell(cell_dir: &Path) -> Result<(), Error> {
     let name = DELETED;
     let deleted = cell_dir.join(name);
@@ -3887,7 +3816,7 @@ fn parent(path: &Path) -> &Path {
 }
 
 /// The changes a deletion makes to the host's file system as it removes a cell directory
-/// ([`remove_cell_dir`]): std's, each a step, which a test records, and stops after a number of, as
+/// ([`remove_cell_dir_on`]): std's, each a step, which a test records, and stops after a number of, as
 /// a crash would stop them (TASK-79.77).
 mod removals {
     use std::io;
@@ -3987,12 +3916,6 @@ pub fn host_local_checkpoint_on(
     crate::LocalCheckpoint::read(&HostDir::new_on(host, path)?).map(Some)
 }
 
-/// [`host_local_checkpoint_on`] on the process's default host outside `madsim`.
-#[cfg(not(madsim))]
-pub fn host_local_checkpoint(path: &Path) -> Result<Option<crate::LocalCheckpoint>, Error> {
-    host_local_checkpoint_on(Host::process(), path)
-}
-
 /// cladefs: makes a new ephemeral cell at `path` on `host` (doc-25, TASK-698.3).
 pub fn create_host_ephemeral_on(
     host: &Arc<Host>,
@@ -4015,61 +3938,43 @@ pub fn create_host_ephemeral_on(
     )
 }
 
-/// [`create_host_ephemeral_on`] on the process's default host outside `madsim`.
-#[cfg(not(madsim))]
-pub fn create_host_ephemeral(
-    path: &Path,
-    description: Description,
-    bucket: &str,
-    kind: Kind,
-    checkpoint: &crate::LocalCheckpoint,
-    encrypting: (&extent_frame::Secret, extent_frame::KeyId),
-    extra: impl FnOnce(&mut crate::Making<'_, HostDir>) -> Result<(), Error>,
-) -> Result<(), Error> {
-    create_host_ephemeral_on(
-        Host::process(),
-        path,
-        description,
-        bucket,
-        kind,
-        checkpoint,
-        encrypting,
-        extra,
-    )
-}
-
 /// Reads a cell description (`store` or `store.deleted`) without following symlinks, refusing
 /// non-regular files and files exceeding [`crate::MAX_DESCRIPTION_BYTES`] before allocating or
 /// parsing (review 333 #1980).
 fn read_bounded_description(path: &Path) -> Result<String, Error> {
     use host_fs::OpenOptionsExt as _;
-    use std::io::Read as _;
     let file = host_fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
     let meta = file.metadata()?;
-    if !meta.is_file() {
-        anyhow::bail!("{} is not a regular file", path.display());
+    read_description(file, meta.is_file(), meta.len(), path.display())
+}
+
+fn read_description(
+    file: impl std::io::Read,
+    regular: bool,
+    len: u64,
+    path: impl std::fmt::Display,
+) -> Result<String, Error> {
+    use std::io::Read as _;
+    if !regular {
+        anyhow::bail!("{} is not a regular file", path);
     }
-    if meta.len() > crate::MAX_DESCRIPTION_BYTES {
+    if len > crate::MAX_DESCRIPTION_BYTES {
         anyhow::bail!(
             "{} exceeds {} byte description limit ({} bytes)",
-            path.display(),
+            path,
             crate::MAX_DESCRIPTION_BYTES,
-            meta.len()
+            len
         );
     }
-    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    let mut bytes = Vec::with_capacity(len as usize);
     file.take(crate::MAX_DESCRIPTION_BYTES.saturating_add(1)).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > crate::MAX_DESCRIPTION_BYTES {
-        anyhow::bail!(
-            "{} grew past {} byte description limit",
-            path.display(),
-            crate::MAX_DESCRIPTION_BYTES
-        );
+        anyhow::bail!("{} grew past {} byte description limit", path, crate::MAX_DESCRIPTION_BYTES);
     }
-    String::from_utf8(bytes).with_context(|| format!("decoding {} as UTF-8", path.display()))
+    String::from_utf8(bytes).with_context(|| format!("decoding {} as UTF-8", path))
 }
 
 /// The description of the cell whose directory is `cell_dir`.

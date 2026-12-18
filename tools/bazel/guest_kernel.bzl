@@ -56,7 +56,8 @@ for patch in \\
     0017-dax-flush-dirty-entries-before-layout-break-delete.patch \\
     0018-dax-downgrade-pmd-entry-on-pte-cow-write-fault.patch \\
     0019-dax-revert-cow-entry-on-fault-failure.patch \\
-    0020-dax-do-not-replace-existing-shared-entry-on-read-faults.patch; do
+    0020-dax-do-not-replace-existing-shared-entry-on-read-faults.patch \\
+    0021-mm-page-reporting-let-nr-page-orders-pause-reporting.patch; do
     patch -d "$src" -p1 -s < "$root/guest/linux/patches/$patch"
 done
 
@@ -93,14 +94,15 @@ if [[ "{coverage}" == "1" ]]; then
     "$src/scripts/config" --file "$src/.config" --enable DEBUG_FS --enable GCOV_KERNEL
 fi
 
-make_args=(ARCH="{arch}")
+# Use the same linker for Kconfig probes and the build, including cross builds.
+make_args=(LD=ld.lld ARCH="{arch}")
 if [[ "{guestarch}" != "$(uname -m)" ]]; then
     make_args+=(CROSS_COMPILE="{guestarch}-linux-gnu-")
 fi
 make -C "$src" "${{make_args[@]}}" olddefconfig
 bash "$configs/check-podman.sh" "$src/.config"
 
-for opt in VIRTIO_EXTENT VIRTIO_PMEM XFS_FS SERIAL_8250_CONSOLE FTRACE BPF_EVENTS PANIC_ON_OOPS VIRTUALIZATION KVM \\
+for opt in LD_IS_LLD DEBUG_INFO_BTF VIRTIO_EXTENT VIRTIO_PMEM XFS_FS SERIAL_8250_CONSOLE FTRACE BPF_EVENTS PANIC_ON_OOPS VIRTUALIZATION KVM \\
     NFS_FS NFS_V4 NFS_V4_1 SUNRPC; do
     grep -qx "CONFIG_${{opt}}=y" "$src/.config" || {{ echo "missing CONFIG_${{opt}}=y" >&2; exit 1; }}
 done

@@ -325,7 +325,6 @@ impl DiskPool {
                 dirty_budget: None,
                 placement: cladefs_core::config::PlacementSpec::ReadWrite,
                 durable: false,
-                wal_dir: None,
             })
             .collect();
         Self::open(host, &entries, &DiskDefaultsConfig::default(), false)
@@ -393,21 +392,6 @@ impl DiskPool {
     /// All `<disk>/cells` root directories.
     pub(crate) fn cell_roots(&self) -> Vec<PathBuf> {
         self.disks.iter().map(|d| d.cells_dir.clone()).collect()
-    }
-
-    /// cladefs: the root of the managed disk the CAS keeps its packs on (board 15894): the one
-    /// whose ID is `id`, or the first.
-    pub(crate) fn cas_root(&self, id: Option<&str>) -> Result<PathBuf, String> {
-        let disk = match id {
-            Some(id) => self.disks.iter().find(|disk| disk.id == id),
-            None => self.disks.first(),
-        };
-        let disk = disk.ok_or_else(|| match id {
-            Some(id) => format!("cas.disk {id:?}: no managed disk of that ID is open"),
-            None => "no managed disk is open".to_owned(),
-        })?;
-        let root = disk.cells_dir.parent().ok_or("a managed disk with no root")?;
-        Ok(root.to_owned())
     }
 
     /// All `<disk>/part-cache` directories (including offline disks during degraded boot).

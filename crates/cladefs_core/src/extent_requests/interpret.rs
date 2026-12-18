@@ -371,9 +371,6 @@ fn decode_dirty_runs(
         let entry: DirtyRun = reader.obj()?;
         let offset = u64::from_le(entry.offset);
         let len = u64::from_le(entry.len);
-        if len == 0 {
-            return Err(Errno::EINVAL);
-        }
         bounds.window(offset, len)?;
         let end = offset.checked_add(len).ok_or(Errno::EINVAL)?;
         runs.push(offset..end);

@@ -217,10 +217,11 @@ const (
 	//
 	// Deprecated: Marked as deprecated in cladefs/cladefsd/v1/cladefsd.proto.
 	FsyncLevel_FSYNC_LEVEL_LOCAL FsyncLevel = 1
-	// Synced to the daemon's POSIX WAL (`[wal].dir`) with the WAL's persistent UUIDv7 CAS-recorded
-	// in `<C>head.wal` before acknowledging fsync (storage ratchet v7, board 16717). Survives host
-	// crashes and (when mounted on an attached zonal or replicated block volume) host loss until
-	// background cold uploads catch up.
+	// Synced to the daemon's durable volume (`[[disks]].durable = true` or
+	// `[disk].shared_volume_dir`) with the volume's persistent UUIDv7 CAS-recorded in `<C>head.wal`
+	// before acknowledging fsync (storage ratchet v7, board 16717). Survives host crashes and (when
+	// mounted on an attached zonal or replicated block volume) host loss until background cold
+	// uploads catch up.
 	FsyncLevel_FSYNC_LEVEL_WAL FsyncLevel = 4
 )
 
@@ -5763,8 +5764,9 @@ type GetStatsResponse struct {
 	// Hyphenated RFC 9562 UUIDv7 of this daemon's primary (first) open POSIX WAL (boards 16717,
 	// 16996), or empty if no POSIX WAL is open.
 	WalId string `protobuf:"bytes,7,opt,name=wal_id,json=walId,proto3" json:"wal_id,omitempty"`
-	// Hyphenated RFC 9562 UUIDv7s of all open POSIX WALs on this daemon (one per healthy managed
-	// disk by default, or one shared volume when `[wal].dir` is configured; board 16996).
+	// Hyphenated RFC 9562 UUIDv7s of all open durable volumes on this daemon (one per healthy
+	// durable disk by default, or one shared volume when `[disk].shared_volume_dir` is configured;
+	// board 16996).
 	WalIds        []string `protobuf:"bytes,8,rep,name=wal_ids,json=walIds,proto3" json:"wal_ids,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

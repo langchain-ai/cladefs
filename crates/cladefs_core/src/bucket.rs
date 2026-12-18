@@ -29,7 +29,8 @@ use local_cell::upload::{Failure, Runtime, UPLOAD_BYTES};
 use std::sync::Arc;
 
 /// The fencing token of `host`'s placement: configured on `host` (from TOML `[daemon].token` or
-/// CLI `--token`), else `CLADEFSD_TOKEN`. Not 0, which would fence nothing (TASK-45).
+/// CLI `--token`), else [`host_token`] (including the process host outside madsim, board 17751).
+/// Not 0, which would fence nothing (TASK-45).
 pub fn host_token_on(host: &crate::Host) -> Result<u64, Failure> {
     if let Some(token) = host.configured_token() {
         return Ok(token);
@@ -37,15 +38,24 @@ pub fn host_token_on(host: &crate::Host) -> Result<u64, Failure> {
     host_token()
 }
 
-/// The fencing token of this host's placement, `CLADEFSD_TOKEN`, which the system's control
-/// plane gives it, and which the copies of open cells here that were never placed ([`place`]) take
-/// their cells with, as open cells restored or taken here are. Not 0, which would fence nothing:
-/// a host without one keeps no cell (TASK-45).
+/// The fencing token the control plane gives this placement. Outside madsim the process
+/// host's configured token takes precedence over `CLADEFSD_TOKEN`. Copies never placed
+/// ([`place`]) take their cells with this token, as do copies restored or taken here.
+/// A host without a nonzero token keeps no cell (TASK-45).
 pub fn host_token() -> Result<u64, Failure> {
     #[cfg(not(madsim))]
-    if let Some(token) = crate::Host::process().configured_token() {
+    if let Some(token) = process_token() {
         return Ok(token);
     }
+    env_token()
+}
+
+#[cfg(not(madsim))]
+pub(crate) fn process_token() -> Option<u64> {
+    crate::Host::process().configured_token()
+}
+
+fn env_token() -> Result<u64, Failure> {
     let missing = || {
         Failure::msg(
             "no placement token: set daemon.token in TOML, --token, or CLADEFSD_TOKEN (non-zero)",
@@ -74,23 +84,25 @@ pub struct Host {
 impl Host {
     /// The host configured on `host`, or why it names none.
     pub fn from_host(host: &crate::Host) -> Result<Self, String> {
-        let bucket = crate::host_cell::host_bucket_url_on(host).ok_or_else(|| {
-            "bucket.url names no bucket: a host of cladefs's multi-node system keeps its cells in \
-             one (tests and development: memory:///NAME)"
-                .to_owned()
-        })?;
-        let token = host_token_on(host).map_err(|err| err.to_string())?;
-        Ok(Self { bucket, token })
+        Self::resolve(crate::host_cell::host_bucket_url_on(host), || host_token_on(host))
     }
 
-    /// The host the environment names, or why it names none.
+    /// The host the environment names, with process host overrides outside madsim.
     pub fn from_env() -> Result<Self, String> {
-        let bucket = crate::host_cell::host_bucket_url().ok_or_else(|| {
+        Self::resolve(crate::host_cell::host_bucket_url(), host_token)
+    }
+
+    // Look up the token only once the home bucket is known.
+    fn resolve(
+        bucket: Option<String>,
+        token: impl FnOnce() -> Result<u64, Failure>,
+    ) -> Result<Self, String> {
+        let bucket = bucket.ok_or_else(|| {
             "bucket.url names no bucket: a host of cladefs's multi-node system keeps its cells in \
              one (tests and development: memory:///NAME)"
                 .to_owned()
         })?;
-        let token = host_token().map_err(|err| err.to_string())?;
+        let token = token().map_err(|err| err.to_string())?;
         Ok(Self { bucket, token })
     }
 }
@@ -420,14 +432,8 @@ pub fn bucket_registry(url: &str) -> Result<Option<Registry>, crate::Error> {
 
 /// Authorize abandoning the unuploaded tail of all cells naming this volume.
 #[cfg(not(madsim))]
-pub fn declare_wal_lost(
-    url: &str,
-    path: &std::path::Path,
-    id: [u8; 16],
-    reason: &str,
-) -> Result<(), crate::Error> {
+pub fn declare_wal_lost(url: &str, id: [u8; 16], reason: &str) -> Result<(), crate::Error> {
     let bucket = crate::host_cell::bucket(url).map_err(crate::Error::new)?;
-    let key = bucket_cell::wal_loss::load_key(path).map_err(crate::Error::new)?;
     on_buckets(async {
         let root = bucket.own();
         if bucket_cell::identity::get(&*root)
@@ -438,7 +444,7 @@ pub fn declare_wal_lost(
                 "declare-wal-lost requires the formatted root bucket URL".into(),
             ));
         }
-        bucket_cell::wal_loss::declare(&*root, &key, id, reason).await
+        bucket_cell::wal_loss::declare(&*root, id, reason).await
     })
 }
 
@@ -484,6 +490,20 @@ pub fn ratchet_bucket(
         }
     }
     Ok((gates, ratcheted.wrote))
+}
+
+/// cladefs: metadata-only whole-bucket migration from pre-39 bucket layouts (`31..=38`, `storage`
+/// 1–5) to layout `39+` (`storage >= 6`), ratcheting `metadata.json` and converting unencrypted
+/// metadata and cell heads in place without copying segment/checkpoint/own-extent data
+/// (`cladefsctl migrate-to-states`, hotbed question 738).
+#[cfg(not(madsim))]
+pub fn migrate_bucket_to_states(
+    url: &str,
+    options: bucket_cell::migrate::Options,
+) -> Result<bucket_cell::migrate::Report, crate::Error> {
+    let bucket = crate::host_cell::bucket(url).map_err(crate::Error::new)?;
+    let own = bucket.own();
+    on_buckets(bucket_cell::migrate::migrate_bucket(&*own, options))
 }
 
 /// cladefs: the bucket numbered `number`, as this host reaches it from its own (`CLADEFSD_BUCKET`):
@@ -798,13 +818,6 @@ pub fn require_kms() -> Result<(), String> {
 pub fn bucket_kms_on(host: &crate::Host) -> Option<Arc<BucketKms<ObjectBucket>>> {
     // None had: the process refused to start (require_kms), but in a tool that needs none.
     host_keys_on(host).as_ref().ok().and_then(|keys| keys.bucket.clone())
-}
-
-/// cladefs: the host's bucket KMS, if [`kms`] is that (TASK-411.27): what shreds a tenant here
-/// ([`shred_tenant`]).
-#[cfg(not(madsim))]
-pub fn bucket_kms() -> Option<Arc<BucketKms<ObjectBucket>>> {
-    bucket_kms_on(crate::Host::process())
 }
 
 /// cladefs: `host`'s KMS ([`kms_on`]), chosen once: or why it has none.
@@ -1976,19 +1989,12 @@ pub fn ask_peers_on(
         .map_err(|_| "the host's peers are set already".to_owned())
 }
 
-/// cladefs: has the fetchers of `bucket`, the host's, made from now on ask `peers`, the hosts
-/// sharing it, for the parts they own before it (TASK-406.2): before any open cell opens. Once.
-#[cfg(not(madsim))]
-pub fn ask_peers(bucket: Arc<RoutedBucket>, peers: Arc<peers::Peers>) -> Result<(), String> {
-    ask_peers_on(crate::Host::process(), bucket, peers)
-}
-
 /// cladefs: the hosts sharing `host`'s bucket, if it asks them for parts ([`ask_peers_on`]).
 pub fn peers_on(host: &crate::Host) -> Option<Arc<peers::Peers>> {
     host.bucket_state().peers.get().map(|(_, peers)| peers.clone())
 }
 
-/// cladefs: the hosts sharing the host's bucket, if it asks them for parts ([`ask_peers`]).
+/// cladefs: the hosts sharing the host's bucket, if it asks them for parts ([`ask_peers_on`]).
 #[cfg(not(madsim))]
 pub fn peers() -> Option<Arc<peers::Peers>> {
     peers_on(crate::Host::process())
@@ -2012,15 +2018,7 @@ pub fn serving_peers_on(
     })
 }
 
-/// cladefs: what serves the hosts sharing `bucket`, the host's, the parts they ask it for, as
-/// stored (TASK-406.2): a fetcher of it, keeping what it fetches in `cache`, the host's, as its
-/// open cells' fetchers do, with them, under the host's budget, and asking no peer.
-#[cfg(not(madsim))]
-pub fn serving_peers(bucket: Arc<RoutedBucket>, cache: Arc<Cache>) -> Result<Serving, Failure> {
-    serving_peers_on(crate::Host::process(), bucket, cache)
-}
-
-/// cladefs: what serves the host's peers the parts they ask for ([`serving_peers`]).
+/// cladefs: what serves the host's peers the parts they ask for ([`serving_peers_on`]).
 #[derive(Clone)]
 pub struct Serving {
     runtime: tokio::runtime::Handle,

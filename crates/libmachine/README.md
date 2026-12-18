@@ -12,8 +12,7 @@ decisions before it came into this repo doc-31; its tasks are on the board
 **Status:** a `Machine` boots an arm64 `Image` on the board libmachine describes with a device tree:
 the framework's GICv3 and timers, PSCI, a 16550 console and virtio-PCI devices (entropy, vsock, a
 network with an egress policy, a balloon, block devices, persistent memory, and cladefs's extent
-store device with its DAX window). A bare machine (`Machine::new`) remains for instruction-level
-tests. A process has one Hypervisor.framework VM: one machine at a time.
+store device with its DAX window). A process has one Hypervisor.framework VM: one machine at a time.
 
 ## Booting Linux
 
@@ -101,9 +100,9 @@ thread) makes `run()` return `ExitReason::Stopped`. Either way the machine keeps
 
 ### Snapshots
 
-`Machine::snapshot` writes a stopped machine to a file, `Snapshot::open` checks one, and
-`Machine::restore` makes a machine from it, its RAM a copy-on-write mapping of the file (or of RAM its
-caller keeps: `restore_onto`), its guest's virtual counter going on from the snapshot's. A guest that
+`Machine::snapshot_with` writes a stopped machine to a file, `Snapshot::open` checks one, and
+`Machine::restore_with` makes a machine from it, with RAM mapped copy-on-write from the file or
+supplied by its caller. The guest's virtual counter continues from the snapshot's. A guest that
 has its agent reseeds its RNG before anything runs. Snapshot an idle guest: a command running at the
 snapshot runs on, unreachable, in every clone. Machines with a network are not snapshotted.
 `libmachine-firecracker` serves Firecracker's snapshot API with them.
@@ -138,5 +137,4 @@ themselves, saying so, when it is missing; `scripts/test.sh`'s `hvf` part fails 
 ## Tests
 
 `CLADEFS_TEST_PARTS=hvf scripts/test.sh` runs libmachine's, libmachine-firecracker's and machined's
-tests on the Mac, niced, failing on any test that skipped itself. Tests write their bare machines'
-guest programs with [dynasm](https://crates.io/crates/dynasm), never as raw bytes.
+tests on the Mac, niced, failing on any test that skipped itself.

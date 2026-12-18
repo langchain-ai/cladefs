@@ -473,10 +473,6 @@ impl Places for Layered {
 /// How often recovery starts again before it gives up on a cell as lost.
 const RESTARTS: usize = 64;
 
-/// The ring of a recovery holding no key.
-// Immutable once made: the same for every simulated host of the process.
-static KEYLESS: std::sync::LazyLock<Arc<Ring>> = std::sync::LazyLock::new(Ring::keyless);
-
 /// How many segments' footers recovery reads at once, at most: their keys are known, the head
 /// naming them, so that a recovery reads none it needs not.
 const AT_ONCE: usize = 32;
@@ -758,7 +754,7 @@ type Flight<'a> = Shared<BucketFuture<'a, Result<Option<Arc<State>>, Error>>>;
 impl<'a, B: Bucket> Checkpoints<'a, B> {
     /// Reads checkpoints from `bucket`, keeping the last `keep` read.
     pub(crate) fn new(bucket: &'a B, keep: usize) -> Self {
-        let keys = &**KEYLESS;
+        let keys = Ring::keyless_ref();
         Self { bucket, keep, read: Mutex::default(), listed: None, served: Mutex::default(), keys }
     }
 
@@ -997,11 +993,11 @@ enum CachedAuth {
     /// Decoded unauthenticated (keyless reader); cannot satisfy an encrypted reader.
     Unauthenticated,
     /// MAC-verified under `key_id` whose DEK matches `dek_tag` via SHA-256.
-    #[cfg(any(feature = "full", feature = "wasm-client"))]
+    #[cfg(feature = "full")]
     Keyed { key_id: extent_frame::KeyId, dek_tag: [u8; 32] },
 }
 
-#[cfg(any(feature = "full", feature = "wasm-client"))]
+#[cfg(feature = "full")]
 fn dek_tag(dek: &extent_keys::Secret, cell: CellId, key_id: extent_frame::KeyId) -> [u8; 32] {
     use sha2::{Digest as _, Sha256};
     let mut h = Sha256::new();
@@ -1015,7 +1011,7 @@ fn dek_tag(dek: &extent_keys::Secret, cell: CellId, key_id: extent_frame::KeyId)
 }
 
 impl CachedAuth {
-    #[cfg(any(feature = "full", feature = "wasm-client"))]
+    #[cfg(feature = "full")]
     fn from_decode(
         cell: CellId,
         reader: &dyn extent_frame::Keys,
@@ -1027,7 +1023,7 @@ impl CachedAuth {
         }
     }
 
-    #[cfg(not(any(feature = "full", feature = "wasm-client")))]
+    #[cfg(not(feature = "full"))]
     fn from_decode(
         _cell: CellId,
         _reader: &dyn extent_frame::Keys,
@@ -1040,7 +1036,7 @@ impl CachedAuth {
         if !reader.encrypted() {
             return true;
         }
-        #[cfg(any(feature = "full", feature = "wasm-client"))]
+        #[cfg(feature = "full")]
         if let Self::Keyed { key_id, dek_tag: cached } = self {
             return reader.dek(key_id).is_some_and(|dek| dek_tag(dek, cell, key_id) == cached);
         }
@@ -1775,22 +1771,45 @@ async fn state_of_origin<B: Bucket>(
     from: CellId,
     touched: &mut BTreeSet<String>,
 ) -> Result<Arc<State>, Attempt> {
-    // A head naming its own cell as its origin is corrupt; never recurse into `state_at`
-    // (board 14525).
-    if origin.parent == from {
-        return Err(own_origin(from));
+    let (key, state) = read_origin(checkpoints, origin, paths, from).await?;
+    touched.insert(key);
+    Ok(state)
+}
+
+/// An ephemeral fork keeps its origin in its local checkpoint. A retired parent's
+/// record can still name the paths without retaining the runs that once named
+/// this segment (board 18970). Use the epoch the fork pinned at creation.
+#[cfg(feature = "full")]
+pub async fn recover_ephemeral_origin(
+    bucket: &impl Bucket,
+    child: CellId,
+    origin: Origin,
+    ring: &Ring,
+) -> Result<Arc<State>, Error> {
+    let paths = head::paths(bucket, origin.parent).await?;
+    let checkpoints = Checkpoints::new(bucket, 0).holding(ring);
+    let (_, state) = read_origin(&checkpoints, origin, Some(paths), child).await?;
+    Ok(state)
+}
+
+/// A fork pins an exact checkpoint. Its identity includes the writer's epoch.
+async fn read_origin<B: Bucket>(
+    checkpoints: &Checkpoints<'_, B>,
+    origin: Origin,
+    paths: Option<layout::Paths>,
+    child: CellId,
+) -> Result<(String, Arc<State>), Error> {
+    if origin.parent == child {
+        return Err(own_origin(child));
     }
     let read =
         |key: String, paths| async move { checkpoints.read_key(&key, origin.parent, paths).await };
     match at_origin(checkpoints.bucket, origin, paths, read).await? {
         (key, Some(state)) if state.through != Some(origin.at) => {
-            Err(Attempt::Failed(Error::Corrupt(format!("{key} holds another state"))))
+            Err(Error::Corrupt(format!("{key} holds another state")))
         }
-        (key, Some(state)) => {
-            touched.insert(key);
-            Ok(state)
-        }
-        (key, None) => Err(Attempt::Failed(Error::Lost(key))),
+        (key, Some(state)) => Ok((key, state)),
+        (key, None) => Err(Error::Lost(key)),
     }
 }
 
@@ -2342,8 +2361,8 @@ impl Places for KeyReplay {
 /// (board 14525): a cell whose head names the cell itself as its origin, with no checkpoint of its
 /// own up to where it needs one. No writer makes such a head since forks are of versions alone, into
 /// other cells (2026-11-18): a crafted or corrupt one.
-fn own_origin(cell: CellId) -> Attempt {
-    Attempt::Failed(Error::Corrupt(format!("{cell}'s head names the cell itself as its origin")))
+fn own_origin(cell: CellId) -> Error {
+    Error::Corrupt(format!("{cell}'s head names the cell itself as its origin"))
 }
 
 /// Reads only a checkpoint's tail (`object::tail`) and decodes its `TableFooter` and extent-less
@@ -2550,7 +2569,7 @@ async fn attempt_keys<B: Bucket>(
             base = Some((key, tail, footer));
         }
         (None, None) => {}
-        (None, Some(origin)) if origin.parent == cell => return Err(own_origin(cell)),
+        (None, Some(origin)) if origin.parent == cell => return Err(own_origin(cell).into()),
         (None, Some(origin)) => {
             let paths = head.as_ref().and_then(|head| head.origin_paths);
             let read =
@@ -2772,7 +2791,7 @@ async fn walk_keys<B: Bucket>(
             touched.insert(layout::head(cell));
             match head.origin() {
                 None => {}
-                Some(origin) if origin.parent == cell => return Err(own_origin(cell)),
+                Some(origin) if origin.parent == cell => return Err(own_origin(cell).into()),
                 Some(origin) => {
                     let read = |key: String, _| async move {
                         checkpoint_tail(bucket, &key, origin.parent).await

@@ -204,8 +204,13 @@ impl DiskFlusher {
 /// thread per [`HostDisk`] (or by its writers if it has none), evicted together. One for the
 /// process ([`shared`]), which the extent daemon governs.
 pub struct PageCache {
-    /// What it was made with: its expiry, and the least of its bounds ([`PageCache::size_to`]).
+    /// What it was made with: its expiry.
     options: Options,
+    /// The least of its dirty bounds, [`Options::background`] and [`Options::hard`], which a
+    /// governor sizes it no lower than ([`PageCache::size_to`]): `options`' unless bounded since
+    /// ([`PageCache::bound`]).
+    floor_background: AtomicU64,
+    floor_hard: AtomicU64,
     /// Its bounds as they are: [`Options::background`], [`Options::hard`] and [`Options::most`],
     /// raised from `options`' by a governor as memory allows ([`PageCache::size_to`]).
     background: AtomicU64,
@@ -316,6 +321,8 @@ impl PageCache {
         frames.set_spare_cap(spare_slab_cap(options.most));
         Arc::new(Self {
             options,
+            floor_background: AtomicU64::new(options.background),
+            floor_hard: AtomicU64::new(options.hard),
             background: AtomicU64::new(options.background),
             hard: AtomicU64::new(options.hard),
             most: AtomicU64::new(options.most),
@@ -432,12 +439,29 @@ impl PageCache {
     /// `room` even below `Options::default().most` (board 6001), while dirty thresholds
     /// (`background` and `hard`) keep their floors so write-back and throttling continue to work.
     pub fn size_to(&self, room: u64) {
-        let floors = self.options;
-        self.background.store((room / 10).max(floors.background), Ordering::Relaxed);
-        self.hard.store((room / 5).max(floors.hard), Ordering::Relaxed);
+        let floor_background = self.floor_background.load(Ordering::Relaxed);
+        let floor_hard = self.floor_hard.load(Ordering::Relaxed);
+        self.background.store((room / 10).max(floor_background), Ordering::Relaxed);
+        self.hard.store((room / 5).max(floor_hard), Ordering::Relaxed);
         self.most.store(room, Ordering::Relaxed);
         self.frames.set_spare_cap(spare_slab_cap(room));
         self.drained();
+    }
+
+    /// cladefs: bounds it as `options` say from now on, its dirty bounds' floors among them, as a
+    /// cache made with them would be (a daemon given its memory, board 17698): its expiry stays
+    /// what it was made with.
+    pub fn bound(&self, options: Options) {
+        self.floor_background.store(options.background, Ordering::Relaxed);
+        self.floor_hard.store(options.hard, Ordering::Relaxed);
+        self.background.store(options.background, Ordering::Relaxed);
+        self.hard.store(options.hard, Ordering::Relaxed);
+        self.most.store(options.most, Ordering::Relaxed);
+        self.frames.set_spare_cap(spare_slab_cap(options.most));
+        self.drained();
+        if self.bytes() > options.most {
+            self.evict_to(options.most);
+        }
     }
 
     fn background(&self) -> u64 {

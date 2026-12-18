@@ -24,6 +24,7 @@
 
 use crate::Daemon;
 use crate::control::saying;
+use crate::control::status as control_errno;
 use bucket_cell::Bucket as _;
 use bucket_cell::Writer;
 use bucket_cell::batch::{Commit, SegmentBuilder};
@@ -117,10 +118,10 @@ struct Progress {
 }
 
 /// RAII guard preventing promotion from racing with cell deletion (`DeleteCell` / `DropCell`).
-pub(super) struct DeleteGuard {
-    daemon: Arc<Daemon>,
-    path: PathBuf,
-}
+pub(super) type DeleteGuard = crate::cells::PathSlot<Deleting>;
+
+/// Only this module can construct a reservation for this registry.
+pub(super) struct Deleting(());
 
 pub(super) fn guard_delete(daemon: &Arc<Daemon>, path: &Path) -> Result<DeleteGuard, Errno> {
     let mut entries = daemon.promotions.entries.lock().unwrap();
@@ -128,14 +129,14 @@ pub(super) fn guard_delete(daemon: &Arc<Daemon>, path: &Path) -> Result<DeleteGu
         return Err(Errno::EBUSY);
     }
     entries.insert(path.to_owned(), Entry::Deleting);
-    Ok(DeleteGuard { daemon: Arc::clone(daemon), path: path.to_owned() })
+    Ok(DeleteGuard::new(daemon, path, Deleting(())))
 }
 
-impl Drop for DeleteGuard {
-    fn drop(&mut self) {
-        let mut entries = self.daemon.promotions.entries.lock().unwrap();
-        if let Some(Entry::Deleting) = entries.get(&self.path) {
-            entries.remove(&self.path);
+impl crate::cells::DeleteReservation for Deleting {
+    fn release_delete(&self, daemon: &Daemon, path: &Path) {
+        let mut entries = daemon.promotions.entries.lock().unwrap();
+        if let Some(Entry::Deleting) = entries.get(path) {
+            entries.remove(path);
         }
     }
 }
@@ -222,10 +223,6 @@ fn bucket_backed_refusal(rpc: &str) -> Status {
         Errno::ENOTSUP,
         format!("{rpc} serves ephemeral cells only; cell is already bucket-backed"),
     )
-}
-
-fn control_errno(errno: Errno) -> Status {
-    crate::control::status(errno)
 }
 
 fn failure_status(what: &str, err: Failure) -> Status {
@@ -1953,34 +1950,4 @@ pub async fn abort_on(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), Status>
     .await
     .map_err(control_errno)?;
     Ok(())
-}
-
-/// Test helper: waits until an active pre-copy promotion on `path` has uploaded at least `count`
-/// extents, so pre-copy tests verify the reuse/delta/final_frees path deterministically instead of
-/// sleeping (review 231 finding 1170).
-#[cfg(test)]
-pub(crate) async fn wait_precopied(daemon: &Daemon, path: &Path, count: usize) -> usize {
-    let key = crate::cells::cell_dir_key(path);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        let active = {
-            let entries = daemon.promotions.entries.lock().unwrap();
-            match entries.get(&key) {
-                Some(Entry::Active(active)) => Some(Arc::clone(active)),
-                _ => None,
-            }
-        };
-        if let Some(active) = active {
-            let uploaded = active.uploaded.lock().await.len();
-            if uploaded >= count {
-                return uploaded;
-            }
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "pre-copy on {} did not upload {count} extents within 5s",
-            path.display()
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
 }

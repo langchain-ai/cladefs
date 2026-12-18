@@ -115,8 +115,8 @@ groups:
           severity: critical
         annotations:
           summary: "disk {{ $labels.device }} on {{ $labels.instance }}: free space under its headroom"
-      # POSIX WAL device ([wal].dir) running low on remaining space: cold uploads are lagging or
-      # the WAL volume is undersized for the host's concurrent FSYNC_LEVEL_WAL workload.
+      # Durable volume running low on remaining space: cold uploads are lagging or
+      # the durable volume is undersized for the host's concurrent FSYNC_LEVEL_WAL workload.
       - alert: CladefsdWalSpaceLow
         expr: cladefsd_wal_device_size_bytes{job="cladefsd"} > 0 and (cladefsd_wal_device_free_bytes{job="cladefsd"} / cladefsd_wal_device_size_bytes{job="cladefsd"}) < 0.20
         for: 5m

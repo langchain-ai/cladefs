@@ -15,6 +15,7 @@ import unittest
 from pathlib import Path
 
 from script import SCRIPTS
+from pylib.git_repo_case import GitRepoCase
 
 VMM_MANIFEST = '[package]\nname = "vmm"\n\n[features]\ncladefs = []\n\n[dependencies]\nlibc = "0.2"\n'
 # As vendor/firecracker's: one codegen unit for every crate in every profile.
@@ -145,7 +146,7 @@ class FirecrackerCargoTest(unittest.TestCase):
         self.assertEqual((done.returncode, done.stdout), (0, f"{self.tree}\n"))
 
 
-class FirecrackerLockHookTest(unittest.TestCase):
+class FirecrackerLockHookTest(GitRepoCase):
     """Board 10216: scripts/hooks/pre-commit refuses a commit touching Cargo.lock, a workspace
     manifest or the guest harness's while vendor/firecracker.lock or guest/tests/Cargo.lock is stale
     or unstaged, and stays fast (no cargo call) when no dependency file is staged. The guest
@@ -155,15 +156,12 @@ class FirecrackerLockHookTest(unittest.TestCase):
     FIRECRACKER_CHECK = "firecracker-cargo.sh --check"
 
     def setUp(self):
-        scratch = tempfile.TemporaryDirectory()
-        self.addCleanup(scratch.cleanup)
-        self.repo = Path(scratch.name).resolve() / "cladefs"
+        super().setUp()
+        self.repo = self.directory.resolve() / "cladefs"
         self.repo.mkdir()
-        self.git("init", "-q", "-b", "main")
-        self.git("config", "user.name", "Test")
-        self.git("config", "user.email", "test@example.com")
+        self.init_repo()
         self.git("config", "core.hooksPath", str(self.HOOK.parent))
-        self.calls = Path(scratch.name) / "hook-calls"
+        self.calls = self.directory / "hook-calls"
         (self.repo / "scripts").mkdir()
         # Fake firecracker-cargo.sh: records every call and fails --check when $STALE is set.
         script = self.repo / "scripts" / "firecracker-cargo.sh"
@@ -177,7 +175,7 @@ class FirecrackerLockHookTest(unittest.TestCase):
         )
         script.chmod(0o755)
         # Fake cargo: records every call and fails `metadata --locked` when $GUEST_STALE is set.
-        bin_ = Path(scratch.name) / "bin"
+        bin_ = self.directory / "bin"
         bin_.mkdir()
         (bin_ / "cargo").write_text(
             '#!/usr/bin/env bash\necho "cargo $*" >> "$HOOK_CALLS"\n'
@@ -199,15 +197,6 @@ class FirecrackerLockHookTest(unittest.TestCase):
         guest = self.repo / "guest/tests/Cargo.toml"
         self.guest_checks = [f"cargo metadata --locked --offline --format-version 1 --manifest-path {guest}",
                              f"cargo metadata --locked --format-version 1 --manifest-path {guest}"]
-
-    def git(self, *args):
-        return subprocess.run(["git", "-C", self.repo, *args], check=True, capture_output=True,
-                              text=True).stdout.strip()
-
-    def write(self, path, text):
-        file = self.repo / path
-        file.parent.mkdir(parents=True, exist_ok=True)
-        file.write_text(text)
 
     def commit(self, message, **env):
         return subprocess.run(

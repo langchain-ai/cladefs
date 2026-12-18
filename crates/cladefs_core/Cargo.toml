@@ -19,6 +19,7 @@ async-trait.workspace = true
 base32_id.workspace = true
 bucket_cell.workspace = true
 cladefs_config.workspace = true
+confine.workspace = true
 event-listener.workspace = true
 extent_frame.workspace = true
 extent_keys.workspace = true

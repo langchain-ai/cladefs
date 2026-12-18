@@ -9,6 +9,7 @@
 //! zeroed pages stay zeroed across persists, and supports `persist()` while paused to write
 //! private/given-back pages into the memory cell and remap them shared.
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::net::Shutdown;
 use std::ops::Range;
@@ -37,37 +38,121 @@ const PERSIST_TIMEOUT: Duration = Duration::from_secs(120);
 /// Maximum time a single framed write to the memory backend may block.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Result returned by `cladefsd`'s memory backend after [`MemoryBackend::persist`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PersistedMemory {
-    pub tenant: u64,
-    pub cell: u64,
-    pub version: u64,
-    pub ephemeral: bool,
+pub use protocol::PersistedMemory;
+
+/// Disjoint, coalesced `[start, end)` interval set backed by a `BTreeMap` for O(log N) coverage
+/// tracking across initial `ToVmm::Map` frames (review 283 finding 1642).
+#[derive(Default)]
+struct IntervalSet(BTreeMap<u64, u64>);
+
+impl IntervalSet {
+    fn insert(&mut self, mut start: u64, mut end: u64) {
+        if start >= end {
+            return;
+        }
+        if let Some((&prev_start, &prev_end)) = self.0.range(..=start).next_back()
+            && prev_end >= start
+        {
+            self.0.remove(&prev_start);
+            start = prev_start;
+            end = end.max(prev_end);
+        }
+        let overlapping: Vec<u64> = self.0.range(start..=end).map(|(&k, _)| k).collect();
+        for k in overlapping {
+            let v = self.0.remove(&k).expect("key found in range");
+            end = end.max(v);
+        }
+        self.0.insert(start, end);
+    }
+
+    fn remove(&mut self, start: u64, end: u64) {
+        if start >= end {
+            return;
+        }
+        if let Some((&prev_start, &prev_end)) = self.0.range(..start).next_back()
+            && prev_end > start
+        {
+            self.0.insert(prev_start, start);
+            if prev_end > end {
+                self.0.insert(end, prev_end);
+                return;
+            }
+        }
+        let overlapping: Vec<(u64, u64)> =
+            self.0.range(start..end).map(|(&k, &v)| (k, v)).collect();
+        for (k, v) in overlapping {
+            self.0.remove(&k);
+            if v > end {
+                self.0.insert(end, v);
+            }
+        }
+    }
+
+    fn intersect(&self, start: u64, end: u64) -> Vec<Range<u64>> {
+        if start >= end {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        if let Some((&_prev_start, &prev_end)) = self.0.range(..start).next_back()
+            && prev_end > start
+        {
+            out.push(start..prev_end.min(end));
+        }
+        for (&k, &v) in self.0.range(start..end) {
+            out.push(k..v.min(end));
+        }
+        out
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    fn to_vec(&self) -> Vec<Range<u64>> {
+        self.0.iter().map(|(&k, &v)| k..v).collect()
+    }
+
+    fn covers_all(&self, size: u64) -> bool {
+        self.0.len() == 1 && self.0.first_key_value() == Some((&0, &size))
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn first_gap(&self, size: u64) -> u64 {
+        match self.0.first_key_value() {
+            Some((&0, &end)) => end.min(size),
+            _ => 0,
+        }
+    }
 }
 
+/// Tracks which ranges of guest RAM are currently backed by arena files (`Entry::File`) and which
+/// of those ranges the guest balloon has given back since the last remap (review 242 finding 1265,
+/// review 286 finding 1646).
 #[derive(Default)]
 struct Tracked {
-    file_backed: Vec<Range<u64>>,
-    given_back: Vec<Range<u64>>,
+    file_backed: IntervalSet,
+    given_back: IntervalSet,
 }
 
 impl Tracked {
     fn map_file(&mut self, range: Range<u64>) {
-        add_range(&mut self.file_backed, range.clone());
-        remove_range(&mut self.given_back, range);
+        self.file_backed.insert(range.start, range.end);
+        self.given_back.remove(range.start, range.end);
     }
 
     fn map_non_file(&mut self, range: Range<u64>) {
-        remove_range(&mut self.file_backed, range.clone());
-        remove_range(&mut self.given_back, range);
+        self.file_backed.remove(range.start, range.end);
+        self.given_back.remove(range.start, range.end);
     }
 
     fn give_back(&mut self, range: Range<u64>) {
-        for overlap in intersect_ranges(&self.file_backed, range.clone()) {
-            add_range(&mut self.given_back, overlap);
+        for overlap in self.file_backed.intersect(range.start, range.end) {
+            self.given_back.insert(overlap.start, overlap.end);
         }
-        remove_range(&mut self.file_backed, range);
+        self.file_backed.remove(range.start, range.end);
     }
 }
 
@@ -129,42 +214,20 @@ fn parse_persisted(result: &serde_json::Value) -> PersistedResult {
         };
         return PersistedResult::Err(format!("the memory backend's persist failed: {msg}"));
     }
-    let Some(tenant) = obj.get("tenant").and_then(serde_json::Value::as_u64) else {
-        return PersistedResult::ProtocolErr(format!(
-            "the memory backend's Persisted reply is missing integer field \"tenant\": {result}"
-        ));
+    use protocol::PersistedMemoryError::*;
+    let problem = match PersistedMemory::from_reply(result) {
+        Ok(memory) => return PersistedResult::Ok(memory),
+        Err(MissingInteger(field)) => format!("is missing integer field {field:?}"),
+        Err(MissingEphemeral) => "is missing boolean field \"ephemeral\"".into(),
+        Err(ZeroCell) => "named cell 0".into(),
+        Err(EphemeralVersion(version)) => {
+            format!("reported ephemeral=true with non-zero version {version}")
+        }
+        Err(MissingVersion) => "reported ephemeral=false with version 0".into(),
     };
-    let Some(cell) = obj.get("cell").and_then(serde_json::Value::as_u64) else {
-        return PersistedResult::ProtocolErr(format!(
-            "the memory backend's Persisted reply is missing integer field \"cell\": {result}"
-        ));
-    };
-    let Some(version) = obj.get("version").and_then(serde_json::Value::as_u64) else {
-        return PersistedResult::ProtocolErr(format!(
-            "the memory backend's Persisted reply is missing integer field \"version\": {result}"
-        ));
-    };
-    let Some(ephemeral) = obj.get("ephemeral").and_then(serde_json::Value::as_bool) else {
-        return PersistedResult::ProtocolErr(format!(
-            "the memory backend's Persisted reply is missing boolean field \"ephemeral\": {result}"
-        ));
-    };
-    if cell == 0 {
-        return PersistedResult::ProtocolErr(format!(
-            "the memory backend's Persisted reply named cell 0: {result}"
-        ));
-    }
-    if ephemeral && version != 0 {
-        return PersistedResult::ProtocolErr(format!(
-            "the memory backend's Persisted reply reported ephemeral=true with non-zero version {version}: {result}"
-        ));
-    }
-    if !ephemeral && version == 0 {
-        return PersistedResult::ProtocolErr(format!(
-            "the memory backend's Persisted reply reported ephemeral=false with version 0: {result}"
-        ));
-    }
-    PersistedResult::Ok(PersistedMemory { tenant, cell, version, ephemeral })
+    PersistedResult::ProtocolErr(format!(
+        "the memory backend's Persisted reply {problem}: {result}"
+    ))
 }
 
 fn check_deadline(deadline: Instant, what: &str) -> Result<Duration, String> {
@@ -285,6 +348,121 @@ fn connect_unix_within(path: &Path, deadline: Instant) -> Result<UnixStream, Str
     Ok(UnixStream::from(fd))
 }
 
+// Preserve the two wire contracts during consolidation (boards 17748–17750).
+enum Handshake {
+    Timed(Instant),
+    Firecracker(mpsc::Sender<serde_json::Value>),
+}
+
+impl Handshake {
+    fn send(&self, stream: &UnixStream, message: &FromVmm) -> Result<(), String> {
+        match self {
+            Self::Firecracker(_) => protocol::send(stream, message, &[]).map_err(|e| e.to_string()),
+            Self::Timed(deadline) => {
+                protocol::send_nonblocking(stream, message, &[], |need_poll| {
+                    let what = "writing to the memory backend during handshake";
+                    check_deadline(*deadline, what)?;
+                    if need_poll {
+                        poll_fd(stream.as_raw_fd(), libc::POLLOUT, *deadline, what)?;
+                    }
+                    Ok(())
+                })
+            }
+        }
+    }
+
+    fn receive(&self, stream: &UnixStream) -> Result<(ToVmm, Vec<File>), String> {
+        match self {
+            Self::Firecracker(_) => protocol::recv(stream).map_err(|e| e.to_string()),
+            Self::Timed(deadline) => protocol::recv_nonblocking(stream, |need_poll| {
+                let what = "waiting for the memory backend handshake";
+                check_deadline(*deadline, what)?;
+                if need_poll {
+                    poll_fd(stream.as_raw_fd(), libc::POLLIN, *deadline, what)?;
+                }
+                Ok(())
+            }),
+        }
+    }
+
+    fn map_ram(
+        &self,
+        stream: &UnixStream,
+        ram: &GuestRam,
+        tracked: &Mutex<Tracked>,
+        size: usize,
+    ) -> Result<(), String> {
+        let region = GuestRegion {
+            base_host_virt_addr: ram.host().as_ptr() as u64,
+            size,
+            offset: 0,
+            page_size: cladefs::pages::page_size() as usize,
+            pmem_id: None,
+            guest_phys_addr: None,
+        };
+        let hello = FromVmm::Handshake { regions: vec![region] };
+        self.send(stream, &hello)?;
+        // Firecracker requires complete coverage across all initial frames (board 15106).
+        let mut covered = IntervalSet::default();
+        loop {
+            let (message, fds) = self.receive(stream)?;
+            match message {
+                ToVmm::Map { id, region, entries } => {
+                    let applied = apply(ram, tracked, region, &entries, &fds);
+                    let answer = match &applied {
+                        Ok(()) => FromVmm::Mapped { id },
+                        Err(error) => FromVmm::MapRefused { id, error: error.clone() },
+                    };
+                    match self {
+                        Self::Timed(_) => {
+                            // Final notification only. Disconnect also tells the peer to stop.
+                            let _ = self.send(stream, &answer);
+                            applied?;
+                        }
+                        Self::Firecracker(_) => {
+                            self.send(stream, &answer)?;
+                            applied?;
+                            for entry in &entries {
+                                match *entry {
+                                    Entry::File { offset, len, .. }
+                                    | Entry::Zeros { offset, len } => {
+                                        covered.insert(offset, offset + len);
+                                    }
+                                    Entry::None { offset, len } => {
+                                        covered.remove(offset, offset + len);
+                                    }
+                                    Entry::Lazy { .. } => {}
+                                }
+                            }
+                        }
+                    }
+                }
+                ToVmm::Ready => {
+                    match self {
+                        Self::Timed(deadline) => {
+                            check_deadline(*deadline, "waiting for the memory backend handshake")?;
+                        }
+                        Self::Firecracker(_) => {
+                            if size > 0 && !covered.covers_all(size as u64) {
+                                let gap = covered.first_gap(size as u64);
+                                return Err(format!(
+                                    "the memory backend sent Ready before covering all {size} bytes of \
+                                     guest RAM ({} mapped span(s), first gap at {gap:#x})",
+                                    covered.len()
+                                ));
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+                other => {
+                    return Err(format!("the memory backend sent {other:?} before it was ready"));
+                }
+            }
+        }
+    }
+}
+
 impl MemoryBackend {
     /// Connects to the `ServeMemory` socket at `path`, reserves `size` bytes of guest RAM,
     /// applies the backend's initial mappings until `Ready` (bounded by [`HANDSHAKE_TIMEOUT`]),
@@ -295,80 +473,47 @@ impl MemoryBackend {
         size: usize,
         on_lost: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self, String> {
-        Self::connect_within(path, size, HANDSHAKE_TIMEOUT, on_lost)
+        Self::connect_with(
+            path,
+            size,
+            Handshake::Timed(Instant::now() + HANDSHAKE_TIMEOUT),
+            on_lost,
+        )
     }
 
-    fn connect_within(
+    fn connect_with(
         path: &Path,
         size: usize,
-        handshake_timeout: Duration,
+        handshake: Handshake,
         on_lost: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self, String> {
-        let deadline = Instant::now() + handshake_timeout;
         let ram = GuestRam::reserve(size).map_err(|e| e.to_string())?;
-        let stream = connect_unix_within(path, deadline)?;
+        let stream = match &handshake {
+            Handshake::Timed(deadline) => connect_unix_within(path, *deadline)?,
+            Handshake::Firecracker(_) => UnixStream::connect(path).map_err(|e| {
+                format!("connecting to the memory backend at {}: {e}", path.display())
+            })?,
+        };
         let tracked = Arc::new(Mutex::new(Tracked::default()));
-        let region = GuestRegion {
-            base_host_virt_addr: ram.host().as_ptr() as u64,
-            size,
-            offset: 0,
-            page_size: cladefs::pages::page_size() as usize,
-            pmem_id: None,
-            guest_phys_addr: None,
-        };
-        let handshake = FromVmm::Handshake { regions: vec![region] };
-        let fd = stream.as_raw_fd();
-        let wait_write = |need_poll: bool| {
-            let what = "writing to the memory backend during handshake";
-            check_deadline(deadline, what)?;
-            if need_poll {
-                poll_fd(fd, libc::POLLOUT, deadline, what)?;
-            }
-            Ok(())
-        };
-        let wait_read = |need_poll: bool| {
-            let what = "waiting for the memory backend handshake";
-            check_deadline(deadline, what)?;
-            if need_poll {
-                poll_fd(fd, libc::POLLIN, deadline, what)?;
-            }
-            Ok(())
-        };
-        protocol::send_nonblocking(&stream, &handshake, &[], wait_write)?;
-        loop {
-            let (message, fds) = protocol::recv_nonblocking::<ToVmm>(&stream, wait_read)?;
-            match message {
-                ToVmm::Map { id, region, entries } => {
-                    let applied = apply(&ram, &tracked, region, &entries, &fds);
-                    let answer = match &applied {
-                        Ok(()) => FromVmm::Mapped { id },
-                        Err(error) => FromVmm::MapRefused { id, error: error.clone() },
-                    };
-                    // Final notification only. Disconnect also tells the peer to stop.
-                    let _ = protocol::send_nonblocking(&stream, &answer, &[], wait_write);
-                    applied?;
-                }
-                ToVmm::Ready => {
-                    check_deadline(deadline, "waiting for the memory backend handshake")?;
-                    break;
-                }
-                other => {
-                    return Err(format!("the memory backend sent {other:?} before it was ready"));
-                }
-            }
+        handshake.map_ram(&stream, &ram, &tracked, size)?;
+        if matches!(handshake, Handshake::Timed(_)) {
+            // Switch back to blocking mode for the long-lived reader loop, with a bounded write
+            // timeout so writes cannot block indefinitely on a wedged backend (review 541 #3514).
+            stream
+                .set_nonblocking(false)
+                .map_err(|e| format!("setting memory backend blocking mode: {e}"))?;
+            stream
+                .set_read_timeout(None)
+                .map_err(|e| format!("clearing memory backend read timeout: {e}"))?;
+            stream
+                .set_write_timeout(Some(WRITE_TIMEOUT))
+                .map_err(|e| format!("setting memory backend write timeout: {e}"))?;
         }
-        // Switch back to blocking mode for the long-lived reader loop, with a bounded write
-        // timeout so writes cannot block indefinitely on a wedged backend (review 541 #3514).
-        stream
-            .set_nonblocking(false)
-            .map_err(|e| format!("setting memory backend blocking mode: {e}"))?;
-        stream
-            .set_read_timeout(None)
-            .map_err(|e| format!("clearing memory backend read timeout: {e}"))?;
-        stream
-            .set_write_timeout(Some(WRITE_TIMEOUT))
-            .map_err(|e| format!("setting memory backend write timeout: {e}"))?;
 
+        // Balloon give-back replaces only currently-accessible subranges with fresh anonymous
+        // zeros (preserving `Entry::None` holes under the RAM lock) and records any previously
+        // file-backed pages so persist zeroes them in the memory cell instead of letting old
+        // snapshot bytes reappear (review 242 finding 1265, review 367 #2168).
         let given_ram = Arc::downgrade(&ram);
         let given_tracked = Arc::clone(&tracked);
         ram.on_given_back(move |offset, len| {
@@ -399,7 +544,10 @@ impl MemoryBackend {
         let reader_lost = Arc::clone(&lost);
         let reader_pending = Arc::clone(&pending_persist);
         std::thread::Builder::new()
-            .name("libmachine-memory-backend".into())
+            .name(match handshake {
+                Handshake::Timed(_) => "libmachine-memory-backend".into(),
+                Handshake::Firecracker(_) => "memory-backend-reader".into(),
+            })
             .spawn(move || {
                 loop {
                     let Ok((message, fds)) = protocol::recv::<ToVmm>(&stream) else {
@@ -424,6 +572,12 @@ impl MemoryBackend {
                             }
                         }
                         ToVmm::Persisted { id, result } => {
+                            if let Handshake::Firecracker(tx) = &handshake {
+                                if tx.send(result).is_err() {
+                                    break;
+                                }
+                                continue;
+                            }
                             let pending =
                                 reader_pending.lock().unwrap_or_else(|e| e.into_inner()).take();
                             let Some((expected_id, tx)) = pending else {
@@ -455,12 +609,14 @@ impl MemoryBackend {
                     }
                 }
                 reader_lost.store(true, Ordering::Release);
-                reader_pending.lock().unwrap_or_else(|e| e.into_inner()).take();
-                // Final notification only. Disconnect also tells the peer to stop.
-                let _ = reader_writer
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .shutdown(Shutdown::Both);
+                if matches!(handshake, Handshake::Timed(_)) {
+                    reader_pending.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    // Final notification only. Disconnect also tells the peer to stop.
+                    let _ = reader_writer
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .shutdown(Shutdown::Both);
+                }
                 on_lost();
             })
             .map_err(|e| format!("spawning memory backend reader: {e}"))?;
@@ -496,28 +652,10 @@ impl MemoryBackend {
         if self.is_lost() {
             return Err("the memory backend went".into());
         }
-        let given_back = self.tracked.lock().unwrap_or_else(|e| e.into_inner()).given_back.clone();
+        let given_back = self.given_back();
         let file = tempfile::tempfile()
             .map_err(|e| format!("creating temporary file for private RAM pages: {e}"))?;
-        let host = self.ram.host().as_ptr();
-        let page = cladefs::pages::page_size();
-        // Hold `GuestRam`'s read lock across private-run discovery and `write_private` so no
-        // concurrent `Entry::None` remap can introduce `PROT_NONE` under the read (review 366 #2153).
-        let pages = self
-            .ram
-            .with_private_runs(&given_back, |runs| {
-                write_private(&file, runs, page, |run| {
-                    // SAFETY: `run` is guaranteed non-`PROT_NONE` under `GuestRam`'s read lock,
-                    // and `QuiescedRam` guarantees vCPUs and virtio devices are quiesced.
-                    unsafe {
-                        std::slice::from_raw_parts(
-                            host.add(run.start as usize),
-                            (run.end - run.start) as usize,
-                        )
-                    }
-                })
-            })
-            .map_err(|e| format!("writing the RAM's private pages: {e}"))?;
+        let (pages, ()) = self.write_pages(&file, &given_back, |_| ())?;
         let req_id = self.next_persist_id;
         self.next_persist_id = self
             .next_persist_id
@@ -532,13 +670,7 @@ impl MemoryBackend {
             *slot = Some((req_id, tx));
         }
         let _pending_guard = PendingPersistGuard { slot: &self.pending_persist };
-        let persist = FromVmm::Persist { id: Some(req_id), private: Some(pages) };
-        let sent = protocol::send(
-            &self.writer.lock().unwrap_or_else(|e| e.into_inner()),
-            &persist,
-            &[std::os::fd::AsRawFd::as_raw_fd(&file)],
-        );
-        drop(file);
+        let sent = self.send_persist(Some(req_id), pages, file);
         if let Err(e) = sent {
             self.mark_lost();
             return Err(e.to_string());
@@ -563,6 +695,51 @@ impl MemoryBackend {
         };
         self.tracked.lock().unwrap_or_else(|e| e.into_inner()).given_back.clear();
         Ok(result)
+    }
+
+    fn send_persist(
+        &self,
+        id: Option<u64>,
+        pages: protocol::PrivatePages,
+        file: File,
+    ) -> Result<(), protocol::FrameError> {
+        let persist = FromVmm::Persist { id, private: Some(pages) };
+        protocol::send(
+            &self.writer.lock().unwrap_or_else(|e| e.into_inner()),
+            &persist,
+            &[file.as_raw_fd()],
+        )
+    }
+
+    fn given_back(&self) -> Vec<Range<u64>> {
+        self.tracked.lock().unwrap_or_else(|e| e.into_inner()).given_back.to_vec()
+    }
+
+    fn write_pages<T>(
+        &self,
+        file: &File,
+        given_back: &[Range<u64>],
+        capture: impl FnOnce(&[Range<u64>]) -> T,
+    ) -> Result<(protocol::PrivatePages, T), String> {
+        let host = self.ram.host().as_ptr();
+        let page = cladefs::pages::page_size();
+        // Hold `GuestRam`'s read lock across private-run discovery and `write_private` so no
+        // concurrent `Entry::None` remap can introduce `PROT_NONE` under the read (review 366 #2153).
+        self.ram
+            .with_private_runs(given_back, |runs| {
+                write_private(file, runs, page, |run| {
+                    // SAFETY: `run` is guaranteed non-`PROT_NONE` under `GuestRam`'s read lock,
+                    // and `QuiescedRam` guarantees vCPUs and virtio devices are quiesced.
+                    unsafe {
+                        std::slice::from_raw_parts(
+                            host.add(run.start as usize),
+                            (run.end - run.start) as usize,
+                        )
+                    }
+                })
+                .map(|pages| (pages, capture(runs)))
+            })
+            .map_err(|e| format!("writing the RAM's private pages: {e}"))
     }
 
     fn mark_lost(&self) {
@@ -624,56 +801,88 @@ fn apply(
     Ok(())
 }
 
-fn add_range(list: &mut Vec<Range<u64>>, range: Range<u64>) {
-    if range.start >= range.end {
-        return;
-    }
-    list.push(range);
-    coalesce(list);
+/// Firecracker's Mappings protocol returns the raw JSON for its snapshot API.
+pub struct FirecrackerMemory {
+    client: MemoryBackend,
+    persisted: mpsc::Receiver<serde_json::Value>,
 }
 
-fn remove_range(list: &mut Vec<Range<u64>>, range: Range<u64>) {
-    if range.start >= range.end {
-        return;
+impl FirecrackerMemory {
+    /// The shared connection for observing backend loss while running.
+    pub fn backend(&self) -> &MemoryBackend {
+        &self.client
     }
-    let mut out = Vec::with_capacity(list.len() + 1);
-    for r in list.drain(..) {
-        if r.end <= range.start || r.start >= range.end {
-            out.push(r);
-        } else {
-            if r.start < range.start {
-                out.push(r.start..range.start);
-            }
-            if r.end > range.end {
-                out.push(range.end..r.end);
-            }
+
+    pub fn connect(
+        path: &Path,
+        size: usize,
+        on_lost: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self, String> {
+        let (tx, persisted) = mpsc::channel();
+        let client = MemoryBackend::connect_with(path, size, Handshake::Firecracker(tx), on_lost)?;
+        Ok(Self { client, persisted })
+    }
+
+    pub fn ram(&self) -> &Arc<GuestRam> {
+        self.client.ram()
+    }
+
+    pub fn is_lost(&self) -> bool {
+        self.client.is_lost()
+    }
+
+    /// Read before taking the RAM lock for a file snapshot.
+    pub fn given_back(&self) -> Vec<Range<u64>> {
+        self.client.given_back()
+    }
+
+    /// Persists the memory, the microVM paused, its devices held: its private pages (and any
+    /// previously file-backed pages discarded by the balloon) sent, and the RAM mapped anew as
+    /// the backend lists it, until it answers what it made, as Firecracker answers
+    /// `/snapshot/create` of a `Mappings` backend (quiescence verified via `quiesced`; review 550
+    /// #3553).
+    pub fn persist(
+        &mut self,
+        record: impl FnOnce(Vec<Range<u64>>),
+        quiesced: &QuiescedRam<'_>,
+    ) -> Result<serde_json::Value, String> {
+        if !quiesced.matches(&self.client.ram) {
+            return Err(
+                "Backend::persist called with a QuiescedRam token for a different Machine".into()
+            );
         }
-    }
-    *list = out;
-}
 
-fn intersect_ranges(list: &[Range<u64>], range: Range<u64>) -> Vec<Range<u64>> {
-    if range.start >= range.end {
-        return Vec::new();
-    }
-    list.iter()
-        .filter_map(|r| {
-            let start = r.start.max(range.start);
-            let end = r.end.min(range.end);
-            (start < end).then_some(start..end)
-        })
-        .collect()
-}
-
-fn coalesce(list: &mut Vec<Range<u64>>) {
-    list.retain(|r| r.start < r.end);
-    list.sort_by_key(|r| (r.start, r.end));
-    let mut merged: Vec<Range<u64>> = Vec::with_capacity(list.len());
-    for r in list.drain(..) {
-        match merged.last_mut() {
-            Some(last) if r.start <= last.end => last.end = last.end.max(r.end),
-            _ => merged.push(r),
+        if self.is_lost() {
+            return Err("the memory backend went".into());
         }
+        let given_back = self.given_back();
+        let file =
+            tempfile::tempfile().map_err(|e| format!("a file for the RAM's private pages: {e}"))?;
+        let (pages, persisted_runs) =
+            self.client.write_pages(&file, &given_back, |runs| runs.to_vec())?;
+        // Record candidate runs BEFORE sending `FromVmm::Persist`: the daemon remaps committed
+        // pages file-backed shared even when version creation subsequently fails and replies with
+        // an error on a live connection (cladefsd's `Vm::persist_inner`; review 371 #2208,
+        // review 374 #2251). Preserving them in `extra_scan` ensures the next `Diff` still scans and emits
+        // every page changed since the last file snapshot.
+        record(persisted_runs);
+        let sent = self.client.send_persist(None, pages, file);
+        if let Err(e) = sent {
+            self.client.lost.store(true, Ordering::Release);
+            return Err(e.to_string());
+        }
+        let result = match self.persisted.recv() {
+            Ok(result) => result,
+            // Translate the failure to the caller's error type.
+            Err(_) => {
+                self.client.lost.store(true, Ordering::Release);
+                return Err("the memory backend went".into());
+            }
+        };
+        if result.get("error").is_some() {
+            return Err(format!("the memory backend's persist failed: {result}"));
+        }
+        self.client.tracked.lock().unwrap_or_else(|e| e.into_inner()).given_back.clear();
+        Ok(result)
     }
-    *list = merged;
 }

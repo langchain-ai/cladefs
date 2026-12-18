@@ -20,6 +20,16 @@ if [ ! -x "$HOTBED_BIN/bazelisk" ] || ! "$HOTBED_BIN/bazelisk" --version >/dev/n
   echo "${expected}  $tmp/bazelisk" | sha256sum -c -
   install -m 0755 "$tmp/bazelisk" "$HOTBED_BIN/bazelisk"
 fi
+# Install immutable defaults beside the launcher. Forks can have different
+# memory and CPU limits from the base, so select the file at invocation.
+install -m 0644 .hotbed/build-resources.sh "$HOTBED_BIN/build-resources.sh"
+for jobs in 1 2; do
+  cat > "$HOTBED_BIN/workspace-$jobs.bazelrc" <<EOF
+startup --host_jvm_args=-Xmx2g
+startup --host_jvm_args=-XX:ActiveProcessorCount=$jobs
+build --jobs=$jobs
+EOF
+done
 # Route Bazel's output_user_root into $XDG_CACHE_HOME/bazel (inside /work) so warm base builds
 # and caches persist across forked hotbed workspaces without touching the repo tree.
 rm -f "$HOTBED_BIN/bazel"
@@ -41,16 +51,32 @@ fi
 # Gazelle repository regeneration, including builds in forked workspaces.
 export GO_REPOSITORY_USE_HOST_CACHE=1
 has_root=0
+has_jobs=0
 for arg in "$@"; do
   case "$arg" in
-    --output_user_root|--output_user_root=*|--output_base|--output_base=*) has_root=1; break ;;
+    --output_user_root|--output_user_root=*|--output_base|--output_base=*) has_root=1 ;;
+    --jobs|--jobs=*|-j|-j[0-9]*) has_jobs=1 ;;
     --) break ;;
   esac
 done
-if [ "$has_root" -eq 0 ]; then
-  exec "${HOTBED_BIN:-/work/.hotbed/bin}/bazelisk" "--output_user_root=${cache_root}" "$@"
+bin=${HOTBED_BIN:-/work/.hotbed/bin}
+if [[ $OSTYPE == linux* && ${HOTBED_CI:-} != true && -z ${CLADEFS_BAZEL_RESOURCES_SET:-} ]]; then
+  if (( has_jobs )); then
+    # Explicit parallelism also opts out of CPU pinning. Keep the heap
+    # default before caller startup flags so an explicit -Xmx wins.
+    set -- --host_jvm_args=-Xmx2g "$@"
+  else
+    source "$bin/build-resources.sh"
+    bazel_resources 2 workspace >&2
+    # ActiveProcessorCount also makes Bazel restart a server that was
+    # started with different affinity (including an explicit jobs override).
+    set -- "--bazelrc=$bin/workspace-$jobs.bazelrc" "$@"
+  fi
 fi
-exec "${HOTBED_BIN:-/work/.hotbed/bin}/bazelisk" "$@"
+if [ "$has_root" -eq 0 ]; then
+  set -- "--output_user_root=${cache_root}" "$@"
+fi
+exec "$bin/bazelisk" "$@"
 WRAPPER
 chmod 0755 "$HOTBED_BIN/bazel"
 if [ -f .bazelversion ]; then

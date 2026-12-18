@@ -40,10 +40,14 @@ _PORTABLE_EXAMPLES = [
     "cell-bench",
 ]
 
-# Native OS filesystem benchmark (measures real `host_fs`, `O_DIRECT`, and native `cladefsd` CAS).
+# Native OS filesystem benchmark (measures real `host_fs`, `O_DIRECT`, and storage subsystems).
 cladefs_rust_binary(
     name = "fs-bench",
-    srcs = ["examples/fs-bench.rs"],
+    srcs = [
+        "examples/bench/mod.rs",
+        "examples/fs-bench.rs",
+    ],
+    crate_root = "examples/fs-bench.rs",
     aliases = MADSIM_TOKIO_ALIAS,
     proc_macro_deps = _EXAMPLE_PROC_MACRO_DEPS,
     target_compatible_with = select({
@@ -56,7 +60,11 @@ cladefs_rust_binary(
 # Mandatory POSIX WAL write-path microbenchmark and phase profiler.
 cladefs_rust_binary(
     name = "wal-bench",
-    srcs = ["examples/wal-bench.rs"],
+    srcs = [
+        "examples/bench/mod.rs",
+        "examples/wal-bench.rs",
+    ],
+    crate_root = "examples/wal-bench.rs",
     aliases = MADSIM_TOKIO_ALIAS,
     proc_macro_deps = _EXAMPLE_PROC_MACRO_DEPS,
     target_compatible_with = select({

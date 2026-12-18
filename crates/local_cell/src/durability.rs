@@ -95,13 +95,6 @@ pub fn durability_lags_on(host: &crate::Host) -> Lags {
     *host.durability_lags.lock().unwrap()
 }
 
-/// cladefs: how long the process's default host's cells' commits waited to be made durable outside
-/// `madsim` ([`Lags`]).
-#[cfg(not(madsim))]
-pub fn durability_lags() -> Lags {
-    durability_lags_on(crate::Host::process())
-}
-
 /// The commits due to be made durable, which a flush takes, oldest first, and the epoch of the
 /// last.
 pub(crate) struct Due<T> {
@@ -497,26 +490,6 @@ impl<F: File> Syncs<F> {
         let dirs: Vec<&String> = self.dirs.iter().collect();
         let most = if dir.concurrent() { AT_ONCE } else { 1 };
         at_once(&dirs, most, |path| dir.sync_dir(path).with_context(|| format!("syncing {path}")))
-    }
-
-    /// The files it syncs, in order: those whose pages leave the host's page cache, and those whose
-    /// stay.
-    #[cfg(test)]
-    pub fn files(&self) -> (&[Arc<F>], &[Arc<F>]) {
-        (&self.files, &self.cached)
-    }
-
-    /// Count of `(non_cached, cached)` file sync targets, including path-backed targets
-    /// (board 12887).
-    #[cfg(test)]
-    pub fn counts(&self) -> (usize, usize) {
-        (self.files.len() + self.paths.len(), self.cached.len() + self.cached_paths.len())
-    }
-
-    /// The directories it syncs.
-    #[cfg(test)]
-    pub fn dirs(&self) -> &BTreeSet<String> {
-        &self.dirs
     }
 }
 

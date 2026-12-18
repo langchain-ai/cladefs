@@ -39,6 +39,8 @@ mod device;
 pub mod kvm;
 mod notices;
 pub mod persist;
+#[cfg(test)]
+mod proptests;
 mod sync;
 #[cfg(target_os = "linux")]
 pub mod vcpu;

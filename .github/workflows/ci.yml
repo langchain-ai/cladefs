@@ -9,18 +9,17 @@
 #
 # Pull requests run a fast, path-filtered matrix (scripts/ci-matrix.py) designed for low queue
 # pressure and <5m wall-clock:
-# - `changes` computes the matrix and runs fast git-only checks (`test-weakening`, `format-freeze`,
-#   `firecracker-forward`) in a single checkout.
+# - `changes` computes the matrix and checks the source inventory and commit history in a single checkout.
 # - Heavy auxiliary jobs (`firecracker-lock`, `deny`, `formats` proto compat, `ops-examples`,
 #   `firecracker-series`) are path-gated via `changes` outputs and never block `test` on the
 #   critical path.
 # - Rust PRs run a dedicated RPC latency job, one warm `unit` job (remaining tests, FUSE excluded), one unified Bazel
 #   `clippy` job (rustfmt + core + shuttle/loom + strict libmachine + madsim), one Bazel `madsim`
 #   job (regression seeds + 20 fresh + `cold_base`, no rule searches), `fuzz`, `shuttle`, and fast
-#   `scripts` (no submodules, no rustup, no redundant firecracker-lock, Coccinelle only when
+#   `scripts` (only unkernel, no rustup, no redundant firecracker-lock, Coccinelle only when
 #   guest/cocci changed), plus path-filtered `guest`/`go`/`firecracker`/`worker`. macOS is skipped
 #   on PRs.
-# - Heavy/post-merge checks (full 2-way workspace, soak, musl-release, frozen sim, object-stores,
+# - Heavy/post-merge checks (full workspace, soak, musl-release, frozen sim, object-stores,
 #   full macos workspace/guest, full 200-seed madsim + rule searches) run on full runs: push to
 #   main, workflow_dispatch and nightly (`schedule`), which run every job here but `formats`'
 #   proto compat, a push's alone (it compares its commits); the soak also on PRs touching what it
@@ -62,14 +61,16 @@ env:
 
 jobs:
   # Compute dynamic Linux/macOS test matrices and per-job gate flags from changed paths (PRs) or
-  # full coverage (push to main / workflow_dispatch / nightly), and run fast git-only checks
-  # (test-weakening, format-freeze, firecracker-forward) on the same fetch-depth: 0 checkout.
+  # full coverage (push to main / workflow_dispatch / nightly), and check the inventory
+  # and commit history on the same fetch-depth: 0 checkout.
   changes:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       linux: ${{ steps.matrix.outputs.linux }}
       has_linux: ${{ steps.matrix.outputs.has_linux }}
+      linux_heavy: ${{ steps.matrix.outputs.linux_heavy }}
+      has_linux_heavy: ${{ steps.matrix.outputs.has_linux_heavy }}
       macos: ${{ steps.matrix.outputs.macos }}
       has_macos: ${{ steps.matrix.outputs.has_macos }}
       run_object_stores: ${{ steps.matrix.outputs.run_object_stores }}
@@ -84,6 +85,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+      # Fail before fan-out. The scripts job also checks the full Bazel graph.
+      - name: Check subsystem source inventory
+        run: scripts/check-subsystem-verification.py --inventory-only
       - name: Compute CI matrix
         id: matrix
         env:
@@ -170,14 +174,10 @@ jobs:
         include: ${{ fromJson(needs.changes.outputs.linux) }}
     env:
       CLADEFS_TEST_PARTS: ${{ matrix.parts }}
-      CLADEFS_CLIPPY_PART: ${{ matrix.clippy_part }}
       CLADEFS_UNIT_TARGETS: ${{ matrix.unit_targets }}
       CLADEFS_WORKSPACE_TARGETS: ${{ matrix.workspace_targets }}
       CLADEFS_SKIP_FUSE: ${{ matrix.skip_fuse && '1' || '0' }}
       CLADEFS_GUEST_SUDO: ${{ matrix.parts == 'guest' && '1' || '0' }}
-      CLADEFS_MADSIM_SEEDS: ${{ matrix.madsim_seeds }}
-      CLADEFS_MADSIM_SEARCHES: ${{ matrix.madsim_searches }}
-      CLADEFS_MADSIM_SHARD: ${{ matrix.madsim_shard }}
       CLADEFS_FUZZ_SECS: ${{ matrix.fuzz_secs }}
       CLADEFS_SKIP_COCCI: ${{ matrix.skip_cocci && '1' || '0' }}
       CLADEFS_SKIP_FIRECRACKER_LOCK: ${{ matrix.skip_firecracker_lock && '1' || '0' }}
@@ -186,6 +186,80 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: ${{ matrix.submodules }}
+      - name: Install the build's tools
+        if: matrix.packages != ''
+        uses: ./.github/actions/apt-install
+        env:
+          CLADEFS_LIBCLANG_FOR_BINDGEN: ${{ matrix.parts == 'firecracker' }}
+        with:
+          packages: ${{ matrix.packages }}
+      # The workspace/unit ext4 disk imports stream a tar into `mke2fs -d -`, which e2fsprogs reads
+      # from 1.47.1 on: the runner's is 1.47.0, on which they all failed (board 16112).
+      - name: e2fsprogs, new enough for disk imports
+        if: matrix.parts == 'workspace' || matrix.parts == 'unit'
+        uses: ./.github/actions/e2fsprogs
+      - name: Bazel
+        if: matrix.use_bazel
+        uses: ./.github/actions/bazel
+        with:
+          cache-key: ${{ matrix.cache_key }}
+      - name: Test wasm2c file barriers and source bundle
+        if: matrix.parts == 'scripts'
+        run: |
+          git submodule update --init --depth 1 gpl/unkernel
+          bazel test //gpl:fd_disk_test //gpl:bundle_source_test
+      # Go's latest: go/generate.sh's buf may want a newer Go than go.mod, which `go run` would
+      # fetch. Cache Go modules explicitly via actions/cache (works on both GHA and Hotbed CI).
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: matrix.parts == 'go'
+        with:
+          go-version: stable
+          cache: false
+      - name: Cache Go modules and build cache
+        if: matrix.parts == 'go'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/cladefs-go/mod
+            ~/.cache/cladefs-go/build
+          key: go-mod-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go/go.sum', 'go/buf.sh') }}
+          restore-keys: |
+            go-mod-v1-${{ runner.os }}-${{ runner.arch }}-
+      - name: Configure Go cache paths
+        if: matrix.parts == 'go'
+        run: |
+          mkdir -p "$HOME/.cache/cladefs-go/mod" "$HOME/.cache/cladefs-go/build"
+          echo "GOMODCACHE=$HOME/.cache/cladefs-go/mod" >> "$GITHUB_ENV"
+          echo "GOCACHE=$HOME/.cache/cladefs-go/build" >> "$GITHUB_ENV"
+      - name: scripts/test.sh
+        env:
+          EXTRA_ARGS: ${{ matrix.extra_args }}
+        run: scripts/ci-linux-test.sh
+
+  test-heavy:
+    name: test (${{ matrix.name }})
+    needs: [changes]
+    if: needs.changes.outputs.has_linux_heavy == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.changes.outputs.linux_heavy) }}
+    env:
+      # ubu1 saw 6.5–6.7 GiB resident plus swap per build. Budget 2 GiB
+      # heap, 2 GiB overhead and two 2 GiB actions (build-resources.sh).
+      HOTBED_VM_MEMORY: 8G
+      CLADEFS_TEST_PARTS: ${{ matrix.parts }}
+      CLADEFS_CLIPPY_PART: ${{ matrix.clippy_part }}
+      CLADEFS_UNIT_TARGETS: ${{ matrix.unit_targets }}
+      CLADEFS_WORKSPACE_TARGETS: ${{ matrix.workspace_targets }}
+      CLADEFS_SKIP_FUSE: ${{ matrix.skip_fuse && '1' || '0' }}
+      CLADEFS_MADSIM_SEEDS: ${{ matrix.madsim_seeds }}
+      CLADEFS_MADSIM_SEARCHES: ${{ matrix.madsim_searches }}
+      CLADEFS_MADSIM_SHARD: ${{ matrix.madsim_shard }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # The root disk's room, which older runner images took as much as 102 of 145 GB of: the
       # workspace's build and tests then left 4.7 GB, under the daemon's disk headroom (4 GiB at
       # least, a twentieth of the disk), its allowance 0, and every test of a daemon refused
@@ -221,57 +295,13 @@ jobs:
         uses: ./.github/actions/bazel
         with:
           cache-key: ${{ matrix.cache_key }}
-      - name: Test wasm2c file barriers
-        if: matrix.parts == 'scripts'
-        run: |
-          git submodule update --init --depth 1 gpl/rekernel
-          git -C gpl/rekernel submodule update --init --depth 1 unkernel
-          bazel test //gpl:fd_disk_test
-      # Go's latest: go/generate.sh's buf may want a newer Go than go.mod, which `go run` would
-      # fetch. Cache Go modules explicitly via actions/cache (works on both GHA and Hotbed CI).
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        if: matrix.parts == 'go'
-        with:
-          go-version: stable
-          cache: false
-      - name: Cache Go modules and build cache
-        if: matrix.parts == 'go'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cache/cladefs-go/mod
-            ~/.cache/cladefs-go/build
-          key: go-mod-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go/go.sum', 'go/buf.sh') }}
-          restore-keys: |
-            go-mod-v1-${{ runner.os }}-${{ runner.arch }}-
-      - name: Configure Go cache paths
-        if: matrix.parts == 'go'
-        run: |
-          mkdir -p "$HOME/.cache/cladefs-go/mod" "$HOME/.cache/cladefs-go/build"
-          echo "GOMODCACHE=$HOME/.cache/cladefs-go/mod" >> "$GITHUB_ENV"
-          echo "GOCACHE=$HOME/.cache/cladefs-go/build" >> "$GITHUB_ENV"
-      # DAX's tests take faults through /dev/userfaultfd, root's alone on the runner, as a test
-      # host gives it to the kvm group (docs/operating-a-host.md).
-      - name: Let the tests use userfaultfd
-        if: matrix.parts == 'workspace' || matrix.parts == 'unit' || matrix.parts == 'firecracker'
-        run: sudo setfacl -m "u:$USER:rw" /dev/userfaultfd
-      # The tests' stores on the root disk, which has room: in /tmp, three cladefsd tests ran out of
-      # it (ENOSPC).
-      - name: Give the tests' files room
-        if: matrix.parts != 'scripts' && matrix.parts != 'clippy'
-        run: |
-          sudo mkdir -p /mnt/tmp
-          sudo chown "$USER" /mnt/tmp
-          echo TMPDIR=/mnt/tmp >> "$GITHUB_ENV"
-          df -h /tmp /mnt
       - name: scripts/test.sh
         env:
           EXTRA_ARGS: ${{ matrix.extra_args }}
-        run: |
-          # shellcheck disable=SC2086 # EXTRA_ARGS holds optional passthrough flags
-          scripts/test.sh --no-fail-fast $EXTRA_ARGS
+        run: scripts/ci-linux-test.sh
 
-  # Skipped on pull_request to keep PR wall-clock low and avoid macOS runner queues.
+  # Pending cost approval (board 17473), leave --macos-compile off the PR
+  # matrix command. When enabled, reuse this job on GitHub (excluded on Hotbed).
   # On full runs (push to main, workflow_dispatch, nightly), run full workspace and guest;
   # macos (madsim) and macos (shuttle) run in nightly.yml.
   macos:
@@ -295,13 +325,13 @@ jobs:
       - name: Test wasm2c file barriers on macOS
         if: matrix.parts == 'workspace'
         run: |
-          git submodule update --init --depth 1 gpl/rekernel
-          git -C gpl/rekernel submodule update --init --depth 1 unkernel
+          git submodule update --init --depth 1 gpl/unkernel
           bazel test //gpl:fd_disk_test
       # cladefs: the files a daemon may keep open, as a host's (board 13850): macOS lets a process
       # keep 10,240 (kern.maxfilesperproc), which serves 38 VM processes' connections, fewer than
       # the control API's tests open at once; each daemon raises its own limit to it.
       - name: The open files a process may keep, as a host's
+        if: matrix.parts != 'macos-compile'
         run: sudo sysctl -w kern.maxfiles=1048576 kern.maxfilesperproc=524288
       - name: scripts/test.sh
         run: scripts/test.sh --no-fail-fast
@@ -343,6 +373,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
+      # The build finishes before the writers start. Even at the tmpfs
+      # limit, leave 10 GiB for the daemon, Bazel and kernel (board 18787).
+      HOTBED_VM_MEMORY: 36G
       CLADEFS_SOAK_SECS: 300
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -350,15 +383,35 @@ jobs:
         uses: ./.github/actions/bazel
         with:
           cache-key: soak
-      - name: Give the soak's files room
-        run: |
-          sudo mkdir -p /mnt/tmp
-          sudo chown "$USER" /mnt/tmp
-          echo TMPDIR=/mnt/tmp >> "$GITHUB_ENV"
-          df -h /mnt
-      # Optimized with debug checks kept (board 7056).
       - name: The daemon against a degraded bucket, five minutes
         run: |
+          # Hotbed's /mnt is the workspace F_DISK. Its syncs can stall every
+          # writer even with a healthy bucket (boards 17830, 17832).
+          if [[ ${HOTBED_CI:-} == true ]]; then
+            # Size scratch independently of /dev/shm's half-RAM default.
+            scratch=$(mktemp -d /tmp/soak.XXXXXXXX)
+            sudo mount -t tmpfs -o "size=26G,mode=0700,uid=$(id -u)" tmpfs "$scratch"
+            trap 'sudo umount "$scratch" && rmdir "$scratch"' EXIT
+            df -hT "$scratch"
+            if [[ $(stat -f -c %T "$scratch") != tmpfs ]]; then
+              echo "soak: host lacks RAM-backed scratch at $scratch" >&2
+              exit 1
+            fi
+            # Five writers at 6 GiB / 4 / 0.4 each put 18.75 GiB in the
+            # file bucket alone. Local cells and pending uploads also need room.
+            available=$(df -B1 --output=avail "$scratch" | tail -1)
+            if (( available < 24 * 1024 * 1024 * 1024 )); then
+              echo "soak: host needs at least 24 GiB free on $scratch" >&2
+              exit 1
+            fi
+          else
+            scratch=/mnt/tmp
+            sudo mkdir -p "$scratch"
+            sudo chown "$USER" "$scratch"
+            df -h "$scratch"
+          fi
+          export TMPDIR="$scratch"
+          # Optimized with debug checks kept (board 7056).
           source scripts/lib/bazel-test.sh
           bazel_run_filtered_tests --config=sim --ignored-only --nocapture \
             '^tests::soak::a_degraded_bucket_costs_the_daemon_nothing_it_does_not_bound$' \
@@ -463,6 +516,8 @@ jobs:
           submodules: true
       - name: Install the build's tools
         uses: ./.github/actions/apt-install
+        env:
+          CLADEFS_LIBCLANG_FOR_BINDGEN: 'true'
         with:
           packages: clang libclang-dev libseccomp-dev
       # The series' history, down to the upstream release it is on (vendor/firecracker.base, by
@@ -475,12 +530,12 @@ jobs:
       - name: scripts/firecracker-series-check.sh
         run: scripts/firecracker-series-check.sh
 
-  # Static Linux musl release binaries (cladefsd, cladefsctl, cladefs-gc, machined) for both
+  # Static Linux musl release binaries (cladefsd, cladefsctl, cladefs-gc, machined, Firecracker) for both
   # x86-64 and arm64, built hermetically via Bazel (`--config=musl-*` + `toolchains_musl` + LLD)
   # with mimalloc so one binary per architecture runs across Ubuntu, Debian, and Fedora Asahi
   # (16 KiB pages) with zero glibc version coupling. Both targets cross-compile on ubuntu-24.04
   # (amd64) so CI never blocks on the single arm64 runner or maintains a separate arm64 Bazel
-  # repo cache; the arm64 binary is smoke-tested under qemu-aarch64-static.
+  # repo cache; arm64 cladefsctl and Firecracker are smoke-tested under qemu-aarch64-static.
   # Runs on full runs: push to main, workflow_dispatch, nightly (skipped on PRs to save ~21
   # runner-min/PR).
   musl-release:
@@ -500,7 +555,7 @@ jobs:
             smoke_runner: ""
           - target: aarch64-unknown-linux-musl
             bazel_config: musl-aarch64
-            packages: qemu-user-static
+            packages: qemu-user-static linux-libc-dev-arm64-cross
             elf_machine: AArch64
             smoke_runner: qemu-aarch64-static
     steps:
@@ -508,34 +563,14 @@ jobs:
         with:
           submodules: true
       - name: Install build and verification tools
-        if: matrix.packages != ''
         uses: ./.github/actions/apt-install
         with:
-          packages: ${{ matrix.packages }}
+          packages: clang libclang-dev binutils libseccomp-dev ${{ matrix.packages }}
       - name: Bazel
         uses: ./.github/actions/bazel
         with:
           cache-key: musl-release-${{ matrix.target }}
       - name: Build and verify static musl binaries
-        run: |
-          source scripts/lib/musl.sh
-          bazel build --config="${{ matrix.bazel_config }}" //:release_bins
-          bins=()
-          for target in //crates/cladefs:cladefsd //crates/cladefs:cladefsctl //crates/bucket_cell:cladefs-gc //crates/machined:machined; do
-            bin="$(bazel cquery --config="${{ matrix.bazel_config }}" --output=files "$target" 2>/dev/null | head -n 1)"
-            [[ -x $bin ]] || { echo "missing binary for $target ($bin)" >&2; exit 1; }
-            bins+=("$bin")
-          done
-          musl_verify_static --require-debug-line "${bins[@]}"
-          for bin in "${bins[@]}"; do
-            readelf -h "$bin" | grep "Machine:.*${{ matrix.elf_machine }}" > /dev/null || {
-              echo "unexpected ELF machine for $bin (expected ${{ matrix.elf_machine }})" >&2
-              readelf -h "$bin" >&2
-              exit 1
-            }
-          done
-          if [[ -n "${{ matrix.smoke_runner }}" ]]; then
-            "${{ matrix.smoke_runner }}" "${bins[1]}" --version
-          else
-            "${bins[1]}" --version
-          fi
+        run: >-
+          bash scripts/release-musl.sh "${{ matrix.bazel_config }}"
+          "${{ matrix.elf_machine }}" "${{ matrix.smoke_runner }}"

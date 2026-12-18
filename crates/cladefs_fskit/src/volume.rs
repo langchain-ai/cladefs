@@ -155,8 +155,6 @@ pub struct MountConfig {
     pub kernel_path: PathBuf,
     /// Static Linux PID 1 executable, or a private initramfs tree with that executable as `init`.
     pub lisafsd_path: PathBuf,
-    /// Reserved legacy field retained for C ABI compatibility (ignored by `wasm2c` backends).
-    pub wasm_cache_path: Option<PathBuf>,
     /// Guest RAM in MiB (default: 256; minimum: 64).
     pub memory_mib: u64,
     /// Mount read-only.
@@ -180,7 +178,6 @@ impl MountConfig {
         Self {
             kernel_path,
             lisafsd_path,
-            wasm_cache_path: None,
             memory_mib: 256,
             read_only: false,
             grow_fs: false,

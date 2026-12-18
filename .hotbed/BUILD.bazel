@@ -6,6 +6,7 @@ filegroup(
     name = "freshen_scripts",
     srcs = [
         "build-resources.sh",
+        "steps/150-bazelisk.sh",
         "steps/160-bazel-build.sh",
     ],
     visibility = ["//scripts/tests:__pkg__"],

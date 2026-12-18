@@ -80,3 +80,132 @@ pub fn parse(text: &str) -> Option<u64> {
 pub fn parse_padded(text: &str) -> Option<u64> {
     (text.len() == WIDTH).then(|| parse(text)).flatten()
 }
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    /// Edge-weighted `u64` strategy hitting `0`, `1`, powers of 32 ± 1, and `u64::MAX`.
+    fn edge_u64() -> BoxedStrategy<u64> {
+        let mut edges = vec![0u64, 1, 2, u64::MAX - 1, u64::MAX];
+        for shift in (5..=60).step_by(5) {
+            let pow = 1u64 << shift;
+            edges.push(pow - 1);
+            edges.push(pow);
+            edges.push(pow + 1);
+        }
+        prop_oneof![proptest::sample::select(edges), any::<u64>()].boxed()
+    }
+
+    fn reference_parse(text: &str) -> Option<u64> {
+        if text.is_empty() || text.len() > WIDTH {
+            return None;
+        }
+        let mut acc: u128 = 0;
+        for byte in text.bytes() {
+            let digit = DIGITS.iter().position(|&d| d == byte)? as u128;
+            acc = acc * 32 + digit;
+        }
+        u64::try_from(acc).ok()
+    }
+
+    proptest! {
+        #[test]
+        fn bijection_width_and_short_form(id in edge_u64()) {
+            let padded = Padded(id).to_string();
+            prop_assert_eq!(padded.len(), WIDTH);
+            prop_assert!(padded.bytes().all(|b| DIGITS.contains(&b)));
+            prop_assert_eq!(parse(&padded), Some(id));
+            prop_assert_eq!(parse_padded(&padded), Some(id));
+
+            let short = Short(id).to_string();
+            prop_assert!((1..=WIDTH).contains(&short.len()));
+            prop_assert!(short.bytes().all(|b| DIGITS.contains(&b)));
+            prop_assert_eq!(short.starts_with('0'), id == 0);
+            prop_assert_eq!(parse(&short), Some(id));
+
+            let stripped = padded.trim_start_matches('0');
+            prop_assert_eq!(short.as_str(), if stripped.is_empty() { "0" } else { stripped });
+
+            if short.len() < WIDTH {
+                prop_assert_eq!(parse_padded(&short), None);
+            } else {
+                prop_assert_eq!(parse_padded(&short), Some(id));
+            }
+        }
+
+        #[test]
+        fn padded_preserves_order(a in edge_u64(), b in edge_u64()) {
+            prop_assert_eq!(a.cmp(&b), Padded(a).to_string().cmp(&Padded(b).to_string()));
+        }
+
+        #[test]
+        fn refuses_uppercase_excluded_overlong_and_13_digit_overflow(
+            id in edge_u64(),
+            pos in 0usize..WIDTH,
+            bad_char in proptest::sample::select(vec!['i', 'l', 'o', 'u', 'I', 'L', 'O', 'U']),
+            over_head in proptest::sample::select(b"ghjkmnpqrstvwxyz".to_vec()),
+            tail in proptest::collection::vec(proptest::sample::select(DIGITS.to_vec()), WIDTH - 1),
+            extra_len in 1usize..=16,
+            extra_digits in proptest::collection::vec(proptest::sample::select(DIGITS.to_vec()), 1..=16),
+        ) {
+            // Empty string is always refused.
+            prop_assert_eq!(parse(""), None);
+            prop_assert_eq!(parse_padded(""), None);
+
+            // Uppercasing any ASCII letter in Padded or Short is refused.
+            let padded = Padded(id).to_string();
+            let upper_padded = padded.to_ascii_uppercase();
+            if upper_padded != padded {
+                prop_assert_eq!(parse(&upper_padded), None);
+                prop_assert_eq!(parse_padded(&upper_padded), None);
+            }
+            let short = Short(id).to_string();
+            let upper_short = short.to_ascii_uppercase();
+            if upper_short != short {
+                prop_assert_eq!(parse(&upper_short), None);
+                prop_assert_eq!(parse_padded(&upper_short), None);
+            }
+
+            // Replacing any byte with an excluded Crockford character is refused.
+            let mut with_bad = padded.into_bytes();
+            with_bad[pos] = bad_char as u8;
+            let with_bad = String::from_utf8(with_bad).unwrap();
+            prop_assert_eq!(parse(&with_bad), None);
+            prop_assert_eq!(parse_padded(&with_bad), None);
+
+            // Any 13-digit value strictly above "fzzzzzzzzzzzz" (u64::MAX) overflows and is refused.
+            let mut overflow = Vec::with_capacity(WIDTH);
+            overflow.push(over_head);
+            overflow.extend_from_slice(&tail);
+            let overflow = String::from_utf8(overflow).unwrap();
+            prop_assert!(overflow.as_str() > "fzzzzzzzzzzzz");
+            prop_assert_eq!(parse(&overflow), None);
+            prop_assert_eq!(parse_padded(&overflow), None);
+
+            // Any valid-alphabet string longer than WIDTH is refused.
+            let mut overlong = Padded(id).to_string().into_bytes();
+            let take = extra_len.min(extra_digits.len());
+            overlong.extend_from_slice(&extra_digits[..take]);
+            let overlong = String::from_utf8(overlong).unwrap();
+            prop_assert!(overlong.len() > WIDTH);
+            prop_assert_eq!(parse(&overlong), None);
+            prop_assert_eq!(parse_padded(&overlong), None);
+        }
+
+        #[test]
+        fn arbitrary_strings_match_u128_oracle(
+            text in prop_oneof![
+                "[0-9a-zA-Z]{0,16}",
+                any::<String>(),
+            ]
+        ) {
+            let expected = reference_parse(&text);
+            prop_assert_eq!(parse(&text), expected);
+            let expected_padded = (text.len() == WIDTH).then_some(expected).flatten();
+            prop_assert_eq!(parse_padded(&text), expected_padded);
+        }
+    }
+}

@@ -857,6 +857,7 @@ dependencies = [
  "opentelemetry",
  "prost 0.14.4",
  "prost-types 0.14.4",
+ "proptest",
  "rand 0.10.3",
  "reqwest",
  "rustc-hash",
@@ -995,14 +996,13 @@ dependencies = [
  "object_store",
  "opentelemetry_sdk",
  "proptest",
- "prost 0.14.4",
  "rand 0.10.3",
+ "rusqlite",
  "rustls",
  "serde_json",
- "sha2 0.11.0",
+ "sqlite_cladefs",
  "tar",
  "tempfile",
- "tokio-stream",
  "tonic-health",
  "url",
 ]
@@ -1056,6 +1056,7 @@ dependencies = [
  "bucket_cell",
  "cladefs_config",
  "cladefs_core",
+ "confine",
  "event-listener",
  "extent_device",
  "extent_frame",
@@ -1099,6 +1100,7 @@ dependencies = [
  "bucket_cell",
  "cladefs_core",
  "cladefs_fs",
+ "confine",
  "event-listener",
  "extent_device",
  "extent_frame",
@@ -1155,6 +1157,7 @@ dependencies = [
  "cladefs_core",
  "cladefs_lisafs_guest",
  "cladefs_wire",
+ "confine",
  "extent_device",
  "futures",
  "fuzz_engine",
@@ -1239,6 +1242,7 @@ dependencies = [
  "cladefs_proto",
  "cladefs_wire",
  "cladefsd",
+ "confine",
  "event-listener",
  "extent_device",
  "extent_frame",
@@ -1275,7 +1279,6 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
- "sha2 0.11.0",
  "shuttle",
  "tempfile",
  "tokio-stream",
@@ -1284,7 +1287,6 @@ dependencies = [
  "unkernel_host",
  "url",
  "zerocopy",
- "zstd",
 ]
 
 [[package]]
@@ -1365,6 +1367,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4ca0197aee26d1ae37445ee532fefce43251d24cc7c166799f4d46817f1d3973"
 dependencies = [
  "crossbeam-utils",
+]
+
+[[package]]
+name = "confine"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]
@@ -1742,6 +1751,7 @@ dependencies = [
  "formats",
  "fuzz_engine",
  "node_local",
+ "proptest",
  "ruzstd",
  "serde",
  "thiserror",
@@ -1768,6 +1778,7 @@ dependencies = [
  "libc",
  "node_local",
  "object_store",
+ "proptest",
  "reqwest",
  "serde",
  "serde_json",
@@ -2232,6 +2243,7 @@ dependencies = [
  "madsim",
  "madsim-tokio",
  "node_local",
+ "proptest",
  "tempfile",
 ]
 
@@ -2836,6 +2848,7 @@ dependencies = [
  "rand 0.10.3",
  "rapidhash",
  "serde",
+ "serde_json",
  "shuttle",
  "tempfile",
  "thiserror",
@@ -2925,6 +2938,7 @@ dependencies = [
  "cladefs_core",
  "cladefsd",
  "clap",
+ "confine",
  "futures",
  "libc",
  "libcladefs",
@@ -4764,6 +4778,7 @@ dependencies = [
  "bucket_cell",
  "cladefs",
  "cladefs_core",
+ "corosensei",
  "extent_device",
  "extent_keys",
  "futures",
@@ -5376,6 +5391,7 @@ name = "unkernel_host"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "confine",
  "fuzz_engine",
  "libc",
  "log",

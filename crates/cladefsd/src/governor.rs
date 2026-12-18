@@ -26,8 +26,10 @@
 //! and what more the guests already running take comes out of the host's own headroom. And a
 //! page-in finding no page waits for one rather than fails (`crate::cache`, `slabs::room_may_come`).
 //!
-//! A daemon given its memory's size (`cladefsd SOCKET MEMORY_BYTES`) is not governed: its
-//! memory is that, as a test's daemon's may be.
+//! A daemon given its memory's size (`[memory].bytes`) looks at no host's memory: its memory is
+//! that, all it holds, as a test's daemon's may be, and the governor holds it to it as to an
+//! allowance that never changes, its caches to what its work leaves them ([`FixedBudget`],
+//! board 17698).
 //!
 //! cladefs: the host's disk, governed alike (backlog doc-22, TASK-539.9): each filesystem the
 //! daemon keeps cells or its part cache on, a disk (`bucket_cell::host_disk`), is the daemon's but
@@ -150,6 +152,9 @@ struct VmReclaimBackoff {
 /// cladefs: the memory governor's state, owned by [`Daemon`].
 #[derive(Default)]
 pub(super) struct State {
+    /// cladefs: the budget of a daemon given its memory, which governs it ([`start_fixed_on`]).
+    fixed: std::sync::OnceLock<FixedBudget>,
+    sustained: std::sync::Mutex<Sustained>,
     full: AtomicBool,
     pressured: AtomicBool,
     thrashing: AtomicBool,
@@ -185,6 +190,11 @@ pub(super) struct State {
 /// memory was under its floor ([`allowance`]), so that the daemon makes no cell more (board 5662).
 pub(super) fn full_on(daemon: &Daemon) -> bool {
     daemon.governor.full.load(Ordering::Relaxed)
+}
+
+/// cladefs: the budget of `daemon`, given its memory, if it was ([`FixedBudget`]).
+pub(super) fn fixed_on(daemon: &Daemon) -> Option<FixedBudget> {
+    daemon.governor.fixed.get().copied()
 }
 
 /// Whether speculative `ExtentCache` lookahead (e.g. `BlockDevice` sequential node lookahead,
@@ -360,13 +370,6 @@ pub(super) fn governed_on(daemon: &Daemon) -> Governed {
 #[cfg(not(madsim))]
 pub fn governed() -> Governed {
     governed_on(Daemon::process())
-}
-
-/// cladefs: says the host is full, or not, on `daemon`, as the governor would: for tests of what
-/// refuses then.
-#[cfg(test)]
-pub(crate) fn set_full_on(daemon: &Daemon, full: bool) {
-    daemon.governor.full.store(full, Ordering::Relaxed);
 }
 
 /// The host's memory, as the daemon may use it.
@@ -657,7 +660,7 @@ pub fn cgroup_v2_path_of(proc_cgroup: &str) -> Option<&str> {
 /// mapping `0::/` to `/sys/fs/cgroup` so containers inside a private cgroup namespace with a
 /// finite root `memory.max` are inspected (review 461 #2934), while rejecting traversal (`..`) or
 /// malformed empty segments.
-#[cfg(any(test, all(target_os = "linux", not(madsim))))]
+#[cfg(all(target_os = "linux", not(madsim)))]
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 fn cgroup_v2_dir_of(proc_cgroup: &str) -> Option<std::path::PathBuf> {
     let path = proc_cgroup.lines().find_map(|line| line.strip_prefix("0::"))?.trim();
@@ -1028,7 +1031,7 @@ pub fn require_host_support(floor: u64, vm_cgroup_delegated: bool) -> Result<(),
 /// governed floor.
 #[cfg(all(target_os = "linux", not(madsim)))]
 pub fn setup_host(floor: Option<u64>) -> Result<(), String> {
-    use std::process::Command;
+    use confine::spawn::Spawn;
 
     struct ZramCleanup(Option<u32>);
     impl Drop for ZramCleanup {
@@ -1084,10 +1087,10 @@ pub fn setup_host(floor: Option<u64>) -> Result<(), String> {
     // Host sysfs zram provisioning runs outside the simulation.
     let hot_add = std::path::Path::new("/sys/class/zram-control/hot_add");
     if !hot_add.exists() {
-        let status = Command::new("modprobe")
-            .arg("zram")
-            .status()
-            .map_err(|err| format!("setup-host: running modprobe zram: {err}"))?;
+        let mut modprobe = Spawn::new("modprobe");
+        modprobe.command().arg("zram");
+        let status =
+            modprobe.status().map_err(|err| format!("setup-host: running modprobe zram: {err}"))?;
         if !status.success() {
             return Err(format!("setup-host: modprobe zram failed with {status}"));
         }
@@ -1126,16 +1129,17 @@ pub fn setup_host(floor: Option<u64>) -> Result<(), String> {
         format!("setup-host: setting {} to {disksize}: {err}", size_path.display())
     })?;
 
-    let mkswap = Command::new("mkswap")
-        .arg(&dev_path)
-        .status()
-        .map_err(|err| format!("setup-host: running mkswap {dev_path}: {err}"))?;
+    let mut mkswap = Spawn::new("mkswap");
+    mkswap.command().arg(&dev_path);
+    let mkswap =
+        mkswap.status().map_err(|err| format!("setup-host: running mkswap {dev_path}: {err}"))?;
     if !mkswap.success() {
         return Err(format!("setup-host: mkswap {dev_path} failed with {mkswap}"));
     }
 
-    let swapon = Command::new("swapon")
-        .args(["-p", "100", &dev_path])
+    let mut swapon = Spawn::new("swapon");
+    swapon.command().args(["-p", "100", &dev_path]);
+    let swapon = swapon
         .status()
         .map_err(|err| format!("setup-host: running swapon -p 100 {dev_path}: {err}"))?;
     if !swapon.success() {
@@ -1592,6 +1596,138 @@ async fn govern_every(daemon: Arc<Daemon>, headroom: u64, floor: u64) {
         }
         tokio::time::sleep(INTERVAL).await;
     }
+}
+
+/// cladefs: the memory of a daemon given its memory (`[memory].bytes`, board 17698, hotbed
+/// question 733): its caches', what a governed daemon's governor allows it, constant here, the
+/// extent cache and every cache the governor trims within its allowance
+/// ([`super::memory::govern_with_on`]: the cells' page cache, the parts held for framings, the
+/// recent parts and tails, the framings' spare buffers, the decoded maps kept), and its
+/// tenants' bytes in flight within a quarter of it; and the bounds of its work that went by a
+/// governed host's defaults, scaled to it: its uploads' memory and its cells' dirty pages. The
+/// rest of its work keeps its own bounds, as a governed daemon's headroom takes them
+/// (`crate::process::AnonBudget`). Before, the governor ran not at all for such a daemon, and its
+/// page cache and uploads went by their defaults (256 MiB, 512 MiB), so that a daemon given 64
+/// MiB held 183 MiB a cold restart after: the RewindVM's full_chaos suite saw a guest's kernel kill
+/// it so.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FixedBudget {
+    /// Its caches' memory, `[memory].bytes`: the governor's allowance.
+    pub caches: u64,
+    /// The upload memory: `[bucket].upload_memory`, or the caches' memory, no less than the
+    /// largest object an upload holds whole, an extent's, and no more than a small governed host's
+    /// ([`local_cell::upload::UPLOAD_BYTES`]).
+    pub uploads: u64,
+    /// The dirty bytes past which the cells' writers wait for write-back, which the page cache
+    /// holds past its caches' share: a fifth of the caches, as the governor sizes the page cache's
+    /// own bound (`local_cell::pages::PageCache::size_to`), 8 MiB at least.
+    pub dirty: u64,
+}
+
+impl FixedBudget {
+    /// The budget of a daemon given `caches`, its uploads' memory `uploads` if set.
+    pub fn of(caches: u64, uploads: Option<u64>) -> Self {
+        let uploads = uploads.unwrap_or_else(|| Self::default_uploads(caches));
+        Self { caches, uploads, dirty: (caches / 5).max(8 << 20) }
+    }
+
+    /// The upload memory of a daemon given `caches`, unless set: as much, an extent's at least,
+    /// and no more than a small governed host's.
+    pub fn default_uploads(caches: u64) -> u64 {
+        caches.clamp(cladefs_core::OpenCell::MAX_EXTENT, local_cell::upload::UPLOAD_BYTES)
+    }
+
+    /// The options of the page cache of a daemon of this budget: dirty within [`Self::dirty`],
+    /// written back from a quarter of it, clean within the caches', which the governor sizes it to.
+    pub fn pages(&self) -> local_cell::pages::Options {
+        local_cell::pages::Options {
+            background: self.dirty / 4,
+            hard: self.dirty,
+            most: self.caches,
+            ..local_cell::pages::Options::default()
+        }
+    }
+}
+
+/// Highest cache total held for three consecutive fixed-budget passes. A stats poll
+/// can miss a trim entirely or see one between-pass spike for several reads (board 18868).
+#[derive(Default)]
+struct Sustained {
+    previous: [Option<memory::Held>; 2],
+    peak: Option<memory::Held>,
+}
+
+impl Sustained {
+    fn record(&mut self, now: memory::Held) {
+        if let [Some(a), Some(b)] = self.previous {
+            let least = [a, b, now].into_iter().min_by_key(memory::Held::caches).unwrap();
+            if self.peak.is_none_or(|peak| least.caches() > peak.caches()) {
+                self.peak = Some(least);
+            }
+        }
+        self.previous = [self.previous[1], Some(now)];
+    }
+}
+
+fn record_fixed_pass(daemon: &Daemon) {
+    if daemon.stats_file.get().is_some_and(Option::is_some) {
+        let now = memory::Held::on(daemon);
+        daemon.governor.sustained.lock().unwrap().record(now);
+    }
+}
+
+pub(super) fn sustained_on(daemon: &Daemon) -> Option<memory::Held> {
+    daemon.governor.sustained.lock().unwrap().peak
+}
+
+#[test]
+fn sustained_cache_peak_requires_three_consecutive_passes() {
+    let mut window = Sustained::default();
+    for (slabs, expected) in [
+        (77, None),
+        (79, None),
+        (64, Some(64)),
+        (81, Some(64)),
+        (78, Some(64)),
+        (80, Some(78)),
+        (82, Some(78)),
+        (81, Some(80)),
+        (0, Some(80)),
+    ] {
+        window.record(memory::Held { slabs, ..Default::default() });
+        assert_eq!(window.peak.map(|held| held.caches()), expected);
+    }
+}
+
+/// cladefs: governs `daemon`'s memory within `budget` now and every [`INTERVAL`] after, as
+/// [`start_on`] does a governed daemon's, but for its allowance, the budget's caches' share
+/// whatever the host's memory: a supervised service on the daemon's runtime under madsim, else
+/// a tick of the eviction thread.
+pub(super) fn start_fixed_on(daemon: &Arc<Daemon>, budget: FixedBudget) -> Result<(), String> {
+    daemon.governor.fixed.set(budget).map_err(|_| "the memory governor started already")?;
+    let allowance = budget.caches;
+    let mode = ReclaimMode::Mapped { max_shrink_bytes: u64::MAX };
+    #[cfg(not(madsim))]
+    {
+        daemon.host.cache().relieve_pressure();
+        let weak = Arc::downgrade(daemon);
+        if daemon.host.slabs().attach_governor(INTERVAL, move |service_relief| {
+            let Some(daemon) = weak.upgrade() else { return };
+            memory::govern_with_sync_on(&daemon, allowance, mode, service_relief);
+            record_fixed_pass(&daemon);
+        }) {
+            return Ok(());
+        }
+    }
+    let governing = Arc::clone(daemon);
+    crate::run::service(daemon, "memory governor", move || async move {
+        loop {
+            memory::govern_with_on(&governing, allowance, mode).await;
+            record_fixed_pass(&governing);
+            tokio::time::sleep(INTERVAL).await;
+        }
+    })
+    .map_err(|err| format!("starting the memory governor: {err}"))
 }
 
 /// Runs one non-overlapping background blocking task guarded by an `AtomicBool` on `daemon`,

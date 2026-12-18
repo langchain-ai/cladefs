@@ -2,9 +2,9 @@
 # frames of its tenant's memory held until its fetch answers: 258 MiB of 256 faults (TASK-149.34).
 # Kind: memory
 # Killer: cladefsd::tests::hostile::page_ins_in_flight_are_bounded
---- a/crates/cladefsd/src/server.rs
-+++ b/crates/cladefsd/src/server.rs
-@@ -924,7 +924,7 @@
+--- a/crates/cladefsd/src/server/connection.rs
++++ b/crates/cladefsd/src/server/connection.rs
+@@ -229,7 +229,7 @@
          requests: SharedLock::new("connection requests", Mutex::new(Requests::default())),
          drained: Arc::new(event_listener::Event::new()),
          report: stats::Report::new(&daemon, &peer.sender),

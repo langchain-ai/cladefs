@@ -159,6 +159,7 @@ _MEMBER_MANIFESTS = [
     "//crates/cladefs_proto:Cargo.toml",
     "//crates/cladefs_wire:Cargo.toml",
     "//crates/cladefsd:Cargo.toml",
+    "//crates/confine:Cargo.toml",
     "//crates/cladefs-examples:Cargo.toml",
     "//crates/extent_device:Cargo.toml",
     "//crates/extent_frame:Cargo.toml",
@@ -409,6 +410,15 @@ firecracker_crate.annotation(
 firecracker_crate.annotation(
     crate = "serde_json",
     override_target_lib = "@crates//:serde_json",
+    repositories = ["firecracker_crates"],
+)
+# On amd64, clang targeting arm64 musl cannot find <asm/types.h> through
+# the host's multiarch search path. Scope the cross UAPI to this bindgen target.
+firecracker_crate.annotation(
+    crate = "userfaultfd-sys",
+    build_script_env = {
+        "BINDGEN_EXTRA_CLANG_ARGS_aarch64_unknown_linux_musl": "-I/usr/aarch64-linux-gnu/include",
+    },
     repositories = ["firecracker_crates"],
 )
 use_repo(firecracker_crate, "firecracker_crates")

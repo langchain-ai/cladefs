@@ -4,9 +4,9 @@
 # TASK-330.3).
 # Kind: failures
 # Killer: cladefsd::tests::soak::a_degraded_bucket_costs_the_daemon_nothing_it_does_not_bound
---- a/crates/bucket_cell/src/object_bucket.rs
-+++ b/crates/bucket_cell/src/object_bucket.rs
-@@ -592,15 +592,9 @@ impl Timed<'_> {
+--- a/crates/bucket_cell/src/object_bucket/stats.rs
++++ b/crates/bucket_cell/src/object_bucket/stats.rs
+@@ -422,15 +422,9 @@ impl Timed<'_> {
          let answered = answered.map_err(|failure| {
              let answer = error(&failure);
              if answer.failed() {

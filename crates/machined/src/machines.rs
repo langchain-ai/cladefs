@@ -91,6 +91,13 @@ struct Running {
     vm: Vm,
 }
 
+/// The state a lifecycle command requires and the guidance its caller gets.
+enum RequiredState {
+    Running,
+    Suspended,
+    SuspendedWithPauseHint,
+}
+
 impl Entry {
     pub(crate) fn deleted(&self) -> watch::Receiver<bool> {
         self.deleted.subscribe()
@@ -98,6 +105,27 @@ impl Entry {
 
     pub(crate) fn console(&self) -> &Arc<Console> {
         &self.console
+    }
+
+    fn require_running(&self, required: RequiredState) -> Result<Arc<Running>, Status> {
+        let (expected, description) = match required {
+            RequiredState::Running => (MachineState::Running, "RUNNING"),
+            RequiredState::Suspended => (MachineState::Suspended, "SUSPENDED"),
+            RequiredState::SuspendedWithPauseHint => {
+                (MachineState::Suspended, "SUSPENDED: pause it first")
+            }
+        };
+        let state = self.status.borrow().state;
+        if state != expected {
+            return Err(Status::failed_precondition(format!(
+                "machine {:?} is {}, not {description}",
+                self.name,
+                state.as_str_name()
+            )));
+        }
+        self.running().ok_or_else(|| {
+            Status::failed_precondition(format!("machine {:?} is not running", self.name))
+        })
     }
 
     fn running(&self) -> Option<Arc<Running>> {
@@ -578,17 +606,7 @@ impl Machines {
     /// Pauses a RUNNING machine: SUSPENDED.
     pub(crate) async fn pause(&self, entry: &Arc<Entry>) -> Result<(), Status> {
         let _turn = entry.turn().await?;
-        let state = entry.status.borrow().state;
-        if state != MachineState::Running {
-            return Err(Status::failed_precondition(format!(
-                "machine {:?} is {}, not RUNNING",
-                entry.name,
-                state.as_str_name()
-            )));
-        }
-        let running = entry.running().ok_or_else(|| {
-            Status::failed_precondition(format!("machine {:?} is not running", entry.name))
-        })?;
+        let running = entry.require_running(RequiredState::Running)?;
         running.vm.pause().await?;
         entry.while_current(&running, |status| {
             status.state = MachineState::Suspended;
@@ -600,17 +618,7 @@ impl Machines {
     /// Resumes a SUSPENDED machine: RUNNING.
     pub(crate) async fn resume(&self, entry: &Arc<Entry>) -> Result<(), Status> {
         let _turn = entry.turn().await?;
-        let state = entry.status.borrow().state;
-        if state != MachineState::Suspended {
-            return Err(Status::failed_precondition(format!(
-                "machine {:?} is {}, not SUSPENDED",
-                entry.name,
-                state.as_str_name()
-            )));
-        }
-        let running = entry.running().ok_or_else(|| {
-            Status::failed_precondition(format!("machine {:?} is not running", entry.name))
-        })?;
+        let running = entry.require_running(RequiredState::Suspended)?;
         running.vm.resume().await?;
         entry.while_current(&running, |status| {
             status.state = MachineState::Running;
@@ -630,17 +638,7 @@ impl Machines {
         checks::host_path("snapshot_path", &snapshot_path)?;
         checks::optional_host_path("memory_path", &memory_path)?;
         let _turn = entry.turn().await?;
-        let state = entry.status.borrow().state;
-        if state != MachineState::Suspended {
-            return Err(Status::failed_precondition(format!(
-                "machine {:?} is {}, not SUSPENDED: pause it first",
-                entry.name,
-                state.as_str_name()
-            )));
-        }
-        let running = entry.running().ok_or_else(|| {
-            Status::failed_precondition(format!("machine {:?} is not running", entry.name))
-        })?;
+        let running = entry.require_running(RequiredState::SuspendedWithPauseHint)?;
         let reply =
             running.vm.snapshot(SnapshotCmd { snapshot_path, memory_path, for_migration }).await?;
         Ok(proto::SnapshotMachineResponse {
@@ -655,34 +653,14 @@ impl Machines {
     /// Releases a SUSPENDED machine's extent store cells for live migration hand-over.
     pub(crate) async fn release_cells(&self, entry: &Arc<Entry>) -> Result<(), Status> {
         let _turn = entry.turn().await?;
-        let state = entry.status.borrow().state;
-        if state != MachineState::Suspended {
-            return Err(Status::failed_precondition(format!(
-                "machine {:?} is {}, not SUSPENDED: pause it first",
-                entry.name,
-                state.as_str_name()
-            )));
-        }
-        let running = entry.running().ok_or_else(|| {
-            Status::failed_precondition(format!("machine {:?} is not running", entry.name))
-        })?;
+        let running = entry.require_running(RequiredState::SuspendedWithPauseHint)?;
         running.vm.release_cells().await
     }
 
     /// Reopens a SUSPENDED machine's released extent store cells after an aborted migration.
     pub(crate) async fn reopen_cells(&self, entry: &Arc<Entry>) -> Result<(), Status> {
         let _turn = entry.turn().await?;
-        let state = entry.status.borrow().state;
-        if state != MachineState::Suspended {
-            return Err(Status::failed_precondition(format!(
-                "machine {:?} is {}, not SUSPENDED",
-                entry.name,
-                state.as_str_name()
-            )));
-        }
-        let running = entry.running().ok_or_else(|| {
-            Status::failed_precondition(format!("machine {:?} is not running", entry.name))
-        })?;
+        let running = entry.require_running(RequiredState::Suspended)?;
         running.vm.reopen_cells().await
     }
 

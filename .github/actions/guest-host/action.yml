@@ -28,7 +28,7 @@ runs:
       with:
         packages: >-
           clang libclang-dev llvm pkg-config musl-tools e2fsprogs podman libseccomp-dev
-          busybox-static flex bison bc cpio libelf-dev libssl-dev dwarves
+          busybox-static flex bison bc cpio libelf-dev libssl-dev dwarves lld
     # The guests' disk import suites' ext4 imports, which the host's daemon makes with `mke2fs -d -`
     # from a tar: the runner's e2fsprogs is too old for that (board 16112).
     - name: e2fsprogs, new enough for disk imports
