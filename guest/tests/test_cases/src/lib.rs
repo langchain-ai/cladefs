@@ -488,6 +488,9 @@ pub mod loop_device;
 #[cfg(feature = "host")]
 pub mod vm;
 
+// What a guest's kernel complains of, for the host's runner and the guest's checks alike.
+pub mod kernel_complaints;
+
 #[cfg(all(feature = "guest", target_os = "linux"))]
 pub mod guest_init;
 
@@ -594,7 +597,7 @@ pub trait Test {
     }
 
     /// cladefs: whether the runner fails the test, once it passed, on its VMs' kernels complaining
-    /// on their consoles (`vm::complaints`, TASK-44.8): unless it means them to.
+    /// on their consoles (`kernel_complaints::complaints`, TASK-44.8): unless it means them to.
     fn checks_console(&self) -> bool {
         true
     }
