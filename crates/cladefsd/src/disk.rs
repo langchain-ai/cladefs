@@ -300,7 +300,7 @@ pub(super) fn tenants_on(daemon: &Daemon) -> Vec<TenantDisk> {
         .map(|(tenant, disks)| {
             let allotments = allotments(&disks);
             let shares = allotments.iter().filter_map(|allotment| allotment.share());
-            let share = shares.reduce(|one, other| one + other);
+            let share = shares.reduce(u64::saturating_add);
             TenantDisk {
                 tenant,
                 bytes: allotments.iter().map(|allotment| allotment.bytes()).sum(),
@@ -746,5 +746,405 @@ async fn lag_share_tracks_pressure_through_partial_recovery() {
         assert!(errors.is_empty());
         assert_eq!(disk.under_pressure(), share.is_some());
         assert_eq!(allotment.lag_share(), share, "used {used}");
+    }
+}
+
+#[cfg(all(test, not(madsim)))]
+mod proptests {
+    use super::*;
+    use local_cell::footprint::{DiskFull, Pledge};
+    use proptest::prelude::*;
+    use proptest::test_runner::{Config, TestRunner};
+
+    fn edge_u64() -> impl Strategy<Value = u64> {
+        prop_oneof![
+            4 => prop_oneof![
+                Just(0u64),
+                Just(1u64),
+                Just(2u64),
+                Just(4095u64),
+                Just(4096u64),
+                Just(4097u64),
+                Just(u64::MAX - 2),
+                Just(u64::MAX - 1),
+                Just(u64::MAX),
+            ],
+            3 => 0u64..=1024,
+            3 => any::<u64>(),
+        ]
+    }
+
+    fn quota_bytes() -> impl Strategy<Value = u64> {
+        prop_oneof![
+            5 => prop_oneof![
+                Just(0u64),
+                Just(1u64),
+                Just(4095u64),
+                Just(4096u64),
+                Just(4097u64),
+                Just(16 << 10),
+                Just(64 << 10),
+                Just(256 << 10),
+                Just(u64::MAX - 1),
+            ],
+            5 => 0u64..=(512 << 10),
+        ]
+    }
+
+    #[derive(Clone, Debug)]
+    enum QuotaOp {
+        Admit { cell: usize, len: u64, grows: u64 },
+        DropPledge { idx: usize },
+        SetTenantLimit { tenant: usize, limit: Option<u64> },
+        SetTotalLimit { limit: Option<u64> },
+        SetShare { cell: usize, share: Option<u64> },
+        SetWeight { tenant: usize, weight: u64 },
+    }
+
+    fn quota_ops() -> impl Strategy<Value = Vec<QuotaOp>> {
+        let write_size = prop_oneof![
+            4 => prop_oneof![Just(0u64), Just(1u64), Just(4096u64), Just(32 << 10), Just(128 << 10)],
+            6 => 0u64..=(128 << 10),
+        ];
+        let op = prop_oneof![
+            6 => (0usize..4, write_size.clone(), write_size)
+                .prop_map(|(cell, len, grows)| QuotaOp::Admit { cell, len, grows }),
+            5 => any::<usize>().prop_map(|idx| QuotaOp::DropPledge { idx }),
+            3 => (0usize..3, prop::option::of(quota_bytes()))
+                .prop_map(|(tenant, limit)| QuotaOp::SetTenantLimit { tenant, limit }),
+            3 => prop::option::of(quota_bytes())
+                .prop_map(|limit| QuotaOp::SetTotalLimit { limit }),
+            2 => (0usize..4, prop::option::of(quota_bytes()))
+                .prop_map(|(cell, share)| QuotaOp::SetShare { cell, share }),
+            1 => (0usize..3, prop_oneof![Just(0u64), Just(1u64), Just(10u64), 0u64..=100])
+                .prop_map(|(tenant, weight)| QuotaOp::SetWeight { tenant, weight }),
+        ];
+        prop::collection::vec(op, 1..=48)
+    }
+
+    proptest! {
+        #[test]
+        fn apportion_cap_conserves_total_and_respects_weights(
+            total in edge_u64(),
+            weights in prop::collection::vec(edge_u64(), 0..=16),
+        ) {
+            let shares = apportion_cap(total, &weights);
+            prop_assert_eq!(shares.len(), weights.len());
+            if weights.is_empty() {
+                return Ok(());
+            }
+            let sum_shares: u128 = shares.iter().map(|&s| u128::from(s)).sum();
+            prop_assert_eq!(
+                sum_shares,
+                u128::from(total),
+                "apportion_cap must conserve total bytes exactly",
+            );
+            let sum_weights: u128 = weights.iter().map(|&w| u128::from(w)).sum();
+            let n = weights.len() as u64;
+            for (i, (&w, &s)) in weights.iter().zip(shares.iter()).enumerate() {
+                let floor = if sum_weights == 0 {
+                    total / n
+                } else {
+                    ((u128::from(total) * u128::from(w)) / sum_weights) as u64
+                };
+                prop_assert!(
+                    s == floor || s == floor.saturating_add(1),
+                    "share[{i}]={s} outside [{floor}, {floor}+1] for weight={w} total={total}",
+                );
+            }
+        }
+
+        #[test]
+        fn governor_shares_and_pressure_hysteresis_invariants(
+            target in edge_u64(),
+            weights in prop::collection::vec(edge_u64(), 0..=16),
+            headroom in edge_u64(),
+            spare_extra in edge_u64(),
+        ) {
+            let tenants: Vec<(u64, u64)> =
+                weights.iter().enumerate().map(|(i, &w)| (i as u64 + 1, w)).collect();
+            let result = crate::governor::shares(target, &tenants);
+            prop_assert_eq!(result.len(), tenants.len());
+
+            let total_weight: u128 = weights.iter().map(|&w| u128::from(w)).sum();
+            let sum_shares: u128 = result.iter().map(|&(_, s)| u128::from(s)).sum();
+            prop_assert!(sum_shares <= u128::from(target), "shares must never exceed target");
+            if total_weight == 0 {
+                prop_assert_eq!(sum_shares, 0);
+            } else {
+                prop_assert!(
+                    u128::from(target) - sum_shares < tenants.len() as u128,
+                    "rounding loss must be strictly less than tenant count",
+                );
+            }
+            for ((tid, w), (got_tid, share)) in tenants.iter().zip(result.iter()) {
+                prop_assert_eq!(got_tid, tid);
+                if *w == 0 {
+                    prop_assert_eq!(*share, 0, "zero-weight tenant must receive zero share");
+                }
+            }
+            // Monotonicity in weight.
+            for i in 0..result.len() {
+                for j in 0..result.len() {
+                    if weights[i] <= weights[j] {
+                        prop_assert!(result[i].1 <= result[j].1);
+                    }
+                }
+            }
+
+            // Pressure hysteresis band: [headroom, headroom.saturating_add(headroom / 4)).
+            let recover = headroom.saturating_add(headroom / 4);
+            for spare in [
+                0,
+                1,
+                headroom.saturating_sub(1),
+                headroom,
+                headroom.saturating_add(1),
+                recover.saturating_sub(1),
+                recover,
+                recover.saturating_add(1),
+                u64::MAX,
+                spare_extra,
+            ] {
+                prop_assert_eq!(crate::governor::pressured(false, spare, headroom), spare < headroom);
+                prop_assert_eq!(crate::governor::pressured(true, spare, headroom), spare < recover);
+                if spare >= headroom && spare < recover {
+                    prop_assert!(!crate::governor::pressured(false, spare, headroom));
+                    prop_assert!(crate::governor::pressured(true, spare, headroom));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn multi_tenant_disk_quota_pledge_conservation_and_caps() {
+        let daemon = Daemon::new();
+        let root = tempfile::tempdir().unwrap();
+        let dir1 = tempfile::tempdir_in(root.path()).unwrap();
+        let dir2 = tempfile::tempdir_in(root.path()).unwrap();
+        let dir3a = tempfile::tempdir_in(root.path()).unwrap();
+        let dir3b = tempfile::tempdir_in(root.path()).unwrap();
+
+        let (t1, t2, t3, _cells, fp0, fp1, fp2, fp3) = host_fs::blocking(|| {
+            let t1 = Disk::new_on(&daemon, 1, dir1.path()).unwrap();
+            let t2 = Disk::new_on(&daemon, 2, dir2.path()).unwrap();
+            let t3 = Disk::new_many_on(
+                &daemon,
+                3,
+                &[dir3a.path().to_path_buf(), dir3b.path().to_path_buf()],
+            )
+            .unwrap();
+            let c0 = tempfile::tempdir_in(dir1.path()).unwrap();
+            let c1 = tempfile::tempdir_in(dir2.path()).unwrap();
+            let c2 = tempfile::tempdir_in(dir3a.path()).unwrap();
+            let c3 = tempfile::tempdir_in(dir3b.path()).unwrap();
+            let h0 = local_cell::HostDir::new_on(daemon.host.local(), c0.path()).unwrap();
+            let h1 = local_cell::HostDir::new_on(daemon.host.local(), c1.path()).unwrap();
+            let h2 = local_cell::HostDir::new_on(daemon.host.local(), c2.path()).unwrap();
+            let h3 = local_cell::HostDir::new_on(daemon.host.local(), c3.path()).unwrap();
+            (
+                t1,
+                t2,
+                t3,
+                (c0, c1, c2, c3),
+                Arc::clone(h0.footprint()),
+                Arc::clone(h1.footprint()),
+                Arc::clone(h2.footprint()),
+                Arc::clone(h3.footprint()),
+            )
+        });
+        let disks = [t1, t2, t3];
+        let tenant_ids = [1u64, 2, 3];
+        // Map each cell footprint index to its owning tenant index (cells 2 & 3 share tenant 3's Group).
+        let cell_owner = [0usize, 1, 2, 2];
+        let footprints = [fp0, fp1, fp2, fp3];
+        let allotments = [
+            Arc::clone(&disks[0].allotments[0]),
+            Arc::clone(&disks[1].allotments[0]),
+            Arc::clone(&disks[2].allotments[0]),
+            Arc::clone(&disks[2].allotments[1]),
+        ];
+        let base_charged: [u64; 4] = std::array::from_fn(|c| allotments[c].charged());
+        let base_reserved: [u64; 4] = std::array::from_fn(|c| allotments[c].reserved());
+
+        let mut runner = TestRunner::new(Config::default());
+        runner
+            .run(&quota_ops(), |ops| {
+                // Reset all limits, shares, and weights before each test case.
+                set_limit_on(&daemon, None, None).unwrap();
+                for &tid in &tenant_ids {
+                    set_limit_on(&daemon, Some(tid), None).unwrap();
+                    set_weight_on(&daemon, tid, footprint::DEFAULT_WEIGHT).unwrap();
+                }
+                for a in &allotments {
+                    a.set_share(None);
+                }
+
+                let mut tenant_limits: [Option<u64>; 3] = [None; 3];
+                let mut tenant_weights: [u64; 3] = [footprint::DEFAULT_WEIGHT; 3];
+                let mut total_limit: Option<u64> = None;
+                let mut shares: [Option<u64>; 4] = [None; 4];
+                let mut cell_pledged: [u64; 4] = [0; 4];
+                let mut pledges: Vec<(usize, Pledge)> = Vec::new();
+
+                for op in ops {
+                    match op {
+                        QuotaOp::Admit { cell, len, grows } => {
+                            let owner = cell_owner[cell];
+                            let need = footprints[cell].admitted(len, grows);
+                            let cell_charged =
+                                |c: usize, pledged: &[u64; 4]| base_charged[c] + pledged[c];
+                            let tenant_charged: u64 = (0..4)
+                                .filter(|&c| cell_owner[c] == owner)
+                                .map(|c| cell_charged(c, &cell_pledged))
+                                .sum();
+                            let total_charged: u64 =
+                                (0..4).map(|c| cell_charged(c, &cell_pledged)).sum();
+
+                            let expected_err = if tenant_limits[owner]
+                                .is_some_and(|lim| tenant_charged.saturating_add(need) > lim)
+                            {
+                                Some(DiskFull::Allotment)
+                            } else if total_limit
+                                .is_some_and(|lim| total_charged.saturating_add(need) > lim)
+                            {
+                                Some(DiskFull::Total)
+                            } else if shares[cell].is_some_and(|sh| {
+                                cell_charged(cell, &cell_pledged).saturating_add(need) > sh
+                            }) {
+                                Some(DiskFull::Share)
+                            } else {
+                                None
+                            };
+
+                            match footprints[cell].admit(len, grows) {
+                                Ok(pledge) => {
+                                    prop_assert_eq!(
+                                        expected_err,
+                                        None,
+                                        "admit succeeded despite cap violation {:?}",
+                                        expected_err,
+                                    );
+                                    prop_assert_eq!(pledge.bytes(), need);
+                                    cell_pledged[cell] += need;
+                                    // Caps must strictly hold after admission.
+                                    let new_tenant_charged: u64 = (0..4)
+                                        .filter(|&c| cell_owner[c] == owner)
+                                        .map(|c| cell_charged(c, &cell_pledged))
+                                        .sum();
+                                    let new_total_charged: u64 =
+                                        (0..4).map(|c| cell_charged(c, &cell_pledged)).sum();
+                                    if let Some(lim) = tenant_limits[owner] {
+                                        prop_assert!(new_tenant_charged <= lim);
+                                    }
+                                    if let Some(lim) = total_limit {
+                                        prop_assert!(new_total_charged <= lim);
+                                    }
+                                    if let Some(sh) = shares[cell] {
+                                        prop_assert!(cell_charged(cell, &cell_pledged) <= sh);
+                                    }
+                                    pledges.push((cell, pledge));
+                                }
+                                Err(err) => {
+                                    prop_assert_eq!(Some(err), expected_err);
+                                }
+                            }
+                        }
+                        QuotaOp::DropPledge { idx } => {
+                            if !pledges.is_empty() {
+                                let i = idx % pledges.len();
+                                let (cell, pledge) = pledges.swap_remove(i);
+                                cell_pledged[cell] -= pledge.bytes();
+                                drop(pledge);
+                            }
+                        }
+                        QuotaOp::SetTenantLimit { tenant, limit } => {
+                            set_limit_on(&daemon, Some(tenant_ids[tenant]), limit).unwrap();
+                            tenant_limits[tenant] = limit;
+                        }
+                        QuotaOp::SetTotalLimit { limit } => {
+                            set_limit_on(&daemon, None, limit).unwrap();
+                            total_limit = limit;
+                        }
+                        QuotaOp::SetShare { cell, share } => {
+                            allotments[cell].set_share(share);
+                            shares[cell] = share;
+                        }
+                        QuotaOp::SetWeight { tenant, weight } => {
+                            set_weight_on(&daemon, tenant_ids[tenant], weight).unwrap();
+                            tenant_weights[tenant] = weight;
+                        }
+                    }
+
+                    // Exact conservation across every allotment, tenant Disk/Group, and host total.
+                    for c in 0..4 {
+                        prop_assert_eq!(allotments[c].pledged(), cell_pledged[c]);
+                        prop_assert_eq!(
+                            allotments[c].reserved(),
+                            base_reserved[c] + cell_pledged[c]
+                        );
+                    }
+                    let expected_total_res: u64 =
+                        (0..4).map(|c| base_reserved[c] + cell_pledged[c]).sum();
+                    let counted_total = count_on(&daemon, None).unwrap();
+                    prop_assert_eq!(counted_total.reserved, expected_total_res);
+                    prop_assert_eq!(counted_total.limit, total_limit);
+
+                    for t in 0..3 {
+                        let expected_t: u64 = (0..4)
+                            .filter(|&c| cell_owner[c] == t)
+                            .map(|c| base_reserved[c] + cell_pledged[c])
+                            .sum();
+                        let counted = count_on(&daemon, Some(tenant_ids[t])).unwrap();
+                        prop_assert_eq!(counted.reserved, expected_t);
+                        prop_assert_eq!(counted.limit, tenant_limits[t]);
+                        prop_assert_eq!(disks[t].limit(), tenant_limits[t]);
+                    }
+
+                    let reported = tenants_on(&daemon);
+                    prop_assert_eq!(reported.len(), 3);
+                    for (t, td) in reported.iter().enumerate() {
+                        let expected_t: u64 = (0..4)
+                            .filter(|&c| cell_owner[c] == t)
+                            .map(|c| base_reserved[c] + cell_pledged[c])
+                            .sum();
+                        let expected_share = (0..4)
+                            .filter(|&c| cell_owner[c] == t)
+                            .filter_map(|c| shares[c])
+                            .reduce(u64::saturating_add);
+                        prop_assert_eq!(td.tenant, tenant_ids[t]);
+                        prop_assert_eq!(td.reserved, expected_t);
+                        prop_assert_eq!(td.limit, tenant_limits[t]);
+                        prop_assert_eq!(td.weight, tenant_weights[t]);
+                        prop_assert_eq!(td.share, expected_share);
+                    }
+                }
+
+                // Drop all pledges -> exact 0 pledged conservation, and subsequent valid admission works.
+                pledges.clear();
+                let base_total_res: u64 = base_reserved.iter().sum();
+                prop_assert_eq!(count_on(&daemon, None).unwrap().reserved, base_total_res);
+                for (t, &tid) in tenant_ids.iter().enumerate() {
+                    let base_t_res: u64 =
+                        (0..4).filter(|&c| cell_owner[c] == t).map(|c| base_reserved[c]).sum();
+                    prop_assert_eq!(count_on(&daemon, Some(tid)).unwrap().reserved, base_t_res);
+                    set_limit_on(&daemon, Some(tid), None).unwrap();
+                }
+                set_limit_on(&daemon, None, None).unwrap();
+                for a in &allotments {
+                    a.set_share(None);
+                }
+                let base_t3_res = base_reserved[2] + base_reserved[3];
+                let check_pledge = footprints[2].admit(4096, 4096).unwrap();
+                prop_assert!(check_pledge.bytes() >= 4096);
+                prop_assert_eq!(
+                    count_on(&daemon, Some(3)).unwrap().reserved,
+                    base_t3_res + check_pledge.bytes(),
+                );
+                drop(check_pledge);
+                prop_assert_eq!(count_on(&daemon, None).unwrap().reserved, base_total_res);
+                Ok(())
+            })
+            .unwrap();
     }
 }
