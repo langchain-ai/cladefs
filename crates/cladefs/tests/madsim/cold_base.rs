@@ -2029,18 +2029,18 @@ async fn named_reader_survives_remote_drop_and_collection() {
     madsim::time::sleep(Duration::from_secs(11 * 60)).await;
     assert!(wan.stalled.load(Ordering::Relaxed) >= 600);
     bucket_cell::collector::collect_cell(&*bucket, cell, 77).await.unwrap();
-    assert_eq!(bucket_cell::lifecycle::referenced_at(&*bucket, cell).await.unwrap().len(), 1);
+    assert_eq!(bucket_cell::cleanup::list_refs(&*bucket, cell).await.unwrap().ats.len(), 1);
     wan.reset_metrics();
     *wan.blocked.lock().unwrap() = None;
     reading.await.unwrap();
     assert!(wan.get_bytes.load(Ordering::Relaxed) >= 4096);
     for _ in 0..100 {
-        if bucket_cell::lifecycle::referenced_at(&*bucket, cell).await.unwrap().is_empty() {
+        if bucket_cell::cleanup::list_refs(&*bucket, cell).await.unwrap().ats.is_empty() {
             break;
         }
         madsim::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(bucket_cell::lifecycle::referenced_at(&*bucket, cell).await.unwrap().is_empty());
+    assert!(bucket_cell::cleanup::list_refs(&*bucket, cell).await.unwrap().ats.is_empty());
     bucket_cell::collector::collect_cell(&*bucket, cell, 78).await.unwrap();
 }
 
@@ -2085,9 +2085,7 @@ async fn named_reader_recovers_after_disk_order_changes() {
             .get(&old)
             .is_some_and(|h| h.decommissioned && h.references == 0)
         {
-            assert!(
-                bucket_cell::lifecycle::referenced_at(&*bucket, cell).await.unwrap().is_empty()
-            );
+            assert!(bucket_cell::cleanup::list_refs(&*bucket, cell).await.unwrap().ats.is_empty());
             return;
         }
         madsim::time::sleep(Duration::from_millis(250)).await;

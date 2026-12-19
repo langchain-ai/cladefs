@@ -449,3 +449,295 @@ fn cli_refuses_pre_39_and_pre_ratchet_buckets_across_commands() {
         }
     });
 }
+
+// Directory bucket order for this origin: receiving incarnation (or promoted fork
+// reference), stale pin, sending incarnation. Page one ends at the pin. Migration
+// and promotion publish the new key before retiring the old, so the common prefix
+// never disappears (boards 18881, 18883, 18894).
+mod handoff {
+    use super::*;
+    use bucket_cell::bucket::{ByteRange, Error, Listing, Meta, Object, Page, PutMode, Version};
+
+    #[derive(Clone, Copy)]
+    enum Transfer {
+        Migrate,
+        Promote,
+    }
+
+    struct Pages {
+        inner: Arc<Direct>,
+        origin: Origin,
+        split: String,
+        transfer: Transfer,
+    }
+
+    impl Bucket for Pages {
+        async fn list(&self, prefix: &str) -> Result<Vec<Meta>, Error> {
+            let mut first = self.inner.list(prefix).await?;
+            let o = self.origin;
+            let child = test_cell(4);
+            let old = layout::ephemeral_reference(o.parent, o.at, 42, child);
+            if prefix == self.split && first.iter().any(|m| m.key == old) {
+                first.retain(|m| m.key != old);
+                match self.transfer {
+                    Transfer::Migrate => {
+                        lifecycle::refer_ephemeral(&*self.inner, o, 41, child).await.unwrap();
+                    }
+                    Transfer::Promote => {
+                        let keys = lifecycle::PromoteKeys {
+                            owner: 99,
+                            kek: None,
+                            deks: Vec::new(),
+                            inherited: Vec::new(),
+                        };
+                        lifecycle::promote_ephemeral(
+                            &*self.inner,
+                            child,
+                            bucket_cell::cell::Kind::Disk,
+                            Some(o),
+                            42,
+                            &keys,
+                        )
+                        .await
+                        .unwrap();
+                    }
+                }
+                lifecycle::unrefer_ephemeral(&*self.inner, o, 42, child).await.unwrap();
+                first.extend(self.inner.list(prefix).await?.into_iter().filter(|m| m.key == old));
+            }
+            Ok(first)
+        }
+
+        async fn list_delimited(&self, prefix: &str, page: Page<'_>) -> Result<Listing, Error> {
+            self.inner.list_delimited(prefix, page).await
+        }
+
+        async fn get(&self, key: &str) -> Result<Object, Error> {
+            self.inner.get(key).await
+        }
+
+        async fn head(&self, key: &str) -> Result<Meta, Error> {
+            self.inner.head(key).await
+        }
+
+        async fn get_range(&self, key: &str, range: ByteRange) -> Result<Vec<u8>, Error> {
+            self.inner.get_range(key, range).await
+        }
+
+        async fn put(
+            &self,
+            key: &str,
+            bytes: bytes::Bytes,
+            mode: PutMode,
+        ) -> Result<Version, Error> {
+            self.inner.put(key, bytes, mode).await
+        }
+
+        async fn delete(&self, key: &str) -> Result<(), Error> {
+            self.inner.delete(key).await
+        }
+
+        fn now(&self) -> u64 {
+            self.inner.now()
+        }
+
+        async fn stopping(&self) {
+            self.inner.stopping().await
+        }
+
+        fn ratchet(&self) -> &formats::Ratchet {
+            self.inner.ratchet()
+        }
+    }
+
+    async fn setup_with_writer(relist: bool, transfer: Transfer) -> (Writer<Direct>, Pages) {
+        let sim = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
+        let inner = Arc::new(Direct(sim.clone()));
+        let cell = test_cell(1);
+        let (writer, origin) = image(&inner, cell, &[VERSION]).await;
+        lifecycle::refer_ephemeral(&*inner, origin, 42, test_cell(4)).await.unwrap();
+        let pin_at = if relist { origin.at } else { origin.at + 1 };
+        reader_pin::ReaderPin::acquire(&*inner, cell, pin_at).await.unwrap();
+        sim.advance(reader_pin::PIN_STALE + 1);
+        writer.drop_versions(&BTreeSet::from([VERSION])).await.unwrap();
+        let split = if relist { layout::origin(cell, origin.at) } else { layout::references(cell) };
+        (writer, Pages { inner, origin, split, transfer })
+    }
+
+    async fn setup(relist: bool, transfer: Transfer) -> Pages {
+        setup_with_writer(relist, transfer).await.1
+    }
+
+    #[test]
+    #[ignore = "board 18881: collector::active_referenced flat-lists <C>refs/<at>/ and misses a migrating origin across pages"]
+    fn stale_pin_relist_preserves_migrating_origin() {
+        block_on(async {
+            let pages = setup(true, Transfer::Migrate).await;
+            let cell = pages.origin.parent;
+            let checkpoint = pages
+                .inner
+                .0
+                .keys()
+                .into_iter()
+                .find(|key| {
+                    matches!(layout::kind(key), layout::Kind::Checkpoint { segment, .. }
+                    if segment == pages.origin.at)
+                })
+                .unwrap();
+            bucket_cell::collector::collect_cell(&pages, cell, 81).await.unwrap();
+            assert!(pages.inner.0.keys().contains(&checkpoint), "lost {checkpoint}");
+            // A new pass must still recover the origin through its surviving reference.
+            bucket_cell::collector::collect_cell(&*pages.inner, cell, 82).await.unwrap();
+        });
+    }
+
+    #[test]
+    #[ignore = "board 18881: collector::active_referenced flat-lists <C>refs/<at>/ and misses a promoting origin across pages"]
+    fn stale_pin_relist_preserves_promoting_origin() {
+        block_on(async {
+            let pages = setup(true, Transfer::Promote).await;
+            let cell = pages.origin.parent;
+            let checkpoint = pages
+                .inner
+                .0
+                .keys()
+                .into_iter()
+                .find(|key| {
+                    matches!(layout::kind(key), layout::Kind::Checkpoint { segment, .. }
+                    if segment == pages.origin.at)
+                })
+                .unwrap();
+            bucket_cell::collector::collect_cell(&pages, cell, 81).await.unwrap();
+            assert!(pages.inner.0.keys().contains(&checkpoint), "lost {checkpoint}");
+            bucket_cell::collector::collect_cell(&*pages.inner, cell, 82).await.unwrap();
+        });
+    }
+
+    #[test]
+    fn referenced_at_includes_pins_and_unrecognized_keepers() {
+        block_on(async {
+            let sim = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
+            let bucket = Direct(sim);
+            let cell = test_cell(1);
+            reader_pin::ReaderPin::acquire(&bucket, cell, 1).await.unwrap();
+            let unknown = format!("{}future", layout::origin(cell, 2));
+            bucket.put(&unknown, bytes::Bytes::new(), PutMode::Create).await.unwrap();
+            let held = bucket_cell::cleanup::list_refs(&bucket, cell).await.unwrap().ats;
+            assert_eq!(held, BTreeSet::from([1, 2]));
+        });
+    }
+
+    #[test]
+    fn referenced_at_includes_migrating_origin() {
+        block_on(async {
+            let pages = setup(false, Transfer::Migrate).await;
+            let held =
+                bucket_cell::cleanup::list_refs(&pages, pages.origin.parent).await.unwrap().ats;
+            assert!(held.contains(&pages.origin.at));
+        });
+    }
+
+    /// Board 18874 / TLA+ rule `writerPrefixes`: a writer inline cleanup round over a paged
+    /// `<C>refs/` listing must list by delimiter so a concurrent ephemeral migration or promotion
+    /// across pages never hides the origin and deletes its checkpoint or data.
+    #[test]
+    fn writer_inline_cleanup_preserves_migrating_and_promoting_origins() {
+        block_on(async {
+            for transfer in [Transfer::Migrate, Transfer::Promote] {
+                let (writer, pages) = setup_with_writer(false, transfer).await;
+                let cell = pages.origin.parent;
+                let checkpoint = pages
+                    .inner
+                    .0
+                    .keys()
+                    .into_iter()
+                    .find(|key| {
+                        matches!(layout::kind(key), layout::Kind::Checkpoint { segment, .. }
+                            if segment == pages.origin.at)
+                    })
+                    .unwrap();
+                let snapshot = writer.cleanup_snapshot().expect("writer state is counted");
+                assert!(snapshot.has_potential_doomed(cell));
+                let listed = bucket_cell::cleanup::list_refs(&pages, cell).await.unwrap();
+                assert!(
+                    listed.unrecognized.is_none(),
+                    "unexpected unrecognized ref: {:?}",
+                    listed.unrecognized
+                );
+                let mut keep_ats = listed.ats;
+                keep_ats.extend(snapshot.counted.head.versions.iter().map(|v| v.at));
+                let mut origins = BTreeMap::new();
+                for at in keep_ats {
+                    let keep = bucket_cell::cleanup::recover_origin(
+                        &pages,
+                        &writer,
+                        &snapshot.counted.head,
+                        at,
+                    )
+                    .await
+                    .unwrap();
+                    origins.insert(at, Arc::new(keep));
+                }
+                bucket_cell::cleanup::delete_doomed(&pages, &writer, &snapshot, &origins).await;
+                assert!(
+                    pages.inner.0.keys().contains(&checkpoint),
+                    "writer inline cleanup deleted live origin checkpoint {checkpoint}"
+                );
+                let recovered =
+                    bucket_cell::recover(&*pages.inner, test_cell(4), Some(pages.origin))
+                        .await
+                        .unwrap();
+                assert_eq!(recovered.state.extents.len(), 4);
+            }
+        });
+    }
+
+    // Board 18894: collector::abandon flat-lists <parent>/refs/<at>/ to check whether
+    // another live incarnation holds `child` before abandoning a staged promotion head.
+    // Even in lexicographical order (with other ephemeral forks between incarnations 41
+    // and 42), a live migration 42 -> 41 across pages hides `child`, and abandon marks
+    // `child`'s head deleted.
+    #[test]
+    #[ignore = "board 18894: collector::abandon flat-lists <C>refs/<at>/ and misses a migrating ephemeral child across pages"]
+    fn abandon_promotion_preserves_migrating_ephemeral_child() {
+        block_on(async {
+            let sim = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
+            let inner = Arc::new(Direct(sim));
+            let parent = test_cell(1);
+            let child = test_cell(4);
+            let (_, origin) = image(&inner, parent, &[VERSION]).await;
+            lifecycle::refer_ephemeral(&*inner, origin, 10, child).await.unwrap();
+            let keys = lifecycle::PromoteKeys {
+                owner: 99,
+                kek: None,
+                deks: Vec::new(),
+                inherited: Vec::new(),
+            };
+            lifecycle::promote_ephemeral(
+                &*inner,
+                child,
+                bucket_cell::cell::Kind::Disk,
+                Some(origin),
+                10,
+                &keys,
+            )
+            .await
+            .unwrap();
+            // Migrated to live incarnation 42 before old incarnation 10 was decommissioned.
+            lifecycle::refer_ephemeral(&*inner, origin, 42, child).await.unwrap();
+            lifecycle::decommission(&*inner, &BTreeSet::from([0]), 10, 100).await.unwrap();
+            let pages = Pages {
+                inner: Arc::clone(&inner),
+                origin,
+                split: layout::origin(parent, origin.at),
+                transfer: Transfer::Migrate,
+            };
+            bucket_cell::collector::collect_cell(&pages, child, 81).await.unwrap();
+            let head = bucket_cell::head::get(&*inner, child).await.unwrap().unwrap();
+            assert!(
+                !head.deleted(),
+                "live migrated child {child}'s staged promotion head was abandoned"
+            );
+        });
+    }
+}

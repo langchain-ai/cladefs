@@ -40,3 +40,8 @@ evictions-reap-every-evicting-part: a check taken out whole (an eviction's token
 quarantines-wait-for-every-vm-process: a filter taken out whole (the peers a run was staged to): whom a run waits for is the quarantine's (board 6208)
 windows-listed-once-a-map: a set replaced by a list, a window entered a map: the window set's own choice (TASK-602)
 table-block-searches-branch-first: a binary-search key tuple reversed from sequence-first (ExtentId) to branch-first: semantic sort-order bug covered by unit test (TASK-481, board 2304)
+writer-cleanup-before-state-counts: a check taken out whole (the writer's state counted before it deletes): an order of the protocol's (writerCounts)
+writer-cleanup-drops-recovery-touched: a keeping taken out whole (what recovering a kept origin reads): which objects the writer keeps is the protocol's (writerKeepsRecovery)
+writer-cleanup-flat-lists-refs: one listing for another (key by key for by prefix): which one shows a handoff is the protocol's (writerPrefixes)
+writer-cleanup-ignores-unrecognized-refs: a check taken out whole (a key directly under refs/ stopping the round)
+writer-cleanup-lists-before-count: a condition inverted (the references listed before the state's snapshot): an order of the protocol's (writerListsAfter)

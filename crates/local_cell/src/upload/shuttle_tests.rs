@@ -121,6 +121,7 @@ impl bucket_cell::Bucket for Turns {
         prefix: &str,
         page: bucket_cell::bucket::Page<'_>,
     ) -> impl Future<Output = Result<bucket_cell::bucket::Listing, BucketError>> + Send {
+        shuttle::thread::yield_now();
         self.direct.list_delimited(prefix, page)
     }
 
@@ -215,17 +216,30 @@ struct Session {
 
 impl Session {
     fn open(bucket: &Arc<Turns>, cell: CellId, holder: u64) -> Self {
+        let options = Options { token: holder, ..Options::default() };
+        Self::open_with(bucket, cell, holder, options, true, None)
+    }
+
+    fn open_with(
+        bucket: &Arc<Turns>,
+        cell: CellId,
+        holder: u64,
+        options: Options,
+        create_in_bucket: bool,
+        host: Option<Arc<crate::Host>>,
+    ) -> Self {
         let dir = MemDir::new();
         let description = Description { block_size: BLOCK as u32, capacity: 1 << 30, cell };
         LocalCell::make(&dir, description, None, None).unwrap();
-        shuttle::future::block_on(lifecycle::create(&**bucket, cell, holder)).unwrap();
+        if create_in_bucket {
+            shuttle::future::block_on(lifecycle::create(&**bucket, cell, holder)).unwrap();
+        }
         let recovering = LocalCell::recover_unmade(dir).unwrap();
         // Its interval never runs out: the writer asks for what it commits.
         let never: Clock = Arc::new(|_| futures::future::pending().boxed());
         let spawn: Spawn = Arc::new(|task| drop(shuttle::future::spawn(task)));
-        let options = Options { token: holder, ..Options::default() };
         let uploader = Shared::new_on(
-            None,
+            host,
             options,
             Budget::new(Limits::UNBOUNDED),
             (never, spawn),
@@ -391,4 +405,229 @@ fn listed_while_committing() -> Result<(), String> {
 #[test]
 fn a_pass_keeps_what_a_writer_uploads_as_it_lists() {
     explore(RandomScheduler::new(runs() / 10), || listed_while_committing().unwrap());
+}
+
+/// One schedule: a writer with `checkpoint_every: 1` and `inline_cleanup: true` writes and frees
+/// extents so checkpoint-round inline cleanup runs concurrently with either a clean close
+/// (`cut == false`) or an abrupt drain (`cut == true`).
+fn inline_cleanup_vs_close_or_drain(cut: bool) -> Result<(), String> {
+    let bucket = Turns::new();
+    let host = crate::Host::new();
+    let options = Options {
+        token: 1,
+        checkpoint_every: 1,
+        ack_coalesce: Duration::ZERO,
+        relocate: false,
+        inline_cleanup: true,
+        ..Options::default()
+    };
+    let mut session = Session::open_with(&bucket, CELL, 1, options, true, Some(host));
+    session.write(0, 1);
+    session.write(1, 2);
+    shuttle::future::block_on(session.open_cell.commit_ordered(None)).unwrap();
+    session.ask();
+    // Free extent 0 and write extent 2 so the next checkpoint makes segment 0's dead objects
+    // eligible for inline cleanup.
+    session.free(session.extent(0));
+    session.write(2, 1);
+    shuttle::future::block_on(session.open_cell.commit(None)).unwrap();
+    session.ask();
+    if cut {
+        // Wait until at least the second commit is uploaded so a checkpoint + cleanup round is active.
+        let mid = session.open_cell.last_commit().unwrap();
+        until(|| session.uploader.last_uploaded() >= mid);
+    }
+    // Queue one more write+free while cleanup from the prior checkpoint may still be running.
+    let e1 = session.extent(1);
+    session.free(e1);
+    session.write(3, 1);
+    shuttle::future::block_on(session.open_cell.commit(None)).unwrap();
+    if cut {
+        // Abrupt drain: cut short and stop while cleanup / upload may be mid-flight.
+        session.uploader.progress().cut = true;
+        session.uploader.stop();
+        session.running.join().unwrap();
+        drop(session.open_cell);
+        // Reopen with a new writer (takeover) so the cell recovers cleanly and clears leftovers.
+        let taker_opts = Options {
+            token: 2,
+            checkpoint_every: 1,
+            ack_coalesce: Duration::ZERO,
+            relocate: false,
+            inline_cleanup: true,
+            ..Options::default()
+        };
+        let mut taker = Session::open_with(&bucket, CELL, 2, taker_opts, false, None);
+        taker.write(0, 1);
+        shuttle::future::block_on(taker.open_cell.commit(None)).unwrap();
+        taker.ask();
+        let added = taker.end()?;
+        // Every extent the taker wrote must read back; surviving extents from before the cut
+        // must also recover cleanly without any missing object error.
+        let record = shuttle::future::block_on(bucket_cell::head::get(&*bucket, CELL))
+            .map_err(|err| format!("head: {err}"))?
+            .ok_or("no head")?;
+        let recovered =
+            shuttle::future::block_on(bucket_cell::recover(&*bucket, CELL, record.origin()))
+                .map_err(|err| format!("recover: {err}"))?;
+        for (extent, data) in &added {
+            let loc = recovered
+                .state
+                .extents
+                .get(extent)
+                .ok_or_else(|| format!("missing taker extent {extent:?}"))?;
+            let read = shuttle::future::block_on(bucket_cell::testing::read(&bucket, *extent, loc))
+                .map_err(|err| format!("read {extent:?}: {err}"))?;
+            if read != *data {
+                return Err(format!("extent {extent:?} mismatched after cut + takeover"));
+            }
+        }
+        Ok(())
+    } else {
+        session.ask();
+        let holds = session.end()?;
+        differs(&bucket, CELL, &holds)
+    }
+}
+
+/// Inline cleanup during checkpoint rounds races clean close and abrupt drain (`cut_short`)
+/// without deadlocking or deleting live data.
+#[test]
+fn inline_cleanup_against_close_and_drain() {
+    explore(RandomScheduler::new(runs() / 2), || inline_cleanup_vs_close_or_drain(false).unwrap());
+    explore(PctScheduler::new(3, runs() / 2), || inline_cleanup_vs_close_or_drain(false).unwrap());
+    // Uses `until(...)` yield loop before cutting short, so run under `RandomScheduler`
+    // (as `a_pass_keeps_what_a_writer_uploads_as_it_lists` does).
+    explore(RandomScheduler::new(runs() / 2), || inline_cleanup_vs_close_or_drain(true).unwrap());
+}
+
+/// One schedule: a writer cleaning up inline races (a) a clean same-epoch handoff on the same
+/// host, and (b) a concurrent takeover by a second writer that clears predecessor leftovers.
+fn inline_cleanup_vs_handoff_and_takeover() -> Result<(), String> {
+    let bucket = Turns::new();
+    let host = crate::Host::new();
+    let dir = MemDir::new();
+    let description = Description { block_size: BLOCK as u32, capacity: 1 << 30, cell: CELL };
+    LocalCell::make(&dir, description, None, None).unwrap();
+    shuttle::future::block_on(lifecycle::create(&*bucket, CELL, 1)).unwrap();
+
+    // First opening: write, free, checkpoint (triggering inline cleanup), then close cleanly
+    // while `host` may hand off the taking if eligible.
+    let open_dir = |dir: MemDir, holder: u64, host: Option<Arc<crate::Host>>| {
+        let recovering = LocalCell::recover_unmade(dir).unwrap();
+        let never: Clock = Arc::new(|_| futures::future::pending().boxed());
+        let spawn: Spawn = Arc::new(|task| drop(shuttle::future::spawn(task)));
+        let options = Options {
+            token: holder,
+            checkpoint_every: 1,
+            ack_coalesce: Duration::ZERO,
+            relocate: false,
+            inline_cleanup: true,
+            ..Options::default()
+        };
+        let uploader = Shared::new_on(
+            host,
+            options,
+            Budget::new(Limits::UNBOUNDED),
+            (never, spawn),
+            bucket_cell::keys::testing::host(),
+        );
+        let (started, mut start) = futures::channel::oneshot::channel();
+        let running = {
+            let (uploader, bucket) = (uploader.clone(), bucket.clone());
+            shuttle::thread::spawn(move || {
+                let running = uploader.run(recovering, OPTIONS, bucket, holder, started, None);
+                shuttle::future::block_on(running)
+            })
+        };
+        let open_cell = received(&mut start).unwrap();
+        open_cell.made().unwrap();
+        let next = uploader.next_sequence();
+        Session { uploader, running, open_cell, cell: CELL, holds: BTreeMap::new(), next }
+    };
+
+    // Phase 1: open without writing, close cleanly to exercise same-epoch handoff via `Host::takings`.
+    let first = open_dir(dir.clone(), 1, Some(host.clone()));
+    let _ = first.end()?;
+
+    // Phase 2: reopen on the same host (taking over the handed-off writer) and commit + free so
+    // checkpoint rounds trigger inline cleanup, while a second writer concurrently takes over
+    // with token 2.
+    let mut handed = open_dir(dir, 1, Some(host));
+    handed.write(0, 1);
+    handed.write(1, 2);
+    shuttle::future::block_on(handed.open_cell.commit_ordered(None)).unwrap();
+    handed.ask();
+    handed.free(handed.extent(0));
+    handed.write(2, 1);
+    shuttle::future::block_on(handed.open_cell.commit(None)).unwrap();
+    handed.ask();
+    let committed = handed.open_cell.last_commit().unwrap();
+    until(|| handed.uploader.last_uploaded() >= committed);
+
+    // Spawn a concurrent takeover on another thread while `handed`'s inline cleanup may be
+    // running its listing or delete batches.
+    let taking = {
+        let bucket = bucket.clone();
+        shuttle::thread::spawn(move || {
+            let options = Options {
+                token: 2,
+                checkpoint_every: 1,
+                ack_coalesce: Duration::ZERO,
+                relocate: false,
+                inline_cleanup: true,
+                ..Options::default()
+            };
+            let mut taker = Session::open_with(&bucket, CELL, 2, options, false, None);
+            taker.write(0, 1);
+            shuttle::future::block_on(taker.open_cell.commit(None)).unwrap();
+            taker.ask();
+            taker.end()
+        })
+    };
+
+    // Stop the old writer (which may either finish cleanly or get fenced by the taker).
+    let e1 = handed.extent(1);
+    let e1_bytes = handed.holds[&e1].clone();
+    handed.uploader.stop();
+    handed.running.join().unwrap();
+    drop(handed.open_cell);
+
+    let taker_added = taking.join().unwrap()?;
+    // Recover from bucket and check that every extent from the taker and any surviving extent
+    // from `handed` reads cleanly without corruption or missing objects.
+    let record = shuttle::future::block_on(bucket_cell::head::get(&*bucket, CELL))
+        .map_err(|err| format!("head: {err}"))?
+        .ok_or("no head")?;
+    let recovered =
+        shuttle::future::block_on(bucket_cell::recover(&*bucket, CELL, record.origin()))
+            .map_err(|err| format!("recover: {err}"))?;
+    for (extent, data) in &taker_added {
+        let loc = recovered
+            .state
+            .extents
+            .get(extent)
+            .ok_or_else(|| format!("missing taker extent {extent:?}"))?;
+        let read = shuttle::future::block_on(bucket_cell::testing::read(&bucket, *extent, loc))
+            .map_err(|err| format!("read {extent:?}: {err}"))?;
+        if read != *data {
+            return Err(format!("extent {extent:?} mismatched after handoff + takeover"));
+        }
+    }
+    // At least extent 1 (never freed) must also survive if it was uploaded before takeover.
+    if let Some(loc) = recovered.state.extents.get(&e1) {
+        let read = shuttle::future::block_on(bucket_cell::testing::read(&bucket, e1, loc))
+            .map_err(|err| format!("read {e1:?}: {err}"))?;
+        if read != e1_bytes {
+            return Err(format!("surviving extent {e1:?} mismatched"));
+        }
+    }
+    Ok(())
+}
+
+/// Inline cleanup during checkpoint rounds races same-epoch handoff and concurrent takeover
+/// without losing data or wedging either writer.
+#[test]
+fn inline_cleanup_against_handoff_and_takeover() {
+    explore(RandomScheduler::new(runs() / 2), || inline_cleanup_vs_handoff_and_takeover().unwrap());
 }

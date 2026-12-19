@@ -12,6 +12,7 @@ use super::{Profile, Told};
 use bucket_cell::object_bucket::RoutedBucket;
 use std::sync::Arc;
 
+pub(crate) mod cleanup;
 pub(crate) mod collector;
 pub(crate) mod forks;
 pub(crate) mod stale;
@@ -87,6 +88,9 @@ pub(crate) fn during(round: &Round<'_>) -> Vec<madsim::task::JoinHandle<()>> {
     if profile.collector_dies {
         tasks.extend(collector::during(round));
     }
+    if profile.cleanup {
+        tasks.extend(cleanup::during(round));
+    }
     tasks
 }
 
@@ -101,6 +105,9 @@ pub(crate) async fn healed(healed: &Healed<'_>) -> Result<(), String> {
     }
     if profile.forks {
         forks::healed(healed).await?;
+    }
+    if profile.cleanup {
+        cleanup::healed(healed).await?;
     }
     if profile.collector_dies {
         collector::healed(healed).await?;

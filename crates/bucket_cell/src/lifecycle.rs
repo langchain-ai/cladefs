@@ -874,31 +874,6 @@ mod full_ops {
         Ok(hosts)
     }
 
-    /// cladefs: the segments of `cell` that what refers to it under its prefix refers to
-    /// ([`layout::references`]): forks', ephemeral cells', and mirrors' pins and holds, each a state
-    /// of the cell another cell may read, which its writer relocates nothing of (doc-27, Choosing
-    /// what to relocate). One LIST.
-    /// cladefs: refused, [`bucket::Refused`] (board 5861).
-    pub async fn referenced_at(
-        bucket: &impl Bucket,
-        cell: CellId,
-    ) -> Result<BTreeSet<u64>, bucket::Refused> {
-        let listed = bucket::list(bucket, &layout::references(cell)).await?;
-        Ok((listed.iter())
-            .filter_map(|meta| match layout::kind(&meta.key) {
-                layout::Kind::Reference { parent, at, .. }
-                | layout::Kind::Ephemeral { parent, at, .. }
-                | layout::Kind::Pin { parent, at }
-                | layout::Kind::Hold { parent, at, .. }
-                    if parent == cell =>
-                {
-                    Some(at)
-                }
-                _ => None,
-            })
-            .collect())
-    }
-
     /// cladefs: what a call of [`decommission`] did, and left.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct Decommissioned {
@@ -1662,7 +1637,7 @@ pub use full_ops::{
     delete_unpromoted, ephemeral_buckets, ephemeral_hosts, ephemeral_references, fork_claimed,
     fork_claimed_with_token, fork_ephemeral, fork_ephemeral_with, fork_version, fork_version_keyed,
     fork_version_keyed_with, has_ephemeral_reference, place_token, promote_ephemeral, raise_token,
-    refer_ephemeral, referenced_at, resume_claimed, transfer_promotion, unrefer_ephemeral,
+    refer_ephemeral, resume_claimed, transfer_promotion, unrefer_ephemeral,
     unrefer_ephemeral_tracked, withdraw_ephemeral_reference,
 };
 

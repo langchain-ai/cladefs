@@ -201,6 +201,9 @@ pub struct Daemon {
     pub(super) upload_intervals: Mutex<std::collections::HashMap<PathBuf, std::time::Duration>>,
     /// Default upload interval for new cells (`[bucket].upload_interval_secs`).
     pub(super) default_upload_interval: OnceLock<std::time::Duration>,
+    /// Whether writers delete their own cell's dead data inline (`[bucket].inline_cleanup`,
+    /// board 18874). Default off in production config, on in tests and `madsim`.
+    pub(super) inline_cleanup: OnceLock<bool>,
     /// Explicit uploader backpressure for the degraded-bucket soak (board 17411).
     #[cfg(test)]
     pub(super) max_lag_bytes: OnceLock<u64>,
@@ -365,6 +368,7 @@ const _: () = {
             table,
             upload_intervals,
             default_upload_interval,
+            inline_cleanup,
             #[cfg(test)]
             max_lag_bytes,
             bucket,
@@ -439,6 +443,7 @@ const _: () = {
         assert_send_sync(table);
         assert_send_sync(upload_intervals);
         assert_send_sync(default_upload_interval);
+        assert_send_sync(inline_cleanup);
         #[cfg(test)]
         assert_send_sync(max_lag_bytes);
         assert_send_sync(bucket);
@@ -525,6 +530,7 @@ impl Daemon {
             table: cells::Table::new(),
             upload_intervals: Mutex::new(std::collections::HashMap::new()),
             default_upload_interval: OnceLock::new(),
+            inline_cleanup: OnceLock::new(),
             #[cfg(test)]
             max_lag_bytes: OnceLock::new(),
             bucket: OnceLock::new(),
@@ -609,6 +615,12 @@ impl Daemon {
     /// `None` keeps `Record::wal` attached while writable, board 17272).
     pub(super) fn wal_detach_idle(&self) -> Option<std::time::Duration> {
         self.wal_detach_idle.get().copied().flatten()
+    }
+
+    /// Whether writers delete their own cell's dead data inline (`[bucket].inline_cleanup`,
+    /// board 18874). Defaults to `false` in production and `true` in unit tests.
+    pub(super) fn inline_cleanup(&self) -> bool {
+        self.inline_cleanup.get().copied().unwrap_or(cfg!(test))
     }
 
     /// Configured `SIGTERM` drain mode (`[daemon].drain_mode`, defaulting to `Bucket`; board

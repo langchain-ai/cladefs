@@ -327,7 +327,8 @@ CONSTANTS
     None,           \* a model value: nothing
     Rules           \* the protocol's rules in force (all, but in a mutation)
 
-AllRules == {"headSwap", "swapsInPlace", "epochKeys", "collectorEpochs", "epochSequences",
+AllRules == {"writerCounts", "writerListsAfter", "writerKeepsRecovery", "writerPrefixes",
+             "passPrefixes", "headSwap", "swapsInPlace", "epochKeys", "collectorEpochs", "epochSequences",
              "candidatesFirst", "tokens", "deleteTokens", "forksCheck", "forksPending",
              "collectorAbandons", "walFollows", "acksBetweenCommits", "wholeCommitsKept",
              "references", "forksReferFirst", "referencesHeld", "referencesRelisted",
@@ -337,7 +338,7 @@ AllRules == {"headSwap", "swapsInPlace", "epochKeys", "collectorEpochs", "epochS
              "droppedNamed", "collectorToStateEnd", "recordBeforeUpload", "stateBeforeAck",
              "walAcksAfterState", "rereadAfterListing", "makingsKept"}
 
-AllCan == {"commit", "mint", "seg", "own", "free", "relocate", "restore", "delete", "place",
+AllCan == {"transfer", "writerClean", "writerSeen", "commit", "mint", "seg", "own", "free", "relocate", "restore", "delete", "place",
            "checkpoint", "collect", "crash", "disk", "overlap", "span", "spanOn", "cut",
            "deleteRoot", "version", "dropVersion", "state", "ackSplit", "lateStates",
            "slowClaim", "makeLocal", "localFork", "openLazy", "listSplit", "unrecorded"}
@@ -393,6 +394,7 @@ VARIABLES
     \* The collector.
     gc,         \* gc[i]: pass i, of the cell gc[i].cell, whose collector lease epoch is i: a cell's
                 \* collector lease is its last pass's
+    clean,      \* writer inline cleanup state ("writerClean" \in Can) or paged-handoff state (HandoffSpec)
     \* What happened.
     commits,    \* commits[t]: [cell, parent, seals, free, ver, asked, dropped]: its cell, the commit
                 \* before it, what it sealed and freed, whether it makes a version, whether a drop
@@ -763,7 +765,7 @@ ClaimAs(h, b, rec) ==
     /\ gen' = gen + 1
     /\ takes' = takes + 1
     /\ UNCHANGED <<seg, own, ckpt, stateVars, inflight, refs, marked, retired, written, gone, wal, makings,
-                   tok, proc, gc>>
+                   tok, proc, gc, clean>>
     /\ UNCHANGED <<seen, commits, nextTag, acked, minted, twice, makers, relocated, doomed, placed, errors>>
     /\ UNCHANGED <<passes, places, crashes, mints>>
 
@@ -786,7 +788,7 @@ ClaimRead(h, b) ==
     /\ ses' = [ses EXCEPT ![h][b] = [pc |-> "claiming", rec |-> head[b], gen |-> 0,
                                      ckptPut |-> None, sput |-> None, get |-> None,
                                      unmade |-> FALSE, lazy |-> FALSE]]
-    /\ UNCHANGED <<bucketVars, wal, makings, tok, proc, gc, truthVars, countVars>>
+    /\ UNCHANGED <<bucketVars, wal, makings, tok, proc, gc, clean, truthVars, countVars>>
 
 \* Its write, conditional on the record it read (swapsInPlace): the record changed since, it stops.
 \* Without the rule, a create-only key per version of the record, which a create finds free once the
@@ -797,7 +799,7 @@ ClaimWrite(h, b) ==
     /\ IF head[b] = s.rec \/ (~R("swapsInPlace") /\ head[b] = None)
        THEN ClaimAs(h, b, s.rec)
        ELSE /\ Stopped(h, b)
-            /\ UNCHANGED <<bucketVars, wal, makings, tok, proc, gc, truthVars, countVars>>
+            /\ UNCHANGED <<bucketVars, wal, makings, tok, proc, gc, clean, truthVars, countVars>>
 
 \* A writer of b on h open before b's record is in the bucket (doc-33, cells made off the bucket
 \* path): epoch 1, the holder g, of h's placement's token, from the state st (Fresh, or a fork's
@@ -830,7 +832,7 @@ MakeLocal(h, c) ==
     /\ taken' = [taken EXCEPT ![c] = IF tok[h][c] > @ THEN tok[h][c] ELSE @]
     /\ seen' = seen \cup {"localMade"}
     /\ gen' = gen + 1 /\ takes' = takes + 1
-    /\ UNCHANGED <<bucketVars, wal, tok, proc, gc, passes, places, crashes, mints>>
+    /\ UNCHANGED <<bucketVars, wal, tok, proc, gc, clean, passes, places, crashes, mints>>
     /\ UNCHANGED <<commits, nextTag, acked, minted, twice, doomed, relocated, placed, errors>>
 
 \* The background create of a cell made on h alone: its record, in its final form, at a key no
@@ -845,7 +847,7 @@ CreateRecord(h, b) ==
        ELSE Stopped(h, b) /\ UNCHANGED head
     /\ makings' = [makings EXCEPT ![h] = {k \in @ : k.b # b}]
     /\ UNCHANGED <<seg, own, ckpt, stateVars, inflight, refs, marked, retired, written, gone, wal,
-                   tok, proc, gc, truthVars, countVars>>
+                   tok, proc, gc, clean, truthVars, countVars>>
 
 \* A making h's disk kept (makingsKept, board 18522), its process gone since, resumed as h boots
 \* again: the record of the cell made on h created, in the form it was planned in, unless one is
@@ -860,7 +862,7 @@ ResumeMaking(h, b) ==
          /\ makings' = [makings EXCEPT ![h] = @ \ {k}]
     /\ seen' = seen \cup {"makingResumed"}
     /\ UNCHANGED <<seg, own, ckpt, stateVars, inflight, refs, marked, retired, written, gone, ses,
-                   wal, tok, proc, gc, countVars>>
+                   wal, tok, proc, gc, clean, countVars>>
     /\ UNCHANGED <<commits, nextTag, acked, minted, twice, makers, doomed, relocated, taken, placed,
                    errors>>
 
@@ -888,7 +890,7 @@ Freeze(h, b) ==
                                       !.dropped = dropped], b)]
        /\ seen' = IF \E q \in Seqs : q >= end /\ SegAt(b, q, F) THEN seen \cup {"pastEndWalked"}
                   ELSE seen
-       /\ UNCHANGED <<bucketVars, wal, makings, tok, proc, gc, countVars>>
+       /\ UNCHANGED <<bucketVars, wal, makings, tok, proc, gc, clean, countVars>>
        /\ UNCHANGED <<commits, nextTag, acked, minted, twice, makers, doomed, relocated, taken,
                       placed, errors>>
 
@@ -977,7 +979,7 @@ RecoverRead(h, b) ==
           THEN Opened(h, b, [s1 EXCEPT !.lazy = TRUE])
           ELSE /\ ses' = [ses EXCEPT ![h][b] = [s1 EXCEPT !.pc = "state"]]
                /\ UNCHANGED <<wal, makings, acked, errors>>
-       /\ UNCHANGED <<bucketVars, tok, proc, gc, countVars>>
+       /\ UNCHANGED <<bucketVars, tok, proc, gc, clean, countVars>>
        /\ UNCHANGED <<seen, commits, nextTag, minted, twice, makers, relocated, doomed, taken, placed>>
 
 \* The state the writer whose session is s writes next, its n-th: what it acknowledged, the runs it
@@ -1000,7 +1002,7 @@ OpenState(h, b) ==
           /\ ses' = [ses EXCEPT ![h][b] = [s EXCEPT !.pc = "opening", !.sn = 1,
                                                    !.sput = [n |-> 0, landed |-> ~late, drops |-> {}]]]
     /\ UNCHANGED <<seg, own, ckpt, head, inflight, refs, marked, retired, gone,
-                   wal, makings, tok, proc, gc, truthVars, countVars>>
+                   wal, makings, tok, proc, gc, clean, truthVars, countVars>>
 
 \* The take's open, once its first state landed: a GET of the record finds it its claim still
 \* (doc-33, no open swap: the state landed is the open, readers taking the newest epoch with a
@@ -1016,7 +1018,7 @@ OpenGet(h, b) ==
                           /\ \E i \in DOMAIN wal[h][b] : SegCommit(wal[h][b][i].o) \in Anc(s.st.tip)
                        THEN seen \cup {"eagerReturn"} ELSE seen
             /\ Opened(h, b, [s EXCEPT !.sput = None])
-    /\ UNCHANGED <<bucketVars, tok, proc, gc, countVars>>
+    /\ UNCHANGED <<bucketVars, tok, proc, gc, clean, countVars>>
     /\ UNCHANGED <<commits, nextTag, minted, twice, makers, relocated, doomed, taken, placed>>
 
 Ready(h, b) == ses[h][b] # None /\ ses[h][b].pc = "ready"
@@ -1038,7 +1040,7 @@ LazyState(h, b) ==
        /\ ses' = [ses EXCEPT ![h][b] = [s EXCEPT !.sn = 1, !.pdrops = {}, !.dirty = FALSE,
                                                 !.sput = [n |-> 0, landed |-> ~late, drops |-> s.pdrops]]]
        /\ UNCHANGED <<seg, own, ckpt, head, inflight, refs, marked, retired, gone,
-                      wal, makings, tok, proc, gc, truthVars, countVars>>
+                      wal, makings, tok, proc, gc, clean, truthVars, countVars>>
 
 \* Whether the writer whose session is s may send an acknowledgement's GET: a lazy open's first
 \* state landed first (stateBeforeAck), so that the GET counts it with the prefix. Without the rule,
@@ -1058,7 +1060,7 @@ Mint(h, b) ==
        /\ minted' = minted \cup {x}
        /\ ses' = [ses EXCEPT ![h][b].open = @ \cup {x}, ![h][b].next = <<@[1], @[2] + 1>>]
        /\ mints' = mints + 1
-       /\ UNCHANGED <<bucketVars, wal, makings, tok, proc, gc>>
+       /\ UNCHANGED <<bucketVars, wal, makings, tok, proc, gc, clean>>
        /\ UNCHANGED <<seen, commits, nextTag, acked, makers, relocated, doomed, taken, placed, errors>>
        /\ UNCHANGED <<gen, takes, passes, places, crashes>>
 
@@ -1143,7 +1145,7 @@ Commit(h, b) ==
                /\ relocated' = IF op.k = "relocate" THEN relocated \cup {s.st.ext[op.x]}
                                ELSE relocated
        /\ nextTag' = t + 1
-       /\ UNCHANGED <<bucketVars, tok, proc, gc>>
+       /\ UNCHANGED <<bucketVars, tok, proc, gc, clean>>
        /\ UNCHANGED <<seen, acked, minted, twice, makers, doomed, taken, placed, errors, countVars>>
 
 \* The upload of the WAL's next segment: its extent of its own created, then its PUT in flight.
@@ -1163,7 +1165,7 @@ Upload(h, b) ==
        /\ ses' = [ses EXCEPT ![h][b].up = @ \cup {w.s}]
        /\ seen' = IF s.lazy /\ s.sput = None THEN seen \cup {"uploadBeforeState"} ELSE seen
        /\ UNCHANGED <<seg, ckpt, head, stateVars, refs, marked, retired, written, gone, wal, makings, tok,
-                      proc, gc, countVars>>
+                      proc, gc, clean, countVars>>
        /\ UNCHANGED <<commits, nextTag, acked, minted, twice, makers, doomed, relocated, taken,
                       placed, errors>>
 
@@ -1179,7 +1181,7 @@ Land(m) ==
        /\ seg' = [seg EXCEPT ![m.b][m.s][k[4]] = m.o]
        /\ written' = written \cup {<<k, m.o>>}
        /\ ses' = IF mine THEN [ses EXCEPT ![m.h][m.b].done = @ \cup {m.s}] ELSE ses
-       /\ UNCHANGED <<own, ckpt, head, stateVars, refs, marked, retired, gone, wal, makings, tok, proc, gc,
+       /\ UNCHANGED <<own, ckpt, head, stateVars, refs, marked, retired, gone, wal, makings, tok, proc, gc, clean,
                       truthVars, countVars>>
 
 \* The WAL's prefix an acknowledgement would name now: landed, one segment after another from its
@@ -1201,7 +1203,7 @@ AckGet(h, b) ==
     /\ Ready(h, b) /\ s.get = None /\ AckPrefix(h, b) > 0 /\ MayAck(s)
     /\ ses' = [ses EXCEPT ![h][b].get = [n |-> AckPrefix(h, b), ok |-> Counts(s, b),
                                          first |-> CountsFirst(s)]]
-    /\ UNCHANGED <<bucketVars, wal, makings, tok, proc, gc, truthVars, countVars>>
+    /\ UNCHANGED <<bucketVars, wal, makings, tok, proc, gc, clean, truthVars, countVars>>
 
 \* Its answer: the record the writer's taking, the prefix acknowledged, its commits told uploaded,
 \* the versions its segments cut its (versionsAcked), for its next state to name; else the writer
@@ -1249,7 +1251,7 @@ AckApplyWith(h, b, g) ==
                        \cup (IF g.ok /\ first THEN {"ackOpened"} ELSE {})
                        \cup (IF g.ok /\ ses'[h][b].pc = "stopped" THEN {"ackUnrecorded"} ELSE {})
        /\ ~g.ok => UNCHANGED commits
-       /\ UNCHANGED <<bucketVars, tok, proc, gc, countVars>>
+       /\ UNCHANGED <<bucketVars, tok, proc, gc, clean, countVars>>
        /\ UNCHANGED <<nextTag, minted, twice, makers, relocated, doomed, taken, placed, errors>>
 
 AckApply(h, b) == ses[h][b] # None /\ ses[h][b].get # None /\ AckApplyWith(h, b, ses[h][b].get)
@@ -1277,7 +1279,7 @@ DropVersion(h, b) ==
                                                    !.pdrops = @ \cup {v.id}, !.dirty = TRUE]]
          /\ commits' = [commits EXCEPT ![v.id].asked = TRUE]
          /\ seen' = IF v \in pending THEN seen \cup {"droppedPastEnd"} ELSE seen
-    /\ UNCHANGED <<bucketVars, wal, makings, tok, proc, gc, countVars>>
+    /\ UNCHANGED <<bucketVars, wal, makings, tok, proc, gc, clean, countVars>>
     /\ UNCHANGED <<nextTag, acked, minted, twice, makers, relocated, doomed, taken, placed, errors>>
 
 \* A checkpoint as of the last segment acknowledged: its PUT made.
@@ -1287,7 +1289,7 @@ Checkpoint(h, b) ==
     IN /\ "checkpoint" \in Can /\ Ready(h, b) /\ q >= 0 /\ q > s.ckptThrough /\ s.ckptPut = None
        /\ ses' = [ses EXCEPT ![h][b].ckptThrough = q,
                              ![h][b].ckptPut = [q |-> q, st |-> s.st, landed |-> FALSE]]
-       /\ UNCHANGED <<bucketVars, wal, makings, tok, proc, gc, truthVars, countVars>>
+       /\ UNCHANGED <<bucketVars, wal, makings, tok, proc, gc, clean, truthVars, countVars>>
 
 \* The checkpoint's PUT lands, at its writer's key, whenever while its writer's session lasts,
 \* though it stopped.
@@ -1299,7 +1301,7 @@ CheckpointLand(h, b) ==
        /\ written' = written \cup {<<k, s.ckptPut.st>>}
        /\ ses' = [ses EXCEPT ![h][b].ckptPut.landed = TRUE]
        /\ UNCHANGED <<seg, own, head, stateVars, inflight, refs, marked, retired, gone, wal, makings, tok,
-                      proc, gc, truthVars, countVars>>
+                      proc, gc, clean, truthVars, countVars>>
 
 \* The writer's next state, built on what it holds (each on the one before, one at a time): its PUT
 \* in flight, naming what it acknowledged, its checkpoint landed (doc-27 step 4's naming, now a
@@ -1334,7 +1336,7 @@ WriteState(h, b) ==
              /\ UNCHANGED <<seen, nextTag, acked, minted, twice, makers, doomed, relocated, taken,
                             placed, errors>>
        /\ UNCHANGED <<seg, own, ckpt, head, inflight, refs, marked, retired, gone,
-                      wal, makings, tok, proc, gc, countVars>>
+                      wal, makings, tok, proc, gc, clean, countVars>>
 
 \* A state's PUT lands, whenever, though its writer has gone: at its key, its writer's alone; its
 \* writer, if it still is, told.
@@ -1350,7 +1352,7 @@ StateLand(m) ==
                                                     THEN {"lazyLateState"} ELSE {})
                   ELSE seen
        /\ UNCHANGED <<seg, own, ckpt, head, inflight, refs, marked, retired, gone, wal, makings, tok, proc,
-                      gc, countVars>>
+                      gc, clean, countVars>>
        /\ UNCHANGED <<commits, nextTag, acked, minted, twice, makers, doomed, relocated, taken,
                       placed, errors>>
 
@@ -1364,8 +1366,10 @@ StateCount(h, b) ==
             /\ commits' = [t \in DOMAIN commits |->
                              IF t \in s.sput.drops THEN [commits[t] EXCEPT !.dropped = TRUE]
                              ELSE commits[t]]
-    /\ UNCHANGED <<bucketVars, wal, makings, tok, proc, gc, countVars>>
-    /\ UNCHANGED <<seen, nextTag, acked, minted, twice, makers, relocated, doomed, taken, placed, errors>>
+    /\ seen' = IF "writerSeen" \in Can /\ ~Counts(s, b) THEN seen \cup {"writerCountRefused"}
+               ELSE seen
+    /\ UNCHANGED <<bucketVars, wal, makings, tok, proc, gc, clean, countVars>>
+    /\ UNCHANGED <<nextTag, acked, minted, twice, makers, relocated, doomed, taken, placed, errors>>
 
 WriterNext ==
     \/ \E h \in Hosts, b \in Cells :
@@ -1424,7 +1428,7 @@ Crash(h) ==
                          ELSE @]
     /\ ses' = [ses EXCEPT ![h] = [b \in Cells |-> None]]
     /\ crashes' = crashes + 1
-    /\ UNCHANGED <<bucketVars, tok, gc, truthVars, gen, takes, passes, places, mints>>
+    /\ UNCHANGED <<bucketVars, tok, gc, clean, truthVars, gen, takes, passes, places, mints>>
 
 \* b placed on h: a fencing token above every earlier placement's.
 Place(h, b) ==
@@ -1432,7 +1436,7 @@ Place(h, b) ==
     /\ tok' = [tok EXCEPT ![h][b] = placed[b] + 1]
     /\ placed' = [placed EXCEPT ![b] = @ + 1]
     /\ places' = places + 1
-    /\ UNCHANGED <<bucketVars, ses, wal, makings, proc, gc, gen, takes, passes, crashes, mints>>
+    /\ UNCHANGED <<bucketVars, ses, wal, makings, proc, gc, clean, gen, takes, passes, crashes, mints>>
     /\ UNCHANGED <<seen, commits, nextTag, acked, minted, twice, makers, relocated, doomed, taken, errors>>
 
 -----------------------------------------------------------------------------
@@ -1448,7 +1452,7 @@ StartDelete(h, b) ==
     /\ proc' = [proc EXCEPT ![h] = [op |-> "delete", b |-> b, pc |-> "end", o |-> <<>>,
                                     tk |-> tok[h][b], og |-> <<>>, bs |-> 0, v |-> <<>>]]
     /\ doomed' = IF tok[h][b] >= taken[b] THEN doomed \cup {head[b].maker} ELSE doomed
-    /\ UNCHANGED <<bucketVars, ses, wal, makings, tok, gc, countVars>>
+    /\ UNCHANGED <<bucketVars, ses, wal, makings, tok, gc, clean, countVars>>
     /\ UNCHANGED <<seen, commits, nextTag, acked, minted, twice, makers, relocated, taken, placed, errors>>
 
 \* The reference of the fork of a version, the restore q, to its child: under the cell of the
@@ -1494,7 +1498,7 @@ Restoring(h, q) ==
                /\ UNCHANGED <<commits, nextTag, acked, minted, twice, makers, doomed, relocated,
                               placed, errors, passes, places, crashes, mints>>
        /\ UNCHANGED <<seg, own, ckpt, stateVars, inflight, marked, retired, written, gone, wal, makings,
-                      tok, gc>>
+                      tok, gc, clean>>
 
 \* A restore of a version of b to c (TASK-476): of b at the version's segment, its base the
 \* version's commit, a version b's states name as the restore begins, trusted (statesTrusted): no
@@ -1584,9 +1588,10 @@ ProcStep(h) ==
                     ELSE UNCHANGED <<head, makers, relocated, refs>>
                  /\ Done(h)
        /\ doomed' = IF failed THEN doomed \cup {q.o} ELSE doomed
-       /\ seen' = IF failed /\ q.lg > 0 THEN seen \cup {"localForkFailed"} ELSE seen
+       /\ seen' = seen \cup (IF failed /\ q.lg > 0 THEN {"localForkFailed"} ELSE {})
+                       \cup (IF failed /\ "writerSeen" \in Can THEN {"restoreRefused"} ELSE {})
        /\ UNCHANGED <<seg, own, ckpt, stateVars, inflight, marked, retired, written, gone, ses, wal, makings,
-                      tok, gc, countVars>>
+                      tok, gc, clean, countVars>>
        /\ UNCHANGED <<commits, nextTag, acked, minted, twice, relocated, taken, placed, errors>>
 
 HostNext ==
@@ -1659,7 +1664,7 @@ GcStart(c) ==
     /\ seen' = IF head[c] = None /\ \E h \in Hosts : ses[h][c] # None /\ ses[h][c].pc = "ready"
                THEN seen \cup {"passOverUnmade"} ELSE seen
     /\ passes' = i
-    /\ UNCHANGED <<bucketVars, hostVars, gen, takes, places, crashes, mints>>
+    /\ UNCHANGED <<bucketVars, hostVars, clean, gen, takes, places, crashes, mints>>
     /\ UNCHANGED <<commits, nextTag, acked, minted, twice, makers, doomed, relocated, taken, placed,
                    errors>>
 
@@ -1686,7 +1691,7 @@ GcList(i) ==
           ELSE
              /\ gc' = [gc EXCEPT ![i] = [g EXCEPT !.pc = "recover"]]
              /\ UNCHANGED seen
-       /\ UNCHANGED <<bucketVars, hostVars, countVars>>
+       /\ UNCHANGED <<bucketVars, hostVars, clean, countVars>>
        /\ UNCHANGED <<commits, nextTag, acked, minted, twice, makers, relocated, doomed, taken, placed,
                       errors>>
 
@@ -1748,7 +1753,7 @@ GcRecover(i) ==
                                          !.pc = "relist"]]
                    /\ UNCHANGED errors
        /\ UNCHANGED <<seg, own, ckpt, stateVars, inflight, refs, marked, retired, written, gone,
-                      hostVars, countVars>>
+                      hostVars, clean, countVars>>
        /\ UNCHANGED <<commits, nextTag, acked, minted, twice, makers, relocated, doomed, taken, placed>>
 
 \* After the states: the cell's references listed (referencesRelisted), each origin's state kept.
@@ -1769,7 +1774,7 @@ GcRelist(i) ==
              /\ gc' = [gc EXCEPT ![i] = [g EXCEPT !.refs = listed, !.pts = @ \cup kept.pts,
                                                  !.pc = "finish"]]
              /\ UNCHANGED errors
-       /\ UNCHANGED <<bucketVars, hostVars, countVars>>
+       /\ UNCHANGED <<bucketVars, hostVars, clean, countVars>>
        /\ UNCHANGED <<seen, commits, nextTag, acked, minted, twice, makers, relocated, doomed, taken, placed>>
 
 \* Whether the reference of the fork whose record is r is retired unmarked (retirementsMarked): its
@@ -1844,7 +1849,7 @@ GcFinish(i) ==
        /\ marked' = marked \cup (IF retiring # {} /\ R("retirementsMarked") /\ ~Unmarked(r)
                                  THEN retiring ELSE {})
        /\ gc' = [gc EXCEPT ![i] = Idle(g)]
-       /\ UNCHANGED <<inflight, sinflight, written, hostVars, truthVars, countVars>>
+       /\ UNCHANGED <<inflight, sinflight, written, hostVars, clean, truthVars, countVars>>
 
 GcNext ==
     \/ \E c \in Cells : GcStart(c)
@@ -1887,9 +1892,199 @@ Init ==
     /\ seen = {}
     /\ gen = 0 /\ takes = 0 /\ passes = 0 /\ places = 0 /\ crashes = 0 /\ mints = 0
 
-Next == WriterNext \/ HostNext \/ GcNext
+\* Writer inline cleanup in full Bucket.tla ("writerClean" \in Can; board 18874, 18880):
+\* A writer deletes only its own cell's dead data objects (segments, own extents, checkpoints and
+\* states) using the same decision rule as GcFinish, decided against a counted EpochState
+\* (writerCounts), after listing refs/ (writerListsAfter), keeping both extents and recovery
+\* objects of every named version and kept reference (writerKeepsRecovery), and never ahead of
+\* that state. Planned deletes live in clean.pend so they may land after a takeover or alongside
+\* a collector pass. When "writerClean" \notin Can, clean stays None with zero state overhead.
+CleanupVars == <<vars, clean>>
 
-Spec == Init /\ [][Next]_vars
+WriterPreList(h, b) ==
+    /\ "writerClean" \in Can /\ ~R("writerListsAfter")
+    /\ Ready(h, b) /\ clean.pre[h][b] = None
+    /\ clean' = [clean EXCEPT !.pre[h][b] = RefsUnder(b)]
+    /\ UNCHANGED vars
+
+WriterCleanPlan(h, b) ==
+    /\ "writerClean" \in Can
+    /\ clean.pend = None
+    /\ Ready(h, b)
+    /\ LET s == ses[h][b]
+           uncounted == ~R("writerCounts") /\ s.sput # None
+           counted == s.sput = None /\ s.sn > 0
+           st == IF uncounted
+                 THEN [e |-> s.epoch, n |-> s.sput.n, end |-> s.end, runs |-> s.runs,
+                       ckpt |-> s.hckpt, vers |-> s.vers, dropped |-> s.dropped]
+                 ELSE NewestState(b, s.epoch)
+       IN /\ ~s.lazy
+          /\ (uncounted \/ (counted /\ st # None))
+          /\ LET v == [opened |-> s.epoch, st |-> st, base |-> st.end, end |-> st.end,
+                       chain |-> st.runs \o [i \in 1..(st.end - Len(st.runs)) |-> s.epoch],
+                       ckpt |-> st.ckpt, vers |-> st.vers, dropped |-> st.dropped,
+                       touched |-> {StateKeyOf(st, b)}]
+                 cur == RecoverView(b, s.origin, v)
+                 usedPre == ~R("writerListsAfter") /\ clean.pre[h][b] # None
+                 listedRefs == IF usedPre THEN clean.pre[h][b] ELSE RefsUnder(b)
+                 origAts == {x.at : x \in st.vers} \cup {r.at : r \in listedRefs}
+                 origs == {StateAt(b, at) : at \in origAts}
+                 allOk == cur.ok /\ \A r \in origs : r.ok
+                 origTouched == IF R("writerKeepsRecovery")
+                                THEN UNION {r.touched : r \in origs} ELSE {}
+                 touched == cur.touched \cup origTouched
+                 locs == {<<x, cur.st.ext[x]>> : x \in DOMAIN cur.st.ext}
+                         \cup (UNION {{<<x, r.st.ext[x]>> : x \in DOMAIN r.st.ext} : r \in origs})
+                 named == {l[2] : l \in {l \in locs : l[2][1] = "seg"}}
+                          \cup {<<"own", l[2][2], l[2][3], l[2][4], l[1]>> :
+                                  l \in {l \in locs : l[2][1] = "own"}}
+                 ahead(q, e) == e >= s.epoch /\ q >= st.end
+                 ckptAhead(q, e) == e >= s.epoch /\ (st.ckpt = <<>> \/ ~GE2(st.ckpt, <<q, e>>))
+                 stateAhead(e, n) == e > s.epoch \/ (e = s.epoch /\ n >= st.n)
+                 doomedKey(k) ==
+                     CASE k[1] = "ckpt"  -> k \notin touched /\ ~ckptAhead(k[3], k[4])
+                       [] k[1] = "seg"   -> ~ahead(k[3], k[4]) /\ k \notin touched /\ k \notin named
+                       [] k[1] = "own"   -> k \notin named /\ ~ahead(k[4], k[3])
+                       [] k[1] = "state" -> k \notin touched /\ ~stateAhead(k[3], k[4])
+                       [] OTHER          -> FALSE
+                 D == {k \in Listing(b) : doomedKey(k)}
+             IN /\ allOk /\ D # {}
+                /\ clean' = [clean EXCEPT
+                               !.pend = [b |-> b, e |-> s.epoch, sn |-> st.n, D |-> D,
+                                         kept |-> (origTouched \ cur.touched # {})],
+                               !.pre[h][b] = IF usedPre THEN None ELSE @]
+                /\ UNCHANGED vars
+
+WriterCleanApply ==
+    /\ "writerClean" \in Can /\ clean.pend # None
+    /\ LET w == clean.pend
+           b == w.b
+           D == w.D
+           late == head[b] # None /\ head[b].epoch > w.e
+           overlap == \E i \in DOMAIN gc : gc[i].pc = "finish" /\ gc[i].cell = b
+           dropped == \E t \in DOMAIN commits : commits[t].dropped /\ commits[t].cell = b
+           forkWin == dropped /\ (\E c \in Cells : LiveRec(c) /\ head[c].origin # <<>> /\ head[c].origin[1] = b)
+           dropWin == dropped /\ ("restoreRefused" \in seen)
+       IN /\ seg' = [c \in Cells |-> [s \in Seqs |-> [e \in Epochs |->
+                       IF <<"seg", c, s, e>> \in D THEN None ELSE seg[c][s][e]]]]
+          /\ own' = {o \in own : <<"own", o.b, o.e, o.s, o.x>> \notin D}
+          /\ ckpt' = [c \in Cells |-> [s \in Seqs |-> [e \in Epochs |->
+                        IF <<"ckpt", c, s, e>> \in D THEN None ELSE ckpt[c][s][e]]]]
+          /\ states' = [c \in Cells |-> {x \in states[c] : StateKeyOf(x, c) \notin D}]
+          /\ clean' = [clean EXCEPT !.pend = None]
+          /\ seen' = IF "writerSeen" \notin Can THEN seen
+                     ELSE seen \cup (IF late THEN {"writerLateDelete"} ELSE {})
+                               \cup (IF overlap THEN {"writerOverlapDelete"} ELSE {})
+                               \cup (IF forkWin THEN {"writerForkWin"} ELSE {})
+                               \cup (IF dropWin THEN {"writerDropWin"} ELSE {})
+                               \cup (IF w.kept THEN {"writerKeptRecovery"} ELSE {})
+          /\ UNCHANGED <<head, sinflight, inflight, refs, marked, retired, written, gone,
+                         hostVars, gc, countVars>>
+          /\ UNCHANGED <<commits, nextTag, acked, minted, twice, makers, relocated, doomed,
+                         taken, placed, errors>>
+
+WriterCleanNext ==
+    \/ \E h \in Hosts, b \in Cells : WriterPreList(h, b) \/ WriterCleanPlan(h, b)
+    \/ WriterCleanApply
+
+\* Paged-listing handoff projection (HandoffSpec; boards 18881, 18883):
+\* Full Bucket.tla models atomic Listings and Fork-only references. Ephemeral migration and
+\* promotion can transfer an already-held origin after its version is dropped by writing a new
+\* key under <C>refs/<at>/ before retiring the old key. This projection checks a two-page flat
+\* scan against a common-prefix delimiter scan for both the writer (writerPrefixes) and a
+\* collector pass (passPrefixes, e.g. active_referenced's stale-pin relist).
+Deleters == {"writer", "pass"}
+CutKeys == {"extent", "checkpoint"}
+HandoffInit ==
+    /\ Init
+    /\ clean = [take |-> 0, frozen |-> FALSE, put |-> FALSE, counted |-> FALSE,
+                holder |-> IF "transfer" \in Can THEN "source" ELSE "idle",
+                stage |-> [d \in Deleters |-> 0], seen |-> [d \in Deleters |-> FALSE],
+                plan |-> [d \in Deleters |-> {}], remaining |-> CutKeys \cup {"dead"},
+                late |-> FALSE, crossed |-> FALSE]
+
+DroppedCut == IF clean.take = 2 THEN clean.frozen ELSE clean.put
+HandoffPublish ==
+    \/ /\ ~clean.put
+       /\ clean' = [clean EXCEPT !.put = TRUE]
+    \/ /\ clean.put /\ ~clean.counted
+       /\ (clean.take = 0 \/ "writerCounts" \notin Rules)
+       /\ clean' = [clean EXCEPT !.counted = TRUE]
+    \/ /\ clean.take = 0
+       /\ clean' = [clean EXCEPT !.take = 1]
+    \/ /\ clean.take = 1
+       /\ clean' = [clean EXCEPT !.take = 2, !.frozen = clean.put]
+
+HandoffHolder ==
+    \/ /\ clean.holder = "idle"
+       /\ clean' = [clean EXCEPT !.holder = "checking"]
+    \/ /\ clean.holder = "checking" /\ clean.take # 1
+       /\ clean' = [clean EXCEPT !.holder = IF DroppedCut THEN "refused" ELSE "fork"]
+    \/ /\ clean.holder = "source"
+       /\ clean' = [clean EXCEPT !.holder = "both",
+                     !.crossed = \A d \in Deleters : clean.stage[d] = 2]
+    \/ /\ clean.holder = "both"
+       /\ clean' = [clean EXCEPT !.holder = "target",
+                     !.crossed = @ /\ (\A d \in Deleters : clean.stage[d] = 2)]
+
+\* Page one crosses the destination key, page two the source key. With delimiter '/' only one
+\* common-prefix entry <C>refs/<at>/ exists and remains non-empty throughout the handoff.
+FlatScan(d) == IF d = "writer" THEN "writerPrefixes" \notin Rules
+               ELSE "passPrefixes" \notin Rules
+HandoffList(d) ==
+    \/ /\ clean.stage[d] = 0
+       /\ IF d = "writer" THEN clean.counted \/ "writerListsAfter" \notin Rules
+          ELSE clean.take # 1 /\ DroppedCut
+       /\ clean' = [clean EXCEPT !.stage[d] = 1]
+    \/ /\ clean.stage[d] = 1
+       /\ clean' = [clean EXCEPT !.stage[d] = 2,
+                     !.seen[d] = IF FlatScan(d)
+                                    THEN clean.holder \in {"checking", "fork", "both", "target"}
+                                    ELSE clean.holder \notin {"idle", "refused"}]
+    \/ /\ clean.stage[d] = 2
+       /\ clean' = [clean EXCEPT !.stage[d] = 3,
+                     !.seen[d] = @ \/ (FlatScan(d) /\ clean.holder \in {"source", "both"})]
+
+HandoffDecide(d) ==
+    /\ clean.stage[d] = 3
+    /\ d = "pass" \/ clean.counted
+    /\ LET keep == IF ~clean.seen[d] THEN {}
+                   ELSE IF d = "pass" \/ "writerKeepsRecovery" \in Rules THEN CutKeys
+                   ELSE {"extent"}
+       IN clean' = [clean EXCEPT !.stage[d] = 4, !.plan[d] = (CutKeys \cup {"dead"}) \ keep]
+
+HandoffDelete(d) ==
+    /\ clean.stage[d] = 4
+    /\ clean' = [clean EXCEPT !.stage[d] = 5, !.remaining = @ \ clean.plan[d],
+                  !.late = @ \/ (d = "writer" /\ clean.take = 2)]
+
+HandoffNext ==
+    /\ UNCHANGED vars
+    /\ \/ HandoffPublish
+       \/ HandoffHolder
+       \/ \E d \in Deleters : HandoffList(d) \/ HandoffDecide(d) \/ HandoffDelete(d)
+HandoffSpec == HandoffInit /\ [][HandoffNext]_CleanupVars
+
+CutRecoverable ==
+    ((clean.take # 1 /\ ~DroppedCut) \/ clean.holder \in {"fork", "source", "both", "target"})
+        => CutKeys \subseteq clean.remaining
+NoPagedTransfer == ~(clean.crossed /\ clean.holder = "target" /\ clean.remaining = CutKeys
+                      /\ (\A d \in Deleters : clean.stage[d] = 5))
+
+\* Full-Spec writer cleanup reachability invariants (Reaches*):
+NoWriterCountRefused == "writerCountRefused" \notin seen
+NoWriterLateDelete == "writerLateDelete" \notin seen
+NoWriterOverlapDelete == "writerOverlapDelete" \notin seen
+NoWriterForkWin == "writerForkWin" \notin seen
+NoWriterDropWin == "writerDropWin" \notin seen
+NoWriterKeptRecovery == "writerKeptRecovery" \notin seen
+
+Next == WriterNext \/ HostNext \/ GcNext \/ WriterCleanNext
+
+SpecInit == Init /\ clean = IF "writerClean" \in Can
+                            THEN [pend |-> None, pre |-> [h \in Hosts |-> [b \in Cells |-> None]]]
+                            ELSE None
+Spec == SpecInit /\ [][Next]_CleanupVars
 
 \* Hosts are alike.
 HostPerms == Permutations(Hosts)

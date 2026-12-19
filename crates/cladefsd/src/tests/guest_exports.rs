@@ -184,7 +184,7 @@ fn read_after_drop() {
     drop(n);
     control(async {
         let released = async {
-            while !bucket_cell::lifecycle::referenced_at(&*bucket, cell).await.unwrap().is_empty() {
+            while !bucket_cell::cleanup::list_refs(&*bucket, cell).await.unwrap().ats.is_empty() {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         };

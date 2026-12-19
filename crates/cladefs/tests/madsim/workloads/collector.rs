@@ -204,6 +204,33 @@ pub(crate) async fn healed(healed: &Healed<'_>) -> Result<(), String> {
         let fenced = bucket.clone();
         node.spawn(async move { crate::retire_fenced_readers(&fenced).await }).await.unwrap()?;
     }
+    if quiesced {
+        // Every host is now fenced; any remaining `ReaderPin` was orphaned by a host crash
+        // during attrition or a fault-window open retry and is reaped by the collector once
+        // `PIN_STALE` elapses (`reader_pin.rs`). Advance the simulated clock past `PIN_STALE`
+        // only when such an orphaned pin exists so `collect_until_quiet` reaps it cleanly.
+        let check = bucket.clone();
+        let has_orphaned_pin = node
+            .spawn(async move {
+                bucket_cell::bucket::list(&*check, "")
+                    .await
+                    .map(|metas| {
+                        metas.iter().any(|m| {
+                            matches!(
+                                bucket_cell::layout::kind(&m.key),
+                                bucket_cell::layout::Kind::ReaderPin { .. }
+                            )
+                        })
+                    })
+                    .map_err(|err| format!("listing bucket for orphaned reader pins: {err}"))
+            })
+            .await
+            .unwrap()?;
+        if has_orphaned_pin {
+            madsim::time::sleep(Duration::from_millis(bucket_cell::reader_pin::PIN_STALE + 1))
+                .await;
+        }
+    }
     let sweeping =
         async move { bucket_cell::testing::collect_until_quiet(&*bucket).await.map(drop) };
     let swept = node.spawn(sweeping).await.unwrap();

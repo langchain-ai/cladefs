@@ -1047,7 +1047,18 @@ pub async fn uncollected(bucket: &impl Bucket) -> Vec<String> {
             continue;
         }
         let origin = record.origin();
-        let Ok(recovered) = crate::recovery::recover(bucket, cell, origin).await else {
+        // cladefs: of a record of 39, recover to its newest state's end (doc-33,
+        // `collectorToStateEnd`, board 18984), matching what a collector pass must keep rather than
+        // walking uncheckpointed tail segments past `record.end`.
+        let Ok(recovered) = crate::recovery::recover_under_named(
+            bucket,
+            cell,
+            origin,
+            Some(record.clone()),
+            &crate::keys::Ring::keyless(),
+        )
+        .await
+        else {
             continue;
         };
         let (epoch, end, checkpoint) = (recovered.epoch(), recovered.end(), recovered.checkpoint());

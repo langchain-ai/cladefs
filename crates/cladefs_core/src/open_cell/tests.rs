@@ -341,3 +341,53 @@ async fn forks_of_a_version_fetch_their_prediction_ahead() {
     assert_eq!(measured, (3, 1, 2, 1));
     version.close().await;
 }
+
+/// Board 18895: `OpenCell::create_at_version` (used by `cladefs_fskit`) opens a version without
+/// publishing any keeper under `<C>refs/<at>/`. Once the version is dropped, the extent freed,
+/// and the parent cell checkpointed and collected, reading from the still-open version fails.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "board 18895: OpenCell::create_at_version opens a version without publishing a keeper under <C>refs/<at>/"]
+async fn create_at_version_holds_keeper_against_drop_and_gc() {
+    use bucket_cell::object_bucket::{ObjectBucket, RoutedBucket};
+    let dir = tempfile::tempdir().unwrap();
+    let mem = Arc::new(object_store::memory::InMemory::new());
+    let bucket = Arc::new(RoutedBucket::unrouted(Arc::new(ObjectBucket::new(mem, ""))));
+    let url = format!("memory:///board-18895-{:p}", Arc::as_ptr(&bucket));
+    crate::host_cell::use_bucket(&url, bucket.clone());
+
+    let base_path = dir.path().join("base");
+    let base = Opening::here(ArenaChoice::BypassCache)
+        .unwrap()
+        .for_host()
+        .create_kept(&base_path, 64 << 20, CellOf::New(0), &url)
+        .await
+        .unwrap();
+    let extent = id(&base, 1);
+    let bytes = pattern(7, BLOCK);
+    write(&base, extent, 0, &bytes).await.unwrap();
+    base.commit(None).await.unwrap();
+
+    let ver_path = dir.path().join("version");
+    let vid = base.uploaded_version_at(&ver_path).await.unwrap();
+    let version =
+        Opening::here(ArenaChoice::BypassCache).unwrap().for_host().open(&ver_path).await.unwrap();
+    assert_eq!(read(&version, extent, 0, BLOCK).await.unwrap(), bytes);
+
+    // Drop the version, free its extent, checkpoint past it, and run a collector pass while
+    // `version` is still open. A compliant version reader must hold a keeper under `<C>refs/<at>/`
+    // so neither the collector nor writer inline cleanup deletes its segments.
+    base.drop_versions(&std::collections::BTreeSet::from([vid])).await.unwrap();
+    base.free(extent).unwrap();
+    base.commit(None).await.unwrap();
+    crate::test_checkpoints::checkpointed(&base, &bucket).await;
+    base.make_uploaded().await.unwrap();
+    bucket_cell::collector::collect_cell(bucket.as_ref(), base.cell(), 1).await.unwrap();
+
+    assert_eq!(
+        read(&version, extent, 0, BLOCK).await.unwrap(),
+        bytes,
+        "board 18895: live OpenCell::create_at_version lost its extent to GC after version drop"
+    );
+    version.close().await;
+    base.close().await;
+}

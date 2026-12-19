@@ -908,6 +908,9 @@ struct Told {
     forks: Arc<workloads::forks::Forks>,
     /// cladefs: the stale family's episodes (`workloads::stale`, board 14566).
     stale: workloads::stale::Episodes,
+    /// Open version readers and read-only SQLite handles pinned during `workloads::cleanup`,
+    /// verified byte-for-byte against the fault-free bucket in `cleanup::healed` (review 1430 #6256).
+    cleanup: workloads::cleanup::Cleanup,
     /// cladefs: what the run found done that none may ([`violated`]), which fails it once healed.
     found: std::sync::Mutex<Vec<String>>,
     /// cladefs: each extent a writer wrote, and the round whose writer did: a writer mints its
@@ -1754,6 +1757,8 @@ struct Profile {
     forks: bool,
     /// The collector killed midway through its passes, and relocations (`workloads::collector`).
     collector_dies: bool,
+    /// Writer inline cleanup racing version readers and read-only opens (`workloads::cleanup`).
+    cleanup: bool,
     /// cladefs: whether writers write a large extent now and then ([`Told::large`]), an object of
     /// its own uploaded ahead of the segment naming it, which a pass may list first.
     large: bool,
@@ -1787,6 +1792,7 @@ impl Profile {
         stale: false,
         forks: false,
         collector_dies: false,
+        cleanup: false,
         large: false,
         gcs: false,
         grpc_gcs: None,
@@ -1857,6 +1863,7 @@ impl Profile {
             } else {
                 host_fs::faults::Latency::NONE
             },
+            cleanup: rng.gen_bool(0.3),
         };
         eprintln!("swarm: {profile:?}");
         profile

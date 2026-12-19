@@ -1005,6 +1005,7 @@ impl World {
             // cladefs: none, whose commits its model would not know of: the madsim world's daemons
             // run theirs (board 14568, `workloads::collector`).
             relocate: false,
+            inline_cleanup: false,
             fetching: None,
             volume: None,
             wal_detach_idle: Some(Duration::ZERO),

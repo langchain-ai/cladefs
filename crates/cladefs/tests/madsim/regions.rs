@@ -1989,7 +1989,7 @@ fn reader_indexes_retire_before_host_fencing() {
         world.finish_readers().await.unwrap();
         let retired = inventory().await.unwrap()[&inc];
         assert!(retired.decommissioned && retired.references == 0);
-        assert!(bucket_cell::lifecycle::referenced_at(bucket, parent).await.unwrap().is_empty());
+        assert!(bucket_cell::cleanup::list_refs(bucket, parent).await.unwrap().ats.is_empty());
     });
     println!("reader indexes retired");
 }

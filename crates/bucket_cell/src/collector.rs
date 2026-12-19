@@ -2300,33 +2300,149 @@ struct Live {
 
 /// What deciding what goes needs of a live cell's state, its extents but: its head, as its
 /// recovery read it after the listing (TASK-407).
-struct Ended {
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Ended {
     /// The number of segments it names.
-    end: u64,
+    pub(crate) end: u64,
     /// Its epoch: of the writer holding it, or none's.
-    epoch: u64,
+    pub(crate) epoch: u64,
     /// Its newest checkpoint, by its number and its writer's epoch.
-    checkpoint: Option<(u64, u64)>,
+    pub(crate) checkpoint: Option<(u64, u64)>,
 }
 
 impl Ended {
-    /// Whether the head may yet name the object of `kind`, which it names not (rule
-    /// `collector_epochs`): of its epoch, or a later one, a segment or an extent of its own at or
-    /// past its end, or a checkpoint newer than its own. An object of an earlier epoch, its
-    /// writer's swaps all fail: no head ever names it.
+    /// Builds [`Ended`] from a live cell's trusted head.
+    #[cfg(feature = "full")]
+    pub(crate) fn of(head: &Head) -> Self {
+        let epoch = head.opened_epoch().unwrap_or(head.epoch);
+        Self { end: head.end, epoch, checkpoint: head.checkpoint }
+    }
+
+    /// Whether the head may yet name `data`, which it names not (rule `collector_epochs`): of its
+    /// epoch, or a later one, a segment or an extent of its own at or past its end, or a
+    /// checkpoint newer than its own. An object of an earlier epoch, its writer's swaps all fail:
+    /// no head ever names it.
     #[deny(clippy::wildcard_enum_match_arm)]
-    fn ahead(&self, kind: Kind) -> bool {
+    fn ahead_data(&self, data: CellData) -> bool {
         rules().collector_epochs
-            && match kind.role() {
-                Role::CellData(
-                    CellData::Segment { segment, epoch, .. }
-                    | CellData::Extent { segment, epoch, .. },
-                ) => epoch >= self.epoch && segment >= self.end,
-                Role::CellData(CellData::Checkpoint { segment, epoch, .. }) => {
+            && match data {
+                CellData::Segment { segment, epoch, .. }
+                | CellData::Extent { segment, epoch, .. } => {
+                    epoch >= self.epoch && segment >= self.end
+                }
+                CellData::Checkpoint { segment, epoch, .. } => {
                     epoch >= self.epoch && self.checkpoint.is_none_or(|at| (segment, epoch) > at)
                 }
-                Role::CellData(CellData::State { .. })
-                | Role::Keeper(_)
+                CellData::State { .. } => false,
+            }
+    }
+
+    /// Whether the head may yet name the object of `kind`, which it names not (rule
+    /// `collector_epochs`).
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn ahead(&self, kind: Kind) -> bool {
+        match kind.role() {
+            Role::CellData(data) => self.ahead_data(data),
+            Role::Keeper(_)
+            | Role::Head { .. }
+            | Role::Evidence { .. }
+            | Role::Retired { .. }
+            | Role::Mirror { .. }
+            | Role::CollectorLease { .. }
+            | Role::Former { .. }
+            | Role::External
+            | Role::Unknown => false,
+        }
+    }
+}
+
+/// Inputs for deciding which [`CellData`] objects of a cell may be deleted (board 18874).
+///
+/// Shared by the collector pass ([`Pass::fates`]) and inline writer cleanup so both callers apply
+/// the exact same retention predicate to segments, own extents, checkpoints, and per-epoch states.
+pub(crate) struct CellDataKeep<'a> {
+    pub(crate) cell: CellId,
+    /// The cell's trusted head, if any.
+    pub(crate) head: Option<&'a Head>,
+    /// Live recoveries of `cell` whose heads may yet name objects past their end or checkpoint.
+    pub(crate) ended: &'a [Ended],
+    /// Whether the cell holds no live state and no standing references.
+    pub(crate) dead: bool,
+    /// Whether a take of the cell is mid-way (`Head::mid_take`).
+    pub(crate) mid_take: bool,
+    /// Objects read while recovering the live cell and every kept origin.
+    pub(crate) touched: &'a BTreeSet<String>,
+    /// Objects holding extents named by the live cell and every kept origin.
+    pub(crate) named: &'a rustc_hash::FxHashSet<String>,
+}
+
+impl CellDataKeep<'_> {
+    /// Whether any live recovery of `self.cell` may yet name `data` (`Ended::ahead_data`).
+    fn ahead(&self, data: CellData) -> bool {
+        self.ended.iter().any(|ended| ended.ahead_data(data))
+    }
+
+    /// cladefs: whether the state `n` of the cell's writer of `epoch` goes (doc-33, Collector; the
+    /// spec's `stateAhead`). Of a live cell, the newest trusted state and any after it (an
+    /// in-flight writer's), and every later epoch's (a taker's first, before its open), stay;
+    /// older ones go (rule `collector_epochs`, as segments). Of a deleted cell, or one of no
+    /// record, all go once it is dead; before, the one its references' origins read and any after
+    /// it stay. A shredded cell's stay until it is deleted.
+    fn state_goes(&self, epoch: u64, n: u64) -> bool {
+        let newest = self.head.and_then(|record| record.state);
+        match self.head {
+            Some(record) if !record.deleted() && terminal(record) => false,
+            Some(record) if !record.deleted() => {
+                newest.is_some_and(|newest| !rules().collector_epochs || (epoch, n) < newest)
+            }
+            _ => self.dead || newest.is_some_and(|newest| (epoch, n) < newest),
+        }
+    }
+
+    /// Whether `data` at `key` may be deleted under the shared collector/writer rules.
+    /// Returns `false` for any object not belonging to `self.cell`.
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn goes(&self, key: &str, data: CellData) -> bool {
+        let cell = match data {
+            CellData::Segment { cell, .. }
+            | CellData::Extent { cell, .. }
+            | CellData::Checkpoint { cell, .. }
+            | CellData::State { cell, .. } => cell,
+        };
+        if cell != self.cell {
+            return false;
+        }
+        match data {
+            CellData::Checkpoint { .. } => !self.touched.contains(key) && !self.ahead(data),
+            // Once a checkpoint covers it, if its extents are dead, or relocated by its cell's
+            // writer (doc-27); but one its head may yet name ([`Self::ahead`]).
+            CellData::Segment { .. } => {
+                !self.named.contains(key) && !self.touched.contains(key) && !self.ahead(data)
+            }
+            // Once no segment will name it. cladefs: none of a cell whose take is mid-way (rule
+            // `trusted_cleanup`): a superseded taker's state, the newest, names its own WAL,
+            // not the one whose extents the live taker replays.
+            CellData::Extent { .. } => {
+                let trusted = !self.mid_take || !rules().trusted_cleanup;
+                trusted && !self.named.contains(key) && !self.ahead(data)
+            }
+            // cladefs: a writer's per-epoch state (doc-33), as [`Self::state_goes`] says.
+            CellData::State { epoch, n, .. } => self.state_goes(epoch, n),
+        }
+    }
+
+    /// Returns the subset of `candidates` that are [`Role::CellData`] of `self.cell` and may be
+    /// deleted. Non-[`CellData`] keys and keys belonging to any other cell are never returned.
+    #[deny(clippy::wildcard_enum_match_arm)]
+    pub(crate) fn doomed<'a>(
+        &self,
+        candidates: impl IntoIterator<Item = &'a str>,
+    ) -> rustc_hash::FxHashSet<&'a str> {
+        candidates
+            .into_iter()
+            .filter(|key| match layout::kind(key).role() {
+                Role::CellData(data) => self.goes(key, data),
+                Role::Keeper(_)
                 | Role::Head { .. }
                 | Role::Evidence { .. }
                 | Role::Retired { .. }
@@ -2335,7 +2451,8 @@ impl Ended {
                 | Role::Former { .. }
                 | Role::External
                 | Role::Unknown => false,
-            }
+            })
+            .collect()
     }
 }
 
@@ -2589,28 +2706,21 @@ impl Pass {
                 .into_iter())
             .map(|meta| meta.key.clone())
             .collect();
+        let data_keep = CellDataKeep {
+            cell: self.cell,
+            head: self.record.as_ref(),
+            ended: self.cells.get(&self.cell).map_or(&[], Vec::as_slice),
+            dead: self.dead(),
+            mid_take: self.mid_take,
+            touched: &self.touched,
+            named: &self.named,
+        };
+        let doomed_data = data_keep.doomed(self.objects.keys().map(String::as_str));
         let mut doomed = Vec::new();
         for (key, meta) in &self.objects {
-            let named = self.named.contains(key);
             let kind = layout::kind(key);
             let fate = match kind.role() {
-                Role::CellData(CellData::Checkpoint { .. }) => {
-                    goes(!self.touched.contains(key) && !self.ahead(kind))
-                }
-                // Once a checkpoint covers it, if its extents are dead, or relocated by its cell's
-                // writer (doc-27); but one its head may yet name ([`Pass::ahead`]).
-                Role::CellData(CellData::Segment { .. }) => {
-                    goes(!named && !self.touched.contains(key) && !self.ahead(kind))
-                }
-                // Once no segment will name it. cladefs: none of a cell whose take is mid-way (rule
-                // `trusted_cleanup`): a superseded taker's state, the newest, names its own WAL,
-                // not the one whose extents the live taker replays.
-                Role::CellData(CellData::Extent { .. }) => {
-                    let trusted = !self.mid_take || !rules().trusted_cleanup;
-                    goes(trusted && !named && !self.ahead(kind))
-                }
-                // cladefs: a writer's per-epoch state (doc-33), as [`Pass::state_goes`] says.
-                Role::CellData(CellData::State { epoch, n, .. }) => goes(self.state_goes(epoch, n)),
+                Role::CellData(_) => goes(doomed_data.contains(key.as_str())),
                 // cladefs: the head slots of formats before 29, which nothing of this one reads.
                 Role::Former { cell, format } => return Err(Error::Format { cell, format }),
                 // Standing keepers: only a `ReaderPin` positively confirmed stale after
@@ -2642,24 +2752,6 @@ impl Pass {
             }
         }
         Ok(doomed)
-    }
-
-    /// cladefs: whether the state `n` of the cell's writer of `epoch`, listed, goes (doc-33,
-    /// Collector; the spec's `stateAhead`). Of a live cell, the newest the pass read and any after
-    /// it (an in-flight writer's), and every later epoch's (a taker's first, before its open),
-    /// stay; older ones go, the pass trusting what it read (rule `collector_epochs`, as segments).
-    /// Of a deleted cell, or one of no record, all go once it is dead, its fast WALs gathered
-    /// first ([`Pass::left_wals`]); before, the one its references' origins read and any after
-    /// it stay. A shredded cell's stay until it is deleted, whose pass gathers its WALs by them.
-    fn state_goes(&self, epoch: u64, n: u64) -> bool {
-        let newest = self.record.as_ref().and_then(|record| record.state);
-        match self.record.as_ref() {
-            Some(record) if !record.deleted() && terminal(record) => false,
-            Some(record) if !record.deleted() => {
-                newest.is_some_and(|newest| !rules().collector_epochs || (epoch, n) < newest)
-            }
-            _ => self.dead() || newest.is_some_and(|newest| (epoch, n) < newest),
-        }
     }
 
     /// cladefs: the references the pass retires, under other cells (doc-7, References; TASK-395.4):

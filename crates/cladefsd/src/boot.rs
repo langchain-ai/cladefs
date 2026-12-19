@@ -211,6 +211,8 @@ pub(super) async fn boot_embedded_with_vars(
         // Once initialized, keep the first registration.
         let _ = daemon.default_upload_interval.set(Duration::from_secs(secs));
     }
+    // Once initialized, keep the first registration.
+    let _ = daemon.inline_cleanup.set(config.bucket.inline_cleanup);
     if let Some(disk_private) = config.memory.disk_private_bytes {
         // Once initialized, keep the first registration.
         let _ = daemon.disk_private_bytes.set(disk_private.bytes());

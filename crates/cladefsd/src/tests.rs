@@ -327,7 +327,7 @@ fn disconnected_failed_local_fork_retires_child() {
     runtime.block_on(async {
         let mut gc = bucket_cell::collector::Collector::new();
         gc.collect(&*bucket, 1).await.unwrap();
-        assert!(bucket_cell::lifecycle::referenced_at(&*bucket, parent).await.unwrap().is_empty());
+        assert!(bucket_cell::cleanup::list_refs(&*bucket, parent).await.unwrap().ats.is_empty());
     });
 }
 
@@ -1106,7 +1106,7 @@ fn named_reader_survives_drop_and_collection() {
         let mut got = vec![0; BLOCK];
         reader.read_uncached(extent, 0, &mut got).await.unwrap();
         assert_eq!(got, data);
-        assert_eq!(bucket_cell::lifecycle::referenced_at(&*bucket, cell).await.unwrap().len(), 1);
+        assert_eq!(bucket_cell::cleanup::list_refs(&*bucket, cell).await.unwrap().ats.len(), 1);
         let weak = std::sync::Arc::downgrade(&reader);
         drop(reader);
         assert!(weak.upgrade().is_some(), "second VM still owns the shared reader");
@@ -1117,7 +1117,7 @@ fn named_reader_survives_drop_and_collection() {
         served_b.join().unwrap();
         assert!(weak.upgrade().is_none());
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            while !bucket_cell::lifecycle::referenced_at(&*bucket, cell).await.unwrap().is_empty() {
+            while !bucket_cell::cleanup::list_refs(&*bucket, cell).await.unwrap().ats.is_empty() {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
         })

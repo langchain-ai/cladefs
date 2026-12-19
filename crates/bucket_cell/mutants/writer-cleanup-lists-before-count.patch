@@ -1,0 +1,16 @@
+# Inline cleanup lists `<C>refs/` BEFORE snapshotting the writer's counted state (violating
+# rule `writer_lists_after`, board 18874): a holder writing its ref and the writer advancing to
+# a newer counted state in between lets cleanup delete the referenced segment out from under
+# the holder.
+# Killer: relocations::tests::writer_lists_after_count_keeps_concurrent_ref
+--- a/crates/local_cell/src/relocations.rs
++++ b/crates/local_cell/src/relocations.rs
+@@ -208,7 +208,7 @@
+ 
+     // Rule `writer_lists_after`: snapshot the counted state BEFORE listing `<C>refs/`.
+     // Only when the rule is explicitly turned off in simulation does listing precede the snapshot.
+-    let (snapshot, listed_refs) = if bucket_cell::rules().writer_lists_after {
++    let (snapshot, listed_refs) = if !bucket_cell::rules().writer_lists_after {
+         let snapshot = if mode.inline_cleanup { writer.cleanup_snapshot() } else { None };
+         let needs_cleanup =
+             snapshot.as_ref().is_some_and(|snap| snap.has_potential_doomed(writer.cell()));

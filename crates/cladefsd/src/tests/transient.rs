@@ -997,6 +997,127 @@ fn cells_upload_again_once_their_bucket_is_reached_again() {
     }
 }
 
+/// Board 18874: a bucket refusing listings (`Mode::RefuseLists`) or deletes (`Mode::RefuseDeletes`)
+/// delays a writer's inline cleanup and counts the failures in the host's metrics, fails no commit,
+/// and resumes inline cleanup with no daemon restart once the bucket serves again.
+#[test]
+fn inline_cleanup_survives_refused_deletes_and_listings() {
+    let bucket = Bucket::host();
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("cladefsd.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    std::thread::spawn(move || crate::server::serve(listener));
+    let daemon = crate::Daemon::process();
+    assert!(daemon.inline_cleanup(), "inline cleanup must default on in tests");
+
+    let cell = Arc::new(CellClient::connect(&socket, dir.path().join("cell"), 64 << 20).unwrap());
+    let mut told = BTreeMap::new();
+    let mut sequences = 1u64..;
+    let mut next = || ExtentId { cell: cell.cell(), sequence: sequences.next().unwrap() };
+
+    // Anchor one live extent that stays allocated across all fault windows.
+    let anchor = next();
+    let anchor_data = written(anchor);
+    write(&cell, anchor, 0, &anchor_data).unwrap();
+    cell.commit(None).unwrap();
+    told.insert(anchor, anchor_data);
+
+    let mut scratch: Option<ExtentId> = None;
+    let mut churn_once = |keep: bool| {
+        if let Some(old) = scratch.take() {
+            cell.free(old).unwrap();
+        }
+        let extent = next();
+        let data = written(extent);
+        write(&cell, extent, 0, &data).unwrap();
+        cell.commit(None).expect("refused lists/deletes must never fail a commit");
+        if keep {
+            told.insert(extent, data);
+        } else {
+            scratch = Some(extent);
+        }
+    };
+
+    // Phase 1: bucket refuses listings -> commits succeed, cleanup is delayed, list errors counted.
+    bucket.proxy.set_mode(Mode::RefuseLists);
+    let mut saw_list_error = false;
+    for i in 0..140 {
+        churn_once(i == 0);
+        if daemon.host.local().upload_metrics().cleanup_list_errors > 0 {
+            saw_list_error = true;
+            break;
+        }
+    }
+    if !saw_list_error {
+        saw_list_error = eventually(HEALED_WITHIN, Poll::Sleep(20), || {
+            daemon.host.local().upload_metrics().cleanup_list_errors > 0
+        });
+    }
+    assert!(
+        saw_list_error,
+        "expected cleanup_list_errors > 0 under Mode::RefuseLists, got {:?}",
+        daemon.host.local().upload_metrics()
+    );
+    assert_eq!(
+        daemon.host.local().upload_metrics().cleanup_deleted_objects,
+        0,
+        "no objects should be deleted while listings are refused"
+    );
+
+    // Phase 2: bucket refuses deletes -> commits still succeed, cleanup is delayed, delete errors counted.
+    bucket.proxy.set_mode(Mode::RefuseDeletes);
+    let mut saw_delete_error = false;
+    for i in 0..140 {
+        churn_once(i == 0);
+        if daemon.host.local().upload_metrics().cleanup_delete_errors > 0 {
+            saw_delete_error = true;
+            break;
+        }
+    }
+    if !saw_delete_error {
+        saw_delete_error = eventually(HEALED_WITHIN, Poll::Sleep(20), || {
+            daemon.host.local().upload_metrics().cleanup_delete_errors > 0
+        });
+    }
+    assert!(
+        saw_delete_error,
+        "expected cleanup_delete_errors > 0 under Mode::RefuseDeletes, got {:?}",
+        daemon.host.local().upload_metrics()
+    );
+    assert_eq!(
+        daemon.host.local().upload_metrics().cleanup_deleted_objects,
+        0,
+        "no objects should be deleted while deletes are refused"
+    );
+
+    // Phase 3: bucket serves again with NO restart -> inline cleanup resumes and deletes dead data.
+    bucket.proxy.set_mode(Mode::Serve);
+    let mut saw_deleted = false;
+    for i in 0..140 {
+        churn_once(i == 0);
+        if daemon.host.local().upload_metrics().cleanup_deleted_objects > 0 {
+            saw_deleted = true;
+            break;
+        }
+    }
+    if !saw_deleted {
+        saw_deleted = eventually(HEALED_WITHIN, Poll::Sleep(20), || {
+            daemon.host.local().upload_metrics().cleanup_deleted_objects > 0
+        });
+    }
+    let stats = daemon.host.local().upload_metrics();
+    assert!(
+        saw_deleted && stats.cleanup_deleted_objects > 0,
+        "expected inline cleanup to resume after Mode::Serve, got {stats:?}"
+    );
+    assert!(stats.cleanup_rounds > 0);
+
+    // Every live extent committed before, during, and after the fault windows reads back intact.
+    for (extent, data) in &told {
+        assert_eq!(read(&cell, *extent, 0, data.len()).as_ref(), Ok(data), "{extent:?}, told");
+    }
+}
+
 /// Board 15000, board 14869: the daemon's bucket, at the endpoint `bucket` makes, reached while
 /// its blocking threads are all held. A disk that stops answering holds the cells' I/O of 40 calls in
 /// `cells::blocking`, which every control call's cell work runs in, `control::BLOCKING_THREADS` at

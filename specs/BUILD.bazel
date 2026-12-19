@@ -25,18 +25,45 @@ _SPECS = [
     "wal",
 ]
 
+_BUCKET_CLEANUP_CFGS = [
+    "bucket/BucketCleanup*.cfg",
+    "bucket/BucketHandoff.cfg",
+    "bucket/mutations/NoPassPrefixes.cfg",
+    "bucket/mutations/NoWriter*.cfg",
+    "bucket/mutations/ReachesDropWin.cfg",
+    "bucket/mutations/ReachesLateDelete.cfg",
+    "bucket/mutations/ReachesOverlapDelete.cfg",
+    "bucket/mutations/ReachesPagedTransfer.cfg",
+    "bucket/mutations/ReachesWriter*.cfg",
+]
+
 [
     tla_spec_test(
         name = spec.replace("-", "_") + "_tla_test",
         spec_dir = spec,
-        srcs = glob([spec + "/**/*"]),
+        srcs = glob(
+            [spec + "/**/*"],
+            exclude = _BUCKET_CLEANUP_CFGS if spec == "bucket" else [],
+        ),
         tags = ["manual"],
     )
     for spec in _SPECS
 ]
 
+# Writer inline cleanup models (full Bucket.tla + paged-handoff projection) and their
+# mutations and witnesses. Split out of bucket_tla_test so bucket_tla_test stays inside
+# its Bazel timeout; included in all_tla below (stays manual like every other *_tla_test).
+tla_spec_test(
+    name = "bucket_cleanup_tla_test",
+    spec_dir = "bucket",
+    srcs = ["bucket/Bucket.tla"] + glob(_BUCKET_CLEANUP_CFGS),
+    tags = ["manual"],
+)
+
 test_suite(
     name = "all_tla",
     tags = ["tla"],
-    tests = [":" + spec.replace("-", "_") + "_tla_test" for spec in _SPECS],
+    tests = [":" + spec.replace("-", "_") + "_tla_test" for spec in _SPECS] + [
+        ":bucket_cleanup_tla_test",
+    ],
 )

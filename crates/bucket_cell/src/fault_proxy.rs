@@ -60,6 +60,12 @@ pub enum Mode {
     BlackHole,
     /// Resets every connection, made and new.
     Reset,
+    /// Refuses object deletes (`DELETE` and S3 batch `POST ?delete`) with `403 AccessDenied`,
+    /// passing all other requests through.
+    RefuseDeletes,
+    /// Refuses bucket listings (`GET` with `list-type=`, `prefix=`, or `delimiter=`) with
+    /// `403 AccessDenied`, passing all other requests through.
+    RefuseLists,
 }
 
 impl Mode {
@@ -338,6 +344,16 @@ async fn answer(
     tokio::time::sleep(latency).await;
     let mode = state.now.lock().unwrap().mode;
     let write = matches!(*request.method(), Method::PUT | Method::POST);
+    let query = request.uri().query().unwrap_or("");
+    let is_delete = *request.method() == Method::DELETE
+        || (*request.method() == Method::POST
+            && query.split('&').any(|part| part == "delete" || part.starts_with("delete=")));
+    let is_list = *request.method() == Method::GET
+        && query.split('&').any(|part| {
+            part.starts_with("list-type=")
+                || part.starts_with("prefix=")
+                || part.starts_with("delimiter=")
+        });
     let failure = match mode {
         Mode::Failing(Failing::NoSpace) if write => Some((
             StatusCode::INSUFFICIENT_STORAGE,
@@ -358,6 +374,12 @@ async fn answer(
         Mode::Failing(Failing::ExpiredToken) => {
             Some((StatusCode::BAD_REQUEST, "ExpiredToken", "The provided token has expired."))
         }
+        Mode::RefuseDeletes if is_delete => {
+            Some((StatusCode::FORBIDDEN, "AccessDenied", "Deletes refused by fault proxy"))
+        }
+        Mode::RefuseLists if is_list => {
+            Some((StatusCode::FORBIDDEN, "AccessDenied", "Listings refused by fault proxy"))
+        }
         Mode::Answering(status, code) => {
             let status = StatusCode::from_u16(status).expect("an HTTP status");
             Some((status, code, "Failing as the test says"))
@@ -369,7 +391,9 @@ async fn answer(
         Mode::Failing(Failing::Not | Failing::NoSpace)
         | Mode::Serve
         | Mode::BlackHole
-        | Mode::Reset => None,
+        | Mode::Reset
+        | Mode::RefuseDeletes
+        | Mode::RefuseLists => None,
     };
     if let Some((status, code, message)) = failure {
         // Read whole, as a server reads a request before it answers.

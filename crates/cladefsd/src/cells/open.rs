@@ -298,6 +298,7 @@ pub(super) fn keeping_for(
         token,
         interval,
         upload_closed: upload_closed(),
+        inline_cleanup: daemon.inline_cleanup(),
         volume,
         wal_detach_idle: daemon.wal_detach_idle(),
         ..Default::default()

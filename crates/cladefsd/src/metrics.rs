@@ -1503,6 +1503,49 @@ fn render_upload_dispatch(daemon: &Daemon, out: &mut String) {
     );
     let _ = writeln!(out, "{name}{{kind=\"new\"}} {}", local.sealed_bytes_new);
     let _ = writeln!(out, "{name}{{kind=\"copied\"}} {}", local.sealed_bytes_copied);
+
+    single(
+        out,
+        "cladefsd_writer_cleanup_rounds_total",
+        "counter",
+        "Inline writer cleanup rounds that evaluated deletion on this host.",
+        local.cleanup_rounds,
+    );
+    single(
+        out,
+        "cladefsd_writer_cleanup_deleted_objects_total",
+        "counter",
+        "Dead cell data objects deleted inline by writers on this host.",
+        local.cleanup_deleted_objects,
+    );
+    single(
+        out,
+        "cladefsd_writer_cleanup_list_errors_total",
+        "counter",
+        "Inline writer cleanup rounds skipped because listing refs/ failed.",
+        local.cleanup_list_errors,
+    );
+    single(
+        out,
+        "cladefsd_writer_cleanup_unrecognized_refs_total",
+        "counter",
+        "Inline writer cleanup rounds skipped because refs/ held an unrecognized key or prefix.",
+        local.cleanup_unrecognized_refs,
+    );
+    single(
+        out,
+        "cladefsd_writer_cleanup_origin_errors_total",
+        "counter",
+        "Inline writer cleanup rounds skipped because a kept origin could not be recovered.",
+        local.cleanup_origin_errors,
+    );
+    single(
+        out,
+        "cladefsd_writer_cleanup_delete_errors_total",
+        "counter",
+        "Inline writer cleanup delete batches that failed and remain queued for retry.",
+        local.cleanup_delete_errors,
+    );
 }
 
 /// cladefs: the metrics of the daemon's live migrations, its FUSE mount of cells, its page cache,

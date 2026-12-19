@@ -75,6 +75,8 @@ pub mod cache;
 pub mod cell;
 pub mod checkpoint;
 #[cfg(feature = "full")]
+pub mod cleanup;
+#[cfg(feature = "full")]
 pub mod client;
 #[cfg(feature = "full")]
 pub mod clock;
@@ -642,6 +644,18 @@ rules! {
     /// `wal-attached` indicates un-uploaded durable WAL commits on this volume.
     /// TLA+: `specs/wal/mutations/NoKeepDirWhileAttached.cfg`.
     wal_drop_refuses_attached,
+    /// cladefs (board 18874): inline writer cleanup decides only from a state that has been both
+    /// written and counted by a `states::count` GET of the taking record.
+    /// TLA+: `specs/bucket/mutations/NoWriterCounts.cfg`.
+    writer_counts,
+    /// cladefs (board 18874): inline writer cleanup lists `<C>refs/` after the state it decides by
+    /// is written and counted, never before.
+    /// TLA+: `specs/bucket/mutations/NoWriterListsAfter.cfg`.
+    writer_lists_after,
+    /// cladefs (board 18874): inline writer cleanup keeps what recovering the head and each kept
+    /// origin reads (`touched`), not only the objects holding their extents (`named`).
+    /// TLA+: `specs/bucket/mutations/NoWriterKeepsRecovery.cfg`.
+    writer_keeps_recovery,
 }
 
 /// The rules the protocol keeps: all of them (cladefs: public, as `local_cell` keeps one too).

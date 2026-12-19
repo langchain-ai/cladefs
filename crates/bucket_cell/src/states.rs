@@ -75,9 +75,27 @@ pub async fn newest_listed(
     cell: CellId,
     (version, record): (&bucket::Version, &Record),
 ) -> Result<Newest, Error> {
+    newest_listed_collecting(bucket, cell, (version, record), None).await
+}
+
+async fn newest_listed_collecting(
+    bucket: &impl Bucket,
+    cell: CellId,
+    (version, record): (&bucket::Version, &Record),
+    mut seen_states: Option<&mut BTreeSet<String>>,
+) -> Result<Newest, Error> {
     for _ in 0..RELISTS {
         let epochs = crate::epochs::of(bucket, cell).await?;
-        let at = match place_among(bucket, cell, (version, record), epochs, None).await? {
+        let at = match place_among(
+            bucket,
+            cell,
+            (version, record),
+            epochs,
+            None,
+            seen_states.as_deref_mut(),
+        )
+        .await?
+        {
             Placed::Taken => return Ok(Newest::Taken),
             Placed::At(None) => return Ok(Newest::Found(None)),
             Placed::At(Some(at)) => at,
@@ -137,6 +155,7 @@ async fn place_among(
     (version, record): (&bucket::Version, &Record),
     mut epochs: Vec<u64>,
     mut listed: Option<(u64, Option<Place>)>,
+    mut seen_states: Option<&mut BTreeSet<String>>,
 ) -> Result<Placed, Error> {
     failpoint!("states::epochs_listed");
     // An epoch whose states were listed holding one has a path, listed or not: its first object
@@ -149,7 +168,8 @@ async fn place_among(
     // A record naming nothing opened: what a missed epoch would hold, none would.
     let unnamed =
         matches!(listed, Some((_, None))) && record.opened.is_none() && record.legacy.is_none();
-    let (mut found, skipped) = place_down(bucket, cell, &epochs, &mut listed).await?;
+    let (mut found, skipped) =
+        place_down(bucket, cell, &epochs, &mut listed, seen_states.as_deref_mut()).await?;
     if !skipped && (found.is_some() || !unnamed) {
         return Ok(Placed::At(found));
     }
@@ -160,7 +180,7 @@ async fn place_among(
     };
     let above = found.map_or(0, |(epoch, _)| epoch.saturating_add(1));
     for epoch in above.max(record.paths_from)..=through {
-        if let Some(at) = place_of(bucket, cell, epoch).await? {
+        if let Some(at) = place_of(bucket, cell, epoch, seen_states.as_deref_mut()).await? {
             found = Some(at);
         }
     }
@@ -178,12 +198,13 @@ async fn place_down(
     cell: CellId,
     epochs: &[u64],
     listed: &mut Option<(u64, Option<Place>)>,
+    mut seen_states: Option<&mut BTreeSet<String>>,
 ) -> Result<(Option<Place>, bool), Error> {
     let mut skipped = false;
     for &epoch in epochs.iter().rev() {
         let newest = match listed.take_if(|(of, _)| *of == epoch) {
             Some((_, newest)) => newest,
-            None => place_of(bucket, cell, epoch).await?,
+            None => place_of(bucket, cell, epoch, seen_states.as_deref_mut()).await?,
         };
         match newest {
             Some(at) => return Ok((Some(at), skipped)),
@@ -196,16 +217,39 @@ async fn place_down(
     Ok((None, skipped))
 }
 
+/// Hard upper bound on in-memory inline-cleanup candidate keys accumulated during `freeze`,
+/// recovery, handoff, or uploads (review 1430 #6255, review 1443 #6276). Any excess objects beyond
+/// the cap are reclaimed by the backstop collector.
+pub const MAX_CLEANUP_CANDIDATES: usize = 65_536;
+
 /// The place of the newest state of `cell`'s writer of `epoch`, if it wrote one: its highest
-/// numbered, listed.
-async fn place_of(bucket: &impl Bucket, cell: CellId, epoch: u64) -> Result<Option<Place>, Error> {
+/// numbered, listed. When `seen` is given, also records up to [`MAX_CLEANUP_CANDIDATES`] state
+/// keys listed for `epoch`.
+async fn place_of(
+    bucket: &impl Bucket,
+    cell: CellId,
+    epoch: u64,
+    mut seen: Option<&mut BTreeSet<String>>,
+) -> Result<Option<Place>, Error> {
     let listed = bucket::list(bucket, &layout::states_of(cell, epoch)).await?;
-    Ok((listed.iter())
-        .filter_map(|meta| match layout::kind(&meta.key) {
-            Kind::State { cell: of, epoch, n } if of == cell => Some((epoch, n)),
-            _ => None,
-        })
-        .max())
+    let mut max = None;
+    for meta in &listed {
+        if let Kind::State { cell: of, epoch: by, n } = layout::kind(&meta.key)
+            && of == cell
+        {
+            if let Some(seen) = seen.as_deref_mut()
+                && by == epoch
+                && seen.len() < MAX_CLEANUP_CANDIDATES
+            {
+                seen.insert(meta.key.clone());
+            }
+            let place = (by, n);
+            if max.is_none_or(|cur| place > cur) {
+                max = Some(place);
+            }
+        }
+    }
+    Ok(max)
 }
 
 /// `cell`'s state at its place `at`, if it is still there.
@@ -373,7 +417,7 @@ async fn record_states(
     let Some(epoch) = (record.epoch > 0 && !record.deleted()).then_some(record.epoch) else {
         return Ok(OfRecord::Listed(None));
     };
-    Ok(OfRecord::Listed(Some((epoch, place_of(bucket, cell, epoch).await?))))
+    Ok(OfRecord::Listed(Some((epoch, place_of(bucket, cell, epoch, None).await?))))
 }
 
 /// `cell`'s head, its record `record` read first, at its object's `version`, as one trusted read
@@ -450,7 +494,7 @@ async fn newest_trusting(
     let reread = in_force.collector_reread && in_force.reread_after_listing;
     for _ in 0..RELISTS {
         let OfRecord::Listed(listed) = of_record else { return Ok(Newest::Taken) };
-        let at = match place_among(bucket, cell, (version, record), epochs, listed).await? {
+        let at = match place_among(bucket, cell, (version, record), epochs, listed, None).await? {
             Placed::Taken => return Ok(Newest::Taken),
             Placed::At(at) => at,
         };
@@ -586,7 +630,7 @@ pub(crate) async fn walked_to(
     keys: &Ring,
 ) -> Result<Head, Error> {
     match at >= head.end {
-        true => Ok(walked_reading(bucket, cell, head, keys, true).await?.0),
+        true => Ok(walked_reading(bucket, cell, head, keys, true, None).await?.0),
         false => Ok(head),
     }
 }
@@ -602,24 +646,26 @@ pub async fn walked(
     head: Head,
     keys: &Ring,
 ) -> Result<Head, Error> {
-    Ok(walked_reading(bucket, cell, head, keys, false).await?.0)
+    Ok(walked_reading(bucket, cell, head, keys, false, None).await?.0)
 }
 
 /// [`walked`], with the footers it read. When `walk_deleted` is `true` (used by [`walked_to`] /
 /// [`view_to`] for pinned historical origins), walks a deleted record via its immutable
-/// [`Head::opened_epoch`] without repopulating `versions`.
+/// [`Head::opened_epoch`] without repopulating `versions`. When `seen_segments` is given, also
+/// records every segment key listed for the walked epoch (board 18874, step 4).
 async fn walked_reading(
     bucket: &impl Bucket,
     cell: CellId,
     mut head: Head,
     keys: &Ring,
     walk_deleted: bool,
+    seen_segments: Option<&mut BTreeSet<String>>,
 ) -> Result<(Head, Footers), Error> {
     if (head.deleted() && !walk_deleted) || (head.state.is_none() && head.legacy.is_some()) {
         return Ok((head, Footers::new()));
     }
     let Some(from) = head.opened_epoch() else { return Ok((head, Footers::new())) };
-    let walked = walk(bucket, cell, (from, head.end), head.paths, keys).await?;
+    let walked = walk(bucket, cell, (from, head.end), head.paths, keys, seen_segments).await?;
     let Walked { end, cuts, footers } = walked;
     let end = end.max(head.end);
     if head.deleted() {
@@ -637,6 +683,14 @@ async fn walked_reading(
     Ok((head.holding(from, end).naming(kept), footers))
 }
 
+/// What [`freeze`] found: the frozen head, the footers its walk read, and any predecessor-epoch
+/// state and segment keys its listings already observed (board 18874, step 4).
+pub struct Frozen {
+    pub head: Head,
+    pub footers: Footers,
+    pub leftovers: BTreeSet<String>,
+}
+
 /// Where the epoch a take goes on from, F, ends, frozen once, before anything else reads F
 /// (doc-33, Take step 2): `claimed`, the head as the take's claim left it, with the progress of
 /// F's newest state, read now, walked past its end ([`walked`]). F is the newest epoch with a
@@ -645,17 +699,28 @@ async fn walked_reading(
 /// claim's stands, or the record names another taking: another's take since, whose taker opened
 /// with it (board 16361). The record written meanwhile but its taking the claim's, the states are
 /// read again under it. With the footers its walk read, which the take's recovery reads no more
-/// ([`crate::recovery::recover_on_with`]).
+/// ([`crate::recovery::recover_on_with`]), and any predecessor-epoch states and segments its
+/// listings already saw (board 18874, step 4).
 pub async fn freeze(
     bucket: &impl Bucket,
     cell: CellId,
     claimed: &crate::head::Held,
     keys: &Ring,
-) -> Result<(Head, Footers), Error> {
+    collect_leftovers: bool,
+) -> Result<Frozen, Error> {
     let taking = |record: &Record| (record.epoch, record.holder);
     let (mut version, mut record) = (claimed.version().clone(), Record::of(&claimed.head));
+    let claimed_epoch = record.epoch;
     for _ in 0..RELISTS {
-        let newest = match newest_listed(bucket, cell, (&version, &record)).await? {
+        let mut leftovers = BTreeSet::new();
+        let newest = match newest_listed_collecting(
+            bucket,
+            cell,
+            (&version, &record),
+            collect_leftovers.then_some(&mut leftovers),
+        )
+        .await?
+        {
             Newest::Found(newest) => newest,
             Newest::Taken => {
                 let object = bucket::get(bucket, &layout::head(cell)).await?;
@@ -671,7 +736,23 @@ pub async fn freeze(
         let Joined::Head(base) = Head::joined(cell, record, newest)? else {
             return Err(Error::Fenced);
         };
-        return walked_reading(bucket, cell, base, keys, false).await;
+        let (head, footers) = walked_reading(
+            bucket,
+            cell,
+            base,
+            keys,
+            false,
+            collect_leftovers.then_some(&mut leftovers),
+        )
+        .await?;
+        // Keep only predecessor-epoch (`epoch < claimed_epoch`) states and segments.
+        leftovers.retain(|key| match layout::kind(key) {
+            Kind::State { cell: of, epoch, .. } | Kind::Segment { cell: of, epoch, .. } => {
+                of == cell && epoch < claimed_epoch
+            }
+            _ => false,
+        });
+        return Ok(Frozen { head, footers, leftovers });
     }
     Err(Error::Raced)
 }
@@ -699,16 +780,24 @@ async fn walk(
     (epoch, start): (u64, u64),
     paths: layout::Paths,
     keys: &Ring,
+    mut seen_segments: Option<&mut BTreeSet<String>>,
 ) -> Result<Walked, Error> {
     let metas = bucket::list(bucket, &paths.segments(cell, epoch)).await?;
-    let listed: BTreeSet<u64> = (metas.iter())
-        .filter_map(|meta| match layout::kind(&meta.key) {
-            Kind::Segment { cell: of, segment, epoch: by } if of == cell && by == epoch => {
-                Some(segment)
+    let mut listed = BTreeSet::new();
+    for meta in &metas {
+        if let Kind::Segment { cell: of, segment, epoch: by } = layout::kind(&meta.key)
+            && of == cell
+            && by == epoch
+        {
+            if let Some(seen) = seen_segments.as_deref_mut()
+                && paths.per_epoch(epoch)
+                && seen.len() < MAX_CLEANUP_CANDIDATES
+            {
+                seen.insert(meta.key.clone());
             }
-            _ => None,
-        })
-        .collect();
+            listed.insert(segment);
+        }
+    }
     if rules().contiguous_prefix {
         return walk_contiguous(bucket, cell, (epoch, start), paths, keys, &listed).await;
     }

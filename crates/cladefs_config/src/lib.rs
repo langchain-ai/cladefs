@@ -258,6 +258,11 @@ pub struct BucketConfig {
     /// (`"manual"`, the default), or advanced to this build's latest (`"latest"`).
     #[serde(default)]
     pub ratchet: RatchetPolicy,
+    /// Delete each cell writer's own dead `CellData` objects (segments, own extents, checkpoints,
+    /// and superseded per-epoch states) inline during checkpoint rounds and clear predecessor
+    /// leftovers after a take (board 18874). Default `false`.
+    #[serde(default)]
+    pub inline_cleanup: bool,
 }
 
 /// `[bucket].ratchet`: who advances the buckets' storage-version ratchet (board 17383).

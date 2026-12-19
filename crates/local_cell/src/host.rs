@@ -51,6 +51,18 @@ pub struct UploadHostStats {
     pub sealed_bytes_new: u64,
     /// Bytes of open extents copied while sealing during commits.
     pub sealed_bytes_copied: u64,
+    /// Inline writer cleanup rounds that ran a deletion decision (board 18874).
+    pub cleanup_rounds: u64,
+    /// Dead bucket objects deleted inline by writers (board 18874).
+    pub cleanup_deleted_objects: u64,
+    /// Inline writer cleanup rounds aborted because listing `<C>refs/` failed (board 18874).
+    pub cleanup_list_errors: u64,
+    /// Inline writer cleanup rounds aborted because `<C>refs/` held an unrecognized key or prefix (board 18874).
+    pub cleanup_unrecognized_refs: u64,
+    /// Inline writer cleanup rounds aborted because a kept origin was out of range or failed recovery (board 18874).
+    pub cleanup_origin_errors: u64,
+    /// Inline writer cleanup delete batches that failed and remained queued for retry (board 18874).
+    pub cleanup_delete_errors: u64,
 }
 
 pub(crate) struct UploadHostMetrics {
@@ -65,6 +77,12 @@ pub(crate) struct UploadHostMetrics {
     sealed_extents_copied: AtomicU64,
     sealed_bytes_new: AtomicU64,
     sealed_bytes_copied: AtomicU64,
+    cleanup_rounds: AtomicU64,
+    cleanup_deleted_objects: AtomicU64,
+    cleanup_list_errors: AtomicU64,
+    cleanup_unrecognized_refs: AtomicU64,
+    cleanup_origin_errors: AtomicU64,
+    cleanup_delete_errors: AtomicU64,
 }
 
 impl Default for UploadHostMetrics {
@@ -82,6 +100,12 @@ impl Default for UploadHostMetrics {
             sealed_extents_copied: AtomicU64::new(0),
             sealed_bytes_new: AtomicU64::new(0),
             sealed_bytes_copied: AtomicU64::new(0),
+            cleanup_rounds: AtomicU64::new(0),
+            cleanup_deleted_objects: AtomicU64::new(0),
+            cleanup_list_errors: AtomicU64::new(0),
+            cleanup_unrecognized_refs: AtomicU64::new(0),
+            cleanup_origin_errors: AtomicU64::new(0),
+            cleanup_delete_errors: AtomicU64::new(0),
         }
     }
 }
@@ -129,6 +153,28 @@ impl UploadHostMetrics {
         }
     }
 
+    pub(crate) fn record_cleanup_round(&self, deleted: usize, failed_batches: usize) {
+        self.cleanup_rounds.fetch_add(1, Ordering::Relaxed);
+        if deleted > 0 {
+            self.cleanup_deleted_objects.fetch_add(deleted as u64, Ordering::Relaxed);
+        }
+        if failed_batches > 0 {
+            self.cleanup_delete_errors.fetch_add(failed_batches as u64, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn record_cleanup_list_error(&self) {
+        self.cleanup_list_errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_cleanup_unrecognized_ref(&self) {
+        self.cleanup_unrecognized_refs.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_cleanup_origin_error(&self) {
+        self.cleanup_origin_errors.fetch_add(1, Ordering::Relaxed);
+    }
+
     fn snapshot(&self) -> UploadHostStats {
         let mut framing_duration_buckets = [0u64; SEGMENT_FRAMING_DURATION_BOUNDS_SECS.len()];
         let mut framing_duration_count = 0u64;
@@ -152,6 +198,12 @@ impl UploadHostMetrics {
             sealed_extents_copied: self.sealed_extents_copied.load(Ordering::Relaxed),
             sealed_bytes_new: self.sealed_bytes_new.load(Ordering::Relaxed),
             sealed_bytes_copied: self.sealed_bytes_copied.load(Ordering::Relaxed),
+            cleanup_rounds: self.cleanup_rounds.load(Ordering::Relaxed),
+            cleanup_deleted_objects: self.cleanup_deleted_objects.load(Ordering::Relaxed),
+            cleanup_list_errors: self.cleanup_list_errors.load(Ordering::Relaxed),
+            cleanup_unrecognized_refs: self.cleanup_unrecognized_refs.load(Ordering::Relaxed),
+            cleanup_origin_errors: self.cleanup_origin_errors.load(Ordering::Relaxed),
+            cleanup_delete_errors: self.cleanup_delete_errors.load(Ordering::Relaxed),
         }
     }
 }
