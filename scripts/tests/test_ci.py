@@ -842,7 +842,8 @@ class AptInstall(unittest.TestCase):
                 users.append(path.relative_to(github).as_posix())
         self.assertEqual(users, ["actions/bazel/action.yml", "actions/e2fsprogs/action.yml",
                                  "actions/guest-host/action.yml", "workflows/ci.yml",
-                                 "workflows/nightly.yml", "workflows/release.yml"])
+                                 "workflows/hunt.yml", "workflows/nightly.yml",
+                                 "workflows/release.yml"])
 
     def install(self, resolves, sources=None, update_status=0, *,
                 packages=("clang", "lld"), tools=None, env=None):

@@ -4,9 +4,10 @@
 
 //! Linux wire constants and Linux-to-host POSIX errno translation.
 //!
-//! `cladefs-lisafsd` runs inside the Linux `unkernel` guest and speaks Linux ABI flag values and
-//! Linux errno numbers on the wire. This module isolates all cross-OS constant translation so the
-//! macOS host never passes Darwin `O_*` / `AT_*` flags or misinterprets Linux errno numbers.
+//! `lisafsd`, the fused guest's LISAFS server, runs inside the Linux `unkernel` guest and speaks
+//! Linux ABI flag values and Linux errno numbers on the wire. This module isolates all cross-OS
+//! constant translation so the macOS host never passes Darwin `O_*` / `AT_*` flags or
+//! misinterprets Linux errno numbers.
 
 // Architecture-independent Linux open / unlink / xattr / mode constants.
 pub const LINUX_O_RDONLY: u32 = 0o0000_0000;

@@ -219,6 +219,16 @@ try-import /run/hotbed/reapi/bazelrc
 build:asan --copt=-fsanitize=address,undefined
 build:asan --linkopt=-fsanitize=address,undefined
 
+# Fused unkernel fast/debug/sanitizer iteration modes (//gpl:unkernel_build):
+# - unkernel-fast: skip PGO and ThinLTO, keep named Wasm functions & frame pointers.
+# - unkernel-debug: unkernel-fast + debug Linux kernel (XFS_DEBUG, DEBUG_LIST, DEBUG_VM, UBSAN).
+# - unkernel-asan: standalone fused guests under ASan + UBSan (gpl/host & wasm2c runtime).
+# - unkernel-tsan: standalone fused guests under TSan (gpl/host, wasm2c runtime, & fused module).
+build:unkernel-fast --//gpl:unkernel_build=fast
+build:unkernel-debug --//gpl:unkernel_build=debug
+build:unkernel-asan --//gpl:unkernel_build=asan
+build:unkernel-tsan --//gpl:unkernel_build=tsan
+
 # LLVM source-based coverage for C targets (guest/sim).
 build:c-coverage --copt=-fprofile-instr-generate
 build:c-coverage --copt=-fcoverage-mapping

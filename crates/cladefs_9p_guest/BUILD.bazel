@@ -3,7 +3,8 @@
 # found in the LICENSE file.
 
 load("@cladefs_crate_deps//:defs.bzl", "aliases", "all_crate_deps")
-load("//tools/bazel:rust.bzl", "cladefs_rust_binary", "cladefs_rust_fuzz_test", "cladefs_rust_library", "cladefs_rust_test")
+load("//tools/bazel:rust.bzl", "cladefs_rust_fuzz_test", "cladefs_rust_library", "cladefs_rust_test")
+load("//tools/bazel:rust_wasm64.bzl", "rust_wasm64_library")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -16,21 +17,10 @@ filegroup(
 
 cladefs_rust_library(
     name = "cladefs_9p_guest",
-    srcs = glob(
-        ["src/**/*.rs"],
-        exclude = ["src/main.rs"],
-    ),
+    srcs = glob(["src/**/*.rs"]),
     aliases = aliases(),
     proc_macro_deps = all_crate_deps(proc_macro = True),
     deps = all_crate_deps(normal = True),
-)
-
-cladefs_rust_binary(
-    name = "cladefs-9pd",
-    srcs = ["src/main.rs"],
-    aliases = aliases(),
-    proc_macro_deps = all_crate_deps(proc_macro = True),
-    deps = [":cladefs_9p_guest"] + all_crate_deps(normal = True),
 )
 
 cladefs_rust_test(
@@ -48,4 +38,15 @@ cladefs_rust_fuzz_test(
     args = ["--test-threads=1"],
     proc_macro_deps = all_crate_deps(proc_macro_dev = True),
     deps = [":cladefs_9p_guest"] + all_crate_deps(normal_dev = True),
+)
+
+# The library for the fused guest program (//crates/cladefs_guest, linked into the unkernel kernel).
+rust_wasm64_library(
+    name = "cladefs_9p_guest_wasm64",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "cladefs_9p_guest",
+    crate_root = "src/lib.rs",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:linux"],
+    deps = ["//tools/rust_wasm64:libc"],
 )

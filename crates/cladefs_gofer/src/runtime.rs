@@ -29,9 +29,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
-use unkernel_host::{
-    CpioBuilder, ShmBacking, ShmSlotPool, VsockStream, W2cDaxProcessConfig, W2cProcessVm,
-};
+use unkernel_host::{ShmBacking, ShmSlotPool, VsockStream, W2cDaxProcessConfig, W2cProcessVm};
 
 /// Minimum read/write payload size routed through `kwshm` bulk slots instead of inline vsock.
 const GOFER_SHM_MIN_TRANSFER: usize = 32 * 1024;
@@ -41,15 +39,16 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const STOP_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_CONSOLE_TAIL: usize = 8192;
 
-/// Configuration for booting an XFS cell inside `cladefs-unkernel-dax` and running `cladefs-lisafsd`.
+/// Configuration for booting an XFS cell inside `cladefs-unkernel-dax` and running its fused
+/// `cladefs-guest lisafsd`.
 #[derive(Clone, Debug)]
 pub struct GoferVmConfig {
-    /// Path to the standalone GPL-2.0 `cladefs-unkernel-dax` executable.
+    /// Path to the standalone GPL-2.0 `cladefs-unkernel-dax` executable: the unkernel kernel with
+    /// `cladefs-guest` fused into it.
     pub kernel: PathBuf,
-    /// Unused legacy field retained for CLI compatibility.
-    pub initrd: Option<PathBuf>,
-    pub lisafsd_bin: PathBuf,
     pub memory_mib: u64,
+    /// The guest's CPUs, each a thread of the helper.
+    pub cpus: u32,
     /// Cap (in MiB) on anonymous/private DAX pages retained in the helper before clean private
     /// pages are reclaimed back to `PROT_NONE` (board 17007). Defaults to `64` MiB (`0` disables
     /// reclaim).
@@ -68,12 +67,11 @@ pub struct GoferVmConfig {
 }
 
 impl GoferVmConfig {
-    pub fn new(kernel: PathBuf, lisafsd_bin: PathBuf) -> Self {
+    pub fn new(kernel: PathBuf) -> Self {
         Self {
             kernel,
-            initrd: None,
-            lisafsd_bin,
             memory_mib: 256,
+            cpus: 2,
             dax_private_mib: DEFAULT_DAX_PRIVATE_MIB,
             read_only: false,
             vsock_port: DEFAULT_VSOCK_PORT,
@@ -94,7 +92,6 @@ pub struct GoferBootStats {
     pub total_ms: f64,
     pub vm_init_ms: f64,
     pub guest_ready_ms: f64,
-    pub pid1_initrd: bool,
 }
 
 /// Running `cladefs-unkernel-dax` subprocess mounting an XFS cell and serving `cladefs-lisafsd`
@@ -140,7 +137,7 @@ impl StartingGoferVm {
         let guest_ready_ms = ready_t0.elapsed().as_secs_f64() * 1000.0;
         let total_ms = self.boot_t0.elapsed().as_secs_f64() * 1000.0;
         let vm_init_ms = self.vm_init_ms;
-        let boot_stats = GoferBootStats { total_ms, vm_init_ms, guest_ready_ms, pid1_initrd: true };
+        let boot_stats = GoferBootStats { total_ms, vm_init_ms, guest_ready_ms };
         Ok(GoferVm {
             vm: self.vm,
             vsock_port: self.vsock_port,
@@ -172,9 +169,6 @@ impl GoferVm {
         cfg: &GoferVmConfig,
     ) -> Result<StartingGoferVm> {
         let boot_t0 = Instant::now();
-        let bin_bytes = std::fs::read(&cfg.lisafsd_bin)
-            .with_context(|| format!("reading cladefs-lisafsd {}", cfg.lisafsd_bin.display()))?;
-        validate_aarch64_elf(&bin_bytes, &cfg.lisafsd_bin)?;
 
         let (parent_dax_stream, child_dax_stream) =
             UnixStream::pair().context("creating --dax-read-fd socketpair")?;
@@ -189,7 +183,7 @@ impl GoferVm {
 
         let ro_flag = if cfg.read_only { " --read-only" } else { "" };
         let cmdline = format!(
-            "console=hvc0 rdinit=/init -- --init-xfs /dev/kwdax0 --root /mnt/cell --vsock {} --shared-session{ro_flag}",
+            "console=hvc0 kw.smp=boot -- lisafsd --init-xfs /dev/kwdax0 --root /mnt/cell --vsock {} --shared-session{ro_flag}",
             cfg.vsock_port
         );
         #[cfg(test)]
@@ -224,7 +218,7 @@ impl GoferVm {
         proc_cfg.read_only = cfg.read_only;
         proc_cfg.memory_mib = cfg.memory_mib;
         proc_cfg.dax_private_mib = cfg.dax_private_mib;
-        proc_cfg.initrd = Some(build_pid1_initrd_cpio(&bin_bytes)?);
+        proc_cfg.cpus = cfg.cpus;
         proc_cfg.cmdline = Some(cmdline);
         proc_cfg.dax_read_fd = Some(child_dax_fd);
         let sig = Arc::clone(&ready_signal);
@@ -716,40 +710,6 @@ impl RpcChannel for VsockRpcChannel {
     }
 }
 
-fn validate_aarch64_elf(bin: &[u8], path: &std::path::Path) -> Result<()> {
-    const ELF_MAGIC: [u8; 4] = *b"\x7fELF";
-    const ELFCLASS64: u8 = 2;
-    const ELFDATA2LSB: u8 = 1;
-    const EM_AARCH64: u16 = 183;
-
-    if bin.len() < 20 || bin[..4] != ELF_MAGIC {
-        bail!(
-            "{} is not an ELF executable; build with `bazel build --config=musl-aarch64 //crates/cladefs_lisafs_guest:cladefs-lisafsd`",
-            path.display()
-        );
-    }
-    let class = bin[4];
-    let data = bin[5];
-    let machine = u16::from_le_bytes([bin[18], bin[19]]);
-    if class != ELFCLASS64 || data != ELFDATA2LSB || machine != EM_AARCH64 {
-        bail!(
-            "{} is ELF class={class} data={data} machine={machine}, but unkernel requires 64-bit little-endian aarch64 (EM_AARCH64=183); build with `bazel build --config=musl-aarch64 //crates/cladefs_lisafs_guest:cladefs-lisafsd`",
-            path.display()
-        );
-    }
-    Ok(())
-}
-
-fn build_pid1_initrd_cpio(lisafsd_bin: &[u8]) -> Result<Vec<u8>> {
-    let mut cpio = CpioBuilder::with_capacity(lisafsd_bin.len() + 1024);
-    cpio.add_dir("dev", 0o755)?;
-    cpio.add_dir("proc", 0o555)?;
-    cpio.add_dir("mnt", 0o755)?;
-    cpio.add_dir("mnt/cell", 0o755)?;
-    cpio.add_file("init", 0o755, lisafsd_bin)?;
-    Ok(cpio.finish())
-}
-
 struct ConsoleReadyState {
     ready: bool,
     tail: String,
@@ -931,35 +891,20 @@ mod tests {
         None
     }
 
-    fn resolve_unkernel_artifacts() -> Option<(PathBuf, Option<PathBuf>, PathBuf)> {
-        let kernel = if let Ok(k) =
+    /// `cladefs-unkernel-dax` (`UNKERNEL_DAX_BIN`, or Bazel's output), with `cladefs-guest` fused
+    /// into it.
+    fn resolve_unkernel_artifacts() -> Option<PathBuf> {
+        if let Ok(k) =
             std::env::var("UNKERNEL_DAX_BIN").or_else(|_| std::env::var("UNKERNEL_KERNEL"))
         {
             let p = PathBuf::from(k);
-            if !p.exists() {
-                return None;
-            }
-            p
-        } else {
-            find_artifact(&[
-                "gpl/cladefs-unkernel-dax",
-                "bazel-bin/gpl/cladefs-unkernel-dax",
-                "../../bazel-bin/gpl/cladefs-unkernel-dax",
-            ])?
-        };
-
-        let lisafsd = std::env::var("CLADEFS_LISAFSD_BIN")
-            .ok()
-            .map(PathBuf::from)
-            .filter(|p| p.exists())
-            .or_else(|| {
-                find_artifact(&[
-                    "crates/cladefs_lisafs_guest/cladefs-lisafsd",
-                    "bazel-bin/crates/cladefs_lisafs_guest/cladefs-lisafsd",
-                    "../../bazel-bin/crates/cladefs_lisafs_guest/cladefs-lisafsd",
-                ])
-            })?;
-        Some((kernel, None, lisafsd))
+            return p.exists().then_some(p);
+        }
+        find_artifact(&[
+            "gpl/cladefs-unkernel-dax",
+            "bazel-bin/gpl/cladefs-unkernel-dax",
+            "../../bazel-bin/gpl/cladefs-unkernel-dax",
+        ])
     }
 
     fn seed_xfs_image_into_cell(
@@ -1009,13 +954,13 @@ mod tests {
     #[test]
     fn gofer_vm_grow_reclaim_cache_and_fsync_e2e() {
         let required = std::env::var("CLADEFS_REQUIRE_GOFER_E2E").as_deref() == Ok("1");
-        let Some((kernel, initrd, lisafsd_bin)) = resolve_unkernel_artifacts() else {
+        let Some(kernel) = resolve_unkernel_artifacts() else {
             assert!(
                 !required,
-                "CLADEFS_REQUIRE_GOFER_E2E=1 but cladefs-unkernel-dax or cladefs-lisafsd not found"
+                "CLADEFS_REQUIRE_GOFER_E2E=1 but cladefs-unkernel-dax not found"
             );
             eprintln!(
-                "skipping GoferVm E2E test: cladefs-unkernel-dax or cladefs-lisafsd not found"
+                "skipping GoferVm E2E test: cladefs-unkernel-dax not found"
             );
             return;
         };
@@ -1042,8 +987,7 @@ mod tests {
         let vm_sock = crate::test_vm_socket();
         let cell_id = seed_xfs_image_into_cell(vm_sock, &xfs_img, initial_size, grown_size);
 
-        let mut vm_cfg = GoferVmConfig::new(kernel, lisafsd_bin);
-        vm_cfg.initrd = initrd;
+        let mut vm_cfg = GoferVmConfig::new(kernel);
         vm_cfg.dax_private_mib = 32;
 
         // 1. RW boot: XFS must auto-grow 320 MiB -> 640 MiB, survive private-DAX reclaim past
@@ -1483,9 +1427,7 @@ mod tests {
         let mkfs_xfs = ["mkfs.xfs", "/sbin/mkfs.xfs", "/usr/sbin/mkfs.xfs"]
             .into_iter()
             .find(|bin| Command::new(bin).arg("-V").output().is_ok());
-        let (Some((kernel, _, lisafsd)), Some(gofer), Some(mkfs_xfs)) =
-            (artifacts, gofer, mkfs_xfs)
-        else {
+        let (Some(kernel), Some(gofer), Some(mkfs_xfs)) = (artifacts, gofer, mkfs_xfs) else {
             assert!(
                 !required,
                 "CLADEFS_REQUIRE_GOFER_E2E=1 but an artifact or mkfs.xfs is missing"
@@ -1510,8 +1452,6 @@ mod tests {
             cell.to_string(),
             "--kernel".to_owned(),
             path(&kernel),
-            "--lisafsd-bin".to_owned(),
-            path(&lisafsd),
         ];
         let stray_path = dir.path().join("leaked-by-the-launcher");
         let stray = OwnedFd::from(std::fs::File::create(&stray_path).unwrap());
@@ -1565,7 +1505,7 @@ mod tests {
         }
 
         // 3. In this process, unconfined: both files were committed.
-        let mut vm_cfg = GoferVmConfig::new(kernel, lisafsd);
+        let mut vm_cfg = GoferVmConfig::new(kernel);
         vm_cfg.read_only = true;
         let gofer_vm = GoferVm::start_external(vm_sock, cell, &vm_cfg).unwrap();
         let backend = gofer_vm.rpc_backend();
@@ -1593,10 +1533,10 @@ mod tests {
     #[test]
     fn gofer_vm_large_cell_gt_16gib_e2e() {
         let required = std::env::var("CLADEFS_REQUIRE_GOFER_E2E").as_deref() == Ok("1");
-        let Some((kernel, initrd, lisafsd_bin)) = resolve_unkernel_artifacts() else {
+        let Some(kernel) = resolve_unkernel_artifacts() else {
             assert!(
                 !required,
-                "CLADEFS_REQUIRE_GOFER_E2E=1 but cladefs-unkernel-dax or cladefs-lisafsd not found"
+                "CLADEFS_REQUIRE_GOFER_E2E=1 but cladefs-unkernel-dax not found"
             );
             return;
         };
@@ -1625,8 +1565,7 @@ mod tests {
         let vm_sock = crate::test_vm_socket();
         let cell_id = seed_xfs_image_into_cell(vm_sock, &xfs_img, initial_size, grown_size);
 
-        let mut vm_cfg = GoferVmConfig::new(kernel, lisafsd_bin);
-        vm_cfg.initrd = initrd;
+        let mut vm_cfg = GoferVmConfig::new(kernel);
         vm_cfg.memory_mib = 256;
         vm_cfg.dax_private_mib = 32;
 
@@ -1824,10 +1763,10 @@ mod tests {
     #[test]
     fn gofer_vm_reflink_cow_fiemap_e2e() {
         let required = std::env::var("CLADEFS_REQUIRE_GOFER_E2E").as_deref() == Ok("1");
-        let Some((kernel, initrd, lisafsd_bin)) = resolve_unkernel_artifacts() else {
+        let Some(kernel) = resolve_unkernel_artifacts() else {
             assert!(
                 !required,
-                "CLADEFS_REQUIRE_GOFER_E2E=1 but cladefs-unkernel-dax or cladefs-lisafsd not found"
+                "CLADEFS_REQUIRE_GOFER_E2E=1 but cladefs-unkernel-dax not found"
             );
             return;
         };
@@ -1854,9 +1793,8 @@ mod tests {
         //    7.3.4 `unkernel` DAX XFS, append 64 KiB of unshared `0x22` to `adj`, fsync, and
         //    cleanly unmount so boot #1 starts with a fresh `MountCowState` and clean XFS mount.
         {
-            let mut seed_cfg = GoferVmConfig::new(kernel.clone(), lisafsd_bin.clone());
+            let mut seed_cfg = GoferVmConfig::new(kernel.clone());
             // Always use PID 1 `--init-xfs` mode for `--ficlone` seeding.
-            seed_cfg.initrd = None;
             seed_cfg.init_ficlones =
                 vec![("src".to_owned(), "adj".to_owned()), ("peer".to_owned(), "b".to_owned())];
             let seed_vm = GoferVm::start_external(vm_sock, cell_id, &seed_cfg).unwrap();
@@ -1889,8 +1827,7 @@ mod tests {
             seed_vm.stop().unwrap();
         }
 
-        let mut vm_cfg = GoferVmConfig::new(kernel, lisafsd_bin);
-        vm_cfg.initrd = initrd;
+        let mut vm_cfg = GoferVmConfig::new(kernel);
 
         // 1. RW boot with real reflinked files: drive all CoW-fork + reconnect scenarios.
         {
@@ -2207,11 +2144,8 @@ mod tests {
         };
 
         let required = std::env::var("CLADEFS_REQUIRE_GOFER_E2E").as_deref() == Ok("1");
-        let Some((kernel, initrd, lisafsd_bin)) = resolve_unkernel_artifacts() else {
-            assert!(
-                !required,
-                "CLADEFS_REQUIRE_GOFER_E2E=1 but cladefs-unkernel-dax or cladefs-lisafsd not found"
-            );
+        let Some(kernel) = resolve_unkernel_artifacts() else {
+            assert!(!required, "CLADEFS_REQUIRE_GOFER_E2E=1 but cladefs-unkernel-dax not found");
             return;
         };
         let mkfs_xfs = ["mkfs.xfs", "/sbin/mkfs.xfs", "/usr/sbin/mkfs.xfs"]
@@ -2267,11 +2201,11 @@ mod tests {
         let stress_cfg = ReflinkStressConfig::unkernel(seed, ops);
         let mut expected = expected_full_suite_files(&stress_cfg, &[(seed, ops)]);
 
-        // Boot 1: RW full directed + multi-file reflink-fsx stress inside unkernel under tight
-        // private-DAX reclaim (8 MiB), then verify every file & live CoW via LISAFS/FIEMAP.
+        // Boot 1: RW full directed + multi-file reflink-fsx stress inside unkernel on 4 CPUs under
+        // tight private-DAX reclaim (8 MiB), then verify every file & live CoW via LISAFS/FIEMAP.
         {
-            let mut vm_cfg = GoferVmConfig::new(kernel.clone(), lisafsd_bin.clone());
-            vm_cfg.initrd = initrd.clone();
+            let mut vm_cfg = GoferVmConfig::new(kernel.clone());
+            vm_cfg.cpus = 4;
             vm_cfg.memory_mib = 384;
             vm_cfg.dax_private_mib = 8;
             vm_cfg.ready_timeout = Some(Duration::from_secs(300));
@@ -2407,8 +2341,7 @@ mod tests {
         // Boot 2: RW crash boot running a fresh seeded multi-file reflink-fsx round into `crash/`
         // with fsyncs, then hard-killing `cladefs-unkernel-dax` (`SIGKILL`) without unmounting.
         {
-            let mut vm_cfg = GoferVmConfig::new(kernel.clone(), lisafsd_bin.clone());
-            vm_cfg.initrd = initrd.clone();
+            let mut vm_cfg = GoferVmConfig::new(kernel.clone());
             vm_cfg.memory_mib = 384;
             vm_cfg.dax_private_mib = 16;
             vm_cfg.ready_timeout = Some(Duration::from_secs(300));
@@ -2422,8 +2355,7 @@ mod tests {
         // Boot 3: RW journal-replay boot verifying every fsynced post-crash file in `crash/` via
         // both pread and MAP_SHARED inside unkernel, then cleanly unmounting.
         {
-            let mut vm_cfg = GoferVmConfig::new(kernel.clone(), lisafsd_bin.clone());
-            vm_cfg.initrd = initrd.clone();
+            let mut vm_cfg = GoferVmConfig::new(kernel.clone());
             vm_cfg.memory_mib = 384;
             vm_cfg.ready_timeout = Some(Duration::from_secs(300));
             vm_cfg.init_extra_args =
@@ -2436,8 +2368,7 @@ mod tests {
         // Boot 4: Cold read-only reopen verifying both `crash/` in-guest and Boot 1's mutated
         // `stress/` files through LISAFS + host FIEMAP bypass.
         {
-            let mut vm_cfg = GoferVmConfig::new(kernel, lisafsd_bin);
-            vm_cfg.initrd = initrd;
+            let mut vm_cfg = GoferVmConfig::new(kernel);
             vm_cfg.read_only = true;
             vm_cfg.memory_mib = 384;
             vm_cfg.ready_timeout = Some(Duration::from_secs(300));

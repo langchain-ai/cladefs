@@ -11,6 +11,8 @@
 //! XFS cell unmounts without `EBUSY`.
 
 #[cfg(target_os = "linux")]
+pub mod daemon;
+#[cfg(target_os = "linux")]
 pub mod knfsd;
 pub mod sunrpc;
 

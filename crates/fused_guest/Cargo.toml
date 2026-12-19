@@ -1,0 +1,18 @@
+# Copyright 2026 The cladefs Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+[package]
+name = "fused_guest"
+description = "Readies a guest program's relocatable Wasm object for fusing into an unkernel kernel"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "fused-guest-localize"
+path = "src/main.rs"
+
+[lints]
+workspace = true

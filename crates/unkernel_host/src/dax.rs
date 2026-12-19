@@ -62,6 +62,7 @@ unsafe impl Sync for DaxOptions {}
 
 type AttachHook = Arc<dyn Fn(&DaxOptions) -> Result<()> + Send + Sync>;
 type DetachHook = Arc<dyn Fn() + Send + Sync>;
+type QuiesceHook = Arc<dyn Fn() + Send + Sync>;
 
 /// Linear-memory handle used by [`DaxDevice`] implementations and [`dirty::DirtyCommit`].
 pub struct DaxMemory {
@@ -69,6 +70,9 @@ pub struct DaxMemory {
     attached: Mutex<Option<DaxOptions>>,
     attach_hook: Option<AttachHook>,
     detach_hook: Option<DetachHook>,
+    quiesce_begin_hook: Option<QuiesceHook>,
+    quiesce_end_hook: Option<QuiesceHook>,
+    quiesce_hook: Option<QuiesceHook>,
 }
 
 // SAFETY: `span` points to VM-owned memory; `attached` is synchronized by a mutex.
@@ -83,7 +87,28 @@ impl DaxMemory {
         attach_hook: Option<AttachHook>,
         detach_hook: Option<DetachHook>,
     ) -> Self {
-        Self { span, attached: Mutex::new(None), attach_hook, detach_hook }
+        Self {
+            span,
+            attached: Mutex::new(None),
+            attach_hook,
+            detach_hook,
+            quiesce_begin_hook: None,
+            quiesce_end_hook: None,
+            quiesce_hook: None,
+        }
+    }
+
+    /// Installs SMP DAX quiescence hooks (`begin_commit`, `end_commit`, and one-shot `quiesce`).
+    pub fn with_quiesce_hooks(
+        mut self,
+        begin_hook: QuiesceHook,
+        end_hook: QuiesceHook,
+        quiesce_hook: QuiesceHook,
+    ) -> Self {
+        self.quiesce_begin_hook = Some(begin_hook);
+        self.quiesce_end_hook = Some(end_hook);
+        self.quiesce_hook = Some(quiesce_hook);
+        self
     }
 
     pub fn span(&self) -> MemorySpan {
@@ -111,9 +136,15 @@ impl DaxMemory {
         *self.attached.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
-    /// Atomically drains and rearms (`2 -> 1`) all dirty DAX PFNs into `pfns`, returning the total
-    /// number of unique dirty PFNs observed (which may exceed `pfns.len()` on truncation).
+    /// Pauses concurrent guest DAX accesses (when SMP quiesce hooks are installed) and atomically
+    /// drains and rearms (`2 -> 1`) all dirty DAX PFNs into `pfns`, returning the total number of
+    /// unique dirty PFNs observed (which may exceed `pfns.len()` on truncation).
+    ///
+    /// Callers must pair every `begin_dax_commit` with [`Self::end_dax_commit`].
     pub fn begin_dax_commit(&self, pfns: &mut [u32]) -> usize {
+        if let Some(hook) = &self.quiesce_begin_hook {
+            hook();
+        }
         let guard = self.attached.lock().unwrap_or_else(|e| e.into_inner());
         let Some(opts) = *guard else {
             return 0;
@@ -159,11 +190,19 @@ impl DaxMemory {
         written
     }
 
-    pub fn end_dax_commit(&self) {}
+    pub fn end_dax_commit(&self) {
+        if let Some(hook) = &self.quiesce_end_hook {
+            hook();
+        }
+    }
 
-    /// Quiesces guest accesses before remapping DAX pages (`wasm2c` is single-threaded per VM so
-    /// synchronous host callbacks already run exclusively on the VM thread).
-    pub fn quiesce_dax(&self) {}
+    /// Quiesces in-flight guest DAX accesses on all other vCPUs before remapping or discarding DAX
+    /// pages (after `state_table` entries have been cleared to `0`).
+    pub fn quiesce_dax(&self) {
+        if let Some(hook) = &self.quiesce_hook {
+            hook();
+        }
+    }
 }
 
 pub const IRQ_DAX: u32 = 15;

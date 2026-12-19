@@ -5,26 +5,23 @@ Per-sandbox gVisor LISAFS/flipcall gofer attaching a CladeFS XFS cell to an unmo
 ## Architecture
 
 1. **Tenant boundary & GPL-2.0 isolation (same as Firecracker):** `cladefs-gofer` runs as a BSD-3-Clause per-sandbox host process and spawns the standalone GPL-2.0 AOT `wasm2c` helper (`//gpl:cladefs-unkernel-dax`, built from `gpl/unkernel` and `gpl/wabt` with zero Node.js and zero V8). Inside `cladefs-unkernel-dax`, `ExternalDaxDisk` connects to `cladefsd`'s existing tenant VM socket (`cladefs_wire::CellClient` + `CustomStage`) and maps sealed tenant slab arenas zero-copy into `wasm2c`'s 1 TiB `WASM_RT_DAX` linear memory up to `cladefs_core::protocol::MAX_WINDOW` (512 GiB; board 17016).
-2. **Self-contained minimal PID 1 `unkernel` guest:** `cladefs-gofer` synthesizes an in-memory `newc` CPIO initramfs containing only `/init` (`cladefs-lisafsd` static `musl-aarch64` binary), passes it via an anonymous memfd to `cladefs-unkernel-dax`, boots `unkernel` directly into `cladefs-lisafsd --init-xfs /dev/kwdax0`, mounts XFS `dax=always`, automatically grows the XFS to `/dev/kwdax0`'s capacity when mounted RW (matching Firecracker guests' `xfs_growfs` on `/dev/vext0`; board 17006), and serves LISAFS over `AF_VSOCK`. No `base.cpio`, BusyBox, Node.js, or V8 runtime is required.
+2. **A fused guest, no initramfs:** the in-guest LISAFS server (`cladefs-guest lisafsd`, Rust compiled for wasm64) is linked into the unkernel kernel and compiled with it by `wasm2c`, so `cladefs-unkernel-dax` boots straight into `cladefs-guest lisafsd --init-xfs /dev/kwdax0` on its CPUs (each a thread of the helper; `--cpus`), mounts XFS `dax=always`, automatically grows the XFS to `/dev/kwdax0`'s capacity when mounted RW (matching Firecracker guests' `xfs_growfs` on `/dev/vext0`; board 17006), and serves LISAFS over `AF_VSOCK`. No initramfs, BusyBox, Arm binary, Node.js, or V8 runtime is involved.
 3. **Host-side `FIEMAP` direct-read bypass:** `cladefs-gofer` caches verified `STATX_ATTR_DAX` physical extent maps (`FS_IOC_FIEMAP`) per inode (globally bounded to 131,072 extents / ~4 MiB) and satisfies regular-file `PRead`s directly from the helper's zero-copy DAX mapping (`--dax-read-fd`) without touching the guest kernel, while XFS inside `unkernel` remains the single source of truth for metadata, writes, and `fsync`.
 4. **Single-commit atomic `fsync`:** `ExternalDaxDisk` advertises `DAX_F_ATOMIC_COMMIT` so `kwdax` coalesces XFS's `REQ_PREFLUSH | REQ_FUA` iclog writes into one atomic `cladefsd` commit per `fsync` (board 17008).
 
 ## Building
 
 ```sh
-# 1. Static in-guest LISAFS server (runs inside unkernel's aarch64 Wasm64 guest)
-bazel build --config=musl-aarch64 //crates/cladefs_lisafs_guest:cladefs-lisafsd
-
-# 2. BSD-3-Clause host gofer binary (zero V8 / zero Node.js)
+# 1. BSD-3-Clause host gofer binary (zero V8 / zero Node.js)
 bazel build --config=release //crates/cladefs_gofer:cladefs-gofer
 
-# 3. Standalone GPL-2.0 AOT wasm2c DAX helper
+# 2. Standalone GPL-2.0 AOT wasm2c DAX helper, with the in-guest LISAFS server
+#    (`cladefs-guest lisafsd`, Wasm64) fused into its kernel
 git submodule update --init gpl/unkernel gpl/wabt
 bazel build //gpl:cladefs-unkernel-dax
 
-# 4. End-to-end VM test (fails hard if cladefs-unkernel-dax, cladefs-lisafsd, or mkfs.xfs is missing)
-bazel test --config=release //crates/cladefs_gofer:gofer_vm_e2e_test \
-  --test_env=CLADEFS_LISAFSD_BIN="$PWD/bazel-bin/crates/cladefs_lisafs_guest/cladefs-lisafsd"
+# 3. End-to-end VM test (fails hard if cladefs-unkernel-dax or mkfs.xfs is missing)
+bazel test --config=release //crates/cladefs_gofer:gofer_vm_e2e_test
 ```
 
 ## Running
@@ -35,7 +32,6 @@ cladefs-gofer \
   --vm-socket /run/cladefsd/vm.sock \
   --cell 0000000000000000/cell-id \
   --kernel bazel-bin/gpl/cladefs-unkernel-dax \
-  --lisafsd-bin bazel-bin/crates/cladefs_lisafs_guest/cladefs-lisafsd \
   --listen /run/sandbox/cladefs-data.sock
 ```
 
@@ -47,7 +43,7 @@ Set `CLADEFS_GOFER_STATS=1` to log cold-boot stage timings (`vm_init_ms`, `guest
 
 ## Confinement (board 17799)
 
-The gofer parses what a tenant controls: LISAFS from its client (the sandbox's Sentry), LISAFS from `cladefs-lisafsd` in a guest that a crafted XFS can take over, and `FIEMAP` extent maps that drive its DAX reads. So it confines itself, as its helper does, and a compromised gofer reaches neither another tenant's sandbox nor the host:
+The gofer parses what a tenant controls: LISAFS from its client (the sandbox's Sentry), LISAFS from `cladefs-guest lisafsd` in a guest that a crafted XFS can take over, and `FIEMAP` extent maps that drive its DAX reads. So it confines itself, as its helper does, and a compromised gofer reaches neither another tenant's sandbox nor the host:
 
 1. **First, before it opens anything**, it closes every descriptor it was handed except `--io-fd`.
 2. **Once its endpoint is open** (`--listen` bound, or `--io-fd` taken) **and its helper is spawned**, before the guest mounts the tenant's disk and speaks, every thread of it is held for good to a seccomp allowlist (`confine::Role::Gofer`, `crates/confine`), with `PR_SET_NO_NEW_PRIVS` set. The allowlist covers I/O on what it holds, sealed shared memory, its own threads, `accept` on its listener alone, signalling its helper through the pidfd it opened when it spawned it (never by pid, which a recycled pid would aim at another process), and reaping its own children. Everything else fails with `EPERM`:

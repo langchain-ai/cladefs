@@ -113,13 +113,12 @@ test_suite(
     visibility = ["//visibility:public"],
 )
 
-# gVisor LISAFS gofer host + guest binaries (Linux only; build cladefs-lisafsd with
-# --config=musl-aarch64 and //gpl:cladefs-unkernel-dax for unkernel).
+# gVisor LISAFS gofer host binary (Linux only); its guest (`cladefs-guest lisafsd`) is fused into
+# //gpl:cladefs-unkernel-dax.
 filegroup(
     name = "gvisor_bins",
     srcs = [
         "//crates/cladefs_gofer:cladefs-gofer",
-        "//crates/cladefs_lisafs_guest:cladefs-lisafsd",
     ],
     visibility = ["//visibility:public"],
 )

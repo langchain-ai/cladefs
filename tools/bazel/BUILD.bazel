@@ -26,6 +26,8 @@ exports_files([
     "run_py_with_rust.sh",
     "run_tla.sh",
     "run_worker_check.sh",
+    "unkernel_kit_lds.py",
+    "wasm_function_names.py",
 ])
 
 # Enables the deterministic madsim simulation build (doc-24, --config=madsim).

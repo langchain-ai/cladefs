@@ -1460,13 +1460,15 @@ impl Connection {
         }
     }
 
-    /// Whether it may name the cell at `path`: when a managed [`DiskPool`] is active, as
-    /// [`Connection::named`] has it; without one (standalone unit tests), by directory containment
-    /// (`self.tenant.holds`).
+    /// Whether it may name the cell at `path`: as [`Connection::named`] has it when a managed
+    /// [`DiskPool`] is active or its view is scoped to cells (a VM socket's for a cell or a
+    /// version, which names no directories); otherwise (standalone unit tests), by directory
+    /// containment (`self.tenant.holds`).
     pub(super) fn authorize(&self, path: &Path) -> Result<(), Errno> {
-        match self.daemon().disk_pool() {
-            Some(_) => self.named(path).map(drop),
-            None => self.tenant.holds(path),
+        if self.daemon().disk_pool().is_some() || self.tenant.is_cell_scoped() {
+            self.named(path).map(drop)
+        } else {
+            self.tenant.holds(path)
         }
     }
 

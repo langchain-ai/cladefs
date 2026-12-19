@@ -474,12 +474,25 @@ fn the_c_librarys_expected_open_is_refused_quietly_and_its_near_misses_are_not()
             .unwrap();
         (wait(pid), err)
     };
-    let (status, err) = strict(c"/proc/sys/vm/overcommit_memory");
-    assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0, "{status:#x}: {err}");
-    assert_eq!(err, "");
-    for near in
-        [c"/proc/sys/vm/overcommit_memorx", c"/proc/sys/vm/overcommit_memor", c"/etc/passwd"]
-    {
+    for expected in [
+        c"/proc/sys/vm/overcommit_memory",
+        c"/sys/devices/system/cpu/online",
+        c"/proc/stat",
+    ] {
+        let (status, err) = strict(expected);
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "{expected:?}: {status:#x}: {err}"
+        );
+        assert_eq!(err, "", "{expected:?}");
+    }
+    for near in [
+        c"/proc/sys/vm/overcommit_memorx",
+        c"/proc/sys/vm/overcommit_memor",
+        c"/sys/devices/system/cpu/onlinx",
+        c"/proc/stats",
+        c"/etc/passwd",
+    ] {
         let (status, err) = strict(near);
         assert!(
             libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGSYS,

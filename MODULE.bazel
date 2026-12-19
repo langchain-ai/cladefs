@@ -150,6 +150,7 @@ _MEMBER_MANIFESTS = [
     "//crates/cladefs:Cargo.toml",
     "//crates/cladefs_9p_guest:Cargo.toml",
     "//crates/cladefs_gofer:Cargo.toml",
+    "//crates/cladefs_guest:Cargo.toml",
     "//crates/cladefs_lisafs_guest:Cargo.toml",
     "//crates/cladefs_nfs_guest:Cargo.toml",
     "//crates/cladefs_config:Cargo.toml",
@@ -167,6 +168,7 @@ _MEMBER_MANIFESTS = [
     "//crates/fault_injection:Cargo.toml",
     "//crates/formats:Cargo.toml",
     "//crates/formats_macros:Cargo.toml",
+    "//crates/fused_guest:Cargo.toml",
     "//crates/fuzz_engine:Cargo.toml",
     "//crates/gc_wasm:Cargo.toml",
     "//crates/gcs_proto:Cargo.toml",
@@ -532,10 +534,12 @@ use_repo(amazon_linux_kernel, "amazon_linux_kernel")
 unkernel_deps = use_extension("//tools/bazel:unkernel.bzl", "unkernel_deps")
 use_repo(
     unkernel_deps,
+    "rust_src",
     "unkernel_cmake",
     "unkernel_linux",
     "unkernel_llvm_src",
     "unkernel_llvm_toolchain",
+    "unkernel_musl",
     "unkernel_ninja",
     "unkernel_zig",
 )

@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: GPL-2.0
+# Copyright 2026 The cladefs Authors.
+musl (wasm64): the thread pointer is the CPU instance's kw_uk_tls global.
+
+The kernel keeps the running program thread's thread pointer in a global of each CPU's instance
+(gpl/patches/0003), as cladefs runs a CPU per host thread over one memory: read it there, not
+from a variable in memory, which was one for every CPU.
+
+--- a/unikernel/musl/arch/wasm64/pthread_arch.h
++++ b/unikernel/musl/arch/wasm64/pthread_arch.h
+@@ -1,11 +1,16 @@
+ /* SPDX-License-Identifier: GPL-2.0-or-later */
+ /* Copyright (C) 2026 unkernel contributors */
+ 
+-extern unsigned long kw_uk_current_tls;
++/* The kernel's kw_uk_tls: a global of the running CPU's instance (arch/wasm/kernel/entry.S). */
++__asm__(".globaltype kw_uk_tls, i64\n\t");
+ 
+ static inline uintptr_t __get_tp(void)
+ {
+-	return (uintptr_t)kw_uk_current_tls;
++	uintptr_t tp;
++
++	__asm__ volatile("global.get kw_uk_tls\n\t"
++			 "local.set %0" : "=r"(tp));
++	return tp;
+ }
+ 
+ #define TLS_ABOVE_TP

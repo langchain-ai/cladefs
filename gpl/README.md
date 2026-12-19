@@ -15,10 +15,11 @@ Whenever `cladefs-unkernel-dax` or `unkernel-fs-hardened` is distributed to thir
 | Artifact | Component | License | Source Location / Upstream Pin |
 | --- | --- | --- | --- |
 | `cladefs-unkernel-dax` & `unkernel-fs-hardened` | **Linux 7.3.8** kernel base | GPL-2.0 | Upstream commit `5c986616994475d0e5f56f22dfddd2fadcd2c07b` on `https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git` (pinned in `gpl/unkernel/kernel/build.sh` as `LINUX_BASE`) |
-| `cladefs-unkernel-dax` & `unkernel-fs-hardened` | **unkernel** `arch/wasm`, `kwemu`, `kwdax`, `kwblk`, `kwvsock`, XFS-DAX, `knfsd`, & `wasm2c-host.c` + cladefs overlay patches | GPL-2.0-or-later | `gpl/unkernel/`, `gpl/patches/`, `gpl/cladefs_unkernel_dax/` |
+| `cladefs-unkernel-dax` & `unkernel-fs-hardened` | **unkernel** `arch/wasm` (SMP unikernel), `kwdax`, `kwblk`, `kwvsock`, XFS-DAX, `knfsd`, its wasm64 musl, + cladefs patches; cladefs's host (`host/`) | GPL-2.0-or-later | `gpl/unkernel/`, `gpl/patches/`, `gpl/host/`, `gpl/cladefs_unkernel_dax/` |
+| `cladefs-unkernel-dax` & `unkernel-fs-hardened` | **`cladefs-guest`** (fused into the kernel) and Rust's std for wasm64 | BSD-3-Clause; MIT OR Apache-2.0 | `crates/cladefs_guest/`, `crates/cladefs_*_guest/`, `tools/rust_wasm64/`, Rust 1.100.0's rust-src |
 | `cladefs-unkernel-dax` & `unkernel-fs-hardened` | **wabt (`wasm2c` runtime with `WASM_RT_DAX`)** | Apache-2.0 | `gpl/wabt/` |
 
-All guest initrds (`cladefs-9pd`, `cladefs-nfsd`, `cladefs-lisafsd`) are synthesized in-memory as minimal single-binary PID-1 `newc` CPIO archives—no `base.cpio` or BusyBox image is required.
+No guest has an initrd: its program, `cladefs-guest` (`lisafsd`, `9pd` or `nfsd`), is linked into the kernel, and starts with the arguments after the kernel command line's `--`.
 
 > **Note on Firecracker / HVF guest kernel:** `cladefs`'s separate x86-64/aarch64 Firecracker/HVF guest kernel patches and drivers (`GPL-2.0` / `GPL-2.0 OR BSD-3-Clause`) live in [`guest/linux/`](../guest/linux/) and are built via [`scripts/guest-kernel.sh`](../scripts/guest-kernel.sh).
 
@@ -26,7 +27,7 @@ All guest initrds (`cladefs-9pd`, `cladefs-nfsd`, `cladefs-lisafsd`) are synthes
 
 ## Submodule Checkout
 
-Initialize both submodules at the commits pinned by cladefs. The helpers use WABT’s DAX-enabled `wasm2c` runtime. Their guest programs still run on unkernel’s ARM64 interpreter (`kwemu`) until board 18844 fuses them into the kernel as Wasm64; AGENTS.md bans any new use of it.
+Initialize both submodules at the commits pinned by cladefs. The helpers use WABT’s DAX-enabled `wasm2c` runtime. Their guest program, `cladefs-guest`, is compiled to Wasm64 and fused into the kernel (AGENTS.md; nothing runs on unkernel’s ARM64 emulator), and cladefs’s host (`host/`) runs the result, each CPU a thread. cladefs patches wabt (`patches/wabt/`), unkernel’s musl (`patches/unkernel/`) and the kernel (`patches/`).
 
 ```sh
 git submodule update --init gpl/unkernel gpl/wabt

@@ -2,9 +2,10 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Mounted FSKit volume backed by `unkernel` running `cladefs-lisafsd` over `AF_VSOCK`
-//! (hardened `wasm2c` AOT subprocess `unkernel-fs-hardened` by default for untrusted ext4/XFS
-//! images, optional in-process `libunkernel_w2c.a` FFI, or an external Unix-socket LISAFS proxy).
+//! Mounted FSKit volume backed by the fused guest's `lisafsd` (`cladefs-guest lisafsd`, linked
+//! into the `unkernel` kernel) serving an XFS over `AF_VSOCK`: the hardened `wasm2c` AOT
+//! subprocess `unkernel-fs-hardened` by default for untrusted images, optional in-process
+//! `libunkernel_w2c.a` FFI, or an external Unix-socket LISAFS proxy.
 
 use crate::backing::BlockBacking;
 use crate::errno::{
@@ -25,8 +26,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use unkernel_host::{
-    BlockDisk, ConsoleSink, CpioBuilder, ExitResult, SandboxMode, VsockStream, W2cDiskSpec,
-    W2cLibConfig, W2cLibVm, W2cProcessConfig, W2cProcessVm, is_native_w2c_binary,
+    BlockDisk, ConsoleSink, ExitResult, SandboxMode, VsockStream, W2cDiskSpec, W2cLibConfig,
+    W2cLibVm, W2cProcessConfig, W2cProcessVm, is_native_w2c_binary,
 };
 
 fn now_sec_nsec() -> (i64, u32) {
@@ -129,7 +130,7 @@ const BOOT_READY_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CONSOLE_TAIL: usize = 8192;
 
-/// Prefix Linux requires for user-space extended attributes on ext4/xfs/btrfs.
+/// Prefix Linux requires for user-space extended attributes on XFS.
 const LINUX_USER_XATTR_PREFIX: &[u8] = b"user.";
 
 /// Selects which `unkernel` execution backend boots the guest Linux kernel.
@@ -150,34 +151,30 @@ pub enum MountBackend {
 /// Runtime configuration for booting an `unkernel` volume.
 #[derive(Clone, Debug)]
 pub struct MountConfig {
-    /// Path to the hardened AOT `wasm2c` helper binary (`unkernel-fs-hardened`). May be empty when
-    /// using [`MountBackend::W2cLib`].
+    /// Path to the hardened AOT `wasm2c` fused guest (`unkernel-fs-hardened`, whose kernel runs
+    /// `lisafsd`). May be empty when using [`MountBackend::W2cLib`].
     pub kernel_path: PathBuf,
-    /// Static Linux PID 1 executable, or a private initramfs tree with that executable as `init`.
-    pub lisafsd_path: PathBuf,
     /// Guest RAM in MiB (default: 256; minimum: 64).
     pub memory_mib: u64,
     /// Mount read-only.
     pub read_only: bool,
-    /// Pass `--grow` alongside `--init-dev` so `cladefs-lisafsd` runs the mounted filesystem's
-    /// online kernel grow ioctl (`XFS_IOC_FSGROWFSDATA`, `EXT4_IOC_RESIZE_FS`, or
-    /// `BTRFS_IOC_RESIZE`) to expand a newly seeded filesystem to fill the full device capacity.
+    /// Pass `--grow` alongside `--init-dev` so `lisafsd` grows the mounted XFS online
+    /// (`XFS_IOC_FSGROWFSDATA`) to fill the device, as a new XFS from the embedded seed needs.
     /// Must stay `false` for normal mounts so existing user disk images are never grown unexpectedly.
     pub grow_fs: bool,
     /// Execution backend selection (default: [`MountBackend::Auto`]).
     pub backend: MountBackend,
     /// OS-level sandbox policy for [`MountBackend::W2cProcess`] (default: [`SandboxMode::Auto`]).
     pub sandbox: SandboxMode,
-    /// Negotiate `/dev/kwshm` bulk-transfer slots with `cladefs-lisafsd` (default: `false`;
+    /// Negotiate `/dev/kwshm` bulk-transfer slots with `lisafsd` (default: `false`;
     /// unsupported on out-of-process `wasm2c` helpers and fails hard with `ENOTSUP` if enabled).
     pub enable_shm: bool,
 }
 
 impl MountConfig {
-    pub fn new(kernel_path: PathBuf, lisafsd_path: PathBuf) -> Self {
+    pub fn new(kernel_path: PathBuf) -> Self {
         Self {
             kernel_path,
-            lisafsd_path,
             memory_mib: 256,
             read_only: false,
             grow_fs: false,
@@ -231,7 +228,7 @@ impl MountedVm {
     }
 }
 
-/// Captures guest console output and wakes the host immediately when `cladefs-lisafsd` prints its
+/// Captures guest console output and wakes the host immediately when `lisafsd` prints its
 /// readiness line (`cladefs-lisafsd: ready vsock:`).
 struct ConsoleReadySignal {
     needle: String,
@@ -333,63 +330,6 @@ impl Write for ClientStream {
             Self::Unix(s) => s.flush(),
         }
     }
-}
-
-/// Validates that `bytes` looks like a 64-bit little-endian AArch64 ELF binary (`EM_AARCH64`).
-fn validate_aarch64_elf(bytes: &[u8], path: &Path) -> Result<()> {
-    ensure!(
-        bytes.len() >= 20
-            && &bytes[0..4] == b"\x7fELF"
-            && bytes[4] == 2 // ELFCLASS64
-            && bytes[5] == 1 // ELFDATA2LSB
-            && u16::from_le_bytes([bytes[18], bytes[19]]) == 183, // EM_AARCH64
-        "{} is not an aarch64 Linux ELF binary (build //crates/cladefs_lisafs_guest:cladefs-lisafsd with --config=musl-aarch64)",
-        path.display()
-    );
-    Ok(())
-}
-
-/// Plain mounts need only PID 1. Tool boots include a small, host-prepared tree.
-/// Never resolve a path from the image or unpack a package into the host filesystem here.
-fn build_pid1_initrd(path: &Path, probe: &[u8], read_only: bool) -> Result<Vec<u8>> {
-    let tree = path.metadata()?.is_dir();
-    let executable = if tree { path.join("init") } else { path.to_owned() };
-    let init = std::fs::read(&executable)
-        .with_context(|| format!("reading lisafsd {}", executable.display()))?;
-    validate_aarch64_elf(&init, &executable)?;
-    let mut cpio = CpioBuilder::new();
-    for dir in ["dev", "proc", "mnt", "mnt/cell"] {
-        cpio.add_dir(dir, 0o755)?;
-    }
-    cpio.add_file("init", 0o755, &init)?;
-    if tree {
-        let mut remaining = 16_usize << 20;
-        for dir in ["tools", "lib", "etc"] {
-            cpio.add_dir(dir, 0o755)?;
-            for entry in std::fs::read_dir(path.join(dir))? {
-                let entry = entry?;
-                ensure!(entry.file_type()?.is_file(), "expected regular guest file");
-                let name = entry
-                    .file_name()
-                    .into_string()
-                    .map_err(|_| anyhow::anyhow!("invalid guest filename"))?;
-                let mut data = Vec::new();
-                std::fs::File::open(entry.path())?
-                    .take(remaining as u64 + 1)
-                    .read_to_end(&mut data)?;
-                remaining =
-                    remaining.checked_sub(data.len()).context("guest tools exceed 16 MiB")?;
-                if dir == "tools" && name == "request" && data != b"ntfs-3g" {
-                    ensure!(
-                        !read_only && probe.iter().all(|b| *b == 0),
-                        "formatter requires a fresh writable image"
-                    );
-                }
-                cpio.add_file(&format!("{dir}/{name}"), 0o755, &data)?;
-            }
-        }
-    }
-    Ok(cpio.finish())
 }
 
 /// Batch threshold for lazily closing reclaimed guest FDs via `MID_CLOSE`.
@@ -767,7 +707,7 @@ fn resolve_mount_backend(config: &MountConfig, backing: &dyn BlockBacking) -> Re
     }
 }
 
-/// Live mounted volume bridging FSKit calls to `cladefs-lisafsd` inside an `unkernel` VM
+/// Live mounted volume bridging FSKit calls to the fused guest's `lisafsd` inside an `unkernel` VM
 /// (hardened `wasm2c` AOT subprocess, optional `libunkernel_w2c.a`, or Unix-socket proxy).
 pub struct MountedVolume {
     vm: Option<MountedVm>,
@@ -778,14 +718,19 @@ pub struct MountedVolume {
 }
 
 impl MountedVolume {
-    /// Boots an `unkernel` VM over `backing` and mounts the Linux filesystem inside it.
+    /// Boots an `unkernel` VM over `backing` and mounts its XFS inside it.
     pub fn mount_in_process(backing: Arc<dyn BlockBacking>, config: &MountConfig) -> Result<Self> {
         let read_only = config.read_only || backing.read_only();
         // Verify the backing is readable before booting the guest kernel so backing I/O or
         // sandbox errors surface directly instead of turning into opaque guest block I/O panics.
         let mut probe = [0u8; 4096];
         backing.read_at(0, &mut probe).context("probing initial 4 KiB block of backing device")?;
-        let initrd = build_pid1_initrd(&config.lisafsd_path, &probe, read_only)?;
+        // The guest's lisafsd mounts XFS alone: refuse any other filesystem here, by name, rather
+        // than as an opaque mount failure from inside the guest.
+        ensure!(
+            probe.starts_with(b"XFSB"),
+            "not an XFS filesystem (no XFS superblock at offset 0): CladeFS mounts XFS only"
+        );
 
         let vsock_port = DEFAULT_VSOCK_PORT;
         let ready_needle = format!("cladefs-lisafsd: ready vsock:{vsock_port}");
@@ -793,12 +738,8 @@ impl MountedVolume {
 
         let ro_flag = if read_only { " --read-only" } else { "" };
         let grow_flag = if config.grow_fs && !read_only { " --grow" } else { "" };
-        let owner = match backing.image_owner() {
-            Some((uid, gid)) => format!(" --image-owner {uid}:{gid}"),
-            None => String::new(),
-        };
         let cmdline = format!(
-            "console=hvc0 quiet rdinit=/init -- --init-dev /dev/wda{grow_flag} --root /mnt/cell --vsock {vsock_port}{ro_flag}{owner}"
+            "console=hvc0 quiet kw.smp=boot -- lisafsd --init-dev /dev/wda{grow_flag} --root /mnt/cell --vsock {vsock_port}{ro_flag}"
         );
 
         let selected = resolve_mount_backend(config, backing.as_ref())?;
@@ -813,7 +754,6 @@ impl MountedVolume {
                 let disk = W2cDiskSpec::dup_from(raw_fd, read_only)
                     .context("duplicating disk image FD for wasm2c helper")?;
                 let mut w2c_cfg = W2cProcessConfig::new(config.kernel_path.clone());
-                w2c_cfg.initrd = Some(initrd);
                 w2c_cfg.cmdline = Some(cmdline);
                 w2c_cfg.memory_mib = config.memory_mib.max(64);
                 w2c_cfg.sandbox = config.sandbox;
@@ -826,7 +766,6 @@ impl MountedVolume {
             MountBackend::W2cLib => {
                 let disk = BackingBlockDisk { backing, read_only };
                 let mut w2c_cfg = W2cLibConfig::new();
-                w2c_cfg.initrd = Some(initrd);
                 w2c_cfg.cmdline = Some(cmdline);
                 w2c_cfg.memory_mib = config.memory_mib.max(64);
                 w2c_cfg.console_sink = Some(console.into_sink());

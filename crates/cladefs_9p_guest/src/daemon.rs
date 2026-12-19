@@ -2,21 +2,16 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! `cladefs-9pd`: in-guest 9P2000.L server binary for `cladefsd`'s `Serve9p` exports (board 16073).
+//! `cladefs-guest 9pd`: the in-guest 9P2000.L server for `cladefsd`'s `Serve9p` exports (board
+//! 16073), a subcommand of the fused guest program.
 //!
 //! Usage:
-//!   `cladefs-9pd --root DIR [--init-xfs DEV] (--vsock PORT | --unix PATH | --tcp ADDR) [--shutdown-vsock PORT] [--read-only]`
+//!   `cladefs-guest 9pd --root DIR [--init-xfs DEV] (--vsock PORT | --unix PATH | --tcp ADDR) [--shutdown-vsock PORT] [--read-only]`
 
-#[cfg(not(target_os = "linux"))]
-fn main() {
-    eprintln!("cladefs-9pd is supported on Linux only");
-    std::process::exit(1);
-}
-
-#[cfg(target_os = "linux")]
-fn main() {
-    use cladefs_9p_guest::server::{Config, ExportRoot, bind_vsock, serve_listener};
-    use cladefs_9p_guest::{DEFAULT_SHUTDOWN_VSOCK_PORT, DEFAULT_VSOCK_PORT};
+/// The daemon, given its arguments (those after `cladefs-guest 9pd`).
+pub fn run(args: impl IntoIterator<Item = String>) {
+    use crate::server::{Config, ExportRoot, bind_vsock, serve_listener};
+    use crate::{DEFAULT_SHUTDOWN_VSOCK_PORT, DEFAULT_VSOCK_PORT};
     use std::io::Write as _;
     use std::net::TcpListener;
     use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
@@ -37,7 +32,7 @@ fn main() {
     let mut shutdown_vsock: Option<u32> = None;
     let mut read_only = false;
 
-    let mut args = std::env::args().skip(1);
+    let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--root" => {
@@ -80,7 +75,7 @@ fn main() {
             }
             "-h" | "--help" => {
                 eprintln!(
-                    "usage: cladefs-9pd --root DIR [--init-xfs DEV] [--vsock PORT | --unix PATH | --tcp ADDR] [--shutdown-vsock PORT] [--read-only]"
+                    "usage: cladefs-guest 9pd --root DIR [--init-xfs DEV] [--vsock PORT | --unix PATH | --tcp ADDR] [--shutdown-vsock PORT] [--read-only]"
                 );
                 std::process::exit(0);
             }
@@ -241,7 +236,6 @@ fn main() {
     }
 }
 
-#[cfg(target_os = "linux")]
 fn mount_init_xfs(
     dev: &std::path::Path,
     target: &std::path::Path,
@@ -322,7 +316,6 @@ fn mount_init_xfs(
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 fn unmount_init_xfs(target: &std::path::Path) -> Result<(), i32> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt as _;
@@ -350,16 +343,14 @@ fn unmount_init_xfs(target: &std::path::Path) -> Result<(), i32> {
     Err(last_err)
 }
 
-#[cfg(target_os = "linux")]
 fn usage(msg: &str) -> ! {
     eprintln!("cladefs-9pd: {msg}");
     eprintln!(
-        "usage: cladefs-9pd --root DIR [--init-xfs DEV] [--vsock PORT | --unix PATH | --tcp ADDR] [--shutdown-vsock PORT] [--read-only]"
+        "usage: cladefs-guest 9pd --root DIR [--init-xfs DEV] [--vsock PORT | --unix PATH | --tcp ADDR] [--shutdown-vsock PORT] [--read-only]"
     );
     std::process::exit(2);
 }
 
-#[cfg(target_os = "linux")]
 fn install_signal_handlers(stop: std::sync::Arc<std::sync::atomic::AtomicBool>) {
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicBool, Ordering};

@@ -2,22 +2,16 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! `cladefs-nfsd`: in-guest Linux `knfsd` NFSv4 controller binary for `cladefsd`'s `ServeNfs`
-//! exports (board 16074).
+//! `cladefs-guest nfsd`: the in-guest Linux `knfsd` NFSv4 controller for `cladefsd`'s `ServeNfs`
+//! exports (board 16074), a subcommand of the fused guest program.
 //!
 //! Usage:
-//!   `cladefs-nfsd --root DIR [--init-xfs DEV] [--port PORT] [--vsock PORT] [--shutdown-vsock PORT] [--threads N] [--read-only]`
+//!   `cladefs-guest nfsd --root DIR [--init-xfs DEV] [--port PORT] [--vsock PORT] [--shutdown-vsock PORT] [--threads N] [--read-only]`
 
-#[cfg(not(target_os = "linux"))]
-fn main() {
-    eprintln!("cladefs-nfsd is supported on Linux only");
-    std::process::exit(1);
-}
-
-#[cfg(target_os = "linux")]
-fn main() {
-    use cladefs_nfs_guest::knfsd::{Config, run};
-    use cladefs_nfs_guest::{
+/// The daemon, given its arguments (those after `cladefs-guest nfsd`).
+pub fn run(args: impl IntoIterator<Item = String>) {
+    use crate::knfsd::{Config, run};
+    use crate::{
         DEFAULT_NFS_PORT, DEFAULT_NFS_THREADS, DEFAULT_SHUTDOWN_VSOCK_PORT, DEFAULT_VSOCK_PORT,
     };
     use std::io::Write as _;
@@ -35,7 +29,7 @@ fn main() {
     let mut threads: u16 = DEFAULT_NFS_THREADS;
     let mut read_only = false;
 
-    let mut args = std::env::args().skip(1);
+    let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--root" => {
@@ -83,7 +77,7 @@ fn main() {
             }
             "-h" | "--help" => {
                 eprintln!(
-                    "usage: cladefs-nfsd --root DIR [--init-xfs DEV] [--port PORT] [--vsock PORT] [--shutdown-vsock PORT] [--threads N] [--read-only]"
+                    "usage: cladefs-guest nfsd --root DIR [--init-xfs DEV] [--port PORT] [--vsock PORT] [--shutdown-vsock PORT] [--threads N] [--read-only]"
                 );
                 std::process::exit(0);
             }
@@ -280,7 +274,6 @@ fn main() {
     }
 }
 
-#[cfg(target_os = "linux")]
 fn bind_vsock(port: u32) -> std::io::Result<std::os::fd::OwnedFd> {
     use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 
@@ -309,7 +302,6 @@ fn bind_vsock(port: u32) -> std::io::Result<std::os::fd::OwnedFd> {
     Ok(owned)
 }
 
-#[cfg(target_os = "linux")]
 fn bring_up_loopback() -> std::io::Result<()> {
     use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 
@@ -364,7 +356,6 @@ fn bring_up_loopback() -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 fn mount_init_xfs_and_loopback(
     dev: &std::path::Path,
     target: &std::path::Path,
@@ -431,7 +422,6 @@ fn mount_init_xfs_and_loopback(
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 fn unmount_init_xfs(target: &std::path::Path) -> Result<(), i32> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt as _;
@@ -457,16 +447,14 @@ fn unmount_init_xfs(target: &std::path::Path) -> Result<(), i32> {
     Err(last_err)
 }
 
-#[cfg(target_os = "linux")]
 fn usage(msg: &str) -> ! {
     eprintln!("cladefs-nfsd: {msg}");
     eprintln!(
-        "usage: cladefs-nfsd --root DIR [--init-xfs DEV] [--port PORT] [--vsock PORT] [--shutdown-vsock PORT] [--threads N] [--read-only]"
+        "usage: cladefs-guest nfsd --root DIR [--init-xfs DEV] [--port PORT] [--vsock PORT] [--shutdown-vsock PORT] [--threads N] [--read-only]"
     );
     std::process::exit(2);
 }
 
-#[cfg(target_os = "linux")]
 fn install_signal_handlers(stop: std::sync::Arc<std::sync::atomic::AtomicBool>) {
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicBool, Ordering};

@@ -146,18 +146,8 @@ fn read_after_drop() {
     let runtime =
         UnkernelRuntimeConfig { kernel: artifact("CLADEFS_EXPORT_KERNEL"), ..Default::default() };
     daemon.exports.configure(
-        Serve9pConfig {
-            enabled: true,
-            guest_9pd_bin: artifact("CLADEFS_9PD_BIN"),
-            runtime: runtime.clone(),
-            ..Default::default()
-        },
-        ServeNfsConfig {
-            enabled: true,
-            guest_nfsd_bin: artifact("CLADEFS_NFSD_BIN"),
-            runtime,
-            ..Default::default()
-        },
+        Serve9pConfig { enabled: true, runtime: runtime.clone(), ..Default::default() },
+        ServeNfsConfig { enabled: true, runtime, ..Default::default() },
     );
     let nine = (cell, version, Protocol::NineP);
     let nfs = (cell, version, Protocol::Nfs4);

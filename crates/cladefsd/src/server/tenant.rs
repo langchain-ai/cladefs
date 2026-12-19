@@ -432,6 +432,12 @@ impl Tenant {
         self.policy.pinned_version.as_ref()
     }
 
+    /// Whether this view names its cells alone ([`Self::check_allowed_cell`]): a VM socket's for a
+    /// cell or a version.
+    pub(super) fn is_cell_scoped(&self) -> bool {
+        self.policy.allowed_cells.is_some()
+    }
+
     /// Checks whether `cell` is authorized on a cell-scoped tenant view, returning `Some(read_only)`
     /// if this view is cell-scoped and authorizes `cell`, `Err(EACCES)` if cell-scoped and `cell`
     /// is not listed, or `Ok(None)` if this view is not cell-scoped.

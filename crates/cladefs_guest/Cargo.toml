@@ -1,0 +1,24 @@
+# Copyright 2026 The cladefs Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+[package]
+name = "cladefs_guest"
+description = "The program fused into the unkernel kernel: every in-guest server, by its first argument"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "cladefs-guest"
+path = "src/main.rs"
+
+[dependencies]
+cladefs_9p_guest.workspace = true
+cladefs_lisafs_guest.workspace = true
+cladefs_nfs_guest.workspace = true
+libc.workspace = true
+
+[lints]
+workspace = true

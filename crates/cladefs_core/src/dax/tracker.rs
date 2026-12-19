@@ -173,6 +173,10 @@ pub trait PageStateTable: Send + Sync {
     /// Stores `state` (`0`, `1`, or `2`) into the slot covering `disk_off` if in range.
     fn store(&self, disk_off: u64, state: u8);
 
+    /// Atomically transitions the slot covering `disk_off` from `current` to `new`, returning
+    /// `Ok(current)` on success, `Err(observed)` on mismatch, or `Err(u8::MAX)` if out of range.
+    fn compare_exchange(&self, disk_off: u64, current: u8, new: u8) -> Result<u8, u8>;
+
     /// Sweeps every non-zero slot to `0` fail-closed without writing to already-zero slots (so
     /// sparse multi-GiB tables keep zero RSS on untouched zero pages).
     fn clear_all_nonzero(&self);
@@ -451,6 +455,49 @@ impl<P: PageOps, S: PageStateTable> DaxWindowTracker<P, S> {
         for i in 0..sub_pages {
             self.state_table.store(disk_hp + i * self.guest_ps, state);
         }
+    }
+
+    /// Atomically transitions every clean (`1`) guest sub-page of `hp_idx` to cold (`0`). If any
+    /// sub-page is dirty (`2`, e.g. from a concurrent guest `CAS(1 -> 2)`), rolls back any
+    /// sub-pages already flipped `1 -> 0` and returns `false` so a dirty write is never clobbered.
+    fn try_mark_host_page_cold(&self, hp_idx: u64) -> bool {
+        let disk_hp = hp_idx.saturating_mul(self.host_ps);
+        let sub_pages = self.host_ps / self.guest_ps;
+        let mut flipped_mask: u64 = 0;
+        let mut flipped_extra: Vec<u64> = Vec::new();
+        for i in 0..sub_pages {
+            let off = disk_hp + i * self.guest_ps;
+            match self.state_table.compare_exchange(off, 1, 0) {
+                Ok(_) => {
+                    if i < 64 {
+                        flipped_mask |= 1u64 << i;
+                    } else {
+                        flipped_extra.push(off);
+                    }
+                }
+                Err(0) => {}
+                // Any other state (2 = dirty) means a concurrent writer dirtied the sub-page;
+                // roll back earlier 1 -> 0 flips and abort reclaim of this host page.
+                Err(_cur) => {
+                    for j in 0..i.min(64) {
+                        if (flipped_mask & (1u64 << j)) != 0 {
+                            // If CAS 0 -> 1 fails, a concurrent writer already moved it to dirty (2).
+                            let _ = self.state_table.compare_exchange(
+                                disk_hp + j * self.guest_ps,
+                                0,
+                                1,
+                            );
+                        }
+                    }
+                    for back_off in flipped_extra {
+                        // If CAS 0 -> 1 fails, a concurrent writer already moved it to dirty (2).
+                        let _ = self.state_table.compare_exchange(back_off, 0, 1);
+                    }
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     fn sync_private_count(&self, st: &TrackerState) {
@@ -983,9 +1030,10 @@ impl<P: PageOps, S: PageStateTable> DaxWindowTracker<P, S> {
         }
         let hp = hp_idx * self.host_ps;
 
-        // Check whether the host page is mapped before running `quiesce()`.
+        // Mark the discarded sub-pages cold (`0`) before `quiesce()` so no concurrent vCPU can
+        // race `zero_subpage()` after `quiesce()` drains in-flight accesses.
         {
-            let st = self.stage_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.stage_lock.lock().unwrap_or_else(|e| e.into_inner());
             let alive = self.read_guard.read().unwrap_or_else(|e| e.into_inner());
             if !st.is_live_for_ops() || !*alive {
                 return Err(revoked_err());
@@ -993,6 +1041,12 @@ impl<P: PageOps, S: PageStateTable> DaxWindowTracker<P, S> {
             if !self.is_host_page_mapped(hp) {
                 return Ok(false);
             }
+            for off in (edge_start..edge_end).step_by(self.guest_ps as usize) {
+                if self.state_table.load(off).is_some_and(|v| v != 0) {
+                    self.state_table.store(off, 0);
+                }
+            }
+            st.fence.bump();
         }
 
         quiesce();
@@ -1005,7 +1059,13 @@ impl<P: PageOps, S: PageStateTable> DaxWindowTracker<P, S> {
         if !st.is_live_for_ops() || !*alive {
             return Err(revoked_err());
         }
-        if !self.is_host_page_mapped(hp) {
+        let sub_pages = self.host_ps / self.guest_ps;
+        let sibling_mapped = (0..sub_pages).any(|i| {
+            let off = hp + i * self.guest_ps;
+            (off < edge_start || off >= edge_end)
+                && self.state_table.load(off).is_some_and(|v| v != 0)
+        });
+        if !st.is_page_backed(hp_idx) && !sibling_mapped {
             return Ok(false);
         }
         self.page_ops.zero_subpage(edge_start, edge_end)?;
@@ -1061,6 +1121,7 @@ impl<P: PageOps, S: PageStateTable> DaxWindowTracker<P, S> {
                 if st.pinned_hps.contains_key(&hp_idx)
                     || st.reclaiming_hps.contains(&hp_idx)
                     || self.is_host_page_dirty(hp_idx, &is_pending_dirty)
+                    || !self.try_mark_host_page_cold(hp_idx)
                 {
                     st.private_order.push_back((hp_idx, seq));
                     continue;
@@ -1074,9 +1135,6 @@ impl<P: PageOps, S: PageStateTable> DaxWindowTracker<P, S> {
             }
             st.compact_private_order_if_needed();
             if !evict_entries.is_empty() {
-                for &(hp_idx, _) in &evict_entries {
-                    self.mark_host_page_state(hp_idx * self.host_ps, 0);
-                }
                 st.fence.bump();
             }
         }
@@ -1172,7 +1230,6 @@ impl<P: PageOps, S: PageStateTable> DaxWindowTracker<P, S> {
         for &hp_idx in &final_evict_hps {
             st.remove_private(hp_idx);
             st.mapped_hps.remove(&hp_idx);
-            self.mark_host_page_state(hp_idx * self.host_ps, 0);
         }
         for (start, len) in coalesced_hp_ranges(&final_evict_hps, self.host_ps, self.window_len) {
             self.page_ops.map_prot_none(start, len)?;
@@ -1550,6 +1607,14 @@ pub mod software_pt {
             }
         }
 
+        fn compare_exchange(&self, disk_off: u64, current: u8, new: u8) -> Result<u8, u8> {
+            let idx = (disk_off / self.guest_ps) as usize;
+            let Some(slot) = self.slots.get(idx) else {
+                return Err(u8::MAX);
+            };
+            slot.compare_exchange(current, new, Ordering::AcqRel, Ordering::Acquire)
+        }
+
         fn clear_all_nonzero(&self) {
             for slot in self.slots.iter() {
                 if slot.load(Ordering::Acquire) != 0 {
@@ -1722,5 +1787,37 @@ mod tests {
         let mut s1 = vec![0xffu8; guest_ps as usize];
         assert!(tracker.try_read_mapped_slice(guest_ps, &mut s1).unwrap());
         assert!(s1.iter().all(|&b| b == 0), "subpage 1 was not zeroed after Private::End");
+    }
+
+    /// Regression test: `reclaim_private_pages` transitions clean sub-pages `1 -> 0` with an
+    /// atomic CAS rather than an unconditional `store(0)`, so a concurrent guest `CAS(1 -> 2)` on
+    /// any sub-page aborts eviction and rolls back sibling sub-pages to `1` without losing data.
+    #[test]
+    fn reclaim_atomic_cas_rolls_back_when_subpage_dirtied() {
+        let host_ps = 8192u64;
+        let guest_ps = 4096u64;
+        let disk_size = host_ps;
+        let pt = SoftwarePageTable::new(1, host_ps);
+        let table = AtomicStateTable::new(disk_size, guest_ps);
+        let tracker =
+            DaxWindowTracker::new(pt.clone(), table.clone(), disk_size, disk_size, host_ps, false)
+                .unwrap();
+
+        tracker.install_anon_zero(0, host_ps).unwrap();
+        assert_eq!(table.load(0), Some(1));
+        assert_eq!(table.load(guest_ps), Some(1));
+
+        // Subpage 1 is concurrently dirtied (`2`): `try_mark_host_page_cold` must fail and roll
+        // subpage 0 back to `1` rather than leaving it `0` or clobbering subpage 1.
+        table.store(guest_ps, 2);
+        assert!(!tracker.try_mark_host_page_cold(0));
+        assert_eq!(table.load(0), Some(1));
+        assert_eq!(table.load(guest_ps), Some(2));
+        assert_eq!(
+            tracker.reclaim_private_pages(0, |_| false, |_, _| Ok(()), || {}).unwrap(),
+            0
+        );
+        assert_eq!(table.load(0), Some(1));
+        assert_eq!(table.load(guest_ps), Some(2));
     }
 }

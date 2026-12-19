@@ -386,6 +386,13 @@ impl PageStateTable for DirtyStateTable {
         }
     }
 
+    fn compare_exchange(&self, disk_off: u64, current: u8, new: u8) -> Result<u8, u8> {
+        let Some(pfn) = self.0.pfn(disk_off) else {
+            return Err(u8::MAX);
+        };
+        self.0.state_table[pfn].compare_exchange(current, new, Ordering::AcqRel, Ordering::Acquire)
+    }
+
     fn clear_all_nonzero(&self) {
         // Store `0` only on non-zero slots so untouched zero-page regions of a 512 GiB cell stay
         // on Linux's shared zero page with 0 RSS (board 17016).

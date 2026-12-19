@@ -34,9 +34,8 @@ enum {
 };
 
 typedef struct CladefsMountConfig {
-    const char *kernel_path;
-    const char *lisafsd_path; // PID 1 executable or private guest tree (init, tools, lib, etc)
-    uint64_t memory_mib;         // 0 => default (256 MiB)
+    const char *kernel_path; // the fused guest `unkernel-fs-hardened`, whose kernel runs `lisafsd`
+    uint64_t memory_mib;     // 0 => default (256 MiB)
     bool read_only;
 } CladefsMountConfig;
 
@@ -111,14 +110,24 @@ typedef struct CladefsByteBuf {
     size_t cap;
 } CladefsByteBuf;
 
-// Mount a file path or `file://` / `cladefs://` URL in-process using V8 unkernel.
+// Mount the XFS on a file path or `file://` / `cladefs://` URL in the fused guest. A device
+// holding no XFS is refused by name.
 CladefsVolume *cladefs_fskit_mount_target(
     const char *target,
     const CladefsMountConfig *config,
     char *err_buf,
     size_t err_cap);
 
-// Mount a callback-backed block device (FSBlockDeviceResource) in-process using V8 unkernel.
+// Make a new XFS filling the existing image file `image_path` (its size, 300 MiB to 64 GiB and
+// 4 KiB aligned, is the XFS's): the embedded XFS seed, grown in the fused guest `kernel_path`.
+// Returns 0 once the XFS is unmounted and flushed, or a host POSIX errno (message in `err_buf`).
+int32_t cladefs_fskit_make_xfs(
+    const char *image_path,
+    const char *kernel_path,
+    char *err_buf,
+    size_t err_cap);
+
+// Mount the XFS on a callback-backed block device (FSBlockDeviceResource) in the fused guest.
 CladefsVolume *cladefs_fskit_mount_block(
     const CladefsBlockCallbacks *callbacks,
     const CladefsMountConfig *config,
@@ -330,29 +339,15 @@ int32_t cladefs_daemon_status(
     char *bucket_buf,
     size_t bucket_cap);
 
-// Create and format a new persistent XFS `Kind::Disk` cell on the running daemon.
-// `tenant == 0` selects the default macOS FSKit tenant; `capacity_bytes` must be >= 300 MiB and
-// 4 KiB aligned. Writes the formatted cell ID (`<tenant>/<cell>`) into `cell_id_buf`.
+// Create a new persistent `Kind::Disk` cell on the running daemon holding a new XFS (the embedded
+// seed, grown in the fused guest `kernel_path`). `tenant == 0` selects the default macOS FSKit
+// tenant; `capacity_bytes` must be 300 MiB to 64 GiB and 4 KiB aligned. Writes the cell ID
+// (`<tenant>/<cell>`) into `cell_id_buf`.
 int32_t cladefs_daemon_create_xfs_cell(
     const CladefsDaemon *daemon,
     uint64_t tenant,
     uint64_t capacity_bytes,
     const char *kernel_path,
-    const char *lisafsd_path,
-    char *cell_id_buf,
-    size_t cell_id_cap,
-    char *err_buf,
-    size_t err_cap);
-
-// Create and format a new persistent ext4 `Kind::Disk` cell on the running daemon.
-// `tenant == 0` selects the default macOS FSKit tenant; `capacity_bytes` must be >= 32 MiB and
-// 4 KiB aligned. Writes the formatted cell ID (`<tenant>/<cell>`) into `cell_id_buf`.
-int32_t cladefs_daemon_create_ext4_cell(
-    const CladefsDaemon *daemon,
-    uint64_t tenant,
-    uint64_t capacity_bytes,
-    const char *kernel_path,
-    const char *lisafsd_path,
     char *cell_id_buf,
     size_t cell_id_cap,
     char *err_buf,

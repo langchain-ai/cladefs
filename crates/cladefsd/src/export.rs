@@ -11,8 +11,8 @@
 //! Each export spawns the standalone GPL-2.0 `cladefs-unkernel-dax` AOT `wasm2c` subprocess
 //! (`unkernel_host::W2cProcessVm::boot_dax`) over a per-export scoped VM Unix socket (`SCM_RIGHTS`
 //! read-only tenant slab arenas `mmap(MAP_FIXED | MAP_PRIVATE)` into `wasm2c`'s `memory64` DAX
-//! window) with a minimal single-binary PID-1 initrd (`cladefs-9pd --init-xfs` or
-//! `cladefs-nfsd --init-xfs`) — zero V8, zero Node.js, zero BusyBox, and zero GPL-2.0 linkage
+//! window), whose kernel runs the guest program fused into it (`cladefs-guest 9pd --init-xfs` or
+//! `cladefs-guest nfsd --init-xfs`) — zero V8, zero Node.js, zero BusyBox, and zero GPL-2.0 linkage
 //! into `cladefsd`.
 //!
 //! The helper runs sandboxed (board 17372; `unkernel_host::w2c`): no inherited environment,
@@ -700,7 +700,7 @@ mod real {
     use std::sync::Condvar;
     use std::sync::atomic::{AtomicBool, AtomicI32};
     use std::time::{Duration, Instant};
-    use unkernel_host::{CpioBuilder, VsockStream, W2cDaxProcessConfig, W2cProcessVm};
+    use unkernel_host::{VsockStream, W2cDaxProcessConfig, W2cProcessVm};
 
     const READY_TIMEOUT: Duration = Duration::from_secs(30);
     const GUEST_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -821,20 +821,10 @@ mod real {
         }
 
         fn start(&self, _daemon: &Arc<Daemon>, spec: Spec) -> Result<Box<dyn Export>, Errno> {
-            let (section, runtime, guest_bin_path, nfs_threads) = match spec.key.2 {
-                Protocol::NineP => {
-                    let bin = self.serve_9p.guest_9pd_bin.clone().ok_or_else(|| {
-                        log::error!("cladefsd: serve_9p.guest_9pd_bin is required");
-                        Errno::ENOTSUP
-                    })?;
-                    ("serve_9p", &self.serve_9p.runtime, bin, None)
-                }
+            let (section, runtime, nfs_threads) = match spec.key.2 {
+                Protocol::NineP => ("serve_9p", &self.serve_9p.runtime, None),
                 Protocol::Nfs4 => {
-                    let bin = self.serve_nfs.guest_nfsd_bin.clone().ok_or_else(|| {
-                        log::error!("cladefsd: serve_nfs.guest_nfsd_bin is required");
-                        Errno::ENOTSUP
-                    })?;
-                    ("serve_nfs", &self.serve_nfs.runtime, bin, Some(self.serve_nfs.threads()))
+                    ("serve_nfs", &self.serve_nfs.runtime, Some(self.serve_nfs.threads()))
                 }
             };
 
@@ -862,32 +852,19 @@ mod real {
             })?;
             listener.set_nonblocking(true).map_err(|err| errno_of(&err))?;
 
-            // Real host guest binary read, outside the simulation.
-            let guest_bin_bytes = std::fs::read(&guest_bin_path).map_err(|err| {
-                log::error!(
-                    "cladefsd: reading {section} guest binary {}: {err}",
-                    guest_bin_path.display()
-                );
-                errno_of(&err)
-            })?;
-            let initrd = build_export_initrd(&guest_bin_bytes).map_err(|err| {
-                log::error!("cladefsd: building {section} initrd: {err:#}");
-                Errno::EIO
-            })?;
-
             let guest_port = spec.key.2.default_guest_port();
             let shutdown_port = spec.key.2.shutdown_vsock_port();
             let ro_flag = if spec.read_only { " --read-only" } else { "" };
             let (cmdline, ready_needle) = match spec.key.2 {
                 Protocol::NineP => (
                     format!(
-                        "console=hvc0 rdinit=/init -- --init-xfs /dev/kwdax0 --root /mnt/cell --vsock {guest_port} --shutdown-vsock {shutdown_port}{ro_flag}"
+                        "console=hvc0 kw.smp=boot -- 9pd --init-xfs /dev/kwdax0 --root /mnt/cell --vsock {guest_port} --shutdown-vsock {shutdown_port}{ro_flag}"
                     ),
                     format!("cladefs-9pd: ready vsock:{guest_port}"),
                 ),
                 Protocol::Nfs4 => (
                     format!(
-                        "console=hvc0 rdinit=/init -- --init-xfs /dev/kwdax0 --root /mnt/cell --port {guest_port} --vsock {guest_port} --shutdown-vsock {shutdown_port} --threads {}{ro_flag}",
+                        "console=hvc0 kw.smp=boot -- nfsd --init-xfs /dev/kwdax0 --root /mnt/cell --port {guest_port} --vsock {guest_port} --shutdown-vsock {shutdown_port} --threads {}{ro_flag}",
                         nfs_threads.unwrap_or(ServeNfsConfig::DEFAULT_THREADS),
                     ),
                     format!("cladefs-nfsd: ready tcp:127.0.0.1:{guest_port}"),
@@ -899,9 +876,9 @@ mod real {
                 W2cDaxProcessConfig::for_vm_socket(helper_path, vm_socket, spec.key.0.to_string());
             proc_cfg.read_only = spec.read_only;
             proc_cfg.read_only_cell = spec.key.1 != 0;
-            proc_cfg.initrd = Some(initrd);
             proc_cfg.cmdline = Some(cmdline);
             proc_cfg.memory_mib = u64::from(runtime.memory_mib.unwrap_or(256));
+            proc_cfg.cpus = runtime.cpus.unwrap_or(2).clamp(1, 32);
             let ready_sink = Arc::clone(&ready);
             proc_cfg.console_sink = Some(Arc::new(move |chunk| ready_sink.push(chunk)));
             let helper_log = Mutex::new(HelperLog::new(Instant::now()));
@@ -1120,17 +1097,6 @@ mod real {
             assert!(!liveness.hung(at(t + 4 * interval), || panic!("probed while one is out")));
             assert!(liveness.hung(at(t + 2 * interval + grace), || panic!("probed twice")));
         }
-    }
-
-    fn build_export_initrd(guest_bin: &[u8]) -> anyhow::Result<Vec<u8>> {
-        let mut cpio = CpioBuilder::with_capacity(guest_bin.len() + 1024);
-        cpio.add_dir("dev", 0o755)?;
-        cpio.add_dir("proc", 0o555)?;
-        cpio.add_dir("sys", 0o555)?;
-        cpio.add_dir("mnt", 0o755)?;
-        cpio.add_dir("mnt/cell", 0o755)?;
-        cpio.add_file("init", 0o755, guest_bin)?;
-        Ok(cpio.finish())
     }
 
     struct ConsoleReadyState {

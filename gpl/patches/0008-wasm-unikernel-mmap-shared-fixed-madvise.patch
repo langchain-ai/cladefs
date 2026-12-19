@@ -1,0 +1,386 @@
+# SPDX-License-Identifier: GPL-2.0
+# Copyright 2026 The cladefs Authors.
+From: cladefs Authors <cladefs@semistrict.com>
+Subject: [PATCH] wasm: unikernel: fix MAP_SHARED writeback, MAP_FIXED file mmap, partial munmap, and MADV_DONTNEED
+
+Found by the native-vs-fused differential ABI test (//gpl:fused_diff_test) and the reflink stress
+2 MiB PMD-aligned mapping test:
+
+1. Writable MAP_SHARED file mappings that do not map a single contiguous DAX extent (tmpfs,
+   non-DAX XFS, multi-extent DAX) fell back to an anonymous buffer and silently dropped all writes
+   on msync() and munmap(). Track their backing struct file and write modified ranges back
+   (clamped to i_size) on msync() and munmap() outside uk_alloc_lock.
+2. mmap(..., MAP_FIXED, fd, off) ignored fd and off completely, leaving zeroed anonymous memory
+   behind (causing reflink stress case 1b's 2 MiB PMD-aligned mapping to read zeros). Populate
+   the target address from fd and track writable MAP_SHARED MAP_FIXED mappings for writeback.
+3. uk_sys_munmap() matched only rec->addr == addr and ignored len, freeing an entire reservation
+   early on prefix unmaps and missing MAP_FIXED records overlaid on uk_priv memory. Track
+   live_bytes per uk_alloc record and check uk_alloc_list before uk_priv_free().
+4. madvise(MADV_DONTNEED) returned 0 without zeroing anonymous pages, breaking callers that rely
+   on Linux's zero-on-DONTNEED guarantee. Implement uk_sys_madvise().
+
+---
+ arch/wasm/kernel/unikernel.c | 202 ++++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 189 insertions(+), 13 deletions(-)
+
+--- a/arch/wasm/kernel/unikernel.c
++++ b/arch/wasm/kernel/unikernel.c
+@@ -209,7 +209,12 @@
+ 	struct list_head list;
+ 	void *addr;
+ 	size_t size;
++	size_t live_bytes;
+ 	bool exact_pages;
++	bool owned_pages;
++	struct file *shared_file;
++	loff_t shared_off;
++	size_t shared_len;
+ };
+ 
+ static DEFINE_MUTEX(uk_alloc_lock);
+@@ -314,12 +319,40 @@
+ }
+ #endif
+ 
++static void uk_alloc_flush_range(struct file *f, const void *base, loff_t file_off,
++				 size_t map_len, size_t off_in_map, size_t len, bool do_sync)
++{
++	loff_t isize, pos;
++	size_t end_in_map, write_len;
++
++	if (!f || !base || !len || off_in_map >= map_len)
++		return;
++	end_in_map = off_in_map + len;
++	if (end_in_map > map_len)
++		end_in_map = map_len;
++	pos = file_off + (loff_t)off_in_map;
++	isize = i_size_read(file_inode(f));
++	if (pos >= isize)
++		return;
++	write_len = end_in_map - off_in_map;
++	if ((loff_t)write_len > isize - pos)
++		write_len = (size_t)(isize - pos);
++	if (write_len > 0)
++		kernel_write(f, (const char *)base + off_in_map, write_len, &pos);
++	if (do_sync)
++		vfs_fsync(f, 0);
++}
++
+ static long uk_sys_mmap(unsigned long addr, unsigned long len,
+ 			unsigned long prot, unsigned long flags,
+ 			unsigned long fd, unsigned long off)
+ {
+ 	struct uk_alloc *rec;
++	struct file *shared_file = NULL;
++	size_t orig_len = len;
+ 	bool exact = false;
++	bool writable_shared = !(flags & MAP_ANONYMOUS) && (long)fd >= 0 &&
++			       (flags & MAP_SHARED) && (prot & PROT_WRITE);
+ 	void *ptr;
+ 
+ 	if (!len)
+@@ -329,8 +362,37 @@
+ 	if ((flags & MAP_FIXED) && addr) {
+ 		if (addr < memory_start || addr > memory_end || len > memory_end - addr)
+ 			return -ENOMEM;
+-		if (flags & MAP_ANONYMOUS)
++		if (flags & MAP_ANONYMOUS) {
++			memset((void *)addr, 0, len);
++			return (long)addr;
++		}
++		if ((long)fd >= 0) {
++			struct file *f = fget(fd);
++			loff_t pos = off;
++			if (!f)
++				return -EBADF;
+ 			memset((void *)addr, 0, len);
++			kernel_read(f, (void *)addr, len, &pos);
++			if (writable_shared) {
++				rec = kzalloc(sizeof(*rec), GFP_KERNEL);
++				if (!rec) {
++					fput(f);
++					return -ENOMEM;
++				}
++				rec->addr = (void *)addr;
++				rec->size = len;
++				rec->live_bytes = len;
++				rec->owned_pages = false;
++				rec->shared_file = f;
++				rec->shared_off = off;
++				rec->shared_len = orig_len;
++				mutex_lock(&uk_alloc_lock);
++				list_add(&rec->list, &uk_alloc_list);
++				mutex_unlock(&uk_alloc_lock);
++			} else {
++				fput(f);
++			}
++		}
+ 		return (long)addr;
+ 	}
+ 
+@@ -383,17 +445,27 @@
+ 			return -EBADF;
+ 		}
+ 		kernel_read(f, ptr, len, &pos);
+-		fput(f);
++		if (writable_shared)
++			shared_file = f;
++		else
++			fput(f);
+ 	}
+ 
+-	rec = kmalloc(sizeof(*rec), GFP_KERNEL);
++	rec = kzalloc(sizeof(*rec), GFP_KERNEL);
+ 	if (!rec) {
++		if (shared_file)
++			fput(shared_file);
+ 		uk_free_pages_raw(ptr, len, exact);
+ 		return -ENOMEM;
+ 	}
+ 	rec->addr = ptr;
+ 	rec->size = len;
++	rec->live_bytes = len;
+ 	rec->exact_pages = exact;
++	rec->owned_pages = true;
++	rec->shared_file = shared_file;
++	rec->shared_off = off;
++	rec->shared_len = orig_len;
+ 
+ 	mutex_lock(&uk_alloc_lock);
+ 	list_add(&rec->list, &uk_alloc_list);
+@@ -405,9 +477,21 @@
+ static long uk_sys_munmap(unsigned long addr, unsigned long len)
+ {
+ 	struct uk_alloc *rec, *tmp;
+-	void *free_addr = NULL;
+-	size_t free_size = 0;
+-	bool free_exact = false;
++	unsigned long ulen, uend;
++	bool freed_owned = false;
++	struct {
++		struct file *file;
++		void *base;
++		loff_t file_off;
++		size_t map_len;
++		size_t off_in_map;
++		size_t flush_len;
++		bool put_rec_file;
++		void *free_addr;
++		size_t free_size;
++		bool free_exact;
++	} work[16];
++	int nwork = 0, i;
+ 
+ 	if (!addr)
+ 		return 0;
+@@ -415,29 +499,178 @@
+ 	if (addr >= memory_end)
+ 		return 0;
+ #endif
+-	if (uk_priv_owns(addr)) {
+-		uk_priv_free(addr, len);
+-		return 0;
+-	}
++	ulen = len ? PAGE_ALIGN(len) : 0;
++	uend = ulen ? addr + ulen : addr;
+ 
+ 	mutex_lock(&uk_alloc_lock);
+ 	list_for_each_entry_safe(rec, tmp, &uk_alloc_list, list) {
+-		if ((unsigned long)rec->addr == addr) {
++		unsigned long rstart = (unsigned long)rec->addr;
++		unsigned long rend = rstart + rec->size;
++		unsigned long ov_start, ov_end;
++		size_t ov_len;
++
++		if (ulen == 0) {
++			if (rstart != addr)
++				continue;
++			ov_start = rstart;
++			ov_end = rend;
++		} else {
++			if (uend <= rstart || addr >= rend)
++				continue;
++			ov_start = addr > rstart ? addr : rstart;
++			ov_end = uend < rend ? uend : rend;
++		}
++		ov_len = ov_end - ov_start;
++		if (nwork >= (int)ARRAY_SIZE(work))
++			break;
++		memset(&work[nwork], 0, sizeof(work[nwork]));
++		if (rec->shared_file) {
++			work[nwork].file = get_file(rec->shared_file);
++			work[nwork].base = rec->addr;
++			work[nwork].file_off = rec->shared_off;
++			work[nwork].map_len = rec->shared_len;
++			work[nwork].off_in_map = ov_start - rstart;
++			work[nwork].flush_len = ov_len;
++		}
++		if (ov_len >= rec->live_bytes)
++			rec->live_bytes = 0;
++		else
++			rec->live_bytes -= ov_len;
++		if (rec->live_bytes == 0) {
+ 			list_del(&rec->list);
+-			free_addr = rec->addr;
+-			free_size = rec->size;
+-			free_exact = rec->exact_pages;
++			if (rec->shared_file)
++				work[nwork].put_rec_file = true;
++			if (rec->owned_pages) {
++				work[nwork].free_addr = rec->addr;
++				work[nwork].free_size = rec->size;
++				work[nwork].free_exact = rec->exact_pages;
++				freed_owned = true;
++			}
+ 			kfree(rec);
+-			break;
+ 		}
++		nwork++;
++	}
++	mutex_unlock(&uk_alloc_lock);
++
++	for (i = 0; i < nwork; i++) {
++		if (work[i].file) {
++			uk_alloc_flush_range(work[i].file, work[i].base, work[i].file_off,
++					     work[i].map_len, work[i].off_in_map,
++					     work[i].flush_len, false);
++			fput(work[i].file);
++			if (work[i].put_rec_file)
++				fput(work[i].file);
++		}
++		if (work[i].free_addr)
++			uk_free_pages_raw(work[i].free_addr, work[i].free_size,
++					  work[i].free_exact);
++	}
++
++	if (!freed_owned && uk_priv_owns(addr))
++		uk_priv_free(addr, len);
++	return 0;
++}
++
++static long uk_sys_msync(unsigned long addr, unsigned long len, int flags)
++{
++	struct uk_alloc *rec;
++	unsigned long alen, aend;
++	struct {
++		struct file *file;
++		void *base;
++		loff_t file_off;
++		size_t map_len;
++		size_t off_in_map;
++		size_t flush_len;
++	} work[16];
++	int nwork = 0, i;
++
++#ifdef CONFIG_BLK_DEV_KWDAX
++	if (addr >= memory_end && (flags & MS_SYNC)) {
++		extern void kwdax_sync_all(void);
++		kwdax_sync_all();
++		return 0;
++	}
++#endif
++	if (!len)
++		return 0;
++	if (offset_in_page(addr))
++		return -EINVAL;
++	alen = PAGE_ALIGN(len);
++	aend = addr + alen;
++
++	mutex_lock(&uk_alloc_lock);
++	list_for_each_entry(rec, &uk_alloc_list, list) {
++		unsigned long rstart = (unsigned long)rec->addr;
++		unsigned long rend = rstart + rec->size;
++		unsigned long ov_start, ov_end;
++
++		if (!rec->shared_file || aend <= rstart || addr >= rend)
++			continue;
++		if (nwork >= (int)ARRAY_SIZE(work))
++			break;
++		ov_start = addr > rstart ? addr : rstart;
++		ov_end = aend < rend ? aend : rend;
++		work[nwork].file = get_file(rec->shared_file);
++		work[nwork].base = rec->addr;
++		work[nwork].file_off = rec->shared_off;
++		work[nwork].map_len = rec->shared_len;
++		work[nwork].off_in_map = ov_start - rstart;
++		work[nwork].flush_len = ov_end - ov_start;
++		nwork++;
+ 	}
+ 	mutex_unlock(&uk_alloc_lock);
+ 
+-	if (free_addr)
+-		uk_free_pages_raw(free_addr, free_size, free_exact);
++	for (i = 0; i < nwork; i++) {
++		uk_alloc_flush_range(work[i].file, work[i].base, work[i].file_off,
++				     work[i].map_len, work[i].off_in_map, work[i].flush_len,
++				     (flags & MS_SYNC) != 0);
++		fput(work[i].file);
++	}
+ 	return 0;
+ }
+ 
++static long uk_sys_madvise(unsigned long addr, unsigned long len, int advice)
++{
++	size_t alen;
++
++	if (!len)
++		return 0;
++	if (offset_in_page(addr))
++		return -EINVAL;
++	alen = PAGE_ALIGN(len);
++	if (advice == MADV_DONTNEED) {
++		if (addr >= memory_start && addr < memory_end && alen <= memory_end - addr)
++			memset((void *)addr, 0, alen);
++		return 0;
++	}
++	switch (advice) {
++	case MADV_NORMAL:
++	case MADV_RANDOM:
++	case MADV_SEQUENTIAL:
++	case MADV_WILLNEED:
++	case MADV_FREE:
++	case MADV_REMOVE:
++	case MADV_DONTFORK:
++	case MADV_DOFORK:
++	case MADV_MERGEABLE:
++	case MADV_UNMERGEABLE:
++	case MADV_HUGEPAGE:
++	case MADV_NOHUGEPAGE:
++	case MADV_DONTDUMP:
++	case MADV_DODUMP:
++	case MADV_WIPEONFORK:
++	case MADV_KEEPONFORK:
++	case MADV_COLD:
++	case MADV_PAGEOUT:
++	case MADV_POPULATE_READ:
++	case MADV_POPULATE_WRITE:
++	case MADV_DONTNEED_LOCKED:
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
+ static long uk_sys_mremap(unsigned long old_addr, unsigned long old_len,
+ 			  unsigned long new_len, unsigned long flags)
+ {
+@@ -2030,16 +2263,12 @@
+ 		ret = uk_sys_mremap(u->a0, u->a1, u->a2, u->a3);
+ 		goto out;
+ 	case __NR_msync:
+-#ifdef CONFIG_BLK_DEV_KWDAX
+-		if (u->a0 >= memory_end && (u->a2 & MS_SYNC)) {
+-			extern void kwdax_sync_all(void);
+-			kwdax_sync_all();
+-		}
+-#endif
+-		ret = 0;
++		ret = uk_sys_msync(u->a0, u->a1, (int)u->a2);
+ 		goto out;
+-	case __NR_mprotect:
+ 	case __NR_madvise:
++		ret = uk_sys_madvise(u->a0, u->a1, (int)u->a2);
++		goto out;
++	case __NR_mprotect:
+ 	case __NR_set_robust_list:
+ 	case __NR_get_robust_list:
+ 	case __NR_sigaltstack:

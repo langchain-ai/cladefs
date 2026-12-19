@@ -45,7 +45,10 @@ cladefs_rust_library(
 cladefs_rust_library(
     name = "test_cases_guest",
     srcs = _SRCS,
-    compile_data = ["//crates/cladefs_lisafs_guest:src/reflink_stress.rs"],
+    compile_data = [
+        "//crates/cladefs_lisafs_guest:src/reflink_stress.rs",
+        "//crates/cladefs_lisafs_guest:src/sys.rs",
+    ],
     crate_features = ["guest"],
     crate_name = "test_cases",
     proc_macro_deps = [

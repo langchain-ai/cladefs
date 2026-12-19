@@ -1,0 +1,45 @@
+# SPDX-License-Identifier: GPL-2.0
+# Copyright 2026 The cladefs Authors.
+From: cladefs Authors <cladefs@semistrict.com>
+Subject: [PATCH] wasm: unikernel: run the task's work as its system calls return
+
+A unikernel program's system call returns to it from uk_syscall_body(), not through the exit to
+user mode, which runs the task's work first (resume_user_mode_work()). So that work never ran,
+and what the kernel defers to it was never done: an unmount's last mntput(), which shuts the
+filesystem down (umount(2) returned 0 with XFS still mounted, its log never written clean), and a
+file's last fput(). A fused cladefs guest unmounts its cell's XFS at a clean stop; the next boot
+found it dirty, and a read-only one, mounted with norecovery, missed every change since the last
+log checkpoint.
+
+Run it where each system call returns, before the signals that return also delivers.
+
+---
+ arch/wasm/kernel/unikernel.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
+index a34770a..0e2dc5e 100644
+--- a/arch/wasm/kernel/unikernel.c
++++ b/arch/wasm/kernel/unikernel.c
+@@ -42,6 +42,7 @@
+ #include <linux/spinlock.h>
+ #include <linux/string.h>
+ #include <linux/syscalls.h>
++#include <linux/task_work.h>
+ #include <linux/time64.h>
+ #include <linux/uaccess.h>
+ #include <linux/uio.h>
+@@ -2073,6 +2074,13 @@ restart:
+ 	ret = ((uk_sys_fn_t)sys_call_table[nr])(&regs);
+ 
+ out:
++	/*
++	 * What a return to user mode runs first (resume_user_mode_work()): the
++	 * task's work, an unmount's last mntput() and a file's last fput() among
++	 * it, which never ran: umount(2) returned with the filesystem mounted.
++	 */
++	if (unlikely(task_work_pending(current)))
++		task_work_run();
+ 	if (unlikely(uk_deliver_pending_signals(&ret)))
+ 		goto restart;
+ 	kw_poll_now();

@@ -649,15 +649,20 @@ pub struct GcConfig {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UnkernelRuntimeConfig {
-    /// Path to the `arch/wasm` memory64 Linux `vmlinux` / `unkernel.wasm` image.
+    /// Path to `cladefs-unkernel-dax`: the unkernel kernel with the guest program (`cladefs-guest`)
+    /// fused into it, compiled by `wasm2c`.
     #[serde(default)]
     pub kernel: Option<PathBuf>,
-    /// Optional path to the `unkernel` guest `initrd` (`base.cpio`).
-    #[serde(default)]
+    /// Legacy/ignored: the guest's initrd, which a fused guest has none of (its program is linked
+    /// into the kernel); accepted so that older configs still load.
+    #[serde(default, skip_serializing)]
     pub initrd: Option<PathBuf>,
     /// Guest RAM per export VM in MiB (default 512).
     #[serde(default)]
     pub memory_mib: Option<u32>,
+    /// The guest's CPUs per export VM, each a thread of its helper (1..=32, default 2).
+    #[serde(default)]
+    pub cpus: Option<u32>,
     /// Legacy/ignored: accepted for backwards-compatible TOML deserialization of pre-in-process
     /// export configs (board 16258).
     #[serde(default, skip_serializing)]
@@ -690,8 +695,9 @@ pub struct Serve9pConfig {
     /// `server.key`/`peer.key`). When unset, listeners accept plain TCP on `listen`.
     #[serde(default)]
     pub tls_dir: Option<PathBuf>,
-    /// Path to the static `aarch64-unknown-linux-musl` `cladefs-9pd` guest binary.
-    #[serde(default)]
+    /// Legacy/ignored: the `cladefs-9pd` guest binary, now `cladefs-guest 9pd`, fused into
+    /// `runtime.kernel`; accepted so that older configs still load.
+    #[serde(default, skip_serializing)]
     pub guest_9pd_bin: Option<PathBuf>,
     /// Maximum concurrent TCP client connections per export (default 64).
     #[serde(default)]
@@ -816,8 +822,9 @@ pub struct ServeNfsConfig {
     /// `server.key`/`peer.key`). When unset, listeners accept plain TCP on `listen`.
     #[serde(default)]
     pub tls_dir: Option<PathBuf>,
-    /// Path to the static `aarch64-unknown-linux-musl` `cladefs-nfsd` guest binary.
-    #[serde(default)]
+    /// Legacy/ignored: the `cladefs-nfsd` guest binary, now `cladefs-guest nfsd`, fused into
+    /// `runtime.kernel`; accepted so that older configs still load.
+    #[serde(default, skip_serializing)]
     pub guest_nfsd_bin: Option<PathBuf>,
     /// Number of in-guest `knfsd` worker threads per export (1..=64, default 4).
     #[serde(default)]

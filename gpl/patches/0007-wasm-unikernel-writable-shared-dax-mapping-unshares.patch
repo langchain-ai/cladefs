@@ -1,0 +1,74 @@
+# SPDX-License-Identifier: GPL-2.0
+# Copyright 2026 The cladefs Authors.
+From: cladefs Authors <cladefs@semistrict.com>
+Subject: [PATCH] wasm: unikernel: a writable shared DAX mapping unshares its blocks first
+
+A unikernel program's mmap() of a DAX file is the DAX window's bytes of the file's extent
+(uk_dax_mmap_file()), used with no page tables, so a store into it takes no write fault and
+gets no copy-on-write. Mapped writable and shared over blocks a reflink shares with another
+file, its stores reached both files: XFS's copy-on-write happens in the write fault the
+unikernel never takes. (The reflink stress self-test caught it: 128 bytes written through
+chain_d's mapping showed in fan_0, cloned from the same source.)
+
+Such a mapping now unshares its range first (FALLOC_FL_UNSHARE_RANGE), as the fault would
+have, and maps the file's own blocks; a range still shared after it is not mapped directly.
+
+---
+ arch/wasm/kernel/unikernel.c | 23 +++++++++++++++++++++--
+ 1 file changed, 21 insertions(+), 2 deletions(-)
+
+diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
+index 0e2dc5e..9b8aaf8 100644
+--- a/arch/wasm/kernel/unikernel.c
++++ b/arch/wasm/kernel/unikernel.c
+@@ -14,6 +14,7 @@
+ #include <linux/file.h>
+ #include <linux/fs.h>
+ #include <uapi/linux/eventpoll.h>
++#include <linux/falloc.h>
+ #include <linux/fcntl.h>
+ #include <linux/futex.h>
+ #include <linux/hrtimer.h>
+@@ -238,7 +239,15 @@ static void uk_free_pages_raw(void *addr, size_t size, bool exact)
+ }
+ 
+ #ifdef CONFIG_FS_DAX
+-static void *uk_dax_mmap_file(struct file *f, unsigned long off, unsigned long len)
++/*
++ * The DAX window's bytes of f's [off, off + len), for a mapping of it to use
++ * directly, or NULL. A writable shared mapping writes them with no fault (the
++ * unikernel has no page tables): were they blocks f shares with a reflinked
++ * file, its stores would reach both. So such a mapping unshares its range
++ * first, as a write fault's copy-on-write would.
++ */
++static void *uk_dax_mmap_file(struct file *f, unsigned long off, unsigned long len,
++			      bool writable_shared)
+ {
+ 	struct inode *inode = file_inode(f);
+ 	struct block_device *bdev;
+@@ -267,6 +276,15 @@ static void *uk_dax_mmap_file(struct file *f, unsigned long off, unsigned long l
+ 	ret = inode->i_op->fiemap(inode, &fieinfo, off, len);
+ 	if (ret || fieinfo.fi_extents_mapped < 1)
+ 		return NULL;
++	if (writable_shared && (ext.fe_flags & FIEMAP_EXTENT_SHARED)) {
++		if (vfs_fallocate(f, FALLOC_FL_UNSHARE_RANGE | FALLOC_FL_KEEP_SIZE, off, len))
++			return NULL;
++		memset(&ext, 0, sizeof(ext));
++		fieinfo.fi_extents_mapped = 0;
++		ret = inode->i_op->fiemap(inode, &fieinfo, off, len);
++		if (ret || fieinfo.fi_extents_mapped < 1 || (ext.fe_flags & FIEMAP_EXTENT_SHARED))
++			return NULL;
++	}
+ 	if (ext.fe_flags & (FIEMAP_EXTENT_UNKNOWN | FIEMAP_EXTENT_DELALLOC |
+ 			    FIEMAP_EXTENT_ENCODED | FIEMAP_EXTENT_NOT_ALIGNED |
+ 			    FIEMAP_EXTENT_UNWRITTEN))
+@@ -326,7 +344,8 @@ static long uk_sys_mmap(unsigned long addr, unsigned long len,
+ 		void *kaddr;
+ 		if (!f)
+ 			return -EBADF;
+-		kaddr = uk_dax_mmap_file(f, off, len);
++		kaddr = uk_dax_mmap_file(f, off, len,
++					 (flags & MAP_SHARED) && (prot & PROT_WRITE));
+ 		fput(f);
+ 		if (kaddr)
+ 			return (long)kaddr;

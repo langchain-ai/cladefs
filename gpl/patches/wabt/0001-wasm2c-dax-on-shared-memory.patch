@@ -1,0 +1,228 @@
+# SPDX-License-Identifier: GPL-2.0
+# Copyright 2026 The cladefs Authors.
+wasm2c: a shared memory faults its DAX window as an unshared one does.
+
+An SMP kernel (a fused guest's, one instance per CPU) imports a shared memory, whose accesses past
+the RAM trapped: the DAX fields and slow check were the unshared memory's alone. Both memory
+types now carry the same fields (WASM_RT_DAX_FIELDS), and the slow check, which reads those
+fields alone, is defined for each.
+
+diff --git a/src/template/wasm2c.declarations.c b/src/template/wasm2c.declarations.c
+index 5d5fcf6..b258355 100644
+--- a/src/template/wasm2c.declarations.c
++++ b/src/template/wasm2c.declarations.c
+@@ -131,80 +131,82 @@ static inline uint64_t checked_add_u64(uint64_t a, uint64_t b) {
+   } while (0);
+ 
+ #ifdef WASM_RT_DAX
+-static __attribute__((noinline, cold)) void wasm_rt_dax_slow_check(
+-    const wasm_rt_memory_t* mem,
+-    uint64_t addr,
+-    uint64_t len,
+-    bool is_write) {
+-  if (UNLIKELY(!mem->dax_state_table))
+-    TRAP(OOB);
+-  if (len == 0) {
+-    if (UNLIKELY(addr > mem->dax_total_size))
+-      TRAP(OOB);
+-    return;
+-  }
+-  if (UNLIKELY(len > mem->dax_total_size || addr > mem->dax_total_size - len))
+-    TRAP(OOB);
+-  if (UNLIKELY(addr < mem->dax_ram_limit))
+-    TRAP(OOB);
+-  if (UNLIKELY(is_write && mem->dax_read_only))
+-    TRAP(OOB);
+-  uint64_t dax_off = addr - mem->dax_ram_limit;
+-  uint64_t first_pfn = dax_off >> 12;
+-  uint64_t last_pfn = (dax_off + len - 1) >> 12;
+-  if (UNLIKELY(last_pfn >= (uint64_t)mem->dax_state_table_len))
+-    TRAP(OOB);
+-  for (uint64_t pfn = first_pfn; pfn <= last_pfn; pfn++) {
+-    uint8_t st = __atomic_load_n(&mem->dax_state_table[pfn], __ATOMIC_ACQUIRE);
+-    if (UNLIKELY(st == 0)) {
+-      if (UNLIKELY(!mem->dax_fault_cb))
+-        TRAP(OOB);
+-      uint64_t fault_off = pfn << 12;
+-      uint64_t rem = (dax_off + len) - fault_off;
+-      uint32_t sz = rem > 65536u ? 65536u : (uint32_t)rem;
+-      mem->dax_fault_cb(mem->dax_fault_ctx, fault_off, sz, is_write);
+-      st = __atomic_load_n(&mem->dax_state_table[pfn], __ATOMIC_ACQUIRE);
+-      if (UNLIKELY(st == 0))
+-        TRAP(OOB);
+-    }
+-    if (is_write && st == 1) {
+-      if (mem->dax_fast_wp_dirty_list) {
+-        uint8_t expected = 1;
+-        if (__atomic_compare_exchange_n(&mem->dax_state_table[pfn], &expected, 2,
+-                                        false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+-          uint32_t idx =
+-              __atomic_fetch_add(mem->dax_dirty_count, 1u, __ATOMIC_ACQ_REL);
+-          if (idx < mem->dax_dirty_cap)
+-            mem->dax_dirty_list[idx] = (uint32_t)pfn;
+-        }
+-      } else {
+-        if (UNLIKELY(!mem->dax_fault_cb))
+-          TRAP(OOB);
+-        mem->dax_fault_cb(mem->dax_fault_ctx, pfn << 12, 4096u, true);
+-        st = __atomic_load_n(&mem->dax_state_table[pfn], __ATOMIC_ACQUIRE);
+-        if (UNLIKELY(st != 2))
+-          TRAP(OOB);
+-      }
+-    }
+-  }
+-}
+-
+-static inline void wasm_rt_dax_trap_shared(const void* mem,
+-                                           uint64_t addr,
+-                                           uint64_t len,
+-                                           bool is_write) {
+-  (void)mem;
+-  (void)addr;
+-  (void)len;
+-  (void)is_write;
+-  TRAP(OOB);
++/*
++ * An access past the RAM's end: in the DAX window, fault its pages in (and
++ * mark them dirty for a write) through the host; anywhere else, trap. The body
++ * reads the DAX fields alone, which both Memory objects have.
++ */
++#define DEFINE_DAX_SLOW_CHECK(name, memory_t)                                  \
++  static __attribute__((noinline, cold)) void name(                           \
++      const memory_t* mem, uint64_t addr, uint64_t len, bool is_write)       \
++{                                                                             \
++  if (UNLIKELY(!mem->dax_state_table))                                        \
++    TRAP(OOB);                                                                \
++  if (len == 0) {                                                             \
++    if (UNLIKELY(addr > mem->dax_total_size))                                 \
++      TRAP(OOB);                                                              \
++    return;                                                                   \
++  }                                                                           \
++  if (UNLIKELY(len > mem->dax_total_size || addr > mem->dax_total_size - len)) \
++    TRAP(OOB);                                                                \
++  if (UNLIKELY(addr < mem->dax_ram_limit))                                    \
++    TRAP(OOB);                                                                \
++  if (UNLIKELY(is_write && mem->dax_read_only))                               \
++    TRAP(OOB);                                                                \
++  uint64_t dax_off = addr - mem->dax_ram_limit;                               \
++  uint64_t first_pfn = dax_off >> 12;                                         \
++  uint64_t last_pfn = (dax_off + len - 1) >> 12;                              \
++  if (UNLIKELY(last_pfn >= (uint64_t)mem->dax_state_table_len))               \
++    TRAP(OOB);                                                                \
++  for (uint64_t pfn = first_pfn; pfn <= last_pfn; pfn++) {                    \
++    uint8_t st = __atomic_load_n(&mem->dax_state_table[pfn], __ATOMIC_ACQUIRE); \
++    if (UNLIKELY(st == 0)) {                                                  \
++      if (UNLIKELY(!mem->dax_fault_cb))                                       \
++        TRAP(OOB);                                                            \
++      uint64_t fault_off = pfn << 12;                                         \
++      uint64_t rem = (dax_off + len) - fault_off;                             \
++      uint32_t sz = rem > 65536u ? 65536u : (uint32_t)rem;                    \
++      mem->dax_fault_cb(mem->dax_fault_ctx, fault_off, sz, is_write);         \
++      st = __atomic_load_n(&mem->dax_state_table[pfn], __ATOMIC_ACQUIRE);     \
++      if (UNLIKELY(st == 0))                                                  \
++        TRAP(OOB);                                                            \
++    }                                                                         \
++    if (is_write && st == 1) {                                                \
++      if (mem->dax_fast_wp_dirty_list) {                                      \
++        uint8_t expected = 1;                                                 \
++        if (__atomic_compare_exchange_n(&mem->dax_state_table[pfn], &expected, 2, \
++                                        false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { \
++          uint32_t idx =                                                      \
++              __atomic_fetch_add(mem->dax_dirty_count, 1u, __ATOMIC_ACQ_REL); \
++          if (idx < mem->dax_dirty_cap)                                       \
++            mem->dax_dirty_list[idx] = (uint32_t)pfn;                         \
++        }                                                                     \
++      } else {                                                                \
++        if (UNLIKELY(!mem->dax_fault_cb))                                     \
++          TRAP(OOB);                                                          \
++        mem->dax_fault_cb(mem->dax_fault_ctx, pfn << 12, 4096u, true);        \
++        st = __atomic_load_n(&mem->dax_state_table[pfn], __ATOMIC_ACQUIRE);   \
++        if (UNLIKELY(st != 2))                                                \
++          TRAP(OOB);                                                          \
++      }                                                                       \
++    }                                                                         \
++  }                                                                           \
+ }
+ 
+-#define WASM_RT_DAX_DISPATCH(mem, addr, len, is_write)  \
+-  _Generic((mem),                                       \
+-      wasm_rt_memory_t*: wasm_rt_dax_slow_check,        \
+-      const wasm_rt_memory_t*: wasm_rt_dax_slow_check,  \
+-      default: wasm_rt_dax_trap_shared)((mem), (addr), (len), (is_write))
++DEFINE_DAX_SLOW_CHECK(wasm_rt_dax_slow_check, wasm_rt_memory_t)
++#ifdef WASM_RT_C11_AVAILABLE
++DEFINE_DAX_SLOW_CHECK(wasm_rt_dax_slow_check_shared, wasm_rt_shared_memory_t)
++#define WASM_RT_DAX_DISPATCH(mem, addr, len, is_write)                \
++  _Generic((mem),                                                     \
++      wasm_rt_memory_t*: wasm_rt_dax_slow_check,                      \
++      const wasm_rt_memory_t*: wasm_rt_dax_slow_check,                \
++      wasm_rt_shared_memory_t*: wasm_rt_dax_slow_check_shared,        \
++      const wasm_rt_shared_memory_t*: wasm_rt_dax_slow_check_shared)( \
++      (mem), (addr), (len), (is_write))
++#else
++#define WASM_RT_DAX_DISPATCH(mem, addr, len, is_write) \
++  wasm_rt_dax_slow_check((mem), (addr), (len), (is_write))
++#endif
+ 
+ #define MEM_RANGE_CHECK(mem, offset, len, is_write)                   \
+   do {                                                                \
+diff --git a/wasm2c/wasm-rt.h b/wasm2c/wasm-rt.h
+index d7f0534..cb7e977 100644
+--- a/wasm2c/wasm-rt.h
++++ b/wasm2c/wasm-rt.h
+@@ -526,6 +526,26 @@ typedef void (*wasm_rt_dax_fault_cb_t)(void* ctx,
+                                        uint64_t dax_offset,
+                                        uint32_t access_size,
+                                        bool is_write);
++
++/**
++ * The DAX window's state, in both kinds of Memory object: a shared memory's
++ * (an SMP kernel's, one instance per CPU) faults its window as an unshared one
++ * does.
++ */
++#define WASM_RT_DAX_FIELDS                \
++  uint64_t dax_ram_limit;                 \
++  uint64_t dax_total_size;                \
++  uint8_t* dax_state_table;               \
++  size_t dax_state_table_len;             \
++  uint32_t* dax_dirty_list;               \
++  uint32_t* dax_dirty_count;              \
++  uint32_t dax_dirty_cap;                 \
++  wasm_rt_dax_fault_cb_t dax_fault_cb;    \
++  void* dax_fault_ctx;                    \
++  bool dax_fast_wp_dirty_list;            \
++  bool dax_read_only;
++#else
++#define WASM_RT_DAX_FIELDS
+ #endif
+ 
+ /** A Memory object. */
+@@ -543,19 +563,7 @@ typedef struct {
+   uint64_t size;
+   /** Is this memory indexed by u64 (as opposed to default u32) */
+   bool is64;
+-#ifdef WASM_RT_DAX
+-  uint64_t dax_ram_limit;
+-  uint64_t dax_total_size;
+-  uint8_t* dax_state_table;
+-  size_t dax_state_table_len;
+-  uint32_t* dax_dirty_list;
+-  uint32_t* dax_dirty_count;
+-  uint32_t dax_dirty_cap;
+-  wasm_rt_dax_fault_cb_t dax_fault_cb;
+-  void* dax_fault_ctx;
+-  bool dax_fast_wp_dirty_list;
+-  bool dax_read_only;
+-#endif
++  WASM_RT_DAX_FIELDS
+ } wasm_rt_memory_t;
+ 
+ #ifdef WASM_RT_C11_AVAILABLE
+@@ -590,6 +598,7 @@ typedef struct {
+   uint64_t ram_size;
+   /** Lock used to ensure operations such as memory grow are threadsafe */
+   WASM_RT_MUTEX mem_lock;
++  WASM_RT_DAX_FIELDS
+ } wasm_rt_shared_memory_t;
+ #endif
+ 

@@ -64,8 +64,8 @@ BUILD_FILES = ("Makefile", "Kconfig")
 # Crates vendored as their upstream published them, under their own licenses.
 VENDORED = "vendor/"
 # Under the kernel's license as well as cladefs's: guest/linux's, gpl/patches's Linux kernel
-# patches, gpl/cladefs_unkernel_dax (links libunkernel_dax_w2c), and what runs guest/linux outside
-# the kernel.
+# patches, gpl/cladefs_unkernel_dax (links libunkernel_dax_w2c), gpl/host (compiled with the
+# unkernel kernel), and what runs guest/linux outside the kernel.
 DUAL = (
     "guest/linux/",
     "guest/sim/",
@@ -73,6 +73,7 @@ DUAL = (
     "gpl/patches/",
     "gpl/tests/",
     "gpl/cladefs_unkernel_dax/",
+    "gpl/host/",
 )
 
 

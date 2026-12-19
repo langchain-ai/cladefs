@@ -231,8 +231,11 @@ impl GuestShmPool {
         }
         // Seal size so pages can never shrink or grow while exported to the host.
         let seals = libc::F_SEAL_SHRINK | libc::F_SEAL_GROW;
-        // SAFETY: `memfd` was created with `MFD_ALLOW_SEALING`.
-        if unsafe { libc::fcntl(memfd.as_raw_fd(), libc::F_ADD_SEALS, seals) } != 0 {
+        // SAFETY: `memfd` was created with `MFD_ALLOW_SEALING`. Pass `c_long` for wasm64
+        // variadic ABI (musl `fcntl` reads `va_arg(ap, unsigned long)`).
+        if unsafe { libc::fcntl(memfd.as_raw_fd(), libc::F_ADD_SEALS, libc::c_long::from(seals)) }
+            != 0
+        {
             return Err(last_errno());
         }
 
@@ -1420,13 +1423,12 @@ impl Session {
         let mut stx = std::mem::MaybeUninit::<LinuxStatx>::zeroed();
         // SAFETY: `raw_fd` is valid, `""` is NUL-terminated, and `stx` is a 256-byte `struct statx`.
         let stx_rc = unsafe {
-            libc::syscall(
-                libc::SYS_statx,
+            crate::sys::statx(
                 raw_fd as libc::c_int,
                 c"".as_ptr(),
                 libc::AT_EMPTY_PATH as libc::c_int,
                 STATX_BASIC_STATS as libc::c_uint,
-                stx.as_mut_ptr(),
+                stx.as_mut_ptr().cast(),
             )
         };
         if stx_rc != 0 {
@@ -1860,8 +1862,7 @@ impl Session {
         } else {
             // SAFETY: `SYS_renameat2` takes valid directory fds, NUL-terminated names, and flags.
             unsafe {
-                libc::syscall(
-                    libc::SYS_renameat2,
+                crate::sys::renameat2(
                     old_cfd.fd.as_raw_fd(),
                     c_old.as_ptr(),
                     new_cfd.fd.as_raw_fd(),
@@ -1912,12 +1913,7 @@ impl Session {
             let chunk_len = raw_buf.len().min(count - bytes_read);
             // SAFETY: `SYS_getdents64` writes at most `chunk_len` bytes into `raw_buf`.
             let n = unsafe {
-                libc::syscall(
-                    libc::SYS_getdents64,
-                    ofd.fd.as_raw_fd(),
-                    raw_buf.as_mut_ptr(),
-                    chunk_len,
-                )
+                crate::sys::getdents64(ofd.fd.as_raw_fd(), raw_buf.as_mut_ptr(), chunk_len)
             };
             if n < 0 {
                 let e = last_errno();

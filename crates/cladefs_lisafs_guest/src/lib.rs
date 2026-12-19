@@ -9,9 +9,12 @@
 //! per-sandbox host `cladefs-gofer` process.
 
 #[cfg(target_os = "linux")]
+pub mod daemon;
 pub mod reflink_stress;
 #[cfg(target_os = "linux")]
 pub mod server;
+#[cfg(target_os = "linux")]
+mod sys;
 pub mod wire;
 
 /// Default `AF_VSOCK` port on which `cladefs-lisafsd` listens inside the `unkernel` guest.

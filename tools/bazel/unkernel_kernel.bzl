@@ -4,18 +4,26 @@
 
 """Native Bazel rules for building unkernel's Wasm64 DAX kernel with pinned toolchains (board 17009).
 
-Splits the build into three independently cached Bazel actions:
+The rules, each its own cached Bazel action:
 1. `unkernel_wasm_ld`: builds patched LLVM 22.1.8 `wasm-ld` (`lld`) from `@unkernel_llvm_src` using
    pinned `@unkernel_llvm_toolchain`, `@unkernel_cmake`, and `@unkernel_ninja`.
-2. `unkernel_kwemu`: builds `libkwemu.a` (`-Dkwemu-jit=false`) using pinned `@unkernel_zig`.
-3. `unkernel_dax_kernel`: builds the Wasm64 `vmlinux` (`kw_defconfig` + `kw_dax.config`) from
-   pinned `@unkernel_linux`, `gpl/unkernel/kernel/patches/linux/`, and `gpl/patches/`.
+2. `unkernel_dax_kernel`: builds the Wasm64 SMP unikernel and its link kit (`vmlinux.o`, its
+   linker script, the UAPI headers) from pinned `@unkernel_linux`,
+   `gpl/unkernel/kernel/patches/linux/`, and `gpl/patches/`.
+3. `unkernel_musl_sysroot`, `unkernel_fused_guest`: unkernel's wasm64 musl, and a guest program
+   linked into the kernel with it (a fused guest; AGENTS.md: unkernel guests are fused Wasm64).
+4. `unkernel_wabt`, `unkernel_wasm2c`, `unkernel_fused_w2c`: wasm2c, and the fused guest compiled
+   by it with cladefs's host (gpl/host), one thread per CPU.
 
 Standard Linux kbuild host utilities (`make`, `gcc`, `patch`, `flex`, `bison`, `bc`, `perl`,
 `awk`, `tar`) are still taken from the host environment and verified up front before compiling.
 """
 
 _KERNEL_BUILD_DATE = "2026-04-08T00:00:00Z"
+
+def _sh_words(words):
+    """Each word single-quoted for the shell, so that no path or option is split or expanded."""
+    return " ".join(["'" + w.replace("'", "'\\''") + "'" for w in words])
 
 def _rust_lld(ctx):
     """Returns (@rules_rust hermetic gcc-ld/ld.lld, rust_tc.all_files).
@@ -154,71 +162,22 @@ unkernel_wasm_ld = rule(
     doc = "Builds unkernel's patched LLVM 22.1.8 wasm-ld linker using pinned LLVM clang, CMake, Ninja, and @rules_rust's hermetic ld.lld (no host libxml2.so.2 dependency; board 17334).",
 )
 
-def _unkernel_kwemu_impl(ctx):
-    out_lib = ctx.actions.declare_file("out/libkwemu.a")
-    zig_bin = ctx.file.zig_bin
-
-    cmd = """set -euo pipefail
-root="$PWD"
-work="$(mktemp -d)"
-trap 'rm -rf "$work"' EXIT
-
-src="$work/unkernel"
-mkdir -p "$src"
-cp -R "$root/gpl/unkernel/build.zig" "$root/gpl/unkernel/build.zig.zon" \\
-    "$root/gpl/unkernel/include" "$root/gpl/unkernel/src" "$src/"
-mkdir -p "$src/test"
-cp -R "$root/gpl/unkernel/test/guest" "$src/test/"
-
-export ZIG_GLOBAL_CACHE_DIR="$work/zig-global"
-export ZIG_LOCAL_CACHE_DIR="$work/zig-local"
-export HOME="$work/home"
-mkdir -p "$ZIG_GLOBAL_CACHE_DIR" "$ZIG_LOCAL_CACHE_DIR" "$HOME"
-
-(cd "$src" && "$root/{zig_bin}" build -Dkwemu-jit={jit_flag} --prefix "$work/out")
-cp "$work/out/lib/libkwemu.a" "$root/{out_lib}"
-""".format(
-        zig_bin = zig_bin.path,
-        jit_flag = "true" if ctx.attr.jit else "false",
-        out_lib = out_lib.path,
-    )
-
-    ctx.actions.run_shell(
-        inputs = ctx.files.srcs + ctx.files.zig_toolchain + [zig_bin],
-        outputs = [out_lib],
-        command = cmd,
-        use_default_shell_env = True,
-        mnemonic = "UnkernelKwemu",
-        progress_message = "Building unkernel libkwemu.a (Zig 0.16.0, jit={})".format(ctx.attr.jit),
-    )
-
-    return [DefaultInfo(files = depset([out_lib]))]
-
-unkernel_kwemu = rule(
-    implementation = _unkernel_kwemu_impl,
-    attrs = {
-        "srcs": attr.label_list(mandatory = True, allow_files = True),
-        "jit": attr.bool(default = False),
-        "zig_toolchain": attr.label(
-            default = "@unkernel_zig//:all",
-            allow_files = True,
-        ),
-        "zig_bin": attr.label(
-            default = "@unkernel_zig//:zig",
-            allow_single_file = True,
-        ),
-    },
-    doc = "Builds unkernel's wasm64 libkwemu.a static archive using pinned Zig 0.16.0.",
-)
-
 def _unkernel_dax_kernel_impl(ctx):
     out_dir = ctx.attr.out_name
     out_vmlinux = ctx.actions.declare_file("out/{}/vmlinux".format(out_dir))
     out_config = ctx.actions.declare_file("out/{}/config".format(out_dir))
+    out_kit = ctx.actions.declare_directory("out/{}/kit".format(out_dir))
     clang_bin = ctx.file.clang_bin
     tc_root = clang_bin.dirname[:-len("/bin")]
     extra_patch_paths = sorted([f.path for f in ctx.files.extra_patches])
     extra_patch_list = " ".join(['"$root/{}"'.format(p) for p in extra_patch_paths])
+    extra_kconfig_paths = sorted([f.path for f in ctx.files.extra_kconfigs])
+    extra_kconfig_cmd = ""
+    if extra_kconfig_paths:
+        extra_kconfig_cmd = "\n".join([
+            'cp "$root/{}" "$src/arch/wasm/configs/{}"'.format(f.path, f.basename)
+            for f in ctx.files.extra_kconfigs
+        ]) + "\n"
     defconfigs_str = " ".join(ctx.attr.defconfigs)
 
     cmd = """set -euo pipefail
@@ -325,19 +284,21 @@ if patched == 0:
     raise SystemExit(f"no fake-llvm wrapper files found in {{fake_dir}}")
 PY
 
-commit="$(awk '$1 == "STABLE_CLADEFS_BUILD_COMMIT" {{ print substr($2, 1, 12); exit }}' "$root/{status_file}")"
+# Keep KBUILD_BUILD_VERSION constant (never depend on ctx.info_file / STABLE_CLADEFS_BUILD_COMMIT):
+# every `hotbed sync` or unrelated commit otherwise invalidates the entire kernel + sysroot + wasm2c
+# build cache (board 16820).
 export KBUILD_BUILD_USER=unkernel
 export KBUILD_BUILD_HOST=unkernel
-export KBUILD_BUILD_VERSION="${{commit:-bazel}}"
+export KBUILD_BUILD_VERSION=cladefs
 export KBUILD_BUILD_TIMESTAMP="{build_date}"
 
 jobs="${{CLADEFS_UNKERNEL_JOBS:-$(nproc)}}"
 make_cmd=(make -C "$src" O="$out" ARCH=wasm
     LLVM="$fake_llvm/" REAL_LLVM="$real_llvm/"
     CROSS_COMPILE=wasm64-unknown-unknown- HOSTCC=gcc
-    KWEMU="$root/{kwemu}")
+    KWEMU=)
 
-"${{make_cmd[@]}}" {defconfigs}
+{extra_kconfig_cmd}"${{make_cmd[@]}}" {defconfigs}
 
 # Verify every option set by {defconfigs} survived Kconfig (matches build.sh).
 bad="$(cd "$src/arch/wasm/configs" && awk -v cfg="$out/.config" '
@@ -363,6 +324,20 @@ if [[ -n "$bad" ]]; then
 fi
 
 "${{make_cmd[@]}}" -j"$jobs" vmlinux
+
+# A unikernel kit: the kernel as one relocatable object, its linker script with room for a fused
+# guest's data before `_end`, and the kernel's UAPI headers for the guest's libc (unkernel's
+# `kernel/build.sh unikernel-base`).
+kit="$root/{out_kit}"
+mkdir -p "$kit"
+python3 "$root/{kit_lds}" "$out/arch/wasm/kernel/vmlinux.lds" "$kit/vmlinux.lds"
+cp "$out/vmlinux.o" "$kit/vmlinux.o"
+cp "$out/init/version-timestamp.o" "$kit/version-timestamp.o"
+if [[ -f "$out/.vmlinux.export.o" ]]; then
+    cp "$out/.vmlinux.export.o" "$kit/vmlinux.export.o"
+fi
+"${{make_cmd[@]}}" headers_install INSTALL_HDR_PATH="$work/uapi" >/dev/null
+cp -R "$work/uapi/include" "$kit/include"
 
 # Verify the linked vmlinux declares a 1 TiB (16,777,216-page) memory64 import when check_1tib=1.
 if [[ "{check_1tib}" == "1" ]]; then
@@ -450,10 +425,11 @@ cp "$out/.config" "$root/{out_config}"
         kw_emu_h = ctx.file.kw_emu_h.path,
         tc_root = tc_root,
         wasm_ld = ctx.file.wasm_ld.path,
-        status_file = ctx.info_file.path,
         build_date = _KERNEL_BUILD_DATE,
-        kwemu = ctx.file.kwemu.path,
+        out_kit = out_kit.path,
+        kit_lds = ctx.file.kit_lds.path,
         defconfigs = defconfigs_str,
+        extra_kconfig_cmd = extra_kconfig_cmd,
         check_1tib = "1" if ctx.attr.check_1tib else "0",
         out_vmlinux = out_vmlinux.path,
         out_config = out_config.path,
@@ -463,18 +439,18 @@ cp "$out/.config" "$root/{out_config}"
         inputs = (
             ctx.files.linux_patches +
             ctx.files.extra_patches +
+            ctx.files.extra_kconfigs +
             ctx.files.fake_llvm +
             ctx.files.llvm_toolchain +
             [
                 ctx.file.kernel_archive,
                 ctx.file.kw_emu_h,
                 ctx.file.wasm_ld,
-                ctx.file.kwemu,
+                ctx.file.kit_lds,
                 clang_bin,
-                ctx.info_file,
             ]
         ),
-        outputs = [out_vmlinux, out_config],
+        outputs = [out_vmlinux, out_config, out_kit],
         command = cmd,
         use_default_shell_env = True,
         mnemonic = "UnkernelKernel",
@@ -482,10 +458,11 @@ cp "$out/.config" "$root/{out_config}"
     )
 
     return [
-        DefaultInfo(files = depset([out_vmlinux, out_config])),
+        DefaultInfo(files = depset([out_vmlinux, out_config, out_kit])),
         OutputGroupInfo(
             vmlinux = depset([out_vmlinux]),
             config = depset([out_config]),
+            kit = depset([out_kit]),
         ),
     ]
 
@@ -494,10 +471,14 @@ unkernel_dax_kernel = rule(
     attrs = {
         "linux_patches": attr.label_list(mandatory = True, allow_files = True),
         "extra_patches": attr.label_list(default = [], allow_files = True),
+        "extra_kconfigs": attr.label_list(default = [], allow_files = [".config"]),
         "fake_llvm": attr.label_list(mandatory = True, allow_files = True),
         "kw_emu_h": attr.label(mandatory = True, allow_single_file = True),
         "wasm_ld": attr.label(mandatory = True, allow_single_file = True),
-        "kwemu": attr.label(mandatory = True, allow_single_file = True),
+        "kit_lds": attr.label(
+            default = "//tools/bazel:unkernel_kit_lds.py",
+            allow_single_file = True,
+        ),
         "defconfigs": attr.string_list(default = ["kw_defconfig", "kw_dax.config"]),
         "out_name": attr.string(default = "vmlinux-dax"),
         "check_1tib": attr.bool(default = True),
@@ -514,7 +495,363 @@ unkernel_dax_kernel = rule(
             allow_single_file = True,
         ),
     },
-    doc = "Builds an unkernel Wasm64 Linux kernel (vmlinux) with pinned LLVM/Zig toolchains.",
+    doc = "Builds the unkernel Wasm64 SMP unikernel (vmlinux) with pinned LLVM toolchains, and its link kit (the `kit` output group), which fused guests link against.",
+)
+
+def _unkernel_musl_sysroot_impl(ctx):
+    out = ctx.actions.declare_directory("out/{}".format(ctx.attr.name))
+    kit = ctx.files.kit
+    if len(kit) != 1 or not kit[0].is_directory:
+        fail("{}: kit must be one unikernel kit directory (an unkernel_dax_kernel's `kit` output group)".format(ctx.label))
+    clang_bin = ctx.file.clang_bin
+    tc_root = clang_bin.dirname[:-len("/bin")]
+
+    cmd = """set -euo pipefail
+root="$PWD"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+# build-musl.sh runs inside an unkernel tree: give it the parts it reads, and musl's pinned
+# tarball where its fetch_verified finds it (so it downloads nothing).
+uk="$work/unkernel"
+mkdir -p "$uk/kernel/tools" "$uk/vendor/downloads"
+cp -L "$root/gpl/unkernel/kernel/tools/env.sh" "$uk/kernel/tools/env.sh"
+cp -RL "$root/gpl/unkernel/unikernel" "$uk/unikernel"
+chmod -R u+w "$uk/unikernel"
+# cladefs's patches to unkernel's own files (gpl/patches/unkernel), each applying exactly.
+for p in {patches}; do
+    patch -d "$uk" -p1 --fuzz=0 -s < "$root/$p"
+done
+cp -L "$root/{musl_tar}" "$uk/vendor/downloads/musl-{musl_version}.tar.gz"
+
+# The kernel's UAPI headers go in first, so that musl's own POSIX headers win where both exist.
+mkdir -p "$work/out/sysroot/include"
+cp -R "$root/{kit}/include/." "$work/out/sysroot/include/"
+
+export ZIG_GLOBAL_CACHE_DIR="$work/zig-global"
+export ZIG_LOCAL_CACHE_DIR="$work/zig-local"
+export HOME="$work/home"
+mkdir -p "$HOME"
+tc="$root/{tc_root}"
+export LD_LIBRARY_PATH="$tc/lib:${{LD_LIBRARY_PATH:-}}"
+CLANG="$tc/bin/clang" LLVM_AR="$tc/bin/llvm-ar" LLVM_RANLIB="$tc/bin/llvm-ranlib" \
+    ZIG="$root/{zig_bin}" KW_UNIKERNEL_OUT="$work/out" JOBS="${{CLADEFS_UNKERNEL_JOBS:-$(nproc)}}" \
+    bash "$uk/unikernel/musl/build-musl.sh"
+
+# A sysroot missing either piece links programs that fail only once fused.
+for f in lib/libc.a lib/crt0.o lib/libcompiler_rt.a include/kw_unikernel.h include/linux/types.h; do
+    [[ -s "$work/out/sysroot/$f" ]] || {{ echo "wasm64 musl sysroot lacks $f" >&2; exit 1; }}
+done
+cp -R "$work/out/sysroot/." "$root/{out}/"
+""".format(
+        musl_tar = ctx.file.musl_archive.path,
+        musl_version = ctx.attr.musl_version,
+        patches = _sh_words([f.path for f in ctx.files.patches]),
+        kit = kit[0].path,
+        tc_root = tc_root,
+        zig_bin = ctx.file.zig_bin.path,
+        out = out.path,
+    )
+
+    ctx.actions.run_shell(
+        inputs = (
+            ctx.files.srcs +
+            ctx.files.patches +
+            ctx.files.llvm_toolchain +
+            ctx.files.zig_toolchain +
+            kit +
+            [ctx.file.musl_archive, clang_bin, ctx.file.zig_bin]
+        ),
+        outputs = [out],
+        command = cmd,
+        use_default_shell_env = True,
+        mnemonic = "UnkernelMusl",
+        progress_message = "Building unkernel's wasm64 musl sysroot ({})".format(ctx.attr.name),
+    )
+
+    return [DefaultInfo(files = depset([out]))]
+
+unkernel_musl_sysroot = rule(
+    implementation = _unkernel_musl_sysroot_impl,
+    attrs = {
+        "srcs": attr.label_list(
+            mandatory = True,
+            allow_files = True,
+            doc = "gpl/unkernel's unikernel/ tree and kernel/tools/env.sh.",
+        ),
+        "kit": attr.label(
+            mandatory = True,
+            doc = "The unikernel kit whose UAPI headers the sysroot takes.",
+        ),
+        "patches": attr.label_list(
+            default = [],
+            allow_files = [".patch"],
+            doc = "cladefs's patches to unkernel's own files (gpl/patches/unkernel), -p1 from its root.",
+        ),
+        "musl_archive": attr.label(
+            default = "@unkernel_musl//:musl.tar.gz",
+            allow_single_file = True,
+        ),
+        # Must match MUSL_VERSION in gpl/unkernel/unikernel/musl/build-musl.sh, which checks the
+        # tarball against its own SHA-256.
+        "musl_version": attr.string(default = "1.2.5"),
+        "llvm_toolchain": attr.label(
+            default = "@unkernel_llvm_toolchain//:all",
+            allow_files = True,
+        ),
+        "clang_bin": attr.label(
+            default = "@unkernel_llvm_toolchain//:bin/clang",
+            allow_single_file = True,
+        ),
+        "zig_toolchain": attr.label(
+            default = "@unkernel_zig//:all",
+            allow_files = True,
+        ),
+        "zig_bin": attr.label(
+            default = "@unkernel_zig//:zig",
+            allow_single_file = True,
+        ),
+    },
+    doc = "Builds unkernel's wasm64 musl sysroot (libc.a, crt0.o, compiler-rt, headers) that fused guest programs link against.",
+)
+
+# Compile flags of unkernel's wasm64 musl (build-musl.sh's WASM_FEATURES), which a guest program
+# must share: Wasm exception handling carries its setjmp/longjmp.
+_WASM64_GUEST_CFLAGS = [
+    "--target=wasm64-unknown-unknown",
+    "-mbulk-memory",
+    "-msimd128",
+    "-mrelaxed-simd",
+    "-mtail-call",
+    "-mextended-const",
+    "-mexception-handling",
+    "-mllvm",
+    "-wasm-enable-sjlj",
+    "-mllvm",
+    "-wasm-use-legacy-eh=false",
+    # The kernel is SMP and links against a shared memory.
+    "-matomics",
+]
+
+# The kernel's own final link (fake-llvm's ld.lld wrapper and arch/wasm's LDFLAGS_vmlinux), with
+# the 1 TiB memory cladefs's kernels take (MAX_MEMORY_WASM64, board 17016).
+_FUSED_LINK_FLAGS = [
+    "-mwasm64",
+    "-no-gc-sections",
+    "--no-merge-data-segments",
+    "--no-entry",
+    "--import-memory",
+    "--shared-memory",
+    "--max-memory=1099511627776",
+    "--import-undefined",
+    "--error-limit=0",
+    "--export-table",
+    "--export=_start",
+    "--export=ret_from_fork",
+    "--export=kw_resume",
+    "--export=wasm_host_irqs",
+    "--export=linux_banner",
+    "--export=_end",
+    "--export=kw_prof",
+    "--export-if-defined=kw_secondary_entry",
+    "--export-if-defined=kw_secondary_resume",
+    "--export-if-defined=__wasm_init_memory_flag",
+    "--export-if-defined=kw_abi_version",
+]
+
+def _unkernel_fused_guest_impl(ctx):
+    out = ctx.actions.declare_file("out/{}.wasm".format(ctx.attr.name))
+    # The link's map: where each symbol of the kernel and the program went.
+    out_map = ctx.actions.declare_file("out/{}.map".format(ctx.attr.name))
+    kit = ctx.files.kit
+    sysroot = ctx.files.sysroot
+    if len(kit) != 1 or not kit[0].is_directory:
+        fail("{}: kit must be one unikernel kit directory".format(ctx.label))
+    if len(sysroot) != 1 or not sysroot[0].is_directory:
+        fail("{}: sysroot must be one wasm64 musl sysroot directory".format(ctx.label))
+    clang_bin = ctx.file.clang_bin
+    tc_root = clang_bin.dirname[:-len("/bin")]
+
+    cmd = """set -euo pipefail
+root="$PWD"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+tc="$root/{tc_root}"
+export LD_LIBRARY_PATH="$tc/lib:${{LD_LIBRARY_PATH:-}}"
+clang="$tc/bin/clang"
+wasm_ld="$root/{wasm_ld}"
+kit="$root/{kit}"
+sysroot="$root/{sysroot}"
+
+# 1. The program, compiled against the wasm64 musl.
+objs=()
+i=0
+cflags=({cflags})
+copts=({copts})
+for src in {srcs}; do
+    "$clang" "${{cflags[@]}}" ${{copts[@]+"${{copts[@]}}"}} -O2 -pthread -D__linux__ -D__unix__ \\
+        -nostdinc -isystem "$sysroot/include" -c "$root/$src" -o "$work/prog_$i.o"
+    objs+=("$work/prog_$i.o")
+    i=$((i + 1))
+done
+for o in {objects}; do
+    objs+=("$root/$o")
+done
+
+# 2. The program with its runtime as one relocatable object: crt0 (kw_unikernel_entry), musl,
+#    compiler-rt. What it leaves undefined (kw_uk_syscall, ...) the kernel defines. crt0 comes
+#    first: its entry calls main, which a program given as an archive (a Rust one's) defines, and
+#    an archive gives only what is already wanted when the link reaches it.
+#    A weak reference (Rust's std makes them to libc functions it can do without: gettid) to what
+#    musl defines is resolved by linking the member that defines it as an object: a relocatable
+#    link pulls no archive member for a weak reference (and takes no --undefined), and wasm-ld
+#    then writes the symbol as a defined function 0, which nothing reads.
+mkdir -p "$work/pulled"
+pulled=()
+"$tc/bin/llvm-nm" "${{objs[@]}}" >"$work/program.nm" 2>/dev/null || true
+for lib in libc libcompiler_rt; do
+    "$tc/bin/llvm-nm" -A --defined-only "$sysroot/lib/$lib.a" >"$work/$lib.nm" 2>/dev/null || true
+done
+for sym in $(awk '$1 == "w" {{ print $2 }}' "$work/program.nm" | sort -u); do
+    for lib in libc libcompiler_rt; do
+        # "libc.a:member.o: T sym"
+        member=$(awk -v s="$sym" '$NF == s && $(NF-1) ~ /^[TDBRW]$/ {{ sub(/:$/, "", $1); n = split($1, p, ":"); print p[n]; exit }}' \\
+            "$work/$lib.nm")
+        [[ -n "$member" ]] || continue
+        (cd "$work/pulled" && "$tc/bin/llvm-ar" x "$sysroot/lib/$lib.a" "$member")
+        pulled+=("$work/pulled/$member")
+        break
+    done
+done
+"$wasm_ld" -mwasm64 -r "$sysroot/lib/crt0.o" "${{objs[@]}}" ${{pulled[@]+"${{pulled[@]}}"}} \\
+    "$sysroot/lib/libc.a" "$sysroot/lib/libcompiler_rt.a" -o "$work/program.o"
+
+# 3. Every symbol it defines made local but the entry, its constructors deferred to the runner
+#    crt0 calls once the kernel runs it.
+"$root/{localize}" --keep kw_unikernel_entry --runner __uk_run_user_ctors \\
+    "$work/program.o" "$work/program_local.o" "$work/ctors.S"
+"$clang" "${{cflags[@]}}" -c "$work/ctors.S" -o "$work/ctors.o"
+
+# 4. Fused with the kernel.
+export_o=()
+[[ -f "$kit/vmlinux.export.o" ]] && export_o=("$kit/vmlinux.export.o")
+"$wasm_ld" --script="$kit/vmlinux.lds" -Map="$root/{out_map}" {link_flags} \\
+    "$kit/vmlinux.o" ${{export_o[@]+"${{export_o[@]}}"}} "$kit/version-timestamp.o" \\
+    "$work/program_local.o" "$work/ctors.o" -o "$root/{out}"
+
+# 5. Nothing left that the kit's linker script doesn't place: wasm-ld puts such sections behind
+#    _end (.data.bonus, .bss.bonus), in memory the kernel neither reserves nor knows is taken, so
+#    that its page allocator gives it out. (They are the memory's last sections: their input
+#    sections run to the custom sections, whose addresses are "-".)
+if awk '$4 ~ /^\\.(data|bss)\\.bonus$/ && $3 != "0" {{ found = 1 }} END {{ exit !found }}' "$root/{out_map}"; then
+    echo "{out}: sections the kit's linker script doesn't place, which would land behind _end:" >&2
+    awk '$4 ~ /^\\.(data|bss)\\.bonus$/ {{ on = $3 != "0"; next }} $1 == "-" {{ on = 0 }} on && $4 ~ /:\\(/ {{ print "  " $4 }}' \\
+        "$root/{out_map}" >&2
+    exit 1
+fi
+""".format(
+        tc_root = tc_root,
+        wasm_ld = ctx.file.wasm_ld.path,
+        kit = kit[0].path,
+        sysroot = sysroot[0].path,
+        srcs = _sh_words([f.path for f in ctx.files.srcs]),
+        objects = _sh_words([f.path for f in ctx.files.objects]),
+        cflags = _sh_words(_WASM64_GUEST_CFLAGS),
+        copts = _sh_words(ctx.attr.copts),
+        localize = ctx.executable._localize.path,
+        link_flags = " ".join(_FUSED_LINK_FLAGS),
+        out = out.path,
+        out_map = out_map.path,
+    )
+
+    ctx.actions.run_shell(
+        inputs = (
+            ctx.files.srcs + ctx.files.objects + kit + sysroot + ctx.files.llvm_toolchain +
+            [ctx.file.wasm_ld, clang_bin]
+        ),
+        tools = [ctx.executable._localize],
+        outputs = [out, out_map],
+        command = cmd,
+        use_default_shell_env = True,
+        mnemonic = "UnkernelFuse",
+        progress_message = "Fusing {} into the unkernel kernel".format(ctx.label.name),
+    )
+    return [
+        DefaultInfo(files = depset([out])),
+        OutputGroupInfo(map = depset([out_map])),
+    ]
+
+unkernel_fused_guest = rule(
+    implementation = _unkernel_fused_guest_impl,
+    attrs = {
+        "srcs": attr.label_list(allow_files = [".c"], doc = "The program's C sources."),
+        "objects": attr.label_list(
+            allow_files = [".o", ".a"],
+            doc = "The program's wasm64 objects or archives, built elsewhere (a Rust program's).",
+        ),
+        "copts": attr.string_list(),
+        "kit": attr.label(mandatory = True, doc = "The unikernel kit (an unkernel_dax_kernel's `kit` group)."),
+        "sysroot": attr.label(mandatory = True, doc = "The wasm64 musl sysroot (unkernel_musl_sysroot)."),
+        "wasm_ld": attr.label(mandatory = True, allow_single_file = True),
+        "llvm_toolchain": attr.label(
+            default = "@unkernel_llvm_toolchain//:all",
+            allow_files = True,
+        ),
+        "clang_bin": attr.label(
+            default = "@unkernel_llvm_toolchain//:bin/clang",
+            allow_single_file = True,
+        ),
+        "_localize": attr.label(
+            default = "//crates/fused_guest:fused-guest-localize",
+            executable = True,
+            cfg = "exec",
+        ),
+    },
+    doc = "Links a guest program into the unkernel kernel as one Wasm module (a fused guest; AGENTS.md: unkernel guests are fused Wasm64).",
+)
+
+def _unkernel_wabt_impl(ctx):
+    out = ctx.actions.declare_directory("{}/wabt".format(ctx.label.name))
+    ctx.actions.run_shell(
+        inputs = ctx.files.srcs + ctx.files.patches,
+        outputs = [out],
+        command = """set -euo pipefail
+root="$PWD"
+for f in {srcs}; do
+    rel="${{f#{strip}/}}"
+    mkdir -p "{out}/$(dirname "$rel")"
+    cp -L "$f" "{out}/$rel"
+done
+chmod -R u+w "{out}"
+for p in {patches}; do
+    patch -d "{out}" -p1 --fuzz=0 -s < "$root/$p"
+done
+""".format(
+            srcs = _sh_words([f.path for f in ctx.files.srcs]),
+            strip = ctx.attr.strip_prefix,
+            out = out.path,
+            patches = _sh_words([f.path for f in ctx.files.patches]),
+        ),
+        mnemonic = "UnkernelWabt",
+        progress_message = "Patching wabt ({} patches)".format(len(ctx.files.patches)),
+    )
+    return [DefaultInfo(files = depset([out]))]
+
+unkernel_wabt = rule(
+    implementation = _unkernel_wabt_impl,
+    attrs = {
+        "srcs": attr.label_list(mandatory = True, allow_files = True),
+        "strip_prefix": attr.string(
+            mandatory = True,
+            doc = "The sources' path to wabt's root (gpl/wabt).",
+        ),
+        "patches": attr.label_list(
+            default = [],
+            allow_files = [".patch"],
+            doc = "cladefs's patches (gpl/patches/wabt), applied in order, each exactly.",
+        ),
+    },
+    doc = "wabt's source with cladefs's patches, as a directory: wasm2c's and its runtime's.",
 )
 
 def _unkernel_wasm2c_impl(ctx):
@@ -536,7 +873,7 @@ export LD_LIBRARY_PATH="$tc/lib:${{LD_LIBRARY_PATH:-}}"
 export PATH="$tc/bin:$(dirname "$cmake_bin"):$(dirname "$ninja_bin"):$PATH"
 jobs="${{CLADEFS_UNKERNEL_JOBS:-$(nproc)}}"
 
-cp -RL "$root/gpl/wabt" "$work/wabt"
+cp -RL "$root/{wabt}/." "$work/wabt"
 chmod -R u+w "$work/wabt"
 
 "$cmake_bin" -G Ninja -S "$work/wabt" -B "$work/bld" \\
@@ -556,10 +893,12 @@ chmod 755 "$root/{out_bin}"
         cmake_bin = cmake_bin.path,
         ninja_bin = ninja_bin.path,
         out_bin = out_bin.path,
+        wabt = ctx.file.wabt.path,
     )
 
     ctx.actions.run_shell(
-        inputs = ctx.files.wabt_srcs + ctx.files.llvm_toolchain + ctx.files.cmake_files + [
+        inputs = ctx.files.llvm_toolchain + ctx.files.cmake_files + [
+            ctx.file.wabt,
             clang_bin,
             cmake_bin,
             ninja_bin,
@@ -575,7 +914,11 @@ chmod 755 "$root/{out_bin}"
 unkernel_wasm2c = rule(
     implementation = _unkernel_wasm2c_impl,
     attrs = {
-        "wabt_srcs": attr.label_list(mandatory = True, allow_files = True),
+        "wabt": attr.label(
+            mandatory = True,
+            allow_single_file = True,
+            doc = "wabt's source with cladefs's patches (unkernel_wabt).",
+        ),
         "llvm_toolchain": attr.label(
             default = "@unkernel_llvm_toolchain//:all",
             allow_files = True,
@@ -600,149 +943,282 @@ unkernel_wasm2c = rule(
     doc = "Builds unkernel's patched wasm2c transpiler (with WASM_RT_DAX support) without Node.js.",
 )
 
-def _unkernel_w2c_archive_impl(ctx):
-    out_lib = ctx.actions.declare_file("out/lib{}.a".format(ctx.attr.lib_name))
+_FUSED_W2C_CFLAGS = [
+    "-fstack-protector-strong",
+    "-ftrivial-auto-var-init=zero",
+    # memory64's accesses are checked in code; no signal handler to catch them.
+    "-DWASM_RT_SKIP_SIGNAL_RECOVERY=1",
+    "-DWASM_RT_FIXED_MEMORY_SIZE=1",
+    # Route every Wasm trap through gpl/host/diag.c so traps print a live symbolized backtrace
+    # before unwinding.
+    "-DWASM_RT_TRAP_HANDLER=uk_on_wasm_trap",
+    # No count of the call depth: one per thread can't follow the task switches between fibers on
+    # it (each switch would leave the count at the depth of the fiber left), so that it drifts
+    # until it traps. A guard page under every fiber's stack and every CPU thread's stops an
+    # overflow instead, killing the helper, which is its guest's alone.
+    "-DWASM_RT_NONCONFORMING_UNCHECKED_STACK_EXHAUSTION=1",
+    # Each CPU's instance runs on a thread of its own: a shared memory's plain accesses as plain
+    # loads and stores (as wasm's relaxed semantics allow), its atomics as atomics.
+    "-DWASM_RT_FAST_SHARED_MEM=1",
+]
+
+# What a shipped build is optimized with. ThinLTO: wasm2c splits the module into shards, and the
+# kernel's hot paths cross them.
+_FUSED_W2C_RELEASE_CFLAGS = ["-O3", "-flto=thin"]
+
+# A test/dev build (`release = False`): quick to compile, with frame pointers and line tables for
+# live stack traces and symbolization.
+_FUSED_W2C_TEST_CFLAGS = ["-O1", "-g1", "-fno-omit-frame-pointer"]
+
+def _unkernel_fused_w2c_impl(ctx):
+    lib = ctx.attr.kind == "lib"
+    out = ctx.actions.declare_file("out/{}".format(
+        "lib{}.a".format(ctx.attr.out_name) if lib else ctx.attr.out_name,
+    ))
     clang_bin = ctx.file.clang_bin
     tc_root = clang_bin.dirname[:-len("/bin")]
-    dax_flag = "-DWASM_RT_DAX=1" if ctx.attr.dax else ""
-    mem_mib = ctx.attr.default_mem_mib
+    host_srcs = [
+        f
+        for f in ctx.files.host
+        if f.extension == "c" and (not lib or f.basename not in ("main.c", "fd_disk.c"))
+    ]
+    cflags = _FUSED_W2C_CFLAGS + (
+        _FUSED_W2C_RELEASE_CFLAGS if ctx.attr.release else _FUSED_W2C_TEST_CFLAGS
+    )
+    if not ctx.attr.release and (ctx.attr.instrument or ctx.file.profile):
+        fail("{}: profile-guided builds are release builds".format(ctx.label))
+    if ctx.attr.sanitizer and ctx.attr.release:
+        fail("{}: sanitizer builds require release = False".format(ctx.label))
+    lto = "1" if ctx.attr.release else "0"
+    if ctx.attr.dax:
+        cflags.append("-DWASM_RT_DAX=1")
+    if ctx.attr.instrument and ctx.file.profile:
+        fail("{}: instrument (to train a profile) or profile (to use one), not both".format(ctx.label))
+    if ctx.attr.instrument and lib:
+        fail("{}: an instrumented build trains as an executable (kind = \"bin\")".format(ctx.label))
+    link_flags = []
+    if not ctx.attr.release and not lib:
+        # Export global text symbols (including all w2c_uk_* shard functions) to .dynsym so
+        # dladdr() symbolizes guest+kernel stack traces in-process with zero external tools.
+        link_flags.append("-Wl,--export-dynamic")
+    if ctx.attr.instrument:
+        # Every CPU's thread counts at once.
+        cflags += ["-fprofile-generate", "-fprofile-update=atomic"]
+        link_flags.append("-fprofile-generate")
+    if ctx.file.profile:
+        # A profile from another build of the same module: its functions are these, but what
+        # changed since is optimized without it, which is no error.
+        cflags += [
+            "-fprofile-use=$root/" + ctx.file.profile.path,
+            "-Wno-profile-instr-unprofiled",
+            "-Wno-profile-instr-out-of-date",
+            "-Wno-backend-plugin",
+        ]
 
-    cmd = """set -euo pipefail
+    module_cflags = list(cflags)
+    rt_cflags = list(cflags)
+    host_cflags = list(cflags)
+    if ctx.attr.sanitizer == "asan":
+        san = ["-fsanitize=address,undefined", "-fno-sanitize-recover=undefined"]
+        rt_cflags += san
+        host_cflags += san
+        link_flags += ["-fsanitize=address,undefined"]
+    elif ctx.attr.sanitizer == "tsan":
+        # Instrument gpl/host and the wasm2c runtime, not uk*.c: Linux's READ_ONCE/WRITE_ONCE
+        # compile to non-atomic Wasm loads/stores under WASM_RT_FAST_SHARED_MEM=1, which TSan
+        # would report as thousands of benign kernel RCU/scheduler races.
+        san = ["-fsanitize=thread"]
+        rt_cflags += san
+        host_cflags += san
+        link_flags += san
+
+    # Two actions, so that a change to the host recompiles the host alone: the module (wasm2c's
+    # output and its runtime, compiled: the bulk of the work, which depends on the module and the
+    # flags alone), then the host and the link. Every source is compiled by the same relative path,
+    # whichever sandbox and temporary directory this is: a static function's profile name has its
+    # file's path in it, so that a profile trained on one build finds its functions in another.
+    module = ctx.actions.declare_directory("out/{}.module".format(ctx.label.name))
+    prelude = """set -euo pipefail
 root="$PWD"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
-
 tc="$root/{tc_root}"
 export LD_LIBRARY_PATH="$tc/lib:${{LD_LIBRARY_PATH:-}}"
 cc="$tc/bin/clang"
-ar="$tc/bin/llvm-ar"
 jobs="${{CLADEFS_UNKERNEL_JOBS:-$(nproc)}}"
 
-"$root/{wasm2c}" "$root/{vmlinux}" \\
-    --no-debug-names \\
-    --module-name=uk \\
-    --num-outputs={shards} \\
-    -o "$work/uk.c"
+# Compiles "$@" (paths relative to $work) to $work/<name>.o, $jobs at once.
+compile_all() {{
+    local pids=() src
+    for src in "$@"; do
+        "$cc" "${{flags[@]}}" ${{extra[@]+"${{extra[@]}}"}} -c "$src" -o "$(tr / _ <<<"$src").o" &
+        pids+=($!)
+        if [[ ${{#pids[@]}} -ge $jobs ]]; then
+            wait "${{pids[0]}}"
+            pids=("${{pids[@]:1}}")
+        fi
+    done
+    local pid
+    for pid in "${{pids[@]}}"; do wait "$pid"; done
+}}
+""".format(tc_root = tc_root)
 
-cat > "$work/uk_embedded_meta.c" <<'EOF'
-#include <stddef.h>
-const unsigned char uk_embedded_initrd[1] = {{0}};
-const size_t uk_embedded_initrd_len = 0ULL;
-const char uk_embedded_cmdline[] = "console=hvc0 quiet";
-const size_t uk_embedded_mem_mib = {mem_mib}ULL;
-EOF
-
-rt_dir="$root/gpl/wabt/wasm2c"
-inc_dir="$root/gpl/unkernel/unikernel/include"
-simde_dir="$root/gpl/wabt/third_party/simde"
-cp "$root/gpl/unkernel/unikernel/tools/wasm2c-host.c" "$work/wasm2c-host.c"
-# Expose full DAX linear-memory pages via `memory.size` (so Linux `arch/wasm` sets
-# `wasm_linear_end = dax_total_bytes` for `kwdax` windows at >= 4 GiB) while keeping
-# `mem.size = ram_bytes` so RAM accesses stay on the fast path and DAX accesses fault through
-# `wasm_rt_dax_slow_check`.
-python3 - "$work/wasm2c-host.c" <<'PY'
-import pathlib, sys
-p = pathlib.Path(sys.argv[1])
-old = "\\t\\tvm->env.mem.pages = pages;\\n\\t\\tvm->env.mem.max_pages = pages;\\n\\t\\tvm->env.mem.size = ram_bytes;"
-new = "\\t\\tu64 total_pages = vm->dax_total_bytes / 65536ULL;\\n\\t\\tvm->env.mem.pages = total_pages;\\n\\t\\tvm->env.mem.max_pages = total_pages;\\n\\t\\tvm->env.mem.size = ram_bytes;"
-text = p.read_text()
-if old not in text:
-    raise SystemExit("expected DAX mem.pages initialization in wasm2c-host.c")
-p.write_text(text.replace(old, new, 1))
-PY
-host_c="$work/wasm2c-host.c"
-
-base_flags=(
-    -O3
-    -fstack-protector-strong
-    -ftrivial-auto-var-init=zero
-    -DKW_W2C_LIB=1
-    -DWASM_RT_SKIP_SIGNAL_RECOVERY=1
-    -DWASM_RT_FIXED_MEMORY_SIZE=1
-    -DWASM_RT_SINGLE_THREAD_UNWIND=1
-    {dax_flag}
-    "-I$rt_dir"
-    "-I$inc_dir"
-    "-I$work"
-)
-if [[ -d "$simde_dir" ]]; then
-    base_flags+=("-I$simde_dir")
+    module_cmd = prelude + """
+module="$root/{vmlinux}"
+if [[ -z "{debug_names}" ]]; then
+    # A test's build names its functions after the module's: its function names alone, counted
+    # anew (wasm_function_names.py says why).
+    python3 "$root/{function_names}" "$module" "$work/named.wasm"
+    module="$work/named.wasm"
 fi
-
-# Compile runtime, host, meta, and sharded generated C files in parallel.
-srcs=(
-    "$rt_dir/wasm-rt-impl.c"
-    "$rt_dir/wasm-rt-mem-impl.c"
-    "$rt_dir/wasm-rt-exceptions-impl.c"
-    "$host_c"
-    "$work/uk_embedded_meta.c"
-)
-for f in "$work"/uk.c "$work"/uk_*.c; do
-    [[ -f "$f" ]] || continue
-    [[ "$f" == "$work/uk_embedded_meta.c" ]] && continue
-    srcs+=("$f")
-done
-
-pids=()
-objs=()
-idx=0
-for src in "${{srcs[@]}}"; do
-    obj="$work/obj_${{idx}}.o"
-    objs+=("$obj")
-    idx=$((idx + 1))
-    extra=()
-    if [[ "$src" == "$work/uk"* && "$src" != "$work/uk_embedded_meta.c" ]]; then
-        extra+=(-Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable -Wno-parentheses-equality)
-    fi
-    "$cc" "${{base_flags[@]}}" ${{extra[@]+"${{extra[@]}}"}} -c "$src" -o "$obj" &
-    pids+=($!)
-    if [[ ${{#pids[@]}} -ge $jobs ]]; then
-        wait "${{pids[0]}}"
-        pids=("${{pids[@]:1}}")
-    fi
-done
-for pid in "${{pids[@]}}"; do
-    wait "$pid"
-done
-
-"$ar" rcs "$root/{out_lib}" "${{objs[@]}}"
+"$root/{wasm2c}" "$module" --enable-threads {debug_names} --module-name=uk \\
+    --num-outputs={shards} -o "$work/uk.c"
+mkdir -p "$work/rt"
+cp -R "$root/{wabt}/wasm2c/." "$work/rt/"
+cd "$work"
+flags=({module_cflags} -Irt "-I$root/{wabt}/third_party/simde" -I.)
+# wasm2c's output: what it leaves unused is no warning of ours.
+extra=(-Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable -Wno-parentheses-equality)
+compile_all uk*.c
+flags=({rt_cflags} -Irt "-I$root/{wabt}/third_party/simde" -I.)
+extra=()
+compile_all rt/wasm-rt-impl.c rt/wasm-rt-mem-impl.c rt/wasm-rt-exceptions-impl.c
+out="$root/{module}"
+mkdir -p "$out/rt"
+cp uk.h *.o "$out/"
+cp rt/*.h "$out/rt/"
 """.format(
-        tc_root = tc_root,
         wasm2c = ctx.file.wasm2c.path,
         vmlinux = ctx.file.vmlinux.path,
         shards = ctx.attr.shards,
-        mem_mib = mem_mib,
-        dax_flag = dax_flag,
-        out_lib = out_lib.path,
+        wabt = ctx.file.wabt.path,
+        module_cflags = " ".join(['"{}"'.format(f) for f in module_cflags]),
+        rt_cflags = " ".join(['"{}"'.format(f) for f in rt_cflags]),
+        module = module.path,
+        # A test's build keeps the module's function names, for its backtraces; a shipped one
+        # (and a PGO training build, whose profile a shipped one reads) doesn't.
+        debug_names = "--no-debug-names" if ctx.attr.release else "",
+        function_names = ctx.file._function_names.path,
     )
-
     ctx.actions.run_shell(
-        inputs = ctx.files.runtime_srcs + ctx.files.llvm_toolchain + [
+        inputs = ctx.files.llvm_toolchain + ctx.files.profile + [
             ctx.file.wasm2c,
             ctx.file.vmlinux,
+            ctx.file.wabt,
+            ctx.file._function_names,
             clang_bin,
         ],
-        outputs = [out_lib],
-        command = cmd,
+        outputs = [module],
+        command = module_cmd,
         use_default_shell_env = True,
-        mnemonic = "UnkernelW2cLib",
-        progress_message = "Transpiling & compiling lib{}.a (wasm2c AOT, dax={})".format(
-            ctx.attr.lib_name,
-            ctx.attr.dax,
-        ),
+        mnemonic = "UnkernelFusedModule",
+        progress_message = "wasm2c and compiling the fused module: {}".format(ctx.attr.out_name),
     )
-    return [DefaultInfo(files = depset([out_lib]))]
 
-unkernel_w2c_archive = rule(
-    implementation = _unkernel_w2c_archive_impl,
+    link_cmd = prelude + """
+mkdir -p "$work/host"
+for f in {host_files}; do cp "$root/$f" "$work/host/"; done
+cd "$work"
+flags=({cflags} -I"$root/{module}/rt" "-I$root/{wabt}/third_party/simde" -Ihost -I"$root/{module}")
+extra=(-Wall -Wextra -Werror)
+srcs=()
+for f in {host_srcs}; do srcs+=("host/$(basename "$f")"); done
+compile_all "${{srcs[@]}}"
+objs=("$root/{module}"/*.o "$work"/host_*.o)
+
+# The link optimizes across the shards (ThinLTO) on release builds, with LLVM's own lld, whose
+# LLVM wrote the bitcode. A library is one relocatable object of native code, which any linker takes.
+if [[ {lib} == 1 ]]; then
+    if [[ {lto} == 1 ]]; then
+        "$tc/bin/ld.lld" -r --lto-O3 --thinlto-jobs="$jobs" -o "$work/uk-lto.o" "${{objs[@]}}"
+    else
+        "$tc/bin/ld.lld" -r -o "$work/uk-lto.o" "${{objs[@]}}"
+    fi
+    "$tc/bin/llvm-ar" rcs "$root/{out}" "$work/uk-lto.o"
+else
+    lto_flags=()
+    [[ {lto} == 1 ]] && lto_flags=(-O3 -flto=thin -Wl,--thinlto-jobs="$jobs")
+    "$cc" ${{lto_flags[@]+"${{lto_flags[@]}}"}} -fuse-ld=lld --ld-path="$tc/bin/ld.lld" \\
+        {link_flags} "${{objs[@]}}" -lpthread -lm -ldl -o "$root/{out}"
+    chmod 755 "$root/{out}"
+fi
+""".format(
+        wabt = ctx.file.wabt.path,
+        cflags = " ".join(['"{}"'.format(f) for f in host_cflags]),
+        module = module.path,
+        link_flags = _sh_words(link_flags),
+        host_srcs = _sh_words([f.path for f in host_srcs]),
+        host_files = _sh_words([f.path for f in ctx.files.host]),
+        lib = 1 if lib else 0,
+        lto = lto,
+        out = out.path,
+    )
+    ctx.actions.run_shell(
+        inputs = ctx.files.host + ctx.files.llvm_toolchain + ctx.files.profile + [
+            module,
+            ctx.file.wabt,
+            clang_bin,
+        ],
+        outputs = [out],
+        command = link_cmd,
+        use_default_shell_env = True,
+        mnemonic = "UnkernelFusedW2c",
+        progress_message = "The host and the link: {} ({})".format(ctx.attr.out_name, ctx.attr.kind),
+    )
+    if lib:
+        return [DefaultInfo(files = depset([out]))]
+    return [DefaultInfo(files = depset([out]), executable = out)]
+
+unkernel_fused_w2c = rule(
+    implementation = _unkernel_fused_w2c_impl,
     attrs = {
-        "vmlinux": attr.label(mandatory = True, allow_single_file = True),
+        "vmlinux": attr.label(
+            mandatory = True,
+            allow_single_file = True,
+            doc = "The fused guest's module (unkernel_fused_guest).",
+        ),
         "wasm2c": attr.label(mandatory = True, allow_single_file = True),
-        "runtime_srcs": attr.label_list(mandatory = True, allow_files = True),
-        "lib_name": attr.string(default = "unkernel_dax_w2c"),
-        "dax": attr.bool(default = True),
+        "wabt": attr.label(
+            mandatory = True,
+            allow_single_file = True,
+            doc = "Patched wabt (unkernel_wabt): wasm2c's runtime.",
+        ),
+        "host": attr.label(
+            default = "//gpl/host:srcs",
+            allow_files = True,
+            doc = "The host (gpl/host): one thread per CPU.",
+        ),
+        "kind": attr.string(
+            default = "bin",
+            values = ["bin", "lib"],
+            doc = "bin: an executable (gpl/host/main.c); lib: a static library, lib<out_name>.a.",
+        ),
+        "out_name": attr.string(mandatory = True),
+        "dax": attr.bool(default = False, doc = "kwdax's windows (-DWASM_RT_DAX)."),
+        "_function_names": attr.label(
+            default = "//tools/bazel:wasm_function_names.py",
+            allow_single_file = True,
+        ),
+        "release": attr.bool(
+            default = True,
+            doc = "Optimized as shipped (-O3, ThinLTO); False: a test's, quick to build (-O1).",
+        ),
+        "sanitizer": attr.string(
+            default = "",
+            values = ["", "asan", "tsan"],
+            doc = "Optional sanitizer for non-release builds: asan (ASan+UBSan on host/rt) or tsan (TSan on host/rt/module).",
+        ),
+        "instrument": attr.bool(
+            default = False,
+            doc = "Count what runs (-fprofile-generate), for unkernel_pgo_profile to train on.",
+        ),
+        "profile": attr.label(
+            allow_single_file = [".profdata"],
+            doc = "Optimize with this profile (-fprofile-use): unkernel_pgo_profile's.",
+        ),
+        # One count for every build a profile passes between: a shard's file name is in its static
+        # functions' profile names.
         "shards": attr.int(default = 32),
-        "default_mem_mib": attr.int(default = 256),
         "llvm_toolchain": attr.label(
             default = "@unkernel_llvm_toolchain//:all",
             allow_files = True,
@@ -752,147 +1228,71 @@ unkernel_w2c_archive = rule(
             allow_single_file = True,
         ),
     },
-    doc = "Transpiles a wasm64 vmlinux via wasm2c and compiles a static library archive (zero Node.js).",
+    doc = "A fused guest compiled by wasm2c with cladefs's host: an executable or a library.",
 )
 
-def _unkernel_w2c_bin_impl(ctx):
-    out_bin = ctx.actions.declare_file("out/{}".format(ctx.attr.bin_name))
+def _unkernel_pgo_profile_impl(ctx):
+    out = ctx.actions.declare_file("{}.profdata".format(ctx.label.name))
     clang_bin = ctx.file.clang_bin
     tc_root = clang_bin.dirname[:-len("/bin")]
-    rust_lld, rust_files = _rust_lld(ctx)
-
     cmd = """set -euo pipefail
 root="$PWD"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
-
 tc="$root/{tc_root}"
 export LD_LIBRARY_PATH="$tc/lib:${{LD_LIBRARY_PATH:-}}"
-cc="$tc/bin/clang"
-jobs="${{CLADEFS_UNKERNEL_JOBS:-$(nproc)}}"
 
-"$root/{wasm2c}" "$root/{vmlinux}" \\
-    --no-debug-names \\
-    --module-name=uk \\
-    --num-outputs={shards} \\
-    -o "$work/uk.c"
+# The training disk: a fresh XFS (mkfs.xfs from the build host's xfsprogs, scripts/host-packages.txt,
+# as the kernel's other host tools are), which the workload mounts and fills. It is in sbin, which
+# an action's PATH may leave out.
+mkfs_xfs="$(command -v mkfs.xfs || true)"
+for d in /usr/sbin /sbin; do [[ -n "$mkfs_xfs" ]] || {{ [[ -x "$d/mkfs.xfs" ]] && mkfs_xfs="$d/mkfs.xfs"; }}; done
+[[ -n "$mkfs_xfs" ]] || {{ echo "PGO training needs mkfs.xfs (xfsprogs) on the build host" >&2; exit 1; }}
+truncate -s {disk_mib}M "$work/train.img"
+"$mkfs_xfs" -q -f "$work/train.img"
 
-cat > "$work/uk_embedded_meta.c" <<'EOF'
-#include <stddef.h>
-const unsigned char uk_embedded_initrd[1] = {{0}};
-const size_t uk_embedded_initrd_len = 0ULL;
-const char uk_embedded_cmdline[] = "console=hvc0 quiet";
-const size_t uk_embedded_mem_mib = 128ULL;
-EOF
-
-rt_dir="$root/gpl/wabt/wasm2c"
-inc_dir="$root/gpl/unkernel/unikernel/include"
-simde_dir="$root/gpl/wabt/third_party/simde"
-cp "$root/gpl/unkernel/unikernel/tools/wasm2c-host.c" "$work/wasm2c-host.c"
-# Expose full DAX linear-memory pages via `memory.size` (so Linux `arch/wasm` sets
-# `wasm_linear_end = dax_total_bytes` for `kwdax` windows at >= 4 GiB) while keeping
-# `mem.size = ram_bytes` so RAM accesses stay on the fast path and DAX accesses fault through
-# `wasm_rt_dax_slow_check`.
-python3 - "$work/wasm2c-host.c" <<'PY'
-import pathlib, sys
-p = pathlib.Path(sys.argv[1])
-old = "\\t\\tvm->env.mem.pages = pages;\\n\\t\\tvm->env.mem.max_pages = pages;\\n\\t\\tvm->env.mem.size = ram_bytes;"
-new = "\\t\\tu64 total_pages = vm->dax_total_bytes / 65536ULL;\\n\\t\\tvm->env.mem.pages = total_pages;\\n\\t\\tvm->env.mem.max_pages = total_pages;\\n\\t\\tvm->env.mem.size = ram_bytes;"
-text = p.read_text()
-if old not in text:
-    raise SystemExit("expected DAX mem.pages initialization in wasm2c-host.c")
-p.write_text(text.replace(old, new, 1))
-PY
-host_c="$work/wasm2c-host.c"
-
-base_flags=(
-    -O3
-    -fstack-protector-strong
-    -ftrivial-auto-var-init=zero
-    -DWASM_RT_FIXED_MEMORY_SIZE=1
-    -DWASM_RT_SINGLE_THREAD_UNWIND=1
-    "-I$rt_dir"
-    "-I$inc_dir"
-    "-I$work"
-)
-if [[ -d "$simde_dir" ]]; then
-    base_flags+=("-I$simde_dir")
-fi
-
-srcs=(
-    "$rt_dir/wasm-rt-impl.c"
-    "$rt_dir/wasm-rt-mem-impl.c"
-    "$rt_dir/wasm-rt-exceptions-impl.c"
-    "$host_c"
-    "$work/uk_embedded_meta.c"
-)
-for f in "$work"/uk.c "$work"/uk_*.c; do
-    [[ -f "$f" ]] || continue
-    [[ "$f" == "$work/uk_embedded_meta.c" ]] && continue
-    srcs+=("$f")
-done
-
-pids=()
-objs=()
-idx=0
-for src in "${{srcs[@]}}"; do
-    obj="$work/obj_${{idx}}.o"
-    objs+=("$obj")
-    idx=$((idx + 1))
-    extra=()
-    if [[ "$src" == "$work/uk"* && "$src" != "$work/uk_embedded_meta.c" ]]; then
-        extra+=(-Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable -Wno-parentheses-equality)
-    fi
-    "$cc" "${{base_flags[@]}}" ${{extra[@]+"${{extra[@]}}"}} -c "$src" -o "$obj" &
-    pids+=($!)
-    if [[ ${{#pids[@]}} -ge $jobs ]]; then
-        wait "${{pids[0]}}"
-        pids=("${{pids[@]:1}}")
-    fi
-done
-for pid in "${{pids[@]}}"; do
-    wait "$pid"
-done
-
-"$cc" -O3 --ld-path="$root/{rust_lld}" "${{objs[@]}}" -lpthread -lm -o "$root/{out_bin}"
-chmod 755 "$root/{out_bin}"
+LLVM_PROFILE_FILE="$work/train-%p-%m.profraw" timeout {timeout} \\
+    "$root/{bin}" --mem {mem_mib} --cpus {cpus} --disk "$work/train.img" -- {workload} \\
+    >"$work/console" 2>&1 || {{ tail -40 "$work/console" >&2; exit 1; }}
+grep -q "TRAIN-OK" "$work/console" || {{ tail -40 "$work/console" >&2; exit 1; }}
+"$tc/bin/llvm-profdata" merge -o "$root/{out}" "$work"/train-*.profraw
 """.format(
         tc_root = tc_root,
-        rust_lld = rust_lld.path,
-        wasm2c = ctx.file.wasm2c.path,
-        vmlinux = ctx.file.vmlinux.path,
-        shards = ctx.attr.shards,
-        out_bin = out_bin.path,
+        disk_mib = ctx.attr.disk_mib,
+        timeout = ctx.attr.timeout_seconds,
+        bin = ctx.executable.instrumented.path,
+        mem_mib = ctx.attr.mem_mib,
+        cpus = ctx.attr.cpus,
+        workload = _sh_words(ctx.attr.workload),
+        out = out.path,
     )
-
     ctx.actions.run_shell(
-        inputs = depset(
-            direct = ctx.files.runtime_srcs + ctx.files.llvm_toolchain + [
-                ctx.file.wasm2c,
-                ctx.file.vmlinux,
-                clang_bin,
-            ],
-            transitive = [rust_files],
-        ),
-        outputs = [out_bin],
+        inputs = ctx.files.llvm_toolchain + [ctx.executable.instrumented, clang_bin],
+        outputs = [out],
         command = cmd,
         use_default_shell_env = True,
-        mnemonic = "UnkernelW2cBin",
-        progress_message = "Transpiling & linking {} (wasm2c AOT, zero Node.js)".format(
-            ctx.attr.bin_name,
-        ),
+        mnemonic = "UnkernelPgoProfile",
+        progress_message = "Training a profile on {}".format(ctx.attr.instrumented.label),
     )
-    return [DefaultInfo(files = depset([out_bin]), executable = out_bin)]
+    return [DefaultInfo(files = depset([out]))]
 
-unkernel_w2c_bin = rule(
-    implementation = _unkernel_w2c_bin_impl,
-    toolchains = ["@rules_rust//rust:toolchain_type"],
+unkernel_pgo_profile = rule(
+    implementation = _unkernel_pgo_profile_impl,
     attrs = {
-        "vmlinux": attr.label(mandatory = True, allow_single_file = True),
-        "wasm2c": attr.label(mandatory = True, allow_single_file = True),
-        "runtime_srcs": attr.label_list(mandatory = True, allow_files = True),
-        "bin_name": attr.string(default = "unkernel-fs-hardened"),
-        "shards": attr.int(default = 16),
+        "instrumented": attr.label(
+            mandatory = True,
+            executable = True,
+            cfg = "exec",
+            doc = "An instrumented fused guest (unkernel_fused_w2c, instrument = True).",
+        ),
+        "workload": attr.string_list(
+            mandatory = True,
+            doc = "The guest program's arguments (after the kernel command line's `--`); the disk is /dev/wda.",
+        ),
+        "mem_mib": attr.int(default = 512),
+        "cpus": attr.int(default = 4),
+        "disk_mib": attr.int(default = 1024),
+        "timeout_seconds": attr.int(default = 600),
         "llvm_toolchain": attr.label(
             default = "@unkernel_llvm_toolchain//:all",
             allow_files = True,
@@ -902,5 +1302,5 @@ unkernel_w2c_bin = rule(
             allow_single_file = True,
         ),
     },
-    doc = "Transpiles a wasm64 vmlinux via wasm2c and links a standalone executable (zero Node.js).",
+    doc = "Trains a PGO profile: runs an instrumented fused guest on a workload, merges what it counted.",
 )

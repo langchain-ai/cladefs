@@ -407,27 +407,30 @@ aarch64 emulator, `kwemu`, neither its interpreter nor its JIT. Every unkernel h
 way semistrict/rekernel builds its unikernels:
 
 1. the program is compiled to `wasm64-unknown-linux-musl` against `gpl/unkernel`'s wasm64 musl
-   (`unikernel/`);
-2. it is linked into the Linux `arch/wasm` kernel in its unikernel mode (`CONFIG_KW_UNIKERNEL`),
-   so a system call is a call to `kw_uk_syscall`;
-3. `wasm2c` compiles the fused module ahead of time, with ThinLTO and PGO.
+   (`unikernel/`); Rust's std for that target is built from the toolchain's own rust-src
+   (`//tools/rust_wasm64`, `tools/bazel/rust_wasm64.bzl`);
+2. it is linked into the Linux `arch/wasm` kernel in its unikernel mode (`CONFIG_KW_UNIKERNEL`,
+   SMP), so a system call is a call to `kw_uk_syscall`;
+3. `wasm2c` compiles the fused module ahead of time, with ThinLTO and PGO, and cladefs's host
+   (`gpl/host`) runs it, each CPU a thread with an instance of its own over the one memory.
 
-An emulator costs every operation a tenant makes an Arm interpreter's work: cladefs builds
-kwemu without its JIT (`unkernel_kwemu`'s `jit = False`), so every instruction is interpreted,
-and turning the JIT on would generate code at run time inside the process meant to hold a
-compromised guest.
+The one guest program is `cladefs-guest` (`crates/cladefs_guest`): `lisafsd`, `9pd` and `nfsd`
+are its subcommands, each a crate's `daemon::run`, so that one kernel serves all three
+(`//gpl:cladefs-guest-wasm`). Nothing builds kwemu; `scripts/tests/test_no_kwemu.py` refuses its
+return to a build rule, a configuration, CI or a script.
 
-- **No new aarch64 guest.** Don't build a guest program with `--config=musl-aarch64`, put an ELF
-  into a helper's initramfs, or enable kwemu in a kernel config. A guest that needs a program
-  gets it built for wasm64 and fused in.
+An emulator costs every operation a tenant makes an Arm interpreter's work, and a JIT would
+generate code at run time inside the process meant to hold a compromised guest.
+
+- **No aarch64 guest.** Don't build a guest program with `--config=musl-aarch64`, give a helper an
+  initramfs, or enable kwemu in a kernel config. A guest that needs a program gets it compiled
+  for wasm64 and fused in, as a subcommand of `cladefs-guest` or a program of its own.
 - **No tool binaries in a guest.** Guests serve XFS alone (the Mac FSKit's ext4, exFAT and NTFS
-  go, board 18850). An XFS is made by stamping a template on the host and growing it in the guest
-  (`XFS_IOC_FSGROWFSDATA`), as rekernel does, never by `mkfs.xfs`.
-- **Today's users are the migration's.** Until board 18844's subtasks land, `cladefs-lisafsd`,
-  `cladefs-9pd` and `cladefs-nfsd` still run under kwemu (`validate_aarch64_elf` in
-  `cladefs_gofer::runtime` and `cladefs_fskit::volume` checks for them). A change may keep them
-  working, but adds no new use of kwemu. Board 18852 removes kwemu and adds a check that refuses
-  its return.
+  went, board 18850). An XFS is made by stamping a template on the host and growing it in the
+  guest (`XFS_IOC_FSGROWFSDATA`), as rekernel does, never by `mkfs.xfs`.
+- **A guest's threads run on every CPU.** unkernel's unikernel kept a program's threads on their
+  creator's CPU, for rekernel's process per CPU; cladefs's host runs a thread per CPU, and
+  `gpl/patches/0003` spreads new threads over the online CPUs, with a thread pointer per CPU.
 
 ## libmachine: the library VMM for the Mac beside Firecracker
 

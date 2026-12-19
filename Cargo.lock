@@ -1170,6 +1170,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "cladefs_guest"
+version = "0.1.0"
+dependencies = [
+ "cladefs_9p_guest",
+ "cladefs_lisafs_guest",
+ "cladefs_nfs_guest",
+ "libc",
+]
+
+[[package]]
 name = "cladefs_lisafs_guest"
 version = "0.1.0"
 dependencies = [
@@ -1933,6 +1943,10 @@ name = "funty"
 version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e6d5a32815ae3f33302d95fdcb2ce17862f8c65363dcfd29360480ba1001fc9c"
+
+[[package]]
+name = "fused_guest"
+version = "0.1.0"
 
 [[package]]
 name = "fuser"

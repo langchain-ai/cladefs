@@ -1,0 +1,183 @@
+# SPDX-License-Identifier: GPL-2.0
+# Copyright 2026 The cladefs Authors.
+From: cladefs Authors <cladefs@semistrict.com>
+Subject: [PATCH] wasm: unikernel: publish clone tid before wake and unmap before clear_child_tid
+
+Found by multi-CPU ABI torture under host preemption (taskset -c 0 on 4 vCPUs):
+
+1. kw_uk_clone() wrote *ptid (CLONE_PARENT_SETTID) only AFTER kw_uk_clone_pinned() called
+   wake_up_new_task(p). Under host preemption on SMP, a short-lived child on another CPU could
+   run and reach musl's __pthread_exit() -> __tl_lock() while new->tid was still 0. Because
+   __tl_lock() does a_cas(&__thread_list_lock, 0, tid), a child with tid == 0 entered the
+   critical section with __thread_list_lock still 0, breaking mutual exclusion on the thread
+   list, corrupting self->next/prev (causing live threads to see self->next == self and call
+   exit(0) -> __stdio_exit() -> deadlock), and risking a post-exit UAF write in the parent.
+
+   Publish both CLONE_PARENT_SETTID (*parent_tid) and CLONE_CHILD_SETTID (*child_tid) with
+   smp_store_release() inside kw_uk_clone_pinned() BEFORE wake_up_new_task(p), matching Linux
+   copy_process(), and validate ptid/ctid bounds and alignment up front in kw_uk_clone().
+
+2. kw_uk_finish_thread() cleared and woke uk_clear_child_tid (musl's &__thread_list_lock)
+   BEFORE unmapping unmap_base / current->thread.uk_stack. Unmap the thread stack first (while
+   running on the kernel stack) and release uk_clear_child_tid last with smp_store_release(),
+   matching Linux's __unmapself (munmap then exit).
+
+---
+ arch/wasm/kernel/unikernel.c | 67 +++++++++++++++++++++++++++++++++++---------
+ kernel/fork.c                | 15 +++++++++-
+ 2 files changed, 67 insertions(+), 15 deletions(-)
+
+diff --git a/arch/wasm/kernel/unikernel.c b/arch/wasm/kernel/unikernel.c
+index 4f035d6..9f51612 100644
+--- a/arch/wasm/kernel/unikernel.c
++++ b/arch/wasm/kernel/unikernel.c
+@@ -66,7 +66,8 @@ extern void * const sys_call_table[];
+ extern char __uk_cow_start[] __weak;
+ extern struct task_struct *kw_uk_fork_prepare(unsigned long clone_flags, int target_cpu);
+ extern void kw_uk_fork_wake(struct task_struct *p);
+-extern pid_t kw_uk_clone_pinned(struct kernel_clone_args *args, int target_cpu);
++extern pid_t kw_uk_clone_pinned(struct kernel_clone_args *args, int target_cpu,
++				int *parent_tid, int *child_tid);
+ extern void schedule_tail(struct task_struct *prev);
+ extern void *wasm_arch_uk_fork(int child_cpu, struct task_struct *idle,
+ 			       struct task_struct *child, int *is_child_out);
+@@ -1503,20 +1504,47 @@ static int uk_deliver_pending_signals(long *retp)
+  * ------------------------------------------------------------------------- */
+ void __noreturn kw_uk_finish_thread(void *unmap_base, unsigned long unmap_size)
+ {
+-	if (current->thread.uk_clear_child_tid) {
+-		int *tidp = (int *)current->thread.uk_clear_child_tid;
+-		current->thread.uk_clear_child_tid = NULL;
+-		WRITE_ONCE(*tidp, 0);
+-		uk_futex_wake_addr(tidp, 1);
+-	}
++	void *owned_stack = current->thread.uk_stack;
++	size_t owned_stack_size = current->thread.uk_stack_size;
++	bool unmap_freed = false;
++	bool stack_freed = false;
++
+ 	if (unmap_base && unmap_size)
+-		uk_sys_munmap((unsigned long)unmap_base, unmap_size);
++		unmap_freed = (uk_sys_munmap((unsigned long)unmap_base, unmap_size) == 0);
+ 	if (current->thread.uk_stack) {
+ 		void *s = current->thread.uk_stack;
+ 		size_t sz = current->thread.uk_stack_size;
+ 		current->thread.uk_stack = NULL;
+ 		current->thread.uk_stack_size = 0;
+-		uk_sys_munmap((unsigned long)s, sz);
++		stack_freed = (uk_sys_munmap((unsigned long)s, sz) == 0);
++	}
++	if (current->thread.uk_clear_child_tid) {
++		int *tidp = (int *)current->thread.uk_clear_child_tid;
++		unsigned long taddr = (unsigned long)tidp;
++		unsigned long ub = (unsigned long)unmap_base;
++		unsigned long os = (unsigned long)owned_stack;
++		bool freed = false;
++
++		current->thread.uk_clear_child_tid = NULL;
++		if (uk_valid_ram_range(taddr, sizeof(*tidp)) &&
++		    ((taddr & (sizeof(*tidp) - 1)) == 0)) {
++			/*
++			 * Do not write into memory we just unmapped above (a non-musl caller whose
++			 * clear_child_tid lived inside the thread's own stack/TCB mapping).
++			 */
++			if (unmap_freed && unmap_base && unmap_size &&
++			    uk_valid_ram_range(ub, unmap_size) &&
++			    taddr + sizeof(*tidp) > ub && taddr < ub + unmap_size)
++				freed = true;
++			if (stack_freed && owned_stack && owned_stack_size &&
++			    uk_valid_ram_range(os, owned_stack_size) &&
++			    taddr + sizeof(*tidp) > os && taddr < os + owned_stack_size)
++				freed = true;
++			if (!freed) {
++				smp_store_release(tidp, 0);
++				uk_futex_wake_addr(tidp, 1);
++			}
++		}
+ 	}
+ 	kthread_exit(0);
+ }
+@@ -1559,8 +1587,6 @@ static int uk_thread_entry(void *p)
+ 	kw_uk_tls_store(ctx->tls);
+ 	current->thread.uk_stack = ctx->owned_stack;
+ 	current->thread.uk_stack_size = ctx->owned_stack_size;
+-	if ((ctx->flags & CLONE_CHILD_SETTID) && ctx->ctid)
+-		WRITE_ONCE(*ctx->ctid, task_pid_vnr(current));
+ 	if ((ctx->flags & CLONE_CHILD_CLEARTID) && ctx->ctid)
+ 		current->thread.uk_clear_child_tid = (int __user *)ctx->ctid;
+ 
+@@ -1600,9 +1626,24 @@ long kw_uk_clone(int (*fn)(void *), void *stack, int flags, void *arg,
+ 		.kthread = 1,
+ 	};
+ 	pid_t tid;
++	int *parent_tid = NULL;
++	int *child_tid = NULL;
+ 
+ 	if (!fn)
+ 		return -EINVAL;
++	if ((flags & CLONE_PARENT_SETTID) && ptid) {
++		if (!uk_valid_ram_range((unsigned long)ptid, sizeof(*ptid)) ||
++		    (((unsigned long)ptid & (sizeof(*ptid) - 1)) != 0))
++			return -EFAULT;
++		parent_tid = ptid;
++	}
++	if ((flags & (CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID)) && ctid) {
++		if (!uk_valid_ram_range((unsigned long)ctid, sizeof(*ctid)) ||
++		    (((unsigned long)ctid & (sizeof(*ctid) - 1)) != 0))
++			return -EFAULT;
++		if (flags & CLONE_CHILD_SETTID)
++			child_tid = ctid;
++	}
+ 
+ 	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
+ 	if (!ctx)
+@@ -1631,15 +1672,13 @@ long kw_uk_clone(int (*fn)(void *), void *stack, int flags, void *arg,
+ 	}
+ 
+ 	kargs.fn_arg = ctx;
+-	tid = kw_uk_clone_pinned(&kargs, uk_thread_cpu());
++	tid = kw_uk_clone_pinned(&kargs, uk_thread_cpu(), parent_tid, child_tid);
+ 	if (tid < 0) {
+ 		if (ctx->owned_stack)
+ 			uk_sys_munmap((unsigned long)ctx->owned_stack, ctx->owned_stack_size);
+ 		kfree(ctx);
+ 		return tid;
+ 	}
+-	if ((flags & CLONE_PARENT_SETTID) && ptid)
+-		WRITE_ONCE(*ptid, tid);
+ 	return tid;
+ }
+ 
+diff --git a/kernel/fork.c b/kernel/fork.c
+index d176b39..ab5d1d4 100644
+--- a/kernel/fork.c
++++ b/kernel/fork.c
+@@ -3498,7 +3498,8 @@ void kw_uk_fork_wake(struct task_struct *p)
+ 	wake_up_new_task(p);
+ }
+ 
+-pid_t kw_uk_clone_pinned(struct kernel_clone_args *args, int target_cpu)
++pid_t kw_uk_clone_pinned(struct kernel_clone_args *args, int target_cpu,
++			 int *parent_tid, int *child_tid)
+ {
+ 	struct task_struct *p;
+ 	pid_t nr;
+@@ -3515,6 +3516,18 @@ pid_t kw_uk_clone_pinned(struct kernel_clone_args *args, int target_cpu)
+ 	}
+ #endif
+ 	nr = task_pid_vnr(p);
++	/*
++	 * Publish CLONE_PARENT_SETTID / CLONE_CHILD_SETTID before the child
++	 * becomes runnable (matching copy_process()). Otherwise a fast child
++	 * on another CPU can run __pthread_exit() -> __tl_lock() while its
++	 * musl tid is still 0, breaking __thread_list_lock mutual exclusion,
++	 * corrupting the thread list, or causing a post-exit UAF write by
++	 * the parent.
++	 */
++	if (parent_tid)
++		smp_store_release(parent_tid, nr);
++	if (child_tid)
++		smp_store_release(child_tid, nr);
+ 	wake_up_new_task(p);
+ 	return nr;
+ }

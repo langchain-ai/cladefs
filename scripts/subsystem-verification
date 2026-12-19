@@ -66,7 +66,7 @@ crate cladefs_9p_guest production
 hostile //crates/cladefs_9p_guest:cladefs_9p_guest_test cladefs_9p_guest/src/wire.rs truncated_and_misdeclared_frames_are_refused
   lib.rs server.rs wire.rs
 e2e //crates/cladefs:cli_refusals_test cladefs/tests/cli_refusals.rs malformed_arguments_are_rejected_before_startup
-  main.rs
+  daemon.rs
 
 crate cladefs_config production
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_hosts_and_one_takes_the_others_cell
@@ -99,10 +99,14 @@ madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_
 
 crate cladefs_fskit production
 e2e //crates/cladefs_fskit:cladefs_fskit_test cladefs_fskit/src/lib.rs xfs_seed_formats_unique_uuids_valid_crcs_and_grows_end_to_end
-  backing.rs config_dir.rs daemon.rs errno.rs ext4_seed.rs ffi.rs fs_seed.rs lib.rs
-  lisafs_client.rs volume.rs xfs_seed.rs
+  backing.rs config_dir.rs daemon.rs errno.rs ffi.rs fs_seed.rs lib.rs lisafs_client.rs
+  volume.rs xfs_seed.rs
 e2e //crates/cladefs:cli_refusals_test cladefs/tests/cli_refusals.rs malformed_arguments_are_rejected_before_startup
   setup.rs
+
+crate cladefs_guest production
+e2e //crates/cladefs:cli_refusals_test cladefs/tests/cli_refusals.rs malformed_arguments_are_rejected_before_startup
+  main.rs train.rs
 
 crate cladefs_gofer production
 e2e //crates/cladefs_gofer:gofer_vm_e2e_test cladefs_gofer/src/runtime.rs gofer_vm_grow_reclaim_cache_and_fsync_e2e
@@ -114,17 +118,17 @@ e2e //crates/cladefs:cli_refusals_test cladefs/tests/cli_refusals.rs malformed_a
 
 crate cladefs_lisafs_guest production
 e2e //crates/cladefs_gofer:gofer_vm_e2e_test cladefs_gofer/src/runtime.rs gofer_vm_grow_reclaim_cache_and_fsync_e2e
-  lib.rs server.rs wire.rs
+  lib.rs server.rs sys.rs wire.rs
 e2e //crates/cladefs_gofer:gofer_vm_e2e_test cladefs_gofer/src/runtime.rs gofer_vm_reflink_stress_e2e
   reflink_stress.rs
 e2e //crates/cladefs:cli_refusals_test cladefs/tests/cli_refusals.rs malformed_arguments_are_rejected_before_startup
-  main.rs tools.rs
+  daemon.rs
 
 crate cladefs_nfs_guest production
 hostile //crates/cladefs_nfs_guest:cladefs_nfs_guest_test cladefs_nfs_guest/src/sunrpc.rs upcalls_reject_oversized_fields_and_partial_escapes
   knfsd.rs lib.rs sunrpc.rs
 e2e //crates/cladefs:cli_refusals_test cladefs/tests/cli_refusals.rs malformed_arguments_are_rejected_before_startup
-  main.rs
+  daemon.rs
 
 crate cladefs_proto production
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_hosts_and_one_takes_the_others_cell
@@ -223,6 +227,12 @@ hostile //crates/formats:formats_test formats/src/gates.rs malformed_and_hostile
 crate formats_macros production
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_hosts_and_one_takes_the_others_cell
   lib.rs
+
+crate fused_guest harness
+hostile //crates/fused_guest:fused_guest_test fused_guest/src/lib.rs refuses_malformed_objects_without_panicking
+  lib.rs
+e2e //crates/cladefs:cli_refusals_test cladefs/tests/cli_refusals.rs malformed_arguments_are_rejected_before_startup
+  main.rs
 
 crate fuzz_engine harness
 fuzz //crates/fuzz_engine:fuzz_engine_sancov_test fuzz_engine/tests/sancov_integration.rs sancov_and_cmplog_solve_nested_magic_puzzle
@@ -324,7 +334,7 @@ e2e //crates/sqlite_cladefs_ext:extension_test sqlite_cladefs_ext/tests/extensio
 
 crate unkernel_host production
 hostile //crates/unkernel_host:unkernel_host_test unkernel_host/src/w2c.rs framed_packet_reader_rejects_hostile_lengths_and_handles_fragmentation
-  block.rs cpio.rs dax.rs dax/dirty.rs lib.rs shm.rs vsock.rs w2c.rs w2c_lib.rs wasi.rs
+  block.rs dax.rs dax/dirty.rs lib.rs shm.rs vsock.rs w2c.rs w2c_lib.rs wasi.rs
 
 crate virtio_extent production
 hostile //crates/virtio_extent:virtio_extent_test virtio_extent/src/persist.rs versions_outside_the_range_and_malformed_bytes_are_refused

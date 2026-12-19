@@ -8,17 +8,29 @@
 //! image directly onto any [`BlockBacking`] of at least [`XFS_SEED_MIN_BYTES`] bytes, stamping a
 //! fresh random RFC 4122 v4 UUID into every allocation-group superblock (`XFS_SB_FEAT_INCOMPAT_META_UUID`)
 //! and into the clean-unmount log record header, recomputing their little-endian CRC32C checksums.
-//! For cells larger than [`XFS_SEED_MIN_BYTES`], mounting once with `cladefs-lisafsd --init-xfs`
-//! executes `XFS_IOC_FSGROWFSDATA` to grow the filesystem to fill the full cell capacity.
+//! [`make_xfs`] is how every new XFS of FSKit's is made, a cell's or a local image's: the seed,
+//! then, on a device larger than [`XFS_SEED_MIN_BYTES`], one boot of the fused guest with
+//! `lisafsd --init-dev /dev/wda --grow`, whose `XFS_IOC_FSGROWFSDATA` grows it to fill the device.
+//! No `mkfs` runs anywhere.
 
 use crate::backing::BlockBacking;
 use crate::fs_seed::{crc32c, decode_seed_blocks};
+use crate::volume::{MountConfig, MountedVolume};
 use anyhow::{Context as _, Result, ensure};
 use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
 
 /// Minimum disk capacity supported by the embedded XFS v5 seed (300 MiB, matching Linux's
 /// `mkfs.xfs` minimum volume size for 4 KiB blocks).
 pub const XFS_SEED_MIN_BYTES: u64 = 300 * 1024 * 1024;
+
+/// Largest XFS [`make_xfs`] grows the seed to (64 GiB).
+///
+/// The seed uses 75 MiB allocation groups (`agblocks = 19,200`), and growing keeps the seed's
+/// `agsize`. Capping at 64 GiB keeps the AG count bounded (~873 AGs) so mounting and growing stay
+/// fast and well within the 256 MiB guest RAM budget.
+pub const XFS_SEED_MAX_BYTES: u64 = 64 << 30;
 
 /// Block size of the embedded XFS v5 seed (4 KiB).
 const XFS_BLOCK_SIZE: usize = 4096;
@@ -132,4 +144,53 @@ pub fn format_xfs_backing(backing: &dyn BlockBacking, uuid: [u8; 16]) -> Result<
     }
     backing.flush().context("flushing XFS seed blocks")?;
     Ok(())
+}
+
+/// Refuses a size [`make_xfs`] can't make an XFS of: outside
+/// `XFS_SEED_MIN_BYTES..=XFS_SEED_MAX_BYTES`, or not a multiple of 4 KiB.
+pub fn check_xfs_size(size: u64) -> Result<()> {
+    ensure!(
+        (XFS_SEED_MIN_BYTES..=XFS_SEED_MAX_BYTES).contains(&size),
+        "an XFS must be between {} MiB and {} GiB (got {size} bytes)",
+        XFS_SEED_MIN_BYTES >> 20,
+        XFS_SEED_MAX_BYTES >> 30
+    );
+    ensure!(size.is_multiple_of(XFS_BLOCK_SIZE as u64), "an XFS's size must be 4 KiB aligned");
+    Ok(())
+}
+
+/// Makes a new XFS filling `backing`, stamped with a fresh UUID: the seed, grown in the guest
+/// (`kernel_path`, the fused `unkernel-fs-hardened`) when `backing` is larger than it. Refuses
+/// what [`check_xfs_size`] refuses. Returns once the grown XFS is synced, unmounted and flushed to
+/// `backing`.
+pub fn make_xfs(backing: Arc<dyn BlockBacking>, kernel_path: &Path) -> Result<()> {
+    let size = backing.disk_size();
+    check_xfs_size(size)?;
+    let needs_grow = size > XFS_SEED_MIN_BYTES;
+    if needs_grow {
+        // Checked before the seed is written, so that a missing guest leaves the device as it was.
+        ensure!(
+            kernel_path.is_file(),
+            "missing the fused guest unkernel-fs-hardened at {}",
+            kernel_path.display()
+        );
+    }
+
+    format_xfs_backing(backing.as_ref(), crate::fs_seed::random_uuid_v4()?)?;
+    if needs_grow {
+        let mut config = MountConfig::new(kernel_path.to_path_buf());
+        config.grow_fs = true;
+        let volume = MountedVolume::mount_in_process(Arc::clone(&backing), &config)
+            .with_context(|| format!("growing the XFS seed to {size} bytes"))?;
+        volume.sync().map_err(|errno| {
+            anyhow::anyhow!("syncing the grown XFS: {}", std::io::Error::from_raw_os_error(errno))
+        })?;
+        volume.unmount().map_err(|errno| {
+            anyhow::anyhow!(
+                "unmounting the grown XFS: {}",
+                std::io::Error::from_raw_os_error(errno)
+            )
+        })?;
+    }
+    backing.flush().context("flushing the new XFS")
 }

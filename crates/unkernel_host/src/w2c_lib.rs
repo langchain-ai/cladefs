@@ -24,9 +24,8 @@ use std::time::Duration;
 
 /// Configuration for booting an in-process `libunkernel_w2c.a` / `libunkernel_dax_w2c.a` VM.
 pub struct W2cLibConfig {
-    /// Optional runtime CPIO initramfs override.
-    pub initrd: Option<Vec<u8>>,
-    /// Optional Linux kernel command line override.
+    /// Optional Linux kernel command line override (the fused guest program's arguments after its
+    /// `--`).
     pub cmdline: Option<String>,
     /// Linear memory size in MiB (default: 128, minimum: 64).
     pub memory_mib: u64,
@@ -43,12 +42,13 @@ pub struct W2cLibConfig {
     pub raw_vsock_fd: Option<OwnedFd>,
     /// Optional guest console output callback.
     pub console_sink: Option<ConsoleSink>,
+    /// The CPUs the guest may bring up, each a thread of this process (default 1).
+    pub cpus: u32,
 }
 
 impl W2cLibConfig {
     pub fn new() -> Self {
         Self {
-            initrd: None,
             cmdline: None,
             memory_mib: 128,
             disks: Vec::new(),
@@ -56,6 +56,7 @@ impl W2cLibConfig {
             vsock: true,
             raw_vsock_fd: None,
             console_sink: None,
+            cpus: 1,
         }
     }
 }
@@ -81,7 +82,6 @@ mod imp {
         FramedPacketReader, disable_sigpipe, encode_framed_packet, send_nosigpipe, set_nonblocking,
     };
     use anyhow::{Context, anyhow, bail, ensure};
-    use std::cell::UnsafeCell;
     use std::collections::VecDeque;
     use std::ffi::{CString, c_char, c_int, c_void};
     use std::io;
@@ -185,17 +185,15 @@ mod imp {
     struct KwW2cConfig {
         mem_mib: usize,
         cmdline: *const c_char,
-        initrd: *const u8,
-        initrd_len: usize,
         disks: *const KwW2cBlkOps,
         num_disks: usize,
         vsock: *const KwW2cVsockOps,
         console_write: Option<unsafe extern "C" fn(*mut c_void, *const u8, usize)>,
         console_ctx: *mut c_void,
-        stdin_fd: c_int,
         dax_devs: *const KwW2cDaxOps,
         num_dax_devs: usize,
         dax_total_bytes: u64,
+        cpus: u32,
     }
 
     unsafe extern "C" {
@@ -207,6 +205,9 @@ mod imp {
         ) -> *mut u8;
         fn kw_w2c_dax_attach(vm: *mut KwW2cVm, cfg: *const KwW2cDaxMemCfg) -> c_int;
         fn kw_w2c_dax_detach(vm: *mut KwW2cVm);
+        fn kw_w2c_dax_quiesce_begin(vm: *mut KwW2cVm);
+        fn kw_w2c_dax_quiesce_end(vm: *mut KwW2cVm);
+        fn kw_w2c_dax_quiesce(vm: *mut KwW2cVm);
         fn kw_w2c_destroy(vm: *mut KwW2cVm);
         fn kw_w2c_run(vm: *mut KwW2cVm) -> c_int;
         fn kw_w2c_vsock_deliver(vm: *mut KwW2cVm, pkt: *const u8, len: u32) -> c_int;
@@ -932,9 +933,8 @@ mod imp {
     }
 
     struct DaxVmContext {
-        // SAFETY: All `kwdax` callbacks (`commit`, `unmap`, `maybe_reclaim`) execute strictly on
-        // the VM thread while `kw_w2c_run` is active, never concurrently with each other.
-        host: UnsafeCell<DaxHost>,
+        // Serializes `kwdax` callbacks (`commit`, `unmap`, `maybe_reclaim`) across SMP vCPUs.
+        host: Mutex<DaxHost>,
         mem: OnceLock<DaxMemory>,
     }
 
@@ -943,13 +943,12 @@ mod imp {
             if ctx.is_null() {
                 return -KW_EIO;
             }
-            // SAFETY: `ctx` points to the pinned `DaxVmContext` owned by the VM thread.
+            // SAFETY: `ctx` points to the pinned `DaxVmContext` alive until `kw_w2c_run` returns.
             let vm_ctx = unsafe { &*ctx.cast::<DaxVmContext>() };
             let Some(mem) = vm_ctx.mem.get() else {
                 return -KW_EIO;
             };
-            // SAFETY: Only the VM thread invokes `kwdax` callbacks during `kw_w2c_run`.
-            let host = unsafe { &mut *vm_ctx.host.get() };
+            let mut host = vm_ctx.host.lock().unwrap_or_else(|e| e.into_inner());
             host.driver_commit(mem, idx)
         }));
         res.unwrap_or(-KW_EIO)
@@ -960,13 +959,12 @@ mod imp {
             if ctx.is_null() {
                 return -KW_EIO;
             }
-            // SAFETY: `ctx` points to the pinned `DaxVmContext` owned by the VM thread.
+            // SAFETY: `ctx` points to the pinned `DaxVmContext` alive until `kw_w2c_run` returns.
             let vm_ctx = unsafe { &*ctx.cast::<DaxVmContext>() };
             let Some(mem) = vm_ctx.mem.get() else {
                 return -KW_EIO;
             };
-            // SAFETY: Only the VM thread invokes `kwdax` callbacks during `kw_w2c_run`.
-            let host = unsafe { &mut *vm_ctx.host.get() };
+            let mut host = vm_ctx.host.lock().unwrap_or_else(|e| e.into_inner());
             host.driver_unmap(mem, idx, off, len)
         }));
         res.unwrap_or(-KW_EIO)
@@ -978,13 +976,12 @@ mod imp {
             if ctx.is_null() {
                 return;
             }
-            // SAFETY: `ctx` points to the pinned `DaxVmContext` owned by the VM thread.
+            // SAFETY: `ctx` points to the pinned `DaxVmContext` alive until `kw_w2c_run` returns.
             let vm_ctx = unsafe { &*ctx.cast::<DaxVmContext>() };
             let Some(mem) = vm_ctx.mem.get() else {
                 return;
             };
-            // SAFETY: Only the VM thread invokes `kwdax` callbacks during `kw_w2c_run`.
-            let host = unsafe { &mut *vm_ctx.host.get() };
+            let mut host = vm_ctx.host.lock().unwrap_or_else(|e| e.into_inner());
             if let Err(err) = host.maybe_reclaim_all(mem) {
                 log::warn!("unkernel_host: kwdax maybe_reclaim failed: {err:#}");
             }
@@ -1283,7 +1280,7 @@ mod imp {
 
         let dax_infos = dax_host.entry_infos();
         let dax_ctx =
-            Box::new(DaxVmContext { host: UnsafeCell::new(dax_host), mem: OnceLock::new() });
+            Box::new(DaxVmContext { host: Mutex::new(dax_host), mem: OnceLock::new() });
         let dax_ctx_ptr =
             ptr::from_ref::<DaxVmContext>(dax_ctx.as_ref()).cast_mut().cast::<c_void>();
         let mut dax_ops: Vec<KwW2cDaxOps> = Vec::with_capacity(dax_infos.len());
@@ -1312,13 +1309,10 @@ mod imp {
         };
 
         let console_box = config.console_sink.map(Box::new);
-        let initrd = config.initrd;
 
         let cfg = KwW2cConfig {
             mem_mib: mem_mib as usize,
             cmdline: cmdline_c.as_ref().map_or(ptr::null(), |c| c.as_ptr()),
-            initrd: initrd.as_ref().map_or(ptr::null(), Vec::as_ptr),
-            initrd_len: initrd.as_ref().map_or(0, Vec::len),
             disks: if blk_ops.is_empty() { ptr::null() } else { blk_ops.as_ptr() },
             num_disks: blk_ops.len(),
             vsock: vsock_ops.as_ref().map_or(ptr::null(), ptr::from_ref),
@@ -1326,10 +1320,10 @@ mod imp {
             console_ctx: console_box.as_ref().map_or(ptr::null_mut(), |b| {
                 ptr::from_ref::<ConsoleSink>(b.as_ref()).cast_mut().cast()
             }),
-            stdin_fd: -1,
             dax_devs: if dax_ops.is_empty() { ptr::null() } else { dax_ops.as_ptr() },
             num_dax_devs: dax_ops.len(),
             dax_total_bytes,
+            cpus: config.cpus,
         };
 
         // SAFETY: All pointers in `cfg` remain valid for the duration of `kw_w2c_run` and until
@@ -1358,7 +1352,7 @@ mod imp {
                 byte_length: ram_out as usize,
                 byte_capacity: total_out as usize,
                 is_memory64: true,
-                is_shared: false,
+                is_shared: config.cpus > 1,
             };
             let vm_addr = nn_vm.as_ptr() as usize;
             let attach_hook = Arc::new(move |opts: &DaxOptions| -> Result<()> {
@@ -1387,15 +1381,29 @@ mod imp {
                 // SAFETY: `vm_addr` is `nn_vm` which stays alive until `kw_w2c_destroy` below.
                 unsafe { kw_w2c_dax_detach(vm_addr as *mut KwW2cVm) };
             });
-            let dax_mem = DaxMemory::new(span, Some(attach_hook), Some(detach_hook));
+            let quiesce_begin_hook = Arc::new(move || {
+                // SAFETY: `vm_addr` is `nn_vm` which stays alive until `kw_w2c_destroy` below.
+                unsafe { kw_w2c_dax_quiesce_begin(vm_addr as *mut KwW2cVm) };
+            });
+            let quiesce_end_hook = Arc::new(move || {
+                // SAFETY: `vm_addr` is `nn_vm` which stays alive until `kw_w2c_destroy` below.
+                unsafe { kw_w2c_dax_quiesce_end(vm_addr as *mut KwW2cVm) };
+            });
+            let quiesce_hook = Arc::new(move || {
+                // SAFETY: `vm_addr` is `nn_vm` which stays alive until `kw_w2c_destroy` below.
+                unsafe { kw_w2c_dax_quiesce(vm_addr as *mut KwW2cVm) };
+            });
+            let dax_mem = DaxMemory::new(span, Some(attach_hook), Some(detach_hook))
+                .with_quiesce_hooks(quiesce_begin_hook, quiesce_end_hook, quiesce_hook);
             // `dax_ctx.mem` is freshly created in this function and only initialized once.
             let _ = dax_ctx.mem.set(dax_mem);
             let mem_ref = dax_ctx.mem.get().expect("just set");
-            // SAFETY: Single-threaded on VM thread before `kw_w2c_run`.
-            let attach_res = unsafe { (*dax_ctx.host.get()).attach_all(mem_ref, ram_out) };
+            let attach_res =
+                dax_ctx.host.lock().unwrap_or_else(|e| e.into_inner()).attach_all(mem_ref, ram_out);
             if let Err(err) = attach_res {
                 // Best-effort rollback of partially attached DAX devices before returning `err`.
-                let _ = unsafe { (*dax_ctx.host.get()).close_all(mem_ref, false) };
+                let _ =
+                    dax_ctx.host.lock().unwrap_or_else(|e| e.into_inner()).close_all(mem_ref, false);
                 mem_ref.detach_dax();
                 unsafe { kw_w2c_destroy(nn_vm.as_ptr()) };
                 // Caller may have dropped `boot_rx` after timing out.
@@ -1420,8 +1428,12 @@ mod imp {
         // Detach DAX devices while the linear-memory reservation is still mapped.
         if let Some(mem_ref) = dax_ctx.mem.get() {
             let commit_dirty = rc == 0 || rc == KW_W2C_ERR_STOPPED;
-            // SAFETY: `kw_w2c_run` has returned, so no further guest callbacks can fire.
-            if let Err(err) = unsafe { (*dax_ctx.host.get()).close_all(mem_ref, commit_dirty) } {
+            if let Err(err) = dax_ctx
+                .host
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .close_all(mem_ref, commit_dirty)
+            {
                 log::error!("unkernel_host: DAX close_all failed: {err:#}");
             }
             mem_ref.detach_dax();

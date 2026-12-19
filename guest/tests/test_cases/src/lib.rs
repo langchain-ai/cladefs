@@ -12,6 +12,12 @@
 pub mod canary;
 #[cfg(feature = "host")]
 pub mod encrypted;
+#[cfg(feature = "guest")]
+#[allow(dead_code)]
+pub(crate) mod sys {
+    use nix::libc;
+    include!("../../../../crates/cladefs_lisafs_guest/src/sys.rs");
+}
 
 mod crash_harness;
 mod test_cells_per_host;

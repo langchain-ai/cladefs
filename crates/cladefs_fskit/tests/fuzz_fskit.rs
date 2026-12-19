@@ -3,8 +3,8 @@
 // found in the LICENSE file.
 
 //! Coverage-guided fuzz tests for `cladefs_fskit`:
-//! - Sparse RLE filesystem seed decoding and superblock validation (`ext4_seed`, `xfs_seed`,
-//!   `fs_seed`), seeded from `ext4_seed.bin` and `xfs_seed.bin`
+//! - Sparse RLE filesystem seed decoding and superblock validation (`xfs_seed`, `fs_seed`),
+//!   seeded from `xfs_seed.bin`
 //! - `LisafsClient` untrusted guest wire response decoders over an in-memory mock stream
 //! - `ResourceTarget::parse` URL parser and Linux->host errno mapping
 
@@ -13,8 +13,7 @@ use std::time::Duration;
 
 use cladefs_fskit::backing::ResourceTarget;
 use cladefs_fskit::errno::linux_errno_to_host;
-use cladefs_fskit::ext4_seed::parse_and_stamp_ext4_seed;
-use cladefs_fskit::fs_seed::{crc32c, crc32c_raw, decode_seed_blocks};
+use cladefs_fskit::fs_seed::{crc32c, decode_seed_blocks};
 use cladefs_fskit::lisafs_client::LisafsClient;
 use cladefs_fskit::xfs_seed::parse_and_stamp_xfs_seed;
 use cladefs_lisafs_guest::wire::{
@@ -31,51 +30,7 @@ use fuzz_engine::{FuzzConfig, InputCursor};
 #[global_allocator]
 static ALLOCATOR: fuzz_engine::BoundedAlloc = fuzz_engine::BoundedAlloc;
 
-const EXT4_SEED_BIN: &[u8] = include_bytes!("../src/ext4_seed.bin");
 const XFS_SEED_BIN: &[u8] = include_bytes!("../src/xfs_seed.bin");
-
-#[test]
-fn fuzz_ext4_seed_parser() {
-    // Also include a compact crafted 1-block valid ext4 superblock RLE seed so small mutations
-    // quickly reach every check in `stamp_uuid_and_checksum`.
-    let mut sb = [0u8; 1024];
-    sb[0x38..0x3a].copy_from_slice(&0xef53_u16.to_le_bytes());
-    sb[0x60..0x64].copy_from_slice(&(0x0010u32 | 0x0080 | 0x2000).to_le_bytes());
-    sb[0x64..0x68].copy_from_slice(&0x0400u32.to_le_bytes());
-    sb[0x270..0x274].copy_from_slice(&0x1234_5678u32.to_le_bytes());
-    let csum = crc32c_raw(&sb[..0x3fc]);
-    sb[0x3fc..0x400].copy_from_slice(&csum.to_le_bytes());
-    let mut crafted_rle = Vec::with_capacity(8 + sb.len());
-    crafted_rle.extend_from_slice(&0u32.to_le_bytes());
-    crafted_rle.extend_from_slice(&1024u16.to_le_bytes());
-    crafted_rle.extend_from_slice(&(sb.len() as u16).to_le_bytes());
-    crafted_rle.extend_from_slice(&sb);
-
-    let uuid = [
-        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x47, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
-        0x01,
-    ];
-
-    let cfg = FuzzConfig::new("cladefs_fskit::ext4_seed")
-        .max_len(12 * 1024)
-        .max_duration(Duration::from_secs(2))
-        .seed_bytes(EXT4_SEED_BIN.to_vec())
-        .seed_bytes(crafted_rle)
-        .dictionary(vec![0xef53_u16.to_le_bytes().to_vec()]);
-
-    let stats = fuzz_engine::run(cfg, |input| {
-        if let Ok(blocks) = parse_and_stamp_ext4_seed(input, uuid) {
-            let blk0 = blocks.get(&0).expect("validated ext4 seed must contain block 0");
-            let sb = &blk0[1024..2048];
-            assert_eq!(&sb[0x68..0x78], &uuid);
-            let stored = u32::from_le_bytes(sb[0x3fc..0x400].try_into().unwrap());
-            assert_eq!(stored, crc32c_raw(&sb[..0x3fc]));
-        }
-        let _ = decode_seed_blocks::<512>("small", input);
-    });
-
-    assert!(stats.executions > 0);
-}
 
 #[test]
 fn fuzz_xfs_seed_parser() {
@@ -122,6 +77,9 @@ fn fuzz_xfs_seed_parser() {
                 assert_eq!(stored, crc32c(&check));
             }
         }
+        // The decoder alone, at a block size the seed doesn't use, so that its bounds are fuzzed
+        // apart from the XFS checks after it.
+        let _ = decode_seed_blocks::<512>("small", input);
     });
 
     assert!(stats.executions > 0);
@@ -381,7 +339,7 @@ fn fuzz_resource_target_urls_and_errno() {
         .seed_bytes(b"cladefs://version/0/1234/42?config=/tmp/cfg&bucket=s3://b".to_vec())
         .seed_bytes(b"cladefs://version/0/dec:309055293751347/42?grpc=/tmp/c.sock".to_vec())
         .seed_bytes(b"cladefs://cell/1/1234?grpc=/tmp/c.sock".to_vec())
-        .seed_bytes(b"file:///tmp/my%20disk.ext4".to_vec())
+        .seed_bytes(b"file:///tmp/my%20disk.xfs".to_vec())
         .dictionary(vec![
             b"cladefs://".to_vec(),
             b"file://".to_vec(),

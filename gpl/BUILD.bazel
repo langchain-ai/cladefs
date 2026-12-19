@@ -6,23 +6,96 @@
 wasm2c subprocess binaries (`cladefs-unkernel-dax` and `unkernel-fs-hardened`) with pinned
 toolchains and zero Node.js / zero V8."""
 
+load("@bazel_skylib//lib:selects.bzl", "selects")
+load("@bazel_skylib//rules:common_settings.bzl", "string_flag")
+load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
 load("@rules_cc//cc:cc_import.bzl", "cc_import")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
 load("@rules_rust//rust:defs.bzl", "rust_binary")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//tools/bazel:rust.bzl", "LINUX_LLD_LINK_DEPS")
+load("//tools/bazel:rust_wasm64.bzl", "rust_wasm64_program")
 load(
     "//tools/bazel:unkernel_kernel.bzl",
     "unkernel_dax_kernel",
-    "unkernel_kwemu",
-    "unkernel_w2c_archive",
-    "unkernel_w2c_bin",
+    "unkernel_fused_guest",
+    "unkernel_fused_w2c",
+    "unkernel_musl_sysroot",
+    "unkernel_pgo_profile",
+    "unkernel_wabt",
     "unkernel_wasm2c",
     "unkernel_wasm_ld",
 )
 
 package(default_visibility = ["//visibility:public"])
+
+# Controls how fused unkernel targets build (see .bazelrc --config=unkernel-{fast,debug,asan,tsan}):
+# - release (default): shipped PGO + ThinLTO -O3 build, standard kernel.
+# - fast: non-PGO -O1 -g1 -fno-omit-frame-pointer build with named Wasm functions & --export-dynamic.
+# - debug: fast build fused into the debug kernel (XFS_DEBUG, DEBUG_LIST, DEBUG_VM, UBSAN, ...).
+# - asan: fast standalone builds with ASan + UBSan on gpl/host and wasm2c runtime.
+# - tsan: fast standalone builds with TSan on gpl/host, wasm2c runtime, and fused module.
+string_flag(
+    name = "unkernel_build",
+    build_setting_default = "release",
+    values = [
+        "release",
+        "fast",
+        "debug",
+        "asan",
+        "tsan",
+    ],
+)
+
+config_setting(
+    name = "unkernel_build_fast",
+    flag_values = {":unkernel_build": "fast"},
+)
+
+config_setting(
+    name = "unkernel_build_debug",
+    flag_values = {":unkernel_build": "debug"},
+)
+
+config_setting(
+    name = "unkernel_build_asan",
+    flag_values = {":unkernel_build": "asan"},
+)
+
+config_setting(
+    name = "unkernel_build_tsan",
+    flag_values = {":unkernel_build": "tsan"},
+)
+
+selects.config_setting_group(
+    name = "unkernel_build_nonrelease",
+    match_any = [
+        ":unkernel_build_fast",
+        ":unkernel_build_debug",
+        ":unkernel_build_asan",
+        ":unkernel_build_tsan",
+    ],
+)
+
+selects.config_setting_group(
+    name = "unkernel_build_sanitized",
+    match_any = [
+        ":unkernel_build_asan",
+        ":unkernel_build_tsan",
+    ],
+)
+
+_W2C_SANITIZER = select({
+    ":unkernel_build_asan": "asan",
+    ":unkernel_build_tsan": "tsan",
+    "//conditions:default": "",
+})
+
+_TEST_SANDBOX_ARGS = select({
+    ":unkernel_build_sanitized": ["--no-sandbox"],
+    "//conditions:default": [],
+})
 
 # Keep //gpl queryable in jobs that skip the unkernel and wabt submodules.
 # The manual builds still require their headers, patches and source files.
@@ -62,26 +135,6 @@ filegroup(
 )
 
 filegroup(
-    name = "unkernel_kwemu_srcs",
-    srcs = glob(
-        [
-            "unkernel/build.zig",
-            "unkernel/build.zig.zon",
-            "unkernel/include/**",
-            "unkernel/src/**",
-            "unkernel/test/guest/**",
-        ],
-        allow_empty = True,
-        exclude = [
-            "unkernel/vendor/**",
-            "unkernel/zig-out/**",
-            "unkernel/.zig-cache/**",
-            "unkernel/node_modules/**",
-        ],
-    ),
-)
-
-filegroup(
     name = "unkernel_wabt_srcs",
     srcs = glob(
         [
@@ -104,13 +157,11 @@ filegroup(
 )
 
 filegroup(
-    name = "unkernel_w2c_runtime_srcs",
+    name = "unkernel_unikernel_srcs",
     srcs = glob(
         [
-            "unkernel/unikernel/include/**",
-            "unkernel/unikernel/tools/wasm2c-host.c",
-            "wabt/wasm2c/**",
-            "wabt/third_party/simde/simde/**",
+            "unkernel/kernel/tools/env.sh",
+            "unkernel/unikernel/**",
         ],
         allow_empty = True,
         exclude = ["**/.git"],
@@ -127,13 +178,8 @@ sh_test(
 cc_test(
     name = "fd_disk_test",
     size = "small",
-    srcs = [
-        "tests/fd_disk_test.c",
-        "unkernel/unikernel/include/unkernel_fd_disk.h",
-        "unkernel/unikernel/include/unkernel_w2c.h",
-    ],
-    # CI invokes this explicitly after initializing gpl/unkernel.
-    tags = ["manual"],
+    srcs = ["tests/fd_disk_test.c"],
+    deps = ["//gpl/host:fd_disk_textual"],
 )
 
 unkernel_wasm_ld(
@@ -143,90 +189,363 @@ unkernel_wasm_ld(
     target_compatible_with = ["@platforms//os:linux"],
 )
 
-unkernel_kwemu(
-    name = "unkernel_kwemu",
-    srcs = [":unkernel_kwemu_srcs"],
-    jit = False,
+# wabt with cladefs's patches (gpl/patches/wabt): wasm2c and its runtime.
+unkernel_wabt(
+    name = "wabt",
+    srcs = [":unkernel_wabt_srcs"],
+    patches = glob(["patches/wabt/*.patch"]),
+    strip_prefix = "gpl/wabt",
     tags = ["manual"],
-    target_compatible_with = ["@platforms//os:linux"],
 )
 
 unkernel_wasm2c(
     name = "wasm2c",
     tags = ["manual"],
     target_compatible_with = ["@platforms//os:linux"],
-    wabt_srcs = [":unkernel_wabt_srcs"],
+    wabt = ":wabt",
 )
 
+# The kernel fused guests link into: unkernel's SMP unikernel (CONFIG_KW_UNIKERNEL, kwdax, kwvsock,
+# XFS; unkernel's unikernel mode builds only with SMP) with cladefs's kwdax patches, and no kwemu
+# (AGENTS.md: unkernel guests are fused Wasm64).
 unkernel_dax_kernel(
-    name = "unkernel-vmlinux-dax",
+    name = "unkernel-unikernel-smp",
     check_1tib = True,
     defconfigs = [
-        "kw_defconfig",
-        "kw_dax.config",
+        "kw_unikernel_smp_defconfig",
+        "cladefs_fused.config",
     ],
     extra_patches = [":cladefs_unkernel_patches"],
     fake_llvm = [":unkernel_fake_llvm"],
     kw_emu_h = "unkernel/include/kw_emu.h",
-    kwemu = ":unkernel_kwemu",
     linux_patches = [":unkernel_linux_patches"],
-    out_name = "vmlinux-dax",
+    out_name = "unikernel-smp",
     tags = ["manual"],
     target_compatible_with = ["@platforms//os:linux"],
     wasm_ld = ":unkernel_wasm_ld",
 )
 
+filegroup(
+    name = "unikernel-smp-kit",
+    srcs = [":unkernel-unikernel-smp"],
+    output_group = "kit",
+    tags = ["manual"],
+)
+
+# Debug variant of the SMP unikernel (--config=unkernel-debug): enables XFS_DEBUG, DEBUG_LIST,
+# DEBUG_SPINLOCK, DEBUG_MUTEXES, DEBUG_ATOMIC_SLEEP, DEBUG_VM, DETECT_HUNG_TASK, PANIC_ON_OOPS,
+# and kernel UBSAN so kernel/FS corruption fails loudly at the bug site with a host stack trace.
 unkernel_dax_kernel(
-    name = "unkernel-vmlinux-fs-hardened",
-    check_1tib = False,
-    defconfigs = ["kw_fs_hardened_defconfig"],
+    name = "unkernel-unikernel-smp-debug",
+    check_1tib = True,
+    defconfigs = [
+        "kw_unikernel_smp_defconfig",
+        "cladefs_fused.config",
+        "cladefs_fused_debug.config",
+    ],
+    extra_kconfigs = ["configs/cladefs_fused_debug.config"],
     extra_patches = [":cladefs_unkernel_patches"],
     fake_llvm = [":unkernel_fake_llvm"],
     kw_emu_h = "unkernel/include/kw_emu.h",
-    kwemu = ":unkernel_kwemu",
     linux_patches = [":unkernel_linux_patches"],
-    out_name = "vmlinux-fs-hardened",
+    out_name = "unikernel-smp-debug",
     tags = ["manual"],
     target_compatible_with = ["@platforms//os:linux"],
     wasm_ld = ":unkernel_wasm_ld",
 )
 
+filegroup(
+    name = "unikernel-smp-debug-kit",
+    srcs = [":unkernel-unikernel-smp-debug"],
+    output_group = "kit",
+    tags = ["manual"],
+)
+
 alias(
-    name = "vmlinux-dax",
-    actual = ":unkernel-vmlinux-dax",
+    name = "unikernel-smp-kit-active",
+    actual = select({
+        ":unkernel_build_debug": ":unikernel-smp-debug-kit",
+        "//conditions:default": ":unikernel-smp-kit",
+    }),
     tags = ["manual"],
 )
 
-filegroup(
-    name = "vmlinux-dax-file",
-    srcs = [":unkernel-vmlinux-dax"],
-    output_group = "vmlinux",
-    tags = ["manual"],
-)
-
-filegroup(
-    name = "vmlinux-fs-hardened-file",
-    srcs = [":unkernel-vmlinux-fs-hardened"],
-    output_group = "vmlinux",
-    tags = ["manual"],
-)
-
-unkernel_w2c_archive(
-    name = "libunkernel_dax_w2c_archive",
-    dax = True,
-    default_mem_mib = 256,
-    lib_name = "unkernel_dax_w2c",
-    runtime_srcs = [":unkernel_w2c_runtime_srcs"],
-    shards = 32,
+# unkernel's wasm64 musl, the libc fused guest programs are compiled and linked against.
+unkernel_musl_sysroot(
+    name = "wasm64-sysroot",
+    srcs = [":unkernel_unikernel_srcs"],
+    kit = ":unikernel-smp-kit",
+    patches = glob(["patches/unkernel/*.patch"]),
     tags = ["manual"],
     target_compatible_with = ["@platforms//os:linux"],
-    vmlinux = ":vmlinux-dax-file",
+)
+
+# The smallest fused guest: a C program, linked into the unikernel and compiled by wasm2c, which
+# fused_hello_test boots.
+unkernel_fused_guest(
+    name = "fused-hello-wasm",
+    srcs = ["tests/fused_hello.c"],
+    kit = ":unikernel-smp-kit-active",
+    sysroot = ":wasm64-sysroot",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:linux"],
+    wasm_ld = ":unkernel_wasm_ld",
+)
+
+unkernel_fused_w2c(
+    name = "fused-hello",
+    out_name = "fused-hello",
+    release = False,
+    sanitizer = _W2C_SANITIZER,
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:linux"],
+    vmlinux = ":fused-hello-wasm",
+    wabt = ":wabt",
+    wasm2c = ":wasm2c",
+)
+
+sh_test(
+    name = "fused_hello_test",
+    size = "small",
+    srcs = ["tests/fused_guest_test.sh"],
+    args = [
+        "$(rootpath :fused-hello)",
+        "FUSED-HELLO",
+    ] + _TEST_SANDBOX_ARGS,
+    data = [":fused-hello"],
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
+sh_test(
+    name = "fused_diag_test",
+    size = "small",
+    srcs = ["tests/fused_diag_test.sh"],
+    args = ["$(rootpath :fused-hello)"] + _TEST_SANDBOX_ARGS,
+    data = [":fused-hello"],
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
+# Differential Linux ABI + XFS/reflink/mmap/fsx oracle: same C guest compiled natively on Linux
+# and fused into the SMP unikernel, compared byte-for-byte across 1, 2, and 4 CPUs.
+cc_binary(
+    name = "diff-guest-native",
+    srcs = ["tests/diff_guest.c"],
+    copts = [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+    linkopts = ["-lpthread"],
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
+unkernel_fused_guest(
+    name = "diff-guest-wasm",
+    srcs = ["tests/diff_guest.c"],
+    copts = [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+    kit = ":unikernel-smp-kit-active",
+    sysroot = ":wasm64-sysroot",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:linux"],
+    wasm_ld = ":unkernel_wasm_ld",
+)
+
+unkernel_fused_w2c(
+    name = "diff-guest-fused",
+    out_name = "diff-guest-fused",
+    release = False,
+    sanitizer = _W2C_SANITIZER,
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:linux"],
+    vmlinux = ":diff-guest-wasm",
+    wabt = ":wabt",
+    wasm2c = ":wasm2c",
+)
+
+sh_test(
+    name = "fused_diff_test",
+    size = "medium",
+    srcs = ["tests/fused_diff_test.sh"],
+    args = [
+        "$(rootpath :diff-guest-native)",
+        "$(rootpath :diff-guest-fused)",
+    ] + _TEST_SANDBOX_ARGS,
+    data = [
+        ":diff-guest-fused",
+        ":diff-guest-native",
+    ],
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
+sh_test(
+    name = "fused_xfs_fuzz_test",
+    size = "medium",
+    srcs = ["tests/fused_xfs_fuzz_test.sh"],
+    args = [
+        "$(rootpath :diff-guest-fused)",
+    ] + _TEST_SANDBOX_ARGS,
+    data = [":diff-guest-fused"],
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
+# The smallest fused Rust guest: std, files, threads on every CPU with their own thread-locals.
+rust_wasm64_program(
+    name = "fused-rust-hello-obj",
+    srcs = ["tests/fused_rust_hello.rs"],
+    crate_root = "tests/fused_rust_hello.rs",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:linux"],
+    deps = ["//tools/rust_wasm64:libc"],
+)
+
+unkernel_fused_guest(
+    name = "fused-rust-hello-wasm",
+    kit = ":unikernel-smp-kit-active",
+    objects = [":fused-rust-hello-obj"],
+    sysroot = ":wasm64-sysroot",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:linux"],
+    wasm_ld = ":unkernel_wasm_ld",
+)
+
+unkernel_fused_w2c(
+    name = "fused-rust-hello",
+    out_name = "fused-rust-hello",
+    release = False,
+    sanitizer = _W2C_SANITIZER,
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:linux"],
+    vmlinux = ":fused-rust-hello-wasm",
+    wabt = ":wabt",
+    wasm2c = ":wasm2c",
+)
+
+sh_test(
+    name = "fused_rust_hello_test",
+    size = "small",
+    srcs = ["tests/fused_guest_test.sh"],
+    args = [
+        "$(rootpath :fused-rust-hello)",
+        "FUSED-RUST",
+    ] + _TEST_SANDBOX_ARGS,
+    data = [":fused-rust-hello"],
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
+# The guest program every cladefs guest runs (//crates/cladefs_guest: `cladefs-guest lisafsd`,
+# `9pd` or `nfsd`), compiled for wasm64 and fused into the SMP unikernel (AGENTS.md: unkernel
+# guests are fused Wasm64, never kwemu).
+rust_wasm64_program(
+    name = "cladefs-guest-obj",
+    srcs = ["//crates/cladefs_guest:srcs"],
+    crate_name = "cladefs_guest",
+    crate_root = "//crates/cladefs_guest:src/main.rs",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:linux"],
+    deps = [
+        "//crates/cladefs_9p_guest:cladefs_9p_guest_wasm64",
+        "//crates/cladefs_lisafs_guest:cladefs_lisafs_guest_wasm64",
+        "//crates/cladefs_nfs_guest:cladefs_nfs_guest_wasm64",
+        "//tools/rust_wasm64:libc",
+    ],
+)
+
+unkernel_fused_guest(
+    name = "cladefs-guest-wasm",
+    kit = ":unikernel-smp-kit-active",
+    objects = [":cladefs-guest-obj"],
+    sysroot = ":wasm64-sysroot",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:linux"],
+    wasm_ld = ":unkernel_wasm_ld",
+)
+
+# The guest as a test's build (-O1, its functions named), to run its workloads by hand.
+unkernel_fused_w2c(
+    name = "cladefs-guest-test",
+    dax = True,
+    out_name = "cladefs-guest-test",
+    release = False,
+    sanitizer = _W2C_SANITIZER,
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:linux"],
+    vmlinux = ":cladefs-guest-wasm",
+    wabt = ":wabt",
+    wasm2c = ":wasm2c",
+)
+
+# Profile-guided optimization: the fused guest, counting what runs, trains on `cladefs-guest
+# train` (XFS on four CPUs), and both builds below are optimized with what it counted. All three
+# are built with kwdax's windows, so that their functions are the same code.
+unkernel_fused_w2c(
+    name = "cladefs-guest-instrumented",
+    dax = True,
+    instrument = True,
+    out_name = "cladefs-guest-instrumented",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:linux"],
+    vmlinux = ":cladefs-guest-wasm",
+    wabt = ":wabt",
+    wasm2c = ":wasm2c",
+)
+
+unkernel_pgo_profile(
+    name = "cladefs-guest-profile",
+    instrumented = ":cladefs-guest-instrumented",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:linux"],
+    workload = [
+        "train",
+        "--dev",
+        "/dev/wda",
+    ],
+)
+
+# cladefs-unkernel-dax's VM: the fused guest with kwdax's windows, as a static library.
+unkernel_fused_w2c(
+    name = "libunkernel_dax_w2c_archive",
+    dax = True,
+    kind = "lib",
+    out_name = "unkernel_dax_w2c",
+    profile = ":cladefs-guest-profile",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:linux"],
+    vmlinux = ":cladefs-guest-wasm",
+    wabt = ":wabt",
+    wasm2c = ":wasm2c",
+)
+
+# Fast non-PGO variant (--config=unkernel-fast / --config=unkernel-debug): skips PGO training and
+# ThinLTO, keeps named Wasm functions and frame pointers for fast iteration and live backtraces.
+unkernel_fused_w2c(
+    name = "libunkernel_dax_w2c_fast_archive",
+    dax = True,
+    kind = "lib",
+    out_name = "unkernel_dax_w2c_fast",
+    release = False,
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:linux"],
+    vmlinux = ":cladefs-guest-wasm",
+    wabt = ":wabt",
     wasm2c = ":wasm2c",
 )
 
 cc_import(
     name = "libunkernel_dax_w2c_import",
-    static_library = ":libunkernel_dax_w2c_archive",
+    static_library = select({
+        ":unkernel_build_nonrelease": ":libunkernel_dax_w2c_fast_archive",
+        "//conditions:default": ":libunkernel_dax_w2c_archive",
+    }),
     tags = ["manual"],
     target_compatible_with = ["@platforms//os:linux"],
 )
@@ -236,20 +555,27 @@ cc_library(
     linkopts = [
         "-lpthread",
         "-lm",
-    ],
+        "-ldl",
+    ] + select({
+        ":unkernel_build_nonrelease": ["-Wl,--export-dynamic"],
+        "//conditions:default": [],
+    }),
     tags = ["manual"],
     target_compatible_with = ["@platforms//os:linux"],
     deps = [":libunkernel_dax_w2c_import"],
 )
 
-unkernel_w2c_bin(
+# FSKit's VM: the fused guest as an executable, over a disk it is handed (--blk-fd), confined
+# (--sandbox).
+unkernel_fused_w2c(
     name = "unkernel-fs-hardened",
-    bin_name = "unkernel-fs-hardened",
-    runtime_srcs = [":unkernel_w2c_runtime_srcs"],
-    shards = 16,
+    dax = True,
+    out_name = "unkernel-fs-hardened",
+    profile = ":cladefs-guest-profile",
     tags = ["manual"],
     target_compatible_with = ["@platforms//os:linux"],
-    vmlinux = ":vmlinux-fs-hardened-file",
+    vmlinux = ":cladefs-guest-wasm",
+    wabt = ":wabt",
     wasm2c = ":wasm2c",
 )
 

@@ -19,7 +19,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use unkernel_host::{CpioBuilder, W2cDaxProcessConfig, W2cProcessVm};
+use unkernel_host::{W2cDaxProcessConfig, W2cProcessVm};
 
 /// A credential of the daemon's, as `cladefsd`'s environment holds its bucket's.
 const SECRET: (&str, &str) = ("AWS_SECRET_ACCESS_KEY", "AUDIT_SENTINEL_KMS_SECRET_17372");
@@ -46,17 +46,15 @@ fn field<'a>(status: &'a str, name: &str) -> &'a str {
     line[name.len()..].trim()
 }
 
-/// Boots the helper over a 1 MiB disk file, its console kept in `console`, with an initrd of an
-/// empty `/dev` and no `/init`, as an export's but for its server: the guest's kernel waits for
-/// a root device that never comes (`rootwait`), and the helper lives until stopped.
+/// Boots the helper over a 1 MiB disk file, its console kept in `console`, as an export's but for
+/// its cell: its fused guest serves LISAFS on a Unix socket of its own (`cladefs-guest lisafsd
+/// --unix`) that nobody connects to, without mounting the disk, and the helper lives until
+/// stopped.
 fn boot(console: Arc<Mutex<Vec<u8>>>) -> W2cProcessVm {
     let disk = std::env::temp_dir().join(format!("dax-confinement-{}.img", std::process::id()));
     std::fs::write(&disk, vec![0u8; 1 << 20]).unwrap();
     let mut config = W2cDaxProcessConfig::for_disk_file(helper(), disk.clone());
-    let mut initrd = CpioBuilder::with_capacity(1024);
-    initrd.add_dir("dev", 0o755).unwrap();
-    config.initrd = Some(initrd.finish());
-    config.cmdline = Some("console=hvc0 root=/dev/nonexistent rootwait".into());
+    config.cmdline = Some("console=hvc0 -- lisafsd --root / --unix /lisafs.sock".into());
     config.console_sink = Some(Arc::new(move |chunk| console.lock().unwrap().extend(chunk)));
     let vm = W2cProcessVm::boot_dax(config).unwrap();
     std::fs::remove_file(disk).unwrap();

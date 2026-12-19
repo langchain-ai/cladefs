@@ -1,24 +1,28 @@
 # CladeFS for macOS (Standalone FSKit + Hardened AOT `wasm2c` Unkernel)
 
 Standalone macOS `.app` bundling an FSKit `UnaryFileSystemExtension` (`CladeFSExtension.appex`)
-that mounts Linux disk images (`ext4`, `xfs`) and `cladefs` `Kind::Disk` cells via `unkernel`
-(AOT-compiled with WABT’s `wasm2c`) and `cladefs-lisafsd` (PID 1) with zero V8 and zero Node.js.
+that mounts XFS, on local disk images and on `cladefs` `Kind::Disk` cells, in a fused guest: the
+`unkernel` kernel with the guest's LISAFS server (`cladefs-guest lisafsd`, wasm64) linked into it,
+AOT-compiled with WABT’s `wasm2c` into one executable, `unkernel-fs-hardened`. Zero V8, zero
+Node.js, and no guest binary, initramfs or Arm code. CladeFS supports XFS only.
 
 ## Architecture
 
 - **`crates/unkernel_host` (`w2c`) & `crates/cladefs_fskit`**: Rust engine + C FFI (`libcladefs_fskit.dylib`)
-  - For local `ext4` and `xfs` disk images, spawns one hardened AOT `wasm2c` helper process per
-    mount (`unkernel-fs-hardened --blk-fd FD[:ro] --vsock-fd FD --initrd /dev/fd/N [--sandbox]`)
-    providing two-layer defense-in-depth (Wasm64 bounds + hardened Linux 7.3.8 kernel inside an
-    OS-sandboxed process), zero JIT / `MAP_JIT`, ~25–30 ms cold boots with zero V8/Node.js, and
-    clean GPL-2.0 process separation from BSD-3-Clause `libcladefs_fskit.dylib`.
-  - Synthesizes a minimal PID-1 `newc` CPIO initramfs containing `cladefs-lisafsd --init-dev /dev/wda`,
-    passed over an unlinked anonymous FD (`/dev/fd/N`), and cleanly unmounts via
-    `MID_INTERNAL_SHUTDOWN`.
+  - For local XFS disk images, spawns one hardened AOT `wasm2c` helper process per mount
+    (`unkernel-fs-hardened --mem M --cpus N --blk-fd FD[:ro] --vsock-fd FD --sandbox --cmdline
+    '… -- lisafsd --init-dev /dev/wda --root /mnt/cell --vsock 5641'`) providing two-layer
+    defense-in-depth (Wasm64 bounds + hardened Linux 7.3.8 kernel inside an OS-sandboxed process),
+    zero JIT / `MAP_JIT`, and clean GPL-2.0 process separation from BSD-3-Clause
+    `libcladefs_fskit.dylib`. The kernel command line after `--` is the guest program's: its
+    subcommand, then its arguments. It unmounts cleanly via `MID_INTERNAL_SHUTDOWN`.
+  - Refuses a device holding no XFS superblock by name, before any guest boots.
+  - Makes every new XFS, a local image's or a cell's, from an embedded XFS seed grown in the guest
+    (`xfs_seed::make_xfs`, `lisafsd --grow`), never `mkfs`.
   - Translates Linux wire flags/errnos and maps macOS xattrs into Linux's `user.*` namespace.
 - **`macos/CladeFS`**: SwiftUI host app + FSKit `.appex`
-  - Bundles `unkernel-fs-hardened` plus static aarch64
-    `cladefs-lisafsd` inside `CladeFSExtension.appex/Contents/Resources/`.
+  - Bundles the fused guest `unkernel-fs-hardened` (code-signed on copy) inside
+    `CladeFSExtension.appex/Contents/Resources/`.
   - Declares `FSShortName = cladefs`, `FSSupportsPathURLs`, and `FSSupportsGenericURLs` (`cladefs://`).
 
 ## Building
@@ -27,7 +31,8 @@ that mounts Linux disk images (`ext4`, `xfs`) and `cladefs` `Kind::Disk` cells v
 ./macos/CladeFS/scripts/build-app.sh
 # Or build a Developer ID signed + Apple notarized DMG/zip distribution:
 ./macos/CladeFS/scripts/release-macos.py --team D9G32AG3E5 --notary-profile pablo-notary
-# Or point at a prebuilt unkernel-fs-hardened binary:
+# build-app.sh does not build the fused guest: stage a macOS unkernel-fs-hardened in
+# macos/CladeFS/staged/, or point at one:
 UNKERNEL_W2C_BIN=/path/to/unkernel-fs-hardened ./macos/CladeFS/scripts/build-app.sh
 ```
 
@@ -49,8 +54,8 @@ UNKERNEL_W2C_BIN=/path/to/unkernel-fs-hardened ./macos/CladeFS/scripts/build-app
    ```bash
    mkdir -p /tmp/mnt
 
-   # Raw Linux disk image (ext4 / xfs / erofs / vfat / exfat / squashfs) — no hdiutil needed:
-   mount -F -t cladefs /path/to/disk.ext4 /tmp/mnt
+   # Raw XFS disk image — no hdiutil needed:
+   mount -F -t cladefs /path/to/disk.img /tmp/mnt
 
    # Immutable bucket-backed hotbed cell version (read-only):
    mount -F -t cladefs -o ro,cell=0/<base32_cell_id>/<version> ~/.hotbed/machined/cladefs /tmp/mnt
@@ -62,52 +67,24 @@ UNKERNEL_W2C_BIN=/path/to/unkernel-fs-hardened ./macos/CladeFS/scripts/build-app
 
 ## Creating local images
 
-On macOS 27 or later, choose **New Disk Image…** (⌘N), select a format and size, then
-choose **Create…** and save to a new filename. Images are sparse raw files with
-no partition table. The maximum is 1 TiB. No object store is required.
+On macOS 27 or later, choose **New Disk Image…** (⌘N), choose a size, then choose **Create…**
+and save to a new filename. Images are sparse raw files with no partition table, each holding a
+new XFS: the embedded XFS seed (300 MiB), grown in the guest to fill the image. The size runs
+from 300 MiB to 64 GiB, the most the seed's allocation groups are grown to. No `mkfs`, no
+download and no object store is required. The app publishes the file only after the guest has
+unmounted the grown XFS cleanly.
 
-| Format | Minimum | Formatter |
-| --- | ---: | --- |
-| ext4 | 64 MiB | Linux `mke2fs` |
-| XFS | 300 MiB | Linux `mkfs.xfs` |
-| FAT32 | 64 MiB | macOS `newfs_msdos` |
-| exFAT | 64 MiB | Linux `mkfs.exfat` |
-| NTFS | 64 MiB | Linux `mkntfs` and `ntfs-3g` |
+With a running service, **New Cell…** (⇧⌘N) creates a cloud-backed XFS cell the same way.
 
-The Mac downloads each Linux tool and its ARM64 dependencies on first use.
-Ordinary kernel mounts work offline without any downloads. Local NTFS images
-use NTFS-3G through FUSE inside the guest. The driver runs until unmount.
-Creating an NTFS image fetches both the formatter and the driver. The app only
-runs formatters on new temporary images. It mounts each Linux-formatted image
-and waits for clean shutdown before publishing the file.
+### Testing images
 
-The app and extension share verified packages in the app group's
-`Library/Caches/GuestTools` directory. Cached packages work offline until the
-cache is cleared. A damaged package fails verification and is removed. Retry
-online to fetch it again. If Alpine retires a pinned package, first use requires
-an updated catalog. The app never substitutes a different package version.
-
-With a running service, **New Cell…** (⇧⌘N) creates a cloud-backed XFS cell.
-
-### Updating and testing the guest tools
-
-Run `python3 macos/CladeFS/scripts/guest-tools.py` on a release machine with
-Docker. It resolves dependencies inside a pinned Alpine image, verifies the
-signed packages with apk, and records URLs, sizes, SHA-256 hashes and the exact
-file ranges for each tool in `GuestCatalog.swift`. Review and commit that file
-with the generator changes. The Mac app signature covers the catalog. Only
-the listed executables, libraries and configuration files enter the initramfs.
-The guest has no package manager or network dependency.
-
-Run `macos/CladeFS/scripts/test-setup.sh --packages` for download, offline and
-corruption checks. Use `--images` to also create every offered format, write a
-file, unmount, reopen read-only and verify the saved bytes and write refusal.
-These tests use an isolated package cache and require network access on first
-use. They also check that an existing destination stays intact.
+Run `macos/CladeFS/scripts/test-setup.sh --images` to create XFS images at the seed's size and
+grown past it, write a file, unmount, reopen read-only and verify the saved bytes and write
+refusal. It also checks the sizes refused and that an existing destination stays intact.
 
 After installing the build and enabling its extension on macOS 27 or later,
 add `--live` to test the same FSClient call used by the menu. It writes a file
-on a temporary NTFS volume, unmounts it, remounts it read-only, checks the
+on a temporary XFS volume, unmounts it, remounts it read-only, checks the
 contents and verifies that opening the file for writing returns `EROFS`.
 The test host leaves its own extension unembedded so macOS uses the installed
 copy.
@@ -149,20 +126,11 @@ Repeat this check for **Settings…**, **Mount Image or Cell…** and, with the 
 4. Click the other app to check that the form can go behind it. Reopen the form from the menu,
    close it with the red close button, then reopen it again and check that the draft is gone.
 
-## Linux Filesystems: Mounting vs. Embedded Seed + Online Kernel Resize
+## XFS only: embedded seed + online grow
 
-`unkernel.wasm` (`v0.3.0-261211-8c60aa6`) compiles in writable `xfs`, `ext4`, `vfat`, and `exfat`
-plus read-only `erofs`, `squashfs`, and `iso9660`. For creating new Linux cells on macOS without
-bundling `mkfs.*` tools, `crates/cladefs_fskit` writes a tiny RLE-encoded seed image, stamps a
-fresh RFC 4122 v4 UUID + checksum, and boots `unkernel` once with `cladefs-lisafsd --grow` to
-expand it online via the Linux kernel's resize ioctl:
-
-| Filesystem | In `unkernel.wasm` | Mount RW/RO | Online Kernel Grow Ioctl | Embedded Seed + Grow Status |
-|---|---|---|---|---|
-| **XFS v5** | Yes | RW / RO | `XFS_IOC_FSGROWFSDATA` (`0x4010586e`) | **Implemented** (`xfs_seed.bin`, 11,204 B for 300 MiB min; `META_UUID` + 4 AG SB + log header UUID stamp) |
-| **ext4** | Yes | RW / RO | `EXT4_IOC_RESIZE_FS` (`0x40086610`) | **Implemented** (`ext4_seed.bin`, 8,036 B for 32 MiB min; `meta_bg,^resize_inode,metadata_csum_seed` + primary SB raw CRC32C) |
-| **btrfs** | No (`CONFIG_BTRFS_FS` off) | — | `BTRFS_IOC_RESIZE` (`0x50009403`, `"max"`) | **`--grow` wired** in `cladefs-lisafsd`; seed trick works via `BTRFS_FEATURE_INCOMPAT_METADATA_UUID` once enabled in `unkernel.wasm` |
-| **vfat / exfat** | Yes | RW / RO | None in Linux kernel | Mounts existing images RW; no POSIX perms/symlinks/hardlinks/xattrs/journal, so unsuitable for CladeFS Linux cells (trivial ~150-line pure-Rust formatter if ever needed for removable media) |
-| **f2fs** | No | — | None (offline `resize.f2fs` only) | Cannot use template + online kernel resize |
-| **nilfs2 / bcachefs** | No | — | `NILFS_IOCTL_RESIZE` / `BCH_IOCTL_DISK_RESIZE` | Kernel ioctls exist, but filesystems are not compiled into `unkernel.wasm` |
-| **erofs / squashfs / iso9660** | Yes | RO only | None (immutable by design) | Supported for read-only image mounts |
+CladeFS mounts and makes XFS alone (the user's decision). To make a new XFS without `mkfs`,
+`crates/cladefs_fskit` writes a tiny RLE-encoded XFS v5 seed (`xfs_seed.bin`, 11,204 B for the
+300 MiB minimum), stamps a fresh RFC 4122 v4 UUID into its 4 allocation-group superblocks and its
+log header (`META_UUID`) with their CRC32Cs, and, on a larger device, boots the fused guest once
+with `lisafsd --init-dev /dev/wda --grow`, whose `XFS_IOC_FSGROWFSDATA` grows it to fill the
+device.

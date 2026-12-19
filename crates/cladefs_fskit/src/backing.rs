@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 //! Synchronous [`BlockBacking`] implementations for the macOS FSKit `unkernel` engine (`kwblk`):
-//! - [`FileBacking`]: local disk image file (`.img`, `.ext4`, `.xfs`, `.erofs`, etc.)
+//! - [`FileBacking`]: local XFS disk image file (`.img`, `.xfs`)
 //! - [`CallbackBacking`]: FSKit `FSBlockDeviceResource` via C read/write/flush callbacks
 //! - [`CladefsCellBacking`]: a `cladefs` `Kind::Disk` cell opened from a local cell directory,
 //!   an immutable bucket-backed cell version (`cladefs://version/...`), or a `cladefsd` VM socket.
@@ -18,7 +18,7 @@ use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
 use std::io::{self, IoSlice, IoSliceMut};
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd};
-use std::os::unix::fs::{FileExt as _, MetadataExt as _};
+use std::os::unix::fs::FileExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use unkernel_host::DAX_PAGE_SIZE;
@@ -38,7 +38,7 @@ const STANDALONE_PART_CACHE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 /// Parsed mount target from an FSKit resource path or `cladefs://` URL.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResourceTarget {
-    /// Local raw disk image file (`.img`, `.ext4`, `.xfs`, `.erofs`, etc.).
+    /// Local raw XFS disk image file (`.img`, `.xfs`).
     File(PathBuf),
     /// Standalone `cladefs` cell directory (local, S3, or GCS bucket referenced by its descriptor).
     CladefsDir { dir: PathBuf },
@@ -238,11 +238,6 @@ pub trait BlockBacking: Send + Sync + 'static {
     /// Whether writes are disallowed.
     fn read_only(&self) -> bool;
 
-    /// Local image owner for filesystems with a single mount-wide uid and gid.
-    fn image_owner(&self) -> Option<(u32, u32)> {
-        None
-    }
-
     /// Underlying OS file descriptor when backed directly by a local seekable disk image file,
     /// allowing the jailed `wasm2c` subprocess (`unkernel-fs-hardened --blk-fd FD[:ro]`) to serve
     /// block I/O directly without filesystem path access inside the Seatbelt / seccomp sandbox.
@@ -295,9 +290,8 @@ pub trait BlockBacking: Send + Sync + 'static {
     }
 }
 
-/// Local disk image file backing (`.img`, `.ext4`, `.xfs`, `.erofs`, etc.).
+/// Local XFS disk image file backing (`.img`, `.xfs`).
 pub struct FileBacking {
-    owner: (u32, u32),
     file: File,
     size: u64,
     read_only: bool,
@@ -318,15 +312,11 @@ impl FileBacking {
             "disk image {} is smaller than 4 KiB ({size} bytes)",
             path.display()
         );
-        Ok(Self { file, size, read_only, owner: (meta.uid(), meta.gid()) })
+        Ok(Self { file, size, read_only })
     }
 }
 
 impl BlockBacking for FileBacking {
-    fn image_owner(&self) -> Option<(u32, u32)> {
-        Some(self.owner)
-    }
-
     fn raw_file_fd(&self) -> Option<BorrowedFd<'_>> {
         Some(self.file.as_fd())
     }

@@ -110,7 +110,7 @@ def main():
     parser.add_argument(
         "--skip-stage",
         action="store_true",
-        help="reuse already-staged cladefs-setup, libcladefs_fskit.dylib, cladefs-lisafsd, and unkernel.wasm",
+        help="reuse already-staged cladefs-setup, libcladefs_fskit.dylib, and unkernel-fs-hardened",
     )
     args = parser.parse_args()
 

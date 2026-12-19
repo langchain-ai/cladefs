@@ -356,13 +356,12 @@ fn is_dax(path: &Path) -> io::Result<bool> {
         .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
     // SAFETY: `c_path` is NUL-terminated and `buf` is a 256-byte aligned buffer for `struct statx`.
     let ret = unsafe {
-        libc::syscall(
-            libc::SYS_statx,
+        crate::sys::statx(
             libc::AT_FDCWD,
             c_path.as_ptr(),
             0,
             0x7ff, // STATX_BASIC_STATS
-            buf.as_mut_ptr(),
+            buf.as_mut_ptr().cast(),
         )
     };
     if ret != 0 {
@@ -387,7 +386,8 @@ fn assert_dax_if_required(path: &Path, require_dax: bool) -> io::Result<()> {
 
 fn ficlone(src: &File, dst: &File) -> io::Result<()> {
     // SAFETY: Both descriptors are valid open regular files; `FICLONE` takes `src_fd` by value.
-    let rc = unsafe { libc::ioctl(dst.as_raw_fd(), FICLONE as _, src.as_raw_fd()) };
+    // SAFETY: `FICLONE` takes `src`'s fd widened to `c_long` (variadic `ioctl` on wasm64).
+    let rc = unsafe { libc::ioctl(dst.as_raw_fd(), FICLONE as _, libc::c_long::from(src.as_raw_fd())) };
     if rc == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
 
@@ -439,14 +439,13 @@ fn copy_file_range_all(
     while remaining > 0 {
         // SAFETY: Valid open descriptors and mutable `loff_t` pointers for `copy_file_range(2)`.
         let rc = unsafe {
-            libc::syscall(
-                libc::SYS_copy_file_range,
+            crate::sys::copy_file_range(
                 src.as_raw_fd(),
-                &mut src_off as *mut i64,
+                &mut src_off,
                 dst.as_raw_fd(),
-                &mut dst_off as *mut i64,
+                &mut dst_off,
                 remaining,
-                0u32,
+                0,
             )
         };
         if rc < 0 {
