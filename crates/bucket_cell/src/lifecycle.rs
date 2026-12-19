@@ -804,6 +804,9 @@ mod full_ops {
                     if parent == origin.parent && at == origin.at && found == child
             )
         };
+        // flat-refs-list: checks stationary unretired ref for an already-tombstoned local cell
+        // directory (`store.deleted`); callers only clean up this host's own incarnation residual
+        // and local directory, never deleting another host's ref or parent data.
         bucket::list_any(bucket, &prefix, &matches).await
     }
 

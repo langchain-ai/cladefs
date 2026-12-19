@@ -959,11 +959,20 @@ pub fn seeded_bucket_with_scheduler(
 ) -> (Arc<RoutedBucket>, Arc<bucket_cell::faults::Gate>, madsim::task::AbortHandle) {
     // Board 14493: its requests let go one at a time, the one the seed picks of all waiting, as
     // local_cell::sim's bucket completes them: one may wait out any number of others.
-    let seeded = bucket_cell::faults::Seeded::new(objects, madsim::rand::random(), odds);
+    // Boards 18881/18894 (review 1467 finding 6293): on half of seeds (drawn from the madsim
+    // seed, not RewindVM-only `fires_named`), paginate both flat `list` and delimited
+    // `list_delimited` at 2 entries per `Gate` turn so multi-page listings interleave with
+    // concurrent writes and deletes as they do on S3/GCS.
+    let mut seeded = bucket_cell::faults::Seeded::new(objects, madsim::rand::random(), odds);
+    let paged = madsim::rand::random::<bool>();
+    if paged {
+        seeded = seeded.with_list_page(2);
+    }
     let seeded = Arc::new(seeded);
     let scheduler = madsim::task::spawn(seeded.gate().schedule(SCHEDULED_EVERY)).abort_handle();
-    let backend = bucket_cell::faults::SeededBackend(seeded.clone());
-    let bucket = ObjectBucket::new(Arc::new(backend), "").rewriting_every(every);
+    let backend = Arc::new(bucket_cell::faults::SeededBackend(seeded.clone()));
+    let pages = paged.then(|| backend.clone() as Arc<dyn object_store::list::PaginatedListStore>);
+    let bucket = ObjectBucket::paged(backend, pages, "").rewriting_every(every);
     (Arc::new(bucket.unrouted()), seeded.gate(), scheduler)
 }
 
@@ -1000,4 +1009,105 @@ async fn cuts_held_by_two_windows_mend_as_the_last_ends() {
     assert!(!reaches().await.unwrap(), "a hold from before the heal mended a cut made after it");
     drop(after);
     assert!(reaches().await.unwrap(), "the hold made after the heal left the link cut");
+}
+
+/// Review 1467 findings 6293, 6294, 6297 and review 1468 finding 6305: `Seeded::with_list_page`
+/// takes multiple `Gate` turns on flat listings without retry starvation under `ODDS`, respects
+/// outages across continuation pages, and `PaginatedListStore` orders slash-terminated prefixes
+/// consistently so `"a-b/"` is never dropped after `"a/"`.
+#[madsim::test]
+async fn seeded_small_page_lists_paginate_and_complete_under_faults() {
+    use bucket_cell::bucket::{Bucket as _, Page};
+    use futures::StreamExt as _;
+    use object_store::{ObjectStore as _, ObjectStoreExt as _};
+
+    // 1. 400-key flat listing under ODDS with 2-key pages takes >= 200 Gate turns and completes.
+    {
+        let objects = Arc::new(object_store::memory::InMemory::new());
+        for i in 0..400u32 {
+            let path = object_store::path::Path::from(format!("cell/k{i:04}"));
+            objects.put(&path, object_store::PutPayload::new()).await.unwrap();
+        }
+        let seeded = Arc::new(
+            bucket_cell::faults::Seeded::new(objects, madsim::rand::random(), ODDS)
+                .with_list_page(2),
+        );
+        madsim::task::spawn(seeded.clone().schedule(SCHEDULED_EVERY));
+        let backend = Arc::new(bucket_cell::faults::SeededBackend(seeded));
+        let bucket = ObjectBucket::paged(backend.clone(), Some(backend), "");
+        let start = tokio::time::Instant::now();
+        let listed = bucket_cell::bucket::list(&bucket, "cell/").await.unwrap();
+        assert_eq!(listed.len(), 400);
+        assert!(
+            start.elapsed() >= SCHEDULED_EVERY * 100,
+            "expected multi-page Gate turns, elapsed {:?}",
+            start.elapsed()
+        );
+    }
+
+    // 2. Delimiter pagination at page size 1 preserves both `a-b/` and `a/` across pages.
+    {
+        let objects = Arc::new(object_store::memory::InMemory::new());
+        for key in ["p/a/x", "p/a-b/y"] {
+            let path = object_store::path::Path::from(key);
+            objects.put(&path, object_store::PutPayload::new()).await.unwrap();
+        }
+        let seeded = Arc::new(
+            bucket_cell::faults::Seeded::new(
+                objects,
+                madsim::rand::random(),
+                bucket_cell::faults::Odds::NONE,
+            )
+            .with_list_page(1),
+        );
+        madsim::task::spawn(seeded.clone().schedule(SCHEDULED_EVERY));
+        let backend = Arc::new(bucket_cell::faults::SeededBackend(seeded));
+        let bucket = ObjectBucket::paged(backend.clone(), Some(backend), "");
+        let mut prefixes = Vec::new();
+        let mut after: Option<String> = None;
+        let mut pages = 0usize;
+        loop {
+            let page = Page { after: after.as_deref(), max: 1000 };
+            let listing = bucket.list_delimited("p/", page).await.unwrap();
+            pages += 1;
+            prefixes.extend(listing.prefixes);
+            match listing.next {
+                Some(next) => after = Some(next),
+                None => break,
+            }
+        }
+        assert_eq!(pages, 2, "expected 2 single-entry pages");
+        assert_eq!(prefixes, vec!["p/a-b/".to_owned(), "p/a/".to_owned()]);
+    }
+
+    // 3. Review 1468 finding 6305: forcing a gate outage after page 1 fails continuation pages
+    // rather than reading through the outage, and listing succeeds again once healed.
+    {
+        let objects = Arc::new(object_store::memory::InMemory::new());
+        for key in ["o/k1", "o/k2", "o/k3"] {
+            let path = object_store::path::Path::from(key);
+            objects.put(&path, object_store::PutPayload::new()).await.unwrap();
+        }
+        let seeded = Arc::new(
+            bucket_cell::faults::Seeded::new(
+                objects,
+                madsim::rand::random(),
+                bucket_cell::faults::Odds::NONE,
+            )
+            .with_list_page(1),
+        );
+        madsim::task::spawn(seeded.clone().schedule(SCHEDULED_EVERY));
+        let backend = Arc::new(bucket_cell::faults::SeededBackend(seeded.clone()));
+        let mut stream = backend.list(Some(&object_store::path::Path::from("o")));
+        assert!(stream.next().await.unwrap().is_ok(), "page 1 should succeed");
+        seeded
+            .set(bucket_cell::faults::Odds { fail_before: 1.0, ..bucket_cell::faults::Odds::NONE });
+        assert!(
+            stream.next().await.unwrap().is_err(),
+            "continuation page must fail while gate is forced offline"
+        );
+        seeded.set(bucket_cell::faults::Odds::NONE);
+        let bucket = ObjectBucket::paged(backend.clone(), Some(backend), "");
+        assert_eq!(bucket_cell::bucket::list(&bucket, "o/").await.unwrap().len(), 3);
+    }
 }

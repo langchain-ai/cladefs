@@ -240,6 +240,7 @@ cladefs_rust_fuzz_test(
     deps = [":cladefs_for_test"] + _TEST_INTERNAL_DEPS + [
         "//crates/host_fs",
         "//crates/node_local",
+        "@crates//:futures",
         "@crates//:log",
         "@crates//:madsim-tokio",
         "@crates//:tonic",

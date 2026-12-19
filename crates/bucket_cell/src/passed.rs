@@ -202,6 +202,10 @@ pub(crate) struct Listed {
     /// cladefs: how many references of forks of the cell it listed, the stale among
     /// them: none but those, a pass deleting them leaves none (TASK-455).
     pub references: usize,
+    /// Unmarked fork references (`Kind::Reference`) whose retired mark was absent in this listing,
+    /// used by `select_dead_keepers_at` to retire orphaned headless fork references over lost
+    /// origins without an extra listing.
+    pub unmarked_forks: Vec<String>,
     /// cladefs: the `(cell, at)` origins whose reference prefixes (`<C>refs/<at>/...`) were
     /// present in this listing, used to detect references that appeared between `first_listing`
     /// and the post-read `referenced()` relist (board 16736).
@@ -250,10 +254,24 @@ pub(crate) async fn list(bucket: &impl Bucket, cell: CellId) -> Result<Listed, b
         }
     }
     let count = references.len();
-    let stale = (references.into_iter())
-        .filter(|key| layout::retired_of(key).is_some_and(|mark| objects.contains_key(&mark)))
-        .collect();
-    Ok(Listed { objects, digest, usage, stale, references: count, referenced_origins })
+    let mut stale = Vec::new();
+    let mut unmarked_forks = Vec::new();
+    for key in references {
+        if layout::retired_of(&key).is_some_and(|mark| objects.contains_key(&mark)) {
+            stale.push(key);
+        } else if matches!(layout::kind(&key), layout::Kind::Reference { .. }) {
+            unmarked_forks.push(key);
+        }
+    }
+    Ok(Listed {
+        objects,
+        digest,
+        usage,
+        stale,
+        references: count,
+        unmarked_forks,
+        referenced_origins,
+    })
 }
 
 /// The digest of a listing of `cell`, `listed`, in the order of their keys ([`Listed::digest`]):

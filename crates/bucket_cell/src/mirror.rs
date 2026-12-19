@@ -729,6 +729,9 @@ async fn refer_here(
     at: u64,
 ) -> Result<(usize, usize), Error> {
     let own_format = layout::format_for_storage(own.ratchet().storage());
+    // flat-refs-list: best-effort migration of fork references to `own`; only retires exact keys
+    // already copied to `own`, never decides origin emptiness (a newly created key stays safely
+    // in `bucket`).
     let listed = bucket::list(bucket, &layout::origin(parent, at)).await?;
     let mut moved = Vec::new();
     for meta in listed {

@@ -34,7 +34,7 @@ madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_
 # shuttle close/drain/handoff schedules (local_cell::upload::shuttle_tests),
 # transient bucket refusal recovery (cladefsd::tests::transient), and hand mutants.
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim/workloads/cleanup.rs writer_inline_cleanup_keeps_live_cells_and_versions
-  cleanup.rs
+  cleanup.rs refs.rs
 e2e //crates/cladefs:cli_refusals_test cladefs/tests/cli_refusals.rs malformed_arguments_are_rejected_before_startup
   bin/cladefs-gc-fill.rs
 e2e //crates/bucket_cell:gc_explain_test bucket_cell/tests/gc_explain.rs cli_never_probes_or_publishes_partial_savings

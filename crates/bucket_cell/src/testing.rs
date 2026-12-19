@@ -1221,10 +1221,12 @@ async fn copies_left(
         crate::bucket::list(own, "").await.unwrap().into_iter().map(|meta| meta.key).collect();
     let mut copies: BTreeMap<CellId, Vec<&String>> = BTreeMap::new();
     for key in &here {
-        if layout::routed_to(key).is_some_and(|of| of != number)
-            && let Some(cell) = layout::owner(key)
-        {
-            copies.entry(cell).or_default().push(key);
+        if layout::routed_to(key).is_some_and(|of| of != number) {
+            if let Some(cell) = layout::owner(key) {
+                copies.entry(cell).or_default().push(key);
+            } else if matches!(layout::kind(key), Kind::EphemeralIndex { .. }) {
+                left.push(format!("ephemeral index left: @{number}/{key}"));
+            }
         }
     }
     let mut marked_mirrors = BTreeSet::new();

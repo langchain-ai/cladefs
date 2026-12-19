@@ -1,0 +1,30 @@
+# Mutant (board 18894): flat-list each `<child>/refs/<at>/` prefix in collector::has_references
+# and ignore empty listings, allowing a migrating or promoting grandchild across pages to vanish so
+# collect_copy retires the deleted child's mirror reference prematurely.
+# Killer: handoff::has_references_preserves_migrating_and_promoting_grandchild
+--- a/crates/bucket_cell/src/collector.rs
++++ b/crates/bucket_cell/src/collector.rs
+@@ -1902,7 +1902,22 @@
+ /// vanish between pages and let a mirror copy retire `child`'s parent reference prematurely.
+ #[cfg(feature = "full")]
+ async fn has_references(bucket: &impl Bucket, child: CellId) -> Result<bool, Error> {
+-    Ok(crate::refs::has_any(bucket, child).await?)
++    let prefix = layout::references(child);
++    let mut after = None;
++    loop {
++        let page = bucket::Page { after: after.as_deref(), ..bucket::Page::FIRST };
++        let listing = bucket::list_delimited_page(bucket, &prefix, page).await?;
++        if !listing.objects.is_empty() {
++            return Ok(true);
++        }
++        for at_prefix in &listing.prefixes {
++            if !bucket::list(bucket, at_prefix).await?.is_empty() {
++                return Ok(true);
++            }
++        }
++        let Some(next) = listing.next else { return Ok(false) };
++        after = Some(next);
++    }
+ }
+ 
+ /// cladefs: the origins the references under `cell` name, by a delimiter listing: its origins,

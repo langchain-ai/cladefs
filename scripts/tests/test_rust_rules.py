@@ -39,6 +39,7 @@ Semaphore::MAX_PERMITS;
 std::fs::read(path)?;
 host_fs::read(path)?;
 std::thread::spawn(f);
+bucket::list(bucket, &layout::origin(parent, at));
 Command::new("mke2fs").spawn();
 """
         seen = set()
@@ -51,7 +52,7 @@ Command::new("mke2fs").spawn();
                     self.assertIn(crate, simulated)
                 expected = {"mixed-orderings", "bytes-copied", "unbounded-semaphore",
                             "silent-fallback", "process-wide-static", "unseeded-rand",
-                            "madsim-tempfile", "unconfined-spawn"}
+                            "madsim-tempfile", "flat-refs-list", "unconfined-spawn"}
                 expected.add("off-host-fs")
                 expected.add("async-host-fs")
                 if crate == "cladefsd":
@@ -712,6 +713,37 @@ class Mutants(unittest.TestCase):
             self.assertEqual(rules.check_mutants(), [
                 "unexplained: no rule names it, nor scripts/rust-rules/unruled",
                 "scripts/rust-rules/unruled: no mutant gone",
+            ])
+
+
+class FlatRefsList(unittest.TestCase):
+    """boards 18881, 18894: flat listings under refs/ must fail lint without justification."""
+
+    def matches(self, source, path="/nowhere/crates/bucket_cell/src/x.rs"):
+        return [(match.line, match.rule)
+                for match in rules.flat_refs_list(Path(path), textwrap.dedent(source))]
+
+    def test_flags_bucket_list_method_calls_and_wrapped_bindings(self):
+        self.assertEqual(self.matches("""\
+            async fn f(bucket: &impl Bucket, parent: CellId, at: u64) {
+                let _ = bucket::list(bucket, &layout::origin(parent, at)).await;
+                let _ = bucket.list(&layout::origin(parent, at)).await;
+                let _ = bucket
+                    .list(&layout::references(parent))
+                    .await;
+                let _ = bucket.list_any(&layout::references(parent), &|_| true).await;
+                let prefix =
+                    layout::origin(parent, at);
+                let _ = bucket::list(bucket, &prefix).await;
+                // flat-refs-list: justified read-only call.
+                let _ = bucket.list(&layout::origin(parent, at)).await;
+            }
+            """), [
+                (2, "flat-refs-list"),
+                (3, "flat-refs-list"),
+                (5, "flat-refs-list"),
+                (7, "flat-refs-list"),
+                (10, "flat-refs-list"),
             ])
 
 

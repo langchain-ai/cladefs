@@ -446,10 +446,14 @@ ReaderClose(r) ==
 ReaderCrash(r) ==
     /\ r_pc[r] = "open"
     /\ r_pc' = [r_pc EXCEPT ![r] = "crashed"]
+    \* Clear `r_pin_run` if GC already reaped the pin before the crash so `crashedReclaimed`
+    \* only witnesses a reader whose pin was actually orphaned by the crash (review 1468 #6304).
+    /\ r_pin_run' = [r_pin_run EXCEPT ![r] =
+            IF \E p \in pins : p.run = r_pin_run[r] THEN r_pin_run[r] ELSE 0]
     /\ UNCHANGED <<head_ver, end, state_end, deleted, segs, child_ref,
                    pins, next_run, clock,
                    r_cell, r_head_ver, r_state_end, r_end,
-                   r_need_cell, r_need_seg, r_pin_run, r_pin_ver, r_last_refresh,
+                   r_need_cell, r_need_seg, r_pin_ver, r_last_refresh,
                    r_saw_reaped, r_refreshed,
                    gc_pc, gc_cell, gc_state_end, gc_deleted, gc_first_pins, gc_first_runs,
                    gc_active_ats, gc_reap_runs, gc_saw_new_ref, skip_digest,
@@ -510,9 +514,11 @@ GcRelistRefs ==
                        ELSE {p \in nowPins :
                                IsStale(p) \/
                                (\E fp \in gc_first_pins : fp.run = p.run /\ IsStale(fp))}
-           freshPins == nowPins \ reapPins
            childAts == IF c = "parent" /\ child_ref THEN {1} ELSE {}
-       IN /\ gc_active_ats' = childAts \cup {p.at : p \in freshPins}
+       \* Pass 1 keeps origins with stale pins active while reaping only the stale pins
+       \* (`passPrefixes`, board 18881); pass 2 then reclaims the origin once `<C>refs/<at>/`
+       \* is empty in the delimiter listing.
+       IN /\ gc_active_ats' = childAts \cup {p.at : p \in nowPins}
           /\ gc_reap_runs' = {p.run : p \in reapPins}
           /\ gc_saw_new_ref' = ~(PinRuns(c) \subseteq gc_first_runs)
           /\ reaped_fresh_pin' = (reaped_fresh_pin \/
@@ -546,7 +552,15 @@ GcApply ==
            nextPins == {p \in pins : p.run \notin gc_reap_runs}
            nextSegs == [segs EXCEPT ![c] = keepSegs]
            nextChildRef == IF c = "child" /\ dead THEN FALSE ELSE child_ref
-           reapedCrashed == \E r \in Readers : r_pc[r] = "crashed" /\ r_pin_run[r] \in gc_reap_runs
+           \* Review 1467 finding 6296: witness genuine two-pass crash reclamation — the crashed
+           \* reader's pin was already reaped in an earlier pass (`\A p \in pins : p.run # ...`)
+           \* and this pass deletes that reader's own pinned segment on its cell.
+           crashedReclaimed == \E r \in Readers :
+               /\ r_pc[r] = "crashed"
+               /\ r_pin_run[r] > 0
+               /\ \A p \in pins : p.run # r_pin_run[r]
+               /\ c = r_need_cell[r]
+               /\ r_need_seg[r] \in (segs[c] \ keepSegs)
            recordedDigest ==
                IF gc_saw_new_ref \/ (gc_reap_runs # {}) \/ deletedAny THEN
                    EmptyDigest
@@ -557,7 +571,7 @@ GcApply ==
           /\ child_ref' = nextChildRef
           /\ skip_digest' = [skip_digest EXCEPT ![c] = recordedDigest]
           /\ reaped_fresh_pin' = (reaped_fresh_pin \/ reapingFreshNow)
-          /\ reclaimed_after_crash' = (reclaimed_after_crash \/ (reapedCrashed /\ deletedAny))
+          /\ reclaimed_after_crash' = (reclaimed_after_crash \/ crashedReclaimed)
           /\ gc_pc' = "idle"
           /\ gc_cell' = NoCell
           /\ gc_state_end' = 0

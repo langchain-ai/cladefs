@@ -944,6 +944,50 @@ def madsim_tempfile(path, text):
                     "PID/slot-based directory without `tempfile`/`fastrand`/`getrandom`")
 
 
+FLAT_REFS_LIST_CALL = re.compile(r"(?:\bbucket::list(?:_any)?|\.list(?:_any)?)\s*\(")
+REFS_PREFIX_EXPR = re.compile(r"\blayout::(?:origin|references)\s*\(")
+REFS_LET_BIND = re.compile(r"\blet\s+(?:mut\s+)?(\w+)\s*=")
+AT_PREFIX_ARG = re.compile(r"\bat_prefix\b")
+
+
+def flat_refs_list(path, text):
+    """Flat key-by-key listing under `<C>refs/` or `<C>refs/<at>/` outside tests: ephemeral
+    migration, ephemeral promotion, and mirror-pin handoffs write the new key under `<C>refs/<at>/`
+    before retiring the old key, so a multi-page flat listing can miss both (boards 18881, 18894;
+    TLA+ `writerPrefixes` / `passPrefixes`). Use `bucket_cell::refs::{list, list_bounded, has_any}`
+    (delimiter listing of `<C>refs/`) instead, or explain why a flat listing is safe with a
+    `flat-refs-list:` comment on the line or above."""
+    posix = path.as_posix()
+    if "/src/" not in posix or "/tests/" in posix or "/src/bin/" in posix \
+            or posix.endswith(("/tests.rs", "_tests.rs", "/testing.rs")) \
+            or built_only_in(path, TESTS_AND_HARNESSES):
+        return
+    lines = text.splitlines()
+    # Track recent local bindings initialized from `layout::origin(...)` or `layout::references(...)`.
+    recent_vars = {}
+    for number, line in outside_tests(lines, TESTS_AND_HARNESSES):
+        code = line.split("//", 1)[0]
+        bind = REFS_LET_BIND.search(code)
+        if bind and REFS_PREFIX_EXPR.search(statement_on(lines, number, bind.start())):
+            recent_vars[bind.group(1)] = number
+        for call in FLAT_REFS_LIST_CALL.finditer(code):
+            stmt = statement_on(lines, number, call.start())
+            hits_direct = bool(REFS_PREFIX_EXPR.search(stmt) or AT_PREFIX_ARG.search(stmt))
+            hits_var = any(
+                number - bound_line <= 20 and re.search(rf"\b{re.escape(var)}\b", stmt)
+                for var, bound_line in recent_vars.items()
+            )
+            if not (hits_direct or hits_var):
+                continue
+            if said_above(lines, number, ("flat-refs-list:",)):
+                continue
+            yield Match(
+                path, number, "flat-refs-list",
+                "flat key-by-key listing under `refs/` or `refs/<at>/` can miss a migrating or "
+                "promoting keeper across pages (boards 18881, 18894): use `bucket_cell::refs` "
+                "delimiter listing, or justify with a `flat-refs-list:` comment")
+
+
 # Each rule, and the mutants of the bugs it is from.
 RULES = [
     (outside_the_seam, []),
@@ -953,6 +997,13 @@ RULES = [
     (process_wide_static, []),
     (unseeded_rand, []),
     (madsim_tempfile, []),
+    (flat_refs_list, [
+        "writer-cleanup-flat-lists-refs",
+        "collector-stale-pin-relist-flat-lists-refs",
+        "collector-abandon-flat-lists-refs",
+        "collector-has-references-flat-lists-refs",
+        "collector-needing-flat-lists-refs",
+    ]),
     (unconfined_spawn, []),
     (mixed_orderings, [
         "occurrence-happens-relaxed", "occurrence-listens-relaxed", "answers-release-no-capacity",

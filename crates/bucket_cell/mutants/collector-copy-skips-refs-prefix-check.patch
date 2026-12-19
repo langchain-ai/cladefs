@@ -1,0 +1,22 @@
+# Mutant (board 18894 / passPrefixes): skip the delimiter listing of `<cell>/refs/` in
+# collect_copy before deleting a mirrored copy whole, leaving collect_copy reliant on its flat
+# `bucket::list(own, &cell.prefix())` which can miss mirror-pin -> fork-ref and ephemeral handoffs.
+# Killer: handoff::collect_copy_preserves_copy_during_mirror_pin_and_ephemeral_handoffs
+--- a/crates/bucket_cell/src/collector.rs
++++ b/crates/bucket_cell/src/collector.rs
+@@ -576,14 +576,7 @@
+         // by delimiter; any remaining prefix (including `gone` not yet retired this pass) or
+         // unrecognized entry keeps the copy until a later pass sees `<cell>/refs/` empty.
+         if !(alive || pinned || !stale.is_empty() || standing) {
+-            let refs = crate::refs::list(own, cell).await?;
+-            if !refs.is_empty() {
+-                ats.extend(refs.ats);
+-                standing = true;
+-                if refs.unrecognized.is_some() {
+-                    unknown_ref = true;
+-                }
+-            }
++            let _ = (&mut ats, &mut standing, &mut unknown_ref);
+         }
+         // Nothing of it needed, it goes whole: all holds in A for this bucket of every version of
+         // the copy (found via prefix LIST, covering both v33 per-run holds and legacy v31/v32

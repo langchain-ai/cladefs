@@ -37,7 +37,7 @@ CONSTANTS
 
 AllRules == {"cloneRefBeforeRetireEphemeral", "decommBarrier",
              "uploadBeforeFlip", "markerBeforeUpload", "retireOnlyAfterFlip",
-             "incarnationMatch", "transferHeadOnMigrate"}
+             "incarnationMatch", "transferHeadOnMigrate", "abandonPrefixes"}
 
 ASSUME Rules \subseteq AllRules
 
@@ -331,4 +331,101 @@ LivePromotionNotDeleted ==
 NoPromotedAfterDrop == ~(lst = "bucket" /\ ~named /\ ~eref /\ data)
 NoTransferredReadyAfterDecomm ==
     ~(transferred /\ head = "ready" /\ head_inc = 2 /\ 1 \in decomm /\ lst = "ephemeral")
+
+\* ---- Paged-listing handoff projection for collector::abandon (board 18894, review 1467 #6291) ----
+\* Models a forked ephemeral cell whose old host (incarnation 1) staged both `head` (`promoting = 1`)
+\* and its ordinary clone reference (`cref = TRUE`) before being decommissioned:
+\*   - Branch A (live migration): the cell lives on incarnation 2 (`eref = TRUE`) and migrates to
+\*     incarnation 3 (`gnamed = TRUE`, written behind page 1's cursor before retiring `eref` ahead
+\*     of page 2's cursor).
+\*   - Branch B (dead host): incarnation 1 crashed with no live migration (`lst = "lost"`,
+\*     `eref = FALSE`, `gnamed = FALSE`, `cref = TRUE`).
+\* With `abandonPrefixes`, `list_origin_single_page` either reads `<parent>/refs/<at>/` in one
+\* atomic non-truncated page (seeing `eref \/ gnamed` while ignoring `cref`, so Branch B still
+\* abandons `head` and retires `cref`!) or fails closed (`grefs' = TRUE`) when the page is
+\* truncated. Without `abandonPrefixes`, a two-page flat scan splits across `gnamed` and `eref`,
+\* misses both keys on Branch A, and deletes the live cell's staged head (`LivePromotionNotDeleted`).
+AbandonHandoffInit ==
+    /\ named = FALSE /\ data = TRUE
+    /\ cref = TRUE
+    /\ decomm = {1}
+    /\ phase = "serving"
+    /\ llog = 0 /\ told = 0
+    /\ head = "ready" /\ head_inc = 1 /\ hlog = 0
+    /\ gphase = "idle" /\ gnamed = FALSE /\ grefs = FALSE
+    /\ passes = 0 /\ crashes = 0 /\ losses = 0 /\ migrations = 0 /\ transferred = FALSE
+    /\ ( \/ (lst = "ephemeral" /\ eref = TRUE /\ eref_inc = 2 /\ inc = 2)
+         \/ (lst = "lost" /\ eref = FALSE /\ eref_inc = 0 /\ inc = 1) )
+
+AbandonMigrateWriteTarget ==
+    /\ lst = "ephemeral" /\ eref /\ ~gnamed /\ migrations = 0
+    /\ gnamed' = TRUE
+    /\ migrations' = 1
+    /\ transferred' = (gphase = "read")
+    /\ UNCHANGED <<named, data, eref, eref_inc, cref, decomm, inc, phase, lst, llog, told,
+                   head, head_inc, hlog, gphase, grefs, passes, crashes, losses>>
+
+AbandonMigrateRetireSource ==
+    /\ lst = "ephemeral" /\ eref /\ gnamed
+    /\ eref' = FALSE
+    /\ inc' = 3
+    /\ eref_inc' = 3
+    /\ transferred' = (transferred /\ gphase = "read")
+    /\ UNCHANGED <<named, data, cref, decomm, phase, lst, llog, told,
+                   head, head_inc, hlog, gphase, gnamed, grefs, passes, crashes, losses,
+                   migrations>>
+
+\* Single non-truncated page of `<parent>/refs/<at>/`: atomically observes live ephemeral refs
+\* (`eref \/ gnamed`) without being blocked by the staged clone reference `cref`.
+AbandonScanSinglePage ==
+    /\ On("abandonPrefixes")
+    /\ gphase = "idle" /\ passes < MaxPasses
+    /\ gphase' = "listed"
+    /\ passes' = passes + 1
+    /\ grefs' = (eref \/ gnamed)
+    /\ UNCHANGED <<named, data, eref, eref_inc, cref, decomm, inc, phase, lst, llog, told,
+                   head, head_inc, hlog, gnamed, crashes, losses, migrations, transferred>>
+
+\* Multi-page / truncated scan: with `abandonPrefixes`, page 1 detects truncation and fails closed
+\* (`grefs' = TRUE`); without `abandonPrefixes`, a two-page flat scan splits between `gnamed`
+\* (behind cursor) and `eref` (ahead of cursor).
+AbandonScanPage1 ==
+    /\ gphase = "idle" /\ passes < MaxPasses
+    /\ gphase' = "read"
+    /\ passes' = passes + 1
+    /\ grefs' = IF On("abandonPrefixes") THEN TRUE ELSE gnamed
+    /\ UNCHANGED <<named, data, eref, eref_inc, cref, decomm, inc, phase, lst, llog, told,
+                   head, head_inc, hlog, gnamed, crashes, losses, migrations, transferred>>
+
+AbandonScanPage2 ==
+    /\ gphase = "read"
+    /\ gphase' = "listed"
+    /\ grefs' = (grefs \/ (IF On("abandonPrefixes") THEN TRUE ELSE eref))
+    /\ UNCHANGED <<named, data, eref, eref_inc, cref, decomm, inc, phase, lst, llog, told,
+                   head, head_inc, hlog, gnamed, passes, crashes, losses, migrations, transferred>>
+
+AbandonDecide ==
+    /\ gphase = "listed"
+    /\ head' = IF ~grefs THEN "deleted" ELSE head
+    /\ head_inc' = IF ~grefs THEN 0 ELSE head_inc
+    /\ cref' = IF ~grefs THEN FALSE ELSE cref
+    /\ gphase' = "idle"
+    /\ UNCHANGED <<named, data, eref, eref_inc, decomm, inc, phase, lst, llog, told,
+                   hlog, gnamed, grefs, passes, crashes, losses, migrations, transferred>>
+
+AbandonHandoffNext ==
+    \/ AbandonMigrateWriteTarget
+    \/ AbandonMigrateRetireSource
+    \/ AbandonScanSinglePage
+    \/ AbandonScanPage1
+    \/ AbandonScanPage2
+    \/ AbandonDecide
+
+AbandonHandoffSpec == AbandonHandoffInit /\ [][AbandonHandoffNext]_vars
+
+NoPagedAbandonHandoff ==
+    ~(transferred /\ ~eref /\ gnamed /\ cref /\ head = "ready" /\ gphase = "idle" /\ passes > 0)
+
+NoDeadStagedAbandon ==
+    ~(lst = "lost" /\ head = "deleted" /\ ~cref /\ gphase = "idle" /\ passes > 0)
 =============================================================================

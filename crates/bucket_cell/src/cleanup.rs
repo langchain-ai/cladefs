@@ -44,86 +44,15 @@ const CLEANUP_HOLD: Duration = Duration::from_secs(2);
 /// complete before an already-decided delete lands.
 const LATE_DELETE_HOLD: Duration = Duration::from_secs(5);
 
-/// Result of parsing a delimiter listing of `<C>refs/` for one cell.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ListedRefs {
-    /// Every valid origin segment `at` whose `<C>refs/<at>/` prefix is present.
-    pub ats: BTreeSet<u64>,
-    /// The first unrecognized object directly under `<C>refs/` or malformed prefix, if any.
-    /// When `Some`, inline cleanup deletes nothing that round.
-    pub unrecognized: Option<String>,
-}
-
-/// Parses one delimiter listing page of `<C>refs/` for `cell`.
-///
-/// Every valid [`layout::Keeper`] (fork, ephemeral, reader pin, mirror hold, mirror pin) and any
-/// future unknown key under `<C>refs/<at>/` produces a `<C>refs/<at>/` common prefix whose `at` is
-/// kept. Any direct object under `<C>refs/` or any prefix whose `<at>` segment is malformed is
-/// flagged as `unrecognized` so inline cleanup fails closed for the round.
-#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-pub fn parse_refs_listing(cell: CellId, listing: &bucket::Listing) -> ListedRefs {
-    let mut parsed = ListedRefs::default();
-    if let Some(first_obj) = listing.objects.first() {
-        parsed.unrecognized = Some(first_obj.key.clone());
-    }
-    for prefix in &listing.prefixes {
-        match layout::referenced_at(cell, prefix) {
-            Some(at) => {
-                parsed.ats.insert(at);
-            }
-            None => {
-                if parsed.unrecognized.is_none() {
-                    parsed.unrecognized = Some(prefix.clone());
-                }
-            }
-        }
-    }
-    parsed
-}
+pub use crate::refs::{ListedRefs, parse_page as parse_refs_listing};
 
 /// Lists `<C>refs/` by delimiter (`/`), paginating with bounded retries.
 ///
-/// Uses a delimiter listing (matching `collector::referenced`) so handoffs between two holders of
-/// the same origin `<C>refs/<at>/` never disappear across listing pages, and every keeper kind
-/// under `<at>/` (including reader pins and unknown future keepers) retains `at`.
+/// Delegates to [`crate::refs::list_bounded`] so handoffs between two holders of the same origin
+/// `<C>refs/<at>/` never disappear across listing pages, and every keeper kind under `<at>/`
+/// (including reader pins and unknown future keepers) retains `at`.
 pub async fn list_refs(bucket: &impl Bucket, cell: CellId) -> Result<ListedRefs, bucket::Error> {
-    let prefix = layout::references(cell);
-    let mut combined = ListedRefs::default();
-    let mut after: Option<String> = None;
-    loop {
-        let listing = list_delimited_bounded(bucket, &prefix, after.as_deref()).await?;
-        let page = parse_refs_listing(cell, &listing);
-        combined.ats.extend(page.ats);
-        if combined.unrecognized.is_none() {
-            combined.unrecognized = page.unrecognized;
-        }
-        match listing.next {
-            Some(next) => after = Some(next),
-            None => return Ok(combined),
-        }
-    }
-}
-
-async fn list_delimited_bounded(
-    bucket: &impl Bucket,
-    prefix: &str,
-    after: Option<&str>,
-) -> Result<bucket::Listing, bucket::Error> {
-    let mut attempt = 0u32;
-    loop {
-        let page = bucket::Page { after, max: bucket::LIST_PAGE };
-        match bucket.list_delimited(prefix, page).await {
-            Ok(listing) => return Ok(listing),
-            Err(err @ (bucket::Error::Refused(_) | bucket::Error::Unsupported)) => return Err(err),
-            Err(err) => {
-                attempt = attempt.saturating_add(1);
-                if attempt >= CLEANUP_ATTEMPTS {
-                    return Err(err);
-                }
-                bucket.pause(attempt).await;
-            }
-        }
-    }
+    crate::refs::list_bounded(bucket, cell, CLEANUP_ATTEMPTS).await
 }
 
 /// Own-cell object keys retained by a single kept origin `(cell, at)`.

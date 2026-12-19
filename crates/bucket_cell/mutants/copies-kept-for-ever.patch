@@ -4,12 +4,12 @@
 # Killer: sim::versions_mirrored_across_regions
 --- a/crates/bucket_cell/src/collector.rs
 +++ b/crates/bucket_cell/src/collector.rs
-@@ -652,7 +652,7 @@
+@@ -717,7 +717,7 @@
              }
              bucket::delete_all(own, stale_pins).await?;
          }
 -        if !whole {
 +        if !whole || true {
+             let mut deleted_metas = dead_ephemeral_metas;
+             deleted_metas.extend(reapable_pin_metas);
              if prune_marks && !marks.is_empty() {
-                 bucket::delete_all(own, &marks.into_iter().collect::<Vec<_>>()).await?;
-                 // As for whole copies, charge and observe the marks but omit them from Report.

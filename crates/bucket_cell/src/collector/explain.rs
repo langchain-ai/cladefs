@@ -375,6 +375,9 @@ impl Collector {
         if pass.is_mirrored_copy() {
             return Err(Error::NoCell);
         }
+        if pass.unrecognized_ref().is_some() {
+            return Err(Error::Read("unrecognized reference entry under refs/".to_owned()));
+        }
         let head = pass.record.as_ref().ok_or(Error::NoCell)?;
         if pass.taking() || head.forking().is_some() || head.promoting.is_some() {
             return Err(Error::Raced);
@@ -442,6 +445,9 @@ impl Collector {
                 return Err(Error::Read("fork traversal exceeds 4096 cells".into()));
             }
             let prefix = layout::references(parent);
+            // flat-refs-list: read-only diagnostic; for `pass.cell`, cross-checked against
+            // `pass.referenced` (from delimiter listing) and `check_cut`; for nested forks
+            // (`parent != pass.cell`), display-only context.
             let listed: BTreeMap<_, _> = bucket::list(bucket, &prefix)
                 .await?
                 .into_iter()
@@ -512,8 +518,6 @@ impl Collector {
                         }
                         if expired {
                             reference.status = "expired";
-                            result.push(reference);
-                            continue;
                         }
                     }
                     Role::Former { cell, format } => return Err(Error::Format { cell, format }),

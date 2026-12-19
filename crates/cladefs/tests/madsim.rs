@@ -3956,8 +3956,8 @@ async fn lost_history_with_standing_references() {
 /// When an ancestor's origin history is missing, `needing()` must still fail safe if a
 /// referencing child is a deleted intermediate clone holding standing references of its own
 /// (e.g. grandchildren, ephemeral forks, or pins), or if a single-bucket collector cannot read a
-/// foreign-bucket child's head. Once a deleted local intermediate has no standing references left,
-/// collection may proceed.
+/// foreign-bucket child's head. Once a deleted local intermediate has no standing references left
+/// and its own pass has retired its reference, collection may proceed.
 #[madsim::test]
 async fn lost_history_with_deleted_intermediate_and_foreign_fork() {
     use bucket_cell::Bucket as _;
@@ -4016,8 +4016,17 @@ async fn lost_history_with_deleted_intermediate_and_foreign_fork() {
     own.delete(&foreign_ref).await.unwrap();
 
     // With no foreign ref and no standing references left under the deleted intermediate, the
-    // origin is dead and collection reclaims the unreferenced data.
-    collector::collect_cell(&own, parent, 4).await.unwrap();
+    // origin is dead. The parent's pass does not judge that itself: a child whose head still
+    // names the origin has its reference retired by its own pass alone (board 18894), so the
+    // parent's pass stays failed, its data whole, until the intermediate's has run.
+    let result = collector::collect_cell(&own, parent, 4).await;
+    assert!(matches!(result, Err(bucket_cell::Error::Lost(_))), "before its child's pass: {result:?}");
+    assert!(bucket::head(&own, &segment).await.unwrap().is_some());
+    assert!(bucket::head(&own, &checkpoint).await.unwrap().is_some());
+    collector::collect_cell(&own, intermediate, 5).await.unwrap();
+    assert!(bucket::head(&own, &parent_ref).await.unwrap().is_none());
+    // Then collection reclaims the unreferenced data.
+    collector::collect_cell(&own, parent, 6).await.unwrap();
     assert!(bucket::head(&own, &segment).await.unwrap().is_none());
     assert!(bucket::head(&own, &checkpoint).await.unwrap().is_none());
 }
