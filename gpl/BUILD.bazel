@@ -24,6 +24,10 @@ load(
 
 package(default_visibility = ["//visibility:public"])
 
+exports_files([
+    "patch_wasm2c_host.py",
+])
+
 # Keep //gpl queryable in jobs that skip the unkernel and wabt submodules.
 # The manual builds still require their headers, patches and source files.
 filegroup(
@@ -133,6 +137,51 @@ cc_test(
         "unkernel/unikernel/include/unkernel_w2c.h",
     ],
     # CI invokes this explicitly after initializing gpl/unkernel.
+    tags = ["manual"],
+)
+
+genrule(
+    name = "patched_wasm2c_host",
+    srcs = [
+        "unkernel/unikernel/tools/wasm2c-host.c",
+        "patch_wasm2c_host.py",
+    ],
+    outs = ["patched/wasm2c-host.c"],
+    cmd = "python3 $(location patch_wasm2c_host.py) $(location unkernel/unikernel/tools/wasm2c-host.c) $@",
+    tags = ["manual"],
+)
+
+cc_test(
+    name = "fiber_stack_depth_test",
+    size = "small",
+    srcs = [
+        "tests/fiber_stack_depth_test.c",
+        "tests/fiber_stub/uk.h",
+        ":patched_wasm2c_host",
+        "unkernel/unikernel/include/unkernel_fd_disk.h",
+        "unkernel/unikernel/include/unkernel_w2c.h",
+        "wabt/wasm2c/wasm-rt-exceptions-impl.c",
+        "wabt/wasm2c/wasm-rt-exceptions.h",
+        "wabt/wasm2c/wasm-rt-impl-tableops.inc",
+        "wabt/wasm2c/wasm-rt-impl.c",
+        "wabt/wasm2c/wasm-rt-impl.h",
+        "wabt/wasm2c/wasm-rt-mem-impl-helper.inc",
+        "wabt/wasm2c/wasm-rt-mem-impl.c",
+        "wabt/wasm2c/wasm-rt.h",
+    ],
+    copts = [
+        "-DKW_W2C_LIB=1",
+        "-DWASM_RT_SKIP_SIGNAL_RECOVERY=1",
+        "-DWASM_RT_FIXED_MEMORY_SIZE=1",
+        "-DWASM_RT_SINGLE_THREAD_UNWIND=1",
+        "-Igpl/wabt/wasm2c",
+        "-Igpl/unkernel/unikernel/include",
+        "-Igpl/tests/fiber_stub",
+    ],
+    linkopts = [
+        "-lpthread",
+        "-lm",
+    ],
     tags = ["manual"],
 )
 

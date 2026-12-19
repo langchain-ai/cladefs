@@ -635,21 +635,9 @@ EOF
 rt_dir="$root/gpl/wabt/wasm2c"
 inc_dir="$root/gpl/unkernel/unikernel/include"
 simde_dir="$root/gpl/wabt/third_party/simde"
-cp "$root/gpl/unkernel/unikernel/tools/wasm2c-host.c" "$work/wasm2c-host.c"
-# Expose full DAX linear-memory pages via `memory.size` (so Linux `arch/wasm` sets
-# `wasm_linear_end = dax_total_bytes` for `kwdax` windows at >= 4 GiB) while keeping
-# `mem.size = ram_bytes` so RAM accesses stay on the fast path and DAX accesses fault through
-# `wasm_rt_dax_slow_check`.
-python3 - "$work/wasm2c-host.c" <<'PY'
-import pathlib, sys
-p = pathlib.Path(sys.argv[1])
-old = "\\t\\tvm->env.mem.pages = pages;\\n\\t\\tvm->env.mem.max_pages = pages;\\n\\t\\tvm->env.mem.size = ram_bytes;"
-new = "\\t\\tu64 total_pages = vm->dax_total_bytes / 65536ULL;\\n\\t\\tvm->env.mem.pages = total_pages;\\n\\t\\tvm->env.mem.max_pages = total_pages;\\n\\t\\tvm->env.mem.size = ram_bytes;"
-text = p.read_text()
-if old not in text:
-    raise SystemExit("expected DAX mem.pages initialization in wasm2c-host.c")
-p.write_text(text.replace(old, new, 1))
-PY
+python3 "$root/{patch_wasm2c_host}" \\
+    "$root/gpl/unkernel/unikernel/tools/wasm2c-host.c" \\
+    "$work/wasm2c-host.c"
 host_c="$work/wasm2c-host.c"
 
 base_flags=(
@@ -710,6 +698,7 @@ done
         tc_root = tc_root,
         wasm2c = ctx.file.wasm2c.path,
         vmlinux = ctx.file.vmlinux.path,
+        patch_wasm2c_host = ctx.file.patch_wasm2c_host.path,
         shards = ctx.attr.shards,
         mem_mib = mem_mib,
         dax_flag = dax_flag,
@@ -720,6 +709,7 @@ done
         inputs = ctx.files.runtime_srcs + ctx.files.llvm_toolchain + [
             ctx.file.wasm2c,
             ctx.file.vmlinux,
+            ctx.file.patch_wasm2c_host,
             clang_bin,
         ],
         outputs = [out_lib],
@@ -743,6 +733,10 @@ unkernel_w2c_archive = rule(
         "dax": attr.bool(default = True),
         "shards": attr.int(default = 32),
         "default_mem_mib": attr.int(default = 256),
+        "patch_wasm2c_host": attr.label(
+            default = Label("//gpl:patch_wasm2c_host.py"),
+            allow_single_file = True,
+        ),
         "llvm_toolchain": attr.label(
             default = "@unkernel_llvm_toolchain//:all",
             allow_files = True,
@@ -788,21 +782,9 @@ EOF
 rt_dir="$root/gpl/wabt/wasm2c"
 inc_dir="$root/gpl/unkernel/unikernel/include"
 simde_dir="$root/gpl/wabt/third_party/simde"
-cp "$root/gpl/unkernel/unikernel/tools/wasm2c-host.c" "$work/wasm2c-host.c"
-# Expose full DAX linear-memory pages via `memory.size` (so Linux `arch/wasm` sets
-# `wasm_linear_end = dax_total_bytes` for `kwdax` windows at >= 4 GiB) while keeping
-# `mem.size = ram_bytes` so RAM accesses stay on the fast path and DAX accesses fault through
-# `wasm_rt_dax_slow_check`.
-python3 - "$work/wasm2c-host.c" <<'PY'
-import pathlib, sys
-p = pathlib.Path(sys.argv[1])
-old = "\\t\\tvm->env.mem.pages = pages;\\n\\t\\tvm->env.mem.max_pages = pages;\\n\\t\\tvm->env.mem.size = ram_bytes;"
-new = "\\t\\tu64 total_pages = vm->dax_total_bytes / 65536ULL;\\n\\t\\tvm->env.mem.pages = total_pages;\\n\\t\\tvm->env.mem.max_pages = total_pages;\\n\\t\\tvm->env.mem.size = ram_bytes;"
-text = p.read_text()
-if old not in text:
-    raise SystemExit("expected DAX mem.pages initialization in wasm2c-host.c")
-p.write_text(text.replace(old, new, 1))
-PY
+python3 "$root/{patch_wasm2c_host}" \\
+    "$root/gpl/unkernel/unikernel/tools/wasm2c-host.c" \\
+    "$work/wasm2c-host.c"
 host_c="$work/wasm2c-host.c"
 
 base_flags=(
@@ -861,6 +843,7 @@ chmod 755 "$root/{out_bin}"
         rust_lld = rust_lld.path,
         wasm2c = ctx.file.wasm2c.path,
         vmlinux = ctx.file.vmlinux.path,
+        patch_wasm2c_host = ctx.file.patch_wasm2c_host.path,
         shards = ctx.attr.shards,
         out_bin = out_bin.path,
     )
@@ -870,6 +853,7 @@ chmod 755 "$root/{out_bin}"
             direct = ctx.files.runtime_srcs + ctx.files.llvm_toolchain + [
                 ctx.file.wasm2c,
                 ctx.file.vmlinux,
+                ctx.file.patch_wasm2c_host,
                 clang_bin,
             ],
             transitive = [rust_files],
@@ -893,6 +877,10 @@ unkernel_w2c_bin = rule(
         "runtime_srcs": attr.label_list(mandatory = True, allow_files = True),
         "bin_name": attr.string(default = "unkernel-fs-hardened"),
         "shards": attr.int(default = 16),
+        "patch_wasm2c_host": attr.label(
+            default = Label("//gpl:patch_wasm2c_host.py"),
+            allow_single_file = True,
+        ),
         "llvm_toolchain": attr.label(
             default = "@unkernel_llvm_toolchain//:all",
             allow_files = True,
