@@ -280,16 +280,53 @@ pub(crate) async fn abort(d: &Arc<Daemon>, req: Option<CellHandover>) -> Result<
         handover::recover(&*b, p.first, p.group).await.map_err(failed)?;
     } else {
         // A lost abort reply or a failed first prepare. Fence a conditional
-        // write still on its way before authorizing the original writers.
+        // write still on its way only on the source while the anchor cell is
+        // still closed at the plan's taking; never bump the head under a
+        // reopened writer or during destination cleanup.
         use bucket_cell::Bucket as _;
         for m in &p.cells {
             let h = held(&b, m.cell).await?.head;
-            if h.transfer.is_some() || h.token != m.source || h.deleted() || h.shredded {
+            if h.transfer.is_some()
+                || h.token != m.source
+                || (m.writer_epoch != 0 && h.epoch < m.writer_epoch)
+                || h.deleted()
+                || h.shredded
+            {
                 return Err(stale());
             }
         }
-        b.rewritable(&bucket_cell::layout::head(p.first)).await;
-        head::swap(&*b, p.first, &anchor, anchor.head.clone()).await.map_err(failed)?;
+        let first = p.cells.first().ok_or_else(invalid)?;
+        if (first.writer_epoch == 0 || anchor.head.epoch == first.writer_epoch)
+            && let Some(path) = cells::find_managed_cell(pool(d)?, p.first).await.map_err(errno)?
+        {
+            match cells::hold_cell_alone(d, &path).await {
+                Ok(_closed) => {
+                    let current = held(&b, p.first).await?;
+                    if current.head.transfer.is_some() {
+                        handover::publish(&*b, p.first, p.group, Decision::Abort)
+                            .await
+                            .map_err(failed)?;
+                        handover::recover(&*b, p.first, p.group).await.map_err(failed)?;
+                    } else if current.head.token != first.source
+                        || (first.writer_epoch != 0 && current.head.epoch < first.writer_epoch)
+                        || current.head.deleted()
+                        || current.head.shredded
+                    {
+                        return Err(stale());
+                    } else if first.writer_epoch == 0 || current.head.epoch == first.writer_epoch {
+                        b.rewritable(&bucket_cell::layout::head(p.first)).await;
+                        head::swap(&*b, p.first, &current, current.head.clone())
+                            .await
+                            .map_err(failed)?;
+                    }
+                }
+                Err(Errno::EBUSY) => {
+                    // A live writer is already open on the source cell; skip
+                    // the fencing swap so we never fence it.
+                }
+                Err(err) => return Err(errno(err)),
+            }
+        }
     }
     for m in &p.cells {
         pre_copy::forget(d, m.cell, p.live).await?;

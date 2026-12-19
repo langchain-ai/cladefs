@@ -1639,3 +1639,209 @@ async fn cancel_during_destination_setup_prevents_the_next_round() {
     assert_eq!(retry.rounds, 2);
     assert!(retry.transferred_bytes > 0 && retry.reused_bytes > 0);
 }
+
+// Review #1509 finding #6406: a late, retried, or destination-side abort after
+// the source has reopened must not bump the bucket head under the live writer,
+// while a source abort before reopen still fences any in-flight prepare.
+#[madsim::test]
+async fn late_abort_does_not_fence_a_reopened_source_writer() {
+    use cladefs::cladefsd::control::proto::{
+        AbortCellHandoverRequest, AllowCellPreCopyRequest, PreCopyCellHandoverRequest,
+    };
+    let (bucket, gate) = world();
+    gate.set(Odds::NONE);
+    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept { wal: true, ..Kept::peers(2) });
+    let mgr = manager();
+    let wal = nodes[1].spawn(async { serving().await.wal_id().unwrap() }).await.unwrap();
+
+    // 1. Quiesced WAL cell (writer_epoch != 0).
+    let cell_a = made_cell(&mgr, CellKind::Disk, FsyncLevel::Wal).await;
+    let id_a = CellId { tenant: 0, id: cell_a };
+    let (_, barrier) = paused_writer(&nodes[0], cell_a, cladefs::Commit::Ordered).await;
+    let plan_a = CellHandover {
+        source_memory_cell: 0,
+        tenant: 0,
+        secret: vec![81; 32],
+        cells: vec![HandoverCell {
+            cell: cell_a,
+            source_token: 10,
+            target_token: 12,
+            target_wal: wal.to_vec(),
+            committed: barrier.committed,
+            writer_epoch: barrier.writer_epoch,
+        }],
+    };
+    let plan_a_prep = plan_a.clone();
+    mgr.spawn(async move {
+        let mut src = connect(1).await;
+        let mut dst = connect(2).await;
+        src.allow_cell_pre_copy(AllowCellPreCopyRequest { plan: Some(plan_a_prep.clone()) })
+            .await
+            .unwrap();
+        dst.pre_copy_cell_handover(PreCopyCellHandoverRequest {
+            plan: Some(plan_a_prep.clone()),
+            peer: peer(1).to_string(),
+            max_rounds: 1,
+            stop_below_bytes: 0,
+        })
+        .await
+        .unwrap();
+        src.start_cell_handover(StartCellHandoverRequest {
+            plan: Some(plan_a_prep.clone()),
+            transfer: vec![],
+        })
+        .await
+        .unwrap();
+        src.abort_cell_handover(AbortCellHandoverRequest { plan: Some(plan_a_prep) })
+            .await
+            .unwrap();
+    })
+    .await
+    .unwrap();
+
+    // Before reopen, a source abort on an unreserved head still fences an
+    // in-flight prepare by advancing swaps; a destination abort does not.
+    let swaps_closed = head::get(&*bucket, id_a).await.unwrap().unwrap().swaps;
+    let plan_a_fence = plan_a.clone();
+    mgr.spawn(async move {
+        connect(1)
+            .await
+            .abort_cell_handover(AbortCellHandoverRequest { plan: Some(plan_a_fence) })
+            .await
+            .unwrap();
+    })
+    .await
+    .unwrap();
+    let swaps_fenced = head::get(&*bucket, id_a).await.unwrap().unwrap().swaps;
+    assert!(swaps_fenced > swaps_closed, "pre-reopen source abort must fence in-flight prepare");
+    let plan_a_dst = plan_a.clone();
+    mgr.spawn(async move {
+        connect(2)
+            .await
+            .abort_cell_handover(AbortCellHandoverRequest { plan: Some(plan_a_dst) })
+            .await
+            .unwrap();
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        head::get(&*bucket, id_a).await.unwrap().unwrap().swaps,
+        swaps_fenced,
+        "destination abort must not swap an unreserved head"
+    );
+
+    // Reopen on the source and hold the writer live across late aborts from
+    // both hosts.
+    let (live_tx, live_rx) = tokio::sync::oneshot::channel::<()>();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    let writer_a = nodes[0].spawn(async move {
+        let g = guest().await;
+        g.open_cell(id_a).await.unwrap();
+        let s1 = g.next_sequence().await.unwrap();
+        g.write(cladefs::ExtentId { cell: cell_a, sequence: s1 }, 0, &block_of(11, s1))
+            .await
+            .unwrap();
+        g.commit(cladefs::Commit::Ordered).await.unwrap();
+        connect(1).await.sync_cell(SyncCellRequest { tenant: 0, cell: cell_a }).await.unwrap();
+        live_tx.send(()).unwrap();
+        done_rx.await.unwrap();
+        let s2 = g.next_sequence().await.unwrap();
+        g.write(cladefs::ExtentId { cell: cell_a, sequence: s2 }, 0, &block_of(12, s2))
+            .await
+            .unwrap();
+        g.commit(cladefs::Commit::Ordered).await.unwrap();
+        connect(1).await.sync_cell(SyncCellRequest { tenant: 0, cell: cell_a }).await.unwrap();
+        g.close();
+    });
+    live_rx.await.unwrap();
+    let swaps_live_a = head::get(&*bucket, id_a).await.unwrap().unwrap().swaps;
+    let plan_a_late = plan_a.clone();
+    mgr.spawn(async move {
+        let req = AbortCellHandoverRequest { plan: Some(plan_a_late) };
+        connect(2).await.abort_cell_handover(req.clone()).await.unwrap();
+        connect(1).await.abort_cell_handover(req).await.unwrap();
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        head::get(&*bucket, id_a).await.unwrap().unwrap().swaps,
+        swaps_live_a,
+        "late abort must not bump head swaps under a reopened writer (writer_epoch != 0)"
+    );
+    done_tx.send(()).unwrap();
+    writer_a.await.unwrap();
+    assert!(head::get(&*bucket, id_a).await.unwrap().unwrap().swaps > swaps_live_a);
+
+    // 2. Idle WAL cell (writer_epoch == 0): reopening still keeps the same
+    // source token, so late aborts on either host must not fence its WAL detach.
+    let cell_b = made_cell(&mgr, CellKind::Disk, FsyncLevel::Wal).await;
+    let id_b = CellId { tenant: 0, id: cell_b };
+    let plan_b = CellHandover {
+        source_memory_cell: 0,
+        tenant: 0,
+        secret: vec![82; 32],
+        cells: vec![HandoverCell {
+            cell: cell_b,
+            source_token: 10,
+            target_token: 12,
+            target_wal: wal.to_vec(),
+            ..Default::default()
+        }],
+    };
+    let plan_b_prep = plan_b.clone();
+    mgr.spawn(async move {
+        let mut src = connect(1).await;
+        src.start_cell_handover(StartCellHandoverRequest {
+            plan: Some(plan_b_prep.clone()),
+            transfer: vec![],
+        })
+        .await
+        .unwrap();
+        src.abort_cell_handover(AbortCellHandoverRequest { plan: Some(plan_b_prep) })
+            .await
+            .unwrap();
+    })
+    .await
+    .unwrap();
+
+    let (live_tx, live_rx) = tokio::sync::oneshot::channel::<()>();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    let writer_b = nodes[0].spawn(async move {
+        let g = guest().await;
+        g.open_cell(id_b).await.unwrap();
+        let s1 = g.next_sequence().await.unwrap();
+        g.write(cladefs::ExtentId { cell: cell_b, sequence: s1 }, 0, &block_of(21, s1))
+            .await
+            .unwrap();
+        g.commit(cladefs::Commit::Ordered).await.unwrap();
+        connect(1).await.sync_cell(SyncCellRequest { tenant: 0, cell: cell_b }).await.unwrap();
+        live_tx.send(()).unwrap();
+        done_rx.await.unwrap();
+        let s2 = g.next_sequence().await.unwrap();
+        g.write(cladefs::ExtentId { cell: cell_b, sequence: s2 }, 0, &block_of(22, s2))
+            .await
+            .unwrap();
+        g.commit(cladefs::Commit::Ordered).await.unwrap();
+        connect(1).await.sync_cell(SyncCellRequest { tenant: 0, cell: cell_b }).await.unwrap();
+        g.close();
+    });
+    live_rx.await.unwrap();
+    let swaps_live_b = head::get(&*bucket, id_b).await.unwrap().unwrap().swaps;
+    mgr.spawn(async move {
+        let req = AbortCellHandoverRequest { plan: Some(plan_b) };
+        connect(2).await.abort_cell_handover(req.clone()).await.unwrap();
+        connect(1).await.abort_cell_handover(req).await.unwrap();
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        head::get(&*bucket, id_b).await.unwrap().unwrap().swaps,
+        swaps_live_b,
+        "late abort must not bump head swaps under a reopened writer (writer_epoch == 0)"
+    );
+    done_tx.send(()).unwrap();
+    writer_b.await.unwrap();
+    let final_b = head::get(&*bucket, id_b).await.unwrap().unwrap();
+    assert!(final_b.swaps > swaps_live_b);
+    assert_eq!(final_b.wal, None);
+}
