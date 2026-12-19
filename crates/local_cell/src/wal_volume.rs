@@ -446,9 +446,15 @@ pub async fn discover_cells(cells_dir: &Path) -> Result<Vec<DiscoveredCell>, Err
                 }
                 Err(err) => return Err(err),
             };
-            let text = String::from_utf8(raw)
-                .with_context(|| format!("non-utf8 cell description at {}", desc_path.display()))?;
-            let (current_version, file) = match CellFile::parse_with_version(&text) {
+            // A description that isn't UTF-8 is unreadable as one that doesn't parse is, and is
+            // skipped as it is: a crash can leave one of a cell whose durability was deferred
+            // (`crate::deferral`) as garbage, its unsynced `UNMADE` gone with it, and failing the
+            // scan on it failed every boot of the host after, for good (board 19183). Skipped, it
+            // holds nothing this scan can name: no cell, no bucket, no WAL to upload.
+            let parsed = std::str::from_utf8(&raw)
+                .map_err(Error::new)
+                .and_then(|text| CellFile::parse_with_version(text));
+            let (current_version, file) = match parsed {
                 Ok(parsed) => parsed,
                 Err(err) => {
                     log::warn!(
@@ -978,6 +984,53 @@ mod tests {
                 _ => Err(format!("no file {case}")),
             }
         }
+    }
+
+    /// Board 19183: a boot's scan of its cells skips a description it can't read, whatever its
+    /// bytes, as a crash leaves a deferred cell's (`crate::deferral`): garbage, none, a cut text.
+    /// Failing on one failed every boot of its host for good.
+    #[tokio::test]
+    async fn discovery_skips_descriptions_it_cannot_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let unreadable: [(&str, &[u8]); 3] = [
+            ("0008wjm1g0005", &[0xbb, 0x9f, 0x00, 0xff, 0x41]),
+            ("0008wjm1g0006", b""),
+            ("0008wjm1g0007", b"cladefs cel"),
+        ];
+        for (cell, bytes) in unreadable {
+            let cell_dir = dir.path().join("0000000000001").join(cell);
+            std::fs::create_dir_all(&cell_dir).unwrap();
+            std::fs::write(cell_dir.join(DESCRIPTION), bytes).unwrap();
+        }
+        // A readable cell beside them, which the scan goes on to find.
+        let cell = CellId { tenant: 1, id: 0x1234 };
+        let readable = CellFile {
+            block_size: 4096,
+            cell,
+            bucket: Some("gs://cladefs-test/cells".to_owned()),
+            capacity: 1 << 30,
+            token: None,
+            forced: None,
+            forced_after: None,
+            writer_copies: Vec::new(),
+            kind: Some(bucket_cell::cell::Kind::Disk),
+            version: None,
+            ephemeral: false,
+        };
+        let cell_dir = dir
+            .path()
+            .join(base32_id::Padded(cell.tenant).to_string())
+            .join(base32_id::Padded(cell.id).to_string());
+        std::fs::create_dir_all(&cell_dir).unwrap();
+        let text = readable.text_for_storage(formats::gates::CURRENT_STORAGE).unwrap();
+        std::fs::write(cell_dir.join(DESCRIPTION), text).unwrap();
+        let found = discover_cells(dir.path()).await.expect("a scan past unreadable descriptions");
+        let named: Vec<CellId> = found.iter().map(|found| found.cell).collect();
+        assert_eq!(
+            named,
+            [cell],
+            "the readable cell alone, none named by an unreadable description"
+        );
     }
 
     #[test]

@@ -70,3 +70,4 @@
 10      board 17659: a local fork's host started again with its making held after the child's head landed (BUGGIFY): the child, told made, its head being made and its version named, refused by every opening (ENOENT), stranded (versions_cut_dropped_and_forked_keep_what_they_hold)
 22      board 17659: the same, in versions_forked_among_frees_keep_what_they_hold
 27      board 19026: a fresh daemon resumed a cell's making, its commits not uploaded, and uploaded them holding the cell: the VM's opening of it refused EBUSY (reopen::reopened_daemons_compute_what_live_ones_hold)
+20261219001919 board 19183: a restore's cell whose durability was deferred failed its opening on a disk fault; the crash after left its description garbage and its unsynced UNMADE gone, and the WAL scan of every boot after failed on it: host 1 never answered again (reopen::reopened_daemons_compute_what_live_ones_hold)
