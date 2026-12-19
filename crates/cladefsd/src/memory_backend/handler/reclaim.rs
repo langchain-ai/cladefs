@@ -1680,9 +1680,7 @@ impl Vm {
     #[cfg(target_os = "linux")]
     pub(super) fn discard_active_reclaim_on_dead_peer(&mut self) {
         self.gone.store(true, Ordering::Release);
-        // Remove the entry. Its old value is no longer needed.
-        let _ = std::mem::replace(&mut self.filling, Filling::Eager);
-        self.pending_faults.clear();
+        self.close_uffd_on_dead_peer();
         let active_index = self.active_reclaim.take().map(|a| a.index);
         if let Some(index) = active_index {
             self.clear_vq_reclaim_protected_and_add_lazy(index, &[]);

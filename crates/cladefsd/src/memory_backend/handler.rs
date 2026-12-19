@@ -1011,6 +1011,13 @@ enum Filling {
     /// private pages read here at a persist.
     #[cfg(target_os = "linux")]
     Faults(Box<dyn Userfaultfd>),
+    /// A `Faults` VM whose userfaultfd was closed early after `self.gone` was observed so any
+    /// worker thread blocked in `process_vm_readv` -> `handle_userfault` unblocks immediately
+    /// instead of deadlocking (review 1511 #6407, review 1513 #6419). Kept distinct from
+    /// [`Filling::Eager`] so subsequent `uffd()` calls fail cleanly with `EPIPE` rather than
+    /// panicking in `unreachable!`, and eager-only paths never misclassify a dead lazy VM.
+    #[cfg(target_os = "linux")]
+    Closed,
     /// A VM process with no userfaultfd (libmachine-firecracker's, on macOS): every region listed
     /// resolved before it may start, so that nothing faults; its private pages read by it, and
     /// sent with its persist.
@@ -2135,7 +2142,22 @@ impl Vm {
             self.wait_timeout(wait_ms)?;
         }
         #[cfg(target_os = "linux")]
-        self.finish_disk_commits()?;
+        {
+            // Release memory-cell handles and stop speculative/VQ work immediately once the VM is
+            // gone so neither the memory cell nor cold faults stay open while already-acknowledged
+            // async disk commits finish draining (board 18707).
+            for queue in &mut self.commit_queues {
+                queue.signal_stop();
+            }
+            self.abort_remaining_cold_faults();
+            for region in &mut self.regions {
+                if let Some(disk) = region.disk_mut() {
+                    disk.cancel_and_reset_lookahead();
+                }
+            }
+            drop(self.memory.take());
+            self.finish_disk_commits()?;
+        }
         Ok(())
     }
 
@@ -2914,6 +2936,11 @@ impl Vm {
                         Next::Also => self.bell.answer(),
                         Next::Nothing => {}
                     }
+                }
+                #[cfg(target_os = "linux")]
+                Filling::Closed => {
+                    let wait_ms = (left.as_millis().min(50) as i32).max(1);
+                    self.bell.wait(wait_ms).map_err(|err| format!("its bell: {err}"))?;
                 }
                 Filling::Eager => {
                     let wait_ms = (left.as_millis().min(50) as i32).max(1);

@@ -87,13 +87,16 @@ pub(super) enum CopyTask {
     Snapshot { base: u64, runs: Vec<Range<u64>>, buf: Vec<u8> },
     /// Stream dirty runs from guest RAM directly into `blocks` and flush synchronously (used for
     /// snapshot/quiesce commits, `COMMIT_UPLOADED`, pending discards, `private_budget_pages == 0`,
-    /// or single commits larger than [`MAX_ASYNC_DISK_COMMIT_BYTES`]).
+    /// or single commits larger than [`MAX_ASYNC_DISK_COMMIT_BYTES`]). Because the caller has not
+    /// acknowledged this commit to the guest, `cancel` (`Vm::gone`) aborts cold discard/planning
+    /// work cleanly if the VM process exits mid-commit (board 18707).
     SyncCommit {
         blocks: CellBlocks,
         base: u64,
         runs: Vec<Range<u64>>,
         discards: Vec<Range<u64>>,
         wp_ns: u64,
+        cancel: Arc<AtomicBool>,
     },
 }
 
@@ -1137,10 +1140,12 @@ pub(super) fn flush_queued_batch_with(
 }
 
 /// Reads `runs` from `guest` at `base`, writes them into `blocks` (all-zero pages as holes), and
-/// commits `blocks`, reusing `buf` across commits. On error, calls `BlockDevice::abort_staged()`
-/// and returns `(err, rollback_ok)` so callers know whether the last committed root was cleanly
-/// restored.
+/// commits `blocks`, reusing `buf` across commits. On error (or cooperative `cancel` when the VM
+/// process exits before this unacknowledged commit lands; board 18707), calls
+/// `BlockDevice::abort_staged()` and returns `(err, rollback_ok)` so callers know whether the last
+/// committed root was cleanly restored.
 #[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments, reason = "internal worker entrypoint")]
 pub(super) fn commit_runs(
     guest: &dyn GuestMemory,
     buf: &mut Vec<u8>,
@@ -1149,8 +1154,9 @@ pub(super) fn commit_runs(
     runs: &[Range<u64>],
     discards: &[Range<u64>],
     wp_ns: u64,
+    cancel: &AtomicBool,
 ) -> Result<DiskStats, (anyhow::Error, bool)> {
-    match commit_runs_inner(guest, buf, blocks, base, runs, discards, wp_ns) {
+    match commit_runs_inner(guest, buf, blocks, base, runs, discards, wp_ns, cancel) {
         Ok(stats) => Ok(stats),
         Err(err) => {
             let rollback_ok = blocks.abort_staged().is_ok();
@@ -1160,6 +1166,7 @@ pub(super) fn commit_runs(
 }
 
 #[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments, reason = "internal worker entrypoint")]
 fn commit_runs_inner(
     guest: &dyn GuestMemory,
     buf: &mut Vec<u8>,
@@ -1168,6 +1175,7 @@ fn commit_runs_inner(
     runs: &[Range<u64>],
     discards: &[Range<u64>],
     wp_ns: u64,
+    cancel: &AtomicBool,
 ) -> anyhow::Result<DiskStats> {
     const MAX_IOV: usize = 64;
     let ps = page_size();
@@ -1182,7 +1190,7 @@ fn commit_runs_inner(
         let t = Instant::now();
         for range in discards {
             blocks
-                .discard(range.start, range.end - range.start)
+                .discard_cancellable(range.start, range.end - range.start, cancel)
                 .with_context(|| format!("discarding {range:#x?} on disk"))?;
         }
         write_ns += t.elapsed().as_nanos() as u64;
@@ -1201,6 +1209,9 @@ fn commit_runs_inner(
         if *batch_len == 0 {
             return Ok(());
         }
+        if cancel.load(Ordering::Acquire) {
+            return Err(block_device::Cancelled.into());
+        }
         let bytes = &mut buf[..*batch_len];
         let t = Instant::now();
         guest
@@ -1210,7 +1221,10 @@ fn commit_runs_inner(
         let t = Instant::now();
         let mut off = 0usize;
         for &(at, len) in slices.iter() {
-            write_disk_pages(blocks, at, &bytes[off..off + len], ps)?;
+            if cancel.load(Ordering::Acquire) {
+                return Err(block_device::Cancelled.into());
+            }
+            write_disk_pages_inner(blocks, at, &bytes[off..off + len], ps, Some(cancel))?;
             off += len;
         }
         *write_ns += t.elapsed().as_nanos() as u64;
@@ -1221,6 +1235,9 @@ fn commit_runs_inner(
     };
 
     for run in runs {
+        if cancel.load(Ordering::Acquire) {
+            return Err(block_device::Cancelled.into());
+        }
         pages += (run.end - run.start) / ps;
         let mut at = run.start;
         while at < run.end {
@@ -1255,7 +1272,7 @@ fn commit_runs_inner(
     flush_batch(&mut remote, &mut slices, &mut batch_len, buf, &mut read_ns, &mut write_ns)?;
     let flush_before = blocks.flush_stats();
     let t = Instant::now();
-    blocks.flush().context("committing its image")?;
+    blocks.flush_cancellable(cancel).context("committing its image")?;
     let flush_ns = t.elapsed().as_nanos() as u64;
     let flush_delta = blocks.flush_stats().saturating_sub(flush_before);
     crate::metrics::record_disk_commit(pages * ps, wp_ns, read_ns, write_ns, flush_ns);
@@ -1295,11 +1312,25 @@ pub(super) fn write_disk_pages(
     bytes: &[u8],
     ps: u64,
 ) -> anyhow::Result<()> {
+    write_disk_pages_inner(blocks, offset, bytes, ps, None)
+}
+
+#[cfg(target_os = "linux")]
+fn write_disk_pages_inner(
+    blocks: &BlockDevice,
+    offset: u64,
+    bytes: &[u8],
+    ps: u64,
+    cancel: Option<&AtomicBool>,
+) -> anyhow::Result<()> {
     let ps_usize = ps as usize;
     let zero = |page: usize| is_all_zero(&bytes[page * ps_usize..(page + 1) * ps_usize]);
     let pages = bytes.len() / ps_usize;
     let mut page = 0;
     while page < pages {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(block_device::Cancelled.into());
+        }
         let zeros = zero(page);
         let mut end = page + 1;
         while end < pages && zero(end) == zeros {
@@ -1309,7 +1340,10 @@ pub(super) fn write_disk_pages(
         let len = ((end - page) * ps_usize) as u64;
         let written = if zeros {
             if end - page >= DISK_WRITE_DISCARD_MIN_PAGES {
-                blocks.discard(at, len)
+                match cancel {
+                    Some(cancel) => blocks.discard_cancellable(at, len, cancel),
+                    None => blocks.discard(at, len),
+                }
             } else {
                 // Keep already-sparse holes unallocated (including on full `Fsync::Ordered` cells)
                 // while letting small zero overwrites of existing data stay on the v3 delta

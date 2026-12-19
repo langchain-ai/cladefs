@@ -1899,5 +1899,159 @@ fn a_cell_served_to_a_process_gone_is_waited_for() {
     assert!(!host_fs::exists(&path).unwrap());
 }
 
+/// Board 18707: once a VM process disconnects and is gone, queued read-only requests (`READ`,
+/// `FAULT`, `MAP`, ...) sitting in the connection's backlog must be dropped instead of being
+/// served into a closed socket while `SyncCell` and `StatCell` wait for teardown, whereas
+/// already-received mutating requests (`WRITE` + `COMMIT`) are still preserved.
+#[test]
+fn dead_vm_drops_queued_reads_before_sync_and_stat() {
+    use crate::wire::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::Duration;
+
+    host();
+    let dir = isolated_test_dir();
+    let root = host_fs::canonicalize(dir.path()).unwrap();
+    let socket = serve_tenant_at(&root, 1);
+    let path = root.join("1").join("store");
+    let mut vm = HandVm::open(&socket, &path);
+    let extent = vm.write_an_extent(BLOCK as u64);
+    let daemon = crate::Daemon::process();
+    // Create a snapshot version so we can pipeline a `FORK_DROP` behind the blocked reads and
+    // verify end-to-end that it still runs after `peer_gone` instead of leaking the version
+    // (review 1511 #6408, review 1513 #6420).
+    let (fork_msg, _) = vm.call_flagged(FORK, FORK_QUIESCENT, &(), &[], false);
+    let version = crate::codec::Forked::decode(&fork_msg.header).unwrap().version;
+    assert!(
+        control(crate::cells::versions(daemon, path.clone()))
+            .unwrap()
+            .iter()
+            .any(|v| v.id == version),
+        "created version {version} should be listed before FORK_DROP"
+    );
+
+    // Block all `WORKERS` (8) worker slots inside `cladefsd::read` so the remaining 24 pipelined
+    // `READ` requests queue in `Connection::requests.waiting`, plus one trailing `WRITE` + `COMMIT`
+    // to verify mutating requests are still preserved on teardown.
+    const INITIAL_BLOCKED: usize = 8;
+    const EXTRA_QUEUED_READS: usize = 24;
+    let entered = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let entered_cb = entered.clone();
+    let gate_cb = gate.clone();
+    fail::cfg_callback("cladefsd::read", move || {
+        let prev = entered_cb.fetch_add(1, Ordering::AcqRel);
+        if prev < INITIAL_BLOCKED {
+            let (lock, cv) = &*gate_cb;
+            let mut open = lock.lock().unwrap();
+            while !*open {
+                open = cv.wait(open).unwrap();
+            }
+        }
+    })
+    .unwrap();
+    struct ResetFailpoint;
+    impl Drop for ResetFailpoint {
+        fn drop(&mut self) {
+            fail::remove("cladefsd::read");
+        }
+    }
+    let _reset = ResetFailpoint;
+
+    for _ in 0..(INITIAL_BLOCKED + EXTRA_QUEUED_READS) {
+        let header = Header::new(READ, vm.next).with_body(&ReadBody {
+            cell: extent.cell,
+            sequence: extent.sequence,
+            offset: 0,
+            len: BLOCK as u64,
+            transfer_at: 0,
+        });
+        vm.next += 1;
+        vm.sender.send(header, &[], &[]).unwrap();
+    }
+    // Pipelined mutating write+commit (atomic via `WRITE_COMMIT`, avoiding a worker-order race
+    // between separate concurrent `WRITE` and `COMMIT` requests) and `FORK_DROP` behind the read
+    // backlog: both must still run after `peer_gone`.
+    let write_seq = extent.sequence + 1;
+    let write_data = pattern(42, BLOCK);
+    let write_hdr = Header::new(WRITE, vm.next).with_flags(WRITE_COMMIT).with_body(&WriteBody {
+        cell: extent.cell,
+        sequence: write_seq,
+        data_len: BLOCK as u64,
+        ..Default::default()
+    });
+    vm.next += 1;
+    vm.sender.send(write_hdr, &write_data, &[]).unwrap();
+    let drop_hdr =
+        Header::new(FORK, vm.next).with_flags(FORK_DROP).with_body(&DropVersionBody { version });
+    vm.next += 1;
+    vm.sender.send(drop_hdr, &[], &[]).unwrap();
+
+    // Wait until all 8 workers are parked inside `cladefsd::read` and all remaining pipelined
+    // requests (24 reads + WRITE_COMMIT + FORK_DROP) are queued in `requests.waiting`, then
+    // kill the VM.
+    let key = crate::cells::cell_dir_key(&path);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while entered.load(Ordering::Acquire) < INITIAL_BLOCKED
+        || daemon
+            .table
+            .writer(&key)
+            .and_then(|w| w.connection())
+            .is_none_or(|c| c.waiting_len() < EXTRA_QUEUED_READS + 2)
+    {
+        assert!(std::time::Instant::now() < deadline, "workers/backlog never reached target state");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    drop(vm);
+
+    // Wait deterministically until `run_connection` observes `peer.gone()` and prunes the dead
+    // VM's queued read backlog (leaving only mutating requests), then unblock the 8 in-flight
+    // reads and immediately call `SyncCell` + `StatCell`.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while daemon
+        .table
+        .writer(&key)
+        .and_then(|w| w.connection())
+        .is_some_and(|c| !c.is_dead_vm_pruned())
+    {
+        assert!(std::time::Instant::now() < deadline, "connection never pruned dead-VM backlog");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    {
+        let (lock, cv) = &*gate;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+
+    control(crate::cells::sync(daemon, path.clone())).unwrap();
+    let _ = control(crate::cells::stat(daemon, path.clone())).unwrap();
+
+    let total_reads = entered.load(Ordering::Acquire);
+    assert_eq!(
+        total_reads,
+        INITIAL_BLOCKED,
+        "dead VM connection served {} queued reads after peer exited (total {total_reads})",
+        total_reads.saturating_sub(INITIAL_BLOCKED)
+    );
+
+    // Confirm the pipelined FORK_DROP ran after `peer_gone` and dropped the version.
+    assert!(
+        control(crate::cells::versions(daemon, path.clone()))
+            .unwrap()
+            .iter()
+            .all(|v| v.id != version),
+        "pipelined FORK_DROP leaked version {version} after VM exit"
+    );
+
+    // Confirm the pipelined WRITE + COMMIT still survived teardown and a fresh VM can reopen it.
+    let reopened =
+        CellClient::over(UnixStream::connect(&socket).unwrap(), &path, Opening::Existing).unwrap();
+    let got =
+        read(&reopened, ExtentId { cell: extent.cell, sequence: write_seq }, 0, BLOCK).unwrap();
+    assert_eq!(got, write_data);
+    drop(reopened);
+}
+
 #[cfg(all(target_os = "linux", not(madsim)))]
 mod guest_exports;

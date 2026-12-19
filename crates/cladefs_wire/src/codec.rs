@@ -295,6 +295,40 @@ impl<'a> Request<'a> {
         }
     }
 
+    /// Whether this request mutates persistent or bucket state and must still be served after the
+    /// peer process exits (board 18707, review 1511 #6408). Kept exhaustive over [`Request`] so
+    /// new variants must be classified explicitly.
+    pub fn is_mutating(&self) -> bool {
+        match self {
+            Request::Write { .. }
+            | Request::Free { .. }
+            | Request::Commit { .. }
+            | Request::DropVersion { .. } => true,
+            Request::Open { .. }
+            | Request::Read { .. }
+            | Request::Map { .. }
+            | Request::Unmap { .. }
+            | Request::Root
+            | Request::Info
+            | Request::LiveSince { .. }
+            | Request::Window { .. }
+            | Request::Fault(_)
+            | Request::Version { .. }
+            | Request::Resized { .. }
+            | Request::Mappings { .. }
+            | Request::Transfer { .. }
+            | Request::Stats { .. }
+            | Request::GuestStream { .. } => false,
+        }
+    }
+
+    /// Header-only prefilter matching [`Request::is_mutating`], used to prune queued non-mutating
+    /// messages before decoding once the VM process is gone (board 18707, review 1511 #6408).
+    pub fn header_might_mutate(header: &Header) -> bool {
+        matches!(header.kind, WRITE | FREE | COMMIT)
+            || (header.kind == FORK && (header.flags & FORK_DROP) != 0)
+    }
+
     /// The paths it names, of cells: which the daemon authorizes, all of them, before it serves
     /// it.
     pub fn paths(&self) -> impl Iterator<Item = &Path> {

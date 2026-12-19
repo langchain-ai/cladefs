@@ -442,6 +442,10 @@ impl Vm {
         read_only: bool,
     ) -> Result<Result<u64, Errno>, String> {
         bucket_cell::buggify::probe("fdisk_attach");
+        #[cfg(target_os = "linux")]
+        if matches!(self.filling, Filling::Closed) {
+            return Ok(Err(Errno::EIO));
+        }
         if matches!(self.filling, Filling::Eager) {
             return Ok(Err(Errno::ENOTSUP));
         }
@@ -1106,6 +1110,7 @@ impl Vm {
             runs,
             discards: pending_discards,
             wp_ns,
+            cancel: self.gone.clone(),
         })?;
         let (committed, returned_runs) = match done {
             Some((CopyOutcome::Sync(res), runs)) => (res, runs),
@@ -1127,14 +1132,25 @@ impl Vm {
                     disk.committed_bytes_since_rss_scan.saturating_add(total_bytes);
                 // Only `disk_private_bytes == 0` (eager reclaim mode) runs reclaim synchronously
                 // inside `commit_disk_at`; budgeted disks reclaim incrementally off the `fsync()`
-                // reply path on `Vm::run` (board 16619).
-                disk.private_budget_pages == 0
+                // reply path on `Vm::run` (board 16619). Skip reclaim if `self.gone` flipped while
+                // the copy worker ran (closing `self.filling`).
+                disk.private_budget_pages == 0 && !self.gone.load(Ordering::Acquire)
             }
             Err((err, rollback_ok)) => {
                 let errno = disk_commit_errno(&err);
+                let cancelled = err.chain().any(|cause| cause.is::<block_device::Cancelled>());
                 let recoverable =
                     rollback_ok && !blocks.is_failed() && blocks.cell().halted().is_none();
-                disk.monitor.failed(disk.id, err);
+                if cancelled && recoverable {
+                    log::info!(
+                        "cladefsd: cancelled unacknowledged disk commit on gone VM \
+                         (disk={} cell={})",
+                        disk.id,
+                        disk.monitor.cell,
+                    );
+                } else {
+                    disk.monitor.failed(disk.id, err);
+                }
                 if recoverable {
                     // Board 17396: this synchronous commit was never acknowledged and
                     // `BlockDevice::abort_staged` cleanly restored the last committed root.
@@ -1219,8 +1235,16 @@ impl Vm {
             return Ok(None);
         }
         loop {
-            while let Some(fault) = self.pending_faults.pop_front() {
-                self.fault_sync(fault)?;
+            let gone = self.gone.load(Ordering::Acquire);
+            if gone {
+                // Close `userfaultfd` before waiting on the copy worker so any `process_vm_readv`
+                // blocked inside `handle_userfault` on the dead peer's `mm` unblocks immediately
+                // with EFAULT instead of deadlocking (review 1511 #6407, review 1513 #6419).
+                self.close_uffd_on_dead_peer();
+            } else {
+                while let Some(fault) = self.pending_faults.pop_front() {
+                    self.fault_sync(fault)?;
+                }
             }
             let recv = match self.committer.as_ref() {
                 Some(worker) => worker.try_recv_copy(),
@@ -1234,11 +1258,15 @@ impl Vm {
                 }
                 Err(TryRecvError::Empty) => {}
             }
-            match self.uffd().next(100, Some(bell.fd())) {
-                Ok(Next::Fault(fault)) => self.fault_sync(fault)?,
-                Ok(Next::Also) => bell.answer(),
-                Ok(Next::Nothing) => {}
-                Err(err) => return Err(format!("its faults: {err}")),
+            if gone {
+                bell.wait(100).map_err(|err| format!("waiting for copy worker: {err}"))?;
+            } else {
+                match self.uffd().next(100, Some(bell.fd())) {
+                    Ok(Next::Fault(fault)) => self.fault_sync(fault)?,
+                    Ok(Next::Also) => bell.answer(),
+                    Ok(Next::Nothing) => {}
+                    Err(err) => return Err(format!("its faults: {err}")),
+                }
             }
         }
     }
@@ -1246,7 +1274,9 @@ impl Vm {
     /// Waits for `pred` on the async flush worker's shared state while continuing to serve
     /// `userfaultfd` faults synchronously (respecting any active `self.reclaim_wp` write freeze via
     /// [`Vm::fault_sync`]; review 380 findings 2292 & 2294, review 387 finding 2325, review 842
-    /// #4936).
+    /// #4936). Once `self.gone` is observed, closes `userfaultfd` (so any worker blocked in
+    /// `handle_userfault` unblocks immediately; review 1511 #6407) and waits only on `bell`
+    /// (board 18707).
     #[cfg(target_os = "linux")]
     pub(super) fn wait_for_flush_condition<F>(&mut self, pred: F) -> Result<(), String>
     where
@@ -1256,6 +1286,11 @@ impl Vm {
             return Ok(());
         };
         wait_for_flush_with(&shared, pred, |bell| {
+            if self.gone.load(Ordering::Acquire) {
+                self.close_uffd_on_dead_peer();
+                bell.wait(100).map_err(|err| format!("waiting for disk drain: {err}"))?;
+                return Ok(());
+            }
             while let Some(fault) = self.pending_faults.pop_front() {
                 self.fault_sync(fault)?;
             }

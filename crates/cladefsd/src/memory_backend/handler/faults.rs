@@ -23,7 +23,7 @@ impl Vm {
                     Next::Also | Next::Nothing => Ok(false),
                 }
             }
-            Filling::Eager => Ok(false),
+            Filling::Closed | Filling::Eager => Ok(false),
         }
     }
 
@@ -45,6 +45,10 @@ impl Vm {
                 }
             }
             // Nothing faults: what it waits for is the reader's.
+            #[cfg(target_os = "linux")]
+            Filling::Closed => {
+                self.bell.wait(timeout_ms).map_err(|err| format!("its bell: {err}"))?;
+            }
             Filling::Eager => {
                 self.bell.wait(timeout_ms).map_err(|err| format!("its bell: {err}"))?;
             }
@@ -52,11 +56,26 @@ impl Vm {
         Ok(false)
     }
 
-    /// Its userfaultfd, which a VM process filled lazily has.
+    /// Closes a `Faults` userfaultfd early once `self.gone` is observed so any worker blocked in
+    /// `process_vm_readv` -> `handle_userfault` unblocks immediately, without conflating a dead
+    /// lazy VM with [`Filling::Eager`] or letting subsequent `uffd()` calls panic (review 1511
+    /// #6407, review 1513 #6419).
+    #[cfg(target_os = "linux")]
+    pub(super) fn close_uffd_on_dead_peer(&mut self) {
+        if matches!(self.filling, Filling::Faults(_)) {
+            self.filling = Filling::Closed;
+        }
+        self.pending_faults.clear();
+    }
+
+    /// Its userfaultfd, which a VM process filled lazily has. After [`Self::close_uffd_on_dead_peer`],
+    /// returns [`uffd::Closed`] so any in-progress caller fails cleanly with `EPIPE` instead of
+    /// panicking in `unreachable!` (review 1513 #6419).
     #[cfg(target_os = "linux")]
     pub(super) fn uffd(&self) -> &dyn Userfaultfd {
         match &self.filling {
             Filling::Faults(uffd) => &**uffd,
+            Filling::Closed => &uffd::Closed,
             Filling::Eager => unreachable!("a userfaultfd's call for a VM process with none"),
         }
     }
@@ -333,6 +352,8 @@ impl Vm {
         match &self.filling {
             #[cfg(target_os = "linux")]
             Filling::Faults(uffd) => self.install_with(&**uffd, index, offset, len, false),
+            #[cfg(target_os = "linux")]
+            Filling::Closed => Err("userfaultfd closed (VM gone)".into()),
             // Already paged in before `send_map` by `page_in_pieces`.
             Filling::Eager => Ok(()),
         }
@@ -368,6 +389,8 @@ impl Vm {
         match &self.filling {
             #[cfg(target_os = "linux")]
             Filling::Faults(uffd) => self.install_with_wp(&**uffd, index, offset, len, true, wp),
+            #[cfg(target_os = "linux")]
+            Filling::Closed => Err("userfaultfd closed (VM gone)".into()),
             // Already paged in before `send_map` by `page_in_pieces`.
             Filling::Eager => Ok(()),
         }

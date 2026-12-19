@@ -27,7 +27,7 @@ mod pages;
 pub mod testing;
 mod window;
 
-pub use block_device::{BlockDevice, Failed, FlushStats, Options, PinnedRuns};
+pub use block_device::{BlockDevice, Cancelled, Failed, FlushStats, Options, PinnedRuns};
 pub use window::{Contents, Extents, Run, Window};
 
 /// Decodes the persisted logical size (in bytes) from a committed `BlockDevice` root buffer,

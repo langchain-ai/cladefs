@@ -226,6 +226,8 @@ impl Vm {
             (Filling::Faults(_), Some(_)) => Err(PersistError::Recoverable(
                 "private pages sent by a VM process whose memory is read here".into(),
             )),
+            #[cfg(target_os = "linux")]
+            (Filling::Closed, _) => Err(PersistError::Fatal("userfaultfd closed (VM gone)".into())),
             (Filling::Eager, Some((pages, file))) => {
                 keep_sent_pages(&self.regions, self.blocks(), pages, &file)
                     .map_err(PersistError::Recoverable)
@@ -435,9 +437,11 @@ impl Vm {
     #[cfg(target_os = "linux")]
     pub(super) fn keep_private_pages_serving_faults(&mut self) -> Result<Kept, PersistError> {
         let ps = page_size();
-        let mut uffd = match std::mem::replace(&mut self.filling, Filling::Eager) {
+        let mut uffd = match std::mem::replace(&mut self.filling, Filling::Closed) {
             Filling::Faults(uffd) => Some(uffd),
-            Filling::Eager => unreachable!("keep_private_pages_serving_faults requires UFFD"),
+            Filling::Closed | Filling::Eager => {
+                unreachable!("keep_private_pages_serving_faults requires UFFD")
+            }
         };
         let mut materialized_nodes: Vec<(usize, u64, Range<u64>)> = Vec::new();
         let mut disk_dirty: Vec<(usize, u64, u64)> = Vec::new();

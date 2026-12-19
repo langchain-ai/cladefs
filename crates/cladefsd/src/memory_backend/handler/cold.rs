@@ -1812,6 +1812,10 @@ impl Vm {
         index: usize,
         ranges: &[(u64, u64)],
     ) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        if matches!(self.filling, Filling::Closed) {
+            return Ok(());
+        }
         if matches!(self.filling, Filling::Eager) {
             return Ok(());
         }

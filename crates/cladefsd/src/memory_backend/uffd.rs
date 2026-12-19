@@ -198,6 +198,51 @@ pub(super) trait Userfaultfd: Send + Sync {
     }
 }
 
+/// Sentinel [`Userfaultfd`] returned after a `Faults` VM's userfaultfd has been closed early on
+/// peer exit (`Filling::Closed`), so any subsequent `uffd()` call fails cleanly with `EPIPE`
+/// instead of panicking in `unreachable!` (review 1513 #6419).
+pub(super) struct Closed;
+
+impl Closed {
+    fn err() -> io::Error {
+        io::Error::from_raw_os_error(libc::EPIPE)
+    }
+}
+
+impl Userfaultfd for Closed {
+    fn next(&self, _timeout_ms: i32, _also: Option<BorrowedFd<'_>>) -> io::Result<Next> {
+        Err(Self::err())
+    }
+
+    fn zero(&self, _start: u64, _len: u64) -> io::Result<()> {
+        Err(Self::err())
+    }
+
+    fn copy_with(&self, _start: u64, _bytes: &[u8], _install: Install) -> io::Result<()> {
+        Err(Self::err())
+    }
+
+    fn continue_with(&self, _start: u64, _len: u64, _install: Install) -> io::Result<()> {
+        Err(Self::err())
+    }
+
+    fn writeprotect(&self, _start: u64, _len: u64, _protected: bool) -> io::Result<()> {
+        Err(Self::err())
+    }
+
+    fn register_wp(&self, _start: u64, _len: u64) -> io::Result<()> {
+        Err(Self::err())
+    }
+
+    fn unregister(&self, _start: u64, _len: u64) -> io::Result<()> {
+        Err(Self::err())
+    }
+
+    fn wake(&self, _start: u64, _len: u64) -> io::Result<()> {
+        Err(Self::err())
+    }
+}
+
 /// A VM process's userfaultfd, handed over: the kernel's.
 pub(super) struct Kernel {
     file: File,

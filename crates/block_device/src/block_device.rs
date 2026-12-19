@@ -73,6 +73,12 @@ const _: () = assert!(MAX_ROOT_BYTES <= MAX_ROOT);
 #[error("the block device failed: {0}")]
 pub struct Failed(pub String);
 
+/// Cooperative cancellation of an uncommitted [`BlockDevice::discard_cancellable`] or
+/// [`BlockDevice::flush_cancellable`] before any root commit was written (board 18707).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("block device operation cancelled")]
+pub struct Cancelled;
+
 /// How a block device lays out what it writes.
 #[derive(Clone, Copy, Debug)]
 pub struct Options {
@@ -1643,13 +1649,33 @@ impl BlockDevice {
     /// Discards the `len` bytes at `offset`, whole blocks: they read as zeros, and the next flush
     /// stores nothing for them (TASK-456.2).
     pub fn discard(&self, offset: u64, len: u64) -> Result<(), Error> {
+        self.discard_inner(offset, len, None)
+    }
+
+    /// Like [`BlockDevice::discard`], returning [`Cancelled`] before mutating in-memory state if
+    /// `cancel` is set while walking cold radix-tree nodes (board 18707).
+    pub fn discard_cancellable(
+        &self,
+        offset: u64,
+        len: u64,
+        cancel: &AtomicBool,
+    ) -> Result<(), Error> {
+        self.discard_inner(offset, len, Some(cancel))
+    }
+
+    fn discard_inner(
+        &self,
+        offset: u64,
+        len: u64,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(), Error> {
         ensure!(!self.read_only, "block device is read-only");
         let block_size = self.block_size();
         whole_blocks(offset, len, block_size, "discarding")?;
         let mut inner = self.lock()?;
         // Synchronous discard still computes the end after locking (board 17923).
         let chunks = offset / block_size..(offset + len) / block_size;
-        block_on(inner.pages.discard(&**self.device, chunks))
+        block_on(inner.pages.discard_cancellable(&**self.device, chunks, cancel))
     }
 
     /// Zeroes whole aligned blocks at `offset..offset + len` without allocating space for blocks
@@ -1938,7 +1964,15 @@ impl BlockDevice {
     /// Commits what changed since the last flush (including any batches written via
     /// [`BlockDevice::stage`]), durably, under a single root commit: nothing if nothing did.
     pub fn flush(&self) -> Result<(), Error> {
-        self.flush_inner_sync(None, None)
+        self.flush_inner_sync(None, None, None)
+    }
+
+    /// Like [`BlockDevice::flush`], returning [`Cancelled`] before committing the new root if
+    /// `cancel` becomes true while planning (e.g. an unacknowledged synchronous commit whose VM
+    /// process exited; board 18707). Callers should roll back uncommitted changes via
+    /// [`BlockDevice::abort_staged`].
+    pub fn flush_cancellable(&self, cancel: &AtomicBool) -> Result<(), Error> {
+        self.flush_inner_sync(None, None, Some(cancel))
     }
 
     /// Like [`BlockDevice::flush`], invoking `on_durable` as soon as the underlying extent device
@@ -1956,7 +1990,7 @@ impl BlockDevice {
                 f();
             }
         };
-        self.flush_inner_sync(None, Some(&mut cb))
+        self.flush_inner_sync(None, Some(&mut cb), None)
     }
 
     /// Async variant of [`BlockDevice::flush`] for non-blocking executors (`wasm32`, board 15939).
@@ -1967,18 +2001,19 @@ impl BlockDevice {
     /// Like [`BlockDevice::flush`], atomically committing a new cell `capacity` alongside the new
     /// block-device root in the same extent-store commit (board 15661, hotbed review 429 #2689).
     pub fn flush_with_capacity(&self, capacity: u64) -> Result<(), Error> {
-        self.flush_inner_sync(Some(capacity), None)
+        self.flush_inner_sync(Some(capacity), None, None)
     }
 
     fn flush_inner_sync(
         &self,
         capacity: Option<u64>,
         on_durable: Option<extent_device::DurableCallback<'_>>,
+        cancel: Option<&AtomicBool>,
     ) -> Result<(), Error> {
         ensure!(!self.read_only, "block device is read-only");
         let mut inner = self.lock()?;
         let inner = &mut *inner;
-        if !block_on(self.flush_commit_async(inner, capacity, on_durable))? {
+        if !block_on(self.flush_commit_async(inner, capacity, on_durable, cancel))? {
             return Ok(());
         }
         // Run `window.map` outside `block_on` so sync `Window` implementations that call
@@ -1998,7 +2033,7 @@ impl BlockDevice {
         );
         let mut inner = self.lock_async().await?;
         let inner = &mut *inner;
-        if !self.flush_commit_async(inner, capacity, None).await? {
+        if !self.flush_commit_async(inner, capacity, None, None).await? {
             return Ok(());
         }
         self.maybe_free_dying_async(inner).await;
@@ -2022,7 +2057,11 @@ impl BlockDevice {
         inner: &mut Inner,
         capacity: Option<u64>,
         mut on_durable: Option<extent_device::DurableCallback<'_>>,
+        cancel: Option<&AtomicBool>,
     ) -> Result<bool, Error> {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(Cancelled.into());
+        }
         // Reclaim any dying batch deferred while earlier `runs_async` snapshots were active
         // before returning early on a clean flush or checking `MAX_LISTED` (review 387 #2328).
         self.maybe_free_dying_async(inner).await;
@@ -2085,14 +2124,19 @@ impl BlockDevice {
             let mut plan = if changed || !inner.pages.journal_entries().is_empty() {
                 let (cell, mut next) = (device.cell(), inner.mint);
                 let mint = || mint_extent(cell, &mut next);
-                let plan =
-                    inner.pages.plan(device, mint, self.options.max_extent_blocks, version).await;
+                let plan = inner
+                    .pages
+                    .plan_cancellable(device, mint, self.options.max_extent_blocks, version, cancel)
+                    .await;
                 // What it minted is spent, whatever came of it.
                 inner.mint = next;
                 plan?
             } else {
                 inner.pages.empty_plan(version)
             };
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Err(Cancelled.into());
+            }
             let plan_ns = t_plan.elapsed_ns();
             inner.flush_stats.flushes += 1;
             inner.flush_stats.sparse_chunks += plan.sparse_chunks;
@@ -2424,5 +2468,182 @@ impl std::fmt::Debug for BlockDevice {
             None => dbg.field("state", &"<locked>"),
         }
         .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use extent_device::fake_device::{FakeDevice, RoundTrips};
+
+    #[test]
+    fn cold_full_extent_discard_skips_owner_reads() {
+        const BS: usize = 4096;
+        const EXTENTS: usize = 30;
+        const BLOCKS_PER_EXTENT: usize = 16;
+        let options = Options { max_extent_blocks: BLOCKS_PER_EXTENT as u32 };
+        let trips = Arc::new(RoundTrips::default());
+        let holder =
+            DeviceHolder::new(FakeDevice::new(1 << 16, BS as u32).with_round_trips(trips.clone()));
+        let bd = BlockDevice::open(holder, options).unwrap();
+        let mut data = vec![0u8; BLOCKS_PER_EXTENT * BS];
+        for i in 0..EXTENTS {
+            data.fill((i as u8).wrapping_add(1));
+            bd.write((i * BLOCKS_PER_EXTENT * BS) as u64, &data).unwrap();
+            bd.flush().unwrap();
+        }
+        let next = bd.device().take_when_dropped();
+        drop(bd);
+
+        // Reopen fresh so `live_counts` and `owners` are empty (just like a cold VM boot).
+        let bd = BlockDevice::open(block_on(next), options).unwrap();
+        bd.discard(0, (EXTENTS * BLOCKS_PER_EXTENT * BS) as u64).unwrap();
+        let reads_before_flush = trips.reads.count();
+        bd.flush().unwrap();
+        let flush_reads = trips.reads.count() - reads_before_flush;
+        // 30 whole extents discarded: flush only needs to read tree nodes (<= 6), never the 30
+        // owner trailers from storage.
+        assert!(
+            flush_reads <= 10,
+            "cold full-extent discard flush issued {flush_reads} reads (expected <= 10, \
+             skipping owner trailers for 100%-released extents)"
+        );
+        // Verify data reads back as zeros and all discarded extents were freed.
+        let mut verify = vec![0xffu8; BLOCKS_PER_EXTENT * BS];
+        assert_eq!(bd.read(0, &mut verify).unwrap(), verify.len());
+        assert!(verify.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn trim_keeping_preserves_non_keep_cache_during_large_rebuilt_scan() {
+        const BS: usize = 4096;
+        const FANOUT: usize = 170; // 4096-byte radix node fanout
+        const DISCARD_LEAVES: usize = 40;
+        const SURVIVE_LEAVES: usize = 12;
+        const MAX_CACHED: usize = 16;
+        const CHUNKS_PER_COMMIT: usize = 50; // 40 * 50 = 2000 <= 12 * 170 = 2040 distinct chunks
+        let options = Options { max_extent_blocks: 64 };
+        let trips = Arc::new(RoundTrips::default());
+        let holder =
+            DeviceHolder::new(FakeDevice::new(1 << 19, BS as u32).with_round_trips(trips.clone()));
+        let bd = BlockDevice::open(holder, options).unwrap();
+        let total_chunks = (DISCARD_LEAVES + SURVIVE_LEAVES) * FANOUT;
+        bd.resize((total_chunks * BS) as u64).unwrap();
+        // Write 40 commits, each placing 1 chunk in a distinct discarded leaf and 50 disjoint
+        // chunks striped across all 12 surviving leaves. That produces 40 extents spanning both
+        // discarded and surviving leaves, 2000 surviving owner checks (~4 SURVIVOR_LOOKUP_BATCH
+        // flushes), and `keep` (`rebuilt`) >= 40 > MAX_CACHED (16) while all 12 surviving leaves
+        // fit inside MAX_CACHED (16).
+        let mut page = vec![0u8; BS];
+        let mut next_surv = 0usize;
+        for i in 0..DISCARD_LEAVES {
+            page.fill((i as u8).wrapping_add(1));
+            bd.write((i * FANOUT * BS) as u64, &page).unwrap();
+            for _ in 0..CHUNKS_PER_COMMIT {
+                let leaf = next_surv % SURVIVE_LEAVES;
+                let slot = next_surv / SURVIVE_LEAVES;
+                let surv_chunk = (DISCARD_LEAVES + leaf) * FANOUT + slot;
+                bd.write((surv_chunk * BS) as u64, &page).unwrap();
+                next_surv += 1;
+            }
+            bd.flush().unwrap();
+        }
+        // Force any trailing delta-journal entries into the radix tree before reopening cold.
+        bd.discard(((DISCARD_LEAVES * FANOUT - 1) * BS) as u64, BS as u64).unwrap();
+        bd.flush().unwrap();
+        let next = bd.device().take_when_dropped();
+        drop(bd);
+
+        let bd = BlockDevice::open(block_on(next), options).unwrap();
+        bd.set_max_cached_nodes(MAX_CACHED);
+        bd.discard(0, (DISCARD_LEAVES * FANOUT * BS) as u64).unwrap();
+        let reads_before_flush = trips.reads.count();
+        bd.flush().unwrap();
+        let flush_reads = trips.reads.count() - reads_before_flush;
+        // Expected reads during flush:
+        // - <= 40 discard leaves + top node (collect_changes)
+        // - <= 40 owner trailers (1 per partially-surviving extent)
+        // - <= 12 surviving leaves (loaded ONCE and kept in the 16-node non-keep cache!)
+        // Total <= 94. With `trim_keeping` wiping non-keep nodes to 0 every 512 checks, those 12
+        // surviving leaves are re-read ~4x (~130+ reads).
+        assert!(
+            flush_reads <= 98,
+            "trim_keeping thrashed surviving leaf cache during scan_liveness: {flush_reads} reads"
+        );
+    }
+
+    #[test]
+    fn cancelled_discard_and_flush_abort_cleanly() {
+        use extent_device::fake_device::Op;
+
+        const BS: usize = 4096;
+        // 512 blocks > fanout (170) so the radix tree has height >= 2 and cold walks issue
+        // multiple reads across levels.
+        const BLOCKS: usize = 512;
+        let options = Options { max_extent_blocks: 32 };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let arm_on_read = Arc::new(AtomicBool::new(false));
+        let reads_seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut fake = FakeDevice::new(1 << 20, BS as u32);
+        {
+            let cancel = cancel.clone();
+            let arm_on_read = arm_on_read.clone();
+            let reads_seen = reads_seen.clone();
+            fake.set_op_callback(move |op| {
+                if matches!(op, Op::Read) && arm_on_read.load(Ordering::Acquire) {
+                    reads_seen.fetch_add(1, Ordering::AcqRel);
+                    cancel.store(true, Ordering::Release);
+                }
+                Ok(())
+            });
+        }
+        let holder = DeviceHolder::new(fake);
+        let next = holder.take_when_dropped();
+        let bd = BlockDevice::open(holder, options).unwrap();
+        let data = vec![0x5au8; BLOCKS * BS];
+        bd.write(0, &data).unwrap();
+        bd.flush().unwrap();
+        drop(bd);
+
+        // Reopen cold so discard and flush must read radix-tree nodes and owner trailers from storage.
+        let holder = block_on(next);
+        let bd = BlockDevice::open(holder, options).unwrap();
+
+        // 1. Mid-operation cancellation during small discard (<= 64 chunks -> load_chunks_cancellable).
+        cancel.store(false, Ordering::Release);
+        reads_seen.store(0, Ordering::Release);
+        arm_on_read.store(true, Ordering::Release);
+        let err = bd.discard_cancellable(0, (8 * BS) as u64, &cancel).unwrap_err();
+        assert!(err.is::<Cancelled>(), "expected Cancelled on small discard, got {err:#}");
+        assert!(reads_seen.load(Ordering::Acquire) > 0, "should cancel mid-read, not at entry");
+
+        // 2. Mid-operation cancellation during large discard (> 64 chunks -> visit_cancellable).
+        let next = bd.device().take_when_dropped();
+        drop(bd);
+        let holder = block_on(next);
+        let bd = BlockDevice::open(holder, options).unwrap();
+        cancel.store(false, Ordering::Release);
+        reads_seen.store(0, Ordering::Release);
+        arm_on_read.store(true, Ordering::Release);
+        let err = bd.discard_cancellable(0, (BLOCKS * BS) as u64, &cancel).unwrap_err();
+        assert!(err.is::<Cancelled>(), "expected Cancelled on large discard, got {err:#}");
+        assert!(reads_seen.load(Ordering::Acquire) > 0, "should cancel mid-visit, not at entry");
+
+        // 3. Stage a write + discard, then cancel mid-flush during cold owner/tree reads.
+        arm_on_read.store(false, Ordering::Release);
+        cancel.store(false, Ordering::Release);
+        bd.write(0, &vec![0xa5u8; 8 * BS]).unwrap();
+        bd.discard((16 * BS) as u64, (16 * BS) as u64).unwrap();
+        reads_seen.store(0, Ordering::Release);
+        arm_on_read.store(true, Ordering::Release);
+        let err = bd.flush_cancellable(&cancel).unwrap_err();
+        assert!(err.is::<Cancelled>(), "expected Cancelled on mid-flush, got {err:#}");
+        assert!(reads_seen.load(Ordering::Acquire) > 0, "should cancel mid-plan, not at entry");
+        arm_on_read.store(false, Ordering::Release);
+        bd.abort_staged().unwrap();
+
+        let mut got = vec![0u8; BLOCKS * BS];
+        assert_eq!(bd.read(0, &mut got).unwrap(), got.len());
+        assert_eq!(got, data, "cancelled flush must leave last committed root intact");
     }
 }

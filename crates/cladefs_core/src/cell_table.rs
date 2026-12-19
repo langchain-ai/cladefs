@@ -118,6 +118,38 @@ pub async fn within<F: std::future::Future>(wait: Duration, future: F) -> Option
     }
 }
 
+/// Awaits `listener` without a deadline while periodically logging what is still holding `key`
+/// so an unexpected `CLOSE_WAIT` stall surfaces in daemon logs instead of hanging silently
+/// (board 18707).
+#[cfg(not(feature = "shuttle"))]
+async fn wait_unbounded(
+    listener: EventListener,
+    key: &Path,
+    what: &str,
+    mut describe: impl FnMut() -> String,
+) -> Option<()> {
+    const INITIAL_WARN: Duration = Duration::from_secs(30);
+    const MAX_WARN: Duration = Duration::from_secs(300);
+    let started = tokio::time::Instant::now();
+    let mut interval = INITIAL_WARN;
+    tokio::pin!(listener);
+    loop {
+        match crate::caller::until_gone(within(interval, &mut listener)).await {
+            None => return None,
+            Some(Some(())) => return Some(()),
+            Some(None) => {
+                log::warn!(
+                    "cladefs: {what} still waiting on {} after {:?} ({})",
+                    key.display(),
+                    started.elapsed(),
+                    describe()
+                );
+                interval = interval.saturating_mul(2).min(MAX_WARN);
+            }
+        }
+    }
+}
+
 /// Waits for `released`, on this thread, until `deadline` (for ever, if none): whether it came.
 /// Under Shuttle, where time doesn't pass, it waits for ever, as [`within`] does, the scheduler's
 /// thread blocked on Shuttle's terms. cladefs: the table's tests' claims alone, on their threads
@@ -868,6 +900,47 @@ impl<C: Writer + ?Sized, S, P> CellTable<C, S, P> {
         }
     }
 
+    /// Human-readable description of whatever currently occupies `key`, for periodic stall logs.
+    #[cfg(not(feature = "shuttle"))]
+    fn describe_blocker(&self, key: &Path) -> String {
+        let (label, writer, cell_refs) = {
+            let inner = self.inner.lock().unwrap();
+            match inner.entries.get(key) {
+                None => ("no entry", None, 0),
+                Some(Entry::Writer { connection, cell, .. }) => {
+                    ("writer", Some(connection.upgrade()), cell.strong_count())
+                }
+                Some(Entry::Daemon(Open::Nothing)) => ("daemon hold", None, 0),
+                Some(Entry::Daemon(Open::Shared(cell))) => {
+                    ("daemon hold (shared)", None, cell.strong_count())
+                }
+                Some(Entry::Daemon(Open::Closing(cell, _))) => {
+                    ("daemon hold (closing)", None, cell.strong_count())
+                }
+                Some(Entry::Daemon(Open::Kept(_))) => ("daemon hold (kept)", None, 0),
+                Some(Entry::Unheld(Open::Nothing)) => ("unheld", None, 0),
+                Some(Entry::Unheld(Open::Shared(cell))) => {
+                    ("unheld (shared)", None, cell.strong_count())
+                }
+                Some(Entry::Unheld(Open::Closing(cell, _))) => {
+                    ("unheld (closing)", None, cell.strong_count())
+                }
+                Some(Entry::Unheld(Open::Kept(_))) => ("unheld (kept)", None, 0),
+                Some(Entry::Mounted) => ("mounted", None, 0),
+            }
+        };
+        match writer {
+            Some(Some(w)) => {
+                let going = w.going();
+                drop(w);
+                format!("{label}, going={going}, cell_refs={cell_refs}")
+            }
+            Some(None) => format!("{label} (dropped), cell_refs={cell_refs}"),
+            None if cell_refs > 0 => format!("{label}, cell_refs={cell_refs}"),
+            None => label.to_owned(),
+        }
+    }
+
     /// Claims the cell `key` names, waiting at most `wait` (`EBUSY` then) or until its control
     /// call's caller gives up (`ECONNABORTED`, [`crate::caller::until_gone`], board 14867),
     /// holding no thread meanwhile. Uses Tokio's clock (`tokio::time::Instant`) so simulated time
@@ -899,7 +972,11 @@ impl<C: Writer + ?Sized, S, P> CellTable<C, S, P> {
                 let d =
                     *deadline.get_or_insert_with(|| tokio::time::Instant::now().checked_add(wait));
                 match d {
-                    None => crate::caller::until_gone(released).await.map(|()| Some(())),
+                    None => wait_unbounded(released, key, "cell_table claim", || {
+                        self.describe_blocker(key)
+                    })
+                    .await
+                    .map(|()| Some(())),
                     Some(d) => {
                         let left = d.saturating_duration_since(tokio::time::Instant::now());
                         crate::caller::until_gone(within(left, released)).await
@@ -1058,6 +1135,22 @@ impl<C: ?Sized, S, P> Hold<C, S, P> {
         Ok(AloneHold(self))
     }
 
+    #[cfg(not(feature = "shuttle"))]
+    fn describe_closing(&self) -> String {
+        let inner = self.table.inner.lock().unwrap();
+        match inner.entries.get(&self.key) {
+            Some(Entry::Daemon(Open::Closing(cell, _))) => {
+                format!("closing cell, cell_refs={}", cell.strong_count())
+            }
+            Some(Entry::Daemon(Open::Shared(cell))) => {
+                format!("shared cell, cell_refs={}", cell.strong_count())
+            }
+            Some(Entry::Daemon(Open::Kept(_))) => "kept cell".to_owned(),
+            Some(Entry::Daemon(Open::Nothing)) => "closed".to_owned(),
+            _ => "unexpected entry".to_owned(),
+        }
+    }
+
     /// Waits for any closing cell under this daemon hold to finish closing (`Open::Nothing`)
     /// without releasing the hold (review 541 #3502, board 16200).
     pub async fn wait_closed_async(&self, wait: Duration) -> Result<(), Errno> {
@@ -1090,7 +1183,11 @@ impl<C: ?Sized, S, P> Hold<C, S, P> {
                 let d =
                     *deadline.get_or_insert_with(|| tokio::time::Instant::now().checked_add(wait));
                 match d {
-                    None => crate::caller::until_gone(listener).await.map(|()| Some(())),
+                    None => wait_unbounded(listener, &self.key, "cell_table close", || {
+                        self.describe_closing()
+                    })
+                    .await
+                    .map(|()| Some(())),
                     Some(d) => {
                         let left = d.saturating_duration_since(tokio::time::Instant::now());
                         crate::caller::until_gone(within(left, listener)).await

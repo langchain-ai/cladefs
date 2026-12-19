@@ -614,7 +614,9 @@ impl Vm {
                         Ok(Next::Nothing) => Ok(()),
                         Err(err) => Err(format!("polling faults: {err}")),
                     },
-                    Filling::Eager => handle.reply_bell.wait(5).map_err(|err| err.to_string()),
+                    Filling::Closed | Filling::Eager => {
+                        handle.reply_bell.wait(5).map_err(|err| err.to_string())
+                    }
                 };
                 if let Err(err) = served {
                     reply = Some(Err(VqDetachError::Broken(err)));
@@ -762,7 +764,9 @@ impl Vm {
                                 std::thread::sleep(Duration::from_millis(1));
                             }
                         },
-                        Filling::Eager => std::thread::sleep(Duration::from_millis(1)),
+                        Filling::Closed | Filling::Eager => {
+                            std::thread::sleep(Duration::from_millis(1))
+                        }
                     }
                 }
             }
@@ -819,7 +823,7 @@ impl Vm {
                         Next::Nothing => {}
                     }
                 }
-                Filling::Eager => {
+                Filling::Closed | Filling::Eager => {
                     reply_bell
                         .wait(wait_ms)
                         .map_err(|err| format!("commit queue reply bell: {err}"))?;

@@ -712,8 +712,10 @@ impl CommitWorker<CopyTask, CopyOutcome, CellBlocks> {
                     let res = read_runs_snapshot(&*guest, base, &runs, buf);
                     (CopyOutcome::Snapshot(res), runs)
                 }
-                CopyTask::SyncCommit { blocks, base, runs, discards, wp_ns } => {
-                    let res = commit_runs(&*guest, scratch, &blocks, base, &runs, &discards, wp_ns);
+                CopyTask::SyncCommit { blocks, base, runs, discards, wp_ns, cancel } => {
+                    let res = commit_runs(
+                        &*guest, scratch, &blocks, base, &runs, &discards, wp_ns, &cancel,
+                    );
                     (CopyOutcome::Sync(res), runs)
                 }
             },

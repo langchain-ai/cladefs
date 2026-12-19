@@ -613,8 +613,9 @@ fn commit_failure_preserves_errno_and_allows_reopening_an_uncertain_root() {
     let guest = ProcessMemory::of(&Peer::of(&socket).unwrap()).unwrap();
     blocks.write(0, &[3; 4096]).unwrap();
     fail.store(true, Ordering::Relaxed);
+    let cancel = AtomicBool::new(false);
     let (error, rollback_ok) =
-        commit_runs(&guest, &mut vec![], &blocks, 0, &[], &[], 0).err().unwrap();
+        commit_runs(&guest, &mut vec![], &blocks, 0, &[], &[], 0, &cancel).err().unwrap();
     assert!(!rollback_ok);
     let metrics = disk_metrics::Diagnostics::default();
     let message = monitor(&metrics).failed(1, error);
@@ -634,6 +635,55 @@ fn commit_failure_preserves_errno_and_allows_reopening_an_uncertain_root() {
     assert_eq!(page, [1; 4096]);
     fresh.write(0, &[4; 4096]).unwrap();
     fresh.flush().unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn commit_runs_cancels_when_vm_gone() {
+    use extent_device::fake_device::{FakeDevice, Op};
+
+    let mut device = FakeDevice::new(4096, 4096).with_atomic_commits();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_on_read = Arc::new(AtomicBool::new(false));
+    let cancel_cb = cancel.clone();
+    let arm_cb = cancel_on_read.clone();
+    device.set_op_callback(move |op| {
+        if matches!(op, Op::Read) && arm_cb.load(Ordering::Acquire) {
+            cancel_cb.store(true, Ordering::Release);
+        }
+        Ok(())
+    });
+    let holder = extent_device::DeviceHolder::new(device);
+    let reopen = holder.take_when_dropped();
+    let blocks = BlockDevice::open(holder, block_device::Options::default()).unwrap();
+    let initial = vec![0x5a; 16 * 4096];
+    blocks.write(0, &initial).unwrap();
+    blocks.flush().unwrap();
+    drop(blocks);
+
+    // Reopen cold so discarding must read tree nodes from the underlying device.
+    let holder = futures::FutureExt::now_or_never(reopen).expect("device released");
+    let blocks = BlockDevice::open(holder, block_device::Options::default()).unwrap();
+    let (socket, _peer) = UnixStream::pair().unwrap();
+    let guest = ProcessMemory::of(&Peer::of(&socket).unwrap()).unwrap();
+
+    cancel_on_read.store(true, Ordering::Release);
+    let (err, rollback_ok) =
+        commit_runs(&guest, &mut vec![], &blocks, 0, &[], &[0..(16 * 4096)], 0, &cancel)
+            .err()
+            .unwrap();
+    assert!(
+        err.chain().any(|cause| cause.is::<block_device::Cancelled>()),
+        "expected Cancelled error, got: {err:#}"
+    );
+    assert!(rollback_ok);
+    assert!(!blocks.is_failed());
+
+    // The cancelled unacknowledged discard must leave the last committed root untouched.
+    cancel_on_read.store(false, Ordering::Release);
+    let mut got = vec![0u8; initial.len()];
+    assert_eq!(blocks.read(0, &mut got).unwrap(), got.len());
+    assert_eq!(got, initial);
 }
 
 #[cfg(target_os = "linux")]

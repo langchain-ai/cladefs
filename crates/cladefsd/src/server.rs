@@ -358,6 +358,9 @@ pub(super) struct Connection {
     versions_made: SharedLock<Mutex<std::collections::BTreeSet<u64>>>,
     /// Whether its VM process is gone, and its cell goes once durable.
     closing: AtomicBool,
+    /// Set once `peer.gone()` has confirmed the VM process exited so queued/deferred read-only
+    /// requests are dropped instead of fetching from storage for a dead VM (board 18707).
+    peer_gone: AtomicBool,
     /// cladefs: whether its receiving ended, and what says so ([`Connection::end_receiving`]).
     ended: AtomicBool,
     /// cladefs: its turn at `MAPPINGS`, one at a time ([`Connection::mappings_turn`]).
@@ -1197,6 +1200,7 @@ mod malformed_ack_tests {
             dax_disk: tokio::sync::Mutex::new(None),
             versions_made: SharedLock::new("connection versions", Mutex::new(Default::default())),
             closing: AtomicBool::new(false),
+            peer_gone: AtomicBool::new(false),
             ended: AtomicBool::new(false),
             asking_mappings: Arc::new(tokio::sync::Semaphore::new(1)),
             ending: event_listener::Event::new(),

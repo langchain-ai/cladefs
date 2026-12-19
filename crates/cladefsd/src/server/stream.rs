@@ -355,6 +355,24 @@ pub(super) struct Received {
     admitted: Admitted,
 }
 
+impl Received {
+    /// Whether this stream request mutates cell state (`WRITE`, `FREE`, `COMMIT`, or `F_DISK`
+    /// `UNMAP`/discard) and therefore must still be served after `peer.gone()` confirms the VM
+    /// exited; read-only and VM-facing requests are dropped immediately (board 18707).
+    pub(super) fn is_mutating(&self, is_disk: bool) -> bool {
+        let Ok((header, _)) = RequestHeader::read_from_prefix(&self.readable) else {
+            return false;
+        };
+        let type_ = u32::from_le(header.type_);
+        matches!(
+            type_,
+            protocol::VIRTIO_EXTENT_T_WRITE
+                | protocol::VIRTIO_EXTENT_T_FREE
+                | protocol::VIRTIO_EXTENT_T_COMMIT
+        ) || (is_disk && type_ == protocol::VIRTIO_EXTENT_T_UNMAP)
+    }
+}
+
 /// The reply a stream's request is owed, to the request tagged `tag`, which holds `bytes` of its
 /// stream's credit: sent once ([`Owed::send`]), or, dropped unsent, as one of nothing written,
 /// which its guest takes for an `EIO`, so that none waits for good, whatever ends its serving: a
@@ -1465,6 +1483,9 @@ impl Connection {
     }
 
     async fn serve_received(self: Arc<Self>, received: Received) {
+        if self.peer_gone.load(Ordering::Acquire) && !received.is_mutating(self.is_disk()) {
+            return;
+        }
         let Received { ordered_only, mut readable, writable, owed, admitted } = received;
         let mut answer = StreamAnswer::new(self.clone(), owed);
         // Counted out of its turns' requests as its serving ends, as its turn does just after.

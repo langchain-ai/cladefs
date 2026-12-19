@@ -355,9 +355,11 @@ impl Vm {
         let abort = AtomicBool::new(false);
         let worker_result: Result<window::DaxVerifyReport, String> =
             if matches!(self.filling, Filling::Faults(_)) {
-                let mut uffd = match std::mem::replace(&mut self.filling, Filling::Eager) {
+                let mut uffd = match std::mem::replace(&mut self.filling, Filling::Closed) {
                     Filling::Faults(uffd) => Some(uffd),
-                    Filling::Eager => unreachable!("checked Filling::Faults above"),
+                    Filling::Closed | Filling::Eager => {
+                        unreachable!("checked Filling::Faults above")
+                    }
                 };
                 let mut materialized_nodes: Vec<(usize, u64, Range<u64>)> = Vec::new();
                 let mut disk_dirty: Vec<(usize, u64, u64)> = Vec::new();
