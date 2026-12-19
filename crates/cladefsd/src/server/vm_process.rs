@@ -316,7 +316,9 @@ pub(super) const WATCH_EVERY: std::time::Duration = std::time::Duration::from_se
 /// ([`Peer::connected`]): let go, it would map pages the daemon gives others; kept, every page
 /// freed would wait for it.
 pub(crate) struct Peer {
-    pub(super) daemon: Arc<Daemon>,
+    /// Weak reference back to the owning daemon so `Daemon.vm_peers: Vec<Arc<Peer>>` never forms a
+    /// strong reference cycle if a simulated node or connection task is killed before `Peer::forget`.
+    pub(super) daemon: Weak<Daemon>,
     /// What the runs staged to it know it by (`slabs::PartSlab::stage_to`): the quarantine of each
     /// waits for the VM processes it was staged to alone (doc-26). Never another's.
     pub(super) id: cladefs_core::slabs::VmProcessId,
@@ -386,7 +388,7 @@ impl Peer {
             })?;
         }
         let peer = Arc::new(Self {
-            daemon: Arc::clone(daemon),
+            daemon: Arc::downgrade(daemon),
             id: cladefs_core::slabs::VmProcessId::connected(),
             acks: Arc::default(),
             sender,
@@ -417,8 +419,8 @@ impl Peer {
 
     /// Its connection is gone: no page waits for it from now on.
     pub(super) fn forget(self: &Arc<Self>) {
-        let forgotten: Vec<_> = self
-            .daemon
+        let Some(daemon) = self.daemon.upgrade() else { return };
+        let forgotten: Vec<_> = daemon
             .vm_peers
             .lock()
             .unwrap()
@@ -459,7 +461,9 @@ impl Peer {
     pub(super) async fn gone(&self, reaching: bool) {
         let reaching_unlet = reaching && !self.let_go.load(Ordering::Acquire);
         if reaching_unlet {
-            self.daemon.closed_reaching_pages.fetch_add(1, Ordering::Relaxed);
+            if let Some(daemon) = self.daemon.upgrade() {
+                daemon.closed_reaching_pages.fetch_add(1, Ordering::Relaxed);
+            }
         }
         let Some(process) = &self.process else { return };
         if reaching_unlet {
@@ -483,7 +487,7 @@ impl Peer {
             // Not exited within the bound, the timeout's error: it is wedged, waited for still.
             Err(_) => {
                 let held = self.acks.wedged();
-                let _wedged = Wedged::begin(&self.daemon);
+                let _wedged = self.daemon.upgrade().map(|daemon| Wedged::begin(&daemon));
                 log::error!(
                     "cladefsd: a VM process of tenant {} has not exited {KILLED_EXITING:?} after the \
                      daemon killed it, as one in uninterruptible sleep or a frozen cgroup would not: \

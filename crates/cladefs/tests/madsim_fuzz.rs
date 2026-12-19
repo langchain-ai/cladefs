@@ -14,7 +14,7 @@
 
 #[path = "madsim/world.rs"]
 pub mod world;
-use world::{Kept, World, seeded_bucket};
+use world::{Kept, World, seeded_bucket_with_scheduler};
 
 use bucket_cell::faults::Odds;
 use cladefs::cladefsd::control::proto::{
@@ -45,6 +45,7 @@ struct ThreadStateCleanup;
 impl Drop for ThreadStateCleanup {
     fn drop(&mut self) {
         host_fs::clear_thread_state();
+        node_local::prune_dead_runtimes();
     }
 }
 
@@ -481,7 +482,18 @@ fn run_madsim_schedule(input: &[u8], states: &mut StateTrace) {
         enable_buggify,
     ));
 
-    runtime.block_on(async move {
+    let registry = DaemonRegistry::default();
+    let tracked_nodes: Arc<std::sync::Mutex<Vec<madsim::task::NodeId>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let tracked_scheduler: Arc<std::sync::Mutex<Option<madsim::task::AbortHandle>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let registry_for_body = registry.clone();
+    let tracked_for_body = tracked_nodes.clone();
+    let scheduler_for_body = tracked_scheduler.clone();
+
+    let body = async move {
+        let registry = registry_for_body;
+        let tracked = tracked_for_body;
         if enable_buggify {
             bucket_cell::buggify::enable(madsim_seed ^ u64::from(buggify_param));
         } else {
@@ -492,12 +504,18 @@ fn run_madsim_schedule(input: &[u8], states: &mut StateTrace) {
 
         let objects = Arc::new(object_store::memory::InMemory::new());
         let initial_odds = if initial_faults_on { fault_odds } else { Odds::NONE };
-        let (bucket, gate) = seeded_bucket(objects, initial_odds, Duration::ZERO);
-        let registry = DaemonRegistry::default();
+        let (bucket, gate, scheduler) =
+            seeded_bucket_with_scheduler(objects, initial_odds, Duration::ZERO);
+        *scheduler_for_body.lock().unwrap() = Some(scheduler);
         let world = World::Fuzz(registry.clone());
         let (nodes, _) = world.hosts(2, &bucket, features);
         let node_ids: Vec<_> = nodes.into_iter().map(|node| node.id()).collect();
         let manager = world.manager();
+        {
+            let mut tracked = tracked.lock().unwrap();
+            tracked.extend(node_ids.iter().copied());
+            tracked.push(manager.id());
+        }
 
         let mut cells: Vec<CellModel> = Vec::new();
         let mut next_token: u64 = 10;
@@ -510,11 +528,8 @@ fn run_madsim_schedule(input: &[u8], states: &mut StateTrace) {
             let salt = step[3];
 
             // Ensure at least one cell exists before running cell-targeted operations.
-            let effective_op = if cells.is_empty() && opcode != 6 && opcode != 7 {
-                0
-            } else {
-                opcode
-            };
+            let effective_op =
+                if cells.is_empty() && opcode != 6 && opcode != 7 { 0 } else { opcode };
             // The cell a cell-targeted operation acts on, and its state before it does.
             let target = match effective_op {
                 0 | 6 | 7 => None,
@@ -582,21 +597,23 @@ fn run_madsim_schedule(input: &[u8], states: &mut StateTrace) {
                         let res: Result<(), (bool, Errno)> =
                             host_node(node_ids[usize::from(owner - 1)])
                                 .spawn(async move {
-                                let guest = connect_guest(owner, &reg).await;
-                                if let Err(e) = guest.open_cell(CellId { tenant: 0, id: cell }).await {
+                                    let guest = connect_guest(owner, &reg).await;
+                                    if let Err(e) =
+                                        guest.open_cell(CellId { tenant: 0, id: cell }).await
+                                    {
+                                        guest.close();
+                                        return Err((false, e));
+                                    }
+                                    if let Err(e) = guest.write(extent, 0, &write_payload).await {
+                                        guest.close();
+                                        return Err((false, e));
+                                    }
+                                    let committed = guest.commit(level).await;
                                     guest.close();
-                                    return Err((false, e));
-                                }
-                                if let Err(e) = guest.write(extent, 0, &write_payload).await {
-                                    guest.close();
-                                    return Err((false, e));
-                                }
-                                let committed = guest.commit(level).await;
-                                guest.close();
-                                committed.map_err(|e| (true, e))
-                            })
-                            .await
-                            .unwrap();
+                                    committed.map_err(|e| (true, e))
+                                })
+                                .await
+                                .unwrap();
 
                         match res {
                             Ok(()) => {
@@ -843,7 +860,12 @@ fn run_madsim_schedule(input: &[u8], states: &mut StateTrace) {
                             model.demote_ordered_to_unsure();
                             if model.head_durable {
                                 model.needs_reopen = true;
-                                observer.observe(("crash", crashed_in, Survived::Durable, failures));
+                                observer.observe((
+                                    "crash",
+                                    crashed_in,
+                                    Survived::Durable,
+                                    failures,
+                                ));
                                 kept.push(model);
                                 continue;
                             }
@@ -915,23 +937,23 @@ fn run_madsim_schedule(input: &[u8], states: &mut StateTrace) {
                             let res: Result<(), (bool, Errno)> =
                                 host_node(node_ids[usize::from(owner - 1)])
                                     .spawn(async move {
-                                    let guest = connect_guest(owner, &reg).await;
-                                    if let Err(e) =
-                                        guest.open_cell(CellId { tenant: 0, id: cell }).await
-                                    {
+                                        let guest = connect_guest(owner, &reg).await;
+                                        if let Err(e) =
+                                            guest.open_cell(CellId { tenant: 0, id: cell }).await
+                                        {
+                                            guest.close();
+                                            return Err((false, e));
+                                        }
+                                        if let Err(e) = guest.free(extent).await {
+                                            guest.close();
+                                            return Err((false, e));
+                                        }
+                                        let committed = guest.commit(level).await;
                                         guest.close();
-                                        return Err((false, e));
-                                    }
-                                    if let Err(e) = guest.free(extent).await {
-                                        guest.close();
-                                        return Err((false, e));
-                                    }
-                                    let committed = guest.commit(level).await;
-                                    guest.close();
-                                    committed.map_err(|e| (true, e))
-                                })
-                                .await
-                                .unwrap();
+                                        committed.map_err(|e| (true, e))
+                                    })
+                                    .await
+                                    .unwrap();
 
                             match res {
                                 Ok(()) => {
@@ -987,7 +1009,9 @@ fn run_madsim_schedule(input: &[u8], states: &mut StateTrace) {
                                     );
                                     Outcome::Done
                                 }
-                                Err(errno) => Outcome::Failed { at_commit: false, errno: errno.raw() },
+                                Err(errno) => {
+                                    Outcome::Failed { at_commit: false, errno: errno.raw() }
+                                }
                             }
                         } else {
                             Outcome::Skipped
@@ -1043,7 +1067,44 @@ fn run_madsim_schedule(input: &[u8], states: &mut StateTrace) {
             "madsim_fuzz detected protocol violations: {}",
             violations.join("; ")
         );
-    });
+    };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runtime.block_on(body)));
+
+    // madsim 0.2.34's `Spawner::spawn_inner` creates a strong `RawTask -> future -> TaskInfo ->
+    // Waker -> RawTask` cycle for every unfinished task. Kill and drain every simulated node and
+    // let any 1..10s `node_local::exit_and_restart` supervisor timer on runner node 0 finish
+    // before dropping `runtime`, even when unwinding a panic (e.g. during crash minimization), so
+    // daemons, buckets, and simulated sockets do not accumulate across fuzz iterations.
+    let nodes_to_kill = std::mem::take(&mut *tracked_nodes.lock().unwrap());
+    let scheduler_to_abort = tracked_scheduler.lock().unwrap().take();
+    let teardown = || {
+        let reg = registry.clone();
+        runtime.block_on(async move {
+            for node in nodes_to_kill {
+                while !node_local::kill(node).await {}
+            }
+            if let Some(scheduler) = scheduler_to_abort {
+                scheduler.abort();
+            }
+            reg.forget(1);
+            reg.forget(2);
+            // Wait past `exit_and_restart`'s max 10s backoff so stale supervisor timers on runner
+            // node 0 observe the bumped generation and exit cleanly instead of leaking.
+            madsim::time::sleep(Duration::from_secs(10)).await;
+        });
+    };
+    if result.is_ok() {
+        teardown();
+    } else {
+        // Teardown runs while unwinding a schedule failure; preserve the original panic.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(teardown));
+    }
+    registry.forget(1);
+    registry.forget(2);
+    drop(runtime);
+    if let Err(payload) = result {
+        std::panic::resume_unwind(payload);
+    }
 }
 
 fn seed_corpus() -> Vec<Vec<u8>> {
@@ -1120,4 +1181,32 @@ fn madsim_byte_tape_fuzz() {
         assert!(stats.total_edges > 0, "expected SanCov edge counters to be registered");
         assert!(stats.covered_edges > 0, "expected SanCov to record covered edges");
     }
+}
+
+#[test]
+fn madsim_schedules_release_heap_across_iterations() {
+    let seeds = seed_corpus();
+
+    // Warm up one-time process statics (metrics, tracing, etc.) before taking the baseline.
+    for seed in &seeds {
+        let mut trace = StateTrace::default();
+        run_madsim_schedule(seed, &mut trace);
+    }
+
+    let live_before = fuzz_engine::BoundedAlloc::live();
+    for _ in 0..4 {
+        for seed in &seeds {
+            let mut trace = StateTrace::default();
+            run_madsim_schedule(seed, &mut trace);
+        }
+    }
+    let live_after = fuzz_engine::BoundedAlloc::live();
+    let retained = live_after.saturating_sub(live_before);
+    eprintln!(
+        "madsim_fuzz heap check: before={live_before} after={live_after} retained={retained}"
+    );
+    assert!(
+        retained < 512 * 1024,
+        "16 madsim schedules retained {retained} bytes (before={live_before}, after={live_after})"
+    );
 }

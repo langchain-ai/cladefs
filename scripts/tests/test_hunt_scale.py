@@ -61,6 +61,12 @@ class Workflows(unittest.TestCase):
         fuzz = dict(jobs(hunt))["fuzz"]
         self.assertNotRegex(fuzz, r"""--test_arg(?:=|\s+)["']?--(?:nocapture|test-threads)\b""")
 
+    def test_hunt_fuzz_reserves_heavy_build_memory(self):
+        """Opt + SanCov Bazel fuzz builds match ci.yml's heavy Linux jobs."""
+        hunt = (ROOT / ".github/workflows/hunt.yml").read_text()
+        fuzz = dict(jobs(hunt))["fuzz"]
+        self.assertEqual(re.findall(r"^      HOTBED_VM_MEMORY: (.+)$", fuzz, re.M), ["8G"])
+
     def test_the_plan_is_made_once_a_run_by_the_script(self):
         for workflow in WORKFLOWS:
             plan = dict(jobs(workflow.read_text()))["plan"]

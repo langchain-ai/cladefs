@@ -1100,10 +1100,11 @@ pub(super) fn in_flight_held_on(daemon: &Daemon) -> u64 {
 /// don't have, every tenant's together (`server::Counted`, board 8465).
 pub(super) fn reserved_connections_left_on(daemon: &Daemon, reserved: usize) -> usize {
     let registry = daemon.memory.registry.lock().unwrap();
-    let default = crate::server::default_tenant_made(daemon);
-    (registry.alive().chain(default))
-        .map(|tenant| reserved.saturating_sub(tenant.connections()))
-        .sum()
+    let granted: usize =
+        registry.alive().map(|tenant| reserved.saturating_sub(tenant.connections())).sum();
+    let default = crate::server::default_tenant_connections(daemon)
+        .map_or(0, |connections| reserved.saturating_sub(connections));
+    granted + default
 }
 
 /// cladefs: the size from which the C library's allocator maps each allocation on its own, and

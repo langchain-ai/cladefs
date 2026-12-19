@@ -113,7 +113,7 @@ impl Policy {
 /// The memory a tenant's VM processes hold (TASK-43): its arena of physical memory,
 /// which its cells' own pages are of, and the default arena, read-only, whose pages are public
 /// bases'. The default tenant's is as any other's ([`default_tenant_on`], TASK-79.17).
-pub(super) struct Memory {
+pub(crate) struct Memory {
     pub(super) arena: Arc<cladefs_core::pages::Arena>,
     /// Its arena's memory, reopened read-only: its VM processes copy their guests' writes into
     /// memory of their own (doc-26), and write no page of it.
@@ -346,9 +346,10 @@ impl Drop for Counted {
     }
 }
 
-/// cladefs: `daemon`'s default tenant, if a VM process of its made it ([`default_tenant_on`]).
-pub(crate) fn default_tenant_made(daemon: &Daemon) -> Option<Arc<Tenant>> {
-    daemon.default_tenant.get().cloned()
+/// cladefs: connection count of `daemon`'s default tenant, if a VM process made it
+/// ([`default_tenant_on`]).
+pub(crate) fn default_tenant_connections(daemon: &Daemon) -> Option<usize> {
+    daemon.default_tenant_memory.get().map(|memory| memory.connections.load(Ordering::Acquire))
 }
 
 /// cladefs: `daemon`'s default tenant, of the daemon's own socket, which its user's VM processes
@@ -358,25 +359,25 @@ pub(crate) fn default_tenant_made(daemon: &Daemon) -> Option<Arc<Tenant>> {
 /// own, so that the default arena holds public bases' pages, which every VM process holds
 /// read-only, and nothing of a VM process's own. `EIO`, logged, if its memory can't be made.
 pub(crate) fn default_tenant_on(daemon: &Arc<Daemon>) -> Result<Arc<Tenant>, Errno> {
-    if let Some(tenant) = daemon.default_tenant.get() {
-        return Ok(tenant.clone());
-    }
-    let memory = Arc::new(Memory::new(daemon).map_err(|err| {
-        log::error!("cladefsd: the default tenant's memory: {err}");
-        Errno::EIO
-    })?);
-    let (policy, disk) = (Policy::default_tenant(daemon), None);
-    let id = cladefs_core::host_cell::DEFAULT_TENANT;
-    let tenant = Tenant {
+    let memory = match daemon.default_tenant_memory.get() {
+        Some(memory) => Arc::clone(memory),
+        None => {
+            let fresh = Arc::new(Memory::new(daemon).map_err(|err| {
+                log::error!("cladefsd: the default tenant's memory: {err}");
+                Errno::EIO
+            })?);
+            Arc::clone(daemon.default_tenant_memory.get_or_init(|| fresh))
+        }
+    };
+    Ok(Arc::new(Tenant {
         daemon: Arc::clone(daemon),
-        id,
-        policy,
+        id: cladefs_core::host_cell::DEFAULT_TENANT,
+        policy: Policy::default_tenant(daemon),
         memory,
-        disk,
+        disk: None,
         #[cfg(not(madsim))]
         _owner: None,
-    };
-    Ok(daemon.default_tenant.get_or_init(|| Arc::new(tenant)).clone())
+    }))
 }
 
 #[cfg(all(test, not(madsim)))]

@@ -85,7 +85,10 @@ impl NodeAtomicI32 {
                     *slot_gen = epoch;
                     *slot_val = value;
                 }
-                None => map.push((key, epoch, value)),
+                None => {
+                    map.retain(|((rt, _, _), _, _)| rt.is_none_or(is_runtime_live));
+                    map.push((key, epoch, value));
+                }
             }
         }
     }
@@ -114,6 +117,34 @@ pub(crate) type Node = (RuntimeId, madsim::task::NodeId);
 static RUNTIMES: std::sync::Mutex<Vec<(std::sync::Weak<madsim::net::NetSim>, RuntimeId)>> =
     std::sync::Mutex::new(Vec::new());
 
+/// Removes dropped runtimes from `runtimes` and returns their [`RuntimeId`]s so callers can
+/// prune per-node tables outside the `RUNTIMES` lock.
+#[cfg(madsim)]
+fn take_dead_runtimes(
+    runtimes: &mut Vec<(std::sync::Weak<madsim::net::NetSim>, RuntimeId)>,
+) -> Vec<RuntimeId> {
+    let mut dead = Vec::new();
+    runtimes.retain(|(weak, id)| {
+        if weak.strong_count() > 0 {
+            true
+        } else {
+            dead.push(*id);
+            false
+        }
+    });
+    dead
+}
+
+/// Drops per-node lifecycle and environment state belonging to already-dropped runtimes.
+#[cfg(madsim)]
+fn evict_dead_runtimes(dead: &[RuntimeId]) {
+    if dead.is_empty() {
+        return;
+    }
+    NODES.lock().unwrap().retain(|((rt, _), _)| !dead.contains(rt));
+    env::prune_runtimes(dead);
+}
+
 /// Identifies the currently entered madsim runtime via its per-runtime [`NetSim`] allocation,
 /// pruning dropped runtimes before matching so reused addresses never alias an older runtime
 /// (review 697 #4338).
@@ -123,13 +154,19 @@ fn current_runtime_id() -> Option<RuntimeId> {
     let net = madsim::net::NetSim::current();
     let ptr = std::sync::Arc::as_ptr(&net);
     static NEXT_RUNTIME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let mut runtimes = RUNTIMES.lock().unwrap();
-    runtimes.retain(|(weak, _)| weak.strong_count() > 0);
-    if let Some((_, id)) = runtimes.iter().find(|(weak, _)| weak.as_ptr() == ptr) {
-        return Some(*id);
-    }
-    let id = NEXT_RUNTIME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    runtimes.push((std::sync::Arc::downgrade(&net), id));
+    let (id, dead) = {
+        let mut runtimes = RUNTIMES.lock().unwrap();
+        let dead = take_dead_runtimes(&mut runtimes);
+        let id = if let Some((_, id)) = runtimes.iter().find(|(weak, _)| weak.as_ptr() == ptr) {
+            *id
+        } else {
+            let id = NEXT_RUNTIME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            runtimes.push((std::sync::Arc::downgrade(&net), id));
+            id
+        };
+        (id, dead)
+    };
+    evict_dead_runtimes(&dead);
     Some(id)
 }
 
@@ -146,9 +183,25 @@ pub fn runtime_id() -> Option<u64> {
 /// Returns whether the madsim runtime with `id` is still alive.
 #[cfg(madsim)]
 pub fn is_runtime_live(id: u64) -> bool {
-    let mut runtimes = RUNTIMES.lock().unwrap();
-    runtimes.retain(|(weak, _)| weak.strong_count() > 0);
-    runtimes.iter().any(|(_, existing)| *existing == id)
+    let (live, dead) = {
+        let mut runtimes = RUNTIMES.lock().unwrap();
+        let dead = take_dead_runtimes(&mut runtimes);
+        let live = runtimes.iter().any(|(_, existing)| *existing == id);
+        (live, dead)
+    };
+    evict_dead_runtimes(&dead);
+    live
+}
+
+/// Prunes per-node lifecycle and environment entries for any madsim runtimes whose `NetSim` has
+/// already been dropped.
+#[cfg(madsim)]
+pub fn prune_dead_runtimes() {
+    let dead = {
+        let mut runtimes = RUNTIMES.lock().unwrap();
+        take_dead_runtimes(&mut runtimes)
+    };
+    evict_dead_runtimes(&dead);
 }
 
 #[cfg(madsim)]

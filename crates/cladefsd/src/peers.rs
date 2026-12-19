@@ -346,9 +346,14 @@ pub(super) async fn prepare_on(
     let linked_site = site.clone();
     let runtime = cladefs_core::bucket::bucket_runtime_on(&daemon.host)
         .map_err(|err| failed(&err.to_string()))?;
-    let linking_daemon = Arc::clone(daemon);
+    // Hold a weak reference to `daemon`: `ask_peers_on` stores `asking` on `daemon.host`, so a
+    // strong `Arc<Daemon>` here would form a permanent `Daemon -> host -> Peers -> Daemon` cycle.
+    let linking_daemon = Arc::downgrade(daemon);
     let asking = Peers::new(address, move |peer| {
-        link(&linking_daemon, peer, (&linked, region, &linked_site))
+        let Some(daemon) = linking_daemon.upgrade() else {
+            return Arc::new(StoppedLink);
+        };
+        link(&daemon, peer, (&linked, region, &linked_site))
     });
     asking.set(peers);
     cladefs_core::bucket::ask_peers_on(&daemon.host, bucket.clone(), asking)?;
@@ -1875,6 +1880,15 @@ struct Grpc {
     bucket: String,
     region: Option<Region>,
     site: String,
+}
+
+/// Peer [`Link`] returned if a `Peers` callback fires after its owning [`Daemon`] has been dropped.
+struct StoppedLink;
+
+impl Link for StoppedLink {
+    fn get(&self, _asked: Asked) -> BoxFuture<'static, Result<Option<Vec<u8>>, Refusal>> {
+        Box::pin(async { Err(Refusal::Failed("daemon stopped".to_owned())) })
+    }
 }
 
 impl Link for Grpc {

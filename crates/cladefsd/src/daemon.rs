@@ -229,8 +229,11 @@ pub struct Daemon {
     pub(super) accepting: Mutex<Vec<(std::os::fd::RawFd, Arc<server::StopAccepting>)>>,
     /// Total active VM connections across all tenants.
     pub(super) connected: Mutex<usize>,
-    /// Default tenant, created on first VM connection to the daemon's own socket.
-    pub(super) default_tenant: OnceLock<Arc<server::Tenant>>,
+    /// Default tenant's shared memory (arena, connection counter, in-flight budget, DAX windows),
+    /// created on first VM connection to the daemon's own socket. Storing `Memory` rather than
+    /// `Arc<server::Tenant>` avoids a strong `Daemon -> default_tenant -> Tenant.daemon -> Daemon`
+    /// reference cycle that pinned every daemon, its page-cache slabs, and its bucket forever.
+    pub(super) default_tenant_memory: OnceLock<Arc<server::Memory>>,
     /// Resolved `CLADEFSD_ROOTS` directories, if configured.
     pub(super) roots: OnceLock<Result<Option<Arc<[PathBuf]>>, String>>,
     /// Concurrency semaphore for background cell flushes (`server::FLUSHES`).
@@ -373,7 +376,7 @@ const _: () = {
             wal_drainers,
             accepting,
             connected,
-            default_tenant,
+            default_tenant_memory,
             roots,
             flush_turns,
             vm_peers,
@@ -447,7 +450,7 @@ const _: () = {
         assert_send_sync(wal_drainers);
         assert_send_sync(accepting);
         assert_send_sync(connected);
-        assert_send_sync(default_tenant);
+        assert_send_sync(default_tenant_memory);
         assert_send_sync(roots);
         assert_send_sync(flush_turns);
         assert_send_sync(vm_peers);
@@ -533,7 +536,7 @@ impl Daemon {
             wal_drainers: cladefs_core::wal_drainer::WalDrainerCoord::new(),
             accepting: Mutex::new(Vec::new()),
             connected: Mutex::new(0),
-            default_tenant: OnceLock::new(),
+            default_tenant_memory: OnceLock::new(),
             roots: OnceLock::new(),
             flush_turns: Semaphore::new(server::FLUSHES),
             vm_peers: Mutex::new(Vec::new()),

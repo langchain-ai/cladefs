@@ -184,6 +184,10 @@ jobs:
             config: fuzz
           - suite: madsim_fuzz_tests
             config: madsim-fuzz
+    env:
+      # Opt + SanCov Bazel builds match ci.yml's heavy Linux jobs: budget 2 GiB
+      # JVM heap, 2 GiB overhead and two 2 GiB actions (build-resources.sh).
+      HOTBED_VM_MEMORY: 8G
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Bazel
