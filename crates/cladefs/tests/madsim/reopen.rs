@@ -270,6 +270,156 @@ async fn stalled_cache_disk_does_not_stall_healthy_host_or_shard() {
     );
 }
 
+/// Board 19027: a shadow daemon booting on a disk holding an unborn cell's making record resumes
+/// that making and uploads its local segments through the small 24 KiB part cache, evicting parts
+/// and whole objects of unrelated cells during boot (often before `served()` returns). The reopen
+/// part-cache oracle must compare against the part cache captured as it opened
+/// (`Held::part_cache_opened`), before background boot tasks mutate it.
+#[madsim::test]
+async fn part_cache_reopen_check_survives_resumed_making_evictions() {
+    let (bucket, faults, objects) = crate::world_of_objects();
+    faults.set(bucket_cell::faults::Odds::NONE);
+    let (nodes, roots) = crate::hosts_keeping(1, &bucket, KEPT);
+    let _ended = crate::Ended(nodes.iter().map(|node| node.id()).collect());
+    let world = Arc::new(World { host: nodes[0].id(), root: roots[0].clone(), objects, faults });
+    let live = served(world.host, crate::STARTED_WITHIN).await.unwrap();
+
+    // Fill both 12 KiB part-cache shards with uploaded 2-block (~8.5 KiB) segments of cell A so
+    // adopting any additional ~8.5 KiB segment onto either shard must evict cell A's part 0.
+    let guest_a = world.guest().await.unwrap();
+    let cell_a = CellId { tenant: 0, id: guest_a.open_new(0, CAPACITY).await.unwrap() };
+    let mut seq = 0u64;
+    let shard_bytes = |cache: &bucket_cell::cache::Holdings, shard: usize| -> u64 {
+        cache.shards[shard]
+            .as_ref()
+            .map_or(0, |m| m.values().flat_map(|p| p.values()).map(|r| r.end - r.start).sum())
+    };
+    let mut both_full = false;
+    for _ in 0..32 {
+        for _ in 0..2 {
+            let extent = ExtentId { cell: cell_a.id, sequence: seq };
+            let block = block_for(cell_a, seq);
+            guest_a.write(extent, 0, &block).await.unwrap();
+            seq += 1;
+        }
+        guest_a.commit(Commit::Uploaded).await.unwrap();
+        if let Some(cache) = live.held().part_cache
+            && cache.bytes.is_some()
+            && shard_bytes(&cache, 0) >= 8192
+            && shard_bytes(&cache, 1) >= 8192
+        {
+            both_full = true;
+            break;
+        }
+    }
+    assert!(both_full, "both part-cache shards should hold >= 8 KiB of cell A's segments");
+
+    // Black-hole the live host's bucket so cell B stays unborn with a making record and a closed
+    // ~8.5 KiB local WAL segment on disk.
+    world
+        .faults
+        .set(bucket_cell::faults::Odds { fail_before: 1.0, ..bucket_cell::faults::Odds::NONE });
+    let guest_b = world.guest().await.unwrap();
+    let cell_b = CellId { tenant: 0, id: guest_b.open_new(0, CAPACITY).await.unwrap() };
+    for s in 0..2 {
+        let extent = ExtentId { cell: cell_b.id, sequence: s };
+        let block = block_for(cell_b, s);
+        guest_b.write(extent, 0, &block).await.unwrap();
+    }
+    guest_b.commit(Commit::Ordered).await.unwrap();
+    guest_b.make_version().await.unwrap();
+    guest_b.close();
+
+    // Wait for cell B's connection to finish closing on the live daemon so `shadowed` does not try
+    // to reopen B concurrently with its resumed making.
+    let deadline = madsim::time::Instant::now() + Duration::from_secs(5);
+    while {
+        let held = live.held();
+        held.cells.contains_key(&cell_b) || held.failed.contains_key(&cell_b)
+    } {
+        assert!(madsim::time::Instant::now() < deadline, "cell B did not close within 5s");
+        madsim::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let disk = host_fs::walk_disk(world.host);
+    assert!(
+        disk.keys().any(|p| p.file_name() == Some(local_cell::making_record::MAKING.as_ref())),
+        "cell B must leave a making record on disk while the bucket is out of reach"
+    );
+
+    let decided = BTreeMap::from([(cell_a, Decided { state: true, cell: true })]);
+    let found = shadowed(&world, 0, &decided).await.unwrap();
+    assert!(found.is_empty(), "reopen check reported spurious findings: {found:#?}");
+
+    // Prove the scenario actually triggers post-open resumed-making evictions on the shadow's live
+    // part cache (so this test cannot silently go vacuous if cache sizing or boot timing changes).
+    let live_held = live.held();
+    let objects: Arc<dyn object_store::ObjectStore> = Arc::new(world.objects.fork());
+    let shadow_bucket = Arc::new(ObjectBucket::new(objects, "").unrouted());
+    let ip = shadow_ip(1);
+    let seat = Seat { ip, token: u64::from(HOST), peers: Some(vec![ip]) };
+    let root = world.root.clone();
+    let shadow = node_local::build_node(
+        |b| b.name(String::from("shadow 1")).ip(ip),
+        move || {
+            let (seat, root, home) =
+                (seat.clone(), root.clone(), Home::Shared(shadow_bucket.clone()));
+            async move { crate::boot_at(seat, &root, home, KEPT).await }
+        },
+    );
+    host_fs::copy_disk(world.host, shadow.id());
+    let shadow_daemon = served(shadow.id(), SHADOW_WITHIN).await.unwrap();
+    let shadow_held = shadow_daemon.held();
+    assert!(
+        shadow_held.part_cache_opened.is_some(),
+        "serving shadow recorded its opened part cache"
+    );
+    let opened_diffs = compare_caches(&live_held, &shadow_held);
+    assert!(
+        opened_diffs.is_empty(),
+        "opened part-cache holdings must match live holdings: {opened_diffs:#?}"
+    );
+    let cell_a_prefix = cell_a.prefix();
+    let cell_b_prefix = cell_b.prefix();
+    let live_cache = live_held.part_cache.as_ref().expect("live part cache");
+    let evict_deadline = madsim::time::Instant::now() + SHADOW_WITHIN;
+    let mut observed_eviction = false;
+    while madsim::time::Instant::now() < evict_deadline {
+        let shadow_now = shadow_daemon.held().part_cache;
+        if let Some(shadow_cache) = shadow_now.as_ref() {
+            let adopted_b = shadow_cache
+                .shards
+                .iter()
+                .flatten()
+                .any(|m| m.keys().any(|k| k.starts_with(&cell_b_prefix)));
+            let evicted_a =
+                live_cache.shards.iter().zip(&shadow_cache.shards).any(|(live, now)| {
+                    let (Some(live), Some(now)) = (live, now) else { return false };
+                    live.iter().filter(|(k, _)| k.starts_with(&cell_a_prefix)).any(
+                        |(key, parts)| {
+                            parts.keys().any(|part| {
+                                !now.get(key).is_some_and(|now_parts| now_parts.contains_key(part))
+                            })
+                        },
+                    )
+                });
+            if adopted_b && evicted_a {
+                observed_eviction = true;
+                break;
+            }
+        }
+        madsim::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(node_local::kill(shadow.id()).await, "the shadow host started again as it was killed");
+    host_fs::lose(shadow.id());
+    crate::forget_daemon(shadow.id());
+    assert!(
+        observed_eviction,
+        "resumed making for {cell_b} did not adopt into and evict from the shadow's live part cache"
+    );
+    guest_a.close();
+}
+
 /// Board 15049: a failed part-cache eviction (`Evicted::Punch` / `Evicted::Remove` EIO) restores
 /// parts or objects to memory (or queues pending removal) so nothing is left unaccounted on disk.
 #[test]
