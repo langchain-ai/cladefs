@@ -55,14 +55,24 @@ struct Host {
     runtime: HostRuntime,
     bucket: RefCell<Arc<RoutedBucket>>,
     memory: RefCell<Arc<InMemory>>,
+    /// Whether its writers delete their cell's dead objects themselves
+    /// (`upload::Options::inline_cleanup`), as a host does unless told not to, or leave them all
+    /// to the collector's passes.
+    inline_cleanup: bool,
 }
 
 impl Host {
+    /// A host as one is by default: its writers clean up after themselves.
     fn new() -> Self {
+        Self::cleaning(upload::Options::default().inline_cleanup)
+    }
+
+    /// A host whose writers delete their cell's dead objects themselves, if `inline_cleanup`.
+    fn cleaning(inline_cleanup: bool) -> Self {
         let runtime = HostRuntime::new();
         let memory = Arc::new(InMemory::new());
         let bucket = Arc::new(ObjectBucket::new(memory.clone(), "").unrouted());
-        Self { runtime, bucket: RefCell::new(bucket), memory: RefCell::new(memory) }
+        Self { runtime, bucket: RefCell::new(bucket), memory: RefCell::new(memory), inline_cleanup }
     }
 
     /// The bucket, as the host reaches it now.
@@ -104,6 +114,7 @@ impl Host {
             interval,
             checkpoint_every: CHECKPOINT_EVERY,
             relocate: false,
+            inline_cleanup: self.inline_cleanup,
             ..upload::Options::default()
         };
         upload::open(recovering, OPTIONS, self.bucket(), (holder, options), &runtime).await
@@ -535,12 +546,21 @@ const HOUR: Duration = Duration::from_secs(3600);
 /// What a round of the kept rounds found: whether its uploader had acknowledged a commit of the
 /// workload's when it crashed, whether the cell opened from its disk held commits the bucket
 /// lacked, whether its collector was cut in a pass, and whether its passes deleted objects before
-/// the crash.
+/// the crash; and whether its writer cleaned up after itself ([`inline_cleanup`]).
 pub struct Found {
     pub acknowledged: bool,
     pub ahead: bool,
     pub cut: bool,
     pub deleted: bool,
+    pub inline_cleanup: bool,
+}
+
+/// Whether round `round`'s writer deletes its cell's dead objects itself, as a host's does by
+/// default, the collector's passes a backstop finding little to delete; or leaves them to the
+/// passes, which then delete as the host crashes (TASK-291.2). Every other round each way, so
+/// that the rounds crash both (board 19164).
+pub fn inline_cleanup(round: u64) -> bool {
+    round % 2 == 1
 }
 
 /// Round `round` of the kept rounds (see the module's docs).
@@ -551,7 +571,7 @@ pub async fn kept(round: u64) -> Found {
 /// cladefs: round `round` of the kept rounds, its crash keeping garbage or torn sectors of what
 /// its disk never synced, at times, if `torn` (TASK-680).
 pub async fn kept_crashing(round: u64, torn: bool) -> Found {
-    let host = Host::new();
+    let host = Host::cleaning(inline_cleanup(round));
     let mut rng = StdRng::seed_from_u64(round);
     let interval = Duration::from_millis(rng.random_range(1..=20));
     let crashed = crashed(&host, round, &mut rng, interval, torn).await;
@@ -588,6 +608,7 @@ pub async fn kept_crashing(round: u64, torn: bool) -> Found {
         ahead: reopened > epoch,
         cut: *cut,
         deleted: *collected > 0,
+        inline_cleanup: host.inline_cleanup,
     }
 }
 

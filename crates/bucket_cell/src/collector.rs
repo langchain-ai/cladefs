@@ -1016,12 +1016,18 @@ impl Collector {
         if pass.is_mirrored_copy() {
             return Ok((Report { skipped: 1, ..Report::default() }, None));
         }
-        // A newer build's direct key under `<C>refs/` stops deletes for this pass without
-        // falsely reporting data loss (`Error::Lost`) or caching a `Passed` digest.
-        if let Some(entry) = pass.unrecognized_ref() {
-            log::warn!(
-                "cladefs: collector skipping {cell}: unrecognized reference entry under refs/ ({entry})"
-            );
+        // A newer build's direct key under `<C>refs/`, or a lost origin only children holding
+        // nothing refer to, stops deletes for this pass without falsely reporting data loss
+        // (`Error::Lost`) or caching a `Passed` digest.
+        if let Some(deferred) = pass.deferred() {
+            match deferred {
+                Deferred::Unrecognized(_) => {
+                    log::warn!("cladefs: collector skipping {cell}: {deferred}");
+                }
+                Deferred::AwaitingChildren { .. } => {
+                    log::info!("cladefs: collector skipping {cell}: {deferred}");
+                }
+            }
             return Ok((Report { skipped: 1, ..Report::default() }, None));
         }
         // cladefs: a take of the cell mid-way (doc-33): nothing deleted, its listing recorded, which
@@ -1368,8 +1374,8 @@ impl Collector {
                 }
                 Err(error) => return Err(error),
             };
-        // cladefs: nor of a cell whose take is mid-way or that holds an unrecognized direct ref.
-        if pass.is_mirrored_copy() || pass.taking() || pass.unrecognized_ref().is_some() {
+        // cladefs: nor of a cell whose take is mid-way or that a pass leaves whole ([`Deferred`]).
+        if pass.is_mirrored_copy() || pass.taking() || pass.deferred().is_some() {
             return Ok(DryRun::default());
         }
         // cladefs: a shredded tenant's cell the survey read as deleted, as a pass deletes it
@@ -1577,7 +1583,7 @@ async fn survey(
     let mut live = Live::default();
     let mut reapable_reader_pins = BTreeSet::new();
     let mut saw_new_ref = false;
-    let mut unrecognized_ref = None;
+    let mut deferred = None;
     let read = read_pass(bucket, &checkpoints, cell, &mut record, &mut live, writes);
     let read = match read.await {
         // cladefs: a take mid-way: no origin read, the cell left whole ([`Pass::taking`]).
@@ -1590,7 +1596,7 @@ async fn survey(
             if unrecognized.is_some() {
                 // Fail closed without falsely reporting data loss (`Error::Lost`): skip
                 // deletes for this pass and re-check on every sweep (board 18894).
-                unrecognized_ref = unrecognized;
+                deferred = unrecognized.map(Deferred::Unrecognized);
                 Ok(BTreeSet::new())
             } else {
                 let (referenced, reapable, new_ref) =
@@ -1626,7 +1632,7 @@ async fn survey(
         Err(error) => return Err(error),
     };
     drop(checkpoints);
-    let unrecognized_ref = unrecognized_ref.or_else(|| live.unrecognized_ref.take());
+    let deferred = deferred.or_else(|| live.deferred.take());
     // What a pass listing the cell as it did decides as it did, unless it went by more than the
     // cell: a version of another cell's record, a version's cell's head read for a clone being
     // made, or a host decommissioned tombstone for an unpromoted ephemeral-promotion head
@@ -1643,11 +1649,8 @@ async fn survey(
         || listed.as_ref().is_some_and(|listed| {
             referenced.iter().any(|origin| !listed.referenced_origins.contains(origin))
         });
-    let settled = early
-        && !live.unsettled
-        && !forking_elsewhere
-        && !new_reference
-        && unrecognized_ref.is_none();
+    let settled =
+        early && !live.unsettled && !forking_elsewhere && !new_reference && deferred.is_none();
     let listed = match listed {
         Some(listed) => listed,
         None => passed::list(bucket, cell).await?,
@@ -1662,8 +1665,7 @@ async fn survey(
         referenced_origins: _,
     } = listed;
     let recording = Recording { digest: settled.then_some(digest), usage, stale, references };
-    let found =
-        (objects, record, live, referenced, recording, reapable_reader_pins, unrecognized_ref);
+    let found = (objects, record, live, referenced, recording, reapable_reader_pins, deferred);
     Ok(Some(Pass::new(cell, found)))
 }
 
@@ -2433,7 +2435,7 @@ async fn keep_referred(
                     // direct entry: leave the cell untouched for this pass without falsely
                     // reporting `Error::Lost`.
                     live.unsettled = true;
-                    live.unrecognized_ref = Some(entry);
+                    live.deferred = Some(Deferred::Unrecognized(entry));
                     return Ok(());
                 }
                 Some(Needer::Prefix(desc)) => desc,
@@ -2450,6 +2452,14 @@ async fn keep_referred(
                     live.satisfied_origins.insert((parent, at));
                 }
                 Err(Error::Lost(lost)) => {
+                    // Lost to no one, if all the prefix holds is references of children that
+                    // hold nothing: theirs to retire, and the pass leaves the cell whole until
+                    // they have, reporting no loss (board 19163).
+                    if let Some(children) = awaiting_children(bucket, (parent, at)).await? {
+                        live.unsettled = true;
+                        live.deferred = Some(Deferred::AwaitingChildren { at, children });
+                        return Ok(());
+                    }
                     if let Some(slot) = lost_referred_at {
                         *slot = Some(at);
                     }
@@ -2483,6 +2493,104 @@ async fn needing(
         return Ok(Some(Needer::Unrecognized(unrecognized)));
     }
     Ok(None)
+}
+
+/// cladefs: why a pass leaves its cell whole, deleting nothing and recording nothing, and reports
+/// no loss: what it found, another pass or a newer build decides, and the next pass over the cell
+/// decides anew.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Deferred {
+    /// A direct entry under `<C>refs/` this build does not know (a newer build's layout).
+    Unrecognized(String),
+    /// The state of the origin at `at` is lost, and all that `<C>refs/<at>/` holds is the
+    /// references of `children`, which hold nothing ([`awaiting_children`]): each retired by its
+    /// own cell's pass, after which the cell's pass goes on.
+    AwaitingChildren { at: u64, children: Vec<CellId> },
+}
+
+impl std::fmt::Display for Deferred {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unrecognized(entry) => {
+                write!(f, "unrecognized reference entry under refs/ ({entry})")
+            }
+            Self::AwaitingChildren { at, children } => {
+                write!(f, "the lost origin at {at:x} is referred to by children holding nothing")?;
+                children.iter().try_for_each(|child| write!(f, " {child}"))?;
+                write!(f, ", whose own passes retire their references")
+            }
+        }
+    }
+}
+
+/// cladefs: the children whose references are all that `<parent>/refs/<at>/` holds, if each holds
+/// nothing, asked of an origin whose state is lost and whose prefix [`needing`] found standing
+/// (board 19163). `None` if anything there may live on the origin, which is then lost to it.
+///
+/// A child holds nothing whose head names the origin and is either
+/// - a fork still being made ([`Made::Forking`]): "until then it holds nothing, and nothing relies
+///   on it"; its version dropped under it, the origin's state went before its reference was
+///   written, and its own pass gives it up ([`lifecycle::abandon`]); or
+/// - deleted, with no reference of its own standing (`references_held`): nothing reads through
+///   it, and its own pass retires its reference ([`Pass::retired`]).
+///
+/// Anything else is left to [`Collector::retire_dead_keepers_on_lost`] or stays lost: a child
+/// with no head or of another origin (no pass of its own retires its reference), a reference its
+/// child's pass retired already, written again since by a slow host ([`Listed::stale`]: the
+/// child's listing changes no more, so no pass of its own comes back for it), a child of another
+/// bucket a single-bucket collector cannot read, a live clone, a deleted one others read through,
+/// and every keeper that is not a fork's reference.
+///
+/// The prefix is read in one request ([`crate::refs::list_origin_whole`]), so that no keeper moving
+/// under it falls between pages. Reading it decides only whether the pass reports the loss or
+/// leaves the cell whole: no object goes either way, so a keeper written after the page was read
+/// costs a pass, not data.
+async fn awaiting_children(
+    bucket: &impl Bucket,
+    (parent, at): (CellId, u64),
+) -> Result<Option<Vec<CellId>>, Error> {
+    use crate::record::Made;
+    let Some(listed) = crate::refs::list_origin_whole(bucket, parent, at).await? else {
+        return Ok(None);
+    };
+    let mut children = Vec::with_capacity(listed.len());
+    for meta in listed {
+        let Kind::Reference { parent: of, at: named, child } = layout::kind(&meta.key) else {
+            return Ok(None);
+        };
+        if (of, named) != (parent, at) {
+            return Ok(None);
+        }
+        // Retired once by its child's pass, its mark standing (TASK-395.13): this cell's pass
+        // deletes it, stale, and awaits no other (review 1519 finding 6428).
+        let mark = layout::retired(parent, at, child);
+        if bucket::head(bucket, &mark).await?.is_some() {
+            return Ok(None);
+        }
+        // A child homed in another bucket, which a handle of one bucket alone cannot read
+        // (review 1470 finding 6306): not proven to hold nothing.
+        if bucket.mirrors().is_none()
+            && (layout::routed_to(&child.prefix()) != layout::routed_to(&parent.prefix())
+                || Collector::is_foreign_in_single_bucket(bucket, child).await?)
+        {
+            return Ok(None);
+        }
+        let Some(head) = crate::head::get(bucket, child).await? else { return Ok(None) };
+        let holds_nothing = match head.made {
+            Made::Forking { origin, .. } => (origin.parent, origin.at) == (parent, at),
+            Made::Clone(origin) => {
+                (origin.parent, origin.at) == (parent, at)
+                    && head.deleted()
+                    && !(rules().references_held && crate::refs::has_any(bucket, child).await?)
+            }
+            Made::Root | Made::Own => false,
+        };
+        if !holds_nothing {
+            return Ok(None);
+        }
+        children.push(child);
+    }
+    Ok(Some(children))
 }
 
 /// Recovers `cell`, its head `record`, live, keys-only ([`recovery::recover_keys`]), folding it
@@ -2597,9 +2705,9 @@ struct Live {
     /// cladefs: whether the cell's take is mid-way, which a pass goes over only without rule
     /// `states_trusted`: its extents of their own then stay, by rule `trusted_cleanup`.
     mid_take: bool,
-    /// Unrecognized direct entry observed under `<C>refs/` during survey (e.g. from a newer
-    /// build); stops deletes for this pass without falsely reporting `Error::Lost`.
-    unrecognized_ref: Option<String>,
+    /// Why the pass leaves its cell whole, found during survey ([`Deferred`]): stops deletes for
+    /// this pass without falsely reporting `Error::Lost`.
+    deferred: Option<Deferred>,
 }
 
 /// What deciding what goes needs of a live cell's state, its extents but: its head, as its
@@ -2833,9 +2941,9 @@ struct Pass {
     /// cladefs: expired [`Kind::ReaderPin`] keys from `objects` confirmed stale after `self.read()`
     /// and eligible for deletion in [`Pass::fates`] (board 16957).
     reapable_reader_pins: BTreeSet<String>,
-    /// Unrecognized direct entry under `<C>refs/` observed during survey: leaves the cell
-    /// untouched for this pass without caching a `Passed` digest.
-    unrecognized_ref: Option<String>,
+    /// Why it leaves its cell whole, if it does, as its survey found ([`Deferred`]): untouched
+    /// for this pass, with no `Passed` digest cached.
+    deferred: Option<Deferred>,
 }
 
 /// cladefs: what a pass records of its listing of its cell, as it ends ([`Passed`]).
@@ -2863,11 +2971,10 @@ impl Pass {
             BTreeSet<(CellId, u64)>,
             Recording,
             BTreeSet<String>,
-            Option<String>,
+            Option<Deferred>,
         ),
     ) -> Self {
-        let (objects, record, live, referenced, recording, reapable_reader_pins, unrecognized_ref) =
-            found;
+        let (objects, record, live, referenced, recording, reapable_reader_pins, deferred) = found;
         let Live { cells, touched, named, satisfied_origins, mid_take, .. } = live;
         Self {
             cell,
@@ -2881,13 +2988,13 @@ impl Pass {
             recording,
             mid_take,
             reapable_reader_pins,
-            unrecognized_ref,
+            deferred,
         }
     }
 
-    /// Unrecognized direct entry under `<C>refs/`, if any.
-    fn unrecognized_ref(&self) -> Option<&str> {
-        self.unrecognized_ref.as_deref()
+    /// Why it leaves its cell whole, if it does ([`Deferred`]).
+    fn deferred(&self) -> Option<&Deferred> {
+        self.deferred.as_ref()
     }
 
     /// cladefs: whether it leaves its cell whole, a take of it mid-way (doc-33, rule
@@ -2983,7 +3090,7 @@ impl Pass {
     /// goes. A cell holding moves, of formats before 28, is refused ([`Error::Format`]).
     #[deny(clippy::wildcard_enum_match_arm)]
     fn fates(&self, now: u64, shredded: &BTreeSet<u64>) -> Result<Vec<&Meta>, Error> {
-        if self.is_mirrored_copy() || self.unrecognized_ref.is_some() {
+        if self.is_mirrored_copy() || self.deferred.is_some() {
             return Ok(Vec::new());
         }
         if keep_flat_history(self.record.as_ref(), &self.referenced) {
@@ -3096,7 +3203,7 @@ impl Pass {
         self.record.as_ref().is_none_or(|record| record.deleted())
             && self.cells.is_empty()
             && self.referenced.is_empty()
-            && self.unrecognized_ref.is_none()
+            && self.deferred.is_none()
     }
 
     /// cladefs: whether every reference it listed is one it deletes, stale ([`Listed::stale`]).

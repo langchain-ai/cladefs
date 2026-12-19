@@ -854,6 +854,121 @@ mod handoff {
         });
     }
 
+    // Board 19163: an origin whose state is lost, referred to only by children that hold nothing
+    // (a fork never made, live or given up on; a deleted clone nothing reads through), is lost to
+    // no one. Its cell's pass reports no loss and leaves the cell whole, the references theirs to
+    // retire; any child that may live on the origin, or any other keeper beside them, and it is
+    // lost as before. A reference its child's pass retired already, written again since, no pass
+    // of the child's comes back for: the cell's own pass deletes it, stale, awaiting nothing
+    // (review 1519 finding 6428).
+    #[test]
+    fn lost_origin_only_children_holding_nothing_refer_to_is_left_whole() {
+        use bucket_cell::record::Made;
+
+        async fn put_head(bucket: &Direct, child: CellId, made: Made, deleted: bool) {
+            let mut record = layout::Record::of(&layout::Head::of(made, 1));
+            if deleted {
+                record.epoch = layout::Head::FINAL;
+                record.token = u64::MAX;
+            }
+            record.paths_from = 1;
+            let (_, bytes) = record.encode_for_storage(bucket.ratchet().storage()).unwrap();
+            bucket.put(&layout::head(child), bytes.into(), PutMode::Create).await.unwrap();
+        }
+
+        block_on(async {
+            let parent = test_cell(1);
+            let origin = Origin { parent, at: 1, epoch: 1 };
+            let forking = Made::Forking { origin, version: 7 };
+            let grandchild = layout::reference(test_cell(4), 2, test_cell(5));
+            let pin = layout::reader_pin(parent, origin.at, 11);
+            let mark = layout::retired(parent, origin.at, test_cell(4));
+            #[derive(Clone, Copy, Debug, PartialEq)]
+            enum Pass {
+                /// It leaves its cell whole, reporting no loss.
+                Whole,
+                /// It reports the origin lost, its cell whole.
+                Lost,
+                /// It deletes the reference, stale, and nothing else.
+                Retires,
+            }
+            // Each case: the child's head, whether deleted; a key written beside; what the pass
+            // does.
+            let cases: [(&str, Made, bool, Option<&str>, Pass); 7] = [
+                ("a fork given up on", forking, true, None, Pass::Whole),
+                ("a fork being made", forking, false, None, Pass::Whole),
+                ("a deleted clone", Made::Clone(origin), true, None, Pass::Whole),
+                (
+                    "a deleted clone read through",
+                    Made::Clone(origin),
+                    true,
+                    Some(&grandchild),
+                    Pass::Lost,
+                ),
+                ("a live clone", Made::Clone(origin), false, None, Pass::Lost),
+                ("a fork given up on beside a reader", forking, true, Some(&pin), Pass::Lost),
+                (
+                    "a fork given up on, retired, written again",
+                    forking,
+                    true,
+                    Some(&mark),
+                    Pass::Retires,
+                ),
+            ];
+            for (case, made, deleted, beside, pass) in cases {
+                let sim = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
+                let bucket = Direct(sim.clone());
+                let child = test_cell(4);
+                lifecycle::delete(&bucket, parent, 1, 1).await.unwrap();
+                let segment = layout::flat::segment(parent, 0, 1);
+                bucket
+                    .put(&segment, bytes::Bytes::from_static(&[1]), PutMode::Create)
+                    .await
+                    .unwrap();
+                put_head(&bucket, child, made, deleted).await;
+                let reference = layout::reference(parent, origin.at, child);
+                bucket.put(&reference, bytes::Bytes::new(), PutMode::Create).await.unwrap();
+                if let Some(beside) = beside {
+                    bucket.put(beside, bytes::Bytes::new(), PutMode::Create).await.unwrap();
+                }
+                let mut before: BTreeSet<String> = bucket.0.keys().into_iter().collect();
+                let result = bucket_cell::collector::collect_cell(&bucket, parent, 81).await;
+                match (pass, result) {
+                    (Pass::Lost, Err(bucket_cell::Error::Lost(_))) => {}
+                    (Pass::Whole, Ok(report)) => assert_eq!(
+                        (report.skipped, report.deleted, report.retired),
+                        (1, 0, 0),
+                        "{case}: {report:?}"
+                    ),
+                    (Pass::Retires, Ok(report)) => {
+                        assert_eq!(
+                            (report.skipped, report.deleted, report.retired),
+                            (0, 0, 1),
+                            "{case}: {report:?}"
+                        );
+                        assert!(before.remove(&reference), "{case}: {reference} was there");
+                    }
+                    (_, result) => panic!("{case}: {pass:?}, the pass {result:?}"),
+                }
+                let after: BTreeSet<String> = bucket
+                    .0
+                    .keys()
+                    .into_iter()
+                    .filter(|key| *key != layout::collector_lease(parent))
+                    .collect();
+                assert_eq!(after, before, "{case}: the pass deleted nothing else");
+                match pass {
+                    Pass::Lost => continue,
+                    // The child's pass having retired its reference, the parent's goes on.
+                    Pass::Whole => bucket.delete(&reference).await.unwrap(),
+                    Pass::Retires => {}
+                }
+                bucket_cell::collector::collect_cell(&bucket, parent, 82).await.unwrap();
+                assert!(!bucket.0.keys().contains(&segment), "{case}: {segment} collected");
+            }
+        });
+    }
+
     // Collector::collect_copy flat-lists own under cell.prefix() to decide whether a copy is
     // unreferenced; a mirror pin -> fork reference handoff (mirror::refer_here + pin release) or
     // ephemeral migration across pages hides the holder and deletes the entire mirror copy and its
@@ -1678,13 +1793,18 @@ mod handoff {
                 assert!(inner.0.keys().contains(&ref_key));
 
                 if parent_first {
-                    // Sweep 1: parent runs first -> Error::Lost once (unmarked fork ref still
-                    // present); child still runs in the same sweep and retires the ref.
-                    let p1 = bucket_cell::collector::collect_cell(&*inner, parent, 81).await;
-                    assert!(
-                        matches!(p1, Err(bucket_cell::Error::Lost(_))),
-                        "expected Error::Lost on parent pass 1 before child retired ref, got {p1:?}"
+                    // Sweep 1: parent runs first -> it leaves its cell whole, reporting no loss
+                    // (the unmarked fork ref still present, its deleted child holding nothing,
+                    // board 19163); child still runs in the same sweep and retires the ref.
+                    let p1 =
+                        bucket_cell::collector::collect_cell(&*inner, parent, 81).await.unwrap();
+                    assert_eq!(
+                        (p1.skipped, p1.deleted, p1.retired),
+                        (1, 0, 0),
+                        "parent pass 1 before child retired ref: {p1:?}"
                     );
+                    assert!(inner.0.keys().contains(&ref_key), "parent pass 1 kept {ref_key}");
+                    assert!(inner.0.keys().contains(&stray_seg), "parent pass 1 kept {stray_seg}");
                     bucket_cell::collector::collect_cell(&*inner, child, 82).await.unwrap();
                     assert!(!inner.0.keys().contains(&ref_key), "child pass must retire {ref_key}");
                     // Sweep 2: parent heals and cleans the bucket.

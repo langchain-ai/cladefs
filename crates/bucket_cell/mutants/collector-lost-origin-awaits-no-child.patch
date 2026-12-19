@@ -1,0 +1,15 @@
+# Mutant (board 19163): a pass that finds an origin lost never leaves its cell whole for the
+# children referring to it, which hold nothing: it reports a loss for a fork given up on, or a
+# deleted clone, until the child's own pass has retired its reference.
+# Killer: handoff::lost_origin_only_children_holding_nothing_refer_to_is_left_whole
+--- a/crates/bucket_cell/src/collector.rs
++++ b/crates/bucket_cell/src/collector.rs
+@@ -2593,7 +2593,7 @@
+         }
+         children.push(child);
+     }
+-    Ok(Some(children))
++    Ok(None)
+ }
+ 
+ /// Recovers `cell`, its head `record`, live, keys-only ([`recovery::recover_keys`]), folding it

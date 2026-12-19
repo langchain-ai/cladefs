@@ -4016,11 +4016,13 @@ async fn lost_history_with_deleted_intermediate_and_foreign_fork() {
     own.delete(&foreign_ref).await.unwrap();
 
     // With no foreign ref and no standing references left under the deleted intermediate, the
-    // origin is dead. The parent's pass does not judge that itself: a child whose head still
-    // names the origin has its reference retired by its own pass alone (board 18894), so the
-    // parent's pass stays failed, its data whole, until the intermediate's has run.
-    let result = collector::collect_cell(&own, parent, 4).await;
-    assert!(matches!(result, Err(bucket_cell::Error::Lost(_))), "before its child's pass: {result:?}");
+    // origin is dead, and nothing is lost: the parent's pass reports no loss (board 19163). Nor
+    // does it retire the reference itself: a child whose head still names the origin has its
+    // reference retired by its own pass alone (board 18894), so the parent's pass leaves its
+    // cell whole, deleting nothing, until the intermediate's has run.
+    let report = collector::collect_cell(&own, parent, 4).await.unwrap();
+    assert_eq!((report.skipped, report.deleted, report.retired), (1, 0, 0), "{report:?}");
+    assert!(bucket::head(&own, &parent_ref).await.unwrap().is_some());
     assert!(bucket::head(&own, &segment).await.unwrap().is_some());
     assert!(bucket::head(&own, &checkpoint).await.unwrap().is_some());
     collector::collect_cell(&own, intermediate, 5).await.unwrap();

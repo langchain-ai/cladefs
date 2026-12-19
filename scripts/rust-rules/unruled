@@ -45,3 +45,7 @@ writer-cleanup-drops-recovery-touched: a keeping taken out whole (what recoverin
 writer-cleanup-ignores-unrecognized-refs: a check taken out whole (a key directly under refs/ stopping the round)
 writer-cleanup-lists-before-count: a condition inverted (the references listed before the state's snapshot): an order of the protocol's (writerListsAfter)
 collector-copy-skips-refs-prefix-check: a check taken out whole (delimiter listing of <cell>/refs/ before deleting a mirrored copy whole): collect_copy relies on its flat cell listing, which misses handoffs across pages (board 18894)
+collector-lost-origin-awaits-no-child: a result forced (no child ever awaited): which keepers a lost origin's pass leaves to their own cells' passes is the collector's (board 19163)
+collector-awaiting-children-read-through: a condition's term taken out (the deleted clone's own references standing): which children hold nothing is the collector's (board 19163)
+collector-awaiting-children-live-clone: a condition's term taken out (the clone's head deleted): which children hold nothing is the collector's (board 19163)
+collector-awaiting-children-stale-reference: a check taken out whole (the reference's retirement mark standing): which pass retires a reference written again is the protocol's (review 1519 finding 6428)

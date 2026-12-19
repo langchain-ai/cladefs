@@ -1,0 +1,17 @@
+# Mutant (review 1519 finding 6428): a pass that finds an origin lost awaits the pass of a child
+# whose reference that pass retired already, written again since: the child's listing changes no
+# more, so its pass never comes back, and the parent's cell is left whole for ever.
+# Killer: handoff::lost_origin_only_children_holding_nothing_refer_to_is_left_whole
+--- a/crates/bucket_cell/src/collector.rs
++++ b/crates/bucket_cell/src/collector.rs
+@@ -2566,10 +2566,6 @@
+         }
+         // Retired once by its child's pass, its mark standing (TASK-395.13): this cell's pass
+         // deletes it, stale, and awaits no other (review 1519 finding 6428).
+-        let mark = layout::retired(parent, at, child);
+-        if bucket::head(bucket, &mark).await?.is_some() {
+-            return Ok(None);
+-        }
+         // A child homed in another bucket, which a handle of one bucket alone cannot read
+         // (review 1470 finding 6306): not proven to hold nothing.
+         if bucket.mirrors().is_none()

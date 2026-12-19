@@ -1111,14 +1111,17 @@ async fn at_version_open_pin_refresh_crash_reap_and_race() {
         "fresh pin from recently killed reader must not be reaped before PIN_STALE"
     );
 
-    // Advance bucket clock past PIN_STALE: collector reaps the stale pin and reclaims vid2's
-    // segments (none of `segs_at_vid2` remain needed by ext3's checkpointed state).
+    // Advance bucket clock past PIN_STALE: one collector pass reaps the stale pin, keeping the
+    // origin it found under `refs/<at>/` for that pass (`collector::active_referenced`); the pass
+    // after it finds `refs/<at>/` empty and reclaims vid2's segments (none of `segs_at_vid2`
+    // remain needed by ext3's checkpointed state).
     ahead_ms.fetch_add(PIN_STALE + 1, Ordering::Relaxed);
     let _ = gc.collect(&gc_bucket, 3).await.unwrap();
     assert!(
         list_pins(&gc_bucket, cell).await.is_empty(),
         "stale reader pin from crashed process must be reaped after PIN_STALE"
     );
+    let _ = gc.collect(&gc_bucket, 30).await.unwrap();
     let segs_after_reap = list_segments(&gc_bucket, cell).await;
     let remaining_from_vid2: Vec<_> = segs_at_vid2.intersection(&segs_after_reap).collect();
     assert!(

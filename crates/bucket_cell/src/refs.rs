@@ -173,3 +173,20 @@ pub async fn list_origin_single_page(
     }
     Ok(Some(listing.objects))
 }
+
+/// Lists everything under `<parent>/refs/<at>/` as [`list_origin_single_page`] does, `Ok(None)`
+/// (fail closed) also where the origin holds anything but direct objects: a prefix of its own
+/// (reader pins, mirror pins), whose keys the page does not show. `Some`, the objects returned are
+/// all the origin held as the one request read it.
+pub async fn list_origin_whole(
+    bucket: &impl Bucket,
+    parent: CellId,
+    at: u64,
+) -> Result<Option<Vec<bucket::Meta>>, Refused> {
+    let prefix = layout::origin(parent, at);
+    let listing = bucket::list_delimited_page(bucket, &prefix, Page::FIRST).await?;
+    let whole = listing.next.is_none()
+        && listing.prefixes.is_empty()
+        && listing.objects.len() < bucket::LIST_PAGE;
+    Ok(whole.then_some(listing.objects))
+}

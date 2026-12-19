@@ -375,8 +375,8 @@ impl Collector {
         if pass.is_mirrored_copy() {
             return Err(Error::NoCell);
         }
-        if pass.unrecognized_ref().is_some() {
-            return Err(Error::Read("unrecognized reference entry under refs/".to_owned()));
+        if let Some(deferred) = pass.deferred() {
+            return Err(Error::Read(deferred.to_string()));
         }
         let head = pass.record.as_ref().ok_or(Error::NoCell)?;
         if pass.taking() || head.forking().is_some() || head.promoting.is_some() {
