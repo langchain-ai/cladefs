@@ -135,6 +135,7 @@ pub(super) struct State {
     pub(super) taking: Mutex<HashMap<CellId, Arc<tokio::sync::Mutex<()>>>>,
     installed: Mutex<HashMap<CellId, u64>>,
     installed_gen: watch::Sender<u64>,
+    pending_installs: Mutex<BTreeMap<CellId, (Arc<crate::disks::ManagedDisk>, PathBuf)>>,
 }
 
 impl State {
@@ -148,7 +149,28 @@ impl State {
             taking: Mutex::new(HashMap::new()),
             installed: Mutex::new(HashMap::new()),
             installed_gen,
+            pending_installs: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    pub(super) fn note_pending_install(
+        &self,
+        cell: CellId,
+        disk: Arc<crate::disks::ManagedDisk>,
+        stage: PathBuf,
+    ) {
+        self.pending_installs.lock().unwrap().insert(cell, (disk, stage));
+    }
+
+    pub(super) fn clear_pending_install(&self, cell: CellId) {
+        self.pending_installs.lock().unwrap().remove(&cell);
+    }
+
+    pub(super) fn pending_install(
+        &self,
+        cell: CellId,
+    ) -> Option<(Arc<crate::disks::ManagedDisk>, PathBuf)> {
+        self.pending_installs.lock().unwrap().get(&cell).cloned()
     }
 
     pub(super) fn note_installed(&self, cell: CellId, migration: u64) {
@@ -163,6 +185,16 @@ impl State {
         // No waiter may be subscribed yet; watch::Sender::send fails only when no receivers exist.
         let _ = self.installed_gen.send(next);
     }
+}
+
+/// Returns the canonical cell path of an in-flight outgoing migration for `cell`, even if its
+/// local directory was just unlinked before a retried cleanup `sync_dir` failed.
+pub(super) fn outgoing_path(daemon: &Daemon, cell: CellId) -> Option<PathBuf> {
+    let map = daemon.migrations.outgoing.lock().unwrap();
+    map.iter().find_map(|(path, state)| match state {
+        Underway::Moving(out) | Underway::Handing(out) if out.cell == cell => Some(path.clone()),
+        _ => None,
+    })
 }
 
 /// Process-wide migration counters exported on `/metrics`.
@@ -493,36 +525,40 @@ pub(super) async fn hand_over_on(daemon: &Arc<Daemon>, path: PathBuf) -> Result<
         .ok_or_else(|| control_errno(Errno::ENOTSUP))?
         .to_owned();
 
-    // Check if an earlier retried handover already committed ownership to the target.
+    // Check if an earlier retried handover already committed ownership to the target. If so, skip
+    // `handover::start` (head is already transferred) but still call `receive_ephemeral_handover`
+    // so the target finishes installing `.handover-*` into `cells/` (e.g. after a transient disk
+    // fault during post-commit rename/sync) before reporting success to the caller.
     let bucket = crate::storage::daemon_bucket_on(daemon).map_err(control_errno)?;
     let target_inc = outgoing.plan.cells[0].target_incarnation;
-    if let Some(head) = bucket_cell::head::get(&*bucket, outgoing.cell)
+    let already_committed = bucket_cell::head::get(&*bucket, outgoing.cell)
         .await
         .map_err(|e| status("reading head", e))?
-        && head.transfer.is_none()
-        && (head.ephemeral_owner == Some(target_inc) || head.promoting == Some(target_inc))
-    {
-        handover::remove_local_ephemeral(daemon, outgoing.cell).await?;
-        daemon.migrations.outgoing.lock().unwrap().remove(&key);
-        count(&COUNTS.accepted, 1);
-        return Ok(());
-    }
+        .is_some_and(|head| {
+            head.transfer.is_none()
+                && (head.ephemeral_owner == Some(target_inc) || head.promoting == Some(target_inc))
+        });
 
-    let digests = match handover::start(daemon, Some(outgoing.plan.clone()), Vec::new()).await {
-        Ok(digests) => {
-            outgoing.handed.store(true, Ordering::Release);
-            digests
-        }
-        Err(err) => {
-            // If `start` failed before reserving `<cell>head.transfer`, revert state to `Moving`
-            // so a subsequent `AbortEphemeralMigration` knows handover never fenced the cell.
-            if !outgoing.handed.load(Ordering::Acquire) {
-                let mut map = daemon.migrations.outgoing.lock().unwrap();
-                if matches!(map.get(&key), Some(Underway::Handing(_))) {
-                    map.insert(key.clone(), Underway::Moving(Arc::clone(&outgoing)));
-                }
+    let digests = if already_committed {
+        outgoing.handed.store(true, Ordering::Release);
+        vec![vec![0u8; 32]]
+    } else {
+        match handover::start(daemon, Some(outgoing.plan.clone()), Vec::new()).await {
+            Ok(digests) => {
+                outgoing.handed.store(true, Ordering::Release);
+                digests
             }
-            return Err(err);
+            Err(err) => {
+                // If `start` failed before reserving `<cell>head.transfer`, revert state to `Moving`
+                // so a subsequent `AbortEphemeralMigration` knows handover never fenced the cell.
+                if !outgoing.handed.load(Ordering::Acquire) {
+                    let mut map = daemon.migrations.outgoing.lock().unwrap();
+                    if matches!(map.get(&key), Some(Underway::Handing(_))) {
+                        map.insert(key.clone(), Underway::Moving(Arc::clone(&outgoing)));
+                    }
+                }
+                return Err(err);
+            }
         }
     };
     let (mut peer_client, _channel) = client(daemon, &outgoing.peer).map_err(control_errno)?;
@@ -666,12 +702,15 @@ pub(super) async fn wait_hand_over_on(
         }
         if requested == 0
             && let Some(pool) = daemon.disk_pool()
-            && crate::cells::find_managed_cell(pool, cell).await.map_err(control_errno)?.is_some()
-            && let Ok(Some(head)) = bucket_cell::head::get(&*bucket, cell).await
-            && head.transfer.is_none()
-            && (head.ephemeral_owner == Some(my_inc) || head.promoting == Some(my_inc))
         {
-            return Ok(HandedOver { migration: 0, cell });
+            handover::finish_pending_install(daemon, cell).await.map_err(control_errno)?;
+            if crate::cells::find_managed_cell(pool, cell).await.map_err(control_errno)?.is_some()
+                && let Ok(Some(head)) = bucket_cell::head::get(&*bucket, cell).await
+                && head.transfer.is_none()
+                && (head.ephemeral_owner == Some(my_inc) || head.promoting == Some(my_inc))
+            {
+                return Ok(HandedOver { migration: 0, cell });
+            }
         }
         tokio::select! {
             biased;

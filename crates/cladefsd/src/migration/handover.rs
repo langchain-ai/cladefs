@@ -116,13 +116,14 @@ pub(crate) async fn reap(d: &Arc<Daemon>, idle: Duration) {
                     })
                 });
                 if committed_to_me || !still_pending {
-                    if let Err(err) =
-                        recover_boot_staging(d, &pool, disk, tenant, &stage_path).await
-                    {
-                        log::warn!(
-                            "cladefsd: reaping ephemeral handover staging {}: {err:#}",
-                            stage_path.display()
-                        );
+                    match recover_boot_staging(d, &pool, disk, tenant, &stage_path).await {
+                        Ok(()) => d.migrations.clear_pending_install(cell),
+                        Err(err) => {
+                            log::warn!(
+                                "cladefsd: reaping ephemeral handover staging {}: {err:#}",
+                                stage_path.display()
+                            );
+                        }
                     }
                 }
             }
@@ -545,8 +546,8 @@ pub(super) async fn remove_local_ephemeral(d: &Arc<Daemon>, cell: CellId) -> Res
         host_fs::blocking_async(|| local_cell::remove_cell_dir_on(d.host.local(), &path))
             .await
             .map_err(failed)?;
-        pool.forget_cell(cell);
     }
+    pool.forget_cell(cell);
     Ok(())
 }
 
@@ -938,8 +939,8 @@ impl Install {
                 })
                 .await
                 .map_err(failed)?;
+                validate(d, &self.stage, m.cell, target_token, ephemeral).await?;
             }
-            validate(d, &self.stage, m.cell, target_token, ephemeral).await?;
             aio::rename(&self.stage, &self.path).await.map_err(failed)?;
         }
         validate(d, &self.path, m.cell, target_token, ephemeral).await?;
@@ -947,6 +948,51 @@ impl Install {
         pool(d)?.register_cell(m.cell, self.path.clone());
         Ok(())
     }
+}
+
+/// Finishes a post-commit ephemeral handover install whose rename/sync previously hit a transient
+/// disk fault (so a subsequent open or migration on the target does not wait for the idle reaper).
+pub(crate) async fn finish_pending_install(d: &Arc<Daemon>, cell: CellId) -> Result<(), Errno> {
+    if d.migrations.pending_install(cell).is_none() {
+        return Ok(());
+    }
+    let Some(pool) = d.disk_pool() else {
+        return Ok(());
+    };
+    let _taking = target::taking(d, cell).await;
+    // Re-check under `taking`: a retried `receive_ephemeral_handover` or `reap` may have finished.
+    let Some((disk, stage_path)) = d.migrations.pending_install(cell) else {
+        return Ok(());
+    };
+    let final_path = DiskPool::cell_path(&disk, cell);
+    let _hold = match cells::hold_cell_alone(d, &final_path).await {
+        Ok(hold) => hold,
+        Err(Errno::EBUSY)
+            if !aio::exists(&stage_path).await.map_err(|_| Errno::EIO)?
+                && aio::exists(&final_path).await.map_err(|_| Errno::EIO)? =>
+        {
+            pool.register_cell(cell, final_path);
+            d.migrations.clear_pending_install(cell);
+            return Ok(());
+        }
+        Err(err) => return Err(err),
+    };
+    if aio::exists(&stage_path).await.map_err(|_| Errno::EIO)? {
+        recover_boot_staging(d, pool, &disk, cell.tenant, &stage_path).await.map_err(|err| {
+            log::warn!(
+                "cladefsd: completing pending ephemeral handover install {}: {err:#}",
+                stage_path.display()
+            );
+            Errno::EIO
+        })?;
+    } else if aio::exists(&final_path).await.map_err(|_| Errno::EIO)? {
+        if let Some(parent) = final_path.parent() {
+            aio::sync_dir(parent).await.map_err(|_| Errno::EIO)?;
+        }
+        pool.register_cell(cell, final_path);
+    }
+    d.migrations.clear_pending_install(cell);
+    Ok(())
 }
 
 pub(crate) async fn receive(
@@ -988,37 +1034,36 @@ async fn accept(
 ) -> Result<Counts, Status> {
     let mut counts = Counts::default();
     let b = daemon_bucket_on(d).map_err(errno)?;
-    let mut guards = Vec::new();
-    let mut installs = Vec::new();
-    for m in &p.cells {
-        let taking = target::taking(d, m.cell).await;
-        let reservation = pool(d)?.reserve_cell(m.cell).map_err(errno)?;
-        let install = Install::locate(d, *m, &p).await?;
-        let hold = cells::hold_cell_alone(d, &install.path).await.map_err(errno)?;
-        guards.push((taking, reservation, hold));
-        installs.push(install);
-    }
     // Fast single-CAS path for a single ephemeral/promoting cell: stage & fsync, verify digest,
     // then ONE bucket CAS (`resolve_single(Decision::Accept)`) moving `ephemeral_owner` /
     // `promoting` to `Some(target_inc)` and clearing `transfer = None`, followed by rename.
     if p.cells.len() == 1
         && let Mode::Ephemeral { source_inc, target_inc } = p.cells[0].mode
     {
-        let i = &installs[0];
-        let m = i.placement;
+        let m = p.cells[0];
+        let _taking = target::taking(d, m.cell).await;
+        let _reservation = pool(d)?.reserve_cell(m.cell).map_err(errno)?;
+        let i = Install::locate(d, m, &p).await?;
         let h = held(&b, m.cell).await?;
         if h.head.transfer.is_none() {
             if settled(&b, m).await? != target_inc {
                 return Err(stale());
             }
-            if aio::exists(&i.stage).await.map_err(failed)? {
-                i.install(d).await?;
-            } else {
-                validate(d, &i.path, m.cell, None, true).await?;
+            match cells::hold_cell_alone(d, &i.path).await {
+                Ok(_hold) => i.install(d).await?,
+                Err(Errno::EBUSY)
+                    if !aio::exists(&i.stage).await.map_err(failed)?
+                        && aio::exists(&i.path).await.map_err(failed)? =>
+                {
+                    pool(d)?.register_cell(m.cell, i.path.clone());
+                }
+                Err(err) => return Err(errno(err)),
             }
+            d.migrations.clear_pending_install(m.cell);
             d.migrations.note_installed(m.cell, migration_id);
             return Ok(counts);
         }
+        let _hold = cells::hold_cell_alone(d, &i.path).await.map_err(errno)?;
         let t = bound(&h, p.group)?;
         if t.decision() == Some(Decision::Abort) || t.target() != (target_inc, 0, None) {
             return Err(stale());
@@ -1047,9 +1092,21 @@ async fn accept(
         if *d.migrations.fault.lock().unwrap() == Some(super::TargetFault::AfterAccept) {
             return Err(Status::unavailable("interrupted after acceptance"));
         }
+        d.migrations.note_pending_install(m.cell, i.disk.clone(), i.stage.clone());
         i.install(d).await?;
+        d.migrations.clear_pending_install(m.cell);
         d.migrations.note_installed(m.cell, migration_id);
         return Ok(counts);
+    }
+    let mut guards = Vec::new();
+    let mut installs = Vec::new();
+    for m in &p.cells {
+        let taking = target::taking(d, m.cell).await;
+        let reservation = pool(d)?.reserve_cell(m.cell).map_err(errno)?;
+        let install = Install::locate(d, *m, &p).await?;
+        let hold = cells::hold_cell_alone(d, &install.path).await.map_err(errno)?;
+        guards.push((taking, reservation, hold));
+        installs.push(install);
     }
     let anchor = held(&b, p.first).await?;
     let decision = if anchor.head.transfer.is_none() {

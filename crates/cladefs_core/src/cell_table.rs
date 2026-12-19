@@ -537,9 +537,12 @@ impl<C: ?Sized, S, P> CellTable<C, S, P> {
     /// The cells open, writers' and others', by their keys.
     pub fn instances(&self) -> Vec<(PathBuf, Arc<S>)> {
         let inner = self.inner.lock().unwrap();
-        (inner.entries.iter())
+        let mut out: Vec<_> = (inner.entries.iter())
             .filter_map(|(key, entry)| Some((key.clone(), entry.instance()?.upgrade()?)))
-            .collect()
+            .collect();
+        // Deterministic order across runs regardless of `HashMap`'s random hasher (madsim).
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
     }
 
     /// cladefs: the cells connections write, open, by their keys, their connections not gone: what
@@ -547,21 +550,29 @@ impl<C: ?Sized, S, P> CellTable<C, S, P> {
     #[cfg(madsim)]
     pub fn written(&self) -> Vec<(PathBuf, Arc<S>)> {
         let inner = self.inner.lock().unwrap();
-        (inner.entries.iter())
+        let mut out: Vec<_> = (inner.entries.iter())
             .filter_map(|(key, entry)| match entry {
                 Entry::Writer { connection, cell, .. } if connection.strong_count() > 0 => {
                     Some((key.clone(), cell.upgrade()?))
                 }
                 _ => None,
             })
-            .collect()
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
     }
 
     /// cladefs: the keys of the cells a kept cell is kept open of (TASK-141.4).
     pub fn kept_keys(&self) -> Vec<PathBuf> {
         let mut inner = self.inner.lock().unwrap();
-        let kept = inner.entries.iter_mut().filter_map(|(key, entry)| entry.kept().map(|_| key));
-        kept.cloned().collect()
+        let mut kept: Vec<_> = inner
+            .entries
+            .iter_mut()
+            .filter_map(|(key, entry)| entry.kept().map(|_| key.clone()))
+            .collect();
+        // Deterministic order for `close_all_kept` during drain (`MADSIM_TEST_CHECK_DETERMINISM`).
+        kept.sort();
+        kept
     }
 
     /// How many cells connections write.

@@ -17,7 +17,7 @@
 use crate::cell_table::Wanted;
 use bucket_cell::layout::CellId;
 use event_listener::Event;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 #[cfg(feature = "shuttle")]
@@ -28,7 +28,7 @@ use std::sync::Mutex;
 #[derive(Default)]
 struct State {
     draining: bool,
-    active: HashMap<CellId, Arc<ActiveAttempt>>,
+    active: BTreeMap<CellId, Arc<ActiveAttempt>>,
 }
 
 struct ActiveAttempt {

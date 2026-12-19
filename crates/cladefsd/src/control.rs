@@ -1274,6 +1274,9 @@ impl Control {
         cell: u64,
     ) -> Result<(cladefs_core::CellId, PathBuf), Status> {
         let id = cell_id(tenant, cell)?;
+        crate::migration::handover::finish_pending_install(&self.daemon, id)
+            .await
+            .map_err(status)?;
         let path = cells::managed_cell_dir(self.disk_pool()?, id).await.map_err(status)?;
         Ok((id, path))
     }
@@ -1297,6 +1300,10 @@ impl Control {
         tenant: u64,
         cell: u64,
     ) -> Result<(cladefs_core::CellId, PathBuf), Status> {
+        let id = cell_id(tenant, cell)?;
+        if let Some(path) = crate::migration::outgoing_path(&self.daemon, id) {
+            return Ok((id, path));
+        }
         self.resolve_cell(tenant, cell).await
     }
 }

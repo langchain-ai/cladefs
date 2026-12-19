@@ -3322,7 +3322,11 @@ async fn hand_overs_to_wedged_targets_end_within_their_bound() {
     let (answered, took) = timed.await.unwrap();
     target_fault(&target, None);
     assert_eq!(answered, Err(Some(Errno::ENOTCONN)));
-    assert!(took >= PIECE_BOUND && took < PIECE_BOUND + Duration::from_secs(5), "{took:?}");
+    // Storage v11 writes the pending Transfer to `<child>head` before calling the target, so
+    // `buggify::hold(ZOMBIE_HOLD)` can delay that conditional write by up to `ZOMBIE_HOLD` (8 s)
+    // on top of the 30 s `PIECE_BOUND` timeout on the wedged target RPC.
+    let bound = PIECE_BOUND + bucket_cell::object_bucket::ZOMBIE_HOLD + Duration::from_secs(5);
+    assert!(took >= PIECE_BOUND && took < bound, "{took:?} (bound {bound:?})");
     // Given up still: it opens not.
     let opened =
         node(0).spawn(async move { guest().await.open_cell(child_id).await }).await.unwrap();

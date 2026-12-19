@@ -286,6 +286,7 @@ impl Connection {
             if cell.id == 0 {
                 return Err(Errno::EINVAL);
             }
+            crate::migration::handover::finish_pending_install(self.daemon(), cell).await?;
             let kind = match cells::managed_cell_dir(pool, cell).await {
                 Ok(dir) => Box::pin(cells::snapshot_kind(self.daemon(), &dir, cell)).await?,
                 Err(Errno::ENOENT) if disk_read => Some(bucket_cell::cell::Kind::Disk),
@@ -359,6 +360,7 @@ impl Connection {
                 .await?;
             }
             if req_cell.id != 0 {
+                crate::migration::handover::finish_pending_install(self.daemon(), req_cell).await?;
                 (
                     cells::managed_cell_dir(pool, req_cell).await?,
                     how,
