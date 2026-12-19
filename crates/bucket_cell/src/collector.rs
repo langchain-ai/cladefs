@@ -1768,9 +1768,7 @@ fn terminal(head: &Head) -> bool {
 /// until `child`'s own pass cleans it up (a delimiter prefix whose listing comes back empty after a
 /// concurrent deletion is ignored rather than blocking retirement forever, and any [`Role::Former`]
 /// key is refused with [`Error::Format`]). None: `child` is dead, and its reference in a mirror's
-/// copy is retired here even if its own pass already ran and this copy's marks were deleted before
-/// a late write of the reference landed.
-#[cfg(feature = "full")]
+/// copy (or in [`needing`]) has no descendants depending on it.
 #[deny(clippy::wildcard_enum_match_arm)]
 async fn has_references(bucket: &impl Bucket, child: CellId) -> Result<bool, Error> {
     let prefix = layout::references(child);
@@ -2123,13 +2121,27 @@ async fn needing(
         match layout::kind(&meta.key).role() {
             Role::Former { cell, format } => return Err(Error::Format { cell, format }),
             Role::Keeper(Keeper::Fork { child, .. }) => {
+                // A single-bucket collector (e.g. keyless Worker) cannot read a foreign bucket's
+                // child head or references; fail safe rather than treating a missing local head as
+                // dead.
+                if Collector::is_foreign_in_single_bucket(bucket, child).await? {
+                    return Ok(Some(format!("foreign child {child}")));
+                }
                 let Some(record) = crate::head::get(bucket, child).await? else { continue };
                 let lives = matches!(
                     record.made,
                     Made::Clone(from) if (from.parent, from.at) == (parent, at)
                 );
-                if lives && !record.deleted() {
-                    return Ok(Some(child.to_string()));
+                if lives {
+                    if !record.deleted() {
+                        return Ok(Some(child.to_string()));
+                    }
+                    // A deleted intermediate clone still holds its own standing references (for
+                    // grandchildren, ephemeral forks, reader pins, or mirrors) until its own pass
+                    // retires this reference (`references_held`, matching `collect_copy`).
+                    if rules().references_held && has_references(bucket, child).await? {
+                        return Ok(Some(format!("{child} (deleted with standing references)")));
+                    }
                 }
             }
             Role::Keeper(Keeper::ReaderPin { .. }) => {
