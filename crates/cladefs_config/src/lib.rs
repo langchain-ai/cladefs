@@ -229,7 +229,7 @@ pub struct DaemonConfig {
 }
 
 /// `[bucket]` section: home bucket URL and uploader tuning.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BucketConfig {
     /// Home bucket URL (`s3://...`, `gs://...`, `az://...`, `file:///...`, `memory:///...`).
@@ -260,9 +260,25 @@ pub struct BucketConfig {
     pub ratchet: RatchetPolicy,
     /// Delete each cell writer's own dead `CellData` objects (segments, own extents, checkpoints,
     /// and superseded per-epoch states) inline during checkpoint rounds and clear predecessor
-    /// leftovers after a take (board 18874). Default `false`.
-    #[serde(default)]
+    /// leftovers after a take (board 18874). Default `true`; set `false` to leave all dead-data
+    /// deletion to the collector's sweep.
+    #[serde(default = "default_true")]
     pub inline_cleanup: bool,
+}
+
+impl Default for BucketConfig {
+    fn default() -> Self {
+        Self {
+            url: None,
+            upload_memory: None,
+            upload_interval_secs: None,
+            zstd_level: None,
+            threads: None,
+            defer_warm: false,
+            ratchet: RatchetPolicy::default(),
+            inline_cleanup: true,
+        }
+    }
 }
 
 /// `[bucket].ratchet`: who advances the buckets' storage-version ratchet (board 17383).
@@ -1351,5 +1367,24 @@ mod tests {
         }
         let cas_err = Config::from_toml_str("[cas]\nenabled = true\n").unwrap_err();
         assert!(cas_err.contains("unknown field `cas`"), "{cas_err}");
+    }
+
+    #[test]
+    fn bucket_inline_cleanup_defaults_true_and_can_be_disabled() {
+        assert!(Config::default().bucket.inline_cleanup);
+        assert!(BucketConfig::default().inline_cleanup);
+
+        let omitted = Config::from_toml_str("[bucket]\nurl = \"memory:///test\"\n").unwrap();
+        assert!(omitted.bucket.inline_cleanup);
+
+        let disabled =
+            Config::from_toml_str("[bucket]\nurl = \"memory:///test\"\ninline_cleanup = false\n")
+                .unwrap();
+        assert!(!disabled.bucket.inline_cleanup);
+
+        let enabled =
+            Config::from_toml_str("[bucket]\nurl = \"memory:///test\"\ninline_cleanup = true\n")
+                .unwrap();
+        assert!(enabled.bucket.inline_cleanup);
     }
 }

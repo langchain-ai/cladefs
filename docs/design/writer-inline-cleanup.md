@@ -1,8 +1,9 @@
 # Writers delete their own cell's dead data; the collector becomes a backstop
 
-Board 18874. Proposed, not built. The user's direction (2026-12-17): a sweep
-over every cell should not be the only way garbage goes, and a cell that never
-has children should never need an asynchronous pass.
+Board 18874. Implemented and enabled by default (`[bucket].inline_cleanup = true`,
+board 18895). The user's direction (2026-12-17): a sweep over every cell should
+not be the only way garbage goes, and a cell that never has children should
+never need an asynchronous pass.
 
 A VM's disk cell runs for a week and is never forked. Today a pass lists it
 every 6 hours, 28 times, and each time finds what its writer already knew: the
@@ -104,10 +105,20 @@ The audit (board 18880) read the rest, and each does the same:
 - a mirror pin: it lives in the mirror's bucket, and the hold or reference it
   leads to in the cell's own bucket is checked as above.
 
-One holder does not: a version opened through `OpenCell::create_at_version`,
-which `cladefs_fskit` uses, writes no keeper at all, so a pass deletes under
-it today and the writer would sooner (board 18895). Cleanup stays off by
-default until that is fixed.
+The audit originally found two unheld version paths — `OpenCell::create_at_version`
+(used by standalone / `cladefs_fskit` readers) and `OpenCell::fork_local`
+(`Uploader::version_source()` passing `protection: None`). Both are now fixed
+(board 18895): `Shared::version` writes a `ReaderPin` before verifying the
+trusted head via `states::trusted_waiting`, keeps it refreshed with
+`bucket_cell::reader_pin::PinKeeper` for the lifetime of the open (halting reads
+with `ESTALE` on expiry/loss and releasing on clean close), and `VersionSource`
+/ `LocalFork` require a non-optional hold (`VersionHold` / `LocalForkHold`) so
+an unheld version open cannot be constructed. With every holder following the
+keeper-before-head-check order, `[bucket].inline_cleanup` defaults to `true`.
+When a cell's dead candidates exceed `states::MAX_CLEANUP_CANDIDATES` (65,536),
+the writer deletes the tracked set in `DELETE_BATCH` chunks without stalling,
+frees tracking slots for subsequent writes, and leaves any overflow to the
+collector's backstop sweep (which keeps its 6-hour cadence).
 
 Three more facts carry the rest:
 

@@ -2063,7 +2063,7 @@ pub async fn fork_ephemeral_on(
     fork_ephemeral_from(
         host_ctx,
         ChildBase::local(local)?,
-        &uploader.version_source(),
+        &uploader.version_source()?,
         path,
         child,
         prepare,

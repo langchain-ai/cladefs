@@ -44,6 +44,11 @@ upload_memory = "512MiB"
 # (ratchet the home bucket and its registry's buckets to this build's latest at every boot; hosts
 # on older builds then refuse them, so rollback must stay on a build that reads the new version).
 # ratchet = "manual"
+# Delete each cell writer's own dead data objects (segments, own extents, checkpoints, superseded
+# states) inline during checkpoint rounds and clear predecessor leftovers after a take (default
+# true; collector sweeps still run every 6 hours as a backstop). Set false to defer all deletion
+# to the collector.
+# inline_cleanup = true
 
 # Optional per-bucket overrides (non-secret routing/options; secrets stay in CLADEFSD_BUCKET_<N>_*):
 # [buckets.2]

@@ -470,8 +470,9 @@ impl Made {
         Self { dir, version, capacity }
     }
 
-    /// A copy of the version, made at `name` on the host measured, kept in `bucket`, and opened:
-    /// as the daemon's `CreateCell` with a version, then the open cell's opening, make it.
+    /// A copy of the version, made at `name` on the host measured, kept in `bucket`, and opened
+    /// via `OpenCell::create_at_version` (requires `storage >= STORAGE_READER_PINS` to hold an
+    /// expiring `ReaderPin` keeper, board 18895).
     async fn copied(&self, bucket: &Arc<RoutedBucket>, name: &str) -> OpenCell {
         let ((cell, version), capacity) = (self.version, self.capacity);
         let url = super::tests::url_of(bucket);
@@ -482,6 +483,25 @@ impl Made {
         })
         .unwrap();
         opening().take(self.at(name), capacity, cell, None).await.unwrap()
+    }
+
+    /// A [`crate::read_only::VersionReader`] for the version on `bucket`: what the daemon uses on
+    /// every storage ratchet (including storage 5 and 6, before `STORAGE_READER_PINS`).
+    async fn reader(&self, bucket: &Arc<RoutedBucket>) -> crate::read_only::VersionReader {
+        let (cell, version) = self.version;
+        let read = bucket_cell::states::read_trusted(&**bucket, cell).await.unwrap();
+        let head = read.head().unwrap().expect("version cell head missing");
+        crate::read_only::VersionReader::recover(
+            Arc::clone(crate::Host::process()),
+            Arc::clone(bucket),
+            cell,
+            version,
+            head,
+            None,
+            Arc::new(()),
+        )
+        .await
+        .unwrap()
     }
 
     /// The path of the open cell `name` on the host measured.
@@ -752,8 +772,8 @@ async fn restore_costs(storage: u32) -> Vec<(&'static str, (u64, usize))> {
     host(&bucket).await;
     let at = |name: &str| made.at(name);
     run.late(true);
-    let taken = run.phase("cold copy-open", async || made.copied(&bucket, "copy").await).await;
-    run.phase("cold fork", async || taken.fork(at("cold"), DEFAULT_TENANT).await.unwrap()).await;
+    let taken = run.phase("cold copy-open", async || made.reader(&bucket).await).await;
+    run.phase("cold fork", async || taken.fork(&at("cold"), DEFAULT_TENANT).await.unwrap()).await;
     let cold = run
         .phase("cold fork-open", async || {
             let cold = open(&at("cold")).await;
@@ -761,7 +781,7 @@ async fn restore_costs(storage: u32) -> Vec<(&'static str, (u64, usize))> {
             cold
         })
         .await;
-    run.phase("warm fork", async || taken.fork(at("vm"), DEFAULT_TENANT).await.unwrap()).await;
+    run.phase("warm fork", async || taken.fork(&at("vm"), DEFAULT_TENANT).await.unwrap()).await;
     let vm = run.phase("warm fork-open", async || open(&at("vm")).await).await;
     let costs: Vec<_> =
         (run.phases.iter()).map(|(phase, asked, _)| (*phase, asked.cost())).collect();
@@ -786,8 +806,8 @@ async fn delete_and_snapshot_ask_the_bucket_what_the_protocol_needs() {
         host(&bucket).await;
         let at = |name: &str| made.at(name);
         run.late(true);
-        let taken = made.copied(&bucket, "copy").await;
-        taken.fork(at("vm"), DEFAULT_TENANT).await.unwrap();
+        let taken = made.reader(&bucket).await;
+        taken.fork(&at("vm"), DEFAULT_TENANT).await.unwrap();
         let vm = opened_read(&at("vm")).await;
         write_and_commit(&vm).await;
         let (snap_id, snap_asked, snap_events) =
@@ -824,7 +844,7 @@ async fn delete_and_snapshot_ask_the_bucket_what_the_protocol_needs() {
         );
 
         // Also check deleting an unwritten closed fork.
-        taken.fork(at("unwritten"), DEFAULT_TENANT).await.unwrap();
+        taken.fork(&at("unwritten"), DEFAULT_TENANT).await.unwrap();
         let unwritten = opened_read(&at("unwritten")).await;
         unwritten.close().await;
         let (_, del_unw_asked, del_unw_events) = run
@@ -849,7 +869,7 @@ async fn delete_and_snapshot_ask_the_bucket_what_the_protocol_needs() {
             del_unw_asked.cost(),
             said(&del_unw_events)
         );
-        taken.close().await;
+        drop(taken);
         (del_asked.down, del_unw_asked.down)
     };
 

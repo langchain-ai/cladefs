@@ -45,7 +45,7 @@ pub(crate) type Raiser = Arc<dyn Fn(head::Held, Arc<AtomicU64>, bool) + Send + S
 
 /// The maker and all openings share one reference. Success releases it
 /// for everyone. After a failure the last opening releases it.
-pub(crate) type ParentHold = Arc<Mutex<Option<Arc<dyn Send + Sync>>>>;
+pub(crate) type ParentHold = Arc<Mutex<Option<crate::upload::VersionHold>>>;
 
 /// A cell made on this host whose head is being made in the background ([`crate::upload::First`]):
 /// what any opening of it here opens on, with no request, and the making its uploading waits for.

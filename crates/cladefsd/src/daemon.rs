@@ -627,9 +627,9 @@ impl Daemon {
     }
 
     /// Whether writers delete their own cell's dead data inline (`[bucket].inline_cleanup`,
-    /// board 18874). Defaults to `false` in production and `true` in unit tests.
+    /// board 18874). Defaults to `true`.
     pub(super) fn inline_cleanup(&self) -> bool {
-        self.inline_cleanup.get().copied().unwrap_or(cfg!(test))
+        self.inline_cleanup.get().copied().unwrap_or(true)
     }
 
     /// Configured `SIGTERM` drain mode (`[daemon].drain_mode`, defaulting to `Bucket`; board

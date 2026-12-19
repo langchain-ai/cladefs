@@ -398,12 +398,10 @@ async fn boot_daemon(
     let (shared, env_vars) = match home {
         Home::Shared(bucket) => {
             cfg.bucket.url = Some("memory:///cells".to_owned());
-            cfg.bucket.inline_cleanup = true;
             (Some(bucket), vec![("CLADEFS_MASTER_KEY", master_key())])
         }
         Home::At { url, kms_url, allow_local, peer_address, peers, part_cache } => {
             cfg.bucket.url = Some(url);
-            cfg.bucket.inline_cleanup = true;
             cfg.kms.url = kms_url;
             cfg.kms.allow_local = Some(allow_local);
             if let Some(address) = peer_address {

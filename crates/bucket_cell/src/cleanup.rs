@@ -710,6 +710,111 @@ mod tests {
         assert!(reopened.tracked_cleanup_keys() <= cap);
     }
 
+    /// Board 18895: when a cell accumulates more dead candidates than `MAX_CLEANUP_CANDIDATES`
+    /// (65,536), inline cleanup must not stall writes or checkpoint rounds: it deletes the tracked
+    /// set in `DELETE_BATCH` chunks, frees tracking slots for new writes, and leaves the overflow
+    /// safely to the collector's backstop sweep.
+    #[tokio::test]
+    async fn cleanup_cap_overflow_deletes_tracked_without_stalling_and_collector_reclaims_rest() {
+        use crate::testing::{Direct, SimBucket};
+        let bucket = Arc::new(Direct(SimBucket::new()));
+        crate::lifecycle::create(&*bucket, CELL, 1).await.unwrap();
+        let w1 = Writer::open(bucket.clone(), CELL, 1, 1).await.unwrap();
+        let e1 = extent_device::ExtentId::new(CELL.id, 1);
+        let e2 = extent_device::ExtentId::new(CELL.id, 2);
+        let e3 = extent_device::ExtentId::new(CELL.id, 3);
+        let b1 = vec![0x11; 4096];
+        let b2 = vec![0x22; 4096];
+        let b3 = vec![0x33; 4096];
+        write_commit(&w1, vec![(e1, b1)], vec![]).await;
+        w1.checkpoint().await.unwrap();
+        let paths = w1.paths();
+        drop(w1);
+
+        let cap = crate::states::MAX_CLEANUP_CANDIDATES;
+        let overflow_count = 32usize;
+        let keys_all: Vec<String> =
+            (0..cap + overflow_count).map(|n| paths.segment(CELL, n as u64, 0)).collect();
+        // Seed real dead epoch-0 segment objects at both ends of the sorted key set: the first 32
+        // fall inside the tracked cap, and the last 32 overflow past `MAX_CLEANUP_CANDIDATES`.
+        let tracked_sample: Vec<String> = keys_all[..overflow_count].to_vec();
+        let untracked_overflow: Vec<String> = keys_all[cap..].to_vec();
+        for key in tracked_sample.iter().chain(untracked_overflow.iter()) {
+            bucket::create(&*bucket, key, vec![0u8; 16]).await.unwrap();
+        }
+
+        let kms = crate::keys::testing::host_kms();
+        let read = crate::head::read(&*bucket, CELL).await.unwrap();
+        let taking = crate::head::Taking { holder: 2, token: 2, ..crate::head::Taking::default() };
+        let (mut held, keys) =
+            crate::keys::taking(&*bucket, &kms, CELL, read, taking).await.unwrap();
+        let ring = crate::keys::ring(&*bucket, &keys, CELL, &held.head, true).await.unwrap();
+        held.take_leftovers = keys_all.into_iter().collect();
+
+        let writer = Writer::holding_with_cleanup(
+            bucket.clone(),
+            CELL,
+            held,
+            None,
+            ring,
+            crate::writer::Open::Eager,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(writer.tracked_cleanup_keys(), cap);
+
+        // Writes and checkpoints must proceed without stalling even while the candidate set is full.
+        write_commit(&writer, vec![(e2, b2.clone())], vec![e1]).await;
+        writer.checkpoint().await.unwrap();
+        assert!(writer.counted());
+
+        // Inline cleanup deletes the tracked `cap` candidates in batches and frees tracking slots.
+        let result = run_cleanup(&*bucket, &writer).await.unwrap();
+        assert_eq!(result.failed_batches, 0);
+        assert!(result.deleted >= cap, "expected at least {cap} deleted, got {}", result.deleted);
+        assert!(
+            writer.tracked_cleanup_keys() < cap,
+            "tracking slots must free after batch deletion: {}",
+            writer.tracked_cleanup_keys()
+        );
+        for key in &tracked_sample {
+            assert!(bucket.head(key).await.is_err(), "tracked dead object {key} must be deleted");
+        }
+        for key in &untracked_overflow {
+            assert!(
+                bucket.head(key).await.is_ok(),
+                "overflow object {key} past cap should remain for the collector backstop"
+            );
+        }
+
+        // Subsequent writes are tracked normally once slots free up.
+        let tracked_before_new = writer.tracked_cleanup_keys();
+        write_commit(&writer, vec![(e3, b3.clone())], vec![]).await;
+        writer.checkpoint().await.unwrap();
+        assert!(
+            writer.tracked_cleanup_keys() > tracked_before_new,
+            "writer must resume tracking new uploads once cap slots free"
+        );
+
+        // Collector backstop sweep reclaims every overflow object while keeping live data intact.
+        let mut gc = crate::collector::Collector::new();
+        let _ = gc.collect(&*bucket, 1).await.unwrap();
+        for key in &untracked_overflow {
+            assert!(
+                bucket.head(key).await.is_err(),
+                "collector backstop must reclaim overflow dead object {key}"
+            );
+        }
+        let head = crate::head::get(&*bucket, CELL).await.unwrap().unwrap();
+        let recovered = crate::recover(&*bucket, CELL, head.origin()).await.unwrap();
+        assert_eq!(recovered.state.extents.len(), 2);
+        let loc2 = recovered.state.extents.get(&e2).unwrap();
+        let loc3 = recovered.state.extents.get(&e3).unwrap();
+        assert_eq!(crate::testing::read(&bucket, e2, loc2).await.unwrap(), b2);
+        assert_eq!(crate::testing::read(&bucket, e3, loc3).await.unwrap(), b3);
+    }
+
     #[tokio::test]
     async fn stale_reader_pin_and_unrecognized_ref_keep_origin() {
         use crate::testing::{Direct, SimBucket};

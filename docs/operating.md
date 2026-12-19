@@ -1465,6 +1465,13 @@ emit a single JSON object; otherwise `name value` lines.
 
 ## Explaining collection
 
+Live cell writers delete their own dead data objects (segments, own extents, checkpoints, and
+superseded per-epoch states) inline during checkpoint rounds and clear predecessor leftovers after
+a take by default (`[bucket].inline_cleanup = true`; set `inline_cleanup = false` under `[bucket]`
+to defer all deletion to the collector). `cladefs-gc` sweeps continue on their 6-hour cadence as a
+backstop for deleted cells, unmounted bases, expired reader pins, retired references, and any
+dead candidates exceeding a writer's in-memory tracking cap.
+
 Run against the cell's home bucket with bucket operator read credentials. Cell IDs use
 Crockford base 32. Copy the hexadecimal ID of an uploaded version from `cladefsctl versions`.
 
