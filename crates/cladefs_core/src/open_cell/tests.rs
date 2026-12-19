@@ -391,3 +391,120 @@ async fn create_at_version_holds_keeper_against_drop_and_gc() {
     version.close().await;
     base.close().await;
 }
+
+/// Board 19043: when one fork of a shared version frees an inherited extent (and commits+uploads
+/// the free so it no longer holds it in `extents` or `kept`), a speculative `read_ahead` on the
+/// live `CachedExtent` (matching `evidence::ahead` inserting past its recheck) snaps `holders`
+/// before a sibling fork registers and faults on the same `Filling` slot. The sibling's demand
+/// fault must retry and succeed instead of inheriting `ENOENT`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fork_freeing_inherited_extent_during_read_ahead_does_not_fail_sibling() {
+    use bucket_cell::evidence::UNIT;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Condvar, Mutex};
+
+    struct ClearFailpoint(&'static str);
+    impl Drop for ClearFailpoint {
+        fn drop(&mut self) {
+            fail::remove(self.0);
+        }
+    }
+
+    let (base, dir) = cell(64 << 20).await;
+    let extent = id(&base, 1);
+    let data = incompressible(9, UNIT as usize);
+    write(&base, extent, 0, &data).await.unwrap();
+    base.commit(None).await.unwrap();
+    let at = dir.path().join("version");
+    base.uploaded_version_at(&at).await.unwrap();
+    drop(base);
+
+    let version =
+        Opening::here(crate::ArenaChoice::PublicOnly).unwrap().for_host().open(&at).await.unwrap();
+    let fork_a_path = dir.path().join("fork_a");
+    let fork_b_path = dir.path().join("fork_b");
+    version.fork_to(&fork_a_path, host_cell::named(5)).await.unwrap();
+    version.fork_to(&fork_b_path, host_cell::named(5)).await.unwrap();
+    version.close().await;
+
+    let tenant = ArenaChoice::Tenant(Arena::new().unwrap());
+    let fork_a = Opening::here(tenant.clone()).unwrap().open(&fork_a_path).await.unwrap();
+    let fork_b = Opening::here(tenant).unwrap().open(&fork_b_path).await.unwrap();
+
+    // Free + commit + upload + trim on `fork_a` FIRST so `fork_a` no longer holds `extent`
+    // locally or in `kept`, then insert a live `CachedExtent` with `fork_a` as sole holder
+    // (as `evidence::ahead` racing `free()` does).
+    fork_a.free(extent).unwrap();
+    fork_a.commit(None).await.unwrap();
+    let committed = fork_a.make_local().await.unwrap();
+    fork_a.uploaded(committed).await.unwrap();
+    fork_a.commit(None).await.unwrap();
+    let cached_a =
+        fork_a.arenas.cached(&fork_a.local, fork_a.fetcher.clone(), extent, UNIT).await.unwrap();
+
+    // Pause `fork_a`'s first `StoredExtent::fill` right after it snapshots `holders.open()` =
+    // `[fork_a]`, so `fork_b` deterministically registers and waits on the same `Filling` slot.
+    let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+    let fired = Arc::new(AtomicBool::new(false));
+    let gate_cb = gate.clone();
+    let fired_cb = fired.clone();
+    let _clear = ClearFailpoint("cache::stored_extent_after_holders");
+    fail::cfg_callback("cache::stored_extent_after_holders", move || {
+        if !fired_cb.swap(true, Ordering::AcqRel) {
+            let (lock, cv) = &*gate_cb;
+            let mut state = lock.lock().unwrap();
+            state.0 = true;
+            cv.notify_all();
+            while !state.1 {
+                state = cv.wait(state).unwrap();
+            }
+        }
+    })
+    .unwrap();
+
+    let ra = tokio::spawn({
+        let cached_a = cached_a.clone();
+        async move { cached_a.read_ahead(0, UNIT).await }
+    });
+    tokio::task::spawn_blocking({
+        let gate = gate.clone();
+        move || {
+            let (lock, cv) = &*gate;
+            let mut state = lock.lock().unwrap();
+            while !state.0 {
+                state = cv.wait(state).unwrap();
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    // Sibling `fork_b` joins the exact same live `CachedExtent` and starts a demand fault that
+    // deterministically registers on `PartSlot::Filling` before `fork_a`'s fill resumes.
+    let cached_b =
+        fork_b.arenas.cached(&fork_b.local, fork_b.fetcher.clone(), extent, UNIT).await.unwrap();
+    assert!(Arc::ptr_eq(&cached_a, &cached_b), "fork_b must join fork_a's live CachedExtent");
+    let mut fault = Box::pin(cached_b.clone().bring_in_exact(0));
+    assert!(
+        futures::poll!(fault.as_mut()).is_pending(),
+        "fork_b demand fault must wait on fork_a's in-flight Filling slot"
+    );
+
+    {
+        let (lock, cv) = &*gate;
+        let mut state = lock.lock().unwrap();
+        state.1 = true;
+        cv.notify_all();
+    }
+
+    assert_eq!(
+        fault.await,
+        Ok(true),
+        "fork_b demand fault waiting on freed fork_a's fill must retry and succeed"
+    );
+    assert!(ra.await.unwrap() <= 1);
+    assert_eq!(read(&fork_b, extent, 0, data.len()).await.unwrap(), data);
+
+    fork_a.close().await;
+    fork_b.close().await;
+}

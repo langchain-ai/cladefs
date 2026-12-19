@@ -428,6 +428,12 @@ async fn ahead(reading: &Reading, unit: Unit, how: Ahead) -> [u64; 2] {
     if let Ahead::Fetched = how {
         return [fetched, 0];
     }
+    // Recheck after `fetch_ahead().await`: the guest may have freed this inherited extent while
+    // parts were fetching, so avoid re-inserting a retired `CachedExtent` with a holder that no
+    // longer holds it (board 19043).
+    if !matches!(local.extent(unit.extent), Ok(Some((_, false)))) {
+        return [fetched, 0];
+    }
     let paged_in = match arenas.cached(local, fetcher.clone(), unit.extent, len).await {
         Ok(cached) => cached.read_ahead(offset, UNIT).await,
         Err(errno) => {
@@ -883,6 +889,9 @@ pub async fn prefetch_extents(
                 };
                 stats::add(Counter::Prefetches, fetched);
                 if !should_continue() || how == Ahead::Fetched {
+                    return [fetched, 0];
+                }
+                if !matches!(reading.local.extent(extent), Ok(Some((_, false)))) {
                     return [fetched, 0];
                 }
                 let paged_in = match reading

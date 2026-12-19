@@ -1028,6 +1028,19 @@ impl EvictionToken {
     }
 }
 
+/// Whether a pager [`CachedExtent::read_part`] fill serves a guest demand request or speculative
+/// read-ahead (board 19043).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FillKind {
+    /// Guest fault, explicit read, or `warm()`.
+    Demand,
+    /// Evidence/disk prefetch (`read_ahead`, `read_ahead_budgeted`) or intra-extent read-ahead
+    /// (`part != wanted`). A `NoExtent` miss means the initiating cell freed the extent after
+    /// prefetch began: log at `debug` and reset the slot to `Absent` so any waiting demand fault
+    /// retries cleanly instead of inheriting `ENOENT`.
+    Speculative,
+}
+
 /// Intra-extent read-ahead policy for [`CachedExtent::bring_in_inner`] (board 15703, board 15816).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReadAhead {
@@ -1598,7 +1611,10 @@ impl CachedExtent {
         // filling, which a fault would wait on for good.
         for &part in &parts {
             let span = self.page_in_span(part);
-            spawn_page_in(&self.cache, self.clone().read_part(part, span, None, false));
+            spawn_page_in(
+                &self.cache,
+                self.clone().read_part(part, span, None, false, FillKind::Speculative),
+            );
         }
         loop {
             let listener = {
@@ -1716,7 +1732,7 @@ impl CachedExtent {
             let this = self.clone();
             spawn_page_in(&self.cache, async move {
                 let _hold = hold;
-                this.read_part(part, span, None, false).await;
+                this.read_part(part, span, None, false, FillKind::Speculative).await;
             });
         }
         if wait_parts.is_empty() {
@@ -1790,7 +1806,10 @@ impl CachedExtent {
         };
         for &part in &to_fill {
             let span = self.page_in_span(part);
-            spawn_page_in(&self.cache, self.clone().read_part(part, span, None, false));
+            spawn_page_in(
+                &self.cache,
+                self.clone().read_part(part, span, None, false, FillKind::Demand),
+            );
         }
         loop {
             let mut retry_fill = Vec::new();
@@ -1824,7 +1843,10 @@ impl CachedExtent {
             };
             for part in retry_fill {
                 let span = self.page_in_span(part);
-                spawn_page_in(&self.cache, self.clone().read_part(part, span, None, false));
+                spawn_page_in(
+                    &self.cache,
+                    self.clone().read_part(part, span, None, false, FillKind::Demand),
+                );
             }
             listener.await;
         }
@@ -2254,8 +2276,25 @@ impl CachedExtent {
         span: trace::Span,
         landed: Option<Arc<Landed>>,
         local_only: bool,
+        kind: FillKind,
     ) {
-        let (read, source) = span.around(trace::sourced(self.fill(part, local_only))).await;
+        // Retry boundedly if a `NoExtent` miss raced with a sibling cell registering as a new
+        // holder of this extent (board 19043).
+        const MAX_HOLDER_CHANGE_RETRIES: usize = 4;
+        let mut retries = 0usize;
+        let (read, source, checked_gen) = loop {
+            let checked_gen = self.contents.holders_generation();
+            let (read, source) = span.around(trace::sourced(self.fill(part, local_only))).await;
+            if let Err(ref error) = read
+                && error.downcast_ref::<NoExtent>().is_some()
+                && self.contents.holders_generation() != checked_gen
+                && retries < MAX_HOLDER_CHANGE_RETRIES
+            {
+                retries += 1;
+                continue;
+            }
+            break (read, source, checked_gen);
+        };
         span.set(trace::SOURCE, source.map_or("local", trace::Source::name));
         if let Some(landed) = landed {
             landed.set(source).expect("a page-in lands once");
@@ -2339,11 +2378,28 @@ impl CachedExtent {
                     // (TASK-217).
                     let errno = read_errno(&error);
                     let at = self.part_pages(part).start * page_size();
-                    log::error!(
-                        "cladefs: reading {:?} at {at:#x}: {errno:?}: {error:#}",
-                        self.extent
-                    );
-                    *slot = PartSlot::Failed(errno);
+                    let is_no_extent = error.downcast_ref::<NoExtent>().is_some();
+                    let holder_joined =
+                        is_no_extent && self.contents.holders_generation() != checked_gen;
+                    if is_no_extent && (kind == FillKind::Speculative || holder_joined) {
+                        // A speculative read-ahead whose initiating fork freed the extent after
+                        // prefetch began, or a fill that raced a sibling holder registering in
+                        // `Holders`, must neither spam ERROR alerts nor poison waiting demand
+                        // faults with `ENOENT`: reset to `Absent` so any waiter retries cleanly
+                        // through its own holder (board 19043).
+                        log::debug!(
+                            "cladefs: speculative/raced page-in of {:?} at {at:#x} missed: \
+                             {errno:?}: {error:#}",
+                            self.extent
+                        );
+                        *slot = PartSlot::Absent;
+                    } else {
+                        log::error!(
+                            "cladefs: reading {:?} at {at:#x}: {errno:?}: {error:#}",
+                            self.extent
+                        );
+                        *slot = PartSlot::Failed(errno);
+                    }
                 }
             }
         }
@@ -2899,7 +2955,9 @@ impl CachedExtent {
                     let span = self.page_in_span(part);
                     let landed = (part == wanted).then(|| landing.insert(Arc::default()).clone());
                     let local_only = part != wanted && local_only_ahead;
-                    let read = self.clone().read_part(part, span, landed, local_only);
+                    let kind =
+                        if part == wanted { FillKind::Demand } else { FillKind::Speculative };
+                    let read = self.clone().read_part(part, span, landed, local_only, kind);
                     spawn_page_in(
                         &self.cache,
                         crate::request::within(crate::request::current(), read),
@@ -3327,5 +3385,307 @@ mod shuttle_tests {
             .run(evict_least_used_races_page_ins_maps_and_touches);
         Runner::new(PctScheduler::new(3, runs(100)), config())
             .run(evict_least_used_races_page_ins_maps_and_touches);
+    }
+
+    /// Mock [`Contents`] for Shuttle: fails with `NoExtent` until a sibling holder registers
+    /// (bumping `generation`), then serves `0x33` (board 19043). Uses `std::sync::atomic::AtomicU64`
+    /// (matching `Holders`, which is loaded under `std::sync::Mutex`) plus an explicit yield inside
+    /// `read()` so Shuttle explores preemptions around the `NoExtent` vs. registration race.
+    struct HolderJoinsContents {
+        extent: ExtentId,
+        generation: Arc<AtomicU64>,
+    }
+
+    impl Contents for HolderJoinsContents {
+        fn read<'a>(
+            &'a self,
+            _offset: u64,
+            buf: &'a mut [u8],
+        ) -> BoxFuture<'a, std::result::Result<(), anyhow::Error>> {
+            Box::pin(async move {
+                let g = self.generation.load(Ordering::Acquire);
+                thread::yield_now();
+                if g == 0 {
+                    return Err(anyhow::Error::new(NoExtent(self.extent)));
+                }
+                buf.fill(0x33);
+                Ok(())
+            })
+        }
+
+        fn holders_generation(&self) -> u64 {
+            self.generation.load(Ordering::Acquire)
+        }
+    }
+
+    /// Board 19043: under any interleaving of a speculative `read_ahead` (or demand fill from a
+    /// holder that freed the extent) against a sibling holder registering and calling
+    /// `bring_in_exact` or `warm`, the sibling must never observe `Errno::ENOENT`.
+    fn sibling_holder_never_gets_enoent_from_raced_fill() {
+        let part = extent_frame::PART;
+        let extent = ExtentId { cell: 19043, sequence: 99 };
+        let generation = Arc::new(AtomicU64::new(0));
+        let contents = HolderJoinsContents { extent, generation: generation.clone() };
+        let cached =
+            Arc::new(CachedExtent::new(ArenaId::DEFAULT, extent, Box::new(contents), part));
+
+        let ra_cached = cached.clone();
+        let ra = thread::spawn(move || {
+            future::block_on(ra_cached.read_ahead(0, part));
+        });
+        let demand_a_cached = cached.clone();
+        let demand_a = thread::spawn(move || {
+            // Fork A's demand fault may legitimately see `ENOENT` if it finishes before Fork B
+            // registers, or succeed once Fork B registers.
+            let res = future::block_on(demand_a_cached.bring_in_exact(0));
+            assert!(matches!(res, Ok(_) | Err(Errno::ENOENT)), "unexpected error: {res:?}");
+        });
+        let sibling_cached = cached.clone();
+        let sibling_gen = generation.clone();
+        let sibling = thread::spawn(move || {
+            // Register sibling holder BEFORE calling `bring_in_exact` / `warm` (matching
+            // `ExtentCache::cached` calling `Holders::add` before returning `CachedExtent`).
+            sibling_gen.fetch_add(1, Ordering::Release);
+            thread::yield_now();
+            future::block_on(sibling_cached.clone().bring_in_exact(0))
+                .expect("sibling holder must never get ENOENT");
+            future::block_on(sibling_cached.warm(0, part))
+                .expect("sibling warm must never get ENOENT");
+        });
+
+        ra.join().unwrap();
+        demand_a.join().unwrap();
+        sibling.join().unwrap();
+        let mut out = [0u8; 16];
+        future::block_on(cached.read(0, &mut out)).unwrap();
+        assert_eq!(out, [0x33; 16]);
+        cached.evict();
+    }
+
+    #[test]
+    fn sibling_holder_never_gets_enoent_from_raced_fill_in_any_order() {
+        Runner::new(RandomScheduler::new(runs(200)), config())
+            .run(sibling_holder_never_gets_enoent_from_raced_fill);
+        Runner::new(PctScheduler::new(3, runs(200)), config())
+            .run(sibling_holder_never_gets_enoent_from_raced_fill);
+    }
+}
+
+#[cfg(all(test, not(feature = "shuttle")))]
+mod tests {
+    use super::*;
+    use tokio::sync::Notify;
+
+    /// Mock [`Contents`] whose first read pauses until released and then fails with `NoExtent`,
+    /// while subsequent reads succeed with `fill_byte`.
+    struct FailFirstNoExtent {
+        extent: ExtentId,
+        fill_byte: u8,
+        calls: AtomicUsize,
+        started: Arc<Notify>,
+        release: Arc<Notify>,
+        generation: Arc<AtomicU64>,
+    }
+
+    impl Contents for FailFirstNoExtent {
+        fn read<'a>(
+            &'a self,
+            _offset: u64,
+            buf: &'a mut [u8],
+        ) -> BoxFuture<'a, std::result::Result<(), anyhow::Error>> {
+            Box::pin(async move {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    self.started.notify_one();
+                    self.release.notified().await;
+                    return Err(anyhow::Error::new(NoExtent(self.extent)));
+                }
+                buf.fill(self.fill_byte);
+                Ok(())
+            })
+        }
+
+        fn holders_generation(&self) -> u64 {
+            self.generation.load(Ordering::Acquire)
+        }
+    }
+
+    /// Mock [`Contents`] that always returns `NoExtent`.
+    struct AlwaysNoExtent(ExtentId);
+
+    impl Contents for AlwaysNoExtent {
+        fn read<'a>(
+            &'a self,
+            _offset: u64,
+            _buf: &'a mut [u8],
+        ) -> BoxFuture<'a, std::result::Result<(), anyhow::Error>> {
+            let extent = self.0;
+            Box::pin(async move { Err(anyhow::Error::new(NoExtent(extent))) })
+        }
+    }
+
+    /// Board 19043: a speculative `read_ahead` whose holder freed the extent (`NoExtent`) leaves
+    /// the slot `Absent` (not `PartSlot::Failed(ENOENT)`), while a demand fault with no holder
+    /// still returns `ENOENT`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn read_ahead_no_extent_leaves_slot_absent_while_demand_returns_enoent() {
+        let part = extent_frame::PART;
+        let extent = ExtentId { cell: 19043, sequence: 0 };
+        let cached = Arc::new(CachedExtent::new(
+            ArenaId::DEFAULT,
+            extent,
+            Box::new(AlwaysNoExtent(extent)),
+            part,
+        ));
+        assert_eq!(cached.read_ahead(0, part).await, 0);
+        {
+            let table = cached.parts.with(Mutex::lock);
+            assert!(
+                matches!(table.slots[0], PartSlot::Absent),
+                "speculative read_ahead NoExtent must reset slot to Absent"
+            );
+        }
+        assert_eq!(
+            cached.clone().bring_in_exact(0).await,
+            Err(Errno::ENOENT),
+            "demand fault with no valid holder must still return ENOENT"
+        );
+        cached.evict();
+    }
+
+    /// Board 19043: a speculative `read_ahead` whose holder freed the extent (`NoExtent`) must
+    /// reset the slot to `Absent` rather than poisoning it with `PartSlot::Failed(ENOENT)`, so a
+    /// sibling demand fault waiting on the same `Filling` slot retries and reads the extent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn read_ahead_no_extent_resets_slot_and_demand_waiter_retries() {
+        let part = extent_frame::PART;
+        let extent = ExtentId { cell: 19043, sequence: 1 };
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let contents = FailFirstNoExtent {
+            extent,
+            fill_byte: 0x42,
+            calls: AtomicUsize::new(0),
+            started: started.clone(),
+            release: release.clone(),
+            generation: Arc::new(AtomicU64::new(0)),
+        };
+        let cached =
+            Arc::new(CachedExtent::new(ArenaId::DEFAULT, extent, Box::new(contents), part));
+
+        let ra = tokio::spawn({
+            let cached = cached.clone();
+            async move { cached.read_ahead(0, part).await }
+        });
+        started.notified().await;
+
+        // A sibling demand fault arrives while `read_ahead`'s fill is in flight (`PartSlot::Filling`)
+        // and deterministically registers its listener before `release`.
+        let mut waiter = Box::pin(cached.clone().bring_in_exact(0));
+        assert!(
+            futures::poll!(waiter.as_mut()).is_pending(),
+            "demand waiter must register on Filling slot before release"
+        );
+        release.notify_one();
+
+        assert!(ra.await.unwrap() <= 1);
+        assert_eq!(
+            waiter.await,
+            Ok(true),
+            "demand waiter must retry and succeed instead of inheriting ENOENT from read_ahead"
+        );
+        let mut out = [0u8; 16];
+        cached.read(0, &mut out).await.unwrap();
+        assert_eq!(out, [0x42; 16]);
+        cached.evict();
+    }
+
+    /// Board 19043: `warm()` waiting on a speculative `read_ahead` that hits `NoExtent` must
+    /// also retry instead of returning `ENOENT`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn warm_waiting_on_read_ahead_no_extent_retries() {
+        let part = extent_frame::PART;
+        let extent = ExtentId { cell: 19043, sequence: 2 };
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let contents = FailFirstNoExtent {
+            extent,
+            fill_byte: 0x55,
+            calls: AtomicUsize::new(0),
+            started: started.clone(),
+            release: release.clone(),
+            generation: Arc::new(AtomicU64::new(0)),
+        };
+        let cached =
+            Arc::new(CachedExtent::new(ArenaId::DEFAULT, extent, Box::new(contents), part));
+
+        let ra = tokio::spawn({
+            let cached = cached.clone();
+            async move { cached.read_ahead(0, part).await }
+        });
+        started.notified().await;
+
+        let mut warmer = Box::pin(cached.warm(0, part));
+        assert!(
+            futures::poll!(warmer.as_mut()).is_pending(),
+            "warm() must register on Filling slot before release"
+        );
+        release.notify_one();
+
+        assert!(ra.await.unwrap() <= 1);
+        assert_eq!(
+            warmer.await,
+            Ok(()),
+            "warm() must retry and succeed instead of inheriting ENOENT from read_ahead"
+        );
+        cached.evict();
+    }
+
+    /// Board 19043: even for a non-speculative demand fill, if a sibling holder registers in
+    /// `Holders` (advancing `holders_generation`) while the first fill misses with `NoExtent`,
+    /// the fill retries and a waiting sibling demand fault succeeds instead of getting `ENOENT`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn demand_waiter_retries_when_sibling_holder_joins_during_no_extent_fill() {
+        let part = extent_frame::PART;
+        let extent = ExtentId { cell: 19043, sequence: 3 };
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let generation = Arc::new(AtomicU64::new(0));
+        let contents = FailFirstNoExtent {
+            extent,
+            fill_byte: 0x77,
+            calls: AtomicUsize::new(0),
+            started: started.clone(),
+            release: release.clone(),
+            generation: generation.clone(),
+        };
+        let cached =
+            Arc::new(CachedExtent::new(ArenaId::DEFAULT, extent, Box::new(contents), part));
+
+        let first = tokio::spawn({
+            let cached = cached.clone();
+            async move { cached.bring_in_exact(0).await }
+        });
+        started.notified().await;
+
+        // Sibling registers as a holder (bumping `generation`) and faults on the same part.
+        generation.fetch_add(1, Ordering::Release);
+        let mut sibling = Box::pin(cached.clone().bring_in_exact(0));
+        assert!(
+            futures::poll!(sibling.as_mut()).is_pending(),
+            "sibling waiter must register on Filling slot before release"
+        );
+        release.notify_one();
+
+        assert_eq!(first.await.unwrap(), Ok(true));
+        assert_eq!(
+            sibling.await,
+            Ok(true),
+            "sibling demand waiter must succeed after registering as a new holder"
+        );
+        let mut out = [0u8; 16];
+        cached.read(0, &mut out).await.unwrap();
+        assert_eq!(out, [0x77; 16]);
+        cached.evict();
     }
 }
