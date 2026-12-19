@@ -98,6 +98,31 @@ pub(super) fn refusal_of(source: &(dyn std::error::Error + 'static)) -> Option<R
     None
 }
 
+/// cladefs: whether `err` is a backend rate-limit error (HTTP `429 Too Many Requests` or gRPC
+/// `ResourceExhausted`), which triggers reactive per-key write cooldown in [`Rewrites`].
+pub(super) fn is_rate_limited(err: &object_store::Error) -> bool {
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = match err {
+        object_store::Error::Generic { source, .. } => Some(source.as_ref()),
+        _ => std::error::Error::source(err),
+    };
+    while let Some(error) = cause {
+        if let Some(s3) = error.downcast_ref::<S3HttpError>() {
+            return s3.status == 429;
+        }
+        if http_status(error) == Some(429) {
+            return true;
+        }
+        if let Some(status) = error.downcast_ref::<tonic::Status>() {
+            return status.code() == tonic::Code::ResourceExhausted;
+        }
+        if error.to_string().contains("429 Too Many Requests") {
+            return true;
+        }
+        cause = error.source();
+    }
+    false
+}
+
 /// cladefs: the HTTP status `error` says a response had, if it is object_store's error of one: its
 /// `RequestError::Status`, whose type is private to object_store, which says it as `Server returned
 /// non-2xx status code: 400 Bad Request: ...` (object_store 0.14, client/retry.rs). Pinned by

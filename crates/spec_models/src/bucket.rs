@@ -522,77 +522,6 @@ impl BucketModel {
         rules: Rules::ALL,
     };
 
-    /// Matches `specs/bucket/BucketLazyOpen.cfg` (9.7M states in tlx).
-    pub const BUCKET_LAZY_OPEN: Self = Self {
-        num_hosts: 3,
-        num_cells: 1,
-        root: 1,
-        segs: 4,
-        max_takes: 3,
-        max_commits: 2,
-        max_mints: 0,
-        max_passes: 1,
-        max_places: 0,
-        max_crashes: 0,
-        can: CanFlags {
-            commit: true,
-            checkpoint: true,
-            collect: true,
-            open_lazy: true,
-            ..CanFlags::NONE
-        },
-        rules: Rules::ALL,
-    };
-
-    /// Matches `specs/bucket/BucketLazyOpenLate.cfg`.
-    pub const BUCKET_LAZY_OPEN_LATE: Self = Self {
-        num_hosts: 2,
-        num_cells: 1,
-        root: 1,
-        segs: 3,
-        max_takes: 2,
-        max_commits: 2,
-        max_mints: 0,
-        max_passes: 1,
-        max_places: 0,
-        max_crashes: 0,
-        can: CanFlags {
-            commit: true,
-            version: true,
-            drop_version: true,
-            collect: true,
-            ack_split: true,
-            late_states: true,
-            open_lazy: true,
-            list_split: true,
-            ..CanFlags::NONE
-        },
-        rules: Rules::ALL,
-    };
-
-    /// Matches `specs/bucket/BucketLazyOpenRace.cfg`.
-    pub const BUCKET_LAZY_OPEN_RACE: Self = Self {
-        num_hosts: 3,
-        num_cells: 1,
-        root: 1,
-        segs: 3,
-        max_takes: 3,
-        max_commits: 2,
-        max_mints: 0,
-        max_passes: 1,
-        max_places: 0,
-        max_crashes: 0,
-        can: CanFlags {
-            commit: true,
-            collect: true,
-            ack_split: true,
-            late_states: true,
-            open_lazy: true,
-            ..CanFlags::NONE
-        },
-        rules: Rules::ALL,
-    };
-
     /// Matches `specs/bucket/BucketLocalFork.cfg`.
     pub const BUCKET_LOCAL_FORK: Self = Self {
         num_hosts: 1,
@@ -887,7 +816,6 @@ impl BucketModel {
             checkpoint: true,
             collect: true,
             crash: true,
-            open_lazy: true,
             unrecorded: true,
             ..CanFlags::NONE
         },
@@ -5346,9 +5274,6 @@ pub fn run_all(threads: usize) {
         BucketModel::BUCKET_COMPACTION,
         BucketModel::BUCKET_INHERIT,
         BucketModel::BUCKET_LATE_STATES,
-        BucketModel::BUCKET_LAZY_OPEN,
-        BucketModel::BUCKET_LAZY_OPEN_LATE,
-        BucketModel::BUCKET_LAZY_OPEN_RACE,
         BucketModel::BUCKET_LOCAL_FORK,
         BucketModel::BUCKET_LOCAL_FORK_CRASH,
         BucketModel::BUCKET_LOCAL_MAKE,
@@ -6278,30 +6203,6 @@ pub fn run_all(threads: usize) {
             |_, s| s.references_retired_marked(),
         ),
         (
-            "bucket/NoStateBeforeAck",
-            BucketModel {
-                num_hosts: 3,
-                num_cells: 1,
-                root: 1,
-                segs: 3,
-                max_takes: 3,
-                max_commits: 2,
-                max_mints: 0,
-                max_passes: 0,
-                max_places: 0,
-                max_crashes: 0,
-                can: CanFlags { commit: true, open_lazy: true, ..CanFlags::NONE },
-                rules: Rules {
-                    state_before_ack: false,
-                    reread_after_listing: false,
-                    makings_kept: false,
-                    ..Rules::ALL
-                },
-            },
-            "NoAckedLost",
-            |m, s| s.no_acked_lost(m),
-        ),
-        (
             "bucket/NoStatesTrusted",
             BucketModel {
                 num_hosts: 2,
@@ -6481,30 +6382,6 @@ pub fn run_all(threads: usize) {
             |m, s| s.nothing_needed_gone(m),
         ),
         (
-            "bucket/NoWalAcksAfterState",
-            BucketModel {
-                num_hosts: 2,
-                num_cells: 1,
-                root: 1,
-                segs: 3,
-                max_takes: 3,
-                max_commits: 2,
-                max_mints: 0,
-                max_passes: 0,
-                max_places: 0,
-                max_crashes: 0,
-                can: CanFlags { commit: true, open_lazy: true, ..CanFlags::NONE },
-                rules: Rules {
-                    wal_acks_after_state: false,
-                    reread_after_listing: false,
-                    makings_kept: false,
-                    ..Rules::ALL
-                },
-            },
-            "NoAckedLost",
-            |m, s| s.no_acked_lost(m),
-        ),
-        (
             "bucket/NoWalFollows",
             BucketModel {
                 num_hosts: 2,
@@ -6668,25 +6545,6 @@ pub fn run_all(threads: usize) {
     // All 26 `Spec` reachability witnesses (`specs/bucket/mutations/Reaches*.cfg`).
     let reaches: &[(&str, BucketModel, &'static str, fn(&BucketModel, &State) -> bool)] = &[
         (
-            "bucket/ReachesAckOpened",
-            BucketModel {
-                num_hosts: 2,
-                num_cells: 1,
-                root: 1,
-                segs: 3,
-                max_takes: 2,
-                max_commits: 2,
-                max_mints: 0,
-                max_passes: 0,
-                max_places: 0,
-                max_crashes: 0,
-                can: CanFlags { commit: true, open_lazy: true, ..CanFlags::NONE },
-                rules: Rules::ALL,
-            },
-            "ReachesAckOpened",
-            |_, s| (s.seen & SEEN_ACK_OPENED) != 0,
-        ),
-        (
             "bucket/ReachesAckRefused",
             BucketModel {
                 num_hosts: 2,
@@ -6744,25 +6602,6 @@ pub fn run_all(threads: usize) {
             |_, s| (s.seen & SEEN_DROPPED_PAST_END) != 0,
         ),
         (
-            "bucket/ReachesEagerReturn",
-            BucketModel {
-                num_hosts: 2,
-                num_cells: 1,
-                root: 1,
-                segs: 3,
-                max_takes: 3,
-                max_commits: 1,
-                max_mints: 0,
-                max_passes: 0,
-                max_places: 0,
-                max_crashes: 0,
-                can: CanFlags { commit: true, open_lazy: true, ..CanFlags::NONE },
-                rules: Rules::ALL,
-            },
-            "ReachesEagerReturn",
-            |_, s| (s.seen & SEEN_EAGER_RETURN) != 0,
-        ),
-        (
             "bucket/ReachesLandedAfterGet",
             BucketModel {
                 num_hosts: 2,
@@ -6799,25 +6638,6 @@ pub fn run_all(threads: usize) {
             },
             "ReachesLateState",
             |_, s| (s.seen & SEEN_LATE_STATE) != 0,
-        ),
-        (
-            "bucket/ReachesLazyLateState",
-            BucketModel {
-                num_hosts: 3,
-                num_cells: 1,
-                root: 1,
-                segs: 2,
-                max_takes: 3,
-                max_commits: 0,
-                max_mints: 0,
-                max_passes: 0,
-                max_places: 0,
-                max_crashes: 0,
-                can: CanFlags { late_states: true, open_lazy: true, ..CanFlags::NONE },
-                rules: Rules::ALL,
-            },
-            "ReachesLazyLateState",
-            |_, s| (s.seen & SEEN_LAZY_LATE_STATE) != 0,
         ),
         (
             "bucket/ReachesLocalForkFailed",
@@ -7048,25 +6868,6 @@ pub fn run_all(threads: usize) {
             },
             "ReachesTakenAfterListing",
             |_, s| (s.seen & SEEN_TAKEN_AFTER_LISTING) != 0,
-        ),
-        (
-            "bucket/ReachesUploadBeforeState",
-            BucketModel {
-                num_hosts: 2,
-                num_cells: 1,
-                root: 1,
-                segs: 3,
-                max_takes: 2,
-                max_commits: 2,
-                max_mints: 0,
-                max_passes: 0,
-                max_places: 0,
-                max_crashes: 0,
-                can: CanFlags { commit: true, open_lazy: true, ..CanFlags::NONE },
-                rules: Rules::ALL,
-            },
-            "ReachesUploadBeforeState",
-            |_, s| (s.seen & SEEN_UPLOAD_BEFORE_STATE) != 0,
         ),
         (
             "bucket/ReachesDropWin",

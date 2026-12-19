@@ -197,35 +197,10 @@ async fn refer(
     Ok(Referred { owner, here: false, again })
 }
 
-/// cladefs: writes the regular clone reference of `child` to `origin` directly in `origin.parent`'s
-/// bucket (skipping any marked mirror in `child`'s bucket, board 14975 / review 231 finding 1172).
-/// Used when promoting an ephemeral fork whose parent version may already be dropped: a concurrent
-/// `collect_copy` pass in `child`'s bucket could already have listed a marked mirror as unreferenced
-/// and delete its mirror hold + copy, whereas writing directly in `origin.parent`'s bucket shares
-/// the same prefix as the live ephemeral reference so GC in the parent's bucket sees no gap.
-#[cfg(feature = "full")]
-async fn refer_in_parent(
-    bucket: &impl Bucket,
-    origin: Origin,
-    child: CellId,
-    owner: u64,
-) -> Result<(), Error> {
-    let key = layout::reference(origin.parent, origin.at, child);
-    // Use `origin.parent`'s bucket gate rather than `child`'s home bucket gate so cross-bucket
-    // promotion never writes a higher-layout reference into an older-gated parent bucket
-    // (board 15163, review 246 finding 1325).
-    let storage = bucket.storage_for(origin.parent).await?;
-    let format = layout::format_for_storage(storage);
-    let bytes = layout::encode(&layout::Reference::of_format(owner, format));
-    bucket::create(bucket, &key, bytes).await?;
-    Ok(())
-}
-
 /// cladefs: where a fork's reference went ([`refer`]): `here`, in the child's bucket, its version's
 /// mirror marked there; else in the parent's. `again`: its making found the child's head there
 /// already being made, its own, so that a making before it may have referred in the parent's
-/// bucket and stopped (a crash, a drain timed out, or a try that raced its parent's take): its
-/// child's opening resuming it ([`resume_claimed`]), or a try after the first. A making can't tell
+/// bucket and stopped (a crash or a try that raced its parent's take). A making can't tell
 /// that head from its own create whose answer was lost, so `again` says only that one may have.
 #[cfg(feature = "full")]
 #[derive(Clone, Copy, Debug)]
@@ -431,102 +406,249 @@ mod full_ops {
         Confirmed,
     }
 
+    async fn incarnation_decommissioned(
+        bucket: &impl Bucket,
+        incarnation: u64,
+        child: CellId,
+        origin: Option<Origin>,
+    ) -> Result<bool, Error> {
+        if decommissioned(bucket, incarnation, child).await? {
+            return Ok(true);
+        }
+        if let Some(origin) = origin
+            && layout::ephemeral_bucket(origin.parent) != layout::ephemeral_bucket(child)
+            && decommissioned(bucket, incarnation, origin.parent).await?
+        {
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Creates a standalone ephemeral cell `<child>head` (`PutMode::Create`, `Made::Root`,
+    /// `ephemeral_owner: Some(incarnation)`, `end: 0`), gated on `storage >= 11`
+    /// (`STORAGE_EPHEMERAL_HEAD`), with a Dekker barrier against `decommission`.
+    pub async fn create_ephemeral(
+        bucket: &impl Bucket,
+        child: CellId,
+        owner: u64,
+        kind: crate::cell::Kind,
+        incarnation: u64,
+    ) -> Result<Head, Error> {
+        if incarnation == 0 {
+            return Err(Error::Corrupt(format!(
+                "cell {child}: ephemeral_owner incarnation must be non-zero"
+            )));
+        }
+        let storage = bucket.storage_for(child).await?;
+        if storage < layout::STORAGE_EPHEMERAL_HEAD {
+            return Err(Error::FormatGated {
+                family: "storage",
+                needed: layout::STORAGE_EPHEMERAL_HEAD,
+                gated: storage,
+            });
+        }
+        if decommissioned(bucket, incarnation, child).await? {
+            return Err(Error::Decommissioned(incarnation));
+        }
+        let mut head = Head::of(Made::Root, owner);
+        head.kind = Some(kind);
+        head.ephemeral_owner = Some(incarnation);
+        let held = head::birth(bucket, child, head).await.map_err(|unwritten| match unwritten {
+            head::Unwritten::Changed => Error::IdTaken(child),
+            head::Unwritten::Refused(refused) => refused.into(),
+            head::Unwritten::FormatGated(err) => err,
+        })?;
+        if decommissioned(bucket, incarnation, child).await? {
+            if let Err(err) = delete_ephemeral(bucket, child, incarnation, owner).await {
+                log::warn!("cladefs: undoing standalone ephemeral head {child}: {err}");
+            }
+            return Err(Error::Decommissioned(incarnation));
+        }
+        Ok(held.head)
+    }
+
     pub async fn fork_ephemeral(
         bucket: &impl Bucket,
         child: CellId,
         version: u64,
         origin: Origin,
+        owner: u64,
+        kind: crate::cell::Kind,
         (incarnation, keys): (u64, Parents<'_>),
-    ) -> Result<(), Error> {
+    ) -> Result<Head, Error> {
         fork_ephemeral_with(
             bucket,
             child,
             version,
             origin,
+            owner,
+            kind,
             (incarnation, keys),
             CheckpointHint::Ensure,
         )
         .await
     }
 
-    /// Like [`fork_ephemeral`], reusing the already-fetched parent head and optional
-    /// [`CheckpointHint`] when ensuring the parent's version checkpoint (board 15702).
+    /// Forks version `version` of `origin` into an ephemeral child cell owned by `incarnation`
+    /// (`storage` v11 / `bucket layout` v43):
+    /// 1. Create `<child>head` with `Made::Forking` and `ephemeral_owner: Some(incarnation)`.
+    /// 2. Write ONE permanent `<parent>refs/<at>/<child>` reference (never moved or deleted on
+    ///    migration or promotion).
+    /// 3. Verify the parent version via a trusted read and check `decommissioned` (Dekker barrier).
+    /// 4. Ensure the parent's checkpoint at `origin.at`.
+    /// 5. CAS `<child>head` from `Made::Forking` to `Made::Clone(origin)` with
+    ///    `ephemeral_owner: Some(incarnation)` and `end: 0`.
+    #[allow(clippy::too_many_arguments)]
     pub async fn fork_ephemeral_with(
         bucket: &impl Bucket,
         child: CellId,
         version: u64,
         origin: Origin,
+        owner: u64,
+        kind: crate::cell::Kind,
         (incarnation, keys): (u64, Parents<'_>),
         checkpoint: CheckpointHint<'_>,
-    ) -> Result<(), Error> {
-        write_ephemeral_reference(bucket, origin, incarnation, child).await?;
-        failpoint!("ephemeral::referred");
+    ) -> Result<Head, Error> {
+        if incarnation == 0 {
+            return Err(Error::Corrupt(format!(
+                "cell {child}: ephemeral_owner incarnation must be non-zero"
+            )));
+        }
+        let storage = bucket.storage_for(child).await?;
+        if storage < layout::STORAGE_EPHEMERAL_HEAD {
+            return Err(Error::FormatGated {
+                family: "storage",
+                needed: layout::STORAGE_EPHEMERAL_HEAD,
+                gated: storage,
+            });
+        }
+        if incarnation_decommissioned(bucket, incarnation, child, Some(origin)).await? {
+            return Err(Error::Decommissioned(incarnation));
+        }
         let cell = origin.parent;
         let crosses = layout::crosses(cell, child.tenant);
+        if crosses {
+            let parent = crate::states::trusted_waiting(bucket, cell).await?;
+            if parent.as_ref().is_some_and(|head| head.shredded) {
+                return Err(crate::keys::shredded(cell));
+            }
+            let named = parent
+                .as_ref()
+                .and_then(|head| head.version(version))
+                .filter(|named| named.at == origin.at && named.epoch == origin.epoch);
+            if rules().forks_check_versions && named.is_none() {
+                return Err(Error::Deleted);
+            }
+            if !named.is_some_and(|named| named.shared) {
+                return Err(Error::NotShared(cell));
+            }
+        }
+        let made = match rules().forks_pending {
+            true => Made::Forking { origin, version },
+            false => Made::Clone(origin),
+        };
+        let mut head = Head::of(made, owner);
+        head.kind = Some(kind);
+        head.ephemeral_owner = Some(incarnation);
+        let (making, left) = change_leaving(bucket, child, Start::Create, |found| match found {
+            None => Ok(Step::Write(head.clone(), true)),
+            Some(found) if !found.is_child_of(owner) => Err(Error::IdTaken(child)),
+            Some(found) if found.deleted() => Err(Error::Deleted),
+            Some(found) => Ok(Step::Stop(found.forking().is_some())),
+        })
+        .await?;
+        let referred = if rules().references {
+            Some(refer(bucket, origin, child, owner, false).await?)
+        } else {
+            None
+        };
+        failpoint!("ephemeral::referred");
         let mut parent_head = None;
-        // cladefs: a trusted read (doc-33, Trusting a state), as `finish_fork`'s: a late state of
-        // a writer taken over, never counted, names a version or a share the cell's history may
-        // not hold (review 908). Both it and the reference's check of a decommissioning read only
-        // after the reference landed, which is all `forksReferFirst` asks: together, one round
-        // trip, not two (board 16958).
-        let (referred, trusted) = futures::join!(
-            refused_if_decommissioned(bucket, origin, incarnation, child),
+        let (decomm, trusted) = futures::join!(
+            incarnation_decommissioned(bucket, incarnation, child, Some(origin)),
             crate::states::trusted_waiting(bucket, cell),
         );
-        referred?;
-        let refused = match trusted {
+        let refused = match decomm {
             Err(error) => Some(error),
-            // cladefs: a shredded cell's versions can never be forked into new cells, ephemeral or
-            // bucket-backed, even on a host not yet told of the shred (board 14739).
-            Ok(Some(head)) if head.shredded => Some(crate::keys::shredded(cell)),
-            Ok(head) => {
-                let named = head.as_ref().and_then(|head| head.version(version));
-                match named.filter(|named| named.at == origin.at && named.epoch == origin.epoch) {
-                    None => Some(Error::Deleted),
-                    Some(named) if crosses && !named.shared => Some(Error::NotShared(cell)),
-                    Some(_) => {
-                        parent_head = head;
-                        None
+            Ok(true) => Some(Error::Decommissioned(incarnation)),
+            Ok(false) => match trusted {
+                Err(error) => Some(error),
+                Ok(Some(head)) if head.shredded => Some(crate::keys::shredded(cell)),
+                Ok(head) => {
+                    let named = head.as_ref().and_then(|head| head.version(version));
+                    match named.filter(|named| named.at == origin.at && named.epoch == origin.epoch)
+                    {
+                        None if rules().forks_check_versions => Some(Error::Deleted),
+                        Some(named) if crosses && !named.shared => Some(Error::NotShared(cell)),
+                        _ => {
+                            parent_head = head;
+                            None
+                        }
+                    }
+                }
+            },
+        };
+        let refused = match refused {
+            None => {
+                if let Some(referred) = referred
+                    && let Err(err) = leave_parents(bucket, origin, version, child, referred).await
+                {
+                    Some(err)
+                } else {
+                    match checkpoint {
+                        CheckpointHint::Confirmed if parent_head.is_some() => None,
+                        CheckpointHint::State(state) => recovery::checkpoint_at_with(
+                            bucket,
+                            cell,
+                            origin.at,
+                            keys,
+                            parent_head.as_ref(),
+                            Some(state),
+                        )
+                        .await
+                        .err(),
+                        CheckpointHint::Ensure | CheckpointHint::Confirmed => {
+                            recovery::checkpoint_at_with(
+                                bucket,
+                                cell,
+                                origin.at,
+                                keys,
+                                parent_head.as_ref(),
+                                None,
+                            )
+                            .await
+                            .err()
+                        }
                     }
                 }
             }
-        };
-        let refused = match refused {
-            None => match checkpoint {
-                CheckpointHint::Confirmed if parent_head.is_some() => None,
-                CheckpointHint::State(state) => recovery::checkpoint_at_with(
-                    bucket,
-                    cell,
-                    origin.at,
-                    keys,
-                    parent_head.as_ref(),
-                    Some(state),
-                )
-                .await
-                .err(),
-                CheckpointHint::Ensure | CheckpointHint::Confirmed => recovery::checkpoint_at_with(
-                    bucket,
-                    cell,
-                    origin.at,
-                    keys,
-                    parent_head.as_ref(),
-                    None,
-                )
-                .await
-                .err(),
-            },
             refused => refused,
         };
-        match refused {
-            None => Ok(()),
-            Some(error) => {
-                // cladefs: the fork's failure what it fails with, whatever undoing it came to.
-                if let Err(refused) = unrefer_ephemeral(bucket, origin, incarnation, child).await {
-                    log::warn!("cladefs: undoing the ephemeral fork {child}: {refused}");
-                }
-                Err(error)
+        if let Some(error) = refused {
+            // End our unfinished `Made::Forking` head so GC retires the reference with a mark.
+            if let Err(err) = delete_ephemeral(bucket, child, incarnation, owner).await {
+                log::warn!("cladefs: undoing ephemeral fork {child}: {err}");
             }
+            return Err(error);
         }
+        let origin_paths = parent_head.as_ref().map(|head| head.paths);
+        if !making {
+            return left.head()?.ok_or(Error::NoCell);
+        }
+        let (_, left) = change_leaving(bucket, child, Start::Found(left), |found| match found {
+            None => Err(Error::NoCell),
+            Some(found) if found.deleted() => Err(Error::Deleted),
+            Some(found @ Head { made: Made::Forking { origin, .. }, .. })
+                if found.ephemeral_owner == Some(incarnation) =>
+            {
+                let clone = Head { made: Made::Clone(origin), origin_paths, ..found };
+                Ok(Step::Write(clone, ()))
+            }
+            Some(found) if found.ephemeral_owner == Some(incarnation) => Ok(Step::Stop(())),
+            Some(_) => Err(Error::Stale),
+        })
+        .await?;
+        left.head()?.ok_or(Error::NoCell)
     }
 
     /// cladefs: wrapped encryption keys carried from an ephemeral cell's local checkpoint into its
@@ -539,31 +661,24 @@ mod full_ops {
         pub inherited: Vec<crate::keys::InheritedDek>,
     }
 
-    /// cladefs: outcome of preparing an ephemeral cell's bucket [`Head`] and clone reference
-    /// ([`promote_ephemeral`], board 14975).
+    /// cladefs: outcome of preparing an ephemeral cell's bucket [`Head`] for promotion
+    /// ([`promote_ephemeral`], storage v11).
     #[derive(Clone, Debug)]
     pub enum Promoted {
-        /// The cell's taking record exists at `end == 0` and its clone reference (if forked) is in
-        /// place; a [`crate::Writer`] may now upload the cell's live extents and complete cutover.
+        /// The cell's taking record carries `promoting: Some(incarnation)` at `end == 0`; a
+        /// [`crate::Writer`] may now upload the cell's live extents and complete cutover.
         Ready(Head),
         /// A prior promotion attempt already completed cutover past `end == 0`; the caller only
-        /// needs to finish flipping the local cell directory and retiring the ephemeral reference.
+        /// needs to finish flipping the local cell directory.
         AlreadyUploaded(Head),
     }
 
-    /// cladefs: prepares `child`, an ephemeral cell of kind `kind` and wrapped `keys`, to live in
-    /// its home bucket (board 14975, board 15005 / review 236):
+    /// Transitions an ephemeral cell's `<child>head` in ONE CAS from
+    /// `ephemeral_owner: Some(incarnation)` to `ephemeral_owner: None, promoting: Some(incarnation)`
+    /// (refusing if `transfer.is_some()` or owned by a different incarnation).
     ///
-    /// - Records `promoting: Some(incarnation)` on `child`'s [`Head`] for both forked and
-    ///   standalone cells, fencing non-promotion takes/deletes without overloading
-    ///   `token == u64::MAX` and allowing the collector to reap stranded prepared heads (forks and
-    ///   standalone cells alike) once `incarnation` is decommissioned.
-    /// - Checks `decommissioned` before creating/updating `Head` and again after `Head` + clone
-    ///   reference land (Dekker barrier against concurrent [`decommission`]), rolling back via
-    ///   [`abandon_promotion`] if the second check sees the tombstone.
-    /// - If a prior unpromoted head already exists under another host's incarnation (e.g. prepared,
-    ///   aborted, and live-migrated before re-preparing on a new host), transfers `promoting` to
-    ///   `Some(incarnation)` via CAS.
+    /// For forked cells, the permanent `<parent>refs/<at>/<child>` written at fork creation stays
+    /// in place untouched.
     pub async fn promote_ephemeral(
         bucket: &impl Bucket,
         child: CellId,
@@ -572,242 +687,136 @@ mod full_ops {
         incarnation: u64,
         keys: &PromoteKeys,
     ) -> Result<Promoted, Error> {
+        if incarnation == 0 {
+            return Err(Error::Corrupt(format!(
+                "cell {child}: promote_ephemeral incarnation must be non-zero"
+            )));
+        }
         let storage = bucket.storage_for(child).await?;
-        if storage < layout::STORAGE_EPOCH_STATES {
+        if storage < layout::STORAGE_EPHEMERAL_HEAD {
             return Err(Error::FormatGated {
                 family: "storage",
-                needed: layout::STORAGE_EPOCH_STATES,
+                needed: layout::STORAGE_EPHEMERAL_HEAD,
                 gated: storage,
             });
         }
-        let check_decommissioned = async || -> Result<bool, Error> {
-            // `incarnation == 0` marks a standalone ephemeral cell promoted from a daemon without
-            // `CLADEFSD_EPHEMERAL` configured (board 15048, review 241 finding 1247).
-            if incarnation == 0 {
-                return Ok(false);
-            }
-            if decommissioned(bucket, incarnation, child).await? {
-                return Ok(true);
-            }
-            if let Some(origin) = origin
-                && layout::ephemeral_bucket(origin.parent) != layout::ephemeral_bucket(child)
-                && decommissioned(bucket, incarnation, origin.parent).await?
-            {
-                return Ok(true);
-            }
-            Ok(false)
-        };
-        if check_decommissioned().await? {
+        if incarnation_decommissioned(bucket, incarnation, child, origin).await? {
             return Err(Error::Decommissioned(incarnation));
         }
-        // cladefs: and the keys its parent's epochs have, which the child's record names (doc-33,
-        // Keys).
-        let mut origin_paths = None;
+        let mut fallback_origin_paths = None;
         if let Some(origin) = origin
             && let Some(parent) = head::get(bucket, origin.parent).await?
         {
             if parent.shredded {
                 return Err(crate::keys::shredded(origin.parent));
             }
-            origin_paths = Some(parent.paths);
+            fallback_origin_paths = Some(parent.paths);
         }
-        let made = match origin {
-            Some(origin) => Made::Clone(origin),
-            None => Made::Root,
-        };
-        let mut head = Head { origin_paths, ..Head::of(made, keys.owner) };
-        head.promoting = Some(incarnation);
-        head.kind = Some(kind);
-        head.keks.extend(keys.kek.clone());
-        head.deks = keys.deks.clone();
-        head.inherited = keys.inherited.clone();
-        let promoted = change(bucket, child, Start::Create, |found| match found {
-            None => Ok(Step::Write(head.clone(), Promoted::Ready(head.clone()))),
-            Some(found) if found.owner != keys.owner || found.origin() != origin => {
-                Err(Error::IdTaken(child))
-            }
+        let promoted = change(bucket, child, Start::Read, |found| match found {
+            None => Err(Error::NoCell),
             Some(found) if found.deleted() => Err(Error::Deleted),
             Some(found) if found.shredded => Err(crate::keys::shredded(child)),
-            Some(found) if found.end > 0 && found.promoting.is_none() => {
+            Some(found) if found.transfer.is_some() => Err(Error::Stale),
+            Some(found)
+                if found.end > 0
+                    && found.promoting.is_none()
+                    && found.ephemeral_owner.is_none() =>
+            {
                 Ok(Step::Stop(Promoted::AlreadyUploaded(found)))
             }
             Some(found) if found.promoting == Some(incarnation) => {
                 Ok(Step::Stop(Promoted::Ready(found)))
             }
-            Some(mut found) if found.promoting.is_some() => {
+            Some(mut found) if found.ephemeral_owner == Some(incarnation) => {
+                if found.origin() != origin {
+                    return Err(Error::IdTaken(child));
+                }
+                if let Some(existing) = found.kind
+                    && existing != kind
+                {
+                    return Err(Error::OtherKind(existing.name()));
+                }
+                found.ephemeral_owner = None;
                 found.promoting = Some(incarnation);
-                found.token = 0;
+                found.kind = Some(kind);
+                if found.keks.is_empty() {
+                    found.keks.extend(keys.kek.clone());
+                }
+                if found.deks.is_empty() {
+                    found.deks = keys.deks.clone();
+                }
+                if found.inherited.is_empty() {
+                    found.inherited = keys.inherited.clone();
+                }
+                if found.origin_paths.is_none() {
+                    found.origin_paths = fallback_origin_paths;
+                }
                 Ok(Step::Write(found.clone(), Promoted::Ready(found)))
             }
-            Some(_) => Err(Error::IdTaken(child)),
+            Some(_) => Err(Error::Stale),
         })
         .await?;
         failpoint!("ephemeral::promote_head");
-        if let Some(origin) = origin {
-            refer_in_parent(bucket, origin, child, keys.owner).await?;
-            failpoint!("ephemeral::promote_referred");
-        }
-        if matches!(promoted, Promoted::Ready(_)) && check_decommissioned().await? {
-            // Only retire the parent clone reference if this rollback actually ended `child`'s
-            // unpromoted head; if another host took over promotion or already promoted `child`,
-            // retiring `refs/` would let GC delete the live promoted cell's inherited extents
-            // (board 15250).
-            let abandoned = match abandon_promotion(bucket, child, incarnation).await {
-                Ok((_, ended_here)) => ended_here,
-                Err(err) => {
-                    log::warn!("cladefs: undoing promoted head for {child}: {err}");
-                    false
-                }
-            };
-            if abandoned && let Some(origin) = origin {
-                let key = layout::reference(origin.parent, origin.at, child);
-                if let Err(err) = retire_one(bucket, &key).await {
-                    log::warn!("cladefs: undoing promoted clone ref for {child}: {err}");
-                }
-            }
+        if matches!(promoted, Promoted::Ready(_))
+            && incarnation_decommissioned(bucket, incarnation, child, origin).await?
+        {
             return Err(Error::Decommissioned(incarnation));
         }
         Ok(promoted)
     }
 
-    /// cladefs: ends `child`'s head if it belongs to `owner` and is still an unpromoted
-    /// ephemeral-promotion head (`head.promoting.is_some()`), or creates a `Made::Own` deleted
-    /// tombstone when no head is visible yet so a delayed create-only Head PUT from a crashed
-    /// `prepare` cannot resurrect a deleted cell (board 14975, board 15005, board 15163 / review
-    /// 246 finding 1319).
-    pub async fn delete_unpromoted(
+    /// Ends an ephemeral (or unpromoted-promotion) cell `<child>head` via ONE CAS to `Head::FINAL`
+    /// iff it is currently owned by `incarnation` with no pending `transfer`.
+    pub async fn delete_ephemeral(
         bucket: &impl Bucket,
         child: CellId,
-        owner: u64,
+        incarnation: u64,
         holder: u64,
     ) -> Result<bool, Error> {
-        let none = ended(Head::of(Made::Own, owner), holder);
-        change(bucket, child, Start::Read, |found| match found {
-            None => Ok(Step::Write(none.clone(), true)),
-            Some(found) if found.deleted() || found.end != 0 => Ok(Step::Stop(false)),
-            Some(found) if found.owner != owner || found.promoting.is_none() => {
-                Ok(Step::Stop(false))
-            }
-            Some(found) => Ok(Step::Write(ended(found, holder), true)),
-        })
-        .await
-    }
-
-    /// cladefs: writes the reference of `child`, an ephemeral cell of the host of incarnation
-    /// `incarnation`, to `origin` ([`layout::ephemeral_reference`]), its index entry first
-    /// ([`layout::ephemeral_index`]), both in the bucket of `origin`'s parent, so that decommissioning
-    /// the incarnation finds every reference of its; then reads the incarnation's tombstone there
-    /// ([`decommissioned`], board 8519): found, the incarnation decommissioned, both are deleted again
-    /// and the reference refused ([`Error::Decommissioned`]), so that no reference stands of an
-    /// incarnation decommissioned, which nothing would retire. A decommissioning writes the tombstone
-    /// before it lists the entries: a reference whose reading misses it was written before that
-    /// listing, which finds it.
-    pub async fn refer_ephemeral(
-        bucket: &impl Bucket,
-        origin: Origin,
-        incarnation: u64,
-        child: CellId,
-    ) -> Result<(), Error> {
-        write_ephemeral_reference(bucket, origin, incarnation, child).await?;
-        refused_if_decommissioned(bucket, origin, incarnation, child).await
-    }
-
-    /// The writing half of [`refer_ephemeral`]: its index entry, then its reference.
-    async fn write_ephemeral_reference(
-        bucket: &impl Bucket,
-        origin: Origin,
-        incarnation: u64,
-        child: CellId,
-    ) -> Result<(), Error> {
-        let index = layout::ephemeral_index(incarnation, origin.parent, origin.at, child);
-        bucket::create(bucket, &index, Vec::new()).await?;
-        let reference = layout::ephemeral_reference(origin.parent, origin.at, incarnation, child);
-        bucket::create(bucket, &reference, Vec::new()).await?;
-        Ok(())
-    }
-
-    /// The reading half of [`refer_ephemeral`], once its reference landed: refused, and deleted
-    /// again, if the incarnation is decommissioned.
-    async fn refused_if_decommissioned(
-        bucket: &impl Bucket,
-        origin: Origin,
-        incarnation: u64,
-        child: CellId,
-    ) -> Result<(), Error> {
-        if decommissioned(bucket, incarnation, origin.parent).await? {
-            unrefer_ephemeral(bucket, origin, incarnation, child).await?;
-            return Err(Error::Decommissioned(incarnation));
+        if incarnation == 0 {
+            return Err(Error::Corrupt(format!(
+                "cell {child}: delete_ephemeral incarnation must be non-zero"
+            )));
         }
-        Ok(())
+        let storage = bucket.storage_for(child).await?;
+        if storage < layout::STORAGE_EPHEMERAL_HEAD {
+            return Err(Error::FormatGated {
+                family: "storage",
+                needed: layout::STORAGE_EPHEMERAL_HEAD,
+                gated: storage,
+            });
+        }
+        let deleted = change(bucket, child, Start::Read, |found| match found {
+            None => Ok(Step::Stop(false)),
+            Some(found) if found.deleted() => Ok(Step::Stop(true)),
+            Some(found) if found.transfer.is_some() => Err(Error::Stale),
+            Some(found)
+                if found.ephemeral_owner == Some(incarnation)
+                    || (found.promoting == Some(incarnation) && found.end == 0) =>
+            {
+                Ok(Step::Write(ended(found, holder), true))
+            }
+            Some(_) => Err(Error::Stale),
+        })
+        .await?;
+        if deleted {
+            failpoint!("lifecycle::head_ended");
+        }
+        Ok(deleted)
     }
 
-    /// cladefs: deletes the reference of `child`, an ephemeral cell of the host of incarnation
-    /// `incarnation`, to `origin`, then its index entry: its cell gone, or never made, or its host
-    /// gone for good ([`decommission`]). Both in the bucket of `origin`'s parent, as
-    /// [`refer_ephemeral`] wrote them, whichever bucket `bucket` is the home of.
+    /// Legacy ephemeral reference deletion retained while `cladefsd/src/versions.rs` (Delegate 2)
+    /// still retires reader references.
     pub async fn unrefer_ephemeral(
         bucket: &impl Bucket,
         origin: Origin,
         incarnation: u64,
         child: CellId,
     ) -> Result<(), bucket::Refused> {
-        let ambiguous = std::sync::atomic::AtomicBool::new(false);
-        unrefer_ephemeral_tracked(bucket, origin, incarnation, child, &ambiguous).await
-    }
-
-    /// cladefs: like [`unrefer_ephemeral`], recording in `ambiguous` whether either the reference
-    /// or index `DELETE` suffered any failed/retried attempt (review 477 #3011).
-    pub async fn unrefer_ephemeral_tracked(
-        bucket: &impl Bucket,
-        origin: Origin,
-        incarnation: u64,
-        child: CellId,
-        ambiguous: &std::sync::atomic::AtomicBool,
-    ) -> Result<(), bucket::Refused> {
         let reference = layout::ephemeral_reference(origin.parent, origin.at, incarnation, child);
-        bucket::delete_tracked(bucket, &reference, ambiguous).await?;
+        bucket::delete(bucket, &reference).await?;
         let index = layout::ephemeral_index(incarnation, origin.parent, origin.at, child);
-        bucket::delete_tracked(bucket, &index, ambiguous).await
-    }
-
-    /// cladefs: deletes the reference of `child`, of the host of incarnation `incarnation`, to
-    /// `origin` alone, its index entry left (board 17528): what a writer withdraws whose PUT of the
-    /// reference went unanswered, or answered an error, which may come after it landed. Withdrawn
-    /// at once, it keeps no origin for one never admitted, which a pass that listed before it landed
-    /// may have deleted already, and which a pass finding it would take for lost under a live
-    /// keeper. Its index stays: the PUT may land after this DELETE yet, and the index is how its
-    /// incarnation's scan, or its retirement ([`decommission`]), finds that reference.
-    pub async fn withdraw_ephemeral_reference(
-        bucket: &impl Bucket,
-        origin: Origin,
-        incarnation: u64,
-        child: CellId,
-    ) -> Result<(), bucket::Refused> {
-        let reference = layout::ephemeral_reference(origin.parent, origin.at, incarnation, child);
-        bucket::delete(bucket, &reference).await
-    }
-
-    /// cladefs: whether any host incarnation currently holds an ephemeral GC reference in `bucket`
-    /// for `child` forked from `origin`, streaming bounded pages on cloud backends and single-pass
-    /// streaming on file/memory backends while stopping at the first match (review 341 #2029,
-    /// review 342 #2050, review 344 #2058).
-    pub async fn has_ephemeral_reference(
-        bucket: &impl Bucket,
-        origin: Origin,
-        child: CellId,
-    ) -> Result<bool, bucket::Refused> {
-        let prefix = layout::origin(origin.parent, origin.at);
-        let matches = |key: &str| {
-            matches!(
-                layout::kind(key),
-                layout::Kind::Ephemeral { parent, at, child: found, .. }
-                    if parent == origin.parent && at == origin.at && found == child
-            )
-        };
-        // flat-refs-list: checks stationary unretired ref for an already-tombstoned local cell
-        // directory (`store.deleted`); callers only clean up this host's own incarnation residual
-        // and local directory, never deleting another host's ref or parent data.
-        bucket::list_any(bucket, &prefix, &matches).await
+        bucket::delete(bucket, &index).await
     }
 
     /// cladefs: the numbers of the buckets an ephemeral cell's reference may be in, as `bucket`'s
@@ -1042,222 +1051,7 @@ mod full_ops {
         // of a fork referring here, beside the checkpoint its finishing reads there unless its
         // caller says it confirmed it ([`CheckpointHint::Confirmed`]; [`fork_version`] never does).
         let start = (Start::Create, true);
-        fork_version_from(bucket, forking, inheriting, keys, checkpoint, start, None)
-            .await
-            .map(drop)
-    }
-
-    /// cladefs: a local fork's protocol (board 16305, doc-33 "Cells made off the bucket path", the
-    /// spec's `"localFork"`), run in the background of the child's writer, which opened at once on
-    /// the version's state as its host holds it: as [`fork_version_keyed_with`], the child's head
-    /// `head` created being made ([`Made::Forking`]) and already claimed by that writer (its epoch,
-    /// holder, token and kind, and the keys [`crate::keys::Inheriting`] gave), then its reference
-    /// to its origin, then the version read again after the reference, then the fork made, a clone,
-    /// the claim kept through the make. Returns the head as that last write left it, held, which
-    /// the child's writer goes on from with no taking; nothing of the child is uploaded before
-    /// (the spec's `recordBeforeUpload`).
-    ///
-    /// cladefs: a head found there of another claim ([`Error::Fenced`]), whose fork this one made
-    /// if it was being made still: the maker can't tell it from a create of its own whose answer
-    /// was lost, and is fenced either way.
-    pub async fn fork_claimed(
-        bucket: &impl Bucket,
-        (child, version, origin): (CellId, u64, Origin),
-        head: Head,
-        keys: Parents<'_>,
-        checkpoint: CheckpointHint<'_>,
-    ) -> Result<head::Held, Error> {
-        let forking = (child, version, origin);
-        fork_claimed_with_token(bucket, forking, head, keys, checkpoint, None, None).await
-    }
-
-    /// Like [`fork_claimed`], but right before publishing the live `Made::Clone` head (after any
-    /// per-key rewrite spacing completes via [`Bucket::rewritable`]), marks `published = true` and
-    /// reads the latest requested placement token with `SeqCst` ordering so a `PlaceCell` arriving
-    /// while the fork is still unpublished returns immediately without waiting out per-key
-    /// spacing and is folded into the single publish write (review 862 finding 5060).
-    ///
-    /// cladefs: `deleted`, if given, says once its child's deletion is waiting for it (board
-    /// 17464): a protocol waiting out its parent's take mid-way stops then, [`Error::Deleted`].
-    /// Once its bucket's host stops ([`Bucket::stopping`], board 18482), it stops waiting it out,
-    /// [`Error::Raced`]: the only `Raced` it returns, which leaves the fork as far as it went, for
-    /// its maker to resume (board 18522).
-    pub async fn fork_claimed_with_token(
-        bucket: &impl Bucket,
-        (child, version, origin): (CellId, u64, Origin),
-        head: Head,
-        keys: Parents<'_>,
-        checkpoint: CheckpointHint<'_>,
-        live_token: Option<(&std::sync::atomic::AtomicBool, &std::sync::atomic::AtomicU64)>,
-        deleted: Option<tokio::sync::watch::Receiver<bool>>,
-    ) -> Result<head::Held, Error> {
-        // Being made, unless the rule `forks_pending` is off, as [`fork_version_keyed_with`] has it.
-        let made_as_asked = !rules().forks_pending || head.forking() == Some(version);
-        if !made_as_asked || head.epoch == 0 {
-            return Err(Error::Corrupt(format!(
-                "cell {child}: a local fork's head is created being made, claimed"
-            )));
-        }
-        let forking = (child, version, origin);
-        let waiting = (deleted, None);
-        claimed(bucket, forking, (head, None), keys, checkpoint, live_token, waiting).await
-    }
-
-    /// cladefs: how many times an opening resuming a fork ([`resume_claimed`]) tries its protocol
-    /// while its parent's take is mid-way before it says so ([`Error::Raced`]), each try's trusted
-    /// read of the parent waiting a while of its own: an opening is its caller's to try again,
-    /// never held up for as long as a parent whose taker died before its first state stays so,
-    /// which only its next take ends (hotbed review 1302).
-    const RESUMING_RACED: u32 = 3;
-
-    /// cladefs: a local fork's protocol ([`fork_claimed`]) resumed by an opening of its child,
-    /// which found its head being made ([`Made::Forking`]) as `read` holds it, claimed by a maker
-    /// whose memory is gone with its process (board 17659): a crash, or a drain that timed out on
-    /// its making. Everything the protocol goes on from is the head's (its origin, version, owner,
-    /// claim and keys) and the version's, which the parent's head names, its keys `keys`' (the
-    /// host's KMS: the maker's ring went with it), so that its child's opening finishes it as its
-    /// maker would have, from what the last try made, and takes the cell after, its local log on
-    /// top: the claim it keeps through the make is the dead maker's, which the opening's take then
-    /// takes over. Refused as the protocol refuses: its version dropped, its cell deleted or
-    /// shredded, or another tenant's not shared, which the caller gives the child up for
-    /// ([`give_up_fork`]); and [`Error::Raced`] after [`RESUMING_RACED`] tries, its parent's take
-    /// mid-way, which is the opening's to try again.
-    pub async fn resume_claimed(
-        bucket: &impl Bucket,
-        child: CellId,
-        read: Read,
-        keys: Parents<'_>,
-    ) -> Result<head::Held, Error> {
-        let head = read.head()?.ok_or(Error::NoCell)?;
-        let Made::Forking { origin, version } = head.made else {
-            return Err(Error::Corrupt(format!("cell {child}: resumed, its head not being made")));
-        };
-        if head.deleted() || head.epoch == 0 {
-            return Err(Error::Corrupt(format!(
-                "cell {child}: resumed, its head not a local fork's, claimed and live"
-            )));
-        }
-        let (forking, checkpoint) = ((child, version, origin), CheckpointHint::Ensure);
-        let waiting = (None, Some(RESUMING_RACED));
-        claimed(bucket, forking, (head, Some(read)), keys, checkpoint, None, waiting).await
-    }
-
-    /// cladefs: [`fork_claimed_with_token`]'s protocol of `head`, the child's head as its maker
-    /// planned it, claimed, from `found`, a read of it, if one was made ([`resume_claimed`]), the
-    /// child's head created otherwise: tried again while its parent's take is mid-way, up to
-    /// `patience` tries if given, unless `deleted` says its child's deletion waits for it, and the
-    /// head it leaves checked to be of that claim still.
-    async fn claimed(
-        bucket: &impl Bucket,
-        (child, version, origin): (CellId, u64, Origin),
-        (head, mut found): (Head, Option<Read>),
-        keys: Parents<'_>,
-        checkpoint: CheckpointHint<'_>,
-        live_token: Option<(&std::sync::atomic::AtomicBool, &std::sync::atomic::AtomicU64)>,
-        (mut deleted, patience): (Option<tokio::sync::watch::Receiver<bool>>, Option<u32>),
-    ) -> Result<head::Held, Error> {
-        let claim = (head.epoch, head.holder);
-        // Told made, its child is given up only for its version refused (dropped, its cell deleted
-        // or shredded, another tenant's not shared): never for a check its parent's take, mid-way,
-        // leaves undecided ([`Error::Raced`]), which ends once a take completes it (board 17464).
-        // Waited out as long as it lasts, as a bucket request is tried again until it answers, each
-        // try resuming the fork from what the last one made (the child's head, found its own and
-        // being made, is made from there; its reference created once). Unless its child is deleted
-        // meanwhile, by whoever it was made for: its deleter waits for the protocol before it ends
-        // the child's head, and nothing is lost that its caller wants kept.
-        let mut raced = 0u32;
-        let left = loop {
-            let forking = (child, version, origin, head.clone());
-            // The read found, first; then, as each try after, a create, which finds the head there,
-            // its own, as the last try left it.
-            let start = found.take().map_or(Start::Create, Start::Found);
-            // Begun again: resumed, or a try after one that raced, whose create of the same head
-            // finds its bytes there and takes them for its own write's (`bucket::create`), so
-            // that only this says that a try before it may have referred (hotbed review 1460).
-            let again = raced > 0 || matches!(start, Start::Found(_));
-            let start = (start, again);
-            let trying =
-                fork_version_from(bucket, forking, None, keys, checkpoint, start, live_token);
-            match trying.await {
-                Err(Error::Raced) => {
-                    raced = raced.saturating_add(1);
-                    if patience.is_some_and(|most| raced >= most) {
-                        return Err(Error::Raced);
-                    }
-                    if raced.is_power_of_two() {
-                        log::warn!(
-                            "cladefs: forking version {version:x} to cell {child}: its parent \
-                             {}'s take is mid-way, waited out ({raced} tries)",
-                            origin.parent
-                        );
-                    }
-                    // cladefs: its host stopping, it gives up the wait with `Raced`, the answer a
-                    // wait on another's take gives then (board 18482): its maker leaves the fork
-                    // to the next boot of its host, which resumes it (board 18522).
-                    let waited = crate::states::wait_out_take(bucket, raced);
-                    if deleting(&mut deleted, waited).await? {
-                        return Err(Error::Deleted);
-                    }
-                }
-                left => break left?,
-            }
-        };
-        let held = left.into_held()?.ok_or(Error::NoCell)?;
-        match (held.head.epoch, held.head.holder) == claim {
-            true => Ok(held),
-            false => Err(Error::Fenced),
-        }
-    }
-
-    /// cladefs: whether `deleted` says its child's deletion is waiting, as it is or once it says so
-    /// before `pause` ends ([`fork_claimed_with_token`]); never with none, nor once its sender is
-    /// gone, which says nothing. `pause`'s error, if it ends first with one.
-    async fn deleting(
-        deleted: &mut Option<tokio::sync::watch::Receiver<bool>>,
-        pause: impl std::future::Future<Output = Result<(), Error>>,
-    ) -> Result<bool, Error> {
-        let Some(deleted) = deleted else {
-            pause.await?;
-            return Ok(false);
-        };
-        let said = async {
-            if deleted.wait_for(|deleting| *deleting).await.is_err() {
-                // Its sender gone: no deletion will say so; the pause alone ends the wait.
-                std::future::pending::<()>().await;
-            }
-        };
-        let (said, pause) = (std::pin::pin!(said), std::pin::pin!(pause));
-        match futures::future::select(said, pause).await {
-            futures::future::Either::Left(_) => Ok(true),
-            futures::future::Either::Right((paused, _)) => paused.map(|()| false),
-        }
-    }
-
-    /// cladefs: the placement token of `held`, `cell`'s head as its writer's last write of it left
-    /// it, raised to `token`, its claim kept (board 16305, doc-33: PlaceCell sets the token the
-    /// cell's head is created or next claimed with): for a cell made here, placed again before its
-    /// head's making was done, so that the head carries the later placement's token before anything
-    /// of the cell is uploaded, and no taker of a lower token claims it. One conditional write,
-    /// none if the head carries the token already; [`Error::Fenced`] if another's taking came
-    /// since, [`Error::Deleted`] once deleted. Returns the head as held after.
-    pub async fn raise_token(
-        bucket: &impl Bucket,
-        cell: CellId,
-        held: head::Held,
-        token: u64,
-    ) -> Result<head::Held, Error> {
-        let (epoch, holder) = (held.head.epoch, held.head.holder);
-        let start = Start::Found(held.read());
-        let (_, left) = change_leaving(bucket, cell, start, |found| match found {
-            Some(found) if found.deleted() => Err(Error::Deleted),
-            Some(found) if found.epoch == epoch && found.holder == holder => match found.token {
-                claimed if claimed >= token => Ok(Step::Stop(())),
-                _ => Ok(Step::Write(Head { token, ..found }, ())),
-            },
-            _ => Err(Error::Fenced),
-        })
-        .await?;
-        left.into_held()?.ok_or(Error::NoCell)
+        fork_version_from(bucket, forking, inheriting, keys, checkpoint, start).await.map(drop)
     }
 
     /// cladefs: raises `cell`'s bucket head placement token to at least `token` (doc-33, boards
@@ -1359,7 +1153,6 @@ mod full_ops {
         keys: Parents<'_>,
         checkpoint: CheckpointHint<'_>,
         (start, begun_again): (Start<Read>, bool),
-        live_token: Option<(&std::sync::atomic::AtomicBool, &std::sync::atomic::AtomicU64)>,
     ) -> Result<Read, Error> {
         let owner = head.owner;
         failpoint!("version::record");
@@ -1466,10 +1259,8 @@ mod full_ops {
                 failpoint!("version::referred");
             }
             let start = Start::Found(left);
-            left = finish_fork(
-                bucket, child, version, origin, keys, start, referred, checkpoint, live_token,
-            )
-            .await?;
+            left = finish_fork(bucket, child, version, origin, keys, start, referred, checkpoint)
+                .await?;
         }
         // Without the rule, as a test shows it needed: once made.
         if rules().references && !rules().clones_refer_first {
@@ -1496,7 +1287,6 @@ mod full_ops {
         start: Start<Read>,
         referred: Option<Referred>,
         checkpoint: CheckpointHint<'_>,
-        live_token: Option<(&std::sync::atomic::AtomicBool, &std::sync::atomic::AtomicU64)>,
     ) -> Result<Read, Error> {
         let cell = origin.parent;
         // Into another tenant's cell, a version of the default tenant's, or one shared.
@@ -1573,26 +1363,15 @@ mod full_ops {
         // checkpoint (doc-33, Keys; hotbed question 694). Read none (rules off), none known: its
         // recovery tries either layout's key.
         let origin_paths = parent_head.as_ref().map(|head| head.paths);
-        // Wait out per-key rewrite spacing BEFORE flipping `published = true` so a `PlaceCell`
-        // arriving during spacing returns immediately and its token is folded into the single live
-        // `Made::Clone` write (review 862 finding 5060).
-        if live_token.is_some() {
-            bucket.rewritable(&layout::head(child)).await;
-        }
+        let parent_kind = parent_head.as_ref().and_then(|head| head.kind);
         // Conditional, against its being deleted, or given up on ([`abandon`]). A head's bytes
         // repeat only for the same change, which is then made.
         let (made, left) = change_leaving(bucket, child, start, |found| match found {
             None => Err(Error::NoCell),
             Some(found) if found.deleted() => Err(Error::Deleted),
             Some(found @ Head { made: Made::Forking { origin, .. }, .. }) => {
-                let token = match live_token {
-                    Some((published, tok)) => {
-                        published.store(true, std::sync::atomic::Ordering::SeqCst);
-                        found.token.max(tok.load(std::sync::atomic::Ordering::SeqCst))
-                    }
-                    None => found.token,
-                };
-                let clone = Head { made: Made::Clone(origin), origin_paths, token, ..found };
+                let kind = found.kind.or(parent_kind);
+                let clone = Head { made: Made::Clone(origin), origin_paths, kind, ..found };
                 Ok(Step::Write(clone, true))
             }
             Some(_) => Ok(Step::Stop(false)),
@@ -1609,39 +1388,14 @@ mod full_ops {
         }
         Ok(left)
     }
-    /// Transfers ownership of an existing unpromoted ephemeral-promotion head (`!deleted() &&
-    /// end == 0 && promoting.is_some()`) to `new_incarnation` during live migration hand-over
-    /// (`MigrateHandOver`) so decommissioning the source host cannot cause child GC to retire a
-    /// live migrated fork before the destination calls `prepare` (board 15127, review 243 #1272).
-    /// No-op if the cell has no head, is already deleted, or has already completed cutover.
-    pub async fn transfer_promotion(
-        bucket: &impl Bucket,
-        child: CellId,
-        new_incarnation: u64,
-    ) -> Result<(), Error> {
-        change(bucket, child, Start::Read, |found| match found {
-            None => Ok(Step::Stop(())),
-            Some(found) if found.deleted() || found.end != 0 || found.promoting.is_none() => {
-                Ok(Step::Stop(()))
-            }
-            Some(found) if found.promoting == Some(new_incarnation) => Ok(Step::Stop(())),
-            Some(mut found) => {
-                found.promoting = Some(new_incarnation);
-                Ok(Step::Write(found, ()))
-            }
-        })
-        .await
-    }
 }
 
 #[cfg(feature = "full")]
 pub use full_ops::{
-    CheckpointHint, Decommissioned, EphemeralHost, PromoteKeys, Promoted, decommission,
-    delete_unpromoted, ephemeral_buckets, ephemeral_hosts, ephemeral_references, fork_claimed,
-    fork_claimed_with_token, fork_ephemeral, fork_ephemeral_with, fork_version, fork_version_keyed,
-    fork_version_keyed_with, has_ephemeral_reference, place_token, promote_ephemeral, raise_token,
-    refer_ephemeral, resume_claimed, transfer_promotion, unrefer_ephemeral,
-    unrefer_ephemeral_tracked, withdraw_ephemeral_reference,
+    CheckpointHint, Decommissioned, EphemeralHost, PromoteKeys, Promoted, create_ephemeral,
+    decommission, delete_ephemeral, ephemeral_buckets, ephemeral_hosts, ephemeral_references,
+    fork_ephemeral, fork_ephemeral_with, fork_version, fork_version_keyed, fork_version_keyed_with,
+    place_token, promote_ephemeral, unrefer_ephemeral,
 };
 
 /// Gives up on `child`, a fork being made of a version that was deleted ([`Made::Forking`]), so
@@ -1661,31 +1415,24 @@ pub(crate) async fn abandon(bucket: &impl Bucket, child: CellId) -> Result<Head,
     .await
 }
 
-/// cladefs: ends `child`'s unpromoted ephemeral-promotion head if and only if it is still staged
-/// empty by `incarnation` (`!deleted && end == 0 && promoting == Some(incarnation)`, board 15005 /
-/// review 236, board 15048 / review 241 findings 1254 & 1258).
-/// Called by the collector once `incarnation` is decommissioned and by [`promote_ephemeral`]'s
-/// post-write decommission rollback; if cutover already cleared `promoting` or another host took
-/// over after migration, leaves the head untouched and returns it.
-pub(crate) async fn abandon_promotion(
+/// Ends `cell`'s ephemeral or unpromoted-promotion head conditional on the exact pre-check
+/// `version` observed before consulting `decommissioned`, using `resolving: true` so a dead
+/// pending `transfer` (whose source and target are both decommissioned) can also be cleared.
+/// Returns `Ok(None)` if `<cell>head` changed concurrently (caller must re-read).
+pub(crate) async fn abandon_ephemeral_at(
     bucket: &impl Bucket,
-    child: CellId,
-    incarnation: u64,
-) -> Result<(Head, bool), Error> {
-    change(bucket, child, Start::Read, |found| match found {
-        None => Err(Error::NoCell),
-        Some(found)
-            if found.deleted() || found.end != 0 || found.promoting != Some(incarnation) =>
-        {
-            Ok(Step::Stop((found, false)))
-        }
-        Some(found) => {
-            let holder = found.holder;
-            let abandoned = ended(found, holder);
-            Ok(Step::Write(abandoned.clone(), (abandoned, true)))
-        }
-    })
-    .await
+    cell: CellId,
+    observed: &Head,
+    version: &bucket::Version,
+) -> Result<Option<Head>, Error> {
+    let found = head::Read::from_observed(version.clone(), observed.clone());
+    let abandoned = ended(observed.clone(), observed.holder);
+    Ok(head::abandon_record(bucket, cell, &found, abandoned).await?.map(|held| held.head))
+}
+
+/// Preview of `ended(head)` for dry-run collector surveys (`Writes::None`).
+pub(crate) fn ended_ephemeral_preview(head: &Head) -> Head {
+    ended(head.clone(), head.holder)
 }
 
 /// `head`, ended: its final epoch, which no writer takes, as `holder` ended it. What it names, it
@@ -1693,16 +1440,9 @@ pub(crate) async fn abandon_promotion(
 /// deletion of the cell finds the same forks (TASK-183); but its versions, which go with the cell
 /// (doc-18, TASK-476), and for a `Made::Forking` head that never became a clone, its DEKs and
 /// inherited DEKs (TASK-544, board 2484).
-///
-/// For any unpromoted staged promotion of a forked cell (`Made::Clone(origin)` with
-/// `promoting.is_some()`), downgrades `made` to `Made::Forking { origin, version: 0 }` so child
-/// GC ALWAYS retires its parent clone reference **with a retirement mark**, preventing a delayed
-/// `refer_in_parent` PUT from pinning parent data after child GC finishes on ANY deletion path
-/// (abandon, delete_unpromoted, tenant reaping, or operator force-delete; board 15048 #1254,
-/// board 15127 #1275).
 fn ended(mut head: Head, holder: u64) -> Head {
-    let staged_promotion = head.promoting.is_some();
-    if staged_promotion && let crate::record::Made::Clone(origin) = head.made {
+    let unuploaded_ephemeral = head.promoting.is_some() || head.ephemeral_owner.is_some();
+    if unuploaded_ephemeral && let crate::record::Made::Clone(origin) = head.made {
         head.made = crate::record::Made::Forking { origin, version: 0 };
     }
     let (deks, inherited) = match head.forking() {
@@ -1717,6 +1457,8 @@ fn ended(mut head: Head, holder: u64) -> Head {
         deks,
         inherited,
         promoting: None,
+        ephemeral_owner: None,
+        transfer: None,
         wal: None,
         ..head
     }
@@ -1807,7 +1549,9 @@ pub async fn delete_unmade_child(
     let deleted = change(bucket, cell, Start::Read, |found| match found {
         None => Ok(Step::Stop(false)),
         Some(found) if found.deleted() => Ok(Step::Stop(false)),
-        Some(found) if found.promoting.is_some() => Err(Error::Stale),
+        Some(found) if found.promoting.is_some() || found.ephemeral_owner.is_some() => {
+            Err(Error::Stale)
+        }
         Some(found) if rules().delete_tokens && found.token > token => Err(Error::Stale),
         Some(found) if !unmade_head_matches(&found, expected) => Err(Error::Stale),
         Some(found) => Ok(Step::Write(ended(found, holder), true)),
@@ -1858,7 +1602,9 @@ async fn delete_if(
         None => Ok(Step::Write(none.clone(), true)),
         Some(found) if found.deleted() => Ok(Step::Stop(true)),
         Some(found) if !ours(&found) => Ok(Step::Stop(false)),
-        Some(found) if found.promoting.is_some() => Err(Error::Stale),
+        Some(found) if found.promoting.is_some() || found.ephemeral_owner.is_some() => {
+            Err(Error::Stale)
+        }
         Some(found) if rules().delete_tokens && found.token > token => Err(Error::Stale),
         Some(found) => Ok(Step::Write(ended(found, holder), true)),
     })
@@ -1881,24 +1627,6 @@ pub async fn delete_fork(
     (holder, token): (u64, u64),
 ) -> Result<bool, Error> {
     let ours = |found: &Head| found.is_child_of(owner);
-    let none = ended(Head::of(Made::Own, owner), holder);
-    delete_if(bucket, child, (holder, token), none, ours).await
-}
-
-/// cladefs: gives up `child`, the child of a fork of `version` whose fork failed (board 16393;
-/// specs/fast-wal's `giveUpUnmadeOnly`), as [`delete_fork`] deletes it, but only while its record
-/// is still being made of that version, or there is none: a fork made since, by another (a taker
-/// going by its zonal made record, which may serve it), is left as it is, though the check that
-/// failed read the record being made before. Returns whether the child is gone.
-#[cfg(feature = "full")]
-pub async fn give_up_fork(
-    bucket: &impl Bucket,
-    child: CellId,
-    owner: u64,
-    version: u64,
-    (holder, token): (u64, u64),
-) -> Result<bool, Error> {
-    let ours = |found: &Head| found.is_child_of(owner) && found.forking() == Some(version);
     let none = ended(Head::of(Made::Own, owner), holder);
     delete_if(bucket, child, (holder, token), none, ours).await
 }

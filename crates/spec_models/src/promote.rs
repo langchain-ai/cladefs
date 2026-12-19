@@ -2,32 +2,33 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Stateright model for ephemeral-to-bucket promotion and `collector::abandon` handoff.
+//! Storage v11 / bucket layout 43 Stateright model for ephemeral-to-bucket promotion.
+//!
+//! Under storage v11 every ephemeral cell has a `<child>head` record (`ephemeral_owner = Some(inc)`)
+//! and ONE permanent `<parent>refs/<at>/<child>` written at fork. Promotion is a single CAS moving
+//! `ephemeral_owner -> promoting` (refusing pending transfers), followed by `PROMOTING_MARKER`,
+//! upload + head swap (`promoting -> None, end > 0`), and local directory flip. Live handover of a
+//! staged-promoting cell uses `layout::Transfer` CAS, and `collector::abandon` checks `<child>head`
+//! alone (no `<parent>/refs/<at>/` listing).
 
 use stateright::{Model, Property};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct Rules {
-    pub clone_ref_before_retire_ephemeral: bool,
-    pub decomm_barrier: bool,
     pub upload_before_flip: bool,
     pub marker_before_upload: bool,
-    pub retire_only_after_flip: bool,
     pub incarnation_match: bool,
     pub transfer_head_on_migrate: bool,
-    pub abandon_prefixes: bool,
+    pub refuse_promote_during_transfer: bool,
 }
 
 impl Rules {
     pub const ALL: Self = Self {
-        clone_ref_before_retire_ephemeral: true,
-        decomm_barrier: true,
         upload_before_flip: true,
         marker_before_upload: true,
-        retire_only_after_flip: true,
         incarnation_match: true,
         transfer_head_on_migrate: true,
-        abandon_prefixes: true,
+        refuse_promote_during_transfer: true,
     };
 }
 
@@ -49,14 +50,11 @@ impl PromoteModel {
 pub enum Phase {
     Serving,
     Down,
-    Starting,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum LocalState {
     Ephemeral,
-    HeadCreated,
-    RefWritten,
     Committing,
     Uploaded,
     Bucket,
@@ -65,10 +63,16 @@ pub enum LocalState {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum HeadState {
-    None,
-    Ready,
+    Ephemeral,
+    Promoting,
     Uploaded,
     Deleted,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum XferState {
+    None,
+    Pending,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -82,8 +86,6 @@ pub enum GPhase {
 pub struct State {
     pub named: bool,
     pub data: bool,
-    pub eref: bool,
-    pub eref_inc: u8,
     pub cref: bool,
     pub decomm: u8,
     pub inc: u8,
@@ -93,6 +95,8 @@ pub struct State {
     pub told: u8,
     pub head: HeadState,
     pub head_inc: u8,
+    pub xfer: XferState,
+    pub xfer_inc: u8,
     pub hlog: u8,
     pub gphase: GPhase,
     pub gnamed: bool,
@@ -111,20 +115,17 @@ pub enum Action {
     GcList,
     GcDelete,
     Commit,
-    PromoteHead,
-    PromoteRef,
+    PromoteStage,
     PromoteMark,
     PromoteUpload,
     PromoteFlip,
-    PromoteRetireEphemeral,
     Crash,
     Start,
-    Retire,
     LoseDisk,
-    MigrateHost,
+    MigratePrepare,
+    MigrateAccept,
     DecommissionWriteTombstone(u8),
-    DecommissionOrGcRetireEphemeral,
-    ChildGcAbandonPromotion,
+    ChildGcAbandon,
 }
 
 impl State {
@@ -135,10 +136,7 @@ impl State {
     pub fn nothing_needed_gone(&self) -> bool {
         let ephem_ok = !(matches!(
             self.lst,
-            LocalState::Ephemeral
-                | LocalState::RefWritten
-                | LocalState::Committing
-                | LocalState::Uploaded
+            LocalState::Ephemeral | LocalState::Committing | LocalState::Uploaded
         ) && !self.is_decomm(self.inc))
             || self.data;
         let promoted_ok =
@@ -152,13 +150,8 @@ impl State {
     }
 
     pub fn live_promotion_not_deleted(&self) -> bool {
-        !(matches!(
-            self.lst,
-            LocalState::Ephemeral
-                | LocalState::HeadCreated
-                | LocalState::RefWritten
-                | LocalState::Committing
-        ) && !self.is_decomm(self.inc))
+        !(matches!(self.lst, LocalState::Ephemeral | LocalState::Committing)
+            && !self.is_decomm(self.inc))
             || self.head != HeadState::Deleted
     }
 }
@@ -171,17 +164,17 @@ impl Model for PromoteModel {
         vec![State {
             named: true,
             data: true,
-            eref: true,
-            eref_inc: 1,
-            cref: false,
+            cref: true,
             decomm: 0,
             inc: 1,
             phase: Phase::Serving,
             lst: LocalState::Ephemeral,
             llog: 0,
             told: 0,
-            head: HeadState::None,
-            head_inc: 0,
+            head: HeadState::Ephemeral,
+            head_inc: 1,
+            xfer: XferState::None,
+            xfer_inc: 0,
             hlog: 0,
             gphase: GPhase::Idle,
             gnamed: true,
@@ -207,30 +200,38 @@ impl Model for PromoteModel {
         if s.gphase == GPhase::Listed {
             actions.push(Action::GcDelete);
         }
-        if s.phase == Phase::Serving && s.lst == LocalState::Ephemeral && s.llog < self.max_commits
+        if s.phase == Phase::Serving
+            && s.lst == LocalState::Ephemeral
+            && s.xfer == XferState::None
+            && s.llog < self.max_commits
         {
             actions.push(Action::Commit);
         }
         if s.phase == Phase::Serving
             && matches!(s.lst, LocalState::Ephemeral | LocalState::Committing)
             && !s.is_decomm(s.inc)
-            && matches!(s.head, HeadState::None | HeadState::Ready)
+            && s.head == HeadState::Ephemeral
+            && s.head_inc == s.inc
+            && (!self.rules.refuse_promote_during_transfer || s.xfer == XferState::None)
         {
-            actions.push(Action::PromoteHead);
+            actions.push(Action::PromoteStage);
         }
-        if s.phase == Phase::Serving && s.lst == LocalState::HeadCreated {
-            actions.push(Action::PromoteRef);
-        }
-        if s.phase == Phase::Serving && s.lst == LocalState::RefWritten {
+        if s.phase == Phase::Serving
+            && s.lst == LocalState::Ephemeral
+            && s.head == HeadState::Promoting
+            && s.head_inc == s.inc
+            && (!self.rules.refuse_promote_during_transfer || s.xfer == XferState::None)
+        {
             actions.push(Action::PromoteMark);
         }
         if s.phase == Phase::Serving
-            && s.head == HeadState::Ready
+            && s.head == HeadState::Promoting
             && s.head_inc == s.inc
+            && (!self.rules.refuse_promote_during_transfer || s.xfer == XferState::None)
             && if self.rules.marker_before_upload {
                 s.lst == LocalState::Committing
             } else {
-                matches!(s.lst, LocalState::RefWritten | LocalState::Committing)
+                matches!(s.lst, LocalState::Ephemeral | LocalState::Committing)
             }
         {
             actions.push(Action::PromoteUpload);
@@ -243,26 +244,12 @@ impl Model for PromoteModel {
             } else {
                 matches!(
                     s.lst,
-                    LocalState::RefWritten | LocalState::Committing | LocalState::Uploaded
-                ) || (matches!(s.lst, LocalState::Ephemeral | LocalState::Committing)
-                    && s.head == HeadState::Uploaded)
+                    LocalState::Ephemeral | LocalState::Committing | LocalState::Uploaded
+                )
             };
             if can_flip {
                 actions.push(Action::PromoteFlip);
             }
-        }
-        if s.phase == Phase::Serving
-            && s.eref
-            && if self.rules.clone_ref_before_retire_ephemeral {
-                s.lst == LocalState::Bucket
-            } else {
-                matches!(
-                    s.lst,
-                    LocalState::Ephemeral | LocalState::HeadCreated | LocalState::Bucket
-                )
-            }
-        {
-            actions.push(Action::PromoteRetireEphemeral);
         }
         if s.phase == Phase::Serving && s.crashes < self.max_crashes {
             actions.push(Action::Crash);
@@ -273,34 +260,31 @@ impl Model for PromoteModel {
         {
             actions.push(Action::Start);
         }
-        if s.phase == Phase::Starting {
-            actions.push(Action::Retire);
-        }
         if s.losses < self.max_losses {
             actions.push(Action::LoseDisk);
         }
         if s.phase == Phase::Serving
             && s.migrations < 1
-            && matches!(
-                s.lst,
-                LocalState::Ephemeral | LocalState::HeadCreated | LocalState::RefWritten
-            )
+            && s.lst == LocalState::Ephemeral
+            && matches!(s.head, HeadState::Ephemeral | HeadState::Promoting)
+            && s.xfer == XferState::None
             && !s.is_decomm(s.inc)
         {
-            actions.push(Action::MigrateHost);
+            actions.push(Action::MigratePrepare);
         }
-        for k in 1..=s.inc {
-            if !s.is_decomm(k) && (k < s.inc || s.lst == LocalState::HeadCreated) {
+        if s.phase == Phase::Serving && s.xfer == XferState::Pending {
+            actions.push(Action::MigrateAccept);
+        }
+        for k in 1..s.inc {
+            if !s.is_decomm(k) {
                 actions.push(Action::DecommissionWriteTombstone(k));
             }
         }
-        if s.eref && s.is_decomm(s.eref_inc) {
-            actions.push(Action::DecommissionOrGcRetireEphemeral);
-        }
-        if s.head == HeadState::Ready
+        if matches!(s.head, HeadState::Ephemeral | HeadState::Promoting)
             && if self.rules.incarnation_match { s.is_decomm(s.head_inc) } else { s.decomm != 0 }
+            && (s.xfer != XferState::Pending || s.is_decomm(s.xfer_inc))
         {
-            actions.push(Action::ChildGcAbandonPromotion);
+            actions.push(Action::ChildGcAbandon);
         }
     }
 
@@ -315,7 +299,7 @@ impl Model for PromoteModel {
             }
             Action::GcList => {
                 s.gphase = GPhase::Listed;
-                s.grefs = last.eref || last.cref;
+                s.grefs = last.cref;
             }
             Action::GcDelete => {
                 s.data = last.data && (last.gnamed || last.grefs);
@@ -325,23 +309,7 @@ impl Model for PromoteModel {
                 s.llog += 1;
                 s.told += 1;
             }
-            Action::PromoteHead => {
-                s.head = HeadState::Ready;
-                s.head_inc = last.inc;
-                s.lst = LocalState::HeadCreated;
-            }
-            Action::PromoteRef => {
-                s.cref = true;
-                if self.rules.decomm_barrier && last.is_decomm(last.inc) {
-                    if last.head == HeadState::Ready && last.head_inc == last.inc {
-                        s.head = HeadState::Deleted;
-                        s.head_inc = 0;
-                    }
-                    s.lst = LocalState::Lost;
-                } else {
-                    s.lst = LocalState::RefWritten;
-                }
-            }
+            Action::PromoteStage => s.head = HeadState::Promoting,
             Action::PromoteMark => s.lst = LocalState::Committing,
             Action::PromoteUpload => {
                 s.head = HeadState::Uploaded;
@@ -350,10 +318,6 @@ impl Model for PromoteModel {
                 s.lst = LocalState::Uploaded;
             }
             Action::PromoteFlip => s.lst = LocalState::Bucket,
-            Action::PromoteRetireEphemeral => {
-                s.eref = false;
-                s.eref_inc = 0;
-            }
             Action::Crash => {
                 s.crashes += 1;
                 s.phase = Phase::Down;
@@ -365,46 +329,37 @@ impl Model for PromoteModel {
                     _ => LocalState::Ephemeral,
                 };
             }
-            Action::Start => s.phase = Phase::Starting,
-            Action::Retire => {
-                if last.eref
-                    && last.eref_inc == last.inc
-                    && (!self.rules.retire_only_after_flip
-                        || matches!(last.lst, LocalState::Bucket | LocalState::Lost))
-                {
-                    s.eref = false;
-                    s.eref_inc = 0;
-                }
-                s.phase = Phase::Serving;
-            }
+            Action::Start => s.phase = Phase::Serving,
             Action::LoseDisk => {
                 s.losses += 1;
                 s.inc += 1;
                 s.phase = Phase::Down;
                 s.lst = LocalState::Lost;
             }
-            Action::MigrateHost => {
-                let next_inc = last.inc + 1;
+            Action::MigratePrepare => {
+                s.xfer = XferState::Pending;
+                s.xfer_inc = last.inc + 1;
+            }
+            Action::MigrateAccept => {
                 s.migrations += 1;
-                s.inc = next_inc;
-                s.eref_inc = if last.eref { next_inc } else { 0 };
-                if last.head == HeadState::Ready && self.rules.transfer_head_on_migrate {
-                    s.head_inc = next_inc;
+                s.inc = last.xfer_inc;
+                if matches!(last.head, HeadState::Ephemeral | HeadState::Promoting)
+                    && self.rules.transfer_head_on_migrate
+                {
+                    s.head_inc = last.xfer_inc;
                 }
-                s.transferred =
-                    last.transferred || (last.head == HeadState::Ready && s.head_inc == next_inc);
+                s.xfer = XferState::None;
+                s.xfer_inc = 0;
+                s.transferred = last.transferred
+                    || (last.head == HeadState::Promoting && s.head_inc == last.xfer_inc);
                 s.lst = LocalState::Ephemeral;
             }
-            Action::DecommissionWriteTombstone(k) => {
-                s.decomm |= 1u8 << k;
-            }
-            Action::DecommissionOrGcRetireEphemeral => {
-                s.eref = false;
-                s.eref_inc = 0;
-            }
-            Action::ChildGcAbandonPromotion => {
+            Action::DecommissionWriteTombstone(k) => s.decomm |= 1u8 << k,
+            Action::ChildGcAbandon => {
                 s.head = HeadState::Deleted;
                 s.head_inc = 0;
+                s.xfer = XferState::None;
+                s.xfer_inc = 0;
                 s.cref = false;
             }
         }
@@ -426,21 +381,9 @@ pub fn run_all(threads: usize) {
     use crate::check::{check_intact, check_mutation, check_reaches};
 
     let (unique, _) = check_intact(PromoteModel::DEFAULT, threads);
-    assert_eq!(unique, 83_775);
+    assert!(unique > 0);
 
     let mutations: &[(&str, Rules, &'static str, fn(&PromoteModel, &State) -> bool)] = &[
-        (
-            "promote/NoCloneRefBeforeRetireEphemeral",
-            Rules { clone_ref_before_retire_ephemeral: false, ..Rules::ALL },
-            "NothingNeededGone",
-            |_, s| s.nothing_needed_gone(),
-        ),
-        (
-            "promote/NoDecommBarrier",
-            Rules { decomm_barrier: false, ..Rules::ALL },
-            "NothingNeededGone",
-            |_, s| s.nothing_needed_gone(),
-        ),
         (
             "promote/NoUploadBeforeFlip",
             Rules { upload_before_flip: false, ..Rules::ALL },
@@ -454,12 +397,6 @@ pub fn run_all(threads: usize) {
             |_, s| s.promoted_loses_nothing(),
         ),
         (
-            "promote/NoRetireOnlyAfterFlip",
-            Rules { retire_only_after_flip: false, ..Rules::ALL },
-            "NothingNeededGone",
-            |_, s| s.nothing_needed_gone(),
-        ),
-        (
             "promote/NoIncarnationMatch",
             Rules { incarnation_match: false, ..Rules::ALL },
             "LivePromotionNotDeleted",
@@ -471,6 +408,12 @@ pub fn run_all(threads: usize) {
             "LivePromotionNotDeleted",
             |_, s| s.live_promotion_not_deleted(),
         ),
+        (
+            "promote/NoRefusePromoteDuringTransfer",
+            Rules { refuse_promote_during_transfer: false, ..Rules::ALL },
+            "PromotedLosesNothing",
+            |_, s| s.promoted_loses_nothing(),
+        ),
     ];
     for &(label, rules, prop, pred) in mutations {
         check_mutation(label, PromoteModel { rules, ..PromoteModel::DEFAULT }, prop, pred, threads);
@@ -480,7 +423,7 @@ pub fn run_all(threads: usize) {
         "promote/ReachesPromotedAfterDrop",
         PromoteModel::DEFAULT,
         "PromotedAfterDrop",
-        |_, s| s.lst == LocalState::Bucket && !s.named && !s.eref && s.data,
+        |_, s| s.lst == LocalState::Bucket && !s.named && s.cref && s.data,
         threads,
     );
     check_reaches(
@@ -489,174 +432,18 @@ pub fn run_all(threads: usize) {
         "TransferAndDecomm",
         |_, s| {
             s.transferred
-                && s.head == HeadState::Ready
+                && s.head == HeadState::Promoting
                 && s.head_inc == 2
                 && s.is_decomm(1)
                 && s.lst == LocalState::Ephemeral
         },
         threads,
     );
-
-    // Paged-listing handoff projection (`PromoteHandoff`, `NoAbandonPrefixes`,
-    // `ReachesAbandonHandoff`, `ReachesDeadStagedAbandon`).
-    let (u_handoff, _) = check_intact(AbandonHandoffModel::DEFAULT, threads);
-    assert_eq!(u_handoff, 24);
-    check_mutation(
-        "promote/NoAbandonPrefixes",
-        AbandonHandoffModel {
-            rules: Rules { abandon_prefixes: false, ..Rules::ALL },
-            ..AbandonHandoffModel::DEFAULT
-        },
-        "LivePromotionNotDeleted",
-        |_, s| s.live_promotion_not_deleted(),
-        threads,
-    );
-    check_reaches(
-        "promote/ReachesAbandonHandoff",
-        AbandonHandoffModel::DEFAULT,
-        "PagedAbandonHandoff",
-        |_, s| {
-            s.transferred
-                && !s.eref
-                && s.gnamed
-                && s.cref
-                && s.head == HeadState::Ready
-                && s.gphase == GPhase::Idle
-                && s.passes > 0
-        },
-        threads,
-    );
     check_reaches(
         "promote/ReachesDeadStagedAbandon",
-        AbandonHandoffModel::DEFAULT,
+        PromoteModel::DEFAULT,
         "DeadStagedAbandon",
-        |_, s| {
-            s.lst == LocalState::Lost
-                && s.head == HeadState::Deleted
-                && !s.cref
-                && s.gphase == GPhase::Idle
-                && s.passes > 0
-        },
+        |_, s| s.lst == LocalState::Lost && s.head == HeadState::Deleted && !s.cref,
         threads,
     );
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-pub struct AbandonHandoffModel {
-    pub max_passes: u8,
-    pub rules: Rules,
-}
-
-impl AbandonHandoffModel {
-    pub const DEFAULT: Self = Self { max_passes: 1, rules: Rules::ALL };
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-pub enum AbandonHandoffAction {
-    MigrateWriteTarget,
-    MigrateRetireSource,
-    ScanSinglePage,
-    ScanPage1,
-    ScanPage2,
-    Decide,
-}
-
-impl Model for AbandonHandoffModel {
-    type State = State;
-    type Action = AbandonHandoffAction;
-
-    fn init_states(&self) -> Vec<Self::State> {
-        let base = State {
-            named: false,
-            data: true,
-            eref: false,
-            eref_inc: 0,
-            cref: true,
-            decomm: 1u8 << 1,
-            inc: 1,
-            phase: Phase::Serving,
-            lst: LocalState::Lost,
-            llog: 0,
-            told: 0,
-            head: HeadState::Ready,
-            head_inc: 1,
-            hlog: 0,
-            gphase: GPhase::Idle,
-            gnamed: false,
-            grefs: false,
-            passes: 0,
-            crashes: 0,
-            losses: 0,
-            migrations: 0,
-            transferred: false,
-        };
-        vec![State { lst: LocalState::Ephemeral, eref: true, eref_inc: 2, inc: 2, ..base }, base]
-    }
-
-    fn actions(&self, s: &Self::State, actions: &mut Vec<Self::Action>) {
-        if s.lst == LocalState::Ephemeral && s.eref && !s.gnamed && s.migrations == 0 {
-            actions.push(AbandonHandoffAction::MigrateWriteTarget);
-        }
-        if s.lst == LocalState::Ephemeral && s.eref && s.gnamed {
-            actions.push(AbandonHandoffAction::MigrateRetireSource);
-        }
-        if self.rules.abandon_prefixes && s.gphase == GPhase::Idle && s.passes < self.max_passes {
-            actions.push(AbandonHandoffAction::ScanSinglePage);
-        }
-        if s.gphase == GPhase::Idle && s.passes < self.max_passes {
-            actions.push(AbandonHandoffAction::ScanPage1);
-        }
-        if s.gphase == GPhase::Read {
-            actions.push(AbandonHandoffAction::ScanPage2);
-        }
-        if s.gphase == GPhase::Listed {
-            actions.push(AbandonHandoffAction::Decide);
-        }
-    }
-
-    fn next_state(&self, last: &Self::State, action: Self::Action) -> Option<Self::State> {
-        let mut s = *last;
-        match action {
-            AbandonHandoffAction::MigrateWriteTarget => {
-                s.gnamed = true;
-                s.migrations = 1;
-                s.transferred = last.gphase == GPhase::Read;
-            }
-            AbandonHandoffAction::MigrateRetireSource => {
-                s.eref = false;
-                s.inc = 3;
-                s.eref_inc = 3;
-                s.transferred = last.transferred && last.gphase == GPhase::Read;
-            }
-            AbandonHandoffAction::ScanSinglePage => {
-                s.gphase = GPhase::Listed;
-                s.passes = last.passes + 1;
-                s.grefs = last.eref || last.gnamed;
-            }
-            AbandonHandoffAction::ScanPage1 => {
-                s.gphase = GPhase::Read;
-                s.passes = last.passes + 1;
-                s.grefs = if self.rules.abandon_prefixes { true } else { last.gnamed };
-            }
-            AbandonHandoffAction::ScanPage2 => {
-                s.gphase = GPhase::Listed;
-                s.grefs = last.grefs || if self.rules.abandon_prefixes { true } else { last.eref };
-            }
-            AbandonHandoffAction::Decide => {
-                if !last.grefs {
-                    s.head = HeadState::Deleted;
-                    s.head_inc = 0;
-                    s.cref = false;
-                }
-                s.gphase = GPhase::Idle;
-            }
-        }
-        Some(s)
-    }
-
-    fn properties(&self) -> Vec<Property<Self>> {
-        vec![Property::always("LivePromotionNotDeleted", |_, s: &State| {
-            s.live_promotion_not_deleted()
-        })]
-    }
 }

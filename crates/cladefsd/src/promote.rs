@@ -77,11 +77,6 @@ impl State {
     pub(super) fn new() -> Self {
         Self { entries: Mutex::new(HashMap::new()) }
     }
-
-    /// Whether `path` currently has a promotion preparing, pre-copying, cutting over, or deleting.
-    pub(super) fn is_busy(&self, path: &Path) -> bool {
-        self.entries.lock().unwrap().contains_key(path)
-    }
 }
 
 enum Entry {
@@ -282,9 +277,6 @@ struct EphemeralMeta {
 }
 
 async fn read_meta(daemon: &Arc<Daemon>, path: &Path) -> Result<EphemeralMeta, Status> {
-    if crate::cells::exists(&path.join(crate::migration::MARKER)).await.map_err(control_errno)? {
-        return Err(control_errno(Errno::EBUSY));
-    }
     let promoting = crate::cells::exists(&path.join(local_cell::PROMOTING_MARKER))
         .await
         .map_err(control_errno)?;
@@ -293,48 +285,9 @@ async fn read_meta(daemon: &Arc<Daemon>, path: &Path) -> Result<EphemeralMeta, S
         .map_err(control_errno)?;
     let d = Arc::clone(daemon);
     let p = path.to_path_buf();
-    let meta = crate::cells::blocking(move || Ok(read_meta_local(&d, &p, promoting, promoted)))
+    crate::cells::blocking(move || Ok(read_meta_local(&d, &p, promoting, promoted)))
         .await
-        .map_err(control_errno)??;
-    if !meta.ephemeral {
-        return Ok(meta);
-    }
-    // Refuse promoting an ephemeral cell whose journal entry still records an incoming
-    // (`Receiving`, renamed into place before `host.accept()`) or outgoing (`HandedOver`) peer
-    // migration, or a forked ephemeral cell whose ownership entry is missing from the host journal
-    // (board 15005, review 236 finding 1216, review 323 finding 1894). Forked cells require
-    // `CLADEFSD_EPHEMERAL`; standalone disk cells may be created and promoted even when
-    // `CLADEFSD_EPHEMERAL` is unset (board 15048, review 241 finding 1247).
-    let host_res = ephemeral_host::host_on(&daemon.host);
-    match host_res {
-        Ok(host) => {
-            let entry = host.entry(meta.cell).await.map_err(|err| {
-                log::warn!("cladefsd: reading ephemeral journal for {}: {err:#}", meta.cell);
-                control_errno(Errno::EIO)
-            })?;
-            match entry {
-                Some(e)
-                    if crate::cells::same_dir_checked(&e.path, path)
-                        .await
-                        .map_err(control_errno)? =>
-                {
-                    if e.migrating.is_some() {
-                        return Err(control_errno(Errno::EBUSY));
-                    }
-                }
-                Some(_) => {
-                    return Err(control_errno(Errno::EBUSY));
-                }
-                None if meta.origin.is_some() => {
-                    return Err(control_errno(Errno::EBUSY));
-                }
-                None => {}
-            }
-        }
-        Err(Errno::ENOTSUP) if meta.origin.is_none() => {}
-        Err(err) => return Err(control_errno(err)),
-    }
-    Ok(meta)
+        .map_err(control_errno)?
 }
 
 fn read_meta_local(
@@ -411,27 +364,28 @@ fn ephemeral_incarnation(daemon: &Daemon, origin: Option<Origin>) -> Result<u64,
     match ephemeral_host::host_on(&daemon.host) {
         Ok(host) => Ok(host.incarnation()),
         // Standalone ephemeral disk cells can be created and promoted on daemons without
-        // `CLADEFSD_EPHEMERAL` (board 15048, review 241 finding 1247).
-        Err(Errno::ENOTSUP) if origin.is_none() => Ok(0),
+        // `CLADEFSD_EPHEMERAL` (board 15048, review 241 finding 1247), using the host's lazy
+        // incarnation matching `create_ephemeral`.
+        Err(Errno::ENOTSUP) if origin.is_none() => Ok(ephemeral_host::incarnation_on(&daemon.host)),
         Err(err) => Err(control_errno(err)),
     }
 }
 
-/// Checks that `cell`'s owning bucket storage format ratchet is at least `STORAGE_EPOCH_STATES`
+/// Checks that `cell`'s owning bucket storage format ratchet is at least `STORAGE_EPHEMERAL_HEAD`
 /// BEFORE writing any local prepare markers or tokens (board 15048, review 241 finding 1248,
-/// board 15200).
+/// board 15200, storage v11).
 async fn check_storage_gate(
     bucket: &RoutedBucket,
     cell: bucket_cell::layout::CellId,
     context: &str,
 ) -> Result<(), Status> {
     let storage = bucket.storage_for(cell).await.map_err(|err| bucket_err_status(context, err))?;
-    if storage < bucket_cell::layout::STORAGE_EPOCH_STATES {
+    if storage < bucket_cell::layout::STORAGE_EPHEMERAL_HEAD {
         return Err(bucket_err_status(
             context,
             bucket_cell::Error::FormatGated {
                 family: "storage",
-                needed: bucket_cell::layout::STORAGE_EPOCH_STATES,
+                needed: bucket_cell::layout::STORAGE_EPHEMERAL_HEAD,
                 gated: storage,
             },
         ));
@@ -1368,14 +1322,10 @@ async fn promote_live_memory_inner(
     let meta = read_meta(&daemon, &path).await?;
 
     // Already bucket-backed while live: idempotent retry if previously promoted, else ENOTSUP,
-    // without disturbing the running VM. Hold `taking(meta.cell)` across `retire_if_noted` so
-    // concurrent acceptance retries / releases cannot recreate a retired journal entry (review 357
-    // #2108).
+    // without disturbing the running VM.
     if !meta.ephemeral {
         cladefs_core::halt::clear_ephemeral_on(&daemon.host, meta.cell);
-        let _taking = crate::migration::target::taking(&daemon, meta.cell).await;
-        let retired = retire_if_noted(&daemon, meta.cell).await?;
-        if meta.promoted || retired {
+        if meta.promoted {
             return Ok(PromoteResult::empty(meta.cell));
         }
         return Err(bucket_backed_refusal("PromoteEphemeralCell"));
@@ -1509,9 +1459,6 @@ async fn promote_live_memory_inner(
                 } else {
                     drop(hold);
                 }
-                if meta.origin.is_some() {
-                    retire_if_noted(&daemon, meta.cell).await?;
-                }
                 spawn_mirror_if_needed(&daemon, &bucket, meta.cell, meta.origin);
                 Ok(result)
             }
@@ -1598,9 +1545,6 @@ async fn promote_live_memory_inner(
 /// than returning `None`) so [`hold_for_promote`] NEVER returns without holding
 /// `migration::target::taking(child)` (review 357 #2108, review 358 #2114).
 async fn read_cell_id(daemon: &Daemon, path: &Path) -> Result<CellId, Errno> {
-    if crate::cells::exists(&path.join(crate::migration::MARKER)).await? {
-        return Err(Errno::EBUSY);
-    }
     let peek = path.to_owned();
     let local = Arc::clone(daemon.host.local());
     crate::cells::blocking(move || {
@@ -1695,14 +1639,9 @@ async fn promote_inner(
             })
             .await
             .map_err(control_errno)?;
-            retire_if_noted(&daemon, meta.cell).await?;
             return Ok(PromoteResult::empty(meta.cell));
         }
-        // Always attempt ephemeral reference + journal cleanup before returning `Ok` so a retry
-        // after a transient retirement failure completes cleanup instead of short-circuiting on
-        // `meta.promoted` (review 236 finding 1221).
-        let retired = retire_if_noted(&daemon, meta.cell).await?;
-        if meta.promoted || retired {
+        if meta.promoted {
             return Ok(PromoteResult::empty(meta.cell));
         }
         return Err(bucket_backed_refusal("PromoteEphemeralCell"));
@@ -1765,11 +1704,7 @@ async fn promote_inner(
         finish_cutover(&daemon, &path, &meta, &bucket, &runtime, token, promoted, staged).await;
     let result = result?;
 
-    // Retire the ephemeral reference & journal entry now that the bucket Head + clone ref + local
-    // bucket-backed directory are all durably in place.
-    if meta.origin.is_some() {
-        retire_if_noted(&daemon, meta.cell).await?;
-    }
+    // Permanent `<parent>refs/<at>/<child>` stays untouched across promotion (storage v11).
     spawn_mirror_if_needed(&daemon, &bucket, meta.cell, meta.origin);
 
     Ok(result)
@@ -1821,24 +1756,6 @@ async fn drain_uploads(
     while let Some(handle) = uploads.pop_front() {
         collect_upload(handle, first_err).await;
     }
-}
-
-async fn retire_if_noted(daemon: &Daemon, cell: CellId) -> Result<bool, Status> {
-    let Ok(host) = ephemeral_host::host_on(&daemon.host) else {
-        return Ok(false);
-    };
-    let entry = host.entry(cell).await.map_err(|err| {
-        log::warn!("cladefsd: reading ephemeral journal for {cell}: {err:#}");
-        control_errno(Errno::EIO)
-    })?;
-    let Some(entry) = entry else {
-        return Ok(false);
-    };
-    host.retire(&entry).await.map_err(|err| {
-        log::warn!("cladefsd: retiring ephemeral reference of promoted {cell}: {err:#}");
-        control_errno(Errno::EIO)
-    })?;
-    Ok(true)
 }
 
 /// Runs blocking filesystem work while transferring ownership of `guard` into the blocking closure

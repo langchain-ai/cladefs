@@ -1164,9 +1164,7 @@ impl Collector {
             listed.objects.into_iter().filter(|(key, _)| key.starts_with(&origin_prefix)).collect();
         // Under `clones_record_first`, every live fork or promotion writes the child's head before
         // `<parent>/refs/<at>/<child>`. An unmarked fork reference whose child has no head at all
-        // (or names a different origin) has no child pass to retire it, so retiring it here keeps
-        // a lost origin from wedging the parent's pass in `Error::Lost` forever without deleting
-        // any data object (a deleted child with a head is still retired by the child's own pass).
+        // (or names a different origin) has no child pass to retire it (review 1468).
         if rules().clones_record_first {
             for key in listed.unmarked_forks {
                 if !key.starts_with(&origin_prefix) {
@@ -1570,7 +1568,10 @@ async fn survey(
     // cell's checkpoints, that the pass makes (TASK-395.16).
     let objects = listed.as_ref().map(|listed| &listed.objects);
     let checkpoints = Checkpoints::new(bucket, 0).listed(objects);
-    let mut record = read_pass_record(bucket, cell, objects).await?;
+    let (mut record, record_version) = match read_pass_record(bucket, cell, objects).await? {
+        Some((head, version)) => (Some(head), Some(version)),
+        None => (None, None),
+    };
     if shredded_cell
         && let Some(head) = &mut record
         && !head.deleted()
@@ -1584,7 +1585,15 @@ async fn survey(
     let mut reapable_reader_pins = BTreeSet::new();
     let mut saw_new_ref = false;
     let mut deferred = None;
-    let read = read_pass(bucket, &checkpoints, cell, &mut record, &mut live, writes);
+    let read = read_pass(
+        bucket,
+        &checkpoints,
+        cell,
+        &mut record,
+        record_version.as_ref(),
+        &mut live,
+        writes,
+    );
     let read = match read.await {
         // cladefs: a take mid-way: no origin read, the cell left whole ([`Pass::taking`]).
         Ok(()) if live.mid_take && rules().states_trusted => Ok(BTreeSet::new()),
@@ -1639,7 +1648,9 @@ async fn survey(
     // (board 15005, review 236 findings 1218-1219).
     let forking_elsewhere = record.as_ref().is_some_and(|record| {
         !record.deleted()
-            && (forked_from(record).is_some_and(|from| from != cell) || record.promoting.is_some())
+            && (forked_from(record).is_some_and(|from| from != cell)
+                || record.promoting.is_some()
+                || record.ephemeral_owner.is_some())
     });
     // If `referenced()` relisted an origin absent from `first_listing`, `listed.digest`
     // reflects the pre-reference state; recording it would let a later unmarked removal of
@@ -1676,6 +1687,7 @@ async fn read_pass(
     checkpoints: &Checkpoints<'_, impl Bucket>,
     cell: CellId,
     record: &mut Option<Head>,
+    record_version: Option<&bucket::Version>,
     live: &mut Live,
     writes: Writes,
 ) -> Result<(), Error> {
@@ -1689,7 +1701,7 @@ async fn read_pass(
         FORKING_PASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     if rules().collector_abandons {
-        abandon(bucket, cell, record, writes).await?;
+        abandon(bucket, cell, record, record_version, writes).await?;
     }
     // cladefs: a take mid-way (doc-33, rule `states_trusted`): nothing of the cell read further
     // nor deleted ([`Pass::taking`]), its states trusted by none. Record transitions run
@@ -1714,7 +1726,7 @@ async fn read_pass_record(
     bucket: &impl Bucket,
     cell: CellId,
     listed: Option<&BTreeMap<String, Meta>>,
-) -> Result<Option<Head>, Error> {
+) -> Result<Option<(Head, bucket::Version)>, Error> {
     let key = layout::head(cell);
     if let Some(objects) = listed
         && !objects.contains_key(&key)
@@ -1723,7 +1735,10 @@ async fn read_pass_record(
     }
     match bucket::get(bucket, &key).await? {
         None => Ok(None),
-        Some(object) => Ok(Some(trusted_record(bucket, cell, object).await?)),
+        Some(object) => {
+            let version = object.meta.version.clone();
+            Ok(Some((trusted_record(bucket, cell, object).await?, version)))
+        }
     }
 }
 
@@ -1944,7 +1959,12 @@ async fn fenced(bucket: &impl Bucket, cell: CellId, epoch: u64) -> Result<bool, 
 /// - an unpromoted ephemeral-promotion head (`head.promoting == Some(incarnation)`) whose host
 ///   incarnation has a decommissioned tombstone (board 15005, review 236 findings 1217-1219): ended
 ///   via [`lifecycle::abandon_promotion`] (which leaves the head untouched if cutover already
-///   cleared `promoting` or another host took over after migration); or
+/// Abandons:
+/// - an ephemeral or unpromoted-promotion cell (`head.ephemeral_owner` or `head.promoting` with
+///   `end == 0`) once `<child>head` alone shows every owning incarnation is decommissioned (for a
+///   pending `transfer`, BOTH `owner_inc` and `target_inc` must be decommissioned; for `Abort`,
+///   `owner_inc`; for `Accept`, `target_inc`), using a conditional CAS against the pre-check head
+///   version so no concurrent migration or promotion can be clobbered; or
 /// - a fork being made of a version that is gone, which it says is deleted then, or made, if that
 ///   came first ([`lifecycle::abandon`]); without `writes`, takes it as deleted, writing nothing
 ///   (TASK-476).
@@ -1952,68 +1972,51 @@ async fn abandon(
     bucket: &impl Bucket,
     cell: CellId,
     record: &mut Option<Head>,
+    record_version: Option<&bucket::Version>,
     writes: Writes,
 ) -> Result<(), Error> {
     let Some(head) = record.as_ref().filter(|head| !head.deleted()) else { return Ok(()) };
-    if let Some(incarnation) = head.promoting {
-        // Defense-in-depth alongside `Record::decode`: never abandon a non-empty head (board 15048,
-        // review 241 finding 1258), and skip decommission lookup for standalone `incarnation == 0`
-        // (review 241 finding 1247).
-        if head.end != 0 || incarnation == 0 {
-            return Ok(());
-        }
-        let mut gone = lifecycle::decommissioned(bucket, incarnation, cell).await?;
-        if !gone
-            && let Some(origin) = head.origin()
-            && layout::ephemeral_bucket(origin.parent) != layout::ephemeral_bucket(cell)
-        {
-            gone = lifecycle::decommissioned(bucket, incarnation, origin.parent).await?;
-        }
-        if !gone {
-            return Ok(());
-        }
-        // For a forked ephemeral cell, never flat-list `<parent>/refs/<at>/` across multiple pages
-        // to check whether another live incarnation holds `cell` (board 18894): a live migration
-        // across listing pages can hide both the new and old ephemeral references and wrongly
-        // abandon a live cell's staged head. Read `<parent>/refs/<at>/` via a single non-truncated
-        // delimiter page (`refs::list_origin_single_page`): if it fits in one atomic page, inspect
-        // direct objects to distinguish `cell`'s own staged clone reference from another live
-        // ephemeral incarnation; if truncated, fail closed and leave the staged head alone.
-        if let Some(origin) = head.origin() {
-            let Some(objects) =
-                crate::refs::list_origin_single_page(bucket, origin.parent, origin.at).await?
-            else {
-                return Ok(());
-            };
-            for meta in objects {
-                // Preserve `cell`'s staged head whenever ANY other incarnation still holds an
-                // ephemeral reference for `cell` — never consult `decommissioned(live_inc)` after
-                // the listing, because `live_inc` could have migrated `cell` to a newer live
-                // target and been decommissioned after the snapshot (review 1468 finding 6300).
-                // Truly dead ephemeral references are retired first by `decommission` or parent GC.
-                if let Kind::Ephemeral { parent, at, incarnation: live_inc, child } =
-                    layout::kind(&meta.key)
-                    && (parent, at, child) == (origin.parent, origin.at, cell)
-                    && live_inc != incarnation
-                {
-                    return Ok(());
+    if let Some(owner_inc) = head.ephemeral_owner.or(head.promoting) {
+        if head.end == 0 && owner_inc != 0 {
+            let is_dead = async |inc: u64| -> Result<bool, Error> {
+                if lifecycle::decommissioned(bucket, inc, cell).await? {
+                    return Ok(true);
                 }
+                if let Some(origin) = head.origin()
+                    && layout::ephemeral_bucket(origin.parent) != layout::ephemeral_bucket(cell)
+                    && lifecycle::decommissioned(bucket, inc, origin.parent).await?
+                {
+                    return Ok(true);
+                }
+                Ok(false)
+            };
+            let dead = match head.transfer.as_ref() {
+                None => is_dead(owner_inc).await?,
+                Some(transfer) => match transfer.decision() {
+                    None => {
+                        is_dead(owner_inc).await? && is_dead(transfer.target_incarnation()).await?
+                    }
+                    Some(layout::Decision::Abort) => is_dead(owner_inc).await?,
+                    Some(layout::Decision::Accept) => {
+                        is_dead(transfer.target_incarnation()).await?
+                    }
+                },
+            };
+            if dead {
+                let abandoned = match writes {
+                    Writes::Some => {
+                        let version = record_version.ok_or(Error::Left(Left::Reread))?;
+                        match lifecycle::abandon_ephemeral_at(bucket, cell, head, version).await? {
+                            Some(abandoned) => abandoned,
+                            None => return Err(Error::Left(Left::Reread)),
+                        }
+                    }
+                    Writes::None => lifecycle::ended_ephemeral_preview(head),
+                };
+                *record = Some(abandoned);
+                return Ok(());
             }
         }
-        let abandoned = match writes {
-            Writes::Some => lifecycle::abandon_promotion(bucket, cell, incarnation).await?.0,
-            Writes::None => {
-                let made = match head.made {
-                    crate::record::Made::Clone(origin) => {
-                        crate::record::Made::Forking { origin, version: 0 }
-                    }
-                    other => other,
-                };
-                Head { epoch: Head::FINAL, promoting: None, made, wal: None, ..head.clone() }
-            }
-        };
-        *record = Some(abandoned);
-        return Ok(());
     }
     let (Some(origin), Some(id)) = (head.origin(), head.forking()) else { return Ok(()) };
     if !version_gone(bucket, origin, id).await? {

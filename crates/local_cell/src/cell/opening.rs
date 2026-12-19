@@ -22,12 +22,6 @@ impl<D: Dir> Recovering<D> {
         self.dir.host()
     }
 
-    /// cladefs: its directory, shared: what an unborn cell's making record is kept in, and removed
-    /// from once its making ends, whatever opening of it is left by then (board 18522).
-    pub(crate) fn shared_dir(&self) -> Arc<D> {
-        Arc::clone(&self.dir)
-    }
-
     /// cladefs: the last commit its write-ahead log holds, if it holds any.
     pub fn last_commit_held(&self) -> Option<u64> {
         let segments = self.wal.segments.iter().map(|(footer, _)| &footer.contents);

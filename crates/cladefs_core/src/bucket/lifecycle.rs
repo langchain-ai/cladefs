@@ -485,8 +485,9 @@ impl Made {
         opening().take(self.at(name), capacity, cell, None).await.unwrap()
     }
 
-    /// A [`crate::read_only::VersionReader`] for the version on `bucket`: what the daemon uses on
-    /// every storage ratchet (including storage 5 and 6, before `STORAGE_READER_PINS`).
+    /// A [`crate::read_only::VersionReader`] for the version on `bucket` using a test external
+    /// hold so storage-v6 (`STORAGE_EPOCH_STATES`) restore-cost tests measure recovery without
+    /// acquiring a `ReaderPin`.
     async fn reader(&self, bucket: &Arc<RoutedBucket>) -> crate::read_only::VersionReader {
         let (cell, version) = self.version;
         let read = bucket_cell::states::read_trusted(&**bucket, cell).await.unwrap();
@@ -498,7 +499,7 @@ impl Made {
             version,
             head,
             None,
-            Arc::new(()),
+            local_cell::upload::VersionHold::external(Arc::new(())),
         )
         .await
         .unwrap()

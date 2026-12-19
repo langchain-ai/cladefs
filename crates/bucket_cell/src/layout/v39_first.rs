@@ -53,6 +53,7 @@ impl Record {
             level: level.map(v39::Fsync::into_current),
             wal: None,
             transfer: None,
+            ephemeral_owner: None,
         }
     }
 }

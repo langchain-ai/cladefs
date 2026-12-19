@@ -105,6 +105,13 @@ impl Read {
         Self { version: None, head: Ok(None), trusted: false }
     }
 
+    /// Reconstructs a `Read` from a previously observed head and its exact object version, so a
+    /// conditional CAS can be anchored to the pre-check version without retrying against newer
+    /// states.
+    pub(crate) fn from_observed(version: Version, head: Head) -> Self {
+        Self { version: Some(version), head: Ok(Some(head)), trusted: false }
+    }
+
     /// cladefs: what a trusted read found ([`crate::states::read_trusted`]): the head, and the
     /// version of its object, read twice unchanged if it is a record of 39; none if it has none.
     pub(crate) fn trusted(found: Option<(Version, Head)>) -> Self {
@@ -503,6 +510,9 @@ pub fn check_takeable_for(
     if head.shredded {
         return Err(crate::keys::shredded(cell));
     }
+    if head.ephemeral_owner.is_some() {
+        return Err(Error::Stale);
+    }
     // cladefs: an unpromoted ephemeral-promotion record carries `promoting: Some(incarnation)`
     // (board 15005) so no remote placement can take or write to it before cutover,
     // without overloading `token == u64::MAX` (review 236 finding 1220).
@@ -830,7 +840,25 @@ async fn write(
     write_record(bucket, cell, found, next, false).await
 }
 
-// Only handover::publish and handover::recover may advance a decision.
+/// Conditionally ends an abandoned ephemeral/promoting record against the exact pre-check version
+/// in `found` (`resolving: true` so a dead pending `transfer` can be cleared once all participating
+/// incarnations are decommissioned). Returns `Ok(None)` if the head changed concurrently.
+pub(crate) async fn abandon_record(
+    bucket: &impl Bucket,
+    cell: CellId,
+    found: &Read,
+    next: Head,
+) -> Result<Option<Held>, Error> {
+    match write_record(bucket, cell, found, next, true).await {
+        Ok(held) => Ok(Some(held)),
+        Err(Unwritten::Changed) => Ok(None),
+        Err(Unwritten::Refused(refused)) => Err(refused.into()),
+        Err(Unwritten::FormatGated(err)) => Err(err),
+    }
+}
+
+// Only handover::publish, handover::recover, handover::resolve_single, and abandon_record may
+// advance a decision or clear a transfer.
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 async fn write_record(
     bucket: &impl Bucket,
@@ -857,10 +885,19 @@ async fn write_record(
     if let Some(old) = found_head
         && (old.transfer.is_some() || next.transfer.is_some())
     {
-        if storage < layout::STORAGE_TRANSFER {
+        let needed = if old.ephemeral_owner.is_some()
+            || old.promoting.is_some()
+            || next.ephemeral_owner.is_some()
+            || next.promoting.is_some()
+        {
+            layout::STORAGE_EPHEMERAL_HEAD
+        } else {
+            layout::STORAGE_TRANSFER
+        };
+        if storage < needed {
             return Err(Unwritten::FormatGated(Error::FormatGated {
                 family: "storage",
-                needed: layout::STORAGE_TRANSFER,
+                needed,
                 gated: storage,
             }));
         }
@@ -872,6 +909,8 @@ async fn write_record(
                 || old.holder != next.holder
                 || old.token != next.token
                 || old.kind != next.kind
+                || old.ephemeral_owner != next.ephemeral_owner
+                || old.promoting != next.promoting
                 || next.shredded
                 || (old.transfer.is_some() && old.transfer != next.transfer))
         {

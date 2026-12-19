@@ -85,6 +85,13 @@ service Peer {
   // Forgets this host accepted the migration: its source let the cell go, and asks no more
   // (board 5734).
   rpc MigrateRelease(MigrateReleaseRequest) returns (MigrateReleaseResponse);
+
+  // Storage v11 unified ephemeral handover peer RPCs (backing the MigrateEphemeralCell /
+  // HandOverEphemeralCell / AbortEphemeralMigration facade over bucket-fenced Transfer CAS).
+  rpc PeerIncarnation(PeerIncarnationRequest) returns (PeerIncarnationResponse);
+  rpc PreCopyEphemeralHandover(PreCopyEphemeralHandoverRequest) returns (PreCopyEphemeralHandoverResponse);
+  rpc CancelEphemeralPreCopy(CancelEphemeralPreCopyRequest) returns (CancelEphemeralPreCopyResponse);
+  rpc ReceiveEphemeralHandover(ReceiveEphemeralHandoverRequest) returns (ReceiveEphemeralHandoverResponse);
 }
 
 // The versions of the format families a peer's calls carry (doc-28, board 10054): each family
@@ -336,3 +343,40 @@ message CheckCellHandoverRequest {
   bytes receiver = 5;
 }
 message CheckCellHandoverResponse {}
+
+message PeerIncarnationRequest {
+  string site = 1;
+}
+message PeerIncarnationResponse {
+  uint64 incarnation = 1;
+  string site = 2;
+}
+message PreCopyEphemeralHandoverRequest {
+  string site = 1;
+  bytes plan = 2;
+  string peer = 3;
+  uint32 max_rounds = 4;
+  uint64 stop_below_bytes = 5;
+}
+message PreCopyEphemeralHandoverResponse {
+  uint32 rounds = 1;
+  uint64 transferred_bytes = 2;
+  uint64 last_round_bytes = 3;
+  uint64 reused_bytes = 4;
+}
+message CancelEphemeralPreCopyRequest {
+  string site = 1;
+  bytes plan = 2;
+}
+message CancelEphemeralPreCopyResponse {}
+message ReceiveEphemeralHandoverRequest {
+  string site = 1;
+  bytes plan = 2;
+  string peer = 3;
+  repeated bytes digests = 4;
+}
+message ReceiveEphemeralHandoverResponse {
+  bytes receipt = 1;
+  uint64 transferred_bytes = 2;
+  uint64 reused_bytes = 3;
+}

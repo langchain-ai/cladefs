@@ -34,7 +34,6 @@ mod capacity;
 mod delete;
 mod fork;
 mod hold;
-mod making;
 mod open;
 mod stat;
 mod wal;
@@ -43,7 +42,6 @@ pub(crate) use capacity::*;
 pub(crate) use delete::*;
 pub(crate) use fork::*;
 pub(crate) use hold::*;
-pub(crate) use making::*;
 pub(crate) use open::*;
 pub(crate) use stat::*;
 pub(crate) use wal::*;
@@ -131,27 +129,6 @@ pub(super) fn cell_dir_key(path: &Path) -> PathBuf {
             _ => path.to_owned(),
         }
     })
-}
-
-/// How long [`sync_unuploaded`] waits before trying a failed upload again, at first, and at most.
-const UNUPLOADED_RETRY_FIRST: std::time::Duration = std::time::Duration::from_millis(100);
-const UNUPLOADED_RETRY_MOST: std::time::Duration = std::time::Duration::from_secs(10);
-
-/// Delay between retries of pending uploads and tombstone removal.
-struct Backoff {
-    next: std::time::Duration,
-    most: std::time::Duration,
-}
-
-impl Backoff {
-    fn unuploaded() -> Self {
-        Self { next: UNUPLOADED_RETRY_FIRST, most: UNUPLOADED_RETRY_MOST }
-    }
-
-    async fn wait(&mut self) {
-        tokio::time::sleep(self.next).await;
-        self.next = (self.next * 2).min(self.most);
-    }
 }
 
 #[cfg(all(any(test, feature = "testing"), not(madsim)))]

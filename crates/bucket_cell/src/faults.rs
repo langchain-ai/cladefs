@@ -429,7 +429,9 @@ impl Faulty {
             return Err(object_store::Error::Generic { store: "Faulty", source });
         }
         let answered = write.await;
-        written().insert(location.clone(), tokio::time::Instant::now());
+        if answered.is_ok() {
+            written().insert(location.clone(), tokio::time::Instant::now());
+        }
         answered
     }
 

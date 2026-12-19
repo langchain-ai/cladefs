@@ -392,18 +392,6 @@ impl<B: Bucket> RoutedBucket<B> {
 }
 
 impl RoutedBucket<ObjectBucket> {
-    /// Single dispatch for a unique reader reference. A replay could
-    /// resurrect it after the owner observed and deleted the first PUT.
-    pub async fn create_reader_reference(&self, key: &str) -> Result<(), Error> {
-        let member = self.member(key).await?;
-        member
-            .as_ref()
-            .unwrap_or(&self.home)
-            .put_once(key, bytes::Bytes::new(), PutMode::Create)
-            .await
-            .map(drop)
-    }
-
     /// Requests and bytes of the home bucket.
     pub fn stats(&self) -> Stats {
         self.home.stats()
@@ -712,19 +700,6 @@ impl<B: Bucket> Bucket for RoutedBucket<B> {
             Some(member) => member.put(key, bytes, mode).await,
             None => self.home.put(key, bytes, mode).await,
         }
-    }
-
-    async fn rewritable(&self, key: &str) {
-        match self.member(key).await {
-            Ok(Some(member)) => member.rewritable(key).await,
-            // Out of reach: spaced as this bucket's writes are; the write itself goes to its own
-            // bucket, which answers for it.
-            Ok(None) | Err(_) => self.home.rewritable(key).await,
-        }
-    }
-
-    fn rewrites_spaced(&self) -> bool {
-        self.home.rewrites_spaced()
     }
 
     async fn delete(&self, key: &str) -> Result<(), Error> {

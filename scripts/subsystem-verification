@@ -29,7 +29,7 @@ madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_
   object_bucket/errors.rs object_bucket/options.rs object_bucket/probe.rs
   object_bucket/s3_multipart.rs object_bucket/stats.rs
   objectid.rs passed.rs peer.rs reader_pin.rs record.rs recovery.rs routed.rs
-  s3_server.rs states.rs sweep.rs testing.rs trace.rs waits.rs wal.rs writer.rs
+  s3_server.rs states.rs sweep.rs testing.rs trace.rs wal.rs writer.rs
 # Inline cleanup also ships with hostile listing bounds (bucket_cell::cleanup::tests),
 # shuttle close/drain/handoff schedules (local_cell::upload::shuttle_tests),
 # transient bucket refusal recovery (cladefsd::tests::transient), and hand mutants.
@@ -43,6 +43,7 @@ e2e //crates/bucket_cell:bucket_cell_test bucket_cell/src/head/handover.rs one_d
   head/handover.rs
 e2e //crates/bucket_cell:bucket_cell_test bucket_cell/src/golden.rs every_frozen_version_is_read
   layout/v41.rs
+  layout/v42.rs
 hostile //crates/bucket_cell:bucket_cell_test bucket_cell/src/golden.rs transfer_reserves_room_for_either_decision_with_unknown_fields
   layout/transfer.rs
 hostile //crates/bucket_cell:bucket_cell_test bucket_cell/src/metadata.rs what_means_nothing_is_refused
@@ -181,8 +182,6 @@ shuttle //crates/cladefsd:cladefsd_shuttle_test cladefsd/src/cells.rs exclusive_
   cells.rs
   cells/capacity.rs cells/delete.rs cells/fork.rs cells/hold.rs cells/open.rs cells/stat.rs
   cells/wal.rs
-madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs a_local_forks_making_left_by_a_drain_is_made_by_the_next_boot
-  cells/making.rs
 shuttle //crates/cladefsd:cladefsd_shuttle_test cladefsd/src/export.rs a_waiting_export_cannot_reuse_a_slot_removed_during_stop
   export.rs
 shuttle //crates/cladefsd:cladefsd_shuttle_test cladefsd/src/drain.rs drain_waits_for_admitted_calls_and_their_cleanup
@@ -323,7 +322,7 @@ madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_
 crate spec_models harness
 e2e //crates/spec_models:spec_models_test spec_models/src/lib.rs placed_parts_model_and_mutations_hold
   bucket.rs buckets.rs check.rs dax_revocation.rs ephemeral.rs fdisk_reclaim.rs host_migration.rs
-  lib.rs liveness.rs part_slabs.rs placed_parts.rs promote.rs reader_pins.rs version_readers.rs
+  lib.rs liveness.rs part_slabs.rs placed_parts.rs promote.rs reader_pins.rs
   wal.rs
 e2e //crates/spec_models:spec_models_runner_test spec_models/src/bin/spec_models.rs cli_dispatches_placed_parts_spec
   bin/spec_models.rs

@@ -90,28 +90,41 @@ impl Transfer {
         (self.0.holder, self.0.token, self.0.wal)
     }
 
+    /// Destination host incarnation for an ephemeral or promoting cell hand-over (layout 43+).
+    pub fn target_incarnation(&self) -> u64 {
+        self.0.holder
+    }
+
     pub(super) fn check(&self, record: &Record) -> Result<(), Error> {
         let target = &self.0;
-        if target.members.is_empty()
+        let common_invalid = target.members.is_empty()
             || target.members.len() > 64
             || !target.members.is_sorted_by(|a, b| a.0 < b.0)
             || target.members.iter().any(|&(id, swaps)| id == 0 || swaps >= u64::MAX - 4)
-            || record.epoch == 0
-            || record.epoch >= super::Head::FINAL - 2
             || record.deleted()
             || record.shredded
-            || record.promoting.is_some()
-            || record.holder == 0
             || !matches!(record.kind, Some(Kind::Disk | Kind::Memory | Kind::Sqlite))
             || target.group == [0; 16]
             || target.holder == 0
-            || target.holder == record.holder
-            || target.token <= record.token
-            || target.wal.is_some_and(|wal| !is_valid_wal_uuid(wal) || Some(wal) == record.wal)
-            || ((record.level == Some(Fsync::Wal) || record.wal.is_some()) && target.wal.is_none())
             || matches!(record.made, crate::record::Made::Forking { .. })
-            || record.level == Some(Fsync::FastWal)
-        {
+            || record.level == Some(Fsync::FastWal);
+        let mode_invalid = if let Some(owner_inc) = record.ephemeral_owner.or(record.promoting) {
+            owner_inc == 0
+                || target.holder == owner_inc
+                || target.token != 0
+                || target.wal.is_some()
+                || record.wal.is_some()
+        } else {
+            record.epoch == 0
+                || record.epoch >= super::Head::FINAL - 2
+                || record.holder == 0
+                || target.holder == record.holder
+                || target.token <= record.token
+                || target.wal.is_some_and(|wal| !is_valid_wal_uuid(wal) || Some(wal) == record.wal)
+                || ((record.level == Some(Fsync::Wal) || record.wal.is_some())
+                    && target.wal.is_none())
+        };
+        if common_invalid || mode_invalid {
             return Err(Error::Corrupt("invalid pending hand-over".into()));
         }
         // Unknown fields survive read/modify/write. Check the canonical

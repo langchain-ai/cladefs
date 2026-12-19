@@ -621,14 +621,9 @@ pub(crate) async fn take_disk_cell_open(
     Ok(made)
 }
 
-/// cladefs: makes `minted`, a new cell whose ID its bucket's allocator just gave
-/// ([`new_managed_cell`]), in its canonical directory `path` on `daemon`, which must not exist
-/// (`EEXIST`), of `capacity` bytes, placed at `token` if given, of `kind`, with the upload
-/// interval and `fsync` level asked for (board 16305, doc-33 "Cells made off the bucket path",
-/// board 16717): made on the host, its head created by its opening, in the background at the
-/// Ordered level, and closed behind, the daemon's drain waiting for it, so that making it waits
-/// for no bucket. Its next opening here waits for that close, and goes on from its taking with no
-/// take.
+/// Creates the minted cell `minted` in its canonical directory `path` on `daemon` (which must not
+/// exist, `EEXIST`), synchronously creating its claimed bucket head before making the local
+/// directory live and returning. Its next opening here reuses the cached taking with no take.
 pub(crate) async fn create_minted_with_fsync(
     daemon: &Arc<Daemon>,
     path: PathBuf,
@@ -662,11 +657,7 @@ pub(crate) async fn create_minted_with_fsync(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(cell_dir_key(&path), interval);
     }
-    let cleanup = daemon.cleanup_work.track();
-    drop(daemon.spawn(async move {
-        let _cleanup = cleanup;
-        closing.await;
-    }));
+    closing.await;
     Ok(made)
 }
 

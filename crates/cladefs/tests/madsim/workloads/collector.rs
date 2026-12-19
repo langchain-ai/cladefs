@@ -200,10 +200,6 @@ pub(crate) async fn healed(healed: &Healed<'_>) -> Result<(), String> {
     }
     let node = collector_node(healed.bucket, HEALED_AT);
     let bucket = healed.bucket.clone();
-    if quiesced && !healed.profile.kept.ephemeral {
-        let fenced = bucket.clone();
-        node.spawn(async move { crate::retire_fenced_readers(&fenced).await }).await.unwrap()?;
-    }
     if quiesced {
         // Every host is now fenced; any remaining `ReaderPin` was orphaned by a host crash
         // during attrition or a fault-window open retry and is reaped by the collector once

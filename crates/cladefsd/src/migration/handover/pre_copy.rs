@@ -24,7 +24,7 @@ pub(crate) struct PreCopy {
 
 struct Grant {
     key: Key,
-    token: u64,
+    mode: Mode,
     epoch: u64,
     stop: watch::Sender<()>,
     at: Instant,
@@ -58,16 +58,24 @@ pub(crate) async fn allow(d: &Arc<Daemon>, req: Option<CellHandover>) -> Result<
     use bucket_cell::Bucket as _;
     let mut grants = Vec::new();
     for m in &p.cells {
-        if b.storage_for(m.cell).await.map_err(failed)? < bucket_cell::layout::STORAGE_TRANSFER {
+        let needed = match m.mode {
+            Mode::Persistent { .. } => bucket_cell::layout::STORAGE_TRANSFER,
+            Mode::Ephemeral { .. } => bucket_cell::layout::STORAGE_EPHEMERAL_HEAD,
+        };
+        if b.storage_for(m.cell).await.map_err(failed)? < needed {
             return Err(errno(Errno::ENOTSUP));
         }
         let h = held(&b, m.cell).await?.head;
-        if h.transfer.is_some()
-            || h.token != m.source
-            || h.deleted()
-            || h.shredded
-            || (h.level == Some(Fsync::Wal)) != m.wal.is_some()
-        {
+        let matches = match m.mode {
+            Mode::Persistent { source_token, wal, .. } => {
+                h.token == source_token && (h.level == Some(Fsync::Wal)) == wal.is_some()
+            }
+            Mode::Ephemeral { source_inc, .. } => {
+                h.end == 0
+                    && (h.ephemeral_owner == Some(source_inc) || h.promoting == Some(source_inc))
+            }
+        };
+        if h.transfer.is_some() || !matches || h.deleted() || h.shredded {
             return Err(stale());
         }
         cells::managed_cell_dir(pool(d)?, m.cell).await.map_err(errno)?;
@@ -75,7 +83,7 @@ pub(crate) async fn allow(d: &Arc<Daemon>, req: Option<CellHandover>) -> Result<
             m.cell,
             Grant {
                 key: p.live,
-                token: m.source,
+                mode: m.mode,
                 epoch: h.epoch,
                 stop: watch::channel(()).0,
                 at: Instant::now(),
@@ -90,14 +98,14 @@ pub(super) fn authorized(
     d: &Daemon,
     cell: CellId,
     key: &[u8],
-) -> Result<(u64, u64, watch::Receiver<()>), Status> {
+) -> Result<(Mode, u64, watch::Receiver<()>), Status> {
     let mut grants = d.migrations.pre_copy.grants.lock().unwrap();
     let grant = grants.get_mut(&cell).ok_or_else(stale)?;
     if grant.key != key || grant.at.elapsed() >= super::super::idle_on(d) {
         return Err(stale());
     }
     grant.at = Instant::now();
-    Ok((grant.token, grant.epoch, grant.stop.subscribe()))
+    Ok((grant.mode, grant.epoch, grant.stop.subscribe()))
 }
 
 // Revoke while a read is acquiring its hold or blocked on the wire.

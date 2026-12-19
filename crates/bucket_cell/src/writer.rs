@@ -36,12 +36,6 @@
 //! acknowledged, the versions cut, dropped and shared, its checkpoints and its fast WAL, it names
 //! in its states, written lazily, one at a time, each built on the one before, each counted by a
 //! GET.
-//!
-//! cladefs: a take with something to carry may open lazily ([`Open::Lazy`], doc-33 Take steps 3-5,
-//! board 16161): open once it froze and recovered, serving and committing with no state and no GET
-//! on the open's path; its first state's PUT starts in the background ([`Writer::settle`] drives
-//! it), and nothing is acknowledged, nor any other state written, before a GET of the record sent
-//! after that PUT returned finds the claim still (rule `state_before_ack`).
 
 use crate::bucket::{self, Bucket, Created};
 use crate::fetch::{Budget, Limits, Priority};
@@ -67,64 +61,6 @@ const OWN_AT_ONCE: usize = 32;
 /// them, with nothing else to name (doc-33): so that a take's walk past the newest state's end
 /// stays short.
 const STATE_EVERY: u64 = 256;
-
-/// cladefs: the longest a lazy open's first state is held back by BUGGIFY ([`Writer::first_state`],
-/// board 17464): past the ~11 s a trusted read waits out a take mid-way ([`states::read_trusted`]'s
-/// pauses) more often than not, so that a reader of the cell meanwhile, a fork of its version being
-/// made among them, finds it mid-take for good ([`Error::Raced`]), as it finds a cell whose taker
-/// died between its claim and its first state until the next take.
-const FIRST_STATE_HOLD: std::time::Duration = std::time::Duration::from_secs(30);
-
-/// cladefs: how a writer of a claim of a record of layout 39 with something to carry opens its
-/// taking (doc-33, Take steps 3-5; spec_models::bucket's `openLazy`). A first claim, which opened the cell
-/// at once, and a head of 38 open as they did.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Open {
-    /// Its first state written, then the record read, before it serves: what a host whose WAL
-    /// holds some of the cell needs, as its open acknowledges and trims that WAL's prefix the cell
-    /// holds (rule `wal_acks_after_state`), opens eagerly.
-    /// `stateFirst`), whose takeover the lazy open is not modelled against.
-    Eager,
-    /// Open once recovered, its first state's PUT in the background, counted by its first
-    /// acknowledgement's GET or by one of its own ([`Writer::settle`]): what a take on another
-    /// host, holding no WAL of the cell, the migration, saves two round trips by. A cell with an
-    /// active fast WAL opens eagerly though.
-    Lazy,
-}
-
-/// cladefs: a lazy open's first state ([`Open::Lazy`]): its PUT, begun at the open, and whether a
-/// GET of the record sent after it returned found the claim still.
-struct First {
-    /// Retained handle to the shared first-state PUT future. Cleared once counted, stopped, or
-    /// abandoned ([`Writer::abandon_first`]) so a cancelled caller never leaves a partially-polled
-    /// `states::create` future (and any `ObjectBucket` `Turns` slot it acquired) pinned in memory
-    /// while the `Writer` stays alive.
-    put: std::sync::Mutex<
-        Option<futures::future::Shared<futures::future::BoxFuture<'static, Result<(), Error>>>>,
-    >,
-    counted: std::sync::atomic::AtomicBool,
-    /// The versions its claim found named, by the newest state, with no take mid-way:
-    /// acknowledged, unlike those its take's walk found cut past that state's end, until the first
-    /// state counts.
-    named: Vec<layout::Version>,
-    /// The lazy first state's [`crate::cleanup::CountedState`], held here until `count_first`
-    /// confirms a `states::count` GET succeeded (rule `writer_counts`, board 18874).
-    pending_counted: std::sync::Mutex<Option<crate::cleanup::CountedState>>,
-}
-
-impl First {
-    fn put(
-        &self,
-    ) -> Option<futures::future::Shared<futures::future::BoxFuture<'static, Result<(), Error>>>>
-    {
-        self.put.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
-    }
-
-    fn clear_put(&self) {
-        let dropped = self.put.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-        drop(dropped);
-    }
-}
 
 /// cladefs: a state of a writer's, as [`Writer::write_state`] builds it: the head it names and
 /// the versions it names that its writer cut; numbered once it is to be written
@@ -328,8 +264,6 @@ pub struct Writer<B: Bucket> {
     holder: u64,
     /// cladefs: the keys of its cell's epochs (doc-33, Keys), its own's among them.
     paths: layout::Paths,
-    /// cladefs: its lazy open's first state, until a GET counted it ([`Open::Lazy`]).
-    first: Option<First>,
     /// Count of in-flight offloaded `spawn_blocking` [`Body::read`] closures (incremented before
     /// submission and decremented only after `body`, `res`, and `grant` have all dropped), so
     /// uploader teardown can wait for detached blocking reads to drain before releasing
@@ -575,24 +509,7 @@ impl<B: Bucket> Writer<B> {
         let taking = head::Taking { holder, token, ..head::Taking::default() };
         let (held, keys) = crate::keys::taking(&*bucket, kms, cell, read, taking).await?;
         let ring = crate::keys::ring(&*bucket, &keys, cell, &held.head, true).await?;
-        Self::holding(bucket, cell, held, None, ring, Open::Eager).await
-    }
-
-    /// [`Writer::open_under`], opening lazily ([`Open::Lazy`]): its first state, written in the
-    /// background, counted by its first acknowledgement or [`Writer::settle`].
-    #[cfg(any(test, feature = "testing"))]
-    pub async fn open_lazily(
-        bucket: Arc<B>,
-        cell: CellId,
-        holder: u64,
-        token: u64,
-    ) -> Result<Self, Error> {
-        let kms = crate::keys::testing::host_kms();
-        let read = head::read(&*bucket, cell).await?;
-        let taking = head::Taking { holder, token, ..head::Taking::default() };
-        let (held, keys) = crate::keys::taking(&*bucket, &kms, cell, read, taking).await?;
-        let ring = crate::keys::ring(&*bucket, &keys, cell, &held.head, true).await?;
-        Self::holding(bucket, cell, held, None, ring, Open::Lazy).await
+        Self::holding(bucket, cell, held, None, ring).await
     }
 
     /// [`Writer::open_under`] the tests' KMS (`keys::testing`): every test's writer encrypts
@@ -617,17 +534,15 @@ impl<B: Bucket> Writer<B> {
     /// first: freezes where the epoch it goes on from ends ([`states::freeze`]), recovers to there,
     /// writes its first state, carrying what it froze, and reads the record, which must be its
     /// claim still; it acknowledges nothing before. A first claim, which opened the cell at once,
-    /// has nothing to freeze. Opening lazily (`open`, [`Open::Lazy`]), it is open once recovered,
-    /// its first state's PUT begun but not awaited.
+    /// has nothing to freeze.
     pub async fn holding(
         bucket: Arc<B>,
         cell: CellId,
         held: Held,
         before: Option<Recovered>,
         keys: Arc<Ring>,
-        open: Open,
     ) -> Result<Self, Error> {
-        Self::holding_with_cleanup(bucket, cell, held, before, keys, open, true).await
+        Self::holding_with_cleanup(bucket, cell, held, before, keys, true).await
     }
 
     /// Like [`Writer::holding`], specifying up front whether this writer will run inline cleanup
@@ -640,7 +555,6 @@ impl<B: Bucket> Writer<B> {
         mut held: Held,
         before: Option<Recovered>,
         keys: Arc<Ring>,
-        open: Open,
         track_cleanup: bool,
     ) -> Result<Self, Error> {
         // Its take's steps boxed, the freeze, the recovery and the first state (board 16360): each
@@ -648,15 +562,6 @@ impl<B: Bucket> Writer<B> {
         // and every future up an opening's chain holding it, as large, each copied two or three
         // times into its poll's frame in a debug build: past a madsim test thread's stack.
         let opens_later = std::mem::take(&mut held.opens_later);
-        // The versions its claim's read found named, acknowledged if no take was mid-way then: the
-        // newest state its predecessor's, the epoch before its own, or the 38 head this claim
-        // converted. Else a newer predecessor's state may land yet, naming versions another
-        // take loses (review 739): none listed until its first state counts.
-        let trusted = match held.head.state {
-            Some((of, _)) => of.checked_add(1) == Some(held.head.epoch),
-            None => held.head.legacy.is_some() && held.head.paths.from == held.head.epoch,
-        };
-        let claimed_versions = if trusted { held.head.versions.clone() } else { Vec::new() };
         // The footers its freeze's walk read, which its recovery reads no more, and any
         // predecessor-epoch leftovers its freeze already listed (board 18874, step 4).
         let mut walked = recovery::Footers::new();
@@ -758,8 +663,7 @@ impl<B: Bucket> Writer<B> {
                 });
             }
         }
-        let lazy = open == Open::Lazy;
-        let mut writer = Self {
+        let writer = Self {
             bucket,
             cell,
             epoch,
@@ -798,141 +702,13 @@ impl<B: Bucket> Writer<B> {
             storage: std::sync::atomic::AtomicU32::new(storage),
             holder,
             paths,
-            first: None,
             blocking_reads: Arc::new(tokio::sync::watch::channel(0usize).0),
         };
-        match (opens_later, lazy) {
-            (false, _) => {}
-            // Its first state's PUT begun, counted before anything is acknowledged.
-            (true, true) => writer.first = Some(writer.first_state(claimed_versions).await?),
+        if opens_later {
             // Its first state, then the GET: open, or taken over since, opened nothing.
-            (true, false) => Box::pin(writer.write_state(true, |head| head)).await?,
+            Box::pin(writer.write_state(true, |head| head)).await?;
         }
         Ok(writer)
-    }
-
-    /// cladefs: a lazy open's first state ([`Open::Lazy`], doc-33 Take step 4): what it froze
-    /// and carries, its `end` the frozen one, as an eager open's would be; its PUT begun in the
-    /// background, the writer holding it as written, its next state numbered after it.
-    async fn first_state(&self, named: Vec<layout::Version>) -> Result<First, Error> {
-        let mut held = self.held.lock().await;
-        let prepared = self.prepare_state(&held, |head| head)?;
-        let n = self.numbered();
-        let state = layout::EpochState::of(&prepared.next, self.epoch, n);
-        let (bucket, cell) = (self.bucket.clone(), self.cell);
-        let put = async move {
-            failpoint!("writer::first_state");
-            // cladefs: BUGGIFY (board 17464, doc-24): the first state long after the claim, as a
-            // paused process writes it, the cell mid-take meanwhile, past a trusted read's patience.
-            if crate::buggify!(0.1) {
-                crate::buggify::hold(FIRST_STATE_HOLD).await;
-            }
-            states::create(&*bucket, cell, &state).await
-        };
-        let put =
-            futures::FutureExt::shared(Box::pin(put) as futures::future::BoxFuture<'static, _>);
-        let mut pending_counted =
-            prepared.extents.as_ref().filter(|(end, _)| *end == prepared.next.end).map(
-                |(_, extents)| {
-                    let mut head = prepared.next.clone();
-                    head.state = Some((self.epoch, n));
-                    crate::cleanup::CountedState { head, extents: extents.clone() }
-                },
-            );
-        // `first_state` has not yet been counted by `states::count`: hold `pending_counted` in
-        // `First` until `count_first` confirms the GET (rule `writer_counts`).
-        let install_now = !rules().writer_counts;
-        self.landed_state_inner(&mut held, prepared, n, install_now)?;
-        if install_now {
-            pending_counted = None;
-        }
-        Ok(First {
-            put: std::sync::Mutex::new(Some(put)),
-            counted: std::sync::atomic::AtomicBool::new(false),
-            named,
-            pending_counted: std::sync::Mutex::new(pending_counted),
-        })
-    }
-
-    /// cladefs: whether its taking counts: opened eagerly, or its lazy open's first state counted
-    /// by a GET ([`Writer::settle`]). Until then nothing it recovered may be told uploaded: the
-    /// segments its take walked past the newest state's end may yet be lost to a take going on
-    /// from a late state of an earlier epoch.
-    pub fn counted(&self) -> bool {
-        self.uncounted().is_none()
-    }
-
-    /// cladefs: its lazy open's first state, if no GET counted it yet.
-    fn uncounted(&self) -> Option<&First> {
-        let first = self.first.as_ref()?;
-        (!first.counted.load(std::sync::atomic::Ordering::Acquire)).then_some(first)
-    }
-
-    /// Drops the retained handle to a lazy open's first-state PUT future when the writer's caller
-    /// stops or abandons uploading, so a cancelled background settle cannot keep a partially-polled
-    /// `states::create` future (or an `ObjectBucket` `Turns` slot it acquired) alive for the
-    /// remaining lifetime of this `Writer`.
-    pub fn abandon_first(&self) {
-        if let Some(first) = &self.first {
-            first.clear_put();
-        }
-    }
-
-    async fn await_first(&self, first: &First) -> Result<(), Error> {
-        let Some(put) = first.put() else {
-            if first.counted.load(std::sync::atomic::Ordering::Acquire) {
-                return Ok(());
-            }
-            if let Some(error) = self.inner().stopped.clone() {
-                return Err(error);
-            }
-            return Err(self.stop(Error::Fenced));
-        };
-        put.await.map_err(|error| self.stop(error))
-    }
-
-    /// cladefs: counts its lazy open's first state ([`Open::Lazy`], doc-33 Take step 5): its PUT
-    /// awaited, then a GET of the record, which must find the claim still; a writer taken over
-    /// stops, having acknowledged nothing. What a writer with nothing to commit counts it by, its
-    /// host driving it at the open, so that a cell opened only to be read is not left mid-take.
-    /// Nothing to do for one that opened eagerly, or whose first acknowledgement counted it.
-    pub async fn settle(&self) -> Result<(), Error> {
-        let Some(first) = self.uncounted() else { return Ok(()) };
-        if let Some(error) = &self.inner().stopped {
-            return Err(error.clone());
-        }
-        self.await_first(first).await?;
-        if first.counted.load(std::sync::atomic::Ordering::Acquire) {
-            return Ok(());
-        }
-        if let Err(error) = states::count(&*self.bucket, self.cell, (self.epoch, self.holder)).await
-        {
-            return Err(self.stop(error));
-        }
-        self.count_first(first)
-    }
-
-    /// cladefs: `first`, counted by a GET that found the claim still: unless the writer stopped
-    /// meanwhile, another of its GETs finding it taken over, whose answer then came first (review
-    /// 739; spec_models::bucket's `Ready` where a GET's answer applies). Under the lock that stops it.
-    fn count_first(&self, first: &First) -> Result<(), Error> {
-        let pending =
-            first.pending_counted.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-        {
-            let mut inner = self.inner();
-            if let Some(error) = &inner.stopped {
-                return Err(error.clone());
-            }
-            if inner.track_cleanup
-                && let Some(counted) = pending
-                && inner.counted_state.is_none()
-            {
-                inner.counted_state = Some(counted);
-            }
-            first.counted.store(true, std::sync::atomic::Ordering::Release);
-        }
-        first.clear_put();
-        Ok(())
     }
 
     /// Uploads within `budget`, which it shares with other writers, a host's: each object read only
@@ -1102,7 +878,7 @@ impl<B: Bucket> Writer<B> {
     }
 
     /// Conditionally updates `Record::wal` on `<C>head` to `wal` (board 16717), respecting the
-    /// bucket's rewrite pacing (`Bucket::rewritable`) and `storage >= STORAGE_WAL` ratchet gate.
+    /// `storage >= STORAGE_WAL` ratchet gate.
     ///
     /// Returns `Ok(true)` if the head object was swapped, `Ok(false)` if `Record::wal` already
     /// equaled `wal`, `Err(Error::FormatGated)` if setting `Some(_)` before the bucket is ratcheted
@@ -1140,7 +916,6 @@ impl<B: Bucket> Writer<B> {
             }
         }
         failpoint!("writer::set_wal");
-        self.bucket.rewritable(&layout::head(self.cell)).await;
         let mut held = self.held.lock().await;
         if let Some(error) = &self.inner().stopped {
             return Err(error.clone());
@@ -1184,18 +959,14 @@ impl<B: Bucket> Writer<B> {
     }
 
     fn stop(&self, error: Error) -> Error {
-        let stopped = {
-            let mut inner = self.inner();
-            // Release any retained framed segment bodies immediately so a failed writer never holds
-            // uncharged upload payloads in memory after its budget slot is dropped (board 15048,
-            // review 241 finding 1253).
-            for pending in inner.pending.values_mut() {
-                pending.objects = None;
-            }
-            inner.stopped.get_or_insert(error).clone()
-        };
-        self.abandon_first();
-        stopped
+        let mut inner = self.inner();
+        // Release any retained framed segment bodies immediately so a failed writer never holds
+        // uncharged upload payloads in memory after its budget slot is dropped (board 15048,
+        // review 241 finding 1253).
+        for pending in inner.pending.values_mut() {
+            pending.objects = None;
+        }
+        inner.stopped.get_or_insert(error).clone()
     }
 
     /// Takes a segment, `objects`, as the next to upload ([`Writer::upload`]): one a cell closed,
@@ -1539,7 +1310,7 @@ impl<B: Bucket> Writer<B> {
 
     /// cladefs: lets go of the segments to `through`, acknowledged, applying them to its state;
     /// none once it stopped, its error then: an acknowledgement's GET answered after another of
-    /// its GETs found it taken over applies nothing (spec_models::bucket's `AckApplyWith`, `Ready`;
+    /// its GETs found it taken over applies nothing (specs/bucket's `AckApplyWith`, `Ready`;
     /// review 738).
     fn retire_locked(&self, inner: &mut Inner, through: u64) -> Result<(), Error> {
         if let Some(error) = &inner.stopped {
@@ -1581,24 +1352,21 @@ impl<B: Bucket> Writer<B> {
     /// acknowledgement reply path via [`Writer::periodic_state_due`] and
     /// [`Writer::write_periodic_state`] (board 16672).
     ///
-    /// Board 16543: when `prefix_before_get` holds, no lazy-open first state is uncounted
-    /// (`~s.lazy`), and a state write is already due for `(through, cuts)` (such as a live fork's
-    /// scratch version cut), fuse `PUT state` + `GET head` so a single confirmation `GET head`
-    /// counts BOTH the uploaded segment prefix `..=through` AND the state naming it (3 sequential
-    /// bucket requests `PUT seg -> PUT state -> GET head` instead of 4). The remaining 3 steps are
-    /// each strictly required by `crates/spec_models/src/bucket.rs` (`MayAck`, `WriteState`,
-    /// `prefix_before_get`, `states_trusted`): segments must land before a state names their `end`,
-    /// and the confirmation `GET head` must follow `PUT state` to prove the writer was not taken
-    /// over before either landed.
+    /// Board 16543: when `prefix_before_get` holds and a state write is already due for
+    /// `(through, cuts)` (such as a live fork's scratch version cut), fuse `PUT state` +
+    /// `GET head` so a single confirmation `GET head` counts BOTH the uploaded segment prefix
+    /// `..=through` AND the state naming it (3 sequential bucket requests `PUT seg -> PUT state ->
+    /// GET head` instead of 4). The remaining 3 steps are each strictly required by
+    /// `crates/spec_models/src/bucket.rs` (`WriteState`, `prefix_before_get`, `states_trusted`): segments
+    /// must land before a state names their `end`, and the confirmation `GET head` must follow
+    /// `PUT state` to prove the writer was not taken over before either landed.
     async fn acknowledge_by_get(&self) -> Result<Option<u64>, Error> {
         let Some(Naming { through, cuts, .. }) = self.naming()? else {
-            // Nothing new: what it recovered is acknowledged only once its lazy open's first
-            // state counts (review 739), and any retired version cuts or previously abandoned
-            // uncounted state publication must be counted before returning (review 850 #4978,
-            // review 914 #5339). Capture `acked` under the SAME `inner` lock as the barrier check
-            // so returning cannot race ahead to a newer segment whose version cut is still
-            // unpublished (review 918 #5367).
-            self.settle().await?;
+            // Nothing new: any retired version cuts or previously abandoned uncounted state
+            // publication must be counted before returning (review 850 #4978, review 914 #5339).
+            // Capture `acked` under the SAME `inner` lock as the barrier check so returning cannot
+            // race ahead to a newer segment whose version cut is still unpublished (review 918
+            // #5367).
             let (acked, due) = self.inline_barrier_snapshot();
             if due {
                 self.write_state(false, |head| head).await?;
@@ -1606,13 +1374,7 @@ impl<B: Bucket> Writer<B> {
             return Ok(acked);
         };
         failpoint!("writer::acknowledge");
-        // A lazy open's first state returned first, so that this GET counts it with the prefix
-        // (rule `state_before_ack`; spec_models::bucket's `MayAck`, `CountsFirst`).
-        let first = self.uncounted().filter(|_| rules().state_before_ack);
-        if first.is_none() && rules().prefix_before_get && self.state_due_for(through, &cuts)? {
-            // Ensure any lazy-open first state is fully settled before writing a subsequent state
-            // (`spec_models::bucket`'s `WriteState`, `~s.lazy`).
-            self.settle().await?;
+        if rules().prefix_before_get && self.state_due_for(through, &cuts)? {
             let mut held = self.held.lock().await;
             let _in_flight = self.enter_in_flight_state();
             let prepared = self.prepare_state_with(&held, Some((through, &cuts)), |head| head)?;
@@ -1662,18 +1424,12 @@ impl<B: Bucket> Writer<B> {
             drop(_in_flight);
             drop(held);
         }
-        if let Some(first) = first {
-            self.await_first(first).await?;
-        }
         if let Err(error) = states::count(&*self.bucket, self.cell, (self.epoch, self.holder)).await
         {
             return Err(self.stop(error));
         }
-        if let Some(first) = first {
-            self.count_first(first)?;
-        }
         failpoint!("writer::counted");
-        // Without the rule, as spec_models::bucket's NoPrefixBeforeGet shows it needed: what was uploaded
+        // Without the rule, as specs/bucket's NoPrefixBeforeGet shows it needed: what was uploaded
         // by the GET's answer, segments that returned after it was sent among it.
         let (through, cuts) = match rules().prefix_before_get {
             true => (through, cuts),
@@ -1798,8 +1554,7 @@ impl<B: Bucket> Writer<B> {
     /// if acknowledged past, unless it changes nothing (or `force`, its taking's first): one at a
     /// time, under the head, each built on the one before, so that a drop, a checkpoint and a
     /// switch written at once lose no change counted. Created, then counted by a GET of the record
-    /// ([`states::count`]); a writer taken over stops. Never before its lazy open's first state
-    /// counted ([`Writer::settle`]; spec_models::bucket's `WriteState`, `~s.lazy`).
+    /// ([`states::count`]); a writer taken over stops.
     async fn write_state(
         &self,
         force: bool,
@@ -1814,7 +1569,6 @@ impl<B: Bucket> Writer<B> {
         only_if_periodic_due: bool,
         change: impl FnOnce(layout::Head) -> layout::Head,
     ) -> Result<(), Error> {
-        self.settle().await?;
         let mut held = self.held.lock().await;
         if only_if_periodic_due && self.inner().since_state < STATE_EVERY {
             return Ok(());
@@ -1953,7 +1707,7 @@ impl<B: Bucket> Writer<B> {
                     })
                     .collect()
             }
-            // Without the rule, as spec_models::bucket's NoDroppedNamed shows it needed: none.
+            // Without the rule, as specs/bucket's NoDroppedNamed shows it needed: none.
             false => Vec::new(),
         };
         next.state = held.head.state;
@@ -1980,20 +1734,10 @@ impl<B: Bucket> Writer<B> {
     /// cladefs: `prepared`, written as its `n`-th state, the writer's newest: `held`'s head, what
     /// it named let go of. None once the writer stopped, its error then:
     /// a state counted by a GET answered after another GET found it taken over names nothing
-    /// done (review 740; spec_models::bucket's `Ready` where a GET's answer applies).
+    /// done (review 740; specs/bucket's `Ready` where a GET's answer applies).
     fn landed_state(&self, held: &mut Held, prepared: Prepared, n: u64) -> Result<(), Error> {
-        self.landed_state_inner(held, prepared, n, true)
-    }
-
-    fn landed_state_inner(
-        &self,
-        held: &mut Held,
-        prepared: Prepared,
-        n: u64,
-        install_counted: bool,
-    ) -> Result<(), Error> {
         let mut inner = self.inner();
-        self.landed_state_locked_inner(&mut inner, held, prepared, n, install_counted)
+        self.landed_state_locked(&mut inner, held, prepared, n)
     }
 
     fn landed_state_locked(
@@ -2002,17 +1746,6 @@ impl<B: Bucket> Writer<B> {
         held: &mut Held,
         prepared: Prepared,
         n: u64,
-    ) -> Result<(), Error> {
-        self.landed_state_locked_inner(inner, held, prepared, n, true)
-    }
-
-    fn landed_state_locked_inner(
-        &self,
-        inner: &mut Inner,
-        held: &mut Held,
-        prepared: Prepared,
-        n: u64,
-        install_counted: bool,
     ) -> Result<(), Error> {
         if let Some(error) = &inner.stopped {
             return Err(error.clone());
@@ -2025,7 +1758,7 @@ impl<B: Bucket> Writer<B> {
         let end = next.end;
         next.state = Some((self.epoch, n));
         held.head = next;
-        if inner.track_cleanup && install_counted {
+        if inner.track_cleanup {
             let exact = match extents {
                 Some((captured_end, map)) if captured_end == end => Some(map),
                 _ if inner.state.through.map_or(0, |t| t.saturating_add(1)) == end => {
@@ -2213,39 +1946,23 @@ impl<B: Bucket> Writer<B> {
 
     /// cladefs: the cell's versions, as its head names them, as this writer last swapped it
     /// (doc-18, TASK-476): those its acknowledgements named, and those named before it took the
-    /// cell, but those dropped. cladefs: of a lazy open whose first state no GET counted yet, only
-    /// those its claim found named, by the newest state, acknowledged: a version cut by a segment
-    /// its take walked past that state's end is uploaded only once its first state counts
-    /// (doc-33 Take step 5, review 738). Never waits for a change of the head under way, which may
-    /// be waiting out the bucket ([`HeldLock::last`], board 17463).
+    /// cell, but those dropped. Never waits for a change of the head under way, which may be
+    /// waiting out the bucket ([`HeldLock::last`], board 17463).
     pub fn versions(&self) -> Vec<layout::Version> {
-        let versions = self.held.last().head.versions.clone();
-        self.counted_of(versions)
-    }
-
-    /// cladefs: `versions`, the writer's head's, but those not yet uploaded while its lazy open's
-    /// first state is uncounted ([`Writer::versions`]).
-    fn counted_of(&self, mut versions: Vec<layout::Version>) -> Vec<layout::Version> {
-        if let Some(first) = self.uncounted() {
-            versions.retain(|version| first.named.iter().any(|named| named.id == version.id));
-        }
-        versions
+        self.held.last().head.versions.clone()
     }
 
     /// cladefs: [`Writer::versions`], unless a change of its head is under way this instant, or one
     /// cancelled left a state written but uncounted ([`UncountedPub`]): what a test reads of it
-    /// without awaiting, its daemon's state taken at one instant (board 15001, doc-33 Take step 5),
-    /// which the change may already have written to the bucket. Returns `(versions, settled)`
-    /// where `settled` is `false` while lazy open's first state is still settling (`uncounted`) and
-    /// `versions` holds the already-counted subset (review 1031 #5659).
+    /// without awaiting, its daemon's state taken at one instant (board 15001), which the change
+    /// may already have written to the bucket.
     #[cfg(madsim)]
-    pub fn try_versions(&self) -> Option<(Vec<layout::Version>, bool)> {
+    pub fn try_versions(&self) -> Option<Vec<layout::Version>> {
         let versions = self.held.settled()?.head.versions.clone();
         if self.inner().uncounted_pub.is_some() {
             return None;
         }
-        let settled = self.uncounted().is_none();
-        Some((self.counted_of(versions), settled))
+        Some(versions)
     }
 
     /// cladefs: drops the versions `ids` names, those the cell's head names of them, and those of
@@ -2398,14 +2115,18 @@ impl<B: Bucket> Writer<B> {
     /// Returns `None` while stopped, before a state of this epoch has been written and counted
     /// (`writer_counts`), or if no counted snapshot is available.
     pub fn cleanup_snapshot(&self) -> Option<crate::cleanup::CleanupSnapshot> {
-        if rules().writer_counts && !self.counted() {
-            return None;
-        }
         let inner = self.inner();
         if inner.stopped.is_some() {
             return None;
         }
-        let counted = inner.counted_state.clone()?;
+        let counted = if rules().writer_counts {
+            inner.counted_state.clone()?
+        } else {
+            inner.counted_state.clone().unwrap_or_else(|| crate::cleanup::CountedState {
+                head: self.held.last().head.clone(),
+                extents: inner.state.extents.clone(),
+            })
+        };
         let candidates = inner
             .known_data
             .iter()

@@ -1190,18 +1190,13 @@ async fn generation_reads(
     gone(base, "a block it freed", freed_by_base, freed)
 }
 
-/// The incarnations the hosts running hold, each host's version readers' and its ephemeral
-/// cells': the references an operator retiring the hosts lost for good leaves alone.
+/// The ephemeral-cell incarnations the hosts running hold: the references an operator retiring
+/// the hosts lost for good leaves alone.
 async fn live_incarnations(healed: &Healed<'_>) -> Result<std::collections::BTreeSet<u64>, String> {
     use cladefs::cladefsd::control::proto::GetStatsRequest;
-    let handle = madsim::runtime::Handle::current();
     let mut live = std::collections::BTreeSet::new();
-    for (index, node) in healed.nodes.iter().enumerate() {
+    for index in 0..healed.nodes.len() {
         let host = index as u8 + 1;
-        let running = handle.get_node(node.id()).unwrap();
-        let reading =
-            async { crate::current_daemon().and_then(|daemon| daemon.reader_incarnation()) };
-        live.extend(running.spawn(reading).await.unwrap());
         let stating = healed.manager.spawn(async move {
             let asking = GetStatsRequest { leave_out_vms: true, ..GetStatsRequest::default() };
             crate::calling(
@@ -1258,14 +1253,38 @@ async fn settled(healed: &Healed<'_>, forks: &Forks) -> Result<(), String> {
         }
     }
     if healed.profile.collector {
-        // Hosts lost with their disks, as hosts replaced are, retired as an operator does: their
-        // readers' references, which no start of theirs can retire any more, are left standing
-        // over origins a pass may have collected before they landed (board 18857).
+        // Hosts lost with their disks, as hosts replaced are, retired as an operator does for
+        // their ephemeral cells.
         if healed.profile.lose {
             let live = live_incarnations(healed).await?;
             let bucket = healed.bucket.clone();
             let retiring = async move { crate::retire_readers_but(&bucket, &live).await };
             node.spawn(retiring).await.unwrap()?;
+        }
+        // Any `ReaderPin` orphaned by a host crash during attrition is reaped once `PIN_STALE`
+        // elapses (live `PinKeeper`s on surviving hosts keep refreshing theirs).
+        let check = healed.bucket.clone();
+        let has_reader_pin = node
+            .spawn(async move {
+                bucket_cell::bucket::list(&*check, "")
+                    .await
+                    .map(|metas| {
+                        metas.iter().any(|m| {
+                            matches!(
+                                bucket_cell::layout::kind(&m.key),
+                                bucket_cell::layout::Kind::ReaderPin { .. }
+                            )
+                        })
+                    })
+                    .map_err(|err| format!("listing bucket for orphaned reader pins: {err}"))
+            })
+            .await
+            .unwrap()?;
+        if has_reader_pin {
+            madsim::time::sleep(std::time::Duration::from_millis(
+                bucket_cell::reader_pin::PIN_STALE + 1,
+            ))
+            .await;
         }
         let bucket = healed.bucket.clone();
         let sweeping = async move { bucket_cell::testing::collect_until_quiet(&*bucket).await };

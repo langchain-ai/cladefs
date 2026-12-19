@@ -113,26 +113,9 @@ impl OpenCell {
     pub(super) async fn within_versions(&self, keep_last: Option<u32>) -> Result<(), Error> {
         let most = bucket_cell::layout::MAX_VERSIONS;
         if keep_last.is_some_and(|keep| (keep as usize) <= most) {
-            // Drain any asynchronous scratch-version drops from completed live forks BEFORE a
-            // windowed `make_version(Some(k))` cuts so a live host never trims an older user
-            // version behind a pending scratch version, and propagate any terminal failure that
-            // stopped the writer during the flush (review 850 #4981, review 853 #4997).
-            if let Some(uploader) = self.uploader.as_ref() {
-                uploader.flush_pending_drops().await;
-                self.uploading()?;
-            }
             return Ok(());
         }
-        let mut versions = self.versions().len();
-        if versions >= most
-            && let Some(uploader) = self.uploader.as_ref()
-        {
-            // Drain any asynchronous scratch-version drops from completed live forks before
-            // refusing a new version or fork with `EMLINK` (board 16542, review 853 #4997).
-            uploader.flush_pending_drops().await;
-            self.uploading()?;
-            versions = self.versions().len();
-        }
+        let versions = self.versions().len();
         if versions >= most {
             let why = format!("the cell has {versions} versions, the most it may: drop some");
             return Err(Error::new(anyhow::Error::new(Errno::EMLINK).context(why)));
@@ -182,25 +165,15 @@ impl OpenCell {
         VersionInfo::list(uploader.versions())
     }
 
-    /// Versions after recovery of an unfinished take has confirmed its first state.
-    pub async fn recovered_versions(&self) -> Result<Vec<VersionInfo>, Errno> {
-        let Some(uploader) = self.uploader.as_ref() else { return Ok(Vec::new()) };
-        Ok(VersionInfo::list(uploader.recovered_versions().await.map_err(upload_errno)?))
-    }
-
     /// cladefs: the IDs of the versions [`OpenCell::versions`] says, uploaded or not, unless its
     /// writer's head is busy this instant: what a test reads without awaiting, its daemon's state
-    /// taken at one instant (board 15001). Returns `(ids, settled)` where `settled` is `false`
-    /// while lazy open is still settling (review 1031 #5659).
+    /// taken at one instant (board 15001).
     #[cfg(madsim)]
-    pub fn try_versions(&self) -> Option<(BTreeSet<u64>, bool)> {
-        let Some(uploader) = self.uploader.as_ref() else { return Some((BTreeSet::new(), true)) };
-        let (versions, settled) = uploader.try_versions()?;
+    pub fn try_versions(&self) -> Option<BTreeSet<u64>> {
+        let Some(uploader) = self.uploader.as_ref() else { return Some(BTreeSet::new()) };
+        let versions = uploader.try_versions()?;
         let uploaded = versions.uploaded.into_iter().map(|version| version.id);
-        Some((
-            uploaded.chain(versions.local.into_iter().map(|(_, made)| made.id)).collect(),
-            settled,
-        ))
+        Some(uploaded.chain(versions.local.into_iter().map(|(_, made)| made.id)).collect())
     }
 
     /// cladefs: drops the versions `ids` names: the head names them no more, those not uploaded yet

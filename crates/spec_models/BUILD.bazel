@@ -58,7 +58,6 @@ _SPECS = [
     "fdisk-reclaim",
     "promote",
     "host-migration",
-    "version-readers",
     "part-slabs",
     "dax-revocation",
     "wal",

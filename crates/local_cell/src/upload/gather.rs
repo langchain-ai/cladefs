@@ -10,6 +10,7 @@ use crate::uploads::{Closed, ClosedOwn};
 use bucket_cell::{Body, Objects};
 use extent_device::ExtentId;
 use extent_frame::segment::{Footer, Location};
+use std::collections::BTreeMap;
 
 // The group limit is fixed. The budget and BUGGIFY only reduce the chunk size
 // within a repacked group, never the set of commits gathered together.

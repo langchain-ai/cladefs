@@ -24,9 +24,7 @@ pub(crate) async fn place(
     let promote_guard = crate::promote::guard_delete(daemon, &key)?;
     let _guards = (held, migration_guard, promote_guard);
     let host = daemon.host.clone();
-    if exists(&path.join(crate::migration::MARKER)).await?
-        || exists(&path.join(local_cell::PROMOTING_MARKER)).await?
-    {
+    if exists(&path.join(local_cell::PROMOTING_MARKER)).await? {
         return Err(Errno::EBUSY.into());
     }
     if !exists(&path).await? {
@@ -43,16 +41,16 @@ pub(crate) async fn place(
         Ok(())
     })
     .await?;
-    if check_ephemeral_owned(&daemon.host, &path, true).await? {
+    if is_ephemeral_dir(&path).await? {
         return Err(Errno::ENOTSUP.into());
     }
     let host = daemon.host.clone();
     let place_path = path.clone();
-    let meta = blocking(move || {
+    let (meta, hint) = blocking(move || {
         if bucket_cell::buggify_fault!("cells::place_io", 0.10) {
             return Err(Errno::EIO);
         }
-        Ok(local_cell::place_host_local_on(host.local(), &place_path, token, false)
+        Ok(local_cell::place_host_local_with_hint_on(host.local(), &place_path, token, false)
             .map_err(cladefs_core::Error::new)
             .map_err(|err| error_of(format_args!("placing {}", place_path.display()), err)))
     })
@@ -74,9 +72,10 @@ pub(crate) async fn place(
         };
         local_cell::upload::place_cell_on(
             daemon.host.local(),
-            &bucket,
+            &*bucket,
             meta.cell,
             meta.bucket.as_deref(),
+            hint,
             token,
         )
         .await

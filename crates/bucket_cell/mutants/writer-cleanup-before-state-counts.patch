@@ -1,22 +1,22 @@
-# Inline cleanup snapshots the writer's uncounted head and extents before its state counts
-# (violating rule `writer_counts`, board 18874): a lazy taker whose first state has not yet
-# been confirmed by a GET of the taking record can delete predecessor objects before taking
-# ownership of them.
+# Inline cleanup snapshots the writer's uncounted head and extents before any state counts
+# (violating rule `writer_counts`, board 18874): a writer whose epoch has not yet had a state
+# written and confirmed by a GET of the taking record can delete objects before a counted state
+# covers them.
 # Killer: cleanup::tests::take_leftovers_cleared_after_first_state_counts
 --- a/crates/bucket_cell/src/writer.rs
 +++ b/crates/bucket_cell/src/writer.rs
-@@ -2395,14 +2395,14 @@
-     /// Returns `None` while stopped, before a state of this epoch has been written and counted
-     /// (`writer_counts`), or if no counted snapshot is available.
-     pub fn cleanup_snapshot(&self) -> Option<crate::cleanup::CleanupSnapshot> {
--        if rules().writer_counts && !self.counted() {
--            return None;
--        }
-         let inner = self.inner();
+@@ -2120,14 +2120,10 @@
          if inner.stopped.is_some() {
              return None;
          }
--        let counted = inner.counted_state.clone()?;
+-        let counted = if rules().writer_counts {
+-            inner.counted_state.clone()?
+-        } else {
+-            inner.counted_state.clone().unwrap_or_else(|| crate::cleanup::CountedState {
+-                head: self.held.last().head.clone(),
+-                extents: inner.state.extents.clone(),
+-            })
+-        };
 +        let counted = inner.counted_state.clone().unwrap_or_else(|| crate::cleanup::CountedState {
 +            head: self.held.last().head.clone(),
 +            extents: inner.state.extents.clone(),

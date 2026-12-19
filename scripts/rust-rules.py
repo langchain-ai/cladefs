@@ -417,7 +417,6 @@ SYNC_HOST_FS_LEGACY_FILES = (
     "/cladefsd/src/run.rs",
     "/cladefsd/src/server.rs",
     "/cladefsd/src/telemetry.rs",
-    "/cladefsd/src/versions.rs",
     "/local_cell/src/deferral.rs",
     "/local_cell/src/dir.rs",
     "/local_cell/src/footprint.rs",
@@ -1000,7 +999,6 @@ RULES = [
     (flat_refs_list, [
         "writer-cleanup-flat-lists-refs",
         "collector-stale-pin-relist-flat-lists-refs",
-        "collector-abandon-flat-lists-refs",
         "collector-has-references-flat-lists-refs",
         "collector-needing-flat-lists-refs",
     ]),

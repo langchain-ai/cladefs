@@ -101,8 +101,7 @@ async fn wait_head_wal_cleared(
 
 /// Waits until `cell`'s take is done, its taker's first state landed (doc-33): a fork of one of
 /// its versions refuses a parent mid-take, its trusted read telling neither that the version is
-/// named nor that it is gone (`Raced`), and BUGGIFY holds a lazy open's first state up to 30 s
-/// (board 17464), past the fork's patience. The refusal reaches the caller as EIO, which says
+/// named nor that it is gone (`Raced`). The refusal reaches the caller as EIO, which says
 /// nothing of trying again (board 17584): until it does, a caller can't tell it to wait.
 async fn wait_take_done(
     bucket: &Arc<RoutedBucket>,

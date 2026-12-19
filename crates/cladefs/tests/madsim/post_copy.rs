@@ -718,6 +718,7 @@ async fn a_force_dropped_tail_cannot_be_migrated_back_into_service() {
             writer_epoch: barrier.writer_epoch,
             target_token: 12,
             target_wal: wal.to_vec(),
+            ..Default::default()
         }],
     };
     mgr.spawn(async move {
@@ -756,6 +757,7 @@ async fn handover_requires_the_quiesced_writer_even_after_upload() {
             writer_epoch: barrier.writer_epoch,
             target_token: 12,
             target_wal: vec![],
+            ..Default::default()
         }],
     };
     let mut short = plan.clone();
@@ -878,6 +880,7 @@ async fn retire_only_after_every_peer_has_ram_and_installed_cells() {
                 writer_epoch: barrier.writer_epoch,
                 target_token: 12,
                 target_wal: if n == 1 { wal.to_vec() } else { vec![] },
+                ..Default::default()
             });
         }
         plan.cells.sort_by_key(|c| c.cell);
@@ -1669,6 +1672,7 @@ async fn late_abort_does_not_fence_a_reopened_source_writer() {
             target_wal: wal.to_vec(),
             committed: barrier.committed,
             writer_epoch: barrier.writer_epoch,
+            ..Default::default()
         }],
     };
     let plan_a_prep = plan_a.clone();

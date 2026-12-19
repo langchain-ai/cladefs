@@ -477,18 +477,6 @@ pub(crate) async fn stop_all(daemon: &Arc<Daemon>) -> usize {
     failed
 }
 
-/// Disconnect only named exports on reader-host retirement.
-pub(crate) async fn stop_versions(daemon: &Arc<Daemon>) {
-    for (key, _) in daemon.exports.all() {
-        if key.1 != 0
-            && let Err(err) = stop(daemon, key, true).await
-            && err != Errno::ENOENT
-        {
-            log::error!("cladefsd: stopping retired version export {key:?}: {err}");
-        }
-    }
-}
-
 /// Number of active exports across all protocols.
 pub(crate) fn count(daemon: &Daemon) -> usize {
     daemon.exports.all().len()

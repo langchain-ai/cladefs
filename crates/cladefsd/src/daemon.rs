@@ -293,6 +293,8 @@ pub struct Daemon {
     pub(super) peers_served: peers::PartsServed,
     /// cladefs: this host's peer site (`[peers].site`), empty for the default unscoped site.
     pub(super) peer_site: OnceLock<String>,
+    /// cladefs: this host's peer address (`CLADEFSD_PEER_ADDRESS`) once peering starts.
+    pub(super) peer_address: OnceLock<String>,
     /// Idle timeout for incoming ephemeral cell migrations (`[peers].migration_idle_secs`).
     pub(super) migration_idle: OnceLock<std::time::Duration>,
     /// Outgoing and incoming ephemeral cell migration state.
@@ -330,13 +332,6 @@ pub struct Daemon {
     pub(super) transfer_refusals: AtomicU64,
     pub(super) malformed_messages: AtomicU64,
     pub(super) versions: crate::versions::Versions,
-    /// Canonical cell directory paths whose unborn `DeleteCell` has taken ownership of the
-    /// tombstone and is finishing `sync_dir`, `lifecycle::delete_as_made`, and local directory
-    /// removal in the background, scoped to the original directory `(dev, ino)` and tracking
-    /// whether the tombstone is already durably synced on disk (`Syncing` vs `Durable`; board
-    /// 16430, review 862 finding 5053, review 866 finding 5095).
-    pub(super) pending_unborn_deletes:
-        Mutex<std::collections::HashMap<PathBuf, cells::PendingUnbornDelete>>,
 }
 
 // SAFETY: Every field of `Daemon` is `Send + Sync`, verified exhaustively by
@@ -407,6 +402,7 @@ const _: () = {
             peers_update,
             peers_served,
             peer_site,
+            peer_address,
             migration_idle,
             migrations,
             promotions,
@@ -426,7 +422,6 @@ const _: () = {
             transfer_refusals,
             malformed_messages,
             versions,
-            pending_unborn_deletes,
         } = d;
         assert_send_sync(host);
         assert_send_sync(serving);
@@ -484,6 +479,7 @@ const _: () = {
         assert_send_sync(peers_update);
         assert_send_sync(peers_served);
         assert_send_sync(peer_site);
+        assert_send_sync(peer_address);
         assert_send_sync(migration_idle);
         assert_send_sync(migrations);
         assert_send_sync(promotions);
@@ -503,7 +499,6 @@ const _: () = {
         assert_send_sync(transfer_refusals);
         assert_send_sync(malformed_messages);
         assert_send_sync(versions);
-        assert_send_sync(pending_unborn_deletes);
     }
 };
 
@@ -573,6 +568,7 @@ impl Daemon {
             peers_update: tokio::sync::Mutex::new(()),
             peers_served: peers::PartsServed::default(),
             peer_site: OnceLock::new(),
+            peer_address: OnceLock::new(),
             migration_idle: OnceLock::new(),
             migrations: migration::State::new(),
             promotions: promote::State::new(),
@@ -592,20 +588,8 @@ impl Daemon {
             transfer_refusals: AtomicU64::new(0),
             malformed_messages: AtomicU64::new(0),
             versions: Default::default(),
-            pending_unborn_deletes: Mutex::new(std::collections::HashMap::new()),
         });
         server::register_daemon(&daemon);
-        // cladefs: a cell made here whose head was made after its last opening here closed,
-        // leaving commits not uploaded, synced in the background (board 16305).
-        let synced = Arc::downgrade(&daemon);
-        daemon.host.local().on_unuploaded(Arc::new(move |cell| {
-            if let Some(daemon) = synced.upgrade() {
-                crate::cells::sync_unuploaded(&daemon, cell);
-            }
-        }));
-        // What it waits for its bucket's backend serving no call counted, from before it opens its
-        // bucket (board 16307).
-        crate::grpc::charge_uncharged();
         daemon
     }
 

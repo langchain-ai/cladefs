@@ -74,16 +74,14 @@ pub(super) type Pages = Option<Arc<dyn PaginatedListStore>>;
 /// cladefs: what a bucket's URL reaches ([`reach`]).
 pub(crate) struct Reached {
     pub objects: Arc<dyn ObjectStore>,
-    /// Sibling cloud store with `max_retries = 0` for [`ObjectBucket::put_once`].
-    pub no_retry: Option<Arc<dyn ObjectStore>>,
     /// The same backend, which lists a level of keys a page a request, if it does: S3's, GCS's and
     /// Azure's, degraded as its objects are if they are ([`crate::faults::FaultyPages`]).
     pub pages: Pages,
     /// The prefix the URL names in it.
     pub prefix: String,
-    /// cladefs: how far apart its backend takes writes of one key ([`Rewrites`], TASK-690): GCS's
-    /// [`GCS_REWRITE_EVERY`], or a degraded backend's that refuses them faster
-    /// ([`crate::faults::Fault::rewrite_every`]).
+    /// cladefs: reactive cooldown duration applied after the backend returns a rate-limit error
+    /// (HTTP 429 or gRPC `ResourceExhausted`, [`Rewrites`], TASK-690): zero defaults to
+    /// [`GCS_REWRITE_EVERY`], or matches [`crate::faults::Fault::rewrite_every`] when degraded.
     pub rewrite_every: std::time::Duration,
     /// cladefs: its clock, as it dates objects (board 8467): the host's, of files and memory; of a
     /// cloud's, as its responses date them.
@@ -468,74 +466,63 @@ pub(crate) fn reach<V: AsRef<str>>(
     client: &Client,
 ) -> Result<Reached, String> {
     let url = url::Url::parse(url).map_err(|error| format!("{url}: {error}"))?;
-    let (backend, no_retry, pages, path, clock, file_create): (
-        Arc<dyn ObjectStore>,
-        Option<Arc<dyn ObjectStore>>,
-        _,
-        Path,
-        _,
-        FileCreate,
-    ) = match url.scheme() {
-        // cladefs: `object_store`'s own refuses conditional updates (TASK-165.1).
-        "file" => {
-            let dir = url.to_file_path().map_err(|()| format!("{url}: no directory"))?;
-            let local =
-                crate::local::Local::new(&dir).map_err(|error| format!("{url}: {error}"))?;
-            let (backend, pages) = {
-                let local = Arc::new(local);
-                (local.clone() as Arc<dyn ObjectStore>, Some(local as Arc<dyn PaginatedListStore>))
-            };
-            (backend, None, pages, Path::default(), Clock::Host, FileCreate::Standard)
-        }
-        _ => cloud(&url, options, client).map_err(|error| format!("{url}: {error}"))?,
-    };
-    let mut rewrite_every = rewrite_every_of(provider_of(url.as_str())?)?;
+    let (backend, pages, path, clock, file_create): (Arc<dyn ObjectStore>, _, Path, _, FileCreate) =
+        match url.scheme() {
+            // cladefs: `object_store`'s own refuses conditional updates (TASK-165.1).
+            "file" => {
+                let dir = url.to_file_path().map_err(|()| format!("{url}: no directory"))?;
+                let local =
+                    crate::local::Local::new(&dir).map_err(|error| format!("{url}: {error}"))?;
+                let (backend, pages) = {
+                    let local = Arc::new(local);
+                    (
+                        local.clone() as Arc<dyn ObjectStore>,
+                        Some(local as Arc<dyn PaginatedListStore>),
+                    )
+                };
+                (backend, pages, Path::default(), Clock::Host, FileCreate::Standard)
+            }
+            _ => cloud(&url, options, client).map_err(|error| format!("{url}: {error}"))?,
+        };
+    let mut rewrite_every = std::time::Duration::ZERO;
     // cladefs: degraded as the environment says, its pages too (board 5740).
-    let (objects, no_retry, pages, file_create): (
-        Arc<dyn ObjectStore>,
-        Option<Arc<dyn ObjectStore>>,
-        _,
-        FileCreate,
-    ) = match crate::faults::Faults::from_env()? {
-        Some(faults) => {
-            rewrite_every = rewrite_every.max(faults.now().rewrite_every);
-            let pages = pages.map(|pages| -> Arc<dyn PaginatedListStore> {
-                Arc::new(crate::faults::FaultyPages::new(pages, faults.clone()))
-            });
-            let no_retry = no_retry.map(|store| -> Arc<dyn ObjectStore> {
-                Arc::new(crate::faults::Faulty::new(store, faults.clone()))
-            });
-            let file_create = match file_create {
-                FileCreate::HttpS3 {
-                    s3,
-                    client,
-                    region,
-                    s3_express,
-                    skip_signature,
-                    multipart,
-                    faults: _,
-                } => FileCreate::HttpS3 {
-                    s3,
-                    client,
-                    region,
-                    s3_express,
-                    skip_signature,
-                    multipart,
-                    faults: Some(faults.clone()),
-                },
-                FileCreate::Standard => FileCreate::Standard,
-            };
-            (Arc::new(crate::faults::Faulty::new(backend, faults)), no_retry, pages, file_create)
-        }
-        None => (backend, no_retry, pages, file_create),
-    };
+    let (objects, pages, file_create): (Arc<dyn ObjectStore>, _, FileCreate) =
+        match crate::faults::Faults::from_env()? {
+            Some(faults) => {
+                rewrite_every = faults.now().rewrite_every;
+                let pages = pages.map(|pages| -> Arc<dyn PaginatedListStore> {
+                    Arc::new(crate::faults::FaultyPages::new(pages, faults.clone()))
+                });
+                let file_create = match file_create {
+                    FileCreate::HttpS3 {
+                        s3,
+                        client,
+                        region,
+                        s3_express,
+                        skip_signature,
+                        multipart,
+                        faults: _,
+                    } => FileCreate::HttpS3 {
+                        s3,
+                        client,
+                        region,
+                        s3_express,
+                        skip_signature,
+                        multipart,
+                        faults: Some(faults.clone()),
+                    },
+                    FileCreate::Standard => FileCreate::Standard,
+                };
+                (Arc::new(crate::faults::Faulty::new(backend, faults)), pages, file_create)
+            }
+            None => (backend, pages, file_create),
+        };
     let prefix = path.to_string();
-    Ok(Reached { objects, no_retry, pages, prefix, rewrite_every, clock, file_create })
+    Ok(Reached { objects, pages, prefix, rewrite_every, clock, file_create })
 }
 
 /// cladefs: what [`cloud`] reaches.
-pub(super) type Cloud =
-    (Arc<dyn ObjectStore>, Option<Arc<dyn ObjectStore>>, Pages, Path, Clock, FileCreate);
+pub(super) type Cloud = (Arc<dyn ObjectStore>, Pages, Path, Clock, FileCreate);
 
 /// The backend of a URL of a cloud's, or of memory, the same backend as it lists a level of keys a
 /// page a request, if it does, the path it names in it, as `object_store::parse_url_opts` makes
@@ -592,8 +579,7 @@ pub(super) fn cloud<V: AsRef<str>>(
         let built = Arc::new(built);
         (built.clone() as Arc<dyn ObjectStore>, Some(built as Arc<dyn PaginatedListStore>))
     }
-    let no_retry_cfg = || object_store::RetryConfig { max_retries: 0, ..Default::default() };
-    let (backend, no_retry, pages, clock, file_create) = match scheme {
+    let (backend, pages, clock, file_create) = match scheme {
         Scheme::Memory => {
             // cladefs: the simulation's cloud at this URL, if it serves one, which every host of
             // the simulation reaches by it (`crate::clouds`, board 14521); else a store of this
@@ -603,7 +589,7 @@ pub(super) fn cloud<V: AsRef<str>>(
             #[cfg(not(madsim))]
             let served: Option<Arc<dyn ObjectStore>> = None;
             let memory = served.unwrap_or_else(|| Arc::new(object_store::memory::InMemory::new()));
-            (memory, None, None, Clock::Host, FileCreate::Standard)
+            (memory, None, Clock::Host, FileCreate::Standard)
         }
         Scheme::AmazonS3 => {
             let allow_http = options.iter().any(|(k, v)| {
@@ -747,8 +733,6 @@ pub(super) fn cloud<V: AsRef<str>>(
                     format!("https://s3.{region}.amazonaws.com/{resolved_bucket}")
                 }
             };
-            let s3_no_retry: Arc<dyn ObjectStore> =
-                Arc::new(make_s3_builder()?.with_retry(no_retry_cfg()).build()?);
             let backend: Arc<dyn ObjectStore> = s3.clone();
             let pages: Pages = Some(s3.clone() as Arc<dyn PaginatedListStore>);
             let mut client_opts = client.options();
@@ -781,7 +765,7 @@ pub(super) fn cloud<V: AsRef<str>>(
                 },
                 faults: None,
             };
-            (backend, Some(s3_no_retry), pages, Clock::Served(served), file_create)
+            (backend, pages, Clock::Served(served), file_create)
         }
         Scheme::GoogleCloudStorage => {
             let probe = configured!(object_store::gcp::GoogleCloudStorageBuilder);
@@ -875,9 +859,7 @@ pub(super) fn cloud<V: AsRef<str>>(
             })?);
             let backend: Arc<dyn ObjectStore> = gcs.clone();
             let pages: Pages = Some(gcs as Arc<dyn PaginatedListStore>);
-            // It retries nothing itself: its no-retry store is itself.
-            let no_retry = backend.clone();
-            (backend, Some(no_retry), pages, Clock::Served(served), FileCreate::Standard)
+            (backend, pages, Clock::Served(served), FileCreate::Standard)
         }
         Scheme::MicrosoftAzure => {
             let builder = configured!(object_store::azure::MicrosoftAzureBuilder);
@@ -898,19 +880,14 @@ pub(super) fn cloud<V: AsRef<str>>(
             }
             let azure = builder.build()?;
             let (backend, pages) = paged(azure);
-            let no_retry: Arc<dyn ObjectStore> = Arc::new(
-                configured!(object_store::azure::MicrosoftAzureBuilder)
-                    .with_retry(no_retry_cfg())
-                    .build()?,
-            );
-            (backend, Some(no_retry), pages, Clock::Served(served), FileCreate::Standard)
+            (backend, pages, Clock::Served(served), FileCreate::Standard)
         }
         other => {
             let source = format!("no buckets of {other:?}").into();
             return Err(object_store::Error::Generic { store: "cladefs", source });
         }
     };
-    Ok((backend, no_retry, pages, path, clock, file_create))
+    Ok((backend, pages, path, clock, file_create))
 }
 
 /// Matches `object_store::config::Parse for bool` (case-insensitive `1`, `true`, `on`, `yes`, `y`)

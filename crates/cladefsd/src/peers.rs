@@ -88,15 +88,6 @@ const CONNECTIONS_MOST: usize = 1024;
 #[cfg(not(madsim))]
 const PEER_NAME: &str = "cladefs-peer";
 
-/// cladefs: the format family versions (current write version and oldest readable version) this
-/// daemon advertises when talking to peers (doc-28, board 10054): its cell directories'
-/// (`local_cell::FORMAT`), its cell records' (`crate::cell_dir::FORMAT`), its extent frames'
-/// (`extent_frame::FORMAT`), and its bucket's layout's (`bucket_cell::layout::FORMAT`).
-#[cfg(test)]
-pub(crate) fn current_formats() -> proto::Formats {
-    formats_for_ratchet(formats::Ratchet::default_current())
-}
-
 /// cladefs: the format versions advertised for `host`, honoring its loaded bucket storage ratchet
 /// (board 15048, review 241 finding 1242).
 pub(crate) fn formats_for_host(host: &cladefs_core::Host) -> proto::Formats {
@@ -214,6 +205,11 @@ impl Default for PeerGeneration {
 /// This daemon's configured peer site (`[peers].site`), empty for the default unscoped site.
 pub(crate) fn site_on(daemon: &Daemon) -> &str {
     daemon.peer_site.get().map_or("", String::as_str)
+}
+
+/// This daemon's peer listener address (`[peers].address`), if peers are served.
+pub(crate) fn address_on(daemon: &Daemon) -> Option<&str> {
+    daemon.peer_address.get().map(String::as_str)
 }
 
 /// Validates a peer site label (`""` for unscoped, else `1..=64` ASCII `[A-Za-z0-9._-]+`).
@@ -339,6 +335,8 @@ pub(super) async fn prepare_on(
     };
     let region = region.map_err(|err| failed(&err.to_string()))?;
     let site = site_on(daemon).to_owned();
+    // OnceLock: peer_address is set once per Daemon when peers are prepared.
+    let _ = daemon.peer_address.set(address.to_owned());
     if !site.is_empty() {
         *daemon.peers_generation.lock().unwrap() = PeerGeneration::Scoped;
     }
@@ -776,8 +774,12 @@ where
     fn call(&mut self, request: tonic::codegen::http::Request<B>) -> Self::Future {
         let service = match request.uri().path() {
             "/cladefs.peer.v1.Peer/GetPart" => &mut self.get_part,
-            "/cladefs.peer.v1.Peer/MigrateFile" => &mut self.file,
-            "/cladefs.peer.v1.Peer/MigrateHandOver" => &mut self.hand_over,
+            "/cladefs.peer.v1.Peer/MigrateFile" | "/cladefs.peer.v1.Peer/ReadCellTail" => {
+                &mut self.file
+            }
+            "/cladefs.peer.v1.Peer/MigrateHandOver"
+            | "/cladefs.peer.v1.Peer/PreCopyEphemeralHandover"
+            | "/cladefs.peer.v1.Peer/ReceiveEphemeralHandover" => &mut self.hand_over,
             _ => &mut self.small,
         };
         service.call(request)
@@ -1644,59 +1646,127 @@ impl proto::peer_server::Peer for Server {
         Err(Status::unimplemented("requires Linux userfaultfd"))
     }
 
+    async fn peer_incarnation(
+        &self,
+        request: Request<proto::PeerIncarnationRequest>,
+    ) -> Result<Response<proto::PeerIncarnationResponse>, Status> {
+        let req = request.into_inner();
+        if req.site != self.site {
+            return Err(Status::failed_precondition("different peer sites"));
+        }
+        let host = cladefs_core::ephemeral_host::host_on(&self.daemon.host)
+            .map_err(crate::control::status)?;
+        Ok(Response::new(proto::PeerIncarnationResponse {
+            incarnation: host.incarnation(),
+            site: self.site.clone(),
+        }))
+    }
+
+    async fn pre_copy_ephemeral_handover(
+        &self,
+        request: Request<proto::PreCopyEphemeralHandoverRequest>,
+    ) -> Result<Response<proto::PreCopyEphemeralHandoverResponse>, Status> {
+        use prost::Message as _;
+        let req = request.into_inner();
+        if req.site != self.site {
+            return Err(Status::failed_precondition("different peer sites"));
+        }
+        let plan = crate::control::proto::CellHandover::decode(req.plan.as_slice())
+            .map_err(|_| Status::invalid_argument("invalid cell handover plan"))?;
+        let resp = crate::migration::handover::pre_copy(
+            &self.daemon,
+            crate::control::proto::PreCopyCellHandoverRequest {
+                plan: Some(plan),
+                peer: req.peer,
+                max_rounds: req.max_rounds,
+                stop_below_bytes: req.stop_below_bytes,
+            },
+        )
+        .await?;
+        Ok(Response::new(proto::PreCopyEphemeralHandoverResponse {
+            rounds: resp.rounds,
+            transferred_bytes: resp.transferred_bytes,
+            last_round_bytes: resp.last_round_bytes,
+            reused_bytes: resp.reused_bytes,
+        }))
+    }
+
+    async fn cancel_ephemeral_pre_copy(
+        &self,
+        request: Request<proto::CancelEphemeralPreCopyRequest>,
+    ) -> Result<Response<proto::CancelEphemeralPreCopyResponse>, Status> {
+        use prost::Message as _;
+        let req = request.into_inner();
+        if req.site != self.site {
+            return Err(Status::failed_precondition("different peer sites"));
+        }
+        let plan = crate::control::proto::CellHandover::decode(req.plan.as_slice())
+            .map_err(|_| Status::invalid_argument("invalid cell handover plan"))?;
+        crate::migration::handover::cancel(&self.daemon, Some(plan)).await?;
+        Ok(Response::new(proto::CancelEphemeralPreCopyResponse {}))
+    }
+
+    async fn receive_ephemeral_handover(
+        &self,
+        request: Request<proto::ReceiveEphemeralHandoverRequest>,
+    ) -> Result<Response<proto::ReceiveEphemeralHandoverResponse>, Status> {
+        use prost::Message as _;
+        let req = request.into_inner();
+        if req.site != self.site {
+            return Err(Status::failed_precondition("different peer sites"));
+        }
+        let plan = crate::control::proto::CellHandover::decode(req.plan.as_slice())
+            .map_err(|_| Status::invalid_argument("invalid cell handover plan"))?;
+        let (receipt, transferred_bytes, reused_bytes) =
+            crate::migration::handover::receive(&self.daemon, Some(plan), req.peer, req.digests)
+                .await?;
+        Ok(Response::new(proto::ReceiveEphemeralHandoverResponse {
+            receipt,
+            transferred_bytes,
+            reused_bytes,
+        }))
+    }
+
     async fn migrate_prepare(
         &self,
-        request: Request<proto::MigratePrepareRequest>,
+        _request: Request<proto::MigratePrepareRequest>,
     ) -> Result<Response<proto::MigratePrepareResponse>, Status> {
-        let (incarnation, token) =
-            crate::migration::target::prepare(&self.daemon, request.into_inner()).await?;
-        Ok(Response::new(proto::MigratePrepareResponse {
-            incarnation,
-            token,
-            site: self.site.clone(),
-            streaming_migrate_file: true,
-        }))
+        Err(Status::unimplemented("legacy peer migration removed in storage v11; use CellHandover"))
     }
 
     async fn migrate_file(
         &self,
-        request: Request<tonic::Streaming<proto::MigrateFileRequest>>,
+        _request: Request<tonic::Streaming<proto::MigrateFileRequest>>,
     ) -> Result<Response<proto::MigrateFileResponse>, Status> {
-        crate::migration::target::file_stream(&self.daemon, request.into_inner()).await?;
-        Ok(Response::new(proto::MigrateFileResponse {}))
+        Err(Status::unimplemented("legacy peer migration removed in storage v11; use CellHandover"))
     }
 
     async fn migrate_hand_over(
         &self,
-        request: Request<proto::MigrateHandOverRequest>,
+        _request: Request<proto::MigrateHandOverRequest>,
     ) -> Result<Response<proto::MigrateHandOverResponse>, Status> {
-        let accepted =
-            crate::migration::target::hand_over(&self.daemon, request.into_inner()).await?;
-        Ok(Response::new(proto::MigrateHandOverResponse { accepted }))
+        Err(Status::unimplemented("legacy peer migration removed in storage v11; use CellHandover"))
     }
 
     async fn migrate_abort(
         &self,
-        request: Request<proto::MigrateAbortRequest>,
+        _request: Request<proto::MigrateAbortRequest>,
     ) -> Result<Response<proto::MigrateAbortResponse>, Status> {
-        crate::migration::target::abort(&self.daemon, request.into_inner()).await?;
-        Ok(Response::new(proto::MigrateAbortResponse {}))
+        Err(Status::unimplemented("legacy peer migration removed in storage v11; use CellHandover"))
     }
 
     async fn migrate_renew(
         &self,
-        request: Request<proto::MigrateRenewRequest>,
+        _request: Request<proto::MigrateRenewRequest>,
     ) -> Result<Response<proto::MigrateRenewResponse>, Status> {
-        crate::migration::target::renew(&self.daemon, request.into_inner().migration)?;
-        Ok(Response::new(proto::MigrateRenewResponse {}))
+        Err(Status::unimplemented("legacy peer migration removed in storage v11; use CellHandover"))
     }
 
     async fn migrate_release(
         &self,
-        request: Request<proto::MigrateReleaseRequest>,
+        _request: Request<proto::MigrateReleaseRequest>,
     ) -> Result<Response<proto::MigrateReleaseResponse>, Status> {
-        crate::migration::target::release(&self.daemon, request.into_inner().migration).await?;
-        Ok(Response::new(proto::MigrateReleaseResponse {}))
+        Err(Status::unimplemented("legacy peer migration removed in storage v11; use CellHandover"))
     }
 
     async fn get_part(

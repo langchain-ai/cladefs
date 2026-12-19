@@ -67,7 +67,7 @@ impl Head {
     /// Whether a writer may take the cell, and if not why: not once it is deleted; nor a fork of
     /// a version not yet made, which holds nothing and may be given up on.
     pub fn writable(&self) -> Result<(), Error> {
-        if self.transfer.is_some() {
+        if self.transfer.is_some() || self.ephemeral_owner.is_some() {
             return Err(Error::Stale);
         }
         if self.deleted() {
@@ -124,7 +124,7 @@ mod tests {
         );
         // Versions before 39 are refused (hotbed question 738).
         assert_eq!(FORMAT.oldest, 39);
-        assert_eq!(FORMAT.current, 42);
+        assert_eq!(FORMAT.current, 43);
         for format in 1u32..FORMAT.oldest {
             let mut older = bytes.clone();
             older[..4].copy_from_slice(&format.to_le_bytes());

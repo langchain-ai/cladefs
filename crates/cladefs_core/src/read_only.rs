@@ -65,10 +65,9 @@ pub(crate) struct BucketSnapshot {
     cell: CellId,
     state: Arc<State>,
     keys: Arc<Ring>,
-    /// Shared liveness state for the active GC pin (`None` for empty root cells or non-expiring
-    /// version readers).
+    /// Shared liveness state for the active expiring GC pin (`None` for empty root cells).
     pin_status: Option<Arc<PinStatus>>,
-    /// Set if the reader was explicitly retired (e.g. version reader incarnation retired).
+    /// Set if the reader was explicitly halted/retired.
     retired: AtomicBool,
 }
 
@@ -127,9 +126,9 @@ impl BucketSnapshot {
     }
 }
 
-/// A named cut has one recovered extent map, one private arena and a
-/// non-expiring reference. The extent cache can retain metadata after the
-/// last reader closes, but never owns the reference.
+/// A named cut has one recovered extent map, one private arena and an expiring
+/// [`bucket_cell::reader_pin::ReaderPin`] managed by `PinKeeper`. The extent cache can retain
+/// metadata after the last reader closes, but never owns the pin.
 pub struct VersionReader {
     reader: ReadOnlyCell,
     source: local_cell::upload::VersionSource,
@@ -144,7 +143,8 @@ impl std::ops::Deref for VersionReader {
 }
 
 impl VersionReader {
-    /// The caller published protection and revalidated this trusted head.
+    /// The caller acquired `hold` (e.g. an expiring `ReaderPin` managed by `PinKeeper`) and
+    /// revalidated this trusted head.
     pub async fn recover(
         host: Arc<crate::Host>,
         bucket: Arc<RoutedBucket>,
@@ -152,17 +152,18 @@ impl VersionReader {
         version: u64,
         head: bucket_cell::layout::Head,
         cache: Option<Arc<bucket_cell::cache::Cache>>,
-        protection: Arc<dyn Send + Sync>,
+        hold: local_cell::upload::VersionHold,
     ) -> Result<Self, Error> {
         let kind = head.kind.ok_or(Errno::ENOENT)?;
         let runtime = crate::bucket::runtime_on(&host).map_err(failure_err)?;
+        let pin_status = hold.pin_status().cloned();
         let (source, ring) = local_cell::upload::VersionSource::recover(
             bucket.clone(),
             cell,
             head,
             version,
             &runtime,
-            local_cell::upload::VersionHold::external(protection),
+            hold,
         )
         .await
         .map_err(failure_err)?;
@@ -196,7 +197,7 @@ impl VersionReader {
             cell,
             state,
             keys: ring,
-            pin_status: None,
+            pin_status,
             retired: AtomicBool::new(false),
         });
         let reader = ReadOnlyCell {
@@ -218,6 +219,11 @@ impl VersionReader {
 
     pub fn origin(&self) -> bucket_cell::layout::Origin {
         self.source.origin()
+    }
+
+    /// Bucket key of this version reader's active [`ReaderPin`], if backed by one.
+    pub fn pin_key(&self) -> Option<&str> {
+        self.source.pin_key()
     }
 
     /// Returns this version reader's private slab arena, if allocated.
@@ -319,27 +325,6 @@ impl VersionReader {
         }
     }
 
-    pub async fn fork_local(
-        &self,
-        path: &std::path::Path,
-        (cell, token): (CellId, Option<u64>),
-        opening: crate::Opening,
-    ) -> Result<crate::OpenCell, Error> {
-        let child = Self::child(cell);
-        let base = self.base(path)?;
-        let fork = self.source.local_fork(child).await?;
-        let opened = Box::pin(crate::host_cell::fork_local_with_on(
-            &self.host,
-            base,
-            (path, child, token),
-            |m| crate::cell_dir::inherit_version(&self.public, m),
-            opening.keeping.clone(),
-            fork,
-        ))
-        .await?;
-        Box::pin(crate::OpenCell::new(path, opened, opening)).await
-    }
-
     pub async fn fork_into(&self, path: &std::path::Path, cell: CellId) -> Result<(), Error> {
         crate::host_cell::fork_with_on(
             &self.host,
@@ -360,9 +345,9 @@ impl VersionReader {
     }
 
     pub fn retire(&self) {
-        // Every open view shares the snapshot but has its own DAX halt state.
+        // Every open view shares the snapshot (and its pin status) but has its own DAX halt state.
         self.snapshot.halt_pin_lost();
-        self.halt.halt(|| "version reader incarnation decommissioned".to_owned());
+        self.halt.halt(|| "version reader pin lost".to_owned());
     }
 
     pub(crate) fn source(&self) -> &local_cell::upload::VersionSource {
@@ -1047,7 +1032,7 @@ mod tests {
     use bucket_cell::collector::Collector;
     use bucket_cell::layout::{self, CellId, Kind as LayoutKind, NewVersion};
     use bucket_cell::object_bucket::ObjectBucket;
-    use bucket_cell::writer::{Open, Writer};
+    use bucket_cell::writer::Writer;
     use std::collections::BTreeSet;
 
     async fn setup_bucket_and_host()
@@ -1076,7 +1061,7 @@ mod tests {
         let (held, keys) =
             bucket_cell::keys::taking(&**bucket, kms, cell, read, taking).await.unwrap();
         let ring = bucket_cell::keys::ring(&**bucket, &keys, cell, &held.head, true).await.unwrap();
-        Writer::holding(Arc::clone(bucket), cell, held, None, ring, Open::Eager).await.unwrap()
+        Writer::holding(Arc::clone(bucket), cell, held, None, ring).await.unwrap()
     }
 
     async fn write_commit(
@@ -1249,7 +1234,7 @@ mod tests {
                 .await
                 .unwrap();
         let child_writer =
-            Writer::holding(Arc::clone(&bucket), child, child_held, None, child_ring, Open::Eager)
+            Writer::holding(Arc::clone(&bucket), child, child_held, None, child_ring)
                 .await
                 .unwrap();
         assert_eq!(child_writer.state().through, None, "child must have end == 0");

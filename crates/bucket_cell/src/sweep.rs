@@ -730,14 +730,6 @@ impl<B: Bucket> Bucket for Counted<B> {
         }
     }
 
-    fn rewritable(&self, key: &str) -> impl Future<Output = ()> + Send {
-        self.bucket.rewritable(key)
-    }
-
-    fn rewrites_spaced(&self) -> bool {
-        self.bucket.rewrites_spaced()
-    }
-
     fn now(&self) -> u64 {
         self.bucket.now()
     }

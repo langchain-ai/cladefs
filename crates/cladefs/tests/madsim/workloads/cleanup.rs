@@ -280,8 +280,9 @@ pub(crate) fn during(round: &Round<'_>) -> Vec<madsim::task::JoinHandle<()>> {
 /// Once healed (bucket fault-free, all hosts up, BEFORE `collector::healed` fences non-owner
 /// hosts):
 /// 1. Verify every pinned `VersionReader` opened during `during()` (including dropped versions)
-///    byte-for-byte, treating ANY read error (including `EIO` from a missing bucket object) as a
-///    hard failure, then drop the handle to release its reference.
+///    byte-for-byte, treating ANY read error other than `ESTALE` (reader's own monotonic lease
+///    expiry during a long outage) as a hard failure, then drop the handle to release its
+///    `ReaderPin`.
 /// 2. Verify every pinned read-only SQLite open from `during()` byte-for-byte, treating ANY read
 ///    error other than `ESTALE` (reader's own monotonic lease expiry) as a hard failure, then
 ///    close the handle to release its `ReaderPin`.
@@ -303,16 +304,21 @@ pub(crate) async fn healed(healed: &Healed<'_>) -> Result<(), String> {
             for (sequence, expected) in &before {
                 let extent = cladefs::ExtentId { cell: cell.id, sequence: *sequence };
                 let mut buf = vec![0u8; expected.len()];
-                reader.read_uncached(extent, 0, &mut buf).await.map_err(|errno| {
-                    format!(
-                        "pinned version reader {cell} v{version} extent {sequence} failed after \
-                         heal: {errno:?}"
-                    )
-                })?;
-                if buf != *expected {
-                    return Err(format!(
-                        "pinned version reader {cell} v{version} extent {sequence} mismatched"
-                    ));
+                match reader.read_uncached(extent, 0, &mut buf).await {
+                    Ok(()) if buf == *expected => {}
+                    Ok(()) => {
+                        return Err(format!(
+                            "pinned version reader {cell} v{version} extent {sequence} mismatched"
+                        ));
+                    }
+                    // Reader pin expired past PIN_LIVE during a long outage: expected halt.
+                    Err(cladefs::Errno::ESTALE) => break,
+                    Err(errno) => {
+                        return Err(format!(
+                            "pinned version reader {cell} v{version} extent {sequence} failed \
+                             after heal: {errno:?}"
+                        ));
+                    }
                 }
             }
             drop(reader);

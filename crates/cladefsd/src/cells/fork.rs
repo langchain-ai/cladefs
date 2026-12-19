@@ -227,20 +227,10 @@ pub(crate) fn fork_version<'a>(
     })
 }
 
-/// A local fork opens the protected cut while its own bucket protocol runs.
-#[cfg(test)]
-pub(crate) async fn fork_local(
-    daemon: &Arc<Daemon>,
-    of_version: (CellId, u64, Option<u64>),
-    into: (&Arc<crate::disks::ManagedDisk>, u64),
-    asked: (Option<u64>, u64),
-) -> Result<(CellId, PathBuf), CellError> {
-    fork_local_with_fsync(daemon, of_version, into, asked, bucket_cell::layout::Fsync::Ordered)
-        .await
-}
-
-/// Like [`fork_local`], setting the forked child's `fsync` durability level (board 16717).
-pub(crate) async fn fork_local_with_fsync(
+/// Synchronously forks `version` of `cell` into a new managed cell on `disk`, writing the child's
+/// bucket head and reference before returning, optionally placing at `token`, resizing to
+/// `capacity`, and stamping `fsync: Fsync::Wal`.
+pub(crate) async fn fork_version_with_fsync(
     daemon: &Arc<Daemon>,
     (cell, version, tenant): (CellId, u64, Option<u64>),
     (disk, child_tenant): (&Arc<crate::disks::ManagedDisk>, u64),
@@ -264,69 +254,83 @@ pub(crate) async fn fork_local_with_fsync(
         reader.prefetch_forks_prediction(child_tenant);
         // A fork failing by its cell, its host's disk full (hotbed review 500 #3138).
         fail::fail_point!("cladefsd::fork_kept", |_| Err(Errno::ENOSPC.into()));
+        reader.fork_into(&path, child).await.map_err(|err| {
+            error_of(format_args!("forking version {version:x} of {cell} to {child}"), err)
+        })
+    }
+    .await;
+    drop(reader);
+    if let Err(err) = forked {
+        drop(held);
+        if fresh {
+            retire_failed_fork(daemon, child, path, &err).await;
+        }
+        return Err(err);
+    }
+    if capacity == 0 && fsync != bucket_cell::layout::Fsync::Wal {
+        drop(held);
+        if let Some(token) = token
+            && let Err(err) = place(daemon, path.clone(), token).await
+        {
+            if fresh {
+                retire_failed_fork(daemon, child, path, &err).await;
+            }
+            return Err(err);
+        }
+        return Ok((child, path));
+    }
+    // Needs capacity resize and/or `Fsync::Wal` head stamping: place locally under `held` first
+    // (if requested) so the single open + take carries `token` and `level = Some(Wal)`, then
+    // resize and close cleanly.
+    let finished = async {
+        if let Some(token) = token {
+            let host = daemon.host.clone();
+            let place_path = path.clone();
+            blocking(move || {
+                Ok(local_cell::place_host_local_on(host.local(), &place_path, token, false)
+                    .map_err(cladefs_core::Error::new)
+                    .map_err(|err| error_of(format_args!("placing {}", place_path.display()), err)))
+            })
+            .await??;
+        }
         let opened = attached_detailed(daemon, &path, async |keeping| {
-            let keeping = local_cell::upload::Options { fsync, ..keeping };
+            let keeping = local_cell::upload::Options {
+                fsync,
+                wal_detach_idle: (fsync == bucket_cell::layout::Fsync::Wal)
+                    .then_some(local_cell::upload::WAL_DETACH_IDLE),
+                ..keeping
+            };
             let opening = Opening::keeping_on(
                 daemon.host.clone(),
                 keeping,
                 cladefs_core::ArenaChoice::BypassCache,
             )
             .guest(false);
-            reader.fork_local(&path, (child, token), opening).await
+            OpenCell::open_with(&path, opening).await
         })
         .await?;
-        Ok::<_, CellError>((Arc::new(opened), source_capacity))
+        let opened = Arc::new(opened);
+        let sized = match capacity {
+            0 => Ok(()),
+            capacity => ensure_capacity(&opened, capacity, source_capacity).await,
+        };
+        release(opened).await;
+        sized.map_err(|errno| {
+            log::warn!(
+                "cladefsd: sizing the fork {child} of version {version:x} of {cell}: {errno}"
+            );
+            CellError::from(errno)
+        })
     }
     .await;
-    drop(reader);
-    let (forked, source_capacity) = match forked {
-        Ok(forked) => forked,
-        Err(err) => {
-            // Its child, whose making may have begun as it opened (its opening failing after),
-            // retired: no ID answered, none of it left to pin the version (hotbed review 701
-            // #4352). Only one this call made: a directory there before it is another's.
-            drop(held);
-            if fresh {
-                retire_failed_fork(daemon, child, path, &err).await;
-            }
-            return Err(err);
+    drop(held);
+    if let Err(err) = finished {
+        if fresh {
+            retire_failed_fork(daemon, child, path, &err).await;
         }
-    };
-    // Sized as asked: a local commit, uploaded once its head is made (ForkCell's capacity, board
-    // 16305: fork, resize and place one call).
-    let sized = match capacity {
-        0 => Ok(()),
-        capacity => ensure_capacity(&forked, capacity, source_capacity).await,
-    };
-    if let Err(errno) = sized {
-        release(forked).await;
-        drop(held);
-        log::warn!("cladefsd: sizing the fork {child} of version {version:x} of {cell}: {errno}");
-        let err = CellError::from(errno);
-        retire_failed_fork(daemon, child, path, &err).await;
         return Err(err);
     }
-    // Closed behind, as a cell CreateCell makes is ([`create_minted`]): its head's making is left
-    // to its next opening here (`local_cell` takings), which waits for the close. At the Fast WAL
-    // level the close waits for its fork's protocol, its first state and its WAL's first append,
-    // which ForkCell does not (board 16393: one zonal append).
-    close_behind(daemon, forked);
-    drop(held);
     Ok((child, path))
-}
-
-/// cladefs: lets `open_cell` go, and, if this was its last reference, closes it in a task of its
-/// own, the daemon's drain waiting for it, the cell marked closing now, so that an opening of it
-/// after waits for the close: for a call that answers before a cell it made is closed (board
-/// 16393).
-pub(super) fn close_behind(daemon: &Daemon, open_cell: Arc<OpenCell>) {
-    let Some(cell) = Arc::into_inner(open_cell) else { return };
-    cell.mark_closing();
-    let cleanup = daemon.cleanup_work.track();
-    drop(daemon.spawn(async move {
-        let _cleanup = cleanup;
-        cell.close().await;
-    }));
 }
 
 /// cladefs: deletes `child`, at `path`, the new cell of a ForkCell that failed after making it,
@@ -599,7 +603,10 @@ pub(super) async fn acquire_for_fork(
     }
 }
 
-pub(crate) async fn fork_live_local_with_fsync(
+/// Synchronously forks the live cell at `from` into a new managed cell on `disk`, committing and
+/// uploading a temporary scratch version, running the bucket fork protocol, and dropping the
+/// scratch version before returning.
+pub(crate) async fn fork_live_with_fsync(
     daemon: &Arc<Daemon>,
     from: PathBuf,
     (disk, child_tenant): (&Arc<crate::disks::ManagedDisk>, u64),
@@ -608,16 +615,16 @@ pub(crate) async fn fork_live_local_with_fsync(
 ) -> Result<(CellId, PathBuf), CellError> {
     let key = cell_dir_key(&from);
     let was_kept = kept(daemon, &key).is_some();
-    match fork_live_local_held(daemon, &from, &key, (disk, child_tenant), token, fsync).await {
+    match fork_live_held(daemon, &from, &key, (disk, child_tenant), token, fsync).await {
         Err(err) if was_kept && cell_at_fault(err.errno) => {
-            fork_live_local_held(daemon, &from, &key, (disk, child_tenant), token, fsync).await
+            fork_live_held(daemon, &from, &key, (disk, child_tenant), token, fsync).await
         }
         forked => forked,
     }
 }
 
-/// cladefs: [`fork_live_local`]'s attempt on one acquired parent handle.
-pub(super) async fn fork_live_local_held(
+/// cladefs: [`fork_live_with_fsync`]'s attempt on one acquired parent handle.
+pub(super) async fn fork_live_held(
     daemon: &Arc<Daemon>,
     from: &Path,
     key: &Path,
@@ -641,63 +648,37 @@ pub(super) async fn fork_live_local_held(
             new_managed_cell_in(held.open_cell.bucket(), disk, child_tenant).await?;
         let child_held = hold_to_fork(daemon, &path).await?;
         let fresh = !exists(&path).await?;
-        let opened = attached_detailed(daemon, &path, async |keeping| {
-            let keeping = local_cell::upload::Options { fsync, ..keeping };
-            let opening = Opening::keeping_on(
-                daemon.host.clone(),
-                keeping,
-                cladefs_core::ArenaChoice::BypassCache,
-            )
-            .guest(false);
-            held.open_cell.fork_live_local(&path, (child, token), live, opening).await
-        })
-        .await;
-        match opened {
-            Ok(cladefs_core::open_cell::LiveForked::Local(opened)) => {
-                close_behind(daemon, Arc::new(opened));
-                drop(child_held);
-                Ok::<_, CellError>((child, path))
+        let res =
+            held.open_cell.fork_into_quiescent(&path, child, live).await.map_err(|err| {
+                error_of(format_args!("forking {} to {child}", from.display()), err)
+            });
+        drop(child_held);
+        if let Err(err) = res {
+            if fresh {
+                retire_failed_fork(daemon, child, path, &err).await;
             }
-            Ok(cladefs_core::open_cell::LiveForked::Synced) => {
-                drop(child_held);
-                if let Some(token) = token
-                    && let Err(err) = place(daemon, path.clone(), token).await
-                {
-                    if fresh {
-                        retire_failed_fork(daemon, child, path, &err).await;
-                    }
-                    return Err(err);
-                }
-                if fsync == bucket_cell::layout::Fsync::Wal
-                    && let Err(err) = set_fsync_wal(daemon, path.clone()).await
-                {
-                    if fresh {
-                        retire_failed_fork(daemon, child, path, &err).await;
-                    }
-                    return Err(err);
-                }
-                Ok((child, path))
-            }
-            Err(err) => {
-                drop(child_held);
-                if fresh {
-                    retire_failed_fork(daemon, child, path, &err).await;
-                }
-                Err(err)
-            }
+            return Err(err);
         }
+        if let Some(token) = token
+            && let Err(err) = place(daemon, path.clone(), token).await
+        {
+            if fresh {
+                retire_failed_fork(daemon, child, path, &err).await;
+            }
+            return Err(err);
+        }
+        if fsync == bucket_cell::layout::Fsync::Wal
+            && let Err(err) = set_fsync_wal(daemon, path.clone()).await
+        {
+            if fresh {
+                retire_failed_fork(daemon, child, path, &err).await;
+            }
+            return Err(err);
+        }
+        Ok((child, path))
     }
     .await;
     drop(held);
-    // Drop `forking.here` instead of awaiting `finish_here_detailed`:
-    // 1. If this fork was the last owner of the parent (e.g. a closed source cell opened on
-    //    demand), awaiting parent close would stall `ForkCell` behind the child's background fork
-    //    protocol + scratch drop via `pending_drops.held` (review 897 #5264).
-    // 2. If the RPC caller disconnects right after `LiveForked::Local` succeeded, awaiting
-    //    `finish_here_detailed` would turn `Ok((child, path))` into `Err(ECONNABORTED)` without
-    //    retiring `child` (review 897 #5263).
-    // `Here::drop` delegates any last-owner close (marking closing synchronously and retaining the
-    // path `Hold` and `cleanup_work` until close finishes) to `release_held_behind`.
     drop(forking.here);
     if forked.as_ref().is_err_and(|err| cell_at_fault(err.errno)) {
         let_go_failed(daemon, key, weak).await;
@@ -771,11 +752,9 @@ pub(crate) async fn versions(
     }
     // PlaceCell fenced a foreign holder without opening its epoch. Only a writer can
     // recover that epoch and determine which version cuts survived.
-    with_cell_detailed(daemon, &path, async |cell| {
-        cell.recovered_versions().await.map_err(CellError::from)
-    })
-    .await
-    .map_err(|err| err.errno)
+    with_cell_detailed(daemon, &path, async |cell| Ok(cell.versions()))
+        .await
+        .map_err(|err| err.errno)
 }
 
 /// cladefs: the uploaded versions of `cell` read directly from its head in `daemon`'s bucket when

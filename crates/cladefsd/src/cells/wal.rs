@@ -107,151 +107,6 @@ pub(crate) async fn sync(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), Errn
     }
 }
 
-/// cladefs: uploads, in the background, the commits of `cell`, made on `daemon`'s host, which its
-/// last opening here left as it closed before its head was made, made since with no opening of it
-/// (board 16305, `local_cell`'s takings), or which its daemon's last run left, its making resumed
-/// as the daemon booted (board 18522). While the daemon serves, the cell is parked as it uploads
-/// ([`upload_left`]), so that a VM opening it meanwhile adopts or displaces it rather than meet
-/// `EBUSY` for as long as the upload takes (board 19026); once the daemon drains, when no opening
-/// comes, as [`sync`] does, the drain waiting for it. Tried again on any failure that may pass,
-/// the drain waiting still, so that a drain that ends well leaves no commit of the cell here alone
-/// (hotbed review 701 #4348, review 704 #4368): not once its directory is gone here (deleted), nor
-/// once the bucket refuses for good what this host may upload no more ([`unuploadable`]: review
-/// 707 #4401, #4402).
-pub(crate) fn sync_unuploaded(daemon: &Arc<Daemon>, cell: CellId) {
-    let Some(pool) = daemon.disk_pool().cloned() else {
-        log::warn!("cladefsd: cell {cell}'s commits left not uploaded: no disks to find it on");
-        return;
-    };
-    let syncing = Arc::clone(daemon);
-    let cleanup = daemon.cleanup_work.track();
-    drop(daemon.spawn(async move {
-        let _cleanup = cleanup;
-        let mut pause = Backoff::unuploaded();
-        loop {
-            let draining = *syncing.draining.borrow();
-            let tried = match managed_cell_dir(&pool, cell).await {
-                // Draining, no VM opens it: uploaded to the end, the drain waiting for it.
-                Ok(path) if draining => sync(&syncing, path).await.map(|()| Upload::Done),
-                Ok(path) => match upload_left(&syncing, cell, &path).await {
-                    // Taken by a holder that may not have uploaded it: done once nothing is
-                    // left here to upload, as its holder's closing leaves it.
-                    Ok(Upload::Displaced) => {
-                        match local_cell::wal_volume::cell_has_unuploaded_local_files(&path).await {
-                            Ok(false) => Ok(Upload::Done),
-                            Ok(true) => Ok(Upload::Again),
-                            // Not known: tried again, which finds out.
-                            Err(err) => {
-                                log::debug!("cladefsd: cell {cell}'s files left here: {err}");
-                                Ok(Upload::Again)
-                            }
-                        }
-                    }
-                    tried => tried,
-                },
-                // Deleted here since: its commits with it.
-                Err(Errno::ENOENT) => return,
-                Err(errno) => Err(errno),
-            };
-            match tried {
-                // Uploaded, or adopted by a foreground opening, which uploads them now.
-                Ok(Upload::Done) => return,
-                // Its park left when the drain began: the next try uploads it to the end.
-                Ok(Upload::Stopped) => continue,
-                // Held by another (a foreground opening, a hold of the cell's), its opening cut
-                // short by one, or displaced by one with commits left here: again once it lets go.
-                Ok(Upload::Again | Upload::Displaced) => {}
-                Ok(Upload::Failed(errno)) | Err(errno)
-                    if unuploadable(&syncing, cell, errno).await =>
-                {
-                    log::warn!("cladefsd: cell {cell}'s commits left here: {errno}");
-                    return;
-                }
-                Ok(Upload::Failed(errno)) | Err(errno) => log::warn!(
-                    "cladefsd: uploading cell {cell}'s commits, its head made: {errno}; again in \
-                     {:?}",
-                    pause.next
-                ),
-            }
-            // A drain beginning ends the wait, as it waits for this; one begun, which is ready at
-            // once, does not (hotbed review 1492).
-            if draining {
-                pause.wait().await;
-            } else {
-                tokio::select! {
-                    () = pause.wait() => {}
-                    () = crate::drain::started(&syncing) => {}
-                }
-            }
-        }
-    }));
-}
-
-/// cladefs: uploads the commits the cell `cell` at `path` holds here, which no opening has open,
-/// in the background: opened under a hold and parked as it uploads ([`upload_parked`]), so that a
-/// foreground opening adopts it in place or displaces it, never meeting `EBUSY` (board 19026).
-/// `Again` while another holds it; `Done` once its commits are uploaded, or it is adopted in place
-/// by a foreground opening; `Displaced` once another holder takes it, or a foreground opening asks
-/// for it first; `Stopped` once the daemon drains.
-async fn upload_left(daemon: &Arc<Daemon>, cell: CellId, path: &Path) -> Result<Upload, Errno> {
-    let again = || if *daemon.draining.borrow() { Upload::Stopped } else { Upload::Again };
-    let Some(drain_guard) = daemon.wal_drainers.begin(cell) else { return Ok(again()) };
-    let Ok(held) = hold_within(daemon, path, std::time::Duration::from_millis(100)).await else {
-        return Ok(Upload::Again);
-    };
-    // Still open by another (a control call's reference to it), or its last opening still
-    // closing: again once it lets go, rather than open it beside it or wait holding its path.
-    if held.instance().is_some() || held.wait_closed_async(std::time::Duration::ZERO).await.is_err()
-    {
-        return Ok(Upload::Again);
-    }
-    let Some((opened, adoptable)) = open_to_upload(daemon, cell, path, &drain_guard, Ok).await
-    else {
-        drop(held);
-        return Ok(again());
-    };
-    match opened {
-        Ok(open_cell) => Ok(upload_parked(
-            daemon,
-            "made cell's uploader",
-            cell,
-            path,
-            held,
-            drain_guard,
-            open_cell,
-            adoptable,
-        )
-        .await),
-        // Its opening cut short (ECONNABORTED), by the drain or by a foreground opening asking for
-        // it: what cut it short is the answer, not the error.
-        Err(_) if *daemon.draining.borrow() => Ok(Upload::Stopped), // The drain cut it short.
-        Err(_) if drain_guard.is_cancelled() => Ok(Upload::Displaced), // An opening asked first.
-        Err(err) => Err(err.errno),
-    }
-}
-
-/// Whether `errno`, what a sync of `cell` on `daemon` failed with, says its commits are this host's
-/// to upload no more, whatever passes: its head another writer's or ended (`EROFS`: fenced or
-/// deleted, a fork given up; `ESTALE`); or, of `EACCES`, which a KMS out of reach answers too, its
-/// head shredded or ended, as the bucket says. Not no head of it (`ENOENT`): a cell whose making
-/// failed before its head was created holds commits told done here alone, which the drain must not
-/// say are safe (hotbed review 710 #4409; their making tried again: review 707 #4401's task).
-pub(super) async fn unuploadable(daemon: &Arc<Daemon>, cell: CellId, errno: Errno) -> bool {
-    match errno {
-        Errno::EROFS | Errno::ESTALE => true,
-        Errno::EACCES => {
-            // No bucket, or a head not read, is no answer: tried again.
-            let Ok(bucket) = daemon_bucket_on(daemon) else { return false };
-            match bucket_cell::head::get(&*bucket, cell).await {
-                Ok(head) => head.is_some_and(|head| head.shredded || head.deleted()),
-                // An inconclusive check keeps the work pending for retry.
-                Err(_) => false,
-            }
-        }
-        _ => false,
-    }
-}
-
 /// Sets a newly forked cell's bucket head `level` to `Fsync::Wal` by opening and cleanly closing
 /// it with `fsync: Fsync::Wal` (board 16717).
 pub(crate) async fn set_fsync_wal(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), CellError> {
@@ -493,7 +348,7 @@ pub(super) async fn drain_recovered_wal_cells(
                         // Displaced: its volume keeps what is not uploaded, for its holder or
                         // the next boot.
                         Upload::Done | Upload::Displaced => {}
-                        Upload::Again | Upload::Failed(_) => retry.push(item),
+                        Upload::Failed => retry.push(item),
                         Upload::Stopped => return,
                     }
                 }
@@ -618,12 +473,9 @@ pub(super) enum Upload {
     /// of durable volumes leaves it, the volume keeping what is not uploaded; a made cell's
     /// commits left here, the volume keeping none, are seen to again (board 19026).
     Displaced,
-    /// Not uploaded, for a reason that may pass: to try again.
-    Again,
-    /// Its upload, or its head's detaching from its durable volume, failed so, the cell closed:
-    /// to try again, unless what failed says the cell is this host's to upload no more
-    /// ([`unuploadable`], hotbed review 1487).
-    Failed(Errno),
+    /// Its upload, or its head's detaching from its durable volume, failed, the cell closed:
+    /// to try again.
+    Failed,
     /// The daemon drains, the cell no longer parked: left to the drain.
     Stopped,
 }
@@ -632,9 +484,7 @@ pub(super) enum Upload {
 /// and `drain_guard` to upload its commits, adoptably (`adoptable`, `cut_on_displace`), then lets
 /// both go: a foreground opening adopts it in place or displaces it, without `EBUSY` and without
 /// waiting for its uploads (boards 17273, 17308). Waits for its commits to be uploaded, detaches
-/// its head's durable volume once caught up, and closes it if it is still the one parked. The
-/// boot's drainer of recovered durable volumes uploads so, and a made cell's commits left here
-/// ([`upload_left`]).
+/// its head's durable volume once caught up, and closes it if it is still the one parked.
 pub(super) async fn upload_parked(
     daemon: &Arc<Daemon>,
     who: &'static str,
@@ -791,7 +641,7 @@ pub(super) async fn upload_parked(
                             return if *daemon.draining.borrow() {
                                 Upload::Stopped
                             } else {
-                                Upload::Failed(err)
+                                Upload::Failed
                             };
                         }
                     }
@@ -802,7 +652,7 @@ pub(super) async fn upload_parked(
                     return if *daemon.draining.borrow() {
                         Upload::Stopped
                     } else {
-                        Upload::Failed(err)
+                        Upload::Failed
                     };
                 }
             }
@@ -964,5 +814,43 @@ pub(crate) async fn pre_copy_hold(
     if placement_token_on(d, path)? != token {
         return Err(Errno::ESTALE);
     }
+    Ok((open, idle))
+}
+
+/// Pin a live or closed ephemeral cell for one read-only pre-copy round (storage v11).
+pub(crate) async fn pre_copy_ephemeral_hold(
+    d: &Arc<Daemon>,
+    path: &Path,
+    cell: CellId,
+) -> Result<impl Send + use<>, Errno> {
+    let open = open_by_connection(d, path).map(|open| Here::of(d, open, None));
+    let idle = if let Some(here) = &open {
+        let writer: &OpenCell = here.held().as_ref().borrow();
+        if writer.cell() != cell
+            || !writer.is_ephemeral()
+            || !matches!(writer.kind(), Some(Kind::Disk | Kind::Memory | Kind::Sqlite))
+        {
+            return Err(Errno::ESTALE);
+        }
+        writer.make_local().await?;
+        None
+    } else {
+        let hold = hold_cell_alone(d, path).await?;
+        let valid = host_fs::blocking_async(|| {
+            Ok::<_, Errno>(
+                local_cell::host_cell(path).map_err(|_| Errno::EIO)? == cell
+                    && local_cell::host_ephemeral(path).map_err(|_| Errno::EIO)?
+                    && matches!(
+                        local_cell::host_kind(path).map_err(|_| Errno::EIO)?,
+                        Some(Kind::Disk | Kind::Memory | Kind::Sqlite)
+                    ),
+            )
+        })
+        .await?;
+        if !valid {
+            return Err(Errno::ESTALE);
+        }
+        Some(hold)
+    };
     Ok((open, idle))
 }

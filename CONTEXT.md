@@ -293,18 +293,15 @@ A read-only state of a bucket-backed cell, made by its writer with a local commi
 _Avoid_: checkpoint (recovery's)
 
 **Version reader** ([board 17046](docs/design/version-readers.md)):
-An authorized handle to one named version. Readers on a host share immutable state by bucket, cell, version ID and exact origin. Each open must hold a reference and recheck the trusted name and permission, even on a cache hit. Dropping the name or withdrawing a share stops new grants. The reference lasts through outstanding reads, mapping teardown and handoff to a fork's own reference. Cached metadata alone grants no access and keeps no objects alive.
-_Avoid_: reader pin (the expiring protection for latest uploaded state)
-
-**Reader incarnation** (board 17046):
-An identity for a group of version readers on one daemon, separate from its recoverable ephemeral cells. Each reference lifetime uses a fresh ID and survives a bucket outage. The daemon can retire the incarnation when all users and publishers are gone. After a crash, its replacement or an operator can retire it once the former owner has stopped.
+An authorized handle to one named version (`VersionReader`, `cladefsd::versions`). Readers on a host share immutable state by bucket, cell, version ID and exact origin. Each open holds an expiring storage-v8 **reader pin** (`ReaderPin` + `PinKeeper`, `ENOTSUP` below storage v8) and rechecks the trusted name and permission, even on a cache hit. Dropping the name or withdrawing a share stops new grants. The pin refreshes in the background within its local monotonic lease (`PIN_LIVE`), lasts through outstanding reads, mapping teardown and handoff to a provisional local fork's hold, deletes on last drop, and is reaped automatically by `cladefs-gc` after `PIN_STALE` (10 min) on crash or outage. Cached metadata alone grants no access and keeps no objects alive.
+_Avoid_: reader incarnation (retired: version readers now use expiring reader pins)
 
 **SQLite extension**:
 `libsqlite_cladefs_ext.so` (`crates/sqlite_cladefs_ext`, board 16879): a SQLite loadable extension any program's SQLite loads, registering the VFS `cladefs`, whose databases are `Kind::Sqlite` cells of the host's running daemon, opened as a VM process opens a cell, their pages the daemon's cache's mapped into its memory. The program grants each cell through a C function (`sqlite_cladefs_grant` for the cell's writer; `sqlite_cladefs_grant_readonly` for a placement-free read-only snapshot of its latest uploaded bucket state without a fencing token or head write, board 16957) and opens it by the name the grant gives (`file:NAME?vfs=cladefs` or `file:NAME?vfs=cladefs&mode=ro`), a capability no SQL can make up (board 16904).
 _Avoid_: plugin, driver (the program's SQLite binding's), embedded (the daemon in the caller's process, `create_embedded`)
 
 **Reader pin**:
-A disjoint, expiring per-reader GC pin (`<C>refs/<at>/reader-pins/<run>`, `Kind::ReaderPin`, storage ratchet v8 / bucket layout v41, board 16957) written by a read-only open of a cell's uploaded bucket state (`ReadOnlyCell`). Refreshed periodically by the reader daemon (~every 3m20s against a 10-minute bucket-clock TTL, `reader_pin::PIN_STALE`) and deleted on close; keeps the snapshot's state at `at` (and a deleted cell's head) alive across `cladefs-gc` sweeps without modifying the cell's head, and is reaped automatically by `cladefs-gc` after 10 minutes if a reader host crashes.
+A disjoint, expiring per-reader GC pin (`<C>refs/<at>/reader-pins/<run>`, `Kind::ReaderPin`, storage ratchet v8 / bucket layout v41, board 16957) written by a read-only open of a cell's uploaded bucket state (`ReadOnlyCell`) or a **version reader** (`VersionReader`). Refreshed periodically by the reader daemon (~every 3m20s against a 10-minute bucket-clock TTL, `reader_pin::PIN_STALE`) and deleted on close; keeps the snapshot's state at `at` (and a deleted cell's head) alive across `cladefs-gc` sweeps without modifying the cell's head, and is reaped automatically by `cladefs-gc` after 10 minutes if a reader host crashes.
 _Avoid_: lease (a collector lease), mirror pin (a cross-bucket mirror's pin under `refs/<at>/pins/`)
 
 **FUSE disk file**:
@@ -405,13 +402,11 @@ _Avoid_: owner, leader, primary
 To become a cell's writer by swapping its taking record to the next epoch (the **claim**, doc-33); the take then freezes where the epoch it goes on from ends, recovers, writes its first state and reads the taking record (the open), acknowledging nothing before. That claim is the writer's **taking**.
 _Avoid_: lease, acquire
 
-**Unborn cell**:
-A cell made on its host (CreateCell's, a VM's new cell, ForkCell's **local fork**) whose head its **making** creates in the background, in its final form, claimed by its first writer (doc-33 "Cells made off the bucket path"); for a local fork the making is the fork's protocol, its child opened at once on the version's state as the host holds it. Nothing of it is uploaded before its head is made. Closed before then, it stays on its host, its commits in its local log, and its next opening there **adopts** it, waiting for nothing (`local_cell`'s takings, board 16305). Its making is kept in its cell's directory too, its **making record**, from before it is told made until its making ends: a daemon that stops first, drained, killed or crashed, resumes it as it boots, its next opening waiting for it, so that a cell told made is lost with its host's disk alone (board 18522). A drain waits for makings, but one waiting on another host's take of its parent stops at once, **left to the next boot**. A local fork whose head was created being made, its making record gone (a build before 18522's, or a host that lost it), is finished by its child's next opening there, from its head and its version (`lifecycle::resume_claimed`, board 17659).
-_Avoid_: pending cell, draft; created (say made: its head is created by its making)
+**Unborn cell** _(retired)_:
+Previously, a cell made on its host whose head was created asynchronously in the background. Retired: `CreateCell`, durable `ForkCell`, and `DeleteCell` all commit synchronously in the bucket before returning.
 
-**Making record**:
-The file `making` in an unborn cell's directory (`local_cell::making_record`, family `unborn making`): its head as planned, its keys wrapped in it, and of a local fork the version it forks. Written durably before the cell is told made, removed once its making ends (its head landed, given up, or found another's); a boot resumes the making of every one it finds (board 18522). Never in the cache directory.
-_Avoid_: making file, intent, journal
+**Making record** _(retired)_:
+Previously, the file `making` in an unborn cell's directory (`local_cell::making_record`, frozen format family `unborn making`). No longer written; `local_cell::making_record` retains only the read-only decoder and golden corpus tests for `formats/unborn-making/`.
 
 **Epoch**:
 The number of a taking: a writer's of a cell, a placement's, a pass's of its collector lease.

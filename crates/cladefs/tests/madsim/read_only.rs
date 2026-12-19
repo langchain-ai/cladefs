@@ -767,7 +767,7 @@ async fn read_only_sqlite_buggify_storm() {
 }
 
 /// Board 18895: multi-host madsim verification for `OpenCell::create_at_version_with_on` (the
-/// standalone / FSKit version-open path) and `OpenCell::fork_local`:
+/// standalone / FSKit version-open path):
 /// 1. Background `PinKeeper` refresh keeps a long-open at-version reader alive past `PIN_STALE`
 ///    even after the version is dropped, its extent freed, and GC + writer inline cleanup run.
 /// 2. Clean close deletes the pin immediately and lets GC reclaim the dropped origin.

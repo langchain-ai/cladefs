@@ -376,24 +376,6 @@ pub trait Bucket: BucketSend + BucketSync + 'static {
             .fold(Ok(()), |result, deleted| std::future::ready(result.and(deleted)))
     }
 
-    /// cladefs: waits until the backend takes another write of `key` (TASK-690): at once where it
-    /// takes a key's writes as fast as they come. GCS takes about one a second of an object and
-    /// refuses more (`429`), so its bucket waits out the second since it last wrote the key, as
-    /// each write of the key does first anyway. For a writer to gather, until then, all its next
-    /// write of the key is to say: a cell's head, its one key written again and again.
-    fn rewritable(&self, key: &str) -> impl Future<Output = ()> + BucketSend {
-        let _ = key;
-        std::future::ready(())
-    }
-
-    /// Whether consecutive writes to the same key must be spaced apart (e.g. GCS's 1 write/s
-    /// per-object rate limit). Used by [`crate::object_bucket::probe`] to avoid queuing a third
-    /// serialized same-key PUT behind transient negative-check failures on GCS while keeping
-    /// 2-RTT parallel probing on unpaced backends (S3, R2, Azure, local, memory).
-    fn rewrites_spaced(&self) -> bool {
-        false
-    }
-
     /// The backend's clock, which [`Meta::modified`] is in, in milliseconds since the Unix epoch,
     /// never the host's own (board 8467): its time now, at least, and never ahead of it, so that a
     /// window measured from an object's date by it closes late, never early, and a lease taken by

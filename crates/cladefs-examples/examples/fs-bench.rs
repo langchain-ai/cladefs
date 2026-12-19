@@ -26,7 +26,7 @@ use bucket_cell::cache::Cache;
 use bucket_cell::direct;
 use bucket_cell::layout::{CellId, Origin};
 use bucket_cell::object::Tail;
-use cladefs::ephemeral_host::{self, Entry};
+use cladefs::ephemeral_host;
 use cladefs::testing::heap::{self, Bounded};
 use extent_device::ExtentId;
 use extent_frame::Packer;
@@ -572,50 +572,25 @@ async fn bench_part_cache() {
     }
 }
 
-/// `cladefs::ephemeral_host::Host` (33 `host_fs` sites): note -> accept -> entries -> release -> forget.
+/// `cladefs::ephemeral_host::Host`: persistent incarnation open/reopen.
 async fn bench_ephemeral_host() {
     let dir = bench_dir();
     let host_ctx = cladefs::Host::new();
-    let eph = ephemeral_host::open_on(&host_ctx, dir.path()).await.unwrap();
-
     let ops = 80usize;
-    let cases: Vec<(Entry, u64)> = (0..ops as u64)
-        .map(|i| {
-            let child = CellId { tenant: 1, id: 1000 + i };
-            let entry = Entry {
-                child,
-                origin: Origin { parent: CellId { tenant: 1, id: 1 }, at: 1, epoch: 1 },
-                path: dir.path().join(format!("cells/{i}")),
-                bucket: "memory:///bench".to_owned(),
-                epoch: 0,
-                migrating: None,
-            };
-            (entry, 10_000 + i)
-        })
-        .collect();
-
     let mut lats = Vec::with_capacity(ops);
     let snap = heap::Snapshot::start();
     let cpu0 = cpu_micros();
     let t0 = Instant::now();
-    for (entry, migration) in &cases {
-        let child = entry.child;
-        let migration = *migration;
+    for _ in 0..ops {
         let s = Instant::now();
-        eph.note(entry).await.unwrap();
-        eph.accept(migration, child).await.unwrap();
-        let listed = eph.entries().await.unwrap();
-        eph.release(migration).await.unwrap();
-        eph.forget(child).await.unwrap();
-        let listed_non_empty = !listed.is_empty();
-        let elapsed = s.elapsed();
-        assert!(listed_non_empty);
-        lats.push(elapsed);
+        let eph = ephemeral_host::open_on(&host_ctx, dir.path()).await.unwrap();
+        assert_ne!(eph.incarnation(), 0);
+        lats.push(s.elapsed());
     }
     let wall = t0.elapsed();
     let cpu = cpu_micros() - cpu0;
     let alloc = snap.elapsed();
-    Table::Fs.report("ephemeral-host/lifecycle", ops, wall, &mut lats, cpu, alloc);
+    Table::Fs.report("ephemeral-host/open", ops, wall, &mut lats, cpu, alloc);
 }
 
 /// `LocalCell<HostDir>`: write + commit_ordered, flush, and read with wall/CPU/alloc accounting.

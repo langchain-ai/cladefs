@@ -2,46 +2,25 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! cladefs: an unborn cell's making record (board 18522): what the next boot of its host needs to
-//! resume its making, kept in its cell's directory, [`MAKING`], from before its maker is told it is
-//! made until its making ends.
+//! cladefs: retired read-only decoder for the frozen `unborn making` format family (`FORMAT`,
+//! doc-28, board 18522).
 //!
-//! An unborn cell's head is made in the background ([`crate::takings`], board 16305): its caller is
-//! told it is made, and its writer commits, before its bucket holds anything of it. What its
-//! making creates, its head as planned, is the only copy of its keys (its KEK and DEK, wrapped),
-//! of its owner, and of its first claim, under which its local log is written. Kept in memory
-//! alone, a restart lost all of it, and with it the cell, its directory left holding commits
-//! nothing could read. So its maker keeps it here, durably ([`write`]), before the cell is made
-//! (its directory's `unmade` removed), and a boot finds it and makes the head
-//! (`upload::resume_making`). It is removed once the making ends ([`remove`]): its head landed,
-//! or given up, or found another's.
-//!
-//! JSON, its own frozen family, [`FORMAT`] (doc-28): a field added to it bumps no version, its
-//! readers keeping what they don't know ([`MakingRecord::unknown`]), as `bucket_cell::metadata`.
-//! Older builds read no part of it, and pass it over: one rolled back to loses a making as it did,
-//! and the next build resumes it, or finds it ended. The head inside it is the bucket layout's, as
-//! the making creates it at the storage version the bucket's ratchet gates.
+//! Unborn cells and local making records have been removed: `CreateCell` and `ForkCell` commit
+//! synchronously in the bucket. This module retains the read-only [`MakingRecord`] decoder, its
+//! frozen [`FORMAT`] declaration, and its golden corpus tests so `formats/unborn-making/` remains
+//! readable and `scripts/format-freeze.py` stays green.
 
 use anyhow::{Context as _, Error, anyhow, ensure};
 use bucket_cell::layout::{CellId, Head, Origin};
 use serde::{Deserialize, Serialize};
 
-use crate::dir::Dir;
-
-/// The making record's file, in its cell's directory.
-pub const MAKING: &str = "making";
-
-/// The frozen family of making records.
+/// The frozen family of making records (retired; read-only decoder retained for frozen corpus).
 pub const FORMAT: formats::Format = formats::Format::new("unborn making", 1, 1);
 
-/// The most a making record holds (1 MiB): its host's own disk's bytes, read back untrusted all
-/// the same, never decoded past it; and refused as written past it, a making that can't be kept
-/// never told made (hotbed review 1380 #6188). Its head, in hexadecimal, carries the keys its cell
-/// inherits, one more of each fork down a chain of forks: past a thousand generations' (about 64
-/// bytes each, wrapped, twice that in hexadecimal) before it is reached.
+/// The most a making record holds (1 MiB): read back untrusted, never decoded past it.
 pub const MAX_BYTES: usize = 1 << 20;
 
-/// An unborn cell's making, as its next boot resumes it (the module's docs).
+/// A retired unborn-cell making record (read-only decoder; see module docs).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MakingRecord {
     /// [`FORMAT`]'s version.
@@ -50,11 +29,11 @@ pub struct MakingRecord {
     pub cell: CellId,
     /// The storage version its head was planned at, as `head` encodes it.
     pub storage: u32,
-    /// Its head as planned, as its making creates it ([`bucket_cell::head::planned_encode`]):
+    /// Its head as planned, as its making created it ([`bucket_cell::head::planned_encode`]):
     /// claimed by its first writer, its keys wrapped in it. In hexadecimal ([`hex`]).
     #[serde(with = "hex")]
     pub head: Vec<u8>,
-    /// Of a local fork, the version it forks: its making is the fork's protocol.
+    /// Of a local fork, the version it forked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork: Option<Fork>,
     /// The fields of builds newer than this one, which it keeps as it found them.
@@ -62,7 +41,7 @@ pub struct MakingRecord {
     pub unknown: serde_json::Map<String, serde_json::Value>,
 }
 
-/// The version a local fork's making forks ([`MakingRecord::fork`]).
+/// The version a local fork's making forked ([`MakingRecord::fork`]).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Fork {
     /// The version's ID.
@@ -76,7 +55,8 @@ pub struct Fork {
 
 impl MakingRecord {
     /// The making record of `cell`, whose head is planned as `head` at `storage`, of the fork of
-    /// `fork`'s version if it is a local fork's child.
+    /// `fork`'s version if it is a local fork's child (used by frozen golden corpus tests).
+    #[cfg(test)]
     pub fn of(
         cell: CellId,
         (head, storage): (&Head, u32),
@@ -103,7 +83,8 @@ impl MakingRecord {
         Ok(bucket_cell::head::planned_decode(self.cell, &self.head)?)
     }
 
-    /// It as its file holds it: JSON, indented, as an operator reads it.
+    /// It as its file holds it: JSON, indented (used by frozen golden corpus tests).
+    #[cfg(test)]
     pub fn encode(&self) -> Vec<u8> {
         let mut bytes = serde_json::to_vec_pretty(self)
             // Numbers, IDs, bytes and values decoded from JSON: nothing that fails to encode.
@@ -192,49 +173,11 @@ mod hex {
     }
 }
 
-/// Keeps `record` in `dir`, a cell's directory, as [`Dir::replace`] writes: written, synced,
-/// renamed over any there. Durable once `dir`'s entries are synced, which making the cell does
-/// (its `unmade` removed), its caller told it is made after.
-pub fn write<D: Dir>(dir: &D, record: &MakingRecord) -> Result<(), Error> {
-    fail::fail_point!("making_record::write", |_| Err(anyhow!("making_record::write")));
-    dir.replace(MAKING, &record.encode()).context("writing the cell's making record")
-}
-
-/// The making record `dir`, a cell's directory, holds, if any, refused if it is of another cell
-/// than `cell`.
-pub fn read<D: Dir>(dir: &D, cell: CellId) -> Result<Option<MakingRecord>, Error> {
-    let file = match dir.open(MAKING, false) {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        opened => opened.context("opening the cell's making record")?,
-    };
-    let len = crate::dir::File::size(&file).context("the cell's making record")?;
-    let len = usize::try_from(len).unwrap_or(usize::MAX);
-    ensure!(len <= MAX_BYTES, "cell {cell}'s making record of {len} bytes");
-    let mut bytes = vec![0; len];
-    crate::dir::File::read_at(&file, &mut bytes, 0).context("reading the cell's making record")?;
-    let record = MakingRecord::decode(&bytes)?;
-    ensure!(record.cell == cell, "cell {cell}'s making record names cell {}", record.cell);
-    Ok(Some(record))
-}
-
-/// Removes `dir`'s making record, its making ended: durably, before anything takes the cell on
-/// past its making. A record a crash brought back once the cell was opened again would be resumed
-/// into finding its head at a later epoch, as another's would be, and the cell given up for it.
-/// Synced if found gone too, as a removal before may have been, its sync lost.
-pub fn remove<D: Dir>(dir: &D) -> Result<(), Error> {
-    match dir.remove(MAKING) {
-        // Gone already: what is left is its removal's sync.
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        removed => removed.context("removing the cell's making record")?,
-    }
-    dir.sync_dir("").context("syncing the cell's directory, its making record removed")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use bucket_cell::cell::Kind;
-    use bucket_cell::layout::{STORAGE_LOCAL_PUNCH_TAIL, STORAGE_TRANSFER};
+    use bucket_cell::layout::{STORAGE_EPHEMERAL_HEAD, STORAGE_LOCAL_PUNCH_TAIL, STORAGE_TRANSFER};
     use bucket_cell::record::Made;
     use formats::gates::{CURRENT_STORAGE, OLDEST_STORAGE};
 
@@ -283,11 +226,14 @@ mod tests {
             assert_eq!(version, 1);
             let record = MakingRecord::decode(bytes).map_err(|err| format!("{err:#}"))?;
             let head = record.head().map_err(|err| format!("{err:#}"))?;
-            let text = format!("{record:#?}\n{head:#?}");
-            // A pre-42 head had no transfer field in its frozen debug output.
-            // Only the absent value may be omitted from that rendering.
+            let mut text = format!("{record:#?}\n{head:#?}");
+            // Pre-42/pre-43 heads had no transfer / ephemeral_owner field in their frozen debug
+            // output. Only the absent value may be omitted from that rendering.
             if record.storage < STORAGE_TRANSFER {
-                return Ok(text.replace("\n    transfer: None,", ""));
+                text = text.replace("\n    transfer: None,", "");
+            }
+            if record.storage < STORAGE_EPHEMERAL_HEAD {
+                text = text.replace("\n    ephemeral_owner: None,", "");
             }
             Ok(text)
         }
@@ -316,47 +262,6 @@ mod tests {
         let record = MakingRecord::decode(&serde_json::to_vec(&json).unwrap()).unwrap();
         let again: serde_json::Value = serde_json::from_slice(&record.encode()).unwrap();
         assert_eq!(again, json);
-    }
-
-    /// A power loss at any point of keeping a record, and of removing it, its writes since their
-    /// files' last syncs corrupted: the record read back whole, or none, never a torn one; whole
-    /// once its directory's entries were synced, as the cell's making syncs them before its caller
-    /// is told it is made.
-    #[test]
-    fn a_power_loss_leaves_a_record_whole_or_none() {
-        let record = fork(CURRENT_STORAGE);
-        let (mut whole, mut none) = (0, 0);
-        for seed in 0..64u64 {
-            for failing in 0..16u64 {
-                let dir = crate::MemDir::serial();
-                dir.fail_after(Some(failing));
-                let synced = write(&dir, &record).is_ok() && dir.sync_dir("").is_ok();
-                // Its removal tried, perhaps failing past its unlink, its sync not done.
-                let removing = synced && failing % 2 == 1;
-                let removed = removing && remove(&dir).is_ok();
-                dir.fail_after(None);
-                let crashed = dir.crash_corrupting(seed);
-                match read(&crashed, CELL) {
-                    Ok(Some(found)) => {
-                        assert_eq!(found, record, "seed {seed}, failing after {failing}");
-                        // A record removed, then brought back by a crash, is resumed once its cell
-                        // was opened again, its head taken for another's.
-                        assert!(!removed, "seed {seed}: a record removed, back after a crash");
-                        whole += 1;
-                    }
-                    Ok(None) => {
-                        assert!(
-                            !synced || removing,
-                            "seed {seed}: a record synced, its directory too, lost to a crash"
-                        );
-                        none += 1;
-                    }
-                    Err(err) => panic!("seed {seed}, failing after {failing}: torn: {err:#}"),
-                }
-            }
-        }
-        // Both outcomes reached: crashes before the record was kept, and after.
-        assert!(whole > 0 && none > 0, "{whole} whole, {none} none");
     }
 
     /// What can't be a making's record, refused, each by name.

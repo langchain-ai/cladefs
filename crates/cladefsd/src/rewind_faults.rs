@@ -56,22 +56,16 @@ const SAFE_YIELD_FAILPOINTS: &[&str] = &[
     "delete::elsewhere",
     "extents::public_cells",
     "cell_dir::inherit_public",
-    "ephemeral_host::accepted_renamed",
     "slabs::memory_object",
     "collect::pass",
     // cladefs_wire (3)
     "client::requests_failed",
     "memory_cell::spawn_mapper",
     "memory_cell::mapping",
-    // cladefsd (8)
+    // cladefsd (3)
     "cladefsd::import",
     "cladefsd::fork_uploaded",
     "cladefsd::forked",
-    "migration::marking",
-    "migration::file_unanswered",
-    "migration::writing",
-    "migration::accepting",
-    "migration::noting_taken",
 ];
 
 /// Installs RewindVM BUGGIFY scheduling-perturbation callbacks on safe existing `fail_point!`

@@ -1912,6 +1912,11 @@ message HandoverCell {
   uint64 committed = 5;
   // The live writer's taking. Forward it even for a writer with zero commits.
   uint64 writer_epoch = 6;
+  // Source host incarnation for an ephemeral or promoting cell hand-over (storage v11).
+  // Non-zero selects ephemeral mode (source_token == 0, target_token == 0, target_wal empty).
+  uint64 source_incarnation = 7;
+  // Destination host incarnation for an ephemeral or promoting cell hand-over (storage v11).
+  uint64 target_incarnation = 8;
 }
 
 message AllowCellPreCopyRequest {

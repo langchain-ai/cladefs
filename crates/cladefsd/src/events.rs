@@ -266,11 +266,6 @@ impl Applied {
                 self.reconcile_pending.remove(&cell);
             }
         }
-        if let Some(inc) = daemon.versions.incarnation()
-            && update.log.decommissioned_hosts.binary_search(&inc).is_ok()
-        {
-            daemon.versions.retire(daemon);
-        }
         if !self.decommissioned_logged
             && let Ok(host) = cladefs_core::ephemeral_host::host_on(&daemon.host)
             && update.log.decommissioned_hosts.binary_search(&host.incarnation()).is_ok()

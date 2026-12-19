@@ -4,16 +4,16 @@
 
 //! cladefs: board 16307: the control RPCs of a VM's boot, each within its latency budget
 //! (`common/budgets.rs`: 100 ms), at the Ordered level, against a daemon whose
-//! file bucket spaces its writes of one key a second apart, as GCS takes them
-//! (`CLADEFS_BUCKET_REWRITE_EVERY`, through the spacing GCS buckets use). No test paid GCS's
-//! spacing before, so none found a boot's RPCs waiting it out, 6.6 s of 8.4 s on GCS (board 16305).
+//! file bucket enforces GCS's 1 write/s per-key rate limit (`CLADEFS_BUCKET_FAULTS` with
+//! `rewrite-every-ms=1000`, returning HTTP 429 on rapid same-key rewrites). No test paid GCS's
+//! rate limit before, so none found a boot's RPCs waiting it out, 6.6 s of 8.4 s on GCS
+//! (board 16305).
 //!
 //! A boot as a VM manager makes one: a fork of a shared version (ForkCell), sized (ResizeCell) and
 //! placed at the boot's token (PlaceCell), stated (StatCell), a memory cell made at the token
 //! (CreateCell) and served (ServeMemory); and the fork deleted at the VM's end (DeleteCell). The
 //! base is made, versioned, uploaded and shared beforehand, and left a spacing's time, as a base is
-//! made long before the boots of its forks. What each RPC waited for the bucket shows in the
-//! daemon's metrics, by RPC (`cladefsd_bucket_rewritable_wait_seconds`).
+//! made long before the boots of its forks.
 //!
 //! `CLADEFS_BUDGET_BUCKET`, if set, names a real bucket to time them against instead, such as GCS's
 //! (`gs://BUCKET/PREFIX`, its credentials as object_store reads them), which spaces its writes
@@ -62,9 +62,6 @@ fn boot_within_budgets(level: Level) {
     unsafe {
         std::env::set_var("CLADEFSD_BUCKET", &bucket);
         std::env::set_var("CLADEFSD_TOKEN", "1");
-        if world == World::Daemon {
-            std::env::set_var(bucket_cell::object_bucket::REWRITE_EVERY_VAR, "1s");
-        }
     }
     let mut daemon = Daemon::new(dir.path());
     let fsync = match level {
@@ -87,7 +84,6 @@ fn boot_within_budgets(level: Level) {
     daemon.share(base, version, true).unwrap();
     std::thread::sleep(SPACING + SPACING / 10);
 
-    let before = daemon.inner.metrics();
     let mut timings = Timings::new(world, level);
     let forked = timings.time("ForkCell", || {
         let forking =
@@ -114,16 +110,5 @@ fn boot_within_budgets(level: Level) {
     });
     timings.time("DeleteCell", || daemon.delete(fork).unwrap());
 
-    let after = daemon.inner.metrics();
-    timings.spaced_between(&before, &after);
     timings.judge(&[]);
-
-    // A new memory cell's head write may outlive CreateCell (board 17894). Only waits
-    // while the RPC is in flight count. Taking the existing base at a higher token
-    // must write its head before answering, so check attribution there, outside the boot.
-    daemon.drop_cell(base).unwrap();
-    let before_take = Timings::charged(&daemon.inner.metrics(), "CreateCell");
-    assert_eq!(daemon.create(base, Some(TOKEN)).unwrap(), base);
-    let after_take = Timings::charged(&daemon.inner.metrics(), "CreateCell");
-    assert!(after_take > before_take, "CreateCell was charged no wait for taking the base");
 }

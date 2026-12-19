@@ -216,8 +216,6 @@ pub mod sweep;
 #[cfg(feature = "full")]
 pub mod trace;
 #[cfg(feature = "full")]
-pub mod waits;
-#[cfg(feature = "full")]
 pub mod wal;
 #[cfg(feature = "full")]
 pub mod writer;
@@ -608,19 +606,6 @@ rules! {
     /// The collector's pass, which `states_trusted` stops whole mid-take, keeps the cell's extents
     /// of their own by this rule alone where that one is off.
     trusted_cleanup,
-    /// cladefs: a writer that opened lazily acknowledges nothing before its first state counts:
-    /// its first acknowledgement's GET is sent only once that state's PUT returned, and counts it
-    /// with the prefix ([`writer::Open::Lazy`], doc-33 Take step 5): without it, a lazy writer
-    /// acknowledges with no state of its epoch, and a taker after it goes on from the epoch before,
-    /// past the end this one froze and built on.
-    /// Spec: `bucket/NoStateBeforeAck` (`crates/spec_models/src/bucket.rs`).
-    state_before_ack,
-    /// cladefs: only a taker whose host's WAL holds nothing of the cell opens lazily; one holding
-    /// some (it wrote the cell before) opens eagerly, as its open acknowledges and trims that WAL's
-    /// prefix the cell holds (doc-33 Take step 5): without it, a late state of the epoch before is
-    /// the newest, and a taker going on from it lacks those commits, told uploaded.
-    /// Spec: `bucket/NoWalAcksAfterState` (`crates/spec_models/src/bucket.rs`).
-    wal_acks_after_state,
     /// cladefs (board 16717): `head::take` refuses takeover from a host not holding `<C>head.wal`
     /// unless `force_drop_wal` is set.
     /// Spec: `wal/NoRefuseForeignWal` (`crates/spec_models/src/wal.rs`).

@@ -65,7 +65,9 @@ pub const OLDEST_STORAGE: u32 = 6;
 /// 9 (board 17310): `cell directory` v21 (in-place `Encryption::Sectors` local segments and
 /// authenticated local punch-tail journals for bucket-backed cells' un-uploaded tails).
 /// 10: `bucket layout` v42 (a pending peer hand-over in the taking record).
-pub const CURRENT_STORAGE: u32 = 10;
+/// 11: `bucket layout` v43 (`Record::ephemeral_owner` unifying ephemeral cell ownership,
+/// promotion, and live migration onto `<C>head` + `Transfer` CAS).
+pub const CURRENT_STORAGE: u32 = 11;
 
 /// Oldest retired guest `fxfs` version accepted in frozen `format-gates` v1 objects (hotbed
 /// question 673).

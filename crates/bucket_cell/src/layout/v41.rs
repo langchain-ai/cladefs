@@ -53,6 +53,7 @@ impl From<Record> for super::Record {
             level: r.level,
             wal: r.wal,
             transfer: None,
+            ephemeral_owner: None,
         }
     }
 }

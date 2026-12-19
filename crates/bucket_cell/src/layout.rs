@@ -113,11 +113,13 @@ pub struct Child {
 ///   snapshot alive in the bucket without modifying the cell's head.
 /// - 42, ungated at `storage` v10 ([`STORAGE_TRANSFER`]), records a pending hand-over
 ///   while the current writer and WAL volume stay in place until the decision.
-pub const FORMAT: formats::Format = formats::Format::new("bucket layout", 39, 42);
+/// - 43, ungated at `storage` v11 ([`STORAGE_EPHEMERAL_HEAD`]), adds [`Record::ephemeral_owner`]
+///   so ephemeral cells, promotions, and live migrations are fenced by `<C>head` + `Transfer` CAS.
+pub const FORMAT: formats::Format = formats::Format::new("bucket layout", 39, 43);
 
 /// Format version range accepted on read for unchanged immutable framed-object footers and
 /// checkpoint appendices (`segment-footer`, `checkpoint-footer`, `checkpoint-appendix`,
-/// `own-extent-footer`), whose wire layout did not change between bucket layouts 31 and 42.
+/// `own-extent-footer`), whose wire layout did not change between bucket layouts 31 and 43.
 /// Keeps pre-39 framed data objects readable in place without copying data after a metadata-only
 /// migration to layout 39+ (hotbed question 738).
 pub const DATA_FOOTER_FORMAT: formats::Format =
@@ -143,6 +145,10 @@ pub const STORAGE_LOCAL_PUNCH_TAIL: u32 = 9;
 /// First storage version whose readers fence pending peer hand-overs.
 pub const STORAGE_TRANSFER: u32 = 10;
 
+/// Bucket `storage` ratchet version that ungates `bucket layout` v43 ([`Record::ephemeral_owner`]
+/// and ephemeral/promoting [`Transfer`] hand-overs).
+pub const STORAGE_EPHEMERAL_HEAD: u32 = 11;
+
 /// Bucket layout format written when a bucket's `storage` ratchet is at version 6 (doc-28): taking
 /// records of [`v39::Record`] and per-epoch [`v39::EpochState`]s without [`Record::wal`].
 pub const FORMAT_STORAGE_V6: u32 = 39;
@@ -153,8 +159,10 @@ pub const FORMAT_STORAGE_V7: u32 = 40;
 
 /// Returns the bucket layout format version to write for a bucket gated at `storage` (doc-28).
 pub const fn format_for_storage(storage: u32) -> u32 {
-    if storage >= STORAGE_TRANSFER {
+    if storage >= STORAGE_EPHEMERAL_HEAD {
         FORMAT.current
+    } else if storage >= STORAGE_TRANSFER {
+        42
     } else if storage >= STORAGE_READER_PINS {
         41
     } else if storage >= STORAGE_WAL {
@@ -407,6 +415,9 @@ pub struct Head {
     pub wal: Option<[u8; 16]>,
     /// A pending hand-over. Ordinary takes must wait for its decision.
     pub transfer: Option<Transfer>,
+    /// Format 43 (`storage` v11): host incarnation owning an ephemeral cell while `end == 0`.
+    /// Mutually exclusive with `promoting`, `wal`, and `epoch != 0`.
+    pub ephemeral_owner: Option<u64>,
 }
 
 /// cladefs: legacy host-shared multi-cell fast WAL stream coordinates (retired, kept for layout
@@ -524,6 +535,7 @@ mod transfer;
 /// existing format 39 objects and encoding format 39 objects on buckets gated at `storage` v6.
 pub(crate) mod v39;
 pub(crate) mod v41;
+pub(crate) mod v42;
 pub use transfer::{Decision, Transfer};
 
 /// cladefs: a cell's taking record, format 39+ (doc-33, board 16319; format 40 adds `wal`, board
@@ -579,6 +591,9 @@ pub struct Record {
     pub wal: Option<[u8; 16]>,
     /// A pending hand-over. Ordinary takes must wait for its decision.
     pub transfer: Option<Transfer>,
+    /// Format 43 (`storage` v11): host incarnation owning an ephemeral cell while `end == 0`.
+    /// Mutually exclusive with `promoting`, `wal`, and `epoch != 0`.
+    pub ephemeral_owner: Option<u64>,
 }
 
 /// cladefs: the taking record of format 39 as its first writers wrote it, before it named its
@@ -638,6 +653,7 @@ impl Record {
             level: head.level,
             wal: head.wal,
             transfer: head.transfer.clone(),
+            ephemeral_owner: head.ephemeral_owner,
         }
     }
 
@@ -654,7 +670,8 @@ impl Record {
         let record = match format {
             39 => Self::decode_v39_fields(bytes)?,
             40 | 41 => decode::<v41::Record>(bytes)?.into(),
-            42 => decode::<Self>(bytes)?,
+            42 => decode::<v42::Record>(bytes)?.into(),
+            43 => decode::<Self>(bytes)?,
             _ => return Err(crate::Error::Format { cell, format }),
         };
         let corrupt = |what: String| Err(crate::Error::Corrupt(format!("{cell}'s record: {what}")));
@@ -750,6 +767,38 @@ impl Record {
                 ));
             }
         }
+        // Format 43 ephemeral ownership: non-zero incarnation, epoch 0 (end == 0), never
+        // combined with promoting, deleted, shredded, wal, holder/token/opened/legacy/level, or
+        // Made::Own.
+        if let Some(ephemeral_owner) = record.ephemeral_owner
+            && (ephemeral_owner == 0
+                || record.epoch != 0
+                || record.deleted()
+                || record.shredded
+                || record.promoting.is_some()
+                || record.wal.is_some()
+                || record.holder != 0
+                || record.token != 0
+                || record.opened.is_some()
+                || record.legacy.is_some()
+                || record.level.is_some()
+                || record.made == crate::record::Made::Own)
+        {
+            return corrupt(format!(
+                "invalid ephemeral_owner {ephemeral_owner} (epoch {}, promoting {:?}, \
+                 shredded {}, wal {}, holder {}, token {}, made {:?})",
+                record.epoch,
+                record.promoting,
+                record.shredded,
+                record.wal.is_some(),
+                record.holder,
+                record.token,
+                record.made
+            ));
+        }
+        if record.format < 43 && record.promoting.is_some() && record.transfer.is_some() {
+            return corrupt("promoting transfer requires bucket layout 43".into());
+        }
         if let Some(transfer) = &record.transfer {
             transfer.check(&record)?;
             transfer.check_cell(cell, record.swaps)?;
@@ -779,10 +828,37 @@ impl Record {
     }
 
     /// Encodes `self` for a bucket gated at `storage` (doc-28, board 16717, board 16957): writes
-    /// format 40 through 42 when `storage >= STORAGE_WAL`, or frozen format 39 ([`v39::Record`]) when
-    /// `storage == STORAGE_EPOCH_STATES` (refusing `wal.is_some()` or `level == Some(Fsync::Wal)`
-    /// with [`crate::Error::FormatGated`]).
+    /// format 43 when `storage >= STORAGE_EPHEMERAL_HEAD`, frozen format 42 when `storage ==
+    /// STORAGE_TRANSFER`, frozen format 40/41 when `storage >= STORAGE_WAL`, or frozen format 39
+    /// ([`v39::Record`]) when `storage == STORAGE_EPOCH_STATES`.
     pub fn encode_for_storage(&self, storage: u32) -> Result<(u32, Vec<u8>), crate::Error> {
+        if self.ephemeral_owner.is_some() || (self.promoting.is_some() && self.transfer.is_some()) {
+            if storage < STORAGE_EPHEMERAL_HEAD {
+                return Err(crate::Error::FormatGated {
+                    family: "storage",
+                    needed: STORAGE_EPHEMERAL_HEAD,
+                    gated: storage,
+                });
+            }
+            if let Some(ephemeral_owner) = self.ephemeral_owner
+                && (ephemeral_owner == 0
+                    || self.epoch != 0
+                    || self.deleted()
+                    || self.shredded
+                    || self.promoting.is_some()
+                    || self.wal.is_some()
+                    || self.holder != 0
+                    || self.token != 0
+                    || self.opened.is_some()
+                    || self.legacy.is_some()
+                    || self.level.is_some()
+                    || self.made == crate::record::Made::Own)
+            {
+                return Err(crate::Error::Corrupt(format!(
+                    "invalid ephemeral_owner {ephemeral_owner}"
+                )));
+            }
+        }
         if let Some(transfer) = &self.transfer {
             if storage < STORAGE_TRANSFER {
                 return Err(crate::Error::FormatGated {
@@ -794,8 +870,11 @@ impl Record {
             transfer.check(self)?;
         }
         let format = format_for_storage(storage);
-        if storage >= STORAGE_TRANSFER {
+        if storage >= STORAGE_EPHEMERAL_HEAD {
             return Ok((format, encode(&Self { format, ..self.clone() })));
+        }
+        if storage >= STORAGE_TRANSFER {
+            return Ok((format, encode(&v42::Record::for_storage(self, format))));
         }
         if storage >= STORAGE_WAL {
             return Ok((format, encode(&v41::Record::for_storage(self, format))));
@@ -866,7 +945,7 @@ impl EpochState {
         let format = FORMAT.check(format).map_err(|_| crate::Error::Format { cell, format })?;
         let state: Self = match format {
             39 => decode::<v39::EpochState>(bytes)?.into_current(),
-            40..=42 => decode(bytes)?,
+            40..=43 => decode(bytes)?,
             _ => return Err(crate::Error::Format { cell, format }),
         };
         if (state.epoch, state.n) != (epoch, n) {
@@ -1030,6 +1109,12 @@ impl Head {
             None => (record.legacy.clone(), None),
         };
         let progress = progress.unwrap_or_default();
+        if record.ephemeral_owner.is_some() && progress.end != 0 {
+            return Err(crate::Error::Corrupt(format!(
+                "{cell}: ephemeral_owner {:?} with non-zero end {}",
+                record.ephemeral_owner, progress.end
+            )));
+        }
         let deleted = record.deleted();
         Ok(Joined::Head(Self {
             format: record.format,
@@ -1059,6 +1144,7 @@ impl Head {
             level: record.level,
             wal: record.wal,
             transfer: record.transfer,
+            ephemeral_owner: record.ephemeral_owner,
         }))
     }
 

@@ -104,13 +104,10 @@ pub(super) async fn probe_once(bucket: &impl Bucket, nonce: u64, defer_delete: b
     // No backend makes this ETag; GCS's generation 0 is no object's.
     let other =
         Version { e_tag: Some("\"cladefs-probe\"".to_owned()), version: Some("0".to_owned()) };
-    // On backends without per-key rewrite pacing (S3, R2, Azure, File, Memory), run all three
-    // conditional-write checks and the host-clock `HEAD` concurrently in Wave 2 (2 serial RTTs
-    // total with `defer_delete`). On rewrite-paced buckets (GCS's 1 write/s per key), `Rewrites`
-    // serializes same-key PUTs anyway, so keep `check_updated` after Wave 2 to avoid wasting an
-    // extra 1s write slot when a negative check hits a transient failure. Classify each result
-    // immediately inside `try_join*` so a conclusive violation, clock skew, or refusal
-    // short-circuits even if a sibling stalls or returns `Unavailable` (review 840 #4933).
+    // Run all three conditional-write checks and the host-clock `HEAD` concurrently in Wave 2
+    // (2 serial RTTs total with `defer_delete`). Classify each result immediately inside
+    // `try_join4` so a conclusive violation, clock skew, or refusal short-circuits even if a
+    // sibling stalls or returns `Unavailable` (review 840 #4933).
     let check_again = async {
         let res = bucket.put(&key, bytes::Bytes::from_static(b"again"), PutMode::Create).await;
         match res {
@@ -162,31 +159,15 @@ pub(super) async fn probe_once(bucket: &impl Bucket, nonce: u64, defer_delete: b
             other => Err(refused("an update of the object's version", &other)),
         }
     };
-    if bucket.rewrites_spaced() {
-        match futures::future::try_join3(check_again, check_stale, check_clock).await {
-            Err(conclusive) => return conclusive,
-            Ok((Some(retry), _, _)) | Ok((_, Some(retry), _)) | Ok((_, _, Some(retry))) => {
-                return retry;
-            }
-            Ok((None, None, None)) => {}
+    match futures::future::try_join4(check_again, check_stale, check_clock, check_updated).await {
+        Err(conclusive) => return conclusive,
+        Ok((Some(retry), _, _, _))
+        | Ok((_, Some(retry), _, _))
+        | Ok((_, _, Some(retry), _))
+        | Ok((_, _, _, Some(retry))) => {
+            return retry;
         }
-        match check_updated.await {
-            Err(conclusive) => return conclusive,
-            Ok(Some(retry)) => return retry,
-            Ok(None) => {}
-        }
-    } else {
-        match futures::future::try_join4(check_again, check_stale, check_clock, check_updated).await
-        {
-            Err(conclusive) => return conclusive,
-            Ok((Some(retry), _, _, _))
-            | Ok((_, Some(retry), _, _))
-            | Ok((_, _, Some(retry), _))
-            | Ok((_, _, _, Some(retry))) => {
-                return retry;
-            }
-            Ok((None, None, None, None)) => {}
-        }
+        Ok((None, None, None, None)) => {}
     }
     if defer_delete {
         return Probed::Answered(Ok(key));

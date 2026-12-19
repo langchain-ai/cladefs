@@ -272,7 +272,7 @@ fn pin_expiry_and_decommissioned_host_retirement_have_different_pass_boundaries(
         }
         let bucket = Arc::new(Direct(SimBucket::new()));
         let (writer, origin) = image(&bucket, test_cell(1), &[VERSION]).await;
-        lifecycle::refer_ephemeral(&*bucket, origin, 42, test_cell(4)).await.unwrap();
+        put_legacy_ephemeral_ref(&*bucket, origin, 42, test_cell(4)).await;
         let number = layout::ephemeral_bucket(origin.parent);
         lifecycle::decommission(&*bucket, &BTreeSet::from([number]), 42, 0).await.unwrap();
         let gc = Collector::new();
@@ -459,6 +459,26 @@ fn cli_refuses_pre_39_and_pre_ratchet_buckets_across_commands() {
 // reference), stale pin, sending incarnation. Page one ends at the pin. Migration
 // and promotion publish the new key before retiring the old, so the common prefix
 // never disappears (boards 18881, 18883, 18894).
+/// Writes a legacy pre-v11 ephemeral reference + index directly into the bucket for testing
+/// backward-compatible legacy keeper retirement in the collector.
+async fn put_legacy_ephemeral_ref(
+    bucket: &impl Bucket,
+    origin: Origin,
+    incarnation: u64,
+    child: CellId,
+) {
+    let index = layout::ephemeral_index(incarnation, origin.parent, origin.at, child);
+    let _ = bucket
+        .put(&index, bytes::Bytes::new(), bucket_cell::bucket::PutMode::Create)
+        .await
+        .unwrap();
+    let reference = layout::ephemeral_reference(origin.parent, origin.at, incarnation, child);
+    let _ = bucket
+        .put(&reference, bytes::Bytes::new(), bucket_cell::bucket::PutMode::Create)
+        .await
+        .unwrap();
+}
+
 mod handoff {
     use super::*;
     use bucket_cell::bucket::{ByteRange, Error, Listing, Meta, Object, Page, PutMode, Version};
@@ -493,31 +513,20 @@ mod handoff {
                 first.retain(|m| m.key != old);
                 match self.transfer {
                     Transfer::Migrate => {
-                        lifecycle::refer_ephemeral(&*self.inner, o, 41, test_cell(4))
-                            .await
-                            .unwrap();
+                        super::put_legacy_ephemeral_ref(&*self.inner, o, 41, test_cell(4)).await;
                         lifecycle::unrefer_ephemeral(&*self.inner, o, 42, test_cell(4))
                             .await
                             .unwrap();
                     }
                     Transfer::Promote => {
                         let child = test_cell(4);
-                        let keys = lifecycle::PromoteKeys {
-                            owner: 99,
-                            kek: None,
-                            deks: Vec::new(),
-                            inherited: Vec::new(),
-                        };
-                        lifecycle::promote_ephemeral(
-                            &*self.inner,
-                            child,
-                            bucket_cell::cell::Kind::Disk,
-                            Some(o),
-                            42,
-                            &keys,
-                        )
-                        .await
-                        .unwrap();
+                        let ref_key = layout::reference(o.parent, o.at, child);
+                        let format = layout::format_for_storage(self.inner.ratchet().storage());
+                        let bytes = layout::encode(&layout::Reference::of_format(99, format));
+                        self.inner
+                            .put(&ref_key, bytes::Bytes::from(bytes), PutMode::Create)
+                            .await
+                            .unwrap();
                         lifecycle::unrefer_ephemeral(&*self.inner, o, 42, child).await.unwrap();
                     }
                     Transfer::MirrorPinToFork { .. } => {
@@ -584,7 +593,7 @@ mod handoff {
         let inner = Arc::new(Direct(sim.clone()));
         let cell = test_cell(1);
         let (writer, origin) = image(&inner, cell, &[VERSION]).await;
-        lifecycle::refer_ephemeral(&*inner, origin, 42, test_cell(4)).await.unwrap();
+        super::put_legacy_ephemeral_ref(&*inner, origin, 42, test_cell(4)).await;
         let pin_at = if relist { origin.at } else { origin.at + 1 };
         reader_pin::ReaderPin::acquire(&*inner, cell, pin_at).await.unwrap();
         sim.advance(reader_pin::PIN_STALE + 1);
@@ -719,11 +728,9 @@ mod handoff {
         });
     }
 
-    // Board 18894: collector::abandon flat-lists <parent>/refs/<at>/ to check whether
-    // another live incarnation holds `child` before abandoning a staged promotion head.
-    // Even in lexicographical order (with other ephemeral forks between incarnations 41
-    // and 42), a live migration 42 -> 41 across pages hides `child`, and abandon marks
-    // `child`'s head deleted.
+    // Storage v11: collector::abandon trusts `<child>head` alone. When a pending `Transfer`
+    // names a live target incarnation (42), decommissioning the source (10) must preserve
+    // `<child>head`; only once BOTH 10 and 42 are decommissioned may GC abandon it.
     #[test]
     fn abandon_promotion_preserves_migrating_ephemeral_child() {
         block_on(async {
@@ -732,7 +739,17 @@ mod handoff {
             let parent = test_cell(1);
             let child = test_cell(4);
             let (_, origin) = image(&inner, parent, &[VERSION]).await;
-            lifecycle::refer_ephemeral(&*inner, origin, 10, child).await.unwrap();
+            lifecycle::fork_ephemeral(
+                &*inner,
+                child,
+                VERSION,
+                origin,
+                99,
+                bucket_cell::cell::Kind::Disk,
+                (10, bucket_cell::keys::Parents::Held(&bucket_cell::keys::Ring::keyless())),
+            )
+            .await
+            .unwrap();
             let keys = lifecycle::PromoteKeys {
                 owner: 99,
                 kek: None,
@@ -749,20 +766,40 @@ mod handoff {
             )
             .await
             .unwrap();
-            // Migrated to live incarnation 42 before old incarnation 10 was decommissioned.
-            lifecycle::refer_ephemeral(&*inner, origin, 42, child).await.unwrap();
+            // Prepare a pending handover from 10 -> 42 in `<child>head`.
+            let held = bucket_cell::head::read(&*inner, child)
+                .await
+                .unwrap()
+                .into_held()
+                .unwrap()
+                .unwrap();
+            bucket_cell::head::handover::prepare(
+                &*inner,
+                [0x55; 16],
+                &[bucket_cell::head::handover::Member {
+                    cell: child,
+                    source: held,
+                    holder: 42,
+                    token: 0,
+                    wal: None,
+                }],
+            )
+            .await
+            .unwrap();
             lifecycle::decommission(&*inner, &BTreeSet::from([0]), 10, 100).await.unwrap();
-            let pages = Pages {
-                inner: Arc::clone(&inner),
-                origin,
-                split: layout::origin(parent, origin.at),
-                transfer: Transfer::Migrate,
-            };
-            bucket_cell::collector::collect_cell(&pages, child, 81).await.unwrap();
+            bucket_cell::collector::collect_cell(&*inner, child, 81).await.unwrap();
             let head = bucket_cell::head::get(&*inner, child).await.unwrap().unwrap();
             assert!(
                 !head.deleted(),
-                "live migrated child {child}'s staged promotion head was abandoned"
+                "live migrating child {child}'s head was abandoned while target 42 is live"
+            );
+            // Once target 42 is ALSO decommissioned, collector abandons the stranded head.
+            lifecycle::decommission(&*inner, &BTreeSet::from([0]), 42, 100).await.unwrap();
+            bucket_cell::collector::collect_cell(&*inner, child, 82).await.unwrap();
+            let head = bucket_cell::head::get(&*inner, child).await.unwrap();
+            assert!(
+                head.as_ref().is_none_or(|h| h.deleted()),
+                "head with both source 10 and target 42 decommissioned was not abandoned: {head:?}"
             );
         });
     }
@@ -791,7 +828,7 @@ mod handoff {
                 let at_c = testing::versioned_by(&child_writer, Vec::new(), 12).await;
                 child_writer.state_now().await.unwrap();
                 let origin_c = Origin { parent: child, at: at_c, epoch: child_writer.epoch() };
-                lifecycle::refer_ephemeral(&*bucket, origin_c, 42, grandchild).await.unwrap();
+                super::put_legacy_ephemeral_ref(&*bucket, origin_c, 42, grandchild).await;
                 drop(child_writer);
                 lifecycle::delete(&*bucket, parent, 25, 3).await.unwrap();
                 lifecycle::delete(&*bucket, child, 26, 4).await.unwrap();
@@ -834,7 +871,7 @@ mod handoff {
                     .await
                     .unwrap();
                 let origin = Origin { parent, at: 1, epoch: 1 };
-                lifecycle::refer_ephemeral(&*inner, origin, 42, child).await.unwrap();
+                super::put_legacy_ephemeral_ref(&*inner, origin, 42, child).await;
                 let pages = Pages {
                     inner: Arc::clone(&inner),
                     origin,
@@ -1091,7 +1128,7 @@ mod handoff {
         async fn run(self, inner: &Direct) {
             match self {
                 Self::Migrate { origin, child, from_inc, to_inc } => {
-                    lifecycle::refer_ephemeral(inner, origin, to_inc, child).await.unwrap();
+                    super::put_legacy_ephemeral_ref(inner, origin, to_inc, child).await;
                     lifecycle::unrefer_ephemeral(inner, origin, from_inc, child).await.unwrap();
                 }
                 Self::MirrorPinToFork { origin, child, run } => {
@@ -1220,9 +1257,9 @@ mod handoff {
                 let cell = test_cell(1);
                 let child = test_cell(4);
                 let (writer, origin) = image(&inner, cell, &[VERSION]).await;
-                lifecycle::refer_ephemeral(&*inner, origin, 41, test_cell(9)).await.unwrap();
-                lifecycle::refer_ephemeral(&*inner, origin, 43, test_cell(9)).await.unwrap();
-                lifecycle::refer_ephemeral(&*inner, origin, 44, child).await.unwrap();
+                super::put_legacy_ephemeral_ref(&*inner, origin, 41, test_cell(9)).await;
+                super::put_legacy_ephemeral_ref(&*inner, origin, 43, test_cell(9)).await;
+                super::put_legacy_ephemeral_ref(&*inner, origin, 44, child).await;
                 lifecycle::decommission(&*inner, &BTreeSet::from([0]), 41, 0).await.unwrap();
                 lifecycle::decommission(&*inner, &BTreeSet::from([0]), 43, 0).await.unwrap();
                 reader_pin::ReaderPin::acquire(&*inner, cell, origin.at).await.unwrap();
@@ -1254,43 +1291,49 @@ mod handoff {
                 bucket_cell::collector::collect_cell(&*inner, cell, 82).await.unwrap();
             }
 
-            // 2. Abandon staged promotion under 1-key pages: unretired decommissioned inc 41 sits
-            // between 40 and 42 so a flat listing splits across the migration.
+            // 2. Abandon ephemeral head under 1-key pages: pending transfer to live target 42
+            // protects `<child>head` when source 10 is decommissioned.
             {
                 let sim = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
                 let inner = Arc::new(Direct(sim));
                 let parent = test_cell(1);
                 let child = test_cell(4);
                 let (_, origin) = image(&inner, parent, &[VERSION]).await;
-                lifecycle::refer_ephemeral(&*inner, origin, 10, child).await.unwrap();
-                let keys = lifecycle::PromoteKeys {
-                    owner: 99,
-                    kek: None,
-                    deks: Vec::new(),
-                    inherited: Vec::new(),
-                };
-                lifecycle::promote_ephemeral(
+                lifecycle::fork_ephemeral(
                     &*inner,
                     child,
+                    VERSION,
+                    origin,
+                    99,
                     bucket_cell::cell::Kind::Disk,
-                    Some(origin),
-                    10,
-                    &keys,
+                    (10, bucket_cell::keys::Parents::Held(&bucket_cell::keys::Ring::keyless())),
                 )
                 .await
                 .unwrap();
-                lifecycle::refer_ephemeral(&*inner, origin, 41, test_cell(9)).await.unwrap();
-                lifecycle::refer_ephemeral(&*inner, origin, 42, child).await.unwrap();
+                let held = bucket_cell::head::read(&*inner, child)
+                    .await
+                    .unwrap()
+                    .into_held()
+                    .unwrap()
+                    .unwrap();
+                bucket_cell::head::handover::prepare(
+                    &*inner,
+                    [0x66; 16],
+                    &[bucket_cell::head::handover::Member {
+                        cell: child,
+                        source: held,
+                        holder: 42,
+                        token: 0,
+                        wal: None,
+                    }],
+                )
+                .await
+                .unwrap();
                 lifecycle::decommission(&*inner, &BTreeSet::from([0]), 10, 100).await.unwrap();
-                lifecycle::decommission(&*inner, &BTreeSet::from([0]), 41, 0).await.unwrap();
-                let paged = PagedBucket::new(
-                    Arc::clone(&inner),
-                    1,
-                    [PagedHandoff::Migrate { origin, child, from_inc: 42, to_inc: 40 }],
-                );
+                let paged = PagedBucket::new(Arc::clone(&inner), 1, []);
                 bucket_cell::collector::collect_cell(&paged, child, 81).await.unwrap();
                 let head = bucket_cell::head::get(&*inner, child).await.unwrap().unwrap();
-                assert!(!head.deleted(), "abandon deleted live migrated child under 1-key pages");
+                assert!(!head.deleted(), "abandon deleted live migrating child under 1-key pages");
             }
 
             // 3. collect_copy under 1-key pages: a deleted child's fork ref sorts between the
@@ -1346,9 +1389,9 @@ mod handoff {
                     .await
                     .unwrap();
                 let origin = Origin { parent, at: 1, epoch: 1 };
-                lifecycle::refer_ephemeral(&*inner, origin, 41, test_cell(9)).await.unwrap();
-                lifecycle::refer_ephemeral(&*inner, origin, 43, test_cell(9)).await.unwrap();
-                lifecycle::refer_ephemeral(&*inner, origin, 44, child).await.unwrap();
+                super::put_legacy_ephemeral_ref(&*inner, origin, 41, test_cell(9)).await;
+                super::put_legacy_ephemeral_ref(&*inner, origin, 43, test_cell(9)).await;
+                super::put_legacy_ephemeral_ref(&*inner, origin, 44, child).await;
                 lifecycle::decommission(&*inner, &BTreeSet::from([0]), 41, 0).await.unwrap();
                 lifecycle::decommission(&*inner, &BTreeSet::from([0]), 43, 0).await.unwrap();
                 let paged = PagedBucket::new(
@@ -1395,8 +1438,8 @@ mod handoff {
                 let at_c = testing::versioned_by(&child_writer, Vec::new(), 12).await;
                 child_writer.state_now().await.unwrap();
                 let origin_c = Origin { parent: child, at: at_c, epoch: child_writer.epoch() };
-                lifecycle::refer_ephemeral(&*bucket, origin_c, 41, test_cell(9)).await.unwrap();
-                lifecycle::refer_ephemeral(&*bucket, origin_c, 42, grandchild).await.unwrap();
+                super::put_legacy_ephemeral_ref(&*bucket, origin_c, 41, test_cell(9)).await;
+                super::put_legacy_ephemeral_ref(&*bucket, origin_c, 42, grandchild).await;
                 lifecycle::decommission(&*bucket, &BTreeSet::from([2]), 41, 0).await.unwrap();
                 drop(child_writer);
                 lifecycle::delete(&*bucket, parent, 25, 3).await.unwrap();
@@ -1432,7 +1475,17 @@ mod handoff {
             let parent = test_cell(1);
             let child = test_cell(4);
             let (writer, origin) = image(&inner, parent, &[VERSION]).await;
-            lifecycle::refer_ephemeral(&*inner, origin, 10, child).await.unwrap();
+            lifecycle::fork_ephemeral(
+                &*inner,
+                child,
+                VERSION,
+                origin,
+                99,
+                bucket_cell::cell::Kind::Disk,
+                (10, bucket_cell::keys::Parents::Held(&bucket_cell::keys::Ring::keyless())),
+            )
+            .await
+            .unwrap();
             let keys = lifecycle::PromoteKeys {
                 owner: 99,
                 kek: None,
@@ -1625,21 +1678,20 @@ mod handoff {
         });
     }
 
-    // Review #1468 finding 6300: collector::abandon must not skip a listed other-incarnation
-    // ephemeral reference by checking `decommissioned(live_inc)` AFTER the listing — if 42
-    // migrated to 40 and was then decommissioned after the snapshot, skipping 42 abandons the
-    // staged head even though 40 is live.
+    // Storage v11: collector::abandon uses the exact pre-check version of `<child>head`. If
+    // ownership migrates from 10 to live 42 after `read_pass_record` and before `abandon`'s CAS,
+    // the pre-check version CAS fails with `Left::Reread` instead of clobbering live 42.
     #[test]
     fn abandon_promotion_preserves_head_when_listed_incarnation_decommissions_late() {
-        struct DecommOnHead {
+        struct MigrateOnDecommHead {
             inner: Arc<Direct>,
             trigger_tombstone: String,
-            origin: Origin,
             child: CellId,
+            group: [u8; 16],
             fired: std::sync::atomic::AtomicBool,
         }
 
-        impl Bucket for DecommOnHead {
+        impl Bucket for MigrateOnDecommHead {
             async fn list(&self, prefix: &str) -> Result<Vec<Meta>, Error> {
                 self.inner.list(prefix).await
             }
@@ -1653,14 +1705,37 @@ mod handoff {
                 if key == self.trigger_tombstone
                     && !self.fired.swap(true, std::sync::atomic::Ordering::SeqCst)
                 {
-                    // Simulate 42 migrating to live 40, then 42 dying and being decommissioned
-                    // right before collector's post-listing tombstone HEAD for 42.
-                    lifecycle::refer_ephemeral(&*self.inner, self.origin, 40, self.child)
+                    // Simulate concurrent handover completing to live incarnation 42 right before
+                    // the collector's decommission check finishes.
+                    let held = bucket_cell::head::read(&*self.inner, self.child)
                         .await
+                        .unwrap()
+                        .into_held()
+                        .unwrap()
                         .unwrap();
-                    lifecycle::decommission(&*self.inner, &BTreeSet::from([0]), 42, 0)
-                        .await
-                        .unwrap();
+                    bucket_cell::head::handover::prepare(
+                        &*self.inner,
+                        self.group,
+                        &[bucket_cell::head::handover::Member {
+                            cell: self.child,
+                            source: held,
+                            holder: 42,
+                            token: 0,
+                            wal: None,
+                        }],
+                    )
+                    .await
+                    .unwrap();
+                    bucket_cell::head::handover::resolve_single(
+                        &*self.inner,
+                        self.child,
+                        self.group,
+                        layout::Decision::Accept,
+                        10,
+                        42,
+                    )
+                    .await
+                    .unwrap();
                 }
                 self.inner.head(key).await
             }
@@ -1695,7 +1770,17 @@ mod handoff {
             let parent = test_cell(1);
             let child = test_cell(4);
             let (_, origin) = image(&inner, parent, &[VERSION]).await;
-            lifecycle::refer_ephemeral(&*inner, origin, 10, child).await.unwrap();
+            lifecycle::fork_ephemeral(
+                &*inner,
+                child,
+                VERSION,
+                origin,
+                99,
+                bucket_cell::cell::Kind::Disk,
+                (10, bucket_cell::keys::Parents::Held(&bucket_cell::keys::Ring::keyless())),
+            )
+            .await
+            .unwrap();
             let keys = lifecycle::PromoteKeys {
                 owner: 99,
                 kek: None,
@@ -1712,21 +1797,20 @@ mod handoff {
             )
             .await
             .unwrap();
-            lifecycle::refer_ephemeral(&*inner, origin, 42, child).await.unwrap();
             lifecycle::decommission(&*inner, &BTreeSet::from([0]), 10, 100).await.unwrap();
 
-            let wrapper = DecommOnHead {
+            let wrapper = MigrateOnDecommHead {
                 inner: Arc::clone(&inner),
-                trigger_tombstone: layout::decommissioned(0, 42),
-                origin,
+                trigger_tombstone: layout::decommissioned(0, 10),
                 child,
+                group: [0x77; 16],
                 fired: std::sync::atomic::AtomicBool::new(false),
             };
-            bucket_cell::collector::collect_cell(&wrapper, child, 81).await.unwrap();
+            let _ = bucket_cell::collector::collect_cell(&wrapper, child, 81).await;
             let head = bucket_cell::head::get(&*inner, child).await.unwrap().unwrap();
             assert!(
-                !head.deleted(),
-                "late tombstone for 42 caused abandon to delete staged head while 40 is live"
+                !head.deleted() && head.promoting == Some(42),
+                "concurrent handover to live 42 was clobbered by collector abandon: {head:?}"
             );
         });
     }

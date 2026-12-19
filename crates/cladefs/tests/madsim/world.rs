@@ -969,8 +969,27 @@ pub fn seeded_bucket_with_scheduler(
     let seeded = Arc::new(seeded);
     let scheduler = madsim::task::spawn(seeded.gate().schedule(SCHEDULED_EVERY)).abort_handle();
     let backend = Arc::new(bucket_cell::faults::SeededBackend(seeded.clone()));
-    let pages = paged.then(|| backend.clone() as Arc<dyn object_store::list::PaginatedListStore>);
-    let bucket = ObjectBucket::paged(backend, pages, "").rewriting_every(every);
+    let (objects_backend, pages): (
+        Arc<dyn object_store::ObjectStore>,
+        Option<Arc<dyn object_store::list::PaginatedListStore>>,
+    ) = if !every.is_zero() {
+        let faults = bucket_cell::faults::Faults::new(Duration::ZERO, None);
+        faults.set(bucket_cell::faults::Fault { rewrite_every: every, ..Default::default() });
+        let faulty: Arc<dyn object_store::ObjectStore> =
+            Arc::new(bucket_cell::faults::Faulty::new(backend.clone(), faults.clone()));
+        let pages = paged.then(|| {
+            Arc::new(bucket_cell::faults::FaultyPages::new(
+                backend as Arc<dyn object_store::list::PaginatedListStore>,
+                faults,
+            )) as Arc<dyn object_store::list::PaginatedListStore>
+        });
+        (faulty, pages)
+    } else {
+        let pages =
+            paged.then(|| backend.clone() as Arc<dyn object_store::list::PaginatedListStore>);
+        (backend as Arc<dyn object_store::ObjectStore>, pages)
+    };
+    let bucket = ObjectBucket::paged(objects_backend, pages, "").rewriting_every(every);
     (Arc::new(bucket.unrouted()), seeded.gate(), scheduler)
 }
 

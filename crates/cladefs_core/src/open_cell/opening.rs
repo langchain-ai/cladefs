@@ -225,8 +225,6 @@ impl Opening {
                 versions: open_cell.versions(),
                 public: open_cell.is_public(),
                 committed: open_cell.committed()?,
-                // An unborn cell's commits in its log, uploaded once its head is made: what its
-                // uploader has left (review 737 #4486).
                 durable: open_cell.upload_status()?.map(|upload| {
                     local_cell::upload::InspectedDurability {
                         published: upload.taking.is_some(),
@@ -935,17 +933,18 @@ impl OpenCell {
         bucket: &Arc<bucket_cell::object_bucket::RoutedBucket>,
     ) -> Result<(), Error> {
         let path = path.as_ref();
-        let meta = host_fs::blocking_async(|| {
-            local_cell::place_host_local_on(host.local(), path, token, false)
+        let (meta, hint) = host_fs::blocking_async(|| {
+            local_cell::place_host_local_with_hint_on(host.local(), path, token, false)
         })
         .await
         .map_err(Error::new)?;
         if meta.version.is_none() {
             local_cell::upload::place_cell_on(
                 host.local(),
-                bucket,
+                &**bucket,
                 meta.cell,
                 meta.bucket.as_deref(),
+                hint,
                 token,
             )
             .await

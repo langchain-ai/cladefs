@@ -14,8 +14,6 @@ use std::path::Path;
 use std::ptr::NonNull;
 use std::thread::JoinHandle;
 
-/// Keep the host's real file operations, but isolate staging and recovery from
-/// unrelated stalls on the CI workspace disk (board 17858).
 pub(crate) fn isolated_test_dir() -> tempfile::TempDir {
     #[cfg(target_os = "linux")]
     let dir = tempfile::tempdir_in("/dev/shm");
@@ -273,27 +271,18 @@ fn disconnected_failed_local_fork_retires_child() {
     })
     .unwrap();
     fail::cfg("cladefsd::sizing_fork_err", "return").unwrap();
-    // Its child unborn as it is deleted, as on a loaded host: its making held until ForkCell has
-    // answered, the deletion answering once its tombstone is durable, its directory going after
-    // the making, so that the checks below wait for the daemon's cleanup (board 17917).
-    let (release, released) = std::sync::mpsc::channel::<()>();
-    let released = std::sync::Mutex::new(released);
-    fail::cfg_callback("upload::making_fork", move || {
-        // Released, or the test gone: either way the making goes on.
-        let _ = released.lock().unwrap().recv_timeout(std::time::Duration::from_secs(30));
-    })
-    .unwrap();
     let (done, finished) = std::sync::mpsc::channel();
     let runtime =
         tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
     let call = {
         let _entered = runtime.enter();
         cladefs_core::caller::detached(async move {
-            let result = crate::cells::fork_local(
+            let result = crate::cells::fork_version_with_fsync(
                 daemon,
                 (parent, version, None),
                 (&disk, 0),
                 (None, 1 << 25),
+                bucket_cell::layout::Fsync::Ordered,
             )
             .await;
             done.send(result.map_err(|err| err.errno)).unwrap();
@@ -315,10 +304,6 @@ fn disconnected_failed_local_fork_retires_child() {
     assert_eq!(finished.recv_timeout(wait).unwrap(), Err(Errno::ENOSPC));
     fail::remove("cladefsd::retiring_fork");
     fail::remove("cladefsd::sizing_fork_err");
-    // Deleted unborn: answered, its directory still there behind the making.
-    assert_eq!(host_fs::read_dir(&children).unwrap().count(), 1);
-    release.send(()).unwrap();
-    fail::remove("upload::making_fork");
     let cleaned = runtime
         .block_on(async { tokio::time::timeout(wait, daemon.cleanup_work.done()).await.is_ok() });
     assert!(cleaned, "the failed fork's cleanup stalled");
@@ -1386,342 +1371,6 @@ fn named_reader_rechecks_sharing_on_a_live_slot() {
         admitted.read_uncached(extent, 0, &mut got).await.unwrap();
         assert_eq!(got, pattern(9, BLOCK));
     });
-}
-
-/// A replacement daemon can retire its predecessor only after the last
-/// holder lets go. Real ephemeral children survive daemon replacement.
-#[test]
-fn named_reader_restart_retires_only_dead_readers() {
-    use bucket_cell::{bucket, layout, lifecycle};
-    use cladefs_core::ephemeral_host::Readers;
-    host();
-    let daemon = crate::Daemon::process();
-    let root = tempfile::tempdir().unwrap();
-    daemon.block_on(async {
-        let bucket = crate::storage::daemon_bucket_on(daemon).unwrap();
-        let parent = cladefs_core::host_cell::new_cell(&bucket, 7).await.unwrap();
-        let child = cladefs_core::host_cell::new_cell(&bucket, 7).await.unwrap();
-        let primary = 73;
-        let dir = Some(root.path().join("readers"));
-        let start = || Readers::open(dir.clone(), &bucket, Some(primary));
-        let old = start().await.unwrap();
-        let inc = old.incarnation;
-        assert!(start().await.is_err());
-        let index = |i| layout::ephemeral_index(i, parent, 42, child);
-        let reference = |i| layout::ephemeral_reference(parent, 42, i, child);
-        for owner in [primary, inc] {
-            bucket.create_reader_reference(&index(owner)).await.unwrap();
-            bucket.create_reader_reference(&reference(owner)).await.unwrap();
-        }
-        drop(old);
-        let current = start().await.unwrap();
-        assert_ne!(current.incarnation, inc);
-        for owner in [primary, inc] {
-            assert_eq!(
-                lifecycle::decommissioned(&*bucket, owner, parent).await.unwrap(),
-                owner == inc
-            );
-            for key in [index(owner), reference(owner)] {
-                assert_eq!(bucket::head(&*bucket, &key).await.unwrap().is_some(), owner == primary);
-            }
-        }
-    });
-}
-
-/// An Ordered local fork can be reopened while its head is still being
-/// made. Losing the publication race does not end a read on that opening.
-#[test]
-fn named_reader_protects_an_adopted_fork_after_publication_fails() {
-    use crate::cells;
-    use std::sync::{Mutex, mpsc};
-    use std::time::Duration;
-    host();
-    let daemon = crate::Daemon::process();
-    let dir = tempfile::tempdir().unwrap();
-    let root = host_fs::canonicalize(dir.path()).unwrap();
-    let path = root.join("base");
-    let (client, served) = connect(&path, 1 << 24);
-    let cell = cladefs_core::CellId { tenant: 0, id: client.cell() };
-    let extent = ExtentId { cell: cell.id, sequence: 1 };
-    let bytes = pattern(84, BLOCK);
-    write(&client, extent, 0, &bytes).unwrap();
-    client.commit(None).unwrap();
-    drop(client);
-    served.join().unwrap();
-    let version = control(cells::make_version(daemon, path.clone(), None)).unwrap();
-    control(cells::sync(daemon, path.clone())).unwrap();
-    daemon.configure_disks(&[root.join("disk")]).unwrap();
-    let (reached, waiting) = mpsc::channel();
-    let (release, released) = mpsc::channel();
-    let released = Mutex::new(released);
-    fail::cfg_callback("version::record", move || {
-        reached.send(()).unwrap();
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "the synchronous failpoint waits for the independent test thread"
-        )]
-        tokio::task::block_in_place(|| {
-            released.lock().unwrap().recv_timeout(Duration::from_secs(15)).unwrap()
-        });
-    })
-    .unwrap();
-    let disk = daemon.disk_pool().unwrap().pick_disk().unwrap();
-    let (_, child) =
-        control(cells::fork_local(daemon, (cell, version, None), (&disk, 0), (None, 0))).unwrap();
-    waiting.recv_timeout(Duration::from_secs(10)).unwrap();
-    let arena = default_tenant().unwrap().memory_arena().clone();
-    let adopted = control(crate::embedded::embed_at(daemon, &child, arena)).unwrap();
-    control(cells::drop_versions(daemon, path.clone(), [version].into())).unwrap();
-    release.send(()).unwrap();
-    fail::remove("version::record");
-    control(daemon.host.local().makings_settled());
-    let open = adopted.open_cell();
-    assert!(control(open.wait_uploaded()).is_err());
-    control(cells::delete(daemon, path)).unwrap();
-    let bucket = crate::storage::daemon_bucket_on(daemon).unwrap();
-    control(bucket_cell::collector::collect_cell(&*bucket, cell, 87)).unwrap();
-    let mut got = vec![0; BLOCK];
-    control(open.read_uncached(extent, 0, &mut got)).unwrap();
-    assert_eq!(got, bytes);
-    // A part cached during inheritance alone would let the read pass.
-    // Independently verify the bucket reference survives until teardown.
-    let inc = daemon.versions.incarnation().unwrap();
-    let members = control(bucket.ephemeral_buckets()).unwrap();
-    let refs =
-        || control(bucket_cell::lifecycle::ephemeral_references(&*bucket, &members, inc)).unwrap();
-    assert_eq!(refs().len(), 1);
-    drop(adopted);
-    assert!(
-        eventually(Duration::from_secs(10), Poll::Sleep(10), || refs().is_empty()),
-        "failed fork retained its parent after teardown"
-    );
-}
-
-/// A local fork deleted while its protocol waits out its parent's take mid-way (board 17464) is
-/// ended in the bucket all the same: its deleter waits for its making, which must end once nothing
-/// is left to make. The parent is claimed after the version's ForkCell read it and never opened
-/// again, its taker's first state never written, so it stays mid-take for good.
-#[test]
-fn deleted_local_fork_ends_while_its_parent_stays_mid_take() {
-    use crate::cells;
-    use std::sync::{Mutex, mpsc};
-    use std::time::Duration;
-    host();
-    let daemon = crate::Daemon::process();
-    let dir = tempfile::tempdir().unwrap();
-    let root = host_fs::canonicalize(dir.path()).unwrap();
-    let path = root.join("base");
-    let (client, served) = connect(&path, 1 << 24);
-    let cell = cladefs_core::CellId { tenant: 0, id: client.cell() };
-    let extent = ExtentId { cell: cell.id, sequence: 1 };
-    write(&client, extent, 0, &pattern(85, BLOCK)).unwrap();
-    client.commit(None).unwrap();
-    drop(client);
-    served.join().unwrap();
-    let version = control(cells::make_version(daemon, path.clone(), None)).unwrap();
-    control(cells::sync(daemon, path.clone())).unwrap();
-    daemon.configure_disks(&[root.join("disk")]).unwrap();
-    let bucket = crate::storage::daemon_bucket_on(daemon).unwrap();
-    let (reached, waiting) = mpsc::channel();
-    let (release, released) = mpsc::channel();
-    let released = Mutex::new(released);
-    fail::cfg_callback("version::record", move || {
-        let _ = reached.send(());
-        // Held until released, or until the test fails and drops its sender: never a deadline of
-        // its own, which a slow host would turn into a panic inside the fork's making.
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "the synchronous failpoint waits for the independent test thread"
-        )]
-        tokio::task::block_in_place(|| {
-            let _ = released.lock().unwrap().recv();
-        });
-    })
-    .unwrap();
-    let disk = daemon.disk_pool().unwrap().pick_disk().unwrap();
-    let (child, child_path) =
-        control(cells::fork_local(daemon, (cell, version, None), (&disk, 0), (None, 0))).unwrap();
-    waiting.recv_timeout(Duration::from_secs(10)).unwrap();
-    // The parent claimed by a taker that dies before its first state: mid-take for good.
-    let found = control(bucket_cell::head::read(&*bucket, cell)).unwrap();
-    let token = found.head().unwrap().unwrap().token;
-    let taking = bucket_cell::head::Taking {
-        holder: 0x1746_4dead,
-        token,
-        kind: None,
-        keys: None,
-        for_promotion: false,
-        wal: None,
-        force_drop_wal: false,
-        require_wal: None,
-        level: None,
-        ordered_recovery_epochs: Vec::new(),
-        require_ordered_lineage: false,
-    };
-    control(bucket_cell::head::take(&*bucket, cell, found, &taking)).unwrap();
-    let parent = control(bucket_cell::head::get(&*bucket, cell)).unwrap().unwrap();
-    assert!(parent.mid_take(), "the parent is left mid-take");
-    fail::remove("version::record");
-    release.send(()).unwrap();
-    let head_of = || control(bucket_cell::head::get(&*bucket, child)).unwrap();
-    // Its head made, being made, so that its ending below is the deletion's, not a head never
-    // written yet (hotbed review 1185).
-    let until = std::time::Instant::now() + Duration::from_secs(60);
-    while !head_of().is_some_and(|head| !head.deleted() && head.forking().is_some()) {
-        assert!(std::time::Instant::now() < until, "the fork's head was never made, being made");
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    // Deleted by its caller while its protocol waits the parent's take out.
-    control(cells::delete(daemon, child_path)).unwrap();
-    let ended = || head_of().is_none_or(|head| head.deleted());
-    // A bound, wall-clock as this test's host is: with the protocol ending at its next pause (at
-    // most 5 s apart) it ends in seconds; without it, never (Sashiko review of 41f8668d58).
-    let until = std::time::Instant::now() + Duration::from_secs(90);
-    while !ended() {
-        assert!(
-            std::time::Instant::now() < until,
-            "a local fork deleted as its parent stays mid-take is never ended in the bucket"
-        );
-        std::thread::sleep(Duration::from_millis(100));
-    }
-}
-
-/// Board 18522: a local fork told made whose making waits out its parent's take mid-way, its
-/// taker dead before its first state, holds a drain no longer than the audit's 3 s, and is not lost
-/// with it: its making stops as the daemon's buckets do, left to the next boot, which resumes it
-/// from the making record its cell's directory keeps. Before, the drain waited its whole bound for
-/// the making, then exited failing (`pending_makings`), the fork, told made, lost.
-#[test]
-fn drain_leaves_a_local_forks_making_to_the_next_boot() {
-    use crate::cells;
-    use std::sync::{Mutex, mpsc};
-    use std::time::{Duration, Instant};
-    /// What the RewindVM cluster audit gives a daemon to exit on SIGTERM.
-    const AUDITED: Duration = Duration::from_secs(3);
-    host();
-    let daemon = crate::Daemon::process();
-    let dir = tempfile::tempdir().unwrap();
-    let root = host_fs::canonicalize(dir.path()).unwrap();
-    let path = root.join("base");
-    let (client, served) = connect(&path, 1 << 24);
-    let cell = cladefs_core::CellId { tenant: 0, id: client.cell() };
-    write(&client, ExtentId { cell: cell.id, sequence: 1 }, 0, &pattern(87, BLOCK)).unwrap();
-    client.commit(None).unwrap();
-    drop(client);
-    served.join().unwrap();
-    let version = control(cells::make_version(daemon, path.clone(), None)).unwrap();
-    control(cells::sync(daemon, path.clone())).unwrap();
-    daemon.configure_disks(&[root.join("disk")]).unwrap();
-    let bucket = crate::storage::daemon_bucket_on(daemon).unwrap();
-    let (reached, waiting) = mpsc::channel();
-    let (release, released) = mpsc::channel();
-    let released = Mutex::new(released);
-    fail::cfg_callback("version::record", move || {
-        let _ = reached.send(());
-        // Held until released, or until the test fails and drops its sender.
-        tokio::task::block_in_place(|| {
-            let _ = released.lock().unwrap().recv();
-        });
-    })
-    .unwrap();
-    let disk = daemon.disk_pool().unwrap().pick_disk().unwrap();
-    let (child, child_path) =
-        control(cells::fork_local(daemon, (cell, version, None), (&disk, 0), (None, 0))).unwrap();
-    waiting.recv_timeout(Duration::from_secs(10)).unwrap();
-    // Told made: its making kept in its directory, durably, before ForkCell answered.
-    let making = child_path.join(local_cell::making_record::MAKING);
-    let record = local_cell::making_record::MakingRecord::decode(&std::fs::read(&making).unwrap())
-        .expect("the fork's making record");
-    assert_eq!(record.cell, child);
-    assert_eq!(record.fork.as_ref().map(|fork| fork.version), Some(version));
-    // The parent claimed by a taker that dies before its first state: mid-take for good.
-    let found = control(bucket_cell::head::read(&*bucket, cell)).unwrap();
-    let token = found.head().unwrap().unwrap().token;
-    let taking = bucket_cell::head::Taking {
-        holder: 0x1852_2dead,
-        token,
-        kind: None,
-        keys: None,
-        for_promotion: false,
-        wal: None,
-        force_drop_wal: false,
-        require_wal: None,
-        level: None,
-        ordered_recovery_epochs: Vec::new(),
-        require_ordered_lineage: false,
-    };
-    control(bucket_cell::head::take(&*bucket, cell, found, &taking)).unwrap();
-    assert!(control(bucket_cell::head::get(&*bucket, cell)).unwrap().unwrap().mid_take());
-    fail::remove("version::record");
-    release.send(()).unwrap();
-    // Its head made, being made: its protocol waits the parent's take out from here.
-    let head_of = || control(bucket_cell::head::get(&*bucket, child)).unwrap();
-    let until = Instant::now() + Duration::from_secs(60);
-    while !head_of().is_some_and(|head| !head.deleted() && head.forking().is_some()) {
-        assert!(Instant::now() < until, "the fork's head was never made, being made");
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    assert_eq!(daemon.host.local().pending_makings(), 1, "the fork's making waits as it drains");
-    let began = Instant::now();
-    let drained = daemon.block_on(crate::drain::drain_daemon(daemon, Duration::from_secs(60)));
-    let took = began.elapsed();
-    assert_eq!(drained, Ok(()), "the drain left work behind");
-    assert!(took < AUDITED, "the drain took {took:?}, waiting out a take mid-way");
-    // Left to the next boot: its record kept, its head being made still, given up by none.
-    assert!(making.exists(), "the drain removed the making it left to the next boot");
-    assert!(
-        head_of().is_some_and(|head| !head.deleted() && head.forking().is_some()),
-        "a fork told made, its making left to the next boot, was given up: {:?}",
-        head_of()
-    );
-}
-
-/// Board 18522: a local fork whose making can't be kept in its directory (its making record's
-/// write failing) is never told made: ForkCell fails, and no cell directory of it is left, made,
-/// for a boot to find with no making to resume.
-#[test]
-fn a_local_fork_whose_making_is_not_kept_is_not_made() {
-    use crate::cells;
-    host();
-    let daemon = crate::Daemon::process();
-    let dir = tempfile::tempdir().unwrap();
-    let root = host_fs::canonicalize(dir.path()).unwrap();
-    let path = root.join("base");
-    let (client, served) = connect(&path, 1 << 24);
-    let cell = cladefs_core::CellId { tenant: 0, id: client.cell() };
-    write(&client, ExtentId { cell: cell.id, sequence: 1 }, 0, &pattern(88, BLOCK)).unwrap();
-    client.commit(None).unwrap();
-    drop(client);
-    served.join().unwrap();
-    let version = control(cells::make_version(daemon, path.clone(), None)).unwrap();
-    control(cells::sync(daemon, path)).unwrap();
-    let disks = root.join("disk");
-    daemon.configure_disks(std::slice::from_ref(&disks)).unwrap();
-    fail::cfg("making_record::write", "return").unwrap();
-    let disk = daemon.disk_pool().unwrap().pick_disk().unwrap();
-    let forked = control(cells::fork_local(daemon, (cell, version, None), (&disk, 0), (None, 0)));
-    fail::remove("making_record::write");
-    assert!(forked.is_err(), "a fork whose making was not kept was told made: {forked:?}");
-    let made: Vec<_> = walkdir(&disks)
-        .into_iter()
-        .filter(|found| found.file_name().is_some_and(|name| name == "store"))
-        .collect();
-    assert!(made.is_empty(), "a fork never told made left cells behind: {made:?}");
-}
-
-/// Every file under `dir`, at any depth.
-fn walkdir(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
-    let mut found = Vec::new();
-    // None made yet: no directory, and nothing under it.
-    let Ok(entries) = std::fs::read_dir(dir) else { return found };
-    for entry in entries.map(Result::unwrap) {
-        let path = entry.path();
-        match path.is_dir() {
-            true => found.extend(walkdir(&path)),
-            false => found.push(path),
-        }
-    }
-    found
 }
 
 /// Board 18482 (nightly `nightly-rewindvm-bjq4`, recording `6fb1e0d806ca5103`): an ephemeral
