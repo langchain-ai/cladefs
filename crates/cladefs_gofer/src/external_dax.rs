@@ -10,14 +10,18 @@
 //! DAX window.
 
 use anyhow::{Context, Result, ensure};
-use block_device::{BlockDevice, Contents, Extents, PinnedRuns};
+#[cfg(test)]
+use block_device::BlockDevice;
 use cladefs_core::dax::{
     Anew, ArenaReclaimError, DaxWindowTracker, PageOps, PageStateTable, Private,
 };
 use cladefs_core::pages::{ArenaId, PhysLocation};
 use cladefs_core::protocol::MAX_WINDOW;
-use cladefs_core::{CellId, Errno, ExtentId, MappingContents, WindowMapping, slabs};
-use cladefs_wire::{CellClient, CustomStage, DaemonConnection, DaemonDevice};
+use cladefs_core::{CellId, Errno, VolatileSlice, slabs};
+#[cfg(test)]
+use cladefs_wire::DaemonDevice;
+use cladefs_wire::{BlockRun, CellClient, CustomStage, DaemonConnection};
+#[cfg(test)]
 use extent_device::DeviceHolder;
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
@@ -28,7 +32,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 use unkernel_host::dax::FAULT_RETRY_BUDGET;
 use unkernel_host::dax::dirty::{DirtyCommit, DirtyPages, DirtyReport};
@@ -37,8 +41,15 @@ use unkernel_host::{
     DaxDevice, DaxMemory, DaxMemoryLayout, MemorySpan,
 };
 
-/// Maximum blocks per `BlockDevice` extent (512 * 4 KiB = 2 MiB, matching `cladefsd` `F_DISK`).
+/// Maximum blocks per `BlockDevice` extent used when seeding test cells.
+#[cfg(test)]
 const MAX_EXTENT_BLOCKS: u32 = 512;
+
+/// Maximum dirty payload per `BLOCK_COMMIT` chunk (4 MiB), matching `cladefsd`'s async commit cap.
+const MAX_COMMIT_CHUNK_BYTES: usize = 4 << 20;
+
+/// Maximum dirty runs per `BLOCK_COMMIT` chunk (`cladefs_wire::wire::MAX_BLOCK_COMMIT_RUNS`).
+const MAX_COMMIT_RUNS: usize = 16_384;
 
 /// Default cap on anonymous/private DAX pages retained in `cladefs-gofer` before clean private
 /// pages are reclaimed back to `PROT_NONE` (board 17007). Set to `0` to disable reclaim.
@@ -139,10 +150,8 @@ impl std::error::Error for FaultError {}
 
 /// The storage calls a demand fault makes ([`ExternalDaxState`]'s own), which tests fail.
 trait FaultIo {
-    fn runs(&self, offset: u64, len: u64) -> Result<Extents>;
-    fn read(&self, offset: u64, buf: &mut [u8]) -> Result<usize>;
-    fn map_many_warm(&self, mappings: &[WindowMapping]) -> Result<(), Errno>;
-    fn fault_in(&self, offset: u64) -> Result<(), Errno>;
+    fn block_fault(&self, offset: u64, len: u64) -> Result<Vec<u8>, Errno>;
+    fn block_read(&self, offset: u64, buf: &mut [u8]) -> Result<usize, Errno>;
     fn unmap(&self, offset: u64, len: u64) -> Result<(), Errno>;
 }
 
@@ -493,37 +502,59 @@ impl DaxHostReader for ExternalDaxReader {
     }
 }
 
-/// Tracks which host pages of the daemon's `DaxWindow` currently map each `ExtentId`, serialized
-/// under `ExternalDaxState::fault_lock`.
+/// Thin test-only adapter matching `unkernel_host/test_support/dirty.rs`'s `blocks` helper calls
+/// (`read`, `write`, `flush`, `abort_staged`) directly over `cladefsd`'s `BLOCK_*` RPCs.
+#[cfg(test)]
+struct TestBlocks {
+    client: Arc<CellClient>,
+    staged: Mutex<Vec<(u64, Vec<u8>)>>,
+}
+
+#[cfg(test)]
+impl TestBlocks {
+    fn new(client: Arc<CellClient>) -> Arc<Self> {
+        Arc::new(Self { client, staged: Mutex::default() })
+    }
+
+    fn read(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        self.client.block_read(offset, buf).map_err(anyhow::Error::new)
+    }
+
+    fn write(&self, offset: u64, bytes: &[u8]) -> Result<()> {
+        self.staged.lock().unwrap_or_else(|e| e.into_inner()).push((offset, bytes.to_vec()));
+        Ok(())
+    }
+
+    fn flush(&self) -> Result<()> {
+        let staged = std::mem::take(&mut *self.staged.lock().unwrap_or_else(|e| e.into_inner()));
+        let runs: Vec<BlockRun> =
+            staged.iter().map(|(off, b)| BlockRun { offset: *off, len: b.len() as u64 }).collect();
+        let slices: Vec<VolatileSlice<'_>> =
+            staged.iter().map(|(_, b)| VolatileSlice::from(b.as_slice())).collect();
+        self.client
+            .block_commit(&runs, &slices, None, true, false, false)
+            .map_err(anyhow::Error::new)
+    }
+
+    fn abort_staged(&self) -> Result<()> {
+        self.staged.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        Ok(())
+    }
+}
+
+/// Tracks which host pages have been mapped into `cladefsd`'s `DaxWindow` via `BLOCK_FAULT`,
+/// serialized under `ExternalDaxState::fault_lock`.
 ///
-/// Used to:
-/// 1. Unmap stale daemon `Window` entries on `reclaim_private_pages` even after a prior
-///    `STAGE_UNMAP(Private::Keep)` removed the page from `tracker.mapped_hps` or `OpenCell::free`
-///    replaced a dying extent with `Zeros`.
-/// 2. Privatize live arena-mapped pages of compacted `dying` extents BEFORE the background reclaim
-///    thread invokes `BlockDevice::reclaim_deferred_dying` -> `OpenCell::free` (board 16110).
+/// Used to unmap stale daemon `DaxWindow` entries on `reclaim_private_pages` even after a prior
+/// `STAGE_UNMAP(Private::Keep)` removed the page from `tracker.mapped_hps`.
 #[derive(Default)]
 struct WindowExtents {
     client_mapped_hps: HashSet<u64>,
-    by_hp: HashMap<u64, Vec<ExtentId>>,
-    by_extent: HashMap<ExtentId, HashSet<u64>>,
 }
 
 impl WindowExtents {
-    fn record_range(&mut self, window_offset: u64, len: u64, extent: ExtentId, host_ps: u64) {
-        if len == 0 || host_ps == 0 {
-            return;
-        }
-        let first_hp = window_offset / host_ps;
-        let last_hp = window_offset.saturating_add(len - 1) / host_ps;
-        for hp_idx in first_hp..=last_hp {
-            self.client_mapped_hps.insert(hp_idx);
-            let exts = self.by_hp.entry(hp_idx).or_default();
-            if !exts.contains(&extent) {
-                exts.push(extent);
-            }
-            self.by_extent.entry(extent).or_default().insert(hp_idx);
-        }
+    fn record_hp(&mut self, hp_idx: u64) {
+        self.client_mapped_hps.insert(hp_idx);
     }
 
     fn remove_range(&mut self, window_offset: u64, len: u64, host_ps: u64) {
@@ -534,79 +565,11 @@ impl WindowExtents {
         let last_hp = window_offset.saturating_add(len - 1) / host_ps;
         for hp_idx in first_hp..=last_hp {
             self.client_mapped_hps.remove(&hp_idx);
-            if let Some(exts) = self.by_hp.remove(&hp_idx) {
-                for extent in exts {
-                    if let Some(hps) = self.by_extent.get_mut(&extent) {
-                        hps.remove(&hp_idx);
-                        if hps.is_empty() {
-                            self.by_extent.remove(&extent);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /// Removes `extents` from the extent index after their live mapped pages have been privatized,
-    /// keeping their `hp_idx` entries in `client_mapped_hps` so future `reclaim_private_pages`
-    /// still unmaps any `Zeros` entries left in `cladefsd`'s `DaxWindow` by `OpenCell::free`.
-    fn remove_extents(&mut self, extents: &[ExtentId]) {
-        for extent in extents {
-            if let Some(hps) = self.by_extent.remove(extent) {
-                for hp_idx in hps {
-                    if let Some(exts) = self.by_hp.get_mut(&hp_idx) {
-                        exts.retain(|e| e != extent);
-                        if exts.is_empty() {
-                            self.by_hp.remove(&hp_idx);
-                        }
-                    }
-                }
-            }
         }
     }
 
     fn contains_hp(&self, hp_idx: u64) -> bool {
         self.client_mapped_hps.contains(&hp_idx)
-    }
-
-    fn hps_of_extents(&self, extents: &[ExtentId]) -> Vec<u64> {
-        let mut hps = Vec::new();
-        for extent in extents {
-            if let Some(set) = self.by_extent.get(extent) {
-                hps.extend(set.iter().copied());
-            }
-        }
-        hps.sort_unstable();
-        hps.dedup();
-        hps
-    }
-}
-
-#[derive(Default)]
-struct DyingReclaimState {
-    pending: bool,
-    stop: bool,
-}
-
-#[derive(Default)]
-struct DyingReclaimSignal {
-    state: Mutex<DyingReclaimState>,
-    cv: Condvar,
-}
-
-impl DyingReclaimSignal {
-    fn wake(&self) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if !st.stop {
-            st.pending = true;
-            self.cv.notify_one();
-        }
-    }
-
-    fn stop(&self) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.stop = true;
-        self.cv.notify_all();
     }
 }
 
@@ -614,10 +577,6 @@ impl DyingReclaimSignal {
 struct FaultLockState {
     dirty: DirtyCommit,
     window_extents: WindowExtents,
-    /// Retained if `privatize_mapped_hps` fails after a durable flush, keeping `active_runs > 0`
-    /// so the background `dax-dying-reclaim` thread cannot free unprivatized dying extents until a
-    /// subsequent commit succeeds or teardown detaches the window.
-    reclaim_hold_pin: Option<PinnedRuns>,
     /// SMP DAX quiescence hook installed while attached; cleared under `fault_lock` before
     /// `detach_dax` / VM teardown so inline arena VMA reclaim can safely quiesce guest vCPUs.
     quiesce_hook: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -632,7 +591,8 @@ impl FaultLockState {
 
 struct ExternalDaxState {
     client: Arc<CellClient>,
-    blocks: Arc<BlockDevice>,
+    #[cfg(test)]
+    blocks: Arc<TestBlocks>,
     ram_limit: u64,
     phys_base: u64,
     disk_size: u64,
@@ -650,14 +610,11 @@ struct ExternalDaxState {
     target_arena_vmas: AtomicUsize,
     stage: OnceLock<Arc<GoferCustomStage>>,
     /// Outer operation lock serializing demand faults, commits, discards, and reclaims, retaining
-    /// dirty 4 KiB disk page offsets across transient `blocks.write` / `blocks.flush` errors, and
-    /// tracking daemon `DaxWindow` extent mappings for compaction privatization and reclaim unmaps.
+    /// dirty 4 KiB disk page offsets across transient `BLOCK_COMMIT` errors, and tracking daemon
+    /// `DaxWindow` mappings for reclaim unmaps.
     fault_lock: Mutex<FaultLockState>,
-    /// Set by [`FaultStopper::stop`]: demand faults and dying-extent frees stop waiting.
+    /// Set by [`FaultStopper::stop`]: demand faults stop waiting out transient storage trouble.
     stop_waiting: Arc<AtomicBool>,
-    /// Wakes the background thread that calls `BlockDevice::reclaim_deferred_dying` off the
-    /// `fsync` reply path once live mapped pages of ready dying extents have been privatized.
-    dying_reclaim: Arc<DyingReclaimSignal>,
 }
 
 /// Thin leaf-locked [`CustomStage`] adapter bridging `cladefsd`'s `STAGE_MAP` / `STAGE_REMAP` /
@@ -778,9 +735,14 @@ impl ExternalDaxState {
         let read_len = host_ps.min(self.disk_size.saturating_sub(hp)) as usize;
         let mut buf = vec![0u8; host_ps as usize];
         if read_len > 0 {
-            io.read(hp, &mut buf[..read_len])
-                .with_context(|| format!("blocks.read({hp:#x}, {read_len})"))
-                .map_err(FaultError::storage)?;
+            let n = io.block_read(hp, &mut buf[..read_len]).map_err(|errno| {
+                FaultError::storage(
+                    anyhow::Error::new(errno).context(format!("block_read({hp:#x}, {read_len})")),
+                )
+            })?;
+            if n < read_len {
+                buf[n..read_len].fill(0);
+            }
         }
         Ok(self
             .tracker
@@ -891,132 +853,79 @@ impl ExternalDaxState {
         }
 
         let chunk_len = chunk_end - hp_start;
-        let extents = io
-            .runs(hp_start, chunk_len)
-            .with_context(|| format!("blocks.runs({hp_start:#x}, {chunk_len})"))
-            .map_err(FaultError::storage)?;
-
         let num_hps = (chunk_len / host_ps) as usize;
-        let mut handled = vec![false; num_hps];
-        let mut ext_batch: Vec<(WindowMapping, usize, usize)> = Vec::new();
+        let _stage = self.stage.get().context("GoferCustomStage not attached")?;
+        let max_vmas = self.max_arena_vmas.load(Ordering::Acquire);
+        if self.tracker.arena_vma_runs().saturating_add(1) > max_vmas {
+            let target_vmas = self.target_arena_vmas.load(Ordering::Acquire).min(max_vmas);
+            let quiesce_hook = fault.quiesce_hook.clone();
+            self.reclaim_arena_pages_locked(
+                &mut fault,
+                target_vmas,
+                |s, l| io.unmap(s, l),
+                || {
+                    if let Some(q) = &quiesce_hook {
+                        q();
+                    }
+                },
+            )?;
+        }
+        self.tracker.clear_private_ranges([(hp_start, chunk_len)])?;
+        let zero_mask = io.block_fault(hp_start, chunk_len).map_err(|errno| {
+            FaultError::storage(
+                anyhow::Error::new(errno)
+                    .context(format!("external block_fault({hp_start:#x}..{chunk_end:#x})")),
+            )
+        })?;
+        // Atomically verify liveness and publish `state_table = 1` under `stage_lock` for all
+        // pages installed by `STAGE_MAP` during `block_fault` (board 17073).
+        let published = self.tracker.publish_mapped_pages(hp_start, num_hps)?;
+        let base_hp = hp_start / host_ps;
+        for (i, &done) in published.iter().enumerate() {
+            if done {
+                fault.window_extents.record_hp(base_hp + i as u64);
+            }
+        }
 
-        for (bytes, contents) in extents {
-            let run_start = bytes.start.max(hp_start);
-            let run_end = bytes.end.min(chunk_end);
-            let aligned_start = (run_start + host_ps - 1) & !(host_ps - 1);
-            let aligned_end = run_end & !(host_ps - 1);
-            if aligned_start >= aligned_end {
+        let unit = cladefs_core::dax::map_unit();
+        let units_per_hp = (host_ps / unit).max(1) as usize;
+        let mut idx = 0usize;
+        while idx < num_hps {
+            if published[idx] {
+                idx += 1;
                 continue;
             }
-            let len = aligned_end - aligned_start;
-            let first_hp = ((aligned_start - hp_start) / host_ps) as usize;
-            let count_hp = (len / host_ps) as usize;
-            match contents {
-                Some(Contents::Zeros) => {
-                    if self.tracker.private_hp_count().saturating_add(count_hp) > MAX_PRIVATE_VMAS {
-                        let quiesce_hook = fault.quiesce_hook.clone();
-                        self.reclaim_private_pages_locked(
-                            &mut fault,
-                            TARGET_PRIVATE_VMAS,
-                            |s, l| io.unmap(s, l),
-                            || {
-                                if let Some(q) = &quiesce_hook {
-                                    q();
-                                }
-                            },
-                        )?;
-                    }
-                    self.tracker
-                        .install_anon_zero(aligned_start, len)
-                        .with_context(|| format!("install_anon_zero({aligned_start:#x}, {len})"))?;
-                    for slot in &mut handled[first_hp..first_hp + count_hp] {
-                        *slot = true;
-                    }
+            let is_all_zero = |hp_i: usize| {
+                let first_u = hp_i * units_per_hp;
+                (first_u..first_u + units_per_hp).all(|u| {
+                    zero_mask.get(u / 8).is_some_and(|&byte| (byte & (1u8 << (u % 8))) != 0)
+                })
+            };
+            if is_all_zero(idx) {
+                let run_start_idx = idx;
+                while idx < num_hps && !published[idx] && is_all_zero(idx) {
+                    idx += 1;
                 }
-                Some(Contents::Extent { extent, offset }) => {
-                    let ext_off = offset + (aligned_start - bytes.start);
-                    if ext_off.is_multiple_of(host_ps) {
-                        ext_batch.push((
-                            WindowMapping {
-                                window_offset: aligned_start,
-                                len,
-                                contents: MappingContents::Extent { extent, offset: ext_off },
-                            },
-                            first_hp,
-                            count_hp,
-                        ));
-                    }
+                let count_hp = idx - run_start_idx;
+                if self.tracker.private_hp_count().saturating_add(count_hp) > MAX_PRIVATE_VMAS {
+                    let quiesce_hook = fault.quiesce_hook.clone();
+                    self.reclaim_private_pages_locked(
+                        &mut fault,
+                        TARGET_PRIVATE_VMAS,
+                        |s, l| io.unmap(s, l),
+                        || {
+                            if let Some(q) = &quiesce_hook {
+                                q();
+                            }
+                        },
+                    )?;
                 }
-                None => {}
-            }
-        }
-
-        if !ext_batch.is_empty() {
-            let _stage = self.stage.get().context("GoferCustomStage not attached")?;
-            let max_vmas = self.max_arena_vmas.load(Ordering::Acquire);
-            if self.tracker.arena_vma_runs().saturating_add(ext_batch.len()) > max_vmas {
-                let target_vmas = self.target_arena_vmas.load(Ordering::Acquire).min(max_vmas);
-                let quiesce_hook = fault.quiesce_hook.clone();
-                self.reclaim_arena_pages_locked(
-                    &mut fault,
-                    target_vmas,
-                    |s, l| io.unmap(s, l),
-                    || {
-                        if let Some(q) = &quiesce_hook {
-                            q();
-                        }
-                    },
-                )?;
-            }
-            self.tracker
-                .clear_private_ranges(ext_batch.iter().map(|(m, _, _)| (m.window_offset, m.len)))?;
-            let mappings: Vec<WindowMapping> =
-                ext_batch.iter().map(|(m, _, _)| m.clone()).collect();
-            for m in &mappings {
-                if let MappingContents::Extent { extent, .. } = m.contents {
-                    fault.window_extents.record_range(m.window_offset, m.len, extent, host_ps);
-                }
-            }
-            io.map_many_warm(&mappings).map_err(|errno| {
-                FaultError::storage(anyhow::Error::new(errno).context(format!(
-                    "external map_many_warm({} extents, {hp_start:#x}..{chunk_end:#x})",
-                    mappings.len()
-                )))
-            })?;
-            for m in &mappings {
-                fault.window_extents.remove_range(m.window_offset, m.len, host_ps);
-                if let MappingContents::Extent { extent, .. } = m.contents {
-                    fault.window_extents.record_range(m.window_offset, m.len, extent, host_ps);
-                }
-            }
-            for (m, first_hp, count_hp) in &ext_batch {
-                let mask = self.tracker.backed_mask(m.window_offset, *count_hp)?;
-                if mask.iter().any(|&mapped| !mapped) {
-                    for (i, &mapped) in mask.iter().enumerate() {
-                        if !mapped {
-                            let hp = m.window_offset + (i as u64) * host_ps;
-                            io.fault_in(hp).map_err(|errno| {
-                                FaultError::storage(
-                                    anyhow::Error::new(errno)
-                                        .context(format!("external fault_in({hp:#x})")),
-                                )
-                            })?;
-                        }
-                    }
-                }
-                // Atomically verify liveness and publish `state_table = 1` under `stage_lock` so
-                // concurrent `revoke_all` can never race publication (board 17073).
-                let published = self.tracker.publish_mapped_pages(m.window_offset, *count_hp)?;
-                for (i, done) in published.into_iter().enumerate() {
-                    if done {
-                        handled[*first_hp + i] = true;
-                    }
-                }
-            }
-        }
-
-        for (idx, done) in handled.into_iter().enumerate() {
-            if !done {
+                let run_start = hp_start + (run_start_idx as u64) * host_ps;
+                let run_len = (count_hp as u64) * host_ps;
+                self.tracker
+                    .install_anon_zero(run_start, run_len)
+                    .with_context(|| format!("install_anon_zero({run_start:#x}, {run_len})"))?;
+            } else {
                 if self.tracker.private_hp_count().saturating_add(1) > MAX_PRIVATE_VMAS {
                     let quiesce_hook = fault.quiesce_hook.clone();
                     self.reclaim_private_pages_locked(
@@ -1032,65 +941,67 @@ impl ExternalDaxState {
                 }
                 let hp = hp_start + (idx as u64) * host_ps;
                 self.populate_read_copy_host_page(hp, io)?;
+                idx += 1;
             }
         }
         Ok(())
     }
 
     fn commit(&self, report: &impl DirtyReport) -> Result<()> {
-        // Hold a `PinnedRuns` lease across `blocks.flush()` (board 16110) so `BlockDevice` sparse
-        // compaction never calls `OpenCell::free` inline while `cladefsd`'s `DaxWindow` still maps
-        // live arena pages of the compacted extent.
-        let pin = self.blocks.pin_runs();
+        struct ChunkState {
+            runs: Vec<BlockRun>,
+            payload: Vec<u8>,
+            sent_chunk: bool,
+        }
+        let state = std::cell::RefCell::new(ChunkState {
+            runs: Vec::new(),
+            payload: Vec::new(),
+            sent_chunk: false,
+        });
         let mut fault = self.fault_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let flushed = self.commit_locked(
+        self.commit_locked(
             &mut fault.dirty,
             report,
             |off, bytes| {
-                self.blocks
-                    .write(off, bytes)
-                    .with_context(|| format!("blocks.write({off:#x}, {})", bytes.len()))
-            },
-            || self.blocks.flush().context("blocks.flush()"),
-        )?;
-        let mut wake_reclaim = false;
-        if flushed || fault.reclaim_hold_pin.is_some() {
-            // Privatize ALL queued dying extents regardless of the `DYING_KEPT` threshold while
-            // `pin` is held, so a concurrent `dax-dying-reclaim` loop that already drained an
-            // earlier batch can never free a newly-added below-threshold extent unprivatized.
-            let dying = self.blocks.dying_extents();
-            if !dying.is_empty() {
-                let hps = fault.window_extents.hps_of_extents(&dying);
-                match self.tracker.privatize_mapped_hps(&hps) {
-                    Ok(()) => {
-                        fault.window_extents.remove_extents(&dying);
-                        fault.reclaim_hold_pin = None;
-                        wake_reclaim = true;
+                let mut cur_off = off;
+                for piece in bytes.chunks(MAX_COMMIT_CHUNK_BYTES) {
+                    let mut st = state.borrow_mut();
+                    if !st.runs.is_empty()
+                        && (st.payload.len() + piece.len() > MAX_COMMIT_CHUNK_BYTES
+                            || st.runs.len() >= MAX_COMMIT_RUNS)
+                    {
+                        let slice = VolatileSlice::from(st.payload.as_slice());
+                        self.client
+                            .block_commit(&st.runs, &[slice], None, false, false, true)
+                            .map_err(anyhow::Error::new)
+                            .context("streaming intermediate BLOCK_COMMIT chunk")?;
+                        st.runs.clear();
+                        st.payload.clear();
+                        st.sent_chunk = true;
                     }
-                    Err(err) => {
-                        // Flush is already durable; never turn housekeeping errors into a failed
-                        // fsync, and retain `pin` so `reclaim_deferred_dying` cannot free
-                        // unprivatized extents even from an earlier pending wake.
-                        log::warn!(
-                            "cladefs-gofer: privatizing {} mapped pages of {} dying extents \
-                             failed after durable flush: {err}",
-                            hps.len(),
-                            dying.len()
-                        );
-                        fault.reclaim_hold_pin.get_or_insert(pin);
-                        return Ok(());
-                    }
+                    st.runs.push(BlockRun { offset: cur_off, len: piece.len() as u64 });
+                    st.payload.extend_from_slice(piece);
+                    cur_off += piece.len() as u64;
                 }
-            } else {
-                fault.reclaim_hold_pin = None;
-            }
-        }
-        drop(fault);
-        drop(pin);
-        if wake_reclaim && self.blocks.has_deferred_dying() {
-            self.dying_reclaim.wake();
-        }
-        Ok(())
+                Ok(())
+            },
+            || {
+                let st = state.borrow();
+                if st.runs.is_empty() && !st.sent_chunk {
+                    self.client
+                        .block_commit(&[], &[], None, false, false, false)
+                        .map_err(anyhow::Error::new)
+                        .context("committing discard barrier via BLOCK_COMMIT")
+                } else {
+                    let slice = VolatileSlice::from(st.payload.as_slice());
+                    let slices = if st.payload.is_empty() { &[][..] } else { &[slice][..] };
+                    self.client
+                        .block_commit(&st.runs, slices, None, false, false, false)
+                        .map_err(anyhow::Error::new)
+                        .context("committing dirty pages via BLOCK_COMMIT")
+                }
+            },
+        )
     }
 
     #[cfg(test)]
@@ -1101,8 +1012,7 @@ impl ExternalDaxState {
         flush: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         let mut fault = self.fault_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = self.commit_locked(&mut fault.dirty, report, write, flush)?;
-        Ok(())
+        self.commit_locked(&mut fault.dirty, report, write, flush)
     }
 
     fn commit_locked(
@@ -1111,7 +1021,7 @@ impl ExternalDaxState {
         report: &impl DirtyReport,
         mut write: impl FnMut(u64, &[u8]) -> Result<()>,
         flush: impl FnOnce() -> Result<()>,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         let _stage = self.stage.get().context("GoferCustomStage not attached")?;
         let discarded = commit.has_pending_discard();
         let mut flushed = false;
@@ -1140,13 +1050,13 @@ impl ExternalDaxState {
                 Ok(())
             },
         )?;
-        // Count only commits that actually issued a host storage flush (`blocks.flush()`), not
+        // Count only commits that actually issued a host storage flush (`BLOCK_COMMIT`), not
         // empty no-op `REQ_OP_FLUSH` barriers (e.g. XFS's `blkdev_issue_flush` after a synchronous
         // CIL iclog push already persisted all dirty pages).
         if flushed {
             self.commit_count.fetch_add(1, Ordering::Release);
         }
-        Ok(flushed)
+        Ok(())
     }
 
     /// Reclaims clean private anonymous/COW DAX host pages down to `target_hps`, unmapping them
@@ -1352,9 +1262,12 @@ impl ExternalDaxState {
             return Ok(());
         }
 
-        self.blocks.discard(aligned_start, aligned_end - aligned_start).with_context(|| {
-            format!("blocks.discard({aligned_start:#x}, {})", aligned_end - aligned_start)
-        })?;
+        self.client
+            .block_discard(aligned_start, aligned_end - aligned_start)
+            .map_err(anyhow::Error::new)
+            .with_context(|| {
+                format!("block_discard({aligned_start:#x}, {})", aligned_end - aligned_start)
+            })?;
         fault.dirty.discard(aligned_start..aligned_end);
 
         let host_ps = self.host_ps;
@@ -1417,20 +1330,12 @@ impl ExternalDaxState {
 }
 
 impl FaultIo for ExternalDaxState {
-    fn runs(&self, offset: u64, len: u64) -> Result<Extents> {
-        self.blocks.runs(offset, len)
+    fn block_fault(&self, offset: u64, len: u64) -> Result<Vec<u8>, Errno> {
+        self.client.block_fault(offset, len)
     }
 
-    fn read(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
-        self.blocks.read(offset, buf)
-    }
-
-    fn map_many_warm(&self, mappings: &[WindowMapping]) -> Result<(), Errno> {
-        self.client.map_many_warm(mappings)
-    }
-
-    fn fault_in(&self, offset: u64) -> Result<(), Errno> {
-        self.client.fault_in(offset)
+    fn block_read(&self, offset: u64, buf: &mut [u8]) -> Result<usize, Errno> {
+        self.client.block_read(offset, buf)
     }
 
     fn unmap(&self, offset: u64, len: u64) -> Result<(), Errno> {
@@ -1476,7 +1381,8 @@ unsafe extern "C" fn on_dax_fault(
 /// `unkernel_host::DaxDevice` backed by an external `cladefsd` VM socket (`cladefs_wire::CellClient`).
 pub struct ExternalDaxDisk {
     client: Option<Arc<CellClient>>,
-    blocks: Option<Arc<BlockDevice>>,
+    #[cfg(test)]
+    blocks: Option<Arc<TestBlocks>>,
     disk_size: u64,
     window_len: u64,
     phys_base: u64,
@@ -1488,11 +1394,11 @@ pub struct ExternalDaxDisk {
     state: Option<Arc<ExternalDaxState>>,
     reader_slot: Arc<RwLock<Option<Weak<ExternalDaxState>>>>,
     stop_waiting: Arc<AtomicBool>,
-    dying_reclaim_thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl ExternalDaxDisk {
-    /// Connects to `cladefsd`'s tenant VM socket at `vm_socket` and opens `cell` as a `BlockDevice`.
+    /// Connects to `cladefsd`'s tenant VM socket at `vm_socket` and attaches `cell`'s daemon-managed
+    /// block image.
     pub fn open(vm_socket: &Path, cell: CellId, read_only: bool) -> Result<Self> {
         let host_ps = slabs::page_size().max(DAX_PAGE_SIZE);
         let conn = DaemonConnection::connect(vm_socket)
@@ -1509,21 +1415,14 @@ impl ExternalDaxDisk {
         FaultStopper(Arc::clone(&self.stop_waiting))
     }
 
-    /// Wraps an already-opened [`CellClient`] as an [`ExternalDaxDisk`].
+    /// Wraps an already-opened [`CellClient`] as an [`ExternalDaxDisk`] backed by `cladefsd`'s
+    /// daemon-managed block image (`BLOCK_ATTACH`).
     pub fn from_client(client: Arc<CellClient>, read_only: bool, host_ps: u64) -> Result<Self> {
-        let device =
-            DaemonDevice::new(Arc::clone(&client)).context("creating DaemonDevice over client")?;
-        let opts = block_device::Options { max_extent_blocks: MAX_EXTENT_BLOCKS };
-        let blocks = if read_only {
-            BlockDevice::open_read_only(DeviceHolder::new(device), opts)
-                .context("opening read-only BlockDevice over external cladefsd cell")?
-        } else {
-            let b = BlockDevice::open(DeviceHolder::new(device), opts)
-                .context("opening BlockDevice over external cladefsd cell")?;
-            b.set_sparse_denom(8);
-            b
-        };
-        let disk_size = blocks.size().context("querying BlockDevice size")?;
+        let attached = client
+            .block_attach()
+            .map_err(anyhow::Error::new)
+            .context("attaching daemon block image over external cladefsd cell")?;
+        let disk_size = attached.size;
         ensure!(
             disk_size > 0 && disk_size.is_multiple_of(host_ps),
             "cell disk size ({disk_size}) must be a positive multiple of host page size ({host_ps})"
@@ -1538,10 +1437,13 @@ impl ExternalDaxDisk {
             DAX_DEFAULT_BASE.checked_add(window_len).is_some_and(|end| end <= DAX_MAX_LINEAR_BYTES),
             "cell DAX window ({window_len} bytes at {DAX_DEFAULT_BASE:#x}) exceeds unkernel 1 TiB linear-memory ceiling ({DAX_MAX_LINEAR_BYTES:#x})"
         );
+        #[cfg(test)]
+        let blocks = Some(TestBlocks::new(Arc::clone(&client)));
         Ok(Self {
             copying_window: !client.is_read_only(),
             client: Some(client),
-            blocks: Some(blocks),
+            #[cfg(test)]
+            blocks,
             disk_size,
             window_len,
             phys_base: DAX_DEFAULT_BASE,
@@ -1552,7 +1454,6 @@ impl ExternalDaxDisk {
             state: None,
             reader_slot: Arc::new(RwLock::new(None)),
             stop_waiting: Arc::default(),
-            dying_reclaim_thread: None,
         })
     }
 
@@ -1578,10 +1479,8 @@ impl ExternalDaxDisk {
 
     fn prepare(&self, span: MemorySpan, layout: DaxMemoryLayout) -> Result<Arc<ExternalDaxState>> {
         let client = self.client.as_ref().context("ExternalDaxDisk already closed")?;
+        #[cfg(test)]
         let blocks = self.blocks.as_ref().context("ExternalDaxDisk already closed")?;
-        if !self.read_only {
-            blocks.flush().context("flushing BlockDevice before DAX attach")?;
-        }
 
         ensure!(
             !span.data.is_null()
@@ -1610,6 +1509,7 @@ impl ExternalDaxDisk {
         );
         let state = Arc::new(ExternalDaxState {
             client: Arc::clone(client),
+            #[cfg(test)]
             blocks: Arc::clone(blocks),
             ram_limit: layout.ram_limit,
             phys_base: layout.phys_base,
@@ -1625,7 +1525,6 @@ impl ExternalDaxDisk {
             stage: OnceLock::new(),
             fault_lock: Mutex::default(),
             stop_waiting: Arc::clone(&self.stop_waiting),
-            dying_reclaim: Arc::default(),
         });
 
         let stage = Arc::new(GoferCustomStage {
@@ -1642,17 +1541,6 @@ impl ExternalDaxDisk {
         Ok(state)
     }
 
-    fn stop_dying_reclaim(&mut self) {
-        self.stop_waiting.store(true, Ordering::Release);
-        if let Some(state) = &self.state {
-            state.dying_reclaim.stop();
-        }
-        if let Some(handle) = self.dying_reclaim_thread.take() {
-            // Joining a daemon housekeeping thread on teardown; ignore unwind payload.
-            let _ = handle.join();
-        }
-    }
-
     fn close_with(
         &mut self,
         report: &impl DirtyReport,
@@ -1667,14 +1555,13 @@ impl ExternalDaxDisk {
         {
             first_err = Some(err);
         }
-        self.stop_dying_reclaim();
+        self.stop_waiting.store(true, Ordering::Release);
         // Quiesce and permanently disable host-side readers AND cold-page demand faults BEFORE
         // detaching DAX mappings so no host `memcpy` or `handle_fault` `mmap(MAP_FIXED)` can race
         // `detach_dax` or `WasmMemory` drop (lock order: `fault_lock -> stage_lock -> read_guard`).
         *self.reader_slot.write().unwrap_or_else(|e| e.into_inner()) = None;
         if let Some(state) = &self.state {
             let mut fault = state.fault_lock.lock().unwrap_or_else(|e| e.into_inner());
-            fault.reclaim_hold_pin = None;
             fault.quiesce_hook = None;
             state.tracker.quiesce_for_detach();
         }
@@ -1686,14 +1573,17 @@ impl ExternalDaxDisk {
             first_err = Some(anyhow::anyhow!("detach_custom_window: {err:#}"));
         }
         self.state = None;
-        if let Some(blocks) = self.blocks.take()
+        #[cfg(test)]
+        {
+            self.blocks = None;
+        }
+        if let Some(client) = self.client.take()
             && !self.read_only
-            && let Err(err) = blocks.close()
+            && let Err(err) = client.commit(None)
             && first_err.is_none()
         {
-            first_err = Some(anyhow::Error::from(err).context("closing BlockDevice"));
+            first_err = Some(anyhow::Error::new(err).context("uploading block image on close"));
         }
-        self.client = None;
         match first_err {
             Some(err) => Err(err),
             None => Ok(()),
@@ -1741,30 +1631,6 @@ impl DaxDevice for ExternalDaxDisk {
             return Err(anyhow::anyhow!("DaxMemory::attach_dax: {err}"));
         }
         *self.reader_slot.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::downgrade(&state));
-        if !self.read_only {
-            let blocks = Arc::clone(&state.blocks);
-            let signal = Arc::clone(&state.dying_reclaim);
-            let cancel = Arc::clone(&state.stop_waiting);
-            let handle = std::thread::Builder::new()
-                .name("dax-dying-reclaim".to_owned())
-                .spawn(move || {
-                    loop {
-                        {
-                            let mut st = signal.state.lock().unwrap_or_else(|e| e.into_inner());
-                            while !st.pending && !st.stop {
-                                st = signal.cv.wait(st).unwrap_or_else(|e| e.into_inner());
-                            }
-                            if st.stop {
-                                return;
-                            }
-                            st.pending = false;
-                        }
-                        blocks.reclaim_deferred_dying(&cancel);
-                    }
-                })
-                .context("spawning dax-dying-reclaim thread")?;
-            self.dying_reclaim_thread = Some(handle);
-        }
         self.state = Some(state);
         Ok(())
     }
@@ -1906,11 +1772,10 @@ impl DaxDevice for ExternalDaxDisk {
 
 impl Drop for ExternalDaxDisk {
     fn drop(&mut self) {
-        self.stop_dying_reclaim();
+        self.stop_waiting.store(true, Ordering::Release);
         *self.reader_slot.write().unwrap_or_else(|e| e.into_inner()) = None;
         if let Some(state) = &self.state {
             let mut fault = state.fault_lock.lock().unwrap_or_else(|e| e.into_inner());
-            fault.reclaim_hold_pin = None;
             fault.quiesce_hook = None;
             state.tracker.quiesce_for_detach();
         }
@@ -1922,7 +1787,10 @@ impl Drop for ExternalDaxDisk {
             let _ = client.detach_custom_window();
         }
         self.state = None;
-        self.blocks = None;
+        #[cfg(test)]
+        {
+            self.blocks = None;
+        }
         self.client = None;
     }
 }
@@ -2162,6 +2030,8 @@ mod tests {
             blocks.write(hp * host_ps, &page).unwrap();
         }
         blocks.flush().unwrap();
+        drop(blocks);
+        client.block_attach().unwrap();
 
         let window_len = disk_size as usize;
         // SAFETY: Anonymous RW private mapping simulating a DAX window.
@@ -2195,7 +2065,7 @@ mod tests {
         );
         let state = Arc::new(ExternalDaxState {
             client: Arc::clone(&client),
-            blocks: Arc::clone(&blocks),
+            blocks: TestBlocks::new(Arc::clone(&client)),
             ram_limit: 0,
             phys_base: 0,
             disk_size,
@@ -2210,7 +2080,6 @@ mod tests {
             stage: OnceLock::new(),
             fault_lock: Mutex::default(),
             stop_waiting: Arc::default(),
-            dying_reclaim: Arc::default(),
         });
         let stage = Arc::new(GoferCustomStage {
             tracker: Arc::downgrade(&tracker),
@@ -2288,7 +2157,7 @@ mod tests {
         // Quiesce and detach custom window before GuardedWindow munmaps `base_ptr`.
         state.tracker.quiesce_for_detach();
         client.detach_custom_window().unwrap();
-        blocks.close().unwrap();
+        client.commit(None).unwrap();
     }
 
     #[test]
@@ -2309,6 +2178,8 @@ mod tests {
         );
         blocks.resize(disk_size).unwrap();
         blocks.flush().unwrap();
+        drop(blocks);
+        client.block_attach().unwrap();
 
         let window_len = disk_size as usize;
         // SAFETY: Anonymous RW mapping simulating a DAX window.
@@ -2342,7 +2213,7 @@ mod tests {
         );
         let state = Arc::new(ExternalDaxState {
             client: Arc::clone(&client),
-            blocks: Arc::clone(&blocks),
+            blocks: TestBlocks::new(Arc::clone(&client)),
             ram_limit: 0,
             phys_base: 0,
             disk_size,
@@ -2357,7 +2228,6 @@ mod tests {
             stage: OnceLock::new(),
             fault_lock: Mutex::default(),
             stop_waiting: Arc::default(),
-            dying_reclaim: Arc::default(),
         });
         let stage = Arc::new(GoferCustomStage {
             tracker: Arc::downgrade(&tracker),
@@ -2422,7 +2292,7 @@ mod tests {
         assert!(!state.is_host_page_mapped(10 * host_ps));
         assert!(state.dirty.state_table.iter().all(|s| s.load(Ordering::Acquire) == 0));
         assert!(state.tracker.is_revoked());
-        blocks.close().unwrap();
+        client.commit(None).unwrap();
     }
 }
 
@@ -2457,10 +2327,8 @@ fn dirty_commit_scenarios() {
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Call {
-    Runs,
-    Read,
-    MapManyWarm,
-    FaultIn,
+    BlockFault,
+    BlockRead,
     Unmap,
 }
 
@@ -2500,24 +2368,14 @@ impl<'a> Flaky<'a> {
 
 #[cfg(test)]
 impl FaultIo for Flaky<'_> {
-    fn runs(&self, offset: u64, len: u64) -> Result<Extents> {
-        self.next(Call::Runs)?;
-        FaultIo::runs(self.state, offset, len)
+    fn block_fault(&self, offset: u64, len: u64) -> Result<Vec<u8>, Errno> {
+        self.next(Call::BlockFault)?;
+        FaultIo::block_fault(self.state, offset, len)
     }
 
-    fn read(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
-        self.next(Call::Read)?;
-        FaultIo::read(self.state, offset, buf)
-    }
-
-    fn map_many_warm(&self, mappings: &[WindowMapping]) -> Result<(), Errno> {
-        self.next(Call::MapManyWarm)?;
-        FaultIo::map_many_warm(self.state, mappings)
-    }
-
-    fn fault_in(&self, offset: u64) -> Result<(), Errno> {
-        self.next(Call::FaultIn)?;
-        FaultIo::fault_in(self.state, offset)
+    fn block_read(&self, offset: u64, buf: &mut [u8]) -> Result<usize, Errno> {
+        self.next(Call::BlockRead)?;
+        FaultIo::block_read(self.state, offset, buf)
     }
 
     fn unmap(&self, offset: u64, len: u64) -> Result<(), Errno> {
@@ -2527,11 +2385,11 @@ impl FaultIo for Flaky<'_> {
 }
 
 /// Board 17375: a demand fault's storage failing for a moment (`EIO`, `ENOSPC`, `EAGAIN`,
-/// `ENOMEM`, `EMFILE`, `ETIMEDOUT`), in its first call (`runs`) or after it mapped nothing yet
-/// (`map_many_warm`), is waited out, and the image stays good: the page is mapped, nothing
-/// latches, the next commit goes through. A refusal no retry changes (`EINVAL`, `ERANGE`) fails
-/// at once; trouble outlasting the budget, or a fault told to stop waiting, gives up rather than
-/// holding the guest; none of them as `Transient`, which the caller would take for a page.
+/// `ENOMEM`, `EMFILE`, `ETIMEDOUT`) in `block_fault` is waited out, and the image stays good:
+/// the page is mapped, nothing latches, the next commit goes through. A refusal no retry changes
+/// (`EINVAL`, `ERANGE`) fails at once; trouble outlasting the budget, or a fault told to stop
+/// waiting, gives up rather than holding the guest; none of them as `Transient`, which the caller
+/// would take for a page.
 #[test]
 fn transient_storage_errors_during_a_demand_fault_are_waited_out() {
     scenarios::exercise(
@@ -2548,10 +2406,10 @@ fn transient_storage_errors_during_a_demand_fault_are_waited_out() {
             state.blocks.flush().unwrap();
 
             for (off, call, errnos) in [
-                (first, Call::Runs, &[Errno::EIO, Errno::ENOSPC, Errno::EAGAIN][..]),
+                (first, Call::BlockFault, &[Errno::EIO, Errno::ENOSPC, Errno::EAGAIN][..]),
                 (
                     second,
-                    Call::MapManyWarm,
+                    Call::BlockFault,
                     &[Errno::ENOMEM, Errno::EMFILE, Errno::ETIMEDOUT, Errno::EIO][..],
                 ),
             ] {
@@ -2565,13 +2423,14 @@ fn transient_storage_errors_during_a_demand_fault_are_waited_out() {
             state.commit(&scenarios::Report::new(&state.dirty, &[], false)).unwrap();
 
             for errno in [Errno::EINVAL, Errno::ERANGE] {
-                let flaky = Flaky::new(state, Call::Runs, [errno]);
+                let flaky = Flaky::new(state, Call::BlockFault, [errno]);
                 let err = state.fault_retrying(dax(refused), &flaky, budget).unwrap_err();
                 assert!(matches!(err, FaultError::Fatal(_)), "{errno:?}: {err}");
                 assert_eq!(flaky.calls(), 1, "{errno:?} was retried");
             }
 
-            let flaky = Flaky::new(state, Call::Runs, std::iter::repeat_n(Errno::EIO, 10_000));
+            let flaky =
+                Flaky::new(state, Call::BlockFault, std::iter::repeat_n(Errno::EIO, 10_000));
             let short = Duration::from_secs(1);
             let err = state.fault_retrying(dax(outlasting), &flaky, short).unwrap_err();
             assert!(matches!(err, FaultError::Fatal(_)), "{err}");
@@ -2579,7 +2438,8 @@ fn transient_storage_errors_during_a_demand_fault_are_waited_out() {
 
             // Told to stop in the middle of a 1 s wait (its waits double from 10 ms: the eighth
             // attempt's is the first of 1 s): it leaves the wait at once, and asks storage no more.
-            let flaky = Flaky::new(state, Call::Runs, std::iter::repeat_n(Errno::EIO, 10_000));
+            let flaky =
+                Flaky::new(state, Call::BlockFault, std::iter::repeat_n(Errno::EIO, 10_000));
             let (err, stopped_at, calls_when_stopped) = std::thread::scope(|s| {
                 let stopper = s.spawn(|| {
                     while flaky.calls() < 8 {
@@ -2603,7 +2463,8 @@ fn transient_storage_errors_during_a_demand_fault_are_waited_out() {
             assert!(left < Duration::from_millis(500), "left its wait {left:?} after the stop");
             assert_eq!(flaky.calls(), calls_when_stopped, "asked storage again after the stop");
 
-            let flaky = Flaky::new(state, Call::Runs, std::iter::repeat_n(Errno::EIO, 10_000));
+            let flaky =
+                Flaky::new(state, Call::BlockFault, std::iter::repeat_n(Errno::EIO, 10_000));
             state.stop_waiting.store(true, Ordering::Release);
             let err = state.fault_retrying(dax(stopped), &flaky, budget).unwrap_err();
             state.stop_waiting.store(false, Ordering::Release);
@@ -2707,11 +2568,9 @@ fn compaction_free_preserves_live_mapped_pages_and_uncommitted_writes() {
             //    concurrent-write window flagged in hotbed review #1524 (#6433).
             scenarios::write(state, host_ps, 0xee);
 
-            // 3. First verify a single below-threshold dying extent (hotbed review #1525 #6435):
-            //    overwrite pages 2..20 ONCE (so E_old compacts on the next commit with dying.len()
-            //    < DYING_KEPT), then immediately invoke `reclaim_deferred_dying` (simulating a
-            //    concurrent background reclaim loop that already drained an earlier batch).
-            //    Then drive 70 more commits across `DYING_KEPT`.
+            // 3. Drive 70 synchronous flushes across `DYING_KEPT` (64) so `cladefsd`'s `BlockImage`
+            //    flusher compacts `E_old`, remaps live `DaxWindow` entries with `Private::Keep`,
+            //    and frees `E_old` via `reclaim_dying_safely`.
             for round in 0..70u8 {
                 let mut offs = Vec::new();
                 for hp in 2..20u64 {
@@ -2721,16 +2580,9 @@ fn compaction_free_preserves_live_mapped_pages_and_uncommitted_writes() {
                 }
                 let r = scenarios::Report::new(&state.dirty, &offs, false);
                 state.commit(&r).unwrap();
-                if round <= 3 {
-                    // Below DYING_KEPT threshold: `reclaim_deferred_dying` frees any queued dying
-                    // extent immediately once `commit` releases its pin, so `commit` MUST have
-                    // privatized E_old even below threshold.
-                    assert!(
-                        state.blocks.ready_dying_extents().is_empty(),
-                        "round {round} should be below DYING_KEPT"
-                    );
-                }
-                state.blocks.reclaim_deferred_dying(&state.stop_waiting);
+                // Force an immediate daemon flush per round so rapid commits do not coalesce into
+                // fewer than `DYING_KEPT` flushes.
+                state.client.block_commit(&[], &[], None, true, false, false).unwrap();
             }
 
             // 4. Page 0 (clean, arena-mapped to E_old) must still read 0x20 — never zeros.

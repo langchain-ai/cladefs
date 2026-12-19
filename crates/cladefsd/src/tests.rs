@@ -1548,6 +1548,140 @@ fn a_cell_served_to_a_process_gone_is_waited_for() {
     assert!(!host_fs::exists(&path).unwrap());
 }
 
+/// End-to-end verification of daemon-managed `BlockImage` (`BLOCK_ATTACH`, `BLOCK_FAULT`,
+/// `BLOCK_COMMIT`, `BLOCK_DISCARD`): duplicate-attach `EEXIST`, raw write/free `EBUSY`, multi-chunk
+/// `BLOCK_COMMIT_MORE` durability across reopen, discard barrier, disconnect mid-`BLOCK_COMMIT_MORE`
+/// rollback, and read-only snapshot `EROFS`.
+#[test]
+fn block_image_multi_chunk_discard_busy_and_disconnect_rollback() {
+    use cladefs_core::VolatileSlice;
+    use cladefs_wire::BlockRun;
+
+    host();
+    let daemon = crate::Daemon::process();
+    let dir = tempfile::tempdir().unwrap();
+    let root = host_fs::canonicalize(dir.path()).unwrap();
+    let path = root.join("block-image");
+    let (client, served) = connect(&path, 1 << 25);
+    let cell = cladefs_core::CellId { tenant: 0, id: client.cell() };
+
+    let attached = client.block_attach().unwrap();
+    assert_eq!(attached.size, 0);
+    assert_eq!(attached.block_size, BLOCK as u32);
+    assert_eq!(client.block_attach(), Err(Errno::EEXIST));
+
+    // Raw extent mutations are refused with EBUSY while a BlockImage owns the cell.
+    let raw_extent = ExtentId { cell: cell.id, sequence: 9999 };
+    assert_eq!(write(&client, raw_extent, 0, &pattern(1, BLOCK)), Err(Errno::EBUSY));
+    assert_eq!(client.free(raw_extent), Err(Errno::EBUSY));
+
+    // Multi-chunk atomic commit via BLOCK_COMMIT_MORE (> 4 MiB total).
+    let chunk_len = 2 << 20;
+    let chunk1 = vec![0xA1u8; chunk_len];
+    let chunk2 = vec![0xB2u8; chunk_len];
+    let chunk3 = vec![0xC3u8; chunk_len];
+    let total_size = (chunk_len * 3) as u64;
+    client
+        .block_commit(
+            &[BlockRun { offset: 0, len: chunk_len as u64 }],
+            &[VolatileSlice::from(chunk1.as_slice())],
+            None,
+            false,
+            false,
+            true,
+        )
+        .unwrap();
+    client
+        .block_commit(
+            &[BlockRun { offset: chunk_len as u64, len: chunk_len as u64 }],
+            &[VolatileSlice::from(chunk2.as_slice())],
+            None,
+            false,
+            false,
+            true,
+        )
+        .unwrap();
+    client
+        .block_commit(
+            &[BlockRun { offset: (chunk_len * 2) as u64, len: chunk_len as u64 }],
+            &[VolatileSlice::from(chunk3.as_slice())],
+            Some(total_size),
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+
+    let read_bytes = |c: &CellClient, offset: u64, len: usize| {
+        let mut buf = vec![0u8; len];
+        let n = c.block_read(offset, &mut buf).unwrap();
+        assert_eq!(n, len);
+        buf
+    };
+
+    // Reads drain queued async commits and return all three chunks.
+    assert_eq!(read_bytes(&client, 0, BLOCK), vec![0xA1u8; BLOCK]);
+    assert_eq!(read_bytes(&client, chunk_len as u64, BLOCK), vec![0xB2u8; BLOCK]);
+    assert_eq!(read_bytes(&client, (chunk_len * 2) as u64, BLOCK), vec![0xC3u8; BLOCK]);
+
+    // Discard two blocks and commit synchronously.
+    client.block_discard(BLOCK as u64, (BLOCK * 2) as u64).unwrap();
+    client.block_commit(&[], &[], None, true, false, false).unwrap();
+    assert_eq!(read_bytes(&client, 0, BLOCK), vec![0xA1u8; BLOCK]);
+    assert_eq!(read_bytes(&client, BLOCK as u64, BLOCK * 2), vec![0u8; BLOCK * 2]);
+    assert_eq!(read_bytes(&client, (BLOCK * 3) as u64, BLOCK), vec![0xA1u8; BLOCK]);
+
+    // Disconnect mid-BLOCK_COMMIT_MORE must roll back the incomplete staged chunk.
+    let stale = vec![0xEEu8; BLOCK];
+    client
+        .block_commit(
+            &[BlockRun { offset: 0, len: BLOCK as u64 }],
+            &[VolatileSlice::from(stale.as_slice())],
+            None,
+            false,
+            false,
+            true,
+        )
+        .unwrap();
+    drop(client);
+    served.join().unwrap();
+
+    // Reopen and confirm the committed state survived while the unfinished staged chunk rolled back.
+    let (stream, server) = UnixStream::pair().unwrap();
+    let served = std::thread::spawn(move || serve_connection(server, default_tenant().unwrap()));
+    let client = CellClient::over(stream, &path, Opening::Existing).unwrap();
+    let reopened = client.block_attach().unwrap();
+    assert_eq!(reopened.size, total_size);
+    assert_eq!(read_bytes(&client, 0, BLOCK), vec![0xA1u8; BLOCK]);
+    assert_eq!(read_bytes(&client, BLOCK as u64, BLOCK * 2), vec![0u8; BLOCK * 2]);
+    assert_eq!(read_bytes(&client, chunk_len as u64, BLOCK), vec![0xB2u8; BLOCK]);
+    assert_eq!(read_bytes(&client, (chunk_len * 2) as u64, BLOCK), vec![0xC3u8; BLOCK]);
+    client.commit(None).unwrap();
+    drop(client);
+    served.join().unwrap();
+
+    // Read-only pinned version supports BLOCK_ATTACH + BLOCK_FAULT_READ and refuses mutations with EROFS.
+    daemon.block_on(async {
+        let version = crate::cells::make_version(daemon, path.clone(), None).await.unwrap();
+        let reader = crate::cells::pin_version(daemon, (cell, version)).await.unwrap();
+        let (stream, server) = UnixStream::pair().unwrap();
+        let served =
+            std::thread::spawn(move || serve_connection(server, default_tenant().unwrap()));
+        let ro =
+            CellClient::over(stream, Path::new(&cell.to_string()), Opening::DiskVersion(version))
+                .unwrap();
+        let ro_attached = ro.block_attach().unwrap();
+        assert_eq!(ro_attached.size, total_size);
+        assert_eq!(read_bytes(&ro, 0, BLOCK), vec![0xA1u8; BLOCK]);
+        assert_eq!(read_bytes(&ro, BLOCK as u64, BLOCK), vec![0u8; BLOCK]);
+        assert_eq!(ro.block_commit(&[], &[], None, false, false, false), Err(Errno::EROFS));
+        assert_eq!(ro.block_discard(0, BLOCK as u64), Err(Errno::EROFS));
+        drop(ro);
+        served.join().unwrap();
+        drop(reader);
+    });
+}
+
 /// Board 18707: once a VM process disconnects and is gone, queued read-only requests (`READ`,
 /// `FAULT`, `MAP`, ...) sitting in the connection's backlog must be dropped instead of being
 /// served into a closed socket while `SyncCell` and `StatCell` wait for teardown, whereas

@@ -489,6 +489,54 @@ pub fn spawn_host_daemon(
     spawn(test_setup, socket, name, env, Memory::Host(host_memory))
 }
 
+/// cladefs: a daemon a case spawned ([`spawn_daemon`]), which the case stops: killed, reaped and
+/// unregistered from the runner's cleanup ([`TestSetup::unregister_cleanup_pid`]) when stopped or
+/// dropped, so that a PID reused later is never signalled.
+pub struct ManagedDaemon<'a> {
+    test_setup: &'a TestSetup,
+    child: Option<std::process::Child>,
+}
+
+impl<'a> ManagedDaemon<'a> {
+    pub fn new(test_setup: &'a TestSetup, child: std::process::Child) -> Self {
+        Self { test_setup, child: Some(child) }
+    }
+
+    /// Its process's ID.
+    pub fn id(&self) -> u32 {
+        self.child.as_ref().expect("daemon still live").id()
+    }
+
+    /// Kills it, as a crash does, and reaps it: what dropping it does.
+    pub fn stop(self) {
+        drop(self);
+    }
+
+    /// Stops it as its host's service manager does (SIGTERM: it drains, doc-11), and waits for it
+    /// to exit, which it must cleanly, or fails saying `context`.
+    pub fn stop_and_wait(&mut self, context: &str) -> anyhow::Result<()> {
+        let Some(mut child) = self.child.take() else { return Ok(()) };
+        let pid = child.id();
+        // SAFETY: a signal to the daemon this case started, which it waits for.
+        unsafe { nix::libc::kill(pid as nix::libc::pid_t, nix::libc::SIGTERM) };
+        let status = child.wait()?;
+        self.test_setup.unregister_cleanup_pid(pid)?;
+        anyhow::ensure!(status.success(), "{context}: {status}");
+        Ok(())
+    }
+}
+
+impl Drop for ManagedDaemon<'_> {
+    fn drop(&mut self) {
+        let Some(mut child) = self.child.take() else { return };
+        // A daemon already gone fails the kill, which leaves nothing to do; the wait reaps it
+        // either way, and the runner's cleanup, should the unregistering fail, finds it gone.
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = self.test_setup.unregister_cleanup_pid(child.id());
+    }
+}
+
 /// What a test's daemon's memory is ([`spawn_daemon`]).
 enum Memory {
     /// As production's: governed, unless CLADEFSD_MEMORY fixes it.
@@ -1061,14 +1109,26 @@ pub fn create_cell(cladefsd: &Path, capacity: u64) -> anyhow::Result<cladefs::Ce
 /// bytes on the daemon at `cladefsd` (default tenant 0) and returns its assigned
 /// [`cladefs::CellId`].
 pub fn create_disk_cell(cladefsd: &Path, capacity: u64) -> anyhow::Result<cladefs::CellId> {
-    use cladefs::cladefsd::control::proto::{CellKind, CreateCellRequest};
+    create_cell_of(cladefsd, capacity, cladefs::cladefsd::control::proto::CellKind::Disk)
+}
+
+/// cladefs: creates a new SQLite cell (`CellKind::Sqlite`) of `capacity` bytes on the daemon at
+/// `cladefsd` (default tenant 0), as a program on its host makes one to open through
+/// `libsqlite_cladefs_ext.so`, and returns its assigned [`cladefs::CellId`].
+pub fn create_sqlite_cell(cladefsd: &Path, capacity: u64) -> anyhow::Result<cladefs::CellId> {
+    create_cell_of(cladefsd, capacity, cladefs::cladefsd::control::proto::CellKind::Sqlite)
+}
+
+/// A new cell of `kind` and `capacity` bytes on the daemon at `cladefsd`, of the default tenant.
+fn create_cell_of(
+    cladefsd: &Path,
+    capacity: u64,
+    kind: cladefs::cladefsd::control::proto::CellKind,
+) -> anyhow::Result<cladefs::CellId> {
+    use cladefs::cladefsd::control::proto::CreateCellRequest;
     let response = control(cladefsd)?.call(async |client| {
         client
-            .create_cell(CreateCellRequest {
-                capacity,
-                kind: CellKind::Disk.into(),
-                ..Default::default()
-            })
+            .create_cell(CreateCellRequest { capacity, kind: kind.into(), ..Default::default() })
             .await
     })?;
     Ok(cladefs::CellId { tenant: response.tenant, id: response.cell })

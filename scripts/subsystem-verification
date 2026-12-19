@@ -161,7 +161,7 @@ hostile //crates/cladefsd:cladefsd_test cladefsd/src/tests/hostile.rs a_compromi
   memory_backend/handler/verify.rs memory_backend/handler/vq_decode.rs
   memory_backend/handler/vq_worker.rs memory_backend/pagemap.rs memory_backend/peer.rs
   memory_backend/uffd.rs memory_backend/window.rs peer_cred.rs server.rs server/stream.rs
-  server/connection.rs server/flush.rs server/listen.rs server/open.rs
+  server/block_image.rs server/connection.rs server/flush.rs server/listen.rs server/open.rs
   server/stream/disk_linux.rs server/stream/disk_macos.rs server/tenant.rs server/transfer.rs
   server/vm_process.rs in_flight.rs wire.rs wire/memory.rs
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim/post_copy.rs untouched_ram_survives_source_removal_and_peer_churn
@@ -337,6 +337,10 @@ e2e //crates/cladefs:cli_refusals_test cladefs/tests/cli_refusals.rs malformed_a
 
 crate sqlite_cladefs_ext production
 e2e //crates/sqlite_cladefs_ext:extension_test sqlite_cladefs_ext/tests/extension.rs a_programs_sqlite_opens_cells_of_the_running_daemon_through_the_extension
+  lib.rs
+
+crate sqlite_workloads harness
+hostile //crates/sqlite_workloads:sqlite_workloads_test sqlite_workloads/src/lib.rs rows_read_back_and_malformed_lines_are_refused
   lib.rs
 
 crate unkernel_host production

@@ -395,6 +395,7 @@ impl Device for OpenCellDevice {
 enum Reader {
     Version(Arc<VersionReader>),
     Snapshot(Box<ReadOnlyCell>),
+    Shared(Arc<ReadOnlyCell>),
 }
 
 impl std::ops::Deref for Reader {
@@ -403,6 +404,7 @@ impl std::ops::Deref for Reader {
         match self {
             Self::Version(reader) => reader,
             Self::Snapshot(reader) => reader,
+            Self::Shared(reader) => reader,
         }
     }
 }
@@ -419,6 +421,10 @@ pub struct VersionDevice {
 impl VersionDevice {
     pub fn new(reader: Arc<VersionReader>, cached: bool) -> Result<Self, Error> {
         Self::with_reader(Reader::Version(reader), cached)
+    }
+
+    pub fn from_read_only(reader: Arc<ReadOnlyCell>, cached: bool) -> Result<Self, Error> {
+        Self::with_reader(Reader::Shared(reader), cached)
     }
 
     pub(super) fn snapshot(reader: ReadOnlyCell) -> Result<Self, Error> {

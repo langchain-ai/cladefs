@@ -248,6 +248,17 @@ impl InFlight {
         true
     }
 
+    /// Non-blocking attempt to hold `bytes` more if within budget (or currently empty).
+    pub fn try_take(&self, bytes: u64) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        match &self.within {
+            Some(within) => self.try_take_within(within, bytes),
+            None => self.try_take_root(bytes),
+        }
+    }
+
     /// Holds `bytes` more, once they are within its budget, or it holds nothing: waiting, holding
     /// no thread, until then. cladefs: a tenant's and every tenant's together (boards 8465,
     /// 17162), checked atomically so waiting leaks no reservation and never hides another member's

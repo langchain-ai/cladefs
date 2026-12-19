@@ -24,7 +24,7 @@ pub mod bench;
 use bench::{Table, bench_dir, cpu_micros, pattern};
 use bucket_cell::cache::Cache;
 use bucket_cell::direct;
-use bucket_cell::layout::{CellId, Origin};
+use bucket_cell::layout::CellId;
 use bucket_cell::object::Tail;
 use cladefs::ephemeral_host;
 use cladefs::testing::heap::{self, Bounded};

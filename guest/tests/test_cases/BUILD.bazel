@@ -13,7 +13,9 @@ _SRCS = glob(["src/**/*.rs"])
 # Share crates already in @crates with //crates/* to avoid duplicate crate SVHs across the boundary;
 # only guest/tests-only crates (nix, tempdir) come from @guest_tests_crates.
 _BASE_DEPS = [
+    "//crates/sqlite_workloads",
     "@crates//:anyhow",
+    "@crates//:rusqlite",
     "@crates//:tempfile",
     "@guest_tests_crates//:nix",
     "@guest_tests_crates//:tempdir",

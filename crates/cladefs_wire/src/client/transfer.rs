@@ -100,6 +100,111 @@ impl CellClient {
     pub fn transfers(&self) -> u64 {
         self.transfer.get().map_or(0, |transfer| transfer.used.load(Ordering::Relaxed))
     }
+
+    /// Attaches this connection's cell as a daemon-managed block image (`BLOCK_ATTACH`), returning
+    /// its current byte size and block size.
+    pub fn block_attach(&self) -> Result<crate::codec::BlockAttached> {
+        blocking(self.block_attach_async())
+    }
+
+    /// Async variant of [`CellClient::block_attach`].
+    pub async fn block_attach_async(&self) -> Result<crate::codec::BlockAttached> {
+        let reply = self.client.request(&Request::BlockAttach).await?;
+        crate::codec::BlockAttached::decode(&reply.header)
+    }
+
+    /// Maps and warms `offset..offset + len` of the attached block image into the connection's
+    /// DAX window (`BLOCK_FAULT`), returning a per-unit zero-page bitmask (bit `i` = 1 iff unit
+    /// `offset + i * map_unit` is a hole/zeros).
+    pub fn block_fault(&self, offset: u64, len: u64) -> Result<Vec<u8>> {
+        blocking(self.block_fault_async(offset, len))
+    }
+
+    /// Async variant of [`CellClient::block_fault`].
+    pub async fn block_fault_async(&self, offset: u64, len: u64) -> Result<Vec<u8>> {
+        let reply = self.client.request(&Request::BlockFault { offset, len, read: false }).await?;
+        Ok(reply.payload)
+    }
+
+    /// Reads up to `out.len()` bytes starting at `offset` from the attached block image
+    /// (`BLOCK_FAULT` with `BLOCK_FAULT_READ`), returning the number of bytes read.
+    pub fn block_read(&self, offset: u64, out: &mut [u8]) -> Result<usize> {
+        blocking(self.block_read_async(offset, out))
+    }
+
+    /// Async variant of [`CellClient::block_read`].
+    pub async fn block_read_async(&self, offset: u64, out: &mut [u8]) -> Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        let reply = self
+            .client
+            .request(&Request::BlockFault { offset, len: out.len() as u64, read: true })
+            .await?;
+        if reply.payload.len() > out.len() {
+            return Err(Errno::EIO);
+        }
+        let n = reply.payload.len();
+        out[..n].copy_from_slice(&reply.payload);
+        Ok(n)
+    }
+
+    /// Commits dirty byte `runs` whose bytes live in `buffers` (in run order) to the attached
+    /// block image (`BLOCK_COMMIT`). Uses the shared transfer area when the payload fits a slot,
+    /// streaming inline otherwise.
+    pub fn block_commit(
+        &self,
+        runs: &[crate::codec::BlockRun],
+        buffers: &[VolatileSlice<'_>],
+        size: Option<u64>,
+        sync: bool,
+        uploaded: bool,
+        more: bool,
+    ) -> Result<()> {
+        blocking(self.block_commit_async(runs, buffers, size, sync, uploaded, more))
+    }
+
+    /// Async variant of [`CellClient::block_commit`].
+    pub async fn block_commit_async(
+        &self,
+        runs: &[crate::codec::BlockRun],
+        buffers: &[VolatileSlice<'_>],
+        size: Option<u64>,
+        sync: bool,
+        uploaded: bool,
+        more: bool,
+    ) -> Result<()> {
+        let len: usize = buffers.iter().map(VolatileSlice::len).sum();
+        if (1..=self.transfer.shape.slot).contains(&len) {
+            let transfer = self.transfer.get_or_init(&self.client).await?;
+            if let Some(mut slot) = Transfer::take(&transfer, len) {
+                cladefs_core::memory::gather(buffers, 0, slot.bytes_mut(len));
+                let req = Request::BlockCommit {
+                    runs: std::borrow::Cow::Borrowed(runs),
+                    data: Data::Transfer { at: slot.offset(), len: len as u64 },
+                    size,
+                    sync,
+                    uploaded,
+                    more,
+                };
+                return self.client.request_keeping(&req, &slot).await.map(drop);
+            }
+        }
+        self.client
+            .block_commit_inline(runs, len as u64, buffers, size, sync, uploaded, more)
+            .await
+            .map(drop)
+    }
+
+    /// Discards whole blocks `offset..offset + len` on the attached block image (`BLOCK_DISCARD`).
+    pub fn block_discard(&self, offset: u64, len: u64) -> Result<()> {
+        blocking(self.block_discard_async(offset, len))
+    }
+
+    /// Async variant of [`CellClient::block_discard`].
+    pub async fn block_discard_async(&self, offset: u64, len: u64) -> Result<()> {
+        self.client.request(&Request::BlockDiscard { offset, len }).await.map(drop)
+    }
 }
 
 /// Lazily creates and registers a connection's transfer area on the first non-DAX read or write

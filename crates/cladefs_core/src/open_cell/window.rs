@@ -336,6 +336,13 @@ impl OpenCell {
         self.map_many_with(mappings, true, crate::dax::Private::End, false).await
     }
 
+    /// Maps and warms `mappings` atomically while keeping existing private pages in the stage
+    /// (`Private::Keep`): used by daemon-managed `BlockImage` fault resolution so warming cold
+    /// shared pages never discards neighboring dirty or clean-private pages.
+    pub async fn map_many_warm_keeping_private(&self, mappings: &[WindowMapping]) -> Result<()> {
+        self.map_many_with(mappings, true, crate::dax::Private::Keep, true).await
+    }
+
     pub(super) async fn map_many_with(
         &self,
         mappings: &[WindowMapping],

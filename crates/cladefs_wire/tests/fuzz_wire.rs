@@ -119,6 +119,18 @@ fn codec_seeds() -> Vec<Vec<u8>> {
         encode_request_seed(&Request::Resized { capacity: 1 << 22, took: true }),
         encode_request_seed(&Request::Mappings { quiescent: true, release: false }),
         encode_request_seed(&Request::Stats { ask: 9, guest: Some("ok") }),
+        encode_request_seed(&Request::BlockAttach),
+        encode_request_seed(&Request::BlockFault { offset: 0, len: 65536, read: false }),
+        encode_request_seed(&Request::BlockFault { offset: 0, len: 4096, read: true }),
+        encode_request_seed(&Request::BlockCommit {
+            runs: Cow::Borrowed(&[codec::BlockRun { offset: 0, len: 4 }]),
+            data: Data::Inline(&[1, 2, 3, 4]),
+            size: Some(4096),
+            sync: false,
+            uploaded: false,
+            more: false,
+        }),
+        encode_request_seed(&Request::BlockDiscard { offset: 0, len: 4096 }),
     ];
 
     for made in [
@@ -225,6 +237,10 @@ fn fuzz_codec_messages() {
         wire::TRANSFER,
         wire::STATS,
         wire::GUEST_STREAM,
+        wire::BLOCK_ATTACH,
+        wire::BLOCK_FAULT,
+        wire::BLOCK_COMMIT,
+        wire::BLOCK_DISCARD,
         wire::REPLY,
         wire::ACK,
         wire::STAGE_MAP,

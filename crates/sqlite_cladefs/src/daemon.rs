@@ -2,15 +2,14 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! A database on a cell the host's extent daemon serves (TASK-300): its reads, and its window's
-//! pages, are the daemon's cache's, the one copy of each extent every cell and VM it serves
-//! shares; its writes and commits are the daemon's requests, as a VM's are.
+//! A database on a cell the host's extent daemon serves (TASK-300): its pages are mapped directly
+//! into a writable copy-on-write DAX window (`CustomStage` + `MAP_PRIVATE` arena mappings), while
+//! `cladefsd` owns `BlockDevice` and coalesced asynchronous `Ordered` commits (`BLOCK_ATTACH`,
+//! `BLOCK_FAULT`, `BLOCK_COMMIT`).
 //!
-//! The window is a DAX window in this process's memory, as a VM process's is (doc-13): the daemon
-//! maps its cache's pages there, read-only, and this process's faults there go to it, through
-//! userfaultfd. So a page SQLite reads in place is the cache's page itself (or, on a host whose
-//! pages are larger than 4 KiB such as 16 KiB arm64, a direct or composed host page in the
-//! daemon's budgeted slabs).
+//! Reads and `PRAGMA mmap_size` fetches (`xFetch`) access the mapped window directly with zero
+//! mutexes and zero socket traffic; writes mutate the writable window in place and commit dirty
+//! page runs in a single `BLOCK_COMMIT` round trip.
 //!
 //! Or, embedded, a database on a cell of this process's own daemon ([`create_embedded`], board
 //! 13909): the open cell itself, with no connection, window or thread of its own, as a process
@@ -21,21 +20,1080 @@
 //! (`extension`).
 
 use crate::vfs::Databases;
-use crate::{Database, Options};
-use anyhow::{Context as _, Error, ensure};
-use block_device::{Contents, Run, Window};
-use cladefs::{CellClient, CellId, DaemonDevice, MappingContents, WindowMapping};
-use extent_device::{Device, DeviceHolder};
-use std::collections::HashMap;
+use crate::{Database, Failed, Options};
+use anyhow::{Context as _, Error, bail, ensure};
+use cladefs::pages::{ArenaId, PhysLocation};
+use cladefs::{Anew, BlockRun, CellClient, CellId, CustomStage, Errno, Private, VolatileSlice};
+use extent_device::DeviceHolder;
+use std::collections::{HashMap, HashSet};
+use std::ffi::c_void;
+use std::os::fd::{AsRawFd as _, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
+/// Demand-fault coalescing chunk size (256 KiB = 64 × 4 KiB pages).
+const FAULT_CHUNK_BYTES: u64 = 256 << 10;
+
+/// Growth mapping chunk size (2 MiB) so bulk inserts do not issue a per-page `mmap` syscall.
+const ANON_GROW_CHUNK_BYTES: u64 = 2 << 20;
+
+/// Maximum dirty payload per `BLOCK_COMMIT` chunk (4 MiB), matching `cladefsd`'s async commit cap.
+const MAX_COMMIT_CHUNK_BYTES: u64 = 4 << 20;
+
+/// Maximum dirty runs per `BLOCK_COMMIT` request (matching `cladefs_wire::wire::MAX_BLOCK_COMMIT_RUNS`).
+const MAX_COMMIT_RUNS: usize = 16_384;
+
+/// Global count of active in-memory SQLite journals/auxiliary files across `Cells` so `xAccess`
+/// for `-journal` can return `false` lock-free in the common case when no transaction is open.
+pub(crate) struct FastJournalTracker {
+    active: AtomicUsize,
+}
+
+impl Default for FastJournalTracker {
+    fn default() -> Self {
+        Self { active: AtomicUsize::new(0) }
+    }
+}
+
+impl FastJournalTracker {
+    #[inline]
+    pub(crate) fn none_active(&self) -> bool {
+        self.active.load(Ordering::Acquire) == 0
+    }
+
+    #[inline]
+    pub(crate) fn inc(&self) {
+        self.active.fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[inline]
+    pub(crate) fn dec(&self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Executes a hardware atomic read-modify-write adding zero at `dest`, breaking `MAP_PRIVATE` COW
+/// away from an arena FD in place without unmapping the page or clobbering concurrent writes.
+///
+/// # Safety
+/// `dest` must be 8-byte aligned and mapped `PROT_READ | PROT_WRITE`.
+unsafe fn atomic_cow_touch(dest: *mut u8) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: `dest` is 8-byte aligned and mapped RW; `lock add qword ptr [dest], 0` forces a
+        // hardware write fault on a COW PTE without altering the stored value.
+        unsafe {
+            std::arch::asm!(
+                "lock add qword ptr [{ptr}], 0",
+                ptr = in(reg) dest,
+                options(nostack),
+            );
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: `dest` is 8-byte aligned and mapped RW; the LL/SC loop atomically writes back
+        // the unchanged value, forcing a COW break without clobbering concurrent stores.
+        unsafe {
+            std::arch::asm!(
+                "2:",
+                "ldaxr {tmp}, [{ptr}]",
+                "stlxr {status:w}, {tmp}, [{ptr}]",
+                "cbnz {status:w}, 2b",
+                ptr = in(reg) dest,
+                tmp = out(reg) _,
+                status = out(reg) _,
+                options(nostack),
+            );
+        }
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        compile_error!("atomic_cow_touch requires x86_64 or aarch64");
+    }
+}
+
+/// Forces an atomic in-place COW break away from an arena FD on a host-page-aligned `MAP_PRIVATE`
+/// mapping without ever unmapping the page underneath live `xFetch` or `xRead` accesses.
+fn force_cow_break(dest: *mut u8, host_ps: u64, read_only: bool) -> std::io::Result<()> {
+    if read_only {
+        // SAFETY: `dest` is host-page-aligned inside our live window mapping; `PROT_READ` remains
+        // set throughout so concurrent readers never fault.
+        unsafe {
+            if libc::mprotect(
+                dest.cast::<c_void>(),
+                host_ps as usize,
+                libc::PROT_READ | libc::PROT_WRITE,
+            ) != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            atomic_cow_touch(dest);
+            if libc::mprotect(dest.cast::<c_void>(), host_ps as usize, libc::PROT_READ) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+    } else {
+        // SAFETY: `dest` is host-page-aligned and mapped `PROT_READ | PROT_WRITE | MAP_PRIVATE`.
+        unsafe {
+            atomic_cow_touch(dest);
+        }
+    }
+    Ok(())
+}
+
+/// Owns the virtual-memory reservation for a daemon-backed SQLite DAX window and unmaps it only
+/// after both [`DaemonBlock`] and [`SqliteStage`] have dropped.
+struct WindowMem {
+    base: NonNull<u8>,
+    len: u64,
+}
+
+// SAFETY: `base..base + len` is an exclusive process virtual-memory reservation whose mapping
+// transitions preserve readability for all mapped pages until `WindowMem::drop`.
+unsafe impl Send for WindowMem {}
+// SAFETY: Concurrent access is synchronized via `StateTable` acquire/release and `SqliteStage`.
+unsafe impl Sync for WindowMem {}
+
+impl WindowMem {
+    fn reserve(len: u64) -> Result<Self, Error> {
+        // SAFETY: Reserving anonymous `PROT_NONE` address space (`MAP_NORESERVE` uses zero RSS).
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len as usize,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+                -1,
+                0,
+            )
+        };
+        ensure!(
+            ptr != libc::MAP_FAILED,
+            "reserving {len} bytes for SQLite DAX window: {}",
+            std::io::Error::last_os_error()
+        );
+        Ok(Self { base: NonNull::new(ptr.cast::<u8>()).expect("non-null mmap"), len })
+    }
+}
+
+impl Drop for WindowMem {
+    fn drop(&mut self) {
+        // SAFETY: `base..base + len` was reserved by `WindowMem::reserve`, and `Arc` refcounting
+        // ensures neither `DaemonBlock` nor `SqliteStage` accesses it once dropped.
+        unsafe {
+            libc::munmap(self.base.as_ptr().cast::<c_void>(), self.len as usize);
+        }
+    }
+}
+
+/// Demand-paged 1-byte-per-block state table (`0 = unmapped`, `1 = mapped clean`,
+/// `2 = mapped dirty`), backed by anonymous memory so untouched window tails consume zero RSS.
+struct StateTable {
+    ptr: NonNull<AtomicU8>,
+    len: usize,
+    mmap_bytes: usize,
+}
+
+// SAFETY: Every element is an `AtomicU8` living for the lifetime of `StateTable`.
+unsafe impl Send for StateTable {}
+// SAFETY: Concurrent loads/stores use atomic operations.
+unsafe impl Sync for StateTable {}
+
+impl StateTable {
+    fn new(pages: usize) -> Result<Self, Error> {
+        let host_ps = cladefs::pages::page_size() as usize;
+        let mmap_bytes = pages.max(1).next_multiple_of(host_ps);
+        // SAFETY: Anonymous zero-initialized RW mapping; untouched pages stay on the shared zero
+        // page with zero RSS.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                mmap_bytes,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+                -1,
+                0,
+            )
+        };
+        ensure!(
+            ptr != libc::MAP_FAILED,
+            "mapping {mmap_bytes} bytes for SQLite page state table: {}",
+            std::io::Error::last_os_error()
+        );
+        Ok(Self {
+            ptr: NonNull::new(ptr.cast::<AtomicU8>()).expect("non-null mmap"),
+            len: pages,
+            mmap_bytes,
+        })
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[AtomicU8] {
+        // SAFETY: `ptr` points to `mmap_bytes >= len` valid zero-initialized `AtomicU8`s.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+    }
+}
+
+impl Drop for StateTable {
+    fn drop(&mut self) {
+        // SAFETY: Mapping created by `StateTable::new`.
+        unsafe {
+            libc::munmap(self.ptr.as_ptr().cast::<c_void>(), self.mmap_bytes);
+        }
+    }
+}
+
+#[derive(Default)]
+struct StageInner {
+    revoked: bool,
+    /// Host-page-aligned offsets currently mapped `MAP_PRIVATE` from a daemon arena FD.
+    backed: HashMap<u64, PhysLocation>,
+    /// Host-page-aligned offsets permanently owned privately by this process (anonymous zero,
+    /// written, or COW-broken on eviction) so late `STAGE_MAP` never overwrites them.
+    private: HashSet<u64>,
+}
+
+/// [`CustomStage`] receiving `cladefsd`'s `STAGE_MAP` / `STAGE_UNMAP` / `STAGE_REMAP` operations
+/// directly into [`WindowMem`] via `MAP_PRIVATE` and atomic in-place COW breaks.
+struct SqliteStage {
+    window: Arc<WindowMem>,
+    arenas: HashMap<ArenaId, OwnedFd>,
+    host_ps: u64,
+    block_size: u64,
+    read_only: bool,
+    failed: Arc<AtomicBool>,
+    state_table: Arc<StateTable>,
+    inner: Mutex<StageInner>,
+}
+
+impl SqliteStage {
+    fn has_dirty_in_host_page(&self, hp: u64) -> bool {
+        let first = (hp / self.block_size) as usize;
+        let count = (self.host_ps / self.block_size).max(1) as usize;
+        let slice = self.state_table.as_slice();
+        (first..(first + count).min(slice.len())).any(|pfn| slice[pfn].load(Ordering::Acquire) == 2)
+    }
+
+    fn map_arena_page(&self, hp: u64, phys: PhysLocation) -> std::io::Result<()> {
+        let arena_fd = self
+            .arenas
+            .get(&phys.arena)
+            .ok_or_else(|| std::io::Error::from_raw_os_error(libc::ENOENT))?;
+        let prot =
+            if self.read_only { libc::PROT_READ } else { libc::PROT_READ | libc::PROT_WRITE };
+        // SAFETY: `hp..hp + host_ps` is host-page-aligned inside our exclusive `WindowMem`.
+        let rc = unsafe {
+            libc::mmap(
+                self.window.base.as_ptr().add(hp as usize).cast::<c_void>(),
+                self.host_ps as usize,
+                prot,
+                libc::MAP_PRIVATE | libc::MAP_FIXED,
+                arena_fd.as_raw_fd(),
+                phys.offset as libc::off_t,
+            )
+        };
+        if rc == libc::MAP_FAILED {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn is_mapped_in_stage(&self, hp: u64) -> bool {
+        let inner = self.inner.lock().unwrap();
+        inner.backed.contains_key(&hp) || inner.private.contains(&hp)
+    }
+
+    fn map_anon_range(&self, start: u64, len: u64) -> Result<(), Error> {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.revoked {
+            bail!(Failed("the window's backing daemon was lost".to_owned()));
+        }
+        let prot =
+            if self.read_only { libc::PROT_READ } else { libc::PROT_READ | libc::PROT_WRITE };
+        let mut hp = start;
+        let end = start + len;
+        while hp < end {
+            // Skip pages already private or backed by the daemon.
+            if inner.private.contains(&hp) || inner.backed.contains_key(&hp) {
+                hp += self.host_ps;
+                continue;
+            }
+            let run_start = hp;
+            while hp < end && !inner.private.contains(&hp) && !inner.backed.contains_key(&hp) {
+                hp += self.host_ps;
+            }
+            let run_len = hp - run_start;
+            // SAFETY: `run_start..run_start + run_len` is host-page-aligned inside `WindowMem`,
+            // currently `PROT_NONE` (neither private nor backed).
+            let rc = unsafe {
+                libc::mmap(
+                    self.window.base.as_ptr().add(run_start as usize).cast::<c_void>(),
+                    run_len as usize,
+                    prot,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
+                    -1,
+                    0,
+                )
+            };
+            ensure!(
+                rc != libc::MAP_FAILED,
+                "mapping {run_len} anonymous bytes at {run_start:#x}: {}",
+                std::io::Error::last_os_error()
+            );
+            let mut p = run_start;
+            while p < hp {
+                inner.private.insert(p);
+                p += self.host_ps;
+            }
+        }
+        Ok(())
+    }
+
+    fn map_copy_page(&self, hp: u64, bytes: &[u8]) -> Result<(), Error> {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.revoked {
+            bail!(Failed("the window's backing daemon was lost".to_owned()));
+        }
+        if inner.private.contains(&hp) || inner.backed.contains_key(&hp) {
+            return Ok(());
+        }
+        // SAFETY: `hp..hp + host_ps` is host-page-aligned inside `WindowMem`, currently `PROT_NONE`.
+        unsafe {
+            let dst = self.window.base.as_ptr().add(hp as usize);
+            let rc = libc::mmap(
+                dst.cast::<c_void>(),
+                self.host_ps as usize,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
+                -1,
+                0,
+            );
+            ensure!(
+                rc != libc::MAP_FAILED,
+                "mapping anonymous copy page at {hp:#x}: {}",
+                std::io::Error::last_os_error()
+            );
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+            if self.read_only
+                && libc::mprotect(dst.cast::<c_void>(), self.host_ps as usize, libc::PROT_READ) != 0
+            {
+                bail!(
+                    "mprotect(PROT_READ) on copy page at {hp:#x}: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+        }
+        inner.private.insert(hp);
+        Ok(())
+    }
+}
+
+impl CustomStage for SqliteStage {
+    fn size(&self) -> u64 {
+        self.window.len
+    }
+
+    fn copying(&self) -> bool {
+        !self.read_only
+    }
+
+    fn map(&self, offset: u64, phys: PhysLocation, len: u64) -> std::io::Result<()> {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.revoked {
+            return Ok(());
+        }
+        let mut at = 0u64;
+        while at < len {
+            let hp = offset + at;
+            if hp + self.host_ps > self.window.len {
+                break;
+            }
+            if !inner.private.contains(&hp) && !self.has_dirty_in_host_page(hp) {
+                let page_phys = PhysLocation { arena: phys.arena, offset: phys.offset + at };
+                if let Err(err) = self.map_arena_page(hp, page_phys) {
+                    log::error!("sqlite_cladefs: STAGE_MAP at {hp:#x}: {err}");
+                    self.failed.store(true, Ordering::Release);
+                    return Err(err);
+                }
+                inner.backed.insert(hp, page_phys);
+            }
+            at += self.host_ps;
+        }
+        Ok(())
+    }
+
+    fn unmap(&self, offset: u64, len: u64, _private: Private) -> std::io::Result<()> {
+        let mut inner = self.inner.lock().unwrap();
+        let mut at = 0u64;
+        while at < len {
+            let hp = offset + at;
+            if inner.backed.contains_key(&hp) {
+                // SAFETY: `hp` is a host-page-aligned mapped page inside `WindowMem`.
+                let dest = unsafe { self.window.base.as_ptr().add(hp as usize) };
+                if let Err(err) = force_cow_break(dest, self.host_ps, self.read_only) {
+                    log::error!("sqlite_cladefs: COW break on STAGE_UNMAP at {hp:#x}: {err}");
+                    self.failed.store(true, Ordering::Release);
+                    return Err(err);
+                }
+                inner.backed.remove(&hp);
+                inner.private.insert(hp);
+            }
+            at += self.host_ps;
+        }
+        Ok(())
+    }
+
+    fn remap(
+        &self,
+        offset: u64,
+        len: u64,
+        _private: Private,
+        anew: &[Anew],
+    ) -> std::io::Result<()> {
+        let mut inner = self.inner.lock().unwrap();
+        let mut replaced = HashSet::new();
+        if !inner.revoked {
+            for item in anew {
+                if let Anew::Map { offset: mo, phys, len: ml } = *item {
+                    let mut at = 0u64;
+                    while at < ml {
+                        let hp = mo + at;
+                        if hp + self.host_ps <= self.window.len
+                            && !inner.private.contains(&hp)
+                            && !self.has_dirty_in_host_page(hp)
+                        {
+                            let page_phys =
+                                PhysLocation { arena: phys.arena, offset: phys.offset + at };
+                            if let Err(err) = self.map_arena_page(hp, page_phys) {
+                                log::error!("sqlite_cladefs: STAGE_REMAP at {hp:#x}: {err}");
+                                self.failed.store(true, Ordering::Release);
+                                return Err(err);
+                            }
+                            inner.backed.insert(hp, page_phys);
+                            replaced.insert(hp);
+                        }
+                        at += self.host_ps;
+                    }
+                }
+            }
+        }
+        let mut at = 0u64;
+        while at < len {
+            let hp = offset + at;
+            if !replaced.contains(&hp) && inner.backed.contains_key(&hp) {
+                // SAFETY: `hp` is a host-page-aligned mapped page inside `WindowMem`.
+                let dest = unsafe { self.window.base.as_ptr().add(hp as usize) };
+                if let Err(err) = force_cow_break(dest, self.host_ps, self.read_only) {
+                    log::error!("sqlite_cladefs: COW break on STAGE_REMAP at {hp:#x}: {err}");
+                    self.failed.store(true, Ordering::Release);
+                    return Err(err);
+                }
+                inner.backed.remove(&hp);
+                inner.private.insert(hp);
+            }
+            at += self.host_ps;
+        }
+        Ok(())
+    }
+
+    fn release(&self) {
+        self.failed.store(true, Ordering::Release);
+        let mut inner = self.inner.lock().unwrap();
+        inner.revoked = true;
+        let drained: Vec<u64> = inner.backed.drain().map(|(hp, _)| hp).collect();
+        for hp in drained {
+            // SAFETY: `hp` is a host-page-aligned mapped page inside `WindowMem`.
+            let dest = unsafe { self.window.base.as_ptr().add(hp as usize) };
+            // Best-effort COW break on teardown/loss so arena FD references drop before munmap.
+            let _ = force_cow_break(dest, self.host_ps, self.read_only);
+            inner.private.insert(hp);
+        }
+    }
+
+    fn on_daemon_lost(&self) {
+        self.release();
+    }
+
+    fn installed(&self) -> u64 {
+        self.inner.lock().unwrap().backed.len() as u64
+    }
+}
+
+struct WriteState {
+    dirty_pages: Vec<u64>,
+    runs_scratch: Vec<BlockRun>,
+    size_dirty: bool,
+    anon_mapped_to: u64,
+}
+
+/// Writable-DAX, daemon-managed block-image backend for SQLite cells served by `cladefsd`.
+pub(crate) struct DaemonBlock {
+    client: Arc<CellClient>,
+    window: Arc<WindowMem>,
+    stage: Arc<SqliteStage>,
+    state_table: Arc<StateTable>,
+    host_ps: u64,
+    block_size: u64,
+    read_only: bool,
+    size: AtomicU64,
+    committed_size: AtomicU64,
+    has_dirty: AtomicBool,
+    failed: Arc<AtomicBool>,
+    fetched: AtomicU64,
+    fault_lock: Mutex<()>,
+    write_state: Mutex<WriteState>,
+}
+
+impl DaemonBlock {
+    fn open(cell: Arc<CellClient>, window_len: u64) -> Result<Arc<Self>, Error> {
+        let host_ps = cladefs::pages::page_size();
+        let window_len = window_len.next_multiple_of(host_ps);
+        ensure!(window_len > 0, "SQLite DAX window length must be positive");
+        let attached =
+            cell.block_attach().map_err(Error::new).context("attaching daemon block image")?;
+        let block_size = u64::from(attached.block_size);
+        ensure!(
+            block_size > 0 && block_size.is_power_of_two() && block_size <= host_ps,
+            "unsupported daemon block size {block_size} on host page size {host_ps}"
+        );
+        ensure!(
+            attached.size <= window_len,
+            "SQLite image size {} exceeds DAX window {}",
+            attached.size,
+            window_len
+        );
+
+        let window = Arc::new(WindowMem::reserve(window_len)?);
+        let num_blocks = usize::try_from(window_len / block_size)
+            .context("SQLite window block count overflows usize")?;
+        let state_table = Arc::new(StateTable::new(num_blocks)?);
+        let arenas: HashMap<ArenaId, OwnedFd> = cell
+            .arena_memories()
+            .map_err(Error::new)
+            .context("cloning daemon arena FDs")?
+            .into_iter()
+            .collect();
+        let read_only = cell.is_read_only();
+        let failed = Arc::new(AtomicBool::new(false));
+        let stage = Arc::new(SqliteStage {
+            window: Arc::clone(&window),
+            arenas,
+            host_ps,
+            block_size,
+            read_only,
+            failed: Arc::clone(&failed),
+            state_table: Arc::clone(&state_table),
+            inner: Mutex::default(),
+        });
+        cell.attach_custom_window(stage.clone())
+            .map_err(Error::new)
+            .context("attaching SQLite DAX window")?;
+        let initial_committed_end = attached.size.next_multiple_of(host_ps).min(window_len);
+        Ok(Arc::new(Self {
+            client: cell,
+            window,
+            stage,
+            state_table,
+            host_ps,
+            block_size,
+            read_only,
+            size: AtomicU64::new(attached.size),
+            committed_size: AtomicU64::new(attached.size),
+            has_dirty: AtomicBool::new(false),
+            failed,
+            fetched: AtomicU64::new(0),
+            fault_lock: Mutex::new(()),
+            write_state: Mutex::new(WriteState {
+                dirty_pages: Vec::new(),
+                runs_scratch: Vec::new(),
+                size_dirty: false,
+                anon_mapped_to: initial_committed_end,
+            }),
+        }))
+    }
+
+    #[inline]
+    pub(crate) fn block_size(&self) -> u64 {
+        self.block_size
+    }
+
+    #[inline]
+    pub(crate) fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    #[inline]
+    pub(crate) fn is_mapped(&self) -> bool {
+        true
+    }
+
+    #[inline]
+    pub(crate) fn fetched(&self) -> u64 {
+        self.fetched.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(crate) fn is_failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire) || self.client.daemon_lost()
+    }
+
+    #[inline]
+    pub(crate) fn check(&self) -> Result<(), Error> {
+        if self.is_failed() {
+            bail!(Failed("the window's backing daemon was lost".to_owned()));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn size(&self) -> Result<u64, Error> {
+        self.check()?;
+        Ok(self.size.load(Ordering::Acquire))
+    }
+
+    #[inline]
+    fn all_mapped(&self, offset: u64, end: u64) -> bool {
+        let first = (offset / self.block_size) as usize;
+        let last = end.div_ceil(self.block_size) as usize;
+        let slice = self.state_table.as_slice();
+        if last > slice.len() {
+            return false;
+        }
+        let mut pfn = first;
+        while pfn < last {
+            if slice[pfn].load(Ordering::Acquire) == 0 {
+                return false;
+            }
+            pfn += 1;
+        }
+        true
+    }
+
+    fn mark_host_pages_clean(&self, start: u64, end: u64) {
+        let first = (start / self.block_size) as usize;
+        let last = (end / self.block_size) as usize;
+        let slice = self.state_table.as_slice();
+        for pfn in first..last.min(slice.len()) {
+            // Preserve `2` (dirty) if a concurrent writer marked a sibling sub-page dirty.
+            let _ = slice[pfn].compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire);
+        }
+    }
+
+    /// Demand-faults any unmapped host pages in `offset..end`, coalescing daemon `BLOCK_FAULT`
+    /// requests in `FAULT_CHUNK_BYTES` spans.
+    fn fault_range(&self, offset: u64, end: u64) -> Result<(), Error> {
+        let _guard = self.fault_lock.lock().unwrap();
+        self.check()?;
+        if self.all_mapped(offset, end) {
+            return Ok(());
+        }
+        let hp_start = (offset / self.host_ps) * self.host_ps;
+        let hp_end = end.next_multiple_of(self.host_ps).min(self.window.len);
+        let committed_end = self
+            .committed_size
+            .load(Ordering::Acquire)
+            .next_multiple_of(self.host_ps)
+            .min(self.window.len);
+        let unit = cladefs::pages::page_size().min(self.block_size);
+        let units_per_hp = (self.host_ps / unit) as usize;
+        let mut fallback_buf = Vec::new();
+
+        let mut hp = hp_start;
+        while hp < hp_end {
+            if self.all_mapped(hp, hp + self.host_ps) {
+                hp += self.host_ps;
+                continue;
+            }
+            if hp >= committed_end {
+                let anon_end = hp_end;
+                self.stage.map_anon_range(hp, anon_end - hp)?;
+                self.mark_host_pages_clean(hp, anon_end);
+                break;
+            }
+            // Coalesce a contiguous unmapped span inside `[hp .. committed_end]` up to
+            // `FAULT_CHUNK_BYTES`.
+            let chunk_limit = (hp + FAULT_CHUNK_BYTES).min(committed_end);
+            let mut span_end = hp + self.host_ps;
+            while span_end < chunk_limit && !self.all_mapped(span_end, span_end + self.host_ps) {
+                span_end += self.host_ps;
+            }
+            let zero_mask = self
+                .client
+                .block_fault(hp, span_end - hp)
+                .map_err(Error::new)
+                .with_context(|| format!("faulting SQLite pages {hp:#x}..{span_end:#x}"))?;
+            let mut p = hp;
+            let mut hp_idx = 0usize;
+            while p < span_end {
+                if !self.all_mapped(p, p + self.host_ps) {
+                    let first_unit = hp_idx * units_per_hp;
+                    let all_zero = (first_unit..first_unit + units_per_hp).all(|u| {
+                        zero_mask.get(u / 8).is_some_and(|&byte| (byte & (1u8 << (u % 8))) != 0)
+                    });
+                    if all_zero {
+                        self.stage.map_anon_range(p, self.host_ps)?;
+                    } else if !self.stage.is_mapped_in_stage(p) {
+                        fallback_buf.resize(self.host_ps as usize, 0);
+                        let n = self
+                            .client
+                            .block_read(p, &mut fallback_buf)
+                            .map_err(Error::new)
+                            .with_context(|| format!("reading SQLite fallback page {p:#x}"))?;
+                        fallback_buf[n..].fill(0);
+                        self.stage.map_copy_page(p, &fallback_buf)?;
+                    }
+                    self.mark_host_pages_clean(p, p + self.host_ps);
+                }
+                p += self.host_ps;
+                hp_idx += 1;
+            }
+            hp = span_end;
+        }
+        Ok(())
+    }
+
+    /// Reads up to `len` bytes at `offset` directly into `dst` without pre-zeroing `dst`.
+    ///
+    /// # Safety
+    /// `dst` must be valid for writes of `len` bytes and not alias `self.window`.
+    pub(crate) unsafe fn read_raw(
+        &self,
+        offset: u64,
+        dst: *mut u8,
+        len: usize,
+    ) -> Result<usize, Error> {
+        self.check()?;
+        let size = self.size.load(Ordering::Acquire);
+        let end = offset.saturating_add(len as u64).min(size).max(offset);
+        let total = (end - offset) as usize;
+        if total == 0 {
+            return Ok(0);
+        }
+        if !self.all_mapped(offset, end) {
+            self.fault_range(offset, end)?;
+        }
+        // SAFETY: `offset..end` is verified mapped and readable in `WindowMem` (pages never return
+        // to `PROT_NONE` before `WindowMem::drop`), and `dst` holds `len >= total` writable bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                self.window.base.as_ptr().add(offset as usize),
+                dst,
+                total,
+            );
+        }
+        Ok(total)
+    }
+
+    /// Returns a direct pointer into the mapped DAX window for SQLite's `xFetch` (mmap reads).
+    #[inline]
+    pub(crate) fn fetch(&self, offset: u64, len: u64) -> Result<Option<*const u8>, Error> {
+        self.check()?;
+        if len == 0 {
+            return Ok(None);
+        }
+        let size = self.size.load(Ordering::Acquire);
+        let Some(end) = offset.checked_add(len) else {
+            return Ok(None);
+        };
+        if end > size || end > self.window.len {
+            return Ok(None);
+        }
+        if !self.all_mapped(offset, end) {
+            self.fault_range(offset, end)?;
+        }
+        self.fetched.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: `offset..end` is within `self.window` and verified mapped readable for the
+        // lifetime of `WindowMem`.
+        Ok(Some(unsafe { self.window.base.as_ptr().add(offset as usize) }))
+    }
+
+    /// No-op: mapped window pages stay readable for the lifetime of [`DaemonBlock`].
+    #[inline]
+    pub(crate) fn unfetch(&self) {}
+
+    pub(crate) fn write(&self, offset: u64, data: &[u8]) -> Result<(), Error> {
+        ensure!(!self.read_only, crate::ReadOnly);
+        self.check()?;
+        if data.is_empty() {
+            return Ok(());
+        }
+        let end = offset
+            .checked_add(data.len() as u64)
+            .filter(|&end| end <= self.window.len)
+            .with_context(|| {
+                format!(
+                    "SQLite write {} bytes at {offset:#x} exceeds window {}",
+                    data.len(),
+                    self.window.len
+                )
+            })?;
+
+        let mut ws = self.write_state.lock().unwrap();
+        if !self.all_mapped(offset, end) {
+            let committed_end = self
+                .committed_size
+                .load(Ordering::Acquire)
+                .next_multiple_of(self.host_ps)
+                .min(self.window.len);
+            let hp_start = (offset / self.host_ps) * self.host_ps;
+            let hp_end = end.next_multiple_of(self.host_ps).min(self.window.len);
+            let mut hp = hp_start;
+            while hp < hp_end {
+                if !self.all_mapped(hp, hp + self.host_ps) {
+                    let full_overwrite = offset <= hp && end >= hp + self.host_ps;
+                    if hp >= committed_end {
+                        // Growing past committed EOF: map a 2 MiB anonymous chunk once so bulk
+                        // loads do not pay a per-page `mmap` syscall.
+                        let grow_end = hp_end
+                            .max(ws.anon_mapped_to.max(hp).saturating_add(ANON_GROW_CHUNK_BYTES))
+                            .min(self.window.len);
+                        let map_start = hp.max(committed_end);
+                        if grow_end > map_start {
+                            self.stage.map_anon_range(map_start, grow_end - map_start)?;
+                            self.mark_host_pages_clean(map_start, grow_end);
+                            ws.anon_mapped_to = ws.anon_mapped_to.max(grow_end);
+                        }
+                    } else if full_overwrite {
+                        self.stage.map_anon_range(hp, self.host_ps)?;
+                        self.mark_host_pages_clean(hp, hp + self.host_ps);
+                    } else {
+                        self.fault_range(hp, hp + self.host_ps)?;
+                    }
+                }
+                hp += self.host_ps;
+            }
+        }
+
+        // SAFETY: `offset..end` is verified mapped RW inside `WindowMem`, and `data` is a separate
+        // SQLite caller buffer.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                data.as_ptr(),
+                self.window.base.as_ptr().add(offset as usize),
+                data.len(),
+            );
+        }
+
+        let first_pfn = (offset / self.block_size) as usize;
+        let last_pfn = end.div_ceil(self.block_size) as usize;
+        let slice = self.state_table.as_slice();
+        for pfn in first_pfn..last_pfn {
+            if slice[pfn].load(Ordering::Relaxed) != 2 {
+                slice[pfn].store(2, Ordering::Release);
+                ws.dirty_pages.push(pfn as u64);
+            }
+        }
+        let cur_size = self.size.load(Ordering::Acquire);
+        if end > cur_size {
+            self.size.store(end, Ordering::Release);
+            ws.size_dirty = true;
+        }
+        self.has_dirty.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    pub(crate) fn truncate(&self, new_size: u64) -> Result<(), Error> {
+        ensure!(!self.read_only, crate::ReadOnly);
+        self.check()?;
+        ensure!(
+            new_size <= self.window.len,
+            "SQLite truncate to {new_size} exceeds window {}",
+            self.window.len
+        );
+        let mut ws = self.write_state.lock().unwrap();
+        let old_size = self.size.load(Ordering::Acquire);
+        if new_size == old_size {
+            return Ok(());
+        }
+        if new_size < old_size {
+            // Zero any already-mapped bytes in `new_size..old_size` so a subsequent growth reads
+            // zeros rather than stale pre-truncate data.
+            let bs = self.block_size;
+            let first_pfn = (new_size / bs) as usize;
+            let last_pfn = old_size.div_ceil(bs) as usize;
+            let slice = self.state_table.as_slice();
+            for pfn in first_pfn..last_pfn.min(slice.len()) {
+                let state = slice[pfn].load(Ordering::Acquire);
+                if state != 0 {
+                    let page_start = (pfn as u64) * bs;
+                    let zero_start = page_start.max(new_size);
+                    let zero_end = (page_start + bs).min(old_size);
+                    if zero_end > zero_start {
+                        // SAFETY: `pfn` is mapped RW inside `WindowMem`.
+                        unsafe {
+                            std::ptr::write_bytes(
+                                self.window.base.as_ptr().add(zero_start as usize),
+                                0,
+                                (zero_end - zero_start) as usize,
+                            );
+                        }
+                    }
+                    if page_start >= new_size && state == 2 {
+                        slice[pfn].store(1, Ordering::Release);
+                    }
+                }
+            }
+            let keep_blocks = new_size.div_ceil(bs);
+            ws.dirty_pages.retain(|&pfn| pfn < keep_blocks);
+            if !new_size.is_multiple_of(bs) {
+                let tail_pfn = (new_size / bs) as usize;
+                if slice[tail_pfn].load(Ordering::Acquire) == 1 {
+                    slice[tail_pfn].store(2, Ordering::Release);
+                    ws.dirty_pages.push(tail_pfn as u64);
+                }
+            }
+        }
+        self.size.store(new_size, Ordering::Release);
+        ws.size_dirty = true;
+        self.has_dirty.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    pub(crate) fn sync(&self) -> Result<(), Error> {
+        ensure!(!self.read_only, crate::ReadOnly);
+        if !self.has_dirty.load(Ordering::Acquire) {
+            return self.check();
+        }
+        self.check()?;
+        let mut ws = self.write_state.lock().unwrap();
+        if ws.dirty_pages.is_empty() && !ws.size_dirty {
+            self.has_dirty.store(false, Ordering::Release);
+            return Ok(());
+        }
+        let cur_size = self.size.load(Ordering::Acquire);
+        let bs = self.block_size;
+        if ws.dirty_pages.len() > 1 {
+            ws.dirty_pages.sort_unstable();
+            ws.dirty_pages.dedup();
+        }
+
+        // Coalesce sorted dirty blocks into contiguous `BlockRun`s using `runs_scratch` (zero
+        // allocations on steady-state commits).
+        let mut total_bytes = 0u64;
+        let WriteState { dirty_pages, runs_scratch, size_dirty, .. } = &mut *ws;
+        runs_scratch.clear();
+        for &pfn in dirty_pages.iter() {
+            let start = pfn * bs;
+            if start >= cur_size {
+                continue;
+            }
+            let len = bs.min(cur_size - start);
+            total_bytes += len;
+            match runs_scratch.last_mut() {
+                Some(last) if last.offset + last.len == start => last.len += len,
+                _ => runs_scratch.push(BlockRun { offset: start, len }),
+            }
+        }
+
+        // Fast path: single-chunk commit (`<= 4 MiB` and `<= MAX_COMMIT_RUNS`, 99.9% of commits).
+        if total_bytes <= MAX_COMMIT_CHUNK_BYTES && runs_scratch.len() <= MAX_COMMIT_RUNS {
+            let mut slices: Vec<VolatileSlice<'_>> = Vec::with_capacity(runs_scratch.len());
+            for run in runs_scratch.iter() {
+                // SAFETY: Every dirty run lies within mapped `WindowMem` (`ws` serializes writers
+                // and mapped pages never return to `PROT_NONE` before `WindowMem::drop`).
+                let slice = unsafe {
+                    std::slice::from_raw_parts(
+                        self.window.base.as_ptr().add(run.offset as usize),
+                        run.len as usize,
+                    )
+                };
+                slices.push(VolatileSlice::from(slice));
+            }
+            let resize = (*size_dirty).then_some(cur_size);
+            if let Err(errno) =
+                self.client.block_commit(runs_scratch, &slices, resize, false, false, false)
+            {
+                if errno != Errno::ENOSPC || self.client.daemon_lost() {
+                    self.failed.store(true, Ordering::Release);
+                }
+                return Err(Error::new(errno).context("committing SQLite block image"));
+            }
+        } else {
+            // Partition multi-MiB commits (e.g. bulk load) into chunks streamed via
+            // `BLOCK_COMMIT_MORE`.
+            let mut chunks: Vec<Vec<BlockRun>> = Vec::new();
+            let mut current: Vec<BlockRun> = Vec::new();
+            let mut current_bytes = 0u64;
+            for &(mut run) in runs_scratch.iter() {
+                while run.len > 0 {
+                    if current.len() >= MAX_COMMIT_RUNS || current_bytes >= MAX_COMMIT_CHUNK_BYTES {
+                        chunks.push(std::mem::take(&mut current));
+                        current_bytes = 0;
+                    }
+                    let take = run.len.min(MAX_COMMIT_CHUNK_BYTES - current_bytes);
+                    current.push(BlockRun { offset: run.offset, len: take });
+                    current_bytes += take;
+                    run.offset += take;
+                    run.len -= take;
+                }
+            }
+            if !current.is_empty() || chunks.is_empty() {
+                chunks.push(current);
+            }
+
+            let num_chunks = chunks.len();
+            let mut slices: Vec<VolatileSlice<'_>> = Vec::new();
+            for (idx, chunk_runs) in chunks.into_iter().enumerate() {
+                let is_last = idx + 1 == num_chunks;
+                slices.clear();
+                slices.reserve(chunk_runs.len());
+                for run in &chunk_runs {
+                    // SAFETY: Every dirty run lies within mapped `WindowMem`.
+                    let slice = unsafe {
+                        std::slice::from_raw_parts(
+                            self.window.base.as_ptr().add(run.offset as usize),
+                            run.len as usize,
+                        )
+                    };
+                    slices.push(VolatileSlice::from(slice));
+                }
+                let resize = (is_last && *size_dirty).then_some(cur_size);
+                if let Err(errno) =
+                    self.client.block_commit(&chunk_runs, &slices, resize, false, false, !is_last)
+                {
+                    if errno != Errno::ENOSPC || self.client.daemon_lost() {
+                        self.failed.store(true, Ordering::Release);
+                    }
+                    return Err(Error::new(errno).context("committing SQLite block image"));
+                }
+            }
+        }
+
+        let slice = self.state_table.as_slice();
+        for &pfn in &ws.dirty_pages {
+            slice[pfn as usize].store(1, Ordering::Release);
+        }
+        ws.dirty_pages.clear();
+        ws.size_dirty = false;
+        self.has_dirty.store(false, Ordering::Release);
+        self.committed_size.store(cur_size, Ordering::Release);
+        Ok(())
+    }
+
+    pub(crate) fn close(&self) -> Result<(), Error> {
+        if self.read_only {
+            return Ok(());
+        }
+        self.sync()?;
+        // Wait for bucket upload matching `BlockDevice::close` -> `DaemonDevice::close`.
+        self.client.commit(None).map_err(Error::new).context("uploading SQLite cell on close")
+    }
+}
+
+impl Drop for DaemonBlock {
+    fn drop(&mut self) {
+        // Detach the custom stage before releasing `self.client` so no receiver-thread stage
+        // callback can run during teardown. Best-effort on already-closed daemon connections.
+        let _ = self.client.detach_custom_window();
+    }
+}
+
 /// The database on the cell at `cell_dir` that the daemon listening at `socket` serves, made with
-/// `capacity` bytes if it doesn't exist, its file mapped into a window of `window` bytes of this
-/// process's address space, which takes memory only as the daemon maps its pages there: where the
-/// host's pages fit the cell's blocks, unmapped elsewhere (see the module docs).
+/// `capacity` bytes if it doesn't exist, its file mapped into a writable DAX window of `window`
+/// bytes of this process's address space.
 pub fn open(
     socket: &Path,
     cell_dir: &Path,
@@ -43,8 +1101,6 @@ pub fn open(
     window: u64,
     options: Options,
 ) -> Result<Arc<Database>, Error> {
-    // A SQLite cell, if the daemon makes it (TASK-364): one the FUSE mounts of its
-    // cell leave be, as no filesystem's.
     let opened = cladefs::DaemonConnection::connect(socket)
         .and_then(|daemon| daemon.open_sqlite(cell_dir, capacity));
     let cell = opened.map_err(Error::new).with_context(|| {
@@ -53,32 +1109,17 @@ pub fn open(
     over(Arc::new(cell), window, options)
 }
 
-/// The database on `cell`, a SQLite cell already open on the daemon (as a caller that made it by
-/// ID, `libcladefs::Daemon::create_embedded`, has it), mapped as [`open`] maps it.
-///
-/// Refused on a host whose pages no window of the cell's blocks maps (`window_fits_host`): a
-/// database there would read every page from the daemon over the socket, a copy of each in
-/// SQLite's cache, rather than the daemon's cache's in place, which it once did, saying so only at
-/// the info level (board 16879).
-pub fn over(cell: Arc<CellClient>, window: u64, options: Options) -> Result<Arc<Database>, Error> {
+/// The database on `cell`, a SQLite cell already open on the daemon, mapped into a writable DAX
+/// window of `window` bytes backed by `cladefsd`'s daemon-managed block image.
+pub fn over(cell: Arc<CellClient>, window: u64, _options: Options) -> Result<Arc<Database>, Error> {
     let block = u64::from(cladefs::Storage::BLOCK_SIZE);
     cladefs::pages::window_fits_host(block, cladefs::pages::page_size())
         .map_err(Error::new)
         .context(
             "a SQLite cell's database reads the daemon's pages in a window, which none maps",
         )?;
-    // The window first, holding the cell alone: one whose making fails lets the cell go, then
-    // its memory (`Drop`). The device after it, which a block device drops before its window,
-    // opened or not (block_device's `Window`): so that a failed opening unmaps the window too,
-    // which the device's hold on the cell kept mapped for the process's life (board 8551).
-    let window = DaemonWindow::new(cell, window)?;
-    let read_only = window.cell().is_read_only();
-    let device = DeviceHolder::new(DaemonDevice::new(window.cell.clone().expect("a cell"))?);
-    assert_eq!(device.block_size() as u64, block, "a daemon cell's blocks");
-    match read_only {
-        true => Database::open_mapped_read_only(device, Box::new(window), options),
-        false => Database::open_mapped(device, Box::new(window), options),
-    }
+    let daemon_block = DaemonBlock::open(cell, window)?;
+    Ok(Database::from_daemon(daemon_block))
 }
 
 /// The database on the existing SQLite cell `cell` that the daemon listening at `socket` serves,
@@ -90,6 +1131,7 @@ fn open_cell(
     cell: CellId,
     read_only: bool,
     options: Options,
+    journals: Option<Arc<FastJournalTracker>>,
 ) -> Result<(Opened, Arc<Database>), Error> {
     let opened = cladefs::DaemonConnection::connect(socket).and_then(|daemon| match read_only {
         true => daemon.open_sqlite_cell_read_only(cell),
@@ -104,35 +1146,22 @@ fn open_cell(
     client.on_daemon_lost(move || told.store(true, Ordering::Release));
     let window = client.capacity().next_multiple_of(cladefs::pages::page_size());
     let database = over(Arc::new(client), window, options)?;
+    if let Some(tracker) = journals {
+        database.set_journal_tracker(tracker);
+    }
     Ok((Opened { database: Arc::downgrade(&database), lost }, database))
 }
 
 /// The databases on SQLite cells the daemon serves, as one VFS serves them ([`Databases`], board
 /// 16879), each by a name granted for it ([`Cells::grant`]): the cell, and the socket of the daemon
 /// its tenant's processes connect to, are the grant's, never the SQL's.
-///
-/// **Names are capabilities** (board 16904). A name is 128 random bits in base 32 (26 of
-/// `base32_id`'s digits, Crockford's, lower case, the repository's spelling of IDs), which the
-/// program that granted it opens by (`file:NAME?vfs=cladefs`); one not granted is refused. So SQL a
-/// connection runs reaches no cell but those whose names it is given: an `ATTACH` or `VACUUM INTO`
-/// naming another cell, by its ID or a name made up, opens nothing. Its journals are named after it
-/// (`NAME-journal`).
-///
-/// A cell is opened once in the process, however many connections open its database: the first
-/// opens it, the others find it; and opened again once it lost its daemon (a restart), whatever
-/// connections still hold it. The last to close it lets the cell go on this host, as a VM process
-/// does as it goes, waiting for no bucket: its commits durable on the host's disk, uploaded
-/// behind. Another host takes the cell only once `SyncCell` has returned, after that close: sooner,
-/// it reads the bucket without the commits not uploaded yet, which are lost.
 pub struct Cells {
     options: Options,
-    /// The cells granted, by name, and their names.
     grants: Mutex<Grants>,
-    /// A slot for each name something opens, has open or closes.
     cells: Mutex<HashMap<String, Arc<Slot>>>,
+    journals: Arc<FastJournalTracker>,
 }
 
-/// What [`Cells::grant`] / [`Cells::grant_read_only`] granted.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Grant {
     socket: PathBuf,
@@ -140,21 +1169,15 @@ struct Grant {
     read_only: bool,
 }
 
-/// The cells granted: each by its name, and each name by its cell, so that a cell granted again
-/// keeps its name.
 #[derive(Default)]
 struct Grants {
     by_name: HashMap<String, Grant>,
     names: HashMap<Grant, String>,
 }
 
-/// A cell's opening, which opening its database and closing it hold the slot through, one at a
-/// time: so that a database is never closed under one opening it, nor opened twice.
 #[derive(Default)]
 struct Slot(Mutex<Opened>);
 
-/// A cell's opening in the process: its database, while connections have it open, and whether
-/// its daemon went (`CellClient::on_daemon_lost`), closing the connection.
 #[derive(Default)]
 struct Opened {
     database: Weak<Database>,
@@ -162,17 +1185,12 @@ struct Opened {
 }
 
 impl Opened {
-    /// The database open, unless its daemon went, or was restarted: such a database fails what
-    /// its connections ask from then on.
     fn live(&self) -> Option<Arc<Database>> {
         let lost = self.lost.load(Ordering::Acquire);
         self.database.upgrade().filter(|_| !lost)
     }
 }
 
-/// A new name: 128 bits of the kernel's randomness, two IDs' worth, written as two padded IDs are
-/// (`base32_id::Padded`, 13 digits each): 26 digits of base 32, Crockford's, lower case, which no
-/// URI, file name or shell quotes, and which hold no `-`, which journals' names add.
 fn random_name() -> Result<String, Error> {
     let mut bytes = [0u8; 16];
     let mut filled = 0;
@@ -182,7 +1200,6 @@ fn random_name() -> Result<String, Error> {
         let got = unsafe { libc::getrandom(rest.as_mut_ptr().cast(), rest.len(), 0) };
         if got < 0 {
             let error = std::io::Error::last_os_error();
-            // Interrupted before any byte: asked again, as getrandom(2) says to.
             if error.kind() != std::io::ErrorKind::Interrupted {
                 return Err(Error::new(error).context("drawing a name's random bits"));
             }
@@ -198,22 +1215,22 @@ fn random_name() -> Result<String, Error> {
 impl Cells {
     /// The cells' databases, opened with `options`.
     pub fn new(options: Options) -> Self {
-        Self { options, grants: Mutex::default(), cells: Mutex::default() }
+        Self {
+            options,
+            grants: Mutex::default(),
+            cells: Mutex::default(),
+            journals: Arc::default(),
+        }
     }
 
     /// The name the database on SQLite cell `cell`, which the daemon listening at `socket` serves,
-    /// opens by from now on (`file:NAME?vfs=cladefs`): a new one, or the one it was granted, if it
-    /// was. The name is what lets SQL open the cell: give it to no SQL but the connections that are
-    /// to reach the cell.
+    /// opens by from now on (`file:NAME?vfs=cladefs`).
     pub fn grant(&self, socket: &Path, cell: CellId) -> Result<String, Error> {
         self.grant_with(socket, cell, false)
     }
 
     /// Grants SQLite cell `cell` on the daemon at `socket` for strictly read-only opens at its
     /// latest uploaded bucket state, requiring no placement or fencing token (board 16957).
-    ///
-    /// Returns a distinct capability name from [`Cells::grant`]; granting the same `(socket, cell)`
-    /// read-only again returns the same read-only name.
     pub fn grant_read_only(&self, socket: &Path, cell: CellId) -> Result<String, Error> {
         self.grant_with(socket, cell, true)
     }
@@ -239,14 +1256,10 @@ impl Cells {
         true
     }
 
-    /// `name`'s slot, made if it has none.
     fn slot(&self, name: &str) -> Arc<Slot> {
         self.cells.lock().unwrap().entry(name.to_owned()).or_default().clone()
     }
 
-    /// Forgets `name`'s slot, `slot`, if nothing else holds it and its database is gone: both who
-    /// open a cell and who close it take its slot from the map, under its lock, so that none does
-    /// meanwhile.
     fn forget(&self, name: &str, slot: Arc<Slot>) {
         let mut cells = self.cells.lock().unwrap();
         if Arc::strong_count(&slot) == 2 && slot.0.lock().unwrap().database.strong_count() == 0 {
@@ -254,19 +1267,15 @@ impl Cells {
         }
     }
 
-    /// The database granted as `name`, under `slot`, opened once more: opening its cell if nothing
-    /// has it open, or what has it lost its daemon. The connections holding a database that lost
-    /// its daemon fail at their next lock, before any journal of theirs is opened, so that none
-    /// reaches the journals of the new opening, which go by the same names.
     fn open_in(&self, slot: &Slot, name: &str) -> Result<Arc<Database>, Error> {
         let mut opened = slot.0.lock().unwrap();
         let database = match opened.live() {
             Some(database) => database,
             None => {
-                // Revoked since `open` looked: as if it had been before.
                 let granted = self.grants.lock().unwrap().by_name.get(name).cloned();
                 let Grant { socket, cell, read_only } = granted.ok_or(NotGranted)?;
-                let (opening, database) = open_cell(&socket, cell, read_only, self.options)?;
+                let (opening, database) =
+                    open_cell(&socket, cell, read_only, self.options, Some(self.journals.clone()))?;
                 *opened = opening;
                 database
             }
@@ -283,16 +1292,12 @@ impl Cells {
 )]
 pub struct NotGranted;
 
-/// The name a database's file, or one of its journals, is: a granted name, then, a journal's, a `-`
-/// and what SQLite adds (`-journal`), as base 32's digits have no `-`.
 fn name_of(file: &str) -> &str {
     file.split_once('-').map_or(file, |(name, _)| name)
 }
 
 impl Databases for Cells {
     fn open(&self, name: &str) -> Result<Arc<Database>, Error> {
-        // A name granted, and its name alone: a journal's refused as a main database's, and a name
-        // revoked, though connections have its database open still.
         if name_of(name) != name || !self.grants.lock().unwrap().by_name.contains_key(name) {
             return Err(NotGranted.into());
         }
@@ -308,12 +1313,8 @@ impl Databases for Cells {
         {
             let mut opened = slot.0.lock().unwrap();
             database.close_database();
-            // The slot's opening, or one that lost its daemon, which a new opening replaced.
             let current = opened.database.ptr_eq(&Arc::downgrade(&database));
             if database.opens() == 0 && current {
-                // The last: its window and cell go with it, under the slot, the connection shut
-                // down, which the daemon sees hung up at once: the next to open the cell waits for
-                // it to let the cell go, rather than being refused (`EBUSY`).
                 *opened = Opened::default();
                 drop(database);
             }
@@ -326,12 +1327,15 @@ impl Databases for Cells {
         let slot = self.cells.lock().unwrap().get(name_of(file))?.clone();
         slot.0.lock().unwrap().database.upgrade()
     }
+
+    fn fast_journal_absent(&self, file: &str) -> bool {
+        name_of(file) != file && self.journals.none_active()
+    }
 }
 
 /// cladefs: a database on a new SQLite cell of `tenant`'s, of `capacity` bytes, on a disk of this
 /// process's own daemon, open in its process with no VM-process wire (`cladefsd::embedded`, board
-/// 13909): no socket, window or thread of its own, its reads the open cell's. The cell's ID, and
-/// the database, which holds the cell open until it is closed and dropped.
+/// 13909).
 pub fn create_embedded(
     daemon: &Arc<cladefs::cladefsd::Daemon>,
     tenant: u64,
@@ -357,7 +1361,6 @@ pub fn open_embedded(
     over_embedded(opened, options)
 }
 
-/// The database on `cell`'s device, which holds the cell from then on.
 fn over_embedded(
     cell: Arc<cladefs::cladefsd::embedded::EmbeddedCell>,
     options: Options,
@@ -365,111 +1368,4 @@ fn over_embedded(
     let device = cell.device()?;
     drop(cell);
     Database::open(DeviceHolder::new(device), options)
-}
-
-/// A cell's DAX window in this process's memory. See the module docs.
-pub struct DaemonWindow {
-    /// The cell, which goes before the memory does.
-    cell: Option<Arc<CellClient>>,
-    memory: NonNull<u8>,
-    size: u64,
-}
-
-// SAFETY: the memory is the daemon's to change, through the cell, whose requests may come from
-// any thread; this process only reads it.
-unsafe impl Send for DaemonWindow {}
-// SAFETY: as Send's: shared, this process only reads the memory, which the daemon changes.
-unsafe impl Sync for DaemonWindow {}
-
-impl DaemonWindow {
-    /// `cell`'s window, in `size` bytes of new address space.
-    pub fn new(cell: Arc<CellClient>, size: u64) -> Result<Self, Error> {
-        // SAFETY: new anonymous memory, which the window takes over.
-        let memory = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                size as usize,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
-                -1,
-                0,
-            )
-        };
-        ensure!(
-            memory != libc::MAP_FAILED,
-            "mapping {size} bytes for the window: {}",
-            std::io::Error::last_os_error()
-        );
-        let memory = NonNull::new(memory.cast::<u8>()).expect("a mapping");
-        let window = Self { cell: Some(cell), memory, size };
-        // A writer's window copies on write, of one private page at least; a read-only open takes
-        // a non-copying read-only window (private_max = 0, board 16957). In-process SQLite windows
-        // opt out of parking unresolved daemon-loss faults so loss fails promptly even when an
-        // embedder registers an `on_lost` notification callback (board 2610, review 483 #3047).
-        let private_max = if window.cell().is_read_only() { 0 } else { 1 };
-        // SAFETY: the memory is this window's alone, and outlives the cell (`Drop`).
-        unsafe {
-            window.cell().create_in_process_dax_window_in_host_memory(
-                memory,
-                size,
-                None,
-                private_max,
-            )
-        }
-        .map_err(Error::new)
-        .context("creating the window")?;
-        Ok(window)
-    }
-
-    fn cell(&self) -> &CellClient {
-        self.cell.as_ref().expect("a cell until dropped")
-    }
-}
-
-impl Window for DaemonWindow {
-    fn memory(&self) -> (NonNull<u8>, u64) {
-        (self.memory, self.size)
-    }
-
-    fn map(&self, _device: &dyn Device, runs: &[Run]) -> Result<(), Error> {
-        let mappings: Vec<_> = (runs.iter())
-            .map(|run| WindowMapping {
-                window_offset: run.at,
-                len: run.len,
-                contents: match run.contents {
-                    Contents::Extent { extent, offset } => {
-                        MappingContents::Extent { extent, offset }
-                    }
-                    Contents::Zeros => MappingContents::Zeros,
-                },
-            })
-            .collect();
-        self.cell().map_many(&mappings).map_err(Error::new).context("mapping the window")
-    }
-
-    fn unmap(&self, at: u64, len: u64) -> Result<(), Error> {
-        self.cell().unmap(at, len).map_err(Error::new).context("unmapping the window")
-    }
-
-    fn is_lost(&self) -> bool {
-        self.cell().daemon_lost()
-    }
-}
-
-impl Drop for DaemonWindow {
-    fn drop(&mut self) {
-        // The memory goes once the cell, whose fault thread serves it, has: unless something
-        // holds the cell still, when the memory stays, as the cell may yet map it. Nothing does
-        // where its holders go before it, as `open`'s do, and a block device's.
-        match Arc::try_unwrap(self.cell.take().expect("a cell")) {
-            Ok(cell) => drop(cell),
-            // Held still: a bug of its holders'; its memory stays mapped for the cell.
-            Err(_) => {
-                log::error!("sqlite_cladefs: a window's cell outlives it: its memory stays mapped");
-                return;
-            }
-        }
-        // SAFETY: the window's memory, which nothing uses with the cell gone.
-        unsafe { libc::munmap(self.memory.as_ptr().cast(), self.size as usize) };
-    }
 }

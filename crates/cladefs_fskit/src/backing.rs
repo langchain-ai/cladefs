@@ -10,17 +10,17 @@
 
 use anyhow::{Context, Result, bail, ensure};
 use block_device::BlockDevice;
-use cladefs_core::{CellId, Host};
+use cladefs_core::{CellId, Host, VolatileSlice};
 use cladefs_fs::Storage;
-use cladefs_wire::{DaemonConnection, DaemonDevice};
-use extent_device::DeviceHolder;
+use cladefs_wire::{BlockRun, CellClient, DaemonConnection};
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
 use std::io::{self, IoSlice, IoSliceMut};
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd};
 use std::os::unix::fs::FileExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use unkernel_host::DAX_PAGE_SIZE;
 
 /// Maximum blocks per `BlockDevice` extent (512 * 4 KiB = 2 MiB).
@@ -648,12 +648,209 @@ impl BlockBacking for CallbackBacking {
     }
 }
 
-/// `cladefs` `Kind::Disk` cell backing (either standalone cell directory or `cladefsd` VM socket).
-pub struct CladefsCellBacking {
-    blocks: Arc<BlockDevice>,
+/// Maximum single `BLOCK_FAULT_READ` / `BLOCK_COMMIT` chunk size (4 MiB).
+const MAX_DAEMON_CHUNK_BYTES: usize = 4 << 20;
+
+/// Maximum dirty runs per `BLOCK_COMMIT` chunk (`cladefs_wire::wire::MAX_BLOCK_COMMIT_RUNS`).
+const MAX_DAEMON_COMMIT_RUNS: usize = 16_384;
+
+/// Daemon-managed block-image backing over a `cladefsd` VM socket (`BLOCK_ATTACH`,
+/// `BLOCK_FAULT_READ`, `BLOCK_COMMIT`, `BLOCK_DISCARD`), avoiding client-side `BlockDevice` CoW
+/// trees and per-extent socket round trips.
+struct DaemonBlockBacking {
+    client: Arc<CellClient>,
+    block_size: u64,
     size: u64,
     read_only: bool,
-    // Kept alive so the underlying `Host` / runtime / `Storage` outlives `blocks`.
+    /// Uncommitted dirty blocks keyed by block-aligned offset, flushed on `flush()` or when
+    /// buffered bytes reach `MAX_DAEMON_CHUNK_BYTES`.
+    dirty: Mutex<BTreeMap<u64, Vec<u8>>>,
+}
+
+impl DaemonBlockBacking {
+    fn attach(client: Arc<CellClient>, read_only: bool) -> Result<(Self, u64)> {
+        let attached = client
+            .block_attach()
+            .map_err(anyhow::Error::new)
+            .context("attaching daemon block image")?;
+        let block_size = u64::from(attached.block_size);
+        ensure!(block_size > 0 && block_size.is_power_of_two(), "invalid block size {block_size}");
+        ensure!(attached.size >= DAX_PAGE_SIZE, "cell has disk size {} < 4 KiB", attached.size);
+        let size = attached.size;
+        Ok((Self { client, block_size, size, read_only, dirty: Mutex::default() }, size))
+    }
+
+    fn read_from_daemon(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        let mut pos = 0usize;
+        while pos < buf.len() {
+            let chunk = (buf.len() - pos).min(MAX_DAEMON_CHUNK_BYTES);
+            let n = self
+                .client
+                .block_read(offset + pos as u64, &mut buf[pos..pos + chunk])
+                .map_err(|errno| io::Error::from_raw_os_error(errno.raw()))?;
+            if n < chunk {
+                buf[pos + n..pos + chunk].fill(0);
+            }
+            pos += chunk;
+        }
+        Ok(())
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        let dirty = self.dirty.lock().unwrap_or_else(|e| e.into_inner());
+        let bs = self.block_size;
+        let first_blk = (offset / bs) * bs;
+        let end = offset + buf.len() as u64;
+        let has_overlap = dirty.range(first_blk..end).next().is_some();
+        if !has_overlap {
+            drop(dirty);
+            return self.read_from_daemon(offset, buf);
+        }
+        self.read_from_daemon(offset, buf)?;
+        for (&blk_off, blk) in dirty.range(first_blk..end) {
+            let blk_end = blk_off + bs;
+            let ov_start = offset.max(blk_off);
+            let ov_end = end.min(blk_end);
+            if ov_end > ov_start {
+                let src_start = (ov_start - blk_off) as usize;
+                let dst_start = (ov_start - offset) as usize;
+                let len = (ov_end - ov_start) as usize;
+                buf[dst_start..dst_start + len].copy_from_slice(&blk[src_start..src_start + len]);
+            }
+        }
+        Ok(())
+    }
+
+    fn flush_locked(&self, dirty: &mut BTreeMap<u64, Vec<u8>>, barrier: bool) -> io::Result<()> {
+        if dirty.is_empty() {
+            if barrier {
+                self.client
+                    .block_commit(&[], &[], None, false, false, false)
+                    .map_err(|errno| io::Error::from_raw_os_error(errno.raw()))?;
+            }
+            return Ok(());
+        }
+        let bs = self.block_size;
+        let mut runs: Vec<BlockRun> = Vec::new();
+        let mut payload: Vec<u8> = Vec::new();
+        for (&blk_off, blk) in dirty.iter() {
+            let take = bs.min(self.size.saturating_sub(blk_off)) as usize;
+            if take == 0 {
+                continue;
+            }
+            let can_coalesce = runs.last().is_some_and(|last| last.offset + last.len == blk_off);
+            let would_overflow_bytes = payload.len() + take > MAX_DAEMON_CHUNK_BYTES;
+            let would_overflow_runs = !can_coalesce && runs.len() >= MAX_DAEMON_COMMIT_RUNS;
+            if !runs.is_empty() && (would_overflow_bytes || would_overflow_runs) {
+                let slice = VolatileSlice::from(payload.as_slice());
+                self.client
+                    .block_commit(&runs, &[slice], None, false, false, true)
+                    .map_err(|errno| io::Error::from_raw_os_error(errno.raw()))?;
+                runs.clear();
+                payload.clear();
+            }
+            match runs.last_mut() {
+                Some(last) if last.offset + last.len == blk_off => last.len += take as u64,
+                _ => runs.push(BlockRun { offset: blk_off, len: take as u64 }),
+            }
+            payload.extend_from_slice(&blk[..take]);
+        }
+        let slice = VolatileSlice::from(payload.as_slice());
+        let slices = if payload.is_empty() { &[][..] } else { &[slice][..] };
+        self.client
+            .block_commit(&runs, slices, None, false, false, false)
+            .map_err(|errno| io::Error::from_raw_os_error(errno.raw()))?;
+        dirty.clear();
+        Ok(())
+    }
+
+    fn write_at(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let bs = self.block_size;
+        let mut dirty = self.dirty.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pos = 0usize;
+        while pos < data.len() {
+            let cur = offset + pos as u64;
+            let blk_off = (cur / bs) * bs;
+            let in_blk = (cur - blk_off) as usize;
+            let take = ((bs as usize) - in_blk).min(data.len() - pos);
+            if let Some(blk) = dirty.get_mut(&blk_off) {
+                blk[in_blk..in_blk + take].copy_from_slice(&data[pos..pos + take]);
+            } else {
+                let mut blk = vec![0u8; bs as usize];
+                if take < bs as usize {
+                    let read_len = bs.min(self.size.saturating_sub(blk_off)) as usize;
+                    if read_len > 0 {
+                        self.read_from_daemon(blk_off, &mut blk[..read_len])?;
+                    }
+                }
+                blk[in_blk..in_blk + take].copy_from_slice(&data[pos..pos + take]);
+                dirty.insert(blk_off, blk);
+            }
+            pos += take;
+            if dirty.len().saturating_mul(bs as usize) >= MAX_DAEMON_CHUNK_BYTES {
+                self.flush_locked(&mut dirty, false)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn flush(&self) -> io::Result<()> {
+        let mut dirty = self.dirty.lock().unwrap_or_else(|e| e.into_inner());
+        self.flush_locked(&mut dirty, true)
+    }
+
+    fn discard(&self, offset: u64, len: u64) -> io::Result<()> {
+        if self.read_only {
+            return Err(io::Error::from_raw_os_error(cladefs_core::Errno::EROFS.raw()));
+        }
+        if len == 0 || offset >= self.size {
+            return Ok(());
+        }
+        let bs = self.block_size;
+        let end = offset.saturating_add(len).min(self.size);
+        // Round inward to whole `bs`-aligned blocks (`BLOCK_DISCARD` requires whole-block alignment
+        // and non-zero length).
+        let aligned_start = offset.div_ceil(bs).saturating_mul(bs);
+        let aligned_end = (end / bs).saturating_mul(bs);
+        if aligned_end <= aligned_start {
+            return Ok(());
+        }
+        let mut dirty = self.dirty.lock().unwrap_or_else(|e| e.into_inner());
+        let keys: Vec<u64> = dirty.range(aligned_start..aligned_end).map(|(&k, _)| k).collect();
+        for blk_off in keys {
+            dirty.remove(&blk_off);
+        }
+        self.client
+            .block_discard(aligned_start, aligned_end - aligned_start)
+            .map_err(|errno| io::Error::from_raw_os_error(errno.raw()))
+    }
+}
+
+impl Drop for DaemonBlockBacking {
+    fn drop(&mut self) {
+        if !self.read_only {
+            // Best-effort flush on unmount/drop; errors cannot propagate from Drop.
+            let _ = self.flush();
+            // Best-effort bucket upload on unmount/drop; errors cannot propagate from Drop.
+            let _ = self.client.commit(None);
+        }
+    }
+}
+
+enum CellBackend {
+    Local(Arc<BlockDevice>),
+    Daemon(DaemonBlockBacking),
+}
+
+/// `cladefs` `Kind::Disk` cell backing (either standalone cell directory or `cladefsd` VM socket).
+pub struct CladefsCellBacking {
+    backend: CellBackend,
+    size: u64,
+    read_only: bool,
+    // Kept alive so the underlying `Host` / runtime / `Storage` outlives `backend`.
     _owner: Option<Box<dyn std::any::Any + Send + Sync>>,
 }
 
@@ -668,7 +865,7 @@ impl CladefsCellBacking {
         let size =
             blocks.size().map_err(|e| anyhow::anyhow!("querying BlockDevice size: {e:#}"))?;
         ensure!(size >= DAX_PAGE_SIZE, "cell has disk size {size} < 4 KiB");
-        Ok(Self { blocks, size, read_only, _owner: owner })
+        Ok(Self { backend: CellBackend::Local(blocks), size, read_only, _owner: owner })
     }
 
     /// Opens a standalone `cladefs` cell directory (backing bucket may be local, S3, or GCS).
@@ -696,10 +893,15 @@ impl CladefsCellBacking {
         let size =
             blocks.size().map_err(|e| anyhow::anyhow!("querying BlockDevice size: {e:#}"))?;
         ensure!(size >= DAX_PAGE_SIZE, "cell {} has disk size {size} < 4 KiB", dir.display());
-        Ok(Self { blocks, size, read_only, _owner: Some(Box::new((host, rt))) })
+        Ok(Self {
+            backend: CellBackend::Local(blocks),
+            size,
+            read_only,
+            _owner: Some(Box::new((host, rt))),
+        })
     }
 
-    /// Connects to a `cladefsd` VM Unix socket and opens `cell` as a `BlockDevice`.
+    /// Connects to a `cladefsd` VM Unix socket and attaches `cell`'s daemon-managed block image.
     pub fn open_socket(socket: &Path, cell: CellId, read_only: bool) -> Result<Self> {
         let conn = DaemonConnection::connect(socket)
             .with_context(|| format!("connecting to cladefsd socket {}", socket.display()))?;
@@ -707,20 +909,9 @@ impl CladefsCellBacking {
             if read_only { conn.open_disk_read_only(cell) } else { conn.open_cell(cell) }
                 .with_context(|| format!("opening cell {cell} on cladefsd"))?,
         );
-        let device =
-            DaemonDevice::new(Arc::clone(&client)).context("creating DaemonDevice over socket")?;
-        let opts = block_device::Options { max_extent_blocks: MAX_EXTENT_BLOCKS };
-        let blocks = if read_only {
-            BlockDevice::open_read_only(DeviceHolder::new(device), opts)
-        } else {
-            BlockDevice::open(DeviceHolder::new(device), opts)
-        }
-        .map_err(|e| anyhow::anyhow!("opening BlockDevice for cell {cell}: {e:#}"))?;
-        let size = blocks
-            .size()
-            .map_err(|e| anyhow::anyhow!("querying BlockDevice size for {cell}: {e:#}"))?;
-        ensure!(size >= DAX_PAGE_SIZE, "cell {cell} has disk size {size} < 4 KiB");
-        Ok(Self { blocks, size, read_only, _owner: Some(Box::new(client)) })
+        let (daemon, size) = DaemonBlockBacking::attach(client, read_only)
+            .with_context(|| format!("attaching daemon block image for cell {cell}"))?;
+        Ok(Self { backend: CellBackend::Daemon(daemon), size, read_only, _owner: None })
     }
 
     /// Opens an existing persistent `Kind::Disk` cell (`cladefs://cell/<tenant>/<cell>`) through
@@ -908,7 +1099,12 @@ impl CladefsCellBacking {
             anyhow::anyhow!("querying BlockDevice size for {cell}@{version}: {e:#}")
         })?;
         ensure!(size >= DAX_PAGE_SIZE, "cell {cell}@{version} has disk size {size} < 4 KiB");
-        Ok(Self { blocks, size, read_only: true, _owner: Some(Box::new((host, rt, tmp))) })
+        Ok(Self {
+            backend: CellBackend::Local(blocks),
+            size,
+            read_only: true,
+            _owner: Some(Box::new((host, rt, tmp))),
+        })
     }
 
     /// Forks `cell@version` as a local ephemeral cell on the machine's persistent `cladefsd` /
@@ -983,21 +1179,15 @@ impl CladefsCellBacking {
             conn.open_cell(forked)
                 .with_context(|| format!("opening ephemeral fork {forked} on cladefsd"))?,
         );
-        let device =
-            DaemonDevice::new(client).context("creating DaemonDevice over cladefsd socket")?;
-        let opts = block_device::Options { max_extent_blocks: MAX_EXTENT_BLOCKS };
-        let blocks = if read_only {
-            BlockDevice::open_read_only(DeviceHolder::new(device), opts)
-        } else {
-            BlockDevice::open(DeviceHolder::new(device), opts)
-        }
-        .map_err(|e| anyhow::anyhow!("opening BlockDevice for {forked}: {e:#}"))?;
-        let size = blocks
-            .size()
-            .map_err(|e| anyhow::anyhow!("querying BlockDevice size for {forked}: {e:#}"))?;
-        ensure!(size >= DAX_PAGE_SIZE, "cell {forked} has disk size {size} < 4 KiB");
+        let (daemon, size) = DaemonBlockBacking::attach(client, read_only)
+            .with_context(|| format!("attaching daemon block image for {forked}"))?;
 
-        Ok(Self { blocks, size, read_only, _owner: Some(Box::new(drop_guard)) })
+        Ok(Self {
+            backend: CellBackend::Daemon(daemon),
+            size,
+            read_only,
+            _owner: Some(Box::new(drop_guard)),
+        })
     }
 }
 
@@ -1255,9 +1445,14 @@ impl BlockBacking for CladefsCellBacking {
             return Ok(());
         }
         let readable = ((self.size - offset) as usize).min(buf.len());
-        self.blocks
-            .read(offset, &mut buf[..readable])
-            .map_err(|e| io::Error::other(format!("BlockDevice::read({offset:#x}): {e:#}")))?;
+        match &self.backend {
+            CellBackend::Local(blocks) => {
+                blocks.read(offset, &mut buf[..readable]).map_err(|e| {
+                    io::Error::other(format!("BlockDevice::read({offset:#x}): {e:#}"))
+                })?;
+            }
+            CellBackend::Daemon(daemon) => daemon.read_at(offset, &mut buf[..readable])?,
+        }
         if readable < buf.len() {
             buf[readable..].fill(0);
         }
@@ -1268,25 +1463,36 @@ impl BlockBacking for CladefsCellBacking {
         if self.read_only {
             return Err(io::Error::from_raw_os_error(libc::EROFS));
         }
-        self.blocks
-            .write(offset, data)
-            .map_err(|e| io::Error::other(format!("BlockDevice::write({offset:#x}): {e:#}")))
+        match &self.backend {
+            CellBackend::Local(blocks) => blocks
+                .write(offset, data)
+                .map_err(|e| io::Error::other(format!("BlockDevice::write({offset:#x}): {e:#}"))),
+            CellBackend::Daemon(daemon) => daemon.write_at(offset, data),
+        }
     }
 
     fn flush(&self) -> io::Result<()> {
         if self.read_only {
             return Ok(());
         }
-        self.blocks.flush().map_err(|e| io::Error::other(format!("BlockDevice::flush: {e:#}")))
+        match &self.backend {
+            CellBackend::Local(blocks) => {
+                blocks.flush().map_err(|e| io::Error::other(format!("BlockDevice::flush: {e:#}")))
+            }
+            CellBackend::Daemon(daemon) => daemon.flush(),
+        }
     }
 
     fn discard(&self, offset: u64, len: u64) -> io::Result<()> {
         if self.read_only {
             return Ok(());
         }
-        self.blocks
-            .discard(offset, len)
-            .map_err(|e| io::Error::other(format!("BlockDevice::discard: {e:#}")))
+        match &self.backend {
+            CellBackend::Local(blocks) => blocks
+                .discard(offset, len)
+                .map_err(|e| io::Error::other(format!("BlockDevice::discard: {e:#}"))),
+            CellBackend::Daemon(daemon) => daemon.discard(offset, len),
+        }
     }
 }
 

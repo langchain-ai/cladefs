@@ -147,7 +147,7 @@ fn count(name: &str, default: u64) -> u64 {
 #[host]
 mod host {
     use super::*;
-    use crate::common::{cladefs_guest_should_run, setup_rootfs};
+    use crate::common::{ManagedDaemon, cladefs_guest_should_run, setup_rootfs};
     use crate::loop_device::LoopIo;
     use crate::vm::{DiskCache, Firecracker, Vm};
     use crate::{ShouldRun, Test, TestOutcome, TestSetup};
@@ -212,34 +212,6 @@ mod host {
     /// cladefs: whether the forks' VMs run on a cold host, CLADEFS_PGBENCH_COLD set (TASK-225).
     fn cold() -> bool {
         std::env::var_os("CLADEFS_PGBENCH_COLD").is_some_and(|cold| !cold.is_empty())
-    }
-
-    /// Stops and reaps a spawned daemon and unregisters its PID from runner cleanup so PID reuse
-    /// cannot signal an unrelated process.
-    struct ManagedDaemon<'a> {
-        test_setup: &'a TestSetup,
-        child: Option<std::process::Child>,
-    }
-
-    impl<'a> ManagedDaemon<'a> {
-        fn new(test_setup: &'a TestSetup, child: std::process::Child) -> Self {
-            Self { test_setup, child: Some(child) }
-        }
-
-        fn id(&self) -> u32 {
-            self.child.as_ref().expect("daemon still live").id()
-        }
-
-        fn stop_and_wait(&mut self, context: &str) -> anyhow::Result<()> {
-            let Some(mut child) = self.child.take() else { return Ok(()) };
-            let pid = child.id();
-            // SAFETY: a signal to the daemon this case started, which it waits for.
-            unsafe { nix::libc::kill(pid as nix::libc::pid_t, nix::libc::SIGTERM) };
-            let status = child.wait()?;
-            self.test_setup.unregister_cleanup_pid(pid)?;
-            anyhow::ensure!(status.success(), "{context}: {status}");
-            Ok(())
-        }
     }
 
     /// The environment's `name`, a count, or `default` if it is unset or empty.

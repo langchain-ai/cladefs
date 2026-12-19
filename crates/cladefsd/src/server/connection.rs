@@ -198,6 +198,7 @@ pub(super) async fn run_connection(
         frozen: AtomicBool::new(false),
         read_only: AtomicBool::new(false),
         transfer: OnceLock::new(),
+        block_image: Mutex::new(None),
         #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
         guest_stream: Mutex::default(),
         #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
@@ -407,6 +408,9 @@ pub(super) async fn run_connection(
     if connection.is_disk() {
         connection.detach_disk().await;
     }
+    // Drain and detach any daemon-managed `BlockImage` (`BLOCK_ATTACH`) before closing the cell so
+    // every acknowledged async commit lands and no `OpenCell` reference lingers in `BlockDevice`.
+    connection.close_block_image().await;
     // What it committed is durable before another connection may open its cell.
     let behind = connection.behind.with(Mutex::lock).take();
     if let Some((stop, behind)) = behind {
@@ -596,6 +600,12 @@ pub(super) fn receive(
                     }
                 }
                 Ok(Some((message, charge))) => {
+                    if message.header.kind == BLOCK_COMMIT
+                        && connection.try_serve_block_commit_fast(&message)
+                    {
+                        drop(charge);
+                        continue;
+                    }
                     let Some(work) = connection.admit(Work::Message(message, charge)) else {
                         continue;
                     };

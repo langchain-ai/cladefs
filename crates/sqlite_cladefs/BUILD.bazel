@@ -139,6 +139,7 @@ _EXAMPLE_DEPS = [
     "//crates/extent_keys",
     "//crates/host_fs",
     "//crates/local_cell",
+    "//crates/sqlite_workloads",
 ] + all_crate_deps(normal = True, normal_dev = True)
 
 [

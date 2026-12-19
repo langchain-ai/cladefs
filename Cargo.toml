@@ -103,6 +103,7 @@ extent_frame = { path = "crates/extent_frame" }
 extent_keys = { path = "crates/extent_keys" }
 bucket_cell = { path = "crates/bucket_cell" }
 base32_id = { path = "crates/base32_id" }
+sqlite_workloads = { path = "crates/sqlite_workloads" }
 confine = { path = "crates/confine" }
 formats = { path = "crates/formats" }
 formats_macros = { path = "crates/formats_macros" }

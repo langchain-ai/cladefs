@@ -195,7 +195,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// The kinds of request metrics are kept of, and their names.
-const KINDS: [(u32, &str); 16] = [
+const KINDS: [(u32, &str); 20] = [
     (OPEN, "open"),
     (READ, "read"),
     (WRITE, "write"),
@@ -213,6 +213,10 @@ const KINDS: [(u32, &str); 16] = [
     (TRANSFER, "transfer"),
     // cladefs: TASK-111.4.
     (STATS, "stats"),
+    (BLOCK_ATTACH, "block_attach"),
+    (BLOCK_FAULT, "block_fault"),
+    (BLOCK_COMMIT, "block_commit"),
+    (BLOCK_DISCARD, "block_discard"),
 ];
 
 /// The upper bounds of the requests' duration histograms' buckets, in seconds: from what the

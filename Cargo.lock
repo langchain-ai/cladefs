@@ -4851,6 +4851,7 @@ dependencies = [
  "object_store",
  "rand 0.10.3",
  "rusqlite",
+ "sqlite_workloads",
  "tempfile",
  "thiserror",
 ]
@@ -4865,6 +4866,13 @@ dependencies = [
  "rusqlite",
  "sqlite_cladefs",
  "tempfile",
+]
+
+[[package]]
+name = "sqlite_workloads"
+version = "0.1.0"
+dependencies = [
+ "rusqlite",
 ]
 
 [[package]]

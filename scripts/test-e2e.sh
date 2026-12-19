@@ -237,6 +237,9 @@ if [[ -n $prebuilt ]]; then
     if [[ -n ${CLADEFS_FIRECRACKER_JAIL:-} ]]; then
         export CLADEFS_FIRECRACKER_JAILER="$prebuilt/jailer"
     fi
+    if [[ -z ${SQLITE_CLADEFS_EXT:-} && -f "$prebuilt/libsqlite_cladefs_ext.so" ]]; then
+        export SQLITE_CLADEFS_EXT="$prebuilt/libsqlite_cladefs_ext.so"
+    fi
 fi
 if [[ -z $prebuilt && -n ${CLADEFS_FAILPOINTS:-}${CLADEFS_FAULT_SEED:-}${CLADEFSD_FAILPOINTS:-} ]]; then
     cladefsd_features=(--features failpoints) cladefsd_profile=sim
@@ -278,6 +281,13 @@ export CLADEFSCTL_BIN="$root_target/$MUSL_TARGET/$cladefsd_profile/cladefsctl"
     -p bucket_cell --bin cladefs-gc)
 export CLADEFS_GC_BIN="$root_target/$MUSL_TARGET/release/cladefs-gc"
 musl_verify_static "$cladefsd_bin" "$CLADEFSCTL_BIN" "$CLADEFS_GC_BIN"
+# cladefs: SQLite's loadable extension, libsqlite_cladefs_ext.so, built for this host as a program
+# here loads it, for sqlite-xfs-dax-disk, which measures SQLite through it (SQLITE_CLADEFS_EXT):
+# only for a run selecting that case, as no other loads it, unless SQLITE_CLADEFS_EXT names one.
+if [[ -z ${SQLITE_CLADEFS_EXT:-} ]] && printf '%s\n' ${tests[@]+"${tests[@]}"} | grep -qx sqlite-xfs-dax-disk; then
+    (cd "$root" && cargo build --locked --release -p sqlite_cladefs_ext)
+    export SQLITE_CLADEFS_EXT="$root_target/release/libsqlite_cladefs_ext.so"
+fi
 # As cladefs builds it, with its cladefs feature (scripts/firecracker-cargo.sh), in the copy of
 # vendor/firecracker that builds in, whose .cargo/config.toml sets its target directory, unless
 # CARGO_TARGET_DIR does, and build environment. CLADEFS_FIRECRACKER_SECCOMP builds Firecracker as production does, for musl, which compiles in its

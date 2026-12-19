@@ -28,6 +28,8 @@ host_fs.workspace = true
 local_cell.workspace = true
 object_store.workspace = true
 rand.workspace = true
+# The workloads sqlite-bench measures, which the guest tests measure in a VM too.
+sqlite_workloads.workspace = true
 # Its tests' cells encrypted under the tests' KMS, their environment naming none (TASK-411.28).
 cladefs = { path = "../cladefs", features = ["testing", "tests-kms"] }
 tempfile.workspace = true

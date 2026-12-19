@@ -84,6 +84,7 @@ _MEMBER_CARGO_MANIFESTS = [
     "//crates/spec_models:Cargo.toml",
     "//crates/sqlite_cladefs:Cargo.toml",
     "//crates/sqlite_cladefs_ext:Cargo.toml",
+    "//crates/sqlite_workloads:Cargo.toml",
     "//crates/unkernel_host:Cargo.toml",
     "//crates/virtio_extent:Cargo.toml",
 ]

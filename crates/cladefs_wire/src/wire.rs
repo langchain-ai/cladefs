@@ -364,6 +364,50 @@ pub struct LiveSinceBody {
     pub reserved: u32,
 }
 
+/// Inline body of a reply to [`BLOCK_ATTACH`].
+#[repr(C)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout,
+)]
+pub struct BlockAttachedBody {
+    pub size: u64,
+    pub block_size: u32,
+    pub reserved: u32,
+}
+
+/// Inline body of [`BLOCK_COMMIT`].
+#[repr(C)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout,
+)]
+pub struct BlockCommitBody {
+    pub size: u64,
+    pub runs: u32,
+    pub reserved: u32,
+    pub transfer_at: u64,
+    pub data_len: u64,
+}
+
+/// Wire layout of one dirty byte run in a [`BLOCK_COMMIT`] payload (little-endian, unaligned).
+#[repr(C)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    FromBytes,
+    IntoBytes,
+    Immutable,
+    KnownLayout,
+    Unaligned,
+)]
+pub struct BlockRunWire {
+    pub offset: zerocopy::byteorder::little_endian::U64,
+    pub len: zerocopy::byteorder::little_endian::U64,
+}
+
 /// Inline body of a reply to [`INFO`].
 #[repr(C)]
 #[derive(
@@ -541,7 +585,10 @@ const _: () = {
 /// Version 41: OPEN_DISK | OPEN_READ_ONLY names an uploaded version in cell_version.
 /// Version 42: OPEN_DISK alone requests an existing disk for reading. OPENED_SNAPSHOT
 /// tells the client to use non-copying windows for a pinned reader.
-pub const VERSION: u64 = 42;
+/// Version 43: daemon-managed block-image mode on the VM socket ([`BLOCK_ATTACH`],
+/// [`BLOCK_FAULT`], [`BLOCK_COMMIT`], [`BLOCK_DISCARD`]): moves `BlockDevice` and coalesced
+/// async commits into the daemon for direct SQLite and unkernel DAX clients.
+pub const VERSION: u64 = 43;
 
 /// cladefs: a flag of any request, which says the guest request it is a call for, the guest's
 /// number of it (`crate::request`, TASK-260): little-endian, not 0, in the first
@@ -717,6 +764,36 @@ pub const DISK_DIRTY_ACK: u32 = 38;
 pub const LIVE_SINCE: u32 = 39;
 /// Maximum number of sequence numbers returned in a single [`LIVE_SINCE`] reply (32 KiB payload).
 pub const MAX_LIVE_SINCE: u32 = 4096;
+/// Attaches the connection's cell as a daemon-managed block image (`BlockDevice` inside the
+/// daemon with coalesced async `Ordered` commits): replies with [`BlockAttachedBody`].
+pub const BLOCK_ATTACH: u32 = 40;
+/// Maps and warms a block-image range (`RangeBody`) into the connection's DAX window (returning a
+/// per-unit zero-page bitmask payload), or reads bytes directly into the reply payload when
+/// [`BLOCK_FAULT_READ`] is set.
+pub const BLOCK_FAULT: u32 = 41;
+/// Commits dirty byte runs (and optional resize) to the attached block image (`BlockCommitBody`).
+pub const BLOCK_COMMIT: u32 = 42;
+/// Discards whole blocks (`RangeBody`) on the attached block image.
+pub const BLOCK_DISCARD: u32 = 43;
+/// [`BLOCK_FAULT`] returns raw bytes in the reply payload instead of mapping into the DAX window.
+pub const BLOCK_FAULT_READ: u32 = 1 << 0;
+/// [`BLOCK_COMMIT`] drains and waits for `BlockDevice::flush()` before replying.
+pub const BLOCK_COMMIT_SYNC: u32 = 1 << 0;
+/// [`BLOCK_COMMIT`] (with [`BLOCK_COMMIT_SYNC`]) also waits for `Commit::Uploaded`.
+pub const BLOCK_COMMIT_UPLOADED: u32 = 1 << 1;
+/// [`BLOCK_COMMIT`] resizes the block image to [`BlockCommitBody::size`].
+pub const BLOCK_COMMIT_RESIZE: u32 = 1 << 2;
+/// [`BLOCK_COMMIT`] reads dirty bytes from the connection's transfer area at
+/// [`BlockCommitBody::transfer_at`].
+pub const BLOCK_COMMIT_TRANSFER: u32 = 1 << 3;
+/// [`BLOCK_COMMIT`] stages a non-final chunk of a multi-chunk atomic commit (`flush: false`).
+pub const BLOCK_COMMIT_MORE: u32 = 1 << 4;
+/// Maximum byte length of a single non-read [`BLOCK_FAULT`] mapping request (4 MiB).
+pub const MAX_BLOCK_FAULT_LEN: u64 = 4 << 20;
+/// Maximum number of dirty runs carried in a single [`BLOCK_COMMIT`] request.
+pub const MAX_BLOCK_COMMIT_RUNS: u32 = 16384;
+/// Byte size of one [`BlockRunWire`] entry in a [`BLOCK_COMMIT`] payload.
+pub const BLOCK_RUN_BYTES: usize = size_of::<BlockRunWire>();
 /// cladefs: a [`GUEST_STREAM`]'s guest's cache is `Unsafe`.
 pub const GUEST_STREAM_UNSAFE: u32 = 1 << 0;
 /// cladefs: a [`GUEST_STREAM`]'s window — either the pmem device it names (`F_PMEM_WINDOW`) or the
@@ -984,17 +1061,52 @@ impl Sender {
         let mut inner = self.inner.lock().unwrap();
         let SenderInner { stream, scratch } = &mut *inner;
         let header_bytes = header.as_bytes();
+        // Gather header + prefix (and suffix when there are no streamed buffers) into one
+        // `sendmsg` iovec so small framed RPCs (like `BLOCK_COMMIT` with transfer data) arrive in
+        // a single socket skb without triggering a second epoll wakeup on the daemon.
+        let mut initial: [&[u8]; 8] = [&[]; 8];
+        let mut n_initial = 0usize;
+        initial[n_initial] = header_bytes;
+        n_initial += 1;
+        let can_pack_prefix = n_initial + prefix.len() <= initial.len();
+        if can_pack_prefix {
+            for &part in prefix {
+                if !part.is_empty() {
+                    initial[n_initial] = part;
+                    n_initial += 1;
+                }
+            }
+        }
+        let can_pack_suffix =
+            can_pack_prefix && stream_len == 0 && n_initial + suffix.len() <= initial.len();
+        if can_pack_suffix {
+            for &part in suffix {
+                if !part.is_empty() {
+                    initial[n_initial] = part;
+                    n_initial += 1;
+                }
+            }
+        }
         // The daemon's connections are non-blocking, for their receivers (TASK-34): a full one is
         // waited for.
-        let sent = loop {
-            match crate::scm::send(stream, &[header_bytes], fds, false) {
+        let mut sent = loop {
+            match crate::scm::send(stream, &initial[..n_initial], fds, false) {
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => wait_writable(stream)?,
                 sent => break sent?,
             }
         };
-        write_all(stream, &header_bytes[sent..])?;
-        for part in prefix {
-            write_all(stream, part)?;
+        for &part in &initial[..n_initial] {
+            if sent >= part.len() {
+                sent -= part.len();
+            } else {
+                write_all(stream, &part[sent..])?;
+                sent = 0;
+            }
+        }
+        if !can_pack_prefix {
+            for part in prefix {
+                write_all(stream, part)?;
+            }
         }
         if stream_len > 0 {
             let total = stream_len as usize;
@@ -1011,8 +1123,10 @@ impl Sender {
                 at += copied;
             }
         }
-        for part in suffix {
-            write_all(stream, part)?;
+        if !can_pack_suffix {
+            for part in suffix {
+                write_all(stream, part)?;
+            }
         }
         Ok(())
     }
