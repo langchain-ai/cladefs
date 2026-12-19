@@ -40,7 +40,8 @@ pub mod tracker;
 pub mod uffd;
 
 pub use tracker::{
-    DaxWindowTracker, FenceError, PageOps, PageStateTable, RevocationFence, StageGen, StagePinGuard,
+    ArenaReclaimError, DaxWindowTracker, FenceError, PageOps, PageStateTable, RevocationFence,
+    StageGen, StagePinGuard,
 };
 
 /// Reads `bytes.len()` bytes of `fd`'s memory object at `offset` into `bytes`, retrying `EINTR`.

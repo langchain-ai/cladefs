@@ -11,7 +11,9 @@
 
 use anyhow::{Context, Result, ensure};
 use block_device::{BlockDevice, Contents, Extents, PinnedRuns};
-use cladefs_core::dax::{Anew, DaxWindowTracker, PageOps, PageStateTable, Private};
+use cladefs_core::dax::{
+    Anew, ArenaReclaimError, DaxWindowTracker, PageOps, PageStateTable, Private,
+};
 use cladefs_core::pages::{ArenaId, PhysLocation};
 use cladefs_core::protocol::MAX_WINDOW;
 use cladefs_core::{CellId, Errno, ExtentId, MappingContents, WindowMapping, slabs};
@@ -25,7 +27,7 @@ use std::os::unix::net::UnixStream;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 use unkernel_host::dax::FAULT_RETRY_BUDGET;
@@ -41,6 +43,18 @@ const MAX_EXTENT_BLOCKS: u32 = 512;
 /// Default cap on anonymous/private DAX pages retained in `cladefs-gofer` before clean private
 /// pages are reclaimed back to `PROT_NONE` (board 17007). Set to `0` to disable reclaim.
 pub const DEFAULT_DAX_PRIVATE_MIB: u64 = 64;
+
+/// Maximum contiguous shared-arena VMA runs and private host pages retained in a single helper
+/// process before clean mappings are reclaimed back to `PROT_NONE` (board 19169, hotbed review
+/// #1527 #6437).
+///
+/// Even in the worst case of completely non-contiguous mappings separated by `PROT_NONE` gaps,
+/// `2 * (MAX_ARENA_VMAS + MAX_PRIVATE_VMAS) = 49_152 < 65_530` (`vm.max_map_count`), independent
+/// of `--dax-private-mib` and on read-only disks too.
+const MAX_ARENA_VMAS: usize = 8_192;
+const TARGET_ARENA_VMAS: usize = 6_144;
+const MAX_PRIVATE_VMAS: usize = 16_384;
+const TARGET_PRIVATE_VMAS: usize = 12_288;
 
 /// Demand-fault coalescing window size (64 KiB).
 const FAULT_CHUNK_BYTES: u64 = 64 * 1024;
@@ -129,6 +143,7 @@ trait FaultIo {
     fn read(&self, offset: u64, buf: &mut [u8]) -> Result<usize>;
     fn map_many_warm(&self, mappings: &[WindowMapping]) -> Result<(), Errno>;
     fn fault_in(&self, offset: u64) -> Result<(), Errno>;
+    fn unmap(&self, offset: u64, len: u64) -> Result<(), Errno>;
 }
 
 /// Tells a `cladefs-unkernel-dax` helper's demand faults to stop waiting out storage trouble
@@ -239,7 +254,7 @@ impl PageOps for MmapPageOps {
         &self,
         window_off: u64,
         phys: PhysLocation,
-        host_ps: u64,
+        len: u64,
         read_only: bool,
     ) -> std::io::Result<()> {
         let arena_fd = self
@@ -248,11 +263,11 @@ impl PageOps for MmapPageOps {
             .ok_or_else(|| std::io::Error::from_raw_os_error(libc::ENOENT))?;
         let prot = if read_only { libc::PROT_READ } else { libc::PROT_READ | libc::PROT_WRITE };
         let dst = (self.phys_base + window_off) as usize;
-        // SAFETY: `[dst..dst+host_ps]` is host-page-aligned inside our exclusive `memory64` window.
+        // SAFETY: `[dst..dst+len]` is host-page-aligned inside our exclusive `memory64` window.
         let rc = unsafe {
             libc::mmap(
                 self.base_ptr.add(dst).cast::<c_void>(),
-                host_ps as usize,
+                len as usize,
                 prot,
                 libc::MAP_PRIVATE | libc::MAP_FIXED,
                 arena_fd.as_raw_fd(),
@@ -317,13 +332,21 @@ impl PageOps for MmapPageOps {
 
     fn map_prot_none(&self, window_off: u64, len: u64) -> std::io::Result<()> {
         let dst = (self.phys_base + window_off) as usize;
+        // Include `MAP_NORESERVE` to match `uk_memory_reserve()` in `gpl/host/memory.c` so Linux
+        // merges reclaimed/discarded `PROT_NONE` ranges back into the surrounding reservation VMA
+        // instead of leaving permanent unmergeable islands that exhaust `vm.max_map_count`
+        // (board 19169, hotbed review #1528 #6442).
+        #[cfg(target_os = "linux")]
+        let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED | libc::MAP_NORESERVE;
+        #[cfg(not(target_os = "linux"))]
+        let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED;
         // SAFETY: `[dst..dst+len]` is host-page-aligned inside our exclusive `memory64` window.
         let rc = unsafe {
             libc::mmap(
                 self.base_ptr.add(dst).cast::<c_void>(),
                 len as usize,
                 libc::PROT_NONE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
+                flags,
                 -1,
                 0,
             )
@@ -595,6 +618,9 @@ struct FaultLockState {
     /// so the background `dax-dying-reclaim` thread cannot free unprivatized dying extents until a
     /// subsequent commit succeeds or teardown detaches the window.
     reclaim_hold_pin: Option<PinnedRuns>,
+    /// SMP DAX quiescence hook installed while attached; cleared under `fault_lock` before
+    /// `detach_dax` / VM teardown so inline arena VMA reclaim can safely quiesce guest vCPUs.
+    quiesce_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 #[cfg(test)]
@@ -619,6 +645,9 @@ struct ExternalDaxState {
     reclaimed_pages: AtomicU64,
     /// Cumulative successful host DAX commits (`ExternalDaxDisk::commit`; board 17008).
     commit_count: AtomicU64,
+    /// Arena VMA run high/low watermarks (board 19169; atomic for test configurability).
+    max_arena_vmas: AtomicUsize,
+    target_arena_vmas: AtomicUsize,
     stage: OnceLock<Arc<GoferCustomStage>>,
     /// Outer operation lock serializing demand faults, commits, discards, and reclaims, retaining
     /// dirty 4 KiB disk page offsets across transient `blocks.write` / `blocks.flush` errors, and
@@ -884,6 +913,19 @@ impl ExternalDaxState {
             let count_hp = (len / host_ps) as usize;
             match contents {
                 Some(Contents::Zeros) => {
+                    if self.tracker.private_hp_count().saturating_add(count_hp) > MAX_PRIVATE_VMAS {
+                        let quiesce_hook = fault.quiesce_hook.clone();
+                        self.reclaim_private_pages_locked(
+                            &mut fault,
+                            TARGET_PRIVATE_VMAS,
+                            |s, l| io.unmap(s, l),
+                            || {
+                                if let Some(q) = &quiesce_hook {
+                                    q();
+                                }
+                            },
+                        )?;
+                    }
                     self.tracker
                         .install_anon_zero(aligned_start, len)
                         .with_context(|| format!("install_anon_zero({aligned_start:#x}, {len})"))?;
@@ -911,6 +953,21 @@ impl ExternalDaxState {
 
         if !ext_batch.is_empty() {
             let _stage = self.stage.get().context("GoferCustomStage not attached")?;
+            let max_vmas = self.max_arena_vmas.load(Ordering::Acquire);
+            if self.tracker.arena_vma_runs().saturating_add(ext_batch.len()) > max_vmas {
+                let target_vmas = self.target_arena_vmas.load(Ordering::Acquire).min(max_vmas);
+                let quiesce_hook = fault.quiesce_hook.clone();
+                self.reclaim_arena_pages_locked(
+                    &mut fault,
+                    target_vmas,
+                    |s, l| io.unmap(s, l),
+                    || {
+                        if let Some(q) = &quiesce_hook {
+                            q();
+                        }
+                    },
+                )?;
+            }
             self.tracker
                 .clear_private_ranges(ext_batch.iter().map(|(m, _, _)| (m.window_offset, m.len)))?;
             let mappings: Vec<WindowMapping> =
@@ -960,6 +1017,19 @@ impl ExternalDaxState {
 
         for (idx, done) in handled.into_iter().enumerate() {
             if !done {
+                if self.tracker.private_hp_count().saturating_add(1) > MAX_PRIVATE_VMAS {
+                    let quiesce_hook = fault.quiesce_hook.clone();
+                    self.reclaim_private_pages_locked(
+                        &mut fault,
+                        TARGET_PRIVATE_VMAS,
+                        |s, l| io.unmap(s, l),
+                        || {
+                            if let Some(q) = &quiesce_hook {
+                                q();
+                            }
+                        },
+                    )?;
+                }
                 let hp = hp_start + (idx as u64) * host_ps;
                 self.populate_read_copy_host_page(hp, io)?;
             }
@@ -1096,6 +1166,58 @@ impl ExternalDaxState {
         )
     }
 
+    fn reclaim_private_pages_locked<U, Q>(
+        &self,
+        fault: &mut FaultLockState,
+        target_hps: usize,
+        mut unmap_client: U,
+        quiesce: Q,
+    ) -> Result<usize, FaultError>
+    where
+        U: FnMut(u64, u64) -> Result<(), Errno>,
+        Q: FnMut(),
+    {
+        if self.stage.get().is_none() {
+            return Ok(0);
+        }
+        let mut client_err: Option<FaultError> = None;
+        let mut unmapped_ranges: Vec<(u64, u64)> = Vec::new();
+        let res = self.tracker.reclaim_private_pages_unmapping(
+            target_hps,
+            |off| fault.dirty.contains(off),
+            |hp_idx| fault.window_extents.contains_hp(hp_idx),
+            |start, len| match unmap_client(start, len) {
+                Ok(()) => {
+                    unmapped_ranges.push((start, len));
+                    Ok(())
+                }
+                Err(errno) => {
+                    client_err = Some(FaultError::storage(
+                        anyhow::Error::new(errno)
+                            .context(format!("reclaim client.unmap({start:#x}, {len})")),
+                    ));
+                    Err(std::io::Error::from_raw_os_error(libc::EIO))
+                }
+            },
+            quiesce,
+        );
+        for (start, len) in unmapped_ranges {
+            fault.window_extents.remove_range(start, len, self.host_ps);
+        }
+        match res {
+            Ok(evicted) => {
+                if evicted > 0 {
+                    self.reclaimed_pages.fetch_add(evicted as u64, Ordering::Release);
+                }
+                Ok(evicted)
+            }
+            Err(io_err) => match client_err {
+                Some(err) => Err(err),
+                None => Err(FaultError::Fatal(io_err.into())),
+            },
+        }
+    }
+
     fn reclaim_private_pages_with<U, Q>(
         &self,
         target_hps: usize,
@@ -1143,6 +1265,69 @@ impl ExternalDaxState {
                 None => Err(io_err.into()),
             },
         }
+    }
+
+    /// Reclaims clean, unpinned shared-arena VMA runs down to `target_vma_runs` while holding
+    /// `fault_lock` so fragmented workloads never approach Linux's `vm.max_map_count` (board 19169).
+    fn reclaim_arena_pages_locked<U, Q>(
+        &self,
+        fault: &mut FaultLockState,
+        target_vma_runs: usize,
+        mut unmap_client: U,
+        quiesce: Q,
+    ) -> Result<usize, FaultError>
+    where
+        U: FnMut(u64, u64) -> Result<(), Errno>,
+        Q: FnMut(),
+    {
+        if self.stage.get().is_none() {
+            return Ok(0);
+        }
+        let mut client_err: Option<FaultError> = None;
+        let mut unmapped_ranges: Vec<(u64, u64)> = Vec::new();
+        let res = self.tracker.reclaim_arena_pages(
+            target_vma_runs,
+            |off| fault.dirty.contains(off),
+            |start, len| match unmap_client(start, len) {
+                Ok(()) => {
+                    unmapped_ranges.push((start, len));
+                    Ok(())
+                }
+                Err(errno) => {
+                    client_err = Some(FaultError::storage(
+                        anyhow::Error::new(errno)
+                            .context(format!("arena reclaim client.unmap({start:#x}, {len})")),
+                    ));
+                    Err(std::io::Error::from_raw_os_error(libc::EIO))
+                }
+            },
+            quiesce,
+        );
+        for (start, len) in unmapped_ranges {
+            fault.window_extents.remove_range(start, len, self.host_ps);
+        }
+        match res {
+            Ok(evicted) => Ok(evicted),
+            Err(ArenaReclaimError::PageOps(io_err)) => Err(FaultError::Fatal(io_err.into())),
+            Err(ArenaReclaimError::Client(io_err)) => match client_err {
+                Some(err) => Err(err),
+                None => Err(FaultError::Fatal(io_err.into())),
+            },
+        }
+    }
+
+    fn reclaim_arena_pages<Q>(&self, target_vma_runs: usize, quiesce: Q) -> Result<usize>
+    where
+        Q: FnMut(),
+    {
+        let mut fault = self.fault_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.reclaim_arena_pages_locked(
+            &mut fault,
+            target_vma_runs,
+            |start, len| self.client.unmap(start, len),
+            quiesce,
+        )
+        .map_err(anyhow::Error::from)
     }
 
     /// Discards `[offset..offset+len)` on `BlockDevice`, clears any pending dirty records in the
@@ -1246,6 +1431,10 @@ impl FaultIo for ExternalDaxState {
 
     fn fault_in(&self, offset: u64) -> Result<(), Errno> {
         self.client.fault_in(offset)
+    }
+
+    fn unmap(&self, offset: u64, len: u64) -> Result<(), Errno> {
+        self.client.unmap(offset, len)
     }
 }
 
@@ -1431,6 +1620,8 @@ impl ExternalDaxDisk {
             tracker: Arc::clone(&tracker),
             reclaimed_pages: AtomicU64::new(0),
             commit_count: AtomicU64::new(0),
+            max_arena_vmas: AtomicUsize::new(MAX_ARENA_VMAS),
+            target_arena_vmas: AtomicUsize::new(TARGET_ARENA_VMAS),
             stage: OnceLock::new(),
             fault_lock: Mutex::default(),
             stop_waiting: Arc::clone(&self.stop_waiting),
@@ -1484,6 +1675,7 @@ impl ExternalDaxDisk {
         if let Some(state) = &self.state {
             let mut fault = state.fault_lock.lock().unwrap_or_else(|e| e.into_inner());
             fault.reclaim_hold_pin = None;
+            fault.quiesce_hook = None;
             state.tracker.quiesce_for_detach();
         }
         detach();
@@ -1536,6 +1728,7 @@ impl DaxDevice for ExternalDaxDisk {
 
     fn attach_memory(&mut self, mem: &DaxMemory, layout: DaxMemoryLayout) -> Result<()> {
         let state = self.prepare(mem.span(), layout)?;
+        state.fault_lock.lock().unwrap_or_else(|e| e.into_inner()).quiesce_hook = mem.quiesce_fn();
         let opts = state.dirty.options(
             Some(on_dax_fault),
             Arc::as_ptr(&state).cast_mut().cast(),
@@ -1588,9 +1781,6 @@ impl DaxDevice for ExternalDaxDisk {
     }
 
     fn maybe_reclaim(&mut self, mem: &DaxMemory) -> Result<()> {
-        if self.read_only || self.max_private_bytes == 0 {
-            return Ok(());
-        }
         if self.reclaim_backoff_until.is_some_and(|until| Instant::now() < until) {
             return Ok(());
         }
@@ -1600,6 +1790,29 @@ impl DaxDevice for ExternalDaxDisk {
         if state.dirty.failed() {
             // Fatal demand-fault error is already logged and surfaced on guest `commit()`; do not
             // retry or flood logs on every VM loop iteration.
+            return Ok(());
+        }
+
+        // Bound fragmented shared-arena VMA runs and private pages even on read-only disks or
+        // when private-page byte reclaim is disabled (`max_private_bytes == 0`), so the helper
+        // never approaches Linux's `vm.max_map_count` (board 19169, hotbed review #1527 #6437).
+        let max_vmas = state.max_arena_vmas.load(Ordering::Acquire);
+        if state.tracker.arena_vma_runs() > max_vmas {
+            let target_vmas = state.target_arena_vmas.load(Ordering::Acquire).min(max_vmas);
+            if let Err(err) = state.reclaim_arena_pages(target_vmas, || mem.quiesce_dax()) {
+                self.reclaim_backoff_until = Some(Instant::now() + Duration::from_secs(1));
+                return Err(err);
+            }
+        }
+        if state.tracker.private_hp_count() > MAX_PRIVATE_VMAS {
+            if let Err(err) = state.reclaim_private_pages(TARGET_PRIVATE_VMAS, || mem.quiesce_dax())
+            {
+                self.reclaim_backoff_until = Some(Instant::now() + Duration::from_secs(1));
+                return Err(err);
+            }
+        }
+
+        if self.read_only || self.max_private_bytes == 0 {
             return Ok(());
         }
 
@@ -1698,6 +1911,7 @@ impl Drop for ExternalDaxDisk {
         if let Some(state) = &self.state {
             let mut fault = state.fault_lock.lock().unwrap_or_else(|e| e.into_inner());
             fault.reclaim_hold_pin = None;
+            fault.quiesce_hook = None;
             state.tracker.quiesce_for_detach();
         }
         if let Some(client) = &self.client
@@ -1991,6 +2205,8 @@ mod tests {
             tracker: Arc::clone(&tracker),
             reclaimed_pages: AtomicU64::new(0),
             commit_count: AtomicU64::new(0),
+            max_arena_vmas: AtomicUsize::new(MAX_ARENA_VMAS),
+            target_arena_vmas: AtomicUsize::new(TARGET_ARENA_VMAS),
             stage: OnceLock::new(),
             fault_lock: Mutex::default(),
             stop_waiting: Arc::default(),
@@ -2136,6 +2352,8 @@ mod tests {
             tracker: Arc::clone(&tracker),
             reclaimed_pages: AtomicU64::new(0),
             commit_count: AtomicU64::new(0),
+            max_arena_vmas: AtomicUsize::new(MAX_ARENA_VMAS),
+            target_arena_vmas: AtomicUsize::new(TARGET_ARENA_VMAS),
             stage: OnceLock::new(),
             fault_lock: Mutex::default(),
             stop_waiting: Arc::default(),
@@ -2243,6 +2461,7 @@ enum Call {
     Read,
     MapManyWarm,
     FaultIn,
+    Unmap,
 }
 
 /// The storage of a demand fault, failing its next calls of kind `failing` with `errnos`, in
@@ -2299,6 +2518,11 @@ impl FaultIo for Flaky<'_> {
     fn fault_in(&self, offset: u64) -> Result<(), Errno> {
         self.next(Call::FaultIn)?;
         FaultIo::fault_in(self.state, offset)
+    }
+
+    fn unmap(&self, offset: u64, len: u64) -> Result<(), Errno> {
+        self.next(Call::Unmap)?;
+        FaultIo::unmap(self.state, offset, len)
     }
 }
 
@@ -2391,6 +2615,25 @@ fn transient_storage_errors_during_a_demand_fault_are_waited_out() {
             // A page the latch never saw still faults in for real once the trouble is gone.
             state.handle_fault(dax(refused)).unwrap();
             assert!(!state.dirty.failed());
+
+            // Transient `unmap` errors during inline arena VMA reclaim (hotbed review #1527 #6439)
+            // are waited out cleanly without duplicating `mapped_order` entries or losing mappings.
+            let reclaim_target_off = 48 << 20;
+            state.blocks.write(reclaim_target_off, &[0x42; 65536]).unwrap();
+            state.blocks.flush().unwrap();
+            state.max_arena_vmas.store(2, Ordering::Release);
+            state.target_arena_vmas.store(1, Ordering::Release);
+            let order_before = state.tracker.mapped_order_len();
+            let flaky = Flaky::new(state, Call::Unmap, [Errno::EIO, Errno::EAGAIN]);
+            state.fault_retrying(dax(reclaim_target_off), &flaky, budget).unwrap();
+            assert!(state.is_host_page_mapped(reclaim_target_off));
+            assert!(flaky.errnos.lock().unwrap().is_empty(), "Call::Unmap never failed");
+            assert!(flaky.calls() >= 3);
+            assert!(state.tracker.arena_vma_runs() <= 2);
+            assert!(
+                state.tracker.mapped_order_len()
+                    <= order_before.max(state.tracker.installed_arena_hps() as usize * 2 + 64)
+            );
         },
         false,
     );
@@ -2509,5 +2752,138 @@ fn compaction_free_preserves_live_mapped_pages_and_uncommitted_writes() {
             );
         },
         false,
+    );
+}
+
+/// Board 19169: fragmented demand faults against a real `cladefsd` must stay bounded under the
+/// arena VMA cap by reclaiming oldest whole arena runs back to `PROT_NONE` and transparently
+/// re-faulting evicted pages without data corruption.
+#[test]
+fn fragmented_arena_faults_stay_bounded_and_refault_cleanly() {
+    scenarios::exercise(
+        scenario_disk(),
+        |state| {
+            let host_ps = state.host_ps;
+            // Write 10 single-page extents spaced by `FAULT_CHUNK_BYTES` starting at 8 MiB across
+            // 10 separate commits so each demand fault maps one distinct arena VMA run.
+            let base_hp = (8 << 20) / host_ps;
+            let stride = (FAULT_CHUNK_BYTES / host_ps).max(2);
+            let pages: [u64; 10] = std::array::from_fn(|i| base_hp + (i as u64) * stride);
+            for (idx, &hp) in pages.iter().enumerate() {
+                let off = hp * host_ps;
+                let byte = 0x30u8 + idx as u8;
+                scenarios::write(state, off, byte);
+                let report = scenarios::Report::new(&state.dirty, &[off], false);
+                state.commit(&report).unwrap();
+            }
+            assert!(state.reclaim_private_pages(0, || {}).unwrap() > 0);
+            state.reclaim_arena_pages(0, || {}).unwrap();
+            assert_eq!(state.tracker.arena_vma_runs(), 0);
+
+            // Enforce a tight cap: max 4 arena VMA runs, reclaim down to 2.
+            state.max_arena_vmas.store(4, Ordering::Release);
+            state.target_arena_vmas.store(2, Ordering::Release);
+
+            // Demand-fault all 10 fragmented pages in sequence via `read_disk_bytes`: arena VMA
+            // runs must stay bounded (never growing to 10) and every page must read its exact byte.
+            for (idx, &hp) in pages.iter().enumerate() {
+                let expected = 0x30u8 + idx as u8;
+                let mut buf = vec![0u8; host_ps as usize];
+                state.read_disk_bytes(hp * host_ps, &mut buf).unwrap();
+                assert!(
+                    buf.iter().all(|&b| b == expected),
+                    "page {hp} mismatch on first pass: got {:02x?}, expected {expected:#x}",
+                    &buf[..8]
+                );
+                assert!(
+                    state.tracker.arena_vma_runs() <= 4,
+                    "arena_vma_runs exceeded cap after page {hp}: {}",
+                    state.tracker.arena_vma_runs()
+                );
+            }
+
+            // Re-read the earliest (evicted) pages to prove transparent re-faulting after eviction.
+            for (idx, &hp) in pages[..4].iter().enumerate() {
+                let expected = 0x30u8 + idx as u8;
+                let mut buf = vec![0u8; host_ps as usize];
+                state.read_disk_bytes(hp * host_ps, &mut buf).unwrap();
+                assert!(
+                    buf.iter().all(|&b| b == expected),
+                    "evicted page {hp} corrupted on re-fault: got {:02x?}, expected {expected:#x}",
+                    &buf[..8]
+                );
+                assert!(state.tracker.arena_vma_runs() <= 4);
+            }
+        },
+        false,
+    );
+}
+
+/// Hotbed review #1528 (#6442): `MmapPageOps::map_prot_none` must pass `MAP_NORESERVE` to match
+/// `uk_memory_reserve()` in `gpl/host/memory.c`, so Linux merges reclaimed/discarded `PROT_NONE`
+/// ranges back into the surrounding reservation VMA instead of leaking permanent islands.
+#[cfg(target_os = "linux")]
+#[test]
+fn map_prot_none_merges_with_noreserve_reservation_in_proc_self_maps() {
+    let host_ps = slabs::page_size().max(DAX_PAGE_SIZE);
+    let len = (256 * host_ps) as usize;
+    // SAFETY: reserve an anonymous `PROT_NONE | MAP_NORESERVE` range matching `uk_memory_reserve()`.
+    let base = unsafe {
+        libc::mmap(
+            ptr::null_mut(),
+            len,
+            libc::PROT_NONE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+            -1,
+            0,
+        )
+    };
+    assert_ne!(base, libc::MAP_FAILED);
+    let base_addr = base as usize;
+    let end_addr = base_addr + len;
+
+    let count_vmas = || -> usize {
+        let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+        maps.lines()
+            .filter(|line| {
+                let Some(range) = line.split_whitespace().next() else {
+                    return false;
+                };
+                let Some((s, e)) = range.split_once('-') else {
+                    return false;
+                };
+                let Ok(start) = usize::from_str_radix(s, 16) else {
+                    return false;
+                };
+                let Ok(end) = usize::from_str_radix(e, 16) else {
+                    return false;
+                };
+                start < end_addr && end > base_addr
+            })
+            .count()
+    };
+
+    let ops = MmapPageOps { base_ptr: base.cast::<u8>(), phys_base: 0, arenas: HashMap::new() };
+    assert_eq!(count_vmas(), 1, "fresh reservation must be 1 VMA");
+
+    // Map 100 non-contiguous pages (every 2nd page) -> fragments the reservation into >= 200 VMAs.
+    for i in 0..100u64 {
+        ops.map_anon_zero((i * 2 + 1) * host_ps, host_ps, false).unwrap();
+    }
+    assert!(count_vmas() >= 100, "expected fragmented VMAs before reclaim");
+
+    // Reclaim each mapped page back to `PROT_NONE` via `MmapPageOps::map_prot_none`. Without
+    // `MAP_NORESERVE`, Linux refuses to merge with the surrounding reservation and leaves 201 VMAs.
+    for i in 0..100u64 {
+        ops.map_prot_none((i * 2 + 1) * host_ps, host_ps).unwrap();
+    }
+    let after = count_vmas();
+    // SAFETY: `base` was returned by `mmap(len)` above.
+    unsafe {
+        libc::munmap(base, len);
+    }
+    assert_eq!(
+        after, 1,
+        "reclaimed PROT_NONE ranges did not merge back into MAP_NORESERVE reservation ({after} VMAs left)"
     );
 }

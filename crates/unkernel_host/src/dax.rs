@@ -203,6 +203,13 @@ impl DaxMemory {
             hook();
         }
     }
+
+    /// Returns a cloneable handle to the SMP DAX quiescence hook, if installed.
+    ///
+    /// Callers must stop invoking the returned closure before `detach_dax` / VM teardown.
+    pub fn quiesce_fn(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        self.quiesce_hook.clone()
+    }
 }
 
 pub const IRQ_DAX: u32 = 15;
@@ -579,7 +586,7 @@ impl DaxHost {
 
     pub fn maybe_reclaim_all(&mut self, mem: &DaxMemory) -> Result<()> {
         for e in &mut self.entries {
-            if e.attached && !e.device.read_only() {
+            if e.attached {
                 e.device.maybe_reclaim(mem)?;
             }
         }

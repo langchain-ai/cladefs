@@ -205,17 +205,13 @@ pub fn exercise(disk: Disk, inspect: impl FnOnce(&State), clean: bool) {
     blocks.flush().unwrap();
 
     let len = layout.total_bytes as usize;
-    // SAFETY: reserve a sparse PROT_NONE window. Only demand faults make it accessible.
-    let base = unsafe {
-        libc::mmap(
-            ptr::null_mut(),
-            len,
-            libc::PROT_NONE,
-            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-            -1,
-            0,
-        )
-    };
+    #[cfg(target_os = "linux")]
+    let reserve_flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE;
+    #[cfg(not(target_os = "linux"))]
+    let reserve_flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
+    // SAFETY: reserve a sparse PROT_NONE window matching `uk_memory_reserve()`. Only demand faults
+    // make it accessible.
+    let base = unsafe { libc::mmap(ptr::null_mut(), len, libc::PROT_NONE, reserve_flags, -1, 0) };
     assert_ne!(base, libc::MAP_FAILED);
     reservation = Reservation(base.cast(), len);
     let span = unkernel_host::dax::MemorySpan {
