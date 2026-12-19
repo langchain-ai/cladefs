@@ -25,7 +25,7 @@
    (`all_crate_deps`, `aliases`, `crate_deps`, `crate_edition`) without putting per-member
    dependency tables into `MODULE.bazel.lock`.
 
-3. `cargo_manifests.{firecracker,tlx,sashiko}`: Mirror optional `vendor/*` Cargo workspaces
+3. `cargo_manifests.{firecracker,sashiko}`: Mirror optional `vendor/*` Cargo workspaces
    inside external repos so isolated `crate_universe` repos never write into git submodules.
 """
 
@@ -1707,67 +1707,6 @@ def _parse_workspace_package_version(cargo_toml_text):
                 return val
     return "0.0.0"
 
-def _tlx_manifests_repo_impl(rctx):
-    vendor_build = rctx.path(rctx.attr.vendor_build)
-    tlx_dir = vendor_build.dirname.get_child("tlx")
-    root_toml = tlx_dir.get_child("Cargo.toml")
-
-    if not root_toml.exists:
-        # Submodule not initialized (e.g. CI jobs with submodules: false): emit a valid empty
-        # workspace stub so @crates and other crate_universe repos still evaluate cleanly.
-        rctx.file(
-            "Cargo.toml",
-            '[package]\nname = "tlx-uninitialized"\nversion = "0.0.0"\nedition = "2021"\n',
-        )
-        rctx.file(
-            "Cargo.lock",
-            'version = 3\n\n[[package]]\nname = "tlx-uninitialized"\nversion = "0.0.0"\n',
-        )
-        rctx.file("src/lib.rs", "")
-        rctx.file("version.bzl", 'TLX_VERSION = "0.0.0"\n')
-        rctx.file(
-            "BUILD.bazel",
-            'exports_files(["Cargo.toml", "Cargo.lock", "version.bzl"], visibility = ["//visibility:public"])\n',
-        )
-        return
-
-    root_text = rctx.read(root_toml)
-    tlx_version = _parse_workspace_package_version(root_text)
-    rctx.file("Cargo.toml", root_text)
-    rctx.file("Cargo.lock", rctx.read(tlx_dir.get_child("Cargo.lock")))
-    rctx.file("version.bzl", 'TLX_VERSION = "{}"\n'.format(tlx_version))
-
-    exported = ['"Cargo.toml"', '"Cargo.lock"', '"version.bzl"']
-    crates_root = tlx_dir.get_child("crates")
-    for member_dir in crates_root.readdir():
-        if not member_dir.is_dir:
-            continue
-        manifest = member_dir.get_child("Cargo.toml")
-        if not manifest.exists:
-            continue
-        rel_dir = "crates/" + member_dir.basename
-        rctx.file(rel_dir + "/Cargo.toml", rctx.read(manifest))
-        for entry in member_dir.readdir():
-            if entry.basename in ("Cargo.toml", "BUILD", "BUILD.bazel"):
-                continue
-            rctx.symlink(entry, rel_dir + "/" + entry.basename)
-        exported.append('"{}/Cargo.toml"'.format(rel_dir))
-
-    rctx.file(
-        "BUILD.bazel",
-        'exports_files([{}], visibility = ["//visibility:public"])\n'.format(
-            ", ".join(exported),
-        ),
-    )
-
-_tlx_manifests_repo = repository_rule(
-    implementation = _tlx_manifests_repo_impl,
-    attrs = {
-        "vendor_build": attr.label(mandatory = True, allow_single_file = True),
-    },
-    doc = "Mirrors vendor/tlx's Cargo manifests into an external repo so crate_universe never writes inside the git submodule.",
-)
-
 def _sashiko_manifests_repo_impl(rctx):
     vendor_build = rctx.path(rctx.attr.vendor_build)
     sashiko_dir = vendor_build.dirname.get_child("sashiko")
@@ -1877,11 +1816,6 @@ def _cargo_manifests_ext_impl(mctx):
                 name = cfg.name,
                 firecracker_base = cfg.firecracker_base,
             )
-        for cfg in mod.tags.tlx:
-            _tlx_manifests_repo(
-                name = cfg.name,
-                vendor_build = cfg.vendor_build,
-            )
         for cfg in mod.tags.sashiko:
             _sashiko_manifests_repo(
                 name = cfg.name,
@@ -1923,13 +1857,6 @@ _firecracker_tag = tag_class(
     },
 )
 
-_tlx_tag = tag_class(
-    attrs = {
-        "name": attr.string(mandatory = True),
-        "vendor_build": attr.label(mandatory = True, allow_single_file = True),
-    },
-)
-
 _sashiko_tag = tag_class(
     attrs = {
         "name": attr.string(mandatory = True),
@@ -1942,7 +1869,6 @@ cargo_manifests = module_extension(
     tag_classes = {
         "firecracker": _firecracker_tag,
         "sashiko": _sashiko_tag,
-        "tlx": _tlx_tag,
         "workspace": _workspace_tag,
     },
 )

@@ -11,7 +11,7 @@
 //! daemon a bucket, a resolver or a KMS: the simulation serves the clouds
 //! (`bucket_cell::clouds`), and the daemons reach them.
 //!
-//! What it checks is what `specs/buckets` models (`Buckets.tla`), on the code: a version forked
+//! What it checks is what `spec_models::buckets` models, on the code: a version forked
 //! into another region's bucket is read from its cell's bucket until its mirror is marked, and
 //! from its child's own after, its cell's bucket out of reach; mirrors raced, stopped by their
 //! hosts' crashes and taken over, their versions dropped and their cells deleted under them; each
@@ -1128,7 +1128,7 @@ fn journalled(world: &Regions, unnamed: &BTreeSet<CellId>, reached: &mut Reached
 }
 
 /// What the journals of `world`'s buckets say went wrong, read together in the order things landed
-/// (`MarkersWhole`, `MarkedHeld`, of `specs/buckets`, at every moment and not at a check's alone):
+/// (`MarkersWhole`, `MarkedHeld`, of `spec_models::buckets`, at every moment and not at a check's alone):
 ///
 /// - a marker marked with no hold of its bucket's standing in its cell's bucket, or its version's
 ///   checkpoint not copied, or an object of its cell's copy deleted since its run claimed its slot

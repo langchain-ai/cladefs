@@ -646,7 +646,7 @@ _Avoid_: phase (a segment's life)
 A deliberate change that a test must catch. A **hand mutant** is a patch paired with named tests that must fail when it is applied.
 
 **Spec mutation**:
-A TLA+ spec with one rule removed, whose violation TLC must find.
+A Stateright model (`crates/spec_models/`) with one rule removed, whose invariant violation the model checker must find.
 
 **Dead end**:
 An approach tried and given up on, kept with why.

@@ -4,7 +4,7 @@
 
 //! cladefs: what a host keeps of its ephemeral cells (doc-25, TASK-698.3): its incarnation, which
 //! their references name, and a journal of them, by which it retires the references of those it
-//! holds no more as it starts (specs/ephemeral, `retireOnlyUnheld`).
+//! holds no more as it starts (spec_models::ephemeral, `retireOnlyUnheld`).
 //!
 //! Its directory (`CLADEFSD_EPHEMERAL`), on the disk its ephemeral cells' cell directories are on,
 //! holds:
@@ -21,7 +21,7 @@
 //!   the reference is;
 //! - `accepted/<MIGRATION>`, padded base 32, one for each migration it accepted, so that it answers yes to a
 //!   hand-over it accepted however late it is asked again, the cell gone on since
-//!   (specs/ephemeral, `remembersAccepted`); kept until the migration's source, having let the
+//!   (spec_models::ephemeral, `remembersAccepted`); kept until the migration's source, having let the
 //!   cell go, asks no more and releases it (board 5734).
 //!
 //! Each of these files begins with a line naming its version of the family [`FORMAT`], the rest
@@ -130,7 +130,7 @@ pub struct Entry {
 pub enum Migrating {
     /// Being taken here by migration `id`, its files staged beside its path ([`staging`]), until
     /// this host accepts it; `token` made as this host took its prepare, new to that take, which
-    /// its hand-over must name (specs/ephemeral, `boundToPrepare`).
+    /// its hand-over must name (spec_models::ephemeral, `boundToPrepare`).
     Receiving { id: u64, token: u64 },
     /// Handed over by migration `id` to the peer at `peer`, which accepted it: its cell directory
     /// goes, then its reference, then this entry, `peer` told it may forget it accepted `id`

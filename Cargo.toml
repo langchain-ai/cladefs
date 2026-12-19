@@ -68,6 +68,9 @@ shuttle = "0.9.7"
 # protocols of atomics that cladefs's and virtio_extent's `loom` features build on loom's
 # atomics (docs/memory-ordering.md, TASK-444.2).
 loom = "0.7.3"
+# Explicit-state Rust model checker (stateright/stateright, MIT): protocol models and their
+# rule-removal mutations in crates/spec_models.
+stateright = "0.31.0"
 siphasher = "1.0.3"
 thiserror = "2.0.20"
 tempfile = "3.2"

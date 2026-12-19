@@ -146,7 +146,7 @@ needs!(versions_needs_takeovers_to_carry_them, versions_carried, CUTTING);
 // between that and theirs finding the head naming a version at a segment it does not hold.
 needs!(versions_needs_naming_with_their_segments, versions_acked, CUTTING);
 // No search of `clones_refer_first` nor `references_held`: local_cell::sim found neither
-// (`clones_refer_first` by collector::tests' direct test, both by specs/bucket's mutations).
+// (`clones_refer_first` by collector::tests' direct test, both by spec_models::bucket's mutations).
 // `clones_record_first` and `retirements_marked` leave garbage, not losses: the collector family's
 // last sweeps find it (`workloads::collector::abandoned_forks_needs_clones_record_first`,
 // `dying_collectors_needs_retirements_marked`, board 14567).

@@ -1274,7 +1274,7 @@ async fn take_over(daemon: Arc<Daemon>, request: MigrateHandOverRequest) -> Resu
         Status::failed_precondition("ephemeral migrations require CLADEFSD_EPHEMERAL")
     })?;
     // Asked of another incarnation of this host's, which alone knows the migration: this one,
-    // its disk lost since, can say neither yes nor no (specs/ephemeral).
+    // its disk lost since, can say neither yes nor no (spec_models::ephemeral).
     if incarnation != host.incarnation() {
         return Err(Status::failed_precondition(format!(
             "migration {migration:x} asked of incarnation {incarnation:x}, this host's {:x}",
@@ -1732,7 +1732,7 @@ pub(crate) async fn release(daemon: &Arc<Daemon>, migration: u64) -> Result<(), 
 }
 
 /// Gives up, every so often, each migration being taken on `daemon` that it heard nothing of
-/// for `idle` (board 5734; specs/ephemeral, `TargetAbort`): its source crashed,
+/// for `idle` (board 5734; spec_models::ephemeral, `TargetAbort`): its source crashed,
 /// or the source's abort lost. Heard of for the first time, a migration's wait begins.
 pub(crate) async fn reap(daemon: Arc<Daemon>, idle: Duration) {
     loop {

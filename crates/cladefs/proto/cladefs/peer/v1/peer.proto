@@ -50,7 +50,7 @@ service Peer {
   rpc GetPart(GetPartRequest) returns (GetPartResponse);
 
   // Live migration of an ephemeral cell to this host (backlog doc-25, TASK-698.4;
-  // specs/ephemeral): the source prepares it here, which writes this host's reference to the
+  // spec_models::ephemeral): the source prepares it here, which writes this host's reference to the
   // cell's origin before taking anything (targetRefersFirst); sends its cell's files, kept
   // segments first, as rounds while its guest runs, the rest once it gave the cell up; then asks
   // this host to take it over, naming every file it sent. FAILED_PRECONDITION on a host keeping no
@@ -162,7 +162,7 @@ message MigratePrepareResponse {
   // This host's incarnation, which its reference to the cell names, and the hand-over must name.
   uint64 incarnation = 1;
   // This host's token for its take of the migration, new to it, which the hand-over must name
-  // (specs/ephemeral, boundToPrepare).
+  // (spec_models::ephemeral, boundToPrepare).
   uint64 token = 2;
   // This target host's peer site (`[peers].site`), echoed so a site-scoped source can verify the
   // target enforced intra-site admission even during rolling upgrades against older daemons.

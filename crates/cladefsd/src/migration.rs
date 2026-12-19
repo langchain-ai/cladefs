@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 //! cladefs: live migration of an ephemeral cell from this host, the source, to another, the target
-//! (backlog doc-25, TASK-698.4; specs/ephemeral). An ephemeral cell is files: its local checkpoint,
+//! (backlog doc-25, TASK-698.4; spec_models::ephemeral). An ephemeral cell is files: its local checkpoint,
 //! its kept segments, which never change once kept but for holes given back, and the rest, its raw
 //! segments after the local checkpoint, their logs, its description and its write-ahead log's
 //! start. A migration moves them, its rules as the spec names them:
@@ -181,7 +181,7 @@ const RENEW_BOUND: Duration = Duration::from_secs(5);
 const ABORT_BOUND: Duration = PREPARE_BOUND;
 
 /// How long a source waits for a best-effort cleanup `MigrateAbort` once the daemon is draining
-/// (board 15769): `specs/ephemeral` (`SourceLoses` / `TargetAbort`) guarantees safety if the abort
+/// (board 15769): `spec_models::ephemeral` (`SourceLoses` / `TargetAbort`) guarantees safety if the abort
 /// goes undelivered, so drain must never wedge on a stuck or partitioned peer for [`ABORT_BOUND`].
 const DRAIN_ABORT_BOUND: Duration = Duration::from_millis(250);
 
@@ -192,7 +192,7 @@ fn draining_status() -> Status {
 
 /// Sends `MigrateAbort` for `migration` to `client`, respecting daemon drain (board 15769): waits
 /// up to [`ABORT_BOUND`] while serving, or at most [`DRAIN_ABORT_BOUND`] once `daemon` drains
-/// (`specs/ephemeral` `SourceLoses` / `TargetAbort` makes undelivered aborts safe).
+/// (`spec_models::ephemeral` `SourceLoses` / `TargetAbort` makes undelivered aborts safe).
 async fn abort_respecting_drain(
     daemon: &Daemon,
     client: &mut crate::peers::Client,
@@ -476,7 +476,7 @@ pub(super) struct State {
     /// The migrations this daemon, since it started, prepared to take, paired with their
     /// `prep_seq` stamp (board 5721, board 11653): what a migration staged before is written but
     /// not synced, which its host's restart may have lost part of, so that a migration being taken
-    /// does not outlive its daemon (specs/ephemeral: `Crash` makes a cell being received none),
+    /// does not outlive its daemon (spec_models::ephemeral: `Crash` makes a cell being received none),
     /// whether or not its start, giving it up, could retire its entry.
     prepared: Mutex<BTreeMap<u64, u64>>,
     /// cladefs: the staging directories of the migrations being taken here, each open, paired with
@@ -890,7 +890,7 @@ pub(super) async fn migrate_on(
             log::warn!("cladefsd: preparing migration {migration:x} at {peer}: {refused}");
             // Prepared there or not, its answer lost: aborted by ID, as this host pursues it
             // no more. Not delivered, the target gives it up as it starts, idle, or at the
-            // cell's next prepare there (specs/ephemeral, `SourceLoses`, `TargetAbort`,
+            // cell's next prepare there (spec_models::ephemeral, `SourceLoses`, `TargetAbort`,
             // `supersedes`).
             if let Err(err) = abort_respecting_drain(daemon, &mut client, migration).await {
                 log::info!("cladefsd: aborting migration {migration:x} at {peer}: {err}");

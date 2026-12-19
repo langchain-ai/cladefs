@@ -341,7 +341,7 @@ impl Vm {
     /// Installs the `len` bytes at region `index`'s `offset`, of the pieces mapped there: each
     /// page's part paged in, then the page installed from its arena if the part is where its
     /// entry maps it, else a copy of its bytes; under the part's lock, which an eviction takes, so
-    /// that nothing moves it between the look and the install (specs/placed-parts,
+    /// that nothing moves it between the look and the install (spec_models::placed_parts,
     /// checkUnderLock). A disk's copies are installed write-protected: they hold its image's bytes,
     /// not the guest's writes, which the kernel tracks there (board 14870).
     #[cfg_attr(

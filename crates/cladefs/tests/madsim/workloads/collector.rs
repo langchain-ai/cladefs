@@ -333,7 +333,7 @@ async fn collectors_killed_midway_keep_what_is_live() {
 // The collector deletes, of a live cell, objects of the head's epoch it may yet name (also
 // `collection_needs_epochs`, over plain passes): with passes killed midway too.
 needs!(dying_collectors_needs_epochs, collector_epochs, COLLECTOR_DIES);
-// `candidates_first` has no search, as `collection_needs_epochs`' comment says: specs/bucket's
+// `candidates_first` has no search, as `collection_needs_epochs`' comment says: spec_models::bucket's
 // NoCandidatesFirst shows it needed.
 // A pass of the collector gives up on the restores of versions dropped, which a pass killed midway
 // leaves for the next. Depends on `workloads::forks` making restores that a version's drop

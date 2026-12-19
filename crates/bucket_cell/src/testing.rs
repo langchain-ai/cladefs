@@ -1186,7 +1186,7 @@ pub async fn uncollected(bucket: &impl Bucket) -> Vec<String> {
 /// and no longer; a marker is never without its hold (`HoldsMarked`, which keeps there what the
 /// version inherits), nor its copy short: the checkpoint at the version, what recovering it read
 /// of its cell, and each of its cell's extents its state names, where it is here. And a version marked here leaves no live child here depending on its cell's
-/// bucket alone (specs/buckets): each refers here.
+/// bucket alone (spec_models::buckets): each refers here.
 pub async fn uncollected_copies(
     bucket: &impl Bucket,
     own: &impl Bucket,

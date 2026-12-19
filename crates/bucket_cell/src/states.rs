@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 //! cladefs: a cell's per-epoch states, and the reads that count and trust them (doc-33, board
-//! 16319; the spec is specs/bucket's Bucket.tla).
+//! 16319; the spec is crates/spec_models/src/bucket.rs).
 //!
 //! A cell's head object is its taking record ([`Record`]), which no commit writes. What its writer
 //! acknowledged is in its states ([`EpochState`], [`layout::state`]), each a create of a key of
@@ -805,7 +805,7 @@ struct Walked {
 /// segments those a listing of them names: a strongly consistent listing after the claim names
 /// every segment that returned before it, and so every one acknowledged (doc-33, The rule), and no
 /// footer is read of one not there (doc-33, Take step 2: "or from the same LIST"). Without rule
-/// `contiguous_prefix`, as specs/bucket's NoContiguousPrefix shows it needed: as far as the
+/// `contiguous_prefix`, as spec_models::bucket's NoContiguousPrefix shows it needed: as far as the
 /// epoch's segments listed reach, past any gap.
 async fn walk(
     bucket: &impl Bucket,

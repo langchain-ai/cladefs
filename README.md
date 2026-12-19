@@ -128,8 +128,8 @@ See [architecture](docs/architecture.md) for the data path and
 Storage protocols fail on rare interleavings, crashes and degraded networks, so cladefs is tested
 at several layers ([docs/testing.md](docs/testing.md)):
 
-- **Formal specifications:** `bazel test //specs:all_tla` checks protocol models and their
-  mutations with `tlx`.
+- **Formal specifications:** `bazel test //crates/spec_models:all_specs` checks Stateright protocol
+  models, their rule-removal mutations, reachability witnesses, and liveness properties.
 - **Deterministic simulation:** [madsim](<docs/design/doc-24 - Full-stack-deterministic-simulation-N-daemons-one-seed.md>)
   runs real daemons under one seed with crashes, partitions and bucket faults.
 - **Concurrency and memory ordering:** `shuttle` explores thread schedules and `loom` verifies
@@ -200,7 +200,7 @@ integrate a VM manager.
 | `guest/` | The guest kernel's `virtio_extent` driver, kernel patches, and the KVM guest tests. |
 | `vendor/firecracker` | cladefs's Firecracker, a submodule. |
 | `go/` | Go clients of the daemon's APIs. |
-| `specs/` | TLA+ specs of the protocols whose bugs are rare interleavings. |
+| `crates/spec_models` | Stateright models of the protocols whose bugs are rare interleavings. |
 | `docs/design/`, `docs/decisions/` | Design docs and decisions. Tasks, what remains to do included, are on the team board. |
 | `dead-ends/` | Approaches tried and given up on, each with why. |
 

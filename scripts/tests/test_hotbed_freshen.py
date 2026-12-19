@@ -126,7 +126,7 @@ done
                         ["fetch", grpc],
                         ["build", "//vendor:sashiko_opt", "//:release_bins", "//crates/...",
                          "//go/...", "//guest/tests/...", "//scripts/tests:all"],
-                        ["test", "//specs:placed_parts_tla_test"],
+                        ["test", "//crates/spec_models:placed_parts_spec_test"],
                         ["build", "--config=madsim", "//:madsim_tests"],
                         ["build", "--config=sim", "//crates/local_cell:shuttle_test",
                          "//crates/local_cell:local_cell_sim_test"],

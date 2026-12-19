@@ -1739,7 +1739,7 @@ async fn passable(bucket: &impl Bucket, cell: CellId) -> Result<bool, Error> {
 }
 
 /// cladefs: every object of `cell`, listed before a pass reads anything else of it, its candidates
-/// (rule `candidates_first`). Without the rule, as specs/bucket's NoCandidatesFirst shows it
+/// (rule `candidates_first`). Without the rule, as spec_models::bucket's NoCandidatesFirst shows it
 /// needed, none: the pass lists the cell after the states, and no pass skips by a listing ([`Collector::collect_cell`]).
 async fn first_listing(bucket: &impl Bucket, cell: CellId) -> Result<Option<Listed>, Error> {
     Ok(match rules().candidates_first {

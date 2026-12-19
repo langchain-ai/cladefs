@@ -31,7 +31,7 @@ since Bazel's `crate_universe` resolves Rust dependencies from `Cargo.toml`/`Car
 configs live in `.bazelrc` (`--config=clippy-cladefs`, `--config=madsim`, `--config=sim`,
 `--config=release`, `--config=musl-x86_64`, `--config=musl-aarch64`, `--config=v8`) and top-level
 bundles in `BUILD.bazel` (`//:release_bins`, `//:vmm_bins`, `//crates/...`, `//go/...`,
-`//guide/...`, `//scripts/...`, `//specs/...`); a setting a build needs goes into `.bazelrc`, not a
+`//guide/...`, `//scripts/...`); a setting a build needs goes into `.bazelrc`, not a
 command line.
 
 **Linkers (2026-12-09):** every Linux build (glibc, static musl `x86_64`/`aarch64`, `madsim`, and
@@ -119,8 +119,8 @@ field frozen at `66`, and `storage_versions`, every version the bucket holds obj
   format bump must test: (a) mixed-version / storage-`N` rollback readability across all writers,
   (b) in-flight crash recovery across an upgrade
   from `N` to `N+1`, and (c) `decode` rejecting illegal combinations of newly added fields. Any new
-  TLA+ rule/guard must ship with both a reachability config (`Reaches*.cfg`) and a failing mutation
-  (`No*.cfg`).
+  protocol model rule/guard must ship with both a reachability witness (`check_reaches`) and a
+  failing mutation (`check_mutation`).
 
 Only what doc-28 explicitly leaves unfrozen (the VM process and daemon's intra-build wire,
 rebuildable caches, and diagnostics) stays unfrozen and exact (refused unless it is this build's).
@@ -177,7 +177,7 @@ never stalls guest `fsync` replies.
 ## No trivial unit tests: an end-to-end or simulation test covers it, or nothing
 
 The user's rule (2026-11-21): no test is better than a trivial one. Behaviour an end-to-end test
-(a daemon, a control API, a mount) or a simulation test (tests/madsim.rs, Shuttle, TLA+) already
+(a daemon, a control API, a mount) or a simulation test (tests/madsim.rs, Shuttle, Stateright) already
 exercises gets no unit test of its own: that is the default. A unit test earns its place only by
 reaching what those can't reach, or reach only by luck: a pure function's edge cases, a parser's
 malformed inputs, an interleaving. A unit test restating its code (a map's insert and remove, a
@@ -217,9 +217,10 @@ Every tool below runs through Bazel (never raw `cargo`):
   seed (`crates/cladefs/tests/madsim.rs`, `workloads/`). Inject rare interleavings in production
   code with `bucket_cell::buggify!` / `buggify::hold(...)` (enabled via `buggify::enable(seed)`),
   and record protocol violations with `buggify::violated(...)`.
-- **TLA+ (`bazel test //specs:all_tla` or `//specs:<name>_tla_test`):** Model-checked protocol specs
-  under `specs/<name>/` (checked with `tlx`). Every rule/guard must ship with a failing mutation
-  (`mutations/No*.cfg`) and reachability witness (`mutations/Reaches*.cfg`).
+- **Stateright (`bazel test //crates/spec_models:all_specs` or `//crates/spec_models:<name>_spec_test`):**
+  Model-checked protocol specs in `crates/spec_models/` (with `SYMMETRY`/`VIEW` reduction via
+  `Representative` and exact `WF`/`SF` liveness checking in `liveness.rs`). Every rule/guard must
+  ship with a failing mutation (`check_mutation`) and reachability witness (`check_reaches`).
 - **Shuttle (`bazel test --config=shuttle ...`):** Deterministic thread-interleaving explorer for
   concurrent lock, lifecycle, and drain state machines without requiring special kernel devices.
 - **Loom (`//crates/...:*_loom_test`, `scripts/loom-mutants.sh --check`):** Exhaustive atomic memory

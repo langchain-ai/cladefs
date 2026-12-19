@@ -320,6 +320,14 @@ crate node_local production
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_hosts_and_one_takes_the_others_cell
   env.rs lib.rs
 
+crate spec_models harness
+e2e //crates/spec_models:spec_models_test spec_models/src/lib.rs placed_parts_model_and_mutations_hold
+  bucket.rs buckets.rs check.rs dax_revocation.rs ephemeral.rs fdisk_reclaim.rs host_migration.rs
+  lib.rs liveness.rs part_slabs.rs placed_parts.rs promote.rs reader_pins.rs version_readers.rs
+  wal.rs
+e2e //crates/spec_models:spec_models_runner_test spec_models/src/bin/spec_models.rs cli_dispatches_placed_parts_spec
+  bin/spec_models.rs
+
 crate sqlite_cladefs production
 e2e //crates/sqlite_cladefs:sqlite_test sqlite_cladefs/tests/sqlite.rs a_crash_leaves_the_transactions_committed
   daemon.rs database.rs extension.rs lib.rs locks.rs vfs.rs

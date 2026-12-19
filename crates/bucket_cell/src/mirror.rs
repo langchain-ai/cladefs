@@ -8,7 +8,7 @@
 //! child of the version in that bucket.
 //!
 //! A mirror of `parent`'s version at `at` into this bucket, B, from the parent's, A, in the order
-//! `specs/buckets` checks:
+//! `spec_models::buckets` checks:
 //!
 //! 1. In B, a best-effort prefix `LIST` on [`layout::pins`] checks for an active (non-stale) pin
 //!    from another mirror run to avoid duplicate cross-region copy egress ([`Mirrored::UnderWay`]).

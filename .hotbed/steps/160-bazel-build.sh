@@ -4,7 +4,7 @@
 # hotbed: every-pull
 set -euo pipefail
 if [ ! -f MODULE.bazel ]; then exit 0; fi
-git submodule update --init vendor/firecracker vendor/tlx vendor/sashiko
+git submodule update --init vendor/firecracker vendor/sashiko
 source .hotbed/build-resources.sh
 bazel_resources
 export CARGO_BAZEL_ISOLATED="${CARGO_BAZEL_ISOLATED:-false}"
@@ -27,8 +27,8 @@ trap '"${bazel_cmd[@]}" shutdown' EXIT
   //go/... \
   //guest/tests/... \
   //scripts/tests:all
-# Exercise the optimized tlx checker on the smallest model.
-"${bazel_cmd[@]}" test --jobs="$jobs" //specs:placed_parts_tla_test
+# Exercise the optimized Stateright model checker on the smallest model.
+"${bazel_cmd[@]}" test --jobs="$jobs" //crates/spec_models:placed_parts_spec_test
 "${bazel_cmd[@]}" build --jobs="$jobs" --config=madsim //:madsim_tests
 "${bazel_cmd[@]}" build --jobs="$jobs" --config=sim \
   //crates/local_cell:shuttle_test \

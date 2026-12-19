@@ -12,7 +12,7 @@
 //! Nor may it wait out the bucket's write spacing at all ([`SPACED`]): doc-33 takes a cell with one
 //! record CAS and writes of new keys, and makes cells on the host, their heads created in the
 //! background, so no control RPC's path asks a key written within the spacing to wait
-//! (specs/bucket's BucketLocalMake and BucketLocalFork), however short the spacing.
+//! (spec_models::bucket's BucketLocalMake and BucketLocalFork), however short the spacing.
 //! An RPC that misses either fails its test, unless `tests/budget-known` lists it, under the open
 //! task that brings it within: then it is said, as a known failure, and fails the test the day it
 //! meets them, so that the list can't keep an entry its fix made stale (as xfstests'

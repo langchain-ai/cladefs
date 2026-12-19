@@ -76,7 +76,7 @@ const STATE_EVERY: u64 = 256;
 const FIRST_STATE_HOLD: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// cladefs: how a writer of a claim of a record of layout 39 with something to carry opens its
-/// taking (doc-33, Take steps 3-5; specs/bucket's `openLazy`). A first claim, which opened the cell
+/// taking (doc-33, Take steps 3-5; spec_models::bucket's `openLazy`). A first claim, which opened the cell
 /// at once, and a head of 38 open as they did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Open {
@@ -914,7 +914,7 @@ impl<B: Bucket> Writer<B> {
 
     /// cladefs: `first`, counted by a GET that found the claim still: unless the writer stopped
     /// meanwhile, another of its GETs finding it taken over, whose answer then came first (review
-    /// 739; specs/bucket's `Ready` where a GET's answer applies). Under the lock that stops it.
+    /// 739; spec_models::bucket's `Ready` where a GET's answer applies). Under the lock that stops it.
     fn count_first(&self, first: &First) -> Result<(), Error> {
         let pending =
             first.pending_counted.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
@@ -1539,7 +1539,7 @@ impl<B: Bucket> Writer<B> {
 
     /// cladefs: lets go of the segments to `through`, acknowledged, applying them to its state;
     /// none once it stopped, its error then: an acknowledgement's GET answered after another of
-    /// its GETs found it taken over applies nothing (specs/bucket's `AckApplyWith`, `Ready`;
+    /// its GETs found it taken over applies nothing (spec_models::bucket's `AckApplyWith`, `Ready`;
     /// review 738).
     fn retire_locked(&self, inner: &mut Inner, through: u64) -> Result<(), Error> {
         if let Some(error) = &inner.stopped {
@@ -1586,7 +1586,7 @@ impl<B: Bucket> Writer<B> {
     /// scratch version cut), fuse `PUT state` + `GET head` so a single confirmation `GET head`
     /// counts BOTH the uploaded segment prefix `..=through` AND the state naming it (3 sequential
     /// bucket requests `PUT seg -> PUT state -> GET head` instead of 4). The remaining 3 steps are
-    /// each strictly required by `specs/bucket/Bucket.tla` (`MayAck`, `WriteState`,
+    /// each strictly required by `crates/spec_models/src/bucket.rs` (`MayAck`, `WriteState`,
     /// `prefix_before_get`, `states_trusted`): segments must land before a state names their `end`,
     /// and the confirmation `GET head` must follow `PUT state` to prove the writer was not taken
     /// over before either landed.
@@ -1607,11 +1607,11 @@ impl<B: Bucket> Writer<B> {
         };
         failpoint!("writer::acknowledge");
         // A lazy open's first state returned first, so that this GET counts it with the prefix
-        // (rule `state_before_ack`; specs/bucket's `MayAck`, `CountsFirst`).
+        // (rule `state_before_ack`; spec_models::bucket's `MayAck`, `CountsFirst`).
         let first = self.uncounted().filter(|_| rules().state_before_ack);
         if first.is_none() && rules().prefix_before_get && self.state_due_for(through, &cuts)? {
             // Ensure any lazy-open first state is fully settled before writing a subsequent state
-            // (`specs/bucket`'s `WriteState`, `~s.lazy`).
+            // (`spec_models::bucket`'s `WriteState`, `~s.lazy`).
             self.settle().await?;
             let mut held = self.held.lock().await;
             let _in_flight = self.enter_in_flight_state();
@@ -1673,7 +1673,7 @@ impl<B: Bucket> Writer<B> {
             self.count_first(first)?;
         }
         failpoint!("writer::counted");
-        // Without the rule, as specs/bucket's NoPrefixBeforeGet shows it needed: what was uploaded
+        // Without the rule, as spec_models::bucket's NoPrefixBeforeGet shows it needed: what was uploaded
         // by the GET's answer, segments that returned after it was sent among it.
         let (through, cuts) = match rules().prefix_before_get {
             true => (through, cuts),
@@ -1799,7 +1799,7 @@ impl<B: Bucket> Writer<B> {
     /// time, under the head, each built on the one before, so that a drop, a checkpoint and a
     /// switch written at once lose no change counted. Created, then counted by a GET of the record
     /// ([`states::count`]); a writer taken over stops. Never before its lazy open's first state
-    /// counted ([`Writer::settle`]; specs/bucket's `WriteState`, `~s.lazy`).
+    /// counted ([`Writer::settle`]; spec_models::bucket's `WriteState`, `~s.lazy`).
     async fn write_state(
         &self,
         force: bool,
@@ -1953,7 +1953,7 @@ impl<B: Bucket> Writer<B> {
                     })
                     .collect()
             }
-            // Without the rule, as specs/bucket's NoDroppedNamed shows it needed: none.
+            // Without the rule, as spec_models::bucket's NoDroppedNamed shows it needed: none.
             false => Vec::new(),
         };
         next.state = held.head.state;
@@ -1980,7 +1980,7 @@ impl<B: Bucket> Writer<B> {
     /// cladefs: `prepared`, written as its `n`-th state, the writer's newest: `held`'s head, what
     /// it named let go of. None once the writer stopped, its error then:
     /// a state counted by a GET answered after another GET found it taken over names nothing
-    /// done (review 740; specs/bucket's `Ready` where a GET's answer applies).
+    /// done (review 740; spec_models::bucket's `Ready` where a GET's answer applies).
     fn landed_state(&self, held: &mut Held, prepared: Prepared, n: u64) -> Result<(), Error> {
         self.landed_state_inner(held, prepared, n, true)
     }

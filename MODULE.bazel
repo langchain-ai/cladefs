@@ -181,6 +181,7 @@ _MEMBER_MANIFESTS = [
     "//crates/machine_net:Cargo.toml",
     "//crates/machined:Cargo.toml",
     "//crates/node_local:Cargo.toml",
+    "//crates/spec_models:Cargo.toml",
     "//crates/sqlite_cladefs:Cargo.toml",
     "//crates/sqlite_cladefs_ext:Cargo.toml",
     "//crates/unkernel_host:Cargo.toml",
@@ -198,10 +199,6 @@ cargo_manifests.firecracker(
     name = "firecracker_cargo_manifests",
     firecracker_base = "//vendor:firecracker.base",
 )
-cargo_manifests.tlx(
-    name = "tlx_cargo_manifests",
-    vendor_build = "//vendor:BUILD.bazel",
-)
 cargo_manifests.sashiko(
     name = "sashiko_cargo_manifests",
     vendor_build = "//vendor:BUILD.bazel",
@@ -211,7 +208,6 @@ use_repo(
     "cladefs_cargo_manifests",
     "firecracker_cargo_manifests",
     "sashiko_cargo_manifests",
-    "tlx_cargo_manifests",
 )
 
 _SUPPORTED_TRIPLES = [
@@ -431,25 +427,6 @@ firecracker_crate.annotation(
     repositories = ["firecracker_crates"],
 )
 use_repo(firecracker_crate, "firecracker_crates")
-
-# tlx TLA+ model checker crate universe (resolved from vendor/tlx/Cargo.lock without touching the submodule).
-tlx_crate = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate", isolate = True)
-tlx_crate.render_config(
-    platforms_template = "@@//tools/platforms:{triple}",
-)
-tlx_crate.from_cargo(
-    name = "tlx_crates",
-    cargo_lockfile = "@tlx_cargo_manifests//:Cargo.lock",
-    manifests = ["@tlx_cargo_manifests//:Cargo.toml"],
-    skip_cargo_lockfile_overwrite = True,
-    supported_platform_triples = [
-        "x86_64-unknown-linux-gnu",
-        "aarch64-unknown-linux-gnu",
-        "aarch64-apple-darwin",
-        "x86_64-apple-darwin",
-    ],
-)
-use_repo(tlx_crate, "tlx_crates")
 
 # sashiko code review engine crate universe (resolved from vendor/sashiko/Cargo.lock, local-review + cache deps).
 sashiko_crate = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate", isolate = True)

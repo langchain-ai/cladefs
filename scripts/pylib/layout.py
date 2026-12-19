@@ -16,12 +16,14 @@ LEGACY_LISTS = ("guest/sim/known-failures", "scripts/pjdfstest-fuse-known",
 EXCLUSION_LISTS = ["crates/cladefs/tests/budget-known"]
 KNOWN_LISTS = {*LEGACY_LISTS, "crates/cladefs/tests/madsim-known", *EXCLUSION_LISTS}
 GUEST_MUTANTS = "guest/mutants"
-SPECS = r"^specs/"
+SPECS = r"^(?:specs/|crates/spec_models/)"
 CHECKS = re.compile(
     TEST_FILE.pattern + r"|_test\.go$|" + SPECS + rf"|^{GUEST_MUTANTS}/|^guest/sim/(mutants|tests)/"
     + "".join(rf"|^{path}$" for path in LEGACY_LISTS))
-MUTANTS = re.compile(SPECS + rf"[^/]+/mutations/|^{GUEST_MUTANTS}/|^crates/[^/]+/(?:loom-)?mutants/")
-SPEC_CONFIG = re.compile(SPECS + r".*\.cfg$")
+MUTANTS = re.compile(
+    r"^specs/[^/]+/mutations/|" + rf"^{GUEST_MUTANTS}/|^crates/[^/]+/(?:loom-)?mutants/")
+SPEC_CONFIG = re.compile(r"^specs/.*\.cfg$")
+SPEC_MODEL = re.compile(r"^crates/spec_models/src/.*\.rs$")
 PATCHES = ("crates/*/mutants/*.patch", "crates/*/loom-mutants/*.patch")
 
 # Hand mutants' patches: changes to files whose headers cover them, their leading comments their

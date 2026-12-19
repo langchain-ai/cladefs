@@ -24,7 +24,7 @@ exports_files([
     "rewind-cov.ld",
     "run_isolated_rust_test.py",
     "run_py_with_rust.sh",
-    "run_tla.sh",
+    "run_spec_model.sh",
     "run_worker_check.sh",
     "unkernel_kit_lds.py",
     "wasm_function_names.py",

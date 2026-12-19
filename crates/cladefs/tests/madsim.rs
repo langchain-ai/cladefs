@@ -1648,7 +1648,7 @@ needs!(attrition_needs_head_swaps, head_swap, Profile::PLAIN);
 needs!(collection_needs_epochs, collector_epochs, Profile::COLLECTED);
 // `candidates_first` has no search since a head is one object (doc-27 step 4): its search found
 // what a writer made between a pass's reads deleted only through a head's slots, read one by one,
-// and a pass reading one head reads it whole. specs/bucket's NoCandidatesFirst shows it needed.
+// and a pass reading one head reads it whole. spec_models::bucket's NoCandidatesFirst shows it needed.
 // A fork of a version, its base deleted, without a reference its base's passes keep it by.
 needs!(forking_needs_references, references, Profile::BASES);
 // A pass lists its cell's references with its candidates, missing a fork's made since. Linux's
@@ -3716,7 +3716,7 @@ async fn ephemeral_attrition(disk: bool, aborts: bool) -> Result<(), String> {
     if aborts {
         // A target an abort never reached, down or out of reach as it was sent, gives the
         // migration up once it hears nothing of it for CLADEFSD_MIGRATION_IDLE, five minutes by
-        // default, its reaper looking a quarter of that apart (specs/ephemeral, `TargetAbort`).
+        // default, its reaper looking a quarter of that apart (spec_models::ephemeral, `TargetAbort`).
         madsim::time::sleep(Duration::from_secs(300 + 75 + 30)).await;
     }
     // Board 9292: migrated once more, the faults healed, it is handed over: a build whose targets

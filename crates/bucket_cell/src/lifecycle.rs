@@ -407,7 +407,7 @@ mod full_ops {
 
     /// cladefs: a fork of the version `version` of the cell `origin` names, at the segment it names, to
     /// `child`, an ephemeral cell kept on the host of incarnation `incarnation` alone (doc-25,
-    /// TASK-698.3; specs/ephemeral): its reference's index entry, then its reference, written before
+    /// TASK-698.3; spec_models::ephemeral): its reference's index entry, then its reference, written before
     /// the cell's head is read (`forksReferFirst`), which must name the version there
     /// ([`Error::Deleted`] otherwise), shared if `child` is another tenant's ([`Error::NotShared`]);
     /// refused, or the head not to be read, its reference goes again. Then the cell's checkpoint at the
@@ -898,7 +898,7 @@ mod full_ops {
     }
 
     /// cladefs: decommissions the host of incarnation `incarnation`, gone for good, its disk lost
-    /// (doc-25, TASK-698.3; specs/ephemeral), in the buckets numbered `buckets`, every bucket a
+    /// (doc-25, TASK-698.3; spec_models::ephemeral), in the buckets numbered `buckets`, every bucket a
     /// reference of its may be in ([`ephemeral_buckets`], board 8517): its tombstone written in each
     /// first ([`layout::decommissioned`], board 8519), so that no host of it refers to anything there
     /// from then on; then the root registry re-read so any bucket added concurrently (whose

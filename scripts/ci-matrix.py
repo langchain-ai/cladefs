@@ -67,7 +67,7 @@ NON_CODE_IN_CRATES = re.compile(
 # falls through to BAZEL_CORE (fail-safe default).
 BAZEL_SCOPED_TOOLS = (
     r"guest_kernel\.bzl|kernel\.bzl|wasm\.bzl|run_worker_check\.sh|"
-    r"firecracker_seccomp_build\.rs|tla\.bzl|run_tla\.sh|run_py_with_rust\.sh|"
+    r"firecracker_seccomp_build\.rs|opt_binary\.bzl|run_spec_model\.sh|run_py_with_rust\.sh|"
     r"unkernel\.bzl|unkernel_kernel\.bzl"
 )
 
@@ -105,7 +105,7 @@ PATTERNS = {
     ),
     "firecracker": re.compile(
         r"^(vendor/(firecracker|BUILD\.bazel)|crates/(virtio_extent|cladefs_wire)/|"
-        r"tools/bazel/(firecracker_seccomp_build\.rs|tla\.bzl)$|"
+        r"tools/bazel/(firecracker_seccomp_build\.rs|opt_binary\.bzl)$|"
         rf"Cargo\.lock$|{BAZEL_CORE}|scripts/(firecracker-cargo\.sh|test\.sh|lib/bazel-test\.sh)$|{CI_SELF})"
     ),
     "worker": re.compile(
@@ -117,7 +117,7 @@ PATTERNS = {
     ),
     "scripts": re.compile(
         r"^(scripts/|gpl/|crates/.*/mutants|vendor/firecracker\.lock$|"
-        rf"tools/bazel/(run_py_with_rust\.sh|run_tla\.sh)$|{CI_SELF})"
+        rf"tools/bazel/(run_py_with_rust\.sh|run_spec_model\.sh)$|{CI_SELF})"
     ),
     "firecracker_lock": re.compile(
         r"^(Cargo\.(toml|lock)$|crates/[^/]+/Cargo\.toml$|vendor/firecracker($|\.lock$)|"
