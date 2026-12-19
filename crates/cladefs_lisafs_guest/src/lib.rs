@@ -10,6 +10,7 @@
 
 #[cfg(target_os = "linux")]
 pub mod daemon;
+#[cfg(target_os = "linux")]
 pub mod reflink_stress;
 #[cfg(target_os = "linux")]
 pub mod server;

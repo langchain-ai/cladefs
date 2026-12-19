@@ -474,11 +474,9 @@ fn the_c_librarys_expected_open_is_refused_quietly_and_its_near_misses_are_not()
             .unwrap();
         (wait(pid), err)
     };
-    for expected in [
-        c"/proc/sys/vm/overcommit_memory",
-        c"/sys/devices/system/cpu/online",
-        c"/proc/stat",
-    ] {
+    for expected in
+        [c"/proc/sys/vm/overcommit_memory", c"/sys/devices/system/cpu/online", c"/proc/stat"]
+    {
         let (status, err) = strict(expected);
         assert!(
             libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,

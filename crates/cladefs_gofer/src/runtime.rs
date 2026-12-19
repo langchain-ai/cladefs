@@ -955,13 +955,8 @@ mod tests {
     fn gofer_vm_grow_reclaim_cache_and_fsync_e2e() {
         let required = std::env::var("CLADEFS_REQUIRE_GOFER_E2E").as_deref() == Ok("1");
         let Some(kernel) = resolve_unkernel_artifacts() else {
-            assert!(
-                !required,
-                "CLADEFS_REQUIRE_GOFER_E2E=1 but cladefs-unkernel-dax not found"
-            );
-            eprintln!(
-                "skipping GoferVm E2E test: cladefs-unkernel-dax not found"
-            );
+            assert!(!required, "CLADEFS_REQUIRE_GOFER_E2E=1 but cladefs-unkernel-dax not found");
+            eprintln!("skipping GoferVm E2E test: cladefs-unkernel-dax not found");
             return;
         };
         let mkfs_xfs = ["mkfs.xfs", "/sbin/mkfs.xfs", "/usr/sbin/mkfs.xfs"]
@@ -1534,10 +1529,7 @@ mod tests {
     fn gofer_vm_large_cell_gt_16gib_e2e() {
         let required = std::env::var("CLADEFS_REQUIRE_GOFER_E2E").as_deref() == Ok("1");
         let Some(kernel) = resolve_unkernel_artifacts() else {
-            assert!(
-                !required,
-                "CLADEFS_REQUIRE_GOFER_E2E=1 but cladefs-unkernel-dax not found"
-            );
+            assert!(!required, "CLADEFS_REQUIRE_GOFER_E2E=1 but cladefs-unkernel-dax not found");
             return;
         };
         let mkfs_xfs = ["mkfs.xfs", "/sbin/mkfs.xfs", "/usr/sbin/mkfs.xfs"]
@@ -1764,10 +1756,7 @@ mod tests {
     fn gofer_vm_reflink_cow_fiemap_e2e() {
         let required = std::env::var("CLADEFS_REQUIRE_GOFER_E2E").as_deref() == Ok("1");
         let Some(kernel) = resolve_unkernel_artifacts() else {
-            assert!(
-                !required,
-                "CLADEFS_REQUIRE_GOFER_E2E=1 but cladefs-unkernel-dax not found"
-            );
+            assert!(!required, "CLADEFS_REQUIRE_GOFER_E2E=1 but cladefs-unkernel-dax not found");
             return;
         };
         let mkfs_xfs = ["mkfs.xfs", "/sbin/mkfs.xfs", "/usr/sbin/mkfs.xfs"]

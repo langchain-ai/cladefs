@@ -211,37 +211,30 @@ pub fn run(args: impl IntoIterator<Item = String>) {
             }
             for st in &reflink_selftests {
                 let target_dir = root_path.join(&st.subdir);
-                let cfg = crate::reflink_stress::ReflinkStressConfig::unkernel(
-                    st.seed, st.ops,
-                );
+                let cfg = crate::reflink_stress::ReflinkStressConfig::unkernel(st.seed, st.ops);
                 let res = match st.mode {
                     ReflinkSelftestMode::FullRun => {
-                        crate::reflink_stress::run_full_suite(&target_dir, &cfg)
-                            .map(|report| {
-                                eprintln!(
-                                    "cladefs-lisafsd: selftest-reflink ok subdir={} report={report:?}",
-                                    st.subdir
-                                );
-                            })
-                    }
-                    ReflinkSelftestMode::FullVerify => {
-                        crate::reflink_stress::verify_full_suite(
-                            &target_dir,
-                            &cfg,
-                            &[(st.seed, st.ops)],
-                        )
-                        .map(|()| {
+                        crate::reflink_stress::run_full_suite(&target_dir, &cfg).map(|report| {
                             eprintln!(
-                                "cladefs-lisafsd: selftest-reflink-verify ok subdir={}",
+                                "cladefs-lisafsd: selftest-reflink ok subdir={} report={report:?}",
                                 st.subdir
                             );
                         })
                     }
+                    ReflinkSelftestMode::FullVerify => crate::reflink_stress::verify_full_suite(
+                        &target_dir,
+                        &cfg,
+                        &[(st.seed, st.ops)],
+                    )
+                    .map(|()| {
+                        eprintln!(
+                            "cladefs-lisafsd: selftest-reflink-verify ok subdir={}",
+                            st.subdir
+                        );
+                    }),
                     ReflinkSelftestMode::FsxRun => {
-                        let mut model =
-                            crate::reflink_stress::ReflinkFsxModel::new(cfg);
-                        let mut report =
-                            crate::reflink_stress::ReflinkStressReport::default();
+                        let mut model = crate::reflink_stress::ReflinkFsxModel::new(cfg);
+                        let mut report = crate::reflink_stress::ReflinkStressReport::default();
                         model
                             .run_round(&target_dir, st.seed, st.ops, true, &mut report)
                             .map(|()| {
@@ -252,11 +245,10 @@ pub fn run(args: impl IntoIterator<Item = String>) {
                             })
                     }
                     ReflinkSelftestMode::FsxVerify => {
-                        let model =
-                            crate::reflink_stress::ReflinkFsxModel::replay_rounds(
-                                cfg,
-                                &[(st.seed, st.ops)],
-                            );
+                        let model = crate::reflink_stress::ReflinkFsxModel::replay_rounds(
+                            cfg,
+                            &[(st.seed, st.ops)],
+                        );
                         model.verify_on_disk(&target_dir).map(|()| {
                             eprintln!(
                                 "cladefs-lisafsd: selftest-reflink-fsx-verify ok subdir={}",
@@ -651,7 +643,10 @@ fn ficlone_in_root(root: &std::path::Path, src_name: &str, dst_name: &str) -> st
 
     // SAFETY: Both `dst_fd` and `src_fd` are valid open regular-file descriptors; `FICLONE` takes
     // the source fd by value.
-    if unsafe { libc::ioctl(dst_fd.as_raw_fd(), FICLONE as _, libc::c_long::from(src_fd.as_raw_fd())) } != 0 {
+    if unsafe {
+        libc::ioctl(dst_fd.as_raw_fd(), FICLONE as _, libc::c_long::from(src_fd.as_raw_fd()))
+    } != 0
+    {
         return Err(std::io::Error::last_os_error());
     }
     Ok(())

@@ -387,7 +387,8 @@ fn assert_dax_if_required(path: &Path, require_dax: bool) -> io::Result<()> {
 fn ficlone(src: &File, dst: &File) -> io::Result<()> {
     // SAFETY: Both descriptors are valid open regular files; `FICLONE` takes `src_fd` by value.
     // SAFETY: `FICLONE` takes `src`'s fd widened to `c_long` (variadic `ioctl` on wasm64).
-    let rc = unsafe { libc::ioctl(dst.as_raw_fd(), FICLONE as _, libc::c_long::from(src.as_raw_fd())) };
+    let rc =
+        unsafe { libc::ioctl(dst.as_raw_fd(), FICLONE as _, libc::c_long::from(src.as_raw_fd())) };
     if rc == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
 

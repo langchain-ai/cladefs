@@ -1813,10 +1813,7 @@ mod tests {
         assert!(!tracker.try_mark_host_page_cold(0));
         assert_eq!(table.load(0), Some(1));
         assert_eq!(table.load(guest_ps), Some(2));
-        assert_eq!(
-            tracker.reclaim_private_pages(0, |_| false, |_, _| Ok(()), || {}).unwrap(),
-            0
-        );
+        assert_eq!(tracker.reclaim_private_pages(0, |_| false, |_, _| Ok(()), || {}).unwrap(), 0);
         assert_eq!(table.load(0), Some(1));
         assert_eq!(table.load(guest_ps), Some(2));
     }

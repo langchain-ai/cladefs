@@ -112,11 +112,8 @@ extern "C" fn on_sigsys(_sig: libc::c_int, info: *mut libc::siginfo_t, context: 
 /// - `/sys/devices/system/cpu/online` and `/proc/stat`: glibc's `malloc` (`arena_get2` →
 ///   `__get_nprocs`) probes them when concurrent allocations across 4+ threads create arenas,
 ///   falling back to `sched_getaffinity` / a default arena cap when refused.
-pub(crate) const EXPECTED_OPENS: &[&std::ffi::CStr] = &[
-    c"/proc/sys/vm/overcommit_memory",
-    c"/sys/devices/system/cpu/online",
-    c"/proc/stat",
-];
+pub(crate) const EXPECTED_OPENS: &[&std::ffi::CStr] =
+    &[c"/proc/sys/vm/overcommit_memory", c"/sys/devices/system/cpu/online", c"/proc/stat"];
 
 /// Whether trapped call `nr`, its second argument `second`, is one the C library expects
 /// refused: an `openat` of one of [`EXPECTED_OPENS`], compared byte for byte, its NUL included.

@@ -1279,8 +1279,7 @@ mod imp {
         }
 
         let dax_infos = dax_host.entry_infos();
-        let dax_ctx =
-            Box::new(DaxVmContext { host: Mutex::new(dax_host), mem: OnceLock::new() });
+        let dax_ctx = Box::new(DaxVmContext { host: Mutex::new(dax_host), mem: OnceLock::new() });
         let dax_ctx_ptr =
             ptr::from_ref::<DaxVmContext>(dax_ctx.as_ref()).cast_mut().cast::<c_void>();
         let mut dax_ops: Vec<KwW2cDaxOps> = Vec::with_capacity(dax_infos.len());
@@ -1402,8 +1401,11 @@ mod imp {
                 dax_ctx.host.lock().unwrap_or_else(|e| e.into_inner()).attach_all(mem_ref, ram_out);
             if let Err(err) = attach_res {
                 // Best-effort rollback of partially attached DAX devices before returning `err`.
-                let _ =
-                    dax_ctx.host.lock().unwrap_or_else(|e| e.into_inner()).close_all(mem_ref, false);
+                let _ = dax_ctx
+                    .host
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .close_all(mem_ref, false);
                 mem_ref.detach_dax();
                 unsafe { kw_w2c_destroy(nn_vm.as_ptr()) };
                 // Caller may have dropped `boot_rx` after timing out.
