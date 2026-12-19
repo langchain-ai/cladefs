@@ -238,11 +238,14 @@ Every tool below runs through Bazel (never raw `cargo`):
   `//:rewind_bins`, so a change that breaks a harness binary breaks CI's build.
 - **Guest / VMM end-to-end:** Firecracker KVM tests on Linux (`test (firecracker)`), HVF/libmachine
   guest tests on macOS, and extension tests (`//crates/sqlite_cladefs_ext:...`).
-- **Nightly hunters (`nightly.yml`, `hunt.yml`):** run on GitHub's runners and as hotbed's
-  registered `nightly`/`hunt`, each at its scale (`scripts/hunt-scale.py`: madsim seeds, fuzz
-  seconds and corpus, soak, hostile cases, F_DISK seeds), seeds disjoint between the two. A new
-  hunter takes its size from the plan, not a constant; hotbed's schedule runs the copy registered,
-  so re-register a workflow after a change to it lands (hotbed board 17505).
+- **CI and nightly hunters (`ci.yml`, `release.yml`, `nightly.yml`, `hunt.yml`):** `ci.yml` and
+  `release.yml` run on GitHub Actions only — do not register them on hotbed or duplicate GitHub
+  CI checks on hotbed. Hotbed runs only the Hotbed-scaled nightly hunters with disjoint seeds
+  (`hunt.yml`, plus `nightly.yml`'s `plan`/`madsim-build`/`madsim-soak` with the 9 non-scaled
+  GitHub-run jobs excluded), sized by `scripts/hunt-scale.py` (madsim seeds, fuzz seconds and
+  corpus, soak, hostile cases, F_DISK seeds, proptests). A new hunter takes its size from the
+  plan, not a constant; hotbed's schedule runs the copy registered, so re-register `nightly`/`hunt`
+  after a change to them lands (hotbed board 17505).
 
 ## New subsystems ship with the verification stack
 

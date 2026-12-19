@@ -13,11 +13,15 @@
 # runs whole only when what it tests changed (scripts/guest-sim-scope.py): 3,000 seeds of each of
 # its seeded tests, and its sweep, every call of every run of one failing.
 #
-# It runs on GitHub's runners and as hotbed's registered `nightly` (board 17468), the madsim soak
-# at each one's scale (the `plan` job, scripts/hunt-scale.py), but macos-sim, which hotbed's
-# registration excludes. hotbed's schedule runs the copy registered, not main's file (hotbed board
-# 17505): after a change here lands, register it again (`hotbed ci register nightly -p cladefs
-# --workflow .github/workflows/nightly.yml --exclude-job macos-sim`).
+# On GitHub's runners, the whole workflow runs at the `github` scale (`scripts/hunt-scale.py`). On
+# hotbed, only the Hotbed-scaled madsim soak (`plan`, `madsim-build`, `madsim-soak`, 20,000 seeds
+# disjoint from GitHub's) runs — every other job runs identically on GitHub Actions and is excluded
+# from hotbed's registration so hotbed never duplicates GitHub CI. hotbed's schedule runs the copy
+# registered, not main's file (hotbed board 17505): after a change here lands, register it again:
+#   hotbed ci register nightly -p cladefs --workflow .github/workflows/nightly.yml \
+#     --exclude-job hand-mutants --exclude-job host-mm-kselftests --exclude-job audit \
+#     --exclude-job guest-build --exclude-job guest-suites --exclude-job guest-kasan-kernel \
+#     --exclude-job guest-kasan --exclude-job macos-sim --exclude-job sim-coverage
 name: Nightly
 
 on:
