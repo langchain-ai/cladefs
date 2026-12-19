@@ -110,6 +110,10 @@ RUN apk add --no-cache xfsprogs
     type Grant = unsafe extern "C" fn(*const c_char, *const c_char, *mut c_char, usize) -> c_int;
 
     /// The extension, loaded into this process's SQLite, as a program loads it: its grant.
+    ///
+    /// Linux-only (`Test::linux_only` skips this case on macOS, where `sqlite_cladefs_ext` is not
+    /// built and `@crates//:rusqlite` does not enable `load_extension`).
+    #[cfg(target_os = "linux")]
     fn load(library: &Path) -> anyhow::Result<Grant> {
         let loader = Connection::open_in_memory()?;
         // SAFETY: the extension's library, built from this tree with the daemon it speaks to.
@@ -128,6 +132,11 @@ RUN apk add --no-cache xfsprogs
         anyhow::ensure!(!found.is_null(), "{} has no sqlite_cladefs_grant", library.display());
         // SAFETY: `sqlite_cladefs_grant` is of this type (include/sqlite_cladefs.h).
         Ok(unsafe { std::mem::transmute::<*mut std::ffi::c_void, Grant>(found) })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn load(_library: &Path) -> anyhow::Result<Grant> {
+        anyhow::bail!("libsqlite_cladefs_ext.so is Linux-only")
     }
 
     /// The name SQLite cell `cell`, which the daemon at `socket` serves, opens by.
