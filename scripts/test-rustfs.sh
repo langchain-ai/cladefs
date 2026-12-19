@@ -21,7 +21,7 @@ trap 'rustfs_stop; rm -f "$urls"' EXIT
 (
     cd "$root"
     CLADEFS_S3_URL=s3://cladefs/test CLADEFS_S3_URLS=$urls \
-        bazel_run_filtered_tests --ignored-only 'rustfs' \
+        bazel_run_filtered_tests --ignored-only --sequential 'rustfs' \
         //crates/bucket_cell:bucket_cell_test_bin \
         //crates/cladefs:cells_test_bin
     # The collector, over what the tests left: it holds no key (doc-27).

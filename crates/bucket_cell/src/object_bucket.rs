@@ -1426,6 +1426,9 @@ pub(crate) mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
             let bucket = Arc::new(ObjectBucket::from_url(url).unwrap());
+            // Format an empty test bucket with current gates so `cladefs-gc` accepts it after
+            // `over_a_real_bucket` writes objects under it (hotbed question 738).
+            crate::gates::ensure_formatted(&*bucket).await.unwrap();
             probe(&*bucket, std::process::id().into()).await.unwrap();
             // Each run its own cells, and objects: of IDs no allocator gives, so that a collector
             // over the bucket finds them its own, not a bucket's of another number that it can't
