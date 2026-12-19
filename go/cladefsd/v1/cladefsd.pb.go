@@ -8650,9 +8650,14 @@ type HandoverCell struct {
 	// QuiesceCellHandover's commit for a live writer, zero for an idle cell.
 	Committed uint64 `protobuf:"varint,5,opt,name=committed,proto3" json:"committed,omitempty"`
 	// The live writer's taking. Forward it even for a writer with zero commits.
-	WriterEpoch   uint64 `protobuf:"varint,6,opt,name=writer_epoch,json=writerEpoch,proto3" json:"writer_epoch,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	WriterEpoch uint64 `protobuf:"varint,6,opt,name=writer_epoch,json=writerEpoch,proto3" json:"writer_epoch,omitempty"`
+	// Source host incarnation for an ephemeral or promoting cell hand-over (storage v11).
+	// Non-zero selects ephemeral mode (source_token == 0, target_token == 0, target_wal empty).
+	SourceIncarnation uint64 `protobuf:"varint,7,opt,name=source_incarnation,json=sourceIncarnation,proto3" json:"source_incarnation,omitempty"`
+	// Destination host incarnation for an ephemeral or promoting cell hand-over (storage v11).
+	TargetIncarnation uint64 `protobuf:"varint,8,opt,name=target_incarnation,json=targetIncarnation,proto3" json:"target_incarnation,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *HandoverCell) Reset() {
@@ -8723,6 +8728,20 @@ func (x *HandoverCell) GetCommitted() uint64 {
 func (x *HandoverCell) GetWriterEpoch() uint64 {
 	if x != nil {
 		return x.WriterEpoch
+	}
+	return 0
+}
+
+func (x *HandoverCell) GetSourceIncarnation() uint64 {
+	if x != nil {
+		return x.SourceIncarnation
+	}
+	return 0
+}
+
+func (x *HandoverCell) GetTargetIncarnation() uint64 {
+	if x != nil {
+		return x.TargetIncarnation
 	}
 	return 0
 }
@@ -10337,7 +10356,7 @@ const file_cladefs_cladefsd_v1_cladefsd_proto_rawDesc = "" +
 	"\x06secret\x18\x01 \x01(\fR\x06secret\x12\x16\n" +
 	"\x06tenant\x18\x02 \x01(\x04R\x06tenant\x127\n" +
 	"\x05cells\x18\x03 \x03(\v2!.cladefs.cladefsd.v1.HandoverCellR\x05cells\x12,\n" +
-	"\x12source_memory_cell\x18\x04 \x01(\x04R\x10sourceMemoryCell\"\xc8\x01\n" +
+	"\x12source_memory_cell\x18\x04 \x01(\x04R\x10sourceMemoryCell\"\xa6\x02\n" +
 	"\fHandoverCell\x12\x12\n" +
 	"\x04cell\x18\x01 \x01(\x04R\x04cell\x12!\n" +
 	"\fsource_token\x18\x02 \x01(\x04R\vsourceToken\x12!\n" +
@@ -10345,7 +10364,9 @@ const file_cladefs_cladefsd_v1_cladefsd_proto_rawDesc = "" +
 	"\n" +
 	"target_wal\x18\x04 \x01(\fR\ttargetWal\x12\x1c\n" +
 	"\tcommitted\x18\x05 \x01(\x04R\tcommitted\x12!\n" +
-	"\fwriter_epoch\x18\x06 \x01(\x04R\vwriterEpoch\"P\n" +
+	"\fwriter_epoch\x18\x06 \x01(\x04R\vwriterEpoch\x12-\n" +
+	"\x12source_incarnation\x18\a \x01(\x04R\x11sourceIncarnation\x12-\n" +
+	"\x12target_incarnation\x18\b \x01(\x04R\x11targetIncarnation\"P\n" +
 	"\x17AllowCellPreCopyRequest\x125\n" +
 	"\x04plan\x18\x01 \x01(\v2!.cladefs.cladefsd.v1.CellHandoverR\x04plan\"\x1a\n" +
 	"\x18AllowCellPreCopyResponse\"Q\n" +

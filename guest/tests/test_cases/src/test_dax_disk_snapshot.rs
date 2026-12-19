@@ -732,6 +732,10 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                         target_wal: vec![],
                         committed: 0,
                         writer_epoch: 0,
+                        // A durable disk cell's hand-over: no host incarnations (storage v11's
+                        // are an ephemeral cell's).
+                        source_incarnation: 0,
+                        target_incarnation: 0,
                     }],
                 };
                 src_ctrl.call(async |c| {

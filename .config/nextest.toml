@@ -37,8 +37,7 @@ not (
         | test(=tests::hostile::what_requests_hold_is_within_the_credit)
         | test(=tests::hostile::a_cell_filling_every_open_file_kind_stays_within_cell_open_files)))
     | (binary_id(cladefs::control) & (
-        test(=cells_are_made_within_their_budget_on_a_spaced_bucket)
-        | test(=shrinks_waiting_for_their_guests_hold_no_threads)
+        test(=shrinks_waiting_for_their_guests_hold_no_threads)
         | test(=tenants_encrypted_under_the_bucket_kms_and_shredded_through_the_control_api)))
     | (binary_id(cladefs::handover) & test(=cells_open_whole_in_another_process_once_their_vm_goes))
     | (package(extent_frame) & test(=tests::objects_of_raw_files_sectors_read_under_their_key_alone))
@@ -59,7 +58,7 @@ not (
 # 16444): each runs with every test thread to itself, so nothing else runs beside it. The madsim
 # budgets are in simulated time and need none of this.
 [[profile.default.overrides]]
-filter = "binary_id(cladefs::latency_budget) | (binary_id(cladefs::control) & test(=cells_are_made_within_their_budget_on_a_spaced_bucket))"
+filter = "binary_id(cladefs::latency_budget)"
 threads-required = "num-test-threads"
 
 # The full-stack simulation's seeds (scripts/madsim-seeds.py, board 2912): each seed's tests all
