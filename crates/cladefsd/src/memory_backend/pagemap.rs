@@ -10,10 +10,12 @@
 
 use cladefs_core::pages::page_size;
 use std::collections::HashSet;
+// VM memory backend reads Linux /proc/<pid>/pagemap outside the simulation.
 use std::fs::File;
 use std::io;
 use std::ops::Range;
 use std::os::fd::AsRawFd;
+// VM memory backend reads Linux /proc/<pid>/pagemap outside the simulation.
 use std::os::unix::fs::FileExt as _;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};

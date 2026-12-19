@@ -12,7 +12,7 @@
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use crate::backend::{self, Exit, Platform};
+use crate::backend::{self, Exit};
 use crate::devices::serial::Serial;
 use crate::error::{Error, Result};
 use crate::exits::{ExitCounters, ExitKind};
@@ -31,32 +31,16 @@ const RTC: std::ops::Range<u64> = {
 
 /// Every device a vCPU exit can reach.
 pub(crate) struct Bus {
-    platform: Platform,
     serial: Mutex<Serial>,
-    pci: Option<Arc<crate::devices::Pci>>,
+    pci: Arc<crate::devices::Pci>,
     /// The arm64 board's real-time clock.
     rtc: crate::devices::rtc::Rtc,
 }
 
 impl Bus {
-    /// A bare machine's bus: the UART alone, every other access reported.
-    pub(crate) fn bare(serial: Serial) -> Self {
-        Self {
-            platform: Platform::Bare,
-            serial: Mutex::new(serial),
-            pci: None,
-            rtc: Default::default(),
-        }
-    }
-
     /// The board's bus: the UART, the RTC and the PCI bus.
     pub(crate) fn board(serial: Serial, pci: Arc<crate::devices::Pci>) -> Self {
-        Self {
-            platform: Platform::Board,
-            serial: Mutex::new(serial),
-            pci: Some(pci),
-            rtc: Default::default(),
-        }
+        Self { serial: Mutex::new(serial), pci, rtc: Default::default() }
     }
 
     /// The UART.
@@ -70,16 +54,13 @@ impl Bus {
     }
 
     /// Handles one vCPU exit, and counts it in `counts` by the device it
-    /// reached. `Some(reason)` ends the run: the guest powered off or reset,
-    /// or on a bare machine made an access no device handles (reads are
-    /// answered with zeroes first, so running again resumes it).
+    /// reached. `Some(reason)` ends the run.
     pub(crate) fn handle(
         &self,
         exit: Exit<'_>,
         vm: &backend::Vm,
         counts: &ExitCounters,
     ) -> Result<Option<ExitReason>> {
-        let pc = self.platform == Platform::Board;
         match exit {
             Exit::MmioWrite { addr, data } if UART.contains(&addr) => {
                 counts.count(ExitKind::Serial);
@@ -95,14 +76,14 @@ impl Bus {
                 data.fill(0);
                 data[0] = self.serial().read((addr - UART.start) as u8);
             }
-            Exit::MmioWrite { addr, data } if pc && RTC.contains(&addr) => {
+            Exit::MmioWrite { addr, data } if RTC.contains(&addr) => {
                 counts.count(ExitKind::Rtc);
                 let mut word = [0u8; 4];
                 let len = data.len().min(4);
                 word[..len].copy_from_slice(&data[..len]);
                 self.rtc.write(addr - RTC.start, u32::from_le_bytes(word));
             }
-            Exit::MmioRead { addr, data } if pc && RTC.contains(&addr) => {
+            Exit::MmioRead { addr, data } if RTC.contains(&addr) => {
                 counts.count(ExitKind::Rtc);
                 let word = self.rtc.read(addr - RTC.start).to_le_bytes();
                 data.fill(0);
@@ -110,41 +91,25 @@ impl Bus {
                 data[..len].copy_from_slice(&word[..len]);
             }
             Exit::MmioWrite { addr, data } => {
-                if let Some(pci) = &self.pci {
-                    // Copied, so that the device may use the VM (to route an
-                    // interrupt, map a BAR) while handling the write.
-                    let mut buf = [0u8; 8];
-                    let len = data.len().min(buf.len());
-                    buf[..len].copy_from_slice(&data[..len]);
-                    let handled = pci.mmio_write(addr, &buf[..len], vm);
-                    if !matches!(handled, Ok(false)) {
-                        counts.count(pci_kind(addr));
-                        return handled.map(|_| None);
-                    }
+                // Copied, so that the device may use the VM (to route an
+                // interrupt, map a BAR) while handling the write.
+                let mut buf = [0u8; 8];
+                let len = data.len().min(buf.len());
+                buf[..len].copy_from_slice(&data[..len]);
+                let handled = self.pci.mmio_write(addr, &buf[..len], vm);
+                if !matches!(handled, Ok(false)) {
+                    counts.count(pci_kind(addr));
+                    return handled.map(|_| None);
                 }
                 counts.count(ExitKind::UnclaimedMmio);
-                if !pc {
-                    return Ok(Some(ExitReason::UnhandledMmio {
-                        addr,
-                        size: data.len().min(8) as u8,
-                        write: true,
-                    }));
-                }
             }
             Exit::MmioRead { addr, data } => {
-                if self.pci.as_ref().is_some_and(|pci| pci.mmio_read(addr, data)) {
+                if self.pci.mmio_read(addr, data) {
                     counts.count(pci_kind(addr));
                     return Ok(None);
                 }
                 counts.count(ExitKind::UnclaimedMmio);
                 data.fill(0xff);
-                if !pc {
-                    return Ok(Some(ExitReason::UnhandledMmio {
-                        addr,
-                        size: data.len() as u8,
-                        write: false,
-                    }));
-                }
             }
             Exit::Interrupted => counts.count(ExitKind::Interrupted),
             Exit::Handled(kind) => counts.count(kind),

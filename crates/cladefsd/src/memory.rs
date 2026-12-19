@@ -18,7 +18,7 @@ use crate::Daemon;
 use crate::quota::QuotaRegistry;
 use crate::server::{Parking, Tenant};
 use cladefs_core::Errno;
-use cladefs_core::slabs::SLAB;
+use cladefs_core::slabs::{ArenaBudget, SLAB};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -50,6 +50,8 @@ impl State {
         Self {
             registry: Mutex::new(Registry {
                 quotas: QuotaRegistry::new(DEFAULT_WEIGHT),
+                versions: Vec::new(),
+                budgets: HashMap::new(),
                 in_flight: None,
                 total: None,
             }),
@@ -70,6 +72,10 @@ pub const DEFAULT_WEIGHT: u64 = 1;
 struct Registry {
     /// Live tenants, their byte limits, and their weights (`super::quota`, board 11703).
     quotas: QuotaRegistry<Tenant>,
+    // One per recovered reader, never per attachment. These are memory
+    // accounts only and must never participate in tenant grant lookup.
+    versions: Vec<(u64, cladefs_core::pages::ArenaId, std::sync::Weak<cladefs_core::pages::Arena>)>,
+    budgets: HashMap<u64, Arc<ArenaBudget>>,
     /// cladefs: the tenants' bytes in flight ([`InFlight`]), by ID, as their limits are.
     in_flight: Option<HashMap<u64, u64>>,
     /// cladefs: the limit on every tenant's memory together the control API set, if it did, which
@@ -82,6 +88,14 @@ impl Registry {
         self.quotas.alive()
     }
 
+    fn arenas(&self) -> impl Iterator<Item = (u64, cladefs_core::pages::ArenaId)> + '_ {
+        self.alive().map(|tenant| (tenant.id(), tenant.arena())).chain(
+            self.versions
+                .iter()
+                .filter_map(|(id, key, arena)| (arena.strong_count() != 0).then_some((*id, *key))),
+        )
+    }
+
     fn limit(&self, tenant: u64) -> Option<u64> {
         self.quotas.limit(tenant)
     }
@@ -91,16 +105,23 @@ impl Registry {
     }
 
     /// Limits every tenant's memory together to the least of the control API's limit and the
-    /// governor's allowance.
-    fn apply_total(&self, host: &cladefs_core::Host, governed: u64) {
+    /// governor's allowance, which is the host's memory if `hosts`.
+    fn apply_total(&self, host: &cladefs_core::Host, governed: u64, hosts: bool) {
         let cap = self.total.unwrap_or(u64::MAX).min(governed);
         host.slabs().set_total_cap((cap != u64::MAX).then_some(cap));
-        // cladefs: whose the cap is: the governor's, the host's memory, which page-ins finding no
-        // page wait out, or the control API's, which they fail past (board 5662).
+        // cladefs: whose the cap is: the governor's of the host's memory, which page-ins finding no
+        // page wait out, as the host's memory comes back; or the control API's, or a fixed
+        // budget's, which never grows, which they fail past (board 5662, board 17698).
         host.cache().set_total_is_the_hosts(
-            governed != u64::MAX && governed <= self.total.unwrap_or(u64::MAX),
+            hosts && governed != u64::MAX && governed <= self.total.unwrap_or(u64::MAX),
         );
     }
+}
+
+/// cladefs: whether `daemon`'s governor allows its memory the host's, which comes back, rather than
+/// a fixed budget's, which never grows (`crate::governor::FixedBudget`, board 17698).
+fn hosts_memory(daemon: &Daemon) -> bool {
+    crate::governor::fixed_on(daemon).is_none()
 }
 
 /// The tenant of the ID `id` on `daemon`, whose cells are in `dirs` (canonical, sorted), alive,
@@ -123,11 +144,20 @@ pub(super) fn tenant_on(daemon: &Daemon, id: u64) -> Option<Arc<Tenant>> {
     registry.alive().find(|tenant| tenant.id() == id)
 }
 
+pub(super) fn register_version(daemon: &Daemon, id: u64, arena: &Arc<cladefs_core::pages::Arena>) {
+    let mut registry = daemon.memory.registry.lock().unwrap();
+    if let Some(budget) = registry.budgets.get(&id) {
+        daemon.host.slabs().set_arena_budget(arena.id(), Some(budget.clone()));
+    }
+    registry.versions.retain(|(_, _, arena)| arena.strong_count() != 0);
+    registry.versions.push((id, arena.id(), Arc::downgrade(arena)));
+}
+
 /// Counts `tenant`, new, among those alive on `daemon`, limited as its ID is.
 pub(super) fn register_on(daemon: &Daemon, tenant: &Arc<Tenant>) {
     let mut registry = daemon.memory.registry.lock().unwrap();
-    if let Some(bytes) = registry.limit(tenant.id()) {
-        daemon.host.slabs().set_arena_cap(tenant.arena(), Some(bytes));
+    if let Some(budget) = registry.budgets.get(&tenant.id()) {
+        daemon.host.slabs().set_arena_budget(tenant.arena(), Some(budget.clone()));
     }
     let budget = registry.in_flight.as_ref().and_then(|set| set.get(&tenant.id()).copied());
     tenant.in_flight().set_budget(budget);
@@ -147,14 +177,21 @@ pub(super) fn set_limit_on(
     let Some(id) = tenant else {
         let mut registry = daemon.memory.registry.lock().unwrap();
         registry.total = bytes;
-        registry.apply_total(&daemon.host, daemon.memory.governed.load(Ordering::Relaxed));
+        let governed = daemon.memory.governed.load(Ordering::Relaxed);
+        registry.apply_total(&daemon.host, governed, hosts_memory(daemon));
         return Ok(());
     };
     crate::grants::check_tenant(id)?;
     let mut registry = daemon.memory.registry.lock().unwrap();
     registry.quotas.set_limit(id, bytes);
-    for tenant in registry.alive().filter(|tenant| tenant.id() == id) {
-        daemon.host.slabs().set_arena_cap(tenant.arena(), bytes);
+    let budget = bytes.map(ArenaBudget::new);
+    if let Some(budget) = &budget {
+        registry.budgets.insert(id, budget.clone());
+    } else {
+        registry.budgets.remove(&id);
+    }
+    for (_, arena) in registry.arenas().filter(|(owner, _)| *owner == id) {
+        daemon.host.slabs().set_arena_budget(arena, budget.clone());
     }
     Ok(())
 }
@@ -192,18 +229,97 @@ pub fn held_parts() -> &'static Arc<local_cell::HeldParts> {
     &Daemon::process().memory.held_parts
 }
 
-/// cladefs: the memory `daemon`'s governor governs ([`govern_on`]), in bytes.
+/// cladefs: what each of a daemon's holders of memory holds now, in bytes (board 17698): its caches,
+/// which the governor holds within its allowance ([`Held::caches`]), and its work, which each holds
+/// within a bound of its own. One list, which the governor counts and the stats line says
+/// (`super::telemetry`), so that no holder is one's and not the other's.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Held {
+    /// The extent cache's arenas.
+    pub slabs: u64,
+    /// The cells' page cache's pages, and of them those dirty.
+    pub pages: u64,
+    pub pages_dirty: u64,
+    /// The parts held for framings ([`held_parts_on`]).
+    pub held_parts: u64,
+    /// The framings' buffers, those of framings under way and those kept for the next.
+    pub framing_in_use: u64,
+    pub framing_kept: u64,
+    /// The fetchers' recent parts and objects' tails.
+    pub recent: u64,
+    pub tails: u64,
+    /// The decoded maps kept and the versions' memory.
+    pub decoded_kept: u64,
+    pub versions: u64,
+    /// The uploads' objects, the tenants' bytes in flight and the cells' maps of their extents.
+    pub uploads: u64,
+    pub in_flight: u64,
+    pub extents: u64,
+}
+
+impl Held {
+    /// What `daemon`'s holders hold now.
+    pub(super) fn on(daemon: &Daemon) -> Self {
+        let pages = daemon.host.local().pages().usage();
+        let fetch = cladefs_core::bucket::memory_on(&daemon.host);
+        Self {
+            slabs: daemon.host.slabs().arenas_bytes(),
+            pages: pages.held,
+            pages_dirty: pages.dirty,
+            held_parts: held_parts_on(daemon).bytes(),
+            framing_in_use: local_cell::framing_buffers_in_use_bytes(),
+            framing_kept: local_cell::framing_buffers_bytes(),
+            recent: fetch.recent_bytes(),
+            tails: fetch.tails_bytes(),
+            decoded_kept: cladefs_core::host_cell::decoded_kept_bytes_on(&daemon.host),
+            versions: daemon.versions.bytes(daemon),
+            uploads: cladefs_core::bucket::upload_memory_on(&daemon.host).held,
+            in_flight: in_flight_held_on(daemon),
+            extents: crate::process::extents_held_on(daemon),
+        }
+    }
+
+    /// What its caches hold: what the governor governs, trimming each to what it allows
+    /// ([`trim_derived_caches`]).
+    pub(super) fn caches(&self) -> u64 {
+        self.slabs
+            + self.pages
+            + self.held_parts
+            + self.framing_kept
+            + self.recent
+            + self.tails
+            + self.decoded_kept
+            + self.versions
+    }
+}
+
+impl std::fmt::Display for Held {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "slabs={} pages={} pages-dirty={} held-parts={} framing-in-use={} framing-kept={} \
+             recent={} tails={} decoded-kept={} versions={} uploads={} in-flight={} \
+             extents={}",
+            self.slabs,
+            self.pages,
+            self.pages_dirty,
+            self.held_parts,
+            self.framing_in_use,
+            self.framing_kept,
+            self.recent,
+            self.tails,
+            self.decoded_kept,
+            self.versions,
+            self.uploads,
+            self.in_flight,
+            self.extents,
+        )
+    }
+}
+
+/// cladefs: the memory `daemon`'s governor governs ([`govern_on`]), in bytes: its caches'.
 pub(super) fn governed_bytes_on(daemon: &Daemon) -> u64 {
-    let fetch_mem = cladefs_core::bucket::memory_on(&daemon.host);
-    daemon.host.slabs().arenas_bytes()
-        + held_parts_on(daemon).bytes()
-        + local_cell::hot_budget::hot_bytes_on(daemon.host.local())
-        + fetch_mem.recent_bytes()
-        + fetch_mem.tails_bytes()
-        + daemon.host.local().pages().bytes()
-        + local_cell::framing_buffers_bytes()
-        + cladefs_core::host_cell::decoded_kept_bytes_on(&daemon.host)
-        + daemon.versions.bytes(daemon)
+    Held::on(daemon).caches()
 }
 
 /// cladefs: the memory the process's default daemon's governor governs.
@@ -246,7 +362,6 @@ fn trim_derived_caches(daemon: &Daemon, allowance: u64) {
     // FUSE page cache (board 12313). Without FUSE cells, `ExtentCache` holds unpacked extents for
     // VMs, so keep `PartMemory` bounded to `RECENT.min(room)`.
     let fetch_mem = cladefs_core::bucket::memory_on(&daemon.host);
-    let room = room.saturating_sub(local_cell::hot_budget::hot_bytes_on(daemon.host.local()));
     let recent_limit = recent_limit_for(room, false);
     fetch_mem.size_recent_to(recent_limit);
     let room = room.saturating_sub(fetch_mem.recent_bytes());
@@ -254,14 +369,6 @@ fn trim_derived_caches(daemon: &Daemon, allowance: u64) {
         fetch_mem.evict_tails_to(room);
     }
     let room = room.saturating_sub(fetch_mem.tails_bytes());
-    // cladefs: the CAS's blobs and action results in memory (board 15894).
-    let room = match crate::cas::on(daemon) {
-        Some(cas) => {
-            cas.trim_memory(room);
-            room.saturating_sub(cas.memory_bytes())
-        }
-        None => room,
-    };
     let pages = daemon.host.local().pages();
     // Sized to what it may hold, as Linux's page cache to the memory free (TASK-433.8, board 6001).
     pages.size_to(room);
@@ -280,7 +387,7 @@ fn trim_derived_caches(daemon: &Daemon, allowance: u64) {
 
 fn weighted_tenants(daemon: &Daemon) -> Vec<(u64, u64)> {
     let registry = daemon.memory.registry.lock().unwrap();
-    let mut ids: Vec<u64> = registry.alive().map(|tenant| tenant.id()).collect();
+    let mut ids: Vec<u64> = registry.arenas().map(|(id, _)| id).collect();
     ids.sort();
     ids.dedup();
     ids.into_iter().map(|id| (id, registry.weight(id))).collect()
@@ -340,7 +447,7 @@ fn record_idle_scan(
 fn apply_governed_cap(daemon: &Daemon, effective_cap: u64) {
     let registry = daemon.memory.registry.lock().unwrap();
     daemon.memory.governed.store(effective_cap, Ordering::Relaxed);
-    registry.apply_total(&daemon.host, effective_cap);
+    registry.apply_total(&daemon.host, effective_cap, hosts_memory(daemon));
 }
 
 /// cladefs: `daemon`'s governor's look at the host's memory under `mode`: always trims derived
@@ -391,7 +498,7 @@ pub(super) async fn govern_with_on(
 
     if matches!(mode, ReclaimMode::None) || daemon.host.slabs().arenas_bytes() <= allowance {
         let registry = daemon.memory.registry.lock().unwrap();
-        registry.apply_total(&daemon.host, allowance);
+        registry.apply_total(&daemon.host, allowance, hosts_memory(daemon));
         return;
     }
 
@@ -475,7 +582,7 @@ fn govern_with_sync_on_wait(
 
     if matches!(mode, ReclaimMode::None) || daemon.host.slabs().arenas_bytes() <= allowance {
         let registry = daemon.memory.registry.lock().unwrap();
-        registry.apply_total(&daemon.host, allowance);
+        registry.apply_total(&daemon.host, allowance, hosts_memory(daemon));
         return;
     }
 
@@ -594,9 +701,13 @@ fn shrink_scoped_by_sync(
         slabs.release_spares(None);
         return Ok(slabs.arenas_bytes());
     };
-    let arenas: Vec<_> = (daemon.memory.registry.lock().unwrap().alive())
-        .filter(|tenant| tenant.id() == id)
-        .map(|tenant| tenant.arena())
+    let arenas: Vec<_> = daemon
+        .memory
+        .registry
+        .lock()
+        .unwrap()
+        .arenas()
+        .filter_map(|(owner, arena)| (owner == id).then_some(arena))
         .collect();
     if arenas.is_empty() {
         return Err(Errno::ENOENT);
@@ -824,9 +935,9 @@ impl WaitBudget {
 fn held_by(daemon: &Daemon, id: u64) -> u64 {
     let registry = daemon.memory.registry.lock().unwrap();
     registry
-        .alive()
-        .filter(|tenant| tenant.id() == id)
-        .map(|tenant| daemon.host.slabs().arena_bytes(tenant.arena()))
+        .arenas()
+        .filter(|(owner, _)| *owner == id)
+        .map(|(_, arena)| daemon.host.slabs().arena_bytes(arena))
         .sum()
 }
 
@@ -877,15 +988,15 @@ async fn shrink_scoped_by(
         .await;
         // Then the spare slabs, which its evictions' frees may have kept.
         slabs.release_spares(None);
-        // Also trim the CAS's derived in-memory caches when shrinking the whole daemon.
-        if let Some(cas) = crate::cas::on(daemon) {
-            cas.trim_memory(target.saturating_sub(slabs.arenas_bytes()));
-        }
         return Ok(slabs.arenas_bytes());
     };
-    let arenas: Vec<_> = (daemon.memory.registry.lock().unwrap().alive())
-        .filter(|tenant| tenant.id() == id)
-        .map(|tenant| tenant.arena())
+    let arenas: Vec<_> = daemon
+        .memory
+        .registry
+        .lock()
+        .unwrap()
+        .arenas()
+        .filter_map(|(owner, arena)| (owner == id).then_some(arena))
         .collect();
     if arenas.is_empty() {
         return Err(Errno::ENOENT);
@@ -960,13 +1071,13 @@ pub struct TenantMemory {
 pub(super) fn tenants_on(daemon: &Daemon) -> Vec<TenantMemory> {
     let registry = daemon.memory.registry.lock().unwrap();
     let mut memory: HashMap<u64, TenantMemory> = HashMap::new();
-    for tenant in registry.alive() {
-        let entry = memory.entry(tenant.id()).or_insert_with(|| TenantMemory {
-            tenant: tenant.id(),
+    for (tenant, arena) in registry.arenas() {
+        let entry = memory.entry(tenant).or_insert_with(|| TenantMemory {
+            tenant,
             bytes: 0,
-            limit: registry.limit(tenant.id()),
+            limit: registry.limit(tenant),
         });
-        entry.bytes += daemon.host.slabs().arena_bytes(tenant.arena());
+        entry.bytes += daemon.host.slabs().arena_bytes(arena);
     }
     let mut memory: Vec<_> = memory.into_values().collect();
     memory.sort_by_key(|memory| memory.tenant);
@@ -1128,7 +1239,7 @@ pub fn set_in_flight(tenant: Option<u64>, bytes: Option<u64>) -> Result<(), Errn
     set_in_flight_on(Daemon::process(), tenant, bytes)
 }
 
-pub use cladefs_wire::in_flight::{DefaultBudget, InFlight};
+pub use crate::in_flight::{DefaultBudget, InFlight};
 
 /// cladefs: how many bytes in flight each live tenant reserves within `total_in_flight` before
 /// other tenants can borrow above their own reserved shares (mirrors `RESERVED_CONNECTIONS`,

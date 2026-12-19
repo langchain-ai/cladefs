@@ -3,7 +3,7 @@
 # found in the LICENSE file.
 
 load("@crates//:defs.bzl", "all_crate_deps")
-load("//tools/bazel:rust.bzl", "MADSIM_TOKIO_ALIAS", "cladefs_rust_library", "cladefs_rust_test")
+load("//tools/bazel:rust.bzl", "MADSIM_TOKIO_ALIAS", "cladefs_rust_fuzz_test", "cladefs_rust_library", "cladefs_rust_test")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -217,5 +217,17 @@ cladefs_rust_test(
     deps = [
         ":local_cell_for_test",
         "@crates//:madsim",
+    ] + _TEST_DEPS + all_crate_deps(normal = True, normal_dev = True),
+)
+
+cladefs_rust_fuzz_test(
+    name = "local_cell_fuzz_test",
+    srcs = ["tests/fuzz_local_cell.rs"],
+    aliases = MADSIM_TOKIO_ALIAS,
+    args = ["--test-threads=1"],
+    data = ["//formats:all"],
+    proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
+    deps = [
+        ":local_cell_for_test",
     ] + _TEST_DEPS + all_crate_deps(normal = True, normal_dev = True),
 )

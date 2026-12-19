@@ -82,6 +82,7 @@ cladefs_rust_library(
     deps = [
         ":machined_build_script",
         "//crates/libcladefs",
+        "//crates/confine",
         "//crates/machine_net",
     ] + _PROD_PLATFORM_DEPS + all_crate_deps(normal = True),
 )
@@ -97,6 +98,7 @@ cladefs_rust_library(
     deps = [
         ":machined_build_script",
         "//crates/libcladefs:libcladefs_for_test",
+        "//crates/confine",
         "//crates/machine_net",
     ] + _TEST_PLATFORM_DEPS + all_crate_deps(normal = True),
 )
@@ -111,6 +113,7 @@ cladefs_rust_binary(
     deps = [
         ":machined_lib",
         "//crates/libcladefs",
+        "//crates/confine",
         "//crates/machine_net",
     ] + _PROD_PLATFORM_DEPS + all_crate_deps(normal = True),
 )
@@ -125,6 +128,7 @@ cladefs_rust_binary(
     deps = [
         ":machined_lib",
         "//crates/libcladefs",
+        "//crates/confine",
         "//crates/machine_net",
     ] + _PROD_PLATFORM_DEPS + all_crate_deps(normal = True),
 )

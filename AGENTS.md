@@ -37,9 +37,11 @@ command line.
 **Linkers (2026-12-09):** every Linux build (glibc, static musl `x86_64`/`aarch64`, `madsim`, and
 `rewind`/`rewind-sancov`) links with **`lld`** — via `//tools/bazel:rust_lld` (`LINUX_LLD_LINK_DEPS`,
 which exposes `@rules_rust`'s hermetic `gcc-ld/ld.lld` to both glibc GCC and `toolchains_musl`
-cross-GCC) plus `build:linux --host_linkopt=-fuse-ld=lld` for Linux exec tools/proc-macros. GNU
+cross-GCC) plus `build:linux --host_linkopt=-fuse-ld=lld` for Linux exec tools/proc-macros, which
+takes the system's `ld.lld`: `scripts/host-packages.txt` installs it on hotbed and the test hosts,
+and in CI `.github/actions/bazel` alone does, for every Bazel job (no job lists it; board 17457). GNU
 `ld.bfd` is single-threaded and OOMs constrained hosts (2–3 GiB RSS, >60 s per large link; board
-16820), while `mold` does not support the `SECTIONS` linker script (`tools/rewind/rewind-cov.ld`)
+16820), while `mold` does not support the `SECTIONS` linker script (`tools/bazel/rewind-cov.ld`)
 needed by `--config=rewind-sancov`; `lld` is fast, uniform across every Linux target, and bundled
 hermetically with `rustc`. macOS stays on Apple `ld`.
 
@@ -71,11 +73,17 @@ commit but leaves the submodule checkout on disk at its old commit—so `git sta
 
 The user's rule (2026-11-23, updated 2026-11-26; doc-28, board 10033): every persistent on-disk and
 bucket format family (bucket layout, bucket events, format gates, cell directories, cell records,
-replica directories, ephemeral hosts, extent frames, block devices, Fxfs, all KMS
-backends, and Firecracker snapshot extent state) is pinned by its golden corpus under
-`formats/<family>/`, while upgrade gating is collapsed to **two linear monotonic ratchet numbers**
-stored in each bucket's `formats` object (`storage` for the host binary release train, and `fxfs`
-for guest Linux kernels).
+ephemeral hosts, extent frames, block devices, local WAL, all KMS backends, and Firecracker
+snapshot extent state) is pinned by its golden corpus under `formats/<family>/`, while upgrade
+gating uses a single active monotonic ratchet number stored in each bucket's metadata
+(`metadata.json`, board 17383; `storage` for the host binary release train, the retired `fxfs`
+field frozen at `66`, and `storage_versions`, every version the bucket holds objects of).
+
+- **Formats take fields they don't know, and keep them.** The user's rule (2026-12-15, board
+  17515): a newer build adds a field to a stored object without bumping its family's version; an
+  older build reads past it, and keeps it as it found it when it rewrites or copies the object
+  (`bucket_cell::metadata`'s `#[serde(flatten)] unknown`). A new format is designed so; the old
+  ones move to it under board 17515's subtasks.
 
 - **Do not discourage new storage versions when they are the best design — just ask the user for
   confirmation.** If bumping a storage version is the cleanest way to solve a problem, recommend it
@@ -85,19 +93,20 @@ for guest Linux kernels).
   family's frozen `oldest` through `current` (`oldest..=current` of its `formats::Format`, through
   `Format::check`) and refuse any other by name. Never make backwards-incompatible changes: stored
   data from every frozen version must remain readable indefinitely, with old types and decoders
-  preserved and converted on read (Fxfs's `versioned_type!` model: `From<V27> for V28`). Nothing is
-  rewritten in place to convert it.
+  preserved and converted on read (e.g., `From<V27> for V28`). Nothing is rewritten in place to
+  convert it.
 - **New versions are not written until ungated by the home bucket's ratchet.** Each bucket stores
-  its `formats` object (`formats::Gates`: `storage` + `fxfs`) at format time (`format-bucket`
-  initializes both to this build's current versions; `add-bucket` copies the root bucket's gates).
-  Host writers consult `formats::Ratchet` (`ratchet.storage() >= N`) only where a format actually
-  differs between `N-1` and `N`; existing per-format header numbers stay private to each format's
-  decoder. During partial/rolling upgrades and potential rollbacks, new builds read
-  `oldest..=current` while continuing to write the gated version until an operator explicitly
-  ratchets forward (`cladefsctl ratchet`), so mixed old/new nodes interoperate and rollbacks stay
-  safe. When adding a new `storage` version `N+1` (or `fxfs` version), keep the `N` encoder working
-  and fail hard (`ENOTSUP` / format-gated error) if a caller explicitly requests an `N+1`-only
-  feature before the bucket is ratcheted.
+  its gates in `metadata.json` (`formats::Gates`: active `storage` plus the retired `removed_fxfs`
+  field, serialized as `fxfs` 66) at format time (`format-bucket` initializes `storage`
+  to this build's current version; `add-bucket` copies the root bucket's gates). Host writers
+  consult `formats::Ratchet` (`ratchet.storage() >= N`) only where a format actually differs
+  between `N-1` and `N`; existing per-format header numbers stay private to each format's decoder.
+  During partial/rolling upgrades and potential rollbacks, new builds read `oldest..=current` while
+  continuing to write the gated version until an operator explicitly ratchets forward
+  (`cladefsctl ratchet`), so mixed old/new nodes interoperate and rollbacks stay safe. When adding
+  a new `storage` version `N+1`, keep the `N` encoder working and fail hard (`ENOTSUP` /
+  format-gated error) if a caller explicitly requests an `N+1`-only feature before the bucket is
+  ratcheted.
 - **The corpus is append-only.** An approved new version adds its cases (`CLADEFS_FORMATS_WRITE=1`
   on the family's corpus test writes the missing ones) and never edits, deletes or moves an old
   case, nor raises `oldest`. `scripts/format-freeze.py` refuses corpus edits, deletions, and raised
@@ -157,7 +166,7 @@ The user's rule (2026-11-15, TASK-433): cladefs holds what it caches in memory o
 ## Keep `fsync` minimal: do only what its guarantees require
 
 The user's rule (2026-12-06, after board 16619): `fsync` (`VIRTIO_EXTENT_COMMIT_DIRTY` on `F_DISK`,
-and the FUSE/9P/NFS/Fxfs sync paths) does the minimum work needed to satisfy its ordering or
+and the FUSE/9P/NFS sync paths) does the minimum work needed to satisfy its ordering or
 durability guarantee—nothing else. Keep the commit reply path limited to capturing dirty data and
 enforcing the requested barrier (`Ordered` copies and enqueues; stronger durability levels wait for
 their barrier); move housekeeping and non-barrier work (private-page reclaim, RSS scans, discard
@@ -221,11 +230,18 @@ Every tool below runs through Bazel (never raw `cargo`):
   and `host_fs::crash` power-loss recovery.
 - **Proptest & hostile bounds:** Edge-heavy (`0`, `1`, `MAX`, `MAX+1`, corrupt) fuzzing of every
   trust boundary, plus `cladefs_core::heap::Bounded` memory-budget checks.
-- **RewindVM (`--config=rewind-sancov`):** Full-VM deterministic record/replay exploration; place
-  `buggify::maybe_yield`, `buggify::probe`, and `buggify_fault!` at async/branch seams (zero-cost
-  no-ops in normal builds).
+- **RewindVM (`--config=rewind-x86_64`, `rewind-sancov-x86_64`):** Full-VM deterministic
+  record/replay exploration; place `buggify::maybe_yield`, `buggify::probe`, and `buggify_fault!`
+  at async/branch seams (zero-cost no-ops in normal builds). `tools/rewind/run_kvm_explore.sh`
+  runs it on a KVM host (hotbed schedule `rewind-explore-nightly`); its guests run
+  `//:rewind_bins`, so a change that breaks a harness binary breaks CI's build.
 - **Guest / VMM end-to-end:** Firecracker KVM tests on Linux (`test (firecracker)`), HVF/libmachine
   guest tests on macOS, and extension tests (`//crates/sqlite_cladefs_ext:...`).
+- **Nightly hunters (`nightly.yml`, `hunt.yml`):** run on GitHub's runners and as hotbed's
+  registered `nightly`/`hunt`, each at its scale (`scripts/hunt-scale.py`: madsim seeds, fuzz
+  seconds and corpus, soak, hostile cases, F_DISK seeds), seeds disjoint between the two. A new
+  hunter takes its size from the plan, not a constant; hotbed's schedule runs the copy registered,
+  so re-register a workflow after a change to it lands (hotbed board 17505).
 
 ## New subsystems ship with the verification stack
 
@@ -265,9 +281,11 @@ A commit that weakens a check (an assertion gone, a test ignored or removed, a b
 count of cases or seeds lowered, an invariant or mutant dropped) says why in a `Weakens-tests:`
 line of its message: the bug's task, or why it is no weaker. CI's `test-weakening` job fails a push
 without one (`scripts/test-weakening.py`; `git config core.hooksPath scripts/hooks` checks at
-commit).
+commit). A pull request's squash lands with its description for message, not its commits': the line
+goes in the description too, which CI's `Squash message` workflow checks (so does a
+`Breaks-format:` line).
 
-## Agents check agents: split roles, Sashiko reviews
+## Agents check agents: split roles and hotbed reviews
 
 Models make tests and code agree by weakening the tests, and approve their own work (doc-17). So:
 
@@ -276,27 +294,18 @@ Models make tests and code agree by weakening the tests, and approve their own w
   worktree's root before anything else, and `scripts/agent-role-guard.py` (a hook in
   `.claude/settings.json`) holds it to its side: an implementer can't touch tests, specs, mutants
   or known failures, nor take an assertion out of code; a test writer can't touch code.
-- **Use Sashiko (`--project cladefs`) instead of standard hotbed reviews.** Code reviews run
-  through the vendored Sashiko submodule (`vendor/sashiko`, built via `//vendor:sashiko_opt`) with
-  cladefs's customized multi-stage profile (`--project cladefs`, configured in
-  `tools/sashiko/Settings.toml`, defaulting to `agy-cli` / `gemini-4-neon`), rather than standard
-  `hotbed review request` / `start` / `findings` / `finish` flows:
-  - Run `scripts/sashiko-review.sh` (defaults to `--cheap` single-pass exploratory analysis on
-    `origin/main..HEAD` when commits are ahead of `origin/main`, else `HEAD`); pass `--full` for
-    the full multi-stage review on load-bearing pre-merge reviews, `--base origin/main`,
-    `--commit SHA`, `--agent` (concise JSON for agents), or `--resume` (backed by the compiled-in
-    `cache` feature and `ai.response_cache` in `tools/sashiko/Settings.toml`) to continue an
-    interrupted run without re-paying completed stages.
-  - **Do not amend or squash commits between review rounds.** Commit review fixes as separate
-    commits and review only the fix-up commit (`scripts/sashiko-review.sh --commit <fix_sha>` or
-    `scripts/sashiko-review.sh <prev_sha>..HEAD`) on follow-up rounds so earlier already-reviewed
-    commits are not re-analyzed from scratch.
-  - Load-bearing changes (dax.c and the fs/dax.c patches, the journal and super-block, the extent
-    store's and bucket's commit paths, frozen formats/ratchets, unsafe code, atomics) must pass a
-    full (`--full`) Sashiko `--project cladefs` review before landing; a finding counts once its
-    reproducer is written and red.
-  - Refresh or inspect CladeFS code notes with `bazel run //vendor:sashiko_opt -- --project cladefs notes plan`
-    and `notes build`.
+- **Use standard hotbed reviews.** Follow the `hotbed-reviews` skill. Before running a reviewer,
+  pin the exact change with `hotbed review request`. Use the configured reviewer and follow
+  `prs-with-hotbed-review` if it cannot complete the review.
+  - Record `hotbed review start <id>`, `findings`, then `finish` or `fail` for each pass. The caller
+    records these for network-isolated read-only reviewers. Accept or dismiss every finding as
+    you act on it and share `hotbed review link <id>` with the user.
+  - Keep fixes in separate commits between rounds. Review only the new commits, with at most
+    four rounds in total.
+  - Load-bearing changes (`virtio_extent` and the `fs/dax.c` patches, the POSIX WAL and `BlockDevice`
+    journal, the extent store's and bucket's commit paths, frozen formats/ratchets, unsafe code,
+    atomics) must pass review before landing. A finding counts once its reproducer is written
+    and red.
 
 ## Every bug exposes a blind spot: close it, then look around it
 
@@ -310,8 +319,9 @@ or don't check. The fix is half the work. For each one:
    invariant, so that it finds this bug and its kin. Put the bug back and see the test go red. A
    seed pinned as a regression test is on top of this, not instead of it.
 3. **Look around it:** find the same blind spot elsewhere. Search for code sharing the pattern, and
-   use coverage (`CLADEFS_GUEST_KERNEL_BUILD=coverage` and `scripts/guest-coverage.py` for `fs/cladefs`)
-   to list what near the bug no test runs. Each place found gets a test or a task.
+   use coverage (`scripts/sim-coverage.sh` and `scripts/coverage-branches.py` for protocol code, or
+   `CLADEFS_GUEST_KERNEL_BUILD=coverage` for the guest kernel) to list what near the bug no test
+   runs. Each place found gets a test or a task.
 4. **Record it** in the fix's task notes: how it was found, the blind spot, the test added, and what
    step 3 turned up. Testing too large for the fix goes in a task under TASK-149, ranked by how
    likely it is to find bugs.
@@ -384,6 +394,36 @@ or ad-hoc markdown tables.
   multi-version compatibility branches to `scripts/profiles.py validate`.
 - **Validate before committing:** `python3 scripts/profiles.py validate` and
   `bazel test //scripts/tests:test_profiles` enforce schema conformance and cross-run links in CI.
+
+## unkernel guests: pure Wasm64, fused with the kernel, never kwemu
+
+The user's rule (2026-12-17, board 18844): no guest program of cladefs's runs under unkernel's
+aarch64 emulator, `kwemu`, neither its interpreter nor its JIT. Every unkernel helper
+(`cladefs-unkernel-dax`, `unkernel-fs-hardened`) runs a **fused guest** (`CONTEXT.md`), built the
+way semistrict/rekernel builds its unikernels:
+
+1. the program is compiled to `wasm64-unknown-linux-musl` against `gpl/unkernel`'s wasm64 musl
+   (`unikernel/`);
+2. it is linked into the Linux `arch/wasm` kernel in its unikernel mode (`CONFIG_KW_UNIKERNEL`),
+   so a system call is a call to `kw_uk_syscall`;
+3. `wasm2c` compiles the fused module ahead of time, with ThinLTO and PGO.
+
+An emulator costs every operation a tenant makes an Arm interpreter's work: cladefs builds
+kwemu without its JIT (`unkernel_kwemu`'s `jit = False`), so every instruction is interpreted,
+and turning the JIT on would generate code at run time inside the process meant to hold a
+compromised guest.
+
+- **No new aarch64 guest.** Don't build a guest program with `--config=musl-aarch64`, put an ELF
+  into a helper's initramfs, or enable kwemu in a kernel config. A guest that needs a program
+  gets it built for wasm64 and fused in.
+- **No tool binaries in a guest.** Guests serve XFS alone (the Mac FSKit's ext4, exFAT and NTFS
+  go, board 18850). An XFS is made by stamping a template on the host and growing it in the guest
+  (`XFS_IOC_FSGROWFSDATA`), as rekernel does, never by `mkfs.xfs`.
+- **Today's users are the migration's.** Until board 18844's subtasks land, `cladefs-lisafsd`,
+  `cladefs-9pd` and `cladefs-nfsd` still run under kwemu (`validate_aarch64_elf` in
+  `cladefs_gofer::runtime` and `cladefs_fskit::volume` checks for them). A change may keep them
+  working, but adds no new use of kwemu. Board 18852 removes kwemu and adds a check that refuses
+  its return.
 
 ## libmachine: the library VMM for the Mac beside Firecracker
 

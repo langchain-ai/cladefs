@@ -10,6 +10,9 @@
 
 #![cfg(target_os = "linux")]
 
+mod common;
+use common::process::SpawnedDaemon;
+
 use cladefs::cladefsd::control::proto::{
     ForkCellRequest, HandOverEphemeralCellRequest, MakeVersionRequest, MigrateEphemeralCellRequest,
     StatCellRequest, SyncCellRequest,
@@ -17,8 +20,8 @@ use cladefs::cladefsd::control::proto::{
 use cladefs::testing::Control;
 use cladefs::{CellClient, CellId, ExtentId, VolatileSlice, VolatileSliceMut};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
 const CAPACITY: u64 = 1 << 31;
 const EXTENT: usize = 1 << 20;
@@ -27,15 +30,6 @@ const EXTENT: usize = 1 << 20;
 const BEFORE: u64 = 300;
 /// Extents written while the migration's rounds run.
 const DURING: u64 = 40;
-
-struct KillOnDrop(Child);
-
-impl Drop for KillOnDrop {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
 
 /// Canonical on-disk cell directory for `cell` on a host rooted at `host_dir`.
 fn cell_dir(host_dir: &Path, cell: CellId) -> PathBuf {
@@ -48,7 +42,7 @@ fn cell_dir(host_dir: &Path, cell: CellId) -> PathBuf {
 /// A daemon of a host: its process, its VM socket, a client of its control API, and its
 /// ephemeral cells' directory.
 struct Daemon {
-    process: KillOnDrop,
+    process: SpawnedDaemon,
     vms: PathBuf,
     control: Control,
     ephemeral: PathBuf,
@@ -89,16 +83,7 @@ fn daemon_logging(
     cfg.bucket.url = Some(format!("file://{}/", bucket.display()));
     cfg.disk.part_cache = true;
     cfg.disk.ephemeral_journal = Some(ephemeral.clone());
-    cfg.disks.push(cladefs::config::DiskEntryConfig {
-        id: Some("disk0".to_owned()),
-        path: disk,
-        cap: None,
-        headroom: None,
-        cache_cap: None,
-        dirty_budget: None,
-        placement: cladefs::config::PlacementSpec::ReadWrite,
-        wal_dir: None,
-    });
+    cfg.disks.push(common::process::disk0(disk));
     cfg.peers.address = Some(peers[0].clone());
     cfg.peers.peers = peers.to_vec();
     cfg.peers.tls_dir = Some(
@@ -125,14 +110,13 @@ fn daemon_logging(
     }
     let config_path = dir.join("cladefs.toml");
     std::fs::write(&config_path, cfg.to_toml_string().unwrap()).unwrap();
-    let process =
-        command.args(["--config", config_path.to_str().unwrap()]).stderr(log).spawn().unwrap();
-    let process = KillOnDrop(process);
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while std::os::unix::net::UnixStream::connect(&vms).is_err() {
-        assert!(Instant::now() < deadline, "the daemon never served");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    command.args(["--config", config_path.to_str().unwrap()]).stderr(log);
+    let process = SpawnedDaemon::start(&mut command, &vms);
+    // The daemon binds the VM socket first. A queued VM connection says nothing
+    // about whether control is listening yet, especially on restart (board 17864).
+    common::process::wait_for_sockets(&[&control], |socket| {
+        format!("the daemon never served control at {}", socket.display())
+    });
     let control = Control::connect(&control).unwrap();
     Daemon { process, vms, control, ephemeral }
 }
@@ -156,8 +140,7 @@ impl Daemon {
 
     /// Kills its process, as a crash does.
     fn kill(&mut self) {
-        let _ = self.process.0.kill();
-        let _ = self.process.0.wait();
+        self.process.reap();
     }
 }
 

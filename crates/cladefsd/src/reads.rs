@@ -116,12 +116,6 @@ impl Trace {
         Self { file, cell, opened_ms, opened: Instant::now(), reads: Mutex::default() }
     }
 
-    /// When the cell opened.
-    #[cfg(test)]
-    fn opened_at(&self) -> Instant {
-        self.opened
-    }
-
     /// The file it is written to.
     pub(super) fn file(&self) -> &Path {
         &self.file

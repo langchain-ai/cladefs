@@ -559,7 +559,7 @@ fn spawn(
             cache_cap: None,
             dirty_budget: None,
             placement: cladefs::config::PlacementSpec::ReadWrite,
-            wal_dir: None,
+            durable: false,
         })
         .collect();
 
@@ -666,6 +666,17 @@ fn spawn(
         cfg.memory.floor = Some(
             cladefs::config::ByteSize::parse(&floor)
                 .map_err(|e| anyhow::anyhow!("CLADEFSD_FLOOR={floor:?}: {e}"))?,
+        );
+    }
+    if let Some((key, disk_private)) = lookup_str("CLADEFSD_DISK_PRIVATE_BYTES")
+        .map(|v| ("CLADEFSD_DISK_PRIVATE_BYTES", v))
+        .or_else(|| {
+            lookup_str("CLADEFS_DISK_PRIVATE_BYTES").map(|v| ("CLADEFS_DISK_PRIVATE_BYTES", v))
+        })
+    {
+        cfg.memory.disk_private_bytes = Some(
+            cladefs::config::ByteSize::parse(&disk_private)
+                .map_err(|e| anyhow::anyhow!("{key}={disk_private:?}: {e}"))?,
         );
     }
 
@@ -1122,7 +1133,7 @@ pub fn shared_cell_path(dir: &Path, name: &str) -> anyhow::Result<PathBuf> {
 /// disk. A daemon owns its cells' directories, which nothing else locks (board 14305): what reads
 /// one behind its back waits so, or reads it as it was before its last commits (board 14456).
 /// StatCell of a cell no VM process has open opens it, waiting for its close, and closes it again.
-fn wait_closed(cladefsd: &Path, cell: cladefs::CellId) -> anyhow::Result<()> {
+pub fn wait_closed(cladefsd: &Path, cell: cladefs::CellId) -> anyhow::Result<()> {
     use cladefs::cladefsd::control::proto::StatCellRequest;
     use std::time::{Duration, Instant};
     let control = control(cladefsd)?;

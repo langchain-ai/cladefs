@@ -85,6 +85,13 @@
 //!   `cladefsd_upload_memory_bytes`: the bytes of objects the cells' uploads hold in memory,
 //!   every cell's together, now and at most, and their budget, `CLADEFSD_UPLOAD_MEMORY`
 //!   (`crate::bucket::upload_memory`, TASK-317).
+//! - cladefs (board 17254): host-wide upload dispatch, stall, framing, and commit-seal metrics
+//!   with zero per-cell or per-sandbox labels: `cladefsd_upload_puts_in_flight`,
+//!   `cladefsd_upload_puts_limit`, `cladefsd_upload_put_duration_seconds`,
+//!   `cladefsd_upload_put_bytes`, `cladefsd_upload_lag_wait_seconds_total`,
+//!   `cladefsd_upload_budget_wait_seconds_total`, `cladefsd_segment_framing_duration_seconds`,
+//!   `cladefsd_segment_framings_total{mode}`, `cladefsd_segment_framing_bytes_total{mode}`,
+//!   `cladefsd_commit_sealed_extents_total{kind}`, and `cladefsd_commit_sealed_bytes_total{kind}`.
 //! - cladefs: `cladefsd_part_cache_bytes` and `cladefsd_part_cache_capacity_bytes`: what
 //!   the host's part cache keeps and its budget, `CLADEFSD_PART_CACHE_BYTES` (TASK-406.1): 0
 //!   until a cell opens it, or if the daemon keeps none (board 8561).
@@ -173,6 +180,11 @@
 //!   queue full) and whose export failed (`super::otel::batch`).
 //! - `cladefsd_stream_accept_retries_total`: guest stream listener accepts backed off and retried
 //!   on transient resource exhaustion (`EMFILE`/`ENFILE`/`ENOBUFS`/`ENOMEM`, board 14983).
+//! - Linux F_DISK exposes `cladefsd_disk_commit_queued_bytes`, `cladefsd_disk_commit_inflight_bytes`,
+//!   `cladefsd_disk_commit_lag_seconds`, and `cladefsd_disk_attached_commit_failures_total`
+//!   per VM, disk, cell and tenant. `cladefsd_disk_allotment_headroom_bytes` includes
+//!   reservations and is shared across disks on that allotment, so never sum it.
+//!   `cladefsd_disk_commit_failures_total` survives detach, by error class.
 //! - `cladefsd_disk_commits_total`, `cladefsd_disk_committed_bytes_total`,
 //!   `cladefsd_disk_wp_faults_total`, `cladefsd_disk_reclaimed_nodes_total`,
 //!   `cladefsd_disk_reclaimed_bytes_total`, `cladefsd_disk_commit_phase_seconds_total{phase}`,
@@ -593,7 +605,7 @@ fn render_rest(daemon: &Daemon, mut out: String, mut laps: Laps) -> String {
         let name = "cladefsd_wal_info";
         let _ = writeln!(
             out,
-            "# HELP {name} The daemon's open POSIX WAL volumes, by managed disk and persistent RFC 9562 UUIDv7."
+            "# HELP {name} The daemon's open durable volumes, by managed disk and persistent RFC 9562 UUIDv7."
         );
         let _ = writeln!(out, "# TYPE {name} gauge");
         for entry in wals {
@@ -603,29 +615,6 @@ fn render_rest(daemon: &Daemon, mut out: String, mut laps: Laps) -> String {
                 "{name}{{disk=\"{disk}\",wal_id=\"{}\"}} 1",
                 bucket_cell::layout::format_wal_uuid(entry.wal.id())
             );
-        }
-        let used = "cladefsd_wal_used_bytes";
-        family(
-            &mut out,
-            used,
-            "gauge",
-            "Pre-extended bytes allocated across live (closed + active) POSIX WAL segments.",
-        );
-        for entry in wals {
-            let disk = label_value(entry.metric_label());
-            let _ = writeln!(out, "{used}{{disk=\"{disk}\"}} {}", entry.wal.allocated_bytes());
-        }
-        let max = "cladefsd_wal_max_bytes";
-        family(
-            &mut out,
-            max,
-            "gauge",
-            "Configured or auto-sized soft byte budget for each POSIX WAL (0 if uncapped).",
-        );
-        for entry in wals {
-            let disk = label_value(entry.metric_label());
-            let _ =
-                writeln!(out, "{max}{{disk=\"{disk}\"}} {}", entry.wal.max_bytes().unwrap_or(0));
         }
         let samples: Vec<(&str, bucket_cell::host_disk::Sample)> = wals
             .iter()
@@ -805,7 +794,9 @@ fn render_rest(daemon: &Daemon, mut out: String, mut laps: Laps) -> String {
         let _ = writeln!(out, "{name} {value}");
     }
 
-    // cladefs: what the uploads hold of the objects they upload (TASK-317).
+    // cladefs: what the uploads hold of the objects they upload (TASK-317), plus host-wide upload
+    // dispatch, per-PUT latency/size histograms, lag/budget wait counters, segment framing, and
+    // commit-seal copy-vs-new totals (board 17254).
     let memory = cladefs_core::bucket::upload_memory_on(&daemon.host);
     for (name, help, value) in [
         (
@@ -828,6 +819,7 @@ fn render_rest(daemon: &Daemon, mut out: String, mut laps: Laps) -> String {
         let _ = writeln!(out, "# TYPE {name} gauge");
         let _ = writeln!(out, "{name} {value}");
     }
+    render_upload_dispatch(daemon, &mut out);
 
     // cladefs: what the part cache keeps, and its budget (TASK-406.1): 0 until a cell opens it, or
     // if there is none, so that its series are there from the start (board 8561).
@@ -1386,6 +1378,133 @@ fn single(out: &mut String, name: &str, kind: &str, help: &str, value: impl std:
     let _ = writeln!(out, "{name} {value}");
 }
 
+/// Renders an unlabelled Prometheus histogram whose `buckets` are non-cumulative per-bound counts
+/// and `count` is their sum including the `+Inf` overflow bucket (board 8561, board 17254).
+fn render_histogram<B: std::fmt::Display>(
+    out: &mut String,
+    name: &str,
+    help: &str,
+    bounds: &[B],
+    buckets: &[u64],
+    count: u64,
+    sum: impl std::fmt::Display,
+) {
+    family(out, name, "histogram", help);
+    let mut cumulative = 0u64;
+    for (bound, bucket) in bounds.iter().zip(buckets) {
+        cumulative = cumulative.saturating_add(*bucket);
+        let _ = writeln!(out, "{name}_bucket{{le=\"{bound}\"}} {cumulative}");
+    }
+    let _ = writeln!(out, "{name}_bucket{{le=\"+Inf\"}} {count}");
+    let _ = writeln!(out, "{name}_sum {sum}");
+    let _ = writeln!(out, "{name}_count {count}");
+}
+
+/// Appends host-wide upload dispatch, PUT latency/size histograms, lag/budget wait counters,
+/// segment framing histograms/counters, and commit-seal copied-vs-new counters (board 17254).
+/// Every family is host-scoped with zero per-cell or per-sandbox labels.
+fn render_upload_dispatch(daemon: &Daemon, out: &mut String) {
+    let upload = cladefs_core::bucket::upload_budget_stats_on(&daemon.host);
+    let local = daemon.host.local().upload_metrics();
+
+    single(
+        out,
+        "cladefsd_upload_puts_in_flight",
+        "gauge",
+        "Object-storage upload PUTs currently in flight across all cells on this host.",
+        upload.puts.puts_in_flight,
+    );
+    single(
+        out,
+        "cladefsd_upload_puts_limit",
+        "gauge",
+        "Maximum concurrent object-storage upload PUTs allowed by this host's upload budget.",
+        upload.limits.requests,
+    );
+    render_histogram(
+        out,
+        "cladefsd_upload_put_duration_seconds",
+        "Duration of completed object-storage upload PUTs on this host, in seconds.",
+        &bucket_cell::fetch::UPLOAD_PUT_DURATION_BOUNDS_SECS,
+        &upload.puts.duration_buckets,
+        upload.puts.duration_count,
+        upload.puts.duration_ns as f64 / 1e9,
+    );
+    render_histogram(
+        out,
+        "cladefsd_upload_put_bytes",
+        "Payload size of completed object-storage upload PUTs on this host, in bytes.",
+        &bucket_cell::fetch::UPLOAD_PUT_BYTES_BOUNDS,
+        &upload.puts.bytes_buckets,
+        upload.puts.bytes_count,
+        upload.puts.bytes_sum,
+    );
+    single(
+        out,
+        "cladefsd_upload_lag_wait_seconds_total",
+        "counter",
+        "Cumulative time commits spent waiting at the upload lag bound on this host, in seconds.",
+        local.lag_wait_ns as f64 / 1e9,
+    );
+    let budget_wait_ns = upload.budget.wait_ns_demand.saturating_add(upload.budget.wait_ns_ahead);
+    single(
+        out,
+        "cladefsd_upload_budget_wait_seconds_total",
+        "counter",
+        "Cumulative time uploads spent waiting for this host's upload byte/request budget, in seconds.",
+        budget_wait_ns as f64 / 1e9,
+    );
+
+    render_histogram(
+        out,
+        "cladefsd_segment_framing_duration_seconds",
+        "Duration of closed segment framings on this host, in seconds.",
+        &local_cell::SEGMENT_FRAMING_DURATION_BOUNDS_SECS,
+        &local.framing_duration_buckets,
+        local.framing_duration_count,
+        local.framing_duration_ns as f64 / 1e9,
+    );
+    let name = "cladefsd_segment_framings_total";
+    family(
+        out,
+        name,
+        "counter",
+        "Closed segments framed on this host, by mode (in_place vs copy).",
+    );
+    let _ = writeln!(out, "{name}{{mode=\"in_place\"}} {}", local.framings_in_place);
+    let _ = writeln!(out, "{name}{{mode=\"copy\"}} {}", local.framings_copy);
+
+    let name = "cladefsd_segment_framing_bytes_total";
+    family(
+        out,
+        name,
+        "counter",
+        "Logical segment bytes framed on this host, by mode (in_place vs copy).",
+    );
+    let _ = writeln!(out, "{name}{{mode=\"in_place\"}} {}", local.framing_bytes_in_place);
+    let _ = writeln!(out, "{name}{{mode=\"copy\"}} {}", local.framing_bytes_copy);
+
+    let name = "cladefsd_commit_sealed_extents_total";
+    family(
+        out,
+        name,
+        "counter",
+        "Open extents sealed by commits on this host, by kind (new in-place vs copied).",
+    );
+    let _ = writeln!(out, "{name}{{kind=\"new\"}} {}", local.sealed_extents_new);
+    let _ = writeln!(out, "{name}{{kind=\"copied\"}} {}", local.sealed_extents_copied);
+
+    let name = "cladefsd_commit_sealed_bytes_total";
+    family(
+        out,
+        name,
+        "counter",
+        "Bytes of open extents sealed by commits on this host, by kind (new in-place vs copied).",
+    );
+    let _ = writeln!(out, "{name}{{kind=\"new\"}} {}", local.sealed_bytes_new);
+    let _ = writeln!(out, "{name}{{kind=\"copied\"}} {}", local.sealed_bytes_copied);
+}
+
 /// cladefs: the metrics of the daemon's live migrations, its FUSE mount of cells, its page cache,
 /// its memory governor's state and its spans exported, appended to `out` (board 8565): each there
 /// from the daemon's start, 0 until it has any.
@@ -1564,6 +1683,8 @@ fn render_subsystems(daemon: &Daemon, out: &mut String) {
         daemon.stream_accept_retries.load(Ordering::Relaxed),
     );
     render_disk(out);
+    #[cfg(all(target_os = "linux", not(madsim)))]
+    daemon.memory_backends.render_disk_metrics(out);
 }
 
 /// Appends live `F_DISK` commit and `BlockDevice::flush` phase counters to `out` (board 15485).
@@ -1846,4 +1967,46 @@ pub(super) fn parsed(page: &str) -> Result<Vec<String>, String> {
     let mut families: Vec<String> = exposition.families.into_keys().collect();
     families.sort_unstable();
     Ok(families)
+}
+
+#[cfg(test)]
+mod upload_dispatch_metrics_tests {
+    use super::*;
+
+    /// Board 17254: all host-wide upload dispatch, framing, and commit-seal families render from
+    /// daemon start with valid Prometheus syntax and zero per-cell cardinality.
+    #[test]
+    fn upload_dispatch_families_render_valid_prometheus_from_start() {
+        let daemon = Daemon::with_host(cladefs_core::Host::new());
+        let page = render_on(&daemon);
+        let families = parsed(&page).expect("rendered metrics must parse as valid Prometheus text");
+        for expected in [
+            "cladefsd_upload_puts_in_flight",
+            "cladefsd_upload_puts_limit",
+            "cladefsd_upload_put_duration_seconds",
+            "cladefsd_upload_put_bytes",
+            "cladefsd_upload_lag_wait_seconds_total",
+            "cladefsd_upload_budget_wait_seconds_total",
+            "cladefsd_segment_framing_duration_seconds",
+            "cladefsd_segment_framings_total",
+            "cladefsd_segment_framing_bytes_total",
+            "cladefsd_commit_sealed_extents_total",
+            "cladefsd_commit_sealed_bytes_total",
+        ] {
+            assert!(
+                families.iter().any(|name| name == expected),
+                "missing Prometheus family {expected} in render_on output"
+            );
+            for line in page.lines().filter(|line| line.starts_with(expected)) {
+                assert!(
+                    !line.contains("cell="),
+                    "host-wide family {expected} must not carry a per-cell label: {line}"
+                );
+            }
+        }
+        assert!(
+            page.lines().any(|line| line == "cladefsd_upload_puts_limit 64"),
+            "expected cladefsd_upload_puts_limit 64"
+        );
+    }
 }

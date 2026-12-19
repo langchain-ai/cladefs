@@ -8,7 +8,7 @@
 //! ([`super::uffd`] is Linux's).
 //!
 //! The window's pages are mapped into the guest as the window maps them, read-only and
-//! executable, from the arenas' memory objects, mapped into this process run by run: the guest
+//! executable, from the arenas' memory objects, mapped into this process by slab: the guest
 //! shares the daemon's cached pages, as the host's buffer cache holds them. A guest's access to a
 //! page the window hasn't mapped exits to the VMM, which hands it here ([`HvfSecondStage::fault`]):
 //! the daemon names the page ([`Faults::fault_page`]), its mapping comes back over the wire before
@@ -37,11 +37,15 @@ pub use ram::{GuestRam, HvfRamStage};
 use super::{Access, Anew, Faults, Private, SecondStage, map_unit};
 use crate::error::{Errno, Error, Result};
 use crate::pages::{ArenaId, PhysLocation, page_size};
+use crate::slabs::SLAB;
 use std::collections::BTreeMap;
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+// HVF runs outside the simulation. The VMM reads the same arena descriptor it maps into the guest.
+use std::fs::File;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::fs::FileExt;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 /// A window's second stage on Hypervisor.framework: a DAX window's, which maps pages into the
 /// guest alone ([`HvfSecondStage`]), or a memory cell's as the guest's RAM, which the VMM's
@@ -242,17 +246,56 @@ pub trait GuestMemory: Send + Sync {
     fn unmap(&self, offset: u64, len: u64) -> std::io::Result<()>;
 }
 
-/// A run of an arena's memory object mapped into this process, read-only, which the guest maps
-/// units of. Unmapped once no unit maps it.
+/// A private arena mapping. The last read-only guest unit releases it.
 struct HostRun {
     addr: NonNull<u8>,
     len: usize,
 }
 
-// SAFETY: An address range of this process's, which only the guest accesses through its mapping.
+// SAFETY: The guest only reads. The stage refreshes unreferenced units under its lock.
 unsafe impl Send for HostRun {}
 // SAFETY: As above.
 unsafe impl Sync for HostRun {}
+
+impl HostRun {
+    /// Darwin can preserve old bytes when the daemon fills or recycles a page after mmap.
+    /// Refresh stale units in this private snapshot. Replacing the whole slab on a mismatch
+    /// retains a mapping per fault when writes and faults alternate (board 18697).
+    fn refresh(
+        &self,
+        file: &File,
+        phys: PhysLocation,
+        len: u64,
+        state: &State,
+    ) -> std::io::Result<()> {
+        let start = (phys.offset % SLAB) as usize;
+        let len = len as usize;
+        assert!(start <= self.len && len <= self.len - start);
+        let mut buf = [0u8; 16 * 1024];
+        let unit = map_unit() as usize;
+        for done in (0..len).step_by(buf.len()) {
+            let n = buf.len().min(len - done);
+            file.read_exact_at(&mut buf[..n], phys.offset + done as u64)?;
+            for (i, bytes) in buf[..n].chunks_exact(unit).enumerate() {
+                let delta = done + i * unit;
+                // SAFETY: The request fits this slab. The stage lock excludes other writers.
+                let dst = unsafe { self.addr.as_ptr().add(start + delta) };
+                if unsafe { std::slice::from_raw_parts(dst, unit) } == bytes {
+                    continue;
+                }
+                // Never repair through a live guest alias, even if the arena changes.
+                if state.aliases.contains_key(&(self.addr.addr().get(), phys.offset + delta as u64))
+                {
+                    return Err(std::io::Error::other("live HVF arena unit changed"));
+                }
+                // SAFETY: No guest maps this unit. The private write cannot change the
+                // daemon's file or touch a neighbour in the same 16 KiB host page.
+                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, unit) };
+            }
+        }
+        Ok(())
+    }
+}
 
 impl Drop for HostRun {
     fn drop(&mut self) {
@@ -308,6 +351,11 @@ impl Unit {
 
 /// What the window's units are, the units not here being unmapped.
 struct State {
+    /// At most one weak entry per physical slab touched. Only guest units keep a mapping live.
+    slabs: BTreeMap<(ArenaId, u64), Weak<HostRun>>,
+    /// Guest references by mapping base and arena offset. A run crossing slabs can hold
+    /// the same physical unit through an independent snapshot.
+    aliases: BTreeMap<(usize, u64), u64>,
     units: BTreeMap<u64, Unit>,
     /// Number of entries in `units` currently mapped in the guest (`Unit::is_mapped()`), kept in
     /// sync by [`Self::insert_unit`] and [`Self::remove_unit`] so [`HvfSecondStage::installed`]
@@ -329,13 +377,24 @@ struct State {
 
 impl State {
     fn insert_unit(&mut self, at: u64, unit: Unit) {
-        let new_mapped = u64::from(unit.is_mapped());
-        let old_mapped = self.units.insert(at, unit).map_or(0, |old| u64::from(old.is_mapped()));
-        self.mapped_units = self.mapped_units + new_mapped - old_mapped;
+        self.remove_unit(at);
+        if let Unit::Named { _run, phys } = &unit {
+            *self.aliases.entry((_run.addr.addr().get(), phys.offset)).or_default() += 1;
+        }
+        self.mapped_units += u64::from(unit.is_mapped());
+        self.units.insert(at, unit);
     }
 
     fn remove_unit(&mut self, at: u64) -> Option<Unit> {
         let old = self.units.remove(&at)?;
+        if let Unit::Named { _run, phys } = &old {
+            let key = (_run.addr.addr().get(), phys.offset);
+            let count = self.aliases.get_mut(&key).expect("named unit has an arena reference");
+            *count -= 1;
+            if *count == 0 {
+                self.aliases.remove(&key);
+            }
+        }
         if old.is_mapped() {
             self.mapped_units -= 1;
         }
@@ -400,7 +459,7 @@ pub struct HvfSecondStage {
     unit: u64,
     guest: Arc<dyn GuestMemory>,
     /// The arenas' memory objects, which the window's pages are of.
-    memories: Vec<(ArenaId, OwnedFd)>,
+    memories: Vec<(ArenaId, File)>,
     /// Its private memory, of `most` host pages at most, once it copies on write.
     private: OnceLock<(PrivateMemory, u64)>,
     state: Mutex<State>,
@@ -437,9 +496,11 @@ impl HvfSecondStage {
             size,
             unit,
             guest,
-            memories,
+            memories: memories.into_iter().map(|(id, fd)| (id, File::from(fd))).collect(),
             private: OnceLock::new(),
             state: Mutex::new(State {
+                slabs: BTreeMap::new(),
+                aliases: BTreeMap::new(),
                 units: BTreeMap::new(),
                 mapped_units: 0,
                 private: BTreeMap::new(),
@@ -782,7 +843,7 @@ impl HvfSecondStage {
             state.insert_unit(at, Unit::Private(PrivateState::MappedRw));
         }
         for (at, phys) in named {
-            let Some((fd, _)) = self.memory(phys.arena) else {
+            let Some(file) = self.memory(phys.arena) else {
                 log::error!("privatizing DAX unit at {at:#x}: unknown arena {:?}", phys.arena);
                 return Err(Errno::EIO);
             };
@@ -794,7 +855,7 @@ impl HvfSecondStage {
                     self.unit as usize,
                 )
             };
-            super::read_at(fd, bytes, phys.offset);
+            super::read_at(file.as_raw_fd(), bytes, phys.offset);
             if let Err(err) = self.guest.unmap(at, self.unit) {
                 log::error!("unmapping shared DAX unit at {at:#x} for copy-on-write: {err}");
                 return Err(Errno::EIO);
@@ -842,34 +903,60 @@ impl HvfSecondStage {
         self.copies[2].fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
 
-    /// The descriptor of `arena`'s memory object, and whether it is read-only.
-    fn memory(&self, arena: ArenaId) -> Option<(RawFd, bool)> {
-        let fd = self.memories.iter().find(|(given, _)| *given == arena)?.1.as_raw_fd();
-        // SAFETY: Plain system call on a descriptor the stage holds.
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-        Some((fd, flags >= 0 && flags & libc::O_ACCMODE == libc::O_RDONLY))
+    fn memory(&self, arena: ArenaId) -> Option<&File> {
+        self.memories.iter().find(|(given, _)| *given == arena).map(|(_, file)| file)
     }
 
-    /// Maps the `len` bytes of `phys`'s arena at its offset into this process, read-only: the run
-    /// the guest maps them from, and where they start in it.
-    ///
-    /// Uses `MAP_PRIVATE` rather than `MAP_SHARED` (board 15776): VM processes receive read-only
-    /// (`O_RDONLY`) arena descriptors (board 13541), and macOS Hypervisor.framework's `hv_vm_map`
-    /// returns `HV_ERROR` (`0xfae94001`) on `MAP_SHARED` mappings of `O_RDONLY` files. Arena runs
-    /// are written by the daemon before `StageOp::Map` and stay immutable while mapped, and every
-    /// `StageOp::Map` installs a fresh `HostRun` mapped `PROT_READ` and stage-2 read-only
-    /// (`write = false`), so neither host nor guest writes through `HostRun`.
-    fn host_run(
+    /// Share a host mapping across the separate faults for one slab (board 18475). The arena
+    /// grows in whole slabs. Only the requested bytes enter the guest, and each unit still
+    /// pins its backing until guest unmap succeeds. A run crossing slabs keeps its own mapping.
+    fn backing(
         &self,
+        state: &mut State,
         phys: PhysLocation,
         len: u64,
     ) -> std::io::Result<(Arc<HostRun>, NonNull<u8>)> {
-        let Some((fd, _)) = self.memory(phys.arena) else {
+        let Some(file) = self.memory(phys.arena) else {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 format!("mapping {len:#x} bytes: arena {:?} is not among the window's", phys.arena),
             ));
         };
+        let delta = phys.offset % SLAB;
+        if len > SLAB - delta {
+            return Self::host_run(file, phys, len);
+        }
+        let offset = phys.offset - delta;
+        let key = (phys.arena, offset);
+        let run = match state.slabs.get(&key).and_then(Weak::upgrade) {
+            Some(run) => {
+                run.refresh(file, phys, len, state)?;
+                run
+            }
+            None => {
+                let (run, _) = Self::host_run(file, PhysLocation { offset, ..phys }, SLAB)?;
+                state.slabs.insert(key, Arc::downgrade(&run));
+                run
+            }
+        };
+        // SAFETY: The slab starts on a host page boundary and contains delta..delta+len.
+        let host = unsafe { NonNull::new_unchecked(run.addr.as_ptr().add(delta as usize)) };
+        Ok((run, host))
+    }
+
+    /// Maps the `len` bytes of `phys`'s arena at its offset into this process: the run
+    /// the guest maps them from, and where they start in it.
+    ///
+    /// Uses `MAP_PRIVATE` rather than `MAP_SHARED` (board 15776): VM processes receive read-only
+    /// (`O_RDONLY`) arena descriptors (board 13541), and macOS Hypervisor.framework's `hv_vm_map`
+    /// returns `HV_ERROR` (`0xfae94001`) on `MAP_SHARED` mappings of `O_RDONLY` files. Arena runs
+    /// are written by the daemon before `StageOp::Map` and stay immutable while mapped, and each
+    /// guest mapping is stage-2 read-only. Only the host can refresh stale private bytes.
+    fn host_run(
+        file: &File,
+        phys: PhysLocation,
+        len: u64,
+    ) -> std::io::Result<(Arc<HostRun>, NonNull<u8>)> {
         let host_page = page_size();
         let from = phys.offset - phys.offset % host_page;
         let delta = (phys.offset - from) as usize;
@@ -891,15 +978,16 @@ impl HvfSecondStage {
                     ),
                 )
             })?;
-        // SAFETY: A new read-only private mapping of an open descriptor's object, whose result is
-        // checked.
+        // SAFETY: A new private mapping of an open read-only descriptor, checked below.
+        // Host writes refresh unaliased units and cannot modify the file. The guest only
+        // receives read-only mappings of these bytes.
         let addr = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
                 mapped,
-                libc::PROT_READ,
+                libc::PROT_READ | libc::PROT_WRITE,
                 libc::MAP_PRIVATE,
-                fd,
+                file.as_raw_fd(),
                 from as libc::off_t,
             )
         };
@@ -1240,7 +1328,7 @@ impl HvfSecondStage {
                 state.remove_unit(at);
             }
         }
-        let (run, host) = self.host_run(phys, len)?;
+        let (run, host) = self.backing(&mut state, phys, len)?;
         // Collect contiguous runs of non-private units to map, then insert into `state.units` only
         // after each `guest.map` call succeeds so a failure leaves `state.units` accurate.
         let mut to_map: Vec<(u64, u64)> = Vec::new();
@@ -1408,5 +1496,106 @@ impl Drop for HvfSecondStage {
                 std::mem::forget(private);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Guest(Mutex<BTreeMap<u64, (usize, u8)>>);
+
+    impl GuestMemory for Guest {
+        unsafe fn map(
+            &self,
+            offset: u64,
+            host: NonNull<u8>,
+            len: u64,
+            write: bool,
+        ) -> std::io::Result<()> {
+            assert!(!write);
+            assert_eq!(len, map_unit());
+            // SAFETY: GuestMemory::map gives us a readable unit for this call.
+            let byte = unsafe { host.as_ptr().read_volatile() };
+            self.0.lock().unwrap().insert(offset, (host.as_ptr() as usize, byte));
+            Ok(())
+        }
+
+        fn unmap(&self, offset: u64, len: u64) -> std::io::Result<()> {
+            self.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|at, _| !(offset..offset + len).contains(at));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn separate_faults_share_one_slab_and_see_recycled_pages() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        file.as_file().set_len(SLAB).unwrap();
+        let reader = std::fs::File::open(file.path()).unwrap();
+        let guest = Arc::new(Guest::default());
+        let stage =
+            HvfSecondStage::new(SLAB, vec![(ArenaId::DEFAULT, reader.into())], guest.clone())
+                .unwrap();
+        let unit = map_unit();
+        let run = |state: &State, at| match &state.units[&at] {
+            Unit::Named { _run, .. } => Arc::as_ptr(_run),
+            _ => panic!("expected arena backing"),
+        };
+        let fault = |offset| {
+            stage.try_map(offset, PhysLocation { arena: ArenaId::DEFAULT, offset }, unit).unwrap()
+        };
+        for offset in (0..SLAB / unit).rev().map(|i| i * unit) {
+            file.as_file().write_all_at(&[(offset / unit) as u8], offset).unwrap();
+        }
+        for offset in (0..SLAB / unit).rev().map(|i| i * unit) {
+            fault(offset);
+        }
+        {
+            let state = stage.state.lock().unwrap();
+            let pages = guest.0.lock().unwrap();
+            for (&at, &(addr, byte)) in pages.iter() {
+                assert_eq!(run(&state, at), run(&state, 0), "one mapping per slab");
+                assert_eq!(addr, pages[&0].0 + at as usize);
+                assert_eq!(byte, (at / unit) as u8);
+            }
+        }
+        // Keep other units live while recycling the first host page.
+        stage.try_unmap(0, page_size(), Private::Keep).unwrap();
+        file.as_file().write_all_at(&[99], 0).unwrap();
+        fault(0);
+        assert_eq!(guest.0.lock().unwrap()[&0].1, 99);
+        // Interleave writes and faults so a private snapshot predates later writes.
+        stage.try_unmap(0, SLAB, Private::Keep).unwrap();
+        for offset in (0..SLAB / unit).rev().map(|i| i * unit) {
+            let value = (offset / unit) as u8 ^ 0xff;
+            file.as_file().write_all_at(&[value], offset).unwrap();
+            fault(offset);
+            assert_eq!(guest.0.lock().unwrap()[&offset].1, value);
+            let state = stage.state.lock().unwrap();
+            assert_eq!(
+                run(&state, offset),
+                run(&state, SLAB - unit),
+                "interleaved fills share the slab"
+            );
+        }
+
+        // Two guest offsets alias the same refreshed unit. Removing one must not allow
+        // a stale fill to rewrite the other. Keep the rest of the slab live throughout.
+        let alias = page_size();
+        let phys = PhysLocation { arena: ArenaId::DEFAULT, offset: 0 };
+        stage.try_map(alias, phys, unit).unwrap();
+        stage.try_unmap(0, page_size(), Private::Keep).unwrap();
+        file.as_file().write_all_at(&[42], 0).unwrap();
+        assert!(stage.try_map(0, phys, unit).is_err());
+        let addr = guest.0.lock().unwrap()[&alias].0;
+        // SAFETY: The alias is still mapped and no other thread uses this fixture.
+        assert_eq!(unsafe { (addr as *const u8).read_volatile() }, 0xff);
+        stage.try_unmap(alias, page_size(), Private::Keep).unwrap();
+        fault(0);
+        assert_eq!(guest.0.lock().unwrap()[&0].1, 42);
     }
 }

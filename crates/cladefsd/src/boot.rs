@@ -38,6 +38,122 @@ pub(super) async fn boot_embedded(
     boot_embedded_with_vars(daemon, config, Vec::new()).await
 }
 
+/// Inspects a canonical disk or shared-volume root for a legacy POSIX WAL ring (`<root>/wal.sb`
+/// or `<root>/wal/wal.sb`), refusing symlinks, cross-device mounts, or ambiguous layouts where
+/// both locations hold a `wal.sb`.
+fn resolve_legacy_wal_dir(
+    label: &str,
+    canonical_root: &std::path::Path,
+    root_dev: u64,
+) -> anyhow::Result<std::path::PathBuf> {
+    let wal_candidate: std::path::PathBuf = canonical_root.join("wal").components().collect();
+    let (canonical_wal, wal_dev) = match host_fs::symlink_metadata(&wal_candidate) {
+        Ok(meta) => {
+            anyhow::ensure!(
+                !meta.file_type().is_symlink(),
+                "{label}: legacy WAL directory ({}) cannot be a symlink (H2)",
+                wal_candidate.display(),
+            );
+            let cw = host_fs::canonicalize(&wal_candidate).with_context(|| {
+                format!("canonicalizing legacy WAL dir for {label} ({})", wal_candidate.display())
+            })?;
+            let dev = {
+                use host_fs::MetadataExt as _;
+                host_fs::metadata(&cw).with_context(|| format!("stating {}", cw.display()))?.dev()
+            };
+            (cw, Some(dev))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (wal_candidate, None),
+        Err(err) => {
+            return Err(
+                anyhow::Error::new(err).context(format!("stating {}", wal_candidate.display()))
+            );
+        }
+    };
+    anyhow::ensure!(
+        canonical_wal == canonical_root.join("wal") && wal_dev.is_none_or(|d| d == root_dev),
+        "{label}: legacy WAL directory ({}) cannot be on a different filesystem than disk root ({})",
+        canonical_wal.display(),
+        canonical_root.display(),
+    );
+
+    let has_sb = |dir: &std::path::Path| -> anyhow::Result<bool> {
+        let sb = dir.join("wal.sb");
+        match host_fs::symlink_metadata(&sb) {
+            Ok(meta) => {
+                anyhow::ensure!(
+                    !meta.file_type().is_symlink(),
+                    "{label}: legacy WAL superblock ({}) cannot be a symlink (H2)",
+                    sb.display(),
+                );
+                Ok(true)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(anyhow::Error::new(err).context(format!("stating {}", sb.display()))),
+        }
+    };
+
+    let root_has_sb = has_sb(canonical_root)?;
+    let subdir_has_sb = wal_dev.is_some() && has_sb(&canonical_wal)?;
+    anyhow::ensure!(
+        !(root_has_sb && subdir_has_sb),
+        "{label}: ambiguous legacy WAL layout — found both {} and {}",
+        canonical_root.join("wal.sb").display(),
+        canonical_wal.join("wal.sb").display(),
+    );
+    if root_has_sb { Ok(canonical_root.to_path_buf()) } else { Ok(canonical_wal) }
+}
+
+async fn open_volume(
+    daemon: &Arc<Daemon>,
+    root: &std::path::Path,
+    legacy: &std::path::Path,
+) -> anyhow::Result<Arc<local_cell::wal_volume::WalVolume>> {
+    tokio::select! {
+        biased;
+        _ = crate::drain::started(daemon) => anyhow::bail!("draining during volume open"),
+        opened = local_cell::wal_volume::WalVolume::open_with_bucket(root, Some(legacy), legacy_bucket(daemon)) => opened,
+    }
+}
+
+/// Retires the legacy ring a disk that isn't durable may hold, once the bucket holds every
+/// commit in it, as [`open_volume`] does a durable disk's, without making the disk a volume
+/// (board 18528). The daemon keeps the ring, and so its `wal.lock`, in `Daemon::legacy_rings`.
+async fn retire_legacy(daemon: &Arc<Daemon>, legacy: &std::path::Path) -> anyhow::Result<()> {
+    let Some(ring) = local_cell::wal_volume::LegacyRing::lock(legacy).await? else {
+        return Ok(());
+    };
+    tokio::select! {
+        biased;
+        _ = crate::drain::started(daemon) => anyhow::bail!("draining during legacy WAL check"),
+        retired = ring.verify_and_retire(legacy_bucket(daemon)) => retired?,
+    }
+    daemon.legacy_rings.lock().unwrap().push(ring);
+    Ok(())
+}
+
+fn legacy_bucket(
+    daemon: &Arc<Daemon>,
+) -> impl FnOnce() -> anyhow::Result<(
+    Arc<bucket_cell::routed::RoutedBucket>,
+    Arc<bucket_cell::keys::CachingKms>,
+)> + '_ {
+    move || {
+        let bucket = crate::storage::daemon_bucket_on(daemon)
+            .map_err(|err| anyhow::anyhow!("opening home bucket for legacy WAL: {err}"))?;
+        let kms = cladefs_core::bucket::kms_on(&daemon.host)
+            .map_err(|err| anyhow::anyhow!("opening KMS for legacy WAL: {err}"))?;
+        Ok((bucket, kms))
+    }
+}
+
+/// The longest a booting daemon waits for its BUGGIFY's late start: past the 1.5 s a migration's
+/// prepares to it take to give up (`migration::PREPARE_TRIES`). Every boot may wait it, a boot
+/// started again after a failed one too, so that a try of a host whose boot fails costs up to 15 s
+/// (madsim's 1 to 10 s restart, then this): four tries fit in the minute a madsim test gives a
+/// host's control API to answer (`STARTED_WITHIN`), against six without it.
+const LATE_BOOT_HOLD: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// As [`boot_embedded`], additionally supplying per-daemon `(NAME, VALUE)` credential/option
 /// overrides (for example from `--env-file`) without mutating the process environment.
 pub(super) async fn boot_embedded_with_vars(
@@ -45,6 +161,12 @@ pub(super) async fn boot_embedded_with_vars(
     mut config: cladefs_config::Config,
     extra_vars: Vec<(String, String)>,
 ) -> anyhow::Result<()> {
+    // cladefs: BUGGIFY (board 17462): the daemon booting late, as a slow supervisor, image pull or
+    // disk mount starts one host's process after its peers', so that a peer names it, and a
+    // manager asks of it, before it serves: a migration to it answered `ENOTCONN` meanwhile.
+    if bucket_cell::buggify!(0.5) {
+        bucket_cell::buggify::hold(LATE_BOOT_HOLD).await;
+    }
     // Allow an orchestrator (e.g. systemd drop-in or `--env-file`) to inject the placement
     // fencing token via `CLADEFSD_TOKEN` when `[daemon].token` is omitted from the static TOML file.
     if config.daemon.token.is_none() {
@@ -85,10 +207,6 @@ pub(super) async fn boot_embedded_with_vars(
     // Apply all host-wide memory and upload settings BEFORE opening the bucket or starting any
     // background thread (e.g. the stats thread started by `daemon_bucket_on`) so nothing can
     // observe or lock default values before config is applied (board 5390).
-    if let Some(upload_mem) = config.bucket.upload_memory {
-        cladefs_core::bucket::set_upload_memory_on(&daemon.host, upload_mem.bytes())
-            .map_err(anyhow::Error::msg)?;
-    }
     if let Some(secs) = config.bucket.upload_interval_secs {
         // Once initialized, keep the first registration.
         let _ = daemon.default_upload_interval.set(Duration::from_secs(secs));
@@ -97,12 +215,27 @@ pub(super) async fn boot_embedded_with_vars(
         // Once initialized, keep the first registration.
         let _ = daemon.disk_private_bytes.set(disk_private.bytes());
     }
-    let governed = if let Some(memory) = config.memory.bytes {
+    // cladefs: a daemon given its memory governed within it as within a constant allowance, its
+    // work's bounds scaled to it ([`crate::governor::FixedBudget`], board 17698).
+    let fixed = config.memory.bytes.map(|memory| {
+        crate::governor::FixedBudget::of(
+            memory.bytes(),
+            config.bucket.upload_memory.map(cladefs_config::ByteSize::bytes),
+        )
+    });
+    let (memory, governed) = if let Some(budget) = fixed {
         cladefs_core::pages::configure_on(
             &daemon.host,
-            cladefs_core::pages::Config::with_memory(memory.bytes()),
+            cladefs_core::pages::Config::with_memory(budget.caches),
         )?;
-        false
+        daemon.host.local().configure_pages(budget.pages());
+        log::info!(
+            "cladefsd: memory fixed: {} MiB of caches, uploads within {} MiB, {} MiB dirty",
+            budget.caches >> 20,
+            budget.uploads >> 20,
+            budget.dirty >> 20,
+        );
+        (budget.caches, false)
     } else {
         anyhow::ensure!(!cfg!(madsim), "a simulated host is given its memory");
         let memory = crate::governor::memory_bytes().map_err(anyhow::Error::msg)?;
@@ -110,14 +243,39 @@ pub(super) async fn boot_embedded_with_vars(
             &daemon.host,
             cladefs_core::pages::Config::with_memory(memory),
         )?;
-        true
+        (memory, true)
     };
+    if let Some(upload_mem) = config.bucket.upload_memory {
+        cladefs_core::bucket::set_upload_memory_on(&daemon.host, upload_mem.bytes())
+            .map_err(anyhow::Error::msg)?;
+    } else if let Some(budget) = fixed {
+        cladefs_core::bucket::set_default_upload_memory_on(&daemon.host, budget.uploads);
+    } else {
+        // Clamp physical host RAM to cgroup v2 `memory.max` when governed so non-evictable upload
+        // buffers stay proportional to the container/slice limit (board 17253).
+        let effective_memory = if governed { crate::governor::limit(memory) } else { memory };
+        cladefs_core::bucket::set_default_upload_memory_on(
+            &daemon.host,
+            local_cell::upload::default_upload_memory_for(effective_memory),
+        );
+    }
 
     // cladefs: load and validate the home bucket's storage-version ratchet (`formats`, doc-28)
     // and its bucket-registry KMS pin (board 15645) before opening disks, ephemeral state, peers,
     // or serving any cell so a host never writes a newer format than the bucket's gate or wraps
     // keys under a different KMS than the bucket recorded at format/add time.
-    let (home_entry, warm_bucket, identified) = load_home_bucket_metadata(daemon).await?;
+    let home = load_home_bucket_metadata(daemon).await?;
+    cladefs_core::bucket::initialize_kms_on(&daemon.host, home.entry.as_ref())
+        .map_err(anyhow::Error::msg)?;
+    // Its bucket KMS told the identity boot verified, so that the first key it unwraps, a fork's,
+    // reads no identity object (board 16958); none of a formatting under way (review 1013).
+    if let Some(identity) = home.identified {
+        cladefs_core::bucket::identify_home_kms_on(&daemon.host, identity);
+    }
+    // The bucket checked to be this host's (its identity against its registry, its KMS pin), its
+    // gates moved to `metadata.json`, and under `[bucket] ratchet = "latest"` ratcheted, before
+    // this host writes anything else there (board 17383, review 1153).
+    let warm_bucket = settle_home_gates(daemon, config.bucket.ratchet, &home).await?;
     // Start home bucket conditional-write probing and initial object-ID allocation concurrently
     // with local disk / cache / peer startup, then await completion before serving control or VM
     // RPCs so the first request pays none of this setup (board 16544).
@@ -125,13 +283,6 @@ pub(super) async fn boot_embedded_with_vars(
     let mut warm_task = warm_bucket.map(|bucket| start_bucket_warm(daemon, bucket));
     #[cfg(madsim)]
     let _ = warm_bucket;
-    cladefs_core::bucket::initialize_kms_on(&daemon.host, home_entry.as_ref())
-        .map_err(anyhow::Error::msg)?;
-    // Its bucket KMS told the identity boot verified, so that the first key it unwraps, a fork's,
-    // reads no identity object (board 16958); none of a formatting under way (review 1013).
-    if let Some(identity) = identified {
-        cladefs_core::bucket::identify_home_kms_on(&daemon.host, identity);
-    }
 
     // cladefs: the host checked by its doctor, every limit and kernel feature at once, refusing
     // what running without would make wrong (board 14217), outside the simulation, whose hosts
@@ -144,6 +295,7 @@ pub(super) async fn boot_embedded_with_vars(
     })?;
 
     let enable_part_cache = config.disk.part_cache;
+    let separate_part_cache = !config.disk.part_cache_dirs.is_empty();
     let disk_entries = config.disks.clone();
     let disk_defaults = config.disk.clone();
     let pool = Arc::new(
@@ -152,7 +304,7 @@ pub(super) async fn boot_embedded_with_vars(
                 daemon.host.bucket_host(),
                 &disk_entries,
                 &disk_defaults,
-                enable_part_cache,
+                enable_part_cache && !separate_part_cache,
             )
         })
         .await
@@ -174,13 +326,15 @@ pub(super) async fn boot_embedded_with_vars(
     let _ = daemon.disk_pool.set(Arc::clone(&pool));
 
     if enable_part_cache {
-        let cache_dirs = pool.part_cache_dirs();
+        let cache_dirs = if separate_part_cache {
+            config.disk.part_cache_dirs.clone()
+        } else {
+            pool.part_cache_dirs()
+        };
         let cache_cap = config.disk.cache_cap.map_or(u64::MAX, |b| b.bytes());
-        host_fs::blocking_async(|| {
-            crate::storage::open_part_cache_with(daemon, &cache_dirs, cache_cap)
-        })
-        .await
-        .map_err(anyhow::Error::msg)?;
+        crate::storage::open_part_cache_with(daemon, &cache_dirs, cache_cap, separate_part_cache)
+            .await
+            .map_err(anyhow::Error::msg)?;
     }
 
     crate::reads::configure_on(daemon, config.telemetry.read_traces_dir.as_deref())
@@ -198,172 +352,274 @@ pub(super) async fn boot_embedded_with_vars(
 
     crate::versions::Versions::recover_on_boot(daemon);
 
-    // Record configured `[wal].detach_idle_secs` (`None` = keep `Record::wal` attached while
+    // Record configured `[disk].detach_idle_secs` (`None` = keep `Record::wal` attached while
     // writable, board 17272).
-    let _ = daemon.wal_detach_idle.set(config.wal.detach_idle_secs.map(Duration::from_secs));
+    let _ = daemon.wal_detach_idle.set(config.disk.detach_idle_secs.map(Duration::from_secs));
+    // OnceLock: boot_embedded initializes drain_mode once for this Daemon instance (board 17273).
+    let _ = daemon.drain_mode.set(config.daemon.drain_mode);
 
-    // Static per-disk cap derived from `[disk].cap` (apportioned evenly across healthy managed
-    // disks) and `[[disks]].cap`, independent of transient boot-time `HostDisk::allowance()` so
-    // co-located WAL `segment_bytes`/`max_bytes` remain deterministic across restarts of populated
-    // or full disks (board 17272).
-    let global_disk_cap = config.disk.cap.map(|b| b.bytes() / (pool.disks().len().max(1) as u64));
-
+    // Drain must wait for every unregistered volume lock to be released or handed
+    // to set_wals, including the locks from earlier disks in a multi-disk open.
+    let opening = daemon.accepting_work.begin(daemon).context("draining before volume open")?;
     let opened_wals: Vec<(
         Option<String>,
         Option<std::path::PathBuf>,
         std::path::PathBuf,
-        Arc<local_cell::posix_wal::PosixWal>,
-    )> = if let Some(dir) = &config.wal.dir {
+        Arc<local_cell::wal_volume::WalVolume>,
+    )> = if let Some(dir) = &config.disk.shared_volume_dir {
         let dir_check = dir.clone();
-        let (canonical_dir, fs_info) = host_fs::blocking_async(move || -> anyhow::Result<_> {
-            host_fs::create_dir_all(&dir_check).with_context(|| {
-                format!("creating shared POSIX WAL dir {}", dir_check.display())
-            })?;
-            let canonical = host_fs::canonicalize(&dir_check).with_context(|| {
-                format!("canonicalizing shared POSIX WAL dir {}", dir_check.display())
-            })?;
-            let fs_info = sample_wal_fs_sync(&canonical)?;
-            Ok((canonical, fs_info))
-        })
-        .await?;
-        // Under madsim, `host_fs::sim::MetadataExt::dev()` returns one constant device ID for
-        // every simulated directory; treat an explicit `[wal].dir` as a dedicated shared WAL
-        // volume rather than co-located with `disk-0` (board 17272).
-        #[cfg(madsim)]
-        let shared_disk_allowance: Option<(Option<u64>, u64)> = None;
-        #[cfg(not(madsim))]
-        let shared_disk_allowance = {
-            let (wal_dev, _, _) = fs_info;
-            pool.disks().iter().find(|d| d.host_disk.dev() == Some(wal_dev)).map(|d| {
-                let static_cap = match (d.cap(), global_disk_cap) {
-                    (Some(a), Some(b)) => a.min(b),
-                    (Some(a), None) => a,
-                    (None, Some(b)) => b,
-                    (None, None) => u64::MAX,
-                };
-                (Some(wal_dev), static_cap)
-            })
-        };
-        let opts = wal_options_for_dir("shared", fs_info, shared_disk_allowance, 1, &config.wal)?;
-        let wal =
-            local_cell::posix_wal::PosixWal::open_on(daemon.host.local(), &canonical_dir, opts)
-                .await
-                .with_context(|| format!("opening POSIX WAL at {}", canonical_dir.display()))?;
-        let recovered = wal.recovered_cells().len();
-        log::info!(
-            "cladefsd: opened shared POSIX WAL {} at {} (segment_bytes={}, max_bytes={:?}, \
-             {recovered} cell(s) with recovered entries)",
-            bucket_cell::layout::format_wal_uuid(wal.id()),
-            canonical_dir.display(),
-            wal.segment_bytes(),
-            wal.max_bytes(),
-        );
-        vec![(None, None, canonical_dir, wal)]
-    } else {
-        // Default multi-WAL architecture (board 16996): open one independent `PosixWal` per
-        // healthy managed disk (`[[disks]].wal_dir` if set, else `<disk_root>/wal`). Each JBOD
-        // disk gets its own writer, segment ring, and persistent RFC 9562 UUIDv7, preserving
-        // per-disk fault isolation (an offline disk in `pool.degraded()` never prevents boot or
-        // affects healthy disks) and unlocking parallel multi-disk WAL I/O for both
-        // `Fsync::Ordered` and `Fsync::Wal`.
-        let custom_wal_dirs: std::collections::HashMap<String, std::path::PathBuf> = config
-            .disks
-            .iter()
-            .enumerate()
-            .filter_map(|(i, entry)| {
-                entry.wal_dir.as_ref().map(|dir| (entry.effective_id(i), dir.clone()))
-            })
-            .collect();
-        let mut seen_wal_roots: std::collections::HashMap<std::path::PathBuf, String> =
-            std::collections::HashMap::new();
-        let mut prepared = Vec::with_capacity(pool.disks().len());
-        let mut wals_per_dev: std::collections::HashMap<u64, usize> =
-            std::collections::HashMap::new();
-        for disk in pool.disks() {
-            let dir = match custom_wal_dirs.get(&disk.id) {
-                Some(custom) => custom.clone(),
-                None => {
-                    let disk_root = disk.cells_dir.parent().ok_or_else(|| {
-                        anyhow::anyhow!("managed disk {} has no root directory", disk.id)
-                    })?;
-                    disk_root.join("wal")
-                }
-            };
-            let dir_check = dir.clone();
-            let disk_id_check = disk.id.clone();
-            let (canonical_dir, fs_info) = host_fs::blocking_async(move || -> anyhow::Result<_> {
+        let disk_checks: Vec<(String, std::path::PathBuf)> =
+            pool.disks().iter().map(|d| (d.id.clone(), d.cells_dir.clone())).collect();
+        let (canonical_dir, shared_legacy, member_legacies) =
+            host_fs::blocking_async(move || -> anyhow::Result<_> {
                 host_fs::create_dir_all(&dir_check).with_context(|| {
-                    format!(
-                        "creating POSIX WAL dir for disk {disk_id_check} ({})",
-                        dir_check.display()
-                    )
+                    format!("creating shared durable volume dir {}", dir_check.display())
                 })?;
-                let canonical = host_fs::canonicalize(&dir_check).with_context(|| {
-                    format!(
-                        "canonicalizing POSIX WAL dir for disk {disk_id_check} ({})",
-                        dir_check.display()
-                    )
+                let canonical_dir = host_fs::canonicalize(&dir_check).with_context(|| {
+                    format!("canonicalizing shared durable volume dir {}", dir_check.display())
                 })?;
-                let fs_info = sample_wal_fs_sync(&canonical)?;
-                Ok((canonical, fs_info))
-            })
-            .await?;
-            if let Some(other) = seen_wal_roots.insert(canonical_dir.clone(), disk.id.clone()) {
-                anyhow::bail!(
-                    "disk {} WAL directory {} duplicates disk {other}'s WAL directory",
-                    disk.id,
-                    canonical_dir.display()
-                );
-            }
-            *wals_per_dev.entry(fs_info.0).or_insert(0) += 1;
-            prepared.push((disk, canonical_dir, fs_info));
-        }
-        let mut opened = Vec::with_capacity(prepared.len());
-        for (disk, canonical_dir, fs_info) in prepared {
-            #[cfg(madsim)]
-            let shared_on_dev = {
-                let _ = &wals_per_dev;
-                1usize
-            };
-            #[cfg(not(madsim))]
-            let shared_on_dev = wals_per_dev.get(&fs_info.0).copied().unwrap_or(1);
-            let opts =
-                disk_wal_options(disk, fs_info, shared_on_dev, global_disk_cap, &config.wal)?;
-            let wal =
-                local_cell::posix_wal::PosixWal::open_on(daemon.host.local(), &canonical_dir, opts)
-                    .await
-                    .with_context(|| {
+                let wal_dev = {
+                    use host_fs::MetadataExt as _;
+                    host_fs::metadata(&canonical_dir)
+                        .with_context(|| format!("stating {}", canonical_dir.display()))?
+                        .dev()
+                };
+                let shared_legacy =
+                    resolve_legacy_wal_dir("shared durable volume", &canonical_dir, wal_dev)?;
+                let mut seen_legacies = std::collections::HashSet::from([shared_legacy.clone()]);
+                let mut member_legacies = Vec::new();
+                // Reject incompatible placement where `[disk].shared_volume_dir` points to a
+                // different mount/filesystem than the managed disks' `cells/` directories
+                // (checking BOTH path ancestry AND filesystem `st_dev` so nested ephemeral mounts
+                // beneath `cells/` are rejected hard; board 17308, H2).
+                for (disk_id, cells_dir) in disk_checks {
+                    let disk_root = cells_dir.parent().ok_or_else(|| {
+                        anyhow::anyhow!("managed disk {disk_id} has no root directory")
+                    })?;
+                    host_fs::create_dir_all(disk_root).with_context(|| {
+                        format!("creating root dir for disk {disk_id} ({})", disk_root.display())
+                    })?;
+                    host_fs::create_dir_all(&cells_dir).with_context(|| {
+                        format!("creating cells dir for disk {disk_id} ({})", cells_dir.display())
+                    })?;
+                    let canonical_disk_root =
+                        host_fs::canonicalize(disk_root).with_context(|| {
+                            format!(
+                                "canonicalizing root dir for disk {disk_id} ({})",
+                                disk_root.display()
+                            )
+                        })?;
+                    let canonical_cells = host_fs::canonicalize(&cells_dir).with_context(|| {
                         format!(
-                            "opening POSIX WAL for disk {} at {}",
-                            disk.id,
-                            canonical_dir.display()
+                            "canonicalizing cells dir for disk {disk_id} ({})",
+                            cells_dir.display()
                         )
                     })?;
-            let recovered = wal.recovered_cells().len();
+                    let (disk_root_dev, cells_dev) = {
+                        use host_fs::MetadataExt as _;
+                        (
+                            host_fs::metadata(&canonical_disk_root)
+                                .with_context(|| format!("stating {}", canonical_disk_root.display()))?
+                                .dev(),
+                            host_fs::metadata(&canonical_cells)
+                                .with_context(|| format!("stating {}", canonical_cells.display()))?
+                                .dev(),
+                        )
+                    };
+                    anyhow::ensure!(
+                        canonical_cells.starts_with(&canonical_disk_root)
+                            && cells_dev == disk_root_dev,
+                        "disk {disk_id}: cells directory ({}, dev={cells_dev}) must reside on the \
+                         same filesystem inside disk root ({}, dev={disk_root_dev}) (H2)",
+                        canonical_cells.display(),
+                        canonical_disk_root.display(),
+                    );
+                    anyhow::ensure!(
+                        canonical_cells.starts_with(&canonical_dir) && cells_dev == wal_dev,
+                        "[disk].shared_volume_dir ({}, dev={wal_dev}) must be on the same filesystem \
+                         and contain managed disk {disk_id} cells directory ({}, dev={cells_dev}): \
+                         durable cell_dir volumes store un-uploaded WAL payloads directly in each \
+                         disk's cells/ directory; mount the durable volume at [[disks]].path (and \
+                         optional local NVMe part-cache via [disk].part_cache_dirs)",
+                        canonical_dir.display(),
+                        canonical_cells.display(),
+                    );
+                    let member_legacy = resolve_legacy_wal_dir(
+                        &format!("disk {disk_id}"),
+                        &canonical_disk_root,
+                        disk_root_dev,
+                    )?;
+                    if seen_legacies.insert(member_legacy.clone()) {
+                        member_legacies.push((disk_id, member_legacy));
+                    }
+                }
+                Ok((canonical_dir, shared_legacy, member_legacies))
+            })
+            .await?;
+        for (disk_id, legacy_dir) in &member_legacies {
+            retire_legacy(daemon, legacy_dir).await.with_context(|| {
+                format!("checking legacy WAL of disk {disk_id} at {}", legacy_dir.display())
+            })?;
+        }
+        let volume = open_volume(daemon, &canonical_dir, &shared_legacy)
+            .await
+            .with_context(|| format!("opening durable volume at {}", canonical_dir.display()))?;
+        log::info!(
+            "cladefsd: opened shared durable volume {} at {}",
+            bucket_cell::layout::format_wal_uuid(volume.id()),
+            canonical_dir.display(),
+        );
+        vec![(None, None, canonical_dir, volume)]
+    } else {
+        // Default per-disk durable volume architecture (boards 16996, 17308): open one
+        // `WalVolume` (`volume.sb` + `volume.lock`) at the root of each healthy durable disk,
+        // automatically upgrading any legacy `<disk>/wal/wal.sb` (or `<disk>/wal.sb`) on startup
+        // by inheriting its exact RFC 9562 UUIDv7 once the legacy ring is drained.
+        let mut seen_roots: std::collections::HashMap<std::path::PathBuf, String> =
+            std::collections::HashMap::new();
+        let mut opened = Vec::with_capacity(pool.disks().len());
+        for disk in pool.disks() {
+            let eligible = config
+                .disks
+                .iter()
+                .enumerate()
+                .any(|(i, entry)| entry.durable && entry.effective_id(i) == disk.id);
+            let disk_root = disk
+                .cells_dir
+                .parent()
+                .ok_or_else(|| anyhow::anyhow!("managed disk {} has no root directory", disk.id))?;
+            let root_check = disk_root.to_path_buf();
+            let cells_check = disk.cells_dir.clone();
+            let disk_id_check = disk.id.clone();
+            let (canonical_root, legacy_wal_dir) =
+                host_fs::blocking_async(move || -> anyhow::Result<_> {
+                    host_fs::create_dir_all(&root_check).with_context(|| {
+                        format!(
+                            "creating durable volume root for disk {disk_id_check} ({})",
+                            root_check.display()
+                        )
+                    })?;
+                    host_fs::create_dir_all(&cells_check).with_context(|| {
+                        format!(
+                            "creating cells dir for disk {disk_id_check} ({})",
+                            cells_check.display()
+                        )
+                    })?;
+                    let canonical_root = host_fs::canonicalize(&root_check).with_context(|| {
+                        format!(
+                            "canonicalizing durable volume root for disk {disk_id_check} ({})",
+                            root_check.display()
+                        )
+                    })?;
+                    let canonical_cells =
+                        host_fs::canonicalize(&cells_check).with_context(|| {
+                            format!(
+                                "canonicalizing cells dir for disk {disk_id_check} ({})",
+                                cells_check.display()
+                            )
+                        })?;
+                    let (root_dev, cells_dev) = {
+                        use host_fs::MetadataExt as _;
+                        (
+                            host_fs::metadata(&canonical_root)
+                                .with_context(|| format!("stating {}", canonical_root.display()))?
+                                .dev(),
+                            host_fs::metadata(&canonical_cells)
+                                .with_context(|| format!("stating {}", canonical_cells.display()))?
+                                .dev(),
+                        )
+                    };
+                    anyhow::ensure!(
+                        canonical_cells.starts_with(&canonical_root) && cells_dev == root_dev,
+                        "disk {disk_id_check}: cells directory ({}, dev={cells_dev}) must reside \
+                         on the same filesystem as durable volume root ({}, dev={root_dev}) (H2)",
+                        canonical_cells.display(),
+                        canonical_root.display(),
+                    );
+                    let legacy_wal_dir = resolve_legacy_wal_dir(
+                        &format!("disk {disk_id_check}"),
+                        &canonical_root,
+                        root_dev,
+                    )?;
+                    Ok((canonical_root, legacy_wal_dir))
+                })
+                .await?;
+            if let Some(other) = seen_roots.insert(canonical_root.clone(), disk.id.clone()) {
+                anyhow::bail!(
+                    "disk {} durable volume root {} duplicates disk {other}'s root",
+                    disk.id,
+                    canonical_root.display()
+                );
+            }
+            if !eligible {
+                retire_legacy(daemon, &legacy_wal_dir).await.with_context(|| {
+                    format!(
+                        "checking legacy WAL of disk {} at {}",
+                        disk.id,
+                        legacy_wal_dir.display()
+                    )
+                })?;
+                continue;
+            }
+            let volume =
+                open_volume(daemon, &canonical_root, &legacy_wal_dir).await.with_context(|| {
+                    format!(
+                        "opening durable volume for disk {} at {}",
+                        disk.id,
+                        canonical_root.display()
+                    )
+                })?;
             log::info!(
-                "cladefsd: opened POSIX WAL {} for disk {} at {} (segment_bytes={}, max_bytes={:?}, \
-                 {recovered} cell(s) with recovered entries)",
-                bucket_cell::layout::format_wal_uuid(wal.id()),
+                "cladefsd: opened durable volume {} for disk {} at {}",
+                bucket_cell::layout::format_wal_uuid(volume.id()),
                 disk.id,
-                canonical_dir.display(),
-                wal.segment_bytes(),
-                wal.max_bytes(),
+                canonical_root.display(),
             );
-            opened.push((Some(disk.id.clone()), Some(disk.cells_dir.clone()), canonical_dir, wal));
+            opened.push((
+                Some(disk.id.clone()),
+                Some(disk.cells_dir.clone()),
+                canonical_root,
+                volume,
+            ));
         }
         opened
     };
+    for (_, _, root, volume) in &opened_wals {
+        use bucket_cell::Bucket as _;
+        let id = volume.id();
+        let lost = tokio::select! {
+            biased;
+            _ = crate::drain::started(daemon) => anyhow::bail!("draining during WAL loss lookup"),
+            result = startup_meta_read(|| home.bucket.wal_lost(id), "checking WAL loss declaration") => result?,
+        };
+        anyhow::ensure!(
+            !lost,
+            "WAL volume {} at {} was declared lost and must never be reused",
+            bucket_cell::layout::format_wal_uuid(id),
+            root.display()
+        );
+    }
     {
         let daemon = Arc::clone(daemon);
         host_fs::blocking_async(move || daemon.set_wals(opened_wals)).await;
     }
-
-    if governed {
-        let gov_cfg = crate::governor::MemoryGovernorConfig::from_toml(&config.memory);
-        crate::governor::start_on(daemon, gov_cfg).map_err(anyhow::Error::msg)?;
+    drop(opening);
+    anyhow::ensure!(!crate::drain::draining(daemon), "draining after volume open");
+    if config.daemon.drain_mode == cladefs_config::DrainMode::Wal && !daemon.has_wal() {
+        anyhow::bail!("[daemon].drain_mode = \"wal\" requires at least one open durable volume");
     }
 
-    // Record this host's peer site before preparing peers, CAS, or events (even on standalone
+    match fixed {
+        Some(budget) => {
+            crate::governor::start_fixed_on(daemon, budget).map_err(anyhow::Error::msg)?;
+        }
+        None => {
+            let gov_cfg = crate::governor::MemoryGovernorConfig::from_toml(&config.memory);
+            crate::governor::start_on(daemon, gov_cfg).map_err(anyhow::Error::msg)?;
+        }
+    }
+
+    // Record this host's peer site before preparing peers or events (even on standalone
     // hosts with no `[peers].address` listener).
     let site = config.peers.site.clone().unwrap_or_default();
     // OnceLock: boot_embedded initializes peer_site once for this Daemon instance.
@@ -386,10 +642,6 @@ pub(super) async fn boot_embedded_with_vars(
         None => None,
     };
 
-    // cladefs: the CAS (board 15894), after peers are prepared, whose region and addresses its
-    // calls of peers name, and before the control API serves its calls.
-    crate::cas::start_on(daemon, &config).await.map_err(anyhow::Error::msg)?;
-
     // Ensure home bucket probing and object-ID allocation finished before advertising readiness or
     // serving the first control / VM RPC, propagating permanent probe/allocator failures (board
     // 16544, review 826 #4880). When `bucket.defer_warm = true` (for ephemeral containers), detach
@@ -407,6 +659,10 @@ pub(super) async fn boot_embedded_with_vars(
     // Resume any bucket-backed cell deletions whose durable `delete.bucket` + `store.deleted`
     // tombstone survived a daemon crash before `FINAL` landed in the bucket (board 16430).
     crate::cells::resume_tombstoned_deletions(daemon).await?;
+
+    // cladefs: the makings of cells made here, their heads not made as the daemon's last run
+    // ended, drained, killed or crashed: resumed before it serves (board 18522).
+    crate::cells::resume_makings(daemon).await;
 
     // Prepare the control tenants directory and bind HTTP, VM, and control listeners BEFORE
     // mounting FUSE or spawning any accept loop (review 884 #5194/#5195):
@@ -464,6 +720,86 @@ pub(super) async fn boot_embedded_with_vars(
     #[cfg(madsim)]
     anyhow::ensure!(config.fuse.mountpoint.is_none(), "a simulated host mounts no FUSE disk files");
 
+    // Discover cells with un-uploaded local segments in O(cells) across all managed disks and
+    // automatically upgrade each cell's local `store` description strictly according to its OWN
+    // bucket's ratcheted storage version (never applying the home bucket's gate to another
+    // bucket's cell; boards 17308, 17310).
+    let discovered_by_disk: Vec<(
+        String,
+        Arc<local_cell::wal_volume::WalVolume>,
+        Vec<local_cell::wal_volume::DiscoveredCell>,
+    )> = {
+        let mut per_disk = Vec::new();
+        for disk in pool.disks() {
+            let Some(vol) = daemon.disk_wal(&disk.id).cloned() else { continue };
+            let cells_dir = disk.cells_dir.clone();
+            let disk_id = disk.id.clone();
+            let cells = local_cell::wal_volume::discover_cells(&cells_dir)
+                .await
+                .with_context(|| format!("discovering cells on disk {disk_id}"))?;
+            let mut upgraded = 0usize;
+            for cell in &cells {
+                use bucket_cell::Bucket as _;
+                // Resolve the cell's ACTUAL owning member bucket storage gate via
+                // `storage_for_once` (not `RoutedBucket::ratchet()`, which delegates to the home
+                // bucket; H6).
+                let owning_storage = match crate::cells::bucket_of(daemon, &cell.path).await {
+                    Ok(bucket) => match bucket.storage_for_once(cell.cell).await {
+                        Ok(storage) => storage,
+                        Err(err) => {
+                            log::warn!(
+                                "cladefsd: deferring startup description check for cell {} at {} \
+                                 (owning member bucket storage gate unavailable: {err})",
+                                cell.cell,
+                                cell.path.display(),
+                            );
+                            continue;
+                        }
+                    },
+                    Err(err) => {
+                        log::warn!(
+                            "cladefsd: deferring startup description check for cell {} at {} \
+                             (owning bucket unreachable: {err})",
+                            cell.cell,
+                            cell.path.display(),
+                        );
+                        continue;
+                    }
+                };
+                if cell.needs_upgrade(owning_storage) {
+                    let did = local_cell::wal_volume::upgrade_cell_description(
+                        &cell.path,
+                        owning_storage,
+                    )
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "upgrading cell {} at {} to storage v{owning_storage}",
+                            cell.cell,
+                            cell.path.display()
+                        )
+                    })?;
+                    if did {
+                        upgraded += 1;
+                    }
+                }
+            }
+            let unuploaded: Vec<_> = cells.into_iter().filter(|c| c.has_unuploaded).collect();
+            if upgraded > 0 || !unuploaded.is_empty() {
+                log::info!(
+                    "cladefsd: disk {} boot scan upgraded {upgraded} cell description(s) and \
+                     found {} cell(s) with un-uploaded local data",
+                    disk.id,
+                    unuploaded.len()
+                );
+            }
+            if !unuploaded.is_empty() {
+                per_disk.push((disk.id.clone(), vol, unuploaded));
+            }
+        }
+        per_disk
+    };
+
     // Start accept loops and background tasks in order: VM socket -> HTTP -> peers -> events ->
     // control socket (so a caller polling the control socket only observes readiness after every
     // listener and background task is live, and any earlier failure still drops `bound_control`
@@ -487,12 +823,13 @@ pub(super) async fn boot_embedded_with_vars(
 
         crate::events::start_on(daemon, config.daemon.events_poll_ms.map(Duration::from_millis))?;
 
-        // Drain any cells recovered from each opened POSIX WAL (per-disk or shared `[wal].dir`) in
-        // the background once all fallible startup steps (warm-up, socket bind, FUSE mount) have
-        // succeeded, so reattached PVCs clear `<C>head.wal = None` and Ordered entries frame
-        // locally promptly even if no VM opens those cells on this host (boards 16717, 16996).
-        for entry in daemon.wals() {
-            crate::cells::spawn_wal_drainer(daemon, Arc::clone(&entry.wal), entry.disk_id.clone());
+        // Drain any cells discovered with un-uploaded local data in the background once all
+        // fallible startup steps (warm-up, socket bind, FUSE mount) have succeeded, so reattached
+        // EBS/PVC volumes upload pending commits and clear `<C>head.wal = None` promptly while
+        // foreground VM opens can adopt or displace them immediately without `EBUSY` (boards
+        // 17273, 17308).
+        for (disk_id, vol, discovered) in discovered_by_disk {
+            crate::cells::spawn_wal_drainer(daemon, vol, Some(disk_id), discovered);
         }
 
         #[cfg(not(madsim))]
@@ -519,151 +856,6 @@ pub(super) async fn boot_embedded_with_vars(
         daemon.serving.send_replace(true);
     }
     Ok(())
-}
-
-/// Default upper cap on filesystem reserve headroom subtracted from a WAL mount's total size
-/// when auto-sizing `[wal].max_bytes` (board 17272).
-const DEFAULT_WAL_RESERVE_CAP: u64 = 16 << 30;
-
-/// Samples `(st_dev, total_bytes, free_bytes)` for a POSIX WAL directory using `host_fs::Fs`.
-/// Must be called from inside [`host_fs::blocking_async`]. Fails hard on I/O or `statvfs` errors
-/// rather than silently falling back to an uncapped budget (review 1117 #5854).
-fn sample_wal_fs_sync(dir: &std::path::Path) -> anyhow::Result<(u64, u64, u64)> {
-    use host_fs::MetadataExt as _;
-    let dev = host_fs::metadata(dir)
-        .with_context(|| format!("statting POSIX WAL dir {}", dir.display()))?
-        .dev();
-    let file = host_fs::File::open(dir)
-        .with_context(|| format!("opening POSIX WAL dir {}", dir.display()))?;
-    let sample = bucket_cell::host_disk::sample_dir(&file)
-        .with_context(|| format!("sampling filesystem space for WAL dir {}", dir.display()))?;
-    Ok((dev, sample.size, sample.free))
-}
-
-/// Sizes a per-disk POSIX WAL from its actual WAL mount filesystem (`fs_info`), the managed
-/// `disk`'s static configured cap (when co-located on the same filesystem), the number of WALs
-/// sharing that backing device (`shared_on_dev`), and any explicit `[wal]` overrides (boards
-/// 16996, 17272, review 1117 #5851/#5854).
-fn disk_wal_options(
-    disk: &crate::disks::ManagedDisk,
-    fs_info: (u64, u64, u64),
-    shared_on_dev: usize,
-    global_disk_cap: Option<u64>,
-    cfg: &cladefs_config::WalConfig,
-) -> anyhow::Result<local_cell::posix_wal::WalOptions> {
-    let static_cap = match (disk.cap(), global_disk_cap) {
-        (Some(a), Some(b)) => a.min(b),
-        (Some(a), None) => a,
-        (None, Some(b)) => b,
-        (None, None) => u64::MAX,
-    };
-    wal_options_for_dir(
-        &disk.id,
-        fs_info,
-        Some((disk.host_disk.dev(), static_cap)),
-        shared_on_dev,
-        cfg,
-    )
-}
-
-/// Computes [`local_cell::posix_wal::WalOptions`] from the WAL filesystem's own capacity and
-/// device identity rather than clamping to a fixed 2 GiB ceiling (board 17272, review 1117
-/// #5851/#5854/#5855).
-///
-/// - On a dedicated WAL volume (different `st_dev` from any managed disk, e.g. EBS / Hyperdisk /
-///   Kubernetes PVC), auto-sized `max_bytes` uses `(fs_total - reserve_bytes) / shared_on_dev`
-///   where `reserve_bytes` defaults to `min(16 GiB, 10% of volume)`.
-/// - When co-located on the same filesystem as a managed disk (`<disk>/wal`), clamps
-///   `HostDisk::allowance()` (which is `u64::MAX` before the disk governor's first pass) to
-///   `fs_total`, and auto-sizes `max_bytes` to `(min(fs_total, allowance) / 2 - reserve_bytes) /
-///   shared_on_dev`.
-/// - Under `madsim`, preserves compact `2 * segment_bytes` defaults on co-located disks and
-///   uncapped (or explicit `max_bytes`) on shared `[wal].dir` so existing `SimFs` suites remain
-///   compact and deterministic.
-fn wal_options_for_dir(
-    label: &str,
-    fs_info: (u64, u64, u64),
-    co_located_disk: Option<(Option<u64>, u64)>,
-    shared_on_dev: usize,
-    cfg: &cladefs_config::WalConfig,
-) -> anyhow::Result<local_cell::posix_wal::WalOptions> {
-    let default_seg = if cfg!(madsim) {
-        local_cell::posix_wal::MIN_SEGMENT_BYTES
-    } else {
-        local_cell::posix_wal::DEFAULT_SEGMENT_BYTES
-    };
-    let (wal_dev, fs_total, _fs_free) = fs_info;
-    let is_dedicated = match co_located_disk {
-        None => true,
-        Some((Some(disk_dev), _)) => wal_dev != disk_dev,
-        Some((None, _)) => false,
-    };
-    let effective_capacity = if is_dedicated {
-        fs_total
-    } else {
-        let mut cap = fs_total;
-        if let Some((_, allowance)) = co_located_disk {
-            cap = cap.min(allowance);
-        }
-        cap
-    };
-    let divisor = shared_on_dev.max(1) as u64;
-    let sector = local_cell::posix_wal::format::SECTOR_SIZE as u64;
-    let segment_bytes = match cfg.segment_bytes {
-        Some(bytes) => bytes.bytes(),
-        None => {
-            let per_wal_cap = effective_capacity / divisor;
-            let base = if per_wal_cap > 0 { per_wal_cap / 16 } else { default_seg };
-            let mut seg =
-                base.clamp(local_cell::posix_wal::MIN_SEGMENT_BYTES, default_seg) & !(sector - 1);
-            if let Some(max) = cfg.max_bytes {
-                seg = seg.min(max.bytes() & !(sector - 1));
-            }
-            seg.max(local_cell::posix_wal::MIN_SEGMENT_BYTES)
-        }
-    };
-    let max_bytes = match cfg.max_bytes {
-        Some(max) => {
-            anyhow::ensure!(
-                max.bytes() >= segment_bytes,
-                "wal {label} wal.max_bytes ({}) must be >= segment_bytes ({segment_bytes})",
-                max.bytes()
-            );
-            Some(max.bytes())
-        }
-        None if cfg!(madsim) => {
-            if co_located_disk.is_none() {
-                None
-            } else {
-                Some(segment_bytes.saturating_mul(2))
-            }
-        }
-        None => {
-            anyhow::ensure!(
-                effective_capacity > 0,
-                "wal {label}: backing filesystem/disk cap has 0 bytes of capacity; configure \
-                 explicit [wal].max_bytes or a non-zero disk cap"
-            );
-            let base = if is_dedicated { effective_capacity } else { effective_capacity / 2 };
-            let reserve = match cfg.reserve_bytes {
-                Some(explicit) => {
-                    let min_usable = segment_bytes.saturating_mul(2).saturating_mul(divisor);
-                    anyhow::ensure!(
-                        explicit.bytes().saturating_add(min_usable) <= base,
-                        "wal {label}: wal.reserve_bytes ({}) leaves less than {min_usable} bytes \
-                         of usable capacity out of {base} bytes",
-                        explicit.bytes()
-                    );
-                    explicit.bytes()
-                }
-                None => (effective_capacity / 10).min(DEFAULT_WAL_RESERVE_CAP),
-            };
-            let usable = base.saturating_sub(reserve) / divisor;
-            Some(usable.max(segment_bytes.saturating_mul(2)))
-        }
-    };
-    let preallocate_segments = cfg.preallocate_segments.unwrap_or(if is_dedicated { 2 } else { 1 });
-    Ok(local_cell::posix_wal::WalOptions { segment_bytes, preallocate_segments, max_bytes })
 }
 
 /// Wall-clock cap for startup home-bucket formatting / warm-up (`format_for_host`, `probed`,
@@ -762,31 +954,41 @@ where
     }
 }
 
-/// Loads and validates the home bucket's `formats` ratchet (doc-28), writing it first in an empty
-/// bucket (board 16149), and returns its `buckets` registry entry (if formatted and recorded) plus
-/// the validated bucket handle when ready for startup probe + object-ID warm-up (boards 15645,
-/// 16544), and the bucket's identity, if its identity object was found and verified against that
-/// entry: not of a formatting under way, whose entry's ID may yet change (`identity::follow`,
-/// review 1013).
-async fn load_home_bucket_metadata(
-    daemon: &Arc<Daemon>,
-) -> anyhow::Result<(
-    Option<bucket_cell::identity::Entry>,
-    Option<Arc<bucket_cell::object_bucket::RoutedBucket>>,
-    Option<u64>,
-)> {
+/// What a daemon's boot found of its home bucket ([`load_home_bucket_metadata`]).
+struct HomeMetadata {
+    /// It, installed as the daemon's.
+    bucket: Arc<bucket_cell::object_bucket::RoutedBucket>,
+    /// Its `buckets` registry entry, if formatted and recorded (boards 15645, 16544).
+    entry: Option<bucket_cell::identity::Entry>,
+    /// Its identity's ID, if its identity object was found and verified against `entry`: not of a
+    /// formatting under way, whose entry's ID may yet change (`identity::follow`, review 1013).
+    identified: Option<u64>,
+    /// Its number and registry, verified: a cluster's bucket, ready for startup probe + object-ID
+    /// warm-up (board 16544) and, under `[bucket] ratchet = "latest"`, spreading (board 17383).
+    cluster: Option<(u16, bucket_cell::identity::Registry)>,
+    /// Whether its gates are in `metadata.json` already (board 17383).
+    moved: bool,
+}
+
+/// Loads and validates the home bucket's gates (doc-28), writing nothing but an empty bucket's,
+/// formatted first (board 16149): a bucket not yet checked to be this host's is never moved or
+/// ratcheted here ([`settle_home_gates`] does, once it is; board 17383, review 1153). Reads and
+/// verifies its identity and registry (board 15645).
+async fn load_home_bucket_metadata(daemon: &Arc<Daemon>) -> anyhow::Result<HomeMetadata> {
     let host_cfg = cladefs_core::bucket::Host::from_host(&daemon.host)
         .map_err(|err| anyhow::anyhow!("resolving home bucket config: {err}"))?;
     let home_bucket =
         cladefs_core::host_cell::open_home_bucket_handle_on(&daemon.host, &host_cfg.bucket)
             .map_err(|err| anyhow::anyhow!("opening home bucket for format gates: {err:#}"))?;
     let home_own = home_bucket.own();
-    // Fetch `formats`, `identity`, and `buckets` concurrently with bounded transient retries so
-    // transient 503s and brief outages succeed while unreachable endpoints fail fast and corrupt
-    // metadata short-circuits immediately (board 16544, review 826 #4878, board 16705).
-    let (formats_found, mut identity, mut registry) = futures::future::try_join3(
+    // Fetch `metadata.json`, `identity`, and `buckets` concurrently with bounded transient retries
+    // so transient 503s and brief outages succeed while unreachable endpoints fail fast and corrupt
+    // metadata short-circuits immediately (board 16544, review 826 #4878, board 16705). A bucket
+    // with no `metadata.json` has its gates read where it keeps them, formatted if empty (board
+    // 17383).
+    let (moved, mut identity, mut registry) = futures::future::try_join3(
         startup_meta_read(
-            || bucket_cell::gates::get_once(&*home_own),
+            || bucket_cell::gates::moved_once(&*home_own),
             "loading home bucket format gates",
         ),
         startup_meta_read(
@@ -800,17 +1002,17 @@ async fn load_home_bucket_metadata(
     )
     .await?;
     let probe = formats::Ratchet::current();
-    let found = match formats_found {
+    let moved = match moved {
         Some(gates) => {
             probe
                 .load(gates)
                 .map_err(|err| anyhow::anyhow!("loading home bucket format gates: {err}"))?;
-            Some(gates)
+            true
         }
         None => {
-            let formatted = tokio::time::timeout(
+            let moved = tokio::time::timeout(
                 STARTUP_WARM_TIMEOUT,
-                bucket_cell::gates::format_for_host(&*home_own, &probe),
+                bucket_cell::gates::load_or_format_empty(&*home_own, &probe),
             )
             .await
             .map_err(|_| {
@@ -856,11 +1058,11 @@ async fn load_home_bucket_metadata(
                     registry = reg_after;
                 }
             }
-            formatted
+            moved
         }
     };
     drop(home_own);
-    let (home_bucket, gates) = cladefs_core::host_cell::install_home_bucket_on(
+    let (home_bucket, _) = cladefs_core::host_cell::install_home_bucket_on(
         &daemon.host,
         &host_cfg.bucket,
         home_bucket,
@@ -868,22 +1070,6 @@ async fn load_home_bucket_metadata(
     )
     .map_err(|err| anyhow::anyhow!("loading home bucket format gates: {err}"))?;
     let home_bucket = crate::storage::install_daemon_bucket_on(daemon, home_bucket);
-    if found.is_some() {
-        log::info!(
-            "cladefsd: loaded home bucket format gates (storage={}, fxfs={})",
-            gates.storage,
-            gates.removed_fxfs
-        );
-    } else {
-        log::warn!(
-            "cladefsd: home bucket has no `formats` object; pinning format gates to pre-ratchet \
-             defaults (storage={}, fxfs={}); run `cladefsctl ratchet URL` once all nodes are \
-             upgraded",
-            gates.storage,
-            gates.removed_fxfs
-        );
-    }
-    let has_formats = found.is_some();
 
     // Check the home bucket's identity and registry entry for pinned KMS metadata (board 15645,
     // review 424 #2634): once an identity object exists, require a matching registry entry (both
@@ -905,11 +1091,14 @@ async fn load_home_bucket_metadata(
         )
         .await?;
     }
+    let bucket = Arc::clone(&home_bucket);
+    let unclustered =
+        |entry| HomeMetadata { bucket, entry, identified: None, cluster: None, moved };
     let identity = match (identity, &registry) {
         (Some(identity), _) => identity,
-        (None, None) => return Ok((None, None, None)),
+        (None, None) => return Ok(unclustered(None)),
         (None, Some(found)) => match bucket_cell::identity::formatting(found) {
-            Some(entry) => return Ok((Some(entry.clone()), None, None)),
+            Some(entry) => return Ok(unclustered(Some(entry.clone()))),
             // A registry of more buckets than the root, read after the identity was found missing:
             // a formatting and an addition finished meanwhile (review 675 #4246). The identity read
             // again is verified against it below; still none is no bucket to boot on.
@@ -956,15 +1145,169 @@ async fn load_home_bucket_metadata(
             identity.number
         )
     })?;
-    // Seed the validated home bucket number and storage gate into the routing and object-ID
-    // caches so startup warm-up and the first RPC never re-read `formats`, `identity`, or
-    // `buckets` (board 16544).
-    home_bucket.seed_home_metadata(identity.number, gates.storage);
-    // Only pre-warm once the home bucket already carries validated `formats`, `identity`, and
-    // `buckets` registry metadata so boot never writes `probes/` or `objectids/` into an
-    // unformatted empty or pre-ratchet bucket (board 15702).
-    let warm_bucket = has_formats.then_some(home_bucket);
-    Ok((Some(entry.clone()), warm_bucket, Some(identity.id)))
+    Ok(HomeMetadata {
+        bucket: home_bucket,
+        entry: Some(entry.clone()),
+        identified: Some(identity.id),
+        cluster: Some((identity.number, registry)),
+        moved,
+    })
+}
+
+/// Settles the home bucket's gates once the boot checked the bucket is this host's (board 17383,
+/// review 1153), before the daemon writes anything else to it: moved to `metadata.json` if
+/// [`load_home_bucket_metadata`] found them elsewhere, ratcheted to this build's latest under
+/// `ratchet` [`Latest`](cladefs_config::RatchetPolicy::Latest) and spread to the other buckets of
+/// its registry, then installed into the host's ratchet and, for a cluster's bucket, seeded into
+/// its routing and object-ID caches, so that startup warm-up and the first RPC never re-read its
+/// gates, identity or registry (board 16544). Returns the bucket to warm up, a cluster's: one
+/// carrying validated gates, identity and registry, so that boot never writes `probes/` or
+/// `objectids/` into an unformatted bucket (board 15702).
+async fn settle_home_gates(
+    daemon: &Arc<Daemon>,
+    ratchet: cladefs_config::RatchetPolicy,
+    home: &HomeMetadata,
+) -> anyhow::Result<Option<Arc<bucket_cell::object_bucket::RoutedBucket>>> {
+    use cladefs_config::RatchetPolicy::{Latest, Manual};
+    let host_cfg = cladefs_core::bucket::Host::from_host(&daemon.host)
+        .map_err(|err| anyhow::anyhow!("resolving home bucket config: {err}"))?;
+    let bucket = Arc::clone(&home.bucket);
+    let held = bucket_cell::Bucket::ratchet(&*bucket).snapshot();
+    let gates = match ratchet {
+        Manual if home.moved => held,
+        Latest if home.moved && held == formats::Gates::current() => held,
+        Manual => tokio::time::timeout(
+            STARTUP_WARM_TIMEOUT,
+            bucket_cell::gates::ensure_formatted(&*bucket.own()),
+        )
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "moving home bucket format gates to metadata.json: timed out after {}s",
+                STARTUP_WARM_TIMEOUT.as_secs()
+            )
+        })?
+        .map_err(|err| {
+            anyhow::anyhow!("moving home bucket format gates to metadata.json: {err}")
+        })?,
+        Latest => ratchet_to_latest(&bucket.own()).await?,
+    };
+    let (bucket, gates) = cladefs_core::host_cell::install_home_bucket_on(
+        &daemon.host,
+        &host_cfg.bucket,
+        bucket,
+        gates,
+    )
+    .map_err(|err| anyhow::anyhow!("loading home bucket format gates: {err}"))?;
+    log::info!(
+        "cladefsd: loaded home bucket format gates (storage={}, fxfs={})",
+        gates.storage,
+        gates.removed_fxfs
+    );
+    let Some((number, registry)) = &home.cluster else { return Ok(None) };
+    bucket.seed_home_metadata(*number, gates.storage);
+    if ratchet == Latest {
+        spread_to_members(daemon, &bucket, gates, *number, registry);
+    }
+    Ok(Some(bucket))
+}
+
+/// `[bucket] ratchet = "latest"` (board 17383): ratchets the home bucket `home`'s gates to this
+/// build's latest. A pre-ratchet bucket's are written, a bucket not in `metadata.json` moved there;
+/// gates another host's boot or `cladefsctl ratchet` moves meanwhile are ratcheted from what they
+/// wrote (CAS), never lowered. Returns them.
+async fn ratchet_to_latest(
+    home: &bucket_cell::object_bucket::ObjectBucket,
+) -> anyhow::Result<formats::Gates> {
+    let ratcheted = tokio::time::timeout(
+        STARTUP_WARM_TIMEOUT,
+        bucket_cell::gates::ratchet(
+            home,
+            Some(formats::gates::CURRENT_STORAGE),
+            Some(formats::gates::CURRENT_REMOVED_FXFS),
+        ),
+    )
+    .await
+    .map_err(|_| {
+        anyhow::anyhow!(
+            "ratcheting home bucket format gates to this build's latest: timed out after {}s",
+            STARTUP_WARM_TIMEOUT.as_secs()
+        )
+    })?
+    .map_err(|err| {
+        anyhow::anyhow!("ratcheting home bucket format gates to this build's latest: {err}")
+    })?;
+    if ratcheted.to != ratcheted.from {
+        log::info!(
+            "cladefsd: ratcheted home bucket format gates from storage {} to {} \
+             ([bucket] ratchet = \"latest\"); hosts on builds older than this one now refuse it",
+            ratcheted.from.storage,
+            ratcheted.to.storage
+        );
+    }
+    Ok(ratcheted.to)
+}
+
+/// The longest [`spread_to_members`] waits before trying a member bucket again.
+const SPREAD_RETRY_MAX: Duration = Duration::from_secs(60);
+
+/// `[bucket] ratchet = "latest"` (board 17383): spreads the home bucket's `gates` to every other
+/// bucket its `registry` records, each checked to be the bucket recorded
+/// (`bucket_cell::gates::spread_to_member`), as `cladefsctl ratchet` spreads them. In the
+/// background, until it is done or the daemon drains: another cloud region's bucket out of reach
+/// holds no host's boot, and each is tried again, its failure logged, until it is reached. Until
+/// then this host writes there what the member is gated at, as every other host does.
+fn spread_to_members(
+    daemon: &Arc<Daemon>,
+    home: &Arc<bucket_cell::object_bucket::RoutedBucket>,
+    gates: formats::Gates,
+    own: u16,
+    registry: &bucket_cell::identity::Registry,
+) {
+    let members: Vec<bucket_cell::identity::Entry> =
+        bucket_cell::gates::members(registry, own).cloned().collect();
+    if members.is_empty() {
+        return;
+    }
+    let mut draining = daemon.draining.subscribe();
+    if *draining.borrow() {
+        return;
+    }
+    let (home, work) = (Arc::clone(home), daemon.cleanup_work.track());
+    drop(daemon.spawn(async move {
+        let _work = work;
+        let spreads = members.into_iter().map(|entry| {
+            let home = &home;
+            async move {
+                let mut wait = Duration::from_secs(1);
+                loop {
+                    match bucket_cell::gates::spread_to_member(gates, &**home, &entry).await {
+                        Ok(()) => {
+                            log::info!(
+                                "cladefsd: spread format gates (storage {}) to bucket {}",
+                                gates.storage,
+                                entry.number
+                            );
+                            return;
+                        }
+                        Err(err) => log::warn!(
+                            "cladefsd: spreading format gates (storage {}) to bucket {}: {err}; \
+                             trying again in {}s",
+                            gates.storage,
+                            entry.number,
+                            wait.as_secs()
+                        ),
+                    }
+                    tokio::time::sleep(wait).await;
+                    wait = (wait * 2).min(SPREAD_RETRY_MAX);
+                }
+            }
+        });
+        tokio::select! {
+            _ = futures::future::join_all(spreads) => {}
+            _ = draining.wait_for(|&draining| draining) => {}
+        }
+    }));
 }
 
 /// Handle to the startup home-bucket warm-up task (`probed` + `warm_objectid`), cancelling it on
@@ -1341,77 +1684,4 @@ fn serve_control(
         }
     }));
     Ok(())
-}
-
-#[cfg(all(test, not(madsim)))]
-mod wal_sizing_tests {
-    use super::*;
-    use cladefs_config::{ByteSize, WalConfig};
-
-    #[test]
-    fn dedicated_wal_volume_sizes_from_mount_without_2gib_clamp() {
-        let cfg = WalConfig::default();
-        // Dedicated 500 GiB EBS/PVC volume (dev 200) beside a small 20 GiB JBOD disk (dev 100).
-        let opts = wal_options_for_dir(
-            "disk-0",
-            (200, 500 << 30, 500 << 30),
-            Some((Some(100), 20 << 30)),
-            1,
-            &cfg,
-        )
-        .unwrap();
-        assert_eq!(opts.segment_bytes, local_cell::posix_wal::DEFAULT_SEGMENT_BYTES);
-        assert_eq!(opts.max_bytes, Some((500 << 30) - DEFAULT_WAL_RESERVE_CAP));
-    }
-
-    #[test]
-    fn colocated_wal_clamps_uninitialized_u64_max_allowance_to_fs_size() {
-        let cfg = WalConfig { reserve_bytes: Some(ByteSize(4 << 30)), ..WalConfig::default() };
-        // Before the disk governor's first pass, `HostDisk::allowance()` is `u64::MAX`; must clamp
-        // to the sampled 200 GiB filesystem size rather than yielding ~2^63 (review 1117 #5851).
-        let opts = wal_options_for_dir(
-            "disk-0",
-            (100, 200 << 30, 180 << 30),
-            Some((Some(100), u64::MAX)),
-            1,
-            &cfg,
-        )
-        .unwrap();
-        assert_eq!(opts.max_bytes, Some(96 << 30));
-    }
-
-    #[test]
-    fn shared_pvc_divides_capacity_across_per_disk_wals_and_rejects_excessive_reserve() {
-        let cfg = WalConfig::default();
-        // Two per-disk `wal_dir`s sharing one 100 GiB PVC: 100 GiB - 10 GiB = 90 GiB / 2 = 45 GiB.
-        let opts = wal_options_for_dir(
-            "disk-0",
-            (200, 100 << 30, 100 << 30),
-            Some((Some(100), 20 << 30)),
-            2,
-            &cfg,
-        )
-        .unwrap();
-        assert_eq!(opts.max_bytes, Some(45 << 30));
-
-        // Explicit `reserve_bytes` exceeding usable capacity fails hard instead of silently
-        // shrinking to 2 segments (review 1117 #5855).
-        let bad = WalConfig { reserve_bytes: Some(ByteSize(100 << 30)), ..WalConfig::default() };
-        assert!(
-            wal_options_for_dir(
-                "disk-0",
-                (200, 100 << 30, 100 << 30),
-                Some((Some(100), 20 << 30)),
-                1,
-                &bad,
-            )
-            .is_err()
-        );
-
-        // Zero effective capacity fails hard instead of silently opening uncapped (board 17272).
-        assert!(
-            wal_options_for_dir("disk-0", (100, 0, 0), Some((Some(100), u64::MAX)), 1, &cfg)
-                .is_err()
-        );
-    }
 }

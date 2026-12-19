@@ -57,7 +57,7 @@ pub use libcladefs::Config as CladefsConfig;
 #[derive(Debug, Clone)]
 pub enum CladefsMode {
     /// Embed cladefs's extent daemon inside machined's process (one per process), serving its
-    /// `Cladefsd`, `Cas`, and health services alongside `Machined` on machined's endpoint.
+    /// `Cladefsd` and health services alongside `Machined` on machined's endpoint.
     Embedded(Box<CladefsConfig>),
     /// Connect as a secondary client to an already-running external `cladefsd` control gRPC Unix
     /// socket (such as `CladeFS.app`'s `~/.cladefs/cladefsd.sock`). In this mode machined does

@@ -10,7 +10,7 @@
 //! follows is checked against them, and a read cut short fails, rather than an object or a range
 //! read short taken for whole.
 
-use super::{Gcs, STORE, failed, generation_of, meta, v2};
+use super::{Gcs, REDIRECTS, STORE, crc32c, failed, generation_of, meta, stalled, v2};
 use bytes::Bytes;
 use futures::StreamExt as _;
 use object_store::path::Path;
@@ -322,10 +322,12 @@ async fn read_object(
     let said = crc.clone();
     let bytes = verified(first.checksummed_data, path)?;
     let (stall, at) = (gcs.inner.stall, path.clone());
-    let rest = futures::stream::unfold(Some(messages), move |messages| {
+    // The bucket held as long as its read is: its runtime drives the read's stream (`super::Io`).
+    let held = Some((messages, gcs.inner.clone()));
+    let rest = futures::stream::unfold(held, move |held| {
         let (at, said) = (at.clone(), said.clone());
         async move {
-            let mut messages = messages?;
+            let (mut messages, bucket) = held?;
             let next = match tokio::time::timeout(stall, messages.message()).await {
                 Err(_) => Err(stalled(stall)),
                 Ok(Err(status)) => Err(failed(status, &at)),
@@ -335,7 +337,7 @@ async fn read_object(
                     verified(message.checksummed_data, &at)
                 }
             };
-            let more = next.is_ok().then_some(messages);
+            let more = next.is_ok().then_some((messages, bucket));
             Some((next, more))
         }
     })
@@ -352,10 +354,7 @@ async fn read_object(
 
 /// The redirect of a read `status` says, if it is one.
 fn redirected(status: &tonic::Status) -> Option<v2::BidiReadObjectRedirectedError> {
-    if status.code() != tonic::Code::Aborted {
-        return None;
-    }
-    super::detail(status, "google.storage.v2.BidiReadObjectRedirectedError")
+    super::redirected(status, "google.storage.v2.BidiReadObjectRedirectedError")
 }
 
 /// The bytes of `data`, checked against the CRC32C it carries, if it carries one: data that
@@ -363,7 +362,7 @@ fn redirected(status: &tonic::Status) -> Option<v2::BidiReadObjectRedirectedErro
 fn verified(data: Option<v2::ChecksummedData>, path: &Path) -> object_store::Result<Bytes> {
     let Some(data) = data else { return Ok(Bytes::new()) };
     if let Some(crc) = data.crc32c {
-        let computed = crc_fast::checksum(crc_fast::CrcAlgorithm::Crc32Iscsi, &data.content) as u32;
+        let computed = crc32c(&data.content);
         if computed != crc {
             return Err(object_store::Error::Generic {
                 store: STORE,
@@ -373,10 +372,6 @@ fn verified(data: Option<v2::ChecksummedData>, path: &Path) -> object_store::Res
         }
     }
     Ok(data.content)
-}
-
-fn stalled(stall: std::time::Duration) -> object_store::Error {
-    object_store::Error::Generic { store: STORE, source: Box::new(crate::client::Stalled(stall)) }
 }
 
 /// A `BidiReadObject` of the object at `path`, of `ranges`, routed by `routing_token` if a
@@ -445,9 +440,6 @@ async fn bidi_open(
         source: format!("{path}: a read redirected {REDIRECTS} times").into(),
     })
 }
-
-/// How many times a read a frontend redirects is made again.
-const REDIRECTS: usize = 3;
 
 /// An open `BidiReadObject`: its answers, and what its requests are sent by, held so that the
 /// stream stays open while its answers come.

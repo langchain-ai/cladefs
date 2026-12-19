@@ -132,7 +132,7 @@ private func withOptionalCString<R>(_ value: String?, _ body: (UnsafePointer<CCh
 
 /// Locates `unkernel.wasm` and `cladefs-lisafsd` bundled inside the embedded FSKit extension (or
 /// host app resources) so `CladeFS.app` can format & grow newly created XFS cells in-process.
-func locateBundledUnkernelArtifacts() throws -> (kernel: String, lisafsd: String, cache: String) {
+func locateBundledUnkernelArtifacts() throws -> (kernel: String, lisafsd: String) {
     #if SETUP_TESTS
     let extensions = Bundle.main.bundleURL.deletingLastPathComponent()
     #else
@@ -143,6 +143,9 @@ func locateBundledUnkernelArtifacts() throws -> (kernel: String, lisafsd: String
     var kernelPath: String?
     var lisafsdPath: String?
     for b in candidates {
+        if kernelPath == nil, let p = b.path(forResource: "unkernel-fs-hardened", ofType: nil) {
+            kernelPath = p
+        }
         if kernelPath == nil, let p = b.path(forResource: "unkernel", ofType: "wasm") {
             kernelPath = p
         }
@@ -154,14 +157,10 @@ func locateBundledUnkernelArtifacts() throws -> (kernel: String, lisafsd: String
         throw NSError(
             domain: NSPOSIXErrorDomain,
             code: Int(ENOENT),
-            userInfo: [NSLocalizedDescriptionKey: "Missing bundled unkernel.wasm or cladefs-lisafsd in CladeFS.app"]
+            userInfo: [NSLocalizedDescriptionKey: "Missing bundled unkernel-fs-hardened/unkernel.wasm or cladefs-lisafsd in CladeFS.app"]
         )
     }
-    let cacheDir = realUserHomeDirectory()
-        .appendingPathComponent("Library/Caches/com.semistrict.cladefs", isDirectory: true)
-    try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
-    let cachePath = cacheDir.appendingPathComponent("unkernel.wasm.v8cache").path
-    return (kernel, lisafsd, cachePath)
+    return (kernel, lisafsd)
 }
 
 /// Manages the lifetime of the in-process `CladefsDaemon` C handle with fine-grained reference
@@ -280,8 +279,7 @@ final class DaemonController: @unchecked Sendable {
     func createXfsCell(
         capacityBytes: UInt64,
         kernelPath: String,
-        lisafsdPath: String,
-        wasmCachePath: String
+        lisafsdPath: String
     ) -> Result<String, NSError> {
         guard let h = borrowHandle() else {
             return .failure(NSError(
@@ -296,20 +294,17 @@ final class DaemonController: @unchecked Sendable {
         var errBuf = [CChar](repeating: 0, count: 1024)
         let rc: Int32 = kernelPath.withCString { kPtr in
             lisafsdPath.withCString { lPtr in
-                wasmCachePath.withCString { cPtr in
-                    cladefs_daemon_create_xfs_cell(
-                        h,
-                        0,
-                        capacityBytes,
-                        kPtr,
-                        lPtr,
-                        cPtr,
-                        &cellBuf,
-                        cellBuf.count,
-                        &errBuf,
-                        errBuf.count
-                    )
-                }
+                cladefs_daemon_create_xfs_cell(
+                    h,
+                    0,
+                    capacityBytes,
+                    kPtr,
+                    lPtr,
+                    &cellBuf,
+                    cellBuf.count,
+                    &errBuf,
+                    errBuf.count
+                )
             }
         }
         if rc != 0 {
@@ -849,8 +844,7 @@ final class CladeFSModel: NSObject, NSWindowDelegate, ObservableObject {
                 let res = controller.createXfsCell(
                     capacityBytes: capacityBytes,
                     kernelPath: artifacts.kernel,
-                    lisafsdPath: artifacts.lisafsd,
-                    wasmCachePath: artifacts.cache
+                    lisafsdPath: artifacts.lisafsd
                 )
                 cont.resume(with: res)
             }

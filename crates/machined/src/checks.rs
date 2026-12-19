@@ -46,17 +46,71 @@ const MAX_FIRECRACKER_VCPUS: u32 = 64;
 pub(crate) const ROOT_TAG: &str = "root";
 /// A DAX window's size is a multiple of this (2 MiB).
 pub(crate) const DAX_ALIGN: u64 = 2 << 20;
-/// Maximum DAX window size (and combined DAX window budget on Linux Firecracker, matching
-/// `PAST_64BITS_MMIO_SIZE`, `512 GiB` `[512 GiB, 1 TiB)` on both x86_64 and aarch64, board 15798),
-/// aligned with `cladefs_core::protocol::MAX_WINDOW`. On macOS arm64, PCI BAR placement is
-/// additionally bounded by arm64's 256 GiB 64-bit PCI BAR aperture
-/// (`ExtentStore::MAX_DAX_WINDOW_SIZE`).
+/// Firecracker's backend pmem devices share the range after 64-bit MMIO.
+/// On x86_64 the cladefs build ends it at 16 TiB. Guest CPUID may narrow it.
+/// This is independent of the daemon's MAP/UNMAP protocol window.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) const MAX_DAX_WINDOW: u64 = (1 << 44) - (512 << 30);
+/// Arm Firecracker retains its original range. HVF also enforces its PCI BAR budget.
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 pub(crate) const MAX_DAX_WINDOW: u64 = 512 << 30;
 /// Default DAX window size for `F_DISK` root cells on macOS when `root_dax_window_bytes` is unset
 /// (0): sparse 64 GiB PCI BAR reservation without preallocating host RAM (hotbed review 292
 /// finding 1690).
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 const DEFAULT_ROOT_DAX_WINDOW: u64 = 64 << 30;
+
+/// The guest kernel's memory section (`PA_SECTION_SHIFT` 27, on x86_64 and on arm64 with 4 KiB
+/// pages): `virtio_extent` keeps one `struct dev_pagemap` for each section a window spans.
+const GUEST_SECTION: u64 = 128 << 20;
+/// An upper bound on the guest kernel's `sizeof(struct dev_pagemap)`: about 150 bytes in the
+/// microvm build (`CONFIG_DEBUG_LOCK_ALLOC` off), which a debug build's lock maps grow.
+const GUEST_PGMAP_BYTES: u64 = 256;
+/// The least guest RAM left beside what `virtio_extent` pins for its windows (see
+/// [`guest_ram_holds_windows`]).
+const GUEST_BASE_RAM: u64 = 64 << 20;
+
+/// Guest RAM the guest's `virtio_extent` driver pins, unreclaimable, as it probes a disk whose DAX
+/// window is `window` bytes (board 17376): the disk's dirty-page bitmap (a bit a page) and its
+/// summary (a bit a bitmap word; `vext_disk_add`, `disk.c`), and the window's `dev_pagemap`s (one
+/// a section it spans) and their bitmap (`vext_map_window_dax`, `window.c`). Each is rounded up
+/// to whole pages, as `kvcalloc` gives them; a window not aligned to a section spans one more.
+/// `window` is at most [`MAX_DAX_WINDOW`], so nothing here overflows.
+fn guest_window_ram(window: u64) -> u64 {
+    let pages = |bytes: u64| bytes.next_multiple_of(PAGE);
+    let words = window.div_ceil(PAGE).div_ceil(u64::BITS.into());
+    let dirty_pages = pages(words * 8);
+    let dirty_words = pages(words.div_ceil(u64::BITS.into()) * 8);
+    let sections = window.div_ceil(GUEST_SECTION) + 1;
+    let pgmaps = pages(sections * GUEST_PGMAP_BYTES);
+    let made_parts = pages(sections.div_ceil(u64::BITS.into()) * 8);
+    dirty_pages + dirty_words + pgmaps + made_parts
+}
+
+/// Refuses guest RAM of `memory` bytes that can't hold what the guest's `virtio_extent` driver
+/// pins for DAX windows of `windows` bytes (board 17376: a 10 TiB window pins ~345 MiB, so a
+/// default 256 MiB guest panicked at probe with no root). The rest of the guest, its kernel, init
+/// and the memmap made as it reaches the windows' sections (which grows with the windows too),
+/// gets at least as much again, and never less than [`GUEST_BASE_RAM`].
+pub(crate) fn guest_ram_holds_windows(
+    memory: u64,
+    windows: impl IntoIterator<Item = u64>,
+) -> Result<(), Status> {
+    let (total, pinned) = windows
+        .into_iter()
+        .fold((0u64, 0u64), |(total, pinned), w| (total + w, pinned + guest_window_ram(w)));
+    let required = pinned + pinned.max(GUEST_BASE_RAM);
+    if memory < required {
+        return Err(invalid(format!(
+            "memory_bytes {memory}: {total} bytes of DAX windows need at least {required} bytes \
+             ({} MiB) of guest RAM: the guest's virtio_extent driver pins {pinned} bytes as it \
+             probes them, and the rest of the guest needs at least as much again, and at least \
+             {GUEST_BASE_RAM}",
+            required.div_ceil(1 << 20)
+        )));
+    }
+    Ok(())
+}
 
 fn invalid(message: impl Into<String>) -> Status {
     Status::invalid_argument(message)
@@ -148,12 +202,64 @@ fn reject_reserved_kernel_args(cmdline: &str) -> Result<(), Status> {
     Ok(())
 }
 
+struct BootPlan<'a> {
+    boot: &'a proto::Boot,
+    root: &'a proto::Cell,
+    kernel: PathBuf,
+    initrd: Option<PathBuf>,
+    network: Option<NetworkConfig>,
+}
+
+fn boot_plan<'a>(images: &Path, spec: &'a proto::MachineSpec) -> Result<BootPlan<'a>, Status> {
+    let boot = spec.boot.as_ref().ok_or_else(|| invalid("a spec boots something: boot"))?;
+    if boot.command_line.len() > MAX_CMDLINE || boot.command_line.contains(['\0', '\n']) {
+        return Err(invalid(format!(
+            "command_line: at most {MAX_CMDLINE} bytes, no NUL or newline"
+        )));
+    }
+    reject_reserved_kernel_args(&boot.command_line)?;
+    let kernel = image(images, "kernel", &boot.kernel)?;
+    let initrd = match boot.initramfs.as_str() {
+        "" => None,
+        initramfs => Some(image(images, "initramfs", initramfs)?),
+    };
+    let network = spec.network.as_ref().map(network).transpose()?;
+    let root = spec.root.as_ref().ok_or_else(|| {
+            invalid("a machine boots from a cell: its spec names its root (CreateCell, ImportImage or ForkCell of the Cladefsd service make one)")
+        })?;
+    if root.cell == 0 {
+        return Err(invalid("root: cell 0 names no cell"));
+    }
+    Ok(BootPlan { boot, root, kernel, initrd, network })
+}
+
 /// Validates `RestoreMachineRequest.extra_disks` at the RPC boundary: count, tag format and
 /// uniqueness, non-zero cell IDs, same tenant (when `root` is provided), no duplicate cells, and
 /// aligned optional `dax_window_bytes`.
 pub(crate) fn validate_restore_extra_disks(
     root: Option<&proto::Cell>,
     extra_disks: &[proto::ExtraDisk],
+) -> Result<(), Status> {
+    validate_extra_disks(root, extra_disks, |disk, _| {
+        if disk.dax_window_bytes != 0
+            && (!disk.dax_window_bytes.is_multiple_of(DAX_ALIGN)
+                || disk.dax_window_bytes > MAX_DAX_WINDOW)
+        {
+            return Err(invalid(format!(
+                "extra_disks {:?}: dax_window_bytes {} must be 0 or a multiple of {DAX_ALIGN} up \
+                 to {MAX_DAX_WINDOW}",
+                disk.tag, disk.dax_window_bytes
+            )));
+        }
+        Ok(())
+    })
+}
+
+// Each platform checks its windows at a different point in validation.
+fn validate_extra_disks(
+    root: Option<&proto::Cell>,
+    extra_disks: &[proto::ExtraDisk],
+    mut visit: impl FnMut(&proto::ExtraDisk, &proto::Cell) -> Result<(), Status>,
 ) -> Result<(), Status> {
     if extra_disks.len() > MAX_EXTRA_DISKS {
         return Err(invalid(format!(
@@ -192,16 +298,7 @@ pub(crate) fn validate_restore_extra_disks(
                 disk.tag, cell.tenant, cell.cell
             )));
         }
-        if disk.dax_window_bytes != 0
-            && (!disk.dax_window_bytes.is_multiple_of(DAX_ALIGN)
-                || disk.dax_window_bytes > MAX_DAX_WINDOW)
-        {
-            return Err(invalid(format!(
-                "extra_disks {:?}: dax_window_bytes {} must be 0 or a multiple of {DAX_ALIGN} up \
-                 to {MAX_DAX_WINDOW}",
-                disk.tag, disk.dax_window_bytes
-            )));
-        }
+        visit(disk, cell)?;
     }
     Ok(())
 }
@@ -696,20 +793,9 @@ mod platform {
         let mem_size = usize::try_from(memory).map_err(|_| {
             invalid(format!("memory_bytes {memory}: more than this host can address"))
         })?;
-        let boot = spec.boot.as_ref().ok_or_else(|| invalid("a spec boots something: boot"))?;
-        if boot.command_line.len() > MAX_CMDLINE || boot.command_line.contains(['\0', '\n']) {
-            return Err(invalid(format!(
-                "command_line: at most {MAX_CMDLINE} bytes, no NUL or newline"
-            )));
-        }
-        reject_reserved_kernel_args(&boot.command_line)?;
-        let kernel = image(images, "kernel", &boot.kernel)?;
-        let initrd = match boot.initramfs.as_str() {
-            "" => None,
-            initramfs => Some(image(images, "initramfs", initramfs)?),
-        };
-        let network = spec.network.as_ref().map(network).transpose()?;
-        let extent_stores = extent_stores(spec)?;
+        let BootPlan { boot, root, kernel, initrd, network } = boot_plan(images, spec)?;
+        let extent_stores = extent_stores(spec, root)?;
+        guest_ram_holds_windows(memory, extent_stores.iter().filter_map(|s| s.dax_window_size))?;
         vsock_ports(&spec.vsock_listen_ports)?;
         labels(&spec.labels)?;
         nested_virtualization(spec.nested_virtualization)?;
@@ -759,48 +845,15 @@ mod platform {
         }
     }
 
-    fn extent_stores(spec: &proto::MachineSpec) -> Result<Vec<ExtentStore>, Status> {
-        let root = spec.root.as_ref().ok_or_else(|| {
-            invalid("a machine boots from a cell: its spec names its root (CreateCell, ImportImage or ForkCell of the Cladefsd service make one)")
-        })?;
-        if root.cell == 0 {
-            return Err(invalid("root: cell 0 names no cell"));
-        }
-        if spec.extra_disks.len() > MAX_EXTRA_DISKS {
-            return Err(invalid(format!(
-                "extra_disks: at most {MAX_EXTRA_DISKS}; got {}",
-                spec.extra_disks.len()
-            )));
-        }
-        let mut seen_tags = BTreeSet::new();
-        let mut seen_cells = BTreeSet::from([(root.tenant, root.cell)]);
-        let mut extra_dax_reqs = Vec::with_capacity(spec.extra_disks.len());
-        for disk in &spec.extra_disks {
-            disk_tag(&disk.tag)?;
-            if !seen_tags.insert(disk.tag.as_str()) {
-                return Err(invalid(format!("extra_disks: duplicate tag {:?}", disk.tag)));
-            }
-            let cell = disk
-                .cell
-                .as_ref()
-                .ok_or_else(|| invalid(format!("extra_disks {:?}: missing cell", disk.tag)))?;
-            if cell.cell == 0 {
-                return Err(invalid(format!("extra_disks {:?}: cell 0 names no cell", disk.tag)));
-            }
-            if cell.tenant != root.tenant {
-                return Err(invalid(format!(
-                    "extra_disks {:?}: cell tenant {} does not match root tenant {}",
-                    disk.tag, cell.tenant, root.tenant
-                )));
-            }
-            if !seen_cells.insert((cell.tenant, cell.cell)) {
-                return Err(invalid(format!(
-                    "extra_disks {:?}: duplicate cell {}/{}",
-                    disk.tag, cell.tenant, cell.cell
-                )));
-            }
+    fn extent_stores(
+        spec: &proto::MachineSpec,
+        root: &proto::Cell,
+    ) -> Result<Vec<ExtentStore>, Status> {
+        let mut extra_dax_reqs = Vec::new();
+        validate_extra_disks(Some(root), &spec.extra_disks, |disk, _| {
             extra_dax_reqs.push(disk.dax_window_bytes);
-        }
+            Ok(())
+        })?;
         let windows = resolve_macos_dax_windows(spec.root_dax_window_bytes, &extra_dax_reqs)?;
         let mut stores = Vec::with_capacity(1 + spec.extra_disks.len());
         let root_cell = ExtentCell::Existing(CellId { tenant: root.tenant, id: root.cell });
@@ -880,25 +933,7 @@ mod platform {
             u32::try_from(memory >> 20).ok().filter(|&mib| mib > 0).ok_or_else(|| {
                 invalid(format!("memory_bytes {memory}: out of range for Firecracker"))
             })?;
-        let boot = spec.boot.as_ref().ok_or_else(|| invalid("a spec boots something: boot"))?;
-        if boot.command_line.len() > MAX_CMDLINE || boot.command_line.contains(['\0', '\n']) {
-            return Err(invalid(format!(
-                "command_line: at most {MAX_CMDLINE} bytes, no NUL or newline"
-            )));
-        }
-        reject_reserved_kernel_args(&boot.command_line)?;
-        let kernel = image(images, "kernel", &boot.kernel)?;
-        let initrd = match boot.initramfs.as_str() {
-            "" => None,
-            initramfs => Some(image(images, "initramfs", initramfs)?),
-        };
-        let network = spec.network.as_ref().map(network).transpose()?;
-        let root_proto = spec.root.as_ref().ok_or_else(|| {
-            invalid("a machine boots from a cell: its spec names its root (CreateCell, ImportImage or ForkCell of the Cladefsd service make one)")
-        })?;
-        if root_proto.cell == 0 {
-            return Err(invalid("root: cell 0 names no cell"));
-        }
+        let BootPlan { boot, root: root_proto, kernel, initrd, network } = boot_plan(images, spec)?;
         let root = CellId { tenant: root_proto.tenant, id: root_proto.cell };
         let root_dax_window_bytes = match spec.root_dax_window_bytes {
             0 => None,
@@ -910,40 +945,9 @@ mod platform {
                 )));
             }
         };
-        if spec.extra_disks.len() > MAX_EXTRA_DISKS {
-            return Err(invalid(format!(
-                "extra_disks: at most {MAX_EXTRA_DISKS}; got {}",
-                spec.extra_disks.len()
-            )));
-        }
-        let mut seen_tags = BTreeSet::new();
-        let mut seen_cells = BTreeSet::from([(root.tenant, root.id)]);
         let mut explicit_dax_total = root_dax_window_bytes.unwrap_or(0);
-        let mut extra_disks = Vec::with_capacity(spec.extra_disks.len());
-        for disk in &spec.extra_disks {
-            disk_tag(&disk.tag)?;
-            if !seen_tags.insert(disk.tag.as_str()) {
-                return Err(invalid(format!("extra_disks: duplicate tag {:?}", disk.tag)));
-            }
-            let cell_proto = disk
-                .cell
-                .as_ref()
-                .ok_or_else(|| invalid(format!("extra_disks {:?}: missing cell", disk.tag)))?;
-            if cell_proto.cell == 0 {
-                return Err(invalid(format!("extra_disks {:?}: cell 0 names no cell", disk.tag)));
-            }
-            if cell_proto.tenant != root.tenant {
-                return Err(invalid(format!(
-                    "extra_disks {:?}: cell tenant {} does not match root tenant {}",
-                    disk.tag, cell_proto.tenant, root.tenant
-                )));
-            }
-            if !seen_cells.insert((cell_proto.tenant, cell_proto.cell)) {
-                return Err(invalid(format!(
-                    "extra_disks {:?}: duplicate cell {}/{}",
-                    disk.tag, cell_proto.tenant, cell_proto.cell
-                )));
-            }
+        let mut extra_disks = Vec::new();
+        validate_extra_disks(Some(root_proto), &spec.extra_disks, |disk, cell_proto| {
             let dax = match disk.dax_window_bytes {
                 0 => None,
                 n if n <= MAX_DAX_WINDOW && n.is_multiple_of(DAX_ALIGN) => {
@@ -972,18 +976,36 @@ mod platform {
                 read_only: disk.read_only,
                 dax_window_bytes: dax,
             });
-        }
+            Ok(())
+        })?;
+        // A window left unset is sized from its cell's capacity as the machine starts: it counts
+        // as the least it can be here, and Vm::start checks again with its size.
+        guest_ram_holds_windows(
+            memory,
+            std::iter::once(root_dax_window_bytes)
+                .chain(extra_disks.iter().map(|d| d.dax_window_bytes))
+                .map(|window| window.unwrap_or(DAX_ALIGN)),
+        )?;
         vsock_ports(&spec.vsock_listen_ports)?;
         labels(&spec.labels)?;
-        if spec.nested_virtualization {
-            return Err(Status::failed_precondition(
-                "nested_virtualization: Firecracker does not expose nested virtualization to Linux \
-                 KVM guests",
-            ));
-        }
         let memory_backend_socket =
             optional_host_path("memory_backend_socket", &spec.memory_backend_socket)?;
         let cpu_template = crate::vmm::cpu_template::CpuTemplate::parse(&spec.cpu_template)?;
+        if spec.nested_virtualization {
+            if !cfg!(target_arch = "x86_64")
+                || cpu_template != crate::vmm::cpu_template::CpuTemplate::None
+            {
+                return Err(Status::failed_precondition(
+                    "nested_virtualization requires Linux x86_64 with an empty cpu_template",
+                ));
+            }
+            // Unspecified windows are at least one alignment unit. Start checks actual sizes.
+            let minimum = std::iter::once(root_dax_window_bytes)
+                .chain(extra_disks.iter().map(|d| d.dax_window_bytes))
+                .map(|window| window.unwrap_or(DAX_ALIGN))
+                .fold(0_u64, u64::saturating_add);
+            crate::vmm::kvm_mmu::Exposure::boot(minimum, true)?;
+        }
         // Validate architecture compatibility up front on CreateMachine so wrong-arch templates
         // fail immediately rather than waiting until StartMachine.
         cpu_template.resolve_for_arch(std::env::consts::ARCH)?;
@@ -1012,10 +1034,12 @@ mod platform {
         }
         let boot_args = parts.join(" ");
         // Firecracker loads the final command line (plus its own ` virtio_extent.windows=0x...`
-        // suffix, 13 bytes per window in [512 GiB, 1 TiB)) into CMDLINE_MAX_SIZE (2048 bytes,
-        // NUL-terminated; review 601 #3812).
+        // suffix) into CMDLINE_MAX_SIZE (NUL-terminated, review 601 #3812). Each
+        // window needs a separator, 0x and up to 11 hex digits on x86_64.
         const FIRECRACKER_CMDLINE_MAX: usize = 2048;
-        let windows_reserve = " virtio_extent.windows=".len() + (1 + extra_disks.len()) * 13;
+        let address_bytes = if MAX_DAX_WINDOW > 512 << 30 { 14 } else { 13 };
+        let windows_reserve =
+            " virtio_extent.windows=".len() + (1 + extra_disks.len()) * address_bytes;
         if boot_args.len().saturating_add(windows_reserve) >= FIRECRACKER_CMDLINE_MAX {
             return Err(invalid(format!(
                 "effective boot command line ({} bytes + {windows_reserve} bytes reserved for DAX \
@@ -1038,6 +1062,89 @@ mod platform {
             memory_backend_socket,
             cpu_template,
         })
+    }
+
+    // Check the public request boundary with both a root and an additional disk.
+    #[cfg(all(test, target_arch = "x86_64"))]
+    #[test]
+    fn large_disk_windows_share_the_guest_address_space() {
+        let images = tempfile::tempdir().unwrap();
+        std::fs::write(images.path().join("kernel"), []).unwrap();
+        let mut spec = proto::MachineSpec {
+            boot: Some(proto::Boot { kernel: "kernel".into(), ..Default::default() }),
+            root: Some(proto::Cell { tenant: 1, cell: 1 }),
+            // What the guest's driver pins for 15.5 TiB of windows needs about 1.1 GiB.
+            memory_bytes: 2 << 30,
+            root_dax_window_bytes: 10 << 40,
+            extra_disks: vec![proto::ExtraDisk {
+                cell: Some(proto::Cell { tenant: 1, cell: 2 }),
+                tag: "data".into(),
+                dax_window_bytes: (5 << 40) + (512 << 30),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let planned = plan(images.path(), &spec).unwrap();
+        assert_eq!(planned.root_dax_window_bytes, Some(10 << 40));
+        assert_eq!(planned.extra_disks[0].dax_window_bytes, Some((5 << 40) + (512 << 30)));
+        for extra in [(5 << 40) + (512 << 30) + DAX_ALIGN, (1 << 40) + 1, u64::MAX] {
+            spec.extra_disks[0].dax_window_bytes = extra;
+            assert_eq!(
+                plan(images.path(), &spec).unwrap_err().code(),
+                tonic::Code::InvalidArgument
+            );
+        }
+    }
+
+    // Board 17376: the guest's virtio_extent driver pins guest RAM for each window as it probes
+    // (~345 MiB at 10 TiB), so a guest whose RAM can't hold that panics with no root.
+    #[cfg(all(test, target_arch = "x86_64"))]
+    #[test]
+    fn guest_ram_holds_what_its_windows_pin() {
+        let images = tempfile::tempdir().unwrap();
+        std::fs::write(images.path().join("kernel"), []).unwrap();
+        let spec = |memory_bytes: u64, root: u64, extra: u64| proto::MachineSpec {
+            boot: Some(proto::Boot { kernel: "kernel".into(), ..Default::default() }),
+            root: Some(proto::Cell { tenant: 1, cell: 1 }),
+            memory_bytes,
+            root_dax_window_bytes: root,
+            extra_disks: vec![proto::ExtraDisk {
+                cell: Some(proto::Cell { tenant: 1, cell: 2 }),
+                tag: "data".into(),
+                dax_window_bytes: extra,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let code = |spec: &proto::MachineSpec| plan(images.path(), spec).err().map(|e| e.code());
+        let refused = Some(tonic::Code::InvalidArgument);
+        const TIB: u64 = 1 << 40;
+        let mut nested = spec(0, 256 << 30, 256 << 30);
+        nested.nested_virtualization = true;
+        assert_eq!(code(&nested), None);
+        nested.cpu_template = "auto".into();
+        assert_eq!(code(&nested), Some(tonic::Code::FailedPrecondition));
+        nested.cpu_template.clear();
+        nested.root_dax_window_bytes += DAX_ALIGN;
+        assert_eq!(code(&nested), Some(tonic::Code::FailedPrecondition));
+        nested.root_dax_window_bytes = 0;
+        assert_eq!(code(&nested), None);
+        nested.extra_disks[0].dax_window_bytes = 512 << 30;
+        assert_eq!(code(&nested), Some(tonic::Code::FailedPrecondition));
+        // The default 256 MiB guest: one window or two adding up to too much, the largest one.
+        assert_eq!(code(&spec(0, 10 * TIB, 0)), refused);
+        assert_eq!(code(&spec(0, 0, 10 * TIB)), refused);
+        assert_eq!(code(&spec(0, 2 * TIB, 2 * TIB)), refused);
+        assert_eq!(code(&spec(0, MAX_DAX_WINDOW, 0)), refused);
+        assert_eq!(code(&spec(256 << 20, 10 * TIB, 0)), refused);
+        // ... still holds 3.5 TiB, the most a portable CPU template addresses.
+        assert_eq!(code(&spec(0, 3 * TIB + (512 << 30), 0)), None);
+        // A small guest with a small disk is not refused; nor one sized for its windows.
+        assert_eq!(code(&spec(128 << 20, 64 << 30, 0)), None);
+        assert_eq!(code(&spec(1 << 30, 10 * TIB, 0)), None);
+        assert_eq!(code(&spec(2 << 30, 10 * TIB, MAX_DAX_WINDOW - 10 * TIB)), None);
+        // Every window counts, whichever disk it is on.
+        assert_eq!(code(&spec(1 << 30, 10 * TIB, MAX_DAX_WINDOW - 10 * TIB)), refused);
     }
 }
 

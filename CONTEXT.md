@@ -142,6 +142,10 @@ Giving a tenant its own VM socket, for the VM manager to put in the tenant's jai
 **Tenant scope**:
 The path and access a VM socket may use while the daemon holds the cell for writing. An authorized cell is a name checked against that socket's grant.
 
+**Confinement** (`crates/confine`, board 17799):
+What a host process that parses a tenant's input does to itself once its files are open: every thread held for good to its role's seccomp allowlist (no path, no connection, no other process). Also what its spawner does to it: no environment but diagnostics, no descriptor not handed over, no new privileges, death with its parent. The gofer and the export helpers are confined. `--unconfined` is a test's opt-out. A helper's `SandboxMode` says whether it confines itself, or on macOS enters Seatbelt.
+_Avoid_: jail (the VM manager's per-VM chroot and user)
+
 **Physical memory**:
 The daemon's memory, in arenas of shared memory, from which every cached and mapped page comes.
 _Avoid_: PMM, page pool
@@ -173,7 +177,9 @@ One the daemon killed that has not exited `KILLED_EXITING` after, as in uninterr
 
 **Governor**:
 What bounds the daemon's one memory budget, which every cache of its holds under; and, the disk
-governor, what bounds each host disk's: the open cells first, the part cache what they leave.
+governor, what bounds each host disk's: the open cells first, the part cache what they leave. A
+daemon given its memory (`[memory].bytes`) is governed as within an allowance that never changes,
+its work's bounds (uploads, dirty pages) scaled to it: its fixed budget (`FixedBudget`).
 
 **Host disk**:
 A filesystem the daemon keeps cell directories or the part cache on, one however many of its directories are
@@ -240,7 +246,7 @@ A cloud provider's geographic region, which has one bucket, its hosts' home buck
 _Avoid_: region alone (ambiguous with a virtio shared memory region), zone
 
 **Peer site**:
-A locality, datacenter, or private network domain (`[peers].site`, e.g. `home-lan`, `vultr-cdg`) within which hosts sharing a bucket peer over mTLS TCP (`GetPart`, CAS peer RPCs, live migration; plain TCP with `[peers].insecure_disable_mtls`). Hosts in different peer sites sharing a bucket never peer over TCP; they share cells and CAS blobs through the bucket alone. Empty/unset is the default unscoped site.
+A locality, datacenter, or private network domain (`[peers].site`, e.g. `home-lan`, `vultr-cdg`) within which hosts sharing a bucket peer over mTLS TCP (`GetPart`, live migration; plain TCP with `[peers].insecure_disable_mtls`). Hosts in different peer sites sharing a bucket never peer over TCP; they share cells through the bucket alone. Empty/unset is the default unscoped site.
 
 **Home bucket**:
 The bucket a host keeps its own cells in (`[bucket].url`), its cloud region's; and, of a cell, the bucket its ID names. A host reaches other buckets through the registry.
@@ -254,7 +260,10 @@ _Avoid_: replica, cache, sync
 Making a bucket never formatted the root of buckets of its own, number 1 (`cladefsctl format-bucket`, or its first allocator), writing its identity, registry, and initial format gates.
 
 **Format gate** / **Ratchet**:
-The monotonic `storage` number in a bucket's `formats` object (`formats::Gates`, `formats::Ratchet`, doc-28). Operators advance it with `cladefsctl ratchet` once the fleet supports the new writes. The retired `fxfs` field stays at 66 for compatibility.
+The monotonic `storage` number in a bucket's `metadata.json` (`formats::Gates`, `formats::Ratchet`, doc-28; its `formats` object before board 17383). Operators advance it with `cladefsctl ratchet` once the fleet supports the new writes. A host configured with `[bucket] ratchet = "latest"` advances it to its build's latest at every boot instead. The retired `fxfs` field stays at 66 for compatibility.
+
+**Bucket metadata** (`metadata.json`):
+A bucket's JSON root object (`bucket_cell::metadata`, board 17383): its format gates and `storage_versions`, every storage version it may hold objects of. Readers keep fields they don't know, so a field is added with no version bump.
 
 **Adding** (a bucket):
 Giving a bucket never formatted the next number, by a conditional write of the root bucket's registry, then copying the registry to every bucket (`cladefsctl add-bucket`).
@@ -268,7 +277,7 @@ A tenant's unit of placement, fencing, encryption and collection, with one write
 _Avoid_: volume, disk, store
 
 **Cell directory**:
-The directory holding a cell's description, checkpoint, segments and logs on a managed disk (`<disk>/cells/<TENANT>/<CELL>`). Control RPCs identify it by tenant and cell ID. The POSIX WAL is separate.
+The directory holding a cell's description, checkpoint, segments and logs on a managed disk (`<disk>/cells/<TENANT>/<CELL>`). Control RPCs identify it by tenant and cell ID. On a **WAL volume**, the cell directory itself holds un-uploaded `Fsync::Wal` commits (there is no separate POSIX WAL ring).
 _Avoid_: store, store directory
 
 **Open cell**:
@@ -307,10 +316,14 @@ On Linux, a `Kind::Disk` cell shown as a regular file on the daemon's FUSE mount
 _Avoid_: FUSE mount alone, volume (Fxfs's), disk image alone (the cell's contents, whatever serves them)
 
 **9P export**:
-A `Kind::Disk` cell (live writable or read-only, or an immutable read-only version via a temporary ephemeral fork) the daemon exposes remotely over 9P2000.L (`Serve9p` / `Stop9p` / `List9pExports`, board 16073) through a sandboxed in-process `unkernel` Wasm/Linux VM (`v8_wasm` + `unkernel_host`, board 16258) sharing the daemon's DAX page cache, mounted by remote Linux hosts or Firecracker guests (`mount -t 9p`).
+A `Kind::Disk` cell (live writable or read-only, or an immutable read-only version via a temporary ephemeral fork) the daemon exposes remotely over 9P2000.L (`Serve9p` / `Stop9p` / `List9pExports`, board 16073) through a sandboxed `cladefs-unkernel-dax` helper process, an `unkernel` Wasm/Linux VM (`wasm2c`, `unkernel_host::W2cProcessVm`, boards 16258, 17372: seccomp-confined, no inherited environment, killed with it) sharing the daemon's DAX page cache, mounted by remote Linux hosts or Firecracker guests (`mount -t 9p`). One that fails (its helper exits, its guest stops answering) is torn down at once (board 17375).
 
 **NFS export**:
-A `Kind::Disk` cell (live writable or read-only, or an immutable read-only version via a temporary ephemeral fork) the daemon exposes remotely over NFSv4 (`ServeNfs` / `StopNfs` / `ListNfsExports`, board 16074) through a sandboxed in-process `unkernel` Wasm/Linux VM (`v8_wasm` + `unkernel_host`, board 16258) running Linux `knfsd` (`cladefs-nfsd`) and sharing the daemon's DAX page cache, mounted by remote Linux hosts (`mount -t nfs4`) or macOS hosts (`mount_nfs -o vers=4`).
+A `Kind::Disk` cell (live writable or read-only, or an immutable read-only version via a temporary ephemeral fork) the daemon exposes remotely over NFSv4 (`ServeNfs` / `StopNfs` / `ListNfsExports`, board 16074) through a sandboxed `cladefs-unkernel-dax` helper process, as a 9P export is, running Linux `knfsd` (`cladefs-nfsd`) and sharing the daemon's DAX page cache, mounted by remote Linux hosts (`mount -t nfs4`) or macOS hosts (`mount_nfs -o vers=4`).
+
+**Fused guest**:
+An `unkernel` helper's guest built the rekernel way: the Linux `arch/wasm` kernel in its unikernel mode (`CONFIG_KW_UNIKERNEL`) and the guest programs it runs (`cladefs-lisafsd`, `cladefs-9pd`, `cladefs-nfsd`), compiled to wasm64 against unkernel's musl and linked into one module, which `wasm2c` compiles ahead of time with ThinLTO and PGO. A guest program's system call is a call into the kernel, and no Arm code runs (board 18844; AGENTS.md bans the `kwemu` guests it replaces).
+_Avoid_: unikernel alone (unkernel's word, which also names its Node runner), kwemu guest (what it replaces)
 
 **Shared version**:
 A version other tenants' cells may fork.
@@ -359,14 +372,19 @@ _Avoid_: working set, boot profile (TASK-38's per-host file, which it replaces)
 What a version's next fork will read, as its tenant's newest recordings say: every unit any of them read, the earliest read first. A host fetches it into its part cache as the fork opens, behind the guest's reads, then reads it from there into the extent cache, as the guest's page-ins would (board 6225); but for a host-mounted image (an embedded cell, a FUSE disk file's), whose device reads around the extent cache, its opening says so, and the host fetches it into the part cache alone (board 16958). The host counts how well each boot was predicted as it goes, every second (TASK-702.3, board 16958). One read of no recordings is not kept: the next fork reads it again (board 5337).
 
 **Head**:
-A cell's one record that changes: what made it, its keys, who writes it, the commit it ends at, and its versions, one object swapped in place, conditional on the version its writer last saw (doc-27). Taking it is taking the cell. From bucket layout 39 (storage 6, doc-33) the object is the cell's **taking record** alone, and "head" in code (`layout::Head`) is a reader's view of it: the record joined with its newest **state**. From bucket layout 40 (storage 7, board 16717) the record also carries `wal` (`Option<[u8; 16]>`), the RFC 9562 UUIDv7 of the **POSIX WAL** holding un-uploaded `Fsync::Wal` commits.
+A cell's one record that changes: what made it, its keys, who writes it, the commit it ends at, and its versions, one object swapped in place, conditional on the version its writer last saw (doc-27). Taking it is taking the cell. From bucket layout 39 (storage 6, doc-33) the object is the cell's **taking record** alone, and "head" in code (`layout::Head`) is a reader's view of it: the record joined with its newest **state**. From bucket layout 40 (storage 7, board 16717) the record also carries `wal` (`Option<[u8; 16]>`), the RFC 9562 UUIDv7 of the **WAL volume** holding un-uploaded `Fsync::Wal` commits.
 
-**POSIX WAL**:
-The sector-aligned write-ahead log shared by cells on a managed disk (`local_cell::posix_wal`, frozen `local wal` v1). By default each healthy disk has its own at `<disk>/wal` or `[[disks]].wal_dir`. Setting `[wal].dir` selects one WAL for all disks. Each has an exclusive lock and a persistent UUIDv7 in `wal.sb`. At `storage >= 7`, Ordered can use it in the background and Wal waits for it. Only Wal records ownership in the bucket. See [POSIX WAL](docs/operating.md#posix-wal).
-_Avoid_: Fast WAL (removed object-storage WAL, board 16674), local log (a cell directory's per-cell commit log)
+**WAL loss declaration**:
+An immutable root bucket object at `lost-wal-volumes/<uuid>` authorizing
+all cells attached to that WAL volume to recover from their uploaded state. The operator
+must fence the old writer and volume first.
+
+**WAL volume**:
+A managed disk explicitly configured as durable (`local_cell::wal_volume::WalVolume`) carrying an exclusive `volume.lock` and persistent RFC 9562 UUIDv7 in `volume.sb` (auto-upgraded on startup from a legacy `<disk>/wal/wal.sb` superblock) whose **cell directories** hold un-uploaded `Fsync::Wal` commits until acknowledged in the bucket (boards 17271, 17308). Setting `[disk].shared_volume_dir` shares one WAL volume identity across disks. Legacy frozen `local wal` v1 (`local_cell::posix_wal`) is read-only for backward compatibility. See [WAL volumes](docs/operating.md#posix-wal).
+_Avoid_: Fast WAL (removed object-storage WAL, board 16674), POSIX WAL (retired live ring buffer), durable volume, local log (a cell directory's per-cell commit log)
 
 **Taking record**:
-A cell's head object from bucket layout 39 on (`layout::Record`, doc-33): what made it, its keys, its epoch, holder and token, and the epoch its first claim opened; updated conditionally on the version last seen, including when attaching or detaching a POSIX WAL.
+A cell's head object from bucket layout 39 on (`layout::Record`, doc-33): what made it, its keys, its epoch, holder and token, and the epoch its first claim opened; updated conditionally on the version last seen, including when attaching or detaching a WAL volume.
 _Avoid_: head (for the object alone, from 39 on), lease
 
 **State** (of an epoch):
@@ -386,8 +404,12 @@ To become a cell's writer by swapping its head to the next epoch; that swap is t
 _Avoid_: lease, acquire
 
 **Unborn cell**:
-A cell made on its host (CreateCell's, a VM's new cell, ForkCell's **local fork**) whose head its **making** creates in the background, in its final form, claimed by its first writer (doc-33 "Cells made off the bucket path"); for a local fork the making is the fork's protocol, its child opened at once on the version's state as the host holds it. Nothing of it is uploaded before its head is made. Closed before then, it stays on its host, its commits in its local log, and its next opening there **adopts** it, waiting for nothing (`local_cell`'s takings, board 16305).
+A cell made on its host (CreateCell's, a VM's new cell, ForkCell's **local fork**) whose head its **making** creates in the background, in its final form, claimed by its first writer (doc-33 "Cells made off the bucket path"); for a local fork the making is the fork's protocol, its child opened at once on the version's state as the host holds it. Nothing of it is uploaded before its head is made. Closed before then, it stays on its host, its commits in its local log, and its next opening there **adopts** it, waiting for nothing (`local_cell`'s takings, board 16305). Its making is kept in its cell's directory too, its **making record**, from before it is told made until its making ends: a daemon that stops first, drained, killed or crashed, resumes it as it boots, its next opening waiting for it, so that a cell told made is lost with its host's disk alone (board 18522). A drain waits for makings, but one waiting on another host's take of its parent stops at once, **left to the next boot**. A local fork whose head was created being made, its making record gone (a build before 18522's, or a host that lost it), is finished by its child's next opening there, from its head and its version (`lifecycle::resume_claimed`, board 17659).
 _Avoid_: pending cell, draft; created (say made: its head is created by its making)
+
+**Making record**:
+The file `making` in an unborn cell's directory (`local_cell::making_record`, family `unborn making`): its head as planned, its keys wrapped in it, and of a local fork the version it forks. Written durably before the cell is told made, removed once its making ends (its head landed, given up, or found another's); a boot resumes the making of every one it finds (board 18522). Never in the cache directory.
+_Avoid_: making file, intent, journal
 
 **Epoch**:
 The number of a taking: a writer's of a cell, a placement's, a pass's of its collector lease.
@@ -415,7 +437,7 @@ Sealed extents packed in commit order, with a footer saying what each commit did
 The segment an open cell is writing, raw, with its log of commits.
 
 **Write-ahead log**:
-In the cell directory, the closed segments awaiting bucket acknowledgement. The separate **POSIX WAL** can protect commits before those segments are uploaded.
+In the cell directory, the closed segments awaiting bucket acknowledgement (which on a **WAL volume** directly back `Fsync::Wal`, with pre-upload coalescing and `storage >= 9` local hole-punching).
 _Avoid_: log (the log is an open segment's)
 
 **Own extent**:
@@ -465,38 +487,13 @@ A pass over every cell of a bucket.
 What fences one cell's passes from each other.
 _Avoid_: lease alone (cells' writers have no lease), gc lease
 
-### The CAS
-
-**CAS**:
-The extent daemon's content-addressed blob store and action cache for build farms
-(`cladefs.cas.v1`, board 15894), kept under its own prefix of the home bucket (`[cas].prefix`,
-`_cas/`), apart from every cell, tenant, key and collector pass.
-_Avoid_: object store, cache alone
-
-**Blob** (the CAS's):
-Bytes named by their SHA-256 and length, as remote execution names them: never an extent.
-
-**Pack**:
-Blobs in one object of the CAS's prefix, each stored alone (zstd or raw), its table at its end; on
-the host's disk as it fills, then uploaded byte for byte.
-_Avoid_: segment (a cell's)
-
-**Blob's owner**:
-The host of those sharing the bucket a blob's SHA-256 ranks first by rendezvous hashing, which the
-host given it tells where it is, and which others ask.
-_Avoid_: owner alone (no cell has one; a cell has a writer)
-
-**Action result**:
-What remote execution caches for an action, kept by the action's owner at once and in the bucket
-once every output it names is there.
-
 ### Durability
 
 **Ordered**:
-The daemon has captured the changes in order. The default guest flush policy (`FSYNC_LEVEL_ORDERED`) allows a reply before local sync or upload. Background WAL writes can aid same-host recovery without pinning a WAL in the bucket.
+The daemon has captured the changes in order. The default guest flush policy (`FSYNC_LEVEL_ORDERED`) allows a reply before local sync or upload.
 
 **Wal**:
-The guest flush policy (`FSYNC_LEVEL_WAL`) that waits for synced POSIX WAL records and bucket-recorded ownership while the WAL holds unuploaded commits. Recovery requires the owning volume until the bucket catches up.
+The guest flush policy (`FSYNC_LEVEL_WAL`) that waits for synced cell-directory segments on the **WAL volume** and bucket-recorded ownership (`Record::wal`) while the volume holds un-uploaded commits. Recovery requires the owning WAL volume until the bucket catches up.
 _Avoid_: replicated (the WAL volume determines what failures it survives)
 
 **Local**:
@@ -612,11 +609,33 @@ _Avoid_: window alone, which is a **DAX window**
 **Nightly**:
 In historical measurements, the test host's A/B of main against the night before. The current **nightly suite** selects guest cases tagged `nightly` in [the registry](guest/tests/test_cases/src/lib.rs).
 
+**Perf nightly**:
+The bench host's measurement of main's DAX paths each night, on CI's nightly build, compared with
+the night before's, a metric worse past its **gate** filed as a task ([profiles/NIGHTLY.md](profiles/NIGHTLY.md),
+`scripts/perf_nightly.py`, hotbed schedule `perf-nightly`). Its records are **nights** in R2, not
+the repository.
+_Avoid_: nightly alone
+
+**Gate**:
+How much worse than the night before a perf nightly metric may get before it is a regression:
+twice the spread its **noise records** showed, 3% at least.
+
+**Noise record**:
+One of several records of one build measured back to back, from whose spread **gates** are set.
+_Avoid_: round, which is an A/B's
+
 **Cells per host** (a cell a host holds):
 The number of concurrent VMs on forks of a base that a single host can sustain within its resource and latency budgets. For current density cases, see [measurements](docs/testing.md#measurements).
 
 **Hunt**:
 The nightly CI workflow hunting bugs with seeds and faults the push CI doesn't reach.
+
+**State tuple**:
+An abstract state a fuzz target reports it reached (an operation, its outcome, a cell's abstract
+state before and after, the failures in force), whose novelty keeps an input in the fuzzer's
+corpus as a new edge does, and whose rarity steers which input is mutated next
+(`fuzz_engine::state`, board 18362).
+_Avoid_: phase (a segment's life)
 
 **Mutant**:
 A deliberate change that a test must catch. A **hand mutant** is a patch paired with named tests that must fail when it is applied.
@@ -649,8 +668,7 @@ code does not have yet are said so.
 - **lease**: only the collector's; writers have none since TASK-407.
 - **durable**: names no level; name the guarantee (**Ordered**, **Wal**, **Local** or **Uploaded**), in code too (`COMMIT_UPLOADED`,
   the `local_lag` stats, the trace's `cladefs.level`).
-- **blob**: the CAS's alone (bytes named by their SHA-256); an extent is never a blob, nor a
-  bucket's object.
+- **blob**: retired; an extent is never a blob, nor a bucket's object.
 - **cache**: the extent cache, the part cache, the cell page cache, the host's page cache. Name it,
   including in configuration (`[disk].part_cache`, `[disk].cache_cap`).
 - **region**: qualify **cloud region** and **shared memory region**.

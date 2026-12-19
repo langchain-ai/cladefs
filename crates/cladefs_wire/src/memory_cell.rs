@@ -292,6 +292,7 @@ impl MemoryCell {
     /// memory's size: its pages, those of zeros as holes, which store nothing, committed at once.
     pub fn import(&self, file: &Path) -> Result<(), Error> {
         use std::io::Read as _;
+        // Client-side Firecracker snapshot memory file import runs outside the simulation.
         let mut file = std::fs::File::open(file).map_err(Error::new)?;
         let held = file.metadata().map_err(Error::new)?.len();
         if held != self.size {

@@ -3,7 +3,7 @@
 # found in the LICENSE file.
 
 # The release of Amazon Linux's kernel the guest kernel is built on, which scripts/build-guest-kernel.sh
-# and guest/sim/kernel-tree.sh source: its tag, the newest of Amazon Linux's 6.18 releases as
+# sources: its tag, the newest of Amazon Linux's 6.18 releases as
 # Firecracker's resources/rebuild.sh picks them, and the commit the tag must name (board 8601). A
 # tag can move: a tree whose tag names another commit, cloned anew or kept from before, is refused,
 # never built, as this kernel runs under every tenant's VM. A new release changes both.

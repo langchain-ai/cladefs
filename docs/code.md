@@ -19,9 +19,11 @@ repository root.
    - **Linux direct queue.** Firecracker's
      [extent adapter](../vendor/firecracker/src/vmm/src/devices/virtio/extent/device.rs)
      connects the optional `F_COMMIT_VQ` queue to the daemon. Start at `run_commit_vq_worker`
-     in [memory_backend/handler.rs](../crates/cladefsd/src/memory_backend/handler.rs).
-     `commit_disk_at` handles commits that need the main memory backend, including requests
-     from the stream. Look for `disk_commit_can_async` and `waits_for_wal` at the reply boundary.
+     in [memory_backend/handler/vq_worker.rs](../crates/cladefsd/src/memory_backend/handler/vq_worker.rs),
+     which decodes the guest's chains in
+     [vq_decode.rs](../crates/cladefsd/src/memory_backend/handler/vq_decode.rs).
+     `commit_disk_at` in [disk.rs](../crates/cladefsd/src/memory_backend/handler/disk.rs)
+     handles commits that need the main memory backend, including requests from the stream. Look for `disk_commit_can_async` and `waits_for_wal` at the reply boundary.
    - **Vsock stream.** [interpret.rs](../crates/cladefs_core/src/extent_requests/interpret.rs)
      decodes `COMMIT_DIRTY` and validates its flags and ranges. In
      [server/stream.rs](../crates/cladefsd/src/server/stream.rs), `commit_dirty` dispatches to
@@ -31,10 +33,17 @@ repository root.
    VMMs and for FUSE disk files. [BlockDevice](../crates/block_device/src/block_device.rs)
    maps logical blocks to extents and commits a new root on flush.
    [OpenCellDevice](../crates/cladefs_fs/src/storage/device.rs) connects it to
-   [OpenCell](../crates/cladefs_core/src/open_cell.rs). For WAL policy, follow
-   `commit_ordered` into [local_cell](../crates/local_cell/src), especially `upload.rs` and
-   `posix_wal/`. The separate upload barrier is `SyncCell` in
-   [cells.rs](../crates/cladefsd/src/cells.rs) (`sync`, `uploaded_and_detach`).
+   [OpenCell](../crates/cladefs_core/src/open_cell.rs). Its
+   [DAX mappings](../crates/cladefs_core/src/open_cell/window.rs),
+   [forks](../crates/cladefs_core/src/open_cell/forks.rs) and
+   [versions](../crates/cladefs_core/src/open_cell/versions.rs) each have their own module.
+   For WAL policy, follow
+   [`commit_ordered`](../crates/local_cell/src/cell/commit.rs) through
+   [flush](../crates/local_cell/src/cell/flush.rs) and the
+   [uploader](../crates/local_cell/src/upload.rs), including
+   [gathering closed segments](../crates/local_cell/src/upload/gather.rs).
+   The separate upload barrier is `SyncCell` in
+   [cells/wal.rs](../crates/cladefsd/src/cells/wal.rs) (`sync`, `uploaded_and_detach`).
 
 The guest runs Linux XFS or ext4. Its journal and filesystem root are part of the disk's
 contents. File metadata operations stay inside that filesystem. For a runnable example see
@@ -67,10 +76,10 @@ contents. File metadata operations stay inside that filesystem. For a runnable e
 | [cladefs](../crates/cladefs/src) | Public re-exports and the `cladefsd` and `cladefsctl` entry points in `bin/`. The [control protocol](../crates/cladefs/proto/cladefs/cladefsd/v1/cladefsd.proto) is the source for RPCs. |
 | [cladefsd](../crates/cladefsd/src) | `boot.rs`, `daemon.rs`, `control.rs` and `server.rs` run the daemon. `disks.rs` manages placement, `governor.rs` memory and `drain.rs` shutdown. |
 | [cladefs_config](../crates/cladefs_config/src/lib.rs) | The TOML schema shared by the daemon, CLI and collector. |
-| [cladefs_core](../crates/cladefs_core/src) | Cell directories and ownership, request handling, extent cache (`cache.rs`), shared memory arenas (`slabs.rs`) and DAX mappings (`dax/`). |
+| [cladefs_core](../crates/cladefs_core/src) | Cell directories and ownership, request handling, extent cache ([cache.rs](../crates/cladefs_core/src/cache.rs) and [cache/](../crates/cladefs_core/src/cache/)), shared memory arenas (`slabs.rs`) and DAX mappings (`dax/`). |
 | [cladefs_fs](../crates/cladefs_fs/src) | `import/disk.rs` builds XFS or ext4 images from a tar or OCI layout and imports raw images. `storage/` provides the host storage API. |
 | [local_cell](../crates/local_cell/src) | The extent store, segments, recovery, cell page cache and upload pipeline. [host_fs](../crates/host_fs) provides filesystem I/O and crash injection. |
-| [bucket_cell](../crates/bucket_cell/src) | Bucket objects, writer fencing, versions, forks, part cache and `cladefs-gc`. |
+| [bucket_cell](../crates/bucket_cell/src) | [Bucket layout](../crates/bucket_cell/src/layout/), [object storage](../crates/bucket_cell/src/object_bucket/), writer fencing, versions, forks, [fetches](../crates/bucket_cell/src/fetch/), [part cache](../crates/bucket_cell/src/cache/) and `cladefs-gc`. |
 | [extent_frame](../crates/extent_frame), [extent_keys](../crates/extent_keys), [formats](../crates/formats) | Framing, encryption and KMS, frozen formats and storage ratchets. |
 | [sqlite_cladefs](../crates/sqlite_cladefs), [sqlite_cladefs_ext](../crates/sqlite_cladefs_ext) | SQLite on a block device and the loadable SQLite extension. |
 

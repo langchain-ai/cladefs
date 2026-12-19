@@ -1577,6 +1577,8 @@ static int vext_read_config(struct virtio_extent *vext)
 	virtio_cread_le(vdev, struct virtio_extent_config, cell, &config->cell);
 	virtio_cread_le(vdev, struct virtio_extent_config, max_extent, &config->max_extent);
 	/* cladefs: set as the device opens, and never changed (doc-13). */
+	config->read_only = IS_ENABLED(CONFIG_FS_DAX) &&
+		virtio_has_feature(vdev, VIRTIO_EXTENT_F_READ_ONLY);
 	config->private_max = 0;
 #if IS_ENABLED(CONFIG_FS_DAX)
 	if (virtio_has_feature(vdev, VIRTIO_EXTENT_F_DAX) ||
@@ -1999,6 +2001,7 @@ static const unsigned int vext_features[] = {
 	VIRTIO_EXTENT_F_GRANT,
 #if IS_ENABLED(CONFIG_FS_DAX)
 	VIRTIO_EXTENT_F_DISK,
+	VIRTIO_EXTENT_F_READ_ONLY,
 	VIRTIO_EXTENT_F_COMMIT_VQ,
 #endif
 };

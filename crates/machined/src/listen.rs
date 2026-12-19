@@ -282,6 +282,11 @@ pub async fn start(config: Config) -> io::Result<Server> {
             (CladefsBackend::Embedded(daemon.clone()), Some(daemon), None)
         }
         CladefsMode::External(cladefs_socket) => {
+            // Its VMs' vsock relays and sockets take descriptors, as many as they may
+            // (`vmm::vsock_bridge::MOST_RELAYED` a VM): the most there may be, as an embedded
+            // daemon's boot raises them to (board 17535).
+            libcladefs::raise_open_files_limit()
+                .map_err(|e| io::Error::other(format!("raising the limit of open files: {e}")))?;
             let (ext, watch) =
                 libcladefs::ExternalDaemon::connect(&cladefs_socket, EXTERNAL_CONNECT_TIMEOUT)
                     .await
@@ -309,7 +314,7 @@ pub async fn start(config: Config) -> io::Result<Server> {
     let service = Service::new(machines.clone());
     let (routes, external_health) = match &embedded_daemon {
         Some(daemon) => {
-            // Embedded mode: cladefs's daemon's control API (Cladefsd, Cas, and its health
+            // Embedded mode: cladefs's daemon's control API (Cladefsd and its health
             // service) alongside machined's own on each endpoint.
             let routes = daemon
                 .control_service()
@@ -717,6 +722,7 @@ mod external_tests {
         );
         let too_many: Vec<_> = (1..=65u64)
             .map(|id| libcladefs::VmCellGrant {
+                version: 0,
                 cell: libcladefs::CellId { tenant: 0, id },
                 read_only: false,
             })
@@ -732,6 +738,7 @@ mod external_tests {
             ext_client
                 .serve_vm_cells(
                     vec![libcladefs::VmCellGrant {
+                        version: 0,
                         cell: libcladefs::CellId { tenant: 0, id: 0 },
                         read_only: false,
                     }],
@@ -748,8 +755,9 @@ mod external_tests {
             ext_client
                 .serve_vm_cells(
                     vec![
-                        libcladefs::VmCellGrant { cell: rw_cell, read_only: false },
+                        libcladefs::VmCellGrant { version: 0, cell: rw_cell, read_only: false },
                         libcladefs::VmCellGrant {
+                            version: 0,
                             cell: libcladefs::CellId { tenant: 7, id: ro_cell.id },
                             read_only: true,
                         },
@@ -767,8 +775,8 @@ mod external_tests {
             ext_client
                 .serve_vm_cells(
                     vec![
-                        libcladefs::VmCellGrant { cell: rw_cell, read_only: false },
-                        libcladefs::VmCellGrant { cell: rw_cell, read_only: true },
+                        libcladefs::VmCellGrant { version: 0, cell: rw_cell, read_only: false },
+                        libcladefs::VmCellGrant { version: 0, cell: rw_cell, read_only: true },
                     ],
                     vm_sock_dir.join("dup.sock"),
                     None,
@@ -782,7 +790,7 @@ mod external_tests {
         assert_eq!(
             ext_client
                 .serve_vm_cells(
-                    vec![libcladefs::VmCellGrant { cell: rw_cell, read_only: false }],
+                    vec![libcladefs::VmCellGrant { version: 0, cell: rw_cell, read_only: false }],
                     Path::new("relative.sock"),
                     None,
                     None,
@@ -795,7 +803,7 @@ mod external_tests {
         assert_eq!(
             ext_client
                 .serve_vm_cells(
-                    vec![libcladefs::VmCellGrant { cell: rw_cell, read_only: false }],
+                    vec![libcladefs::VmCellGrant { version: 0, cell: rw_cell, read_only: false }],
                     vm_sock_dir.join("../escape.sock"),
                     None,
                     None,
@@ -808,7 +816,7 @@ mod external_tests {
         assert_eq!(
             ext_client
                 .serve_vm_cells(
-                    vec![libcladefs::VmCellGrant { cell: rw_cell, read_only: false }],
+                    vec![libcladefs::VmCellGrant { version: 0, cell: rw_cell, read_only: false }],
                     vm_sock_dir.join("pid0.sock"),
                     None,
                     None,
@@ -822,6 +830,7 @@ mod external_tests {
             ext_client
                 .serve_vm_cells(
                     vec![libcladefs::VmCellGrant {
+                        version: 0,
                         cell: libcladefs::CellId { tenant: 0, id: 0xdead_beef },
                         read_only: false,
                     }],
@@ -835,13 +844,34 @@ mod external_tests {
             Some(libcladefs::Errno::ENOENT)
         );
 
+        let version_cell = libcladefs::CellId { tenant: 0, id: 0xdead_beef };
+        assert_eq!(
+            ext_client
+                .serve_vm_cells(
+                    vec![libcladefs::VmCellGrant {
+                        version: 7,
+                        cell: version_cell,
+                        read_only: false
+                    }],
+                    vm_sock_dir.join("writable-version.sock"),
+                    None,
+                    None,
+                    Some(my_pid),
+                )
+                .await
+                .err(),
+            Some(libcladefs::Errno::EINVAL)
+        );
+
         // Bind a real per-VM cell-scoped socket with matching peer_pid.
         let vm_sock = vm_sock_dir.join("vm1.c");
         let guard = ext_client
             .serve_vm_cells(
                 vec![
-                    libcladefs::VmCellGrant { cell: rw_cell, read_only: false },
-                    libcladefs::VmCellGrant { cell: ro_cell, read_only: true },
+                    libcladefs::VmCellGrant { version: 0, cell: rw_cell, read_only: false },
+                    libcladefs::VmCellGrant { version: 0, cell: ro_cell, read_only: true },
+                    // No placement on this host. Serving the socket must not open a live cell.
+                    libcladefs::VmCellGrant { version: 7, cell: version_cell, read_only: true },
                 ],
                 &vm_sock,
                 None,
@@ -857,7 +887,7 @@ mod external_tests {
         assert_eq!(
             ext_client
                 .serve_vm_cells(
-                    vec![libcladefs::VmCellGrant { cell: rw_cell, read_only: false }],
+                    vec![libcladefs::VmCellGrant { version: 0, cell: rw_cell, read_only: false }],
                     &vm_sock,
                     None,
                     None,
@@ -875,6 +905,16 @@ mod external_tests {
             let conn = libcladefs::DaemonConnection::connect(&sock_for_io).unwrap();
             let err = conn.open_cell(denied_cell).err().expect("unauthorized cell must fail");
             assert_eq!(err.errno(), Some(libcladefs::Errno::EACCES), "unexpected error: {err:#}");
+
+            for version in [0, 6, 8, u64::MAX] {
+                let conn = libcladefs::DaemonConnection::connect(&sock_for_io).unwrap();
+                let opened = if version == 0 {
+                    conn.open_cell(version_cell)
+                } else {
+                    conn.open_disk_version(version_cell.to_string(), version)
+                };
+                assert_eq!(opened.err().unwrap().errno(), Some(libcladefs::Errno::EACCES));
+            }
 
             // RW cell opens writable and commits cleanly.
             let rw = libcladefs::DaemonConnection::connect(&sock_for_io)
@@ -905,7 +945,7 @@ mod external_tests {
         let wrong_pid_sock = vm_sock_dir.join("vm2.c");
         let wrong_guard = ext_client
             .serve_vm_cells(
-                vec![libcladefs::VmCellGrant { cell: rw_cell, read_only: false }],
+                vec![libcladefs::VmCellGrant { version: 0, cell: rw_cell, read_only: false }],
                 &wrong_pid_sock,
                 None,
                 None,
@@ -931,6 +971,18 @@ mod external_tests {
         // Verify StatCell logical_capacity and ExternalDaemon::cell_capacity.
         let cap = ext_client.cell_capacity(rw_cell).await.unwrap();
         assert_eq!(cap, 8 << 20);
+        let invalid = libcladefs::CellId { id: 0, ..rw_cell };
+        let failure = CladefsBackend::External(ext_client.clone())
+            .cell_capacity(invalid, "root")
+            .await
+            .unwrap_err();
+        assert_eq!(failure.code(), tonic::Code::InvalidArgument);
+        assert_eq!(
+            failure.message(),
+            format!(
+                "inspecting root cell {invalid} (external StatCell InvalidArgument): Errno(EINVAL)"
+            )
+        );
 
         // Drain coordination: open one more per-VM socket, start draining external cladefsd, and
         // verify machined observes daemon_lost, flips Health to NOT_SERVING, shuts down cleanly,
@@ -938,7 +990,7 @@ mod external_tests {
         let drain_sock = vm_sock_dir.join("vm3.c");
         let drain_guard = ext_client
             .serve_vm_cells(
-                vec![libcladefs::VmCellGrant { cell: rw_cell, read_only: false }],
+                vec![libcladefs::VmCellGrant { version: 0, cell: rw_cell, read_only: false }],
                 &drain_sock,
                 None,
                 None,
@@ -947,6 +999,10 @@ mod external_tests {
             .await
             .unwrap();
 
+        // Drain waits for embedded cells before closing control connections. Hold an
+        // otherwise unused cell so teardown cannot overtake Health/Watch delivery.
+        // The per-VM listener alone is stopped by drain and offers no such barrier.
+        let held_cell = ext_daemon.open_embedded(denied_cell).await.unwrap();
         let draining_daemon = Arc::clone(&ext_daemon);
         let drain_task = tokio::spawn(async move {
             let d = Arc::clone(&draining_daemon);
@@ -956,7 +1012,8 @@ mod external_tests {
         let reason = tokio::time::timeout(Duration::from_secs(5), server.daemon_lost())
             .await
             .expect("machined must detect external cladefsd drain via Health/Watch");
-        assert!(reason.contains("NotServing") || reason.contains("closed"), "reason: {reason}");
+        assert_eq!(reason, "external cladefsd health changed to NotServing");
+        drop(held_cell);
 
         // machined's health flips to NOT_SERVING immediately.
         let resp = mhealth

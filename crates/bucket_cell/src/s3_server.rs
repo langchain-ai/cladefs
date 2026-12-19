@@ -17,7 +17,9 @@
 //! it refuses every request so, as a bucket refuses credentials it no longer takes, `403
 //! Forbidden` (board 5861, [`S3Server::answering`]). It dates its responses (`Date`) and its
 //! objects by a clock of its own, the host's or as far off it as told, or dates no response
-//! (board 8467, [`S3Server::clock_ahead`], [`S3Server::dating`]).
+//! (board 8467, [`S3Server::clock_ahead`], [`S3Server::dating`]). It counts the PUTs, of
+//! objects or of multipart uploads' parts, it serves at once, and told to, holds each until so
+//! many are in flight (board 17546, [`S3Server::gather_puts`], [`S3Server::most_puts_in_flight`]).
 
 use bytes::Bytes;
 use http_body_util::{BodyExt as _, Full};
@@ -44,16 +46,8 @@ pub struct S3Server {
     connections: Arc<std::sync::atomic::AtomicU64>,
     /// cladefs: its clock (board 8467).
     clock: Arc<Clock>,
-    /// Optional per-prefix simulated request latency and upload bandwidth (first matching prefix
-    /// wins).
-    latencies: Arc<Mutex<Vec<PrefixDelay>>>,
-}
-
-#[derive(Clone, Debug)]
-struct PrefixDelay {
-    prefix: String,
-    latency: Duration,
-    bytes_per_sec: Option<u64>,
+    /// cladefs: the PUTs it serves at once (board 17546).
+    puts: Arc<Puts>,
 }
 
 /// cladefs: a server's clock (board 8467): so many milliseconds ahead of the host's, and whether
@@ -78,6 +72,75 @@ impl Clock {
     }
 }
 
+/// cladefs: the PUTs, of objects or of multipart uploads' parts, a server serves at once (board
+/// 17546), from each one's headers to its answer, and the most so far: whether a client sent its
+/// uploads in parallel, whatever the load of the host it ran on, where a clock would say only how
+/// busy the host was.
+#[derive(Default)]
+struct Puts {
+    counts: Mutex<PutCounts>,
+    /// Told whenever a PUT comes in, or a gathering ends.
+    changed: tokio::sync::Notify,
+}
+
+#[derive(Default)]
+struct PutCounts {
+    now: usize,
+    most: usize,
+    /// How many PUTs to hold each one for until they are in flight at once, if any
+    /// ([`GATHER_FOR`]).
+    gather: Option<usize>,
+}
+
+/// cladefs: how long a PUT waits for the rest of a gathering ([`S3Server::gather_puts`]) before
+/// the server gives up on it and answers every PUT as it comes: long past what any load holds
+/// back PUTs sent at once, so that only a client sending them one after another meets it.
+const GATHER_FOR: Duration = Duration::from_secs(10);
+
+impl Puts {
+    /// Counts a PUT in, until the [`InFlight`] it returns is dropped: when its answer was given,
+    /// or its client hung up.
+    fn enter(&self) -> InFlight<'_> {
+        let mut counts = self.counts.lock().unwrap();
+        counts.now += 1;
+        counts.most = counts.most.max(counts.now);
+        if counts.gather.is_some_and(|gather| counts.now >= gather) {
+            counts.gather = None;
+        }
+        drop(counts);
+        self.changed.notify_waiters();
+        InFlight(self)
+    }
+
+    /// Returns once no gathering holds PUTs back: it gathered them, or gave up after
+    /// [`GATHER_FOR`].
+    async fn gathered(&self) {
+        let gathered = async {
+            loop {
+                // Made before the check, so that a notification between the two is not missed.
+                let changed = self.changed.notified();
+                if self.counts.lock().unwrap().gather.is_none() {
+                    return;
+                }
+                changed.await;
+            }
+        };
+        if tokio::time::timeout(GATHER_FOR, gathered).await.is_err() {
+            self.counts.lock().unwrap().gather = None;
+            self.changed.notify_waiters();
+        }
+    }
+}
+
+/// A PUT being served, counted in [`PutCounts::now`] until dropped.
+struct InFlight<'a>(&'a Puts);
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.0.counts.lock().unwrap().now -= 1;
+    }
+}
+
 #[derive(Clone)]
 struct Stored {
     bytes: Bytes,
@@ -86,8 +149,18 @@ struct Stored {
 }
 
 #[derive(Default)]
+struct MultipartUpload {
+    key: String,
+    parts: BTreeMap<u32, (Bytes, String)>,
+}
+
+#[derive(Default)]
 struct Objects {
     objects: BTreeMap<String, Stored>,
+    /// Active in-progress S3 multipart uploads keyed by `UploadId` (board 17253).
+    uploads: BTreeMap<String, MultipartUpload>,
+    /// Monotonic counter for allocating multipart `UploadId`s.
+    next_upload: u64,
     /// The number of the last version stored, whose ETag it is.
     versions: u64,
     /// The requests served, by kind.
@@ -96,6 +169,9 @@ struct Objects {
     bytes: BTreeMap<&'static str, u64>,
     /// What it answers every request, if it is told to answer them all so (board 5861).
     answer: Option<StatusCode>,
+    /// One-shot UploadPart errors by full object key. A sibling of an aborted upload
+    /// can still reach the server after the next error is armed (board 18499).
+    part_errors: BTreeMap<String, (StatusCode, String)>,
     /// The bytes of objects its GETs served, each GET's object and range, whole or bounded (a
     /// suffix, an object's tail, left out), in order, if it is told to keep them (board 16968).
     reads: Option<Vec<(String, std::ops::Range<u64>)>>,
@@ -132,21 +208,19 @@ impl S3Server {
         let accepted = connections.clone();
         let clock = Arc::new(Clock::default());
         let dating = clock.clone();
-        let latencies: Arc<Mutex<Vec<PrefixDelay>>> = Arc::new(Mutex::new(Vec::new()));
-        let delayed = latencies.clone();
+        let puts = Arc::new(Puts::default());
+        let counted = puts.clone();
         tokio::spawn(async move {
             loop {
                 let (stream, _) = listener.accept().await.unwrap();
                 let _ = stream.set_nodelay(true);
                 accepted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let stream = Throttled { stream, link: link.clone(), waiting: None };
-                let (objects, clock, latencies) =
-                    (objects.clone(), dating.clone(), delayed.clone());
+                let (objects, clock, puts) = (objects.clone(), dating.clone(), counted.clone());
                 let serve = hyper::service::service_fn(move |request| {
-                    let (objects, clock, latencies) =
-                        (objects.clone(), clock.clone(), latencies.clone());
+                    let (objects, clock, puts) = (objects.clone(), clock.clone(), puts.clone());
                     async move {
-                        let mut answer = serve(&objects, &clock, &latencies, request).await;
+                        let mut answer = serve(&objects, &clock, &puts, request).await;
                         if clock.dated.load(std::sync::atomic::Ordering::Relaxed) {
                             let date = http_date(clock.now()).parse().unwrap();
                             answer.headers_mut().insert(hyper::header::DATE, date);
@@ -164,7 +238,7 @@ impl S3Server {
                 });
             }
         });
-        Self { address, objects: Some(served), connections, clock, latencies }
+        Self { address, objects: Some(served), connections, clock, puts }
     }
 
     /// One that something else serves at `address`.
@@ -174,30 +248,8 @@ impl S3Server {
             objects: None,
             connections: Default::default(),
             clock: Default::default(),
-            latencies: Default::default(),
+            puts: Default::default(),
         }
-    }
-
-    /// Adds a simulated per-request delay for keys (or `ListObjectsV2` prefixes) starting with
-    /// `prefix` (use `""` to match all keys). Checked in insertion order.
-    pub fn set_prefix_latency(&self, prefix: impl Into<String>, latency: Duration) {
-        self.set_prefix_network(prefix, latency, None);
-    }
-
-    /// Adds a simulated per-request base delay plus optional per-byte upload transfer time
-    /// (`body.len() / bytes_per_sec`) for keys starting with `prefix`, slept in one `timerfd`
-    /// wait without Tokio's 1 ms timer-wheel jitter.
-    pub fn set_prefix_network(
-        &self,
-        prefix: impl Into<String>,
-        latency: Duration,
-        bytes_per_sec: Option<u64>,
-    ) {
-        self.latencies.lock().unwrap().push(PrefixDelay {
-            prefix: prefix.into(),
-            latency,
-            bytes_per_sec,
-        });
     }
 
     /// cladefs: sets its clock `ahead` milliseconds ahead of the host's, or behind, negative
@@ -243,12 +295,43 @@ impl S3Server {
         objects.lock().unwrap().bytes.clone()
     }
 
+    /// Number of currently open (neither completed nor aborted) multipart uploads on this server.
+    pub fn active_multipart_uploads(&self) -> usize {
+        let objects = self.objects.as_ref().expect("a server of its own");
+        objects.lock().unwrap().uploads.len()
+    }
+
+    /// cladefs: holds each PUT, of an object or a part, from now on until `puts` are in flight at
+    /// once, then answers them all (board 17546): so that a client sending its uploads in parallel
+    /// has them all in flight together ([`Self::most_puts_in_flight`], counted afresh from here),
+    /// however late the host's load has the last of them come in. One sending them one after
+    /// another meets [`GATHER_FOR`] instead, and shows one in flight at most.
+    pub fn gather_puts(&self, puts: usize) {
+        let mut counts = self.puts.counts.lock().unwrap();
+        counts.gather = Some(puts);
+        counts.most = counts.now;
+    }
+
+    /// cladefs: the most PUTs, of objects or of parts, it served at once since the last
+    /// [`Self::gather_puts`], or ever (board 17546).
+    pub fn most_puts_in_flight(&self) -> usize {
+        self.puts.counts.lock().unwrap().most
+    }
+
     /// Has it answer every request with HTTP status `answer` from now on, or, `None`, serve them
     /// again (board 5861).
     pub fn answering(&self, answer: Option<u16>) {
         let answer = answer.map(|answer| StatusCode::from_u16(answer).unwrap());
         let objects = self.objects.as_ref().expect("a server of its own");
         objects.lock().unwrap().answer = answer;
+    }
+
+    /// Fail the next UploadPart of this key (including the bucket client's prefix).
+    pub fn fail_next_upload_part(&self, key: object_store::path::Path, status: u16, code: &str) {
+        let status = StatusCode::from_u16(status).unwrap();
+        let objects = self.objects.as_ref().expect("a server of its own");
+        let mut objects = objects.lock().unwrap();
+        assert!(objects.part_errors.insert(key.to_string(), (status, code.to_owned())).is_none());
     }
 
     /// Its bucket's objects, through cladefs's client, as a host reaches S3: for other crates'
@@ -390,90 +473,15 @@ fn escaped(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
-/// Sleeps for `delay` with sub-millisecond accuracy on Linux using a `CLOCK_MONOTONIC` hrtimer
-/// (`timerfd`) instead of `tokio::time::sleep` (whose 1 ms hashed timer wheel adds +1.0..1.5 ms
-/// of overshoot to every non-zero delay).
-#[cfg(all(target_os = "linux", not(madsim)))]
-async fn precise_sleep(delay: Duration) {
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    let Ok(secs) = i64::try_from(delay.as_secs()) else {
-        tokio::time::sleep(delay).await;
-        return;
-    };
-    // SAFETY: Creates a private non-blocking cloexec timerfd.
-    let raw = unsafe {
-        libc::timerfd_create(libc::CLOCK_MONOTONIC, libc::TFD_NONBLOCK | libc::TFD_CLOEXEC)
-    };
-    if raw < 0 {
-        tokio::time::sleep(delay).await;
-        return;
-    }
-    // SAFETY: `raw` is a fresh owned descriptor returned by `timerfd_create`.
-    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-    // SAFETY: `libc::itimerspec` is a plain C struct of integers; all-zero is valid.
-    let mut spec: libc::itimerspec = unsafe { std::mem::zeroed() };
-    spec.it_value.tv_sec = secs as _;
-    spec.it_value.tv_nsec = delay.subsec_nanos() as _;
-    let started = std::time::Instant::now();
-    // SAFETY: Arms `fd` with a valid relative `itimerspec`.
-    if unsafe { libc::timerfd_settime(raw, 0, &spec, std::ptr::null_mut()) } < 0 {
-        tokio::time::sleep(delay).await;
-        return;
-    }
-    // SAFETY: `fd` is an `OwnedFd` moved into `AsyncFd` so it stays open for the entire
-    // registration lifetime and is not closed externally while registered.
-    let Ok(async_fd) = (unsafe { tokio::io::unix::AsyncFd::register(fd) }) else {
-        if let Some(rem) = delay.checked_sub(started.elapsed()) {
-            tokio::time::sleep(rem).await;
-        }
-        return;
-    };
-    loop {
-        let Ok(mut guard) = async_fd.readable().await else {
-            if let Some(rem) = delay.checked_sub(started.elapsed()) {
-                tokio::time::sleep(rem).await;
-            }
-            return;
-        };
-        let mut expirations = 0u64;
-        let read_res = guard.try_io(|inner| {
-            // SAFETY: Reads the 8-byte timerfd expiration count from our owned fd.
-            let n = unsafe {
-                libc::read(
-                    inner.as_raw_fd(),
-                    std::ptr::addr_of_mut!(expirations).cast(),
-                    std::mem::size_of::<u64>(),
-                )
-            };
-            if n < 0 { Err(std::io::Error::last_os_error()) } else { Ok(n as usize) }
-        });
-        match read_res {
-            Ok(Ok(_)) if expirations > 0 => return,
-            Ok(Ok(_)) => continue,
-            Ok(Err(err)) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Ok(Err(_)) => {
-                if let Some(rem) = delay.checked_sub(started.elapsed()) {
-                    tokio::time::sleep(rem).await;
-                }
-                return;
-            }
-            Err(_would_block) => continue,
-        }
-    }
-}
-
-#[cfg(not(all(target_os = "linux", not(madsim))))]
-async fn precise_sleep(delay: Duration) {
-    tokio::time::sleep(delay).await;
-}
-
 async fn serve(
     objects: &Mutex<Objects>,
     clock: &Clock,
-    latencies: &Mutex<Vec<PrefixDelay>>,
+    uploading: &Puts,
     request: Request<hyper::body::Incoming>,
 ) -> Answer {
     let (parts, body) = request.into_parts();
+    // A PUT is in flight from its headers on, its body read or not.
+    let put = (parts.method == Method::PUT).then(|| uploading.enter());
     let header = |name: &str| -> Result<Option<String>, StatusCode> {
         match parts.headers.get(name) {
             None => Ok(None),
@@ -492,37 +500,8 @@ async fn serve(
     let Ok(body) = body.collect().await.map(|body| body.to_bytes()) else {
         return status(StatusCode::BAD_REQUEST);
     };
-    let delay = {
-        let match_key = if key.is_empty() {
-            parts
-                .uri
-                .query()
-                .and_then(|q| {
-                    url::form_urlencoded::parse(q.as_bytes())
-                        .find(|(k, _)| k == "prefix")
-                        .map(|(_, v)| v.into_owned())
-                })
-                .unwrap_or_default()
-        } else {
-            key.to_owned()
-        };
-        let rules = latencies.lock().unwrap();
-        rules
-            .iter()
-            .find(|rule| match_key.starts_with(rule.prefix.as_str()))
-            .map(|rule| {
-                let wire = match rule.bytes_per_sec {
-                    Some(bps) if bps > 0 && !body.is_empty() => {
-                        Duration::from_secs_f64(body.len() as f64 / bps as f64)
-                    }
-                    _ => Duration::ZERO,
-                };
-                rule.latency + wire
-            })
-            .unwrap_or(Duration::ZERO)
-    };
-    if !delay.is_zero() {
-        precise_sleep(delay).await;
+    if put.is_some() {
+        uploading.gathered().await;
     }
     let mut objects = objects.lock().unwrap();
     if let Some(answer) = objects.answer {
@@ -600,6 +579,46 @@ async fn serve(
             Response::new(Full::new(Bytes::from(xml)))
         }
         (&Method::PUT, key) => {
+            let query: BTreeMap<_, _> =
+                url::form_urlencoded::parse(parts.uri.query().unwrap_or("").as_bytes()).collect();
+            if let (Some(part_num), Some(upload_id)) =
+                (query.get("partNumber"), query.get("uploadId"))
+            {
+                let Ok(part_num) = part_num.parse::<u32>() else {
+                    return status(StatusCode::BAD_REQUEST);
+                };
+                if part_num == 0 {
+                    return status(StatusCode::BAD_REQUEST);
+                }
+                objects.count("put-part");
+                objects.count_bytes("put", body.len());
+                objects.count_bytes("put-part", body.len());
+                let Objects { uploads, part_errors, versions, .. } = &mut *objects;
+                let Some(upload) = uploads.get_mut(upload_id.as_ref()) else {
+                    return Response::builder()
+                        .status(StatusCode::NOT_FOUND)
+                        .body(Full::new(Bytes::from_static(
+                            b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>NoSuchUpload</Code></Error>",
+                        )))
+                        .unwrap();
+                };
+                if upload.key != key {
+                    return status(StatusCode::NOT_FOUND);
+                }
+                if let Some((code_status, xml_code)) = part_errors.remove(key) {
+                    let xml = format!(
+                        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>{xml_code}</Code></Error>"
+                    );
+                    return Response::builder()
+                        .status(code_status)
+                        .body(Full::new(Bytes::from(xml)))
+                        .unwrap();
+                }
+                *versions += 1;
+                let e_tag = format!("\"p{versions}\"");
+                upload.parts.insert(part_num, (body, e_tag.clone()));
+                return Response::builder().header("etag", e_tag).body(Full::default()).unwrap();
+            }
             objects.count("put");
             objects.count_bytes("put", body.len());
             let there = objects.objects.get(key);
@@ -721,7 +740,107 @@ async fn serve(
             xml += "</DeleteResult>";
             Response::new(Full::new(Bytes::from(xml)))
         }
+        (&Method::POST, key) => {
+            let query: BTreeMap<_, _> =
+                url::form_urlencoded::parse(parts.uri.query().unwrap_or("").as_bytes()).collect();
+            if query.contains_key("uploads") {
+                objects.count("create-multipart");
+                objects.next_upload += 1;
+                let upload_id = format!("u{}", objects.next_upload);
+                objects.uploads.insert(
+                    upload_id.clone(),
+                    MultipartUpload { key: key.to_owned(), parts: BTreeMap::new() },
+                );
+                let xml = format!(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+                     <InitiateMultipartUploadResult>\
+                     <Bucket>{BUCKET}</Bucket><Key>{}</Key><UploadId>{upload_id}</UploadId>\
+                     </InitiateMultipartUploadResult>",
+                    escaped(key)
+                );
+                return Response::new(Full::new(Bytes::from(xml)));
+            }
+            if let Some(upload_id) = query.get("uploadId") {
+                objects.count("complete-multipart");
+                let Some(upload) = objects.uploads.get(upload_id.as_ref()) else {
+                    return status(StatusCode::NOT_FOUND);
+                };
+                if upload.key != key {
+                    return status(StatusCode::NOT_FOUND);
+                }
+                let if_none_match = match header("if-none-match") {
+                    Ok(v) => v,
+                    Err(code) => return status(code),
+                };
+                if let Some(any) = if_none_match {
+                    assert_eq!(any, "*");
+                    if objects.objects.contains_key(key) {
+                        return status(StatusCode::PRECONDITION_FAILED);
+                    }
+                }
+                let Ok(req_xml) = std::str::from_utf8(&body) else {
+                    return status(StatusCode::BAD_REQUEST);
+                };
+                let mut requested_parts: Vec<(u32, String)> = Vec::new();
+                for chunk in req_xml.split("<Part>").skip(1) {
+                    let Some((_, after_num)) = chunk.split_once("<PartNumber>") else {
+                        return status(StatusCode::BAD_REQUEST);
+                    };
+                    let Some((num_str, rest)) = after_num.split_once("</PartNumber>") else {
+                        return status(StatusCode::BAD_REQUEST);
+                    };
+                    let Ok(num) = num_str.trim().parse::<u32>() else {
+                        return status(StatusCode::BAD_REQUEST);
+                    };
+                    let Some((_, after_etag)) = rest.split_once("<ETag>") else {
+                        return status(StatusCode::BAD_REQUEST);
+                    };
+                    let Some((etag_str, _)) = after_etag.split_once("</ETag>") else {
+                        return status(StatusCode::BAD_REQUEST);
+                    };
+                    requested_parts.push((num, etag_str.trim().to_owned()));
+                }
+                if requested_parts.is_empty()
+                    || requested_parts.windows(2).any(|w| w[0].0 >= w[1].0)
+                {
+                    return status(StatusCode::BAD_REQUEST);
+                }
+                let mut combined = Vec::new();
+                for (num, etag) in &requested_parts {
+                    let Some((part_bytes, stored_etag)) = upload.parts.get(num) else {
+                        return status(StatusCode::BAD_REQUEST);
+                    };
+                    if stored_etag != etag {
+                        return status(StatusCode::BAD_REQUEST);
+                    }
+                    combined.extend_from_slice(part_bytes);
+                }
+                objects.uploads.remove(upload_id.as_ref());
+                objects.versions += 1;
+                let e_tag = format!("\"{}-{}\"", objects.versions, requested_parts.len());
+                let stored = Stored {
+                    bytes: Bytes::from(combined),
+                    e_tag: e_tag.clone(),
+                    modified: clock.now(),
+                };
+                objects.objects.insert(key.to_owned(), stored);
+                let xml = format!(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+                     <CompleteMultipartUploadResult><ETag>{}</ETag></CompleteMultipartUploadResult>",
+                    escaped(&e_tag)
+                );
+                return Response::new(Full::new(Bytes::from(xml)));
+            }
+            status(StatusCode::NOT_IMPLEMENTED)
+        }
         (&Method::DELETE, key) => {
+            let query: BTreeMap<_, _> =
+                url::form_urlencoded::parse(parts.uri.query().unwrap_or("").as_bytes()).collect();
+            if let Some(upload_id) = query.get("uploadId") {
+                objects.count("abort-multipart");
+                objects.uploads.remove(upload_id.as_ref());
+                return status(StatusCode::NO_CONTENT);
+            }
             objects.count("delete");
             objects.objects.remove(key);
             status(StatusCode::NO_CONTENT)

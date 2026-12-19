@@ -32,5 +32,9 @@ pure-crypto = ["extent_keys/pure-crypto", "pure-zstd"]
 pure-zstd = ["dep:ruzstd"]
 testing = []
 
+[dev-dependencies]
+fuzz_engine.workspace = true
+proptest.workspace = true
+
 [lints]
 workspace = true

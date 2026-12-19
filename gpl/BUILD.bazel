@@ -2,39 +2,63 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-"""Native Bazel targets for building unkernel's Wasm64 DAX kernel with pinned toolchains (board 17009)
-without modifying the `gpl/unkernel` git submodule."""
+"""Native Bazel targets for building unkernel's Wasm64 kernels and standalone GPL-2.0 AOT
+wasm2c subprocess binaries (`cladefs-unkernel-dax` and `unkernel-fs-hardened`) with pinned
+toolchains and zero Node.js / zero V8."""
 
+load("@rules_cc//cc:cc_import.bzl", "cc_import")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rules_cc//cc:cc_test.bzl", "cc_test")
+load("@rules_rust//rust:defs.bzl", "rust_binary")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+load("//tools/bazel:rust.bzl", "LINUX_LLD_LINK_DEPS")
 load(
     "//tools/bazel:unkernel_kernel.bzl",
     "unkernel_dax_kernel",
     "unkernel_kwemu",
+    "unkernel_w2c_archive",
+    "unkernel_w2c_bin",
+    "unkernel_wasm2c",
     "unkernel_wasm_ld",
 )
 
 package(default_visibility = ["//visibility:public"])
 
+# Keep //gpl queryable in jobs that skip the unkernel and wabt submodules.
+# The manual builds still require their headers, patches and source files.
 filegroup(
     name = "unkernel_llvm_patches",
-    srcs = glob(["unkernel/kernel/patches/llvm/*.patch"]),
+    srcs = glob(
+        ["unkernel/kernel/patches/llvm/*.patch"],
+        allow_empty = True,
+    ),
 )
 
 filegroup(
     name = "unkernel_linux_patches",
-    srcs = glob([
-        "unkernel/kernel/patches/linux/series",
-        "unkernel/kernel/patches/linux/*.patch",
-    ]),
+    srcs = glob(
+        [
+            "unkernel/kernel/patches/linux/series",
+            "unkernel/kernel/patches/linux/*.patch",
+        ],
+        allow_empty = True,
+    ),
 )
 
 filegroup(
     name = "cladefs_unkernel_patches",
-    srcs = glob(["patches/*.patch"], allow_empty = True),
+    srcs = glob(
+        ["patches/*.patch"],
+        allow_empty = True,
+    ),
 )
 
 filegroup(
     name = "unkernel_fake_llvm",
-    srcs = glob(["unkernel/kernel/tools/fake-llvm/*"]),
+    srcs = glob(
+        ["unkernel/kernel/tools/fake-llvm/*"],
+        allow_empty = True,
+    ),
 )
 
 filegroup(
@@ -47,6 +71,7 @@ filegroup(
             "unkernel/src/**",
             "unkernel/test/guest/**",
         ],
+        allow_empty = True,
         exclude = [
             "unkernel/vendor/**",
             "unkernel/zig-out/**",
@@ -54,6 +79,61 @@ filegroup(
             "unkernel/node_modules/**",
         ],
     ),
+)
+
+filegroup(
+    name = "unkernel_wabt_srcs",
+    srcs = glob(
+        [
+            "wabt/CMakeLists.txt",
+            "wabt/include/**",
+            "wabt/scripts/**",
+            "wabt/src/**",
+            "wabt/wasm2c/**",
+            "wabt/third_party/picosha2/**",
+            "wabt/third_party/simde/**",
+        ],
+        allow_empty = True,
+        exclude = [
+            "**/.git",
+            "**/.git/**",
+            "**/test/**",
+            "**/tests/**",
+        ],
+    ),
+)
+
+filegroup(
+    name = "unkernel_w2c_runtime_srcs",
+    srcs = glob(
+        [
+            "unkernel/unikernel/include/**",
+            "unkernel/unikernel/tools/wasm2c-host.c",
+            "wabt/wasm2c/**",
+            "wabt/third_party/simde/simde/**",
+        ],
+        allow_empty = True,
+        exclude = ["**/.git"],
+    ),
+)
+
+sh_test(
+    name = "bundle_source_test",
+    size = "small",
+    srcs = ["tests/bundle_source_test.sh"],
+    data = ["bundle-source.sh"],
+)
+
+cc_test(
+    name = "fd_disk_test",
+    size = "small",
+    srcs = [
+        "tests/fd_disk_test.c",
+        "unkernel/unikernel/include/unkernel_fd_disk.h",
+        "unkernel/unikernel/include/unkernel_w2c.h",
+    ],
+    # CI invokes this explicitly after initializing gpl/unkernel.
+    tags = ["manual"],
 )
 
 unkernel_wasm_ld(
@@ -66,17 +146,46 @@ unkernel_wasm_ld(
 unkernel_kwemu(
     name = "unkernel_kwemu",
     srcs = [":unkernel_kwemu_srcs"],
+    jit = False,
     tags = ["manual"],
     target_compatible_with = ["@platforms//os:linux"],
 )
 
+unkernel_wasm2c(
+    name = "wasm2c",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:linux"],
+    wabt_srcs = [":unkernel_wabt_srcs"],
+)
+
 unkernel_dax_kernel(
     name = "unkernel-vmlinux-dax",
+    check_1tib = True,
+    defconfigs = [
+        "kw_defconfig",
+        "kw_dax.config",
+    ],
     extra_patches = [":cladefs_unkernel_patches"],
     fake_llvm = [":unkernel_fake_llvm"],
     kw_emu_h = "unkernel/include/kw_emu.h",
     kwemu = ":unkernel_kwemu",
     linux_patches = [":unkernel_linux_patches"],
+    out_name = "vmlinux-dax",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:linux"],
+    wasm_ld = ":unkernel_wasm_ld",
+)
+
+unkernel_dax_kernel(
+    name = "unkernel-vmlinux-fs-hardened",
+    check_1tib = False,
+    defconfigs = ["kw_fs_hardened_defconfig"],
+    extra_patches = [":cladefs_unkernel_patches"],
+    fake_llvm = [":unkernel_fake_llvm"],
+    kw_emu_h = "unkernel/include/kw_emu.h",
+    kwemu = ":unkernel_kwemu",
+    linux_patches = [":unkernel_linux_patches"],
+    out_name = "vmlinux-fs-hardened",
     tags = ["manual"],
     target_compatible_with = ["@platforms//os:linux"],
     wasm_ld = ":unkernel_wasm_ld",
@@ -95,25 +204,71 @@ filegroup(
     tags = ["manual"],
 )
 
-# The in-process export server uses the base shell and kwtty to mount the
-# disk and run the selected protocol daemon. No desktop drivers are needed.
-genrule(
-    name = "unkernel-base",
-    srcs = glob([
-        "unkernel/guest/base/**",
-        "unkernel/guest/lib/**",
-        "unkernel/guest/src/**",
-        "unkernel/guest/tools/mkcpio.py",
-        "unkernel/kernel/tools/env.sh",
-        "unkernel/gl/bridge/vtest-bridge.c",
-    ]) + ["@unkernel_busybox//file"],
-    outs = ["out/base.cpio"],
-    cmd = "bash $(location build-base.sh) $(location @unkernel_zig//:zig) $(location @unkernel_busybox//file) $@",
+filegroup(
+    name = "vmlinux-fs-hardened-file",
+    srcs = [":unkernel-vmlinux-fs-hardened"],
+    output_group = "vmlinux",
+    tags = ["manual"],
+)
+
+unkernel_w2c_archive(
+    name = "libunkernel_dax_w2c_archive",
+    dax = True,
+    default_mem_mib = 256,
+    lib_name = "unkernel_dax_w2c",
+    runtime_srcs = [":unkernel_w2c_runtime_srcs"],
+    shards = 32,
     tags = ["manual"],
     target_compatible_with = ["@platforms//os:linux"],
-    tools = [
-        "build-base.sh",
-        "@unkernel_zig//:all",
-        "@unkernel_zig//:zig",
+    vmlinux = ":vmlinux-dax-file",
+    wasm2c = ":wasm2c",
+)
+
+cc_import(
+    name = "libunkernel_dax_w2c_import",
+    static_library = ":libunkernel_dax_w2c_archive",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
+cc_library(
+    name = "libunkernel_dax_w2c",
+    linkopts = [
+        "-lpthread",
+        "-lm",
+    ],
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:linux"],
+    deps = [":libunkernel_dax_w2c_import"],
+)
+
+unkernel_w2c_bin(
+    name = "unkernel-fs-hardened",
+    bin_name = "unkernel-fs-hardened",
+    runtime_srcs = [":unkernel_w2c_runtime_srcs"],
+    shards = 16,
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:linux"],
+    vmlinux = ":vmlinux-fs-hardened-file",
+    wasm2c = ":wasm2c",
+)
+
+# Standalone GPL-2.0 zero-copy kwdax AOT wasm2c subprocess spawned by BSD-3-Clause `cladefsd`
+# (`Serve9p` / `ServeNfs`) and `cladefs-gofer` over `--vm-socket` + `--vsock-fd`.
+rust_binary(
+    name = "cladefs-unkernel-dax",
+    srcs = ["cladefs_unkernel_dax/src/main.rs"],
+    edition = "2024",
+    link_deps = LINUX_LLD_LINK_DEPS + [":libunkernel_dax_w2c"],
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:linux"],
+    deps = [
+        "//crates/cladefs_core",
+        "//crates/cladefs_gofer:cladefs_gofer_w2c_lib",
+        "//crates/confine",
+        "//crates/unkernel_host:unkernel_host_w2c_lib",
+        "@crates//:anyhow",
+        "@crates//:libc",
+        "@crates//:log",
     ],
 )

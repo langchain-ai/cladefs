@@ -234,6 +234,7 @@ struct Handle {
     open: Open,
 }
 
+// The process shares this immutable table of callbacks. Each open file holds its own state.
 static METHODS: ffi::sqlite3_io_methods = ffi::sqlite3_io_methods {
     // 3, for memory-mapped reads (`xFetch`); without shared memory, which WAL mode would need.
     iVersion: 3,

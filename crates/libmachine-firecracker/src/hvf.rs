@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex, mpsc};
 
 use libmachine::vsock_unix::{GuestPorts, Server};
 use libmachine::{
-    Disk, Error, ExitReason, ExtentCache, ExtentCell, ExtentDaemon, ExtentStore, LinuxBoot,
-    Machine, MachineConfig, Snapshot, SnapshotOptions, SnapshotRam, StopHandle,
+    Disk, Error, ExitReason, ExtentCache, ExtentCell, ExtentDaemon, ExtentStore, Interrupt,
+    LinuxBoot, Machine, MachineConfig, Served, Snapshot, SnapshotOptions, SnapshotRam,
 };
 use serde_json::{Value, json};
 
@@ -203,22 +203,6 @@ struct Request {
 /// What a request is answered.
 type Answer = Result<Option<Value>, String>;
 
-/// What stops the machine's run, for a request to be served: the running machine's.
-#[derive(Clone, Default)]
-struct Interrupt(Arc<Mutex<Option<StopHandle>>>);
-
-impl Interrupt {
-    fn set(&self, stop: StopHandle) {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(stop);
-    }
-
-    fn interrupt(&self) {
-        if let Some(stop) = &*self.0.lock().unwrap_or_else(|e| e.into_inner()) {
-            stop.stop();
-        }
-    }
-}
-
 /// What libmachine-firecracker keeps in its snapshots besides libmachine's machine (as the
 /// snapshot's caller data), which a load uses unless it says otherwise: as Firecracker's vmstate
 /// keeps its devices' host sides.
@@ -278,13 +262,9 @@ impl Vmm {
                 BackendMemory::connect(path, plan.config.mem_size, move || wake.interrupt())
             })
             .transpose()?;
-        let machine = match &backend {
-            Some(backend) => {
-                Machine::boot_linux_onto(plan.config, &plan.boot, backend.ram().clone())
-            }
-            None => Machine::boot_linux(plan.config, &plan.boot),
-        }
-        .map_err(|e| ending("booting", e))?;
+        let ram = backend.as_ref().map(|b| b.ram().clone());
+        let machine = Machine::boot_linux_with(plan.config, &plan.boot, ram)
+            .map_err(|e| ending("booting", e))?;
         let kept = Kept { vsock: plan.vsock, cladefsd_socket: plan.cladefsd_socket };
         Ok(Self::serving(machine, kept, backend)?)
     }
@@ -415,14 +395,21 @@ impl Vmm {
     ) -> Result<i32, Ending> {
         interrupt.set(self.machine.stop_handle());
         loop {
-            if self.backend_lost() {
-                log.say("the memory backend went");
-                return Ok(CLADEFSD_LOST);
-            }
-            if !self.machine.is_paused() {
-                // A request or backend loss ends the run (`Interrupt`), and is handled below.
-                match self.machine.run() {
-                    Ok(ExitReason::Stopped) => {}
+            let request = match Served::next(
+                &mut self.machine,
+                self.backend.as_ref().map(BackendMemory::backend),
+                rx,
+            ) {
+                Served::Command(request) => request,
+                Served::BackendLost => {
+                    log.say("the memory backend went");
+                    return Ok(CLADEFSD_LOST);
+                }
+                Served::Disconnected { paused: false } => continue,
+                Served::Disconnected { paused: true } => {
+                    return Err("the API went with the microVM paused".into());
+                }
+                Served::Exit(exit) => match exit {
                     Ok(ExitReason::Reset | ExitReason::Poweroff) => return Ok(0),
                     Err(Error::ExtentStore(why)) => {
                         log.say(&format!("the extent store device stopped the machine: {why}"));
@@ -435,27 +422,6 @@ impl Vmm {
                     }
                     Ok(other) => return Err(format!("the machine stopped: {other:?}").into()),
                     Err(e) => return Err(format!("the machine failed: {e}").into()),
-                }
-                if self.backend_lost() {
-                    log.say("the memory backend went");
-                    return Ok(CLADEFSD_LOST);
-                }
-            }
-            let request = match self.machine.is_paused() {
-                true if self.backend.is_some() => {
-                    match rx.recv_timeout(std::time::Duration::from_millis(100)) {
-                        Ok(request) => request,
-                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                        Err(mpsc::RecvTimeoutError::Disconnected) => {
-                            return Err("the API went with the microVM paused".into());
-                        }
-                    }
-                }
-                true => rx.recv().map_err(|_| "the API went with the microVM paused")?,
-                false => match rx.try_recv() {
-                    Ok(request) => request,
-                    // A stop with nothing asked: one left from a request served while paused.
-                    Err(_) => continue,
                 },
             };
             let outcome = self.handle(request.action);
@@ -583,9 +549,7 @@ impl Vmm {
         let made = made.map_err(|e| format!("creating the snapshot: {e}"))?;
         // As Firecracker's: the vsock's connections reset, its host ends closed at once, the
         // guest told as it runs again (a transport reset), as a restore of the snapshot is.
-        if let Some(vsock) = self.machine.vsock() {
-            vsock.reset_connections();
-        }
+        self.machine.reset_vsock_connections();
         Ok(made)
     }
 }

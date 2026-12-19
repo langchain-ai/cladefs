@@ -68,6 +68,13 @@ const OWN_AT_ONCE: usize = 32;
 /// stays short.
 const STATE_EVERY: u64 = 256;
 
+/// cladefs: the longest a lazy open's first state is held back by BUGGIFY ([`Writer::first_state`],
+/// board 17464): past the ~11 s a trusted read waits out a take mid-way ([`states::read_trusted`]'s
+/// pauses) more often than not, so that a reader of the cell meanwhile, a fork of its version being
+/// made among them, finds it mid-take for good ([`Error::Raced`]), as it finds a cell whose taker
+/// died between its claim and its first state until the next take.
+const FIRST_STATE_HOLD: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// cladefs: how a writer of a claim of a record of layout 39 with something to carry opens its
 /// taking (doc-33, Take steps 3-5; specs/bucket's `openLazy`). A first claim, which opened the cell
 /// at once, and a head of 38 open as they did.
@@ -137,6 +144,81 @@ struct UncountedPub {
     removed_named: BTreeSet<u64>,
 }
 
+/// cladefs: the head as the writer last swapped it, or took it ([`Held`]): changed one change at a
+/// time, under its lock, which a change holds across its requests to the bucket (a swap, a state's
+/// PUT and GET), retried until they answer; and read, as it was when the last change let go of it,
+/// without waiting for one under way (board 17463).
+///
+/// What reads the head without changing it — the versions it names, for a version made here, a
+/// fork, a relocation — is local work: it must not wait out a bucket outage behind a change
+/// retrying the whole while (board 17463: `MakeVersion` hung for as long as the bucket was down,
+/// behind a state's PUT). A read of [`HeldLock::last`] is as if made just before the change under
+/// way began, which it is concurrent with: what a read under the lock, then the change, would have
+/// found.
+struct HeldLock {
+    held: futures::lock::Mutex<Held>,
+    /// What `held` was when its lock was last let go of, having been changed.
+    last: Mutex<Arc<Held>>,
+}
+
+impl HeldLock {
+    fn new(held: Held) -> Self {
+        let last = Mutex::new(Arc::new(held.clone()));
+        Self { held: futures::lock::Mutex::new(held), last }
+    }
+
+    /// The head, to change it: one change at a time.
+    async fn lock(&self) -> HeldGuard<'_> {
+        HeldGuard { held: self.held.lock().await, last: &self.last, changed: false }
+    }
+
+    /// The head as it was when the last change let go of it, without waiting for one under way.
+    fn last(&self) -> Arc<Held> {
+        Arc::clone(&self.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
+
+    /// [`HeldLock::last`], unless a change is under way this instant: what a simulation's
+    /// snapshot of a daemon takes, which compares the head with the bucket's copy, which such a
+    /// change may already have written (review 1172 #1).
+    #[cfg(madsim)]
+    fn settled(&self) -> Option<Arc<Held>> {
+        let _unchanging = self.held.try_lock()?;
+        Some(self.last())
+    }
+}
+
+/// [`HeldLock::lock`]'s: the head, held, which, if changed, is what [`HeldLock::last`] says once
+/// let go of, cancelled or not.
+struct HeldGuard<'a> {
+    held: futures::lock::MutexGuard<'a, Held>,
+    last: &'a Mutex<Arc<Held>>,
+    changed: bool,
+}
+
+impl std::ops::Deref for HeldGuard<'_> {
+    type Target = Held;
+
+    fn deref(&self) -> &Held {
+        &self.held
+    }
+}
+
+impl std::ops::DerefMut for HeldGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Held {
+        self.changed = true;
+        &mut self.held
+    }
+}
+
+impl Drop for HeldGuard<'_> {
+    fn drop(&mut self) {
+        if self.changed {
+            let held = Arc::new(self.held.clone());
+            *self.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = held;
+        }
+    }
+}
+
 /// RAII guard tracking an active layout-39 state publication under `Writer::held` (board 16672).
 struct InFlightStateGuard<'a, B: Bucket>(&'a Writer<B>);
 
@@ -152,7 +234,9 @@ impl<B: Bucket> Drop for InFlightStateGuard<'_, B> {
 pub struct Body {
     /// About how many bytes it holds once read: what the budget counts.
     len: u64,
-    read: Arc<dyn Fn() -> std::io::Result<Vec<u8>> + Send + Sync>,
+    read: Arc<
+        dyn Fn() -> futures::future::BoxFuture<'static, std::io::Result<Vec<u8>>> + Send + Sync,
+    >,
 }
 
 impl Body {
@@ -161,12 +245,37 @@ impl Body {
         len: u64,
         read: impl Fn() -> std::io::Result<Vec<u8>> + Send + Sync + 'static,
     ) -> Self {
-        Self { len, read: Arc::new(read) }
+        let read = Arc::new(read);
+        Self {
+            len,
+            read: Arc::new(move || {
+                let read = Arc::clone(&read);
+                Box::pin(async move { read() })
+            }),
+        }
+    }
+
+    /// The bytes `read` reads asynchronously, about `len` of them.
+    pub fn new_async<F>(len: u64, read: impl Fn() -> F + Send + Sync + 'static) -> Self
+    where
+        F: std::future::Future<Output = std::io::Result<Vec<u8>>> + Send + 'static,
+    {
+        Self { len, read: Arc::new(move || Box::pin(read())) }
     }
 
     /// Its bytes.
-    pub fn read(&self) -> std::io::Result<Vec<u8>> {
-        (self.read)()
+    pub async fn read(&self) -> std::io::Result<Vec<u8>> {
+        (self.read)().await
+    }
+
+    /// Approximate byte length used for upload budget accounting.
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// Whether the approximate byte length is zero.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
     }
 }
 
@@ -198,7 +307,7 @@ pub struct Writer<B: Bucket> {
     /// What it found taking the cell over: the head as it took it.
     taken: TakenCell,
     /// The head as it last swapped it, which its next swap is conditional on: one at a time.
-    held: futures::lock::Mutex<Held>,
+    held: HeldLock,
     inner: Mutex<Inner>,
     /// cladefs: the keys it reads and encrypts under (TASK-411.3).
     keys: Arc<Ring>,
@@ -219,6 +328,29 @@ pub struct Writer<B: Bucket> {
     paths: layout::Paths,
     /// cladefs: its lazy open's first state, until a GET counted it ([`Open::Lazy`]).
     first: Option<First>,
+    /// Count of in-flight offloaded `spawn_blocking` [`Body::read`] closures (incremented before
+    /// submission and decremented only after `body`, `res`, and `grant` have all dropped), so
+    /// uploader teardown can wait for detached blocking reads to drain before releasing
+    /// `RunningUploader` / `DirHold` (board 17253).
+    blocking_reads: Arc<tokio::sync::watch::Sender<usize>>,
+}
+
+#[cfg(all(feature = "full", not(madsim)))]
+struct BlockingReadGuard(Arc<tokio::sync::watch::Sender<usize>>);
+
+#[cfg(all(feature = "full", not(madsim)))]
+impl BlockingReadGuard {
+    fn enter(counter: &Arc<tokio::sync::watch::Sender<usize>>) -> Self {
+        counter.send_modify(|n| *n += 1);
+        Self(Arc::clone(counter))
+    }
+}
+
+#[cfg(all(feature = "full", not(madsim)))]
+impl Drop for BlockingReadGuard {
+    fn drop(&mut self) {
+        self.0.send_modify(|n| *n = n.saturating_sub(1));
+    }
 }
 
 /// Maximum recent version snapshots retained in memory per [`Writer`] so live forks pass
@@ -371,6 +503,8 @@ struct Inner {
     /// (review 899 #5288): the next `set_wal` must reconcile against `head::read` before
     /// short-circuiting or swapping, and `held_for_handoff` returns `None`.
     wal_uncertain: bool,
+    /// `head.level` observed before this writer's `head::take` (board 17308).
+    prior_level: Option<layout::Fsync>,
 }
 
 /// What an acknowledgement names ([`Writer::naming`]): the last segment and the versions cut at
@@ -435,23 +569,6 @@ impl<B: Bucket> Writer<B> {
     ) -> Result<Self, Error> {
         let kms = crate::keys::testing::host_kms();
         Self::open_under(bucket, cell, (holder, token), &kms).await
-    }
-
-    /// Takes an unpromoted ephemeral-promotion head (`end == 0`, `token == u64::MAX`) under the
-    /// tests' KMS (board 14975, review 231 finding 1171).
-    #[cfg(any(test, feature = "testing"))]
-    pub async fn open_for_promotion(
-        bucket: Arc<B>,
-        cell: CellId,
-        holder: u64,
-    ) -> Result<Self, Error> {
-        let kms = crate::keys::testing::host_kms();
-        let read = head::read(&*bucket, cell).await?;
-        let taking =
-            head::Taking { holder, token: 0, for_promotion: true, ..head::Taking::default() };
-        let (held, keys) = crate::keys::taking(&*bucket, &kms, cell, read, taking).await?;
-        let ring = crate::keys::ring(&*bucket, &keys, cell, &held.head, true).await?;
-        Self::holding(bucket, cell, held, None, ring, Open::Eager).await
     }
 
     /// The writer of `cell`, whose head its taking took, `held`, holding `keys`, its cell's ring
@@ -530,6 +647,7 @@ impl<B: Bucket> Writer<B> {
         let inherited_dropped: BTreeSet<u64> = held.head.dropped.iter().copied().collect();
         let dropped = inherited_dropped.clone();
         let initial_wal = held.head.wal;
+        let prior_level = held.prior_level;
         let lazy = open == Open::Lazy;
         let mut writer = Self {
             bucket,
@@ -537,7 +655,7 @@ impl<B: Bucket> Writer<B> {
             epoch,
             budget: Budget::new(Limits::UNBOUNDED),
             taken,
-            held: futures::lock::Mutex::new(held),
+            held: HeldLock::new(held),
             inner: Mutex::new(Inner {
                 state,
                 chain,
@@ -558,6 +676,7 @@ impl<B: Bucket> Writer<B> {
                 cached_root: None,
                 wal: initial_wal,
                 wal_uncertain: false,
+                prior_level,
             }),
             keys,
             layer,
@@ -567,6 +686,7 @@ impl<B: Bucket> Writer<B> {
             holder,
             paths,
             first: None,
+            blocking_reads: Arc::new(tokio::sync::watch::channel(0usize).0),
         };
         match (opens_later, lazy) {
             (false, _) => {}
@@ -589,6 +709,11 @@ impl<B: Bucket> Writer<B> {
         let (bucket, cell) = (self.bucket.clone(), self.cell);
         let put = async move {
             failpoint!("writer::first_state");
+            // cladefs: BUGGIFY (board 17464, doc-24): the first state long after the claim, as a
+            // paused process writes it, the cell mid-take meanwhile, past a trusted read's patience.
+            if crate::buggify!(0.1) {
+                crate::buggify::hold(FIRST_STATE_HOLD).await;
+            }
             states::create(&*bucket, cell, &state).await
         };
         let put =
@@ -782,13 +907,6 @@ impl<B: Bucket> Writer<B> {
         Some(snapshot.into_state())
     }
 
-    /// Number of version snapshots currently cached in this writer (for tests verifying rolling
-    /// retention pruning and bounded memory; review 826 #4876/#4877).
-    #[cfg(any(test, feature = "testing"))]
-    pub fn version_state_count(&self) -> usize {
-        self.inner().version_states.len()
-    }
-
     /// The tag of the cell's last commit, as of the last segment acknowledged.
     pub fn last_commit(&self) -> Option<u64> {
         self.inner().state.last_commit
@@ -811,9 +929,14 @@ impl<B: Bucket> Writer<B> {
         self.inner().stopped.clone()
     }
 
-    /// The POSIX WAL UUIDv7 currently recorded on this writer's cell head, if any (board 16717).
+    /// The durable volume UUIDv7 currently recorded on this writer's cell head, if any (boards 16717, 17308).
     pub fn wal(&self) -> Option<[u8; 16]> {
         self.inner().wal
+    }
+
+    /// The cell's `Fsync` level recorded on `<C>head` before this writer's `head::take`, if any.
+    pub fn prior_level(&self) -> Option<layout::Fsync> {
+        self.inner().prior_level
     }
 
     /// Reconciles `held` ETag and `Record::wal` against object storage after an earlier
@@ -1048,6 +1171,7 @@ impl<B: Bucket> Writer<B> {
             }
         });
         // cladefs: in a simulation, one at a time, as a host short of connections would (doc-24).
+        // Keep this site's original line so existing seeds still select it (board 17903).
         let at_once = if crate::buggify!(0.5) { 1 } else { OWN_AT_ONCE };
         if let Err(error) = creates.buffer_unordered(at_once).try_collect::<()>().await {
             return Err(self.stop(error));
@@ -1087,6 +1211,15 @@ impl<B: Bucket> Writer<B> {
     /// (board 15186, matching `local_cell::upload::MAX_LOCAL_EIO_RETRIES`).
     const MAX_BODY_EIO_RETRIES: u32 = 20;
 
+    /// Waits until every offloaded `spawn_blocking` [`Body::read`] task started by this writer has
+    /// finished executing and dropped its captured `Body`, read buffer, and [`fetch::Slot`]
+    /// (board 17253).
+    pub async fn drain_blocking_reads(&self) {
+        let mut rx = self.blocking_reads.subscribe();
+        // `self` holds the `Sender`, so `wait_for` only returns `Ok` once active count reaches 0.
+        let _ = rx.wait_for(|&n| n == 0).await;
+    }
+
     /// Reads `body` for upload, retrying transient local resource shortages (`EMFILE`, `ENFILE`,
     /// `ENOMEM`, `ENOSPC`, `EDQUOT`, `ENOBUFS`, `EAGAIN`, `Interrupted`, `WouldBlock`) and bounded
     /// local `EIO` without permanently stopping the writer (board 15186). When `acquire_budget` is
@@ -1105,12 +1238,61 @@ impl<B: Bucket> Writer<B> {
                 return Err(error.clone());
             }
             let grant = if acquire_budget {
-                Some(self.budget.enter(Priority::Demand, body.len).1.await)
+                Some(self.budget.hold(Priority::Demand, body.len).await)
             } else {
                 None
             };
-            match body.read() {
-                Ok(bytes) => return Ok((bytes, grant)),
+            // Offload disk reads, CRC verification, and coalesced repacking onto Tokio's blocking
+            // pool so async bucket workers stay responsive for HTTP/TLS I/O and multiple segments /
+            // own-extents read in parallel (board 17253). Wrap in `without_block_in_place` because
+            // `Body::read` futures may run `host_fs::blocking_async`. Move `grant` and a
+            // `BlockingReadGuard` into the blocking closure and return `(res, grant, guard)` after
+            // explicitly dropping `body` inside the closure so if this future is aborted mid-read
+            // (or while queued), `body` drops first, then tuple drop order frees `res` (Vec), then
+            // `grant` (Slot), and finally `guard` (unblocking `drain_blocking_reads`). Under
+            // MadSim (`not(all(feature = "full", not(madsim)))`), poll `body.read().await`
+            // directly so per-syscall `host_fs::aio` yield and crash-cut points fire.
+            #[cfg(all(feature = "full", not(madsim)))]
+            let (read_res, mut grant) = match tokio::runtime::Handle::try_current() {
+                Ok(handle) => {
+                    let body = body.clone();
+                    let guard = BlockingReadGuard::enter(&self.blocking_reads);
+                    match handle
+                        .spawn_blocking(move || {
+                            // sync host_fs: non-madsim blocking-pool offload of `body.read()` (board 17253).
+                            let res = host_fs::without_block_in_place(|| {
+                                host_fs::may_block(|| futures::executor::block_on(body.read()))
+                            });
+                            drop(body);
+                            (res, grant, guard)
+                        })
+                        .await
+                    {
+                        Ok((res, grant, guard)) => {
+                            drop(guard);
+                            (res, grant)
+                        }
+                        Err(err) => (Err(std::io::Error::other(err)), None),
+                    }
+                }
+                // Outside a Tokio runtime (e.g. Shuttle or synchronous caller): read inline.
+                Err(_) => (body.read().await, grant),
+            };
+            #[cfg(not(all(feature = "full", not(madsim))))]
+            let (read_res, mut grant) = (body.read().await, grant);
+            match read_res {
+                Ok(mut bytes) => {
+                    // Release oversized Vec-doubling slack from repacked/encoded payloads before
+                    // shrinking the budget slot so the slot reflects actual heap bytes held across
+                    // the network PUT (board 17253).
+                    if bytes.capacity().saturating_sub(bytes.len()) > (1 << 20) {
+                        bytes.shrink_to_fit();
+                    }
+                    if let Some(grant) = grant.as_mut() {
+                        grant.shrink(bytes.capacity() as u64);
+                    }
+                    return Ok((bytes, grant));
+                }
                 Err(err) => {
                     drop(grant);
                     if transient_local_resource(&err) {
@@ -1139,6 +1321,17 @@ impl<B: Bucket> Writer<B> {
         }
     }
 
+    /// Executes one object-storage create PUT while tracking active PUT concurrency and recording
+    /// per-PUT duration and payload size on [`Self::budget`] (board 17254).
+    async fn put_object(&self, key: &str, bytes: Vec<u8>) -> Result<Created, Error> {
+        let len = bytes.len() as u64;
+        let _in_flight = self.budget.start_put();
+        let started = std::time::Instant::now();
+        let created = bucket::create(&*self.bucket, key, bytes).await?;
+        self.budget.record_put(started.elapsed(), len);
+        Ok(created)
+    }
+
     /// Creates the object at `key` of `body`'s bytes, unless an object is there
     /// ([`bucket::create`]), once `check` passes them: read once the writer's budget has room for
     /// them, and held only until the create is done.
@@ -1150,7 +1343,7 @@ impl<B: Bucket> Writer<B> {
     ) -> Result<Created, Error> {
         let (bytes, _grant) = self.read_body_for_upload(key, body, true).await?;
         check(&bytes)?;
-        Ok(bucket::create(&*self.bucket, key, bytes).await?)
+        self.put_object(key, bytes).await
     }
 
     async fn create_pregranted(
@@ -1161,13 +1354,14 @@ impl<B: Bucket> Writer<B> {
     ) -> Result<Created, Error> {
         let (bytes, _grant) = self.read_body_for_upload(key, body, false).await?;
         check(&bytes)?;
-        Ok(bucket::create(&*self.bucket, key, bytes).await?)
+        self.put_object(key, bytes).await
     }
 
     /// cladefs: the head as it last swapped it, or took it. Of layout 39, as its newest state
-    /// counted names it, with the segments it acknowledged since.
-    pub async fn head(&self) -> layout::Head {
-        let head = self.held.lock().await.head.clone();
+    /// counted names it, with the segments it acknowledged since. Never waits for a change of it
+    /// under way ([`HeldLock::last`]).
+    pub fn head(&self) -> layout::Head {
+        let head = self.held.last().head.clone();
         match (self.states, self.inner().state.through) {
             (true, Some(through)) => head.holding(self.epoch, through.saturating_add(1)),
             _ => head,
@@ -1840,8 +2034,8 @@ impl<B: Bucket> Writer<B> {
             (state, checkpoint_bytes)
         };
         let key = self.paths.checkpoint(self.cell, through, self.epoch);
-        match bucket::create(&*self.bucket, &key, checkpoint_bytes).await {
-            Err(error) => return Err(self.stop(Error::from(error))),
+        match self.put_object(&key, checkpoint_bytes).await {
+            Err(error) => return Err(self.stop(error)),
             Ok(Created::Created(_)) => {}
             Ok(Created::Exists(_)) => {
                 return Err(self.stop(Error::Corrupt(format!("{key} holds another checkpoint"))));
@@ -1997,9 +2191,10 @@ impl<B: Bucket> Writer<B> {
     /// cell, but those dropped. cladefs: of a lazy open whose first state no GET counted yet, only
     /// those its claim found named, by the newest state, acknowledged: a version cut by a segment
     /// its take walked past that state's end is uploaded only once its first state counts
-    /// (doc-33 Take step 5, review 738).
-    pub async fn versions(&self) -> Vec<layout::Version> {
-        let versions = self.held.lock().await.head.versions.clone();
+    /// (doc-33 Take step 5, review 738). Never waits for a change of the head under way, which may
+    /// be waiting out the bucket ([`HeldLock::last`], board 17463).
+    pub fn versions(&self) -> Vec<layout::Version> {
+        let versions = self.held.last().head.versions.clone();
         self.counted_of(versions)
     }
 
@@ -2012,14 +2207,18 @@ impl<B: Bucket> Writer<B> {
         versions
     }
 
-    /// cladefs: [`Writer::versions`], unless what it holds is busy this instant: what a test reads
-    /// of it without awaiting, its daemon's state taken at one instant (board 15001, doc-33 Take
-    /// step 5). Returns `(versions, settled)` where `settled` is `false` while lazy open's first
-    /// state is still settling (`uncounted`) and `versions` holds the already-counted subset
-    /// (review 1031 #5659).
+    /// cladefs: [`Writer::versions`], unless a change of its head is under way this instant, or one
+    /// cancelled left a state written but uncounted ([`UncountedPub`]): what a test reads of it
+    /// without awaiting, its daemon's state taken at one instant (board 15001, doc-33 Take step 5),
+    /// which the change may already have written to the bucket. Returns `(versions, settled)`
+    /// where `settled` is `false` while lazy open's first state is still settling (`uncounted`) and
+    /// `versions` holds the already-counted subset (review 1031 #5659).
     #[cfg(madsim)]
     pub fn try_versions(&self) -> Option<(Vec<layout::Version>, bool)> {
-        let versions = self.held.try_lock()?.head.versions.clone();
+        let versions = self.held.settled()?.head.versions.clone();
+        if self.inner().uncounted_pub.is_some() {
+            return None;
+        }
         let settled = self.uncounted().is_none();
         Some((self.counted_of(versions), settled))
     }
@@ -2140,7 +2339,7 @@ impl<B: Bucket> Writer<B> {
         let format = layout::format_for_storage(storage);
         let (checkpoint, kept) =
             crate::checkpoint::encode_kept_as(&state, self.keys.try_encrypting()?, format);
-        bucket::create(&*self.bucket, &key, checkpoint).await?;
+        self.put_object(&key, checkpoint).await?;
         if self.states {
             // cladefs: named by a state of its own, counted by its GET (doc-33).
             {
@@ -2211,21 +2410,87 @@ pub fn newborn(cell: CellId, epoch: u64) -> (State, Chain) {
 fn transient_local_resource(err: &std::io::Error) -> bool {
     use std::io::ErrorKind::{Interrupted, OutOfMemory, QuotaExceeded, StorageFull, WouldBlock};
     matches!(err.kind(), StorageFull | QuotaExceeded | Interrupted | WouldBlock | OutOfMemory)
-        || matches!(
-            err.raw_os_error(),
-            Some(
-                libc::ENOSPC
-                    | libc::EDQUOT
-                    | libc::EMFILE
-                    | libc::ENFILE
-                    | libc::ENOMEM
-                    | libc::ENOBUFS
-                    | libc::EAGAIN
-            )
-        )
+        || host_fs::transient_errno(err, false)
 }
 
 /// Whether `err` is a local host `EIO` (retried up to `Writer::MAX_BODY_EIO_RETRIES`, board 15186).
 fn is_local_eio(err: &std::io::Error) -> bool {
     err.raw_os_error() == Some(libc::EIO)
+}
+
+#[cfg(all(test, feature = "full", not(madsim)))]
+mod read_body_tests {
+    use super::*;
+    use crate::fetch::Limits;
+    use crate::object_bucket::ObjectBucket;
+    use object_store::memory::InMemory;
+
+    /// Board 17253: aborting `Writer::read_body_for_upload` while `body.read()` is executing on
+    /// Tokio's blocking pool keeps the `Budget` slot held until the blocking thread finishes and
+    /// drops its allocated buffer (preventing unbudgeted heap leaks on upload abort).
+    #[test]
+    fn read_body_for_upload_holds_budget_until_aborted_blocking_read_exits() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let cell = layout::test_cell(99);
+            let bucket = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));
+            crate::lifecycle::create(&*bucket, cell, 1).await.unwrap();
+            let budget = Budget::new(Limits { requests: 1, bytes: 100 });
+            let writer = Arc::new(
+                Writer::open(bucket, cell, 1, 1).await.unwrap().uploading_within(budget.clone()),
+            );
+
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+            let body_alive = Arc::new(());
+            let body_weak = Arc::downgrade(&body_alive);
+            let body = Body::new(80, move || {
+                let _keep = &body_alive;
+                let _ = entered_tx.send(());
+                let _ = release_rx.lock().unwrap().recv();
+                Ok(vec![0x55u8; 80])
+            });
+
+            let (abort, reg) = futures::future::AbortHandle::new_pair();
+            let writer_task = Arc::clone(&writer);
+            let task = tokio::spawn(async move {
+                futures::future::Abortable::new(
+                    async move {
+                        writer_task.read_body_for_upload("segments/test", &body, true).await
+                    },
+                    reg,
+                )
+                .await
+            });
+
+            // Wait until `body.read()` is actively running on the blocking pool.
+            entered_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            assert_eq!(budget.held().0, 80);
+
+            // Abort the async future while the blocking thread is still inside `body.read()`.
+            abort.abort();
+            assert!(task.await.unwrap().is_err());
+
+            // Budget slot, body captures, and `drain_blocking_reads` must all remain held until
+            // the blocking thread exits and drops `body`, `res`, and `grant`.
+            assert_eq!(
+                budget.held().0,
+                80,
+                "budget slot dropped before aborted spawn_blocking body.read() exited"
+            );
+            assert!(body_weak.upgrade().is_some());
+            let mut drain = std::pin::pin!(writer.drain_blocking_reads());
+            assert!(futures::poll!(drain.as_mut()).is_pending());
+
+            release_tx.send(()).unwrap();
+            drain.await;
+            assert!(body_weak.upgrade().is_none(), "body captures must be dropped before drain");
+            assert_eq!(budget.held().0, 0, "budget slot must be released before drain");
+        });
+    }
 }

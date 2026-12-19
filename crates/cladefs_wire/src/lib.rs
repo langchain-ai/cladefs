@@ -10,7 +10,6 @@
 pub mod client;
 pub mod codec;
 pub mod device;
-pub mod in_flight;
 // cladefs: the protocol of cladefsd's memory backend, which serves a VM process's memory, spoken
 // by both ends (board 15017).
 #[cfg(unix)]
@@ -18,6 +17,7 @@ pub mod memory_backend;
 // cladefs: a VM's memory as a cell, restored as the cell's window: userfaultfd's on Linux, a
 // guest's RAM on Hypervisor.framework on macOS.
 pub mod memory_cell;
+pub mod scm;
 pub mod wire;
 
 pub use client::{CellClient, CustomStage, DaemonConnection, Unmapped, spawn_on_replies};

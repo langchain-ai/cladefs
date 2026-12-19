@@ -21,21 +21,21 @@ why no rule finds its kind.
 
 import os
 import re
-import subprocess
 import sys
-import tempfile
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+from pylib import bazel_graph, mutant_rules
+from pylib.layout import PATCHES, rust_files
+from pylib.repo import ROOT
+
 UNRULED = ROOT / "scripts/rust-rules/unruled"
 
 
 def mutant_patches():
     """Every mutant of the crates, by name."""
-    patterns = ("crates/*/mutants/*.patch", "crates/*/loom-mutants/*.patch")
-    return {patch.stem: patch for pattern in patterns for patch in sorted(ROOT.glob(pattern))}
+    return {patch.stem: patch for pattern in PATCHES for patch in sorted(ROOT.glob(pattern))}
 
 
 @dataclass
@@ -190,6 +190,65 @@ def built_only_in_tests(lines, number, tests=("test",)):
     return cfg is not None and only_in_tests(cfg_tree(cfg.group(1)), tests)
 
 
+def _strip_strings_and_comments(line, state=None):
+    """`line` with string/raw-string/char literals and `//` line comments stripped so bracket
+    counting ignores `//` or brackets inside literals (e.g. `#[doc = "https://..."]`, multiline
+    strings, or `r"foo\\"`). Returns `(stripped, next_state)` to carry multiline literal state."""
+    out = []
+    i, n = 0, len(line)
+    while i < n:
+        ch = line[i]
+        if state == "str":
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                state = None
+            i += 1
+            continue
+        if isinstance(state, tuple):
+            hashes = state[1]
+            if ch == '"' and line[i + 1:i + 1 + hashes] == "#" * hashes:
+                state = None
+                i += 1 + hashes
+                continue
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and line[i + 1] == "/":
+            break
+        if ch == "r" and (
+            i == 0
+            or not (line[i - 1].isalnum() or line[i - 1] == "_")
+            or (
+                line[i - 1] in "bc"
+                and (i == 1 or not (line[i - 2].isalnum() or line[i - 2] == "_"))
+            )
+        ):
+            j = i + 1
+            while j < n and line[j] == "#":
+                j += 1
+            if j < n and line[j] == '"':
+                state = ("raw", j - (i + 1))
+                i = j + 1
+                continue
+        if ch == '"':
+            state = "str"
+            i += 1
+            continue
+        if ch == "'" and i + 2 < n:
+            if line[i + 1] == "\\":
+                end = line.find("'", i + 3)
+                if end != -1:
+                    i = end + 1
+                    continue
+            elif line[i + 2] == "'":
+                i += 3
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out), state
+
+
 def brackets(code):
     """How far `code`, a line's, opens brackets of any kind, less how far it closes them."""
     return sum(code.count(opening) for opening in "([{") - sum(code.count(c) for c in ")]}")
@@ -204,17 +263,29 @@ def outside_tests(lines, tests=("test",)):
     closing = None
     attributed = False
     depth = 0
+    attr_depth = 0
+    str_state = None
     for number, line in enumerate(lines, 1):
         if closing is not None:
             if line.startswith(closing + "}"):
                 closing = None
             continue
         if attributed:
-            if line.lstrip().startswith("#["):
+            was_in_str = str_state is not None
+            code, str_state = _strip_strings_and_comments(line, str_state)
+            if not was_in_str and depth == 0 and attr_depth == 0 and (
+                not code.strip() or line.lstrip().startswith("#[")
+            ):
+                attr_depth = brackets(code)
                 continue
-            depth += brackets(line.split("//", 1)[0])
-            if depth <= 0:
-                attributed, depth = False, 0
+            if attr_depth > 0:
+                attr_depth += brackets(code)
+                continue
+            if was_in_str and depth == 0 and not code.strip():
+                continue
+            depth += brackets(code)
+            if depth <= 0 and str_state is None:
+                attributed, depth, attr_depth = False, 0, 0
             continue
         if starts_tests(lines, number, tests):
             indent = line[:len(line) - len(line.lstrip())]
@@ -253,22 +324,18 @@ def outside_the_seam(path, text):
                     "or say why it is outside the simulation (doc-24, TASK-685.3)")
 
 
-# The host's file system, other than through host_fs: std::fs, its extension traits, and what
-# `Path` asks the file system itself.
-OFF_HOST_FS = re.compile(r"\bstd::fs\b|\bstd::os::unix::fs::(FileExt|MetadataExt|OpenOptionsExt)\b|"
-                         r"\.(exists|canonicalize|try_exists)\(\)")
+# The host's file system, other than through host_fs: std::fs, tokio::fs, its extension traits,
+# and what `Path` asks the file system itself.
+OFF_HOST_FS = re.compile(
+    r"\b(?:std|tokio)::fs\b|\bstd::os::unix::fs::(FileExt|MetadataExt|OpenOptionsExt)\b|"
+    r"\.(exists|canonicalize|try_exists|symlink_metadata|read_link)\(\)"
+)
 # The files whose reading or writing of the host's file system is outside the simulation as a
-# whole (doc-24): the VM sockets and a VM process's client, procfs, a VM process's memory
-# backend (its userfaultfd, pagemap, pidfd and socket, none built under madsim), the image an import
-# reads, a file bucket, the tools; and those that are tests' alone. Mounted disks' ublk devices
-# (cladefsd/src/ublk.rs, none built under madsim either) say so at each use (hotbed review 500).
+# whole (doc-24): the image an import reads, a file bucket, CLI binaries, and test-only modules.
+# Daemon/core modules (VM sockets, procfs, cgroups, userfaultfd, memory backend, ublk) justify
+# each individual use with an `outside the simulation` comment instead of whole-file exemptions.
 OFF_HOST_FS_FILES = (
-    "/cladefsd/src/grants.rs", "/cladefsd/src/lib.rs",
-    "/cladefsd/src/memory_backend/", "/cladefs_wire/src/memory_backend.rs",
-    "/cladefs_wire/src/client.rs", "/cladefsd/src/governor.rs", "/cladefsd/src/process.rs", "/dax/uffd.rs",
-    "/import.rs", "/import/", "/storage/", "/bucket_cell/src/local.rs", "/bucket_cell/src/faults.rs",
-    "/src/bin/", "/testing.rs", "_faults.rs", "/bucket/lifecycle.rs", "/bucket/write_budgets.rs",
-    "/upload/encrypted.rs", "/memory_cell.rs",
+    "/import.rs", "/import/", "/bucket_cell/src/local.rs", "/src/bin/", "/testing.rs",
 )
 
 
@@ -299,20 +366,20 @@ def off_host_fs(path, text):
                     "(doc-24, TASK-685.4)")
 
 
-# Synchronous host_fs operations disallowed in modules already migrated to host_fs::aio
-# (Stage 2 ratchet): allows host_fs::aio, host_fs::blocking_async, host_fs::faults, types, etc.
+# Synchronous host_fs operations disallowed by default across all simulated crates (board 17174):
+# allows host_fs::aio, host_fs::blocking_async, host_fs::faults, metadata types, etc.
 SYNC_HOST_FS = re.compile(
-    r"\bhost_fs::(?:File\b|Flock\b|OpenOptions\b|read\b|read_to_string\b|write\b|metadata\b|"
-    r"symlink_metadata\b|exists\b|is_dir\b|is_file\b|read_dir\b|create_dir\b|"
-    r"create_dir_all\b|create_dir_all_durably\b|remove_file\b|remove_dir\b|"
-    r"remove_dir_all\b|rename\b|hard_link\b|copy\b|canonicalize\b|sync_dir\b|"
+    r"\bhost_fs::(?:File\b|FileExt\b|Flock\b|OpenOptions\b|DirEntry\b|ReadDir\b|"
+    r"read\b|read_to_string\b|write\b|metadata\b|symlink_metadata\b|exists\b|is_dir\b|is_file\b|"
+    r"read_dir\b|create_dir\b|create_dir_all\b|create_dir_all_durably\b|remove_file\b|remove_dir\b|"
+    r"remove_dir_all\b|rename\b|hard_link\b|copy\b|canonicalize\b|sync_dir\b|sync_with\b|"
     r"punch_hole\b|data_ranges\b|allocated\b|blocking\b|may_block\b)"
 )
 USE_STMT_START = re.compile(r"\b(?:pub(?:\([^)]*\))?\s+)?use\s+")
 HOST_FS_PREFIX = re.compile(r"^(?:::)?host_fs\b")
 # Items from `host_fs::` that are async or pure metadata/type definitions and may be imported
-# freely in modules migrated to `host_fs::aio`. Everything else (`File`, `Flock`, `read`, `self`,
-# `*`, module aliases, etc.) is rejected so grouped/aliased imports cannot bypass the ratchet.
+# freely in simulated crates. Everything else (`File`, `Flock`, `read`, `self`, `*`, module
+# aliases, etc.) is rejected so grouped/aliased imports cannot bypass the deny-by-default ratchet.
 ASYNC_HOST_FS_ALLOWED_IMPORTS = frozenset({
     "aio",
     "blocking_async",
@@ -325,10 +392,38 @@ ASYNC_HOST_FS_ALLOWED_IMPORTS = frozenset({
     "Permissions",
     "PermissionsExt",
 })
-# Modules fully migrated to per-syscall `host_fs::aio`; grows as each Stage 2 subsystem lands.
-ASYNC_HOST_FS_FILES = (
-    "/cladefs_core/src/ephemeral_host.rs",
-    "/local_cell/src/posix_wal/io.rs",
+# Shrink-only allowlist of legacy files in simulated crates not yet migrated from synchronous
+# `host_fs::*` to per-syscall `host_fs::aio` (board 17174). Every other file in `simulated_crates()`
+# — including any newly added file — is denied synchronous `host_fs` by default. Never add files
+# here (guarded by `scripts/test-weakening.py`); remove entries as each legacy file migrates.
+SYNC_HOST_FS_LEGACY_FILES = (
+    "/bucket_cell/src/direct.rs",
+    "/bucket_cell/src/gcs/mod.rs",
+    "/bucket_cell/src/gcs/write.rs",
+    "/bucket_cell/src/host_disk.rs",
+    "/bucket_cell/src/local.rs",
+    "/bucket_cell/src/object_bucket.rs",
+    "/cladefs_config/src/lib.rs",
+    "/cladefs_core/src/bucket/lifecycle.rs",
+    "/cladefs_core/src/cell_dir.rs",
+    "/cladefs_core/src/host_cell.rs",
+    "/cladefs_core/src/open_cell/opening.rs",
+    "/cladefs_fs/src/import.rs",
+    "/cladefs_fs/src/import/disk.rs",
+    "/cladefs_wire/src/memory_cell.rs",
+    "/cladefsd/src/boot.rs",
+    "/cladefsd/src/daemon.rs",
+    "/cladefsd/src/disks.rs",
+    "/cladefsd/src/run.rs",
+    "/cladefsd/src/server.rs",
+    "/cladefsd/src/telemetry.rs",
+    "/cladefsd/src/versions.rs",
+    "/local_cell/src/deferral.rs",
+    "/local_cell/src/dir.rs",
+    "/local_cell/src/footprint.rs",
+    "/local_cell/src/host.rs",
+    "/local_cell/src/pages.rs",
+    "/local_cell/src/pool.rs",
 )
 
 
@@ -404,12 +499,17 @@ def _bad_host_fs_imports(use_stmt):
 
 
 def async_host_fs(path, text):
-    """Synchronous `host_fs::*` disk calls or imports in modules already migrated to `host_fs::aio`:
-    each syscall must go through `host_fs::aio` so MadSim can simulate per-syscall latency,
-    task interleavings, and mid-protocol crashes. Add a justifying `sync host_fs:` comment
+    """Synchronous `host_fs::*` disk calls or imports in simulated crates: each syscall must go
+    through `host_fs::aio` so MadSim can simulate per-syscall latency, task interleavings, and
+    mid-protocol crashes (board 17174). Enforced by default across all `simulated_crates()` except
+    the shrink-only `SYNC_HOST_FS_LEGACY_FILES` allowlist; add a justifying `sync host_fs:` comment
     only when an individual call is genuinely synchronous (e.g., an unavoidable Drop path)."""
     posix = path.as_posix()
-    if not any(posix.endswith(suffix) for suffix in ASYNC_HOST_FS_FILES):
+    crate = re.search(r"crates/([^/]+)/src/", posix)
+    if crate is None or crate[1] == "host_fs" or crate[1] not in simulated_crates() \
+            or posix.endswith("/tests.rs") or "/tests/" in posix or posix.endswith("_tests.rs") \
+            or "/src/bin/" in posix or posix.endswith("/testing.rs") \
+            or any(posix.endswith(suffix) for suffix in SYNC_HOST_FS_LEGACY_FILES):
         return
     lines = text.splitlines()
     pending_use = None  # (start_line, chunks)
@@ -660,13 +760,21 @@ def simulated_crates():
         generated = (Path(os.environ["TEST_SRCDIR"]) / os.environ["TEST_WORKSPACE"]
                      / "scripts/tests/madsim_libraries")
         labels = generated.read_text()
+        crates = set(re.findall(r"^@{0,2}//crates/([^:/]+):", labels, re.MULTILINE))
     else:
-        labels = subprocess.check_output([
-            "bazel", "query", "--noimplicit_deps",
-            'filter("^//crates/", kind("rust_library|rust_proc_macro", '
-            'deps(//crates/cladefs:madsim_test)))',
-        ], cwd=ROOT, text=True)
-    crates = set(re.findall(r"^@{0,2}//crates/([^:/]+):", labels, re.MULTILINE))
+        # Query only //crates/... and //tools/bazel/... instead of deps(madsim_test) so Bazel
+        # does not load 680+ external crate packages on a cold CI server; walk the same transitive
+        # rule-input closure in Python.
+        document = bazel_graph.query(ROOT, "//crates/... + //tools/bazel/...")
+        rules = bazel_graph.rules(document)
+        seen = bazel_graph.closure(rules, "//crates/cladefs:madsim_test")
+        crates = set()
+        for label in seen:
+            entry = rules.get(label)
+            if entry and entry[0] in ("rust_library", "rust_proc_macro"):
+                match = re.match(r"^@{0,2}//crates/([^:/]+):", label)
+                if match:
+                    crates.add(match.group(1))
     if "cladefsd" not in crates:
         raise ValueError("madsim_test no longer links the daemon")
     return crates
@@ -734,6 +842,38 @@ def process_wide_static(path, text):
                     "(board 7583, board 10962)")
 
 
+# A child process started by hand: std's `Command`, which hands the child the parent's whole
+# environment and every descriptor it left open across `exec`.
+UNCONFINED_SPAWN = re.compile(r"\bCommand::new\(")
+# The processes a tenant's input reaches beside the daemon's crates (the madsim world's): the
+# gofer and the helpers' host.
+CONFINED_PROCESS_CRATES = {"cladefs_gofer", "unkernel_host"}
+# The servers that run inside a guest, whose children (its `mkfs`) are the guest's.
+GUEST_CRATES = {"cladefs_lisafs_guest", "cladefs_9p_guest", "cladefs_nfs_guest"}
+
+
+def unconfined_spawn(path, text):
+    """A child process started other than through `confine::spawn::Spawn` in the crates the
+    daemon, the gofer and the helpers are built of (board 17799): `Command` alone hands the child
+    the parent's environment (the daemon's bucket and KMS credentials) and every descriptor open
+    across `exec`, and leaves it running when the parent dies, as the daemon's import tools
+    (`mke2fs` reading a tar of a tenant's files) were given its credentials. `confine` itself,
+    command-line binaries, tests and their harnesses aside."""
+    posix = path.as_posix()
+    crate = re.search(r"crates/([^/]+)/src/", posix)
+    if crate is None or crate.group(1) in GUEST_CRATES | {"confine"} or "/tests/" in posix \
+            or "/src/bin/" in posix or posix.endswith(("/tests.rs", "_tests.rs", "/testing.rs")) \
+            or built_only_in(path, TESTS_AND_HARNESSES) \
+            or crate.group(1) not in simulated_crates() | CONFINED_PROCESS_CRATES:
+        return
+    for number, line in outside_tests(text.splitlines(), TESTS_AND_HARNESSES):
+        if UNCONFINED_SPAWN.search(line.split("//", 1)[0]):
+            yield Match(path, number, "unconfined-spawn",
+                        "a child given this process's environment (its credentials) and open "
+                        "descriptors, outliving it: spawn it with confine::spawn::Spawn "
+                        "(board 17799)")
+
+
 UNSEEDED_RAND = re.compile(r"(?<!madsim::)\brand::(?:random|thread_rng|rng)\b|\bSystemTime::now\b")
 UNSEEDED_RAND_OK = ("outside the simulation", "shuttle", "not(madsim)", "virtual clock")
 
@@ -762,6 +902,48 @@ def unseeded_rand(path, text):
                     "or explain why it is outside the simulation (board 12982)")
 
 
+MADSIM_TEMPFILE = re.compile(r"\btempfile::")
+MADSIM_TEMPFILE_OK = ("outside the simulation", "not(madsim)")
+# Exclude unit/shuttle/loom test cfgs, while keeping `#[cfg(madsim)]` and `feature = "testing"`
+# code scanned because `madsim_test` links `*_testing` / `feature = "testing"` helpers.
+NON_MADSIM_TESTS = ("test", 'feature="shuttle"', 'feature="loom"')
+MADSIM_TEST_SRCS = re.compile(
+    r"crates/[^/]+/tests/madsim(?:_fuzz)?(?:/|\.rs$)|crates/cladefs/tests/common/budgets\.rs$"
+)
+
+
+def madsim_tempfile(path, text):
+    """`tempfile` seeds `fastrand` from `Instant::now()` (simulated `0ns` under madsim) and
+    `ThreadId`, so concurrent madsim processes collide in `TMPDIR` and trigger `tempfile`'s
+    `getrandom::u64()` re-seed — which madsim interposes onto `GlobalRng`, breaking
+    `MADSIM_TEST_CHECK_DETERMINISM=1` (board 14617). Forbid `tempfile::` in madsim tests and in
+    non-test, `#[cfg(madsim)]`, and `feature = "testing"` code of simulated crates."""
+    posix = path.as_posix()
+    in_madsim_test = bool(MADSIM_TEST_SRCS.search(posix))
+    crate = re.search(r"crates/([^/]+)/src/", posix)
+    in_sim_src = (
+        crate is not None
+        and crate.group(1) in simulated_crates()
+        and "/tests/" not in posix
+        and "/src/bin/" not in posix
+        and "/sim/" not in posix
+        and not posix.endswith(("/tests.rs", "_tests.rs"))
+        and not built_only_in(path, NON_MADSIM_TESTS)
+    )
+    if not (in_madsim_test or in_sim_src):
+        return
+    lines = text.splitlines()
+    scan = enumerate(lines, 1) if in_madsim_test else outside_tests(lines, NON_MADSIM_TESTS)
+    for number, line in scan:
+        code = line.split("//", 1)[0]
+        if not MADSIM_TEMPFILE.search(code) or said_above(lines, number, MADSIM_TEMPFILE_OK):
+            continue
+        yield Match(path, number, "madsim-tempfile",
+                    "`tempfile::` under madsim collides across concurrent runs and calls "
+                    "interposed `getrandom`, breaking determinism (board 14617); use a "
+                    "PID/slot-based directory without `tempfile`/`fastrand`/`getrandom`")
+
+
 # Each rule, and the mutants of the bugs it is from.
 RULES = [
     (outside_the_seam, []),
@@ -770,6 +952,8 @@ RULES = [
     (silent_fallback, []),
     (process_wide_static, []),
     (unseeded_rand, []),
+    (madsim_tempfile, []),
+    (unconfined_spawn, []),
     (mixed_orderings, [
         "occurrence-happens-relaxed", "occurrence-listens-relaxed", "answers-release-no-capacity",
         "capacities-read-relaxed",
@@ -787,15 +971,6 @@ RULES = [
 ]
 
 
-def rust_files(path):
-    """The Rust files of `path`, a file or a directory, targets' and vendored code aside."""
-    path = Path(path)
-    if path.is_file():
-        return [path]
-    return sorted(file for file in path.rglob("*.rs")
-                  if not {"target", "vendor", "node_modules"} & set(file.relative_to(path).parts))
-
-
 def check(paths):
     """Every rule's matches in `paths`."""
     return [match for path in paths for file in rust_files(path)
@@ -803,59 +978,26 @@ def check(paths):
             for rule, _ in RULES for match in rule(file, text)]
 
 
-def unruled():
-    """scripts/rust-rules/unruled: each mutant no rule finds, and why."""
-    reasons = {}
-    for line in UNRULED.read_text().splitlines():
-        if line and not line.startswith("#"):
-            name, _, why = line.partition(": ")
-            reasons[name] = why
-    return reasons
-
-
 def with_mutant(rule, patch):
-    """What `rule` matches in a copy of the files `patch` changes, the patch in, or why it can't."""
-    touched = re.findall(r"^\+\+\+ b/(\S+)", patch.read_text(), re.MULTILINE)
-    with tempfile.TemporaryDirectory() as copy:
+    """What rule matches in a copy of the files patch changes, or why it can't."""
+    def prepare(tree, touched):
         for path in touched:
-            (Path(copy) / path).parent.mkdir(parents=True, exist_ok=True)
-            (Path(copy) / path).write_bytes((ROOT / path).read_bytes())
-        applied = subprocess.run(["patch", "-s", "-F0", "-p1", "-d", copy], input=patch.read_text(),
-                                 capture_output=True, text=True)
-        if applied.returncode != 0:
-            return None, f"doesn't apply: {applied.stdout}{applied.stderr}"
-        files = [Path(copy) / path for path in touched if path.endswith(".rs")]
-        return [match for file in files for match in rule(file, file.read_text())], None
+            (tree / path).parent.mkdir(parents=True, exist_ok=True)
+            (tree / path).write_bytes((ROOT / path).read_bytes())
+
+    def matches(rule, tree, touched):
+        files = [tree / path for path in touched if path.endswith(".rs")]
+        return [match for file in files for match in rule(file, file.read_text())]
+
+    return mutant_rules.with_mutant(rule, patch, prepare, matches)
 
 
 def check_mutants():
-    """Each rule's mutants it matches, and each mutant a rule's or unruled: the failures."""
-    failures = []
     patches = mutant_patches()
-    reasons = unruled()
-    ruled = {}
-    for rule, mutants in RULES:
-        for mutant in mutants:
-            ruled[mutant] = rule.__name__
-            if mutant not in patches:
-                failures.append(f"{rule.__name__}: no mutant {mutant}")
-                continue
-            found, why_not = with_mutant(rule, patches[mutant])
-            if why_not:
-                failures.append(f"{rule.__name__}: {mutant} {why_not}")
-            elif not found:
-                failures.append(f"{rule.__name__}: matches nothing with {mutant} in")
-    for mutant in patches:
-        if mutant not in ruled and mutant not in reasons:
-            failures.append(f"{mutant}: no rule names it, nor scripts/rust-rules/unruled")
-    for mutant, why in reasons.items():
-        if mutant in ruled:
-            failures.append(f"{mutant}: named by {ruled[mutant]}, and unruled too")
-        elif mutant not in patches:
-            failures.append(f"scripts/rust-rules/unruled: no mutant {mutant}")
-        elif not why:
-            failures.append(f"scripts/rust-rules/unruled: {mutant} says no why")
-    return failures
+    reasons = mutant_rules.unruled(UNRULED)
+    rules = ((rule.__name__, rule, mutants) for rule, mutants in RULES)
+    return mutant_rules.check_mutants(rules, patches, patches.get, with_mutant, reasons,
+                                      "scripts/rust-rules/unruled")
 
 
 def main():

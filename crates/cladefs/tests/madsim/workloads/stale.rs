@@ -42,11 +42,12 @@ pub(crate) struct Episodes {
 
 /// cladefs: a host cut off from the VM manager (its link from there lost, so that no take of the
 /// VM manager's lands on it meanwhile: its placement stays the earlier one) and, as drawn, paused
-/// too. Ends as it is dropped: when its task ends, or is aborted at the heal.
+/// too. Ends as it is dropped: when its task ends, or is aborted at the heal. Its cut is counted
+/// in the run's ([`crate::Cuts`]): another window mending that link mends it not (board 18667).
 struct Episode {
     told: Arc<Told>,
-    sim: Arc<madsim::net::NetSim>,
-    manager: madsim::task::NodeId,
+    /// The link from the VM manager to the host, cut till the episode ends.
+    _cut: crate::Cut,
     /// The host, 0-based.
     host: usize,
     node: madsim::task::NodeId,
@@ -54,20 +55,21 @@ struct Episode {
 }
 
 impl Episode {
-    /// Cuts host `host`, whose node is `node`, off from `manager`, and pauses it if `paused`.
+    /// Cuts host `host`, whose node is `node`, off from `manager` through `cuts`, and pauses it if
+    /// `paused`.
     fn begin(
         told: Arc<Told>,
+        cuts: &crate::Cuts,
         manager: madsim::task::NodeId,
         host: usize,
         node: madsim::task::NodeId,
         paused: bool,
     ) -> Self {
-        let sim = madsim::net::NetSim::current();
-        sim.clog_link(manager, node);
+        let cut = cuts.link(manager, node);
         if paused {
             node_local::pause(node);
         }
-        Self { told, sim, manager, host, node, paused }
+        Self { told, _cut: cut, host, node, paused }
     }
 
     /// Has the host run again, if it was paused: still cut off.
@@ -81,7 +83,6 @@ impl Episode {
 impl Drop for Episode {
     fn drop(&mut self) {
         self.thaw();
-        self.sim.unclog_link(self.manager, self.node);
         self.told.stale.cut.lock().unwrap().remove(&self.host);
     }
 }
@@ -190,7 +191,8 @@ pub(crate) fn during(round: &Round<'_>) -> Vec<madsim::task::JoinHandle<()>> {
     }
     let node = round.nodes[victim].id();
     let told = round.told.clone();
-    let mut cut = Episode::begin(told.clone(), round.manager.id(), victim, node, paused);
+    let mut cut =
+        Episode::begin(told.clone(), round.cuts, round.manager.id(), victim, node, paused);
     let caller = madsim::runtime::Handle::current()
         .create_node()
         .name(format!("stale caller {}", round.round))

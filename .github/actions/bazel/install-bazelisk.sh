@@ -61,6 +61,35 @@ else
   install -m 0755 "$bin_dir/bazel" "$cached_bin"
 fi
 
+# Hotbed CI installs this binary ahead of step 150's wrapper. Reuse its
+# output tree even on retries without the worker action cache (board 17873).
+if [[ ${HOTBED_CI:-} == true && $OSTYPE == linux* ]]; then
+  source "$(dirname "$0")/../../../.hotbed/build-resources.sh"
+  # CI guests can each see the whole worker (board 18592). At 15 builds
+  # on 48 cores and 167.5 GiB, each share is 3.2 cores and 11.2 GiB.
+  # After 4 GiB heap and 2 GiB overhead, two 2 GiB actions fit.
+  bazel_resources 2
+  {
+    echo "startup --host_jvm_args=-Xmx${heap_gib}g"
+    echo "build --jobs=$jobs"
+    if [[ -n ${XDG_CACHE_HOME:-} && -d $XDG_CACHE_HOME/bazel ]]; then
+      echo "startup --output_user_root=$XDG_CACHE_HOME/bazel"
+    fi
+  } >> "$HOME/.bazelrc"
+
+  # Later steps start new shells. Carry this shell's allowed CPUs into
+  # every Bazel server they start, including after a shutdown.
+  if (( jobs < ncpu )); then
+    cpus=$(awk '/^Cpus_allowed_list:/ {print $2}' /proc/self/status)
+    mv "$bin_dir/bazel" "$bin_dir/bazelisk"
+    cat > "$bin_dir/bazel" <<EOF
+#!/usr/bin/env bash
+exec taskset -c "$cpus" "\${0%/*}/bazelisk" "\$@"
+EOF
+    chmod +x "$bin_dir/bazel"
+  fi
+fi
+
 if [[ -n ${GITHUB_PATH:-} ]]; then
   echo "$bin_dir" >> "$GITHUB_PATH"
 fi

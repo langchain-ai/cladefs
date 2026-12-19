@@ -67,6 +67,9 @@ async fn recovers_from_its_bucket_with_and_without_its_disk() {
         cut += found.cut as u64;
         deleted += found.deleted as u64;
     }
+    eprintln!(
+        "{KEPT_ROUNDS} kept rounds: {uploaded} uploaded, {ahead} ahead, {cut} cut, {deleted} deleted"
+    );
     // The crashes hit uploads under way, and cells whose disks held more than the bucket; the
     // collector's cuts, passes under way; and its passes deleted what the cells had uploaded.
     // cladefs: each round waits for an upload early in its workload, so that most

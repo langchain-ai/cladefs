@@ -48,7 +48,7 @@ struct Ran {
 #[derive(Clone, Debug, PartialEq)]
 struct KernelReport {
     console: String,
-    report: String,
+    report: test_cases::vm::Report,
 }
 
 /// cladefs: the first report of each kernel of a test's VMs that complained, on their consoles in
@@ -70,7 +70,7 @@ fn first_kernel_reports(dir: &Path) -> Vec<KernelReport> {
         })
         .collect();
     for KernelReport { console, report } in &reports {
-        eprintln!("the first kernel report on {console}:\n{report}");
+        eprintln!("the first kernel report on {console}, {}:\n{}", report.title, report.text);
     }
     reports
 }
@@ -110,8 +110,50 @@ fn start_vm(test_setup: TestSetup) -> anyhow::Result<()> {
         .context("setrlimit RLIMIT_NOFILE")?;
 
     let test = get_test(&test_setup.test_case)?;
-    test.start_vm(test_setup.clone()).with_context(|| format!("testcase: {test_setup:?}"))?;
-    Ok(())
+    let host_error = test_setup.tmp_dir.join(HOST_ERROR);
+    let panicked = host_error.clone();
+    let panic_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        keep_host_error(&panicked, &format!("panicked: {info}"));
+        panic_hook(info);
+    }));
+    let started = test.start_vm(test_setup.clone());
+    if let Err(err) = &started {
+        keep_host_error(&host_error, &format!("{err:#}"));
+    }
+    started.with_context(|| format!("testcase: {test_setup:?}"))
+}
+
+/// cladefs: the file of a test's directory its host side's error is kept in, should it fail
+/// (`start-vm`'s error or panic), which its verdict says: its guests' output alone, empty as the host
+/// side stopped before they said anything, says nothing of why (board 17614).
+const HOST_ERROR: &str = "host-error.txt";
+
+/// cladefs: keeps `error` in `path` ([`HOST_ERROR`]) unless an error is kept there already: the
+/// first, as a panic's on a thread of the case's comes before the error it then returns.
+fn keep_host_error(path: &Path, error: &str) {
+    let kept = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .and_then(|mut file| std::io::Write::write_all(&mut file, error.as_bytes()));
+    match kept {
+        Ok(()) => {}
+        // The first error is kept already.
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+        // Its log has it still, as the host side wrote it on standard error.
+        Err(err) => eprintln!("WARNING: keeping the host side's error in {}: {err}", path.display()),
+    }
+}
+
+/// cladefs: what a test's verdict adds of its host side's exiting `exited`, unsuccessfully: its error
+/// as it kept it in `test_dir` ([`HOST_ERROR`]), or, with none kept, as a signal killed it, how it
+/// exited.
+fn host_side_failed(test_dir: &Path, exited: std::process::ExitStatus) -> String {
+    match fs::read_to_string(test_dir.join(HOST_ERROR)) {
+        Ok(err) if !err.trim().is_empty() => format!("the test's host side failed: {}", err.trim()),
+        _ => format!("the test's host side exited with {exited}; see its log"),
+    }
 }
 
 /// Kill background processes registered for cleanup via
@@ -395,11 +437,15 @@ fn run_single_test(
         Ok(outcome) => outcome,
         Err(_) => TestOutcome::Fail("test.check() panicked".to_string()),
     };
-    // cladefs: a test whose host side failed, its error in the log, or died, fails, though its
-    // guests said what they should: start_vm's errors went unseen, as did its process's aborting.
+    // cladefs: a test whose host side failed, or died, fails, though its guests said what they
+    // should: start_vm's errors went unseen, as did its process's aborting. One failing says why
+    // its host side did too, which its guests' output, cut short, doesn't (board 17614).
     let outcome = match outcome {
         TestOutcome::Pass if !exited.success() => {
-            TestOutcome::Fail(format!("the test's host side exited with {exited}; see its log"))
+            TestOutcome::Fail(host_side_failed(&test_dir, exited))
+        }
+        TestOutcome::Fail(reason) if !exited.success() => {
+            TestOutcome::Fail(format!("{reason}\n{}", host_side_failed(&test_dir, exited)))
         }
         outcome => outcome,
     };
@@ -679,7 +725,11 @@ fn write_github_summary(
         for KernelReport { console, report } in
             result.ran.iter().flat_map(|ran| &ran.kernel_reports)
         {
-            writeln!(file, "**The first kernel report on {console}:**\n```\n{report}```\n---\n")?;
+            writeln!(
+                file,
+                "**The first kernel report on {console}, `{}`:**\n```\n{}```\n---\n",
+                report.title, report.text
+            )?;
         }
 
         if let TestOutcome::Report(report) = &result.outcome {
@@ -743,7 +793,13 @@ fn outcome_json(result: &TestResult, run: &serde_json::Value, repeat: u32) -> se
     knobs.extend(ran.into_iter().flat_map(|ran| ran.chosen.clone()));
     let kernel_reports: Vec<serde_json::Value> = (ran.into_iter())
         .flat_map(|ran| &ran.kernel_reports)
-        .map(|each| serde_json::json!({ "console": each.console, "report": each.report }))
+        .map(|each| {
+            serde_json::json!({
+                "console": each.console,
+                "title": each.report.title,
+                "report": each.report.text,
+            })
+        })
         .collect();
     serde_json::json!({
         "case": result.name,
@@ -1135,7 +1191,10 @@ mod tests {
             said: None,
             kernel_reports: vec![KernelReport {
                 console: "console.txt".to_owned(),
-                report: "[ 2.0] Oops: invalid opcode: 0000 [#1] SMP NOPTI\n".to_owned(),
+                report: test_cases::vm::Report {
+                    title: "Oops: invalid opcode: 0000 [#1] SMP NOPTI".to_owned(),
+                    text: "[ 2.0] Oops: invalid opcode: 0000 [#1] SMP NOPTI\n".to_owned(),
+                },
             }],
         };
         let result = TestResult {
@@ -1165,6 +1224,7 @@ mod tests {
                 "failed_checks": ["sparse"],
                 "kernel_reports": [{
                     "console": "console.txt",
+                    "title": "Oops: invalid opcode: 0000 [#1] SMP NOPTI",
                     "report": "[ 2.0] Oops: invalid opcode: 0000 [#1] SMP NOPTI\n",
                 }],
                 "took_secs": 41.5,
@@ -1202,9 +1262,19 @@ mod tests {
             [
                 KernelReport {
                     console: "console.txt".to_owned(),
-                    report: format!("[ 1.0] booting\n{oops}")
+                    report: test_cases::vm::Report {
+                        title: "Oops: invalid opcode: 0000 [#1] SMP NOPTI".to_owned(),
+                        text: format!("[ 1.0] booting\n{oops}"),
+                    },
                 },
-                KernelReport { console: "fork.console.txt".to_owned(), report: lockup.to_owned() },
+                KernelReport {
+                    console: "fork.console.txt".to_owned(),
+                    report: test_cases::vm::Report {
+                        title: "watchdog: BUG: soft lockup - CPU#1 stuck for 22s! [dockerd:9]"
+                            .to_owned(),
+                        text: lockup.to_owned(),
+                    },
+                },
             ]
         );
     }

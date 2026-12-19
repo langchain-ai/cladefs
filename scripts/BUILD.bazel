@@ -2,7 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("@rules_python//python:defs.bzl", "py_binary")
+load("@rules_python//python:defs.bzl", "py_binary", "py_library")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
 package(default_visibility = ["//visibility:public"])
@@ -12,10 +12,19 @@ exports_files([
     "build-commit.sh",
     "build-guest-kernel.sh",
     "check-tla.sh",
+    "tla-budget.py",
     "subsystem-verification",
+    "test-host-mm.sh",
+    "lib/guest-kernel-release.sh",
     "lib/user-cache.sh",
     "bpftrace/cladefs-latency.bt",
 ])
+
+py_library(
+    name = "pylib",
+    srcs = glob(["pylib/*.py"]),
+    imports = ["."],
+)
 
 filegroup(
     name = "all_scripts",
@@ -35,4 +44,19 @@ sh_test(
     name = "check_alerts_test",
     srcs = ["check-alerts.sh"],
     tags = ["manual"],
+)
+
+sh_test(
+    name = "host_mm_kselftests",
+    srcs = ["test-host-mm.sh"],
+    data = [
+        "lib/guest-kernel-release.sh",
+        "lib/user-cache.sh",
+    ],
+    tags = [
+        "host-mm",
+        "local",
+        "manual",
+    ],
+    target_compatible_with = ["@platforms//os:linux"],
 )

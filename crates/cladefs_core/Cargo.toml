@@ -19,6 +19,7 @@ async-trait.workspace = true
 base32_id.workspace = true
 bucket_cell.workspace = true
 cladefs_config.workspace = true
+confine.workspace = true
 event-listener.workspace = true
 extent_frame.workspace = true
 extent_keys.workspace = true
@@ -34,7 +35,7 @@ node_local.workspace = true
 pin-project-lite.workspace = true
 rand.workspace = true
 serde.workspace = true
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 shuttle = { workspace = true, optional = true }
 siphasher.workspace = true
 smallvec.workspace = true
@@ -51,6 +52,7 @@ mimalloc = { workspace = true, features = ["extended"] }
 cladefs_core = { path = ".", features = ["failpoints", "testing", "tests-kms"] }
 bucket_cell = { workspace = true, features = ["testing"] }
 extent_keys = { workspace = true, features = ["testing"] }
+fuzz_engine.workspace = true
 local_cell = { workspace = true, features = ["testing"] }
 object_store.workspace = true
 proptest.workspace = true

@@ -10,7 +10,7 @@
 
 use crate::Error;
 use crate::layout::{self, Keys as _, Location};
-#[cfg(any(feature = "full", feature = "wasm-client"))]
+#[cfg(feature = "full")]
 use crate::recovery::Lengths;
 use crate::recovery::State;
 use bincode::Options as _;
@@ -37,7 +37,7 @@ pub fn encode_kept(state: &State, encrypting: impl layout::KeyArg) -> (Vec<u8>, 
 }
 
 /// Encodes a checkpoint tagged with bucket layout version `format` (doc-28).
-#[cfg(any(feature = "full", feature = "wasm-client"))]
+#[cfg(feature = "full")]
 pub fn encode_kept_as(
     state: &State,
     encrypting: impl layout::KeyArg,
@@ -79,7 +79,7 @@ pub(crate) fn encode_appendix(numbered: &[(u64, u64, u64)]) -> Vec<u8> {
     encode_appendix_as(numbered, layout::FORMAT.current)
 }
 
-#[cfg(any(feature = "full", feature = "wasm-client"))]
+#[cfg(feature = "full")]
 pub(crate) fn encode_appendix_as(numbered: &[(u64, u64, u64)], format: u32) -> Vec<u8> {
     let mut bytes = format.to_le_bytes().to_vec();
     varint().serialize_into(&mut bytes, numbered).expect("objects serialize");
@@ -92,9 +92,23 @@ pub(crate) fn encode_appendix_as(numbered: &[(u64, u64, u64)], format: u32) -> V
 pub(crate) fn decode_appendix(bytes: &[u8]) -> Result<Vec<(u64, u64, u64)>, Error> {
     let (version, rest) = layout::check_version(bytes)?;
     match version {
-        31.. => varint().deserialize(rest).map_err(|err| Error::Corrupt(err.to_string())),
+        31.. => varint()
+            .with_limit(rest.len() as u64)
+            .deserialize(rest)
+            .map_err(|err| Error::Corrupt(err.to_string())),
         _ => unreachable!("FORMAT.check enforces oldest..=current"),
     }
+}
+
+/// Decodes a checkpoint footer's versioned [`State`] through `BTreeMap` rather than
+/// `imbl::OrdMap`: `imbl`'s `MapVisitor::visit_map` passes bincode's untrusted `size_hint()`
+/// straight into `Vec::with_capacity`, allowing a crafted checkpoint footer to trigger an
+/// immediate `capacity overflow` panic or OOM before MAC verification.
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+fn decode_state(bytes: &[u8]) -> Result<State, Error> {
+    let decoded: State<std::collections::BTreeMap<ExtentId, Location>> =
+        layout::decode_versioned(bytes)?;
+    Ok(decoded.placed(|extents| extents.into_iter().collect()))
 }
 
 /// How a checkpoint's lengths are encoded in its table's appendix: their numbers as varints,
@@ -137,7 +151,7 @@ pub(crate) fn decode_under_with_key(
 ) -> Result<(State, extent_frame::KeyId), Error> {
     let (table::Decoded { footer, entries, appendix }, auth_key) =
         table::decode_with_key(bytes, keys, layout::FORMAT)?;
-    let mut state: State = layout::decode_versioned(&footer.rest)?;
+    let mut state: State = decode_state(&footer.rest)?;
     if state.through == Some(u64::MAX) {
         return Err(Error::Corrupt(format!(
             "{}: checkpoint through segment exhausted",
@@ -189,7 +203,7 @@ impl Table {
     #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub(crate) fn decode(footer: &[u8]) -> Result<Self, Error> {
         let footer = TableFooter::decode(footer, layout::FORMAT)?;
-        let state: State = layout::decode_versioned(&footer.rest)?;
+        let state: State = decode_state(&footer.rest)?;
         if state.through == Some(u64::MAX) {
             return Err(Error::Corrupt(format!(
                 "{}: checkpoint through segment exhausted",
@@ -412,9 +426,39 @@ mod tests {
             self.bucket.now()
         }
 
+        fn stopping(&self) -> impl Future<Output = ()> + Send {
+            self.bucket.stopping()
+        }
+
         fn ratchet(&self) -> &formats::Ratchet {
             self.bucket.ratchet()
         }
+    }
+
+    const EXTENTS: u64 = 2_000_000;
+    const PER_OBJECT: u64 = 250;
+
+    // Board 17620: stream the sorted entries into the table encoder. Constructing a recovery
+    // map and formatting a key per extent can exhaust the timeout before the first lookup.
+    fn lookup_checkpoint() -> Vec<u8> {
+        let segments = 0..EXTENTS / PER_OBJECT;
+        let keys: Vec<_> = segments
+            .clone()
+            .map(|segment| crate::testing::paths().segment(test_cell(3), segment, 1))
+            .collect();
+        let entries = (0..EXTENTS).map(|sequence| {
+            let key = &keys[(sequence / PER_OBJECT) as usize];
+            (ExtentId::new(3, sequence), key.as_str(), sequence * 4096, 4096)
+        });
+        let lengths: Vec<_> = segments.map(|segment| (segment, 1, PER_OBJECT * 4096)).collect();
+        let format = layout::FORMAT.current;
+        table::encode(
+            entries,
+            layout::encode_versioned_as(&state(0), format),
+            &encode_appendix(&lengths),
+            encrypting(),
+            format,
+        )
     }
 
     /// TASK-90: a host looking extents up in a checkpoint, through its fetcher, reads the
@@ -427,8 +471,12 @@ mod tests {
     fn lookups_read_one_block() {
         use crate::fetch::{Budget, Fetcher, Limits, Memory};
         use crate::object::TAIL;
-        let state = state_in(2_000_000, 250);
-        let bytes = encode(&state, encrypting());
+        let bytes = lookup_checkpoint();
+        let expected = |sequence| Location {
+            key: crate::testing::paths().segment(test_cell(3), sequence / PER_OBJECT, 1).into(),
+            offset: sequence * 4096,
+            len: 4096,
+        };
         let key = crate::testing::paths().checkpoint(test_cell(3), 7, 1);
         let bucket = Counting {
             bucket: Direct(SimBucket::new()),
@@ -464,19 +512,21 @@ mod tests {
             let opened = (2, TAIL + tail.end - tail.start);
             let first = ExtentId::new(3, 0);
             let (found, read) = lookup(first).await;
-            assert_eq!(found.as_ref().map(Option::as_ref), Ok(state.extents.get(&first)));
+            assert_eq!(found, Ok(Some(expected(first.sequence))));
             assert_eq!(read, (opened.0 + block(first).0, opened.1 + block(first).1));
             assert!(opened.1 < bytes.len() as u64 / 20, "opening read {opened:?}");
-            for sequence in [1, 1_000_000, 1_999_999] {
+            // A block spanning two parts must fetch both, and no neighbouring part.
+            let split = table.footer.blocks.iter().find(|b| block(b.first).0 == 2).unwrap();
+            for sequence in [1, split.first.sequence, EXTENTS / 2, EXTENTS - 1] {
                 let extent = ExtentId::new(3, sequence);
                 let (found, read) = lookup(extent).await;
-                assert_eq!(found.as_ref().map(Option::as_ref), Ok(state.extents.get(&extent)));
+                assert_eq!(found, Ok(Some(expected(sequence))));
                 assert_eq!(read, block(extent));
                 assert!(read.1 < extent_frame::PART / 2, "{read:?} read");
             }
             // Past the last extent, its block is read; before the first, none: IDs sort by
             // sequence number, then cell, as the table's entries do.
-            let past = ExtentId::new(3, 2_000_000);
+            let past = ExtentId::new(3, EXTENTS);
             assert_eq!(lookup(past).await, (Ok(None), block(past)));
             assert_eq!(lookup(ExtentId::new(2, 0)).await, (Ok(None), (0, 0)));
         });

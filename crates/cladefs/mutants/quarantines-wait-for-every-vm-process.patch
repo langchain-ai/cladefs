@@ -3,9 +3,9 @@
 # scopedWaits, board 6208).
 # Kind: memory
 # Killer: cladefsd::tests::frozen_vm_processes_hold_no_other_tenants_memory
---- a/crates/cladefsd/src/server.rs
-+++ b/crates/cladefsd/src/server.rs
-@@ -3500,7 +3500,7 @@ fn quarantine(freed: cladefs_core::slabs::Quarantined) {
+--- a/crates/cladefsd/src/server/vm_process.rs
++++ b/crates/cladefsd/src/server/vm_process.rs
+@@ -905,7 +905,7 @@ fn quarantine(freed: cladefs_core::slabs::Quarantined) {
      let counted = AtomicBool::new(waiting.is_some());
      let freed = Arc::new(Parked { freed: Some(freed), waiting, counted });
      for daemon in &live {

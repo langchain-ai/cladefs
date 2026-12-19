@@ -154,6 +154,29 @@ pub fn staging(path: &Path, migration: u64) -> PathBuf {
     path.with_file_name(format!(".{name}.migrating-{migration:x}"))
 }
 
+/// Recognize only the canonical spelling emitted by staging, including the
+/// migration ID. The caller checks the target name against its placement rules.
+pub fn staged_target(name: &str) -> Option<&str> {
+    let (target, id) = name.strip_prefix('.')?.rsplit_once(".migrating-")?;
+    // An invalid ID means this name is not migration staging. Leave it untouched.
+    let migration = u64::from_str_radix(id, 16).ok()?;
+    if target.is_empty() || target.starts_with('.') || target.contains('/') {
+        return None;
+    }
+    (staging(Path::new(target), migration) == Path::new(name)).then_some(target)
+}
+
+/// A migration retry found the cell directory gone. Its last rmdir may have
+/// succeeded without a durable parent sync, so finish that before forgetting
+/// the journal entry. A missing parent has no directory entry to sync.
+pub async fn sync_removed_parent(path: &Path) -> std::io::Result<()> {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    match aio::sync_dir(parent).await {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
 /// Opens the host's ephemeral cells' directory at `dir` on `host_ctx`, made if it is not there
 /// with a new incarnation, as `host_ctx`'s from now on.
 pub async fn open_on(host_ctx: &crate::Host, dir: &Path) -> Result<Arc<Host>, Error> {
@@ -522,6 +545,20 @@ impl Host {
         Ok(entries)
     }
 
+    /// Snapshot the staging paths still owned after boot reconciliation, before
+    /// accepting any new migration. A failed forget may have unlinked the note
+    /// without syncing the directory. Make that absence durable before reaping
+    /// anything a crash could otherwise restore a Receiving note for (board 18093).
+    pub async fn receiving_staging(&self) -> Result<std::collections::BTreeSet<PathBuf>, Error> {
+        aio::sync_dir(self.dir.join(CELLS)).await?;
+        Ok(self
+            .entries()
+            .await?
+            .into_iter()
+            .filter_map(|entry| entry.receiving().map(|(id, _)| staging(&entry.path, id)))
+            .collect())
+    }
+
     /// Writes `bytes` to a file at `path`, whole, durably, over any there, using a unique sibling
     /// temp name registered in `self.staging` so concurrent writers for the same tenant (or live
     /// `entries()`/`accepted_cells()` scans) never collide on or unlink each other's temp file
@@ -794,16 +831,53 @@ impl Host {
     /// its cell's: taken into place already, its acceptance not (boards 5721, 5728). Its source,
     /// letting the cell go only once it is accepted, holds it still; left, a retry took it after
     /// its reference was retired, and it kept the path from every later migration to it. Its
-    /// removal no more held at its first step.
+    /// removal may have stopped after renaming the description (board 18035).
     pub async fn drop_moved(&self, entry: &Entry) -> Result<(), Error> {
-        if self.holds(entry).await? {
+        if !aio::exists(&entry.path).await? {
+            sync_removed_parent(&entry.path).await?;
+            return Ok(());
+        }
+        if held_at(&self.local, entry).await? {
             log::warn!(
                 "cladefsd: {}: a migration's cell, never accepted, removed",
                 entry.path.display()
             );
             let path = entry.path.clone();
             let local = self.local.clone();
-            host_fs::blocking_async(move || local_cell::remove_cell_dir_on(&local, &path)).await?;
+            return host_fs::blocking_async(move || local_cell::remove_cell_dir_on(&local, &path))
+                .await;
+        }
+        // A retry cannot use holds alone: store.deleted makes the directory look
+        // unmade. Keep the journal until cleanup finishes. Never remove a live
+        // replacement, a different cell's tombstone, or a pending bucket deletion.
+        if aio::exists(entry.path.join(local_cell::DESCRIPTION)).await? {
+            return Ok(());
+        }
+        let outcome = host_fs::blocking_async(|| {
+            use local_cell::{DeletedKind, EmptyDirRemoval, ExpectedTombstone, TombstonedDir};
+            let Some(dir) = TombstonedDir::lock_on(&self.local, &entry.path)? else {
+                return Ok(EmptyDirRemoval::Gone);
+            };
+            match dir.deleted_kind()? {
+                DeletedKind::Ephemeral(cell, Some(bucket))
+                    if cell == entry.child
+                        && bucket == entry.bucket
+                        && dir.delete_bucket_intent()?.is_none() =>
+                {
+                    dir.remove(&self.local, ExpectedTombstone::Any)?;
+                    Ok(EmptyDirRemoval::Removed)
+                }
+                DeletedKind::None => {
+                    // The last unlink succeeded but rmdir failed. Recheck under lock.
+                    drop(dir);
+                    local_cell::remove_empty_cell_dir_on(&self.local, &entry.path)
+                }
+                _ => Ok(EmptyDirRemoval::NotEmpty),
+            }
+        })
+        .await?;
+        if matches!(outcome, local_cell::EmptyDirRemoval::Gone) {
+            sync_removed_parent(&entry.path).await?;
         }
         Ok(())
     }
@@ -1474,7 +1548,12 @@ async fn verify_ephemeral_segments_under(
                     }
                     return Err(err.into());
                 }
-                if let Err(err) = part.open(&mut part_buf.bytes_mut()[..part_len]) {
+                if let Err(err) = part
+                    .stored
+                    .check_mut(&mut part_buf.bytes_mut()[..part_len])
+                    .map_err(extent_frame::Error::from)
+                    .and_then(|checked| part.open(checked))
+                {
                     return Ok(Some(format!(
                         "{}'s live segment {rel} part {part_idx} failed integrity check: {err}",
                         dir.display()
@@ -1587,6 +1666,10 @@ async fn held(local: &Arc<local_cell::Host>, entry: &Entry) -> Result<bool, Erro
     if !aio::exists(&entry.path).await? {
         return Ok(false);
     }
+    held_at(local, entry).await
+}
+
+async fn held_at(local: &Arc<local_cell::Host>, entry: &Entry) -> Result<bool, Error> {
     host_fs::blocking_async(|| {
         if local_cell::unmade_host_on(local, &entry.path)? {
             return Ok(false);
@@ -1601,7 +1684,7 @@ async fn held(local: &Arc<local_cell::Host>, entry: &Entry) -> Result<bool, Erro
 
 /// `value` as a file of the host's ephemeral cells' directory holds it: its version's line, then
 /// its JSON.
-fn encode(value: &impl Serialize) -> Result<Vec<u8>, Error> {
+pub fn encode(value: &impl Serialize) -> Result<Vec<u8>, Error> {
     let mut bytes = format!("{HEADER}{}\n", FORMAT.current).into_bytes();
     serde_json::to_writer(&mut bytes, value)?;
     Ok(bytes)
@@ -1708,12 +1791,9 @@ async fn read_bounded<T: DeserializeOwned>(
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 fn parse_header_version(found: &[u8]) -> Result<u32, Error> {
     let version = std::str::from_utf8(found)
-        // Only numeric staging names participate in this scan.
+        // Invalid UTF-8 and malformed digits both mean a malformed header.
         .ok()
-        .and_then(|line| line.strip_prefix(HEADER))
-        .filter(|digits| !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()))
-        // Only numeric staging names participate in this scan.
-        .and_then(|digits| digits.parse::<u32>().ok());
+        .and_then(|line| formats::header_version(line, HEADER));
     let Some(version) = version else {
         let found = String::from_utf8_lossy(found).chars().take(64).collect();
         return Err(Error::new(Format { found }));
@@ -1725,9 +1805,8 @@ fn parse_header_version(found: &[u8]) -> Result<u32, Error> {
 /// names no version of [`FORMAT`] ([`Format`]), one this build doesn't read
 /// ([`formats::Refused`]), or if it is not whole (board 8461). Its bytes are untrusted (AGENTS.md,
 /// Trust boundaries): split once, the version's digits alone parsed.
-#[cfg(test)]
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Error> {
+pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Error> {
     let mut lines = bytes.splitn(2, |&byte| byte == b'\n');
     let found = lines.next().unwrap_or_default();
     let version = parse_header_version(found)?;
@@ -1776,17 +1855,28 @@ fn staged_path(path: &Path) -> Result<PathBuf, Error> {
 
 /// Writes `bytes` to `staged`, syncs it, renames it over `path`, and syncs the parent directory.
 async fn write_staged_durably(staged: &Path, path: &Path, bytes: &[u8]) -> Result<(), Error> {
-    let mut file = aio::File::create(staged)
-        .await
-        .with_context(|| format!("creating staged file {}", staged.display()))?;
-    file.write_all(bytes)
-        .await
-        .with_context(|| format!("writing staged file {}", staged.display()))?;
-    file.sync_all().await.with_context(|| format!("syncing staged file {}", staged.display()))?;
-    drop(file);
-    aio::rename(staged, path)
-        .await
-        .with_context(|| format!("renaming {} to {}", staged.display(), path.display()))?;
+    use aio::WriteStep;
+    aio::write_durably(
+        staged,
+        path,
+        bytes,
+        aio::Staging::Sequential,
+        || renamed_parent(path),
+        |step, err| {
+            let context = match step {
+                WriteStep::Create => format!("creating staged file {}", staged.display()),
+                WriteStep::Write => format!("writing staged file {}", staged.display()),
+                WriteStep::SyncFile => format!("syncing staged file {}", staged.display()),
+                WriteStep::Rename => format!("renaming {} to {}", staged.display(), path.display()),
+                WriteStep::SyncDir(dir) => format!("syncing directory {}", dir.display()),
+            };
+            Error::new(err).context(context)
+        },
+    )
+    .await
+}
+
+fn renamed_parent(path: &Path) -> Result<&Path, Error> {
     let Some(parent) = path.parent() else { bail!("{} has no directory", path.display()) };
     // An acceptance renamed into place, its directory not synced: a power cut may lose it, so a
     // migration's target writes it again before it notes the cell taken (board 10705).
@@ -1796,10 +1886,7 @@ async fn write_staged_durably(staged: &Path, path: &Path, bytes: &[u8]) -> Resul
     fail::fail_point!("ephemeral_host::accepted_renamed", parent.ends_with(ACCEPTED), |_| {
         Err(anyhow::anyhow!("syncing {}: failpoint accepted_renamed", parent.display()))
     });
-    aio::sync_dir(parent)
-        .await
-        .with_context(|| format!("syncing directory {}", parent.display()))?;
-    Ok(())
+    Ok(parent)
 }
 
 /// Writes `bytes` to a file at `path`, whole, durably, over any there.

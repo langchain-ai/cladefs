@@ -124,6 +124,17 @@ fn stamp_uuid_and_checksum(
     Ok(())
 }
 
+/// Decodes a sparse RLE ext4 seed image, validates its primary superblock magic, required feature
+/// flags, checksum seed, and raw CRC32C checksum, stamps `uuid`, and recomputes `s_checksum`.
+pub fn parse_and_stamp_ext4_seed(
+    rle: &[u8],
+    uuid: [u8; 16],
+) -> Result<BTreeMap<u32, [u8; EXT4_BLOCK_SIZE]>> {
+    let mut blocks = decode_seed_blocks::<EXT4_BLOCK_SIZE>("ext4", rle)?;
+    stamp_uuid_and_checksum(&mut blocks, uuid)?;
+    Ok(blocks)
+}
+
 /// Formats `backing` with a clean ext4 filesystem stamped with `uuid`, flushing durably before
 /// returning. `backing` must be writable and have capacity `>= EXT4_SEED_MIN_BYTES`.
 pub fn format_ext4_backing(backing: &dyn BlockBacking, uuid: [u8; 16]) -> Result<()> {
@@ -136,8 +147,7 @@ pub fn format_ext4_backing(backing: &dyn BlockBacking, uuid: [u8; 16]) -> Result
         disk_size
     );
 
-    let mut blocks = decode_seed_blocks::<EXT4_BLOCK_SIZE>("ext4", EXT4_SEED_RLE)?;
-    stamp_uuid_and_checksum(&mut blocks, uuid)?;
+    let blocks = parse_and_stamp_ext4_seed(EXT4_SEED_RLE, uuid)?;
 
     for (&blk_idx, data) in &blocks {
         let offset = u64::from(blk_idx)

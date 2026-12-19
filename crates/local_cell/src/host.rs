@@ -15,7 +15,146 @@ use bucket_cell::cell::Kind;
 use extent_frame::segment::CellId;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+/// Upper bounds for host-wide segment framing duration histograms, in seconds (board 17254).
+pub const SEGMENT_FRAMING_DURATION_BOUNDS_SECS: [f64; 13] =
+    [0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0];
+
+/// Host-wide upload-lag wait, segment framing, and commit-seal copy vs. new counters/histograms
+/// owned per [`Host`] (board 17254).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UploadHostStats {
+    /// Cumulative nanoseconds commits spent waiting at the upload lag bound (`Awaited::Lag`).
+    pub lag_wait_ns: u64,
+    /// Per-bucket non-cumulative counts matching [`SEGMENT_FRAMING_DURATION_BOUNDS_SECS`].
+    pub framing_duration_buckets: [u64; SEGMENT_FRAMING_DURATION_BOUNDS_SECS.len()],
+    /// Total segment framings across all buckets (including `> 10 s`, matching `+Inf`).
+    pub framing_duration_count: u64,
+    /// Cumulative nanoseconds spent framing segments.
+    pub framing_duration_ns: u64,
+    /// Segments framed in place (no data copy).
+    pub framings_in_place: u64,
+    /// Segments framed in a copy (compressed/rewritten).
+    pub framings_copy: u64,
+    /// Logical segment bytes framed in place.
+    pub framing_bytes_in_place: u64,
+    /// Logical segment bytes framed in a copy.
+    pub framing_bytes_copy: u64,
+    /// Open extents sealed in place without copying during commits.
+    pub sealed_extents_new: u64,
+    /// Open extents copied while sealing during commits.
+    pub sealed_extents_copied: u64,
+    /// Bytes of open extents sealed in place without copying during commits.
+    pub sealed_bytes_new: u64,
+    /// Bytes of open extents copied while sealing during commits.
+    pub sealed_bytes_copied: u64,
+}
+
+pub(crate) struct UploadHostMetrics {
+    lag_wait_ns: AtomicU64,
+    framing_duration_buckets: [AtomicU64; SEGMENT_FRAMING_DURATION_BOUNDS_SECS.len() + 1],
+    framing_duration_ns: AtomicU64,
+    framings_in_place: AtomicU64,
+    framings_copy: AtomicU64,
+    framing_bytes_in_place: AtomicU64,
+    framing_bytes_copy: AtomicU64,
+    sealed_extents_new: AtomicU64,
+    sealed_extents_copied: AtomicU64,
+    sealed_bytes_new: AtomicU64,
+    sealed_bytes_copied: AtomicU64,
+}
+
+impl Default for UploadHostMetrics {
+    fn default() -> Self {
+        Self {
+            lag_wait_ns: AtomicU64::new(0),
+            framing_duration_buckets: [const { AtomicU64::new(0) };
+                SEGMENT_FRAMING_DURATION_BOUNDS_SECS.len() + 1],
+            framing_duration_ns: AtomicU64::new(0),
+            framings_in_place: AtomicU64::new(0),
+            framings_copy: AtomicU64::new(0),
+            framing_bytes_in_place: AtomicU64::new(0),
+            framing_bytes_copy: AtomicU64::new(0),
+            sealed_extents_new: AtomicU64::new(0),
+            sealed_extents_copied: AtomicU64::new(0),
+            sealed_bytes_new: AtomicU64::new(0),
+            sealed_bytes_copied: AtomicU64::new(0),
+        }
+    }
+}
+
+impl UploadHostMetrics {
+    pub(crate) fn record_lag_wait(&self, took: Duration) {
+        self.lag_wait_ns.fetch_add(took.as_nanos() as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_segment_framing(&self, took: Duration, in_place: bool, len: u64) {
+        let secs = took.as_secs_f64();
+        let idx = SEGMENT_FRAMING_DURATION_BOUNDS_SECS
+            .iter()
+            .position(|bound| secs <= *bound)
+            .unwrap_or(SEGMENT_FRAMING_DURATION_BOUNDS_SECS.len());
+        self.framing_duration_buckets[idx].fetch_add(1, Ordering::Relaxed);
+        self.framing_duration_ns.fetch_add(took.as_nanos() as u64, Ordering::Relaxed);
+        if in_place {
+            self.framings_in_place.fetch_add(1, Ordering::Relaxed);
+            self.framing_bytes_in_place.fetch_add(len, Ordering::Relaxed);
+        } else {
+            self.framings_copy.fetch_add(1, Ordering::Relaxed);
+            self.framing_bytes_copy.fetch_add(len, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn record_commit_sealed(
+        &self,
+        new_extents: u64,
+        new_bytes: u64,
+        copied_extents: u64,
+        copied_bytes: u64,
+    ) {
+        if new_extents > 0 {
+            self.sealed_extents_new.fetch_add(new_extents, Ordering::Relaxed);
+        }
+        if new_bytes > 0 {
+            self.sealed_bytes_new.fetch_add(new_bytes, Ordering::Relaxed);
+        }
+        if copied_extents > 0 {
+            self.sealed_extents_copied.fetch_add(copied_extents, Ordering::Relaxed);
+        }
+        if copied_bytes > 0 {
+            self.sealed_bytes_copied.fetch_add(copied_bytes, Ordering::Relaxed);
+        }
+    }
+
+    fn snapshot(&self) -> UploadHostStats {
+        let mut framing_duration_buckets = [0u64; SEGMENT_FRAMING_DURATION_BOUNDS_SECS.len()];
+        let mut framing_duration_count = 0u64;
+        for (i, slot) in self.framing_duration_buckets.iter().enumerate() {
+            let v = slot.load(Ordering::Relaxed);
+            if i < framing_duration_buckets.len() {
+                framing_duration_buckets[i] = v;
+            }
+            framing_duration_count = framing_duration_count.saturating_add(v);
+        }
+        UploadHostStats {
+            lag_wait_ns: self.lag_wait_ns.load(Ordering::Relaxed),
+            framing_duration_buckets,
+            framing_duration_count,
+            framing_duration_ns: self.framing_duration_ns.load(Ordering::Relaxed),
+            framings_in_place: self.framings_in_place.load(Ordering::Relaxed),
+            framings_copy: self.framings_copy.load(Ordering::Relaxed),
+            framing_bytes_in_place: self.framing_bytes_in_place.load(Ordering::Relaxed),
+            framing_bytes_copy: self.framing_bytes_copy.load(Ordering::Relaxed),
+            sealed_extents_new: self.sealed_extents_new.load(Ordering::Relaxed),
+            sealed_extents_copied: self.sealed_extents_copied.load(Ordering::Relaxed),
+            sealed_bytes_new: self.sealed_bytes_new.load(Ordering::Relaxed),
+            sealed_bytes_copied: self.sealed_bytes_copied.load(Ordering::Relaxed),
+        }
+    }
+}
 
 /// Most concurrent `LocalCell::flush` disk syncs per host: bounds blocking threads spawned on the
 /// bucket and daemon runtimes when hundreds of cells' uploaders or background flushers flush at
@@ -61,7 +200,6 @@ pub struct Host {
     pub(crate) bucket_runtime: crate::upload::BucketRuntime,
     pub(crate) bucket_threads: std::sync::atomic::AtomicUsize,
     pub(crate) durability_lags: Mutex<crate::durability::Lags>,
-    pub(crate) hot_budget: Arc<crate::hot_budget::HotBudget>,
     pub(crate) left_unmade: Mutex<HashMap<PathBuf, Arc<LeftUnmadeEntry>>>,
     unpacked: Arc<crate::framed::Unpacked>,
     pub(crate) deferred: Mutex<HashMap<PathBuf, Arc<crate::deferral::Deferral>>>,
@@ -69,6 +207,15 @@ pub struct Host {
     /// cladefs: what its cells' openings left, their takings and their cells unborn, which their
     /// next openings here go on from (board 16305).
     pub(crate) takings: crate::takings::Takings,
+    /// Set to `true` when `cladefsd` begins a `DrainMode::Wal` shutdown (board 17273): closing
+    /// uploaders stop immediately without waiting for object storage or detaching `Record::wal`.
+    pub(crate) wal_drain: tokio::sync::watch::Sender<bool>,
+    /// Records any final local durability barrier failure (`flush`/`close` `ENOSPC`/`EIO`) during
+    /// `DrainMode::Wal` shutdown so the daemon never reports a clean drain after losing dirty
+    /// writes (High #12).
+    wal_drain_failure: Mutex<Option<String>>,
+    /// Host-wide upload lag-wait, segment framing, and commit-seal copy vs. new metrics (board 17254).
+    pub(crate) upload_metrics: UploadHostMetrics,
 }
 
 impl Host {
@@ -89,12 +236,14 @@ impl Host {
             bucket_runtime: crate::upload::BucketRuntime::new(),
             bucket_threads: std::sync::atomic::AtomicUsize::new(0),
             durability_lags: Mutex::new(crate::durability::Lags::new()),
-            hot_budget: crate::hot_budget::HotBudget::new(),
             left_unmade: Mutex::new(HashMap::new()),
             unpacked,
             deferred: Mutex::new(HashMap::new()),
             flush_turns: tokio::sync::Semaphore::new(FLUSH_TURNS),
             takings: crate::takings::Takings::default(),
+            wal_drain: tokio::sync::watch::channel(false).0,
+            wal_drain_failure: Mutex::new(None),
+            upload_metrics: UploadHostMetrics::default(),
         })
     }
 
@@ -135,10 +284,51 @@ impl Host {
     }
 
     /// cladefs: returns once no cell made here has its head's making under way, as a daemon
-    /// draining waits for (board 16305): a cell told made at the Ordered level is lost only with
-    /// its host.
+    /// draining waits for (board 16305), so that its cells are born, and their commits uploaded,
+    /// before it exits. One waiting on another host's take stops as the host's buckets do, its
+    /// making kept in its cell's directory for the next boot to resume (board 18522).
     pub async fn makings_settled(&self) {
         self.takings.settled().await;
+    }
+
+    /// Number of unborn cells whose background head-making is currently in flight (board 17273).
+    pub fn pending_makings(&self) -> usize {
+        self.takings.pending()
+    }
+
+    /// Signals whether this host is executing a `DrainMode::Wal` shutdown (board 17273), waking
+    /// active uploaders so closing cells exit cleanly without waiting for object storage.
+    ///
+    /// Preserves any previously recorded `wal_drain_failure` across repeated drain attempts so a
+    /// failed final durability flush is never forgotten on retry (M-lossy durability failure).
+    pub fn set_wal_drain(&self, draining: bool) {
+        self.wal_drain.send_replace(draining);
+    }
+
+    /// Records a final local durability failure (`ENOSPC`/`EIO`) encountered during `DrainMode::Wal`
+    /// shutdown so `drain_daemon` reports an error rather than false success (High #12).
+    pub fn record_wal_drain_failure(&self, detail: String) {
+        let mut slot =
+            self.wal_drain_failure.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.is_none() {
+            *slot = Some(detail);
+        }
+    }
+
+    /// Returns the first local durability failure recorded during `DrainMode::Wal` shutdown, if
+    /// any.
+    pub fn wal_drain_failure(&self) -> Option<String> {
+        self.wal_drain_failure.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    /// Whether this host is currently in a `DrainMode::Wal` shutdown (board 17273).
+    pub fn wal_draining(&self) -> bool {
+        *self.wal_drain.borrow()
+    }
+
+    /// Subscribes to `DrainMode::Wal` shutdown transitions on this host (board 17273).
+    pub(crate) fn wal_drain_rx(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.wal_drain.subscribe()
     }
 
     /// The underlying `bucket_cell::Host`.
@@ -146,10 +336,30 @@ impl Host {
         &self.bucket
     }
 
+    /// Snapshot of host-wide upload lag-wait, segment framing, and commit-seal copy vs. new
+    /// metrics (board 17254).
+    pub fn upload_metrics(&self) -> UploadHostStats {
+        self.upload_metrics.snapshot()
+    }
+
     /// Configures the worker thread count for this host's `cladefs bucket` runtime (from TOML
     /// `[bucket].threads`, clamped to `1..=64`). Must be called before the bucket runtime starts.
     pub fn set_bucket_threads(&self, threads: usize) {
         self.bucket_threads.store(threads.clamp(1, 64), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Bounds this host's page cache as `options` say (a daemon given its memory, board 17698):
+    /// made with them if it isn't yet, bounded anew if it is, as a host a daemon boots on again
+    /// has it ([`crate::pages::PageCache::bound`]).
+    pub fn configure_pages(&self, options: crate::pages::Options) {
+        let mut made = false;
+        let pages = self.pages.get_or_init(|| {
+            made = true;
+            crate::pages::PageCache::new(options)
+        });
+        if !made {
+            pages.bound(options);
+        }
     }
 
     /// This host's shared cell page cache, created on first use.
@@ -170,11 +380,6 @@ impl Host {
     /// How long this host's cells' commits waited to be made durable.
     pub fn durability_lags(&self) -> crate::durability::Lags {
         crate::durability::durability_lags_on(self)
-    }
-
-    /// Total bytes held in staged commit buffers on this host.
-    pub fn hot_bytes(&self) -> u64 {
-        crate::hot_budget::hot_bytes_on(self)
     }
 
     /// This host's bucket Tokio runtime.
@@ -208,12 +413,15 @@ impl GivenUpUnborn {
     }
 
     /// Consumes the handle and returns a future resolving once the background making finishes to
-    /// `(maker_token, planned_head)` for [`bucket_cell::lifecycle::delete_as_made`].
+    /// `(maker_token, planned_head)` for [`bucket_cell::lifecycle::delete_as_made`]. Tells the
+    /// making first that its cell is being deleted, its tombstone committed: a making waiting out
+    /// its parent's take mid-way gives up at once, which it may wait out for good (board 17464).
     pub fn into_making(
         self,
     ) -> futures::future::BoxFuture<'static, (u64, bucket_cell::layout::Head)> {
         use futures::FutureExt as _;
         let unborn = self.0;
+        unborn.deleting.send_replace(true);
         let making = unborn.making.clone();
         let ended = move |made: Result<bucket_cell::head::Held, crate::upload::Failure>| {
             let token = match made {
@@ -237,17 +445,6 @@ pub fn create_host_on(
     kind: Kind,
 ) -> Result<(), Error> {
     create_host_with_on(host, path, description, bucket, kind, |_| Ok(()))
-}
-
-/// [`create_host_on`] on the process's default host outside `madsim`.
-#[cfg(not(madsim))]
-pub fn create_host(
-    path: &Path,
-    description: Description,
-    bucket: &str,
-    kind: Kind,
-) -> Result<(), Error> {
-    create_host_on(Host::process(), path, description, bucket, kind)
 }
 
 /// cladefs: makes a new cell at `path` on `host` as [`create_host_on`] does, `extra` writing what
@@ -346,18 +543,6 @@ pub fn create_host_at_version_on(
     )
 }
 
-/// [`create_host_at_version_on`] on the process's default host outside `madsim`.
-#[cfg(not(madsim))]
-pub fn create_host_at_version(
-    path: &Path,
-    description: Description,
-    bucket: &str,
-    kind: Kind,
-    version: u64,
-) -> Result<(), Error> {
-    create_host_at_version_on(Host::process(), path, description, bucket, kind, version)
-}
-
 /// cladefs: the cell at `path` on `host` is whole, as its maker made it ([`LocalCell::made`],
 /// TASK-196): the file saying it is not goes, durably, its maker having let it go.
 pub fn made_host_on(host: &Arc<Host>, path: &Path) -> Result<(), Error> {
@@ -390,12 +575,6 @@ pub fn made_host_on(host: &Arc<Host>, path: &Path) -> Result<(), Error> {
         }
     }
     Ok(())
-}
-
-/// [`made_host_on`] on the process's default host outside `madsim`.
-#[cfg(not(madsim))]
-pub fn made_host(path: &Path) -> Result<(), Error> {
-    made_host_on(Host::process(), path)
 }
 
 /// Marker payload written into `UNMADE` for newly minted untaken bucket roots or forks
@@ -475,11 +654,6 @@ pub fn mark_unmade_owned_head_on(
     file.set_len(payload.len() as u64)?;
     file.sync_all()?;
     host_fs::sync_dir(path)
-}
-
-/// Convenience helper marking `path`'s `UNMADE` file as [`bucket_cell::lifecycle::UnmadeHead::Untaken`].
-pub fn mark_unmade_owned_on(path: &Path) -> std::io::Result<()> {
-    mark_unmade_owned_head_on(path, bucket_cell::lifecycle::UnmadeHead::Untaken)
 }
 
 /// Inspects `path`'s `UNMADE` marker file safely (`O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, regular
@@ -752,12 +926,6 @@ pub fn left_unmade_on(host: &Host, path: &Path) {
     left_unmade_with_ownership_on(host, path, None);
 }
 
-/// [`left_unmade_on`] on the process's default host outside `madsim`.
-#[cfg(not(madsim))]
-pub fn left_unmade(path: &Path) {
-    left_unmade_on(Host::process(), path);
-}
-
 /// cladefs: whether `path` is a directory a cell's making left unmade on `host` (TASK-79.84,
 /// TASK-196, board 10506). A `stat` that fails says neither: its error, which a caller removing
 /// what is unmade must not take for "unmade", a whole cell's description unread (board 14795).
@@ -801,12 +969,6 @@ pub fn unmade_marked_host_on(host: &Host, path: &Path) -> std::io::Result<bool> 
         return Ok(true);
     }
     left_unmade
-}
-
-/// [`unmade_host_on`] on the process's default host outside `madsim`.
-#[cfg(not(madsim))]
-pub fn unmade_host(path: &Path) -> std::io::Result<bool> {
-    unmade_host_on(Host::process(), path)
 }
 
 /// cladefs: places the cell at `path` on `host` (TASK-39.7, TASK-681): a cell made here whose
@@ -1296,14 +1458,8 @@ pub fn promote_host_dir_on(
         .with_context(|| format!("converting promoted cell directory {}", path.display()))
 }
 
-/// [`place_host_on`] on the process's default host outside `madsim`.
-#[cfg(not(madsim))]
-pub fn place_host(path: &Path, token: u64, force: bool) -> Result<(), Error> {
-    place_host_on(Host::process(), path, token, force)
-}
-
 /// cladefs: places the cell in `dir` at the placement whose fencing token is `token`, its takings
-/// forced if `force`, as [`place_host`] places a host's cell: its description rewritten, durably.
+/// forced if `force`, as [`place_host_on`] places a host's cell: its description rewritten, durably.
 pub fn place<D: Dir>(dir: &D, token: u64, force: bool) -> Result<(), Error> {
     place_meta(dir, token, force).map(|_| ())
 }
@@ -1345,7 +1501,7 @@ pub fn place_open_cell(
 }
 
 /// cladefs: the fencing token of the placement of the cell at `path`, if it was placed
-/// ([`place_host`]).
+/// ([`place_host_on`]).
 pub fn host_token(path: &Path) -> Result<Option<u64>, Error> {
     Ok(cell_file(path)?.token)
 }
@@ -1583,15 +1739,6 @@ async fn delete_host_inner(
     #[cfg(all(unix, not(madsim)))]
     drop(fd);
     Ok(true)
-}
-
-/// [`delete_host_on`] on the process's default host outside `madsim`.
-#[cfg(not(madsim))]
-pub async fn delete_host(
-    path: &Path,
-    before: impl AsyncFnOnce(CellId) -> Result<(), Error>,
-) -> Result<(), Error> {
-    delete_host_on(Host::process(), path, before).await
 }
 
 /// The name a cell's description goes by as its directory goes ([`remove_cell_dir_on`]): its
@@ -2084,13 +2231,7 @@ pub fn remove_empty_cell_dir_on(
     locked.remove_if_empty(host)
 }
 
-/// [`remove_cell_dir_on`] on the process's default host outside `madsim`.
-#[cfg(not(madsim))]
-pub fn remove_cell_dir(cell_dir: &Path) -> Result<(), Error> {
-    remove_cell_dir_on(Host::process(), cell_dir)
-}
-
-/// cladefs: whether the directory at `path` is a cell's going ([`remove_cell_dir`]): its
+/// cladefs: whether the directory at `path` is a cell's going ([`remove_cell_dir_on`]): its
 /// description renamed, the rest going, a removal stopped part way among them, which removing it
 /// again finishes (board 5730).
 pub fn deleting_host(path: &Path) -> std::io::Result<bool> {
@@ -3290,7 +3431,6 @@ fn read_bounded_description_at(
     name: &std::ffi::CStr,
     display_dir: &Path,
 ) -> Result<Option<String>, Error> {
-    use std::io::Read as _;
     use std::os::fd::FromRawFd as _;
 
     // SAFETY: `dir_fd` is a valid open directory fd and `name` is NUL-terminated.
@@ -3314,31 +3454,13 @@ fn read_bounded_description_at(
     // SAFETY: `raw` is a freshly opened valid file descriptor.
     let file = unsafe { std::fs::File::from_raw_fd(raw) };
     let meta = file.metadata()?;
-    if !meta.is_file() {
-        anyhow::bail!("{}/{} is not a regular file", display_dir.display(), DELETED);
-    }
-    if meta.len() > crate::MAX_DESCRIPTION_BYTES {
-        anyhow::bail!(
-            "{}/{} exceeds {} byte description limit ({} bytes)",
-            display_dir.display(),
-            DELETED,
-            crate::MAX_DESCRIPTION_BYTES,
-            meta.len()
-        );
-    }
-    let mut bytes = Vec::with_capacity(meta.len() as usize);
-    file.take(crate::MAX_DESCRIPTION_BYTES.saturating_add(1)).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > crate::MAX_DESCRIPTION_BYTES {
-        anyhow::bail!(
-            "{}/{} grew past {} byte description limit",
-            display_dir.display(),
-            DELETED,
-            crate::MAX_DESCRIPTION_BYTES
-        );
-    }
-    let text = String::from_utf8(bytes)
-        .with_context(|| format!("decoding {}/{} as UTF-8", display_dir.display(), DELETED))?;
-    Ok(Some(text))
+    read_description(
+        file,
+        meta.is_file(),
+        meta.len(),
+        format_args!("{}/{}", display_dir.display(), DELETED),
+    )
+    .map(Some)
 }
 
 #[cfg(all(unix, not(madsim)))]
@@ -3537,7 +3659,7 @@ fn entry_exists(path: &Path) -> std::io::Result<bool> {
     }
 }
 
-/// Removes the directory of the cell at `cell_dir`, as [`remove_cell_dir`] says.
+/// Removes the directory of the cell at `cell_dir`, as [`remove_cell_dir_on`] says.
 fn remove_cell(cell_dir: &Path) -> Result<(), Error> {
     let name = DELETED;
     let deleted = cell_dir.join(name);
@@ -3694,7 +3816,7 @@ fn parent(path: &Path) -> &Path {
 }
 
 /// The changes a deletion makes to the host's file system as it removes a cell directory
-/// ([`remove_cell_dir`]): std's, each a step, which a test records, and stops after a number of, as
+/// ([`remove_cell_dir_on`]): std's, each a step, which a test records, and stops after a number of, as
 /// a crash would stop them (TASK-79.77).
 mod removals {
     use std::io;
@@ -3794,12 +3916,6 @@ pub fn host_local_checkpoint_on(
     crate::LocalCheckpoint::read(&HostDir::new_on(host, path)?).map(Some)
 }
 
-/// [`host_local_checkpoint_on`] on the process's default host outside `madsim`.
-#[cfg(not(madsim))]
-pub fn host_local_checkpoint(path: &Path) -> Result<Option<crate::LocalCheckpoint>, Error> {
-    host_local_checkpoint_on(Host::process(), path)
-}
-
 /// cladefs: makes a new ephemeral cell at `path` on `host` (doc-25, TASK-698.3).
 pub fn create_host_ephemeral_on(
     host: &Arc<Host>,
@@ -3822,61 +3938,43 @@ pub fn create_host_ephemeral_on(
     )
 }
 
-/// [`create_host_ephemeral_on`] on the process's default host outside `madsim`.
-#[cfg(not(madsim))]
-pub fn create_host_ephemeral(
-    path: &Path,
-    description: Description,
-    bucket: &str,
-    kind: Kind,
-    checkpoint: &crate::LocalCheckpoint,
-    encrypting: (&extent_frame::Secret, extent_frame::KeyId),
-    extra: impl FnOnce(&mut crate::Making<'_, HostDir>) -> Result<(), Error>,
-) -> Result<(), Error> {
-    create_host_ephemeral_on(
-        Host::process(),
-        path,
-        description,
-        bucket,
-        kind,
-        checkpoint,
-        encrypting,
-        extra,
-    )
-}
-
 /// Reads a cell description (`store` or `store.deleted`) without following symlinks, refusing
 /// non-regular files and files exceeding [`crate::MAX_DESCRIPTION_BYTES`] before allocating or
 /// parsing (review 333 #1980).
 fn read_bounded_description(path: &Path) -> Result<String, Error> {
     use host_fs::OpenOptionsExt as _;
-    use std::io::Read as _;
     let file = host_fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
     let meta = file.metadata()?;
-    if !meta.is_file() {
-        anyhow::bail!("{} is not a regular file", path.display());
+    read_description(file, meta.is_file(), meta.len(), path.display())
+}
+
+fn read_description(
+    file: impl std::io::Read,
+    regular: bool,
+    len: u64,
+    path: impl std::fmt::Display,
+) -> Result<String, Error> {
+    use std::io::Read as _;
+    if !regular {
+        anyhow::bail!("{} is not a regular file", path);
     }
-    if meta.len() > crate::MAX_DESCRIPTION_BYTES {
+    if len > crate::MAX_DESCRIPTION_BYTES {
         anyhow::bail!(
             "{} exceeds {} byte description limit ({} bytes)",
-            path.display(),
+            path,
             crate::MAX_DESCRIPTION_BYTES,
-            meta.len()
+            len
         );
     }
-    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    let mut bytes = Vec::with_capacity(len as usize);
     file.take(crate::MAX_DESCRIPTION_BYTES.saturating_add(1)).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > crate::MAX_DESCRIPTION_BYTES {
-        anyhow::bail!(
-            "{} grew past {} byte description limit",
-            path.display(),
-            crate::MAX_DESCRIPTION_BYTES
-        );
+        anyhow::bail!("{} grew past {} byte description limit", path, crate::MAX_DESCRIPTION_BYTES);
     }
-    String::from_utf8(bytes).with_context(|| format!("decoding {} as UTF-8", path.display()))
+    String::from_utf8(bytes).with_context(|| format!("decoding {} as UTF-8", path))
 }
 
 /// The description of the cell whose directory is `cell_dir`.

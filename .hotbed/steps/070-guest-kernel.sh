@@ -7,7 +7,10 @@
 # base is thrown away with it.
 if [ "$(uname -m)" = x86_64 ]; then
   log=target/guest-kernel-step.log
-  CLADEFS_GUEST_KERNEL_JOBS=4 CLADEFS_GUEST_KERNEL_LOG=$log scripts/guest-kernel.sh || {
+  source .hotbed/build-resources.sh
+  jobs=$(build_jobs 0)
+  echo "guest-kernel: mem_bytes=$mem_bytes nproc=$ncpu jobs=$jobs"
+  CLADEFS_GUEST_KERNEL_JOBS=$jobs CLADEFS_GUEST_KERNEL_LOG=$log scripts/guest-kernel.sh || {
     status=$?
     echo "scripts/guest-kernel.sh failed ($status); its build's log, $log:" >&2
     cat "$log" >&2

@@ -350,4 +350,68 @@ mod tests {
         let expected = format!("CLADEFS_MASTER_KEY_FILE {missing}: ");
         assert!(refused.starts_with(&expected), "{refused}");
     }
+
+    mod proptests {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn hex_of(bytes: &[u8; KEY_LEN], upper: bool) -> String {
+            bytes
+                .iter()
+                .map(|b| if upper { format!("{b:02X}") } else { format!("{b:02x}") })
+                .collect()
+        }
+
+        proptest! {
+            /// `MasterKeys::parse` and `of_file` roundtrip arbitrary distinct keys across case
+            /// and separator variations, produce canonical `MasterKeyId`s, and reject duplicates.
+            #[test]
+            fn master_keys_parse_and_file_roundtrip(
+                raw_keys in proptest::collection::vec(any::<[u8; KEY_LEN]>(), 1..=4),
+                upper_flags in proptest::collection::vec(any::<bool>(), 4),
+                seps in proptest::collection::vec(prop_oneof![
+                    Just(","),
+                    Just(" "),
+                    Just("\n"),
+                    Just(",\n\t "),
+                ], 4),
+            ) {
+                // Deduplicate while preserving order so we have 1..=4 distinct keys.
+                let mut unique = Vec::new();
+                for k in raw_keys {
+                    if !unique.contains(&k) {
+                        unique.push(k);
+                    }
+                }
+                let mut text = String::new();
+                for (i, k) in unique.iter().enumerate() {
+                    if i > 0 {
+                        text.push_str(seps[i % seps.len()]);
+                    }
+                    text.push_str(&hex_of(k, upper_flags[i % upper_flags.len()]));
+                }
+
+                let parsed = MasterKeys::parse(&text, "prop").unwrap();
+                let from_text_file = MasterKeys::of_file(text.as_bytes(), "prop").unwrap();
+                prop_assert_eq!(parsed.ids(), from_text_file.ids());
+                prop_assert_eq!(parsed.ids().len(), unique.len());
+                prop_assert_eq!(parsed.newest().key().expose(), &unique[0]);
+
+                for (k, id) in unique.iter().zip(parsed.ids()) {
+                    prop_assert!(MasterKeyId::is_valid(&id.to_string()));
+                    let found = parsed.get(id).unwrap();
+                    prop_assert_eq!(found.key().expose(), k);
+                }
+
+                // Raw 32-byte file roundtrips cleanly for any single key.
+                let from_raw = MasterKeys::of_file(&unique[0], "raw").unwrap();
+                prop_assert_eq!(from_raw.newest().key().expose(), &unique[0]);
+                prop_assert_eq!(from_raw.newest().id(), parsed.newest().id());
+
+                // Appending a duplicate key is always rejected.
+                let dup_text = format!("{text},{}", hex_of(&unique[0], false));
+                prop_assert!(MasterKeys::parse(&dup_text, "dup").is_err());
+            }
+        }
+    }
 }

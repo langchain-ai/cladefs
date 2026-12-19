@@ -37,6 +37,10 @@ impl CacheType {
 /// Errors in a device's configuration.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ConfigError {
+    #[error(
+        "A disk version requires TENANT/CELL@VERSION with a nonzero cell and decimal version, and a backend pmem window"
+    )]
+    InvalidDiskVersion,
     #[error("The tag {0:?} is empty or longer than 36 bytes")]
     InvalidTag(String),
     #[error("The DAX window's size, {0:#x} bytes, is not a nonzero multiple of 2 MiB")]
@@ -71,7 +75,9 @@ pub struct Config {
     pub id: String,
     /// The filesystem's name, which the guest mounts it by.
     pub tag: String,
-    /// The cell directory, created if it doesn't exist.
+    /// A live cell, or for a Firecracker disk, TENANT/CELL@VERSION. VERSION is
+    /// the nonzero decimal uploaded version ID. Such disks are immutable and
+    /// require a backend pmem device with the same id. Capacity is ignored.
     pub path_on_host: String,
     /// The most bytes a cell created holds.
     pub capacity: u64,
@@ -120,9 +126,33 @@ fn is_writeback(cache: &CacheType) -> bool {
 }
 
 impl Config {
+    /// A named disk version never creates a cell or follows its writer.
+    pub fn disk_version(&self) -> Result<Option<(&str, u64)>, ConfigError> {
+        // Absolute host paths are ordinary directories, including any '@' in their names.
+        if std::path::Path::new(&self.path_on_host).is_absolute() {
+            return Ok(None);
+        }
+        let Some((cell, raw)) = self.path_on_host.rsplit_once('@') else {
+            return Ok(None);
+        };
+        if !self.disk
+            || self.dax_window_size.is_some()
+            || !cell.parse::<cladefs::CellId>().is_ok_and(|id| id.id != 0)
+            || !raw.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(ConfigError::InvalidDiskVersion);
+        }
+        let version = raw.parse::<u64>().map_err(|_| ConfigError::InvalidDiskVersion)?;
+        if version == 0 {
+            return Err(ConfigError::InvalidDiskVersion);
+        }
+        Ok(Some((cell, version)))
+    }
+
     /// `Ok` if the configuration describes a device: a tag of 1 to 36 bytes; a window, if any, a
     /// nonzero multiple of 2 MiB; and some of its pages private at most, if said.
     pub fn validate(&self) -> Result<(), ConfigError> {
+        self.disk_version()?;
         if self.tag.is_empty() || self.tag.len() > MAX_TAG_LEN {
             return Err(ConfigError::InvalidTag(self.tag.clone()));
         }
@@ -165,6 +195,9 @@ impl Config {
             | (1 << VIRTIO_EXTENT_F_FREEZE)
             | (1 << VIRTIO_EXTENT_F_FREE_MANY)
             | (1 << VIRTIO_EXTENT_F_STATS);
+        if matches!(self.disk_version(), Ok(Some(_))) {
+            features |= 1 << crate::protocol::VIRTIO_EXTENT_F_READ_ONLY;
+        }
         if self.dax_window_size.is_some() {
             features |= 1 << VIRTIO_EXTENT_F_DAX;
             if self.disk {

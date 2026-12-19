@@ -15,7 +15,7 @@
 //! inode) it is named by `(pid, starttime)` from procfs verified against the live pidfd, and
 //! backed by the registered pidfd in [`Windows`] so PID reuse can never match another process.
 
-use super::handler::Bell;
+use super::handler::{Bell, ImageSource};
 use cladefs_core::Errno;
 use cladefs_core::open_cell::OpenCell;
 use std::collections::HashMap;
@@ -28,9 +28,39 @@ pub(super) struct Request {
     /// The extent device's ID, which its window's pmem device has too.
     pub device: String,
     /// The cell the device serves, whose extents the change names.
-    pub cell: Arc<OpenCell>,
+    pub cell: ImageSource,
     pub change: Change,
     pub answer: tokio::sync::oneshot::Sender<Result<u64, Errno>>,
+}
+
+/// One host-page mismatch found by [`Window::verify_disk_dax`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DaxMismatchSample {
+    /// Exact byte offset on the block device of the first differing byte on this page.
+    pub disk_offset: u64,
+    /// Host-page-aligned byte offset on the block device containing `disk_offset`.
+    pub page_offset: u64,
+    /// Total number of differing bytes inside this host page.
+    pub differing_bytes: u32,
+    /// Up to 16 live bytes from guest DAX RAM starting at `disk_offset` (clamped to page end).
+    pub live_sample: Vec<u8>,
+    /// Up to 16 committed bytes from `BlockDevice` at the same offset.
+    pub committed_sample: Vec<u8>,
+}
+
+/// Differential verification report returned by [`Window::verify_disk_dax`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DaxVerifyReport {
+    /// Logical size of the attached disk in bytes.
+    pub disk_size: u64,
+    /// Number of host pages found private in the VM's DAX window and compared.
+    pub scanned_private_pages: u64,
+    /// Number of host pages where live guest DAX RAM differed from committed `BlockDevice` state.
+    pub mismatched_pages: u64,
+    /// Total number of differing bytes across all mismatched pages.
+    pub mismatched_bytes: u64,
+    /// Bounded sample (up to 16) of mismatched pages with exact disk offsets and byte diffs.
+    pub samples: Vec<DaxMismatchSample>,
 }
 
 /// What a request changes.
@@ -53,6 +83,12 @@ pub(super) enum Change {
     /// Detaches its disk, remapping the window to `Entry::None` and dropping its `OpenCell` and
     /// `BlockDevice` handles so the cell can be closed or handed over ([`Window::detach_disk`]).
     DetachDisk,
+    /// Verifies every live private page in the attached `F_DISK` DAX window against the committed
+    /// `BlockDevice` state ([`Window::verify_disk_dax`]).
+    VerifyDiskDax {
+        allow_mismatch: bool,
+        report: tokio::sync::oneshot::Sender<Result<DaxVerifyReport, Errno>>,
+    },
 }
 
 /// Maximum queued fire-and-forget prefault hints per VM ([`Window::prefault`], board 15132).
@@ -75,6 +111,7 @@ pub(super) type PrefaultQueue = Arc<Mutex<std::collections::VecDeque<PrefaultHin
 pub struct Window {
     /// Each window's length, by its extent device's ID: its pmem region's size.
     lens: Arc<HashMap<String, u64>>,
+    runtime: tokio::runtime::Handle,
     requests: mpsc::Sender<Request>,
     /// Bounded low-priority queue for fire-and-forget `prefault` hints (board 15132).
     prefaults: PrefaultQueue,
@@ -85,11 +122,12 @@ pub struct Window {
 impl Window {
     pub(super) fn new(
         lens: HashMap<String, u64>,
+        runtime: tokio::runtime::Handle,
         requests: mpsc::Sender<Request>,
         prefaults: PrefaultQueue,
         bell: Arc<Bell>,
     ) -> Self {
-        Self { lens: Arc::new(lens), requests, prefaults, bell }
+        Self { lens: Arc::new(lens), runtime, requests, prefaults, bell }
     }
 
     /// The length of extent device `device`'s window, in bytes, whole host pages: none if the VM
@@ -217,6 +255,20 @@ impl Window {
         self.ask(device, cell, Change::DetachDisk).await
     }
 
+    /// Compares every live private anonymous page in extent device `device`'s attached `F_DISK`
+    /// DAX window against the committed `BlockDevice` state of `cell` after draining queued async
+    /// commits. Read-only on both VM and cell state.
+    pub async fn verify_disk_dax(
+        &self,
+        device: &str,
+        cell: Arc<OpenCell>,
+        allow_mismatch: bool,
+    ) -> Result<DaxVerifyReport, Errno> {
+        let (report_tx, report_rx) = tokio::sync::oneshot::channel();
+        self.ask(device, cell, Change::VerifyDiskDax { allow_mismatch, report: report_tx }).await?;
+        report_rx.await.unwrap_or(Err(Errno::EIO))
+    }
+
     /// Asks its memory backend for `change` of extent device `device`'s window, and waits for its
     /// answer.
     async fn ask(&self, device: &str, cell: Arc<OpenCell>, change: Change) -> Result<(), Errno> {
@@ -231,6 +283,28 @@ impl Window {
         cell: Arc<OpenCell>,
         change: Change,
     ) -> Result<u64, Errno> {
+        self.request(device, ImageSource::live(cell, self.runtime.clone()), change).await
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn attach_version(
+        &self,
+        device: &str,
+        owner: Arc<crate::server::Tenant>,
+    ) -> Result<u64, Errno> {
+        self.request(device, ImageSource::version(owner)?, Change::Disk { read_only: true }).await
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn detach_version(
+        &self,
+        device: &str,
+        owner: Arc<crate::server::Tenant>,
+    ) -> Result<(), Errno> {
+        self.request(device, ImageSource::version(owner)?, Change::DetachDisk).await.map(drop)
+    }
+
+    async fn request(&self, device: &str, cell: ImageSource, change: Change) -> Result<u64, Errno> {
         let (answer, answered) = tokio::sync::oneshot::channel();
         let request = Request { device: device.to_owned(), cell, change, answer };
         self.requests.send(request).map_err(|_| Errno::EIO)?;
@@ -431,9 +505,8 @@ fn pidfd_live(pidfd: BorrowedFd<'_>) -> std::io::Result<bool> {
 }
 
 /// Parses the `Pid:` field of `/proc/self/fdinfo/<pidfd>`.
-#[cfg(target_os = "linux")]
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-fn parse_fdinfo_pid(fdinfo: &str) -> std::io::Result<libc::pid_t> {
+pub(super) fn parse_fdinfo_pid(fdinfo: &str) -> std::io::Result<libc::pid_t> {
     let raw = fdinfo
         .lines()
         .find_map(|line| line.strip_prefix("Pid:"))
@@ -449,9 +522,11 @@ fn parse_fdinfo_pid(fdinfo: &str) -> std::io::Result<libc::pid_t> {
 /// Linux emits field 2 (`comm`) as raw bytes inside `(...)`, which may contain non-UTF-8 bytes,
 /// spaces, newlines, or parentheses. Fields 1 and 3..52 are pure ASCII and never contain `')'`, so
 /// splitting on the last `b')'` skips `comm` without requiring it to be valid UTF-8.
-#[cfg(target_os = "linux")]
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-fn parse_proc_stat_starttime(stat: &[u8], expected_pid: libc::pid_t) -> std::io::Result<u64> {
+pub(super) fn parse_proc_stat_starttime(
+    stat: &[u8],
+    expected_pid: libc::pid_t,
+) -> std::io::Result<u64> {
     let close = stat
         .iter()
         .rposition(|&b| b == b')')
@@ -512,6 +587,7 @@ fn legacy_identity(pidfd: BorrowedFd<'_>) -> std::io::Result<ProcessIdentity> {
     if !pidfd_live(pidfd)? {
         return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
     }
+    // Reading procfs pidfd fdinfo runs outside the simulation.
     let fdinfo = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", pidfd.as_raw_fd()))?;
     let pid = parse_fdinfo_pid(&fdinfo)?;
     if pid <= 0 {
@@ -522,6 +598,7 @@ fn legacy_identity(pidfd: BorrowedFd<'_>) -> std::io::Result<ProcessIdentity> {
             "pidfd has non-positive Pid {pid} in fdinfo (outside this PID namespace)"
         )));
     }
+    // Reading procfs process stat runs outside the simulation.
     let stat = match std::fs::read(format!("/proc/{pid}/stat")) {
         Ok(stat) => stat,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -588,6 +665,7 @@ impl Windows {
         let (send, requests) = mpsc::channel();
         let window = Window::new(
             HashMap::from([(device.to_owned(), size)]),
+            crate::daemon::Daemon::process().runtime().handle().clone(),
             send,
             Default::default(),
             Arc::new(Bell::new().unwrap()),
@@ -595,12 +673,19 @@ impl Windows {
         let registered = self.register(identity, window).unwrap().unwrap();
         std::thread::spawn(move || {
             let attach = requests.recv().unwrap();
-            assert!(matches!(attach.change, Change::Disk { .. }));
+            let Change::Disk { read_only } = attach.change else {
+                panic!("expected disk attachment")
+            };
+            if matches!(&attach.cell, ImageSource::Version { .. }) {
+                assert!(read_only);
+            }
             attach.answer.send(Ok(size)).unwrap();
             while let Ok(req) = requests.recv() {
                 match req.change {
                     Change::Commit { .. } => req.answer.send(Ok(0)).unwrap(),
                     Change::DetachDisk => {
+                        assert_eq!(req.device, attach.device);
+                        assert!(attach.cell.same(&req.cell));
                         req.answer.send(Ok(0)).unwrap();
                         break;
                     }

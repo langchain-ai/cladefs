@@ -9,6 +9,7 @@
 
 #[cfg(not(madsim))]
 pub mod daemon;
+pub mod process;
 
 /// The directory of `cell` on the disk at `root`, which the daemon owning it keeps it in: a
 /// daemon owning disks opens cells by their IDs alone, not by paths (board 14305).
@@ -66,16 +67,7 @@ pub fn test_daemon_config(
     cfg.daemon.vm_socket = Some(vm_socket.to_path_buf());
     cfg.daemon.token = Some(token);
     cfg.bucket.url = Some(bucket_url.to_owned());
-    cfg.disks.push(cladefs::config::DiskEntryConfig {
-        id: Some("disk0".to_owned()),
-        path: disk_root.to_path_buf(),
-        cap: None,
-        headroom: None,
-        cache_cap: None,
-        dirty_budget: None,
-        placement: cladefs::config::PlacementSpec::ReadWrite,
-        wal_dir: None,
-    });
+    cfg.disks.push(process::disk0(disk_root.to_path_buf()));
     cfg
 }
 

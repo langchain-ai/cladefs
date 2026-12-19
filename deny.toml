@@ -20,7 +20,7 @@ unmaintained = "all"
 unsound = "all"
 yanked = "deny"
 ignore = [
-    # bincode 1.3.3 (fxfs, bucket_cell, local_cell): unmaintained, no vulnerability. It encodes
+    # bincode 1.3.3 (bucket_cell, local_cell): unmaintained, no vulnerability. It encodes
     # formats that are frozen (doc-28), whose bytes any replacement must keep.
     { id = "RUSTSEC-2025-0141", reason = "bincode 1: unmaintained, not vulnerable; it encodes frozen formats (doc-28)" },
     # quick-xml 0.26 through pprof's flamegraph (inferno 0.11), for /z/pprof: both are in reading

@@ -28,7 +28,7 @@ log.workspace = true
 rand.workspace = true
 # cladefs: the memory backend's protocol (`memory_backend`).
 serde.workspace = true
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 extent_device.workspace = true
 tokio.workspace = true
 zerocopy.workspace = true
@@ -38,6 +38,7 @@ cladefs_core = { workspace = true, features = ["testing", "tests-kms"] }
 cladefs_wire = { path = ".", features = ["failpoints", "testing", "tests-kms"] }
 proptest.workspace = true
 tempfile.workspace = true
+fuzz_engine.workspace = true
 
 [lints]
 workspace = true

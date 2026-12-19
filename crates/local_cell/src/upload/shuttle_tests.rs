@@ -143,6 +143,10 @@ impl bucket_cell::Bucket for Turns {
         self.direct.now()
     }
 
+    fn stopping(&self) -> impl Future<Output = ()> + Send {
+        self.direct.stopping()
+    }
+
     fn ratchet(&self) -> &formats::Ratchet {
         self.direct.ratchet()
     }

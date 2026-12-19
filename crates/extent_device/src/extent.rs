@@ -139,7 +139,6 @@ impl TryFrom<SerdeExtentRange> for ExtentRange {
 /// A range of bytes within an extent.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, TypeFingerprint)]
 #[serde(try_from = "SerdeExtentRange")]
-#[cfg_attr(fuzz, derive(arbitrary::Arbitrary))]
 pub struct ExtentRange {
     pub extent: ExtentId,
     pub range: Range<u64>,

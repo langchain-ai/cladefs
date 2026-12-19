@@ -573,7 +573,8 @@ impl<F> Packed<F> {
         let bytes = match self.stored().encoding {
             Encoding::Raw => {
                 // A raw part's stored bytes are as long as it is (`Frame::stored_in`).
-                self.part.open(stored.as_mut_slice()).map_err(unread)?;
+                let checked = self.stored().check_mut(stored.as_mut_slice())?;
+                self.part.open(checked).map_err(unread)?;
                 let part = stored.within(0, len as usize);
                 let held = part.held();
                 PartBytes::from_owned(Arc::new(part), held)
@@ -582,13 +583,79 @@ impl<F> Packed<F> {
                 let mut out = unpacked
                     .take_spare_buf(len as usize)
                     .unwrap_or_else(|| vec![0; len as usize].into_boxed_slice());
-                self.part.unpack_into(stored.as_mut_slice(), &mut out).map_err(unread)?;
+                let checked = self.stored().check_mut(stored.as_mut_slice())?;
+                self.part.unpack_into(checked, &mut out).map_err(unread)?;
                 UNPACKS.fetch_add(1, Ordering::Relaxed);
                 PartBytes::from_box(out)
             }
         };
         Ok(unpacked.put(self.key, bytes))
     }
+}
+
+/// Reads `len` plaintext bytes at logical offset `at` from a closed framed segment `file` for
+/// pre-upload extent coalescing (board 17309).
+///
+/// Always unpacks and verifies each 1 MiB part's authenticated MAC, keeping at most ONE decoded
+/// 1 MiB part in `last_part` at a time so sparse repacking stays strictly bounded in RAM (H5).
+pub(crate) fn read_closed_run<F: File>(
+    file: &Arc<F>,
+    parts: &Parts,
+    at: u64,
+    len: u64,
+    seg_idx: usize,
+    last_part: &mut Option<(usize, u64, Vec<u8>)>,
+) -> Result<Vec<u8>, Error> {
+    let end =
+        at.checked_add(len).ok_or_else(|| anyhow::anyhow!("extent run offset+len overflow"))?;
+    let frame = &parts.frame;
+    if end > frame.data_len {
+        anyhow::bail!("{len} bytes at {at} past framed segment's {}", frame.data_len);
+    }
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::with_capacity(usize::try_from(len).context("extent run length")?);
+    for part_idx in frame.parts_of(at..end) {
+        let opened = parts.part(part_idx)?;
+        let place = opened.place.clone();
+        let from = at.max(place.start);
+        let to = end.min(place.end);
+        let skip = usize::try_from(from - place.start).context("part skip")?;
+        let take = usize::try_from(to - from).context("part take")?;
+        let hit = last_part.as_ref().is_some_and(|&(cached_seg, cached_part, _)| {
+            cached_seg == seg_idx && cached_part == part_idx
+        });
+        if !hit {
+            // Drop any previous decoded part BEFORE allocating the next so peak working memory is
+            // strictly bounded to a single 1 MiB part across arbitrarily sparse source segments.
+            *last_part = None;
+            let stored_offset = opened.stored.offset;
+            let read_len = usize::try_from(
+                (stored_offset + opened.stored.len).next_multiple_of(ALIGN) - stored_offset,
+            )
+            .context("stored part aligned len")?;
+            let mut stored = read_aligned(&**file, stored_offset, read_len)?;
+            let part_len = usize::try_from(opened.len()).context("part len")?;
+            let decoded = match opened.stored.encoding {
+                Encoding::Raw => {
+                    let checked = opened.stored.check_mut(stored.as_mut_slice())?;
+                    opened.open(checked).map_err(unread)?;
+                    stored.as_slice()[..part_len].to_vec()
+                }
+                Encoding::Zstd => {
+                    let mut buf = vec![0u8; part_len];
+                    let checked = opened.stored.check_mut(stored.as_mut_slice())?;
+                    opened.unpack_into(checked, &mut buf).map_err(unread)?;
+                    buf
+                }
+            };
+            *last_part = Some((seg_idx, part_idx, decoded));
+        }
+        let plain = &last_part.as_ref().expect("part just populated").2;
+        out.extend_from_slice(&plain[skip..skip + take]);
+    }
+    Ok(out)
 }
 
 /// How many parts stored compressed this process unpacked.
@@ -624,27 +691,6 @@ impl Default for Unpacked {
 
 /// A part unpacked: its file's opening, and its number.
 type Key = (u64, u64);
-
-/// cladefs: the process's default host's parts unpacked lately outside `madsim` ([`Unpacked`]),
-/// sharing `bucket_cell::fetch`'s unified `PartMemory` off Shuttle (board 6026). Under Shuttle,
-/// an execution's: each run of a schedule starts with nothing unpacked, as its replay does, and
-/// runs at once evict none of each other's parts (TASK-675).
-#[cfg(not(madsim))]
-pub fn unpacked() -> &'static Unpacked {
-    #[cfg(not(feature = "shuttle"))]
-    {
-        crate::Host::process().unpacked()
-    }
-    #[cfg(feature = "shuttle")]
-    {
-        shuttle::lazy_static! {
-            static ref UNPACKED: Arc<Unpacked> = Arc::new(Unpacked {
-                parts: PartMemory::new(bucket_cell::fetch::RECENT),
-            });
-        }
-        &UNPACKED
-    }
-}
 
 /// cladefs: `Arc<Unpacked>` for a cell directory: its host's, or, for `MemDir` / Shuttle, an
 /// isolated or Shuttle-execution-scoped cache.

@@ -405,15 +405,26 @@ impl fmt::Display for EgressPolicy {
     }
 }
 
+/// The longest label of a name (RFC 1035, 2.3.4).
+pub(crate) const MAX_LABEL_LEN: usize = 63;
+
+/// The longest name, written with dots and without the root's: a name is at
+/// most 255 bytes in wire format (RFC 1035, 2.3.4), which holds the first
+/// label's length byte and the root label's zero byte besides.
+pub(crate) const MAX_NAME_LEN: usize = 253;
+
+/// Whether `b` may be in a label of a hostname: letters, digits, `-`, `_`.
+pub(crate) fn is_label_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
+}
+
 /// A name as rules hold it: lowercase, no trailing dot, made of DNS labels
-/// of letters, digits, `-` and `_`.
+/// of letters, digits, `-` and `_`. The DNS server's parser
+/// (`dns::parse_query`) holds a guest's names to the same bounds.
 pub(crate) fn normalize_name(name: &str) -> Result<String> {
     let name = name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase();
-    let label_ok = |l: &str| {
-        (1..=63).contains(&l.len())
-            && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    };
-    if name.is_empty() || name.len() > 253 || !name.split('.').all(label_ok) {
+    let label_ok = |l: &str| (1..=MAX_LABEL_LEN).contains(&l.len()) && l.bytes().all(is_label_byte);
+    if name.is_empty() || name.len() > MAX_NAME_LEN || !name.split('.').all(label_ok) {
         return Err(Error::InvalidConfig(format!("bad DNS name {name:?}")));
     }
     Ok(name)

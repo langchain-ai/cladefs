@@ -31,19 +31,24 @@ stronger ones more (ImpossibleBench, doc-17). So a commit that does any of these
 Moved lines aren't flagged: a line removed and added back, anywhere in the commit, is a move.
 
 scripts/hooks/commit-msg runs it on what is staged (`git config core.hooksPath scripts/hooks`);
-CI on what each push or pull request brings (TASK-444.9). Exits 1, saying each, if a commit
-weakens a check and its message doesn't say why; what a message does say why for, it lists.
+CI on what each push or pull request brings (TASK-444.9), and on what a pull request's squash
+lands, its whole change with its title and description for message, which is what main gets
+(board 19010). Exits 1, saying each, if a commit weakens a check and its message doesn't say why;
+what a message does say why for, it lists.
 
 Usage: scripts/test-weakening.py --staged [--message FILE]
+       scripts/test-weakening.py --squash BASE...HEAD --message FILE
        scripts/test-weakening.py RANGE
 """
 
-import argparse
 import re
-import subprocess
 import sys
 from collections import Counter
 from dataclasses import dataclass
+
+from pylib import commit_gate, repo
+from pylib.layout import KNOWN_LISTS, MUTANTS, SPEC_CONFIG, TEST_FILE
+from pylib.verification import MAP as VERIFICATION, registered
 
 TRAILER = re.compile(r"^Weakens-tests:\s*\S", re.MULTILINE)
 
@@ -91,12 +96,6 @@ LANGUAGES = {
         definition=re.compile(r"^func\s+(?P<name>\w+)")),
 }
 COUNT = re.compile(r"cases|seeds?\b|rounds|iterations|operations|\bops\b|PROPTEST_CASES|\s-s\s")
-TEST_FILE = re.compile(r"(^|/)tests?/|_tests?\.rs$|(^|/)tests\.rs$|(^|/)test_[^/]*\.py$")
-KNOWN_LISTS = {"scripts/pjdfstest-fuse-known", "guest/sim/known-failures",
-               "crates/fxfs-posix/known-panics", "crates/cladefs/tests/madsim-known",
-               "crates/cladefs/tests/budget-known"}
-MUTANTS = re.compile(r"^specs/[^/]+/mutations/|^guest/mutants/|^crates/[^/]+/(?:loom-)?mutants/")
-SPEC_CONFIG = re.compile(r"^specs/.*\.cfg$")
 CONFIG_SECTION = re.compile(r"^([A-Z_]+)\b")
 CHECKED = {"INVARIANT", "INVARIANTS", "PROPERTY", "PROPERTIES"}
 NUMBER = re.compile(r"\d+")
@@ -121,8 +120,7 @@ class Flag:
 
 
 def git(*args):
-    return subprocess.run(["git", "-c", "core.quotePath=false", *args], check=True,
-                          capture_output=True, text=True).stdout
+    return repo.git("-c", "core.quotePath=false", *args).stdout
 
 
 def parse(diff):
@@ -260,25 +258,7 @@ def ignoring_added_tests(added, removed, old_file):
     return found
 
 
-VERIFICATION = "scripts/subsystem-verification"
 SCANNER = re.compile(r"^scripts/(?:[^/]*(?:rules|lint|headers|scope)[^/]*|check-[^/]+|cocci-guest)\.(?:py|sh)$")
-
-
-def registered(text):
-    crate = None
-    case = ()
-    paths = set()
-    for line in (text or "").splitlines():
-        fields = line.split("#", 1)[0].split()
-        if not fields:
-            continue
-        if fields[0] == "crate":
-            crate, case = fields[1], ()
-        elif crate and line.startswith(" "):
-            paths.update((f"crates/{crate}/src/{name}", case) for name in fields)
-        else:
-            case = tuple(fields)
-    return paths
 
 
 def scope_losses(removed, added, old_file, new_file):
@@ -296,11 +276,34 @@ def scope_losses(removed, added, old_file, new_file):
                 and (line.path, line.text.strip()) not in replacements):
             yield line
     # A multiline tuple can lose a crate without changing its assignment or its loop.
-    # Include list literals in scripts that select inputs by name.
+    # Include list literals in scripts that select inputs by name; shrink-only exemption
+    # tuples (`OFF_HOST_FS_FILES`, `SYNC_HOST_FS_LEGACY_FILES`) weaken when entries are added.
+    exemption_tuples = ("OFF_HOST_FS_FILES", "SYNC_HOST_FS_LEGACY_FILES")
+
+    def enclosing_tuple(text, line_number):
+        if not text:
+            return None
+        lines = text.splitlines()
+        for idx in range(min(line_number - 1, len(lines) - 1), -1, -1):
+            stripped = lines[idx].strip()
+            if idx < line_number - 1 and stripped.startswith(")"):
+                return None
+            match = re.match(r"^([A-Z][A-Z0-9_]*)\s*=\s*\(", stripped)
+            if match:
+                return match.group(1)
+        return None
+
     for line in removed:
         if SCANNER.match(line.path) and re.match(r"""^\s*["'][\w./*-]+["']\s*,""", line.text):
+            if enclosing_tuple(old_file(line.path), line.number) in exemption_tuples:
+                continue
             if not any(a.path == line.path and a.text.strip() == line.text.strip() for a in added):
                 yield line
+    for line in added:
+        if SCANNER.match(line.path) and re.match(r"""^\s*["'][\w./*-]+["']\s*,""", line.text):
+            if enclosing_tuple(new_file(line.path), line.number) in exemption_tuples:
+                if not any(r.path == line.path and r.text.strip() == line.text.strip() for r in removed):
+                    yield line
     # Also catch edits to the selectors themselves, even if the inventory didn't change.
     # Arbitrary Python predicates cannot be compared exactly. Require a reason for a
     # potential narrowing, including swapping equally sized globs and adding exclusions.
@@ -310,6 +313,10 @@ def scope_losses(removed, added, old_file, new_file):
     ):
         kept = {(line.path, line.text.strip()) for line in after}
         for line in before:
+            if before is removed and SCANNER.match(line.path) \
+                    and re.match(r"""^\s*["'][\w./*-]+["']\s*,""", line.text) \
+                    and enclosing_tuple(old_file(line.path), line.number) in exemption_tuples:
+                continue
             if SCANNER.match(line.path) and not line.text.lstrip().startswith("#") and \
                     (line.path, line.text.strip()) not in kept and re.search(pattern, line.text, re.I):
                 yield line
@@ -397,54 +404,41 @@ def flags(diff, old_file=lambda path: None, new_file=lambda path: None):
     return sorted(found, key=lambda flag: (flag.line.path, flag.line.number, flag.rule))
 
 
-def commits(revisions):
-    """Each commit of the range, oldest first: its sha, diff and message. Merges bring what their
-    parents' commits did, which those are checked for."""
-    shas = git("rev-list", "--no-merges", "--reverse", revisions).split()
-    for sha in shas:
-        diff = git("show", "--format=", "-U0", "-M", "--no-color", "--no-ext-diff", sha)
-        yield sha[:12], diff, git("log", "-1", "--format=%B", sha), old_files(f"{sha}^"), old_files(sha)
-
-
 def old_files(revision):
     """A file's text at revision, or None where it has none."""
     def read(path):
-        done = subprocess.run(["git", "show", f"{revision}:{path}"], capture_output=True, text=True)
+        done = repo.git("show", f"{revision}:{path}", check=False)
         return done.stdout if done.returncode == 0 else None
     return read
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("range", nargs="?", help="the commits to check, as git rev-list takes")
-    parser.add_argument("--staged", action="store_true", help="check what is staged")
-    parser.add_argument("--message", help="the commit message's file, with --staged")
-    args = parser.parse_args()
-    if args.staged == bool(args.range):
-        parser.error("give a range or --staged")
-    if args.staged:
-        message = open(args.message).read() if args.message else ""
-        diff = git("diff", "--cached", "-U0", "-M", "--no-color", "--no-ext-diff")
-        checked = [("staged", diff, message, old_files("HEAD"), old_files(""))]
-    else:
-        checked = commits(args.range)
+def staged():
+    diff = git("diff", "--cached", "-U0", "-M", "--no-color", "--no-ext-diff")
+    return flags(diff, old_files("HEAD"), old_files(""))
 
-    status = 0
-    for name, diff, message, old_file, new_file in checked:
-        found = flags(diff, old_file, new_file)
-        if not found:
-            continue
-        said = TRAILER.search(message)
-        print(f"{name}: weakens checks, " +
-              ("as its message says why:" if said else "and its message doesn't say why:"))
-        for flag in found:
-            print(f"  {flag}")
-        if not said:
-            print("  Say why in a 'Weakens-tests:' line of the message: the task of the bug it "
-                  "steps around, or why it is no weaker (AGENTS.md: never write a test around a "
-                  "bug).")
-            status = 1
-    return status
+
+def commits(revisions):
+    # Merges bring what their parents' commits did, which those are checked for.
+    for sha, _ in commit_gate.commits(git, revisions, merges=False):
+        diff = git("show", "--format=", "-U0", "-M", "--no-color", "--no-ext-diff", sha)
+        message = commit_gate.message(git, sha)
+        yield sha[:12], flags(diff, old_files(f"{sha}^"), old_files(sha)), message
+
+
+def squashed(base, head):
+    fork = commit_gate.fork_point(git, base, head)
+    diff = git("diff", "-U0", "-M", "--no-color", "--no-ext-diff", fork, head)
+    return flags(diff, old_files(fork), old_files(head))
+
+
+def main():
+    return commit_gate.run(
+        __doc__, staged, commits, squashed, TRAILER,
+        issue="weakens checks", accepted="as its message says why:",
+        refused="and its message doesn't say why:",
+        advice=("  Say why in a 'Weakens-tests:' line of the message: the task of the bug it "
+                "steps around, or why it is no weaker (AGENTS.md: never write a test around a "
+                "bug)."))
 
 
 if __name__ == "__main__":

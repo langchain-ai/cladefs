@@ -324,7 +324,7 @@ impl DiskPool {
                 cache_cap: None,
                 dirty_budget: None,
                 placement: cladefs_core::config::PlacementSpec::ReadWrite,
-                wal_dir: None,
+                durable: false,
             })
             .collect();
         Self::open(host, &entries, &DiskDefaultsConfig::default(), false)
@@ -394,21 +394,6 @@ impl DiskPool {
         self.disks.iter().map(|d| d.cells_dir.clone()).collect()
     }
 
-    /// cladefs: the root of the managed disk the CAS keeps its packs on (board 15894): the one
-    /// whose ID is `id`, or the first.
-    pub(crate) fn cas_root(&self, id: Option<&str>) -> Result<PathBuf, String> {
-        let disk = match id {
-            Some(id) => self.disks.iter().find(|disk| disk.id == id),
-            None => self.disks.first(),
-        };
-        let disk = disk.ok_or_else(|| match id {
-            Some(id) => format!("cas.disk {id:?}: no managed disk of that ID is open"),
-            None => "no managed disk is open".to_owned(),
-        })?;
-        let root = disk.cells_dir.parent().ok_or("a managed disk with no root")?;
-        Ok(root.to_owned())
-    }
-
     /// All `<disk>/part-cache` directories (including offline disks during degraded boot).
     pub(crate) fn part_cache_dirs(&self) -> Vec<PathBuf> {
         self.part_cache_dirs.clone()
@@ -420,13 +405,20 @@ impl DiskPool {
     /// 3. Among candidates, picks the disk with the most `spare` bytes (ties broken by config order).
     /// Returns `ENOSPC` if no disk is eligible or every eligible disk has zero spare space.
     pub(crate) fn pick_disk(&self) -> Result<Arc<ManagedDisk>, Errno> {
+        self.pick_matching(|_| true)
+    }
+
+    pub(crate) fn pick_matching(
+        &self,
+        eligible: impl Fn(&ManagedDisk) -> bool,
+    ) -> Result<Arc<ManagedDisk>, Errno> {
         if bucket_cell::buggify_fault!("disks::pick_disk_enospc", 0.05) {
             return Err(Errno::ENOSPC);
         }
         let mut best_healthy: Option<(u64, &Arc<ManagedDisk>)> = None;
         let mut best_pressured: Option<(u64, &Arc<ManagedDisk>)> = None;
         for disk in &self.disks {
-            if !disk.accepts_new_cells() {
+            if !disk.accepts_new_cells() || !eligible(disk) {
                 continue;
             }
             let spare = disk.spare();
@@ -442,47 +434,6 @@ impl DiskPool {
             }
         }
         best_healthy.or(best_pressured).map(|(_, d)| Arc::clone(d)).ok_or(Errno::ENOSPC)
-    }
-
-    /// Picks `preferred_id` if it is online, `ReadWrite` ([`ManagedDisk::accepts_new_cells`]),
-    /// and has spare bytes; otherwise falls back to [`Self::pick_disk`].
-    pub(crate) fn pick_disk_preferring(
-        &self,
-        preferred_id: Option<&str>,
-    ) -> Result<Arc<ManagedDisk>, Errno> {
-        if let Some(disk) = preferred_id
-            .and_then(|id| self.by_id(id))
-            .filter(|d| d.accepts_new_cells() && d.spare() > 0)
-        {
-            return Ok(disk);
-        }
-        self.pick_disk()
-    }
-
-    /// Picks a scratch disk for a temporary WAL drainer staging directory (immediately deleted
-    /// after draining to cold storage): prefers [`Self::pick_disk_preferring`], falling back to
-    /// any online non-`ReadOnly` disk with spare space if every disk on the host is in `Drain`.
-    pub(crate) fn pick_disk_for_drain(
-        &self,
-        preferred_id: Option<&str>,
-    ) -> Result<Arc<ManagedDisk>, Errno> {
-        if let Ok(disk) = self.pick_disk_preferring(preferred_id) {
-            return Ok(disk);
-        }
-        let drain_ok = |d: &Arc<ManagedDisk>| {
-            d.host_disk.health() == bucket_cell::host_disk::DiskHealthState::Online
-                && d.placement() != DiskPlacement::ReadOnly
-                && d.spare() > 0
-        };
-        if let Some(disk) = preferred_id.and_then(|id| self.by_id(id)).filter(drain_ok) {
-            return Ok(disk);
-        }
-        self.disks
-            .iter()
-            .filter(|d| drain_ok(d))
-            .max_by_key(|d| d.spare())
-            .cloned()
-            .ok_or(Errno::ENOSPC)
     }
 
     /// Canonical path where `cell` lives on `disk`: `<disk.cells_dir>/<TENANT_PADDED>/<CELL_PADDED>`.
@@ -577,9 +528,14 @@ impl DiskPool {
     /// be made anew on another disk (board 14795). If any disk booted degraded (offline), an
     /// inconclusive miss also returns `EIO` (review 424 #2633, review 427 #2663).
     pub(crate) fn find_cell(&self, cell: CellId) -> Result<Option<PathBuf>, Errno> {
+        let entry_exists = |path: &Path| match host_fs::symlink_metadata(path) {
+            Ok(_) => Ok(true),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(crate::cells::stat_failed(path, err)),
+        };
         let cached = self.index.lock().unwrap().get(&cell).cloned();
         if let Some(cached) = cached {
-            if crate::cells::entry_exists(&cached)? {
+            if entry_exists(&cached)? {
                 return Ok(Some(cached));
             }
             bucket_cell::buggify::maybe_yield_sync("disks::find_cell_evict");
@@ -587,7 +543,7 @@ impl DiskPool {
         }
         for disk in &self.disks {
             let candidate = Self::cell_path(disk, cell);
-            if crate::cells::entry_exists(&candidate)? {
+            if entry_exists(&candidate)? {
                 self.index.lock().unwrap().insert(cell, candidate.clone());
                 return Ok(Some(candidate));
             }

@@ -4,7 +4,7 @@
 
 //! Guest RAM whose host memory its caller fills (board 13994): a memory cell's window, cladefs's
 //! `MemoryCell::window_in_ram`, maps its pages there before a machine is restored onto it
-//! ([`Machine::restore_onto`](crate::Machine::restore_onto)), and maps them anew as the cell
+//! ([`Machine::restore_with`](crate::Machine::restore_with)), and maps them anew as the cell
 //! changes while the machine runs, each change followed by a [`rebind`](GuestRam::rebind):
 //! Hypervisor.framework binds a guest page to the host's page as it maps it, and follows no later
 //! change of the host's mapping (`coherence_tests`). While a range is mapped anew, the guest's
@@ -563,19 +563,6 @@ impl GuestRam {
         }
         let has_holes = !bound.no_access.is_empty();
         Ok(f(bound.mapped_mem.as_ref().expect("just built"), has_holes))
-    }
-
-    /// Runs `f` with the raw host base pointer and size while holding `bound.read()`, refusing if
-    /// any `Backing::None` (`PROT_NONE`) hole is mapped so the check cannot race a concurrent
-    /// remap (review 367 #2165).
-    pub(crate) fn with_raw_host<R>(&self, f: impl FnOnce(NonNull<u8>, usize) -> R) -> Result<R> {
-        let bound = self.bound.read().unwrap_or_else(|e| e.into_inner());
-        if !bound.no_access.is_empty() {
-            return Err(Error::AccessRefused(
-                "cannot expose raw host RAM pointer while GuestRam has Backing::None holes".into(),
-            ));
-        }
-        Ok(f(self.host, self.size))
     }
 
     /// Runs `f` with both the mapped `GuestMemoryMmap` view and a [`LockedRam`] proof token under

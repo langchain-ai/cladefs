@@ -1,0 +1,85 @@
+# SPDX-License-Identifier: GPL-2.0
+# Copyright 2026 The cladefs Authors.
+# Upstream: not yet sent. cladefs: board 18689 (guests boot with reporting paused, and the host
+# has the guest report its free memory only when the VM is idle).
+mm/page_reporting: let NR_PAGE_ORDERS pause reporting
+
+Commit f58780a8e385 ("mm/page_reporting: export reporting order as
+module parameter") made page_reporting_order writable at run time, its
+largest value, the MAX_ORDER of the time (today's NR_PAGE_ORDERS),
+meaning that reporting is disabled; kernel-parameters.txt still says
+so. Commit aebb02ce8b36 ("mm/page_reporting: Add checks for
+page_reporting_order param") then bounded it at MAX_ORDER - 1 (today's
+MAX_PAGE_ORDER), so that value is refused with -EINVAL, and once a
+device has registered nothing stops reporting: the largest order left
+still reports every free block of 4 MiB.
+
+A VM host needs it stopped. The host discards each block reported, so
+the guest's next touch of each of its pages faults on the host, many
+times slower than a fault the guest takes alone. A guest that frees and
+reuses memory all the time, such as one running builds, pays that on
+every reuse, while the same guest left idle should give its memory
+back. A guest agent told when its VM is idle can pause reporting while
+the VM is busy and resume it when it goes idle.
+
+Accept NR_PAGE_ORDERS again. No free block is of that order, so
+neither page_reporting_notify_free() nor a reporting pass reports
+anything; a pass already under way finishes the zone it is in.
+
+Lowering the order then makes blocks already free reportable, but a
+pass starts only when a block of the new order is freed, which an idle
+system may never do. So the setter starts one itself when the order
+goes down.
+
+Fixes: aebb02ce8b36 ("mm/page_reporting: Add checks for page_reporting_order param")
+
+diff --git a/Documentation/admin-guide/kernel-parameters.txt b/Documentation/admin-guide/kernel-parameters.txt
+index 86068f5..d9c065a 100644
+--- a/Documentation/admin-guide/kernel-parameters.txt
++++ b/Documentation/admin-guide/kernel-parameters.txt
+@@ -4624,7 +4624,10 @@
+ 			[KNL] Minimal page reporting order
+ 			Format: <integer>
+ 			Adjust the minimal page reporting order. The page
+-			reporting is disabled when it exceeds MAX_PAGE_ORDER.
++			reporting is paused when it is MAX_PAGE_ORDER + 1,
++			until a lower order is written to
++			/sys/module/page_reporting/parameters/page_reporting_order,
++			which then reports the blocks already free.
+ 
+ 	panic=		[KNL] Kernel behaviour on panic: delay <timeout>
+ 			timeout > 0: seconds before rebooting
+diff --git a/mm/page_reporting.c b/mm/page_reporting.c
+index 94f4d95..fc292a3 100644
+--- a/mm/page_reporting.c
++++ b/mm/page_reporting.c
+@@ -16,11 +16,26 @@ unsigned int page_reporting_order = -1;
+ 
+ static int page_order_update_notify(const char *val, const struct kernel_param *kp)
+ {
++	unsigned int old = page_reporting_order;
++	int err;
++
++	/*
++	 * No free block is of order NR_PAGE_ORDERS, so that value pauses
++	 * reporting until a lower order is set.
++	 */
++	err = param_set_uint_minmax(val, kp, 0, NR_PAGE_ORDERS);
++	if (err)
++		return err;
++
+ 	/*
+-	 * If param is set beyond this limit, order is set to default
+-	 * pageblock_order value
++	 * A lower order makes blocks that are already free reportable, but
++	 * only a free of a block of the new order would start a pass to
++	 * report them, and an idle system may free none: start one now.
+ 	 */
+-	return  param_set_uint_minmax(val, kp, 0, MAX_PAGE_ORDER);
++	if (page_reporting_order < old)
++		__page_reporting_notify();
++
++	return 0;
+ }
+ 
+ static const struct kernel_param_ops page_reporting_param_ops = {

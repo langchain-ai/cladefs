@@ -1,0 +1,7 @@
+Declaration {
+    format: 2,
+    volume: "01020304-0506-7008-800a-0b0c0d0e0f10",
+    at: 123,
+    reason: "volume destroyed",
+    unknown: {},
+}

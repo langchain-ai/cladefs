@@ -47,6 +47,19 @@ go_test(
 )
 
 go_test(
+    name = "cladefsdv1_fuzz_test",
+    srcs = ["client_fuzz_test.go"],
+    embed = [":cladefsdv1"],
+    deps = [
+        "@org_golang_google_grpc//:grpc",
+        "@org_golang_google_grpc//codes",
+        "@org_golang_google_grpc//metadata",
+        "@org_golang_google_grpc//status",
+        "@org_golang_google_protobuf//proto",
+    ],
+)
+
+go_test(
     name = "daemon_test",
     srcs = ["daemon_test.go"],
     data = ["//crates/cladefs:cladefsd"],

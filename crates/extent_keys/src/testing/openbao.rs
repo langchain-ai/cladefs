@@ -33,6 +33,7 @@ pub struct DevServer {
     port: u16,
     root: String,
     tls: bool,
+    // Outside the simulation: real-host OpenBao dev-server subprocess harness.
     dir: tempfile::TempDir,
 }
 
@@ -68,6 +69,7 @@ impl DevServer {
     }
 
     fn spawn(bao: &Path, tls: bool) -> Result<Self, String> {
+        // Outside the simulation: real-host OpenBao dev-server subprocess harness.
         let dir = tempfile::tempdir().map_err(|err| err.to_string())?;
         let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .and_then(|listener| listener.local_addr())
@@ -95,14 +97,14 @@ impl DevServer {
         Ok(server)
     }
 
-    /// Waits until the server answers, unsealed, or fails, saying its log.
+    /// Waits until our server accepts its root token, or fails, saying its log.
     fn ready(&mut self) -> Result<(), String> {
         let deadline = Instant::now() + READY_WITHIN;
         loop {
             if let Ok(Some(status)) = self.child.try_wait() {
                 return Err(format!("it exited, {status}:\n{}", self.log()));
             }
-            if self.ca_ready() && self.try_bao(&self.root, &["status"]).is_ok() {
+            if self.is_ready() {
                 return Ok(());
             }
             if Instant::now() > deadline {
@@ -110,6 +112,13 @@ impl DevServer {
             }
             std::thread::sleep(READY_POLL);
         }
+    }
+
+    // Another test can claim the port before our child binds it and answer an
+    // unauthenticated `bao status` before we see our child exit. Listing mounts
+    // requires the random token we gave this child and leaves the server unchanged.
+    fn is_ready(&self) -> bool {
+        self.ca_ready() && self.try_bao(&self.root, &["secrets", "list"]).is_ok()
     }
 
     /// Whether the CA its TLS needs is written, if it needs one.
@@ -243,4 +252,13 @@ fn scrubbed(command: &mut Command) {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Model another test binding the chosen port before our child does (board 18986).
+#[test]
+fn readiness_rejects_another_dev_server() {
+    let Some(mut ours) = DevServer::start() else { return };
+    let other = DevServer::start().unwrap();
+    ours.port = other.port();
+    assert!(!ours.is_ready(), "accepted another test's unsealed server");
 }

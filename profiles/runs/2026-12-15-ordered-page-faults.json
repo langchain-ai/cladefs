@@ -1,0 +1,307 @@
+{
+  "schema_version": 2,
+  "id": "2026-12-15-ordered-page-faults",
+  "recorded_at": "2026-12-15T12:49:16Z",
+  "kind": "profile",
+  "title": "Process page faults during Ordered control calls on tmpfs",
+  "tags": [
+    "ordered",
+    "control",
+    "page-faults"
+  ],
+  "source": {
+    "commit": "d965c126089c2380928093d68a414ab91d44c2e2",
+    "branch": "t3/fix-control-rpc-latency-budget",
+    "dirty": true,
+    "board_task": 16444,
+    "baseline_id": null
+  },
+  "environment": {
+    "host": "vultr-ord-b92f",
+    "arch": "x86_64",
+    "os": "Linux",
+    "kernel": "6.18.62+",
+    "cpu_model": "AMD EPYC",
+    "cpus": 4,
+    "filesystem": "tmpfs on /dev/shm",
+    "isolated_bench": false,
+    "build_config": "Bazel fastbuild"
+  },
+  "command": "hotbed board download a02bd8309e7057e7d4573978c8f40ea2 | git apply - && bazel test //crates/cladefs:latency_budget_test --test_output=all --test_env=CLADEFS_ISOLATED_NOCAPTURE=1 --runs_per_test=3",
+  "cases": [
+    {
+      "suite": "ordered-control",
+      "name": "ForkCell",
+      "metrics": [
+        {
+          "name": "latency",
+          "unit": "ms",
+          "value": 25.2,
+          "samples": [
+            12.7,
+            48.2,
+            25.2
+          ],
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "minor_faults",
+          "unit": "count",
+          "value": 1046,
+          "samples": [
+            1062,
+            1046,
+            890
+          ],
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "major_faults",
+          "unit": "count",
+          "value": 0,
+          "samples": [
+            0,
+            0,
+            0
+          ],
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "ordered-control",
+      "name": "ResizeCell",
+      "metrics": [
+        {
+          "name": "latency",
+          "unit": "ms",
+          "value": 13.5,
+          "samples": [
+            13.5,
+            21.9,
+            9.9
+          ],
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "minor_faults",
+          "unit": "count",
+          "value": 263,
+          "samples": [
+            263,
+            319,
+            104
+          ],
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "major_faults",
+          "unit": "count",
+          "value": 0,
+          "samples": [
+            0,
+            0,
+            0
+          ],
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "ordered-control",
+      "name": "PlaceCell",
+      "metrics": [
+        {
+          "name": "latency",
+          "unit": "ms",
+          "value": 2.9,
+          "samples": [
+            2.9,
+            9.3,
+            1.6
+          ],
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "minor_faults",
+          "unit": "count",
+          "value": 109,
+          "samples": [
+            122,
+            109,
+            92
+          ],
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "major_faults",
+          "unit": "count",
+          "value": 0,
+          "samples": [
+            0,
+            0,
+            0
+          ],
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "ordered-control",
+      "name": "StatCell",
+      "metrics": [
+        {
+          "name": "latency",
+          "unit": "ms",
+          "value": 6.1,
+          "samples": [
+            5.4,
+            9.7,
+            6.1
+          ],
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "minor_faults",
+          "unit": "count",
+          "value": 515,
+          "samples": [
+            346,
+            548,
+            515
+          ],
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "major_faults",
+          "unit": "count",
+          "value": 0,
+          "samples": [
+            0,
+            0,
+            0
+          ],
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "ordered-control",
+      "name": "CreateCell",
+      "metrics": [
+        {
+          "name": "latency",
+          "unit": "ms",
+          "value": 4.4,
+          "samples": [
+            4.4,
+            19.2,
+            4.4
+          ],
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "minor_faults",
+          "unit": "count",
+          "value": 61,
+          "samples": [
+            12,
+            408,
+            61
+          ],
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "major_faults",
+          "unit": "count",
+          "value": 0,
+          "samples": [
+            0,
+            0,
+            0
+          ],
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "ordered-control",
+      "name": "ServeMemory",
+      "metrics": [
+        {
+          "name": "latency",
+          "unit": "ms",
+          "value": 7.9,
+          "samples": [
+            5.9,
+            12.3,
+            7.9
+          ],
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "minor_faults",
+          "unit": "count",
+          "value": 382,
+          "samples": [
+            261,
+            382,
+            569
+          ],
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "major_faults",
+          "unit": "count",
+          "value": 0,
+          "samples": [
+            0,
+            0,
+            0
+          ],
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "ordered-control",
+      "name": "DeleteCell",
+      "metrics": [
+        {
+          "name": "latency",
+          "unit": "ms",
+          "value": 3.7,
+          "samples": [
+            7.9,
+            3.7,
+            2.9
+          ],
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "minor_faults",
+          "unit": "count",
+          "value": 105,
+          "samples": [
+            105,
+            143,
+            84
+          ],
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "major_faults",
+          "unit": "count",
+          "value": 0,
+          "samples": [
+            0,
+            0,
+            0
+          ],
+          "direction": "lower_is_better"
+        }
+      ]
+    }
+  ],
+  "notes": "Hotbed check-page-cnfx. Process counters from /proc/self/stat around each timed call. Medians of three fresh boots. No injected faults or syscall tracing."
+}

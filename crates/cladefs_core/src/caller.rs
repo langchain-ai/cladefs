@@ -98,6 +98,16 @@ pub fn inherit<F: Future>(work: F) -> impl Future<Output = F::Output> {
     GONE.scope(scope, work)
 }
 
+/// Runs `work` under an explicit cancellation signal `gone` (used by background daemon tasks such
+/// as the startup WAL drainer so foreground opens or `SIGTERM` can cancel in-flight bucket/KMS
+/// recovery waits via [`until_gone`]; Medium #18).
+pub fn with_cancel<F: Future>(
+    gone: oneshot::Receiver<()>,
+    work: F,
+) -> impl Future<Output = F::Output> {
+    GONE.scope(Some(gone.shared()), work)
+}
+
 /// A call's task that ended without its work's answer ([`detached`]).
 #[derive(Debug, thiserror::Error)]
 #[error("the call's task ended unfinished: {0}")]

@@ -50,10 +50,17 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 pub use cladefs_core::{CellId, CellVersion, Errno, Error, Result};
+#[cfg(unix)]
+pub use cladefs_wire::memory_backend::{PersistedMemory, PersistedMemoryError};
 pub use cladefs_wire::{CellClient, DaemonConnection};
 pub use cladefsd::control::unix_channel;
 pub use cladefsd::embedded::{EmbeddedCell, Kind};
-pub use cladefsd::external::{ExternalDaemon, ExternalHealthWatch, ExternalVmSocketGuard};
+pub use cladefsd::external::{
+    ControlError, ExternalDaemon, ExternalHealthWatch, ExternalVmSocketGuard,
+};
+/// Raises the process's limit of open files to the most it may, as [`Daemon::boot`] does: for a
+/// process serving VMs beside an external daemon, whose relays and sockets take descriptors too.
+pub use cladefsd::raise_open_files_limit;
 /// The gRPC health service crate, for embedders and external-daemon clients serving health.
 pub use cladefsd::tonic_health;
 pub use cladefsd::{ServedMemory, VmCellGrant, VmSocketGuard};
@@ -129,7 +136,7 @@ impl Config {
             cache_cap: None,
             dirty_budget: None,
             placement: Default::default(),
-            wal_dir: None,
+            durable: false,
         });
         Self::from_config(config)
     }
@@ -391,8 +398,8 @@ impl Daemon {
 
     /// Serves VM processes connecting to `socket` scoped exclusively to the single managed cell
     /// `cell` under its owning tenant (sharing that tenant's arena and DAX windows), mode `0600`
-    /// owned by `(uid, gid)`. Dropping the returned [`VmSocketGuard`] stops the listener and
-    /// unlinks `socket`.
+    /// owned by `(uid, gid)`. Dropping the returned [`VmSocketGuard`] stops the listener, unlinks
+    /// `socket`, and joins its thread (drop off Tokio worker threads).
     pub async fn serve_vm_cell(
         &self,
         cell: CellId,
@@ -401,7 +408,7 @@ impl Daemon {
         gid: u32,
     ) -> std::result::Result<VmSocketGuard, Errno> {
         self.serve_vm_cells(
-            vec![VmCellGrant { cell, read_only: false }],
+            vec![VmCellGrant { version: 0, cell, read_only: false }],
             socket,
             Some(uid),
             Some(gid),
@@ -415,7 +422,8 @@ impl Daemon {
     /// windows, and enforcing per-cell `read_only` with `EROFS`), mode `0600` owned by
     /// `(uid, gid)` when given or this process's user otherwise. When `peer_pid` is `Some(pid)`,
     /// only connections whose OS peer PID matches `pid` are accepted. Dropping the returned
-    /// [`VmSocketGuard`] stops the listener and unlinks `socket`.
+    /// [`VmSocketGuard`] stops the listener, unlinks `socket`, and joins its thread (drop off
+    /// Tokio worker threads).
     pub async fn serve_vm_cells(
         &self,
         cells: Vec<VmCellGrant>,

@@ -364,10 +364,93 @@ pub async fn remove_dir_all(path: impl AsRef<Path>) -> io::Result<()> {
     crate::blocking_async(|| crate::remove_dir_all(path)).await
 }
 
+/// How the caller writes and syncs a staged metadata file.
+#[derive(Clone, Copy)]
+pub enum Staging {
+    /// Sequential write, sync all metadata, close before rename.
+    Sequential,
+    /// Positional write, sync all metadata, keep the descriptor through rename.
+    Positioned,
+    /// Positional write, sync data, close before rename.
+    DataOnly,
+}
+
+/// Identifies the failed operation so callers can retain their error context and cleanup rules.
+#[derive(Clone, Copy)]
+pub enum WriteStep<'a> {
+    /// Opening the staging file.
+    Create,
+    /// Writing the staging file.
+    Write,
+    /// Syncing the staging file.
+    SyncFile,
+    /// Replacing the destination.
+    Rename,
+    /// Syncing the directory after the replacement is visible.
+    SyncDir(&'a Path),
+}
+
+/// Replaces a metadata file with a synced sibling and makes the rename durable. The caller
+/// owns the staging name and its cleanup, and supplies the directory after rename so it can
+/// check for a fault at the boundary between visibility and durability.
+pub async fn write_durably<'a, E>(
+    staged: &Path,
+    path: &Path,
+    bytes: &[u8],
+    staging: Staging,
+    after_rename: impl FnOnce() -> Result<&'a Path, E>,
+    error: impl Fn(WriteStep<'a>, io::Error) -> E,
+) -> Result<(), E> {
+    let mut file = match staging {
+        Staging::DataOnly => {
+            OpenOptions::new().write(true).create(true).truncate(true).open(staged).await
+        }
+        _ => File::create(staged).await,
+    }
+    .map_err(|err| error(WriteStep::Create, err))?;
+    match staging {
+        Staging::Sequential => file.write_all(bytes).await,
+        _ => file.write_all_at(bytes, 0).await,
+    }
+    .map_err(|err| error(WriteStep::Write, err))?;
+    match staging {
+        Staging::DataOnly => file.sync_data().await,
+        _ => file.sync_all().await,
+    }
+    .map_err(|err| error(WriteStep::SyncFile, err))?;
+    {
+        let _held = match staging {
+            Staging::Positioned => Some(file),
+            _ => {
+                drop(file);
+                None
+            }
+        };
+        rename(staged, path).await.map_err(|err| error(WriteStep::Rename, err))?;
+    }
+    let dir = after_rename()?;
+    sync_dir(dir).await.map_err(|err| error(WriteStep::SyncDir(dir), err))
+}
+
 /// Atomically renames `from` to `to`.
 pub async fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
+    rename_with(from, to, || {}).await
+}
+
+/// Publishes a successful rename before a simulated post-syscall delay
+/// can suspend the caller. The callback must only update in-memory state.
+pub async fn rename_with(
+    from: impl AsRef<Path>,
+    to: impl AsRef<Path>,
+    publish: impl FnOnce(),
+) -> io::Result<()> {
     let (from, to) = (from.as_ref(), to.as_ref());
-    crate::blocking_async(|| crate::rename(from, to)).await
+    crate::blocking_async(|| {
+        crate::rename(from, to)?;
+        publish();
+        Ok(())
+    })
+    .await
 }
 
 /// Creates a hard link `dst` pointing to `src`.

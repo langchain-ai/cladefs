@@ -2,14 +2,169 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Host side of `kwdax` (`drivers/block/kwdax.c`) over V8 `memory64` linear memory.
+//! Host side of `kwdax` (`drivers/block/kwdax.c`) over `wasm2c` `memory64` linear memory.
 
 pub mod dirty;
 
 use crate::wasi::RamSlice;
 use anyhow::{Result, bail, ensure};
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use v8_wasm::{Isolate, WasmMemory};
+
+/// How long a DAX demand fault waits out transient storage trouble (the daemon answering `EIO`,
+/// `EAGAIN`, `ENOMEM`, `ENOSPC`, ...) before it gives up and its guest traps (board 17375): a
+/// moment of trouble stalls the guest's access, as a slow disk would, and breaks nothing. An
+/// export's liveness probe waits longer (`cladefsd::export`), so that a guest waiting on storage
+/// is never taken for a hung one.
+pub const FAULT_RETRY_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Host demand-fault callback invoked by `wasm2c` (`WASM_RT_DAX`) on cold DAX accesses.
+pub type DaxFaultCb = Option<
+    unsafe extern "C" fn(ctx: *mut c_void, dax_offset: u64, access_size: u32, is_write: bool),
+>;
+
+/// Contiguous linear-memory view exposed by `wasm2c` (`WASM_RT_DAX`) or a test reservation.
+#[derive(Clone, Copy, Debug)]
+pub struct MemorySpan {
+    pub data: *mut u8,
+    pub byte_length: usize,
+    pub byte_capacity: usize,
+    pub is_memory64: bool,
+    pub is_shared: bool,
+}
+
+// SAFETY: `MemorySpan` carries a raw pointer to a live mmap reservation owned by the VM / caller.
+unsafe impl Send for MemorySpan {}
+// SAFETY: Same as `Send`.
+unsafe impl Sync for MemorySpan {}
+
+/// DAX instrumentation descriptor shared between [`dirty::DirtyPages`] and `wasm2c`'s `WASM_RT_DAX`.
+#[derive(Clone, Copy, Debug)]
+pub struct DaxOptions {
+    pub ram_limit: u64,
+    pub dax_total_size: u64,
+    pub state_table: *mut u8,
+    pub state_table_len: usize,
+    pub dirty_list: *mut u32,
+    pub dirty_count: *const AtomicU32,
+    pub dirty_cap: u32,
+    pub fault_cb: DaxFaultCb,
+    pub fault_ctx: *mut c_void,
+    pub fast_wp_dirty_list: bool,
+    pub read_only: bool,
+}
+
+// SAFETY: Raw pointers inside `DaxOptions` reference pinned allocations outliving attachment.
+unsafe impl Send for DaxOptions {}
+// SAFETY: Accesses to `state_table`, `dirty_list`, and `dirty_count` are atomic or serialized.
+unsafe impl Sync for DaxOptions {}
+
+type AttachHook = Arc<dyn Fn(&DaxOptions) -> Result<()> + Send + Sync>;
+type DetachHook = Arc<dyn Fn() + Send + Sync>;
+
+/// Linear-memory handle used by [`DaxDevice`] implementations and [`dirty::DirtyCommit`].
+pub struct DaxMemory {
+    span: MemorySpan,
+    attached: Mutex<Option<DaxOptions>>,
+    attach_hook: Option<AttachHook>,
+    detach_hook: Option<DetachHook>,
+}
+
+// SAFETY: `span` points to VM-owned memory; `attached` is synchronized by a mutex.
+unsafe impl Send for DaxMemory {}
+// SAFETY: Same as `Send`.
+unsafe impl Sync for DaxMemory {}
+
+impl DaxMemory {
+    /// Creates a `DaxMemory` backed by `span` and optional `wasm2c` attach/detach hooks.
+    pub fn new(
+        span: MemorySpan,
+        attach_hook: Option<AttachHook>,
+        detach_hook: Option<DetachHook>,
+    ) -> Self {
+        Self { span, attached: Mutex::new(None), attach_hook, detach_hook }
+    }
+
+    pub fn span(&self) -> MemorySpan {
+        self.span
+    }
+
+    /// Attaches DAX state-table / fault-callback instrumentation to this linear memory.
+    ///
+    /// # Safety
+    /// All pointers inside `opts` (`state_table`, `dirty_list`, `dirty_count`, `fault_ctx`) must
+    /// remain valid until [`Self::detach_dax`] is called.
+    pub unsafe fn attach_dax(&self, opts: DaxOptions) -> Result<()> {
+        if let Some(hook) = &self.attach_hook {
+            hook(&opts)?;
+        }
+        *self.attached.lock().unwrap_or_else(|e| e.into_inner()) = Some(opts);
+        Ok(())
+    }
+
+    /// Detaches DAX instrumentation from this linear memory.
+    pub fn detach_dax(&self) {
+        if let Some(hook) = &self.detach_hook {
+            hook();
+        }
+        *self.attached.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Atomically drains and rearms (`2 -> 1`) all dirty DAX PFNs into `pfns`, returning the total
+    /// number of unique dirty PFNs observed (which may exceed `pfns.len()` on truncation).
+    pub fn begin_dax_commit(&self, pfns: &mut [u32]) -> usize {
+        let guard = self.attached.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(opts) = *guard else {
+            return 0;
+        };
+        if opts.state_table.is_null() || opts.state_table_len == 0 || opts.dirty_count.is_null() {
+            return 0;
+        }
+        // SAFETY: `state_table` and `dirty_count` are valid while attached.
+        let count_ref = unsafe { &*opts.dirty_count };
+        let recorded = count_ref.swap(0, Ordering::AcqRel) as usize;
+        // SAFETY: `state_table` is a valid `AtomicU8` slice of length `state_table_len`.
+        let table = unsafe {
+            std::slice::from_raw_parts(opts.state_table.cast::<AtomicU8>(), opts.state_table_len)
+        };
+
+        let mut written = 0usize;
+        if recorded <= opts.dirty_cap as usize && !opts.dirty_list.is_null() {
+            // Fast path: drain only the recorded PFNs in `dirty_list`.
+            // SAFETY: `dirty_list` has length `dirty_cap >= recorded`.
+            let list = unsafe { std::slice::from_raw_parts(opts.dirty_list, recorded) };
+            for &pfn in list {
+                let idx = pfn as usize;
+                if let Some(slot) = table.get(idx)
+                    && slot.compare_exchange(2, 1, Ordering::AcqRel, Ordering::Acquire).is_ok()
+                {
+                    if let Some(dst) = pfns.get_mut(written) {
+                        *dst = pfn;
+                    }
+                    written += 1;
+                }
+            }
+        } else {
+            // Overflow fallback: scan the full state table and rearm every dirty page.
+            for (idx, slot) in table.iter().enumerate() {
+                if slot.compare_exchange(2, 1, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                    if let Some(dst) = pfns.get_mut(written) {
+                        *dst = idx as u32;
+                    }
+                    written += 1;
+                }
+            }
+        }
+        written
+    }
+
+    pub fn end_dax_commit(&self) {}
+
+    /// Quiesces guest accesses before remapping DAX pages (`wasm2c` is single-threaded per VM so
+    /// synchronous host callbacks already run exclusively on the VM thread).
+    pub fn quiesce_dax(&self) {}
+}
 
 pub const IRQ_DAX: u32 = 15;
 pub const DAX_F_RO: u32 = 1;
@@ -70,41 +225,30 @@ pub trait DaxDevice: Send {
         false
     }
 
-    /// Optionally supply an externally `mmap`'d `memory64` [`WasmMemory`].
-    fn create_memory(
-        &mut self,
-        _iso: &Isolate,
-        _ram_bytes: u64,
-        _total_bytes: u64,
-        _shared: bool,
-    ) -> Result<Option<WasmMemory>> {
-        Ok(None)
-    }
-
-    /// Called once after the Wasm instance is created and before `_start` runs.
-    fn attach_memory(&mut self, _mem: &WasmMemory, _layout: DaxMemoryLayout) -> Result<()> {
+    /// Called once after linear memory is reserved and before `_start` runs.
+    fn attach_memory(&mut self, _mem: &DaxMemory, _layout: DaxMemoryLayout) -> Result<()> {
         Ok(())
     }
 
     /// Persist dirty writes in `[0, disk_size)` to durable storage.
-    fn commit(&mut self, _mem: &WasmMemory, _disk_size: u64) -> Result<()> {
+    fn commit(&mut self, _mem: &DaxMemory, _disk_size: u64) -> Result<()> {
         Ok(())
     }
 
     /// Opportunistically reclaim clean private DAX pages between VM turns (off the `fsync` reply
     /// path) when a device enforces a private-memory cap (board 17007).
-    fn maybe_reclaim(&mut self, _mem: &WasmMemory) -> Result<()> {
+    fn maybe_reclaim(&mut self, _mem: &DaxMemory) -> Result<()> {
         Ok(())
     }
 
     /// Discard `[offset, offset + len)` in backing storage and zero/unmap the window.
-    fn unmap(&mut self, _mem: &WasmMemory, _offset: u64, _len: u64) -> Result<()> {
+    fn unmap(&mut self, _mem: &DaxMemory, _offset: u64, _len: u64) -> Result<()> {
         Ok(())
     }
 
     /// Detach instrumentation from `mem` and release resources.
     /// If `commit_dirty` is `true` and the device is writable, commits dirty pages first.
-    fn detach_and_close(&mut self, _mem: &WasmMemory, _commit_dirty: bool) -> Result<()> {
+    fn detach_and_close(&mut self, _mem: &DaxMemory, _commit_dirty: bool) -> Result<()> {
         Ok(())
     }
 }
@@ -158,22 +302,32 @@ impl DaxDevice for MemoryDaxDisk {
         self.read_only
     }
 
-    fn attach_memory(&mut self, mem: &WasmMemory, layout: DaxMemoryLayout) -> Result<()> {
+    fn attach_memory(&mut self, mem: &DaxMemory, layout: DaxMemoryLayout) -> Result<()> {
         let span = mem.span();
         let end = layout
             .phys_base
             .checked_add(layout.window_len)
             .ok_or_else(|| anyhow::anyhow!("DAX window overflow"))? as usize;
         ensure!(
-            !span.data.is_null() && end <= span.byte_length,
-            "MemoryDaxDisk window [{:#x}, {:#x}) exceeds memory length {:#x}",
+            !span.data.is_null() && end <= span.byte_capacity,
+            "MemoryDaxDisk window [{:#x}, {:#x}) exceeds memory capacity {:#x}",
             layout.phys_base,
             end,
-            span.byte_length
+            span.byte_capacity
         );
+        // SAFETY: `[phys_base..phys_base + window_len]` is inside the VM's PROT_NONE reservation;
+        // make the in-memory disk window readable/writable (or read-only after copy).
+        let rc = unsafe {
+            libc::mprotect(
+                span.data.add(layout.phys_base as usize).cast(),
+                layout.window_len as usize,
+                libc::PROT_READ | libc::PROT_WRITE,
+            )
+        };
+        ensure!(rc == 0, "MemoryDaxDisk mprotect failed: {}", std::io::Error::last_os_error());
         if let Some(init) = self.initial.take() {
             let copy_len = init.len().min(self.disk_size as usize);
-            // SAFETY: `[phys_base..phys_base + copy_len]` is verified within `span.byte_length`.
+            // SAFETY: `[phys_base..phys_base + copy_len]` is mapped RW above.
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     init.as_ptr(),
@@ -186,7 +340,7 @@ impl DaxDevice for MemoryDaxDisk {
         Ok(())
     }
 
-    fn commit(&mut self, mem: &WasmMemory, disk_size: u64) -> Result<()> {
+    fn commit(&mut self, mem: &DaxMemory, disk_size: u64) -> Result<()> {
         if self.read_only {
             return Ok(());
         }
@@ -196,11 +350,11 @@ impl DaxDevice for MemoryDaxDisk {
         let span = mem.span();
         let len = disk_size.min(self.window_len) as usize;
         ensure!(
-            !span.data.is_null() && (layout.phys_base as usize) + len <= span.byte_length,
+            !span.data.is_null() && (layout.phys_base as usize) + len <= span.byte_capacity,
             "MemoryDaxDisk commit out of bounds"
         );
         let mut out = vec![0u8; len];
-        // SAFETY: Verified within `span.byte_length`.
+        // SAFETY: Verified within `span.byte_capacity`.
         unsafe {
             std::ptr::copy_nonoverlapping(
                 span.data.add(layout.phys_base as usize),
@@ -212,7 +366,7 @@ impl DaxDevice for MemoryDaxDisk {
         Ok(())
     }
 
-    fn unmap(&mut self, mem: &WasmMemory, offset: u64, len: u64) -> Result<()> {
+    fn unmap(&mut self, mem: &DaxMemory, offset: u64, len: u64) -> Result<()> {
         if self.read_only {
             bail!("read-only DAX device");
         }
@@ -223,17 +377,17 @@ impl DaxDevice for MemoryDaxDisk {
         let start = (layout.phys_base + offset) as usize;
         let len = len as usize;
         ensure!(
-            !span.data.is_null() && start.checked_add(len).is_some_and(|e| e <= span.byte_length),
+            !span.data.is_null() && start.checked_add(len).is_some_and(|e| e <= span.byte_capacity),
             "MemoryDaxDisk unmap out of bounds"
         );
-        // SAFETY: Verified within `span.byte_length`.
+        // SAFETY: Verified within `span.byte_capacity`.
         unsafe {
             std::ptr::write_bytes(span.data.add(start), 0, len);
         }
         Ok(())
     }
 
-    fn detach_and_close(&mut self, mem: &WasmMemory, commit_dirty: bool) -> Result<()> {
+    fn detach_and_close(&mut self, mem: &DaxMemory, commit_dirty: bool) -> Result<()> {
         if commit_dirty && !self.read_only {
             self.commit(mem, self.disk_size)?;
         }
@@ -349,28 +503,11 @@ impl DaxHost {
         Ok(total)
     }
 
-    pub fn create_memory(
-        &mut self,
-        iso: &Isolate,
-        ram_bytes: u64,
-        total_bytes: u64,
-        shared: bool,
-    ) -> Result<Option<WasmMemory>> {
-        let mut created: Option<WasmMemory> = None;
-        for e in &mut self.entries {
-            if let Some(mem) = e.device.create_memory(iso, ram_bytes, total_bytes, shared)? {
-                ensure!(created.is_none(), "dax: multiple devices cannot each supply a WasmMemory");
-                created = Some(mem);
-            }
-        }
-        Ok(created)
-    }
-
-    pub fn attach_all(&mut self, mem: &WasmMemory, ram_bytes: u64) -> Result<()> {
+    pub fn attach_all(&mut self, mem: &DaxMemory, ram_bytes: u64) -> Result<()> {
         if self.entries.is_empty() {
             return Ok(());
         }
-        // Keep V8's fast-path `ram_limit` strictly bounded by `ram_bytes` (the mapped RW RAM
+        // Keep the fast-path `ram_limit` strictly bounded by `ram_bytes` (the mapped RW RAM
         // prefix), NOT `phys_base`, so any guest access into a `PROT_NONE` hole `[ram_bytes,
         // phys_base)` enters the DAX fault path and traps cleanly instead of SIGSEGVing the host.
         let min_phys_base = self.entries.iter().map(|e| e.phys_base).min().unwrap_or(ram_bytes);
@@ -391,7 +528,7 @@ impl DaxHost {
         Ok(())
     }
 
-    pub fn commit_all(&mut self, mem: &WasmMemory) -> Result<()> {
+    pub fn commit_all(&mut self, mem: &DaxMemory) -> Result<()> {
         for e in &mut self.entries {
             if e.attached && !e.device.read_only() {
                 let sz = e.device.disk_size();
@@ -401,7 +538,7 @@ impl DaxHost {
         Ok(())
     }
 
-    pub fn maybe_reclaim_all(&mut self, mem: &WasmMemory) -> Result<()> {
+    pub fn maybe_reclaim_all(&mut self, mem: &DaxMemory) -> Result<()> {
         for e in &mut self.entries {
             if e.attached && !e.device.read_only() {
                 e.device.maybe_reclaim(mem)?;
@@ -410,7 +547,7 @@ impl DaxHost {
         Ok(())
     }
 
-    pub fn close_all(&mut self, mem: &WasmMemory, commit_dirty: bool) -> Result<()> {
+    pub fn close_all(&mut self, mem: &DaxMemory, commit_dirty: bool) -> Result<()> {
         let mut first_err: Option<anyhow::Error> = None;
         for e in &mut self.entries {
             if !e.attached {
@@ -429,6 +566,13 @@ impl DaxHost {
         }
     }
 
+    pub fn entry_infos(&self) -> Vec<(u64, u64, u64, u32, u32)> {
+        self.entries
+            .iter()
+            .map(|e| (e.phys_base, e.window_len, e.device.disk_size(), e.page_size, e.flags))
+            .collect()
+    }
+
     pub fn driver_info(&self, ram: &RamSlice, idx: u32, info_ptr: usize) -> i32 {
         let Some(e) = self.entries.get(idx as usize) else {
             return -ENODEV;
@@ -444,7 +588,7 @@ impl DaxHost {
         0
     }
 
-    pub fn driver_commit(&mut self, mem: &WasmMemory, idx: u32) -> i32 {
+    pub fn driver_commit(&mut self, mem: &DaxMemory, idx: u32) -> i32 {
         let Some(e) = self.entries.get_mut(idx as usize) else {
             return -ENODEV;
         };
@@ -461,7 +605,7 @@ impl DaxHost {
         }
     }
 
-    pub fn driver_unmap(&mut self, mem: &WasmMemory, idx: u32, off: u64, len: u64) -> i32 {
+    pub fn driver_unmap(&mut self, mem: &DaxMemory, idx: u32, off: u64, len: u64) -> i32 {
         let Some(e) = self.entries.get_mut(idx as usize) else {
             return -ENODEV;
         };

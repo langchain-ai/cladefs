@@ -17,7 +17,7 @@ use extent_device::DeviceHolder;
 use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
 use std::io::{self, IoSlice, IoSliceMut};
-use std::os::fd::AsRawFd as _;
+use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd};
 use std::os::unix::fs::{FileExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -243,6 +243,13 @@ pub trait BlockBacking: Send + Sync + 'static {
         None
     }
 
+    /// Underlying OS file descriptor when backed directly by a local seekable disk image file,
+    /// allowing the jailed `wasm2c` subprocess (`unkernel-fs-hardened --blk-fd FD[:ro]`) to serve
+    /// block I/O directly without filesystem path access inside the Seatbelt / seccomp sandbox.
+    fn raw_file_fd(&self) -> Option<BorrowedFd<'_>> {
+        None
+    }
+
     /// Reads exactly `buf.len()` bytes starting at `offset` (zero-filling any tail past EOF).
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()>;
 
@@ -318,6 +325,10 @@ impl FileBacking {
 impl BlockBacking for FileBacking {
     fn image_owner(&self) -> Option<(u32, u32)> {
         Some(self.owner)
+    }
+
+    fn raw_file_fd(&self) -> Option<BorrowedFd<'_>> {
+        Some(self.file.as_fd())
     }
 
     fn disk_size(&self) -> u64 {
@@ -679,10 +690,12 @@ impl CladefsCellBacking {
             .build()
             .context("starting tokio runtime for cladefs cell")?;
         let host = Host::new();
-        let storage = rt
-            .block_on(Storage::open_on(&host, dir))
-            .with_context(|| format!("opening cladefs cell directory {}", dir.display()))?;
-        let device = storage.into_device();
+        let device = if read_only {
+            rt.block_on(Storage::read_disk_on(&host, dir))
+        } else {
+            rt.block_on(Storage::open_on(&host, dir)).map(Storage::into_device)
+        }
+        .with_context(|| format!("opening cladefs cell directory {}", dir.display()))?;
         let opts = block_device::Options { max_extent_blocks: MAX_EXTENT_BLOCKS };
         let blocks = if read_only {
             BlockDevice::open_read_only(device, opts)
@@ -701,7 +714,8 @@ impl CladefsCellBacking {
         let conn = DaemonConnection::connect(socket)
             .with_context(|| format!("connecting to cladefsd socket {}", socket.display()))?;
         let client = Arc::new(
-            conn.open_cell(cell).with_context(|| format!("opening cell {cell} on cladefsd"))?,
+            if read_only { conn.open_disk_read_only(cell) } else { conn.open_cell(cell) }
+                .with_context(|| format!("opening cell {cell} on cladefsd"))?,
         );
         let device =
             DaemonDevice::new(Arc::clone(&client)).context("creating DaemonDevice over socket")?;
@@ -880,12 +894,13 @@ impl CladefsCellBacking {
         })?;
 
         let cache_dir = standalone_part_cache_dir(cell)?;
-        let part_cache = bucket_cell::cache::Cache::open_all_on(
-            host.bucket_host(),
-            &[cache_dir.clone()],
-            STANDALONE_PART_CACHE_BYTES,
-        )
-        .with_context(|| format!("opening persistent part cache {}", cache_dir.display()))?;
+        let part_cache = rt
+            .block_on(bucket_cell::cache::Cache::open_all_on(
+                host.bucket_host(),
+                &[cache_dir.clone()],
+                STANDALONE_PART_CACHE_BYTES,
+            ))
+            .with_context(|| format!("opening persistent part cache {}", cache_dir.display()))?;
         let mut keeping = cladefs_core::host_cell::keeping_on(&host)
             .map_err(|e| anyhow::anyhow!("building cladefs keeping options: {e:#}"))?;
         keeping.cache = Some(Arc::new(part_cache));

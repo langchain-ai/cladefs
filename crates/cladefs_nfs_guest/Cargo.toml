@@ -18,6 +18,7 @@ path = "src/main.rs"
 libc.workspace = true
 
 [dev-dependencies]
+fuzz_engine.workspace = true
 tempfile.workspace = true
 
 [lints]

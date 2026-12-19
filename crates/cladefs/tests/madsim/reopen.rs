@@ -22,8 +22,8 @@
 //! A check ([`check`]), after a step as the seed says, more often after one that failed: at one
 //! instant, what the live daemon holds ([`cladefs::cladefsd::held`]), a copy of its disk
 //! ([`host_fs::copy_disk`]) and of the bucket's objects; a shadow daemon booted on them, at an
-//! address of its own, its own bucket fault-free, sharing nothing with the live world; the cells the
-//! live daemon has open opened again on it, as their VM processes reconnect; then compared:
+//! address of its own, its own bucket fault-free, sharing nothing with the live world; fresh
+//! simulated guests open the same cells on the shadow. The check compares:
 //!
 //! - **The cells open**: each opens again; its kind and capacity are the live one's; and, if the
 //!   live cell's last commit was told done at rest (Local or Uploaded) with nothing written since
@@ -49,8 +49,10 @@
 //! Left out, as what legitimately differs: what a fresh daemon starts empty and fills as it works
 //! (the extent cache and its placements, kept cells, footprints of closed cells, connections,
 //! quotas, weights, upload intervals and other settings the control API gives, which their callers
-//! give again after a restart), its runtime state (disk health, governors, timers), and anything of
-//! a cell not decided.
+//! give again after a restart), its runtime state (disk health, governors, timers), anything of
+//! a cell not decided, and what the part cache holds of a cell whose making the fresh daemon resumed
+//! as it booted (its making record on the disk copied, board 18522): made there before its check,
+//! as here perhaps not yet, its commits uploaded through the cache, its uploads' progress.
 //!
 //! Once the workload ends, the faults heal, every open cell commits uploaded, and a last check
 //! runs.
@@ -294,6 +296,15 @@ fn part_cache_empty_directories_do_not_leak_until_restart() {
 #[test]
 fn failed_local_version_drops_do_not_forget_versions_in_memory() {
     replays(139, "'s versions: ");
+}
+
+/// Board 17659: a local fork's making held (BUGGIFY) after its child's head landed, being made, a
+/// fresh daemon's opening of the child refused it (`NoCell`), nothing finishing the fork, which
+/// stayed being made for good, its head and reference with it. Found at 4 seeds of 200 with the
+/// opening's resume taken out, the first this one.
+#[test]
+fn forks_left_being_made_are_finished_by_a_fresh_daemon() {
+    replays(51, "its making stranded");
 }
 
 /// What a run says on its standard output before each finding, on a line: what a sweep reads.
@@ -700,7 +711,7 @@ async fn step(world: &World, run: &mut Run, step: Step) -> Result<(), String> {
             let forked = daemon.fork_cell(forking).await;
             let child = forked.map_err(|status| format!("forking {from}v{version}: {status}"))?;
             // A local fork: its protocol in the background, the child lost with its host until it
-            // is done.
+            // created the child's head, which a fresh daemon's opening goes on from (board 17659).
             let cell = CellId { tenant: from.tenant, id: child.into_inner().cell };
             run.closed.push(Closed { cell, durable: false });
             Ok(())
@@ -833,9 +844,8 @@ async fn step(world: &World, run: &mut Run, step: Step) -> Result<(), String> {
 }
 
 /// Kills the host's process at a moment the seed draws, a fork or a restore under way as it dies
-/// now and then, and starts it again: its disk as the crash left it, every cell open opened again
-/// as its VM process reconnects (board 14773's forks resumed by a start, 14755's adoptions by a
-/// recovery).
+/// now and then, and starts it again with its disk as the crash left it. Fresh simulated guests
+/// reopen the cells (board 14773's forks resumed by a start, 14755's adoptions by a recovery).
 async fn crash(world: &World, run: &mut Run) -> Result<(), String> {
     let mut rng = madsim::rand::thread_rng();
     let version = pick(&run.versions).map(|&(cell, version, _)| (cell, version));
@@ -1140,8 +1150,7 @@ async fn compared_on(
     // into the small cache and evicts valid cached objects.
     let booted = daemon.held();
     let after_boot = host_fs::walk_disk(shadow.id());
-    // The live daemon's cells, opened again as their VM processes reconnect: their guests kept
-    // until the shadow's state is read.
+    // Keep the shadow's new guests alive until we read its state.
     let cells: Vec<CellId> = held.cells.keys().chain(held.failed.keys()).copied().collect();
     let opening = daemon.clone();
     let mut found = Vec::new();
@@ -1191,8 +1200,22 @@ async fn compared_on(
         let known = decided.get(cell);
         // A cell not durable yet is a fresh daemon's to drop (`ENOENT`, board 7420): one the
         // workload has open says whether it is; one it closed, its close settling it, may not be
-        // yet.
+        // yet. Not a local fork whose head its making created, being made still, of the host's
+        // placement: its directory and its head hold all its making goes on from, which a fresh
+        // daemon's opening finishes (board 17659); refused, it is stranded, its head and
+        // reference kept for good.
         if let (Err(Errno::ENOENT), None | Some(Decided { cell: false, .. })) = (open, known) {
+            let (checking, id) = (daemon.clone(), *cell);
+            let being_made = async move { checking.head_being_made(id, u64::from(HOST)).await };
+            match shadow.spawn(being_made).await {
+                Ok(Ok(false)) => continue,
+                Ok(Ok(true)) => found.push(format!(
+                    "cell {cell}, a fork whose head is being made, did not open on a fresh daemon \
+                     (ENOENT): its making stranded"
+                )),
+                Ok(Err(why)) => found.push(format!("cell {cell}'s head, on a fresh daemon: {why}")),
+                Err(err) => found.push(format!("cell {cell}'s head, on a fresh daemon: {err}")),
+            }
             continue;
         }
         // Only excuse `EROFS` when the snapshot bucket head itself proves the cell was ended
@@ -1236,7 +1259,7 @@ async fn compared_on(
         }
     }
     found.extend(compare_cells(held, &reopened, decided));
-    found.extend(compare_caches(held, &booted));
+    found.extend(compare_caches(held, &booted, &resumed_makings(before)));
     found.extend(compare_keks(shadow, &daemon, held).await);
     found.extend(thrown_away(held, before, &after_boot, &after, root));
     drop(opened);
@@ -1333,9 +1356,26 @@ fn shares_fs_blocks(kept: &BTreeMap<u64, Range<u64>>, part: &Range<u64>) -> bool
         .all(|block| kept.values().any(|other| fs_blocks(other).contains(&block)))
 }
 
+/// cladefs: the bucket prefixes of the cells whose makings a fresh daemon resumes as it boots on
+/// the disk `before` (board 18522): each cell directory there keeping a making record.
+fn resumed_makings(before: &BTreeMap<PathBuf, host_fs::mem::Stat>) -> BTreeSet<String> {
+    let name = |path: Option<&Path>| path?.file_name()?.to_str().map(str::to_owned);
+    before
+        .keys()
+        .filter(|path| path.file_name() == Some(local_cell::making_record::MAKING.as_ref()))
+        .filter_map(|path| {
+            let cell = path.parent();
+            let (tenant, cell) = (name(cell.and_then(Path::parent))?, name(cell)?);
+            Some(format!("tenants/{tenant}/cells/{cell}/"))
+        })
+        .collect()
+}
+
 /// What differs of the part caches (the module's docs): the live one's, and the shadow's as its
-/// boot found it.
-fn compare_caches(live: &Held, booted: &Held) -> Vec<String> {
+/// boot found it. Left out, the objects of the cells whose makings its boot resumed (`resumed`,
+/// their bucket prefixes): made there, perhaps, as here not yet, and their commits uploaded
+/// through its cache, their uploads' progress (board 18522).
+fn compare_caches(live: &Held, booted: &Held, resumed: &BTreeSet<String>) -> Vec<String> {
     let (here, there) = match (&live.part_cache, &booted.part_cache) {
         (None, None) => return Vec::new(),
         (Some(here), Some(there)) => (here, there),
@@ -1346,6 +1386,11 @@ fn compare_caches(live: &Held, booted: &Held) -> Vec<String> {
     };
     let mut found = Vec::new();
     let mut shared_block_bytes = 0u64;
+    // The bytes of the objects left out, here and there.
+    let (mut resumed_here, mut resumed_there) = (0u64, 0u64);
+    let bytes = |parts: Option<&BTreeMap<u64, Range<u64>>>| -> u64 {
+        parts.into_iter().flatten().map(|(_, range)| range.end - range.start).sum()
+    };
     for (disk, (on_disk, there)) in here.shards.iter().zip(&there.shards).enumerate() {
         let Some(on_disk) = on_disk else { continue };
         let Some(there) = there else {
@@ -1357,6 +1402,11 @@ fn compare_caches(live: &Held, booted: &Held) -> Vec<String> {
         let keys: BTreeSet<&String> = on_disk.keys().chain(there.keys()).collect();
         for key in keys {
             let (kept, fresh) = (on_disk.get(key), there.get(key));
+            if resumed.iter().any(|prefix| key.starts_with(prefix.as_str())) {
+                resumed_here += bytes(kept);
+                resumed_there += bytes(fresh);
+                continue;
+            }
             let (kept_parts, fresh_parts): (Option<BTreeSet<u64>>, Option<BTreeSet<u64>>) =
                 match (kept, fresh) {
                     (Some(kept), Some(fresh)) => {
@@ -1403,7 +1453,8 @@ fn compare_caches(live: &Held, booted: &Held) -> Vec<String> {
         }
     }
     if let (Some(here), Some(there)) = (here.bytes, there.bytes)
-        && here + shared_block_bytes != there
+        && here.saturating_sub(resumed_here) + shared_block_bytes
+            != there.saturating_sub(resumed_there)
     {
         found.push(format!("the part cache holds {here} bytes here, {there} on a fresh daemon"));
     }

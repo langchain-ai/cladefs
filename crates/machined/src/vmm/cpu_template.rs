@@ -6,7 +6,8 @@
 //! checks on Linux.
 //!
 //! When `MachineSpec.cpu_template` is empty (`""`), `machined` boots Firecracker in host
-//! passthrough mode and enforces an exact raw host CPU fingerprint match on `RestoreMachine`.
+//! passthrough mode, by default hiding hardware virtualization on x86_64 ([`no_nested_x86_template`]),
+//! and enforces an exact raw host CPU fingerprint match on `RestoreMachine`.
 //! When a portable template is selected (e.g. `"auto"`, `"x86-64-v3"`, `"x86-64-v2"`, `"armv8.0"`,
 //! or a Firecracker static template such as `"T2A"` / `"V1N1"`), `machined`:
 //!
@@ -29,7 +30,8 @@ use tonic::Status;
 /// Validated CPU template selector decoded once from `MachineSpec.cpu_template`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum CpuTemplate {
-    /// Empty / unset: host passthrough with strict raw host CPU fingerprint matching.
+    /// Empty / unset: host passthrough (but for VMX and SVM on x86_64) with strict raw host CPU
+    /// fingerprint matching.
     #[default]
     None,
     /// Recommended portable baseline for the host architecture (`x86-64-v3` on x86_64,
@@ -138,7 +140,8 @@ impl CpuTemplate {
 /// How Firecracker should apply a resolved CPU template before `InstanceStart`.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum FirecrackerCpuConfig {
-    /// Host passthrough: omit `cpu_template` from `PUT /machine-config` and skip `PUT /cpu-config`.
+    /// Host passthrough: omit `cpu_template` from `PUT /machine-config` and skip `PUT /cpu-config`
+    /// (aarch64, whose KVM gives a guest EL2 only when its VMM asks, which Firecracker doesn't).
     Passthrough,
     /// Static Firecracker template passed via `PUT /machine-config` (`"cpu_template": name`).
     Static(&'static str),
@@ -181,9 +184,8 @@ pub(crate) struct HostCpu {
 
 /// Minimum physical address width (bits) exposed by `x86-64-v3` and `x86-64-v2`.
 ///
-/// 42 bits = 4 TiB, which comfortably covers Firecracker's `[512 GiB, 1 TiB)` 64-bit MMIO/DAX
-/// aperture while remaining `<=` AMD Zen+ mobile/APU (43 bits), Intel Xeon (46 bits), AMD Zen 4
-/// (48 bits), and AMD Zen 5 (52 bits).
+/// 42 bits = 4 TiB, leaving 3.5 TiB for pmem above Firecracker's MMIO gap. This fits AMD
+/// Zen+ mobile/APU (43 bits), Intel Xeon (46 bits), AMD Zen 4 (48 bits), and AMD Zen 5 (52 bits).
 const PORTABLE_X86_PHYS_BITS: u32 = 42;
 const PORTABLE_X86_VIRT_BITS: u32 = 48;
 /// Canonical x86_64 leaf 0x1 / 0x80000001 EAX signature (Family 6, Model 63, Stepping 2), matching
@@ -251,6 +253,26 @@ impl HostCpu {
             .map_err(|e| Status::failed_precondition(format!("reading /proc/cpuinfo: {e}")))?;
         let kvm_cpuid = probe_kvm_cpuid()?;
         Self::from_cpuinfo(arch, &cpuinfo, kvm_cpuid)
+    }
+
+    /// Host CPU flags alone do not say what KVM will let Firecracker expose.
+    pub(crate) fn probe_nested() -> Result<Self, Status> {
+        let cpu = Self::probe_with_kvm()?;
+        cpu.require_nesting()?;
+        Ok(cpu)
+    }
+
+    fn require_nesting(&self) -> Result<(), Status> {
+        let supported =
+            [(1, LEAF1_ECX_VMX), (0x8000_0001, EXT1_ECX_SVM)].into_iter().any(|(leaf, mask)| {
+                self.kvm_cpuid.get(&(leaf, 0)).is_some_and(|entry| entry.ecx & mask != 0)
+            });
+        if !supported {
+            return Err(Status::failed_precondition(
+                "nested_virtualization requires KVM to expose VMX or SVM",
+            ));
+        }
+        Ok(())
     }
 
     /// Parses `/proc/cpuinfo` text for `arch` and attaches `kvm_cpuid`.
@@ -333,13 +355,22 @@ impl HostCpu {
 
     /// Resolves `requested` against this host, validates host compatibility, and builds the
     /// Firecracker CPU configuration and fingerprint.
-    pub(crate) fn resolve_and_check(&self, requested: CpuTemplate) -> Result<ResolvedCpu, Status> {
+    pub(crate) fn resolve_and_check(
+        &self,
+        requested: CpuTemplate,
+        nested: bool,
+    ) -> Result<ResolvedCpu, Status> {
         let template = requested.resolve_for_arch(&self.arch)?;
         if template == CpuTemplate::None {
+            let fc_config = if self.arch == "x86_64" && !nested {
+                FirecrackerCpuConfig::Custom(no_nested_x86_template())
+            } else {
+                FirecrackerCpuConfig::Passthrough
+            };
             return Ok(ResolvedCpu {
                 fingerprint: self.raw_fingerprint.clone(),
                 template_name: None,
-                fc_config: FirecrackerCpuConfig::Passthrough,
+                fc_config,
             });
         }
 
@@ -689,6 +720,41 @@ impl HostCpu {
     }
 }
 
+/// CPUID.01H:ECX's VMX bit (Intel).
+const LEAF1_ECX_VMX: u32 = 1 << 5;
+/// CPUID.80000001H:ECX's SVM bit (AMD).
+const EXT1_ECX_SVM: u32 = 1 << 2;
+
+/// The custom CPU template (`PUT /cpu-config`) of an x86_64 machine with no `cpu_template`: the
+/// host's CPU as Firecracker passes it through, its physical address width included (which a disk
+/// past a portable template's 3.5 TiB needs), but for VMX and SVM, which Firecracker's CPUID
+/// normalization leaves set when the host's KVM allows nesting (board 17371). KVM lets a guest
+/// enable neither unless its CPUID has it. A guest's nested guest creates its VM's shadow MMU,
+/// and KVM then allocates ~10 bytes a page of every memslot at once (`rmap`, `write_count`): ~26
+/// GiB for a 10 TiB DAX window, which neither cladefsd's governor nor the VM's cgroup bounds.
+/// Only explicit, bounded nested guests bypass this mask (`checks::plan`).
+///
+/// Leaves 0x1 and 0x80000001 are in every x86_64 CPU's CPUID, so Firecracker always finds them;
+/// their KVM flags are 0 (neither is indexed by subleaf).
+fn no_nested_x86_template() -> Value {
+    json!({
+        "cpuid_modifiers": [
+            {
+                "leaf": "0x1",
+                "subleaf": "0x0",
+                "flags": 0,
+                "modifiers": [{ "register": "ecx", "bitmap": keep_mask_bitmap32(!LEAF1_ECX_VMX) }],
+            },
+            {
+                "leaf": "0x80000001",
+                "subleaf": "0x0",
+                "flags": 0,
+                "modifiers": [{ "register": "ecx", "bitmap": keep_mask_bitmap32(!EXT1_ECX_SVM) }],
+            },
+        ]
+    })
+}
+
 /// ARMv8.0-A portable baseline custom CPU template (`PUT /cpu-config` on aarch64), masking
 /// ARMv8.1+ optional ID register extensions (same register IDs and masks as Firecracker's V1N1
 /// baseline: SVE, DIT, SHA3/SHA512, SM3/SM4, FHM, FlagM, RNG, DPB2, JSCVT, FCMA, LRCPC2, BF16,
@@ -963,4 +1029,88 @@ fn probe_kvm_cpuid() -> Result<BTreeMap<(u32, u32), KvmCpuidEntry>, Status> {
 #[cfg(not(target_arch = "x86_64"))]
 fn probe_kvm_cpuid() -> Result<BTreeMap<(u32, u32), KvmCpuidEntry>, Status> {
     Ok(BTreeMap::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A host CPU of `arch` with no KVM CPUID probed (as `probe_cpuinfo_only` finds it).
+    fn host(arch: &str) -> HostCpu {
+        let cpuinfo = match arch {
+            "x86_64" => {
+                "vendor_id\t: AuthenticAMD\ncpu family\t: 25\nmodel\t\t: 1\nstepping\t: 1\n"
+            }
+            _ => {
+                "CPU implementer\t: 0x41\nCPU architecture: 8\nCPU variant\t: 0x3\nCPU part\t: \
+                 0xd0c\nCPU revision\t: 1\n"
+            }
+        };
+        HostCpu::from_cpuinfo(arch, cpuinfo, BTreeMap::new()).unwrap()
+    }
+
+    /// What Firecracker makes of a register of value `value` under a template's `bitmap`.
+    fn apply(bitmap: &str, value: u32) -> u32 {
+        let bits = bitmap.strip_prefix("0b").unwrap();
+        assert_eq!(bits.len(), 32, "{bitmap}");
+        bits.chars().rev().enumerate().fold(value, |v, (bit, c)| match c {
+            'x' => v,
+            '0' => v & !(1 << bit),
+            '1' => v | (1 << bit),
+            _ => panic!("{bitmap}"),
+        })
+    }
+
+    #[test]
+    fn nesting_requires_kvm_virtualization_bits_in_the_right_leaf() {
+        let mut cpu = host("x86_64");
+        assert!(cpu.require_nesting().is_err());
+        for (leaf, bit) in [(1, 5), (0x8000_0001, 2)] {
+            cpu.kvm_cpuid.clear();
+            cpu.kvm_cpuid
+                .insert((leaf, 0), KvmCpuidEntry { ecx: !(1 << bit), ..Default::default() });
+            assert!(cpu.require_nesting().is_err());
+            cpu.kvm_cpuid.insert((leaf, 0), KvmCpuidEntry { ecx: 1 << bit, ..Default::default() });
+            cpu.require_nesting().unwrap();
+        }
+    }
+
+    // Board 17371: with no cpu_template, an x86_64 guest saw VMX or SVM, and its nested guest
+    // made KVM allocate ~10 bytes a page of its multi-TiB windows outside every budget.
+    #[test]
+    fn host_passthrough_hides_only_hardware_virtualization() {
+        let x86 = host("x86_64");
+        let nested = x86.resolve_and_check(CpuTemplate::None, true).unwrap();
+        assert_eq!(nested.fc_config, FirecrackerCpuConfig::Passthrough);
+        let resolved = x86.resolve_and_check(CpuTemplate::None, false).unwrap();
+        assert_eq!(resolved.fingerprint, x86.raw_fingerprint, "restores still match the host");
+        assert_eq!(resolved.template_name, None);
+        let FirecrackerCpuConfig::Custom(config) = resolved.fc_config else {
+            panic!("{:?}", resolved.fc_config);
+        };
+        let object = config.as_object().unwrap();
+        assert_eq!(object.keys().collect::<Vec<_>>(), ["cpuid_modifiers"], "no MSR or register");
+        let mut changed = BTreeMap::new();
+        for leaf in config["cpuid_modifiers"].as_array().unwrap() {
+            let id = (leaf["leaf"].as_str().unwrap(), leaf["subleaf"].as_str().unwrap());
+            assert_eq!(leaf["flags"], 0, "{id:?}");
+            for modifier in leaf["modifiers"].as_array().unwrap() {
+                let register = modifier["register"].as_str().unwrap();
+                let bitmap = modifier["bitmap"].as_str().unwrap();
+                // Every bit the host has passes through, but for the one cleared.
+                changed.insert((id, register), !apply(bitmap, u32::MAX) | apply(bitmap, 0));
+            }
+        }
+        // Nothing else: no address width (0x80000008), no signature, no other feature.
+        let expected = BTreeMap::from([
+            ((("0x1", "0x0"), "ecx"), LEAF1_ECX_VMX),
+            ((("0x80000001", "0x0"), "ecx"), EXT1_ECX_SVM),
+        ]);
+        assert_eq!(changed, expected);
+
+        let arm = host("aarch64");
+        let resolved = arm.resolve_and_check(CpuTemplate::None, false).unwrap();
+        assert_eq!(resolved.fc_config, FirecrackerCpuConfig::Passthrough);
+        assert_eq!(resolved.fingerprint, arm.raw_fingerprint);
+    }
 }

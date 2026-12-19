@@ -51,6 +51,7 @@ trait Erased: Send + Sync + 'static {
     fn rewrites_spaced(&self) -> bool;
     fn now(&self) -> u64;
     fn pause(&self, failures: u32) -> BoxFuture<'_, ()>;
+    fn stopping(&self) -> BoxFuture<'_, ()>;
     fn random_u64(&self) -> u64;
     fn ratchet(&self) -> &formats::Ratchet;
     fn storage_for(&self, cell: crate::layout::CellId) -> BoxFuture<'_, Result<u32, crate::Error>>;
@@ -139,6 +140,10 @@ impl<B: Bucket> Erased for B {
 
     fn pause(&self, failures: u32) -> BoxFuture<'_, ()> {
         Box::pin(Bucket::pause(self, failures))
+    }
+
+    fn stopping(&self) -> BoxFuture<'_, ()> {
+        Box::pin(Bucket::stopping(self))
     }
 
     fn random_u64(&self) -> u64 {
@@ -257,6 +262,10 @@ impl Bucket for AnyBucket {
 
     fn random_u64(&self) -> u64 {
         self.0.random_u64()
+    }
+
+    fn stopping(&self) -> impl Future<Output = ()> + Send {
+        self.0.stopping()
     }
 
     fn ratchet(&self) -> &formats::Ratchet {

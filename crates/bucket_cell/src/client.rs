@@ -260,27 +260,6 @@ tokio::task_local! {
     /// or response body read error) so internal `object_store` SDK retries (e.g. S3
     /// `bulk_delete_request` retrying a 504) never hide an ambiguous attempt (review 479 #3029).
     static TRACKED_DELETE_AMBIGUOUS: Arc<std::sync::atomic::AtomicBool>;
-
-    /// Last `x-ms-copy-status` response header seen on a bucket request inside
-    /// [`tracking_copy_status`] so Azure async `CopyBlob` callers wait for copy completion before
-    /// deleting the staging blob or acknowledging durability (review 865 #5072).
-    static TRACKED_COPY_STATUS: Arc<std::sync::Mutex<Option<String>>>;
-}
-
-/// cladefs: runs `fut` while capturing the latest `x-ms-copy-status` response header observed on
-/// successful bucket requests through [`Connector`] (review 865 #5072).
-pub(crate) async fn tracking_copy_status<T>(
-    status: Arc<std::sync::Mutex<Option<String>>>,
-    fut: impl Future<Output = T>,
-) -> T {
-    TRACKED_COPY_STATUS.scope(status, fut).await
-}
-
-fn note_tracked_copy_status(value: &str) {
-    // Outside a tracked Azure CopyBlob scope: no caller is awaiting copy status.
-    let _ = TRACKED_COPY_STATUS.try_with(|slot| {
-        *slot.lock().unwrap() = Some(value.to_ascii_lowercase());
-    });
 }
 
 /// cladefs: runs `fut` while marking `ambiguous` if any HTTP request to the bucket through
@@ -700,6 +679,74 @@ fn stalled(stall: Duration) -> HttpError {
     HttpError::new(HttpErrorKind::Timeout, Stalled(stall))
 }
 
+/// Maximum response body size buffered by [`response_text_watched`] for small XML/error replies.
+const MAX_WATCHED_TEXT_BYTES: usize = 1 << 20;
+
+/// Executes `request` with `body` sliced through [`Sending`] under the progress-based `stall`
+/// timeout (matching [`Watched`]), updating `clock` with the response `Date` header when present
+/// (board 17253).
+pub(crate) async fn execute_watched(
+    client: &reqwest::Client,
+    mut request: reqwest::Request,
+    body: Bytes,
+    stall: Duration,
+    clock: &crate::clock::Served,
+    bucket: &str,
+) -> Result<reqwest::Response, HttpError> {
+    let dated = names(bucket, request.url());
+    let progress = Arc::new(Progress::new());
+    let body = Sending {
+        body: HttpRequestBody::from(body),
+        slice: Bytes::new(),
+        progress: progress.clone(),
+    };
+    *request.body_mut() = Some(reqwest::Body::wrap(body));
+    let response = std::pin::pin!(client.execute(request));
+    let stalls = std::pin::pin!(progress.stalls(stall));
+    let response = match futures::future::select(response, stalls).await {
+        Either::Left((Ok(response), _)) => response,
+        Either::Left((Err(err), _)) => return Err(http_error(err)),
+        Either::Right(((), _)) => return Err(stalled(stall)),
+    };
+    if let Some(date) = response.headers().get(reqwest::header::DATE).filter(|_| dated) {
+        clock.heard(date.as_bytes(), std::time::Instant::now());
+    }
+    Ok(response)
+}
+
+/// Reads a bounded UTF-8 response body (XML control reply or error message) under the `stall`
+/// timeout so a stalled direct-`reqwest` response can never hang indefinitely (board 17253).
+pub(crate) async fn response_text_watched(
+    mut response: reqwest::Response,
+    stall: Duration,
+) -> Result<String, HttpError> {
+    let mut bytes = Vec::new();
+    loop {
+        let chunk = std::pin::pin!(response.chunk());
+        let timer = std::pin::pin!(tokio::time::sleep(stall));
+        match futures::future::select(chunk, timer).await {
+            Either::Left((Ok(Some(data)), _)) => {
+                if bytes.len().saturating_add(data.len()) > MAX_WATCHED_TEXT_BYTES {
+                    return Err(HttpError::new(
+                        HttpErrorKind::Decode,
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!(
+                                "S3 response body exceeded {MAX_WATCHED_TEXT_BYTES} byte limit"
+                            ),
+                        ),
+                    ));
+                }
+                bytes.extend_from_slice(&data);
+            }
+            Either::Left((Ok(None), _)) => break,
+            Either::Left((Err(err), _)) => return Err(http_error(err)),
+            Either::Right(((), _)) => return Err(stalled(stall)),
+        }
+    }
+    String::from_utf8(bytes).map_err(|err| HttpError::new(HttpErrorKind::Decode, err))
+}
+
 /// reqwest's client, whose requests time out once they stall, and the dates of whose responses to
 /// `bucket`'s own requests `clock` hears.
 #[derive(Debug)]
@@ -749,14 +796,6 @@ impl object_store::client::HttpService for Watched {
         // As it arrived, headers read: a failure's response is dated as well as any.
         if let Some(date) = response.headers().get(reqwest::header::DATE).filter(|_| dated) {
             self.clock.heard(date.as_bytes(), std::time::Instant::now());
-        }
-        if dated
-            && response.status().is_success()
-            && let Some(copy_status) = response.headers().get("x-ms-copy-status")
-        {
-            // Lossy conversion preserves any non-ASCII header as a non-"success" value so callers
-            // fail closed instead of mistaking a malformed header for an absent one.
-            note_tracked_copy_status(&String::from_utf8_lossy(copy_status.as_bytes()));
         }
         // Outside a tracked DELETE's scope: none to mark.
         let tracked_ambiguous =

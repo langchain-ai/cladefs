@@ -62,6 +62,64 @@ impl Storage {
     /// The size of the blocks storage is read and written in. Storage sizes are multiples of it.
     pub const BLOCK_SIZE: u32 = host_cell::BLOCK_SIZE;
 
+    /// Read a standalone disk from a pinned snapshot when all commits are in its
+    /// bucket. Ephemeral disks, local WALs and older buckets need the directory.
+    pub async fn read_disk_on(
+        host: &Arc<cladefs_core::Host>,
+        path: &Path,
+    ) -> Result<DeviceHolder, Error> {
+        let keeping = Self::keeping_on(host)?;
+        let dir = path.to_owned();
+        let owner = host.clone();
+        let snapshot = on_bucket_runtime_on(host, async move {
+            if host_fs::blocking_async(|| host_cell::is_ephemeral(&dir)).await? {
+                return Ok(None);
+            }
+            let cache = keeping.cache.clone();
+            let Some((meta, bucket)) =
+                host_cell::inspect_with_bucket_on(&owner, &dir, keeping).await?
+            else {
+                return Ok(None);
+            };
+            if meta.kind.is_some_and(|kind| kind != bucket_cell::cell::Kind::Disk) {
+                return Err(cladefs_core::Errno::EINVAL.into());
+            }
+            if !meta.durability.is_some_and(|s| s.current_in_bucket(meta.committed))
+                || !cladefs_core::ReadOnlyCell::supported(&bucket, meta.cell).await?
+            {
+                return Ok(None);
+            }
+            let reader = cladefs_core::ReadOnlyCell::open(
+                owner,
+                bucket,
+                meta.cell,
+                bucket_cell::cell::Kind::Disk,
+                None,
+                cache,
+            )
+            .await?;
+            Ok(Some(VersionDevice::snapshot(reader).map_err(Error::new)?))
+        })
+        .await?;
+        match snapshot {
+            Some(device) => Ok(DeviceHolder::new(device)),
+            None => {
+                let storage = Self::open_on(host, path).await?;
+                let cell = storage
+                    .open_cell_weak()
+                    .and_then(|weak| weak.upgrade())
+                    .ok_or(cladefs_core::Errno::EIO)?;
+                let kind = cell.kind();
+                drop(cell);
+                if kind.is_some_and(|kind| kind != bucket_cell::cell::Kind::Disk) {
+                    storage.close().await;
+                    return Err(cladefs_core::Errno::EINVAL.into());
+                }
+                Ok(storage.into_device())
+            }
+        }
+    }
+
     /// The image at `path` opened on `host`.
     pub async fn open_on(
         host: &Arc<cladefs_core::Host>,

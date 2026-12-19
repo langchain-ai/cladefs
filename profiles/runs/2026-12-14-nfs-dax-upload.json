@@ -1,5 +1,5 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "id": "2026-12-14-nfs-dax-upload",
   "recorded_at": "2026-12-14T04:26:41Z",
   "kind": "benchmark",

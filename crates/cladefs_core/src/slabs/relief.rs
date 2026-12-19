@@ -309,8 +309,11 @@ fn relief_bytes(arena: &Arena, starved: Starved, pages: u16) -> u64 {
         Starved::Arena => {
             let state = arena.state.lock().unwrap();
             let need = state.need(pages);
-            let cap = state.cap.unwrap_or(0);
-            let overshoot = (state.populated + need).saturating_sub(cap);
+            let (cap, used) = match &state.budget {
+                Some(budget) => (budget.limit, *budget.used.lock().unwrap()),
+                None => (state.cap.unwrap_or(0), state.populated),
+            };
+            let overshoot = (used + need).saturating_sub(cap);
             (cap, overshoot)
         }
         Starved::Total => {
@@ -349,10 +352,35 @@ fn relieve_pass(node: &Arc<Node>, evict: &mut impl FnMut(Option<ArenaId>, u64) -
             continue;
         }
         let target = relief_bytes(&arena, Starved::Arena, pages);
-        let freed = {
+        let mut freed = {
             let _relieving = RelievingGuard::enter(node, Relieving::Arena(arena.id));
             evict(Some(arena.id), target)
         };
+        // A cold reader may have nothing to evict while a sibling holds the tenant's pages.
+        let budget = arena.state.lock().unwrap().budget.clone();
+        if let Some(budget) = budget {
+            for peer in node.all() {
+                if freed >= target || !wants_relief(&arena, Starved::Arena, pages) {
+                    break;
+                }
+                if peer.id == arena.id
+                    || !peer
+                        .state
+                        .lock()
+                        .unwrap()
+                        .budget
+                        .as_ref()
+                        .is_some_and(|b| Arc::ptr_eq(b, &budget))
+                {
+                    continue;
+                }
+                let _relieving = RelievingGuard::enter(node, Relieving::Arena(peer.id));
+                peer.release_spares();
+                if wants_relief(&arena, Starved::Arena, pages) {
+                    freed += evict(Some(peer.id), target - freed);
+                }
+            }
+        }
         if relieved_arena(&arena, freed, pages) {
             node.pulse();
         }

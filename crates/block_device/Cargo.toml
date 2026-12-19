@@ -25,4 +25,5 @@ workspace = true
 
 [dev-dependencies]
 block_device = { path = ".", features = ["testing"] }
+fuzz_engine.workspace = true
 rand.workspace = true

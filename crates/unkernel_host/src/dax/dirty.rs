@@ -6,12 +6,13 @@
 //! at the disk. V8 rearms pages *before* returning them, so the host must keep
 //! the report until the backend has acknowledged the whole commit.
 
-use super::{DAX_MAX_LINEAR_BYTES, DAX_PAGE_SIZE, DaxMemoryLayout};
+use super::{
+    DAX_MAX_LINEAR_BYTES, DAX_PAGE_SIZE, DaxFaultCb, DaxMemory, DaxMemoryLayout, DaxOptions,
+};
 use anyhow::{Result, ensure};
 use std::ffi::c_void;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
-use v8_wasm::{DaxOptions, V8wDaxFaultCb, WasmMemory};
 
 /// Keep the fast list large enough for 4 GiB of writes or twice the reclaim
 /// budget. Without reclaim, allow a burst across the whole window (board 17016).
@@ -79,7 +80,9 @@ impl DirtyPages {
     }
 
     /// Only a demand fault that could not populate memory or a lost report
-    /// invalidates the image. Storage errors never enter this latch.
+    /// invalidates the image. A transient storage error enters this latch only
+    /// once its fault has waited it out for [`super::FAULT_RETRY_BUDGET`], or
+    /// was told to stop waiting (board 17375); a commit's never does.
     pub fn fault_failed(&self, message: String) {
         self.fatal_err.get_or_init(|| message);
     }
@@ -90,7 +93,7 @@ impl DirtyPages {
 
     pub fn options(
         &self,
-        fault_cb: V8wDaxFaultCb,
+        fault_cb: DaxFaultCb,
         fault_ctx: *mut c_void,
         read_only: bool,
     ) -> DaxOptions {
@@ -100,7 +103,7 @@ impl DirtyPages {
             state_table: self.state_table.as_ptr().cast_mut().cast(),
             state_table_len: self.state_table.len(),
             dirty_list: self.list.as_ptr().cast_mut().cast(),
-            dirty_count: self.count.as_ptr(),
+            dirty_count: self.count.as_ref() as *const AtomicU32,
             dirty_cap: self.list.len() as u32,
             fault_cb,
             fault_ctx,
@@ -161,7 +164,7 @@ pub trait DirtyReport {
     fn end(&self);
 }
 
-impl DirtyReport for WasmMemory {
+impl DirtyReport for DaxMemory {
     fn begin(&self, pfns: &mut [u32]) -> usize {
         self.begin_dax_commit(pfns)
     }

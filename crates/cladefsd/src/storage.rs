@@ -82,7 +82,7 @@ pub(super) fn upload_closed() -> bool {
 /// daemon's cells and their objects.
 #[cfg(any(test, madsim))]
 pub(super) fn use_bucket_on(daemon: &Arc<Daemon>, bucket: impl Into<Arc<RoutedBucket>>) {
-    let bucket = bucket.into();
+    let bucket = Arc::new(daemon.host.host_cells().routed(bucket.into().for_host()));
     let url = cladefs_core::host_cell::host_bucket_url_on(&daemon.host)
         .unwrap_or_else(|| "memory:///cells".to_owned());
     cladefs_core::host_cell::use_bucket_on(&daemon.host, &url, bucket.clone());
@@ -106,25 +106,35 @@ pub(super) fn part_cache(daemon: &Daemon) -> Result<Option<Arc<Cache>>, Errno> {
 pub(super) const DEFAULT_PART_CACHE_BYTES: u64 = u64::MAX;
 
 /// Opens `daemon`'s part cache explicitly over `dirs` with aggregate `capacity` (used by TOML
-/// `boot_with_config` via `DiskPool`).
-pub(super) fn open_part_cache_with(
+/// `boot_with_config` via `DiskPool` or explicit `[disk].part_cache_dirs`).
+pub(super) async fn open_part_cache_with(
     daemon: &Daemon,
     dirs: &[PathBuf],
     capacity: u64,
+    cross_device: bool,
 ) -> Result<Option<Arc<Cache>>, String> {
-    let mut opened = daemon.part_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(cache) = &*opened {
-        return Ok(cache.clone());
+    {
+        let mut opened =
+            daemon.part_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cache) = &*opened {
+            return Ok(cache.clone());
+        }
+        if dirs.is_empty() {
+            return Ok(opened.insert(None).clone());
+        }
     }
-    if dirs.is_empty() {
-        return Ok(opened.insert(None).clone());
+    let cache = if cross_device {
+        Cache::open_all_on_cross_device(daemon.host.bucket_host(), dirs, capacity).await
+    } else {
+        Cache::open_all_on(daemon.host.bucket_host(), dirs, capacity).await
     }
-    let cache = local_cell::upload::blocking(|| {
-        Cache::open_all_on(daemon.host.bucket_host(), dirs, capacity)
-    })
     .map_err(|err| {
         let shown = dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(":");
         format!("part cache ({shown}): {err}")
     })?;
+    let mut opened = daemon.part_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(existing) = &*opened {
+        return Ok(existing.clone());
+    }
     Ok(opened.insert(Some(Arc::new(cache))).clone())
 }

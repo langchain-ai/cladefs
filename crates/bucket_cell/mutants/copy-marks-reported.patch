@@ -1,0 +1,14 @@
+# Count the collector's own retirement marks as deleted objects of a surviving copy (board 17642).
+# Killer: sim::versions_mirrored_across_regions
+--- a/crates/bucket_cell/src/collector.rs
++++ b/crates/bucket_cell/src/collector.rs
+@@ -655,7 +655,8 @@ impl Collector {
+         if !whole {
+             if prune_marks && !marks.is_empty() {
+                 bucket::delete_all(own, &marks.into_iter().collect::<Vec<_>>()).await?;
+-                // As for whole copies, charge and observe the marks but omit them from Report.
++                report.deleted += mark_metas.len();
++                report.deleted_bytes += mark_metas.iter().map(|meta| meta.size).sum::<u64>();
+                 self.observe_copy(own, cell, &listed, false, &mark_metas);
+             } else {
+                 self.observe_copy(own, cell, &listed, false, &[]);

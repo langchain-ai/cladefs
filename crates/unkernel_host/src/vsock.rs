@@ -788,6 +788,12 @@ impl GuestQueue {
         Some(pkt.len())
     }
 
+    fn pop(&mut self) -> Option<Vec<u8>> {
+        let pkt = self.packets.pop_front()?;
+        self.bytes = self.bytes.saturating_sub(pkt.len());
+        Some(pkt)
+    }
+
     fn clear(&mut self) {
         self.packets.clear();
         self.bytes = 0;
@@ -854,6 +860,36 @@ impl VsockHost {
         i32::try_from(len).unwrap_or(i32::MAX)
     }
 
+    /// Peeks the next queued host -> guest virtio-vsock packet (`44-byte header + payload`)
+    /// without removing it, so transports can apply backpressure before popping.
+    pub fn peek_to_guest_packet(&self) -> Option<&[u8]> {
+        self.to_guest.packets.front().map(Vec::as_slice)
+    }
+
+    /// Pops the next queued host -> guest virtio-vsock packet (`44-byte header + payload`) for
+    /// transports that deliver raw packets directly (such as `wasm2c` `--vsock-fd` or
+    /// `kw_w2c_vsock_deliver`).
+    pub fn pop_to_guest_packet(&mut self) -> Option<Vec<u8>> {
+        self.to_guest.pop()
+    }
+
+    /// Processes a raw guest -> host virtio-vsock packet (`hdr44` + `payload`) without reading
+    /// from Wasm linear memory. Enforces the same trust-boundary bounds as [`Self::driver_send`].
+    pub fn handle_raw_guest_packet(&mut self, hdr44: &[u8], payload: &[u8]) -> (i32, bool) {
+        if hdr44.len() != VSOCK_HEADER_SIZE {
+            return (ERR_EINVAL, false);
+        }
+        let Some(h) = VsockHeader::decode(hdr44) else {
+            return (ERR_EINVAL, false);
+        };
+        if payload.len() > MAX_GUEST_TX_PAYLOAD || usize::try_from(h.len) != Ok(payload.len()) {
+            return (ERR_EINVAL, false);
+        }
+        let before = self.to_guest.len();
+        self.on_guest_packet(h, payload);
+        (0, self.to_guest.len() > before)
+    }
+
     /// Processes a packet sent from the guest (`wasm_driver_vsock_send`).
     /// Returns `true` if one or more reply packets were queued for the guest (IRQ needed).
     pub fn driver_send(
@@ -880,9 +916,7 @@ impl VsockHost {
         } else {
             &[]
         };
-        let before = self.to_guest.len();
-        self.on_guest_packet(h, payload);
-        (0, self.to_guest.len() > before)
+        self.handle_raw_guest_packet(hdr_bytes, payload)
     }
 
     /// Starts a host -> guest vsock connection to `remote_port`.
@@ -1148,7 +1182,14 @@ impl VsockHost {
                             notify: Arc::clone(&self.notify),
                             closed: false,
                         };
-                        if reply.send(Ok(stream)).is_err() {
+                        if let Err(std::sync::mpsc::SendError(Ok(mut stream))) =
+                            reply.send(Ok(stream))
+                        {
+                            // Caller timed out and dropped `rx`: disarm `Drop` so releasing
+                            // `stream` never re-entrantly invokes `notify(Close)` while
+                            // `self` is borrowed; `reset_conn` below handles teardown.
+                            stream.closed = true;
+                            drop(stream);
                             self.reset_conn(key, io::ErrorKind::ConnectionAborted);
                             return;
                         }
@@ -1388,4 +1429,54 @@ fn drain_eventfd(fd: RawFd) {
     let mut val: u64 = 0;
     // SAFETY: Reading an 8-byte counter from a valid non-blocking eventfd.
     let _ = unsafe { libc::read(fd, (&raw mut val).cast(), std::mem::size_of::<u64>()) };
+}
+
+#[cfg(test)]
+#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn late_connect_response_after_dropped_rx_does_not_reenter_notify() {
+        let reentered = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&reentered);
+        let mut host = VsockHost::new(
+            true,
+            Arc::new(move |_| {
+                flag.store(true, Ordering::SeqCst);
+            }),
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        assert!(host.start_connect(5641, Duration::from_secs(5), tx));
+        let req_pkt = host.pop_to_guest_packet().expect("OP_REQUEST");
+        let req_hdr = VsockHeader::decode(&req_pkt).expect("decode OP_REQUEST");
+        // Simulate caller timing out and dropping `rx` before the guest responds.
+        drop(rx);
+
+        let resp_pkt = VsockHeader {
+            src_cid: VSOCK_GUEST_CID,
+            dst_cid: VSOCK_HOST_CID,
+            src_port: req_hdr.dst_port,
+            dst_port: req_hdr.src_port,
+            len: 0,
+            sock_type: VSOCK_TYPE_STREAM,
+            op: VSOCK_OP_RESPONSE,
+            flags: 0,
+            buf_alloc: DEFAULT_BUF_ALLOC,
+            fwd_cnt: 0,
+        }
+        .encode_packet(&[]);
+
+        let (rc, queued) = host.handle_raw_guest_packet(&resp_pkt[..VSOCK_HEADER_SIZE], &[]);
+        assert_eq!(rc, 0);
+        assert!(queued);
+        assert!(
+            !reentered.load(Ordering::SeqCst),
+            "dropping undelivered VsockStream must not re-entrantly invoke notify"
+        );
+        let rst_pkt = host.peek_to_guest_packet().expect("OP_RST queued");
+        let rst_hdr = VsockHeader::decode(rst_pkt).expect("decode OP_RST");
+        assert_eq!(rst_hdr.op, VSOCK_OP_RST);
+    }
 }

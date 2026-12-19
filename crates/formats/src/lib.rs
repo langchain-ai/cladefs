@@ -18,9 +18,9 @@
 //! rises, `current` never falls, and no case of the corpus changes.
 //!
 //! Upgrade ratchets ([`gates::Gates`], [`gates::Ratchet`]) are kept separate from golden-corpus
-//! pinning: each bucket stores just two linear monotonic versions — `storage` (for all host
-//! binaries) and `fxfs` (for guest Linux kernels) — so partial upgrades and rollbacks remain safe
-//! without per-format gate knobs.
+//! pinning: each bucket stores one active monotonic `storage` version (for all host binaries),
+//! alongside the retired `fxfs 66` compatibility line, so partial upgrades and rollbacks remain
+//! safe without per-format gate knobs.
 
 extern crate self as formats;
 
@@ -34,6 +34,21 @@ pub mod golden;
 pub use fingerprint::TypeFingerprint;
 pub use formats_macros::TypeFingerprint;
 pub use gates::{GateError, Gates, Ratchet};
+
+/// Parse the ASCII decimal digits after an exact prefix. A sign is never part of a format.
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+pub fn header_version(line: &str, prefix: &str) -> Option<u32> {
+    parse_u32(line.strip_prefix(prefix)?)
+}
+
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+fn parse_u32(digits: &str) -> Option<u32> {
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    // None rejects a format outside the range of a u32.
+    digits.parse().ok()
+}
 
 /// A family of formats, and the versions of it this build reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -85,6 +85,12 @@ pub(super) fn exercise(device: &str, window: u64, role: &str) {
     for boundary in [64 * page, 2 << 20, 64 * 64 * page, SECTION, 1 << 32, window / 2] {
         offsets.extend([boundary - page, boundary]);
     }
+    // Cross the old pmem limit and each KVM slot boundary (including page index 2^31).
+    for boundary in [512 << 30, 4 << 40, 8 << 40] {
+        if boundary < window {
+            offsets.extend([boundary - page, boundary]);
+        }
+    }
     assert_eq!(disk_window(window).made, 0, "eager mapping at boot");
     probe(&disk, window, &offsets, writing);
     assert_eq!(disk_window(window).made, 0, "block I/O built struct pages");

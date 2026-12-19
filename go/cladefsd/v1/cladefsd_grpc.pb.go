@@ -111,6 +111,7 @@ const (
 	Cladefsd_ShareVersion_FullMethodName              = "/cladefs.cladefsd.v1.Cladefsd/ShareVersion"
 	Cladefsd_SyncCell_FullMethodName                  = "/cladefs.cladefsd.v1.Cladefsd/SyncCell"
 	Cladefsd_StatCell_FullMethodName                  = "/cladefs.cladefsd.v1.Cladefsd/StatCell"
+	Cladefsd_GetCellDiskUsage_FullMethodName          = "/cladefs.cladefsd.v1.Cladefsd/GetCellDiskUsage"
 	Cladefsd_ListCells_FullMethodName                 = "/cladefs.cladefsd.v1.Cladefsd/ListCells"
 	Cladefsd_GetCounters_FullMethodName               = "/cladefs.cladefsd.v1.Cladefsd/GetCounters"
 	Cladefsd_GetStats_FullMethodName                  = "/cladefs.cladefsd.v1.Cladefsd/GetStats"
@@ -150,6 +151,7 @@ const (
 	Cladefsd_StopNfs_FullMethodName                   = "/cladefs.cladefsd.v1.Cladefsd/StopNfs"
 	Cladefsd_ListNfsExports_FullMethodName            = "/cladefs.cladefsd.v1.Cladefsd/ListNfsExports"
 	Cladefsd_ServeVmCells_FullMethodName              = "/cladefs.cladefsd.v1.Cladefsd/ServeVmCells"
+	Cladefsd_VerifyDiskDax_FullMethodName             = "/cladefs.cladefsd.v1.Cladefsd/VerifyDiskDax"
 )
 
 // CladefsdClient is the client API for Cladefsd service.
@@ -220,8 +222,11 @@ type CladefsdClient interface {
 	// bucket: the cell's head names it once its commit is uploaded, behind. Forks are made of a
 	// version on any host (ForkCell's `version`, a VM snapshot's restores).
 	MakeVersion(ctx context.Context, in *MakeVersionRequest, opts ...grpc.CallOption) (*MakeVersionResponse, error)
-	// Lists the versions of a cell: those its head names, then those made here not yet
-	// uploaded.
+	// Lists the versions of a cell, oldest first. When this host holds a copy of the cell, returns
+	// those its head names followed by those made here not yet uploaded. When this host has no local
+	// copy, reads the cell's head in the bucket as of the call and returns the versions it names
+	// (all `uploaded`), taking no placement, fencing no writer, and leaving no copy on this host;
+	// returns NOT_FOUND (ENOENT) if the cell has no live branch in the bucket.
 	ListVersions(ctx context.Context, in *ListVersionsRequest, opts ...grpc.CallOption) (*ListVersionsResponse, error)
 	// Drops versions of a cell. What forks of one inherited stays until they go.
 	DropVersions(ctx context.Context, in *DropVersionsRequest, opts ...grpc.CallOption) (*DropVersionsResponse, error)
@@ -238,6 +243,9 @@ type CladefsdClient interface {
 	// many extents it holds; of one none has, the daemon opens it to say, as a VM's would, taking its
 	// branch's head, and closes it again: time, and memory till then, as its extents (TASK-454).
 	StatCell(ctx context.Context, in *StatCellRequest, opts ...grpc.CallOption) (*StatCellResponse, error)
+	// Reports the local disk governor's charge without opening the cell, recovering its
+	// log or contacting the bucket. A directory not yet counted is inventoried once.
+	GetCellDiskUsage(ctx context.Context, in *GetCellDiskUsageRequest, opts ...grpc.CallOption) (*GetCellDiskUsageResponse, error)
 	// Lists the cells the daemon serves: those VM processes write, and those it has open for its own
 	// work, with what StatCell says of each (TASK-50.5).
 	ListCells(ctx context.Context, in *ListCellsRequest, opts ...grpc.CallOption) (*ListCellsResponse, error)
@@ -483,6 +491,17 @@ type CladefsdClient interface {
 	// the VM's lifetime. Half-closing or cancelling the request stream (or daemon drain) stops the
 	// listener, unlinks the socket, and closes the response stream.
 	ServeVmCells(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[ServeVmCellsRequest, ServeVmCellsResponse], error)
+	// Verifies the F_DISK guest-dirty tracking contract on an attached DAX disk cell (Linux only):
+	// drains queued async commits, scans every live private anonymous page in the VM process's DAX
+	// window via PAGEMAP_SCAN, reads live bytes via process_vm_readv, and compares them
+	// byte-for-byte against the committed BlockDevice state. Returns mismatch counts and exact disk
+	// offsets + byte samples for any untracked DAX mutation. Read-only on both VM and cell state.
+	// A block the guest's filesystem freed may hold stores it never had to flush (an unlinked
+	// file's), which the daemon can't tell from lost ones until the guest discards the block: a
+	// guest discards its free space (FITRIM) before asking, so that only blocks in use are checked.
+	// NOT_FOUND (ENOENT) if no live VM connection holds the cell; INVALID_ARGUMENT (EINVAL) if the
+	// cell is not attached as an F_DISK DAX window; FAILED_PRECONDITION (ENOTSUP) outside Linux.
+	VerifyDiskDax(ctx context.Context, in *VerifyDiskDaxRequest, opts ...grpc.CallOption) (*VerifyDiskDaxResponse, error)
 }
 
 type cladefsdClient struct {
@@ -657,6 +676,16 @@ func (c *cladefsdClient) StatCell(ctx context.Context, in *StatCellRequest, opts
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(StatCellResponse)
 	err := c.cc.Invoke(ctx, Cladefsd_StatCell_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *cladefsdClient) GetCellDiskUsage(ctx context.Context, in *GetCellDiskUsageRequest, opts ...grpc.CallOption) (*GetCellDiskUsageResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetCellDiskUsageResponse)
+	err := c.cc.Invoke(ctx, Cladefsd_GetCellDiskUsage_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -1056,6 +1085,16 @@ func (c *cladefsdClient) ServeVmCells(ctx context.Context, opts ...grpc.CallOpti
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type Cladefsd_ServeVmCellsClient = grpc.BidiStreamingClient[ServeVmCellsRequest, ServeVmCellsResponse]
 
+func (c *cladefsdClient) VerifyDiskDax(ctx context.Context, in *VerifyDiskDaxRequest, opts ...grpc.CallOption) (*VerifyDiskDaxResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(VerifyDiskDaxResponse)
+	err := c.cc.Invoke(ctx, Cladefsd_VerifyDiskDax_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // CladefsdServer is the server API for Cladefsd service.
 // All implementations must embed UnimplementedCladefsdServer
 // for forward compatibility.
@@ -1124,8 +1163,11 @@ type CladefsdServer interface {
 	// bucket: the cell's head names it once its commit is uploaded, behind. Forks are made of a
 	// version on any host (ForkCell's `version`, a VM snapshot's restores).
 	MakeVersion(context.Context, *MakeVersionRequest) (*MakeVersionResponse, error)
-	// Lists the versions of a cell: those its head names, then those made here not yet
-	// uploaded.
+	// Lists the versions of a cell, oldest first. When this host holds a copy of the cell, returns
+	// those its head names followed by those made here not yet uploaded. When this host has no local
+	// copy, reads the cell's head in the bucket as of the call and returns the versions it names
+	// (all `uploaded`), taking no placement, fencing no writer, and leaving no copy on this host;
+	// returns NOT_FOUND (ENOENT) if the cell has no live branch in the bucket.
 	ListVersions(context.Context, *ListVersionsRequest) (*ListVersionsResponse, error)
 	// Drops versions of a cell. What forks of one inherited stays until they go.
 	DropVersions(context.Context, *DropVersionsRequest) (*DropVersionsResponse, error)
@@ -1142,6 +1184,9 @@ type CladefsdServer interface {
 	// many extents it holds; of one none has, the daemon opens it to say, as a VM's would, taking its
 	// branch's head, and closes it again: time, and memory till then, as its extents (TASK-454).
 	StatCell(context.Context, *StatCellRequest) (*StatCellResponse, error)
+	// Reports the local disk governor's charge without opening the cell, recovering its
+	// log or contacting the bucket. A directory not yet counted is inventoried once.
+	GetCellDiskUsage(context.Context, *GetCellDiskUsageRequest) (*GetCellDiskUsageResponse, error)
 	// Lists the cells the daemon serves: those VM processes write, and those it has open for its own
 	// work, with what StatCell says of each (TASK-50.5).
 	ListCells(context.Context, *ListCellsRequest) (*ListCellsResponse, error)
@@ -1387,6 +1432,17 @@ type CladefsdServer interface {
 	// the VM's lifetime. Half-closing or cancelling the request stream (or daemon drain) stops the
 	// listener, unlinks the socket, and closes the response stream.
 	ServeVmCells(grpc.BidiStreamingServer[ServeVmCellsRequest, ServeVmCellsResponse]) error
+	// Verifies the F_DISK guest-dirty tracking contract on an attached DAX disk cell (Linux only):
+	// drains queued async commits, scans every live private anonymous page in the VM process's DAX
+	// window via PAGEMAP_SCAN, reads live bytes via process_vm_readv, and compares them
+	// byte-for-byte against the committed BlockDevice state. Returns mismatch counts and exact disk
+	// offsets + byte samples for any untracked DAX mutation. Read-only on both VM and cell state.
+	// A block the guest's filesystem freed may hold stores it never had to flush (an unlinked
+	// file's), which the daemon can't tell from lost ones until the guest discards the block: a
+	// guest discards its free space (FITRIM) before asking, so that only blocks in use are checked.
+	// NOT_FOUND (ENOENT) if no live VM connection holds the cell; INVALID_ARGUMENT (EINVAL) if the
+	// cell is not attached as an F_DISK DAX window; FAILED_PRECONDITION (ENOTSUP) outside Linux.
+	VerifyDiskDax(context.Context, *VerifyDiskDaxRequest) (*VerifyDiskDaxResponse, error)
 	mustEmbedUnimplementedCladefsdServer()
 }
 
@@ -1447,6 +1503,9 @@ func (UnimplementedCladefsdServer) SyncCell(context.Context, *SyncCellRequest) (
 }
 func (UnimplementedCladefsdServer) StatCell(context.Context, *StatCellRequest) (*StatCellResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method StatCell not implemented")
+}
+func (UnimplementedCladefsdServer) GetCellDiskUsage(context.Context, *GetCellDiskUsageRequest) (*GetCellDiskUsageResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetCellDiskUsage not implemented")
 }
 func (UnimplementedCladefsdServer) ListCells(context.Context, *ListCellsRequest) (*ListCellsResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ListCells not implemented")
@@ -1564,6 +1623,9 @@ func (UnimplementedCladefsdServer) ListNfsExports(context.Context, *ListNfsExpor
 }
 func (UnimplementedCladefsdServer) ServeVmCells(grpc.BidiStreamingServer[ServeVmCellsRequest, ServeVmCellsResponse]) error {
 	return status.Error(codes.Unimplemented, "method ServeVmCells not implemented")
+}
+func (UnimplementedCladefsdServer) VerifyDiskDax(context.Context, *VerifyDiskDaxRequest) (*VerifyDiskDaxResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method VerifyDiskDax not implemented")
 }
 func (UnimplementedCladefsdServer) mustEmbedUnimplementedCladefsdServer() {}
 func (UnimplementedCladefsdServer) testEmbeddedByValue()                  {}
@@ -1888,6 +1950,24 @@ func _Cladefsd_StatCell_Handler(srv interface{}, ctx context.Context, dec func(i
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(CladefsdServer).StatCell(ctx, req.(*StatCellRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Cladefsd_GetCellDiskUsage_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetCellDiskUsageRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CladefsdServer).GetCellDiskUsage(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Cladefsd_GetCellDiskUsage_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CladefsdServer).GetCellDiskUsage(ctx, req.(*GetCellDiskUsageRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -2583,6 +2663,24 @@ func _Cladefsd_ServeVmCells_Handler(srv interface{}, stream grpc.ServerStream) e
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type Cladefsd_ServeVmCellsServer = grpc.BidiStreamingServer[ServeVmCellsRequest, ServeVmCellsResponse]
 
+func _Cladefsd_VerifyDiskDax_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(VerifyDiskDaxRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CladefsdServer).VerifyDiskDax(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Cladefsd_VerifyDiskDax_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CladefsdServer).VerifyDiskDax(ctx, req.(*VerifyDiskDaxRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // Cladefsd_ServiceDesc is the grpc.ServiceDesc for Cladefsd service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -2657,6 +2755,10 @@ var Cladefsd_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "StatCell",
 			Handler:    _Cladefsd_StatCell_Handler,
+		},
+		{
+			MethodName: "GetCellDiskUsage",
+			Handler:    _Cladefsd_GetCellDiskUsage_Handler,
 		},
 		{
 			MethodName: "ListCells",
@@ -2809,6 +2911,10 @@ var Cladefsd_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ListNfsExports",
 			Handler:    _Cladefsd_ListNfsExports_Handler,
+		},
+		{
+			MethodName: "VerifyDiskDax",
+			Handler:    _Cladefsd_VerifyDiskDax_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

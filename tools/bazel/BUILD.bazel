@@ -19,12 +19,12 @@ rust_lld_link_dep(
 
 exports_files([
     "firecracker_seccomp_build.rs",
+    "guest_kernel.bzl",
     "rewind-cov.ld",
     "run_isolated_rust_test.py",
     "run_py_with_rust.sh",
     "run_tla.sh",
     "run_worker_check.sh",
-    "v8.requirements.txt",
 ])
 
 # Enables the deterministic madsim simulation build (doc-24, --config=madsim).
@@ -51,13 +51,11 @@ bool_flag(
     build_setting_default = False,
 )
 
-# Opt-in in-process V8 engine for v8_wasm / unkernel_host (--config=v8); off by default so normal
-# builds and benchmarks don't compile V8's ~4,000 C++ files.
+# Enables Bazel-native coverage-guided fuzzing (LLVM SanCov 8-bit counters + CmpLog, --config=fuzz).
 bool_flag(
-    name = "v8",
+    name = "fuzz",
     build_setting_default = False,
 )
-
 config_setting(
     name = "madsim_enabled",
     flag_values = {":madsim": "true"},
@@ -71,6 +69,11 @@ config_setting(
 config_setting(
     name = "rewind_sancov_enabled",
     flag_values = {":rewind_sancov": "true"},
+)
+
+config_setting(
+    name = "fuzz_enabled",
+    flag_values = {":fuzz": "true"},
 )
 
 config_setting(
@@ -148,35 +151,6 @@ config_setting(
         "//tools/platforms:gnu",
     ],
     flag_values = {":madsim": "false"},
-)
-
-config_setting(
-    name = "linux_native_v8",
-    constraint_values = ["@platforms//os:linux"],
-    flag_values = {
-        ":madsim": "false",
-        ":v8": "true",
-    },
-)
-
-config_setting(
-    name = "macos_arm64_native_v8",
-    constraint_values = [
-        "@platforms//os:macos",
-        "@platforms//cpu:aarch64",
-    ],
-    flag_values = {
-        ":madsim": "false",
-        ":v8": "true",
-    },
-)
-
-selects.config_setting_group(
-    name = "native_v8",
-    match_any = [
-        ":linux_native_v8",
-        ":macos_arm64_native_v8",
-    ],
 )
 
 config_setting(

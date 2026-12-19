@@ -9,4 +9,4 @@
 # with the bug's fix, as its seeds join madsim-seeds.
 #
 # BOARD TEST                                            PANIC
-14617 regions::versions_forked_across_regions_are_mirrored_and_read_there non-determinism detected
+18396    wal::wal_commits_survive_attrition              called `Result::unwrap\(\)` on an `Err` value: "cell \d+ head\.wal did not clear within

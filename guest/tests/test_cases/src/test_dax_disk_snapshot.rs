@@ -35,6 +35,7 @@
 use macros::{guest, host};
 
 pub struct TestDaxDiskSnapshot;
+pub struct TestDaxDiskVersion;
 pub struct TestDaxDiskLiveMigration;
 
 const MIB: u64 = 1 << 20;
@@ -61,8 +62,9 @@ mod host {
     use crate::{ShouldRun, Test, TestOutcome, TestSetup};
     use anyhow::{Context, ensure};
     use cladefs::cladefsd::control::proto::{
-        CreateCellRequest, DropCellRequest, GetStatsRequest, ListCellsRequest, ListVersionsRequest,
-        PlaceCellRequest, ResizeCellRequest, SyncCellRequest,
+        CreateCellRequest, DropCellRequest, DropVersionsRequest, GetStatsRequest, ListCellsRequest,
+        ListVersionsRequest, MakeVersionRequest, PlaceCellRequest, ResizeCellRequest,
+        SyncCellRequest,
     };
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::{UnixListener, UnixStream};
@@ -91,6 +93,143 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
         reader.read_line(&mut line)?;
         ensure!(line.trim() == expected, "guest said {line:?}, expected {expected:?}");
         Ok(())
+    }
+
+    type Hosts = (tempfile::TempDir, PathBuf, PathBuf, std::process::Child, std::process::Child);
+    fn hosts(test_setup: &TestSetup) -> anyhow::Result<Hosts> {
+        let dir = &test_setup.tmp_dir;
+        let bucket_dir = dir.join("shared-bucket");
+        std::fs::create_dir_all(&bucket_dir)?;
+        let bucket_url = format!("file://{}/", bucket_dir.display());
+        let src_roots = dir.join("src-cells");
+        let dst_roots = dir.join("dst-cells");
+        std::fs::create_dir_all(&src_roots)?;
+        std::fs::create_dir_all(&dst_roots)?;
+
+        let sockets = tempfile::Builder::new().prefix("cladefs-daxmig").tempdir()?;
+        let src_sock = sockets.path().join("src.sock");
+        let dst_sock = sockets.path().join("dst.sock");
+        let _src_daemon = spawn_host_daemon(
+            test_setup,
+            &src_sock,
+            "src",
+            &[
+                ("CLADEFSD_BUCKET", std::ffi::OsStr::new(&bucket_url)),
+                ("CLADEFSD_TOKEN", std::ffi::OsStr::new("1")),
+                ("CLADEFSD_ROOTS", src_roots.as_os_str()),
+                ("CLADEFSD_UPLOAD_INTERVAL", std::ffi::OsStr::new("3600")),
+            ],
+            2 << 30,
+        )?;
+        let _dst_daemon = spawn_host_daemon(
+            test_setup,
+            &dst_sock,
+            "dst",
+            &[
+                ("CLADEFSD_BUCKET", std::ffi::OsStr::new(&bucket_url)),
+                ("CLADEFSD_TOKEN", std::ffi::OsStr::new("1")),
+                ("CLADEFSD_ROOTS", dst_roots.as_os_str()),
+            ],
+            2 << 30,
+        )?;
+        Ok((sockets, src_sock, dst_sock, _src_daemon, _dst_daemon))
+    }
+
+    impl TestDaxDiskVersion {
+        fn run(&self, setup: &TestSetup) -> anyhow::Result<()> {
+            let root = setup_rootfs(setup)?;
+            let (_sockets, src, dst, _writer_host, _reader_host) = hosts(setup)?;
+            let cell = create_disk_cell(&src, INITIAL)?;
+            let ctrl = control(&src)?;
+            let boot = |name: &str, socket: &Path, target: &str| -> anyhow::Result<_> {
+                let uds = uds("disk-version", name);
+                let listener = listen(&uds, SNAP_PORT)?;
+                let mut vm = Vm::new(1, 256)?;
+                vm.memory_backend_ephemeral(socket);
+                vm.guest_kernel()?;
+                vm.cell_served("disk", Path::new(target), INITIAL, 0, socket);
+                vm.disk_window(WINDOW);
+                vm.read_only_root();
+                vm.vsock(&uds);
+                let mut fc = vm.spawn_api(&root, &setup.test_case, name, &Vm::api_socket(name))?;
+                let stream = fc.accept_within(&listener, Some(Duration::from_secs(90)))?;
+                stream.set_read_timeout(Some(Duration::from_secs(60)))?;
+                Ok((fc, BufReader::new(stream)))
+            };
+            let make = |writer: &mut Firecracker| -> anyhow::Result<u64> {
+                // The guest's Ordered flush may still be queued. VerifyDiskDax
+                // drains it before comparing the paused VM with committed blocks.
+                writer.request("PATCH", "/vm", &serde_json::json!({ "state": "Paused" }))?;
+                crate::dax_oracle::assert_clean_disk_dax(&src, cell, "before MakeVersion")?;
+                let made = ctrl.call(async |c| {
+                    c.make_version(MakeVersionRequest {
+                        tenant: cell.tenant,
+                        cell: cell.id,
+                        keep_last: 0,
+                    })
+                    .await
+                })?;
+                ctrl.call(async |c| {
+                    c.sync_cell(SyncCellRequest { tenant: cell.tenant, cell: cell.id }).await
+                })?;
+                writer.request("PATCH", "/vm", &serde_json::json!({ "state": "Resumed" }))?;
+                Ok(made.version)
+            };
+            let (mut writer, mut live) = boot("writer", &src, &cell.to_string())?;
+            hear(&mut live, "written")?;
+            let first = make(&mut writer)?;
+            let target = format!("{cell}@{first}");
+            let (one, mut a) = boot("one", &dst, &target)?;
+            hear(&mut a, "pinned")?;
+            let (two, mut b) = boot("two", &dst, &target)?;
+            hear(&mut b, "pinned")?;
+            writeln!(live.get_mut(), "overwrite")?;
+            hear(&mut live, "changed")?;
+            ensure!(make(&mut writer)? != first, "writer did not advance");
+            ctrl.call(async |c| {
+                c.drop_versions(DropVersionsRequest {
+                    tenant: cell.tenant,
+                    cell: cell.id,
+                    versions: vec![first],
+                })
+                .await
+            })?;
+            for (vm, mut reader) in [(one, a), (two, b)] {
+                writeln!(reader.get_mut(), "verify")?;
+                hear(&mut reader, "unchanged")?;
+                vm.kill()?;
+            }
+            writer.kill()?;
+            println!("OK dax-disk-version");
+            Ok(())
+        }
+    }
+
+    impl Test for TestDaxDiskVersion {
+        fn linux_only(&self) -> Option<&'static str> {
+            Some("Firecracker KVM read-only pmem slots")
+        }
+        fn should_run(&self) -> ShouldRun {
+            cladefs_guest_should_run()
+        }
+        fn rootfs_image(&self) -> Option<crate::rootfs::Image> {
+            Some(crate::rootfs::Image::new(CONTAINERFILE))
+        }
+        fn timeout_secs(&self) -> u64 {
+            420
+        }
+        fn start_vm(self: Box<Self>, setup: TestSetup) -> anyhow::Result<()> {
+            self.run(&setup)?;
+            std::process::exit(0);
+        }
+        fn check(self: Box<Self>, stdout: Vec<u8>, _: TestSetup) -> TestOutcome {
+            let output = String::from_utf8_lossy(&stdout);
+            if output.contains("OK dax-disk-version") {
+                TestOutcome::Pass
+            } else {
+                TestOutcome::Fail(output.into_owned())
+            }
+        }
     }
 
     impl TestDaxDiskSnapshot {
@@ -296,11 +435,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
         }
 
         fn start_vm(self: Box<Self>, test_setup: TestSetup) -> anyhow::Result<()> {
-            if let Err(err) = self.run(&test_setup) {
-                eprintln!("{err:#}");
-                std::process::exit(1);
-            }
-            std::process::exit(0);
+            self.run(&test_setup)
         }
 
         fn check(self: Box<Self>, stdout: Vec<u8>, _test_setup: TestSetup) -> TestOutcome {
@@ -320,40 +455,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             // disk's, with its copy-on-write headroom (board 15833, board 16478).
             let disk_capacity = cladefs::memory::disk_cell_capacity(INITIAL);
 
-            let bucket_dir = dir.join("shared-bucket");
-            std::fs::create_dir_all(&bucket_dir)?;
-            let bucket_url = format!("file://{}/", bucket_dir.display());
-            let src_roots = dir.join("src-cells");
-            let dst_roots = dir.join("dst-cells");
-            std::fs::create_dir_all(&src_roots)?;
-            std::fs::create_dir_all(&dst_roots)?;
-
-            let sockets = tempfile::Builder::new().prefix("cladefs-daxmig").tempdir()?;
-            let src_sock = sockets.path().join("src.sock");
-            let dst_sock = sockets.path().join("dst.sock");
-            let _src_daemon = spawn_host_daemon(
-                test_setup,
-                &src_sock,
-                "src",
-                &[
-                    ("CLADEFSD_BUCKET", std::ffi::OsStr::new(&bucket_url)),
-                    ("CLADEFSD_TOKEN", std::ffi::OsStr::new("1")),
-                    ("CLADEFSD_ROOTS", src_roots.as_os_str()),
-                    ("CLADEFSD_UPLOAD_INTERVAL", std::ffi::OsStr::new("3600")),
-                ],
-                2 << 30,
-            )?;
-            let _dst_daemon = spawn_host_daemon(
-                test_setup,
-                &dst_sock,
-                "dst",
-                &[
-                    ("CLADEFSD_BUCKET", std::ffi::OsStr::new(&bucket_url)),
-                    ("CLADEFSD_TOKEN", std::ffi::OsStr::new("1")),
-                    ("CLADEFSD_ROOTS", dst_roots.as_os_str()),
-                ],
-                2 << 30,
-            )?;
+            let (_sockets, src_sock, dst_sock, _src_daemon, _dst_daemon) = hosts(test_setup)?;
             let src_ctrl = control(&src_sock)?;
             let dst_ctrl = control(&dst_sock)?;
 
@@ -468,6 +570,8 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             );
 
             // Release disk cell; verify Resume & CreateSnapshot are refused while released.
+            let disk_src_id = cladefs::CellId { tenant: disk_src.0, id: disk_src.1 };
+            crate::dax_oracle::assert_handed_over(&src_sock, disk_src_id, "mig1-handover")?;
             src_fc.request(
                 "PATCH",
                 "/cladefs/disk",
@@ -521,6 +625,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                     "for_migration": true,
                 }),
             )?;
+            crate::dax_oracle::assert_handed_over(&src_sock, disk_src_id, "mig2-handover")?;
             src_fc.request(
                 "PATCH",
                 "/cladefs/disk",
@@ -612,11 +717,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
         }
 
         fn start_vm(self: Box<Self>, test_setup: TestSetup) -> anyhow::Result<()> {
-            if let Err(err) = self.run(&test_setup) {
-                eprintln!("{err:#}");
-                std::process::exit(1);
-            }
-            std::process::exit(0);
+            self.run(&test_setup)
         }
 
         fn check(self: Box<Self>, stdout: Vec<u8>, _test_setup: TestSetup) -> TestOutcome {
@@ -722,6 +823,60 @@ mod guest {
         let mut wait = String::new();
         let _ = BufReader::new(stream).read_line(&mut wait);
         role_from_host(port)
+    }
+
+    impl Test for TestDaxDiskVersion {
+        fn in_guest(self: Box<Self>) {
+            use std::os::unix::fs::FileExt;
+            let (mut stream, mut reader) = connect_host(SNAP_PORT);
+            let mut command = String::new();
+            let offsets = [0, 128 * MIB, INITIAL - 4096];
+            let read_only = fs::read_to_string("/sys/block/vext0/ro").unwrap();
+            if read_only.trim() == "1" {
+                let refusal = fs::OpenOptions::new()
+                    .write(true)
+                    .open(DEVICE)
+                    .and_then(|disk| disk.write_at(&[0xff; 4096], 0))
+                    .expect_err("read-only disk accepted a write");
+                use std::io::ErrorKind;
+                assert!(
+                    matches!(
+                        refusal.kind(),
+                        ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
+                    ),
+                    "{refusal}"
+                );
+                let disk = fs::File::open(DEVICE).unwrap();
+                let mut data = [0; 4096];
+                disk.read_exact_at(&mut data, 0).unwrap();
+                assert_eq!(data.as_slice(), pattern(4096, 31));
+                writeln!(stream, "pinned").unwrap();
+                reader.read_line(&mut command).unwrap();
+                assert_eq!(command.trim(), "verify");
+                // First touches of two distant nodes occur only after DropVersions.
+                for offset in offsets {
+                    disk.read_exact_at(&mut data, offset).unwrap();
+                    assert_eq!(data.as_slice(), pattern(4096, 31));
+                }
+                writeln!(stream, "unchanged").unwrap();
+            } else {
+                let disk = fs::OpenOptions::new().write(true).open(DEVICE).unwrap();
+                for seed in [31, 77] {
+                    for offset in offsets {
+                        disk.write_all_at(&pattern(4096, seed), offset).unwrap();
+                    }
+                    disk.sync_all().unwrap();
+                    if seed == 31 {
+                        writeln!(stream, "written").unwrap();
+                        reader.read_line(&mut command).unwrap();
+                        assert_eq!(command.trim(), "overwrite");
+                    }
+                }
+                writeln!(stream, "changed").unwrap();
+            }
+            // Keep the disk attached until the host kills this VM.
+            reader.read_line(&mut command).unwrap();
+        }
     }
 
     impl Test for TestDaxDiskSnapshot {

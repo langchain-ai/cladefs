@@ -1,11 +1,7 @@
 [submodule "vendor/firecracker"]
 	path = vendor/firecracker
 	url = https://github.com/semistrict/firecracker.git
-	branch = cladefs-v1.18.0-r9
-[submodule "vendor/unkernel"]
-	path = gpl/unkernel
-	url = https://github.com/semistrict/unkernel.git
-	branch = feat/xfs-fs-dax-kwdax
+	branch = cladefs-v1.18.0-r9-version-disks
 [submodule "vendor/tlx"]
 	path = vendor/tlx
 	url = https://github.com/semistrict/tlx.git
@@ -14,3 +10,9 @@
 	path = vendor/sashiko
 	url = https://github.com/semistrict/sashiko.git
 	branch = main
+[submodule "gpl/unkernel"]
+	path = gpl/unkernel
+	url = https://github.com/semistrict/unkernel.git
+[submodule "gpl/wabt"]
+	path = gpl/wabt
+	url = https://github.com/semistrict/wabt.git

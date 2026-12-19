@@ -26,8 +26,10 @@
 //! and what more the guests already running take comes out of the host's own headroom. And a
 //! page-in finding no page waits for one rather than fails (`crate::cache`, `slabs::room_may_come`).
 //!
-//! A daemon given its memory's size (`cladefsd SOCKET MEMORY_BYTES`) is not governed: its
-//! memory is that, as a test's daemon's may be.
+//! A daemon given its memory's size (`[memory].bytes`) looks at no host's memory: its memory is
+//! that, all it holds, as a test's daemon's may be, and the governor holds it to it as to an
+//! allowance that never changes, its caches to what its work leaves them ([`FixedBudget`],
+//! board 17698).
 //!
 //! cladefs: the host's disk, governed alike (backlog doc-22, TASK-539.9): each filesystem the
 //! daemon keeps cells or its part cache on, a disk (`bucket_cell::host_disk`), is the daemon's but
@@ -113,6 +115,7 @@ pub fn floor_of(limit: u64, set: Option<&str>) -> Result<u64, String> {
 /// its cgroups (memory.max, its own and each ancestor's).
 #[cfg(target_os = "linux")]
 pub fn limit(total: u64) -> u64 {
+    // Reading Linux procfs/cgroup memory limits runs outside the simulation.
     let Ok(cgroups) = std::fs::read_to_string("/proc/self/cgroup") else { return total };
     let Some(path) = cgroups.lines().find_map(|line| line.strip_prefix("0::")) else {
         return total;
@@ -120,7 +123,7 @@ pub fn limit(total: u64) -> u64 {
     let mut dir = std::path::Path::new("/sys/fs/cgroup").join(path.trim_start_matches('/'));
     let mut limit = total;
     loop {
-        // Unread: a cgroup with no memory controller, which limits nothing.
+        // Unread: a cgroup with no memory controller, which limits nothing (outside the simulation).
         let max = std::fs::read_to_string(dir.join("memory.max")).ok();
         // max, unlimited, is no number: no limit here.
         if let Some(max) = max.and_then(|max| max.trim().parse::<u64>().ok()) {
@@ -149,6 +152,9 @@ struct VmReclaimBackoff {
 /// cladefs: the memory governor's state, owned by [`Daemon`].
 #[derive(Default)]
 pub(super) struct State {
+    /// cladefs: the budget of a daemon given its memory, which governs it ([`start_fixed_on`]).
+    fixed: std::sync::OnceLock<FixedBudget>,
+    sustained: std::sync::Mutex<Sustained>,
     full: AtomicBool,
     pressured: AtomicBool,
     thrashing: AtomicBool,
@@ -184,6 +190,11 @@ pub(super) struct State {
 /// memory was under its floor ([`allowance`]), so that the daemon makes no cell more (board 5662).
 pub(super) fn full_on(daemon: &Daemon) -> bool {
     daemon.governor.full.load(Ordering::Relaxed)
+}
+
+/// cladefs: the budget of `daemon`, given its memory, if it was ([`FixedBudget`]).
+pub(super) fn fixed_on(daemon: &Daemon) -> Option<FixedBudget> {
+    daemon.governor.fixed.get().copied()
 }
 
 /// Whether speculative `ExtentCache` lookahead (e.g. `BlockDevice` sequential node lookahead,
@@ -239,7 +250,7 @@ pub(crate) fn disk_reclaim_pressured_on(daemon: &Daemon) -> bool {
             }
         }
         // Fail safe on `/proc/meminfo` read error: treat as pressured so reclaim still protects
-        // the host from OOM.
+        // the host from OOM (procfs runs outside the simulation).
         let pressured = std::fs::read_to_string("/proc/meminfo")
             .ok()
             .and_then(|raw| meminfo_of(&raw))
@@ -263,7 +274,7 @@ pub(crate) fn disk_reclaim_pressured_on(daemon: &Daemon) -> bool {
 #[cfg(all(target_os = "linux", not(madsim)))]
 pub(crate) fn pid_cgroup_pressured(pid: libc::pid_t) -> bool {
     // Missing/unreadable `/proc/<pid>/cgroup` (e.g. exiting peer or non-cgroup2 host): defer to
-    // host-level pressure check rather than stalling teardown.
+    // host-level pressure check rather than stalling teardown (procfs runs outside the simulation).
     let Ok(cgroups) = std::fs::read_to_string(format!("/proc/{pid}/cgroup")) else {
         return false;
     };
@@ -361,13 +372,6 @@ pub fn governed() -> Governed {
     governed_on(Daemon::process())
 }
 
-/// cladefs: says the host is full, or not, on `daemon`, as the governor would: for tests of what
-/// refuses then.
-#[cfg(test)]
-pub(crate) fn set_full_on(daemon: &Daemon, full: bool) {
-    daemon.governor.full.store(full, Ordering::Relaxed);
-}
-
 /// The host's memory, as the daemon may use it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HostMemory {
@@ -427,6 +431,7 @@ pub fn host_memory() -> std::io::Result<HostMemory> {
 /// The host's and daemon cgroup's memory and PSI pressure now (Linux).
 #[cfg(target_os = "linux")]
 pub fn memory_sample() -> std::io::Result<MemorySample> {
+    // Reading Linux /proc/meminfo and /proc/self/cgroup runs outside the simulation.
     let meminfo = std::fs::read_to_string("/proc/meminfo")?;
     let (total, host_available) = meminfo_of(&meminfo).ok_or_else(|| {
         std::io::Error::new(
@@ -436,6 +441,7 @@ pub fn memory_sample() -> std::io::Result<MemorySample> {
     })?;
     let host_swap_free = swap_free_of(&meminfo);
     let host_swap_total = swap_total_of(&meminfo);
+    // Reading Linux /proc/self/cgroup runs outside the simulation.
     let cgroups = std::fs::read_to_string("/proc/self/cgroup")?;
     let mut cgroup_available: Option<u64> = None;
     let mut cgroup_psi: Option<MemoryPressure> = None;
@@ -473,7 +479,7 @@ pub fn memory_sample() -> std::io::Result<MemorySample> {
 #[cfg(target_os = "linux")]
 pub(crate) fn read_psi(path: &std::path::Path) -> Option<MemoryPressure> {
     // Missing or unsupported PSI on kernels without CONFIG_PSI (or restricted cgroups): fall back
-    // to watermark-based governance rather than failing the governor tick.
+    // to watermark-based governance rather than failing the governor tick (outside the simulation).
     let text = std::fs::read_to_string(path).ok()?;
     psi_of(&text)
 }
@@ -654,7 +660,7 @@ pub fn cgroup_v2_path_of(proc_cgroup: &str) -> Option<&str> {
 /// mapping `0::/` to `/sys/fs/cgroup` so containers inside a private cgroup namespace with a
 /// finite root `memory.max` are inspected (review 461 #2934), while rejecting traversal (`..`) or
 /// malformed empty segments.
-#[cfg(any(test, all(target_os = "linux", not(madsim))))]
+#[cfg(all(target_os = "linux", not(madsim)))]
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 fn cgroup_v2_dir_of(proc_cgroup: &str) -> Option<std::path::PathBuf> {
     let path = proc_cgroup.lines().find_map(|line| line.strip_prefix("0::"))?.trim();
@@ -807,6 +813,7 @@ fn cgroup_room(dir: &std::path::Path) -> std::io::Result<Option<u64>> {
 
 #[cfg(target_os = "linux")]
 fn cgroup_max_and_room(dir: &std::path::Path) -> std::io::Result<Option<(u64, u64)>> {
+    // Reading Linux cgroupfs memory limits runs outside the simulation.
     let read = |file: &str| match std::fs::read_to_string(dir.join(file)) {
         Ok(text) => Ok(Some(text)),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -931,6 +938,7 @@ pub fn governed_checks(
     let cachestat = cladefs_core::slabs::require_cachestat()
         .map(|()| "cachestat(2) works".to_owned())
         .map_err(|err| format!("{err} (Linux 6.5 or later)"));
+    // Host kernel sysfs/procfs checks run outside the simulation.
     let mglru = match std::fs::read_to_string("/sys/kernel/mm/lru_gen/enabled") {
         Err(err) => Err(format!(
             "reading /sys/kernel/mm/lru_gen/enabled: {err} (Linux MGLRU is required for unified \
@@ -941,6 +949,7 @@ pub fn governed_checks(
              --setup-host` or `echo y > /sys/kernel/mm/lru_gen/enabled`"
             .into()),
     };
+    // Host procfs swap check runs outside the simulation.
     let swap = std::fs::read_to_string("/proc/meminfo")
         .map_err(|err| format!("reading /proc/meminfo: {err}"))
         .and_then(|meminfo| match swap_total_of(&meminfo) {
@@ -952,6 +961,7 @@ pub fn governed_checks(
         });
     let reclaim = match vm_cgroup_delegated {
         true => Ok("VM cgroups delegated ([memory].vm_cgroup_delegated)".to_owned()),
+        // Host procfs capability check runs outside the simulation.
         false => std::fs::read_to_string("/proc/self/status")
             .map_err(|err| format!("reading /proc/self/status: {err}"))
             .and_then(|status| match has_cap_dac_override(&status) {
@@ -1021,13 +1031,14 @@ pub fn require_host_support(floor: u64, vm_cgroup_delegated: bool) -> Result<(),
 /// governed floor.
 #[cfg(all(target_os = "linux", not(madsim)))]
 pub fn setup_host(floor: Option<u64>) -> Result<(), String> {
-    use std::process::Command;
+    use confine::spawn::Spawn;
 
     struct ZramCleanup(Option<u32>);
     impl Drop for ZramCleanup {
         fn drop(&mut self) {
             if let Some(dev_num) = self.0 {
-                // Best-effort removal of a newly hot-added zram device if setup fails partway.
+                // Best-effort removal of a newly hot-added zram device if setup fails partway
+                // (sysfs setup runs outside the simulation).
                 let _ =
                     std::fs::write("/sys/class/zram-control/hot_remove", format!("{dev_num}\n"));
             }
@@ -1036,25 +1047,30 @@ pub fn setup_host(floor: Option<u64>) -> Result<(), String> {
 
     cladefs_core::slabs::require_cachestat().map_err(|err| format!("setup-host: {err}"))?;
 
+    // Host sysfs MGLRU configuration runs outside the simulation.
     let lru_path = std::path::Path::new("/sys/kernel/mm/lru_gen/enabled");
     let lru_raw = std::fs::read_to_string(lru_path)
         .map_err(|err| format!("setup-host: reading {}: {err}", lru_path.display()))?;
     if !mglru_enabled_of(&lru_raw) {
+        // Host sysfs MGLRU configuration runs outside the simulation.
         std::fs::write(lru_path, "y\n").map_err(|err| {
             format!("setup-host: enabling MGLRU at {}: {err}", lru_path.display())
         })?;
         log::info!("cladefsd --setup-host: enabled MGLRU");
     }
 
+    // Host sysfs MGLRU TTL configuration runs outside the simulation.
     let ttl_path = std::path::Path::new("/sys/kernel/mm/lru_gen/min_ttl_ms");
     if let Ok(ttl_raw) = std::fs::read_to_string(ttl_path)
         && ttl_raw.trim() == "0"
     {
+        // Host sysfs MGLRU TTL configuration runs outside the simulation.
         std::fs::write(ttl_path, "1000\n")
             .map_err(|err| format!("setup-host: setting {} to 1000: {err}", ttl_path.display()))?;
         log::info!("cladefsd --setup-host: set lru_gen/min_ttl_ms=1000");
     }
 
+    // Host procfs meminfo read runs outside the simulation.
     let meminfo = std::fs::read_to_string("/proc/meminfo")
         .map_err(|err| format!("setup-host: reading /proc/meminfo: {err}"))?;
     let (total, _) = meminfo_of(&meminfo)
@@ -1068,16 +1084,18 @@ pub fn setup_host(floor: Option<u64>) -> Result<(), String> {
         return Ok(());
     }
 
+    // Host sysfs zram provisioning runs outside the simulation.
     let hot_add = std::path::Path::new("/sys/class/zram-control/hot_add");
     if !hot_add.exists() {
-        let status = Command::new("modprobe")
-            .arg("zram")
-            .status()
-            .map_err(|err| format!("setup-host: running modprobe zram: {err}"))?;
+        let mut modprobe = Spawn::new("modprobe");
+        modprobe.command().arg("zram");
+        let status =
+            modprobe.status().map_err(|err| format!("setup-host: running modprobe zram: {err}"))?;
         if !status.success() {
             return Err(format!("setup-host: modprobe zram failed with {status}"));
         }
     }
+    // Host sysfs zram provisioning runs outside the simulation.
     let dev_num = std::fs::read_to_string(hot_add)
         .map_err(|err| format!("setup-host: allocating zram via {}: {err}", hot_add.display()))?;
     let dev_num: u32 = dev_num
@@ -1088,9 +1106,11 @@ pub fn setup_host(floor: Option<u64>) -> Result<(), String> {
     let sys_dev = std::path::PathBuf::from(format!("/sys/block/zram{dev_num}"));
     let dev_path = format!("/dev/zram{dev_num}");
 
+    // Host sysfs zram algorithm configuration runs outside the simulation.
     let comp_path = sys_dev.join("comp_algorithm");
     if let Err(err) = std::fs::write(&comp_path, "zstd\n") {
-        // Fallback to lz4 only if zstd isn't compiled into the host kernel's crypto/zram module.
+        // Fallback to lz4 only if zstd isn't compiled into the host kernel's crypto/zram module
+        // (outside the simulation).
         if err.raw_os_error() == Some(libc::EINVAL) {
             std::fs::write(&comp_path, "lz4\n")
                 .map_err(|e| format!("setup-host: setting {} to lz4: {e}", comp_path.display()))?;
@@ -1102,23 +1122,24 @@ pub fn setup_host(floor: Option<u64>) -> Result<(), String> {
     // Size logical zstd zram to `MemTotal` (zero physical RAM until swapped into; at ~4.5x
     // compression this holds hundreds to 1,000+ cold VM working sets in ~20% physical RAM),
     // reserving at least one extra slab above `required` so `mkswap`'s header never leaves
-    // `SwapTotal` one page short of `floor`.
+    // `SwapTotal` one page short of `floor` (host sysfs runs outside the simulation).
     let disksize = (total / SLAB * SLAB).max(required.saturating_add(SLAB));
     let size_path = sys_dev.join("disksize");
     std::fs::write(&size_path, format!("{disksize}\n")).map_err(|err| {
         format!("setup-host: setting {} to {disksize}: {err}", size_path.display())
     })?;
 
-    let mkswap = Command::new("mkswap")
-        .arg(&dev_path)
-        .status()
-        .map_err(|err| format!("setup-host: running mkswap {dev_path}: {err}"))?;
+    let mut mkswap = Spawn::new("mkswap");
+    mkswap.command().arg(&dev_path);
+    let mkswap =
+        mkswap.status().map_err(|err| format!("setup-host: running mkswap {dev_path}: {err}"))?;
     if !mkswap.success() {
         return Err(format!("setup-host: mkswap {dev_path} failed with {mkswap}"));
     }
 
-    let swapon = Command::new("swapon")
-        .args(["-p", "100", &dev_path])
+    let mut swapon = Spawn::new("swapon");
+    swapon.command().args(["-p", "100", &dev_path]);
+    let swapon = swapon
         .status()
         .map_err(|err| format!("setup-host: running swapon -p 100 {dev_path}: {err}"))?;
     if !swapon.success() {
@@ -1577,6 +1598,138 @@ async fn govern_every(daemon: Arc<Daemon>, headroom: u64, floor: u64) {
     }
 }
 
+/// cladefs: the memory of a daemon given its memory (`[memory].bytes`, board 17698, hotbed
+/// question 733): its caches', what a governed daemon's governor allows it, constant here, the
+/// extent cache and every cache the governor trims within its allowance
+/// ([`super::memory::govern_with_on`]: the cells' page cache, the parts held for framings, the
+/// recent parts and tails, the framings' spare buffers, the decoded maps kept), and its
+/// tenants' bytes in flight within a quarter of it; and the bounds of its work that went by a
+/// governed host's defaults, scaled to it: its uploads' memory and its cells' dirty pages. The
+/// rest of its work keeps its own bounds, as a governed daemon's headroom takes them
+/// (`crate::process::AnonBudget`). Before, the governor ran not at all for such a daemon, and its
+/// page cache and uploads went by their defaults (256 MiB, 512 MiB), so that a daemon given 64
+/// MiB held 183 MiB a cold restart after: the RewindVM's full_chaos suite saw a guest's kernel kill
+/// it so.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FixedBudget {
+    /// Its caches' memory, `[memory].bytes`: the governor's allowance.
+    pub caches: u64,
+    /// The upload memory: `[bucket].upload_memory`, or the caches' memory, no less than the
+    /// largest object an upload holds whole, an extent's, and no more than a small governed host's
+    /// ([`local_cell::upload::UPLOAD_BYTES`]).
+    pub uploads: u64,
+    /// The dirty bytes past which the cells' writers wait for write-back, which the page cache
+    /// holds past its caches' share: a fifth of the caches, as the governor sizes the page cache's
+    /// own bound (`local_cell::pages::PageCache::size_to`), 8 MiB at least.
+    pub dirty: u64,
+}
+
+impl FixedBudget {
+    /// The budget of a daemon given `caches`, its uploads' memory `uploads` if set.
+    pub fn of(caches: u64, uploads: Option<u64>) -> Self {
+        let uploads = uploads.unwrap_or_else(|| Self::default_uploads(caches));
+        Self { caches, uploads, dirty: (caches / 5).max(8 << 20) }
+    }
+
+    /// The upload memory of a daemon given `caches`, unless set: as much, an extent's at least,
+    /// and no more than a small governed host's.
+    pub fn default_uploads(caches: u64) -> u64 {
+        caches.clamp(cladefs_core::OpenCell::MAX_EXTENT, local_cell::upload::UPLOAD_BYTES)
+    }
+
+    /// The options of the page cache of a daemon of this budget: dirty within [`Self::dirty`],
+    /// written back from a quarter of it, clean within the caches', which the governor sizes it to.
+    pub fn pages(&self) -> local_cell::pages::Options {
+        local_cell::pages::Options {
+            background: self.dirty / 4,
+            hard: self.dirty,
+            most: self.caches,
+            ..local_cell::pages::Options::default()
+        }
+    }
+}
+
+/// Highest cache total held for three consecutive fixed-budget passes. A stats poll
+/// can miss a trim entirely or see one between-pass spike for several reads (board 18868).
+#[derive(Default)]
+struct Sustained {
+    previous: [Option<memory::Held>; 2],
+    peak: Option<memory::Held>,
+}
+
+impl Sustained {
+    fn record(&mut self, now: memory::Held) {
+        if let [Some(a), Some(b)] = self.previous {
+            let least = [a, b, now].into_iter().min_by_key(memory::Held::caches).unwrap();
+            if self.peak.is_none_or(|peak| least.caches() > peak.caches()) {
+                self.peak = Some(least);
+            }
+        }
+        self.previous = [self.previous[1], Some(now)];
+    }
+}
+
+fn record_fixed_pass(daemon: &Daemon) {
+    if daemon.stats_file.get().is_some_and(Option::is_some) {
+        let now = memory::Held::on(daemon);
+        daemon.governor.sustained.lock().unwrap().record(now);
+    }
+}
+
+pub(super) fn sustained_on(daemon: &Daemon) -> Option<memory::Held> {
+    daemon.governor.sustained.lock().unwrap().peak
+}
+
+#[test]
+fn sustained_cache_peak_requires_three_consecutive_passes() {
+    let mut window = Sustained::default();
+    for (slabs, expected) in [
+        (77, None),
+        (79, None),
+        (64, Some(64)),
+        (81, Some(64)),
+        (78, Some(64)),
+        (80, Some(78)),
+        (82, Some(78)),
+        (81, Some(80)),
+        (0, Some(80)),
+    ] {
+        window.record(memory::Held { slabs, ..Default::default() });
+        assert_eq!(window.peak.map(|held| held.caches()), expected);
+    }
+}
+
+/// cladefs: governs `daemon`'s memory within `budget` now and every [`INTERVAL`] after, as
+/// [`start_on`] does a governed daemon's, but for its allowance, the budget's caches' share
+/// whatever the host's memory: a supervised service on the daemon's runtime under madsim, else
+/// a tick of the eviction thread.
+pub(super) fn start_fixed_on(daemon: &Arc<Daemon>, budget: FixedBudget) -> Result<(), String> {
+    daemon.governor.fixed.set(budget).map_err(|_| "the memory governor started already")?;
+    let allowance = budget.caches;
+    let mode = ReclaimMode::Mapped { max_shrink_bytes: u64::MAX };
+    #[cfg(not(madsim))]
+    {
+        daemon.host.cache().relieve_pressure();
+        let weak = Arc::downgrade(daemon);
+        if daemon.host.slabs().attach_governor(INTERVAL, move |service_relief| {
+            let Some(daemon) = weak.upgrade() else { return };
+            memory::govern_with_sync_on(&daemon, allowance, mode, service_relief);
+            record_fixed_pass(&daemon);
+        }) {
+            return Ok(());
+        }
+    }
+    let governing = Arc::clone(daemon);
+    crate::run::service(daemon, "memory governor", move || async move {
+        loop {
+            memory::govern_with_on(&governing, allowance, mode).await;
+            record_fixed_pass(&governing);
+            tokio::time::sleep(INTERVAL).await;
+        }
+    })
+    .map_err(|err| format!("starting the memory governor: {err}"))
+}
+
 /// Runs one non-overlapping background blocking task guarded by an `AtomicBool` on `daemon`,
 /// ensuring concurrent triggers skip rather than pile up and the flag always clears on exit/panic.
 #[cfg(all(target_os = "linux", not(madsim)))]
@@ -1653,13 +1806,15 @@ fn spawn_vm_reclaim(
 
 #[cfg(all(target_os = "linux", not(madsim)))]
 pub(crate) fn read_cgroup_u64(path: &std::path::Path) -> Option<u64> {
-    // Missing cgroup file (process exited or memory controller absent): skip this cgroup.
+    // Missing cgroup file (process exited or memory controller absent): skip this cgroup
+    // (cgroupfs runs outside the simulation).
     std::fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
 #[cfg(all(target_os = "linux", not(madsim)))]
 fn read_cgroup_limit(path: &std::path::Path) -> Option<Option<u64>> {
-    // Missing cgroup file (process exited or swap controller absent): skip this cgroup.
+    // Missing cgroup file (process exited or swap controller absent): skip this cgroup
+    // (cgroupfs runs outside the simulation).
     let raw = std::fs::read_to_string(path).ok()?;
     let trimmed = raw.trim();
     if trimmed == "max" {
@@ -1691,7 +1846,8 @@ pub(crate) fn effective_cgroup_swap_room(leaf: &std::path::Path) -> Option<u64> 
 #[cfg(all(target_os = "linux", not(madsim)))]
 fn write_memory_reclaim(path: &std::path::Path, cmd: &[u8]) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
-    // Open write-only without O_CREAT so a vanishing cgroup fails ENOENT cleanly.
+    // Open write-only without O_CREAT so a vanishing cgroup fails ENOENT cleanly (cgroupfs runs
+    // outside the simulation).
     let file = std::fs::OpenOptions::new().write(true).open(path)?;
     // Issue a single raw write(2) without std::io::Write's EINTR retry loop: Linux stops
     // memory.reclaim early on signal rather than expecting silent retries.
@@ -1730,7 +1886,8 @@ fn reclaim_connected_vms(
     if cgroups.is_empty() || pass_budget < VM_RECLAIM_STEP_MIN {
         return;
     }
-    // Unreadable own cgroup (unusual procfs): proceed with empty own path so we only skip root.
+    // Unreadable own cgroup (unusual procfs): proceed with empty own path so we only skip root
+    // (procfs runs outside the simulation).
     let own_cgroup = std::fs::read_to_string("/proc/self/cgroup")
         .ok()
         .and_then(|s| cgroup_v2_path_of(&s).map(str::to_owned));
@@ -1916,10 +2073,13 @@ pub fn disk_allowance(held: u64, free: u64, in_flight: u64, headroom: u64) -> u6
 /// as the last look found it: entered under `headroom`, left only past it and a quarter more, so
 /// that a disk at its edge doesn't urge its uploaders on and off at every look.
 pub fn pressured(was: bool, spare: u64, headroom: u64) -> bool {
-    match was {
-        true => spare < headroom + headroom / 4,
-        false => spare < headroom,
-    }
+    spare < pressure_threshold(was, headroom)
+}
+
+/// Use the same threshold to apportion upload lag as to decide pressure
+/// so a disk recovering in the hysteresis band still throttles its writers.
+pub(super) fn pressure_threshold(was: bool, headroom: u64) -> u64 {
+    if was { headroom.saturating_add(headroom / 4) } else { headroom }
 }
 
 /// The size of physical memory for a governed daemon: all of the host's, in whole slabs. The

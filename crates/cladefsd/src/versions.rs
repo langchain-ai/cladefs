@@ -101,7 +101,12 @@ impl Versions {
             .get_or_try_init(|| async {
                 let bucket = daemon_bucket_on(daemon)?;
                 let (dir, primary) = reader_dir(daemon);
-                let readers = Readers::open(dir, &bucket, primary).await.map_err(failed)?;
+                let readers = Readers::open(dir, &bucket, primary).await.map_err(|err| {
+                    error_of(
+                        format_args!("opening version reader journal"),
+                        cladefs_core::Error::new(err),
+                    )
+                })?;
                 log::info!(
                     "cladefsd: reader incarnation {}",
                     cladefs_core::ephemeral_host::said(readers.incarnation)
@@ -113,12 +118,27 @@ impl Versions {
                 let weak = Arc::downgrade(&readers);
                 let work = self.publications.clone();
                 drop(daemon.spawn(async move {
-                    let mut delay = 60;
+                    let mut delay = SCAN_EVERY;
                     loop {
-                        tokio::time::sleep(Duration::from_secs(delay)).await;
+                        // Overflow wakes a scan after SCAN_FLOOR, never during backoff (board 17528).
+                        // Both arms start the same scan. Poll in fixed order so Tokio's random
+                        // choice cannot reorder MadSim timers on replay (board 17947).
+                        let rested = tokio::time::sleep(Duration::from_secs(delay));
+                        if delay == SCAN_EVERY {
+                            tokio::select! {
+                                biased;
+                                () = rested => {}
+                                () = async {
+                                    tokio::time::sleep(SCAN_FLOOR).await;
+                                    work.overflowed.notified().await;
+                                } => {}
+                            }
+                        } else {
+                            rested.await;
+                        }
                         let Some(held) = weak.upgrade() else { break };
                         delay = match held.clean(&work, &bucket).await {
-                            Ok(()) => 60,
+                            Ok(()) => SCAN_EVERY,
                             Err(err) => {
                                 log::warn!("cladefsd: scanning released versions: {err}");
                                 (2 * delay).min(900)
@@ -249,6 +269,25 @@ impl Versions {
         key: Key,
         tenant: Option<u64>,
     ) -> Result<Arc<VersionReader>, CellError> {
+        self.open_inner(daemon, key, tenant, true).await
+    }
+
+    /// VM requests name uploaded versions only. A miss cannot force a writer to sync.
+    pub(super) async fn open_uploaded(
+        &self,
+        daemon: &Arc<Daemon>,
+        key: Key,
+    ) -> Result<Arc<VersionReader>, CellError> {
+        self.open_inner(daemon, key, None, false).await
+    }
+
+    async fn open_inner(
+        &self,
+        daemon: &Arc<Daemon>,
+        key: Key,
+        tenant: Option<u64>,
+        sync_local: bool,
+    ) -> Result<Arc<VersionReader>, CellError> {
         let (cell, version) = key;
         let slot = self.slot(key)?;
         let mut weak = slot.lock().await;
@@ -258,7 +297,8 @@ impl Versions {
         // A revoked ring cannot be revived. Once the KMS has recovered,
         // a fresh publication can recover keys without disturbing old readers.
         let existing = weak.upgrade().filter(|reader| !reader.is_halted());
-        let (head, origin) = admitted(daemon, key, tenant, existing.is_none()).await?;
+        let (head, origin) =
+            admitted(daemon, key, tenant, sync_local && existing.is_none()).await?;
         if let Some(reader) = existing {
             if reader.origin() != origin || Some(reader.kind()) != head.kind {
                 return Err(Errno::ESTALE.into());
@@ -279,7 +319,7 @@ impl Versions {
             .map_err(failed)?;
         let bucket = daemon_bucket_on(daemon)?;
         let readers = self.initialize(daemon).await?.acquire().await?;
-        let hold = Reference::publish(daemon, bucket.clone(), readers, origin).await?;
+        let hold = Reference::publish_retrying(daemon, &bucket, &readers, origin).await?;
         // Survey reads the head before listing references. If this check
         // still sees the name, every survey missing it must see our PUT.
         let (checked, current) = admitted(daemon, key, tenant, false).await?;
@@ -299,6 +339,9 @@ impl Versions {
         .map_err(|err| error_of(format_args!("reading version {version:x} of {cell}"), err))?;
         if self.retired.load(Ordering::SeqCst) {
             return Err(Errno::ESTALE.into());
+        }
+        if let Some(arena) = reader.arena() {
+            crate::memory::register_version(daemon, cell.tenant, arena);
         }
         let reader = Arc::new(reader);
         *weak = Arc::downgrade(&reader);
@@ -348,19 +391,64 @@ struct Reference {
     origin: Origin,
     id: CellId,
     publications: Arc<Publications>,
-    confirmed: bool,
+    published: Published,
+}
+
+/// How far a [`Reference`]'s publication got, which says what letting it go deletes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Published {
+    /// No reference sent: its index's PUT unanswered, or not sent. Nothing of it keeps the origin;
+    /// an index that landed is its incarnation's scan's ([`Publications::scan`]).
+    Unreferred,
+    /// Its reference's PUT sent, its answer lost or an error, which may come after it landed:
+    /// withdrawn at once, its index kept for a late landing, which the scan finds by it (board
+    /// 17528). Left standing until the scan, it kept an origin its reader was never admitted to,
+    /// which a pass that listed before it landed may have deleted already: every pass after found
+    /// that origin lost under a keeper whose incarnation lives, and refused the cell.
+    Sent,
+    /// Both landed: the reference released, then its index.
+    Referred,
 }
 
 impl Reference {
+    /// Publishes a reference to `origin`, a fresh one each try ([`PUBLISH_TRIES`], the bucket's
+    /// pause between), so that the store's passing failure fails no open: a try's reference whose
+    /// PUT went unanswered is withdrawn as it is let go of ([`Published::Sent`]), and the next
+    /// try's ID is new, as every publication's is. Only a store that gave no answer is tried again
+    /// ([`Unpublished::passing`]): a refusal, the bucket's or its incarnation's retirement
+    /// (`ESTALE`), is the open's answer (hotbed review 1220).
+    async fn publish_retrying(
+        daemon: &Arc<Daemon>,
+        bucket: &Arc<RoutedBucket>,
+        readers: &Arc<Readers>,
+        origin: Origin,
+    ) -> Result<Arc<Self>, CellError> {
+        use bucket_cell::Bucket as _;
+        let mut tried = 1;
+        loop {
+            let publishing = Self::publish(daemon, bucket.clone(), readers.clone(), origin, tried);
+            match publishing.await {
+                Ok(published) => return Ok(published),
+                Err(Unpublished { error, passing: true }) if tried < PUBLISH_TRIES => {
+                    log::info!("cladefsd: publishing a reader reference, try {tried}: {error}");
+                    bucket.pause(tried).await;
+                    tried += 1;
+                }
+                Err(Unpublished { error, .. }) => return Err(error),
+            }
+        }
+    }
+
     async fn publish(
         daemon: &Arc<Daemon>,
         bucket: Arc<RoutedBucket>,
         readers: Arc<Readers>,
         origin: Origin,
-    ) -> Result<Arc<Self>, CellError> {
+        tried: u32,
+    ) -> Result<Arc<Self>, Unpublished> {
         let id = cladefs_core::host_cell::new_cell(&bucket, origin.parent.tenant)
             .await
-            .map_err(failed)?;
+            .map_err(|failure| Unpublished::refused(failure, "minting a reader reference's ID"))?;
         let incarnation = readers.incarnation;
         let mut owner = Self {
             daemon: Arc::downgrade(daemon),
@@ -369,22 +457,102 @@ impl Reference {
             origin,
             id,
             publications: daemon.versions.publications.clone(),
-            confirmed: false,
+            published: Published::Unreferred,
         };
         owner.publications.members.lock().unwrap().insert(layout::ephemeral_bucket(origin.parent));
         owner.publications.active.lock().unwrap().insert(id);
         let index = layout::ephemeral_index(incarnation, origin.parent, origin.at, id);
-        owner.bucket.create_reader_reference(&index).await.map_err(failed)?;
+        let indexed = owner.bucket.create_reader_reference(&index).await;
+        indexed.map_err(|err| Unpublished::of_put(&index, err))?;
         let key = layout::ephemeral_reference(origin.parent, origin.at, incarnation, id);
-        owner.bucket.create_reader_reference(&key).await.map_err(failed)?;
-        owner.confirmed = true;
-        if lifecycle::decommissioned(&*owner.bucket, incarnation, origin.parent)
-            .await
-            .map_err(failed)?
-        {
-            return Err(Errno::ESTALE.into());
+        // BUGGIFY (board 17528): the reference landing long after the reader's first trusted read,
+        // its version dropped and a pass over its cell between.
+        if bucket_cell::buggify!(0.1) {
+            bucket_cell::buggify::hold(Duration::from_secs(5)).await;
+        }
+        owner.published = Published::Sent;
+        let answered = owner.bucket.create_reader_reference(&key).await;
+        // BUGGIFY (board 17528): on a first try, its answer lost though it landed, and the HEAD
+        // that would find it failing too: withdrawn as it is let go of, landed, the next try's
+        // reference a fresh one ([`Self::publish_retrying`]).
+        if answered.is_ok() && tried == 1 && bucket_cell::buggify!(0.1) {
+            let lost = failed(format!("BUGGIFY: reader reference {key}'s answer lost"));
+            return Err(Unpublished { error: lost, passing: true });
+        }
+        fail::fail_point!("versions::answer_lost", answered.is_ok(), |_| {
+            // Seen, so that a test knows the try it lost the answer of was made.
+            fail::fail_point!("versions::answer_lost_seen");
+            let lost = failed(format!("reader reference {key}'s answer lost (failpoint)"));
+            Err(Unpublished { error: lost, passing: true })
+        });
+        match answered {
+            Ok(()) => {}
+            // An answer the store didn't give may come after the PUT landed: found there, it is as
+            // good as answered; not found, or its HEAD refused, it may land yet, and is withdrawn
+            // as it is let go of.
+            Err(err @ (bucket::Error::Unavailable | bucket::Error::Expired)) => {
+                let landed = bucket::head(&*owner.bucket, &key).await.map_err(|head| {
+                    let why = format!("publishing reader reference {key}: {err}; its HEAD");
+                    Unpublished::refused(head, &why)
+                })?;
+                if landed.is_none() {
+                    return Err(Unpublished::of_put(&key, err));
+                }
+            }
+            Err(err) => return Err(Unpublished::of_put(&key, err)),
+        }
+        owner.published = Published::Referred;
+        let decommissioned = lifecycle::decommissioned(&*owner.bucket, incarnation, origin.parent);
+        let decommissioned = decommissioned.await.map_err(|refused| {
+            Unpublished::refused(refused, "reading its incarnation's retirement")
+        })?;
+        if decommissioned {
+            return Err(Unpublished { error: Errno::ESTALE.into(), passing: false });
         }
         Ok(Arc::new(owner))
+    }
+}
+
+/// Why a [`Reference`]'s publication failed, and whether a try of a fresh one may yet succeed.
+struct Unpublished {
+    error: CellError,
+    /// The store gave no answer (`Unavailable`, or its credentials expired, which its next
+    /// request refreshes): another try, of a fresh reference, may succeed. Not so of a refusal,
+    /// whatever is tried again.
+    passing: bool,
+}
+
+impl Unpublished {
+    /// A publication's PUT of `key` failing with `err`.
+    fn of_put(key: &str, err: bucket::Error) -> Self {
+        match err {
+            bucket::Error::Refused(refusal) => {
+                Self::refused(bucket::Refused { key: key.to_owned(), refusal }, "its PUT")
+            }
+            err @ (bucket::Error::Unavailable | bucket::Error::Expired) => {
+                Self { error: failed(format!("publishing {key}: {err}")), passing: true }
+            }
+            // The store's backend does none of what is asked: an answer, said as one.
+            err @ bucket::Error::Unsupported => {
+                let reason = Some(format!("publishing {key}: {err}"));
+                Self { error: CellError { errno: Errno::ENOTSUP, reason }, passing: false }
+            }
+            // None a create of a fresh key gets: said as the I/O error it is, not tried again.
+            err @ (bucket::Error::NotFound
+            | bucket::Error::AlreadyExists
+            | bucket::Error::Precondition) => {
+                Self { error: failed(format!("publishing {key}: {err}")), passing: false }
+            }
+        }
+    }
+
+    /// A refusal (or a failure the bucket's requests retried until it answered, as one) while
+    /// `doing`, with its errno, as every bucket refusal's is said ([`cladefs_core::bucket::errno`]).
+    fn refused(failure: impl Into<local_cell::upload::Failure>, doing: &str) -> Self {
+        let failure = failure.into();
+        let errno = cladefs_core::bucket::errno(&failure).unwrap_or(Errno::EIO);
+        let error = CellError { errno, reason: Some(format!("{doing}: {failure}")) };
+        Self { error, passing: false }
     }
 }
 
@@ -397,7 +565,24 @@ struct Publications {
     members: Mutex<std::collections::BTreeSet<u16>>,
     debt: std::sync::atomic::AtomicU64,
     releasing: std::sync::atomic::AtomicUsize,
+    /// Told when a reference is let go of past the bound on releases at once: the scan, woken,
+    /// releases it, as it releases every reference of an index whose reader is gone.
+    overflowed: tokio::sync::Notify,
 }
+
+/// How often, in seconds, the reader index is scanned for references whose readers are gone, but
+/// as a release past the bound wakes it.
+const SCAN_EVERY: u64 = 60;
+
+/// The least time between two scans, whatever releases past the bound ask: so that a bucket slow
+/// to delete, its releases piling up past the bound, is not scanned back to back.
+const SCAN_FLOOR: Duration = Duration::from_secs(1);
+
+/// How many times an open publishes its reference before it fails on the bucket's failures.
+const PUBLISH_TRIES: u32 = 3;
+
+/// The most releases of references at once, past which a release is left to the scan, woken.
+const RELEASES_AT_ONCE: usize = 64;
 
 impl Publications {
     async fn scan(&self, bucket: &RoutedBucket, inc: u64) -> Result<(), CellError> {
@@ -451,18 +636,26 @@ impl Publications {
 impl Drop for Reference {
     fn drop(&mut self) {
         self.publications.active.lock().unwrap().remove(&self.id);
-        // The scanner owns unanswered PUTs and excess release work. Bound
-        // outstanding deletes even if a whole rack closes during an outage.
-        if !self.confirmed {
-            return;
-        }
+        // The scanner owns unanswered index PUTs, late reference PUTs and
+        // excess release work, which wakes it. Bound outstanding deletes even
+        // if a whole rack closes during an outage.
+        let withdraw = match self.published {
+            Published::Unreferred => return,
+            Published::Sent => true,
+            Published::Referred => false,
+        };
         let Some(daemon) = self.daemon.upgrade() else { return };
         let work = self.publications.clone();
         if work
             .releasing
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < 64).then_some(n + 1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n < RELEASES_AT_ONCE).then_some(n + 1)
+            })
             .is_err()
         {
+            // Left standing, it may stand over an origin a pass collected: every pass of the cell
+            // would refuse it until the scan (board 17528).
+            work.overflowed.notify_one();
             return;
         }
         let (bucket, readers, origin, id) =
@@ -470,15 +663,28 @@ impl Drop for Reference {
         let cleanup = daemon.cleanup_work.track();
         drop(daemon.spawn(async move {
             let _cleanup = cleanup;
-            if let Err(err) =
-                lifecycle::unrefer_ephemeral(&*bucket, origin, readers.incarnation, id).await
-            {
+            let incarnation = readers.incarnation;
+            let released = if withdraw {
+                lifecycle::withdraw_ephemeral_reference(&*bucket, origin, incarnation, id).await
+            } else {
+                lifecycle::unrefer_ephemeral(&*bucket, origin, incarnation, id).await
+            };
+            if let Err(err) = released {
                 log::warn!(
                     "cladefsd: releasing reader reference {id}, retrying from its index: {err}"
                 );
             }
             work.releasing.fetch_sub(1, Ordering::Relaxed);
         }));
+    }
+}
+
+impl Daemon {
+    /// The incarnation its version readers' references name, once it read a version: what an
+    /// operator decommissions of a host lost for good with its disk (`DecommissionHost`), which no
+    /// start of the host can retire any more, its journal gone with the disk ([`Readers`]).
+    pub fn reader_incarnation(&self) -> Option<u64> {
+        self.versions.incarnation()
     }
 }
 
@@ -516,6 +722,85 @@ mod tests {
             bucket.create_reader_reference(&key).await.unwrap();
             bucket_cell::collector::collect_cell(&*bucket, parent, 77).await.unwrap();
             assert!(bucket::head(&*bucket, &key).await.unwrap().is_none());
+        });
+    }
+
+    /// Board 17528: a publication whose reference's PUT landed, its answer lost and the HEAD that
+    /// would confirm it failing too, withdraws that reference as it is let go of, at once, not at
+    /// the next scan: left standing, it may stand over an origin a pass collected before it
+    /// landed, every pass of the cell refusing it. The open's next try publishes a fresh reference
+    /// and succeeds. The simulation reaches the stale reference's harm only by luck (once in 248
+    /// runs of its fork and collector workloads with the withdrawal taken out).
+    #[test]
+    fn a_lost_answer_is_withdrawn_and_tried_again() {
+        let scenario = fail::FailScenario::setup();
+        crate::tests::host();
+        let daemon = Daemon::process();
+        fail::cfg("versions::answer_lost", "1*return").unwrap();
+        // That a try lost its answer, so that the test cannot pass on two tries that never failed.
+        let lost = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = lost.clone();
+        let count = move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        };
+        fail::cfg_callback("versions::answer_lost_seen", count).unwrap();
+        daemon.block_on(async {
+            let bucket = daemon_bucket_on(daemon).unwrap();
+            let generation = daemon.versions.initialize(daemon).await.unwrap();
+            let held = generation.acquire().await.unwrap();
+            let parent = cladefs_core::host_cell::new_cell(&bucket, 7).await.unwrap();
+            let origin = Origin { parent, at: 42, epoch: 1 };
+            let publishing = Reference::publish_retrying(daemon, &bucket, &held, origin);
+            let reference = publishing.await.unwrap();
+            let kept = layout::ephemeral_reference(parent, 42, held.incarnation, reference.id);
+            // The first try's reference landed: withdrawn, the second's alone stands.
+            let withdrawn = async {
+                loop {
+                    let listed = bucket::list(&*bucket, &layout::origin(parent, 42)).await.unwrap();
+                    if listed.iter().all(|meta| meta.key == kept) {
+                        return listed.len();
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            };
+            let left = tokio::time::timeout(Duration::from_secs(5), withdrawn).await;
+            assert_eq!(left.ok(), Some(1), "the lost answer's reference stood, or none was kept");
+            assert_eq!(lost.load(Ordering::SeqCst), 1, "no try lost its answer");
+            drop(reference);
+        });
+        scenario.teardown();
+    }
+
+    /// Board 17528: a reference let go of past the bound on releases at once ([`RELEASES_AT_ONCE`],
+    /// its MAX+1) wakes the scan, which releases it long before the next periodic scan: left
+    /// standing until then, it may stand over an origin a pass collected, every pass of the cell
+    /// refusing it. The simulation never fills the bound.
+    #[test]
+    fn a_release_past_the_bound_wakes_the_scan() {
+        crate::tests::host();
+        let daemon = Daemon::process();
+        daemon.block_on(async {
+            let bucket = daemon_bucket_on(daemon).unwrap();
+            let generation = daemon.versions.initialize(daemon).await.unwrap();
+            let held = generation.acquire().await.unwrap();
+            let parent = cladefs_core::host_cell::new_cell(&bucket, 7).await.unwrap();
+            let origin = Origin { parent, at: 42, epoch: 1 };
+            let publishing = Reference::publish(daemon, bucket.clone(), held.clone(), origin, 2);
+            let reference = publishing.await.map_err(|unpublished| unpublished.error).unwrap();
+            let key = layout::ephemeral_reference(parent, 42, held.incarnation, reference.id);
+            assert!(bucket::head(&*bucket, &key).await.unwrap().is_some());
+            // The bound full whatever else releases meanwhile: added to, not set.
+            let work = &daemon.versions.publications;
+            work.releasing.fetch_add(RELEASES_AT_ONCE, Ordering::Relaxed);
+            drop(reference);
+            let released = async {
+                while bucket::head(&*bucket, &key).await.unwrap().is_some() {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            };
+            let woken = tokio::time::timeout(Duration::from_secs(SCAN_EVERY / 2), released).await;
+            work.releasing.fetch_sub(RELEASES_AT_ONCE, Ordering::Relaxed);
+            assert!(woken.is_ok(), "a release past the bound waited for the periodic scan");
         });
     }
 }

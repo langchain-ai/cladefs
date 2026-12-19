@@ -87,6 +87,15 @@ static BUFFERS: Pool<Vec<u8>> = Pool::new();
 // The process's pool of spare packers: what it holds is no host's.
 static PACKERS: Pool<PartPacker> = Pool::new();
 
+// The process's framings' buffers taken and not given back yet: what it holds is no host's.
+static IN_USE: AtomicU64 = AtomicU64::new(0);
+
+/// cladefs: the bytes of the buffers framings hold now, reading segments' parts into them
+/// (board 17698): what framings under way hold, the pool's ([`buffers_bytes`]) apart.
+pub fn buffers_in_use_bytes() -> u64 {
+    IN_USE.load(Ordering::Relaxed)
+}
+
 /// cladefs: total capacity in bytes of pooled framing scratch buffers currently held (board 6026).
 pub fn buffers_bytes() -> u64 {
     BUFFERS.kept.lock().unwrap().iter().map(|buf| buf.capacity() as u64).sum()
@@ -120,6 +129,12 @@ impl Buffer {
     fn of(len: usize) -> Self {
         let mut bytes = BUFFERS.take(|| Vec::with_capacity(PART as usize));
         bytes.resize(len, 0);
+        Self::holding(bytes)
+    }
+
+    /// One holding `bytes`, counted in use until it goes ([`buffers_in_use_bytes`]).
+    fn holding(bytes: Vec<u8>) -> Self {
+        IN_USE.fetch_add(bytes.capacity() as u64, Ordering::Relaxed);
         Self(bytes)
     }
 }
@@ -146,6 +161,7 @@ impl std::fmt::Debug for Buffer {
 
 impl Drop for Buffer {
     fn drop(&mut self) {
+        IN_USE.fetch_sub(self.0.capacity() as u64, Ordering::Relaxed);
         BUFFERS.give(std::mem::take(&mut self.0));
     }
 }
@@ -292,7 +308,7 @@ impl Stored {
     /// For the tests of what holds parts: one taking `bytes` bytes of memory, of no part's data.
     pub(crate) fn of_bytes(bytes: usize) -> Self {
         let part = PartPacker::new().compress(0, &[]);
-        Self { part, raw: Some(Buffer(vec![0; bytes])) }
+        Self { part, raw: Some(Buffer::holding(vec![0; bytes])) }
     }
 }
 

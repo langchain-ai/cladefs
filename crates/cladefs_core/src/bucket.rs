@@ -29,7 +29,8 @@ use local_cell::upload::{Failure, Runtime, UPLOAD_BYTES};
 use std::sync::Arc;
 
 /// The fencing token of `host`'s placement: configured on `host` (from TOML `[daemon].token` or
-/// CLI `--token`), else `CLADEFSD_TOKEN`. Not 0, which would fence nothing (TASK-45).
+/// CLI `--token`), else [`host_token`] (including the process host outside madsim, board 17751).
+/// Not 0, which would fence nothing (TASK-45).
 pub fn host_token_on(host: &crate::Host) -> Result<u64, Failure> {
     if let Some(token) = host.configured_token() {
         return Ok(token);
@@ -37,15 +38,24 @@ pub fn host_token_on(host: &crate::Host) -> Result<u64, Failure> {
     host_token()
 }
 
-/// The fencing token of this host's placement, `CLADEFSD_TOKEN`, which the system's control
-/// plane gives it, and which the copies of open cells here that were never placed ([`place`]) take
-/// their cells with, as open cells restored or taken here are. Not 0, which would fence nothing:
-/// a host without one keeps no cell (TASK-45).
+/// The fencing token the control plane gives this placement. Outside madsim the process
+/// host's configured token takes precedence over `CLADEFSD_TOKEN`. Copies never placed
+/// ([`place`]) take their cells with this token, as do copies restored or taken here.
+/// A host without a nonzero token keeps no cell (TASK-45).
 pub fn host_token() -> Result<u64, Failure> {
     #[cfg(not(madsim))]
-    if let Some(token) = crate::Host::process().configured_token() {
+    if let Some(token) = process_token() {
         return Ok(token);
     }
+    env_token()
+}
+
+#[cfg(not(madsim))]
+pub(crate) fn process_token() -> Option<u64> {
+    crate::Host::process().configured_token()
+}
+
+fn env_token() -> Result<u64, Failure> {
     let missing = || {
         Failure::msg(
             "no placement token: set daemon.token in TOML, --token, or CLADEFSD_TOKEN (non-zero)",
@@ -74,23 +84,25 @@ pub struct Host {
 impl Host {
     /// The host configured on `host`, or why it names none.
     pub fn from_host(host: &crate::Host) -> Result<Self, String> {
-        let bucket = crate::host_cell::host_bucket_url_on(host).ok_or_else(|| {
-            "bucket.url names no bucket: a host of cladefs's multi-node system keeps its cells in \
-             one (tests and development: memory:///NAME)"
-                .to_owned()
-        })?;
-        let token = host_token_on(host).map_err(|err| err.to_string())?;
-        Ok(Self { bucket, token })
+        Self::resolve(crate::host_cell::host_bucket_url_on(host), || host_token_on(host))
     }
 
-    /// The host the environment names, or why it names none.
+    /// The host the environment names, with process host overrides outside madsim.
     pub fn from_env() -> Result<Self, String> {
-        let bucket = crate::host_cell::host_bucket_url().ok_or_else(|| {
+        Self::resolve(crate::host_cell::host_bucket_url(), host_token)
+    }
+
+    // Look up the token only once the home bucket is known.
+    fn resolve(
+        bucket: Option<String>,
+        token: impl FnOnce() -> Result<u64, Failure>,
+    ) -> Result<Self, String> {
+        let bucket = bucket.ok_or_else(|| {
             "bucket.url names no bucket: a host of cladefs's multi-node system keeps its cells in \
              one (tests and development: memory:///NAME)"
                 .to_owned()
         })?;
-        let token = host_token().map_err(|err| err.to_string())?;
+        let token = token().map_err(|err| err.to_string())?;
         Ok(Self { bucket, token })
     }
 }
@@ -418,12 +430,30 @@ pub fn bucket_registry(url: &str) -> Result<Option<Registry>, crate::Error> {
     on_buckets(bucket_cell::identity::registry(&*bucket))
 }
 
-/// cladefs: the storage-version ratchet gates in the root of the bucket at `url`, if any
-/// (`cladefsctl formats`, doc-28).
+/// Authorize abandoning the unuploaded tail of all cells naming this volume.
 #[cfg(not(madsim))]
-pub fn bucket_formats(url: &str) -> Result<Option<formats::Gates>, crate::Error> {
+pub fn declare_wal_lost(url: &str, id: [u8; 16], reason: &str) -> Result<(), crate::Error> {
     let bucket = crate::host_cell::bucket(url).map_err(crate::Error::new)?;
-    on_buckets(bucket_cell::gates::get(&*bucket))
+    on_buckets(async {
+        let root = bucket.own();
+        if bucket_cell::identity::get(&*root)
+            .await?
+            .is_none_or(|identity| identity.number != bucket_cell::identity::ROOT)
+        {
+            return Err(bucket_cell::Error::Corrupt(
+                "declare-wal-lost requires the formatted root bucket URL".into(),
+            ));
+        }
+        bucket_cell::wal_loss::declare(&*root, id, reason).await
+    })
+}
+
+/// cladefs: the metadata of the bucket at `url`, its storage-version ratchet's gates and the
+/// storage versions it holds objects of, if any (`cladefsctl formats`, doc-28, board 17383).
+#[cfg(not(madsim))]
+pub fn bucket_formats(url: &str) -> Result<Option<bucket_cell::gates::Metadata>, crate::Error> {
+    let bucket = crate::host_cell::bucket(url).map_err(crate::Error::new)?;
+    on_buckets(bucket_cell::gates::metadata(&*bucket))
 }
 
 /// cladefs: monotonically advances the storage-version ratchet gates in the bucket at `url`
@@ -436,27 +466,44 @@ pub fn ratchet_bucket(
     removed_fxfs: Option<u32>,
 ) -> Result<(formats::Gates, bool), crate::Error> {
     let bucket = crate::host_cell::bucket(url).map_err(crate::Error::new)?;
-    let (gates, changed) =
-        on_buckets(bucket_cell::gates::ratchet(&*bucket, storage, removed_fxfs))?;
+    let ratcheted = on_buckets(bucket_cell::gates::ratchet(&*bucket, storage, removed_fxfs))?;
+    let gates = ratcheted.to;
     // Advance this process's cached ratchet for `url` immediately too (review 288 finding 1653).
     bucket_cell::Bucket::ratchet(&*bucket).advance(gates).map_err(crate::Error::new)?;
-    let own = on_buckets(bucket_cell::identity::get(&*bucket))?;
     if let Some(registry) = on_buckets(bucket_cell::identity::registry(&*bucket))? {
-        for entry in &registry.buckets {
-            if own.is_some_and(|id| id.number == entry.number) {
-                continue;
+        let own = match on_buckets(bucket_cell::identity::get(&*bucket))? {
+            Some(identity) => identity.number,
+            // A formatting's registry, written before its identity (board 16149): the root alone.
+            None if bucket_cell::identity::formatting(&registry).is_some() => {
+                bucket_cell::identity::ROOT
             }
-            if let Some(member_url) = &entry.details.url
-                && member_url != url
-            {
-                let member = crate::host_cell::bucket_of(member_url, entry.number)
-                    .map_err(crate::Error::new)?;
-                on_buckets(bucket_cell::gates::spread_to(gates, entry, &*member))?;
-                bucket_cell::Bucket::ratchet(&*member).advance(gates).map_err(crate::Error::new)?;
+            None => {
+                return Err(crate::Error::new(anyhow::anyhow!(
+                    "{url} has a buckets registry of {} buckets but no identity object: finish \
+                     its `cladefsctl format-bucket` or `add-bucket` before ratcheting",
+                    registry.buckets.len()
+                )));
             }
+        };
+        for entry in bucket_cell::gates::members(&registry, own) {
+            on_buckets(bucket_cell::gates::spread_to_member(gates, &*bucket, entry))?;
         }
     }
-    Ok((gates, changed))
+    Ok((gates, ratcheted.wrote))
+}
+
+/// cladefs: metadata-only whole-bucket migration from pre-39 bucket layouts (`31..=38`, `storage`
+/// 1–5) to layout `39+` (`storage >= 6`), ratcheting `metadata.json` and converting unencrypted
+/// metadata and cell heads in place without copying segment/checkpoint/own-extent data
+/// (`cladefsctl migrate-to-states`, hotbed question 738).
+#[cfg(not(madsim))]
+pub fn migrate_bucket_to_states(
+    url: &str,
+    options: bucket_cell::migrate::Options,
+) -> Result<bucket_cell::migrate::Report, crate::Error> {
+    let bucket = crate::host_cell::bucket(url).map_err(crate::Error::new)?;
+    let own = bucket.own();
+    on_buckets(bucket_cell::migrate::migrate_bucket(&*own, options))
 }
 
 /// cladefs: the bucket numbered `number`, as this host reaches it from its own (`CLADEFSD_BUCKET`):
@@ -771,13 +818,6 @@ pub fn require_kms() -> Result<(), String> {
 pub fn bucket_kms_on(host: &crate::Host) -> Option<Arc<BucketKms<ObjectBucket>>> {
     // None had: the process refused to start (require_kms), but in a tool that needs none.
     host_keys_on(host).as_ref().ok().and_then(|keys| keys.bucket.clone())
-}
-
-/// cladefs: the host's bucket KMS, if [`kms`] is that (TASK-411.27): what shreds a tenant here
-/// ([`shred_tenant`]).
-#[cfg(not(madsim))]
-pub fn bucket_kms() -> Option<Arc<BucketKms<ObjectBucket>>> {
-    bucket_kms_on(crate::Host::process())
 }
 
 /// cladefs: `host`'s KMS ([`kms_on`]), chosen once: or why it has none.
@@ -1545,6 +1585,14 @@ pub fn set_upload_memory_on(host: &crate::Host, bytes: u64) -> Result<(), String
     }
 }
 
+/// Sets the default upload memory budget on `host` (scaled to host RAM at daemon boot, board
+/// 17253) only if no explicit `[bucket].upload_memory` or test override has already initialized it.
+pub fn set_default_upload_memory_on(host: &crate::Host, bytes: u64) {
+    let clamped = bytes.max(crate::OpenCell::MAX_EXTENT);
+    // An existing explicit upload_memory override (or already-opened cell) takes precedence.
+    let _ = host.bucket_state().upload_memory.set(clamped);
+}
+
 /// cladefs: has the host's uploads hold at most `bytes` of the objects they upload at once
 /// (TASK-317): cladefsd's `CLADEFSD_UPLOAD_MEMORY`. However far behind the bucket its open cells
 /// fall, what waits for it is on the host's disk, their write-ahead logs, and what of it is in
@@ -1571,6 +1619,25 @@ pub fn upload_memory_on(host: &crate::Host) -> UploadMemory {
     let uploads = host.bucket_state().uploads();
     let (held, max_held) = uploads.held();
     UploadMemory { held, max_held, budget: uploads.limits().bytes }
+}
+
+/// Host-wide upload dispatch budget limits, queue wait stats, and per-PUT histograms (board 17254).
+#[derive(Clone, Copy, Debug)]
+pub struct UploadBudgetStats {
+    pub limits: fetch::Limits,
+    pub budget: fetch::BudgetStats,
+    pub puts: fetch::UploadPutStats,
+}
+
+/// Snapshot of `host`'s upload budget limits, wait stats, and per-PUT concurrency/histograms
+/// (board 17254).
+pub fn upload_budget_stats_on(host: &crate::Host) -> UploadBudgetStats {
+    let uploads = host.bucket_state().uploads();
+    UploadBudgetStats {
+        limits: uploads.limits(),
+        budget: uploads.stats(),
+        puts: uploads.upload_put_stats(),
+    }
 }
 
 /// cladefs: what the host's uploads hold now, the most they held, and their budget (TASK-317).
@@ -1922,19 +1989,12 @@ pub fn ask_peers_on(
         .map_err(|_| "the host's peers are set already".to_owned())
 }
 
-/// cladefs: has the fetchers of `bucket`, the host's, made from now on ask `peers`, the hosts
-/// sharing it, for the parts they own before it (TASK-406.2): before any open cell opens. Once.
-#[cfg(not(madsim))]
-pub fn ask_peers(bucket: Arc<RoutedBucket>, peers: Arc<peers::Peers>) -> Result<(), String> {
-    ask_peers_on(crate::Host::process(), bucket, peers)
-}
-
 /// cladefs: the hosts sharing `host`'s bucket, if it asks them for parts ([`ask_peers_on`]).
 pub fn peers_on(host: &crate::Host) -> Option<Arc<peers::Peers>> {
     host.bucket_state().peers.get().map(|(_, peers)| peers.clone())
 }
 
-/// cladefs: the hosts sharing the host's bucket, if it asks them for parts ([`ask_peers`]).
+/// cladefs: the hosts sharing the host's bucket, if it asks them for parts ([`ask_peers_on`]).
 #[cfg(not(madsim))]
 pub fn peers() -> Option<Arc<peers::Peers>> {
     peers_on(crate::Host::process())
@@ -1958,15 +2018,7 @@ pub fn serving_peers_on(
     })
 }
 
-/// cladefs: what serves the hosts sharing `bucket`, the host's, the parts they ask it for, as
-/// stored (TASK-406.2): a fetcher of it, keeping what it fetches in `cache`, the host's, as its
-/// open cells' fetchers do, with them, under the host's budget, and asking no peer.
-#[cfg(not(madsim))]
-pub fn serving_peers(bucket: Arc<RoutedBucket>, cache: Arc<Cache>) -> Result<Serving, Failure> {
-    serving_peers_on(crate::Host::process(), bucket, cache)
-}
-
-/// cladefs: what serves the host's peers the parts they ask for ([`serving_peers`]).
+/// cladefs: what serves the host's peers the parts they ask for ([`serving_peers_on`]).
 #[derive(Clone)]
 pub struct Serving {
     runtime: tokio::runtime::Handle,
@@ -2380,21 +2432,12 @@ mod tests {
         let objects: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
         let gated = Arc::new(Gated::over(objects.clone()));
         let bucket = Arc::new(ObjectBucket::new(gated.clone(), "wal-lag").unrouted());
-        let wal = local_cell::posix_wal::PosixWal::open(
-            dir.path().join("wal"),
-            local_cell::posix_wal::WalOptions {
-                segment_bytes: 256 << 10,
-                preallocate_segments: 1,
-                max_bytes: Some(4 << 20),
-            },
-        )
-        .await
-        .unwrap();
+        let volume = local_cell::wal_volume::WalVolume::open(dir.path(), None).await.unwrap();
         let options = local_cell::upload::Options {
             interval: Duration::from_millis(50),
             max_lag: 2,
             max_lag_bytes: 4096,
-            wal: Some(wal),
+            volume: Some(volume),
             fsync: bucket_cell::layout::Fsync::Wal,
             ..Default::default()
         };
@@ -2428,5 +2471,252 @@ mod tests {
         let (extents, root) = uploaded(&bucket, cell);
         assert_eq!(extents.len(), 14);
         assert_eq!(root.as_deref(), Some(b"outage-14".as_slice()));
+    }
+
+    /// Board 17329: default `Fsync::Ordered` cells must NOT stall on an arbitrary commit-count
+    /// (`max_lag`) or 1 GiB (`max_lag_bytes`) S3 backlog cap while local disk headroom remains
+    /// available; backpressure is governed by `HostDisk::under_pressure()` instead.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ordered_cell_default_does_not_stall_on_upload_backlog() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let dir = tempfile::tempdir().unwrap();
+        let objects: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let gated = Arc::new(Gated::over(objects.clone()));
+        let bucket = Arc::new(ObjectBucket::new(gated.clone(), "ordered-lag").unrouted());
+        let options = local_cell::upload::Options {
+            interval: Duration::from_millis(50),
+            ..Default::default()
+        };
+        assert_eq!(options.max_lag, u64::MAX);
+        assert_eq!(options.max_lag_bytes, u64::MAX);
+        let cell_dir = dir.path().join("cell");
+        let open = kept_in(cell_dir, (1 << 30, None), &bucket, options).await.unwrap();
+        let cell = open.cell();
+
+        write(&open, 1, &pattern(1, BLOCK)).await;
+        open.commit(Some(b"seed")).await.unwrap();
+
+        // Black-hole object storage and push 4,200 ordered commits (past the old 4,096 default
+        // `max_lag` cap) with overwrite/free churn; zero commits may stall on S3 lag.
+        gated.shut.store(true, Relaxed);
+        for seq in 2..=4_201u64 {
+            if seq % 32 == 0 {
+                write(&open, seq, &pattern((seq % 251) as u8, BLOCK)).await;
+                if seq > 64 {
+                    open.free(ExtentId { cell: cell.id, sequence: seq - 32 }).unwrap();
+                }
+            }
+            open.commit_ordered(Some(format!("ord-{seq}").as_bytes())).await.unwrap();
+        }
+        assert_eq!(
+            open.uploader().unwrap().stalls(),
+            0,
+            "default Fsync::Ordered cell must not stall on S3 backlog while local disk has room"
+        );
+
+        gated.shut.store(false, Relaxed);
+        open.wait_uploaded().await.unwrap();
+        let (_, root) = uploaded(&bucket, cell);
+        assert_eq!(root.as_deref(), Some(b"ord-4201".as_slice()));
+    }
+
+    /// Board 17374: a noisy tenant's upload backlog, filling a disk it shares with a quiet tenant
+    /// into pressure, has the noisy tenant's `Fsync::Ordered` commits wait for its uploads, while
+    /// the quiet tenant, within its share of the disk, commits on: the tenants' allotments sharing
+    /// the disk by weight, as the daemon's governor shares it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn disk_pressure_stalls_only_the_tenant_past_its_share() {
+        noisy_neighbour(true).await;
+    }
+
+    /// Board 17374: a disk under pressure with a lone tenant has that tenant's commits wait for
+    /// its uploads: its share is of the line the pressure begins at, which it is past, not of the
+    /// allowance, which it would reach only to have its writes refused.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn disk_pressure_stalls_a_lone_tenant() {
+        noisy_neighbour(false).await;
+    }
+
+    /// Opens a gated bucket as it goes: a test failing with its cells' commits not uploaded and
+    /// the bucket shut would hang dropping them, as a cell dropped waits for its uploads.
+    struct Reopen(Arc<Gated>);
+
+    impl Drop for Reopen {
+        fn drop(&mut self) {
+            self.0.shut.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// The noisy tenant's cell, and the quiet one's if `quiet`, each in its tenant's allotment on
+    /// one disk: the noisy one's backlog fills the disk into pressure, during a bucket outage, its
+    /// governor's line 1 MiB below what the cells take; only the noisy one's commits wait for it.
+    async fn noisy_neighbour(quiet: bool) {
+        use std::sync::atomic::Ordering::Relaxed;
+        const PIECE: usize = 64 * BLOCK;
+        const HEADROOM: u64 = 2 << 20;
+        // A host of its own: the pressure the test puts its disk under no other test's.
+        let host = crate::Host::new();
+        let keys = host.bucket_state().kms.set(Ok(super::testing::host_keys()));
+        assert!(keys.is_ok(), "the tests' KMS, set before any cell opens");
+        let dir = tempfile::tempdir().unwrap();
+        let objects: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let gated = Arc::new(Gated::over(objects));
+        let bucket = Arc::new(ObjectBucket::new(gated.clone(), "noisy-neighbour").unrouted());
+        let url = format!("memory:///noisy-neighbour-{:p}", Arc::as_ptr(&bucket));
+        crate::host_cell::use_bucket_on(&host, &url, bucket.clone());
+        let tenants = ["noisy", "quiet"].map(|tenant| dir.path().join(tenant));
+        let tenants = &tenants[..if quiet { 2 } else { 1 }];
+        tenants.iter().for_each(|tenant| std::fs::create_dir(tenant).unwrap());
+        let allotments: Vec<_> = (tenants.iter())
+            .map(|tenant| {
+                host_fs::blocking(|| local_cell::footprint::allotment_on(host.local(), tenant))
+                    .unwrap()
+            })
+            .collect();
+        let options = local_cell::upload::Options {
+            interval: Duration::from_millis(50),
+            ..Default::default()
+        };
+        let open = |tenant: &std::path::Path| {
+            let opening = crate::open_cell::Opening::keeping_on(
+                host.clone(),
+                options.clone(),
+                crate::ArenaChoice::PublicOnly,
+            );
+            let of = crate::CellOf::Named(crate::host_cell::new_alone());
+            opening.create_kept(tenant.join("cell"), 1 << 30, of, &url)
+        };
+        let noisy = Arc::new(open(&tenants[0]).await.unwrap());
+        let quiet = match tenants.get(1) {
+            Some(tenant) => Some(open(tenant).await.unwrap()),
+            None => None,
+        };
+        let cells = || std::iter::once(&*noisy).chain(quiet.as_ref());
+        for cell in cells() {
+            write(cell, 1, &pattern(1, BLOCK)).await;
+            cell.commit(Some(b"seed")).await.unwrap();
+        }
+
+        // The bucket out, the noisy tenant commits a backlog of 8 MiB, the quiet one a block.
+        // Dropped before the cells, whatever fails.
+        let _reopen = Reopen(gated.clone());
+        gated.shut.store(true, Relaxed);
+        for seq in 2..=33u64 {
+            write(&noisy, seq, &pattern(seq as u8, PIECE)).await;
+            noisy.commit_ordered(Some(format!("noisy-{seq}").as_bytes())).await.unwrap();
+        }
+        write(&noisy, 34, &pattern(34, BLOCK)).await;
+        if let Some(quiet) = &quiet {
+            write(quiet, 2, &pattern(2, BLOCK)).await;
+            quiet.commit_ordered(Some(b"quiet-2")).await.unwrap();
+        }
+        assert_eq!(cells().map(|cell| cell.uploader().unwrap().stalls()).sum::<u64>(), 0);
+
+        // The disk under pressure, as its governor puts it once what its cells take is past its
+        // allowance less its headroom, here by 1 MiB, and shares it as the governor does, the
+        // tenants alike: the noisy tenant past its share, the quiet one within it.
+        let footprint = |cell: &OpenCell| local_cell::Dir::footprint(cell.local().dir()).cloned();
+        let noisy_print = footprint(&noisy).unwrap();
+        let disk = noisy_print.disk().unwrap().clone();
+        let allowance = disk.cells.charged() + HEADROOM - (1 << 20);
+        let tenants = allotments.len() as u64;
+        for allotment in &allotments {
+            allotment.set_share(Some(allowance / tenants));
+            allotment.set_lag_share(Some((allowance - HEADROOM) / tenants));
+        }
+        disk.govern(allowance, HEADROOM, true);
+        assert!(noisy_print.over_share(), "{disk:?}");
+        if let Some(quiet) = &quiet {
+            let quiet_print = footprint(quiet).unwrap();
+            assert!(Arc::ptr_eq(&disk, quiet_print.disk().unwrap()), "the tenants share a disk");
+            assert!(!quiet_print.over_share(), "{disk:?}");
+        }
+
+        // The noisy tenant's commit waits for its uploads.
+        let waiting = tokio::spawn({
+            let noisy = noisy.clone();
+            async move { noisy.commit_ordered(Some(b"noisy-34")).await }
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        while noisy.uploader().unwrap().stalls() == 0 {
+            assert!(tokio::time::Instant::now() < deadline, "the noisy tenant never waited");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // The quiet tenant writes and commits on, never waiting for its uploads.
+        if let Some(quiet) = &quiet {
+            write(quiet, 3, &pattern(3, BLOCK)).await;
+            let committed = quiet.commit_ordered(Some(b"quiet-3"));
+            let committed = tokio::time::timeout(Duration::from_secs(30), committed).await;
+            assert!(matches!(committed, Ok(Ok(_))), "the quiet tenant's commit: {committed:?}");
+            assert_eq!(quiet.uploader().unwrap().stalls(), 0, "the quiet tenant waited");
+        }
+        assert!(!waiting.is_finished(), "the noisy tenant's commit went past its share");
+
+        // The bucket back, the noisy tenant's uploads land and its commit is done.
+        gated.shut.store(false, Relaxed);
+        waiting.await.unwrap().unwrap();
+        disk.govern(u64::MAX, 0, false);
+        // Every commit of each acknowledged by the bucket (the host's keys its own, which
+        // `uploaded`'s reading back, under the process's, can't decrypt).
+        for cell in cells() {
+            cell.wait_uploaded().await.unwrap();
+        }
+    }
+
+    /// Board 17254: commits stalling at the upload lag bound record cumulative wait time in the
+    /// host's `upload_metrics().lag_wait_ns` counter.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn upload_lag_wait_duration_is_recorded_on_host() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let dir = tempfile::tempdir().unwrap();
+        let objects: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let gated = Arc::new(Gated::over(objects.clone()));
+        let bucket = Arc::new(ObjectBucket::new(gated.clone(), "lag-wait-metric").unrouted());
+        let options = local_cell::upload::Options {
+            interval: Duration::from_millis(20),
+            max_lag: 1,
+            max_lag_bytes: 4096,
+            ..Default::default()
+        };
+        let open = Arc::new(
+            kept_in(dir.path().join("cell"), (1 << 30, None), &bucket, options).await.unwrap(),
+        );
+
+        // Seed the first commit before black-holing the bucket.
+        write(&open, 1, &pattern(1, BLOCK)).await;
+        open.commit(Some(b"seed")).await.unwrap();
+
+        let before_ns = local_cell::Host::process().upload_metrics().lag_wait_ns;
+
+        // Black-hole object storage and write enough data to exceed `max_lag_bytes = 4096` so the
+        // ordered commit stalls at `Awaited::Lag`; spawn the ungate task before committing so it
+        // waits for the stall to register, holds the gate shut briefly, and then releases it.
+        gated.shut.store(true, Relaxed);
+        let ungate = Arc::clone(&gated);
+        let open_poll = Arc::clone(&open);
+        let ungate_task = tokio::spawn(async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while open_poll.uploader().unwrap().stalls() == 0
+                && tokio::time::Instant::now() < deadline
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            ungate.shut.store(false, Relaxed);
+        });
+        write(&open, 2, &pattern(2, 2 * BLOCK)).await;
+        open.commit_ordered(Some(b"past-bound")).await.unwrap();
+        write(&open, 3, &pattern(3, 2 * BLOCK)).await;
+        open.commit_ordered(Some(b"stalled")).await.unwrap();
+        ungate_task.await.unwrap();
+        open.wait_uploaded().await.unwrap();
+
+        let after_ns = local_cell::Host::process().upload_metrics().lag_wait_ns;
+        assert!(open.uploader().unwrap().stalls() >= 1, "expected at least one upload lag stall");
+        assert!(
+            after_ns.saturating_sub(before_ns) >= Duration::from_millis(10).as_nanos() as u64,
+            "expected lag_wait_ns to record the stall wait (before={before_ns}, after={after_ns})"
+        );
     }
 }

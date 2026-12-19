@@ -4,9 +4,9 @@
 # seconds behind it (TASK-310, TASK-330.2).
 # Kind: writes
 # Killer: bucket::write_budgets::a_hosts_cell_writes_what_its_design_says
---- a/crates/local_cell/src/cell.rs
-+++ b/crates/local_cell/src/cell.rs
-@@ -2995,10 +2995,6 @@ impl<D: Dir> LocalCell<D> {
+--- a/crates/local_cell/src/cell/commit.rs
++++ b/crates/local_cell/src/cell/commit.rs
+@@ -1081,10 +1081,6 @@ impl<D: Dir> LocalCell<D> {
              let packed = packer.push_with(buf, |first, parts, key| {
                  crate::framing::pack_parts(first, parts, key, concurrent)
              });

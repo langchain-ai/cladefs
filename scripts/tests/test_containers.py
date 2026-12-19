@@ -19,6 +19,13 @@ from pathlib import Path
 from script import SCRIPTS
 
 FAKE = Path(__file__).resolve().parent / "fake_container_engine.py"
+# healthy_container's HEALTHY_WITHIN when unset: a test that waits half of it waited for the default
+# or past a healthy event, whatever the host's load.
+DEFAULT_WITHIN = 120
+# Both cases' engines say healthy this long after unhealthy: within the default HEALTHY_WITHIN and
+# past 1 s, so a helper must honour HEALTHY_WITHIN to pass both, no fixed timeout either side of it.
+HEALTHY_LATE = ["health_status: starting", "health_status: unhealthy", "sleep 4",
+                "health_status: healthy"]
 
 
 class HealthyContainer(unittest.TestCase):
@@ -33,7 +40,7 @@ class HealthyContainer(unittest.TestCase):
     def tearDown(self):
         self.dir.cleanup()
 
-    def start(self, events, within=5):
+    def start(self, events, within=DEFAULT_WITHIN):
         """healthy_container's status, output and error, the engine's health events `events`."""
         (self.state / "events").write_text("".join(f"{event}\n" for event in events))
         script = (
@@ -42,33 +49,45 @@ class HealthyContainer(unittest.TestCase):
             f"-p 127.0.0.1:1234:9000 the-image serve"
         )
         env = dict(os.environ, FAKE_ENGINE=str(self.state), HEALTHY_WITHIN=str(within))
-        began = time.monotonic()
-        done = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env,
-                              timeout=60)
-        self.took = time.monotonic() - began
+        try:
+            done = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env,
+                                  timeout=DEFAULT_WITHIN / 2)
+            self.ended = time.monotonic()
+        except subprocess.TimeoutExpired:
+            self.fail(f"healthy_container waited past {DEFAULT_WITHIN / 2} s, its HEALTHY_WITHIN "
+                      f"{within} s or the healthy event not ending its wait")
         return done.returncode, done.stdout, done.stderr
 
     def calls(self):
         return (self.state / "calls").read_text().splitlines()
 
+    def wrote_last(self):
+        """When the engine's event stream was about to write its last event, on the system's
+        monotonic clock."""
+        return float((self.state / "wrote").read_text().splitlines()[-1])
+
     def test_a_container_is_ready_once_its_engine_says_it_is_healthy(self):
-        status = self.start(["health_status: starting", "health_status: unhealthy",
-                             "health_status: healthy"])
+        # Healthy late, well within HEALTHY_WITHIN (the default): a helper giving up sooner than it
+        # was told fails.
+        status = self.start(HEALTHY_LATE)
         self.assertEqual(status, (0, "container-1\n", ""))
+        # It returned at the healthy event: from that event's writing to the helper's end is bash
+        # reading a line, killing a process and printing, with no engine call or start-up in it.
+        self.assertLess(self.ended - self.wrote_last(), 5, "it returned long after the healthy event")
         run, events = self.calls()
         self.assertEqual(run, "run -d --rm --health-cmd curl -fsS http://127.0.0.1:9000/health/ready "
                               "--health-interval 1s --health-retries 120 -p 127.0.0.1:1234:9000 "
                               "the-image serve")
         self.assertRegex(events, r"^events --since \d+ --filter container=container-1 "
                                  r"--filter event=health_status --format \{\{\.Action\}\}$")
-        self.assertLess(self.took, 5, "it waited past the healthy event")
 
     def test_a_container_never_healthy_fails_in_time_stopped(self):
-        status = self.start(["health_status: starting", "health_status: unhealthy"], within=1)
+        # Healthy late, well past HEALTHY_WITHIN: a helper waiting longer than it was told says
+        # healthy. No bound of time here measures the host.
+        status = self.start(HEALTHY_LATE, within=1)
         self.assertEqual(status, (1, "", "container container-1 didn't say it was healthy within "
                                          "1 s:\nthe server's log\n"))
         self.assertEqual(self.calls()[-2:], ["logs container-1", "stop container-1"])
-        self.assertLess(self.took, 5)
 
     def test_the_servers_scripts_wait_for_their_health_and_probe_nothing(self):
         text = (SCRIPTS / "test-azurite.sh").read_text()

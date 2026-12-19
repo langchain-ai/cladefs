@@ -31,6 +31,7 @@ class SplitCrates(unittest.TestCase):
 read().ok();
 let x = rand::random::<u64>();
 let t = SystemTime::now();
+let dir = tempfile::tempdir().unwrap();
 slot.load(Ordering::Acquire);
 slot.load(Ordering::Relaxed);
 Bytes::copy_from_slice(buf);
@@ -38,6 +39,7 @@ Semaphore::MAX_PERMITS;
 std::fs::read(path)?;
 host_fs::read(path)?;
 std::thread::spawn(f);
+Command::new("mke2fs").spawn();
 """
         seen = set()
         for crate in ("cladefsd", "cladefs_core", "cladefs_wire", "unkernel_host", "cladefs_gofer"):
@@ -48,10 +50,10 @@ std::thread::spawn(f);
                 if crate != "cladefs_gofer":
                     self.assertIn(crate, simulated)
                 expected = {"mixed-orderings", "bytes-copied", "unbounded-semaphore",
-                            "silent-fallback", "process-wide-static", "unseeded-rand"}
+                            "silent-fallback", "process-wide-static", "unseeded-rand",
+                            "madsim-tempfile", "unconfined-spawn"}
                 expected.add("off-host-fs")
-                if crate == "cladefs_core":
-                    expected.add("async-host-fs")
+                expected.add("async-host-fs")
                 if crate == "cladefsd":
                     expected.add("outside-the-seam")
                 # Exercise the real walker, also modeling the standalone gofer joining the graph.
@@ -59,8 +61,94 @@ std::thread::spawn(f);
                     hits = rules.check([tmp])
                 self.assertEqual({m.rule for m in hits}, expected)
                 self.assertEqual([m.line for m in hits if m.rule == "unseeded-rand"], [3, 4])
+                self.assertEqual([m.line for m in hits if m.rule == "madsim-tempfile"], [5])
                 seen.update(expected)
         self.assertEqual(seen, {fn.__name__.replace("_", "-") for fn, _ in rules.RULES})
+
+    def test_madsim_tempfile_flags_madsim_tests_and_allows_non_madsim_tests(self):
+        source = "let dir = tempfile::tempdir().unwrap();\n"
+        self.assertEqual(
+            [m.line for m in rules.madsim_tempfile(Path("crates/cladefs/tests/madsim/regions.rs"), source)],
+            [1],
+        )
+        self.assertEqual(
+            [m.line for m in rules.madsim_tempfile(Path("crates/cladefs/tests/madsim.rs"), source)],
+            [1],
+        )
+        self.assertEqual(
+            [m.line for m in rules.madsim_tempfile(Path("crates/cladefs/tests/common/budgets.rs"), source)],
+            [1],
+        )
+        self.assertEqual(
+            [m.line for m in rules.madsim_tempfile(Path("crates/cladefs/tests/cells.rs"), source)],
+            [],
+        )
+        madsim_cfg_src = textwrap.dedent("""\
+            #[cfg(madsim)]
+            fn sim_only() {
+                let _ = tempfile::tempdir().unwrap();
+            }
+        """)
+        with mock.patch.object(rules, "simulated_crates", return_value={"cladefsd"}):
+            self.assertEqual(
+                [m.line for m in rules.madsim_tempfile(Path("crates/cladefsd/src/x.rs"), madsim_cfg_src)],
+                [3],
+            )
+        multiline_cfg_test = textwrap.dedent("""\
+            #[cfg(test)]
+            #[allow(
+                clippy::single_range_in_vec_init,
+                reason = "see https://example.org/details (not a comment)"
+            )]
+            mod tests {
+                fn f() { let _ = tempfile::tempfile().unwrap(); }
+            }
+            fn production() { let _ = tempfile::tempdir().unwrap(); }
+        """)
+        with mock.patch.object(rules, "simulated_crates", return_value={"cladefsd"}):
+            self.assertEqual(
+                [m.line for m in rules.madsim_tempfile(Path("crates/cladefsd/src/x.rs"), multiline_cfg_test)],
+                [9],
+            )
+        quoted_url_attr = textwrap.dedent("""\
+            #[cfg(test)]
+            #[doc = "See https://example.org/details"]
+            fn helper() {}
+            fn production() { read().ok(); }
+        """)
+        self.assertEqual(
+            [m.line for m in rules.silent_fallback(Path("crates/cladefsd/src/x.rs"), quoted_url_attr)],
+            [4],
+        )
+        multiline_and_raw_attr = textwrap.dedent("""\
+            #[cfg(test)]
+            #[doc = "See
+            more"]
+            fn helper1() {}
+            #[cfg(test)]
+            #[doc = r"foo\\"]
+            fn helper2() {}
+            fn production() { read().ok(); }
+        """)
+        self.assertEqual(
+            [m.line for m in rules.silent_fallback(Path("crates/cladefsd/src/x.rs"), multiline_and_raw_attr)],
+            [8],
+        )
+        testing_feature_src = textwrap.dedent("""\
+            #[cfg(feature = "testing")]
+            fn helper() {
+                let _ = tempfile::tempdir().unwrap();
+            }
+        """)
+        with mock.patch.object(rules, "simulated_crates", return_value={"bucket_cell"}):
+            self.assertEqual(
+                [m.line for m in rules.madsim_tempfile(Path("crates/bucket_cell/src/testing.rs"), testing_feature_src)],
+                [3],
+            )
+            self.assertEqual(
+                [m.line for m in rules.madsim_tempfile(Path("crates/bucket_cell/src/gcs_server.rs"), testing_feature_src)],
+                [3],
+            )
 
     def test_new_dependency_and_seeded_draw_next_to_unseeded_draw(self):
         path = Path("crates/next_split/src/lib.rs")
@@ -120,9 +208,19 @@ class OffHostFs(unittest.TestCase):
             use std::os::unix::fs::FileExt as _;
             fn f(path: &Path) -> bool {
                 let _ = std::fs::read(path);
+                let _ = tokio::fs::read(path);
+                let _ = path.symlink_metadata();
+                let _ = path.read_link();
                 path.exists() && path.canonicalize().is_ok()
             }
-            """), [(1, "off-host-fs"), (3, "off-host-fs"), (4, "off-host-fs")])
+            """), [
+                (1, "off-host-fs"),
+                (3, "off-host-fs"),
+                (4, "off-host-fs"),
+                (5, "off-host-fs"),
+                (6, "off-host-fs"),
+                (7, "off-host-fs"),
+            ])
 
     def test_host_fs_and_one_saying_why_it_is_outside_the_simulation_pass(self):
         self.assertEqual(self.matches("""\
@@ -195,28 +293,36 @@ class OffHostFs(unittest.TestCase):
 
 
 class AsyncHostFs(unittest.TestCase):
-    """Modules migrated to `host_fs::aio` must not reintroduce synchronous `host_fs::*` calls."""
+    """Simulated crates must use `host_fs::aio` by default (deny-by-default ratchet)."""
 
     def matches(self, source, path="crates/cladefs_core/src/ephemeral_host.rs"):
         return [(match.line, match.rule)
                 for match in rules.async_host_fs(Path(path), textwrap.dedent(source))]
 
-    def test_sync_host_fs_calls_are_flagged_in_migrated_files(self):
-        self.assertEqual(self.matches("""\
+    def test_sync_host_fs_calls_are_flagged_in_migrated_and_new_files(self):
+        source = """\
             async fn f(p: &Path) {
                 let _ = host_fs::read(p);
                 let _ = host_fs::File::create(p);
                 let _ = host_fs::rename(p, p);
                 let _ = host_fs::blocking(|| 1);
+                let _ = host_fs::may_block(|| 1);
+                let _ = host_fs::sync_with(f, &[]);
             }
-            """), [
-                (2, "async-host-fs"),
-                (3, "async-host-fs"),
-                (4, "async-host-fs"),
-                (5, "async-host-fs"),
-            ])
+            """
+        expected = [
+            (2, "async-host-fs"),
+            (3, "async-host-fs"),
+            (4, "async-host-fs"),
+            (5, "async-host-fs"),
+            (6, "async-host-fs"),
+            (7, "async-host-fs"),
+        ]
+        self.assertEqual(self.matches(source), expected)
+        # Deny-by-default: any brand-new file in a simulated crate is also flagged.
+        self.assertEqual(self.matches(source, path="crates/cladefs_core/src/brand_new.rs"), expected)
 
-    def test_aio_blocking_async_justified_and_unmigrated_files_pass(self):
+    def test_aio_blocking_async_justified_legacy_and_non_simulated_files_pass(self):
         self.assertEqual(self.matches("""\
             use host_fs::aio;
             async fn f(p: &Path) {
@@ -231,11 +337,12 @@ class AsyncHostFs(unittest.TestCase):
                 fn t(p: &Path) { let _ = host_fs::read(p); }
             }
             """), [])
-        self.assertEqual(
-            self.matches("fn f(p: &Path) { let _ = host_fs::read(p); }\n",
-                         path="crates/cladefs_core/src/other.rs"),
-            [],
-        )
+        # Legacy files in SYNC_HOST_FS_LEGACY_FILES, host_fs itself, and non-simulated crates pass.
+        sync_code = "fn f(p: &Path) { let _ = host_fs::read(p); }\n"
+        self.assertEqual(self.matches(sync_code, path="crates/local_cell/src/host.rs"), [])
+        self.assertEqual(self.matches(sync_code, path="crates/host_fs/src/aio.rs"), [])
+        self.assertEqual(self.matches(sync_code, path="crates/cladefs_fuse/src/x.rs"), [])
+        self.assertEqual(self.matches(sync_code, path="crates/cladefsd/src/tests.rs"), [])
 
     def test_grouped_aliased_and_glob_host_fs_imports_are_flagged(self):
         self.assertEqual(self.matches("""\
@@ -477,7 +584,7 @@ class ProcessWideStatic(unittest.TestCase):
         source = "static NEXT: AtomicU64 = AtomicU64::new(0);\n"
         self.assertEqual(self.matches(source), [(1, "process-wide-static")])
         self.assertEqual(self.matches(source, "/nowhere/crates/virtio_extent/src/x.rs"), [])
-        self.assertEqual(self.matches(source, "/nowhere/crates/cladefs/src/bin/cladefsctl.rs"), [])
+        self.assertEqual(self.matches(source, "/nowhere/crates/cladefs/src/bin/cladefsctl/main.rs"), [])
         self.assertEqual(self.matches(source, "/nowhere/crates/cladefs/src/cladefsd/tests.rs"), [])
         self.assertEqual(self.matches("""\
             #[cfg(feature = "shuttle")]
@@ -528,6 +635,41 @@ class Patterns(unittest.TestCase):
             // Semaphore::MAX_PERMITS is no bound.
             let page_ins = Semaphore::new(Semaphore::MAX_PERMITS);
             """), [(2, "unbounded-semaphore")])
+
+
+class UnconfinedSpawn(unittest.TestCase):
+    """unconfined-spawn: a child of the daemon's, the gofer's or a helper's host's, started with
+    `Command` alone (board 17799)."""
+
+    SPAWN = """\
+        fn import(mke2fs: &Path) {
+            let child = Command::new(mke2fs).spawn();
+            let probe = std::process::Command::new("mkfs.xfs").output();
+        }
+        """
+
+    def spawns(self, path, source=SPAWN):
+        with mock.patch.object(rules, "simulated_crates", return_value={"cladefs_fs", "confine"}):
+            return [m.line for m in rules.unconfined_spawn(Path(path), textwrap.dedent(source))]
+
+    def test_a_childs_command_in_the_daemons_gofers_or_helpers_crates_is_flagged(self):
+        for path in ["crates/cladefs_fs/src/import/disk.rs", "crates/cladefs_gofer/src/main.rs",
+                     "crates/unkernel_host/src/w2c.rs"]:
+            self.assertEqual(self.spawns(path), [2, 3], path)
+
+    def test_confine_tests_binaries_and_other_crates_pass(self):
+        for path in ["crates/confine/src/spawn.rs", "crates/cladefs_fs/tests/import.rs",
+                     "crates/cladefs_fs/src/tests.rs", "crates/cladefs/src/bin/cladefsctl.rs",
+                     "crates/machined/src/vmm/firecracker.rs"]:
+            self.assertEqual(self.spawns(path), [], path)
+        self.assertEqual(self.spawns("crates/cladefs_fs/src/x.rs", """\
+            fn f() {}
+
+            #[cfg(test)]
+            mod tests {
+                fn child() { Command::new("/bin/true").status(); }
+            }
+            """), [])
 
 
 class Mutants(unittest.TestCase):

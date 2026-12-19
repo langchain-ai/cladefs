@@ -59,6 +59,14 @@ impl Cgroup {
         &self.path
     }
 
+    /// Sets a soft throttle ceiling (`memory.high`) on this cgroup so Linux applies real direct
+    /// reclaim pressure whenever usage exceeds `bytes`.
+    pub fn set_memory_high(&self, bytes: u64) -> anyhow::Result<()> {
+        let high = self.path.join("memory.high");
+        std::fs::write(&high, bytes.to_string())
+            .with_context(|| format!("writing {}", high.display()))
+    }
+
     /// Prevents processes in this cgroup from spilling past `memory.max` into swap by setting
     /// `memory.swap.max` to `0` when the cgroup v2 swap controller is enabled.
     pub fn disable_swap(&self) -> anyhow::Result<()> {

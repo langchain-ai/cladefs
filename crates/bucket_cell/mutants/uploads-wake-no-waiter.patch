@@ -2,12 +2,12 @@
 # those behind it wait for ever, their segments never landing, and the run's end finds them still
 # waiting (TASK-149.32).
 # Killer: sim::everything
---- a/crates/bucket_cell/src/fetch.rs
-+++ b/crates/bucket_cell/src/fetch.rs
-@@ -566,7 +566,6 @@
-                     queues.ahead_bytes -= self.bytes;
-                 }
-             }
+--- a/crates/bucket_cell/src/fetch/budget.rs
++++ b/crates/bucket_cell/src/fetch/budget.rs
+@@ -424,7 +424,6 @@
+         if let Some(budget) = self.budget.take() {
+             let mut queues = budget.queues.lock().unwrap();
+             queues.release(self.priority, self.bytes);
 -            budget.admit(&mut queues);
          }
      }

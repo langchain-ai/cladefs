@@ -18,7 +18,8 @@
 # the same release: patches/, the series (git am); and cladefs.config, cladefs's options over the
 # configuration. CLADEFS_GUEST_KERNEL_PROFILE (below) builds one for profiling,
 # CLADEFS_GUEST_KERNEL_LOCK_STAT one counting locks' contention, CLADEFS_GUEST_KERNEL_DEBUG one
-# checking its locking and races, CLADEFS_GUEST_KERNEL_KASAN one checking its memory accesses.
+# checking its locking and races, CLADEFS_GUEST_KERNEL_KASAN one checking its memory accesses and
+# undefined behaviour.
 # CLADEFS_GUEST_KERNEL_JOBS is make's jobs (default: the CPUs), fewer on a host others share.
 set -euo pipefail
 
@@ -38,7 +39,8 @@ case "$arch" in
         ;;
     *) echo "Unsupported architecture: $arch" >&2; exit 2 ;;
 esac
-make_args=(ARCH="$arch")
+# Use the same linker for Kconfig probes and the build, including cross builds.
+make_args=(LD=ld.lld ARCH="$arch")
 strip_bin=strip
 if [[ $guestarch != $(uname -m) ]]; then
     make_args+=(CROSS_COMPILE="$guestarch-linux-gnu-")
@@ -86,11 +88,15 @@ commit() {
     series=$(sed -n '/^diff --git /q; /^# /d; p' "$patch" | kgit commit-tree "$tree" -p "$series")
 }
 commit 0003-virtio-extent.patch drivers/virtio_extent include/linux/virtio_extent.h
-commit 0010-dax-read-replaces-no-entry-naming-its-page.patch
 commit 0011-dax-a-folio-put-for-good-keeps-no-share-count.patch
 commit 0014-fs-rotate-inodes-whose-page-cache-could-not-be-dropped.patch
 commit 0015-fs-dont-lose-inodes-another-lru-walker-is-isolating.patch
 commit 0016-dax-ops-flush-hook.patch
+commit 0017-dax-flush-dirty-entries-before-layout-break-delete.patch
+commit 0018-dax-downgrade-pmd-entry-on-pte-cow-write-fault.patch
+commit 0019-dax-revert-cow-entry-on-fault-failure.patch
+commit 0020-dax-do-not-replace-existing-shared-entry-on-read-faults.patch
+commit 0021-mm-page-reporting-let-nr-page-orders-pause-reporting.patch
 rm -f "$index"
 kgit reset -q --hard "$series"
 rm -f "$out"/patches/*.patch
@@ -108,19 +114,24 @@ if [[ $arch == x86_64 && ${CLADEFS_GUEST_KERNEL_PROFILE:-} == 1 ]]; then
         --enable UNWINDER_FRAME_POINTER
 fi
 # cladefs: with CLADEFS_GUEST_KERNEL_DEBUG=1, a kernel that checks its locking (lockdep, sleeping in
-# atomic context) and, with KCSAN, its data races, and supports fault injection through debugfs.
+# atomic context) and, with KCSAN, its data races, and supports fault injection through debugfs,
+# and XFS's own checks and debug knobs (XFS_DEBUG: always_cow, which dax-disk-xfs-cow sets).
 if [[ ${CLADEFS_GUEST_KERNEL_DEBUG:-} == 1 ]]; then
     "$src/scripts/config" --file "$src/.config" --enable DEBUG_KERNEL --enable PROVE_LOCKING \
         --enable DEBUG_ATOMIC_SLEEP --enable DEBUG_LIST --enable KCSAN --enable DEBUG_FS \
         --enable FAULT_INJECTION --enable FAILSLAB --enable FAIL_PAGE_ALLOC \
-        --enable FAULT_INJECTION_DEBUG_FS --enable FAULT_INJECTION_STACKTRACE_FILTER
+        --enable FAULT_INJECTION_DEBUG_FS --enable FAULT_INJECTION_STACKTRACE_FILTER \
+        --enable XFS_DEBUG
 fi
 # cladefs: with CLADEFS_GUEST_KERNEL_KASAN=1, a kernel that checks its memory accesses (KASAN, and
-# KFENCE's sampled checks) and its locking, which KCSAN's can't be built with (TASK-44.8).
+# KFENCE's sampled checks), its undefined behaviour (UBSAN: out-of-bounds indices, shifts, bools
+# and enums, reported, not trapped, board 17469) and its locking, which KCSAN's can't be built with
+# (TASK-44.8).
 if [[ ${CLADEFS_GUEST_KERNEL_KASAN:-} == 1 ]]; then
     "$src/scripts/config" --file "$src/.config" --enable DEBUG_KERNEL --enable KASAN \
-        --enable KASAN_GENERIC --enable KFENCE --enable PROVE_LOCKING --enable DEBUG_ATOMIC_SLEEP \
-        --enable DEBUG_LIST --disable KCSAN --disable PVH
+        --enable KASAN_GENERIC --enable KFENCE --enable UBSAN --enable UBSAN_BOUNDS \
+        --enable UBSAN_SHIFT --disable UBSAN_TRAP --enable PROVE_LOCKING \
+        --enable DEBUG_ATOMIC_SLEEP --enable DEBUG_LIST --disable KCSAN --disable PVH
 fi
 # cladefs: with CLADEFS_GUEST_KERNEL_LOCK_STAT=1, a kernel that counts each lock's contention in
 # /proc/lock_stat.
@@ -131,19 +142,20 @@ if [[ ${CLADEFS_GUEST_KERNEL_COVERAGE:-} == 1 ]]; then
     "$src/scripts/config" --file "$src/.config" --enable DEBUG_FS --enable GCOV_KERNEL
 fi
 make -C "$src" "${make_args[@]}" olddefconfig
+bash "$configs/check-podman.sh" "$src/.config"
 if [[ ${CLADEFS_GUEST_KERNEL_LOCK_STAT:-} == 1 ]]; then
     grep -q '^CONFIG_LOCK_STAT=y' "$src/.config" ||
         { echo "the lock_stat kernel has no CONFIG_LOCK_STAT" >&2; exit 1; }
 fi
 if [[ ${CLADEFS_GUEST_KERNEL_DEBUG:-} == 1 ]]; then
     for option in PROVE_LOCKING DEBUG_ATOMIC_SLEEP KCSAN FAILSLAB FAIL_PAGE_ALLOC \
-        FAULT_INJECTION_DEBUG_FS FAULT_INJECTION_STACKTRACE_FILTER; do
+        FAULT_INJECTION_DEBUG_FS FAULT_INJECTION_STACKTRACE_FILTER XFS_DEBUG; do
         grep -q "^CONFIG_$option=y" "$src/.config" ||
             { echo "the debug kernel has no CONFIG_$option" >&2; exit 1; }
     done
 fi
 if [[ ${CLADEFS_GUEST_KERNEL_KASAN:-} == 1 ]]; then
-    for option in KASAN KFENCE PROVE_LOCKING; do
+    for option in KASAN KFENCE UBSAN UBSAN_BOUNDS UBSAN_SHIFT PROVE_LOCKING; do
         grep -q "^CONFIG_$option=y" "$src/.config" ||
             { echo "the KASAN kernel has no CONFIG_$option" >&2; exit 1; }
     done
@@ -178,6 +190,12 @@ fi
 grep -q '^CONFIG_ZRAM=y' "$src/.config"
 grep -q '^CONFIG_ZRAM_BACKEND_ZSTD=y' "$src/.config"
 grep -q '^CONFIG_ZRAM_BACKEND_LZ4=y' "$src/.config"
+for option in NFS_FS NFS_V4 NFS_V4_1 SUNRPC; do
+    grep -qx "CONFIG_$option=y" "$src/.config" ||
+        { echo "missing CONFIG_$option=y" >&2; exit 1; }
+done
+grep -qxF '# CONFIG_ROOT_NFS is not set' "$src/.config" ||
+    { echo 'expected CONFIG_ROOT_NFS to be disabled' >&2; exit 1; }
 
 commit=$("$root/scripts/build-commit.sh")
 make -C "$src" "${make_args[@]}" -j"${CLADEFS_GUEST_KERNEL_JOBS:-$(nproc)}" KBUILD_BUILD_USER=root KBUILD_BUILD_HOST=cladefs \

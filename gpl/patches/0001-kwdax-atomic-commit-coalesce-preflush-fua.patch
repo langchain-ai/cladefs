@@ -23,15 +23,15 @@ REQ_PREFLUSH/REQ_FUA); kwdax_commit_sync provides the guest barrier.
 diff --git a/drivers/block/kwdax.c b/drivers/block/kwdax.c
 --- a/drivers/block/kwdax.c
 +++ b/drivers/block/kwdax.c
-@@ -41,6 +41,7 @@
+@@ -37,6 +37,7 @@
+ #define KWDAX_MINORS		16
  
- /* Shared with the host (js/core/dax.ts); little-endian, packed. */
  #define KWDAX_F_RO		(1U << 0)
 +#define KWDAX_F_ATOMIC_COMMIT	(1U << 1)
  
  struct kwdax_info {
  	u64 phys_base;		/*  0: linear (= physical = kernel virtual) base */
-@@ -387,6 +388,26 @@ static void kwdax_submit_bio(struct bio *bio)
+@@ -370,6 +371,26 @@ static void kwdax_submit_bio(struct bio *bio)
  	bool fua = bio->bi_opf & REQ_FUA;
  	int err = 0;
  

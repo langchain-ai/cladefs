@@ -66,36 +66,15 @@
 use crate::Error;
 use crate::bucket::Bucket;
 use crate::head;
+pub use crate::key_records::{Dek, FIRST, InheritedDek, Kek};
 use crate::layout::{self, CellId, Head, Kind as Key};
 use crate::lifecycle::{self, Start, Step};
 use extent_frame::{KeyId, Keys};
 use extent_keys::{SALT_LEN, Salt, Secret, Wrapped, kms};
-use formats::TypeFingerprint;
 use futures::future::{BoxFuture, FutureExt as _, Shared};
-use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock, Weak};
-
-/// A generation of a cell's KEK, wrapped by its tenant's KEK in the KMS: what the cell's object
-/// keeps of it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
-pub struct Kek {
-    pub generation: u32,
-    pub wrapped: Wrapped,
-}
-
-/// A generation of a cell's DEK, wrapped by its cell's KEK of generation `kek`: what its record
-/// keeps of it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
-pub struct Dek {
-    pub generation: u32,
-    pub kek: u32,
-    pub wrapped: Wrapped,
-}
-
-/// The first generation of a key.
-pub const FIRST: u32 = 1;
 
 /// What HKDF derives the key a DEK is wrapped under with, before its place.
 const DEK_INFO: &[u8] = b"cladefs dek wrap";
@@ -131,15 +110,6 @@ pub fn unwrap_dek(kek: &Secret, cell: CellId, dek: &Dek) -> Result<Secret, Error
     (wrapping_key(kek, cell, dek.generation).unwrap(&dek.wrapped)).map_err(|err| {
         Error::Corrupt(format!("cell {cell}'s DEK of generation {}: {err}", dek.generation))
     })
-}
-
-/// A generation of the DEK of `cell`, an ancestor of another cell, as the record of a cell
-/// that inherits from it keeps it: wrapped by that record's own cell's KEK of generation
-/// `dek.kek` (TASK-411.4).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
-pub struct InheritedDek {
-    pub cell: CellId,
-    pub dek: Dek,
 }
 
 /// What HKDF derives the key an inherited DEK is wrapped under with, before its places.
@@ -222,6 +192,12 @@ struct RingState {
     revocation: Revocation,
 }
 
+impl RingState {
+    fn encryption_key(&self, id: KeyId) -> Option<Arc<Secret>> {
+        self.unwritten.as_ref().or_else(|| self.deks.get(&id)).cloned()
+    }
+}
+
 /// What a reader of a cell's objects holds: the DEKs of its cell and its ancestors, by which
 /// they are; and the key its writer encrypts new objects under, its cell's newest, if it writes.
 /// Holding any key, it refuses every object authenticated under a key it lacks ([`View`]). Empty
@@ -249,6 +225,11 @@ impl Ring {
     /// no data, all encrypted (TASK-411.28), and no writer holds it.
     pub fn keyless() -> Arc<Self> {
         KEYLESS.clone()
+    }
+
+    /// Borrows the empty ring for readers that hold a ring by reference.
+    pub(crate) fn keyless_ref() -> &'static Self {
+        &KEYLESS
     }
 
     /// Revokes this ring in place, dropping and zeroizing all DEKs immediately while keeping
@@ -297,14 +278,8 @@ impl Ring {
         let id = state
             .encrypting
             .ok_or_else(|| Error::Kms("a reader's ring encrypts nothing".to_owned()))?;
-        if let Some(unwritten) = &state.unwritten {
-            return Ok((unwritten.clone(), id));
-        }
-        let dek = state
-            .deks
-            .get(&id)
-            .cloned()
-            .ok_or_else(|| Error::Kms("key ring revoked".to_owned()))?;
+        let dek =
+            state.encryption_key(id).ok_or_else(|| Error::Kms("key ring revoked".to_owned()))?;
         Ok((dek, id))
     }
 
@@ -313,10 +288,7 @@ impl Ring {
     pub fn encrypting(&self) -> (Arc<Secret>, KeyId) {
         let state = self.state.read().unwrap();
         let id = state.encrypting.expect("a writer's ring, which encrypts");
-        if let Some(unwritten) = &state.unwritten {
-            return (unwritten.clone(), id);
-        }
-        (state.deks.get(&id).expect("a ring holds the key it encrypts under").clone(), id)
+        (state.encryption_key(id).expect("a ring holds the key it encrypts under"), id)
     }
 
     /// cladefs: the DEK of `cell`'s it holds of the newest generation, and which it is, if it holds
@@ -357,40 +329,6 @@ impl Ring {
     pub fn cells(&self) -> BTreeSet<u64> {
         let state = self.state.read().unwrap();
         state.deks.keys().map(|id| id.cell).chain(state.encrypted.iter().copied()).collect()
-    }
-
-    /// Builds a [`Ring`] from explicitly unwrapped DEKs `(cell, generation, secret)`,
-    /// `encrypted` cell IDs, and optional `encrypting` key ID (used by `cladefs_wasm` when
-    /// unwrapping cell KEKs via a remote gateway KMS proxy; board 15939).
-    pub fn from_deks(
-        deks: Vec<(CellId, u32, Secret)>,
-        mut encrypted: BTreeSet<u64>,
-        encrypting: Option<KeyId>,
-    ) -> Arc<Self> {
-        let mut state = RingState { encrypting, ..RingState::default() };
-        for (cell, generation, secret) in deks {
-            encrypted.insert(cell.id);
-            state.insert(cell, generation, secret);
-        }
-        state.encrypted = encrypted;
-        Arc::new(Self { state: RwLock::new(Arc::new(state)), owner: None, kms: None })
-    }
-
-    /// Clones every unwrapped DEK held in this ring alongside its [`CellId`] and generation,
-    /// returning an empty list if the ring has been revoked (board 15939).
-    pub fn clone_deks(&self) -> Vec<(CellId, u32, Secret)> {
-        let state = self.state.read().unwrap();
-        if state.revocation != Revocation::Active {
-            return Vec::new();
-        }
-        state
-            .deks
-            .iter()
-            .filter_map(|(id, secret)| {
-                let cell = *state.places.get(&id.cell)?;
-                Some((cell, id.generation, Secret::from_bytes(secret.expose())))
-            })
-            .collect()
     }
 
     /// A writer's ring of `cell`, encrypting under `dek` as its DEK of the first generation, given
@@ -1421,15 +1359,6 @@ impl CachingKms {
         Ok((Arc::new(kek), wrapped, tenancy, asked))
     }
 
-    /// How many new cell KEKs of `tenant`'s its pools hold, of every KMS.
-    pub fn in_pool(&self, tenant: u64) -> usize {
-        let ledger = self.ledger.lock().unwrap();
-        (ledger.pools.pools.iter())
-            .filter(|((_, of), _)| *of == tenant)
-            .map(|(_, pool)| pool.keks.len())
-            .sum()
-    }
-
     /// Refills the pool of `cell`'s tenant of the KMS of its bucket, if it holds fewer than
     /// [`Pooling::low`] and no refill goes: a batch of new KEKs wrapped at once on the pooling's
     /// runtime, which this returns before; the KMS asked for there first, if it was not.
@@ -2056,20 +1985,7 @@ pub async fn taking_cancellable(
     taking: head::Taking,
     mut cancel: Option<BoxFuture<'static, ()>>,
 ) -> Result<Option<(head::Held, CellKeys)>, Error> {
-    async fn race<T>(
-        cancel: &mut Option<BoxFuture<'static, ()>>,
-        fut: impl std::future::Future<Output = T>,
-    ) -> Option<T> {
-        let Some(signal) = cancel.as_mut() else {
-            return Some(fut.await);
-        };
-        let mut fut = std::pin::pin!(fut);
-        match futures::future::select(signal.as_mut(), fut.as_mut()).await {
-            futures::future::Either::Left(((), _)) => None,
-            futures::future::Either::Right((value, _)) => Some(value),
-        }
-    }
-
+    use crate::head::race;
     loop {
         let basis = read.head()?.ok_or(Error::NoCell)?;
         let kek = match basis.keks.is_empty() {
@@ -2091,8 +2007,9 @@ pub async fn taking_cancellable(
             return Ok(None);
         }
         let taking = head::Taking { keys: given, ..taking.clone() };
-        match head::take(bucket, cell, read, &taking).await {
-            Ok(held) => {
+        match head::take_cancellable(bucket, cell, read, &taking, &mut cancel).await {
+            Ok(None) => return Ok(None),
+            Ok(Some(held)) => {
                 let keys = kept(kms, cell, &held.head, kek);
                 if let Some(secret) = held_kek {
                     keys.hold(secret);

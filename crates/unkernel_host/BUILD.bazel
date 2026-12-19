@@ -3,7 +3,12 @@
 # found in the LICENSE file.
 
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
-load("//tools/bazel:rust.bzl", "LINUX_LLD_LINK_DEPS")
+load(
+    "//tools/bazel:rust.bzl",
+    "LINUX_LLD_LINK_DEPS",
+    "cladefs_rust_fuzz_test",
+    "cladefs_rust_library",
+)
 
 package(default_visibility = ["//visibility:public"])
 
@@ -11,22 +16,41 @@ exports_files(["Cargo.toml", "test_support/dirty.rs"])
 
 filegroup(
     name = "crate_files",
-    srcs = glob(["Cargo.toml", "src/**/*.rs", "test_support/*.rs"], allow_empty = True),
+    srcs = glob(["Cargo.toml", "src/**/*.rs", "test_support/*.rs", "tests/**/*.rs"], allow_empty = True),
 )
 
-rust_library(
+cladefs_rust_library(
     name = "unkernel_host",
     srcs = glob(
         ["src/**/*.rs"],
         exclude = ["src/tests.rs"],
     ),
-    edition = "2024",
     deps = [
-        "//crates/v8_wasm:v8_wasm",
+        "//crates/confine",
         "@crates//:anyhow",
         "@crates//:libc",
         "@crates//:log",
-        "@crates//:sha2",
+        "@crates//:thiserror",
+    ],
+)
+
+# Opt-in rlib with `w2c_lib` enabled (kept manual so default BSD-3-Clause builds have zero GPL-2.0
+# linkage; used by standalone GPL-2.0 helpers under //gpl/...).
+rust_library(
+    name = "unkernel_host_w2c_lib",
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = ["src/tests.rs"],
+    ),
+    crate_features = ["w2c_lib"],
+    crate_name = "unkernel_host",
+    edition = "2024",
+    tags = ["manual"],
+    deps = [
+        "//crates/confine",
+        "@crates//:anyhow",
+        "@crates//:libc",
+        "@crates//:log",
         "@crates//:thiserror",
     ],
 )
@@ -37,12 +61,43 @@ rust_test(
     edition = "2024",
     link_deps = LINUX_LLD_LINK_DEPS,
     deps = [
-        "//crates/v8_wasm:v8_wasm",
+        "//crates/confine",
         "@crates//:anyhow",
         "@crates//:libc",
         "@crates//:log",
         "@crates//:proptest",
         "@crates//:sha2",
         "@crates//:thiserror",
+    ],
+)
+
+# Board 17372: the real `cladefs-unkernel-dax`, spawned as `cladefsd` spawns it, runs confined
+# (seccomp, no new privileges, a scrubbed environment) and dies with its parent. Builds the GPL-2.0
+# helper, so manual like the other guest e2e tests.
+rust_test(
+    name = "dax_helper_confinement_test",
+    srcs = ["tests/dax_helper_confinement.rs"],
+    args = ["--test-threads=1"],
+    data = ["//gpl:cladefs-unkernel-dax"],
+    edition = "2024",
+    env = {"CLADEFS_UNKERNEL_DAX": "$(rootpath //gpl:cladefs-unkernel-dax)"},
+    link_deps = LINUX_LLD_LINK_DEPS,
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:linux"],
+    deps = [
+        ":unkernel_host",
+        "//crates/confine",
+        "@crates//:libc",
+    ],
+)
+
+cladefs_rust_fuzz_test(
+    name = "unkernel_host_fuzz_test",
+    srcs = ["tests/fuzz_unkernel_host.rs"],
+    deps = [
+        ":unkernel_host",
+        "//crates/confine",
+        "@crates//:anyhow",
+        "@crates//:libc",
     ],
 )

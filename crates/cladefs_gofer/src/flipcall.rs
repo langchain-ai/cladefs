@@ -448,7 +448,8 @@ impl Drop for Endpoint {
     }
 }
 
-fn validate_empty_json_object(bytes: &[u8]) -> Result<(), FlipcallError> {
+/// Validates an untrusted `flipcall` JSON handshake payload (must be an empty JSON object `{}`).
+pub fn validate_empty_json_object(bytes: &[u8]) -> Result<(), FlipcallError> {
     let trimmed = std::str::from_utf8(bytes)
         .map_err(|_| FlipcallError::Protocol("non-UTF-8 handshake payload".into()))?
         .trim();

@@ -45,7 +45,7 @@ use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap};
 
 use self::ffi::*;
 use self::kick::CpuSlot;
-use super::{Exit, Platform};
+use super::Exit;
 use crate::arch::aarch64::boot::BootCpu;
 use crate::arch::aarch64::layout::{self, GIC_DIST_ADDR, GIC_MSI_ADDR, GIC_REDIST_ADDR};
 use crate::devices::pci::{MsiMessage, PciHost};
@@ -114,22 +114,6 @@ impl GuestMem {
         match self {
             Self::Fixed(mem) => Ok(f(mem, false)),
             Self::Dynamic(ram) => ram.with_mapped_mem_and_holes(f),
-        }
-    }
-
-    pub(crate) fn with_raw_host<R>(
-        &self,
-        f: impl FnOnce(std::ptr::NonNull<u8>, usize) -> R,
-    ) -> Result<R> {
-        match self {
-            Self::Fixed(m) => {
-                use vm_memory::GuestMemoryRegion as _;
-                let region = m.iter().next().ok_or_else(|| Error::MemoryMap("no RAM".into()))?;
-                let host = m.get_host_address(region.start_addr())?;
-                let host = std::ptr::NonNull::new(host).expect("RAM's host address");
-                Ok(f(host, region.len() as usize))
-            }
-            Self::Dynamic(ram) => ram.with_raw_host(f),
         }
     }
 
@@ -418,26 +402,18 @@ impl Vm {
     /// Creates the process's VM, its GIC and its `vcpu_count` vCPUs' slots; the vCPUs themselves
     /// are created on their threads ([`Vcpu`]). vCPU 0 boots; the others wait for the guest to
     /// power them on (PSCI CPU_ON).
-    pub(crate) fn new(
-        mem_size: usize,
-        platform: Platform,
-        vcpu_count: u32,
-        ram: Ram<'_>,
-    ) -> Result<(Self, Vec<Vcpu>)> {
-        Self::with_el2(mem_size, platform, vcpu_count, ram, false)
+    pub(crate) fn new(mem_size: usize, vcpu_count: u32, ram: Ram<'_>) -> Result<(Self, Vec<Vcpu>)> {
+        Self::with_el2(mem_size, vcpu_count, ram, false)
     }
 
     /// [`Vm::new`], its vCPUs given EL2 if `el2` (nested virtualization): they start at EL2, as
     /// a kernel that runs VMs of its own boots, which the host must allow (Apple M3 and later).
     pub(crate) fn with_el2(
         mem_size: usize,
-        platform: Platform,
         vcpu_count: u32,
         ram: Ram<'_>,
         el2: bool,
     ) -> Result<(Self, Vec<Vcpu>)> {
-        // A bare machine is the board without its devices: the GIC is there either way.
-        let _ = platform;
         let mut held = lock(&VM_HELD);
         if *held {
             return Err(Error::InvalidConfig(
@@ -550,11 +526,6 @@ impl Vm {
 
     pub(crate) fn write_memory(&self, addr: u64, bytes: &[u8]) -> Result<()> {
         self.mem.with_mapped(|m| m.write_slice(bytes, GuestAddress(addr)))??;
-        Ok(())
-    }
-
-    pub(crate) fn read_memory(&self, addr: u64, buf: &mut [u8]) -> Result<()> {
-        self.mem.with_mapped(|m| m.read_slice(buf, GuestAddress(addr)))??;
         Ok(())
     }
 }

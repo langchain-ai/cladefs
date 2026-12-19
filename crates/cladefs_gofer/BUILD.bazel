@@ -3,7 +3,7 @@
 # found in the LICENSE file.
 
 load("@crates//:defs.bzl", "aliases", "all_crate_deps")
-load("//tools/bazel:rust.bzl", "cladefs_rust_binary", "cladefs_rust_library", "cladefs_rust_test")
+load("//tools/bazel:rust.bzl", "cladefs_rust_binary", "cladefs_rust_fuzz_test", "cladefs_rust_library", "cladefs_rust_test")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -26,7 +26,6 @@ _DEPS = [
     "//crates/cladefs_wire",
     "//crates/extent_device",
     "//crates/unkernel_host",
-    "//crates/v8_wasm",
 ] + all_crate_deps(normal = True)
 
 cladefs_rust_library(
@@ -41,13 +40,39 @@ cladefs_rust_library(
     deps = _DEPS,
 )
 
+# Variant compiled against `unkernel_host_w2c_lib` so `//gpl:cladefs-unkernel-dax` links a single
+# `unkernel_host` crate (same `DaxDevice` trait) with zero GPL linkage into BSD-3-Clause binaries.
+cladefs_rust_library(
+    name = "cladefs_gofer_w2c_lib",
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = ["src/main.rs"],
+    ),
+    aliases = aliases(),
+    crate_name = "cladefs_gofer",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    tags = ["manual"],
+    target_compatible_with = _COMPAT,
+    deps = [
+        "//crates/block_device",
+        "//crates/cladefs_core",
+        "//crates/cladefs_lisafs_guest",
+        "//crates/cladefs_wire",
+        "//crates/extent_device",
+        "//crates/unkernel_host:unkernel_host_w2c_lib",
+    ] + all_crate_deps(normal = True),
+)
+
 cladefs_rust_binary(
     name = "cladefs-gofer",
     srcs = ["src/main.rs"],
     aliases = aliases(),
     proc_macro_deps = all_crate_deps(proc_macro = True),
     target_compatible_with = _COMPAT,
-    deps = [":cladefs_gofer"] + _DEPS,
+    deps = [
+        ":cladefs_gofer",
+        "//crates/confine",
+    ] + _DEPS,
 )
 
 cladefs_rust_test(
@@ -58,14 +83,28 @@ cladefs_rust_test(
     proc_macro_deps = all_crate_deps(proc_macro_dev = True),
     target_compatible_with = _COMPAT,
     deps = [
+        "//crates/confine",
         "//crates/libcladefs",
     ] + all_crate_deps(normal_dev = True),
 )
 
+cladefs_rust_fuzz_test(
+    name = "cladefs_gofer_fuzz_test",
+    srcs = ["tests/fuzz_gofer.rs"],
+    aliases = aliases(normal = True, normal_dev = True, proc_macro_dev = True),
+    args = ["--test-threads=1"],
+    proc_macro_deps = all_crate_deps(proc_macro_dev = True),
+    target_compatible_with = _COMPAT,
+    deps = [
+        ":cladefs_gofer",
+        "//crates/cladefs_lisafs_guest",
+    ] + all_crate_deps(normal = True, normal_dev = True),
+)
+
 # Full VM end-to-end tests verifying XFS auto-grow (17006), live private-DAX reclaim (17007),
-# single-commit fsync (17008), Bazel-built DAX vmlinux (17009), shared wasm-cache (17010),
-# >16 GiB cell support (17016), and real-XFS reflink CoW FIEMAP invalidation.
-# Requires `--config=release --config=v8` and `--test_env=CLADEFS_LISAFSD_BIN=<musl-aarch64-path>`.
+# single-commit fsync (17008), Bazel-built AOT wasm2c DAX helper, >16 GiB cell support (17016),
+# real-XFS reflink CoW FIEMAP invalidation, and the shipped `cladefs-gofer` confined (17799).
+# Requires `--config=release` and `--test_env=CLADEFS_LISAFSD_BIN=<musl-aarch64-path>`.
 cladefs_rust_test(
     name = "gofer_vm_e2e_test",
     size = "large",
@@ -77,8 +116,12 @@ cladefs_rust_test(
     ],
     compile_data = ["//crates/unkernel_host:test_support/dirty.rs"],
     crate = ":cladefs_gofer",
-    data = ["//gpl:vmlinux-dax-file"],
+    data = [
+        ":cladefs-gofer",
+        "//gpl:cladefs-unkernel-dax",
+    ],
     env = {
+        "CLADEFS_GOFER_BIN": "$(rootpath :cladefs-gofer)",
         "CLADEFS_REQUIRE_GOFER_E2E": "1",
     },
     proc_macro_deps = all_crate_deps(proc_macro_dev = True),
@@ -88,6 +131,7 @@ cladefs_rust_test(
     ],
     target_compatible_with = _COMPAT,
     deps = [
+        "//crates/confine",
         "//crates/libcladefs",
     ] + all_crate_deps(normal_dev = True),
 )

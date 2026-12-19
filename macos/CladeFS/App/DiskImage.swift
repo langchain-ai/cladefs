@@ -71,11 +71,8 @@ enum DiskImageFormat: String, CaseIterable {
             var error = [CChar](repeating: 0, count: 4096)
             let volume = paths.kernel.withCString { k in
                 tree.withCString { g in
-                    paths.cache.withCString { c in
-                        var cfg = CladefsMountConfig(kernel_path: k, lisafsd_path: g, wasm_cache_path: c,
-                                                    memory_mib: 256, read_only: false)
-                        return cladefs_fskit_mount_target(image.path, &cfg, &error, error.count)
-                    }
+                    var cfg = CladefsMountConfig(kernel_path: k, lisafsd_path: g, memory_mib: 256, read_only: false)
+                    return cladefs_fskit_mount_target(image.path, &cfg, &error, error.count)
                 }
             }
             guard let volume else { throw SetupError("Couldn’t format \(rawValue). \(String(cString: error))") }

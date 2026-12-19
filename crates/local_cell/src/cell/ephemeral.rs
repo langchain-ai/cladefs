@@ -196,7 +196,7 @@ pub(crate) fn rest_written(version: u32, bytes: &[u8]) -> Result<String, Error> 
         ensure!(found == version, "expected version {version}, found {found}");
         match version {
             18 => Ok(format!("{:#?}", options.deserialize::<v18::Rest>(payload)?)),
-            19 | 20 => Ok(format!("{:#?}", options.deserialize::<Rest>(payload)?)),
+            19 | 20 | 21 => Ok(format!("{:#?}", options.deserialize::<Rest>(payload)?)),
             _ => bail!("no local checkpoint rest decoder for version {version}"),
         }
     })
@@ -213,7 +213,7 @@ pub(crate) fn rest_read(bytes: &[u8]) -> Result<(), Error> {
 pub(crate) fn rest_fingerprint(version: u32) -> Option<String> {
     match version {
         18 => Some(<v18::Rest as TypeFingerprint>::fingerprint()),
-        19 | 20 => Some(<Rest as TypeFingerprint>::fingerprint()),
+        19 | 20 | 21 => Some(<Rest as TypeFingerprint>::fingerprint()),
         _ => None,
     }
 }
@@ -949,6 +949,8 @@ impl<D: Dir> Recovering<D> {
             checkpoint_bytes,
             bucket_storage,
             paths: PATHS,
+            local_punch_enabled: false,
+            local_punch: LocalPunchState::default(),
         };
         Ok(LocalCell::assemble(
             (dir, taken, claim),
@@ -1538,7 +1540,7 @@ impl<D: Dir> LocalCell<D> {
                 let whole =
                     whole.with_context(|| format!("{:?} first no more", segment(*number)))?;
                 for queued in &whole {
-                    state.release_kept(footer_last(&queued.footer));
+                    state.release_kept(queued.last_commit);
                 }
             }
             state.trim_kept(state.epoch);
@@ -1624,22 +1626,33 @@ impl<D: Dir> LocalCell<D> {
                 }
                 continue;
             }
-            let file = self.lock().segments.closed_file(&*self.dir, segment);
+            // Resolve the segment file handle without doing any disk I/O under `self.lock()` (M22):
+            // bind the cached lookup in its own statement so the mutex guard drops before `open`.
+            let cached = self.lock().segments.closed_file_cached(segment);
+            let file = match cached {
+                None => Ok(None),
+                Some(Some(cached)) => Ok(Some(cached)),
+                Some(None) => {
+                    self.dir.open(&segment_path(segment), true).map(|f| Some(Arc::new(f))).map_err(
+                        |err| Error::new(err).context(format!("opening {}", segment_path(segment))),
+                    )
+                }
+            };
             let failed = punch_and_sync_segment(&*self.dir, file, segment, &runs);
-            if self.ephemeral.is_some() {
-                if failed.is_empty() {
+            if failed.is_empty() {
+                if self.ephemeral.is_some() {
                     for (offset, len) in runs {
                         retired.push((segment.number, offset, len));
                     }
-                } else {
-                    let failed_set: std::collections::HashSet<(u64, u64)> =
-                        failed.iter().copied().collect();
-                    for (offset, len) in runs {
-                        if !failed_set.contains(&(offset, len)) {
-                            retired.push((segment.number, offset, len));
-                        } else {
-                            deferred.push((segment, offset, len));
-                        }
+                }
+            } else {
+                let failed_set: std::collections::HashSet<(u64, u64)> =
+                    failed.iter().copied().collect();
+                for (offset, len) in runs {
+                    if failed_set.contains(&(offset, len)) {
+                        deferred.push((segment, offset, len));
+                    } else if self.ephemeral.is_some() {
+                        retired.push((segment.number, offset, len));
                     }
                 }
             }

@@ -14,6 +14,18 @@ use std::sync::Arc;
 use tonic::Code;
 use tonic::transport::Channel;
 
+/// Keep a daemon's disk and file bucket together on Linux tmpfs. Shared CI disk
+/// stalls otherwise dominate both RPC budgets and repeated crash/reopen cycles
+/// (boards 16444 and 17858). Killing the daemon leaves this filesystem intact.
+#[cfg(test)]
+pub fn isolated_test_dir() -> tempfile::TempDir {
+    #[cfg(target_os = "linux")]
+    let dir = tempfile::tempdir_in("/dev/shm");
+    #[cfg(not(target_os = "linux"))]
+    let dir = tempfile::tempdir();
+    dir.expect("create the isolated daemon directory")
+}
+
 /// A daemon serving in `dir`: its VM socket's path, and a client of its control API, which
 /// `runtime` runs.
 pub struct Daemon {
@@ -180,6 +192,12 @@ impl Daemon {
             ForkCellRequest { version, tenant, cell, target_tenant, ..Default::default() };
         let response = self.runtime.block_on(self.client.fork_cell(request))?.into_inner();
         Ok(CellId { tenant: response.tenant, id: response.cell })
+    }
+
+    /// Lists the versions of `cell` (`ListVersions`).
+    pub fn list_versions(&mut self, cell: CellId) -> Result<Vec<Version>, tonic::Status> {
+        let request = ListVersionsRequest { tenant: cell.tenant, cell: cell.id };
+        Ok(self.runtime.block_on(self.client.list_versions(request))?.into_inner().versions)
     }
 
     /// Drops the versions `versions` of `cell` (`DropVersions`).

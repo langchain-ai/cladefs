@@ -306,8 +306,78 @@ impl bucket_cell::Bucket for Own {
         self.0[0].now()
     }
 
+    fn stopping(&self) -> impl std::future::Future<Output = ()> + Send {
+        self.0[0].stopping()
+    }
+
     fn ratchet(&self) -> &bucket_cell::gates::Ratchet {
         self.0[0].ratchet()
+    }
+}
+
+/// Host-disk scratch directory for a simulation's `LocalKms` trees (board 14617).
+///
+/// Must not use `tempfile::tempdir()`: `tempfile` seeds `fastrand` from `Instant::now()` (which
+/// madsim pins to `0ns` on every run) and `thread::current().id()` (identical across concurrent
+/// `--exact` subprocesses), so >= 4 parallel madsim processes collide on the first 3 names and
+/// trigger `tempfile`'s `getrandom::u64()` re-seed — which madsim interposes onto `GlobalRng`,
+/// breaking `MADSIM_TEST_CHECK_DETERMINISM=1` at `0ns` / `79ns` / `99ns`.
+///
+/// Instead, allocate the lowest unused in-process slot under `std::env::temp_dir()` keyed by
+/// `std::process::id()` via atomic `mkdir` alone (never calling `getrandom` or `fastrand`).
+/// Sequential `check_determinism` runs drop slot 0 before run 2 starts, reusing the exact same
+/// directory path byte-for-byte, while parallel `--test-threads` runs take distinct slots.
+struct KmsDirs {
+    path: PathBuf,
+    slot: usize,
+}
+
+impl KmsDirs {
+    fn active() -> &'static Mutex<BTreeSet<usize>> {
+        // Process-wide registry of live host-disk KMS scratch slots across simulations in this
+        // process (outside the simulation).
+        static ACTIVE: std::sync::OnceLock<Mutex<BTreeSet<usize>>> = std::sync::OnceLock::new();
+        ACTIVE.get_or_init(Default::default)
+    }
+
+    fn create() -> Self {
+        let slot = {
+            let mut active = Self::active().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let slot = (0usize..).find(|slot| !active.contains(slot)).unwrap();
+            active.insert(slot);
+            slot
+        };
+        let pid = std::process::id();
+        let base = std::env::temp_dir();
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        for attempt in 0u64.. {
+            let path = base.join(format!("cladefs-madsim-kms-{pid}-{slot}-{attempt}"));
+            match builder.create(&path) {
+                Ok(()) => return Self { path, slot },
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => {
+                    Self::active()
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .remove(&slot);
+                    panic!("creating KMS directory {}: {err}", path.display());
+                }
+            }
+        }
+        unreachable!()
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for KmsDirs {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+        Self::active().lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&self.slot);
     }
 }
 
@@ -318,7 +388,7 @@ struct Regions {
     nodes: Vec<NodeHandle>,
     /// The regions' KMSes' directories, on the real host's disk: a KMS is no host's, and outlives
     /// every host's crash.
-    _kmses: tempfile::TempDir,
+    _kmses: KmsDirs,
 }
 
 /// What a region's hosts trust of the KMSes the registry of buckets records: whether each allows
@@ -335,16 +405,34 @@ impl Kms {
     }
 }
 
+/// A region's bucket as a build before `metadata.json` left it, and its hosts (board 17383).
+#[derive(Clone, Copy)]
+struct Older {
+    /// Its `formats` (format gates v1): these gates, or none, a pre-ratchet bucket's.
+    gates: Option<formats::Gates>,
+    /// What its hosts keep.
+    kept: Kept,
+    /// Whether its hosts are configured with the next region's KMS, not the one its registry entry
+    /// records: hosts of another cluster pointed at its bucket by mistake, which refuse to boot.
+    foreign_kms: bool,
+}
+
 impl Regions {
     /// Regions 1 to `kmses`' count, their buckets formatted and added to region 1's, the root's,
     /// as an operator does (`cladefsctl format-bucket`, `add-bucket`), each recording its URL and
     /// its KMS; each KMS holding tenant 0's KEK; their hosts booted, their buckets' requests going
     /// as `odds` says from then on.
     async fn boot(kmses: Vec<Kms>, odds: Odds) -> Self {
+        Self::boot_older(kmses, odds, |_| None).await
+    }
+
+    /// [`Regions::boot`], each region's bucket and hosts as `older` says by its number, if it says:
+    /// its `formats` rewritten once it was formatted and added, before its hosts boot.
+    async fn boot_older(kmses: Vec<Kms>, odds: Odds, older: impl Fn(u16) -> Option<Older>) -> Self {
         // Once a process: a determinism check runs the test twice in it.
         let _ = cladefs::cladefsd::logging::to_stderr();
         bucket_cell::buggify::enable(madsim::runtime::Handle::current().seed());
-        let kms_dirs = tempfile::tempdir().unwrap();
+        let kms_dirs = KmsDirs::create();
         let count = kmses.len() as u16;
         let order = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let journals: Vec<Arc<Journal>> =
@@ -392,6 +480,16 @@ impl Regions {
             let bucket = &opened[usize::from(entry.number) - 1];
             identity::spread_to(&registry, entry, bucket).await.unwrap();
         }
+        for (region, bucket) in (1..=count).zip(&opened) {
+            let Some(Older { gates, .. }) = older(region) else { continue };
+            bucket_cell::Bucket::delete(bucket, layout::METADATA).await.unwrap();
+            bucket_cell::Bucket::delete(bucket, layout::FORMATS).await.unwrap();
+            if let Some(gates) = gates {
+                let made =
+                    bucket_cell::bucket::create(bucket, layout::FORMATS, crate::formats_v1(gates));
+                assert!(matches!(made.await.unwrap(), bucket_cell::bucket::Created::Created(_)));
+            }
+        }
         for region in &regions {
             region.faults.set(odds);
         }
@@ -402,11 +500,14 @@ impl Regions {
         let nodes = (1..=hosts)
             .map(|host| {
                 let region = region_of(host);
+                let (kept, foreign) = older(region)
+                    .map_or((Kept::NONE, false), |older| (older.kept, older.foreign_kms));
                 let kms = &kmses[usize::from(region) - 1];
+                let kms_of = if foreign { region % count + 1 } else { region };
                 let root = Path::new(ROOTS).join(format!("host{host}"));
                 let home = Home::At {
                     url: url_of(region),
-                    kms_url: Some(own_kms[usize::from(region) - 1].clone()),
+                    kms_url: Some(own_kms[usize::from(kms_of) - 1].clone()),
                     allow_local: kms.local[usize::from((host - 1) % HOSTS_EACH)],
                     peer_address: Some(peer(host).to_string()),
                     peers: peers.clone(),
@@ -416,7 +517,7 @@ impl Regions {
                     |b| b.name(format!("host{host}")).ip(control(host).ip()),
                     move || {
                         let (root, home) = (root.clone(), home.clone());
-                        async move { boot(host, &root, home, Kept::NONE).await }
+                        async move { boot(host, &root, home, kept).await }
                     },
                 )
             })
@@ -475,6 +576,29 @@ impl Regions {
                 || matches!(layout::kind(key), Kind::Mirror { .. })
         };
         listed.into_iter().map(|meta| meta.key).filter(of_mirror).collect()
+    }
+
+    /// This world has no durable ephemeral children. Once the forks finish,
+    /// the live daemons must retire every reader index, including one left to
+    /// guard against a late PUT. The collectors do not own that work (board 18044).
+    async fn finish_readers(&self) -> Result<(), String> {
+        let own = Own(self.seen());
+        let members = self.regions.iter().map(|region| region.number).collect();
+        // One maximum scanner backoff (900 s) and a normal scan interval (60 s).
+        let deadline = madsim::time::Instant::now() + Duration::from_secs(960);
+        loop {
+            let mut pending = bucket_cell::lifecycle::ephemeral_hosts(&own, &members)
+                .await
+                .map_err(|err| err.to_string())?;
+            pending.retain(|_, host| host.references != 0);
+            if pending.is_empty() {
+                return Ok(());
+            }
+            if madsim::time::Instant::now() >= deadline {
+                return Err(format!("reader indexes still present before fencing: {pending:?}"));
+            }
+            madsim::time::sleep(Duration::from_secs(1)).await;
+        }
     }
 
     /// What every region's bucket keeps that it should not, its collectors done, and what it keeps
@@ -1504,6 +1628,7 @@ async fn mirrored(plan: Plan) -> Result<Reached, String> {
     }
     // The mirrors that marked them done: their children's references moved.
     madsim::time::sleep(Duration::from_secs(30)).await;
+    world.finish_readers().await?;
     sweep_until_quiet(&collectors).await?;
     let left = world.uncollected().await;
     if !left.is_empty() {
@@ -1741,7 +1866,8 @@ const REACHED: &str = "cladefs-madsim-regions reached: ";
 /// one seed at least of [`REACHING`], as a case no seed takes to a mirror raced, a host crashed
 /// copying, a copy read with its cell's bucket out of reach, checks nothing of them and passes. A
 /// seed that fails fails it too. Each seed a process of its own, as the rules' searches' are
-/// ([`searched`]), and run once, as they are (`_needs_`, scripts/test.sh).
+/// ([`searched`]). Replay each seed: a timer registration order that differs between runs can
+/// change which mirror write takes its turn first, even when both runs finish (board 17947).
 #[test]
 fn mirrors_across_regions_needs_every_outcome_reached() {
     /// How many seeds it runs.
@@ -1752,14 +1878,15 @@ fn mirrors_across_regions_needs_every_outcome_reached() {
     let name = "regions::mirrors_across_regions_needs_every_outcome_reached";
     if let Ok(seed) = std::env::var(SEARCH_SEED) {
         let seed = seed.parse().expect("a seed is a number");
-        let runtime = madsim::runtime::Runtime::with_seed_and_config(seed, Default::default());
-        match runtime.block_on(mirrored(Plan::ALL)) {
-            Ok(reached) => {
-                let reached: Vec<String> =
-                    reached.iter().map(|(outcome, count)| format!("{outcome}={count}")).collect();
-                println!("{REACHED}{}", reached.join(";"));
-            }
-            Err(lost) => println!("{LOST}{lost}"),
+        let reached =
+            madsim::runtime::Runtime::check_determinism(seed, Default::default(), || async {
+                // The runtime discards the first return value. Report a loss on either run.
+                mirrored(Plan::ALL).await.inspect_err(|lost| println!("{LOST}{lost}"))
+            });
+        if let Ok(reached) = reached {
+            let reached: Vec<String> =
+                reached.iter().map(|(outcome, count)| format!("{outcome}={count}")).collect();
+            println!("{REACHED}{}", reached.join(";"));
         }
         return;
     }
@@ -1825,13 +1952,96 @@ async fn cut_large_version(round: u64, count: u64) -> Option<(u64, u64, Blocks)>
     Some((cell, version, blocks))
 }
 
-/// Board 17164. Deleting all parents hides growth on a long-lived base. Drain the
-/// collectors after each child and compare the entire remaining copy by key.
-#[madsim::test]
-async fn mirrored_base_returns_to_its_original_size() {
+/// Board 18044. The collector can finish before the daemon's first scan of
+/// an unanswered publication. Isolate the process-wide failpoint as below.
+#[test]
+fn reader_indexes_retire_before_host_fencing() {
+    if std::env::var_os(SEARCH_SEED).is_none() {
+        let name = test_path(module_path!(), "reader_indexes_retire_before_host_fencing");
+        let said = searched(&std::env::current_exe().unwrap(), &name, 1, Duration::from_secs(120))
+            .expect("reader retirement timed out");
+        assert!(said.contains("reader indexes retired"), "{said}");
+        return;
+    }
+    let runtime = madsim::runtime::Runtime::with_seed_and_config(1, Default::default());
+    runtime.block_on(async {
+        let (world, _manager, cell, version) = mirrored_base().await;
+        let parent = CellId { tenant: 0, id: cell };
+        fail::cfg("versions::answer_lost", "1*return").unwrap();
+        world
+            .node(1)
+            .spawn(async move {
+                let daemon = current_daemon().unwrap();
+                drop(daemon.open_version_reader(parent, version).await.unwrap());
+            })
+            .await
+            .unwrap();
+        fail::remove("versions::answer_lost");
+        let bucket = &*world.region(1).seen;
+        let members = BTreeSet::from([1]);
+        let inventory = || bucket_cell::lifecycle::ephemeral_hosts(bucket, &members);
+        let (inc, _) = inventory()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|(_, host)| host.references > 0)
+            .expect("no reader index was published");
+        world.finish_readers().await.unwrap();
+        let retired = inventory().await.unwrap()[&inc];
+        assert!(retired.decommissioned && retired.references == 0);
+        assert!(bucket_cell::lifecycle::referenced_at(bucket, parent).await.unwrap().is_empty());
+    });
+    println!("reader indexes retired");
+}
+
+/// Board 17986. A failed move must be resumable even though the marker makes
+/// every later open skip the mirror. Isolate the process-wide return failpoint.
+#[test]
+fn collector_resumes_failed_reference_move() {
+    if std::env::var_os(SEARCH_SEED).is_none() {
+        let name = test_path(module_path!(), "collector_resumes_failed_reference_move");
+        let said = searched(&std::env::current_exe().unwrap(), &name, 1, Duration::from_secs(120))
+            .expect("reference move timed out");
+        assert!(said.contains("reference move recovered"), "{said}");
+        return;
+    }
+    let runtime = madsim::runtime::Runtime::with_seed_and_config(1, Default::default());
+    runtime.block_on(async {
+        let (world, manager, cell, version) = mirrored_base().await;
+        let collectors = [collector_of(1), collector_of(2)];
+        fail::cfg("mirror::moved", "return").unwrap();
+        let child = manager
+            .spawn(fork_on((3, world.nodes[2].id()), world.seen_each(), cell, version))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let child = CellId { tenant: 0, id: child };
+        let origin = world.head(child).await.unwrap().origin().unwrap();
+        let key = layout::reference(origin.parent, origin.at, child);
+        let refers = async |region| {
+            bucket_cell::bucket::head(&*world.region(region).seen, &key).await.unwrap().is_some()
+        };
+        madsim::time::timeout(Duration::from_secs(120), async {
+            while !refers(2).await {
+                madsim::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("mirror never copied the reference");
+        assert!(world.marked(2, origin).await && refers(1).await);
+        madsim::time::sleep(Duration::from_millis(bucket_cell::mirror::PIN_STALE + 1)).await;
+        fail::remove("mirror::moved");
+        sweep_until_quiet(&collectors).await.unwrap();
+        assert_eq!((refers(1).await, refers(2).await), (false, true));
+        assert!(!world.pinned(2, origin).await);
+    });
+    println!("reference move recovered");
+}
+
+async fn mirrored_base() -> (Regions, NodeHandle, u64, u64) {
     let world = Regions::boot(vec![Kms::trusting(); 2], Odds::NONE).await;
     let manager = manager();
-    let collectors = [collector_of(1), collector_of(2)];
     let (cell, version, _) = on(world.node(1), cut_version(None, 1, 2)).await.flatten().unwrap();
     manager
         .spawn(async move {
@@ -1839,6 +2049,15 @@ async fn mirrored_base_returns_to_its_original_size() {
         })
         .await
         .unwrap();
+    (world, manager, cell, version)
+}
+
+/// Board 17164. Deleting all parents hides growth on a long-lived base. Drain the
+/// collectors after each child and compare the entire remaining copy by key.
+#[madsim::test]
+async fn mirrored_base_returns_to_its_original_size() {
+    let (world, manager, cell, version) = mirrored_base().await;
+    let collectors = [collector_of(1), collector_of(2)];
     let mut baseline = None;
     for _ in 0..4 {
         let child = manager
@@ -1995,4 +2214,162 @@ async fn recorded_kms_urls_reach_what_the_host_trusts_alone() {
     );
     let refused = Err(Some(cladefs::Errno::EACCES));
     assert_eq!(fork(4, versions[0]).await.unwrap(), refused, "host 4 allows none");
+}
+
+/// Board 17383: `[bucket] ratchet = "latest"`, and buckets moved to `metadata.json`. Region 1's
+/// bucket pre-ratchet, as a build from before the ratchet left it, with no `formats`; region 2's
+/// gated at the oldest storage version in `formats` v1, as a build before `metadata.json` left it.
+/// Region 1's hosts boot under `ratchet = "latest"` at once, region 2's under the default, an
+/// operator ratchets each bucket meanwhile to a version between (`cladefsctl ratchet`), and every
+/// bucket's requests fail as the seed says. Region 1's hosts ratchet their own bucket to this
+/// build's latest as they boot, each from what the other and the operator wrote (CAS), and spread
+/// it to region 2's, whose own hosts never ratchet it: every bucket ends at the latest, never
+/// lowered on the way, and region 1's hosts write the latest, to their own bucket and region 2's.
+/// Each bucket moved to `metadata.json`, its `formats` left as builds before the move refuse, and
+/// its storage versions every one its gates were seen at.
+#[madsim::test]
+async fn hosts_ratcheting_to_the_latest_spread_it_to_every_bucket() {
+    use bucket_cell::gates;
+    use cladefs_core::config::RatchetPolicy;
+    use formats::gates::{CURRENT_STORAGE, Gates, OLDEST_STORAGE};
+    use madsim::rand::Rng as _;
+    let older = |region| {
+        Some(match region {
+            1 => Older {
+                gates: None,
+                kept: Kept::NONE.with_ratchet(RatchetPolicy::Latest),
+                foreign_kms: false,
+            },
+            _ => Older { gates: Some(Gates::oldest()), kept: Kept::NONE, foreign_kms: false },
+        })
+    };
+    let world = Regions::boot_older(vec![Kms::trusting(); 2], ODDS, older).await;
+    let operator = world.seen().into_iter().map(|seen| {
+        let mut rng = madsim::rand::thread_rng();
+        let after = Duration::from_millis(rng.gen_range(0..2000));
+        // Below the latest, so that only region 1's hosts bring a bucket to it (review 1153).
+        let storage = rng.gen_range(OLDEST_STORAGE + 1..CURRENT_STORAGE);
+        async move {
+            madsim::time::sleep(after).await;
+            match gates::ratchet(&*seen, Some(storage), None).await {
+                // Region 1's hosts ratcheted it further first.
+                Ok(_)
+                | Err(bucket_cell::Error::Gates(formats::GateError::CannotDowngrade { .. })) => {}
+                Err(err) => panic!("the operator's ratchet to storage {storage}: {err}"),
+            }
+        }
+    });
+    let operator = madsim::task::spawn(futures::future::join_all(operator));
+    let latest = Gates::current();
+    let mut last = [Gates::oldest(); 2];
+    // Each bucket's hosts wrote at the oldest before any ratchet: region 1's pre-ratchet, region
+    // 2's gated there.
+    let mut seen_at = [(); 2].map(|()| std::collections::BTreeSet::from([OLDEST_STORAGE]));
+    madsim::time::timeout(Duration::from_secs(120), async {
+        loop {
+            let mut at_latest = true;
+            for ((seen, last), seen_at) in world.seen().iter().zip(&mut last).zip(&mut seen_at) {
+                let now = gates::get(&**seen).await.unwrap().unwrap_or(Gates::oldest());
+                assert_eq!(now.merge_monotonic(*last), now, "lowered from {last:?} to {now:?}");
+                seen_at.insert(now.storage);
+                *last = now;
+                at_latest &= now == latest;
+            }
+            if at_latest {
+                return;
+            }
+            madsim::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the buckets' gates stopped at {last:?}, not {latest:?}"));
+    operator.await.unwrap();
+    for (seen, seen_at) in world.seen().iter().zip(&seen_at) {
+        let stored = bucket_cell::Bucket::get(&**seen, layout::METADATA).await.unwrap();
+        let metadata = gates::Metadata::decode(&stored.bytes).unwrap();
+        assert_eq!(metadata.gates(), latest);
+        assert!(
+            metadata.storage_versions.is_superset(seen_at),
+            "{:?} lacks a storage version the gates were seen at, of {seen_at:?}",
+            metadata.storage_versions
+        );
+        let refused = bucket_cell::Bucket::get(&**seen, layout::FORMATS).await.unwrap();
+        let (_, version) = Gates::decode_versioned(&refused.bytes).unwrap();
+        assert_eq!(version, formats::gates::MOVED, "builds before the move read its `formats`");
+    }
+    // Both buckets have advanced under faults. Heal before bounding how long *every*
+    // host takes to catch up: a member's retry backs off to 60 s, and a continuing
+    // outage can refuse any number of those retries (board 18034).
+    for region in &world.regions {
+        region.mend(Odds::NONE);
+    }
+    // What region 1's hosts write: gated as their own bucket is, and as region 2's is.
+    madsim::time::timeout(Duration::from_secs(120), async {
+        for host in hosts_of(1) {
+            loop {
+                let daemon = daemon_on(world.node(host).id()).filter(|daemon| daemon.serving());
+                let writes = daemon.map(|daemon| {
+                    let home = daemon.home_bucket().expect("a booted daemon's home bucket");
+                    let member = home.resolved_members().into_iter().find(|(n, _)| *n == 2);
+                    let member =
+                        member.map(|(_, it)| bucket_cell::Bucket::ratchet(&*it).snapshot());
+                    (daemon.host().bucket_host().ratchet().snapshot(), member)
+                });
+                if writes == Some((latest, Some(latest))) {
+                    break;
+                }
+                madsim::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    })
+    .await
+    .expect("region 1's hosts never wrote the latest to both buckets");
+}
+
+/// Review 1153, under the default `[bucket] ratchet = "manual"`, whose boot moved its bucket
+/// before its checks as `latest`'s did (review 1160): [`a_boot_refused_leaves_its_gates`].
+#[madsim::test]
+async fn a_boot_refused_leaves_its_buckets_gates_as_they_were() {
+    a_boot_refused_leaves_its_gates(cladefs_core::config::RatchetPolicy::Manual).await;
+}
+
+/// Review 1153, under `[bucket] ratchet = "latest"`: [`a_boot_refused_leaves_its_gates`].
+#[madsim::test]
+async fn a_boot_refused_ratcheting_to_the_latest_leaves_its_buckets_gates_as_they_were() {
+    a_boot_refused_leaves_its_gates(cladefs_core::config::RatchetPolicy::Latest).await;
+}
+
+/// Review 1153: a host's boot writes nothing of its home bucket's gates until it has checked the
+/// bucket is its own. Region 1's bucket keeps its gates in `formats` v1, as a build before
+/// `metadata.json` left it; its hosts boot under `[bucket] ratchet` `policy`, configured with
+/// region 2's KMS, not the one region 1's registry entry records, as hosts of another cluster
+/// pointed at it by mistake are: each boot is refused, again and again, and the bucket stays as it
+/// was, its `formats` v1, no `metadata.json`, for the hosts and collectors whose bucket it is.
+async fn a_boot_refused_leaves_its_gates(policy: cladefs_core::config::RatchetPolicy) {
+    let gated = formats::Gates::oldest();
+    let older = |region| {
+        (region == 1).then_some(Older {
+            gates: Some(gated),
+            kept: Kept::NONE.with_ratchet(policy),
+            foreign_kms: true,
+        })
+    };
+    let world = Regions::boot_older(vec![Kms::trusting(); 2], Odds::NONE, older).await;
+    // Long enough for each of region 1's hosts to boot, be refused and start again several times
+    // (`node_local::exit_and_restart`, 1 to 10 s apart).
+    madsim::time::sleep(Duration::from_secs(60)).await;
+    let seen = &world.region(1).seen;
+    let formats = bucket_cell::Bucket::get(&**seen, layout::FORMATS).await.unwrap();
+    let as_left =
+        format!("cladefs format 1\nstorage {}\nfxfs {}\n", gated.storage, gated.removed_fxfs);
+    assert_eq!(String::from_utf8_lossy(&formats.bytes), as_left, "its `formats` was written");
+    let metadata = bucket_cell::Bucket::get(&**seen, layout::METADATA).await;
+    assert!(
+        matches!(metadata, Err(bucket_cell::bucket::Error::NotFound)),
+        "its `metadata.json` was written: {metadata:?}"
+    );
+    for host in hosts_of(1) {
+        let serving = daemon_on(world.node(host).id()).is_some_and(|daemon| daemon.serving());
+        assert!(!serving, "host {host} booted under a KMS its bucket doesn't record");
+    }
 }

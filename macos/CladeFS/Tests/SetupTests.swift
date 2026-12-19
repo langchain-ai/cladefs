@@ -118,7 +118,6 @@ struct SetupTests {
         let artifacts = try locateBundledUnkernelArtifacts()
         let kernel = artifacts.kernel
         let guest = artifacts.lisafsd
-        let cache = root.appendingPathComponent("kernel.cache").path
         let packages = root.appendingPathComponent("packages")
         for format in DiskImageFormat.allCases {
             let image = root.appendingPathComponent("test \(format.rawValue).img")
@@ -130,11 +129,8 @@ struct SetupTests {
                 let volume = try GuestTools.withMountGuest(image: image, guest: guest, cache: packages) { path in
                     kernel.withCString { k in
                         path.withCString { g in
-                            cache.withCString { c in
-                                var cfg = CladefsMountConfig(kernel_path: k, lisafsd_path: g, wasm_cache_path: c,
-                                                             memory_mib: 256, read_only: readOnly)
-                                return cladefs_fskit_mount_target(image.path, &cfg, &error, error.count)
-                            }
+                            var cfg = CladefsMountConfig(kernel_path: k, lisafsd_path: g, memory_mib: 256, read_only: readOnly)
+                            return cladefs_fskit_mount_target(image.path, &cfg, &error, error.count)
                         }
                     }
                 }

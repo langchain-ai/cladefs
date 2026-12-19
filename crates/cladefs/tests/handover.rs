@@ -13,39 +13,24 @@
 #![cfg(not(madsim))]
 
 mod common;
+use common::process::SpawnedDaemon;
 
 use cladefs::{CellClient, CellId, ExtentId, OpenCell, VolatileSlice, VolatileSliceMut};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
-use std::time::{Duration, Instant};
-
-struct KillOnDrop(Child);
-
-impl Drop for KillOnDrop {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
+use std::process::Command;
+use std::time::Duration;
 
 /// A daemon serving in `dir`, and its socket: its cells in a file bucket there, which
 /// another process reads what they hold in once it has left their directories, uploaded
 /// (TASK-165.8).
-fn daemon(dir: &Path) -> (KillOnDrop, PathBuf) {
+fn daemon(dir: &Path) -> (SpawnedDaemon, PathBuf) {
     let socket = dir.join("cladefsd.sock");
     let bucket = format!("file://{}/", dir.canonicalize().unwrap().join("bucket").display());
     let cfg = common::test_daemon_config(&socket, dir, &bucket, 1);
     let config_path = common::write_config(&dir.join("cladefs.toml"), &cfg);
-    let daemon = Command::new(env!("CARGO_BIN_EXE_cladefsd"))
-        .args(["--config", config_path.to_str().unwrap()])
-        .spawn()
-        .unwrap();
-    let daemon = KillOnDrop(daemon);
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while std::os::unix::net::UnixStream::connect(&socket).is_err() {
-        assert!(Instant::now() < deadline, "the daemon never served");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cladefsd"));
+    command.args(["--config", config_path.to_str().unwrap()]);
+    let daemon = SpawnedDaemon::start(&mut command, &socket);
     (daemon, socket)
 }
 
@@ -54,17 +39,16 @@ fn daemon(dir: &Path) -> (KillOnDrop, PathBuf) {
 /// daemon then dying, as a crash kills it, nothing flushed past what its close did. The caller
 /// opens the cell directory itself before starting the next round's daemon so no two processes
 /// open the same cell directory at once (board 14305).
-fn closed_then_crashed(mut daemon: (KillOnDrop, PathBuf), cell: CellId) {
+fn closed_then_crashed(mut daemon: (SpawnedDaemon, PathBuf), cell: CellId) {
     let waited = CellClient::connect_cell(&daemon.1, cell).unwrap();
-    daemon.0.0.kill().unwrap();
-    daemon.0.0.wait().unwrap();
+    daemon.0.crash();
     drop(waited);
     std::fs::remove_file(&daemon.1).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn cells_open_whole_in_another_process_once_their_vm_goes() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = common::daemon::isolated_test_dir();
     let mut daemon = Some(daemon(dir.path()));
     let cell =
         common::cell_of(&CellClient::connect_new(&daemon.as_ref().unwrap().1, 0, 1 << 28).unwrap());
@@ -101,7 +85,7 @@ async fn cells_open_whole_in_another_process_once_their_vm_goes() {
 /// check opening the cell before then, which recovered it as of the daemon's last flush.
 #[tokio::test(flavor = "multi_thread")]
 async fn ordered_commits_are_whole_in_another_process_once_their_vm_goes() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = common::daemon::isolated_test_dir();
     let mut daemon = Some(daemon(dir.path()));
     let cell =
         common::cell_of(&CellClient::connect_new(&daemon.as_ref().unwrap().1, 0, 1 << 28).unwrap());
@@ -153,8 +137,7 @@ fn cells_are_told_when_their_daemon_goes() {
         client.write(extent, 0, &[VolatileSlice::from(&[7; 4096][..])])
     };
     write(1).unwrap();
-    daemon.0.kill().unwrap();
-    daemon.0.wait().unwrap();
+    daemon.crash();
     assert_eq!(lost.recv_timeout(Duration::from_secs(10)), Ok("cell"));
     assert_eq!(write(2), Err(cladefs::Errno::EIO));
     assert!(lost.try_recv().is_err(), "a cell closed was told");

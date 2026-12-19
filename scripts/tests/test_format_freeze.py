@@ -7,11 +7,10 @@ user agreed (doc-28, board 10036), and of scripts/hooks/commit-msg, which runs i
 staged: in a repository of their own, a commit before and one after."""
 
 import subprocess
-import tempfile
 import unittest
-from pathlib import Path
 
 from script import SCRIPTS
+from pylib.git_repo_case import GitRepoCase
 
 CHECKER = SCRIPTS / "format-freeze.py"
 HOOK = SCRIPTS / "hooks" / "commit-msg"
@@ -26,34 +25,15 @@ pub const FORMAT: Format = Format::new("ephemeral host", 2, 3); // not frozen ye
 """
 
 
-class FormatFreezeTest(unittest.TestCase):
+class FormatFreezeTest(GitRepoCase):
     def setUp(self):
-        scratch = tempfile.TemporaryDirectory()
-        self.addCleanup(scratch.cleanup)
-        self.repo = Path(scratch.name)
-        self.git("init", "-q", "-b", "main")
-        self.git("config", "user.name", "Test")
-        self.git("config", "user.email", "test@example.com")
+        super().setUp()
+        self.init_repo()
         self.write("crates/bucket_cell/src/layout.rs", LAYOUT)
         self.write("crates/cladefs/src/ephemeral_host.rs", HOST)
         self.write("formats/bucket-layout/28/head.bin", "\x1c\x00\x00\x00")
         self.write("formats/bucket-layout/28/head.txt", "HeadV28 { .. }")
         self.base = self.commit("base")
-
-    def git(self, *args):
-        return subprocess.run(["git", "-C", self.repo, *args], check=True, capture_output=True,
-                              text=True).stdout.strip()
-
-    def write(self, path, text):
-        file = self.repo / path
-        file.parent.mkdir(parents=True, exist_ok=True)
-        file.write_text(text)
-
-    def edit(self, path, old, new):
-        file = self.repo / path
-        text = file.read_text()
-        self.assertIn(old, text)
-        file.write_text(text.replace(old, new, 1))
 
     def commit(self, message):
         self.git("add", "-A")
@@ -128,6 +108,49 @@ class FormatFreezeTest(unittest.TestCase):
         status, said = self.check()
         self.assertEqual(status, 0, said)
         self.assertIn("as the user agreed:", said)
+
+    def test_a_squash_names_the_agreement_in_its_own_message_not_its_commits(self):
+        """Board 19010: what a pull request lands on main is its squash, whose message is its
+        description: a commit's agreement the description dropped lands as none."""
+        self.write("formats/bucket-layout/28/head.txt", "HeadV28 { slots: 3 }")
+        self.commit("head reads otherwise\n\nBreaks-format: hotbed question 512")
+        file = self.repo / ".git" / "SQUASH_MESSAGE"
+
+        def squash(message):
+            file.write_text(message)
+            ran = subprocess.run([CHECKER, "--squash", f"{self.base}...HEAD", "--message", file],
+                                 cwd=self.repo, capture_output=True, text=True)
+            return ran.returncode, ran.stdout
+
+        status, said = squash("Head reads otherwise (#1)\n")
+        self.assertEqual(status, 1, said)
+        self.assertIn("squash: breaks a frozen format, and names no agreement", said)
+        status, said = squash("Head reads otherwise (#1)\n\nBreaks-format: hotbed question 512\n")
+        self.assertEqual(status, 0, said)
+        self.assertIn("squash: breaks a frozen format, as the user agreed:", said)
+
+    def test_a_squash_over_its_merge_commit_sees_what_main_froze_since(self):
+        """Its squash lands on main as it is now: a family main froze since the request left it,
+        whose oldest the request raises, is a break the request's change alone doesn't show."""
+        self.git("switch", "-q", "-c", "request")
+        self.edit("crates/cladefs/src/ephemeral_host.rs", "2, 3)", "3, 3)")
+        self.commit("ephemeral host 3 alone")
+        self.git("switch", "-q", "main")
+        self.write("formats/ephemeral-host/2/host.bin", "\x02")
+        self.commit("ephemeral host frozen")
+        self.git("merge", "-q", "--no-ff", "--no-verify", "-m", "pull request's merge", "request")
+        file = self.repo / ".git" / "SQUASH_MESSAGE"
+        file.write_text("Ephemeral host 3 alone (#1)\n")
+
+        def squash(revisions):
+            ran = subprocess.run([CHECKER, "--squash", revisions, "--message", file],
+                                 cwd=self.repo, capture_output=True, text=True)
+            return ran.returncode, ran.stdout
+
+        self.assertEqual(squash("main^1...request"), (0, ""))
+        status, said = squash("HEAD^1...HEAD")
+        self.assertEqual(status, 1, said)
+        self.assertIn("  ephemeral host: oldest-raised (2 to 3)\n", said)
 
     def hook(self, message):
         """The commit-msg hook over what is staged: its status and what it said."""

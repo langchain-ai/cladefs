@@ -45,42 +45,93 @@ pub struct VmCellGrant {
     /// When true, `cladefsd` opens the cell's disk read-only and refuses all guest mutations
     /// (writes, discards, commits, direct commit virtqueue flushes, and resizes) with `EROFS`.
     pub read_only: bool,
+    /// Nonzero selects only this uploaded disk version and requires read_only.
+    pub version: u64,
 }
 
 /// Guard for a per-VM cell-scoped Unix socket listener started by
-/// [`Daemon::serve_vm_socket_for_cell`] or [`Daemon::serve_vm_socket_for_cells`]. Dropping stops
-/// accepting new connections and removes the socket path.
+/// [`Daemon::serve_vm_socket_for_cell`], [`Daemon::serve_vm_socket_for_cells`], or
+/// [`Daemon::serve_vm_socket_for_version`]. Dropping stops accepting new connections, unlinks the
+/// socket path, and joins the listener thread (drop off Tokio worker threads, e.g. via
+/// `spawn_blocking`).
 #[cfg(not(madsim))]
 pub struct VmSocketGuard {
     daemon: Arc<Daemon>,
     stop: Arc<server::StopAccepting>,
-    socket: PathBuf,
+    socket: Option<PathBuf>,
+    listener_thread: Option<std::thread::JoinHandle<()>>,
+    connections: Arc<server::ListenerConnections>,
+}
+
+#[cfg(not(madsim))]
+impl VmSocketGuard {
+    fn stop_and_unlink(
+        daemon: &Daemon,
+        stop: &Arc<server::StopAccepting>,
+        socket: Option<PathBuf>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    ) {
+        server::stop_listener(daemon, stop);
+        if let Some(socket) = socket {
+            // Real host Unix socket file cleanup, outside the simulation.
+            let _ = std::fs::remove_file(&socket);
+        }
+        if let Some(handle) = handle {
+            // Joining for teardown; a panicked supervised thread already aborted the daemon.
+            let _ = handle.join();
+        }
+    }
+
+    /// Stops accepting new connections, unlinks the socket, joins the listener thread (dropping
+    /// its [`server::Tenant`] and any pinned [`cladefs_core::read_only::VersionReader`]), and
+    /// signals and drains every connection previously accepted on this socket (board 17360).
+    pub(crate) async fn close_and_drain(self) {
+        server::stop_listener(&self.daemon, &self.stop);
+        let connections = Arc::clone(&self.connections);
+        // Move `self` into the blocking task so `VmSocketGuard::drop` unlinks the socket and joins
+        // the listener thread off Tokio workers; even if the blocking pool rejects the closure
+        // during runtime shutdown, dropping the closure still runs `Drop` so the listener is never
+        // detached or left accepting.
+        if let Err(err) = cells::blocking(move || {
+            drop(self);
+            Ok(())
+        })
+        .await
+        {
+            log::warn!("cladefsd: closing VM socket off-runtime failed ({err}); dropped inline");
+        }
+        // Once the listener thread has exited, no new connections can be accepted or tracked.
+        connections.close_and_drain().await;
+    }
 }
 
 #[cfg(not(madsim))]
 impl Drop for VmSocketGuard {
     fn drop(&mut self) {
-        server::stop_listener(&self.daemon, &self.stop);
-        // Real host Unix socket file cleanup, outside the simulation.
-        let _ = std::fs::remove_file(&self.socket);
+        let socket = self.socket.take();
+        let handle = self.listener_thread.take();
+        if socket.is_some() || handle.is_some() {
+            Self::stop_and_unlink(&self.daemon, &self.stop, socket, handle);
+        }
     }
 }
 
-/// One opened POSIX WAL volume managed by [`Daemon`] (boards 16717, 16996): either bound to a
-/// single managed disk (`disk_id = Some(...)`, `cells_dir = Some(...)`) or shared across all
-/// managed disks when `[wal].dir` is explicitly configured (`disk_id = None`, `cells_dir = None`).
+/// One opened durable EBS/PVC volume managed by [`Daemon`] (boards 16717, 16996, 17308): either
+/// bound to a single managed disk (`disk_id = Some(...)`, `cells_dir = Some(...)`) or shared
+/// across all managed disks when `[disk].shared_volume_dir` is explicitly configured
+/// (`disk_id = None`, `cells_dir = None`).
 pub(super) struct ManagedWal {
-    /// Owning managed disk ID (`[[disks]].id`), or `None` for a shared `[wal].dir` volume.
+    /// Owning managed disk ID (`[[disks]].id`), or `None` for a shared `[disk].shared_volume_dir`.
     pub(super) disk_id: Option<String>,
-    /// Canonical `<disk>/cells` prefix routed to this WAL, or `None` for a shared `[wal].dir`.
+    /// Canonical `<disk>/cells` prefix routed to this volume, or `None` for a shared
+    /// `[disk].shared_volume_dir`.
     pub(super) cells_dir: Option<PathBuf>,
-    /// Filesystem device (`st_dev`) of this WAL directory for per-disk governor accounting.
-    pub(super) wal_dev: Option<u64>,
-    /// The opened [`local_cell::posix_wal::PosixWal`] instance.
-    pub(super) wal: Arc<local_cell::posix_wal::PosixWal>,
+    /// The opened [`local_cell::wal_volume::WalVolume`] instance (`volume.sb` +
+    /// `volume.lock`).
+    pub(super) wal: Arc<local_cell::wal_volume::WalVolume>,
     /// Open directory descriptor for periodic `fstatvfs` space sampling.
     pub(super) dir: Option<host_fs::File>,
-    /// Most recent cached `fstatvfs` sample of this WAL directory (read by `/metrics` without
+    /// Most recent cached `fstatvfs` sample of this volume directory (read by `/metrics` without
     /// syscalls).
     pub(super) device_space: Mutex<Option<bucket_cell::host_disk::Sample>>,
 }
@@ -150,16 +201,30 @@ pub struct Daemon {
     pub(super) upload_intervals: Mutex<std::collections::HashMap<PathBuf, std::time::Duration>>,
     /// Default upload interval for new cells (`[bucket].upload_interval_secs`).
     pub(super) default_upload_interval: OnceLock<std::time::Duration>,
+    /// Explicit uploader backpressure for the degraded-bucket soak (board 17411).
+    #[cfg(test)]
+    pub(super) max_lag_bytes: OnceLock<u64>,
     /// The daemon's bucket handle, initialized on first use or injected in tests.
     pub(super) bucket: OnceLock<Arc<RoutedBucket>>,
     /// The daemon's part cache, opened once from `CLADEFSD_PART_CACHE`.
     pub(super) part_cache: Mutex<Option<Option<Arc<Cache>>>>,
-    /// Opened POSIX write-ahead logs: either one per healthy managed disk (`<disk>/wal` or
-    /// `[[disks]].wal_dir`, default) or a single shared volume (`[wal].dir`) (boards 16717, 16996).
+    /// Opened durable volumes: either one per healthy durable disk (`[[disks]].durable = true`,
+    /// default) or a single shared volume (`[disk].shared_volume_dir`) (boards 16717, 16996).
     pub(super) wals: OnceLock<Arc<[ManagedWal]>>,
-    /// Configured `[wal].detach_idle_secs` (`None` = keep `Record::wal` attached while writable,
+    /// The legacy rings of disks that aren't durable, checked at boot, their `wal.lock`s held
+    /// until a drain lets go of the volumes' too, as a volume holds its own: an older build,
+    /// whose `[wal].dir` could name a ring outside its disks, can't write to them meanwhile
+    /// (board 18528).
+    pub(super) legacy_rings: Mutex<Vec<local_cell::wal_volume::LegacyRing>>,
+    /// Configured `[disk].detach_idle_secs` (`None` = keep `Record::wal` attached while writable,
     /// board 17272).
     pub(super) wal_detach_idle: OnceLock<Option<std::time::Duration>>,
+    /// Configured `[daemon].drain_mode` (`Bucket` default, or `Wal` for fast WAL-preserving
+    /// `SIGTERM` shutdown on reattachable EBS/PVC WAL volumes; board 17273).
+    pub(super) drain_mode: OnceLock<cladefs_config::DrainMode>,
+    /// Coordinates background POSIX WAL recovery draining with foreground opens and `SIGTERM`
+    /// shutdown (board 17273).
+    pub(super) wal_drainers: cladefs_core::wal_drainer::WalDrainerCoord,
     /// Listening VM socket FDs, and what stops their accepts, stopped on drain.
     pub(super) accepting: Mutex<Vec<(std::os::fd::RawFd, Arc<server::StopAccepting>)>>,
     /// Total active VM connections across all tenants.
@@ -220,14 +285,8 @@ pub struct Daemon {
     pub(super) peers_update: tokio::sync::Mutex<()>,
     /// What this daemon's peers asked it, and it served them (`peers::PartsServed`).
     pub(super) peers_served: peers::PartsServed,
-    /// cladefs: its bucket's URL and its region, as it serves its peers and asks them
-    /// (`peers::prepare_on`): what its CAS's calls of peers say of it (board 15894).
-    pub(super) peer_region: OnceLock<(String, Option<cladefs_core::bucket::peers::Region>)>,
     /// cladefs: this host's peer site (`[peers].site`), empty for the default unscoped site.
     pub(super) peer_site: OnceLock<String>,
-    /// cladefs: its content-addressed blob store and action cache, if `[cas]` enables it
-    /// (`crate::cas`, board 15894).
-    pub(super) cas: OnceLock<Arc<crate::cas::Cas>>,
     /// Idle timeout for incoming ephemeral cell migrations (`[peers].migration_idle_secs`).
     pub(super) migration_idle: OnceLock<std::time::Duration>,
     /// Outgoing and incoming ephemeral cell migration state.
@@ -306,10 +365,15 @@ const _: () = {
             table,
             upload_intervals,
             default_upload_interval,
+            #[cfg(test)]
+            max_lag_bytes,
             bucket,
             part_cache,
             wals,
+            legacy_rings,
             wal_detach_idle,
+            drain_mode,
+            wal_drainers,
             accepting,
             connected,
             default_tenant,
@@ -335,9 +399,7 @@ const _: () = {
             peers_generation,
             peers_update,
             peers_served,
-            peer_region,
             peer_site,
-            cas,
             migration_idle,
             migrations,
             promotions,
@@ -378,10 +440,15 @@ const _: () = {
         assert_send_sync(table);
         assert_send_sync(upload_intervals);
         assert_send_sync(default_upload_interval);
+        #[cfg(test)]
+        assert_send_sync(max_lag_bytes);
         assert_send_sync(bucket);
         assert_send_sync(part_cache);
         assert_send_sync(wals);
+        assert_send_sync(legacy_rings);
         assert_send_sync(wal_detach_idle);
+        assert_send_sync(drain_mode);
+        assert_send_sync(wal_drainers);
         assert_send_sync(accepting);
         assert_send_sync(connected);
         assert_send_sync(default_tenant);
@@ -407,9 +474,7 @@ const _: () = {
         assert_send_sync(peers_generation);
         assert_send_sync(peers_update);
         assert_send_sync(peers_served);
-        assert_send_sync(peer_region);
         assert_send_sync(peer_site);
-        assert_send_sync(cas);
         assert_send_sync(migration_idle);
         assert_send_sync(migrations);
         assert_send_sync(promotions);
@@ -462,10 +527,15 @@ impl Daemon {
             table: cells::Table::new(),
             upload_intervals: Mutex::new(std::collections::HashMap::new()),
             default_upload_interval: OnceLock::new(),
+            #[cfg(test)]
+            max_lag_bytes: OnceLock::new(),
             bucket: OnceLock::new(),
             part_cache: Mutex::new(None),
             wals: OnceLock::new(),
+            legacy_rings: Mutex::new(Vec::new()),
             wal_detach_idle: OnceLock::new(),
+            drain_mode: OnceLock::new(),
+            wal_drainers: cladefs_core::wal_drainer::WalDrainerCoord::new(),
             accepting: Mutex::new(Vec::new()),
             connected: Mutex::new(0),
             default_tenant: OnceLock::new(),
@@ -491,9 +561,7 @@ impl Daemon {
             peers_generation: Mutex::new(peers::PeerGeneration::default()),
             peers_update: tokio::sync::Mutex::new(()),
             peers_served: peers::PartsServed::default(),
-            peer_region: OnceLock::new(),
             peer_site: OnceLock::new(),
-            cas: OnceLock::new(),
             migration_idle: OnceLock::new(),
             migrations: migration::State::new(),
             promotions: promote::State::new(),
@@ -534,45 +602,58 @@ impl Daemon {
         &self.host
     }
 
-    /// All opened POSIX WALs on this daemon (one per healthy managed disk by default, or one
-    /// shared volume when `[wal].dir` is configured; boards 16717, 16996).
+    /// All opened durable volumes on this daemon (one per healthy durable disk by default, or one
+    /// shared volume when `[disk].shared_volume_dir` is configured; boards 16717, 16996).
     pub(super) fn wals(&self) -> &[ManagedWal] {
         self.wals.get().map_or(&[], |wals| &wals[..])
     }
 
-    /// Configured idle detach window for open `Fsync::Wal` cells (`[wal].detach_idle_secs`;
+    /// Configured idle detach window for open `Fsync::Wal` cells (`[disk].detach_idle_secs`;
     /// `None` keeps `Record::wal` attached while writable, board 17272).
     pub(super) fn wal_detach_idle(&self) -> Option<std::time::Duration> {
         self.wal_detach_idle.get().copied().flatten()
     }
 
-    /// Whether at least one POSIX WAL is open on this daemon.
+    /// Configured `SIGTERM` drain mode (`[daemon].drain_mode`, defaulting to `Bucket`; board
+    /// 17273).
+    pub fn drain_mode(&self) -> cladefs_config::DrainMode {
+        self.drain_mode.get().copied().unwrap_or_default()
+    }
+
+    /// Yields any active background POSIX WAL drainer holding `cell` so a foreground open or
+    /// `CreateCell` can take/adopt `cell` immediately without `EBUSY`/`EEXIST` (board 17273).
+    pub(super) async fn yield_wal_drainer(&self, cell: cladefs_core::CellId) {
+        self.wal_drainers.yield_for_foreground(cell).await;
+    }
+
+    /// Whether at least one durable volume is open on this daemon.
     pub fn has_wal(&self) -> bool {
         !self.wals().is_empty()
     }
 
-    /// The daemon's primary (first) opened POSIX WAL, if any.
-    pub fn wal(&self) -> Option<&Arc<local_cell::posix_wal::PosixWal>> {
+    /// The daemon's primary (first) opened durable volume, if any.
+    pub fn wal(&self) -> Option<&Arc<local_cell::wal_volume::WalVolume>> {
         self.wals().first().map(|entry| &entry.wal)
     }
 
-    /// The POSIX WAL bound to managed disk `disk_id` (or the single shared `[wal].dir` WAL).
-    pub fn disk_wal(&self, disk_id: &str) -> Option<&Arc<local_cell::posix_wal::PosixWal>> {
+    /// The durable volume bound to managed disk `disk_id` (or the single shared
+    /// `[disk].shared_volume_dir`).
+    pub fn disk_wal(&self, disk_id: &str) -> Option<&Arc<local_cell::wal_volume::WalVolume>> {
         self.wal_for_disk(disk_id).map(|entry| &entry.wal)
     }
 
-    /// Persistent RFC 9562 UUIDv7 of this daemon's primary (first) opened POSIX WAL, if any.
+    /// Persistent RFC 9562 UUIDv7 of this daemon's primary (first) opened durable volume, if any.
     pub fn wal_id(&self) -> Option<[u8; 16]> {
         self.wal().map(|wal| wal.id())
     }
 
-    /// Persistent RFC 9562 UUIDv7s of all opened POSIX WALs on this daemon in disk/config order.
+    /// Persistent RFC 9562 UUIDv7s of all opened durable volumes on this daemon in disk/config order.
     pub fn wal_ids(&self) -> Vec<[u8; 16]> {
         self.wals().iter().map(|entry| entry.wal.id()).collect()
     }
 
-    /// Returns the POSIX WAL bound to managed disk `disk_id` (or the single shared `[wal].dir` WAL
-    /// when configured).
+    /// Returns the durable volume bound to managed disk `disk_id` (or the single shared
+    /// `[disk].shared_volume_dir` volume when configured).
     pub(super) fn wal_for_disk(&self, disk_id: &str) -> Option<&ManagedWal> {
         let wals = self.wals();
         wals.iter()
@@ -580,14 +661,14 @@ impl Daemon {
             .or_else(|| wals.iter().find(|entry| entry.disk_id.is_none()))
     }
 
-    /// Routes a cell directory `path` to its managed disk's POSIX WAL (or the single shared
-    /// `[wal].dir` WAL when configured). On single-disk hosts (`disks + degraded <= 1`), falls
-    /// back to the sole open WAL for non-pool test paths; on multi-disk hosts, never routes an
-    /// unmatched path to another disk's WAL regardless of whether sibling disks degraded at boot.
+    /// Routes a cell directory `path` to its managed disk's durable volume (or the single shared
+    /// `[disk].shared_volume_dir` volume when configured). On single-disk hosts (`disks + degraded <= 1`), falls
+    /// back to the sole open volume for non-pool test paths; on multi-disk hosts, never routes an
+    /// unmatched path to another disk's volume regardless of whether sibling disks degraded at boot.
     pub(super) fn wal_for_path(
         &self,
         path: &Path,
-    ) -> Option<&Arc<local_cell::posix_wal::PosixWal>> {
+    ) -> Option<&Arc<local_cell::wal_volume::WalVolume>> {
         let wals = self.wals();
         if let Some(entry) = wals
             .iter()
@@ -602,61 +683,37 @@ impl Daemon {
         if wals.len() == 1 && total_disks <= 1 {
             return Some(&wals[0].wal);
         }
+        if self.disk_pool().is_some_and(|pool| pool.disk_id_for_path(path).is_some()) {
+            return None;
+        }
         if !wals.is_empty() {
             log::warn!(
-                "cladefsd: cell path {} matched no managed disk's WAL on {total_disks}-disk host",
+                "cladefsd: cell path {} matched no managed disk's durable volume on {total_disks}-disk host",
                 path.display()
             );
         }
         None
     }
 
-    /// Looks up an opened POSIX WAL on this daemon by its persistent RFC 9562 UUIDv7.
-    pub(super) fn wal_by_id(&self, id: [u8; 16]) -> Option<&ManagedWal> {
-        self.wals().iter().find(|entry| entry.wal.id() == id)
-    }
-
-    /// Returns the first opened POSIX WAL that currently holds un-released (boot-recovered or
-    /// live post-boot) entries for `cell`, if any.
-    pub(super) fn wal_with_recovered(&self, cell: cladefs_core::CellId) -> Option<&ManagedWal> {
-        self.wals().iter().find(|entry| entry.wal.has_recovered(cell))
-    }
-
-    /// Returns whether any opened POSIX WAL other than `excluding` currently holds un-released
-    /// entries for `cell` (fast lock check avoiding bucket `head` reads on the normal same-disk
-    /// hot path).
-    pub(super) fn has_other_wal_with_recovered(
-        &self,
-        cell: cladefs_core::CellId,
-        excluding: Option<&Arc<local_cell::posix_wal::PosixWal>>,
-    ) -> bool {
-        self.wals().iter().any(|entry| {
-            excluding.is_none_or(|w| !Arc::ptr_eq(&entry.wal, w)) && entry.wal.has_recovered(cell)
-        })
-    }
-
-    /// Installs all opened POSIX WALs and their directory descriptors for periodic `fstatvfs`
-    /// sampling and per-disk governance accounting (boards 16717, 16996). Must be called on a
-    /// blocking thread / inside `host_fs::blocking_async`.
+    /// Installs all opened durable volumes and their directory descriptors for periodic `fstatvfs`
+    /// sampling (boards 16717, 16996, 17308). Must be called on a blocking thread / inside
+    /// `host_fs::blocking_async`.
     pub(super) fn set_wals(
         &self,
         entries: Vec<(
             Option<String>,
             Option<PathBuf>,
             PathBuf,
-            Arc<local_cell::posix_wal::PosixWal>,
+            Arc<local_cell::wal_volume::WalVolume>,
         )>,
     ) {
-        use host_fs::MetadataExt as _;
         let mut managed = Vec::with_capacity(entries.len());
         for (disk_id, cells_dir, wal_dir, wal) in entries {
-            // Telemetry only. Missing samples do not authorize allocations.
-            let wal_dev = host_fs::metadata(&wal_dir).ok().map(|meta| meta.dev());
             let dir = match host_fs::File::open(&wal_dir) {
                 Ok(file) => Some(file),
                 Err(err) => {
                     log::warn!(
-                        "cladefsd: opening POSIX WAL dir {} for space metrics failed: {err}",
+                        "cladefsd: opening WAL volume dir {} for space metrics failed: {err}",
                         wal_dir.display()
                     );
                     None
@@ -665,7 +722,6 @@ impl Daemon {
             managed.push(ManagedWal {
                 disk_id,
                 cells_dir,
-                wal_dev,
                 wal,
                 dir,
                 device_space: Mutex::new(None),
@@ -677,8 +733,8 @@ impl Daemon {
         self.refresh_host_disk_wal_bytes();
     }
 
-    /// Refreshes the cached `fstatvfs` space sample of every open POSIX WAL from the disk governor
-    /// thread.
+    /// Refreshes the cached `fstatvfs` space sample of every open durable volume from the disk
+    /// governor thread.
     pub(super) fn sample_wal_devices(&self) {
         for entry in self.wals() {
             let Some(dir) = &entry.dir else { continue };
@@ -689,7 +745,7 @@ impl Daemon {
                 }
                 Err(err) => {
                     log::warn!(
-                        "cladefsd: sampling POSIX WAL device space ({}) failed: {err}",
+                        "cladefsd: sampling durable volume space ({}) failed: {err}",
                         entry.metric_label()
                     );
                 }
@@ -697,22 +753,12 @@ impl Daemon {
         }
     }
 
-    /// Updates `HostDisk::wal` on every live filesystem disk to match the live allocated segment
-    /// bytes of all open POSIX WALs residing on that filesystem (`st_dev`).
+    /// Keeps `HostDisk::wal` at 0 now that durable commits live directly inside each disk's
+    /// `cells/` directory and are already counted by `HostDisk::cells` (board 17308).
     pub(super) fn refresh_host_disk_wal_bytes(&self) {
         for disk in bucket_cell::host_disk::HostDisk::all_on(self.host.bucket_host()) {
-            let bytes = disk.dev().map_or(0, |dev| self.wal_bytes_on_dev(dev));
-            disk.wal.set(bytes);
+            disk.wal.set(0);
         }
-    }
-
-    /// Total pre-extended bytes allocated across all open POSIX WALs residing on filesystem `dev`.
-    pub(super) fn wal_bytes_on_dev(&self, dev: u64) -> u64 {
-        self.wals()
-            .iter()
-            .filter(|entry| entry.wal_dev == Some(dev))
-            .map(|entry| entry.wal.allocated_bytes())
-            .fold(0u64, u64::saturating_add)
     }
 
     /// The daemon's opened part cache, if configured (`CLADEFSD_PART_CACHE`), for tests.
@@ -864,29 +910,21 @@ impl Daemon {
         Ok(())
     }
 
-    /// Opens a part-cache explicitly over `dirs` with aggregate `capacity` (for white-box tests).
+    /// Opens a part-cache explicitly over `dirs` with aggregate `capacity` (for white-box tests
+    /// outside the simulation).
+    #[cfg(not(madsim))]
     pub fn configure_part_cache(&self, dirs: &[PathBuf], capacity: u64) -> Result<(), String> {
-        crate::storage::open_part_cache_with(self, dirs, capacity).map(drop)
+        // Synchronous test helper outside the simulation (#[cfg(not(madsim))]).
+        futures::executor::block_on(crate::storage::open_part_cache_with(
+            self, dirs, capacity, false,
+        ))
+        .map(drop)
     }
 
     /// Configures the periodic stats file path for white-box unit tests.
     #[cfg(test)]
     pub(crate) fn set_stats_file(&self, path: PathBuf) {
         let _ = self.stats_file.set(Some(path));
-    }
-
-    /// Configures allowed cell root directories for white-box unit tests.
-    #[cfg(test)]
-    pub(crate) fn set_roots(&self, roots: &[PathBuf]) -> Result<(), String> {
-        let mut resolved = Vec::with_capacity(roots.len());
-        for root in roots {
-            resolved.push(
-                host_fs::canonicalize(root)
-                    .map_err(|err| format!("resolving root {}: {err}", root.display()))?,
-            );
-        }
-        let _ = self.roots.set(Ok(Some(resolved.into())));
-        Ok(())
     }
 
     /// Boots this daemon from a validated TOML [`cladefs_config::Config`] (hotbed question 547).
@@ -987,7 +1025,9 @@ impl Daemon {
     ) -> anyhow::Result<()> {
         let serving = Arc::clone(self);
         crate::run::thread("cladefsd vms", move || {
-            server::serve_default_owned(&serving, bound, stop, accepting);
+            server::Listening::new(&serving, bound.listener, stop, accepting)
+                .with_lock(bound._lock)
+                .serve_default();
         })?;
         Ok(())
     }
@@ -1007,7 +1047,7 @@ impl Daemon {
         gid: Option<u32>,
     ) -> Result<VmSocketGuard, cladefs_core::Errno> {
         self.serve_vm_socket_for_cells(
-            vec![VmCellGrant { cell, read_only: false }],
+            vec![VmCellGrant { version: 0, cell, read_only: false }],
             socket,
             uid,
             gid,
@@ -1032,18 +1072,26 @@ impl Daemon {
         gid: Option<u32>,
         peer_pid: Option<u32>,
     ) -> Result<VmSocketGuard, cladefs_core::Errno> {
+        let mut versions = std::collections::HashMap::new();
         let Some(first) = cells.first().copied() else {
             return Err(cladefs_core::Errno::EINVAL);
         };
         let tenant = first.cell.tenant;
         let mut seen = std::collections::HashSet::with_capacity(cells.len());
         for grant in &cells {
+            if grant.version != 0 {
+                if !grant.read_only {
+                    return Err(cladefs_core::Errno::EINVAL);
+                }
+                versions.insert(grant.cell, grant.version);
+            }
             if grant.cell.id == 0 || grant.cell.tenant != tenant || !seen.insert(grant.cell) {
                 return Err(cladefs_core::Errno::EINVAL);
             }
         }
         let pool = Arc::clone(self.disk_pool().ok_or(cladefs_core::Errno::ENOTSUP)?);
-        let lookup = cells.clone();
+        let lookup: Vec<_> =
+            cells.into_iter().filter(|g| !versions.contains_key(&g.cell)).collect();
         let resolved: Vec<(cladefs_core::CellId, PathBuf, bool)> = cells::blocking(move || {
             let mut out = Vec::with_capacity(lookup.len());
             for grant in lookup {
@@ -1057,7 +1105,7 @@ impl Daemon {
             cladefs_core::host_cell::DEFAULT_TENANT => server::default_tenant_on(self)?,
             t => crate::memory::tenant_on(self, t).ok_or(cladefs_core::Errno::EPERM)?,
         };
-        let scoped = owner.scoped_to_cells(resolved);
+        let scoped = owner.scoped_to_cells(resolved, versions);
         let Some(accepting) = self.accepting_work.begin(self) else {
             return Err(cladefs_core::Errno::ECONNABORTED);
         };
@@ -1069,16 +1117,77 @@ impl Daemon {
         })?;
         let serving = Arc::clone(self);
         let stopping = Arc::clone(&stop);
-        if let Err(err) = crate::run::thread("cladefsd vm cell", move || {
-            server::serve_tenant_guarded(&serving, listener, scoped, stopping, accepting, peer_pid);
+        let connections = server::ListenerConnections::new();
+        let tracked = Arc::clone(&connections);
+        let handle = match crate::run::thread_joinable("cladefsd vm cell", move || {
+            server::Listening::new(&serving, listener, stopping, accepting)
+                .scoped(peer_pid, tracked)
+                .serve_tenant(scoped);
         }) {
-            // Real host Unix socket file cleanup on spawn failure, outside the simulation.
-            let _ = std::fs::remove_file(&socket);
-            return Err(err
-                .raw_os_error()
-                .map_or(cladefs_core::Errno::EIO, cladefs_core::Errno::from_raw));
-        }
-        Ok(VmSocketGuard { daemon: Arc::clone(self), stop, socket })
+            Ok(handle) => handle,
+            Err(err) => {
+                // Real host Unix socket file cleanup on spawn failure, outside the simulation.
+                let _ = std::fs::remove_file(&socket);
+                return Err(err
+                    .raw_os_error()
+                    .map_or(cladefs_core::Errno::EIO, cladefs_core::Errno::from_raw));
+            }
+        };
+        Ok(VmSocketGuard {
+            daemon: Arc::clone(self),
+            stop,
+            socket: Some(socket),
+            listener_thread: Some(handle),
+            connections,
+        })
+    }
+
+    /// Serves a per-export Unix socket at `socket` backed strictly read-only by a pinned immutable
+    /// [`cladefs_core::read_only::VersionReader`] and its private slab arena. Dropping the
+    /// returned [`VmSocketGuard`] stops accepting new connections and unlinks `socket`.
+    #[cfg(not(madsim))]
+    pub(crate) async fn serve_vm_socket_for_version(
+        self: &Arc<Self>,
+        version: Arc<cladefs_core::read_only::VersionReader>,
+        socket: PathBuf,
+        uid: Option<u32>,
+        gid: Option<u32>,
+    ) -> Result<VmSocketGuard, cladefs_core::Errno> {
+        let scoped = server::Tenant::for_version(self, version)?;
+        let Some(accepting) = self.accepting_work.begin(self) else {
+            return Err(cladefs_core::Errno::ECONNABORTED);
+        };
+        let stop = server::StopAccepting::new().map_err(|err| {
+            err.raw_os_error().map_or(cladefs_core::Errno::EIO, cladefs_core::Errno::from_raw)
+        })?;
+        let listener = crate::bind_given(&socket, 0o600, uid, gid).map_err(|err| {
+            err.raw_os_error().map_or(cladefs_core::Errno::EIO, cladefs_core::Errno::from_raw)
+        })?;
+        let serving = Arc::clone(self);
+        let stopping = Arc::clone(&stop);
+        let connections = server::ListenerConnections::new();
+        let tracked = Arc::clone(&connections);
+        let handle = match crate::run::thread_joinable("cladefsd vm ver", move || {
+            server::Listening::new(&serving, listener, stopping, accepting)
+                .scoped(None, tracked)
+                .serve_tenant(scoped);
+        }) {
+            Ok(handle) => handle,
+            Err(err) => {
+                // Real host Unix socket file cleanup on spawn failure, outside the simulation.
+                let _ = std::fs::remove_file(&socket);
+                return Err(err
+                    .raw_os_error()
+                    .map_or(cladefs_core::Errno::EIO, cladefs_core::Errno::from_raw));
+            }
+        };
+        Ok(VmSocketGuard {
+            daemon: Arc::clone(self),
+            stop,
+            socket: Some(socket),
+            listener_thread: Some(handle),
+            connections,
+        })
     }
 
     /// cladefs: the daemon's control API, its services (Cladefsd, health, its FUSE mount's
@@ -1120,7 +1229,7 @@ impl Daemon {
         let listener = listener;
         match server::StopAccepting::once_made_on(self) {
             Ok(Some(stop)) => {
-                server::serve_tenant_guarded(self, listener, tenant, stop, accepting, None)
+                server::Listening::new(self, listener, stop, accepting).serve_tenant(tenant)
             }
             Ok(None) => {}
             Err(err) => log::error!("cladefsd: serving a tenant's VM socket: {err}: serving none"),

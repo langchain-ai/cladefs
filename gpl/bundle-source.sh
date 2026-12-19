@@ -4,12 +4,13 @@
 # found in the LICENSE file.
 #
 # Materializes the complete GPL-2.0 Corresponding Source bundle for the
-# `unkernel` guest artifacts (`vmlinux` + `base.cpio`) into a single directory
-# suitable for shipping or hosting alongside distributed guest binaries.
+# standalone GPL-2.0 AOT `wasm2c` subprocess binaries (`cladefs-unkernel-dax`
+# and `unkernel-fs-hardened`) into a single directory suitable for shipping or
+# hosting alongside distributed binaries.
 #
-# Reads the exact pinned Linux commit and BusyBox version directly from
-# `gpl/unkernel/kernel/build.sh` and `gpl/unkernel/guest/base/pins.sh` so the
-# bundle can never drift from the sources that built the binaries.
+# Reads the exact pinned Linux commit directly from
+# `gpl/unkernel/kernel/build.sh` so the bundle can never drift from
+# the sources that built the binaries.
 #
 # Usage:
 #   ./gpl/bundle-source.sh <output-dir>
@@ -21,41 +22,55 @@ if [[ $# -ne 1 ]]; then
 fi
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+ROOT="$SCRIPT_DIR/.."
 UNKERNEL_DIR="$SCRIPT_DIR/unkernel"
+WABT_DIR="$SCRIPT_DIR/wabt"
 OUT_DIR="$1"
 
-if [[ ! -f "$UNKERNEL_DIR/kernel/build.sh" || ! -f "$UNKERNEL_DIR/guest/base/pins.sh" ]]; then
-    echo "error: gpl/unkernel submodule is not initialized (run: git submodule update --init gpl/unkernel)" >&2
+if [[ ! -f "$UNKERNEL_DIR/kernel/build.sh" || ! -f "$WABT_DIR/CMakeLists.txt" ]]; then
+    echo "error: missing helper sources (run: git submodule update --init gpl/unkernel gpl/wabt)" >&2
     exit 1
 fi
 
-LINUX_REPO=$(sed -n 's/^LINUX_REPO="\${LINUX_REPO:-\([^}]*\)}"$/\1/p' "$UNKERNEL_DIR/kernel/build.sh" | head -n 1)
-LINUX_BASE=$(sed -n 's/^LINUX_BASE=\([0-9a-f]\{40\}\)$/\1/p' "$UNKERNEL_DIR/kernel/build.sh" | head -n 1)
+# git archive skips submodule contents. Pair the build rules and Rust
+# sources with the exact trees they name, even if a checkout is stale.
+CLADEFS_COMMIT=$(git -C "$ROOT" rev-parse HEAD)
+UNKERNEL_COMMIT=$(git -C "$ROOT" rev-parse "$CLADEFS_COMMIT:gpl/unkernel")
+WABT_COMMIT=$(git -C "$ROOT" rev-parse "$CLADEFS_COMMIT:gpl/wabt")
+if [[ $(git -C "$UNKERNEL_DIR" rev-parse HEAD) != "$UNKERNEL_COMMIT" ||
+      $(git -C "$WABT_DIR" rev-parse HEAD) != "$WABT_COMMIT" ]]; then
+    echo "error: update helper sources with git submodule update --init gpl/unkernel gpl/wabt" >&2
+    exit 1
+fi
+
+BUILD_SCRIPT=$(git -C "$UNKERNEL_DIR" show "$UNKERNEL_COMMIT:kernel/build.sh")
+LINUX_REPO=$(sed -n 's/^LINUX_REPO="\${LINUX_REPO:-\([^}]*\)}"$/\1/p' <<< "$BUILD_SCRIPT")
+LINUX_BASE=$(sed -n 's/^LINUX_BASE=\([0-9a-f]\{40\}\)$/\1/p' <<< "$BUILD_SCRIPT")
 if [[ -z "$LINUX_REPO" || -z "$LINUX_BASE" ]]; then
     echo "error: failed to parse LINUX_REPO/LINUX_BASE from gpl/unkernel/kernel/build.sh" >&2
     exit 1
 fi
 
-# shellcheck source=unkernel/guest/base/pins.sh
-source "$UNKERNEL_DIR/guest/base/pins.sh"
-BUSYBOX_VER=$(printf '%s\n' "$BUSYBOX_STATIC_APK" | sed -n 's/^busybox-static-\([0-9][0-9.]*\)-r[0-9]*\.apk$/\1/p')
-if [[ -z "$BUSYBOX_VER" ]]; then
-    echo "error: failed to parse BusyBox version from BUSYBOX_STATIC_APK=$BUSYBOX_STATIC_APK" >&2
+mkdir -p "$OUT_DIR"
+OUT_DIR=$(cd "$OUT_DIR" && pwd)
+# An older bundle can contain archives that are no longer in the manifest.
+shopt -s nullglob dotglob
+entries=("$OUT_DIR"/*)
+if (( ${#entries[@]} )); then
+    echo "error: choose an empty output directory for the source bundle" >&2
     exit 1
 fi
 
-mkdir -p "$OUT_DIR"
-OUT_DIR=$(cd "$OUT_DIR" && pwd)
+echo "==> Archiving cladefs ($CLADEFS_COMMIT) and the two helper dependencies"
+git -C "$ROOT" archive --format=tar.gz --prefix=cladefs/ "$CLADEFS_COMMIT" -o "$OUT_DIR/cladefs-src.tar.gz"
+git -C "$UNKERNEL_DIR" archive --format=tar.gz --prefix=unkernel/ "$UNKERNEL_COMMIT" -o "$OUT_DIR/unkernel-src.tar.gz"
+git -C "$WABT_DIR" archive --format=tar.gz --prefix=wabt/ "$WABT_COMMIT" -o "$OUT_DIR/wabt-src.tar.gz"
 
-echo "==> Copying gpl/README.md, gpl/LICENSE, and gpl/patches"
-cp "$SCRIPT_DIR/README.md" "$OUT_DIR/README.md"
-cp "$SCRIPT_DIR/LICENSE" "$OUT_DIR/LICENSE"
-if [[ -d "$SCRIPT_DIR/patches" ]]; then
-    tar -czf "$OUT_DIR/cladefs-unkernel-patches.tar.gz" -C "$SCRIPT_DIR" patches
-fi
-
-echo "==> Archiving gpl/unkernel source (commit $(git -C "$UNKERNEL_DIR" rev-parse HEAD))"
-git -C "$UNKERNEL_DIR" archive --format=tar.gz --prefix=unkernel/ HEAD -o "$OUT_DIR/unkernel-src.tar.gz"
+# Keep the standalone overlay and helper archives for existing consumers.
+git -C "$ROOT" show "$CLADEFS_COMMIT:gpl/README.md" > "$OUT_DIR/README.md"
+git -C "$ROOT" show "$CLADEFS_COMMIT:gpl/LICENSE" > "$OUT_DIR/LICENSE"
+git -C "$ROOT" archive -o "$OUT_DIR/cladefs-unkernel-patches.tar.gz" "$CLADEFS_COMMIT:gpl" patches
+git -C "$ROOT" archive -o "$OUT_DIR/cladefs-unkernel-dax-src.tar.gz" "$CLADEFS_COMMIT:gpl" cladefs_unkernel_dax
 
 echo "==> Fetching upstream Linux source at $LINUX_BASE ($LINUX_REPO)"
 LINUX_TMP=$(mktemp -d)
@@ -66,40 +81,32 @@ git -C "$LINUX_TMP/linux" fetch --depth 1 origin "$LINUX_BASE"
 git -C "$LINUX_TMP/linux" archive --format=tar.gz --prefix="linux-${LINUX_BASE:0:12}/" "$LINUX_BASE" \
     -o "$OUT_DIR/linux-${LINUX_BASE:0:12}.tar.gz"
 
-echo "==> Fetching upstream BusyBox $BUSYBOX_VER source tarball"
-BUSYBOX_TAR="busybox-${BUSYBOX_VER}.tar.bz2"
-curl -fsSL "https://busybox.net/downloads/${BUSYBOX_TAR}" -o "$OUT_DIR/${BUSYBOX_TAR}"
-
-echo "==> Fetching Alpine $BUSYBOX_ALPINE aports main/busybox packaging & patches"
-git clone --quiet --depth 1 --filter=blob:none --sparse \
-    --branch "${BUSYBOX_ALPINE}-stable" \
-    https://gitlab.alpinelinux.org/alpine/aports.git "$LINUX_TMP/aports"
-git -C "$LINUX_TMP/aports" sparse-checkout set main/busybox
-tar -czf "$OUT_DIR/alpine-${BUSYBOX_ALPINE}-aports-busybox.tar.gz" -C "$LINUX_TMP/aports" main/busybox
-
 echo "==> Writing MANIFEST.txt"
 (
     cd "$OUT_DIR"
     {
         echo "# GPL-2.0 Corresponding Source Manifest"
-        echo "unkernel_commit=$(git -C "$UNKERNEL_DIR" rev-parse HEAD)"
+        echo "cladefs_commit=$CLADEFS_COMMIT"
+        echo "unkernel_commit=$UNKERNEL_COMMIT"
+        echo "wabt_commit=$WABT_COMMIT"
         echo "linux_repo=$LINUX_REPO"
         echo "linux_commit=$LINUX_BASE"
-        echo "busybox_alpine=$BUSYBOX_ALPINE"
-        echo "busybox_apk=$BUSYBOX_STATIC_APK"
-        echo "busybox_apk_sha256=$BUSYBOX_STATIC_SHA256"
         echo ""
         echo "# SHA-256 checksums"
-        EXTRA_ARCHIVES=()
-        if [[ -f cladefs-unkernel-patches.tar.gz ]]; then
-            EXTRA_ARCHIVES+=(cladefs-unkernel-patches.tar.gz)
-        fi
+        ARCHIVES=(
+            README.md
+            LICENSE
+            cladefs-src.tar.gz
+            cladefs-unkernel-patches.tar.gz
+            cladefs-unkernel-dax-src.tar.gz
+            unkernel-src.tar.gz
+            wabt-src.tar.gz
+            "linux-${LINUX_BASE:0:12}.tar.gz"
+        )
         if command -v sha256sum >/dev/null 2>&1; then
-            sha256sum README.md LICENSE unkernel-src.tar.gz "${EXTRA_ARCHIVES[@]}" "linux-${LINUX_BASE:0:12}.tar.gz" \
-                "$BUSYBOX_TAR" "alpine-${BUSYBOX_ALPINE}-aports-busybox.tar.gz"
+            sha256sum "${ARCHIVES[@]}"
         else
-            shasum -a 256 README.md LICENSE unkernel-src.tar.gz "${EXTRA_ARCHIVES[@]}" "linux-${LINUX_BASE:0:12}.tar.gz" \
-                "$BUSYBOX_TAR" "alpine-${BUSYBOX_ALPINE}-aports-busybox.tar.gz"
+            shasum -a 256 "${ARCHIVES[@]}"
         fi
     } > MANIFEST.txt
 )

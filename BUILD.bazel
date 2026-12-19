@@ -6,6 +6,8 @@ load("@gazelle//:def.bzl", "gazelle")
 
 exports_files([
     ".config/nextest.toml",
+    ".github/workflows/ci.yml",
+    ".github/workflows/hunt.yml",
     "Cargo.toml",
     "Cargo.lock",
     "clippy.toml",
@@ -26,6 +28,24 @@ filegroup(
         "//crates/cladefs:cladefsd",
         "//crates/machined:machined",
     ],
+    visibility = ["//visibility:public"],
+)
+
+# What RewindVM exploration's guests run (tools/rewind/build_rootfs.sh): the daemon and its tools,
+# and the harness's agents, drivers, audit and S3 server. Build with --config=rewind-x86_64.
+filegroup(
+    name = "rewind_bins",
+    srcs = [
+        "//crates/bucket_cell:cladefs-gc",
+        "//crates/cladefs:cladefs-chaos-client",
+        "//crates/cladefs:cladefs-cluster-audit",
+        "//crates/cladefs:cladefs-memory-driver",
+        "//crates/cladefs:cladefs-rewind-s3",
+        "//crates/cladefs:cladefsctl",
+        "//crates/cladefs:cladefsd",
+        "//crates/sqlite_cladefs:cladefs-rewind-driver",
+    ],
+    target_compatible_with = ["@platforms//os:linux"],
     visibility = ["//visibility:public"],
 )
 
@@ -91,8 +111,8 @@ test_suite(
     visibility = ["//visibility:public"],
 )
 
-# gVisor LISAFS gofer host + guest binaries (Linux only; build cladefs-gofer with --config=v8 and
-# cladefs-lisafsd with --config=musl-aarch64 for unkernel).
+# gVisor LISAFS gofer host + guest binaries (Linux only; build cladefs-lisafsd with
+# --config=musl-aarch64 and //gpl:cladefs-unkernel-dax for unkernel).
 filegroup(
     name = "gvisor_bins",
     srcs = [
@@ -109,6 +129,47 @@ test_suite(
     tests = [
         "//workers/cladefs-gc:check_test",
         "//workers/cladefs-gc:vitest_test",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+# Bazel-native coverage-guided fuzz tests (run with `--config=fuzz` for LLVM SanCov + CmpLog,
+# or plain `bazel test` for fast seed replay + smoke mutations).
+test_suite(
+    name = "fuzz_tests",
+    tags = ["fuzz"],
+    tests = [
+        "//crates/block_device:block_device_fuzz_test",
+        "//crates/bucket_cell:bucket_cell_fuzz_test",
+        "//crates/cladefs_9p_guest:cladefs_9p_guest_fuzz_test",
+        "//crates/cladefs_core:cladefs_core_fuzz_test",
+        "//crates/cladefs_fs:cladefs_fs_fuzz_test",
+        "//crates/cladefs_fskit:cladefs_fskit_fuzz_test",
+        "//crates/cladefs_gofer:cladefs_gofer_fuzz_test",
+        "//crates/cladefs_lisafs_guest:cladefs_lisafs_guest_fuzz_test",
+        "//crates/cladefs_nfs_guest:cladefs_nfs_guest_fuzz_test",
+        "//crates/cladefs_wire:cladefs_wire_fuzz_test",
+        "//crates/cladefsd:cladefsd_fuzz_test",
+        "//crates/extent_frame:extent_frame_fuzz_test",
+        "//crates/formats:formats_fuzz_test",
+        "//crates/fuzz_engine:fuzz_engine_sancov_test",
+        "//crates/local_cell:local_cell_fuzz_test",
+        "//crates/machine_net:machine_net_fuzz_test",
+        "//crates/unkernel_host:unkernel_host_fuzz_test",
+        "//crates/virtio_extent:virtio_extent_fuzz_test",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+# Coverage-guided madsim fuzz tests (run with `--config=madsim-fuzz`).
+test_suite(
+    name = "madsim_fuzz_tests",
+    tags = [
+        "fuzz",
+        "madsim",
+    ],
+    tests = [
+        "//crates/cladefs:madsim_fuzz_test",
     ],
     visibility = ["//visibility:public"],
 )

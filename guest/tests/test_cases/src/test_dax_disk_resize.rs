@@ -179,7 +179,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
 mod guest {
     use super::*;
     use crate::Test;
-    use crate::guest_dax::{disk_window, is_dax};
+    use crate::guest_dax::{disk_window, fs_bytes, is_dax};
     use nix::libc;
     use std::ffi::CString;
     use std::fs;
@@ -210,15 +210,6 @@ mod guest {
             );
             std::thread::sleep(Duration::from_millis(20));
         }
-    }
-
-    fn fs_bytes() -> u64 {
-        let target = CString::new(MNT).unwrap();
-        // SAFETY: zeroed `statvfs` filled by kernel for valid C string `target`.
-        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-        // SAFETY: `target` and `stat` are valid for the call.
-        assert_eq!(unsafe { libc::statvfs(target.as_ptr(), &mut stat) }, 0, "statvfs");
-        stat.f_blocks * stat.f_frsize
     }
 
     fn mount_xfs() {
@@ -300,7 +291,7 @@ mod guest {
                     assert_eq!(disk_bytes(), INITIAL, "initial disk size");
                     run("mkfs.xfs", &["-q", "-f", "-b", "size=4096", DEVICE]);
                     mount_xfs();
-                    let initial_fs = fs_bytes();
+                    let initial_fs = fs_bytes(MNT);
                     assert!(initial_fs <= INITIAL, "initial fs {initial_fs} <= {INITIAL}");
                     write_file(FIRST, FIRST_LEN, SOURCE_SEED);
                     assert!(is_dax(FIRST), "{FIRST} must be DAX");
@@ -318,7 +309,7 @@ mod guest {
 
                     // Grow XFS online while mounted with -o dax=always!
                     run("xfs_growfs", &[MNT]);
-                    let grown_fs = fs_bytes();
+                    let grown_fs = fs_bytes(MNT);
                     assert!(
                         grown_fs > INITIAL * 2,
                         "grown fs {grown_fs} should exceed 2x initial ({})",

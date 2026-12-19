@@ -182,17 +182,6 @@ impl FaultProxy {
         Ok(Self { state, address, stop: Some(stop), thread: Some(thread) })
     }
 
-    /// The proxy in front of the S3 server at `upstream`, an `http://HOST:PORT` endpoint.
-    pub fn in_front_of(upstream: &str) -> std::io::Result<Self> {
-        let invalid = |what: &str| {
-            std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{upstream}: {what}"))
-        };
-        let address =
-            upstream.strip_prefix("http://").ok_or_else(|| invalid("no http:// endpoint"))?;
-        let address = address.trim_end_matches('/').parse().map_err(|_| invalid("no HOST:PORT"))?;
-        Self::start(address)
-    }
-
     /// Its address.
     pub fn address(&self) -> SocketAddr {
         self.address

@@ -29,7 +29,7 @@
 //!    - Cold-boots a VM with `initrd_path`, ephemeral `ServeMemory` (`Mappings`), `T2A` on x86_64,
 //!      and virtual `mem_size_mib` (`12..=32 GiB`) strictly exceeding both the host's physical RAM
 //!      on `<=28 GiB` hosts (`ubu2`, GitHub runners, `ubu1`) and the combined per-side cgroup RAM
-//!      cap (`4 GiB` VMM with swap disabled + `3 GiB` daemon = `7 GiB`) on larger hosts,
+//!      cap (no-swap VMM plus daemon, including KASAN shadow) on larger hosts,
 //!      live-promotes memory, migrates via `PUT /snapshot/create(Full, for_migration: true)` ->
 //!      `ForkCell(v, ephemeral=true)` -> `ServeMemory` -> `PUT /snapshot/load`, and verifies all
 //!      resident guest memory survives intact.
@@ -67,7 +67,8 @@ mod host {
         PlaceCellRequest, PrepareEphemeralPromotionRequest, PromoteEphemeralCellRequest,
         SyncCellRequest,
     };
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufRead, BufReader, ErrorKind, Write};
+    use std::net::{SocketAddr, UdpSocket};
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
     use std::time::Duration;
@@ -220,7 +221,15 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
 
     impl UdpEchoServer {
         fn start() -> anyhow::Result<Self> {
-            let sock = std::net::UdpSocket::bind("0.0.0.0:0").context("binding host UDP echo")?;
+            Self::start_with(UdpSocket::recv_from)
+        }
+
+        fn start_with(
+            mut receive: impl FnMut(&UdpSocket, &mut [u8]) -> std::io::Result<(usize, SocketAddr)>
+            + Send
+            + 'static,
+        ) -> anyhow::Result<Self> {
+            let sock = UdpSocket::bind("0.0.0.0:0").context("binding host UDP echo")?;
             sock.set_read_timeout(Some(Duration::from_millis(100)))?;
             let port = sock.local_addr()?.port();
             let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -232,19 +241,27 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             let thread = std::thread::spawn(move || {
                 let mut buf = [0u8; 512];
                 while !thread_stop.load(std::sync::atomic::Ordering::Acquire) {
-                    match sock.recv_from(&mut buf) {
+                    match receive(&sock, &mut buf) {
                         Ok((n, peer)) => {
                             let msg = String::from_utf8_lossy(&buf[..n]).into_owned();
                             thread_seen.lock().unwrap().insert(msg.clone());
                             let reply = format!("echo:{msg}");
-                            let _ = sock.send_to(reply.as_bytes(), peer);
+                            if let Err(e) = sock.send_to(reply.as_bytes(), peer) {
+                                // The guest retransmits until its deadline.
+                                eprintln!("host UDP echo to {peer} failed: {e}");
+                            }
                         }
-                        Err(e)
-                            if matches!(
-                                e.kind(),
-                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                            ) => {}
-                        Err(_) => break,
+                        // A signal can interrupt a timed receive at cutover (board 18045).
+                        // Keep the same port alive for the next VM.
+                        Err(e) => match e.kind() {
+                            ErrorKind::Interrupted
+                            | ErrorKind::WouldBlock
+                            | ErrorKind::TimedOut => continue,
+                            _ => {
+                                eprintln!("host UDP echo receive failed: {e}");
+                                break;
+                            }
+                        },
                     }
                 }
             });
@@ -459,7 +476,8 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                     token: 0,
                 })
                 .await
-            })?;
+            })
+            .context("hop1 promote_ephemeral_cell(mem_a)")?;
             ensure!(prom_mem_a.cell == mem_a.id, "promoted memory cell ID mismatch");
             ctrls[0].call(async |c| {
                 c.prepare_ephemeral_promotion(PrepareEphemeralPromotionRequest {
@@ -468,7 +486,8 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                     token: 0,
                 })
                 .await
-            })?;
+            })
+            .context("hop1 prepare_ephemeral_promotion(disk_cell)")?;
 
             // Pre-copy: pause -> PUT /snapshot/create(Full, for_migration: true) -> v1 -> resume
             // + SyncCell(mem_a) while VM continues mutating RAM & DAX disk!
@@ -480,9 +499,11 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             drop(reader_a);
             drop(stream_a);
             fc_a.request("PATCH", "/vm", &serde_json::json!({ "state": "Resumed" }))?;
-            ctrls[0].call(async |c| {
-                c.sync_cell(SyncCellRequest { tenant: mem_a.tenant, cell: mem_a.id }).await
-            })?;
+            ctrls[0]
+                .call(async |c| {
+                    c.sync_cell(SyncCellRequest { tenant: mem_a.tenant, cell: mem_a.id }).await
+                })
+                .context("hop1 pre-copy sync_cell(mem_a)")?;
 
             // Let guest dirty RAM and DAX files after pre-copy.
             let mut stream_a2 = fc_a.accept_within(&listen_a, Some(Duration::from_secs(120)))?;
@@ -496,6 +517,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             let snap_cut1 = dir.join("hop1-cut.state");
             let v2 = fc_a.persist_memory_for_migration(&snap_cut1)?;
             ensure!(v2.version != 0 && v2.version != v1.version, "cutover v2 mismatch: {v2:?}");
+            crate::dax_oracle::assert_handed_over(&socks[0], disk_cell, "hop1-cutover")?;
             fc_a.request("PATCH", "/cladefs/rootfs", &serde_json::json!({ "state": "Released" }))?;
 
             ctrls[0]
@@ -571,17 +593,22 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             fc_b.request("PUT", "/snapshot/load", &load_b)?;
 
             // Clean up source node A and cut host-side gateway IP over to tap_b.
-            ctrls[0].call(async |c| {
-                c.drop_cell(DropCellRequest { tenant: disk_cell.tenant, cell: disk_cell.id }).await
-            })?;
+            ctrls[0]
+                .call(async |c| {
+                    c.drop_cell(DropCellRequest { tenant: disk_cell.tenant, cell: disk_cell.id })
+                        .await
+                })
+                .context("hop1 node-a drop_cell(disk_cell)")?;
             drop(reader_a2);
             drop(stream_a2);
             fc_a.kill()?;
             tap_a.deactivate()?;
             tap_b.activate(&host_cidr, GW_MAC)?;
-            ctrls[0].call(async |c| {
-                c.delete_cell(DeleteCellRequest { tenant: mem_a.tenant, cell: mem_a.id }).await
-            })?;
+            ctrls[0]
+                .call(async |c| {
+                    c.delete_cell(DeleteCellRequest { tenant: mem_a.tenant, cell: mem_a.id }).await
+                })
+                .context("hop1 node-a delete_cell(mem_a)")?;
 
             let mut stream_b = fc_b.accept_within(&listen_b, Some(Duration::from_secs(120)))?;
             writeln!(stream_b, "on-node-b")?;
@@ -596,7 +623,8 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                     token: 0,
                 })
                 .await
-            })?;
+            })
+            .context("hop2 promote_ephemeral_cell(mem_b)")?;
             ensure!(prom_mem_b.cell == mem_b.id, "hop 2 promoted memory cell ID mismatch");
 
             // Pre-copy 2
@@ -607,9 +635,11 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             drop(reader_b);
             drop(stream_b);
             fc_b.request("PATCH", "/vm", &serde_json::json!({ "state": "Resumed" }))?;
-            ctrls[1].call(async |c| {
-                c.sync_cell(SyncCellRequest { tenant: mem_b.tenant, cell: mem_b.id }).await
-            })?;
+            ctrls[1]
+                .call(async |c| {
+                    c.sync_cell(SyncCellRequest { tenant: mem_b.tenant, cell: mem_b.id }).await
+                })
+                .context("hop2 pre-copy sync_cell(mem_b)")?;
 
             let mut stream_b2 = fc_b.accept_within(&listen_b, Some(Duration::from_secs(120)))?;
             writeln!(stream_b2, "after-precopy-2")?;
@@ -624,13 +654,19 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                 v4.version != 0 && v4.version != v3.version,
                 "hop 2 cutover v4 invalid: {v4:?}"
             );
+            crate::dax_oracle::assert_handed_over(&socks[1], disk_cell, "hop2-cutover")?;
             fc_b.request("PATCH", "/cladefs/rootfs", &serde_json::json!({ "state": "Released" }))?;
-            ctrls[1].call(async |c| {
-                c.sync_cell(SyncCellRequest { tenant: disk_cell.tenant, cell: disk_cell.id }).await
-            })?;
-            ctrls[1].call(async |c| {
-                c.sync_cell(SyncCellRequest { tenant: mem_b.tenant, cell: mem_b.id }).await
-            })?;
+            ctrls[1]
+                .call(async |c| {
+                    c.sync_cell(SyncCellRequest { tenant: disk_cell.tenant, cell: disk_cell.id })
+                        .await
+                })
+                .context("hop2 sync_cell(disk_cell)")?;
+            ctrls[1]
+                .call(async |c| {
+                    c.sync_cell(SyncCellRequest { tenant: mem_b.tenant, cell: mem_b.id }).await
+                })
+                .context("hop2 sync_cell(mem_b)")?;
 
             // Target node C: take + place disk at token=3, fork mem_b@v4 ephemerally, ServeMemory,
             // PUT /snapshot/load -> resume!
@@ -688,17 +724,22 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             fc_c.request("PUT", "/snapshot/load", &load_c)?;
 
             // Clean up node B and cut host-side gateway IP over to tap_c.
-            ctrls[1].call(async |c| {
-                c.drop_cell(DropCellRequest { tenant: disk_cell.tenant, cell: disk_cell.id }).await
-            })?;
+            ctrls[1]
+                .call(async |c| {
+                    c.drop_cell(DropCellRequest { tenant: disk_cell.tenant, cell: disk_cell.id })
+                        .await
+                })
+                .context("hop2 node-b drop_cell(disk_cell)")?;
             drop(reader_b2);
             drop(stream_b2);
             fc_b.kill()?;
             tap_b.deactivate()?;
             tap_c.activate(&host_cidr, GW_MAC)?;
-            ctrls[1].call(async |c| {
-                c.delete_cell(DeleteCellRequest { tenant: mem_b.tenant, cell: mem_b.id }).await
-            })?;
+            ctrls[1]
+                .call(async |c| {
+                    c.delete_cell(DeleteCellRequest { tenant: mem_b.tenant, cell: mem_b.id }).await
+                })
+                .context("hop2 node-b delete_cell(mem_b)")?;
 
             let mut stream_c = fc_c.accept_within(&listen_c, Some(Duration::from_secs(120)))?;
             writeln!(stream_c, "on-node-c")?;
@@ -710,18 +751,22 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                     "host UDP echo server never received {probe:?} over migrated virtio-net"
                 );
             }
-            ctrls[2].call(async |c| {
-                c.delete_cell(DeleteCellRequest { tenant: mem_c.tenant, cell: mem_c.id }).await
-            })?;
+            ctrls[2]
+                .call(async |c| {
+                    c.delete_cell(DeleteCellRequest { tenant: mem_c.tenant, cell: mem_c.id }).await
+                })
+                .context("node-c delete_cell(mem_c)")?;
 
             // Confirm 0 versions were ever created on the handed-over disk cell.
-            let disk_versions = ctrls[2].call(async |c| {
-                c.list_versions(ListVersionsRequest {
-                    tenant: disk_cell.tenant,
-                    cell: disk_cell.id,
+            let disk_versions = ctrls[2]
+                .call(async |c| {
+                    c.list_versions(ListVersionsRequest {
+                        tenant: disk_cell.tenant,
+                        cell: disk_cell.id,
+                    })
+                    .await
                 })
-                .await
-            })?;
+                .context("node-c list_versions(disk_cell)")?;
             ensure!(
                 disk_versions.versions.is_empty(),
                 "migrated disk cell should have 0 versions: {:?}",
@@ -751,11 +796,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
         }
 
         fn start_vm(self: Box<Self>, test_setup: TestSetup) -> anyhow::Result<()> {
-            if let Err(err) = self.run(&test_setup) {
-                eprintln!("{err:#}");
-                std::process::exit(1);
-            }
-            std::process::exit(0);
+            self.run(&test_setup)
         }
 
         fn check(self: Box<Self>, stdout: Vec<u8>, _test_setup: TestSetup) -> TestOutcome {
@@ -771,13 +812,15 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
 
     /// Simulated host RAM limit for each `cladefsd` daemon in `live-migration-oversized-ram`.
     const OVERSIZED_DAEMON_HOST_MEMORY: u64 = 3 << 30;
-    /// Cgroup RAM cap (with swap disabled) for each Firecracker VMM process in
-    /// `live-migration-oversized-ram`, so even on hosts with >=32 GiB physical RAM the combined
-    /// destination VMM (`4 GiB`) + daemon (`3 GiB`) budget (`7 GiB`) is strictly smaller than the
-    /// `12..=32 GiB` guest virtual RAM (review 880 #5127).
-    const OVERSIZED_VMM_CGROUP_MAX: u64 = 4 << 30;
-    /// Minimum virtual guest RAM (`12 GiB`), strictly exceeding `OVERSIZED_DAEMON_HOST_MEMORY +
-    /// OVERSIZED_VMM_CGROUP_MAX` (`7 GiB`) even on tiny hosts.
+    /// Generic KASAN populates one shadow byte per eight bytes of guest RAM during boot.
+    /// At 32 GiB the shadow alone consumes the entire 4 GiB no-swap VMM budget (board 18051).
+    /// Charge it to both VMMs while keeping the same budget for everything else.
+    fn oversized_vmm_max(guest_mib: u32, kasan: bool) -> u64 {
+        let shadow = if kasan { u64::from(guest_mib) * MIB / 8 } else { 0 };
+        (4 << 30) + shadow
+    }
+
+    /// Even at 12 GiB, the guest exceeds the combined VMM and daemon caps (8.5 GiB with KASAN).
     const MIN_OVERSIZED_MIB: u64 = 12 * 1024;
     /// Maximum virtual guest RAM (`32 GiB`): strictly exceeds physical host RAM on 8–28 GiB
     /// hosts/runners (`ubu2`, GitHub `ubuntu-24.04`, `ubu1`) while avoiding >4 GiB of Linux
@@ -787,7 +830,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
 
     fn oversized_ram_mib_for(physical_mib: u64, cgroup_enforced: bool) -> anyhow::Result<u32> {
         let rounded = ((physical_mib + 4096).div_ceil(1024)) * 1024;
-        // Only cap at 32 GiB when the OS cgroup limits (4 GiB VMM no-swap + 3 GiB daemon) are
+        // Only cap at 32 GiB when the OS cgroup limits (VMM and daemon) are
         // actively enforced; on platforms without cgroups (e.g. macOS), keep virtual RAM strictly
         // larger than host physical RAM so the oversized condition is always exercised
         // (review 884 #5197).
@@ -807,10 +850,16 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             let physical_mib = crate::common::host_memory()? / MIB;
             let cgroup_enforced = cfg!(target_os = "linux");
             let oversized_mib = oversized_ram_mib_for(physical_mib, cgroup_enforced)?;
+            let kasan = std::env::var("CLADEFS_GUEST_KERNEL_BUILD").as_deref() == Ok("kasan");
+            let vmm_max = oversized_vmm_max(oversized_mib, kasan);
             if cgroup_enforced {
+                ensure!(
+                    u64::from(oversized_mib) * MIB > vmm_max + OVERSIZED_DAEMON_HOST_MEMORY,
+                    "guest RAM must exceed the combined VMM and daemon memory limits"
+                );
                 eprintln!(
                     "live-migration-oversized-ram: host physical={physical_mib} MiB, guest virtual={oversized_mib} MiB, vmm_cgroup={} MiB, daemon_host={} MiB",
-                    OVERSIZED_VMM_CGROUP_MAX / MIB,
+                    vmm_max / MIB,
                     OVERSIZED_DAEMON_HOST_MEMORY / MIB,
                 );
             } else {
@@ -857,7 +906,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             let listen_src = listen(&uds_src, OVERSIZED_PORT)?;
             let mut vm_src = Vm::new(2, oversized_mib)?;
             vm_src.memory_backend_ephemeral(&socks[0]);
-            vm_src.cgroup_memory_max(OVERSIZED_VMM_CGROUP_MAX);
+            vm_src.cgroup_memory_max(vmm_max);
             vm_src.guest_kernel()?;
             vm_src.initrd_root();
             if host_is_amd() {
@@ -875,21 +924,25 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             hear(&mut BufReader::new(stream_src), "oversized-ready")?;
 
             // Live-promote memory cell, persist, sync, fork ephemerally on dst, load & resume.
-            ctrls[0].call(async |c| {
-                c.promote_ephemeral_cell(PromoteEphemeralCellRequest {
-                    tenant: mem_src.tenant,
-                    cell: mem_src.id,
-                    token: 0,
+            ctrls[0]
+                .call(async |c| {
+                    c.promote_ephemeral_cell(PromoteEphemeralCellRequest {
+                        tenant: mem_src.tenant,
+                        cell: mem_src.id,
+                        token: 0,
+                    })
+                    .await
                 })
-                .await
-            })?;
+                .context("src promote_ephemeral_cell(mem_src)")?;
             fc_src.request("PATCH", "/vm", &serde_json::json!({ "state": "Paused" }))?;
             let snap = dir.join("oversized.state");
             let v1 = fc_src.persist_memory_for_migration(&snap)?;
             ensure!(v1.version != 0 && !v1.ephemeral, "oversized persist invalid: {v1:?}");
-            ctrls[0].call(async |c| {
-                c.sync_cell(SyncCellRequest { tenant: mem_src.tenant, cell: mem_src.id }).await
-            })?;
+            ctrls[0]
+                .call(async |c| {
+                    c.sync_cell(SyncCellRequest { tenant: mem_src.tenant, cell: mem_src.id }).await
+                })
+                .context("src sync_cell(mem_src)")?;
 
             let uds_dst = uds("lmovr", "dst");
             let listen_dst = listen(&uds_dst, OVERSIZED_PORT)?;
@@ -901,7 +954,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                 &Vm::api_socket("lmovr-dst"),
                 None,
                 &[],
-                Some(OVERSIZED_VMM_CGROUP_MAX),
+                Some(vmm_max),
             )?;
             fc_dst.memory = Some(mem_dst);
             fc_dst.request(
@@ -917,18 +970,24 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             )?;
 
             fc_src.kill()?;
-            ctrls[0].call(async |c| {
-                c.delete_cell(DeleteCellRequest { tenant: mem_src.tenant, cell: mem_src.id }).await
-            })?;
+            ctrls[0]
+                .call(async |c| {
+                    c.delete_cell(DeleteCellRequest { tenant: mem_src.tenant, cell: mem_src.id })
+                        .await
+                })
+                .context("src delete_cell(mem_src) after its VM process was killed")?;
 
             let mut stream_dst =
                 fc_dst.accept_within(&listen_dst, Some(Duration::from_secs(120)))?;
             writeln!(stream_dst, "verify-oversized")?;
             hear(&mut BufReader::new(stream_dst), "done-oversized")?;
             fc_dst.kill()?;
-            ctrls[1].call(async |c| {
-                c.delete_cell(DeleteCellRequest { tenant: mem_dst.tenant, cell: mem_dst.id }).await
-            })?;
+            ctrls[1]
+                .call(async |c| {
+                    c.delete_cell(DeleteCellRequest { tenant: mem_dst.tenant, cell: mem_dst.id })
+                        .await
+                })
+                .context("dst delete_cell(mem_dst) after its VM process was killed")?;
 
             println!("OK live-migration-oversized-ram");
             Ok(())
@@ -945,11 +1004,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
         }
 
         fn start_vm(self: Box<Self>, test_setup: TestSetup) -> anyhow::Result<()> {
-            if let Err(err) = self.run(&test_setup) {
-                eprintln!("{err:#}");
-                std::process::exit(1);
-            }
-            std::process::exit(0);
+            self.run(&test_setup)
         }
 
         fn check(self: Box<Self>, stdout: Vec<u8>, _test_setup: TestSetup) -> TestOutcome {
@@ -968,9 +1023,41 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
         use super::*;
 
         #[test]
+        fn udp_echo_survives_an_interrupted_receive_between_hops() -> anyhow::Result<()> {
+            let mut interrupt = false;
+            let echo = UdpEchoServer::start_with(move |sock, buf| {
+                if std::mem::take(&mut interrupt) {
+                    return Err(ErrorKind::Interrupted.into());
+                }
+                let packet = sock.recv_from(buf)?;
+                interrupt = true;
+                Ok(packet)
+            })?;
+            for probe in ["ping-hop0", "ping-hop1", "ping-hop2"] {
+                let guest = UdpSocket::bind("127.0.0.1:0")?;
+                guest.set_read_timeout(Some(Duration::from_secs(2)))?;
+                guest.connect(("127.0.0.1", echo.port))?;
+                guest.send(probe.as_bytes())?;
+                let mut reply = [0; 64];
+                let n = guest.recv(&mut reply).with_context(|| format!("waiting for {probe}"))?;
+                assert_eq!(&reply[..n], format!("echo:{probe}").as_bytes());
+                assert!(echo.saw(probe));
+            }
+            Ok(())
+        }
+
+        #[test]
         fn oversized_ram_mib_exceeds_small_hosts_and_caps_huge_hosts() {
-            let combined_cgroup_mib =
-                (OVERSIZED_DAEMON_HOST_MEMORY + OVERSIZED_VMM_CGROUP_MAX) / MIB;
+            // Every size Linux can choose must leave the ordinary VMM budget after KASAN
+            // populates its shadow, yet still force migration beyond each side's physical budget.
+            for gib in 4..=32 {
+                let guest = oversized_ram_mib_for(gib * 1024, true).unwrap();
+                let bytes = u64::from(guest) * MIB;
+                assert_eq!(oversized_vmm_max(guest, false), 4 << 30);
+                let limit = oversized_vmm_max(guest, true);
+                assert_eq!(limit - bytes / 8, 4 << 30);
+                assert!(bytes > limit + OVERSIZED_DAEMON_HOST_MEMORY);
+            }
             // Linux (cgroup-enforced): tiny host -> floored at 12 GiB (> 7 GiB combined cgroup).
             assert_eq!(oversized_ram_mib_for(4 * 1024, true).unwrap(), 12 * 1024);
             // 8 GiB host (e.g. ubu2) -> 12 GiB.
@@ -981,9 +1068,11 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             assert_eq!(oversized_ram_mib_for(27 * 1024, true).unwrap(), 31 * 1024);
             assert_eq!(oversized_ram_mib_for(28 * 1024, true).unwrap(), 32 * 1024);
             // 253 GiB Linux host (vultr-ams-b0c0) -> capped at 32 GiB (> 7 GiB combined cgroup).
-            let huge = u64::from(oversized_ram_mib_for(253_224, true).unwrap());
+            let huge = oversized_ram_mib_for(253_224, true).unwrap();
             assert_eq!(huge, 32 * 1024);
-            assert!(huge > combined_cgroup_mib);
+            assert!(
+                u64::from(huge) * MIB > oversized_vmm_max(huge, false) + OVERSIZED_DAEMON_HOST_MEMORY
+            );
             // Non-Linux (e.g. 64 GiB macOS host, no OS cgroup cap) -> uncapped (68 GiB > 64 GiB).
             assert_eq!(oversized_ram_mib_for(64 * 1024, false).unwrap(), 68 * 1024);
         }

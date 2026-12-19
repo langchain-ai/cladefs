@@ -5,7 +5,7 @@
 """Bzlmod repository extension for building unkernel's Wasm64 DAX kernel with pinned toolchains (board 17009).
 
 Pins match `gpl/unkernel/kernel/build.sh` and `gpl/unkernel/build.zig.zon`:
-- `@unkernel_linux//:kernel.tar`: Linux 7.3.4 base commit (`7595a62d45ee1a2297eafa5f2ef5d0a45142d84d`)
+- `@unkernel_linux//:kernel.tar`: Linux 7.3.8 base commit (`5c986616994475d0e5f56f22dfddd2fadcd2c07b`)
 - `@unkernel_llvm_src//:llvm.tar`: sparse `llvmorg-22.1.8` sources for patched `wasm-ld`
 - `@unkernel_llvm_toolchain//:all`: prebuilt LLVM 22.1.8 Linux toolchain (`clang`, `clang++`, `ld.lld`, `llvm-*`)
 - `@unkernel_zig//:all`: prebuilt Zig 0.16.0 Linux toolchain for `libkwemu.a`
@@ -17,7 +17,7 @@ All repositories are fetched lazily only when a manual `//gpl:unkernel*` target 
 
 # Pinned to gpl/unkernel/kernel/build.sh.
 _LINUX_REPO = "https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git"
-_LINUX_BASE = "7595a62d45ee1a2297eafa5f2ef5d0a45142d84d"
+_LINUX_BASE = "5c986616994475d0e5f56f22dfddd2fadcd2c07b"
 
 _LLVM_REPO = "https://github.com/llvm/llvm-project.git"
 _LLVM_TAG = "llvmorg-22.1.8"
@@ -339,13 +339,14 @@ _unkernel_ninja_repo = repository_rule(
     doc = "Downloads and verifies the prebuilt Ninja 1.12.1 Linux binary for building patched wasm-ld.",
 )
 
-def _unkernel_deps_impl(_mctx):
+def _unkernel_deps_impl(mctx):
     _unkernel_linux_repo(name = "unkernel_linux")
     _unkernel_llvm_src_repo(name = "unkernel_llvm_src")
     _unkernel_llvm_toolchain_repo(name = "unkernel_llvm_toolchain")
     _unkernel_zig_repo(name = "unkernel_zig")
     _unkernel_cmake_repo(name = "unkernel_cmake")
     _unkernel_ninja_repo(name = "unkernel_ninja")
+    return mctx.extension_metadata(reproducible = True)
 
 unkernel_deps = module_extension(
     implementation = _unkernel_deps_impl,

@@ -29,6 +29,29 @@ use std::sync::Arc;
 /// The most blocks an extent of a disk image holds: see the module docs.
 pub(crate) const MAX_EXTENT_BLOCKS: u32 = 512;
 
+/// Open an initialized version without any writable cell or quota changes.
+pub(crate) fn open_version(
+    reader: Arc<cladefs_core::read_only::VersionReader>,
+    max_cached_nodes: Option<usize>,
+) -> anyhow::Result<(Arc<BlockDevice>, u64)> {
+    if reader.kind() != bucket_cell::cell::Kind::Disk || !reader.root()?.starts_with(b"CLADEBLK") {
+        return Err(Errno::EINVAL.into());
+    }
+    let device = cladefs_fs::VersionDevice::new(reader, true)?;
+    let blocks = BlockDevice::open_read_only(
+        extent_device::DeviceHolder::new(device),
+        block_device::Options { max_extent_blocks: MAX_EXTENT_BLOCKS },
+    )?;
+    if let Some(nodes) = max_cached_nodes {
+        blocks.set_max_cached_nodes(nodes);
+    }
+    let size = blocks.size()?;
+    if size == 0 {
+        return Err(Errno::EINVAL.into());
+    }
+    Ok((blocks, size))
+}
+
 /// How a disk image opens ([`open`]).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Opening {

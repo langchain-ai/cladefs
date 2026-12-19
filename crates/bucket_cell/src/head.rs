@@ -52,8 +52,7 @@ pub struct Held {
     /// cladefs: whether this claim of a record of 39 has yet to be opened by its writer
     /// (doc-33, Take): false once open, for a head of 38, a first claim (which opens at once),
     /// and a promotion's claim (whose first state is its cutover's). The writer's alone
-    /// ([`crate::Writer::holding`], of `full`): the browser client claims no record of 39
-    /// (board 16378).
+    /// ([`crate::Writer::holding`], of `full`, board 16378).
     #[cfg(feature = "full")]
     pub(crate) opens_later: bool,
     /// cladefs (review 1068 #5759): when [`take`] replaced an `Fsync::Ordered` head matching one
@@ -62,6 +61,11 @@ pub struct Held {
     /// so `Shared::opened` replays strictly that epoch's entries. `None` whenever a foreign take
     /// intervened, the head was `Fsync::Wal` / WAL-attached, or no recovery epochs were supplied.
     pub ordered_recovery_origin: Option<u64>,
+    /// The cell's `Fsync` level recorded on `<C>head` BEFORE [`take`] replaced it (boards 17308).
+    /// Lets `Shared::opened` distinguish an already-`Fsync::Wal` cell reopening with
+    /// `head.wal == None` (pre-CAS crash or post-`force_drop_wal` — must discard stale local WAL)
+    /// from an in-place `Ordered -> Fsync::Wal` upgrade.
+    pub prior_level: Option<layout::Fsync>,
 }
 
 /// cladefs: the keys of `cell`'s epochs, as its head object says (doc-33, Keys): format 38's flat
@@ -151,6 +155,7 @@ impl Read {
                 #[cfg(feature = "full")]
                 opens_later: false,
                 ordered_recovery_origin: None,
+                prior_level: None,
             }),
             _ => None,
         })
@@ -333,9 +338,9 @@ pub struct Taking {
     /// this `false` and are refused with [`Error::Stale`] until cutover atomically swaps `end > 0`
     /// and sets the real placement token.
     pub for_promotion: bool,
-    /// cladefs: true for a taker that writes no states (the browser client, without `full`): a
-    /// claim of a record of 39 is refused it, [`Error::Format`], on every attempt, its CAS retries
-    /// included, before anything is written (board 16378, review 706).
+    /// True for a taker that writes no states. Every attempt to claim a record of 39,
+    /// including each CAS retry, returns [`Error::Format`] before writing anything
+    /// (board 16378, review 706).
     pub without_states: bool,
     /// cladefs (format 40, board 16717): RFC 9562 UUIDv7 of this host's POSIX WAL volume, if any.
     /// When the cell's head names `wal = Some(W)`, only a taker presenting `wal == Some(W)` (or
@@ -570,6 +575,33 @@ pub fn check_takeable_for(
     }
 }
 
+/// Only a declaration for the UUID in this particular read authorizes clearing
+/// that attachment. Never carry this decision over a failed conditional write.
+pub async fn lost_attachment(
+    bucket: &impl Bucket,
+    head: &Head,
+    local: Option<[u8; 16]>,
+) -> Result<bool, Error> {
+    match head.wal {
+        Some(id) if Some(id) != local => bucket.wal_lost(id).await,
+        _ => Ok(false),
+    }
+}
+
+pub(crate) async fn race<T>(
+    cancel: &mut Option<futures::future::BoxFuture<'static, ()>>,
+    fut: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    let Some(signal) = cancel.as_mut() else {
+        return Some(fut.await);
+    };
+    let mut fut = std::pin::pin!(fut);
+    match futures::future::select(signal.as_mut(), fut.as_mut()).await {
+        futures::future::Either::Left(((), _)) => None,
+        futures::future::Either::Right((value, _)) => Some(value),
+    }
+}
+
 /// Takes `cell`'s head as [`Taking`] says, of the epoch after its last, starting from `read`,
 /// what a read of it before found ([`read`]): its write is conditional on what `read` found, so
 /// that another's taking since, which changed it, is read and gone on from. What it named, the
@@ -586,10 +618,34 @@ pub async fn take(
     found: Read,
     taking: &Taking,
 ) -> Result<Held, Error> {
+    take_cancellable(bucket, cell, found, taking, &mut None)
+        .await
+        .map(|held| held.expect("no cancellation signal"))
+}
+
+/// Stop during read-only preparation. Once a conditional write starts it must
+/// resolve, including a read-back when its reply was lost.
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+pub(crate) async fn take_cancellable(
+    bucket: &impl Bucket,
+    cell: CellId,
+    found: Read,
+    taking: &Taking,
+    cancel: &mut Option<futures::future::BoxFuture<'static, ()>>,
+) -> Result<Option<Held>, Error> {
     let (holder, token) = (taking.holder, taking.token);
     let mut found = found;
     loop {
         let Some(head) = found.head()? else { return Err(Error::NoCell) };
+        let lost = if !taking.force_drop_wal && taking.require_wal.is_none() {
+            let Some(answer) = race(cancel, lost_attachment(bucket, &head, taking.wal)).await
+            else {
+                return Ok(None);
+            };
+            answer?
+        } else {
+            false
+        };
         let kind = check_takeable_for(
             cell,
             &head,
@@ -597,7 +653,7 @@ pub async fn take(
             taking.kind,
             taking.for_promotion,
             taking.wal,
-            taking.force_drop_wal,
+            taking.force_drop_wal || lost,
         )?;
         // Recovery-only drainer takeovers must verify the expected WAL UUID on EVERY CAS attempt
         // (including retries after a conflict) so a stale drainer can never fence a replacement
@@ -612,7 +668,9 @@ pub async fn take(
             .checked_add(1)
             .filter(|&next_epoch| next_epoch < Head::FINAL)
             .ok_or_else(|| Error::Corrupt(format!("{cell}: head epoch exhausted")))?;
-        let next_wal = if taking.force_drop_wal {
+        let next_wal = if lost {
+            None
+        } else if taking.force_drop_wal {
             if let Some(dropped) = head.wal {
                 log::warn!(
                     "cladefs: force-dropping POSIX WAL {} from cell {cell} on takeover \
@@ -662,7 +720,8 @@ pub async fn take(
             Head { epoch, holder: take_holder, token, kind, wal: next_wal, level, ..head.clone() };
         // cladefs: a claim of a record of 39+ (doc-33), the bucket ratcheted to it or the cell's
         // head one already.
-        let storage = bucket.storage_for(cell).await?;
+        let Some(storage) = race(cancel, bucket.storage_for(cell)).await else { return Ok(None) };
+        let storage = storage?;
         if level == Some(layout::Fsync::Wal) && storage < layout::STORAGE_WAL {
             return Err(Error::FormatGated {
                 family: "storage",
@@ -728,14 +787,31 @@ pub async fn take(
         }
         match write(bucket, cell, &found, next).await {
             Ok(held) => {
+                if lost && let Some(id) = head.wal {
+                    log::warn!(
+                        "cladefs: cell {cell} recovered from bucket after declared loss of WAL volume {} (epoch {epoch}), unuploaded commits lost",
+                        layout::format_wal_uuid(id)
+                    );
+                }
                 #[cfg(feature = "full")]
-                let held =
-                    Held { opens_later, ordered_recovery_origin: matched_ordered_origin, ..held };
+                let held = Held {
+                    opens_later,
+                    ordered_recovery_origin: matched_ordered_origin,
+                    prior_level: head.level,
+                    ..held
+                };
                 #[cfg(not(feature = "full"))]
-                let held = Held { ordered_recovery_origin: matched_ordered_origin, ..held };
-                return Ok(held);
+                let held = Held {
+                    ordered_recovery_origin: matched_ordered_origin,
+                    prior_level: head.level,
+                    ..held
+                };
+                return Ok(Some(held));
             }
-            Err(Unwritten::Changed) => found = read(bucket, cell).await?,
+            Err(Unwritten::Changed) => {
+                let Some(next) = race(cancel, read(bucket, cell)).await else { return Ok(None) };
+                found = next?;
+            }
             Err(Unwritten::Refused(refused)) => return Err(refused.into()),
             Err(Unwritten::FormatGated(err)) => return Err(err),
         }
@@ -858,6 +934,7 @@ async fn write(
         #[cfg(feature = "full")]
         opens_later: false,
         ordered_recovery_origin: None,
+        prior_level: None,
     })
 }
 
@@ -896,21 +973,7 @@ pub(crate) async fn birth(
     head: Head,
 ) -> Result<Held, Unwritten> {
     let storage = bucket.storage_for(cell).await.map_err(Unwritten::FormatGated)?;
-    let mut head = as_made(Head { swaps: 0, ..head }, storage);
-    let bytes = match as_record(&head, None, storage) {
-        true => {
-            let (format, bytes) =
-                born_record_for_storage(&head, storage).map_err(Unwritten::FormatGated)?;
-            head.format = format;
-            bytes
-        }
-        false => {
-            let (format, bytes) =
-                head.encode_for_storage(storage).map_err(Unwritten::FormatGated)?;
-            head.format = format;
-            bytes
-        }
-    };
+    let (head, bytes) = born(head, storage).map_err(Unwritten::FormatGated)?;
     match bucket::create(bucket, &layout::head(cell), bytes).await? {
         Created::Created(version) => Ok(Held {
             head,
@@ -918,9 +981,22 @@ pub(crate) async fn birth(
             #[cfg(feature = "full")]
             opens_later: false,
             ordered_recovery_origin: None,
+            prior_level: None,
         }),
         Created::Exists(_) => Err(Unwritten::Changed),
     }
+}
+
+/// cladefs: `head` as its making at `storage` creates it ([`birth`]), and the bytes it creates: a
+/// record of 39+ ([`born_record_for_storage`]), or a head of 38 or older whole, its swaps none yet.
+fn born(head: Head, storage: u32) -> Result<(Head, Vec<u8>), Error> {
+    let mut head = as_made(Head { swaps: 0, ..head }, storage);
+    let (format, bytes) = match as_record(&head, None, storage) {
+        true => born_record_for_storage(&head, storage)?,
+        false => head.encode_for_storage(storage)?,
+    };
+    head.format = format;
+    Ok((head, bytes))
 }
 
 /// cladefs: `head` as a making at `storage` creates it, and its maker's writer keys its objects
@@ -942,6 +1018,26 @@ pub fn as_made(head: Head, storage: u32) -> Head {
 pub fn born_record_for_storage(head: &Head, storage: u32) -> Result<(u32, Vec<u8>), Error> {
     Record::of(&Head { swaps: 0, paths: layout::Paths::NEW, ..head.clone() })
         .encode_for_storage(storage)
+}
+
+/// cladefs: `head`, a cell's head as its making plans it, encoded as its making creates it at
+/// `storage` ([`born_record_for_storage`]): what the making record of a cell made on its host keeps
+/// of it, for the next boot there to resume its making (board 18522). Read by [`planned_decode`].
+pub fn planned_encode(head: &Head, storage: u32) -> Result<Vec<u8>, Error> {
+    born(head.clone(), storage).map(|(_, bytes)| bytes)
+}
+
+/// cladefs: the planned head of `cell` that `bytes` encode, as [`planned_encode`] encoded it: as
+/// a read of the record alone joins it ([`read_record`]), with no state, its progress none.
+/// Refused as the bucket's object would be: a host's own record, but read back from its disk.
+pub fn planned_decode(cell: CellId, bytes: &[u8]) -> Result<Head, Error> {
+    match crate::states::format_of(bytes).is_some_and(|format| format >= 39) {
+        false => Head::decode(cell, bytes),
+        true => match Head::joined(cell, Record::decode(cell, bytes)?, None)? {
+            Joined::Head(head) => Ok(head),
+            Joined::Behind => Err(Error::Corrupt(format!("{cell}: a record behind none"))),
+        },
+    }
 }
 
 /// Changes `cell`'s head as `step` says of what is there, starting from `start`, until it writes
@@ -1050,6 +1146,48 @@ mod tests {
             ..Head::default()
         };
         assert_eq!(ordered_matching_origin(wal_a, cell, &[1, 2], &h_wal_normal), None);
+    }
+
+    #[tokio::test]
+    async fn cancellation_during_loss_lookup_preserves_the_attachment_and_epoch() {
+        use crate::faults::{Fault, Faults, Faulty};
+        use std::time::Duration;
+
+        let faults = Faults::new(Duration::ZERO, None);
+        let store = Faulty::new(Arc::new(object_store::memory::InMemory::new()), faults.clone());
+        let root = Arc::new(ObjectBucket::new(Arc::new(store), ""));
+        let bucket = crate::object_bucket::RoutedBucket::unrouted(root.clone());
+        let id = layout::new_wal_uuid_v7();
+        crate::wal_loss::declare(&*root, id, "lost").await.unwrap();
+        let cell = layout::test_cell(101);
+        lifecycle::create(&bucket, cell, 1).await.unwrap();
+        let mut taking = Taking {
+            holder: 10,
+            token: 1,
+            wal: Some(id),
+            level: Some(layout::Fsync::Wal),
+            ..Taking::default()
+        };
+        let held = take(&bucket, cell, read(&bucket, cell).await.unwrap(), &taking).await.unwrap();
+        let mut next = held.head.clone();
+        next.wal = Some(id);
+        let attached = swap(&bucket, cell, &held, next).await.unwrap();
+        taking.wal = Some(layout::new_wal_uuid_v7());
+        taking.token = 2;
+        faults.set(Fault { latency: Duration::from_secs(60), ..Default::default() });
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut cancel: Option<futures::future::BoxFuture<'static, ()>> =
+            Some(Box::pin(async move { rx.await.unwrap() }));
+        let mut attempt =
+            Box::pin(take_cancellable(&bucket, cell, attached.read(), &taking, &mut cancel));
+        assert!(futures::poll!(&mut attempt).is_pending());
+        tx.send(()).unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), attempt).await.unwrap().unwrap().is_none()
+        );
+        faults.set(Fault::default());
+        let after = get(&bucket, cell).await.unwrap().unwrap();
+        assert_eq!((after.epoch, after.wal), (attached.head.epoch, Some(id)));
     }
 
     #[tokio::test]

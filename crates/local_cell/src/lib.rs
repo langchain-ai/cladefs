@@ -3,8 +3,8 @@
 // found in the LICENSE file.
 
 //! cladefs's own: an extent store on local disk, as backlog doc-4's host keeps extents
-//! (TASK-26.10), behind the device Fxfs writes its filesystem to: cladefs's images, and the
-//! extent-store device of a VM's host.
+//! (TASK-26.10), backing cladefs's cells (`BlockDevice` disks, SQLite databases, and VM memory
+//! images) and the extent-store device of a VM's host.
 //!
 //! Extents are written once: from their first write until the next commit, which seals them. They
 //! are freed whole. A cell holds a filesystem, which mints its extents' IDs under its cell's ID; it
@@ -45,10 +45,9 @@
 //!   start, the cell's commit its first segment goes on from (TASK-165.9: the `wal` module has
 //!   the write-ahead log).
 //!
-//! A cell is opened by one process at a time ([`Dir::take`]), and once in it. Cells in
-//! directories of the host's are made, opened and deleted with [`create_host`], [`open_host`] and
-//! [`delete_host`], which removes the directory whole, once what else keeps the cell, as a
-//! bucket does, deleted it.
+//! A cell is opened by one process at a time ([`Dir::take`]), and once in it. On a host,
+//! [`create_host_on`] makes the cell directory and [`LocalCell::recover`] takes it for opening.
+//! [`delete_host_on`] removes the directory once the cell is deleted from the bucket.
 //!
 //! **Commits.** A commit is a barrier: it seals the extents written before it, copying each whose
 //! pieces are not one run in the open segment, cladefs: or in a segment filled since the last
@@ -162,8 +161,6 @@ mod cached;
 mod dir;
 mod durability;
 mod extents;
-#[cfg(not(madsim))]
-pub use durability::durability_lags;
 pub use durability::{LAG_BUCKETS, Lags, durability_lags_on};
 pub use extents::{OWN_ENTRY_BYTES, Own, Sparse, own_held};
 mod framed;
@@ -177,17 +174,20 @@ mod cell;
 mod deferral;
 mod host;
 mod kept;
-#[cfg(not(madsim))]
-pub use deferral::defer_durability;
+pub mod wal_volume;
 pub use deferral::{Deferring, defer_durability_on};
 mod making;
+// cladefs: an unborn cell's making record, which its next boot resumes its making from (board
+// 18522).
+pub mod making_record;
 pub use making::Making;
 mod layout;
+#[cfg(any(test, feature = "testing"))]
+pub use layout::LocalPunchTail;
 mod mem;
 mod metered;
 pub use metered::{Metered, MeteredFile};
 pub mod footprint;
-pub mod hot_budget;
 mod on_disk;
 pub mod pages;
 pub mod pool;
@@ -223,8 +223,6 @@ pub use cell::{
     Parent, PartlyRelocated, Recovering, Relocated, Relocating, SpentExtent, TooLong, TooSmall,
     Unaligned, Unmade, Usage, Write, WriteBehind, WriteCommitPhase, WriteCommitResult,
 };
-#[cfg(not(madsim))]
-pub use dir::closed;
 pub use dir::{
     Dir, DirFile, DiskDir, DiskFile, File, HostDir, HostFile, MAX_DESCRIPTION_BYTES,
     MAX_LOCAL_CHECKPOINT_BYTES, MAX_LOG_BYTES, MAX_RAW_SEGMENT_BYTES, MAX_START_BYTES, closed_on,
@@ -232,36 +230,32 @@ pub use dir::{
 };
 /// cladefs: where a cell is: its tenant's cell, and its ID there (TASK-364).
 pub use extent_frame::segment::CellId;
-#[cfg(not(madsim))]
-pub use framed::unpacked;
 pub use framed::{
     Aligned, Located, MAX_FRAMED_BYTES, Packed, Unpacked, read_object, read_whole, unpacks,
 };
 pub use framing::{
-    buffers_bytes as framing_buffers_bytes, evict_buffers_to as evict_framing_buffers_to,
+    buffers_bytes as framing_buffers_bytes, buffers_in_use_bytes as framing_buffers_in_use_bytes,
+    evict_buffers_to as evict_framing_buffers_to,
 };
+#[cfg(not(madsim))]
+pub use host::create_host_with;
 pub use host::{
     CommitDeleteOutcome, DELETE_BUCKET_INTENT, DeleteBucketIntent, DeletedKind, EmptyDirRemoval,
     ExpectedTombstone, GivenUpUnborn, Host, LiveCellMeta, LockedLiveDir, PinnedDir,
-    RemovedAfterSyncError, TombstonedDir, UnmadeOwnership, commit_delete_host, create_cell_dir,
-    create_cell_dir_inode, create_host_at_version_on, create_host_ephemeral_on, create_host_on,
+    RemovedAfterSyncError, SEGMENT_FRAMING_DURATION_BOUNDS_SECS, TombstonedDir, UnmadeOwnership,
+    UploadHostStats, commit_delete_host, create_cell_dir, create_cell_dir_inode,
+    create_host_at_version_on, create_host_ephemeral_on, create_host_on,
     create_host_owned_head_with_on, create_host_owned_with_on, create_host_with_on, delete_host_on,
     delete_live_host_on, deleting_host, discard_created_unmade_dir_on, host_bucket, host_cell,
     host_deleted_bucket_cell, host_deleted_ephemeral_cell, host_dir_inode, host_ephemeral,
     host_kind, host_local_checkpoint_on, host_token, host_version, left_unmade_on,
     left_unmade_with_ownership_on, local_removed_despite_error, made_host_on,
-    mark_promote_prepared_on, mark_promoting_on, mark_unmade_owned_head_on, mark_unmade_owned_on,
-    place, place_host_local_on, place_host_on, place_open_cell,
-    preserve_created_unmade_with_store_on, promote_host_dir_on, read_delete_bucket_intent,
-    read_promote_prepared_token_on, remove_cell_dir_on, remove_dir_all_on,
-    remove_empty_cell_dir_on, remove_local_checkpoint_host, remove_unmade_local_only_force_on,
-    remove_unmade_local_only_on, remove_verified_unmade_dir_on, unmade_host_on,
-    unmade_marked_host_on, unmade_ownership_host, write_delete_bucket_intent,
-};
-#[cfg(not(madsim))]
-pub use host::{
-    create_host, create_host_at_version, create_host_ephemeral, create_host_with, delete_host,
-    host_local_checkpoint, left_unmade, made_host, place_host, remove_cell_dir, unmade_host,
+    mark_promote_prepared_on, mark_promoting_on, mark_unmade_owned_head_on, place,
+    place_host_local_on, place_host_on, place_open_cell, preserve_created_unmade_with_store_on,
+    promote_host_dir_on, read_delete_bucket_intent, read_promote_prepared_token_on,
+    remove_cell_dir_on, remove_dir_all_on, remove_empty_cell_dir_on, remove_local_checkpoint_host,
+    remove_unmade_local_only_force_on, remove_unmade_local_only_on, remove_verified_unmade_dir_on,
+    unmade_host_on, unmade_marked_host_on, unmade_ownership_host, write_delete_bucket_intent,
 };
 pub use layout::{
     DESCRIPTION, DESCRIPTION_HEADER, Description, FORMAT, Format, LOCAL_CHECKPOINT, Place,

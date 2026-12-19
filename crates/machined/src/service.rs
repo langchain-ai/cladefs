@@ -77,6 +77,18 @@ impl Machined for Service {
     ) -> Result<Response<proto::DeleteMachineResponse>, Status> {
         let proto::DeleteMachineRequest { name, force } = request.into_inner();
         let (machines, entry) = (self.machines.clone(), self.machines.get(&name)?);
+        #[cfg(target_os = "linux")]
+        if force {
+            use futures::FutureExt as _;
+            // Scope this to the entry, never its reusable name. The first poll
+            // spawns the task, so cancellation cannot suspend teardown.
+            let deletion = entry.forced_delete.get_or_init(|| {
+                let target = entry.clone();
+                detached(async move { machines.delete(&target, true).await }).boxed().shared()
+            });
+            deletion.clone().await?;
+            return Ok(Response::new(proto::DeleteMachineResponse {}));
+        }
         detached(async move { machines.delete(&entry, force).await }).await?;
         Ok(Response::new(proto::DeleteMachineResponse {}))
     }

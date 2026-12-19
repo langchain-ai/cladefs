@@ -641,4 +641,230 @@ mod tests {
             assert!(pure_aead.verify_tag(&iv, &pieces, &native_gmac).is_ok());
         }
     }
+
+    mod proptests {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn edge_u64() -> impl Strategy<Value = u64> {
+            prop_oneof![
+                1 => Just(0u64),
+                1 => Just(1u64),
+                1 => Just(u64::MAX - 1),
+                1 => Just(u64::MAX),
+                4 => any::<u64>(),
+            ]
+        }
+
+        fn edge_payload() -> impl Strategy<Value = Vec<u8>> {
+            prop_oneof![
+                1 => Just(Vec::new()),
+                1 => proptest::collection::vec(any::<u8>(), 1..=1),
+                1 => proptest::collection::vec(any::<u8>(), 15..=17),
+                1 => proptest::collection::vec(any::<u8>(), 31..=33),
+                1 => proptest::collection::vec(any::<u8>(), 63..=65),
+                3 => proptest::collection::vec(any::<u8>(), 0..=512),
+                1 => (any::<u8>(), any::<u8>()).prop_map(|(a, b)| {
+                    (0..4096usize).map(|i| a.wrapping_add((i as u8).wrapping_mul(b | 1))).collect()
+                }),
+            ]
+        }
+
+        proptest! {
+            /// AES-256-GCM roundtrip, tamper rejection (ciphertext, tag, AAD, nonce, key), and
+            /// byte-for-byte differential equivalence against `pure_crypto::PureAead`.
+            #[test]
+            fn aead_roundtrip_tamper_and_pure_equivalence(
+                key_bytes in any::<[u8; KEY_LEN]>(),
+                nonce in edge_u64(),
+                aad in proptest::collection::vec(any::<u8>(), 0..=128),
+                plain in edge_payload(),
+                flip_idx in any::<proptest::sample::Index>(),
+                flip_bit in 0u8..8,
+                nonce_bit in 0u32..64,
+                key_byte in 0usize..KEY_LEN,
+            ) {
+                let native = Aead::new(&Secret::from_bytes(&key_bytes));
+                let pure = pure_crypto::PureAead::new(&key_bytes);
+                let iv = nonce_bytes(nonce);
+
+                let mut ct_native = plain.clone();
+                let mut ct_pure = plain.clone();
+                let tag_native = native.seal(nonce, &aad, &mut ct_native);
+                let tag_pure = pure.seal(&iv, &aad, &mut ct_pure);
+
+                prop_assert_eq!(&ct_native, &ct_pure);
+                prop_assert_eq!(tag_native, tag_pure);
+
+                let mut opened_native = ct_native.clone();
+                let mut opened_pure = ct_pure.clone();
+                prop_assert_eq!(native.open(nonce, &aad, &mut opened_native, &tag_native), Ok(()));
+                prop_assert_eq!(pure.open(&iv, &aad, &mut opened_pure, &tag_pure), Ok(()));
+                prop_assert_eq!(&opened_native, &plain);
+                prop_assert_eq!(&opened_pure, &plain);
+
+                // Tag bit flip rejected on both backends.
+                let mut bad_tag = tag_native;
+                bad_tag[flip_idx.index(TAG_LEN)] ^= 1u8 << flip_bit;
+                prop_assert!(native.open(nonce, &aad, &mut ct_native.clone(), &bad_tag).is_err());
+                prop_assert!(pure.open(&iv, &aad, &mut ct_pure.clone(), &bad_tag).is_err());
+
+                // Ciphertext bit flip (when non-empty) rejected on both backends.
+                if !ct_native.is_empty() {
+                    let mut bad_ct = ct_native.clone();
+                    let pos = flip_idx.index(bad_ct.len());
+                    bad_ct[pos] ^= 1u8 << flip_bit;
+                    prop_assert!(native.open(nonce, &aad, &mut bad_ct.clone(), &tag_native).is_err());
+                    prop_assert!(pure.open(&iv, &aad, &mut bad_ct, &tag_pure).is_err());
+                }
+
+                // Wrong AAD rejected on both backends.
+                let mut bad_aad = aad.clone();
+                if bad_aad.is_empty() {
+                    bad_aad.push(1u8 << flip_bit);
+                } else {
+                    let pos = flip_idx.index(bad_aad.len());
+                    bad_aad[pos] ^= 1u8 << flip_bit;
+                }
+                prop_assert!(native.open(nonce, &bad_aad, &mut ct_native.clone(), &tag_native).is_err());
+                prop_assert!(pure.open(&iv, &bad_aad, &mut ct_pure.clone(), &tag_pure).is_err());
+
+                // Wrong nonce rejected on both backends.
+                let wrong_nonce = nonce ^ (1u64 << nonce_bit);
+                let wrong_iv = nonce_bytes(wrong_nonce);
+                prop_assert!(native.open(wrong_nonce, &aad, &mut ct_native.clone(), &tag_native).is_err());
+                prop_assert!(pure.open(&wrong_iv, &aad, &mut ct_pure.clone(), &tag_pure).is_err());
+
+                // Wrong key rejected on both backends.
+                let mut wrong_key = key_bytes;
+                wrong_key[key_byte] ^= 1u8 << flip_bit;
+                let wrong_native = Aead::new(&Secret::from_bytes(&wrong_key));
+                let wrong_pure = pure_crypto::PureAead::new(&wrong_key);
+                prop_assert!(wrong_native.open(nonce, &aad, &mut ct_native.clone(), &tag_native).is_err());
+                prop_assert!(wrong_pure.open(&iv, &aad, &mut ct_pure.clone(), &tag_pure).is_err());
+            }
+
+            /// Streaming GMAC is invariant to arbitrary piece boundaries (including empty pieces
+            /// and 16-byte block boundaries), equals `seal(nonce, concat, &mut [])`, matches
+            /// `PureAead::tag`, and rejects bit flips in tag, nonce, key, or payload.
+            #[test]
+            fn gmac_split_invariance_tamper_and_pure_equivalence(
+                key_bytes in any::<[u8; KEY_LEN]>(),
+                nonce in edge_u64(),
+                pieces in proptest::collection::vec(proptest::collection::vec(any::<u8>(), 0..=48), 0..=8),
+                flip_idx in any::<proptest::sample::Index>(),
+                flip_bit in 0u8..8,
+            ) {
+                let native = Aead::new(&Secret::from_bytes(&key_bytes));
+                let pure = pure_crypto::PureAead::new(&key_bytes);
+                let iv = nonce_bytes(nonce);
+
+                let refs: Vec<&[u8]> = pieces.iter().map(Vec::as_slice).collect();
+                let concat: Vec<u8> = pieces.iter().flatten().copied().collect();
+
+                let tag_stream = native.tag(nonce, &refs);
+                let tag_seal = native.seal(nonce, &concat, &mut []);
+                let tag_pure = pure.tag(&iv, &refs);
+                prop_assert_eq!(tag_stream, tag_seal);
+                prop_assert_eq!(tag_stream, tag_pure);
+                prop_assert_eq!(native.verify_tag(nonce, &refs, &tag_stream), Ok(()));
+                prop_assert_eq!(pure.verify_tag(&iv, &refs, &tag_pure), Ok(()));
+
+                let mut bad_tag = tag_stream;
+                bad_tag[flip_idx.index(TAG_LEN)] ^= 1u8 << flip_bit;
+                prop_assert!(native.verify_tag(nonce, &refs, &bad_tag).is_err());
+                prop_assert!(pure.verify_tag(&iv, &refs, &bad_tag).is_err());
+
+                let mut bad_concat = concat.clone();
+                if bad_concat.is_empty() {
+                    bad_concat.push(1u8 << flip_bit);
+                } else {
+                    let pos = flip_idx.index(bad_concat.len());
+                    bad_concat[pos] ^= 1u8 << flip_bit;
+                }
+                prop_assert!(native.verify_tag(nonce, &[&bad_concat], &tag_stream).is_err());
+                prop_assert!(pure.verify_tag(&iv, &[&bad_concat], &tag_pure).is_err());
+            }
+
+            /// AES-256-KW wrapping, HKDF-SHA256 derivation, and HMAC-SHA256 / truncated tags
+            /// roundtrip, reject tampering and wrong keys/salts, and match `pure_crypto` byte for
+            /// byte.
+            #[test]
+            fn secret_wrap_derive_mac_roundtrip_tamper_and_pure_equivalence(
+                kek_bytes in any::<[u8; KEY_LEN]>(),
+                dek_bytes in any::<[u8; KEY_LEN]>(),
+                salt_bytes in any::<[u8; SALT_LEN]>(),
+                pieces in proptest::collection::vec(proptest::collection::vec(any::<u8>(), 0..=40), 0..=6),
+                flip_idx in any::<proptest::sample::Index>(),
+                flip_bit in 0u8..8,
+                truncate_to in 0usize..WRAPPED_LEN,
+            ) {
+                let kek = Secret::from_bytes(&kek_bytes);
+                let dek = Secret::from_bytes(&dek_bytes);
+                let salt = Salt(salt_bytes);
+                let refs: Vec<&[u8]> = pieces.iter().map(Vec::as_slice).collect();
+                let concat: Vec<u8> = pieces.iter().flatten().copied().collect();
+
+                // AES-256-KW
+                let wrapped = kek.wrap(&dek);
+                let wrapped_pure = pure_crypto::aes_kw_wrap(&kek_bytes, &dek_bytes);
+                prop_assert_eq!(wrapped.0.as_slice(), wrapped_pure.as_slice());
+                let unwrapped = kek.unwrap(&wrapped).unwrap();
+                prop_assert_eq!(unwrapped.expose(), &dek_bytes);
+                prop_assert_eq!(pure_crypto::aes_kw_unwrap(&kek_bytes, &wrapped.0), Ok(dek_bytes));
+
+                // Single-bit flip in wrapped key rejected on both backends.
+                let mut flipped = wrapped.clone();
+                flipped.0[flip_idx.index(WRAPPED_LEN)] ^= 1u8 << flip_bit;
+                prop_assert!(kek.unwrap(&flipped).is_err());
+                prop_assert!(pure_crypto::aes_kw_unwrap(&kek_bytes, &flipped.0).is_err());
+
+                // Wrong KEK rejected on both backends.
+                let mut wrong_kek_bytes = kek_bytes;
+                wrong_kek_bytes[flip_idx.index(KEY_LEN)] ^= 1u8 << flip_bit;
+                let wrong_kek = Secret::from_bytes(&wrong_kek_bytes);
+                prop_assert!(wrong_kek.unwrap(&wrapped).is_err());
+                prop_assert!(pure_crypto::aes_kw_unwrap(&wrong_kek_bytes, &wrapped.0).is_err());
+
+                // Truncated and extended wrapped keys rejected on both backends.
+                let short = Wrapped(wrapped.0[..truncate_to].to_vec());
+                prop_assert!(kek.unwrap(&short).is_err());
+                prop_assert!(pure_crypto::aes_kw_unwrap(&kek_bytes, &short.0).is_err());
+                let mut long = wrapped.0.clone();
+                long.push(0);
+                prop_assert!(kek.unwrap(&Wrapped(long.clone())).is_err());
+                prop_assert!(pure_crypto::aes_kw_unwrap(&kek_bytes, &long).is_err());
+
+                // HKDF-SHA256
+                let derived = kek.derive(&salt, &refs);
+                let derived_pure = pure_crypto::hkdf_sha256(&salt_bytes, &kek_bytes, &refs);
+                prop_assert_eq!(derived.expose(), &derived_pure);
+                let mut other_salt = salt_bytes;
+                other_salt[flip_idx.index(SALT_LEN)] ^= 1u8 << flip_bit;
+                let derived_other_salt = kek.derive(&Salt(other_salt), &refs);
+                let derived_wrong_kek = wrong_kek.derive(&salt, &refs);
+                prop_assert_ne!(derived.expose(), derived_other_salt.expose());
+                prop_assert_ne!(derived.expose(), derived_wrong_kek.expose());
+
+                // HMAC-SHA256 & truncated tag
+                let mac = kek.mac_of(&refs);
+                let mac_pure = pure_crypto::hmac_sha256(&kek_bytes, &refs);
+                prop_assert_eq!(mac, mac_pure);
+                prop_assert_eq!(mac, kek.mac(&concat));
+                prop_assert_eq!(kek.verify_of(&refs, &mac), Ok(()));
+                let mut bad_mac = mac;
+                bad_mac[flip_idx.index(MAC_LEN)] ^= 1u8 << flip_bit;
+                prop_assert!(kek.verify_of(&refs, &bad_mac).is_err());
+                prop_assert!(wrong_kek.verify_of(&refs, &mac).is_err());
+
+                let tag = kek.tag(&refs);
+                prop_assert_eq!(&tag[..], &mac[..TAG_LEN]);
+                prop_assert_eq!(kek.verify_tag(&refs, &tag), Ok(()));
+                let mut bad_tag = tag;
+                bad_tag[flip_idx.index(TAG_LEN)] ^= 1u8 << flip_bit;
+                prop_assert!(kek.verify_tag(&refs, &bad_tag).is_err());
+                prop_assert!(wrong_kek.verify_tag(&refs, &tag).is_err());
+            }
+        }
+    }
 }

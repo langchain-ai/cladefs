@@ -408,6 +408,114 @@ impl<F: File> State<F> {
         leaving
     }
 
+    /// Acknowledges a coalesced/repacked group of local segments `segments` whose surviving live
+    /// extents were packed into new bucket segment objects (`overrides` maps each surviving
+    /// in-segment extent to its repacked bucket `Location`; `own` holds surviving own-extent
+    /// locations; `elided_own` holds own extents both sealed and freed inside the coalesced group;
+    /// `sizes` records `(repacked_key, data_len)` for density accounting; board 17309).
+    pub fn acknowledge_repacked(
+        &mut self,
+        segments: &[SegmentId],
+        overrides: &HashMap<ExtentId, Location>,
+        own: &[(ExtentId, Location)],
+        elided_own: &[ExtentId],
+        sizes: &[(String, u64)],
+    ) -> Vec<(String, Option<String>)> {
+        let seg_set: std::collections::BTreeSet<SegmentId> = segments.iter().copied().collect();
+        for &segment in segments {
+            // Never adopt un-repacked local segment files into same-FS part-cache: the uploader
+            // already seeded the cache with the repacked bucket objects.
+            let sealed = self.segments.acknowledge(segment, None);
+            for extent in sealed {
+                let entry = self.extents.get(&extent).and_then(Entry::own);
+                let entry = entry.expect("an extent sealed in a segment is held");
+                let Data::Pieces(pieces) = &entry.data else {
+                    unreachable!("{extent:?}, sealed, is not")
+                };
+                let [piece] = pieces[..] else {
+                    unreachable!("{extent:?}, sealed, is not in one run")
+                };
+                let placed = Data::Bucket(
+                    overrides
+                        .get(&extent)
+                        .expect("surviving extent in coalesced group has a repacked location")
+                        .clone(),
+                );
+                let held = self.extents.place(&extent, placed);
+                self.segments.displace(extent, &held);
+                self.segments.let_go(&piece);
+            }
+        }
+        let mut leaving = Vec::new();
+        for &extent in elided_own {
+            self.own_files.forget(extent);
+            leaving.push((extent_path(extent), None));
+        }
+        for (extent, location) in own {
+            let entry = self.extents.get(extent).and_then(Entry::own);
+            if entry.is_some_and(|entry| entry.data == Data::Own) {
+                self.extents.place(extent, Data::Bucket(location.clone()));
+                self.own_files.forget(*extent);
+                leaving.push((extent_path(*extent), None));
+            } else if self.kept.get(extent).is_none_or(|kept| kept.entry.data != Data::Own) {
+                leaving.push((extent_path(*extent), None));
+            }
+        }
+        let own_map: HashMap<ExtentId, &Location> =
+            own.iter().map(|(extent, location)| (*extent, location)).collect();
+        let elided_own_set: std::collections::BTreeSet<ExtentId> =
+            elided_own.iter().copied().collect();
+        let mut kept_replaced = Vec::new();
+        for (extent, held) in self.kept.entries_mut() {
+            let placed = match &held.entry.data {
+                Data::Pieces(pieces) => match pieces[..] {
+                    [piece] if seg_set.contains(&piece.segment) => {
+                        overrides.get(extent).cloned().map(Data::Bucket).or_else(|| {
+                            // Elided inside the coalesced group (freed <= group's last commit);
+                            // release its local segment pin cleanly.
+                            Some(Data::Bucket(Location {
+                                key: Arc::from(""),
+                                offset: 0,
+                                len: held.entry.len,
+                            }))
+                        })
+                    }
+                    _ => None,
+                },
+                Data::Own => own_map
+                    .get(extent)
+                    .map(|location| Data::Bucket((*location).clone()))
+                    .or_else(|| {
+                        elided_own_set.contains(extent).then(|| {
+                            Data::Bucket(Location {
+                                key: Arc::from(""),
+                                offset: 0,
+                                len: held.entry.len,
+                            })
+                        })
+                    }),
+                Data::Bucket(_) => None,
+            };
+            if let Some(placed) = placed {
+                kept_replaced.push((*extent, std::mem::replace(&mut held.entry.data, placed)));
+            }
+        }
+        for (extent, data) in kept_replaced {
+            match data {
+                Data::Pieces(pieces) => self.segments.let_go(&pieces[0]),
+                Data::Own => {
+                    self.own_files.forget(extent);
+                    leaving.push((extent_path(extent), None));
+                }
+                Data::Bucket(_) => unreachable!("kept, placed in the bucket again"),
+            }
+        }
+        for (key, len) in sizes {
+            self.extents.sized(key, *len);
+        }
+        leaving
+    }
+
     /// cladefs: `sealed`, extents sealed in segment `segment`, one run each, those kept in it that
     /// `named` names, and `own`, stored on their own, are read in the bucket from now on, in the
     /// object at `key`, or where `own` says ([`State::acknowledge`]). Returns the files that leave,

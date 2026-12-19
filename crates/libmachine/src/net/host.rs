@@ -24,7 +24,6 @@ use std::thread::JoinHandle;
 
 use crate::sys::{EFD_NONBLOCK, EventFd, Polled, Poller};
 use smoltcp::time::Instant;
-use socket2::{Domain, Socket, Type};
 
 use super::Shared;
 use super::decide::{ConnectionRequest, Decider};
@@ -174,16 +173,7 @@ impl HostNet for RealStreams {
     type Stream = TcpStream;
 
     fn connect(&mut self, id: u64, to: SocketAddrV4) -> io::Result<TcpStream> {
-        let socket = Socket::new(Domain::IPV4, Type::STREAM, None)?;
-        socket.set_nonblocking(true)?;
-        // The guest's own stack decides how to batch its writes.
-        socket.set_tcp_nodelay(true)?;
-        match socket.connect(&to.into()) {
-            Ok(()) => {}
-            Err(e) if e.raw_os_error() == Some(libc::EINPROGRESS) => {}
-            Err(e) => return Err(e),
-        }
-        let stream = TcpStream::from(socket);
+        let stream = machine_net::connect(to)?;
         self.watch(id, &stream)?;
         Ok(stream)
     }

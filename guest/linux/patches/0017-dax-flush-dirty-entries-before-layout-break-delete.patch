@@ -1,0 +1,55 @@
+# SPDX-License-Identifier: GPL-2.0
+# Copyright 2026 The cladefs Authors.
+dax: flush dirty DAX entries before dax_delete_mapping_range on layout break
+
+dax_break_layout() (called by XFS and ext4 on fallocate, ftruncate, hole punch,
+zero/collapse/insert range, and remap) and dax_break_layout_final() (called on
+inode eviction) unmap VMAs and call dax_delete_mapping_range(), which deletes
+every XArray entry and its PAGECACHE_TAG_DIRTY mark from mapping->i_pages
+without invoking dax_flush().
+
+On DAX devices whose dax_operations->flush hook tracks dirty pages (such as
+virtio_extent F_DISK via 0016-dax-ops-flush-hook.patch), dropping
+PAGECACHE_TAG_DIRTY without flushing causes prior MAP_SHARED writes to be
+omitted from subsequent fsync()/sync()/umount() writeback and silently lost
+across stop/start, crash, or host page reclaim (board 17386).
+
+Flush any dirty DAX entries in [start, end] via filemap_write_and_wait_range()
+before deleting them in dax_break_layout() and (for still-linked inodes) in
+dax_break_layout_final(). When mapping_tagged(..., PAGECACHE_TAG_DIRTY) is
+false, no writeback runs.
+
+diff --git a/fs/dax.c b/fs/dax.c
+--- a/fs/dax.c
++++ b/fs/dax.c
+@@ -962,8 +962,13 @@ int dax_break_layout(struct inode *inode, loff_t start, loff_t end,
+ 		error = wait_page_idle(page, cb, inode);
+ 	} while (error == 0);
+ 
+-	if (!page)
+-		dax_delete_mapping_range(inode->i_mapping, start, end);
++	if (!page) {
++		if (mapping_tagged(inode->i_mapping, PAGECACHE_TAG_DIRTY))
++			error = filemap_write_and_wait_range(inode->i_mapping,
++							     start, end);
++		if (!error)
++			dax_delete_mapping_range(inode->i_mapping, start, end);
++	}
+ 
+ 	return error;
+ }
+@@ -985,8 +990,13 @@ void dax_break_layout_final(struct inode *inode)
+ 		wait_page_idle_uninterruptible(page, inode);
+ 	} while (true);
+ 
+-	if (!page)
++	if (!page) {
++		if (inode->i_nlink &&
++		    mapping_tagged(inode->i_mapping, PAGECACHE_TAG_DIRTY))
++			filemap_write_and_wait_range(inode->i_mapping, 0,
++						     LLONG_MAX);
+ 		dax_delete_mapping_range(inode->i_mapping, 0, LLONG_MAX);
++	}
+ }
+ EXPORT_SYMBOL_GPL(dax_break_layout_final);
+ 

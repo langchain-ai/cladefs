@@ -15,8 +15,9 @@
 //! The test's own threads, which play the VM processes and their guests, are exempt: the fault windows
 //! fail the daemon's calls alone.
 
+use super::f_disk::Disk;
 use super::stream::{Failure, RESPONSE, TOKEN, ask, bytes, guest_at_within, io};
-use super::{BLOCK, host, pattern, read, write};
+use super::{BLOCK, Poll, eventually, host, pattern, read, write};
 use crate::client::CellClient;
 use bucket_cell::fault_proxy::{FaultProxy, Mode};
 use cladefs_core::extent_requests::protocol as doc4;
@@ -80,6 +81,10 @@ impl Rig {
         let injector = Injector::install(rules.iter().copied(), seed);
         injector.exempt();
         host();
+        Self::start(injector)
+    }
+
+    fn start(injector: Arc<Injector>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("cladefsd.sock");
         let listener = UnixListener::bind(&socket).unwrap();
@@ -137,13 +142,6 @@ impl Rig {
         ask(&mut stream, &committed, RESPONSE)?;
         self.told.insert(extent, data);
         Ok(())
-    }
-
-    /// A stream of its guest's, connected anew as its driver connects once its stream is lost,
-    /// its token sent, and served: its `INFO` answered.
-    #[allow(dead_code)]
-    fn guest(&self) -> Result<UnixStream, Failure> {
-        guest_at(&self.port)
     }
 
     /// A stream of the other VM process's guest, connected anew and served.
@@ -239,16 +237,12 @@ fn until(
     injector: &Injector,
     done: impl Fn() -> bool,
 ) {
-    let deadline = Instant::now() + HEALED_WITHIN;
-    while !done() {
-        assert!(
-            Instant::now() < deadline,
-            "{what}: not within {HEALED_WITHIN:?} (failed {:?}, asked {:?})",
-            window.failed(),
-            injector.asked()
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    assert!(
+        eventually(HEALED_WITHIN, Poll::Sleep(10), done),
+        "{what}: not within {HEALED_WITHIN:?} (failed {:?}, asked {:?})",
+        window.failed(),
+        injector.asked()
+    );
 }
 
 /// Runs `work` on a thread of the test's, exempt, as a VM process's or a guest's: what it
@@ -411,6 +405,344 @@ fn a_disk_failing_for_a_while_fails_eio_and_works_again() {
     disk_fails_for_a_while(Rule::failing_disk(), &[Errno::EIO]);
 }
 
+impl Rig {
+    fn disk(&self) -> (tempfile::TempDir, Disk) {
+        Self::disk_in(super::isolated_test_dir())
+    }
+
+    /// A disk whose directory's allotment is registered before its cell opens, so that the
+    /// cell's `HostDir` charges it (board 17452). Bind all three: the allotment outlives the cell.
+    fn allotted_disk(&self) -> (tempfile::TempDir, Arc<local_cell::footprint::Allotment>, Disk) {
+        let dir = super::isolated_test_dir();
+        let allotment = local_cell::footprint::allotment(dir.path()).unwrap();
+        let (dir, disk) = Self::disk_in(dir);
+        (dir, allotment, disk)
+    }
+
+    fn disk_in(dir: tempfile::TempDir) -> (tempfile::TempDir, Disk) {
+        let mut disk = Disk::new(dir.path(), 64 << 20);
+        disk.write(0, 1);
+        disk.uploaded().unwrap();
+        (dir, disk)
+    }
+
+    /// Board 17396. Keep the VM and its attachment alive across the fault. Distinct
+    /// slots ensure a later successful write cannot repair an earlier lost one.
+    fn disk_window(rule: Rule, error: Option<Errno>) {
+        let rig = Self::new(&[&rule], fault_injection::seed());
+        let (_dir, mut disk) = rig.disk();
+        // Five slots exceed the 32 MiB queue. The worker has to stage a prefix
+        // before it can take the last chunk, even when it coalesces aggressively.
+        for slot in 1..7 {
+            disk.write(slot, slot as u64 + 1);
+        }
+        disk.ordered(1).unwrap();
+        let window = rig.injector.fault(rule.threads(the_daemons()).under(&disk.path));
+        let injector = rig.injector.clone();
+        let committing = std::thread::spawn(move || {
+            injector.exempt();
+            let ordered = disk.ordered_slots(2..7);
+            let barrier = disk.uploaded();
+            (disk, ordered, barrier)
+        });
+        until("F_DISK write", &window, &rig.injector, || window.failed().total() > 0);
+        std::thread::sleep(Duration::from_millis(200));
+        let answered = committing.is_finished();
+        let failed = window.end();
+        let (mut disk, ordered, barrier) =
+            super::within(ANSWERED_WITHIN, move || committing.join().unwrap())
+                .expect("F_DISK did not resume");
+        eprintln!("F_DISK {failed:?}, ordered {ordered:?}, barrier {barrier:?}");
+        // An implementation may hold the request until space returns. If it
+        // answered during the window it must have reported the original errno.
+        if answered {
+            assert_eq!(barrier, Err(Failure::Errno(error.expect("barrier passed a stalled disk"))));
+        }
+        for result in [&ordered, &barrier] {
+            if let Err(failure) = result {
+                assert_eq!(Some(failure), error.map(Failure::Errno).as_ref());
+            }
+        }
+        exempt_within(&rig.injector, HEALED_WITHIN, move || {
+            disk.write(7, 8);
+            disk.ordered(7)?;
+            disk.check(0, 1);
+            disk.check(1, 2);
+            // Detach only after proving recovery on the original attachment.
+            let mut disk = disk.cold();
+            disk.check(0, 1);
+            disk.check(1, 2);
+            if ordered.is_ok() || barrier.is_ok() {
+                for slot in 2..7 {
+                    disk.check(slot, slot as u64 + 1);
+                }
+            }
+            disk.check(7, 8);
+            disk.uploaded()?;
+            disk.finish();
+            Ok(())
+        })
+        .unwrap();
+    }
+}
+
+#[test]
+fn f_disk_recovers_after_enospc() {
+    Rig::disk_window(Rule::no_space(), Some(Errno::ENOSPC));
+}
+
+#[test]
+fn f_disk_recovers_after_eio() {
+    Rig::disk_window(Rule::failing_disk(), Some(Errno::EIO));
+}
+
+#[test]
+fn f_disk_waits_for_a_stalled_disk() {
+    Rig::disk_window(Rule::stalled_disk(), None);
+}
+
+/// Board 17396: an F_DISK's bucket out of reach for a while, each of [`BUCKET_WINDOWS`]' ways,
+/// as its guest commits a slot `Ordered` and then waits for it to be uploaded: the `Ordered` commit
+/// is acknowledged at once, as it waits for no upload; the upload never is while the bucket fails,
+/// though it may fail; once it is reached again, the upload is answered within
+/// [`UPLOADED_WITHIN`], and one asked for then succeeds. Every slot acknowledged reads back, on the
+/// same attachment and cold, from its committed image, once the disk is attached anew.
+#[test]
+fn f_disk_uploads_again_once_its_bucket_is_reached_again() {
+    let bucket = Bucket::host();
+    // No system call fails here: the rig wants an injector, and the bucket is what fails.
+    let injector = Injector::install([&Rule::no_space()], fault_injection::seed());
+    injector.exempt();
+    let rig = Rig::start(injector);
+    let (_dir, mut disk) = rig.disk();
+    for (round, (mode, lasts)) in BUCKET_WINDOWS.into_iter().enumerate() {
+        let slot = round + 1;
+        eprintln!("round {round}: the F_DISK's bucket {mode:?} for {lasts:?}");
+        bucket.proxy.set_mode(mode);
+        disk.write(slot, slot as u64 + 1);
+        disk.ordered(slot).unwrap();
+        let uploading = std::thread::spawn(move || {
+            let uploaded = disk.uploaded();
+            (disk, uploaded)
+        });
+        std::thread::sleep(lasts);
+        let answered_meanwhile = uploading.is_finished();
+        bucket.proxy.set_mode(Mode::Serve);
+        let uploaded;
+        (disk, uploaded) = super::within(UPLOADED_WITHIN, move || uploading.join().unwrap())
+            .unwrap_or_else(|_| panic!("an F_DISK upload unanswered after the bucket {mode:?}"));
+        // It may fail while the bucket fails, saying so; never succeed.
+        if answered_meanwhile {
+            assert!(uploaded.is_err(), "an F_DISK upload acknowledged while the bucket {mode:?}");
+        }
+        if let Err(failure) = uploaded {
+            // Failed, it said so: the next upload asked for takes the slot.
+            eprintln!("round {round}: the upload asked for meanwhile failed {failure:?}");
+        }
+        disk = super::within(UPLOADED_WITHIN, move || {
+            let uploaded = disk.uploaded();
+            (disk, uploaded)
+        })
+        .map(|(disk, uploaded)| {
+            assert_eq!(uploaded, Ok(()), "an F_DISK upload once the bucket mended, after {mode:?}");
+            disk
+        })
+        .unwrap_or_else(|_| panic!("an F_DISK upload hung once the bucket mended, after {mode:?}"));
+        for saved in 0..=slot {
+            disk.check(saved, saved as u64 + 1);
+        }
+    }
+    let disk = disk.cold();
+    for slot in 0..=BUCKET_WINDOWS.len() {
+        disk.check(slot, slot as u64 + 1);
+    }
+    let proxy = Arc::new(bucket.proxy);
+    let _keep_proxy = proxy.clone();
+    let disk = super::within(UPLOADED_WITHIN, move || {
+        disk.into_version(|| {
+            proxy.set_mode(Mode::Reset);
+            let recovery = proxy.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(3));
+                recovery.set_mode(Mode::Serve);
+            })
+        })
+    })
+    .expect("version disk open hung after the bucket recovered");
+    for slot in 0..=BUCKET_WINDOWS.len() {
+        disk.check(slot, slot as u64 + 1);
+    }
+    disk.finish();
+}
+
+/// Waits until `cell`'s uploader reports `pred(status)` or panics after `within`.
+fn wait_upload_status(
+    cell: u64,
+    within: Duration,
+    pred: impl Fn(&local_cell::upload::UploadStatus) -> bool,
+) -> local_cell::upload::UploadStatus {
+    let deadline = Instant::now() + within;
+    loop {
+        if let Some((_, status)) = crate::cells::upload_statuses(crate::Daemon::process())
+            .into_iter()
+            .find(|(id, _)| id.id == cell)
+            && pred(&status)
+        {
+            return status;
+        }
+        assert!(Instant::now() < deadline, "cell {cell}: upload status predicate timed out");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Board 17452 / 17396 / 17329: when the host disk is under pressure while the bucket is failing
+/// and un-uploaded local segments exist, an F_DISK `Ordered` commit must stall at the lag bound
+/// until uploads free local disk space rather than acknowledging immediately or smashing into
+/// `ENOSPC` and silently rolling back.
+#[test]
+fn f_disk_ordered_waits_under_disk_pressure_while_bucket_fails() {
+    let bucket = Bucket::host();
+    let injector = Injector::install([&Rule::no_space()], fault_injection::seed());
+    injector.exempt();
+    let rig = Rig::start(injector);
+    let (_dir, allotment, mut disk) = rig.allotted_disk();
+    let host_disk = allotment.disk().clone();
+    let cell = disk.cell();
+
+    bucket.proxy.set_mode(Mode::BlackHole);
+    // Commit 4 slots (32 MiB) so un-uploaded local segments take enough space that freeing them
+    // via upload creates headroom for the next 8 MiB slot commit under a tight pressure share.
+    for slot in 1..5 {
+        disk.write(slot, slot as u64 + 1);
+    }
+    disk.ordered_slots(1..5).unwrap();
+    wait_upload_status(cell, ANSWERED_WITHIN, |s| s.pending_bytes > 0);
+
+    let tight_share = allotment.charged().saturating_add(4 << 20);
+    allotment.set_share(Some(tight_share));
+    host_disk.govern(host_disk.allowance(), host_disk.headroom(), true);
+
+    disk.write(5, 6);
+    let committing = std::thread::spawn(move || {
+        let res = disk.ordered(5);
+        (disk, res)
+    });
+    // Must stall while bucket is black-holed and local disk is under pressure.
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        !committing.is_finished(),
+        "F_DISK Ordered commit did not stall under host disk pressure while bucket failed"
+    );
+    let stalled = wait_upload_status(cell, Duration::from_secs(5), |s| s.stalls > 0);
+    assert!(stalled.stalls > 0, "expected upload lag stall counter to increment");
+
+    // Once the bucket recovers, uploads free slots 1..5 and slot 5 commits cleanly without ENOSPC.
+    bucket.proxy.set_mode(Mode::Serve);
+    let (mut disk, ordered) = super::within(UPLOADED_WITHIN, move || committing.join().unwrap())
+        .expect("F_DISK Ordered commit hung after bucket recovered");
+    allotment.set_share(None);
+    host_disk.govern(u64::MAX, 0, false);
+    assert_eq!(ordered, Ok(()), "F_DISK Ordered commit should succeed once uploads free space");
+
+    disk.uploaded().unwrap();
+    for slot in 0..=5 {
+        disk.check(slot, slot as u64 + 1);
+    }
+    let disk = disk.cold();
+    for slot in 0..=5 {
+        disk.check(slot, slot as u64 + 1);
+    }
+    disk.finish();
+}
+
+/// Board 17452: with a finite `max_lag_bytes` bound and a failing bucket, an F_DISK `Ordered`
+/// commit past the lag bound must stall until the bucket recovers rather than acknowledging in
+/// milliseconds through the per-VM async commit queue.
+#[test]
+fn f_disk_ordered_waits_at_max_lag_bytes() {
+    let bucket = Bucket::host();
+    crate::Daemon::process().max_lag_bytes.set(4 << 20).unwrap();
+    let injector = Injector::install([&Rule::no_space()], fault_injection::seed());
+    injector.exempt();
+    let rig = Rig::start(injector);
+    let (_dir, mut disk) = rig.disk();
+    let cell = disk.cell();
+
+    bucket.proxy.set_mode(Mode::BlackHole);
+    disk.write(1, 2);
+    disk.ordered(1).unwrap();
+    wait_upload_status(cell, ANSWERED_WITHIN, |s| s.pending_bytes >= (4 << 20));
+
+    disk.write(2, 3);
+    let committing = std::thread::spawn(move || {
+        let res = disk.ordered(2);
+        (disk, res)
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        !committing.is_finished(),
+        "F_DISK Ordered commit bypassed max_lag_bytes while bucket was black-holed"
+    );
+    let stalled = wait_upload_status(cell, Duration::from_secs(5), |s| s.stalls > 0);
+    assert!(stalled.stalls > 0, "expected upload lag stall counter to increment");
+
+    bucket.proxy.set_mode(Mode::Serve);
+    let (mut disk, ordered) = super::within(UPLOADED_WITHIN, move || committing.join().unwrap())
+        .expect("F_DISK Ordered commit hung after bucket recovered");
+    assert_eq!(ordered, Ok(()), "F_DISK Ordered commit should succeed once bucket recovers");
+
+    disk.uploaded().unwrap();
+    for slot in 0..=2 {
+        disk.check(slot, slot as u64 + 1);
+    }
+    let disk = disk.cold();
+    for slot in 0..=2 {
+        disk.check(slot, slot as u64 + 1);
+    }
+    disk.finish();
+}
+
+/// Board 17396: when local disk allotment genuinely has no room (even with zero pending upload),
+/// an F_DISK `Ordered` commit must fail synchronously with `ENOSPC` rather than acknowledging and
+/// silently rolling back, and must keep the disk healthy once space returns.
+#[test]
+fn f_disk_enospc_fails_synchronously_without_silent_rollback() {
+    let rule = Rule::no_space();
+    let rig = Rig::new(&[&rule], fault_injection::seed());
+    let (_dir, allotment, mut disk) = rig.allotted_disk();
+    disk.write(1, 2);
+    disk.ordered(1).unwrap();
+    disk.uploaded().unwrap();
+
+    let charged = allotment.charged();
+    assert!(charged > 0, "expected disk cell to charge its allotment");
+    // Cap strictly below a single 8 MiB slot so background trimming of already-uploaded segments
+    // cannot open enough room for slot 2.
+    allotment.set_limit(Some(1 << 20));
+
+    disk.write(2, 3);
+    let ordered = disk.ordered(2);
+    allotment.set_limit(None);
+    assert_eq!(
+        ordered,
+        Err(Failure::Errno(Errno::ENOSPC)),
+        "tight-allotment F_DISK Ordered commit must fail synchronously with ENOSPC"
+    );
+
+    // The same attachment stays alive and commits cleanly once space returns; prior commits stay
+    // intact both live and cold.
+    disk.ordered(2).expect("F_DISK attachment must recover after synchronous ENOSPC");
+    disk.uploaded().unwrap();
+    for slot in 0..=2 {
+        disk.check(slot, slot as u64 + 1);
+    }
+    let disk = disk.cold();
+    for slot in 0..=2 {
+        disk.check(slot, slot as u64 + 1);
+    }
+    disk.finish();
+}
+
 /// Board 15000, board 15015: a cell's disk full for a moment, as its commit appends its records:
 /// the commit fails `ENOSPC`, and once the disk has room, the cell commits again.
 #[test]
@@ -456,7 +788,7 @@ fn vm_processes_are_told_enospc_while_the_disk_is_full() {
 /// serves the guest once the fault window ends, and still stops cleanly when the connection ends.
 #[test]
 fn streams_are_accepted_again_once_accept4_succeeds() {
-    let mut accepts = Rule::descriptors()
+    let accepts = Rule::descriptors()
         .threads(the_daemons())
         .only(|(call, _)| [libc::SYS_accept, libc::SYS_accept4].contains(&call.nr));
     let mut rig = Rig::new(&[&accepts], fault_injection::seed());
@@ -485,7 +817,7 @@ fn streams_are_accepted_again_once_accept4_succeeds() {
 /// as the daemon tries an accept again (TASK-79.35).
 #[test]
 fn vm_processes_are_served_once_descriptors_free() {
-    let mut accepts = Rule::descriptors()
+    let accepts = Rule::descriptors()
         .threads(the_daemons())
         .only(|(call, _)| [libc::SYS_accept, libc::SYS_accept4].contains(&call.nr));
     let mut rig = Rig::new(&[&accepts], fault_injection::seed());
@@ -580,15 +912,25 @@ impl Bucket {
 /// `object_store`'s (15 s), with room.
 const UPLOADED_WITHIN: Duration = Duration::from_secs(60);
 
+/// Each way a link or a server fails a bucket, and for how long: connects black-holed and
+/// connections carrying nothing past the client's connect timeout, connections reset, requests
+/// answered 503, 500 or 429, or read and never answered past the client's stall timeout.
+const BUCKET_WINDOWS: [(Mode, Duration); 6] = [
+    (Mode::BlackHole, Duration::from_secs(20)),
+    (Mode::Reset, Duration::from_secs(3)),
+    (Mode::Failing(bucket_cell::faults::Failing::Unavailable), Duration::from_secs(5)),
+    (Mode::INTERNAL, Duration::from_secs(5)),
+    (Mode::TOO_MANY, Duration::from_secs(5)),
+    (Mode::Stall, Duration::from_secs(35)),
+];
+
 /// `extent`'s bytes, as a test writes them.
 fn written(extent: ExtentId) -> Vec<u8> {
     pattern(extent.sequence as u8, 2 * BLOCK)
 }
 
-/// Board 15000, board 14869: a cell's bucket out of reach for a while, each way a link or a server
-/// fails it (connects black-holed and connections carrying nothing past the client's connect
-/// timeout, connections reset, requests answered 503, 500 or 429, or read and never answered past
-/// the client's stall timeout), a commit made meanwhile: once the bucket is reached again, the
+/// Board 15000, board 14869: a cell's bucket out of reach for a while, each of [`BUCKET_WINDOWS`]'
+/// ways, a commit made meanwhile: once the bucket is reached again, the
 /// commit made meanwhile is answered within [`UPLOADED_WITHIN`], a commit made then is
 /// acknowledged within it too, and a VM process opens a cell anew; every commit acknowledged reads
 /// back.
@@ -607,15 +949,7 @@ fn cells_upload_again_once_their_bucket_is_reached_again() {
     write(&cell, extent, 0, &written(extent)).unwrap();
     cell.commit(None).unwrap();
     told.insert(extent, written(extent));
-    let windows = [
-        (Mode::BlackHole, Duration::from_secs(20)),
-        (Mode::Reset, Duration::from_secs(3)),
-        (Mode::Failing(bucket_cell::faults::Failing::Unavailable), Duration::from_secs(5)),
-        (Mode::INTERNAL, Duration::from_secs(5)),
-        (Mode::TOO_MANY, Duration::from_secs(5)),
-        (Mode::Stall, Duration::from_secs(35)),
-    ];
-    for (round, (mode, lasts)) in windows.into_iter().enumerate() {
+    for (round, (mode, lasts)) in BUCKET_WINDOWS.into_iter().enumerate() {
         eprintln!("round {round}: the bucket {mode:?} for {lasts:?}");
         let extent = next();
         write(&cell, extent, 0, &written(extent)).unwrap();
@@ -732,6 +1066,20 @@ fn a_bucket_by_name_is_reached_while_the_daemons_blocking_threads_are_held() {
     bucket_reached_while_the_daemons_blocking_threads_are_held(Bucket::host_by_name);
 }
 
+/// Wait for the daemon's control socket without blocking the runtime.
+async fn connect_control(
+    control_sock: &std::path::Path,
+) -> crate::control::proto::cladefsd_client::CladefsdClient<tonic::transport::Channel> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(c) = crate::control::connect(control_sock).await {
+            return c;
+        }
+        assert!(Instant::now() < deadline, "control socket never ready");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// Board 14867: when object storage stalls and `TakeCell` (`CreateCell(cell != 0, capacity = 0)`)
 /// clients time out and disconnect, the detached server-side control calls cancel at their
 /// pre-mutation waits (`caller::until_gone`) instead of piling up in `calls_work` and wedging
@@ -756,16 +1104,7 @@ fn abandoned_take_cell_on_stalled_bucket_cancels_and_drains() {
     });
 
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-    let mut client = runtime.block_on(async {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            if let Ok(c) = crate::control::connect(&control_sock).await {
-                return c;
-            }
-            assert!(Instant::now() < deadline, "control socket never ready");
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    });
+    let mut client = runtime.block_on(connect_control(&control_sock));
 
     // Create a cell, drop it locally, then stall the S3 proxy so TakeCell waits on object storage.
     let created = runtime
@@ -797,12 +1136,9 @@ fn abandoned_take_cell_on_stalled_bucket_cancels_and_drains() {
             ..Default::default()
         };
         let call = runtime.spawn(async move { rpc_client.create_cell(req).await });
-        let dispatched = Instant::now() + Duration::from_secs(5);
-        while (daemon.calls_work.count() != 1 || bucket.proxy.counts().requests <= before_requests)
-            && Instant::now() < dispatched
-        {
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        eventually(Duration::from_secs(5), Poll::Sleep(10), || {
+            daemon.calls_work.count() == 1 && bucket.proxy.counts().requests > before_requests
+        });
         assert_eq!(
             daemon.calls_work.count(),
             1,
@@ -815,10 +1151,7 @@ fn abandoned_take_cell_on_stalled_bucket_cancels_and_drains() {
         call.abort();
         // Aborted JoinHandle returns `Err(JoinError::is_cancelled)`; ignore the expected abort.
         let _ = runtime.block_on(call);
-        let cleared = Instant::now() + Duration::from_secs(5);
-        while daemon.calls_work.count() > 0 && Instant::now() < cleared {
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        eventually(Duration::from_secs(5), Poll::Sleep(20), || daemon.calls_work.count() == 0);
         assert_eq!(
             daemon.calls_work.count(),
             0,
@@ -859,16 +1192,7 @@ fn abandoned_closed_sync_cell_while_path_held_still_runs_and_drains() {
     });
 
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-    let mut client = runtime.block_on(async {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            if let Ok(c) = crate::control::connect(&control_sock).await {
-                return c;
-            }
-            assert!(Instant::now() < deadline, "control socket never ready");
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    });
+    let mut client = runtime.block_on(connect_control(&control_sock));
 
     let created = runtime
         .block_on(client.create_cell(CreateCellRequest {
@@ -908,12 +1232,9 @@ fn abandoned_closed_sync_cell_while_path_held_still_runs_and_drains() {
     let call = runtime.spawn(async move {
         rpc_client.sync_cell(SyncCellRequest { tenant: created.tenant, cell: created.cell }).await
     });
-    let active = Instant::now() + Duration::from_secs(5);
-    while (daemon.calls_work.count() != 1 || daemon.cleanup_work.count() != 1)
-        && Instant::now() < active
-    {
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    eventually(Duration::from_secs(5), Poll::Sleep(10), || {
+        daemon.calls_work.count() == 1 && daemon.cleanup_work.count() == 1
+    });
     assert_eq!(daemon.calls_work.count(), 1, "SyncCell RPC must be active");
     assert_eq!(daemon.cleanup_work.count(), 1, "SyncCell must register cleanup_work before hold");
 
@@ -921,10 +1242,7 @@ fn abandoned_closed_sync_cell_while_path_held_still_runs_and_drains() {
     call.abort();
     // Aborted JoinHandle returns `Err(JoinError::is_cancelled)`; ignore the expected abort.
     let _ = runtime.block_on(call);
-    let rpc_freed = Instant::now() + Duration::from_secs(5);
-    while daemon.calls_work.count() > 0 && Instant::now() < rpc_freed {
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    eventually(Duration::from_secs(5), Poll::Sleep(10), || daemon.calls_work.count() == 0);
     assert_eq!(daemon.calls_work.count(), 0, "abandoned SyncCell must free calls_work immediately");
     assert_eq!(
         daemon.cleanup_work.count(),
@@ -944,10 +1262,7 @@ fn abandoned_closed_sync_cell_while_path_held_still_runs_and_drains() {
         window.failed().total() > 0
     });
     drop(window.end());
-    let finished = Instant::now() + HEALED_WITHIN;
-    while daemon.cleanup_work.count() > 0 && Instant::now() < finished {
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    eventually(HEALED_WITHIN, Poll::Sleep(10), || daemon.cleanup_work.count() == 0);
     assert_eq!(daemon.cleanup_work.count(), 0, "detached SyncCell must complete once hold drops");
     let epoch_after = daemon
         .block_on(bucket_cell::head::get(&*objects, cell_id))
@@ -996,36 +1311,6 @@ impl Rig {
                 Err(status) if status.code() == tonic::Code::NotFound => Ok(()),
                 other => Err(Failure::Other(format!("missing peer part: {other:?}"))),
             },
-            Surface::Cas => {
-                use crate::cas::proto::*;
-                let cas = crate::testing_control::Cas::connect(&services.control)?;
-                let data = pattern(round as u8, BLOCK);
-                let digest =
-                    Digest { sha256: crate::cas::sha256(&data).to_vec(), size: data.len() as u64 };
-                let blob =
-                    PutBlobRequest { digest: Some(digest.clone()), data: data.clone(), offset: 0 };
-                let failed = |err: tonic::Status| Failure::Other(err.to_string());
-                let put = cas
-                    .call(async |c| {
-                        c.batch_put_blobs(BatchPutBlobsRequest { blobs: vec![blob] }).await
-                    })
-                    .map_err(failed)?;
-                let [status] = put.statuses.as_slice() else {
-                    panic!("one put must have one status")
-                };
-                if status.code != 0 {
-                    return Err(Failure::Other(format!("put: {status:?}")));
-                }
-                let get = BatchGetBlobsRequest { digests: vec![digest], ..Default::default() };
-                let reply = cas.call(async |c| c.batch_get_blobs(get).await).map_err(failed)?;
-                let [blob] = reply.blobs.as_slice() else { panic!("one get must have one result") };
-                let status = blob.status.as_ref().expect("missing blob status");
-                if status.code != 0 {
-                    return Err(Failure::Other(format!("get: {status:?}")));
-                }
-                assert_eq!(blob.data, data);
-                Ok(())
-            }
         }
     }
 }
@@ -1088,11 +1373,11 @@ fn managed_surfaces_recover_after_fault_windows() {
             std::thread::sleep(Duration::from_millis(150));
             window.end();
         } else {
-            let deadline = Instant::now() + HEALED_WITHIN;
-            while bucket.proxy.counts().requests == before {
-                assert!(Instant::now() < deadline, "no bucket request during outage");
-                std::thread::sleep(Duration::from_millis(10));
-            }
+            assert!(
+                eventually(HEALED_WITHIN, Poll::Sleep(10), || bucket.proxy.counts().requests
+                    != before),
+                "no bucket request during outage"
+            );
             bucket.proxy.set_mode(Mode::Serve);
         }
         let results = super::within(ANSWERED_WITHIN, move || {
@@ -1110,10 +1395,10 @@ fn managed_surfaces_recover_after_fault_windows() {
                     assert_eq!(expected, Some(Errno::EMFILE));
                     assert!(message.contains("accepting: Too many open files"), "{message}");
                 }
-                // Peer and CAS responses carry gRPC statuses instead of a host errno.
+                // Peer responses carry gRPC statuses instead of a host errno.
                 Err(Failure::Other(message)) => {
                     assert!(
-                        expected.is_some() && matches!(surface, Surface::Peer | Surface::Cas),
+                        expected.is_some() && matches!(surface, Surface::Peer),
                         "window {index}, {surface:?}: {message}"
                     );
                 }

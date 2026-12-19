@@ -1,0 +1,79 @@
+{
+  "schema_version": 2,
+  "id": "2026-12-17-bazel-disk-baseline",
+  "recorded_at": "2026-12-17T14:53:00Z",
+  "kind": "benchmark",
+  "title": "Bazel latency target disk replay, baseline",
+  "tags": [
+    "bazel",
+    "disk-cache",
+    "baseline"
+  ],
+  "source": {
+    "commit": "6c9cb14defb31c01a69243987bb224b59f47f716",
+    "branch": "t3/bazel-disk-cache-efficacy",
+    "dirty": false,
+    "board_task": 18926,
+    "baseline_id": null
+  },
+  "environment": {
+    "host": "vultr-ord-b92f",
+    "arch": "x86_64",
+    "os": "linux",
+    "kernel": "6.18.62+",
+    "cpu_model": "AMD EPYC",
+    "cpus": 32,
+    "filesystem": "cladefs",
+    "isolated_bench": false,
+    "build_config": "Bazel 9.3.3 fastbuild --jobs=6"
+  },
+  "command": "mkdir -p /work/probe; d=/work/probe/baseline; build() { bazel --output_base=\"$1\" build --jobs=6 --disk_cache=\"$2\" --execution_log_json_file=\"$3.json\" --profile=\"$3.gz\" //crates/cladefs:latency_budget_test; }; build /work/probe/base /work/probe/disk /work/probe/actions; cp -al /work/probe/disk \"$d\"; python3 .github/actions/bazel/prune-disk-cache.py \"$d\"; build \"$d-base\" \"$d\" \"$d\"",
+  "notes": "Hotbed capture-latency-p7hf and replay-two-5vna. Both pruners used copies of the same cold cache before either replay. Baseline ran first. Single shared-host observation. Execution seconds sum uncached executionWallTime across parallel actions. Both binaries hashed to 19a79bb5f4871f391271aae2aaa305ad718a35a10cfa03f0732229ab11c79caa.",
+  "cases": [
+    {
+      "suite": "bazel-disk",
+      "name": "latency-budget-build",
+      "parameters": {
+        "target_mib": 768
+      },
+      "metrics": [
+        {
+          "name": "archive_payload",
+          "value": 804532097,
+          "unit": "B",
+          "direction": "informational"
+        },
+        {
+          "name": "disk_hits",
+          "value": 1336,
+          "unit": "count",
+          "direction": "informational"
+        },
+        {
+          "name": "sandbox_actions",
+          "value": 129,
+          "unit": "count",
+          "direction": "informational"
+        },
+        {
+          "name": "elapsed",
+          "value": 286.151,
+          "unit": "s",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "critical_path",
+          "value": 238.87,
+          "unit": "s",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "execution",
+          "value": 668.417,
+          "unit": "s",
+          "direction": "lower_is_better"
+        }
+      ]
+    }
+  ]
+}

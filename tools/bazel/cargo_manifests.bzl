@@ -38,8 +38,8 @@ def _rewrite_member_manifest(text, crate_name):
         # to `madsim-tokio`, so its feature entry `"dep:tokio"` must follow.
         text = text.replace('"dep:tokio"', '"dep:madsim-tokio"')
     elif crate_name == "node_local":
-        # Materialize locked deps of fail, madsim, madsim-tokio, madsim-tonic, and serde_core
-        # in @crates so //tools/bazel:{fail,madsim,madsim_tokio,madsim_tonic}_lib and
+        # Materialize locked deps of fail, madsim, madsim-tokio, madsim-tonic, serde_core and
+        # serde_derive in @crates so //tools/bazel:{fail,madsim,madsim_tokio,madsim_tonic}_lib and
         # @firecracker_crates' serde unification can reference them without touching Cargo.toml.
         text = text + """
 [dev-dependencies]
@@ -62,8 +62,9 @@ rand08 = { package = "rand", version = "0.8.8" }
 rand_xoshiro = "0.6"
 real-tonic = { package = "tonic", version = "0.14.6", default-features = false, features = ["tls-aws-lc"] }
 rustversion = "1"
-serde = { version = "1.0.229", features = ["rc"] }
-serde_core = "=1.0.229"
+serde = { version = "1.0.230", features = ["rc"] }
+serde_core = "=1.0.230"
+serde_derive = "=1.0.230"
 spin = "0.9.8"
 tokio-util = { version = "0.7.20", features = ["codec"] }
 toml = "0.9"
@@ -82,14 +83,107 @@ tracing-subscriber = "0.3.23"
         text = text.replace('features = ["failpoints", "testing", "tests-kms"]', 'features = ["testing", "tests-kms"]')
     return text
 
+# Synthetic dev-dependencies added to `node_local` in `_rewrite_member_manifest` so
+# `//tools/bazel:{fail,madsim,madsim_tokio,madsim_tonic}_lib` and `@firecracker_crates`' serde
+# unification can reference them without touching workspace `Cargo.toml`. Kept alongside
+# `_rewrite_cargo_lock` so the mirrored `Cargo.lock` stays 100% consistent with the mirrored
+# `Cargo.toml` under `skip_cargo_lockfile_overwrite = True` (never mutating external repo files).
+_NODE_LOCAL_EXTRA_LOCK_DEPS = [
+    ("ahash", "0.8."),
+    ("async-channel", "2."),
+    ("async-stream", "0.3."),
+    ("cfg-if", "1.0."),
+    ("chrono", "0.4."),
+    ("downcast-rs", "1.2."),
+    ("errno", "0.3."),
+    ("futures-util", "0.3."),
+    ("getrandom", "0.3."),
+    ("getrandom", "0.4."),
+    ("lazy_static", "1.5."),
+    ("madsim-macros", "0.2."),
+    ("naive-timer", "0.2."),
+    ("once_cell", "1.21."),
+    ("panic-message", "0.3."),
+    ("rand", "0.8."),
+    ("rand_xoshiro", "0.6."),
+    ("rustversion", "1."),
+    ("serde", "1.0."),
+    ("serde_core", "1.0."),
+    ("serde_derive", "1.0."),
+    ("spin", "0.9."),
+    ("tokio-util", "0.7."),
+    ("toml", "0.9."),
+    ("tonic", "0.14."),
+    ("tracing", "0.1."),
+    ("tracing-subscriber", "0.3."),
+]
+
+def _rewrite_cargo_lock(lock_text):
+    versions_by_name = {}
+    for block in lock_text.split("[[package]]\n")[1:]:
+        pkg_name = None
+        pkg_ver = None
+        for line in block.splitlines():
+            if line.startswith('name = "'):
+                pkg_name = line[len('name = "'):-1]
+            elif line.startswith('version = "'):
+                pkg_ver = line[len('version = "'):-1]
+            if pkg_name != None and pkg_ver != None:
+                break
+        if pkg_name != None and pkg_ver != None:
+            versions_by_name.setdefault(pkg_name, []).append(pkg_ver)
+
+    extra_entries = []
+    for dep_name, ver_prefix in _NODE_LOCAL_EXTRA_LOCK_DEPS:
+        vers = versions_by_name.get(dep_name, [])
+        if not vers:
+            fail("cargo_manifests: expected '{}' in Cargo.lock for synthetic node_local dep".format(dep_name))
+        if len(vers) == 1:
+            extra_entries.append(dep_name)
+        else:
+            matches = [v for v in vers if v.startswith(ver_prefix)]
+            if len(matches) != 1:
+                fail("cargo_manifests: expected one '{} {}*' version in Cargo.lock, found {}".format(
+                    dep_name,
+                    ver_prefix,
+                    vers,
+                ))
+            extra_entries.append("{} {}".format(dep_name, matches[0]))
+
+    marker = '[[package]]\nname = "node_local"\n'
+    idx = lock_text.find(marker)
+    if idx < 0:
+        fail("cargo_manifests: missing node_local package entry in Cargo.lock")
+    deps_start = lock_text.find("dependencies = [\n", idx)
+    block_end = lock_text.find("\n\n", idx)
+    if block_end < 0:
+        block_end = len(lock_text)
+    if deps_start < 0 or deps_start > block_end:
+        fail("cargo_manifests: missing dependencies list in node_local Cargo.lock entry")
+    deps_end = lock_text.find("]\n", deps_start)
+    if deps_end < 0 or deps_end > block_end:
+        fail("cargo_manifests: malformed dependencies list in node_local Cargo.lock entry")
+
+    existing = []
+    body_start = deps_start + len("dependencies = [\n")
+    for line in lock_text[body_start:deps_end].splitlines():
+        stripped = line.strip().rstrip(",")
+        if stripped.startswith('"') and stripped.endswith('"'):
+            existing.append(stripped[1:-1])
+
+    merged = sorted({entry: True for entry in (existing + extra_entries)}.keys())
+    rendered = "".join([' "{}",\n'.format(entry) for entry in merged])
+    return lock_text[:body_start] + rendered + lock_text[deps_end:]
+
 def _cargo_manifests_repo_impl(rctx):
     root_toml = rctx.path(rctx.attr.root_manifest)
     lock_file = rctx.path(rctx.attr.cargo_lockfile)
 
-    # Mirror root Cargo.toml with madsim-tokio un-aliased, and mirror Cargo.lock into this
-    # external repo so crate_universe never overwrites the workspace's Cargo.lock in place.
+    # Mirror root Cargo.toml with madsim-tokio un-aliased, and mirror Cargo.lock (with
+    # node_local's synthetic dev-deps synced) into this external repo so crate_universe can
+    # splice with `skip_cargo_lockfile_overwrite = True` without mutating any file in place.
     rctx.file("Cargo.toml", _rewrite_root_manifest(rctx.read(root_toml)))
-    rctx.file("Cargo.lock", rctx.read(lock_file))
+    rctx.file("Cargo.lock", _rewrite_cargo_lock(rctx.read(lock_file)))
 
     # Mirror each workspace crate directory, rewriting only Cargo.toml.
     member_labels = ['"Cargo.toml"', '"Cargo.lock"']
@@ -129,19 +223,17 @@ def _firecracker_manifests_repo_impl(rctx):
 
     if not fc_toml.exists:
         # Submodule not initialized (e.g. CI jobs with submodules: false): emit a valid local-only
-        # stub containing zero-dep path crates for `serde` and `serde_core` so MODULE.bazel's
-        # `crate.annotation(..., repositories = ["firecracker_crates"])` entries match without
-        # touching crates.io, letting @crates and other crate_universe repos evaluate cleanly.
-        rctx.file(
-            "stubs/serde/Cargo.toml",
-            '[package]\nname = "serde"\nversion = "0.0.0"\nedition = "2024"\n',
-        )
-        rctx.file("stubs/serde/src/lib.rs", "")
-        rctx.file(
-            "stubs/serde_core/Cargo.toml",
-            '[package]\nname = "serde_core"\nversion = "0.0.0"\nedition = "2024"\n',
-        )
-        rctx.file("stubs/serde_core/src/lib.rs", "")
+        # stub containing zero-dep path crates for each crate MODULE.bazel's
+        # `crate.annotation(..., repositories = ["firecracker_crates"])` entries name, so they
+        # match without touching crates.io, letting @crates and other crate_universe repos
+        # evaluate cleanly.
+        stubs = ["serde", "serde_core", "serde_derive", "serde_json"]
+        for stub in stubs:
+            rctx.file(
+                "stubs/{}/Cargo.toml".format(stub),
+                '[package]\nname = "{}"\nversion = "0.0.0"\nedition = "2024"\n'.format(stub),
+            )
+            rctx.file("stubs/{}/src/lib.rs".format(stub), "")
         rctx.file(
             "Cargo.toml",
             """[package]
@@ -150,9 +242,7 @@ version = "0.0.0"
 edition = "2024"
 
 [dependencies]
-serde = { path = "stubs/serde" }
-serde_core = { path = "stubs/serde_core" }
-""",
+""" + "".join(['{} = {{ path = "stubs/{}" }}\n'.format(stub, stub) for stub in stubs]),
         )
         rctx.file(
             "Cargo.lock",
@@ -162,18 +252,10 @@ serde_core = { path = "stubs/serde_core" }
 name = "firecracker-uninitialized"
 version = "0.0.0"
 dependencies = [
- "serde",
- "serde_core",
-]
-
-[[package]]
-name = "serde"
-version = "0.0.0"
-
-[[package]]
-name = "serde_core"
-version = "0.0.0"
-""",
+""" + "".join([' "{}",\n'.format(stub) for stub in stubs]) + "]\n" + "".join([
+                '\n[[package]]\nname = "{}"\nversion = "0.0.0"\n'.format(stub)
+                for stub in stubs
+            ]),
         )
         rctx.file("src/lib.rs", "")
         rctx.file(
@@ -419,6 +501,7 @@ def _cargo_manifests_ext_impl(mctx):
                 name = cfg.name,
                 vendor_build = cfg.vendor_build,
             )
+    return mctx.extension_metadata(reproducible = True)
 
 _workspace_tag = tag_class(
     attrs = {

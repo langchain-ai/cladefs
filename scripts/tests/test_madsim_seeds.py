@@ -16,7 +16,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from script import load
+from script import load, wait_for_exit
 
 seeds = load("madsim-seeds")
 
@@ -254,9 +254,11 @@ class RunTest(unittest.TestCase):
 
         (self.dir / "known").write_text(KNOWN)
         (self.dir / "seeds").write_text("# SEED\n71 board 2934\n")
+        self.step_summary = self.dir / "step_summary"
         env = {
             "PATH": f"{self.bin_dir}:{os.environ['PATH']}",
             "GITHUB_ACTIONS": "true",
+            "GITHUB_STEP_SUMMARY": str(self.step_summary),
         }
         for patch in (
             mock.patch.dict(os.environ, env),
@@ -321,6 +323,11 @@ class RunTest(unittest.TestCase):
                       "blocks told uploaded, lost or other: [7] of [7]: "
                       "MADSIM_TEST_SEED=2 replays it\n", said)
         self.assertIn("::error title=madsim: a new failure::seed 2:", said)
+        # In the run's summary too, where a night's run, GitHub's or hotbed's, is read (board 17468).
+        self.assertIn("madsim: 4 seeds, 1 new failures, 0 known\n"
+                      "madsim: new: seed 2: cladefs::madsim uploaded_commits_survive_attrition: "
+                      "blocks told uploaded, lost or other: [7] of [7]: "
+                      "MADSIM_TEST_SEED=2 replays it\n", self.step_summary.read_text())
 
     def test_the_first_fresh_seed_is_checked_to_replay(self):
         """Board 7583: the first fresh seed runs with MADSIM_TEST_CHECK_DETERMINISM, and its
@@ -455,8 +462,6 @@ class RunTest(unittest.TestCase):
             self.assertEqual(timeout_secs, seeds.TEST_TIMEOUT_SECS)
 
     def test_timeout_kills_test_process_group_including_grandchildren(self):
-        import time
-
         pid_file = self.dir / "grandchild.pid"
         sleeper = self.dir / "spawn_and_hang.sh"
         sleeper.write_text(
@@ -476,24 +481,47 @@ class RunTest(unittest.TestCase):
         )
         self.assertEqual(len(failed), 1)
         self.assertIn("timed out", failed[0].message)
-        grandchild_pid = int(pid_file.read_text().strip())
-        # Give the kernel a brief window to reap the killed process group member.
-        deadline = time.monotonic() + 2.0
-        alive = True
-        while time.monotonic() < deadline:
-            try:
-                os.kill(grandchild_pid, 0)
-            except ProcessLookupError:
-                alive = False
-                break
-            time.sleep(0.05)
-        self.assertFalse(alive, f"grandchild pid {grandchild_pid} survived timeout")
+        wait_for_exit(int(pid_file.read_text()))
 
     def test_bazel_build_failure_ends_the_run(self):
         (self.dir / "build_rc").write_text("1")
         status, _, calls, _ = self.run_seeds({}, "--config", "madsim")
         self.assertEqual(status, "madsim: bazel build --config=madsim failed (1)")
         self.assertEqual(calls, [])
+
+    def test_one_build_serves_every_shard(self):
+        """Board 17468: a build-only run copies the binaries and runs nothing; a prebuilt run runs
+        them, every phase as a built one would, and builds nothing."""
+        built = self.dir / "built"
+        with mock.patch.dict(os.environ, {"CLADEFS_MADSIM_BUILD_ONLY": str(built)}):
+            status, said, calls, bazel_calls = self.run_seeds({})
+        self.assertEqual(status, 0, said)
+        self.assertEqual(calls, [])
+        self.assertEqual(sorted(path.name for path in built.iterdir()),
+                         sorted(seeds.binary_file(name) for name, _ in seeds.TARGETS))
+        (self.dir / "calls").unlink(missing_ok=True)
+        (self.dir / "bazel_calls").unlink()
+        with mock.patch.dict(os.environ, {"CLADEFS_MADSIM_PREBUILT": str(built)}):
+            status, said, calls, bazel_calls = self.run_seeds({}, "--shard", "1/2")
+        self.assertEqual(status, 0, said)
+        self.assertEqual(bazel_calls, [])
+        self.assertEqual([key[0] for key, _ in self.phase_sequence(calls)], ["71", "2", "1"])
+
+    def test_a_prebuilt_directory_lacking_a_binary_ends_the_run(self):
+        built = self.dir / "built"
+        built.mkdir()
+        with mock.patch.dict(os.environ, {"CLADEFS_MADSIM_PREBUILT": str(built)}):
+            status, _, calls, bazel_calls = self.run_seeds({})
+        self.assertRegex(status, r"^madsim: .*/node_local_madsim_test: no node_local::madsim binary")
+        self.assertEqual((calls, bazel_calls), ([], []))
+
+    def test_build_only_and_prebuilt_together_are_refused(self):
+        with mock.patch.dict(os.environ, {"CLADEFS_MADSIM_BUILD_ONLY": "a",
+                                          "CLADEFS_MADSIM_PREBUILT": "b"}):
+            status, _, _, bazel_calls = self.run_seeds({})
+        self.assertEqual(status, "madsim: CLADEFS_MADSIM_BUILD_ONLY and CLADEFS_MADSIM_PREBUILT: "
+                                 "one or the other")
+        self.assertEqual(bazel_calls, [])
 
 
 if __name__ == "__main__":

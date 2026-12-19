@@ -24,6 +24,7 @@
 
 use crate::Daemon;
 use crate::control::saying;
+use crate::control::status as control_errno;
 use bucket_cell::Bucket as _;
 use bucket_cell::Writer;
 use bucket_cell::batch::{Commit, SegmentBuilder};
@@ -117,10 +118,10 @@ struct Progress {
 }
 
 /// RAII guard preventing promotion from racing with cell deletion (`DeleteCell` / `DropCell`).
-pub(super) struct DeleteGuard {
-    daemon: Arc<Daemon>,
-    path: PathBuf,
-}
+pub(super) type DeleteGuard = crate::cells::PathSlot<Deleting>;
+
+/// Only this module can construct a reservation for this registry.
+pub(super) struct Deleting(());
 
 pub(super) fn guard_delete(daemon: &Arc<Daemon>, path: &Path) -> Result<DeleteGuard, Errno> {
     let mut entries = daemon.promotions.entries.lock().unwrap();
@@ -128,14 +129,14 @@ pub(super) fn guard_delete(daemon: &Arc<Daemon>, path: &Path) -> Result<DeleteGu
         return Err(Errno::EBUSY);
     }
     entries.insert(path.to_owned(), Entry::Deleting);
-    Ok(DeleteGuard { daemon: Arc::clone(daemon), path: path.to_owned() })
+    Ok(DeleteGuard::new(daemon, path, Deleting(())))
 }
 
-impl Drop for DeleteGuard {
-    fn drop(&mut self) {
-        let mut entries = self.daemon.promotions.entries.lock().unwrap();
-        if let Some(Entry::Deleting) = entries.get(&self.path) {
-            entries.remove(&self.path);
+impl crate::cells::DeleteReservation for Deleting {
+    fn release_delete(&self, daemon: &Daemon, path: &Path) {
+        let mut entries = daemon.promotions.entries.lock().unwrap();
+        if let Some(Entry::Deleting) = entries.get(path) {
+            entries.remove(path);
         }
     }
 }
@@ -224,10 +225,6 @@ fn bucket_backed_refusal(rpc: &str) -> Status {
     )
 }
 
-fn control_errno(errno: Errno) -> Status {
-    crate::control::status(errno)
-}
-
 fn failure_status(what: &str, err: Failure) -> Status {
     let errno = cladefs_core::bucket::errno(&err).unwrap_or(Errno::EIO);
     log::warn!("cladefsd: {what}: {err:#}");
@@ -258,7 +255,7 @@ fn check_part_cache_fs(daemon: &Daemon, path: &Path) -> Result<(), Status> {
         control_errno(Errno::EIO)
     })?;
     if let Some(dev) = dir.disk().and_then(|disk| disk.dev())
-        && !cache.has_disk(dev)
+        && !cache.accepts_cell_dev(dev)
     {
         return Err(saying(
             Errno::EXDEV,
@@ -285,9 +282,18 @@ struct EphemeralMeta {
 }
 
 async fn read_meta(daemon: &Arc<Daemon>, path: &Path) -> Result<EphemeralMeta, Status> {
+    if crate::cells::exists(&path.join(crate::migration::MARKER)).await.map_err(control_errno)? {
+        return Err(control_errno(Errno::EBUSY));
+    }
+    let promoting = crate::cells::exists(&path.join(local_cell::PROMOTING_MARKER))
+        .await
+        .map_err(control_errno)?;
+    let promoted = crate::cells::exists(&path.join(local_cell::PROMOTED_MARKER))
+        .await
+        .map_err(control_errno)?;
     let d = Arc::clone(daemon);
     let p = path.to_path_buf();
-    let meta = crate::cells::blocking(move || Ok(read_meta_local(&d, &p)))
+    let meta = crate::cells::blocking(move || Ok(read_meta_local(&d, &p, promoting, promoted)))
         .await
         .map_err(control_errno)??;
     if !meta.ephemeral {
@@ -308,11 +314,9 @@ async fn read_meta(daemon: &Arc<Daemon>, path: &Path) -> Result<EphemeralMeta, S
             })?;
             match entry {
                 Some(e)
-                    if host_fs::blocking_async(|| {
-                        crate::cells::same_dir_checked(&e.path, path)
-                    })
-                    .await
-                    .map_err(control_errno)? =>
+                    if crate::cells::same_dir_checked(&e.path, path)
+                        .await
+                        .map_err(control_errno)? =>
                 {
                     if e.migrating.is_some() {
                         return Err(control_errno(Errno::EBUSY));
@@ -333,20 +337,18 @@ async fn read_meta(daemon: &Arc<Daemon>, path: &Path) -> Result<EphemeralMeta, S
     Ok(meta)
 }
 
-fn read_meta_local(daemon: &Daemon, path: &Path) -> Result<EphemeralMeta, Status> {
+fn read_meta_local(
+    daemon: &Daemon,
+    path: &Path,
+    promoting: bool,
+    promoted: bool,
+) -> Result<EphemeralMeta, Status> {
     let local = daemon.host.local();
-    if crate::cells::exists(&path.join(crate::migration::MARKER)).map_err(control_errno)? {
-        return Err(control_errno(Errno::EBUSY));
-    }
     if local_cell::unmade_host_on(local, path)
         .map_err(|err| control_errno(crate::cells::stat_failed(path, err)))?
     {
         return Err(control_errno(Errno::ENOENT));
     }
-    let promoting =
-        crate::cells::exists(&path.join(local_cell::PROMOTING_MARKER)).map_err(control_errno)?;
-    let promoted =
-        crate::cells::exists(&path.join(local_cell::PROMOTED_MARKER)).map_err(control_errno)?;
     let ephemeral = local_cell::host_ephemeral(path).map_err(|_| control_errno(Errno::ENOENT))?;
     let cell = local_cell::host_cell(path).map_err(|_| control_errno(Errno::ENOENT))?;
     let kind = local_cell::host_kind(path)
@@ -1596,12 +1598,12 @@ async fn promote_live_memory_inner(
 /// than returning `None`) so [`hold_for_promote`] NEVER returns without holding
 /// `migration::target::taking(child)` (review 357 #2108, review 358 #2114).
 async fn read_cell_id(daemon: &Daemon, path: &Path) -> Result<CellId, Errno> {
+    if crate::cells::exists(&path.join(crate::migration::MARKER)).await? {
+        return Err(Errno::EBUSY);
+    }
     let peek = path.to_owned();
     let local = Arc::clone(daemon.host.local());
     crate::cells::blocking(move || {
-        if crate::cells::exists(&peek.join(crate::migration::MARKER))? {
-            return Err(Errno::EBUSY);
-        }
         if local_cell::unmade_host_on(&local, &peek)
             .map_err(|err| crate::cells::stat_failed(&peek, err))?
         {
@@ -1886,29 +1888,42 @@ pub async fn abort_on(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), Status>
     if let Some(promo) = active {
         stop_active(&promo).await;
     }
-    let reset_path = path.clone();
-    let local = Arc::clone(daemon.host.local());
-    let (_slot, ()) = blocking_guarded(slot, move || {
-        if had_active {
-            // Clear any persisted prepare token while keeping `promote-prepared` on disk so
-            // `DeleteCell` still cleans up the unpromoted Head, without leaking the aborted
-            // prepare's token into a later fresh promote (board 15005, review 236 finding 1224).
-            if crate::cells::exists(&reset_path.join(local_cell::PROMOTE_PREPARED_MARKER))? {
+    if had_active {
+        if crate::cells::exists(&path.join(local_cell::PROMOTE_PREPARED_MARKER))
+            .await
+            .map_err(control_errno)?
+        {
+            let reset_path = path.clone();
+            let local = Arc::clone(daemon.host.local());
+            let (_slot, ()) = blocking_guarded(slot, move || {
+                // Clear any persisted prepare token while keeping `promote-prepared` on disk so
+                // `DeleteCell` still cleans up the unpromoted Head, without leaking the aborted
+                // prepare's token into a later fresh promote (board 15005, review 236 finding 1224).
                 local_cell::mark_promote_prepared_on(&local, &reset_path, None).map_err(|err| {
                     log::warn!(
                         "cladefsd: clearing prepared token on {}: {err:#}",
                         reset_path.display()
                     );
                     Errno::EIO
-                })?;
-            }
-            return Ok(());
+                })
+            })
+            .await
+            .map_err(control_errno)?;
         }
-        if crate::cells::exists(&reset_path.join(local_cell::PROMOTING_MARKER))?
-            || crate::cells::exists(&reset_path.join(local_cell::PROMOTED_MARKER))?
-        {
-            return Err(Errno::EEXIST);
-        }
+        return Ok(());
+    }
+    if crate::cells::exists(&path.join(local_cell::PROMOTING_MARKER))
+        .await
+        .map_err(control_errno)?
+        || crate::cells::exists(&path.join(local_cell::PROMOTED_MARKER))
+            .await
+            .map_err(control_errno)?
+    {
+        return Err(control_errno(Errno::EEXIST));
+    }
+    let reset_path = path.clone();
+    let local = Arc::clone(daemon.host.local());
+    let (_slot, ()) = blocking_guarded(slot, move || {
         // After daemon restart (no in-memory `Active` entry), still allow aborting a persisted
         // prepare token so the next default-token promotion uses the host default (board 15048,
         // review 241 finding 1249).
@@ -1935,34 +1950,4 @@ pub async fn abort_on(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), Status>
     .await
     .map_err(control_errno)?;
     Ok(())
-}
-
-/// Test helper: waits until an active pre-copy promotion on `path` has uploaded at least `count`
-/// extents, so pre-copy tests verify the reuse/delta/final_frees path deterministically instead of
-/// sleeping (review 231 finding 1170).
-#[cfg(test)]
-pub(crate) async fn wait_precopied(daemon: &Daemon, path: &Path, count: usize) -> usize {
-    let key = crate::cells::cell_dir_key(path);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        let active = {
-            let entries = daemon.promotions.entries.lock().unwrap();
-            match entries.get(&key) {
-                Some(Entry::Active(active)) => Some(Arc::clone(active)),
-                _ => None,
-            }
-        };
-        if let Some(active) = active {
-            let uploaded = active.uploaded.lock().await.len();
-            if uploaded >= count {
-                return uploaded;
-            }
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "pre-copy on {} did not upload {count} extents within 5s",
-            path.display()
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
 }

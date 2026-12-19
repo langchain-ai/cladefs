@@ -3,12 +3,10 @@
 # Killer: sim::versions_mirrored_across_regions
 --- a/crates/bucket_cell/src/mirror.rs
 +++ b/crates/bucket_cell/src/mirror.rs
-@@ -344,7 +344,7 @@ pub async fn mirror(
-     // stand, and a mirror begun again lists them again.
-     let referred = refer_here(bucket, own, number, parent, at).await;
+@@ -539,5 +539,5 @@
+     let (referred, retired) = refer_here(bucket, own, number, parent, at).await?;
      failpoint!("mirror::referred");
 -    pin.release(own).await?;
 +    drop(pin);
-     let (referred, retired) = referred?;
      Ok(Mirrored::Done { copied, referred, retired })
  }

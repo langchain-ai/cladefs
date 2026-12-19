@@ -3,9 +3,9 @@
 # (TASK-150.5).
 # Kind: path held
 # Killer: cladefsd::tests::hostile::a_compromised_vm_process_harms_no_tenant_beside_it
---- a/crates/cladefsd/src/server.rs
-+++ b/crates/cladefsd/src/server.rs
-@@ -2286,11 +2286,15 @@
+--- a/crates/cladefsd/src/server/open.rs
++++ b/crates/cladefsd/src/server/open.rs
+@@ -38,11 +38,15 @@
          }
          let key = cell_dir_key(path);
          drop(self.0.named.set(key.to_string_lossy().into()));
@@ -24,8 +24,8 @@
      }
  
      /// The connection has `read_only_cell` from now on, reading it strictly read-only
-@@ -3478,11 +3482,11 @@
-     fn opening(&self) -> Result<Opening<'_>, Errno> {
+@@ -99,11 +103,11 @@
+     pub(super) fn opening(&self) -> Result<Opening<'_>, Errno> {
          let mut phase = self.phase.with(Mutex::lock);
          match *phase {
 -            Phase::Unopened => {

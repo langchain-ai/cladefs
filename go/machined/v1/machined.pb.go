@@ -263,7 +263,9 @@ type MachineSpec struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// How many vCPUs: 0 means 1. At most 254.
 	Vcpus uint32 `protobuf:"varint,1,opt,name=vcpus,proto3" json:"vcpus,omitempty"`
-	// Guest RAM in bytes, a multiple of 4096: 0 means 256 MiB.
+	// Guest RAM in bytes, a multiple of 4096: 0 means 256 MiB. It holds what the guest's
+	// virtio_extent driver pins for the DAX windows (about 35 MiB a TiB of them) twice over, and
+	// at least 64 MiB more than that: INVALID_ARGUMENT otherwise.
 	MemoryBytes uint64 `protobuf:"varint,2,opt,name=memory_bytes,json=memoryBytes,proto3" json:"memory_bytes,omitempty"`
 	// What it boots.
 	Boot *Boot `protobuf:"bytes,3,opt,name=boot,proto3" json:"boot,omitempty"`
@@ -283,8 +285,8 @@ type MachineSpec struct {
 	// The caller's own labels, kept and returned as they are: at most 32, each key 1 to 63 bytes
 	// and value at most 256 bytes.
 	Labels map[string]string `protobuf:"bytes,7,rep,name=labels,proto3" json:"labels,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
-	// The size of its root's DAX window, a multiple of 2 MiB up to 512 GiB on Linux (Firecracker)
-	// or 64 GiB on macOS (libmachine/HVF), through which the guest accesses its `F_DISK` XFS root
+	// The size of its root's DAX window, a multiple of 2 MiB subject to the combined Linux limit
+	// in ExtraDisk or up to 64 GiB on macOS. The guest accesses its `F_DISK` XFS root
 	// block device (`/dev/vext0`) from the daemon's extent cache, shared by every machine on the
 	// host: 0 infers the window from the root cell's capacity on Linux and selects the default
 	// 64 GiB sparse window reservation on macOS; any non-zero value must be at least the root disk's
@@ -293,9 +295,9 @@ type MachineSpec struct {
 	// Gives the guest a virtio-balloon: its free memory reported and given back to the host as it
 	// frees it (free page reporting).
 	Balloon bool `protobuf:"varint,9,opt,name=balloon,proto3" json:"balloon,omitempty"`
-	// Gives the guest the CPU's virtualization extensions, EL2 (nested virtualization): its kernel
-	// boots at EL2 and, built with KVM, has /dev/kvm, to run VMs of its own. Refused with
-	// FAILED_PRECONDITION on a host without it (Apple M3 and later, macOS 15 and later).
+	// Expose virtualization extensions for guest KVM. Linux requires x86_64, an empty
+	// cpu_template and at most 512 GiB of combined DAX windows. Host KVM must allow nesting.
+	// macOS requires EL2 support (Apple M3 and later, macOS 15 and later).
 	NestedVirtualization bool `protobuf:"varint,10,opt,name=nested_virtualization,json=nestedVirtualization,proto3" json:"nested_virtualization,omitempty"`
 	// Optional Unix socket path of cladefsd's ServeMemory (`Mappings`) memory backend serving this
 	// machine's guest RAM. Empty uses anonymous host RAM.
@@ -304,7 +306,8 @@ type MachineSpec struct {
 	// uses host passthrough, which binds snapshots strictly to the source host's exact CPU model).
 	//
 	// Supported values on Linux Firecracker:
-	// - "": host passthrough (default; snapshots require identical host family/model/stepping).
+	// - "": host passthrough (default; snapshots require identical host family/model/stepping),
+	//   x86_64 hides VMX and SVM unless nested_virtualization is true.
 	// - "auto": selects the recommended portable baseline for the host architecture ("x86-64-v3" on
 	//   x86_64; "armv8.0" on aarch64).
 	// - "x86-64-v3": portable x86-64-v3 custom CPU template (`PUT /cpu-config`) compatible across
@@ -478,7 +481,9 @@ type ExtraDisk struct {
 	// Size of this disk's DAX window in bytes, a multiple of 2 MiB, or 0 for automatic sizing:
 	// - On Linux (Firecracker): 0 infers the window from the cell's capacity (rounded up to 2 MiB);
 	//   any non-zero value must be at least the cell's logical size. The sum of `root` and all
-	//   `extra_disks` DAX windows must fit within Firecracker's 512 GiB 64-bit MMIO aperture.
+	//   `extra_disks` DAX windows is limited to 512 GiB on arm64 and 15.5 TiB on x86_64.
+	//   On x86_64 the guest CPU must address all windows starting at 512 GiB. The portable
+	//   x86-64-v2 and x86-64-v3 templates expose 42 physical address bits, allowing 3.5 TiB.
 	// - On macOS (`libmachine`/HVF): 0 selects the largest power-of-two sparse PCI BAR (up to
 	//   64 GiB) such that `root` and all `extra_disks` fit within arm64's 256 GiB 64-bit PCI BAR
 	//   aperture; any non-zero value must be at most 64 GiB and fit with natural power-of-two BAR

@@ -11,6 +11,10 @@
 //! [`crate::object_bucket::ObjectBucket`] holds as it holds theirs, and it appends at an offset
 //! ([`Gcs::append`], doc-29).
 //!
+//! Its channel's tasks (the channel's worker, its connection's, each request body's) run on a
+//! runtime of its own ([`Io`]), which lives as long as it does: never on a caller's, which may end
+//! before the bucket does.
+//!
 //! What `object_store`'s HTTP client gives the other backends it gives too: a connection opened
 //! within [`Client::connect`], and a request that moves no message for [`Client::stall`] failed
 //! ([`Gcs::moving`]); the bucket's clock heard from its answers ([`Gcs::hear`]); OAuth credentials
@@ -49,12 +53,22 @@ use tonic::metadata::{AsciiMetadataValue, MetadataMap};
 use tonic::transport::{Channel, Endpoint};
 use v2::storage_client::StorageClient;
 
-/// Where Cloud Storage's gRPC API is, which `object_store`'s JSON client called its base URL: the
-/// same host, which a bucket's `.origin` names (board 16098).
+/// Where Cloud Storage's gRPC API is, which `object_store`'s JSON client called its base URL.
 pub(crate) const ENDPOINT: &str = "https://storage.googleapis.com";
 
 /// What its errors name as their store.
 const STORE: &str = "GCS";
+
+/// How many times a redirected read or write is made again.
+const REDIRECTS: usize = 3;
+
+fn crc32c(bytes: &[u8]) -> u32 {
+    crc_fast::checksum(crc_fast::CrcAlgorithm::Crc32Iscsi, bytes) as u32
+}
+
+fn stalled(stall: std::time::Duration) -> object_store::Error {
+    object_store::Error::Generic { store: STORE, source: Box::new(crate::client::Stalled(stall)) }
+}
 
 /// The option that says whether a bucket is zonal, in place of asking Cloud Storage
 /// (`GetBucket`, which a credential of objects alone may not be allowed): `true` or `false`.
@@ -121,15 +135,68 @@ struct Inner {
     routing: AsciiMetadataValue,
     /// That of its appendable writes, which say they are.
     routing_appendable: AsciiMetadataValue,
-    /// Where its calls go, and the channel they go over, opened by its first call: a channel's
-    /// worker is a task of the runtime that opens it, which a bucket's opening may be outside.
-    connecting: Endpoint,
-    channel: std::sync::OnceLock<Channel>,
+    /// The channel its calls go over, connected by its first call and again after a connection
+    /// is lost, by tasks of its runtime's.
+    channel: Channel,
+    /// Its runtime, held for as long as its channel is.
+    #[cfg(not(madsim))]
+    _io: Io,
     credentials: Option<object_store::gcp::GcpCredentialProvider>,
     layout: tokio::sync::OnceCell<Layout>,
     stall: Duration,
     clock: Arc<Served>,
     endpoint: String,
+}
+
+/// The runtime a [`Gcs`]'s channel runs on: its own, for as long as it lives. A channel's tasks
+/// are spawned on a runtime and die with it, the channel then refusing every call ("Service was
+/// not ready"), for good: on a caller's runtime they would die with whatever runtime made the
+/// bucket's first call, which may be one made for that call alone (board 17608: a format gates'
+/// load, on a runtime of a thread of its own, left every later call of the bucket failing).
+///
+/// Under madsim the simulated network's channel spawns no task: it needs none.
+#[cfg(not(madsim))]
+struct Io(Option<tokio::runtime::Runtime>);
+
+#[cfg(not(madsim))]
+impl Io {
+    /// Its threads: one for its connection's task, which moves every call's bytes, and one for
+    /// the tasks that feed requests' bodies to it, and resolve its endpoint's name.
+    const THREADS: usize = 2;
+
+    fn new() -> std::io::Result<(Self, Spawner)> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(Self::THREADS)
+            .max_blocking_threads(Self::THREADS)
+            .thread_name("cladefs-gcs")
+            .enable_all()
+            .build()?;
+        let spawner = Spawner(runtime.handle().clone());
+        Ok((Self(Some(runtime)), spawner))
+    }
+}
+
+#[cfg(not(madsim))]
+impl Drop for Io {
+    fn drop(&mut self) {
+        // Its bucket's last holder may let go of it in an async task, where a runtime may not
+        // wait for its threads: they stop by themselves.
+        if let Some(runtime) = self.0.take() {
+            runtime.shutdown_background();
+        }
+    }
+}
+
+/// What spawns a channel's tasks on [`Io`]'s runtime, whichever runtime asks.
+#[cfg(not(madsim))]
+#[derive(Clone)]
+struct Spawner(tokio::runtime::Handle);
+
+#[cfg(not(madsim))]
+impl<F: Future<Output = ()> + Send + 'static> hyper::rt::Executor<F> for Spawner {
+    fn execute(&self, task: F) {
+        drop(self.0.spawn(task)); // Detached: the channel hears of its end, not its handle.
+    }
 }
 
 impl std::fmt::Debug for Gcs {
@@ -145,7 +212,8 @@ impl std::fmt::Display for Gcs {
 }
 
 impl Gcs {
-    /// The bucket `config` names. Its connection opens with its first call.
+    /// The bucket `config` names. Its connection opens with its first call, on its own runtime
+    /// ([`Io`]).
     pub(crate) fn new(config: Config) -> object_store::Result<Self> {
         let Config { name, endpoint, credentials, layout, allow_http, client, clock } = config;
         let generic =
@@ -203,13 +271,19 @@ impl Gcs {
             AsciiMetadataValue::try_from(value.as_str())
                 .map_err(|err| generic(format!("{name}: {err}")))
         };
+        #[cfg(not(madsim))]
+        let (io, spawner) =
+            Io::new().map_err(|err| generic(format!("{name}: its runtime: {err}")))?;
+        #[cfg(not(madsim))]
+        let channel = channel.executor(spawner);
         let inner = Inner {
             routing: parse(routing.clone())?,
             routing_appendable: parse(format!("appendable=true&{routing}"))?,
             name,
             bucket,
-            connecting: channel,
-            channel: std::sync::OnceLock::new(),
+            channel: channel.connect_lazy(),
+            #[cfg(not(madsim))]
+            _io: io,
             credentials,
             layout: match layout {
                 Some(layout) => tokio::sync::OnceCell::new_with(Some(layout)),
@@ -224,8 +298,7 @@ impl Gcs {
 
     fn client(&self) -> StorageClient<Channel> {
         // Messages of up to a write's chunk, and a read's, with room for their fields.
-        let channel = self.inner.channel.get_or_init(|| self.inner.connecting.connect_lazy());
-        StorageClient::new(channel.clone())
+        StorageClient::new(self.inner.channel.clone())
             .max_decoding_message_size(MAX_WRITE_CHUNK * 2)
             .max_encoding_message_size(MAX_WRITE_CHUNK * 2)
     }
@@ -307,12 +380,7 @@ impl Gcs {
     /// which moves no message for that long has stalled, and fails, as a request of
     /// `object_store`'s whose bytes stop moving does ([`crate::client`]).
     async fn moving<T>(&self, call: impl Future<Output = T>) -> object_store::Result<T> {
-        tokio::time::timeout(self.inner.stall, call).await.map_err(|_| {
-            object_store::Error::Generic {
-                store: STORE,
-                source: Box::new(crate::client::Stalled(self.inner.stall)),
-            }
-        })
+        tokio::time::timeout(self.inner.stall, call).await.map_err(|_| stalled(self.inner.stall))
     }
 
     /// Hears an answer's date, if it has one, as the bucket's clock ([`Served`], board 8467).
@@ -426,23 +494,6 @@ impl Gcs {
         })
         .boxed()
     }
-    /// Streams `size` bytes from `file` to `path` with atomic create-if-absent (`Mode::Create`)
-    /// and pre-finalize `expected_sha256` verification (board 15908, review 861 #5034/#5035/#5037).
-    pub(crate) async fn put_file_create(
-        &self,
-        path: &Path,
-        file: Arc<host_fs::File>,
-        size: u64,
-        expected_sha256: [u8; 32],
-    ) -> object_store::Result<PutResult> {
-        let object = write::put_file_create(self, path, file, size, expected_sha256).await?;
-        let generation = Some(object.generation.to_string());
-        Ok(PutResult {
-            e_tag: generation.clone(),
-            version: generation,
-            extensions: Default::default(),
-        })
-    }
 }
 
 /// A page of a listing asked for.
@@ -495,10 +546,12 @@ fn generation_of(version: Option<&str>) -> Option<i64> {
     version.map(|version| version.trim_matches('"')).and_then(|version| version.parse().ok())
 }
 
-/// The error detail of type `T`, named `name` (`google.storage.v2.BidiWriteObjectRedirectedError`
-/// and its kin), that `status` carries, if it carries one: a redirect's.
-fn detail<T: prost::Message + Default>(status: &tonic::Status, name: &str) -> Option<T> {
+/// An aborted call's redirect, if its details contain the requested message.
+fn redirected<T: prost::Message + Default>(status: &tonic::Status, name: &str) -> Option<T> {
     use prost::Message as _;
+    if status.code() != tonic::Code::Aborted {
+        return None;
+    }
     // None: details no `google.rpc.Status` holds carry no detail, as a status of none says.
     let details = gcs_proto::google::rpc::Status::decode(status.details()).ok()?;
     let suffix = format!("/{name}");

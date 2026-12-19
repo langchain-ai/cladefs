@@ -159,10 +159,8 @@ ephemeral journal, version directories and the part cache take a root `Dir` each
   server, peers, boot, migration}`, and an image's device, which an import's storage and FUSE's
   read and write through. A simulated host's file has no descriptor: the device's I/O, by its
   files' descriptors on a real host (io_uring, `storage::io`), runs each operation in place on the
-  simulated disk instead, as it is submitted. And Fxfs, which an import fills the image's
-  filesystem with: its executor (`cladefs::executor`) is the simulated host's node, and
-  fuchsia-async's tasks and timers are madsim's; its executors, real tokio runtimes, stay outside
-  (board 5687).
+  simulated disk instead, as it is submitted. (The earlier Fxfs import executor and Fuchsia shims
+  described in the 2026-11-20 spike below have since been retired.)
 - **What stays on the real file system**, outside the simulation: FUSE, the VM sockets and a VM
   process's client, procfs, read traces and stats, the image an import reads, a `file://` bucket,
   the tools.
@@ -498,8 +496,8 @@ check of its own, the "restarts from the disks alone" above: `crates/cladefs/tes
   (`cladefsd::held`), read without awaiting, so that madsim runs nothing between the three.
 - **The shadow**: a daemon booted on the copies, at an address of its own, with the host's token,
   its own peer, its bucket fault-free, its disk's calls never failing: a daemon started afresh on
-  the host's durable state, sharing nothing with the live world, which runs on. The cells the live
-  daemon's VM processes have open open again on it, as they reconnect.
+  the host's durable state, sharing nothing with the live world, which runs on. Fresh simulated
+  guests open the same cells on the shadow. The live VMs stay connected to their original daemon.
 - **What is compared**: the open cells' kind and capacity; and, of a cell whose last commit was
   told done at rest with nothing written since, its extents and their lengths, its own and inherited
   bytes, its last commit's number, and its versions' IDs, uploaded or local. Each part cache disk's

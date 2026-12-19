@@ -8,7 +8,7 @@
 # Killer: cache::shuttle_tests::evictions_race_page_ins_and_maps_in_any_order
 --- a/crates/cladefs_core/src/cache.rs
 +++ b/crates/cladefs_core/src/cache.rs
-@@ -2059,7 +2059,7 @@
+@@ -1039,7 +1039,7 @@
      Present(PartSlab),
      /// Being evicted, by the eviction holding the token, which holds the slab: unmapped from the
      /// windows that map it, then freed.
@@ -17,7 +17,7 @@
      /// Its read in failed, as the next waiting for it are told; asked for again, it is read in
      /// anew.
      Failed(Errno),
-@@ -3044,17 +3044,18 @@
+@@ -2072,17 +2072,18 @@
                  if !matches!(slot, PartSlot::Present(_)) {
                      continue;
                  }
@@ -39,7 +39,7 @@
              }
              parts.windows.retain(|_, window| window.strong_count() > 0);
              let mapped = !parts.windows.is_empty();
-@@ -3077,11 +3078,25 @@
+@@ -2105,11 +2106,25 @@
          if evictions.is_empty() {
              return 0;
          }
@@ -66,7 +66,7 @@
          let bytes = evictions.iter().map(|eviction| eviction.slab.len()).sum();
          let evictions = {
              let at_ms =
-@@ -3113,6 +3128,10 @@
+@@ -2141,6 +2156,10 @@
                              // never parked unpunched in `ArenaState::spares` (board 15087, 15861).
                              eviction.slab.list();
                          }
@@ -77,7 +77,7 @@
                          let staged = eviction.slab.is_staged();
                          let depopulate_non_revoked = !staged
                              && parts.placements[eviction.part] > 0
-@@ -3145,7 +3164,7 @@
+@@ -2173,7 +2192,7 @@
                  }
                  let slot = &mut parts.slots[eviction.part];
                  assert!(

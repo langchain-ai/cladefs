@@ -193,7 +193,9 @@ pub const DEFAULT_ZSTD_LEVEL: i32 = 1;
 #[cfg(feature = "crypto")]
 const LEVEL: i32 = DEFAULT_ZSTD_LEVEL;
 
-// Per node: a NodeAtomicI32 holds a level for each simulated node (review 424).
+// Pooled PartPackers have no host argument and read the process setting before packing.
+// Each simulated node incarnation has its own setting (review 424). Two hosts in one
+// process still share the last configured level (board 17752).
 #[cfg(feature = "crypto")]
 static ZSTD_LEVEL: node_local::NodeAtomicI32 = node_local::NodeAtomicI32::new(LEVEL);
 
@@ -752,7 +754,7 @@ pub struct Stored {
 #[cfg(any(test, feature = "testing"))]
 static CRC_CHECKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Number of part CRC checks performed via [`Stored::check`] (and [`Part::open`]) in this process
+/// Number of part CRC checks performed via [`Stored::check`] in this process
 /// (board 2530 / TASK-567).
 #[cfg(any(test, feature = "testing"))]
 pub fn crc_checks() -> u64 {
@@ -769,16 +771,103 @@ impl Stored {
     pub fn slice<'a>(&self, bytes: &'a [u8]) -> Result<&'a [u8], Corrupt> {
         bytes.get(..self.len as usize).ok_or_else(|| corrupt("part, cut short"))
     }
+}
 
-    /// Checks `bytes`, its stored bytes and any after them, against its CRC.
-    pub fn check<'a>(&self, bytes: &'a [u8]) -> Result<&'a [u8], Corrupt> {
-        let bytes = self.slice(bytes)?;
-        #[cfg(any(test, feature = "testing"))]
-        CRC_CHECKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if crc(bytes) != self.crc {
-            return Err(corrupt("part, by its CRC"));
+pub use checked::{Checked, CheckedMut};
+
+mod checked {
+    //! Keep the witness fields private even from the code that opens a part.
+    use super::{Corrupt, Stored, corrupt, crc};
+    use std::sync::Arc;
+
+    impl Stored {
+        /// Checks `bytes`, its stored bytes and any after them, against its CRC.
+        pub fn check<'a>(&self, bytes: &'a [u8]) -> Result<Checked<&'a [u8]>, Corrupt> {
+            let bytes = self.slice(bytes)?;
+            #[cfg(any(test, feature = "testing"))]
+            super::CRC_CHECKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if crc(bytes) != self.crc {
+                return Err(corrupt("part, by its CRC"));
+            }
+            Ok(Checked { stored: *self, bytes })
         }
-        Ok(bytes)
+
+        /// Checks a buffer that the reader can open in place.
+        pub fn check_mut<'a>(&self, bytes: &'a mut [u8]) -> Result<CheckedMut<'a>, Corrupt> {
+            self.check(bytes)?;
+            Ok(Checked { stored: *self, bytes })
+        }
+
+        /// Keeps ownership across a fetch. On failure the part cache still needs to recognize holes.
+        pub fn check_vec(&self, bytes: Vec<u8>) -> Result<Checked<Vec<u8>>, (Corrupt, Vec<u8>)> {
+            match self.check(&bytes) {
+                Ok(_) => Ok(Checked { stored: *self, bytes }),
+                Err(err) => Err((err, bytes)),
+            }
+        }
+    }
+
+    /// A buffer whose prefix passed the CRC of `stored`. Only immutable views can share the proof.
+    /// Opening the bytes in place consumes it, even when opening fails.
+    #[derive(Clone, Debug)]
+    pub struct Checked<B> {
+        stored: Stored,
+        bytes: B,
+    }
+
+    pub type CheckedMut<'a> = Checked<&'a mut [u8]>;
+
+    impl<B: AsRef<[u8]>> std::ops::Deref for Checked<B> {
+        type Target = [u8];
+
+        fn deref(&self) -> &[u8] {
+            self.bytes.as_ref()
+        }
+    }
+
+    impl<B: AsRef<[u8]>> Checked<B> {
+        pub fn stored(&self) -> Stored {
+            self.stored
+        }
+
+        pub fn into_inner(self) -> B {
+            self.bytes
+        }
+
+        pub fn borrowed(&self) -> Checked<&[u8]> {
+            Checked { stored: self.stored, bytes: self.bytes.as_ref() }
+        }
+
+        /// A different tail must vouch for the bytes itself (review 492 #3096).
+        pub fn for_stored(mut self, expected: Stored) -> Result<Self, Corrupt> {
+            if self.stored != expected {
+                expected.check(self.bytes.as_ref())?;
+                self.stored = expected;
+            }
+            Ok(self)
+        }
+    }
+
+    impl Checked<&[u8]> {
+        pub fn copied(self) -> Checked<Vec<u8>> {
+            Checked { stored: self.stored, bytes: self.bytes.to_vec() }
+        }
+
+        pub fn shared(self) -> Checked<Arc<[u8]>> {
+            Checked { stored: self.stored, bytes: self.bytes.into() }
+        }
+    }
+
+    impl Checked<Vec<u8>> {
+        pub fn into_shared(self) -> Checked<Arc<[u8]>> {
+            Checked { stored: self.stored, bytes: self.bytes.into() }
+        }
+
+        /// The caller gets the allocation back without a proof after the mutable borrow.
+        pub fn with_mut<R>(mut self, f: impl FnOnce(CheckedMut<'_>) -> R) -> (Vec<u8>, R) {
+            let result = f(Checked { stored: self.stored, bytes: &mut self.bytes });
+            (self.bytes, result)
+        }
     }
 }
 
@@ -931,20 +1020,12 @@ impl Part {
         matches!(self.opening, Opening::Unchecked(_))
     }
 
-    /// Verifies `stored`'s CRC and cryptographic authentication tag (AEAD/GMAC/sectors) without
-    /// modifying `stored` (board 2622 / TASK-613, review 473 #2982). Returns `Err(Error::NoKey)`
-    /// whenever the reader does not hold the object's DEK (including keyless `Authenticated`
-    /// openings), or `Err(Error::Corrupt)` on CRC/tag mismatch.
-    pub fn verify_stored(&self, stored: &[u8]) -> Result<(), Error> {
-        self.stored.check(stored)?;
-        self.verify_stored_checked(stored)
-    }
-
-    /// Like [`Part::verify_stored`], assuming the caller already verified `stored` with
-    /// [`Stored::check`] (board 2530 / TASK-567).
-    pub fn verify_stored_checked(&self, stored: &[u8]) -> Result<(), Error> {
+    /// Verifies the cryptographic tag of CRC-checked bytes without modifying them
+    /// (board 2622 / TASK-613, review 473 #2982). Returns `Error::NoKey` even for keyless
+    /// authenticated openings, and `Error::Corrupt` on CRC or tag mismatch.
+    pub fn verify_stored(&self, stored: Checked<&[u8]>) -> Result<(), Error> {
         #[cfg_attr(not(any(feature = "crypto", feature = "pure-crypto")), allow(unused_variables))]
-        let checked = self.stored.slice(stored)?;
+        let checked = self.stored.slice(stored.for_stored(self.stored)?.into_inner())?;
         match &self.opening {
             Opening::Locked(key) | Opening::Unchecked(key) => Err(Error::NoKey(*key)),
             #[cfg(any(feature = "crypto", feature = "pure-crypto"))]
@@ -967,46 +1048,24 @@ impl Part {
         }
     }
 
-    /// Its packed bytes, from `stored`, its stored bytes and any after them: checked against its
-    /// CRC, and opened in place, if it is encrypted. Raw, they are its data; else compressed.
-    pub fn open<'a>(&self, stored: &'a mut [u8]) -> Result<&'a [u8], Error> {
-        self.stored.check(stored)?;
-        self.open_checked(stored)
-    }
-
-    /// Like [`Part::open`], assuming the caller already verified `stored` with [`Stored::check`]
-    /// (board 2530 / TASK-567).
-    pub fn open_checked<'a>(&self, stored: &'a mut [u8]) -> Result<&'a [u8], Error> {
+    /// Opens the CRC-checked bytes in place, returning just the packed part.
+    pub fn open<'a>(&self, stored: CheckedMut<'a>) -> Result<&'a [u8], Error> {
+        let stored = stored.for_stored(self.stored)?.into_inner();
         let stored =
             stored.get_mut(..self.stored.len as usize).ok_or_else(|| corrupt("part, cut short"))?;
         self.open_in_place(stored)?;
         Ok(stored)
     }
 
-    /// Unpacks it from `stored`, its stored bytes and any after them, opened in place if it is
-    /// encrypted ([`Part::open`]), into `out`, which is as long as it is.
-    pub fn unpack_into(&self, stored: &mut [u8], out: &mut [u8]) -> Result<(), Error> {
+    /// Opens the part in place and unpacks it into `out`, as long as the part.
+    pub fn unpack_into(&self, stored: CheckedMut<'_>, out: &mut [u8]) -> Result<(), Error> {
         let packed = self.open(stored)?;
         Ok(decode(self.stored.encoding, packed, out)?)
     }
 
-    /// Like [`Part::unpack_into`], assuming the caller already verified `stored` with
-    /// [`Stored::check`] (board 2530 / TASK-567).
-    pub fn unpack_into_checked(&self, stored: &mut [u8], out: &mut [u8]) -> Result<(), Error> {
-        let packed = self.open_checked(stored)?;
-        Ok(decode(self.stored.encoding, packed, out)?)
-    }
-
-    /// Unpacks it from `stored`, its stored bytes and any after them, checked against its CRC,
-    /// and opened, if encrypted, into `out`, which must be as long as the part (board 12313).
-    pub fn unpack_copy_into(&self, stored: &[u8], out: &mut [u8]) -> Result<(), Error> {
-        self.stored.check(stored)?;
-        self.unpack_copy_into_checked(stored, out)
-    }
-
-    /// Like [`Part::unpack_copy_into`], assuming the caller already verified `stored` with
-    /// [`Stored::check`] (board 2530 / TASK-567).
-    pub fn unpack_copy_into_checked(&self, stored: &[u8], out: &mut [u8]) -> Result<(), Error> {
+    /// Unpacks into `out` without modifying the stored bytes (board 12313).
+    pub fn unpack_copy_into(&self, stored: Checked<&[u8]>, out: &mut [u8]) -> Result<(), Error> {
+        let stored = stored.for_stored(self.stored)?.into_inner();
         debug_assert_eq!(out.len(), self.len() as usize);
         let checked = self.stored.slice(stored)?;
         match (&self.opening, self.stored.encoding) {
@@ -1038,7 +1097,7 @@ impl Part {
     /// and opened, if encrypted, in a copy of them.
     pub fn unpack(&self, stored: &[u8]) -> Result<Vec<u8>, Error> {
         let mut out = vec![0; self.len() as usize];
-        self.unpack_copy_into(stored, &mut out)?;
+        self.unpack_copy_into(self.stored.check(stored)?, &mut out)?;
         Ok(out)
     }
 }
@@ -2142,7 +2201,7 @@ mod tests {
             assert_eq!(part.unpack(stored).unwrap(), expected, "part {index}");
             // Opened in place, then unpacked.
             let (mut opened, mut out) = (stored.to_vec(), vec![0; part.len() as usize]);
-            part.unpack_into(&mut opened, &mut out).unwrap();
+            part.unpack_into(part.stored.check_mut(&mut opened).unwrap(), &mut out).unwrap();
             assert_eq!(out, expected, "part {index}, opened in place");
         }
         // Its table is found from a suffix holding it, checked against its MAC.
@@ -2186,10 +2245,17 @@ mod tests {
         for index in 0..2 {
             let part = locked.part(index).unwrap();
             let stored = &bytes[part.stored.offset as usize..];
-            assert_eq!(part.stored.check(stored).map(<[u8]>::len), Ok(part.stored.len as usize));
+            assert_eq!(
+                part.stored.check(stored).map(|checked| checked.len()),
+                Ok(part.stored.len as usize)
+            );
             assert_eq!(part.unpack(stored), Err(no_key.clone()), "part {index}");
             let mut opened = stored.to_vec();
-            assert_eq!(part.open(&mut opened), Err(no_key.clone()), "part {index}");
+            assert_eq!(
+                part.open(part.stored.check_mut(&mut opened).unwrap()),
+                Err(no_key.clone()),
+                "part {index}"
+            );
         }
         assert_eq!(restamp(&bytes, b"another", &NoKeys), Err(no_key));
 
@@ -2271,7 +2337,7 @@ mod tests {
         let by_tag = Error::Corrupt(Corrupt("an object's part, by its tag".into()));
         assert_eq!(matching.unpack(&changed), Err(by_tag.clone()));
         let mut opened = changed.clone();
-        assert_eq!(matching.open(&mut opened), Err(by_tag));
+        assert_eq!(matching.open(matching.stored.check_mut(&mut opened).unwrap()), Err(by_tag));
         let unchecked = Parts::of(&bytes, &NoKeys).unwrap().part(1).unwrap();
         let unchecked = Part { stored: matching.stored, ..unchecked };
         assert_eq!(
@@ -2394,7 +2460,11 @@ mod tests {
             let stored = &bytes[part.stored.offset as usize..];
             assert_eq!(part.unpack(stored).unwrap(), expected, "part {index}");
             let mut opened = stored[..part.stored.len as usize].to_vec();
-            assert_eq!(part.open(&mut opened).unwrap(), expected, "part {index}, opened in place");
+            assert_eq!(
+                part.open(part.stored.check_mut(&mut opened).unwrap()).unwrap(),
+                expected,
+                "part {index}, opened in place"
+            );
         }
         let read = parts.read(PART - 3..3 * PART + 5, |range| {
             Ok::<_, Error>(bytes[range.start as usize..range.end as usize].to_vec())
@@ -2450,7 +2520,10 @@ mod tests {
         let matching =
             Part { stored: Stored { crc: crc(&flipped), ..part.stored }, ..part.clone() };
         assert_eq!(matching.unpack(&flipped), Err(by_tag.clone()));
-        assert_eq!(matching.open(&mut flipped.clone()), Err(by_tag.clone()));
+        assert_eq!(
+            matching.open(matching.stored.check_mut(&mut flipped.clone()).unwrap()),
+            Err(by_tag.clone())
+        );
         let mut tampered = bytes.clone();
         tampered[part.stored.offset as usize + 1000] ^= 1;
         assert_eq!(super::data(&tampered, &keys), Err(by_crc));
@@ -2850,6 +2923,382 @@ mod tests {
                         frame.tail().end - frame.tail().start <= MAX_TAIL_LEN,
                         "accepted frame tail exceeded MAX_TAIL_LEN for field {field_offset}={val}"
                     );
+                }
+            }
+        }
+    }
+
+    mod proptests {
+        use super::*;
+        use proptest::prelude::*;
+
+        struct HoldingKey {
+            id: KeyId,
+            dek: Secret,
+        }
+
+        impl Keys for HoldingKey {
+            fn dek(&self, id: KeyId) -> Option<&Secret> {
+                (id == self.id).then_some(&self.dek)
+            }
+
+            fn encrypted(&self) -> bool {
+                true
+            }
+        }
+
+        fn edge_u64() -> impl Strategy<Value = u64> {
+            prop_oneof![
+                1 => Just(0u64),
+                1 => Just(1u64),
+                1 => Just(u64::MAX - 1),
+                1 => Just(u64::MAX),
+                4 => any::<u64>(),
+            ]
+        }
+
+        fn edge_key_id() -> impl Strategy<Value = KeyId> {
+            (
+                edge_u64(),
+                prop_oneof![
+                    1 => Just(0u32),
+                    1 => Just(1u32),
+                    1 => Just(u32::MAX),
+                    4 => any::<u32>(),
+                ],
+            )
+                .prop_map(|(cell, generation)| KeyId { cell, generation })
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        enum Mode {
+            Encrypted,
+            Authenticated,
+            Sectors,
+        }
+
+        fn mode_strategy() -> impl Strategy<Value = Mode> {
+            prop_oneof![Just(Mode::Encrypted), Just(Mode::Authenticated), Just(Mode::Sectors),]
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        enum FillKind {
+            Zero,
+            Compressible(u8, u8),
+            Incompressible(u64),
+            Mixed(u64),
+        }
+
+        fn fill_kind() -> impl Strategy<Value = FillKind> {
+            prop_oneof![
+                1 => Just(FillKind::Zero),
+                2 => (any::<u8>(), any::<u8>()).prop_map(|(a, b)| FillKind::Compressible(a, b)),
+                2 => any::<u64>().prop_map(FillKind::Incompressible),
+                2 => any::<u64>().prop_map(FillKind::Mixed),
+            ]
+        }
+
+        fn materialize(len: usize, kind: FillKind) -> Vec<u8> {
+            let mut out = vec![0u8; len];
+            match kind {
+                FillKind::Zero => {}
+                FillKind::Compressible(base, period) => {
+                    let period = (period as usize % 16) + 1;
+                    for (i, b) in out.iter_mut().enumerate() {
+                        *b = base.wrapping_add((i % period) as u8);
+                    }
+                }
+                FillKind::Incompressible(seed) => {
+                    let mut state = seed | 1;
+                    for chunk in out.chunks_mut(8) {
+                        state ^= state << 13;
+                        state ^= state >> 7;
+                        state ^= state << 17;
+                        let bytes = state.to_le_bytes();
+                        chunk.copy_from_slice(&bytes[..chunk.len()]);
+                    }
+                }
+                FillKind::Mixed(seed) => {
+                    let mid = len / 2;
+                    let mut state = seed | 1;
+                    for chunk in out[..mid].chunks_mut(8) {
+                        state ^= state << 13;
+                        state ^= state >> 7;
+                        state ^= state << 17;
+                        let bytes = state.to_le_bytes();
+                        chunk.copy_from_slice(&bytes[..chunk.len()]);
+                    }
+                    out[mid..].fill((seed & 0xff) as u8);
+                }
+            }
+            out
+        }
+
+        fn pack_frame(
+            mode: Mode,
+            dek: &Secret,
+            id: KeyId,
+            salt: Salt,
+            plain: &[u8],
+            footer: &[u8],
+        ) -> Vec<u8> {
+            match mode {
+                Mode::Encrypted => {
+                    let mut packer =
+                        Packer::with(Arc::new(ObjectKey::new(dek, id, salt, Keyed::Encrypted)));
+                    let mut bytes = packer.push(plain);
+                    bytes.extend_from_slice(&packer.finish(footer));
+                    bytes
+                }
+                Mode::Authenticated => {
+                    let mut packer =
+                        Packer::with(Arc::new(ObjectKey::new(dek, id, salt, Keyed::Authenticated)));
+                    let mut bytes = packer.push(plain);
+                    bytes.extend_from_slice(&packer.finish(footer));
+                    bytes
+                }
+                Mode::Sectors => {
+                    let key = Arc::new(ObjectKey::sectors(dek, id, salt));
+                    let mut encrypted = plain.to_vec();
+                    key.encrypt_sectors(0, &mut encrypted);
+                    let mut raw_parts = Vec::new();
+                    for (idx, chunk) in encrypted.chunks(PART as usize).enumerate() {
+                        raw_parts.push(RawPart::of(idx as u64, chunk, &key));
+                    }
+                    let mut packer = Packer::in_place(key);
+                    packer.push_raw_parts(raw_parts);
+                    encrypted.extend_from_slice(&packer.finish(footer));
+                    encrypted
+                }
+            }
+        }
+
+        fn edge_small_len() -> impl Strategy<Value = usize> {
+            prop_oneof![
+                1 => Just(0usize),
+                1 => Just(1usize),
+                1 => 15usize..=17,
+                1 => 4095usize..=4097,
+                1 => 8191usize..=8193,
+                3 => 0usize..=20_000,
+            ]
+        }
+
+        proptest! {
+            /// Roundtrip, reader-mode semantics (`NoKeys` vs keyed vs `HoldingKey`), sub-range
+            /// reads, `restamp`, and single-bit tamper rejection across payload, footer, part
+            /// table, and trailer (including CRC-recomputed forgery).
+            #[test]
+            fn frame_roundtrip_modes_and_tamper_oracle(
+                dek_bytes in any::<[u8; extent_keys::KEY_LEN]>(),
+                id in edge_key_id(),
+                salt_bytes in any::<[u8; SALT_LEN]>(),
+                mode in mode_strategy(),
+                raw_len in edge_small_len(),
+                fill in fill_kind(),
+                footer_bytes in proptest::collection::vec(any::<u8>(), 0..=256),
+                new_footer in proptest::collection::vec(any::<u8>(), 0..=128),
+                range_a in any::<proptest::sample::Index>(),
+                range_b in any::<proptest::sample::Index>(),
+                flip_idx in any::<proptest::sample::Index>(),
+                flip_bit in 0u8..8,
+            ) {
+                let len = match mode {
+                    Mode::Sectors => (raw_len / SECTOR) * SECTOR,
+                    _ => raw_len,
+                };
+                let plain = materialize(len, fill);
+                let dek = Secret::from_bytes(&dek_bytes);
+                let salt = Salt(salt_bytes);
+                let bytes = pack_frame(mode, &dek, id, salt, &plain, &footer_bytes);
+
+                let keys = HashMap::from([(id, Secret::from_bytes(&dek_bytes))]);
+                let holding = HoldingKey { id, dek: Secret::from_bytes(&dek_bytes) };
+
+                // Roundtrip under keyed readers.
+                prop_assert_eq!(check(&bytes), Ok(()));
+                prop_assert_eq!(check_under(&bytes, &keys), Ok(len as u64));
+                prop_assert_eq!(check_under(&bytes, &holding), Ok(len as u64));
+                prop_assert_eq!(super::data(&bytes, &keys), Ok(plain.clone()));
+                prop_assert_eq!(super::data(&bytes, &holding), Ok(plain.clone()));
+                prop_assert_eq!(super::footer(&bytes, &keys), Ok(footer_bytes.as_slice()));
+                prop_assert_eq!(super::footer(&bytes, &holding), Ok(footer_bytes.as_slice()));
+
+                // `NoKeys` semantics: reads Authenticated data; refuses Encrypted/Sectors parts.
+                prop_assert_eq!(super::footer(&bytes, &NoKeys), Ok(footer_bytes.as_slice()));
+                match mode {
+                    Mode::Authenticated => {
+                        prop_assert_eq!(super::data(&bytes, &NoKeys), Ok(plain.clone()));
+                    }
+                    Mode::Encrypted | Mode::Sectors => {
+                        if plain.is_empty() {
+                            prop_assert_eq!(super::data(&bytes, &NoKeys), Ok(Vec::new()));
+                        } else {
+                            prop_assert_eq!(super::data(&bytes, &NoKeys), Err(Error::NoKey(id)));
+                        }
+                    }
+                }
+
+                // Wrong DEK under same KeyId is rejected; unheld KeyId under `encrypted() == true`
+                // returns `Error::NoKey`.
+                let mut bad_dek = dek_bytes;
+                bad_dek[0] ^= 1;
+                let wrong_dek = HoldingKey { id, dek: Secret::from_bytes(&bad_dek) };
+                prop_assert!(matches!(check_under(&bytes, &wrong_dek), Err(Error::Corrupt(_))));
+                let other_id = KeyId { cell: id.cell ^ 1, generation: id.generation };
+                let unheld = HoldingKey { id: other_id, dek: Secret::from_bytes(&dek_bytes) };
+                prop_assert_eq!(check_under(&bytes, &unheld), Err(Error::NoKey(id)));
+
+                // Random sub-range read via `Parts::read`.
+                let parts = Parts::of(&bytes, &holding).unwrap();
+                if !plain.is_empty() {
+                    let a = range_a.index(plain.len() + 1);
+                    let b = range_b.index(plain.len() + 1);
+                    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                    let sub = parts
+                        .read(lo as u64..hi as u64, |r| {
+                            Ok::<_, Error>(bytes[r.start as usize..r.end as usize].to_vec())
+                        })
+                        .unwrap();
+                    prop_assert_eq!(&sub[..], &plain[lo..hi]);
+                }
+
+                // `restamp` swaps footer while preserving exact data.
+                let restamped = restamp(&bytes, &new_footer, &holding).unwrap();
+                prop_assert_eq!(super::footer(&restamped, &holding), Ok(new_footer.as_slice()));
+                prop_assert_eq!(super::data(&restamped, &holding), Ok(plain.clone()));
+
+                // Single-bit tamper oracle across every structural region.
+                let frame = parts.frame;
+                let bit = 1u8 << flip_bit;
+
+                // 1. Payload region (each stored part).
+                if let Some(stored) = parts.stored.first() {
+                    let r = stored.range();
+                    let pos = r.start as usize + flip_idx.index((r.end - r.start) as usize);
+                    let mut mutated = bytes.clone();
+                    mutated[pos] ^= bit;
+                    prop_assert!(check_under(&mutated, &holding).is_err());
+                    prop_assert!(super::data(&mutated, &holding).is_err());
+                }
+
+                // 2. Footer region (raw bit flip + CRC-recomputed forgery).
+                let fr = frame.footer();
+                if fr.start < fr.end {
+                    let pos = fr.start as usize + flip_idx.index((fr.end - fr.start) as usize);
+                    let mut mutated = bytes.clone();
+                    mutated[pos] ^= bit;
+                    prop_assert!(check_under(&mutated, &holding).is_err());
+                    prop_assert!(super::footer(&mutated, &holding).is_err());
+                    recrc(&mut mutated);
+                    prop_assert!(check_under(&mutated, &holding).is_err());
+                    prop_assert!(super::footer(&mutated, &holding).is_err());
+                }
+
+                // 3. Part table region (raw bit flip + CRC-recomputed forgery).
+                let tr = frame.table();
+                if tr.start < tr.end {
+                    let pos = tr.start as usize + flip_idx.index((tr.end - tr.start) as usize);
+                    let mut mutated = bytes.clone();
+                    mutated[pos] ^= bit;
+                    prop_assert!(check_under(&mutated, &holding).is_err());
+                    recrc(&mut mutated);
+                    prop_assert!(check_under(&mutated, &holding).is_err());
+                }
+
+                // 4. Trailer region.
+                let trailer_start = bytes.len() - TRAILER as usize;
+                let pos = trailer_start + flip_idx.index(TRAILER as usize);
+                let mut mutated = bytes;
+                mutated[pos] ^= bit;
+                prop_assert!(check_under(&mutated, &holding).is_err());
+            }
+
+            /// Multi-part Packer ↔ Frame roundtrip (0..=8 parts, mixed compressible/incompressible
+            /// parts, arbitrary tail length, all encryption modes) and whole-object tamper oracle:
+            /// no single-bit mutation anywhere can ever silently decode corrupted plaintext.
+            #[test]
+            fn multipart_packer_roundtrip_and_tamper_oracle(
+                dek_bytes in any::<[u8; extent_keys::KEY_LEN]>(),
+                id in edge_key_id(),
+                salt_bytes in any::<[u8; SALT_LEN]>(),
+                mode in mode_strategy(),
+                part_count in prop_oneof![
+                    2 => 0usize..=2,
+                    2 => 3usize..=4,
+                    1 => 5usize..=8,
+                ],
+                part_kinds in proptest::collection::vec(fill_kind(), 8),
+                tail_len in prop_oneof![
+                    1 => Just(1usize),
+                    1 => Just(4095usize),
+                    1 => Just(4096usize),
+                    1 => Just(4097usize),
+                    1 => Just(65_536usize),
+                    1 => Just(PART as usize),
+                ],
+                footer_bytes in proptest::collection::vec(any::<u8>(), 0..=128),
+                tamper_part in any::<proptest::sample::Index>(),
+                tamper_byte in any::<proptest::sample::Index>(),
+                any_offset in any::<proptest::sample::Index>(),
+                flip_bit in 0u8..8,
+            ) {
+                let mut plain = Vec::new();
+                for i in 0..part_count {
+                    let this_len = if i + 1 == part_count {
+                        match mode {
+                            Mode::Sectors => ((tail_len / SECTOR).max(1)) * SECTOR,
+                            _ => tail_len,
+                        }
+                    } else {
+                        PART as usize
+                    };
+                    plain.extend_from_slice(&materialize(this_len, part_kinds[i]));
+                }
+
+                let dek = Secret::from_bytes(&dek_bytes);
+                let salt = Salt(salt_bytes);
+                let bytes = pack_frame(mode, &dek, id, salt, &plain, &footer_bytes);
+
+                let holding = HoldingKey { id, dek: Secret::from_bytes(&dek_bytes) };
+                let parts = Parts::of(&bytes, &holding).unwrap();
+                prop_assert_eq!(parts.frame.parts(), part_count as u64);
+                prop_assert_eq!(parts.stored.len(), part_count);
+                prop_assert_eq!(super::data(&bytes, &holding), Ok(plain.clone()));
+                prop_assert_eq!(super::footer(&bytes, &holding), Ok(footer_bytes.as_slice()));
+
+                // Cross-part boundary read when >= 2 parts exist.
+                if part_count >= 2 {
+                    let lo = (PART as usize) - 17;
+                    let hi = ((PART as usize) + 19).min(plain.len());
+                    let cross = parts
+                        .read(lo as u64..hi as u64, |r| {
+                            Ok::<_, Error>(bytes[r.start as usize..r.end as usize].to_vec())
+                        })
+                        .unwrap();
+                    prop_assert_eq!(&cross[..], &plain[lo..hi]);
+                }
+
+                let bit = 1u8 << flip_bit;
+
+                // Tamper a chosen part's stored payload: must be rejected.
+                if part_count > 0 {
+                    let stored = &parts.stored[tamper_part.index(part_count)];
+                    let r = stored.range();
+                    let pos = r.start as usize + tamper_byte.index((r.end - r.start) as usize);
+                    let mut mutated = bytes.clone();
+                    mutated[pos] ^= bit;
+                    prop_assert!(check_under(&mutated, &holding).is_err());
+                }
+
+                // Tamper ANY arbitrary byte in the framed object: never silently decodes
+                // corrupted plaintext (either rejected or, if in inter-part ALIGN zero padding,
+                // returns the exact uncorrupted plaintext).
+                let pos = any_offset.index(bytes.len());
+                let mut mutated = bytes;
+                mutated[pos] ^= bit;
+                if let Ok(decoded) = super::data(&mutated, &holding) {
+                    prop_assert_eq!(decoded, plain);
                 }
             }
         }

@@ -144,8 +144,11 @@ service Cladefsd {
   // bucket: the cell's head names it once its commit is uploaded, behind. Forks are made of a
   // version on any host (ForkCell's `version`, a VM snapshot's restores).
   rpc MakeVersion(MakeVersionRequest) returns (MakeVersionResponse);
-  // Lists the versions of a cell: those its head names, then those made here not yet
-  // uploaded.
+  // Lists the versions of a cell, oldest first. When this host holds a copy of the cell, returns
+  // those its head names followed by those made here not yet uploaded. When this host has no local
+  // copy, reads the cell's head in the bucket as of the call and returns the versions it names
+  // (all `uploaded`), taking no placement, fencing no writer, and leaving no copy on this host;
+  // returns NOT_FOUND (ENOENT) if the cell has no live branch in the bucket.
   rpc ListVersions(ListVersionsRequest) returns (ListVersionsResponse);
   // Drops versions of a cell. What forks of one inherited stays until they go.
   rpc DropVersions(DropVersionsRequest) returns (DropVersionsResponse);
@@ -162,6 +165,9 @@ service Cladefsd {
   // many extents it holds; of one none has, the daemon opens it to say, as a VM's would, taking its
   // branch's head, and closes it again: time, and memory till then, as its extents (TASK-454).
   rpc StatCell(StatCellRequest) returns (StatCellResponse);
+  // Reports the local disk governor's charge without opening the cell, recovering its
+  // log or contacting the bucket. A directory not yet counted is inventoried once.
+  rpc GetCellDiskUsage(GetCellDiskUsageRequest) returns (GetCellDiskUsageResponse);
   // Lists the cells the daemon serves: those VM processes write, and those it has open for its own
   // work, with what StatCell says of each (TASK-50.5).
   rpc ListCells(ListCellsRequest) returns (ListCellsResponse);
@@ -409,6 +415,17 @@ service Cladefsd {
   // the VM's lifetime. Half-closing or cancelling the request stream (or daemon drain) stops the
   // listener, unlinks the socket, and closes the response stream.
   rpc ServeVmCells(stream ServeVmCellsRequest) returns (stream ServeVmCellsResponse);
+  // Verifies the F_DISK guest-dirty tracking contract on an attached DAX disk cell (Linux only):
+  // drains queued async commits, scans every live private anonymous page in the VM process's DAX
+  // window via PAGEMAP_SCAN, reads live bytes via process_vm_readv, and compares them
+  // byte-for-byte against the committed BlockDevice state. Returns mismatch counts and exact disk
+  // offsets + byte samples for any untracked DAX mutation. Read-only on both VM and cell state.
+  // A block the guest's filesystem freed may hold stores it never had to flush (an unlinked
+  // file's), which the daemon can't tell from lost ones until the guest discards the block: a
+  // guest discards its free space (FITRIM) before asking, so that only blocks in use are checked.
+  // NOT_FOUND (ENOENT) if no live VM connection holds the cell; INVALID_ARGUMENT (EINVAL) if the
+  // cell is not attached as an F_DISK DAX window; FAILED_PRECONDITION (ENOTSUP) outside Linux.
+  rpc VerifyDiskDax(VerifyDiskDaxRequest) returns (VerifyDiskDaxResponse);
 }
 
 // A version of a Kind::Disk cell to mount as a read-only block device.
@@ -868,10 +885,11 @@ enum FsyncLevel {
   // 3 (`FSYNC_LEVEL_FAST_WAL`): retired with Fast WAL (hotbed question 711).
   reserved 2, 3;
   reserved "FSYNC_LEVEL_REPLICATED", "FSYNC_LEVEL_FAST_WAL";
-  // Synced to the daemon's POSIX WAL (`[wal].dir`) with the WAL's persistent UUIDv7 CAS-recorded
-  // in `<C>head.wal` before acknowledging fsync (storage ratchet v7, board 16717). Survives host
-  // crashes and (when mounted on an attached zonal or replicated block volume) host loss until
-  // background cold uploads catch up.
+  // Synced to the daemon's durable volume (`[[disks]].durable = true` or
+  // `[disk].shared_volume_dir`) with the volume's persistent UUIDv7 CAS-recorded in `<C>head.wal`
+  // before acknowledging fsync (storage ratchet v7, board 16717). Survives host crashes and (when
+  // mounted on an attached zonal or replicated block volume) host loss until background cold
+  // uploads catch up.
   FSYNC_LEVEL_WAL = 4;
 }
 
@@ -1165,7 +1183,8 @@ message Version {
 
 // The versions of the cell.
 message ListVersionsResponse {
-  // Oldest first: those its head names, then those made here not yet uploaded.
+  // Oldest first: those its head in the bucket names as of the call (`uploaded`), followed (when
+  // this host holds a copy of the cell) by those made here not yet uploaded.
   repeated Version versions = 1;
 }
 
@@ -1428,8 +1447,9 @@ message GetStatsResponse {
   // Hyphenated RFC 9562 UUIDv7 of this daemon's primary (first) open POSIX WAL (boards 16717,
   // 16996), or empty if no POSIX WAL is open.
   string wal_id = 7;
-  // Hyphenated RFC 9562 UUIDv7s of all open POSIX WALs on this daemon (one per healthy managed
-  // disk by default, or one shared volume when `[wal].dir` is configured; board 16996).
+  // Hyphenated RFC 9562 UUIDv7s of all open durable volumes on this daemon (one per healthy
+  // durable disk by default, or one shared volume when `[disk].shared_volume_dir` is configured;
+  // board 16996).
   repeated string wal_ids = 8;
 }
 
@@ -1798,10 +1818,18 @@ message AbortEphemeralPromotionResponse {}
 message VmCellGrant {
   // The cell's tenant (0 for the default tenant).
   uint64 tenant = 1;
-  // The managed cell ID (must be non-zero).
+  // Live cell ID. Leave zero when granting a version so older servers refuse it.
   uint64 cell = 2;
   // When true, cladefsd opens the cell read-only and refuses all guest mutations with EROFS.
   bool read_only = 3;
+  // Nonzero grants only this uploaded disk version. Requires read_only. In Firecracker
+  // set disk=true and path_on_host="TENANT/CELL@VERSION" (decimal version), with a
+  // matching backend pmem device. The VM holds the shared reader until disconnect.
+  // Zero grants the live cell, whose bytes can change even with read_only set.
+  uint64 version = 4;
+  // Source cell ID for a version grant. Both version_cell and version must
+  // be nonzero, with cell zero. For a live grant leave both zero.
+  uint64 version_cell = 5;
 }
 
 // Initial request for ServeVmCells. Sent once on the request stream; keeping the request stream
@@ -1823,3 +1851,57 @@ message ServeVmCellsRequest {
 // Emitted once on the ServeVmCells response stream as soon as the per-VM socket is bound and
 // listening. The response stream closes once the listener has been stopped and the socket unlinked.
 message ServeVmCellsResponse {}
+
+// Identifies an attached F_DISK DAX disk cell to verify against its live VM DAX window.
+message VerifyDiskDaxRequest {
+  // The cell's tenant (0 for the default tenant).
+  uint64 tenant = 1;
+  // The cell's ID.
+  uint64 cell = 2;
+  // When true, suppresses the daemon's `UNTRACKED DAX MUTATION` ERROR log line (used by negative
+  // self-tests that deliberately leave an unsynced MAP_SHARED store to verify the oracle itself).
+  bool allow_mismatch = 3;
+}
+
+// One 4 KiB (host-page) mismatch between live guest DAX RAM and committed BlockDevice state.
+message DaxMismatchSample {
+  // Exact byte offset on the block device (/dev/vextN) of the first differing byte on this page.
+  uint64 disk_offset = 1;
+  // Host-page-aligned byte offset on the block device containing `disk_offset`.
+  uint64 page_offset = 2;
+  // Total number of differing bytes inside this host page.
+  uint32 differing_bytes = 3;
+  // Up to 16 live bytes from guest DAX RAM starting at `disk_offset` (clamped to page end).
+  bytes live_sample = 4;
+  // Up to 16 committed bytes from BlockDevice at the same offset.
+  bytes committed_sample = 5;
+}
+
+// Differential oracle result comparing live guest DAX window private pages against committed
+// BlockDevice state.
+message VerifyDiskDaxResponse {
+  // Logical size of the attached disk in bytes.
+  uint64 disk_size = 1;
+  // Number of host pages found private in the VM's DAX window and compared.
+  uint64 scanned_private_pages = 2;
+  // Number of host pages where live guest DAX RAM differed from committed BlockDevice state.
+  uint64 mismatched_pages = 3;
+  // Total number of differing bytes across all mismatched pages.
+  uint64 mismatched_bytes = 4;
+  // Bounded sample (up to 16) of mismatched pages with exact disk offsets and byte diffs.
+  repeated DaxMismatchSample samples = 5;
+}
+
+// Identifies a cell on this host.
+message GetCellDiskUsageRequest {
+  // The cell's tenant.
+  uint64 tenant = 1;
+  // The cell's ID.
+  uint64 cell = 2;
+}
+
+// The local disk governor's accounting at the time of the call.
+message GetCellDiskUsageResponse {
+  // Bytes charged against the disk allowance, including current reserves.
+  uint64 charged_bytes = 1;
+}

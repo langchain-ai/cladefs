@@ -29,10 +29,8 @@ import shlex
 import sys
 from pathlib import Path
 
-CHECKS = re.compile(
-    r"(^|/)tests?/|_tests?\.rs$|(^|/)tests\.rs$|(^|/)test_[^/]*\.py$|_test\.go$"
-    r"|^specs/|^guest/mutants/|^guest/sim/(mutants|tests)/"
-    r"|^guest/sim/known-failures$|^scripts/pjdfstest-fuse-known$|^crates/fxfs-posix/known-panics$")
+from pylib.layout import CHECKS
+
 CODE = re.compile(r"\.(rs|c|h|go|py|sh|tla|cfg)$")
 TEST_MARKS = re.compile(
     r"#\[\s*([\w:]+::)?test\b|assert(_eq|_ne|_matches)?!|debug_assert\w*!|prop_assert\w*!"

@@ -157,7 +157,7 @@ pub(crate) async fn round<D: Dir, B: Bucket>(
     if allowance == 0 {
         return Ok(Relocated::default());
     }
-    let mut ats: BTreeSet<u64> = writer.versions().await.iter().map(|version| version.at).collect();
+    let mut ats: BTreeSet<u64> = writer.versions().iter().map(|version| version.at).collect();
     ats.extend(lifecycle::referenced_at(&**bucket, writer.cell()).await?);
     let pinned = pins.of(&**bucket, writer, &ats).await?;
     let sparse = cell.sparse(|key| pinned.contains(key))?;

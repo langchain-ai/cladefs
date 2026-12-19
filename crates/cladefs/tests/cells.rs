@@ -10,6 +10,9 @@
 
 #![cfg(target_os = "linux")]
 
+mod common;
+use common::process::SpawnedDaemon;
+
 use bucket_cell::object_bucket::ObjectBucket;
 use cladefs::{CellClient, CellId, ExtentId, VolatileSlice, VolatileSliceMut};
 use std::path::PathBuf;
@@ -24,7 +27,7 @@ fn pattern(seed: u8, len: usize) -> Vec<u8> {
 struct Daemon {
     vms: PathBuf,
     control: PathBuf,
-    child: std::process::Child,
+    _child: SpawnedDaemon,
     _dir: tempfile::TempDir,
 }
 
@@ -44,28 +47,17 @@ impl Daemon {
         cfg.bucket.url = Some(url.to_owned());
         cfg.disk.headroom =
             Some(cladefs::config::HeadroomSpec(cladefs::config::DiskHeadroom::Bytes(0)));
-        cfg.disks.push(cladefs::config::DiskEntryConfig {
-            id: Some("disk0".to_owned()),
-            path: disk,
-            cap: None,
-            headroom: None,
-            cache_cap: None,
-            dirty_budget: None,
-            placement: cladefs::config::PlacementSpec::ReadWrite,
-            wal_dir: None,
-        });
+        cfg.disks.push(common::process::disk0(disk));
         let config_path = dir.path().join("cladefs.toml");
         std::fs::write(&config_path, cfg.to_toml_string().unwrap()).unwrap();
         let child = Command::new(env!("CARGO_BIN_EXE_cladefsd"))
             .args(["--config", config_path.to_str().unwrap()])
             .spawn()
             .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while std::os::unix::net::UnixStream::connect(&control).is_err() {
-            assert!(Instant::now() < deadline, "cladefsd never served {}", control.display());
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        Self { vms, control, child, _dir: dir }
+        common::process::wait_for_sockets(&[&control], |socket| {
+            format!("cladefsd never served {}", socket.display())
+        });
+        Self { vms, control, _child: SpawnedDaemon::new(child), _dir: dir }
     }
 
     fn run(&self, args: &[&str]) -> std::process::Output {
@@ -76,13 +68,6 @@ impl Daemon {
             .env_remove("CLADEFS_CONFIG")
             .output()
             .unwrap()
-    }
-}
-
-impl Drop for Daemon {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
 
