@@ -193,6 +193,9 @@ impl Vm {
                 .map_err(|err| format!("unprotecting {address:#x}: {err}"))?;
             return Ok(FaultOutcome::Resolved(None));
         }
+        if !self.regions[index].is_window() && self.pull_ram(index, offset)? {
+            return Ok(FaultOutcome::Resolved(Some(address..address + ps)));
+        }
         if !self.regions[index].of_an_image() {
             // A window's: of a page a file entry maps, as its zeros and nothing fault nowhere.
             // One a change remapped since the fault finds its new mapping, woken.

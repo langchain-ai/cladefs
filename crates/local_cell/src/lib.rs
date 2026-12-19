@@ -259,6 +259,7 @@ pub use host::{
 };
 pub use layout::{
     DESCRIPTION, DESCRIPTION_HEADER, Description, FORMAT, Format, LOCAL_CHECKPOINT, Place,
+    disposable_on_handover,
 };
 pub use mem::{Io, MemDir, MemDisk, MemDiskFile, MemFile};
 pub use on_disk::{CLEAR_LOG_MAGIC, ClearFile, OnDisk, on_disk};

@@ -1,4 +1,6 @@
 target
+# The migration target is a Rust module with its own tests.
+!/crates/cladefsd/src/migration/target/
 __pycache__/
 guide/node_modules/
 guide/dist/

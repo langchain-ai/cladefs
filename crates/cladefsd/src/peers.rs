@@ -1605,6 +1605,45 @@ struct Server {
 
 #[tonic::async_trait]
 impl proto::peer_server::Peer for Server {
+    type ReadCellTailStream = crate::migration::handover::Tail;
+    async fn read_cell_tail(
+        &self,
+        request: Request<proto::ReadCellTailRequest>,
+    ) -> Result<Response<Self::ReadCellTailStream>, Status> {
+        let req = request.into_inner();
+        if req.site != self.site {
+            return Err(Status::failed_precondition("different peer sites"));
+        }
+        crate::migration::handover::read(&self.daemon, req).await.map(Response::new)
+    }
+    async fn check_cell_handover(
+        &self,
+        request: Request<proto::CheckCellHandoverRequest>,
+    ) -> Result<Response<proto::CheckCellHandoverResponse>, Status> {
+        let req = request.into_inner();
+        if req.site != self.site {
+            return Err(Status::failed_precondition("different peer sites"));
+        }
+        crate::migration::handover::check(&self.daemon, req).await?;
+        Ok(Response::new(proto::CheckCellHandoverResponse {}))
+    }
+
+    async fn read_guest_ram(
+        &self,
+        request: Request<proto::ReadGuestRamRequest>,
+    ) -> Result<Response<proto::ReadGuestRamResponse>, Status> {
+        let req = request.into_inner();
+        if req.site != self.site {
+            return Err(Status::failed_precondition("different peer sites"));
+        }
+        #[cfg(any(target_os = "linux", madsim))]
+        {
+            self.daemon.ram_exports().read_ram(req).await.map(Response::new)
+        }
+        #[cfg(not(any(target_os = "linux", madsim)))]
+        Err(Status::unimplemented("requires Linux userfaultfd"))
+    }
+
     async fn migrate_prepare(
         &self,
         request: Request<proto::MigratePrepareRequest>,

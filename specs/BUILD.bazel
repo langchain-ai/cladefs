@@ -17,6 +17,7 @@ _SPECS = [
     "dax-revocation",
     "ephemeral",
     "fdisk-reclaim",
+    "host-migration",
     "part-slabs",
     "placed-parts",
     "promote",

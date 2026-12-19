@@ -568,6 +568,15 @@ impl formats::golden::Family for BucketLayout {
             ("head-wal", record(head_wal())),
             ("head-wal-attached", record(head_wal_attached())),
             ("head-wal-clear", record(head_wal_clear())),
+            ("head-transfer", record(head_transfer())),
+            (
+                "head-transfer-accepted",
+                record({
+                    let mut head = head_transfer();
+                    head.transfer = Some(head.transfer.unwrap().decided(layout::Decision::Accept));
+                    head
+                }),
+            ),
             ("state-root", EpochState::of(&head_root(), 4, 2).encode()),
             ("state-first", EpochState::of(&head_root(), 5, 0).encode()),
             ("state-fast-wal", EpochState::of(&head_fast_wal(), 3, 0).encode()),
@@ -620,7 +629,12 @@ impl formats::golden::Family for BucketLayout {
                 }
                 _ => Self::read_as(case, bytes, Some(39)),
             },
-            40 | 41 => Self::read_as(case, bytes, Some(version)),
+            40 | 41 if case.starts_with("head-") => {
+                let record: layout::v41::Record =
+                    layout::decode(bytes).map_err(|e| e.to_string())?;
+                Ok(format!("{record:#?}"))
+            }
+            40..=42 => Self::read_as(case, bytes, Some(version)),
             _ => Err(format!("no decoder of version {version}")),
         }
     }
@@ -632,11 +646,12 @@ impl formats::golden::Family for BucketLayout {
     fn fingerprint(version: u32) -> Option<String> {
         let head = match version {
             39 => layout::v39::Record::fingerprint(),
-            40 | 41 => Record::fingerprint(),
+            40 | 41 => layout::v41::Record::fingerprint(),
+            42 => Record::fingerprint(),
             _ => return None,
         };
         let mirror = match version {
-            39..=41 => Mirror::fingerprint(),
+            39..=42 => Mirror::fingerprint(),
             _ => return None,
         };
         let states = match version {
@@ -685,6 +700,8 @@ impl BucketLayout {
             | "head-made"
             | "head-wal"
             | "head-wal-attached"
+            | "head-transfer-accepted"
+            | "head-transfer"
             | "head-wal-clear" => {
                 fmt(Record::decode(CELL, bytes).map(|record| format!("{record:#?}")))
             }
@@ -787,6 +804,100 @@ impl BucketLayout {
                 Ok(lines.join("\n") + "\n")
             }
             _ => Err(format!("no case {case}")),
+        }
+    }
+}
+
+fn head_transfer() -> Head {
+    let mut target_wal = GOLDEN_WAL_UUID;
+    target_wal[15] ^= 1;
+    Head {
+        kind: Some(CellKind::Disk),
+        transfer: Some(layout::Transfer::new(
+            [7; 16],
+            vec![(CELL.id, 1)],
+            0x22,
+            4,
+            Some(target_wal),
+        )),
+        token: 3,
+        swaps: 3,
+        ..head_wal_attached()
+    }
+}
+
+#[test]
+fn transfer_rejects_illegal_owners_and_downlevel_encoders() {
+    let head = Head { paths: Paths::NEW, ..head_transfer() };
+    let record = Record::of(&head);
+    for storage in 1..10 {
+        assert!(matches!(
+            record.encode_for_storage(storage),
+            Err(crate::Error::FormatGated { needed: 10, .. })
+        ));
+    }
+    let (_, bytes) = record.encode_for_storage(10).unwrap();
+    assert_eq!(Record::decode(CELL, &bytes).unwrap(), record);
+    for invalid in [
+        layout::Transfer::new([0; 16], vec![(CELL.id, 1)], 22, 4, Some(layout::new_wal_uuid_v7())),
+        layout::Transfer::new(
+            [1; 16],
+            vec![(CELL.id, 1)],
+            record.holder,
+            4,
+            Some(layout::new_wal_uuid_v7()),
+        ),
+        layout::Transfer::new(
+            [1; 16],
+            vec![(CELL.id, 1)],
+            22,
+            record.token,
+            Some(layout::new_wal_uuid_v7()),
+        ),
+        layout::Transfer::new([1; 16], vec![(CELL.id, 1)], 22, 4, Some(GOLDEN_WAL_UUID)),
+        layout::Transfer::new([1; 16], vec![(CELL.id, 1)], 22, 4, Some([0; 16])),
+        layout::Transfer::new([1; 16], vec![(CELL.id, 1)], 22, 4, None),
+    ] {
+        let bad = Record { transfer: Some(invalid), ..record.clone() };
+        assert!(bad.encode_for_storage(10).is_err());
+        assert!(Record::decode(CELL, &layout::encode(&bad)).is_err());
+    }
+}
+
+#[test]
+fn transfer_reserves_room_for_either_decision_with_unknown_fields() {
+    let record = Record::of(&Head { paths: Paths::NEW, ..head_transfer() });
+    let plan = record.transfer.as_ref().unwrap();
+    let encoded = serde_json::to_value(plan).unwrap();
+    let mut fields: serde_json::Value = serde_json::from_str(encoded.as_str().unwrap()).unwrap();
+    fields["extension"] = "".into();
+    let base = serde_json::to_string(&fields).unwrap().len();
+    // "Accept" takes four bytes more than null. Include both edges of
+    // the input limit and every size in between the two decision limits.
+    for len in 4091..=4097 {
+        fields["extension"] = "x".repeat(len - base).into();
+        let wire = layout::encode(&fields.to_string());
+        let transfer: layout::Transfer = match layout::decode(&wire) {
+            Ok(t) => t,
+            Err(_) if len > 4096 => continue,
+            Err(err) => panic!("{err}"),
+        };
+        let pending = Record { transfer: Some(transfer.clone()), ..record.clone() };
+        if len > 4092 {
+            assert!(pending.encode_for_storage(10).is_err(), "accepted {len} bytes");
+            assert!(Record::decode(CELL, &layout::encode(&pending)).is_err());
+        } else {
+            let (_, bytes) = pending.encode_for_storage(10).unwrap();
+            assert_eq!(Record::decode(CELL, &bytes).unwrap(), pending);
+        }
+        for (decision, extra) in [(layout::Decision::Accept, 4), (layout::Decision::Abort, 3)] {
+            let decided = Record { transfer: Some(transfer.decided(decision)), ..record.clone() };
+            if len + extra > 4096 {
+                assert!(decided.encode_for_storage(10).is_err());
+            } else {
+                let (_, bytes) = decided.encode_for_storage(10).unwrap();
+                assert_eq!(Record::decode(CELL, &bytes).unwrap(), decided);
+            }
         }
     }
 }

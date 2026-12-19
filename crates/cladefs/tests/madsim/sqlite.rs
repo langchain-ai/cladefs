@@ -19,7 +19,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::task::Poll;
 
-const CAPACITY: u64 = 16 << 20;
+pub(super) const CAPACITY: u64 = 16 << 20;
 
 fn device(g: &Arc<Guest>, cell: CellId, read_only: bool) -> DeviceHolder {
     DeviceHolder::new(MadsimGuestDevice::new(
@@ -70,7 +70,7 @@ async fn read_snapshot(cell: CellId) {
     Arc::into_inner(g).unwrap().close();
 }
 
-async fn write(cell: CellId) {
+pub(super) async fn seed_database(cell: CellId) -> Arc<Guest> {
     let g = Arc::new(guest().await);
     g.open_sqlite_cell(cell).await.unwrap();
     run(device(&g, cell, false), Options::default(), |db| {
@@ -93,6 +93,46 @@ async fn write(cell: CellId) {
     })
     .await
     .unwrap();
+    g
+}
+
+// Commit on either side of the last live round. An older but internally
+// consistent database would also pass integrity_check.
+pub(super) async fn migration_marker(g: &Arc<Guest>, cell: CellId, first: bool) {
+    run(device(g, cell, false), Options::default(), move |db| {
+        if first {
+            db.execute_batch("CREATE TABLE migration(n INTEGER); INSERT INTO migration VALUES(1)")
+        } else {
+            db.execute_batch("UPDATE migration SET n = n + 1")
+        }
+    })
+    .await
+    .unwrap();
+}
+
+pub(super) async fn check_migration_marker(cell: CellId) {
+    let g = Arc::new(guest().await);
+    g.open_sqlite_cell(cell).await.unwrap();
+    run(device(&g, cell, false), Options::default(), |db| {
+        check(db)?;
+        let n: i64 = db.query_row("SELECT n FROM migration", [], |row| row.get(0))?;
+        assert_eq!(n, 2);
+        Ok(())
+    })
+    .await
+    .unwrap();
+    Arc::into_inner(g).unwrap().close();
+}
+
+pub(super) async fn check_migrated_database(cell: CellId) {
+    let g = Arc::new(guest().await);
+    g.open_sqlite_cell(cell).await.unwrap();
+    run(device(&g, cell, false), Options::default(), check).await.unwrap();
+    Arc::into_inner(g).unwrap().close();
+}
+
+async fn write(cell: CellId) {
+    let g = seed_database(cell).await;
     g.commit(Commit::Uploaded).await.unwrap();
 
     // Drop the SQL future at the first pending I/O inside COMMIT. The daemon cannot

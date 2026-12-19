@@ -346,7 +346,7 @@ fn mark_retiring(daemon: &Daemon, migration: u64) {
 
 /// Runs `work`, a request's, to its end however its asker goes: a request cancelled leaves
 /// none of its steps half taken, each its bucket calls bounded.
-async fn to_the_end<T: Send + 'static>(
+pub(super) async fn to_the_end<T: Send + 'static>(
     daemon: &Daemon,
     work: impl std::future::Future<Output = Result<T, Status>> + Send + 'static,
 ) -> Result<T, Status> {
@@ -1150,7 +1150,10 @@ pub(super) fn validate_file_request<'a>(
 /// written: its bytes, and the length it gives the file, holes and all. Refuses per-file and
 /// total lengths past their protocol bounds where they enter (board 9316).
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-fn write(staging: &local_cell::HostDir, request: MigrateFileRequest) -> Result<(), Status> {
+pub(super) fn write(
+    staging: &local_cell::HostDir,
+    request: MigrateFileRequest,
+) -> Result<(), Status> {
     use local_cell::{Dir as _, File as _};
     fail::fail_point!("migration::writing");
     let staged = staging.path();
@@ -1662,7 +1665,10 @@ async fn refuse(
 /// Removes the directory `staged`, if there, durably: no crash brings it back. cladefs: as a
 /// cell directory goes (`local_cell::remove_cell_dir`), so that what its files took of the
 /// disk, counted as they were staged, goes with them (board 8451).
-async fn drop_staged(local: &Arc<local_cell::Host>, staged: &Path) -> std::io::Result<()> {
+pub(super) async fn drop_staged(
+    local: &Arc<local_cell::Host>,
+    staged: &Path,
+) -> std::io::Result<()> {
     if !host_fs::aio::exists(staged).await? {
         return Ok(());
     }
@@ -1738,6 +1744,7 @@ pub(crate) async fn reap(daemon: Arc<Daemon>, idle: Duration) {
 }
 
 async fn reap_idle(daemon: &Arc<Daemon>, idle: Duration) -> Result<(), Status> {
+    super::handover::reap(daemon, idle).await;
     reap_idle_with_hook(daemon, idle, || std::future::ready(())).await
 }
 
@@ -1923,7 +1930,7 @@ pub(super) fn within(staged: &Path, path: &str) -> Option<PathBuf> {
 }
 
 /// Syncs every file and directory under `dir`, and it.
-async fn sync_tree(root: &Path) -> std::io::Result<()> {
+pub(super) async fn sync_tree(root: &Path) -> std::io::Result<()> {
     let mut stack = vec![root.to_owned()];
     let mut dirs_post = Vec::new();
     while let Some(dir) = stack.pop() {

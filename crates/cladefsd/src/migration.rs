@@ -445,6 +445,7 @@ enum Heard {
 #[cfg(madsim)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum TargetFault {
+    AfterAccept,
     NotingTaken,
     FileUnanswered,
 }
@@ -457,6 +458,7 @@ pub fn target_fault(daemon: &Daemon, fault: Option<TargetFault>) {
 /// Per-daemon migration state: outgoing ephemeral migrations from this host and incoming ephemeral
 /// migrations being taken here (Wave 4C.5, board 10774).
 pub(super) struct State {
+    pre_copy: handover::PreCopy,
     #[cfg(madsim)]
     fault: Mutex<Option<TargetFault>>,
     /// The migrations from this host, by their cells' canonical paths (`cells::cell_dir_key`).
@@ -515,6 +517,7 @@ impl State {
         Self {
             #[cfg(madsim)]
             fault: Mutex::new(None),
+            pre_copy: handover::PreCopy::default(),
             outgoing: Mutex::new(BTreeMap::new()),
             taking: Mutex::new(HashMap::new()),
             prep_seq: AtomicU64::new(0),
@@ -1124,48 +1127,45 @@ async fn renew(outgoing: &Outgoing) -> bool {
     }
 }
 
-/// The directories of the cell at `path`, by their paths in it: those its files are in, and those
-/// it keeps empty, which its opening lists.
-async fn dirs(path: &Path) -> std::io::Result<Vec<String>> {
-    let mut found = Vec::new();
-    let mut pending = vec![String::new()];
-    while let Some(dir) = pending.pop() {
-        let mut entries = host_fs::aio::read_dir(path.join(&dir)).await?;
-        while let Some(entry) = entries.next_entry().await? {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let relative = if dir.is_empty() { name } else { format!("{dir}/{name}") };
-            if entry.metadata().await?.is_dir() {
-                found.push(relative.clone());
-                pending.push(relative);
-            }
-        }
-    }
-    found.sort();
-    Ok(found)
-}
-
 /// The files of the cell at `path`, by their paths in it, with their lengths: all but its marker,
 /// staged or not, and what deleting leaves.
 async fn files(path: &Path) -> std::io::Result<Vec<(String, u64)>> {
+    Ok(list_cell(path, false).await?.1)
+}
+
+// A live upload can rename or unlink an entry after read_dir. Only the
+// preliminary pass can skip it. Never skip the root or mask a disk error.
+async fn list_cell(path: &Path, live: bool) -> std::io::Result<(Vec<String>, Vec<(String, u64)>)> {
+    use std::io::ErrorKind::NotFound;
+    let mut directories = Vec::new();
     let mut found = Vec::new();
-    let mut dirs = vec![String::new()];
-    while let Some(dir) = dirs.pop() {
-        let mut entries = host_fs::aio::read_dir(path.join(&dir)).await?;
+    let mut pending = vec![String::new()];
+    while let Some(dir) = pending.pop() {
+        let mut entries = match host_fs::aio::read_dir(path.join(&dir)).await {
+            Err(e) if live && !dir.is_empty() && e.kind() == NotFound => continue,
+            result => result?,
+        };
         while let Some(entry) = entries.next_entry().await? {
             let name = entry.file_name().to_string_lossy().into_owned();
             let relative = if dir.is_empty() { name } else { format!("{dir}/{name}") };
             if [MARKER, MARKER_STAGED, "store.deleted"].contains(&relative.as_str()) {
                 continue;
             }
-            let metadata = entry.metadata().await?;
-            match metadata.is_dir() {
-                true => dirs.push(relative),
-                false => found.push((relative, metadata.len())),
+            let metadata = match entry.metadata().await {
+                Err(e) if live && e.kind() == NotFound => continue,
+                result => result?,
+            };
+            if metadata.is_dir() {
+                directories.push(relative.clone());
+                pending.push(relative);
+            } else {
+                found.push((relative, metadata.len()));
             }
         }
     }
+    directories.sort();
     found.sort();
-    Ok(found)
+    Ok((directories, found))
 }
 
 /// Streams the file at `relative` in the cell at `path`, `len` bytes long, whole — its data in
@@ -2267,8 +2267,8 @@ pub(super) async fn let_go_handed_over_on(
 /// whole. Its rounds stopped, it is the one sender ([`Outgoing`]).
 async fn finish(outgoing: &Outgoing, path: &Path) -> Result<(), Status> {
     // Its directories first, the empty ones among them: a directory's path ends with `/`.
-    let listed_dirs = dirs(path).await.map_err(|err| status("listing", err))?;
-    let listed_files = files(path).await.map_err(|err| status("listing", err))?;
+    let (listed_dirs, listed_files) =
+        list_cell(path, false).await.map_err(|err| status("listing", err))?;
     let dir_requests: Vec<MigrateFileRequest> = listed_dirs
         .into_iter()
         .map(|dir| MigrateFileRequest {
@@ -2364,6 +2364,9 @@ fn staged(path: &Path) -> PathBuf {
 }
 
 /// The target's side: what its peer server does of a migration to it.
+pub(crate) mod handover;
+#[cfg(madsim)]
+pub use handover::stalled_pre_copy;
 pub(super) mod target;
 
 #[cfg(all(test, not(madsim)))]

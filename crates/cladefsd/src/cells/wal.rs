@@ -6,6 +6,34 @@
 
 use super::*;
 
+/// Final local barrier while the VM is paused. A closing uploader can now
+/// leave its tail for the receiver or for the original writer on abort.
+pub(crate) async fn quiesce_handover(
+    daemon: &Arc<Daemon>,
+    path: &Path,
+    token: u64,
+) -> Result<(u64, u64), Errno> {
+    let open = open_by_connection(daemon, path).ok_or(Errno::ENOENT)?;
+    let result = async {
+        if !matches!(
+            open.kind(),
+            Some(bucket_cell::cell::Kind::Disk | bucket_cell::cell::Kind::Sqlite)
+        ) || open.is_ephemeral()
+            || placement_token_on(daemon, path)? != token
+        {
+            return Err(Errno::ESTALE);
+        }
+        let cut = open.cut_short().ok_or(Errno::ENOTSUP)?;
+        let committed = open.make_local().await?;
+        let writer_epoch = open.writer_epoch().ok_or(Errno::EAGAIN)?;
+        cut();
+        Ok((committed, writer_epoch))
+    }
+    .await;
+    release_or_behind(daemon, open).await?;
+    result
+}
+
 pub(super) async fn uploaded_and_detach<S>(open_cell: &Arc<S>) -> Result<(), Errno>
 where
     S: Borrow<OpenCell> + Send + Sync + 'static,
@@ -892,4 +920,49 @@ pub(super) fn spawn_drainer_parked_closer(
             }
         }
     }));
+}
+
+/// Pin the live writer for one read-only round. Flush commits already
+/// ordered without cutting the uploader short or stopping the next commit.
+pub(crate) async fn pre_copy_hold(
+    d: &Arc<Daemon>,
+    path: &Path,
+    cell: CellId,
+    token: u64,
+    epoch: u64,
+) -> Result<impl Send + use<>, Errno> {
+    let open = open_by_connection(d, path).map(|open| Here::of(d, open, None));
+    let idle = if let Some(here) = &open {
+        let writer: &OpenCell = here.held().as_ref().borrow();
+        if writer.cell() != cell
+            || writer.is_ephemeral()
+            || writer.writer_epoch() != Some(epoch)
+            || !matches!(writer.kind(), Some(Kind::Disk | Kind::Sqlite))
+        {
+            return Err(Errno::ESTALE);
+        }
+        writer.make_local().await?;
+        None
+    } else {
+        let hold = hold_cell_alone(d, path).await?;
+        let valid = host_fs::blocking_async(|| {
+            Ok::<_, Errno>(
+                local_cell::host_cell(path).map_err(|_| Errno::EIO)? == cell
+                    && !local_cell::host_ephemeral(path).map_err(|_| Errno::EIO)?
+                    && matches!(
+                        local_cell::host_kind(path).map_err(|_| Errno::EIO)?,
+                        Some(Kind::Disk | Kind::Sqlite)
+                    ),
+            )
+        })
+        .await?;
+        if !valid {
+            return Err(Errno::ESTALE);
+        }
+        Some(hold)
+    };
+    if placement_token_on(d, path)? != token {
+        return Err(Errno::ESTALE);
+    }
+    Ok((open, idle))
 }

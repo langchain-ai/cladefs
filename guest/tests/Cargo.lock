@@ -1073,6 +1073,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "sha2 0.11.0",
  "tokio-stream",
  "tonic-health",
  "tower",

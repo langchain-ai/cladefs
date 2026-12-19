@@ -26,6 +26,8 @@ mod budgets;
 mod cold_base;
 #[path = "madsim/device.rs"]
 mod device;
+#[path = "madsim/post_copy.rs"]
+mod post_copy;
 #[path = "madsim/read_only.rs"]
 mod read_only;
 #[path = "madsim/regions.rs"]

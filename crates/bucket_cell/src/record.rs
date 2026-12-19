@@ -67,6 +67,9 @@ impl Head {
     /// Whether a writer may take the cell, and if not why: not once it is deleted; nor a fork of
     /// a version not yet made, which holds nothing and may be given up on.
     pub fn writable(&self) -> Result<(), Error> {
+        if self.transfer.is_some() {
+            return Err(Error::Stale);
+        }
         if self.deleted() {
             return Err(Error::Deleted);
         }
@@ -121,7 +124,7 @@ mod tests {
         );
         // Versions before 39 are refused (hotbed question 738).
         assert_eq!(FORMAT.oldest, 39);
-        assert_eq!(FORMAT.current, 41);
+        assert_eq!(FORMAT.current, 42);
         for format in 1u32..FORMAT.oldest {
             let mut older = bytes.clone();
             older[..4].copy_from_slice(&format.to_le_bytes());
@@ -172,7 +175,7 @@ mod tests {
 
     /// Unchanged immutable framed-object footers and checkpoint appendices written under layouts
     /// 31–38 stay readable after a metadata-only migration to layout 39+ (no data copy), while
-    /// versions outside `31..=41` are still refused.
+    /// versions outside `31..=42` are still refused.
     #[test]
     fn immutable_data_footers_stay_readable_from_31_through_current() {
         let cell = test_cell(5);

@@ -39,6 +39,12 @@ e2e //crates/cladefs:cli_refusals_test cladefs/tests/cli_refusals.rs malformed_a
   bin/cladefs-gc-fill.rs
 e2e //crates/bucket_cell:gc_explain_test bucket_cell/tests/gc_explain.rs cli_never_probes_or_publishes_partial_savings
   bin/cladefs-gc.rs
+e2e //crates/bucket_cell:bucket_cell_test bucket_cell/src/head/handover.rs one_decision_survives_each_prefix_of_publication
+  head/handover.rs
+e2e //crates/bucket_cell:bucket_cell_test bucket_cell/src/golden.rs every_frozen_version_is_read
+  layout/v41.rs
+hostile //crates/bucket_cell:bucket_cell_test bucket_cell/src/golden.rs transfer_reserves_room_for_either_decision_with_unknown_fields
+  layout/transfer.rs
 hostile //crates/bucket_cell:bucket_cell_test bucket_cell/src/metadata.rs what_means_nothing_is_refused
   metadata.rs
 hostile //crates/bucket_cell:bucket_cell_test bucket_cell/src/wal_loss.rs only_an_intact_declaration_for_this_volume_authorizes_loss
@@ -153,6 +159,12 @@ hostile //crates/cladefsd:cladefsd_test cladefsd/src/tests/hostile.rs a_compromi
   server/connection.rs server/flush.rs server/listen.rs server/open.rs
   server/stream/disk_linux.rs server/stream/disk_macos.rs server/tenant.rs server/transfer.rs
   server/vm_process.rs in_flight.rs wire.rs wire/memory.rs
+madsim //crates/cladefs:madsim_test cladefs/tests/madsim/post_copy.rs untouched_ram_survives_source_removal_and_peer_churn
+  post_copy.rs
+madsim //crates/cladefs:madsim_test cladefs/tests/madsim/post_copy.rs retire_only_after_every_peer_has_ram_and_installed_cells
+  migration/handover.rs migration/handover/pre_copy.rs
+hostile //crates/cladefsd:cladefsd_test cladefsd/src/post_copy.rs peer_reads_stay_within_one_ram_region
+  memory_backend/handler/post_copy.rs
 hostile //crates/cladefsd:cladefsd_test cladefsd/src/memory_backend/handler_tests.rs vq_commit_decoders_reject_hostile_chains_and_overflows
   memory_backend/handler_tests.rs
 hostile //crates/cladefsd:cladefsd_test cladefsd/src/memory_backend/handler_tests.rs remap_checks_every_run_in_queued_and_staged_batches

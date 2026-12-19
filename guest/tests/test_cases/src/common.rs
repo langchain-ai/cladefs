@@ -629,6 +629,12 @@ fn spawn(
     if let Some(addr) = lookup_str("CLADEFSD_PEER_ADDRESS") {
         cfg.peers.address = Some(addr);
     }
+    if given_str("CLADEFSD_PEER_LOOPBACK").as_deref() == Some("1") {
+        let addr: std::net::SocketAddr =
+            cfg.peers.address.as_deref().context("peer address")?.parse()?;
+        anyhow::ensure!(addr.ip().is_loopback(), "test peers must bind loopback");
+        cfg.peers.insecure_disable_mtls = true;
+    }
     if let Some(peers) = lookup_str("CLADEFSD_PEERS") {
         cfg.peers.peers =
             peers.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect();

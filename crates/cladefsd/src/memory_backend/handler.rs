@@ -72,6 +72,8 @@ mod flush;
 mod live;
 mod lookahead;
 mod persist;
+#[cfg(target_os = "linux")]
+mod post_copy;
 mod ranges;
 mod reclaim;
 mod verify;
@@ -198,12 +200,25 @@ pub fn serve_with_diffs_cancellable(
     diffs: Option<DiffOverlay>,
     cancel: Option<Arc<AtomicBool>>,
 ) -> std::thread::JoinHandle<Result<(), String>> {
+    serve_from(listening, tenant, cell, limits, diffs, cancel, None)
+}
+
+pub(crate) fn serve_from(
+    listening: Listening,
+    tenant: Arc<Tenant>,
+    cell: Arc<EmbeddedCell>,
+    limits: Limits,
+    diffs: Option<DiffOverlay>,
+    cancel: Option<Arc<AtomicBool>>,
+    source: Option<(String, Vec<u8>)>,
+) -> std::thread::JoinHandle<Result<(), String>> {
     // cladefs: outside the simulation: a VM's memory, served on threads of its own (doc-24).
     std::thread::Builder::new()
         .name("cladefsd memory".into())
         .spawn(move || {
             let id = cell.id();
-            let connected = Vm::connect(listening, tenant, cell, limits, diffs, cancel.as_deref());
+            let connected =
+                Vm::connect(listening, tenant, cell, limits, diffs, cancel.as_deref(), source);
             let served = connected.and_then(|vm| vm.run());
             if let Err(err) = &served {
                 log::error!("cladefsd: serving the memory of cell {id}: {err}");
@@ -1066,6 +1081,8 @@ struct Vm {
     /// starts polling `swaps`, so a concurrent `PromoteEphemeralCell` during handshake fails fast
     /// with `EBUSY` instead of stalling behind an unstarted event loop (board 15775).
     _live_guard: Option<LiveGuard>,
+    #[cfg(target_os = "linux")]
+    incoming: Option<post_copy::Incoming>,
     /// Incoming live promotion swap requests from `PromoteEphemeralCell`.
     swaps: Receiver<SwapRequest>,
     /// Frames to the VM process, from this thread and the reader.
@@ -1233,6 +1250,7 @@ impl Vm {
         limits: Limits,
         diffs: Option<DiffOverlay>,
         cancel: Option<&AtomicBool>,
+        source: Option<(String, Vec<u8>)>,
     ) -> Result<Self, String> {
         let Listening { listener, socket } = listening;
         let connect_deadline = Instant::now() + limits.connect;
@@ -1370,6 +1388,11 @@ impl Vm {
         let cell = embedded.open_cell().clone();
         let blocks = open_blocks(&embedded)?;
         let image = blocks.size().map_err(|err| format!("its image's size: {err:#}"))?;
+        if source.is_some()
+            && (image != 0 || end == 0 || diffs.is_some() || matches!(filling, Filling::Eager))
+        {
+            return Err("post-copy requires a fresh image and userfaultfd".into());
+        }
         let ram = || regions.iter().filter(|r| r.pmem_id.is_none());
         if image == 0 && end > 0 {
             // A new memory cell, a booting VM's: made its memory, of zeros.
@@ -1394,6 +1417,8 @@ impl Vm {
         let mut vm = Self {
             tenant,
             _live_guard: None,
+            #[cfg(target_os = "linux")]
+            incoming: None,
             swaps,
             memory: Some(MemoryHandle::served(blocks, cell, embedded, &peer)),
             writer: writer.clone(),
@@ -1467,6 +1492,11 @@ impl Vm {
             #[cfg(target_os = "linux")]
             cold_done_rx,
         };
+        let post_copy = source.is_some();
+        #[cfg(target_os = "linux")]
+        if let Some(source) = source {
+            vm.incoming = Some(post_copy::Incoming::connect(&vm, source)?);
+        }
         // Its regions listed before anything reads its socket but this thread: guest memory's
         // all-hole top-level spans as contiguous `Entry::Zeros` (avoiding per-node UFFD faults and
         // VMA fragmentation on fresh boots and unused restored RAM; board 15224) and populated
@@ -1483,7 +1513,14 @@ impl Vm {
                     }
                     let available =
                         vm.budget.memory.saturating_sub(vm.mappings(false) + remaining_ram);
-                    vm.initial_ram_entries(index, available)?
+                    if post_copy {
+                        vec![Entry::Lazy {
+                            offset: 0,
+                            len: vm.regions[index].described.size as u64,
+                        }]
+                    } else {
+                        vm.initial_ram_entries(index, available)?
+                    }
                 }
                 Some(_) => {
                     let len = vm.regions[index].described.size as u64;
@@ -1543,7 +1580,9 @@ impl Vm {
             swaps_tx,
             vm.bell.clone(),
             vm.tenant.memory_arena().clone(),
-        ));
+            #[cfg(target_os = "linux")]
+            post_copy::Endpoint::for_vm(&vm),
+        )?);
         {
             let writer = vm.writer.lock().unwrap();
             send_within(
@@ -1786,6 +1825,13 @@ impl Vm {
             if self.vq_broken.load(Ordering::Acquire) {
                 return Err("direct commit virtqueue failed".into());
             }
+            // Drain every region, including pages the guest never reads.
+            // Do this before the early continues below: a busy disk can
+            // otherwise starve the transfer for the entire drain window.
+            #[cfg(target_os = "linux")]
+            let copied = self.advance_copy()?;
+            #[cfg(not(target_os = "linux"))]
+            let copied = false;
             #[cfg(target_os = "linux")]
             if self.drain_ready_cold_faults()? {
                 continue;
@@ -1881,7 +1927,7 @@ impl Vm {
                 self.handle_swap(req)?;
                 continue;
             }
-            let mut did_work = false;
+            let mut did_work = copied;
             let mut persisted = false;
             if let Some(ctrl) = self.commit_queue_due.take() {
                 self.handle_commit_queue_control(ctrl)?;

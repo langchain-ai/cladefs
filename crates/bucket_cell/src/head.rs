@@ -27,6 +27,8 @@ use crate::lifecycle::{Start, Step};
 use crate::{Error, rules};
 use bytes::Bytes;
 
+pub mod handover;
+
 /// A head as its writer last swapped it, or a taking took it: what it holds, and the version of
 /// its object, which its next swap is conditional on.
 #[derive(Clone, Debug)]
@@ -781,7 +783,11 @@ pub async fn swap(
     held: &Held,
     next: Head,
 ) -> Result<Held, Error> {
-    write(bucket, cell, &held.read(), next).await.map_err(|unwritten| match unwritten {
+    write(bucket, cell, &held.read(), next).await.map_err(swap_error)
+}
+
+fn swap_error(unwritten: Unwritten) -> Error {
+    match unwritten {
         // cladefs: refused by the bucket, not fenced (board 5861).
         Unwritten::Refused(refused) => refused.into(),
         Unwritten::Changed => {
@@ -790,7 +796,7 @@ pub async fn swap(
             Error::Fenced
         }
         Unwritten::FormatGated(err) => err,
-    })
+    }
 }
 
 /// Why a [`write`] wrote nothing.
@@ -821,6 +827,18 @@ async fn write(
     found: &Read,
     next: Head,
 ) -> Result<Held, Unwritten> {
+    write_record(bucket, cell, found, next, false).await
+}
+
+// Only handover::publish and handover::recover may advance a decision.
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+async fn write_record(
+    bucket: &impl Bucket,
+    cell: CellId,
+    found: &Read,
+    next: Head,
+    resolving: bool,
+) -> Result<Held, Unwritten> {
     // One more than the head found's: bytes of its own ([`Head::swaps`]).
     let swaps = match found.head.as_ref().ok().and_then(Option::as_ref) {
         None => 0,
@@ -833,6 +851,33 @@ async fn write(
     // A head that failed to decode stopped its writer before ([`Read::head`]'s `?`): none here is
     // a head not there.
     let found_head = found.head.as_ref().ok().and_then(Option::as_ref);
+    // Even a management operation that bypasses take (delete, promotion,
+    // forced WAL recovery, key rotation) cannot erase a reservation. The
+    // current writer can still publish states and attach/detach its WAL.
+    if let Some(old) = found_head
+        && (old.transfer.is_some() || next.transfer.is_some())
+    {
+        if storage < layout::STORAGE_TRANSFER {
+            return Err(Unwritten::FormatGated(Error::FormatGated {
+                family: "storage",
+                needed: layout::STORAGE_TRANSFER,
+                gated: storage,
+            }));
+        }
+        if let Some(transfer) = &next.transfer {
+            transfer.check_cell(cell, swaps).map_err(Unwritten::FormatGated)?;
+        }
+        if !resolving
+            && (old.epoch != next.epoch
+                || old.holder != next.holder
+                || old.token != next.token
+                || old.kind != next.kind
+                || next.shredded
+                || (old.transfer.is_some() && old.transfer != next.transfer))
+        {
+            return Err(Unwritten::FormatGated(Error::Stale));
+        }
+    }
     // A claim's progress is its writer's to freeze and state, none of the record's.
     if let Some(found) = found_head
         && (found.epoch == next.epoch || next.deleted())
@@ -1028,6 +1073,77 @@ mod tests {
 
     fn memory_bucket() -> ObjectBucket {
         ObjectBucket::new(Arc::new(object_store::memory::InMemory::new()), "")
+    }
+
+    #[tokio::test]
+    async fn prepared_transfer_survives_restart_and_fences_recovery() {
+        use formats::gates::Gates;
+        let gates = Gates { storage: 9, ..Gates::current() };
+        let ratchet = Arc::new(formats::Ratchet::from_gates(gates).unwrap());
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let open = || ObjectBucket::new(store.clone(), "").with_ratchet(ratchet.clone());
+        let cell = layout::test_cell(111);
+        let wal = layout::new_wal_uuid_v7();
+        let target = layout::new_wal_uuid_v7();
+        let bucket = open();
+        lifecycle::create(&bucket, cell, 1).await.unwrap();
+        let held = take(
+            &bucket,
+            cell,
+            read(&bucket, cell).await.unwrap(),
+            &Taking {
+                holder: 1,
+                token: 8,
+                wal: Some(wal),
+                kind: Some(Kind::Disk),
+                level: Some(layout::Fsync::Wal),
+                ..Taking::default()
+            },
+        )
+        .await
+        .unwrap();
+        let attached =
+            swap(&bucket, cell, &held, Head { wal: Some(wal), ..held.head.clone() }).await.unwrap();
+        let pending = layout::Transfer::new(
+            [3; 16],
+            vec![(cell.id, attached.head.swaps)],
+            2,
+            9,
+            Some(target),
+        );
+        let next = Head { transfer: Some(pending.clone()), ..attached.head.clone() };
+        assert!(matches!(
+            swap(&bucket, cell, &attached, next.clone()).await,
+            Err(Error::FormatGated { needed: 10, gated: 9, .. })
+        ));
+        assert_eq!(get(&bucket, cell).await.unwrap().unwrap().format, 41);
+        // The attachment was made by the previous build. A reservation against
+        // its ETag must retain the original WAL even if its reply is lost.
+        ratchet.advance(Gates { storage: 10, ..gates }).unwrap();
+        drop(swap(&bucket, cell, &attached, next).await.unwrap());
+        drop(bucket);
+        let reopened = open();
+        for (volume, force) in [(Some(wal), false), (Some(target), true), (None, true)] {
+            let attempt = take(
+                &reopened,
+                cell,
+                read(&reopened, cell).await.unwrap(),
+                &Taking {
+                    holder: 3,
+                    token: u64::MAX,
+                    wal: volume,
+                    force_drop_wal: force,
+                    ..Taking::default()
+                },
+            )
+            .await;
+            assert!(matches!(attempt, Err(Error::Stale)));
+        }
+        let saved = read(&reopened, cell).await.unwrap().into_held().unwrap().unwrap();
+        assert_eq!(saved.head.transfer.as_ref(), Some(&pending));
+        assert_eq!((saved.head.wal, saved.head.token), (Some(wal), 8));
+        let bypass = Head { transfer: None, wal: None, ..saved.head.clone() };
+        assert!(matches!(swap(&reopened, cell, &saved, bypass).await, Err(Error::Stale)));
     }
 
     #[test]

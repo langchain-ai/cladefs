@@ -2851,6 +2851,11 @@ impl<D: Dir> Uploader<D> {
         self.shared.wal_drains()
     }
 
+    /// The writer that took the head, even after its last upload detached the WAL.
+    pub fn writer_epoch(&self) -> Option<u64> {
+        self.shared.writer().map(|writer| writer.epoch())
+    }
+
     /// Returns the durable volume UUIDv7 currently recorded on this cell's bucket head, if any.
     pub fn wal_id(&self) -> Option<[u8; 16]> {
         self.shared

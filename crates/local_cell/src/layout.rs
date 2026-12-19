@@ -467,6 +467,18 @@ pub(crate) fn framing_path(segment: SegmentId) -> String {
     format!("{}/{FRAMING}{}", cell_dir(SEGMENTS, segment.cell), Padded(segment.number))
 }
 
+/// Recycled logs contain no commits. In-progress frames become useful only
+/// once renamed. Neither file participates in recovery on a different host.
+pub fn disposable_on_handover(path: &str) -> bool {
+    let mut parts = path.split('/');
+    let (Some(kind), Some(_cell), Some(name), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    (kind == LOGS && name.starts_with(SPARE)) || (kind == SEGMENTS && name.starts_with(FRAMING))
+}
+
 /// The numbers of the files in `path`, in order; cladefs: but spare logs, which hold none, and
 /// framed files being made durable ([`FRAMING`]).
 pub(crate) fn list_numbers<D: Dir>(dir: &D, path: &str) -> Result<Vec<u64>, Error> {

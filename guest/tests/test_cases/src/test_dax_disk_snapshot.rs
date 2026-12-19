@@ -36,7 +36,9 @@ use macros::{guest, host};
 
 pub struct TestDaxDiskSnapshot;
 pub struct TestDaxDiskVersion;
-pub struct TestDaxDiskLiveMigration;
+pub struct TestDaxDiskLiveMigration {
+    pub post_copy: bool,
+}
 
 const MIB: u64 = 1 << 20;
 #[cfg(feature = "host")]
@@ -62,9 +64,13 @@ mod host {
     use crate::{ShouldRun, Test, TestOutcome, TestSetup};
     use anyhow::{Context, ensure};
     use cladefs::cladefsd::control::proto::{
-        CreateCellRequest, DropCellRequest, DropVersionsRequest, GetStatsRequest, ListCellsRequest,
-        ListVersionsRequest, MakeVersionRequest, PlaceCellRequest, ResizeCellRequest,
-        SyncCellRequest,
+        AllowCellPreCopyRequest, CellHandover, CreateCellRequest, DropCellRequest,
+        DropVersionsRequest, EndMemoryPostCopyRequest, FinishHostMigrationRequest,
+        FinishVmMigrationRequest, GetStatsRequest, HandoverCell, ListCellsRequest,
+        ListVersionsRequest, MakeVersionRequest, PlaceCellRequest, PreCopyCellHandoverRequest,
+        QuiesceCellHandoverRequest, ReceiveCellHandoverRequest, ResizeCellRequest,
+        ServeMemoryRequest, ServePostCopyMemoryRequest, StartCellHandoverRequest,
+        StartMemoryPostCopyRequest, SyncCellRequest, WaitMemoryPostCopyRequest,
     };
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::{UnixListener, UnixStream};
@@ -96,7 +102,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
     }
 
     type Hosts = (tempfile::TempDir, PathBuf, PathBuf, std::process::Child, std::process::Child);
-    fn hosts(test_setup: &TestSetup) -> anyhow::Result<Hosts> {
+    fn hosts(test_setup: &TestSetup, peers: Option<&[String; 2]>) -> anyhow::Result<Hosts> {
         let dir = &test_setup.tmp_dir;
         let bucket_dir = dir.join("shared-bucket");
         std::fs::create_dir_all(&bucket_dir)?;
@@ -109,36 +115,34 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
         let sockets = tempfile::Builder::new().prefix("cladefs-daxmig").tempdir()?;
         let src_sock = sockets.path().join("src.sock");
         let dst_sock = sockets.path().join("dst.sock");
-        let _src_daemon = spawn_host_daemon(
-            test_setup,
-            &src_sock,
-            "src",
-            &[
-                ("CLADEFSD_BUCKET", std::ffi::OsStr::new(&bucket_url)),
-                ("CLADEFSD_TOKEN", std::ffi::OsStr::new("1")),
-                ("CLADEFSD_ROOTS", src_roots.as_os_str()),
-                ("CLADEFSD_UPLOAD_INTERVAL", std::ffi::OsStr::new("3600")),
-            ],
-            2 << 30,
-        )?;
-        let _dst_daemon = spawn_host_daemon(
-            test_setup,
-            &dst_sock,
-            "dst",
-            &[
-                ("CLADEFSD_BUCKET", std::ffi::OsStr::new(&bucket_url)),
-                ("CLADEFSD_TOKEN", std::ffi::OsStr::new("1")),
-                ("CLADEFSD_ROOTS", dst_roots.as_os_str()),
-            ],
-            2 << 30,
-        )?;
+        let mut env = vec![
+            ("CLADEFSD_BUCKET", std::ffi::OsStr::new(&bucket_url)),
+            ("CLADEFSD_TOKEN", std::ffi::OsStr::new("1")),
+            ("CLADEFSD_ROOTS", src_roots.as_os_str()),
+            ("CLADEFSD_UPLOAD_INTERVAL", std::ffi::OsStr::new("3600")),
+        ];
+        if let Some(peers) = peers {
+            env.push(("CLADEFSD_PEER_ADDRESS", std::ffi::OsStr::new(&peers[0])));
+            env.push(("CLADEFSD_PEER_LOOPBACK", std::ffi::OsStr::new("1")));
+        }
+        let _src_daemon = spawn_host_daemon(test_setup, &src_sock, "src", &env, 2 << 30)?;
+        let mut env = vec![
+            ("CLADEFSD_BUCKET", std::ffi::OsStr::new(&bucket_url)),
+            ("CLADEFSD_TOKEN", std::ffi::OsStr::new("1")),
+            ("CLADEFSD_ROOTS", dst_roots.as_os_str()),
+        ];
+        if let Some(peers) = peers {
+            env.push(("CLADEFSD_PEER_ADDRESS", std::ffi::OsStr::new(&peers[1])));
+            env.push(("CLADEFSD_PEER_LOOPBACK", std::ffi::OsStr::new("1")));
+        }
+        let _dst_daemon = spawn_host_daemon(test_setup, &dst_sock, "dst", &env, 2 << 30)?;
         Ok((sockets, src_sock, dst_sock, _src_daemon, _dst_daemon))
     }
 
     impl TestDaxDiskVersion {
         fn run(&self, setup: &TestSetup) -> anyhow::Result<()> {
             let root = setup_rootfs(setup)?;
-            let (_sockets, src, dst, _writer_host, _reader_host) = hosts(setup)?;
+            let (_sockets, src, dst, _writer_host, _reader_host) = hosts(setup, None)?;
             let cell = create_disk_cell(&src, INITIAL)?;
             let ctrl = control(&src)?;
             let boot = |name: &str, socket: &Path, target: &str| -> anyhow::Result<_> {
@@ -447,6 +451,31 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
         }
     }
 
+    // Device dispatch must stay frozen until resume succeeds, even after a failed
+    // resume or a restore directly into Paused. An invalid host vsock command is
+    // closed entirely by the device, without the guest ever running a vCPU.
+    #[cfg(target_os = "linux")]
+    fn frozen_vsock(uds: &Path) -> anyhow::Result<UnixStream> {
+        use std::io::{ErrorKind, Read};
+        let mut stream = UnixStream::connect(uds)?;
+        stream.write_all(b"INVALID\n")?;
+        stream.set_read_timeout(Some(Duration::from_millis(200)))?;
+        let result = stream.read(&mut [0]);
+        ensure!(
+            matches!(&result, Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)),
+            "vsock processed a device event while paused: {result:?}"
+        );
+        Ok(stream)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn resumed_vsock(mut stream: UnixStream) -> anyhow::Result<()> {
+        use std::io::Read;
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        ensure!(stream.read(&mut [0])? == 0, "expected vsock to close the invalid command");
+        Ok(())
+    }
+
     impl TestDaxDiskLiveMigration {
         fn run(&self, test_setup: &TestSetup) -> anyhow::Result<()> {
             let root = setup_rootfs(test_setup)?;
@@ -455,7 +484,15 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             // disk's, with its copy-on-write headroom (board 15833, board 16478).
             let disk_capacity = cladefs::memory::disk_cell_capacity(INITIAL);
 
-            let (_sockets, src_sock, dst_sock, _src_daemon, _dst_daemon) = hosts(test_setup)?;
+            let peers = if self.post_copy {
+                let bind = || std::net::TcpListener::bind("127.0.0.1:0");
+                let (a, b) = (bind()?, bind()?);
+                Some([a.local_addr()?.to_string(), b.local_addr()?.to_string()])
+            } else {
+                None
+            };
+            let (_sockets, src_sock, dst_sock, mut src_daemon, _dst_daemon) =
+                hosts(test_setup, peers.as_ref())?;
             let src_ctrl = control(&src_sock)?;
             let dst_ctrl = control(&dst_sock)?;
 
@@ -508,7 +545,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             let uds_src = uds("daxdisk-mig", "src");
             let listen_src = listen(&uds_src, MIG_PORT)?;
             let mem_src = memory_socket("src");
-            let _src_mem = serve_forked_memory(&src_sock, v1, &mem_src)?;
+            let src_mem = serve_forked_memory(&src_sock, v1, &mem_src)?;
             let mut src_fc = Firecracker::spawn(dir, "src", &Vm::api_socket("src"), None, &[])?;
             src_fc.request(
                 "PUT",
@@ -549,6 +586,70 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
 
             // 3. Test `for_migration` Diff snapshot + abort-safe `Released` -> `Open` + resume.
             src_fc.request("PATCH", "/vm", &serde_json::json!({ "state": "Paused" }))?;
+            // A post-copy cutover must not persist RAM. Abandon it and take a Diff
+            // against the original base below. The destination needs the dirty pages
+            // from before this cutover as well as the writes after the abort.
+            if cfg!(target_os = "linux") {
+                let state = dir.join("post-copy.state");
+                let request = serde_json::json!({
+                    "snapshot_type": "Full",
+                    "snapshot_path": state,
+                    "for_migration": true,
+                    "post_copy": true,
+                });
+                for (key, value) in [
+                    ("for_migration", serde_json::json!(false)),
+                    ("snapshot_type", serde_json::json!("Diff")),
+                    ("mem_file_path", serde_json::json!(dir.join("unexpected.mem"))),
+                ] {
+                    let mut invalid = request.clone();
+                    invalid[key] = value;
+                    let err = src_fc.request("PUT", "/snapshot/create", &invalid).unwrap_err();
+                    ensure!(err.to_string().contains("Post-copy requires"), "{err:#}");
+                    ensure!(!state.try_exists()?, "invalid post-copy wrote VM state");
+                }
+                src_fc.request("PUT", "/snapshot/create", &request)?;
+                ensure!(state.metadata()?.len() > 0, "missing post-copy VM state");
+                let memory = src_ctrl.call(async |c| {
+                    c.list_versions(ListVersionsRequest {
+                        tenant: src_mem.tenant,
+                        cell: src_mem.id,
+                    })
+                    .await
+                })?;
+                ensure!(memory.versions.is_empty(), "post-copy created a RAM version");
+                if self.post_copy {
+                    let export = || {
+                        src_ctrl.call(async |c| {
+                            c.start_memory_post_copy(StartMemoryPostCopyRequest {
+                                tenant: src_mem.tenant,
+                                cell: src_mem.id,
+                            })
+                            .await
+                        })
+                    };
+                    let key = export()?.transfer;
+                    ensure!(
+                        key.len() == 32 && export()?.transfer == key,
+                        "export retry changed ticket"
+                    );
+                    let revoke = |transfer: Vec<u8>| {
+                        src_ctrl.call(async |c| {
+                            c.end_memory_post_copy(EndMemoryPostCopyRequest {
+                                tenant: src_mem.tenant,
+                                cell: src_mem.id,
+                                transfer: transfer.clone(),
+                            })
+                            .await
+                        })
+                    };
+                    let mut wrong = key.clone();
+                    wrong[0] ^= 1;
+                    ensure!(revoke(wrong).is_err(), "revoked a different export");
+                    revoke(key.clone())?;
+                    revoke(key)?;
+                }
+            }
             let diff1 = dir.join("diff1.mem");
             src_fc.request(
                 "PUT",
@@ -601,58 +702,191 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             src_fc.request("PATCH", "/cladefs/disk", &serde_json::json!({ "state": "Open" }))?;
             drop(reader);
             drop(stream);
+            #[cfg(target_os = "linux")]
+            let probe = frozen_vsock(&uds_src)?;
             src_fc.request("PATCH", "/vm", &serde_json::json!({ "state": "Resumed" }))?;
+            #[cfg(target_os = "linux")]
+            resumed_vsock(probe)?;
             let mut stream = src_fc.accept_within(&listen_src, Some(Duration::from_secs(120)))?;
             writeln!(stream, "continue-after-abort")?;
             let mut reader = BufReader::new(stream.try_clone()?);
             hear(&mut reader, "round2-ready")?;
 
-            // 4. Live migrate `src` -> `dst` on daemon B through the shared bucket!
+            // 4. Live migrate src to daemon B over peers or through the shared bucket.
             let uds_dst = uds("daxdisk-mig", "dst");
             let listen_dst = listen(&uds_dst, MIG_PORT)?;
             let mut dst_fc = Firecracker::spawn(dir, "dst", &Vm::api_socket("dst"), None, &[])?;
 
+            let live_plan = if let Some(peers) = &peers {
+                use std::io::Read as _;
+                let mut secret = vec![0; 32];
+                std::fs::File::open("/dev/urandom")?.read_exact(&mut secret)?;
+                let plan = CellHandover {
+                    source_memory_cell: src_mem.id,
+                    tenant: disk_src.0,
+                    secret,
+                    cells: vec![HandoverCell {
+                        cell: disk_src.1,
+                        source_token: 1,
+                        target_token: 2,
+                        target_wal: vec![],
+                        committed: 0,
+                        writer_epoch: 0,
+                    }],
+                };
+                src_ctrl.call(async |c| {
+                    c.allow_cell_pre_copy(AllowCellPreCopyRequest { plan: Some(plan.clone()) })
+                        .await
+                })?;
+                let warm = dst_ctrl.call(async |c| {
+                    c.pre_copy_cell_handover(PreCopyCellHandoverRequest {
+                        plan: Some(plan.clone()),
+                        peer: peers[0].clone(),
+                        max_rounds: 2,
+                        stop_below_bytes: 0,
+                    })
+                    .await
+                })?;
+                ensure!(warm.rounds == 2 && warm.reused_bytes > 0, "no live disk reuse: {warm:?}");
+                Some(plan)
+            } else {
+                None
+            };
+
             src_fc.request("PATCH", "/vm", &serde_json::json!({ "state": "Paused" }))?;
             let snap_mig2 = dir.join("mig2.state");
             let diff2 = dir.join("diff2.mem");
-            src_fc.request(
-                "PUT",
-                "/snapshot/create",
-                &serde_json::json!({
-                    "snapshot_type": "Diff",
-                    "snapshot_path": snap_mig2,
-                    "mem_file_path": diff2,
-                    "for_migration": true,
-                }),
-            )?;
+            let transfer = if self.post_copy {
+                src_fc.request(
+                    "PUT",
+                    "/snapshot/create",
+                    &serde_json::json!({
+                        "snapshot_type": "Full", "snapshot_path": snap_mig2,
+                        "for_migration": true, "post_copy": true,
+                    }),
+                )?;
+                Some(
+                    src_ctrl
+                        .call(async |c| {
+                            c.start_memory_post_copy(StartMemoryPostCopyRequest {
+                                tenant: src_mem.tenant,
+                                cell: src_mem.id,
+                            })
+                            .await
+                        })?
+                        .transfer,
+                )
+            } else {
+                src_fc.request(
+                    "PUT",
+                    "/snapshot/create",
+                    &serde_json::json!({
+                        "snapshot_type": "Diff",
+                        "snapshot_path": snap_mig2,
+                        "mem_file_path": diff2,
+                        "for_migration": true,
+                    }),
+                )?;
+                None
+            };
             crate::dax_oracle::assert_handed_over(&src_sock, disk_src_id, "mig2-handover")?;
+            let quiesced = if self.post_copy {
+                Some(src_ctrl.call(async |c| {
+                    c.quiesce_cell_handover(QuiesceCellHandoverRequest {
+                        tenant: disk_src.0,
+                        cell: disk_src.1,
+                        source_token: 1,
+                    })
+                    .await
+                })?)
+            } else {
+                None
+            };
             src_fc.request(
                 "PATCH",
                 "/cladefs/disk",
                 &serde_json::json!({ "state": "Released" }),
             )?;
 
-            src_ctrl.call(async |c| {
-                c.sync_cell(SyncCellRequest { tenant: disk_src.0, cell: disk_src.1 }).await
-            })?;
-            dst_ctrl.call(async |c| {
-                c.create_cell(CreateCellRequest {
-                    capacity: INITIAL,
-                    tenant: disk_src.0,
-                    cell: disk_src.1,
-                    kind: cladefs::cladefsd::control::proto::CellKind::Disk.into(),
-                    ..Default::default()
-                })
-                .await
-            })?;
-            dst_ctrl.call(async |c| {
-                c.place_cell(PlaceCellRequest { tenant: disk_src.0, cell: disk_src.1, token: 2 })
+            let handover = if let (Some(quiesced), Some(ticket), Some(peers)) =
+                (quiesced, &transfer, &peers)
+            {
+                let mut plan = live_plan.context("missing live disk plan")?;
+                plan.cells[0].committed = quiesced.committed;
+                plan.cells[0].writer_epoch = quiesced.writer_epoch;
+                let started = src_ctrl.call(async |c| {
+                    c.start_cell_handover(StartCellHandoverRequest {
+                        plan: Some(plan.clone()),
+                        transfer: ticket.clone(),
+                    })
                     .await
-            })?;
+                })?;
+                let installed = dst_ctrl.call(async |c| {
+                    c.receive_cell_handover(ReceiveCellHandoverRequest {
+                        plan: Some(plan.clone()),
+                        peer: peers[0].clone(),
+                        digests: started.digests,
+                    })
+                    .await
+                })?;
+                ensure!(installed.reused_bytes > 0, "no live disk bytes survived cutover");
+                Some((plan, installed.receipt, peers[1].clone()))
+            } else {
+                src_ctrl.call(async |c| {
+                    c.sync_cell(SyncCellRequest { tenant: disk_src.0, cell: disk_src.1 }).await
+                })?;
+                dst_ctrl.call(async |c| {
+                    c.create_cell(CreateCellRequest {
+                        capacity: INITIAL,
+                        tenant: disk_src.0,
+                        cell: disk_src.1,
+                        kind: cladefs::cladefsd::control::proto::CellKind::Disk.into(),
+                        ..Default::default()
+                    })
+                    .await
+                })?;
+                dst_ctrl.call(async |c| {
+                    c.place_cell(PlaceCellRequest {
+                        tenant: disk_src.0,
+                        cell: disk_src.1,
+                        token: 2,
+                    })
+                    .await
+                })?;
 
+                None
+            };
             let mem_dst = memory_socket("dst");
-            let _dst_mem =
-                serve_forked_memory_with_diffs(&dst_sock, v1, &mem_dst, &[diff1, diff2])?;
+            let dst_mem = if let (Some(peers), Some(ticket)) = (&peers, &transfer) {
+                let made = dst_ctrl.call(async |c| {
+                    c.create_cell(CreateCellRequest {
+                        kind: cladefs::cladefsd::control::proto::CellKind::Memory.into(),
+                        capacity: u64::from(RAM_MIB) << 20,
+                        ..Default::default()
+                    })
+                    .await
+                })?;
+                let (uid, gid) = crate::vm::jail_user()?.unzip();
+                let socket = mem_dst.to_str().context("memory socket")?.to_owned();
+                dst_ctrl.call(async |c| {
+                    c.serve_post_copy_memory(ServePostCopyMemoryRequest {
+                        target: Some(ServeMemoryRequest {
+                            tenant: made.tenant,
+                            cell: made.cell,
+                            uid,
+                            gid,
+                            socket,
+                            ..Default::default()
+                        }),
+                        peer: peers[0].clone(),
+                        transfer: ticket.clone(),
+                    })
+                    .await
+                })?;
+                cladefs::CellId { tenant: made.tenant, id: made.cell }
+            } else {
+                serve_forked_memory_with_diffs(&dst_sock, v1, &mem_dst, &[diff1, diff2])?
+            };
             let disk_dst_ref = cladefs::CellId { tenant: disk_src.0, id: disk_src.1 }.to_string();
             dst_fc.request(
                 "PUT",
@@ -673,8 +907,66 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                     )?,
                 }),
             )?;
+            if transfer.is_some() {
+                // The verification fault loop reads only the local image. It
+                // must leave unresolved RAM to the post-copy installer.
+                match crate::dax_oracle::query_disk_dax(&dst_sock, disk_src_id, false) {
+                    Err(err)
+                        if err
+                            .downcast_ref::<cladefs::Error>()
+                            .is_some_and(|e| e.errno() == Some(cladefs::Errno::EBUSY)) => {}
+                    Err(err) => return Err(err),
+                    Ok(report) => ensure!(report.mismatched_pages == 0, "dirty restored DAX"),
+                }
+            }
+            #[cfg(target_os = "linux")]
+            let probe = frozen_vsock(&uds_dst)?;
             dst_fc.request("PATCH", "/vm", &serde_json::json!({ "state": "Resumed" }))?;
+            #[cfg(target_os = "linux")]
+            resumed_vsock(probe)?;
 
+            if let Some(ticket) = &transfer {
+                let arrived = dst_ctrl.call(async |c| {
+                    c.wait_memory_post_copy(WaitMemoryPostCopyRequest {
+                        tenant: dst_mem.tenant,
+                        cell: dst_mem.id,
+                        transfer: ticket.clone(),
+                    })
+                    .await
+                })?;
+                crate::dax_oracle::assert_clean_disk_dax(
+                    &dst_sock,
+                    disk_src_id,
+                    "post-copy complete",
+                )?;
+                let (plan, receipt, peer) = handover.context("missing disk hand-over")?;
+                src_ctrl.call(async |c| {
+                    c.finish_vm_migration(FinishVmMigrationRequest {
+                        plan: Some(plan),
+                        transfer: ticket.clone(),
+                        receiver: arrived.receiver,
+                        receipt,
+                        peer,
+                    })
+                    .await
+                })?;
+                let busy = src_ctrl
+                    .call(async |c| {
+                        c.finish_host_migration(FinishHostMigrationRequest {
+                            transfers: vec![ticket.clone()],
+                        })
+                        .await
+                    })
+                    .unwrap_err();
+                ensure!(busy.errno() == Some(cladefs::Errno::EBUSY), "live source: {busy}");
+                for (ctrl, mem) in [(&src_ctrl, src_mem), (&dst_ctrl, dst_mem)] {
+                    let list = ctrl.call(async |c| {
+                        c.list_versions(ListVersionsRequest { tenant: mem.tenant, cell: mem.id })
+                            .await
+                    })?;
+                    ensure!(list.versions.is_empty(), "migration persisted RAM on {mem}");
+                }
+            }
             // Source releases the migrated cell completely after destination starts.
             drop(reader);
             drop(stream);
@@ -683,6 +975,32 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                 c.drop_cell(DropCellRequest { tenant: disk_src.0, cell: disk_src.1 }).await
             })?;
 
+            if let Some(ticket) = transfer {
+                // The VM process has exited. The daemon may still be unregistering it.
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                loop {
+                    match src_ctrl.call(async |c| {
+                        c.finish_host_migration(FinishHostMigrationRequest {
+                            transfers: vec![ticket.clone()],
+                        })
+                        .await
+                    }) {
+                        Ok(_) => break,
+                        Err(e)
+                            if e.errno() == Some(cladefs::Errno::EBUSY)
+                                && std::time::Instant::now() < deadline =>
+                        {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                // Remove the entire peer before touching cold RAM. A late
+                // request to the source must not be necessary even for pages
+                // that never faulted while the destination was live.
+                src_daemon.kill()?;
+                src_daemon.wait()?;
+            }
             let mut dst_stream =
                 dst_fc.accept_within(&listen_dst, Some(Duration::from_secs(120)))?;
             writeln!(dst_stream, "dst")?;
@@ -704,6 +1022,10 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
     }
 
     impl Test for TestDaxDiskLiveMigration {
+        fn linux_only(&self) -> Option<&'static str> {
+            self.post_copy.then_some("post-copy requires Firecracker userfaultfd")
+        }
+
         fn should_run(&self) -> ShouldRun {
             cladefs_guest_should_run()
         }
@@ -970,9 +1292,18 @@ mod guest {
             write_file("/mnt/round2", &round2, true);
             write_file("/mnt/dirty-mig", &dirty_mig, false);
 
+            // A private buffer with no file counterpart. Check it against a
+            // newly generated pattern after the source process has exited.
+            let mut ram = pattern(8 * MIB as usize, 0x37);
+            ram[2 * MIB as usize..4 * MIB as usize].fill(0);
+            std::hint::black_box(&mut ram);
+
             // Resumed on `dst`!
             let (dst_who, mut stream) = hand_off(MIG_PORT, stream, "round2-ready");
             assert_eq!(dst_who, "dst");
+            let mut expected = pattern(ram.len(), 0x37);
+            expected[2 * MIB as usize..4 * MIB as usize].fill(0);
+            assert!(ram == expected, "private guest RAM changed during migration");
             assert_eq!(disk_bytes(), INITIAL, "dst disk size");
             verify_file("/mnt/base", &base_data);
             verify_file("/mnt/round1", &round1);

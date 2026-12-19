@@ -44,7 +44,7 @@ pub use handler::{
     Budget, DiffOverlay, Limits, Listening, open_diff_files, serve, serve_with_diffs,
     serve_with_diffs_cancellable,
 };
-pub(crate) use handler::{LiveBackendHandle, LiveBackends};
+pub(crate) use handler::{LiveBackendHandle, LiveBackends, serve_from};
 pub use window::{DaxMismatchSample, DaxVerifyReport, Window, Windows};
 
 #[doc(hidden)]

@@ -282,7 +282,12 @@ pub fn test_cases() -> Vec<TestCase> {
         TestCase::new(
             "dax-disk-live-migration",
             &[Tag::E2e, Tag::Nightly],
-            Box::new(TestDaxDiskLiveMigration),
+            Box::new(TestDaxDiskLiveMigration { post_copy: false }),
+        ),
+        TestCase::new(
+            "dax-disk-post-copy",
+            &[Tag::E2e, Tag::Nightly],
+            Box::new(TestDaxDiskLiveMigration { post_copy: true }),
         ),
         TestCase::new(
             "dax-disk-fio-powerloss-xfs",
@@ -703,6 +708,7 @@ mod tests {
                 ("cells-per-host-dax", LINUX_ONLY_HOST_MEASURES),
                 ("cells-per-host-dax-zygote", LINUX_ONLY_HOST_MEASURES),
                 ("dax-disk-version", "Firecracker KVM read-only pmem slots"),
+                ("dax-disk-post-copy", "post-copy requires Firecracker userfaultfd"),
                 ("pgbench-ext4-loop-writeback", looped),
                 ("pgbench-ext4-loop-unsafe", looped),
                 ("live-migration-ephemeral-multi-hop", LINUX_ONLY_TAP),

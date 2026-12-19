@@ -32,6 +32,13 @@ syntax = "proto3";
 package cladefs.peer.v1;
 
 service Peer {
+  // A reserved closed cell. The source never accepts a path from the peer.
+  rpc ReadCellTail(ReadCellTailRequest) returns (stream CellTailChunk);
+  rpc CheckCellHandover(CheckCellHandoverRequest) returns (CheckCellHandoverResponse);
+  // Read a paused guest RAM range. The initial zero-length request checks the
+  // entire guest layout and binds one receiver before any vCPU can run.
+  rpc ReadGuestRam(ReadGuestRamRequest) returns (ReadGuestRamResponse);
+
   // The stored bytes of a part of an object of the bucket: from this host's memory or part cache,
   // or fetched from the bucket once, however many hosts ask at once, and kept. NOT_FOUND if this
   // host has no such part: the object gone, or holding no part of that number. INVALID_ARGUMENT
@@ -282,3 +289,50 @@ message GetPartResponse {
   // Its stored bytes.
   bytes bytes = 1;
 }
+
+message RamRegion {
+  uint64 offset = 1;
+  uint64 size = 2;
+  optional uint64 guest_phys_addr = 3;
+}
+
+message ReadGuestRamRequest {
+  bytes transfer = 1;
+  bytes receiver = 2;
+  string site = 3;
+  uint64 tenant = 4;
+  repeated RamRegion layout = 5;
+  uint64 offset = 6;
+  uint32 length = 7;
+  bool omit_zero_blocks = 8;
+}
+
+message ReadGuestRamResponse {
+  bytes data = 1;
+  // Bit i omits the i-th 4096-byte block from data. A missing bit means
+  // the corresponding block must be present, including in older replies.
+  uint32 zero_blocks = 2;
+}
+
+message ReadCellTailRequest {
+  string site = 1;
+  uint64 tenant = 2;
+  uint64 cell = 3;
+  bytes secret = 4;
+  bool live = 5; // granted by AllowCellPreCopy, never authoritative
+  bytes have = 6; // concatenated SHA-256 fingerprints of staged chunks
+}
+message CellTailChunk {
+  Formats versions = 1;
+  MigrateFileRequest piece = 2;
+  bytes digest = 3;
+  uint32 reused = 4; // length of a matching chunk, no payload
+}
+message CheckCellHandoverRequest {
+  string site = 1;
+  uint64 tenant = 2;
+  uint64 cell = 3;
+  uint64 token = 4;
+  bytes receiver = 5;
+}
+message CheckCellHandoverResponse {}

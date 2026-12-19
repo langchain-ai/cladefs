@@ -1381,6 +1381,11 @@ impl OpenCell {
         self.uploader.as_ref().is_some_and(|uploader| uploader.wal_drains())
     }
 
+    /// The bucket taking behind this live connection, once it has a writer.
+    pub fn writer_epoch(&self) -> Option<u64> {
+        self.uploader.as_ref()?.writer_epoch()
+    }
+
     /// Returns the durable volume UUIDv7 currently recorded on this cell's bucket head, if any.
     pub fn wal_id(&self) -> Option<[u8; 16]> {
         self.uploader.as_ref().and_then(|uploader| uploader.wal_id())

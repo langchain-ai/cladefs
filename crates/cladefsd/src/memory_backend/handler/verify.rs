@@ -242,6 +242,11 @@ impl Vm {
         cell: &Arc<OpenCell>,
         allow_mismatch: bool,
     ) -> Result<Result<window::DaxVerifyReport, Errno>, String> {
+        // The scan takes over userfaultfd and can only resolve RAM from
+        // the local image. It must not serve zeros for still-remote pages.
+        if self.incoming.is_some() {
+            return Ok(Err(Errno::EBUSY));
+        }
         let index = match self.disk_mut(device, cell) {
             Ok((index, _)) => index,
             Err(errno) => return Ok(Err(errno)),

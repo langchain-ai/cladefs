@@ -116,6 +116,16 @@ impl Vm {
     /// a VM restored from the version maps its windows from; then each range of them mapped anew
     /// from the image, shared again, as its windows' budget allows.
     pub(super) fn persist(&mut self, asked: PersistAsked) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        if self.incoming.is_some() {
+            let result = serde_json::json!({"error": "RAM transfer still in progress"});
+            return protocol::send(
+                &self.writer.lock().unwrap(),
+                &ToVmm::Persisted { id: asked.id, result },
+                &[],
+            )
+            .map_err(|err| err.to_string());
+        }
         let _deadline =
             Deadline::arm(&self.runtime, &self.peer, &self.writer, self.persist_deadline)
                 .map_err(|err| format!("a persist's deadline: {err}"))?;

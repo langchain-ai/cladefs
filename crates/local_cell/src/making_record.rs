@@ -234,6 +234,7 @@ pub fn remove<D: Dir>(dir: &D) -> Result<(), Error> {
 mod tests {
     use super::*;
     use bucket_cell::cell::Kind;
+    use bucket_cell::layout::{STORAGE_LOCAL_PUNCH_TAIL, STORAGE_TRANSFER};
     use bucket_cell::record::Made;
     use formats::gates::{CURRENT_STORAGE, OLDEST_STORAGE};
 
@@ -257,10 +258,9 @@ mod tests {
         MakingRecord::of(CELL, (&planned(Made::Root), storage), None).expect("a root's record")
     }
 
-    fn fork() -> MakingRecord {
+    fn fork(storage: u32) -> MakingRecord {
         let head = planned(Made::Forking { origin: ORIGIN, version: VERSION });
-        MakingRecord::of(CELL, (&head, CURRENT_STORAGE), Some((VERSION, ORIGIN)))
-            .expect("a fork's record")
+        MakingRecord::of(CELL, (&head, storage), Some((VERSION, ORIGIN))).expect("a fork's record")
     }
 
     struct Makings;
@@ -270,9 +270,12 @@ mod tests {
 
         fn write() -> Vec<(&'static str, Vec<u8>)> {
             vec![
-                ("root", root(CURRENT_STORAGE).encode()),
+                // The original cases contain layout 41 heads, frozen at storage 9.
+                ("root", root(STORAGE_LOCAL_PUNCH_TAIL).encode()),
                 ("root-oldest-storage", root(OLDEST_STORAGE).encode()),
-                ("fork", fork().encode()),
+                ("fork", fork(STORAGE_LOCAL_PUNCH_TAIL).encode()),
+                ("root-storage-10", root(STORAGE_TRANSFER).encode()),
+                ("fork-storage-10", fork(STORAGE_TRANSFER).encode()),
             ]
         }
 
@@ -280,7 +283,13 @@ mod tests {
             assert_eq!(version, 1);
             let record = MakingRecord::decode(bytes).map_err(|err| format!("{err:#}"))?;
             let head = record.head().map_err(|err| format!("{err:#}"))?;
-            Ok(format!("{record:#?}\n{head:#?}"))
+            let text = format!("{record:#?}\n{head:#?}");
+            // A pre-42 head had no transfer field in its frozen debug output.
+            // Only the absent value may be omitted from that rendering.
+            if record.storage < STORAGE_TRANSFER {
+                return Ok(text.replace("\n    transfer: None,", ""));
+            }
+            Ok(text)
         }
 
         fn read(_case: &str, bytes: &[u8]) -> Result<(), String> {
@@ -300,7 +309,8 @@ mod tests {
     /// A newer build's fields, of the record and of its fork, kept through a decode and an encode.
     #[test]
     fn fields_it_does_not_know_are_kept() {
-        let mut json: serde_json::Value = serde_json::from_slice(&fork().encode()).unwrap();
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&fork(CURRENT_STORAGE).encode()).unwrap();
         json["later"] = serde_json::json!({"a": [1, 2]});
         json["fork"]["later_too"] = serde_json::json!("x");
         let record = MakingRecord::decode(&serde_json::to_vec(&json).unwrap()).unwrap();
@@ -314,7 +324,7 @@ mod tests {
     /// is told it is made.
     #[test]
     fn a_power_loss_leaves_a_record_whole_or_none() {
-        let record = fork();
+        let record = fork(CURRENT_STORAGE);
         let (mut whole, mut none) = (0, 0);
         for seed in 0..64u64 {
             for failing in 0..16u64 {
@@ -358,7 +368,8 @@ mod tests {
             let said = format!("{err:#}");
             assert!(said.contains(why), "{why}: refused saying {said}");
         };
-        let fork: serde_json::Value = serde_json::from_slice(&fork().encode()).unwrap();
+        let fork: serde_json::Value =
+            serde_json::from_slice(&fork(CURRENT_STORAGE).encode()).unwrap();
         let root: serde_json::Value =
             serde_json::from_slice(&root(CURRENT_STORAGE).encode()).unwrap();
         let with = |mut json: serde_json::Value, path: &[&str], value: serde_json::Value| {

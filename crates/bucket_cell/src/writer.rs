@@ -1508,7 +1508,11 @@ impl<B: Bucket> Writer<B> {
     pub async fn held_for_handoff(&self) -> Option<Held> {
         let held = self.held.lock().await;
         let inner = self.inner();
-        if inner.stopped.is_some() || inner.uncounted_pub.is_some() || inner.wal_uncertain {
+        if held.head.transfer.is_some()
+            || inner.stopped.is_some()
+            || inner.uncounted_pub.is_some()
+            || inner.wal_uncertain
+        {
             return None;
         }
         let expected_next =

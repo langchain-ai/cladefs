@@ -28,6 +28,7 @@ const UFFDIO_REGISTER: u64 = ioc(IOC_READ_WRITE, 0x00, size_of::<Register>());
 const UFFDIO_UNREGISTER: u64 = ioc(IOC_READ, 0x01, size_of::<Range>());
 const UFFDIO_WAKE: u64 = ioc(IOC_READ, 0x02, size_of::<Range>());
 const UFFDIO_COPY: u64 = ioc(IOC_READ_WRITE, 0x03, size_of::<Copy>());
+const UFFDIO_ZEROPAGE: u64 = ioc(IOC_READ_WRITE, 0x04, size_of::<ZeroPage>());
 const UFFDIO_WRITEPROTECT: u64 = ioc(IOC_READ_WRITE, 0x06, size_of::<WriteProtect>());
 const UFFDIO_CONTINUE: u64 = ioc(IOC_READ_WRITE, 0x07, size_of::<Continue>());
 /// `UFFDIO_REGISTER_MODE_WP`.
@@ -66,6 +67,13 @@ struct Copy {
     len: u64,
     mode: u64,
     copy: i64,
+}
+
+#[repr(C)]
+struct ZeroPage {
+    range: Range,
+    mode: u64,
+    zeropage: i64,
 }
 
 #[repr(C)]
@@ -135,6 +143,9 @@ pub(super) trait Userfaultfd: Send + Sync {
     /// The next page fault, waiting up to `timeout_ms` for one, or for `also` to be readable, if
     /// given. Other events (such as `UFFD_EVENT_REMAP`) are passed over as [`Next::Nothing`].
     fn next(&self, timeout_ms: i32, also: Option<BorrowedFd<'_>>) -> io::Result<Next>;
+
+    /// Maps the kernel zero page into a missing anonymous range and wakes waiters.
+    fn zero(&self, start: u64, len: u64) -> io::Result<()>;
 
     /// Installs a private copy of `bytes` at `start` (`UFFDIO_COPY`): `EEXIST` of a page there
     /// already.
@@ -298,6 +309,11 @@ impl Userfaultfd for Kernel {
         let wp = msg.flags & UFFD_PAGEFAULT_FLAG_WP != 0;
         let minor = msg.flags & UFFD_PAGEFAULT_FLAG_MINOR != 0;
         Ok(Next::Fault(Fault { address: msg.address, wp, minor }))
+    }
+
+    fn zero(&self, start: u64, len: u64) -> io::Result<()> {
+        let mut arg = ZeroPage { range: Range { start, len }, mode: 0, zeropage: 0 };
+        self.ioctl(UFFDIO_ZEROPAGE, (&mut arg as *mut ZeroPage).cast())
     }
 
     fn copy_with(&self, start: u64, bytes: &[u8], install: Install) -> io::Result<()> {

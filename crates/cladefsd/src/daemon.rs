@@ -309,6 +309,9 @@ pub struct Daemon {
     /// without killing its VM process.
     #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
     pub(super) memory_backends: crate::memory_backend::LiveBackends,
+    /// Simulated VMMs use the same exports without a userfaultfd listener.
+    #[cfg(madsim)]
+    pub(crate) ram_exports: crate::post_copy::Exports,
     /// Active VM connection reports for `GetStats` and `/metrics`.
     pub(super) stats_reports: Mutex<Vec<Weak<stats::Report>>>,
     /// Process memory budget and RSS/CPU sample state.
@@ -412,6 +415,8 @@ const _: () = {
             fuse,
             #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
             memory_backends,
+            #[cfg(madsim)]
+            ram_exports,
             stats_reports,
             process,
             stats_written,
@@ -487,6 +492,8 @@ const _: () = {
         assert_send_sync(fuse);
         #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
         assert_send_sync(memory_backends);
+        #[cfg(madsim)]
+        assert_send_sync(ram_exports);
         assert_send_sync(stats_reports);
         assert_send_sync(process);
         assert_send_sync(stats_written);
@@ -574,6 +581,8 @@ impl Daemon {
             fuse: crate::fuse::State::default(),
             #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
             memory_backends: crate::memory_backend::LiveBackends::new(),
+            #[cfg(madsim)]
+            ram_exports: crate::post_copy::Exports::default(),
             stats_reports: Mutex::new(Vec::new()),
             process: process::State::new(),
             stats_written: AtomicU64::new(0),

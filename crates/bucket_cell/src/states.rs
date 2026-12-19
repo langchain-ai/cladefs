@@ -306,7 +306,11 @@ pub(crate) async fn create(
 /// holder the writer's, not deleted, not shredded (a shred keeps the epoch). What a GET counting a
 /// writer's write finds it so for (doc-33, Acknowledge).
 pub fn still_taken(record: &Record, (epoch, holder): (u64, u64)) -> bool {
-    record.epoch == epoch && record.holder == holder && !record.deleted() && !record.shredded
+    record.epoch == epoch
+        && record.holder == holder
+        && !record.deleted()
+        && !record.shredded
+        && !record.transfer.as_ref().is_some_and(|t| t.decision() == Some(layout::Decision::Accept))
 }
 
 /// Counts what the writer of `epoch`, `holder`, of `cell`, wrote before this was called, every
@@ -323,7 +327,36 @@ pub async fn count(bucket: &impl Bucket, cell: CellId, taking: (u64, u64)) -> Re
     };
     let record = Record::decode(cell, &object.bytes)?;
     match still_taken(&record, taking) {
-        true => Ok(()),
+        true => {
+            let Some(transfer) = &record.transfer else { return Ok(()) };
+            // A decision fences the whole group at once. The coordinator is
+            // cleared last, after every member has changed its own record.
+            let &(id, _) = transfer.members().first().ok_or(Error::Fenced)?;
+            if id == cell.id {
+                return Ok(());
+            }
+            let anchor = CellId { id, ..cell };
+            let current = crate::head::live_record(bucket, anchor).await?;
+            if let Some(other) = current.as_ref().and_then(|head| head.transfer.as_ref())
+                && other.group() == transfer.group()
+                && other.members() == transfer.members()
+            {
+                return if other.decision() == Some(layout::Decision::Accept) {
+                    Err(Error::Fenced)
+                } else {
+                    Ok(())
+                };
+            }
+            // An abort might have been fully published between the two
+            // reads. Only a fresh, unreserved taking can prove that.
+            let now = bucket::get(bucket, &layout::head(cell)).await?.ok_or(Error::Fenced)?;
+            let now = Record::decode(cell, &now.bytes)?;
+            if now.transfer.is_none() && still_taken(&now, taking) {
+                Ok(())
+            } else {
+                Err(Error::Fenced)
+            }
+        }
         false => {
             #[cfg(feature = "full")]
             crate::buggify::probe("bucket_head_fenced");
