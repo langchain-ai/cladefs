@@ -34,6 +34,7 @@ for the libmachine path.
   - [Encryption, KMS backends, and shredding](#encryption-kms-backends-and-shredding)
   - [Peer networking and sites](#peer-networking-and-sites)
 - [Part III: Integrator Guide](#part-iii-integrator-guide)
+  - [LangSmith sandbox persistence](#langsmith-sandbox-persistence)
   - [Per-host VM manager setup and isolation](#per-host-vm-manager-setup-and-isolation)
   - [Booting a VM: memory cell, extent-device streams, and DAX pmem windows](#booting-a-vm-memory-cell-extent-device-streams-and-dax-pmem-windows)
   - [Snapshotting and restoring across hosts](#snapshotting-and-restoring-across-hosts)
@@ -711,6 +712,31 @@ daemon's errno to returned errors (`errors.Is(err, syscall.ENOENT)`):
 ```sh
 go get "github.com/semistrict/cladefs/go@${CLADEFS_COMMIT:?set the daemon commit}"
 ```
+
+## LangSmith sandbox persistence
+
+For a normal LangSmith sandbox, **the disk persists across stops. Saving RAM is opt-in.**
+`sandbox-host` chooses whether to save memory when it stops the VM. It can use a
+bucket-backed memory cell with `ServeMemory` in either case.
+
+| Operation | What happens to the disk and RAM |
+| --- | --- |
+| Run | Disk writes follow the cell's configured durability and upload in the background. Guest writes to RAM stay private to the VM process. Serving memory does not stream those writes to the bucket. |
+| Stop (default) | Keep the disk. Skip the memory snapshot and discard the VM's RAM. The next start boots from the disk with fresh RAM. |
+| Stop and save memory | Pause the VM, [take a persistent snapshot](#snapshotting-and-restoring-across-hosts) and keep the Firecracker state file. Wait for `SyncCell` on both disk and memory before relying on the bucket for restore. |
+| Live migration (required behavior) | Resume the same running VM on a peer. Transfer live RAM directly between hosts. Migration alone must never cause a RAM upload, even after resume. Disk uploads can continue in the background. |
+
+**Current limitation.** [Bucket-backed migration](#live-migration-of-bucket-backed-cells)
+can upload a memory version and waits for outstanding disk uploads. It does not yet meet
+the LangSmith live migration contract.
+
+The `cladefsd` memory governor budgets the shared pages that back guest mappings. Private
+pages count against the VM process. Allow for both when sizing a host.
+
+With LangSmith `persistent=false`, both the sandbox's disk changes and its RAM stay local.
+The `ephemeral` flag on `CreateCell` applies to one cell. For example, an
+[ephemeral memory cell](#host-local-suspendresume-zero-bucket-uploads) can checkpoint RAM
+on the host's disk without uploading it.
 
 ## Per-host VM manager setup and isolation
 
