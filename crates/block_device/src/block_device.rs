@@ -1336,6 +1336,21 @@ impl BlockDevice {
         reclaim.dying.clone()
     }
 
+    /// Returns a snapshot of every currently queued `reclaim.dying` extent regardless of the
+    /// `DYING_KEPT` batch threshold (ignoring `active_runs` so a caller holding a [`PinnedRuns`]
+    /// lease can privatize live mapped pages of every dying extent before releasing the lease,
+    /// closing any race with a concurrent [`Self::reclaim_deferred_dying`] loop).
+    pub fn dying_extents(&self) -> Vec<ExtentId> {
+        if self.window.is_some() {
+            return Vec::new();
+        }
+        let reclaim = self.reclaim();
+        if reclaim.failed || reclaim.dying.is_empty() {
+            return Vec::new();
+        }
+        reclaim.dying.clone()
+    }
+
     /// Returns `true` when deferred dying extents are ready to reclaim off the demand critical
     /// path (`active_runs == 0` and dying count reached the free threshold; review 393 #2377).
     pub fn has_deferred_dying(&self) -> bool {

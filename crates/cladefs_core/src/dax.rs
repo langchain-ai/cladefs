@@ -1571,9 +1571,10 @@ impl Window {
     }
 
     /// Maps as [`Window::map_as`] says, from `source`'s byte `source_offset`, with the window's
-    /// lock held and its stage's change begun; returns composed slabs removed, to be dropped only
-    /// once the stage change has been sent, and records any composed host pages in
-    /// `pending_composed` for unlocked eager installation.
+    /// lock held and its stage's change begun; returns composed slabs and replaced sources removed,
+    /// to be dropped only once the stage change has been sent (so quarantine parks any last-owned
+    /// source slabs behind those unmaps), and records any composed host pages in `pending_composed`
+    /// for unlocked eager installation.
     #[allow(clippy::too_many_arguments)]
     fn map_locked(
         self: &Arc<Self>,
@@ -1584,10 +1585,10 @@ impl Window {
         len: u64,
         private: Private,
         pending_composed: &mut BTreeMap<u64, Vec<ComposeSlice>>,
-    ) -> Vec<PartSlab> {
+    ) -> DeferredDrops {
         let ps = page_size();
-        let Some(span) = Span::of(offset, len) else { return Vec::new() };
-        let (dropped, forgotten) = self.place(state, span, source, source_offset, private);
+        let Some(span) = Span::of(offset, len) else { return DeferredDrops::default() };
+        let (slabs, forgotten) = self.place(state, span, source, source_offset, private);
         let (h_start, h_end) = (offset - offset % ps, span.end.next_multiple_of(ps));
         if let Some(stage) = self.stage() {
             stage.window_mapped(offset, len);
@@ -1595,8 +1596,8 @@ impl Window {
         // Its pages in memory are mapped now, so that the guest's first accesses to them do not
         // fault. cladefs: but where a private page stays.
         self.install_collecting_composed(state, h_start, h_end, Some(pending_composed));
-        self.unmapped(state, forgotten);
-        dropped
+        self.unmapped(state, &forgotten);
+        DeferredDrops { slabs, sources: forgotten }
     }
 
     /// cladefs: maps each of `pieces`, in order, as [`Window::map_as`] maps the guest's `MAP`, in
@@ -1616,13 +1617,14 @@ impl Window {
             let _change = self.change();
             let mut mapped_runs: Vec<Range<u64>> = Vec::new();
             let mut anew: Vec<Range<u64>> = Vec::new();
-            let mut dropped = Vec::new();
+            let mut dropped = DeferredDrops::default();
             for Piece { offset, source, source_offset, len } in pieces {
                 let Some(span) = Span::of(offset, len) else { continue };
                 let (removed, forgotten) =
                     self.place(&mut state, span, source, source_offset, private);
-                dropped.extend(removed);
-                self.unmapped(&state, forgotten);
+                self.unmapped(&state, &forgotten);
+                dropped.slabs.extend(removed);
+                dropped.sources.extend(forgotten);
                 match mapped_runs.last_mut() {
                     Some(run) if offset >= run.start && offset <= run.end => {
                         run.end = run.end.max(span.end);
@@ -1700,7 +1702,7 @@ impl Window {
             let Some(starts) = state.by_source.get(&source) else { return Vec::new() };
             let ranges: Vec<Range<u64>> =
                 starts.iter().map(|start| *start..state.mappings[start].end).collect();
-            let mut dropped = Vec::new();
+            let mut dropped = DeferredDrops::default();
             for range in &ranges {
                 let len = range.end - range.start;
                 if rules().free_maps_zeros {
@@ -1750,7 +1752,7 @@ impl Window {
             if ranges.len() > 1 {
                 ranges.sort_unstable_by_key(|range| range.start);
             }
-            let mut dropped = Vec::new();
+            let mut dropped = DeferredDrops::default();
             for range in &ranges {
                 let len = range.end - range.start;
                 if rules().free_maps_zeros {
@@ -1832,20 +1834,21 @@ impl Window {
         offset: u64,
         len: u64,
         private: Private,
-    ) -> Vec<PartSlab> {
-        let Some(span) = Span::of(offset, len) else { return Vec::new() };
-        let dropped = self.unmap_ptes(state, span.start, span.end, private, true);
+    ) -> DeferredDrops {
+        let Some(span) = Span::of(offset, len) else { return DeferredDrops::default() };
+        let slabs = self.unmap_ptes(state, span.start, span.end, private, true);
         let forgotten = state.forget(span);
         state.fence.bump();
-        self.unmapped(state, forgotten);
-        dropped
+        self.unmapped(state, &forgotten);
+        DeferredDrops { slabs, sources: forgotten }
     }
 
-    /// Tells the sources `forgotten` that no longer have a mapping in the window so.
-    fn unmapped(&self, state: &WindowState, forgotten: Vec<Arc<dyn Source>>) {
+    /// Tells the sources `forgotten` that no longer have a mapping in the window so, without
+    /// dropping their `Arc`s until the caller finishes sending its stage change.
+    fn unmapped(&self, state: &WindowState, forgotten: &[Arc<dyn Source>]) {
         let mut told = BTreeSet::new();
         for source in forgotten {
-            let identity = source_identity(&source);
+            let identity = source_identity(source);
             if !state.by_source.contains_key(&identity) && told.insert(identity) {
                 source.unmapped(self);
             }
@@ -2246,6 +2249,22 @@ impl Window {
             return Err(Errno::EINVAL);
         }
         Ok(())
+    }
+}
+
+/// Composed slabs and replaced sources removed under `Window::state` and a `Change` batch, held
+/// until after `Change::drop` sends `STAGE_UNMAP` / `STAGE_REMAP` and releases the lock so
+/// quarantine parks any last-owned `PartSlab` behind those unmaps.
+#[derive(Default)]
+struct DeferredDrops {
+    slabs: Vec<PartSlab>,
+    sources: Vec<Arc<dyn Source>>,
+}
+
+impl DeferredDrops {
+    fn extend(&mut self, other: Self) {
+        self.slabs.extend(other.slabs);
+        self.sources.extend(other.sources);
     }
 }
 
@@ -3335,5 +3354,121 @@ pub mod tests {
             stage.pages()
         );
         assert!(!window.maps_pages(), "window still holds PTE to evicted slab after rebind");
+    }
+
+    /// Regression test: replaced sources (whose `Drop` may free the last `PartSlab` into
+    /// quarantine) must only be dropped AFTER `SecondStage::end_change` flushes `STAGE_UNMAP` /
+    /// `STAGE_REMAP`, never while `begin_change` is still buffering the unmap.
+    #[test]
+    fn replaced_source_drops_after_stage_change_flushes() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        #[derive(Default)]
+        struct BatchingStage {
+            in_change: AtomicBool,
+            buffered_unmaps: AtomicUsize,
+            flushed_unmaps: AtomicUsize,
+        }
+
+        impl SecondStage for BatchingStage {
+            fn map(&self, _offset: u64, _phys: PhysLocation, _len: u64) {}
+
+            fn unmap(&self, _offset: u64, _len: u64, _private: Private) {
+                if self.in_change.load(Ordering::Acquire) {
+                    self.buffered_unmaps.fetch_add(1, Ordering::AcqRel);
+                } else {
+                    self.flushed_unmaps.fetch_add(1, Ordering::AcqRel);
+                }
+            }
+
+            fn begin_change(&self) {
+                assert!(!self.in_change.swap(true, Ordering::AcqRel));
+            }
+
+            fn end_change(&self) {
+                let n = self.buffered_unmaps.swap(0, Ordering::AcqRel);
+                self.flushed_unmaps.fetch_add(n, Ordering::AcqRel);
+                assert!(self.in_change.swap(false, Ordering::AcqRel));
+            }
+        }
+
+        struct DropCheckedSource {
+            inner: Arc<TestSource>,
+            extent: ExtentId,
+            stage: Arc<BatchingStage>,
+            dropped: Arc<AtomicBool>,
+        }
+
+        impl Source for DropCheckedSource {
+            fn each_present(&self, pages: Range<u64>, found: &mut dyn FnMut(Present<'_>)) {
+                self.inner.each_present(pages, found);
+            }
+
+            fn bring_in(self: Arc<Self>, page: u64) -> BoxFuture<'static, Result<bool>> {
+                self.inner.clone().bring_in(page)
+            }
+
+            fn origin(&self) -> Origin {
+                Origin::Extent(self.extent)
+            }
+        }
+
+        impl Drop for DropCheckedSource {
+            fn drop(&mut self) {
+                assert!(
+                    !self.stage.in_change.load(Ordering::Acquire),
+                    "replaced source dropped while stage Change batch was still buffered"
+                );
+                assert!(
+                    self.stage.flushed_unmaps.load(Ordering::Acquire) > 0,
+                    "replaced source dropped before its STAGE_UNMAP was flushed"
+                );
+                self.dropped.store(true, Ordering::Release);
+            }
+        }
+
+        let ps = page_size();
+        // Case 1: `map_zeros_over_extent` (triggered by `OpenCell::free`).
+        {
+            let stage = Arc::new(BatchingStage::default());
+            let (mut dax, _window) = Dax::new(ps, Some(stage.clone())).unwrap();
+            let dropped = Arc::new(AtomicBool::new(false));
+            let extent = ExtentId::new(1, 42);
+            let src: Arc<dyn Source> = Arc::new(DropCheckedSource {
+                inner: TestSource::filled(1, 0xaa),
+                extent,
+                stage: stage.clone(),
+                dropped: dropped.clone(),
+            });
+            dax.map(0, &src, 0, ps);
+            drop(src);
+            assert!(!dropped.load(Ordering::Acquire));
+            let ranges = dax.map_zeros_over_extent(extent);
+            assert_eq!(ranges, vec![0..ps]);
+            assert!(dropped.load(Ordering::Acquire));
+        }
+
+        // Case 2: `map_many_keeping_private` (replacing an extent during compaction refresh).
+        {
+            let stage = Arc::new(BatchingStage::default());
+            let (mut dax, _window) = Dax::new(ps, Some(stage.clone())).unwrap();
+            let dropped = Arc::new(AtomicBool::new(false));
+            let old_extent = ExtentId::new(1, 43);
+            let old_src: Arc<dyn Source> = Arc::new(DropCheckedSource {
+                inner: TestSource::filled(1, 0xbb),
+                extent: old_extent,
+                stage: stage.clone(),
+                dropped: dropped.clone(),
+            });
+            let new_src: Arc<dyn Source> = TestSource::filled(1, 0xcc);
+            dax.map(0, &old_src, 0, ps);
+            drop(old_src);
+            dax.map_many_keeping_private(&[DaxMapping {
+                offset: 0,
+                source: Some((new_src, 0)),
+                len: ps,
+            }]);
+            assert!(dropped.load(Ordering::Acquire));
+        }
     }
 }

@@ -433,6 +433,22 @@ impl<P: PageOps, S: PageStateTable> DaxWindowTracker<P, S> {
         true
     }
 
+    /// Whether every guest sub-page in the host page starting at `disk_hp` has `state_table == 0`
+    /// (completely cold — no guest CPU or host reader can access it without faulting).
+    fn is_host_page_all_cold(&self, disk_hp: u64) -> bool {
+        if !disk_hp.is_multiple_of(self.host_ps) || disk_hp >= self.disk_size {
+            return false;
+        }
+        let sub_pages = self.host_ps / self.guest_ps;
+        for i in 0..sub_pages {
+            let off = disk_hp + i * self.guest_ps;
+            if self.state_table.load(off) != Some(0) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Whether any guest sub-page in host page `hp_idx` is dirty in `state_table` (`== 2`) or
     /// retained in an uncommitted pending dirty set (`is_pending(disk_off)`).
     pub fn is_host_page_dirty(&self, hp_idx: u64, is_pending: impl Fn(u64) -> bool) -> bool {
@@ -620,12 +636,24 @@ impl<P: PageOps, S: PageStateTable> DaxWindowTracker<P, S> {
         while hp < end {
             let hp_idx = hp / self.host_ps;
             if st.mapped_hps.contains_key(&hp_idx) {
-                self.page_ops.force_cow_break(hp, self.host_ps, self.read_only)?;
-                st.mapped_hps.remove(&hp_idx);
-                if matches!(private, Private::Keep) {
-                    st.insert_private(hp_idx);
-                } else {
+                if self.is_host_page_all_cold(hp) {
+                    // Completely cold page (`state_table == 0` on every sub-page): no guest CPU or
+                    // host reader can access it without faulting. Drop it back to `PROT_NONE`
+                    // without inserting into `private_hps` so a following `Anew::Map` in
+                    // `STAGE_REMAP(Keep)` installs the replacement extent instead of freezing
+                    // stale bytes as a private page.
+                    let _alive = self.read_guard.write().unwrap_or_else(|e| e.into_inner());
+                    self.page_ops.map_prot_none(hp, self.host_ps)?;
+                    st.mapped_hps.remove(&hp_idx);
                     st.remove_private(hp_idx);
+                } else {
+                    self.page_ops.force_cow_break(hp, self.host_ps, self.read_only)?;
+                    st.mapped_hps.remove(&hp_idx);
+                    if matches!(private, Private::Keep) {
+                        st.insert_private(hp_idx);
+                    } else {
+                        st.remove_private(hp_idx);
+                    }
                 }
                 changed = true;
             } else if matches!(private, Private::End) && st.private_hps.contains_key(&hp_idx) {
@@ -660,6 +688,49 @@ impl<P: PageOps, S: PageStateTable> DaxWindowTracker<P, S> {
                 self.stage_map_locked(&mut st, offset, phys, len)?;
             }
         }
+        Ok(())
+    }
+
+    /// Atomically breaks COW away from arena mappings for every arena-mapped host page in `hps`,
+    /// moving live pages into `private_hps` (and dropping completely cold pages to `PROT_NONE`)
+    /// without touching already-private pages or clobbering concurrent guest writes.
+    ///
+    /// Called while compacted extents are still pinned so their arena slabs are live and unpunched,
+    /// ensuring subsequent `OpenCell::free` -> `STAGE_REMAP(Private::Keep, [Zeros])` leaves every
+    /// live page intact in `private_hps` rather than replacing it with zeros.
+    pub fn privatize_mapped_hps(&self, hps: &[u64]) -> io::Result<()> {
+        if hps.is_empty() {
+            return Ok(());
+        }
+        let mut st = self.stage_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.is_live_for_ops() {
+            return Err(revoked_err());
+        }
+        let mut changed = false;
+        for &hp_idx in hps {
+            if !st.mapped_hps.contains_key(&hp_idx) {
+                continue;
+            }
+            let hp = hp_idx.saturating_mul(self.host_ps);
+            if hp >= self.window_len {
+                continue;
+            }
+            if self.is_host_page_all_cold(hp) {
+                let _alive = self.read_guard.write().unwrap_or_else(|e| e.into_inner());
+                self.page_ops.map_prot_none(hp, self.host_ps)?;
+                st.mapped_hps.remove(&hp_idx);
+                st.remove_private(hp_idx);
+            } else {
+                self.page_ops.force_cow_break(hp, self.host_ps, self.read_only)?;
+                st.mapped_hps.remove(&hp_idx);
+                st.insert_private(hp_idx);
+            }
+            changed = true;
+        }
+        if changed {
+            st.fence.bump();
+        }
+        self.sync_private_count(&st);
         Ok(())
     }
 
@@ -1089,11 +1160,38 @@ impl<P: PageOps, S: PageStateTable> DaxWindowTracker<P, S> {
         &self,
         target_hps: usize,
         is_pending_dirty: D,
+        unmap_client: U,
+        quiesce: Q,
+    ) -> io::Result<usize>
+    where
+        D: Fn(u64) -> bool,
+        U: FnMut(u64, u64) -> io::Result<()>,
+        Q: FnMut(),
+    {
+        self.reclaim_private_pages_unmapping(
+            target_hps,
+            is_pending_dirty,
+            |_| false,
+            unmap_client,
+            quiesce,
+        )
+    }
+
+    /// Reclaims clean, unpinned private host pages down to `target_hps`, additionally unmapping
+    /// any evicted page for which `is_client_mapped(hp_idx)` is true (even if a prior
+    /// `STAGE_UNMAP(Private::Keep)` already removed `hp_idx` from `mapped_hps` while leaving the
+    /// daemon's `Window` mapping intact).
+    pub fn reclaim_private_pages_unmapping<D, M, U, Q>(
+        &self,
+        target_hps: usize,
+        is_pending_dirty: D,
+        is_client_mapped: M,
         mut unmap_client: U,
         mut quiesce: Q,
     ) -> io::Result<usize>
     where
         D: Fn(u64) -> bool,
+        M: Fn(u64) -> bool,
         U: FnMut(u64, u64) -> io::Result<()>,
         Q: FnMut(),
     {
@@ -1126,7 +1224,7 @@ impl<P: PageOps, S: PageStateTable> DaxWindowTracker<P, S> {
                     st.private_order.push_back((hp_idx, seq));
                     continue;
                 }
-                if st.mapped_hps.contains_key(&hp_idx) {
+                if st.mapped_hps.contains_key(&hp_idx) || is_client_mapped(hp_idx) {
                     arena_unmap_hps.push(hp_idx);
                 }
                 st.reclaiming_hps.insert(hp_idx);
@@ -1816,5 +1914,76 @@ mod tests {
         assert_eq!(tracker.reclaim_private_pages(0, |_| false, |_, _| Ok(()), || {}).unwrap(), 0);
         assert_eq!(table.load(0), Some(1));
         assert_eq!(table.load(guest_ps), Some(2));
+    }
+
+    #[test]
+    fn stage_remap_keep_on_cold_page_installs_new_mapping() {
+        let host_ps = 4096u64;
+        let pt = SoftwarePageTable::new(1, host_ps);
+        let old_phys = PhysLocation { arena: ArenaId(1), offset: 0 };
+        let new_phys = PhysLocation { arena: ArenaId(1), offset: host_ps };
+        pt.seed_arena(old_phys, vec![0x00; host_ps as usize]);
+        pt.seed_arena(new_phys, vec![0x5a; host_ps as usize]);
+        let table = AtomicStateTable::new(host_ps, host_ps);
+        let tracker =
+            DaxWindowTracker::new(pt.clone(), table.clone(), host_ps, host_ps, host_ps, false)
+                .unwrap();
+
+        // Cold page (`state_table == 0`) mapped to stale `old_phys`, then replaced via
+        // `STAGE_REMAP(Keep, [Anew::Map { new_phys }])`. Must drop `old_phys` without freezing it
+        // as private and install `new_phys`.
+        tracker.stage_map(0, old_phys, host_ps).unwrap();
+        assert_eq!(table.load(0), Some(0));
+        tracker
+            .stage_remap(
+                0,
+                host_ps,
+                Private::Keep,
+                &[Anew::Map { offset: 0, phys: new_phys, len: host_ps }],
+            )
+            .unwrap();
+        pt.recycle_arena(old_phys);
+        assert!(!tracker.is_private_hp(0));
+        assert!(tracker.is_arena_mapped_hp(0));
+        assert_eq!(tracker.publish_mapped_pages(0, 1).unwrap(), vec![true]);
+        let mut out = vec![0u8; host_ps as usize];
+        assert!(tracker.try_read_mapped_slice(0, &mut out).unwrap());
+        assert!(out.iter().all(|&b| b == 0x5a));
+    }
+
+    #[test]
+    fn reclaim_unmaps_client_tracked_page_after_stage_unmap_keep() {
+        let host_ps = 4096u64;
+        let pt = SoftwarePageTable::new(1, host_ps);
+        let phys = PhysLocation { arena: ArenaId(1), offset: 0 };
+        pt.seed_arena(phys, vec![0x77; host_ps as usize]);
+        let table = AtomicStateTable::new(host_ps, host_ps);
+        let tracker =
+            DaxWindowTracker::new(pt.clone(), table.clone(), host_ps, host_ps, host_ps, false)
+                .unwrap();
+
+        tracker.stage_map(0, phys, host_ps).unwrap();
+        assert_eq!(tracker.publish_mapped_pages(0, 1).unwrap(), vec![true]);
+        // Daemon evicts the slab via STAGE_UNMAP(Keep): page leaves `mapped_hps` and enters
+        // `private_hps`, while the daemon's `Window` still tracks the extent mapping.
+        tracker.stage_unmap(0, host_ps, Private::Keep).unwrap();
+        assert!(!tracker.is_arena_mapped_hp(0));
+        assert!(tracker.is_private_hp(0));
+
+        let mut unmapped = Vec::new();
+        let evicted = tracker
+            .reclaim_private_pages_unmapping(
+                0,
+                |_| false,
+                |hp_idx| hp_idx == 0,
+                |s, l| {
+                    unmapped.push((s, l));
+                    Ok(())
+                },
+                || {},
+            )
+            .unwrap();
+        assert_eq!(evicted, 1);
+        assert_eq!(unmapped, vec![(0, host_ps)]);
     }
 }
