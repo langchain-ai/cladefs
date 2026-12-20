@@ -6,7 +6,7 @@ instructions apply to Linux. On Apple Silicon, see [DAX on macOS](architecture.m
 for the libmachine path.
 
 - Control API reference (every RPC, field, and errno):
-  [`crates/cladefs/proto/cladefs/cladefsd/v1/cladefsd.proto`](../crates/cladefs/proto/cladefs/cladefsd/v1/cladefsd.proto)
+  [`crates/cladefs_proto/proto/cladefs/cladefsd/v1/cladefsd.proto`](../crates/cladefs_proto/proto/cladefs/cladefsd/v1/cladefsd.proto)
   (Go package: `go/cladefsd/v1`).
 - Example unified configuration: [`docs/cladefs.example.toml`](cladefs.example.toml).
 - Reference systemd unit and Prometheus alerts:
@@ -134,7 +134,7 @@ Key release build properties:
   kernels). At startup, `cladefsd::memory::return_large_allocations()` tunes `mimalloc` so freed
   segment buffers and 1 MiB parts return to the OS promptly (`RssAnon` stays within its budget).
 - **Static ELF + `.debug_line`:** Release builds keep line-table debuginfo (`-Cdebuginfo=1`,
-  unstripped, zlib-compressed debug sections via `crates/cladefs/build/release_link.rs`), panic
+  unstripped, zlib-compressed debug sections via `crates/cladefs/build.rs` and `crates/bucket_cell/build.rs`), panic
   unwinding (so a cell panic halts that cell cleanly), overflow checks, and frame pointers
   (`-Cforce-frame-pointers=yes` for `perf` and `/z/pprof`; `crates/cladefs_core/build/stamp.rs`
   refuses a release build without frame pointers or with test features such as `testing` or

@@ -127,7 +127,7 @@ cladefs_nfs_guest = { path = "crates/cladefs_nfs_guest" }
 # libmachine, the library VMM (crates/libmachine, board 13054), and its guest agent: on the
 # rust-vmm crates (Apache-2.0 OR BSD-3-Clause).
 libmachine = { path = "crates/libmachine" }
-libmachine-agent = { path = "crates/libmachine-agent" }
+libmachine_agent = { path = "crates/libmachine_agent" }
 machine_net = { path = "crates/machine_net" }
 virtio-queue = "0.18.0"
 vm-memory = { version = "0.18.0", features = ["backend-mmap"] }

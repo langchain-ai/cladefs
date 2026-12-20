@@ -47,7 +47,7 @@ def sample_record(run_id="2026-12-08-sample", baseline_id=None, p50=100.0, ops=1
             "isolated_bench": False,
             "build_config": "bazel --config=release",
         },
-        "command": "bazel-out/k8-opt/bin/crates/cladefs-examples/wal-bench",
+        "command": "bazel-out/k8-opt/bin/crates/cladefs_examples/wal-bench",
         "cases": [
             {
                 "suite": "wal-bench",

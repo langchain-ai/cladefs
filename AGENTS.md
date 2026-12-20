@@ -14,9 +14,8 @@ bucket_cell::Bucket`), so that one spelling finds a crate in code, manifests, Ba
 scripts (the user asked for a convention, 2026-11-27). Commands keep their hyphens, whatever
 crate builds them: binaries (`cladefs-gc`) and examples.
 
-`scripts/tests/test_crate_names.py` holds every crate to it, but the three named before it, which
-its `HYPHENATED` lists until board 14600 renames them (`cladefs-examples`, `libmachine-agent`,
-`libmachine-firecracker`): a new crate is never added to that list.
+`scripts/tests/test_crate_names.py` holds every cladefs crate to this convention (`HYPHENATED` is
+empty; no hyphenated crate may be added).
 
 ## Always use Bazel: never build, test, or lint with Cargo
 
@@ -451,10 +450,10 @@ generate code at run time inside the process meant to hold a compromised guest.
 
 ## libmachine: the library VMM for the Mac beside Firecracker
 
-`crates/libmachine` (with `libmachine-agent`, `libmachine-firecracker` and `machined`) is a VMM
+`crates/libmachine` (with `libmachine_agent`, `libmachine_firecracker` and `machined`) is a VMM
 linked into its caller's process on Hypervisor.framework, imported from semistrict/libmachine on
 2026-11-26 (board 13054) and cut down on 2026-11-27 (the user, board 14519) to what the Mac path
-needs: cladefs's guests on an Apple Silicon Mac (`crates/libmachine-firecracker`, a
+needs: cladefs's guests on an Apple Silicon Mac (`crates/libmachine_firecracker`, a
 Firecracker-compatible VMM on libmachine, which cladefs's guest tests run as `CLADEFS_FIRECRACKER`;
 DAX included), and a Mac build worker's VMM (`crates/machined`, whose calls its client makes are
 CreateMachine, StartMachine, GetMachine, ListMachines, DeleteMachine and StreamConsole). The KVM and

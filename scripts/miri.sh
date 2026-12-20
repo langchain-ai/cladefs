@@ -46,7 +46,7 @@ fi
 
 if (( ${#crates[@]} == 0 )); then
     crates=(virtio_extent block_device extent_frame local_cell bucket_cell extent_keys
-            sqlite_cladefs cladefs-examples cladefs)
+            sqlite_cladefs cladefs_examples cladefs)
 fi
 logs=${CLADEFS_MIRI_LOGS:-$(mktemp -d)}
 mkdir -p "$logs"

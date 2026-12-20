@@ -28,7 +28,7 @@ _PROD_DEPS = select({
     "//tools/bazel:macos_arm64": [
         "//crates/cladefs",
         "//crates/libcladefs",
-        "//crates/libmachine-agent:libmachine_agent",
+        "//crates/libmachine_agent",
         "//crates/machine_net",
         "//crates/virtio_extent",
     ],
@@ -39,7 +39,7 @@ _TEST_LIB_DEPS = select({
     "//tools/bazel:macos_arm64": [
         "//crates/cladefs:cladefs_for_test",
         "//crates/libcladefs:libcladefs_for_test",
-        "//crates/libmachine-agent:libmachine_agent",
+        "//crates/libmachine_agent",
         "//crates/machine_net",
         "//crates/virtio_extent:virtio_extent_for_test",
     ],
@@ -80,7 +80,7 @@ _HVF_TEST_DEPS = [
     "//crates/cladefs:cladefs_for_test",
     "//crates/cladefs_core:cladefs_core_for_test",
     "//crates/libcladefs:libcladefs_for_test",
-    "//crates/libmachine-agent:libmachine_agent",
+    "//crates/libmachine_agent",
     "//crates/machine_net",
     "//crates/virtio_extent:virtio_extent_for_test",
 ] + all_crate_deps(normal = True, normal_dev = True)

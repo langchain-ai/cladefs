@@ -61,7 +61,7 @@ contents. File metadata operations stay inside that filesystem. For a runnable e
 - **Apple Silicon/HVF.** [libmachine's adapter](../crates/libmachine/src/devices/virtio/extent.rs)
   exposes the disk as the extent device's own DAX window (`F_DAX`).
   [hvf.rs](../crates/cladefs_core/src/dax/hvf.rs) implements the second stage.
-  `crates/libmachine-firecracker` provides a Firecracker-compatible interface. `crates/machined`
+  `crates/libmachine_firecracker` provides a Firecracker-compatible interface. `crates/machined`
   can use an embedded daemon or an external one via `--cladefs-socket` and `ServeVmCells`.
 - **Guest build.** [guest/linux](../guest/linux) contains the C driver, headers, configurations
   and [kernel patches](../guest/linux/patches). [The release pin](../scripts/lib/guest-kernel-release.sh)
@@ -73,7 +73,7 @@ contents. File metadata operations stay inside that filesystem. For a runnable e
 
 | Under `crates/` | Where to look |
 |---|---|
-| [cladefs](../crates/cladefs/src) | Public re-exports and the `cladefsd` and `cladefsctl` entry points in `bin/`. The [control protocol](../crates/cladefs/proto/cladefs/cladefsd/v1/cladefsd.proto) is the source for RPCs. |
+| [cladefs](../crates/cladefs/src) | Public re-exports and the `cladefsd` and `cladefsctl` entry points in `bin/`. The [control protocol](../crates/cladefs_proto/proto/cladefs/cladefsd/v1/cladefsd.proto) in [cladefs_proto](../crates/cladefs_proto) is the source for RPCs. |
 | [cladefsd](../crates/cladefsd/src) | `boot.rs`, `daemon.rs`, `control/` and `server.rs` run the daemon. `disks.rs` manages placement, `governor.rs` memory and `drain.rs` shutdown. |
 | [cladefs_config](../crates/cladefs_config/src/lib.rs) | The TOML schema shared by the daemon, CLI and collector. |
 | [cladefs_core](../crates/cladefs_core/src) | Cell directories and ownership, request handling, extent cache ([cache.rs](../crates/cladefs_core/src/cache.rs) and [cache/](../crates/cladefs_core/src/cache/)), shared memory arenas (`slabs.rs`) and DAX mappings (`dax/`). |

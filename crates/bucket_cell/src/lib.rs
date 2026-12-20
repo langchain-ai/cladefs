@@ -48,11 +48,11 @@ macro_rules! failpoint {
 // are not (the dev and sim profiles have them). Here, as this is the lowest of the crates with
 // failpoints, which every other with them depends on. A package's examples build with its
 // dev-dependencies, and cladefs's own turn its failpoints on: cladefs's examples were measured with
-// them, until they were cladefs-examples' (TASK-320; local_cell's audit is TASK-303).
+// them, until they were cladefs_examples' (TASK-320; local_cell's audit is TASK-303).
 const _: () = assert!(
     cfg!(debug_assertions) || !fail::has_failpoints(),
     "the fail crate's failpoints in a release build, which measures with them: build cladefs's \
-     examples as cladefs-examples' (`-p cladefs-examples`), a package alone (`-p PACKAGE`), not across \
+     examples as cladefs_examples' (`-p cladefs_examples`), a package alone (`-p PACKAGE`), not across \
      the workspace, and a daemon with failpoints in the sim profile (`--profile sim`) (TASK-320)"
 );
 #[cfg(all(feature = "testing", not(debug_assertions)))]

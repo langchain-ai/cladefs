@@ -81,7 +81,7 @@ _FUZZ_SANCOV_FLAGS = select({
 #   - mold does not support SECTIONS linker scripts, which --config=rewind-sancov requires
 #     (tools/bazel/rewind-cov.ld: `SECTIONS { ... } INSERT AFTER .data;`).
 #   - lld is fast, supports both glibc and static musl cross-links (x86_64 and aarch64), supports
-#     rewind-cov.ld and SHF_COMPRESSED zlib debug info (crates/cladefs/build/release_link.rs),
+#     rewind-cov.ld and SHF_COMPRESSED zlib debug info (crates/cladefs/build.rs),
 #     and ships hermetically inside @rules_rust (works on Linux x86_64/aarch64, REAPI workers,
 #     and macOS -> Linux musl cross-builds without host lld).
 # macOS targets stay on Apple ld.

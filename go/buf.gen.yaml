@@ -8,9 +8,9 @@
 # to Rust (board 10608).
 version: v2
 inputs:
-  - directory: ../crates/cladefs/proto
+  - directory: ../crates/cladefs_proto/proto
     exclude_paths:
-      - ../crates/cladefs/proto/cladefs/peer
+      - ../crates/cladefs_proto/proto/cladefs/peer
   - directory: ../crates/machined/proto
 plugins:
   - local: [go, tool, protoc-gen-go]

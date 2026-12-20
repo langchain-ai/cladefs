@@ -17,10 +17,7 @@ filegroup(
 
 cargo_build_script(
     name = "bucket_cell_build_script",
-    srcs = [
-        "build.rs",
-        "//crates/cladefs:build/release_link.rs",
-    ],
+    srcs = ["build.rs"],
     crate_root = "build.rs",
     edition = "2024",
 )

@@ -1,5 +1,5 @@
 [package]
-name = "libmachine-agent"
+name = "libmachine_agent"
 description = "libmachine's guest agent, and the wire protocol the host speaks to it"
 version = "0.1.0"
 edition.workspace = true

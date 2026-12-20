@@ -193,7 +193,7 @@ integrate a VM manager.
 
 | Path | What |
 |---|---|
-| `crates/cladefs` | Public library, daemon and CLI entry points, control protocol. |
+| `crates/cladefs`, `crates/cladefs_proto` | Public library, daemon and CLI entry points, and the control/peer protobuf definitions. |
 | `crates/cladefsd`, `crates/cladefs_core` | Daemon, open cells, extent cache and shared memory. |
 | `crates/cladefs_fs`, `crates/cladefs_wire` | Image import, storage API, VM client and daemon wire protocol. |
 | `crates/local_cell`, `crates/bucket_cell` | An extent store on local disk, and cells in the bucket (including `cladefs-gc`). |

@@ -101,7 +101,7 @@ Its memory mappings and open cells belong to that instance. If the daemon exits,
 exits too. Even a replacement running the same build cannot take over a running VM.
 See [why a host upgrade requires a drain](operating.md#why-a-drain).
 
-- **Control plane.** The VM manager uses the [gRPC API](../crates/cladefs/proto/cladefs/cladefsd/v1/cladefsd.proto)
+- **Control plane.** The VM manager uses the [gRPC API](../crates/cladefs_proto/proto/cladefs/cladefsd/v1/cladefsd.proto)
   on `[daemon].control_socket`. It grants tenants, creates and places cells and manages versions.
   The daemon places cells under `[[disks]]`. Clients identify cells by tenant and cell ID.
 - **VM access.** Keep the control socket and default VM socket out of jails. Bind-mount the

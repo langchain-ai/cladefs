@@ -1026,27 +1026,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cladefs-examples"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "base32_id",
- "bucket_cell",
- "cladefs",
- "extent_device",
- "extent_frame",
- "extent_keys",
- "futures",
- "host_fs",
- "libc",
- "local_cell",
- "madsim-tokio",
- "object_store",
- "opentelemetry_sdk",
- "tempfile",
-]
-
-[[package]]
 name = "cladefs_9p_guest"
 version = "0.1.0"
 dependencies = [
@@ -1104,6 +1083,27 @@ dependencies = [
  "thiserror",
  "url",
  "zerocopy",
+]
+
+[[package]]
+name = "cladefs_examples"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base32_id",
+ "bucket_cell",
+ "cladefs",
+ "extent_device",
+ "extent_frame",
+ "extent_keys",
+ "futures",
+ "host_fs",
+ "libc",
+ "local_cell",
+ "madsim-tokio",
+ "object_store",
+ "opentelemetry_sdk",
+ "tempfile",
 ]
 
 [[package]]
@@ -2800,7 +2800,7 @@ dependencies = [
  "futures",
  "libc",
  "libcladefs",
- "libmachine-agent",
+ "libmachine_agent",
  "machine_net",
  "serde_json",
  "sha2 0.11.0",
@@ -2817,14 +2817,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "libmachine-agent"
+name = "libmachine_agent"
 version = "0.1.0"
 dependencies = [
  "libc",
 ]
 
 [[package]]
-name = "libmachine-firecracker"
+name = "libmachine_firecracker"
 version = "0.1.0"
 dependencies = [
  "cladefs",
@@ -2990,7 +2990,7 @@ dependencies = [
  "libc",
  "libcladefs",
  "libmachine",
- "libmachine-agent",
+ "libmachine_agent",
  "log",
  "machine_net",
  "madsim-tokio",

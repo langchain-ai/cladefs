@@ -15,7 +15,7 @@ cladefs = { path = "../cladefs" }
 futures.workspace = true
 libc.workspace = true
 libcladefs = { path = "../libcladefs" }
-libmachine-agent.workspace = true
+libmachine_agent.workspace = true
 sha2.workspace = true
 # The network's userspace stack and its host sockets (board 14131).
 machine_net.workspace = true

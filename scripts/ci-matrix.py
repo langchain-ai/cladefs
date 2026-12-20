@@ -96,12 +96,12 @@ PATTERNS = {
         rf"extent_frame|extent_keys|formats|formats_macros|base32_id|extent_device|block_device)/|{BAZEL_CORE}|{RUST_CORE}|{CI_SELF})"
     ),
     "guest": re.compile(
-        r"^(guest/|crates/(virtio_extent|libmachine|libmachine-agent|"
-        r"libmachine-firecracker|machined)/|tools/bazel/(guest_kernel|kernel)\.bzl$|"
+        r"^(guest/|crates/(virtio_extent|libmachine|libmachine_agent|"
+        r"libmachine_firecracker|machined)/|tools/bazel/(guest_kernel|kernel)\.bzl$|"
         rf"Cargo\.lock$|{BAZEL_CORE}|scripts/(test\.sh|lib/bazel-test\.sh)$|{CI_SELF})"
     ),
     "go": re.compile(
-        rf"^(go/|crates/(cladefs/proto|cladefs_proto)/|{BAZEL_CORE}|scripts/test\.sh$|{CI_SELF})"
+        rf"^(go/|crates/cladefs_proto/|{BAZEL_CORE}|scripts/test\.sh$|{CI_SELF})"
     ),
     "firecracker": re.compile(
         r"^(vendor/(firecracker|BUILD\.bazel)|crates/(virtio_extent|cladefs_wire)/|"
@@ -129,7 +129,7 @@ PATTERNS = {
         rf"scripts/(audit|firecracker-cargo)\.sh$|{CI_SELF})"
     ),
     "proto_compat": re.compile(
-        rf"^(crates/(cladefs|machined)/proto/|go/(compat|buf)\.sh$|{CI_SELF})"
+        rf"^(crates/(cladefs_proto|machined)/proto/|go/(compat|buf)\.sh$|{CI_SELF})"
     ),
     "ops_examples": re.compile(
         rf"^(docs/examples/|scripts/check-alerts\.sh$|{CI_SELF})"

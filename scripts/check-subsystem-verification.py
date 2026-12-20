@@ -36,7 +36,7 @@ def inventory(root, roles, files):
                          f"stale modules {sorted(files.keys() - sources)}")
     for crate, role in roles.items():
         if role == "examples":
-            if crate != "cladefs-examples":
+            if crate != "cladefs_examples":
                 raise ValueError(f"{crate} cannot opt out of production checks")
         elif not any(p.startswith(crate + "/") for p in files):
             raise ValueError(f"{crate} has no registered modules")

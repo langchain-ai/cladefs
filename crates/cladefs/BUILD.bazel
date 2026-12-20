@@ -24,15 +24,7 @@ _CLADEFS_ALIASES = {
     "@crates//:tonic": "tonic",
 }
 
-exports_files([
-    "Cargo.toml",
-    "build/release_link.rs",
-])
-
-filegroup(
-    name = "proto_buf_yaml",
-    srcs = ["proto/buf.yaml"],
-)
+exports_files(["Cargo.toml"])
 
 filegroup(
     name = "peer_tls_testdata",
@@ -46,11 +38,7 @@ filegroup(
 
 cargo_build_script(
     name = "cladefs_build_script",
-    srcs = [
-        "build.rs",
-        "build/release_link.rs",
-        "//crates/cladefs_core:build/stamp.rs",
-    ],
+    srcs = ["build.rs"],
     build_script_env = {
         "CARGO_ENCODED_RUSTFLAGS": "-Cforce-frame-pointers=yes",
     },
@@ -324,7 +312,7 @@ _CLI_PROGRAMS = [
     "//crates/cladefs_gofer:cladefs-gofer",
     "//crates/cladefs_guest:cladefs-guest",
     "//crates/fused_guest:fused-guest-localize",
-    "//crates/libmachine-agent:libmachine-agent",
+    "//crates/libmachine_agent:libmachine-agent",
     "//crates/machined:machined",
     "//crates/sqlite_cladefs:cladefs-rewind-driver",
 ]

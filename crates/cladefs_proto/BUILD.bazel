@@ -15,6 +15,11 @@ filegroup(
     srcs = glob(["Cargo.toml", "build.rs", "src/**/*.rs"]),
 )
 
+filegroup(
+    name = "proto_buf_yaml",
+    srcs = ["proto/buf.yaml"],
+)
+
 _PROTO_ALIASES = {
     "@crates//:tonic": "tonic",
 }
@@ -24,8 +29,8 @@ cargo_build_script(
     srcs = ["build.rs"],
     crate_root = "build.rs",
     data = [
-        "//crates/cladefs/proto/cladefs/cladefsd/v1:cladefsd.proto",
-        "//crates/cladefs/proto/cladefs/peer/v1:peer.proto",
+        "//crates/cladefs_proto/proto/cladefs/cladefsd/v1:cladefsd.proto",
+        "//crates/cladefs_proto/proto/cladefs/peer/v1:peer.proto",
     ],
     edition = "2024",
     proc_macro_deps = all_crate_deps(build_proc_macro = True),

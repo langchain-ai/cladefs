@@ -239,7 +239,7 @@ class Ci(unittest.TestCase):
         self.assertTrue(deny_pr["run_deny"])
         self.assertFalse(deny_pr["run_firecracker_lock"])
 
-        proto_pr = CI_MATRIX.compute("pull_request", ["crates/cladefs/proto/cladefsd.proto"])
+        proto_pr = CI_MATRIX.compute("pull_request", ["crates/cladefs_proto/proto/cladefsd.proto"])
         self.assertTrue(proto_pr["run_proto_compat"])
         self.assertFalse(proto_pr["run_ops_examples"])
 
@@ -614,7 +614,7 @@ class Ci(unittest.TestCase):
         self.assertEqual(expected_fuchsia, [], "no copied Fuchsia crates should remain under crates/")
         self.assertEqual(
             sorted(libmachine_listed),
-            ["libmachine", "libmachine-agent", "libmachine-firecracker", "machine_net", "machined"],
+            ["libmachine", "libmachine_agent", "libmachine_firecracker", "machine_net", "machined"],
         )
 
         bazelrc = (ROOT / ".bazelrc").read_text()

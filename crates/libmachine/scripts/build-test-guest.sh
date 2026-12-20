@@ -4,7 +4,7 @@
 # found in the LICENSE file.
 
 # Builds the test initramfs the integration tests boot: guest/init.c, libmachine's guest agent
-# (crates/libmachine-agent, static for musl) at /sbin/libmachine-agent, and a static busybox with
+# (crates/libmachine_agent, static for musl) at /sbin/libmachine-agent, and a static busybox with
 # all its applets in /bin for the commands the tests run. /etc/resolv.conf links to /proc/net/pnp,
 # where the kernel writes the DNS server of its ip= setting. The guest's kernel is cladefs's
 # (scripts/build-guest-kernel.sh arm64), which crates/libmachine/scripts/arm64-guest.sh builds
@@ -44,7 +44,7 @@ fi
 # kernel's own gen_init_cpio so that /dev/console needs no root to create.
 musl-gcc -static -Os -Wall -Werror -o "$out/init" "$crate/guest/init.c"
 cargo build --manifest-path "$root/Cargo.toml" --release --quiet \
-    --target "$arch-unknown-linux-musl" -p libmachine-agent --bin libmachine-agent
+    --target "$arch-unknown-linux-musl" -p libmachine_agent --bin libmachine-agent
 cp "${CARGO_TARGET_DIR:-$root/target}/$arch-unknown-linux-musl/release/libmachine-agent" "$out/libmachine-agent"
 busybox=${BUSYBOX:-$(command -v busybox || true)}
 if [[ -z $busybox ]] || ldd "$busybox" >/dev/null 2>&1; then

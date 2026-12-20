@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 // Package cladefsdv1 is the Go client of cladefs's extent daemon's control API, cladefs.cladefsd.v1
-// (crates/cladefs/proto/cladefs/cladefsd/v1/cladefsd.proto, TASK-219): its messages and gRPC stubs,
+// (crates/cladefs_proto/proto/cladefs/cladefsd/v1/cladefsd.proto, TASK-219): its messages and gRPC stubs,
 // generated from the .proto by go/generate.sh, and [NewClient], which connects to a daemon's
 // control socket as cladefs's Rust client does (cladefs::cladefsd::control::Client).
 //

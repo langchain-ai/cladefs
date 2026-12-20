@@ -62,7 +62,7 @@ e2e //crates/cladefs:cladefsctl_test cladefs/tests/cladefsctl.rs copies_are_drop
   bin/cladefsctl/exports.rs bin/cladefsctl/main.rs bin/cladefsctl/parse.rs
   bin/cladefsctl/render.rs bin/cladefsctl/run.rs bin/cladefsd.rs
 
-crate cladefs-examples examples
+crate cladefs_examples examples
 
 crate cladefs_9p_guest production
 hostile //crates/cladefs_9p_guest:cladefs_9p_guest_test cladefs_9p_guest/src/wire.rs truncated_and_misdeclared_frames_are_refused
@@ -277,14 +277,14 @@ e2e //crates/libmachine:hvf_linux_test libmachine/tests/hvf_linux.rs the_agent_r
   memory_backend.rs net/host.rs net/mod.rs served.rs snapshot/codec.rs snapshot/mod.rs stop.rs sys.rs
   vcpus.rs vsock_unix.rs
 
-crate libmachine-agent production
-hostile //crates/libmachine-agent:libmachine_agent_test libmachine-agent/src/lib.rs truncated_or_oversized_frames_never_decode_as_commands
+crate libmachine_agent production
+hostile //crates/libmachine_agent:libmachine_agent_test libmachine_agent/src/lib.rs truncated_or_oversized_frames_never_decode_as_commands
   lib.rs
 e2e //crates/cladefs:cli_refusals_test cladefs/tests/cli_refusals.rs malformed_arguments_are_rejected_before_startup
   agent.rs jobs.rs main.rs
 
-crate libmachine-firecracker production
-hostile //crates/libmachine-firecracker:libmachine_firecracker_test libmachine-firecracker/src/hvf.rs boot_rejects_overflowing_pmem_windows_before_creating_a_vm
+crate libmachine_firecracker production
+hostile //crates/libmachine_firecracker:libmachine_firecracker_test libmachine_firecracker/src/hvf.rs boot_rejects_overflowing_pmem_windows_before_creating_a_vm
   backend.rs hvf.rs main.rs
 
 crate local_cell production

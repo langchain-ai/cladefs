@@ -149,11 +149,11 @@ compile_error!(
 // cladefs: and its `testing`, tests' panics holding a lock shared beyond one cell: each such lock,
 // as it is taken, then takes one process-wide lock to see whether a test asked
 // (shared::testing::panic_if_asked). cladefs's tests' dev-dependency turns it on, and so, in its
-// package, cladefs's examples had it, until they were cladefs-examples' (TASK-320).
+// package, cladefs's examples had it, until they were cladefs_examples' (TASK-320).
 #[cfg(all(feature = "testing", not(debug_assertions)))]
 compile_error!(
     "local_cell's `testing` in a release build, which measures with it: build cladefs's examples \
-     as cladefs-examples' (`-p cladefs-examples`), a package alone (`-p PACKAGE`), not across the \
+     as cladefs_examples' (`-p cladefs_examples`), a package alone (`-p PACKAGE`), not across the \
      workspace, whose dev-dependencies turn it on (TASK-320)"
 );
 

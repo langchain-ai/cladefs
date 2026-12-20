@@ -6,10 +6,10 @@ load("@protobuf//bazel:proto_library.bzl", "proto_library")
 
 package(default_visibility = ["//visibility:public"])
 
-exports_files(["cladefsd.proto"])
+exports_files(["peer.proto"])
 
 proto_library(
-    name = "cladefsd_proto",
-    srcs = ["cladefsd.proto"],
-    strip_import_prefix = "/crates/cladefs/proto",
+    name = "peer_proto",
+    srcs = ["peer.proto"],
+    strip_import_prefix = "/crates/cladefs_proto/proto",
 )
