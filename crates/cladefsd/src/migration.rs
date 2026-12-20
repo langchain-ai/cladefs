@@ -100,6 +100,9 @@ pub(super) struct HandedOver {
 #[cfg(madsim)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum TargetFault {
+    /// Interrupts the target immediately after publishing `Decision::Accept` (before local
+    /// install) and holds off `handover::reap` staging recovery while armed so restart-recovery
+    /// tests cannot race a periodic reaper tick before `restart_host` (board 19223).
     AfterAccept,
     FileUnanswered,
 }

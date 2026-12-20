@@ -2516,15 +2516,6 @@ async fn boot_staging_preserves_undecided_and_drops_aborted_ephemeral_groups() {
     let a0_id = CellId { tenant: 0, id: a0 };
     let a1_id = CellId { tenant: 0, id: a1 };
     let group_a = head::get(&*bucket, a0_id).await.unwrap().unwrap().transfer.unwrap().group();
-    handover::publish(&*bucket, a0_id, group_a, Decision::Abort).await.unwrap();
-    assert_eq!(
-        head::get(&*bucket, a0_id).await.unwrap().unwrap().transfer.unwrap().decision(),
-        Some(Decision::Abort)
-    );
-    assert_eq!(
-        head::get(&*bucket, a1_id).await.unwrap().unwrap().transfer.unwrap().decision(),
-        None
-    );
     let a0_stage = handover_stage_path(&roots[1], group_a, a0);
     let a1_stage = handover_stage_path(&roots[1], group_a, a1);
     let (a0_s, a1_s) = (a0_stage.clone(), a1_stage.clone());
@@ -2536,9 +2527,23 @@ async fn boot_staging_preserves_undecided_and_drops_aborted_ephemeral_groups() {
         .await
         .unwrap();
 
-    // Restart destination: undecided staging dirs survive, aborted staging dirs are dropped.
-    restart_host(nodes[1].id()).await;
+    // Crash destination BEFORE publishing Abort so its live background reaper cannot drop
+    // `a0_stage`/`a1_stage` ahead of boot recovery (board 19223).
+    kill_down(nodes[1].id()).await;
+    handover::publish(&*bucket, a0_id, group_a, Decision::Abort).await.unwrap();
+    assert_eq!(
+        head::get(&*bucket, a0_id).await.unwrap().unwrap().transfer.unwrap().decision(),
+        Some(Decision::Abort)
+    );
+    assert_eq!(
+        head::get(&*bucket, a1_id).await.unwrap().unwrap().transfer.unwrap().decision(),
+        None
+    );
+
+    // Boot destination: undecided staging dirs survive, aborted staging dirs are dropped.
+    node_local::start(nodes[1].id());
     nodes[1] = madsim::runtime::Handle::current().get_node(nodes[1].id()).unwrap();
+    let (u0_after_reap, u1_after_reap) = (u0_stage.clone(), u1_stage.clone());
     nodes[1]
         .spawn(async move {
             serving().await;
@@ -2557,6 +2562,22 @@ async fn boot_staging_preserves_undecided_and_drops_aborted_ephemeral_groups() {
             assert!(
                 !host_fs::aio::exists(&a1_stage).await.unwrap(),
                 "aborted follower staging not dropped on boot"
+            );
+        })
+        .await
+        .unwrap();
+
+    // Live idle reaping (> 75s tick) must also preserve the undecided multi-member staging dirs.
+    madsim::time::sleep(Duration::from_secs(100)).await;
+    nodes[1]
+        .spawn(async move {
+            assert!(
+                host_fs::aio::exists(&u0_after_reap).await.unwrap(),
+                "undecided coordinator staging dropped prematurely by live reaper"
+            );
+            assert!(
+                host_fs::aio::exists(&u1_after_reap).await.unwrap(),
+                "undecided follower staging dropped prematurely by live reaper"
             );
         })
         .await

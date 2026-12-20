@@ -46,6 +46,13 @@ pub(crate) use pre_copy::{PreCopy, allow, cancel, pre_copy};
 /// ephemeral `.handover-*` staging directories on managed disks.
 pub(crate) async fn reap(d: &Arc<Daemon>, idle: Duration) {
     pre_copy::reap(d, idle).await;
+    // While `TargetFault::AfterAccept` is armed, hold off background staging recovery so tests
+    // staging a post-accept crash cannot race a periodic reaper tick before restarting the target
+    // (board 19223).
+    #[cfg(madsim)]
+    if *d.migrations.fault.lock().unwrap() == Some(super::TargetFault::AfterAccept) {
+        return;
+    }
     let Some(pool) = d.disk_pool().cloned() else {
         return;
     };

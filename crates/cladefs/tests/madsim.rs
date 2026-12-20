@@ -3323,7 +3323,9 @@ async fn recover_staged_promotion(restart: bool) {
         })
         .await
         .unwrap();
-    target_fault(&target, None);
+    if !restart {
+        target_fault(&target, None);
+    }
     drop(target);
     assert_eq!(result.unwrap_err(), Some(cladefs::Errno::ENOTCONN));
     kill_down(nodes[0].id()).await;
