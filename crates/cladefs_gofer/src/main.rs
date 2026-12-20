@@ -131,10 +131,23 @@ fn main() {
         }
     }
 
-    // What a launcher left open is not this process's: only `--io-fd` is (board 17799).
-    let handed: Vec<i32> = io_fd.into_iter().collect();
+    // What a launcher left open is not this process's: keep only `--io-fd` and any descriptor
+    // explicitly handed for `--kernel` via `/proc/self/fd/N` or `/dev/fd/N` (board 17799). That
+    // binary descriptor is closed right after spawning the helper, before confining the gofer.
+    let mut handed: Vec<i32> = io_fd.into_iter().collect();
+    let kernel_fd =
+        if root.is_some() { None } else { kernel.as_deref().and_then(inherited_path_fd) };
+    if let Some(fd) = kernel_fd {
+        if Some(fd) == io_fd {
+            usage(&format!(
+                "--io-fd {fd} cannot also be passed as {}",
+                kernel.as_deref().unwrap().display()
+            ));
+        }
+        handed.push(fd);
+    }
     if let Err(err) = confine::close_inherited(&handed) {
-        usage(&format!("closing inherited descriptors but --io-fd {io_fd:?}: {err}"));
+        usage(&format!("closing inherited descriptors but {handed:?}: {err}"));
     }
 
     // Clear process umask before serving: gVisor's Sentry already applies the sandbox process's
@@ -200,6 +213,13 @@ fn main() {
             std::process::exit(1);
         }
     };
+    if let Some(fd) = kernel_fd {
+        // SAFETY: `fd` was validated as a launcher-handed binary descriptor (`>= 3`) distinct from
+        // `--io-fd` and is no longer needed once the helper has been spawned.
+        unsafe {
+            libc::close(fd);
+        }
+    }
 
     // Its endpoint is open and its helper spawned, its guest booting: from here, before the guest
     // mounts the tenant's disk and speaks, it touches only what it holds.
@@ -331,6 +351,18 @@ impl Endpoint {
             }
         }
     }
+}
+
+#[cfg(all(target_os = "linux", not(madsim)))]
+fn inherited_path_fd(path: &std::path::Path) -> Option<i32> {
+    let text = path.to_str()?;
+    let rest = text.strip_prefix("/proc/self/fd/").or_else(|| text.strip_prefix("/dev/fd/"))?;
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    // Non-numeric or out-of-range suffixes are ordinary paths, not inherited descriptors.
+    let fd: i32 = rest.parse().ok()?;
+    (fd >= 3).then_some(fd)
 }
 
 #[cfg(all(target_os = "linux", not(madsim)))]

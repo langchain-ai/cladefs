@@ -190,6 +190,12 @@ fi
 grep -q '^CONFIG_ZRAM=y' "$src/.config"
 grep -q '^CONFIG_ZRAM_BACKEND_ZSTD=y' "$src/.config"
 grep -q '^CONFIG_ZRAM_BACKEND_LZ4=y' "$src/.config"
+for option in NFS_FS NFS_V4 NFS_V4_1 SUNRPC; do
+    grep -qx "CONFIG_$option=y" "$src/.config" ||
+        { echo "missing CONFIG_$option=y" >&2; exit 1; }
+done
+grep -qxF '# CONFIG_ROOT_NFS is not set' "$src/.config" ||
+    { echo 'expected CONFIG_ROOT_NFS to be disabled' >&2; exit 1; }
 
 commit=$("$root/scripts/build-commit.sh")
 make -C "$src" "${make_args[@]}" -j"${CLADEFS_GUEST_KERNEL_JOBS:-$(nproc)}" KBUILD_BUILD_USER=root KBUILD_BUILD_HOST=cladefs \
