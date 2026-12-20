@@ -691,8 +691,7 @@ pub(crate) async fn take_cancellable(
         };
         let mut next =
             Head { epoch, holder: take_holder, token, kind, wal: next_wal, level, ..head.clone() };
-        let Some(storage) = race(cancel, bucket.storage_for(cell)).await else { return Ok(None) };
-        let storage = storage?;
+        let storage = bucket.ratchet().storage();
         formats::gates::check_writable_storage(storage)?;
         // Whether its writer opens the taking lazily after the claim.
         #[cfg(feature = "full")]
@@ -864,7 +863,7 @@ async fn write_record(
         })?,
     };
     let mut next = Head { swaps, ..next };
-    let storage = bucket.storage_for(cell).await.map_err(Unwritten::FormatGated)?;
+    let storage = bucket.ratchet().storage();
     // A head that failed to decode stopped its writer before ([`Read::head`]'s `?`): none here is
     // a head not there.
     let found_head = found.head.as_ref().ok().and_then(Option::as_ref);
@@ -973,7 +972,7 @@ pub(crate) async fn birth(
     cell: CellId,
     head: Head,
 ) -> Result<Held, Unwritten> {
-    let storage = bucket.storage_for(cell).await.map_err(Unwritten::FormatGated)?;
+    let storage = bucket.ratchet().storage();
     let (head, bytes) = born(head, storage).map_err(Unwritten::FormatGated)?;
     match bucket::create(bucket, &layout::head(cell), bytes).await? {
         Created::Created(version) => Ok(Held {
@@ -1217,7 +1216,7 @@ mod tests {
         let faults = Faults::new(Duration::ZERO, None);
         let store = Faulty::new(Arc::new(object_store::memory::InMemory::new()), faults.clone());
         let root = Arc::new(ObjectBucket::new(Arc::new(store), ""));
-        let bucket = crate::object_bucket::RoutedBucket::unrouted(root.clone());
+        let bucket = (*root).clone();
         let id = layout::new_wal_uuid_v7();
         crate::wal_loss::declare(&*root, id, "lost").await.unwrap();
         let cell = layout::test_cell(101);

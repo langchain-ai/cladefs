@@ -36,7 +36,7 @@ use crate::stats::{self, Counter};
 use bucket_cell::evidence::{MOST_UNITS, Of, Prediction, Recording, UNIT, Unit};
 use bucket_cell::keys::Ring;
 use bucket_cell::layout::CellId;
-use bucket_cell::object_bucket::RoutedBucket;
+use bucket_cell::object_bucket::ObjectBucket;
 use futures::future::{BoxFuture, Shared};
 use futures::{FutureExt as _, StreamExt as _};
 use local_cell::upload::Forked;
@@ -201,7 +201,7 @@ impl Evidence {
         host_ctx: &Arc<crate::Host>,
         forked: Forked,
         own: CellId,
-        bucket: Arc<RoutedBucket>,
+        bucket: Arc<ObjectBucket>,
         reading: Reading,
         how: Ahead,
     ) -> Self {
@@ -285,7 +285,7 @@ impl Drop for Evidence {
 /// of its version the host opens in the interval.
 fn predict(
     runtime: &tokio::runtime::Handle,
-    bucket: Arc<RoutedBucket>,
+    bucket: Arc<ObjectBucket>,
     of: Of,
     ring: Arc<Ring>,
 ) -> Predicted {
@@ -308,7 +308,7 @@ fn predict(
 pub fn prefetch_fork_on(
     host_ctx: &Arc<crate::Host>,
     of: Of,
-    bucket: Arc<RoutedBucket>,
+    bucket: Arc<ObjectBucket>,
     ring: Arc<Ring>,
     reading: Reading,
 ) {
@@ -447,7 +447,7 @@ async fn ahead(reading: &Reading, unit: Unit, how: Ahead) -> [u64; 2] {
 
 /// Where a boot is written as a recording of its evidence's, and what of it was written.
 struct Writing {
-    bucket: Arc<RoutedBucket>,
+    bucket: Arc<ObjectBucket>,
     ring: Arc<Ring>,
     recording: Recording,
     /// How many units it wrote last.
@@ -455,7 +455,7 @@ struct Writing {
 }
 
 impl Writing {
-    fn new(bucket: Arc<RoutedBucket>, ring: Arc<Ring>, of: Of) -> Self {
+    fn new(bucket: Arc<ObjectBucket>, ring: Arc<Ring>, of: Of) -> Self {
         let recording = Recording::new(&*bucket, of);
         Self { bucket, ring, recording, written: 0 }
     }
@@ -753,7 +753,7 @@ fn measured(predicted: Option<&Prediction>, read: &[Unit]) -> [u64; 3] {
 pub fn start_cell_prediction(
     host_ctx: &Arc<crate::Host>,
     cell: CellId,
-    bucket: Arc<RoutedBucket>,
+    bucket: Arc<ObjectBucket>,
     ring: Arc<Ring>,
     runtime: &tokio::runtime::Handle,
 ) -> Predicted {
@@ -779,7 +779,7 @@ impl DiskEvidence {
     pub fn opened_on(
         host_ctx: &Arc<crate::Host>,
         cell: CellId,
-        bucket: Arc<RoutedBucket>,
+        bucket: Arc<ObjectBucket>,
         ring: Arc<Ring>,
         runtime: &tokio::runtime::Handle,
         may_write: bool,

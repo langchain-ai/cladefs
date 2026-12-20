@@ -6,7 +6,7 @@
 //! commits in the active segment (board 17689). Verify the whole ring under both locks
 //! before moving any segment out of the old writer's namespace.
 
-use super::{CachingKms, RoutedBucket};
+use super::{CachingKms, ObjectBucket};
 use crate::posix_wal::format::{
     BatchHeader, ChunkKind, EntryWire, PredecessorInfo, SECTOR_SIZE, SegmentHeader, Superblock,
     decode_batch_frame, open_entry_chunk, parse_segment_filename, segment_filename,
@@ -29,7 +29,7 @@ struct Coverage {
 }
 
 impl Coverage {
-    async fn read(bucket: &RoutedBucket, kms: &Arc<CachingKms>, cell: CellId) -> Result<Self> {
+    async fn read(bucket: &ObjectBucket, kms: &Arc<CachingKms>, cell: CellId) -> Result<Self> {
         let read = bucket_cell::states::read_trusted(bucket, cell).await?;
         let head = read.head()?.context("missing bucket head")?;
         ensure!(!head.deleted() && !head.shredded && head.forking().is_none(), "cell unavailable");
@@ -112,13 +112,13 @@ async fn segments(dir: &Path) -> Result<Option<RangeInclusive<u64>>> {
 
 struct Scan<F> {
     resolve: Option<F>,
-    source: Option<(Arc<RoutedBucket>, Arc<CachingKms>)>,
+    source: Option<(Arc<ObjectBucket>, Arc<CachingKms>)>,
     cells: HashMap<CellId, Coverage>,
     previous: Option<PredecessorInfo>,
     batch: Option<u64>,
 }
 
-impl<F: FnOnce() -> Result<(Arc<RoutedBucket>, Arc<CachingKms>)>> Scan<F> {
+impl<F: FnOnce() -> Result<(Arc<ObjectBucket>, Arc<CachingKms>)>> Scan<F> {
     async fn verify(&mut self, wal_id: [u8; 16], entry: &EntryWire) -> Result<()> {
         if let Some(resolve) = self.resolve.take() {
             self.source = Some(resolve()?);
@@ -274,7 +274,7 @@ async fn verify_tail(file: &aio::File, mut offset: u64, end: u64, tail: Tail) ->
 pub(super) async fn verify_and_retire(
     dir: &Path,
     sb: Superblock,
-    resolve: impl FnOnce() -> Result<(Arc<RoutedBucket>, Arc<CachingKms>)>,
+    resolve: impl FnOnce() -> Result<(Arc<ObjectBucket>, Arc<CachingKms>)>,
 ) -> Result<()> {
     let Some(range) = segments(dir).await? else { return Ok(()) };
     let mut scan = Scan {

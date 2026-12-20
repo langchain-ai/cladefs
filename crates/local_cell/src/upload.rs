@@ -50,10 +50,7 @@ use bucket_cell::cache::Cache;
 use bucket_cell::fetch::Budget;
 use bucket_cell::keys::{self, CellKeys, Ring, RingHold};
 use bucket_cell::layout::{self, CellId, Chain, Child, Head, Keys as _, Origin, epoch_of};
-use bucket_cell::mirror::Mirrored;
-#[cfg(test)]
 use bucket_cell::object_bucket::ObjectBucket;
-use bucket_cell::object_bucket::RoutedBucket;
 use bucket_cell::wal::TakenCell;
 use bucket_cell::{Bucket as _, Recovered, Writer, head, lifecycle};
 use event_listener::Event;
@@ -146,43 +143,6 @@ pub const ACK_COALESCE: Duration = Duration::from_millis(1500);
 /// on an open cell ([`Options::wal_detach_idle`]): avoids paying a 1-RTT bucket `PUT head`
 /// re-attach stall on bursty idle->write workloads while still detaching idle open cells cleanly.
 pub const WAL_DETACH_IDLE: Duration = Duration::from_secs(2);
-
-/// cladefs: the mirror in `bucket` of the version `origin` names, begun in the background on the
-/// bucket runtime, its fork to `child` made (doc-23: the first fork of a version into a bucket
-/// starts its mirror there; TASK-633.8): nothing unless `child` is of `bucket` and the version of
-/// another's cell, nor for one mirrored there already ([`ObjectBucket::mirror_wanted`]), which
-/// takes its turn before this returns. What it came to is logged.
-fn mirror_wanted(spawn: &Spawn, bucket: &Arc<RoutedBucket>, child: CellId, origin: Origin) {
-    let Origin { parent, at, .. } = origin;
-    let mirroring = bucket.mirror_wanted(child, origin);
-    spawn(async move { logged(mirroring.await, parent, at) }.boxed());
-}
-
-/// cladefs: the mirror in `bucket` of the version `cell` was forked from, if of another bucket's
-/// cell, begun in the background on `runtime`, the cell's uploader's, as `cell` opens
-/// ([`RoutedBucket::mirror_for`]): the host that forked it may have died before it began it. A
-/// process that opens cells on a runtime of its own, as a VM's does, makes no other.
-fn mirror_for(bucket: &Arc<RoutedBucket>, cell: CellId, runtime: &tokio::runtime::Handle) {
-    let mirroring = bucket.clone().mirror_for(cell);
-    runtime.spawn(async move {
-        match mirroring.await {
-            Ok(None) => {}
-            Ok(Some((Origin { parent, at, .. }, mirrored))) => {
-                logged(Ok(Some(mirrored)), parent, at)
-            }
-            Err(err) => log::warn!("cladefs: mirroring the version {cell} was forked from: {err}"),
-        }
-    });
-}
-
-/// cladefs: logs what a mirror of `parent`'s version at `at` came to, if one ran.
-fn logged(mirrored: Result<Option<Mirrored>, bucket_cell::Error>, parent: CellId, at: u64) {
-    match mirrored {
-        Ok(None) => {}
-        Ok(Some(mirrored)) => log::info!("cladefs: {parent}'s version at {at:x}: {mirrored:?}"),
-        Err(err) => log::warn!("cladefs: mirroring {parent}'s version at {at:x}: {err}"),
-    }
-}
 
 /// Deletes `cell` in `bucket` (`bucket_cell::lifecycle::delete`), as the placement whose fencing
 /// token is `token`: its writer stops at its next acknowledgement, no writer takes it again, and
@@ -442,7 +402,7 @@ impl Stopped {
 pub struct Uploader<D: Dir> {
     shared: Arc<Shared<D>>,
     /// The bucket the cell is kept in.
-    bucket: Arc<RoutedBucket>,
+    bucket: Arc<ObjectBucket>,
     /// Says the uploader stopped, once it has: taken by [`Uploader::close`], or its drop, which
     /// wait for it.
     stopped: Option<Arc<Stopped>>,
@@ -454,7 +414,7 @@ pub struct Uploader<D: Dir> {
     _dir: DirHold<D>,
 }
 
-pub(crate) struct Shared<D: Dir, B: bucket_cell::Bucket = RoutedBucket> {
+pub(crate) struct Shared<D: Dir, B: bucket_cell::Bucket = ObjectBucket> {
     /// Its host context, when backed by a host directory (or process default off madsim).
     pub(super) host: Option<Arc<crate::Host>>,
     /// The cell, once opened.
@@ -564,7 +524,7 @@ fn hold_running_for_body(
 /// before `_running` drops its `Arc<RunningUploader>` (board 14867, reviews 261/264/266).
 struct Guarded<D: Dir> {
     future: Option<BoxFuture<'static, ()>>,
-    shared: std::sync::Weak<Shared<D, RoutedBucket>>,
+    shared: std::sync::Weak<Shared<D, ObjectBucket>>,
     completed: bool,
     _running: Arc<RunningUploader>,
 }
@@ -1010,13 +970,7 @@ impl<D: Dir> Uploader<D> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
             .ok_or_else(|| Failure::msg("the uploader stopped"))?;
-        Ok(VersionSource {
-            at,
-            bucket: self.bucket.clone(),
-            keys: self.shared.keys.clone(),
-            spawn: self.shared.spawn.clone(),
-            hold,
-        })
+        Ok(VersionSource { at, bucket: self.bucket.clone(), keys: self.shared.keys.clone(), hold })
     }
 
     /// Whether an expiring reader pin held by this at-version open has expired or been reaped
@@ -1187,7 +1141,7 @@ impl<D: Dir> Uploader<D> {
     }
 
     /// The bucket the cell is kept in.
-    pub fn bucket(&self) -> &RoutedBucket {
+    pub fn bucket(&self) -> &ObjectBucket {
         &self.bucket
     }
 
@@ -2957,7 +2911,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     ) -> Result<Option<Arc<Writer<B>>>, Failure> {
         let cell = recovering.cell();
         let placement = recovering.token().unwrap_or(self.options.token);
-        let storage = cancel.run(bucket.storage_for(cell)).await?;
+        let storage = bucket.ratchet().storage();
         let is_wal = self.options.fsync == bucket_cell::layout::Fsync::Wal;
         if is_wal && self.explicit_wal_id().is_none() {
             return Err(Failure::WalUnavailable);
@@ -3757,7 +3711,7 @@ mod in_flight_window_tests {
             .unwrap();
         rt.block_on(async {
             let server = bucket_cell::s3_server::S3Server::start(None);
-            let bucket = Arc::new(RoutedBucket::unrouted(server.bucket("conc")));
+            let bucket = server.bucket("conc");
             let cell_id = bucket_cell::layout::test_cell(42);
             lifecycle::create(&*bucket, cell_id, 1).await.unwrap();
             let dir = crate::MemDir::new();

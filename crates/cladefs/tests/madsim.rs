@@ -26,12 +26,12 @@ mod budgets;
 mod cold_base;
 #[path = "madsim/device.rs"]
 mod device;
+#[path = "madsim/gates.rs"]
+mod gates;
 #[path = "madsim/post_copy.rs"]
 mod post_copy;
 #[path = "madsim/read_only.rs"]
 mod read_only;
-#[path = "madsim/regions.rs"]
-mod regions;
 #[path = "madsim/reopen.rs"]
 mod reopen;
 #[path = "madsim/world.rs"]
@@ -41,7 +41,7 @@ mod sqlite;
 #[path = "madsim/wal.rs"]
 mod wal;
 
-use bucket_cell::object_bucket::{GCS_REWRITE_EVERY, ObjectBucket, RoutedBucket};
+use bucket_cell::object_bucket::{GCS_REWRITE_EVERY, ObjectBucket};
 use cladefs::cladefsd::control::proto::{
     CreateCellRequest, ForkCellRequest, StatCellRequest, SyncCellRequest,
 };
@@ -62,7 +62,7 @@ const HARNESS_IP: &str = "10.0.0.103";
 
 /// cladefs: what a world of GCS buckets is made of ([`gcs_world`]).
 struct GcsWorld {
-    bucket: Arc<RoutedBucket>,
+    bucket: Arc<ObjectBucket>,
     faults: Arc<bucket_cell::faults::Gate>,
     /// The simulated GCS's node.
     node: madsim::task::NodeId,
@@ -92,7 +92,7 @@ fn gcs_world(layout: bucket_cell::gcs_server::Layout) -> GcsWorld {
     let faults = Arc::new(bucket_cell::faults::Gate::new(madsim::rand::random(), ODDS));
     madsim::task::spawn(faults.clone().schedule(SCHEDULED_EVERY));
     server.gate("cells", faults.clone());
-    let bucket = Arc::new(server.reached("cells", "").unrouted());
+    let bucket = Arc::new(server.reached("cells", ""));
     GcsWorld { bucket, faults, node: node.id() }
 }
 
@@ -121,7 +121,7 @@ fn cut_from(
 /// `bucket`: their nodes, and their roots.
 fn hosts(
     count: u8,
-    bucket: &Arc<RoutedBucket>,
+    bucket: &Arc<ObjectBucket>,
 ) -> (Vec<madsim::runtime::NodeHandle>, Vec<PathBuf>) {
     hosts_keeping(count, bucket, Kept::NONE)
 }
@@ -129,7 +129,7 @@ fn hosts(
 /// Hosts as [`hosts`] makes them, keeping what `kept` says.
 fn hosts_keeping(
     count: u8,
-    bucket: &Arc<RoutedBucket>,
+    bucket: &Arc<ObjectBucket>,
     kept: Kept,
 ) -> (Vec<madsim::runtime::NodeHandle>, Vec<PathBuf>) {
     World::Seeded.hosts(count, bucket, kept)
@@ -1877,7 +1877,7 @@ async fn base_round(
 /// The collector's node, which passes over the hosts' bucket, `bucket`, as `cladefs-gc` does, under
 /// the hosts' KMS: its environment a host's, as far as the bucket goes, which the KMS keeps
 /// tenants' KEKs in.
-fn collector(bucket: &Arc<RoutedBucket>) -> madsim::runtime::NodeHandle {
+fn collector(bucket: &Arc<ObjectBucket>) -> madsim::runtime::NodeHandle {
     let bucket = bucket.clone();
     node_local::build_node(
         |b| b.name("collector").ip("10.0.0.101".parse().unwrap()),
@@ -1901,7 +1901,7 @@ fn collector(bucket: &Arc<RoutedBucket>) -> madsim::runtime::NodeHandle {
 
 /// A pass of the collector over `bucket`, as `holder`, which no other pass is: what it did,
 /// logged. It holds no key (doc-27).
-async fn collect_pass(bucket: &RoutedBucket, holder: u64) {
+async fn collect_pass(bucket: &ObjectBucket, holder: u64) {
     let mut collector = bucket_cell::collector::Collector::new();
     match collector.collect(bucket, holder).await {
         Ok(report) => log::info!("collector pass {holder}: {report:?}"),
@@ -4147,11 +4147,12 @@ mod workloads;
 /// a host lost for good with its disk, as a host replaced is, so an operator decommissions it
 /// (`DecommissionHost`).
 async fn retire_readers_but(
-    bucket: &RoutedBucket,
+    bucket: &ObjectBucket,
     live: &std::collections::BTreeSet<u64>,
 ) -> Result<(), String> {
     use bucket_cell::lifecycle;
-    let members = bucket.ephemeral_buckets().await.map_err(|e| e.to_string())?;
+    let members =
+        bucket_cell::lifecycle::ephemeral_buckets(bucket).await.map_err(|e| e.to_string())?;
     let lost = lifecycle::ephemeral_hosts(bucket, &members).await.map_err(|e| e.to_string())?;
     for (inc, host) in lost {
         if host.references == 0 || live.contains(&inc) {

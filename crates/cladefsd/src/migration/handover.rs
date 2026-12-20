@@ -24,7 +24,7 @@ use bucket_cell::{
         handover::{self, Member},
     },
     layout::{CellId, Decision, Fsync},
-    object_bucket::RoutedBucket,
+    object_bucket::ObjectBucket,
 };
 use cladefs_core::Errno;
 use host_fs::aio;
@@ -234,7 +234,7 @@ impl Plan {
 fn pool(d: &Daemon) -> Result<&Arc<DiskPool>, Status> {
     d.disk_pool().ok_or_else(|| errno(Errno::ENOTSUP))
 }
-async fn held(b: &RoutedBucket, c: CellId) -> Result<head::Held, Status> {
+async fn held(b: &ObjectBucket, c: CellId) -> Result<head::Held, Status> {
     head::read(b, c).await.map_err(failed)?.into_held().map_err(failed)?.ok_or_else(stale)
 }
 fn bound(h: &head::Held, id: Group) -> Result<&bucket_cell::layout::Transfer, Status> {
@@ -1231,7 +1231,7 @@ fn expected_target_holder(key: &[u8], m: Placement, digest: &[u8]) -> Result<u64
     }
 }
 
-async fn settled(b: &RoutedBucket, m: Placement) -> Result<u64, Status> {
+async fn settled(b: &ObjectBucket, m: Placement) -> Result<u64, Status> {
     let h = held(b, m.cell).await?.head;
     if h.transfer.is_some() || h.deleted() || h.shredded {
         return Err(stale());
@@ -1302,7 +1302,7 @@ fn head_owned_by(h: &bucket_cell::layout::Head, my_inc: u64) -> bool {
 }
 
 async fn classify_staging(
-    b: &RoutedBucket,
+    b: &ObjectBucket,
     cell: CellId,
     group_id: Group,
     my_inc: u64,

@@ -9,7 +9,7 @@
 //! (`needs!`) are its own too.
 
 use super::{Profile, Told};
-use bucket_cell::object_bucket::RoutedBucket;
+use bucket_cell::object_bucket::ObjectBucket;
 use std::sync::Arc;
 
 pub(crate) mod cleanup;
@@ -49,7 +49,7 @@ pub(crate) struct Round<'a> {
     /// The hosts' nodes, host `h` at `h - 1`, as first made (a host started again is a node anew:
     /// `madsim::runtime::Handle::current().get_node(nodes[i].id())` is the one running).
     pub nodes: &'a [madsim::runtime::NodeHandle],
-    pub bucket: &'a Arc<RoutedBucket>,
+    pub bucket: &'a Arc<ObjectBucket>,
     /// The cell the writers write.
     pub cell: u64,
     pub round: u64,
@@ -67,7 +67,7 @@ pub(crate) struct Healed<'a> {
     pub profile: &'a Profile,
     pub manager: &'a madsim::runtime::NodeHandle,
     pub nodes: &'a [madsim::runtime::NodeHandle],
-    pub bucket: &'a Arc<RoutedBucket>,
+    pub bucket: &'a Arc<ObjectBucket>,
     pub cell: u64,
     pub told: &'a Arc<Told>,
 }

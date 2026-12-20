@@ -23,7 +23,7 @@ use crate::{
     cells, disk, drain, governor, memory, migration, peers, pool, process, promote, server, stats,
 };
 use bucket_cell::cache::Cache;
-use bucket_cell::object_bucket::RoutedBucket;
+use bucket_cell::object_bucket::ObjectBucket;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -208,7 +208,7 @@ pub struct Daemon {
     #[cfg(test)]
     pub(super) max_lag_bytes: OnceLock<u64>,
     /// The daemon's bucket handle, initialized on first use or injected in tests.
-    pub(super) bucket: OnceLock<Arc<RoutedBucket>>,
+    pub(super) bucket: OnceLock<Arc<ObjectBucket>>,
     /// The daemon's part cache, opened once from `CLADEFSD_PART_CACHE`.
     pub(super) part_cache: Mutex<Option<Option<Arc<Cache>>>>,
     /// Opened durable volumes: either one per healthy durable disk (`[[disks]].durable = true`,
@@ -1269,13 +1269,13 @@ impl Daemon {
 
     /// Injects `bucket` as this daemon's bucket before any cell opens (tests and `madsim`).
     #[cfg(any(test, madsim))]
-    pub fn use_bucket(self: &Arc<Self>, bucket: Arc<RoutedBucket>) {
+    pub fn use_bucket(self: &Arc<Self>, bucket: Arc<ObjectBucket>) {
         crate::storage::use_bucket_on(self, bucket);
     }
 
     /// Its home bucket, once its boot opened it (`madsim`'s checks of what a boot left there).
     #[cfg(any(test, madsim))]
-    pub fn home_bucket(&self) -> Option<Arc<RoutedBucket>> {
+    pub fn home_bucket(&self) -> Option<Arc<ObjectBucket>> {
         self.bucket.get().cloned()
     }
 }

@@ -225,10 +225,6 @@ pub enum Refusal {
     /// another build's (board 5534). Asking again reads the same.
     #[error("its answer is not one this build reads")]
     Unreadable,
-    /// cladefs: the key belongs to a bucket number the registry does not record (board 14543).
-    /// Retrying will not make it appear; fail immediately naming the bucket.
-    #[error("no bucket {0} is recorded")]
-    NoBucket(u16),
     /// cladefs: the destination bucket is ratcheted below this build's write floor. Retrying
     /// will not raise it; fail immediately naming the level, floor, and `cladefsctl ratchet`.
     #[error(
@@ -257,11 +253,42 @@ impl Refused {
 impl From<Refused> for crate::Error {
     fn from(refused: Refused) -> Self {
         match refused.refusal {
-            Refusal::NoBucket(number) => Self::NoBucket(number),
             Refusal::BelowWriteFloor { gated, floor } => {
                 Self::Gates(formats::GateError::BelowWriteFloor { gated, floor })
             }
             _ => Self::Refused(refused),
+        }
+    }
+}
+
+/// cladefs: a host's stop, which every bucket it keeps hears ([`Bucket::stopping`], board 18482):
+/// told once, for good, as its daemon drains. Of a bucket given none, never told.
+#[cfg(feature = "full")]
+#[derive(Clone)]
+pub struct Stopping(std::sync::Arc<tokio::sync::watch::Sender<bool>>);
+
+#[cfg(feature = "full")]
+impl Default for Stopping {
+    fn default() -> Self {
+        Self(std::sync::Arc::new(tokio::sync::watch::channel(false).0))
+    }
+}
+
+#[cfg(feature = "full")]
+impl Stopping {
+    /// Tells every bucket holding it that its host stops.
+    pub fn stop(&self) {
+        self.0.send_replace(true);
+    }
+
+    /// Completes once its host stops ([`Self::stop`]): at once if it has.
+    pub fn stopped(&self) -> impl Future<Output = ()> + Send + 'static {
+        let mut told = self.0.subscribe();
+        async move {
+            // Its sender gone, every holder of it gone with it: never told, not told it stopped.
+            if told.wait_for(|stopped| *stopped).await.is_err() {
+                std::future::pending::<()>().await;
+            }
         }
     }
 }
@@ -416,13 +443,6 @@ pub trait Bucket: BucketSend + BucketSync + 'static {
         None
     }
 
-    /// cladefs: the mirrors in this bucket of versions of other buckets' cells, as forks into it
-    /// see them ([`crate::mirror::Here`], TASK-633.8), if it routes requests to other buckets: a
-    /// host's routed bucket does, and the simulation's of many.
-    fn mirrors(&self) -> Option<&dyn crate::mirror::Here> {
-        None
-    }
-
     /// cladefs: draws a 64-bit random value (board 12982): production buckets use the process
     /// RNG; `SimBucket` overrides this deterministically so simulation seeds replay identically.
     /// The keyless build (`gc_wasm`) draws none, and has no `rand` (board 13575).
@@ -434,54 +454,11 @@ pub trait Bucket: BucketSend + BucketSync + 'static {
         node_local::sim_random_u64().unwrap_or_else(rand::random)
     }
 
-    /// cladefs: the numbers of every bucket an ephemeral cell's reference may live in, including
-    /// any newly recorded in the root bucket's authoritative registry (board 9966, hotbed question
-    /// 543). `None` for an unrouted bucket, whose caller reads its own root directly
-    /// ([`crate::lifecycle::ephemeral_buckets`]).
-    #[cfg(feature = "full")]
-    fn ephemeral_buckets(
-        &self,
-    ) -> Option<BucketFuture<'_, Result<std::collections::BTreeSet<u16>, crate::Error>>> {
-        None
-    }
-
-    /// cladefs: reads [`crate::layout::EVENTS`] from the authoritative root bucket (#1 when
-    /// routed, else this bucket; board 11663). `None` for an unrouted bucket, whose caller reads
-    /// [`crate::layout::EVENTS`] directly from `self` (preserving board 5532 local dry-runs).
-    #[cfg(feature = "full")]
-    fn events_object(&self) -> Option<BucketFuture<'_, Result<Option<Object>, crate::Error>>> {
-        None
-    }
-
     /// cladefs: the active storage-version ratchet for writes through this bucket (doc-28, board
     /// 15048). Required on every `Bucket` implementation so wrappers (e.g. `Counted`, `JsBucket`,
     /// `Watched`) must explicitly delegate or load their ratchet rather than silently falling back
     /// to `Ratchet::default_current()`.
     fn ratchet(&self) -> &formats::Ratchet;
-
-    /// cladefs: returns the active storage gate version for the physical bucket that owns `cell`
-    /// (board 15163, review 246 findings 1320 & 1325). Single-bucket handles return
-    /// `self.ratchet().storage()`; routed multi-bucket handles ([`crate::routed::RoutedBucket`])
-    /// consult the destination member bucket's own `formats` gate when `cell` routes off `home`.
-    fn storage_for(
-        &self,
-        _cell: crate::layout::CellId,
-    ) -> impl Future<Output = Result<u32, crate::Error>> + BucketSend {
-        let storage = self.ratchet().storage();
-        async move { Ok(storage) }
-    }
-
-    /// cladefs: single-shot variant of [`Bucket::storage_for`] for best-effort cross-bucket
-    /// operations such as [`crate::evidence::write`] (board 15438): resolves the destination
-    /// member bucket and reads its `formats` gate once without retrying on transient outages, so
-    /// closing a healthy cell whose parent lives in an unreachable region never blocks.
-    fn storage_for_once(
-        &self,
-        _cell: crate::layout::CellId,
-    ) -> impl Future<Output = Result<u32, crate::Error>> + BucketSend {
-        let storage = self.ratchet().storage();
-        async move { Ok(storage) }
-    }
 }
 
 /// The object at `key`, if any, its reads retried while they fail; refused, [`Refused`].

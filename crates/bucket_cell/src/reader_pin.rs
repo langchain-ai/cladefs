@@ -95,7 +95,7 @@ impl ReaderPin {
     /// [`formats::gates::OLDEST_WRITABLE_STORAGE`], so older collectors never encounter un-reapable
     /// pins.
     pub async fn acquire(bucket: &impl Bucket, cell: CellId, at: u64) -> Result<Self, Error> {
-        let storage = bucket.storage_for(cell).await?;
+        let storage = bucket.ratchet().storage();
         let format = layout::format_for_storage(storage)?;
         for _ in 0..4 {
             #[cfg(feature = "full")]

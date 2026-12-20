@@ -347,10 +347,10 @@ async fn forks_of_a_version_fetch_their_prediction_ahead() {
 /// checkpointed and collected, reading from the still-open version must still succeed.
 #[tokio::test(flavor = "multi_thread")]
 async fn create_at_version_holds_keeper_against_drop_and_gc() {
-    use bucket_cell::object_bucket::{ObjectBucket, RoutedBucket};
+    use bucket_cell::object_bucket::ObjectBucket;
     let dir = tempfile::tempdir().unwrap();
     let mem = Arc::new(object_store::memory::InMemory::new());
-    let bucket = Arc::new(RoutedBucket::unrouted(Arc::new(ObjectBucket::new(mem, ""))));
+    let bucket = Arc::new(ObjectBucket::new(mem, ""));
     let url = format!("memory:///board-18895-{:p}", Arc::as_ptr(&bucket));
     crate::host_cell::use_bucket(&url, bucket.clone());
 
@@ -397,10 +397,10 @@ async fn create_at_version_holds_keeper_against_drop_and_gc() {
 async fn create_at_version_clean_close_removes_keeper_and_allows_reclaim() {
     use bucket_cell::Bucket as _;
     use bucket_cell::layout::{self, Kind};
-    use bucket_cell::object_bucket::{ObjectBucket, RoutedBucket};
+    use bucket_cell::object_bucket::ObjectBucket;
     let dir = tempfile::tempdir().unwrap();
     let mem = Arc::new(object_store::memory::InMemory::new());
-    let bucket = Arc::new(RoutedBucket::unrouted(Arc::new(ObjectBucket::new(mem, ""))));
+    let bucket = Arc::new(ObjectBucket::new(mem, ""));
     let url = format!("memory:///board-18895-close-{:p}", Arc::as_ptr(&bucket));
     crate::host_cell::use_bucket(&url, bucket.clone());
 
@@ -474,7 +474,7 @@ async fn create_at_version_clean_close_removes_keeper_and_allows_reclaim() {
 /// on a read-only bucket handle that refuses writes.
 #[tokio::test(flavor = "multi_thread")]
 async fn create_at_version_refuses_unwritable_and_ungated_buckets() {
-    use bucket_cell::object_bucket::{ObjectBucket, RoutedBucket};
+    use bucket_cell::object_bucket::ObjectBucket;
     use futures::stream::BoxStream;
     use object_store::path::Path as ObjPath;
     use object_store::{
@@ -588,7 +588,7 @@ async fn create_at_version_refuses_unwritable_and_ungated_buckets() {
 
     let dir = tempfile::tempdir().unwrap();
     let mem: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let rw_bucket = Arc::new(RoutedBucket::unrouted(Arc::new(ObjectBucket::new(mem.clone(), ""))));
+    let rw_bucket = Arc::new(ObjectBucket::new(mem.clone(), ""));
     let rw_url = format!("memory:///board-18895-rw-{:p}", Arc::as_ptr(&rw_bucket));
     crate::host_cell::use_bucket(&rw_url, rw_bucket.clone());
 
@@ -614,7 +614,7 @@ async fn create_at_version_refuses_unwritable_and_ungated_buckets() {
         refused_paths: std::sync::Mutex::new(Vec::new()),
     });
     let ro_store: Arc<dyn ObjectStore> = ro_inner.clone();
-    let ro_bucket = Arc::new(RoutedBucket::unrouted(Arc::new(ObjectBucket::new(ro_store, ""))));
+    let ro_bucket = Arc::new(ObjectBucket::new(ro_store, ""));
     let ro_url = format!("memory:///board-18895-ro-{:p}", Arc::as_ptr(&ro_bucket));
     crate::host_cell::use_bucket(&ro_url, ro_bucket);
     let ro_ver = dir.path().join("ver-ro");
@@ -639,10 +639,9 @@ async fn create_at_version_refuses_unwritable_and_ungated_buckets() {
     );
 
     // (b) Bucket gated below the write floor must fail with ENOTSUP (BelowWriteFloor).
-    let old_bucket =
-        Arc::new(RoutedBucket::unrouted(Arc::new(ObjectBucket::new(mem, "").with_ratchet(
-            bucket_cell::testing::ratchet_at(formats::gates::OLDEST_WRITABLE_STORAGE - 1),
-        ))));
+    let old_bucket = Arc::new(ObjectBucket::new(mem, "").with_ratchet(
+        bucket_cell::testing::ratchet_at(formats::gates::OLDEST_WRITABLE_STORAGE - 1),
+    ));
     let old_url = format!("memory:///board-18895-old-{:p}", Arc::as_ptr(&old_bucket));
     crate::host_cell::use_bucket(&old_url, old_bucket);
     let old_ver = dir.path().join("ver-old");
@@ -671,10 +670,10 @@ async fn create_at_version_refuses_unwritable_and_ungated_buckets() {
 async fn create_at_version_race_with_drop_holds_or_fails_never_reads_garbage() {
     use bucket_cell::Bucket as _;
     use bucket_cell::layout::{self, Kind};
-    use bucket_cell::object_bucket::{ObjectBucket, RoutedBucket};
+    use bucket_cell::object_bucket::ObjectBucket;
     let dir = tempfile::tempdir().unwrap();
     let mem = Arc::new(object_store::memory::InMemory::new());
-    let bucket = Arc::new(RoutedBucket::unrouted(Arc::new(ObjectBucket::new(mem, ""))));
+    let bucket = Arc::new(ObjectBucket::new(mem, ""));
     let url = format!("memory:///board-18895-race-{:p}", Arc::as_ptr(&bucket));
     crate::host_cell::use_bucket(&url, bucket.clone());
 
@@ -757,7 +756,7 @@ async fn create_at_version_race_with_drop_holds_or_fails_never_reads_garbage() {
 async fn create_at_version_cancel_after_pin_releases_keeper() {
     use bucket_cell::Bucket as _;
     use bucket_cell::layout::{self, Kind};
-    use bucket_cell::object_bucket::{ObjectBucket, RoutedBucket};
+    use bucket_cell::object_bucket::ObjectBucket;
     use futures::stream::BoxStream;
     use object_store::{
         CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
@@ -854,11 +853,11 @@ async fn create_at_version_cancel_after_pin_releases_keeper() {
         head_paused: head_paused_tx,
         release_get: release_get_rx,
     });
-    let rw_bucket = Arc::new(RoutedBucket::unrouted(Arc::new(ObjectBucket::new(mem, ""))));
+    let rw_bucket = Arc::new(ObjectBucket::new(mem, ""));
     let rw_url = format!("memory:///review-1478-cancel-rw-{:p}", Arc::as_ptr(&rw_bucket));
     crate::host_cell::use_bucket(&rw_url, rw_bucket.clone());
 
-    let paused_bucket = Arc::new(RoutedBucket::unrouted(Arc::new(ObjectBucket::new(wrapped, ""))));
+    let paused_bucket = Arc::new(ObjectBucket::new(wrapped, ""));
     let paused_url =
         format!("memory:///review-1478-cancel-paused-{:p}", Arc::as_ptr(&paused_bucket));
     crate::host_cell::use_bucket(&paused_url, paused_bucket);
@@ -940,7 +939,7 @@ async fn create_at_version_cancel_after_pin_releases_keeper() {
 #[tokio::test(flavor = "multi_thread")]
 async fn inspect_for_read_version_race_with_drop_and_gc_returns_version_dropped() {
     use bucket_cell::collector::Collector;
-    use bucket_cell::object_bucket::{ObjectBucket, RoutedBucket};
+    use bucket_cell::object_bucket::ObjectBucket;
     use futures::stream::BoxStream;
     use object_store::{
         CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
@@ -1039,13 +1038,12 @@ async fn inspect_for_read_version_race_with_drop_and_gc_returns_version_dropped(
         paused: paused_tx,
         resume: resume_rx,
     });
-    let rw_bucket = Arc::new(RoutedBucket::unrouted(Arc::new(ObjectBucket::new(mem, ""))));
+    let rw_bucket = Arc::new(ObjectBucket::new(mem, ""));
     let rw_url = format!("memory:///review-1478-inspect-rw-{:p}", Arc::as_ptr(&rw_bucket));
     crate::host_cell::use_bucket(&rw_url, rw_bucket.clone());
 
     let inspect_store: Arc<dyn ObjectStore> = pause_store.clone();
-    let inspect_bucket =
-        Arc::new(RoutedBucket::unrouted(Arc::new(ObjectBucket::new(inspect_store, ""))));
+    let inspect_bucket = Arc::new(ObjectBucket::new(inspect_store, ""));
     let inspect_url =
         format!("memory:///review-1478-inspect-ro-{:p}", Arc::as_ptr(&inspect_bucket));
     crate::host_cell::use_bucket(&inspect_url, inspect_bucket);

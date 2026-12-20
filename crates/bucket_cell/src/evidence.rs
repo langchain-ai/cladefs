@@ -204,10 +204,8 @@ pub async fn write(
 /// recording, so a reader reads one write or the next, never part of one.
 #[cfg(feature = "full")]
 pub struct Recording {
-    of: Of,
     key: String,
-    /// The bucket layout version it is written in, read from the version's cell's bucket at its
-    /// first write.
+    /// The bucket layout version it is written in, read from the bucket at its first write.
     format: Option<u32>,
     /// What it wrote last, if anything: what its next write replaces.
     written: Option<bucket::Version>,
@@ -218,7 +216,7 @@ impl Recording {
     /// A new recording of `of` in `bucket`, at a key of its own, written nothing yet.
     pub fn new(bucket: &impl Bucket, of: Of) -> Self {
         let key = layout::evidence(of.origin.parent, of.origin.at, of.tenant, bucket.random_u64());
-        Self { of, key, format: None, written: None }
+        Self { key, format: None, written: None }
     }
 
     /// Its key.
@@ -238,7 +236,7 @@ impl Recording {
         let format = match self.format {
             Some(format) => format,
             None => {
-                let storage = bucket.storage_for_once(self.of.origin.parent).await?;
+                let storage = bucket.ratchet().storage();
                 *self.format.insert(layout::format_for_storage(storage)?)
             }
         };

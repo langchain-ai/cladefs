@@ -63,7 +63,6 @@ _SPECS = [
     "wal",
     "reader-pins",
     "ephemeral",
-    "buckets",
     "bucket",
 ]
 
@@ -78,9 +77,9 @@ _SPECS = [
         },
         local = True,
         tags = ["manual", "spec_models"] + (
-            ["exclusive"] if spec in ["bucket", "buckets", "ephemeral", "part-slabs", "reader-pins"] else []
+            ["exclusive"] if spec in ["bucket", "ephemeral", "part-slabs", "reader-pins"] else []
         ),
-        timeout = "eternal" if spec in ["bucket", "buckets"] else ("long" if spec in ["ephemeral", "part-slabs"] else "moderate"),
+        timeout = "eternal" if spec == "bucket" else ("long" if spec in ["ephemeral", "part-slabs"] else "moderate"),
     )
     for spec in _SPECS
 ]

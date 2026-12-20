@@ -48,10 +48,6 @@ struct Stored {
 
 struct Request {
     op: Op,
-    /// cladefs: the bucket it goes to, of the simulation's regions (TASK-633.10): 0 for one bucket;
-    /// and the bucket of the host that asked.
-    region: u16,
-    from: u16,
     reply: oneshot::Sender<Result<Reply, Error>>,
 }
 
@@ -68,9 +64,6 @@ struct Inner {
     parked: Vec<Request>,
     /// Each request completed, in order, and what it gave ([`SimBucket::journal`]).
     journal: Vec<String>,
-    /// cladefs: the regions' buckets down, whose requests fail without taking effect
-    /// ([`SimBucket::down`], TASK-633.10).
-    down: BTreeSet<u16>,
     /// cladefs: deterministic PRNG state for [`Bucket::random_u64`] so simulation seeds replay
     /// identically (board 12982).
     random_state: u64,
@@ -86,32 +79,16 @@ pub enum Fault {
     After,
 }
 
-///
-/// cladefs: it may hold the buckets of several cloud regions (TASK-633.10), one queue of requests
-/// for them all, so that a seed orders them all: a request goes to the bucket its key's cell's ID
-/// numbers ([`layout::routed_to`]), as a routed bucket's do, and a key of no cell, or of a cell
-/// tests name, to the bucket of the host asking ([`SimBucket::at`]); bucket 0 the one bucket of a
-/// simulation of one, which routes nothing, its requests and journal as before regions. A region's
-/// bucket may be down ([`SimBucket::down`]).
+/// Simulated in-memory bucket whose requests take effect in any order the test chooses.
 pub struct SimBucket {
     inner: Arc<Mutex<Inner>>,
-    /// cladefs: the bucket of the host asking through it: where keys of no cell go.
-    home: u16,
-    /// cladefs: whether every request goes to `home`, whatever cell its key is of: the bucket's own
-    /// twin ([`SimBucket::own`], TASK-633.8).
-    pinned: bool,
     /// cladefs: per-host storage-version ratchet (doc-28).
     ratchet: Arc<formats::Ratchet>,
 }
 
 impl Default for SimBucket {
     fn default() -> Self {
-        Self {
-            inner: Arc::default(),
-            home: 0,
-            pinned: false,
-            ratchet: Arc::new(crate::object_bucket::default_ratchet()),
-        }
+        Self { inner: Arc::default(), ratchet: Arc::new(crate::object_bucket::default_ratchet()) }
     }
 }
 
@@ -120,73 +97,14 @@ impl SimBucket {
         Arc::default()
     }
 
-    /// cladefs: the same buckets, with a custom storage-version ratchet (doc-28).
+    /// cladefs: the same bucket, with a custom storage-version ratchet (doc-28).
     pub fn with_ratchet(&self, ratchet: Arc<formats::Ratchet>) -> Arc<Self> {
-        Arc::new(Self { inner: self.inner.clone(), home: self.home, pinned: self.pinned, ratchet })
-    }
-
-    /// cladefs: the same buckets, as a host whose bucket is `home`'s asks them (TASK-633.10).
-    pub fn at(&self, home: u16) -> Arc<Self> {
-        Arc::new(Self {
-            inner: self.inner.clone(),
-            home,
-            pinned: false,
-            ratchet: self.ratchet.clone(),
-        })
-    }
-
-    /// cladefs: its host's bucket's own twin, every request there whatever cell its key is of, as
-    /// `RoutedBucket::own` is (TASK-633.8).
-    pub fn own(&self) -> Arc<Self> {
-        Arc::new(Self {
-            inner: self.inner.clone(),
-            home: self.home,
-            pinned: true,
-            ratchet: self.ratchet.clone(),
-        })
-    }
-
-    /// cladefs: its host's bucket's number.
-    pub fn home(&self) -> u16 {
-        self.home
-    }
-
-    /// cladefs: has bucket `region` be down, or up again: a request to it completed then fails
-    /// without taking effect, whatever its completion says.
-    pub fn down(&self, region: u16, down: bool) {
-        let mut inner = self.inner.lock().unwrap();
-        match down {
-            true => inner.down.insert(region),
-            false => inner.down.remove(&region),
-        };
-    }
-
-    /// cladefs: the bucket a request of `key` goes to: its cell's, else the host's; for a
-    /// simulation of one bucket (0, [`SimBucket::new`]), that one, whatever its cells' numbers.
-    fn region_of(&self, key: &str) -> u16 {
-        match self.home {
-            0 => 0,
-            home if self.pinned => home,
-            home => layout::routed_to(key).unwrap_or(home),
-        }
-    }
-
-    /// cladefs: whether waiting request `index` goes to another region's bucket than its asker's.
-    pub fn crosses(&self, index: usize) -> bool {
-        let inner = self.inner.lock().unwrap();
-        let request = &inner.queue[index];
-        request.from != 0 && request.region != request.from
-    }
-
-    /// cladefs: the bucket waiting request `index` goes to.
-    pub fn region(&self, index: usize) -> u16 {
-        self.inner.lock().unwrap().queue[index].region
+        Arc::new(Self { inner: self.inner.clone(), ratchet })
     }
 
     fn request(&self, op: Op) -> impl Future<Output = Result<Reply, Error>> + Send + use<> {
         let (reply, receiver) = oneshot::channel();
-        let region = self.region_of(op.key());
-        self.inner.lock().unwrap().enqueue(Request { op, region, from: self.home, reply });
+        self.inner.lock().unwrap().enqueue(Request { op, reply });
         // A request dropped unanswered failed.
         async move { receiver.await.unwrap_or(Err(Error::Unavailable)) }
     }
@@ -222,12 +140,11 @@ impl SimBucket {
     pub fn complete(&self, index: usize, fault: Fault) {
         let mut inner = self.inner.lock().unwrap();
         let request = inner.queue.swap_remove(index);
-        let (region, asked) = (request.region, in_region(request.region, request.op.describe()));
-        let fault = if inner.down.contains(&region) { Fault::Before } else { fault };
+        let asked = request.op.describe();
         let result = match fault {
             Fault::Before => Err(Error::Unavailable),
-            Fault::None => inner.apply(region, request.op),
-            Fault::After => inner.apply(region, request.op).and(Err(Error::Unavailable)),
+            Fault::None => inner.apply(request.op),
+            Fault::After => inner.apply(request.op).and(Err(Error::Unavailable)),
         };
         let gave = match &result {
             Ok(_) => "done".to_owned(),
@@ -243,8 +160,7 @@ impl SimBucket {
     /// for its end, and the operation and key for the others.
     pub fn describe(&self, index: usize) -> String {
         let inner = self.inner.lock().unwrap();
-        let request = &inner.queue[index];
-        in_region(request.region, request.op.describe_key())
+        inner.queue[index].op.describe_key()
     }
 
     /// Every request completed, in the order they were, each as [`SimBucket::describe`] says,
@@ -279,61 +195,25 @@ impl SimBucket {
         self.inner.lock().unwrap().clock += ticks;
     }
 
-    /// The keys of every object, of every region's bucket, as its bucket has it, in order.
+    /// The keys of every object, in order.
     pub fn keys(&self) -> Vec<String> {
-        let inner = self.inner.lock().unwrap();
-        let mut keys: Vec<String> =
-            inner.objects.keys().map(|stored| key_of(stored).to_owned()).collect();
-        keys.sort();
-        keys
-    }
-
-    /// cladefs: where every object is kept, a region's bucket but 0's under `@REGION/`.
-    pub fn stored(&self) -> Vec<String> {
         self.inner.lock().unwrap().objects.keys().cloned().collect()
     }
 
-    /// cladefs: the size of every object, by where it is kept ([`SimBucket::stored`]): a copy in
-    /// one region's bucket and its original in another's apart.
+    /// The keys of every stored object, in order.
+    pub fn stored(&self) -> Vec<String> {
+        self.keys()
+    }
+
+    /// The size of every stored object.
     pub fn sizes(&self) -> BTreeMap<String, u64> {
         let inner = self.inner.lock().unwrap();
         (inner.objects.iter()).map(|(at, stored)| (at.clone(), stored.bytes.len() as u64)).collect()
     }
 }
 
-/// cladefs: the key of the object kept at `stored` ([`SimBucket::stored`]), whichever region's
-/// bucket keeps it.
 pub fn key_of(stored: &str) -> &str {
-    match stored.strip_prefix('@').and_then(|rest| rest.split_once('/')) {
-        Some((_, key)) => key,
-        None => stored,
-    }
-}
-
-/// cladefs: `described`, a request's description, of the bucket of region `region`: as it is for
-/// bucket 0, else after `@REGION `.
-fn in_region(region: u16, described: String) -> String {
-    match region {
-        0 => described,
-        region => format!("@{region} {described}"),
-    }
-}
-
-/// cladefs: whether the object kept at `stored` is of the bucket of region `region`: bucket 0's
-/// are kept at their keys, which no other region's prefix `@REGION/` begins, so that a listing of
-/// bucket 0 lists none of another region's, a fast WAL bucket's beside it among them (board
-/// 14433).
-fn of_region(region: u16, stored: &str) -> bool {
-    region != 0 || !stored.starts_with('@')
-}
-
-/// cladefs: where the object at `key` of the bucket of region `region` is kept: at `key` for bucket
-/// 0, else under `@REGION/`.
-fn stored_at(region: u16, key: &str) -> String {
-    match region {
-        0 => key.to_owned(),
-        region => format!("@{region}/{key}"),
-    }
+    stored
 }
 
 impl Op {
@@ -406,23 +286,19 @@ impl Inner {
         })
     }
 
-    /// Applies `op` to the bucket of region `region`.
-    fn apply(&mut self, region: u16, op: Op) -> Result<Reply, Error> {
+    /// Applies `op` to the bucket.
+    fn apply(&mut self, op: Op) -> Result<Reply, Error> {
         // cladefs: a key longer than buckets take, refused as they refuse it (board 5861).
         if op.key().len() > layout::MAX_KEY {
             return Err(Error::Refused(crate::bucket::Refusal::Request));
         }
-        let at = |key: &str| stored_at(region, key);
-        // The key of an object kept at `stored`, under `prefix`, kept at `kept`.
-        let key_of =
-            |prefix: &str, kept: &str, stored: &str| format!("{prefix}{}", &stored[kept.len()..]);
         match op {
             Op::Get(key) => {
-                let meta = self.meta(&at(&key), &key).ok_or(Error::NotFound)?;
-                Ok(Reply::Object(Object { bytes: self.objects[&at(&key)].bytes.clone(), meta }))
+                let meta = self.meta(&key, &key).ok_or(Error::NotFound)?;
+                Ok(Reply::Object(Object { bytes: self.objects[&key].bytes.clone(), meta }))
             }
             Op::GetRange(key, range) => {
-                let bytes = &self.objects.get(&at(&key)).ok_or(Error::NotFound)?.bytes;
+                let bytes = &self.objects.get(&key).ok_or(Error::NotFound)?.bytes;
                 let len = bytes.len() as u64;
                 // Refused as `object_store` refuses it, as though the backend were out of reach: of
                 // no bytes, or beginning past the object's end.
@@ -436,27 +312,21 @@ impl Inner {
                 };
                 Ok(Reply::Bytes(bytes[range.start as usize..range.end as usize].to_vec()))
             }
-            Op::Head(key) => self.meta(&at(&key), &key).map(Reply::Meta).ok_or(Error::NotFound),
-            Op::List(prefix) => {
-                let kept = at(&prefix);
-                Ok(Reply::List(
-                    (self.objects.range(kept.clone()..))
-                        .take_while(|(stored, _)| stored.starts_with(&kept))
-                        .filter(|(stored, _)| of_region(region, stored))
-                        .map(|(stored, _)| {
-                            self.meta(stored, &key_of(&prefix, &kept, stored)).unwrap()
-                        })
-                        .collect(),
-                ))
-            }
+            Op::Head(key) => self.meta(&key, &key).map(Reply::Meta).ok_or(Error::NotFound),
+            Op::List(prefix) => Ok(Reply::List(
+                (self.objects.range(prefix.clone()..))
+                    .take_while(|(stored, _)| stored.starts_with(&prefix))
+                    .map(|(stored, _)| self.meta(stored, stored).unwrap())
+                    .collect(),
+            )),
             Op::ListDelimited(prefix, after, max) => {
                 assert!(prefix.is_empty() || prefix.ends_with('/'), "a prefix of keys: {prefix}");
-                let kept = at(&prefix);
                 let mut listing = Listing::default();
-                let under = self.objects.range(kept.clone()..);
-                let under = under.take_while(|(stored, _)| stored.starts_with(&kept));
-                for (stored, _) in under.filter(|(stored, _)| of_region(region, stored)) {
-                    let key = key_of(&prefix, &kept, stored);
+                let under = self
+                    .objects
+                    .range(prefix.clone()..)
+                    .take_while(|(stored, _)| stored.starts_with(&prefix));
+                for (key, _) in under {
                     match key[prefix.len()..].find('/') {
                         Some(slash) => {
                             let common = &key[..prefix.len() + slash + 1];
@@ -464,13 +334,13 @@ impl Inner {
                                 listing.prefixes.push(common.to_owned());
                             }
                         }
-                        None => listing.objects.push(self.meta(stored, &key).unwrap()),
+                        None => listing.objects.push(self.meta(key, key).unwrap()),
                     }
                 }
                 Ok(Reply::Listing(listing.page(Page { after: after.as_deref(), max })))
             }
             Op::Put(key, bytes, mode) => {
-                let existing = self.objects.get(&at(&key)).map(|stored| stored.version);
+                let existing = self.objects.get(&key).map(|stored| stored.version);
                 match (mode, existing) {
                     (PutMode::Create, Some(_)) => return Err(Error::AlreadyExists),
                     (PutMode::Update(_), None) => return Err(Error::Precondition),
@@ -483,7 +353,7 @@ impl Inner {
                 }
                 self.versions += 1;
                 let stored = Stored { bytes, version: self.versions, modified: self.clock };
-                self.objects.insert(at(&key), stored);
+                self.objects.insert(key, stored);
                 Ok(Reply::Version(Version {
                     e_tag: Some(self.versions.to_string()),
                     version: None,
@@ -491,12 +361,10 @@ impl Inner {
             }
             Op::Delete(key) => {
                 // The creates held at its key wait again once an object there is deleted.
-                if self.objects.remove(&at(&key)).is_some() {
-                    let (unparked, parked) =
-                        std::mem::take(&mut self.parked).into_iter().partition(|request| {
-                            request.region == region
-                                && matches!(&request.op, Op::Put(at, ..) if *at == key)
-                        });
+                if self.objects.remove(&key).is_some() {
+                    let (unparked, parked) = std::mem::take(&mut self.parked)
+                        .into_iter()
+                        .partition(|request| matches!(&request.op, Op::Put(at, ..) if *at == key));
                     self.parked = parked;
                     self.queue.extend::<Vec<_>>(unparked);
                 }
@@ -577,21 +445,6 @@ impl Bucket for SimBucket {
         z ^ (z >> 31)
     }
 
-    fn mirrors(&self) -> Option<&dyn crate::mirror::Here> {
-        (self.home != 0 && !self.pinned).then_some(self as &dyn crate::mirror::Here)
-    }
-
-    #[cfg(feature = "full")]
-    fn events_object(
-        &self,
-    ) -> Option<crate::bucket::BucketFuture<'_, Result<Option<Object>, crate::Error>>> {
-        if self.home == 0 || self.pinned || self.home == crate::identity::ROOT {
-            return None;
-        }
-        let root = self.at(crate::identity::ROOT);
-        Some(Box::pin(async move { Ok(crate::bucket::get(&*root, layout::EVENTS).await?) }))
-    }
-
     /// A test's: no host's stop reaches it.
     fn stopping(&self) -> impl Future<Output = ()> + Send {
         std::future::pending()
@@ -602,97 +455,13 @@ impl Bucket for SimBucket {
     }
 }
 
-/// cladefs: the mirrors in its host's bucket, in its own bucket (TASK-633.8), as
-/// `RoutedBucket`'s.
-impl crate::mirror::Here for SimBucket {
-    fn marked(
-        &self,
-        parent: CellId,
-        at: u64,
-    ) -> futures::future::BoxFuture<'_, Result<bool, crate::Error>> {
-        let own = self.own();
-        let mine = self.region_of(&parent.prefix()) == self.home;
-        Box::pin(async move {
-            if mine {
-                return Ok(false);
-            }
-            let Some(object) = crate::bucket::get(&*own, &layout::mirror(parent, at)).await? else {
-                return Ok(false);
-            };
-            Ok(layout::Mirror::decode(&object.bytes)?.is_marked())
-        })
-    }
-
-    fn create<'a>(
-        &'a self,
-        key: &'a str,
-        bytes: Vec<u8>,
-    ) -> futures::future::BoxFuture<'a, Result<(), crate::bucket::Refused>> {
-        let own = self.own();
-        Box::pin(async move { crate::bucket::create(&*own, key, bytes).await.map(drop) })
-    }
-
-    fn retire<'a>(
-        &'a self,
-        keys: &'a [&'a str],
-    ) -> futures::future::BoxFuture<'a, Result<usize, crate::Error>> {
-        // cladefs: each reference retired in its child's own bucket, as `RoutedBucket` does
-        // (board 10446).
-        let mut by_bucket: BTreeMap<u16, Vec<&str>> = BTreeMap::new();
-        for &key in keys {
-            let Kind::Reference { parent, child, .. } = layout::kind(key) else { continue };
-            let child_region = self.region_of(&child.prefix());
-            if self.region_of(&parent.prefix()) != child_region {
-                by_bucket.entry(child_region).or_default().push(key);
-            }
-        }
-        let targets: Vec<(Arc<SimBucket>, Vec<&str>)> =
-            by_bucket.into_iter().map(|(region, group)| (self.at(region).own(), group)).collect();
-        Box::pin(async move {
-            let mut retired = 0;
-            for (own, group) in targets {
-                crate::lifecycle::retire_direct(&*own, &group).await?;
-                retired += group.len();
-            }
-            Ok(retired)
-        })
-    }
-}
-
 /// The same bucket, its requests taking effect at once and never failing: the simulation's view,
-/// to check what the cells hold. cladefs: routed as its bucket's requests are, a region's bucket
-/// down or not.
+/// to check what the cells hold.
 pub struct Direct(pub Arc<SimBucket>);
 
 impl Direct {
-    /// cladefs: a listing of a prefix of no cell's lists every region's bucket, as one: the
-    /// simulation's view of them all (TASK-633.10), each object where its key routes it, as a
-    /// routed bucket's requests reach it: not the copies a region's bucket keeps of other
-    /// buckets' cells (TASK-633.8), which a view of its own bucket lists ([`SimBucket::own`]).
     fn apply(&self, op: Op) -> Result<Reply, Error> {
-        let region = self.0.region_of(op.key());
-        let mut inner = self.0.inner.lock().unwrap();
-        match op {
-            Op::List(prefix)
-                if self.0.home != 0 && !self.0.pinned && layout::routed_to(&prefix).is_none() =>
-            {
-                let regions: BTreeSet<u16> = (inner.objects.keys())
-                    .filter_map(|stored| stored.strip_prefix('@')?.split_once('/')?.0.parse().ok())
-                    .collect();
-                let mut all = Vec::new();
-                for region in regions {
-                    match inner.apply(region, Op::List(prefix.clone()))? {
-                        Reply::List(listed) => all.extend(listed.into_iter().filter(|meta| {
-                            layout::routed_to(&meta.key).is_none_or(|of| of == region)
-                        })),
-                        _ => unreachable!("a listing"),
-                    }
-                }
-                all.sort_by(|a, b| a.key.cmp(&b.key));
-                Ok(Reply::List(all))
-            }
-            op => inner.apply(region, op),
-        }
+        self.0.inner.lock().unwrap().apply(op)
     }
 }
 
@@ -1171,222 +940,6 @@ pub async fn uncollected(bucket: &impl Bucket) -> Vec<String> {
         }
     }
     left
-}
-
-/// cladefs: what bucket `number`, whose own bucket is `own`, keeps of other buckets' cells that it
-/// should not, its collectors done ([`uncollected`]'s, of the copies of mirrors, TASK-633.8), and
-/// what it keeps short: `bucket` routed, as its host's requests go, its listing of no cell's
-/// prefix every bucket's own cells' objects, as [`Direct`]'s.
-///
-/// The copy of a cell of another bucket goes whole once its cell is dead (no head, or a deleted
-/// one), no mirror pins it, and no child here refers to it (`collect_copy`): until then it stays,
-/// but its references whose children are gone or name another origin, which each pass retires.
-/// A pin is garbage once nothing runs, as every mirror lets its pin go and a collector begins a
-/// stale one's again. A hold of this bucket's in another stays while its version is marked here,
-/// and no longer; a marker is never without its hold (`HoldsMarked`, which keeps there what the
-/// version inherits), nor its copy short: the checkpoint at the version, what recovering it read
-/// of its cell, and each of its cell's extents its state names, where it is here. And a version marked here leaves no live child here depending on its cell's
-/// bucket alone (spec_models::buckets): each refers here.
-pub async fn uncollected_copies(
-    bucket: &impl Bucket,
-    own: &impl Bucket,
-    number: u16,
-) -> Vec<String> {
-    copies_left(bucket, own, number, false).await
-}
-
-/// cladefs: [`uncollected_copies`], of buckets daemons keep cells in (board 14521): a fork still
-/// being made is passed over, no child yet. A daemon's, its host killed before it was made, stays
-/// so, the VM manager's retry forking another cell, with a reference its version's mirror listed
-/// too early to move, or none (board 14559); the simulation of the protocol alone makes such a
-/// fork again, the same child, and counts it.
-pub async fn uncollected_copies_of_daemons(
-    bucket: &impl Bucket,
-    own: &impl Bucket,
-    number: u16,
-) -> Vec<String> {
-    copies_left(bucket, own, number, true).await
-}
-
-/// [`uncollected_copies`], forks still being made passed over or not.
-async fn copies_left(
-    bucket: &impl Bucket,
-    own: &impl Bucket,
-    number: u16,
-    daemons: bool,
-) -> Vec<String> {
-    use crate::layout::Origin;
-    let mut left = Vec::new();
-    let here: BTreeSet<String> =
-        crate::bucket::list(own, "").await.unwrap().into_iter().map(|meta| meta.key).collect();
-    let mut copies: BTreeMap<CellId, Vec<&String>> = BTreeMap::new();
-    for key in &here {
-        if layout::routed_to(key).is_some_and(|of| of != number) {
-            if let Some(cell) = layout::owner(key) {
-                copies.entry(cell).or_default().push(key);
-            } else if matches!(layout::kind(key), Kind::EphemeralIndex { .. }) {
-                left.push(format!("ephemeral index left: @{number}/{key}"));
-            }
-        }
-    }
-    let mut marked_mirrors = BTreeSet::new();
-    for (&cell, keys) in &copies {
-        let alive =
-            matches!(crate::head::get(bucket, cell).await, Ok(Some(head)) if !head.deleted());
-        let mut pinned = false;
-        let mut stray = Vec::new();
-        for &key in keys {
-            match layout::kind(key) {
-                Kind::Pin { .. } => {
-                    pinned = true;
-                    left.push(format!("pin left: @{number}/{key}"));
-                }
-                Kind::Mirror { .. } => {
-                    if let Ok(Some(obj)) = crate::bucket::get(own, key).await {
-                        match layout::Mirror::decode(&obj.bytes) {
-                            Ok(m) if m.is_marked() => {
-                                marked_mirrors.insert(key.clone());
-                            }
-                            Ok(_) => {}
-                            Err(err) => left.push(format!("marker @{number}/{key}: {err}")),
-                        }
-                    }
-                }
-                Kind::Reference { parent, at, child } => {
-                    let marked = here.contains(&layout::retired(parent, at, child));
-                    let head = crate::head::get(bucket, child).await.ok().flatten();
-                    let names = head.as_ref().is_some_and(|head| {
-                        head.origin().is_some_and(|o| (o.parent, o.at) == (parent, at))
-                    });
-                    // Its child deleted and dead, as [`uncollected`] has it of an original: its
-                    // pass retires it here, as there (TASK-633.8).
-                    let deleted = head.as_ref().is_some_and(|head| head.deleted());
-                    if marked || !names || (deleted && dead(bucket, child).await) {
-                        stray.push(key);
-                    }
-                }
-                _ => {}
-            }
-        }
-        let references =
-            keys.iter().filter(|key| matches!(layout::kind(key), Kind::Reference { .. }));
-        let standing = references.count() > stray.len();
-        if !(alive || pinned || standing) {
-            left.extend(keys.iter().map(|key| format!("copy left: @{number}/{key}")));
-            continue;
-        }
-        left.extend(stray.iter().map(|key| format!("garbage left: @{number}/{key}")));
-        for &key in keys {
-            let Kind::Mirror { at, .. } = layout::kind(key) else { continue };
-            if !marked_mirrors.contains(key) {
-                continue;
-            }
-            if let Err(short) = copied_whole(bucket, own, number, cell, at, &here).await {
-                left.push(format!("marker @{number}/{key}: {short}"));
-            }
-        }
-    }
-    // Its holds in other buckets, every one's own cells' listed; and its own cells.
-    let mut children = BTreeSet::new();
-    for meta in crate::bucket::list(bucket, "").await.unwrap() {
-        match layout::kind(&meta.key) {
-            Kind::Hold { parent, at, bucket: of }
-                if of == number && !marked_mirrors.contains(&layout::mirror(parent, at)) =>
-            {
-                left.push(format!("hold left: {}", meta.key));
-            }
-            Kind::Head { cell, .. } if layout::routed_to(&meta.key) == Some(number) => {
-                children.insert(cell);
-            }
-            _ => {}
-        }
-    }
-    for child in children {
-        let Ok(Some(head)) = crate::head::get(bucket, child).await else { continue };
-        let being_made = daemons && head.forking().is_some();
-        let made = head.origin().filter(|_| !head.deleted() && !being_made);
-        let Some(Origin { parent, at, .. }) = made else {
-            continue;
-        };
-        if marked_mirrors.contains(&layout::mirror(parent, at))
-            && !here.contains(&layout::reference(parent, at, child))
-        {
-            left.push(format!(
-                "{child} refers to {parent}'s version at {at:x} in its bucket alone, marked here"
-            ));
-        }
-    }
-    left
-}
-
-/// cladefs: whether `cell` holds no reference of its children's, nor a hold of a mirror of one of
-/// its versions in another bucket, in its own bucket, where `bucket` routes it ([`uncollected`]'s
-/// dead cell, whose records are deleted).
-async fn dead(bucket: &impl Bucket, cell: CellId) -> bool {
-    let listed = crate::bucket::list(bucket, &cell.prefix()).await.unwrap();
-    !listed.iter().any(|meta| {
-        matches!(
-            layout::kind(&meta.key),
-            Kind::Reference { parent, .. } | Kind::Hold { parent, .. } if parent == cell
-        )
-    })
-}
-
-/// cladefs: whether the copy in bucket `number`, whose own bucket is `own`, holding `here`, of
-/// `cell`'s version at `at` is whole, as its marker says ([`uncollected_copies`]): what it lacks if
-/// not, or the hold missing.
-async fn copied_whole(
-    bucket: &impl Bucket,
-    own: &impl Bucket,
-    number: u16,
-    cell: CellId,
-    at: u64,
-    here: &BTreeSet<String>,
-) -> Result<(), String> {
-    let prefix = layout::holds(cell, at, number);
-    let holds = crate::bucket::list(bucket, &prefix).await.unwrap();
-    let has_v33 = holds.iter().any(|meta| {
-        matches!(
-            layout::kind(&meta.key),
-            Kind::Hold { parent, at: held_at, bucket: of }
-                if parent == cell && held_at == at && of == number
-        )
-    });
-    let has_legacy = crate::bucket::head(bucket, &layout::legacy_hold(cell, at, number))
-        .await
-        .unwrap()
-        .is_some();
-    if !has_v33 && !has_legacy {
-        return Err(format!("its hold under {prefix} gone"));
-    }
-    let marker = crate::bucket::get(own, &layout::mirror(cell, at)).await.unwrap();
-    let marker = marker.ok_or("gone")?;
-    let decoded = layout::Mirror::decode(&marker.bytes).map_err(|err| err.to_string())?;
-    if !decoded.is_marked() {
-        return Err("unmarked".to_owned());
-    }
-    // The version, as its cell's bucket keeps it whole, its hold there.
-    let checkpoints = crate::recovery::Checkpoints::new(bucket, 0);
-    let (state, read) = crate::recovery::recover_at(&checkpoints, cell, at)
-        .await
-        .map_err(|err| format!("its version not to be recovered: {err}"))?;
-    let ours = |key: &str| layout::owner(key) == Some(cell);
-    let needed: Vec<String> = read.into_iter().filter(|key| ours(key)).collect();
-    if let Some(lacking) = needed.iter().find(|key| !here.contains(*key)) {
-        return Err(format!("{lacking} not copied"));
-    }
-    let has_checkpoint = here.iter().any(|key| {
-        matches!(layout::kind(key), Kind::Checkpoint { cell: c, segment, .. } if c == cell && segment == at)
-    });
-    if !has_checkpoint {
-        return Err(format!("checkpoint for {cell} at {at} not copied"));
-    }
-    for (&extent, location) in state.extents.iter().filter(|(_, location)| ours(&location.key)) {
-        if !here.contains(&*location.key) {
-            return Err(format!("{extent:?} at {} not copied", location.key));
-        }
-    }
-    Ok(())
 }
 
 /// cladefs: the DEK tests frame objects under outside a writer, of every cell (TASK-411.28:

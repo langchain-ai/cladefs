@@ -25,11 +25,11 @@ madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_
   gcs/read.rs gcs/write.rs gcs_server.rs golden.rs head.rs heap.rs host.rs host_disk.rs
   identity.rs key_records.rs keys.rs layout.rs
   layout/keys.rs layout/v39.rs layout/v39_first.rs
-  lib.rs lifecycle.rs local.rs lru.rs mirror.rs object.rs
+  lib.rs lifecycle.rs local.rs lru.rs object.rs
   object_bucket.rs
   object_bucket/errors.rs object_bucket/options.rs object_bucket/probe.rs
   object_bucket/s3_multipart.rs object_bucket/stats.rs
-  objectid.rs passed.rs peer.rs reader_pin.rs record.rs recovery.rs routed.rs
+  objectid.rs passed.rs peer.rs reader_pin.rs record.rs recovery.rs
   s3_server.rs states.rs sweep.rs testing.rs trace.rs wal.rs writer.rs
 # Inline cleanup also ships with hostile listing bounds (bucket_cell::cleanup::tests),
 # shuttle close/drain/handoff schedules (local_cell::upload::shuttle_tests),
@@ -326,7 +326,7 @@ madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_
 
 crate spec_models harness
 e2e //crates/spec_models:spec_models_test spec_models/src/lib.rs placed_parts_model_and_mutations_hold
-  bucket.rs buckets.rs check.rs dax_revocation.rs ephemeral.rs fdisk_reclaim.rs host_migration.rs
+  bucket.rs check.rs dax_revocation.rs ephemeral.rs fdisk_reclaim.rs host_migration.rs
   lib.rs liveness.rs part_slabs.rs placed_parts.rs promote.rs reader_pins.rs
   wal.rs
 e2e //crates/spec_models:spec_models_runner_test spec_models/src/bin/spec_models.rs cli_dispatches_placed_parts_spec

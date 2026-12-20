@@ -33,7 +33,7 @@ use bucket_cell::fetch::Priority;
 use bucket_cell::keys::RingHold;
 use bucket_cell::layout::{CellId, Chain, Origin};
 use bucket_cell::lifecycle::{self, PromoteKeys, Promoted};
-use bucket_cell::object_bucket::RoutedBucket;
+use bucket_cell::object_bucket::ObjectBucket;
 use cladefs_core::Errno;
 use cladefs_core::ephemeral_host;
 use extent_device::ExtentId;
@@ -92,7 +92,7 @@ struct ActivePromotion {
     /// a subsequent default-token `PromoteEphemeralCell` publishes it (board 15005, review 236
     /// finding 1224).
     requested_token: u64,
-    writer: Mutex<Option<Arc<Writer<RoutedBucket>>>>,
+    writer: Mutex<Option<Arc<Writer<ObjectBucket>>>>,
     _ring_hold: RingHold,
     commit_tag: u64,
     chain: tokio::sync::Mutex<Chain>,
@@ -352,7 +352,7 @@ fn read_meta_local(
     })
 }
 
-async fn open_bucket(daemon: &Daemon, url: &str) -> Result<Arc<RoutedBucket>, Status> {
+async fn open_bucket(daemon: &Daemon, url: &str) -> Result<Arc<ObjectBucket>, Status> {
     cladefs_core::host_cell::bucket_loaded_on(&daemon.host, url).await.map_err(|err| {
         log::warn!("cladefsd: opening bucket {url}: {err:#}");
         let errno = cladefs_core::Error::new(err).errno().unwrap_or(Errno::EIO);
@@ -376,12 +376,12 @@ fn ephemeral_incarnation(daemon: &Daemon, origin: Option<Origin>) -> Result<u64,
 /// below `STORAGE_EPHEMERAL_HEAD` (`Error::FormatGated`; board 15048, review 241 finding 1248,
 /// board 15200, storage v11, review 1488).
 async fn check_storage_gate(
-    bucket: &RoutedBucket,
-    cell: CellId,
+    bucket: &ObjectBucket,
+    _cell: CellId,
     _origin: Option<Origin>,
     context: &str,
 ) -> Result<(), Status> {
-    let storage = bucket.storage_for(cell).await.map_err(|err| bucket_err_status(context, err))?;
+    let storage = bucket.ratchet().storage();
     bucket_cell::layout::format_for_storage(storage)
         .map_err(|err| bucket_err_status(context, bucket_cell::Error::from(err)))?;
     if storage < bucket_cell::layout::STORAGE_EPHEMERAL_HEAD {
@@ -415,27 +415,6 @@ fn segment_budget_bytes(
         .saturating_add(root_len as u64)
         .saturating_add(4096);
     raw_extent_bytes.saturating_add(footer_est).saturating_mul(3).max(1)
-}
-
-fn spawn_mirror_if_needed(
-    daemon: &Arc<Daemon>,
-    bucket: &Arc<RoutedBucket>,
-    cell: CellId,
-    origin: Option<Origin>,
-) {
-    let Some(origin) = origin else { return };
-    let bucket = Arc::clone(bucket);
-    let _task = daemon.spawn(async move {
-        match bucket.mirror_wanted(cell, origin).await {
-            Ok(Some(mirrored)) => {
-                log::info!("cladefsd: promoted {cell} mirror of {}: {mirrored:?}", origin.parent);
-            }
-            Ok(None) => {}
-            Err(err) => {
-                log::warn!("cladefsd: mirroring promoted {cell}'s origin {}: {err}", origin.parent);
-            }
-        }
-    });
 }
 
 /// Begins background pre-copy promotion of the ephemeral disk cell at `path` into its home bucket
@@ -528,8 +507,6 @@ async fn prepare_inner(
             ),
         ));
     }
-
-    spawn_mirror_if_needed(daemon, &bucket, meta.cell, meta.origin);
 
     let (writer, ring_hold) = upload::promote_take_writer(bucket, &runtime, meta.cell, meta.kind)
         .await
@@ -685,7 +662,7 @@ async fn precopy_round(
 
 async fn upload_continued_batch(
     active: &ActivePromotion,
-    writer: &Writer<RoutedBucket>,
+    writer: &Writer<ObjectBucket>,
     batch: Vec<(ExtentId, Vec<u8>)>,
     slot: bucket_cell::fetch::Slot,
 ) -> Result<(), String> {
@@ -744,7 +721,7 @@ pub async fn promote_on(
 }
 
 struct StagedWriter {
-    writer: Arc<Writer<RoutedBucket>>,
+    writer: Arc<Writer<ObjectBucket>>,
     _ring_hold: Option<RingHold>,
     chain: Chain,
     commit_tag: u64,
@@ -787,7 +764,7 @@ async fn resolve_effective_token(
 
 async fn take_or_reuse_writer(
     active: Option<&Arc<ActivePromotion>>,
-    bucket: &Arc<RoutedBucket>,
+    bucket: &Arc<ObjectBucket>,
     runtime: &upload::Runtime,
     meta: &EphemeralMeta,
 ) -> Result<StagedWriter, Status> {
@@ -953,7 +930,7 @@ async fn finish_cutover(
     daemon: &Arc<Daemon>,
     path: &Path,
     meta: &EphemeralMeta,
-    bucket: &Arc<RoutedBucket>,
+    bucket: &Arc<ObjectBucket>,
     runtime: &upload::Runtime,
     token: u64,
     promoted: Promoted,
@@ -1284,7 +1261,7 @@ async fn finish_cutover(
 
 async fn recover_already_uploaded(
     daemon: &Daemon,
-    bucket: &Arc<RoutedBucket>,
+    bucket: &Arc<ObjectBucket>,
     runtime: &upload::Runtime,
     meta: &EphemeralMeta,
     head: bucket_cell::layout::Head,
@@ -1464,7 +1441,6 @@ async fn promote_live_memory_inner(
                 } else {
                     drop(hold);
                 }
-                spawn_mirror_if_needed(&daemon, &bucket, meta.cell, meta.origin);
                 Ok(result)
             }
             Err(status) => {
@@ -1711,7 +1687,6 @@ async fn promote_inner(
     let result = result?;
 
     // Permanent `<parent>refs/<at>/<child>` stays untouched across promotion (storage v11).
-    spawn_mirror_if_needed(&daemon, &bucket, meta.cell, meta.origin);
 
     Ok(result)
 }

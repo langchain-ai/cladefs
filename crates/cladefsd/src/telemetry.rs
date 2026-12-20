@@ -6,7 +6,7 @@
 //! from cell lifecycle and registry (`super::cells`).
 
 use crate::Daemon;
-use bucket_cell::object_bucket::{RoutedBucket, Stats};
+use bucket_cell::object_bucket::{ObjectBucket, Stats};
 use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::Weak;
@@ -29,7 +29,7 @@ const PROCESS_EVERY: Duration = Duration::from_secs(1);
 /// if it names one, a line each, rewritten whole within [`STATS_POLL`] of each change, which the
 /// bench reports (`scripts/bench-report.py`); and the bucket's in the log every [`STATS_EVERY`]
 /// that it changed.
-pub(super) fn watch_stats(daemon: Weak<Daemon>, bucket: Weak<RoutedBucket>) {
+pub(super) fn watch_stats(daemon: Weak<Daemon>, bucket: Weak<ObjectBucket>) {
     let file = daemon
         .upgrade()
         .and_then(|d| d.stats_file.get().cloned().flatten())
@@ -78,7 +78,6 @@ pub(super) fn watch_stats(daemon: Weak<Daemon>, bucket: Weak<RoutedBucket>) {
                         uploads_line(&daemon),
                         cache_line(&daemon),
                         fetches_line(&daemon),
-                        buckets_line(&bucket),
                         crate::disk::line_on(&daemon),
                         crate::peers::line_on(&daemon).unwrap_or_else(|| "peers: none".to_owned()),
                         memory_line(&daemon),
@@ -112,23 +111,6 @@ pub(super) fn watch_stats(daemon: Weak<Daemon>, bucket: Weak<RoutedBucket>) {
         });
     if let Err(err) = watching {
         log::warn!("cladefsd: watching object storage's stats: {err}");
-    }
-}
-
-/// cladefs: the stats file's line of what the daemon asked of other buckets than its own
-/// (TASK-633.4): each one's GETs, downloaded and uploaded bytes, by number.
-fn buckets_line(bucket: &RoutedBucket) -> String {
-    use bucket_cell::object_bucket::{Request, Upload};
-    let others: Vec<String> = (bucket.stats_by_bucket().into_iter().skip(1))
-        .map(|(number, stats)| {
-            let gets = stats.requests(Request::Get) + stats.requests(Request::GetRange);
-            let uploaded: u64 = Upload::ALL.iter().map(|upload| stats.uploaded(*upload)).sum();
-            format!("{number} gets={gets} downloaded={} uploaded={uploaded}", stats.downloaded)
-        })
-        .collect();
-    match others.is_empty() {
-        true => "buckets: its own alone".to_owned(),
-        false => format!("buckets: {}", others.join("; ")),
     }
 }
 

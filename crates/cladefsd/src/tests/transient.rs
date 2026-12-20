@@ -1134,7 +1134,7 @@ fn bucket_reached_while_the_daemons_blocking_threads_are_held(bucket: fn() -> Bu
     let dir = tempfile::tempdir().unwrap();
     let daemon = crate::Daemon::process();
     let objects = crate::cells::daemon_bucket().unwrap();
-    let get = |objects: &Arc<bucket_cell::object_bucket::RoutedBucket>| {
+    let get = |objects: &Arc<bucket_cell::object_bucket::ObjectBucket>| {
         let objects = objects.clone();
         daemon.spawn(async move { objects.get("nothing-there").await.map(|object| object.bytes) })
     };

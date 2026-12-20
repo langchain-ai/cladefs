@@ -29,13 +29,6 @@ versions-named-past-their-cuts: arithmetic (a term added to the segment a versio
 occurrence-told-by-a-store-and-a-load: a read-modify-write replaced by a store and a load, no ordering weaker: loom's (hearing::loom), which no syntactic rule can judge
 answers-clear-asks-relaxed: equivalent (its Fate): mixed-orderings would ask its Relaxed for a reason, which docs/memory-ordering.md gives
 asks-read-relaxed: equivalent (its Fate): mixed-orderings would ask its Relaxed for a reason, which docs/memory-ordering.md gives
-copies-kept-for-ever: a condition forced true (whether a copy of another bucket's cell is kept): which copies a collector keeps is the mirrors' protocol (specs/buckets)
-copy-marks-reported: only the before and after contents of each region tell which objects count toward a copy’s deletion report (board 17642)
-dead-childs-copy-references-kept: a retiring taken out whole (a dead child's references in a mirror's bucket)
-holds-kept-with-copies-gone: a deletion taken out whole (the mirrors' holds of a copy deleted)
-mirrors-keep-their-pins: a release replaced by a drop: which pins a done mirror lets go is the protocol's (mirrorPins)
-mirrors-mark-short-copies: an extent left out of the copy before its marker: an order of the protocol's (markerAfterCopy)
-mirrors-move-no-references: a step replaced by its result's value (no references moved): the protocol's (mirrorListsAfterMark)
 evictions-reap-every-evicting-part: a check taken out whole (an eviction's token matched before it reaps a part): which parts an eviction owns is the cache's (TASK-560)
 quarantines-wait-for-every-vm-process: a filter taken out whole (the peers a run was staged to): whom a run waits for is the quarantine's (board 6208)
 windows-listed-once-a-map: a set replaced by a list, a window entered a map: the window set's own choice (TASK-602)
@@ -44,7 +37,6 @@ writer-cleanup-before-state-counts: a check taken out whole (the writer's state 
 writer-cleanup-drops-recovery-touched: a keeping taken out whole (what recovering a kept origin reads): which objects the writer keeps is the protocol's (writerKeepsRecovery)
 writer-cleanup-ignores-unrecognized-refs: a check taken out whole (a key directly under refs/ stopping the round)
 writer-cleanup-lists-before-count: a condition inverted (the references listed before the state's snapshot): an order of the protocol's (writerListsAfter)
-collector-copy-skips-refs-prefix-check: a check taken out whole (delimiter listing of <cell>/refs/ before deleting a mirrored copy whole): collect_copy relies on its flat cell listing, which misses handoffs across pages (board 18894)
 collector-lost-origin-awaits-no-child: a result forced (no child ever awaited): which keepers a lost origin's pass leaves to their own cells' passes is the collector's (board 19163)
 collector-awaiting-children-read-through: a condition's term taken out (the deleted clone's own references standing): which children hold nothing is the collector's (board 19163)
 collector-awaiting-children-live-clone: a condition's term taken out (the clone's head deleted): which children hold nothing is the collector's (board 19163)

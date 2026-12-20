@@ -214,7 +214,7 @@ fn usage() -> anyhow::Error {
      cladefsctl serve-nfs [--ro] [--listen ADDR] TENANT/CELL [VERSION] | \
      cladefsctl stop-nfs [--force] TENANT/CELL [VERSION] | cladefsctl list-nfs [--json] | \
      cladefsctl mount-nfs [--ro] [--vers 4|4.0|4.1|4.2] [--tls-dir DIR] [--server-name NAME] ADDR MOUNTPOINT | \
-     cladefsctl format-bucket URL [DETAILS] | cladefsctl add-bucket ROOT URL [DETAILS] | \
+     cladefsctl format-bucket URL [DETAILS] | \
      cladefsctl buckets URL | cladefsctl formats URL | \
      cladefsctl declare-wal-lost ROOT UUID [REASON] | cladefsctl ratchet URL [--storage N] [--fxfs N] | cladefsctl --version; \
      without CLADEFSD_GRPC, bucket administration alone; \
@@ -487,14 +487,8 @@ pub(super) enum Command {
         tls_dir: Option<PathBuf>,
         server_name: Option<String>,
     },
-    /// cladefs: a bucket formatted, a root of its own unless formatted or added (TASK-633.9).
+    /// cladefs: a bucket formatted, a root of its own unless formatted (TASK-633.9).
     FormatBucket {
-        url: String,
-        details: bucket_cell::identity::Details,
-    },
-    /// cladefs: a bucket added to a root bucket's (TASK-633.9).
-    AddBucket {
-        root: String,
         url: String,
         details: bucket_cell::identity::Details,
     },
@@ -846,10 +840,6 @@ impl Command {
             ["mount-nfs", ref rest @ ..] => parse_mount(Protocol::Nfs, rest)?,
             ["format-bucket", url, ref rest @ ..] => {
                 Self::FormatBucket { url: url.to_owned(), details: details(rest)? }
-            }
-            ["add-bucket", root, url, ref rest @ ..] => {
-                let details = details(rest)?;
-                Self::AddBucket { root: root.to_owned(), url: url.to_owned(), details }
             }
             ["buckets", url] => Self::Buckets { url: url.to_owned() },
             ["declare-wal-lost", url, uuid, ref rest @ ..] if rest.len() <= 1 => {

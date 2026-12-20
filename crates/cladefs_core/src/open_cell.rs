@@ -203,7 +203,7 @@ pub struct OpenCell {
     local: Arc<LocalCell<HostDir>>,
     /// cladefs: the bucket the open cell's description names, which its cell is kept in
     /// (`host_cell::Opened`, TASK-165.6).
-    bucket: Arc<bucket_cell::object_bucket::RoutedBucket>,
+    bucket: Arc<bucket_cell::object_bucket::ObjectBucket>,
     /// cladefs: where it was opened: its directory, which keeps what it was forked from.
     path: std::path::PathBuf,
     window: WindowSlot,
@@ -727,15 +727,9 @@ impl OpenCell {
 
     /// cladefs: live storage format ratchet version governing this cell's owning bucket (doc-28).
     pub fn storage_version(&self) -> u32 {
-        let cell = self.local.description().cell;
-        let live = self.bucket.cached_storage_for(cell);
+        let live = bucket_cell::Bucket::ratchet(&*self.bucket).storage();
         let writer = self.uploader.as_ref().and_then(|u| u.storage());
-        match (live, writer) {
-            (Some(a), Some(b)) => a.max(b),
-            (Some(a), None) => a,
-            (None, Some(b)) => b,
-            (None, None) => self.local.storage_version(),
-        }
+        writer.map_or(live, |w| live.max(w))
     }
 
     /// cladefs: quiesces an ephemeral cell for a host-local VM snapshot: verifies no extent is
@@ -764,7 +758,7 @@ impl OpenCell {
 
     /// cladefs: the bucket the open cell's description names, which its cell is kept in: what its
     /// daemon attaches it to (TASK-165.6).
-    pub fn bucket(&self) -> &Arc<bucket_cell::object_bucket::RoutedBucket> {
+    pub fn bucket(&self) -> &Arc<bucket_cell::object_bucket::ObjectBucket> {
         &self.bucket
     }
 

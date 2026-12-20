@@ -153,10 +153,6 @@ pub enum Stopped {
     /// The bucket refused its listing of the cells (board 5861).
     #[error("the bucket refuses the listing of its cells: {0}")]
     Unlisted(Refused),
-    /// It could not read its bucket's own identity, and so tell its cells from copies of other
-    /// buckets' (TASK-633.8): it went over none.
-    #[error("the bucket's own identity, unread: {0}")]
-    Unidentified(Error),
     /// So many passes in a row the bucket refused ([`Limits::refused_in_a_row`]).
     #[error("{0} passes in a row the bucket refused")]
     Refusing(usize),
@@ -171,16 +167,15 @@ pub enum Stopped {
 
 impl Stopped {
     /// What a stop of each reason is called, as `cladefs-gc --metrics` labels it, in order.
-    pub const NAMES: [&str; 5] = ["unlisted", "unidentified", "refusing", "capped", "asked"];
+    pub const NAMES: [&str; 4] = ["unlisted", "refusing", "capped", "asked"];
 
     /// What it is called, one of [`Stopped::NAMES`].
     pub fn name(&self) -> &'static str {
         let index = match self {
             Self::Unlisted(_) => 0,
-            Self::Unidentified(_) => 1,
-            Self::Refusing(_) => 2,
-            Self::Capped => 3,
-            Self::Asked => 4,
+            Self::Refusing(_) => 1,
+            Self::Capped => 2,
+            Self::Asked => 3,
         };
         Self::NAMES[index]
     }
@@ -385,63 +380,29 @@ impl Sweep {
     /// own, telling `observe` of each pass as it ends: what they did together, with the requests
     /// listing the cells made.
     pub async fn run<B: Bucket>(&self, bucket: &Arc<B>, observe: impl FnMut(&Ran)) -> Swept {
-        self.run_with_own(bucket, None::<&Arc<B>>, observe).await
+        self.run_limited(bucket, None, &Limits::default(), observe).await
     }
 
-    /// cladefs: the sweep [`Sweep::run_with_own`] runs, or [`Sweep::run_cell`] runs of `named`,
+    /// cladefs: the sweep [`Sweep::run`] runs, or [`Sweep::run_cell`] runs of `named`,
     /// bounded as `limits` say (boards 8529, 8513).
-    pub async fn run_limited<B: Bucket, O: Bucket>(
+    pub async fn run_limited<B: Bucket>(
         &self,
         bucket: &Arc<B>,
-        own: Option<&Arc<O>>,
         named: Option<CellId>,
         limits: &Limits,
         observe: impl FnMut(&Ran),
     ) -> Swept {
         let bounds = Bounds::of(limits);
         let shredded = limits.shredded.clone().unwrap_or_default();
-        // cladefs: resolve the bucket's own identity for both unnamed sweeps and `--cell` so a
-        // named pass over a mirrored foreign cell collects its local copy via `collect_copy`
-        // rather than routing to its home bucket (board 5532).
-        let copies = match own {
-            None => None,
-            Some(own) => match crate::identity::get(&**own).await {
-                Ok(Some(identity)) => Some((own.clone(), identity.number)),
-                Ok(None) => None,
-                // cladefs: a sweep that did nothing, failed, saying why; never one of no cells
-                // (board 8509).
-                Err(error) => {
-                    log::error!("cladefs-gc: the bucket's own identity, unread: {error}");
-                    return Swept {
-                        stopped: Some(Stopped::Unidentified(error)),
-                        ..Swept::default()
-                    };
-                }
-            },
-        };
         if let Some(cell) = named {
             let cells = futures::stream::iter([Ok(cell)]);
-            return self.over(bucket, copies, shredded, cells, &bounds, observe).await;
+            return self.over(bucket, shredded, cells, &bounds, observe).await;
         }
         let listing = Counted::new(bucket.clone(), bounds.pacer.clone());
         let cells = crate::cell::listed(&listing);
-        let mut swept = self.over(bucket, copies, shredded, cells, &bounds, observe).await;
+        let mut swept = self.over(bucket, shredded, cells, &bounds, observe).await;
         swept.requests += listing.requests();
         swept
-    }
-
-    /// cladefs: as [`Sweep::run`], `bucket` routed, `own` its own bucket, unrouted, if given
-    /// (TASK-633.8): a cell listed here of another bucket, by its ID, is a copy of that cell's
-    /// mirrored versions, which a pass over the copy decides ([`Collector::collect_copy`]), not a
-    /// pass over the cell, which is its own bucket's. None: every cell listed is passed over as
-    /// this bucket's (a bucket that routes nothing, whose cells are all its own).
-    pub async fn run_with_own<B: Bucket, O: Bucket>(
-        &self,
-        bucket: &Arc<B>,
-        own: Option<&Arc<O>>,
-        observe: impl FnMut(&Ran),
-    ) -> Swept {
-        self.run_limited(bucket, own, None, &Limits::default(), observe).await
     }
 
     /// A pass over `cell` of `bucket`, as a sweep of that cell alone runs it: what it did.
@@ -451,15 +412,14 @@ impl Sweep {
         cell: CellId,
         observe: impl FnMut(&Ran),
     ) -> Swept {
-        self.run_limited(bucket, None::<&Arc<B>>, Some(cell), &Limits::default(), observe).await
+        self.run_limited(bucket, Some(cell), &Limits::default(), observe).await
     }
 
     /// Passes over `cells` of `bucket`, [`Sweep::at_once`] at once, telling `observe` of each,
     /// bounded as `bounds` say.
-    async fn over<B: Bucket, O: Bucket>(
+    async fn over<B: Bucket>(
         &self,
         bucket: &Arc<B>,
-        copies: Option<(Arc<O>, u16)>,
         shredded: Arc<BTreeSet<u64>>,
         cells: impl futures::Stream<Item = Result<CellId, Refused>>,
         bounds: &Bounds<'_>,
@@ -499,13 +459,12 @@ impl Sweep {
         // listed as the passes before it end.
         let passes = cells.map(|cell| {
             let (sweep, bucket) = (self.clone(), bucket.clone());
-            let copies = copies.clone();
             let shredded = shredded.clone();
             let observer = bounds.limits.observer.clone();
             let (budget, pacer) = (bounds.budget.clone(), bounds.pacer.clone());
             let pass = async move {
                 let bounded = (budget, pacer, observer);
-                sweep.pass(&bucket, copies, shredded, cell, since, bounded).await
+                sweep.pass(&bucket, shredded, cell, since, bounded).await
             };
             match self.spawned {
                 false => pass.boxed(),
@@ -552,10 +511,9 @@ impl Sweep {
     /// A pass over `cell`, of a sweep that began at `since`, as a holder of its own, deleting no
     /// more than its `budget` gives, and making its requests in their turns, as its `pacer` gives
     /// them, if given (board 8529).
-    async fn pass<B: Bucket, O: Bucket>(
+    async fn pass<B: Bucket>(
         &self,
         bucket: &Arc<B>,
-        copies: Option<(Arc<O>, u16)>,
         shredded: Arc<BTreeSet<u64>>,
         cell: CellId,
         since: u64,
@@ -565,25 +523,7 @@ impl Sweep {
             Option<Arc<dyn Observer>>,
         ),
     ) -> Ran {
-        let counted = Counted::new(bucket.clone(), pacer.clone());
-        // cladefs: a cell of another bucket here is a copy of its versions (TASK-633.8).
-        if let Some((own, number)) = copies
-            && crate::layout::routed_to(&cell.prefix()).is_some_and(|of| of != number)
-        {
-            let started = Instant::now();
-            let collector = Collector::new().budget(budget).shredded(shredded).observer(observer);
-            // Its requests of its own bucket, counted and paced as those of this one.
-            let own = Counted::new(own, pacer);
-            let outcome = match self.mode {
-                Mode::Delete => match collector.collect_copy(&counted, &own, number, cell).await {
-                    Ok(report) => Outcome::Collected(report),
-                    Err(error) => Outcome::failed(error),
-                },
-            };
-            let mut requests = counted.requests();
-            requests += own.requests();
-            return Ran { cell, outcome, requests, took: started.elapsed() };
-        }
+        let counted = Counted::new(bucket.clone(), pacer);
         let holding = Holding { lease: self.lease, since: Some(since) };
         let collector =
             Collector::new().holding(holding).budget(budget).shredded(shredded).observer(observer);
@@ -752,31 +692,5 @@ impl<B: Bucket> Bucket for Counted<B> {
 
     fn ratchet(&self) -> &formats::Ratchet {
         self.bucket.ratchet()
-    }
-
-    async fn storage_for(&self, cell: crate::layout::CellId) -> Result<u32, crate::Error> {
-        self.bucket.storage_for(cell).await
-    }
-
-    async fn storage_for_once(&self, cell: crate::layout::CellId) -> Result<u32, crate::Error> {
-        self.bucket.storage_for_once(cell).await
-    }
-
-    fn mirrors(&self) -> Option<&dyn crate::mirror::Here> {
-        self.bucket.mirrors()
-    }
-
-    fn ephemeral_buckets(
-        &self,
-    ) -> Option<
-        crate::bucket::BucketFuture<'_, Result<std::collections::BTreeSet<u16>, crate::Error>>,
-    > {
-        self.bucket.ephemeral_buckets()
-    }
-
-    fn events_object(
-        &self,
-    ) -> Option<crate::bucket::BucketFuture<'_, Result<Option<Object>, crate::Error>>> {
-        self.bucket.events_object()
     }
 }

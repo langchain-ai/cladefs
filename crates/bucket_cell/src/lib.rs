@@ -178,25 +178,6 @@ pub mod lifecycle;
 pub mod local;
 #[cfg(feature = "full")]
 pub mod lru;
-#[cfg(feature = "full")]
-pub mod mirror;
-#[cfg(not(feature = "full"))]
-pub mod mirror {
-    //! Minimal mirror trait for `Bucket::mirrors` in keyless single-bucket GC builds.
-    use crate::Error;
-    use crate::bucket::{BucketFuture, BucketSend, BucketSync, Refused};
-    use crate::layout::CellId;
-
-    pub trait Here: BucketSend + BucketSync {
-        fn marked(&self, parent: CellId, at: u64) -> BucketFuture<'_, Result<bool, Error>>;
-        fn create<'a>(
-            &'a self,
-            key: &'a str,
-            bytes: Vec<u8>,
-        ) -> BucketFuture<'a, Result<(), Refused>>;
-        fn retire<'a>(&'a self, keys: &'a [&'a str]) -> BucketFuture<'a, Result<usize, Refused>>;
-    }
-}
 pub mod object;
 #[cfg(feature = "full")]
 pub mod object_bucket;
@@ -206,8 +187,6 @@ pub mod passed;
 pub mod peer;
 pub mod record;
 pub mod recovery;
-#[cfg(feature = "full")]
-pub mod routed;
 #[cfg(all(feature = "full", any(test, feature = "testing")))]
 #[cfg(not(madsim))]
 pub mod s3_server;
@@ -358,31 +337,6 @@ pub enum Error {
     /// rejected a requested ratchet update (doc-28).
     #[error(transparent)]
     Gates(#[from] formats::GateError),
-    /// cladefs: a bucket to add is a bucket already, of this number ([`identity::add`],
-    /// TASK-633.9).
-    #[error("the bucket is bucket {0} already")]
-    Formatted(u16),
-    /// cladefs: buckets are added to the root bucket alone, not to this one, of this number
-    /// ([`identity::add`]).
-    #[error("bucket {0} is not the root bucket, which adds buckets")]
-    NotRoot(u16),
-    /// cladefs: every bucket number is given ([`identity::add`]).
-    #[error("every bucket number is given")]
-    NoNumbers,
-    /// cladefs: a bucket to add whose format gates are ahead of the root's ([`identity::add`],
-    /// board 16149): a daemon of a newer build booted on it before its addition, writing its own.
-    #[error(
-        "the bucket's format gates (storage {}, fxfs {}) are ahead of the root bucket's (storage \
-         {}, fxfs {}): a daemon of a newer build used it before its addition; raise the root's \
-         with `cladefsctl ratchet ROOT_URL` once every host runs that build, or add a bucket no \
-         daemon used",
-        ours.storage, ours.removed_fxfs, root.storage, root.removed_fxfs
-    )]
-    AheadOfRoot { ours: formats::Gates, root: formats::Gates },
-    /// cladefs: no registry of buckets this host reads records the bucket of this number
-    /// (TASK-633.3).
-    #[error("no bucket {0} is recorded")]
-    NoBucket(u16),
     /// cladefs: the bucket the registry records as this number's is another: of the number found
     /// in its identity, or none (TASK-633.3).
     #[error("the bucket recorded as bucket {number} is {}", match found {

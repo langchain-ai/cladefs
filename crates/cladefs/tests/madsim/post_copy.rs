@@ -274,7 +274,7 @@ async fn lost_source_cannot_complete_a_partial_copy() {
 /// Use the same simulated store, network and host lifetime as the daemon
 /// workloads. The manager drives the bucket protocol directly until the
 /// daemon can stage a persistent VM's tails and make a local peer decision.
-async fn group(bucket: &RoutedBucket, base: u64, wal: bool) -> Vec<Member> {
+async fn group(bucket: &ObjectBucket, base: u64, wal: bool) -> Vec<Member> {
     let source_wal = layout::new_wal_uuid_v7();
     let target_wal = layout::new_wal_uuid_v7();
     let mut members = Vec::new();
@@ -316,7 +316,7 @@ async fn group(bucket: &RoutedBucket, base: u64, wal: bool) -> Vec<Member> {
 }
 
 async fn check_placement(
-    bucket: &RoutedBucket,
+    bucket: &ObjectBucket,
     members: &[Member],
     decision: Decision,
     settled: bool,

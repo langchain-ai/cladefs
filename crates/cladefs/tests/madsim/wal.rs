@@ -14,7 +14,7 @@ use super::{
     DISK_FAULTS, Kept, LOST, SEARCH_SEED, SEARCH_SEED_TIME, block_of, calling, connect, guest,
     hosts_keeping, kill_down, manager, searched, test_path, wal_dir, world, world_spaced,
 };
-use bucket_cell::object_bucket::{GCS_REWRITE_EVERY, RoutedBucket};
+use bucket_cell::object_bucket::{GCS_REWRITE_EVERY, ObjectBucket};
 use cladefs::cladefsd::control::proto::{
     CellKind, CreateCellRequest, DiskHealthMode, DiskPlacementMode, DropCellRequest, FsyncLevel,
     GetStatsRequest, ListDisksRequest, SetDiskGovernanceRequest, StatCellRequest, SyncCellRequest,
@@ -80,7 +80,7 @@ fn drained_within(spacing: Duration) -> Duration {
 }
 
 async fn wait_head_wal_cleared(
-    bucket: &Arc<RoutedBucket>,
+    bucket: &Arc<ObjectBucket>,
     cell: u64,
     within: Duration,
 ) -> Result<(), String> {
@@ -104,7 +104,7 @@ async fn wait_head_wal_cleared(
 /// named nor that it is gone (`Raced`). The refusal reaches the caller as EIO, which says
 /// nothing of trying again (board 17584): until it does, a caller can't tell it to wait.
 async fn wait_take_done(
-    bucket: &Arc<RoutedBucket>,
+    bucket: &Arc<ObjectBucket>,
     cell: u64,
     within: Duration,
 ) -> Result<(), String> {
@@ -350,7 +350,7 @@ async fn wal_commits_survive_crashes_and_pvc_reattach() {
     // taking record names the volume, then leave the guest open and idle (board 18623).
     async fn attach(
         g: &cladefs::cladefsd::guest::Guest,
-        bucket: &RoutedBucket,
+        bucket: &ObjectBucket,
         cell: u64,
         tag: u64,
         acked: &Mutex<BTreeMap<u64, Vec<u8>>>,
@@ -1125,7 +1125,7 @@ async fn recover_lost_volume(global: bool) {
 
         if global {
             let id = bucket_cell::layout::parse_wal_uuid(&wal1_copy).unwrap();
-            let root = loss_bucket.own();
+            let root = loss_bucket.clone();
             let other = bucket_cell::layout::new_wal_uuid_v7();
             bucket_cell::wal_loss::declare(&*root, other, "different volume").await.unwrap();
             let err = take_wal_cell(2, cell, 2, false).await.unwrap_err();
@@ -1708,7 +1708,7 @@ async fn ordered_local_ssd_ephemeral_crash_and_foreign_takeover() {
 /// checking `StatCell.wal_id` or entering a 100% bucket outage.
 async fn ensure_head_wal_attached(
     g: &cladefs::cladefsd::guest::Guest,
-    bucket: &Arc<RoutedBucket>,
+    bucket: &Arc<ObjectBucket>,
     cell: u64,
     tag: u64,
     mut seq: u64,
@@ -3761,7 +3761,7 @@ async fn wal_upgrade_checks_retained_commits_against_the_bucket() {
 // bucket. A successful drain must let a replacement take the disk immediately.
 async fn drain_during_legacy_open(
     disk: &std::path::Path,
-    bucket: &Arc<RoutedBucket>,
+    bucket: &Arc<ObjectBucket>,
     faults: &bucket_cell::faults::Gate,
 ) {
     let daemon = cladefs::cladefsd::Daemon::new();
@@ -4931,7 +4931,7 @@ async fn wal_block_device_overwrite_coalescing_and_snapshots() {
     let cell = create_wal_disk(&mgr).await;
 
     let cell_id = bucket_cell::layout::CellId { tenant: 0, id: cell };
-    let seg_bytes_in_bucket = |bucket: &Arc<RoutedBucket>| {
+    let seg_bytes_in_bucket = |bucket: &Arc<ObjectBucket>| {
         let bucket = Arc::clone(bucket);
         async move {
             let objects = bucket_cell::bucket::list(&*bucket, &cell_id.prefix()).await.unwrap();

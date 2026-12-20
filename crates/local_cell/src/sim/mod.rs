@@ -203,8 +203,6 @@ fn named(name: &str) -> Profile {
         "wals" => wals(),
         "versioned_wals" => versioned_wals(),
         "versions" => versions(),
-        "regions" => regions(),
-        "mirrors" => mirrors(),
         other => panic!("no profile {other}"),
     }
 }
@@ -253,8 +251,6 @@ fn seeds_replay() {
         versioned_wals(),
         recreated(),
         twin_restores(),
-        regions(),
-        mirrors(),
     ];
     for profile in profiles {
         replays(profile, 0..20);
@@ -288,11 +284,10 @@ fn buggify_sites_are_reached() {
 fn swarm(seed: u64) -> Profile {
     use rand::{RngExt as _, SeedableRng as _};
     let mut rng = rand::rngs::StdRng::seed_from_u64(seed ^ 0x5a5a_f00d);
-    let bases: [fn() -> Profile; 18] = [
+    let bases: [fn() -> Profile; 17] = [
         Profile::default,
         forks,
         deleted_bases,
-        regions,
         children,
         fresh_cells,
         takeovers,
@@ -380,66 +375,6 @@ fn deleted_bases() -> Profile {
         weights.takeover = 2;
     })
 }
-
-/// cladefs: cells across the buckets of three cloud regions (TASK-633.10): each cell in the bucket
-/// of the host that made it, versions restored by hosts of other regions into their own buckets,
-/// bases deleted and collected while their children elsewhere live, a region's bucket down for
-/// stretches.
-fn regions() -> Profile {
-    Profile { regions: 3, ..deleted_bases() }
-}
-
-test_holds!(cells_across_regions, regions, [2325]);
-
-/// cladefs: versions mirrored across the buckets of three regions (TASK-633.10, TASK-633.8):
-/// restores as [`restores`] makes them, by hosts of three regions, two each, so that most land in
-/// another bucket than their versions' cells', whose hosts begin their versions' mirrors there, as
-/// their children's openings do, a host's mirrors of a version taking turns, two hosts' racing;
-/// hosts crashing midway, their pins left to go stale; versions dropped and bases deleted under
-/// them; collectors of each region passing over copies; and at its end every cell deleted, every
-/// copy collected with them.
-fn mirrors() -> Profile {
-    let mut profile = Profile { regions: 3, hosts: 6, steps: 1000, teardown: true, ..restores() };
-    profile.weights.complete = 200;
-    profile.weights.version = 8;
-    profile.weights.restore_version = 4;
-    profile.weights.drop_version = 2;
-    profile.weights.crash = 1;
-    profile.weights.write = 2;
-    profile.weights.commit = 4;
-    profile.weights.checkpoint = 1;
-    profile.weights.collect = 3;
-    profile.weights.open = 3;
-    profile
-}
-
-test_holds!(versions_mirrored_across_regions, mirrors);
-
-/// cladefs: the mirrors' runs reach mirrors (TASK-633.10): versions forked into other regions'
-/// buckets mirrored there, some by a second host as one is under way, others dropped first, their
-/// mirrors finding them unnamed, and copies collected once nothing needs them, as a site no run
-/// reaches makes no run test it. A mirror under way is reached about once in ten seeds, eager
-/// takes or lazy (board 16161): 40 seeds, not 20, which the lazy take open's schedule left it
-/// unreached in; a profile reaching it more often is board 16479.
-#[test]
-fn mirrors_are_reached_across_regions() {
-    let mut reached = std::collections::BTreeMap::<&str, usize>::new();
-    for seed in 0..40 {
-        let mut world = World::new(seed, mirrors());
-        world.run();
-        for (outcome, count) in world.mirrored {
-            *reached.entry(outcome).or_default() += count;
-        }
-    }
-    println!("mirrors of 40 seeds: {reached:?}");
-    for outcome in ["done", "unnamed", "under way", "collected"] {
-        assert!(reached.get(outcome).is_some_and(|&n| n > 0), "no mirror {outcome}: {reached:?}");
-    }
-}
-// A child in another region's bucket than its parent's keeps what it reads of the parent by its
-// reference, in the parent's bucket, and the parent's collector keeps its origins.
-test_needs!(references_hold_across_regions, references, regions());
-test_needs!(origins_are_kept_across_regions, origins_kept, regions());
 
 /// Restores whose children open soon after, while collectors run: a child's record and head come
 /// while a pass reads cells.

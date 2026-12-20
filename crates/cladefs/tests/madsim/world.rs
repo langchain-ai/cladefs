@@ -4,7 +4,7 @@
 
 //! Simulated host lifecycle, control connections and seeded buckets for both madsim harnesses.
 
-use bucket_cell::object_bucket::{ObjectBucket, RoutedBucket};
+use bucket_cell::object_bucket::ObjectBucket;
 use cladefs::cladefsd::Daemon;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -200,7 +200,7 @@ pub fn master_key() -> String {
 pub enum Home {
     /// In the bucket the simulation's hosts share, given it as a test gives a daemon its bucket
     /// (`Daemon::use_bucket`), its tenants' KEKs kept in it, under [`master_key`].
-    Shared(Arc<RoutedBucket>),
+    Shared(Arc<ObjectBucket>),
     /// In the bucket at `url`, which it opens itself, as a host does its `[bucket].url`
     /// (board 14521): the simulation serves it there (`bucket_cell::clouds`), with typed host
     /// config overrides (KMS URL, local-KMS trust, peer list, part cache).
@@ -238,7 +238,7 @@ impl World {
     pub fn hosts(
         &self,
         count: u8,
-        bucket: &Arc<RoutedBucket>,
+        bucket: &Arc<ObjectBucket>,
         kept: Kept,
     ) -> (Vec<madsim::runtime::NodeHandle>, Vec<PathBuf>) {
         let base = match self {
@@ -457,7 +457,7 @@ async fn boot_daemon(
     // never lowered it (board 17383).
     let gates = daemon.host().bucket_host().ratchet().snapshot();
     let home = daemon.home_bucket().expect("a booted daemon's home bucket");
-    let written = bucket_cell::gates::get(&*home.own()).await;
+    let written = bucket_cell::gates::get(&*home).await;
     let raced = observed
         .as_ref()
         .map_or_else(Vec::new, |bucket| live_ratchets_of(bucket).split_off(ratchets_before));
@@ -521,15 +521,15 @@ struct Ratcheted {
 
 /// The live ratchets of every world's shared bucket ([`ratchet_live`]), in the order made, each by
 /// its bucket, held weakly: a bucket's address is its own while an entry names it.
-fn live_ratchets() -> &'static std::sync::Mutex<Vec<(std::sync::Weak<RoutedBucket>, Ratcheted)>> {
+fn live_ratchets() -> &'static std::sync::Mutex<Vec<(std::sync::Weak<ObjectBucket>, Ratcheted)>> {
     static RATCHETS: std::sync::OnceLock<
-        std::sync::Mutex<Vec<(std::sync::Weak<RoutedBucket>, Ratcheted)>>,
+        std::sync::Mutex<Vec<(std::sync::Weak<ObjectBucket>, Ratcheted)>>,
     > = std::sync::OnceLock::new();
     RATCHETS.get_or_init(Default::default)
 }
 
 /// The live ratchets made of `bucket` so far, in order.
-fn live_ratchets_of(bucket: &Arc<RoutedBucket>) -> Vec<Ratcheted> {
+fn live_ratchets_of(bucket: &Arc<ObjectBucket>) -> Vec<Ratcheted> {
     live_ratchets()
         .lock()
         .unwrap()
@@ -541,7 +541,7 @@ fn live_ratchets_of(bucket: &Arc<RoutedBucket>) -> Vec<Ratcheted> {
 
 /// Gives `bucket`, a world's empty one, its `formats` at storage `storage` before any host boots
 /// on it, as a formatting by an older build left it: its hosts boot gated there.
-pub async fn format_at_storage(bucket: &Arc<RoutedBucket>, storage: u32) {
+pub async fn format_at_storage(bucket: &Arc<ObjectBucket>, storage: u32) {
     let gates =
         formats::gates::Gates { storage, removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS };
     bucket_cell::Bucket::put(
@@ -561,7 +561,7 @@ pub async fn format_at_storage(bucket: &Arc<RoutedBucket>, storage: u32) {
 /// [`check_booted_gates`] allows (board 17461). Recorded before `formats` changes, so that no
 /// check sees the change without it, and marked landed once it has, so that a host beginning to
 /// boot meanwhile takes it for racing its boot.
-pub async fn ratchet_live(bucket: &Arc<RoutedBucket>, storage: u32) -> formats::Gates {
+pub async fn ratchet_live(bucket: &Arc<ObjectBucket>, storage: u32) -> formats::Gates {
     let from = bucket_cell::gates::get(&**bucket)
         .await
         .unwrap()
@@ -908,7 +908,7 @@ pub const ODDS: bucket_cell::faults::Odds = bucket_cell::faults::Odds {
 /// What every test's hosts share: their logger, and a bucket in memory, its requests ordered and
 /// failed as the seed says, and what heals it. Their KMS's master key is each host's own
 /// environment's ([`boot`]).
-pub fn world() -> (Arc<RoutedBucket>, Arc<bucket_cell::faults::Gate>) {
+pub fn world() -> (Arc<ObjectBucket>, Arc<bucket_cell::faults::Gate>) {
     let (bucket, seeded, _) = world_of_objects();
     (bucket, seeded)
 }
@@ -916,7 +916,7 @@ pub fn world() -> (Arc<RoutedBucket>, Arc<bucket_cell::faults::Gate>) {
 /// cladefs: what [`world`] makes, with the objects its bucket keeps, as they landed, behind its
 /// faults: what a shadow's copy of the bucket is made of (`reopen`, board 15001).
 pub fn world_of_objects()
--> (Arc<RoutedBucket>, Arc<bucket_cell::faults::Gate>, Arc<object_store::memory::InMemory>) {
+-> (Arc<ObjectBucket>, Arc<bucket_cell::faults::Gate>, Arc<object_store::memory::InMemory>) {
     world_spaced(Duration::ZERO)
 }
 
@@ -925,7 +925,7 @@ pub fn world_of_objects()
 /// in simulated time, as no bucket of the world's showed it before (board 16305).
 pub fn world_spaced(
     every: Duration,
-) -> (Arc<RoutedBucket>, Arc<bucket_cell::faults::Gate>, Arc<object_store::memory::InMemory>) {
+) -> (Arc<ObjectBucket>, Arc<bucket_cell::faults::Gate>, Arc<object_store::memory::InMemory>) {
     // Once a process: a determinism check runs the test twice in it.
     let _ = cladefs::cladefsd::logging::to_stderr();
     bucket_cell::buggify::enable(madsim::runtime::Handle::current().seed());
@@ -942,7 +942,7 @@ pub fn seeded_bucket(
     objects: Arc<object_store::memory::InMemory>,
     odds: bucket_cell::faults::Odds,
     every: Duration,
-) -> (Arc<RoutedBucket>, Arc<bucket_cell::faults::Gate>) {
+) -> (Arc<ObjectBucket>, Arc<bucket_cell::faults::Gate>) {
     let (bucket, gate, _scheduler) = seeded_bucket_with_scheduler(objects, odds, every);
     (bucket, gate)
 }
@@ -954,7 +954,7 @@ pub fn seeded_bucket_with_scheduler(
     objects: Arc<object_store::memory::InMemory>,
     odds: bucket_cell::faults::Odds,
     every: Duration,
-) -> (Arc<RoutedBucket>, Arc<bucket_cell::faults::Gate>, madsim::task::AbortHandle) {
+) -> (Arc<ObjectBucket>, Arc<bucket_cell::faults::Gate>, madsim::task::AbortHandle) {
     // Board 14493: its requests let go one at a time, the one the seed picks of all waiting, as
     // local_cell::sim's bucket completes them: one may wait out any number of others.
     // Boards 18881/18894 (review 1467 finding 6293): on half of seeds (drawn from the madsim
@@ -990,7 +990,7 @@ pub fn seeded_bucket_with_scheduler(
         (backend as Arc<dyn object_store::ObjectStore>, pages)
     };
     let bucket = ObjectBucket::paged(objects_backend, pages, "").rewriting_every(every);
-    (Arc::new(bucket.unrouted()), seeded.gate(), scheduler)
+    (Arc::new(bucket), seeded.gate(), scheduler)
 }
 
 /// Board 18667: [`Cuts`] are counted: of two windows cutting one link, the first to end mends it

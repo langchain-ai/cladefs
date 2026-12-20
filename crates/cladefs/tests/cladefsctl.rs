@@ -310,7 +310,8 @@ fn write_floor_and_storage_versions_refuse_boot_while_formats_ratchet_and_readon
     // 1. Daemon boot under default `ratchet = "manual"` refuses with the named write-floor error.
     let message = boot_refusal(dir.path(), &config, &master);
     assert!(
-        message.contains(&format!("bucket storage version {below} is below this build's write floor"))
+        message
+            .contains(&format!("bucket storage version {below} is below this build's write floor"))
             && message.contains("cladefsctl ratchet"),
         "expected write-floor refusal, got: {message}"
     );
@@ -400,7 +401,10 @@ fn write_floor_and_storage_versions_refuse_boot_while_formats_ratchet_and_readon
         }
     });
     let shown = ctl.run(&[Path::new("formats"), Path::new(&url)]).unwrap();
-    assert!(shown.contains(&format!("storage_versions {CURRENT_STORAGE} {future_version}")), "{shown}");
+    assert!(
+        shown.contains(&format!("storage_versions {CURRENT_STORAGE} {future_version}")),
+        "{shown}"
+    );
 }
 
 #[test]
@@ -494,7 +498,7 @@ fn refuses_buckets_below_storage_6_and_pre_ratchet() {
     let msg = boot_refusal(dir.path(), &cfg_pre_path, master);
     assert!(msg.contains("storage is gated at version 1"), "{msg}");
 
-    // 3. Formatted bucket cannot be ratcheted below 6, and `add-bucket` refuses adding a storage-5 bucket.
+    // 3. Formatted bucket cannot be ratcheted below 6.
     let root_dir = dir.path().join("bucket-root");
     std::fs::create_dir_all(&root_dir).unwrap();
     let root_url = format!("file://{}", root_dir.display());
@@ -503,8 +507,4 @@ fn refuses_buckets_below_storage_6_and_pre_ratchet() {
         .run(&[Path::new("ratchet"), Path::new(&root_url), Path::new("--storage"), Path::new("5")])
         .expect_err("ratchet --storage 5 must be refused");
     assert!(err.contains("cannot ratchet storage backward"), "{err}");
-    let err = ctl
-        .run(&[Path::new("add-bucket"), Path::new(&root_url), Path::new(&old_url)])
-        .expect_err("add-bucket must refuse storage-5 member");
-    assert!(err.contains("storage is gated at version 5"), "{err}");
 }

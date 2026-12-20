@@ -519,7 +519,7 @@ async fn at_version_open_pin_refresh_crash_reap_and_race() {
     let cell = cladefs::CellId { tenant: made.tenant, id: made.cell };
 
     async fn open_standalone(
-        bucket: Arc<bucket_cell::object_bucket::RoutedBucket>,
+        bucket: Arc<bucket_cell::object_bucket::ObjectBucket>,
         cell: cladefs::CellId,
         path: &str,
         vid: u64,

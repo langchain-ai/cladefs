@@ -59,10 +59,10 @@ for the libmachine path.
 
 Configuration is strictly separated into three tiers (`crates/cladefs_config/src/lib.rs`):
 
-1. **Bucket (at format/add time):** cluster-wide invariants whose accidental mismatch across nodes
+1. **Bucket (at format time):** bucket-wide invariants whose accidental mismatch across nodes
    could corrupt data or render keys unreadable live in the bucket itself (`identity`, the
-   `buckets` registry including each bucket's pinned `kms` or `master_key_id`, and the `formats`
-   storage-version ratchet). `cladefsctl format-bucket` / `add-bucket` record them, and `cladefsd`
+   `buckets` registry including the bucket's pinned `kms` or `master_key_id`, and the `metadata.json`
+   storage-version ratchet). `cladefsctl format-bucket` records them, and `cladefsd`
    enforces the home bucket's pinned KMS and format gates at boot.
 2. **TOML (`cladefs.toml`):** all host-local daemon, CLI, and GC settings live in a single TOML
    file passed via `--config PATH` / `-c PATH` or `CLADEFS_CONFIG=PATH` (strictly validated with
@@ -71,8 +71,8 @@ Configuration is strictly separated into three tiers (`crates/cladefs_config/src
 3. **Environment variables:** strictly reserved for external ecosystem standards (`AWS_*`,
    `GOOGLE_*`, `AZURE_*`, `OTEL_*`, `SSL_CERT_FILE`, HTTP proxies), secret/credential injection
    (`CLADEFS_MASTER_KEY`, `CLADEFS_MASTER_KEY_FILE`, `CLADEFS_KMS_OPENBAO_TOKEN`,
-   `CLADEFS_KMS_OPENBAO_TOKEN_FILE`, `CLADEFS_KMS_GCP_TOKEN`, `CLADEFS_KMS_AZURE_TOKEN`,
-   `CLADEFSD_BUCKET_<N>_*`), bootstrap (`CLADEFS_CONFIG`, `CLADEFSD_TOKEN`, and for `cladefsctl`,
+   `CLADEFS_KMS_OPENBAO_TOKEN_FILE`, `CLADEFS_KMS_GCP_TOKEN`, `CLADEFS_KMS_AZURE_TOKEN`),
+   bootstrap (`CLADEFS_CONFIG`, `CLADEFSD_TOKEN`, and for `cladefsctl`,
    `CLADEFSD_GRPC` / `CLADEFSCTL_TIMEOUT`), and test/chaos hooks (`FAILPOINTS`,
    `CLADEFS_FAULT_SEED`, `CLADEFS_BUCKET_LATENCY_MS`, `CLADEFS_BUCKET_FAULTS`).
 
@@ -411,29 +411,18 @@ A bucket-backed cell has **one writer at a time**, enforced by conditional write
 - `StatCell` reports `placement_token` (this host's placement token for the cell, whether open or
   closed) and `taken_token` (the token currently held by an active uploader).
 
-### Buckets and their numbers
+### Formatting a bucket
 
-Every bucket carries a unique 16-bit **bucket number** encoded in the high bits of every cell ID it
-allocates, enabling cross-region forks and mirrors. Bucket `1` is the **root bucket**, whose
-registry is authoritative and replicated to every member bucket's root:
+Each bucket carries an identity (bucket `1`, the root bucket), a registry recording its KMS or
+master-key pin, and its format gates:
 
 ```sh
 cladefsctl format-bucket s3://ROOT --region us-east-1 --kms aws-kms://us-east-1   # prints 1
-cladefsctl add-bucket s3://ROOT gs://OTHER --region europe-west1                  # prints 2
-cladefsctl buckets gs://OTHER      # prints registry version and all bucket entries
+cladefsctl buckets s3://ROOT       # prints registry version and bucket entry
 ```
 
 - `format-bucket` initializes an unformatted bucket as root bucket `1` (recording identity,
   registry, KMS/master-key pin, and current format gates).
-- `add-bucket` assigns the next number to an unformatted bucket via conditional write on root
-  bucket `1`, copies the registry and format gates to all buckets, and refuses already-formatted
-  buckets (`EEXIST`) or a non-root first argument (`EINVAL`). Once added, the root bucket's region
-  being unavailable blocks only new `add-bucket` calls.
-- Per-bucket non-secret options (e.g., `AWS_REGION`, `CLADEFS_KMS`, `CLADEFS_MASTER_KEY_FILE`) go
-  in `[buckets.<N>]` in `cladefs.toml`; per-bucket secret credentials go in
-  `CLADEFSD_BUCKET_<N>_<NAME>` environment variables (raw secrets in TOML are rejected at load
-  time). `add-bucket` reads `CLADEFSD_BUCKET_1_*` for the root and `CLADEFSD_BUCKET_<next>_*` for
-  the bucket being added (retrying with the next number on `EAGAIN` if another addition raced it).
 - Non-retryable bucket errors (rejected credentials, invalid key) fail immediately with `EACCES` or
   `EIO`.
 
@@ -444,7 +433,7 @@ cladefsctl buckets gs://OTHER      # prints registry version and all bucket entr
 - Credentials follow `object_store` conventions (`GOOGLE_APPLICATION_CREDENTIALS`,
   `GOOGLE_SERVICE_ACCOUNT`, GCE metadata server; scope `devstorage.read_write`).
 - The daemon queries `storage.buckets.get` once to detect zonal buckets; if the credential only has
-  object permissions, set `GOOGLE_ZONAL=true` or `false` (or `CLADEFSD_BUCKET_<N>_GOOGLE_ZONAL`).
+  object permissions, set `GOOGLE_ZONAL=true` or `false`.
 - On zonal buckets, objects are staged under `.cladefs-staging/` at the bucket root and moved into
   place (`storage.objects.move`). Configure a bucket lifecycle rule deleting `.cladefs-staging/`
   objects older than 1 day to clean up objects left behind by crashed hosts.
@@ -601,7 +590,7 @@ Every cell is always encrypted at rest (in the bucket, cell directories, and par
 cell DEK wrapped by its cell KEK, wrapped by its tenant KEK. `cladefsd` refuses to start unless
 `[kms].url` or a bucket KMS master key (`[kms].master_key_file`, `CLADEFS_MASTER_KEY`, or
 `CLADEFS_MASTER_KEY_FILE`) is configured, and refuses to start if the configuration contradicts the
-home bucket's pinned `kms` / `master_key_id` recorded at `format-bucket` / `add-bucket` time. A
+home bucket's pinned `kms` / `master_key_id` recorded at `format-bucket` time. A
 tenant with no KEK in the KMS gets no cell (`EACCES`).
 
 ### KMS backends
@@ -614,8 +603,7 @@ tenant with no KEK in the KMS gets no cell (`EACCES`).
   own keys use an external KMS below.
   - **Rotating the master key:** supply `NEW,OLD` (comma- or newline-separated, newest first: first
     wraps, any unwraps) to every host, run `cladefs-gc URL --rotate-master-key` (rewraps every
-    tenant KEK under `NEW` and updates `master_key_id` across all registry copies; rerun until no
-    copy fails), then drop `OLD` from every host (including `CLADEFSD_BUCKET_<N>_CLADEFS_MASTER_KEY`).
+    tenant KEK under `NEW` and updates `master_key_id` in the registry), then drop `OLD` from every host.
 - **OpenBao Transit:** `[kms].url = "openbao://HOST[:PORT]/MOUNT?key=cladefs-tenant-{tenant}"`
   (`openbaos://` for TLS; `&ca=FILE`, `&namespace=NS`, `&keys=FILE`). `{tenant}` expands to the
   tenant ID in Crockford base 32. Token comes from `CLADEFS_KMS_OPENBAO_TOKEN`,
@@ -642,12 +630,7 @@ tenant with no KEK in the KMS gets no cell (`EACCES`).
   Service Encryption User`).
 - **Local fake KMS (dev/test only):** `local:///DIR`.
 
-### Cross-bucket KMS routing and trust allowlists
-
-Cells in another bucket use that bucket's recorded `--kms`, else its `[buckets.<N>]` /
-`CLADEFSD_BUCKET_<N>_*` KMS override (setting any per-bucket KMS or master key suppresses fallback
-to the host's own KMS), else the host's KMS. If `--master-key-id` is recorded on a bucket, that key
-ID must be present or reads fail (`EACCES`).
+### KMS trust allowlists
 
 Because KMS URLs read from the bucket registry are treated as untrusted (`Origin::Recorded`), they
 cannot name host files (`keys=FILE`, `ca=FILE`), and are restricted by `[kms]` allowlists:
@@ -1459,7 +1442,7 @@ emit a single JSON object; otherwise `name value` lines.
 | Tenants, peers & KMS | `grant T [UID [GID]]`, `revoke T`, `set-peers [--bucket URL] [ADDR...]`, `kms reload`, `shred-cell [--bucket URL] T/C`, `forget-tenant-keys T`, `shred-tenant [--bucket URL] T` |
 | Ephemeral cells | `migrate-ephemeral T/C PEER`, `hand-over-ephemeral T/C`, `wait-ephemeral-hand-over [--migration ID] T/C`, `abort-ephemeral-migration T/C`, `prepare-promote-ephemeral [--token N] T/C`, `promote-ephemeral [--token N] T/C`, `abort-promote-ephemeral T/C`, `ephemeral-hosts`, `decommission-host [--none-ok] INCARNATION` |
 | Mounts & exports | `serve-9p [--ro] [--listen ADDR] T/C [VER]`, `stop-9p [--force] T/C [VER]`, `list-9p [--json]`, `mount-9p ...`, `serve-nfs [--ro] [--listen ADDR] T/C [VER]`, `stop-nfs [--force] T/C [VER]`, `list-nfs [--json]`, `mount-nfs ...` |
-| Bucket admin (no daemon required) | `format-bucket URL [DETAILS]`, `add-bucket ROOT URL [DETAILS]`, `buckets URL`, `formats URL`, `ratchet URL [--storage N]` |
+| Bucket admin (no daemon required) | `format-bucket URL [DETAILS]`, `buckets URL`, `formats URL`, `ratchet URL [--storage N]` |
 
 ## Explaining collection
 
@@ -1548,8 +1531,8 @@ Every persistent on-disk and bucket format family is **frozen** under `formats/<
   objects of, shown by `cladefsctl formats`). Buckets gated below `storage` 6 or lacking gates
   while non-empty are refused hard (`IncompatibleGate`). A build writes only `CURRENT_STORAGE` and
   `CURRENT_STORAGE - 1` (`10..=11` in this build), which supports rolling upgrades and one-step
-  rollbacks while mixed old and new hosts interoperate. Any writer (`cladefsd` boot for its home
-  and registry buckets, `cladefs-gc` write commands, `cladefsctl` writing commands, mirrors)
+  rollbacks while mixed old and new hosts interoperate. Any writer (`cladefsd` boot, `cladefs-gc`
+  write commands, `cladefsctl` writing commands)
   refuses hard to write to a readable bucket ratcheted below the floor (`6..=9`):
   ```text
   bucket storage version 9 is below this build's write floor (10..=11); run `cladefsctl ratchet` to raise it
@@ -1569,7 +1552,7 @@ Every persistent on-disk and bucket format family is **frozen** under `formats/<
   storage version before ratcheting fails hard with `ENOTSUP` / format-gated error.
 - **`metadata.json` replaces `formats` (one-way):** the bucket's gates used to live in a text
   `formats` object that refused any field it didn't know. The first daemon, `format-bucket`,
-  `add-bucket`, or `cladefsctl ratchet` of a build with `metadata.json` to touch a bucket moves it:
+  or `cladefsctl ratchet` of a build with `metadata.json` to touch a bucket moves it:
   `formats` is rewritten as format gates v2, which every older build refuses by name, then
   `metadata.json` is written and read alone from then on. **Upgrade every host and `cladefs-gc`
   before the first new build touches a bucket**: older builds no longer open it afterwards.

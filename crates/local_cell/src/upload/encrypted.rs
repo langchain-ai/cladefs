@@ -33,7 +33,7 @@ const OTHER: u64 = 2;
 /// hosts run on the test's runtime.
 struct World<K: Kms = LocalKms> {
     objects: Arc<object_store::memory::InMemory>,
-    bucket: Arc<RoutedBucket>,
+    bucket: Arc<ObjectBucket>,
     kms: Arc<Counted<K>>,
     _kms: Option<tempfile::TempDir>,
 }
@@ -58,7 +58,7 @@ impl<K: Kms> World<K> {
     /// A world whose KMS is `kms`, which holds [`TENANT`]'s KEK.
     fn with_kms(kms: K) -> Self {
         let objects = Arc::new(object_store::memory::InMemory::new());
-        let bucket = Arc::new(ObjectBucket::new(objects.clone(), "").unrouted());
+        let bucket = Arc::new(ObjectBucket::new(objects.clone(), ""));
         Self { objects, bucket, kms: Arc::new(Counted::new(kms)), _kms: None }
     }
 

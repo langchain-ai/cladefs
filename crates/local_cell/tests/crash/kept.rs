@@ -22,7 +22,7 @@ use super::rounds::{BLOCK, CELL, Model, OPTIONS, Uploading, workload_uploading};
 use bucket_cell::bucket::{ByteRange, Error as BucketError, Meta, Object, PutMode, Version};
 use bucket_cell::collector;
 use bucket_cell::fetch::{Budget, Limits};
-use bucket_cell::object_bucket::{ObjectBucket, RoutedBucket};
+use bucket_cell::object_bucket::ObjectBucket;
 use futures::FutureExt as _;
 use local_cell::upload::{self, Runtime, Uploader};
 use local_cell::{BucketData, Description, LocalCell, MemDir, Recovering};
@@ -53,7 +53,7 @@ const URL: &str = "memory:///kept";
 /// reaches it: since its last crash, a copy of what the bucket held then ([`Host::crash`]).
 struct Host {
     runtime: HostRuntime,
-    bucket: RefCell<Arc<RoutedBucket>>,
+    bucket: RefCell<Arc<ObjectBucket>>,
     memory: RefCell<Arc<InMemory>>,
     /// Whether its writers delete their cell's dead objects themselves
     /// (`upload::Options::inline_cleanup`), as a host does unless told not to, or leave them all
@@ -71,12 +71,12 @@ impl Host {
     fn cleaning(inline_cleanup: bool) -> Self {
         let runtime = HostRuntime::new();
         let memory = Arc::new(InMemory::new());
-        let bucket = Arc::new(ObjectBucket::new(memory.clone(), "").unrouted());
+        let bucket = Arc::new(ObjectBucket::new(memory.clone(), ""));
         Self { runtime, bucket: RefCell::new(bucket), memory: RefCell::new(memory), inline_cleanup }
     }
 
     /// The bucket, as the host reaches it now.
-    fn bucket(&self) -> Arc<RoutedBucket> {
+    fn bucket(&self) -> Arc<ObjectBucket> {
         self.bucket.borrow().clone()
     }
 
@@ -88,7 +88,7 @@ impl Host {
     /// copy whose state named a segment it lacked (TASK-432).
     fn crash(&self) {
         let copy = Arc::new(self.memory.borrow().fork());
-        *self.bucket.borrow_mut() = Arc::new(ObjectBucket::new(copy.clone(), "").unrouted());
+        *self.bucket.borrow_mut() = Arc::new(ObjectBucket::new(copy.clone(), ""));
         *self.memory.borrow_mut() = copy;
     }
 
@@ -159,7 +159,7 @@ struct Wake {
 /// which never complete, as a dead host's do not. A failing request would be no cut: a pass
 /// retries what fails for ever.
 struct Cut {
-    bucket: Arc<RoutedBucket>,
+    bucket: Arc<ObjectBucket>,
     after_deletion: bool,
     left: AtomicU64,
     progress: tokio::sync::watch::Sender<PassProgress>,

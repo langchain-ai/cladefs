@@ -4,7 +4,7 @@
 # Killer: handoff::lost_origin_only_children_holding_nothing_refer_to_is_left_whole
 --- a/crates/bucket_cell/src/collector.rs
 +++ b/crates/bucket_cell/src/collector.rs
-@@ -2566,10 +2566,6 @@
+@@ -2110,10 +2110,6 @@
          }
          // Retired once by its child's pass, its mark standing (TASK-395.13): this cell's pass
          // deletes it, stale, and awaits no other (review 1519 finding 6428).
@@ -12,6 +12,6 @@
 -        if bucket::head(bucket, &mark).await?.is_some() {
 -            return Ok(None);
 -        }
-         // A child homed in another bucket, which a handle of one bucket alone cannot read
-         // (review 1470 finding 6306): not proven to hold nothing.
-         if bucket.mirrors().is_none()
+         let Some(head) = crate::head::get(bucket, child).await? else { return Ok(None) };
+         let holds_nothing = match head.made {
+             Made::Forking { origin, .. } => (origin.parent, origin.at) == (parent, at),

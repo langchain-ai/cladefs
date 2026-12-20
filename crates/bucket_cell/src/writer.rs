@@ -498,7 +498,7 @@ impl<B: Bucket> Writer<B> {
         let Recovered { state, layer, freed: recovered_freed, touched, .. } = recovered?;
         let chain = chain_of(cell, epoch, held.head.end, &state);
         let taken = TakenCell::of(held.head.clone(), &state, chain);
-        let storage = bucket.storage_for(cell).await?;
+        let storage = bucket.ratchet().storage();
         let format = layout::format_for_storage(storage)?;
         let checkpoint = held.head.checkpoint.map(|(segment, _)| segment);
         let (holder, paths) = (held.head.holder, held.head.paths);
@@ -1681,7 +1681,7 @@ impl<B: Bucket> Writer<B> {
                 .saturating_mul(3)
                 .max(1)
         };
-        let storage = self.bucket.storage_for(self.cell).await?;
+        let storage = self.bucket.ratchet().storage();
         let format = layout::format_for_storage(storage)?;
         self.storage.store(storage, std::sync::atomic::Ordering::Release);
         self.format.store(format, std::sync::atomic::Ordering::Release);
@@ -1886,7 +1886,7 @@ impl<B: Bucket> Writer<B> {
         let key = self.paths.checkpoint(self.cell, segment, self.epoch);
         // One this writer wrote before, of the same segment, holds the same extents, perhaps
         // elsewhere: it stands, at its key, written once.
-        let storage = self.bucket.storage_for(self.cell).await?;
+        let storage = self.bucket.ratchet().storage();
         let format = layout::format_for_storage(storage)?;
         self.storage.store(storage, std::sync::atomic::Ordering::Release);
         self.format.store(format, std::sync::atomic::Ordering::Release);

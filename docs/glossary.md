@@ -252,21 +252,14 @@ A locality, datacenter, or private network domain (`[peers].site`, e.g. `home-la
 The bucket a host keeps its own cells in (`[bucket].url`), its cloud region's; and, of a cell, the bucket its ID names. A host reaches other buckets through the registry.
 _Avoid_: local bucket, own bucket for the root bucket
 
-**Mirror**:
-A copy of a version's objects in another bucket than its cell's home bucket, at the same keys, made when the version is first forked there (doc-23). Its **marker** says the copy is whole, from which on that bucket's hosts read it there; its **pin** keeps the copy from that bucket's collector while it is made; its **hold** keeps the version in its cell's home bucket while the copy stands.
-_Avoid_: replica, cache, sync
-
 **Formatting** (a bucket):
-Making a bucket never formatted the root of buckets of its own, number 1 (`cladefsctl format-bucket`, or its first allocator), writing its identity, registry, and initial format gates.
+Making a bucket never formatted the root bucket, number 1 (`cladefsctl format-bucket`, or its first allocator), writing its identity, registry, and initial format gates.
 
 **Format gate** / **Ratchet**:
 The monotonic `storage` number in a bucket's `metadata.json` (`formats::Gates`, `formats::Ratchet`, doc-28; its `formats` object before board 17383). Every build reads `OLDEST_STORAGE..=CURRENT_STORAGE` and writes only `CURRENT_STORAGE - 1` (`OLDEST_WRITABLE_STORAGE`) and `CURRENT_STORAGE`, refusing hard to write to any bucket ratcheted lower (board 18791). Operators advance it with `cladefsctl ratchet` once the fleet supports the new writes. A host configured with `[bucket] ratchet = "latest"` advances it to its build's latest at every boot instead (ratcheting before checking the write floor). The retired `fxfs` field stays at 66 for compatibility.
 
 **Bucket metadata** (`metadata.json`):
 A bucket's JSON root object (`bucket_cell::metadata`, board 17383): its format gates and `storage_versions`, every storage version it may hold objects of. Every build checks `storage_versions` against `OLDEST_STORAGE..=CURRENT_STORAGE` when opening a bucket for cells (readers and writers alike) and refuses hard if any version is unreadable; `cladefsctl formats`, `cladefsctl buckets`, and `cladefsctl ratchet` keep working. Readers keep fields they don't know, so a field is added with no version bump.
-
-**Adding** (a bucket):
-Giving a bucket never formatted the next number, by a conditional write of the root bucket's registry, then copying the registry to every bucket (`cladefsctl add-bucket`).
 
 **Bucket's clock**:
 The time by the bucket's backend, which dates its objects, as a host reads it: from the dates of the backend's responses, never the host's own clock (a bucket of files or memory dates by the host's, its own). Never ahead of the backend's, so that a window measured from an object's date closes late, never early; every collector lease and grace period is by it.

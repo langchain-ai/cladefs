@@ -42,7 +42,7 @@ pub async fn prepare(
         if member.cell.tenant != first.cell.tenant || head.transfer.is_some() {
             return Err(Error::Stale);
         }
-        let storage = bucket.storage_for(member.cell).await?;
+        let storage = bucket.ratchet().storage();
         layout::format_for_storage(storage)?;
         let needed = if head.ephemeral_owner.is_some() || head.promoting.is_some() {
             layout::STORAGE_EPHEMERAL_HEAD

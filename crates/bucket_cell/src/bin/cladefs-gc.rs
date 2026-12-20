@@ -110,13 +110,9 @@
 //! error how many it rewrapped, how many were under the newest already, and how many tenants are
 //! shredded (tombstones, left), naming the newest key by its ID. A KEK object under none of the
 //! keys given is left as it is, said, and fails the run, which, done again with its key among them,
-//! finishes. Refusing none, it then records the newest key's ID in the bucket's entry of the
-//! registry of buckets, if that entry records a master key (`cladefsctl add-bucket` records it), in
-//! the root bucket's registry, then in every bucket's copy, each reached as the bucket's hosts
-//! reach it (`CLADEFSD_BUCKET_<N>_*`), saying so (board 8483): hosts of other buckets choose this
-//! bucket's KMS by it. A copy out of reach is said, and fails the run, which, done again, finishes
-//! it. URL may be any bucket, the root or another. Once it ran refusing none and failing no copy,
-//! hosts need the newest key alone. Done again, it rewraps nothing.
+//! finishes. Refusing none, it then records the newest key's ID in the bucket's registry entry if
+//! that entry records a master key (board 8483). Once it ran refusing none, hosts need the newest
+//! key alone. Done again, it rewraps nothing.
 
 // Every unsafe block says why it is sound, other threads included (TASK-444.4).
 #![deny(clippy::undocumented_unsafe_blocks)]
@@ -130,7 +126,7 @@ use bucket_cell::layout::CellId;
 use bucket_cell::layout::Head;
 #[allow(unused_imports)]
 use bucket_cell::layout::Keys as _;
-use bucket_cell::object_bucket::{Request, RoutedBucket, probe};
+use bucket_cell::object_bucket::{ObjectBucket, Request, probe};
 use bucket_cell::passed::{self, Sum, Usage};
 use bucket_cell::sweep::{self, Limits, Outcome, Ran, Requests, Stop, Stopped, Sweep, Swept};
 use bucket_cell::{cell, lifecycle};
@@ -378,28 +374,11 @@ fn listed(cell: CellId, record: &Head) -> String {
     }
 }
 
-/// cladefs: the bucket number of `own`, if formatted (board 5532).
-async fn own_number(own: &impl Bucket) -> Result<Option<u16>, String> {
-    bucket_cell::identity::get(own)
-        .await
-        .map(|id| id.map(|id| id.number))
-        .map_err(|err| format!("reading the bucket's identity: {err}"))
-}
-
-/// cladefs: the bucket number `cell` belongs to, if it is another bucket's than `own`
-/// (board 5532).
-fn foreign_bucket(own: Option<u16>, cell: CellId) -> Option<u16> {
-    let own = own?;
-    layout::routed_to(&cell.prefix()).filter(|&of| of != own)
-}
-
 /// Writes to `out` the live cells of `bucket`, every cell's or `named`'s, but those `held`, a line
 /// each as it reads its head (`--cells`): holding a page of the cells listed at most, whatever the
-/// bucket holds (board 8513), in the order of their IDs. Skips mirrored copies of other buckets'
-/// cells (board 5532).
+/// bucket holds (board 8513), in the order of their IDs.
 async fn say_cells(
     bucket: &impl Bucket,
-    own_num: Option<u16>,
     named: Option<CellId>,
     held: &BTreeSet<CellId>,
     out: &mut impl std::io::Write,
@@ -407,7 +386,7 @@ async fn say_cells(
     let mut cells = std::pin::pin!(cells(bucket, named));
     while let Some(cell) = cells.next().await {
         let cell = cell?;
-        if held.contains(&cell) || foreign_bucket(own_num, cell).is_some() {
+        if held.contains(&cell) {
             continue;
         }
         let found = bucket_cell::head::live_record(bucket, cell).await;
@@ -487,11 +466,9 @@ impl Tenant {
 /// Writes to `out` what each cell of `bucket` takes, and each tenant, every tenant's or `named`'s,
 /// a line each as it reads them (`--usage`): reading each cell's collector lease, a few at once,
 /// the tenants and each one's cells listed a page at a time, so that it holds a page of each at
-/// most, whatever the bucket holds (TASK-395.8). Skips mirrored copies of other buckets' cells
-/// (board 5532).
+/// most, whatever the bucket holds (TASK-395.8).
 async fn say_usage(
     bucket: &impl Bucket,
-    own_num: Option<u16>,
     named: Option<u64>,
     out: &mut impl std::io::Write,
 ) -> Result<(), String> {
@@ -503,12 +480,6 @@ async fn say_usage(
     while let Some(tenant) = tenants.next().await {
         let tenant = tenant.map_err(|err| err.to_string())?;
         let reads = cell::of_tenant(bucket, tenant)
-            .filter_map(|cell| async move {
-                match cell {
-                    Ok(cell) if foreign_bucket(own_num, cell).is_some() => None,
-                    other => Some(other),
-                }
-            })
             .map(|cell| async move {
                 let cell = cell.map_err(|err| err.to_string())?;
                 let read = passed::read(bucket, cell).await;
@@ -549,7 +520,7 @@ fn cells(
 /// so and wrote its metrics (board 8509); run every so long, the process goes on, and its metrics
 /// say so; stopped, it ends as its last sweep did.
 async fn collect(
-    bucket: &Arc<RoutedBucket>,
+    bucket: &Arc<ObjectBucket>,
     every: Option<Duration>,
     mode: Mode,
     named: Option<CellId>,
@@ -558,13 +529,9 @@ async fn collect(
     let swept_mode = match mode {
         Mode::Delete => sweep::Mode::Delete,
         Mode::DryRun => {
-            let own = bucket.own();
-            let own_num = own_number(&*own).await?;
-            // cladefs: dry-run inspects this bucket alone and never contacts another bucket
-            // (board 5532). On the root bucket (or an unformatted bucket), `own` holds `events`.
-            let shredded = shredded_tenants_own(&*own).await?;
+            let shredded = shredded_tenants(&**bucket).await?;
             let mut out = std::io::stdout().lock();
-            return dry_run_cells(&*own, own_num, named, shredded, &mut out).await;
+            return dry_run_cells(&**bucket, named, shredded, &mut out).await;
         }
     };
     let sweep = Sweep {
@@ -575,15 +542,13 @@ async fn collect(
         // Each pass on the runtime's threads (TASK-395.15).
         spawned: true,
     };
-    // cladefs: copies of other buckets' cells' versions here, by its own bucket (TASK-633.8).
-    let own = bucket.own();
     let mut sweeps = 0;
     loop {
         // Reload the bucket's storage format ratchet before every sweep so live ratchets take
         // effect and buckets below the write floor or with unreadable `storage_versions` are
         // refused hard (board 15127, board 18791).
-        load_gc_gates_writer(&*own).await?;
-        let shredded = shredded_tenants(bucket).await?;
+        load_gc_gates_writer(&**bucket).await?;
+        let shredded = shredded_tenants(&**bucket).await?;
         let collect_aggregates = run.metrics.is_some() || run.report.is_some();
         let shared_report = collect_aggregates.then(|| Arc::new(Shared::<SweepReport>::default()));
         let observer = shared_report
@@ -605,7 +570,7 @@ async fn collect(
                 eprintln!("{line}");
             }
         };
-        let swept = sweep.run_limited(bucket, Some(&own), named, &limits, observe).await;
+        let swept = sweep.run_limited(bucket, named, &limits, observe).await;
         sweeps += 1;
         let (did, took) = swept_lines(&swept);
         eprintln!("{did}\n{took}");
@@ -614,7 +579,7 @@ async fn collect(
         }
         let mut aggregate = shared_report.map(|shared| shared.take()).unwrap_or_default();
         if collect_aggregates {
-            match bucket_cell::gates::get(&*own).await {
+            match bucket_cell::gates::get(&**bucket).await {
                 Ok(Some(gates)) => {
                     aggregate.formats.bucket_gates = Some(gates.into());
                 }
@@ -643,7 +608,7 @@ async fn collect(
         // once a sweep of every cell did all it was to, so never past its bounds, nor counted
         // among its passes' requests (TASK-455).
         if named.is_none() && swept.complete() {
-            let reaped = bucket_cell::bucket::reap_probes(&*own).await;
+            let reaped = bucket_cell::bucket::reap_probes(&**bucket).await;
             match reaped.map_err(|refused| format!("the probes' objects left behind: {refused}"))? {
                 0 => {}
                 reaped => eprintln!("cladefs-gc: {reaped} probes' objects left behind deleted"),
@@ -734,51 +699,23 @@ fn stop_on_signals() -> Result<Arc<Stop>, String> {
 }
 
 /// Rewraps every tenant's KEK object in `bucket` under the newest of the master keys the
-/// environment gives (TASK-411.27), then records it in the bucket's entry of the registry of
-/// buckets, the root's and every copy (board 8483, `bucket_cell::bucket_kms::rotate_recorded`),
-/// saying what it did on standard error; failing, once it went over every tenant, if it left any
-/// under none of them, or a copy of the registry unwritten.
+/// environment gives (TASK-411.27), then records it in the bucket's registry entry (board 8483,
+/// `bucket_cell::bucket_kms::rotate_recorded`), saying what it did on standard error.
 async fn rotate_master_key(
-    bucket: &RoutedBucket,
+    bucket: &ObjectBucket,
     vars: &extent_keys::kms::vars::Vars,
 ) -> Result<(), String> {
     use bucket_cell::bucket_kms::{Recorded, Rotated};
     use extent_keys::kms::master::{MASTER_KEY_FILE_VAR, MASTER_KEY_VAR, MasterKeys};
-    let own_num = bucket_cell::identity::get(&*bucket.own())
-        .await
-        .map_err(|err| format!("--rotate-master-key: reading bucket identity: {err}"))?
-        .map(|id| id.number);
-    if own_num.is_none() && vars.has_numbered(bucket_cell::identity::ROOT) {
-        return Err(
-            "--rotate-master-key: bucket is unformatted while [buckets.1] / CLADEFSD_BUCKET_1_* \
-             overrides exist; run `cladefsctl format-bucket` first"
-                .to_owned(),
-        );
-    }
-    let numbered = own_num.map(|n| vars.numbered(n));
-    let effective = numbered.as_ref().unwrap_or(vars);
-    let keys = MasterKeys::from_vars(effective)?.ok_or_else(|| {
+    let keys = MasterKeys::from_vars(vars)?.ok_or_else(|| {
         format!(
             "--rotate-master-key: neither {MASTER_KEY_VAR} nor {MASTER_KEY_FILE_VAR} gives a \
              master key: the newest first, then those to rotate from"
         )
     })?;
-    // Bind registry publication to the identity used for key selection: when `own_num` was None,
-    // rotate existing KEK objects without touching the registry so a concurrent `format-bucket`
-    // cannot have its numbered pin overwritten by global keys (review 431 #2701).
-    let (rotated, recorded) = match own_num {
-        Some(_) => bucket_cell::bucket_kms::rotate_recorded(bucket, &keys)
-            .await
-            .map_err(|err| format!("--rotate-master-key: {err}"))?,
-        None => {
-            let rotated = bucket_cell::bucket_kms::rotate(&*bucket.own(), &keys)
-                .await
-                .map_err(|err| format!("--rotate-master-key: {err}"))?;
-            let recorded =
-                if rotated.refused.is_empty() { Recorded::Unrecorded } else { Recorded::Refused };
-            (rotated, recorded)
-        }
-    };
+    let (rotated, recorded) = bucket_cell::bucket_kms::rotate_recorded(bucket, &keys)
+        .await
+        .map_err(|err| format!("--rotate-master-key: {err}"))?;
     let Rotated { rewrapped, newest, destroyed, refused } = rotated;
     eprintln!(
         "cladefs-gc: master key {}: rewrapped {rewrapped} tenants' KEKs, {newest} under it already, \
@@ -797,69 +734,36 @@ async fn rotate_master_key(
         )),
         // No registry, or no master key recorded in it: none to record, nothing said.
         Recorded::Unrecorded => Ok(()),
-        Recorded::Recorded { failed } if failed.is_empty() => {
+        Recorded::Recorded => {
             eprintln!(
                 "cladefs-gc: the registry of buckets records master key {} for this bucket",
                 keys.newest().id()
             );
             Ok(())
         }
-        Recorded::Recorded { failed } => {
-            for (number, why) in &failed {
-                eprintln!(
-                    "cladefs-gc: bucket {number}'s copy of the registry left as it was: {why}"
-                );
-            }
-            Err(format!(
-                "{} buckets' copies of the registry still name the old master key: run again, \
-                 those buckets in reach, before dropping it from any host",
-                failed.len()
-            ))
-        }
     }
 }
 
-/// Reads the shredded tenant set from `own`'s `events` object without contacting another bucket
-/// (board 5532).
-async fn shredded_tenants_own(own: &impl Bucket) -> Result<Arc<BTreeSet<u64>>, String> {
+/// Reads the shredded tenant set from `bucket`'s `events` object.
+async fn shredded_tenants(bucket: &impl Bucket) -> Result<Arc<BTreeSet<u64>>, String> {
     let log =
-        bucket_cell::events::get(own).await.map_err(|err| format!("reading events: {err}"))?;
+        bucket_cell::events::get(bucket).await.map_err(|err| format!("reading events: {err}"))?;
     Ok(Arc::new(log.map(|l| l.shredded_set()).unwrap_or_default()))
 }
 
-/// Reads the shredded tenant set from the root bucket's `events` object.
-async fn shredded_tenants(bucket: &RoutedBucket) -> Result<Arc<BTreeSet<u64>>, String> {
-    let auth = bucket_cell::events::authority(bucket)
-        .await
-        .map_err(|err| format!("events authority: {err}"))?;
-    shredded_tenants_own(&*auth).await
-}
-
-/// Publishes `TenantShredded` to the root bucket's `events` object and ends every live cell head
-/// of `tenant` owned by this bucket (without creating heads for missing cells or routing deletes
-/// to another bucket, board 5532).
-async fn delete_tenant(
-    bucket: &RoutedBucket,
-    own_num: Option<u16>,
-    tenant: u64,
-) -> Result<(), String> {
-    let auth = bucket_cell::events::authority_writable(bucket)
-        .await
-        .map_err(|err| format!("--delete-tenant: events authority: {err}"))?;
-    bucket_cell::events::publish(&*auth, bucket_cell::events::Publish::TenantShredded(tenant))
+/// Publishes `TenantShredded` to `bucket`'s `events` object and ends every live cell head of
+/// `tenant` in this bucket.
+async fn delete_tenant(bucket: &ObjectBucket, tenant: u64) -> Result<(), String> {
+    bucket_cell::events::publish(bucket, bucket_cell::events::Publish::TenantShredded(tenant))
         .await
         .map_err(|err| format!("--delete-tenant: publishing events: {err}"))?;
-    let own = bucket.own();
     let holder = rand::random();
     let mut deleted = 0u64;
-    let mut listed = std::pin::pin!(cell::of_tenant(&*own, tenant));
+    let mut listed = std::pin::pin!(cell::of_tenant(bucket, tenant));
     while let Some(cell) = listed.next().await {
         let cell =
             cell.map_err(|err| format!("--delete-tenant: listing tenant {tenant}: {err}"))?;
-        if foreign_bucket(own_num, cell).is_some() {
-            continue;
-        }
-        if lifecycle::delete_existing(&*own, cell, holder, u64::MAX)
+        if lifecycle::delete_existing(bucket, cell, holder, u64::MAX)
             .await
             .map_err(|err| format!("--delete-tenant: deleting cell {cell}: {err}"))?
         {
@@ -917,10 +821,9 @@ async fn refuse_missing(bucket: &impl Bucket, cell: CellId) -> Result<(), String
 
 /// What a dry run over every cell of `bucket`, or the one `named`, finds, written to `out` a cell
 /// at a time as it goes, holding one cell's findings at most (board 8513), then counted on
-/// standard error. Skips mirrored copies of other buckets' cells (board 5532).
+/// standard error.
 async fn dry_run_cells(
     bucket: &impl Bucket,
-    own_num: Option<u16>,
     named: Option<CellId>,
     shredded: Arc<BTreeSet<u64>>,
     out: &mut impl std::io::Write,
@@ -930,9 +833,6 @@ async fn dry_run_cells(
     let mut cells = std::pin::pin!(cells(bucket, named));
     while let Some(cell) = cells.next().await {
         let cell = cell?;
-        if foreign_bucket(own_num, cell).is_some() {
-            continue;
-        }
         let found = collector.dry_run_cell(bucket, cell).await;
         let found = found.map_err(|err| format!("cell {cell}: {err}"))?;
         write!(out, "{}", dry_lines(&found)).map_err(|err| err.to_string())?;
@@ -944,13 +844,9 @@ async fn dry_run_cells(
 
 /// A separate read-only entry point, before the write probe and the sweep machinery. Bound
 /// even retries of a transiently unavailable authority. Publish nothing until all reads succeed.
-async fn explain(bucket: &RoutedBucket, cell: CellId, version: Option<u64>) -> Result<(), String> {
+async fn explain(bucket: &ObjectBucket, cell: CellId, version: Option<u64>) -> Result<(), String> {
     let read = async {
-        let own = bucket.own();
-        if let Some(home) = foreign_bucket(own_number(&*own).await?, cell) {
-            return Err(format!("run against home bucket {home}"));
-        }
-        load_gc_gates_readonly(&*own).await?;
+        load_gc_gates_readonly(bucket).await?;
         let shredded = shredded_tenants(bucket).await?;
         let collector = Collector::new().shredded(shredded.clone());
         let report = collector.explain_cell(bucket, cell, version).await.map_err(|err| {
@@ -958,7 +854,6 @@ async fn explain(bucket: &RoutedBucket, cell: CellId, version: Option<u64>) -> R
             use bucket_cell::Error;
             match err {
                 Error::Refused(refused) => format!("bucket read refused: {}", refused.refusal),
-                Error::NoBucket(number) => format!("bucket {number} unavailable"),
                 Error::NoCell => "cell or uploaded version not found".into(),
                 Error::Deleted => "cell deleted".into(),
                 Error::Fenced | Error::Left(_) | Error::Raced => {
@@ -971,9 +866,9 @@ async fn explain(bucket: &RoutedBucket, cell: CellId, version: Option<u64>) -> R
             }
         })?;
         if shredded != shredded_tenants(bucket).await? {
-            return Err("tenant list changed, retry".into());
+            return Err("tenant list changed, retry".to_owned());
         }
-        Ok(report)
+        Ok::<_, String>(report)
     };
     let report = tokio::time::timeout(Duration::from_secs(120), read)
         .await
@@ -1484,13 +1379,9 @@ fn main() -> Result<(), String> {
     } else {
         log::LevelFilter::Warn
     });
-    // cladefs: its passes' requests of other buckets' cells go there (TASK-633.7): a child's pass
-    // retires its reference, under its parent's cell, in its parent's bucket, and a parent's pass
-    // reads its children's heads in theirs. One filtered snapshot shared across the run (board
-    // 9684), combining TOML `[buckets.<N>]` overrides with ambient cloud credentials.
-    let resolve = Arc::new(bucket_cell::object_bucket::Registered::from_config_and_env(&cfg));
+    let options = bucket_cell::object_bucket::BucketOptions::from_config_and_env(&cfg);
     let kms_vars = extent_keys::kms::vars::Vars::from_overrides_and_env(cfg.kms_and_bucket_vars())?;
-    let bucket = Arc::new(resolve.open_url(&url)?.routed(resolve.clone()));
+    let bucket = Arc::new(options.open_url(&url)?);
     // Of a thread a core, capped by what this invocation runs at once (TASK-395.15, board 14553):
     // Tokio's default 512 blocking threads let `LocalFileSystem` file-bucket reads spawn dozens of
     // short-lived threads, each committing its own mimalloc thread heap (~4-5 MiB each).
@@ -1508,31 +1399,15 @@ fn main() -> Result<(), String> {
     building.max_blocking_threads(workers.clamp(4, 16));
     let runtime = building.build().map_err(|err| format!("a runtime: {err}"))?;
     runtime.block_on(async {
-        let own = bucket.own();
-        load_gc_gates_readonly(&*own).await?;
-        let own_num = match &command {
-            Command::Explain { cell, version } => {
-                return explain(&bucket, *cell, *version)
-                    .await
-                    .map_err(|err| format!("incomplete explanation for {cell}: {err}"));
-            }
-            Command::Collect { .. } | Command::RotateMasterKey => None,
-            _ => own_number(&*own).await?,
-        };
-        // cladefs: refuse deleting another bucket's cell before reading or writing anything
-        // (board 5532).
-        if let Command::DeleteCell { cell, .. } = command
-            && let Some(home) = foreign_bucket(own_num, cell)
-        {
-            let ours = own_num.unwrap();
-            return Err(format!(
-                "--delete-cell: cell {cell} belongs to bucket {home}, not this bucket ({ours}): \
-                 run against bucket {home} instead"
-            ));
+        load_gc_gates_readonly(&*bucket).await?;
+        if let Command::Explain { cell, version } = &command {
+            return explain(&bucket, *cell, *version)
+                .await
+                .map_err(|err| format!("incomplete explanation for {cell}: {err}"));
         }
         // cladefs: before anything is written, the probe's object too (board 8511).
         if let Command::DeleteCell { cell, missing: false } = command {
-            refuse_missing(&*own, cell).await?;
+            refuse_missing(&*bucket, cell).await?;
         }
         // Enforce the write floor before writing leases, deletions, or updated registries (doc-28,
         // board 18791). Read-only commands (`--dry-run`, `--cells`, `--usage`, `--explain`) write
@@ -1544,8 +1419,8 @@ fn main() -> Result<(), String> {
                 | Command::Usage { .. }
         );
         if !is_read_only {
-            load_gc_gates_writer(&*own).await?;
-            probe(&*own, rand::random()).await?;
+            load_gc_gates_writer(&*bucket).await?;
+            probe(&*bucket, rand::random()).await?;
         }
         match command {
             Command::Explain { .. } => unreachable!("returned before the write probe"),
@@ -1559,13 +1434,13 @@ fn main() -> Result<(), String> {
                     None => String::new(),
                 };
                 let held = held_cells(&held)?;
-                say_cells(&*own, own_num, cell, &held, &mut std::io::stdout().lock()).await
+                say_cells(&*bucket, cell, &held, &mut std::io::stdout().lock()).await
             }
-            Command::DeleteCell { cell, .. } => delete_cell(&*own, cell).await,
-            Command::DeleteTenant { tenant } => delete_tenant(&bucket, own_num, tenant).await,
+            Command::DeleteCell { cell, .. } => delete_cell(&*bucket, cell).await,
+            Command::DeleteTenant { tenant } => delete_tenant(&bucket, tenant).await,
             Command::RotateMasterKey => rotate_master_key(&bucket, &kms_vars).await,
             Command::Usage { tenant } => {
-                say_usage(&*own, own_num, tenant, &mut std::io::stdout().lock()).await
+                say_usage(&*bucket, tenant, &mut std::io::stdout().lock()).await
             }
         }
     })

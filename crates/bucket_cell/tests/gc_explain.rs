@@ -289,26 +289,6 @@ fn pin_expiry_and_decommissioned_host_retirement_have_different_pass_boundaries(
 }
 
 #[test]
-fn mirror_hold_keeps_original_without_counting_or_mutating_copy() {
-    block_on(async {
-        let sim = SimBucket::new().at(1);
-        let bucket = Arc::new(Direct(sim.clone()));
-        let own = Direct(sim.at(2).own());
-        let cell = test_cell((1 << 48) | 7);
-        let (writer, origin) = image(&bucket, cell, &[VERSION]).await;
-        let mirrored =
-            bucket_cell::mirror::mirror(&*bucket, &own, 2, cell, origin.at).await.unwrap();
-        assert!(matches!(mirrored, bucket_cell::mirror::Mirrored::Done { .. }));
-        let copy = own.list("").await.unwrap();
-        assert!(!copy.is_empty());
-        let report = compare(&bucket, &writer, VERSION).await;
-        assert!(report.references.iter().any(|r| r.mirror_bucket == Some(2)));
-        assert_eq!(report.drop.unwrap().reclaimable_bytes, 0);
-        assert_eq!(own.list("").await.unwrap(), copy);
-    });
-}
-
-#[test]
 fn pin_appearing_after_survey_invalidates_estimate() {
     let sim = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
     let bucket = Arc::new(Direct(sim.clone()));
@@ -385,17 +365,11 @@ fn cli_never_probes_or_publishes_partial_savings() {
         assert_eq!(bucket.list("").await.unwrap(), unchanged);
         assert_eq!(writes(), before);
 
-        // A reference to a cell in a bucket absent from this registry. The home cell is
-        // readable but a same-tenant retaining path is incomplete.
-        let child = test_cell((2 << 48) | 29);
-        testing::fork_version(&*bucket, child, VERSION, origin, 14).await.unwrap();
         let failed = |why: &str| {
             let result = run(&[]);
             assert!(!result.status.success() && result.stdout.is_empty(), "{result:?}");
             assert!(String::from_utf8_lossy(&result.stderr).contains(why), "{result:?}");
         };
-        failed("bucket 2");
-        bucket.delete(&layout::reference(cell, origin.at, child)).await.unwrap();
         let data = writer.state().extents.values().next().unwrap().key.clone();
         bucket.delete(&data).await.unwrap();
         failed("missing recovery object");
@@ -405,7 +379,7 @@ fn cli_never_probes_or_publishes_partial_savings() {
 }
 
 #[test]
-fn delete_tenant_refuses_root_below_write_floor_without_half_deleting() {
+fn delete_tenant_refuses_bucket_below_write_floor_without_deleting() {
     use bucket_cell::s3_server::{BUCKET, S3Server};
     use formats::gates::{CURRENT_REMOVED_FXFS, Gates, OLDEST_WRITABLE_STORAGE};
     use std::process::Command;
@@ -415,80 +389,51 @@ fn delete_tenant_refuses_root_below_write_floor_without_half_deleting() {
         let floor = OLDEST_WRITABLE_STORAGE;
         let below = floor - 1;
         let server = S3Server::start(None);
-        let root_url = format!("s3://{BUCKET}/root");
-        let member_url = format!("s3://{BUCKET}/member");
-        let root = server.bucket("root");
-        let member = server.bucket("member");
+        let url = format!("s3://{BUCKET}/root");
+        let bucket = server.bucket("root");
 
-        let root_details =
-            bucket_cell::identity::Details { url: Some(root_url.clone()), ..Default::default() };
-        let member_details =
-            bucket_cell::identity::Details { url: Some(member_url.clone()), ..Default::default() };
-        let (_, registry) =
-            bucket_cell::identity::add(&*root, &root_details, &*member, member_details)
-                .await
-                .unwrap();
-        bucket_cell::identity::spread(&registry, &*member).await.unwrap();
+        bucket_cell::identity::format(&*bucket, &Default::default()).await.unwrap();
 
-        // Create a live cell of tenant 1 in member bucket 2.
-        let cell = CellId { tenant: 1, id: (2u64 << 48) | 1 };
-        lifecycle::create(&*member, cell, 10).await.unwrap();
-        assert!(!bucket_cell::head::get(&*member, cell).await.unwrap().unwrap().deleted());
+        let cell = CellId { tenant: 1, id: 1 };
+        lifecycle::create(&*bucket, cell, 10).await.unwrap();
+        assert!(!bucket_cell::head::get(&*bucket, cell).await.unwrap().unwrap().deleted());
 
-        // Set root (bucket 1) below the write floor (storage 7) and member (bucket 2) at the
-        // floor (storage 8).
-        let root_meta = bucket_cell::metadata::Metadata::new(
+        let meta = bucket_cell::metadata::Metadata::new(
             Gates { storage: below, removed_fxfs: CURRENT_REMOVED_FXFS },
             BTreeSet::from([below]),
         )
         .encode();
-        root.put(
-            layout::METADATA,
-            bytes::Bytes::from(root_meta),
-            bucket_cell::bucket::PutMode::Overwrite,
-        )
-        .await
-        .unwrap();
-        let member_meta = bucket_cell::metadata::Metadata::new(
-            Gates { storage: floor, removed_fxfs: CURRENT_REMOVED_FXFS },
-            BTreeSet::from([floor]),
-        )
-        .encode();
-        member
+        bucket
             .put(
                 layout::METADATA,
-                bytes::Bytes::from(member_meta),
+                bytes::Bytes::from(meta),
                 bucket_cell::bucket::PutMode::Overwrite,
             )
             .await
             .unwrap();
 
-        let root_before = root.list("").await.unwrap();
+        let before = bucket.list("").await.unwrap();
         let output = Command::new(env!("CARGO_BIN_EXE_cladefs-gc"))
             .env_clear()
             .envs(server.options().into_iter().map(|(k, v)| (k.to_ascii_uppercase(), v)))
-            .arg(&member_url)
+            .arg(&url)
             .args(["--delete-tenant", "1"])
             .output()
             .unwrap();
 
         assert!(
             !output.status.success(),
-            "--delete-tenant must refuse root below floor: {output:?}"
+            "--delete-tenant must refuse bucket below floor: {output:?}"
         );
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
             stderr.contains("write floor") && stderr.contains("cladefsctl ratchet"),
             "stderr must name the write floor and cladefsctl ratchet: {stderr}"
         );
-        assert_eq!(
-            root.list("").await.unwrap(),
-            root_before,
-            "root bucket objects must remain unchanged"
-        );
+        assert_eq!(bucket.list("").await.unwrap(), before, "bucket objects must remain unchanged");
         assert!(
-            !bucket_cell::head::get(&*member, cell).await.unwrap().unwrap().deleted(),
-            "member cell must not be deleted when root events publish is refused"
+            !bucket_cell::head::get(&*bucket, cell).await.unwrap().unwrap().deleted(),
+            "cell must not be deleted when bucket is below write floor"
         );
     });
 }
@@ -576,7 +521,6 @@ mod handoff {
     enum Transfer {
         Migrate,
         Promote,
-        MirrorPinToFork { child: CellId, run: u64 },
     }
 
     struct Pages {
@@ -590,14 +534,7 @@ mod handoff {
         async fn list(&self, prefix: &str) -> Result<Vec<Meta>, Error> {
             let mut first = self.inner.list(prefix).await?;
             let o = self.origin;
-            let (old, mirror_handoff) = match self.transfer {
-                Transfer::Migrate | Transfer::Promote => {
-                    (layout::ephemeral_reference(o.parent, o.at, 42, test_cell(4)), None)
-                }
-                Transfer::MirrorPinToFork { child, run } => {
-                    (layout::pin(o.parent, o.at, run), Some(child))
-                }
-            };
+            let old = layout::ephemeral_reference(o.parent, o.at, 42, test_cell(4));
             if prefix == self.split && first.iter().any(|m| m.key == old) {
                 first.retain(|m| m.key != old);
                 match self.transfer {
@@ -618,18 +555,6 @@ mod handoff {
                             .await
                             .unwrap();
                         lifecycle::unrefer_ephemeral(&*self.inner, o, 42, child).await.unwrap();
-                    }
-                    Transfer::MirrorPinToFork { .. } => {
-                        let child = mirror_handoff.unwrap();
-                        let ref_key = layout::reference(o.parent, o.at, child);
-                        let format =
-                            layout::format_for_storage(self.inner.ratchet().storage()).unwrap();
-                        let bytes = layout::encode(&layout::Reference::of_format(1, format));
-                        self.inner
-                            .put(&ref_key, bytes::Bytes::from(bytes), PutMode::Create)
-                            .await
-                            .unwrap();
-                        self.inner.delete(&old).await.unwrap();
                     }
                 }
                 first.extend(self.inner.list(prefix).await?.into_iter().filter(|m| m.key == old));
@@ -895,55 +820,6 @@ mod handoff {
         });
     }
 
-    // Board 18894: collector::has_references flat-lists <child>/refs/<at>/ per delimiter prefix
-    // and ignores empty listings; a migrating or promoting ephemeral grandchild across pages hides
-    // itself, letting collect_copy retire the deleted child's mirror reference and delete the copy.
-    #[test]
-    fn has_references_preserves_migrating_and_promoting_grandchild() {
-        block_on(async {
-            for transfer in [Transfer::Migrate, Transfer::Promote] {
-                let sim =
-                    SimBucket::new().at(1).with_ratchet(Arc::new(formats::Ratchet::current()));
-                let bucket = Arc::new(Direct(sim.clone()));
-                let own = Arc::new(Direct(sim.at(2).own()));
-                let parent = test_cell((1 << 48) | 1);
-                let child = test_cell((2 << 48) | 2);
-                let grandchild = test_cell(4);
-                let (_, origin_p) = image(&bucket, parent, &[VERSION]).await;
-                testing::fork_version(&*bucket, child, VERSION, origin_p, 17).await.unwrap();
-                let mirrored = bucket_cell::mirror::mirror(&*bucket, &*own, 2, parent, origin_p.at)
-                    .await
-                    .unwrap();
-                assert!(matches!(mirrored, bucket_cell::mirror::Mirrored::Done { .. }));
-                let child_writer = Writer::open(bucket.clone(), child, 22, 2).await.unwrap();
-                let at_c = testing::versioned_by(&child_writer, Vec::new(), 12).await;
-                child_writer.state_now().await.unwrap();
-                let origin_c = Origin { parent: child, at: at_c, epoch: child_writer.epoch() };
-                super::put_legacy_ephemeral_ref(&*bucket, origin_c, 42, grandchild).await;
-                drop(child_writer);
-                lifecycle::delete(&*bucket, parent, 25, 3).await.unwrap();
-                lifecycle::delete(&*bucket, child, 26, 4).await.unwrap();
-                let pages = Pages {
-                    inner: Arc::clone(&bucket),
-                    origin: origin_c,
-                    split: layout::origin(child, origin_c.at),
-                    transfer,
-                };
-                Collector::new().collect_copy(&pages, &*own, 2, parent).await.unwrap();
-                let child_ref = layout::reference(parent, origin_p.at, child);
-                assert!(
-                    own.0.keys().contains(&child_ref),
-                    "collect_copy retired deleted child's mirror ref {child_ref} under live grandchild handoff"
-                );
-                let marker = layout::mirror(parent, origin_p.at);
-                assert!(
-                    own.0.keys().contains(&marker),
-                    "collect_copy deleted mirror copy marker {marker} under live grandchild handoff"
-                );
-            }
-        });
-    }
-
     // Board 18894: collector::needing flat-lists <parent>/refs/<at>/ when an origin's state is
     // lost; a migrating or promoting keeper across pages returns empty so needing returns Ok(None),
     // letting the pass treat the lost origin as satisfied and delete remaining objects.
@@ -1097,84 +973,6 @@ mod handoff {
         });
     }
 
-    // Collector::collect_copy flat-lists own under cell.prefix() to decide whether a copy is
-    // unreferenced; a mirror pin -> fork reference handoff (mirror::refer_here + pin release) or
-    // ephemeral migration across pages hides the holder and deletes the entire mirror copy and its
-    // holds in bucket A.
-    #[test]
-    fn collect_copy_preserves_copy_during_mirror_pin_and_ephemeral_handoffs() {
-        block_on(async {
-            let parent = test_cell((1 << 48) | 1);
-            let child = test_cell((2 << 48) | 4);
-
-            // Case 1: mirror pin (`mirror-pins/<run>`) handing off to fork reference (`<child>`).
-            {
-                let sim =
-                    SimBucket::new().at(1).with_ratchet(Arc::new(formats::Ratchet::current()));
-                let bucket = Arc::new(Direct(sim.clone()));
-                let own = Arc::new(Direct(sim.at(2).own()));
-                let (_, origin) = image(&bucket, parent, &[VERSION]).await;
-                testing::fork_version(&*bucket, child, VERSION, origin, 17).await.unwrap();
-                let mirrored = bucket_cell::mirror::mirror(&*bucket, &*own, 2, parent, origin.at)
-                    .await
-                    .unwrap();
-                assert!(matches!(mirrored, bucket_cell::mirror::Mirrored::Done { .. }));
-                // Replace the fork ref in `own` with an active mirror pin so Pages simulates
-                // `refer_here` writing `<child>` behind the cursor and releasing the pin ahead.
-                let ref_key = layout::reference(parent, origin.at, child);
-                own.delete(&ref_key).await.unwrap();
-                let pin_key = layout::pin(parent, origin.at, 77);
-                own.put(&pin_key, bytes::Bytes::new(), PutMode::Create).await.unwrap();
-                lifecycle::delete(&*bucket, parent, 25, 3).await.unwrap();
-                let pages = Pages {
-                    inner: Arc::clone(&own),
-                    origin,
-                    split: parent.prefix(),
-                    transfer: Transfer::MirrorPinToFork { child, run: 77 },
-                };
-                Collector::new().collect_copy(&*bucket, &pages, 2, parent).await.unwrap();
-                let marker = layout::mirror(parent, origin.at);
-                assert!(
-                    own.0.keys().contains(&marker),
-                    "collect_copy deleted mirror copy marker {marker} during mirror-pin -> fork handoff"
-                );
-                let holds = bucket.list(&layout::holds(parent, origin.at, 2)).await.unwrap();
-                assert!(
-                    !holds.is_empty(),
-                    "collect_copy deleted mirror holds in parent bucket during mirror-pin -> fork handoff"
-                );
-            }
-
-            // Case 2: ephemeral migration (`42 -> 41`) in `own`.
-            {
-                let sim =
-                    SimBucket::new().at(1).with_ratchet(Arc::new(formats::Ratchet::current()));
-                let bucket = Arc::new(Direct(sim.clone()));
-                let own = Arc::new(Direct(sim.at(2).own()));
-                let (_, origin) = image(&bucket, parent, &[VERSION]).await;
-                let mirrored = bucket_cell::mirror::mirror(&*bucket, &*own, 2, parent, origin.at)
-                    .await
-                    .unwrap();
-                assert!(matches!(mirrored, bucket_cell::mirror::Mirrored::Done { .. }));
-                let eph = layout::ephemeral_reference(parent, origin.at, 42, test_cell(4));
-                own.put(&eph, bytes::Bytes::new(), PutMode::Create).await.unwrap();
-                lifecycle::delete(&*bucket, parent, 25, 3).await.unwrap();
-                let pages = Pages {
-                    inner: Arc::clone(&own),
-                    origin,
-                    split: parent.prefix(),
-                    transfer: Transfer::Migrate,
-                };
-                Collector::new().collect_copy(&*bucket, &pages, 2, parent).await.unwrap();
-                let marker = layout::mirror(parent, origin.at);
-                assert!(
-                    own.0.keys().contains(&marker),
-                    "collect_copy deleted mirror copy marker {marker} during ephemeral migration"
-                );
-            }
-        });
-    }
-
     /// Blind-spot closure (boards 18881, 18894): a small-page bucket fake that paginates EVERY
     /// `list` and EVERY `list_delimited` at `page_size` entries per page (re-querying the live
     /// store after the cursor key on each page) and executes queued concurrent handoffs whenever
@@ -1189,8 +987,6 @@ mod handoff {
     enum PagedHandoff {
         /// Migrates ephemeral `child` at `origin` from `from_inc` to `to_inc` (`to_inc < from_inc`).
         Migrate { origin: Origin, child: CellId, from_inc: u64, to_inc: u64 },
-        /// Replaces mirror pin `(origin, run)` in `inner` with fork reference `child`.
-        MirrorPinToFork { origin: Origin, child: CellId, run: u64 },
     }
 
     impl PagedHandoff {
@@ -1198,9 +994,6 @@ mod handoff {
             match *self {
                 Self::Migrate { origin, child, from_inc, .. } => {
                     layout::ephemeral_reference(origin.parent, origin.at, from_inc, child)
-                }
-                Self::MirrorPinToFork { origin, run, .. } => {
-                    layout::pin(origin.parent, origin.at, run)
                 }
             }
         }
@@ -1210,9 +1003,6 @@ mod handoff {
                 Self::Migrate { origin, child, to_inc, .. } => {
                     layout::ephemeral_reference(origin.parent, origin.at, to_inc, child)
                 }
-                Self::MirrorPinToFork { origin, child, .. } => {
-                    layout::reference(origin.parent, origin.at, child)
-                }
             }
         }
 
@@ -1221,13 +1011,6 @@ mod handoff {
                 Self::Migrate { origin, child, from_inc, to_inc } => {
                     super::put_legacy_ephemeral_ref(inner, origin, to_inc, child).await;
                     lifecycle::unrefer_ephemeral(inner, origin, from_inc, child).await.unwrap();
-                }
-                Self::MirrorPinToFork { origin, child, run } => {
-                    let ref_key = layout::reference(origin.parent, origin.at, child);
-                    let format = layout::format_for_storage(inner.ratchet().storage()).unwrap();
-                    let bytes = layout::encode(&layout::Reference::of_format(1, format));
-                    inner.put(&ref_key, bytes::Bytes::from(bytes), PutMode::Create).await.unwrap();
-                    inner.delete(&layout::pin(origin.parent, origin.at, run)).await.unwrap();
                 }
             }
         }
@@ -1427,45 +1210,7 @@ mod handoff {
                 assert!(!head.deleted(), "abandon deleted live migrating child under 1-key pages");
             }
 
-            // 3. collect_copy under 1-key pages: a deleted child's fork ref sorts between the
-            // live child's fork ref (new_key) and mirror-pins/77 (old_key). A flat listing splits
-            // at the deleted child's ref, misses both the new fork ref and the released pin, retires
-            // the deleted child's ref, and deletes the mirror copy.
-            {
-                let sim =
-                    SimBucket::new().at(1).with_ratchet(Arc::new(formats::Ratchet::current()));
-                let bucket = Arc::new(Direct(sim.clone()));
-                let own = Arc::new(Direct(sim.at(2).own()));
-                let parent = test_cell((1 << 48) | 1);
-                let child = test_cell((2 << 48) | 4);
-                let dead_child = test_cell((2 << 48) | 9);
-                let (_, origin) = image(&bucket, parent, &[VERSION]).await;
-                testing::fork_version(&*bucket, child, VERSION, origin, 17).await.unwrap();
-                testing::fork_version(&*bucket, dead_child, VERSION, origin, 18).await.unwrap();
-                let mirrored = bucket_cell::mirror::mirror(&*bucket, &*own, 2, parent, origin.at)
-                    .await
-                    .unwrap();
-                assert!(matches!(mirrored, bucket_cell::mirror::Mirrored::Done { .. }));
-                let ref_key = layout::reference(parent, origin.at, child);
-                own.delete(&ref_key).await.unwrap();
-                let pin_key = layout::pin(parent, origin.at, 77);
-                own.put(&pin_key, bytes::Bytes::new(), PutMode::Create).await.unwrap();
-                lifecycle::delete(&*bucket, dead_child, 24, 2).await.unwrap();
-                lifecycle::delete(&*bucket, parent, 25, 3).await.unwrap();
-                let paged_own = PagedBucket::new(
-                    Arc::clone(&own),
-                    1,
-                    [PagedHandoff::MirrorPinToFork { origin, child, run: 77 }],
-                );
-                Collector::new().collect_copy(&*bucket, &paged_own, 2, parent).await.unwrap();
-                let marker = layout::mirror(parent, origin.at);
-                assert!(
-                    own.0.keys().contains(&marker),
-                    "collect_copy deleted mirror copy marker under 1-key pages"
-                );
-            }
-
-            // 4. Lost origin (`needing`) under 1-key pages: two queued migrations (44 -> 42 during
+            // 3. Lost origin (`needing`) under 1-key pages: two queued migrations (44 -> 42 during
             // passed::list, 42 -> 40 if needing were to flat-list refs/<at>/); pass 1 retires only
             // dead keepers without deleting data, and pass 2 returns Error::Lost preserving segment.
             {
@@ -1506,50 +1251,6 @@ mod handoff {
                 assert!(
                     inner.0.keys().contains(&segment),
                     "lost origin deleted {segment} on pass 2 under 1-key pages"
-                );
-            }
-
-            // 5. has_references under 1-key pages: deleted child holds a migrating grandchild
-            // (42 -> 40) with an unretired decommissioned ref 41 in between.
-            {
-                let sim =
-                    SimBucket::new().at(1).with_ratchet(Arc::new(formats::Ratchet::current()));
-                let bucket = Arc::new(Direct(sim.clone()));
-                let own = Arc::new(Direct(sim.at(2).own()));
-                let parent = test_cell((1 << 48) | 1);
-                let child = test_cell((2 << 48) | 2);
-                let grandchild = test_cell(4);
-                let (_, origin_p) = image(&bucket, parent, &[VERSION]).await;
-                testing::fork_version(&*bucket, child, VERSION, origin_p, 17).await.unwrap();
-                let mirrored = bucket_cell::mirror::mirror(&*bucket, &*own, 2, parent, origin_p.at)
-                    .await
-                    .unwrap();
-                assert!(matches!(mirrored, bucket_cell::mirror::Mirrored::Done { .. }));
-                let child_writer = Writer::open(bucket.clone(), child, 22, 2).await.unwrap();
-                let at_c = testing::versioned_by(&child_writer, Vec::new(), 12).await;
-                child_writer.state_now().await.unwrap();
-                let origin_c = Origin { parent: child, at: at_c, epoch: child_writer.epoch() };
-                super::put_legacy_ephemeral_ref(&*bucket, origin_c, 41, test_cell(9)).await;
-                super::put_legacy_ephemeral_ref(&*bucket, origin_c, 42, grandchild).await;
-                lifecycle::decommission(&*bucket, &BTreeSet::from([2]), 41, 0).await.unwrap();
-                drop(child_writer);
-                lifecycle::delete(&*bucket, parent, 25, 3).await.unwrap();
-                lifecycle::delete(&*bucket, child, 26, 4).await.unwrap();
-                let paged_bucket = PagedBucket::new(
-                    Arc::clone(&bucket),
-                    1,
-                    [PagedHandoff::Migrate {
-                        origin: origin_c,
-                        child: grandchild,
-                        from_inc: 42,
-                        to_inc: 40,
-                    }],
-                );
-                Collector::new().collect_copy(&paged_bucket, &*own, 2, parent).await.unwrap();
-                let child_ref = layout::reference(parent, origin_p.at, child);
-                assert!(
-                    own.0.keys().contains(&child_ref),
-                    "collect_copy retired deleted child's mirror ref under 1-key pages"
                 );
             }
         });
@@ -1680,91 +1381,6 @@ mod handoff {
                     matches!(result, Err(bucket_cell::Error::Lost(_))),
                     "zero deletion budget suppressed lost referred origin: {result:?}"
                 );
-            }
-        });
-    }
-
-    // Review #1467 finding 6295: dead keepers on a mirrored copy (an unretired decommissioned
-    // ephemeral reference or a lone expired reader pin in `own`) must be retired on pass 1 so
-    // pass 2 reclaims the copy and its holds instead of pinning the copy indefinitely.
-    #[test]
-    fn collect_copy_reclaims_after_dead_ephemeral_and_stale_pin() {
-        block_on(async {
-            let parent = test_cell((1 << 48) | 1);
-
-            // Case 1: unretired decommissioned ephemeral reference (`most = 0`) in `own`.
-            {
-                let sim =
-                    SimBucket::new().at(1).with_ratchet(Arc::new(formats::Ratchet::current()));
-                let bucket = Arc::new(Direct(sim.clone()));
-                let own = Arc::new(Direct(sim.at(2).own()));
-                let (_, origin) = image(&bucket, parent, &[VERSION]).await;
-                let mirrored = bucket_cell::mirror::mirror(&*bucket, &*own, 2, parent, origin.at)
-                    .await
-                    .unwrap();
-                assert!(matches!(mirrored, bucket_cell::mirror::Mirrored::Done { .. }));
-                let eph = layout::ephemeral_reference(parent, origin.at, 42, test_cell(4));
-                let idx = layout::ephemeral_index(42, parent, origin.at, test_cell(4));
-                own.put(&eph, bytes::Bytes::new(), PutMode::Create).await.unwrap();
-                own.put(&idx, bytes::Bytes::new(), PutMode::Create).await.unwrap();
-                lifecycle::decommission(&*own, &BTreeSet::from([1]), 42, 0).await.unwrap();
-                lifecycle::delete(&*bucket, parent, 25, 3).await.unwrap();
-                let before_left = testing::uncollected_copies(&*bucket, &*own, 2).await;
-                assert!(
-                    before_left.iter().any(|s| s.contains(&idx)),
-                    "uncollected_copies must flag stray foreign ephemeral index {idx}: {before_left:?}"
-                );
-
-                Collector::new().collect_copy(&*bucket, &*own, 2, parent).await.unwrap();
-                assert!(!own.0.keys().contains(&eph), "pass 1 did not retire dead ephemeral {eph}");
-                assert!(
-                    !own.0.keys().contains(&idx),
-                    "pass 1 left dead ephemeral index {idx} in own"
-                );
-                Collector::new().collect_copy(&*bucket, &*own, 2, parent).await.unwrap();
-                let marker = layout::mirror(parent, origin.at);
-                assert!(
-                    !own.0.keys().contains(&marker),
-                    "pass 2 left mirror copy {marker} pinned after dead ephemeral retirement"
-                );
-                let holds = bucket.list(&layout::holds(parent, origin.at, 2)).await.unwrap();
-                assert!(holds.is_empty(), "pass 2 left mirror holds in parent bucket: {holds:?}");
-                let left = testing::uncollected_copies(&*bucket, &*own, 2).await;
-                assert!(
-                    left.is_empty(),
-                    "uncollected_copies after dead ephemeral cleanup: {left:?}"
-                );
-            }
-
-            // Case 2: lone expired reader pin in `own`.
-            {
-                let sim =
-                    SimBucket::new().at(1).with_ratchet(Arc::new(formats::Ratchet::current()));
-                let bucket = Arc::new(Direct(sim.clone()));
-                let own = Arc::new(Direct(sim.at(2).own()));
-                let (_, origin) = image(&bucket, parent, &[VERSION]).await;
-                let mirrored = bucket_cell::mirror::mirror(&*bucket, &*own, 2, parent, origin.at)
-                    .await
-                    .unwrap();
-                assert!(matches!(mirrored, bucket_cell::mirror::Mirrored::Done { .. }));
-                let pin = reader_pin::ReaderPin::acquire(&*own, parent, origin.at).await.unwrap();
-                let pin_key = pin.key().to_owned();
-                sim.advance(reader_pin::PIN_STALE + 1);
-                lifecycle::delete(&*bucket, parent, 25, 3).await.unwrap();
-
-                Collector::new().collect_copy(&*bucket, &*own, 2, parent).await.unwrap();
-                assert!(
-                    !own.0.keys().contains(&pin_key),
-                    "pass 1 did not reap stale reader pin {pin_key} on mirror copy"
-                );
-                Collector::new().collect_copy(&*bucket, &*own, 2, parent).await.unwrap();
-                let marker = layout::mirror(parent, origin.at);
-                assert!(
-                    !own.0.keys().contains(&marker),
-                    "pass 2 left mirror copy {marker} pinned after stale reader pin reap"
-                );
-                let holds = bucket.list(&layout::holds(parent, origin.at, 2)).await.unwrap();
-                assert!(holds.is_empty(), "pass 2 left mirror holds in parent bucket: {holds:?}");
             }
         });
     }
@@ -2109,73 +1725,6 @@ mod handoff {
             let next = bucket_cell::collector::collect_cell(&*inner, cell, 82).await.unwrap();
             assert!(next.deleted > 0, "next pass must reclaim after unrecognized ref disappears");
             assert!(!inner.0.keys().contains(&old_checkpoint));
-        });
-    }
-
-    // Review #1470 finding 6306: a single-bucket collector (like the R2 worker, with no cross-
-    // bucket router) running over parent's bucket A must NEVER treat a live child homed in
-    // bucket B as a headless orphan when parent's origin is lost — `head::get` on bucket A alone
-    // is not authoritative for bucket B's child. Both `dry_run_cell` and `collect_cell` must keep
-    // the foreign child's reference and report `Error::Lost`.
-    #[test]
-    fn single_bucket_gc_preserves_live_foreign_child_fork_ref_on_lost_origin() {
-        block_on(async {
-            let sim = SimBucket::new().at(1).with_ratchet(Arc::new(formats::Ratchet::current()));
-            let routed = Arc::new(Direct(sim.clone()));
-            let bucket_a = Arc::new(Direct(sim.at(1).own()));
-            // Parent homed in bucket 1, live child homed in bucket 2 (no mirror marked in bucket 2,
-            // so the child's only fork reference lives in bucket 1).
-            let parent = test_cell((1 << 48) | 1);
-            let child = test_cell((2 << 48) | 4);
-            let (_, origin) = image(&routed, parent, &[VERSION]).await;
-            testing::fork_version(&*routed, child, VERSION, origin, 17).await.unwrap();
-            lifecycle::delete(&*routed, parent, 21, 2).await.unwrap();
-
-            // Lose parent's origin checkpoint/state/segments in bucket A while keeping a segment
-            // that a subsequent pass would wrongly reclaim if the foreign child's ref were deleted.
-            for key in bucket_a.0.keys() {
-                if matches!(
-                    layout::kind(&key),
-                    layout::Kind::Checkpoint { cell, .. }
-                        | layout::Kind::State { cell, .. }
-                        | layout::Kind::Segment { cell, .. }
-                        if cell == parent
-                ) {
-                    bucket_a.delete(&key).await.unwrap();
-                }
-            }
-            let stray_seg = layout::flat::segment(parent, 0, 99);
-            bucket_a
-                .put(&stray_seg, bytes::Bytes::from_static(&[1]), PutMode::Create)
-                .await
-                .unwrap();
-            let ref_key = layout::reference(parent, origin.at, child);
-            assert!(
-                bucket_a.0.keys().contains(&ref_key),
-                "foreign child fork ref {ref_key} must live in bucket A"
-            );
-
-            // Single-bucket dry_run_cell on A must report Error::Lost, NOT plan retiring ref_key.
-            let dry = Collector::new().dry_run_cell(&*bucket_a, parent).await;
-            assert!(
-                matches!(dry, Err(bucket_cell::Error::Lost(_))),
-                "single-bucket dry_run_cell must not retire live foreign child ref, got {dry:?}"
-            );
-
-            // Single-bucket collect_cell on A must report Error::Lost and preserve ref_key and data.
-            let pass = bucket_cell::collector::collect_cell(&*bucket_a, parent, 81).await;
-            assert!(
-                matches!(pass, Err(bucket_cell::Error::Lost(_))),
-                "single-bucket collect_cell must not retire live foreign child ref, got {pass:?}"
-            );
-            assert!(
-                bucket_a.0.keys().contains(&ref_key),
-                "single-bucket GC deleted live foreign child's only reference {ref_key}"
-            );
-            assert!(
-                bucket_a.0.keys().contains(&stray_seg),
-                "single-bucket GC deleted parent data {stray_seg} under live foreign child"
-            );
         });
     }
 }

@@ -39,7 +39,7 @@
 
 use crate::{Kept, connect, current_daemon, daemon_on, guest, hosts_keeping, manager};
 use bucket_cell::fetch::FetchCounts;
-use bucket_cell::object_bucket::{ObjectBucket, RoutedBucket};
+use bucket_cell::object_bucket::ObjectBucket;
 use bucket_cell::trace::Source;
 use cladefs::cladefsd::control::proto::{ForkCellRequest, SyncCellRequest};
 use cladefs::{CellId, Commit, ExtentId};
@@ -325,12 +325,12 @@ impl ObjectStore for WanBucket {
 }
 
 /// Creates a clean, deterministic simulation bucket backed by [`WanBucket`] (no random buggify
-/// faults) wrapped in [`RoutedBucket`].
-fn wan_world() -> (Arc<RoutedBucket>, Arc<WanBucket>) {
+/// faults) wrapped in [`ObjectBucket`].
+fn wan_world() -> (Arc<ObjectBucket>, Arc<WanBucket>) {
     let _ = cladefs::cladefsd::logging::to_stderr();
     let wan = WanBucket::new();
     let bucket = ObjectBucket::new(wan.clone(), "");
-    (Arc::new(bucket.unrouted()), wan)
+    (Arc::new(bucket), wan)
 }
 
 /// Configures realistic intra-cluster LAN latency (1–2 ms one-way, zero packet loss) on madsim's
@@ -692,7 +692,7 @@ async fn cold_fork_peerless_sequential_and_scattered_wan_stalls() {
 /// in it), recovered on `node` (board 16186).
 async fn part_owners(
     node: &madsim::runtime::NodeHandle,
-    bucket: &Arc<RoutedBucket>,
+    bucket: &Arc<ObjectBucket>,
     parent: u64,
     version: u64,
     reads: Vec<(u64, u64)>,

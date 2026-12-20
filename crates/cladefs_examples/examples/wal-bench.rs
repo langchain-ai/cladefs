@@ -63,7 +63,7 @@ fn report(
 
 struct BenchEnv {
     mem: Arc<InMemory>,
-    bucket: Arc<bucket_cell::routed::RoutedBucket>,
+    bucket: Arc<bucket_cell::object_bucket::ObjectBucket>,
     upload: local_cell::upload::Runtime,
     volume: Arc<WalVolume>,
     _dir: tempfile::TempDir,
@@ -85,7 +85,7 @@ impl BenchEnv {
                 },
             ))
         };
-        let bucket = Arc::new(ObjectBucket::new(objects, "").unrouted());
+        let bucket = Arc::new(ObjectBucket::new(objects, ""));
         let local_kms = extent_keys::kms::LocalKms::open(dir.path().join("kms")).unwrap();
         local_kms.create(TENANT).unwrap();
         let keys = bucket_cell::keys::Host::new(

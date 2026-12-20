@@ -499,7 +499,7 @@ impl OpenCell {
     pub async fn from_ephemeral_parts(
         path: &Path,
         local: Arc<LocalCell<HostDir>>,
-        bucket: Arc<bucket_cell::object_bucket::RoutedBucket>,
+        bucket: Arc<bucket_cell::object_bucket::ObjectBucket>,
         keys: bucket_cell::keys::RingHold,
         opening: Opening,
     ) -> Result<Self, Error> {
@@ -552,7 +552,7 @@ impl OpenCell {
         path: &Path,
         (local, bucket, uploader): (
             Arc<LocalCell<HostDir>>,
-            Arc<bucket_cell::object_bucket::RoutedBucket>,
+            Arc<bucket_cell::object_bucket::ObjectBucket>,
             Option<local_cell::upload::Uploader<HostDir>>,
         ),
         forked: Option<local_cell::upload::Forked>,
@@ -927,7 +927,7 @@ impl OpenCell {
         host: &crate::Host,
         path: impl AsRef<Path>,
         token: u64,
-        bucket: &Arc<bucket_cell::object_bucket::RoutedBucket>,
+        bucket: &Arc<bucket_cell::object_bucket::ObjectBucket>,
     ) -> Result<(), Error> {
         let path = path.as_ref();
         let (meta, hint) = host_fs::blocking_async(|| {
@@ -964,7 +964,7 @@ impl OpenCell {
     pub async fn delete_on(
         host: &crate::Host,
         path: impl AsRef<Path>,
-        bucket: Option<&bucket_cell::object_bucket::RoutedBucket>,
+        bucket: Option<&bucket_cell::object_bucket::ObjectBucket>,
     ) -> Result<(), Error> {
         host_cell::delete_on(host, path.as_ref(), bucket, || crate::bucket::host_token_on(host))
             .await
@@ -976,7 +976,7 @@ impl OpenCell {
     pub async fn delete_on_outcome(
         host: &crate::Host,
         path: impl AsRef<Path>,
-        bucket: Option<&bucket_cell::object_bucket::RoutedBucket>,
+        bucket: Option<&bucket_cell::object_bucket::ObjectBucket>,
     ) -> Result<host_cell::DeleteOutcome, Error> {
         let target = match bucket {
             Some(bucket) => host_cell::DeleteTarget::Bucket(Some(bucket)),
@@ -992,7 +992,7 @@ impl OpenCell {
     #[cfg(not(madsim))]
     pub async fn delete(
         path: impl AsRef<Path>,
-        bucket: Option<&bucket_cell::object_bucket::RoutedBucket>,
+        bucket: Option<&bucket_cell::object_bucket::ObjectBucket>,
     ) -> Result<(), Error> {
         Self::delete_on(crate::Host::process(), path, bucket).await
     }
@@ -1002,7 +1002,7 @@ impl OpenCell {
     pub fn bucket_at_on(
         host: &crate::Host,
         path: impl AsRef<Path>,
-    ) -> Result<Option<Arc<bucket_cell::object_bucket::RoutedBucket>>, Error> {
+    ) -> Result<Option<Arc<bucket_cell::object_bucket::ObjectBucket>>, Error> {
         host_cell::bucket_at_on(host, path.as_ref()).map_err(Error::new)
     }
 }

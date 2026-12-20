@@ -31,16 +31,13 @@
 //! by any listing of it, and memory has nothing cheaper.
 
 use crate::bucket::{
-    Bucket, ByteRange, Error, LIST_PAGE, Listing, Meta, Object, Page, PutMode, Refusal, Version,
+    Bucket, ByteRange, Error, LIST_PAGE, Listing, Meta, Object, Page, PutMode, Refusal, Stopping,
+    Version,
 };
 use crate::client::Client;
 use crate::clock::Clock;
 use crate::layout::{self, Kind};
-pub use crate::routed::{Resolve, RoutedBucket};
 use extent_keys::Zeroizing;
-use extent_keys::kms::vars::{
-    AWS_CREDENTIAL_VARS, AZURE_CREDENTIAL_VARS, GCP_CREDENTIAL_VARS, unnumbered,
-};
 use futures::{StreamExt as _, TryStreamExt as _, stream};
 use object_store::list::{PaginatedListOptions, PaginatedListStore};
 use object_store::path::Path;
@@ -51,8 +48,19 @@ use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// A single bucket's objects under a prefix (for multi-bucket routing, wrap in [`RoutedBucket`]).
+/// A single bucket's objects under a prefix.
+///
+/// Shares backend, counters, decoded checkpoint cache, object-ID allocator, and ratchet across
+/// clones returned by [`ObjectBucket::for_host`], while allowing each host handle to attach its own
+/// drain [`Stopping`] signal ([`ObjectBucket::with_stopping`]).
+#[derive(Clone)]
 pub struct ObjectBucket {
+    inner: Arc<Inner>,
+    /// cladefs: its host's stop ([`Bucket::stopping`], board 18482).
+    stopping: Stopping,
+}
+
+struct Inner {
     backend: Arc<dyn ObjectStore>,
     /// cladefs: the same backend, which lists a level of keys a page a request, if it does (S3,
     /// GCS, Azure): none for files and memory, which list it whole (TASK-395.5).
@@ -322,46 +330,66 @@ impl ObjectBucket {
         let objectids = crate::objectid::Allocator::new();
         let rewrites = Default::default();
         Self {
-            backend,
-            pages,
-            prefix,
-            counts,
-            honoured,
-            probe_gate: tokio::sync::Mutex::new(()),
-            decoded,
-            objectids,
-            rewrites,
-            clock: Clock::Host,
-            ratchet: Arc::new(default_ratchet()),
-            directory: false,
-            file_create: FileCreate::Standard,
+            inner: Arc::new(Inner {
+                backend,
+                pages,
+                prefix,
+                counts,
+                honoured,
+                probe_gate: tokio::sync::Mutex::new(()),
+                decoded,
+                objectids,
+                rewrites,
+                clock: Clock::Host,
+                ratchet: Arc::new(default_ratchet()),
+                directory: false,
+                file_create: FileCreate::Standard,
+            }),
+            stopping: Stopping::default(),
         }
     }
 
     /// Attaches a shared host [`formats::Ratchet`] to this bucket (doc-28).
-    pub fn with_ratchet(self, ratchet: Arc<formats::Ratchet>) -> Self {
-        Self { ratchet, ..self }
+    pub fn with_ratchet(mut self, ratchet: Arc<formats::Ratchet>) -> Self {
+        Arc::get_mut(&mut self.inner)
+            .expect("ObjectBucket::with_ratchet called on shared handle")
+            .ratchet = ratchet;
+        self
+    }
+
+    /// Attaches a host drain [`Stopping`] signal to this handle ([`Bucket::stopping`], board
+    /// 18482).
+    pub fn with_stopping(mut self, stopping: Stopping) -> Self {
+        self.stopping = stopping;
+        self
+    }
+
+    /// Returns a handle sharing the same underlying store, caches, and counters, bound to a
+    /// distinct host drain [`Stopping`] signal.
+    pub fn for_host(&self, stopping: Stopping) -> Self {
+        Self { inner: Arc::clone(&self.inner), stopping }
     }
 
     /// cladefs: the bucket `reached` reaches ([`reach`]), spacing its writes of a key as its
     /// backend needs.
     pub(crate) fn reached(reached: Reached) -> Self {
         let Reached { objects, pages, prefix, rewrite_every, clock, file_create } = reached;
-        let bucket = Self::paged(objects, pages, &prefix).rewriting_every(rewrite_every);
-        Self { clock, file_create, ..bucket }
+        let mut bucket = Self::paged(objects, pages, &prefix).rewriting_every(rewrite_every);
+        let inner =
+            Arc::get_mut(&mut bucket.inner).expect("ObjectBucket::reached owns unique inner");
+        inner.clock = clock;
+        inner.file_create = file_create;
+        bucket
     }
 
     /// cladefs: sets the reactive per-key cooldown duration applied after the backend returns a
     /// rate-limit error (HTTP 429 or gRPC `ResourceExhausted`, TASK-690): zero defaults to
     /// [`GCS_REWRITE_EVERY`].
-    pub fn rewriting_every(self, cooldown: std::time::Duration) -> Self {
-        Self { rewrites: Rewrites { cooldown, ..Rewrites::default() }, ..self }
-    }
-
-    /// cladefs: wraps this bucket in a [`RoutedBucket`] routing other buckets' cells via `resolve`
-    /// (board 6023).
-    pub fn routed(self, resolve: Arc<dyn Resolve<ObjectBucket>>) -> RoutedBucket<ObjectBucket> {
-        RoutedBucket::new(Arc::new(self), resolve)
+    pub fn rewriting_every(mut self, cooldown: std::time::Duration) -> Self {
+        Arc::get_mut(&mut self.inner)
+            .expect("ObjectBucket::rewriting_every called on shared handle")
+            .rewrites = Rewrites { cooldown, ..Rewrites::default() };
+        self
     }
 
     /// cladefs: it, listing as a directory bucket does (S3 Express One Zone, GCS Rapid; doc-33,
@@ -370,13 +398,16 @@ impl ObjectBucket {
     /// StartAfter) is refused. So that tests of layout 39's cells find any reliance on what these
     /// buckets don't give: its files' and memory's own listings are sorted.
     #[cfg(any(test, feature = "testing"))]
-    pub fn as_directory(self) -> Self {
-        Self { directory: true, ..self }
+    pub fn as_directory(mut self) -> Self {
+        Arc::get_mut(&mut self.inner)
+            .expect("ObjectBucket::as_directory called on shared handle")
+            .directory = true;
+        self
     }
 
     /// cladefs: `prefix`, refused unless a directory bucket lists it ([`ObjectBucket::as_directory`]).
     fn directory_prefix(&self, prefix: &str) -> Result<(), Error> {
-        match !self.directory || prefix.is_empty() || prefix.ends_with('/') {
+        match !self.inner.directory || prefix.is_empty() || prefix.ends_with('/') {
             true => Ok(()),
             false => Err(Error::Refused(crate::bucket::Refusal::Request)),
         }
@@ -385,58 +416,53 @@ impl ObjectBucket {
     /// cladefs: `listed`, as a directory bucket lists: in an order of no key's, though one of its
     /// own for each set of keys, as a run of the tests repeats.
     fn directory_order(&self, mut listed: Vec<Meta>) -> Vec<Meta> {
-        if self.directory {
+        if self.inner.directory {
             listed.sort_by_key(|meta| scrambled(&meta.key));
         }
         listed
     }
 
-    /// cladefs: wraps this bucket in an unrouted [`RoutedBucket`].
-    pub fn unrouted(self) -> RoutedBucket<ObjectBucket> {
-        RoutedBucket::unrouted(Arc::new(self))
-    }
-
-    /// cladefs: a new object ID of the bucket's, which no other cell of any bucket has, nor will
+    /// cladefs: a new object ID of the bucket's, which no other cell of this bucket has, nor will
     /// ([`crate::objectid`], TASK-364, TASK-633.9): refused if the bucket is of another format.
     pub async fn new_objectid(&self) -> Result<u64, crate::Error> {
-        self.objectids.next(self).await
+        self.inner.objectids.next(self).await
     }
 
     /// Seeds the already-validated `(bucket_number, storage_gate)` learned during daemon boot so
     /// [`Self::warm_objectid`] and [`Self::new_objectid`] avoid redundant `formats`, `identity`,
     /// and `buckets` reads (board 16544).
     pub fn seed_objectid_metadata(&self, number: u16, storage: u32) {
-        self.objectids.seed_number_and_storage(number, storage);
+        self.inner.objectids.seed_number_and_storage(number, storage);
     }
 
     /// Returns the bucket number cached in this bucket's object-ID allocator, if already learned
     /// (board 16544).
     pub fn cached_objectid_number(&self) -> Option<u16> {
-        self.objectids.cached_number()
+        self.inner.objectids.cached_number()
     }
 
     /// Pre-warms this bucket's object-ID allocator block without consuming an ID (board 15702).
     pub async fn warm_objectid(&self) -> Result<(), crate::Error> {
-        self.objectids.warm(self).await
+        self.inner.objectids.warm(self).await
     }
 
     /// Whether conditional-write probing and object-ID block allocation have already completed on
     /// this bucket handle (board 16544).
     pub fn is_warm(&self) -> bool {
-        self.honoured.load(Ordering::Acquire) && self.objectids.has_room()
+        self.inner.honoured.load(Ordering::Acquire) && self.inner.objectids.has_room()
     }
 
     /// Checks that it honours the conditional writes cells rely on ([`probe`]), with an object
     /// of `nonce`'s, unless it found it does before: a host's cells share their bucket, which it
     /// checks once, at their first attach, not at each (doc-7, The head).
     pub async fn probed(&self, nonce: u64) -> Result<(), String> {
-        if self.honoured.load(Ordering::Acquire) {
+        if self.inner.honoured.load(Ordering::Acquire) {
             return Ok(());
         }
-        let _guard = self.probe_gate.lock().await;
-        if !self.honoured.load(Ordering::Acquire) {
+        let _guard = self.inner.probe_gate.lock().await;
+        if !self.inner.honoured.load(Ordering::Acquire) {
             probe(self, nonce).await?;
-            self.honoured.store(true, Ordering::Release);
+            self.inner.honoured.store(true, Ordering::Release);
         }
         Ok(())
     }
@@ -445,13 +471,13 @@ impl ObjectBucket {
     /// asynchronously off the boot critical path (board 16876). Leftover probe objects are also
     /// reaped by `cladefs-gc` (`bucket::reap_probes`, board 14544).
     pub async fn probed_defer_delete(&self, nonce: u64) -> Result<Option<String>, String> {
-        if self.honoured.load(Ordering::Acquire) {
+        if self.inner.honoured.load(Ordering::Acquire) {
             return Ok(None);
         }
-        let _guard = self.probe_gate.lock().await;
-        if !self.honoured.load(Ordering::Acquire) {
+        let _guard = self.inner.probe_gate.lock().await;
+        if !self.inner.honoured.load(Ordering::Acquire) {
             let key = probe_defer_delete(self, nonce).await?;
-            self.honoured.store(true, Ordering::Release);
+            self.inner.honoured.store(true, Ordering::Release);
             return Ok(Some(key));
         }
         Ok(None)
@@ -460,11 +486,11 @@ impl ObjectBucket {
     pub fn stats(&self) -> Stats {
         let load = |count: &AtomicU64| count.load(Ordering::Relaxed);
         Stats {
-            requests: self.counts.requests.each_ref().map(load),
-            request_ns: self.counts.request_ns.each_ref().map(load),
-            uploaded: self.counts.uploaded.each_ref().map(load),
-            downloaded: load(&self.counts.downloaded),
-            failures: self.counts.failures.each_ref().map(load),
+            requests: self.inner.counts.requests.each_ref().map(load),
+            request_ns: self.inner.counts.request_ns.each_ref().map(load),
+            uploaded: self.inner.counts.uploaded.each_ref().map(load),
+            downloaded: load(&self.inner.counts.downloaded),
+            failures: self.inner.counts.failures.each_ref().map(load),
         }
     }
 
@@ -477,17 +503,15 @@ impl ObjectBucket {
     /// reads them; the emulator, Azurite, with `AZURE_STORAGE_USE_EMULATOR=true`. Blob Storage's
     /// conditional writes (If-None-Match: *, If-Match on ETags) are those doc-7 relies on.
     pub fn from_url(url: &str) -> Result<Self, String> {
-        let options = resolve_option_values(
-            env_bucket_options().into_iter().filter(|(name, _)| unnumbered(name) == name.as_str()),
-        )?;
+        let options = resolve_option_values(env_bucket_options())?;
         Ok(Self::reached(reach(url, options, &Client::DEFAULT)?))
     }
 
     fn path(&self, key: &str) -> Path {
-        if self.prefix.is_empty() {
+        if self.inner.prefix.is_empty() {
             Path::from(key)
         } else {
-            Path::from(format!("{}/{key}", self.prefix))
+            Path::from(format!("{}/{key}", self.inner.prefix))
         }
     }
 
@@ -495,7 +519,7 @@ impl ObjectBucket {
     /// `object_store` lists by them: whole segments, none for every object of the backend.
     fn prefix_path(&self, prefix: &str) -> Option<Path> {
         assert!(prefix.is_empty() || prefix.ends_with('/'), "a prefix of keys: {prefix}");
-        match (self.prefix.is_empty(), prefix.trim_end_matches('/')) {
+        match (self.inner.prefix.is_empty(), prefix.trim_end_matches('/')) {
             (true, "") => None,
             (_, prefix) => Some(self.path(prefix)),
         }
@@ -506,10 +530,10 @@ impl ObjectBucket {
     /// round-trip across `put` -> `list`/`list_delimited` -> `get`/`head`/`list_delimited` without
     /// double-encoding (board 16138).
     fn key(&self, location: &str) -> String {
-        let stripped = if self.prefix.is_empty() {
+        let stripped = if self.inner.prefix.is_empty() {
             location
         } else {
-            let encoded_prefix = Path::from(self.prefix.as_str());
+            let encoded_prefix = Path::from(self.inner.prefix.as_str());
             let prefix_str = encoded_prefix.as_ref();
             if location == prefix_str {
                 ""
@@ -533,18 +557,17 @@ impl ObjectBucket {
     }
 }
 
-/// cladefs: its requests of its own objects: those [`Bucket`]'s, routed, send here, or to another
-/// bucket's ([`ObjectBucket::routed`]).
+/// cladefs: requests on this bucket's objects.
 impl ObjectBucket {
     fn object_get(&self, key: &str) -> impl Future<Output = Result<Object, Error>> + Send {
-        let (backend, path) = (self.backend.clone(), self.path(key));
+        let (backend, path) = (self.inner.backend.clone(), self.path(key));
         let get = async move {
-            let timed = self.counts.request(Request::Get, Some(&path));
+            let timed = self.inner.counts.request(Request::Get, Some(&path));
             let got = async {
                 let result = backend.get_opts(&path, GetOptions::default()).await?;
                 let meta = self.meta(result.meta.clone());
                 let bytes = result.bytes().await?;
-                self.counts.downloaded.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                self.inner.counts.downloaded.fetch_add(bytes.len() as u64, Ordering::Relaxed);
                 Ok(Object { bytes: Vec::from(bytes), meta })
             };
             timed.answered(got.await, |object| object.bytes.len())
@@ -558,9 +581,9 @@ impl ObjectBucket {
         if_none_match: &Version,
     ) -> impl Future<Output = Result<Option<Object>, Error>> + Send {
         let (backend, path, version) =
-            (self.backend.clone(), self.path(key), if_none_match.clone());
+            (self.inner.backend.clone(), self.path(key), if_none_match.clone());
         async move {
-            let timed = self.counts.request(Request::Get, Some(&path));
+            let timed = self.inner.counts.request(Request::Get, Some(&path));
             let options =
                 GetOptions { if_none_match: version.e_tag.clone(), ..GetOptions::default() };
             let got = async {
@@ -579,7 +602,7 @@ impl ObjectBucket {
                     return Ok(None);
                 }
                 let bytes = result.bytes().await?;
-                self.counts.downloaded.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                self.inner.counts.downloaded.fetch_add(bytes.len() as u64, Ordering::Relaxed);
                 Ok(Some(Object { bytes: Vec::from(bytes), meta }))
             };
             timed.answered(got.await, |object| object.as_ref().map_or(0, |o| o.bytes.len()))
@@ -591,14 +614,14 @@ impl ObjectBucket {
         key: &str,
         range: ByteRange,
     ) -> impl Future<Output = Result<Vec<u8>, Error>> + Send {
-        let (backend, path) = (self.backend.clone(), self.path(key));
+        let (backend, path) = (self.inner.backend.clone(), self.path(key));
         let asked = range.clone();
         let range = match range {
             ByteRange::Bounded(range) => GetRange::Bounded(range),
             ByteRange::Suffix(n) => GetRange::Suffix(n),
         };
         let get = async move {
-            let mut timed = self.counts.request(Request::GetRange, Some(&path));
+            let mut timed = self.inner.counts.request(Request::GetRange, Some(&path));
             timed.range = Some(asked);
             let got = async {
                 let options = GetOptions { range: Some(range.clone()), ..GetOptions::default() };
@@ -610,7 +633,7 @@ impl ObjectBucket {
                         if matches!(range, GetRange::Suffix(_)) =>
                     {
                         let GetRange::Suffix(len) = range else { unreachable!() };
-                        let _head = self.counts.request(Request::Head, Some(&path));
+                        let _head = self.inner.counts.request(Request::Head, Some(&path));
                         let head = GetOptions { head: true, ..GetOptions::default() };
                         let size = backend.get_opts(&path, head).await?.meta.size;
                         let range = GetRange::Bounded(size.saturating_sub(len)..size);
@@ -620,7 +643,7 @@ impl ObjectBucket {
                     result => result?,
                 };
                 let bytes = result.bytes().await?;
-                self.counts.downloaded.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                self.inner.counts.downloaded.fetch_add(bytes.len() as u64, Ordering::Relaxed);
                 Ok(Vec::from(bytes))
             };
             timed.answered(got.await, Vec::len)
@@ -662,7 +685,7 @@ impl ObjectBucket {
         range: ByteRange,
         if_match: Option<&Version>,
     ) -> Result<(Vec<u8>, Meta), Error> {
-        let (backend, path) = (self.backend.clone(), self.path(key));
+        let (backend, path) = (self.inner.backend.clone(), self.path(key));
         let suffix_len = match range {
             ByteRange::Bounded(_) => None,
             ByteRange::Suffix(n) => Some(n),
@@ -682,13 +705,13 @@ impl ObjectBucket {
                 .and_then(|v| v.e_tag.as_deref().filter(|s| !s.is_empty()).map(str::to_owned)),
             ..GetOptions::default()
         };
-        let timed = self.counts.request(Request::GetRange, Some(&path));
+        let timed = self.inner.counts.request(Request::GetRange, Some(&path));
         let got = async {
             let mut suffix_fallback: Option<(u64, u64, Version)> = None;
             let result = match backend.get_opts(&path, make_opts(range.clone(), expected)).await {
                 Err(object_store::Error::NotSupported { .. }) => {
                     let eff_range = if let GetRange::Suffix(len) = range {
-                        let _head = self.counts.request(Request::Head, Some(&path));
+                        let _head = self.inner.counts.request(Request::Head, Some(&path));
                         let head = GetOptions { head: true, ..GetOptions::default() };
                         let head_meta = self.meta(backend.get_opts(&path, head).await?.meta);
                         if let Some(exp) = expected
@@ -757,16 +780,16 @@ impl ObjectBucket {
                 }
             }
             let bytes = result.bytes().await?;
-            self.counts.downloaded.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+            self.inner.counts.downloaded.fetch_add(bytes.len() as u64, Ordering::Relaxed);
             Ok((Vec::from(bytes), meta))
         };
         timed.answered(got.await, |(bytes, _)| bytes.len())
     }
 
     fn object_head(&self, key: &str) -> impl Future<Output = Result<Meta, Error>> + Send {
-        let (backend, path) = (self.backend.clone(), self.path(key));
+        let (backend, path) = (self.inner.backend.clone(), self.path(key));
         let head = async move {
-            let timed = self.counts.request(Request::Head, Some(&path));
+            let timed = self.inner.counts.request(Request::Head, Some(&path));
             let options = GetOptions { head: true, ..GetOptions::default() };
             let result = backend.get_opts(&path, options).await;
             timed.answered(result.map(|result| self.meta(result.meta)), |_| 0)
@@ -775,16 +798,16 @@ impl ObjectBucket {
     }
 
     fn object_list(&self, prefix: &str) -> impl Future<Output = Result<Vec<Meta>, Error>> + Send {
-        let backend = self.backend.clone();
+        let backend = self.inner.backend.clone();
         let path = self.prefix_path(prefix);
         let list = async move {
             // A listing of many objects takes a request for each page of them (1,000 on S3 and
             // GCS), which `object_store` does not say: counted as its pages (TASK-455).
-            let timed = self.counts.request(Request::List, path.as_ref());
+            let timed = self.inner.counts.request(Request::List, path.as_ref());
             let listed = backend.list(path.as_ref()).try_collect::<Vec<ObjectMeta>>().await;
             let listed = timed.answered(listed, |_| 0)?;
             let more = crate::bucket::list_pages(listed.len()) - 1;
-            self.counts.requests[Request::List as usize].fetch_add(more, Ordering::Relaxed);
+            self.inner.counts.requests[Request::List as usize].fetch_add(more, Ordering::Relaxed);
             timed.span.set_count(crate::trace::OBJECTS, listed.len() as u64);
             let mut metas: Vec<Meta> = listed.into_iter().map(|meta| self.meta(meta)).collect();
             metas.sort_by(|a, b| a.key.cmp(&b.key));
@@ -801,11 +824,11 @@ impl ObjectBucket {
         page: Page<'_>,
     ) -> impl Future<Output = Result<Listing, Error>> + Send {
         assert!((1..=LIST_PAGE).contains(&page.max), "a page of 1 to {LIST_PAGE}: {}", page.max);
-        let (backend, pages) = (self.backend.clone(), self.pages.clone());
+        let (backend, pages) = (self.inner.backend.clone(), self.inner.pages.clone());
         let path = self.prefix_path(prefix);
         let (after, max) = (page.after.map(str::to_owned), page.max);
         let list = async move {
-            let timed = self.counts.request(Request::ListDelimited, path.as_ref());
+            let timed = self.inner.counts.request(Request::ListDelimited, path.as_ref());
             let listed = match &pages {
                 Some(pages) => {
                     let options = PaginatedListOptions {
@@ -852,7 +875,7 @@ impl ObjectBucket {
         matches: &'a (dyn Fn(&str) -> bool + Send + Sync),
     ) -> impl Future<Output = Result<bool, crate::bucket::Refused>> + Send + 'a {
         async move {
-            if self.pages.is_some() {
+            if self.inner.pages.is_some() {
                 // Paginated cloud backends (S3/GCS/Azure): retry each page individually with its
                 // continuation token preserved so a transient failure never restarts from page 1
                 // (review 346 #2063).
@@ -876,9 +899,9 @@ impl ObjectBucket {
                 // Scope each attempt so `timed` and `stream` drop before retry backoff
                 // (review 347 #2066).
                 let step = {
-                    let backend = self.backend.clone();
+                    let backend = self.inner.backend.clone();
                     let path = self.prefix_path(prefix);
-                    let timed = self.counts.request(Request::List, path.as_ref());
+                    let timed = self.inner.counts.request(Request::List, path.as_ref());
                     let mut stream = backend.list(path.as_ref());
                     let mut seen = 0usize;
                     let mut found = false;
@@ -920,7 +943,7 @@ impl ObjectBucket {
         bytes: bytes::Bytes,
         mode: PutMode,
     ) -> impl Future<Output = Result<Version, Error>> + Send {
-        let (backend, path) = (self.backend.clone(), self.path(key));
+        let (backend, path) = (self.inner.backend.clone(), self.path(key));
         let request = match &mode {
             PutMode::Overwrite => Request::Overwrite,
             PutMode::Create => Request::Create,
@@ -947,13 +970,13 @@ impl ObjectBucket {
             let result = loop {
                 // cladefs: reactive per-key cooldown, zero-cost unless the backend previously
                 // returned HTTP 429 or gRPC ResourceExhausted for this key (TASK-690, board 16699).
-                let mut slot = self.rewrites.acquire_if_cooling(&path).await;
+                let mut slot = self.inner.rewrites.acquire_if_cooling(&path).await;
                 // cladefs: its turn, once a write of its kind failed (TASK-382).
                 let _turn = match request.takes_turns() {
-                    true => self.counts.turns[request as usize].turn().await,
+                    true => self.inner.counts.turns[request as usize].turn().await,
                     false => None,
                 };
-                let timed = self.counts.request(request, Some(&path));
+                let timed = self.inner.counts.request(request, Some(&path));
                 let os_mode = match &mode {
                     PutMode::Overwrite => object_store::PutMode::Overwrite,
                     PutMode::Create => object_store::PutMode::Create,
@@ -968,7 +991,7 @@ impl ObjectBucket {
                 if let Some(slot) = slot.as_mut() {
                     slot.arm();
                 }
-                let attempt = match &self.file_create {
+                let attempt = match &self.inner.file_create {
                     FileCreate::HttpS3 {
                         s3,
                         client,
@@ -1012,7 +1035,7 @@ impl ObjectBucket {
                 if let Some(slot) = slot {
                     slot.wrote();
                 } else if rate_limited {
-                    self.rewrites.note_rate_limited(&path);
+                    self.inner.rewrites.note_rate_limited(&path);
                 }
                 let answered = timed.answered(attempt, |_| len as usize);
                 if rate_limited && !retried_rate_limit {
@@ -1022,15 +1045,15 @@ impl ObjectBucket {
                 break answered;
             };
             let result = result?;
-            self.counts.uploaded[upload as usize].fetch_add(len, Ordering::Relaxed);
+            self.inner.counts.uploaded[upload as usize].fetch_add(len, Ordering::Relaxed);
             Ok(Version { e_tag: result.e_tag, version: result.version })
         }
     }
 
     fn object_delete(&self, key: &str) -> impl Future<Output = Result<(), Error>> + Send {
-        let (backend, path) = (self.backend.clone(), self.path(key));
+        let (backend, path) = (self.inner.backend.clone(), self.path(key));
         async move {
-            let timed = self.counts.request(Request::Delete, Some(&path));
+            let timed = self.inner.counts.request(Request::Delete, Some(&path));
             let deleting = path.clone();
             let mut deleted =
                 backend.delete_stream(stream::once(async move { Ok(deleting) }).boxed());
@@ -1047,11 +1070,11 @@ impl ObjectBucket {
     /// not (TASK-395.5); cladefs's buckets of files take their lock once a batch
     /// ([`crate::local`]).
     fn object_delete_batch(&self, keys: &[&str]) -> impl Future<Output = Result<(), Error>> + Send {
-        let backend = self.backend.clone();
+        let backend = self.inner.backend.clone();
         let paths: Vec<object_store::Result<Path>> =
             keys.iter().map(|key| Ok(self.path(key))).collect();
         async move {
-            let timed = self.counts.request(Request::DeleteBatch, None);
+            let timed = self.inner.counts.request(Request::DeleteBatch, None);
             let objects = paths.len();
             // Every answer awaited, the first failure kept: the rest took effect, or failed too.
             let deleted = backend
@@ -1103,8 +1126,12 @@ async fn zombie_hold() {
 }
 
 impl Bucket for ObjectBucket {
+    fn wal_lost(&self, id: [u8; 16]) -> impl Future<Output = Result<bool, crate::Error>> + Send {
+        async move { crate::wal_loss::declared(self, id).await }
+    }
+
     fn decoded(&self) -> Option<&crate::recovery::Decoded> {
-        Some(&self.decoded)
+        Some(&self.inner.decoded)
     }
 
     fn get(&self, key: &str) -> impl Future<Output = Result<Object, Error>> + Send {
@@ -1144,7 +1171,7 @@ impl Bucket for ObjectBucket {
         page: Page<'_>,
     ) -> impl Future<Output = Result<Listing, Error>> + Send {
         async move {
-            if !self.directory {
+            if !self.inner.directory {
                 return self.object_list_delimited(prefix, page).await;
             }
             self.directory_prefix(prefix)?;
@@ -1196,20 +1223,19 @@ impl Bucket for ObjectBucket {
     }
 
     fn now(&self) -> u64 {
-        self.clock.now()
+        self.inner.clock.now()
     }
 
     fn pause(&self, failures: u32) -> impl Future<Output = ()> + Send {
         tokio::time::sleep(backoff(failures))
     }
 
-    /// No host's stop reaches it: its host's bucket wraps it ([`crate::routed::Stopping`]).
     fn stopping(&self) -> impl Future<Output = ()> + Send {
-        std::future::pending()
+        self.stopping.stopped()
     }
 
     fn ratchet(&self) -> &formats::Ratchet {
-        &self.ratchet
+        &self.inner.ratchet
     }
 }
 
@@ -1689,7 +1715,7 @@ pub(crate) mod tests {
             for i in 0..5u8 {
                 bucket.put("hot", bytes::Bytes::from(vec![i]), PutMode::Overwrite).await.unwrap();
             }
-            assert_eq!(bucket.rewrites.active.load(Ordering::Acquire), 0);
+            assert_eq!(bucket.inner.rewrites.active.load(Ordering::Acquire), 0);
 
             // Once the backend enforces per-key rate limiting, the first write succeeds
             // immediately and a rapid rewrite hits 429, enters reactive cooldown, and succeeds on
@@ -1699,7 +1725,7 @@ pub(crate) mod tests {
                 .put("paced", bytes::Bytes::from_static(b"v1"), PutMode::Overwrite)
                 .await
                 .unwrap();
-            assert_eq!(bucket.rewrites.active.load(Ordering::Acquire), 0);
+            assert_eq!(bucket.inner.rewrites.active.load(Ordering::Acquire), 0);
 
             let began = std::time::Instant::now();
             bucket
@@ -1711,7 +1737,7 @@ pub(crate) mod tests {
                 "expected reactive cooldown wait, got {:?}",
                 began.elapsed()
             );
-            assert_eq!(bucket.rewrites.active.load(Ordering::Acquire), 1);
+            assert_eq!(bucket.inner.rewrites.active.load(Ordering::Acquire), 1);
 
             // After the cooldown elapses, the next write prunes the idle entry and returns to the
             // lock-free fast path.
@@ -1720,7 +1746,7 @@ pub(crate) mod tests {
                 .put("paced", bytes::Bytes::from_static(b"v3"), PutMode::Overwrite)
                 .await
                 .unwrap();
-            assert_eq!(bucket.rewrites.active.load(Ordering::Acquire), 0);
+            assert_eq!(bucket.inner.rewrites.active.load(Ordering::Acquire), 0);
         });
     }
 }

@@ -16,7 +16,7 @@ use crate::Daemon;
 use crate::cells::{CellError, error_of};
 use crate::storage::{daemon_bucket_on, part_cache};
 use bucket_cell::layout::{self, Head, Origin};
-use bucket_cell::object_bucket::RoutedBucket;
+use bucket_cell::object_bucket::ObjectBucket;
 use bucket_cell::reader_pin::{PinKeeper, PinLease, ReaderPin};
 use cladefs_core::read_only::VersionReader;
 use cladefs_core::{CellId, Errno};
@@ -181,13 +181,13 @@ impl Versions {
 /// Releases an unverified [`ReaderPin`] asynchronously if an open future is dropped mid-check.
 struct PinGuard {
     runtime: tokio::runtime::Handle,
-    bucket: Arc<RoutedBucket>,
+    bucket: Arc<ObjectBucket>,
     pin: Option<ReaderPin>,
     incarnation: node_local::Incarnation,
 }
 
 impl PinGuard {
-    fn new(runtime: tokio::runtime::Handle, bucket: Arc<RoutedBucket>, pin: ReaderPin) -> Self {
+    fn new(runtime: tokio::runtime::Handle, bucket: Arc<ObjectBucket>, pin: ReaderPin) -> Self {
         Self { runtime, bucket, pin: Some(pin), incarnation: node_local::Incarnation::now() }
     }
 

@@ -100,9 +100,8 @@ pub(super) struct AtVersion {
 /// protects the origin independently of the name while a fork is provisional.
 pub struct VersionSource {
     pub(super) at: Arc<AtVersion>,
-    pub(super) bucket: Arc<RoutedBucket>,
+    pub(super) bucket: Arc<ObjectBucket>,
     pub(super) keys: keys::Host,
-    pub(super) spawn: Spawn,
     pub(super) hold: VersionHold,
 }
 
@@ -149,7 +148,7 @@ impl AtVersion {
 
 impl VersionSource {
     pub async fn recover(
-        bucket: Arc<RoutedBucket>,
+        bucket: Arc<ObjectBucket>,
         cell: CellId,
         head: Head,
         id: u64,
@@ -158,11 +157,7 @@ impl VersionSource {
     ) -> Result<(Self, Arc<Ring>), Failure> {
         let (at, _, ring) =
             AtVersion::recover(&bucket, cell, head, id, &runtime.keys, &hold).await?;
-        let handle = runtime.handle.clone();
-        let spawn: Spawn = Arc::new(move |future| {
-            handle.spawn(future);
-        });
-        Ok((Self { at, bucket, keys: runtime.keys.clone(), spawn, hold }, ring))
+        Ok((Self { at, bucket, keys: runtime.keys.clone(), hold }, ring))
     }
 
     pub fn state(&self) -> &Arc<bucket_cell::State> {
@@ -174,7 +169,7 @@ impl VersionSource {
     pub fn version(&self) -> u64 {
         self.at.version
     }
-    pub fn bucket(&self) -> &Arc<RoutedBucket> {
+    pub fn bucket(&self) -> &Arc<ObjectBucket> {
         &self.bucket
     }
     pub fn pin_key(&self) -> Option<&str> {
@@ -211,7 +206,6 @@ impl VersionSource {
         }
         at.checkpointed.store(true, std::sync::atomic::Ordering::Release);
         inheriting.made();
-        mirror_wanted(&self.spawn, &self.bucket, child.cell, at.origin);
         Ok(())
     }
 
@@ -225,7 +219,7 @@ impl VersionSource {
         if self.at.refers_writable.load(Ordering::Acquire) {
             return Ok(());
         }
-        let storage = self.bucket.storage_for(self.at.origin.parent).await?;
+        let storage = self.bucket.ratchet().storage();
         formats::gates::check_writable_storage(storage).map_err(bucket_cell::Error::from)?;
         self.at.refers_writable.store(true, Ordering::Release);
         Ok(())

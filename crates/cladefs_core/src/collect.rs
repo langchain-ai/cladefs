@@ -12,7 +12,7 @@
 
 use bucket_cell::bucket::Bucket as _;
 use bucket_cell::collector::{Collector, Report};
-use bucket_cell::object_bucket::RoutedBucket;
+use bucket_cell::object_bucket::ObjectBucket;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
@@ -89,7 +89,7 @@ impl Registry {
 
 /// The collector of `bucket` on `host`, at `url`, an image's own, which `host`'s images of it
 /// share.
-pub fn of_on(host: &crate::Host, url: &str, bucket: &Arc<RoutedBucket>) -> Arc<Collecting> {
+pub fn of_on(host: &crate::Host, url: &str, bucket: &Arc<ObjectBucket>) -> Arc<Collecting> {
     let mut collecting = host.collectors.0.lock().unwrap();
     collecting.retain(|_, collector| collector.strong_count() > 0);
     if let Some(collector) = collecting.get(url).and_then(Weak::upgrade) {
@@ -108,7 +108,7 @@ pub fn of_on(host: &crate::Host, url: &str, bucket: &Arc<RoutedBucket>) -> Arc<C
 /// An image's own bucket's collector in this process. Dropped, it waits for the pass it runs, if
 /// any.
 pub struct Collecting {
-    bucket: Arc<RoutedBucket>,
+    bucket: Arc<ObjectBucket>,
     pace: Pace,
     state: Mutex<State>,
 }
@@ -240,12 +240,10 @@ impl Drop for Collecting {
 /// A pass of `collector` over `bucket`, as a holder no other pass is: what it did, logged and
 /// returned, or why it failed, logged. Nothing it could not read it deleted: the next pass tries
 /// again.
-fn pass(collector: &mut Collector, bucket: &Arc<RoutedBucket>) -> Report {
+fn pass(collector: &mut Collector, bucket: &Arc<ObjectBucket>) -> Report {
     // Where a test holds a pass up, to drop the images it collects for meanwhile (TASK-291.3).
     fail::fail_point!("collect::pass", |_| Report::default());
-    // cladefs: copies of other buckets' cells' versions here, by its own cell (TASK-633.8).
-    let own = bucket.own();
-    let collected = collector.collect_with_own(&**bucket, Some(&*own), bucket.random_u64());
+    let collected = collector.collect(&**bucket, bucket.random_u64());
     let failed = match local_cell::upload::block_on(collected) {
         Ok(Ok(report)) => {
             let Report { deleted, retired, deleted_bytes, skipped, removed, taking } = report;

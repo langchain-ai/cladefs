@@ -62,7 +62,7 @@ pub(crate) async fn allow(d: &Arc<Daemon>, req: Option<CellHandover>) -> Result<
             Mode::Persistent { .. } => bucket_cell::layout::STORAGE_TRANSFER,
             Mode::Ephemeral { .. } => bucket_cell::layout::STORAGE_EPHEMERAL_HEAD,
         };
-        if b.storage_for(m.cell).await.map_err(failed)? < needed {
+        if b.ratchet().storage() < needed {
             return Err(errno(Errno::ENOTSUP));
         }
         let h = held(&b, m.cell).await?.head;

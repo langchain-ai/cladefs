@@ -372,9 +372,6 @@ impl Collector {
     ) -> Result<Explanation, Error> {
         let DrySurvey { epoch, listing, mut pass } =
             self.dry_survey(bucket, cell).await?.ok_or(Error::NoCell)?;
-        if pass.is_mirrored_copy() {
-            return Err(Error::NoCell);
-        }
         if let Some(deferred) = pass.deferred() {
             return Err(Error::Read(deferred.to_string()));
         }
@@ -508,7 +505,7 @@ impl Collector {
                     }
                     Role::Keeper(Keeper::MirrorPin { .. }) => {
                         reference.kind = "mirror_pin";
-                        if crate::mirror::stale(bucket, meta) {
+                        if reader_pin::stale(bucket, meta) {
                             reference.status = "stale, awaiting mirror recovery";
                         }
                     }

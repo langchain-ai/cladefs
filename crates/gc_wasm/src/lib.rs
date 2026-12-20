@@ -142,12 +142,6 @@ pub fn parse_holder(text: &str) -> Result<u64, String> {
     Ok(holder)
 }
 
-/// Returns `true` if `cell` belongs to another bucket than `own_number` (a mirrored copy).
-pub fn is_foreign_bucket(own_number: Option<u16>, cell: CellId) -> bool {
-    let Some(own) = own_number else { return false };
-    layout::routed_to(&cell.prefix()).is_some_and(|of| of != own)
-}
-
 #[cfg(target_arch = "wasm32")]
 mod wasm_api {
     use super::*;
@@ -156,7 +150,7 @@ mod wasm_api {
         Version,
     };
     use bucket_cell::collector::{Collector, Holding};
-    use bucket_cell::{Error, Left, cell, events, head, identity, passed};
+    use bucket_cell::{Error, Left, cell, events, head, passed};
     use bytes::Bytes;
     use futures::StreamExt as _;
     use js_sys::{Array, Promise, Reflect, Uint8Array};
@@ -430,24 +424,16 @@ mod wasm_api {
         serde_json::to_string(val).map_err(err_to_js)
     }
 
-    async fn own_number(bucket: &JsBucket) -> Result<Option<u16>, JsValue> {
-        identity::get(bucket).await.map(|id| id.map(|id| id.number)).map_err(err_to_js)
-    }
-
-    /// Lists all cells in the bucket (excluding mirrored copies of foreign buckets), returning a
-    /// JSON array of [`CellEntry`].
+    /// Lists all cells in the bucket, returning a JSON array of [`CellEntry`].
     #[wasm_bindgen(js_name = "listCells")]
     pub async fn list_cells(bridge: R2Bridge) -> Result<String, JsValue> {
         let bucket = JsBucket::new(bridge);
         bucket_cell::gates::load_for_host(&bucket, bucket.ratchet()).await.map_err(err_to_js)?;
-        let own = own_number(&bucket).await?;
         let mut cells = std::pin::pin!(cell::listed(&bucket));
         let mut out = Vec::new();
         while let Some(cell) = cells.next().await {
             let cell = cell.map_err(err_to_js)?;
-            if !is_foreign_bucket(own, cell) {
-                out.push(CellEntry::from(cell));
-            }
+            out.push(CellEntry::from(cell));
         }
         to_json(&out)
     }
@@ -488,14 +474,6 @@ mod wasm_api {
         };
         let bucket = JsBucket::new(bridge);
         bucket_cell::gates::load_for_host(&bucket, bucket.ratchet()).await.map_err(err_to_js)?;
-        let own = own_number(&bucket).await?;
-        if is_foreign_bucket(own, cell) {
-            return to_json(&CollectResult {
-                cell: cell.to_string(),
-                skipped: 1,
-                ..CollectResult::default()
-            });
-        }
         bucket_cell::gates::load_for_writer(&bucket, bucket.ratchet()).await.map_err(err_to_js)?;
         let holding = Holding { lease: lease_ms as u64, since };
         let shared = Arc::new(bucket_cell::gc_metrics::Shared::<SweepReport>::default());
@@ -539,16 +517,6 @@ mod wasm_api {
         let shredded = Arc::new(parse_shredded(shredded_json).map_err(err_to_js)?);
         let bucket = JsBucket::new(bridge);
         bucket_cell::gates::load_for_host(&bucket, bucket.ratchet()).await.map_err(err_to_js)?;
-        let own = own_number(&bucket).await?;
-        if is_foreign_bucket(own, cell) {
-            return to_json(&DryRunResult {
-                cell: cell.to_string(),
-                doomed: Vec::new(),
-                doomed_bytes: 0,
-                retired: Vec::new(),
-                fenced: false,
-            });
-        }
         let collector = Collector::new().shredded(shredded);
         let dry = collector.dry_run_cell(&bucket, cell).await.map_err(err_to_js)?;
         let doomed_bytes = dry.doomed.iter().map(|m| m.size).sum();

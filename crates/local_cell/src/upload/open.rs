@@ -17,7 +17,7 @@ use formats::TypeFingerprint;
 pub async fn open<D: Dir>(
     recovering: Recovering<D>,
     cell_options: crate::Options,
-    bucket: Arc<RoutedBucket>,
+    bucket: Arc<ObjectBucket>,
     (holder, options): (u64, Options),
     runtime: &Runtime,
 ) -> Result<(Arc<LocalCell<D>>, Uploader<D>), Failure> {
@@ -80,7 +80,7 @@ impl Cancel {
 pub async fn open_with_head<D: Dir>(
     recovering: Recovering<D>,
     cell_options: crate::Options,
-    bucket: Arc<RoutedBucket>,
+    bucket: Arc<ObjectBucket>,
     (holder, options): (u64, Options),
     runtime: &Runtime,
     initial_head: Option<head::Read>,
@@ -103,7 +103,7 @@ pub async fn open_with_head<D: Dir>(
 pub async fn open_with_head_cancellable<D: Dir>(
     recovering: Recovering<D>,
     cell_options: crate::Options,
-    bucket: Arc<RoutedBucket>,
+    bucket: Arc<ObjectBucket>,
     (holder, options): (u64, Options),
     runtime: &Runtime,
     initial_head: Option<head::Read>,
@@ -135,7 +135,7 @@ pub enum First {
 pub async fn open_first_cancellable<D: Dir>(
     recovering: Recovering<D>,
     cell_options: crate::Options,
-    bucket: Arc<RoutedBucket>,
+    bucket: Arc<ObjectBucket>,
     (holder, options): (u64, Options),
     runtime: &Runtime,
     first: First,
@@ -161,7 +161,6 @@ pub async fn open_first_cancellable<D: Dir>(
     let stopped = Arc::new(Stopped::default());
     let stop = stopped.clone();
     let (uploader, uploads) = (shared.clone(), bucket.clone());
-    let cell = recovering.cell();
     let running = Arc::new(RunningUploader::new(host, stop));
     assert!(shared.stop_token.set(Arc::downgrade(&running)).is_ok(), "an uploader starts once");
     let task = async move {
@@ -208,7 +207,7 @@ pub async fn open_first_cancellable<D: Dir>(
     // early error from `opened.hold_dir()`) stops the spawned task instead of stranding it and
     // leaking the cell directory claim.
     struct StopOnDrop<D: Dir> {
-        shared: Option<Arc<Shared<D, RoutedBucket>>>,
+        shared: Option<Arc<Shared<D, ObjectBucket>>>,
     }
     impl<D: Dir> Drop for StopOnDrop<D> {
         fn drop(&mut self) {
@@ -250,7 +249,6 @@ pub async fn open_first_cancellable<D: Dir>(
             return Err(err.into());
         }
     };
-    mirror_for(&bucket, cell, &runtime.handle);
     let incarnation = node_local::Incarnation::now();
     let shared = stop_guard.shared.take().expect("stop_guard still holds shared");
     let uploader = Uploader { shared, bucket, stopped: Some(stopped), incarnation, _dir: dir };
@@ -300,7 +298,7 @@ pub(crate) fn keys_fingerprint() -> String {
 /// checkpoint, encryption ring, and ring hold for a new standalone (parentless) ephemeral cell of
 /// `capacity` bytes (storage v11 / bucket layout 43).
 pub async fn create_standalone_ephemeral(
-    bucket: &RoutedBucket,
+    bucket: &ObjectBucket,
     runtime: &Runtime,
     cell: CellId,
     capacity: u64,
@@ -378,7 +376,7 @@ impl InspectedDurability {
 /// review 724 #4453–#4460).
 pub async fn inspect_cancellable<D: Dir>(
     claimed: crate::ClaimedReadOnly<D>,
-    bucket: Arc<RoutedBucket>,
+    bucket: Arc<ObjectBucket>,
     options: Options,
     runtime: &Runtime,
     cancel: Option<BoxFuture<'static, ()>>,
@@ -390,7 +388,7 @@ pub async fn inspect_cancellable<D: Dir>(
 pub async fn inspect_cancellable_on<D: Dir>(
     claimed: crate::ClaimedReadOnly<D>,
     host: Option<&crate::Host>,
-    bucket: Arc<RoutedBucket>,
+    bucket: Arc<ObjectBucket>,
     options: Options,
     runtime: &Runtime,
     cancel: Option<BoxFuture<'static, ()>>,
@@ -405,7 +403,7 @@ pub async fn inspect_cancellable_on<D: Dir>(
 pub async fn inspect_for_read_on<D: Dir>(
     claimed: crate::ClaimedReadOnly<D>,
     _host: Option<&crate::Host>,
-    bucket: Arc<RoutedBucket>,
+    bucket: Arc<ObjectBucket>,
     options: Options,
     runtime: &Runtime,
     cancel: Option<BoxFuture<'static, ()>>,
@@ -567,7 +565,7 @@ pub async fn inspect_for_read_on<D: Dir>(
 pub async fn open_ephemeral_cancellable<D: Dir>(
     recovering: Recovering<D>,
     cell_options: crate::Options,
-    bucket: Arc<RoutedBucket>,
+    bucket: Arc<ObjectBucket>,
     runtime: &Runtime,
     (cache, held): (Option<Arc<Cache>>, Option<Arc<HeldParts>>),
     cancel: Option<BoxFuture<'static, ()>>,
@@ -607,7 +605,7 @@ pub async fn open_ephemeral_cancellable<D: Dir>(
         None => (None, None),
     };
     cancel.check()?;
-    let storage = bucket_cell::Bucket::storage_for(&*bucket, cell).await?;
+    let storage = bucket.ratchet().storage();
     let mut recovering = recovering;
     recovering.with_bucket_storage(storage);
     let holding = runtime.keys.ring.hold(ring.clone());
@@ -645,7 +643,7 @@ pub fn encode_ephemeral_keys_for_test(keys: &lifecycle::PromoteKeys) -> Vec<u8> 
 /// a [`Ring`] (using a fresh non-zero taking so a shredded tenant fails immediately), without
 /// reading the parent version's state from the bucket (board 14975).
 pub async fn open_ephemeral_ring(
-    bucket: &RoutedBucket,
+    bucket: &ObjectBucket,
     runtime: &Runtime,
     cell: CellId,
     origin: Option<Origin>,
@@ -669,11 +667,11 @@ pub async fn open_ephemeral_ring(
 /// [`Writer`] bounded by `runtime.uploads` and holding its ring in `runtime.keys.ring`) so live
 /// extents can be uploaded and acknowledged atomically (board 14975).
 pub async fn promote_take_writer(
-    bucket: Arc<RoutedBucket>,
+    bucket: Arc<ObjectBucket>,
     runtime: &Runtime,
     cell: CellId,
     kind: bucket_cell::cell::Kind,
-) -> Result<(Writer<RoutedBucket>, RingHold), Failure> {
+) -> Result<(Writer<ObjectBucket>, RingHold), Failure> {
     let holder = bucket_cell::Bucket::random_u64(&*bucket);
     let read = head::read(&*bucket, cell).await?;
     // cladefs: pre-cutover heads are fenced by `Head::promoting: Some(incarnation)` (board 15005,

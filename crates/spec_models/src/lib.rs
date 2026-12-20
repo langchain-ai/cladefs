@@ -9,7 +9,6 @@
 //! (where applicable) exact TLA+ `WF`/`SF` liveness properties.
 
 pub mod bucket;
-pub mod buckets;
 pub mod check;
 pub mod dax_revocation;
 pub mod ephemeral;
@@ -32,7 +31,6 @@ pub const ALL_SPECS: &[&str] = &[
     "wal",
     "reader-pins",
     "ephemeral",
-    "buckets",
     "bucket",
 ];
 
@@ -47,7 +45,6 @@ pub fn run_spec(name: &str, threads: usize) {
         "wal" => wal::run_all(threads),
         "reader-pins" => reader_pins::run_all(threads),
         "ephemeral" => ephemeral::run_all(threads),
-        "buckets" => buckets::run_all(threads),
         "bucket" => bucket::run_all(threads),
         other => panic!("unknown spec {other:?}; expected one of {ALL_SPECS:?}"),
     }

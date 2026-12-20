@@ -73,7 +73,6 @@
 //! cladefsctl shred-cell --bucket URL TENANT/CELL
 //! cladefsctl shred-tenant --bucket URL TENANT
 //! cladefsctl format-bucket URL [DETAILS]
-//! cladefsctl add-bucket ROOT URL [DETAILS]
 //! cladefsctl buckets URL
 //! cladefsctl formats URL
 //! cladefsctl declare-wal-lost ROOT UUID [REASON]
@@ -94,7 +93,7 @@
 //! With `CLADEFSD_GRPC` naming the control socket of the extent daemon (TASK-43.5), commands go
 //! through its control API (`cladefs::cladefsd::control`) and act on cells as the daemon serves
 //! them: on a cell a VM has open, live, or not at all (`EBUSY`). Without `CLADEFSD_GRPC` (board
-//! 11705, hotbed question 542), only bucket administration runs (`format-bucket`, `add-bucket`,
+//! 11705, hotbed question 542), only bucket administration runs (`format-bucket`,
 //! `buckets`, and keyless `shred-tenant`/`shred-cell`/`set-peers`). Every command on a cell
 //! (`create`, `take`, `import`, `import-memory`, `stat`, `fork`, ...) requires `CLADEFSD_GRPC`: a
 //! host's one daemon owns its cells, which nothing else opens (the user, 2026-11-26, board 14305).
@@ -246,19 +245,14 @@
 //! decommissioned, a line each, `INCARNATION REFERENCES`, then `decommissioned` after one that
 //! was: a lost host's incarnation, found without its disk or its log.
 //!
-//! `format-bucket`, `add-bucket` and `buckets` act on buckets themselves, with or without the
-//! daemon (TASK-633.9, backlog doc-23). A bucket's number is in the high bits of every cell ID it
-//! gives, so that no two buckets give one ID. `format-bucket` makes the bucket at URL, unless it
-//! was formatted or added, the root of buckets of its own, number 1, and prints its number; a
-//! bucket never formatted is made a root so by the first host that makes a cell in it. `add-bucket`
-//! adds the bucket at URL, never formatted, to the buckets of the root bucket at ROOT: the next
-//! number, which it prints, given by a conditional write of the root's record of every bucket,
-//! which then goes to the root of every bucket. Refused if URL is a bucket already (`EEXIST`), or
-//! ROOT is not the root (`EINVAL`). DETAILS, recorded of the bucket, are any of `--region REGION`,
-//! `--endpoint URL`, `--kms URI` (its `CLADEFS_KMS`) and `--master-key-id ID` (under the bucket
-//! KMS): never a key or a credential. Its provider and URL are recorded too. `buckets` prints the
-//! record in the root of the bucket at URL: its version, then each bucket, a line each, its number
-//! and its details, `name=value`.
+//! `format-bucket` and `buckets` act on buckets themselves, with or without the
+//! daemon (TASK-633.9). `format-bucket` makes the bucket at URL, unless it
+//! was formatted, the root bucket, number 1, and prints its number; a
+//! bucket never formatted is made a root so by the first host that makes a cell in it. DETAILS,
+//! recorded of the bucket, are any of `--region REGION`, `--endpoint URL`, `--kms URI` (its
+//! `CLADEFS_KMS`) and `--master-key-id ID` (under the bucket KMS): never a key or a credential.
+//! Its provider and URL are recorded too. `buckets` prints the record in the root of the bucket at
+//! URL: its version, then each bucket, a line each, its number and its details, `name=value`.
 
 // Every unsafe block says why it is sound, other threads included (TASK-444.4).
 #![deny(clippy::undocumented_unsafe_blocks)]

@@ -1107,7 +1107,7 @@ async fn shadowed(
     // One instant, nothing awaited: what the live daemon holds, its disk, the bucket's objects.
     let held = live.held();
     let objects: Arc<dyn object_store::ObjectStore> = Arc::new(world.objects.fork());
-    let bucket = Arc::new(ObjectBucket::new(objects, "").unrouted());
+    let bucket = Arc::new(ObjectBucket::new(objects, ""));
     let ip = shadow_ip(number);
     let seat = Seat { ip, token: u64::from(HOST), peers: Some(vec![ip]) };
     let root = world.root.clone();

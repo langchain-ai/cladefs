@@ -503,7 +503,7 @@ pub(crate) async fn delete_result(daemon: &Arc<Daemon>, path: PathBuf) -> Delete
 pub(crate) async fn bucket_of(
     daemon: &Arc<Daemon>,
     path: &Path,
-) -> Result<Arc<bucket_cell::object_bucket::RoutedBucket>, Errno> {
+) -> Result<Arc<bucket_cell::object_bucket::ObjectBucket>, Errno> {
     match cladefs_core::host_cell::bucket_at_loaded_on(&daemon.host, path).await {
         Ok(Some(bucket)) => Ok(bucket),
         Ok(None) => daemon_bucket_on(daemon),

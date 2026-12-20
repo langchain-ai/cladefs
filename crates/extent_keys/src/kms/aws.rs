@@ -801,36 +801,55 @@ mod tests {
         assert!(refusal(7, None, None).is_none());
     }
 
-    /// hotbed review of board 8485: a bucket taking the host's credentials takes the standard
-    /// chain, as the host does, a container's among them, which a bucket's own may not name; one
-    /// with its own takes them alone; one setting its own empty, or half a key, is refused, never
-    /// given the chain, which would find the host's it set them to forgo.
+    /// Explicit AWS credential overrides replace the ambient process chain: an override supplying
+    /// empty or half-configured credentials is refused rather than falling back to the ambient
+    /// chain.
     #[test]
-    fn buckets_take_the_hosts_chain_or_credentials_of_their_own() {
+    fn overrides_take_the_hosts_chain_or_credentials_of_their_own() {
+        let ambient = || {
+            [
+                ("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "/v2/credentials"),
+                ("AWS_ACCESS_KEY_ID", "host-id"),
+            ]
+            .into_iter()
+            .map(|(k, v)| (std::ffi::OsString::from(k), std::ffi::OsString::from(v)))
+        };
+        let with = |overrides: &[(&str, &str)]| {
+            let owned: Vec<_> =
+                overrides.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+            Credentials::of(&Vars::from_overrides_and_iter(owned, ambient()).unwrap())
+        };
         let host = Vars::as_process(
             [
                 ("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "/v2/credentials"),
                 ("AWS_ACCESS_KEY_ID", "host-id"),
-                ("CLADEFSD_BUCKET_2_AWS_ACCESS_KEY_ID", "two-id"),
-                ("CLADEFSD_BUCKET_2_AWS_SECRET_ACCESS_KEY", "two-secret"),
-                ("CLADEFSD_BUCKET_3_AWS_ACCESS_KEY_ID", ""),
-                ("CLADEFSD_BUCKET_4_AWS_CONTAINER_CREDENTIALS_FULL_URI", "http://169.254.170.2/x"),
-                ("CLADEFSD_BUCKET_5_AWS_ACCESS_KEY_ID", "five-id"),
-                ("CLADEFSD_BUCKET_6_AWS_PROFILE", "six"),
-                ("CLADEFSD_BUCKET_6_AWS_CONFIG_FILE", "/six/config"),
             ]
             .map(|(name, value)| (name.to_owned(), value.to_owned())),
         );
-        let of = |number| Credentials::of(&host.numbered(number));
         assert!(matches!(Credentials::of(&host), Ok(Credentials::Chain)));
-        assert!(matches!(of(1), Ok(Credentials::Chain)));
-        assert!(matches!(of(2), Ok(Credentials::Key { id, session: None, .. }) if id == "two-id"));
-        let refused = |number| of(number).err().unwrap();
-        assert!(refused(3).starts_with("a bucket's own AWS credentials are set, and empty"));
-        assert!(refused(4).starts_with("AWS_CONTAINER_CREDENTIALS_FULL_URI: a container's"));
-        assert_eq!(refused(5), "AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY go together");
+        assert!(matches!(with(&[]), Ok(Credentials::Chain)));
         assert!(matches!(
-            of(6),
+            with(&[("AWS_ACCESS_KEY_ID", "two-id"), ("AWS_SECRET_ACCESS_KEY", "two-secret")]),
+            Ok(Credentials::Key { id, session: None, .. }) if id == "two-id"
+        ));
+        assert!(
+            with(&[("AWS_ACCESS_KEY_ID", "")])
+                .err()
+                .unwrap()
+                .starts_with("a bucket's own AWS credentials are set, and empty")
+        );
+        assert!(
+            with(&[("AWS_CONTAINER_CREDENTIALS_FULL_URI", "http://169.254.170.2/x")])
+                .err()
+                .unwrap()
+                .starts_with("AWS_CONTAINER_CREDENTIALS_FULL_URI: a container's")
+        );
+        assert_eq!(
+            with(&[("AWS_ACCESS_KEY_ID", "five-id")]).err().unwrap(),
+            "AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY go together"
+        );
+        assert!(matches!(
+            with(&[("AWS_PROFILE", "six"), ("AWS_CONFIG_FILE", "/six/config")]),
             Ok(Credentials::Profile { name, config: Some(config), credentials: None })
                 if name == "six" && config == "/six/config"
         ));

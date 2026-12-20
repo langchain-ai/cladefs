@@ -601,7 +601,6 @@ impl Command {
             },
             Self::Mount { .. } => unreachable!("handled above"),
             Self::FormatBucket { .. }
-            | Self::AddBucket { .. }
             | Self::Buckets { .. }
             | Self::DeclareWalLost { .. }
             | Self::Formats { .. }
@@ -615,7 +614,6 @@ impl Command {
         matches!(
             self,
             Self::FormatBucket { .. }
-                | Self::AddBucket { .. }
                 | Self::Buckets { .. }
                 | Self::DeclareWalLost { .. }
                 | Self::Formats { .. }
@@ -640,19 +638,6 @@ impl Command {
                 )
                 .map_err(printable);
                 println!("{}", identity.with_context(|| format!("formatting {url}"))?.number);
-            }
-            Self::AddBucket { root, url, details } => {
-                let identity = cladefs::bucket::add_bucket_on(
-                    cladefs::Host::process(),
-                    &root,
-                    &url,
-                    details,
-                    true,
-                )
-                .map_err(printable);
-                let added =
-                    identity.with_context(|| format!("adding {url} to {root}'s buckets"))?;
-                println!("{}", added.number);
             }
             Self::Buckets { url } => {
                 let registry = cladefs::bucket::bucket_registry(&url).map_err(printable);
@@ -799,7 +784,6 @@ impl Command {
             Self::Import { .. } | Self::ImportMemory { .. } => "its imports are",
             Self::Stat { .. } => "its cells' stats are",
             Self::FormatBucket { .. }
-            | Self::AddBucket { .. }
             | Self::Buckets { .. }
             | Self::DeclareWalLost { .. }
             | Self::Formats { .. }

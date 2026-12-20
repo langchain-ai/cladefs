@@ -234,17 +234,6 @@ pub async fn collect(bucket: &impl Bucket, holder: u64) -> Result<Report, Error>
     Collector::new().collect(bucket, holder).await
 }
 
-/// cladefs: [`collect`], of a bucket whose own bucket is `own` (TASK-633.8): its copies of other
-/// buckets' cells passed over as such ([`Collector::collect_with_own`]).
-#[cfg(any(test, feature = "testing"))]
-pub async fn collect_with_own(
-    bucket: &impl Bucket,
-    own: &impl Bucket,
-    holder: u64,
-) -> Result<Report, Error> {
-    Collector::new().collect_with_own(bucket, Some(own), holder).await
-}
-
 // The process's count, every simulated host's together, as a process's metrics are.
 static FORKING_PASSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -347,7 +336,7 @@ impl Collector {
     /// of the others; the first error is returned once all ran, what they did then unsaid. A cell
     /// another pass holds it leaves ([`Error::Left`]), as no failure.
     pub async fn collect<B: Bucket>(&mut self, bucket: &B, holder: u64) -> Result<Report, Error> {
-        self.collect_with_own_counted(bucket, None::<&B>, holder).await.map(|(report, _)| report)
+        self.collect_with_left(bucket, holder).await.map(|(report, _)| report)
     }
 
     /// Like [`Collector::collect`], also returning how many cells returned [`Error::Left`]
@@ -358,34 +347,6 @@ impl Collector {
         bucket: &B,
         holder: u64,
     ) -> Result<(Report, usize), Error> {
-        self.collect_with_own_counted(bucket, None::<&B>, holder).await
-    }
-
-    /// cladefs: as [`Collector::collect`], `bucket` routed, `own` its own bucket, unrouted, if
-    /// given (TASK-633.8): a cell listed here of another bucket, by its ID, is a copy of that
-    /// cell's mirrored versions, passed over as such ([`Collector::collect_copy`]).
-    pub async fn collect_with_own<B: Bucket, O: Bucket>(
-        &mut self,
-        bucket: &B,
-        own: Option<&O>,
-        holder: u64,
-    ) -> Result<Report, Error> {
-        self.collect_with_own_counted(bucket, own, holder).await.map(|(report, _)| report)
-    }
-
-    async fn collect_with_own_counted<B: Bucket, O: Bucket>(
-        &mut self,
-        bucket: &B,
-        own: Option<&O>,
-        holder: u64,
-    ) -> Result<(Report, usize), Error> {
-        #[cfg(feature = "full")]
-        let number = match own {
-            Some(own) => crate::identity::get(own).await?.map(|identity| identity.number),
-            None => None,
-        };
-        #[cfg(not(feature = "full"))]
-        let _ = own;
         if let Some(log) = crate::events::get_authoritative(bucket).await? {
             let mut merged = (*self.shredded).clone();
             merged.extend(log.shredded_set());
@@ -404,16 +365,6 @@ impl Collector {
                     break;
                 }
             };
-            #[cfg(feature = "full")]
-            if let (Some(own), Some(number)) = (own, number)
-                && layout::routed_to(&cell.prefix()).is_some_and(|of| of != number)
-            {
-                match self.collect_copy(bucket, own, number, cell).await {
-                    Ok(done) => report += done,
-                    Err(error) => drop(failed.get_or_insert(error)),
-                }
-                continue;
-            }
             match self.collect_cell(bucket, cell, holder).await {
                 Ok(done) => report += done,
                 Err(Error::Left(_)) => left += 1,
@@ -421,343 +372,6 @@ impl Collector {
             }
         }
         failed.map_or(Ok((report, left)), Err)
-    }
-
-    /// cladefs: a pass over the copy of `cell`, a cell of another bucket, in this one, `own`, its
-    /// own bucket, numbered `number` (doc-23, Mirrors; TASK-633.8): what mirrors of `cell`'s
-    /// versions copied here, their pins and markers, and the references of children of this
-    /// bucket that refer here. `bucket`, routed, reads `cell`'s head in its own bucket and the
-    /// children's heads here.
-    ///
-    /// It reads `cell`'s head first, then lists the copy (`copyRelists`), so that a mirror or fork
-    /// it races either shows in the listing or reads the head this read. A reference whose child
-    /// has no head, one naming another origin, or one deleted and holding no references of its own
-    /// (`copyChecksDead`, board 10446) is retired here; one of a deleted child that still holds
-    /// its own children's references stands until those are gone (rule `references_held`). The
-    /// copy is kept whole while `cell` lives (`copiesKeptWhileAlive`), a mirror is under way (a
-    /// pin), or a child refers here: a live cell cuts versions after this read, whose mirrors take
-    /// the objects they share with the copy as copied, and once the cell is deleted it cuts none.
-    /// Else its mirrors' holds in `cell`'s bucket go first, then its markers (`markerGoesFirst`),
-    /// so that no read is sent here for a version whose objects go, then its objects, then the
-    /// marks of references retired here: the cell's prefix here left empty. No digest is recorded:
-    /// what it keeps turns on `cell`'s head, in another bucket. A head not to be read deletes
-    /// nothing.
-    ///
-    /// A pin unrefreshed for [`crate::mirror::PIN_STALE`], its mirror's host dead, keeps nothing:
-    /// its mirror is begun again here, taking it over, and the copy kept this pass whatever that
-    /// mirror came to.
-    #[cfg(feature = "full")]
-    #[deny(clippy::wildcard_enum_match_arm)]
-    pub async fn collect_copy(
-        &self,
-        bucket: &impl Bucket,
-        own: &impl Bucket,
-        number: u16,
-        cell: CellId,
-    ) -> Result<Report, Error> {
-        let mut report = Report::default();
-        let alive = crate::head::get(bucket, cell).await?.is_some_and(|head| !head.deleted());
-        let listed = bucket::list(own, &cell.prefix()).await?;
-        let refs_prefix = layout::references(cell);
-        let (mut pinned, mut referring, mut ephemeral) = (false, Vec::new(), Vec::new());
-        let mut stale_reader_pins: BTreeMap<String, Meta> = BTreeMap::new();
-        // Stale pins grouped by version `at`, each carrying its key (v33 per-run or legacy
-        // v31/v32) so the pass resumes the mirror once per version and then reaps the stale pins.
-        let mut stale: BTreeMap<u64, Vec<&str>> = BTreeMap::new();
-        // The versions of the copy, by what is listed of them: whose mirrors' holds go with it.
-        let mut ats = BTreeSet::new();
-        let mut marks: BTreeSet<&str> = BTreeSet::new();
-        let mut mark_metas: Vec<&Meta> = Vec::new();
-        let mut markers: Vec<&Meta> = Vec::new();
-        let mut copied: Vec<&Meta> = Vec::new();
-        let mut standing = false;
-        let mut unknown_ref = false;
-        for meta in &listed {
-            match layout::kind(&meta.key).role() {
-                // cladefs: keys of formats before this one, refused as a pass over the cell does.
-                Role::Former { cell, format } => return Err(Error::Format { cell, format }),
-                Role::Mirror { at, .. } => {
-                    ats.insert(at);
-                    markers.push(meta);
-                }
-                Role::Retired { at, .. } => {
-                    ats.insert(at);
-                    marks.insert(meta.key.as_str());
-                    mark_metas.push(meta);
-                }
-                Role::Keeper(keeper) => {
-                    let (_, at) = keeper.origin();
-                    ats.insert(at);
-                    match keeper {
-                        Keeper::MirrorPin { .. } if crate::mirror::stale(own, meta) => {
-                            stale.entry(at).or_default().push(meta.key.as_str());
-                        }
-                        Keeper::MirrorPin { .. } => pinned = true,
-                        Keeper::Fork { child, .. } => {
-                            referring.push((at, child, meta.key.as_str()));
-                        }
-                        Keeper::Ephemeral { incarnation, child, .. } => {
-                            ephemeral.push((at, incarnation, child, meta));
-                        }
-                        Keeper::ReaderPin { .. } => {
-                            if !crate::reader_pin::stale(own, meta) {
-                                standing = true;
-                            } else {
-                                stale_reader_pins.insert(meta.key.clone(), meta.clone());
-                            }
-                        }
-                        Keeper::MirrorHold { .. } => standing = true,
-                    }
-                }
-                Role::CellData(data) => match data {
-                    CellData::Checkpoint { segment, .. } => {
-                        ats.insert(segment);
-                        copied.push(meta);
-                    }
-                    CellData::Segment { .. } | CellData::Extent { .. } => copied.push(meta),
-                    CellData::State { .. } => {}
-                },
-                // cladefs: a fork's read evidence written here, routed nowhere else (TASK-702.2),
-                // and the cell's head, which mirrors before board 16402's copied with a version
-                // recovered from no checkpoint, and nothing reads here.
-                Role::Evidence { .. } | Role::Head { .. } => copied.push(meta),
-                Role::CollectorLease { .. } | Role::External => {}
-                Role::Unknown => {
-                    // Fail-safe: an unknown key under `<cell>/refs/<at>/` may be a newer keeper
-                    // kind; retain both the copy and its retired marks.
-                    if let Some(at) = layout::referenced_at_key(&refs_prefix, &meta.key) {
-                        ats.insert(at);
-                        standing = true;
-                        unknown_ref = true;
-                    }
-                }
-            }
-        }
-        let mut dead_ephemeral: Vec<(&str, String)> = Vec::new();
-        let mut dead_ephemeral_metas: Vec<&Meta> = Vec::new();
-        if !ephemeral.is_empty() {
-            let mut check_incarnations = BTreeSet::new();
-            for &(_, incarnation, child, _) in &ephemeral {
-                if child.tenant == layout::DEFAULT_TENANT || !self.shredded.contains(&child.tenant)
-                {
-                    check_incarnations.insert(incarnation);
-                }
-            }
-            let decommissioned = if !check_incarnations.is_empty() {
-                decommissioned_incarnations(own, cell, &check_incarnations).await?
-            } else {
-                BTreeSet::new()
-            };
-            for &(at, incarnation, child, meta) in &ephemeral {
-                let shredded =
-                    child.tenant != layout::DEFAULT_TENANT && self.shredded.contains(&child.tenant);
-                if shredded || decommissioned.contains(&incarnation) {
-                    let idx_key = layout::ephemeral_index(incarnation, cell, at, child);
-                    dead_ephemeral.push((meta.key.as_str(), idx_key));
-                    dead_ephemeral_metas.push(meta);
-                } else {
-                    standing = true;
-                }
-            }
-        }
-        let reapable_pins = if stale_reader_pins.is_empty() {
-            BTreeSet::new()
-        } else {
-            confirm_stale_reader_pins(own, cell, &stale_reader_pins).await?
-        };
-        let reapable_pin_metas: Vec<&Meta> =
-            listed.iter().filter(|meta| reapable_pins.contains(&meta.key)).collect();
-        let reapable_pin_bytes: u64 = reapable_pin_metas.iter().map(|meta| meta.size).sum();
-        let mut gone = Vec::new();
-        for (at, child, key) in referring {
-            let marked = layout::retired_of(key).is_some_and(|mark| marks.contains(mark.as_str()));
-            let lives = !marked
-                && match crate::head::get(bucket, child).await? {
-                    Some(head) if head.origin().is_some_and(|o| (o.parent, o.at) == (cell, at)) => {
-                        !head.deleted()
-                            || (rules().references_held && has_references(bucket, child).await?)
-                    }
-                    _ => false,
-                };
-            match lives {
-                true => standing = true,
-                false => gone.push(key),
-            }
-        }
-        // Board 18894 / passPrefixes: `listed` above is a flat key-by-key listing of `cell`'s
-        // copy prefix in `own`, which can miss a handoff under `<cell>/refs/<at>/` across pages
-        // (`mirror-pins/<run>` -> `<child>` in `mirror::refer_here`, or an ephemeral migration or
-        // promotion). Before concluding the copy is unreferenced (`whole`), check `<cell>/refs/`
-        // by delimiter; any remaining prefix (including `gone` not yet retired this pass) or
-        // unrecognized entry keeps the copy until a later pass sees `<cell>/refs/` empty.
-        if !(alive || pinned || !stale.is_empty() || standing) {
-            let refs = crate::refs::list(own, cell).await?;
-            if !refs.is_empty() {
-                ats.extend(refs.ats);
-                standing = true;
-                if refs.unrecognized.is_some() {
-                    unknown_ref = true;
-                }
-            }
-        }
-        // Nothing of it needed, it goes whole: all holds in A for this bucket of every version of
-        // the copy (found via prefix LIST, covering both v33 per-run holds and legacy v31/v32
-        // single-key holds, board 11699) go first, then its markers here, then what they named,
-        // then the marks.
-        let whole = !(alive || pinned || !stale.is_empty() || standing);
-        // Prune retired marks even on a live copy whenever no mirror pin (fresh or stale) and no
-        // unknown reference is present (board 17164, `pruneCopyMarks` in `Buckets.tla`): a late
-        // reference landing afterwards is checked against its child's head under `copyChecksDead`.
-        let prune_marks = !pinned && stale.is_empty() && !unknown_ref;
-        let mut holds = Vec::new();
-        if whole {
-            for &at in &ats {
-                if let Some(meta) =
-                    bucket::head(bucket, &layout::legacy_hold(cell, at, number)).await?
-                {
-                    holds.push(meta.key);
-                }
-                for meta in bucket::list(bucket, &layout::holds(cell, at, number)).await? {
-                    if matches!(
-                        layout::kind(&meta.key),
-                        Kind::Hold { parent, at: held_at, bucket: of }
-                            if parent == cell && held_at == at && of == number
-                    ) {
-                        holds.push(meta.key);
-                    }
-                }
-            }
-        }
-        let holds: Vec<&str> = holds.iter().map(String::as_str).collect();
-        let written: Vec<String> = gone.iter().filter_map(|key| layout::retired_of(key)).collect();
-        let marks: BTreeSet<&str> =
-            marks.into_iter().chain(written.iter().map(String::as_str)).collect();
-        // cladefs: all it deletes taken from its sweep's budget at once, or nothing deleted (board
-        // 8529): the references gone, any pruned marks, and, if it goes whole, the rest. Not what
-        // a mirror it resumes moves here, which copies each reference here before it retires it
-        // there.
-        let (objects, bytes) = match whole {
-            true => (
-                gone.len()
-                    + dead_ephemeral.len()
-                    + reapable_pins.len()
-                    + holds.len()
-                    + markers.len()
-                    + copied.len()
-                    + marks.len(),
-                reapable_pin_bytes
-                    + markers.iter().chain(&copied).map(|meta| meta.size).sum::<u64>(),
-            ),
-            false => (
-                gone.len()
-                    + dead_ephemeral.len()
-                    + reapable_pins.len()
-                    + if prune_marks { marks.len() } else { 0 },
-                reapable_pin_bytes
-                    + if prune_marks {
-                        mark_metas.iter().map(|meta| meta.size).sum::<u64>()
-                    } else {
-                        0
-                    },
-            ),
-        };
-        if !self.may_delete(objects, bytes) {
-            return Ok(report);
-        }
-        if !gone.is_empty() {
-            lifecycle::retire(own, &gone).await?;
-            report.retired += gone.len();
-        }
-        if !dead_ephemeral.is_empty() {
-            let ref_keys: Vec<&str> = dead_ephemeral.iter().map(|(ref_key, _)| *ref_key).collect();
-            let idx_keys: Vec<&str> =
-                dead_ephemeral.iter().map(|(_, idx_key)| idx_key.as_str()).collect();
-            bucket::delete_all(own, &ref_keys).await?;
-            bucket::delete_all(own, &idx_keys).await?;
-            report.retired += dead_ephemeral.len();
-        }
-        if !reapable_pins.is_empty() {
-            let pin_keys: Vec<&str> = reapable_pins.iter().map(String::as_str).collect();
-            bucket::delete_all(own, &pin_keys).await?;
-            report.deleted += reapable_pins.len();
-            report.deleted_bytes += reapable_pin_bytes;
-        }
-        for (&at, stale_pins) in &stale {
-            let resumed = crate::mirror::mirror(bucket, own, number, cell, at).await?;
-            log::info!("collector: {cell}'s mirror at {at:x}, its pin stale, again: {resumed:?}");
-            // Reap stale per-run (and legacy) pins once resumed (board 11699): when the version
-            // is marked, leave matching holds in A for GcUnhold; when unmarked, delete each stale
-            // pin's matching hold in A first, then the stale pin in B so a crash between leaves
-            // the pin for the next pass.
-            let reap_holds = match resumed {
-                crate::mirror::Mirrored::UnderWay => continue,
-                crate::mirror::Mirrored::Done { retired, .. } => {
-                    report.retired += retired;
-                    false
-                }
-                crate::mirror::Mirrored::Unnamed => true,
-                crate::mirror::Mirrored::GaveUp(_) => {
-                    match bucket::get(own, &layout::mirror(cell, at)).await? {
-                        Some(object) => !layout::Mirror::decode(&object.bytes)?.is_marked(),
-                        None => true,
-                    }
-                }
-            };
-            if reap_holds {
-                let stale_holds: Vec<String> =
-                    stale_pins.iter().filter_map(|key| layout::hold_of_pin(key, number)).collect();
-                let stale_holds: Vec<&str> = stale_holds.iter().map(String::as_str).collect();
-                bucket::delete_all(bucket, &stale_holds).await?;
-            }
-            bucket::delete_all(own, stale_pins).await?;
-        }
-        if !whole {
-            let mut deleted_metas = dead_ephemeral_metas;
-            deleted_metas.extend(reapable_pin_metas);
-            if prune_marks && !marks.is_empty() {
-                bucket::delete_all(own, &marks.into_iter().collect::<Vec<_>>()).await?;
-                // As for whole copies, charge and observe the marks but omit them from Report.
-                deleted_metas.extend(mark_metas);
-            }
-            self.observe_copy(own, cell, &listed, false, &deleted_metas);
-            return Ok(report);
-        }
-        bucket::delete_all(bucket, &holds).await?;
-        for metas in [&markers, &copied] {
-            let keys: Vec<&str> = metas.iter().map(|meta| meta.key.as_str()).collect();
-            bucket::delete_all(own, &keys).await?;
-        }
-        bucket::delete_all(own, &marks.into_iter().collect::<Vec<_>>()).await?;
-        // What it deleted of the copy, not the marks, its own, which a pass over a child here may
-        // have written as this one ran.
-        let mut deleted_metas = Vec::new();
-        for metas in [markers, copied] {
-            report.deleted += metas.len();
-            report.deleted_bytes += metas.iter().map(|meta| meta.size).sum::<u64>();
-            if self.observer.is_some() {
-                deleted_metas.extend(metas);
-            }
-        }
-        self.observe_copy(own, cell, &listed, true, &deleted_metas);
-        Ok(report)
-    }
-
-    /// cladefs: returns `true` when `bucket` is a single-bucket handle (not routing across
-    /// buckets) whose `identity` shows `cell` belongs to a different bucket (a mirrored copy,
-    /// board 15134). Such copies belong to [`Collector::collect_copy`] and must never be collected
-    /// by a single-bucket `collect_cell` or `dry_run_cell` pass.
-    async fn is_foreign_in_single_bucket(
-        bucket: &impl Bucket,
-        cell: CellId,
-    ) -> Result<bool, Error> {
-        if bucket.mirrors().is_some() {
-            return Ok(false);
-        }
-        let Some(of) = layout::routed_to(&cell.prefix()) else {
-            return Ok(false);
-        };
-        let own = crate::identity::get(bucket).await?.map(|id| id.number);
-        Ok(own.is_some_and(|number| number != of))
     }
 
     /// cladefs: one pass over `cell`, as `holder`, which must differ from every other pass's over
@@ -773,9 +387,6 @@ impl Collector {
         cell: CellId,
         holder: u64,
     ) -> Result<Report, Error> {
-        if Self::is_foreign_in_single_bucket(bucket, cell).await? {
-            return Ok(Report { skipped: 1, ..Report::default() });
-        }
         if cell.tenant != layout::DEFAULT_TENANT && self.shredded.contains(&cell.tenant) {
             lifecycle::delete_existing(bucket, cell, holder, u64::MAX).await?;
         }
@@ -961,7 +572,7 @@ impl Collector {
                         None => {
                             let skipped = Report { skipped: 1, ..Report::default() };
                             let lease_format =
-                                layout::format_for_storage(bucket.storage_for(cell).await?)?;
+                                layout::format_for_storage(bucket.ratchet().storage())?;
                             return Ok((
                                 self.trim_evidence(
                                     bucket,
@@ -1013,9 +624,6 @@ impl Collector {
         }) else {
             return Ok((Report::default(), None));
         };
-        if pass.is_mirrored_copy() {
-            return Ok((Report { skipped: 1, ..Report::default() }, None));
-        }
         // A newer build's direct key under `<C>refs/`, or a lost origin only children holding
         // nothing refer to, stops deletes for this pass without falsely reporting data loss
         // (`Error::Lost`) or caching a `Passed` digest.
@@ -1083,14 +691,6 @@ impl Collector {
         lifecycle::retire(bucket, &marked.iter().map(String::as_str).collect::<Vec<_>>()).await?;
         bucket::delete_all(bucket, &unmarked.iter().map(String::as_str).collect::<Vec<_>>())
             .await?;
-        // cladefs: and here, under cells of other buckets, where a mirror moved them, or forks
-        // wrote them, those cells' versions mirrored here (TASK-633.8): the copy's pass keeps a
-        // reference of a child deleted standing, until this one, its cell dead, retires it, counted
-        // apart from its original there.
-        if let Some(here) = bucket.mirrors() {
-            let all: Vec<&str> = marked.iter().chain(&unmarked).map(String::as_str).collect();
-            report.retired += here.retire(&all).await?;
-        }
         let stale: Vec<&str> = pass.recording.stale.iter().map(String::as_str).collect();
         bucket::delete_all(bucket, &stale).await?;
         if !retired_ephemeral.is_empty() {
@@ -1106,7 +706,7 @@ impl Collector {
         // then its lease (TASK-455), the collector's own, which the report counts not, as it counts
         // not its taking. It records nothing: nothing is left to record it in.
         if let Some(removal) = removal {
-            let lease_format = layout::format_for_storage(bucket.storage_for(cell).await?)?;
+            let lease_format = layout::format_for_storage(bucket.ratchet().storage())?;
             report.removed += removal.remove(bucket).await?;
             report.deleted += usize::from(removal.head.is_some());
             report.deleted_bytes += removal.head.map_or(0, |meta| meta.size);
@@ -1121,7 +721,7 @@ impl Collector {
             );
             return Ok((report, None));
         }
-        let lease_format = layout::format_for_storage(bucket.storage_for(cell).await?)?;
+        let lease_format = layout::format_for_storage(bucket.ratchet().storage())?;
         self.observe_pass(
             bucket,
             cell,
@@ -1174,15 +774,6 @@ impl Collector {
                     && parent == cell
                     && at == lost_at
                 {
-                    // On a single-bucket handle (no cross-bucket router, e.g. the R2 worker),
-                    // `head::get(bucket, child)` cannot see a child homed in another bucket
-                    // (review 1470 finding 6306): fail closed and keep the reference.
-                    if bucket.mirrors().is_none()
-                        && (layout::routed_to(&child.prefix()) != layout::routed_to(&cell.prefix())
-                            || Self::is_foreign_in_single_bucket(bucket, child).await?)
-                    {
-                        continue;
-                    }
                     let head = crate::head::get(bucket, child).await?;
                     let names_origin = head.as_ref().is_some_and(|head| {
                         head.origin().is_some_and(|o| (o.parent, o.at) == (cell, lost_at))
@@ -1373,7 +964,7 @@ impl Collector {
                 Err(error) => return Err(error),
             };
         // cladefs: nor of a cell whose take is mid-way or that a pass leaves whole ([`Deferred`]).
-        if pass.is_mirrored_copy() || pass.taking() || pass.deferred().is_some() {
+        if pass.taking() || pass.deferred().is_some() {
             return Ok(DryRun::default());
         }
         // cladefs: a shredded tenant's cell the survey read as deleted, as a pass deletes it
@@ -1409,9 +1000,6 @@ impl Collector {
         cell: CellId,
         lost_referred_out: Option<&mut Option<(u64, u64)>>,
     ) -> Result<Option<DrySurvey>, Error> {
-        if Self::is_foreign_in_single_bucket(bucket, cell).await? {
-            return Ok(None);
-        }
         // Match `Collector::take`'s passability precondition (review 484 #3056, review 485 #3066):
         // a cell with neither a collector lease nor any cold object/subprefix (including
         // reference-only/hold-only prefixes that `passed::list` separates out) is skipped by
@@ -1810,7 +1398,6 @@ impl Collector {
         let (kept, deleted) = split_samples(listed.objects.values(), trimmed, false);
         observer.observe(&CellSample {
             cell,
-            foreign_copy: false,
             skipped: true,
             removed: false,
             now: bucket.now(),
@@ -1873,7 +1460,6 @@ impl Collector {
         let head = pass.record.as_ref();
         observer.observe(&CellSample {
             cell,
-            foreign_copy: false,
             skipped: false,
             removed: removal.is_some(),
             now: bucket.now(),
@@ -1884,35 +1470,6 @@ impl Collector {
             is_fork: head.map(|h| h.origin().is_some()),
             replicated: head.map(|_| false),
             references: pass.recording.references as u64,
-            kept: &kept,
-            deleted: &deleted,
-        });
-    }
-
-    #[cfg(feature = "full")]
-    fn observe_copy(
-        &self,
-        bucket: &impl Bucket,
-        cell: CellId,
-        listed: &[Meta],
-        removed: bool,
-        deleted_metas: &[&Meta],
-    ) {
-        let Some(observer) = &self.observer else { return };
-        let (kept, deleted) = split_samples(listed.iter(), deleted_metas, removed);
-        observer.observe(&CellSample {
-            cell,
-            foreign_copy: true,
-            skipped: false,
-            removed,
-            now: bucket.now(),
-            head_format: None,
-            lease_format: None,
-            live: None,
-            versions: None,
-            is_fork: None,
-            replicated: None,
-            references: 0,
             kept: &kept,
             deleted: &deleted,
         });
@@ -2070,17 +1627,6 @@ async fn trusted_record(
 /// except what references' origins read.
 fn terminal(head: &Head) -> bool {
     head.deleted() || head.shredded
-}
-
-/// cladefs: whether `child`'s cell holds any reference of its own under [`layout::references`]
-/// (children, ephemeral cells, reader pins, mirror pins, holds, or any unknown entry): delimited
-/// pages via [`crate::refs::has_any`], read after `child`'s head was read deleted
-/// (`forksReferFirst`, `mirrorHolds`, `copyChecksDead`, board 10446, board 18894). Never
-/// flat-lists `<child>/refs/<at>/` so a migrating or promoting grandchild across pages cannot
-/// vanish between pages and let a mirror copy retire `child`'s parent reference prematurely.
-#[cfg(feature = "full")]
-async fn has_references(bucket: &impl Bucket, child: CellId) -> Result<bool, Error> {
-    Ok(crate::refs::has_any(bucket, child).await?)
 }
 
 /// cladefs: the origins the references under `cell` name, by a delimiter listing: its origins,
@@ -2570,14 +2116,6 @@ async fn awaiting_children(
         if bucket::head(bucket, &mark).await?.is_some() {
             return Ok(None);
         }
-        // A child homed in another bucket, which a handle of one bucket alone cannot read
-        // (review 1470 finding 6306): not proven to hold nothing.
-        if bucket.mirrors().is_none()
-            && (layout::routed_to(&child.prefix()) != layout::routed_to(&parent.prefix())
-                || Collector::is_foreign_in_single_bucket(bucket, child).await?)
-        {
-            return Ok(None);
-        }
         let Some(head) = crate::head::get(bucket, child).await? else { return Ok(None) };
         let holds_nothing = match head.made {
             Made::Forking { origin, .. } => (origin.parent, origin.at) == (parent, at),
@@ -3063,37 +2601,12 @@ impl Pass {
         Ok(doomed)
     }
 
-    /// Returns `true` if this prefix has no local `Head` and holds mirror markers/pins (a
-    /// foreign-bucket mirrored copy that only [`Collector::collect_copy`] may decide, board
-    /// 15134).
-    #[deny(clippy::wildcard_enum_match_arm)]
-    fn is_mirrored_copy(&self) -> bool {
-        self.record.is_none()
-            && self.objects.keys().any(|key| match layout::kind(key).role() {
-                Role::Mirror { .. } | Role::Keeper(Keeper::MirrorPin { .. }) => true,
-                Role::Keeper(
-                    Keeper::Fork { .. }
-                    | Keeper::Ephemeral { .. }
-                    | Keeper::ReaderPin { .. }
-                    | Keeper::MirrorHold { .. },
-                )
-                | Role::CellData(_)
-                | Role::Head { .. }
-                | Role::Evidence { .. }
-                | Role::Retired { .. }
-                | Role::CollectorLease { .. }
-                | Role::Former { .. }
-                | Role::External
-                | Role::Unknown => false,
-            })
-    }
-
     /// What goes, as [`Pass::doomed`] says, in the order of its keys. cladefs: a cell with no live
     /// cell and no reference, all of it but its records and its object, and the collector's own,
     /// goes. A cell holding moves, of formats before 28, is refused ([`Error::Format`]).
     #[deny(clippy::wildcard_enum_match_arm)]
     fn fates(&self, now: u64, shredded: &BTreeSet<u64>) -> Result<Vec<&Meta>, Error> {
-        if self.is_mirrored_copy() || self.deferred.is_some() {
+        if self.deferred.is_some() {
             return Ok(Vec::new());
         }
         if keep_flat_history(self.record.as_ref(), &self.referenced) {
@@ -3297,204 +2810,5 @@ impl Removal<'_> {
             bucket::delete(bucket, &meta.key).await?;
         }
         Ok(usize::from(self.head.is_some()))
-    }
-}
-
-#[cfg(all(test, feature = "full"))]
-mod tests {
-    use super::*;
-    use crate::object_bucket::ObjectBucket;
-    use crate::routed::{Resolve, RoutedBucket};
-    use crate::sweep::{Mode, Outcome, Sweep};
-    use formats::gates::{CURRENT_REMOVED_FXFS, Gates, OLDEST_WRITABLE_STORAGE};
-    use object_store::memory::InMemory;
-    use std::sync::Arc;
-
-    struct ParentResolver(Arc<ObjectBucket>);
-
-    impl Resolve<ObjectBucket> for ParentResolver {
-        fn open<'a>(
-            &'a self,
-            _: &'a ObjectBucket,
-            number: u16,
-        ) -> futures::future::BoxFuture<'a, Result<Arc<ObjectBucket>, Error>> {
-            assert_eq!(number, 1, "unexpected bucket number {number}");
-            let parent = self.0.clone();
-            Box::pin(async move {
-                crate::gates::load_once_for_host(&*parent, parent.ratchet()).await?;
-                Ok(parent)
-            })
-        }
-
-        fn loads_gates(&self) -> bool {
-            true
-        }
-    }
-
-    #[test]
-    fn collector_refuses_retiring_reference_in_parent_below_write_floor_marked_and_unmarked() {
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        rt.block_on(async {
-            let floor = OLDEST_WRITABLE_STORAGE;
-            let below = floor - 1;
-            let parent = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));
-            let home = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));
-
-            let (_, registry) = crate::identity::add(
-                &*parent,
-                &crate::identity::Details::default(),
-                &*home,
-                crate::identity::Details::default(),
-            )
-            .await
-            .unwrap();
-            crate::identity::spread(&registry, &*home).await.unwrap();
-
-            // Create parent cell in bucket 1 with version 10 at segment 1.
-            let parent_cell = layout::test_cell((1u64 << 48) | 1);
-            let ext = extent_device::ExtentId::new(parent_cell.id, 1);
-            let (writer, origin) =
-                crate::testing::versioned(&parent, parent_cell, vec![(ext, vec![7u8; 4096])]).await;
-            writer.checkpoint().await.unwrap();
-            writer.state_now().await.unwrap();
-
-            // 1. Unmarked retirement path: a completed clone (`Made::Clone`, `retires_unmarked() ==
-            // true`) in bucket 2 referring to parent in bucket 1, then deleted.
-            let routed_setup =
-                RoutedBucket::new(home.clone(), Arc::new(ParentResolver(parent.clone())));
-            let child_unmarked = layout::test_cell((2u64 << 48) | 2);
-            crate::testing::fork_version(
-                &routed_setup,
-                child_unmarked,
-                crate::testing::VERSION,
-                origin,
-                20,
-            )
-            .await
-            .unwrap();
-            lifecycle::delete(&routed_setup, child_unmarked, 21, 2).await.unwrap();
-
-            // 2. Marked retirement path: an unfinished fork (`Made::Forking`, `retires_unmarked()
-            // == false`) in bucket 2 with its reference in parent bucket 1, then deleted.
-            let child_marked = layout::test_cell((2u64 << 48) | 3);
-            let marked_ref = layout::reference(parent_cell, origin.at, child_marked);
-            bucket::create(&*parent, &marked_ref, Vec::new()).await.unwrap();
-            let forking = layout::Head::of(
-                crate::record::Made::Forking { origin, version: crate::testing::VERSION },
-                30,
-            );
-            crate::head::birth(&*home, child_marked, forking).await.unwrap();
-            lifecycle::delete(&*home, child_marked, 31, 2).await.unwrap();
-
-            // 3. Another dead deleted cell in bucket 2 with no foreign parent reference, to verify
-            // a sweep reports the two blocked cells and still collects the rest.
-            let child_other = layout::test_cell((2u64 << 48) | 4);
-            lifecycle::create(&*home, child_other, 40).await.unwrap();
-            lifecycle::delete(&*home, child_other, 41, 2).await.unwrap();
-
-            // Now lower parent (bucket 1) to storage 7 and set home (bucket 2) to storage 8.
-            let parent_meta = crate::metadata::Metadata::new(
-                Gates { storage: below, removed_fxfs: CURRENT_REMOVED_FXFS },
-                BTreeSet::from([below]),
-            )
-            .encode();
-            parent
-                .put(
-                    layout::METADATA,
-                    bytes::Bytes::from(parent_meta),
-                    crate::bucket::PutMode::Overwrite,
-                )
-                .await
-                .unwrap();
-            let home_meta = crate::metadata::Metadata::new(
-                Gates { storage: floor, removed_fxfs: CURRENT_REMOVED_FXFS },
-                BTreeSet::from([floor]),
-            )
-            .encode();
-            home.put(
-                layout::METADATA,
-                bytes::Bytes::from(home_meta),
-                crate::bucket::PutMode::Overwrite,
-            )
-            .await
-            .unwrap();
-            crate::gates::load_for_writer(&*home, home.ratchet()).await.unwrap();
-
-            // Fresh router so parent bucket 1's gates are loaded at storage 7.
-            let routed =
-                Arc::new(RoutedBucket::new(home.clone(), Arc::new(ParentResolver(parent.clone()))));
-            let parent_before = parent.list("").await.unwrap();
-
-            let err_unmarked = Collector::new()
-                .collect_cell(&*routed, child_unmarked, 100)
-                .await
-                .expect_err("unmarked foreign retirement must refuse parent below write floor");
-            assert_eq!(
-                err_unmarked,
-                Error::Gates(formats::GateError::BelowWriteFloor { gated: below, floor }),
-                "unexpected error for unmarked retirement: {err_unmarked:?}"
-            );
-            assert_eq!(
-                parent.list("").await.unwrap(),
-                parent_before,
-                "unmarked retirement must leave parent bucket unchanged"
-            );
-
-            let err_marked = Collector::new()
-                .collect_cell(&*routed, child_marked, 101)
-                .await
-                .expect_err("marked foreign retirement must refuse parent below write floor");
-            assert_eq!(
-                err_marked,
-                Error::Gates(formats::GateError::BelowWriteFloor { gated: below, floor }),
-                "unexpected error for marked retirement: {err_marked:?}"
-            );
-            assert_eq!(
-                parent.list("").await.unwrap(),
-                parent_before,
-                "marked retirement must leave parent bucket unchanged"
-            );
-
-            // A full sweep over bucket 2 reports both blocked children and still collects
-            // `child_other`, leaving parent bucket 1 untouched.
-            let sweep =
-                Sweep { mode: Mode::Delete, at_once: 1, lease: 60_000, slowest: 4, spawned: false };
-            let mut failed_cells = Vec::new();
-            let mut collected_cells = Vec::new();
-            let swept = sweep
-                .run(&routed, |ran| match &ran.outcome {
-                    Outcome::Failed(err) => failed_cells.push((ran.cell, err.to_string())),
-                    Outcome::Collected(report) if report.removed > 0 => {
-                        collected_cells.push(ran.cell)
-                    }
-                    _ => {}
-                })
-                .await;
-            assert_eq!(
-                swept.failed, 2,
-                "expected both foreign-parent children to fail: {failed_cells:?}"
-            );
-            assert!(
-                failed_cells
-                    .iter()
-                    .any(|(c, err)| *c == child_unmarked && err.contains("write floor")),
-                "expected child_unmarked in failed_cells: {failed_cells:?}"
-            );
-            assert!(
-                failed_cells
-                    .iter()
-                    .any(|(c, err)| *c == child_marked && err.contains("write floor")),
-                "expected child_marked in failed_cells: {failed_cells:?}"
-            );
-            assert!(
-                collected_cells.contains(&child_other),
-                "sweep must still collect unrelated cell {child_other}: {collected_cells:?}"
-            );
-            assert_eq!(
-                parent.list("").await.unwrap(),
-                parent_before,
-                "sweep must leave parent bucket unchanged"
-            );
-        });
     }
 }

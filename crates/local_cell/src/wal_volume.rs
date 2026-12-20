@@ -22,7 +22,7 @@ use anyhow::{Context as _, Error, ensure};
 use bucket_cell::Bucket;
 use bucket_cell::keys::CachingKms;
 use bucket_cell::layout::{CellId, format_wal_uuid, new_wal_uuid_v7};
-use bucket_cell::routed::RoutedBucket;
+use bucket_cell::object_bucket::ObjectBucket;
 use bucket_cell::writer::Writer;
 use event_listener::Event;
 use host_fs::aio;
@@ -205,7 +205,7 @@ impl LegacyRing {
     /// a batch.
     pub async fn verify_and_retire(
         &self,
-        bucket: impl FnOnce() -> Result<(Arc<RoutedBucket>, Arc<CachingKms>), Error>,
+        bucket: impl FnOnce() -> Result<(Arc<ObjectBucket>, Arc<CachingKms>), Error>,
     ) -> Result<(), Error> {
         legacy::verify_and_retire(&self.dir, self.superblock, bucket).await
     }
@@ -236,7 +236,7 @@ impl WalVolume {
     pub async fn open_with_bucket(
         root: impl AsRef<Path>,
         legacy_wal_dir: Option<&Path>,
-        bucket: impl FnOnce() -> Result<(Arc<RoutedBucket>, Arc<CachingKms>), Error>,
+        bucket: impl FnOnce() -> Result<(Arc<ObjectBucket>, Arc<CachingKms>), Error>,
     ) -> Result<Arc<Self>, Error> {
         let root = root.as_ref().to_path_buf();
         host_fs::aio::create_dir_all_durably(&root)

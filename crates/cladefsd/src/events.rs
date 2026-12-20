@@ -78,7 +78,7 @@ pub(super) fn start_on(
 /// Polls `events` on the root authority bucket forever at `interval`.
 async fn run(
     daemon: Arc<Daemon>,
-    bucket: Arc<bucket_cell::object_bucket::RoutedBucket>,
+    bucket: Arc<bucket_cell::object_bucket::ObjectBucket>,
     interval: Duration,
 ) {
     let mut runner = EventsRunner::new();
@@ -93,7 +93,7 @@ struct EventsRunner {
     poller: Poller,
     gates_poller: bucket_cell::gates::Poller,
     state: Applied,
-    resolved: Option<(Arc<bucket_cell::object_bucket::ObjectBucket>, u32)>,
+    my_bucket: Option<u32>,
 }
 
 impl EventsRunner {
@@ -102,48 +102,44 @@ impl EventsRunner {
             poller: Poller::new(),
             gates_poller: bucket_cell::gates::Poller::new(),
             state: Applied::default(),
-            resolved: None,
+            my_bucket: None,
         }
     }
 
     async fn tick(
         &mut self,
         daemon: &Arc<Daemon>,
-        bucket: &bucket_cell::object_bucket::RoutedBucket,
+        bucket: &bucket_cell::object_bucket::ObjectBucket,
     ) {
-        // Poll root `events` FIRST with bounded timeouts so a root outage cannot block home/foreign
-        // `formats` polling, ephemeral pruning, or deferred scrub retries, and a failed authority
-        // refresh never falls through to a stale provisional `(home, 0)` log (review 291 #1681,
-        // review 293 #1708/#1709).
         // board 11661: an unformatted bucket reports `my_bucket == 0`. Never permanently cache
         // `0`; re-resolve until the bucket has a formatted non-zero identity number, and reset the
         // conditional poller on the `0 -> non-zero` transition so `PeersUpdated` entries already
         // present in `events` are not skipped via 304 Not Modified.
         let mut authority_ok = true;
-        if self.resolved.as_ref().is_none_or(|(_, number)| *number == 0) {
-            let was_zero = self.resolved.as_ref().is_some_and(|(_, number)| *number == 0);
-            match tokio::time::timeout(ROOT_POLL_TIMEOUT, events::resolve_authority(bucket)).await {
-                Ok(Ok((auth, number))) => {
+        if self.my_bucket.is_none_or(|number| number == 0) {
+            let was_zero = self.my_bucket == Some(0);
+            match tokio::time::timeout(ROOT_POLL_TIMEOUT, events::bucket_number(bucket)).await {
+                Ok(Ok(number)) => {
                     if was_zero && number != 0 {
                         self.poller = Poller::new();
                         self.state.peers_generation = None;
                     }
-                    self.resolved = Some((auth, number));
+                    self.my_bucket = Some(number);
                 }
                 Ok(Err(err)) => {
                     authority_ok = false;
-                    log::warn!("cladefsd: resolving events authority bucket: {err}");
+                    log::warn!("cladefsd: resolving events bucket number: {err}");
                 }
                 // Log the timeout and retry on the next poll.
                 Err(_) => {
                     authority_ok = false;
-                    log::warn!("cladefsd: resolving events authority bucket: timed out");
+                    log::warn!("cladefsd: resolving events bucket number: timed out");
                 }
             }
         }
-        if authority_ok && let Some((auth, my_bucket)) = &self.resolved {
-            match tokio::time::timeout(ROOT_POLL_TIMEOUT, self.poller.poll(&**auth)).await {
-                Ok(Ok(Some(update))) => self.state.apply(daemon, bucket, update, *my_bucket).await,
+        if authority_ok && let Some(my_bucket) = self.my_bucket {
+            match tokio::time::timeout(ROOT_POLL_TIMEOUT, self.poller.poll(bucket)).await {
+                Ok(Ok(Some(update))) => self.state.apply(daemon, bucket, update, my_bucket).await,
                 Ok(Ok(None)) if !self.state.reconcile_pending.is_empty() => {
                     self.state.reconcile(daemon, bucket).await;
                 }
@@ -158,14 +154,10 @@ impl EventsRunner {
             }
         }
         // cladefs: poll the home bucket's `formats` ratchet via single-shot `If-None-Match` with a
-        // bounded timeout so live ratchets take effect without daemon restarts and a home/foreign
-        // bucket outage cannot stall root `events` polling (doc-28, review 290 #1663/#1673,
-        // review 291 #1681).
-        match tokio::time::timeout(
-            Duration::from_secs(2),
-            self.gates_poller.poll_once(&*bucket.own()),
-        )
-        .await
+        // bounded timeout so live ratchets take effect without daemon restarts (doc-28, review 290
+        // #1663/#1673, review 291 #1681).
+        match tokio::time::timeout(Duration::from_secs(2), self.gates_poller.poll_once(bucket))
+            .await
         {
             Ok(Ok(Some(gates))) => {
                 let host_ratchet = daemon.host.bucket_host().ratchet();
@@ -246,7 +238,7 @@ impl Applied {
     async fn apply(
         &mut self,
         daemon: &Arc<Daemon>,
-        bucket: &bucket_cell::object_bucket::RoutedBucket,
+        bucket: &bucket_cell::object_bucket::ObjectBucket,
         update: Update,
         my_bucket: u32,
     ) {
@@ -337,7 +329,7 @@ impl Applied {
     async fn reconcile(
         &mut self,
         daemon: &Daemon,
-        bucket: &bucket_cell::object_bucket::RoutedBucket,
+        bucket: &bucket_cell::object_bucket::ObjectBucket,
     ) {
         let snapshot_gen = cladefs_core::halt::ephemeral_generation_on(&daemon.host);
         let live = Self::live_and_cached_cells(daemon);
@@ -426,7 +418,7 @@ impl Applied {
                     self.reconcile_pending.remove(&cell);
                 }
             }
-            Ok(Ok(_)) | Ok(Err(bucket_cell::Error::NoBucket(_))) => {
+            Ok(Ok(_)) => {
                 self.reconcile_pending.remove(&cell);
             }
             Ok(Err(err)) => {

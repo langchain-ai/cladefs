@@ -16,14 +16,14 @@
 //! such process refuses to start with ([`require_kms`], TASK-411.28): every cell is encrypted.
 
 use crate::Errno;
-use bucket_cell::bucket_kms::{BucketKms, ByBucket, Unreloaded};
+use bucket_cell::bucket_kms::{BucketKms, HostKmses, Unreloaded};
 use bucket_cell::cache::Cache;
 use bucket_cell::fetch::{self, Budget, Limits, Priority};
 #[cfg(not(madsim))]
 use bucket_cell::identity::{Details, Identity, Registry};
 use bucket_cell::keys;
 use bucket_cell::layout::Location;
-use bucket_cell::object_bucket::{ObjectBucket, RoutedBucket};
+use bucket_cell::object_bucket::ObjectBucket;
 use extent_device::ExtentId;
 use local_cell::upload::{Failure, Runtime, UPLOAD_BYTES};
 use std::sync::Arc;
@@ -138,7 +138,6 @@ fn on_buckets<T>(
 fn resolve_kms_pin(
     details: &mut Details,
     vars: &extent_keys::kms::Vars,
-    number: u16,
     what: &str,
     require_pin: bool,
 ) -> Result<(), crate::Error> {
@@ -163,20 +162,19 @@ fn resolve_kms_pin(
         }
         return Ok(());
     }
-    let scoped = vars.numbered(number);
-    if let Some(url) = scoped.get(extent_keys::kms::KMS_VAR) {
+    if let Some(url) = vars.get(extent_keys::kms::KMS_VAR) {
         let portable = extent_keys::kms::portable_url(url);
         extent_keys::kms::validate_pin_url(&portable).map_err(|why| {
             crate::Error::new(anyhow::anyhow!("{what}: {why}").context(Errno::EINVAL))
         })?;
         details.kms = Some(portable);
-    } else if let Some(keys) = extent_keys::kms::master::MasterKeys::from_vars(&scoped)
+    } else if let Some(keys) = extent_keys::kms::master::MasterKeys::from_vars(vars)
         .map_err(|why| crate::Error::new(anyhow::anyhow!("{what}: {why}").context(Errno::EINVAL)))?
     {
         details.master_key_id = Some(keys.newest().id().to_string());
     } else if require_pin {
         let refused = anyhow::anyhow!(
-            "{what}: no KMS pin configured for bucket {number}: pass --kms or --master-key-id, \
+            "{what}: no KMS pin configured: pass --kms or --master-key-id, \
              or configure [kms].url / CLADEFS_MASTER_KEY*"
         );
         return Err(crate::Error::new(refused.context(Errno::EINVAL)));
@@ -246,38 +244,11 @@ pub fn format_bucket_on(
         .map_err(|why| crate::Error::new(anyhow::anyhow!("{why}").context(Errno::EINVAL)))?;
     let bucket = crate::host_cell::bucket_on(host, url).map_err(crate::Error::new)?;
     let settled = pin_settled(&*bucket, url, "format-bucket", require_pin)?;
-    resolve_kms_pin(
-        &mut details,
-        &vars,
-        bucket_cell::identity::ROOT,
-        "format-bucket",
-        require_pin && !settled,
-    )?;
+    resolve_kms_pin(&mut details, &vars, "format-bucket", require_pin && !settled)?;
     let details = located(url, details)?;
     let identity = on_buckets(bucket_cell::identity::format(&*bucket, &details))?;
-    if identity.number == bucket_cell::identity::ROOT {
-        if require_pin && !settled {
-            root_pinned(&*bucket, url, "format-bucket")?;
-        }
-        // If this root already has members (for example after repairing a mismatched root ID in a
-        // multi-bucket registry; board 16303, review 693 #4325), spread the current registry to
-        // every member so stale copies do not keep resolving the old root ID with ESTALE. Runs
-        // unconditionally when members exist so retrying `format-bucket` finishes any interrupted
-        // spread even if the root itself was already repaired.
-        if let Some(registry) = on_buckets(bucket_cell::identity::registry(&*bucket))?
-            && registry.buckets.len() > 1
-        {
-            for entry in &registry.buckets {
-                if entry.number == bucket_cell::identity::ROOT {
-                    continue;
-                }
-                if let Some(member_url) = &entry.details.url {
-                    let member = crate::host_cell::bucket_of_on(host, member_url, entry.number)
-                        .map_err(crate::Error::new)?;
-                    on_buckets(bucket_cell::identity::spread_to(&registry, entry, &*member))?;
-                }
-            }
-        }
+    if identity.number == bucket_cell::identity::ROOT && require_pin && !settled {
+        root_pinned(&*bucket, url, "format-bucket")?;
     }
     Ok(identity)
 }
@@ -305,123 +276,6 @@ fn root_pinned(
     Ok(())
 }
 
-/// cladefs: adds the bucket at `url`, with `details`, to the buckets of the root bucket at
-/// `root_url` (`cladefsctl add-bucket`, TASK-633.9): the next number, by a conditional write of the
-/// root's registry, which then goes to every bucket's root. Its identity: refused if it is a
-/// bucket already (`EEXIST`), or the root is another bucket (`EINVAL`), or no number is left
-/// (`ENOSPC`), or it is a memory bucket, its process's alone (`EINVAL`). cladefs: each bucket
-/// opened with its own number's options, its credentials (`CLADEFSD_BUCKET_<N>_*`), the new one
-/// with the number it is to get (board 5550); `EAGAIN` if another addition took that number
-/// first, added under the next, which an addition again finishes.
-#[cfg(not(madsim))]
-pub fn add_bucket(root_url: &str, url: &str, details: Details) -> Result<Identity, crate::Error> {
-    add_bucket_on(crate::Host::process(), root_url, url, details, false)
-}
-
-/// cladefs: adds `url` to `root_url`'s bucket cluster using `host`'s configured KMS/bucket
-/// snapshot, resolving the root's and new member's KMS pins against their allocated bucket
-/// numbers (board 15645, review 424 #2637, #2638, #2639, review 427 #2654, #2655, #2662).
-#[cfg(not(madsim))]
-pub fn add_bucket_on(
-    host: &crate::Host,
-    root_url: &str,
-    url: &str,
-    details: Details,
-    require_pin: bool,
-) -> Result<Identity, crate::Error> {
-    if details.kms.is_some() && details.master_key_id.is_some() {
-        let refused =
-            anyhow::anyhow!("add-bucket: --kms and --master-key-id are mutually exclusive");
-        return Err(crate::Error::new(refused.context(Errno::EINVAL)));
-    }
-    if let Some(kms_url) = details.kms.as_deref() {
-        extent_keys::kms::validate_pin_url(kms_url).map_err(|why| {
-            crate::Error::new(anyhow::anyhow!("add-bucket: {why}").context(Errno::EINVAL))
-        })?;
-    }
-    if let Some(id) = details.master_key_id.as_deref()
-        && !extent_keys::kms::master::MasterKeyId::is_valid(id)
-    {
-        let refused = anyhow::anyhow!(
-            "add-bucket: invalid --master-key-id (len {}): must be 16 lowercase hexadecimal \
-             characters (a master key ID, never a 64-hex raw master key)",
-            id.len()
-        );
-        return Err(crate::Error::new(refused.context(Errno::EINVAL)));
-    }
-    let vars = host
-        .kms_vars()
-        .map_err(|why| crate::Error::new(anyhow::anyhow!("{why}").context(Errno::EINVAL)))?;
-    let details = located(url, details)?;
-    // A memory bucket is its process's alone: no other host, nor a later process, reaches it at
-    // its URL, as the registry records it (TASK-633.3).
-    if details.provider.as_deref() == Some("memory") {
-        let refused = anyhow::anyhow!("{url}: a memory bucket is one process's, none to add");
-        return Err(crate::Error::new(refused.context(Errno::EINVAL)));
-    }
-    use bucket_cell::identity::{self, ROOT};
-    let open = |url: &str, number| {
-        crate::host_cell::bucket_of_on(host, url, number).map_err(crate::Error::new)
-    };
-    let root = open(root_url, ROOT)?;
-    let found = on_buckets(identity::registry(&*root))?;
-    let mut root_details = located(root_url, Details::default())?;
-    // Only resolve/require a root KMS pin when `add-bucket` is creating or finishing the root's
-    // formatting; never touch a formatted root entry's KMS choice (review 427 #2654/#2655).
-    let root_settled = pin_settled(&*root, root_url, "add-bucket (root)", require_pin)?;
-    if !root_settled {
-        resolve_kms_pin(&mut root_details, &vars, ROOT, "add-bucket (root)", require_pin)?;
-    }
-    let number = identity::number_for(found.as_ref(), url).map_err(Failure::from)?;
-    let new = open(url, number)?;
-    let member_url = details.url.clone();
-    enum AddErr {
-        Bucket(bucket_cell::Error),
-        Core(crate::Error),
-    }
-    impl From<bucket_cell::Error> for AddErr {
-        fn from(err: bucket_cell::Error) -> Self {
-            Self::Bucket(err)
-        }
-    }
-    let (identity, registry) = local_cell::upload::block_on(identity::add_with(
-        &*root,
-        &root_details,
-        &*new,
-        member_url.as_deref(),
-        |allocated| {
-            let mut d = details.clone();
-            resolve_kms_pin(&mut d, &vars, allocated, "add-bucket", require_pin)
-                .map_err(AddErr::Core)?;
-            Ok(d)
-        },
-    ))?
-    .map_err(|err| match err {
-        AddErr::Bucket(err) => crate::Error::from(Failure::from(err)),
-        AddErr::Core(err) => err,
-    })?;
-    if identity.number != number {
-        let raced = anyhow::anyhow!(
-            "{url}: added as bucket {}, another addition taking {number} first: give it its \
-             CLADEFSD_BUCKET_{}_* and add it again, which finishes it",
-            identity.number,
-            identity.number
-        );
-        return Err(crate::Error::new(raced.context(Errno::EAGAIN)));
-    }
-    for entry in &registry.buckets {
-        if let Some(url) = &entry.details.url {
-            on_buckets(identity::spread_to(&registry, entry, &*open(url, entry.number)?))?;
-        }
-    }
-    // The member added and spread: the root's missing pin said, if an extent daemon's formatting
-    // finished it under one (review 687 #4307).
-    if require_pin && !root_settled {
-        root_pinned(&*root, root_url, "add-bucket (root)")?;
-    }
-    Ok(identity)
-}
-
 /// cladefs: the registry of buckets in the root of the bucket at `url`, if it has one
 /// (`cladefsctl buckets`, TASK-633.9). Uses an admin handle and checks only active gate bounds
 /// so inspecting a bucket below the write floor or with unreadable `storage_versions` keeps
@@ -430,8 +284,7 @@ pub fn add_bucket_on(
 pub fn bucket_registry(url: &str) -> Result<Option<Registry>, crate::Error> {
     let bucket = crate::host_cell::bucket_admin(url).map_err(crate::Error::new)?;
     on_buckets(async {
-        let own = bucket.own();
-        bucket_cell::gates::check_supported(&*own).await?;
+        bucket_cell::gates::check_supported(&*bucket).await?;
         bucket_cell::identity::registry(&*bucket).await
     })
 }
@@ -442,9 +295,8 @@ pub fn declare_wal_lost(url: &str, id: [u8; 16], reason: &str) -> Result<(), cra
     use bucket_cell::Bucket as _;
     let bucket = crate::host_cell::bucket(url).map_err(crate::Error::new)?;
     on_buckets(async {
-        let root = bucket.own();
-        bucket_cell::gates::load_for_writer(&*root, root.ratchet()).await?;
-        if bucket_cell::identity::get(&*root)
+        bucket_cell::gates::load_for_writer(&*bucket, bucket.ratchet()).await?;
+        if bucket_cell::identity::get(&*bucket)
             .await?
             .is_none_or(|identity| identity.number != bucket_cell::identity::ROOT)
         {
@@ -452,7 +304,7 @@ pub fn declare_wal_lost(url: &str, id: [u8; 16], reason: &str) -> Result<(), cra
                 "declare-wal-lost requires the formatted root bucket URL".into(),
             ));
         }
-        bucket_cell::wal_loss::declare(&*root, id, reason).await
+        bucket_cell::wal_loss::declare(&*bucket, id, reason).await
     })
 }
 
@@ -465,16 +317,14 @@ pub fn declare_wal_lost(url: &str, id: [u8; 16], reason: &str) -> Result<(), cra
 pub fn bucket_formats(url: &str) -> Result<Option<bucket_cell::gates::Metadata>, crate::Error> {
     let bucket = crate::host_cell::bucket_admin(url).map_err(crate::Error::new)?;
     on_buckets(async {
-        let own = bucket.own();
-        bucket_cell::gates::check_supported(&*own).await?;
+        bucket_cell::gates::check_supported(&*bucket).await?;
         bucket_cell::gates::metadata(&*bucket).await
     })
 }
 
 /// cladefs: monotonically advances the storage-version ratchet gates in the bucket at `url`
-/// (`cladefsctl ratchet`, doc-28). When `url` is the root bucket of a multi-bucket registry,
-/// spreads the updated gates to every member bucket as well. Uses an admin handle so operators
-/// can raise a bucket currently below this build's write floor.
+/// (`cladefsctl ratchet`, doc-28). Uses an admin handle so operators can raise a bucket currently
+/// below this build's write floor.
 #[cfg(not(madsim))]
 pub fn ratchet_bucket(
     url: &str,
@@ -487,36 +337,7 @@ pub fn ratchet_bucket(
     // Advance this process's cached ratchet for `url` immediately too (review 288 finding 1653).
     crate::host_cell::advance_cached_ratchet_on(crate::Host::process(), url, gates)
         .map_err(crate::Error::new)?;
-    if let Some(registry) = on_buckets(bucket_cell::identity::registry(&*bucket))? {
-        let own = match on_buckets(bucket_cell::identity::get(&*bucket))? {
-            Some(identity) => identity.number,
-            // A formatting's registry, written before its identity (board 16149): the root alone.
-            None if bucket_cell::identity::formatting(&registry).is_some() => {
-                bucket_cell::identity::ROOT
-            }
-            None => {
-                return Err(crate::Error::new(anyhow::anyhow!(
-                    "{url} has a buckets registry of {} buckets but no identity object: finish \
-                     its `cladefsctl format-bucket` or `add-bucket` before ratcheting",
-                    registry.buckets.len()
-                )));
-            }
-        };
-        for entry in bucket_cell::gates::members(&registry, own) {
-            on_buckets(bucket_cell::gates::spread_to_member(gates, &*bucket, entry))?;
-        }
-    }
     Ok((gates, ratcheted.wrote))
-}
-
-/// cladefs: the bucket numbered `number`, as this host reaches it from its own (`CLADEFSD_BUCKET`):
-/// by the registry of buckets in its root, or the root bucket's, opened with its own options and
-/// checked to be the one recorded (TASK-633.3). `ENOENT` if no registry records it, `ESTALE` if the
-/// bucket at its URL is another.
-#[cfg(not(madsim))]
-pub async fn bucket_numbered(number: u16) -> Result<Arc<ObjectBucket>, crate::Error> {
-    let home = Host::from_env().map_err(|err| crate::Error::new(anyhow::anyhow!(err)))?.bucket;
-    Ok(crate::host_cell::bucket_numbered(&home, number).await?)
 }
 
 /// The errno of `failure`, as doc-4 and doc-7 have them: a cell this writer lost, to another
@@ -549,7 +370,6 @@ pub(crate) fn bucket_error_errno(err: &bucket_cell::Error) -> Option<crate::Errn
         // answering what this build can't read: never retried (boards 5861, 5534).
         Error::Refused(refused) => Some(match refused.refusal {
             bucket_cell::bucket::Refusal::Denied => Errno::EACCES,
-            bucket_cell::bucket::Refusal::NoBucket(_) => Errno::ENOENT,
             bucket_cell::bucket::Refusal::BelowWriteFloor { .. } => Errno::ENOTSUP,
             bucket_cell::bucket::Refusal::Request | bucket_cell::bucket::Refusal::Unreadable => {
                 Errno::EIO
@@ -577,15 +397,7 @@ pub(crate) fn bucket_error_errno(err: &bucket_cell::Error) -> Option<crate::Errn
             | formats::GateError::Corrupt(_)
             | formats::GateError::TooLarge { .. } => Errno::EINVAL,
         }),
-        // cladefs: a bucket to add that is a bucket already, buckets added to one not the root,
-        // and no bucket number left (TASK-633.9).
-        Error::Formatted(_) => Some(Errno::EEXIST),
-        Error::NotRoot(_) => Some(Errno::EINVAL),
-        Error::NoNumbers => Some(Errno::ENOSPC),
-        // cladefs: a bucket to add whose gates are ahead of the root's (board 16149).
-        Error::AheadOfRoot { .. } => Some(Errno::EINVAL),
-        // cladefs: a bucket no registry records, or one other than the registry says (TASK-633.3).
-        Error::NoBucket(_) => Some(Errno::ENOENT),
+        // cladefs: a bucket other than the registry says (TASK-633.3).
         Error::Mismatched { .. } => Some(Errno::ESTALE),
         // The collector's alone (TASK-395.5). cladefs: data encrypted under a key the host doesn't
         // hold is unread, as data it failed to read is (TASK-411.2); and a taking's race for the
@@ -645,7 +457,7 @@ pub struct HostState {
     memory: Arc<fetch::Memory>,
     uploads: std::sync::OnceLock<Arc<Budget>>,
     upload_memory: std::sync::OnceLock<u64>,
-    peers: std::sync::OnceLock<(Arc<RoutedBucket>, Arc<peers::Peers>)>,
+    peers: std::sync::OnceLock<(Arc<ObjectBucket>, Arc<peers::Peers>)>,
 }
 
 impl HostState {
@@ -779,27 +591,12 @@ pub fn initialize_kms_on(
     });
     let keys = result.as_ref().map_err(|why| format!("the host's KMS: {why}"))?;
     if !initialized_here {
-        // If a home bucket is configured now, a previously cached `OneKms` (initialized before
-        // `[bucket].url` was set) lacks member-bucket routing (`ByBucket`) and cannot safely
-        // serve a multi-bucket host (review 427 #2657).
-        if crate::host_cell::host_bucket_url_on(host).is_some() && keys.by_bucket.is_none() {
-            return Err("the host's KMS: initialized before the home bucket was configured \
-                 (missing per-bucket KMS routing)"
-                .to_owned());
+        if crate::host_cell::host_bucket_url_on(host).is_some() && keys.host_kmses.is_none() {
+            return Err(
+                "the host's KMS: initialized before the home bucket was configured".to_owned()
+            );
         }
         if let Some(entry) = home_entry {
-            // If KMS was initialized before the home bucket number was known and bucket-specific
-            // overrides (`[buckets.<N>]` / `CLADEFSD_BUCKET_<N>_*`) exist for `entry.number`, the
-            // cached client ignored those credentials/options and must be rejected (review 430 #2685).
-            if keys.home_number != Some(entry.number)
-                && host.kms_vars().is_ok_and(|vars| vars.has_numbered(entry.number))
-            {
-                return Err(format!(
-                    "the host's KMS: initialized before home bucket {}'s identity was known, \
-                     ignoring bucket-{} KMS/credential overrides",
-                    entry.number, entry.number
-                ));
-            }
             keys.verify_home_entry(entry).map_err(|why| format!("the host's KMS: {why}"))?;
         }
     }
@@ -857,61 +654,29 @@ fn build_host_keys_on(
             return Err(why);
         }
     };
-    let own = || host_bucket_on(host).map(|bucket| bucket.own().clone());
+    let own = || host_bucket_on(host);
     let pinned =
         home_entry.is_some_and(|e| e.details.kms.is_some() || e.details.master_key_id.is_some());
-    // An unformatted home bucket will auto-format as root bucket 1 on first cell creation; refuse
-    // booting it ambiguously when `[buckets.1]` / `CLADEFSD_BUCKET_1_*` overrides exist so boot
-    // and standalone shred can never disagree on bucket 1's KMS backend (review 431 #2699).
-    if home_entry.is_none()
-        && crate::host_cell::host_bucket_url_on(host).is_some()
-        && vars.has_numbered(bucket_cell::identity::ROOT)
-    {
-        let why = "unformatted home bucket cannot boot with [buckets.1] / CLADEFSD_BUCKET_1_* \
-                   overrides; run `cladefsctl format-bucket` first"
-            .to_owned();
-        log::error!("cladefs: the host's KMS: {why}");
-        return Err(why);
-    }
-    // When the home bucket's allocated number is known, apply its numbered overrides
-    // (`[buckets.<N>]` / `CLADEFSD_BUCKET_<N>_*`) just as `format-bucket` / `add-bucket` did
-    // when pinning it (review 427 #2656).
-    let home_vars = home_entry.map(|e| vars.numbered(e.number));
-    let effective_vars = home_vars.as_ref().unwrap_or(&vars);
-    match bucket_cell::bucket_kms::for_home_bucket(home_entry, effective_vars, own) {
+    match bucket_cell::bucket_kms::for_home_bucket(home_entry, &vars, own) {
         Ok(chosen) => {
             let own_mode = match &chosen {
                 bucket_cell::bucket_kms::HostKms::Named(url, _) => OwnKmsMode::Named(url.clone()),
                 bucket_cell::bucket_kms::HostKms::Bucket(bk) => OwnKmsMode::Bucket(Arc::clone(bk)),
             };
             let bucket = chosen.bucket().cloned();
-            // cladefs: each other bucket's cells under that bucket's KMS (TASK-633.6), given the
-            // host's bucket to reach them by; the host's alone without one. One named that
-            // can't be had refuses the KMS: the host's alone, other buckets' cells would be
-            // wrapped under it rather than their own bucket's (board 6908).
             let home = match crate::host_cell::host_bucket_url_on(host) {
                 None => None,
                 Some(_) => Some(host_bucket_on(host)?),
             };
-            let (kmses, by_bucket): (Arc<dyn keys::Kmses>, _) = match home {
+            let (kmses, host_kmses): (Arc<dyn keys::Kmses>, _) = match home {
                 Some(home) => {
-                    let by_bucket = Arc::new(ByBucket::with_home_number(
-                        home,
-                        chosen,
-                        vars,
-                        home_entry.map(|e| e.number),
-                    ));
-                    (by_bucket.clone(), Some(by_bucket))
+                    let host_kmses =
+                        Arc::new(HostKmses::new(home, chosen, vars, home_entry.map(|e| e.number)));
+                    (host_kmses.clone(), Some(host_kmses))
                 }
                 None => (one(chosen.shared()), None),
             };
-            Ok(HostKeys {
-                kmses,
-                bucket,
-                by_bucket,
-                own_mode,
-                home_number: home_entry.map(|e| e.number),
-            })
+            Ok(HostKeys { kmses, bucket, host_kmses, own_mode })
         }
         // cladefs: this crate's own unit tests, given no KMS and an unpinned bucket, encrypt under
         // the tests' KMS, each tenant's KEK made on its first use, which the tests' readers share
@@ -920,9 +685,8 @@ fn build_host_keys_on(
         Err(why) if !pinned && why == bucket_cell::bucket_kms::no_kms() => Ok(HostKeys {
             kmses: one(bucket_cell::keys::testing::kms()),
             bucket: None,
-            by_bucket: None,
+            host_kmses: None,
             own_mode: OwnKmsMode::Custom,
-            home_number: None,
         }),
         // cladefs: its integration tests, and the processes they start, given no KMS and an
         // unpinned bucket, encrypt under the tests' KMS, every tenant's KEK one known key
@@ -940,7 +704,7 @@ fn build_host_keys_on(
 /// cladefs: `host`'s bucket, which the bucket KMS keeps tenants' KEKs in (`[bucket].url`). Uses
 /// the read-only opener so boot KMS verification runs before `[bucket] ratchet = "latest"` settles
 /// a low bucket's gates and read-only opens still reach bucket KMSes on buckets below the write floor.
-fn host_bucket_on(host: &crate::Host) -> Result<Arc<RoutedBucket>, String> {
+fn host_bucket_on(host: &crate::Host) -> Result<Arc<ObjectBucket>, String> {
     let url = crate::host_cell::host_bucket_url_on(host).ok_or("bucket.url names none")?;
     crate::host_cell::bucket_readonly_on(host, &url).map_err(|err| format!("{url}: {err:#}"))
 }
@@ -953,17 +717,14 @@ enum OwnKmsMode {
     Custom,
 }
 
-/// cladefs: the host's KMSes, a bucket's each (TASK-633.6), its own as its environment chose it,
-/// and the bucket KMS that is over its own bucket, if it is that.
+/// cladefs: the host's KMS, its own as its environment chose it, and the bucket KMS over its
+/// home bucket, if it is that.
 struct HostKeys {
     kmses: Arc<dyn keys::Kmses>,
     bucket: Option<Arc<BucketKms<ObjectBucket>>>,
-    /// Its KMSes, if it has a bucket to reach others by: what shreds a tenant in every bucket.
-    by_bucket: Option<Arc<ByBucket>>,
+    /// Its bucket-bound KMS wrapper, if it has a configured home bucket.
+    host_kmses: Option<Arc<HostKmses>>,
     own_mode: OwnKmsMode,
-    /// Home bucket number whose numbered overrides (`vars.numbered(n)`) were applied when building
-    /// `own_mode`, or `None` if built before the home bucket's identity was known (review 430 #2685).
-    home_number: Option<u16>,
 }
 
 impl HostKeys {
@@ -1095,9 +856,8 @@ pub fn set_kms_on(host: &crate::Host, kms: extent_keys::kms::Shared) -> Result<(
         .set(Ok(HostKeys {
             kmses: one(kms),
             bucket: None,
-            by_bucket: None,
+            host_kmses: None,
             own_mode: OwnKmsMode::Custom,
-            home_number: None,
         }))
         .map_err(|_| "the host's KMS is set already".to_owned())
 }
@@ -1137,13 +897,7 @@ pub mod testing {
     /// starts, whatever bucket each keeps its open cells in.
     pub(super) fn host_keys() -> HostKeys {
         let kmses = super::one(Arc::new(extent_keys::testing::KnownKms));
-        HostKeys {
-            kmses,
-            bucket: None,
-            by_bucket: None,
-            own_mode: super::OwnKmsMode::Custom,
-            home_number: None,
-        }
+        HostKeys { kmses, bucket: None, host_kmses: None, own_mode: super::OwnKmsMode::Custom }
     }
 }
 
@@ -1208,12 +962,12 @@ pub fn forget(scope: keys::Scope, why: &str) -> Forgotten {
 /// root bucket's `events` object so every host forgets its keys without fan-out (board 11711).
 #[cfg(not(madsim))]
 async fn shred_cell_in_bucket(
-    bucket: &RoutedBucket,
+    bucket: &ObjectBucket,
     cell: crate::CellId,
 ) -> Result<usize, bucket_cell::Error> {
-    let auth = bucket_cell::events::authority_writable(bucket).await?;
+    bucket_cell::gates::check_writable_or_reread(bucket).await?;
     let removed = bucket_cell::keys::shred(bucket, cell).await?;
-    bucket_cell::events::publish(&*auth, bucket_cell::events::Publish::CellShredded(cell)).await?;
+    bucket_cell::events::publish(bucket, bucket_cell::events::Publish::CellShredded(cell)).await?;
     Ok(removed)
 }
 
@@ -1237,16 +991,16 @@ pub enum ShredError {
 /// hosts forget its keys without fan-out, and has `host` forget its keys immediately (board 11711).
 pub async fn shred_cell_on(
     host: &crate::Host,
-    bucket: &RoutedBucket,
+    bucket: &ObjectBucket,
     cell: crate::CellId,
 ) -> Result<(usize, Forgotten), bucket_cell::Error> {
-    let auth = bucket_cell::events::authority_writable(bucket).await?;
+    bucket_cell::gates::check_writable_or_reread(bucket).await?;
     let removed = bucket_cell::keys::shred(bucket, cell).await?;
     let why = bucket_cell::keys::shredded(cell).to_string();
     // Forget locally as soon as the cell's wrapped KEKs are stripped from its head, even if
-    // publishing `CellShredded` to the root bucket's `events` object fails (board 15156).
+    // publishing `CellShredded` to the bucket's `events` object fails (board 15156).
     let forgotten = forget_on(host, keys::Scope::Cell(cell), &why);
-    bucket_cell::events::publish(&*auth, bucket_cell::events::Publish::CellShredded(cell)).await?;
+    bucket_cell::events::publish(bucket, bucket_cell::events::Publish::CellShredded(cell)).await?;
     Ok((removed, forgotten))
 }
 
@@ -1258,7 +1012,7 @@ pub async fn shred_cell_on(
 /// host forgot. Only as strong as `bucket` keeps no older version of the cell's head (doc-16).
 #[cfg(not(madsim))]
 pub async fn shred_cell(
-    bucket: &RoutedBucket,
+    bucket: &ObjectBucket,
     cell: crate::CellId,
 ) -> Result<(usize, Forgotten), bucket_cell::Error> {
     shred_cell_on(crate::Host::process(), bucket, cell).await
@@ -1325,8 +1079,8 @@ pub async fn shred_tenant_on(
     }
     // None had: the process refused to start (require_kms); nothing to shred under.
     let keys = host_keys_on(host).as_ref().ok();
-    let shredded = match (keys.and_then(|keys| keys.by_bucket.as_ref()), bucket_kms_on(host)) {
-        (Some(by_bucket), _) => by_bucket.shred(tenant).await,
+    let shredded = match (keys.and_then(|keys| keys.host_kmses.as_ref()), bucket_kms_on(host)) {
+        (Some(host_kmses), _) => host_kmses.shred(tenant).await,
         (None, Some(kms)) => {
             let mut shredded = Shredded::default();
             shredded.destroying(0, kms.destroy(tenant).await);
@@ -1392,7 +1146,7 @@ pub fn shred_tenant_bucket_on(
     url: &str,
     tenant: u64,
 ) -> Result<bucket_cell::bucket_kms::Destroyed, crate::Error> {
-    use bucket_cell::bucket_kms::{SHRED_WITHIN, shred_buckets};
+    use bucket_cell::bucket_kms::{SHRED_WITHIN, shred_bucket};
     if tenant == bucket_cell::layout::DEFAULT_TENANT {
         return Err(crate::Error::new(
             anyhow::anyhow!("cannot shred the default tenant (0)").context(Errno::EINVAL),
@@ -1404,9 +1158,8 @@ pub fn shred_tenant_bucket_on(
     let bucket = crate::host_cell::bucket_on(host, url).map_err(crate::Error::new)?;
     let shredded = on_buckets(async {
         use bucket_cell::Bucket as _;
-        let own = bucket.own();
-        bucket_cell::gates::load_for_host(&*own, own.ratchet()).await?;
-        Ok(shred_buckets(&bucket, &vars, tenant, SHRED_WITHIN).await)
+        bucket_cell::gates::load_for_host(&*bucket, bucket.ratchet()).await?;
+        Ok(shred_bucket(&bucket, &vars, tenant, SHRED_WITHIN).await)
     })?;
     let (destroyed, ()) = finish_tenant_shred(
         tenant,
@@ -1441,29 +1194,26 @@ pub fn shred_cell_bucket(url: &str, cell: crate::CellId) -> Result<usize, crate:
     on_buckets(async move {
         // Validate readability and write floor before rewriting `cell`'s taking record (board
         // 15127, board 18791).
-        let own = bucket.own();
-        bucket_cell::gates::load_for_writer(&*own, own.ratchet()).await?;
+        bucket_cell::gates::load_for_writer(&*bucket, bucket.ratchet()).await?;
         shred_cell_in_bucket(&bucket, cell).await
     })
 }
 
-/// cladefs: publishes a bucket-wide peer list update for the bucket at `url` to the root bucket's
-/// `events` object so every extent daemon on that bucket converges without host fan-out. Returns
-/// Publishes `PeersUpdated` for `bucket` using a single identity/authority resolution
-/// (`bucket_cell::events::resolve_authority`, board 15441) so concurrent bucket formatting cannot
-/// pair provisional number `0` with a formatted root authority.
+/// Publishes `PeersUpdated` for `bucket` to the bucket's `events` object so every extent daemon on
+/// that bucket converges without host fan-out.
 #[cfg(any(not(madsim), test))]
 async fn publish_peers_on(
-    bucket: &bucket_cell::object_bucket::RoutedBucket,
+    bucket: &bucket_cell::object_bucket::ObjectBucket,
     addresses: Vec<String>,
 ) -> Result<u64, bucket_cell::Error> {
-    let (auth, number) = bucket_cell::events::resolve_authority_writable(bucket).await?;
+    bucket_cell::gates::check_writable_or_reread(bucket).await?;
+    let number = bucket_cell::events::bucket_number(bucket).await?;
     // Write the bucket's gates first before any other object (board 16149): `events` alone in a
     // new bucket, set up before its first daemon, would make the bucket look pre-ratchet and be
     // refused by that daemon.
-    bucket_cell::gates::ensure_formatted(&*auth).await?;
+    bucket_cell::gates::ensure_formatted(bucket).await?;
     let log = bucket_cell::events::publish(
-        &*auth,
+        bucket,
         bucket_cell::events::Publish::PeersUpdated { bucket: number, addresses },
     )
     .await?;
@@ -1495,10 +1245,10 @@ pub async fn reload_kms_on(
 ) -> Result<bucket_cell::bucket_kms::Reloaded, Unreloaded> {
     let unsupported = |why: String| Unreloaded::Unsupported(format!("the host's KMS: {why}"));
     let keys = host_keys_on(host).as_ref().map_err(|why| unsupported(why.clone()))?;
-    let by_bucket = keys.by_bucket.as_ref().ok_or_else(|| {
+    let host_kmses = keys.host_kmses.as_ref().ok_or_else(|| {
         unsupported("reloads with a bucket of the host's own alone (CLADEFSD_BUCKET)".to_owned())
     })?;
-    let reloaded = by_bucket.reload().await?;
+    let reloaded = host_kmses.reload().await?;
     // Its KMS, if it made it: one not made yet pooled nothing.
     if let Some(kms) = host.bucket_state().pooled.get() {
         for &tenant in &reloaded.renamed {
@@ -1672,7 +1422,7 @@ const RELOCATED_MOST: usize = 8;
 /// first if it has any.
 pub struct HostFetcher {
     runtime: tokio::runtime::Handle,
-    parts: Arc<fetch::Fetcher<RoutedBucket>>,
+    parts: Arc<fetch::Fetcher<ObjectBucket>>,
     /// Optional parent-base hydrator observer notified on `Priority::Demand` `Source::Bucket`
     /// misses of inherited parent extents (excluding the fork's `own_cell`; board 15562, review
     /// 372 finding 2225).
@@ -1698,7 +1448,7 @@ impl HostFetcher {
     /// if given.
     pub fn new_on(
         host: &crate::Host,
-        bucket: Arc<RoutedBucket>,
+        bucket: Arc<ObjectBucket>,
         cache: Option<Arc<Cache>>,
     ) -> Result<Arc<Self>, Failure> {
         Self::new_for_origin_on(host, bucket, cache, None, None)
@@ -1709,7 +1459,7 @@ impl HostFetcher {
     /// `origin` (board 15562, review 372 finding 2225).
     pub fn new_for_origin_on(
         host: &crate::Host,
-        bucket: Arc<RoutedBucket>,
+        bucket: Arc<ObjectBucket>,
         cache: Option<Arc<Cache>>,
         origin: Option<bucket_cell::layout::Origin>,
         own_cell: Option<u64>,
@@ -1987,7 +1737,7 @@ impl HostFetcher {
 /// cladefs: has `host`'s fetchers of `bucket` ask `peers` for the parts they own before it. Once.
 pub fn ask_peers_on(
     host: &crate::Host,
-    bucket: Arc<RoutedBucket>,
+    bucket: Arc<ObjectBucket>,
     peers: Arc<peers::Peers>,
 ) -> Result<(), String> {
     host.bucket_state()
@@ -2010,7 +1760,7 @@ pub fn peers() -> Option<Arc<peers::Peers>> {
 /// cladefs: what serves the hosts sharing `bucket` on `host` the parts they ask it for.
 pub fn serving_peers_on(
     host: &crate::Host,
-    bucket: Arc<RoutedBucket>,
+    bucket: Arc<ObjectBucket>,
     cache: Arc<Cache>,
 ) -> Result<Serving, Failure> {
     let state = host.bucket_state();
@@ -2029,7 +1779,7 @@ pub fn serving_peers_on(
 #[derive(Clone)]
 pub struct Serving {
     runtime: tokio::runtime::Handle,
-    parts: Arc<fetch::Fetcher<RoutedBucket>>,
+    parts: Arc<fetch::Fetcher<ObjectBucket>>,
 }
 
 impl Serving {
@@ -2083,7 +1833,7 @@ mod write_budgets;
 #[cfg(test)]
 mod tests {
     use crate::{ExtentId, OpenCell, VolatileSlice};
-    use bucket_cell::object_bucket::{ObjectBucket, RoutedBucket};
+    use bucket_cell::object_bucket::ObjectBucket;
     use bucket_cell::recover;
     use bucket_cell::testing::read;
     use object_store::memory::InMemory;
@@ -2094,7 +1844,7 @@ mod tests {
 
     /// The URL `bucket` is this process's by, made so if it is none's yet: a memory bucket of its
     /// own, by its address, which the open cells the tests make in it name (TASK-165.9).
-    pub(super) fn url_of(bucket: &Arc<RoutedBucket>) -> String {
+    pub(super) fn url_of(bucket: &Arc<ObjectBucket>) -> String {
         let url = format!("memory:///bucket-tests-{:p}", Arc::as_ptr(bucket));
         crate::host_cell::use_bucket(&url, bucket.clone());
         url
@@ -2105,7 +1855,7 @@ mod tests {
     pub(super) async fn kept_in(
         path: impl AsRef<std::path::Path>,
         (capacity, cell): (u64, Option<crate::CellId>),
-        bucket: &Arc<RoutedBucket>,
+        bucket: &Arc<ObjectBucket>,
         keeping: local_cell::upload::Options,
     ) -> Result<OpenCell, crate::Error> {
         let cell = cell.unwrap_or_else(crate::host_cell::new_alone);
@@ -2152,7 +1902,7 @@ mod tests {
     pub(super) type Uploaded = (Vec<(u64, Vec<u8>)>, Option<Vec<u8>>);
 
     /// The cell's extents and root, read back from `bucket`.
-    pub(super) fn uploaded(bucket: &Arc<RoutedBucket>, cell: crate::CellId) -> Uploaded {
+    pub(super) fn uploaded(bucket: &Arc<ObjectBucket>, cell: crate::CellId) -> Uploaded {
         futures::executor::block_on(async {
             let state = recover(&**bucket, cell, None).await.unwrap().state;
             let mut extents = Vec::new();
@@ -2277,7 +2027,7 @@ mod tests {
             kept_in(
                 dir.path().join("lost"),
                 (1 << 30, None),
-                &Arc::new(ObjectBucket::new(gated.clone(), prefix).unrouted()),
+                &Arc::new(ObjectBucket::new(gated.clone(), prefix)),
                 options,
             )
             .await
@@ -2329,7 +2079,7 @@ mod tests {
         drop(waiting);
         std::fs::rename(dir.path().join("lost"), dir.path().join("gone")).unwrap();
 
-        let bucket = Arc::new(ObjectBucket::new(objects, prefix).unrouted());
+        let bucket = Arc::new(ObjectBucket::new(objects, prefix));
         let taken =
             kept_in(dir.path().join("taken"), (1 << 30, Some(cell)), &bucket.clone(), idle())
                 .await
@@ -2377,7 +2127,7 @@ mod tests {
     /// and a root: what a guest may name as its fork's child.
     async fn others(
         path: &std::path::Path,
-        bucket: &Arc<RoutedBucket>,
+        bucket: &Arc<ObjectBucket>,
         cell: crate::CellId,
     ) -> OpenCell {
         let others = kept_in(path, (1 << 30, Some(cell)), &bucket.clone(), idle()).await.unwrap();
@@ -2391,7 +2141,7 @@ mod tests {
 
     /// Whether the cell of `others`, its open cell, is live still: it commits, and uploads its
     /// commits.
-    async fn live(others: &OpenCell, bucket: &Arc<RoutedBucket>) -> Committed {
+    async fn live(others: &OpenCell, bucket: &Arc<ObjectBucket>) -> Committed {
         write(others, 2, &pattern(4, BLOCK)).await;
         let committed = others.commit(Some(b"again")).await;
         (committed, others.wait_uploaded().await, uploaded(bucket, others.cell()))
@@ -2410,7 +2160,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn forks_to_a_cell_the_bucket_has_fail_with_eexist() {
         let dir = tempfile::tempdir().unwrap();
-        let bucket = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), "").unrouted());
+        let bucket = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));
         let parent = kept_in(dir.path().join("parent"), (1 << 30, None), &bucket.clone(), idle())
             .await
             .unwrap();
@@ -2442,7 +2192,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let objects: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
         let gated = Arc::new(Gated::over(objects.clone()));
-        let bucket = Arc::new(ObjectBucket::new(gated.clone(), "wal-lag").unrouted());
+        let bucket = Arc::new(ObjectBucket::new(gated.clone(), "wal-lag"));
         let volume = local_cell::wal_volume::WalVolume::open(dir.path(), None).await.unwrap();
         let options = local_cell::upload::Options {
             interval: Duration::from_millis(50),
@@ -2493,7 +2243,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let objects: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
         let gated = Arc::new(Gated::over(objects.clone()));
-        let bucket = Arc::new(ObjectBucket::new(gated.clone(), "ordered-lag").unrouted());
+        let bucket = Arc::new(ObjectBucket::new(gated.clone(), "ordered-lag"));
         let options = local_cell::upload::Options {
             interval: Duration::from_millis(50),
             ..Default::default()
@@ -2572,7 +2322,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let objects: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
         let gated = Arc::new(Gated::over(objects));
-        let bucket = Arc::new(ObjectBucket::new(gated.clone(), "noisy-neighbour").unrouted());
+        let bucket = Arc::new(ObjectBucket::new(gated.clone(), "noisy-neighbour"));
         let url = format!("memory:///noisy-neighbour-{:p}", Arc::as_ptr(&bucket));
         crate::host_cell::use_bucket_on(&host, &url, bucket.clone());
         let tenants = ["noisy", "quiet"].map(|tenant| dir.path().join(tenant));
@@ -2683,7 +2433,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let objects: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
         let gated = Arc::new(Gated::over(objects.clone()));
-        let bucket = Arc::new(ObjectBucket::new(gated.clone(), "lag-wait-metric").unrouted());
+        let bucket = Arc::new(ObjectBucket::new(gated.clone(), "lag-wait-metric"));
         let options = local_cell::upload::Options {
             interval: Duration::from_millis(20),
             max_lag: 1,

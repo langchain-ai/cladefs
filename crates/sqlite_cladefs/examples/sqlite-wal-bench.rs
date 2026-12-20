@@ -282,7 +282,7 @@ impl Device for CountingDevice {
 struct SqliteEnv {
     host: Arc<Host>,
     mem: Arc<InMemory>,
-    bucket: Arc<bucket_cell::routed::RoutedBucket>,
+    bucket: Arc<bucket_cell::object_bucket::ObjectBucket>,
     upload: local_cell::upload::Runtime,
     volume: Arc<WalVolume>,
     dir: tempfile::TempDir,
@@ -306,7 +306,7 @@ impl SqliteEnv {
                 },
             ))
         };
-        let bucket = Arc::new(ObjectBucket::new(objects, "").unrouted());
+        let bucket = Arc::new(ObjectBucket::new(objects, ""));
         let local_kms = extent_keys::kms::LocalKms::open(dir.path().join("kms")).unwrap();
         local_kms.create(TENANT).unwrap();
         cladefs_core::bucket::set_kms_on(&host, Arc::new(local_kms)).unwrap();

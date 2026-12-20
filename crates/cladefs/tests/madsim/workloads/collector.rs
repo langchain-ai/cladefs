@@ -23,7 +23,7 @@ use super::{Healed, Round};
 use crate::{Blocks, Profile, SEARCHED};
 use bucket_cell::collector::Collector;
 use bucket_cell::layout::CellId;
-use bucket_cell::object_bucket::RoutedBucket;
+use bucket_cell::object_bucket::ObjectBucket;
 use cladefs::cladefsd::control::proto::SyncCellRequest;
 use futures::StreamExt as _;
 use madsim::rand::Rng as _;
@@ -44,7 +44,7 @@ const HEALED_AT: u8 = 250;
 /// the hosts' KMS: its environment a host's, as far as the bucket goes ([`crate::collector`]'s, at
 /// an address of its own, which each of this family's collectors needs).
 pub(super) fn collector_node(
-    bucket: &Arc<RoutedBucket>,
+    bucket: &Arc<ObjectBucket>,
     number: u8,
 ) -> madsim::runtime::NodeHandle {
     let bucket = bucket.clone();
@@ -71,7 +71,7 @@ pub(super) fn collector_node(
 
 /// A cell for a pass over one cell: one the bucket lists, as the seed picks, or `own`, the
 /// round's, which the listing may not have yet, or fail to reach.
-async fn some_cell(bucket: &RoutedBucket, own: CellId) -> CellId {
+async fn some_cell(bucket: &ObjectBucket, own: CellId) -> CellId {
     let mut cells = vec![own];
     let mut listed = std::pin::pin!(bucket_cell::cell::listed(bucket));
     while let Some(found) = listed.next().await {
@@ -92,7 +92,7 @@ async fn some_cell(bucket: &RoutedBucket, own: CellId) -> CellId {
 /// after a pause as the seed says, as a holder of its own (`HOLDERS`, `round`, `pass`). A pass that
 /// fails, as the bucket's faults fail its requests, or leaves its cell to another, says so in the
 /// log alone: the next one decides anew.
-async fn passes(bucket: Arc<RoutedBucket>, cell: u64, round: u64, one_cell: f64) {
+async fn passes(bucket: Arc<ObjectBucket>, cell: u64, round: u64, one_cell: f64) {
     for pass in 0..=u64::MAX {
         let pause = Duration::from_millis(madsim::rand::thread_rng().gen_range(0..300));
         madsim::time::sleep(pause).await;

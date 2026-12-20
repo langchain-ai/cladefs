@@ -293,7 +293,7 @@ pub(crate) async fn create(
     cell: CellId,
     state: &EpochState,
 ) -> Result<(), Error> {
-    let storage = bucket.storage_for(cell).await?;
+    let storage = bucket.ratchet().storage();
     let (_, bytes) = state.encode_for_storage(storage)?;
     let key = layout::state(cell, state.epoch, state.n);
     match bucket::create(bucket, &key, bytes).await? {

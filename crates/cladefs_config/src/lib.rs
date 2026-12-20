@@ -9,15 +9,14 @@
 //! CLI client defaults, and garbage collection. Unknown fields are rejected at load time
 //! (`#[serde(deny_unknown_fields)]`) so typos fail hard on boot rather than being ignored.
 //!
-//! Bucket-level invariants (bucket identity/number, multi-bucket registry including KMS URI or
-//! `master_key_id`, and `formats` storage-version upgrade ratchets) live in the bucket at format
-//! time. Environment variables are reserved for external ecosystem conventions (`AWS_*`,
-//! `GOOGLE_*`, `AZURE_*`, `OTEL_*`, `SSL_CERT_FILE`), secret material (`CLADEFS_MASTER_KEY*`,
-//! `CLADEFS_KMS_*_TOKEN*`, `CLADEFSD_BUCKET_<N>_<CRED>`), bootstrap (`CLADEFS_CONFIG`,
-//! `CLADEFSD_TOKEN`), and test/fault-injection hooks.
+//! Bucket-level invariants (bucket identity, KMS URI or `master_key_id` pin, and `formats`
+//! storage-version upgrade ratchets) live in the bucket at format time. Environment variables are
+//! reserved for external ecosystem conventions (`AWS_*`, `GOOGLE_*`, `AZURE_*`, `OTEL_*`,
+//! `SSL_CERT_FILE`), secret material (`CLADEFS_MASTER_KEY*`, `CLADEFS_KMS_*_TOKEN*`), bootstrap
+//! (`CLADEFS_CONFIG`, `CLADEFSD_TOKEN`), and test/fault-injection hooks.
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// Default environment variable pointing to a TOML configuration file when `--config` is omitted.
@@ -139,9 +138,6 @@ pub struct Config {
     /// Home object-storage bucket and upload settings.
     #[serde(default)]
     pub bucket: BucketConfig,
-    /// Optional per-bucket overrides keyed by bucket number (`[buckets.2]`, etc.).
-    #[serde(default)]
-    pub buckets: BTreeMap<u16, BucketOverrideConfig>,
     /// Key management configuration (external KMS URL, key-file paths, and registry trust
     /// allowlists).
     #[serde(default)]
@@ -282,7 +278,7 @@ impl Default for BucketConfig {
     }
 }
 
-/// `[bucket].ratchet`: who advances the buckets' storage-version ratchet (board 17383, board 18791).
+/// `[bucket].ratchet`: who advances the bucket's storage-version ratchet (board 17383, board 18791).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RatchetPolicy {
@@ -292,81 +288,12 @@ pub enum RatchetPolicy {
     /// ratcheted lower.
     #[default]
     Manual,
-    /// The daemon, at its boot, before checking the write floor or writing anything: its home
-    /// bucket ratcheted to this build's `CURRENT_STORAGE`, then every other bucket of its
-    /// registry, raising buckets below the write floor instead of refusing them so that it always
-    /// writes the newest formats it has. A host on an older build then fails hard on those
-    /// buckets, and rolling back means a build that reads the new version.
+    /// The daemon, at its boot, before checking the write floor or writing anything: its bucket
+    /// ratcheted to this build's `CURRENT_STORAGE`, raising buckets below the write floor instead
+    /// of refusing them so that it always writes the newest formats it has. A host on an older
+    /// build then fails hard on the bucket, and rolling back means a build that reads the new
+    /// version.
     Latest,
-}
-
-/// Upper-case non-secret per-bucket override keys permitted under `[buckets.<N>]` in TOML.
-/// Kept in lockstep with `bucket_cell::object_bucket` (`object_store`) and `extent_keys::kms::vars`
-/// (cross-checked by unit test in `bucket_cell`; review 427 #2667).
-pub const ALLOWED_BUCKET_OVERRIDE_KEYS: &[&str] = &[
-    // KMS per-bucket non-secret overrides
-    "CLADEFS_KMS",
-    "CLADEFS_MASTER_KEY_FILE",
-    "CLADEFS_KMS_OPENBAO_TOKEN_FILE",
-    // S3 non-secret routing / credential-source options
-    "AWS_REGION",
-    "AWS_DEFAULT_REGION",
-    "AWS_ENDPOINT",
-    "AWS_ENDPOINT_URL",
-    "AWS_ENDPOINT_URL_S3",
-    "AWS_ENDPOINT_URL_STS",
-    "AWS_ALLOW_HTTP",
-    "AWS_VIRTUAL_HOSTED_STYLE_REQUEST",
-    "AWS_CHECKSUM_ALGORITHM",
-    "AWS_CONDITIONAL_PUT",
-    "AWS_COPY_IF_NOT_EXISTS",
-    "AWS_PROFILE",
-    "AWS_ROLE_ARN",
-    "AWS_WEB_IDENTITY_TOKEN_FILE",
-    "AWS_ROLE_SESSION_NAME",
-    "AWS_SHARED_CREDENTIALS_FILE",
-    "AWS_CONFIG_FILE",
-    "AWS_ACCESS_KEY_ID",
-    "AWS_METADATA_ENDPOINT",
-    "AWS_SKIP_SIGNATURE",
-    "AWS_UNSIGNED_PAYLOAD",
-    "AWS_S3_EXPRESS",
-    "AWS_REQUEST_PAYER",
-    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
-    "AWS_CONTAINER_CREDENTIALS_FULL_URI",
-    "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
-    // GCS non-secret routing / credential-source options
-    "GOOGLE_SERVICE_ACCOUNT",
-    "GOOGLE_SERVICE_ACCOUNT_PATH",
-    "GOOGLE_APPLICATION_CREDENTIALS",
-    "GOOGLE_CLOUD_QUOTA_PROJECT",
-    "GOOGLE_SKIP_SIGNATURE",
-    // Azure non-secret routing / credential-source options
-    "AZURE_STORAGE_ACCOUNT_NAME",
-    "AZURE_STORAGE_ENDPOINT",
-    "AZURE_STORAGE_USE_EMULATOR",
-    "AZURE_AUTHORITY_HOST",
-    "AZURE_TENANT_ID",
-    "AZURE_CLIENT_ID",
-    "AZURE_STORAGE_TENANT_ID",
-    "AZURE_STORAGE_CLIENT_ID",
-    "AZURE_STORAGE_AUTHORITY_HOST",
-    "AZURE_FEDERATED_TOKEN_FILE",
-    "AZURE_USE_AZURE_CLI",
-    "AZURE_MSI_ENDPOINT",
-    "AZURE_MSI_RESOURCE_ID",
-    "AZURE_OBJECT_ID",
-    "AZURE_SKIP_SIGNATURE",
-];
-
-/// `[buckets.<N>]` per-bucket non-secret option and KMS overrides (e.g. `AWS_REGION`,
-/// `CLADEFS_KMS`, `CLADEFS_MASTER_KEY_FILE`). Secret credentials may still be injected via
-/// `CLADEFSD_BUCKET_<N>_<CRED>` environment variables.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BucketOverrideConfig {
-    /// Key-value overrides applied for bucket `N`.
-    #[serde(default, flatten)]
-    pub env: BTreeMap<String, String>,
 }
 
 /// `[kms]` section: encryption key management and trust allowlists for bucket-recorded KMS URLs.
@@ -1208,62 +1135,6 @@ impl Config {
         self.serve_9p.validate()?;
         self.serve_nfs.validate()?;
         self.fuse.validate()?;
-        self.validate_bucket_overrides()?;
-        Ok(())
-    }
-
-    /// Validates `[buckets.<N>]` overrides so raw secrets cannot be placed in TOML and
-    /// misspelled/unrecognized keys fail hard instead of being silently ignored (review 424 #2645).
-    fn validate_bucket_overrides(&self) -> Result<(), String> {
-        const DISALLOWED_SECRETS: &[&str] = &[
-            "CLADEFS_MASTER_KEY",
-            "CLADEFS_KMS_OPENBAO_TOKEN",
-            "CLADEFS_KMS_GCP_TOKEN",
-            "CLADEFS_KMS_AZURE_TOKEN",
-            "AWS_SECRET_ACCESS_KEY",
-            "AWS_SESSION_TOKEN",
-            "AWS_TOKEN",
-            "SECRET_ACCESS_KEY",
-            "SESSION_TOKEN",
-            "TOKEN",
-            "AWS_CONTAINER_AUTHORIZATION_TOKEN",
-            "GOOGLE_SERVICE_ACCOUNT_KEY",
-            "SERVICE_ACCOUNT_KEY",
-            "GOOGLE_BEARER_TOKEN",
-            "AZURE_STORAGE_ACCOUNT_KEY",
-            "AZURE_STORAGE_ACCESS_KEY",
-            "AZURE_STORAGE_MASTER_KEY",
-            "ACCOUNT_KEY",
-            "ACCESS_KEY",
-            "MASTER_KEY",
-            "AZURE_STORAGE_SAS_KEY",
-            "AZURE_STORAGE_SAS_TOKEN",
-            "SAS_KEY",
-            "SAS_TOKEN",
-            "AZURE_STORAGE_TOKEN",
-            "AZURE_STORAGE_BEARER_TOKEN",
-            "BEARER_TOKEN",
-            "AZURE_CLIENT_SECRET",
-            "AZURE_STORAGE_CLIENT_SECRET",
-            "AZURE_STORAGE_CONNECTION_STRING",
-            "CONNECTION_STRING",
-        ];
-        for (&num, ov) in &self.buckets {
-            for key in ov.env.keys() {
-                let upper = key.to_ascii_uppercase();
-                if DISALLOWED_SECRETS.contains(&upper.as_str()) {
-                    return Err(format!(
-                        "[buckets.{num}].{key}: raw secrets are forbidden in TOML; inject via \
-                         CLADEFSD_BUCKET_{num}_{upper} environment variable or a *_FILE path"
-                    ));
-                }
-                if !ALLOWED_BUCKET_OVERRIDE_KEYS.contains(&upper.as_str()) {
-                    return Err(format!(
-                        "[buckets.{num}].{key}: unknown or unsupported per-bucket TOML override"
-                    ));
-                }
-            }
-        }
         Ok(())
     }
 
@@ -1288,19 +1159,12 @@ impl Config {
         self.ctl.control_socket.as_deref().or(self.daemon.control_socket.as_deref())
     }
 
-    /// Returns the structured KMS and per-bucket `[buckets.<N>]` overrides from this TOML file as
-    /// `(NAME, VALUE)` pairs for layering over ambient cloud/secret environment variables inside
-    /// `extent_keys::kms::Vars` and `bucket_cell::object_bucket::Registered` — never mutating the
-    /// process environment.
+    /// Returns the structured KMS overrides from this TOML file as `(NAME, VALUE)` pairs for
+    /// layering over ambient cloud/secret environment variables inside `extent_keys::kms::Vars`
+    /// — never mutating the process environment.
     pub fn kms_and_bucket_vars(&self) -> Vec<(String, String)> {
         let mut vars = Vec::new();
         let mut set = |k: &str, v: &str| vars.push((k.to_owned(), v.to_owned()));
-        for (num, ov) in &self.buckets {
-            for (k, v) in &ov.env {
-                let key = format!("CLADEFSD_BUCKET_{num}_{}", k.to_ascii_uppercase());
-                set(&key, v);
-            }
-        }
         if let Some(url) = &self.kms.url {
             set("CLADEFS_KMS", url);
         }

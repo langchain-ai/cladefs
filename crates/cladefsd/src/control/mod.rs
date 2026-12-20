@@ -21,7 +21,6 @@ mod transport;
 use crate::Daemon;
 use crate::cells as daemon_cells;
 use crate::grants::Grants;
-use cladefs_core::Errno;
 use proto::cladefsd_server::Cladefsd;
 use proto::*;
 use std::path::PathBuf;
@@ -80,17 +79,10 @@ impl Control {
     /// from an unrecorded routed bucket (board 14543).
     pub(super) async fn status_for_cell(
         &self,
-        cell: cladefs_core::CellId,
+        _cell: cladefs_core::CellId,
         err: impl Into<daemon_cells::CellError>,
     ) -> Status {
-        let err = err.into();
-        if err.errno == Errno::ENOENT
-            && let Some(bucket) = self.daemon.bucket.get()
-            && let Err(bucket_cell::Error::NoBucket(number)) = bucket.check_bucket_for(cell).await
-        {
-            return saying(Errno::ENOENT, format!("cell {cell}: no bucket {number} is recorded"));
-        }
-        status::cell_status(err)
+        status::cell_status(err.into())
     }
 
     /// Returns the daemon's managed [`super::disks::DiskPool`], or `ENOTSUP` if unconfigured.

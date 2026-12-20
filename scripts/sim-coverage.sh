@@ -39,8 +39,7 @@ case "$which" in
 local)
     # Its profiles, test_holds! and the like; not its searches (test_needs!, test_leaks!), which
     # run with a rule off, reaching what the protocol never does.
-    profiles='test(/^sim::/) & not test(/_needs?_/) & not test(=sim::origins_are_kept_across_regions)'
-    profiles+=' & not test(=sim::references_hold_across_regions)'
+    profiles='test(/^sim::/) & not test(/_needs?_/)'
     export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$root/target}/coverage
     "${cov[@]}" clean --workspace
     "${cov[@]}" nextest --manifest-path "$root/Cargo.toml" --branch --cargo-profile sim \

@@ -69,7 +69,7 @@ Command::new("mke2fs").spawn();
     def test_madsim_tempfile_flags_madsim_tests_and_allows_non_madsim_tests(self):
         source = "let dir = tempfile::tempdir().unwrap();\n"
         self.assertEqual(
-            [m.line for m in rules.madsim_tempfile(Path("crates/cladefs/tests/madsim/regions.rs"), source)],
+            [m.line for m in rules.madsim_tempfile(Path("crates/cladefs/tests/madsim/gates.rs"), source)],
             [1],
         )
         self.assertEqual(

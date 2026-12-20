@@ -17,7 +17,7 @@ use bucket_cell::Bucket;
 use bucket_cell::cell::Kind;
 use bucket_cell::keys::{Ring, RingHold};
 use bucket_cell::layout::CellId;
-use bucket_cell::object_bucket::RoutedBucket;
+use bucket_cell::object_bucket::ObjectBucket;
 use bucket_cell::reader_pin::PinStatus;
 use bucket_cell::recovery::State;
 use extent_device::{ExtentId, NoExtent};
@@ -118,7 +118,7 @@ impl VersionReader {
     /// revalidated this trusted head.
     pub async fn recover(
         host: Arc<crate::Host>,
-        bucket: Arc<RoutedBucket>,
+        bucket: Arc<ObjectBucket>,
         cell: CellId,
         version: u64,
         head: bucket_cell::layout::Head,

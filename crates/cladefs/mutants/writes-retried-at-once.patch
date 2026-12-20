@@ -6,15 +6,15 @@
 # Killer: cladefsd::tests::soak::a_degraded_bucket_costs_the_daemon_nothing_it_does_not_bound
 --- a/crates/bucket_cell/src/object_bucket.rs
 +++ b/crates/bucket_cell/src/object_bucket.rs
-@@ -978,11 +978,6 @@ impl ObjectBucket {
+@@ -971,11 +971,6 @@ impl ObjectBucket {
                  // cladefs: reactive per-key cooldown, zero-cost unless the backend previously
                  // returned HTTP 429 or gRPC ResourceExhausted for this key (TASK-690, board 16699).
-                 let mut slot = self.rewrites.acquire_if_cooling(&path).await;
+                 let mut slot = self.inner.rewrites.acquire_if_cooling(&path).await;
 -                // cladefs: its turn, once a write of its kind failed (TASK-382).
 -                let _turn = match request.takes_turns() {
--                    true => self.counts.turns[request as usize].turn().await,
+-                    true => self.inner.counts.turns[request as usize].turn().await,
 -                    false => None,
 -                };
-                 let timed = self.counts.request(request, Some(&path));
+                 let timed = self.inner.counts.request(request, Some(&path));
                  let os_mode = match &mode {
                      PutMode::Overwrite => object_store::PutMode::Overwrite,

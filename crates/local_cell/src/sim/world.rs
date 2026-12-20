@@ -104,17 +104,11 @@ pub struct Profile {
     /// deleted: its host's directory, left unmade, names no child, and deleting it touches nothing
     /// in the bucket (TASK-395.10). None draws nothing of the seed's.
     pub forget: f64,
-    /// cladefs: the cloud regions' buckets (TASK-633.10): none, one bucket, as before; else that
-    /// many, host H's bucket `1 + H % regions`, each cell in the bucket of the host that made it,
-    /// requests routed by their cells' buckets ([`SimBucket::at`]), a region's bucket down for a
-    /// stretch at times. None draws nothing of the seed's.
-    pub regions: u16,
     /// cladefs: whether a crash corrupts what a disk kept of the writes its files never synced
     /// ([`MemDir::crash_corrupting`]), at random.
     pub corrupting: bool,
     /// cladefs: whether its end deletes every cell, once checked, and sweeps until the collectors
-    /// do nothing more, checking then that nothing is left ([`World::tear_down`]): the copies of
-    /// mirrors, kept while their cells' children live, reached in every run (TASK-633.10).
+    /// do nothing more, checking then that nothing is left ([`World::tear_down`]).
     pub teardown: bool,
     pub weights: Weights,
     /// The most the bucket's clock advances a tick ([`Weights::tick`]).
@@ -153,13 +147,6 @@ impl Weights {
     }
 }
 
-/// cladefs: the chance, each step, that a region's bucket goes down, or comes up again.
-const REGION_FLIPS: f64 = 0.02;
-
-/// cladefs: the chance that a request to another region's bucket than its asker's waits a turn
-/// more, as a request across regions takes longer.
-const CROSSING_WAITS: f64 = 0.5;
-
 impl Default for Profile {
     fn default() -> Self {
         Self {
@@ -171,7 +158,6 @@ impl Default for Profile {
             restarts: false,
             one_cell: 0.5,
             forget: 0.0,
-            regions: 0,
             corrupting: false,
             teardown: false,
             weights: Weights {
@@ -337,12 +323,6 @@ struct Host {
     /// cladefs: its keys, its KMS the tests' and its fetchers' keys its own, which its cells share,
     /// as a daemon's do: every cell encrypted (TASK-411.28).
     keys: bucket_cell::keys::Host,
-    /// cladefs: its mirrors under way, by ID ([`World::spawn_mirror`]), which its crash stops.
-    mirrors: BTreeMap<u64, AbortHandle>,
-    /// cladefs: what its process knows of the mirrors into its bucket, and their turns
-    /// (`bucket_cell::mirror::Mirrors`, as a routed `ObjectBucket` keeps them): its crash's to
-    /// forget.
-    known: bucket_cell::mirror::Mirrors,
 }
 
 impl Default for Host {
@@ -351,9 +331,8 @@ impl Default for Host {
         let (disks, sessions) = (HashMap::new(), BTreeMap::new());
         let held = crate::HeldParts::new();
         let keys = bucket_cell::keys::testing::host();
-        let (mirrors, known) = (BTreeMap::new(), Default::default());
         let uploads = Budget::new(limits);
-        Self { disks, sessions, uploads, held, keys, mirrors, known }
+        Self { disks, sessions, uploads, held, keys }
     }
 }
 
@@ -418,12 +397,6 @@ enum Event {
     Twinned {
         child: u64,
         made: [(Restore, Result<(), Error>); 2],
-    },
-    /// cladefs: what host `host`'s mirror `id` came to ([`World::spawn_mirror`]).
-    Mirrored {
-        host: usize,
-        id: u64,
-        result: Result<Option<bucket_cell::mirror::Mirrored>, Error>,
     },
     /// cladefs: what a writer's dropping of a version gave, its session's, on `host`.
     VersionDropped {
@@ -498,8 +471,6 @@ pub struct World {
     next_id: u64,
     /// Whether requests fail.
     faults: bool,
-    /// cladefs: the regions whose buckets are down (TASK-633.10).
-    down: BTreeSet<u16>,
     /// Whether everything is finishing: then every live cell must open.
     quiescing: bool,
     /// The tasks spawned and not done, aborted or dropped, by number, each with where it was
@@ -510,9 +481,6 @@ pub struct World {
     tasks: Rc<RefCell<BTreeMap<u64, &'static std::panic::Location<'static>>>>,
     next_task: u64,
     pub violations: Vec<String>,
-    /// cladefs: what the hosts' mirrors came to, by outcome, and the copies sweeps alone deleted
-    /// ("collected"): what a run reached of mirrors (TASK-633.10).
-    pub mirrored: BTreeMap<&'static str, usize>,
 }
 
 /// A task's place in [`World::tasks`], which it gives up as it is dropped: done, or aborted.
@@ -527,14 +495,9 @@ impl Drop for Running {
     }
 }
 
-/// A sweep of the collector over every cell of `bucket`, as `id`. cladefs: of a region's bucket, by
-/// a collector of its region, its own cell's copies of other buckets' cells passed over as such
-/// (TASK-633.8).
+/// A sweep of the collector over every cell of `bucket`, as `id`.
 async fn sweep(bucket: &SimBucket, id: u64) -> Result<collector::Report, Error> {
-    match bucket.home() {
-        0 => collector::collect(bucket, id).await,
-        _ => collector::collect_with_own(bucket, &*bucket.own(), id).await,
-    }
+    collector::collect(bucket, id).await
 }
 
 impl World {
@@ -546,10 +509,7 @@ impl World {
         let mut world = Self {
             rng: StdRng::seed_from_u64(seed),
             profile,
-            bucket: match profile.regions {
-                0 => SimBucket::new(),
-                _ => SimBucket::new().at(1),
-            },
+            bucket: SimBucket::new(),
             pool,
             spawner,
             events: Rc::default(),
@@ -566,46 +526,16 @@ impl World {
             footers: RefCell::default(),
             next_id: 1,
             faults: true,
-            down: BTreeSet::new(),
             quiescing: false,
             tasks: Rc::default(),
             next_task: 0,
             violations: Vec::new(),
-            mirrored: BTreeMap::new(),
         };
-        world.format_regions();
         let (root, owner) = (world.cell_id(1), world.id());
         block_on(lifecycle::create(&Direct(world.bucket.clone()), sim_cell(root), owner)).unwrap();
         let found = world.new_cell(None, None);
         world.cells.insert(root, found);
         world
-    }
-
-    /// cladefs: with regions, the first region's bucket formatted, the root, and each other's added
-    /// to it in turn, numbered as its region, every one holding the root's registry, as an operator
-    /// sets up a bucket a region (TASK-633.3): what a region's collector reads its number from.
-    fn format_regions(&self) {
-        use bucket_cell::identity::{self, Details};
-        if self.profile.regions == 0 {
-            return;
-        }
-        let details =
-            |region: u16| Details { url: Some(format!("sim://{region}")), ..Details::default() };
-        let (root, root_details) = (Direct(self.bucket.at(1)), details(1));
-        block_on(identity::format(&root, &root_details)).unwrap();
-        let mut registry = None;
-        for region in 2..=self.profile.regions {
-            let added = Direct(self.bucket.at(region));
-            let adding = identity::add(&root, &root_details, &added, details(region));
-            let (identity, added) = block_on(adding).unwrap();
-            assert_eq!(identity.number, region, "region {region}'s bucket's number");
-            registry = Some(added);
-        }
-        for region in 1..=self.profile.regions {
-            if let Some(registry) = &registry {
-                block_on(identity::spread(registry, &Direct(self.bucket.at(region)))).unwrap();
-            }
-        }
     }
 
     /// cladefs: a cell forked from `origin`, of its parent's commit `base`.
@@ -637,15 +567,6 @@ impl World {
 
     async fn step(&mut self) {
         self.settle_tasks();
-        if self.profile.regions > 0 && self.faults && self.rng.random_bool(REGION_FLIPS) {
-            let region = self.rng.random_range(1..=self.profile.regions);
-            let down = !self.down.remove(&region);
-            if down {
-                self.down.insert(region);
-            }
-            trace!("region {region}'s bucket {}", if down { "down" } else { "up" });
-            self.bucket.down(region, down);
-        }
         let w = self.profile.weights;
         let choices = [
             w.complete,
@@ -783,25 +704,6 @@ impl World {
                     child = Short(child)
                 ));
             }
-            Event::Mirrored { host, id, result } => {
-                self.hosts[host].mirrors.remove(&id);
-                trace!("host {host}: mirror {id}: {result:?}");
-                use bucket_cell::mirror::Mirrored;
-                let outcome = match &result {
-                    Ok(None) => "not wanted",
-                    Ok(Some(Mirrored::Done { .. })) => "done",
-                    Ok(Some(Mirrored::Unnamed)) => "unnamed",
-                    Ok(Some(Mirrored::GaveUp(_))) => "gave up",
-                    Ok(Some(Mirrored::UnderWay)) => "under way",
-                    Err(_) => "failed",
-                };
-                *self.mirrored.entry(outcome).or_default() += 1;
-                // Its requests failing, as its bucket's may: begun again by the next fork, or
-                // opening, or collector, that wants it.
-                if let Err(Error::Lost(_) | Error::Corrupt(_)) = result {
-                    self.violation(format!("host {host}'s mirror: {result:?}"));
-                }
-            }
             Event::VersionDropped { id, result, host, session } => {
                 trace!("version {id} dropped: {result:?}", id = Short(id));
                 let cut = self.versions.get_mut(&id).unwrap();
@@ -857,7 +759,6 @@ impl World {
             Ok(()) => {
                 let found = self.new_cell(Some(restore.origin), restore.base);
                 self.cells.insert(child, found);
-                self.spawn_mirror(restore.host, child, Some(restore.origin));
             }
             // The version went, or the fork was given up on: its host deletes it. cladefs: or its
             // cell's take stayed mid-way through the fork's trusted reads of it, waited out a few
@@ -1105,9 +1006,6 @@ impl World {
         session.lineage = lineage;
         session.guest = Guest { head, held, written: BTreeMap::new(), next_sequence };
         session.cell = Some(open_cell);
-        // cladefs: its host begins the mirror of the version it was forked from, if any, as
-        // `upload::open` does, the host that forked it perhaps dead before it did (TASK-633.8).
-        self.spawn_mirror(host, cell, None);
     }
 
     /// `cell`'s cell on `host` did not open, for `failure`: its log diverged, another writer's
@@ -1557,12 +1455,6 @@ impl World {
                 running.abort();
             }
         }
-        // cladefs: its mirrors, their pins left to go stale, and what its process knew of them
-        // (TASK-633.8).
-        for (_, running) in std::mem::take(&mut self.hosts[host].mirrors) {
-            running.abort();
-        }
-        self.hosts[host].known = Default::default();
     }
 
     /// `child`, a fork of a version that failed, or a crash left, goes as its host's cleanup
@@ -1590,46 +1482,6 @@ impl World {
             events.borrow_mut().push(Event::Restored { child, result });
         });
         self.restores.get_mut(&child).unwrap().running = Some(running);
-    }
-
-    /// cladefs: host `host`'s mirror into its bucket of the version `child` was forked from:
-    /// `origin`, or as `child`'s head names it (`bucket_cell::mirror::wanted`, TASK-633.8), as the
-    /// child's fork on the host, or its cell's opening there, begins it; stopped by the host's
-    /// crash. Nothing without regions.
-    fn spawn_mirror(&mut self, host: usize, child: u64, origin: Option<Origin>) {
-        if self.profile.regions == 0 {
-            return;
-        }
-        let (id, number) = (self.id(), self.region_of(host));
-        trace!(
-            "host {host}: mirror {id} of the version {child} was forked from, {origin:?}",
-            child = Short(child)
-        );
-        let (bucket, events) = (self.host_bucket(host), self.events.clone());
-        // Its turn taken as it is asked for, a fork's, as `ObjectBucket::mirror_wanted` takes it;
-        // an opening's once it read the child's head, as `ObjectBucket::mirror_for` does.
-        let known = self.hosts[host].known.clone();
-        let taken = origin.map(|origin| (origin, known.turn(origin)));
-        let running = self.spawn(async move {
-            let child = sim_cell(child);
-            let result = async {
-                let (origin, turn) = match taken {
-                    Some(taken) => taken,
-                    None => {
-                        let head = bucket_cell::head::get(&*bucket, child).await?;
-                        let Some(origin) = head.and_then(|head| head.origin()) else {
-                            return Ok(None);
-                        };
-                        (origin, known.turn(origin))
-                    }
-                };
-                let Some(turn) = turn else { return Ok(None) };
-                turn.mirror(&*bucket, &*bucket.own(), number, child, origin).await
-            };
-            let result = result.await;
-            events.borrow_mut().push(Event::Mirrored { host, id, result });
-        });
-        self.hosts[host].mirrors.insert(id, running);
     }
 
     /// cladefs: a cell's writer cuts a version (doc-18, TASK-476), its cell quiescent, its guest
@@ -1856,28 +1708,12 @@ impl World {
         }
         let id = self.id();
         let (bucket, events) = (self.bucket.clone(), self.events.clone());
-        // cladefs: a region's collector, of its own bucket (TASK-633.10).
-        let bucket = match self.profile.regions {
-            0 => bucket,
-            regions => bucket.at(self.rng.random_range(1..=regions)),
-        };
         let cells: Vec<u64> = self.cells.keys().copied().collect();
         let one_cell = self.profile.one_cell;
         let cell = (!cells.is_empty() && one_cell > 0.0 && self.rng.random_bool(one_cell))
             .then(|| sim_cell(cells[self.rng.random_range(0..cells.len())]));
         let handle = self.spawn(async move {
             let result = match cell {
-                // cladefs: a region's collector passes over copies of other buckets' cells as
-                // copies (`collect_copy`), never as cells of its own (board 10446).
-                Some(cell)
-                    if bucket.home() != 0
-                        && layout::routed_to(&cell.prefix())
-                            .is_some_and(|of| of != bucket.home()) =>
-                {
-                    collector::Collector::new()
-                        .collect_copy(&*bucket, &*bucket.own(), bucket.home(), cell)
-                        .await
-                }
                 Some(cell) => collector::collect_cell(&*bucket, cell, id).await,
                 None => sweep(&bucket, id).await,
             };
@@ -2044,25 +1880,9 @@ impl World {
             layout::kind(key_of(stored))
         }
         let reference = |key: &&String| matches!(kind(key), layout::Kind::Reference { .. });
-        // The collector's leases, its own, which it reports not. cladefs: and the pins and holds of
-        // mirrors, theirs, which a pass over a copy deletes, or a mirror it begins again lets go,
-        // and the marks of references retired in a copy (TASK-633.8), unreported:
-        // [`bucket_cell::testing::uncollected_copies`] checks them.
-        let copy = |stored: &str| {
-            let region = stored.strip_prefix('@').and_then(|rest| rest.split_once('/'));
-            let region = region.and_then(|(region, _)| region.parse::<u16>().ok());
-            layout::routed_to(key_of(stored)).is_some_and(|of| Some(of) != region)
-        };
-        let lease = |key: &&String| match kind(key) {
-            layout::Kind::CollectorLease { .. } | layout::Kind::Pin { .. } => true,
-            layout::Kind::Hold { .. } => true,
-            layout::Kind::Retired { .. } => copy(key),
-            _ => false,
-        };
+        let lease = |key: &&String| matches!(kind(key), layout::Kind::CollectorLease { .. });
         let gone = || before.keys().filter(|key| !after.contains(*key) && !lease(key));
         let retired = gone().filter(reference).count();
-        let markers = gone().filter(|key| matches!(kind(key), layout::Kind::Mirror { .. }));
-        *self.mirrored.entry("collected").or_default() += markers.count();
         let expected = |reported: &collector::Report| collector::Report {
             deleted: gone().filter(|key| !reference(key)).count(),
             retired: reported.retired.max(retired),
@@ -2177,14 +1997,6 @@ impl World {
         for left in block_on(bucket_cell::testing::uncollected(&direct)) {
             self.violation(left);
         }
-        // cladefs: and what each region's bucket keeps of other buckets' cells (TASK-633.8).
-        for region in (1..=self.profile.regions).collect::<Vec<_>>() {
-            let (routed, own) =
-                (Direct(self.bucket.at(region)), Direct(self.bucket.at(region).own()));
-            for left in block_on(bucket_cell::testing::uncollected_copies(&routed, &own, region)) {
-                self.violation(left);
-            }
-        }
     }
 
     fn complete(&mut self) {
@@ -2193,14 +2005,6 @@ impl World {
             return;
         }
         let index = self.rng.random_range(0..waiting);
-        // cladefs: a request to another region's bucket takes longer than one to its asker's own:
-        // passed over, at times, its turn going by (TASK-633.10).
-        if self.profile.regions > 0
-            && self.bucket.crosses(index)
-            && self.rng.random_bool(CROSSING_WAITS)
-        {
-            return;
-        }
         let roll: f64 = self.rng.random();
         let fault = if !self.faults {
             Fault::None
@@ -2241,38 +2045,20 @@ impl World {
         (0..len).map(|i| (seed.rotate_left(i as u32 % 64) >> 3) as u8 ^ i as u8).collect()
     }
 
-    /// cladefs: a new cell's ID, in the bucket of region `region` if the world has regions
-    /// ([`Profile::regions`]).
-    fn cell_id(&mut self, region: u16) -> u64 {
-        let id = self.id();
-        match self.profile.regions {
-            0 => id,
-            _ => u64::from(region) << 48 | id,
-        }
+    fn cell_id(&mut self, _region: u16) -> u64 {
+        self.id()
     }
 
-    /// cladefs: the bucket as host `host` asks it, of its region's ([`Profile::regions`]).
-    fn host_bucket(&self, host: usize) -> Arc<SimBucket> {
-        match self.profile.regions {
-            0 => self.bucket.clone(),
-            _ => self.bucket.at(self.region_of(host)),
-        }
+    fn host_bucket(&self, _host: usize) -> Arc<SimBucket> {
+        self.bucket.clone()
     }
 
-    /// cladefs: the bucket as a host of the region of `cell`'s bucket asks it.
-    fn cell_bucket(&self, cell: u64) -> Arc<SimBucket> {
-        match self.profile.regions {
-            0 => self.bucket.clone(),
-            _ => self.bucket.at(bucket_cell::objectid::bucket_of(cell).max(1)),
-        }
+    fn cell_bucket(&self, _cell: u64) -> Arc<SimBucket> {
+        self.bucket.clone()
     }
 
-    /// cladefs: the region of host `host`'s bucket ([`Profile::regions`]).
-    fn region_of(&self, host: usize) -> u16 {
-        match self.profile.regions {
-            0 => 0,
-            regions => 1 + (host % usize::from(regions)) as u16,
-        }
+    fn region_of(&self, _host: usize) -> u16 {
+        0
     }
 
     fn id(&mut self) -> u64 {
@@ -2651,35 +2437,17 @@ impl World {
 
     // The end.
 
-    /// Runs a sweep of the collector over every cell, alone, and checks what
-    /// it reports it did ([`World::check_report`]): what it reported, if it did.
-    /// cladefs: with regions, a sweep of each region's bucket in turn, by a collector of its own,
-    /// as each region runs its own (TASK-633.10): what they deleted, all told.
     fn sweep_alone(&mut self) -> Option<collector::Report> {
-        let mut all = collector::Report::default();
-        for bucket in self.region_buckets() {
-            let report = self.sweep_alone_in(bucket)?;
-            all.deleted += report.deleted;
-        }
-        Some(all)
+        self.sweep_alone_in(self.bucket.clone())
     }
 
-    /// cladefs: the bucket of each region, as a host of it asks: the one bucket without regions.
-    fn region_buckets(&self) -> Vec<Arc<SimBucket>> {
-        match self.profile.regions {
-            0 => vec![self.bucket.clone()],
-            regions => (1..=regions).map(|region| self.bucket.at(region)).collect(),
-        }
-    }
-
-    /// A sweep of `bucket` alone ([`World::sweep_alone`]), checked against what every region's
-    /// bucket holds before and after.
+    /// A sweep of `bucket` alone ([`World::sweep_alone`]), checked against what the bucket holds
+    /// before and after.
     fn sweep_alone_in(&mut self, bucket: Arc<SimBucket>) -> Option<collector::Report> {
         self.bucket.advance(self.profile.ticks + 1);
         let id = self.id();
         let reported = Rc::new(RefCell::new(None));
         let report = reported.clone();
-        // Every region's objects, by where each is kept.
         let before = self.bucket.sizes();
         self.spawn(async move {
             *report.borrow_mut() = Some(sweep(&bucket, id).await);
@@ -2697,15 +2465,7 @@ impl World {
     async fn quiesce(&mut self) {
         trace!("quiescing");
         self.faults = false;
-        for region in std::mem::take(&mut self.down) {
-            self.bucket.down(region, false);
-        }
         self.settle();
-        // cladefs: long enough that the pins of mirrors a crash stopped are stale, which the next
-        // opening of a child, or collector, takes over (TASK-633.8).
-        if self.profile.regions > 0 {
-            self.bucket.advance(bucket_cell::mirror::PIN_STALE + 1);
-        }
         // Forks of versions a crash stopped, or a lost disk left with no host: deleted.
         let stopped = self.restores.keys().copied().collect::<Vec<_>>();
         for child in stopped {

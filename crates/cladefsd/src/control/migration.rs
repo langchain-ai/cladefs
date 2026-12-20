@@ -137,19 +137,21 @@ impl Control {
             }
             let bucket = storage::daemon_bucket_on(&self.daemon).map_err(status)?;
             let what = format!("decommissioning host {said}");
-            let auth = bucket_cell::events::authority_writable(&bucket)
+            bucket_cell::gates::check_writable_or_reread(&*bucket)
                 .await
                 .map_err(|err| bucket_status(&what, err))?;
-            let buckets = cladefs_core::caller::until_gone(bucket.ephemeral_buckets())
-                .await
-                .ok_or_else(|| status(Errno::ECONNABORTED))?
-                .map_err(|err| bucket_status(&what, err))?;
+            let buckets = cladefs_core::caller::until_gone(
+                bucket_cell::lifecycle::ephemeral_buckets(&*bucket),
+            )
+            .await
+            .ok_or_else(|| status(Errno::ECONNABORTED))?
+            .map_err(|err| bucket_status(&what, err))?;
             let decommissioning =
                 bucket_cell::lifecycle::decommission(&*bucket, &buckets, incarnation, most);
             let done = decommissioning.await.map_err(|err| bucket_status(&what, err))?;
             let bucket_cell::lifecycle::Decommissioned { retired, left } = done;
             bucket_cell::events::publish(
-                &*auth,
+                &*bucket,
                 bucket_cell::events::Publish::HostDecommissioned(incarnation),
             )
             .await
@@ -172,10 +174,12 @@ impl Control {
         let listed = async {
             let bucket = storage::daemon_bucket_on(&self.daemon).map_err(status)?;
             let what = "listing the ephemeral cells' hosts";
-            let buckets = cladefs_core::caller::until_gone(bucket.ephemeral_buckets())
-                .await
-                .ok_or_else(|| status(Errno::ECONNABORTED))?
-                .map_err(|err| bucket_status(what, err))?;
+            let buckets = cladefs_core::caller::until_gone(
+                bucket_cell::lifecycle::ephemeral_buckets(&*bucket),
+            )
+            .await
+            .ok_or_else(|| status(Errno::ECONNABORTED))?
+            .map_err(|err| bucket_status(what, err))?;
             let hosts = cladefs_core::caller::until_gone(bucket_cell::lifecycle::ephemeral_hosts(
                 &*bucket, &buckets,
             ))

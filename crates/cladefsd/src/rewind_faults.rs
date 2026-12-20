@@ -46,8 +46,6 @@ const SAFE_YIELD_FAILPOINTS: &[&str] = &[
     "direct::bypass",
     "local::update_checked",
     "local::update_held",
-    "mirror::copying",
-    "mirror::moved",
     // cladefs_core (10)
     "open_cell::closing",
     "fork::uploaded",

@@ -977,7 +977,6 @@ RULES = [
     (flat_refs_list, [
         "writer-cleanup-flat-lists-refs",
         "collector-stale-pin-relist-flat-lists-refs",
-        "collector-has-references-flat-lists-refs",
         "collector-needing-flat-lists-refs",
     ]),
     (unconfined_spawn, []),

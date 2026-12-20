@@ -115,33 +115,29 @@ async fn stored_once(bucket: &impl Bucket) -> Result<Option<Stored>, Error> {
     stored_by(|key| once(bucket, key)).await
 }
 
-/// Holds `member`, a bucket opened before, to this build's write floor
-/// (`OLDEST_WRITABLE_STORAGE`). A level only rises, so a handle whose opening loaded its gates
-/// (`loads_gates`) and holds them at or above the floor is asked nothing. Else its gates are read
-/// again, once, and the write goes by what they say: a bucket ratcheted since it was opened is
-/// written with no restart.
+/// Holds `bucket`, a bucket opened before, to this build's write floor
+/// (`OLDEST_WRITABLE_STORAGE`). A level only rises, so a handle already at or above the floor asks
+/// nothing. Else its gates are read again, once, and the write goes by what they say: a bucket
+/// ratcheted since it was opened is written with no restart.
 ///
 /// What is read goes into the handle by [`Ratchet::advance`], never stored over it: the answer of
 /// a read that was long in coming, from before a ratchet, lowers nothing a later answer raised
 /// (review 1464), as it would for every other user of the handle.
 #[cfg(feature = "full")]
-pub(crate) async fn check_member_writable(
-    member: &impl Bucket,
-    loads_gates: bool,
-) -> Result<(), Error> {
-    let cached = member.ratchet().storage();
-    if loads_gates && cached >= formats::gates::OLDEST_WRITABLE_STORAGE {
+pub async fn check_writable_or_reread(bucket: &impl Bucket) -> Result<(), Error> {
+    let cached = bucket.ratchet().storage();
+    if cached >= formats::gates::OLDEST_WRITABLE_STORAGE {
         return Ok(formats::gates::check_writable_storage(cached)?);
     }
-    match stored_once(member).await? {
+    match stored_once(bucket).await? {
         Some(stored) => {
             let gates = stored.validate_readable()?;
             gates.check_writable()?;
-            member.ratchet().advance(gates)?;
+            bucket.ratchet().advance(gates)?;
             Ok(())
         }
-        // No gates of its own: at the level its handle holds, a pre-ratchet bucket's the oldest.
-        None => Ok(formats::gates::check_writable_storage(member.ratchet().storage())?),
+        // No gates of its own: at the level its handle holds.
+        None => Ok(formats::gates::check_writable_storage(bucket.ratchet().storage())?),
     }
 }
 
@@ -323,26 +319,6 @@ pub async fn ensure_formatted(bucket: &impl Bucket) -> Result<Gates, Error> {
     .to)
 }
 
-/// Monotonically copies `gates` to `bucket` unless it already holds versions at or above `gates`
-/// in both knobs (never regresses either knob); an empty bucket's are `gates`.
-pub async fn spread(gates: Gates, bucket: &impl Bucket) -> Result<(), Error> {
-    gates.validate()?;
-    update(bucket, gates, false, |existing| Ok(existing.merge_monotonic(gates))).await.map(drop)
-}
-
-/// Like [`spread`], checking first that `bucket`'s identity matches `entry` so ratcheting a
-/// cluster never advances an unrelated bucket if a recorded member URL was repointed (board
-/// 16294, review 662 #4169).
-#[cfg(feature = "full")]
-pub async fn spread_to(
-    gates: Gates,
-    entry: &crate::identity::Entry,
-    bucket: &impl Bucket,
-) -> Result<(), Error> {
-    crate::identity::verified(entry, crate::identity::get(bucket).await?)?;
-    spread(gates, bucket).await
-}
-
 /// Monotonically advances `bucket`'s gates for `storage` and/or `removed_fxfs` ([`update`]):
 /// never lowering either knob, refusing to. Works on buckets below this build's write floor so
 /// operators can raise them with `cladefsctl ratchet`.
@@ -353,34 +329,6 @@ pub async fn ratchet(
 ) -> Result<Ratcheted, Error> {
     update(bucket, Gates::current(), false, |gates| Ok(gates.ratchet(storage, removed_fxfs)?.0))
         .await
-}
-
-/// The buckets of `registry` a ratchet of the bucket numbered `own` spreads its gates to
-/// ([`spread_to_member`]): every other one it records a URL of.
-#[cfg(feature = "full")]
-pub fn members(
-    registry: &crate::identity::Registry,
-    own: u16,
-) -> impl Iterator<Item = &crate::identity::Entry> {
-    (registry.buckets.iter())
-        .filter(move |entry| entry.number != own && entry.details.url.is_some())
-}
-
-/// Spreads `gates` to the member bucket `entry` records, as `home` reaches it
-/// ([`RoutedBucket::numbered`](crate::routed::RoutedBucket::numbered)): checked to be the bucket
-/// `entry` records ([`spread_to`]), its gates advanced monotonically, then `home`'s handle of it
-/// advanced too, so that what `home`'s host writes there next is gated as the bucket now is
-/// (`cladefsctl ratchet`; a daemon's `[bucket] ratchet = "latest"`, board 17383).
-#[cfg(feature = "full")]
-pub async fn spread_to_member<B: Bucket>(
-    gates: Gates,
-    home: &crate::routed::RoutedBucket<B>,
-    entry: &crate::identity::Entry,
-) -> Result<(), Error> {
-    let member = home.numbered(entry.number).await?;
-    spread_to(gates, entry, &*member).await?;
-    member.ratchet().advance(gates)?;
-    Ok(())
 }
 
 /// Loads `bucket`'s gates and installs them into `ratchet`, writing nothing, for a read-only tool
@@ -456,22 +404,6 @@ pub async fn load_or_format_empty(bucket: &impl Bucket, ratchet: &Ratchet) -> Re
             Ok(true)
         }
     }
-}
-
-/// Single-shot version of [`load_for_host`] for reaching another bucket in a multi-bucket
-/// registry (`Registered::reach`, board 15151): asks once (never retrying an unreachable bucket
-/// forever, board 5528), and fails hard on unsupported, unreadable `storage_versions`, or missing
-/// (pre-ratchet) gates. Does not enforce the write floor here so read-only opens and `cladefsctl
-/// ratchet` spreading can still reach older readable member buckets.
-#[cfg(feature = "full")]
-pub(crate) async fn load_once_for_host(
-    bucket: &impl Bucket,
-    ratchet: &Ratchet,
-) -> Result<Gates, Error> {
-    let stored = stored_once(bucket).await?.ok_or_else(pre_ratchet_error)?;
-    let gates = stored.validate_readable()?;
-    ratchet.load(gates)?;
-    Ok(gates)
 }
 
 /// Single-shot version of [`load_for_host`] for URL-opened buckets (`host_cell::bucket_on`,
@@ -707,7 +639,6 @@ mod tests {
                 load_for_host(&pre_ratchet, &probe).await.map(drop),
                 load_for_writer(&pre_ratchet, &probe).await.map(drop),
                 load_or_format_empty(&pre_ratchet, &probe).await.map(drop),
-                load_once_for_host(&pre_ratchet, &probe).await.map(drop),
                 load_once_or_empty(&pre_ratchet, &probe).await.map(drop),
                 ratchet(&pre_ratchet, Some(CURRENT_STORAGE), None).await.map(drop),
             ] {
@@ -739,7 +670,6 @@ mod tests {
                 load_for_host(&old_bucket, &probe).await.map(drop),
                 load_for_writer(&old_bucket, &probe).await.map(drop),
                 load_or_format_empty(&old_bucket, &probe).await.map(drop),
-                load_once_for_host(&old_bucket, &probe).await.map(drop),
                 load_once_or_empty(&old_bucket, &probe).await.map(drop),
                 ratchet(&old_bucket, Some(CURRENT_STORAGE), None).await.map(drop),
             ] {
@@ -755,7 +685,7 @@ mod tests {
                     "storage-5 bucket must be refused, got {res:?}"
                 );
             }
-            // identity::format and identity::add also refuse pre-ratchet and storage-5 buckets.
+            // identity::format also refuses pre-ratchet and storage-5 buckets.
             assert!(matches!(
                 identity::format(&pre_ratchet, &identity::Details::default()).await,
                 Err(Error::Gates(formats::GateError::IncompatibleGate {
@@ -766,22 +696,6 @@ mod tests {
             ));
             assert!(matches!(
                 identity::format(&old_bucket, &identity::Details::default()).await,
-                Err(Error::Gates(formats::GateError::IncompatibleGate {
-                    knob: "storage",
-                    gated: 5,
-                    ..
-                }))
-            ));
-            let good_root = memory();
-            identity::format(&good_root, &identity::Details::default()).await.unwrap();
-            assert!(matches!(
-                identity::add(
-                    &good_root,
-                    &identity::Details::default(),
-                    &old_bucket,
-                    identity::Details { url: Some("memory:///old".into()), ..Default::default() },
-                )
-                .await,
                 Err(Error::Gates(formats::GateError::IncompatibleGate {
                     knob: "storage",
                     gated: 5,
@@ -825,7 +739,7 @@ mod tests {
             let cut_short = memory();
             bucket::create(&cut_short, layout::FORMATS, at(6).encode()).await.unwrap();
             assert_eq!(get(&cut_short).await.unwrap(), Some(at(6)));
-            spread(at(8), &cut_short).await.unwrap();
+            ratchet(&cut_short, Some(8), None).await.unwrap();
             let (metadata, version) = held(&cut_short).await;
             assert_eq!(metadata.gates(), at(8));
             assert_eq!((metadata.storage_versions, version), (BTreeSet::from([6, 8]), MOVED));
@@ -853,7 +767,7 @@ mod tests {
     }
 
     #[test]
-    fn format_bucket_writes_gates_and_add_bucket_copies_them() {
+    fn format_bucket_writes_gates_and_poller_tracks_changes() {
         block_on(async {
             let root = memory();
             let _ = identity::format(&root, &identity::Details::default()).await.unwrap();
@@ -861,18 +775,6 @@ mod tests {
             // This build's, as the tests' knob says it (`CLADEFS_TEST_STORAGE`, board 16382).
             let storage = crate::object_bucket::default_ratchet().storage();
             assert_eq!(initial, Gates { storage, ..Gates::current() });
-
-            // Adding a member bucket copies root's gates.
-            let member = memory();
-            let _ = identity::add(
-                &root,
-                &identity::Details::default(),
-                &member,
-                identity::Details { url: Some("memory:///member".into()), ..Default::default() },
-            )
-            .await
-            .unwrap();
-            assert_eq!(get(&member).await.unwrap(), Some(initial));
 
             // Poller returns gates once, then None on 304 Not Modified.
             let mut poller = Poller::new();
@@ -893,28 +795,6 @@ mod tests {
             // Downgrade is refused by ratchet().
             let err = self::ratchet(&root, Some(0), None).await.unwrap_err();
             assert!(matches!(err, Error::Gates(formats::GateError::CannotDowngrade { .. })));
-
-            // Board 16294: spread_to refuses to advance an unrelated older bucket when a recorded
-            // member URL has been repointed.
-            let reg = identity::registry(&root).await.unwrap().unwrap();
-            let member_entry = reg.bucket(2).unwrap();
-            let unrelated = memory();
-            let old_gates = Gates {
-                storage: formats::gates::OLDEST_WRITABLE_STORAGE,
-                removed_fxfs: formats::gates::OLDEST_REMOVED_FXFS,
-            };
-            bucket::create(&unrelated, layout::FORMATS, old_gates.encode()).await.unwrap();
-            let _ = identity::format(&unrelated, &identity::Details::default()).await.unwrap();
-            let err = spread_to(Gates::current(), member_entry, &unrelated).await.unwrap_err();
-            assert!(
-                matches!(err, Error::Mismatched { number: 2, found: Some(1) }),
-                "expected Mismatched, got {err:?}"
-            );
-            assert_eq!(
-                get(&unrelated).await.unwrap(),
-                Some(old_gates),
-                "unrelated bucket's gates must remain untouched when identity verification fails"
-            );
         });
     }
 
@@ -984,13 +864,13 @@ mod tests {
 
         // Asked and answered at the floor, its answer not yet read.
         let mut context = Context::from_waker(futures::task::noop_waker_ref());
-        let mut late = std::pin::pin!(check_member_writable(&*sim, true));
+        let mut late = std::pin::pin!(check_writable_or_reread(&*sim));
         assert!(late.as_mut().poll(&mut context).is_pending());
         sim.complete(0, Fault::None);
 
         // The bucket is ratcheted again, and a second read finds it so.
         sim.served(put(CURRENT_STORAGE)).0.unwrap();
-        sim.served(check_member_writable(&*sim, true)).0.unwrap();
+        sim.served(check_writable_or_reread(&*sim)).0.unwrap();
         assert_eq!(sim.ratchet().storage(), CURRENT_STORAGE);
 
         // The first, read now, may write, and lowers nothing.

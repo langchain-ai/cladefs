@@ -132,12 +132,12 @@ pub(super) fn cell_dir_key(path: &Path) -> PathBuf {
 }
 
 #[cfg(all(any(test, feature = "testing"), not(madsim)))]
-pub fn daemon_bucket() -> Result<Arc<bucket_cell::object_bucket::RoutedBucket>, Errno> {
+pub fn daemon_bucket() -> Result<Arc<bucket_cell::object_bucket::ObjectBucket>, Errno> {
     daemon_bucket_on(Daemon::process())
 }
 
 #[cfg(all(test, target_os = "linux", not(madsim)))]
-pub(super) fn use_bucket(bucket: impl Into<Arc<bucket_cell::object_bucket::RoutedBucket>>) {
+pub(super) fn use_bucket(bucket: impl Into<Arc<bucket_cell::object_bucket::ObjectBucket>>) {
     crate::storage::use_bucket_on(Daemon::process(), bucket);
 }
 
