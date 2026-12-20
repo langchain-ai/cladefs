@@ -1711,6 +1711,99 @@ fn a_local_fork_whose_making_is_not_kept_is_not_made() {
     assert!(made.is_empty(), "a fork never told made left cells behind: {made:?}");
 }
 
+/// Regression: a staged cell's background root making holds its staging `Dir` handle; once
+/// `DiskPool::commit_staged` renames `staging -> canonical`, `Ended::ended` must remove the
+/// making record in the canonical directory rather than retrying `sync_dir` on the stale staging
+/// path forever, and removing an unmade staged directory must let its making exit cleanly.
+#[test]
+fn staged_cell_making_record_is_removed_after_commit_staged() {
+    use crate::cells;
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::{Duration, Instant};
+    host();
+    let daemon = crate::Daemon::process();
+    let dir = tempfile::tempdir().unwrap();
+    let root = host_fs::canonicalize(dir.path()).unwrap();
+    let disks = root.join("disk");
+    daemon.configure_disks(std::slice::from_ref(&disks)).unwrap();
+    let pool = Arc::clone(daemon.disk_pool().unwrap());
+    let disk = pool.pick_disk().unwrap();
+
+    // Pause root_making right before Ended::ended so commit_staged deterministically renames
+    // staging -> canonical while the making record is still pending removal.
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let entered = Mutex::new(Some(entered_tx));
+    let release = Mutex::new(release_rx);
+    fail::cfg_callback("upload::making_root", move || {
+        if let Some(tx) = entered.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        let _ = release.lock().unwrap().recv_timeout(Duration::from_secs(10));
+    })
+    .unwrap();
+
+    let staging = crate::disks::DiskPool::staging_path(&disk, 0).unwrap();
+    let cell = control(cells::create(
+        daemon,
+        staging.clone(),
+        1 << 24,
+        cladefs_core::CellId { tenant: 0, id: 0 },
+        (None, bucket_cell::cell::Kind::Disk, None, false),
+    ))
+    .unwrap();
+    entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(staging.join(local_cell::making_record::MAKING).exists());
+
+    let final_path =
+        pool.commit_staged(daemon.host.local(), &disk, cell, &staging).unwrap();
+    local_cell::made_host_on(daemon.host.local(), &final_path).unwrap();
+    assert!(!staging.exists());
+    assert!(final_path.join(local_cell::making_record::MAKING).exists());
+
+    fail::remove("upload::making_root");
+    let _ = release_tx.send(());
+
+    control(cells::sync(daemon, final_path.clone())).unwrap();
+    assert!(
+        !final_path.join(local_cell::making_record::MAKING).exists(),
+        "making record was left behind in the renamed canonical cell directory"
+    );
+
+    // Also verify discarding an unmade staged directory stops its in-flight making cleanly.
+    let (entered2_tx, entered2_rx) = mpsc::channel();
+    let (release2_tx, release2_rx) = mpsc::channel();
+    let entered2 = Mutex::new(Some(entered2_tx));
+    let release2 = Mutex::new(release2_rx);
+    fail::cfg_callback("upload::making_root", move || {
+        if let Some(tx) = entered2.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        let _ = release2.lock().unwrap().recv_timeout(Duration::from_secs(10));
+    })
+    .unwrap();
+
+    let staging2 = crate::disks::DiskPool::staging_path(&disk, 0).unwrap();
+    let _cell2 = control(cells::create(
+        daemon,
+        staging2.clone(),
+        1 << 24,
+        cladefs_core::CellId { tenant: 0, id: 0 },
+        (None, bucket_cell::cell::Kind::Disk, None, false),
+    ))
+    .unwrap();
+    entered2_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    local_cell::remove_dir_all_on(daemon.host.local(), &staging2).unwrap();
+    fail::remove("upload::making_root");
+    let _ = release2_tx.send(());
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while daemon.host.local().pending_makings() > 0 {
+        assert!(Instant::now() < deadline, "making did not settle after staged dir removal");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// Every file under `dir`, at any depth.
 fn walkdir(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut found = Vec::new();

@@ -230,6 +230,19 @@ pub fn remove<D: Dir>(dir: &D) -> Result<(), Error> {
     dir.sync_dir("").context("syncing the cell's directory, its making record removed")
 }
 
+/// Removes the making record at host path `dir_path` (used when a staged cell directory was
+/// renamed to its canonical path while its making was still in flight) and syncs `dir_path`.
+pub async fn remove_at(dir_path: &std::path::Path) -> Result<(), Error> {
+    match host_fs::aio::remove_file(dir_path.join(MAKING)).await {
+        // Gone already: what is left is its removal's sync.
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        removed => removed.context("removing the cell's making record")?,
+    }
+    host_fs::aio::sync_dir(dir_path)
+        .await
+        .context("syncing the cell's directory, its making record removed")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

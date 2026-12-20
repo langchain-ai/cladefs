@@ -486,6 +486,7 @@ impl DiskPool {
     /// acknowledges the cell, registers it in the index, and returns the final path.
     pub(crate) fn commit_staged(
         &self,
+        local: &local_cell::Host,
         disk: &ManagedDisk,
         cell: CellId,
         staging: &Path,
@@ -501,6 +502,7 @@ impl DiskPool {
             );
             CommitStagedError::NotPublished(Errno::EIO)
         })?;
+        local_cell::move_making_dir_on(local, cell, staging, &final_path);
         if bucket_cell::buggify_fault!("disks::commit_staged_sync", 0.10) {
             return Err(CommitStagedError::PublishedSyncFailed { final_path, errno: Errno::EIO });
         }

@@ -149,6 +149,12 @@ pub trait Dir: Send + Sync + 'static {
     /// Makes the directory's entries durable: the files created and removed in it.
     fn sync_dir(&self, path: &str) -> io::Result<()>;
 
+    /// The directory's path on its host, if it is one (`DiskDir`), so a background making's record
+    /// removal follows the directory if its daemon renames it from staging to its canonical path.
+    fn host_path(&self) -> Option<PathBuf> {
+        None
+    }
+
     /// Makes everything synced durable, past any cache the host's storage keeps.
     fn barrier(&self) -> io::Result<()>;
 
@@ -618,6 +624,10 @@ impl Dir for DiskDir {
         }
     }
 
+    fn host_path(&self) -> Option<PathBuf> {
+        Some(self.path.clone())
+    }
+
     /// Takes the directory, counted, each `HostDir` of it taking it once: what is taken in this
     /// process another opening of it here shares, as a cell's uploader stopping, which holds it
     /// ([`LocalCell::hold_dir`](crate::LocalCell::hold_dir)), and its cell's next opening do;
@@ -878,6 +888,10 @@ macro_rules! delegate_dir_passthrough {
     () => {
         fn sync_dir(&self, path: &str) -> io::Result<()> {
             self.shared.dir.sync_dir(path)
+        }
+
+        fn host_path(&self) -> Option<std::path::PathBuf> {
+            self.shared.dir.host_path()
         }
 
         fn barrier(&self) -> io::Result<()> {

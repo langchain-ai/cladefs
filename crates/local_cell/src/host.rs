@@ -1745,12 +1745,23 @@ async fn delete_host_inner(
 /// [`DESCRIPTION`]'s, `.deleted` after it.
 pub(crate) const DELETED: &str = "store.deleted";
 
+/// Updates any in-flight making of `cell` on `host` whose directory was renamed from `from` to
+/// `to` (such as staging publication via `DiskPool::commit_staged`) so its making-record removal
+/// targets the canonical path.
+pub fn move_making_dir_on(host: &Host, cell: CellId, from: &Path, to: &Path) {
+    host.takings.move_making_dir(cell, from, to);
+}
+
 /// Removes a directory (such as a staging directory that may have been opened as a [`HostDir`])
 /// and forgets its footprint and durability deferral on `host` so subsequent inode reuse never
 /// inherits a stale footprint entry (board 16199).
 pub fn remove_dir_all_on(host: &Host, path: &Path) -> std::io::Result<()> {
     crate::deferral::forget_on(host, path);
-    crate::footprint::removing_io_on(host, path, || host_fs::remove_dir_all(path))
+    let removed = crate::footprint::removing_io_on(host, path, || host_fs::remove_dir_all(path));
+    if matches!(host_fs::exists(path), Ok(false)) {
+        host.takings.remove_making_dir(path);
+    }
+    removed
 }
 
 /// Removes the directory of the cell at `cell_dir` on `host`, unless it went already: whole, or so
@@ -1763,6 +1774,7 @@ pub fn remove_cell_dir_on(host: &Host, cell_dir: &Path) -> Result<(), Error> {
     // next is what it is. Known gone alone: a `stat` failing leaves it unmade.
     if matches!(host_fs::exists(cell_dir), Ok(false)) {
         host.left_unmade.lock().unwrap().remove(&crate::deferral::key(cell_dir));
+        host.takings.remove_making_dir(cell_dir);
     }
     removed
 }
@@ -1778,6 +1790,7 @@ pub fn remove_unmade_local_only_on(host: &Host, cell_dir: &Path) -> Result<(), E
         crate::footprint::removing_on(host, cell_dir, || remove_unmade_local_only(cell_dir, false));
     if matches!(host_fs::exists(cell_dir), Ok(false)) {
         host.left_unmade.lock().unwrap().remove(&crate::deferral::key(cell_dir));
+        host.takings.remove_making_dir(cell_dir);
     }
     removed
 }
@@ -1791,6 +1804,7 @@ pub fn remove_unmade_local_only_force_on(host: &Host, cell_dir: &Path) -> Result
         crate::footprint::removing_on(host, cell_dir, || remove_unmade_local_only(cell_dir, true));
     if matches!(host_fs::exists(cell_dir), Ok(false)) {
         host.left_unmade.lock().unwrap().remove(&crate::deferral::key(cell_dir));
+        host.takings.remove_making_dir(cell_dir);
     }
     removed
 }
