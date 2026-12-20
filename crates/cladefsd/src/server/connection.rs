@@ -440,12 +440,13 @@ pub(super) async fn run_connection(
 
 /// Requests awaiting an acknowledgement from the VM process, closed when receiving ends.
 pub(super) struct Waiters<T> {
-    replies: SharedLock<Mutex<Option<HashMap<u64, tokio::sync::oneshot::Sender<T>>>>>,
+    replies:
+        SharedLock<Mutex<Option<std::collections::BTreeMap<u64, tokio::sync::oneshot::Sender<T>>>>>,
 }
 
 impl<T> Waiters<T> {
     pub(super) fn new(name: &'static str) -> Self {
-        Self { replies: SharedLock::new(name, Mutex::new(Some(HashMap::new()))) }
+        Self { replies: SharedLock::new(name, Mutex::new(Some(std::collections::BTreeMap::new()))) }
     }
 
     #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]

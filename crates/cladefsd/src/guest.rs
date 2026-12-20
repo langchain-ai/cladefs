@@ -14,13 +14,13 @@ use crate::codec::{Data, Forked, Opened, Opening, ReadInto, Request, Told};
 use crate::wire::{AsyncReceiver, AsyncSender, Header, Message, REPLY};
 use bucket_cell::cell::Kind;
 use cladefs_core::{Commit, Errno, ExtentId, WriteBarriers};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// The replies a guest waits for, by the IDs of their requests; none once its connection went.
-type Waiting = Arc<Mutex<Option<HashMap<u64, futures::channel::oneshot::Sender<Message>>>>>;
+type Waiting = Arc<Mutex<Option<BTreeMap<u64, futures::channel::oneshot::Sender<Message>>>>>;
 
 /// A simulated guest's connection to its host's daemon (see the module's docs).
 pub struct Guest {
@@ -59,7 +59,7 @@ impl Guest {
         let sender =
             Arc::new(AsyncSender::new(stream.try_clone().map_err(failed)?).map_err(failed)?);
         let receiver = AsyncReceiver::new(stream).map_err(failed)?;
-        let waiting: Waiting = Arc::new(Mutex::new(Some(HashMap::new())));
+        let waiting: Waiting = Arc::new(Mutex::new(Some(BTreeMap::new())));
         drop(tokio::spawn(receive(receiver, sender.clone(), waiting.clone())));
         Ok(Self { sender, next: AtomicU64::new(1), waiting })
     }

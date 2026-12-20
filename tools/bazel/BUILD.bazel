@@ -21,6 +21,7 @@ exports_files([
     "cargo_manifests.bzl",
     "firecracker_seccomp_build.rs",
     "guest_kernel.bzl",
+    "patches/tokio-madsim-determinism.patch",
     "rewind-cov.ld",
     "run_isolated_rust_test.py",
     "run_py_with_rust.sh",

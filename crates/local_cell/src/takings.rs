@@ -8,7 +8,7 @@
 
 use bucket_cell::head;
 use bucket_cell::layout::CellId;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 /// A taking an opening's writer left its host's next opening or `PlaceCell` to go on from
@@ -42,7 +42,7 @@ fn key(cell: CellId, bucket: Option<&str>) -> Key {
 /// What this host's closed openings left of its born cells, for their next openings here.
 #[derive(Default)]
 pub(crate) struct Takings {
-    left: Mutex<HashMap<Key, (u64, Kept)>>,
+    left: Mutex<BTreeMap<Key, (u64, Kept)>>,
 }
 
 impl Takings {

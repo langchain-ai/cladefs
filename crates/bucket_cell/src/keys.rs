@@ -738,7 +738,7 @@ type Tenancy = (KmsKey, u64);
 /// so that a refill going as its pool is dropped adds nothing to the next.
 #[derive(Default)]
 struct Pools {
-    pools: HashMap<Tenancy, Pool>,
+    pools: BTreeMap<Tenancy, Pool>,
     eras: HashMap<Tenancy, u64>,
 }
 

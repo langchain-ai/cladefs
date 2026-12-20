@@ -272,6 +272,17 @@ filegroup(name = "crate_compile_data", srcs = glob(["**"], exclude = ["**/* *", 
     ]
 ]
 
+# Keep Tokio's `watch::BigNotify` and `context::thread_rng_n` deterministic under `--config=madsim`
+# (avoiding Tokio's OS-seeded thread-local `FastRand` across `MADSIM_TEST_CHECK_DETERMINISM=1`
+# replays, including inside third-party deps like `madsim`, `tonic`, and `hyper-util`). Omit
+# `version` so a future `tokio` bump still applies the patch (or fails loudly if it no longer fits).
+crate.annotation(
+    crate = "tokio",
+    patch_args = ["-p1"],
+    patches = ["//tools/bazel:patches/tokio-madsim-determinism.patch"],
+    repositories = ["crates"],
+)
+
 # Workspace feature unification enables `rand_core 0.9.5`'s `os_rng` -> `getrandom 0.3.4`, which
 # `imbl` reaches on wasm32 even though Cargo per-package builds omit `os_rng`. Enable getrandom
 # 0.3's `wasm_js` backend on wasm32 so wasm32 builds cleanly under the unified `@crates` repo.

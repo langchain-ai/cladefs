@@ -4159,3 +4159,49 @@ async fn retire_readers_but(
     }
     Ok(())
 }
+
+/// Regression guard for `tools/bazel/patches/tokio-madsim-determinism.patch` (board 19180,
+/// board 19220): `tokio::sync::watch` uses an 8-shard `BigNotify` that upstream indexes via
+/// `tokio::runtime::context::thread_rng_n(8)` (Tokio's OS-seeded thread-local `FastRand`).
+/// Runs the same seed twice in-process and compares the exact wakeup and completion trace so
+/// plain `bazel test --config=madsim //crates/cladefs:madsim_test` fails loudly without needing
+/// `MADSIM_TEST_CHECK_DETERMINISM=1` if a `tokio` upgrade ever drops the `#[cfg(madsim)]` patch.
+#[test]
+fn tokio_watch_multi_waiter_wakeup_is_deterministic() {
+    use madsim::rand::Rng as _;
+    let run_once = |seed: u64| -> Vec<(u64, u64)> {
+        let rt = madsim::runtime::Runtime::with_seed_and_config(seed, Default::default());
+        rt.block_on(async {
+            let (tx, _rx) = tokio::sync::watch::channel(false);
+            let trace = Arc::new(std::sync::Mutex::new(Vec::with_capacity(16)));
+            let mut handles = Vec::with_capacity(16);
+            for id in 0..16u64 {
+                let mut rx = tx.subscribe();
+                let trace = Arc::clone(&trace);
+                handles.push(madsim::task::spawn(async move {
+                    rx.wait_for(|v| *v).await.unwrap();
+                    let draw = madsim::rand::thread_rng().gen_range(1..=100);
+                    trace.lock().unwrap().push((id, draw));
+                    madsim::time::sleep(Duration::from_micros(draw + id)).await;
+                }));
+            }
+            // Let all 16 waiters register on `BigNotify` before broadcasting.
+            madsim::time::sleep(Duration::from_millis(1)).await;
+            tx.send_replace(true);
+            for handle in handles {
+                handle.await.unwrap();
+            }
+            let trace = trace.lock().unwrap().clone();
+            assert_eq!(trace.len(), 16);
+            trace
+        })
+    };
+    for seed in 1..=5u64 {
+        let first = run_once(seed);
+        let second = run_once(seed);
+        assert_eq!(
+            first, second,
+            "tokio::sync::watch wakeup trace diverged on seed {seed} across in-process replays"
+        );
+    }
+}
