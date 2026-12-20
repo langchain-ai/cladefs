@@ -1,7 +1,7 @@
 # Architecture
 
 The guest owns the filesystem. The host owns the block device and its extents. See the
-[glossary](../CONTEXT.md) for terminology, the [code guide](code.md) for source files and the
+[glossary](glossary.md) for terminology, the [code guide](code.md) for source files and the
 [operator manual](operating.md) for configuration.
 
 ## How it fits together

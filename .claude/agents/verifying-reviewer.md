@@ -29,7 +29,7 @@ scripts/sashiko-review.sh --commit <fix_sha> --agent          # follow-up round 
 ```
 
 Review the Sashiko findings against the diff, any cited board task (`hotbed board read <id>`),
-`AGENTS.md`, `CONTEXT.md`, `dead-ends/`, and the Stateright specs (`crates/spec_models/`). Verify each candidate before reporting:
+`AGENTS.md`, `docs/glossary.md`, `dead-ends/`, and the Stateright specs (`crates/spec_models/`). Verify each candidate before reporting:
 
 1. Trace a concrete execution path from an entry point (a request, a syscall, a crash, a guest
    store) to the failure, quoting the code at each step.

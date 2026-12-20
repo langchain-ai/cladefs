@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Prepares a guest program for fusing into an `unkernel` kernel (a **fused guest**, CONTEXT.md;
+//! Prepares a guest program for fusing into an `unkernel` kernel (a **fused guest**, docs/glossary.md;
 //! AGENTS.md: unkernel guests are fused Wasm64, never kwemu).
 //!
 //! A fused guest is one Wasm module: the Linux `arch/wasm` kernel in its unikernel mode, and the

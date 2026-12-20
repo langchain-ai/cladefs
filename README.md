@@ -46,7 +46,7 @@ Short animated films, no voice:
 
 ## Core model
 
-Four abstractions carry the whole design ([CONTEXT.md](CONTEXT.md) defines every term):
+Four abstractions carry the whole design ([docs/glossary.md](docs/glossary.md) defines every term):
 
 - **Extent:** an immutable piece of data, written while open and never modified once a barrier or
   `COMMIT` seals it. Sealed extents are packed into compressed, encrypted segments for the bucket
@@ -209,7 +209,7 @@ integrate a VM manager.
 
 ## Documentation
 
-- [CONTEXT.md](CONTEXT.md): the glossary. One word per concept.
+- [docs/glossary.md](docs/glossary.md): the glossary. One word per concept.
 - [docs/architecture.md](docs/architecture.md): requests, the DAX window, the extent daemon, ephemeral cells and whom it trusts.
 - [docs/operating.md](docs/operating.md): operator and integrator manual — host setup, memory and disk governance, buckets, encryption and shredding, VM manager integration, storage interfaces, observability, and upgrades.
 - [docs/code.md](docs/code.md) traces a disk flush through the driver, VMM and host crates.

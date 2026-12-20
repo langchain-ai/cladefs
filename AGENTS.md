@@ -1,8 +1,8 @@
 # Working on cladefs
 
-## Words: CONTEXT.md
+## Words: docs/glossary.md
 
-`CONTEXT.md` is the project's glossary: one word per concept, and the words to avoid. Use its
+`docs/glossary.md` is the project's glossary: one word per concept, and the words to avoid. Use its
 terms in new code, docs and tasks; where it lists a word as ambiguous, say the qualified form.
 A new term of art, or one that changed meaning, goes into it with the change.
 
@@ -420,7 +420,7 @@ or ad-hoc markdown tables.
 
 The user's rule (2026-12-17, board 18844): no guest program of cladefs's runs under unkernel's
 aarch64 emulator, `kwemu`, neither its interpreter nor its JIT. Every unkernel helper
-(`cladefs-unkernel-dax`, `unkernel-fs-hardened`) runs a **fused guest** (`CONTEXT.md`), built the
+(`cladefs-unkernel-dax`, `unkernel-fs-hardened`) runs a **fused guest** (`docs/glossary.md`), built the
 way semistrict/rekernel builds its unikernels:
 
 1. the program is compiled to `wasm64-unknown-linux-musl` against `gpl/unkernel`'s wasm64 musl

@@ -13,7 +13,7 @@ for the libmachine path.
   [`docs/examples/cladefsd.service`](examples/cladefsd.service) and
   [`docs/examples/cladefsd-alerts.yml`](examples/cladefsd-alerts.yml).
 - Internals, testing, and tracing: [`docs/architecture.md`](architecture.md),
-  [`docs/testing.md`](testing.md), [`docs/tracing.md`](tracing.md), and [`CONTEXT.md`](../CONTEXT.md).
+  [`docs/testing.md`](testing.md), [`docs/tracing.md`](tracing.md), and [`docs/glossary.md`](glossary.md).
 
 ---
 
