@@ -252,6 +252,19 @@ pub(crate) async fn pre_copy(
                     return Err(stale());
                 }
                 let _reservation = pool(d)?.reserve_cell(m.cell).map_err(errno)?;
+                if let Mode::Ephemeral { source_inc, target_inc } = m.mode
+                    && source_inc != target_inc
+                    && cells::find_managed_cell(pool(d)?, m.cell).await.map_err(errno)?.is_some()
+                {
+                    let b = daemon_bucket_on(d).map_err(errno)?;
+                    let h = held(&b, m.cell).await?;
+                    if h.head.transfer.is_none()
+                        && (h.head.ephemeral_owner == Some(source_inc)
+                            || h.head.promoting == Some(source_inc))
+                    {
+                        remove_stale_ephemeral_target(d, m.cell, source_inc, target_inc).await?;
+                    }
+                }
                 let install = Install::locate(d, m, &p).await?;
                 if aio::exists(&install.path).await.map_err(failed)?
                     || aio::exists(&install.stage).await.map_err(failed)?

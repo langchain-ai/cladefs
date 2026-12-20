@@ -373,7 +373,7 @@ mod tests {
                 let bucket = ObjectBucket::new(store, "")
                     .with_ratchet(Arc::new(formats::Ratchet::current()));
                 let cell = layout::test_cell(9);
-                crate::lifecycle::create_ephemeral(&bucket, cell, 7, Kind::Disk, 101)
+                crate::lifecycle::create_ephemeral(&bucket, cell, 7, Kind::Disk, 101, None)
                     .await
                     .unwrap();
                 if promoting {

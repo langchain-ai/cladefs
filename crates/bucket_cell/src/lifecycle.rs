@@ -427,12 +427,16 @@ mod full_ops {
     /// Creates a standalone ephemeral cell `<child>head` (`PutMode::Create`, `Made::Root`,
     /// `ephemeral_owner: Some(incarnation)`, `end: 0`), gated on `storage >= 11`
     /// (`STORAGE_EPHEMERAL_HEAD`), with a Dekker barrier against `decommission`.
+    /// When `given` is supplied, embeds the cell's wrapped KEK and initial DEK(s) in `<child>head`
+    /// so bucket encryption audits and subsequent operations see the tenant's keys from birth
+    /// (board 19189).
     pub async fn create_ephemeral(
         bucket: &impl Bucket,
         child: CellId,
         owner: u64,
         kind: crate::cell::Kind,
         incarnation: u64,
+        given: Option<head::Given>,
     ) -> Result<Head, Error> {
         if incarnation == 0 {
             return Err(Error::Corrupt(format!(
@@ -453,6 +457,10 @@ mod full_ops {
         let mut head = Head::of(Made::Root, owner);
         head.kind = Some(kind);
         head.ephemeral_owner = Some(incarnation);
+        if let Some(given) = given {
+            head.keks.extend(given.kek);
+            (head.deks, head.inherited) = given.deks.unwrap_or_default();
+        }
         let held = head::birth(bucket, child, head).await.map_err(|unwritten| match unwritten {
             head::Unwritten::Changed => Error::IdTaken(child),
             head::Unwritten::Refused(refused) => refused.into(),
@@ -481,7 +489,7 @@ mod full_ops {
             child,
             version,
             origin,
-            owner,
+            (owner, None),
             kind,
             (incarnation, keys),
             CheckpointHint::Ensure,
@@ -491,7 +499,9 @@ mod full_ops {
 
     /// Forks version `version` of `origin` into an ephemeral child cell owned by `incarnation`
     /// (`storage` v11 / `bucket layout` v43):
-    /// 1. Create `<child>head` with `Made::Forking` and `ephemeral_owner: Some(incarnation)`.
+    /// 1. Create `<child>head` with `Made::Forking`, `ephemeral_owner: Some(incarnation)`, and
+    ///    the child's wrapped KEK, DEK, and inherited parent DEKs from `inheriting` when supplied
+    ///    (board 19189).
     /// 2. Write ONE permanent `<parent>refs/<at>/<child>` reference (never moved or deleted on
     ///    migration or promotion).
     /// 3. Verify the parent version via a trusted read and check `decommissioned` (Dekker barrier).
@@ -504,7 +514,7 @@ mod full_ops {
         child: CellId,
         version: u64,
         origin: Origin,
-        owner: u64,
+        (owner, mut inheriting): (u64, Option<&mut crate::keys::Inheriting>),
         kind: crate::cell::Kind,
         (incarnation, keys): (u64, Parents<'_>),
         checkpoint: CheckpointHint<'_>,
@@ -550,13 +560,30 @@ mod full_ops {
         let mut head = Head::of(made, owner);
         head.kind = Some(kind);
         head.ephemeral_owner = Some(incarnation);
+        // Spend the child's keys before writing `<child>head`: a revoked ring makes nothing
+        // (board 14744, board 19189).
+        if let Some(inheriting) = &inheriting {
+            let given = inheriting.spend()?;
+            head.keks.extend(given.kek);
+            (head.deks, head.inherited) = given.deks.unwrap_or_default();
+        }
+        let mut left_keks = Vec::new();
         let (making, left) = change_leaving(bucket, child, Start::Create, |found| match found {
-            None => Ok(Step::Write(head.clone(), true)),
+            None => {
+                left_keks.clone_from(&head.keks);
+                Ok(Step::Write(head.clone(), true))
+            }
             Some(found) if !found.is_child_of(owner) => Err(Error::IdTaken(child)),
             Some(found) if found.deleted() => Err(Error::Deleted),
-            Some(found) => Ok(Step::Stop(found.forking().is_some())),
+            Some(found) => {
+                left_keks.clone_from(&found.keks);
+                Ok(Step::Stop(found.forking().is_some()))
+            }
         })
         .await?;
+        if let Some(inheriting) = inheriting.as_deref_mut() {
+            inheriting.left(&left_keks);
+        }
         let referred = if rules().references {
             Some(refer(bucket, origin, child, owner, false).await?)
         } else {

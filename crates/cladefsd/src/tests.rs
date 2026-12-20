@@ -218,6 +218,19 @@ fn unclaimed_memory_listener_releases_its_cell() {
     let socket = root.join("mem.sock");
     control(async {
         let cell = daemon.create_ephemeral_memory_cell(0, 8 << 20).await.unwrap();
+        let bucket = crate::cells::daemon_bucket().unwrap();
+        let head = bucket_cell::head::get(&*bucket, cell)
+            .await
+            .unwrap()
+            .expect("standalone ephemeral cell writes a v11 head");
+        assert!(
+            !head.keks.is_empty(),
+            "standalone ephemeral head must carry a wrapped KEK (board 19189)"
+        );
+        assert!(
+            !head.deks.is_empty(),
+            "standalone ephemeral head must carry its initial DEK (board 19189)"
+        );
         let path = host_fs::blocking_async(|| daemon.cell_path(cell)).await.unwrap();
         let listening = socket.clone();
         let (ready, bound) = tokio::sync::oneshot::channel();
@@ -240,6 +253,15 @@ fn unclaimed_memory_listener_releases_its_cell() {
         .await
         .expect("listener retained a cancelled start's cell");
         assert!(!path.exists());
+        let deleted = bucket_cell::head::get(&*bucket, cell)
+            .await
+            .unwrap()
+            .expect("deleted standalone ephemeral head stays readable");
+        assert!(deleted.deleted());
+        assert!(
+            !deleted.keks.is_empty(),
+            "deleted standalone ephemeral head must retain its KEK for encryption audit (board 19189)"
+        );
     });
 }
 

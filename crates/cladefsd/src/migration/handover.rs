@@ -546,8 +546,47 @@ pub(super) async fn remove_local_ephemeral(d: &Arc<Daemon>, cell: CellId) -> Res
         host_fs::blocking_async(|| local_cell::remove_cell_dir_on(d.host.local(), &path))
             .await
             .map_err(failed)?;
+    } else {
+        // A prior `remove_cell_dir_on` may have unlinked the directory in memory and then failed on
+        // `sync_dir(parent)` with a transient disk fault; sync any existing tenant directory on
+        // retry so a subsequent power loss cannot resurrect the removed cell (board 19189).
+        for disk in pool.disks() {
+            if let Some(parent) = DiskPool::cell_path(disk, cell).parent()
+                && aio::exists(parent).await.map_err(failed)?
+            {
+                aio::sync_dir(parent).await.map_err(failed)?;
+            }
+        }
     }
     pool.forget_cell(cell);
+    Ok(())
+}
+
+/// Removes any stale local copy of ephemeral `cell` on a handover target once `<cell>head` in the
+/// bucket authoritatively proves `source_inc` (not `target_inc`) owns it — e.g. a leftover from an
+/// earlier handover away from this host whose local removal or parent-dir `fsync` was interrupted
+/// by a crash or transient disk fault (board 19189).
+pub(super) async fn remove_stale_ephemeral_target(
+    d: &Arc<Daemon>,
+    cell: CellId,
+    source_inc: u64,
+    target_inc: u64,
+) -> Result<(), Status> {
+    if source_inc == target_inc {
+        return Ok(());
+    }
+    let pool = pool(d)?;
+    for disk in pool.disks() {
+        let stale_path = DiskPool::cell_path(disk, cell);
+        if !aio::exists(&stale_path).await.map_err(failed)? {
+            continue;
+        }
+        let _hold = cells::hold_cell_alone(d, &stale_path).await.map_err(errno)?;
+        host_fs::blocking_async(|| local_cell::remove_cell_dir_on(d.host.local(), &stale_path))
+            .await
+            .map_err(failed)?;
+        pool.forget_cell(cell);
+    }
     Ok(())
 }
 
@@ -1043,12 +1082,12 @@ async fn accept(
         let m = p.cells[0];
         let _taking = target::taking(d, m.cell).await;
         let _reservation = pool(d)?.reserve_cell(m.cell).map_err(errno)?;
-        let i = Install::locate(d, m, &p).await?;
         let h = held(&b, m.cell).await?;
         if h.head.transfer.is_none() {
             if settled(&b, m).await? != target_inc {
                 return Err(stale());
             }
+            let i = Install::locate(d, m, &p).await?;
             match cells::hold_cell_alone(d, &i.path).await {
                 Ok(_hold) => i.install(d).await?,
                 Err(Errno::EBUSY)
@@ -1063,11 +1102,17 @@ async fn accept(
             d.migrations.note_installed(m.cell, migration_id);
             return Ok(counts);
         }
-        let _hold = cells::hold_cell_alone(d, &i.path).await.map_err(errno)?;
         let t = bound(&h, p.group)?;
         if t.decision() == Some(Decision::Abort) || t.target() != (target_inc, 0, None) {
             return Err(stale());
         }
+        if t.decision().is_none()
+            && (h.head.ephemeral_owner == Some(source_inc) || h.head.promoting == Some(source_inc))
+        {
+            remove_stale_ephemeral_target(d, m.cell, source_inc, target_inc).await?;
+        }
+        let i = Install::locate(d, m, &p).await?;
+        let _hold = cells::hold_cell_alone(d, &i.path).await.map_err(errno)?;
         if t.decision().is_none() {
             counts.add(i.prepare(d, &p, peer, &digests[0]).await?);
             if !i.disk.accepts_new_cells() {
@@ -1147,6 +1192,18 @@ async fn accept(
             return Err(stale());
         }
         if decision.is_none() {
+            if let Mode::Ephemeral { source_inc, target_inc } = m.mode
+                && source_inc != target_inc
+                && (h.head.ephemeral_owner == Some(source_inc)
+                    || h.head.promoting == Some(source_inc))
+                && aio::exists(&i.path).await.map_err(failed)?
+            {
+                // `_hold` on `i.path` is already held in `guards` above.
+                host_fs::blocking_async(|| local_cell::remove_cell_dir_on(d.host.local(), &i.path))
+                    .await
+                    .map_err(failed)?;
+                pool(d)?.forget_cell(m.cell);
+            }
             counts.add(i.prepare(d, &p, peer, digest).await?);
         }
     }

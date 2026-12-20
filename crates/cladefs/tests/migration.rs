@@ -276,6 +276,18 @@ fn ephemeral_cells_migrate_live_between_hosts() {
     assert!(!initial_head.deleted(), "newly forked ephemeral head is live");
     assert_eq!(initial_head.ephemeral_owner, Some(source_inc), "head names source incarnation");
     assert!(initial_head.transfer.is_none(), "no pending transfer before hand-over");
+    assert!(
+        !initial_head.keks.is_empty(),
+        "ephemeral fork head must carry a wrapped KEK (board 19189)"
+    );
+    assert!(
+        !initial_head.deks.is_empty(),
+        "ephemeral fork head must carry its initial DEK (board 19189)"
+    );
+    assert!(
+        !initial_head.inherited.is_empty(),
+        "ephemeral fork head must carry inherited parent DEKs (board 19189)"
+    );
     let origin = initial_head.made.origin().expect("ephemeral fork records its origin");
     assert!(clone_ref_exists(&bucket, origin, child), "permanent clone reference written at fork");
 
@@ -301,6 +313,9 @@ fn ephemeral_cells_migrate_live_between_hosts() {
     assert_eq!(head.ephemeral_owner, Some(target_inc), "head names the target incarnation alone");
     assert!(head.transfer.is_none(), "hand-over transfer settled and cleared");
     assert_eq!(head.made.origin(), Some(origin), "origin preserved across hand-over");
+    assert_eq!(head.keks, initial_head.keks, "wrapped KEKs preserved across hand-over");
+    assert_eq!(head.deks, initial_head.deks, "DEKs preserved across hand-over");
+    assert_eq!(head.inherited, initial_head.inherited, "inherited DEKs preserved across hand-over");
     assert!(clone_ref_exists(&bucket, origin, child), "permanent clone reference stays in place");
     assert!(
         legacy_ephemeral_refs(&bucket).is_empty(),

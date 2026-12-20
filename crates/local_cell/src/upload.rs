@@ -965,7 +965,11 @@ pub async fn create_standalone_ephemeral(
     let (kek_secret, kek) = keys::new_cell_kek(&runtime.keys.kms, cell).await?;
     let dek =
         keys::wrap_dek((&kek_secret, kek.generation), cell, 1, &extent_frame::Secret::random());
-    lifecycle::create_ephemeral(bucket, cell, owner, kind, incarnation).await?;
+    let given = bucket_cell::head::Given {
+        kek: Some(kek.clone()),
+        deks: Some((vec![dek.clone()], Vec::new())),
+    };
+    lifecycle::create_ephemeral(bucket, cell, owner, kind, incarnation, Some(given)).await?;
     let ephemeral_keys = EphemeralKeys {
         owner,
         kek: Some(kek.clone()),
@@ -1731,9 +1735,6 @@ impl VersionSource {
     ) -> Result<(crate::LocalCheckpoint, Arc<Ring>), Failure> {
         failing!("upload::forked_ephemeral");
         let at = &self.at;
-        // What it gives, before anything of the fork is made: refused, it makes nothing (board
-        // 14744).
-        let given = inheriting.spend()?;
         let sealing = at.sealing.lock().unwrap().clone();
         let hint = if at.checkpointed.load(std::sync::atomic::Ordering::Acquire) {
             lifecycle::CheckpointHint::Confirmed
@@ -1745,25 +1746,24 @@ impl VersionSource {
             child.cell,
             at.version,
             at.origin,
-            child.owner,
+            (child.owner, Some(&mut inheriting)),
             kind,
             (incarnation, keys::Parents::Held(&sealing)),
             hint,
         );
-        match forking.await {
+        let head = match forking.await {
             Err(bucket_cell::Error::Deleted) => return Err(Failure::VersionDropped),
             Err(err) => return Err(err.into()),
-            Ok(_) => {}
-        }
+            Ok(head) => head,
+        };
         at.checkpointed.store(true, std::sync::atomic::Ordering::Release);
-        let (deks, inherited) = given.deks.unwrap_or_default();
-        let keys = EphemeralKeys { owner: child.owner, kek: given.kek, deks, inherited };
-        // Its head, below, holds the KEK given.
-        inheriting.left(keys.kek.as_slice());
+        let keys = EphemeralKeys {
+            owner: child.owner,
+            kek: head.keks.first().cloned(),
+            deks: head.deks.clone(),
+            inherited: head.inherited.clone(),
+        };
         inheriting.made();
-        let mut head = Head::of(bucket_cell::record::Made::Clone(at.origin), child.owner);
-        head.keks.extend(keys.kek.clone());
-        (head.deks, head.inherited) = (keys.deks.clone(), keys.inherited.clone());
         let cell_keys = CellKeys::fresh(child.cell, &head, self.keys.kms.clone());
         let ring = keys::ring(&*self.bucket, &cell_keys, child.cell, &head, true).await?;
         let parent = crate::Parent {
