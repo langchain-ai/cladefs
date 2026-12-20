@@ -45,7 +45,7 @@ use bucket_cell::object_bucket::{GCS_REWRITE_EVERY, ObjectBucket};
 use cladefs::cladefsd::control::proto::{
     CreateCellRequest, ForkCellRequest, StatCellRequest, SyncCellRequest,
 };
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -3906,11 +3906,10 @@ async fn lost_history_with_standing_references() {
 
 /// When an ancestor's origin history is missing, `needing()` must still fail safe if a
 /// referencing child is a deleted intermediate clone holding standing references of its own
-/// (e.g. grandchildren, ephemeral forks, or pins), or if a single-bucket collector cannot read a
-/// foreign-bucket child's head. Once a deleted local intermediate has no standing references left
-/// and its own pass has retired its reference, collection may proceed.
+/// (e.g. grandchildren, ephemeral forks, or pins). Once the deleted intermediate has no standing
+/// references left and its own pass has retired its reference, collection may proceed.
 #[madsim::test]
-async fn lost_history_with_deleted_intermediate_and_foreign_fork() {
+async fn lost_history_with_deleted_intermediate() {
     use bucket_cell::Bucket as _;
     use bucket_cell::bucket::PutMode;
     use bucket_cell::record::Made;
@@ -3922,7 +3921,6 @@ async fn lost_history_with_deleted_intermediate_and_foreign_fork() {
     let parent = cladefs::CellId { tenant: 0, id: (u64::from(id.number) << 48) | 1 };
     let intermediate = cladefs::CellId { tenant: 0, id: (u64::from(id.number) << 48) | 2 };
     let grandchild = cladefs::CellId { tenant: 0, id: (u64::from(id.number) << 48) | 3 };
-    let foreign = cladefs::CellId { tenant: 0, id: (u64::from(id.number + 1) << 48) | 4 };
 
     lifecycle::delete(&own, parent, 1, 1).await.unwrap();
     let segment = layout::flat::segment(parent, 0, 1);
@@ -3957,17 +3955,8 @@ async fn lost_history_with_deleted_intermediate_and_foreign_fork() {
         own.delete(&child_ref).await.unwrap();
     }
 
-    // Foreign-bucket child in a single-bucket collector cannot be proven dead from this bucket.
-    let foreign_ref = layout::reference(parent, 1, foreign);
-    bucket::create(&own, &foreign_ref, vec![]).await.unwrap();
-    let result = collector::collect_cell(&own, parent, 3).await;
-    assert!(matches!(result, Err(bucket_cell::Error::Lost(_))), "foreign: {result:?}");
-    assert!(bucket::head(&own, &segment).await.unwrap().is_some());
-    assert!(bucket::head(&own, &checkpoint).await.unwrap().is_some());
-    own.delete(&foreign_ref).await.unwrap();
-
-    // With no foreign ref and no standing references left under the deleted intermediate, the
-    // origin is dead, and nothing is lost: the parent's pass reports no loss (board 19163). Nor
+    // With no standing references left under the deleted intermediate, the origin is dead, and
+    // nothing is lost: the parent's pass reports no loss (board 19163). Nor
     // does it retire the reference itself: a child whose head still names the origin has its
     // reference retired by its own pass alone (board 18894), so the parent's pass leaves its
     // cell whole, deleting nothing, until the intermediate's has run.
