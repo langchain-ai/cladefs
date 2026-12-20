@@ -739,6 +739,19 @@ impl DiskPool {
                         } else {
                             removed += 1;
                         }
+                    } else if name.to_str().is_some_and(|s| !s.starts_with('.')) {
+                        // A crash-interrupted ephemeral fork/create written directly into its
+                        // canonical `cells/<tenant>/<cell>` directory leaves `UNMADE` marked
+                        // `OwnedUntaken` alongside `store` (`ephemeral = true`): retire its v11
+                        // `<child>head` and remove the unmade directory on boot (board 19197).
+                        let path = entry.path();
+                        if matches!(
+                            local_cell::unmade_ownership_host(&path),
+                            Ok(local_cell::UnmadeOwnership::OwnedUntaken)
+                        ) && matches!(local_cell::host_ephemeral(&path), Ok(true))
+                        {
+                            pending_owned.push(path);
+                        }
                     }
                 }
             }

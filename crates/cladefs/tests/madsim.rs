@@ -2527,6 +2527,153 @@ async fn boot_recovers_abandoned_migration_staging() {
         .unwrap();
 }
 
+/// Board 19197: failed or crash-interrupted storage-v11 ephemeral cell creation must retire its
+/// bucket `<child>head` rather than leaking a live `ephemeral_owner` head until host decommission.
+#[madsim::test]
+async fn unmade_ephemeral_cells_retire_heads_on_failure_and_reboot() {
+    use bucket_cell::Bucket as _;
+
+    let (bucket, faults) = world();
+    faults.set(bucket_cell::faults::Odds::NONE);
+    let (nodes, roots) = hosts_keeping(1, &bucket, Kept::ephemeral(1));
+    let handle = madsim::runtime::Handle::current();
+    let host1 = handle.get_node(nodes[0].id()).unwrap();
+    let root = roots[0].clone();
+
+    let (inc, staging_cell, canonical_cell, staging_path, canonical_path) = host1
+        .spawn({
+            let root = root.clone();
+            async move {
+                let daemon = loop {
+                    if let Some(d) = current_daemon().filter(|d| d.serving()) {
+                        break d;
+                    }
+                    madsim::time::sleep(Duration::from_millis(10)).await;
+                };
+                let inc = cladefs_core::ephemeral_host::incarnation_on(daemon.host());
+                let tenant_dir = root.join("cells").join("0000000000000");
+                host_fs::aio::create_dir_all(&tenant_dir).await.unwrap();
+                let keeping = local_cell::upload::Options::default();
+
+                // 1. Failing `create_cell_dir` (pre-existing path) must roll back `<child>head`
+                //    without removing the pre-existing directory.
+                let occupied = tenant_dir.join(".occupied-ephemeral-test");
+                host_fs::aio::create_dir_all(&occupied).await.unwrap();
+                let err = cladefs_core::host_cell::create_ephemeral_unmade_on(
+                    daemon.host(),
+                    &occupied,
+                    8 << 20,
+                    0,
+                    bucket_cell::cell::Kind::Disk,
+                    &keeping,
+                )
+                .await
+                .err()
+                .expect("create_ephemeral_unmade_on must fail on an existing directory");
+                assert!(
+                    err.to_string().contains("creating"),
+                    "unexpected error from occupied dir: {err:#}"
+                );
+                assert!(
+                    host_fs::aio::exists(&occupied).await.unwrap(),
+                    "pre-existing dir must stay intact"
+                );
+                host_fs::aio::remove_dir_all(&occupied).await.unwrap();
+
+                // 2. Crash-interrupted `.staging-*` ephemeral cell (UNMADE kept on disk).
+                let staging_path = tenant_dir.join(".staging-ephemeral-crash");
+                let (staging_local, _, _hold1) =
+                    cladefs_core::host_cell::create_ephemeral_unmade_on(
+                        daemon.host(),
+                        &staging_path,
+                        8 << 20,
+                        0,
+                        bucket_cell::cell::Kind::Disk,
+                        &keeping,
+                    )
+                    .await
+                    .unwrap();
+                let staging_cell = staging_local.description().cell;
+                assert!(staging_local.close().await.is_ok());
+                drop(staging_local);
+
+                // 3. Crash-interrupted canonical `cells/<tenant>/<cell>` ephemeral cell (UNMADE
+                //    kept on disk, as in an interrupted `fork_ephemeral_in`).
+                let canonical_path = tenant_dir.join("00000000crash");
+                let (canonical_local, _, _hold2) =
+                    cladefs_core::host_cell::create_ephemeral_unmade_on(
+                        daemon.host(),
+                        &canonical_path,
+                        8 << 20,
+                        0,
+                        bucket_cell::cell::Kind::Disk,
+                        &keeping,
+                    )
+                    .await
+                    .unwrap();
+                let canonical_cell = canonical_local.description().cell;
+                assert!(canonical_local.close().await.is_ok());
+                drop(canonical_local);
+
+                (inc, staging_cell, canonical_cell, staging_path, canonical_path)
+            }
+        })
+        .await
+        .unwrap();
+
+    // Every head in the bucket other than the two deliberately unmade cells must already be
+    // deleted (in particular, the rolled-back head from step 1's `create_cell_dir` failure).
+    for meta in bucket.list("tenants/").await.unwrap() {
+        if let bucket_cell::layout::Kind::Head { cell } = bucket_cell::layout::kind(&meta.key) {
+            let head = bucket_cell::head::get(&*bucket, cell).await.unwrap().unwrap();
+            if cell == staging_cell || cell == canonical_cell {
+                assert_eq!(head.ephemeral_owner, Some(inc));
+                assert!(!head.deleted());
+            } else {
+                assert!(
+                    head.deleted(),
+                    "failed ephemeral create leaked live head for {cell}: {head:?}"
+                );
+            }
+        }
+    }
+
+    // Crash and reboot host 1: boot recovery must retire BOTH unmade ephemeral heads under the
+    // host's persisted incarnation and remove both unmade local directories.
+    kill_down(nodes[0].id()).await;
+    node_local::start(nodes[0].id());
+    handle
+        .get_node(nodes[0].id())
+        .unwrap()
+        .spawn(async move {
+            loop {
+                if current_daemon().is_some_and(|d| d.serving()) {
+                    break;
+                }
+                madsim::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(
+                !host_fs::aio::exists(&staging_path).await.unwrap(),
+                "boot recovery must remove unmade .staging-* ephemeral dir"
+            );
+            assert!(
+                !host_fs::aio::exists(&canonical_path).await.unwrap(),
+                "boot recovery must remove unmade canonical ephemeral dir"
+            );
+        })
+        .await
+        .unwrap();
+
+    for cell in [staging_cell, canonical_cell] {
+        let head = bucket_cell::head::get(&*bucket, cell).await.unwrap().unwrap();
+        assert!(
+            head.deleted(),
+            "boot recovery must retire unmade ephemeral head for {cell}: {head:?}"
+        );
+        assert_eq!(head.ephemeral_owner, None);
+    }
+}
+
 /// Board 5654: the ephemeral profile, the hosts' disks failing calls too, as the seed says, once
 /// the cell is forked: its host journal, its migrations' staging, notes and markers, its own
 /// checkpoints among them.

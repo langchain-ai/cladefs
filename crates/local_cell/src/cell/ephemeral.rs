@@ -1384,12 +1384,20 @@ impl<D: Dir> LocalCell<D> {
         encrypting: impl bucket_cell::layout::KeyArg,
         extra: impl FnOnce(&mut crate::Making<'_, D>) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        Self::make_described(dir, description, bucket, kind, (None, true, None), |making| {
-            extra(making)?;
-            let dir = making.dir();
-            checkpoint.write(dir, encrypting)?;
-            StartFile::read(dir)?.0.write(dir, checkpoint.last_commit)
-        })
+        let unmade_marker = bucket.map(|_| crate::host::UNMADE_OWNED_MARKER);
+        Self::make_described(
+            dir,
+            description,
+            bucket,
+            kind,
+            (None, true, unmade_marker),
+            |making| {
+                extra(making)?;
+                let dir = making.dir();
+                checkpoint.write(dir, encrypting)?;
+                StartFile::read(dir)?.0.write(dir, checkpoint.last_commit)
+            },
+        )
     }
 
     /// cladefs: whether its cell is ephemeral (doc-25, TASK-698.2).

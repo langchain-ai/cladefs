@@ -328,7 +328,15 @@ pub async fn create_standalone_ephemeral(
     head.keks.push(kek);
     head.deks.push(dek);
     let cell_keys = CellKeys::fresh(cell, &head, runtime.keys.kms.clone());
-    let ring = keys::ring(bucket, &cell_keys, cell, &head, true).await?;
+    let ring = match keys::ring(bucket, &cell_keys, cell, &head, true).await {
+        Ok(ring) => ring,
+        Err(err) => {
+            if let Err(why) = lifecycle::delete_ephemeral(bucket, cell, incarnation, owner).await {
+                log::warn!("cladefs: ending failed standalone ephemeral cell {cell}: {why:#}");
+            }
+            return Err(err.into());
+        }
+    };
     let holding = runtime.keys.ring.hold(ring.clone());
     let dir_format = crate::layout::format_for_storage(bucket.ratchet().storage())
         .map_err(bucket_cell::Error::from)?;

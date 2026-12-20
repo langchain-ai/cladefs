@@ -312,15 +312,6 @@ pub(super) async fn boot_embedded_with_vars(
         .await
         .map_err(anyhow::Error::msg)?,
     );
-    let (reaped, pending_owned) =
-        host_fs::blocking_async(|| pool.reap_staging_with_pending(daemon.host.local())).await;
-    let retired = crate::cells::reap_owned_staging(daemon, pending_owned).await;
-    if reaped + retired > 0 {
-        log::info!(
-            "cladefsd: removed {} leftover staging cell directories ({retired} owned retired)",
-            reaped + retired
-        );
-    }
     let cell_roots: Arc<[std::path::PathBuf]> = pool.cell_roots().into();
     // OnceLock: boot_embedded initializes roots once for this Daemon instance.
     let _ = daemon.roots.set(Ok(Some(cell_roots)));
@@ -379,6 +370,18 @@ pub(super) async fn boot_embedded_with_vars(
                  reused"
             );
         }
+    }
+    // Reap leftover `.staging-*` and unmade ephemeral directories AFTER `ephemeral_host::open_on`
+    // loads this host's persisted incarnation so `remove_unmade_bucket_cell` retires crashed v11
+    // ephemeral `<child>head` records under the matching incarnation (board 19197).
+    let (reaped, pending_owned) =
+        host_fs::blocking_async(|| pool.reap_staging_with_pending(daemon.host.local())).await;
+    let retired = crate::cells::reap_owned_staging(daemon, pending_owned).await;
+    if reaped + retired > 0 {
+        log::info!(
+            "cladefsd: removed {} leftover staging cell directories ({retired} owned retired)",
+            reaped + retired
+        );
     }
     crate::migration::handover::recover_all_boot_staging(daemon, &pool)
         .await

@@ -2121,9 +2121,15 @@ pub async fn create_ephemeral_unmade_on(
         incarnation,
     )
     .await?;
-    host_fs::blocking_async(|| local_cell::create_cell_dir(path))
-        .await
-        .map_err(|err| Failure::local(err, format!("creating {}", path.display())))?;
+    if let Err(err) = host_fs::blocking_async(|| local_cell::create_cell_dir(path)).await {
+        drop(ring_hold);
+        if let Err(why) =
+            bucket_cell::lifecycle::delete_ephemeral(&*bucket, cell, incarnation, owner).await
+        {
+            log::warn!("cladefs: ending failed standalone ephemeral cell {cell}: {why:#}");
+        }
+        return Err(Failure::local(err, format!("creating {}", path.display())));
+    }
     let made = host_fs::blocking_async(|| -> anyhow::Result<LocalCell<HostDir>> {
         let description = Description { block_size: BLOCK_SIZE, capacity, cell };
         local_cell::create_host_ephemeral_on(

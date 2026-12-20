@@ -1565,9 +1565,18 @@ pub(crate) async fn check(d: &Arc<Daemon>, req: CheckCellHandoverRequest) -> Res
     // needs that opening's first state, even for an idle SQLite cell.
     // Check the installed placement directly, also when a VM has it open.
     host_fs::blocking_async(|| {
+        let ephemeral = local_cell::host_ephemeral(&path).map_err(failed)?;
+        let token = local_cell::host_token(&path).map_err(failed)?;
+        // `Plan::decode` enforces `target_token > 0` for persistent placements and `0` for
+        // ephemeral placements (`confirmed()` passes `token = 0` for `Mode::Ephemeral`; board
+        // 19194).
+        let placement_ok = if req.token == 0 {
+            ephemeral && token.is_none()
+        } else {
+            !ephemeral && token == Some(req.token)
+        };
         if local_cell::host_cell(&path).map_err(failed)? != cell
-            || local_cell::host_token(&path).map_err(failed)? != Some(req.token)
-            || local_cell::host_ephemeral(&path).map_err(failed)?
+            || !placement_ok
             || local_cell::deleting_host(&path).map_err(failed)?
         {
             return Err(stale());

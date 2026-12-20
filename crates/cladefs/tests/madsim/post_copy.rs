@@ -2542,3 +2542,214 @@ async fn boot_staging_preserves_undecided_and_drops_aborted_ephemeral_groups() {
     verify_ephemeral_cell(&nodes[0], ap0, a0, 61).await;
     verify_ephemeral_cell(&nodes[0], ap1, a1, 62).await;
 }
+
+/// Board 19194: `FinishVmMigration` (`handover::confirmed` -> `handover::check`) must accept
+/// ephemeral placements (`token == 0`, `host_ephemeral == true`, `host_token == None`) alongside
+/// persistent placements in a mixed VM handover plan, allowing source VM retirement and
+/// `FinishHostMigration`.
+#[madsim::test]
+async fn finish_vm_migration_accepts_mixed_persistent_and_ephemeral_plan() {
+    use cladefs::cladefsd::control::proto::{
+        FinishHostMigrationRequest, FinishVmMigrationRequest, ReceiveCellHandoverRequest,
+    };
+
+    let (bucket, gate) = world();
+    gate.set(Odds::NONE);
+    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::ephemeral(2));
+    let mgr = manager();
+
+    let inc1 = nodes[0]
+        .spawn(async {
+            let d = serving().await;
+            cladefs_core::ephemeral_host::incarnation_on(d.host())
+        })
+        .await
+        .unwrap();
+    let inc2 = nodes[1]
+        .spawn(async {
+            let d = serving().await;
+            cladefs_core::ephemeral_host::incarnation_on(d.host())
+        })
+        .await
+        .unwrap();
+
+    let persistent = made_cell(&mgr, CellKind::Disk, FsyncLevel::Ordered).await;
+    let (pers_seq, pers_barrier) =
+        paused_writer(&nodes[0], persistent, cladefs::Commit::Ordered).await;
+
+    let (parent, ephemeral) = fork_ephemeral(&nodes[0], &mgr).await.unwrap();
+    let eph_id = CellId { tenant: 0, id: ephemeral };
+    nodes[0]
+        .spawn(async move {
+            let g = guest().await;
+            assert_eq!(g.open_cell(eph_id).await.unwrap(), ephemeral);
+            g.write(cladefs::ExtentId { cell: ephemeral, sequence: 1 }, 0, &block_of(19, 1))
+                .await
+                .unwrap();
+            g.commit(cladefs::Commit::Uploaded).await.unwrap();
+            g.close();
+        })
+        .await
+        .unwrap();
+
+    let memory = u64::MAX - 19;
+    let transfer = nodes[0]
+        .spawn(async move {
+            let bytes = image();
+            let vm = Endpoint::new(
+                CellId { tenant: 0, id: memory },
+                regions(0),
+                move |addr, out| {
+                    let from = addr as usize;
+                    out.copy_from_slice(&bytes[from..from + out.len()]);
+                    Ok(())
+                },
+                None,
+            );
+            serving().await.ram_exports().start(&vm).unwrap()
+        })
+        .await
+        .unwrap();
+
+    let mut plan = CellHandover {
+        source_memory_cell: memory,
+        tenant: 0,
+        secret: vec![0x42; 32],
+        cells: vec![
+            HandoverCell {
+                cell: persistent,
+                source_token: 10,
+                committed: pers_barrier.committed,
+                writer_epoch: pers_barrier.writer_epoch,
+                target_token: 12,
+                ..Default::default()
+            },
+            HandoverCell {
+                cell: ephemeral,
+                source_incarnation: inc1,
+                target_incarnation: inc2,
+                ..Default::default()
+            },
+        ],
+    };
+    plan.cells.sort_by_key(|c| c.cell);
+
+    let digests = mgr
+        .spawn({
+            let plan = plan.clone();
+            let transfer = transfer.clone();
+            async move {
+                connect(1)
+                    .await
+                    .start_cell_handover(StartCellHandoverRequest { plan: Some(plan), transfer })
+                    .await
+                    .unwrap()
+                    .into_inner()
+                    .digests
+            }
+        })
+        .await
+        .unwrap();
+
+    let key = transfer.clone();
+    let (_endpoint, receiver) = nodes[1]
+        .spawn(async move {
+            let d = serving().await;
+            let mut copy = Incoming::bind(&d, 0, regions(0), (peer(1).to_string(), key.clone()))
+                .await
+                .unwrap();
+            let endpoint = Endpoint::new(
+                CellId { tenant: 0, id: memory },
+                regions(0),
+                |_, _| unreachable!(),
+                Some(&copy),
+            );
+            let mut data = vec![0xff; RAM];
+            loop {
+                fill(&mut copy);
+                match copy.advance().unwrap() {
+                    Progress::Ready { index, start, bytes } => {
+                        let offset = regions(0)[index].offset as usize + start as usize;
+                        data[offset..offset + bytes.len()].copy_from_slice(&bytes);
+                        copy.installed(index, start);
+                    }
+                    Progress::Pending => madsim::time::sleep(Duration::from_millis(1)).await,
+                    Progress::Done => break,
+                }
+            }
+            assert!(data == image());
+            let receiver = endpoint.clone().wait(&key).await.unwrap();
+            (endpoint, receiver)
+        })
+        .await
+        .unwrap();
+
+    let receipt = mgr
+        .spawn({
+            let plan = plan.clone();
+            async move {
+                connect(2)
+                    .await
+                    .receive_cell_handover(ReceiveCellHandoverRequest {
+                        plan: Some(plan),
+                        peer: peer(1).to_string(),
+                        digests,
+                    })
+                    .await
+                    .unwrap()
+                    .into_inner()
+                    .receipt
+            }
+        })
+        .await
+        .unwrap();
+
+    mgr.spawn({
+        let plan = plan.clone();
+        let transfer = transfer.clone();
+        async move {
+            let mut source = connect(1).await;
+            source
+                .finish_vm_migration(FinishVmMigrationRequest {
+                    receipt,
+                    transfer: transfer.clone(),
+                    receiver,
+                    plan: Some(plan),
+                    peer: peer(2).to_string(),
+                })
+                .await
+                .unwrap();
+            source
+                .finish_host_migration(FinishHostMigrationRequest { transfers: vec![transfer] })
+                .await
+                .unwrap();
+        }
+    })
+    .await
+    .unwrap();
+
+    kill_down(nodes[0].id()).await;
+    nodes[1]
+        .spawn(async move {
+            let g = guest().await;
+            g.open_cell(CellId { tenant: 0, id: persistent }).await.unwrap();
+            let got = g
+                .read(cladefs::ExtentId { cell: persistent, sequence: pers_seq }, 0, 4096)
+                .await
+                .unwrap();
+            assert!(got == block_of(77, pers_seq), "persistent disk mismatch after handover");
+            g.close();
+
+            let g = guest().await;
+            assert_eq!(g.open_cell(eph_id).await.unwrap(), ephemeral);
+            let inherited =
+                g.read(cladefs::ExtentId { cell: parent, sequence: 1 }, 0, 4096).await.unwrap();
+            assert!(inherited == block_of(99, 1), "ephemeral parent block mismatch");
+            let own =
+                g.read(cladefs::ExtentId { cell: ephemeral, sequence: 1 }, 0, 4096).await.unwrap();
+            assert!(own == block_of(19, 1), "ephemeral own block mismatch");
+            g.close();
+        })
+        .await
+        .unwrap();
+}

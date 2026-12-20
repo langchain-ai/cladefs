@@ -568,6 +568,10 @@ mod full_ops {
             (head.deks, head.inherited) = given.deks.unwrap_or_default();
         }
         let mut left_keks = Vec::new();
+        // Taken as begun again (matching `fork_version_keyed_with`, review 1461): a retried call
+        // with the same `(child, owner)` may match its own `Start::Create` bytes after an earlier
+        // attempt already wrote a parent-bucket reference before a mirror was marked (board 19197).
+        let mut again = true;
         let (making, left) = change_leaving(bucket, child, Start::Create, |found| match found {
             None => {
                 left_keks.clone_from(&head.keks);
@@ -577,7 +581,9 @@ mod full_ops {
             Some(found) if found.deleted() => Err(Error::Deleted),
             Some(found) => {
                 left_keks.clone_from(&found.keks);
-                Ok(Step::Stop(found.forking().is_some()))
+                let forking = found.forking().is_some();
+                again |= forking;
+                Ok(Step::Stop(forking))
             }
         })
         .await?;
@@ -585,7 +591,15 @@ mod full_ops {
             inheriting.left(&left_keks);
         }
         let referred = if rules().references {
-            Some(refer(bucket, origin, child, owner, false).await?)
+            match refer(bucket, origin, child, owner, again).await {
+                Ok(referred) => Some(referred),
+                Err(error) => {
+                    if let Err(err) = delete_ephemeral(bucket, child, incarnation, owner).await {
+                        log::warn!("cladefs: undoing ephemeral fork {child}: {err}");
+                    }
+                    return Err(error);
+                }
+            }
         } else {
             None
         };

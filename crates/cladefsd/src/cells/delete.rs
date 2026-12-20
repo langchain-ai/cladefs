@@ -160,6 +160,11 @@ pub(super) async fn unmade_removed(daemon: &Arc<Daemon>, path: &Path) -> Result<
             expected: bucket_cell::lifecycle::UnmadeHead,
             dir_inode: Option<(u64, u64)>,
         },
+        RetireEphemeral {
+            cell: CellId,
+            bucket_url: Option<String>,
+            dir_inode: Option<(u64, u64)>,
+        },
     }
     let host = daemon.host.clone();
     let inspected_path = path.to_owned();
@@ -240,7 +245,29 @@ pub(super) async fn unmade_removed(daemon: &Arc<Daemon>, path: &Path) -> Result<
             }
         };
         if ephemeral {
-            return Ok(UnmadeBucket::LocalOnly { dir_inode });
+            let cell = match local_cell::host_cell(&inspected_path) {
+                Ok(cell) => cell,
+                Err(err) if not_found(&err) => return Ok(UnmadeBucket::LocalOnly { dir_inode }),
+                Err(err) => {
+                    log::warn!(
+                        "cladefsd: reading unmade ephemeral cell id at {}: {err:#}",
+                        inspected_path.display()
+                    );
+                    return Err(Errno::EIO);
+                }
+            };
+            let bucket_url = match local_cell::host_bucket(&inspected_path) {
+                Ok(url) => url,
+                Err(err) if not_found(&err) => return Ok(UnmadeBucket::LocalOnly { dir_inode }),
+                Err(err) => {
+                    log::warn!(
+                        "cladefsd: reading unmade ephemeral cell bucket at {}: {err:#}",
+                        inspected_path.display()
+                    );
+                    return Err(Errno::EIO);
+                }
+            };
+            return Ok(UnmadeBucket::RetireEphemeral { cell, bucket_url, dir_inode });
         }
         let version = match local_cell::host_version(&inspected_path) {
             Ok(version) => version,
@@ -365,6 +392,51 @@ pub(super) async fn unmade_removed(daemon: &Arc<Daemon>, path: &Path) -> Result<
                     Err(err) => {
                         log::warn!(
                             "cladefsd: retiring unmade bucket child {cell} at {}: {err:#}",
+                            path.display()
+                        );
+                        return Err(cladefs_core::Error::new(err).errno().unwrap_or(Errno::EIO));
+                    }
+                }
+            }
+            (Some(cell), dir_inode)
+        }
+        UnmadeBucket::RetireEphemeral { cell, bucket_url, dir_inode } => {
+            let bucket = match bucket_url {
+                Some(_) => Some(bucket_of(daemon, path).await?),
+                None => match daemon_bucket_on(daemon) {
+                    Ok(bucket) => Some(bucket),
+                    Err(Errno::ENOENT) => None,
+                    Err(err) => return Err(err),
+                },
+            };
+            if let Some(bucket) = bucket {
+                if bucket_cell::buggify_fault!("cells::remove_unmade_retire", 0.10) {
+                    return Err(Errno::EIO);
+                }
+                let incarnation = cladefs_core::ephemeral_host::incarnation_on(&daemon.host);
+                match bucket_cell::lifecycle::delete_ephemeral(
+                    &*bucket,
+                    cell,
+                    incarnation,
+                    bucket.random_u64(),
+                )
+                .await
+                {
+                    Ok(_) => {}
+                    Err(bucket_cell::Error::Stale) => {
+                        log::warn!(
+                            "cladefsd: unmade ephemeral child {cell} at {} already owned by \
+                             another host or transfer; removing local directory without retiring \
+                             bucket head",
+                            path.display()
+                        );
+                    }
+                    Err(bucket_cell::Error::FormatGated { .. }) => {
+                        // Pre-v11 bucket holds no ephemeral head for this directory.
+                    }
+                    Err(err) => {
+                        log::warn!(
+                            "cladefsd: retiring unmade ephemeral child {cell} at {}: {err:#}",
                             path.display()
                         );
                         return Err(cladefs_core::Error::new(err).errno().unwrap_or(Errno::EIO));
